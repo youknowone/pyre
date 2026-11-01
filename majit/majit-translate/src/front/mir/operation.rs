@@ -238,7 +238,12 @@ fn ordered_interior_leaf_stores(
                     if interior_leaf_is_void(&leaf.ty) {
                         continue;
                     }
-                    let desc = crate::model::container_leaf_descriptor(field, at_offset_zero, leaf);
+                    let desc = crate::model::container_leaf_descriptor(
+                        field,
+                        at_offset_zero,
+                        expansion.offset,
+                        leaf,
+                    );
                     match unique_named_store(&stores, &desc.name).ok()? {
                         Some(store) => {
                             any_leaf = true;
@@ -267,7 +272,12 @@ fn ordered_interior_leaf_stores(
                     }
                     let store = unique_named_store(&inner_stores, &leaf.field.name).ok()??;
                     ordered.push((
-                        crate::model::container_leaf_descriptor(field, at_offset_zero, leaf),
+                        crate::model::container_leaf_descriptor(
+                            field,
+                            at_offset_zero,
+                            expansion.offset,
+                            leaf,
+                        ),
                         store.1,
                         leaf.ty.clone(),
                     ));
@@ -15225,6 +15235,7 @@ impl<'a> Lowering<'a> {
                     idx as usize,
                     &inst_args,
                     inst_adt,
+                    dest_ty,
                     vsid,
                     self.tombstoned_leaves,
                     self.gc_struct_ids,
@@ -15598,6 +15609,7 @@ impl<'a> Lowering<'a> {
                     vidx as usize,
                     &inst_args,
                     inst_adt,
+                    Some(base_ty),
                     owner_id,
                     self.tombstoned_leaves,
                     self.gc_struct_ids,

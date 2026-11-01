@@ -8261,11 +8261,20 @@ enum ByValueStructShape<'l> {
 /// word and not a type the rtyper already represents as one value.
 ///
 /// `heaptracker.all_fielddescrs` recurses on `isinstance(FIELD,
-/// lltype.Struct)` and emits one descr per leaf; a `Ptr`, `Box`, or
-/// `Vec` stays a single stored word. `Transformer.zero_contents` is the
-/// same split: a Struct field is walked, a Ptr is one `setfield` of the
-/// STRUCT's own name (`get_field_descr`). A transparent GC handle's
-/// field-row spelling is that pointer
+/// lltype.Struct)` and emits one descr per leaf; a whole-substructure
+/// getfield/setfield never exists. A `Ptr`, `Box`, or `Vec` stays a
+/// single stored word. `Transformer.zero_contents` is the same split:
+/// a Struct field is walked, a Ptr is one `setfield` of the STRUCT's
+/// own name (`get_field_descr`).
+///
+/// The "materialize, do not inline" rule (`backendopt/malloc.py`) applies
+/// only where a by-value struct is a separate value — an enum variant
+/// payload passed by reference to a call (`malloc_ptr_field_spelling`,
+/// [`expand_inline_field`]'s variant-payload branch). A declared
+/// `lltype.GcStruct` still inlines as the first field of another
+/// GcStruct (`rclass` `super`).
+///
+/// A transparent GC handle's field-row spelling is that pointer
 /// ([`transparent_handle_field_spelling`]). A one-word std handle that
 /// is not `repr(transparent)` (unique sized pointer plus ZST markers:
 /// `Rc`, `Arc`) is `lltype.Ptr` too
@@ -8454,6 +8463,47 @@ fn tyref_by_value_struct_shape<'l>(
         return ByValueStructShape::NotInline;
     }
     ByValueStructShape::Struct(td)
+}
+
+/// Field spelling of a named struct that is not an inlined `lltype.Struct`.
+///
+/// `backendopt/malloc.py` materializes it (`New` + `setfield`); the
+/// containing struct holds a `Ptr` (`descr.py` `get_type_flag` of a Ptr).
+/// A declared `lltype.GcStruct` still inlines as `rclass` `super`.
+pub(in crate::front::mir) fn malloc_ptr_field_spelling(
+    ty: &TyRef,
+    by_value_spelling: &str,
+    llbc: &Llbc,
+    tombstoned: &std::collections::HashSet<String>,
+    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
+    raw_alloc_flavor_structs: &std::collections::HashSet<String>,
+) -> Option<String> {
+    let spelling = by_value_spelling.trim();
+    if spelling.is_empty() || spelling.starts_with('*') || spelling.starts_with('&') {
+        return None;
+    }
+    let td = tyref_by_value_struct_decl(
+        ty,
+        llbc,
+        tombstoned,
+        gc_struct_ids,
+        raw_alloc_flavor_structs,
+        None,
+    )?;
+    if gc_struct_ids.contains(&struct_id_for_type_decl(td)) {
+        return None;
+    }
+    if !struct_decl_has_gc_pointer_leaf(
+        td,
+        ty,
+        llbc,
+        tombstoned,
+        gc_struct_ids,
+        raw_alloc_flavor_structs,
+    ) {
+        return None;
+    }
+    Some(format!("*mut {spelling}"))
 }
 
 /// By-value ADT after leaving `Ref` and `RawPtr` in place.
@@ -8701,7 +8751,7 @@ fn type_decl_by_owner_root<'l>(llbc: &'l Llbc, owner: &str) -> Option<&'l TypeDe
     decl_by_owner_keys(&index.exact, &index.leaf, llbc, owner).or_else(|| {
         // Instantiation suffix is a class-root paint, not a TypeDecl.
         // `Request<Utf8Drive>` shares the `Request` declaration
-        // (`inline_struct_field_leaves` / `heaptracker.all_fielddescrs`).
+        // (`expand_inline_field` / `heaptracker.all_fielddescrs`).
         let stripped = majit_ir::descr::strip_generic_args(owner);
         (stripped.as_ref() != owner)
             .then(|| decl_by_owner_keys(&index.exact, &index.leaf, llbc, stripped.as_ref()))
@@ -8755,6 +8805,36 @@ pub(in crate::front::mir) fn type_decl_struct_field_offset(
         .and_then(|layout| layout.struct_field_offset(field_idx))
 }
 
+fn usize_tyref() -> TyRef {
+    serde_json::from_value(serde_json::json!({
+        "Scalar": {"Integer": {"Unsigned": "Usize"}}
+    }))
+    .expect("the canonical usize TyRef is valid")
+}
+
+fn inline_leaf_size_align(
+    ty: &TyRef,
+    llbc: &Llbc,
+    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
+    raw_alloc_flavor_structs: &std::collections::HashSet<String>,
+) -> Option<(u64, u64)> {
+    let spelling =
+        tyref_to_field_layout_string(ty, llbc, gc_struct_ids, raw_alloc_flavor_structs, None);
+    let (_, ir_type, size) =
+        crate::codewriter::call::get_type_flag(&spelling, raw_alloc_flavor_structs);
+    if ir_type == majit_ir::value::Type::Void || size == 0 {
+        return None;
+    }
+    let size = u64::try_from(size).ok()?;
+    let word = u64::try_from(crate::layout::target_word_size()).ok()?;
+    Some((size, size.min(word)))
+}
+
+fn type_decl_size_align(td: &TypeDecl, llbc: &Llbc) -> Option<(u64, u64)> {
+    let layout = td.layout_for_target(llbc, &std::env::var("TARGET").unwrap_or_default())?;
+    Some((layout.size?, layout.align?))
+}
+
 /// Leaves of by-value struct `td`, relative to `td`.
 ///
 /// `instantiated` is the use-site type of `td` (generic arguments
@@ -8791,90 +8871,243 @@ pub(in crate::front::mir) fn collect_by_value_struct_leaves(
     raw_alloc_flavor_structs: &std::collections::HashSet<String>,
     struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
 ) -> Vec<InlineLeaf> {
-    let TypeDeclKind::Struct(fields) = &td.kind else {
-        return Vec::new();
-    };
-    let (owner_root, owner_id) = struct_copy_owner_keys(td, tombstoned);
-    let owner_node = tyref_node(instantiated, llbc).and_then(|n| strip_ty_wrappers(n, llbc));
-    let transparent_payload_idx =
-        tyref_transparent_nonzst_field(instantiated, llbc).map(|(idx, _)| idx);
-    let mut leaves = Vec::new();
-    for (i, f) in fields.iter().enumerate() {
-        let name = f
-            .name
-            .clone()
-            .unwrap_or_else(|| majit_charon_reader::ullbc::positional_field_name(i));
-        let field_ty = owner_node
-            .and_then(|owner| substitute_spill_typevars(&f.ty, owner, llbc))
-            .unwrap_or_else(|| clone_tyref(&f.ty));
-        if tyref_is_void_zst(&field_ty, llbc)
-            && !tyref_keeps_empty_class_instance(&field_ty, llbc, tombstoned)
-        {
-            continue;
+    fn walk(
+        td: &TypeDecl,
+        instantiated: &TyRef,
+        llbc: &Llbc,
+        tombstoned: &std::collections::HashSet<String>,
+        gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
+        raw_alloc_flavor_structs: &std::collections::HashSet<String>,
+        struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
+    ) -> Option<Vec<InlineLeaf>> {
+        let TypeDeclKind::Struct(fields) = &td.kind else {
+            return None;
+        };
+        // A `repr(transparent)` wrapper has field offsets but may omit
+        // size/align (`transparent_unique_field_decl`); `heaptracker.all_fielddescrs`
+        // still walks the instantiated payload. Ordinary structs stay fail-closed.
+        if !td.is_repr_transparent() {
+            type_decl_size_align(td, llbc)?;
         }
-        if tyref_pair_field_kind(&field_ty, llbc).is_some() {
-            let len = pair_len_field_name(&name);
-            for fname in [name, len] {
-                leaves.push(InlineLeaf {
-                    field: FieldDescriptor::new(fname, Some(owner_root.clone()))
-                        .with_owner_id(Some(owner_id))
-                        .with_base_is_deref(false),
-                    super_path: String::new(),
-                    ty: ValueType::Unsigned,
-                });
+        let (owner_root, owner_id) = struct_copy_owner_keys(td, tombstoned);
+        let owner_node = tyref_node(instantiated, llbc).and_then(|n| strip_ty_wrappers(n, llbc));
+        let transparent_payload_idx =
+            tyref_transparent_nonzst_field(instantiated, llbc).map(|(idx, _)| idx);
+        let mut leaves = Vec::new();
+        for (i, f) in fields.iter().enumerate() {
+            let name = f
+                .name
+                .clone()
+                .unwrap_or_else(|| majit_charon_reader::ullbc::positional_field_name(i));
+            let field_ty = owner_node
+                .and_then(|owner| substitute_spill_typevars(&f.ty, owner, llbc))
+                .unwrap_or_else(|| clone_tyref(&f.ty));
+            if tyref_is_void_zst(&field_ty, llbc)
+                && !tyref_keeps_empty_class_instance(&field_ty, llbc, tombstoned)
+            {
+                continue;
             }
-            continue;
-        }
-        if let Some(nested) = tyref_by_value_struct_decl(
-            &field_ty,
-            llbc,
-            tombstoned,
-            gc_struct_ids,
-            raw_alloc_flavor_structs,
-            struct_fields,
-        ) {
-            // `heaptracker.all_fielddescrs`: by-value nesting is finite (a
-            // self-containing by-value struct is impossible), so there is no
-            // cutoff.
-            let nested_leaves = collect_by_value_struct_leaves(
-                nested,
+            // `repr(transparent)`: the unique non-ZST field shares the wrapper's
+            // address, so its offset is 0 even when Charon records no layout.
+            let field_offset = if td.is_repr_transparent() {
+                0
+            } else {
+                type_decl_struct_field_offset(td, llbc, i)?
+            };
+            if tyref_pair_field_kind(&field_ty, llbc).is_some() {
+                let word_ty = usize_tyref();
+                let (size, align) = inline_leaf_size_align(
+                    &word_ty,
+                    llbc,
+                    gc_struct_ids,
+                    raw_alloc_flavor_structs,
+                )?;
+                for (fname, offset) in [
+                    (name.clone(), field_offset),
+                    (pair_len_field_name(&name), field_offset.checked_add(size)?),
+                ] {
+                    leaves.push(InlineLeaf {
+                        field: FieldDescriptor::new(fname, Some(owner_root.clone()))
+                            .with_owner_id(Some(owner_id))
+                            .with_base_is_deref(false),
+                        super_path: String::new(),
+                        ty: ValueType::Unsigned,
+                        source_ty: clone_tyref(&word_ty),
+                        offset,
+                        size,
+                        align,
+                    });
+                }
+                continue;
+            }
+            if let Some(nested) = tyref_by_value_struct_decl(
                 &field_ty,
                 llbc,
                 tombstoned,
                 gc_struct_ids,
                 raw_alloc_flavor_structs,
                 struct_fields,
-            );
-            if transparent_payload_idx == Some(i) {
-                leaves.extend(nested_leaves);
+            ) {
+                let nested_leaves = walk(
+                    nested,
+                    &field_ty,
+                    llbc,
+                    tombstoned,
+                    gc_struct_ids,
+                    raw_alloc_flavor_structs,
+                    struct_fields,
+                )?;
+                if transparent_payload_idx == Some(i) {
+                    leaves.extend(nested_leaves);
+                    continue;
+                }
+                let container_field = FieldDescriptor::new(name, Some(owner_root.clone()))
+                    .with_owner_id(Some(owner_id))
+                    .with_base_is_deref(false);
+                for leaf in nested_leaves {
+                    leaves.push(nest_inline_leaf(
+                        &container_field,
+                        field_offset == 0,
+                        field_offset,
+                        &leaf,
+                    ));
+                }
                 continue;
             }
-            let at_offset_zero = type_decl_struct_field_offset(td, llbc, i) == Some(0);
-            let container_field = FieldDescriptor::new(name, Some(owner_root.clone()))
-                .with_owner_id(Some(owner_id))
-                .with_base_is_deref(false);
-            for leaf in nested_leaves {
-                leaves.push(nest_inline_leaf(&container_field, at_offset_zero, &leaf));
-            }
-            continue;
+            let (size, align) =
+                inline_leaf_size_align(&field_ty, llbc, gc_struct_ids, raw_alloc_flavor_structs)?;
+            leaves.push(InlineLeaf {
+                field: FieldDescriptor::new(name, Some(owner_root.clone()))
+                    .with_owner_id(Some(owner_id))
+                    .with_base_is_deref(false)
+                    .with_inline_vec(field_ty_is_inline_vec(&field_ty, llbc)),
+                super_path: String::new(),
+                ty: tyref_to_attr_value_type_for_struct_field(
+                    &field_ty,
+                    td,
+                    llbc,
+                    gc_struct_ids,
+                    raw_alloc_flavor_structs,
+                    struct_fields,
+                ),
+                source_ty: field_ty,
+                offset: field_offset,
+                size,
+                align,
+            });
         }
-        leaves.push(InlineLeaf {
-            field: FieldDescriptor::new(name, Some(owner_root.clone()))
-                .with_owner_id(Some(owner_id))
-                .with_base_is_deref(false)
-                .with_inline_vec(field_ty_is_inline_vec(&field_ty, llbc)),
-            super_path: String::new(),
-            ty: tyref_to_attr_value_type_for_struct_field(
-                &field_ty,
-                td,
-                llbc,
-                gc_struct_ids,
-                raw_alloc_flavor_structs,
-                struct_fields,
-            ),
-        });
+        Some(leaves)
     }
-    leaves
+
+    walk(
+        td,
+        instantiated,
+        llbc,
+        tombstoned,
+        gc_struct_ids,
+        raw_alloc_flavor_structs,
+        struct_fields,
+    )
+    .unwrap_or_default()
+}
+
+/// One inlined by-value struct payload on a reference-enum variant.
+/// Declaration-ordered and exact-keyed (`owner`, `field`); not a side table.
+#[derive(Clone)]
+pub(in crate::front::mir) struct InlineVariantField {
+    pub owner: String,
+    pub owner_is_gc: bool,
+    pub field: String,
+    pub payload_offset: u64,
+    pub payload_ty: TyRef,
+}
+
+/// A physical leaf that is a GC pointer (`lltype.GcStruct` field,
+/// `rstr` `STR`, or `STRINGBUILDERPTR`). `heaptracker.all_fielddescrs`
+/// does not recurse into Ptr; inlining such a leaf into another STRUCT
+/// drops the pointer `backendopt/malloc.py` keeps when the aggregate
+/// is passed to a call that is not inlined.
+fn inline_leaf_holds_gc_pointer(
+    leaf: &crate::model::InlineLeaf,
+    llbc: &Llbc,
+    tombstoned: &std::collections::HashSet<String>,
+    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
+    raw_alloc_flavor_structs: &std::collections::HashSet<String>,
+) -> bool {
+    match &leaf.ty {
+        ValueType::Str | ValueType::StringBuilder | ValueType::Ref(Some(_)) => true,
+        _ => gc_ref_pointer(
+            &leaf.source_ty,
+            llbc,
+            tombstoned,
+            gc_struct_ids,
+            0,
+            raw_alloc_flavor_structs,
+            None,
+        ),
+    }
+}
+
+fn struct_decl_has_gc_pointer_leaf(
+    nested: &TypeDecl,
+    ty: &TyRef,
+    llbc: &Llbc,
+    tombstoned: &std::collections::HashSet<String>,
+    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
+    raw_alloc_flavor_structs: &std::collections::HashSet<String>,
+) -> bool {
+    collect_by_value_struct_leaves(
+        nested,
+        ty,
+        llbc,
+        tombstoned,
+        gc_struct_ids,
+        raw_alloc_flavor_structs,
+        None,
+    )
+    .iter()
+    .any(|leaf| {
+        inline_leaf_holds_gc_pointer(
+            leaf,
+            llbc,
+            tombstoned,
+            gc_struct_ids,
+            raw_alloc_flavor_structs,
+        )
+    })
+}
+
+/// Whether a named struct carries a GC-pointer leaf.
+///
+/// `backendopt/malloc.py` materializes that struct (`New` + `setfield`)
+/// when it is a separate value passed to a call — a variant payload.
+/// A field of another GcStruct still inlines (`heaptracker.all_fielddescrs`).
+/// A declared `lltype.GcStruct` still inlines as `rclass` `super`.
+pub(in crate::front::mir) fn by_value_struct_has_gc_pointer_leaf(
+    ty: &TyRef,
+    llbc: &Llbc,
+    tombstoned: &std::collections::HashSet<String>,
+    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
+    raw_alloc_flavor_structs: &std::collections::HashSet<String>,
+) -> bool {
+    let Some(nested) = tyref_by_value_struct_decl(
+        ty,
+        llbc,
+        tombstoned,
+        gc_struct_ids,
+        raw_alloc_flavor_structs,
+        None,
+    ) else {
+        return false;
+    };
+    struct_decl_has_gc_pointer_leaf(
+        nested,
+        ty,
+        llbc,
+        tombstoned,
+        gc_struct_ids,
+        raw_alloc_flavor_structs,
+    )
 }
 
 /// Leaves of `owner.field` when that field is an inlined by-value struct.
@@ -8886,15 +9119,97 @@ pub(in crate::front::mir) fn collect_by_value_struct_leaves(
 /// `typeptr`-like header words are ordinary leaves: this is a copy of an
 /// existing value, not an allocation. A deeper by-value sub-struct's
 /// leaves peel leading offset-0 hops (`nest_inline_leaf`).
-pub(in crate::front::mir) fn inline_struct_field_leaves(
+///
+/// Variant payloads are an exact `InlineVariantField` lookup first
+/// (`tyref_by_value_struct_decl`); a miss falls through to the owner's
+/// TypeDecl field. `heaptracker.all_fielddescrs` emits the leaves, never
+/// the containing Struct field. A variant-payload nested struct whose
+/// leaves include a GC pointer is not expanded (`backendopt/malloc.py`);
+/// an owner TypeDecl field of that shape still inlines.
+pub(in crate::front::mir) fn expand_inline_field(
     llbc: &Llbc,
     tombstoned: &std::collections::HashSet<String>,
     gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
+    raw_alloc_flavor_structs: &std::collections::HashSet<String>,
+    variant_fields: &[InlineVariantField],
     owner: &str,
     field_name: &str,
-    raw_alloc_flavor_structs: &std::collections::HashSet<String>,
     struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
 ) -> crate::model::InlineFieldShape {
+    if let Some(spec) = variant_fields
+        .iter()
+        .find(|spec| spec.owner == owner && spec.field == field_name)
+    {
+        match tyref_by_value_struct_shape(
+            &spec.payload_ty,
+            llbc,
+            tombstoned,
+            gc_struct_ids,
+            raw_alloc_flavor_structs,
+            struct_fields,
+        ) {
+            ByValueStructShape::NotInline => return crate::model::InlineFieldShape::NotInline,
+            ByValueStructShape::Unknown => return crate::model::InlineFieldShape::Unknown,
+            ByValueStructShape::Struct(nested) => {
+                // A declared GcStruct inlines only as the first field of another
+                // GcStruct (`lltype.GcStruct` / `rclass` `super`). A struct whose
+                // leaves include a GC pointer is not inlined (`backendopt/malloc.py`).
+                if gc_struct_ids.contains(&struct_id_for_type_decl(nested)) {
+                    if !(spec.owner_is_gc && spec.payload_offset == 0) {
+                        return crate::model::InlineFieldShape::NotInline;
+                    }
+                } else {
+                    let Some(node) = tyref_node(&spec.payload_ty, llbc)
+                        .and_then(|node| strip_ty_indirections(node, llbc))
+                    else {
+                        return crate::model::InlineFieldShape::Unknown;
+                    };
+                    if declared_raw_adt_node(
+                        node,
+                        llbc,
+                        gc_struct_ids,
+                        no_immutable_fields(),
+                        raw_alloc_flavor_structs,
+                    )
+                    .is_none()
+                    {
+                        return crate::model::InlineFieldShape::NotInline;
+                    }
+                    if struct_decl_has_gc_pointer_leaf(
+                        nested,
+                        &spec.payload_ty,
+                        llbc,
+                        tombstoned,
+                        gc_struct_ids,
+                        raw_alloc_flavor_structs,
+                    ) {
+                        return crate::model::InlineFieldShape::NotInline;
+                    }
+                }
+                let (size, align) = type_decl_size_align(nested, llbc).unwrap_or((0, 0));
+                let leaves = collect_by_value_struct_leaves(
+                    nested,
+                    &spec.payload_ty,
+                    llbc,
+                    tombstoned,
+                    gc_struct_ids,
+                    raw_alloc_flavor_structs,
+                    struct_fields,
+                );
+                if leaves.is_empty() {
+                    return crate::model::InlineFieldShape::NotInline;
+                }
+                return crate::model::InlineFieldShape::Inline(crate::model::InlineStructExpansion {
+                    offset_zero: Some(spec.payload_offset == 0),
+                    offset: spec.payload_offset,
+                    size,
+                    align,
+                    owner_is_gc: spec.owner_is_gc,
+                    leaves,
+                });
+            }
+        }
+    }
     inline_struct_field_leaves_for_ty(
         llbc,
         tombstoned,
@@ -8907,7 +9222,7 @@ pub(in crate::front::mir) fn inline_struct_field_leaves(
     )
 }
 
-/// Same as [`inline_struct_field_leaves`], with an optional use-site
+/// Same as [`expand_inline_field`]'s TypeDecl path, with an optional use-site
 /// field type. `None` keeps the declaration type (ordinary copy path).
 /// The interior ITEM path passes the substituted field type of the
 /// instantiated ITEM (`tyref_subst_bound_typevar` /
@@ -8966,13 +9281,21 @@ pub(in crate::front::mir) fn inline_struct_field_leaves_for_ty(
         ByValueStructShape::NotInline => crate::model::InlineFieldShape::NotInline,
         ByValueStructShape::Unknown => crate::model::InlineFieldShape::Unknown,
         ByValueStructShape::Struct(nested) => {
-            let offset_zero = match type_decl_struct_field_offset(td, llbc, field_idx) {
+            let offset = type_decl_struct_field_offset(td, llbc, field_idx);
+            let offset_zero = match offset {
                 Some(0) => Some(true),
                 Some(_) => Some(false),
                 None => None,
             };
+            let (size, align) = type_decl_size_align(nested, llbc).unwrap_or((0, 0));
+            let owner_id = struct_id_for_type_decl(td);
+            let owner_is_gc = struct_id_is_declared_gc(gc_struct_ids, owner_id, owner);
             crate::model::InlineFieldShape::Inline(crate::model::InlineStructExpansion {
                 offset_zero,
+                offset: offset.unwrap_or(0),
+                size,
+                align,
+                owner_is_gc,
                 leaves: collect_by_value_struct_leaves(
                     nested,
                     field_ty,
@@ -10130,7 +10453,7 @@ fn one_word_handle_field_spelling(
 ///
 /// `celldict.py` `erase({})` stores the dicttable itself; `ModuleDictStorage`
 /// is a no-op alias of that `RDict` (`heaptracker.py all_fielddescrs` /
-/// `inline_struct_field_leaves`). A pointer-shaped payload is a GC handle
+/// `expand_inline_field`). A pointer-shaped payload is a GC handle
 /// (`PyError.0` is `*mut PyErrorObject`) and keeps the wrapper's own field.
 /// A compiler env (`TypeDeclSrc::Closure`) is a struct of its upvars,
 /// even when rustc emits a one-field `repr(transparent)` layout around
