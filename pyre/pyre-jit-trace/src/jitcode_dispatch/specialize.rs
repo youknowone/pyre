@@ -6980,14 +6980,16 @@ pub(crate) fn try_walker_specialize_subscr<Sym: WalkSym>(
     )? {
         Some(DispatchOutcome::SubReturn {
             result: Some(boxed),
+            result_concrete,
         }) => {
-            write_no_driver_finishframe_dest(
+            write_no_driver_finishframe_dest_with_concrete(
                 ctx,
                 op_pc,
                 no_driver_finishframe_latch(ctx, op_pc),
                 dst,
                 dst_bank,
                 boxed,
+                result_concrete,
             )?;
             Ok(Some(DispatchOutcome::Continue))
         }
@@ -7384,8 +7386,10 @@ fn descend_named_cell_helper<Sym: WalkSym>(
     };
     let result =
         match promote_published_null_return_since(ctx, walk_outcome, op_pc, exc_before_subwalk)? {
-            DispatchOutcome::SubReturn { result } => finish_inline_callee_return(ctx, result)
-                .ok_or(DispatchError::UnexpectedVoidSubReturn { pc: op_pc })?,
+            DispatchOutcome::SubReturn { result, .. } => {
+                finish_inline_callee_return(ctx, result)
+                    .ok_or(DispatchError::UnexpectedVoidSubReturn { pc: op_pc })?
+            }
             raised @ DispatchOutcome::SubRaise { .. } => {
                 let _ = raised;
                 return Ok(None);
@@ -7852,6 +7856,7 @@ fn emit_int_ovf_to_long<Sym: WalkSym>(
     lhs_obj: pyre_object::PyObjectRef,
     rhs_obj: pyre_object::PyObjectRef,
     dst: usize,
+    dst_bank: char,
 ) -> Result<Option<DispatchOutcome>, DispatchError> {
     use pyre_interpreter::bytecode::BinaryOperator as B;
     use pyre_interpreter::objspace::descroperation as desc;
@@ -7942,17 +7947,21 @@ fn emit_int_ovf_to_long<Sym: WalkSym>(
         boxed,
         majit_ir::Value::Ref(majit_ir::GcRef(boxed_obj as usize)),
     );
-    // `do_residual_call` / `make_result_of_lastop` write the result
-    // register before `generate_guard(GUARD_NO_EXCEPTION)`. The
-    // after-residual `-live-` names this dest; a multi-frame snapshot
-    // that finds `OpRef::NONE` there raises
-    // `LoopBearingCalleeInlineUnsupported`.
-    write_ref_reg(ctx, op_pc, dst, boxed, ConcreteValue::Ref(boxed_obj))?;
+    // `make_result_of_lastop` before `handle_possible_exception`
+    // (`pyjitpl.py execute_varargs`). This fold leaves no helper frame, so
+    // the caller-level call is the op whose result the guard publishes, and
+    // that result is the boxed `W_LongObject`. The guard is captured with
+    // `after_residual_call` and resumes at the trailing `-live-` after the
+    // CALL (the structural after-residual marker; this site does not set
+    // `live_after_jit_pc`), where the dst is live. The box is a virtual
+    // (NEW_WITH_VTABLE + SETFIELD only) and the exception path never reads it.
+    make_result_of_lastop(ctx, op_pc, dst, dst_bank, boxed)?;
     if raw.inline_const_to_value().is_none() {
         walker_emit_guard_with_snapshot(ctx, op_pc, OpCode::GuardNoException, &[])?;
     }
     Ok(Some(DispatchOutcome::SubReturn {
         result: Some(boxed),
+        result_concrete: super::concrete_from_recorded_opref(ctx, boxed),
     }))
 }
 
@@ -8097,7 +8106,7 @@ fn try_emit_exact_int_binop_after_overlay<Sym: WalkSym>(
                 .map(|pin| pin.get().0 as pyre_object::PyObjectRef)
                 .unwrap_or(rhs_obj);
             return emit_int_ovf_to_long(
-                ctx, op_pc, opcode, lhs_raw, rhs_raw, la, rb, lhs_obj, rhs_obj, dst,
+                ctx, op_pc, opcode, lhs_raw, rhs_raw, la, rb, lhs_obj, rhs_obj, dst, dst_bank,
             );
         }
         if !raw.is_constant() {
@@ -8126,6 +8135,7 @@ fn try_emit_exact_int_binop_after_overlay<Sym: WalkSym>(
     let _ = (dst, dst_bank);
     Ok(Some(DispatchOutcome::SubReturn {
         result: Some(boxed),
+        result_concrete: super::concrete_from_recorded_opref(ctx, boxed),
     }))
 }
 
@@ -8308,9 +8318,12 @@ fn try_walker_orthodox_list_getitem<Sym: WalkSym>(
         }
         Ok((walk_outcome, _)) => {
             match in_place_helper_finish(ctx, walk_outcome, op_pc, exc_before)? {
-                InPlaceHelperFinish::Returned(boxed) => Ok(Some(DispatchOutcome::SubReturn {
-                    result: Some(boxed),
-                })),
+                InPlaceHelperFinish::Returned(boxed, result_concrete) => {
+                    Ok(Some(DispatchOutcome::SubReturn {
+                        result: Some(boxed),
+                        result_concrete,
+                    }))
+                }
                 InPlaceHelperFinish::Raised(raised) => Ok(Some(raised)),
                 InPlaceHelperFinish::Other => {
                     ctx.trace_ctx.cut_trace_with_snapshots(pre_fold_pos);
@@ -8867,11 +8880,11 @@ fn run_prepared_orthodox_descent_cut<Sym: WalkSym>(
             return Err(error);
         }
     };
-    let result =
+    let (result, result_concrete) =
         match promote_published_null_return_since(ctx, walk_outcome, op_pc, exc_before_subwalk)? {
             // Void helpers (`opimpl_residual_call_*_v`) have no dst
             // register; `write_residual_call_result_to_dst` no-ops `'v'`.
-            DispatchOutcome::SubReturn { result: None } if dst_bank == 'v' => {
+            DispatchOutcome::SubReturn { result: None, .. } if dst_bank == 'v' => {
                 let _ = finish_inline_callee_return(ctx, None);
                 // Callers that pass `boxed_out` check after the result is
                 // delivered (`finishframe` / `make_result_of_lastop`, then
@@ -8888,8 +8901,14 @@ fn run_prepared_orthodox_descent_cut<Sym: WalkSym>(
                 }
                 return Ok(Some(DispatchOutcome::Continue));
             }
-            DispatchOutcome::SubReturn { result } => finish_inline_callee_return(ctx, result)
-                .ok_or(DispatchError::UnexpectedVoidSubReturn { pc: op_pc })?,
+            DispatchOutcome::SubReturn {
+                result,
+                result_concrete,
+            } => (
+                finish_inline_callee_return(ctx, result)
+                    .ok_or(DispatchError::UnexpectedVoidSubReturn { pc: op_pc })?,
+                result_concrete,
+            ),
             // `front::result_exc::fuse_kind_ctor_raise` removes the Rust
             // `PyError` aggregate from supported literal-message raise paths and
             // materialises the interpreter's `W_BaseException` through one opaque
@@ -8906,16 +8925,24 @@ fn run_prepared_orthodox_descent_cut<Sym: WalkSym>(
         // `residual_dest_written` must stay clear for an abort to resume at
         // that CALL.
         if dst_bank != 'v' {
-            write_residual_call_result_to_dst(ctx, op_pc, dst, dst_bank, result)?;
+            super::residual_call::write_call_result_to_dst_with_concrete(
+                ctx,
+                op_pc,
+                dst,
+                dst_bank,
+                result,
+                result_concrete,
+            )?;
         }
     } else {
-        write_no_driver_finishframe_dest(
+        write_no_driver_finishframe_dest_with_concrete(
             ctx,
             op_pc,
             no_driver_finishframe_latch(ctx, op_pc),
             dst,
             dst_bank,
             result,
+            result_concrete,
         )?;
     }
     if let Some(slot) = boxed_out {
@@ -9070,7 +9097,7 @@ pub(crate) fn try_walker_orthodox_finditem_str_named<Sym: WalkSym>(
 /// The recorded helper body is not cut. `Returned` is `finishframe` /
 /// `make_result_of_lastop`.
 enum InPlaceHelperFinish {
-    Returned(OpRef),
+    Returned(OpRef, ConcreteValue),
     Raised(DispatchOutcome),
     Other,
 }
@@ -9084,10 +9111,11 @@ fn in_place_helper_finish<Sym: WalkSym>(
     match promote_published_null_return_since(ctx, walk_outcome, op_pc, exc_before)? {
         DispatchOutcome::SubReturn {
             result: Some(boxed),
+            result_concrete,
         } => {
             let result = finish_inline_callee_return(ctx, Some(boxed))
                 .ok_or(DispatchError::UnexpectedVoidSubReturn { pc: op_pc })?;
-            Ok(InPlaceHelperFinish::Returned(result))
+            Ok(InPlaceHelperFinish::Returned(result, result_concrete))
         }
         raised @ DispatchOutcome::SubRaise { .. } => Ok(InPlaceHelperFinish::Raised(raised)),
         _ => Ok(InPlaceHelperFinish::Other),
@@ -10351,7 +10379,18 @@ pub(crate) fn try_walker_orthodox_binary_op<Sym: WalkSym>(
     // `_ovf_zer` is recorded after this descent for `//` / `%`, so those
     // tags stay off dest-write until that pair lives in the helper body.
     let dest_write = !matches!(plain, B::FloorDivide | B::Remainder);
-    let Some(prep) = prepare_orthodox_descent(ctx, op_pc, &BINARY_OP_DESCENT) else {
+    // `pyjitpl.py perform_call` pauses the caller after its CALL; the
+    // helper's return is written by `make_result_of_lastop`. A direct
+    // result must keep that caller on the numbered frame stack instead of
+    // pairing a CALL-entry caller with already-resumed helper sections.
+    let helper_return = if dest_write {
+        HelperReturn::CallResult
+    } else {
+        HelperReturn::Converted
+    };
+    let Some(prep) =
+        prepare_orthodox_descent_with_return(ctx, op_pc, &BINARY_OP_DESCENT, helper_return)
+    else {
         return Ok(None);
     };
     let outcome = run_prepared_orthodox_descent_cut(
@@ -10984,14 +11023,15 @@ fn try_walker_orthodox_str_getitem<Sym: WalkSym>(
         Err(error) => return Err(error),
     };
     match in_place_helper_finish(ctx, walk_outcome, op_pc, exc_before)? {
-        InPlaceHelperFinish::Returned(result) => {
-            write_no_driver_finishframe_dest(
+        InPlaceHelperFinish::Returned(result, result_concrete) => {
+            write_no_driver_finishframe_dest_with_concrete(
                 ctx,
                 op_pc,
                 no_driver_finishframe_latch(ctx, op_pc),
                 dst,
                 dst_bank,
                 result,
+                result_concrete,
             )?;
             Ok(Some(DispatchOutcome::Continue))
         }
@@ -11117,14 +11157,15 @@ pub(crate) fn try_walker_orthodox_bytes_getitem<Sym: WalkSym>(
         Err(error) => return Err(error),
     };
     match in_place_helper_finish(ctx, walk_outcome, op_pc, exc_before)? {
-        InPlaceHelperFinish::Returned(result) => {
-            write_no_driver_finishframe_dest(
+        InPlaceHelperFinish::Returned(result, result_concrete) => {
+            write_no_driver_finishframe_dest_with_concrete(
                 ctx,
                 op_pc,
                 no_driver_finishframe_latch(ctx, op_pc),
                 dst,
                 dst_bank,
                 result,
+                result_concrete,
             )?;
             Ok(Some(DispatchOutcome::Continue))
         }
@@ -11267,19 +11308,26 @@ fn try_walker_orthodox_frame_locals_getitem<Sym: WalkSym>(
         }
         Err(error) => return Err(error),
     };
-    let result = match walk_outcome {
-        DispatchOutcome::SubReturn { result } => finish_inline_callee_return(ctx, result)
-            .ok_or(DispatchError::UnexpectedVoidSubReturn { pc: op_pc })?,
+    let (result, result_concrete) = match walk_outcome {
+        DispatchOutcome::SubReturn {
+            result,
+            result_concrete,
+        } => (
+            finish_inline_callee_return(ctx, result)
+                .ok_or(DispatchError::UnexpectedVoidSubReturn { pc: op_pc })?,
+            result_concrete,
+        ),
         _ => return decline_frame_locals_getitem(ctx, pre_fold_pos, exc_before),
     };
     ctx.restore_last_exc_value(exc_before.0, exc_before.1);
-    write_no_driver_finishframe_dest(
+    write_no_driver_finishframe_dest_with_concrete(
         ctx,
         op_pc,
         no_driver_finishframe_latch(ctx, op_pc),
         dst,
         dst_bank,
         result,
+        result_concrete,
     )?;
     Ok(Some(()))
 }
@@ -11422,7 +11470,7 @@ fn try_walker_orthodox_frame_locals_setitem<Sym: WalkSym>(
         Err(error) => return Err(error),
     };
     match walk_outcome {
-        DispatchOutcome::SubReturn { result } => {
+        DispatchOutcome::SubReturn { result, .. } => {
             let _ = finish_inline_callee_return(ctx, result);
         }
         DispatchOutcome::Continue => {}
@@ -11558,11 +11606,21 @@ pub(crate) fn try_walker_orthodox_list_iter_next<Sym: WalkSym>(
         }
     };
     let pending = pending.take().or_else(take_pending_foriter_consume::<Sym>);
-    let result = match walk_outcome {
-        DispatchOutcome::SubReturn { result } => finish_inline_callee_return(ctx, result)
-            .ok_or(DispatchError::UnexpectedVoidSubReturn { pc: op_pc })?,
+    let (result, result_concrete) = match walk_outcome {
+        DispatchOutcome::SubReturn {
+            result,
+            result_concrete,
+        } => (
+            finish_inline_callee_return(ctx, result)
+                .ok_or(DispatchError::UnexpectedVoidSubReturn { pc: op_pc })?,
+            result_concrete,
+        ),
         _ => return Err(DispatchError::UnexpectedVoidSubReturn { pc: op_pc }),
     };
+    if let ConcreteValue::Ref(obj) = result_concrete {
+        ctx.trace_ctx
+            .set_opref_concrete(result, majit_ir::Value::Ref(majit_ir::GcRef(obj as usize)));
+    }
     let _ = (iter_pin, seq_pin);
     let Some(pending) = pending else {
         return Ok(Some(result));
@@ -14026,7 +14084,12 @@ pub(crate) fn try_walker_specialize_sys_getframe<Sym: WalkSym>(
         let raw_is_vref = unsafe {
             majit_metainterp::virtualref::ptr_is_virtual_ref(raw_ptr as majit_gc::header::GCREF)
         };
-        let (next_op, next_ptr) = if raw_is_vref {
+        let (next_op, next_ptr) = if raw_is_vref || raw_ptr as usize != standard_vable_ptr {
+            // `virtualref.py force_virtual_if_necessary` performs its typeptr
+            // test at runtime. A plain frame observed while recording can be
+            // a JitVirtualRef on a later entry, so every nonstandard hop
+            // records the force operation. `optimize_JIT_FORCE_VIRTUAL`
+            // folds it when the optimizer proves the reference virtual.
             // `_do_jit_force_virtual` (`pyjitpl.py`) returns the standard
             // virtualizable or None; a non-standard vref is
             // `do_residual_call` / `jit_force_virtual`. A live pair still
@@ -14036,9 +14099,13 @@ pub(crate) fn try_walker_specialize_sys_getframe<Sym: WalkSym>(
             // that list (`virtualref.py` `virtual_ref_finish`); residual
             // force returns that pointer and there is no virtual box.
             let live_pair = ctx.trace_ctx.live_virtualref_pair_for_ptr(raw_ptr as usize);
-            let referent = unsafe {
-                majit_metainterp::virtualref::vref_forced(raw_ptr as majit_gc::header::GCREF)
-                    as *mut pyre_interpreter::PyFrame
+            let referent = if raw_is_vref {
+                unsafe {
+                    majit_metainterp::virtualref::vref_forced(raw_ptr as majit_gc::header::GCREF)
+                        as *mut pyre_interpreter::PyFrame
+                }
+            } else {
+                std::ptr::null_mut()
             };
             let tracked_virtual = live_pair.map(|pair| pair.0).or_else(|| {
                 if referent.is_null() {
@@ -14079,12 +14146,25 @@ pub(crate) fn try_walker_specialize_sys_getframe<Sym: WalkSym>(
                 majit_ir::Value::Ref(majit_ir::GcRef(next_ptr as usize)),
             );
             ctx.trace_ctx.record_guard(OpCode::GuardNotForced, &[]);
-            walker_capture_snapshot_for_last_guard(ctx, op.pc)?;
+            // This force is inside the existing getframe trace, before the
+            // enclosing CALL has produced its result. The ordinary
+            // `pyjitpl.py do_residual_call` after-call image would skip that
+            // CALL with the builtin function still in its result register.
+            // Keep the CALL-entry image here; forcing an already forced
+            // reference is an identity (`virtualref.py force_virtual`).
+            // Once getframe has its own generated JitCode, its helper frame
+            // can carry the after-force continuation instead.
+            walker_capture_snapshot_for_last_guard_impl(
+                ctx,
+                op.pc,
+                false,
+                GuardCaptureScope::default(),
+            )?;
             match tracked_virtual {
                 Some(virtual_op) => (virtual_op, next_ptr),
                 None => (forced_op, next_ptr),
             }
-        } else if raw_ptr as usize == standard_vable_ptr {
+        } else {
             // `_do_jit_force_virtual`: the standard virtualizable identity
             // short-circuits before residual-call preparation.  Heapcache
             // normally gives us the same OpRef; keep the runtime proof for an
@@ -14093,15 +14173,6 @@ pub(crate) fn try_walker_specialize_sys_getframe<Sym: WalkSym>(
                 walker_guard_stamped_ptr_eq(ctx, op.pc, raw_op, standard_vable_op)?;
             }
             (standard_vable_op, raw_ptr)
-        } else {
-            // Non-vref heap ancestor. `getnextframe_nohidden`
-            // (`executioncontext.py`) calls `f_backref()`; `force_vref` on a
-            // non-vref returns the pointer (`executioncontext.rs`
-            // `force_vref`). `_do_jit_force_virtual` (`pyjitpl.py`) only
-            // short-circuits the standard virtualizable — a heap frame is
-            // the hop result. Residual `getframe` is `CALL_MAY_FORCE` and
-            // `force_pyframe`s this portal (`vm.py` `getframe`).
-            (raw_op, raw_ptr)
         };
         if next_ptr.is_null() || unsafe { (*next_ptr).hide() } {
             unreachable!("the pre-emission frame-chain census accepted this hop")
@@ -17635,7 +17706,7 @@ pub(crate) fn orthodox_list_append_commit<Sym: WalkSym>(
         }
     };
     match walk_outcome {
-        DispatchOutcome::SubReturn { result } => {
+        DispatchOutcome::SubReturn { result, .. } => {
             if finish_inline_callee_return(ctx, result).is_some() {
                 return Err(DispatchError::UnexpectedNonVoidSubReturn { pc: op.pc });
             }
@@ -17943,16 +18014,22 @@ pub(crate) fn orthodox_list_pop_commit<Sym: WalkSym>(
         }
     };
 
-    let result = match walk_outcome {
-        DispatchOutcome::SubReturn { result } => finish_inline_callee_return(ctx, result)
-            .ok_or(DispatchError::UnexpectedVoidSubReturn { pc: op.pc })?,
+    let (result, result_concrete) = match walk_outcome {
+        DispatchOutcome::SubReturn {
+            result,
+            result_concrete,
+        } => (
+            finish_inline_callee_return(ctx, result)
+                .ok_or(DispatchError::UnexpectedVoidSubReturn { pc: op.pc })?,
+            result_concrete,
+        ),
         _ => return Err(DispatchError::UnexpectedVoidSubReturn { pc: op.pc }),
     };
     // The Integer arm commits `ll_list_int_set_len` before it boxes, so a guard
     // recorded after that store would resume at this CALL boundary and pop a
     // second time. Consume re-checks after dest-write; failing then ends the
     // walk rather than residualizing a list the body already shrunk.
-    write_residual_call_result_to_dst(ctx, op.pc, dst, 'r', result)?;
+    write_call_result_to_dst_with_concrete(ctx, op.pc, dst, 'r', result, result_concrete)?;
     let pending = pending.take().or_else(take_pending_helper_consume::<Sym>);
     if let Some(pending) = pending {
         apply_pending_helper_consume(ctx, pending)?;
@@ -19994,7 +20071,7 @@ fn try_walker_orthodox_list_setitem<Sym: WalkSym>(
         }
     };
     match walk_outcome {
-        DispatchOutcome::SubReturn { result } => {
+        DispatchOutcome::SubReturn { result, .. } => {
             // `w_list_setitem_inner` returns bool; the opcode discards it.
             let _ = result;
         }
@@ -20441,7 +20518,7 @@ pub(crate) fn try_walker_orthodox_zip_next<Sym: WalkSym>(
     };
     let pending = pending.take().or_else(take_pending_foriter_consume::<Sym>);
     let result = match walk_outcome {
-        DispatchOutcome::SubReturn { result } => finish_inline_callee_return(ctx, result)
+        DispatchOutcome::SubReturn { result, .. } => finish_inline_callee_return(ctx, result)
             .ok_or(DispatchError::UnexpectedVoidSubReturn { pc: op_pc })?,
         _ => return Err(DispatchError::UnexpectedVoidSubReturn { pc: op_pc }),
     };
@@ -20594,11 +20671,21 @@ fn try_walker_orthodox_for_iter_range_step_one<Sym: WalkSym>(
         }
     };
     let pending = pending.take().or_else(take_pending_foriter_consume::<Sym>);
-    let result = match walk_outcome {
-        DispatchOutcome::SubReturn { result } => finish_inline_callee_return(ctx, result)
-            .ok_or(DispatchError::UnexpectedVoidSubReturn { pc: op_pc })?,
+    let (result, result_concrete) = match walk_outcome {
+        DispatchOutcome::SubReturn {
+            result,
+            result_concrete,
+        } => (
+            finish_inline_callee_return(ctx, result)
+                .ok_or(DispatchError::UnexpectedVoidSubReturn { pc: op_pc })?,
+            result_concrete,
+        ),
         _ => return Err(DispatchError::UnexpectedVoidSubReturn { pc: op_pc }),
     };
+    if let ConcreteValue::Ref(obj) = result_concrete {
+        ctx.trace_ctx
+            .set_opref_concrete(result, Value::Ref(majit_ir::GcRef(obj as usize)));
+    }
     let _ = iter_pin;
     let Some(pending) = pending else {
         return Ok(Some(result));
