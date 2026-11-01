@@ -7942,6 +7942,7 @@ fn emit_int_ovf_to_long<Sym: WalkSym>(
     lhs_obj: pyre_object::PyObjectRef,
     rhs_obj: pyre_object::PyObjectRef,
     dst: usize,
+    dst_bank: char,
 ) -> Result<Option<DispatchOutcome>, DispatchError> {
     use pyre_interpreter::bytecode::BinaryOperator as B;
     use pyre_interpreter::objspace::descroperation as desc;
@@ -8032,12 +8033,15 @@ fn emit_int_ovf_to_long<Sym: WalkSym>(
         boxed,
         majit_ir::Value::Ref(majit_ir::GcRef(boxed_obj as usize)),
     );
-    // `do_residual_call` / `make_result_of_lastop` write the result
-    // register before `generate_guard(GUARD_NO_EXCEPTION)`. The
-    // after-residual `-live-` names this dest; a multi-frame snapshot
-    // that finds `OpRef::NONE` there raises
-    // `LoopBearingCalleeInlineUnsupported`.
-    write_ref_reg(ctx, op_pc, dst, boxed, ConcreteValue::Ref(boxed_obj))?;
+    // `make_result_of_lastop` before `handle_possible_exception`
+    // (`pyjitpl.py execute_varargs`). This fold leaves no helper frame, so
+    // the caller-level call is the op whose result the guard publishes, and
+    // that result is the boxed `W_LongObject`. The guard is captured with
+    // `after_residual_call` and resumes at the trailing `-live-` after the
+    // CALL (the structural after-residual marker; this site does not set
+    // `live_after_jit_pc`), where the dst is live. The box is a virtual
+    // (NEW_WITH_VTABLE + SETFIELD only) and the exception path never reads it.
+    make_result_of_lastop(ctx, op_pc, dst, dst_bank, boxed)?;
     if raw.inline_const_to_value().is_none() {
         walker_emit_guard_with_snapshot(ctx, op_pc, OpCode::GuardNoException, &[])?;
     }
@@ -8187,7 +8191,7 @@ fn try_emit_exact_int_binop_after_overlay<Sym: WalkSym>(
                 .map(|pin| pin.get().0 as pyre_object::PyObjectRef)
                 .unwrap_or(rhs_obj);
             return emit_int_ovf_to_long(
-                ctx, op_pc, opcode, lhs_raw, rhs_raw, la, rb, lhs_obj, rhs_obj, dst,
+                ctx, op_pc, opcode, lhs_raw, rhs_raw, la, rb, lhs_obj, rhs_obj, dst, dst_bank,
             );
         }
         if !raw.is_constant() {
