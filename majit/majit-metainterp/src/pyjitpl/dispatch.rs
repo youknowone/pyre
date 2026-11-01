@@ -1310,9 +1310,9 @@ pub trait JitCodeSym {
     /// resumes into this scratch frame rather than the caller's state.
     ///
     /// `None` (the default, and for state shapes carrying ref scalars whose
-    /// fresh value cannot be synthesized generically) means no portal-entry
-    /// support, so the recursive dispatcher aborts to the interpreter
-    /// fallback.
+    /// fresh value cannot be synthesized generically) means the recursive
+    /// dispatcher residual-calls the target portal runner with the opcode's
+    /// reds (`do_recursive_call`) instead of a synthesized scratch frame.
     fn recursive_fresh_entry_reds(&self) -> Option<(Vec<majit_ir::Value>, Box<dyn std::any::Any>)> {
         None
     }
@@ -2798,10 +2798,12 @@ where
     }
 
     /// pyjitpl.py: vable field descriptor lookup.  Converts a bytecode
-    /// `field_idx` to the cached `DescrRef` from `VirtualizableInfo`
-    /// and pairs it with the box operand resolved by
-    /// [`resolve_vable_box`].  Mirrors the upstream
-    /// `(struct, fielddescr)` argument tuple of
+    /// `field_idx` to the cached `DescrRef` from the VTYPE's
+    /// `VirtualizableInfo` (`warmspot.py` `vinfos[VTYPEPTR]`, recovered by
+    /// [`TraceCtx::vable_descr_owner_info`]) and pairs it with the box
+    /// operand resolved by [`resolve_vable_box`].  The descriptor is that
+    /// of the virtualizable type, not of the driver being traced.  Mirrors
+    /// the upstream `(struct, fielddescr)` argument tuple of
     /// `_opimpl_getfield_vable_*` / `_opimpl_setfield_vable_*`.
     ///
     /// Session vinfo first (`jitdriver_sd.virtualizable_info`), then the
@@ -2830,7 +2832,16 @@ where
         };
         match descr {
             Some(descr) => Some((vable_opref, descr)),
-            None => None,
+            None => {
+                let declared = if let Some(info) = ctx.virtualizable_info() {
+                    Some(info.static_field_descrs().len())
+                } else {
+                    self.current_jitdriver_vinfo(ctx)
+                        .map(|info| info.static_field_descrs().len())
+                };
+                self.report_absent_vable_descr("static field", field_idx, declared);
+                None
+            }
         }
     }
 
@@ -2843,6 +2854,32 @@ where
         ctx.metainterp_sd()
             .with_jitdriver_sd(jd, |jd| jd.virtualizable_info.clone())
             .flatten()
+    }
+
+    /// Name the reason a vable descriptor lookup declined, under
+    /// `MAJIT_VABLE_READ_PROBE`.
+    ///
+    /// Both causes — no `VirtualizableInfo` owns the descriptor, and an
+    /// index past the declared list — return `None` here and abort the walk
+    /// identically, and the abort is reported by jitcode and cursor alone.
+    /// Without this the two are indistinguishable from outside, and they call
+    /// for opposite fixes: the first is a missing VTYPE vinfo (a novable
+    /// driver whose index cannot recover `vinfos[VTYPEPTR]`), the second a
+    /// codewriter index that does not match the runtime declaration.
+    fn report_absent_vable_descr(&mut self, kind: &str, index: usize, declared: Option<usize>) {
+        if !crate::vable_read_probe_enabled() {
+            return;
+        }
+        let depth = self.frames.len();
+        let frame = self.frames.current_mut();
+        let cause = match declared {
+            None => "no vinfo owns the descriptor".to_owned(),
+            Some(n) => format!("declared {n}"),
+        };
+        eprintln!(
+            "[vable-read-probe] no {kind} descr jitcode={} depth={} cursor={} index={index} {cause}",
+            frame.jitcode.name, depth, frame.code_cursor,
+        );
     }
 
     /// Print one control-flow edge under `MAJIT_PCSEQ`
@@ -2871,10 +2908,9 @@ where
 
     /// pyjitpl.py: vable array descriptor lookup.  Converts a bytecode
     /// array index to the cached `(arrayfielddescr, arraydescr)` pair
-    /// from `VirtualizableInfo` and pairs it with the box operand
-    /// resolved by [`resolve_vable_box`].
-    ///
-    /// Same driver-owned vinfo as [`Self::vable_field_descr`].
+    /// from the VTYPE's `VirtualizableInfo`: active trace vinfo, then the
+    /// current frame's jitcode driver, then the single declared vinfo.
+    /// Pairs it with the box operand resolved by [`resolve_vable_box`].
     fn vable_array_descrs(
         &mut self,
         ctx: &TraceCtx,
@@ -2882,27 +2918,26 @@ where
         array_idx: usize,
     ) -> Option<(OpRef, majit_ir::DescrRef, majit_ir::DescrRef)> {
         let vable_opref = self.resolve_vable_box(vable_reg);
-        let pair = if let Some(info) = ctx.virtualizable_info() {
-            match (
-                info.array_field_descrs().get(array_idx).cloned(),
-                info.array_descrs.get(array_idx).cloned(),
-            ) {
-                (Some(fdescr), Some(adescr)) => Some((fdescr, adescr)),
-                _ => None,
-            }
-        } else {
-            self.current_jitdriver_vinfo(ctx)
-                .and_then(|info| {
-                    Some((
-                        info.array_field_descrs().get(array_idx)?.clone(),
-                        info.array_descrs.get(array_idx)?.clone(),
-                    ))
-                })
-                .or_else(|| ctx.encoded_vable_array_descrs(array_idx))
-        };
+        let owner = ctx
+            .virtualizable_info()
+            .cloned()
+            .or_else(|| self.current_jitdriver_vinfo(ctx))
+            .or_else(|| ctx.vable_descr_owner_info().cloned());
+        let pair = owner
+            .as_ref()
+            .and_then(|info| {
+                let fdescr = info.array_field_descrs().get(array_idx)?.clone();
+                let adescr = info.array_descrs.get(array_idx)?.clone();
+                Some((fdescr, adescr))
+            })
+            .or_else(|| ctx.encoded_vable_array_descrs(array_idx));
         match pair {
             Some((fdescr, adescr)) => Some((vable_opref, fdescr, adescr)),
-            None => None,
+            None => {
+                let declared = owner.map(|info| info.array_field_descrs().len());
+                self.report_absent_vable_descr("array", array_idx, declared);
+                None
+            }
         }
     }
 
@@ -3889,6 +3924,13 @@ where
             inline_depth,
             recursive_depth,
         );
+        if crate::majit_log_enabled() {
+            eprintln!(
+                "[interpret] recursive_call jd={jd_index} decision={decision:?} \
+                 green_pc={green_pc} inline_depth={inline_depth} \
+                 recursive_depth={recursive_depth}"
+            );
+        }
         if decision != crate::pyjitpl::InlineDecision::Inline {
             // pyjitpl.py `_opimpl_recursive_call` →
             // `do_recursive_call(assembler_call=True)`: instead of inlining
@@ -3943,23 +3985,22 @@ where
                 None,
             );
         }
-        // pc-aligned portal runtimes (dispatch.rs test fixtures) wire
-        // `portal_jitcode`; enter their portal at `green_pc` as before.
-        // Otherwise `pyjitpl.py _opimpl_recursive_call`
-        // `perform_call(portal_code)` with `portal_code =
-        // targetjitdriver_sd.mainjitcode`: production carries the extracted
-        // portal on `jitdrivers_sd[jd].mainjitcode` (`call.py
-        // grab_initial_jitcodes`), and `MIFrame.setup_call` starts it at pc 0.
+        // pyjitpl.py `_opimpl_recursive_call` `perform_call(portal_code,
+        // allboxes, greenkey=greenboxes)` with
+        // `portal_code = targetjitdriver_sd.mainjitcode`. Fixture runtimes
+        // wire `portal_jitcode` and enter at `green_pc` (pc-aligned
+        // `#[jit_interp]` portals). Production
+        // `ClosureRuntimeWithResolver` leaves that seam None; the portal
+        // is `jd.mainjitcode` (or its deferred loader) and
+        // `MetaInterp.newframe` starts at pc 0.
         //
         // `#[jit_interp]` `recursive_portal_call!` emits greens only
         // (`lower_recursive_portal_call` `args = &[]`). The callee's reds
         // are a fresh frame (`recursive_fresh_entry_reds`) on the assembler
-        // arm, not opcode boxes. `mainjitcode_of` still finds the extracted
-        // portal for those drivers, but `setup_call` of greens alone leaves
-        // the merge-point vable identity empty (`listed red register 1`).
-        // Take the mainjitcode fallback only when the opcode carries reds
-        // (jtransform `handle_recursive_call` `make_three_lists` of the
-        // portal reds).
+        // arm, not opcode boxes, and `setup_call` of greens alone leaves the
+        // merge-point vable identity empty. Take the mainjitcode only when
+        // the opcode carries reds (jtransform `handle_recursive_call`
+        // `make_three_lists` of the portal reds).
         let opcode_has_reds = !reds_i.is_empty() || !reds_r.is_empty() || !reds_f.is_empty();
         let (portal, start_pc) = match runtime.portal_jitcode(jd_index) {
             Some(portal) => (Some(portal), green_pc),
@@ -6090,8 +6131,13 @@ where
 /// extracted `unpackiterable_portal` merge point carries a red Int
 /// (`root_base`) plus three red Refs, so the caller must pass that shape
 /// rather than assuming every red is a Ref.
+///
+/// `frames` is `MetaInterp.framestack` (`pyjitpl.py` `_interpret`). Unique
+/// look-inside of an inlined portal pushes `MIFrame`s here so
+/// `walk_active_trace_refs` / `walk_framestack_ref_regs` can mark them.
 pub fn trace_jitcode_from_merge_point<S, R>(
     ctx: &mut TraceCtx,
+    frames: &mut MIFrameStack,
     sym: &mut S,
     jitcode: &JitCode,
     header_pc: usize,
@@ -6103,16 +6149,8 @@ where
     S: JitCodeSym,
     R: JitCodeRuntime,
 {
-    let mut standalone = StandaloneFrameStack::new();
     trace_jitcode_from_merge_point_in_framestack(
-        ctx,
-        &mut standalone.frames,
-        sym,
-        jitcode,
-        header_pc,
-        runtime,
-        green_args,
-        red_args,
+        ctx, frames, sym, jitcode, header_pc, runtime, green_args, red_args,
     )
 }
 
@@ -9126,6 +9164,33 @@ mod tests {
         /// was invoked with, so the test can assert the marshalled red arg
         /// reached the `execute_recursive_assembler_int` seam.
         static RECURSIVE_CALLEE_ARG: std::cell::Cell<i64> = const { std::cell::Cell::new(-1) };
+        /// Armed while a [`FreshStateOwner`] is live for the concrete
+        /// recursive-assembler call. Drop clears it after recording
+        /// [`FRESH_OWNER_DROPPED`].
+        static FRESH_OWNER_EXPECT_LIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static FRESH_OWNER_DROPPED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    fn assert_fresh_owner_still_live() {
+        if FRESH_OWNER_EXPECT_LIVE.with(|c| c.get()) {
+            assert!(
+                !FRESH_OWNER_DROPPED.with(|c| c.get()),
+                "fresh state owner must still be alive for the concrete call"
+            );
+        }
+    }
+
+    /// Trace-time fresh `#state_type` box. Drop records that the owner
+    /// is gone so the executor stub can see it is still live.
+    struct FreshStateOwner {
+        data: Vec<i64>,
+    }
+
+    impl Drop for FreshStateOwner {
+        fn drop(&mut self) {
+            FRESH_OWNER_DROPPED.with(|c| c.set(true));
+            FRESH_OWNER_EXPECT_LIVE.with(|c| c.set(false));
+        }
     }
 
     /// Test `JitCodeRuntime` that routes a `BC_RECURSIVE_CALL_INT` through
@@ -9169,6 +9234,7 @@ mod tests {
             _token: &Arc<majit_backend::JitCellToken>,
             reds: &[Value],
         ) -> Option<i64> {
+            assert_fresh_owner_still_live();
             let arg = match reds.first() {
                 Some(Value::Int(v)) => *v,
                 _ => return None,
@@ -9182,6 +9248,7 @@ mod tests {
             _token: &Arc<majit_backend::JitCellToken>,
             reds: &[Value],
         ) -> Option<i64> {
+            assert_fresh_owner_still_live();
             let arg = match reds.first() {
                 Some(Value::Int(v)) => *v,
                 _ => return None,
@@ -9197,6 +9264,7 @@ mod tests {
             _token: &Arc<majit_backend::JitCellToken>,
             reds: &[Value],
         ) -> Option<i64> {
+            assert_fresh_owner_still_live();
             let arg = match reds.first() {
                 Some(Value::Int(v)) => *v,
                 _ => return None,
@@ -9212,6 +9280,7 @@ mod tests {
             _token: &Arc<majit_backend::JitCellToken>,
             reds: &[Value],
         ) -> Option<()> {
+            assert_fresh_owner_still_live();
             let arg = match reds.first() {
                 Some(Value::Int(v)) => *v,
                 _ => return None,
@@ -9250,8 +9319,12 @@ mod tests {
         }
 
         fn recursive_fresh_entry_reds(&self) -> Option<(Vec<Value>, Box<dyn std::any::Any>)> {
-            let fresh: Box<Vec<i64>> = Box::new(vec![0i64; 12]);
-            let base = &*fresh as *const Vec<i64> as usize;
+            FRESH_OWNER_DROPPED.with(|c| c.set(false));
+            FRESH_OWNER_EXPECT_LIVE.with(|c| c.set(true));
+            let fresh = Box::new(FreshStateOwner {
+                data: vec![0i64; 12],
+            });
+            let base = &fresh.data as *const Vec<i64> as usize;
             Some((
                 vec![Value::Int(0), Value::Ref(majit_ir::GcRef(base))],
                 fresh as Box<dyn std::any::Any>,
@@ -10210,9 +10283,9 @@ mod tests {
     }
 
     /// A state shape that does not support fresh-frame portal entry (the
-    /// `recursive_fresh_entry_reds` default `None`) makes the recursive
-    /// CALL_ASSEMBLER abort to the interpreter fallback rather than passing
-    /// the caller's live registers as the callee's reds.
+    /// `recursive_fresh_entry_reds` default `None`) residual-calls the
+    /// target portal runner with the opcode reds (`do_recursive_call`).
+    /// A runtime that does not implement that seam still aborts.
     #[test]
     fn recursive_call_assembler_without_fresh_reds_aborts() {
         let _test_gil = crate::test_gil();
@@ -10230,7 +10303,98 @@ mod tests {
             trace_jitcode_with_args_and_runtime(&mut ctx, &mut sym, &caller, 0, &runtime, &[]);
         assert!(
             matches!(action, TraceAction::Abort),
-            "recursive CALL_ASSEMBLER without fresh-frame support must abort, got {action:?}",
+            "recursive CALL_ASSEMBLER without a portal-runner execute must abort, got {action:?}",
+        );
+    }
+
+    /// A symbol without `recursive_fresh_entry_reds` and a non-inline
+    /// decision leftover-executes the portal runner with the opcode reds
+    /// and records `CALL_ASSEMBLER` of those reds (`do_recursive_call` /
+    /// `direct_assembler_call`). Opcode reds require
+    /// `JitDriverStaticData.portal_runner_adr` plus `portal_calldescr`
+    /// (`cpu.bh_call_*`).
+    #[test]
+    fn recursive_call_assembler_opcode_reds_run_portal_runner() {
+        let _test_gil = crate::test_gil();
+        RECURSIVE_CALLEE_ARG.with(|c| c.set(-1));
+        let mut asm = majit_jitcode::codewriter::assembler::Assembler::new();
+
+        extern "C" fn portal_runner(red: i64) -> i64 {
+            RECURSIVE_CALLEE_ARG.with(|c| c.set(red));
+            red.wrapping_add(100)
+        }
+
+        let mut caller_builder = JitCodeBuilder::new();
+        caller_builder.load_const_i_value(5, 7);
+        caller_builder.recursive_call_int(0, 0, &[], &[(JitArgKind::Int, 5)]);
+        caller_builder.live(&mut asm, &[0], &[], &[]);
+        caller_builder.int_return(0);
+        let caller = caller_builder.finish();
+
+        let staticdata = crate::MetaInterpStaticData::new();
+        staticdata.set_op_live(crate::jitcode::insns::BC_LIVE as i32);
+        staticdata.liveness_info().set(asm.all_liveness().to_vec());
+        let mut jd = crate::jitdriver::JitDriverStaticData::new(vec![], vec![("red", Type::Int)]);
+        jd.index = Some(0);
+        jd.result_type = Type::Int;
+        jd.portal_runner_adr = portal_runner as *const () as i64;
+        jd.build_portal_calldescr();
+        staticdata.with_jitdrivers_sd_mut(|jds| jds.push(jd));
+
+        let mut ctx = TraceCtx::new(
+            crate::recorder::Trace::new(),
+            0,
+            std::sync::Arc::new(staticdata),
+        );
+        let runtime = RecursiveAssemblerRuntime {
+            token: std::sync::Arc::new(majit_backend::JitCellToken::new(7)),
+        };
+        let mut sym = DummySym;
+        let action =
+            trace_jitcode_with_args_and_runtime(&mut ctx, &mut sym, &caller, 0, &runtime, &[]);
+
+        let finish_args = match action {
+            TraceAction::Finish {
+                finish_args,
+                finish_arg_types,
+                exit_with_exception: false,
+                ..
+            } => {
+                assert_eq!(finish_arg_types, vec![majit_ir::Type::Int]);
+                finish_args
+            }
+            other => panic!(
+                "expected Finish[Int] from opcode-reds recursive CALL_ASSEMBLER, got {other:?}"
+            ),
+        };
+        assert_eq!(finish_args.len(), 1);
+        assert_eq!(RECURSIVE_CALLEE_ARG.with(|c| c.get()), 7);
+
+        let recorder = ctx.into_recorder();
+        let ops = recorder.ops();
+        assert!(
+            !ops.iter()
+                .any(|o| o.opcode == OpCode::CallR || o.opcode == OpCode::CallN),
+            "opcode-reds CALL_ASSEMBLER must not record scratch alloc/free",
+        );
+        let call_ops: Vec<_> = ops
+            .iter()
+            .filter(|o| o.opcode == OpCode::CallAssemblerI)
+            .collect();
+        assert_eq!(
+            call_ops.len(),
+            1,
+            "recursive CALL_ASSEMBLER must record exactly one CallAssemblerI op",
+        );
+        assert_eq!(
+            call_ops[0].num_args(),
+            1,
+            "CALL_ASSEMBLER args are the opcode reds",
+        );
+        assert_eq!(
+            finish_args[0],
+            call_ops[0].pos().get(),
+            "the recursive CALL_ASSEMBLER result must be wired into the caller's return register",
         );
     }
 

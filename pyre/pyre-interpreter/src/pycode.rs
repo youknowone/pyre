@@ -4494,14 +4494,22 @@ unsafe fn publish_code_w_globals(
     code: PyObjectRef,
     w_globals: PyObjectRef,
 ) -> Result<(), PyObjectRef> {
-    let code = code as *mut PyCode;
-    unsafe {
+    // Owner plus field offsets: the residual trampoline answers a plain
+    // word (`expected` on the store, the winner otherwise), and no GC
+    // interior pointer crosses that call.
+    let previous = unsafe {
         pyre_object::quasiimmut::publish_quasi_immut_cas(
-            &(*code).mutate_w_globals,
-            std::ptr::addr_of_mut!((*code).w_globals),
+            code,
+            core::mem::offset_of!(PyCode, mutate_w_globals),
+            core::mem::offset_of!(PyCode, w_globals),
             pyre_object::PY_NULL,
             w_globals,
         )
+    };
+    if previous.is_null() {
+        Ok(())
+    } else {
+        Err(previous)
     }
 }
 
