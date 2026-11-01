@@ -14950,8 +14950,9 @@ fn handle_fail(
             crate::call_jit::BridgeResolution::ResumeBlackhole => {}
         }
     }
-    // compile.py:710-716 / pyjitpl.py:2906 (SwitchToBlackhole):
-    // resume_in_blackhole(metainterp_sd, jitdriver_sd, self, deadframe)
+    // compile.py AbstractResumeGuardDescr.handle_fail: must_compile is
+    // the `self` (copied) descr; `resume_in_blackhole` reads
+    // `get_resumestorage`, which is `self.prev` for a copied descr.
     (
         HandleFailOutcome::ResumeInBlackhole,
         savedata.map(|_| majit_ir::GcRef(savedata_slot[0] as usize)),
@@ -18472,6 +18473,10 @@ fn sync_virtualizable_after_guard_failure(
         // over without filling. `decode_and_restore_guard_failure`
         // corrects vsd first, then trims.
     }
+    // `write_from_resume_data_partial` does not trim. The caller
+    // (`decode_and_restore_guard_failure`) aligns vsd to the storage
+    // resume pc first, then `clear_stack_above` at that depth, so a
+    // too-low donor vsd cannot NULL live locals.
 }
 
 /// resume.py `consume_one_section` / `enumerate_vars`: the live Ref at
