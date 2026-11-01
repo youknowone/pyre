@@ -182,14 +182,9 @@ pub fn install_current_frame(frame: &mut PyFrame) -> CurrentFrameGuard {
         // Barrier for the same reason as `ExecutionContext::enter`: this is a
         // traced `Type::Ref` store and `frame` can be an old-generation frame
         // taking a young predecessor.
-        pyre_object::gc_hook::try_gc_write_barrier(
-            frame as *mut PyFrame as pyre_object::gc_hook::GCREF,
-        );
-        majit_gc::bh_probe_note_store(
-            frame as *mut PyFrame as usize,
-            crate::pyframe::PYFRAME_F_BACKREF_OFFSET,
-            3,
-        );
+        let gc_frame = frame as *mut PyFrame as pyre_object::gc_hook::GCREF;
+        pyre_object::gc_hook::try_gc_write_barrier(gc_frame);
+        majit_gc::bh_probe_note_store(gc_frame, crate::pyframe::PYFRAME_F_BACKREF_OFFSET, 3);
         frame.f_backref = if ec.is_null() {
             previous
         } else {
@@ -3118,19 +3113,10 @@ impl LocalOpcodeHandler for PyFrame {
     fn load_local_checked_value(&mut self, idx: usize) -> Result<Self::Value, PyError> {
         let value = locals_w!(self)[idx];
         if value.is_null() {
-            // Name resolution stays on the failure path only
-            // (pyopcode.py LOAD_FAST -> _load_fast_failed), keeping the
-            // varnames read out of the non-raising path.
-            // `pyopcode.py getlocalvarname`: `self.getcode().co_varnames[index]`.
-            let code = self.getcode();
-            let name = if idx < code.varnames.len() {
-                code.varnames[idx].as_str()
-            } else {
-                "<cell>"
-            };
-            return Err(PyError::unbound_local_error(format!(
-                "cannot access local variable '{name}' where it is not associated with a value"
-            )));
+            // `pyopcode.py LOAD_FAST` → `_load_fast_failed`. Name resolution
+            // stays on the failure path only so the varnames read stays out
+            // of the non-raising path.
+            return Err(self._load_fast_failed(idx));
         }
         // Cell objects are valid even if their contents are PY_NULL
         // (needed for __class__ cell during class body execution).
@@ -3374,19 +3360,27 @@ impl NamespaceOpcodeHandler for PyFrame {
         // instead of being swallowed as a miss.  A cached miss lands here too
         // and finds nothing again before the `NameError`.
         // `getname_u` is `text_w(getname_w(index))`; `getname_w` reads
-        // `self.getcode().co_names_w`. Re-read `getcode_w` at each probe:
+        // `self.getcode().co_names_w`. `getname_u` re-reads `getcode_w` at each probe:
         // `get_builtin` can collect, and a copied W_Code pointer would go stale.
+        // Unique look-inside (`we_are_jitted` ConstBool(true) on the lifted
+        // graph) must pass that STR, not `code.names[idx].as_ref()` interned
+        // `&str` identity-aliased as Str (`load_attr_cached` jitted arm).
+        let varname = if majit_metainterp::jit::we_are_jitted() {
+            pyre_object::with_roots!(w_globals => unsafe { &*(roots.get(frame_slot) as *mut PyFrame) }.getname_u(nameindex))?
+        } else {
+            name
+        };
         if !w_globals.is_null()
             && let Some(value) = pyre_object::with_roots!(w_globals =>
                 crate::baseobjspace::finditem_str_named(
                     w_globals,
-                    name,
+                    varname,
                     unsafe { &*(roots.get(frame_slot) as *mut PyFrame) }.getcode_w(),
                     nameindex,
                 )
             )?
         {
-            return crate::lazyimport::maybe_reify_str(value, name, w_globals);
+            return crate::lazyimport::maybe_reify_str(value, varname, w_globals);
         }
         // `self.get_builtin().getdictvalue(space, varname)`.
         // `pyopcode.py _load_global` reaches this only after the globals
@@ -3401,19 +3395,19 @@ impl NamespaceOpcodeHandler for PyFrame {
                 && let Some(value) = pyre_object::with_roots!(w_dict =>
                     crate::baseobjspace::finditem_str_named(
                         w_dict,
-                        name,
+                        varname,
                         unsafe { &*(roots.get(frame_slot) as *mut PyFrame) }.getcode_w(),
                         nameindex,
                     )
                 )?
             {
-                return crate::lazyimport::maybe_reify_str(value, name, w_dict);
+                return crate::lazyimport::maybe_reify_str(value, varname, w_dict);
             }
         }
         // `pyopcode.py _load_global_failed`: NameError.
         Err(PyError::oefmt_name_error_text(
-            format!("name '{name}' is not defined"),
-            name,
+            format!("name '{varname}' is not defined"),
+            varname,
         ))
     }
 
@@ -4684,6 +4678,32 @@ fn import_module_importhook(
     )
 }
 
+/// Jitted `LOAD_ATTR` value path (`pyopcode.py LOAD_ATTR` `space.getattr`).
+/// Own Open (`zip_two_tuple_next`) so `shadow_stack_erase` can rewrite
+/// the pins. Unique look-inside of `getattr_str` with a rust `&str`
+/// identity-aliases `prebuilt_wtf8_storage` onto a non-STR pointer; the
+/// wrapped name's `_utf8` is a real STR (`w_str_get_wtf8`). Does not
+/// take `&mut PyFrame`: `defer_failed_attr_until_pop_except` on a helper
+/// graph is an `access_directly` copy outside `jit_graphs`
+/// (`warmspot.py WarmRunnerDesc.check_access_directly_sanity`). PyPy's
+/// jitted arm has no failed-attr flag; the native cache arm still writes
+/// it.
+#[inline(never)]
+fn load_attr_getattr(obj: PyObjectRef, w_name: PyObjectRef) -> PyResult {
+    let _roots = pyre_object::gc_roots::push_roots();
+    let obj_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(obj);
+    let name_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(w_name);
+    match crate::baseobjspace::getattr(
+        pyre_object::gc_roots::shadow_stack_get(obj_slot),
+        pyre_object::gc_roots::shadow_stack_get(name_slot),
+    ) {
+        Ok(value) => Ok(value),
+        Err(error) => Err(error),
+    }
+}
+
 impl OpcodeStepExecutor for PyFrame {
     fn pycode(&self) -> pyre_object::PyObjectRef {
         self.pycode as pyre_object::PyObjectRef
@@ -5248,6 +5268,14 @@ impl OpcodeStepExecutor for PyFrame {
 
     fn to_bool(&mut self) -> Result<(), PyError> {
         let mut val = self.pop();
+        // `pyopcode.py JUMP_IF_*` / `UNARY_NOT` call `space.is_true` on
+        // `self` as a GCREF local. Unique look-inside of `FrameAnchor`
+        // records a tracing-time shadow-stack index that BH `pop_to`s
+        // against the live stack (`shadowstack.py` `pop_roots`).
+        if majit_metainterp::jit::we_are_jitted() {
+            let truth = crate::baseobjspace::is_true(val)?;
+            return self.push_value(pyre_object::w_bool_from(truth));
+        }
         let anchor = FrameAnchor::new(self);
         let truth = pyre_object::with_roots!(val => crate::baseobjspace::is_true(val))?;
         Self::push_anchored(&anchor, pyre_object::w_bool_from(truth))
@@ -5798,7 +5826,7 @@ impl OpcodeStepExecutor for PyFrame {
         while i > 0 {
             i -= 1;
             let w_item = PyFrame::peek_at(unsafe { &mut *anchor.live() }, i);
-            crate::opcode_ops::set_add_value(
+            crate::baseobjspace::call_method_add(
                 pyre_object::gc_roots::shadow_stack_get(set_slot),
                 w_item,
             )?;
@@ -5856,9 +5884,9 @@ impl OpcodeStepExecutor for PyFrame {
     // PyPy: SET_ADD; CPython: SET_ADD
     // set = STACK[-i]; set.add(TOS); pop value
     fn set_add(&mut self, i: usize) -> Result<(), PyError> {
-        let mut value = self.pop();
-        let mut set = PyFrame::peek_at(self, i - 1);
-        pyre_object::with_roots!(set, value => crate::opcode_ops::set_add_value(set, value))
+        let value = self.pop();
+        let set = PyFrame::peek_at(self, i - 1);
+        crate::baseobjspace::call_method_add(set, value)
     }
 
     // ── none_value ──
@@ -6341,11 +6369,25 @@ impl OpcodeStepExecutor for PyFrame {
     /// attribute cache only off-trace; under the JIT it does the plain
     /// `space.getattr`, which the trace folds via the type's `version_tag`.
     fn load_attr_cached(&mut self, name: &str, nameindex: usize) -> Result<(), PyError> {
-        // pyopcode.py:1024 `if not jit.we_are_jitted():` — positive form keeps
-        // the annotator off the bare-`!` hazard. The cache path's helpers are
-        // `dont_look_inside`, so the JIT never traces into them.
+        // pyopcode.py `LOAD_ATTR`: `if not jit.we_are_jitted():`
+        // `LOAD_ATTR_caching` else `getname_w` + `space.getattr` +
+        // `pushvalue`. Positive form keeps the annotator off the bare-`!`
+        // hazard. The cache path's helpers are `dont_look_inside`, so the
+        // JIT never traces into them. Unique look-inside of `getattr_str`
+        // with a rust `&str` from `code.names` identity-aliases
+        // `prebuilt_wtf8_storage` onto a non-STR pointer; `getname_w`
+        // hands the interned wrapped name whose `_utf8` is a real STR
+        // (`w_str_get_wtf8`). The jitted arm keeps `self` as the GCREF
+        // local (`pyframe.py execute_frame`); `FrameAnchor` records a
+        // tracing-time shadow-stack index that BH `pop_to`s against the
+        // live stack (`shadowstack.py` `pop_roots`).
         if majit_metainterp::jit::we_are_jitted() {
-            return OpcodeStepExecutor::load_attr(self, name);
+            let obj = self.pop_value()?;
+            let w_name = unsafe { crate::pycode::w_code_getname_w(self.getcode_w(), nameindex) };
+            return match load_attr_getattr(obj, w_name) {
+                Ok(value) => self.push_value(value),
+                Err(error) => Err(error),
+            };
         }
         // Graceful underflow (`shared_opcode.rs`'s `opcode_load_attr` →
         // `pop_value()?`): a corrupted concrete-execution stack during
