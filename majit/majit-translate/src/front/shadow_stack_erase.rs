@@ -1496,6 +1496,10 @@ struct EraseWalk<'a> {
     published_slice_sites: &'a mut Vec<PublishedSliceSite>,
     /// `CopyRange` restores dropped by this rewrite.
     copy_range_sites: &'a mut Vec<CopyRangeSite>,
+    /// Locals that hold a nested owned guard this body drops. A leftover
+    /// from constructing or reading that dest is not this body's slots
+    /// (`_fix_graph_after_inlining`).
+    owned_scope_locals: &'a HashSet<usize>,
 }
 
 impl<'a> EraseWalk<'a> {
@@ -2558,6 +2562,16 @@ fn run_erase_walk(cx: &mut EraseWalk<'_>) -> Result<(), Refusal> {
                         cx.reach(bb, ERASE_SINGLE_EDGE, depth, lo, rel, open)?;
                         continue;
                     }
+                    // A callee that leaves slots, indexes through a
+                    // parameter or returns an index while this function's
+                    // bracket is open refuses, because after the rewrite
+                    // nothing rewinds a leftover (`_fix_graph_after_inlining`).
+                    // Observes at Known(0) while a bracket is open reads
+                    // this function's pins through a slice-only Open
+                    // (`eval_slice_index` / `getindex_w` after Pin are
+                    // depth > 0 and stay allowed). Outside every open
+                    // bracket the native stack effect is unchanged by
+                    // erasing another region.
                     let effect =
                         resolved_callee_effect(call, llbc, &|id| callee_effect_of(llbc, id));
                     // Observes at Known(0): every live slot is still the
@@ -2585,7 +2599,7 @@ fn run_erase_walk(cx: &mut EraseWalk<'_>) -> Result<(), Refusal> {
                     if effect.observes && depth == 0 {
                         if crate::decline::enabled() {
                             eprintln!(
-                                "[erase] observes-at-entry {} as {}",
+                                "[erase] calls-stack-sensitive-fn {} as {}",
                                 callee_path(call, llbc).as_deref().unwrap_or(""),
                                 effect.as_str()
                             );
@@ -3208,12 +3222,6 @@ fn analyze(body: &Unstructured, llbc: &Llbc) -> Result<Option<Plan>, Refusal> {
     if !llbc.stack_sensitive_fns_complete() {
         return Err("callee-stack-effects-unknown");
     }
-    // A callee that leaves slots, indexes through a parameter or returns
-    // an index refuses here, whether or not it also reads below entry:
-    // after the rewrite nothing rewinds a leftover
-    // (`_fix_graph_after_inlining`). A callee that only reads below entry
-    // is checked against the entry depth in the walk below.
-    //
     // A returned owned guard is that leftover packaged in the dest the
     // caller drops, so it is not this body's slots. ParamSlots methods
     // of that dest read the nested bracket.
@@ -3358,6 +3366,7 @@ fn analyze(body: &Unstructured, llbc: &Llbc) -> Result<Option<Plan>, Refusal> {
             slice_set_sites: &mut slice_set_sites,
             published_slice_sites: &mut published_slice_sites,
             copy_range_sites: &mut copy_range_sites,
+            owned_scope_locals: &owned_scope_locals,
         };
         run_erase_walk(&mut cx)?;
     }
@@ -3431,6 +3440,7 @@ fn analyze(body: &Unstructured, llbc: &Llbc) -> Result<Option<Plan>, Refusal> {
             slice_set_sites: &mut slice_set_sites,
             published_slice_sites: &mut published_slice_sites,
             copy_range_sites: &mut copy_range_sites,
+            owned_scope_locals: &owned_scope_locals,
         };
         run_erase_walk(&mut cx)?;
     }
@@ -5111,6 +5121,25 @@ pub fn erase_named(llbc: &Llbc, suffix: &str) -> String {
                     .unwrap_or("-"),
             )
         }
+    }
+}
+
+/// One local body's scalar-replace outcome: `"erased"`, `"no-bracket"`,
+/// `"missing"`, `"opaque"`, or the refusal reason. Targeted dump so a
+/// leftover `push_roots` test does not walk the whole artefact (`census`).
+#[cfg(test)]
+pub fn erase_status(llbc: &Llbc, name: &str) -> &'static str {
+    ensure_stack_sensitive_fns(llbc);
+    let Some(fd) = llbc.local_fn(name) else {
+        return "missing";
+    };
+    let Some(body) = fd.unstructured() else {
+        return "opaque";
+    };
+    match erase_shadow_stack(fd, &body, llbc) {
+        Ok(Some(_)) => "erased",
+        Ok(None) => "no-bracket",
+        Err(reason) => reason,
     }
 }
 
@@ -7445,26 +7474,48 @@ mod tests {
     }
 
     fn stack_ops_llbc_with_callee() -> Llbc {
+        stack_ops_llbc_with_callee_funs(Vec::new())
+    }
+
+    fn stack_ops_llbc_with_callee_funs(extra: Vec<Value>) -> Llbc {
+        let mut fun_decls = vec![
+            Value::Null,
+            opaque_fun(
+                1,
+                &["pyre_object", "gc_roots", "push_roots"],
+                json!("Opaque"),
+            ),
+            opaque_fun(
+                2,
+                &["pyre_object", "gc_roots", "shadow_stack_get"],
+                json!("Opaque"),
+            ),
+            opaque_fun(
+                3,
+                &["pyre_object", "gc_roots", "shadow_stack_len"],
+                json!("Opaque"),
+            ),
+            opaque_fun(4, &["pyre_object", "gc_roots", "pin_root"], json!("Opaque")),
+            opaque_fun(5, &["other", "unproven_callee"], json!("Opaque")),
+            opaque_fun(
+                6,
+                &["pyre_object", "gc_roots", "pin_roots"],
+                json!("Opaque"),
+            ),
+            opaque_fun(7, &["other", "leaves_above_callee"], json!("Opaque")),
+            opaque_fun(8, &["other", "reload_slot"], json!("Opaque")),
+            opaque_fun(9, &["other", "pin_helper"], json!("Opaque")),
+            opaque_fun(10, &["other", "storage_helper"], json!("Opaque")),
+            opaque_fun(11, &["other", "observes_and_leaves"], json!("Opaque")),
+            opaque_fun(12, &["core", "mem", "drop"], json!("Opaque")),
+        ];
+        fun_decls.extend(extra);
         let file = json!({
             "charon_version": "t",
             "has_errors": false,
             "translated": {
                 "crate_name": "c",
-                "fun_decls": [
-                    null,
-                    opaque_fun(1, &["pyre_object", "gc_roots", "push_roots"], json!("Opaque")),
-                    opaque_fun(2, &["pyre_object", "gc_roots", "shadow_stack_get"], json!("Opaque")),
-                    opaque_fun(3, &["pyre_object", "gc_roots", "shadow_stack_len"], json!("Opaque")),
-                    opaque_fun(4, &["pyre_object", "gc_roots", "pin_root"], json!("Opaque")),
-                    opaque_fun(5, &["other", "unproven_callee"], json!("Opaque")),
-                    opaque_fun(6, &["pyre_object", "gc_roots", "pin_roots"], json!("Opaque")),
-                    opaque_fun(7, &["other", "leaves_above_callee"], json!("Opaque")),
-                    opaque_fun(8, &["other", "reload_slot"], json!("Opaque")),
-                    opaque_fun(9, &["other", "pin_helper"], json!("Opaque")),
-                    opaque_fun(10, &["other", "storage_helper"], json!("Opaque")),
-                    opaque_fun(11, &["other", "observes_and_leaves"], json!("Opaque")),
-                    opaque_fun(12, &["core", "mem", "drop"], json!("Opaque"))
-                ]
+                "fun_decls": fun_decls
             }
         });
         let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc");
@@ -8424,6 +8475,56 @@ mod tests {
             Ok(Some(_)) => {}
             Ok(None) => panic!("expected erasure of Open/Pin/mem::drop"),
             Err(reason) => panic!("expected erasure of Open/Pin/mem::drop, got {reason}"),
+        }
+    }
+
+    #[test]
+    fn sensitive_call_outside_bracket_does_not_refuse_erase() {
+        let copy = |i| json!({"Read": place(i)});
+        let llbc = stack_ops_llbc_with_callee_funs(vec![opaque_fun(
+            13,
+            &["other", "subject"],
+            unstructured_fun_body(
+                6,
+                vec![
+                    bb(call_fun(7, vec![], 5, 1)),
+                    bb(call_fun(1, vec![], 1, 2)),
+                    bb(call_fun(4, vec![copy(0)], 2, 3)),
+                    bb(call_fun(3, vec![], 3, 4)),
+                    bb_stmts(
+                        vec![assign_local(
+                            4,
+                            json!({"BinaryOp": ["Sub", copy(3), usize_lit(1)]}),
+                        )],
+                        call_fun(2, vec![copy(4)], 5, 5),
+                    ),
+                    bb(drop_local(1, 6)),
+                    bb(json!("Return")),
+                ],
+            ),
+        )]);
+        let fd = llbc.fn_by_id(13).expect("subject");
+        let body = fd.unstructured().expect("body");
+        match analyze(&body, &llbc) {
+            Ok(Some(_)) => {}
+            Ok(None) => panic!("expected accepted erase, got no bracket"),
+            Err(reason) => panic!("expected accepted erase, got {reason}"),
+        }
+        let erased = match erase_shadow_stack(fd, &body, &llbc) {
+            Ok(Some(erased)) => erased,
+            Ok(None) => panic!("expected accepted erase, got no bracket"),
+            Err(reason) => panic!("expected accepted erase, got {reason}"),
+        };
+        for block in erased.body() {
+            let Ok(TermKind::Call { call, .. }) = block.term_ref(&llbc) else {
+                continue;
+            };
+            if classify_call(&call, &llbc).is_some() {
+                panic!(
+                    "RootScope/shadow-stack leaf survived erase: {:?}",
+                    callee_path(&call, &llbc)
+                );
+            }
         }
     }
 
@@ -10642,10 +10743,7 @@ mod tests {
     /// `push_roots`.
     #[test]
     fn w_module_dict_setitem_str_internal_bracket_is_scalar_replaced() {
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../target/llbc/pyre-object.ullbc"
-        );
+        let path = crate::runtime_names::artifacts::OBJECT_ULLBC;
         if !std::path::Path::new(path).is_file() {
             return;
         }

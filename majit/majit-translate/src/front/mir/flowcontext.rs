@@ -206,6 +206,10 @@ pub(in crate::front::mir) struct Lowering<'a> {
     /// Live translation layout table. Empty in unit tests that call
     /// [`Lowering::new`] directly.
     pub(in crate::front::mir) struct_layouts: crate::codewriter::call::StructLayoutTable,
+    /// Inlined variant-payload records (`expand_inline_field`). Empty
+    /// until `lower_unstructured_with_static_addrs_and_attrs` assigns
+    /// the caller's table; nested BindingGraphCache reflow reads it.
+    pub(in crate::front::mir) inline_variant_fields: &'a [InlineVariantField],
     /// Harvested `_alloc_flavor_ = raw` structs. `get_type_flag` banks a
     /// pointer to one as an unsigned int word (`descr.py get_type_flag`).
     pub(in crate::front::mir) raw_alloc_flavor_structs: std::collections::HashSet<String>,
@@ -2563,6 +2567,7 @@ impl<'a> Lowering<'a> {
             llbc,
             struct_fields,
             struct_layouts: Default::default(),
+            inline_variant_fields: &[],
             raw_alloc_flavor_structs: raw_alloc_flavor_structs.clone(),
             dont_look_inside,
             specialize_memo,
@@ -4068,6 +4073,7 @@ impl<'a> Lowering<'a> {
                         )));
                     }
                 }
+                self.graph.inherit_inputarg_concretetypes(tgt, &outputargs);
                 self.graph.block_mut(bb_id).exits[idx].args = outputargs;
             }
         }
