@@ -1962,7 +1962,7 @@ pub(crate) fn sub_jitcode_entry_param_colors(code: *const ()) -> Option<Vec<(u8,
         return None;
     }
     let pjc = pyjitcode_for_code(code)?;
-    pjc.pcdep_for_jitcode_pc(0).map(<[_]>::to_vec)
+    pjc.pcdep_for_jitcode_pc(0)
 }
 
 pub(crate) type SubDescrPool = (
@@ -2582,7 +2582,6 @@ pub fn pcdep_trivia_at(jitcode_index: i32, jit_pc: i32) -> Option<Vec<(u8, u16, 
             .get(jitcode_index as usize)?
             .payload
             .pcdep_trivia_for_jitcode_pc(usize::try_from(jit_pc).ok()?)
-            .map(ToOwned::to_owned)
     })
 }
 
@@ -2804,10 +2803,7 @@ pub(crate) fn bridge_semantic_maps_at_with_jitcode_pc(
             // `jitcode_pc` via the predecessor-keyed twins.  Once liveness is
             // decodable, the two sidecars are independently optional: a miss
             // in one must not discard the other.
-            let pcdep = payload
-                .pcdep_for_jitcode_pc(jp)
-                .map(<[_]>::to_vec)
-                .unwrap_or_default();
+            let pcdep = payload.pcdep_for_jitcode_pc(jp).unwrap_or_default();
             let depth = payload
                 .depth_for_jitcode_pc_pred(jp)
                 .map(usize::from)
@@ -16878,6 +16874,7 @@ mod tests {
                 dispatch_switch_pc: None,
                 dispatch_head_by_jit_pc: Vec::new(),
                 pcdep_by_jit_pc: vec![(0, Vec::new())],
+                pcdep_after_pops_by_jit_pc: Vec::new(),
                 depth_pred_by_jit_pc: vec![(0, 1)],
                 depth_trivia_marker_by_jit_pc: vec![(0, Some(1))],
                 depth_trivia_pred_by_jit_pc: vec![(0, Some(1))],
@@ -17173,6 +17170,7 @@ mod tests {
                 dispatch_switch_pc: None,
                 dispatch_head_by_jit_pc: Vec::new(),
                 pcdep_by_jit_pc: vec![(0, Vec::new())],
+                pcdep_after_pops_by_jit_pc: Vec::new(),
                 depth_pred_by_jit_pc: vec![(0, 1)],
                 depth_trivia_marker_by_jit_pc: vec![(0, Some(1))],
                 depth_trivia_pred_by_jit_pc: vec![(0, Some(1))],
@@ -17383,6 +17381,7 @@ mod tests {
                 dispatch_switch_pc: None,
                 dispatch_head_by_jit_pc: Vec::new(),
                 pcdep_by_jit_pc: vec![(0, Vec::new())],
+                pcdep_after_pops_by_jit_pc: Vec::new(),
                 depth_pred_by_jit_pc: vec![(0, 1)],
                 depth_trivia_marker_by_jit_pc: vec![(portal_live_pc, Some(1))],
                 depth_trivia_pred_by_jit_pc: vec![(0, Some(1))],
