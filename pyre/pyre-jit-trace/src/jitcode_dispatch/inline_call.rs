@@ -3896,6 +3896,185 @@ pub(crate) fn collect_callee_active_boxes_excluding(
     Ok((active, skipped))
 }
 
+/// Whether a loop-carried operand parked below the call keeps the fold
+/// worthwhile.
+///
+/// A numeric accumulator (`a` in `a += r(d)`) does: the fold's resume rebuilds
+/// it from the caller's own register writeback, and folding the call is what
+/// turns a residual recursion back into an assembler-to-assembler jump.
+///
+/// A live iterator does not, for a recursive callee.  Folding a self-call that
+/// sits under a `FOR_ITER` iterator costs the caller a compiled loop and a
+/// bridge — measured on
+/// `recursive_call_frame_relocation` (`for k in range(n): r += cat(n - 1)`) as
+/// `loops_compiled 3 -> 2`.  The residual path keeps that loop, so leave the
+/// iterator-bearing shape to it.  `do_recursive_call(..., assembler_call=True)`
+/// (`pyjitpl.py`) is the inlined callee's own header, keyed at `next_instr`,
+/// not this CALL-site fold's `pc = 0` token.
+fn loop_carried_slot_keeps_fold_profitable<Sym: WalkSym>(
+    ctx: &WalkContext<'_, '_, Sym>,
+    slot: OpRef,
+) -> bool {
+    match ctx.trace_ctx.box_value(slot) {
+        Some(majit_ir::Value::Int(_)) | Some(majit_ir::Value::Float(_)) => true,
+        Some(majit_ir::Value::Ref(r)) => {
+            let obj = r.as_usize();
+            obj != 0 && unsafe { pyre_object::is_int(obj as pyre_object::PyObjectRef) }
+        }
+        _ => false,
+    }
+}
+
+/// Operand-stack depth at `jit_pc` from the containing-opcode table, then
+/// `LiveVars.stack_depth_at`.
+fn table_operand_depth_at_jit_pc<Sym: WalkSym>(
+    ctx: &WalkContext<'_, '_, Sym>,
+    jit_pc: usize,
+) -> Option<usize> {
+    let index = ctx.walk_jitcode_index()?;
+    let pjc = crate::state::pyjitcode_for_jitcode_index(index as i32)?;
+    if pjc.depth_containing_populated() {
+        return pjc
+            .depth_containing_for_jitcode_pc(jit_pc)
+            .map(|depth| depth as usize);
+    }
+    let py_pc = crate::py_coord::containing_py_pc_for_jitcode_pc(&pjc.metadata, jit_pc) as usize;
+    crate::liveness::liveness_for(pjc.code_ptr).stack_depth_at(py_pc)
+}
+
+fn walk_stack_base<Sym: WalkSym>(ctx: &WalkContext<'_, '_, Sym>) -> Option<usize> {
+    let index = ctx.walk_jitcode_index()?;
+    let pjc = crate::state::pyjitcode_for_jitcode_index(index as i32)?;
+    if pjc.code_ptr.is_null() {
+        return None;
+    }
+    let code = unsafe { &*pjc.code_ptr };
+    Some(code.varnames.len() + pyre_interpreter::ncells(code))
+}
+
+/// `virtualizable_boxes[num_static_extra_boxes + stack_base + slot]`, the
+/// index math `capture_vable_shadow_stack_image` uses for
+/// `locals_cells_stack_w`.
+fn vable_stack_box_at<Sym: WalkSym>(
+    ctx: &WalkContext<'_, '_, Sym>,
+    stack_base: usize,
+    slot: usize,
+) -> Option<OpRef> {
+    let info = ctx.trace_ctx.virtualizable_info()?;
+    ctx.trace_ctx
+        .virtualizable_box_at(info.num_static_extra_boxes + stack_base + slot)
+}
+
+/// Loop-carried operand-stack slots below a CALL. On the virtualizable
+/// owner they are `virtualizable_boxes` (`capture_vable_shadow_stack_image`
+/// index math: `num_static_extra_boxes + stack_base + slot`); an inlined
+/// frame is not the owner, so its slots are the `registers_r` colors the
+/// pcdep map names at this jitcode pc (`get_list_of_active_boxes`). Depth is
+/// the containing opcode's static table at this jitcode pc
+/// (`depth_containing_for_jitcode_pc` / `LiveVars.stack_depth_at`).
+fn vable_loop_carried_below_call_declines<Sym: WalkSym>(
+    ctx: &WalkContext<'_, '_, Sym>,
+    jit_pc: usize,
+    nargs: usize,
+) -> bool {
+    let Some(operand_depth) = table_operand_depth_at_jit_pc(ctx, jit_pc) else {
+        return false;
+    };
+    let kept_below = operand_depth.saturating_sub(nargs);
+    if kept_below == 0 {
+        return false;
+    }
+    let Some(stack_base) = walk_stack_base(ctx) else {
+        return false;
+    };
+    let pjc = if ctx.fbw_mode.inline_subwalk {
+        let Some(index) = ctx.walk_jitcode_index() else {
+            return false;
+        };
+        let Some(pjc) = crate::state::pyjitcode_for_jitcode_index(index as i32) else {
+            return false;
+        };
+        Some(pjc)
+    } else {
+        None
+    };
+    for slot in 0..kept_below {
+        let box_ref = match &pjc {
+            Some(pjc) => pjc
+                .pcdep_for_jitcode_pc(jit_pc)
+                .and_then(|pcdep| {
+                    crate::state::semantic_slot_color_for_ref_slot(&pcdep, stack_base + slot)
+                })
+                .and_then(|color| ctx.registers_r.get(color)),
+            None => vable_stack_box_at(ctx, stack_base, slot),
+        };
+        let Some(box_ref) = box_ref else {
+            continue;
+        };
+        if box_ref.is_input_arg() && !loop_carried_slot_keeps_fold_profitable(ctx, box_ref) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a callee that is not the walk's own code may take `CALL_ASSEMBLER`.
+///
+/// `_opimpl_recursive_call` (`pyjitpl.py`) falls through to
+/// `do_recursive_call(assembler_call=True)` with no extra callee screens.
+/// `direct_assembler_call` records `CALL_ASSEMBLER` to
+/// `warmstate.get_assembler_token(greenargs)`; the callee's compiled loop
+/// already contains its handlers. A raise that crosses the boundary is
+/// `handle_possible_exception` (`GUARD_NO_EXCEPTION`).
+///
+/// The `has_abort_permanent` decline (and the missing-facts decline) is a
+/// pyre-only screen with no upstream counterpart. `guess_call_kind`
+/// (`call.py`) returns `'recursive'` for a portal-runner call before any
+/// look-inside policy.
+fn foreign_callee_admits_call_assembler(w_code: *const ()) -> bool {
+    let Some(facts) = sub_jitcode_body_facts_for_code(w_code) else {
+        return false;
+    };
+    foreign_callee_facts_admit_call_assembler(facts)
+}
+
+fn foreign_callee_facts_admit_call_assembler(facts: crate::pyjitcode::InlineBodyFacts) -> bool {
+    !facts.has_abort_permanent
+}
+
+#[cfg(test)]
+mod foreign_call_assembler_admission_tests {
+    use super::*;
+    use crate::pyjitcode::InlineBodyFacts;
+
+    fn facts(has_exception_table: bool, has_abort_permanent: bool) -> InlineBodyFacts {
+        InlineBodyFacts {
+            contains_raise: false,
+            has_abort_permanent,
+            exc_override_straight_line: true,
+            exc_override_sample_safe: false,
+            index_sample_safe: false,
+            exc_override_has_nested_call: false,
+            owns_loop_header: false,
+            has_exception_table,
+        }
+    }
+
+    #[test]
+    fn callee_exception_table_does_not_block_call_assembler() {
+        // `_opimpl_recursive_call` fall-through has no callee-table screen.
+        // The `has_abort_permanent` decline is a pyre-only screen with no
+        // upstream counterpart (`guess_call_kind` returns `'recursive'` for
+        // a portal-runner call before any look-inside policy).
+        assert!(foreign_callee_facts_admit_call_assembler(facts(
+            true, false
+        )));
+        assert!(!foreign_callee_facts_admit_call_assembler(facts(
+            false, true
+        )));
+    }
+}
+
 /// #62: full-body-walk direct `CALL_ASSEMBLER` for a self-recursive call
 /// at the inline recursion-bound boundary.
 ///
@@ -10630,7 +10809,7 @@ fn finish_resolved_user_call_after_walk<'sess, Sym: WalkSym>(
                 for rel in 0..depth {
                     let semantic_slot = nlocals + rel;
                     let register_value =
-                        crate::state::semantic_slot_color_for_ref_slot(entries, semantic_slot)
+                        crate::state::semantic_slot_color_for_ref_slot(&entries, semantic_slot)
                             .and_then(|color| {
                                 state
                                     .callee_frame_state
@@ -14499,7 +14678,6 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
             live_after_jit_pc: usize::MAX,
             trace_ctx: ctx.trace_ctx,
             is_top_level: false,
-            passed_own_portal_merge: true,
             sub_jitcode_lookup: callee_lookup,
             entry_py_pc: inline_outer_entry_py_pc,
             outer_resume_marker_jit_pc: inline_outer_resume_marker_jit_pc,
@@ -20751,7 +20929,6 @@ fn bind_nested_generator_resume_at_parent<'a, Sym: WalkSym>(
         is_authoritative_executor: parent.is_authoritative_executor,
         trace_ctx,
         is_top_level: false,
-        passed_own_portal_merge: true,
         sub_jitcode_lookup: parent.sub_jitcode_lookup,
         entry_py_pc: parent.entry_py_pc,
         outer_resume_marker_jit_pc: parent.outer_resume_marker_jit_pc,
@@ -20828,7 +21005,6 @@ fn subwalk_frame_walk_ctx<'b, 'a: 'b, Sym: WalkSym>(
         is_authoritative_executor: parent.is_authoritative_executor,
         trace_ctx,
         is_top_level: false,
-        passed_own_portal_merge: true,
         sub_jitcode_lookup: parent.sub_jitcode_lookup,
         entry_py_pc: parent.entry_py_pc,
         outer_resume_marker_jit_pc: parent.outer_resume_marker_jit_pc,
@@ -24731,7 +24907,6 @@ impl<'a, Sym: WalkSym> SubWalkFrame<'a, Sym> {
             is_authoritative_executor: self.is_authoritative_executor,
             trace_ctx,
             is_top_level: false,
-            passed_own_portal_merge: true,
             sub_jitcode_lookup: self.sub_jitcode_lookup,
             entry_py_pc: self.entry_py_pc,
             outer_resume_marker_jit_pc: self.outer_resume_marker_jit_pc,
@@ -26920,7 +27095,6 @@ fn try_latch_effectful_helper_child_abort<'a, Sym: WalkSym>(
             is_authoritative_executor: child.is_authoritative_executor,
             trace_ctx,
             is_top_level: false,
-            passed_own_portal_merge: true,
             sub_jitcode_lookup: child.sub_jitcode_lookup,
             entry_py_pc: child.entry_py_pc,
             outer_resume_marker_jit_pc: child.outer_resume_marker_jit_pc,
