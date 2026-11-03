@@ -1,10 +1,14 @@
 # pyre-check: max-pypy-ratio=12
 # pyre-check: jitstats-band=guard_failures=232
-# Every backend reads guard_failures 8655 (15 loops, 27 bridges) at check.py's
-# 4MB PYPY_GC_NURSERY pin. The function-entry traces include `use_int` and
-# `use_contains`, which PyPy compiles too. `use_subscript`, whose `table[k]` is
-# one residual call, gets no function-entry trace, as in PyPy, whose entry
-# bridges here are `use_contains`, `use_int`, `use_map` and `use_str`.
+# dynasm reads guard_failures 9334 (16 loops, 28 bridges, 1 aborted loop) at
+# check.py's 4MB PYPY_GC_NURSERY pin. `hit` also gets an entry trace at `#39`,
+# as PyPy grows mid-body `hit` entries. `use_contains`'s function-entry trace
+# aborts on a virtualizable escape during the `compare_value_from_tag` residual
+# call (`pyjitpl.py vable_after_residual_call`), where PyPy compiles it and
+# looks inside `list.find`; that abort is an open divergence. `use_subscript`,
+# whose `table[k]` is one residual call, gets no function-entry trace, as in
+# PyPy, whose entry bridges here are `use_contains`, `use_int`, `use_map` and
+# `use_str`.
 # The wasm guest runs the minor-GC schedule off its allocation
 # volume, and moving the builtin module from each ExecutionContext to the
 # object space changed that volume. The band covers guard_failures only. The
