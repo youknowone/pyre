@@ -548,6 +548,11 @@ pub unsafe fn record_application_traceback(
             return true;
         }
         let cell = roots.get(cell_slot);
+        // `exceptiondata.py get_standard_ll_exc_instance` / `compile.py memory_error`:
+        // traceback is recorded only on OperationError.
+        if crate::error::is_reusable_ll_exc_instance(cell) {
+            return true;
+        }
         if !(pyre_object::is_exception(cell) || crate::error::is_pyerror_object(cell)) {
             return true;
         }
