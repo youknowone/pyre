@@ -11767,9 +11767,9 @@ mod tests {
         for (i, fd) in listed.iter().enumerate() {
             assert_eq!(fd.index_in_parent(), i);
         }
-        // Declared tuple count after the W_CLASS_OFFSET filter: 14 payload
+        // Declared tuple count after the W_CLASS_OFFSET filter: 13 payload
         // rows. The static lists a trailing `w_class` that the builder drops.
-        assert_eq!(PYERROR_DESCR_GROUP.field_descrs.len(), 14);
+        assert_eq!(PYERROR_DESCR_GROUP.field_descrs.len(), 13);
         let named = field_descr_from_group_named(&*PYERROR_DESCR_GROUP, "kind");
         let listed_kind = listed
             .iter()
@@ -17913,12 +17913,6 @@ static PYERROR_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
             int(
                 "context_recorded",
                 std::mem::offset_of!(PyErrorObject, context_recorded),
-                std::mem::size_of::<bool>(),
-                false,
-            ),
-            int(
-                "prebuilt",
-                std::mem::offset_of!(PyErrorObject, prebuilt),
                 std::mem::size_of::<bool>(),
                 false,
             ),

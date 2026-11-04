@@ -23812,7 +23812,6 @@ fn operation_error_setup(kind: PyErrorKind, w_type: PyObjectRef) -> PyError {
         application_traceback: std::ptr::null_mut(),
         attach_tb: true,
         context_recorded: false,
-        prebuilt: false,
         reraise_lasti: -1,
         w_name_context: std::ptr::null_mut(),
         w_obj_context: std::ptr::null_mut(),
