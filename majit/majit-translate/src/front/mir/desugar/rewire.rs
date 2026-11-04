@@ -1892,6 +1892,7 @@ fn close_disc_arm(
             &site.result_payload0_ty,
             site.result_tag0_vsid,
             site.result_tag1_vsid,
+            &mut [],
         )?;
     }
     Ok(())
@@ -1995,6 +1996,7 @@ fn anchor_stored_scoped_result(
         &info.payload_ty,
         info.ok_vsid,
         info.err_vsid,
+        &mut [],
     )?;
     Ok(())
 }

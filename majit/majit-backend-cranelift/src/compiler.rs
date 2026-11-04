@@ -768,9 +768,12 @@ pub fn jit_exc_class_raw() -> i64 {
     JIT_EXC_TYPE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// RPython cpu.grab_exc_value parity: read exception value from TLS.
+/// `_store_and_reset_exception` (x86/assembler.py) parity: read
+/// `pos_exc_value` and zero `pos_exception` together with `pos_exc_value`.
 pub fn jit_exc_value_raw() -> i64 {
-    JIT_EXC_VALUE.load(std::sync::atomic::Ordering::Relaxed)
+    let value = JIT_EXC_VALUE.swap(0, std::sync::atomic::Ordering::Relaxed);
+    JIT_EXC_TYPE.store(0, std::sync::atomic::Ordering::Relaxed);
+    value
 }
 
 // ── Thread-local reference access shims ──

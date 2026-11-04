@@ -280,6 +280,13 @@ extern "C" fn is_plain_int1_word(item: i64) -> i64 {
     }
 }
 
+/// C-ABI residual bridge for `is_reusable_ll_exc_instance`: the exception
+/// word rides in through the integer arg slot and the boolean rides back
+/// widened to a word (`descr.py CallDescr.create_call_stub`).
+extern "C" fn is_reusable_ll_exc_instance_word(word: i64) -> i64 {
+    crate::error::is_reusable_ll_exc_instance(word as usize as pyre_object::PyObjectRef) as i64
+}
+
 extern "C" fn is_exact_type_word(obj: i64, tp: i64) -> i64 {
     majit_ir::icf_identity!("jit_fnaddr::is_exact_type_word");
     unsafe {
@@ -3875,6 +3882,15 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         "pyre_interpreter::exception_object_matches_stop_iteration",
         crate::opcode_ops::bh_exception_object_matches_stop_iteration,
     );
+    // `is_reusable_ll_exc_instance` residualises over process-global
+    // `OnceLock` prebuilt instances. Bind the word-ABI bridge: a raw
+    // `-> bool` defines only the low byte of the result.
+    cpa1!(
+        &mut entries,
+        "pyre_interpreter::error::is_reusable_ll_exc_instance",
+        "pyre_interpreter::is_reusable_ll_exc_instance",
+        is_reusable_ll_exc_instance_word,
+    );
     // `pin_root` pushes onto the TLS `SHADOW_STACK` (the `shadow_stack_len`
     // twin), `dereference` reads the weakref `w_obj_weak` slot
     // (`@jit.dont_look_inside` upstream, the `proxy_type` twin), and
@@ -5149,17 +5165,6 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         &mut entries,
         "pyre_interpreter::objspace::descroperation::jit_bigint_divrem_returns_lhs_remainder",
         crate::objspace::descroperation::jit_bigint_divrem_returns_lhs_remainder,
-    );
-    // Floored `divmod` projections used by the zero-checked interpreter seams.
-    cp2!(
-        &mut entries,
-        "pyre_interpreter::objspace::descroperation::jit_bigint_div_floor",
-        crate::objspace::descroperation::jit_bigint_div_floor,
-    );
-    cp2!(
-        &mut entries,
-        "pyre_interpreter::objspace::descroperation::jit_bigint_mod_floor",
-        crate::objspace::descroperation::jit_bigint_mod_floor,
     );
     // Machine-int-divisor legs of the same seams (`_int_floordiv` / `_int_mod`).
     cp2!(
