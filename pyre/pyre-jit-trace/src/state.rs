@@ -10482,7 +10482,8 @@ pub(crate) fn reconstruct_inline_recipe(
     // callable and the arguments demanded, so every argument-taking inlined
     // call declined and its guard was blacklisted.  A void call consumes its
     // operands the same way, so the exemption follows `in_a_call`; only a
-    // result-bank call's result occupies the topmost post-call slot, so a void
+    // `'r'` call's result occupies the topmost post-call slot (int/float
+    // results have no `locals_cells_stack_w` slot), so a void or int/float
     // call's floor stays at the post-call depth and keeps every slot below it
     // demanded.
     let unreconstructable_operand_floor = if in_a_call {
@@ -19723,10 +19724,11 @@ pub(crate) fn reconstructed_callee_recipe_is_portable(recipe: &ReconstructRecipe
 ///
 /// The walk runs the frame the way [`setup_reconstructed_callee_frame`]'s own
 /// constructor would, so it is left in the same state that constructor leaves
-/// its frame in: the locals/cells prefix stored through the heap cache, with
-/// `valuestackdepth` at the recipe's captured depth. Operand-stack temps stay
-/// as the deopt restore left them.  `None` — the caller builds a frame — when
-/// the level carried no frame red.
+/// its frame in: the locals/cells prefix stored through the heap cache. The
+/// resumed frame keeps the `valuestackdepth` its resume data carried
+/// (`consume_boxes` writes registers, not the frame's virtualizable fields).
+/// Operand-stack temps stay as the deopt restore left them.  `None` — the
+/// caller builds a frame — when the level carried no frame red.
 ///
 /// An inlined callee's `PyFrame` is a nursery object (`NewWithVtable`).  The
 /// store below can allocate, so the frame is pinned and the pointer is
@@ -19994,18 +19996,6 @@ fn store_reconstructed_callee_array_image(
     // The frame may already be old, and the stores above can hand it young
     // references.
     frame_array_write_barrier(live_frame as *mut u8, live_arr);
-    let published_vsd = recipe
-        .valuestackdepth
-        .min(arr_len)
-        .max(stack_base.min(arr_len));
-    let vsd = ctx.const_int(published_vsd as i64);
-    let vsd_descr = crate::descr::pyframe_stack_depth_descr();
-    ctx.execute_setfield_gc(frame, vsd, vsd_descr);
-    let live_frame =
-        pyre_object::gc_roots::shadow_stack_get(root_base + 1) as *mut pyre_interpreter::PyFrame;
-    if !live_frame.is_null() {
-        unsafe { (*live_frame).valuestackdepth = published_vsd };
-    }
     Some(())
 }
 
@@ -20341,6 +20331,11 @@ pub(crate) fn setup_reconstructed_callee_frame(
             &live_prefix,
             stack_base,
         )?;
+        let vsd = ctx.const_int(valuestackdepth as i64);
+        let vsd_descr = crate::descr::pyframe_stack_depth_descr();
+        let vsd_idx = vsd_descr.index();
+        ctx.record_op_with_descr(OpCode::SetfieldGc, &[frame_vable, vsd], vsd_descr);
+        ctx.heapcache_setfield_cached(frame_vable, vsd_idx, vsd);
         drop(concrete_frame);
         // Keep the pins across `assemble_bridge_inline_pending` and the
         // `set_opref_concrete` loop. Re-read via `shadow_stack_get`, matching
