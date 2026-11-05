@@ -14535,7 +14535,7 @@ pub(crate) fn try_walker_specialize_sys_getframe<Sym: WalkSym>(
     // before the hook reads `f_lineno`. An ancestor (depth > 0) keeps the
     // coordinate its own caller CALL left on it.
     if depth_value == 0 {
-        residual_call::publish_portal_executing_last_instr(ctx, cur_op, cur_ptr);
+        residual_call::publish_portal_executing_last_instr(ctx, op.pc, cur_op, cur_ptr);
     }
     maybe_walker_vable_and_vrefs_before_residual_call(ctx, op.pc);
     let returned = pyre_interpreter::module::sys::vm::jit_audit_sys_getframe(
