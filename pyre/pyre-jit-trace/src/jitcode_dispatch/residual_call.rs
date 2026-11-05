@@ -8804,12 +8804,16 @@ pub(crate) fn disarm_folded_inline_callee_after_escape<Sym: WalkSym>(
 /// audit hook) reads the heap, so this republishes the virtualizable
 /// `last_instr` static onto the live frame and records the matching
 /// `vable_setfield_descr` for compiled execution. The heap cache flushes
-/// the lazy store before the call.
+/// the lazy store before the call. The published coordinate is the executing
+/// opcode at `jit_pc` (`portal_residual_last_instr_py_pc`), not the shadow
+/// `last_instr` box, which still holds the previous opcode's value
+/// (`pyopcode.py dispatch_bytecode`).
 ///
 /// Returns `None` when this walk is inside an inline callee — that frame's
 /// coordinate is [`record_and_publish_inline_callee_last_instr`].
 pub(crate) fn publish_portal_executing_last_instr<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
+    jit_pc: usize,
     frame_op: OpRef,
     frame_ptr: *mut pyre_interpreter::PyFrame,
 ) -> Option<u32> {
@@ -8825,7 +8829,7 @@ pub(crate) fn publish_portal_executing_last_instr<Sym: WalkSym>(
             .inline_caller_py_pc
             .or_else(|| portal_vable_last_instr_py_pc(ctx))?
     } else {
-        portal_vable_last_instr_py_pc(ctx)?
+        portal_residual_last_instr_py_pc(ctx, jit_pc)?
     };
     if ctx.fbw_mode.transparent_helper_subwalk && py_pc == 0 {
         return None;

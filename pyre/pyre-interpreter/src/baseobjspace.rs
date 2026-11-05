@@ -11193,7 +11193,7 @@ pub fn space_int(obj: PyObjectRef) -> Result<PyObjectRef, PyError> {
         .map(|w_type| w_type.as_ptr())
         .unwrap_or(obj);
     let mut w_result = unsafe { get_and_call_function(method, obj, w_type, &[]) }?;
-    // baseobjspace.py — an exact int returns directly.
+    // baseobjspace.py `W_Root.int` — an exact int returns directly.
     let w_int = crate::typedef::gettypefor(&pyre_object::INT_TYPE).map_or(PY_NULL, |p| p.as_ptr());
     if crate::typedef::r#type(w_result).map_or(PY_NULL, |p| p.as_ptr()) == w_int {
         return Ok(w_result);

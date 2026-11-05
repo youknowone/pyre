@@ -1148,6 +1148,7 @@ two-phase-annotate-skipped	pyre_interpreter::objspace::descroperation::iadd_impl
 two-phase-annotate-skipped	pyre_interpreter::objspace::descroperation::inplace_pow
 two-phase-annotate-skipped	pyre_interpreter::objspace::descroperation::invert_inner
 two-phase-annotate-skipped	pyre_interpreter::objspace::descroperation::isub_impl
+two-phase-annotate-skipped	pyre_interpreter::objspace::descroperation::long_mod
 two-phase-annotate-skipped	pyre_interpreter::objspace::descroperation::mod_
 two-phase-annotate-skipped	pyre_interpreter::objspace::descroperation::mod_impl
 two-phase-annotate-skipped	pyre_interpreter::objspace::descroperation::mul
