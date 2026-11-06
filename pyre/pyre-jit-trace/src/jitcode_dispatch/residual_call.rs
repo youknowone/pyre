@@ -9278,17 +9278,7 @@ fn record_operator_tail_residual_inner<Sym: WalkSym>(
         })
         .collect();
     let funcptr = ctx.trace_ctx.const_int(tail.tail_call().0);
-    // `call.py getcalldescr`: an initializer is an arbitrary Python call,
-    // so the TypeCallNew tail gets the most general effects (it may force
-    // frames, write any field and invalidate quasi-immutables). The
-    // BinopLast tail only raises the unsupported-operand TypeError. Len
-    // is the same CanRaise as BinopLast: `index` / `_check_len_result`.
-    let ei = match tail {
-        crate::operator_continuation::OperatorTail::TypeCallNew => {
-            majit_ir::EffectInfo::MOST_GENERAL
-        }
-        _ => majit_ir::EffectInfo::new(majit_ir::ExtraEffect::CanRaise, OopSpecIndex::None),
-    };
+    let ei = tail.effect_info();
     let arg_types: Vec<Type> = vec![Type::Ref; args.len()];
     let descr = majit_metainterp::make_call_descr_with_effect(&arg_types, Type::Ref, ei.clone());
     let call_descr = descr
@@ -11298,22 +11288,9 @@ pub(crate) fn dispatch_residual_call_iRd_kind_at<Sym: WalkSym>(
         return Ok((DispatchOutcome::Continue, op.next_pc));
     }
 
-    // Offer the specific pop fold before generic builtin inlining. Now that
-    // `list.pop` has a `__majit_wrap_*` gateway, the generic path finds its
-    // jitcode and otherwise descends into the wrapper until `w_list_pop_end`'s
-    // `w_list_lock`. Inside an inline subwalk the fold's guards must resume in the
-    // callee (`capture_resumedata` snapshots every `MIFrame`); where they still
-    // collapse to the caller CALL boundary, the resume would repeat an earlier
-    // caller side effect.
-    if ctx.is_authoritative_executor
-        && (!ctx.fbw_mode.inline_subwalk
-            || crate::jitcode_dispatch::walker_inline_guard_resumes_in_callee(ctx))
-        && dst_bank == 'r'
-        && foldable_runtime_helper == majit_ir::RuntimeHelperKind::CallFn
-        && try_walker_orthodox_list_pop(ctx, code, op, &r_args, dst)?.is_some()
-    {
-        return continue_after_no_driver_finishframe(ctx, op.next_pc, op.pc);
-    }
+    // `listobject.py W_ListObject.descr_pop` owns the empty check and
+    // IndexError before `pop_end`. Enter its generated builtin gateway below:
+    // the inner pop helper's Option return is not the Python CALL result.
 
     // `ABCMeta.__instancecheck__` is Python.  Enter it before the wrapper
     // descent: an `Err` from that descent aborts the trace.  Ordinary

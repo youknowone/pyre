@@ -16217,8 +16217,9 @@ fn newutf8_and_int_descr_str_jitcodes_are_the_pypy_leaf() {
     );
     dump(&descr_str.code, "descr_str");
     // `ll_int2dec` is the one residual that returns the STR; `len(res)` is
-    // `LLHelpers.ll_strlen`, a field read off that STR, and the result is
-    // wrapped by the inlined newutf8 body.
+    // `LLHelpers.ll_strlen` (`len(s.chars)`), which
+    // `jtransform.py rewrite_op_getinteriorarraysize` rewrites to `strlen`,
+    // and the result is wrapped by the inlined newutf8 body.
     assert_eq!(
         descr_str_ops
             .iter()
@@ -16229,9 +16230,9 @@ fn newutf8_and_int_descr_str_jitcodes_are_the_pypy_leaf() {
     );
     let strlen_at = descr_str_ops
         .iter()
-        .position(|op| *op == "getfield_gc_i" || *op == "strlen")
+        .position(|op| *op == "strlen")
         .unwrap_or_else(|| {
-            panic!("descr_str must read the STR length (strlen / field); ops={descr_str_ops:?}")
+            panic!("descr_str must read the STR length with strlen; ops={descr_str_ops:?}")
         });
     let int2dec_at = descr_str_ops
         .iter()
@@ -16291,9 +16292,8 @@ fn format_int_decimal_jitcode_is_the_fill_number_leaf() {
     );
     assert_eq!(jc.calldescr().result_type, 'r', "ops={ops:?}");
     assert!(
-        ops.iter()
-            .any(|op| *op == "getfield_gc_i" || *op == "strlen"),
-        "the STR length is `ll_strlen` inlined (strlen) or a field read; ops={ops:?}"
+        ops.iter().any(|op| *op == "strlen"),
+        "the STR length is strlen; ops={ops:?}"
     );
     assert!(
         ops.iter()
@@ -42822,100 +42822,6 @@ fn foriter_body_identity_names_the_jitcode_its_op_pc_indexes() {
         }
         other => panic!("expected the callee's Jit coordinate, got {other:?}"),
     }
-}
-
-#[test]
-fn a_guard_after_the_subwalks_store_is_what_declines_the_pop_fold() {
-    let _test_gil = crate::TestGilGuard::acquire();
-    use super::specialize::subwalk_guard_follows_store;
-
-    let obj = OpRef::input_arg_ref(0);
-    let value = OpRef::ConstInt(7);
-
-    // The shape `w_list_pop_end_inner`'s Integer arm records today: every guard
-    // is ahead of `ll_list_int_set_len`, so a CALL-boundary resume re-executes
-    // a pop that has not happened.
-    let mut tc = TraceCtx::for_test_types(&[Type::Ref]);
-    let start = tc.get_trace_position();
-    tc.record_guard(majit_ir::OpCode::GuardNonnull, &[obj]);
-    tc.record_op(majit_ir::OpCode::SetfieldGc, &[obj, value]);
-    assert!(
-        !subwalk_guard_follows_store(&tc, start),
-        "guard-then-store is the sound order and must not decline"
-    );
-
-    // What removing the `w_int_new` short-circuit would produce: the boxing
-    // body's own guards land after the length is already shrunk, so the same
-    // resume pops a second time.
-    let mut tc = TraceCtx::for_test_types(&[Type::Ref]);
-    let start = tc.get_trace_position();
-    tc.record_op(majit_ir::OpCode::SetfieldGc, &[obj, value]);
-    tc.record_guard(majit_ir::OpCode::GuardNonnull, &[obj]);
-    assert!(
-        subwalk_guard_follows_store(&tc, start),
-        "a guard past the body's first store is the double-apply shape"
-    );
-
-    // The window starts at the recorded position: the caller's own pre-descent
-    // stores are not the body's, and a guard after them is not a finding.
-    let mut tc = TraceCtx::for_test_types(&[Type::Ref]);
-    tc.record_op(majit_ir::OpCode::SetfieldGc, &[obj, value]);
-    let start = tc.get_trace_position();
-    tc.record_guard(majit_ir::OpCode::GuardNonnull, &[obj]);
-    assert!(
-        !subwalk_guard_follows_store(&tc, start),
-        "ops recorded before the sub-walk are outside the window"
-    );
-
-    // Array stores commit just as much as field stores.
-    let mut tc = TraceCtx::for_test_types(&[Type::Ref]);
-    let start = tc.get_trace_position();
-    tc.record_op(majit_ir::OpCode::SetarrayitemGc, &[obj, value, value]);
-    tc.record_guard(majit_ir::OpCode::GuardNonnull, &[obj]);
-    assert!(
-        subwalk_guard_follows_store(&tc, start),
-        "SetarrayitemGc is a committed store too"
-    );
-
-    // A start past the end is a window that no longer exists — an empty read
-    // there must not pass for "no guard after a store".
-    let tc = TraceCtx::for_test_types(&[Type::Ref]);
-    let mut past_end = tc.get_trace_position();
-    past_end._count = (tc.num_inputargs() + tc.num_ops() + 1) as u32;
-    assert!(
-        subwalk_guard_follows_store(&tc, past_end),
-        "an unreadable window declines"
-    );
-
-    // A dead failarg hole makes `num_ops()` (`History.length`) larger than
-    // the recorded-op sequence `opcode_at` indexes. Scanning to `num_ops()`
-    // would read `None` past the last slot and decline a sound window.
-    let mut tc =
-        TraceCtx::for_test_input_layout(&[Type::Ref, Type::Int, Type::Int], &[true, true, false]);
-    assert!(
-        tc.num_ops() > tc.opcode_at_len(),
-        "History.length counts the dead hole; opcode_at_len does not"
-    );
-    let start = tc.get_trace_position();
-    assert!(
-        !subwalk_guard_follows_store(&tc, start),
-        "an empty recorded window is not a guard after a store"
-    );
-    tc.record_guard(majit_ir::OpCode::GuardNonnull, &[obj]);
-    tc.record_op(majit_ir::OpCode::SetfieldGc, &[obj, value]);
-    assert!(
-        !subwalk_guard_follows_store(&tc, start),
-        "guard-then-store stays sound when History.length counts a hole"
-    );
-    let mut tc =
-        TraceCtx::for_test_input_layout(&[Type::Ref, Type::Int, Type::Int], &[true, true, false]);
-    let start = tc.get_trace_position();
-    tc.record_op(majit_ir::OpCode::SetfieldGc, &[obj, value]);
-    tc.record_guard(majit_ir::OpCode::GuardNonnull, &[obj]);
-    assert!(
-        subwalk_guard_follows_store(&tc, start),
-        "a guard past the body's first store still declines with a hole"
-    );
 }
 
 /// `mirror_vable_static_to_boxes` must complete the `_opimpl_setfield_vable`
