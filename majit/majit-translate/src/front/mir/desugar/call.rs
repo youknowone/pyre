@@ -731,7 +731,7 @@ impl<'a> Lowering<'a> {
         // Call.generics the fixture (and Charon) often leaves behind.
         let specialize_generics = match &call.func {
             CallFunc::Regular(reg) => match &reg.kind {
-                CallKind::Trait(v) => crate::front::clause_spec::trait_impl_method(v, self.llbc)
+                CallKind::Trait(v) => crate::front::clause_spec::trait_impl_method(v, None, self.llbc)
                     .map(|(_, impl_g)| merge_impl_and_method_generics(&impl_g, &reg.generics))
                     .or_else(|| Some((*reg.generics).clone())),
                 _ => Some((*reg.generics).clone()),
@@ -8061,22 +8061,22 @@ impl<'a> Lowering<'a> {
                 let passes_pairs = !pair_lens.is_empty();
                 let mut args = splice_pair_lens(args, pair_lens);
                 if let Some((trait_root, method_name)) = indirect {
-                    // `SetStrategy::{add,remove,has_key}` take
+                    // `SetStrategy::remove` and `has_key` take
                     // `(&self, w_set, ObjectKey, hash)`. The flow graph drops
                     // the ZST `&self`. `ObjectKey` is one pointer
                     // (`rordereddict.py get_ll_dict` DICTKEY = OBJECTPTR);
                     // the digest is the third residual word (`ll_hash_from_cache`).
-                    // The residual words are `(w_set, ObjectKey, hash)`. The
-                    // vtable slot is the rustc method, which would read those
-                    // words as `self` and `w_set`. Call the word trampoline
-                    // that matches the residual instead. Do not recast the
-                    // receiver before this trampoline. Inside the trampoline
-                    // the vtable call is the operation itself, so it stays
-                    // an `indirect_call` for the effect analysis (the
-                    // trampoline is `dont_look_inside`; its body is
-                    // analyzed, never run as jitcode).
+                    // The vtable slot is the rustc method, which would read those
+                    // words as `self` and `w_set`, so call the word trampoline
+                    // that matches the residual instead; do not recast the
+                    // receiver; inside the trampoline the vtable call stays an
+                    // `indirect_call` (the trampoline is `dont_look_inside`).
+                    //
+                    // `SetStrategy::add` takes `(w_set, w_key)` wrapped
+                    // objects (`setobject.py SetStrategy.add`) and uses
+                    // the vtable `indirect_call` below, matching
+                    // `rpython/jit/codewriter/jtransform.py::handle_regular_indirect_call`.
                     let leaf = match method_name.as_str() {
-                        "add" => "set_strategy_add_key_ptr",
                         "remove" => "set_strategy_remove_key_ptr",
                         _ => "set_strategy_has_key_ptr",
                     };
@@ -8087,7 +8087,7 @@ impl<'a> Lowering<'a> {
                         .as_deref()
                         .unwrap_or(self.graph.name.as_str());
                     if trait_root == "SetStrategy"
-                        && matches!(method_name.as_str(), "add" | "remove" | "has_key")
+                        && matches!(method_name.as_str(), "remove" | "has_key")
                         && (args.len() == 3 || args.len() == 4)
                         && current_fn != trampoline_path
                     {
@@ -11105,7 +11105,8 @@ impl<'a> Lowering<'a> {
                 kind: CallKind::Trait(v),
                 ..
             }) => {
-                if let Some((fn_id, _)) = crate::front::clause_spec::trait_impl_method(v, self.llbc)
+                if let Some((fn_id, _)) =
+                    crate::front::clause_spec::trait_impl_method(v, None, self.llbc)
                 {
                     vec![fn_id]
                 } else if let Some((fn_id, _, _)) =
@@ -11311,10 +11312,20 @@ impl<'a> Lowering<'a> {
         method_generics: &serde_json::Value,
         bindings: &crate::front::repr_binding::BindingKey,
     ) -> Option<(Vec<String>, Option<(String, String, Option<String>)>)> {
-        let (fn_id, impl_generics) =
-            crate::front::clause_spec::trait_impl_method(payload, self.llbc)?;
-        let generics = merge_impl_and_method_generics(&impl_generics, method_generics);
+        let (fn_id, impl_generics) = crate::front::clause_spec::trait_impl_method(
+            payload,
+            Some(method_generics),
+            self.llbc,
+        )?;
         let fd = self.llbc.fn_by_id(fn_id)?;
+        // TraitDefault already splices call generics
+        // (`provided_trait_default_generics` / `import_from_mixin`).
+        // Other impl methods merge them here (`FunctionDesc.cachedgraph`).
+        let generics = if fd.is_trait_default() {
+            impl_generics
+        } else {
+            merge_impl_and_method_generics(&impl_generics, method_generics)
+        };
         // Blanket `Into` is `U::from(self)` (`blanket_into_devirt`).
         // Naming that graph residualizes the unspecialized Into path;
         // Identity / Target run at `lower_call` / `call_target_segments`.
@@ -11436,16 +11447,18 @@ impl<'a> Lowering<'a> {
         // its own graph, including a look-inside generic whose body
         // names no `Clause`. The inner residual then sees the type
         // arguments. A still-open `Clause` ref refuses (`None`).
+        let mut generics_norm = generics.clone();
+        crate::front::clause_spec::normalize_trait_impl_projections(&mut generics_norm, self.llbc);
         let trait_refs =
-            crate::front::clause_spec::concrete_trait_refs_or_empty(generics, self.llbc)?;
+            crate::front::clause_spec::concrete_trait_refs_or_empty(&generics_norm, self.llbc)?;
         let (types, const_generics) =
-            crate::front::clause_spec::concrete_type_args(generics, self.llbc)?;
+            crate::front::clause_spec::concrete_type_args(&generics_norm, self.llbc)?;
         let harvest = path.rsplit("::").next().unwrap_or("fn").to_string();
         // Non-generic BindingKey copies keep the harvest leaf
         // (`specialize_argtype` analog). `spec_leaf` still suffixes
         // `__spec_{hash}` with empty type args.
         let leaf = if crate::front::clause_spec::decl_is_generic(fd) {
-            crate::front::clause_spec::spec_leaf(&harvest, fd.def_id, generics, self.llbc)
+            crate::front::clause_spec::spec_leaf(&harvest, fd.def_id, &generics_norm, self.llbc)
         } else {
             harvest
         };
@@ -11472,10 +11485,12 @@ impl<'a> Lowering<'a> {
         bindings: crate::front::repr_binding::BindingKey,
     ) -> Option<Vec<String>> {
         let cross = self.cross_crate?;
+        let mut generics_norm = generics.clone();
+        crate::front::clause_spec::normalize_trait_impl_projections(&mut generics_norm, self.llbc);
         let trait_refs =
-            crate::front::clause_spec::concrete_trait_refs_or_empty(generics, self.llbc)?;
+            crate::front::clause_spec::concrete_trait_refs_or_empty(&generics_norm, self.llbc)?;
         let (types, const_generics) =
-            crate::front::clause_spec::concrete_type_args(generics, self.llbc)?;
+            crate::front::clause_spec::concrete_type_args(&generics_norm, self.llbc)?;
         let mut result = None;
         let mut decline: Option<&'static str> = None;
         cross.with_crates(&mut |crates| {

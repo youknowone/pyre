@@ -2230,7 +2230,7 @@ impl<'a> RootStackAnalyzer<'a> {
             }
             // Builtins: arithmetic, `Box::new`, slice indexing.
             CallKind::Fun(FunId::Other(_)) => false,
-            CallKind::Trait(v) => self.analyze_trait_call(v, seen),
+            CallKind::Trait(v) => self.analyze_trait_call(v, Some(&reg.generics), seen),
             // A body reached through a pointer cannot know which caller's
             // close would rewind a pin it left behind, so it closes its own:
             // the per-graph balance `ShadowStackFrameworkGCTransformer` gives
@@ -2419,6 +2419,7 @@ impl<'a> RootStackAnalyzer<'a> {
     pub(in crate::front::mir) fn analyze_trait_call(
         &self,
         v: &serde_json::Value,
+        call_generics: Option<&serde_json::Value>,
         seen: &mut RootStackTracker,
     ) -> bool {
         let Some(arr) = v.as_array() else {
@@ -2429,7 +2430,8 @@ impl<'a> RootStackAnalyzer<'a> {
         else {
             return true;
         };
-        if let Some((fn_id, generics)) = crate::front::clause_spec::trait_impl_method(v, self.llbc)
+        if let Some((fn_id, generics)) =
+            crate::front::clause_spec::trait_impl_method(v, call_generics, self.llbc)
         {
             return self.analyze_direct_call(fn_id, Some(&generics), seen);
         }

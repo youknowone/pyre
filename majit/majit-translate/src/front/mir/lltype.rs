@@ -4504,6 +4504,14 @@ pub(in crate::front::mir) struct LlbcDerived {
     gcarray_item_wrappers: std::sync::OnceLock<
         std::collections::HashMap<u64, Vec<(majit_ir::descr::StructId, String)>>,
     >,
+    /// Local generic struct `def_id`s with two or more distinct concrete
+    /// suffixes. `struct_instantiation_suffix` splits those declarations
+    /// (`bookkeeper.py` `getuniqueclassdef`); a single observed suffix
+    /// keeps the unsuffixed template. Keyed by the current local-crate
+    /// roots: harvested-foreign classification (`llbc_harvested_foreign_body_crate_root`)
+    /// depends on them, so a later `register_local_crate_roots` must recompute.
+    pub(in crate::front::mir) split_local_generic_structs:
+        std::sync::Mutex<Option<(Vec<String>, std::sync::Arc<Vec<u64>>)>>,
 }
 
 pub(in crate::front::mir) fn llbc_derived(llbc: &Llbc) -> &LlbcDerived {
@@ -6546,8 +6554,8 @@ pub(in crate::front::mir) fn dont_look_inside_return_class_root(
         return Some(root);
     }
     // `&T` / `*mut T` of a non-GC `GcArray` ITEM (`rordereddict.py`
-    // `DICTENTRY` inlined in `GcArray`; `lltype.py` `Struct`). Stamp the
-    // unsuffixed template so residual `"ref"` intern's
+    // `get_ll_dict` `DICTENTRY` inlined in `GcArray`; `lltype.py`
+    // `Struct`). Stamp the unsuffixed template so residual `"ref"` intern's
     // `llannotation.py` `lltype_to_annotation` of `Ptr(STRUCT)`
     // (`declared_return_annotation` / `project_struct_field_type`). A
     // monomorph `Entry<K, V>` is the same ITEM; intern of the suffix
@@ -9237,11 +9245,13 @@ pub(in crate::front::mir) fn deref_callee_fun_decl<'a>(
 ) -> Option<&'a FunDecl> {
     let fn_id = match &reg.kind {
         CallKind::Fun(FunId::Regular { id }) => *id,
-        CallKind::Trait(payload) => crate::front::clause_spec::trait_impl_method(payload, llbc)
-            .map(|(id, _)| id)
-            .or_else(|| {
-                trait_impl_match_for_receiver(first_arg_ty?, payload, llbc).map(|(_, id, _)| id)
-            })?,
+        CallKind::Trait(payload) => {
+            crate::front::clause_spec::trait_impl_method(payload, Some(&reg.generics), llbc)
+                .map(|(id, _)| id)
+                .or_else(|| {
+                    trait_impl_match_for_receiver(first_arg_ty?, payload, llbc).map(|(_, id, _)| id)
+                })?
+        }
         _ => return None,
     };
     llbc.fn_by_id(fn_id)
@@ -9683,6 +9693,7 @@ pub(in crate::front::mir) fn tyref_ref_param_class_root(
     }
     tyref_input_class_root(ty, llbc, tombstoned, struct_fields)
         .or_else(|| tyref_strips_to_str(ty, llbc).then(|| "str".to_string()))
+        .or_else(|| tyref_generic_callable_bound_root(ty, llbc, generics))
         .or_else(|| tyref_generic_trait_bound_root(ty, llbc, generics))
         .or_else(|| tyref_split_core_enum_param_root(ty, llbc, tombstoned))
 }
@@ -10798,14 +10809,14 @@ pub(in crate::front::mir) fn tyref_transparent_inner_value_type(
                 // monomorphic at the use site).
                 let field_ty =
                     crate::front::clause_spec::subst_tyref(&field.ty, llbc, types, const_generics);
-                // The field's low-level value. A STR pointer (`*mut Utf8Str`,
-                // `*mut BytesBlock` — Charon erases the alias) is already
-                // `ValueType::Str`: `tyref_raw_ptr_pointee_is_string_value`
-                // runs before the GC-pointer arm of `tyref_to_value_type_with`.
-                // `registered_gc_ptr_class_root_with` answers for a raw
-                // pointer onto a registered GC ADT. The word is the STR
-                // (`ll_strhash` / `ll_streq`). Construction and `.0` are
+                // A STR pointer field (`*mut Utf8Str`, `*mut BytesBlock` —
+                // Charon erases the alias) is `ValueType::Str`
+                // ([`tyref_is_transparent_string_pointer_wrapper`] /
+                // `tyref_raw_ptr_pointee_is_string_value`). The word is the
+                // STR (`ll_strhash` / `ll_streq`). Construction and `.0` are
                 // then the identity.
+                // `registered_gc_ptr_class_root_with` answers for a raw
+                // pointer onto a registered GC ADT.
                 // A registered GC pointer peels the same way: `history.getkind`
                 // of a GC `Ptr` is `'ref'`, and `repr(transparent)` construction
                 // / `.0` are the identity on that word. Keep the wrapper only
@@ -10814,6 +10825,9 @@ pub(in crate::front::mir) fn tyref_transparent_inner_value_type(
                 // `adt_node_class_root_identity` names for a GcType struct).
                 // Peeling that object would intern the allocated instance as
                 // its payload pointer.
+                if tyref_is_transparent_string_pointer_wrapper(ty, llbc) {
+                    return Some(ValueType::Str);
+                }
                 let inner = tyref_to_value_type_with(
                     &field_ty,
                     llbc,
@@ -11732,7 +11746,9 @@ pub(in crate::front::mir) fn adt_node_class_root_identity(
             });
             // A generic struct in a harvested foreign-body crate is one
             // class per instantiation (`bookkeeper.py` `getuniqueclassdef`).
-            // Local-crate structs stay unsuffixed (closures). Exclusive
+            // Local-crate structs stay unsuffixed unless
+            // `split_local_generic_structs` marks two or more concrete
+            // suffixes (closures and modeled containers stay out). Exclusive
             // `Range` / `RangeInclusive` are named during type harvest so
             // the class does not wait on FunDecl crate-root notes. The
             // container family above stays excluded; Opaque TypeDecls
@@ -11927,7 +11943,7 @@ pub(in crate::front::mir) fn foreign_body_generic_struct_instantiation_suffix(
 
 /// `<T>` suffix from this ADT node's own type arguments. Does not
 /// recover an omitted-default unique Instantiated sibling.
-/// [`collect_foreign_generic_struct_instantiations`] uses this so unique
+/// [`super::collect_generic_struct_instantiations`] uses this so unique
 /// fill can call collect without re-entering the OnceLock.
 pub(in crate::front::mir) fn foreign_body_generic_struct_own_instantiation_suffix(
     name_path: &str,
@@ -11959,6 +11975,45 @@ pub(in crate::front::mir) fn foreign_body_generic_struct_own_instantiation_suffi
         }
     }
     split_struct_instantiation_suffix(adt, llbc, tombstoned)
+}
+
+/// `<T>` suffix from this ADT node's own type arguments for any
+/// concrete, non-container, non-closure `Struct`, local or harvested
+/// foreign. Closures and the core/std/alloc container family stay
+/// unsuffixed (`bookkeeper.py` `getuniqueclassdef`). Local candidates
+/// use concreteness so a unit or `f32` argument still records the
+/// instantiation (`rordereddict.py` `get_ll_dict`).
+pub(in crate::front::mir) fn generic_struct_own_instantiation_suffix(
+    name_path: &str,
+    adt: &serde_json::Map<String, serde_json::Value>,
+    llbc: &Llbc,
+    tombstoned: &std::collections::HashSet<String>,
+) -> Option<String> {
+    if let Some(suffix) =
+        foreign_body_generic_struct_own_instantiation_suffix(name_path, adt, llbc, tombstoned)
+    {
+        return Some(suffix);
+    }
+    let def_id = type_decl_ref_adt_id(adt)?;
+    let td = llbc.type_by_id(def_id)?;
+    if !matches!(td.kind, TypeDeclKind::Struct(_)) {
+        return None;
+    }
+    if type_decl_is_closure_env(td) || type_decl_is_builtin_adt(td) {
+        return None;
+    }
+    let leaf = name_path.rsplit("::").next().unwrap_or(name_path);
+    if majit_charon_reader::ullbc::is_closure_leaf(leaf) {
+        return None;
+    }
+    if crate::front::semantic::is_list_family_spelling(name_path) {
+        return None;
+    }
+    let crate_root = name_path.split("::").next().unwrap_or(name_path);
+    if matches!(crate_root, "core" | "std" | "alloc") {
+        return None;
+    }
+    concrete_struct_instantiation_suffix(adt, llbc, tombstoned)
 }
 
 pub(in crate::front::mir) fn unique_foreign_generic_struct_instantiation_suffix(
@@ -12012,13 +12067,16 @@ fn unique_foreign_generic_struct_instantiation_table(
         };
         rows.push((path.to_string(), suffix));
     }
-    for inst in super::collect_foreign_generic_struct_instantiations(llbc, tombstoned) {
+    for inst in super::collect_generic_struct_instantiations(llbc, tombstoned) {
         let Some(td) = llbc.type_by_id(inst.def_id) else {
             continue;
         };
         let path = td.item_meta.name_path_str();
         let crate_root = path.split("::").next().unwrap_or(path);
         if matches!(crate_root, "core" | "std" | "alloc") {
+            continue;
+        }
+        if !llbc_harvested_foreign_body_crate_root(llbc, crate_root) {
             continue;
         }
         rows.push((path.to_string(), inst.suffix));
@@ -12220,6 +12278,28 @@ pub(in crate::front::mir) fn struct_instantiation_suffix(
         .or_else(|| {
             entry_family_holder_struct_instantiation_suffix(name_path, adt, llbc, tombstoned)
         })
+        .or_else(|| {
+            local_split_generic_struct_instantiation_suffix(name_path, adt, llbc, tombstoned)
+        })
+}
+
+/// `<T>` suffix for a local generic struct with two or more observed
+/// concrete instantiations (`bookkeeper.py` `getuniqueclassdef`). A
+/// single observed suffix keeps the unsuffixed template. After the
+/// declaration is marked, unit and `f32` arguments still suffix the
+/// use site (`rordereddict.py` `get_ll_dictiter`).
+fn local_split_generic_struct_instantiation_suffix(
+    _name_path: &str,
+    adt: &serde_json::Map<String, serde_json::Value>,
+    llbc: &Llbc,
+    tombstoned: &std::collections::HashSet<String>,
+) -> Option<String> {
+    let def_id = type_decl_ref_adt_id(adt)?;
+    let marked = super::cached_split_local_generic_struct_ids(llbc, tombstoned);
+    if !marked.iter().any(|id| *id == def_id) {
+        return None;
+    }
+    concrete_struct_instantiation_suffix(adt, llbc, tombstoned)
 }
 
 pub(in crate::front::mir) fn split_struct_instantiation_suffix(
@@ -12234,6 +12314,26 @@ pub(in crate::front::mir) fn split_struct_instantiation_suffix(
             .iter()
             .all(|a| type_arg_splits_per_instantiation(a))
     {
+        return None;
+    }
+    Some(format!("<{}>", type_args.join(",")))
+}
+
+/// `<…>` suffix when every ADT argument is fully substituted.
+/// Unit and `f32` are concrete (`type_arg_is_concrete`) even though they
+/// are not independently split-worthy (`type_arg_splits_per_instantiation`).
+/// `collect_generic_struct_instantiations` records each such candidate
+/// (`description.py` `FunctionDesc.specialize`; `bookkeeper.py`
+/// `getuniqueclassdef`). Distinct from [`split_struct_instantiation_suffix`],
+/// which keeps the unit/single-float policy for enum/range payload
+/// decisions. `rordereddict.py` `get_ll_dict` / `get_ll_dictiter`.
+pub(in crate::front::mir) fn concrete_struct_instantiation_suffix(
+    adt: &serde_json::Map<String, serde_json::Value>,
+    llbc: &Llbc,
+    tombstoned: &std::collections::HashSet<String>,
+) -> Option<String> {
+    let type_args = render_adt_type_args(adt, llbc, 0, tombstoned);
+    if type_args.is_empty() || !type_args.iter().all(|a| type_arg_is_concrete(a)) {
         return None;
     }
     Some(format!("<{}>", type_args.join(",")))
@@ -12808,88 +12908,45 @@ fn fn_ptr_pointee_is_gcref(pointee: &serde_json::Value, llbc: &Llbc) -> bool {
     majit_ir::descr::class_root_leaf(&path) == "GcRef"
 }
 
-/// Clone a Charon `Ref` / `RawPtr` node with `pointee` in the inner slot.
-fn retarget_pointer_wrapper(
-    wrapper: &serde_json::Value,
-    pointee: serde_json::Value,
-) -> serde_json::Value {
-    let mut obj = wrapper.clone();
-    let Some(map) = obj.as_object_mut() else {
-        return obj;
-    };
-    if let Some(r) = map.get_mut("Ref") {
-        if let Some(arr) = r.as_array_mut() {
-            if arr.len() > 1 {
-                arr[1] = pointee;
-            }
-        } else if let Some(inner) = r.as_object_mut() {
-            inner.insert("ty".to_string(), pointee);
-        }
-    } else if let Some(arr) = map.get_mut("RawPtr").and_then(|v| v.as_array_mut())
-        && !arr.is_empty()
-    {
-        arr[0] = pointee;
-    }
-    obj
+/// Container `Adt.generics.types` and `const_generics`, empty when a key
+/// is absent. `None` when `container` is not an ADT with generics.
+fn tyref_container_adt_generics(
+    container: &TyRef,
+    llbc: &Llbc,
+) -> Option<(Vec<serde_json::Value>, Vec<serde_json::Value>)> {
+    let adt = tyref_node(container, llbc)
+        .and_then(|n| strip_ty_wrappers(n, llbc))?
+        .as_object()?
+        .get("Adt")?
+        .as_object()?;
+    let generics = type_decl_ref_generics(adt, llbc)?;
+    let types = generics
+        .get("types")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let const_generics = generics
+        .get("const_generics")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    Some((types, const_generics))
 }
 
-/// Bound TypeVar at `ty` replaced by `container`'s `Adt.generics.types`
-/// (`substitute_field_type`). A `Result<T,E>::Ok.0` decl is `T`; the
-/// use-site container carries `*mut u8`. `PtrRepr.rtype_getattr` keeps
-/// the field's declared pointer wrappers; only the type variable is
-/// replaced (`&T` with `T = i64` stays `&i64`).
+/// The container's `Adt.generics` (`types` and `const_generics`) are
+/// substituted through the whole declared field type (`substitute_field_type`).
+/// Declared pointer wrappers are kept (`&T` with `T = i64` stays `&i64`),
+/// and a nested ADT field (`*mut GcEntries<K,V>`) becomes its instantiation
+/// (`get_ll_dict` mints one DICTENTRY per `(DICTKEY, DICTVALUE)`).
 pub(in crate::front::mir) fn tyref_subst_bound_typevar(
     ty: &TyRef,
     container: &TyRef,
     llbc: &Llbc,
 ) -> TyRef {
-    let Some(mut cur) = tyref_node(ty, llbc) else {
+    let Some((types, const_generics)) = tyref_container_adt_generics(container, llbc) else {
         return clone_tyref(ty);
     };
-    let mut wrappers: Vec<serde_json::Value> = Vec::new();
-    for _ in 0..24 {
-        let Some(peeled) = strip_ty_indirections(cur, llbc) else {
-            return clone_tyref(ty);
-        };
-        cur = peeled;
-        let Some(obj) = cur.as_object() else {
-            return clone_tyref(ty);
-        };
-        if let Some(r) = obj.get("Ref") {
-            wrappers.push(cur.clone());
-            let (inner, _) = ref_inner_and_kind(r);
-            let Some(inner) = inner else {
-                return clone_tyref(ty);
-            };
-            cur = inner;
-            continue;
-        }
-        if let Some(arr) = obj.get("RawPtr").and_then(serde_json::Value::as_array) {
-            wrappers.push(cur.clone());
-            let Some(inner) = arr.first() else {
-                return clone_tyref(ty);
-            };
-            cur = inner;
-            continue;
-        }
-        break;
-    }
-    let Some(idx) = typevar_bound_index(cur) else {
-        return clone_tyref(ty);
-    };
-    let Some(arg) = tyref_adt_generics_type_arg(container, idx as usize, llbc) else {
-        return clone_tyref(ty);
-    };
-    if wrappers.is_empty() {
-        return arg;
-    }
-    let Some(mut node) = tyref_node(&arg, llbc).cloned() else {
-        return clone_tyref(ty);
-    };
-    for wrapper in wrappers.iter().rev() {
-        node = retarget_pointer_wrapper(wrapper, node);
-    }
-    TyRef::Other(node.into())
+    crate::front::clause_spec::subst_tyref(ty, llbc, &types, &const_generics)
 }
 
 /// One `Adt.generics.types[index]` from `container`, peeling `Ref`.
@@ -12898,17 +12955,8 @@ pub(in crate::front::mir) fn tyref_adt_generics_type_arg(
     index: usize,
     llbc: &Llbc,
 ) -> Option<TyRef> {
-    let adt = tyref_node(container, llbc)
-        .and_then(|n| strip_ty_wrappers(n, llbc))?
-        .as_object()?
-        .get("Adt")?
-        .as_object()?;
-    let node = type_decl_ref_generics(adt, llbc)?
-        .as_object()?
-        .get("types")?
-        .as_array()?
-        .get(index)?;
-    serde_json::from_value(node.clone()).ok()
+    let (types, _) = tyref_container_adt_generics(container, llbc)?;
+    serde_json::from_value(types.get(index)?.clone()).ok()
 }
 
 /// A `u8` scalar (the host `&[u8]` pair item), including behind the
@@ -13028,6 +13076,42 @@ pub(in crate::front::mir) fn tyref_is_option_of_object_pointer_slice(
     })
 }
 
+/// `#[repr(transparent)]` wrapper whose unique non-ZST field is a niched
+/// string pointer: `NonNull<_>`, `&_`, `&mut _`, or `Box<_>` of a string
+/// value (`transparent_nonzst_field` + [`one_level_pointer_pointee`]).
+/// A raw `*const`/`*mut` has no invalid bit-pattern, so
+/// `Option<W(*mut T)>` is a tagged aggregate (`Some(W(null))` ≠ `None`).
+///
+/// Shared by [`tyref_transparent_inner_value_type`]'s Str arm and
+/// [`tyref_is_option_of_string_value`] so the projection and the
+/// nullable-string niche cannot disagree.
+pub(in crate::front::mir) fn tyref_is_transparent_string_pointer_wrapper(
+    ty: &TyRef,
+    llbc: &Llbc,
+) -> bool {
+    let Some(node) = tyref_node(ty, llbc).and_then(|n| strip_ty_wrappers(n, llbc)) else {
+        return false;
+    };
+    let Some(decl) = adt_node_def_id(node).and_then(|id| llbc.type_by_id(id)) else {
+        return false;
+    };
+    if !decl.is_repr_transparent() {
+        return false;
+    }
+    let Some(field) = type_node_peel_one_transparent_field(node, llbc) else {
+        return false;
+    };
+    let Some(field) = type_node_peel_aliases(&field, llbc) else {
+        return false;
+    };
+    if type_node_raw_ptr_pointee(field, llbc).is_some() {
+        return false;
+    }
+    one_level_pointer_pointee(field, llbc)
+        .and_then(|p| strip_ty_wrappers(p, llbc))
+        .is_some_and(|p| node_is_string_value(p, llbc))
+}
+
 /// `Option` of an rstr `STR` value: a nullable `SomeString`.
 ///
 /// `P` is a value the classifier paints `ValueType::Str`
@@ -13041,6 +13125,8 @@ pub(in crate::front::mir) fn tyref_is_option_of_object_pointer_slice(
 /// `Option<String>` / `Option<&String>` / `Option<*mut String>`
 /// stay out. `Option<Cow<[u8]>>` stays the Cow ADT. `Option<Vec<u8>>`
 /// is a list.
+/// A transparent wrapper over a string pointer is that same nullable
+/// string (`StringRepr.convert_const(None)` is the null STR).
 /// The `Some` word of the admitted set is the string itself
 /// (`tyref_is_niche_option`); painting the Option as the payload-enum
 /// class makes a `Some` arm that aliases the base (`__pos_0`) join
@@ -13049,7 +13135,9 @@ pub(in crate::front::mir) fn tyref_is_option_of_object_pointer_slice(
 /// `__discriminant` getattr.
 pub(in crate::front::mir) fn tyref_is_option_of_string_value(ty: &TyRef, llbc: &Llbc) -> bool {
     crate::front::result_exc::tyref_option_payload(ty, llbc).is_some_and(|payload| {
-        tyref_is_string_value(&payload, llbc) || tyref_is_cow_str(&payload, llbc)
+        tyref_is_string_value(&payload, llbc)
+            || tyref_is_cow_str(&payload, llbc)
+            || tyref_is_transparent_string_pointer_wrapper(&payload, llbc)
     })
 }
 
@@ -16080,7 +16168,9 @@ pub(in crate::front::mir) fn typevar_bounded_by_into_string_value(
 ///
 /// Bounds declared in `core`/`std`/`alloc` (`MetaSized`, `Sized`, …)
 /// are skipped: marker/stdlib traits never name a project struct, and
-/// they precede the user bound in `trait_clauses` order.
+/// they precede the user bound in `trait_clauses` order. Callable
+/// traits (`Fn` / `FnMut` / `FnOnce`) are recovered first by
+/// [`tyref_generic_callable_bound_root`].
 pub(in crate::front::mir) fn tyref_generic_trait_bound_root(
     ty: &TyRef,
     llbc: &Llbc,
@@ -16125,6 +16215,66 @@ pub(in crate::front::mir) fn tyref_generic_trait_bound_root(
             continue;
         }
         return Some(name);
+    }
+    None
+}
+
+/// True when `root` is one of the three callable traits (`Fn`,
+/// `FnMut`, `FnOnce`) from `core` / `std`. A user-defined trait that
+/// reuses a leaf, or an ordinary struct that implements `FnOnce`,
+/// is not a callback type variable.
+pub(crate) fn callable_trait_input_root(root: &str) -> bool {
+    let leaf = root.rsplit("::").next().unwrap_or(root);
+    matches!(leaf, "Fn" | "FnMut" | "FnOnce")
+        && matches!(root.split("::").next().unwrap_or(root), "core" | "std")
+}
+
+/// Resolve a generic callback parameter (`F` where `F: FnOnce` /
+/// `FnMut` / `Fn`, including a specialized local that is still a
+/// type variable) to the bound callable trait's qualified
+/// `name_path()`.
+///
+/// [`tyref_generic_trait_bound_root`] skips every `core`/`std`/`alloc`
+/// bound, including these three, so `OpKind::Input.class_root` stayed
+/// empty and `derive_subject_inputcells` seeded a classdef-less
+/// `SomeInstance`. Matching the bound subject's type-variable index
+/// here, before that exclusion, keeps callable provenance on the
+/// formal. The annotator then seeds `SomeImpossibleValue` so a later
+/// `FunctionDesc.specialize` / `FunctionDesc.pycall` (`description.py`)
+/// supplies the actual function or closure PBC. Concrete closure
+/// environments keep their own ADT identity through
+/// [`tyref_input_class_root`].
+pub(in crate::front::mir) fn tyref_generic_callable_bound_root(
+    ty: &TyRef,
+    llbc: &Llbc,
+    generics: Option<&FunGenerics>,
+) -> Option<String> {
+    let generics = generics?;
+    let node = match ty {
+        TyRef::Inline { value: (_, v) } => v,
+        TyRef::Other(v) => v,
+        TyRef::Dedup { id } => llbc.dedup_body(*id)?,
+    };
+    let param_index = typevar_bound_index(strip_ty_wrappers(node, llbc)?)?;
+    for clause in &generics.trait_clauses {
+        let subject_index = clause
+            .types
+            .first()
+            .and_then(|s| strip_ty_wrappers(s, llbc))
+            .and_then(typevar_bound_index);
+        if subject_index != Some(param_index) {
+            continue;
+        }
+        let Some(trait_id) = clause.trait_id else {
+            continue;
+        };
+        let Some(td) = llbc.trait_by_id(trait_id) else {
+            continue;
+        };
+        let name = td.item_meta.name_path();
+        if callable_trait_input_root(&name) {
+            return Some(name);
+        }
     }
     None
 }
@@ -17353,7 +17503,7 @@ pub(in crate::front::mir) fn trait_assoc_projection_target<'a>(
 
 /// Peel `Deduplicated` / `Value` so a trait projection in an
 /// ADT generic argument is visible to [`trait_assoc_projection_target`].
-pub(in crate::front::mir) fn trait_payload_node<'a>(
+pub(crate) fn trait_payload_node<'a>(
     mut node: &'a serde_json::Value,
     llbc: &'a Llbc,
 ) -> Option<&'a serde_json::Value> {
@@ -17376,7 +17526,7 @@ pub(in crate::front::mir) fn trait_payload_node<'a>(
 
 /// The `[traitref, assoc, generics]` triple of an unresolved `Self::Assoc`
 /// projection, or `None` when the value is any other type shape.
-pub(in crate::front::mir) fn trait_type_projection_args(
+pub(crate) fn trait_type_projection_args(
     value: &serde_json::Value,
 ) -> Option<&[serde_json::Value]> {
     value
@@ -17498,7 +17648,7 @@ fn trait_row_assoc_value<'a>(
 /// `types[entry].skip_binder.value` of `impl_id` whose `TraitType` kind
 /// selects `assoc`. Same row shape [`Llbc::unique_trait_assoc_value`]
 /// indexes, read off this impl instead of the unique one.
-pub(in crate::front::mir) fn trait_impl_assoc_value<'a>(
+pub(crate) fn trait_impl_assoc_value<'a>(
     llbc: &'a Llbc,
     impl_id: u64,
     assoc: &serde_json::Value,
@@ -17524,11 +17674,7 @@ pub(in crate::front::mir) fn traitref_decl_id(
 /// `PolyTraitRef` `skip_binder` (`Distinguish higher-ranked trait proofs`).
 /// `None` when the ref is still a clause/builtin obligation rather than
 /// a selected impl.
-pub(in crate::front::mir) fn traitref_impl_id(
-    v: &serde_json::Value,
-    llbc: &Llbc,
-    depth: usize,
-) -> Option<u64> {
+pub(crate) fn traitref_impl_id(v: &serde_json::Value, llbc: &Llbc, depth: usize) -> Option<u64> {
     traitref_unwrap(v, llbc, depth)?
         .get("kind")?
         .get("TraitImpl")?
@@ -19500,8 +19646,9 @@ pub(in crate::front::mir) fn enum_payload_instance_class_root(
     llbc: &Llbc,
     tombstoned: &std::collections::HashSet<String>,
 ) -> Option<String> {
-    // A fieldless enum (and a borrow of one) is its discriminant integer
-    // by value, with no ClassDef: a scalar payload carries no class root.
+    // A fieldless enum (every variant field zero-sized, and a borrow of
+    // one) is its discriminant integer (`fieldless_enum_payload_int_ty`),
+    // with no ClassDef: a scalar payload carries no class root.
     if tyref_is_fieldless_enum_free(payload, llbc)
         || tyref_is_borrowed_fieldless_enum_free(payload, llbc)
     {
@@ -20187,7 +20334,7 @@ fn spelling_type_args(spelling: &str) -> Vec<&str> {
     Vec::new()
 }
 
-fn substitute_typevar_markers(spelling: &str, args: &[&str]) -> String {
+pub(in crate::front::mir) fn substitute_typevar_markers(spelling: &str, args: &[&str]) -> String {
     let mut out = String::new();
     let mut rest = spelling;
     while let Some(idx) = rest.find("??TypeVar") {

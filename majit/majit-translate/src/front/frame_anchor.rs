@@ -473,7 +473,7 @@ fn callee_stays_residual(
         // names the selected impl method before residuality is decided.
         CallKind::Trait(payload) => {
             let Some((id, _)) =
-                crate::front::clause_spec::trait_impl_method(payload, llbc)
+                crate::front::clause_spec::trait_impl_method(payload, Some(&reg.generics), llbc)
             else {
                 return true;
             };
@@ -1176,7 +1176,7 @@ mod tests {
             panic!("expected Trait kind");
         };
         assert_eq!(
-            crate::front::clause_spec::trait_impl_method(payload, &llbc)
+            crate::front::clause_spec::trait_impl_method(payload, Some(&reg.generics), &llbc)
                 .map(|(id, _)| id),
             Some(1)
         );

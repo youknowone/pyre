@@ -2558,8 +2558,14 @@ impl<'a> Lowering<'a> {
             // not fire. Keep the Const so
             // `emit_harvested_llptr_store_operand` can accept `None`
             // and decline any other constant
-            // (`CastObjectToPtrEntry.specialize_call`).
-            (_, decoded) if self.harvested_objectptr_field_projection(inner, elem, dest_ty)? => {
+            // (`CastObjectToPtrEntry.specialize_call`). A harvested
+            // STRPTR dest is `ValueType::Str`; keep the Const so
+            // the same helper can accept `None`
+            // (`LLStrEntry.specialize_call`).
+            (_, decoded)
+                if self.harvested_objectptr_field_projection(inner, elem, dest_ty)?
+                    || self.harvested_strptr_field_projection(inner, elem, dest_ty)? =>
+            {
                 match decoded {
                     DecodedConst::Int(n) => Some(ConstValue::Int(n)),
                     DecodedConst::UInt(n) => Some(ConstValue::UInt(n)),
@@ -4362,6 +4368,24 @@ impl<'a> Lowering<'a> {
             return Ok(false);
         };
         Ok(self.harvested_objectptr_field(&owner_root, dest_ty))
+    }
+
+    fn harvested_strptr_field_projection(
+        &self,
+        inner: &Place,
+        elem: &ProjectionElem,
+        dest_ty: &TyRef,
+    ) -> Result<bool, LowerError> {
+        let ProjectionElem::Tagged(v) = elem else {
+            return Ok(false);
+        };
+        let Some(payload) = v.get("Field") else {
+            return Ok(false);
+        };
+        let Some((owner_root, _, _, _, _)) = self.resolve_adt_field(&inner.ty, payload)? else {
+            return Ok(false);
+        };
+        Ok(self.harvested_strptr_field(&owner_root, dest_ty))
     }
 
     /// Mix-level load of a harvested `STRPTR` field onto a high-level

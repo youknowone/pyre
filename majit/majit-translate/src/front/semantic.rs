@@ -1063,9 +1063,10 @@ impl StructFieldRegistry {
     /// (exact or crate-prefixed), or the split-struct template set
     /// (`struct_instantiation_suffix`: the entry family, a struct whose
     /// template field names that family parametrized by its own type
-    /// variables, plus a generic struct in a harvested foreign-body
-    /// crate). A broad `field_rows` knownness seeds every suffixed
-    /// closure / Option and union-fails their `call_once`.
+    /// variables, a generic struct in a harvested foreign-body crate,
+    /// plus a local generic with two or more concrete suffixes). A
+    /// broad `field_rows` knownness seeds every suffixed closure /
+    /// Option and union-fails their `call_once`.
     pub(crate) fn struct_root_rows_known(&self, root: &str) -> bool {
         if self.intern_field_rows(root).is_none() {
             return false;
@@ -1074,6 +1075,13 @@ impl StructFieldRegistry {
             return true;
         }
         if self.owner_in_foreign_body_crate(root) {
+            return true;
+        }
+        if self
+            .class_identity
+            .get(root)
+            .is_some_and(|slot| slot.is_some())
+        {
             return true;
         }
         let stripped = majit_ir::descr::strip_instantiation_suffix(root);

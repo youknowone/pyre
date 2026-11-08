@@ -69,7 +69,7 @@ use crate::translator::rtyper::call_registry::{
 };
 use crate::translator::rtyper::error::TyperError;
 use crate::translator::rtyper::flowspace_adapter::{
-    FlowspaceAdapterOutput, LegacyToTyped, LegacyToTypedCandidates,
+    FlowspaceAdapterOutput, LegacyToTyped, LegacyToTypedCandidates, vtable_method_slot_read_result,
 };
 use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
 use crate::translator::translator::TranslationContext;
@@ -447,7 +447,7 @@ pub(crate) fn dual_gate_check_with_registry(
     let excluded_legacy = followed_legacy
         .as_ref()
         .map(|followed| annotator_unfollowed_legacy_vars(&real_value_to_var, followed));
-    if let Some(divergence) = compare_real_against_legacy(
+    if let Some((_, divergence)) = compare_real_against_legacy(
         &real_value_to_var,
         &real_constants,
         legacy_graph,
@@ -2224,6 +2224,9 @@ fn collect_divergences(
     legacy_graph: &LegacyGraph,
 ) -> Vec<String> {
     collect_divergences_on(real_state, legacy_graph, None)
+        .into_iter()
+        .map(|(_, msg)| msg)
+        .collect()
 }
 
 /// Same as [`collect_divergences`], optionally skipping variables the
@@ -2240,11 +2243,13 @@ fn collect_divergences(
 /// those must still compare as `real=Unknown`. An empty exclusion
 /// compares every reachable variable. Whether the GraphStore TDC cut
 /// has already dropped the origin does not change this set.
+/// Returns `(legacy variable, message)` so the two-phase skip path can
+/// name the defining op without parsing the message.
 fn collect_divergences_on(
     real_state: &HashMap<Variable, ConcreteType>,
     legacy_graph: &LegacyGraph,
     excluded_legacy: Option<&HashSet<Variable>>,
-) -> Vec<String> {
+) -> Vec<(Variable, String)> {
     let reachable_vars = reachable_defined_vars(legacy_graph);
     let colored_operands = colored_operand_vars(legacy_graph);
     let void_dropped_call_arg_phis = flatten_drops_void_call_arg_phis(legacy_graph);
@@ -2436,8 +2441,9 @@ fn collect_divergences_on(
             let label = legacy_graph
                 .value_name_for(var)
                 .unwrap_or_else(|| format!("v{pos}"));
-            divergences.push(format!(
-                "{label}: legacy={legacy_kind:?}, real={real_kind:?}"
+            divergences.push((
+                var.clone(),
+                format!("{label}: legacy={legacy_kind:?}, real={real_kind:?}"),
             ));
         }
     }
@@ -2453,11 +2459,149 @@ fn compare_real_against_legacy(
     constants: &HashMap<Variable, LowLevelType>,
     legacy_graph: &LegacyGraph,
     excluded_legacy: Option<&HashSet<Variable>>,
-) -> Option<String> {
+) -> Option<(Variable, String)> {
     let real_state = project_value_to_var(value_to_var, constants);
     collect_divergences_on(&real_state, legacy_graph, excluded_legacy)
         .into_iter()
         .next()
+}
+
+const DIVERGENCE_DIAG_MAX_CHARS: usize = 600;
+
+fn truncate_divergence_diag(text: &str) -> String {
+    match text.char_indices().nth(DIVERGENCE_DIAG_MAX_CHARS) {
+        None => text.to_string(),
+        Some((idx, _)) => {
+            let mut out = String::from(&text[..idx]);
+            out.push_str("...");
+            out
+        }
+    }
+}
+
+/// `MAJIT_RTYPER_VERBOSE=1` or `PYRE_RTYPER_VERBOSE=1`.
+/// Same `== "1"` contract as [`rtyper_verbose_enabled`].
+fn two_phase_divergence_verbose() -> bool {
+    std::env::var_os("MAJIT_RTYPER_VERBOSE").is_some_and(|v| v == "1")
+        || std::env::var_os("PYRE_RTYPER_VERBOSE").is_some_and(|v| v == "1")
+}
+
+fn format_legacy_op_diag(op: &crate::model::SpaceOperation) -> String {
+    // Print the result by name and the kind with Debug so the variant
+    // is at the front of the 600-char budget (`SpaceOperation`'s
+    // derived Debug dumps the result Variable first).
+    let result = op
+        .result
+        .as_ref()
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "_".to_string());
+    truncate_divergence_diag(&format!("{result} = {:?}", op.kind))
+}
+
+fn legacy_divergence_def(graph: &LegacyGraph, var: &Variable) -> String {
+    for block in &graph.blocks {
+        for op in &block.operations {
+            if op.result.as_ref() == Some(var) {
+                return format_legacy_op_diag(op);
+            }
+        }
+    }
+    for block in &graph.blocks {
+        if block.inputargs.iter().any(|input| input == var) {
+            return format!("inputarg of block {}", block.id.0);
+        }
+    }
+    "<not found>".to_string()
+}
+
+fn legacy_divergence_uses(graph: &LegacyGraph, var: &Variable) -> String {
+    let mut uses = Vec::new();
+    for block in &graph.blocks {
+        for op in &block.operations {
+            if crate::front::result_exc::op_operand_vars(&op.kind)
+                .iter()
+                .any(|used| used == var)
+            {
+                uses.push(format_legacy_op_diag(op));
+                if uses.len() == 3 {
+                    return uses.join("; ");
+                }
+            }
+        }
+    }
+    if uses.is_empty() {
+        "<none>".to_string()
+    } else {
+        uses.join("; ")
+    }
+}
+
+#[expect(
+    clippy::mutable_key_type,
+    reason = "Eq and Hash use immutable identity/value data; interior mutation is excluded, matching RPython identity-keyed dict semantics"
+)]
+fn typed_divergence_context(
+    graph: &GraphRef,
+    value_to_var: &LegacyToTyped,
+    annotator: Option<&crate::annotator::annrpython::RPythonAnnotator>,
+    legacy_var: &Variable,
+) -> String {
+    let Some(typed) = value_to_var.get(legacy_var) else {
+        return "<none>".to_string();
+    };
+    let g = graph.borrow();
+    let mut def = None;
+    for block in g.iterblocks() {
+        let blk = block.borrow();
+        for op in &blk.operations {
+            if matches!(&op.result, Hlvalue::Variable(v) if v == typed) {
+                def = Some(truncate_divergence_diag(&format!("{op}")));
+                break;
+            }
+        }
+        if def.is_some() {
+            break;
+        }
+    }
+    if def.is_none() {
+        for (n, block) in g.iterblocks().iter().enumerate() {
+            let blk = block.borrow();
+            if blk
+                .inputargs
+                .iter()
+                .any(|a| matches!(a, Hlvalue::Variable(v) if v == typed))
+            {
+                def = Some(format!("inputarg of block {n}"));
+                break;
+            }
+        }
+    }
+    let def = def.unwrap_or_else(|| "<not found>".to_string());
+    let annotation = annotator
+        .and_then(|ann| ann.annotation(&Hlvalue::Variable(typed.clone())))
+        .map(|s| truncate_divergence_diag(&format!("{s:?}")))
+        .unwrap_or_else(|| "<none>".to_string());
+    format!("{typed} {def} annotation={annotation}")
+}
+
+#[expect(
+    clippy::mutable_key_type,
+    reason = "Eq and Hash use immutable identity/value data; interior mutation is excluded, matching RPython identity-keyed dict semantics"
+)]
+fn append_two_phase_divergence_context(
+    msg: &mut String,
+    legacy: &LegacyGraph,
+    graph: &GraphRef,
+    value_to_var: &LegacyToTyped,
+    annotator: Option<&crate::annotator::annrpython::RPythonAnnotator>,
+    legacy_var: &Variable,
+) {
+    let def = legacy_divergence_def(legacy, legacy_var);
+    let uses = legacy_divergence_uses(legacy, legacy_var);
+    let typed = typed_divergence_context(graph, value_to_var, annotator, legacy_var);
+    msg.push_str(&format!(
+        " [divergence def] {def} [divergence uses] {uses} [divergence typed] {typed}"
+    ));
 }
 
 /// Legacy Variables whose typed twins are defined on a block the annotator
@@ -8092,6 +8236,7 @@ fn drive_lifted_subject(
             Some(&rtyper),
         );
         map_block_inputargs_from_flowspace(legacy, &block_map, &mut value_to_var);
+        map_rtyped_vtable_method_slot_twins(legacy, &graph, &mut value_to_var, "lifted");
         stamp_startblock_input_twins(legacy, &value_to_var, Some(&rtyper));
     }
     Ok((
@@ -12362,6 +12507,496 @@ fn map_block_inputargs_from_flowspace(
     }
 }
 
+fn unique_typed_op_defining(
+    graph: &crate::flowspace::model::FunctionGraph,
+    result: &Variable,
+) -> Option<(BlockRef, crate::flowspace::model::SpaceOperation)> {
+    let mut found = None;
+    for block in graph.iterblocks() {
+        let blk = block.borrow();
+        for op in &blk.operations {
+            if matches!(&op.result, Hlvalue::Variable(v) if v == result) {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some((block.clone(), op.clone()));
+            }
+        }
+    }
+    found
+}
+
+fn unique_typed_indirect_call(
+    graph: &crate::flowspace::model::FunctionGraph,
+    start: &Variable,
+) -> Option<(BlockRef, crate::flowspace::model::SpaceOperation)> {
+    let mut current = start.clone();
+    let mut seen: Vec<u64> = Vec::new();
+    loop {
+        if seen.iter().any(|&id| id == current.id()) {
+            return None;
+        }
+        seen.push(current.id());
+        let (block, op) = unique_typed_op_defining(graph, &current)?;
+        match op.opname.as_str() {
+            "indirect_call" => return Some((block, op)),
+            "same_as" | "cast_pointer" => {
+                let Some(Hlvalue::Variable(prev)) = op.args.first() else {
+                    return None;
+                };
+                current = prev.clone();
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn unique_legacy_vtable_slot_method_suffix(
+    legacy: &LegacyGraph,
+    slot: &Variable,
+) -> Option<String> {
+    let mut suffix = None;
+    for block in &legacy.blocks {
+        for op in &block.operations {
+            let Some(result) = vtable_method_slot_read_result(op) else {
+                continue;
+            };
+            if result != slot {
+                continue;
+            }
+            let OpKind::FieldRead { field, .. } = &op.kind else {
+                continue;
+            };
+            if suffix.is_some() {
+                return None;
+            }
+            let leaf = field.name.rsplit('.').next().unwrap_or(field.name.as_str());
+            suffix = Some(leaf.strip_prefix("method_")?.to_string());
+        }
+    }
+    suffix.filter(|name| !name.is_empty())
+}
+
+fn getfield_cls_field_name(op: &crate::flowspace::model::SpaceOperation) -> Option<&str> {
+    if op.opname != "getfield" {
+        return None;
+    }
+    let Hlvalue::Constant(c) = op.args.get(1)? else {
+        return None;
+    };
+    let name = c.value.as_pystr()?;
+    name.starts_with("cls_").then_some(name)
+}
+
+fn is_ptr_to_func(ll: &LowLevelType) -> bool {
+    match ll {
+        LowLevelType::Ptr(ptr) => {
+            matches!(
+                ptr.TO,
+                crate::translator::rtyper::lltypesystem::lltype::PtrTarget::Func(_)
+            )
+        }
+        _ => false,
+    }
+}
+
+fn truncate_diag(text: &str, max_chars: usize) -> String {
+    match text.char_indices().nth(max_chars) {
+        None => text.to_string(),
+        Some((idx, _)) => {
+            let mut out = String::from(&text[..idx]);
+            out.push_str("...");
+            out
+        }
+    }
+}
+
+fn format_typed_op_name_args(op: &crate::flowspace::model::SpaceOperation) -> String {
+    let args = op
+        .args
+        .iter()
+        .map(|a| a.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("{}({args})", op.opname)
+}
+
+fn typed_var_inputarg_block(
+    graph: &crate::flowspace::model::FunctionGraph,
+    var: &Variable,
+) -> Option<BlockRef> {
+    for block in graph.iterblocks() {
+        let blk = block.borrow();
+        if blk
+            .inputargs
+            .iter()
+            .any(|a| matches!(a, Hlvalue::Variable(v) if v == var))
+        {
+            return Some(block.clone());
+        }
+    }
+    None
+}
+
+fn typed_defining_desc(
+    graph: &crate::flowspace::model::FunctionGraph,
+    var: &Variable,
+) -> (String, Option<BlockRef>) {
+    if let Some((block, op)) = unique_typed_op_defining(graph, var) {
+        return (format_typed_op_name_args(&op), Some(block));
+    }
+    if let Some(block) = typed_var_inputarg_block(graph, var) {
+        return ("<inputarg>".to_string(), Some(block));
+    }
+    ("<not found>".to_string(), None)
+}
+
+fn typed_block_opnames(block: &BlockRef, max_chars: usize) -> String {
+    let blk = block.borrow();
+    let names = blk
+        .operations
+        .iter()
+        .map(|op| op.opname.as_str())
+        .collect::<Vec<_>>()
+        .join(",");
+    truncate_diag(&names, max_chars)
+}
+
+fn legacy_vtable_slot_field_name(legacy: &LegacyGraph, slot: &Variable) -> String {
+    for block in &legacy.blocks {
+        for op in &block.operations {
+            let Some(result) = vtable_method_slot_read_result(op) else {
+                continue;
+            };
+            if result != slot {
+                continue;
+            }
+            let OpKind::FieldRead { field, .. } = &op.kind else {
+                continue;
+            };
+            return field.name.clone();
+        }
+    }
+    "-".to_string()
+}
+
+fn vtable_twin_decline(graph: &str, slot: &str, field: &str, step: &str, detail: &str) {
+    eprintln!("[vtable-twin decline] graph={graph} slot={slot} field={field} step={step} {detail}");
+}
+
+fn vtable_twin_step_c_detail(
+    typed: &crate::flowspace::model::FunctionGraph,
+    call_op: Option<&crate::flowspace::model::SpaceOperation>,
+    extra: &str,
+) -> String {
+    let Some(call_op) = call_op else {
+        return extra.to_string();
+    };
+    let arg = call_op
+        .args
+        .first()
+        .map(|a| a.to_string())
+        .unwrap_or_else(|| "<missing>".to_string());
+    let def = match call_op.args.first() {
+        Some(Hlvalue::Variable(v)) => {
+            let (desc, _) = typed_defining_desc(typed, v);
+            truncate_diag(&desc, 400)
+        }
+        _ => "<not found>".to_string(),
+    };
+    if extra.is_empty() {
+        format!("arg={arg} def={def}")
+    } else {
+        format!("arg={arg} def={def} {extra}")
+    }
+}
+
+/// `IndirectCall`s whose `funcptr` is a `{vtable}` `method_*` FieldRead
+/// result unused elsewhere in the graph.
+///
+/// `lower_indirect_calls_with` (`rpbc.rs`) writes `graphs: Some(family)`
+/// and `family_key: None`, so this walk ignores both fields.
+fn legacy_vtable_slot_funcptr_calls(
+    legacy: &LegacyGraph,
+) -> Vec<(Variable, Option<Variable>, String)> {
+    fn has_other_use(
+        legacy: &LegacyGraph,
+        slot: &Variable,
+        call_block: usize,
+        call_op: usize,
+    ) -> bool {
+        for (bi, block) in legacy.blocks.iter().enumerate() {
+            for (oi, op) in block.operations.iter().enumerate() {
+                for (i, var) in crate::inline::op_variable_refs(&op.kind)
+                    .into_iter()
+                    .enumerate()
+                {
+                    if bi == call_block && oi == call_op && i == 0 {
+                        continue;
+                    }
+                    if &var == slot {
+                        return true;
+                    }
+                }
+            }
+            match &block.exitswitch {
+                Some(crate::model::ExitSwitch::Value(var)) => {
+                    if var == slot {
+                        return true;
+                    }
+                }
+                Some(crate::model::ExitSwitch::Fused { args, .. }) => {
+                    if args.iter().any(|arg| arg == slot) {
+                        return true;
+                    }
+                }
+                Some(crate::model::ExitSwitch::LastException) | None => {}
+            }
+            for link in &block.exits {
+                for arg in &link.args {
+                    if arg.as_variable() == Some(slot) {
+                        return true;
+                    }
+                }
+                for extra in [&link.last_exception, &link.last_exc_value] {
+                    if extra.as_ref().and_then(crate::model::LinkArg::as_variable) == Some(slot) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    let mut slots = HashSet::new();
+    for block in &legacy.blocks {
+        for op in &block.operations {
+            if let Some(result) = vtable_method_slot_read_result(op) {
+                slots.insert(result.id());
+            }
+        }
+    }
+    if slots.is_empty() {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    for (bi, block) in legacy.blocks.iter().enumerate() {
+        for (oi, op) in block.operations.iter().enumerate() {
+            let OpKind::IndirectCall { funcptr: slot, .. } = &op.kind else {
+                continue;
+            };
+            if !slots.contains(&slot.id()) {
+                continue;
+            }
+            if has_other_use(legacy, slot, bi, oi) {
+                continue;
+            }
+            out.push((
+                slot.clone(),
+                op.result.clone(),
+                legacy_vtable_slot_field_name(legacy, slot),
+            ));
+        }
+    }
+    out
+}
+
+/// Pair a legacy vtable method-slot read with the typed
+/// `getfield(vtable, "cls_<method>")` that `ClassRepr::getclsfield` emits
+/// during rtyping (`rpbc.py MethodsPBCRepr.redispatch_call`). The adapter
+/// drops the legacy read before annotation, so the twin only exists after
+/// `specialize_block`. `rpbc.rs` `lower_indirect_calls_with` has already
+/// filled `graphs` and cleared `family_key`.
+#[expect(
+    clippy::mutable_key_type,
+    reason = "Eq and Hash use immutable identity/value data; interior mutation is excluded, matching RPython identity-keyed dict semantics"
+)]
+fn map_rtyped_vtable_method_slot_twins(
+    legacy: &LegacyGraph,
+    typed_graph: &GraphRef,
+    value_to_var: &mut LegacyToTyped,
+    site: &'static str,
+) {
+    let verbose = two_phase_divergence_verbose();
+    if verbose {
+        eprintln!("[vtable-twin] site={site} graph={}", legacy.name);
+    }
+    let selected = legacy_vtable_slot_funcptr_calls(legacy);
+    if verbose {
+        let mut ncalls = 0usize;
+        for block in &legacy.blocks {
+            for op in &block.operations {
+                if matches!(op.kind, OpKind::IndirectCall { .. }) {
+                    ncalls += 1;
+                }
+            }
+        }
+        let nselected = selected.len();
+        let nunmapped = selected
+            .iter()
+            .filter(|(slot, _, _)| !value_to_var.contains_key(slot))
+            .count();
+        if nunmapped == 0 {
+            vtable_twin_decline(
+                &legacy.name,
+                "-",
+                "-",
+                "pre",
+                &format!("ncalls={ncalls} nselected={nselected} nunmapped={nunmapped}"),
+            );
+        }
+    }
+    if selected.is_empty() {
+        return;
+    }
+    let typed = typed_graph.borrow();
+    for (slot, r_legacy, field) in selected {
+        if value_to_var.contains_key(&slot) {
+            continue;
+        }
+        let r_typed = r_legacy.as_ref().and_then(|r| value_to_var.get(r).cloned());
+        let Some(r_typed) = r_typed else {
+            if verbose {
+                let no_result = r_legacy.is_none();
+                let void = legacy.blocks.iter().any(|block| {
+                    block.operations.iter().any(|op| {
+                        matches!(
+                            &op.kind,
+                            OpKind::IndirectCall {
+                                funcptr,
+                                result_ty: crate::model::ValueType::Void,
+                                ..
+                            } if funcptr == &slot
+                        )
+                    })
+                });
+                let r_legacy_s = r_legacy
+                    .as_ref()
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "<none>".to_string());
+                vtable_twin_decline(
+                    &legacy.name,
+                    &slot.to_string(),
+                    &field,
+                    "a",
+                    &format!("r_legacy={r_legacy_s} no_result={no_result} void={void}"),
+                );
+            }
+            continue;
+        };
+        let Some(method_suffix) = unique_legacy_vtable_slot_method_suffix(legacy, &slot) else {
+            if verbose {
+                vtable_twin_decline(
+                    &legacy.name,
+                    &slot.to_string(),
+                    &field,
+                    "c",
+                    &vtable_twin_step_c_detail(&typed, None, "no unique method suffix"),
+                );
+            }
+            continue;
+        };
+        let expected_field = format!("cls_{method_suffix}");
+        let Some((call_block, call_op)) = unique_typed_indirect_call(&typed, &r_typed) else {
+            if verbose {
+                let (def, def_block) = typed_defining_desc(&typed, &r_typed);
+                let block_ops = def_block
+                    .as_ref()
+                    .map(|b| typed_block_opnames(b, 800))
+                    .unwrap_or_else(|| "<none>".to_string());
+                vtable_twin_decline(
+                    &legacy.name,
+                    &slot.to_string(),
+                    &field,
+                    "b",
+                    &format!("r_typed={r_typed} def={def} block_ops={block_ops}"),
+                );
+            }
+            continue;
+        };
+        let Some(Hlvalue::Variable(v_func)) = call_op.args.first() else {
+            if verbose {
+                vtable_twin_decline(
+                    &legacy.name,
+                    &slot.to_string(),
+                    &field,
+                    "c",
+                    &vtable_twin_step_c_detail(&typed, Some(&call_op), ""),
+                );
+            }
+            continue;
+        };
+        let mut getfields = Vec::new();
+        {
+            let blk = call_block.borrow();
+            for candidate in &blk.operations {
+                if candidate.opname == "getfield"
+                    && matches!(&candidate.result, Hlvalue::Variable(v) if v == v_func)
+                {
+                    getfields.push(candidate.clone());
+                }
+            }
+        }
+        if getfields.len() != 1 {
+            if verbose {
+                vtable_twin_decline(
+                    &legacy.name,
+                    &slot.to_string(),
+                    &field,
+                    "c",
+                    &vtable_twin_step_c_detail(&typed, Some(&call_op), ""),
+                );
+            }
+            continue;
+        }
+        let Some(field_name) = getfield_cls_field_name(&getfields[0]) else {
+            if verbose {
+                vtable_twin_decline(
+                    &legacy.name,
+                    &slot.to_string(),
+                    &field,
+                    "c",
+                    &vtable_twin_step_c_detail(&typed, Some(&call_op), ""),
+                );
+            }
+            continue;
+        };
+        if field_name != expected_field {
+            if verbose {
+                vtable_twin_decline(
+                    &legacy.name,
+                    &slot.to_string(),
+                    &field,
+                    "c",
+                    &vtable_twin_step_c_detail(&typed, Some(&call_op), ""),
+                );
+            }
+            continue;
+        }
+        let ct = v_func.concretetype();
+        if !ct.as_ref().is_some_and(is_ptr_to_func) {
+            if verbose {
+                vtable_twin_decline(
+                    &legacy.name,
+                    &slot.to_string(),
+                    &field,
+                    "d",
+                    &format!("concretetype={ct:?}"),
+                );
+            }
+            continue;
+        }
+        if verbose {
+            eprintln!(
+                "[vtable-twin map] graph={} slot={slot} -> {v_func}",
+                legacy.name
+            );
+        }
+        value_to_var.insert(slot, v_func.clone());
+    }
+}
+
 /// Whether the origin FunctionDesc's `(AccessDirect, None)` cachedgraph
 /// is the subject's annotated `PyGraph` (`description.py
 /// FunctionDesc.cachedgraph` / `specialize.py default_specialize`).
@@ -12485,6 +13120,7 @@ pub(crate) fn dual_gate_outcome_from_cache(
         &mut constants,
         rtyper.as_ref(),
     );
+    map_rtyped_vtable_method_slot_twins(legacy, &graph, &mut value_to_var, "cache");
     map_block_inputargs_from_flowspace(legacy, &block_map, &mut value_to_var);
     // Phi reconcile may alias an unfollowed Ok-arm Void producer onto a
     // family Instance peer that had no concretetype yet. Re-run so the
@@ -12585,12 +13221,22 @@ pub(crate) fn dual_gate_outcome_from_cache(
     // empty followed Skip; still collect const_results.
     let leftover_poison = leftover_would_poison_memo(&path, function_graphs, call_registry);
     if !leftover_poison {
-        if let Some(divergence) =
+        if let Some((legacy_var, divergence)) =
             compare_real_against_legacy(&value_to_var, &constants, legacy, excluded_legacy.as_ref())
         {
-            return Ok(DualGateOutcome::Skip(format!(
-                "two-phase divergence: {divergence}"
-            )));
+            let mut msg = format!("two-phase divergence: {divergence}");
+            if two_phase_divergence_verbose() {
+                let annotator = call_registry.session_if_started().map(|(ann, _)| ann);
+                append_two_phase_divergence_context(
+                    &mut msg,
+                    legacy,
+                    &graph,
+                    &value_to_var,
+                    annotator.as_deref(),
+                    &legacy_var,
+                );
+            }
+            return Ok(DualGateOutcome::Skip(msg));
         }
         if followed_legacy
             .as_ref()
@@ -14469,6 +15115,97 @@ mod tests {
         assert_eq!(
             non_arm_skip_category("two-phase: subject annotate-skipped in prepass: x"),
             Some("two-phase-annotate-skipped")
+        );
+    }
+
+    #[test]
+    fn two_phase_divergence_verbose_context_names_def_uses_and_typed() {
+        let mut graph = LegacyGraph::new("div_ctx");
+        let vars = mint_vars(&mut graph, 3);
+        let v_lhs = vars[0].clone();
+        let v_rhs = vars[1].clone();
+        let v_sum = vars[2].clone();
+        graph.blocks = vec![Block {
+            id: graph.startblock,
+            inputargs: block_inputargs(&vars, &[0, 1]),
+            operations: vec![crate::model::SpaceOperation {
+                result: Some(v_sum.clone()),
+                kind: crate::model::OpKind::BinOp {
+                    op: "add".to_string(),
+                    lhs: v_lhs.clone(),
+                    rhs: v_rhs.clone(),
+                    result_ty: ValueType::Int,
+                },
+            }],
+            exitswitch: None,
+            exits: vec![],
+            framestate: None,
+            dead: false,
+        }];
+
+        assert_eq!(
+            legacy_divergence_def(&graph, &v_lhs),
+            format!("inputarg of block {}", graph.startblock.0)
+        );
+        let def = legacy_divergence_def(&graph, &v_sum);
+        assert!(
+            def.contains("BinOp") && def.contains("add"),
+            "defining op must name the BinOp: {def}"
+        );
+        let uses = legacy_divergence_uses(&graph, &v_lhs);
+        assert!(
+            uses.contains("BinOp") && uses.contains("add"),
+            "uses must name the consuming BinOp: {uses}"
+        );
+        assert_eq!(legacy_divergence_uses(&graph, &v_sum), "<none>");
+        assert_eq!(
+            legacy_divergence_def(&graph, &Variable::new()),
+            "<not found>"
+        );
+
+        let mut typed = Variable::named("typed_sum");
+        let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
+        ann.setbinding(
+            &mut typed,
+            crate::annotator::model::SomeValue::Integer(
+                crate::annotator::model::SomeInteger::default(),
+            ),
+        );
+        let fs_start = crate::flowspace::model::Block::shared(vec![]);
+        fs_start
+            .borrow_mut()
+            .operations
+            .push(crate::flowspace::model::SpaceOperation::new(
+                "int_add",
+                vec![],
+                Hlvalue::Variable(typed.clone()),
+            ));
+        let flow = crate::flowspace::model::FunctionGraph::new("typed_div", fs_start).into_ref();
+        let mut value_to_var: LegacyToTyped = HashMap::new();
+        value_to_var.insert(v_sum.clone(), typed.clone());
+
+        let quiet = "two-phase divergence: v2: legacy=Signed, real=Unknown".to_string();
+        let mut msg = quiet.clone();
+        append_two_phase_divergence_context(
+            &mut msg,
+            &graph,
+            &flow,
+            &value_to_var,
+            Some(&ann),
+            &v_sum,
+        );
+        assert!(msg.starts_with(&quiet), "{msg}");
+        assert!(msg.contains("[divergence def]"), "{msg}");
+        assert!(msg.contains("[divergence uses]"), "{msg}");
+        assert!(msg.contains("[divergence typed]"), "{msg}");
+        assert!(msg.contains("int_add"), "{msg}");
+        assert!(msg.contains("annotation="), "{msg}");
+        assert!(!msg.contains("annotation=<none>"), "{msg}");
+        assert_eq!(non_arm_skip_category(&msg), Some("two-phase-divergence"));
+        assert_eq!(non_arm_skip_category(&quiet), Some("two-phase-divergence"));
+        assert_eq!(
+            typed_divergence_context(&flow, &HashMap::new(), Some(&ann), &v_sum),
+            "<none>"
         );
     }
 
@@ -20656,6 +21393,128 @@ mod tests {
         );
     }
 
+    fn ptr_to_func_type() -> LowLevelType {
+        LowLevelType::Ptr(Box::new(
+            crate::translator::rtyper::lltypesystem::lltype::Ptr {
+                TO: crate::translator::rtyper::lltypesystem::lltype::PtrTarget::Func(
+                    crate::translator::rtyper::lltypesystem::lltype::FuncType {
+                        args: vec![],
+                        result: LowLevelType::Void,
+                    },
+                ),
+            },
+        ))
+    }
+
+    fn vtable_slot_twin_fixture(
+        cls_field: &str,
+    ) -> (
+        LegacyGraph,
+        Variable,
+        Variable,
+        GraphRef,
+        Variable,
+        Variable,
+    ) {
+        let mut legacy = LegacyGraph::new("vtable_slot_twins");
+        let receiver = legacy.alloc_value_var();
+        let vtable_word = legacy.alloc_value_var();
+        let slot = legacy.alloc_value_var();
+        let r_legacy = legacy.alloc_value_var();
+        let start = legacy.startblock;
+        legacy.block_mut(start).inputargs = vec![receiver.clone(), vtable_word.clone()];
+        legacy.block_mut(start).operations = vec![
+            crate::model::SpaceOperation {
+                result: Some(slot.clone()),
+                kind: OpKind::FieldRead {
+                    base: vtable_word,
+                    field: crate::model::FieldDescriptor::new(
+                        "method_run",
+                        Some("Handler::{vtable}".into()),
+                    ),
+                    ty: ValueType::Int,
+                    pure: false,
+                },
+            },
+            crate::model::SpaceOperation {
+                result: Some(r_legacy.clone()),
+                kind: OpKind::IndirectCall {
+                    funcptr: slot.clone(),
+                    args: vec![receiver],
+                    graphs: Some(Vec::new()),
+                    family_key: None,
+                    result_ty: ValueType::Int,
+                },
+            },
+        ];
+
+        let vtable_var = Variable::named("vtable");
+        let v_func = Variable::named("v_func");
+        v_func.set_concretetype(Some(ptr_to_func_type()));
+        let r_typed = Variable::named("r_typed");
+        let fs_start = crate::flowspace::model::Block::shared(vec![]);
+        fs_start.borrow_mut().operations.extend([
+            crate::flowspace::model::SpaceOperation::new(
+                "getfield",
+                vec![
+                    Hlvalue::Variable(vtable_var),
+                    Hlvalue::Constant(Constant::with_concretetype(
+                        ConstValue::byte_str(cls_field),
+                        LowLevelType::Void,
+                    )),
+                ],
+                Hlvalue::Variable(v_func.clone()),
+            ),
+            crate::flowspace::model::SpaceOperation::new(
+                "indirect_call",
+                vec![Hlvalue::Variable(v_func.clone())],
+                Hlvalue::Variable(r_typed.clone()),
+            ),
+        ]);
+        let typed =
+            crate::flowspace::model::FunctionGraph::new("typed_vtable_slot", fs_start).into_ref();
+        (legacy, slot, r_legacy, typed, v_func, r_typed)
+    }
+
+    #[test]
+    fn rtype_projection_maps_dropped_vtable_slot_to_getclsfield_result() {
+        let (legacy, slot, r_legacy, typed, v_func, r_typed) = vtable_slot_twin_fixture("cls_run");
+        let mut value_to_var = HashMap::from([(r_legacy.clone(), r_typed.clone())]);
+        map_rtyped_vtable_method_slot_twins(&legacy, &typed, &mut value_to_var, "lifted");
+        assert_eq!(value_to_var.get(&slot), Some(&v_func));
+        assert_eq!(value_to_var.get(&r_legacy), Some(&r_typed));
+
+        let (legacy, slot, r_legacy, typed, _v_func, r_typed) =
+            vtable_slot_twin_fixture("cls_other");
+        let mut value_to_var = HashMap::from([(r_legacy, r_typed)]);
+        map_rtyped_vtable_method_slot_twins(&legacy, &typed, &mut value_to_var, "cache");
+        assert!(
+            value_to_var.get(&slot).is_none(),
+            "a getfield whose field is not cls_<m> must stay unpaired"
+        );
+
+        let (mut legacy, slot, r_legacy, typed, _v_func, r_typed) =
+            vtable_slot_twin_fixture("cls_run");
+        let extra = legacy.alloc_value_var();
+        legacy
+            .block_mut(legacy.startblock)
+            .operations
+            .push(crate::model::SpaceOperation {
+                result: Some(extra),
+                kind: OpKind::Call {
+                    target: crate::model::CallTarget::method("keep_slot", None),
+                    args: vec![LinkArg::Value(slot.clone())],
+                    result_ty: ValueType::Int,
+                },
+            });
+        let mut value_to_var = HashMap::from([(r_legacy, r_typed)]);
+        map_rtyped_vtable_method_slot_twins(&legacy, &typed, &mut value_to_var, "lifted");
+        assert!(
+            value_to_var.get(&slot).is_none(),
+            "a slot that has another use must stay unpaired"
+        );
+    }
+
     #[test]
     fn constant_phi_aliases_require_equal_values_and_publish_after_acceptance() {
         for (right, expected_alias) in [(1, true), (2, false)] {
@@ -23012,7 +23871,7 @@ mod tests {
         assert!(
             unpaired_hit
                 .iter()
-                .any(|d| d.contains("legacy=GcRef, real=Unknown")),
+                .any(|(_, d)| d.contains("legacy=GcRef, real=Unknown")),
             "a legacy var with no typed twin must still diverge: {unpaired_hit:?}"
         );
     }
@@ -23126,7 +23985,9 @@ mod tests {
         excluded.insert(v_ok.clone());
         let uncut = collect_divergences_on(&real_state, &graph, Some(&excluded));
         assert!(
-            uncut.iter().any(|d| d.contains("legacy=GcRef, real=Void")),
+            uncut
+                .iter()
+                .any(|(_, d)| d.contains("legacy=GcRef, real=Void")),
             "uncut Family C graph still colors the Void Ok extract: {uncut:?}"
         );
 
@@ -23160,7 +24021,7 @@ mod tests {
         assert!(
             still_uncut
                 .iter()
-                .any(|d| d.contains("legacy=GcRef, real=Void")),
+                .any(|(_, d)| d.contains("legacy=GcRef, real=Void")),
             "the live graph stays uncut: {still_uncut:?}"
         );
     }

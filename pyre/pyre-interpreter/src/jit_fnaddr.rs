@@ -74,11 +74,12 @@ impl<T> ResidualSlot for *mut T {}
 impl<T> ResidualRet for *const T {}
 impl<T> ResidualRet for *mut T {}
 
-/// One-word `repr(transparent)` dict keys. `IdentitySetKey` is two words
-/// and stays off this trait. `ObjectKey` is the object pointer
+/// One-word `repr(transparent)` dict keys. `IdentitySetKey` is a one-word
+/// `repr(transparent)` key. `ObjectKey` is the object pointer
 /// (`rordereddict.py get_ll_dict` DICTKEY = OBJECTPTR); the digest lives
 /// in `Entry.f_hash` (`ll_hash_from_cache`).
 impl ResidualSlot for pyre_object::identitydict::IdentityKey {}
+impl ResidualSlot for pyre_object::setobject::IdentitySetKey {}
 impl ResidualSlot for pyre_object::dictmultiobject::ObjectKey {}
 impl ResidualSlot for pyre_object::dictmultiobject::BytesKey {}
 impl ResidualSlot for pyre_object::celldict::StrKey {}
@@ -5607,12 +5608,6 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         "pyre_object::jit_int_set_has_key",
         pyre_object::setobject::jit_int_set_has_key,
     );
-    cpa2!(
-        &mut entries,
-        "pyre_object::setobject::jit_int_set_add",
-        "pyre_object::jit_int_set_add",
-        pyre_object::setobject::jit_int_set_add,
-    );
     cpa1!(
         &mut entries,
         "pyre_object::unicodeobject::jit_str_is_true",
@@ -6504,16 +6499,6 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         "pyre_object::dictmultiobject::w_dict_unicode_key_hash",
         "pyre_object::w_dict_unicode_key_hash",
         pyre_object::dictmultiobject::__majit_call_target_w_dict_unicode_key_hash,
-    );
-    // A runtime-mutable global counter, not a build-time constant: bind the
-    // read seam by address so the JIT calls it instead of folding whatever
-    // serial the build process saw. Same shape for the `W_SetObject.set_id`
-    // counter the `w_set_new` body calls.
-    pa0!(
-        &mut entries,
-        "pyre_object::setobject::fresh_set_id",
-        "pyre_object::fresh_set_id",
-        pyre_object::setobject::fresh_set_id,
     );
     // `quasiimmut.py _invalidate_now`, shared by both `?` fields.
     upa1!(
@@ -8651,6 +8636,31 @@ pub fn jit_static_ref_addrs() -> Vec<(&'static str, i64)> {
         ref_addr!(
             "dictmultiobject::INT_DICT_STRATEGY",
             dictmultiobject::INT_DICT_STRATEGY
+        ),
+        // `space.fromcache(<Strategy>)` prebuilt instances (setobject.py), same as the dict rows above.
+        ref_addr!(
+            "setobject::EMPTY_SET_STRATEGY",
+            setobject::EMPTY_SET_STRATEGY
+        ),
+        ref_addr!(
+            "setobject::OBJECT_SET_STRATEGY",
+            setobject::OBJECT_SET_STRATEGY
+        ),
+        ref_addr!(
+            "setobject::INTEGER_SET_STRATEGY",
+            setobject::INTEGER_SET_STRATEGY
+        ),
+        ref_addr!(
+            "setobject::BYTES_SET_STRATEGY",
+            setobject::BYTES_SET_STRATEGY
+        ),
+        ref_addr!(
+            "setobject::ASCII_SET_STRATEGY",
+            setobject::ASCII_SET_STRATEGY
+        ),
+        ref_addr!(
+            "setobject::IDENTITY_SET_STRATEGY",
+            setobject::IDENTITY_SET_STRATEGY
         ),
         // A translated `W_DictObject.dstrategy` holds the address of the
         // non-zero-sized holder, not the zero-sized strategy implementation.
@@ -11841,15 +11851,6 @@ mod tests {
             set_int
         );
         assert_eq!(bindings["pyre_object::jit_int_set_has_key"], set_int);
-        let set_add_int = occupied_published_addr(
-            "pyre_object::setobject::jit_int_set_add",
-            pyre_object::setobject::jit_int_set_add as *const () as usize as i64,
-        );
-        assert_eq!(
-            bindings["pyre_object::setobject::jit_int_set_add"],
-            set_add_int
-        );
-        assert_eq!(bindings["pyre_object::jit_int_set_add"], set_add_int);
     }
 
     #[test]
