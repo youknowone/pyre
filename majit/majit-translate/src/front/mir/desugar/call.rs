@@ -7755,22 +7755,22 @@ impl<'a> Lowering<'a> {
                 let passes_pairs = !pair_lens.is_empty();
                 let mut args = splice_pair_lens(args, pair_lens);
                 if let Some((trait_root, method_name)) = indirect {
-                    // `SetStrategy::{add,remove,has_key}` take
+                    // `SetStrategy::remove` and `has_key` take
                     // `(&self, w_set, ObjectKey, hash)`. The flow graph drops
                     // the ZST `&self`. `ObjectKey` is one pointer
                     // (`rordereddict.py get_ll_dict` DICTKEY = OBJECTPTR);
                     // the digest is the third residual word (`ll_hash_from_cache`).
-                    // The residual words are `(w_set, ObjectKey, hash)`. The
-                    // vtable slot is the rustc method, which would read those
-                    // words as `self` and `w_set`. Call the word trampoline
-                    // that matches the residual instead. Do not recast the
-                    // receiver before this trampoline. Inside the trampoline
-                    // the vtable call is the operation itself, so it stays
-                    // an `indirect_call` for the effect analysis (the
-                    // trampoline is `dont_look_inside`; its body is
-                    // analyzed, never run as jitcode).
+                    // The vtable slot is the rustc method, which would read those
+                    // words as `self` and `w_set`, so call the word trampoline
+                    // that matches the residual instead; do not recast the
+                    // receiver; inside the trampoline the vtable call stays an
+                    // `indirect_call` (the trampoline is `dont_look_inside`).
+                    //
+                    // `SetStrategy::add` takes `(w_set, w_key)` wrapped
+                    // objects (`setobject.py SetStrategy.add`) and uses
+                    // the vtable `indirect_call` below, matching
+                    // `rpython/jit/codewriter/jtransform.py::handle_regular_indirect_call`.
                     let leaf = match method_name.as_str() {
-                        "add" => "set_strategy_add_key_ptr",
                         "remove" => "set_strategy_remove_key_ptr",
                         _ => "set_strategy_has_key_ptr",
                     };
@@ -7781,7 +7781,7 @@ impl<'a> Lowering<'a> {
                         .as_deref()
                         .unwrap_or(self.graph.name.as_str());
                     if trait_root == "SetStrategy"
-                        && matches!(method_name.as_str(), "add" | "remove" | "has_key")
+                        && matches!(method_name.as_str(), "remove" | "has_key")
                         && (args.len() == 3 || args.len() == 4)
                         && current_fn != trampoline_path
                     {

@@ -12873,10 +12873,10 @@ fn new_descr_class_niladic_call_once_tupled_args_is_void() {
     }
 }
 
-/// `SetStrategy::{add,remove,has_key}` Dynamic rewrite targets the word
+/// The `SetStrategy::{remove,has_key}` Dynamic rewrite targets the word
 /// trampoline, except when that trampoline's own body is being lowered.
 #[test]
-fn set_strategy_add_dynamic_does_not_rewrite_the_trampoline_to_itself() {
+fn set_strategy_remove_dynamic_does_not_rewrite_the_trampoline_to_itself() {
     use crate::model::{CallTarget, OpKind};
 
     let span = serde_json::json!({"data": {
@@ -12925,7 +12925,7 @@ fn set_strategy_add_dynamic_does_not_rewrite_the_trampoline_to_itself() {
         "def_id": 1,
         "item_meta": meta(&["fixture", "SetStrategy", "{vtable}"]),
         "kind": {"Struct": [{
-            "name": "method_add",
+            "name": "method_remove",
             "ty": fn_ptr,
             "attr_info": field_attr
         }]}
@@ -13032,22 +13032,22 @@ fn set_strategy_add_dynamic_does_not_rewrite_the_trampoline_to_itself() {
             "crate_name": "pyre_object",
             "type_decls": [holder, vtable],
             "fun_decls": [
-                fun_decl(0, &["pyre_object", "setobject", "set_strategy_add_key_ptr"]),
-                fun_decl(1, &["pyre_object", "setobject", "call_add"])
+                fun_decl(0, &["pyre_object", "setobject", "set_strategy_remove_key_ptr"]),
+                fun_decl(1, &["pyre_object", "setobject", "call_remove"])
             ],
             "global_decls": [],
             "trait_decls": [{
                 "def_id": 0,
                 "item_meta": meta(&["fixture", "SetStrategy"]),
-                "methods": [{"skip_binder": {"name": "add"}}]
+                "methods": [{"skip_binder": {"name": "remove"}}]
             }],
             "trait_impls": []
         }
     });
     let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
 
-    let trampoline = super::lower_function(&llbc, "set_strategy_add_key_ptr")
-        .expect("lower set_strategy_add_key_ptr");
+    let trampoline = super::lower_function(&llbc, "set_strategy_remove_key_ptr")
+        .expect("lower set_strategy_remove_key_ptr");
     let trampoline_indirect: Vec<_> = trampoline
         .blocks
         .iter()
@@ -13065,7 +13065,7 @@ fn set_strategy_add_dynamic_does_not_rewrite_the_trampoline_to_itself() {
         trampoline_indirect,
         vec![crate::model::IndirectFamilyKey::dyn_trait(
             "SetStrategy",
-            "add"
+            "remove"
         )],
         "trampoline body keeps unknown-graph IndirectCall: {trampoline_indirect:?}"
     );
@@ -13077,7 +13077,7 @@ fn set_strategy_add_dynamic_does_not_rewrite_the_trampoline_to_itself() {
             OpKind::Call {
                 target: CallTarget::FunctionPath { segments, .. },
                 ..
-            } => segments.as_slice() == ["pyre_object", "setobject", "set_strategy_add_key_ptr"],
+            } => segments.as_slice() == ["pyre_object", "setobject", "set_strategy_remove_key_ptr"],
             _ => false,
         })
         .collect();
@@ -13086,7 +13086,7 @@ fn set_strategy_add_dynamic_does_not_rewrite_the_trampoline_to_itself() {
         "trampoline must not Call itself: {trampoline_self_calls:?}"
     );
 
-    let caller = super::lower_function(&llbc, "call_add").expect("lower call_add");
+    let caller = super::lower_function(&llbc, "call_remove").expect("lower call_remove");
     let caller_rewrites: Vec<_> = caller
         .blocks
         .iter()
@@ -13096,7 +13096,7 @@ fn set_strategy_add_dynamic_does_not_rewrite_the_trampoline_to_itself() {
                 target: CallTarget::FunctionPath { segments, .. },
                 ..
             } if segments.as_slice()
-                == ["pyre_object", "setobject", "set_strategy_add_key_ptr"] =>
+                == ["pyre_object", "setobject", "set_strategy_remove_key_ptr"] =>
             {
                 Some(segments.clone())
             }
@@ -50275,6 +50275,69 @@ fn generic_ref_field_keeps_ref_wrapper() {
         );
     }
     assert!(saw, "g reads Holder.p; graph={}", graph.dump());
+}
+
+/// `RDict<K,V,S>.entries: *mut GcEntries<K,V>` with a concrete container
+/// substitutes the nested ADT args (`get_ll_dict` / `rewrite_op_getinteriorfield`).
+#[test]
+fn generic_nested_adt_field_substitutes_inner_type_args() {
+    let i64_ty = interior_i64();
+    let unit_ty = interior_unit_ty();
+    let field_ty = interior_raw_mut(serde_json::json!({
+        "Adt": {
+            "id": 1,
+            "generics": {
+                "regions": [],
+                "types": [
+                    {"TypeVar": {"Bound": [0, 0]}},
+                    {"TypeVar": {"Bound": [0, 1]}}
+                ],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    }));
+    let container = serde_json::json!({
+        "Adt": {
+            "id": 0,
+            "generics": {
+                "regions": [],
+                "types": [i64_ty.clone(), unit_ty.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let subst_llbc = empty_llbc();
+    let subst = super::tyref_subst_bound_typevar(
+        &TyRef::Other(field_ty.into()),
+        &TyRef::Other(container.into()),
+        &subst_llbc,
+    );
+    let node = super::tyref_node(&subst, &subst_llbc).expect("substituted field ty");
+    let pointee = node
+        .get("RawPtr")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|arr| arr.first())
+        .expect("substituted *mut GcEntries keeps RawPtr");
+    let adt = pointee
+        .get("Adt")
+        .and_then(serde_json::Value::as_object)
+        .expect("pointee is Adt");
+    assert_eq!(
+        adt.get("id").and_then(serde_json::Value::as_u64),
+        Some(1),
+        "pointee Adt id 1; node={node}"
+    );
+    let types = adt
+        .get("generics")
+        .and_then(|g| g.get("types"))
+        .expect("Adt generics.types");
+    assert_eq!(
+        types,
+        &serde_json::json!([i64_ty, unit_ty]),
+        "nested ADT type args are the container instantiation; node={node}"
+    );
 }
 
 /// `rbigint.py` `ptwotable` is a prebuilt list. `_x_mul` must read that
