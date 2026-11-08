@@ -1002,9 +1002,9 @@ unsafe fn ascii_set_storage_custom_trace(obj_addr: usize, f: &mut dyn FnMut(*mut
 }
 
 /// `IdentitySetStrategy` / `rerased.new_erasing_pair("identityset")` for a set.
-/// The key is an `IdentitySetKey` (the object, plus its insertion digest).
+/// The key is an `IdentitySetKey` (the object itself).
 /// Forward the entries array; its type registration traces the object
-/// pointer. The digest is not a GC reference. Values are `()`.
+/// pointer. Values are `()`.
 unsafe fn identity_set_storage_custom_trace(
     obj_addr: usize,
     f: &mut dyn FnMut(*mut majit_ir::GcRef),
@@ -5968,10 +5968,9 @@ fn build_gc() -> Box<MiniMarkGC> {
     );
     // `IdentitySetStrategy` storage box. After the ascii set pair so no
     // existing type id moves. The entries array traces the object pointer
-    // on `IdentitySetKey` (`IdentitySetKey::GC_REF_OFFSETS`); the insertion
-    // digest is not a pointer, and values are `()`. The identity-dict
-    // entries id is `(IdentityKey, PyObjectRef)`; this pair is
-    // `(IdentitySetKey, ())`.
+    // on `IdentitySetKey` (`IdentitySetKey::GC_REF_OFFSETS`); values are
+    // `()`. The identity-dict entries id is `(IdentityKey, PyObjectRef)`;
+    // this pair is `(IdentitySetKey, ())`.
     register_traced_storage_box::<pyre_object::setobject::IdentitySetStorage>(
         &mut gc,
         &pyre_object::setobject::IDENTITY_SET_STORAGE_GC_TYPE_ID_CELL,

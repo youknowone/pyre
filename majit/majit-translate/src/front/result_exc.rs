@@ -22978,7 +22978,7 @@ mod option_ok_or_else_try_tests {
         site.pair_slice_niche = true;
 
         assert_eq!(
-            rewire_option_ok_or_else_try_sites(&mut graph, &[site], true),
+            rewire_option_ok_or_else_try_sites(&mut graph, &[site], true, &mut []),
             1
         );
 

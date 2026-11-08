@@ -2076,6 +2076,142 @@ mod tests {
     }
 
     #[test]
+    fn splice_binds_call_arg_through_entry_inputarg() {
+        // `Inliner.do_inline` keeps callee uses on copied startblock
+        // inputargs. Rewriting them onto the caller's argument left
+        // the ArrayRead base undefined once `prune_dead_phis` dropped
+        // the unread parameter column.
+        let mut caller = FunctionGraph::new("caller");
+        let entry = caller.startblock;
+        let base_var = caller
+            .push_op_var(
+                entry,
+                OpKind::Input {
+                    name: "base".into(),
+                    ty: ValueType::Ref(None),
+                    class_root: None,
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        let result = caller.push_op_var(
+            entry,
+            OpKind::Call {
+                target: CallTarget::function_path(["callee"]),
+                args: crate::model::call_args(vec![base_var.clone()]),
+                result_ty: ValueType::Ref(None),
+            },
+            true,
+        );
+        caller.set_return(entry, result);
+
+        assert!(splice_direct_call(
+            &mut caller,
+            entry,
+            1,
+            make_simple_callee()
+        ));
+        crate::model::prune_dead_phis(&mut caller);
+
+        let mut saw_array_read = false;
+        for block in &caller.blocks {
+            let defined: std::collections::HashSet<u64> = block
+                .inputargs
+                .iter()
+                .map(|var| var.id())
+                .chain(
+                    block
+                        .operations
+                        .iter()
+                        .filter_map(|op| op.result.as_ref().map(|var| var.id())),
+                )
+                .collect();
+            for op in &block.operations {
+                let OpKind::ArrayRead { base, .. } = &op.kind else {
+                    continue;
+                };
+                saw_array_read = true;
+                assert!(
+                    defined.contains(&base.id()),
+                    "ArrayRead base must be a block inputarg or op result, not the \
+                     caller's dominating argument\n{}",
+                    caller.dump()
+                );
+            }
+        }
+        assert!(saw_array_read, "spliced graph lost the callee ArrayRead");
+    }
+
+    #[test]
+    fn splice_rewires_exception_exit_to_the_host_exceptblock() {
+        use crate::model::{Link, LinkArg};
+
+        let mut callee = FunctionGraph::new("raising");
+        let etype = callee.alloc_value_var();
+        let evalue = callee.alloc_value_var();
+        let extra = callee.alloc_value_var();
+        callee.set_control_flow_metadata(
+            callee.startblock,
+            None,
+            vec![Link::new_mixed(
+                vec![
+                    LinkArg::Value(etype),
+                    LinkArg::Value(evalue),
+                    LinkArg::Value(extra),
+                ],
+                callee.exceptblock,
+                None,
+            )],
+        );
+
+        let mut caller = FunctionGraph::new("caller");
+        let entry = caller.startblock;
+        let result = caller.push_op_var(
+            entry,
+            OpKind::Call {
+                target: CallTarget::function_path(["raising"]),
+                args: crate::model::call_args(Vec::<crate::flowspace::model::Variable>::new()),
+                result_ty: ValueType::Ref(None),
+            },
+            true,
+        );
+        caller.set_return(entry, result);
+        assert!(splice_direct_call(&mut caller, entry, 0, callee));
+
+        let host = caller.exceptblock;
+        let raising: Vec<_> = caller
+            .blocks
+            .iter()
+            .flat_map(|block| block.exits.iter())
+            .filter(|exit| exit.target == host)
+            .collect();
+        assert!(
+            raising.iter().any(|exit| exit.args.len() == 2),
+            "exception edge must reach the host exceptblock with etype and evalue\n{}",
+            caller.dump()
+        );
+        assert!(
+            caller
+                .blocks
+                .iter()
+                .flat_map(|block| block.exits.iter())
+                .all(|exit| exit.args.len() <= 2 || exit.target != host),
+            "host exception edge keeps only etype and evalue\n{}",
+            caller.dump()
+        );
+        assert!(
+            caller
+                .blocks
+                .iter()
+                .flat_map(|block| block.exits.iter())
+                .all(|exit| exit.args.len() != 3),
+            "the callee's third exception arg must not survive the splice\n{}",
+            caller.dump()
+        );
+    }
+
+    #[test]
     fn inline_keeps_constant_call_args_on_the_entry_link() {
         use crate::flowspace::model::{ConstValue, Variable};
         use crate::model::LinkArg;

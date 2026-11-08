@@ -13958,10 +13958,10 @@ fn new_descr_class_niladic_call_once_tupled_args_is_void() {
     }
 }
 
-/// `SetStrategy::{add,remove,has_key}` Dynamic rewrite targets the word
+/// The `SetStrategy::{remove,has_key}` Dynamic rewrite targets the word
 /// trampoline, except when that trampoline's own body is being lowered.
 #[test]
-fn set_strategy_add_dynamic_does_not_rewrite_the_trampoline_to_itself() {
+fn set_strategy_remove_dynamic_does_not_rewrite_the_trampoline_to_itself() {
     use crate::model::{CallTarget, OpKind};
 
     let span = serde_json::json!({"data": {
@@ -14010,7 +14010,7 @@ fn set_strategy_add_dynamic_does_not_rewrite_the_trampoline_to_itself() {
         "def_id": 1,
         "item_meta": meta(&["fixture", "SetStrategy", "{vtable}"]),
         "kind": {"Struct": [{
-            "name": "method_add",
+            "name": "method_remove",
             "ty": fn_ptr,
             "attr_info": field_attr
         }]}
@@ -14117,22 +14117,22 @@ fn set_strategy_add_dynamic_does_not_rewrite_the_trampoline_to_itself() {
             "crate_name": "pyre_object",
             "type_decls": [holder, vtable],
             "fun_decls": [
-                fun_decl(0, &["pyre_object", "setobject", "set_strategy_add_key_ptr"]),
-                fun_decl(1, &["pyre_object", "setobject", "call_add"])
+                fun_decl(0, &["pyre_object", "setobject", "set_strategy_remove_key_ptr"]),
+                fun_decl(1, &["pyre_object", "setobject", "call_remove"])
             ],
             "global_decls": [],
             "trait_decls": [{
                 "def_id": 0,
                 "item_meta": meta(&["fixture", "SetStrategy"]),
-                "methods": [{"skip_binder": {"name": "add"}}]
+                "methods": [{"skip_binder": {"name": "remove"}}]
             }],
             "trait_impls": []
         }
     });
     let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
 
-    let trampoline = super::lower_function(&llbc, "set_strategy_add_key_ptr")
-        .expect("lower set_strategy_add_key_ptr");
+    let trampoline = super::lower_function(&llbc, "set_strategy_remove_key_ptr")
+        .expect("lower set_strategy_remove_key_ptr");
     let trampoline_indirect: Vec<_> = trampoline
         .blocks
         .iter()
@@ -14150,7 +14150,7 @@ fn set_strategy_add_dynamic_does_not_rewrite_the_trampoline_to_itself() {
         trampoline_indirect,
         vec![crate::model::IndirectFamilyKey::dyn_trait(
             "SetStrategy",
-            "add"
+            "remove"
         )],
         "trampoline body keeps unknown-graph IndirectCall: {trampoline_indirect:?}"
     );
@@ -14162,7 +14162,7 @@ fn set_strategy_add_dynamic_does_not_rewrite_the_trampoline_to_itself() {
             OpKind::Call {
                 target: CallTarget::FunctionPath { segments, .. },
                 ..
-            } => segments.as_slice() == ["pyre_object", "setobject", "set_strategy_add_key_ptr"],
+            } => segments.as_slice() == ["pyre_object", "setobject", "set_strategy_remove_key_ptr"],
             _ => false,
         })
         .collect();
@@ -14171,7 +14171,7 @@ fn set_strategy_add_dynamic_does_not_rewrite_the_trampoline_to_itself() {
         "trampoline must not Call itself: {trampoline_self_calls:?}"
     );
 
-    let caller = super::lower_function(&llbc, "call_add").expect("lower call_add");
+    let caller = super::lower_function(&llbc, "call_remove").expect("lower call_remove");
     let caller_rewrites: Vec<_> = caller
         .blocks
         .iter()
@@ -14181,7 +14181,7 @@ fn set_strategy_add_dynamic_does_not_rewrite_the_trampoline_to_itself() {
                 target: CallTarget::FunctionPath { segments, .. },
                 ..
             } if segments.as_slice()
-                == ["pyre_object", "setobject", "set_strategy_add_key_ptr"] =>
+                == ["pyre_object", "setobject", "set_strategy_remove_key_ptr"] =>
             {
                 Some(segments.clone())
             }
@@ -48629,8 +48629,8 @@ fn diamond_threaded_words(
 }
 
 /// `PyError(ptr)` is the payload pointer. Construction peels to that
-/// word; `retag_error_carrier` recasts once to the handle class
-/// (`error::PyError`). No FieldWrite / synthetic ctor / malloc of
+/// word; `retag_error_carrier` recasts once to the carrier's inner
+/// class (`PyErrorObject`). No FieldWrite / synthetic ctor / malloc of
 /// `__pos_0`.
 #[test]
 fn pyerror_ptr_ctor_emits_one_cast_instance() {
@@ -48747,8 +48747,8 @@ fn pyerror_ptr_ctor_emits_one_cast_instance() {
     );
     assert_eq!(
         roots,
-        ["error::PyError"],
-        "PyError(ptr) recasts the payload to the handle class; graph={}",
+        ["PyErrorObject"],
+        "PyError(ptr) recasts the payload to the inner class; graph={}",
         graph.dump()
     );
     assert!(
@@ -51695,6 +51695,69 @@ fn generic_ref_field_keeps_ref_wrapper() {
         );
     }
     assert!(saw, "g reads Holder.p; graph={}", graph.dump());
+}
+
+/// `RDict<K,V,S>.entries: *mut GcEntries<K,V>` with a concrete container
+/// substitutes the nested ADT args (`get_ll_dict` / `rewrite_op_getinteriorfield`).
+#[test]
+fn generic_nested_adt_field_substitutes_inner_type_args() {
+    let i64_ty = interior_i64();
+    let unit_ty = interior_unit_ty();
+    let field_ty = interior_raw_mut(serde_json::json!({
+        "Adt": {
+            "id": 1,
+            "generics": {
+                "regions": [],
+                "types": [
+                    {"TypeVar": {"Bound": [0, 0]}},
+                    {"TypeVar": {"Bound": [0, 1]}}
+                ],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    }));
+    let container = serde_json::json!({
+        "Adt": {
+            "id": 0,
+            "generics": {
+                "regions": [],
+                "types": [i64_ty.clone(), unit_ty.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let subst_llbc = empty_llbc();
+    let subst = super::tyref_subst_bound_typevar(
+        &TyRef::Other(field_ty.into()),
+        &TyRef::Other(container.into()),
+        &subst_llbc,
+    );
+    let node = super::tyref_node(&subst, &subst_llbc).expect("substituted field ty");
+    let pointee = node
+        .get("RawPtr")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|arr| arr.first())
+        .expect("substituted *mut GcEntries keeps RawPtr");
+    let adt = pointee
+        .get("Adt")
+        .and_then(serde_json::Value::as_object)
+        .expect("pointee is Adt");
+    assert_eq!(
+        adt.get("id").and_then(serde_json::Value::as_u64),
+        Some(1),
+        "pointee Adt id 1; node={node}"
+    );
+    let types = adt
+        .get("generics")
+        .and_then(|g| g.get("types"))
+        .expect("Adt generics.types");
+    assert_eq!(
+        types,
+        &serde_json::json!([i64_ty, unit_ty]),
+        "nested ADT type args are the container instantiation; node={node}"
+    );
 }
 
 /// `rbigint.py` `ptwotable` is a prebuilt list. `_x_mul` must read that
@@ -78286,6 +78349,7 @@ fn str_family_payload_cast_len_annotates_someinteger_from_instance_input() {
 
 /// Object-list length stays `rlist.py` `ll_length` (the LIST.length
 /// field), not `ll_strlen` of a str-family payload.
+/// The Object arm reaches the list.obj_len oopspec leaf (rlist.py ll_length / jtransform.py do_resizable_list_len).
 #[test]
 fn object_list_len_reads_list_length_field() {
     use crate::model::OpKind;
@@ -78312,8 +78376,11 @@ fn object_list_len_reads_list_length_field() {
         _ => false,
     });
     assert!(
-        has_list_length || calls_leaf(&graph, "__len") || has_live_len,
-        "w_list_len must read LIST.length / __len / live_len; graph={}",
+        has_list_length
+            || calls_leaf(&graph, "__len")
+            || calls_leaf(&graph, "ll_list_obj_length")
+            || has_live_len,
+        "w_list_len must read LIST.length / __len / live_len / the ll_list_obj_length oopspec leaf; graph={}",
         graph.dump()
     );
     assert!(
@@ -79757,5 +79824,184 @@ fn gil_ready_word_stays_int_banked_after_promote() {
             *ct == Some(ConcreteType::Signed) && matches!(ll, Some(LowLevelType::Address))
         }),
         "raw-flavor static must stay llmemory.Address after Skip-arm resolve and promote_gc_field_bases, got {const_ref:?} owners={field_owners:?} harvest={harvested:?}"
+    );
+}
+
+/// `get_ll_dict` one `DICTENTRY` per `(DICTKEY, DICTVALUE)`; `get_ll_dictiter`
+/// embeds that `DICTPTR`. A local generic holder with unit value
+/// (`LiveIter<ObjectKey,()>` / `LiveIter<IdentitySetKey,()>`) must split
+/// and project `entries` to that concrete array
+/// (`description.py` `FunctionDesc.specialize`).
+#[test]
+fn live_iter_unit_value_instantiations_split_and_project_concrete_entries() {
+    use crate::annotator::model::SomeValue;
+    use crate::translator::rtyper::lltypesystem::lltype::{LowLevelType, PtrTarget};
+    use std::rc::Rc;
+
+    let Some(llbc) =
+        crate::test_support::load_ullbc_if_present(crate::runtime_names::artifacts::OBJECT_ULLBC)
+    else {
+        return;
+    };
+    struct RestoreLocalCrateRoots(Vec<String>);
+    impl Drop for RestoreLocalCrateRoots {
+        fn drop(&mut self) {
+            crate::local_crates::register_local_crate_roots(std::mem::take(&mut self.0));
+        }
+    }
+    let _restore = RestoreLocalCrateRoots(crate::local_crates::local_crate_roots());
+    crate::local_crates::register_local_crate_roots([llbc.crate_name().to_string()]);
+    let tomb = super::no_tombstoned_leaves();
+    let live_iter_ids: Vec<u64> = llbc
+        .iter_type_decls()
+        .filter(|td| td.item_meta.name_path_str().ends_with("::LiveIter"))
+        .map(|td| td.def_id)
+        .collect();
+    assert!(
+        !live_iter_ids.is_empty(),
+        "pyre-object.ullbc must declare LiveIter"
+    );
+
+    let insts = super::collect_generic_struct_instantiations(llbc, tomb);
+    let live_iter_def = live_iter_ids
+        .iter()
+        .copied()
+        .find(|&id| {
+            let suffixes: Vec<&str> = insts
+                .iter()
+                .filter(|inst| inst.def_id == id)
+                .map(|inst| inst.suffix.as_str())
+                .collect();
+            suffixes.iter().any(|s| *s == "<ObjectKey,()>")
+                && suffixes.iter().any(|s| *s == "<IdentitySetKey,()>")
+        })
+        .unwrap_or_else(|| {
+            let related: Vec<(u64, String)> = insts
+                .iter()
+                .filter(|inst| live_iter_ids.contains(&inst.def_id))
+                .map(|inst| (inst.def_id, inst.suffix.clone()))
+                .collect();
+            panic!(
+                "LiveIter candidates must include <ObjectKey,()> and <IdentitySetKey,()> \
+                 for one declaration; got {related:?}"
+            )
+        });
+
+    let split = super::split_local_generic_struct_ids(llbc, tomb);
+    assert!(
+        split.contains(&live_iter_def),
+        "LiveIter with two unit-value suffixes must split; split={split:?}"
+    );
+
+    let gc = harvest_declared_gc_facts(llbc).gc_struct_ids();
+    let (mut known, _traits, mut fields, _disc, _origins, _attrs, mut exact, mut struct_ids) =
+        super::derive_program_metadata(
+            llbc,
+            &gc,
+            super::no_immutable_fields(),
+            &std::collections::HashSet::new(),
+            &[],
+        );
+    super::register_ordereddict_entry_rows(
+        llbc,
+        &mut known,
+        &mut fields,
+        &mut struct_ids,
+        &mut exact,
+        &gc,
+        tomb,
+    );
+    super::register_generic_struct_instantiation_rows(
+        llbc,
+        &mut known,
+        &mut fields,
+        &mut struct_ids,
+        &gc,
+        super::no_raw_alloc_flavor(),
+        tomb,
+    );
+
+    let live_iter_keys: Vec<String> = fields
+        .fields
+        .keys()
+        .filter(|k| k.contains("LiveIter"))
+        .cloned()
+        .collect();
+    let object_key_rows = fields
+        .fields
+        .iter()
+        .find(|(owner, _)| owner.contains("LiveIter<ObjectKey,()>"))
+        .map(|(_, rows)| rows.clone())
+        .unwrap_or_else(|| {
+            panic!("missing LiveIter<ObjectKey,()> STRUCT rows; LiveIter keys={live_iter_keys:?}")
+        });
+    assert!(
+        object_key_rows
+            .iter()
+            .all(|row| !row.ty.contains("??TypeVar")),
+        "LiveIter<ObjectKey,()> rows must substitute both parameters; rows={:?}",
+        object_key_rows
+            .iter()
+            .map(|row| (&row.name, &row.ty))
+            .collect::<Vec<_>>()
+    );
+
+    let identity_rows = fields
+        .fields
+        .iter()
+        .find(|(owner, _)| owner.contains("LiveIter<IdentitySetKey,()>"))
+        .map(|(_, rows)| rows.clone())
+        .unwrap_or_else(|| {
+            panic!(
+                "missing LiveIter<IdentitySetKey,()> STRUCT rows; LiveIter keys={live_iter_keys:?}"
+            )
+        });
+
+    let bk = Rc::new(crate::annotator::bookkeeper::Bookkeeper::new());
+    bk.set_struct_fields(Rc::new(fields));
+
+    let project_entries = |rows: &[crate::front::semantic::FieldRow], suffix: &str| -> String {
+        let entries = rows
+            .iter()
+            .find(|row| row.name == "entries")
+            .unwrap_or_else(|| {
+                panic!(
+                    "LiveIter{suffix} must harvest entries; rows={:?}",
+                    rows.iter()
+                        .map(|row| (&row.name, &row.ty))
+                        .collect::<Vec<_>>()
+                )
+            });
+        let projected = bk.project_struct_field_type(&entries.ty);
+        let SomeValue::Ptr(ptr) = projected else {
+            panic!(
+                "LiveIter{suffix}.entries ({}) must project SomePtr, got {projected:?}",
+                entries.ty
+            )
+        };
+        match &ptr.ll_ptrtype.TO {
+            PtrTarget::Array(arr) => match &arr.OF {
+                LowLevelType::Struct(st) => st._name.clone(),
+                other => panic!(
+                    "LiveIter{suffix}.entries must be Ptr(GcArray(STRUCT)), got ARRAY.OF={other:?}"
+                ),
+            },
+            other => panic!("LiveIter{suffix}.entries must be Ptr(GcArray), got {other:?}"),
+        }
+    };
+
+    let object_key_item = project_entries(&object_key_rows, "<ObjectKey,()>");
+    assert!(
+        object_key_item.contains("Entry<ObjectKey,()>"),
+        "LiveIter<ObjectKey,()>.entries must project Ptr(GcArray(Entry<ObjectKey,()>)), got {object_key_item}"
+    );
+    let identity_item = project_entries(&identity_rows, "<IdentitySetKey,()>");
+    assert!(
+        identity_item.contains("Entry<IdentitySetKey,()>"),
+        "LiveIter<IdentitySetKey,()>.entries must project Ptr(GcArray(Entry<IdentitySetKey,()>)), got {identity_item}"
+    );
+    assert_ne!(
+        object_key_item, identity_item,
+        "each LiveIter suffix must project its own Entry type"
     );
 }

@@ -1029,6 +1029,7 @@ pub(in crate::front::mir) fn pygraph_initial_block(
                     )
                     .or_else(|| tyref_raw_ptr_to_str_family_spelling(&local.ty, llbc))
                     .or_else(|| tyref_raw_ptr_to_classed_instance_spelling(&local.ty, llbc))
+                    .or_else(|| tyref_generic_callable_bound_root(&local.ty, llbc, generics))
                     .or_else(|| {
                         tyref_ref_param_class_root(
                             param_ty,
@@ -1090,6 +1091,7 @@ pub(in crate::front::mir) fn pygraph_initial_block(
                     })
                     .or_else(|| tyref_raw_ptr_to_str_family_spelling(&local.ty, llbc))
                     .or_else(|| tyref_raw_ptr_to_classed_instance_spelling(&local.ty, llbc))
+                    .or_else(|| tyref_generic_callable_bound_root(&local.ty, llbc, generics))
                     .or_else(|| tyref_char_class_root(&local.ty, llbc))
                     .or_else(|| tyref_fn_ptr_input_class_root(&local.ty, llbc))
                     .or_else(|| {
@@ -2005,6 +2007,7 @@ impl<'a> Lowering<'a> {
                     )
                     .or_else(|| tyref_raw_ptr_to_str_family_spelling(&local.ty, llbc))
                     .or_else(|| tyref_raw_ptr_to_classed_instance_spelling(&local.ty, llbc))
+                    .or_else(|| tyref_generic_callable_bound_root(&local.ty, llbc, generics))
                     .or_else(|| {
                         tyref_ref_param_class_root(
                             param_ty,
@@ -2050,6 +2053,7 @@ impl<'a> Lowering<'a> {
                         })
                         .or_else(|| tyref_raw_ptr_to_str_family_spelling(&local.ty, llbc))
                         .or_else(|| tyref_raw_ptr_to_classed_instance_spelling(&local.ty, llbc))
+                        .or_else(|| tyref_generic_callable_bound_root(&local.ty, llbc, generics))
                         .or_else(|| tyref_char_class_root(&local.ty, llbc))
                         .or_else(|| tyref_fn_ptr_input_class_root(&local.ty, llbc))
                         .or_else(|| {
