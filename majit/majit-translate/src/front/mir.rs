@@ -1534,7 +1534,7 @@ fn intern_enqueue_regular_call(
         // the harvest queues the same spec copy.
         CallKind::Trait(payload) => {
             if let Some((fn_id, generics)) =
-                crate::front::clause_spec::trait_impl_method(payload, llbc)
+                crate::front::clause_spec::trait_impl_method(payload, Some(&reg.generics), llbc)
             {
                 intern_enqueue_fun_spec(llbc, fn_id, &generics, queue, seen);
             }
@@ -3515,7 +3515,7 @@ fn register_ordereddict_entry_rows(
     }
 }
 
-struct ForeignStructInst {
+struct GenericStructInst {
     def_id: u64,
     suffix: String,
     args: Vec<String>,
@@ -3557,38 +3557,6 @@ fn push_foreign_generic_adt_node(
     }
     let key = serde_json::to_string(&adt).expect("an ADT node serializes");
     found.entry((def_id, key)).or_insert(adt);
-}
-
-fn consider_foreign_struct_adt(
-    adt: &(u64, serde_json::Map<String, serde_json::Value>),
-    llbc: &Llbc,
-    tombstoned: &std::collections::HashSet<String>,
-    found: &mut std::collections::BTreeMap<
-        (u64, String, Vec<String>),
-        (Vec<serde_json::Value>, Vec<serde_json::Value>),
-    >,
-) {
-    let (def_id, adt) = adt;
-    let Some(td) = llbc.type_by_id(*def_id) else {
-        return;
-    };
-    let name = td.item_meta.name_path_str();
-    let Some(suffix) =
-        foreign_body_generic_struct_own_instantiation_suffix(name, adt, llbc, tombstoned)
-    else {
-        return;
-    };
-    let args = render_adt_type_args(adt, llbc, 0, tombstoned);
-    if args
-        .iter()
-        .any(|a| a.starts_with("TypeVar") || a.starts_with("??"))
-    {
-        return;
-    }
-    let subst = adt_map_type_args(adt, llbc);
-    found
-        .entry((*def_id, suffix, args))
-        .or_insert((subst, adt_map_trait_refs(adt, llbc)));
 }
 
 fn collect_foreign_generic_adt_nodes_compute(
@@ -3673,18 +3641,57 @@ fn artefact_foreign_generic_adt_nodes(
         .get_or_init(|| collect_foreign_generic_adt_nodes_compute(llbc))
 }
 
-fn collect_foreign_generic_struct_instantiations(
+/// Spell one cached ADT node with [`generic_struct_own_instantiation_suffix`]:
+/// harvested-foreign first (`foreign_body_generic_struct_own_instantiation_suffix`),
+/// then a local concrete struct. Tombstones stay on this spelling pass so the
+/// artefact node list can be reused (`bookkeeper.py` `getuniqueclassdef`).
+fn consider_generic_struct_adt(
+    adt: &(u64, serde_json::Map<String, serde_json::Value>),
     llbc: &Llbc,
     tombstoned: &std::collections::HashSet<String>,
-) -> Vec<ForeignStructInst> {
+    found: &mut std::collections::BTreeMap<
+        (u64, String, Vec<String>),
+        (Vec<serde_json::Value>, Vec<serde_json::Value>),
+    >,
+) {
+    let (def_id, adt) = adt;
+    let Some(td) = llbc.type_by_id(*def_id) else {
+        return;
+    };
+    let name = td.item_meta.name_path_str();
+    let Some(suffix) = generic_struct_own_instantiation_suffix(name, adt, llbc, tombstoned) else {
+        return;
+    };
+    let args = render_adt_type_args(adt, llbc, 0, tombstoned);
+    if args
+        .iter()
+        .any(|a| a.starts_with("TypeVar") || a.starts_with("??"))
+    {
+        return;
+    }
+    let subst = adt_map_type_args(adt, llbc);
+    found
+        .entry((*def_id, suffix, args))
+        .or_insert((subst, adt_map_trait_refs(adt, llbc)));
+}
+
+/// Concrete, non-container, non-closure `Struct` instantiations from
+/// TypeDecl fields, signatures, locals, and substituted generic-callee
+/// copies (`specialize.py` `FunctionDesc.cachedgraph`). Local and
+/// harvested-foreign ownership both contribute; the split policy is
+/// applied later (`bookkeeper.py` `getuniqueclassdef`).
+pub(in crate::front::mir) fn collect_generic_struct_instantiations(
+    llbc: &Llbc,
+    tombstoned: &std::collections::HashSet<String>,
+) -> Vec<GenericStructInst> {
     let mut found = std::collections::BTreeMap::new();
     for adt in artefact_foreign_generic_adt_nodes(llbc) {
-        consider_foreign_struct_adt(adt, llbc, tombstoned, &mut found);
+        consider_generic_struct_adt(adt, llbc, tombstoned, &mut found);
     }
     found
         .into_iter()
         .map(
-            |((def_id, suffix, args), (subst, trait_refs))| ForeignStructInst {
+            |((def_id, suffix, args), (subst, trait_refs))| GenericStructInst {
                 def_id,
                 suffix,
                 args,
@@ -3849,15 +3856,90 @@ fn field_rows_are_unresolved_template(rows: &[crate::front::semantic::FieldRow])
     rows.iter().any(|row| row.ty.contains("??"))
 }
 
+fn generic_struct_def_is_harvested_foreign(llbc: &Llbc, def_id: u64) -> bool {
+    let Some(td) = llbc.type_by_id(def_id) else {
+        return false;
+    };
+    let path = td.item_meta.name_path_str();
+    let crate_root = path.split("::").next().unwrap_or(path);
+    llbc_harvested_foreign_body_crate_root(llbc, crate_root)
+}
+
+/// Memoize [`split_local_generic_struct_ids`] for the current local-crate
+/// roots. Harvested-foreign classification follows
+/// `llbc_harvested_foreign_body_crate_root`, so a later
+/// `register_local_crate_roots` must not reuse a set computed under a
+/// different root list (`bookkeeper.py` `getuniqueclassdef`).
+pub(in crate::front::mir) fn cached_split_local_generic_struct_ids(
+    llbc: &Llbc,
+    tombstoned: &std::collections::HashSet<String>,
+) -> std::sync::Arc<Vec<u64>> {
+    let roots = crate::local_crates::local_crate_roots();
+    let cache = &llbc_derived(llbc).split_local_generic_structs;
+    {
+        let guard = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((cached_roots, ids)) = guard.as_ref() {
+            if cached_roots == &roots {
+                return std::sync::Arc::clone(ids);
+            }
+        }
+    }
+    let ids = std::sync::Arc::new(split_local_generic_struct_ids(llbc, tombstoned));
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((cached_roots, cached_ids)) = guard.as_ref() {
+        if cached_roots == &roots {
+            return std::sync::Arc::clone(cached_ids);
+        }
+    }
+    *guard = Some((roots, std::sync::Arc::clone(&ids)));
+    ids
+}
+
+/// Local generic structs with two or more distinct concrete suffixes.
+/// A single observed suffix keeps the unsuffixed template
+/// (`bookkeeper.py` `getuniqueclassdef`). Harvested-foreign structs are
+/// omitted: they always split.
+pub(in crate::front::mir) fn split_local_generic_struct_ids(
+    llbc: &Llbc,
+    tombstoned: &std::collections::HashSet<String>,
+) -> Vec<u64> {
+    let insts = collect_generic_struct_instantiations(llbc, tombstoned);
+    let mut groups: Vec<(u64, Vec<String>)> = Vec::new();
+    for inst in insts {
+        if generic_struct_def_is_harvested_foreign(llbc, inst.def_id) {
+            continue;
+        }
+        match groups.iter_mut().find(|(id, _)| *id == inst.def_id) {
+            Some((_, suffixes)) => {
+                if !suffixes.iter().any(|s| s == &inst.suffix) {
+                    suffixes.push(inst.suffix);
+                }
+            }
+            None => groups.push((inst.def_id, vec![inst.suffix])),
+        }
+    }
+    groups
+        .into_iter()
+        .filter(|(_, suffixes)| suffixes.len() >= 2)
+        .map(|(id, _)| id)
+        .collect()
+}
+
 /// Per-instantiation STRUCT rows for a harvested-foreign generic struct
-/// (`engine::Request<Utf8Drive>`). Derive published the TypeVar template;
-/// `adt_node_class_root_identity` paints a suffixed ClassDef
-/// (`bookkeeper.py` `getuniqueclassdef`). `program_struct_layouts` keys
-/// by `struct_fields.fields`, so the instance sid must have its own rows
-/// (`rclass.py` `InstanceRepr._setup_repr`). Walk generic-callee
-/// substitutions (`collect_ref_enum_instantiations` /
-/// `intern_enqueue_generic_calls`): `Request<Utf8Drive>` is not on
-/// TypeDecl fields, signatures, or template locals.
+/// (`engine::Request<Utf8Drive>`) and for a local generic that splits
+/// (`bookkeeper.py` `getuniqueclassdef`). Derive published the TypeVar
+/// template; `adt_node_class_root_identity` paints a suffixed ClassDef.
+/// `program_struct_layouts` keys by `struct_fields.fields`, so the
+/// instance sid must have its own rows (`rclass.py`
+/// `InstanceRepr._setup_repr`). Walk generic-callee substitutions
+/// (`collect_ref_enum_instantiations` / `intern_enqueue_generic_calls`):
+/// `Request<Utf8Drive>` is not on TypeDecl fields, signatures, or
+/// template locals. A local declaration with one concrete suffix keeps
+/// the unsuffixed template.
 ///
 /// Reuse the interned sid when a key already maps to one
 /// (`bookkeeper.py` `getuniqueclassdef`). Never replace a published
@@ -3888,7 +3970,8 @@ pub(in crate::front::mir) fn register_foreign_generic_struct_instantiation_rows(
     raw_alloc_flavor_structs: &std::collections::HashSet<String>,
     tombstoned: &std::collections::HashSet<String>,
 ) {
-    let insts = collect_foreign_generic_struct_instantiations(llbc, tombstoned);
+    let insts = collect_generic_struct_instantiations(llbc, tombstoned);
+    let split_local = cached_split_local_generic_struct_ids(llbc, tombstoned);
     let gc_seeds: Vec<_> = gc_struct_ids.iter().copied().collect();
     let ambiguous_leaves = ambiguous_adt_leaves(llbc);
     for inst in insts {
@@ -3901,6 +3984,10 @@ pub(in crate::front::mir) fn register_foreign_generic_struct_instantiation_rows(
         let TypeDeclKind::Struct(fields) = &td.kind else {
             continue;
         };
+        let foreign = generic_struct_def_is_harvested_foreign(llbc, inst.def_id);
+        if !foreign && !split_local.iter().any(|id| *id == inst.def_id) {
+            continue;
+        }
         let path = td.item_meta.name_path();
         let identity = class_identity_spelling(&path, tombstoned);
         let keys = [
@@ -3912,7 +3999,7 @@ pub(in crate::front::mir) fn register_foreign_generic_struct_instantiation_rows(
                 .then(|| struct_ids.get(key).copied().flatten())
                 .flatten()
         });
-        let rows = alias_instance_field_rows(
+        let mut rows = alias_instance_field_rows(
             fields,
             &inst.args,
             &inst.subst,
@@ -3922,6 +4009,14 @@ pub(in crate::front::mir) fn register_foreign_generic_struct_instantiation_rows(
             raw_alloc_flavor_structs,
             tombstoned,
         );
+        if !inst.args.is_empty() {
+            let args: Vec<&str> = inst.args.iter().map(String::as_str).collect();
+            for row in &mut rows {
+                if row.ty.contains("??TypeVar") {
+                    row.ty = substitute_typevar_markers(&row.ty, &args);
+                }
+            }
+        }
         if rows.is_empty() || field_rows_are_unresolved_template(&rows) {
             continue;
         }
@@ -4511,15 +4606,15 @@ impl CrateLoweringState {
             &tombstoned_leaves,
         );
         // Per-instantiation STRUCT rows for a harvested-foreign generic
-        // struct (`engine::Request<Utf8Drive>`). Derive published the
-        // TypeVar template; `adt_node_class_root_identity` paints a
-        // suffixed ClassDef (`bookkeeper.py` `getuniqueclassdef`).
-        // `program_struct_layouts` keys by `struct_fields.fields`, so the
-        // instance sid must have its own rows (`rclass.py`
-        // `InstanceRepr._setup_repr`). Walk generic-callee substitutions
-        // (`collect_ref_enum_instantiations` / `intern_enqueue_generic_calls`):
-        // `Request<Utf8Drive>` is not on TypeDecl fields, signatures, or
-        // template locals.
+        // struct (`engine::Request<Utf8Drive>`) and for a local generic
+        // that splits (`bookkeeper.py` `getuniqueclassdef`). Derive
+        // published the TypeVar template; `adt_node_class_root_identity`
+        // paints a suffixed ClassDef. `program_struct_layouts` keys by
+        // `struct_fields.fields`, so the instance sid must have its own
+        // rows (`rclass.py` `InstanceRepr._setup_repr`). Walk generic-callee
+        // substitutions (`collect_ref_enum_instantiations` /
+        // `intern_enqueue_generic_calls`): `Request<Utf8Drive>` is not on
+        // TypeDecl fields, signatures, or template locals.
         register_foreign_generic_struct_instantiation_rows(
             llbc,
             &mut known_struct_names,
@@ -5511,6 +5606,15 @@ impl<'l> CrateLowering<'l> {
         clear_unreachable_blocks(llbc, &mut body);
         elaborate_explicit_root_closes(llbc, &mut body, &|reg| regular_call_name_path(reg, llbc));
         elaborate_vec_drops(llbc, &mut body);
+        // Same bracket erasure as `build_decl_body`: a clause-spec copy is a
+        // jitcode body too, and upstream never has `gc_push_roots` in one.
+        let body = shadow_stack_erase::erase_or_keep(fd, body, llbc, &|cfd| {
+            crate::front::llbc_hints::fun_decl_has_harvested_hint(
+                llbc,
+                cfd,
+                &self.state.always_inline,
+            )
+        });
         let signature = crate::front::clause_spec::substituted_signature(
             &fd.signature,
             llbc,
@@ -12150,6 +12254,7 @@ use self::framestate::*;
 #[cfg(test)]
 pub(crate) use self::gcroot::identity_type_value;
 use self::gcroot::*;
+pub(crate) use self::lltype::callable_trait_input_root;
 pub(crate) use self::lltype::fieldless_enum_variant_discriminant;
 pub(in crate::front::mir) use self::lltype::*;
 use self::malloc::*;
@@ -12221,6 +12326,7 @@ pub(crate) use self::lltype::{
     output_type_is_objectptr, push_unichr, raw_ptr_pointee_is_non_adt_spelling,
     refcount_header_struct_ptr_annotation, same_nominal_adt, seed_program_exception_class_hints,
     stamp_fn_ptr_spelling, strip_crate_prefix, struct_item_flexible_gcarray_block_annotation,
+    trait_impl_assoc_value, trait_payload_node, trait_type_projection_args, traitref_impl_id,
     type_arg_is_concrete, type_decl_ref_adt_id, type_decl_ref_builtin, type_decl_ref_generics,
     tyref_is_fat_dyn, unichr_call,
 };

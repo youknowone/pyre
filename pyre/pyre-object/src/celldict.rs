@@ -520,14 +520,14 @@ impl StrKey {
 
 /// Borrowed WTF-8 probe into [`ModuleDictEntries`].
 ///
-/// Hashes the payload the way `str` hashes (bytes then `0xff`) so a UTF-8
-/// identifier and a surrogate-bearing name share the table `StrKey` uses.
+/// Hashes the payload with `ll_strhash_bytes`, the digest `ll_strhash`
+/// memoizes, so a probe and a stored `StrKey` agree.
 pub(crate) struct Wtf8Chars<'a>(pub &'a Wtf8);
 
 impl std::hash::Hash for Wtf8Chars<'_> {
     #[inline]
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.0.hash(state);
+        state.write_i64(crate::lowlevel_string::ll_strhash_bytes(self.0.as_bytes()) as i64);
     }
 }
 
@@ -546,8 +546,9 @@ impl crate::rordereddict::Equivalent<StrKey> for Wtf8Chars<'_> {
 impl std::hash::Hash for StrKey {
     #[inline]
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        // Same mix `str::Hash` / `Wtf8::Hash` writes: payload bytes then `0xff`.
-        self.as_wtf8().hash(state);
+        // `rstr.py LLHelpers.ll_strhash`: the memoized `STR.hash`
+        // (`get_ll_dict` `ll_hash_function` for an rstr key).
+        state.write_i64(crate::lowlevel_string::ll_strhash(self.0) as i64);
     }
 }
 
@@ -2117,5 +2118,32 @@ mod tests {
                 assert_eq!(write_cell(w_cell, w_value).is_some(), bumps, "{what}");
             }
         }
+    }
+
+    #[test]
+    fn strkey_and_wtf8chars_hash_agree_through_strkey_hasher() {
+        use std::hash::{BuildHasher, Hash, Hasher};
+        let payload = crate::unicodeobject::alloc_utf8_payload(b"hello", false);
+        let key = StrKey(payload);
+        let probe = Wtf8Chars(key.as_wtf8());
+        let hasher = crate::dictmultiobject::StrKeyBuildHasher::default();
+        let mut stored = hasher.build_hasher();
+        key.hash(&mut stored);
+        let mut borrowed = hasher.build_hasher();
+        probe.hash(&mut borrowed);
+        assert_eq!(stored.finish(), borrowed.finish());
+    }
+
+    #[test]
+    fn wtf8chars_hash_is_ll_strhash_bytes_written_as_i64() {
+        use std::hash::{Hash, Hasher};
+        let text = Wtf8::new("hello");
+        let bytes = text.as_bytes();
+        let probe = Wtf8Chars(text);
+        let mut a = crate::dictmultiobject::StrKeyHasher::default();
+        probe.hash(&mut a);
+        let mut b = crate::dictmultiobject::StrKeyHasher::default();
+        b.write_i64(crate::lowlevel_string::ll_strhash_bytes(bytes) as i64);
+        assert_eq!(a.finish(), b.finish());
     }
 }

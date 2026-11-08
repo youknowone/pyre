@@ -1144,6 +1144,7 @@ pub(in crate::front::mir) fn pygraph_initial_block(
                     )
                     .or_else(|| tyref_raw_ptr_to_str_family_spelling(&local.ty, llbc))
                     .or_else(|| tyref_raw_ptr_to_classed_instance_spelling(&local.ty, llbc))
+                    .or_else(|| tyref_generic_callable_bound_root(&local.ty, llbc, generics))
                     .or_else(|| {
                         tyref_ref_param_class_root(
                             param_ty,
@@ -1205,6 +1206,7 @@ pub(in crate::front::mir) fn pygraph_initial_block(
                     })
                     .or_else(|| tyref_raw_ptr_to_str_family_spelling(&local.ty, llbc))
                     .or_else(|| tyref_raw_ptr_to_classed_instance_spelling(&local.ty, llbc))
+                    .or_else(|| tyref_generic_callable_bound_root(&local.ty, llbc, generics))
                     .or_else(|| tyref_char_class_root(&local.ty, llbc))
                     .or_else(|| tyref_fn_ptr_input_class_root(&local.ty, llbc))
                     .or_else(|| tyref_rust_vec_class_root(&local.ty, llbc))
@@ -2241,6 +2243,7 @@ impl<'a> Lowering<'a> {
                     )
                     .or_else(|| tyref_raw_ptr_to_str_family_spelling(&local.ty, llbc))
                     .or_else(|| tyref_raw_ptr_to_classed_instance_spelling(&local.ty, llbc))
+                    .or_else(|| tyref_generic_callable_bound_root(&local.ty, llbc, generics))
                     .or_else(|| {
                         tyref_ref_param_class_root(
                             param_ty,
@@ -2286,6 +2289,7 @@ impl<'a> Lowering<'a> {
                         })
                         .or_else(|| tyref_raw_ptr_to_str_family_spelling(&local.ty, llbc))
                         .or_else(|| tyref_raw_ptr_to_classed_instance_spelling(&local.ty, llbc))
+                        .or_else(|| tyref_generic_callable_bound_root(&local.ty, llbc, generics))
                         .or_else(|| tyref_char_class_root(&local.ty, llbc))
                         .or_else(|| tyref_fn_ptr_input_class_root(&local.ty, llbc))
                         .or_else(|| tyref_rust_vec_class_root(&local.ty, llbc))
@@ -4897,6 +4901,9 @@ impl<'a> Lowering<'a> {
                         .map(|n| n as usize);
                     let tuple_item_is_cell =
                         field_idx.is_some_and(|i| self.tuple_place_cell_fields(inner).contains(i));
+                    // A remaining-pointer payload is `InteriorPtrRepr`
+                    // (`rptr.py` `InteriorPtrRepr.__init__`), not a cell;
+                    // same as `tyref_option_gc_mut_ref_cell_root`.
                     if tuple_item_is_cell
                         && tyref_gc_mut_ref_cell_root(
                             &src.ty,
@@ -4907,6 +4914,7 @@ impl<'a> Lowering<'a> {
                             self.struct_fields,
                         )
                         .is_some()
+                        && !tyref_remaining_mut_pointer_slot(&src.ty, self.llbc)
                     {
                         self.gc_mut_ref_params.insert(dest_local);
                     } else if tyref_option_gc_mut_ref_cell_root(

@@ -276,6 +276,11 @@ impl std::hash::Hasher for StrKeyHasher {
     fn write_u8(&mut self, value: u8) {
         self.mix(value as u64);
     }
+
+    #[inline]
+    fn write_i64(&mut self, value: i64) {
+        self.0 = value as u64;
+    }
 }
 
 pub type StrKeyBuildHasher = std::hash::BuildHasherDefault<StrKeyHasher>;
