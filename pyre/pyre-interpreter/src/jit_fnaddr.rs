@@ -707,6 +707,16 @@ pub(crate) extern "C" fn module_dict_getdictvalue_no_unwrapping_pure_word(
     .unwrap_or(pyre_object::PY_NULL) as usize as i64
 }
 
+/// Word-ABI residual for `w_bytes_from_bytes`. Rebuilds the `&[u8]` from the
+/// pointer and length words a residual call passes, then calls the slice entry.
+#[inline(never)]
+pub(crate) extern "C" fn w_bytes_from_bytes_word(ptr: i64, len: i64) -> i64 {
+    majit_ir::icf_identity!("jit_fnaddr::w_bytes_from_bytes_word");
+    let bytes = unsafe { core::slice::from_raw_parts(ptr as usize as *const u8, len as usize) };
+    pyre_object::bytesobject::w_bytes_from_bytes(bytes) as usize as i64
+}
+
+
 /// One-word residual ABI for `dict_entries_insert_hashed`.
 fn dict_entries_insert_hashed_word(
     entries: &mut pyre_object::ObjectDictStorage,
@@ -3635,6 +3645,13 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         "pyre_object::jit_w_bytes_from_u8x4",
         pyre_object::bytesobject::jit_w_bytes_from_u8x4,
     );
+    // slice entry; residual calls pass the pointer/length words.
+    cpa2!(
+        &mut entries,
+        "pyre_object::bytesobject::w_bytes_from_bytes",
+        "pyre_object::w_bytes_from_bytes",
+        w_bytes_from_bytes_word,
+    );
     pa1!(
         &mut entries,
         "pyre_object::tupleobject::jit_w_tuple1",
@@ -5813,6 +5830,7 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         macro_rules! listslice_word {
             ($name:ident, $target:path) => {
                 extern "C" fn $name(obj: i64, start: i64, stop: i64) -> i64 {
+                    majit_ir::icf_identity!(concat!("jit_fnaddr::", stringify!($name)));
                     unsafe {
                         $target(
                             obj as pyre_object::PyObjectRef,
@@ -7284,7 +7302,9 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
 
     // `blackhole.py bhimpl_inline_call_r`: the translated receiver is the
     // carrier word. The native Rust method takes a reference to its handle,
-    // so publish the carrier-ABI entry under both method spellings.
+    // so publish the carrier-ABI entry under both method spellings
+    // (`error::PyError::to_exc_object` after the crate segment is stripped,
+    // and the crate-root alias).
     cpa1!(
         &mut entries,
         "pyre_interpreter::error::PyError::to_exc_object",
@@ -9240,6 +9260,23 @@ mod tests {
                 "look-inside call_function_impl_result must not publish a distinct trampoline"
             );
         }
+
+        assert!(
+            bindings.contains_key("pyre_interpreter::type_methods::set_has_key_checked"),
+            "missing pyre_interpreter::type_methods::set_has_key_checked"
+        );
+        assert!(
+            bindings.contains_key("pyre_interpreter::type_methods::set_remove_checked"),
+            "missing pyre_interpreter::type_methods::set_remove_checked"
+        );
+        assert!(
+            bindings.contains_key("pyre_interpreter::type_methods::set_contains_checked"),
+            "missing pyre_interpreter::type_methods::set_contains_checked"
+        );
+        assert!(
+            bindings.contains_key("pyre_interpreter::typedef::set_type_error_matched"),
+            "missing pyre_interpreter::typedef::set_type_error_matched"
+        );
     }
 
     /// The set is filled by the publication sites, so the way to lose a helper
@@ -11996,6 +12033,25 @@ mod tests {
     }
 
     #[test]
+    fn jit_trace_fnaddrs_covers_to_exc_object_both_spellings() {
+        let bindings: HashMap<&'static str, i64> = jit_trace_fnaddrs().into_iter().collect();
+
+        let to_exc: extern "C" fn(pyre_object::PyObjectRef) -> pyre_object::PyObjectRef =
+            crate::error::to_exc_object_method_jit_abi;
+        let to_exc = to_exc as *const () as usize as i64;
+        assert_eq!(
+            bindings["pyre_interpreter::error::PyError::to_exc_object"],
+            to_exc
+        );
+        assert_eq!(bindings["pyre_interpreter::PyError::to_exc_object"], to_exc);
+        let raw_to_exc = crate::PyError::to_exc_object as *const () as usize as i64;
+        assert_ne!(
+            to_exc, raw_to_exc,
+            "must not publish the raw method address"
+        );
+    }
+
+    #[test]
     fn jit_trace_fnaddrs_covers_pop_value_and_exception_tls_helpers() {
         let bindings: HashMap<&'static str, i64> = jit_trace_fnaddrs().into_iter().collect();
 
@@ -12332,6 +12388,23 @@ mod tests {
         let expected =
             replace_value_word_jit_abi::<pyre_object::PyObjectRef> as *const () as usize as i64;
         assert_eq!(bindings[short], expected, "short {short}");
+    }
+
+    /// `w_bytes_from_bytes` is a slice entry; residual calls pass the
+    /// pointer/length words.
+    #[test]
+    fn jit_trace_fnaddrs_covers_w_bytes_from_bytes_word() {
+        let bindings: HashMap<&'static str, i64> = jit_trace_fnaddrs().into_iter().collect();
+        let expected = w_bytes_from_bytes_word as *const () as usize as i64;
+        assert_eq!(
+            bindings["pyre_object::bytesobject::w_bytes_from_bytes"],
+            expected
+        );
+        assert_eq!(bindings["pyre_object::w_bytes_from_bytes"], expected);
+        let obj = w_bytes_from_bytes_word(1, 0) as usize as pyre_object::PyObjectRef;
+        unsafe {
+            assert_eq!(pyre_object::bytesobject::w_bytes_len(obj), 0);
+        }
     }
 
     /// `rgc.py` keeps `FinalizerQueue.register_finalizer` opaque with

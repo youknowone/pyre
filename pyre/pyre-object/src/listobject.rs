@@ -5434,6 +5434,7 @@ pub unsafe fn w_list_append_returning_index(obj: PyObjectRef, value: PyObjectRef
 /// The caller must uphold every validity, runtime-type, aliasing, and lifetime
 /// invariant required by the object and pointer arguments for the entire call.
 pub unsafe fn w_list_append_preallocated(obj: PyObjectRef, value: PyObjectRef) {
+    majit_ir::icf_identity!(concat!(module_path!(), "::", "w_list_append_preallocated"));
     let _roots = crate::gc_roots::push_roots();
     let root_base = crate::gc_roots::shadow_stack_len();
     crate::gc_roots::publish_roots(&[obj, value]);
