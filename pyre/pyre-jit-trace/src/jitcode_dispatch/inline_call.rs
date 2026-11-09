@@ -2189,9 +2189,7 @@ fn abort_reachable_from_in(
         }
         let label = label_operand_offset(d.argcodes).map(|off| read_label(code, d, off));
         let mut succs: Vec<usize> = match d.opname {
-            "ref_return" | "int_return" | "float_return" | "void_return" | "unreachable" => {
-                Vec::new()
-            }
+            "ref_return" | "int_return" | "float_return" | "void_return" => Vec::new(),
             "goto" => label.into_iter().collect(),
             // Exception edge seeded below (`handle_exception_in_frame`);
             // no fallthrough.
@@ -3054,9 +3052,9 @@ pub(crate) fn blackhole_blocker_summary(jitcode_index: usize) -> DescentBlockerS
 /// [`summarize_blackhole_blockers_inner`] for a callee, memoized on the
 /// callee's body when the answer belongs to that body.
 ///
-/// A body already on this blackhole scan's stack answers "executes an effect,
-/// names no blocker" for the occurrence that opened the cycle. `cycle_hits`
-/// prevents caching any answer that depends on that active-path result.
+/// Cycle-safe the same way [`summarize_descent_blockers_cached`] is: a body
+/// already on the stack answers "executes an effect, names no blocker" for
+/// the occurrence that opened the cycle, and that answer is not stored.
 fn summarize_blackhole_blockers_cached(
     jitcode_index: usize,
     seen: &mut Vec<usize>,
@@ -5048,11 +5046,6 @@ fn summarize_body_blockers_from(
                             for target in targets {
                                 push!(points, work, target, state.clone());
                             }
-                            // `flatten.py GraphFlattener.insert_exits` emits
-                            // `unreachable; ---` when the source switch has
-                            // no default link. It is a trap for invalid
-                            // discriminants, not a reachable flow-graph exit.
-                            // Preserve real default arms (including aborts).
                             if !fallthrough_unreachable {
                                 push!(points, work, d.next_pc, state);
                             }
@@ -9733,7 +9726,7 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
     );
     ctx.fbw_mode.allow_numbered_may_force = saved_allow_may_force;
     match walk {
-        Ok((DispatchOutcome::SubReturn { result, .. }, _)) => {
+        Ok((DispatchOutcome::SubReturn { result }, _)) => {
             if !match_signature_outcome_is_ok(ctx, result) {
                 if binder_can_cut() {
                     consume_published_residual_error_for_cut(ctx);
@@ -12721,19 +12714,13 @@ pub(crate) fn walk_translated_builtin_wrapper<Sym: WalkSym>(
     // descent entry points live even under `all`; the residual `spec_gate`
     // still covers leftover `jit_str_startswith` / `jit_str_endswith`.
     match promote_published_null_return_since(ctx, walk_result, op.pc, exc_before_subwalk)? {
-        DispatchOutcome::SubReturn {
-            result,
-            result_concrete,
-        } => match finish_inline_callee_return(ctx, result) {
+        DispatchOutcome::SubReturn { result } => match finish_inline_callee_return(ctx, result) {
             Some(value) => {
-                // Read the box after the callee frame's leave, which can collect;
-                // the carried shadow was taken before it (`finishframe` hands the
-                // GC-visible result box to `make_result_of_lastop`).
                 let concrete = match concrete_from_recorded_opref(ctx, value) {
-                    ConcreteValue::Ref(obj) if !obj.is_null() => ConcreteValue::Ref(obj),
-                    _ if matches!(result_concrete, ConcreteValue::Ref(_)) => result_concrete,
-                    ConcreteValue::Null => result_concrete,
-                    other => other,
+                    ConcreteValue::Ref(p) if !p.is_null() => ConcreteValue::Ref(p),
+                    other => walker_concrete_ref_object(ctx, value)
+                        .map(ConcreteValue::Ref)
+                        .unwrap_or(other),
                 };
                 if let Some(init) = type_call_init {
                     // The `__new__` sub-walk appended to `Trace._ops` and can
@@ -13167,7 +13154,7 @@ fn try_walker_inline_type_call_builtin_init<Sym: WalkSym>(
         Err(error) => return Err(error),
     };
     match promote_published_null_return_since(ctx, walk_result, op.pc, exc_before_subwalk)? {
-        DispatchOutcome::SubReturn { result: _, .. } => {
+        DispatchOutcome::SubReturn { result: _ } => {
             // `descr_call` discards `__init__`'s None and returns the instance.
             write_ref_reg(ctx, op.pc, dst, instance, instance_concrete)?;
             Ok(Some(super::continue_after_no_driver_finishframe(
@@ -13567,17 +13554,14 @@ fn pin_dispatch_result_gc(
     last_exc_concrete: ConcreteValue,
 ) -> Option<majit_gc::shadow_stack::OwnerRootGuard> {
     match result {
-        Ok((
-            DispatchOutcome::SubReturn {
-                result: Some(op), ..
-            },
-            _,
-        )) => match trace_ctx.concrete_of_opref(*op) {
-            Some(majit_ir::Value::Ref(g)) if g.0 != 0 && g != majit_ir::GcRef::NO_CONCRETE => {
-                residual_call::owner_root_if_gc(g.0)
+        Ok((DispatchOutcome::SubReturn { result: Some(op) }, _)) => {
+            match trace_ctx.concrete_of_opref(*op) {
+                Some(majit_ir::Value::Ref(g)) if g.0 != 0 && g != majit_ir::GcRef::NO_CONCRETE => {
+                    residual_call::owner_root_if_gc(g.0)
+                }
+                _ => None,
             }
-            _ => None,
-        },
+        }
         Ok((DispatchOutcome::SubRaise { exc, .. }, _)) => {
             // `SubRaise.exc_concrete` is a Copy. Pin the box /
             // `WalkSession.last_exc_value_concrete` holders
@@ -14058,12 +14042,7 @@ fn finish_resolved_user_call_after_walk<'sess, Sym: WalkSym>(
         let live = pin.get().0;
         if live != 0 {
             match &mut callee_outcome {
-                Ok((
-                    DispatchOutcome::SubReturn {
-                        result: Some(op), ..
-                    },
-                    _,
-                )) => {
+                Ok((DispatchOutcome::SubReturn { result: Some(op) }, _)) => {
                     ctx.trace_ctx
                         .set_opref_concrete(*op, majit_ir::Value::Ref(majit_ir::GcRef(live)));
                 }
@@ -14129,20 +14108,9 @@ fn finish_resolved_user_call_after_walk<'sess, Sym: WalkSym>(
         fbw_foriter_inflight_popframe(owner);
     }
     match outcome {
-        DispatchOutcome::SubReturn {
-            result,
-            result_concrete,
-        } => match finish_inline_callee_return(ctx, result) {
+        DispatchOutcome::SubReturn { result } => match finish_inline_callee_return(ctx, result) {
             Some(value) => {
-                // Read the box after the callee frame's leave, which can collect;
-                // the carried shadow was taken before it (`finishframe` hands the
-                // GC-visible result box to `make_result_of_lastop`).
-                let concrete_for_shadow = match concrete_from_recorded_opref(ctx, value) {
-                    ConcreteValue::Ref(obj) if !obj.is_null() => ConcreteValue::Ref(obj),
-                    _ if matches!(result_concrete, ConcreteValue::Ref(_)) => result_concrete,
-                    ConcreteValue::Null => result_concrete,
-                    other => other,
-                };
+                let concrete_for_shadow = concrete_from_recorded_opref(ctx, value);
                 if state.require_str_result
                     && !matches!(
                         concrete_for_shadow,
@@ -24045,7 +24013,7 @@ fn walk_generator_frame_is_finished<Sym: WalkSym>(
         &[gen_concrete, frame],
         &[],
     )? {
-        DispatchOutcome::SubReturn { result: None, .. } => Ok(()),
+        DispatchOutcome::SubReturn { result: None } => Ok(()),
         _ => Err(DispatchError::callee_inline_unsupported(op_pc)),
     }
 }
@@ -25361,9 +25329,7 @@ fn walk_generator_resume<Sym: WalkSym>(
     // caller (`compute_inline_caller_frame`).
     drop(portal_guards);
     let (item, residualize_if_unstamped) = match walk_result {
-        DispatchOutcome::SubReturn {
-            result: Some(item), ..
-        } => (item, true),
+        DispatchOutcome::SubReturn { result: Some(item) } => (item, true),
         DispatchOutcome::SubLoopCalleeCallAssembler { token, target_pc } => {
             return finish_generator_resume_call_assembler(
                 ctx,
@@ -27445,11 +27411,7 @@ pub(crate) fn promote_published_null_return_since<Sym: WalkSym>(
     pc: usize,
     exc_before: Option<OpRef>,
 ) -> Result<DispatchOutcome, DispatchError> {
-    let DispatchOutcome::SubReturn {
-        result: Some(op),
-        result_concrete,
-    } = outcome
-    else {
+    let DispatchOutcome::SubReturn { result: Some(op) } = outcome else {
         return Ok(outcome);
     };
     // A void return (`None`) or a real box must not be treated as a raise
@@ -27460,10 +27422,7 @@ pub(crate) fn promote_published_null_return_since<Sym: WalkSym>(
         Some(majit_ir::Value::Ref(r)) if r.0 == 0
     );
     if !published_null {
-        return Ok(DispatchOutcome::SubReturn {
-            result: Some(op),
-            result_concrete,
-        });
+        return Ok(DispatchOutcome::SubReturn { result: Some(op) });
     }
     match ctx.last_exc_value().filter(|&exc| Some(exc) != exc_before) {
         Some(_) => {
@@ -27482,10 +27441,7 @@ pub(crate) fn promote_published_null_return_since<Sym: WalkSym>(
                 exc_concrete: ctx.last_exc_value_concrete(),
             })
         }
-        None => Ok(DispatchOutcome::SubReturn {
-            result: Some(op),
-            result_concrete,
-        }),
+        None => Ok(DispatchOutcome::SubReturn { result: Some(op) }),
     }
 }
 
@@ -27741,7 +27697,6 @@ fn run_inline_call_subwalk<Sym: WalkSym>(
             // (`do_residual_call` / `execute_varargs`).
             if let DispatchOutcome::SubReturn {
                 result: Some(value),
-                ..
             } = &outcome
                 && let Some((dst_bank, _, _)) = call_opcode_result_dst(code, pc)
                 && dst_bank != 'v'
@@ -28296,11 +28251,6 @@ fn residualize_inline_call_setup<Sym: WalkSym>(
     }
     Ok(InlineCallOutcome::residual(DispatchOutcome::SubReturn {
         result: (dst_bank != 'v').then_some(recorded),
-        result_concrete: if dst_bank == 'v' {
-            ConcreteValue::Null
-        } else {
-            concrete_from_recorded_opref(ctx, recorded)
-        },
     }))
 }
 
@@ -28588,7 +28538,6 @@ struct PendingSubReturn {
     dst: usize,
     caller_pc: usize,
     result: Option<OpRef>,
-    result_concrete: ConcreteValue,
     /// `SubWalkFrame::caller_exc_before` of the callee that produced `result`.
     exc_before: Option<OpRef>,
 }
@@ -28671,7 +28620,6 @@ impl<'a, Sym: WalkSym> SubWalkFrame<'a, Sym> {
                 &mut walk_ctx,
                 DispatchOutcome::SubReturn {
                     result: pending.result,
-                    result_concrete: pending.result_concrete,
                 },
                 pending.caller_pc,
                 pending.exc_before,
@@ -28690,13 +28638,12 @@ impl<'a, Sym: WalkSym> SubWalkFrame<'a, Sym> {
             } else {
                 let written = finish_inline_callee_return(&mut walk_ctx, pending.result);
                 let applied = match written {
-                    Some(value) => super::residual_call::write_call_result_to_dst_with_concrete(
+                    Some(value) => super::residual_call::write_residual_call_result_to_dst(
                         &mut walk_ctx,
                         pending.caller_pc,
                         pending.dst,
                         pending.dst_bank,
                         value,
-                        pending.result_concrete,
                     )
                     .map(|()| true),
                     None if pending.dst_bank == 'v' => {
@@ -30004,7 +29951,7 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                             return Err(DispatchError::callee_inline_unsupported(caller_pc));
                         };
                         match &result {
-                            Ok(DispatchOutcome::SubReturn { result: item, .. }) => {
+                            Ok(DispatchOutcome::SubReturn { result: item }) => {
                                 if portal_jd_no.is_some() {
                                     crate::state::note_inline_subwalk_end();
                                 }
@@ -30253,10 +30200,7 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                         continue;
                     }
                     if !replay_interrupted_route
-                        && let Ok(DispatchOutcome::SubReturn {
-                            result: ret,
-                            result_concrete,
-                        }) = &result
+                        && let Ok(DispatchOutcome::SubReturn { result: ret }) = &result
                     {
                         // `inline_call_*` dest-write is `finishframe` /
                         // `make_result_of_lastop`. A residual caller takes
@@ -30276,7 +30220,6 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                                 dst,
                                 caller_pc,
                                 result: *ret,
-                                result_concrete: *result_concrete,
                                 exc_before: caller_exc_before,
                             });
                             parent.pc = next_pc;
@@ -32447,7 +32390,7 @@ fn take_completed_generator_resume_subreturn<Sym: WalkSym>(
             return None;
         }
         let mut generator_resume = completed.generator_resume?;
-        let Ok(DispatchOutcome::SubReturn { result: item, .. }) = &completed.result else {
+        let Ok(DispatchOutcome::SubReturn { result: item }) = &completed.result else {
             return None;
         };
         let item = *item;
@@ -32810,18 +32753,13 @@ mod subwalk_checkpoint_tests {
                 step_effect_count: 0,
                 step_heap_writing: 0,
                 step_unjournaled: false,
-                cut_residual_preamble: false,
+                step_heap_cache: None,
                 residual_step: false,
                 ancestor_frames: std::ptr::null(),
                 ancestor_len: 0,
                 active_caller_pc: 0,
-                active_registers_r: std::ptr::null(),
+                step_iter_checkpoint: None,
                 step_send_ex_caller: None,
-                step_protocol_cont: None,
-                operator_residual_pc: None,
-                resume_residual_by_dest_write: ResidualDestWrite::No,
-                pending_foriter_consume: None,
-                pending_helper_consume: None,
             }
         }
 
@@ -34461,10 +34399,10 @@ pub(crate) fn dispatch_inline_call_dr_kind<Sym: WalkSym>(
             super::specialize::binary_op_tag_for_helper_index(ctx.raw_descrs, sub_index, &[])
     {
         let dst = code[op.pc + 1 + 2 + arg_width] as usize;
-        let write_boxed =
-            |ctx: &mut WalkContext<'_, '_, Sym>, boxed: OpRef, concrete: ConcreteValue| {
-                write_ref_reg(ctx, op.pc, dst, boxed, concrete)
-            };
+        let write_boxed = |ctx: &mut WalkContext<'_, '_, Sym>, boxed: OpRef| {
+            let concrete_for_shadow = concrete_from_recorded_opref(ctx, boxed);
+            write_ref_reg(ctx, op.pc, dst, boxed, concrete_for_shadow)
+        };
         let is_subscr = matches!(
             pyre_interpreter::runtime_ops::binary_op_from_tag(op_tag),
             Some(pyre_interpreter::bytecode::BinaryOperator::Subscr)
@@ -34490,9 +34428,8 @@ pub(crate) fn dispatch_inline_call_dr_kind<Sym: WalkSym>(
             })? {
                 Some(DispatchOutcome::SubReturn {
                     result: Some(boxed),
-                    result_concrete,
                 }) => {
-                    write_boxed(ctx, boxed, result_concrete)?;
+                    write_boxed(ctx, boxed)?;
                     return continue_after_no_driver_finishframe(ctx, op.next_pc, op.pc);
                 }
                 Some(raised @ DispatchOutcome::SubRaise { .. }) => {
@@ -34563,10 +34500,7 @@ pub(crate) fn dispatch_inline_call_dr_kind<Sym: WalkSym>(
         promote_published_null_return_since(ctx, callee_result.outcome, op.pc, exc_before_subwalk)?;
 
     match callee_outcome {
-        DispatchOutcome::SubReturn {
-            result,
-            result_concrete,
-        } => match finish_inline_callee_return(ctx, result) {
+        DispatchOutcome::SubReturn { result } => match finish_inline_callee_return(ctx, result) {
             Some(value) => {
                 if dst_bank == 'v' {
                     // `inline_call_r_v/dR`
@@ -34577,18 +34511,21 @@ pub(crate) fn dispatch_inline_call_dr_kind<Sym: WalkSym>(
                 }
                 let dst = code[op.pc + 1 + 2 + arg_width] as usize;
                 // inline_call_* dst writeback — `value` is the callee's
-                // SubReturn OpRef.  The carried `result_concrete` is the
-                // shadow taken before the callee frame's leave
-                // (`finishframe` hands the GC-visible result box to
-                // `make_result_of_lastop`).
+                // SubReturn OpRef.  The callee's matching concrete shadow
+                // was dropped at sub-walk exit; `concrete_of_opref` still
+                // sees through to `constants.get_value` for callees that
+                // return a constant (e.g. `LoadConst` tail), so route via
+                // the unified shadow channel.  Non-constant returns surface
+                // as the sentinel `GcRef(usize::MAX)` → Null fallback.
                 // pyjitpl.py make_result_of_lastop: the bank follows resultbox.type.
                 super::ensure_resultbox_type_for_bank(ctx, op.pc, dst_bank, value)?;
+                let concrete_for_shadow = concrete_from_recorded_opref(ctx, value);
                 match dst_bank {
                     'r' => {
-                        write_ref_reg(ctx, op.pc, dst, value, result_concrete)?;
+                        write_ref_reg(ctx, op.pc, dst, value, concrete_for_shadow)?;
                     }
                     'i' => {
-                        write_int_reg(ctx, op.pc, dst, value, result_concrete)?;
+                        write_int_reg(ctx, op.pc, dst, value, concrete_for_shadow)?;
                     }
                     _ => unreachable!(
                         "dispatch_inline_call_dr_kind dst_bank must be 'r', 'i' or 'v' (\
@@ -34820,9 +34757,9 @@ pub(crate) fn dispatch_inline_call_dir_kind<Sym: WalkSym>(
         })? {
             Some(DispatchOutcome::SubReturn {
                 result: Some(boxed),
-                result_concrete,
             }) => {
-                write_ref_reg(ctx, op.pc, dst, boxed, result_concrete)?;
+                let concrete_for_shadow = concrete_from_recorded_opref(ctx, boxed);
+                write_ref_reg(ctx, op.pc, dst, boxed, concrete_for_shadow)?;
                 return continue_after_no_driver_finishframe(ctx, op.next_pc, op.pc);
             }
             Some(raised @ DispatchOutcome::SubRaise { .. }) => {
@@ -34905,13 +34842,13 @@ pub(crate) fn dispatch_inline_call_dir_kind<Sym: WalkSym>(
         // `int_add_ovf` instead of aborting the bridge.
         if let Some(DispatchOutcome::SubReturn {
             result: Some(boxed),
-            result_concrete,
         }) = spec_gate(SpecFold::BinaryOpDescent, || {
             super::specialize::try_emit_exact_int_binop(
                 ctx, op.pc, op_tag, &ref_args, dst, dst_bank,
             )
         })? {
-            write_ref_reg(ctx, op.pc, dst, boxed, result_concrete)?;
+            let concrete_for_shadow = concrete_from_recorded_opref(ctx, boxed);
+            write_ref_reg(ctx, op.pc, dst, boxed, concrete_for_shadow)?;
             // `pyjitpl.py finishframe` clears `last_exc_value` before popframe
             // on a non-exceptional return. This emit replaces that inline
             // call, so the following `opimpl_catch_exception` sees a clear
@@ -35039,10 +34976,7 @@ pub(crate) fn dispatch_inline_call_dir_kind<Sym: WalkSym>(
     };
 
     match callee_outcome {
-        DispatchOutcome::SubReturn {
-            result,
-            result_concrete,
-        } => match finish_inline_callee_return(ctx, result) {
+        DispatchOutcome::SubReturn { result } => match finish_inline_callee_return(ctx, result) {
             Some(value) => {
                 if dst_bank == 'v' {
                     return Err(DispatchError::UnexpectedNonVoidSubReturn { pc: op.pc });
@@ -35050,17 +34984,18 @@ pub(crate) fn dispatch_inline_call_dir_kind<Sym: WalkSym>(
                 // dst register byte sits after descr (2B) + I-list (int_width)
                 // + R-list (ref_width) bytes.
                 let dst = code[op.pc + 1 + 2 + int_width + ref_width] as usize;
-                // See dispatch_inline_call_dr_kind: the carried
-                // `result_concrete` is the shadow taken before the callee
-                // frame's leave.
+                // See dispatch_inline_call_dr_kind: route the SubReturn
+                // OpRef through the unified shadow channel so constant
+                // return values propagate.
                 // pyjitpl.py make_result_of_lastop: the bank follows resultbox.type.
                 super::ensure_resultbox_type_for_bank(ctx, op.pc, dst_bank, value)?;
+                let concrete_for_shadow = concrete_from_recorded_opref(ctx, value);
                 match dst_bank {
                     'r' => {
-                        write_ref_reg(ctx, op.pc, dst, value, result_concrete)?;
+                        write_ref_reg(ctx, op.pc, dst, value, concrete_for_shadow)?;
                     }
                     'i' => {
-                        write_int_reg(ctx, op.pc, dst, value, result_concrete)?;
+                        write_int_reg(ctx, op.pc, dst, value, concrete_for_shadow)?;
                     }
                     _ => unreachable!(
                         "dispatch_inline_call_dir_kind dst_bank must be 'r', 'i' or 'v'"
@@ -35281,26 +35216,24 @@ pub(crate) fn dispatch_inline_call_dirf_kind<Sym: WalkSym>(
         promote_published_null_return_since(ctx, callee_result.outcome, op.pc, exc_before_subwalk)?;
 
     match callee_outcome {
-        DispatchOutcome::SubReturn {
-            result,
-            result_concrete,
-        } => match finish_inline_callee_return(ctx, result) {
+        DispatchOutcome::SubReturn { result } => match finish_inline_callee_return(ctx, result) {
             Some(value) => {
                 if dst_bank == 'v' {
                     return Err(DispatchError::UnexpectedNonVoidSubReturn { pc: op.pc });
                 }
                 let dst = code[op.pc + 1 + 2 + int_width + ref_width + float_width] as usize;
-                // See dispatch_inline_call_dr_kind: the carried
-                // `result_concrete` is the shadow taken before the callee
-                // frame's leave.
+                // See dispatch_inline_call_dr_kind: route the SubReturn
+                // OpRef through the unified shadow channel so constant
+                // return values propagate.
                 // pyjitpl.py make_result_of_lastop: the bank follows resultbox.type.
                 super::ensure_resultbox_type_for_bank(ctx, op.pc, dst_bank, value)?;
+                let concrete_for_shadow = concrete_from_recorded_opref(ctx, value);
                 match dst_bank {
                     'i' => {
-                        write_int_reg(ctx, op.pc, dst, value, result_concrete)?;
+                        write_int_reg(ctx, op.pc, dst, value, concrete_for_shadow)?;
                     }
                     'r' => {
-                        write_ref_reg(ctx, op.pc, dst, value, result_concrete)?;
+                        write_ref_reg(ctx, op.pc, dst, value, concrete_for_shadow)?;
                     }
                     'f' => {
                         let len = ctx.registers_f.len();
@@ -35314,10 +35247,6 @@ pub(crate) fn dispatch_inline_call_dirf_kind<Sym: WalkSym>(
                                     bank: "f",
                                 })?;
                         ctx.registers_f.set(dst, value);
-                        if let ConcreteValue::Float(float_value) = result_concrete {
-                            ctx.trace_ctx
-                                .set_opref_concrete(value, majit_ir::Value::Float(float_value));
-                        }
                     }
                     _ => unreachable!(
                         "dispatch_inline_call_dirf_kind dst_bank must be 'i', 'r', 'f' or 'v'"
@@ -35393,43 +35322,6 @@ pub(crate) fn dispatch_inline_call_dirf_kind<Sym: WalkSym>(
             unreachable!(
                 "walk() only exits on Terminate / SubReturn / SubRaise / SwitchToBlackhole"
             )
-        }
-    }
-}
-
-#[cfg(test)]
-mod resume_switch_tests {
-    use super::*;
-
-    #[test]
-    fn exhaustive_switch_trap_is_not_a_resume_successor() {
-        let opcodes = crate::jitcode_runtime::insns_opname_to_byte();
-        for (default, blocked) in [("unreachable/", false), ("abort/", true)] {
-            let code = [
-                opcodes["switch/id"],
-                0,
-                0,
-                0,
-                opcodes[default],
-                opcodes["void_return/"],
-            ];
-            let summary = summarize_body_blockers_from(
-                Some(0),
-                &code,
-                1,
-                &[],
-                |_, _, _| None,
-                &mut |_, _| true,
-                &mut |_| false,
-                &mut |_| Some(vec![5]),
-                &[],
-                &mut |_| None,
-                &[],
-                HelperResumeScan::Cfg,
-                None,
-            );
-            assert!(!summary.body_not_walked, "{default}: {summary:?}");
-            assert_eq!(summary.blocker_effect_free.is_some(), blocked, "{default}");
         }
     }
 }

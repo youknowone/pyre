@@ -3005,6 +3005,23 @@ fn helper_resume_from_list_pop_end_switch_skips_synthetic_trap() {
     );
 }
 
+/// Capture-time resume treats a remaining-body `unreachable` as a blocker
+/// (`bhimpl_unreachable`). Whole-body admission does not name it, and does
+/// not set `has_reachable_abort`, so a nested callee's switch-default
+/// `unreachable` does not collapse the caller.
+#[test]
+fn a_reachable_unreachable_is_a_resume_blocker() {
+    let mut code = unreachable_op();
+    code.extend(void_return());
+    let whole = super::inline_call::summarize_body_blockers(&code, 1, &[], |_| None);
+    assert!(!whole.has_reachable_abort);
+    assert_eq!(whole.blocker_effect_free, None);
+    assert_eq!(whole.blocker_after_effect, None);
+    let resume = super::inline_call::summarize_body_blockers_resume(0, &code, 1, &[], |_| None);
+    assert!(resume.has_reachable_abort);
+    assert_eq!(resume.blocker_effect_free, Some(0));
+}
+
 /// A continuation `inline_call` uses the callee's whole-body summary. An
 /// `abort` there is invisible to admission. The resume scan treats that
 /// callee as a blocker only when the blackhole would interpret it
@@ -3326,6 +3343,114 @@ fn helper_resume_skips_blockers_of_a_natively_called_inline_callee() {
     assert!(!super::inline_call::helper_resume_reaches_blocker(
         nested, 0, None
     ));
+}
+
+/// A callable `inline_call_*` wrapper is native in the blackhole
+/// (`bhimpl_inline_call_*`) and still entered by the walker
+/// (`pyjitpl.py` `MIFrame.setup`). An unpublished callee behind that
+/// wrapper that reaches `abort` is a walk blocker, not a resume blocker
+/// of the wrapper's own body.
+#[test]
+fn walk_reaches_unpublished_blocker_behind_a_callable_inline_callee() {
+    fn install_inline_helper(name: &str, descr: u16) -> usize {
+        let mut code = inline_call_with_descr(descr);
+        code.extend(void_return());
+        let runtime_jc = majit_metainterp::jitcode::JitCode::new(name);
+        runtime_jc.set_body(majit_jitcode::jitcode::JitCodeBody {
+            code,
+            startpoints: Some([0_usize, 4].into_iter().collect()),
+            ..Default::default()
+        });
+        let payload = std::sync::Arc::new(crate::PyJitCode::from_core_degenerate(
+            std::sync::Arc::new(runtime_jc),
+            std::ptr::null(),
+            false,
+        ));
+        crate::state::install_codeless_jitcode(payload) as usize
+    }
+
+    fn first_callable_wrapper_descr() -> Option<u16> {
+        let descrs = crate::jitcode_runtime::descr_ref_table();
+        for slot in 0..descrs.len().min(u16::MAX as usize + 1) {
+            let Some(index) = descrs
+                .at(slot)
+                .and_then(|descr| descr.as_jitcode_descr().map(|jc| jc.jitcode_index()))
+            else {
+                continue;
+            };
+            let Some(jc) = crate::jitcode_runtime::get_jitcode_ref_by_index(index) else {
+                continue;
+            };
+            if !majit_jitcode::codewriter::call::is_callable_fnaddr(jc.fnaddr) {
+                continue;
+            }
+            if super::inline_call::helper_walk_reaches_unpublished_blocker(
+                index,
+                0,
+                &mut Vec::new(),
+            ) {
+                return Some(slot as u16);
+            }
+        }
+        None
+    }
+
+    let native = first_callable_wrapper_descr()
+        .expect("a JitCode descr whose callable callee reaches an unpublished inline blocker");
+    let wrapper = install_inline_helper(
+        "walk_reaches_unpublished_blocker_behind_a_callable_inline_callee",
+        native,
+    );
+    assert!(
+        !super::inline_call::helper_resume_reaches_blocker(wrapper, 0, None),
+        "a natively called inline callee contributes no body blockers"
+    );
+    assert!(
+        super::inline_call::helper_walk_reaches_unpublished_blocker(wrapper, 0, &mut Vec::new()),
+        "the walker still enters the callable callee and reaches the unpublished blocker"
+    );
+}
+
+/// A scan of a JitCode that started at a later resume pc does not cover
+/// the prefix before that pc, so a re-entry at pc 0 must be scanned.
+#[test]
+fn walk_rescans_a_jitcode_reentered_at_a_lower_pc() {
+    fn first_callable_wrapper_index() -> Option<usize> {
+        let descrs = crate::jitcode_runtime::descr_ref_table();
+        for slot in 0..descrs.len().min(u16::MAX as usize + 1) {
+            let Some(index) = descrs
+                .at(slot)
+                .and_then(|descr| descr.as_jitcode_descr().map(|jc| jc.jitcode_index()))
+            else {
+                continue;
+            };
+            let Some(jc) = crate::jitcode_runtime::get_jitcode_ref_by_index(index) else {
+                continue;
+            };
+            if !majit_jitcode::codewriter::call::is_callable_fnaddr(jc.fnaddr) {
+                continue;
+            }
+            if super::inline_call::helper_walk_reaches_unpublished_blocker(
+                index,
+                0,
+                &mut Vec::new(),
+            ) {
+                return Some(index);
+            }
+        }
+        None
+    }
+
+    let index = first_callable_wrapper_index()
+        .expect("a JitCode descr whose callable callee reaches an unpublished inline blocker");
+    assert!(
+        super::inline_call::helper_walk_reaches_unpublished_blocker(
+            index,
+            0,
+            &mut vec![(index, 1)]
+        ),
+        "an earlier scan of the same JitCode from a later pc does not cover pc 0"
+    );
 }
 
 /// Helper levels numbered for `list(iterable)`'s type call.
@@ -34499,6 +34624,24 @@ fn residual_call_refused_up_front_numbered_may_force(
     pending_result: Option<(char, usize)>,
     regs_i: &[OpRef],
 ) -> Option<(&'static str, i64, i64)> {
+    residual_call_refused_up_front_numbered(
+        session,
+        helper_index,
+        post_call_pc,
+        pending_result,
+        regs_i,
+        majit_ir::OpCode::CallMayForceI,
+    )
+}
+
+fn residual_call_refused_up_front_numbered(
+    session: &std::cell::RefCell<WalkSession>,
+    helper_index: u32,
+    post_call_pc: usize,
+    pending_result: Option<(char, usize)>,
+    regs_i: &[OpRef],
+    call_opcode: majit_ir::OpCode,
+) -> Option<(&'static str, i64, i64)> {
     let mut tc = fresh_trace_ctx();
     let addr = pyre_interpreter::residual_word_addr!(2, add2_for_walker_test,) as i64;
     let funcbox = tc.const_int(addr);
@@ -34540,7 +34683,7 @@ fn residual_call_refused_up_front_numbered_may_force(
     };
     residual_call_refused_up_front(
         &mut wc,
-        majit_ir::OpCode::CallMayForceI,
+        call_opcode,
         &allboxes,
         call_descr,
         post_call_pc,
