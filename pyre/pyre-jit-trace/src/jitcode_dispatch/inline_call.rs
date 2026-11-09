@@ -1799,6 +1799,45 @@ fn descent_decline(
     summary.blocker_after_effect.map(DescentDecline::Helper)
 }
 
+/// Callee answer for a blackhole `inline_call_*`: a callable `fnaddr` runs
+/// natively (`bhimpl_inline_call_*`) and contributes only its effect;
+/// otherwise the callee is interpreted. `recursive` is the in-progress
+/// blackhole scan's `seen` / `cycle_hits`; without it the callee starts a
+/// fresh memoized summary.
+///
+/// The callee is the same `JitCode` `read_inline_call_jitcode` would
+/// execute (`helper_resume_inline_callee` / `descr_at` +
+/// `as_jitcode_owned`). Do not resolve it through
+/// `helper_resume_descr_at` / `as_jitcode_descr()`: a Python body's `d`
+/// is a per-code pool index.
+fn blackhole_inline_callee_summary(
+    callee: Option<std::sync::Arc<majit_metainterp::jitcode::JitCode>>,
+    recursive: Option<(&mut Vec<usize>, &mut u64)>,
+) -> Option<DescentBlockerSummary> {
+    callee.map(|callee| {
+        // `bhimpl_inline_call_*` calls `jitcode.fnaddr` and does not
+        // interpret this body; the native call can still allocate, raise
+        // or write the heap.
+        let calls_native = !blackhole_interprets_inline_callee(callee.fnaddr);
+        if calls_native {
+            DescentBlockerSummary {
+                may_execute_effect: true,
+                ..DescentBlockerSummary::default()
+            }
+        } else {
+            let callee_index = match callee.try_index() {
+                Some(index) => index,
+                None => return body_not_walked(),
+            };
+            if let Some((seen, cycle_hits)) = recursive {
+                summarize_blackhole_blockers_cached(callee_index, seen, cycle_hits)
+            } else {
+                blackhole_blocker_summary(callee_index)
+            }
+        }
+    })
+}
+
 /// Whether the blackhole, resuming the helper body `jitcode_index` at `pc`,
 /// can reach a residual or conditional call whose funcbox may be a symbolic
 /// placeholder (`is_symbolic_fnaddr`), an `abort` opcode (`bhimpl_abort`),
@@ -1819,7 +1858,8 @@ fn descent_decline(
 /// to `pc` is not counted. Callees named by `inline_call_*` past `pc` count
 /// with their whole-body summary. An inline callee with a callable `fnaddr`
 /// contributes no body blockers: the blackhole calls it natively
-/// (`bhimpl_inline_call_*`). The facts are specific to this resume and
+/// (`bhimpl_inline_call_*`). A nested callee with a callable `fnaddr`
+/// contributes only its effect. The facts are specific to this resume and
 /// entry argument array, and are recomputed at the admission boundary.
 pub(crate) fn helper_resume_reaches_blocker(
     jitcode_index: usize,
@@ -2570,6 +2610,98 @@ pub(super) fn descent_summary_for_payload(
         .summary
         .get()
         .expect("completed descent component")
+}
+
+/// Whole-body summary under blackhole execution: an `inline_call_*` callee
+/// with a callable fnaddr runs natively (`bhimpl_inline_call_*`) and
+/// contributes only its effect.
+pub(crate) fn blackhole_blocker_summary(jitcode_index: usize) -> DescentBlockerSummary {
+    let Some(jitcode) = crate::jitcode_runtime::get_jitcode_ref_by_index(jitcode_index) else {
+        return body_not_walked();
+    };
+    jitcode.blackhole_blocker_summary(|| {
+        let mut cycle_hits = 0;
+        summarize_blackhole_blockers_inner(jitcode_index, &mut Vec::new(), &mut cycle_hits)
+    })
+}
+
+/// [`summarize_blackhole_blockers_inner`] for a callee, memoized on the
+/// callee's body when the answer belongs to that body.
+///
+/// Cycle-safe the same way [`summarize_descent_blockers_cached`] is: a body
+/// already on the stack answers "executes an effect, names no blocker" for
+/// the occurrence that opened the cycle, and that answer is not stored.
+fn summarize_blackhole_blockers_cached(
+    jitcode_index: usize,
+    seen: &mut Vec<usize>,
+    cycle_hits: &mut u64,
+) -> DescentBlockerSummary {
+    if seen.contains(&jitcode_index) {
+        return summarize_blackhole_blockers_inner(jitcode_index, seen, cycle_hits);
+    }
+    let Some(jitcode) = crate::jitcode_runtime::get_jitcode_ref_by_index(jitcode_index) else {
+        return summarize_blackhole_blockers_inner(jitcode_index, seen, cycle_hits);
+    };
+    if let Some(cached) = jitcode.blackhole_blocker_summary_if_computed() {
+        return cached;
+    }
+    let cycles_before = *cycle_hits;
+    let summary = summarize_blackhole_blockers_inner(jitcode_index, seen, cycle_hits);
+    if *cycle_hits == cycles_before {
+        jitcode.blackhole_blocker_summary(|| summary);
+    }
+    summary
+}
+
+fn summarize_blackhole_blockers_inner(
+    jitcode_index: usize,
+    seen: &mut Vec<usize>,
+    cycle_hits: &mut u64,
+) -> DescentBlockerSummary {
+    if seen.contains(&jitcode_index) {
+        *cycle_hits += 1;
+        return DescentBlockerSummary {
+            may_execute_effect: true,
+            ..DescentBlockerSummary::default()
+        };
+    }
+    let Some(jitcode) = crate::jitcode_runtime::get_jitcode_ref_by_index(jitcode_index) else {
+        return body_not_walked();
+    };
+    seen.push(jitcode_index);
+    let payload = crate::state::pyjitcode_for_jitcode_index(jitcode_index as i32);
+    let payload_descrs = payload.as_deref().and_then(helper_resume_codeless_descrs);
+    let descr_refs = payload_descrs.unwrap_or_else(|| descr_refs_for_jitcode_index(jitcode_index));
+    let mut call_effect_free = |index| residual_call_is_effect_free_in(payload_descrs, index);
+    let mut switch_targets = |index| switch_descr_targets_in(payload_descrs, index);
+    let mut callee_fnaddr = |index| {
+        payload
+            .as_deref()
+            .and_then(|p| helper_resume_inline_callee(p, index))
+            .map(|jc| jc.fnaddr)
+    };
+    let summary = summarize_body_blockers_from(
+        None,
+        jitcode.code.as_slice(),
+        jitcode.num_regs_i(),
+        jitcode.constants_i.as_slice(),
+        |descr_index, _caller_effect, _entry_lens| {
+            blackhole_inline_callee_summary(
+                payload
+                    .as_deref()
+                    .and_then(|p| helper_resume_inline_callee(p, descr_index)),
+                Some((&mut *seen, &mut *cycle_hits)),
+            )
+        },
+        &mut |_blocker, _effect| true,
+        &mut call_effect_free,
+        &mut switch_targets,
+        &[],
+        &mut callee_fnaddr,
+        descr_refs,
+    );
+    seen.pop();
+    summary
 }
 
 /// One reachable point of [`walk_descent_body`]'s dataflow.
