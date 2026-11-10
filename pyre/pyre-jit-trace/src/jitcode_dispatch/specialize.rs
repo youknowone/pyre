@@ -7067,14 +7067,16 @@ pub(crate) fn try_walker_specialize_subscr<Sym: WalkSym>(
     )? {
         Some(DispatchOutcome::SubReturn {
             result: Some(boxed),
+            result_concrete,
         }) => {
-            write_no_driver_finishframe_dest(
+            write_no_driver_finishframe_dest_with_concrete(
                 ctx,
                 op_pc,
                 no_driver_finishframe_latch(ctx, op_pc),
                 dst,
                 dst_bank,
                 boxed,
+                result_concrete,
             )?;
             Ok(Some(DispatchOutcome::Continue))
         }
@@ -7460,8 +7462,10 @@ fn descend_named_cell_helper<Sym: WalkSym>(
     };
     let result =
         match promote_published_null_return_since(ctx, walk_outcome, op_pc, exc_before_subwalk)? {
-            DispatchOutcome::SubReturn { result } => finish_inline_callee_return(ctx, result)
-                .ok_or(DispatchError::UnexpectedVoidSubReturn { pc: op_pc })?,
+            DispatchOutcome::SubReturn { result, .. } => {
+                finish_inline_callee_return(ctx, result)
+                    .ok_or(DispatchError::UnexpectedVoidSubReturn { pc: op_pc })?
+            }
             raised @ DispatchOutcome::SubRaise { .. } => {
                 let _ = raised;
                 return Ok(None);
@@ -7994,6 +7998,7 @@ fn emit_int_ovf_to_long<Sym: WalkSym>(
     }
     Ok(Some(DispatchOutcome::SubReturn {
         result: Some(boxed),
+        result_concrete: super::concrete_from_recorded_opref(ctx, boxed),
     }))
 }
 
@@ -8167,6 +8172,7 @@ fn try_emit_exact_int_binop_after_overlay<Sym: WalkSym>(
     let _ = (dst, dst_bank);
     Ok(Some(DispatchOutcome::SubReturn {
         result: Some(boxed),
+        result_concrete: super::concrete_from_recorded_opref(ctx, boxed),
     }))
 }
 
@@ -8349,9 +8355,12 @@ fn try_walker_orthodox_list_getitem<Sym: WalkSym>(
         }
         Ok((walk_outcome, _)) => {
             match in_place_helper_finish(ctx, walk_outcome, op_pc, exc_before)? {
-                InPlaceHelperFinish::Returned(boxed) => Ok(Some(DispatchOutcome::SubReturn {
-                    result: Some(boxed),
-                })),
+                InPlaceHelperFinish::Returned(boxed, result_concrete) => {
+                    Ok(Some(DispatchOutcome::SubReturn {
+                        result: Some(boxed),
+                        result_concrete,
+                    }))
+                }
                 InPlaceHelperFinish::Raised(raised) => Ok(Some(raised)),
                 InPlaceHelperFinish::Other => {
                     ctx.trace_ctx.cut_trace_with_snapshots(pre_fold_pos);
@@ -8752,11 +8761,11 @@ fn run_prepared_orthodox_descent_cut<Sym: WalkSym>(
             return Err(error);
         }
     };
-    let result =
+    let (result, result_concrete) =
         match promote_published_null_return_since(ctx, walk_outcome, op_pc, exc_before_subwalk)? {
             // Void helpers (`opimpl_residual_call_*_v`) have no dst
             // register; `write_residual_call_result_to_dst` no-ops `'v'`.
-            DispatchOutcome::SubReturn { result: None } if dst_bank == 'v' => {
+            DispatchOutcome::SubReturn { result: None, .. } if dst_bank == 'v' => {
                 let _ = finish_inline_callee_return(ctx, None);
                 // Callers that pass `boxed_out` check after the result is
                 // delivered (`finishframe` / `make_result_of_lastop`, then
@@ -8773,8 +8782,14 @@ fn run_prepared_orthodox_descent_cut<Sym: WalkSym>(
                 }
                 return Ok(Some(DispatchOutcome::Continue));
             }
-            DispatchOutcome::SubReturn { result } => finish_inline_callee_return(ctx, result)
-                .ok_or(DispatchError::UnexpectedVoidSubReturn { pc: op_pc })?,
+            DispatchOutcome::SubReturn {
+                result,
+                result_concrete,
+            } => (
+                finish_inline_callee_return(ctx, result)
+                    .ok_or(DispatchError::UnexpectedVoidSubReturn { pc: op_pc })?,
+                result_concrete,
+            ),
             // `front::result_exc::fuse_kind_ctor_raise` removes the Rust
             // `PyError` aggregate from supported literal-message raise paths and
             // materialises the interpreter's `W_BaseException` through one opaque
@@ -8791,16 +8806,24 @@ fn run_prepared_orthodox_descent_cut<Sym: WalkSym>(
         // `residual_dest_written` must stay clear for an abort to resume at
         // that CALL.
         if dst_bank != 'v' {
-            write_residual_call_result_to_dst(ctx, op_pc, dst, dst_bank, result)?;
+            super::residual_call::write_call_result_to_dst_with_concrete(
+                ctx,
+                op_pc,
+                dst,
+                dst_bank,
+                result,
+                result_concrete,
+            )?;
         }
     } else {
-        write_no_driver_finishframe_dest(
+        write_no_driver_finishframe_dest_with_concrete(
             ctx,
             op_pc,
             no_driver_finishframe_latch(ctx, op_pc),
             dst,
             dst_bank,
             result,
+            result_concrete,
         )?;
     }
     if let Some(slot) = boxed_out {
@@ -8947,7 +8970,7 @@ pub(crate) fn try_walker_orthodox_finditem_str_named<Sym: WalkSym>(
 /// The recorded helper body is not cut. `Returned` is `finishframe` /
 /// `make_result_of_lastop`.
 enum InPlaceHelperFinish {
-    Returned(OpRef),
+    Returned(OpRef, ConcreteValue),
     Raised(DispatchOutcome),
     Other,
 }
@@ -8961,10 +8984,11 @@ fn in_place_helper_finish<Sym: WalkSym>(
     match promote_published_null_return_since(ctx, walk_outcome, op_pc, exc_before)? {
         DispatchOutcome::SubReturn {
             result: Some(boxed),
+            result_concrete,
         } => {
             let result = finish_inline_callee_return(ctx, Some(boxed))
                 .ok_or(DispatchError::UnexpectedVoidSubReturn { pc: op_pc })?;
-            Ok(InPlaceHelperFinish::Returned(result))
+            Ok(InPlaceHelperFinish::Returned(result, result_concrete))
         }
         raised @ DispatchOutcome::SubRaise { .. } => Ok(InPlaceHelperFinish::Raised(raised)),
         _ => Ok(InPlaceHelperFinish::Other),
@@ -10866,14 +10890,15 @@ fn try_walker_orthodox_str_getitem<Sym: WalkSym>(
         Err(error) => return Err(error),
     };
     match in_place_helper_finish(ctx, walk_outcome, op_pc, exc_before)? {
-        InPlaceHelperFinish::Returned(result) => {
-            write_no_driver_finishframe_dest(
+        InPlaceHelperFinish::Returned(result, result_concrete) => {
+            write_no_driver_finishframe_dest_with_concrete(
                 ctx,
                 op_pc,
                 no_driver_finishframe_latch(ctx, op_pc),
                 dst,
                 dst_bank,
                 result,
+                result_concrete,
             )?;
             Ok(Some(DispatchOutcome::Continue))
         }
@@ -10999,14 +11024,15 @@ pub(crate) fn try_walker_orthodox_bytes_getitem<Sym: WalkSym>(
         Err(error) => return Err(error),
     };
     match in_place_helper_finish(ctx, walk_outcome, op_pc, exc_before)? {
-        InPlaceHelperFinish::Returned(result) => {
-            write_no_driver_finishframe_dest(
+        InPlaceHelperFinish::Returned(result, result_concrete) => {
+            write_no_driver_finishframe_dest_with_concrete(
                 ctx,
                 op_pc,
                 no_driver_finishframe_latch(ctx, op_pc),
                 dst,
                 dst_bank,
                 result,
+                result_concrete,
             )?;
             Ok(Some(DispatchOutcome::Continue))
         }
@@ -11148,19 +11174,26 @@ fn try_walker_orthodox_frame_locals_getitem<Sym: WalkSym>(
         }
         Err(error) => return Err(error),
     };
-    let result = match walk_outcome {
-        DispatchOutcome::SubReturn { result } => finish_inline_callee_return(ctx, result)
-            .ok_or(DispatchError::UnexpectedVoidSubReturn { pc: op_pc })?,
+    let (result, result_concrete) = match walk_outcome {
+        DispatchOutcome::SubReturn {
+            result,
+            result_concrete,
+        } => (
+            finish_inline_callee_return(ctx, result)
+                .ok_or(DispatchError::UnexpectedVoidSubReturn { pc: op_pc })?,
+            result_concrete,
+        ),
         _ => return decline_frame_locals_getitem(ctx, pre_fold_pos, exc_before),
     };
     ctx.restore_last_exc_value(exc_before.0, exc_before.1);
-    write_no_driver_finishframe_dest(
+    write_no_driver_finishframe_dest_with_concrete(
         ctx,
         op_pc,
         no_driver_finishframe_latch(ctx, op_pc),
         dst,
         dst_bank,
         result,
+        result_concrete,
     )?;
     Ok(Some(()))
 }
@@ -11313,7 +11346,7 @@ fn try_walker_orthodox_frame_locals_setitem<Sym: WalkSym>(
         Err(error) => return Err(error),
     };
     match walk_outcome {
-        DispatchOutcome::SubReturn { result } => {
+        DispatchOutcome::SubReturn { result, .. } => {
             let _ = finish_inline_callee_return(ctx, result);
         }
         DispatchOutcome::Continue => {}
@@ -11452,11 +11485,21 @@ pub(crate) fn try_walker_orthodox_list_iter_next<Sym: WalkSym>(
         }
     };
     let pending = pending.take().or_else(take_pending_foriter_consume::<Sym>);
-    let result = match walk_outcome {
-        DispatchOutcome::SubReturn { result } => finish_inline_callee_return(ctx, result)
-            .ok_or(DispatchError::UnexpectedVoidSubReturn { pc: op_pc })?,
+    let (result, result_concrete) = match walk_outcome {
+        DispatchOutcome::SubReturn {
+            result,
+            result_concrete,
+        } => (
+            finish_inline_callee_return(ctx, result)
+                .ok_or(DispatchError::UnexpectedVoidSubReturn { pc: op_pc })?,
+            result_concrete,
+        ),
         _ => return Err(DispatchError::UnexpectedVoidSubReturn { pc: op_pc }),
     };
+    if let ConcreteValue::Ref(obj) = result_concrete {
+        ctx.trace_ctx
+            .set_opref_concrete(result, majit_ir::Value::Ref(majit_ir::GcRef(obj as usize)));
+    }
     let _ = (iter_pin, seq_pin);
     let Some(pending) = pending else {
         return Ok(Some(result));
@@ -16676,7 +16719,7 @@ fn finish_recorded_list_append<Sym: WalkSym>(
     len_before: usize,
 ) -> Result<(), DispatchError> {
     match walk_outcome {
-        DispatchOutcome::SubReturn { result } => {
+        DispatchOutcome::SubReturn { result, .. } => {
             if finish_inline_callee_return(ctx, result).is_some() {
                 return Err(DispatchError::UnexpectedNonVoidSubReturn { pc: op_pc });
             }
@@ -18258,9 +18301,15 @@ pub(crate) fn orthodox_list_pop_commit<Sym: WalkSym>(
         &[],
     )?;
 
-    let result = match walk_outcome {
-        DispatchOutcome::SubReturn { result } => finish_inline_callee_return(ctx, result)
-            .ok_or(DispatchError::UnexpectedVoidSubReturn { pc: op.pc })?,
+    let (result, result_concrete) = match walk_outcome {
+        DispatchOutcome::SubReturn {
+            result,
+            result_concrete,
+        } => (
+            finish_inline_callee_return(ctx, result)
+                .ok_or(DispatchError::UnexpectedVoidSubReturn { pc: op.pc })?,
+            result_concrete,
+        ),
         _ => return Err(DispatchError::UnexpectedVoidSubReturn { pc: op.pc }),
     };
     // The Integer arm commits `ll_list_int_set_len` before it boxes, so a guard
@@ -18290,7 +18339,14 @@ pub(crate) fn orthodox_list_pop_commit<Sym: WalkSym>(
             symbolic: 0,
         });
     }
-    write_residual_call_result_to_dst(ctx, op.pc, dst, 'r', result)?;
+    super::residual_call::write_call_result_to_dst_with_concrete(
+        ctx,
+        op.pc,
+        dst,
+        'r',
+        result,
+        result_concrete,
+    )?;
 
     let w_item = match popped {
         PoppedTail::Int(raw_item) => pyre_object::w_int_new(raw_item),
@@ -20232,7 +20288,7 @@ fn finish_recorded_list_setitem<Sym: WalkSym>(
         }
     };
     match walk_outcome {
-        DispatchOutcome::SubReturn { result } => {
+        DispatchOutcome::SubReturn { result, .. } => {
             // `w_list_setitem_inner` returns bool; the opcode discards it.
             let _ = result;
         }
@@ -20798,7 +20854,7 @@ pub(crate) fn try_walker_orthodox_zip_next<Sym: WalkSym>(
     };
     let pending = pending.take().or_else(take_pending_foriter_consume::<Sym>);
     let result = match walk_outcome {
-        DispatchOutcome::SubReturn { result } => finish_inline_callee_return(ctx, result)
+        DispatchOutcome::SubReturn { result, .. } => finish_inline_callee_return(ctx, result)
             .ok_or(DispatchError::UnexpectedVoidSubReturn { pc: op_pc })?,
         _ => return Err(DispatchError::UnexpectedVoidSubReturn { pc: op_pc }),
     };
@@ -20951,11 +21007,21 @@ fn try_walker_orthodox_for_iter_range_step_one<Sym: WalkSym>(
         }
     };
     let pending = pending.take().or_else(take_pending_foriter_consume::<Sym>);
-    let result = match walk_outcome {
-        DispatchOutcome::SubReturn { result } => finish_inline_callee_return(ctx, result)
-            .ok_or(DispatchError::UnexpectedVoidSubReturn { pc: op_pc })?,
+    let (result, result_concrete) = match walk_outcome {
+        DispatchOutcome::SubReturn {
+            result,
+            result_concrete,
+        } => (
+            finish_inline_callee_return(ctx, result)
+                .ok_or(DispatchError::UnexpectedVoidSubReturn { pc: op_pc })?,
+            result_concrete,
+        ),
         _ => return Err(DispatchError::UnexpectedVoidSubReturn { pc: op_pc }),
     };
+    if let ConcreteValue::Ref(obj) = result_concrete {
+        ctx.trace_ctx
+            .set_opref_concrete(result, Value::Ref(majit_ir::GcRef(obj as usize)));
+    }
     let _ = iter_pin;
     let Some(pending) = pending else {
         return Ok(Some(result));
