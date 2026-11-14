@@ -13886,7 +13886,11 @@ impl JitState for PyreJitState {
                 // `load_list_of_boxes`).  Those streams stay apart: stack
                 // values cross an instruction boundary only through
                 // `locals_cells_stack_w` (`pyopcode.py` `pushvalue` /
-                // `popvalue` / `peekvalue`).
+                // `popvalue` / `peekvalue`). A register color (including a
+                // dead Const left in a reused color) is not copied into the
+                // vable section. An after-residual call result stays in its
+                // register until the resumed jitcode's `setarrayitem_vable`
+                // stores it.
                 let mut bridge_array_values = live_array_values.clone();
                 bridge_array_values.resize(
                     bridge_array_len,
@@ -17258,11 +17262,13 @@ mod tests {
                 majit_ir::Value::Ref(majit_ir::GcRef(live_cell as usize)),
             )),
         );
+        // The array item comes from the vable section (`resume.py consume_vable_info`); the after-call result stays in the
+        // register (`registers_r[2]`) until the resumed jitcode stores it.
         assert_eq!(
             ctx.virtualizable_entry_at(array_base + 2),
             Some((
-                OpRef::input_arg_ref(8),
-                majit_ir::Value::Ref(majit_ir::GcRef(stack0 as usize)),
+                OpRef::input_arg_ref(6),
+                majit_ir::Value::Ref(majit_ir::GcRef(local0 as usize)),
             )),
         );
         assert_eq!(
