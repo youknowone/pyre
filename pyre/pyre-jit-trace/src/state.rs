@@ -20597,8 +20597,10 @@ pub(crate) fn setup_reconstructed_callee_frame(
     // value at the color the dispatcher will touch. Placing it at the raw slot
     // index (the old identity assumption) lands it under the wrong register and
     // leaves the true color still holding the portal-red seed (frame/ec) whose
-    // color the register allocator reused for this stack slot. Runs AFTER the
-    // frame/ec seeding so a reused color resolves to the live stack value.
+    // color the register allocator reused for this stack slot. A slot image
+    // does not replace a box the numbering stream put in that color; it still
+    // replaces a frame/ec red seed whose color the register allocator reused
+    // for this stack slot.
     // Falls back to identity when no live color owns the slot (empty map /
     // non-diverging coloring).
     //
