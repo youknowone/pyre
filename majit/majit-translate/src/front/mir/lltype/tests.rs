@@ -5954,7 +5954,7 @@ fn decode_context_pos_delta_is_one_ptr_word() {
         "one_word_handle_payload_field keeps Rc as lltype.Ptr"
     );
     assert!(
-        expansion.is_none(),
+        !matches!(expansion, crate::model::InlineFieldShape::Inline(_)),
         "inline_struct_field_leaves must not flatten pos_delta"
     );
 
@@ -5962,9 +5962,13 @@ fn decode_context_pos_delta_is_one_ptr_word() {
     //   CLASS_ROOT Some("rc::Rc<Cell<isize>>")
     //   handle None, expansion Some(at0=false, leaves=[ptr])
     //   nest_inline_leaf(pos_delta, at0=false, ptr) == "pos_delta.ptr"
-    if let Some(exp) = expansion {
+    if let crate::model::InlineFieldShape::Inline(exp) = expansion {
         let container = crate::model::FieldDescriptor::new("pos_delta", Some(owner.clone()));
-        let nested = crate::model::nest_inline_leaf(&container, exp.at_offset_zero, &exp.leaves[0]);
+        let nested = crate::model::nest_inline_leaf(
+            &container,
+            exp.offset_zero == Some(true),
+            &exp.leaves[0],
+        );
         assert_eq!(nested.field.name, "pos_delta.ptr");
         panic!("flatten/layout disagreement: getattr({owner}, pos_delta.ptr) vs {layout:?}");
     }
@@ -6068,16 +6072,18 @@ fn foreign_generic_struct_instantiation_publishes_substituted_layout() {
         );
     }
     assert!(
-        super::inline_struct_field_leaves(
-            llbc,
-            tomb,
-            &gc_struct_ids,
-            "engine::Request<Utf8Drive>",
-            "locale",
-            raw,
-            Some(&fields),
-        )
-        .is_some(),
+        matches!(
+            super::inline_struct_field_leaves(
+                llbc,
+                tomb,
+                &gc_struct_ids,
+                "engine::Request<Utf8Drive>",
+                "locale",
+                raw,
+                Some(&fields),
+            ),
+            crate::model::InlineFieldShape::Inline(_)
+        ),
         "suffixed owner must find the Request TypeDecl so locale inlines"
     );
     let _ = (known, struct_ids);
@@ -15084,19 +15090,95 @@ fn by_value_struct_enum_payload_store_is_one_fieldwrite() {
         "MultiFieldStruct is an inlined STRUCT when stored as a Struct field"
     );
     assert!(
+        !matches!(
+            super::inline_struct_field_leaves(
+                &llbc,
+                no_tombstoned_leaves(),
+                &gc_struct_ids,
+                "PayloadShell::Variant",
+                "__pos_0",
+                &raw_alloc,
+                None,
+            ),
+            crate::model::InlineFieldShape::Inline(_)
+        ),
+        "an enum-variant owner is not an inlined Struct"
+    );
+    assert_variant_payload_store_is_pos0(&graph, "::Variant");
+}
+
+#[test]
+fn inline_struct_field_typevar_first_field_is_unknown() {
+    let wrapper = struct_decl(
+        0,
+        ident_path(&["fixture", "Wrapper"]),
+        serde_json::json!([
+            {
+                "name": "first",
+                "ty": {"TypeVar": {"Bound": [0, 0]}},
+                "attr_info": null
+            },
+            {
+                "name": "payload",
+                "ty": {"Scalar": {"Integer": {"Signed": "I64"}}},
+                "attr_info": null
+            }
+        ]),
+        false,
+    );
+    let llbc = llbc_with_types("fixture", vec![wrapper], vec![]);
+    let gc_struct_ids = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
+    let raw_alloc = std::collections::HashSet::<String>::new();
+    assert!(matches!(
         super::inline_struct_field_leaves(
             &llbc,
             no_tombstoned_leaves(),
             &gc_struct_ids,
-            "PayloadShell::Variant",
-            "__pos_0",
+            "Wrapper",
+            "first",
             &raw_alloc,
             None,
-        )
-        .is_none(),
-        "an enum-variant owner is not an inlined Struct"
+        ),
+        crate::model::InlineFieldShape::Unknown
+    ));
+}
+
+/// `lltype.Ptr` / `heaptracker.all_fielddescrs` treat a pointer field as
+/// one word; the pointee's type arguments do not make it an inlined Struct.
+#[test]
+fn inline_struct_field_raw_pointer_to_generic_is_not_inline() {
+    let wrapper = struct_decl(
+        0,
+        ident_path(&["fixture", "Wrapper"]),
+        serde_json::json!([
+            {
+                "name": "first",
+                "ty": {"RawPtr": [{"TypeVar": {"Bound": [0, 0]}}, "Mut"]},
+                "attr_info": null
+            },
+            {
+                "name": "payload",
+                "ty": {"Scalar": {"Integer": {"Signed": "I64"}}},
+                "attr_info": null
+            }
+        ]),
+        false,
     );
-    assert_variant_payload_store_is_pos0(&graph, "::Variant");
+    let llbc = llbc_with_types("fixture", vec![wrapper], vec![]);
+    let gc_struct_ids = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
+    let raw_alloc = std::collections::HashSet::<String>::new();
+    assert!(matches!(
+        super::inline_struct_field_leaves(
+            &llbc,
+            no_tombstoned_leaves(),
+            &gc_struct_ids,
+            "Wrapper",
+            "first",
+            &raw_alloc,
+            None,
+        ),
+        crate::model::InlineFieldShape::NotInline
+    ));
 }
 
 /// Same FieldWrite shape for a one-word transparent handle in a fixture
