@@ -58,6 +58,8 @@ two-phase-annotate-skipped	option::Option::<impl core::ops::try_trait::Try<core:
 two-phase-annotate-skipped	option::Option::<impl core::ops::try_trait::Try<core::option::Option<v0>>>::branch__spec_AbstractUnwrappedSetStrategy_____0___const_gener_e08c1bfed247f436
 two-phase-annotate-skipped	option::Option::and_then__spec_BuiltinModuleDef_PyError__closure_edf8d2aef40683c2
 two-phase-annotate-skipped	option::Option::and_then__spec_i64_i64_closure_0b4704fcfa272e74
+two-phase-annotate-skipped	option::Option::is_none__spec____e19df54c9bd1b0d6
+two-phase-annotate-skipped	option::Option::is_some__spec____b5bb59bb58fb9710
 two-phase-annotate-skipped	option::Option::is_some_and__spec_PyObject_closure_2_be71344a38e8b0c3
 two-phase-annotate-skipped	option::Option::is_some_and__spec_String__closure_6f7c33d9ef0ef3fd
 two-phase-annotate-skipped	option::Option::is_some_and__spec_Wtf8_closure_1_d4f58a8b9f3440b5
@@ -66,7 +68,9 @@ two-phase-annotate-skipped	option::Option::map__spec_OpArg__String_closure_dc814
 two-phase-annotate-skipped	option::Option::map__spec_SimpleBufferBytes_Global__into_bytes_____11a823fd50ffa4d3
 two-phase-annotate-skipped	pyopcode::OpcodeStepExecutor::binary_op__spec_ae4c335137cea4d8__AccessDirect_None
 two-phase-annotate-skipped	pyopcode::OpcodeStepExecutor::build_list_from_arg__spec_b7b4a97ad67338d7__AccessDirect_None
+two-phase-annotate-skipped	pyopcode::OpcodeStepExecutor::call_intrinsic_1__spec_PyFrame_762637a9b229c68d__AccessDirect_None
 two-phase-annotate-skipped	pyopcode::OpcodeStepExecutor::call_intrinsic_1__spec_b231b5c0fe803f31__AccessDirect_None
+two-phase-annotate-skipped	pyopcode::OpcodeStepExecutor::call_intrinsic_2__spec_PyFrame_d6cd588e4cf9ca80__AccessDirect_None
 two-phase-annotate-skipped	pyopcode::OpcodeStepExecutor::call_intrinsic_2__spec_c95080770d6ab37c__AccessDirect_None
 two-phase-annotate-skipped	pyopcode::OpcodeStepExecutor::compare_op__spec_e74dbf4731596bdf__AccessDirect_None
 two-phase-annotate-skipped	pyopcode::OpcodeStepExecutor::for_iter__spec_b11cd20d0a1d08b8__AccessDirect_None
@@ -1519,6 +1523,7 @@ two-phase-annotate-skipped	pyre_object::lltype::malloc_typed
 two-phase-annotate-skipped	pyre_object::module::w_module_new_managed
 two-phase-annotate-skipped	pyre_object::rordereddict::<Impl>::new
 two-phase-annotate-skipped	pyre_object::setobject::<Impl>::add
+two-phase-annotate-skipped	pyre_object::setobject::<Impl>::get_empty_storage
 two-phase-annotate-skipped	pyre_object::setobject::<Impl>::key_at
 two-phase-annotate-skipped	pyre_object::setobject::key_at_slot
 two-phase-annotate-skipped	pyre_object::setobject::set_insert_key_with_hash_unlocked
@@ -1530,17 +1535,20 @@ two-phase-annotate-skipped	pyre_object::setobject::w_set_add_checked
 two-phase-annotate-skipped	pyre_object::setobject::w_set_insert_key_into
 two-phase-annotate-skipped	pyre_object::setobject::w_set_insert_key_into::<Impl>::call_once
 two-phase-annotate-skipped	pyre_object::setobject::w_set_insert_key_reentrant
+two-phase-annotate-skipped	rordereddict::RDict::<impl core::default::Default<pyre_object::rordereddict::RDict<v0,v1,v2>>>::default__spec_ObjectKey____ObjectKeyHasher__3a6fe6f759e21e8d
 two-phase-annotate-skipped	rordereddict::RDict::get_slot__spec_AbstractUnwrappedSetStrategy_____0___const_gener_55524bea5ac32734
 two-phase-annotate-skipped	rordereddict::RDict::get_slot__spec_AbstractUnwrappedSetStrategy_____0___const_gener_634dc2e6c1aa341e
 two-phase-annotate-skipped	rordereddict::RDict::get_slot__spec_AbstractUnwrappedSetStrategy_____0___const_gener_7aeeb683bd68687a
 two-phase-annotate-skipped	rordereddict::RDict::get_slot__spec_AbstractUnwrappedSetStrategy_____0___const_gener_f0897895fc3d7cfc
 two-phase-annotate-skipped	rordereddict::RDict::index_of__spec_ObjectKey____ObjectKeyHasher__ObjectKey_2d4c686d5864aa29
 two-phase-annotate-skipped	rordereddict::RDict::lookup__spec_ObjectKey____ObjectKeyHasher__ObjectKey_7505718fddef47e4
+two-phase-annotate-skipped	rordereddict::RDict::new__spec_ObjectKey____ObjectKeyHasher__b24fa13580a584a0
 two-phase-annotate-skipped	rordereddict::RDict::replace_entries_array__spec_AbstractUnwrappedSetStrategy_____0___const_gener_0b38d777600c2746
 two-phase-annotate-skipped	rordereddict::RDict::replace_entries_array__spec_AbstractUnwrappedSetStrategy_____0___const_gener_5c5133169b8b79ea
 two-phase-annotate-skipped	rordereddict::RDict::replace_entries_array__spec_AbstractUnwrappedSetStrategy_____0___const_gener_9d42f42085db26ec
 two-phase-annotate-skipped	rordereddict::RDict::replace_entries_array__spec_AbstractUnwrappedSetStrategy_____0___const_gener_b2373946862bc5b8
 two-phase-annotate-skipped	rordereddict::RDict::replace_entries_array__spec_ObjectKey____ObjectKeyHasher__84d9ceef1b5ffa14
+two-phase-annotate-skipped	rordereddict::RDict::with_hasher__spec_ObjectKey____ObjectKeyHasher__394645b9d36d111b
 two-phase-annotate-skipped	rordereddict::ll_dict_grow__spec_AbstractUnwrappedSetStrategy_____0___const_gener_0df926d3650baa72
 two-phase-annotate-skipped	rordereddict::ll_dict_grow__spec_AbstractUnwrappedSetStrategy_____0___const_gener_0eca2d112ceadbfe
 two-phase-annotate-skipped	rordereddict::ll_dict_grow__spec_AbstractUnwrappedSetStrategy_____0___const_gener_2e41c01db69312a0
@@ -1577,6 +1585,11 @@ two-phase-annotate-skipped	setobject::unwrapped_key_object__spec_AsciiSetStrateg
 two-phase-annotate-skipped	setobject::unwrapped_key_object__spec_BytesSetStrategy_11f2f86dc4b867ee
 two-phase-annotate-skipped	setobject::unwrapped_key_object__spec_IdentitySetStrategy_3df63a340f9a106a
 two-phase-annotate-skipped	setobject::unwrapped_key_object__spec_IntegerSetStrategy_15ecd4545cd17a66
+two-phase-annotate-skipped	setobject::unwrapped_store__spec_AsciiSetStrategy_17e2d1767e90eb58
+two-phase-annotate-skipped	setobject::unwrapped_store__spec_BytesSetStrategy_c733917331513a7a
+two-phase-annotate-skipped	setobject::unwrapped_store__spec_IdentitySetStrategy_6d75a0d7cb1a3966
+two-phase-annotate-skipped	setobject::unwrapped_store__spec_IntegerSetStrategy_241fb9dd456587b2
+two-phase-annotate-skipped	shared_opcode::SharedOpcodeHandler::set_function_typeparams__spec_PyFrame_ad590f76bd97bf19__AccessDirect_None
 two-phase-annotate-skipped	shared_opcode::opcode_load_attr__spec_PyFrame_bea5423a2f36110c__AccessDirect_None
 two-phase-annotate-skipped	shared_opcode::opcode_store_attr__spec_PyFrame_f994b4a4dbc39903__AccessDirect_None
 two-phase-annotate-skipped	tuple_hash_portal_portal
