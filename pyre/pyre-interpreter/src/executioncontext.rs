@@ -2439,7 +2439,16 @@ impl ExecutionContext {
             let _callback_roots = pyre_object::gc_roots::push_roots();
             // Pin the carrier before the other `pin_root` safepoints.
             // `expand_pop_roots` reloads it before `normalize_exception`.
-            let operr_slot = operr.as_mut().map(|operr| operr.pin(&_callback_roots));
+            // `executioncontext.py _trace` `if operr is not None`. Matching
+            // `&mut Option` residualizes `option::Option::as_mut`; a by-value
+            // match is the pointer-niche test.
+            let (mut operr, operr_slot) = match operr {
+                Some(mut operr) => {
+                    let slot = operr.pin(&_callback_roots);
+                    (Some(operr), Some(slot))
+                }
+                None => (None, None),
+            };
             let callback_live_slot = pyre_object::gc_roots::shadow_stack_len();
             let _ = pyre_object::gc_roots::pin_root(w_callback);
             let w_arg_slot = pyre_object::gc_roots::shadow_stack_len();

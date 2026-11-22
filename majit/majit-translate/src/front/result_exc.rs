@@ -48,7 +48,9 @@
 //!   `FUNC.RESULT`, and a `PyObject` payload would meet the `Result`
 //!   shell at `returnblock`.  `Ok` forwards `T`; `Err` raises.  A return
 //!   that is already `T`, or a `Ref` this pass cannot prove is that
-//!   shell, stays.
+//!   shell, stays. A return whose forwards mix a shell with an unwrapped
+//!   payload declines: callers are rewired to `T` while one path still
+//!   returns the shell.
 //!
 //! - **Caller rule** ([`rewire_result_exc_call_sites`]): a `?` on a
 //!   call to a scoped callee lowers in MIR as a
@@ -2938,8 +2940,9 @@ fn has_tail_forwarded_call_result(graph: &FunctionGraph) -> bool {
 /// exploding an arbitrary reference would read a discriminant off a value
 /// that is not this `Result`. A copy, a cast, or a block argument is the
 /// same value, so the class is the fixed point of those forwards. A cycle
-/// adds no class of its own: a loop of shells stays a shell, and a mix
-/// with the payload is left, because that payload has no discriminant.
+/// adds no class of its own: a loop of shells stays a shell. A mix with
+/// the payload declines, because that payload has no discriminant and
+/// callers are already rewired to `T`.
 pub(crate) fn unwrap_returned_scalar_result_shells(
     graph: &mut FunctionGraph,
     result_owner: &str,
@@ -2974,6 +2977,12 @@ pub(crate) fn unwrap_returned_scalar_result_shells(
             match classify_return_var(graph, var, result_owner, ok_ty) {
                 ReturnClass::Shell => shells.push((bi, ei)),
                 ReturnClass::Payload | ReturnClass::Other => {}
+                ReturnClass::Mix => {
+                    return Err(format!(
+                        "returned Result of {} mixes a shell with an unwrapped payload",
+                        graph.name
+                    ));
+                }
             }
         }
     }
@@ -2996,6 +3005,7 @@ pub(crate) fn unwrap_returned_scalar_result_shells(
 enum ReturnClass {
     Payload,
     Shell,
+    Mix,
     Other,
 }
 
@@ -3208,6 +3218,7 @@ fn classify_return_var(
     match class[0] {
         ReturnMeet::Shell => ReturnClass::Shell,
         ReturnMeet::Payload => ReturnClass::Payload,
+        ReturnMeet::Mix => ReturnClass::Mix,
         ReturnMeet::Bot | ReturnMeet::Other => ReturnClass::Other,
     }
 }
@@ -3225,6 +3236,7 @@ enum ReturnMeet {
     Bot,
     Shell,
     Payload,
+    Mix,
     Other,
 }
 
@@ -3289,6 +3301,10 @@ fn meet_return(left: ReturnMeet, right: ReturnMeet) -> ReturnMeet {
         (ReturnMeet::Bot, other) | (other, ReturnMeet::Bot) => other,
         (ReturnMeet::Shell, ReturnMeet::Shell) => ReturnMeet::Shell,
         (ReturnMeet::Payload, ReturnMeet::Payload) => ReturnMeet::Payload,
+        (ReturnMeet::Mix, _) | (_, ReturnMeet::Mix) => ReturnMeet::Mix,
+        (ReturnMeet::Shell, ReturnMeet::Payload) | (ReturnMeet::Payload, ReturnMeet::Shell) => {
+            ReturnMeet::Mix
+        }
         _ => ReturnMeet::Other,
     }
 }
@@ -24911,6 +24927,14 @@ mod unwrap_returned_scalar_shell_tests {
         assert_unwrapped_ok_i64(&graph);
     }
 
+    fn assert_mix_declines(err: Result<(), String>) {
+        let err = err.expect_err("shell/payload mix declines");
+        assert!(
+            err.contains("mixes a shell with an unwrapped payload"),
+            "{err}"
+        );
+    }
+
     #[test]
     fn a_loop_mixing_a_shell_with_the_payload_stays() {
         let mut graph = FunctionGraph::new("mixed_loop");
@@ -24936,8 +24960,14 @@ mod unwrap_returned_scalar_shell_tests {
             vec![shell],
         );
         graph.set_return(ret_bb, Some(returned.clone()));
-        unwrap_i64(&mut graph);
-        assert_eq!(return_vars(&graph), vec![returned]);
+        assert_mix_declines(unwrap_returned_scalar_result_shells(
+            &mut graph,
+            "core::result::Result<i64,PyError>",
+            "core::result::Result<i64,PyError>::Ok",
+            "core::result::Result<i64,PyError>::Err",
+            &ValueType::Int,
+            &ValueType::Ref(None),
+        ));
     }
 
     #[test]
@@ -24963,8 +24993,67 @@ mod unwrap_returned_scalar_shell_tests {
         graph.set_branch(a_bb, cond, ret_bb, vec![a.clone()], b_bb, vec![a]);
         graph.set_goto(b_bb, a_bb, vec![b]);
         graph.set_return(ret_bb, Some(returned.clone()));
-        unwrap_i64(&mut graph);
-        assert_eq!(return_vars(&graph), vec![returned]);
+        assert_mix_declines(unwrap_returned_scalar_result_shells(
+            &mut graph,
+            "core::result::Result<i64,PyError>",
+            "core::result::Result<i64,PyError>::Ok",
+            "core::result::Result<i64,PyError>::Err",
+            &ValueType::Int,
+            &ValueType::Ref(None),
+        ));
+    }
+
+    /// Two predecessors of one join that flows to returnblock: a Result
+    /// shell read back from a field, and a plain Ref payload.
+    #[test]
+    fn returned_result_mixing_shell_and_payload_declines() {
+        let mut graph = FunctionGraph::new("mixed_shell_payload");
+        let entry = graph.startblock;
+        let (arm_a, _) = graph.create_block_with_arg_vars(0);
+        let (arm_b, _) = graph.create_block_with_arg_vars(0);
+        let (join, join_in) = graph.create_block_with_arg_vars(1);
+        let shell_base = graph.alloc_value_var();
+        let shell = graph
+            .push_op_var(
+                arm_a,
+                OpKind::FieldRead {
+                    base: shell_base,
+                    field: FieldDescriptor::new(
+                        "__pos_0",
+                        Some("Option<Result<T,E>>::Some".into()),
+                    ),
+                    ty: ValueType::Ref(None),
+                    pure: true,
+                },
+                true,
+            )
+            .expect("result shell field");
+        let payload = graph
+            .push_op_var(
+                arm_b,
+                OpKind::Call {
+                    target: CallTarget::function_path(["other"]),
+                    args: Vec::new(),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .expect("ref payload");
+        let cond = graph
+            .push_op_var(entry, OpKind::ConstBool(true), true)
+            .expect("cond");
+        graph.set_branch(entry, cond, arm_a, vec![], arm_b, vec![]);
+        graph.set_goto(arm_a, join, vec![shell]);
+        graph.set_goto(arm_b, join, vec![payload]);
+        graph.set_return(join, Some(join_in[0].clone()));
+        assert_mix_declines(unwrap_returned_scalar_result_shells(
+            &mut graph,
+            "core::result::Result<T,E>",
+            "core::result::Result<T,E>::Ok",
+            "core::result::Result<T,E>::Err",
+            &ValueType::Ref(None),
+            &ValueType::Ref(None),
+        ));
     }
 
     #[test]
