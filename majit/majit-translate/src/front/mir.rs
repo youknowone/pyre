@@ -454,6 +454,47 @@ pub(crate) fn num_impl_method_leaf(segments: &[String]) -> Option<&str> {
     }
 }
 
+/// A row only the earlier program has moves with its nearest ancestor
+/// the incoming layout carries.
+fn merge_exact_layout_field_offsets(
+    dest: &mut std::collections::HashMap<String, u64>,
+    incoming: &std::collections::HashMap<String, u64>,
+) {
+    let mut shifts: Vec<(String, i64)> = Vec::new();
+    for k in dest.keys() {
+        if incoming.contains_key(k) {
+            continue;
+        }
+        let mut best_len = 0usize;
+        let mut best_delta = 0i64;
+        let mut found = false;
+        for (n, &incoming_off) in incoming {
+            if !k.starts_with(&format!("{n}.")) {
+                continue;
+            }
+            let Some(&old) = dest.get(n) else {
+                continue;
+            };
+            if !found || n.len() > best_len {
+                found = true;
+                best_len = n.len();
+                best_delta = incoming_off as i64 - old as i64;
+            }
+        }
+        if found && best_delta != 0 {
+            shifts.push((k.clone(), best_delta));
+        }
+    }
+    for (k, delta) in shifts {
+        if let Some(v) = dest.get_mut(&k) {
+            *v = (*v as i64 + delta) as u64;
+        }
+    }
+    for (name, offset) in incoming {
+        dest.insert(name.clone(), *offset);
+    }
+}
+
 pub(crate) fn absorb_semantic_program(
     merged: &mut Option<crate::front::semantic::SemanticProgram>,
     prog: crate::front::semantic::SemanticProgram,
@@ -573,17 +614,19 @@ pub(crate) fn absorb_semantic_program(
             for (key, rows) in prog.struct_field_attrs {
                 acc.struct_field_attrs.entry(key).or_insert(rows);
             }
-            // One STRUCT per key (`descr.py get_field_descr` caches on the
-            // STRUCT object); a crate that cannot see a payload's TypeDecl
-            // contributes a partial view, so views are merged, not last-wins.
+            // Per-target sidecars are absorbed last and carry the product's
+            // offsetof (`symbolic.py get_field_token`); a later row replaces
+            // an earlier one. A row only the earlier program has moves with
+            // its nearest ancestor the incoming layout carries.
             for (key, layout) in prog.exact_layouts {
                 if let Some(dest) = acc.exact_layouts.get_mut(&key) {
-                    for (name, offset) in layout.field_offsets {
-                        dest.field_offsets.entry(name).or_insert(offset);
-                    }
-                    dest.size = dest.size.or(layout.size);
-                    dest.align = dest.align.or(layout.align);
-                    if dest.host.is_none() {
+                    merge_exact_layout_field_offsets(
+                        &mut dest.field_offsets,
+                        &layout.field_offsets,
+                    );
+                    dest.size = layout.size.or(dest.size);
+                    dest.align = layout.align.or(dest.align);
+                    if layout.host.is_some() {
                         dest.host = layout.host;
                     }
                 } else {
