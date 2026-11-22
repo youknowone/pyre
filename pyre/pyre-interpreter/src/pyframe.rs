@@ -5810,19 +5810,25 @@ impl PyFrame {
         // sent value or `SApplicationException` is still the argument. One
         // shadow-stack bracket covers the whole span.
         let pins = crate::pin_resume_args!(&mut resume);
+        // `pyframe.py execute_frame` `if w_arg_or_err is None`. A method
+        // call on the Option residualizes `option::Option::as_ref`.
+        let pins_ref: Option<&crate::eval::ResumeArgPins> = match &pins {
+            Some(pins) => Some(pins),
+            None => None,
+        };
         // `drain_jit_pending_exception` / `stack_check` overflow allocate
         // RecursionError (`pyframe.py` `execute_frame.insert_stack_check_here`).
         // `framework.py` `gct_direct_call` / `shadowstack.py` `pop_roots`
         // rewrite the frame after those collecting calls.
         let anchor = crate::eval::FrameAnchor::new(self);
         crate::stack_check::drain_jit_pending_exception()?;
-        crate::reload_resume_args!(pins.as_ref(), &mut resume);
+        crate::reload_resume_args!(pins_ref, &mut resume);
         crate::stack_check::stack_check()?;
-        crate::reload_resume_args!(pins.as_ref(), &mut resume);
+        crate::reload_resume_args!(pins_ref, &mut resume);
         crate::eval::eval_frame_plain_with_resume(
             unsafe { &mut *anchor.live() },
             &mut resume,
-            pins.as_ref(),
+            pins_ref,
         )
     }
 

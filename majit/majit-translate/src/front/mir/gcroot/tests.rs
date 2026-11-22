@@ -6217,6 +6217,120 @@ fn fn_item_address_is_not_a_root_stack_call() {
     );
 }
 
+/// A call through a local holding a known function item joins that
+/// item's family (`graphanalyze.py` `GraphAnalyzer.analyze_indirect_call`).
+#[test]
+fn fn_pointer_local_call_charges_known_target() {
+    use majit_charon_reader::ullbc::RegularCall;
+    let span = serde_json::json!({
+        "data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}
+    });
+    let ty = serde_json::json!({"Deduplicated": 0});
+    let place = |i: u64| serde_json::json!({"kind": {"Local": i}, "ty": ty});
+    let copy = |i: u64| serde_json::json!({"Read": place(i)});
+    let local = |i: u64| serde_json::json!({"index": i, "name": null, "span": span, "ty": ty});
+    let empty_g = serde_json::json!({
+        "regions": [], "types": [], "const_generics": [], "trait_refs": []
+    });
+    let fn_def = |id: u64| {
+        serde_json::json!({
+            "Const": [
+                {"FnDef": {"kind": {"Fun": id}, "generics": empty_g}},
+                ty
+            ]
+        })
+    };
+    let stmt = |kind: serde_json::Value| serde_json::json!({"kind": kind, "comments_before": [], "span": span});
+    let block = |statements: Vec<serde_json::Value>, terminator: serde_json::Value| serde_json::json!({"statements": statements, "terminator": {"kind": terminator}});
+    let ret = || block(vec![], serde_json::json!("Return"));
+    let body_of = |blocks: Vec<serde_json::Value>| {
+        serde_json::json!({
+            "span": span,
+            "locals": {"arg_count": 1, "locals": (0..=9).map(local).collect::<Vec<_>>()},
+            "body": blocks
+        })
+    };
+    let via_ptr = |fn_id: u64| {
+        body_of(vec![
+            block(
+                vec![stmt(serde_json::json!({
+                    "Assign": [place(3), {"Use": [fn_def(fn_id), "No"]}]
+                }))],
+                serde_json::json!({"Call": {
+                    "call": {
+                        "func": {"Regular": {"kind": {"Ptr": {"Move": place(3)}}, "generics": null}},
+                        "args": [copy(1)]
+                    },
+                    "dest": place(2),
+                    "target": 1,
+                    "on_unwind": 99
+                }}),
+            ),
+            ret(),
+        ])
+    };
+    let fun = |def_id: u64, path: &[&str], body: serde_json::Value| {
+        serde_json::json!({
+            "def_id": def_id,
+            "item_meta": {
+                "name": path.iter().map(|s| serde_json::json!({"Ident": [s, 0]})).collect::<Vec<_>>(),
+                "span": span,
+                "source_text": null,
+                "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
+                "is_local": true
+            },
+            "signature": {"is_unsafe": false, "inputs": [], "output": {"Tuple": []}},
+            "body": body
+        })
+    };
+    let quiet = body_of(vec![ret()]);
+    let funs = vec![
+        fun(
+            0,
+            &["pyre_object", "gc_roots", "pin_root"],
+            serde_json::json!("Missing"),
+        ),
+        fun(
+            1,
+            &["fixture", "quiet"],
+            serde_json::json!({"Unstructured": quiet}),
+        ),
+        fun(
+            2,
+            &["fixture", "calls_pin_via_ptr"],
+            serde_json::json!({"Unstructured": via_ptr(0)}),
+        ),
+        fun(
+            3,
+            &["fixture", "calls_quiet_via_ptr"],
+            serde_json::json!({"Unstructured": via_ptr(1)}),
+        ),
+    ];
+    let llbc = llbc_with_types("pyre_object", vec![], funs);
+    let state = super::RootStackState::new(&llbc);
+    let analyzer = super::RootStackAnalyzer::new(&llbc, &state);
+    let direct = |id: u64| -> RegularCall {
+        serde_json::from_value(serde_json::json!({"kind": {"Fun": id}, "generics": null}))
+            .expect("fixture call parses")
+    };
+    assert!(
+        analyzer.regular_call_touches_root_stack(&direct(0)),
+        "pin_root itself touches"
+    );
+    assert!(
+        !analyzer.regular_call_touches_root_stack(&direct(1)),
+        "quiet itself does not touch"
+    );
+    assert!(
+        analyzer.regular_call_touches_root_stack(&direct(2)),
+        "let f = pin_root; f(arg) charges the known pin_root target"
+    );
+    assert!(
+        !analyzer.regular_call_touches_root_stack(&direct(3)),
+        "let f = quiet; f(arg) stays untouched"
+    );
+}
+
 /// A callback forwarded through a direct-call wrapper is charged
 /// (`graphanalyze.py` `GraphAnalyzer.analyze_direct_call` /
 /// `analyze_indirect_call` / `analyze_external_call` `_callbacks`).

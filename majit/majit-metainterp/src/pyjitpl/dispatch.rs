@@ -2843,42 +2843,6 @@ where
             .expect("jitcode ref register was uninitialized")
     }
 
-    /// pyjitpl.py: vable field descriptor lookup.  Converts a bytecode
-    /// `field_idx` to the cached `DescrRef` from the VTYPE's
-    /// `VirtualizableInfo` (`warmspot.py` `vinfos[VTYPEPTR]`, recovered by
-    /// [`TraceCtx::vable_descr_owner_info`]) and pairs it with the box
-    /// operand resolved by [`resolve_vable_box`].  The descriptor is that
-    /// of the virtualizable type, not of the driver being traced.  Mirrors
-    /// the upstream `(struct, fielddescr)` argument tuple of
-    /// `_opimpl_getfield_vable_*` / `_opimpl_setfield_vable_*`.
-    fn vable_field_descr(
-        &mut self,
-        ctx: &TraceCtx,
-        vable_reg: usize,
-        field_idx: usize,
-    ) -> Option<(OpRef, majit_ir::DescrRef)> {
-        let vable_opref = self.resolve_vable_box(vable_reg);
-        let descr = if let Some(info) = ctx.virtualizable_info() {
-            info.static_field_descrs().get(field_idx).cloned()
-        } else {
-            self.current_jitdriver_vinfo(ctx)
-                .and_then(|info| info.static_field_descrs().get(field_idx).cloned())
-        };
-        match descr {
-            Some(descr) => Some((vable_opref, descr)),
-            None => {
-                let declared = if let Some(info) = ctx.virtualizable_info() {
-                    Some(info.static_field_descrs().len())
-                } else {
-                    self.current_jitdriver_vinfo(ctx)
-                        .map(|info| info.static_field_descrs().len())
-                };
-                self.report_absent_vable_descr("static field", field_idx, declared);
-                None
-            }
-        }
-    }
-
     /// `jitcode.jitdriver_sd.virtualizable_info` of the current MIFrame.
     fn current_jitdriver_vinfo<'a>(
         &mut self,
@@ -2889,6 +2853,39 @@ where
             .jitdrivers_sd
             .get(jd)
             .and_then(|jd| jd.virtualizable_info.as_ref())
+    }
+
+    /// pyjitpl.py: vable field descriptor lookup.  Converts a bytecode
+    /// `field_idx` to the cached `DescrRef` from the VTYPE's
+    /// `VirtualizableInfo` (`warmspot.py` `vinfos[VTYPEPTR]`): active
+    /// trace vinfo, then the current frame's jitcode driver, then the
+    /// single declared vinfo. Pairs it with the box operand resolved by
+    /// [`resolve_vable_box`].  Mirrors the upstream `(struct, fielddescr)`
+    /// argument tuple of `_opimpl_getfield_vable_*` /
+    /// `_opimpl_setfield_vable_*`.
+    fn vable_field_descr(
+        &mut self,
+        ctx: &TraceCtx,
+        vable_reg: usize,
+        field_idx: usize,
+    ) -> Option<(OpRef, majit_ir::DescrRef)> {
+        let vable_opref = self.resolve_vable_box(vable_reg);
+        let owner = match ctx.virtualizable_info() {
+            Some(info) => Some(info),
+            None => match self.current_jitdriver_vinfo(ctx) {
+                Some(info) => Some(info),
+                None => ctx.vable_descr_owner_info(),
+            },
+        };
+        let descr = owner.and_then(|info| info.static_field_descrs().get(field_idx).cloned());
+        match descr {
+            Some(descr) => Some((vable_opref, descr)),
+            None => {
+                let declared = owner.map(|info| info.static_field_descrs().len());
+                self.report_absent_vable_descr("static field", field_idx, declared);
+                None
+            }
+        }
     }
 
     /// Name the reason a vable descriptor lookup declined, under
@@ -2943,9 +2940,9 @@ where
 
     /// pyjitpl.py: vable array descriptor lookup.  Converts a bytecode
     /// array index to the cached `(arrayfielddescr, arraydescr)` pair
-    /// from the VTYPE's `VirtualizableInfo`
-    /// ([`TraceCtx::vable_descr_owner_info`]), not the traced driver's,
-    /// and pairs it with the box operand resolved by [`resolve_vable_box`].
+    /// from the VTYPE's `VirtualizableInfo`: active trace vinfo, then the
+    /// current frame's jitcode driver, then the single declared vinfo.
+    /// Pairs it with the box operand resolved by [`resolve_vable_box`].
     fn vable_array_descrs(
         &mut self,
         ctx: &TraceCtx,
@@ -2953,31 +2950,22 @@ where
         array_idx: usize,
     ) -> Option<(OpRef, majit_ir::DescrRef, majit_ir::DescrRef)> {
         let vable_opref = self.resolve_vable_box(vable_reg);
-        let pair = if let Some(info) = ctx.virtualizable_info() {
-            match (
-                info.array_field_descrs().get(array_idx).cloned(),
-                info.array_descrs.get(array_idx).cloned(),
-            ) {
-                (Some(fdescr), Some(adescr)) => Some((fdescr, adescr)),
-                _ => None,
-            }
-        } else {
-            self.current_jitdriver_vinfo(ctx).and_then(|info| {
-                Some((
-                    info.array_field_descrs().get(array_idx)?.clone(),
-                    info.array_descrs.get(array_idx)?.clone(),
-                ))
-            })
+        let owner = match ctx.virtualizable_info() {
+            Some(info) => Some(info),
+            None => match self.current_jitdriver_vinfo(ctx) {
+                Some(info) => Some(info),
+                None => ctx.vable_descr_owner_info(),
+            },
         };
+        let pair = owner.and_then(|info| {
+            let fdescr = info.array_field_descrs().get(array_idx)?.clone();
+            let adescr = info.array_descrs.get(array_idx)?.clone();
+            Some((fdescr, adescr))
+        });
         match pair {
             Some((fdescr, adescr)) => Some((vable_opref, fdescr, adescr)),
             None => {
-                let declared = if let Some(info) = ctx.virtualizable_info() {
-                    Some(info.array_field_descrs().len())
-                } else {
-                    self.current_jitdriver_vinfo(ctx)
-                        .map(|info| info.array_field_descrs().len())
-                };
+                let declared = owner.map(|info| info.array_field_descrs().len());
                 self.report_absent_vable_descr("array", array_idx, declared);
                 None
             }
