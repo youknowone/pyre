@@ -6258,7 +6258,7 @@ fn decode_context_pos_delta_is_one_ptr_word() {
         let nested = crate::model::nest_inline_leaf(
             &container,
             exp.offset_zero == Some(true),
-            0,
+            exp.offset,
             &exp.leaves[0],
         );
         assert_eq!(nested.field.name, "pos_delta.ptr");

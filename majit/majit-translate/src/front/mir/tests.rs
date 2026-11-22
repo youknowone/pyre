@@ -234,6 +234,30 @@ mod reachable_mask_tests {
     }
 }
 
+/// A nested omitted row moves with its nearest incoming ancestor only.
+#[test]
+fn omitted_nested_row_moves_with_nearest_incoming_ancestor() {
+    let mut dest =
+        crate::front::semantic::ExactFieldMap::from_offsets(std::collections::HashMap::from([
+            ("a".to_string(), 8u64),
+            ("a.leaf".to_string(), 12),
+            ("a.leaf.inner".to_string(), 16),
+            ("b".to_string(), 40),
+            ("b.x".to_string(), 44),
+        ]));
+    let incoming =
+        crate::front::semantic::ExactFieldMap::from_offsets(std::collections::HashMap::from([
+            ("a".to_string(), 16u64),
+            ("a.leaf".to_string(), 20),
+        ]));
+    super::merge_exact_layout_field_offsets(&mut dest, &incoming);
+    assert_eq!(dest.get("a").copied(), Some(16));
+    assert_eq!(dest.get("a.leaf").copied(), Some(20));
+    assert_eq!(dest.get("a.leaf.inner").copied(), Some(24));
+    assert_eq!(dest.get("b").copied(), Some(40));
+    assert_eq!(dest.get("b.x").copied(), Some(44));
+}
+
 /// The unsubstituted generic `entries_item_ptr` has TypeVars and no
 /// Charon layout. Translation stops rather than guess the items
 /// offset (`array_field_items_offset`).
