@@ -2260,6 +2260,28 @@ impl<'a> RootStackAnalyzer<'a> {
             .is_some_and(|targets| targets.iter().any(|cb| self.analyze_regular_call(cb, seen)))
     }
 
+    /// A call through a local holding known function items: the join over
+    /// the known family (`graphanalyze.py` `GraphAnalyzer.analyze_indirect_call`).
+    fn ptr_callee_targets_touch(
+        &self,
+        reg: &RegularCall,
+        fn_locals: &[Vec<RegularCall>],
+        seen: &mut RootStackTracker,
+    ) -> bool {
+        let CallKind::Ptr(func_op) = &reg.kind else {
+            return false;
+        };
+        let Some(local) = serde_json::from_value::<Operand>(func_op.as_ref().clone())
+            .ok()
+            .and_then(|op| operand_local(Some(&op)))
+        else {
+            return false;
+        };
+        fn_locals
+            .get(local)
+            .is_some_and(|targets| targets.iter().any(|t| self.analyze_regular_call(t, seen)))
+    }
+
     /// Whether `callee` may invoke the argument at `arg_index`
     /// (`graphanalyze.py` `GraphAnalyzer.analyze_direct_call` /
     /// `analyze_indirect_call` / `analyze_external_call` `_callbacks`).
@@ -2470,6 +2492,7 @@ impl<'a> RootStackAnalyzer<'a> {
                                 // `direct_call` / `indirect_call` only).
                                 let mut visiting = Vec::new();
                                 self.analyze_regular_call(reg, seen)
+                                    || self.ptr_callee_targets_touch(reg, &fn_locals, seen)
                                     || call.args.iter().enumerate().any(|(q, op)| {
                                         let invokes =
                                             self.callee_invokes_callback_arg(reg, q, &mut visiting);

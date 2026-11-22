@@ -1810,6 +1810,7 @@ pub(crate) fn helper_resume_reaches_blocker(
         let mut switch_targets = |index| switch_descr_targets_in(payload_descrs, index);
         let mut callee_fnaddr =
             |index| helper_resume_inline_callee(&payload, index).map(|jc| jc.fnaddr);
+        let mut scratch = DescentScanScratch::default();
         let summary = summarize_body_blockers_from(
             Some(pc),
             jitcode.code.as_slice(),
@@ -1840,6 +1841,7 @@ pub(crate) fn helper_resume_reaches_blocker(
             &entry_array_lengths,
             &mut callee_fnaddr,
             descr_refs,
+            &mut scratch,
         );
         let blocked = summary.body_not_walked
             || summary.blocker_effect_free.is_some()
@@ -2264,13 +2266,110 @@ pub(crate) fn descent_blocker_summary(jitcode_index: usize) -> DescentBlockerSum
         .unwrap_or(result)
 }
 
+/// Known GC-array lengths of Ref-bank slots. Only `Some` entries are stored;
+/// a missing slot is `None`. Join keeps a length only when both paths agree.
+#[derive(Clone, Default)]
+struct KnownArrayLens {
+    entries: Vec<(u8, usize)>,
+}
+
+impl KnownArrayLens {
+    fn get(&self, slot: usize) -> Option<usize> {
+        if slot >= FRESH_SLOTS {
+            return None;
+        }
+        let slot = slot as u8;
+        self.entries
+            .iter()
+            .find(|&&(s, _)| s == slot)
+            .map(|&(_, len)| len)
+    }
+
+    fn set(&mut self, slot: usize, value: Option<usize>) {
+        if slot >= FRESH_SLOTS {
+            return;
+        }
+        let slot = slot as u8;
+        match (self.entries.iter().position(|&(s, _)| s == slot), value) {
+            (Some(i), Some(len)) => self.entries[i].1 = len,
+            (Some(i), None) => {
+                self.entries.remove(i);
+            }
+            (None, Some(len)) => {
+                let i = self.entries.partition_point(|&(s, _)| s < slot);
+                self.entries.insert(i, (slot, len));
+            }
+            (None, None) => {}
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn seed(&mut self, lengths: &[(usize, usize)]) {
+        self.entries.clear();
+        for &(slot, len) in lengths {
+            self.set(slot, Some(len));
+        }
+    }
+
+    /// Keep only lengths that `other` also holds. True when a `Some` was lost.
+    fn meet(&mut self, other: &Self) -> bool {
+        let before = self.entries.len();
+        self.entries
+            .retain(|&(slot, len)| other.get(slot as usize) == Some(len));
+        self.entries.len() != before
+    }
+}
+
+/// Ref-bank slots that hold an object this body allocated, as a 256-bit set.
+#[derive(Clone, Copy, Default)]
+struct FreshRegs {
+    bits: [u64; 4],
+}
+
+impl FreshRegs {
+    fn get(self, slot: usize) -> bool {
+        let word = slot / 64;
+        let bit = slot % 64;
+        self.bits.get(word).is_some_and(|w| w & (1u64 << bit) != 0)
+    }
+
+    fn set(&mut self, slot: usize, value: bool) {
+        let word = slot / 64;
+        let bit = slot % 64;
+        let Some(w) = self.bits.get_mut(word) else {
+            return;
+        };
+        if value {
+            *w |= 1u64 << bit;
+        } else {
+            *w &= !(1u64 << bit);
+        }
+    }
+
+    /// Intersection: a slot stays fresh only on every path. True when a bit fell.
+    fn meet(&mut self, other: &Self) -> bool {
+        let mut widened = false;
+        for (slot, &incoming) in self.bits.iter_mut().zip(&other.bits) {
+            let joined = *slot & incoming;
+            if joined != *slot {
+                *slot = joined;
+                widened = true;
+            }
+        }
+        widened
+    }
+}
+
 /// One reachable point of [`walk_descent_body`]'s dataflow.
 ///
 /// The carried facts only lose information when two paths meet — `effect` goes
 /// false to true, disagreeing known-value slots go to `None`, freshness goes
 /// true to false, and `may_symbolic_i` goes false to true — so the worklist
 /// converges.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct DescentPoint {
     /// Whether some path to here passed the resume point a resume scan asks
     /// about; always set for a scan without one.
@@ -2285,17 +2384,51 @@ struct DescentPoint {
     /// `__majit_wrap_*` gateways receive their concrete argument-array length
     /// from the call site; copies preserve it and any other Ref producer drops
     /// it back to unknown.
-    known_array_len_r: Vec<Option<usize>>,
+    known_array_len_r: KnownArrayLens,
     /// Which Ref-bank slots hold an object this body itself allocated (a
     /// `new*` result) on every path to here.  A write into such an object is
     /// not an effect: a rewind discards the allocation with it.
-    fresh_r: Vec<bool>,
+    fresh_r: FreshRegs,
     /// Whether a symbolic fnaddr constant (`is_symbolic_fnaddr`) may reach
     /// each Int-bank slot. Union at joins; set when a symbolic constant is
     /// moved or loaded into the slot; cleared when the slot is overwritten
     /// by a non-symbolic value or op result. A runtime-only unknown is
     /// false: `ResumeDataDirectReader.consume_one_section` restores it.
     may_symbolic_i: Vec<bool>,
+}
+
+impl DescentPoint {
+    /// Merge `incoming` into `self`. True when the lattice grew.
+    fn join_from(&mut self, incoming: &Self) -> bool {
+        let mut widened = false;
+        if incoming.resumed && !self.resumed {
+            self.resumed = true;
+            widened = true;
+        }
+        if incoming.effect && !self.effect {
+            self.effect = true;
+            widened = true;
+        }
+        for (slot, incoming_slot) in self.known_i.iter_mut().zip(&incoming.known_i) {
+            if *slot != *incoming_slot && slot.is_some() {
+                *slot = None;
+                widened = true;
+            }
+        }
+        if self.known_array_len_r.meet(&incoming.known_array_len_r) {
+            widened = true;
+        }
+        if self.fresh_r.meet(&incoming.fresh_r) {
+            widened = true;
+        }
+        for (slot, incoming_slot) in self.may_symbolic_i.iter_mut().zip(&incoming.may_symbolic_i) {
+            if !*slot && *incoming_slot {
+                *slot = true;
+                widened = true;
+            }
+        }
+        widened
+    }
 }
 
 /// True when a funcbox constant names a residual
@@ -2380,7 +2513,7 @@ const FRESH_SLOTS: usize = 256;
 fn heap_write_into_fresh_object(
     code: &[u8],
     op: &crate::jitcode_runtime::DecodedOp,
-    fresh_r: &[bool],
+    fresh_r: FreshRegs,
 ) -> bool {
     (op.opname.starts_with("setfield_gc")
         || op.opname.starts_with("setarrayitem_gc")
@@ -2388,7 +2521,7 @@ fn heap_write_into_fresh_object(
         && op.argcodes.starts_with('r')
         && code
             .get(op.pc + 1)
-            .is_some_and(|&obj| fresh_r.get(obj as usize).copied().unwrap_or(false))
+            .is_some_and(|&obj| fresh_r.get(obj as usize))
 }
 
 /// The descr-pool index an op's first `d` operand names, read past the
@@ -2592,17 +2725,13 @@ fn inline_call_ref_varlist<'a>(
 fn identity_trampoline_entry_array_length(
     code: &[u8],
     op: &crate::jitcode_runtime::DecodedOp,
-    known_array_len_r: &[Option<usize>],
+    known_array_len_r: &KnownArrayLens,
 ) -> Option<(usize, usize)> {
     let regs = inline_call_ref_varlist(code, op)?;
     if !matches!(regs, [0]) {
         return None;
     }
-    known_array_len_r
-        .first()
-        .copied()
-        .flatten()
-        .map(|len| (0, len))
+    known_array_len_r.get(0).map(|len| (0, len))
 }
 
 /// Whether `info` is the static form of a residual the walk would not have
@@ -2740,7 +2869,7 @@ fn known_int_result(
     code: &[u8],
     op: &crate::jitcode_runtime::DecodedOp,
     known_i: &[Option<i64>],
-    known_array_len_r: &[Option<usize>],
+    known_array_len_r: &KnownArrayLens,
 ) -> Option<i64> {
     let int = |offset: usize| {
         code.get(op.pc + 1 + offset)
@@ -2758,8 +2887,6 @@ fn known_int_result(
         "arraylen_gc/rd>i" => code
             .get(op.pc + 1)
             .and_then(|&slot| known_array_len_r.get(slot as usize))
-            .copied()
-            .flatten()
             .and_then(|value| i64::try_from(value).ok()),
         "int_copy/i>i" => int(0),
         "int_copy/c>i" => immediate(0),
@@ -3058,6 +3185,94 @@ fn walk_with_entry_facts(
     summary
 }
 
+/// Reused per-body scan tables so a descent of hundreds of nodes does not
+/// allocate a fresh point table, worklist, or decode list on every body.
+#[derive(Default)]
+struct DescentScanScratch {
+    starts: Vec<usize>,
+    ops: Vec<DecodedOp>,
+    folded: Vec<bool>,
+    pc_to_start: Vec<u32>,
+    points: Vec<DescentPoint>,
+    point_gen: Vec<u32>,
+    generation: u32,
+    work: std::collections::VecDeque<usize>,
+    working: DescentPoint,
+    handler: DescentPoint,
+    queued: Vec<bool>,
+}
+
+impl DescentScanScratch {
+    fn next_generation(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        if self.generation == 0 {
+            self.point_gen.fill(0);
+            self.generation = 1;
+        }
+    }
+
+    fn begin_body(&mut self, code_len: usize) {
+        self.next_generation();
+        self.starts.clear();
+        self.ops.clear();
+        self.folded.clear();
+        self.work.clear();
+        if self.pc_to_start.len() < code_len {
+            self.pc_to_start.resize(code_len, 0);
+        } else {
+            self.pc_to_start[..code_len].fill(0);
+        }
+    }
+
+    fn ensure_point_len(&mut self, n: usize) {
+        if self.points.len() < n {
+            self.points.resize_with(n, DescentPoint::default);
+            self.point_gen.resize(n, 0);
+        }
+    }
+
+    fn start_index(&self, pc: usize) -> Option<usize> {
+        self.pc_to_start
+            .get(pc)
+            .copied()
+            .filter(|&v| v != 0)
+            .map(|v| (v - 1) as usize)
+    }
+
+    fn push_point(&mut self, target_pc: usize, state: &DescentPoint) {
+        let Some(idx) = self.start_index(target_pc) else {
+            return;
+        };
+        if self.point_gen[idx] != self.generation {
+            self.point_gen[idx] = self.generation;
+            self.points[idx].clone_from(state);
+            self.work.push_back(idx);
+        } else if self.points[idx].join_from(state) {
+            self.work.push_back(idx);
+        }
+    }
+
+    fn push_handler(&mut self, target_pc: usize, resumed: bool) {
+        self.handler.resumed = resumed;
+        self.handler.effect = true;
+        let Some(idx) = self.start_index(target_pc) else {
+            return;
+        };
+        if self.point_gen[idx] != self.generation {
+            self.point_gen[idx] = self.generation;
+            self.points[idx].clone_from(&self.handler);
+            self.work.push_back(idx);
+        } else if self.points[idx].join_from(&self.handler) {
+            self.work.push_back(idx);
+        }
+    }
+
+    fn point_reached(&self, pc: usize) -> bool {
+        self.start_index(pc)
+            .is_some_and(|idx| self.point_gen.get(idx) == Some(&self.generation))
+    }
+}
+
 /// The dataflow of [`walk_descent_body`] over one body's bytes.
 ///
 /// `callee_summary` answers an `inline_call`'s descr operand with the callee's
@@ -3122,6 +3337,7 @@ pub(crate) fn summarize_body_blockers_resume_fnaddr(
     mut callee_summary: impl FnMut(usize) -> Option<DescentBlockerSummary>,
     mut callee_fnaddr: impl FnMut(usize) -> Option<i64>,
 ) -> DescentBlockerSummary {
+    let mut scratch = DescentScanScratch::default();
     summarize_body_blockers_from(
         Some(resume_pc),
         code,
@@ -3134,6 +3350,7 @@ pub(crate) fn summarize_body_blockers_resume_fnaddr(
         &[],
         &mut callee_fnaddr,
         &[],
+        &mut scratch,
     )
 }
 
@@ -3178,6 +3395,7 @@ pub(crate) fn summarize_body_blockers_with(
     entry_array_lengths: &[(usize, usize)],
     descr_refs: &[DescrRef],
 ) -> DescentBlockerSummary {
+    let mut scratch = DescentScanScratch::default();
     summarize_body_blockers_from(
         None,
         code,
@@ -3190,6 +3408,7 @@ pub(crate) fn summarize_body_blockers_with(
         entry_array_lengths,
         &mut jitcode_fnaddr_for_descr,
         descr_refs,
+        &mut scratch,
     )
 }
 
@@ -3211,6 +3430,7 @@ fn summarize_body_blockers_from(
     entry_array_lengths: &[(usize, usize)],
     callee_fnaddr: &mut dyn FnMut(usize) -> Option<i64>,
     descr_refs: &[DescrRef],
+    scratch: &mut DescentScanScratch,
 ) -> DescentBlockerSummary {
     let mut summary = DescentBlockerSummary::default();
 
@@ -3220,26 +3440,27 @@ fn summarize_body_blockers_from(
     // all, ascending.  `switch` enumerates this as its successor set, so the
     // order has to be the body's own rather than a hash order: which of
     // several blockers the answer names would otherwise change per process.
-    let mut starts = Vec::new();
-    let mut folded_debugdata_goto = vec![false; code.len().max(1)];
+    scratch.begin_body(code.len());
     let mut pc = 0usize;
     let mut prev_non_live: Option<DecodedOp> = None;
     while let Some(d) = crate::jitcode_runtime::decode_op_at(code, pc) {
-        starts.push(pc);
-        if is_fresh_frame_debugdata_null_goto(code, &d, prev_non_live.as_ref(), descr_refs) {
-            folded_debugdata_goto[pc] = true;
-        }
+        let folded =
+            is_fresh_frame_debugdata_null_goto(code, &d, prev_non_live.as_ref(), descr_refs);
+        scratch.pc_to_start[pc] = scratch.ops.len() as u32 + 1;
+        scratch.starts.push(pc);
+        scratch.folded.push(folded);
         if !is_live_marker(d.opname) {
             prev_non_live = Some(d.clone());
         }
         pc = d.next_pc;
+        scratch.ops.push(d);
         if pc >= code.len() {
             break;
         }
     }
     if pc < code.len() {
         // The decode stopped inside the body, so `starts` names a prefix of it
-        // and the `push!` gate below would drop every target past that point
+        // and the successor gate below would drop every target past that point
         // as "not a start".  A dropped successor removes a region from the
         // graph, and a region the scan never enters reports no blocker, so
         // walking a graph already known to be partial can only produce an
@@ -3247,14 +3468,28 @@ fn summarize_body_blockers_from(
         // known instead.
         return body_not_walked();
     }
+    if scratch.starts.is_empty() {
+        return body_not_walked();
+    }
+    if resume_pc.is_some_and(|pc| scratch.start_index(pc).is_none()) {
+        return body_not_walked();
+    }
+    scratch.ensure_point_len(scratch.starts.len());
 
-    let mut entry_known = vec![None; num_regs_i + constants_i.len()];
-    let mut entry_may_symbolic = vec![false; num_regs_i + constants_i.len()];
+    let n_int = num_regs_i + constants_i.len();
+    scratch.working.resumed = resume_pc.is_none();
+    scratch.working.effect = false;
+    scratch.working.known_i.clear();
+    scratch.working.known_i.resize(n_int, None);
+    scratch.working.may_symbolic_i.clear();
+    scratch.working.may_symbolic_i.resize(n_int, false);
     for (slot, &value) in constants_i.iter().enumerate() {
-        entry_known[num_regs_i + slot] = Some(value);
-        entry_may_symbolic[num_regs_i + slot] =
+        scratch.working.known_i[num_regs_i + slot] = Some(value);
+        scratch.working.may_symbolic_i[num_regs_i + slot] =
             majit_jitcode::codewriter::call::is_symbolic_fnaddr(value);
     }
+    scratch.working.known_array_len_r.seed(entry_array_lengths);
+    scratch.working.fresh_r = FreshRegs::default();
     // A handler runs with the join of every state in the region it protects, so
     // its registers hold no known value -- but a constant slot is never a `>i`
     // destination, so it holds the same value at every one of those points and
@@ -3262,112 +3497,30 @@ fn summarize_body_blockers_from(
     // `residual_call` in a handler reads its funcbox from. A register there is
     // a runtime value `consume_one_section` restores, unless a symbolic
     // constant still occupies the slot.
-    let handler_known = entry_known.clone();
-    let handler_may_symbolic = entry_may_symbolic.clone();
-    let mut entry_array_len_r = vec![None; FRESH_SLOTS];
-    for &(slot, len) in entry_array_lengths {
-        if let Some(value) = entry_array_len_r.get_mut(slot) {
-            *value = Some(len);
+    scratch.handler.known_i.clone_from(&scratch.working.known_i);
+    scratch
+        .handler
+        .may_symbolic_i
+        .clone_from(&scratch.working.may_symbolic_i);
+    scratch.handler.known_array_len_r.clear();
+    scratch.handler.fresh_r = FreshRegs::default();
+    scratch.handler.effect = true;
+    scratch.handler.resumed = false;
+
+    scratch.point_gen[0] = scratch.generation;
+    scratch.points[0].clone_from(&scratch.working);
+    scratch.work.push_back(0);
+
+    while let Some(idx) = scratch.work.pop_front() {
+        if scratch.point_gen.get(idx) != Some(&scratch.generation) {
+            continue;
         }
-    }
-    if resume_pc.is_some_and(|pc| starts.binary_search(&pc).is_err()) {
-        return body_not_walked();
-    }
-    let mut points: std::collections::HashMap<usize, DescentPoint> =
-        std::collections::HashMap::new();
-    points.insert(
-        0,
-        DescentPoint {
-            resumed: resume_pc.is_none(),
-            effect: false,
-            known_i: entry_known,
-            known_array_len_r: entry_array_len_r,
-            fresh_r: vec![false; FRESH_SLOTS],
-            may_symbolic_i: entry_may_symbolic,
-        },
-    );
-    let mut work = std::collections::VecDeque::from([0usize]);
-
-    // `push` is the dataflow's only join: it merges `state` into the point at
-    // `target` and re-queues it when that widened anything.
-    macro_rules! push {
-        ($points:expr, $work:expr, $target:expr, $state:expr) => {{
-            let target: usize = $target;
-            if starts.binary_search(&target).is_ok() {
-                let state: DescentPoint = $state;
-                match $points.get_mut(&target) {
-                    None => {
-                        $points.insert(target, state);
-                        $work.push_back(target);
-                    }
-                    Some(existing) => {
-                        let mut widened = false;
-                        if state.resumed && !existing.resumed {
-                            existing.resumed = true;
-                            widened = true;
-                        }
-                        if state.effect && !existing.effect {
-                            existing.effect = true;
-                            widened = true;
-                        }
-                        for (slot, incoming) in existing.known_i.iter_mut().zip(&state.known_i) {
-                            if *slot != *incoming && slot.is_some() {
-                                *slot = None;
-                                widened = true;
-                            }
-                        }
-                        for (slot, incoming) in existing
-                            .known_array_len_r
-                            .iter_mut()
-                            .zip(&state.known_array_len_r)
-                        {
-                            if *slot != *incoming && slot.is_some() {
-                                *slot = None;
-                                widened = true;
-                            }
-                        }
-                        for (slot, incoming) in existing.fresh_r.iter_mut().zip(&state.fresh_r) {
-                            if *slot && !*incoming {
-                                *slot = false;
-                                widened = true;
-                            }
-                        }
-                        for (slot, incoming) in existing
-                            .may_symbolic_i
-                            .iter_mut()
-                            .zip(&state.may_symbolic_i)
-                        {
-                            if !*slot && *incoming {
-                                *slot = true;
-                                widened = true;
-                            }
-                        }
-                        if widened {
-                            $work.push_back(target);
-                        }
-                    }
-                }
-            }
-        }};
-    }
-
-    while let Some(pc) = work.pop_front() {
-        let Some(point) = points.get(&pc).cloned() else {
-            continue;
-        };
-        let Some(d) = crate::jitcode_runtime::decode_op_at(code, pc) else {
-            // Every queued point is one of `starts`, and the guard above
-            // established that those cover the body, so this does not happen.
-            // It is still the same missing-region shape if it ever does.
-            summary.body_not_walked = true;
-            continue;
-        };
-        let resumed = point.resumed || resume_pc == Some(pc);
-        let mut effect = point.effect;
-        let mut known_i = point.known_i;
-        let mut known_array_len_r = point.known_array_len_r;
-        let mut fresh_r = point.fresh_r;
-        let mut may_symbolic_i = point.may_symbolic_i;
+        let d = scratch.ops[idx].clone();
+        let folded = scratch.folded[idx];
+        let mut working = std::mem::take(&mut scratch.working);
+        working.clone_from(&scratch.points[idx]);
+        let resumed = working.resumed || resume_pc == Some(d.pc);
+        working.resumed = resumed;
 
         if let Some(funcbox) = residual_or_conditional_funcbox(code, &d) {
             // `reject_unresolved_call` bails at a symbolic placeholder or
@@ -3375,19 +3528,24 @@ fn summarize_body_blockers_from(
             // into `known_i` and survives handler joins. A red register is a
             // runtime address `consume_one_section` restores; only a slot a
             // symbolic constant may still reach is a blocker.
-            if resumed && !conditional_call_skips(code, &d, &known_i) {
-                let fnaddr = known_i.get(funcbox).copied().flatten();
-                let may_symbolic = may_symbolic_i.get(funcbox).copied().unwrap_or(false);
+            if resumed && !conditional_call_skips(code, &d, &working.known_i) {
+                let fnaddr = working.known_i.get(funcbox).copied().flatten();
+                let may_symbolic = working
+                    .may_symbolic_i
+                    .get(funcbox)
+                    .copied()
+                    .unwrap_or(false);
                 let blocker = funcbox_call_blocker(fnaddr, may_symbolic);
                 if let Some(blocker) = blocker {
-                    let slot = if effect {
+                    let slot = if working.effect {
                         &mut summary.blocker_after_effect
                     } else {
                         &mut summary.blocker_effect_free
                     };
                     slot.get_or_insert(blocker);
-                    if on_blocker(blocker, effect) {
+                    if on_blocker(blocker, working.effect) {
                         // The walk stops here, so this op has no successors.
+                        scratch.working = working;
                         continue;
                     }
                 }
@@ -3398,7 +3556,7 @@ fn summarize_body_blockers_from(
             let descr_index = code.get(d.pc + 1).copied().unwrap_or(0) as usize
                 | ((code.get(d.pc + 2).copied().unwrap_or(0) as usize) << 8);
             let trampoline_one =
-                identity_trampoline_entry_array_length(code, &d, &known_array_len_r);
+                identity_trampoline_entry_array_length(code, &d, &working.known_array_len_r);
             let trampoline_entry: &[(usize, usize)] = match &trampoline_one {
                 Some(pair) => std::slice::from_ref(pair),
                 None => &[],
@@ -3406,16 +3564,18 @@ fn summarize_body_blockers_from(
             if !resumed {
                 // A callee entered before the resume point already ran in the
                 // trace; its section, if any, is counted on its own.
-                if callee_summary(descr_index, effect, trampoline_entry)
+                if callee_summary(descr_index, working.effect, trampoline_entry)
                     .is_some_and(|callee| callee.may_execute_effect)
                 {
-                    effect = true;
+                    working.effect = true;
                     summary.first_effect_pc.get_or_insert(d.pc);
                 }
-            } else if let Some(callee) = callee_summary(descr_index, effect, trampoline_entry) {
+            } else if let Some(callee) =
+                callee_summary(descr_index, working.effect, trampoline_entry)
+            {
                 // Entering with an effect behind us turns every blocker the
                 // callee holds into one that cannot be rewound.
-                let after = if effect {
+                let after = if working.effect {
                     callee.blocker_after_effect.or(callee.blocker_effect_free)
                 } else {
                     callee.blocker_after_effect
@@ -3437,7 +3597,7 @@ fn summarize_body_blockers_from(
                         .or_else(|| jitcode_fnaddr_for_descr(descr_index))
                         .unwrap_or(0);
                     if blackhole_interprets_inline_callee(fnaddr) {
-                        let slot = if effect {
+                        let slot = if working.effect {
                             &mut summary.blocker_after_effect
                         } else {
                             &mut summary.blocker_effect_free
@@ -3446,7 +3606,7 @@ fn summarize_body_blockers_from(
                     }
                 }
                 if callee.may_execute_effect {
-                    effect = true;
+                    working.effect = true;
                     summary.first_effect_pc.get_or_insert(d.pc);
                 }
                 // The descent enters this callee, so a region of it the callee's
@@ -3461,7 +3621,7 @@ fn summarize_body_blockers_from(
                 // condition `body_not_walked` already names one level down: a
                 // region of this descent the scan did not walk.
                 summary.body_not_walked = true;
-                effect = true;
+                working.effect = true;
                 summary.first_effect_pc.get_or_insert(d.pc);
             }
         }
@@ -3477,19 +3637,19 @@ fn summarize_body_blockers_from(
             && (descr_operand_index(code, &d).is_some_and(|index| call_effect_free(index))
                 || code
                     .get(d.pc + 1)
-                    .and_then(|&slot| known_i.get(slot as usize).copied().flatten())
+                    .and_then(|&slot| working.known_i.get(slot as usize).copied().flatten())
                     .is_some_and(effect_free_residual_fnaddr));
         let applies_effect = descent_op_applies_effect(d.opname)
             && !residual_odometer_exempt
-            && !heap_write_into_fresh_object(code, &d, &fresh_r);
+            && !heap_write_into_fresh_object(code, &d, working.fresh_r);
         // Every blocker a body reports reads as `after_effect` once one early
         // op arms the flag, so the reachable set alone does not say what to
         // repair.  Name each op that arms it — with the helper a residual's
         // funcbox resolves to, and the field a store writes — so the first one
         // on the entry path is readable.
-        if !effect && applies_effect && fbw_inline_diag_enabled() {
+        if !working.effect && applies_effect && fbw_inline_diag_enabled() {
             let funcbox = residual_or_conditional_funcbox(code, &d)
-                .and_then(|slot| known_i.get(slot).copied())
+                .and_then(|slot| working.known_i.get(slot).copied())
                 .flatten();
             let field = descr_operand_index(code, &d).and_then(|index| {
                 crate::jitcode_runtime::descr_ref_table()
@@ -3514,10 +3674,10 @@ fn summarize_body_blockers_from(
             );
         }
         if applies_effect {
-            effect = true;
+            working.effect = true;
             summary.first_effect_pc.get_or_insert(d.pc);
         }
-        if effect {
+        if working.effect {
             summary.may_execute_effect = true;
         }
 
@@ -3530,18 +3690,22 @@ fn summarize_body_blockers_from(
             .is_some_and(|(_, dst)| dst == "i")
             && let Some(&dst) = code.get(d.next_pc.wrapping_sub(1))
         {
-            let carried = known_int_result(code, &d, &known_i, &known_array_len_r);
+            let carried = known_int_result(code, &d, &working.known_i, &working.known_array_len_r);
             let may_symbolic = match d.key {
                 "int_copy/i>i" => code.get(d.pc + 1).is_some_and(|&src| {
                     carried.is_some_and(majit_jitcode::codewriter::call::is_symbolic_fnaddr)
-                        || may_symbolic_i.get(src as usize).copied().unwrap_or(false)
+                        || working
+                            .may_symbolic_i
+                            .get(src as usize)
+                            .copied()
+                            .unwrap_or(false)
                 }),
                 _ => carried.is_some_and(majit_jitcode::codewriter::call::is_symbolic_fnaddr),
             };
-            if let Some(slot) = known_i.get_mut(dst as usize) {
+            if let Some(slot) = working.known_i.get_mut(dst as usize) {
                 *slot = carried;
             }
-            if let Some(slot) = may_symbolic_i.get_mut(dst as usize) {
+            if let Some(slot) = working.may_symbolic_i.get_mut(dst as usize) {
                 *slot = may_symbolic;
             }
         }
@@ -3559,31 +3723,18 @@ fn summarize_body_blockers_from(
                 || (d.key == "ref_copy/r>r"
                     && code
                         .get(d.pc + 1)
-                        .and_then(|&src| fresh_r.get(src as usize).copied())
-                        .unwrap_or(false));
-            if let Some(slot) = fresh_r.get_mut(dst as usize) {
-                *slot = fresh;
-            }
+                        .is_some_and(|&src| working.fresh_r.get(src as usize)));
+            working.fresh_r.set(dst as usize, fresh);
             // The wrapper-argument array can move between Ref colors before its
             // length check.  Only a plain ref copy preserves that entry fact.
             let carried = (d.key == "ref_copy/r>r")
                 .then(|| code.get(d.pc + 1))
                 .flatten()
-                .and_then(|&src| known_array_len_r.get(src as usize).copied())
-                .flatten();
-            if let Some(slot) = known_array_len_r.get_mut(dst as usize) {
-                *slot = carried;
-            }
+                .and_then(|&src| working.known_array_len_r.get(src as usize));
+            working.known_array_len_r.set(dst as usize, carried);
         }
 
-        let state = DescentPoint {
-            resumed,
-            effect,
-            known_i: known_i.clone(),
-            known_array_len_r: known_array_len_r.clone(),
-            fresh_r: fresh_r.clone(),
-            may_symbolic_i: may_symbolic_i.clone(),
-        };
+        let effect = working.effect;
         let label = label_operand_offset(d.argcodes).map(|off| read_label(code, &d, off));
         match d.opname {
             // Frame exits: the walk leaves this body here.
@@ -3609,7 +3760,7 @@ fn summarize_body_blockers_from(
                     };
                     slot.get_or_insert(0);
                 } else if resume_pc.is_none() {
-                    push!(points, work, d.next_pc, state);
+                    scratch.push_point(d.next_pc, &working);
                 }
             }
             // A raise leaves the body only when nothing in it catches.
@@ -3630,42 +3781,30 @@ fn summarize_body_blockers_from(
                 if let Some(target) =
                     crate::jitcode_dispatch::try_catch_exception_at(code, d.next_pc)
                 {
-                    push!(
-                        points,
-                        work,
-                        target,
-                        DescentPoint {
-                            resumed,
-                            effect: true,
-                            known_i: handler_known.clone(),
-                            known_array_len_r: vec![None; FRESH_SLOTS],
-                            fresh_r: vec![false; FRESH_SLOTS],
-                            may_symbolic_i: handler_may_symbolic.clone(),
-                        }
-                    );
+                    scratch.push_handler(target, resumed);
                 }
             }
             "goto" => {
                 if let Some(target) = label {
-                    push!(points, work, target, state);
+                    scratch.push_point(target, &working);
                 }
             }
             name if name.starts_with("goto_if") => {
-                if folded_debugdata_goto.get(d.pc).copied().unwrap_or(false) {
-                    push!(points, work, d.next_pc, state);
+                if folded {
+                    scratch.push_point(d.next_pc, &working);
                 } else {
-                    match known_goto_if_taken(code, &d, &known_i) {
+                    match known_goto_if_taken(code, &d, &working.known_i) {
                         Some(true) => {
                             if let Some(target) = label {
-                                push!(points, work, target, state);
+                                scratch.push_point(target, &working);
                             }
                         }
-                        Some(false) => push!(points, work, d.next_pc, state),
+                        Some(false) => scratch.push_point(d.next_pc, &working),
                         None => {
                             if let Some(target) = label {
-                                push!(points, work, target, state.clone());
+                                scratch.push_point(target, &working);
                             }
-                            push!(points, work, d.next_pc, state);
+                            scratch.push_point(d.next_pc, &working);
                         }
                     }
                 }
@@ -3682,21 +3821,9 @@ fn summarize_body_blockers_from(
                 // (`helper_residual_guard_lands_on_catch`); `resumed` is
                 // true in that case too.
                 if let Some(target) = label {
-                    push!(
-                        points,
-                        work,
-                        target,
-                        DescentPoint {
-                            resumed,
-                            effect: true,
-                            known_i: handler_known.clone(),
-                            known_array_len_r: vec![None; FRESH_SLOTS],
-                            fresh_r: vec![false; FRESH_SLOTS],
-                            may_symbolic_i: handler_may_symbolic.clone(),
-                        }
-                    );
+                    scratch.push_handler(target, resumed);
                 }
-                push!(points, work, d.next_pc, state);
+                scratch.push_point(d.next_pc, &working);
             }
             "switch" => {
                 // `bhimpl_switch`: a known discriminant takes one arm, or
@@ -3706,27 +3833,29 @@ fn summarize_body_blockers_from(
                 // fallthrough (`bhimpl_switch` KeyError path).
                 let disc = code
                     .get(d.pc + 1)
-                    .and_then(|&slot| known_i.get(slot as usize).copied())
+                    .and_then(|&slot| working.known_i.get(slot as usize).copied())
                     .flatten();
                 let descr_index = descr_operand_index(code, &d);
                 if let (Some(value), Some(index)) = (disc, descr_index)
                     && let Some(hit) = switch_descr_lookup(index, value)
                 {
                     match hit {
-                        Some(target) => push!(points, work, target, state),
-                        None => push!(points, work, d.next_pc, state),
+                        Some(target) => scratch.push_point(target, &working),
+                        None => scratch.push_point(d.next_pc, &working),
                     }
                 } else {
                     match descr_index.and_then(|index| switch_targets(index)) {
                         Some(targets) => {
                             for target in targets {
-                                push!(points, work, target, state.clone());
+                                scratch.push_point(target, &working);
                             }
-                            push!(points, work, d.next_pc, state);
+                            scratch.push_point(d.next_pc, &working);
                         }
                         None => {
-                            for &target in &starts {
-                                push!(points, work, target, state.clone());
+                            let n_starts = scratch.starts.len();
+                            for i in 0..n_starts {
+                                let target = scratch.starts[i];
+                                scratch.push_point(target, &working);
                             }
                         }
                     }
@@ -3743,14 +3872,15 @@ fn summarize_body_blockers_from(
                 // remove a region, and a region the scan never enters reports
                 // no blocker.
                 if let Some(target) = label {
-                    push!(points, work, target, state.clone());
+                    scratch.push_point(target, &working);
                 }
-                push!(points, work, d.next_pc, state);
+                scratch.push_point(d.next_pc, &working);
             }
         }
+        scratch.working = working;
     }
 
-    if resume_pc.is_some_and(|pc| !points.contains_key(&pc)) {
+    if resume_pc.is_some_and(|pc| !scratch.point_reached(pc)) {
         summary.body_not_walked = true;
     }
     summary
