@@ -2058,6 +2058,75 @@ pub enum ContextSource {
     ResumedFrameOnly,
 }
 
+/// `pyopcode.py PyFrame.handle_bytecode`: `operr.record_context(self.space,
+/// ec)` ahead of `handle_operation_error`. Answers `false` for the internal
+/// `BytecodeCorruption` marker, which is never dispatched to a handler.
+#[inline(never)]
+#[majit_macros::dont_look_inside]
+pub fn handle_bytecode_record_context(err: &mut PyError, context_source: ContextSource) -> bool {
+    // An internal corruption marker is not a real Python exception and must
+    // never be dispatched via bytecode handlers.
+    if err.kind == crate::PyErrorKind::BytecodeCorruption {
+        return false;
+    }
+    let exc_obj = err.to_exc_object();
+    if err.exc_object.is_null() {
+        err.set_exc_object(exc_obj);
+    }
+    // Nursery exception: the trace hooks, `record_application_traceback` and
+    // `w_int_new` can move both the instance and the carrier. Pin the carrier
+    // first — `pin_root` is a safepoint — and reload it the way
+    // `expand_pop_roots` reloads every live variable. The instance word is
+    // pinned too, because later calls take that word.
+    let _exc_roots = pyre_object::gc_roots::push_roots();
+    let err_slot = err.pin(&_exc_roots);
+    let exc_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(err.exc_object);
+    err.reload(&_exc_roots, err_slot);
+    // PyPy `PyFrame.handle_bytecode` calls `OperationError.record_context`
+    // only on the ordinary OperationError arm. `RaiseWithExplicitTraceback`
+    // (RERAISE) goes straight to `handle_operation_error(attach_tb=False)`:
+    // the same exception is still propagating and must not acquire the
+    // exception handled by an intervening finally block as a new context.
+    //
+    // `error.py record_context` records it once and then marks the
+    // OperationError, so the frames the SAME error merely unwinds through never
+    // re-derive it.  `PyError::context_recorded` is that mark, and it rides the
+    // error outward because the dispatch loop moves the same value into
+    // `Err(err)` on propagation.  The mark is set below whether or not an active
+    // exception was found, mirroring the `finally`.
+    //
+    // # TODO: call `PyError::record_context`
+    //
+    // **Deviation.** The body is spelled here rather than going through the
+    // method that holds it, so this reads as three steps where upstream reads
+    // as one call.
+    //
+    // **Why.** `record_context`'s only callee is `chain_context`, which no
+    // annotated graph reaches, so it is absent from the CallRegistry and the
+    // method cannot be typed: Phase-A ends with `chain_context ... not
+    // registered in CallRegistry`, and the method joins the rtyper
+    // skip-subject census. Inlining it here does not cost an annotated graph
+    // — `handle_exception` is already a census entry for reasons of its own.
+    //
+    // **How to fix.** Make `chain_context` reachable from a graph the
+    // minting closure already walks, so the registry carries it; then this
+    // becomes `err.record_context(context_source)` and the method annotates
+    // wherever it is called.
+    if err.attach_tb && !err.context_recorded {
+        let last = match context_source {
+            ContextSource::GeneratorChain => get_sys_exception(),
+            ContextSource::ResumedFrameOnly => get_current_exception(),
+        };
+        crate::error::chain_context(pyre_object::gc_roots::shadow_stack_get(exc_slot), last);
+        err.set_exc_object(pyre_object::gc_roots::shadow_stack_get(exc_slot));
+        err.set_context_recorded(true);
+    }
+    err.reload(&_exc_roots, err_slot);
+    err.set_exc_object(pyre_object::gc_roots::shadow_stack_get(exc_slot));
+    true
+}
+
 /// `pyopcode.py PyFrame.handle_operation_error`, the `if attach_tb:` block:
 ///
 /// ```python
@@ -2224,22 +2293,16 @@ pub fn handle_operation_error_attach_tb(
     Ok(err)
 }
 
-/// [`handle_exception`] with an explicit context source
-/// (`pyframe.py:303-306` records the context of a thrown-in
-/// `SApplicationException` before the handler search).
+/// `pyopcode.py PyFrame.handle_operation_error` after the `if attach_tb:`
+/// block: `lookup_exceptiontable(self.last_instr)`, then the unwind to the
+/// handler, or `frame_finished_execution = True` and propagation.
 #[inline(never)]
 #[majit_macros::dont_look_inside]
-pub fn handle_exception_with_context(
+pub fn handle_operation_error_unwind(
     frame: &mut PyFrame,
     err: &mut PyError,
     next_instr: &mut usize,
-    context_source: ContextSource,
 ) -> bool {
-    // An internal corruption marker is not a real Python exception and must
-    // never be dispatched via bytecode handlers.
-    if err.kind == crate::PyErrorKind::BytecodeCorruption {
-        return false;
-    }
     // Everything below allocates before it touches the frame again:
     // `to_exc_object` materialises the exception, `chain_context` builds the
     // `__context__` link, the trace hooks run arbitrary Python and
@@ -2258,63 +2321,10 @@ pub fn handle_exception_with_context(
     // `expand_pop_roots` reloads every live variable. The instance word is
     // pinned too, because later calls take that word.
     let _exc_roots = pyre_object::gc_roots::push_roots();
-    let mut err_slot = err.pin(&_exc_roots);
+    let err_slot = err.pin(&_exc_roots);
     let exc_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(err.exc_object);
     err.reload(&_exc_roots, err_slot);
-    // PyPy `PyFrame.handle_bytecode` calls `OperationError.record_context`
-    // only on the ordinary OperationError arm. `RaiseWithExplicitTraceback`
-    // (RERAISE) goes straight to `handle_operation_error(attach_tb=False)`:
-    // the same exception is still propagating and must not acquire the
-    // exception handled by an intervening finally block as a new context.
-    //
-    // `error.py record_context` records it once and then marks the
-    // OperationError, so the frames the SAME error merely unwinds through never
-    // re-derive it.  `PyError::context_recorded` is that mark, and it rides the
-    // error outward because the dispatch loop moves the same value into
-    // `Err(err)` on propagation.  The mark is set below whether or not an active
-    // exception was found, mirroring the `finally`.
-    //
-    // # TODO: call `PyError::record_context`
-    //
-    // **Deviation.** The body is spelled here rather than going through the
-    // method that holds it, so this reads as three steps where upstream reads
-    // as one call.
-    //
-    // **Why.** `record_context`'s only callee is `chain_context`, which no
-    // annotated graph reaches, so it is absent from the CallRegistry and the
-    // method cannot be typed: Phase-A ends with `chain_context ... not
-    // registered in CallRegistry`, and the method joins the rtyper
-    // skip-subject census. Inlining it here does not cost an annotated graph
-    // — `handle_exception` is already a census entry for reasons of its own.
-    //
-    // **How to fix.** Make `chain_context` reachable from a graph the
-    // minting closure already walks, so the registry carries it; then this
-    // becomes `err.record_context(context_source)` and the method annotates
-    // wherever it is called.
-    if err.attach_tb && !err.context_recorded {
-        let last = match context_source {
-            ContextSource::GeneratorChain => get_sys_exception(),
-            ContextSource::ResumedFrameOnly => get_current_exception(),
-        };
-        crate::error::chain_context(pyre_object::gc_roots::shadow_stack_get(exc_slot), last);
-        err.set_exc_object(pyre_object::gc_roots::shadow_stack_get(exc_slot));
-        err.set_context_recorded(true);
-    }
-    // `pyopcode.py PyFrame.handle_operation_error`: the `if attach_tb:` block.
-    if err.attach_tb {
-        match handle_operation_error_attach_tb(unsafe { &mut *frame_anchor.live() }, err.clone()) {
-            Ok(operr) => *err = operr,
-            Err(trace_err) => {
-                *err = trace_err;
-                return false;
-            }
-        }
-        // The callee collects and may replace the carrier: pin the word it
-        // returned and point the exception slot at its exception.
-        err_slot = err.pin(&_exc_roots);
-        pyre_object::gc_roots::shadow_stack_set(exc_slot, err.exc_object);
-    }
     // `attach_tb=False` (RaiseWithExplicitTraceback) suppresses the traceback
     // record for the frame that performed the re-raise only.  Once that frame's
     // record/trace decision is made, the flag is cleared so that if no handler
@@ -2432,6 +2442,36 @@ pub fn handle_exception_with_context(
     err.set_exc_object(pyre_object::gc_roots::shadow_stack_get(exc_slot));
 
     false
+}
+
+/// [`handle_exception`] with an explicit context source
+/// (`pyframe.py PyFrame.resume_execute_frame` records the context of a thrown-in
+/// `SApplicationException` before the handler search).
+#[inline(never)]
+#[majit_macros::dont_look_inside]
+pub fn handle_exception_with_context(
+    frame: &mut PyFrame,
+    err: &mut PyError,
+    next_instr: &mut usize,
+    context_source: ContextSource,
+) -> bool {
+    // `record_context` and the attach_tb block allocate; root the frame
+    // before either and re-read it from the anchor at each use.
+    let frame_anchor = FrameAnchor::new(frame);
+    if !handle_bytecode_record_context(err, context_source) {
+        return false;
+    }
+    // `pyopcode.py PyFrame.handle_operation_error`: the `if attach_tb:` block.
+    if err.attach_tb {
+        match handle_operation_error_attach_tb(unsafe { &mut *frame_anchor.live() }, err.clone()) {
+            Ok(operr) => *err = operr,
+            Err(trace_err) => {
+                *err = trace_err;
+                return false;
+            }
+        }
+    }
+    handle_operation_error_unwind(unsafe { &mut *frame_anchor.live() }, err, next_instr)
 }
 
 enum FrameResume {
