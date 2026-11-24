@@ -3430,6 +3430,7 @@ fn emit_trace_arm_exception_dispatch(
                 &edge_state,
                 &site.landing,
                 raising_depth,
+                false,
             );
             update_catch_landing_state(graph, &landing, &edge_state);
             let Some(target_state) = landing.framestate() else {
@@ -4033,6 +4034,7 @@ fn emit_jump_absolute_slow_residual(
             site,
             unwind_memo,
             depth_at_pc,
+            true,
         );
     }
     // The residual call is canraise (`flatten.py insert_exits`); reload
@@ -5416,6 +5418,53 @@ fn new_shadow_graph(code: &CodeObject) -> super::flow::FunctionGraph {
     new_shadow_graph_with_portal_inputs(code, FrameInputs::None)
 }
 
+/// The callees of `pyopcode.py PyFrame.handle_bytecode`'s except arm that
+/// the dispatch jitcode inlines: `from_exc_object`, the AccessDirect
+/// `handle_operation_error_attach_tb`, and the `pyerror_to_exc_object`
+/// helper slot.
+#[derive(Clone, Copy)]
+struct OperationErrorPreambleFns {
+    from_index: usize,
+    attach_index: usize,
+    to_fn_idx: u16,
+}
+
+fn resolve_operation_error_preamble_fns(
+    assembler: &mut SSAReprEmitter,
+) -> Option<OperationErrorPreambleFns> {
+    use pyre_jit_trace::jitcode_runtime as rt;
+    let from_index = rt::error_from_exc_object_jitcode_index()?;
+    let attach_index = rt::operation_error_attach_tb_access_directly_jitcode_index()?;
+    rt::install_global_build_descr_pool();
+    for index in [from_index, attach_index] {
+        let body = rt::get_runtime_jitcode_by_index(index)?;
+        body.startpoints.as_ref()?;
+        if body.fnaddr == 0
+            || majit_jitcode::codewriter::call::is_symbolic_fnaddr(body.fnaddr)
+            || !body.reachable_symbolic_residuals().targets.is_empty()
+        {
+            return None;
+        }
+    }
+    let addr = pyre_jit_trace::runtime_fnaddr_patch::runtime_fnaddr_by_path(
+        "pyre_interpreter::error::pyerror_to_exc_object",
+    )?;
+    if addr == 0 || majit_jitcode::codewriter::call::is_symbolic_fnaddr(addr) {
+        return None;
+    }
+    let to_fn_idx = assembler.add_fn_ptr_with_slot(
+        addr as usize as *const (),
+        slot_for_call_flavor(CallFlavor::Plain),
+    );
+    let fns = OperationErrorPreambleFns {
+        from_index,
+        attach_index,
+        to_fn_idx,
+    };
+    let _ = (fns.from_index, fns.attach_index, fns.to_fn_idx);
+    Some(fns)
+}
+
 /// One shared exception-unwind block per `(handler, table depth, push_lasti,
 /// raising depth)`.
 ///
@@ -5431,6 +5480,7 @@ struct SharedUnwindEntry {
     site_stack_depth: u16,
     push_lasti: bool,
     raising_depth: u16,
+    attach_tb: bool,
     lasti_int: Option<super::flow::Variable>,
     landing: SpamBlockRef,
     /// The landing body has been emitted.
@@ -5444,12 +5494,14 @@ fn lookup_or_create_shared_unwind(
     edge_state: &FrameState,
     target: &SpamBlockRef,
     raising_depth: u16,
+    attach_tb: bool,
 ) -> (SpamBlockRef, Option<super::flow::Variable>) {
     if let Some(index) = memo.iter().position(|entry| {
         entry.handler_py_pc == site.handler_py_pc
             && entry.site_stack_depth == site.stack_depth
             && entry.push_lasti == site.push_lasti
             && entry.raising_depth == raising_depth
+            && entry.attach_tb == attach_tb
     }) {
         let entry = &memo[index];
         if !entry.processed {
@@ -5535,6 +5587,7 @@ fn lookup_or_create_shared_unwind(
         site_stack_depth: site.stack_depth,
         push_lasti: site.push_lasti,
         raising_depth,
+        attach_tb,
         lasti_int,
         landing: landing.clone(),
         processed: false,
@@ -5613,6 +5666,7 @@ fn attach_catch_exception_edge(
     site: &ExceptionCatchSite,
     unwind_memo: &mut Vec<SharedUnwindEntry>,
     depth_at_pc: &[u16],
+    attach_tb: bool,
 ) -> super::flow::LinkRef {
     // `flowcontext.py guessexception` synthesises the
     // `(last_exception, last_exc_value)` Variable pair for this
@@ -5652,6 +5706,7 @@ fn attach_catch_exception_edge(
         &edge_state,
         target,
         raising_depth,
+        attach_tb,
     );
     let extra_link_args: Vec<super::flow::FlowValue> = if lasti_int.is_some() {
         vec![super::flow::Constant::signed(site.lasti_py_pc as i64).into()]
@@ -9164,6 +9219,7 @@ impl CodeWriter {
                     flavor: _eval_lazy_import_name_fn_flavor,
                 },
         } = register_helper_fn_pointers(&mut assembler, self.cpu());
+        let _operation_error_preamble_fns = resolve_operation_error_preamble_fns(&mut assembler)?;
 
         // Every per-code Python body carries the portal markers because all
         // Python code shares the one jitdriver (`interp_jit.py pypyjitdriver`,
@@ -9896,7 +9952,7 @@ impl CodeWriter {
         // explicit-raise shape that the catch-landing union path
         // expects.
         macro_rules! emit_raise {
-            ($src:expr, $evalue:expr, $offset:expr, $try_catch_adjacency:expr) => {{
+            ($src:expr, $evalue:expr, $offset:expr, $try_catch_adjacency:expr, $attach_tb:expr) => {{
                 let _ = $src;
                 let evalue_fv: super::flow::FlowValue = $evalue;
                 let offset = $offset;
@@ -9950,6 +10006,7 @@ impl CodeWriter {
                         &site,
                         &mut unwind_memo,
                         &depth_at_pc,
+                        $attach_tb,
                     );
                 } else {
                     // `flowcontext.py Raise.nomoreblocks` shape:
@@ -10021,7 +10078,7 @@ impl CodeWriter {
                     Kind::Ref,
                     py_pc as i64,
                 );
-                emit_raise!(0u16, exc_value.into(), py_pc as i64, true);
+                emit_raise!(0u16, exc_value.into(), py_pc as i64, true, true);
             }};
         }
 
@@ -10076,7 +10133,7 @@ impl CodeWriter {
         // `catch_landing_{landing_label}` — distinct from the
         // `pc{py_pc}` naming used for PC-indexed labels.
         macro_rules! emit_catch_exception {
-            ($catch_label:expr) => {{
+            ($catch_label:expr, $attach_tb:expr) => {{
                 let catch_label = $catch_label;
                 // attach the exception edge to the
                 // current PC's block. In RPython this is the
@@ -10099,6 +10156,7 @@ impl CodeWriter {
                     &site,
                     &mut unwind_memo,
                     &depth_at_pc,
+                    $attach_tb,
                 );
             }};
         }
@@ -10121,9 +10179,9 @@ impl CodeWriter {
         // through the link so `regalloc.py make_dependencies`, which
         // computes liveness per block from `inputargs`, sees them live.
         macro_rules! emit_catch_exception_and_split {
-            ($catch_label:expr, $py_pc:expr, $threaded:expr) => {{
+            ($catch_label:expr, $py_pc:expr, $threaded:expr, $attach_tb:expr) => {{
                 let py_pc = $py_pc;
-                emit_catch_exception!($catch_label);
+                emit_catch_exception!($catch_label, $attach_tb);
                 let mut next_state = current_state.clone();
                 next_state.next_offset = py_pc;
                 next_state.blocklist = frame_blocks_for_offset(code, py_pc);
@@ -11733,7 +11791,12 @@ impl CodeWriter {
                             // `guessbool` closes the block with the two Bool
                             // exits.
                             if let Some(catch_label) = catch_for_pc[py_pc] {
-                                emit_catch_exception_and_split!(catch_label, py_pc, [bool_value]);
+                                emit_catch_exception_and_split!(
+                                    catch_label,
+                                    py_pc,
+                                    [bool_value],
+                                    true
+                                );
                                 exception_edge_handled = true;
                             }
                             // flowcontext.py `block.exitswitch = w_cond`.
@@ -11812,7 +11875,12 @@ impl CodeWriter {
                             // `__bool__`, so cut the block here when the PC is
                             // covered by a `try` range.
                             if let Some(catch_label) = catch_for_pc[py_pc] {
-                                emit_catch_exception_and_split!(catch_label, py_pc, [bool_value]);
+                                emit_catch_exception_and_split!(
+                                    catch_label,
+                                    py_pc,
+                                    [bool_value],
+                                    true
+                                );
                                 exception_edge_handled = true;
                             }
                             // flowcontext.py `block.exitswitch = w_cond`.
@@ -12575,7 +12643,8 @@ impl CodeWriter {
                                     emit_catch_exception_and_split!(
                                         catch_label,
                                         py_pc,
-                                        [normalized_exc_fv.clone()]
+                                        [normalized_exc_fv.clone()],
+                                        true
                                     );
                                 }
                                 // RAISE_VARARGS argc>=1: explicit
@@ -12584,7 +12653,7 @@ impl CodeWriter {
                                 // is consulted to emit
                                 // `catch_exception/L` adjacent to
                                 // `raise/r`.
-                                emit_raise!(exc_reg, normalized_exc_fv, py_pc as i64, true);
+                                emit_raise!(exc_reg, normalized_exc_fv, py_pc as i64, true, true);
                                 exception_edge_handled = true;
                             } else {
                                 // Bare `raise` (argc==0): re-raise the active
@@ -12684,7 +12753,7 @@ impl CodeWriter {
 
                                     current_block = nonnull_block;
                                     current_state = nonnull_state;
-                                    emit_raise!(0u16, current_exc, py_pc as i64, true);
+                                    emit_raise!(0u16, current_exc, py_pc as i64, true, false);
                                     exception_edge_handled = true;
 
                                     current_block = null_block;
@@ -12702,7 +12771,7 @@ impl CodeWriter {
                                     )
                                     .map(super::flow::FlowValue::from)
                                     .unwrap_or_else(|| fresh_ref_value(&mut graph));
-                                    emit_raise!(0u16, reraise_value, py_pc as i64, true);
+                                    emit_raise!(0u16, reraise_value, py_pc as i64, true, true);
                                     exception_edge_handled = true;
                                 } else if covered {
                                     // Catch-covered bare raise with a live
@@ -12732,7 +12801,7 @@ impl CodeWriter {
                                     )
                                     .map(super::flow::FlowValue::from)
                                     .unwrap_or_else(|| fresh_ref_value(&mut graph));
-                                    emit_raise!(0u16, reraise_value, py_pc as i64, true);
+                                    emit_raise!(0u16, reraise_value, py_pc as i64, true, false);
                                 } else {
                                     // No enclosing handler, but the state carries a
                                     // live `last_exception` pair: function-level
@@ -13185,7 +13254,7 @@ impl CodeWriter {
                             // through `emit_reraise!` instead would hit its
                             // materialized-pair assertion, so the explicit raise
                             // is the parity-correct port here, not a deviation.
-                            emit_raise!(exc_reg, exc_value, py_pc as i64, true);
+                            emit_raise!(exc_reg, exc_value, py_pc as i64, true, false);
                         }
 
                         Instruction::WithExceptStart => {
@@ -13682,7 +13751,7 @@ impl CodeWriter {
                             // reads so blackhole exception dispatch sees the
                             // validator's own exception edge.
                             if let Some(catch_label) = catch_for_pc[py_pc] {
-                                emit_catch_exception!(catch_label);
+                                emit_catch_exception!(catch_label, true);
                                 exception_edge_handled = true;
 
                                 // Carry the normalized tuple across the graph
@@ -14060,6 +14129,7 @@ impl CodeWriter {
                                     &site,
                                     &mut unwind_memo,
                                     &depth_at_pc,
+                                    true,
                                 );
                                 link
                             } else {
@@ -14562,7 +14632,8 @@ impl CodeWriter {
                                         emit_catch_exception_and_split!(
                                             catch_label,
                                             py_pc,
-                                            threaded
+                                            threaded,
+                                            true
                                         );
                                     }
                                 }
@@ -14777,7 +14848,8 @@ impl CodeWriter {
                                         emit_catch_exception_and_split!(
                                             catch_label,
                                             py_pc,
-                                            threaded
+                                            threaded,
+                                            true
                                         );
                                     }
                                 }
@@ -15629,7 +15701,7 @@ impl CodeWriter {
                             // This is the starred-unpack sibling of the
                             // UNPACK_SEQUENCE split above.
                             if let Some(catch_label) = catch_for_pc[py_pc] {
-                                emit_catch_exception!(catch_label);
+                                emit_catch_exception!(catch_label, true);
                                 exception_edge_handled = true;
 
                                 current_state.stack.push(tuple_value.clone());
@@ -16868,7 +16940,7 @@ impl CodeWriter {
                                 .borrow_mut()
                                 .operations
                                 .split_off(split_at);
-                            emit_catch_exception!(catch_label);
+                            emit_catch_exception!(catch_label, true);
                             // Successor continuation: identity split — same
                             // Variables, no freshening (the UNPACK_SEQUENCE /
                             // FOR_ITER split precedent).  The block's own
@@ -24676,6 +24748,31 @@ def f(x):
     }
 
     #[test]
+    fn operation_error_preamble_memo_key_separates_attach_tb() {
+        let code = first_nested_function_code("def f():\n    return 1\n");
+        let mut graph = new_shadow_graph(&code);
+        let target = SpamBlockRef::new(graph.new_block(Vec::new()), None);
+        let site = synthetic_catch_site(&target);
+        let source = FrameState::new(Vec::new(), Vec::new(), None, Vec::new(), 0);
+        let seeded = exception_landing_state(&mut graph, &source);
+        let edge = handler_entry_state_from_catch_site(&code, &mut graph, &seeded, &site);
+        let mut memo = Vec::new();
+        let (plain, _) =
+            lookup_or_create_shared_unwind(&mut graph, &mut memo, &site, &edge, &target, 0, false);
+        let (attached, _) =
+            lookup_or_create_shared_unwind(&mut graph, &mut memo, &site, &edge, &target, 0, true);
+        let (same, _) =
+            lookup_or_create_shared_unwind(&mut graph, &mut memo, &site, &edge, &target, 0, true);
+        assert_ne!(plain, attached);
+        assert_eq!(attached, same);
+        assert_eq!(memo.len(), 2);
+        assert!(!memo[0].attach_tb);
+        assert!(memo[1].attach_tb);
+        assert!(plain.block().borrow().operations.is_empty());
+        assert!(attached.block().borrow().operations.is_empty());
+    }
+
+    #[test]
     fn attach_catch_exception_edge_marks_block_as_canraise() {
         let code = first_nested_function_code("def f():\n    return 1\n");
         let mut graph = new_shadow_graph(&code);
@@ -24694,6 +24791,7 @@ def f(x):
             &site,
             &mut Vec::new(),
             &[],
+            false,
         );
         let startblock = graph.startblock.borrow();
 
@@ -24736,6 +24834,7 @@ def f(x):
             &site,
             &mut Vec::new(),
             &[],
+            false,
         );
 
         let link_borrow = link.borrow();
@@ -24775,6 +24874,7 @@ def f(x):
             &site,
             &mut Vec::new(),
             &[],
+            false,
         );
 
         let inputargs = catch_block.borrow().inputargs.clone();

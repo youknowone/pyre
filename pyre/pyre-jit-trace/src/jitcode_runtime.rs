@@ -760,6 +760,20 @@ static BYTECODE_ONLY_TRACE_AD_JITCODE_INDEX: OnceLock<Option<usize>> = OnceLock:
 /// Leaf name is unique in the translated helper closure.
 static EXC_CELL_W_VALUE_JITCODE_INDEX: OnceLock<Option<usize>> = OnceLock::new();
 static FROM_EXC_OBJECT_JITCODE_INDEX: OnceLock<Option<usize>> = OnceLock::new();
+
+static OPERATION_ERROR_ATTACH_TB_AD_JITCODE_INDEX: OnceLock<Option<usize>> = OnceLock::new();
+static ERROR_FROM_EXC_OBJECT_JITCODE_INDEX: OnceLock<Option<usize>> = OnceLock::new();
+
+pub fn operation_error_attach_tb_access_directly_jitcode_index() -> Option<usize> {
+    *OPERATION_ERROR_ATTACH_TB_AD_JITCODE_INDEX.get_or_init(|| {
+        compute_named_jitcode_index("handle_operation_error_attach_tb__AccessDirect_None")
+    })
+}
+
+pub fn error_from_exc_object_jitcode_index() -> Option<usize> {
+    *ERROR_FROM_EXC_OBJECT_JITCODE_INDEX
+        .get_or_init(|| compute_named_jitcode_index("from_exc_object"))
+}
 /// Generated Regular `executioncontext.py call_trace` graph.
 static CALL_TRACE_JITCODE_INDEX: OnceLock<Option<usize>> = OnceLock::new();
 /// Translated `gil_ready_word` body (`gil.py` `gil_ready?` quasi-immut).
@@ -4412,6 +4426,26 @@ pub fn resolve_op_at(code: &[u8], pc: usize, regs: RegisterFileView<'_>) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn operation_error_preamble_optional_indices_select_exact_artifacts() {
+        assert_eq!(
+            compute_named_jitcode_index("__missing_operation_error_preamble__"),
+            None
+        );
+        let from = error_from_exc_object_jitcode_index().expect("from artifact");
+        let attach =
+            operation_error_attach_tb_access_directly_jitcode_index().expect("AD artifact");
+        assert_eq!(Some(from), compute_named_jitcode_index("from_exc_object"));
+        assert_eq!(
+            Some(attach),
+            compute_named_jitcode_index("handle_operation_error_attach_tb__AccessDirect_None",)
+        );
+        assert_ne!(
+            Some(attach),
+            compute_named_jitcode_index("handle_operation_error_attach_tb")
+        );
+    }
 
     #[test]
     fn fresh_gc_cache_stamps_at_mint_and_unresolved_drain_skips_stamped() {
