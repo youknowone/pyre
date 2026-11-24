@@ -13524,9 +13524,20 @@ fn exit_frame_diag_enabled() -> bool {
 /// deliveries all pass read the same -- so the passes are printed too, which
 /// makes a refusal a share of something.  The eval loop prints the verdict it
 /// does not act on, which is how much delivery traffic bypasses the gate.
+/// `matched` says whether the frame's exception table covers `last_instr`.
 fn report_exit_frame_delivery(site: &str, frame: &PyFrame, refused: bool) {
+    // Whether the frame's own table covers `last_instr`: a delivery that
+    // matches names an op whose jitcode exception edge did not take it.
+    let matched = frame.last_instr >= 0
+        && pyre_interpreter::pycode::unpack_exceptiontable_lookup(unsafe {
+            pyre_interpreter::pycode::w_code_lookup_exceptiontable(
+                frame.pycode as pyre_object::PyObjectRef,
+                (frame.last_instr as u32) * 2,
+            )
+        })
+        .is_some();
     eprintln!(
-        "[exit-frame] site={site} last_instr={} vsd={} floor={} refused={refused}",
+        "[exit-frame] site={site} last_instr={} vsd={} floor={} refused={refused} matched={matched}",
         frame.last_instr,
         frame.valuestackdepth,
         frame.stack_base(),
