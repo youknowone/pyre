@@ -14303,15 +14303,49 @@ impl CodeWriter {
                                 );
                                 link
                             } else {
-                                let (exc_type, exc_value) =
-                                    exception_edge_extravars(&stop_match_state);
+                                // `PyFrame.FOR_ITER` re-raises only after
+                                // `OperationError.match` rejects StopIteration.
+                                // Run `PyFrame.handle_operation_error` on that
+                                // mismatch, not on the raw opcode-local catch,
+                                // because the true edge consumes the exception.
+                                let mismatch_block = SpamBlockRef::new(
+                                    graph.new_block(Vec::new()),
+                                    Some(stop_match_state.clone()),
+                                );
+                                mismatch_block.block().borrow_mut().inputargs =
+                                    stop_match_state.getvariables();
+                                all_walker_blocks.push(mismatch_block.clone());
                                 let link = super::flow::Link::new(
-                                    vec![exc_type.into(), exc_value.into()],
-                                    Some(graph.exceptblock.clone()),
+                                    stop_match_state.getoutputargs(&stop_match_state),
+                                    Some(mismatch_block.block()),
                                     None,
                                 )
                                 .into_ref();
                                 append_exit(&stop_match.block(), link.clone());
+
+                                let (done, done_state, _) = emit_operation_error_preamble(
+                                    &mut graph,
+                                    &mismatch_block,
+                                    &stop_match_state,
+                                    None,
+                                    false,
+                                    frame_var,
+                                    operation_error_preamble_fns,
+                                    py_pc as i64,
+                                    &mut all_walker_blocks,
+                                );
+                                // `PyFrame.FOR_ITER` re-raises the converted value: the
+                                // `raise` of `flowcontext.py Raise.nomoreblocks` carries
+                                // `[w_type, w_value]` as plain exceptblock args, so
+                                // `flatten.py make_link` emits `raise` rather than
+                                // `generate_last_exc` (no exception is in flight after the
+                                // preamble).
+                                let except_link = super::flow::Link::new(
+                                    exceptblock_link_args(&done_state),
+                                    Some(graph.exceptblock.clone()),
+                                    None,
+                                );
+                                append_exit(&done.block(), except_link.into_ref());
                                 link
                             };
                             {
@@ -21155,6 +21189,116 @@ mod tests {
                 .iter()
                 .any(|op| op.key.starts_with("setarrayitem_vable_r")),
             "the continue successor must still push the next item"
+        );
+    }
+
+    #[test]
+    fn for_iter_uncovered_mismatch_runs_operation_error_preamble_after_match() {
+        let _ = pyre_interpreter::builtins::new_builtin_module_dict();
+        let code = first_nested_function_code(
+            "def f(it):\n    for _ in it:\n        pass\n    return 0\n",
+        );
+        let w_code = pyre_interpreter::box_code_constant(&code).unwrap();
+        let code_ptr = unsafe { pyre_interpreter::w_code_get_ptr(w_code) };
+        let writer = CodeWriter::new();
+        writer.setup_jitdriver(crate::jit::call::JitDriverStaticData {
+            portal_graph: code_ptr,
+            mainjitcode: None,
+        });
+        writer.make_jitcodes();
+
+        let pyjit = writer
+            .callcontrol()
+            .find_compiled_jitcode_arc(code_ptr)
+            .expect("uncovered FOR_ITER must produce a jitcode");
+        let bytes = pyjit.jitcode.code.as_slice();
+        let ops: Vec<_> = pyre_jit_trace::jitcode_runtime::decoded_ops(bytes).collect();
+        let from = pyre_jit_trace::jitcode_runtime::error_from_exc_object_jitcode_index().unwrap();
+        let attach = pyre_jit_trace::jitcode_runtime::
+            operation_error_attach_tb_access_directly_jitcode_index().unwrap();
+        let inline_target = |op: &pyre_jit_trace::jitcode_runtime::DecodedOp| {
+            (op.opname == "inline_call_r_r")
+                .then(|| {
+                    pyjit
+                        .jitcode
+                        .descr_at(decoded_descr_u16(bytes, op.pc, 1))
+                        .and_then(majit_metainterp::jitcode::RuntimeBhDescr::as_bh_descr)
+                        .and_then(|descr| match descr {
+                            majit_jitcode::jitcode::BhDescr::JitCode { jitcode_index, .. } => {
+                                Some(*jitcode_index)
+                            }
+                            _ => None,
+                        })
+                })
+                .flatten()
+        };
+        let last_exc_value_index = ops
+            .iter()
+            .position(|op| op.key == "last_exc_value/>r")
+            .expect("FOR_ITER catch must materialize its exception value");
+        let match_call_index = ops
+            .iter()
+            .enumerate()
+            .skip(last_exc_value_index + 1)
+            .find_map(|(index, op)| {
+                (op.key.starts_with("residual_call_") && op.key.ends_with(">i")).then_some(index)
+            })
+            .expect("FOR_ITER must call the StopIteration matcher");
+        let split_index = ops
+            .iter()
+            .enumerate()
+            .skip(match_call_index + 1)
+            .find_map(|(index, op)| (op.key == "goto_if_not/iL").then_some(index))
+            .expect("the StopIteration matcher must feed a boolean split");
+        let split = &ops[split_index];
+        let mismatch_pc = u16::from_le_bytes([bytes[split.pc + 2], bytes[split.pc + 3]]) as usize;
+        let mismatch_index = ops
+            .iter()
+            .position(|op| op.pc == mismatch_pc)
+            .expect("the false target must be an instruction boundary");
+        assert_eq!(
+            inline_target(&ops[mismatch_index]),
+            Some(from),
+            "the post-match false target starts with from_exc_object"
+        );
+
+        let attach_index = ops
+            .iter()
+            .enumerate()
+            .skip(mismatch_index + 1)
+            .find_map(|(index, op)| (inline_target(op) == Some(attach)).then_some(index))
+            .expect("from_exc_object must flow to handle_operation_error_attach_tb");
+        let convert_index = ops
+            .iter()
+            .enumerate()
+            .skip(attach_index + 1)
+            .find_map(|(index, op)| (op.key == "residual_call_r_r/iRd>r").then_some(index))
+            .expect("attach_tb must flow to pyerror_to_exc_object");
+        let guard_class_index = ops
+            .iter()
+            .enumerate()
+            .skip(convert_index + 1)
+            .find_map(|(index, op)| op.key.starts_with("guard_class/r>").then_some(index))
+            .expect("pyerror_to_exc_object must rebuild the exception class");
+        let exceptblock_raise_index = ops
+            .iter()
+            .enumerate()
+            .skip(guard_class_index + 1)
+            .find_map(|(index, op)| (op.key == "raise/r").then_some(index))
+            .expect("the converted mismatch must leave through exceptblock");
+        assert!(mismatch_index < attach_index);
+        assert!(attach_index < convert_index);
+        assert!(convert_index < guard_class_index);
+        assert!(guard_class_index < exceptblock_raise_index);
+
+        let true_pc = split.next_pc;
+        let true_op = ops
+            .iter()
+            .find(|op| op.pc == true_pc)
+            .expect("the StopIteration-true fallthrough must be an instruction boundary");
+        assert!(
+            !matches!(inline_target(true_op), Some(index) if index == from || index == attach),
+            "the StopIteration-true edge must not enter the operation-error preamble"
         );
     }
 

@@ -11158,15 +11158,10 @@ fn try_walker_orthodox_frame_locals_getitem<Sym: WalkSym>(
 
 fn decline_frame_locals_setitem<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
-    pre_fold_pos: majit_metainterp::recorder::TracePosition,
+    rewind: super::inline_call::SubWalkRewind,
     exc_before: (Option<OpRef>, ConcreteValue),
-    unjournaled_kinds_before: (bool, bool),
 ) -> Result<Option<()>, DispatchError> {
-    ctx.trace_ctx.cut_trace_with_snapshots(pre_fold_pos);
-    // The cut dropped residuals this descent recorded without executing
-    // (`fbw_mark_unjournaled_effect`). Restore the flags the enclosing
-    // walk had, so `do_residual_call` of STORE_SUBSCR is not poisoned.
-    fbw_restore_unjournaled_kinds(unjournaled_kinds_before);
+    rewind.cut(ctx);
     ctx.restore_last_exc_value(exc_before.0, exc_before.1);
     let _ = pyre_interpreter::call::take_call_error();
     Ok(None)
@@ -11234,6 +11229,7 @@ fn try_walker_orthodox_frame_locals_setitem<Sym: WalkSym>(
         pre_fold_pos,
         fbw_executed_effect_count(),
         unjournaled_kinds_before,
+        ctx.session.borrow().crossed_inline_subwalk,
     );
     let exc_before = (ctx.last_exc_value(), ctx.last_exc_value_concrete());
     let pytype = <pyre_interpreter::pyframe::frame_locals_proxy::FrameLocalsProxy as pyre_object::lltype::PyreClassPyTypeOf>::PYTYPE;
@@ -11292,12 +11288,7 @@ fn try_walker_orthodox_frame_locals_setitem<Sym: WalkSym>(
                 return Err(error);
             }
             if rewind.nothing_unrewindable_applied() {
-                return decline_frame_locals_setitem(
-                    ctx,
-                    pre_fold_pos,
-                    exc_before,
-                    unjournaled_kinds_before,
-                );
+                return decline_frame_locals_setitem(ctx, rewind, exc_before);
             }
             return Err(error);
         }
@@ -11309,12 +11300,7 @@ fn try_walker_orthodox_frame_locals_setitem<Sym: WalkSym>(
         }
         DispatchOutcome::Continue => {}
         _ if rewind.nothing_unrewindable_applied() && !abort_blackhole_latched() => {
-            return decline_frame_locals_setitem(
-                ctx,
-                pre_fold_pos,
-                exc_before,
-                unjournaled_kinds_before,
-            );
+            return decline_frame_locals_setitem(ctx, rewind, exc_before);
         }
         _ => return Err(DispatchError::callee_inline_abort(op_pc, true)),
     }
