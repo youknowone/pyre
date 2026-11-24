@@ -587,6 +587,20 @@ pub(crate) extern "C" fn pyframe_get_w_globals_word(frame: i64) -> i64 {
     frame.get_w_globals() as usize as i64
 }
 
+/// The exception edge's `inline_call` target, the graph
+/// `eval::handle_operation_error_attach_tb`. Its Rust `Result` is a different
+/// ABI, so this bridge is the one-word address blackhole calls: `Ok` returns
+/// the carrier word, `Err` publishes the error as the residual exception.
+pub(crate) extern "C" fn eval_handle_operation_error_attach_tb_word(frame: i64, err: i64) -> i64 {
+    majit_ir::icf_identity!("jit_fnaddr::eval_handle_operation_error_attach_tb_word");
+    let frame = unsafe { &mut *(frame as usize as *mut crate::pyframe::PyFrame) };
+    let err = crate::PyError::from_raw(err as usize as pyre_object::PyObjectRef);
+    match crate::eval::handle_operation_error_attach_tb(frame, err) {
+        Ok(operr) => operr.as_raw() as usize as i64,
+        Err(err) => crate::runtime_ops::jit_publish_residual_error_ref(err) as usize as i64,
+    }
+}
+
 /// One-word residual ABI for `PyFrame.load_name_value`
 /// (`pyopcode.py LOAD_NAME`); `llmodel.py bh_call_r` passes the `&str`
 /// as one rstr STR word.
@@ -3159,6 +3173,14 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>) {
         &mut entries,
         "pyframe::PyFrame::get_w_globals",
         pyframe_get_w_globals_word,
+    );
+    // The exception edge's `inline_call` of `handle_operation_error_attach_tb`.
+    // The graph is that function; this bridge is the one-word address
+    // blackhole calls. Argument order is the graph's (frame, err).
+    cp2!(
+        &mut entries,
+        "pyre_interpreter::eval::handle_operation_error_attach_tb",
+        eval_handle_operation_error_attach_tb_word,
     );
     // LOAD_GLOBAL's `inline_call_ir_r` (`flatten.rs inline_call_targets`).
     // The graph is `PyFrame.load_global_value`; this bridge is the one-word
@@ -8784,12 +8806,13 @@ mod tests {
         MemoArg, PREBUILT_TEXT_GET_CALLEE, dict_entries_insert_hashed_word,
         dict_entries_key_obj_at_word, dict_entries_probe_hashed_word,
         dict_entries_probe_object_word, dyn_impl_vtable_for, dyn_impl_vtables,
-        encode_memo_row_name, finditem_str_named_word, handle_alloc_error_word_jit_abi,
-        interned_residual_inst_path, is_abi_unsound_argument_residual, is_ascii_strategy_item_word,
-        is_bytes_strategy_item_word, is_exact_type_word, is_float_strategy_item_word,
-        is_list_write_barrier, is_plain_int1_word, is_pyframe_operand_stack_accessor,
-        is_rerunnable_bookkeeping_residual, jit_static_identity_ref_keys, jit_static_memo_addrs,
-        jit_static_pytype_addrs, jit_static_ref_addrs, jit_trace_fnaddrs,
+        encode_memo_row_name, eval_handle_operation_error_attach_tb_word, finditem_str_named_word,
+        handle_alloc_error_word_jit_abi, interned_residual_inst_path,
+        is_abi_unsound_argument_residual, is_ascii_strategy_item_word, is_bytes_strategy_item_word,
+        is_exact_type_word, is_float_strategy_item_word, is_list_write_barrier, is_plain_int1_word,
+        is_pyframe_operand_stack_accessor, is_rerunnable_bookkeeping_residual,
+        jit_static_identity_ref_keys, jit_static_memo_addrs, jit_static_pytype_addrs,
+        jit_static_ref_addrs, jit_trace_fnaddrs,
         ll_list_ascii_resize_ge_word, ll_list_float_resize_ge_word, ll_list_int_resize_ge_word,
         ll_list_obj_resize_ge_word, majit_stringbuilder_append_jit_abi,
         majit_stringbuilder_build_jit_abi, module_dict_getdictvalue_no_unwrapping_pure_word,
@@ -10065,6 +10088,10 @@ mod tests {
                 "pyre_interpreter::baseobjspace::dict_display_setitem",
                 crate::opcode_ops::jit_baseobjspace_dict_display_setitem as *const () as usize
                     as i64,
+            ),
+            (
+                "pyre_interpreter::eval::handle_operation_error_attach_tb",
+                eval_handle_operation_error_attach_tb_word as *const () as usize as i64,
             ),
             (
                 "pyre_interpreter::eval::store_name_value_w",
