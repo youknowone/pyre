@@ -6711,6 +6711,7 @@ pub(crate) struct SubWalkRewind {
     pre_fold_pos: majit_metainterp::recorder::TracePosition,
     effects_before: usize,
     unjournaled_kinds_before: (bool, bool),
+    crossed_inline_subwalk_before: bool,
 }
 
 impl SubWalkRewind {
@@ -6718,11 +6719,13 @@ impl SubWalkRewind {
         pre_fold_pos: majit_metainterp::recorder::TracePosition,
         effects_before: usize,
         unjournaled_kinds_before: (bool, bool),
+        crossed_inline_subwalk_before: bool,
     ) -> Self {
         Self {
             pre_fold_pos,
             effects_before,
             unjournaled_kinds_before,
+            crossed_inline_subwalk_before,
         }
     }
 
@@ -6761,13 +6764,16 @@ impl SubWalkRewind {
         fbw_executed_effect_count() == self.effects_before
     }
 
-    /// Drop this descent's recorded ops and put the unjournaled flags back
-    /// to the snapshot taken at entry.  Residuals the walk recorded without
-    /// executing are gone with the cut, so the enclosing walk must not keep
-    /// their poison (`decline_frame_locals_setitem`).
+    /// Drop this descent's recorded ops and put the unjournaled flags and
+    /// `crossed_inline_subwalk` back to the snapshot taken at entry.
+    /// Residuals the walk recorded without executing are gone with the cut,
+    /// so the enclosing walk must not keep their poison
+    /// (`decline_frame_locals_setitem`). A recovered decline must not poison
+    /// a later caller-only continuation (`try_adopt_single_frame_blackhole`).
     pub(crate) fn cut<Sym: WalkSym>(&self, ctx: &mut WalkContext<'_, '_, Sym>) {
         cut_declined_subwalk(ctx, self.pre_fold_pos);
         fbw_restore_unjournaled_kinds(self.unjournaled_kinds_before);
+        ctx.session.borrow_mut().crossed_inline_subwalk = self.crossed_inline_subwalk_before;
     }
 }
 
@@ -9283,6 +9289,7 @@ pub(crate) fn walk_translated_builtin_wrapper<Sym: WalkSym>(
         pre_fold_pos,
         fbw_executed_effect_count(),
         fbw_unjournaled_kinds(),
+        ctx.session.borrow().crossed_inline_subwalk,
     );
     let numbered_call_result = !nested_helper
         && helper_return == HelperReturn::CallResult
@@ -23739,6 +23746,7 @@ fn run_inline_call_subwalk<Sym: WalkSym>(
         pre_fold_pos,
         fbw_executed_effect_count(),
         fbw_unjournaled_kinds(),
+        ctx.session.borrow().crossed_inline_subwalk,
     );
     let saved_subwalk_floor = ctx.fbw_mode.subwalk_floor;
     ctx.fbw_mode.subwalk_floor = Some(pre_fold_pos);
