@@ -527,6 +527,11 @@ pub(crate) fn absorb_semantic_program(
             acc.struct_fields
                 .gc_struct_ids
                 .extend(prog.struct_fields.gc_struct_ids);
+            acc.struct_fields
+                .exact_layout_ids
+                .extend(prog.struct_fields.exact_layout_ids);
+            acc.struct_fields.exact_layout_ids.sort_unstable();
+            acc.struct_fields.exact_layout_ids.dedup();
             for (key, kind) in prog.struct_fields.transparent_scalar_kinds {
                 acc.struct_fields
                     .transparent_scalar_kinds
@@ -3238,6 +3243,7 @@ pub(in crate::front::mir) fn register_foreign_generic_struct_instantiation_rows(
     tombstoned: &std::collections::HashSet<String>,
 ) {
     let insts = collect_foreign_generic_struct_instantiations(llbc, tombstoned);
+    let gc_seeds: Vec<_> = gc_struct_ids.iter().copied().collect();
     for inst in insts {
         let Some(td) = llbc.type_by_id(inst.def_id) else {
             continue;
@@ -3263,7 +3269,7 @@ pub(in crate::front::mir) fn register_foreign_generic_struct_instantiation_rows(
         let identity = class_identity_spelling(&path, tombstoned);
         let template_sid = majit_ir::descr::StructId::from_canonical(&canonical);
         let sid = template_sid.instantiate(&inst.suffix);
-        let layout_kind = type_decl_layout_kind(td, llbc);
+        let layout_kind = type_decl_layout_kind(td, llbc, &gc_seeds);
         // Full crate path (fielddescrof owner) and the class-root
         // spelling (`adt_node_class_root_identity` /
         // `class_identity_spelling`). Not the bare leaf: `Request`
@@ -8654,6 +8660,8 @@ pub(in crate::front::mir) fn derive_program_metadata(
     struct_fields
         .gc_struct_ids
         .extend(gc_struct_ids.iter().copied());
+    struct_fields.exact_layout_ids = exact_layouts.keys().copied().collect();
+    struct_fields.exact_layout_ids.sort_unstable();
 
     // FORCE attributes after every TypeDecl has published intern rows.
     // `bookkeeper.py` `Bookkeeper.getuniqueclassdef` returns one ClassDef
@@ -8942,7 +8950,7 @@ pub(in crate::front::mir) fn struct_id_for_type_decl(td: &TypeDecl) -> majit_ir:
 /// names other than `ob_type` are irrelevant: `base`, `ob_header`, `ob`,
 /// and the rest are all followed. Enums return [`LayoutKind::Enum`];
 /// everything else returns [`LayoutKind::Record`].
-fn type_decl_layout_kind<'a>(
+pub(in crate::front::mir) fn type_decl_layout_kind<'a>(
     td: &'a TypeDecl,
     llbc: &'a Llbc,
     gc_seeds: &[majit_ir::descr::StructId],
@@ -12252,4 +12260,4 @@ fn block_reachable(graph: &FunctionGraph, target: BlockId) -> bool {
 mod exception_sum;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
