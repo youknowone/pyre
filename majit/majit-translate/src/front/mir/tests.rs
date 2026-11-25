@@ -4117,6 +4117,102 @@ fn window_param_passed_to_opaque_window_fn_is_identity() {
     );
 }
 
+/// `fn count(s: &[u8]) -> usize { <[u8]>::len(s) }`. Opaque
+/// `core::slice::<Impl>::len` of a window is the pair length word
+/// (`rffi.get_nonmovingbuffer`), never `arraylen_gc`
+/// (`jtransform.py` `rewrite_op_getarraysize`).
+#[test]
+fn window_opaque_slice_len_uses_pair_length() {
+    use crate::model::{OpKind, VecFieldPart};
+
+    let shared = window_shared_slice();
+    let n = window_usize();
+    let (unwind, ret) = window_unwind_and_return_blocks();
+    let slice_len = serde_json::json!({
+        "def_id": 1,
+        "item_meta": {
+            "name": [
+                {"Ident": ["core", 0]},
+                {"Ident": ["slice", 0]},
+                {"Impl": {"kind": "InherentImplBlock"}},
+                {"Ident": ["len", 0]}
+            ],
+            "span": window_span(),
+            "source_text": null,
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
+            "is_local": false
+        },
+        "signature": {"is_unsafe": true, "inputs": [shared.clone()], "output": n.clone()},
+        "body": "Opaque"
+    });
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "count"], true),
+        "signature": {"is_unsafe": true, "inputs": [shared.clone()], "output": n.clone()},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 1, "locals": [
+                window_local(0, &n),
+                window_local(1, &shared)
+            ]},
+            "body": [
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 1},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": [{"Read": window_place(serde_json::json!({"Local": 1}), &shared)}]}, "dest": window_place(serde_json::json!({"Local": 0}), &n), "target": 2, "on_unwind": 1}}}
+                },
+                unwind,
+                ret
+            ]
+        }}
+    });
+    let llbc = window_llbc(vec![], vec![caller, slice_len]);
+    let graph =
+        crate::test_support::lower_function(&llbc, "count").expect("lower window slice::len");
+    let ops = window_graph_ops(&graph);
+    assert!(
+        !ops.iter()
+            .any(|op| matches!(&op.kind, OpKind::ArrayLen { .. })),
+        "window .len() is the length word, not ArrayLen; graph={}",
+        graph.dump()
+    );
+    let returned: Vec<_> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.exits)
+        .filter(|link| link.target == graph.returnblock)
+        .filter_map(|link| {
+            link.args
+                .first()
+                .and_then(crate::model::LinkArg::as_variable)
+        })
+        .collect();
+    let returns_window_len = returned.iter().any(|var| {
+        ops.iter().any(|op| {
+            op.result.as_ref() == Some(var)
+                && match &op.kind {
+                    OpKind::Input { name, .. } if name.ends_with("_len") => true,
+                    OpKind::FieldRead { field, .. }
+                        if field.vec_part == Some(VecFieldPart::FatLen) =>
+                    {
+                        true
+                    }
+                    _ => false,
+                }
+        })
+    });
+    assert!(
+        returns_window_len,
+        "count must return a *_len Input or FatLen; graph={}",
+        graph.dump()
+    );
+}
+
 /// `fn f(s: &[u8]) -> Vec<u8> { s.to_vec() }` of a window parameter is
 /// `ll_charpsize2uintlist` of the two window words. Dest is a list, not
 /// the interned `Result<Vec<u8>, MemoryError>` graph.
@@ -38730,6 +38826,202 @@ fn sre_get_code_option_payload_has_no_list_discriminant_getattr() {
     assert!(
         saw_presence_test,
         "no list presence test; graph={}",
+        graph.dump()
+    );
+}
+
+/// Charon spells `StrDrive for &[u8]` `count` as a bare `[u8]` receiver
+/// whose `.len()` is opaque `core::slice::<Impl>::len`. Window length is
+/// the pair's length word (`rffi.get_nonmovingbuffer`), never
+/// `arraylen_gc` on a raw `nolength` CCHARP (`jtransform.py`
+/// `rewrite_op_getarraysize`).
+#[test]
+fn sre_bytes_drive_count_uses_window_length() {
+    use crate::flowspace::model::ConstValue;
+    use crate::model::VecFieldPart;
+    use crate::translator::rtyper::lltypesystem::lltype::{GcKind, LowLevelType, PtrTarget};
+
+    let Some(llbc) = crate::test_support::load_ullbc_if_present(
+        crate::runtime_names::artifacts::INTERPRETER_ULLBC,
+    ) else {
+        return;
+    };
+
+    let fd = llbc
+        .iter_fun_decls()
+        .find(|fd| {
+            if fd.item_meta.name_path_str() != "rustpython_sre_engine::string::<Impl>::count" {
+                return false;
+            }
+            let Some(ty) = fd.signature.inputs.first() else {
+                return false;
+            };
+            // Charon spells `self: &&[u8]` as a stacked Ref, or flattens
+            // it to bare `[u8]`. Neither is `tyref_is_u8_window`. The
+            // Wtf8 drive is a STR input.
+            if super::tyref_is_u8_window(ty, llbc) || super::tyref_is_string_value(ty, llbc) {
+                return false;
+            }
+            super::tyref_is_bare_u8_slice(ty, llbc)
+                || super::tyref_to_ast_string(ty, llbc).contains("[u8]")
+        })
+        .unwrap_or_else(|| {
+            let found: Vec<_> = llbc
+                .iter_fun_decls()
+                .filter(|fd| {
+                    fd.item_meta.name_path_str() == "rustpython_sre_engine::string::<Impl>::count"
+                })
+                .map(|fd| {
+                    let inputs: Vec<_> = fd
+                        .signature
+                        .inputs
+                        .iter()
+                        .map(|ty| super::tyref_to_ast_string(ty, llbc))
+                        .collect();
+                    format!("id={} inputs={inputs:?}", fd.def_id)
+                })
+                .collect();
+            panic!("rustpython_sre_engine::string::<Impl>::count with [u8] input; found={found:?}")
+        });
+    assert!(
+        !super::tyref_is_u8_window(&fd.signature.inputs[0], llbc),
+        "bytes-drive count signature stays outside tyref_is_u8_window"
+    );
+
+    let graph = crate::test_support::with_shared_lowering(llbc, |context| {
+        crate::front::mir::lower_fun_decl_with_static_addrs(
+            context,
+            fd,
+            crate::HostStaticAddrs::default(),
+        )
+        .unwrap_or_else(|err| panic!("lower bytes-drive count: {err:?}"))
+    });
+
+    let ops: Vec<&SpaceOperation> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| block.operations.iter())
+        .collect();
+
+    let has_arraylen = ops
+        .iter()
+        .any(|op| matches!(&op.kind, OpKind::ArrayLen { .. }));
+    assert!(
+        !has_arraylen,
+        "window .len() is the length word, not ArrayLen; graph={}",
+        graph.dump()
+    );
+
+    let is_raw_nolength_ccharp = |ty: &LowLevelType| -> bool {
+        let LowLevelType::Ptr(ptr) = ty else {
+            return false;
+        };
+        let PtrTarget::Array(arr) = &ptr.TO else {
+            return false;
+        };
+        super::lltype_is_ccharp(ty)
+            && arr._gckind == GcKind::Raw
+            && matches!(arr._hints.get("nolength"), Some(ConstValue::Bool(true)))
+    };
+    let ccharp_cast_results: Vec<_> = ops
+        .iter()
+        .filter_map(|op| {
+            let OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                args,
+                ..
+            } = &op.kind
+            else {
+                return None;
+            };
+            if segments.as_slice()
+                != [
+                    "rpython",
+                    "rtyper",
+                    "lltypesystem",
+                    "lltype",
+                    "cast_int_to_ptr",
+                ]
+            {
+                return None;
+            }
+            let is_raw_nolength_char = matches!(
+                args.first(),
+                Some(LinkArg::Const(c))
+                    if matches!(&c.value, ConstValue::LowLevelType(ty) if is_raw_nolength_ccharp(ty))
+            );
+            if !is_raw_nolength_char {
+                return None;
+            }
+            op.result.as_ref()
+        })
+        .collect();
+    let length_bases: Vec<_> = ops
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::ArrayLen { base, .. } => Some(base),
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                args,
+                ..
+            } if segments.last().map(String::as_str) == Some("__len")
+                || segments.last().map(String::as_str) == Some("__strlen") =>
+            {
+                args.first().and_then(LinkArg::as_variable)
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !length_bases
+            .iter()
+            .any(|base| ccharp_cast_results.iter().any(|cast| *cast == *base)),
+        "cast_int_to_ptr of raw nolength Char array must not feed a length op; graph={}",
+        graph.dump()
+    );
+
+    let returned: Vec<_> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.exits)
+        .filter(|link| link.target == graph.returnblock)
+        .filter_map(|link| link.args.first().and_then(LinkArg::as_variable))
+        .collect();
+    assert!(
+        !returned.is_empty(),
+        "count must return a value; graph={}",
+        graph.dump()
+    );
+
+    let producer = |want: &crate::flowspace::model::Variable| -> Option<&SpaceOperation> {
+        let mut cur = want.clone();
+        for _ in 0..8 {
+            let op = ops.iter().find(|op| op.result.as_ref() == Some(&cur))?;
+            match &op.kind {
+                OpKind::UnaryOp {
+                    op: name, operand, ..
+                } if name == "same_as" => {
+                    cur = operand.clone();
+                }
+                _ => return Some(op),
+            }
+        }
+        None
+    };
+
+    let returns_window_len = returned.iter().any(|var| {
+        let Some(op) = producer(var) else {
+            return false;
+        };
+        match &op.kind {
+            OpKind::Input { name, .. } if name.ends_with("_len") => true,
+            OpKind::FieldRead { field, .. } if field.vec_part == Some(VecFieldPart::FatLen) => true,
+            _ => false,
+        }
+    });
+    assert!(
+        returns_window_len,
+        "count must return a *_len Input or FatLen; graph={}",
         graph.dump()
     );
 }
