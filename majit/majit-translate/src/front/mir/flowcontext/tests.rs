@@ -5183,164 +5183,6 @@ fn leftover_push_roots_paths(graph: &crate::model::FunctionGraph) -> Vec<String>
         .collect()
 }
 
-fn leftover_root_scope_bracket_leaves(graph: &crate::model::FunctionGraph) -> Vec<String> {
-    use crate::model::{CallFuncPtr, CallTarget, OpKind};
-    fn is_leaf(leaf: &str, path: &str) -> bool {
-        let base = crate::front::clause_spec::unspecialized_leaf(leaf);
-        let in_roots = path.contains("gc_roots") || path.contains("RootScope");
-        match base {
-            "pin_root" | "pin_roots" | "root_scope_close" | "push_roots" => true,
-            "publish" | "publish_roots" | "normalize" | "normalize_moved" | "normalize_roots" => {
-                in_roots
-            }
-            "get" | "shadow_stack_get" => in_roots,
-            "drop" | "drop_in_place" => in_roots,
-            _ => false,
-        }
-    }
-    fn path_of_segments(segments: &[String]) -> String {
-        segments.join("::")
-    }
-    graph
-        .blocks
-        .iter()
-        .flat_map(|block| block.operations.iter())
-        .filter_map(|op| match &op.kind {
-            OpKind::Call {
-                target: CallTarget::FunctionPath { segments, .. },
-                ..
-            } => {
-                let path = path_of_segments(segments);
-                let leaf = segments.last().map(String::as_str)?;
-                is_leaf(leaf, &path).then_some(path)
-            }
-            OpKind::Call {
-                target:
-                    CallTarget::Method {
-                        name,
-                        resolved_path,
-                        receiver_root,
-                        ..
-                    },
-                ..
-            } => {
-                let path = match resolved_path {
-                    Some(p) => p.segments.join("::"),
-                    None => receiver_root
-                        .clone()
-                        .unwrap_or_else(|| format!("Method({name})")),
-                };
-                is_leaf(name, &path).then(|| format!("Method({name}, path={resolved_path:?})"))
-            }
-            OpKind::CallResidual { funcptr, .. } => match funcptr {
-                CallFuncPtr::Target(CallTarget::FunctionPath { segments, .. }) => {
-                    let path = path_of_segments(segments);
-                    let leaf = segments.last().map(String::as_str)?;
-                    is_leaf(leaf, &path).then_some(format!("CallResidual({path})"))
-                }
-                CallFuncPtr::Target(CallTarget::Method {
-                    name,
-                    resolved_path,
-                    receiver_root,
-                    ..
-                }) => {
-                    let path = match resolved_path {
-                        Some(p) => p.segments.join("::"),
-                        None => receiver_root
-                            .clone()
-                            .unwrap_or_else(|| format!("Method({name})")),
-                    };
-                    is_leaf(name, &path)
-                        .then(|| format!("CallResidual Method({name}, path={resolved_path:?})"))
-                }
-                CallFuncPtr::Value(v) => graph.blocks.iter().find_map(|b| {
-                    b.operations.iter().find_map(|prev| {
-                        (prev.result.as_ref() == Some(v))
-                            .then(|| match &prev.kind {
-                                OpKind::ConstFnAddr { path, .. } => {
-                                    let leaf = path.rsplit("::").next().unwrap_or(path);
-                                    is_leaf(leaf, path).then(|| format!("CallResidual({path})"))
-                                }
-                                _ => None,
-                            })
-                            .flatten()
-                    })
-                }),
-                _ => None,
-            },
-            _ => None,
-        })
-        .collect()
-}
-
-/// Leftover `__cast_instance_intrinsic` of leftover `push_roots` dest.
-/// A GCREF recast of the save-point word is the same crash as a GCREF dest.
-fn leftover_cast_of_push_roots_dest(graph: &crate::model::FunctionGraph) -> Vec<String> {
-    use crate::model::{CallTarget, FunctionGraph, LinkArg, OpKind};
-    let Some(dest_id) = leftover_named_call_dest_id(graph, "push_roots") else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for block in &graph.blocks {
-        for op in &block.operations {
-            let uses_dest = match &op.kind {
-                OpKind::Call { args, .. } => args
-                    .iter()
-                    .any(|arg| matches!(arg, LinkArg::Value(v) if v.id() == dest_id)),
-                OpKind::UnaryOp { operand, .. } => operand.id() == dest_id,
-                _ => false,
-            };
-            if !uses_dest {
-                continue;
-            }
-            let is_cast = match &op.kind {
-                OpKind::Call {
-                    target: CallTarget::FunctionPath { segments, .. },
-                    ..
-                } => segments
-                    .last()
-                    .is_some_and(|s| s.contains("cast_instance") || s.contains("cast_ptr")),
-                OpKind::UnaryOp { op: name, .. } => {
-                    name.contains("cast_instance") || name.contains("cast_ptr")
-                }
-                _ => false,
-            };
-            if !is_cast {
-                continue;
-            }
-            let dest = match op.result.as_ref() {
-                Some(v) => format!("v{}:{:?}", v.id(), FunctionGraph::concretetype_of(v)),
-                None => "_".into(),
-            };
-            out.push(format!(
-                "cast dest={dest} of leftover push_roots v{dest_id}"
-            ));
-        }
-    }
-    out
-}
-
-fn leftover_named_call_dest_id(graph: &crate::model::FunctionGraph, leaf: &str) -> Option<u64> {
-    use crate::model::{CallTarget, OpKind};
-    graph.blocks.iter().find_map(|block| {
-        block.operations.iter().find_map(|op| match &op.kind {
-            OpKind::Call {
-                target: CallTarget::FunctionPath { segments, .. },
-                ..
-            } if segments.last().map(String::as_str) == Some(leaf) => {
-                op.result.as_ref().map(|v| v.id())
-            }
-            OpKind::Call {
-                target: CallTarget::Method { name, .. },
-                ..
-            } if crate::front::clause_spec::unspecialized_leaf(name) == leaf => {
-                op.result.as_ref().map(|v| v.id())
-            }
-            _ => None,
-        })
-    })
-}
-
 /// RED dump: leftover residual of unique look-inside is a Call whose
 /// fnaddr never rebinds. List FunctionPath and Method so a leftover
 /// `push_roots` assertion names the combinator (`map_err` / `inspect_err`)
@@ -5368,290 +5210,6 @@ fn leftover_call_summaries(graph: &crate::model::FunctionGraph) -> Vec<String> {
             _ => None,
         })
         .collect()
-}
-
-/// Leftover dest bank of a named call. Unique look-inside of
-/// `enter_recursive_frame` is `r>i`; a GCREF dest puts the TLS
-/// stack-height token (`stack.len()`) in the jitframe gcmap and
-/// `walk_immortal_rec` loads it as a PyObject. The traced
-/// `execute_frame` arm leftover-calls `recursion_accounted_activation`
-/// as `>r` so the displaced claim is a GC local.
-fn leftover_named_dest_summaries(graph: &crate::model::FunctionGraph, leaf: &str) -> Vec<String> {
-    use crate::model::{CallFuncPtr, CallTarget, FunctionGraph, OpKind};
-    graph
-        .blocks
-        .iter()
-        .flat_map(|block| block.operations.iter())
-        .filter_map(|op| {
-            let dest = match op.result.as_ref() {
-                Some(v) => format!("v{}:{:?}", v.id(), FunctionGraph::concretetype_of(v)),
-                None => "_".into(),
-            };
-            match &op.kind {
-                OpKind::Call {
-                    target: CallTarget::FunctionPath { segments, .. },
-                    result_ty,
-                    ..
-                } if segments.last().map(String::as_str) == Some(leaf) => {
-                    Some(format!("Call dest={dest} ty={result_ty:?}"))
-                }
-                OpKind::CallResidual {
-                    funcptr,
-                    result_kind,
-                    ..
-                } => {
-                    let is_named = match funcptr {
-                        CallFuncPtr::Target(CallTarget::FunctionPath { segments, .. }) => {
-                            segments.last().map(String::as_str) == Some(leaf)
-                        }
-                        CallFuncPtr::Value(v) => graph.blocks.iter().any(|b| {
-                            b.operations.iter().any(|prev| {
-                                prev.result.as_ref() == Some(v)
-                                    && matches!(
-                                        &prev.kind,
-                                        OpKind::ConstFnAddr { path, .. }
-                                            if path.contains(leaf)
-                                    )
-                            })
-                        }),
-                        _ => false,
-                    };
-                    is_named.then(|| format!("CallResidual dest={dest} res={result_kind}"))
-                }
-                _ => None,
-            }
-        })
-        .collect()
-}
-
-/// Leftover args of a named call. `release_recursive_frame` takes the
-/// usize token; a GCREF arg puts that TLS stack-height (`stack.len()`)
-/// in the jitframe gcmap. `restore_recursive_frame` takes the saved
-/// depth (int) and the displaced claim (GCREF).
-fn leftover_named_arg_summaries(graph: &crate::model::FunctionGraph, leaf: &str) -> String {
-    use crate::model::{CallFuncPtr, CallTarget, FunctionGraph, LinkArg, OpKind};
-    let mut out = Vec::new();
-    for block in &graph.blocks {
-        for op in &block.operations {
-            match &op.kind {
-                OpKind::Call {
-                    target: CallTarget::FunctionPath { segments, .. },
-                    args,
-                    ..
-                } if segments.last().map(String::as_str) == Some(leaf) => {
-                    let args = args
-                        .iter()
-                        .map(|arg| match arg {
-                            LinkArg::Value(v) => {
-                                format!("v{}:{:?}", v.id(), FunctionGraph::concretetype_of(v))
-                            }
-                            other => format!("{other:?}"),
-                        })
-                        .collect::<Vec<_>>()
-                        .join(",");
-                    out.push(format!("Call args=[{args}]"));
-                }
-                OpKind::CallResidual {
-                    funcptr,
-                    args_i,
-                    args_r,
-                    result_kind,
-                    ..
-                } => {
-                    let is_named = match funcptr {
-                        CallFuncPtr::Target(CallTarget::FunctionPath { segments, .. }) => {
-                            segments.last().map(String::as_str) == Some(leaf)
-                        }
-                        CallFuncPtr::Value(v) => graph.blocks.iter().any(|b| {
-                            b.operations.iter().any(|prev| {
-                                prev.result.as_ref() == Some(v)
-                                    && matches!(
-                                        &prev.kind,
-                                        OpKind::ConstFnAddr { path, .. }
-                                            if path.contains(leaf)
-                                    )
-                            })
-                        }),
-                        _ => false,
-                    };
-                    if is_named {
-                        let i = args_i
-                            .iter()
-                            .map(|v| format!("v{}:{:?}", v.id(), FunctionGraph::concretetype_of(v)))
-                            .collect::<Vec<_>>()
-                            .join(",");
-                        let r = args_r
-                            .iter()
-                            .map(|v| format!("v{}:{:?}", v.id(), FunctionGraph::concretetype_of(v)))
-                            .collect::<Vec<_>>()
-                            .join(",");
-                        out.push(format!("CallResidual i=[{i}] r=[{r}] res={result_kind}"));
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    out.join(" | ")
-}
-
-fn leftover_named_arg_producers(graph: &crate::model::FunctionGraph, leaf: &str) -> String {
-    use crate::model::{CallTarget, FunctionGraph, LinkArg, OpKind};
-    let mut args = Vec::new();
-    let mut release_blocks = Vec::new();
-    for (bi, block) in graph.blocks.iter().enumerate() {
-        for op in &block.operations {
-            if let OpKind::Call {
-                target: CallTarget::FunctionPath { segments, .. },
-                args: call_args,
-                ..
-            } = &op.kind
-                && segments.last().map(String::as_str) == Some(leaf)
-            {
-                release_blocks.push(bi);
-                for arg in call_args {
-                    if let Some(v) = arg.as_variable() {
-                        args.push(v.clone());
-                    }
-                }
-            }
-        }
-    }
-    let mut out = Vec::new();
-    for &bi in &release_blocks {
-        let ins = graph.blocks[bi]
-            .inputargs
-            .iter()
-            .map(|v| format!("v{}:{:?}", v.id(), FunctionGraph::concretetype_of(v)))
-            .collect::<Vec<_>>()
-            .join(",");
-        out.push(format!("release_block={bi} inputargs=[{ins}]"));
-    }
-    for want in &args {
-        let mut found = false;
-        for (bi, block) in graph.blocks.iter().enumerate() {
-            for (oi, op) in block.operations.iter().enumerate() {
-                if op.result.as_ref() == Some(want) {
-                    found = true;
-                    out.push(format!(
-                        "v{}:{:?} <- {bi}.{oi} {:?}",
-                        want.id(),
-                        FunctionGraph::concretetype_of(want),
-                        op.kind
-                    ));
-                }
-            }
-            for (pos, v) in block.inputargs.iter().enumerate() {
-                if v == want {
-                    found = true;
-                    let preds = graph
-                        .blocks
-                        .iter()
-                        .enumerate()
-                        .flat_map(|(pi, pred)| {
-                            pred.exits.iter().filter_map(move |link| {
-                                (link.target.0 == bi).then(|| {
-                                    let forwarded = link
-                                        .args
-                                        .get(pos)
-                                        .map(|a| match a {
-                                            LinkArg::Value(src) => format!(
-                                                "v{}:{:?}",
-                                                src.id(),
-                                                FunctionGraph::concretetype_of(src)
-                                            ),
-                                            other => format!("{other:?}"),
-                                        })
-                                        .unwrap_or_else(|| "?".into());
-                                    format!("pred={pi} arg{pos}={forwarded}")
-                                })
-                            })
-                        })
-                        .collect::<Vec<_>>()
-                        .join("; ");
-                    out.push(format!(
-                        "v{}:{:?} <- block{bi} input{pos} [{preds}]",
-                        want.id(),
-                        FunctionGraph::concretetype_of(want)
-                    ));
-                }
-            }
-        }
-        if !found {
-            out.push(format!(
-                "v{}:{:?} <- (no producer)",
-                want.id(),
-                FunctionGraph::concretetype_of(want)
-            ));
-        }
-    }
-    out.join(" | ")
-}
-
-/// Successor inputarg that receives leftover dest of `leaf`. FrameState.copy
-/// must inherit the dest bank; Unknown here banks an INT token as GCREF.
-fn leftover_named_successor_input_kinds(
-    graph: &crate::model::FunctionGraph,
-    leaf: &str,
-) -> Vec<String> {
-    use crate::model::{FunctionGraph, LinkArg};
-    let Some(dest_id) = leftover_named_call_dest_id(graph, leaf) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for block in &graph.blocks {
-        for link in &block.exits {
-            for (pos, arg) in link.args.iter().enumerate() {
-                let LinkArg::Value(src) = arg else {
-                    continue;
-                };
-                if src.id() != dest_id {
-                    continue;
-                }
-                let Some(input) = graph.blocks[link.target.0].inputargs.get(pos) else {
-                    continue;
-                };
-                out.push(format!(
-                    "v{}:{:?}<= v{dest_id}:{:?}",
-                    input.id(),
-                    FunctionGraph::concretetype_of(input),
-                    FunctionGraph::concretetype_of(src)
-                ));
-            }
-        }
-    }
-    out
-}
-
-fn leftover_var_uses(graph: &crate::model::FunctionGraph, id: u64) -> String {
-    use crate::model::{FunctionGraph, LinkArg};
-    let needle = format!("v{id}");
-    let mut out = dump_graph_ops(graph)
-        .into_iter()
-        .filter(|s| s.contains(&needle))
-        .collect::<Vec<_>>();
-    for (bi, block) in graph.blocks.iter().enumerate() {
-        for (pos, v) in block.inputargs.iter().enumerate() {
-            if v.id() == id {
-                out.push(format!(
-                    "input {bi}.{pos} v{}:{:?}",
-                    v.id(),
-                    FunctionGraph::concretetype_of(v)
-                ));
-            }
-        }
-        for (ei, link) in block.exits.iter().enumerate() {
-            for (pos, arg) in link.args.iter().enumerate() {
-                if matches!(arg, LinkArg::Value(v) if v.id() == id) {
-                    out.push(format!(
-                        "{bi} exit{ei} arg{pos}->{} {needle}",
-                        link.target.0
-                    ));
-                }
-            }
-        }
-    }
-    out.join(" | ")
 }
 
 /// Unique look-inside of `getcode` / `co_flags` residualizes
@@ -15617,345 +15175,12 @@ fn harvested_traced_recursion_slot_helpers_are_dont_look_inside() {
     );
 }
 
-/// Unique look-inside leftover of the traced `execute_frame` arm keeps
-/// `py_recursion_depth` and `accounted_activation` in locals and writes
-/// them back through `restore_recursive_frame` (`executioncontext.py`
-/// `ExecutionContext.enter` / `leave`). The claim dest is an r register;
-/// an INT dest would put a heap frame pointer in the jitframe int bank
-/// and skip GC forwarding. `insert_stack_check_here` still bounds the
-/// charge.
-#[test]
-fn harvested_eval_frame_with_resume_releases_recursive_frame() {
-    let rlib = crate::runtime_names::artifacts::MAJIT_RLIB_ULLBC;
-    let object = crate::runtime_names::artifacts::OBJECT_ULLBC;
-    let interpreter = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-    let rlib = crate::test_support::load_ullbc(rlib);
-    let object = crate::test_support::load_ullbc(object);
-    let interpreter = crate::test_support::load_ullbc(interpreter);
-    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        &[rlib, object, interpreter],
-        crate::HostStaticAddrs::default(),
-        &["eval", "pyframe"],
-        &["eval_frame_with_resume", "execute_frame_portal"],
-    )
-    .expect("harvest eval_frame_with_resume");
-    let _origins =
-        crate::test_support::register_struct_origins_serialized(program.struct_origins.clone());
-    let (resume_paths, portal_paths, mut cc) =
-        crate::local_crates::with_local_crate_root("pyre_interpreter", || {
-            let mut cc = crate::codewriter::call::CallControl::new();
-            cc.raw_alloc_flavor_structs = program.raw_alloc_flavor_structs.clone();
-            cc.set_known_struct_names(program.known_struct_names.clone());
-            cc.set_struct_fields(program.struct_fields.clone());
-            let mut resume_paths = Vec::new();
-            let mut portal_paths = Vec::new();
-            for func in &program.functions {
-                let leaf = crate::front::clause_spec::unspecialized_leaf(
-                    func.name.rsplit("::").next().unwrap_or(func.name.as_str()),
-                );
-                let Some(g) = func.lazy_graph().get() else {
-                    continue;
-                };
-                for path in crate::free_function_alias_paths(
-                    &func.name,
-                    &func.module_path,
-                    &program.struct_fields.foreign_callables,
-                ) {
-                    if leaf == "eval_frame_with_resume" {
-                        resume_paths.push(path.clone());
-                    }
-                    if leaf == "execute_frame_portal" {
-                        portal_paths.push(path.clone());
-                    }
-                    cc.register_function_graph(path, g.clone());
-                }
-            }
-            let mut policy = crate::codewriter::policy::DefaultJitPolicy::new();
-            if let Some(root) = portal_paths.first() {
-                cc.find_helper_graphs(&mut policy, std::slice::from_ref(root));
-            }
-            (resume_paths, portal_paths, cc)
-        });
-    let mut policy = crate::codewriter::policy::DefaultJitPolicy::new();
-    let mut found = 0usize;
-    let mut saw_restore = 0usize;
-    let mut hits: Vec<String> = Vec::new();
-    let mut portal_inline_resume = 0usize;
-    let mut portal_residual_resume = 0usize;
-    let config = crate::codewriter::jtransform::GraphTransformConfig::default();
-    for f in &program.functions {
-        let leaf = crate::front::clause_spec::unspecialized_leaf(
-            f.name.rsplit("::").next().unwrap_or(f.name.as_str()),
-        );
-        if leaf != "eval_frame_with_resume" && leaf != "execute_frame_portal" {
-            continue;
-        }
-        let Some(graph) = f.lazy_graph().get() else {
-            continue;
-        };
-        found += 1;
-        let calls = leftover_call_summaries(graph);
-        let unsupported =
-            crate::codewriter::policy::contains_unsupported_variable_type(graph, true, true, true);
-        let look = crate::codewriter::policy::JitPolicy::look_inside_graph(&mut policy, graph);
-        let xf = crate::codewriter::jtransform::Transformer::new(&config)
-            .with_callcontrol(&mut cc)
-            .transform(graph)
-            .graph;
-        let unsupported_xf =
-            crate::codewriter::policy::contains_unsupported_variable_type(&xf, true, true, true);
-        let look_xf = crate::codewriter::policy::JitPolicy::look_inside_graph(&mut policy, &xf);
-        let path = if f.module_path.is_empty() {
-            crate::CallPath::from_segments([f.name.as_str()])
-        } else {
-            crate::CallPath::from_segments([f.module_path.as_str(), f.name.as_str()])
-        };
-        eprintln!(
-            "{} look={look} unsupported={unsupported} look_xf={look_xf} unsupported_xf={unsupported_xf} candidate={} access_directly={} jit_look_inside={:?} elidable={} module={:?} hints={:?} leftover={calls:?}",
-            f.name,
-            cc.is_candidate(&path),
-            graph.access_directly,
-            graph.func.jit_look_inside,
-            graph.func.elidable,
-            graph.func.module,
-            graph.hints,
-        );
-        if leaf == "execute_frame_portal" {
-            for op in xf.blocks.iter().flat_map(|b| b.operations.iter()) {
-                match &op.kind {
-                    crate::model::OpKind::InlineCall { jitcode, .. }
-                        if jitcode.name.contains("eval_frame_with_resume") =>
-                    {
-                        portal_inline_resume += 1;
-                    }
-                    crate::model::OpKind::CallResidual { funcptr, .. } => {
-                        let residual = match funcptr {
-                            crate::model::CallFuncPtr::Target(
-                                crate::model::CallTarget::FunctionPath { segments, .. },
-                            ) => segments
-                                .iter()
-                                .any(|s| s.contains("eval_frame_with_resume")),
-                            crate::model::CallFuncPtr::Target(
-                                crate::model::CallTarget::Method { name, .. },
-                            ) => name.contains("eval_frame_with_resume"),
-                            _ => false,
-                        };
-                        if residual {
-                            portal_residual_resume += 1;
-                        }
-                    }
-                    crate::model::OpKind::Call {
-                        target: crate::model::CallTarget::FunctionPath { segments, .. },
-                        ..
-                    } if segments
-                        .iter()
-                        .any(|s| s.contains("eval_frame_with_resume")) =>
-                    {
-                        portal_residual_resume += 1;
-                    }
-                    _ => {}
-                }
-            }
-        }
-        if leaf != "eval_frame_with_resume" {
-            continue;
-        }
-        let front_depth = leftover_named_dest_summaries(graph, "recursion_saved_depth");
-        let xf_depth = leftover_named_dest_summaries(&xf, "recursion_saved_depth");
-        if front_depth
-            .iter()
-            .any(|s| s.contains("GcRef") || s.contains("Unknown"))
-            || !front_depth.iter().any(|s| s.contains("Signed"))
-        {
-            hits.push(format!(
-                "{} leftover recursion_saved_depth dest must be Signed/Unsigned: {front_depth:?}",
-                f.name
-            ));
-        }
-        if xf_depth
-            .iter()
-            .any(|s| s.contains("GcRef") || s.contains("res=r") || s.contains("Unknown"))
-        {
-            hits.push(format!(
-                "{} leftover recursion_saved_depth dest is a GCREF: front={front_depth:?} xf={xf_depth:?}",
-                f.name
-            ));
-        }
-        let front_claim = leftover_named_dest_summaries(graph, "recursion_accounted_activation");
-        let xf_claim = leftover_named_dest_summaries(&xf, "recursion_accounted_activation");
-        if front_claim.is_empty()
-            || front_claim
-                .iter()
-                .any(|s| s.contains("Signed") || s.contains("Unknown"))
-            || !front_claim
-                .iter()
-                .any(|s| s.contains("GcRef") || s.contains("ty=Ref"))
-        {
-            hits.push(format!(
-                "{} leftover recursion_accounted_activation dest must be a GCREF r register: {front_claim:?}",
-                f.name
-            ));
-        }
-        if xf_claim
-            .iter()
-            .any(|s| s.contains("Signed") || s.contains("res=i") || s.contains("Unknown"))
-            || !xf_claim
-                .iter()
-                .any(|s| s.contains("GcRef") || s.contains("res=r") || s.contains("ty=Ref"))
-        {
-            hits.push(format!(
-                "{} leftover recursion_accounted_activation dest is not an r register: front={front_claim:?} xf={xf_claim:?}",
-                f.name
-            ));
-        }
-        let successor =
-            leftover_named_successor_input_kinds(graph, "recursion_accounted_activation");
-        if successor
-            .iter()
-            .any(|s| s.contains("Unknown") || s.contains("Signed"))
-        {
-            hits.push(format!(
-                "{} leftover accounted successor inputarg must inherit GCREF: {successor:?} uses={}",
-                f.name,
-                leftover_named_call_dest_id(graph, "recursion_accounted_activation")
-                    .map(|id| leftover_var_uses(graph, id))
-                    .unwrap_or_default(),
-            ));
-        }
-        let front_restore = leftover_named_arg_summaries(graph, "restore_recursive_frame");
-        let xf_restore = leftover_named_arg_summaries(&xf, "restore_recursive_frame");
-        if front_restore.is_empty()
-            || front_restore.contains("Unknown")
-            || !front_restore.contains("Signed")
-            || !front_restore.contains("GcRef")
-        {
-            hits.push(format!(
-                "{} leftover restore args must be Signed depth + GCREF claim: front={front_restore} producers={}",
-                f.name,
-                leftover_named_arg_producers(graph, "restore_recursive_frame"),
-            ));
-        }
-        if xf_restore.is_empty()
-            || xf_restore.contains("Unknown")
-            || !xf_restore.contains("Signed")
-            || !xf_restore.contains("GcRef")
-            || xf_restore.contains("r=[]")
-        {
-            hits.push(format!(
-                "{} leftover restore CallResidual must take the claim as r: xf={xf_restore}",
-                f.name
-            ));
-        }
-        if leftover_cast_ptr_to_int_summaries(graph)
-            .iter()
-            .chain(leftover_cast_ptr_to_int_summaries(&xf).iter())
-            .any(|s| s.contains("GcRef"))
-        {
-            hits.push(format!(
-                "{} leftover CAST of a heap GCREF (accounted must stay an r register)",
-                f.name
-            ));
-        }
-        let front_roots = leftover_push_roots_paths(graph);
-        let xf_roots = leftover_push_roots_paths(&xf);
-        if !front_roots.is_empty() || !xf_roots.is_empty() {
-            hits.push(format!(
-                "{} RootScope bracket survived: front={front_roots:?} xf={xf_roots:?}",
-                f.name
-            ));
-        }
-        let front_leaves = leftover_root_scope_bracket_leaves(graph);
-        let xf_leaves = leftover_root_scope_bracket_leaves(&xf);
-        if !front_leaves.is_empty() || !xf_leaves.is_empty() {
-            hits.push(format!(
-                "{} RootScope leaf survived: front={front_leaves:?} xf={xf_leaves:?}",
-                f.name
-            ));
-        }
-        let front_cast = leftover_cast_of_push_roots_dest(graph);
-        let xf_cast = leftover_cast_of_push_roots_dest(&xf);
-        if front_cast
-            .iter()
-            .any(|s| s.contains("GcRef") || s.contains("Unknown"))
-            || xf_cast
-                .iter()
-                .any(|s| s.contains("GcRef") || s.contains("Unknown"))
-        {
-            hits.push(format!(
-                "{} leftover CAST of leftover push_roots dest recasts INT to GCREF: front={front_cast:?} xf={xf_cast:?}",
-                f.name
-            ));
-        }
-        let has_restore = calls.iter().any(|s| s.contains("restore_recursive_frame"));
-        let has_charge = calls.iter().any(|s| s.contains("charge_recursive_frame"));
-        let has_claim = calls
-            .iter()
-            .any(|s| s.contains("recursion_accounted_activation"));
-        if calls
-            .iter()
-            .any(|s| s.contains("eval_frame_after_recursion_enter"))
-        {
-            hits.push(format!(
-                "{} still Calls helper eval_frame_after_recursion_enter leftover={calls:?}",
-                f.name
-            ));
-        }
-        if calls.iter().any(|s| s.contains("enter_recursive_frame")) {
-            hits.push(format!(
-                "{} leftover still calls enter_recursive_frame leftover={calls:?}",
-                f.name
-            ));
-        }
-        if calls.iter().any(|s| s.contains("release_recursive_frame")) {
-            hits.push(format!(
-                "{} leftover still calls release_recursive_frame leftover={calls:?}",
-                f.name
-            ));
-        }
-        if has_restore {
-            saw_restore += 1;
-        }
-        if !has_restore || !has_charge || !has_claim {
-            hits.push(format!("{} leftover={calls:?}", f.name));
-        }
-    }
-    eprintln!(
-        "resume_paths={resume_paths:?} portal_paths={portal_paths:?} portal_inline_resume={portal_inline_resume} portal_residual_resume={portal_residual_resume}"
-    );
-    assert!(
-        found >= 1,
-        "harvested eval_frame_with_resume, functions={}",
-        program.functions.len()
-    );
-    assert!(
-        saw_restore >= 1,
-        "eval_frame_with_resume must leftover-call restore_recursive_frame"
-    );
-    assert!(
-        hits.is_empty(),
-        "eval_frame_with_resume leftover must save/charge/restore the two slots: {hits:#?}"
-    );
-    assert!(!portal_paths.is_empty(), "harvested execute_frame_portal");
-    assert!(
-        resume_paths.iter().any(|path| cc.is_candidate(path)),
-        "eval_frame_with_resume must be a find_all_graphs candidate from execute_frame_portal"
-    );
-    assert!(
-        portal_inline_resume >= 1,
-        "execute_frame_portal must InlineCall eval_frame_with_resume"
-    );
-    assert_eq!(
-        portal_residual_resume, 0,
-        "execute_frame_portal must not residual-call eval_frame_with_resume"
-    );
-}
-
-/// Unique look-inside of `eval_frame_with_resume` folds `we_are_jitted()`
-/// onto `eval_frame_after_enter`. That body is `pyframe.py execute_frame`
+/// `eval_frame_plain_with_resume` leftover-calls `enter_recursive_frame`
+/// then InlineCall `dispatch_frame`. That body is `pyframe.py execute_frame`
 /// after `ec.enter`; it is not `dont_look_inside`. A leftover residual of
 /// the Call is an unbound `symbolic_fnaddr_for_path` and aborts the walk.
 #[test]
-fn harvested_eval_frame_with_resume_inline_calls_eval_frame_after_enter() {
+fn harvested_eval_frame_plain_with_resume_inline_calls_dispatch_frame() {
     let rlib = crate::runtime_names::artifacts::MAJIT_RLIB_ULLBC;
     let object = crate::runtime_names::artifacts::OBJECT_ULLBC;
     let interpreter = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
@@ -15967,12 +15192,12 @@ fn harvested_eval_frame_with_resume_inline_calls_eval_frame_after_enter() {
         crate::HostStaticAddrs::default(),
         &["eval", "pyframe"],
         &[
-            "eval_frame_with_resume",
-            "eval_frame_after_enter",
-            "execute_frame_portal",
+            "eval_frame_plain_with_resume",
+            "dispatch_frame",
+            "execute_frame",
         ],
     )
-    .expect("harvest eval_frame_after_enter");
+    .expect("harvest dispatch_frame");
     let _origins =
         crate::test_support::register_struct_origins_serialized(program.struct_origins.clone());
     let (resume_paths, after_paths, portal_paths, mut cc) =
@@ -15991,21 +15216,29 @@ fn harvested_eval_frame_with_resume_inline_calls_eval_frame_after_enter() {
                 let Some(g) = func.lazy_graph().get() else {
                     continue;
                 };
-                for path in crate::free_function_alias_paths(
-                    &func.name,
-                    &func.module_path,
-                    &program.struct_fields.foreign_callables,
-                ) {
-                    if leaf == "eval_frame_with_resume" {
-                        resume_paths.push(path.clone());
+                match func.self_ty_root.as_deref() {
+                    Some(owner) => {
+                        let path = crate::CallPath::for_impl_method(owner, &func.name);
+                        if leaf == "execute_frame" {
+                            portal_paths.push(path.clone());
+                        }
+                        cc.register_function_graph(path, g.clone());
                     }
-                    if leaf == "eval_frame_after_enter" {
-                        after_paths.push(path.clone());
+                    None => {
+                        for path in crate::free_function_alias_paths(
+                            &func.name,
+                            &func.module_path,
+                            &program.struct_fields.foreign_callables,
+                        ) {
+                            if leaf == "eval_frame_plain_with_resume" {
+                                resume_paths.push(path.clone());
+                            }
+                            if leaf == "dispatch_frame" {
+                                after_paths.push(path.clone());
+                            }
+                            cc.register_function_graph(path, g.clone());
+                        }
                     }
-                    if leaf == "execute_frame_portal" {
-                        portal_paths.push(path.clone());
-                    }
-                    cc.register_function_graph(path, g.clone());
                 }
             }
             let mut policy = crate::codewriter::policy::DefaultJitPolicy::new();
@@ -16020,7 +15253,7 @@ fn harvested_eval_frame_with_resume_inline_calls_eval_frame_after_enter() {
         let leaf = crate::front::clause_spec::unspecialized_leaf(
             f.name.rsplit("::").next().unwrap_or(f.name.as_str()),
         );
-        if leaf != "eval_frame_after_enter" {
+        if leaf != "dispatch_frame" {
             continue;
         }
         let Some(graph) = f.lazy_graph().get() else {
@@ -16053,7 +15286,7 @@ fn harvested_eval_frame_with_resume_inline_calls_eval_frame_after_enter() {
         let leaf = crate::front::clause_spec::unspecialized_leaf(
             f.name.rsplit("::").next().unwrap_or(f.name.as_str()),
         );
-        if leaf != "eval_frame_with_resume" {
+        if leaf != "eval_frame_plain_with_resume" {
             continue;
         }
         let Some(graph) = f.lazy_graph().get() else {
@@ -16061,7 +15294,7 @@ fn harvested_eval_frame_with_resume_inline_calls_eval_frame_after_enter() {
         };
         leftover_after = leftover_call_summaries(graph)
             .into_iter()
-            .filter(|s| s.contains("eval_frame_after_enter"))
+            .filter(|s| s.contains("dispatch_frame"))
             .collect();
         let xf = crate::codewriter::jtransform::Transformer::new(&config)
             .with_callcontrol(&mut cc)
@@ -16070,7 +15303,7 @@ fn harvested_eval_frame_with_resume_inline_calls_eval_frame_after_enter() {
         for op in xf.blocks.iter().flat_map(|b| b.operations.iter()) {
             match &op.kind {
                 crate::model::OpKind::InlineCall { jitcode, .. }
-                    if jitcode.name.contains("eval_frame_after_enter") =>
+                    if jitcode.name.contains("dispatch_frame") =>
                 {
                     inline_after += 1;
                 }
@@ -16078,13 +15311,11 @@ fn harvested_eval_frame_with_resume_inline_calls_eval_frame_after_enter() {
                     let residual = match funcptr {
                         crate::model::CallFuncPtr::Target(
                             crate::model::CallTarget::FunctionPath { segments, .. },
-                        ) => segments
-                            .iter()
-                            .any(|s| s.contains("eval_frame_after_enter")),
+                        ) => segments.iter().any(|s| s.contains("dispatch_frame")),
                         crate::model::CallFuncPtr::Target(crate::model::CallTarget::Method {
                             name,
                             ..
-                        }) => name.contains("eval_frame_after_enter"),
+                        }) => name.contains("dispatch_frame"),
                         _ => false,
                     };
                     if residual {
@@ -16094,10 +15325,7 @@ fn harvested_eval_frame_with_resume_inline_calls_eval_frame_after_enter() {
                 crate::model::OpKind::Call {
                     target: crate::model::CallTarget::FunctionPath { segments, .. },
                     ..
-                } if segments
-                    .iter()
-                    .any(|s| s.contains("eval_frame_after_enter")) =>
-                {
+                } if segments.iter().any(|s| s.contains("dispatch_frame")) => {
                     residual_after += 1;
                 }
                 _ => {}
@@ -16107,426 +15335,18 @@ fn harvested_eval_frame_with_resume_inline_calls_eval_frame_after_enter() {
     eprintln!(
         "resume_paths={resume_paths:?} portal_paths={portal_paths:?} leftover_after={leftover_after:?} inline_after={inline_after} residual_after={residual_after}"
     );
-    assert!(!after_paths.is_empty(), "harvested eval_frame_after_enter");
+    assert!(!after_paths.is_empty(), "harvested dispatch_frame");
     assert!(
         after_paths.iter().any(|path| cc.is_candidate(path)),
-        "eval_frame_after_enter must be a find_all_graphs candidate from execute_frame_portal: look={after_look:?}"
+        "dispatch_frame must be a find_all_graphs candidate from execute_frame: look={after_look:?}"
     );
     assert!(
         inline_after >= 1,
-        "eval_frame_with_resume must InlineCall eval_frame_after_enter; leftover={leftover_after:?} residual={residual_after} look={after_look:?}"
+        "eval_frame_plain_with_resume must InlineCall dispatch_frame; leftover={leftover_after:?} residual={residual_after} look={after_look:?}"
     );
     assert_eq!(
         residual_after, 0,
-        "eval_frame_with_resume must not residual-call eval_frame_after_enter; look={after_look:?}"
-    );
-}
-
-fn op_leaf_contains(op: &crate::model::SpaceOperation, needle: &str) -> bool {
-    use crate::model::{CallFuncPtr, CallTarget, OpKind};
-    match &op.kind {
-        OpKind::Call {
-            target: CallTarget::FunctionPath { segments, .. },
-            ..
-        } => segments.iter().any(|s| s.contains(needle)),
-        OpKind::Call {
-            target: CallTarget::Method { name, .. },
-            ..
-        } => name.contains(needle),
-        OpKind::InlineCall { jitcode, .. } => jitcode.name.contains(needle),
-        OpKind::CallResidual { funcptr, .. } => match funcptr {
-            CallFuncPtr::Target(CallTarget::FunctionPath { segments, .. }) => {
-                segments.iter().any(|s| s.contains(needle))
-            }
-            CallFuncPtr::Target(CallTarget::Method { name, .. }) => name.contains(needle),
-            _ => false,
-        },
-        _ => false,
-    }
-}
-
-fn leftover_call_result(
-    graph: &crate::model::FunctionGraph,
-    needle: &str,
-) -> Option<(
-    usize,
-    crate::flowspace::model::Variable,
-    crate::model::ValueType,
-)> {
-    use crate::model::{OpKind, ValueType};
-    for (bi, block) in graph.blocks.iter().enumerate() {
-        for op in &block.operations {
-            if !op_leaf_contains(op, needle) {
-                continue;
-            }
-            let Some(result) = op.result.clone() else {
-                continue;
-            };
-            let payload_ty = match &op.kind {
-                OpKind::Call { result_ty, .. } => result_ty.clone(),
-                _ => ValueType::Ref(None),
-            };
-            return Some((bi, result, payload_ty));
-        }
-    }
-    None
-}
-
-/// Partial harvest does not run the Result rewrite; sibling labeled-break
-/// arms of `'body` share the leftover `restore_recursive_frame` continue.
-/// Keep only `keep`'s edge into that merge so `rewire_result_exc_call_sites`
-/// can remint the can-raise leftover.
-fn isolate_merge_predecessor(
-    graph: &mut crate::model::FunctionGraph,
-    merge: crate::model::BlockId,
-    keep: usize,
-) {
-    let arity = graph.blocks[merge.0].inputargs.len();
-    let (sink, _) = graph.create_block_with_arg_vars(arity);
-    let mut retarget = Vec::new();
-    for (bi, block) in graph.blocks.iter().enumerate() {
-        if bi == sink.0 {
-            continue;
-        }
-        for (ei, link) in block.exits.iter().enumerate() {
-            if link.target == merge && bi != keep {
-                retarget.push((bi, ei));
-            }
-        }
-    }
-    for (bi, ei) in retarget {
-        graph.blocks[bi].exits[ei].target = sink;
-    }
-}
-
-/// `execute_frame` try/finally: leftover `restore_recursive_frame` on
-/// the exception link of a can-raise inlined call, then re-raise.
-fn exception_link_replays_cleanup(
-    graph: &crate::model::FunctionGraph,
-    callee: &str,
-    cleanup: &str,
-) -> Vec<String> {
-    use crate::model::ExitSwitch;
-    let mut hits = Vec::new();
-    let mut saw = 0usize;
-    for (bi, block) in graph.blocks.iter().enumerate() {
-        if !block
-            .operations
-            .iter()
-            .any(|op| op_leaf_contains(op, callee))
-        {
-            continue;
-        }
-        saw += 1;
-        if !matches!(block.exitswitch, Some(ExitSwitch::LastException)) {
-            hits.push(format!("block {bi} {callee} has no LastException"));
-            continue;
-        }
-        let Some(exc) = block.exits.get(1) else {
-            hits.push(format!("block {bi} {callee} missing exception exit"));
-            continue;
-        };
-        if exc.target == graph.exceptblock {
-            hits.push(format!(
-                "block {bi} {callee} exception link goes straight to exceptblock"
-            ));
-            continue;
-        }
-        let target = &graph.blocks[exc.target.0];
-        let release_idx = target
-            .operations
-            .iter()
-            .position(|op| op_leaf_contains(op, cleanup));
-        let Some(release_idx) = release_idx else {
-            hits.push(format!(
-                "block {bi} {callee} exception target {} has no {cleanup}",
-                exc.target.0
-            ));
-            continue;
-        };
-        let raises = target
-            .exits
-            .iter()
-            .any(|link| link.target == graph.exceptblock);
-        if !raises {
-            hits.push(format!(
-                "block {bi} {callee} exception target {} does not re-raise",
-                exc.target.0
-            ));
-            continue;
-        }
-        let type_idx = target
-            .operations
-            .iter()
-            .position(|op| op_leaf_contains(op, "type"));
-        if type_idx.is_some_and(|idx| idx < release_idx) {
-            hits.push(format!(
-                "block {bi} {callee} {cleanup} is after the raise type() in exception target {}",
-                exc.target.0
-            ));
-        }
-    }
-    if saw == 0 {
-        hits.push(format!("no {callee} call found"));
-    }
-    hits
-}
-
-/// Catch landing of leftover `eval_frame_after_enter` inside
-/// `eval_frame_with_resume` leftover-calls `restore_recursive_frame`
-/// then re-raises (`pyframe.py` `execute_frame` try/finally).
-#[test]
-fn harvested_eval_frame_with_resume_exception_link_releases_recursive_frame() {
-    let rlib = crate::runtime_names::artifacts::MAJIT_RLIB_ULLBC;
-    let object = crate::runtime_names::artifacts::OBJECT_ULLBC;
-    let interpreter = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-    let rlib = crate::test_support::load_ullbc(rlib);
-    let object = crate::test_support::load_ullbc(object);
-    let interpreter = crate::test_support::load_ullbc(interpreter);
-    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        &[rlib, object, interpreter],
-        crate::HostStaticAddrs::default(),
-        &["eval", "pyframe"],
-        &[
-            "eval_frame_with_resume",
-            "eval_frame_after_enter",
-            "execute_frame_portal",
-        ],
-    )
-    .expect("harvest eval_frame_with_resume exception-link cleanup");
-    let _origins =
-        crate::test_support::register_struct_origins_serialized(program.struct_origins.clone());
-    let mut hits: Vec<String> = Vec::new();
-    let mut found = 0usize;
-    for f in &program.functions {
-        let leaf = crate::front::clause_spec::unspecialized_leaf(
-            f.name.rsplit("::").next().unwrap_or(f.name.as_str()),
-        );
-        if leaf != "eval_frame_with_resume" {
-            continue;
-        }
-        let Some(src) = f.lazy_graph().get() else {
-            continue;
-        };
-        found += 1;
-        let Some((producer, result, payload_ty)) =
-            leftover_call_result(src, "eval_frame_after_enter")
-        else {
-            hits.push(format!("{} has no leftover eval_frame_after_enter", f.name));
-            continue;
-        };
-        let Some(merge) = src.blocks[producer].exits.first().map(|link| link.target) else {
-            hits.push(format!(
-                "{} leftover eval_frame_after_enter has no successor",
-                f.name
-            ));
-            continue;
-        };
-        if src.predecessors(merge).len() < 2 {
-            hits.push(format!(
-                "{} leftover eval_frame_after_enter successor {} is not a merge",
-                f.name, merge.0
-            ));
-        }
-        if !src.blocks[merge.0]
-            .operations
-            .iter()
-            .any(|op| op_leaf_contains(op, "restore_recursive_frame"))
-        {
-            hits.push(format!(
-                "{} merge {} has no leftover restore_recursive_frame",
-                f.name, merge.0
-            ));
-            continue;
-        }
-        let mut graph = src.as_ref().clone();
-        isolate_merge_predecessor(&mut graph, merge, producer);
-        let call = crate::front::result_exc::ResultExcCall::new(result, None, payload_ty);
-        match crate::front::result_exc::rewire_result_exc_call_sites(
-            &mut graph,
-            &[call],
-            true,
-            crate::ErrorCarrierSpec::default(),
-        ) {
-            Ok(_) => hits.extend(exception_link_replays_cleanup(
-                &graph,
-                "eval_frame_after_enter",
-                "restore_recursive_frame",
-            )),
-            Err(err) => hits.push(format!("{} rewire: {err}", f.name)),
-        }
-    }
-    assert!(
-        found >= 1,
-        "harvested eval_frame_with_resume / execute_frame_portal"
-    );
-    assert!(
-        hits.is_empty(),
-        "exception link of the can-raise inlined call must leftover-call \
-         restore_recursive_frame before re-raise: {hits:#?}"
-    );
-}
-
-/// Unique look-inside of `funccall_flat_1` residualizes
-/// `eval_frame_with_resume` even though `execute_frame_portal` is a
-/// jitcode. Isolated BFS from `execute_frame_portal` InlineCalls it;
-/// production BFS reaches `execute_frame_portal` from `funccall_flat_*`
-/// as a `PyFrame` method. Register the method the way `lib.rs` does
-/// (`CallPath::for_impl_method`) and start BFS at `funccall_flat_1`.
-#[test]
-fn harvested_funccall_flat_looks_inside_eval_frame_with_resume() {
-    let rlib = crate::runtime_names::artifacts::MAJIT_RLIB_ULLBC;
-    let object = crate::runtime_names::artifacts::OBJECT_ULLBC;
-    let interpreter = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-    let rlib = crate::test_support::load_ullbc(rlib);
-    let object = crate::test_support::load_ullbc(object);
-    let interpreter = crate::test_support::load_ullbc(interpreter);
-    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        &[rlib, object, interpreter],
-        crate::HostStaticAddrs::default(),
-        &["eval", "pyframe", "function"],
-        &[
-            "eval_frame_with_resume",
-            "execute_frame_portal",
-            "funccall_flat_1",
-        ],
-    )
-    .expect("harvest funccall_flat_1 / execute_frame_portal / eval_frame_with_resume");
-    let _origins =
-        crate::test_support::register_struct_origins_serialized(program.struct_origins.clone());
-    let (funccall_paths, portal_paths, resume_paths, mut cc) =
-        crate::local_crates::with_local_crate_root("pyre_interpreter", || {
-            let mut cc = crate::codewriter::call::CallControl::new();
-            cc.raw_alloc_flavor_structs = program.raw_alloc_flavor_structs.clone();
-            cc.set_known_struct_names(program.known_struct_names.clone());
-            cc.set_struct_fields(program.struct_fields.clone());
-            let mut funccall_paths = Vec::new();
-            let mut portal_paths = Vec::new();
-            let mut resume_paths = Vec::new();
-            for func in &program.functions {
-                let leaf = crate::front::clause_spec::unspecialized_leaf(
-                    func.name.rsplit("::").next().unwrap_or(func.name.as_str()),
-                );
-                let Some(g) = func.lazy_graph().get() else {
-                    eprintln!(
-                        "graphless {} self={:?} module={:?}",
-                        func.name, func.self_ty_root, func.module_path
-                    );
-                    continue;
-                };
-                match func.self_ty_root.as_deref() {
-                    Some(owner) => {
-                        let path = crate::CallPath::for_impl_method(owner, &func.name);
-                        if leaf == "execute_frame_portal" {
-                            portal_paths.push(path.clone());
-                        }
-                        cc.register_function_graph(path, g.clone());
-                    }
-                    None => {
-                        for path in crate::free_function_alias_paths(
-                            &func.name,
-                            &func.module_path,
-                            &program.struct_fields.foreign_callables,
-                        ) {
-                            if leaf == "funccall_flat_1" {
-                                funccall_paths.push(path.clone());
-                            }
-                            if leaf == "eval_frame_with_resume" {
-                                resume_paths.push(path.clone());
-                            }
-                            cc.register_function_graph(path, g.clone());
-                        }
-                    }
-                }
-            }
-            let mut policy = crate::codewriter::policy::DefaultJitPolicy::new();
-            if let Some(root) = funccall_paths.first() {
-                cc.find_helper_graphs(&mut policy, std::slice::from_ref(root));
-            }
-            (funccall_paths, portal_paths, resume_paths, cc)
-        });
-    let mut policy = crate::codewriter::policy::DefaultJitPolicy::new();
-    let config = crate::codewriter::jtransform::GraphTransformConfig::default();
-    let mut funccall_calls_portal = 0usize;
-    let mut portal_calls_resume = 0usize;
-    for f in &program.functions {
-        let leaf = crate::front::clause_spec::unspecialized_leaf(
-            f.name.rsplit("::").next().unwrap_or(f.name.as_str()),
-        );
-        if !matches!(
-            leaf,
-            "eval_frame_with_resume" | "execute_frame_portal" | "funccall_flat_1"
-        ) {
-            continue;
-        }
-        let Some(graph) = f.lazy_graph().get() else {
-            continue;
-        };
-        let unsupported =
-            crate::codewriter::policy::contains_unsupported_variable_type(graph, true, true, true);
-        let look = crate::codewriter::policy::JitPolicy::look_inside_graph(&mut policy, graph);
-        let xf = crate::codewriter::jtransform::Transformer::new(&config)
-            .with_callcontrol(&mut cc)
-            .transform(graph)
-            .graph;
-        let path = match f.self_ty_root.as_deref() {
-            Some(owner) => crate::CallPath::for_impl_method(owner, &f.name),
-            None if f.module_path.is_empty() => crate::CallPath::from_segments([f.name.as_str()]),
-            None => crate::CallPath::from_segments([f.module_path.as_str(), f.name.as_str()]),
-        };
-        eprintln!(
-            "{} self={:?} module={:?} look={look} unsupported={unsupported} candidate={} hints={:?} jit_look_inside={:?} front={:?} xf={:?}",
-            f.name,
-            f.self_ty_root,
-            f.module_path,
-            cc.is_candidate(&path),
-            graph.hints,
-            graph.func.jit_look_inside,
-            leftover_call_summaries(graph),
-            dump_graph_ops(&xf),
-        );
-        let count_xf = |needle: &str| {
-            xf.blocks
-                .iter()
-                .flat_map(|b| b.operations.iter())
-                .filter(|op| match &op.kind {
-                    crate::model::OpKind::InlineCall { jitcode, .. } => {
-                        jitcode.name.contains(needle)
-                    }
-                    crate::model::OpKind::CallResidual { funcptr, .. } => match funcptr {
-                        crate::model::CallFuncPtr::Target(
-                            crate::model::CallTarget::FunctionPath { segments, .. },
-                        ) => segments.iter().any(|s| s.contains(needle)),
-                        crate::model::CallFuncPtr::Target(crate::model::CallTarget::Method {
-                            name,
-                            ..
-                        }) => name.contains(needle),
-                        _ => false,
-                    },
-                    _ => false,
-                })
-                .count()
-        };
-        if leaf == "funccall_flat_1" {
-            funccall_calls_portal += count_xf("execute_frame_portal");
-            funccall_calls_portal += count_xf("eval_frame_with_resume");
-        }
-        if leaf == "execute_frame_portal" {
-            portal_calls_resume += count_xf("eval_frame_with_resume");
-        }
-    }
-    eprintln!(
-        "funccall_paths={funccall_paths:?} portal_paths={portal_paths:?} resume_paths={resume_paths:?} funccall_calls_portal={funccall_calls_portal} portal_calls_resume={portal_calls_resume} resume_candidate={}",
-        resume_paths.iter().any(|path| cc.is_candidate(path))
-    );
-    assert!(!funccall_paths.is_empty(), "harvested funccall_flat_1");
-    assert!(
-        resume_paths.iter().any(|path| cc.is_candidate(path)),
-        "eval_frame_with_resume must be a find_all_graphs candidate from funccall_flat_1"
-    );
-    assert!(
-        portal_calls_resume >= 1 || funccall_calls_portal >= 1,
-        "funccall_flat_1 / execute_frame_portal must look inside eval_frame_with_resume"
+        "eval_frame_plain_with_resume must not residual-call dispatch_frame; look={after_look:?}"
     );
 }
 
@@ -17024,332 +15844,6 @@ fn harvested_set_topframeref_has_no_frame_anchor() {
     assert!(
         hits.is_empty(),
         "harvest leftover FrameAnchor in set_topframeref: {hits:#?}"
-    );
-}
-
-/// `pyframe.py execute_frame` keeps `self` as a GCREF local; gctransform
-/// reloads it after collecting calls. `FrameAnchor` is that reload for
-/// the native interpreter. Unique look-inside residualizes
-/// `frame_anchor_push` (a live depth) and BH of the compiled loop `get`s
-/// a tracing-time shadow-stack index (`set_topframeref` pin).
-fn frame_anchor_forbidden_calls(graph: &crate::model::FunctionGraph) -> Vec<String> {
-    use crate::model::{CallTarget, OpKind};
-    graph
-        .blocks
-        .iter()
-        .flat_map(|block| block.operations.iter())
-        .filter_map(|op| match &op.kind {
-            OpKind::Call {
-                target: CallTarget::FunctionPath { segments, .. },
-                ..
-            } => {
-                let leaf = segments.last().map(String::as_str).unwrap_or("");
-                if matches!(
-                    leaf,
-                    "from_raw" | "frame_anchor_push" | "frame_anchor_live" | "new"
-                ) && segments
-                    .iter()
-                    .any(|s| s.contains("FrameAnchor") || s.contains("frame_anchor"))
-                {
-                    Some(segments.join("::"))
-                } else if matches!(leaf, "frame_anchor_push" | "frame_anchor_live") {
-                    Some(segments.join("::"))
-                } else {
-                    None
-                }
-            }
-            OpKind::Call {
-                target: CallTarget::Method { name, .. },
-                ..
-            } if name == "live" => Some(name.clone()),
-            OpKind::CallResidual {
-                funcptr:
-                    crate::model::CallFuncPtr::Target(CallTarget::FunctionPath { segments, .. }),
-                ..
-            } if segments
-                .iter()
-                .any(|s| s.contains("FrameAnchor") || s.contains("frame_anchor")) =>
-            {
-                Some(segments.join("::"))
-            }
-            _ => None,
-        })
-        .collect()
-}
-
-#[test]
-fn harvested_eval_frame_with_resume_has_no_frame_anchor() {
-    let rlib = crate::runtime_names::artifacts::MAJIT_RLIB_ULLBC;
-    let object = crate::runtime_names::artifacts::OBJECT_ULLBC;
-    let interpreter = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-    let rlib = crate::test_support::load_ullbc(rlib);
-    let object = crate::test_support::load_ullbc(object);
-    let interpreter = crate::test_support::load_ullbc(interpreter);
-    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        &[rlib, object, interpreter],
-        crate::HostStaticAddrs::default(),
-        &["eval"],
-        &["eval_frame_with_resume", "eval_frame_after_enter"],
-    )
-    .expect("harvest eval_frame_with_resume");
-    let _origins =
-        crate::test_support::register_struct_origins_serialized(program.struct_origins.clone());
-    let mut cc = crate::codewriter::call::CallControl::new();
-    cc.raw_alloc_flavor_structs = program.raw_alloc_flavor_structs.clone();
-    cc.set_known_struct_names(program.known_struct_names.clone());
-    cc.set_struct_fields(program.struct_fields.clone());
-    for func in &program.functions {
-        let path = if func.module_path.is_empty() {
-            crate::CallPath::from_segments([func.name.as_str()])
-        } else {
-            crate::CallPath::from_segments([func.module_path.as_str(), func.name.as_str()])
-        };
-        if let Some(graph) = func.lazy_graph().get() {
-            cc.register_function_graph(path, graph.clone());
-        }
-    }
-    let config = crate::codewriter::jtransform::GraphTransformConfig::default();
-    let mut hits: Vec<String> = Vec::new();
-    let mut found = 0usize;
-    for f in &program.functions {
-        let leaf = crate::front::clause_spec::unspecialized_leaf(
-            f.name.rsplit("::").next().unwrap_or(f.name.as_str()),
-        );
-        // `dont_look_inside` still has a front graph; unique look-inside
-        // of `eval_frame_with_resume` folds `we_are_jitted()` and stays
-        // on `eval_frame_after_enter`.
-        if leaf != "eval_frame_with_resume" && leaf != "eval_frame_after_enter" {
-            continue;
-        }
-        let Some(graph) = f.lazy_graph().get() else {
-            continue;
-        };
-        found += 1;
-        let forbidden = frame_anchor_forbidden_calls(graph);
-        let front_cast = leftover_cast_ptr_to_int_summaries(graph);
-        let xf = crate::codewriter::jtransform::Transformer::new(&config)
-            .with_callcontrol(&mut cc)
-            .transform(graph)
-            .graph;
-        let xf_cast = leftover_cast_ptr_to_int_summaries(&xf);
-        if !xf_cast.is_empty() {
-            eprintln!("{} xf_cast={xf_cast:?}", f.name);
-            let ops = dump_graph_ops(&xf);
-            for (i, line) in ops.iter().enumerate() {
-                if line.contains("cast_ptr_to_int") {
-                    let start = i.saturating_sub(6);
-                    eprintln!("CAST context {}..={i}: {:#?}", start, &ops[start..=i]);
-                }
-            }
-        }
-        if !forbidden.is_empty() || !front_cast.is_empty() {
-            hits.push(format!(
-                "{} forbidden={forbidden:?} front_cast={front_cast:?} xf_cast={xf_cast:?}",
-                f.name
-            ));
-        }
-    }
-    assert!(
-        found >= 1,
-        "harvested eval_frame_with_resume, functions={}",
-        program.functions.len()
-    );
-    assert!(
-        hits.is_empty(),
-        "harvest leftover FrameAnchor/CAST in eval_frame_with_resume: {hits:#?}"
-    );
-}
-
-/// Unique look-inside of `execute_frame` from a novable sortkey driver
-/// BH-interprets `frame_dispatch` → `next_instr`. `next_instr` reads
-/// vable `last_instr` off `self`; an empty `args_r` leaves BH `r0 = 0`
-/// and `GETFIELD_VABLE_I` walks a null PyFrame (`JitFrame::resolve`).
-/// `pyframe.py execute_frame` passes the live frame into `dispatch`.
-#[test]
-fn harvested_frame_dispatch_passes_the_frame_ref_to_next_instr() {
-    use crate::model::{CallTarget, FunctionGraph, OpKind, ValueType};
-    fn const_fnaddr_path(
-        graph: &FunctionGraph,
-        var: &crate::flowspace::model::Variable,
-    ) -> Option<String> {
-        graph
-            .blocks
-            .iter()
-            .flat_map(|b| b.operations.iter())
-            .find_map(|op| {
-                if op.result.as_ref() != Some(var) {
-                    return None;
-                }
-                match &op.kind {
-                    OpKind::ConstFnAddr { path, .. } => Some(path.clone()),
-                    _ => None,
-                }
-            })
-    }
-    fn callee_leaf_and_args_r(
-        graph: &FunctionGraph,
-        op: &crate::model::SpaceOperation,
-    ) -> Option<(String, usize)> {
-        match &op.kind {
-            OpKind::InlineCall {
-                jitcode, args_r, ..
-            } => Some((jitcode.name.clone(), args_r.len())),
-            OpKind::CallResidual {
-                funcptr, args_r, ..
-            } => {
-                let name = match funcptr {
-                    crate::model::CallFuncPtr::Target(CallTarget::FunctionPath {
-                        segments,
-                        ..
-                    }) => segments.last().cloned().unwrap_or_default(),
-                    crate::model::CallFuncPtr::Target(CallTarget::Method { name, .. }) => {
-                        name.clone()
-                    }
-                    crate::model::CallFuncPtr::Value(v) => const_fnaddr_path(graph, v)?,
-                    _ => return None,
-                };
-                Some((name, args_r.len()))
-            }
-            OpKind::Call { target, args, .. } => {
-                let leaf = match target {
-                    CallTarget::FunctionPath { segments, .. } => {
-                        segments.last().cloned().unwrap_or_default()
-                    }
-                    CallTarget::Method { name, .. } => name.clone(),
-                    _ => return None,
-                };
-                Some((leaf, args.len()))
-            }
-            _ => None,
-        }
-    }
-    let rlib = crate::runtime_names::artifacts::MAJIT_RLIB_ULLBC;
-    let object = crate::runtime_names::artifacts::OBJECT_ULLBC;
-    let interpreter = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-    let rlib = crate::test_support::load_ullbc(rlib);
-    let object = crate::test_support::load_ullbc(object);
-    let interpreter = crate::test_support::load_ullbc(interpreter);
-    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
-        &[rlib, object, interpreter],
-        crate::HostStaticAddrs::default(),
-        &["eval", "pyframe"],
-        &[
-            "frame_dispatch",
-            "next_instr",
-            "eval_frame_with_resume",
-            "execute_frame_portal",
-            "frame_ptr",
-        ],
-    )
-    .expect("harvest frame_dispatch/next_instr");
-    let _origins =
-        crate::test_support::register_struct_origins_serialized(program.struct_origins.clone());
-    let mut cc = crate::codewriter::call::CallControl::new();
-    cc.raw_alloc_flavor_structs = program.raw_alloc_flavor_structs.clone();
-    cc.set_known_struct_names(program.known_struct_names.clone());
-    cc.set_struct_fields(program.struct_fields.clone());
-    for func in &program.functions {
-        let path = if func.module_path.is_empty() {
-            crate::CallPath::from_segments([func.name.as_str()])
-        } else {
-            crate::CallPath::from_segments([func.module_path.as_str(), func.name.as_str()])
-        };
-        if let Some(graph) = func.lazy_graph().get() {
-            cc.register_function_graph(path, graph.clone());
-        }
-    }
-    let config = crate::codewriter::jtransform::GraphTransformConfig::default();
-    let mut dumps: Vec<String> = Vec::new();
-    let mut next_instr_calls_with_r = 0usize;
-    let mut frame_dispatch_calls_with_r = 0usize;
-    let mut found_frame_dispatch = 0usize;
-    for f in &program.functions {
-        let Some(graph) = f.lazy_graph().get() else {
-            continue;
-        };
-        let leaf = crate::front::clause_spec::unspecialized_leaf(
-            f.name.rsplit("::").next().unwrap_or(f.name.as_str()),
-        );
-        if !matches!(
-            leaf,
-            "frame_dispatch"
-                | "next_instr"
-                | "eval_frame_with_resume"
-                | "execute_frame_portal"
-                | "frame_ptr"
-        ) {
-            continue;
-        }
-        if leaf == "frame_ptr" && !f.name.contains("FrameBox") {
-            continue;
-        }
-        let out = crate::codewriter::jtransform::Transformer::new(&config)
-            .with_callcontrol(&mut cc)
-            .transform(graph);
-        let xf = out.graph;
-        for op in xf.blocks.iter().flat_map(|b| b.operations.iter()) {
-            let Some((name, n_r)) = callee_leaf_and_args_r(&xf, op) else {
-                continue;
-            };
-            if name.contains("next_instr") && n_r >= 1 {
-                next_instr_calls_with_r += 1;
-            }
-            if name.contains("frame_dispatch") && n_r >= 1 {
-                frame_dispatch_calls_with_r += 1;
-            }
-        }
-        if leaf == "frame_dispatch" {
-            found_frame_dispatch += 1;
-            dumps.push(format!("{} ops={:?}", f.name, dump_graph_ops(&xf)));
-        }
-        if leaf == "next_instr" {
-            let has_ref_input = graph
-                .blocks
-                .iter()
-                .flat_map(|b| b.operations.iter())
-                .any(|op| {
-                    matches!(
-                        &op.kind,
-                        OpKind::Input {
-                            name,
-                            ty: ValueType::Ref(Some(root)),
-                            ..
-                        } if name == "self" && root.contains("PyFrame")
-                    )
-                });
-            dumps.push(format!(
-                "{} has_ref_input={has_ref_input} leftover_cast={:?} ops={:?}",
-                f.name,
-                leftover_cast_ptr_to_int_summaries(&xf),
-                dump_graph_ops(&xf)
-            ));
-            assert!(
-                has_ref_input,
-                "next_instr must take the frame as a Ref inputarg: {dumps:#?}"
-            );
-        }
-        if leaf == "eval_frame_with_resume" || leaf == "execute_frame_portal" || leaf == "frame_ptr"
-        {
-            dumps.push(format!(
-                "{} leftover_cast={:?} ops={:?}",
-                f.name,
-                leftover_cast_ptr_to_int_summaries(&xf),
-                dump_graph_ops(&xf)
-            ));
-        }
-    }
-    assert!(
-        found_frame_dispatch >= 1,
-        "harvested frame_dispatch, functions={}: {dumps:#?}",
-        program.functions.len()
-    );
-    assert!(
-        next_instr_calls_with_r >= 1,
-        "frame_dispatch must pass a Ref self into next_instr: {dumps:#?}"
-    );
-    assert!(
-        frame_dispatch_calls_with_r >= 1,
-        "eval_frame_with_resume must pass a Ref frame into frame_dispatch: {dumps:#?}"
     );
 }
 
@@ -20766,6 +19260,10 @@ fn harvested_value_type_kind(ty: &ValueType) -> char {
 }
 
 fn harvested_var_kind(graph: &FunctionGraph, var: &Variable) -> char {
+    harvested_var_kind_depth(graph, var, 0)
+}
+
+fn harvested_var_kind_depth(graph: &FunctionGraph, var: &Variable, depth: u32) -> char {
     match FunctionGraph::concretetype_of(var) {
         crate::codewriter::type_state::ConcreteType::Signed => return 'i',
         crate::codewriter::type_state::ConcreteType::GcRef => return 'r',
@@ -20787,6 +19285,39 @@ fn harvested_var_kind(graph: &FunctionGraph, var: &Variable) -> char {
                 OpKind::ConstFloat(_) => 'f',
                 _ => '?',
             };
+        }
+    }
+    if depth >= 8 {
+        return '?';
+    }
+    for block in &graph.blocks {
+        let Some(slot) = block.inputargs.iter().position(|a| a == var) else {
+            continue;
+        };
+        let mut incoming: Option<char> = None;
+        let mut saw = false;
+        for pred in &graph.blocks {
+            for exit in &pred.exits {
+                if exit.target != block.id {
+                    continue;
+                }
+                let Some(arg) = exit.args.get(slot) else {
+                    continue;
+                };
+                let k = match arg {
+                    LinkArg::Value(src) => harvested_var_kind_depth(graph, src, depth + 1),
+                    LinkArg::Const(_) => '?',
+                };
+                saw = true;
+                match incoming {
+                    None => incoming = Some(k),
+                    Some(prev) if prev == k => {}
+                    Some(_) => return '?',
+                }
+            }
+        }
+        if saw {
+            return incoming.unwrap_or('?');
         }
     }
     '?'
@@ -20853,28 +19384,21 @@ fn harvested_w_dict_delitem_index_of_keeps_object_key_pointer() {
             }
         }
         if leaf.contains("object_key_for_checked") {
-            let mut news_object_key = false;
             for op in graph.blocks.iter().flat_map(|block| &block.operations) {
-                match &op.kind {
-                    OpKind::New { owner } if owner.ends_with("ObjectKey") => {
-                        news_object_key = true;
-                    }
-                    OpKind::FieldWrite { field, .. } => {
-                        assert!(
-                            !field.name.contains("__pos_0.hash")
-                                && !field.name.contains("__pos_0.obj"),
-                            "{} must not inline ObjectKey into Result (`lltype.GcStruct` / `backendopt/malloc.py`); field={}",
-                            f.name,
-                            field.name
-                        );
-                    }
-                    _ => {}
+                if let OpKind::FieldWrite { field, .. } = &op.kind {
+                    assert!(
+                        !field.name.contains("__pos_0.hash") && !field.name.contains("__pos_0.obj"),
+                        "{} must not inline ObjectKey into Result (`lltype.GcStruct` / `backendopt/malloc.py`); field={}",
+                        f.name,
+                        field.name
+                    );
                 }
             }
             assert!(
-                news_object_key,
-                "{} must materialize ObjectKey (`backendopt/malloc.py`)",
-                f.name
+                !graph.blocks.iter().flat_map(|block| &block.operations).any(
+                    |op| matches!(&op.kind, OpKind::New { owner, .. } if owner.ends_with("ObjectKey"))
+                ),
+                "ObjectKey is a pointer wrapper and has no allocation"
             );
         }
         if !leaf.contains("w_dict_delitem_object_strategy_checked") {
@@ -20909,8 +19433,8 @@ fn harvested_w_dict_delitem_index_of_keeps_object_key_pointer() {
 }
 
 /// `W_ListObject.int_items` is the inlined `IntArray` STRUCT (`rlist.py`
-/// LIST length / items). `malloc_ptr_field_spelling` is the Result-payload
-/// path (`register_ref_enum_instantiation_rows`); a nested field still
+/// LIST length / items). A Result payload is a `Ptr`
+/// (`register_ref_enum_instantiation_rows`); a nested field still
 /// inlines so `fielddescrof` can `getattr` `int_items.len`.
 #[test]
 fn harvested_w_list_int_items_is_inlined_int_array() {

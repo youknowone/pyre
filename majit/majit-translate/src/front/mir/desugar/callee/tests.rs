@@ -1,6 +1,7 @@
 use super::{
     FnPtrFamily, collect_fnptr_family_inputs, discover_fnptr_field_families, fn_ptr_family_for,
-    profilefunc_graphs_for_call, publish_fnptr_field_families_across, resolve_fnptr_field_families,
+    operand_reads_family_field, profilefunc_graphs_for_call, publish_fnptr_field_families_across,
+    resolve_fnptr_field_families,
 };
 
 use majit_charon_reader::Llbc;

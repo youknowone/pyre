@@ -14276,7 +14276,7 @@ fn is_exception_tail_cleanup(kind: &OpKind) -> bool {
 }
 
 /// `std::mem::forget` after an explicit `release_recursive_frame`
-/// (`eval_frame_with_resume_pinned`). The token is an INT leftover;
+/// (`eval_frame_plain_with_resume`). The token is an INT leftover;
 /// forget only suppresses the native Drop of `RecursionDepthGuard`.
 fn is_mem_forget(kind: &OpKind) -> bool {
     matches!(
@@ -14336,9 +14336,10 @@ fn forwards_to_returnblock_inner(
                 || is_mem_forget(&op.kind)
         };
         // Same-block trailing finally after the Result producer
-        // (`eval_frame_with_resume`: leftover `restore_recursive_frame`
-        // after `eval_frame_after_enter`). Subsequent hops skip the
-        // producer (`current != block`); collect those ops here so the
+        // (`eval_frame_plain_with_resume`: leftover
+        // `restore_recursive_frame` after `dispatch_frame`). Subsequent
+        // hops skip the producer (`current != block`); collect those ops
+        // here so the
         // raise edge still runs them (`exceptiontransform.py`
         // `create_exception_handling`).
         if current == block && past_bracket_closes {
@@ -17058,7 +17059,7 @@ fn rewire_merged_target(
             let from_residual = producing_op(graph, result).is_some_and(is_from_residual_call);
             // Collect before remint: the walk keys off the Result
             // producer. A direct can-raise whose normal continuation
-            // still runs a frame-exit cleanup (`eval_frame_after_enter`
+            // still runs a frame-exit cleanup (`dispatch_frame`
             // then leftover `restore_recursive_frame`) must replay that
             // cleanup on the exception link
             // (`exceptiontransform.py` `create_exception_handling`,
@@ -19548,7 +19549,7 @@ mod tail_forward_close_tests {
 
     /// `saved_depth, accounted = slots(); r = f(); restore(saved_depth, accounted); return r`
     /// — the restore sits in the producer block after the call
-    /// (`eval_frame_with_resume`). The raise edge must still run it
+    /// (`eval_frame_plain_with_resume`). The raise edge must still run it
     /// (`pyframe.py execute_frame` finally).
     #[test]
     fn a_same_block_release_recursive_frame_replays_on_the_raise_edge() {
@@ -19629,7 +19630,7 @@ mod tail_forward_close_tests {
     }
 
     /// `r = f();` and a sibling arm join a merged continue that leftover-calls
-    /// `restore_recursive_frame` then returns (`eval_frame_with_resume` labeled
+    /// `restore_recursive_frame` then returns (`eval_frame_plain_with_resume` labeled
     /// `'body` break). The remint exception link still runs the leftover.
     #[test]
     fn a_merged_continue_release_recursive_frame_replays_on_the_raise_edge() {

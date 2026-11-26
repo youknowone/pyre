@@ -45515,7 +45515,7 @@ mod tests {
             RewriteResult::Replace(ops) => matches!(
                 ops.as_slice(),
                 [SpaceOperation {
-                    kind: OpKind::New { owner: allocated },
+                    kind: OpKind::New { owner: allocated, .. },
                     ..
                 }] if allocated == owner
             ),
@@ -45593,7 +45593,7 @@ mod tests {
                 ops.as_slice(),
                 [SpaceOperation {
                     result: Some(result),
-                    kind: OpKind::New { owner: allocated },
+                    kind: OpKind::New { owner: allocated, .. },
                 }] if result == &result_var && allocated == owner
             ),
             "expected New of {owner}, ops={ops:?}"
