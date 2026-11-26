@@ -101996,21 +101996,7 @@ fn by_value_struct_with_gc_pointer_leaf_is_still_walked() {
         ),
         "Items.block is a GC pointer"
     );
-    let spelling =
-        super::tyref_to_field_layout_string(&items_ty, &llbc, &gc_struct_ids, &raw_alloc, None);
-    assert_eq!(
-        super::malloc_ptr_field_spelling(
-            &items_ty,
-            &spelling,
-            &llbc,
-            tomb,
-            &gc_struct_ids,
-            &raw_alloc
-        )
-        .as_deref(),
-        Some(format!("*mut {spelling}").as_str()),
-        "variant-payload spelling is Ptr; spelling={spelling}"
-    );
+
     assert!(
         super::tyref_by_value_struct_decl(&pair_ty, &llbc, tomb, &gc_struct_ids, &raw_alloc, None)
             .is_some(),

@@ -1987,6 +1987,37 @@ fn inline_by_value_variant_layout(
     ) else {
         return InlineByValueVariantLayoutResult::NotByValueStruct;
     };
+    // A one-word transparent pointer wrapper is not a by-value struct:
+    // intern falls through to `positional_field_type`.
+    if nested.is_repr_transparent() {
+        let unique_field_is_pointer = unique_nonzst_field(nested, llbc)
+            .and_then(|(index, _)| {
+                let TypeDeclKind::Struct(fields) = &nested.kind else {
+                    return None;
+                };
+                let field = fields.get(index)?;
+                tyref_node(&field.ty, llbc)
+            })
+            .is_some_and(|node| {
+                one_level_pointer_pointee(node, llbc).is_some()
+                    || type_node_is_mut_ref(node, llbc)
+                    || type_node_shared_ref_pointee(node, llbc).is_some()
+                    || type_node_is_thin_box(node, llbc)
+            });
+        if tyref_one_word_handle_payload_field(payload_ty, llbc, tombstoned).is_some()
+            || transparent_handle_field_spelling(
+                payload_ty,
+                llbc,
+                tombstoned,
+                gc_struct_ids,
+                raw_alloc_flavor_structs,
+            )
+            .is_some()
+            || unique_field_is_pointer
+        {
+            return InlineByValueVariantLayoutResult::NotByValueStruct;
+        }
+    }
     let raw_payload = tyref_node(payload_ty, llbc)
         .and_then(|node| strip_ty_indirections(node, llbc))
         .and_then(|node| {
@@ -5941,15 +5972,18 @@ impl<'l> CrateLowering<'l> {
                 );
             }
         }
-        let Some(mut body) = body else {
+        let Some(body) = body else {
             skipped
                 .borrow_mut()
                 .push((req.leaf, "no substituted unstructured body".into()));
             return None;
         };
-        clear_unreachable_blocks(llbc, &mut body);
-        elaborate_explicit_root_closes(llbc, &mut body, &|reg| regular_call_name_path(reg, llbc));
-        elaborate_vec_drops(llbc, &mut body);
+        // `FunctionDesc.cachedgraph` is the same graph `make_jitcodes`
+        // reads. `ShadowStackFrameworkGCTransformer.push_roots` runs on
+        // that graph after `inline.auto_inline_graphs`, so the copy is
+        // prepared the same way as the template
+        // (`prepare_fun_decl_unstructured`).
+        let body = prepare_unstructured_body(llbc, fd, body, &self.state.always_inline);
         let signature = crate::front::clause_spec::substituted_signature(
             &fd.signature,
             llbc,
@@ -6457,15 +6491,27 @@ fn prepare_fun_decl_unstructured(
     fd: &FunDecl,
     always_inline: &std::collections::HashSet<String>,
 ) -> Result<Unstructured, DeclBuildError> {
-    let Some(mut body) = unstructured_body_for_decl(llbc, fd) else {
+    let Some(body) = unstructured_body_for_decl(llbc, fd) else {
         return Err(DeclBuildError::NoBody);
     };
+    Ok(prepare_unstructured_body(llbc, fd, body, always_inline))
+}
+
+/// [`prepare_fun_decl_unstructured`] over an already-projected body.
+/// `FunctionDesc.cachedgraph` copies use this so a specialized graph
+/// loses its root bracket the same way the template does.
+fn prepare_unstructured_body(
+    llbc: &Llbc,
+    fd: &FunDecl,
+    mut body: Unstructured,
+    always_inline: &std::collections::HashSet<String>,
+) -> Unstructured {
     clear_unreachable_blocks(llbc, &mut body);
     elaborate_explicit_root_closes(llbc, &mut body, &|reg| regular_call_name_path(reg, llbc));
     elaborate_moved_out_drops(llbc, &mut body);
-    Ok(shadow_stack_erase::erase_or_keep(fd, body, llbc, &|cfd| {
+    shadow_stack_erase::erase_or_keep(fd, body, llbc, &|cfd| {
         crate::front::llbc_hints::fun_decl_has_harvested_hint(llbc, cfd, always_inline)
-    }))
+    })
 }
 
 /// A declaration's crate-stripped module path and bare leaf name. Each
