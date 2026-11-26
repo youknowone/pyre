@@ -6741,6 +6741,135 @@ mod portal_driver_tests {
         );
     }
 
+    /// Autoreds split portal whose loop-exit returns an unsigned formal.
+    /// `rewrite_jit_merge_point` must plant `portal_runner` with
+    /// `PORTALFUNC.RESULT` (`ValueType::Unsigned`), not the kind floor
+    /// `ValueType::Int`.
+    #[test]
+    fn rewritten_origportal_runner_call_keeps_unsigned_result() {
+        use crate::codewriter::type_state::ConcreteType;
+        use crate::flowspace::model::Variable;
+        use crate::model::Link;
+
+        let mut call_control = call::CallControl::new();
+        let portal = CallPath::from_segments(["builtins", "tuple_hash_portal"]);
+        let runner = CallPath::from_segments(["eval", "ll_tuple_hash_portal_runner_shim"]);
+
+        let mut graph = FunctionGraph::new("builtins::tuple_hash_portal");
+        let receiver = Variable::named("driver");
+        let w_type = Variable::named("w_type");
+        let w_tuple = Variable::named("w_tuple");
+        let acc = Variable::named("acc");
+        FunctionGraph::set_concretetype_of_inline(&receiver, ConcreteType::GcRef);
+        FunctionGraph::set_concretetype_of_inline(&w_type, ConcreteType::GcRef);
+        FunctionGraph::set_concretetype_of_inline(&w_tuple, ConcreteType::GcRef);
+        FunctionGraph::set_concretetype_of_inline(&acc, ConcreteType::Signed);
+        FunctionGraph::set_concretetype_of_inline(
+            &graph.block(graph.returnblock).inputargs[0],
+            ConcreteType::Signed,
+        );
+        graph.block_mut(graph.startblock).inputargs =
+            vec![w_type.clone(), w_tuple.clone(), acc.clone()];
+        graph
+            .block_mut(graph.startblock)
+            .operations
+            .push(SpaceOperation {
+                result: Some(acc.clone()),
+                kind: OpKind::Input {
+                    name: "acc".into(),
+                    ty: ValueType::Unsigned,
+                    class_root: None,
+                    param: None,
+                },
+            });
+        graph
+            .block_mut(graph.startblock)
+            .operations
+            .push(SpaceOperation {
+                result: Some(receiver.clone()),
+                kind: OpKind::ConstRefNull,
+            });
+        graph
+            .block_mut(graph.startblock)
+            .operations
+            .push(SpaceOperation {
+                result: None,
+                kind: OpKind::Call {
+                    target: CallTarget::method(
+                        "jit_merge_point",
+                        Some("TupleHashJitDriver".into()),
+                    ),
+                    args: crate::model::call_args(vec![receiver, w_type.clone()]),
+                    result_ty: ValueType::Void,
+                },
+            });
+        graph.block_mut(graph.startblock).exits = vec![
+            Link::from_variables(
+                &graph,
+                vec![w_type.clone(), w_tuple.clone(), acc.clone()],
+                graph.startblock,
+                None,
+            ),
+            Link::from_variables(&graph, vec![acc], graph.returnblock, None),
+        ];
+        call_control.register_function_graph(portal.clone(), graph);
+        call_control.register_function_graph(
+            runner.clone(),
+            return_graph("ll_tuple_hash_portal_runner_shim"),
+        );
+
+        let config = pipeline::PipelineConfig {
+            transform: GraphTransformConfig::default(),
+            jit_drivers: vec![pipeline::JitDriverSpec {
+                portal: portal.clone(),
+                portal_runner: Some(runner.clone()),
+                greens: vec!["w_type".into()],
+                reds: vec![],
+                green_kinds: vec![majit_ir::Type::Ref],
+                red_kinds: vec![],
+                autoreds: true,
+                virtualizables: vec![],
+                red_types: vec![],
+                split_portal: true,
+                extends: None,
+            }],
+            register_trait_families: Vec::new(),
+            helper_graphs: Vec::new(),
+            builtin_graphs: Vec::new(),
+        };
+        register_configured_jitdrivers(
+            &mut call_control,
+            &config.jit_drivers,
+            &config.transform.jitdriver_receiver_roots,
+        );
+        crate::codewriter::support::rewrite_jit_merge_points(
+            &mut call_control,
+            &config.transform.jitdriver_receiver_roots,
+        );
+
+        let result_ty = call_control
+            .function_graphs()
+            .get(&portal)
+            .expect("origportal remains")
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .find_map(|op| match &op.kind {
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    result_ty,
+                    ..
+                } if segments.as_slice() == runner.segments.as_slice() => Some(result_ty.clone()),
+                _ => None,
+            })
+            .expect("origportal's planted portal_runner Call");
+        assert_eq!(
+            result_ty,
+            ValueType::Unsigned,
+            "portal_runner Call must carry PORTALFUNC.RESULT, got {result_ty:?}"
+        );
+    }
+
     #[test]
     fn a_function_without_extends_keeps_its_own_graph() {
         let portal = CallPath::from_segments(["a", "portal"]);
