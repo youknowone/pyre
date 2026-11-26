@@ -8269,10 +8269,9 @@ enum ByValueStructShape<'l> {
 ///
 /// The "materialize, do not inline" rule (`backendopt/malloc.py`) applies
 /// only where a by-value struct is a separate value — an enum variant
-/// payload passed by reference to a call (`malloc_ptr_field_spelling`,
-/// [`expand_inline_field`]'s variant-payload branch). A declared
-/// `lltype.GcStruct` still inlines as the first field of another
-/// GcStruct (`rclass` `super`).
+/// payload passed by reference to a call ([`expand_inline_field`]'s
+/// variant-payload branch). A declared `lltype.GcStruct` still inlines
+/// as the first field of another GcStruct (`rclass` `super`).
 ///
 /// A transparent GC handle's field-row spelling is that pointer
 /// ([`transparent_handle_field_spelling`]). A one-word std handle that
@@ -8463,47 +8462,6 @@ fn tyref_by_value_struct_shape<'l>(
         return ByValueStructShape::NotInline;
     }
     ByValueStructShape::Struct(td)
-}
-
-/// Field spelling of a named struct that is not an inlined `lltype.Struct`.
-///
-/// `backendopt/malloc.py` materializes it (`New` + `setfield`); the
-/// containing struct holds a `Ptr` (`descr.py` `get_type_flag` of a Ptr).
-/// A declared `lltype.GcStruct` still inlines as `rclass` `super`.
-pub(in crate::front::mir) fn malloc_ptr_field_spelling(
-    ty: &TyRef,
-    by_value_spelling: &str,
-    llbc: &Llbc,
-    tombstoned: &std::collections::HashSet<String>,
-    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
-    raw_alloc_flavor_structs: &std::collections::HashSet<String>,
-) -> Option<String> {
-    let spelling = by_value_spelling.trim();
-    if spelling.is_empty() || spelling.starts_with('*') || spelling.starts_with('&') {
-        return None;
-    }
-    let td = tyref_by_value_struct_decl(
-        ty,
-        llbc,
-        tombstoned,
-        gc_struct_ids,
-        raw_alloc_flavor_structs,
-        None,
-    )?;
-    if gc_struct_ids.contains(&struct_id_for_type_decl(td)) {
-        return None;
-    }
-    if !struct_decl_has_gc_pointer_leaf(
-        td,
-        ty,
-        llbc,
-        tombstoned,
-        gc_struct_ids,
-        raw_alloc_flavor_structs,
-    ) {
-        return None;
-    }
-    Some(format!("*mut {spelling}"))
 }
 
 /// By-value ADT after leaving `Ref` and `RawPtr` in place.
@@ -9215,14 +9173,16 @@ pub(in crate::front::mir) fn expand_inline_field(
                 if leaves.is_empty() {
                     return crate::model::InlineFieldShape::NotInline;
                 }
-                return crate::model::InlineFieldShape::Inline(crate::model::InlineStructExpansion {
-                    offset_zero: Some(spec.payload_offset == 0),
-                    offset: spec.payload_offset,
-                    size,
-                    align,
-                    owner_is_gc: spec.owner_is_gc,
-                    leaves,
-                });
+                return crate::model::InlineFieldShape::Inline(
+                    crate::model::InlineStructExpansion {
+                        offset_zero: Some(spec.payload_offset == 0),
+                        offset: spec.payload_offset,
+                        size,
+                        align,
+                        owner_is_gc: spec.owner_is_gc,
+                        leaves,
+                    },
+                );
             }
         }
     }
@@ -9303,24 +9263,46 @@ pub(in crate::front::mir) fn inline_struct_field_leaves_for_ty(
                 Some(_) => Some(false),
                 None => None,
             };
-            let (size, align) = type_decl_size_align(nested, llbc).unwrap_or((0, 0));
             let owner_id = struct_id_for_type_decl(td);
             let owner_is_gc = struct_id_is_declared_gc(gc_struct_ids, owner_id, owner);
+            let leaves = collect_by_value_struct_leaves(
+                nested,
+                field_ty,
+                llbc,
+                tombstoned,
+                gc_struct_ids,
+                raw_alloc_flavor_structs,
+                struct_fields,
+            );
+            // Missing nested size/align is fail-closed, except a generic
+            // instantiation already published by
+            // `register_foreign_generic_struct_instantiation_rows`: the
+            // suffix is a class-root paint (`type_decl_by_owner_root` /
+            // `strip_generic_args`), and Charon records layout on the
+            // unsuffixed template.
+            let registered_instantiation = majit_ir::descr::strip_generic_args(owner).as_ref()
+                != owner
+                && struct_fields.is_some_and(|reg| reg.fields.contains_key(owner));
+            let (size, align) = match type_decl_size_align(nested, llbc) {
+                Some(pair) => pair,
+                None if registered_instantiation => {
+                    let size = leaves
+                        .iter()
+                        .map(|leaf| leaf.offset + leaf.size)
+                        .max()
+                        .unwrap_or(0);
+                    let align = leaves.iter().map(|leaf| leaf.align).max().unwrap_or(1);
+                    (size, align)
+                }
+                None => return crate::model::InlineFieldShape::Unknown,
+            };
             crate::model::InlineFieldShape::Inline(crate::model::InlineStructExpansion {
                 offset_zero,
                 offset: offset.unwrap_or(0),
                 size,
                 align,
                 owner_is_gc,
-                leaves: collect_by_value_struct_leaves(
-                    nested,
-                    field_ty,
-                    llbc,
-                    tombstoned,
-                    gc_struct_ids,
-                    raw_alloc_flavor_structs,
-                    struct_fields,
-                ),
+                leaves,
             })
         }
     }

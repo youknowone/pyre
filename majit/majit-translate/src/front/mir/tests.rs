@@ -76881,8 +76881,15 @@ fn by_value_struct_with_gc_pointer_leaf_is_still_walked() {
     let gc_struct_ids = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
     let raw_alloc = std::collections::HashSet::<String>::new();
     assert!(
-        super::tyref_by_value_struct_decl(&items_ty, &llbc, tomb, &gc_struct_ids, &raw_alloc)
-            .is_some(),
+        super::tyref_by_value_struct_decl(
+            &items_ty,
+            &llbc,
+            tomb,
+            &gc_struct_ids,
+            &raw_alloc,
+            None,
+        )
+        .is_some(),
         "a by-value named struct inlines even with a GC-pointer leaf"
     );
     assert!(
@@ -76895,23 +76902,8 @@ fn by_value_struct_with_gc_pointer_leaf_is_still_walked() {
         ),
         "Items.block is a GC pointer"
     );
-    let spelling =
-        super::tyref_to_field_layout_string(&items_ty, &llbc, &gc_struct_ids, &raw_alloc);
-    assert_eq!(
-        super::malloc_ptr_field_spelling(
-            &items_ty,
-            &spelling,
-            &llbc,
-            tomb,
-            &gc_struct_ids,
-            &raw_alloc
-        )
-        .as_deref(),
-        Some(format!("*mut {spelling}").as_str()),
-        "variant-payload spelling is Ptr; spelling={spelling}"
-    );
     assert!(
-        super::tyref_by_value_struct_decl(&pair_ty, &llbc, tomb, &gc_struct_ids, &raw_alloc)
+        super::tyref_by_value_struct_decl(&pair_ty, &llbc, tomb, &gc_struct_ids, &raw_alloc, None)
             .is_some(),
         "an ordinary multi-word by-value struct is still walked as an inlined STRUCT"
     );
