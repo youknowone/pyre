@@ -1325,45 +1325,7 @@ struct IntBoundInner {
     value: std::cell::RefCell<IntBound>,
 }
 
-/// Freed `IntBoundInner` blocks kept for the next `IntBoundRc::new`.
-///
-/// Allocator-level only: a block is handed out uninitialised and is written
-/// in full by `IntBoundRc::new`, so no bound, count or identity survives in
-/// it. Per thread because `IntBoundRc` is `!Send` (its count is a `Cell`).
-/// Stand-in for the nursery bump behind `IntBound.__init__`.
-struct IntBoundFreeList {
-    blocks: std::cell::RefCell<Vec<std::ptr::NonNull<IntBoundInner>>>,
-    /// Blocks handed out again since the last [`take_reused_int_bound_cells`].
-    reused: std::cell::Cell<usize>,
-}
-
-/// Upper bound on cached blocks; past it a freed block goes back to the
-/// process allocator.
-const INT_BOUND_FREE_LIST_CAP: usize = 1024;
-
-thread_local! {
-    static INT_BOUND_FREE_LIST: IntBoundFreeList = const {
-        IntBoundFreeList {
-            blocks: std::cell::RefCell::new(Vec::new()),
-            reused: std::cell::Cell::new(0),
-        }
-    };
-}
-
 fn alloc_int_bound_inner() -> std::ptr::NonNull<IntBoundInner> {
-    let reused = INT_BOUND_FREE_LIST
-        .try_with(|list| {
-            let block = list.blocks.borrow_mut().pop();
-            if block.is_some() {
-                list.reused.set(list.reused.get() + 1);
-            }
-            block
-        })
-        .ok()
-        .flatten();
-    if let Some(block) = reused {
-        return block;
-    }
     let layout = std::alloc::Layout::new::<IntBoundInner>();
     let base = unsafe { std::alloc::alloc(layout) }.cast::<IntBoundInner>();
     assert!(!base.is_null(), "IntBoundInner alloc failed");
@@ -1371,30 +1333,8 @@ fn alloc_int_bound_inner() -> std::ptr::NonNull<IntBoundInner> {
 }
 
 fn free_int_bound_inner(p: std::ptr::NonNull<IntBoundInner>) {
-    let kept = INT_BOUND_FREE_LIST
-        .try_with(|list| {
-            let mut blocks = list.blocks.borrow_mut();
-            if blocks.len() < INT_BOUND_FREE_LIST_CAP {
-                blocks.push(p);
-                true
-            } else {
-                false
-            }
-        })
-        .unwrap_or(false);
-    if !kept {
-        let layout = std::alloc::Layout::new::<IntBoundInner>();
-        unsafe { std::alloc::dealloc(p.as_ptr().cast(), layout) };
-    }
-}
-
-/// Number of `IntBoundRc` cells served from the free list since the last
-/// call, reset to zero. The optimizer charges their translated size to the
-/// host decay clock.
-pub fn take_reused_int_bound_cells() -> usize {
-    INT_BOUND_FREE_LIST
-        .try_with(|list| list.reused.replace(0))
-        .unwrap_or(0)
+    let layout = std::alloc::Layout::new::<IntBoundInner>();
+    unsafe { std::alloc::dealloc(p.as_ptr().cast(), layout) };
 }
 
 impl IntBoundRc {
@@ -2770,21 +2710,5 @@ mod tests {
         assert_eq!(b.borrow().lower, 3);
         let c = IntBoundRc::new(IntBound::unbounded());
         assert!(!IntBoundRc::ptr_eq(&a, &c));
-    }
-
-    #[test]
-    fn freed_int_bound_block_is_reused_and_counted() {
-        let _ = take_reused_int_bound_cells();
-        let a = IntBoundRc::new(IntBound::from_constant(3));
-        let pa = IntBoundRc::as_ptr(&a);
-        drop(a);
-        let b = IntBoundRc::new(IntBound::unbounded());
-        assert_eq!(IntBoundRc::as_ptr(&b), pa);
-        assert!(!b.borrow().is_constant());
-        assert_eq!(take_reused_int_bound_cells(), 1);
-        let b_clone = b.clone();
-        drop(b_clone);
-        let c = IntBoundRc::new(IntBound::unbounded());
-        assert_ne!(IntBoundRc::as_ptr(&c), IntBoundRc::as_ptr(&b));
     }
 }
