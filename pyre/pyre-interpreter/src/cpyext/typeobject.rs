@@ -3638,14 +3638,6 @@ fn keyword_pairs_from_arguments(
     Ok(keywords)
 }
 
-fn pinned_positionals(args: &crate::argument::Arguments) -> Vec<PyObjectRef> {
-    let roots = pyre_object::gc_roots::push_roots();
-    let base = roots.pin_roots(&args.arguments_w);
-    (0..args.arguments_w.len())
-        .map(|i| pyre_object::gc_roots::shadow_stack_get(base + i))
-        .collect()
-}
-
 /// `slot_tp_new` — `cls.__new__(cls, *args, **kwds)`.
 fn slot_new(slot: *const c_void, args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
     let cls = args[0];
@@ -3661,8 +3653,15 @@ fn slot_new_args(
 ) -> Result<PyObjectRef, crate::PyError> {
     let roots = pyre_object::gc_roots::push_roots();
     let cls_slot = roots.pin_roots(&[cls]);
-    let positional = pinned_positionals(args);
+    // Positionals stay livevars across `keyword_pairs_from_arguments`
+    // (`framework.py` `push_roots` / `pop_roots`): its `pin_roots` is a
+    // safepoint. A helper that copies then pops would hand back pre-move words.
+    let pos_base = roots.pin_roots(&args.arguments_w);
+    let npos = args.arguments_w.len();
     let keywords = keyword_pairs_from_arguments(args)?;
+    let positional: Vec<PyObjectRef> = (0..npos)
+        .map(|i| pyre_object::gc_roots::shadow_stack_get(pos_base + i))
+        .collect();
     slot_new_kw(
         slot,
         pyre_object::gc_roots::shadow_stack_get(cls_slot),
@@ -3706,8 +3705,15 @@ fn slot_init_args(
 ) -> Result<PyObjectRef, crate::PyError> {
     let roots = pyre_object::gc_roots::push_roots();
     let self_slot = roots.pin_roots(&[w_self]);
-    let positional = pinned_positionals(args);
+    // Positionals stay livevars across `keyword_pairs_from_arguments`
+    // (`framework.py` `push_roots` / `pop_roots`): its `pin_roots` is a
+    // safepoint. A helper that copies then pops would hand back pre-move words.
+    let pos_base = roots.pin_roots(&args.arguments_w);
+    let npos = args.arguments_w.len();
     let keywords = keyword_pairs_from_arguments(args)?;
+    let positional: Vec<PyObjectRef> = (0..npos)
+        .map(|i| pyre_object::gc_roots::shadow_stack_get(pos_base + i))
+        .collect();
     slot_init_kw(
         slot,
         pyre_object::gc_roots::shadow_stack_get(self_slot),
@@ -3764,8 +3770,15 @@ fn slot_call_args(
 ) -> Result<PyObjectRef, crate::PyError> {
     let roots = pyre_object::gc_roots::push_roots();
     let self_slot = roots.pin_roots(&[w_self]);
-    let positional = pinned_positionals(args);
+    // Positionals stay livevars across `keyword_pairs_from_arguments`
+    // (`framework.py` `push_roots` / `pop_roots`): its `pin_roots` is a
+    // safepoint. A helper that copies then pops would hand back pre-move words.
+    let pos_base = roots.pin_roots(&args.arguments_w);
+    let npos = args.arguments_w.len();
     let keywords = keyword_pairs_from_arguments(args)?;
+    let positional: Vec<PyObjectRef> = (0..npos)
+        .map(|i| pyre_object::gc_roots::shadow_stack_get(pos_base + i))
+        .collect();
     slot_call_kw(
         slot,
         pyre_object::gc_roots::shadow_stack_get(self_slot),
@@ -3797,12 +3810,25 @@ fn slot_call_kw(
     // over without `PY_VECTORCALL_ARGUMENTS_OFFSET`, the bit a caller sets only
     // to lend the callee the slot in front of the vector.
     //
-    // `as_pyobj` may allocate a mirror, so `w_self` stays a livevar
-    // (`framework.py` `push_roots` / `pop_roots`) and is reloaded into
-    // `call_cfunction`.
+    // `as_pyobj` may allocate a mirror, so `w_self` and the positional and
+    // keyword values stay livevars (`framework.py` `push_roots` / `pop_roots`)
+    // and are reloaded into `call_cfunction`. Pin order matches
+    // `call_cfunction_in_class`.
     let roots = pyre_object::gc_roots::push_roots();
     let self_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = roots.pin_root(w_self);
+    for &argument in positional {
+        let _ = roots.pin_root(argument);
+    }
+    for (_, value) in keywords {
+        let _ = roots.pin_root(*value);
+    }
+    let keys_base = pyre_object::gc_roots::shadow_stack_len();
+    for (key, _) in keywords {
+        let _ = roots.pin_root(*key);
+    }
+    let npos = positional.len();
+    let nkw = keywords.len();
     let vectorcall = unsafe {
         super::object::vectorcall_function(pyobject::as_pyobj(
             pyre_object::gc_roots::shadow_stack_get(self_slot),
@@ -3820,6 +3846,17 @@ fn slot_call_kw(
                 | super::methodobject::MethFlags::METH_KEYWORDS,
         ),
     };
+    let positional: Vec<PyObjectRef> = (0..npos)
+        .map(|i| pyre_object::gc_roots::shadow_stack_get(self_slot + 1 + i))
+        .collect();
+    let keywords: Vec<(PyObjectRef, PyObjectRef)> = (0..nkw)
+        .map(|i| {
+            (
+                pyre_object::gc_roots::shadow_stack_get(keys_base + i),
+                pyre_object::gc_roots::shadow_stack_get(self_slot + 1 + npos + i),
+            )
+        })
+        .collect();
     super::call_cfunction(
         function,
         flags,
