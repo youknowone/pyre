@@ -2574,6 +2574,19 @@ fn run_erase_walk(cx: &mut EraseWalk<'_>) -> Result<(), Refusal> {
                     // erasing another region.
                     let effect =
                         resolved_callee_effect(call, llbc, &|id| callee_effect_of(llbc, id));
+                    if open > 0
+                        && effect.refuses_erase()
+                        && !callee_leftover_is_owned_scope(call, llbc, cx.owned_scope_locals)
+                    {
+                        if crate::decline::enabled() {
+                            eprintln!(
+                                "[erase] calls-stack-sensitive-fn {} as {}",
+                                callee_path(call, llbc).as_deref().unwrap_or(""),
+                                effect.as_str()
+                            );
+                        }
+                        return Err("calls-stack-sensitive-fn");
+                    }
                     // Observes at Known(0): every live slot is still the
                     // caller's physical root (`stack_walk` sets
                     // `reads_below` when `callee.observes &&

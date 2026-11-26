@@ -1970,6 +1970,37 @@ fn inline_by_value_variant_layout(
     ) else {
         return InlineByValueVariantLayoutResult::NotByValueStruct;
     };
+    // A one-word transparent pointer wrapper is not a by-value struct:
+    // intern falls through to `positional_field_type`.
+    if nested.is_repr_transparent() {
+        let unique_field_is_pointer = unique_nonzst_field(nested, llbc)
+            .and_then(|(index, _)| {
+                let TypeDeclKind::Struct(fields) = &nested.kind else {
+                    return None;
+                };
+                let field = fields.get(index)?;
+                tyref_node(&field.ty, llbc)
+            })
+            .is_some_and(|node| {
+                one_level_pointer_pointee(node, llbc).is_some()
+                    || type_node_is_mut_ref(node, llbc)
+                    || type_node_shared_ref_pointee(node, llbc).is_some()
+                    || type_node_is_thin_box(node, llbc)
+            });
+        if tyref_one_word_handle_payload_field(payload_ty, llbc, tombstoned).is_some()
+            || transparent_handle_field_spelling(
+                payload_ty,
+                llbc,
+                tombstoned,
+                gc_struct_ids,
+                raw_alloc_flavor_structs,
+            )
+            .is_some()
+            || unique_field_is_pointer
+        {
+            return InlineByValueVariantLayoutResult::NotByValueStruct;
+        }
+    }
     let raw_payload = tyref_node(payload_ty, llbc)
         .and_then(|node| strip_ty_indirections(node, llbc))
         .and_then(|node| {

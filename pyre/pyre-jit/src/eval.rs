@@ -13851,7 +13851,7 @@ fn portal_activation_bracketed(
     // `return_trace` that raises — so the leave hook is handed what the body
     // returned rather than the `None` a failed hook would otherwise imply.
     // Same shape, and the same assign-only-what-came-back-live rule, as
-    // `eval::eval_frame_with_resume`.
+    // `eval::eval_frame_plain_with_resume`.
     let mut w_exitvalue = w_none();
     // `call_trace` runs before the already positioned frame is dispatched.
     // A thrown `OperationError` (`error.py`) is a GC object on that path.

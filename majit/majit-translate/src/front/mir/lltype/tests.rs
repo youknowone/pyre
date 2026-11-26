@@ -16698,7 +16698,14 @@ fn linked_transparent_scalar_struct_is_its_scalar() {
     let gc = std::collections::HashSet::new();
     let raw = std::collections::HashSet::new();
     let inner = |ty: &super::TyRef| {
-        super::tyref_transparent_inner_value_type(ty, &llbc, no_tombstoned_leaves(), &gc, &raw)
+        super::tyref_transparent_inner_value_type(
+            ty,
+            &llbc,
+            no_tombstoned_leaves(),
+            &gc,
+            &raw,
+            None,
+        )
     };
     assert_eq!(inner(&word_ty), Some(crate::model::ValueType::Unsigned));
 
@@ -18678,7 +18685,8 @@ fn linked_transparent_scalar_with_named_field_is_not_a_by_value_struct() {
             &llbc,
             no_tombstoned_leaves(),
             &gc_struct_ids,
-            &raw_alloc
+            &raw_alloc,
+            None,
         )
         .is_some(),
         "named one-field wrapper is an inlined STRUCT before linking"
@@ -18693,7 +18701,8 @@ fn linked_transparent_scalar_with_named_field_is_not_a_by_value_struct() {
             &llbc,
             no_tombstoned_leaves(),
             &gc_struct_ids,
-            &raw_alloc
+            &raw_alloc,
+            None,
         )
         .is_none(),
         "a linked transparent scalar is one word, not an inlined STRUCT"
@@ -18702,7 +18711,7 @@ fn linked_transparent_scalar_with_named_field_is_not_a_by_value_struct() {
 
 /// A by-value named struct whose leaves include a GC pointer is still an
 /// inlined STRUCT (`heaptracker.all_fielddescrs`). `backendopt/malloc.py`
-/// materializes it only as a variant payload (`malloc_ptr_field_spelling`).
+/// materializes it only as a variant payload.
 #[test]
 fn by_value_struct_with_gc_pointer_leaf_still_inlines() {
     let path = crate::runtime_names::artifacts::OBJECT_ULLBC;
@@ -18730,20 +18739,13 @@ fn by_value_struct_with_gc_pointer_leaf_still_inlines() {
         .into(),
     );
     assert!(
-        super::tyref_by_value_struct_decl(&ty, llbc, tomb, &gc_struct_ids, &raw_alloc).is_some(),
+        super::tyref_by_value_struct_decl(&ty, llbc, tomb, &gc_struct_ids, &raw_alloc, None)
+            .is_some(),
         "a by-value named struct inlines even with a GC-pointer leaf"
     );
     assert!(
         super::by_value_struct_has_gc_pointer_leaf(&ty, llbc, tomb, &gc_struct_ids, &raw_alloc),
         "IntArray.block is a GC pointer"
-    );
-    let spelling = super::tyref_to_field_layout_string(&ty, llbc, &gc_struct_ids, &raw_alloc);
-    let ptr =
-        super::malloc_ptr_field_spelling(&ty, &spelling, llbc, tomb, &gc_struct_ids, &raw_alloc);
-    assert_eq!(
-        ptr.as_deref(),
-        Some(format!("*mut {spelling}").as_str()),
-        "variant-payload spelling is Ptr; spelling={spelling}"
     );
     let expansion = ["listobject::W_ListObject", "W_ListObject"]
         .into_iter()
