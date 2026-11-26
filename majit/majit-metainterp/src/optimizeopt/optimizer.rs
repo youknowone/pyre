@@ -25,6 +25,11 @@ pub const ALL_OPTS: &[(&str, bool)] = &[
 
 /// `rlib/jit.py` `ENABLE_ALL_OPTS`.
 pub const ENABLE_ALL_OPTS: &str = "intbounds:rewrite:virtualize:string:pure:earlyforce:heap:unroll";
+
+/// Translated size of one `intutils.py IntBound`: GC header, typeptr
+/// (`AbstractInfo` instance) and four word fields (`lower`, `upper`,
+/// `tvalue`, `tmask`).
+const INT_BOUND_TRANSLATED_SIZE: usize = 8 + 8 + 4 * 8;
 /// Main optimization driver.
 ///
 /// Translated from rpython/jit/metainterp/optimizeopt/optimizer.py.
@@ -2896,6 +2901,11 @@ impl Optimizer {
         start_next_pos: u32,
         input_ops_from_ops: bool,
     ) -> Result<Vec<majit_ir::OpRc>, crate::optimize::InvalidLoop> {
+        // `IntBound.__init__` allocates in the nursery; cells the free list
+        // served since the last optimization charge that size.
+        majit_gc::charge_translated_nursery(
+            majit_ir::intbound::take_reused_int_bound_cells() * INT_BOUND_TRANSLATED_SIZE,
+        );
         use majit_ir::OpRef;
         // The caller's slice does not reallocate during this pass. Bridge
         // `input_ops` stays empty, so this span is the prepared-op holder.
