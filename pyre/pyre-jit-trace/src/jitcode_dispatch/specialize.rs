@@ -3996,7 +3996,6 @@ pub(crate) fn try_walker_specialize_load_super_attr<Sym: WalkSym>(
     Ok(Some(()))
 }
 
-
 /// A Python-free result of binding the descriptor found by the `super` MRO
 /// suffix walk.  Descriptor identity is protected by the receiver type's
 /// version tag; `slot_pin` additionally protects an in-place replacement of a
@@ -4212,7 +4211,6 @@ fn walker_emit_super_attr_result<Sym: WalkSym>(
     )
 }
 
-
 /// Bind the descriptor found by the MRO suffix walk after the caller has
 /// emitted the particular `_super_check` proof that supplied `objtype`.
 fn walker_emit_super_attr_binding<Sym: WalkSym>(
@@ -4396,7 +4394,6 @@ fn walker_emit_apparent_super_attr_result<Sym: WalkSym>(
     )
 }
 
-
 /// Emit the guards that make a recording-time `super` MRO suffix answer valid
 /// on every execution.  Kept separate from result binding so a Python property
 /// getter can enter the ordinary inline-call path after the same lookup guards.
@@ -4471,7 +4468,6 @@ pub(crate) fn walker_emit_super_attr_lookup_guards<Sym: WalkSym>(
     walker_pin_type_version_tag(ctx, op_pc, objtype_const)?;
     Ok(objtype_const)
 }
-
 
 /// `descriptor.py W_Super.getattribute` for a proxy the trace already holds —
 /// the `su.name` half of the `su = super(...); su.name(...)` spelling, which
@@ -4602,7 +4598,6 @@ pub(crate) fn try_walker_specialize_load_attr_on_super<Sym: WalkSym>(
     Ok(Some(()))
 }
 
-
 /// Guard an already-built `super` proxy as the exact builtin implementation
 /// and expose its three live lookup operands to the trace.
 ///
@@ -4661,7 +4656,6 @@ pub(crate) fn walker_guard_and_read_super_proxy<Sym: WalkSym>(
     walker_guard_stamped_ref_unless_is(ctx, op_pc, objtype_op, concrete_objtype)?;
     Ok((self_op, cls_op))
 }
-
 
 /// One `W_Super` field read, with the recording-time value attached when the
 /// read did not already carry one.

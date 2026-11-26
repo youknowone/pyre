@@ -7489,8 +7489,7 @@ impl<'a> Lowering<'a> {
                             self.local_is_object_vec_header(local)
                                 .then_some(majit_ir::rvec::VecItemKind::Ref)
                         })
-                    })
-                {
+                    }) {
                     Some(kind) => (
                         rust_vec_helper_segments(majit_ir::rvec::VecOp::Reverse, kind),
                         None,

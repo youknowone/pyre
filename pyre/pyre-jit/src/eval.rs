@@ -14142,10 +14142,6 @@ fn drive_sortkey_trace(
         use majit_metainterp::JitCodeSym;
         sym.loop_header_pc()
     };
-    let start_cell_key = meta
-        .trace_ctx()
-        .map(|ctx| ctx.root_green_key())
-        .unwrap_or(green_key);
 
     use majit_metainterp::{JitState, TraceAction};
     loop {
@@ -14282,11 +14278,7 @@ fn drive_sortkey_trace(
                     continue;
                 }
                 majit_metainterp::CompileOutcome::Cancelled => {
-                    let jd_no = meta
-                        .active_jitdriver_sd
-                        .unwrap_or(pyre_jit_trace::sortkey_state::SORTKEY_JD_INDEX);
-                    meta.warm_state_for_driver(jd_no)
-                        .mark_force_finish_tracing(start_cell_key);
+                    // `warmstate.py bound_reached` `finally` is NestedTraceGuard Drop.
                     if produced.is_some() {
                         return sortkey_from_produced(produced);
                     }
@@ -15669,7 +15661,7 @@ fn portal_activation_bracketed(
     // `return_trace` that raises — so the leave hook is handed what the body
     // returned rather than the `None` a failed hook would otherwise imply.
     // Same shape, and the same assign-only-what-came-back-live rule, as
-    // `eval::eval_frame_with_resume`.
+    // `eval::eval_frame_plain_with_resume`.
     let mut w_exitvalue = w_none();
     // `call_trace` runs before the already positioned frame is dispatched.
     // A thrown `OperationError` (`error.py`) is a GC object on that path.

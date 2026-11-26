@@ -593,41 +593,41 @@ where
         // the GC declines keep the host heap. The vtable word at offset
         // 0 (the OBJECTPTR typeptr slot) is written on that path so a
         // trace-time GuardClass reads the right class.
-        let ptr = if let Some(Value::Ref(p)) =
-            ctx.execute_new_allocation(&descr, with_vtable)
-        {
-            p.as_usize() as i64
-        } else {
-            let size = size.max(1);
-            let gc_ptr = if headerless {
-                majit_gc::alloc_nursery_headerless_no_collect(size).0
-            } else if type_id != 0 {
-                majit_gc::alloc_oldgen_typed(type_id, size).0
-            } else {
-                0
-            };
-            let ptr = if gc_ptr != 0 {
-                gc_ptr as i64
-            } else if let Some(ptr) = host_malloc_fixedsize(size) {
-                // `GcLLDescr_boehm.malloc_fixedsize`, same arm as
-                // `llmodel_alloc` / `bh_new_with_vtable`. A raw
-                // `alloc_zeroed` block is not in the heap that hook owns.
-                ptr as i64
-            } else {
-                let layout = std::alloc::Layout::from_size_align(size, 8)
-                    .expect("BC_NEW: invalid struct layout");
-                unsafe { std::alloc::alloc_zeroed(layout) as i64 }
-            };
-            // A null from the hook or from `alloc_zeroed` is the same
-            // failure `BC_NEW_ARRAY` aborts on. The vtable store must not
-            // run against that pointer.
-            if ptr == 0 {
-                return TraceAction::Abort;
+        let ptr = match ctx.execute_new_allocation(&descr, with_vtable) {
+            Ok(Some(Value::Ref(p))) => p.as_usize() as i64,
+            Err(_) => return TraceAction::Abort,
+            Ok(_) => {
+                let size = size.max(1);
+                let gc_ptr = if headerless {
+                    majit_gc::alloc_nursery_headerless_no_collect(size).0
+                } else if type_id != 0 {
+                    majit_gc::alloc_oldgen_typed(type_id, size).0
+                } else {
+                    0
+                };
+                let ptr = if gc_ptr != 0 {
+                    gc_ptr as i64
+                } else if let Some(ptr) = host_malloc_fixedsize(size) {
+                    // `GcLLDescr_boehm.malloc_fixedsize`, same arm as
+                    // `llmodel_alloc` / `bh_new_with_vtable`. A raw
+                    // `alloc_zeroed` block is not in the heap that hook owns.
+                    ptr as i64
+                } else {
+                    let layout = std::alloc::Layout::from_size_align(size, 8)
+                        .expect("BC_NEW: invalid struct layout");
+                    unsafe { std::alloc::alloc_zeroed(layout) as i64 }
+                };
+                // A null from the hook or from `alloc_zeroed` is the same
+                // failure `BC_NEW_ARRAY` aborts on. The vtable store must not
+                // run against that pointer.
+                if ptr == 0 {
+                    return TraceAction::Abort;
+                }
+                if with_vtable && vtable != 0 {
+                    unsafe { *(ptr as *mut usize) = vtable };
+                }
+                ptr
             }
-            if with_vtable && vtable != 0 {
-                unsafe { *(ptr as *mut usize) = vtable };
-            }
-            ptr
         };
         let kind = if with_vtable {
             OpCode::NewWithVtable

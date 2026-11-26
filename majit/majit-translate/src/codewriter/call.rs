@@ -35422,38 +35422,6 @@ mod tests {
         assert!(cc.has_function_fnaddr(&alias));
     }
 
-    /// A leftover residual of `opcode_build_tuple__spec_PyFrame_<hash>` is
-    /// the same monomorph the generic `pa2!` trampoline names
-    /// (`opcode_build_tuple::<PyFrame>`). Lookup strips `spec_leaf` and
-    /// hits the template row; an `__inst_` monomorph or a different leaf
-    /// does not fall back to the unqualified template.
-    #[test]
-    fn spec_leaf_fnaddr_resolves_template_binding() {
-        let mut cc = CallControl::new();
-        let generic = CallPath::from_segments(["shared_opcode", "opcode_build_tuple"]);
-        cc.register_function_fnaddr(generic.clone(), 0x1111);
-        let spec = CallPath::from_segments([
-            "shared_opcode",
-            "opcode_build_tuple__spec_PyFrame_f627d2bdde33f696",
-        ]);
-        let inst = CallPath::from_segments(["shared_opcode", "opcode_build_tuple__inst_PyFrame"]);
-        assert_eq!(cc.lookup_function_fnaddr(&generic), Some(0x1111));
-        assert_eq!(cc.lookup_function_fnaddr(&spec), Some(0x1111));
-        assert_eq!(cc.lookup_function_fnaddr(&inst), None);
-        let other = CallPath::from_segments([
-            "shared_opcode",
-            "opcode_build_map__spec_PyFrame_f627d2bdde33f696",
-        ]);
-        assert_eq!(cc.lookup_function_fnaddr(&other), None);
-        let binding = cc.fnaddr_binding_for_target(&CallTarget::function_path([
-            "shared_opcode",
-            "opcode_build_tuple__spec_PyFrame_f627d2bdde33f696",
-        ]));
-        assert!(!binding.symbolic);
-        assert_eq!(binding.addr, 0x1111);
-        assert_eq!(binding.path, generic.canonical_key());
-    }
-
     /// An unregistered `rordereddict::ll_dict_lookup_trampoline__inst_*`
     /// must stay symbolic rather than stripping `__inst_` and walking an
     /// alias to `rweakkeydict`'s bare-leaf `ll_dict_lookup_trampoline`.

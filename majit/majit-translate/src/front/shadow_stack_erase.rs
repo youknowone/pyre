@@ -3641,6 +3641,10 @@ struct EraseWalk<'a> {
     published_slice_sites: &'a mut Vec<PublishedSliceSite>,
     /// `CopyRange` restores dropped by this rewrite.
     copy_range_sites: &'a mut Vec<CopyRangeSite>,
+    /// Locals that hold a nested owned guard this body drops. A leftover
+    /// from constructing or reading that dest is not this body's slots
+    /// (`_fix_graph_after_inlining`).
+    owned_scope_locals: &'a HashSet<usize>,
     /// Value-cells of a paired raw owned-root-guard (`RawPush` dest /
     /// Drop field). Empty when this body is not that shape.
     raw_value: &'a RawValueErase,
@@ -4777,6 +4781,19 @@ fn run_erase_walk(cx: &mut EraseWalk<'_>) -> Result<(), Refusal> {
                     if cx.publishes {
                         let effect =
                             resolved_callee_effect(call, llbc, &|id| callee_effect_of(llbc, id));
+                        if open > 0
+                            && effect.refuses_erase()
+                            && !callee_leftover_is_owned_scope(call, llbc, cx.owned_scope_locals)
+                        {
+                            if crate::decline::enabled() {
+                                eprintln!(
+                                    "[erase] calls-stack-sensitive-fn {} as {}",
+                                    callee_path(call, llbc).as_deref().unwrap_or(""),
+                                    effect.as_str()
+                                );
+                            }
+                            return Err("calls-stack-sensitive-fn".into());
+                        }
                         if effect.observes && depth == 0 {
                             if crate::decline::enabled() {
                                 eprintln!(
@@ -5635,6 +5652,7 @@ fn analyze_in(
             }
         }
     }
+
     if classified
         .values()
         .any(|(leaf, _)| leaf_unmodeled_for_erase(*leaf))
@@ -5745,6 +5763,7 @@ fn analyze_in(
             slice_set_sites: &mut slice_set_sites,
             published_slice_sites: &mut published_slice_sites,
             copy_range_sites: &mut copy_range_sites,
+            owned_scope_locals: &owned_scope_locals,
             raw_value: &raw_value,
             publishes,
         };
@@ -5822,6 +5841,7 @@ fn analyze_in(
             slice_set_sites: &mut slice_set_sites,
             published_slice_sites: &mut published_slice_sites,
             copy_range_sites: &mut copy_range_sites,
+            owned_scope_locals: &owned_scope_locals,
             raw_value: &raw_value,
             publishes,
         };

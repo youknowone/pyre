@@ -19519,7 +19519,6 @@ pub(crate) fn try_walker_inline_super_property_get<Sym: WalkSym>(
     Ok(inlined)
 }
 
-
 /// Inline the same exact `property` getter through an already-built
 /// `super` proxy (`proxy = super(); proxy.name`).  Splitting proxy creation
 /// from the attribute opcode must not turn PyPy's traced
@@ -19647,7 +19646,6 @@ pub(crate) fn try_walker_inline_super_proxy_property_get<Sym: WalkSym>(
     }
     Ok(inlined)
 }
-
 
 /// Inline a `property` getter read (`obj.value`) after the plain-attribute
 /// mapdict fold declines because the attribute is a data descriptor.  PyPy

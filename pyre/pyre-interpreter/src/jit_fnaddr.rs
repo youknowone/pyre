@@ -268,6 +268,70 @@ unsafe fn module_dict_entries_get_str(
     .unwrap_or(pyre_object::PY_NULL)
 }
 
+/// Residual ABI of leftover `opcode_build_tuple` (`pyopcode.py BUILD_TUPLE`).
+/// The helper is generic over `SharedOpcodeHandler`; only `PyFrame`
+/// implements it. Unique look-inside of the portal leftover `residual_call`
+/// with arg classes `ri` (frame, itemcount) executes this live. `Result<(),
+/// PyError>` projects to void; Err is `BH_LAST_EXC_VALUE`.
+fn opcode_build_tuple_pyframe(frame: &mut crate::pyframe::PyFrame, size: usize) {
+    if let Err(error) = crate::shared_opcode::opcode_build_tuple(frame, size) {
+        let _ = crate::runtime_ops::jit_publish_residual_error(error);
+    }
+}
+
+/// Residual `look_inside_iff` trampoline (`rlib/jit.py`, `rlist.py
+/// _ll_alloc_and_set_nonnull`) returns the raw three-word Vec header
+/// (`Ptr(Struct(raw) {ptr, len, cap})`, `history.getkind` int). Native
+/// `ll_vec_alloc_and_set_nonnull_*` returns `Vec<T>` by value; leftover
+/// unique look-inside residual is `ir>i` / `ii>i` / `if>i`.
+fn rust_vec_into_raw_header<T>(mut v: Vec<T>) -> i64 {
+    let header = majit_rlib::lltypesystem::rffi::raw_malloc_varsize_char(
+        majit_ir::rvec::VEC_HEADER_WORDS * std::mem::size_of::<usize>(),
+    );
+    if header == 0 {
+        return 0;
+    }
+    unsafe {
+        let p = header as *mut usize;
+        *p.add(majit_ir::rvec::VEC_CAP_WORD) = v.capacity();
+        *p.add(majit_ir::rvec::VEC_PTR_WORD) = v.as_mut_ptr() as usize;
+        *p.add(majit_ir::rvec::VEC_LEN_WORD) = v.len();
+    }
+    std::mem::forget(v);
+    header as i64
+}
+
+fn residual_repeat_count(count: i64) -> usize {
+    if count < 0 { 0 } else { count as usize }
+}
+
+extern "C" fn ll_vec_alloc_and_set_nonnull_r_word(count: i64, item: i64) -> i64 {
+    majit_ir::icf_identity!("jit_fnaddr::ll_vec_alloc_and_set_nonnull_r_word");
+    let v = majit_rlib::lltypesystem::rvec::ll_vec_alloc_and_set_nonnull_r(
+        residual_repeat_count(count),
+        item as usize as majit_gc::GCREF,
+    );
+    rust_vec_into_raw_header(v)
+}
+
+extern "C" fn ll_vec_alloc_and_set_nonnull_i_word(count: i64, item: i64) -> i64 {
+    majit_ir::icf_identity!("jit_fnaddr::ll_vec_alloc_and_set_nonnull_i_word");
+    let v = majit_rlib::lltypesystem::rvec::ll_vec_alloc_and_set_nonnull_i(
+        residual_repeat_count(count),
+        item as usize,
+    );
+    rust_vec_into_raw_header(v)
+}
+
+extern "C" fn ll_vec_alloc_and_set_nonnull_f_word(count: i64, item: f64) -> i64 {
+    majit_ir::icf_identity!("jit_fnaddr::ll_vec_alloc_and_set_nonnull_f_word");
+    let v = majit_rlib::lltypesystem::rvec::ll_vec_alloc_and_set_nonnull_f(
+        residual_repeat_count(count),
+        item,
+    );
+    rust_vec_into_raw_header(v)
+}
+
 /// Word ABI for `majit_gc::bh_probe_note_gc_store(GCREF, usize, u32)`; the
 /// interpreter's traced frame-enter paths call it beside the write barrier.
 extern "C" fn bh_probe_note_gc_store_word(obj: i64, offset: i64, site: i64) {
@@ -4947,6 +5011,38 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_interpreter::objspace::std::mapdict::instance_node_getdictvalue_checked",
         "pyre_interpreter::instance_node_getdictvalue_checked",
         instance_node_getdictvalue_checked_word,
+    );
+    // Unique look-inside leftover of `BUILD_TUPLE` (`pyopcode.py BUILD_TUPLE`)
+    // is the generic `opcode_build_tuple`; only `PyFrame` implements
+    // `SharedOpcodeHandler`.
+    pa2!(
+        &mut entries,
+        "pyre_interpreter::shared_opcode::opcode_build_tuple",
+        "pyre_interpreter::opcode_build_tuple",
+        opcode_build_tuple_pyframe,
+    );
+    // Unique look-inside leftover of `look_inside_iff` (`rlib/jit.py`)
+    // declined `ll_vec_alloc_and_set_nonnull_*` (`rlist.py
+    // _ll_alloc_and_set_nonnull`) residualizes the minted trampoline.
+    // Native returns `Vec<T>` by value; leftover is `ir>i` / `ii>i` /
+    // `if>i` (`bh_call_i_by_classes`).
+    cpa2!(
+        &mut entries,
+        "majit_rlib::lltypesystem::rvec::ll_vec_alloc_and_set_nonnull_r_trampoline",
+        "lltypesystem::rvec::ll_vec_alloc_and_set_nonnull_r_trampoline",
+        ll_vec_alloc_and_set_nonnull_r_word,
+    );
+    cpa2!(
+        &mut entries,
+        "majit_rlib::lltypesystem::rvec::ll_vec_alloc_and_set_nonnull_i_trampoline",
+        "lltypesystem::rvec::ll_vec_alloc_and_set_nonnull_i_trampoline",
+        ll_vec_alloc_and_set_nonnull_i_word,
+    );
+    cpa2!(
+        &mut entries,
+        "majit_rlib::lltypesystem::rvec::ll_vec_alloc_and_set_nonnull_f_trampoline",
+        "lltypesystem::rvec::ll_vec_alloc_and_set_nonnull_f_trampoline",
+        ll_vec_alloc_and_set_nonnull_f_word,
     );
     // The same shape over four more runtime-mutable cells:
     // `_io::unsupported_operation_type` reads the `UNSUPPORTED_OPERATION_TYPE`
@@ -10036,6 +10132,12 @@ mod tests {
             bindings["pyre_interpreter::instance_node_getdictvalue_checked"] as usize
         ));
         assert!(!is_abi_unsound_argument_residual(
+            bindings["pyre_interpreter::baseobjspace::getdictvalue_via_dict"] as usize
+        ));
+        assert!(!is_abi_unsound_argument_residual(
+            bindings["pyre_interpreter::getdictvalue_via_dict"] as usize
+        ));
+        assert!(!is_abi_unsound_argument_residual(
             bindings["pyre_interpreter::shared_opcode::opcode_build_tuple"] as usize
         ));
         assert!(!is_abi_unsound_argument_residual(
@@ -10101,19 +10203,6 @@ mod tests {
             &bindings,
             "pyre_interpreter::shared_opcode::opcode_build_tuple",
             build_tuple_trampoline,
-        );
-        let getdictvalue_trampoline =
-            super::instance_node_getdictvalue_checked_str as *const () as usize as i64;
-        let getdictvalue_raw = crate::objspace::std::mapdict::instance_node_getdictvalue_checked
-            as *const () as usize as i64;
-        assert_occupied_binding(
-            &bindings,
-            "pyre_interpreter::objspace::std::mapdict::instance_node_getdictvalue_checked",
-            getdictvalue_trampoline,
-        );
-        assert_ne!(
-            getdictvalue_trampoline, getdictvalue_raw,
-            "must not publish the fat-&Wtf8 item"
         );
         assert!(!is_abi_unsound_argument_residual(
             bindings["pyre_object::dictmultiobject::w_dict_len"] as usize

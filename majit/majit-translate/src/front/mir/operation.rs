@@ -14911,6 +14911,17 @@ impl<'a> Lowering<'a> {
                     // so `.len()` retargets to `{field}.len`. Walk
                     // `__cast_instance_intrinsic` and `Option::Some` so
                     // the niched cap word is not a GCREF base.
+                    //
+                    // When the Option is held by value (not a parent-field
+                    // inline vec), inverse of `option_rust_vec_store_operand`:
+                    // `rlist.py` `AbstractBaseListRepr.convert_const` of None
+                    // is `null_const` (`lltypesystem/rlist.py`
+                    // `BaseListRepr.null_const` / `nullptr(self.LIST)`).
+                    // `annotator/model.py` `SomeList` is that nullable list
+                    // pointer. A one-word-item `Option<Vec<T>>` overlay is
+                    // the header address as Signed; `Some.__pos_0` recasts
+                    // it to the `SomeRustVec` header so `VecOp::Items` can
+                    // read `items`.
                     if field_name == "__pos_0"
                         && (tyref_option_of_rust_vec_item_kind(&inner.ty, self.llbc).is_some()
                             || tyref_is_option_of_inline_vec(&inner.ty, self.llbc)
@@ -14920,17 +14931,28 @@ impl<'a> Lowering<'a> {
                                     && root.contains("Vec<")
                             }))
                     {
-                        let header_abi =
-                            tyref_option_of_rust_vec_item_kind(&inner.ty, self.llbc).is_some();
+                        let option_ty = clone_tyref(&inner.ty);
+                        let rust_vec_proj =
+                            tyref_option_of_rust_vec_projection(&option_ty, self.llbc);
                         let option_place = (*inner).clone();
                         let base = self.resolve_place(mir_bb, option_place)?;
                         if let Some(header) = gc_parent_inline_vec_field_var(&self.graph, &base) {
                             return Ok(header);
                         }
-                        // Header-word ABI: the Some payload IS the Option word
-                        // (`rnone.py rtype_is_None` / `rclass.py InstanceRepr.null_instance`).
-                        if header_abi {
-                            return Ok(base);
+                        if let Some(proj) = rust_vec_proj {
+                            let ptr_ty =
+                                rust_vec_header_lltype(proj.kind, Some(&proj.annotation_item));
+                            let bb_id = self.emit_bb(mir_bb);
+                            let ptr = emit_dest_typed_cast_int_to_ptr(
+                                &mut self.graph,
+                                bb_id,
+                                base,
+                                ptr_ty.clone(),
+                            );
+                            let root = format!("Vec<{}>", proj.annotation_item);
+                            let cast = self.cast_ref_word(mir_bb, ptr, &root);
+                            cast.set_concretetype(Some(ptr_ty));
+                            return Ok(cast);
                         }
                     }
                     // A one-word niche `Option` is represented by its payload
@@ -14957,27 +14979,7 @@ impl<'a> Lowering<'a> {
                     // storage-raw struct overlay stay identity.
                     // Promoting the Address to Instance is the
                     // `Ptr ∪ Instance` union `project_struct_rows` refuses.
-                    // Inverse of `option_rust_vec_store_operand`. `rlist.py`
-                    // `AbstractBaseListRepr.convert_const` of None is
-                    // `null_const` (`lltypesystem/rlist.py`
-                    // `BaseListRepr.null_const` / `nullptr(self.LIST)`).
-                    // `annotator/model.py` `SomeList` is that nullable list
-                    // pointer. A one-word-item `Option<Vec<T>>` overlay is
-                    // the header address as Signed; `Some.__pos_0` recasts
-                    // it to the `SomeRustVec` header so `VecOp::Items` can
-                    // read `items`.
-                    if field_name == "__pos_0"
-                        && let Some(proj) =
-                            tyref_option_of_rust_vec_projection(&inner.ty, self.llbc)
-                    {
-                        let base = self.resolve_place(mir_bb, *inner)?;
-                        let ptr_ty = rust_vec_header_lltype(proj.kind, Some(&proj.annotation_item));
-                        let bb_id = self.emit_bb(mir_bb);
-                        let ptr =
-                            emit_dest_typed_cast_int_to_ptr(&mut self.graph, bb_id, base, ptr_ty);
-                        let root = format!("Vec<{}>", proj.annotation_item);
-                        return Ok(self.cast_ref_word(mir_bb, ptr, &root));
-                    }
+
                     if field_name == "__pos_0" && self.tyref_is_niche_option_ptr(&inner.ty) {
                         let option_ty = clone_tyref(&inner.ty);
                         let base = self.resolve_place(mir_bb, *inner)?;
