@@ -29041,6 +29041,8 @@ mod subwalk_checkpoint_tests {
                 active_caller_pc: 0,
                 step_iter_checkpoint: None,
                 step_send_ex_caller: None,
+                step_protocol_cont: None,
+                operator_residual_pc: None,
             }
         }
 
