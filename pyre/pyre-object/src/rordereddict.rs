@@ -33,6 +33,7 @@ use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hash, Hasher};
 
 use crate::pyobject::PyObjectRef;
+use crate::rint::ll_int_py_div;
 
 use crate::object_array::{
     TypedItemsBlock, alloc_typed_items_block, dealloc_typed_items_block, gc_int_array_gc_type_id,
@@ -2309,24 +2310,6 @@ where
 /// 0, 8, 17, 27, 38, 50, 64, 80, 98, ...".
 fn overallocate_entries_len(baselen: usize) -> usize {
     baselen + (baselen >> 3) + 8
-}
-
-/// `rpython/rtyper/rint.py` `ll_int_py_div`: the floor quotient, from the
-/// truncating machine quotient plus a sign correction.
-///
-/// Public so `jit_trace_fnaddrs` can publish the address. The blackhole
-/// calls that pointer while tracing; a symbolic hash is not callable.
-#[inline(never)]
-#[majit_macros::oopspec("int.py_div(x, y)")]
-pub fn ll_int_py_div(x: i64, y: i64) -> i64 {
-    let r = x.wrapping_div(y);
-    let p = r.wrapping_mul(y);
-    let u = if y < 0 {
-        p.wrapping_sub(x)
-    } else {
-        x.wrapping_sub(p)
-    };
-    r.wrapping_add(u >> 63)
 }
 
 /// Pin every GC ref inside `key` and return the first shadow-stack index.

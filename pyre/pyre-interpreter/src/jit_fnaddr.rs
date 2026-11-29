@@ -6576,13 +6576,13 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>) {
     );
     p2!(
         &mut entries,
-        "pyre_object::rordereddict::ll_int_py_div",
-        pyre_object::rordereddict::ll_int_py_div,
+        "pyre_object::rint::ll_int_py_div",
+        pyre_object::rint::ll_int_py_div,
     );
     p2!(
         &mut entries,
-        "pyre_interpreter::objspace::descroperation::ll_int_py_mod",
-        crate::objspace::descroperation::ll_int_py_mod,
+        "pyre_object::rint::ll_int_py_mod",
+        pyre_object::rint::ll_int_py_mod,
     );
     // `ll_dict_resize.oopspec = 'odict.resize(d)'` residual. Oopspec is
     // not `dont_look_inside`, so the residual path stays the template.

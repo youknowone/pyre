@@ -14,7 +14,7 @@
 
 use crate::buffer::Buffer;
 use crate::pyobject::PyObjectRef;
-use crate::rordereddict::ll_int_py_div;
+use crate::rint::ll_int_py_div;
 
 /// `_copy_base` — push one `isz`-wide element at byte offset `base`, dropping
 /// it when the address falls outside the backing (a reversed / strided slice
