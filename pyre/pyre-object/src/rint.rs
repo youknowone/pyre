@@ -1,4 +1,8 @@
-//! `rpython/rtyper/rint.py` low-level integer helpers.
+//! `rpython/rtyper/rint.py` low-level integer helpers that interpreter code
+//! calls at run time. The translator's own port
+//! (`majit_translate::translator::rtyper::rint`) builds graphs at translation
+//! time and is not linked into the interpreter, so the run-time copy lives here,
+//! in the lowest crate shared by its integer, buffer and dictionary callers.
 
 /// `rpython/rtyper/rint.py` `ll_int_py_div`: the floor quotient, from the
 /// truncating machine quotient plus a sign correction.

@@ -963,7 +963,10 @@ fn memoryview_adjust_fmt(fmt: &str) -> Result<(), crate::PyError> {
 }
 
 /// `buffer.py BufferView.value_from_bytes` lets StructError escape, and
-/// `error.py get_converted_unexpected_exception` converts it.
+/// `error.py get_converted_unexpected_exception` converts it. `PyResult` carries
+/// only application-level errors, so the conversion that
+/// `gateway.py BuiltinCode.handle_exception` performs at the gateway happens
+/// here, as at the other `get_converted_unexpected_exception` callers.
 fn unpack_struct_error(msg: impl Into<String>) -> crate::PyError {
     let error = majit_rlib::rstruct::error::StructError::new(msg);
     crate::error::get_converted_unexpected_exception(pyre_object::PY_NULL, &error)
