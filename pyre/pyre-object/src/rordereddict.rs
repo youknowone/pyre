@@ -1284,7 +1284,7 @@ where
     S: BuildHasher,
     (K, V): GcEntriesType,
 {
-    if d.num_live_items < dict_count_py_div(d.num_ever_used_items as i64, 2) as usize {
+    if d.num_live_items < ll_int_py_div(d.num_ever_used_items as i64, 2) as usize {
         ll_dict_remove_deleted_items(d);
         return true;
     }
@@ -1457,7 +1457,7 @@ where
             d.num_ever_used_items -= 1;
         }
     }
-    if d.num_live_items + DICT_INITSIZE <= dict_count_py_div(d.allocated_len() as i64, 8) as usize {
+    if d.num_live_items + DICT_INITSIZE <= ll_int_py_div(d.allocated_len() as i64, 8) as usize {
         ll_dict_resize(d);
     }
 }
@@ -2311,18 +2311,14 @@ fn overallocate_entries_len(baselen: usize) -> usize {
     baselen + (baselen >> 3) + 8
 }
 
-/// `ll_dict_grow` / `_ll_dict_del` divide a non-negative count by a
-/// positive constant (`num_ever_used_items // 2`, `len(entries) / 8`).
-///
-/// `ll_int_py_div` with `#[oopspec("int.py_div(x, y)")]`. Rust `/`
-/// lowers to `_ll_2_int_floordiv`, which `optimize_call_int_py_div`
-/// does not strength-reduce. The divisor here is never zero.
+/// `rpython/rtyper/rint.py` `ll_int_py_div`: the floor quotient, from the
+/// truncating machine quotient plus a sign correction.
 ///
 /// Public so `jit_trace_fnaddrs` can publish the address. The blackhole
 /// calls that pointer while tracing; a symbolic hash is not callable.
 #[inline(never)]
 #[majit_macros::oopspec("int.py_div(x, y)")]
-pub fn dict_count_py_div(x: i64, y: i64) -> i64 {
+pub fn ll_int_py_div(x: i64, y: i64) -> i64 {
     let r = x.wrapping_div(y);
     let p = r.wrapping_mul(y);
     let u = if y < 0 {
