@@ -17397,6 +17397,397 @@ fn integer_field_store_has_no_cast_instance_to_base_ptr() {
     );
 }
 
+fn is_hlstr(kind: &OpKind) -> bool {
+    matches!(
+        kind,
+        OpKind::Call {
+            target: CallTarget::FunctionPath { segments, .. },
+            ..
+        } if segments.last().map(String::as_str) == Some("hlstr")
+    )
+}
+
+fn is_llstr(kind: &OpKind) -> bool {
+    matches!(
+        kind,
+        OpKind::Call {
+            target: CallTarget::FunctionPath { segments, .. },
+            ..
+        } if segments.last().map(String::as_str) == Some("llstr")
+    )
+}
+
+fn graph_hlstr_results<'a>(ops: &'a [&SpaceOperation]) -> Vec<&'a Variable> {
+    ops.iter()
+        .filter(|op| is_hlstr(&op.kind))
+        .filter_map(|op| op.result.as_ref())
+        .collect()
+}
+
+fn graph_llstr_results<'a>(ops: &'a [&SpaceOperation]) -> Vec<&'a Variable> {
+    ops.iter()
+        .filter(|op| is_llstr(&op.kind))
+        .filter_map(|op| op.result.as_ref())
+        .collect()
+}
+
+/// `fn f(entry: *mut Entry, s: *mut Utf8Str) { (*entry).key = s; }` with
+/// `Entry` the ITEM of a declared-GC `{length, [Entry; 0]}` wrapper.
+/// The `key` row is `STRPTR` (`field_row_lltype`); mix-level store is
+/// `llstr` (`annlowlevel.py` `LLStrEntry`).
+fn harvested_entry_strptr_store_llbc() -> Llbc {
+    let utf8 = interior_adt(0);
+    let entry = interior_adt(1);
+    let utf8_ptr = interior_raw_mut(utf8);
+    let entry_ptr = interior_raw_mut(entry.clone());
+    let usize_ty = interior_usize();
+    let unit = serde_json::json!({"Tuple": []});
+    let utf8_decl = interior_struct(
+        0,
+        &["pyre_object", "unicodeobject", "Utf8Str"],
+        &[("hash", interior_i64())],
+        8,
+        &[0],
+        false,
+    );
+    let entry_decl = interior_struct(
+        1,
+        &["fixture", "Entry"],
+        &[("hash", usize_ty.clone()), ("key", utf8_ptr.clone())],
+        16,
+        &[0, 8],
+        false,
+    );
+    let entries_decl = interior_struct(
+        2,
+        &["fixture", "GcEntries"],
+        &[
+            ("length", usize_ty.clone()),
+            ("items", interior_array_zero(entry.clone())),
+        ],
+        8,
+        &[0, 8],
+        false,
+    );
+    let caller = interior_caller(
+        "store_entry_key",
+        2,
+        vec![entry_ptr.clone(), utf8_ptr.clone()],
+        unit.clone(),
+        vec![
+            interior_local(0, None, &unit),
+            interior_local(1, Some("entry"), &entry_ptr),
+            interior_local(2, Some("s"), &utf8_ptr),
+        ],
+        vec![interior_bb(
+            vec![interior_assign(
+                interior_field(1, &entry_ptr, &entry, &utf8_ptr, 1),
+                interior_use(interior_place(2, &utf8_ptr)),
+            )],
+            interior_return(),
+        )],
+    );
+    llbc_with_declared_gc(
+        "fixture",
+        vec![utf8_decl, entry_decl, entries_decl],
+        vec![caller],
+        &[0, 2],
+    )
+}
+
+#[test]
+fn harvested_entry_strptr_field_store_emits_llstr() {
+    let llbc = harvested_entry_strptr_store_llbc();
+    let program = crate::test_support::build_semantic_program_from_llbc(&llbc)
+        .expect("build semantic program for harvested Entry key store");
+    let graph = program
+        .functions
+        .iter()
+        .find(|f| f.name == "store_entry_key")
+        .unwrap_or_else(|| {
+            panic!(
+                "store_entry_key in {:?}",
+                program
+                    .functions
+                    .iter()
+                    .map(|f| f.name.as_str())
+                    .collect::<Vec<_>>()
+            )
+        })
+        .graph();
+    let ops = graph_ops(graph);
+    let wraps = graph_llstr_results(&ops);
+    assert_eq!(
+        wraps.len(),
+        1,
+        "store of a high-level string into Entry.key emits one llstr; graph={}",
+        graph.dump()
+    );
+    let stored = field_store_value_var(&ops, "key").expect("FieldWrite/InteriorFieldWrite key");
+    assert_eq!(
+        stored,
+        wraps[0],
+        "the stored operand is the llstr result; graph={}",
+        graph.dump()
+    );
+    assert!(
+        graph_hlstr_results(&ops).is_empty(),
+        "a store must not emit hlstr; graph={}",
+        graph.dump()
+    );
+}
+
+/// `fn f(entry: *mut Entry) -> *mut Utf8Str { (*entry).key }` with `Entry`
+/// the ITEM of a declared-GC `{length, [Entry; 0]}` wrapper. Mix-level
+/// load is `hlstr` (`annlowlevel.py` `HLStrEntry`).
+fn harvested_entry_strptr_load_llbc() -> Llbc {
+    let utf8 = interior_adt(0);
+    let entry = interior_adt(1);
+    let utf8_ptr = interior_raw_mut(utf8);
+    let entry_ptr = interior_raw_mut(entry.clone());
+    let usize_ty = interior_usize();
+    let utf8_decl = interior_struct(
+        0,
+        &["pyre_object", "unicodeobject", "Utf8Str"],
+        &[("hash", interior_i64())],
+        8,
+        &[0],
+        false,
+    );
+    let entry_decl = interior_struct(
+        1,
+        &["fixture", "Entry"],
+        &[("hash", usize_ty.clone()), ("key", utf8_ptr.clone())],
+        16,
+        &[0, 8],
+        false,
+    );
+    let entries_decl = interior_struct(
+        2,
+        &["fixture", "GcEntries"],
+        &[
+            ("length", usize_ty.clone()),
+            ("items", interior_array_zero(entry.clone())),
+        ],
+        8,
+        &[0, 8],
+        false,
+    );
+    let caller = interior_caller(
+        "load_entry_key",
+        1,
+        vec![entry_ptr.clone()],
+        utf8_ptr.clone(),
+        vec![
+            interior_local(0, None, &utf8_ptr),
+            interior_local(1, Some("entry"), &entry_ptr),
+        ],
+        vec![interior_bb(
+            vec![interior_assign(
+                interior_place(0, &utf8_ptr),
+                interior_use(interior_field(1, &entry_ptr, &entry, &utf8_ptr, 1)),
+            )],
+            interior_return(),
+        )],
+    );
+    llbc_with_declared_gc(
+        "fixture",
+        vec![utf8_decl, entry_decl, entries_decl],
+        vec![caller],
+        &[0, 2],
+    )
+}
+
+#[test]
+fn harvested_entry_strptr_field_load_emits_hlstr_and_annotates_somestring() {
+    use crate::annotator::annrpython::RPythonAnnotator;
+    use crate::annotator::model::SomeValue;
+    use crate::translator::rtyper::call_registry::CallRegistry;
+    use crate::translator::rtyper::flowspace_adapter::function_graph_to_flowspace;
+    use std::rc::Rc;
+
+    let llbc = harvested_entry_strptr_load_llbc();
+    let program = crate::test_support::build_semantic_program_from_llbc(&llbc)
+        .expect("build semantic program for harvested Entry key load");
+    let graph = program
+        .functions
+        .iter()
+        .find(|f| f.name == "load_entry_key")
+        .unwrap_or_else(|| {
+            panic!(
+                "load_entry_key in {:?}",
+                program
+                    .functions
+                    .iter()
+                    .map(|f| f.name.as_str())
+                    .collect::<Vec<_>>()
+            )
+        })
+        .graph()
+        .clone();
+    let ops = graph_ops(&graph);
+    let wraps = graph_hlstr_results(&ops);
+    assert_eq!(
+        wraps.len(),
+        1,
+        "load of harvested STRPTR Entry.key emits one hlstr; graph={}",
+        graph.dump()
+    );
+    assert!(
+        graph_llstr_results(&ops).is_empty(),
+        "a load must not emit llstr; graph={}",
+        graph.dump()
+    );
+    let mut field_res: Option<&Variable> = None;
+    let mut hlstr_arg: Option<&Variable> = None;
+    for op in &ops {
+        match &op.kind {
+            OpKind::FieldRead { field, .. } | OpKind::InteriorFieldRead { field, .. }
+                if field.name == "key" =>
+            {
+                field_res = op.result.as_ref();
+            }
+            OpKind::Call { args, .. } if is_hlstr(&op.kind) => {
+                hlstr_arg = args.first().and_then(LinkArg::as_variable);
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        hlstr_arg,
+        field_res,
+        "hlstr argument is the FieldRead of key; graph={}",
+        graph.dump()
+    );
+
+    let input_root = ops
+        .iter()
+        .find_map(|op| match &op.kind {
+            OpKind::Input {
+                class_root: Some(root),
+                ..
+            } => Some(root.as_str()),
+            _ => None,
+        })
+        .unwrap_or("*mut fixture::Entry");
+    let ann = RPythonAnnotator::new(None, None, None, false);
+    ann.bookkeeper
+        .set_struct_fields(Rc::new(program.struct_fields.clone()));
+    // Harvested `GcArray` ITEM (`rordereddict.py` `DICTENTRY`) annotates
+    // as `SomePtr` (`llannotation.py` `lltype_to_annotation` of
+    // `lltype.Ptr`). `derive_subject_inputcells` of a `*mut Entry` Input
+    // without layouts seeds a classdef-less instance
+    // (`undeclared_raw_ptr_nullable_annotation`); getattr then is
+    // `SomeInstance.getattr`. The live seed is the harvested SomePtr.
+    let s_entry = ann.bookkeeper.project_struct_field_type(input_root);
+    assert!(
+        matches!(s_entry, SomeValue::Ptr(_)),
+        "harvested Entry input is SomePtr, got {s_entry:?}; class_root={input_root}"
+    );
+    let registry = CallRegistry::new(ann.bookkeeper.clone());
+    let lifted =
+        function_graph_to_flowspace(&graph, &registry).expect("lift harvested Entry key load");
+    crate::translator::simplify::simplify_graph(&lifted.graph.borrow(), None);
+    let start = lifted.graph.borrow().startblock.clone();
+    ann.addpendingblock(&lifted.graph, &start, &[Some(s_entry)]);
+    ann.complete_pending_blocks()
+        .expect("harvested STRPTR load must annotate");
+    let ret = lifted.graph.borrow().getreturnvar();
+    let s_ret = ann.binding(&ret);
+    assert!(
+        matches!(s_ret, SomeValue::String(_)),
+        "hlstr result annotates as SomeString, got {s_ret:?}"
+    );
+}
+
+/// `fn f(h: &mut Holder, s: *mut Utf8Str) { h.key = s; }` — Holder is a
+/// high-level instance (declared GC, not a harvested low-level struct).
+fn high_level_holder_str_store_llbc() -> Llbc {
+    let utf8 = interior_adt(0);
+    let holder = interior_adt(1);
+    let utf8_ptr = interior_raw_mut(utf8);
+    let holder_ref = serde_json::json!({"Ref": ["Erased", holder.clone(), "Mut"]});
+    let unit = serde_json::json!({"Tuple": []});
+    let utf8_decl = interior_struct(
+        0,
+        &["pyre_object", "unicodeobject", "Utf8Str"],
+        &[("hash", interior_i64())],
+        8,
+        &[0],
+        false,
+    );
+    let holder_decl = interior_struct(
+        1,
+        &["fixture", "Holder"],
+        &[("key", utf8_ptr.clone())],
+        8,
+        &[0],
+        false,
+    );
+    let caller = interior_caller(
+        "store_holder_key",
+        2,
+        vec![holder_ref.clone(), utf8_ptr.clone()],
+        unit.clone(),
+        vec![
+            interior_local(0, None, &unit),
+            interior_local(1, Some("h"), &holder_ref),
+            interior_local(2, Some("s"), &utf8_ptr),
+        ],
+        vec![interior_bb(
+            vec![interior_assign(
+                interior_field(1, &holder_ref, &holder, &utf8_ptr, 0),
+                interior_use(interior_place(2, &utf8_ptr)),
+            )],
+            interior_return(),
+        )],
+    );
+    llbc_with_declared_gc(
+        "fixture",
+        vec![utf8_decl, holder_decl],
+        vec![caller],
+        &[0, 1],
+    )
+}
+
+#[test]
+fn high_level_instance_str_attr_store_has_no_hlstr_or_llstr() {
+    let llbc = high_level_holder_str_store_llbc();
+    let program = crate::test_support::build_semantic_program_from_llbc(&llbc)
+        .expect("build semantic program for high-level Holder string store");
+    let graph = program
+        .functions
+        .iter()
+        .find(|f| f.name == "store_holder_key")
+        .unwrap_or_else(|| {
+            panic!(
+                "store_holder_key in {:?}",
+                program
+                    .functions
+                    .iter()
+                    .map(|f| f.name.as_str())
+                    .collect::<Vec<_>>()
+            )
+        })
+        .graph();
+    let ops = graph_ops(graph);
+    assert!(
+        graph_hlstr_results(&ops).is_empty(),
+        "high-level instance string attr store must not emit hlstr; graph={}",
+        graph.dump()
+    );
+    assert!(
+        graph_llstr_results(&ops).is_empty(),
+        "high-level instance string attr store must not emit llstr; graph={}",
+        graph.dump()
+    );
+    assert!(
+        field_store_value_var(&ops, "key").is_some(),
+        "the store is FieldWrite/InteriorFieldWrite key; graph={}",
+        graph.dump()
+    );
+}
+
 /// `fn f(entry: *mut Entry) { (*entry).value = 1i64; }` — an integer Const
 /// into a harvested `OBJECTPTR` field is not an instance
 /// (`CastObjectToPtrEntry.specialize_call`).

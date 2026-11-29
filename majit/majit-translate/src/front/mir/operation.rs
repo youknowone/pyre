@@ -945,6 +945,15 @@ impl<'a> Lowering<'a> {
         ) {
             return Ok(Some(narrowed));
         }
+        if let Some(hl) = self.maybe_hlstr_harvested_strptr_field_load(
+            bb_id,
+            owner_root,
+            place_ty,
+            Some(field_ty),
+            res.clone(),
+        ) {
+            return Ok(Some(hl));
+        }
         Ok(Some(res))
     }
 
@@ -2518,11 +2527,38 @@ impl<'a> Lowering<'a> {
         self.emit_cast_instance_to_base_ptr_store(bb_id, value, field_name)
     }
 
+    /// Mix-level store of a high-level string into a harvested
+    /// `STRPTR` field (`annlowlevel.py` `llstr` / `LLStrEntry`).
+    fn maybe_wrap_harvested_strptr_store(
+        &mut self,
+        bb_id: BlockId,
+        owner_root: &str,
+        dest_ty: &TyRef,
+        field_name: &str,
+        value: LinkArg,
+    ) -> Result<LinkArg, LowerError> {
+        if !self.harvested_strptr_field(owner_root, dest_ty) {
+            return Ok(value);
+        }
+        self.emit_llstr_store(bb_id, value, field_name)
+    }
+
     fn harvested_objectptr_field(&self, owner_root: &str, dest_ty: &TyRef) -> bool {
         let Some(reg) = self.struct_fields else {
             return false;
         };
         super::lltype::harvested_ll_objectptr_field(
+            reg,
+            owner_root,
+            &tyref_to_ast_string(dest_ty, self.llbc),
+        )
+    }
+
+    fn harvested_strptr_field(&self, owner_root: &str, dest_ty: &TyRef) -> bool {
+        let Some(reg) = self.struct_fields else {
+            return false;
+        };
+        super::lltype::harvested_ll_strptr_field(
             reg,
             owner_root,
             &tyref_to_ast_string(dest_ty, self.llbc),
@@ -2618,6 +2654,60 @@ impl<'a> Lowering<'a> {
                     true,
                 )
                 .expect("cast_instance_to_base_ptr defines a result"),
+        ))
+    }
+
+    /// Mix-level load of a harvested `STRPTR` field onto a high-level
+    /// string dest (`annlowlevel.py` `hlstr` / `HLStrEntry`).
+    /// `SomePtr.getattr` (`lltype.py`) of the field stays `SomePtr`;
+    /// the frontend emits `hlstr` at the string boundary.
+    fn maybe_hlstr_harvested_strptr_field_load(
+        &mut self,
+        bb_id: BlockId,
+        owner_root: &str,
+        dest_ty: &TyRef,
+        alt_ty: Option<&TyRef>,
+        value: Variable,
+    ) -> Option<Variable> {
+        if !self.harvested_strptr_field(owner_root, dest_ty)
+            && !alt_ty.is_some_and(|ty| self.harvested_strptr_field(owner_root, ty))
+        {
+            return None;
+        }
+        Some(
+            self.graph
+                .push_op_var(bb_id, crate::model::hlstr_call(value), true)
+                .expect("hlstr defines a result"),
+        )
+    }
+
+    /// `llstr(s)` (`annlowlevel.py` `LLStrEntry.specialize_call`). Only a
+    /// Variable string or `ConstValue::None` (materialised as `ConstNone`)
+    /// is an argument; any other Const is not a high-level string.
+    fn emit_llstr_store(
+        &mut self,
+        bb_id: BlockId,
+        value: LinkArg,
+        field_name: &str,
+    ) -> Result<LinkArg, LowerError> {
+        let operand = match value {
+            LinkArg::Value(var) => var,
+            LinkArg::Const(constant) => match &constant.value {
+                crate::flowspace::model::ConstValue::None => self
+                    .graph
+                    .push_op_var(bb_id, OpKind::ConstNone, true)
+                    .expect("llstr defines a result"),
+                _ => {
+                    return Err(LowerError::Unsupported(format!(
+                        "llstr of a non-None constant into harvested STRPTR field {field_name}"
+                    )));
+                }
+            },
+        };
+        Ok(LinkArg::Value(
+            self.graph
+                .push_op_var(bb_id, crate::model::llstr_call(operand), true)
+                .expect("llstr defines a result"),
         ))
     }
 
@@ -4831,6 +4921,13 @@ impl<'a> Lowering<'a> {
                                 &field_ty,
                                 &field.name,
                                 LinkArg::Value(arg.clone()),
+                            )?;
+                            let wrapped = self.maybe_wrap_harvested_strptr_store(
+                                bb_id,
+                                owner,
+                                &field_ty,
+                                &field.name,
+                                wrapped,
                             )?;
                             if let Some(value) = wrapped.as_variable() {
                                 *arg = value.clone();
@@ -8776,6 +8873,15 @@ impl<'a> Lowering<'a> {
         ) {
             return Ok(narrowed);
         }
+        if let Some(hl) = self.maybe_hlstr_harvested_strptr_field_load(
+            bb_id,
+            &owner_root,
+            &place_ty,
+            Some(&field_ty),
+            res.clone(),
+        ) {
+            return Ok(hl);
+        }
         // Overlay `w_cls` is GCREF (`overlay_field_lltype`).
         // Recast that SomePtr getattr onto the instance so
         // `instance_getclass` can merge it with
@@ -8887,6 +8993,8 @@ impl<'a> Lowering<'a> {
                 // (`annlowlevel.py`; `rclass.py` `ll_cast_to_object`).
                 if self.harvested_objectptr_field(&owner_root, dest_ty) {
                     value = self.emit_cast_instance_to_base_ptr_store(bb_id, value, &field_name)?;
+                } else if self.harvested_strptr_field(&owner_root, dest_ty) {
+                    value = self.emit_llstr_store(bb_id, value, &field_name)?;
                 } else {
                     value = self.narrow_typed_ref_field_value(bb_id, value, Some(dest_ty));
                 }
@@ -11501,11 +11609,14 @@ impl<'a> Lowering<'a> {
                 // Error-carrier field 0 stores the inner object class
                 // (`PyErrorObject`), matching `recast_error_carrier_field_store`.
                 // A harvested `OBJECTPTR` field is `cast_instance_to_base_ptr`
-                // at the FieldWrite (`annlowlevel.py`); skip the instance
-                // recast so setattr sees `SomePtr`.
+                // at the FieldWrite (`annlowlevel.py`); a harvested `STRPTR`
+                // field is `llstr`. Skip the instance recast so setattr
+                // sees `SomePtr`.
                 let field_owner = owner_root.as_deref().unwrap_or(result_owner.as_str());
-                let skip_instance_narrow =
-                    declared_ty.is_some_and(|ty| self.harvested_objectptr_field(field_owner, ty));
+                let skip_instance_narrow = declared_ty.is_some_and(|ty| {
+                    self.harvested_objectptr_field(field_owner, ty)
+                        || self.harvested_strptr_field(field_owner, ty)
+                });
                 AggregateField {
                     name,
                     void,
