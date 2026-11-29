@@ -7665,10 +7665,18 @@ impl<'a> Lowering<'a> {
 
     /// True when `var` is already `rffi.py` `CCHARP`: a stamped
     /// `Ptr(Array(Char))`, an Input whose `class_root` is `CCHARP`, a
-    /// fat-window `FatData` word, or `rffi.get_raw_address_of_string`.
+    /// byte-window `FatData` word, or `rffi.get_raw_address_of_string`.
     /// `cast_int_to_ptr` / `rffi.cast` results carry that stamp on the
     /// producer; `ann_cast_int_to_ptr` of an already-`SomePtr` cell is
     /// rejected, so those producers must not be recast.
+    ///
+    /// A `FatData` word is already `CCHARP` only when the FieldRead is
+    /// the window data word (`retarget_window_fat_operand`): raw owner
+    /// (`owner_declared_gc == Some(false)`), `Unsigned` (the `u8` /
+    /// `str` window bank), and not a GC reference. `fat_part_value_type`
+    /// types a GC FatData as `Ref`; that producer falls through to
+    /// `var_is_gc_ref_value` (`ll2ctypes.py` `ForceCastEntry` /
+    /// `rffi.cast`).
     pub(in crate::front::mir) fn var_already_ccharp(&self, var: &Variable) -> bool {
         if var.concretetype().as_ref().is_some_and(lltype_is_ccharp) {
             return true;
@@ -7697,8 +7705,14 @@ impl<'a> Lowering<'a> {
                 class_root: Some(root),
                 ..
             } if root == "CCHARP" => true,
-            OpKind::FieldRead { field, .. }
-                if field.vec_part == Some(crate::model::VecFieldPart::FatData) =>
+            OpKind::FieldRead { field, ty, .. }
+                if field.vec_part == Some(crate::model::VecFieldPart::FatData)
+                    && field.owner_declared_gc == Some(false)
+                    && matches!(ty, ValueType::Unsigned)
+                    && op.result.as_ref().is_some_and(|result| {
+                        crate::model::FunctionGraph::concretetype_of(result)
+                            != crate::model::ConcreteType::GcRef
+                    }) =>
             {
                 true
             }

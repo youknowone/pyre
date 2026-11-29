@@ -37417,6 +37417,207 @@ fn slice_cp_len_name_collision_classifies_by_position() {
     );
 }
 
+fn with_mut_fixture_lowering(f: impl FnOnce(&mut super::Lowering<'_>)) {
+    use majit_charon_reader::ullbc::Unstructured;
+
+    let llbc = empty_llbc();
+    let span = serde_json::json!({"data": {
+        "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
+    }});
+    let body: Unstructured = serde_json::from_value(serde_json::json!({
+        "locals": {"arg_count": 0, "locals": []}, "body": [], "span": span
+    }))
+    .unwrap();
+    let dont_look_inside = std::collections::HashSet::new();
+    let accum = super::AccumulatorFacts::build(&llbc, &body);
+    let tombstoned = std::collections::HashSet::new();
+    let gc_struct_ids_llbc = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
+    let raw_alloc = std::collections::HashSet::<String>::new();
+    let root_state = super::RootStackState::new(&llbc);
+    let root_stack = super::RootStackAnalyzer::new(&llbc, &root_state);
+    let mut lowering = super::Lowering::new(
+        &llbc,
+        "fixture".into(),
+        &body,
+        crate::HostStaticAddrs::default(),
+        &[],
+        None,
+        &dont_look_inside,
+        &tombstoned,
+        &gc_struct_ids_llbc,
+        super::no_immutable_fields(),
+        &raw_alloc,
+        &accum,
+        &root_stack,
+        false,
+        false,
+    )
+    .unwrap();
+    f(&mut lowering);
+}
+
+fn push_fat_data_read(
+    lowering: &mut super::Lowering<'_>,
+    ty: ValueType,
+    owner_declared_gc: Option<bool>,
+    bank: crate::model::ConcreteType,
+) -> crate::flowspace::model::Variable {
+    use crate::model::VecFieldPart;
+
+    let bb = lowering.graph.startblock;
+    let base = lowering
+        .graph
+        .push_op_var(
+            bb,
+            OpKind::Input {
+                name: "base".into(),
+                ty: ValueType::Ref(None),
+                class_root: None,
+                param: None,
+            },
+            true,
+        )
+        .expect("base");
+    let data = lowering.graph.alloc_value_var_with_type(bank);
+    lowering.graph.push_op_with_result_var(
+        bb,
+        OpKind::FieldRead {
+            base,
+            field: FieldDescriptor::new("payload", None)
+                .with_vec_part(VecFieldPart::FatData)
+                .with_owner_declared_gc(owner_declared_gc),
+            ty,
+            pure: false,
+        },
+        data.clone(),
+    );
+    data
+}
+
+fn ccharp_cast_leafs(graph: &crate::model::FunctionGraph) -> Vec<&str> {
+    graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .filter_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } => match segments.last().map(String::as_str) {
+                Some("cast_ptr_to_int" | "cast_int_to_ptr" | "cast") => {
+                    segments.last().map(String::as_str)
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// Window FatData (`retarget_window_fat_operand`): Unsigned, raw owner,
+/// Signed bank. Already `CCHARP`; `coerce_ccharp_in_block` stamps in
+/// place and does not emit a cast (`ann_cast_int_to_ptr` of SomePtr).
+#[test]
+fn window_fat_data_ccharp_is_stamped_without_a_cast() {
+    with_mut_fixture_lowering(|lowering| {
+        let data = push_fat_data_read(
+            lowering,
+            ValueType::Unsigned,
+            Some(false),
+            crate::model::ConcreteType::Signed,
+        );
+        assert!(
+            lowering.var_already_ccharp(&data),
+            "window FatData is already CCHARP; graph={}",
+            lowering.graph.dump()
+        );
+        let bb = lowering.graph.startblock;
+        let coerced = lowering.coerce_ccharp_in_block(bb, data.clone());
+        assert_eq!(
+            coerced,
+            data,
+            "window FatData is stamped in place; graph={}",
+            lowering.graph.dump()
+        );
+        assert!(
+            data.concretetype()
+                .as_ref()
+                .is_some_and(super::lltype_is_ccharp),
+            "window FatData is stamped CCHARP; ct={:?} graph={}",
+            data.concretetype(),
+            lowering.graph.dump()
+        );
+        assert_eq!(
+            ccharp_cast_leafs(&lowering.graph),
+            Vec::<&str>::new(),
+            "window FatData is not recast; graph={}",
+            lowering.graph.dump()
+        );
+    });
+}
+
+/// GC-reference FatData (`fat_part_value_type` Ref unless
+/// `owner_declared_gc == Some(false)`). `coerce_ccharp_in_block` must
+/// not re-stamp; `var_is_gc_ref_value` emits one `rffi.cast` as
+/// `cast_ptr_to_int` then `cast_int_to_ptr` (`ForceCastEntry`).
+#[test]
+fn gc_ref_fat_data_ccharp_is_one_explicit_cast() {
+    with_mut_fixture_lowering(|lowering| {
+        let data = push_fat_data_read(
+            lowering,
+            ValueType::Ref(None),
+            None,
+            crate::model::ConcreteType::GcRef,
+        );
+        assert!(
+            !lowering.var_already_ccharp(&data),
+            "GC FatData is not already CCHARP; graph={}",
+            lowering.graph.dump()
+        );
+        let bb = lowering.graph.startblock;
+        let coerced = lowering.coerce_ccharp_in_block(bb, data.clone());
+        assert_ne!(
+            coerced,
+            data,
+            "GC FatData is converted, not re-stamped; graph={}",
+            lowering.graph.dump()
+        );
+        assert!(
+            !data
+                .concretetype()
+                .as_ref()
+                .is_some_and(super::lltype_is_ccharp),
+            "GC FatData operand is not re-stamped CCHARP; ct={:?} graph={}",
+            data.concretetype(),
+            lowering.graph.dump()
+        );
+        assert!(
+            coerced
+                .concretetype()
+                .as_ref()
+                .is_some_and(super::lltype_is_ccharp),
+            "cast result is CCHARP; ct={:?} graph={}",
+            coerced.concretetype(),
+            lowering.graph.dump()
+        );
+        assert_eq!(
+            ccharp_cast_leafs(&lowering.graph),
+            ["cast_ptr_to_int", "cast_int_to_ptr"],
+            "one rffi.cast (cast_ptr_to_int then cast_int_to_ptr); graph={}",
+            lowering.graph.dump()
+        );
+        assert_eq!(
+            call_producer_leaf(&lowering.graph, &coerced)
+                .as_ref()
+                .and_then(|s| s.last())
+                .map(String::as_str),
+            Some("cast_int_to_ptr"),
+            "result producer is the dest-typed cast_int_to_ptr; graph={}",
+            lowering.graph.dump()
+        );
+    });
+}
+
 /// `oefmt_single_t` `valuefmt.as_ptr()` is `rffi.get_raw_address_of_string`
 /// (`__majit_get_raw_address_of_string`).  A leftover
 /// `core::str::<Impl>::as_ptr` FunctionPath is the prepass wall.
