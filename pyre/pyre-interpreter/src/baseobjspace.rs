@@ -7572,6 +7572,16 @@ pub(crate) fn getdictvalue(obj: PyObjectRef, name: &str) -> Result<Option<PyObje
             )
         };
     }
+    // `W_Root.getdict` default: a type without an instance dict answers
+    // None, so `W_Root.getdictvalue` is None without a dictionary probe.
+    // Every typed `getdict` owner (type, module, function, staticmethod,
+    // classmethod, exception, IO base, thread-local) is a hasdict type.
+    if let Some(w_type) = crate::typedef::r#type(obj)
+        && !unsafe { pyre_object::w_type_get_hasdict(w_type.as_ptr()) }
+    {
+        debug_assert!(matches!(getdict(obj), Ok(w_dict) if w_dict.is_null()));
+        return Ok(None);
+    }
     // `getdict` can run `_thread._local` Python and allocate.  After a
     // red `has_mapdict_storage` the descent scan cannot prove the
     // mapdict arm, so keep this fallback off the look-inside graph.
