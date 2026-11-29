@@ -1039,6 +1039,20 @@ pub struct WrapperCall {
 /// `BuiltinCode::getdocstring`, which is the lazy fallback used by
 /// `Function.fget_func_doc` (function.py).
 #[repr(C)]
+#[majit_macros::jit_immutable_fields(
+    "name",
+    "func",
+    "func_args0",
+    "func_args1",
+    "fastfunc_2",
+    "docstring",
+    "fast_natural_arity",
+    "sig",
+    "owner",
+    "module",
+    "wrapper",
+    "new_self"
+)]
 pub struct BuiltinCode {
     pub ob: PyObject,
     pub name: &'static str,

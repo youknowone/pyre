@@ -12717,7 +12717,8 @@ impl CallControl {
             // target is a candidate, the same check BFS applies to an
             // indirect-call callee.
             for path in &fastfunc_2 {
-                let look_inside = match self.function_graphs.get(path) {
+                let path = self.function_graphs.canonical_path(path);
+                let look_inside = match self.function_graphs.get(&path) {
                     Some(graph_ref) => policy.look_inside_graph(&graph_ref),
                     None => false,
                 };
@@ -14892,8 +14893,16 @@ impl CallControl {
                         .then_with(|| a.segments.cmp(&b.segments))
                 })
                 .expect("address bucket holds at least one alias");
-            result.push(pick);
+            // The family names that object the way `get_jitcode` keys it.
+            result.push(self.function_graphs.canonical_path(&pick));
         }
+        // The family is put in path order: the jitcode numbering that follows
+        // from it is then the same for every build of one tree.
+        result.sort_by(|a, b| {
+            a.display_name()
+                .cmp(&b.display_name())
+                .then_with(|| a.segments.cmp(&b.segments))
+        });
         result
     }
 
@@ -33267,6 +33276,31 @@ mod tests {
         let family_path = cc.builtin_wrapper_indirect_graphs()[0].clone();
         assert_eq!(family_path, harvest);
         assert!(!cc.builtin_wrapper_indirect_graphs().contains(&identity));
+
+        let shell = cc.get_jitcode(&identity);
+        assert!(
+            cc.jitcodes()
+                .get(&family_path)
+                .is_some_and(|got| std::sync::Arc::ptr_eq(got, &shell)),
+            "family member must be the jitcodes harvest key"
+        );
+    }
+
+    /// The fastfunc_2 PBC family names the graph object (`canonical_path`).
+    #[test]
+    fn builtin_fastfunc_2_family_names_the_canonical_graph() {
+        let mut cc = CallControl::new();
+        let harvest = CallPath::from_segments(["mod", "__majit_fastfunc_2_f"]);
+        let identity = CallPath::from_segments(["crate", "mod", "__majit_fastfunc_2_f"]);
+        cc.register_function_graph(identity.clone(), FunctionGraph::new("__majit_fastfunc_2_f"));
+        cc.function_graphs_mut()
+            .share_path(harvest.clone(), &identity);
+        cc.function_graphs_mut().mark_canonical_path(&harvest);
+        cc.register_function_fnaddr(identity.clone(), 0x1000);
+
+        let family_path = cc.builtin_fastfunc_2_indirect_graphs()[0].clone();
+        assert_eq!(family_path, harvest);
+        assert!(!cc.builtin_fastfunc_2_indirect_graphs().contains(&identity));
 
         let shell = cc.get_jitcode(&identity);
         assert!(
