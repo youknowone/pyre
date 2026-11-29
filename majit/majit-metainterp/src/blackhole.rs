@@ -11444,7 +11444,7 @@ fn read_list_from_regs(regs: &[i64], code: &[u8], pos: usize, gc_ptrs: bool) -> 
     read_list_from(regs, code, pos, gc_ptrs, &mut [])
 }
 
-#[inline]
+#[inline(always)]
 fn read_list_from(
     regs: &[i64],
     code: &[u8],
@@ -11467,16 +11467,16 @@ fn read_list_from(
     (values, pos + 1 + count)
 }
 
-#[inline]
+#[inline(always)]
 fn read_list_i(bh: &BlackholeInterpreter, code: &[u8], pos: usize) -> (BhArgList, usize) {
     read_list_i_live(bh, code, pos, &mut [])
 }
-#[inline]
+#[inline(always)]
 fn read_list_r(bh: &BlackholeInterpreter, code: &[u8], pos: usize) -> (BhArgList, usize) {
     read_list_r_live(bh, code, pos, &mut [])
 }
 
-#[inline]
+#[inline(always)]
 fn read_list_i_live(
     bh: &BlackholeInterpreter,
     code: &[u8],
@@ -11485,7 +11485,7 @@ fn read_list_i_live(
 ) -> (BhArgList, usize) {
     read_list_from(&bh.registers_i, code, pos, false, live)
 }
-#[inline]
+#[inline(always)]
 fn read_list_r_live(
     bh: &BlackholeInterpreter,
     code: &[u8],
@@ -11494,7 +11494,7 @@ fn read_list_r_live(
 ) -> (BhArgList, usize) {
     read_list_from(&bh.registers_r, code, pos, true, live)
 }
-#[inline]
+#[inline(always)]
 fn read_list_f_live(
     bh: &BlackholeInterpreter,
     code: &[u8],
@@ -11570,18 +11570,17 @@ impl RList {
     }
 }
 
-#[inline]
+#[inline(always)]
 fn read_irf(bh: &BlackholeInterpreter, code: &[u8], pos: usize) -> IrfLists {
     let mut live = [GcRef(0); 3];
     let (mut ai, p) = read_list_i_live(bh, code, pos, &mut []);
     live[0] = ai.as_gcref();
     let (mut ar, p) = read_list_r_live(bh, code, p, &mut live[..1]);
     live[1] = ar.as_gcref();
-    let (mut af, p) = read_list_f_live(bh, code, p, &mut live[..2]);
+    let (af, p) = read_list_f_live(bh, code, p, &mut live[..2]);
     live[2] = af.as_gcref();
     ai.reload(live[0]);
     ar.reload(live[1]);
-    af.reload(live[2]);
     let _roots = ListRootGuard::push(&live);
     IrfLists {
         ai,
@@ -11592,15 +11591,16 @@ fn read_irf(bh: &BlackholeInterpreter, code: &[u8], pos: usize) -> IrfLists {
     }
 }
 
-#[inline]
+#[inline(always)]
 fn read_ir(bh: &BlackholeInterpreter, code: &[u8], pos: usize) -> IrLists {
     let mut live = [GcRef(0); 2];
     let (mut ai, p) = read_list_i_live(bh, code, pos, &mut []);
     live[0] = ai.as_gcref();
-    let (mut ar, p) = read_list_r_live(bh, code, p, &mut live[..1]);
+    let (ar, p) = read_list_r_live(bh, code, p, &mut live[..1]);
     live[1] = ar.as_gcref();
+    // R alloc may have rewritten `live[0]` (`framework.py` `pop_roots`
+    // around `collect_and_reserve`). `ar` is that alloc's return.
     ai.reload(live[0]);
-    ar.reload(live[1]);
     let _roots = ListRootGuard::push(&live);
     IrLists {
         ai,
@@ -11610,7 +11610,7 @@ fn read_ir(bh: &BlackholeInterpreter, code: &[u8], pos: usize) -> IrLists {
     }
 }
 
-#[inline]
+#[inline(always)]
 fn read_r(bh: &BlackholeInterpreter, code: &[u8], pos: usize) -> RList {
     let (ar, p) = read_list_r_live(bh, code, pos, &mut []);
     let live = [ar.as_gcref()];
@@ -16086,14 +16086,13 @@ fn read_recursive_call_args(bh: &BlackholeInterpreter, code: &[u8], p: usize) ->
     live[3] = ri.as_gcref();
     let (mut rr, p) = read_list_r_live(bh, code, p, &mut live[..4]);
     live[4] = rr.as_gcref();
-    let (mut rf, p) = read_list_f_live(bh, code, p, &mut live[..5]);
+    let (rf, p) = read_list_f_live(bh, code, p, &mut live[..5]);
     live[5] = rf.as_gcref();
     gi.reload(live[0]);
     gr.reload(live[1]);
     gf.reload(live[2]);
     ri.reload(live[3]);
     rr.reload(live[4]);
-    rf.reload(live[5]);
     let _roots = ListRootGuard::push(&live);
     RecurseLists {
         jdindex,
