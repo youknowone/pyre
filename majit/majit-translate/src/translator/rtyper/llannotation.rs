@@ -550,7 +550,7 @@ fn carray_item_field_annotation(field_t: lltype::LowLevelType) -> SomeValue {
             std::collections::BTreeMap::new(),
         ));
     }
-    highlevel_of_ptr_field_annotation(lltype_to_annotation(field_t))
+    lltype_to_annotation(field_t)
 }
 
 fn is_pointer_word_lltype(ty: &lltype::LowLevelType) -> bool {
