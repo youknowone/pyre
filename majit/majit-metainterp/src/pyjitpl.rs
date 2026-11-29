@@ -22491,11 +22491,26 @@ impl<'a> SharedBlackholeInterpPool<'a> {
 }
 
 impl crate::blackhole::BlackholeInterpPool for SharedBlackholeInterpPool<'_> {
+    #[inline(always)]
     fn with_builder<R>(
         &mut self,
         f: impl FnOnce(&mut crate::blackhole::BlackholeInterpBuilder) -> R,
     ) -> R {
         f(&mut *self.shared.borrow_mut())
+    }
+
+    /// `blackhole.py` `BlackholeInterpBuilder.acquire_interp` on the
+    /// GIL-serialised builder field.
+    #[inline(always)]
+    fn acquire_interp(&mut self) -> Box<crate::blackhole::BlackholeInterpreter> {
+        self.shared.borrow_mut().acquire_interp()
+    }
+
+    /// `blackhole.py` `BlackholeInterpBuilder.release_interp` as
+    /// `_run_forever` invokes it on `blackholeinterp.builder`.
+    #[inline(always)]
+    fn release_interp(&mut self, interp: Box<crate::blackhole::BlackholeInterpreter>) {
+        self.shared.borrow_mut().release_interp(interp)
     }
 }
 

@@ -1173,6 +1173,7 @@ impl BlackholeInterpreter {
     /// Does not clear constants (they are prebuilt). `tmpreg_r` is cleared
     /// by [`Self::get_tmpreg_r`] after the read (`blackhole.py
     /// BlackholeInterpreter.get_tmpreg_r`).
+    #[inline]
     pub fn cleanup_registers(&mut self) {
         // blackhole.py: `for i in range(self.jitcode.num_regs_r()):
         // self.registers_r[i] = NULL`. The `min` keeps the old per-index
@@ -2901,10 +2902,12 @@ impl Default for BlackholeInterpBuilder {
 pub trait BlackholeInterpPool {
     fn with_builder<R>(&mut self, f: impl FnOnce(&mut BlackholeInterpBuilder) -> R) -> R;
 
+    #[inline(always)]
     fn acquire_interp(&mut self) -> Box<BlackholeInterpreter> {
         self.with_builder(BlackholeInterpBuilder::acquire_interp)
     }
 
+    #[inline(always)]
     fn release_interp(&mut self, interp: Box<BlackholeInterpreter>) {
         self.with_builder(|builder| builder.release_interp(interp))
     }
@@ -3315,6 +3318,7 @@ impl BlackholeInterpBuilder {
     }
 
     /// `blackhole.py` `BlackholeInterpBuilder.release_interp`
+    #[inline(always)]
     pub fn release_interp(&mut self, mut interp: Box<BlackholeInterpreter>) {
         interp.cleanup_registers();
         // A pooled interpreter stays registered with the GC, and the walker
