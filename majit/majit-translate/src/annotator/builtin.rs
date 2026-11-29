@@ -2333,10 +2333,12 @@ fn cast_instance_intrinsic(
         }
     };
     // Every arm below sees this peeled root. A by-value
-    // `#[repr(transparent)]` wrapper whose inner is a pointer
+    // `#[repr(transparent)]` wrapper whose innermost payload is one
+    // pointer onto a registered struct
     // (`Bookkeeper::peel_transparent_cast_root`) is the pointee
-    // (`rclass.py` `ll_cast_to_object` / `lltype.py` `cast_pointer`).
-    // A scalar inner keeps the named dest.
+    // (`rclass.py` `ll_cast_to_object` / `lltype.py` `cast_pointer` /
+    // `ann_cast_pointer`). `GCREF` is kept as-is. A scalar inner,
+    // extra pointer level, or unknown pointee keeps the named dest.
     let root = bk.peel_transparent_cast_root(&root);
     let operand = arg_at(args_s, 0, crate::runtime_names::shims::CAST_INSTANCE);
     // Nullability travels with the value, not with the target spelling: a
