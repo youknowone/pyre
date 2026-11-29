@@ -262,6 +262,24 @@ unsafe fn instance_node_getdictvalue_checked_str(
     }
 }
 
+/// Residual ABI of `getdictvalue_via_dict`: the name is rstr `Ptr(STR)`
+/// (one word), not a fat `&str`, and the result is the Ok payload
+/// (`Option<PyObjectRef>` as one ref, null = None). Err is
+/// `BH_LAST_EXC_VALUE`. Unique look-inside of `getdictvalue` leftover
+/// `residual_call_r_r` executes this live.
+unsafe fn getdictvalue_via_dict_str(
+    obj: pyre_object::PyObjectRef,
+    name: *const pyre_object::unicodeobject::UnicodeValueStorage,
+) -> pyre_object::PyObjectRef {
+    match crate::baseobjspace::getdictvalue_via_dict(obj, unsafe {
+        core::str::from_utf8_unchecked(pyre_object::unicodeobject::utf8_payload_bytes(name))
+    }) {
+        Ok(Some(value)) => value,
+        Ok(None) => pyre_object::PY_NULL,
+        Err(error) => crate::runtime_ops::jit_publish_residual_error_ref(error),
+    }
+}
+
 /// Residual ABI of `module_dict_entries_get` (`celldict.py`
 /// `_getdictvalue_no_unwrapping_pure` `unerase(w_dict.dstorage).get(key)`).
 /// The native item takes fat `&str`; unique look-inside leftover
@@ -4137,12 +4155,13 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>) {
         "pyre_interpreter::dict_missing_or_key_error",
         crate::baseobjspace::dict_missing_or_key_error_jit_abi,
     );
-    push_abi_unsound_argument_alias_pair(
+    // The leftover residual passes the name as rstr `Ptr(STR)`; the STR
+    // trampoline (`getdictvalue_via_dict_str`) is the callee.
+    upa2!(
         &mut entries,
-        &mut abi_unsound_arguments,
         "pyre_interpreter::baseobjspace::getdictvalue_via_dict",
         "pyre_interpreter::getdictvalue_via_dict",
-        crate::baseobjspace::getdictvalue_via_dict as *const (),
+        getdictvalue_via_dict_str,
     );
     push_abi_unsound_argument_alias_pair(
         &mut entries,
@@ -8833,6 +8852,12 @@ mod tests {
             bindings["pyre_interpreter::instance_node_getdictvalue_checked"] as usize
         ));
         assert!(!is_abi_unsound_argument_residual(
+            bindings["pyre_interpreter::baseobjspace::getdictvalue_via_dict"] as usize
+        ));
+        assert!(!is_abi_unsound_argument_residual(
+            bindings["pyre_interpreter::getdictvalue_via_dict"] as usize
+        ));
+        assert!(!is_abi_unsound_argument_residual(
             bindings["pyre_interpreter::shared_opcode::opcode_build_tuple"] as usize
         ));
         assert!(!is_abi_unsound_argument_residual(
@@ -8911,6 +8936,22 @@ mod tests {
         assert_ne!(
             getdictvalue_trampoline, getdictvalue_raw,
             "must not publish the fat-&Wtf8 item"
+        );
+        let via_dict_trampoline = super::getdictvalue_via_dict_str as *const () as usize as i64;
+        let via_dict_raw = crate::baseobjspace::getdictvalue_via_dict as *const () as usize as i64;
+        assert_occupied_binding(
+            &bindings,
+            "pyre_interpreter::baseobjspace::getdictvalue_via_dict",
+            via_dict_trampoline,
+        );
+        assert_occupied_binding(
+            &bindings,
+            "pyre_interpreter::getdictvalue_via_dict",
+            via_dict_trampoline,
+        );
+        assert_ne!(
+            via_dict_trampoline, via_dict_raw,
+            "must not publish the fat-&str item"
         );
         assert!(!is_abi_unsound_argument_residual(
             bindings["pyre_object::dictmultiobject::w_dict_len"] as usize

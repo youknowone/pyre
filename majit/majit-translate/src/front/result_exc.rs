@@ -16102,6 +16102,32 @@ fn shell_field_write(
         })
 }
 
+/// Shared dest-slot classification for a Call / IndirectCall whose dest
+/// is a Result. `__pos_0` on the shell is `Project`. `Ok(())` is unit
+/// `ConstNone` (`rnone.py` `NoneRepr`). A payload-bearing Result with
+/// neither capture nor `__pos_0` is the closure: Call declines, IndirectCall
+/// remints (`exceptiontransform.py` `gen_exc_check` after `indirect_call`).
+fn classify_result_dest_slot(
+    graph: &FunctionGraph,
+    source: usize,
+    var: &Variable,
+    result_ty: &ValueType,
+    on_payload_without_pos0: impl FnOnce() -> Result<SlotAction, String>,
+) -> Result<SlotAction, String> {
+    let field = shell_field_write(graph, source, var);
+    if field.is_some() {
+        return Ok(SlotAction::Project(SlotProjection { pos: 0, field }));
+    }
+    match call_result_ty_ok_is_unit(result_ty) {
+        Some(true) => Ok(SlotAction::Project(SlotProjection {
+            pos: 0,
+            field: None,
+        })),
+        Some(false) => on_payload_without_pos0(),
+        None => Ok(SlotAction::Ready),
+    }
+}
+
 fn inputarg_used_outside_pos0(graph: &FunctionGraph, block: usize, var: &Variable) -> bool {
     let body = &graph.blocks[block];
     if matches!(&body.exitswitch, Some(ExitSwitch::Value(sw)) if sw == var) {
@@ -16215,6 +16241,7 @@ struct DiamondPlan {
     shell_positions: Vec<usize>,
 }
 
+#[derive(Debug)]
 struct SlotProjection {
     pos: usize,
     /// `None` is a payload-less `Ok(())`: the split block defines `ConstNone`.
@@ -16228,6 +16255,7 @@ struct AdjustPlan {
     projections: Vec<SlotProjection>,
 }
 
+#[derive(Debug)]
 enum SlotAction {
     Ready,
     /// `call_block` still produces the `Result` shell `result`.
@@ -16321,49 +16349,25 @@ fn classify_slot_value(
                 }
                 return Ok(SlotAction::Project(SlotProjection { pos: 0, field }));
             }
-            let field = shell_field_write(graph, source, var);
-            if field.is_some() {
-                return Ok(SlotAction::Project(SlotProjection { pos: 0, field }));
-            }
-            // `annrpython.py` `follow_link` binds each link arg to the
-            // target inputarg. `Project { field: None }` mints unit
-            // `ConstNone` (`rnone.py` `NoneRepr`); that is only `Ok(())`.
-            match call_result_ty_ok_is_unit(result_ty) {
-                Some(true) => {
-                    return Ok(SlotAction::Project(SlotProjection {
-                        pos: 0,
-                        field: None,
-                    }));
-                }
-                Some(false) => {
-                    return Err(format!(
-                        "{name}: merged continue block {source} payload-bearing \
-                         Result Call `{target}` has no capture and no __pos_0"
-                    ));
-                }
-                None => return Ok(SlotAction::Ready),
-            }
+            return classify_result_dest_slot(graph, source, var, result_ty, || {
+                Err(format!(
+                    "{name}: merged continue block {source} payload-bearing \
+                     Result Call `{target}` has no capture and no __pos_0"
+                ))
+            });
         }
         if let OpKind::IndirectCall { result_ty, .. } = kind {
-            let field = shell_field_write(graph, source, var);
-            if field.is_some() {
-                return Ok(SlotAction::Project(SlotProjection { pos: 0, field }));
-            }
-            match call_result_ty_ok_is_unit(result_ty) {
-                Some(true) => {
-                    return Ok(SlotAction::Project(SlotProjection {
-                        pos: 0,
-                        field: None,
-                    }));
-                }
-                Some(false) => {
-                    return Err(format!(
-                        "{name}: merged continue block {source} payload-bearing \
-                         Result IndirectCall has no capture and no __pos_0"
-                    ));
-                }
-                None => return Ok(SlotAction::Ready),
-            }
+            return classify_result_dest_slot(graph, source, var, result_ty, || {
+                // Capture (`desugar/call.rs`) skips a family IndirectCall
+                // whose Ok payload shares the Result shell's Ref bank.
+                // `Some(false)` is that skipped shape; remint onto Ref.
+                // `exceptiontransform.py` `gen_exc_check` / `RaiseAnalyzer.can_raise`.
+                Ok(SlotAction::Remint {
+                    call_block: source,
+                    result: var.clone(),
+                    payload_ty: ValueType::Ref(None),
+                })
+            });
         }
         if is_branch_result(graph, var) {
             return Err(format!(
@@ -27025,6 +27029,117 @@ mod merged_continue_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn payload_result_indirect_call_classifies_like_direct_call() {
+        // rustc join of `return f(...)` (family IndirectCall, uncaptured)
+        // and a named Call (captured) onto one return phi. Same shape as
+        // function::fastcall_2 / funccall_2_builtin.
+        let mut graph = FunctionGraph::new("merged_indirect_and_call");
+        let (merge, merge_args) = graph.create_block_with_arg_vars(1);
+        graph.set_return(merge, Some(merge_args[0].clone()));
+
+        let result_ty = ValueType::Ref(Some("core::result::Result<*mut (),E>".into()));
+
+        let (call_bb, _) = graph.create_block_with_arg_vars(0);
+        let call_result = graph
+            .push_op_var(
+                call_bb,
+                OpKind::Call {
+                    target: CallTarget::function_path(["callee"]),
+                    args: Vec::new(),
+                    result_ty: result_ty.clone(),
+                },
+                true,
+            )
+            .expect("call");
+        graph.set_goto(call_bb, merge, vec![call_result.clone()]);
+
+        let (indirect_bb, _) = graph.create_block_with_arg_vars(0);
+        let funcptr = graph.alloc_value_var();
+        let arg0 = graph.alloc_value_var();
+        let arg1 = graph.alloc_value_var();
+        let indirect_result = graph
+            .push_op_var(
+                indirect_bb,
+                OpKind::IndirectCall {
+                    funcptr,
+                    args: vec![arg0, arg1],
+                    graphs: Some(Vec::new()),
+                    family_key: Some(crate::model::IndirectFamilyKey::fnptr_field(
+                        "gateway::BuiltinCode",
+                        "fastfunc_2",
+                    )),
+                    result_ty: result_ty.clone(),
+                },
+                true,
+            )
+            .expect("indirect");
+        graph.set_goto(indirect_bb, merge, vec![indirect_result.clone()]);
+
+        let start = graph.startblock;
+        let cond = graph
+            .push_op_var(start, OpKind::ConstInt(0), true)
+            .expect("cond");
+        graph.block_mut(start).exitswitch = Some(ExitSwitch::Value(cond));
+        graph.block_mut(start).exits = vec![
+            Link::new_mixed(vec![], call_bb, Some(ExitCase::Const(ConstValue::Int(0)))),
+            Link::new_mixed(
+                vec![],
+                indirect_bb,
+                Some(ExitCase::Const(ConstValue::Int(1))),
+            ),
+        ];
+
+        // Direct classify, empty capture list: the family IndirectCall
+        // is the skipped-capture shape.
+        let action = classify_slot_value(&graph, indirect_bb.0, &indirect_result, &[], 0)
+            .expect("indirect payload Result classifies");
+        assert!(
+            matches!(
+                action,
+                SlotAction::Remint {
+                    payload_ty: ValueType::Ref(None),
+                    ..
+                }
+            ),
+            "expected Remint of Ref payload, got {action:?}"
+        );
+
+        let declined = classify_slot_value(&graph, call_bb.0, &call_result, &[], 0)
+            .expect_err("uncaptured payload Call still declines");
+        assert!(
+            declined.contains("has no capture and no __pos_0"),
+            "expected Call decline, got {declined}"
+        );
+
+        let results = vec![ResultExcCall::new(call_result, None, ValueType::Ref(None))];
+        let outcome = rewire_result_exc_call_sites(
+            &mut graph,
+            &results,
+            true,
+            crate::ErrorCarrierSpec::default(),
+        )
+        .expect("merged continue rewires");
+        assert_eq!(outcome.tail_forwards, 1);
+
+        assert!(
+            matches!(
+                graph.blocks[call_bb.0].exitswitch,
+                Some(ExitSwitch::LastException)
+            ),
+            "captured Call gets LastException"
+        );
+        assert!(
+            matches!(
+                graph.blocks[indirect_bb.0].exitswitch,
+                Some(ExitSwitch::LastException)
+            ),
+            "IndirectCall gets LastException"
+        );
+        assert_eq!(graph.blocks[call_bb.0].exits.len(), 2);
+        assert_eq!(graph.blocks[indirect_bb.0].exits.len(), 2);
     }
 
     fn call_leaf(op: &SpaceOperation, leaf: &str) -> bool {
