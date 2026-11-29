@@ -9838,12 +9838,12 @@ impl<M: Clone> MetaInterp<M> {
         // pyjitpl.py:2969: GUARD_FUTURE_CONDITION and heapcache.py:176:
         // GUARD_NOT_INVALIDATED are both emitted during tracing in
         // close_loop_args_at (state.rs) via record_guard → capture_resumedata.
-        let jump_oprefs: Vec<OpRef> = jump_args.iter().map(|b| b.to_opref()).collect();
-        self.compile_tracing
-            .as_mut()
-            .unwrap()
-            .recorder
-            .close_loop(&jump_oprefs);
+        let recorder = &mut self.compile_tracing.as_mut().unwrap().recorder;
+        let jump_oprefs: Vec<OpRef> = jump_args
+            .iter()
+            .map(|b| recorder.frontend_opref(b))
+            .collect();
+        recorder.close_loop(&jump_oprefs);
         // `materialize_ops` copies `FrontendSlot.concrete` onto op values
         // and interns. `walk_active_trace_refs` stops seeing this recorder
         // at `take`, so materialize first.
@@ -11293,9 +11293,12 @@ impl<M: Clone> MetaInterp<M> {
         } else {
             None
         };
-        let finish_oprefs: Vec<OpRef> = finish_args.iter().map(|b| b.to_opref()).collect();
         let cut_at = {
             let ctx = self.tracing.as_mut().unwrap();
+            let finish_oprefs: Vec<OpRef> = finish_args
+                .iter()
+                .map(|b| ctx.recorder.frontend_opref(b))
+                .collect();
 
             // pyjitpl.py compile_trace: save position before recording JUMP/FINISH
             let cut_at = ctx.get_trace_position();
@@ -11799,7 +11802,10 @@ impl<M: Clone> MetaInterp<M> {
             let jump_cut = {
                 let ctx = self.compile_tracing.as_mut().unwrap();
                 let jump_cut = ctx.get_trace_position();
-                let jump_oprefs: Vec<OpRef> = jump_args.iter().map(|b| b.to_opref()).collect();
+                let jump_oprefs: Vec<OpRef> = jump_args
+                    .iter()
+                    .map(|b| ctx.recorder.frontend_opref(b))
+                    .collect();
                 ctx.close_loop(&jump_oprefs);
                 jump_cut
             };

@@ -2517,6 +2517,12 @@ impl TraceCtx {
     /// regresses bench (tested under ).
     pub fn cut_trace(&mut self, pos: TracePosition) {
         self.recorder.cut(pos);
+        if self.recorder.has_byte_buffer() {
+            // `snapshots` is a decode of `_snapshot_data` for the guards
+            // that were live when it was filled (`opencoder.py`
+            // `get_snapshot_iter`); the guards past `pos` are gone.
+            self.snapshots.clear();
+        }
         if let Some(observer) = self.cut_observer {
             observer(&pos);
         }

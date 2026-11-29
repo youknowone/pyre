@@ -1522,6 +1522,28 @@ impl Trace {
             .collect()
     }
 
+    /// Whether `ops` holds every recorded operation: always for the
+    /// `Vec<Op>` recorder, and for the byte recorder only until the next
+    /// operation is recorded after `materialize_into_ops`.
+    fn materialized_ops_are_current(&self) -> bool {
+        self.trb.is_none() || self.ops.len() == self.slots.len()
+    }
+
+    /// The front-end box behind `op`, as an operand of a new recording
+    /// (`opencoder.py` `Trace._encode` reads `box.get_position()` off the
+    /// box object). A producer materialized by `box_for_operand` carries
+    /// its `_index`; the box occupying that position is the one it stands
+    /// for. Any other operand already names its box.
+    pub(crate) fn frontend_opref(&self, op: &Operand) -> OpRef {
+        let opref = op.to_opref();
+        if let Some(bound) = op.bound_op()
+            && self.ops.iter().any(|o| majit_ir::OpRc::ptr_eq(o, &bound))
+        {
+            return self.live_opref_at(opref.raw());
+        }
+        opref
+    }
+
     /// Position → live front-end box (`live_boxes`).
     pub(crate) fn live_opref_at(&self, position: u32) -> OpRef {
         if let Some(ia) = self.inputarg_at(position) {
@@ -1798,9 +1820,14 @@ impl Trace {
             && let Some(vs) = self.value_slot(r.raw())
         {
             let position = vs.position;
-            if let Some(op) = self.ops.iter().find(|op| {
-                op.opcode.result_type() != Type::Void && op.pos().get().raw() == position
-            }) {
+            // `ops` filled by an earlier `materialize_into_ops` is a stale
+            // copy once more operations are recorded; its producers carry
+            // `_index`, which is not this box's identity any more.
+            if self.materialized_ops_are_current()
+                && let Some(op) = self.ops.iter().find(|op| {
+                    op.opcode.result_type() != Type::Void && op.pos().get().raw() == position
+                })
+            {
                 return Operand::from_bound_op(op);
             }
             if self.byte_mode() {
@@ -4941,6 +4968,28 @@ mod tests {
         let reminted = rec.operand_for_optimizer(&bound);
         assert_eq!(reminted, bound);
         assert_eq!(reminted.to_opref().raw(), pos_b);
+    }
+
+    /// A producer materialized before the closing JUMP is recorded names
+    /// its `_index`. Recording it as an argument encodes the box at that
+    /// position, not the cut FrontendOp whose id is the same number.
+    #[test]
+    fn frontend_opref_resolves_a_materialized_producer_to_its_live_box() {
+        let mut rec = Trace::new();
+        let i0 = rec.record_input_arg(Type::Int);
+        rec.attach_byte_buffer(std::sync::Arc::new(crate::MetaInterpStaticData::new()));
+        let saved = rec.get_position();
+        let a = rec.record_op(OpCode::IntAdd, &[i0, i0]);
+        rec.cut(saved);
+        let b = rec.record_op(OpCode::IntSub, &[i0, i0]);
+        assert_ne!(a, b);
+        rec.materialize_into_ops();
+        let bound = rec.box_for_operand(b);
+        assert_ne!(bound.to_opref(), b);
+        assert_eq!(rec.frontend_opref(&bound), b);
+        rec.close_loop(&[rec.frontend_opref(&bound)]);
+        // `ops` is now a stale copy: the box is named by its id again.
+        assert_eq!(rec.box_for_operand(b).to_opref(), b);
     }
 
     /// Encoding a discarded FrontendOp is a front-end bug
