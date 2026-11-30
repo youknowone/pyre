@@ -611,10 +611,11 @@ pub(in crate::front::mir) struct AggregateField {
     pub(in crate::front::mir) option_of_rust_vec: bool,
     /// Declared field register class from the Charon field TyRef
     /// (`raw_field_address_value_type` then `value_type_of`, the same stamp
-    /// `emit_resolved_adt_field_write` uses). `rewrite_op_setfield`
-    /// takes `RESULT = v_value.concretetype`; `InstanceRepr` FIELDTYPE
-    /// is `inst_` + name. `None` when the aggregate has no field TyRef
-    /// (tuple/array placeholder).
+    /// `emit_resolved_adt_field_write` uses; `tuple_field_value_type` of the
+    /// spelling when that is still untyped). `rewrite_op_setfield` takes
+    /// `RESULT = v_value.concretetype`; `InstanceRepr.rtype_setattr` /
+    /// `Struct._flds[name]` is FIELDTYPE. `None` when the aggregate has no
+    /// field TyRef (tuple/array placeholder).
     pub(in crate::front::mir) declared_value_type: Option<ValueType>,
 }
 
@@ -1124,8 +1125,9 @@ fn ctor_ccharp_field_store(
         None => value.clone(),
     };
     // `S._flds[name]` is the inlined STRUCT (`flatten` / `getsubstruct`).
-    // The positional fallback is `Ref` with no class, which drops that
-    // identity before `flowin_op` can retarget `prefix.rest`.
+    // Missing intern plus a missing declared kind is `Ref` with no class,
+    // which drops that identity before `flowin_op` can retarget
+    // `prefix.rest`.
     if let Some(owner) = &field.by_value_struct {
         return Ok((stored, ValueType::Ref(Some(owner.clone()))));
     }
@@ -1191,13 +1193,16 @@ fn ctor_field_is_raw_u8(ctor: &AggregateCtor, field: &AggregateField) -> bool {
 }
 
 /// Field bank of a ctor write (`rtuple.py` `TupleRepr` / `rclass.py`
-/// `InstanceRepr` FIELDTYPE).
+/// `InstanceRepr.rtype_setattr` FIELDTYPE / `Struct._flds`).
 ///
 /// A shaped tuple or array uses [`positional_shape_metadata`]'s `__pos_N`
 /// intern: a raw `*mut usize` item is `int` (`history.py` `getkind`).
 /// A named struct uses the Charon-declared field type on
-/// [`AggregateField::declared_value_type`]. The write has to use that
-/// same bank so setattr and getattr agree.
+/// [`AggregateField::declared_value_type`]. An ADT variant
+/// (`Result<Wtf8Buf, E>::Ok.__pos_0`) has no tuple intern; the instantiated
+/// field kind is used instead of `Ref(None)`. The stored operand's kind is
+/// never consulted. The write has to use that same bank so setattr and
+/// getattr agree.
 pub(in crate::front::mir) fn positional_ctor_field_value_type(
     result_owner: &str,
     field: &AggregateField,

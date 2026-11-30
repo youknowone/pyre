@@ -9495,6 +9495,15 @@ pub(in crate::front::mir) fn derive_program_metadata(
                 if unresolved
                     && let Some(exact) = crate::codeobject_layout::exact_layout_for(&canonical_name)
                 {
+                    // Instantiation STRUCT identity is
+                    // `concrete_adt_struct_id`: template plus the intern
+                    // `<…>` suffix. `get_field_descr` / `llmemory.offsetof`
+                    // read that STRUCT; it has the probed host layout.
+                    if let Some(args) = majit_ir::descr::generic_args_span(&intern_spelling) {
+                        exact_layouts
+                            .entry(sid.instantiate(args))
+                            .or_insert_with(|| exact.clone());
+                    }
                     exact_layouts.insert(sid, exact);
                 }
                 // `bare leaf → crate-relative module`: drop the crate

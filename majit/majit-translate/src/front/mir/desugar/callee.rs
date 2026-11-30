@@ -551,14 +551,16 @@ fn push_unique_spelling(out: &mut Vec<String>, spelling: String) {
 /// (`FunctionReprBase.call` `descs = list(s_pbc.descriptions)` then
 /// `row_of_graphs`). The family is the union of every store: a static
 /// Aggregate, a runtime constructor, a field assignment through a place,
-/// a `from_access`-style copy of the same `(struct, field)`, and a
-/// constructor parameter whose call sites pass FunDecl constants
+/// a `from_access`-style copy of the same `(struct, field)`, a copy of
+/// another struct's FnPtr field (`FunctionReprBase.call` unions
+/// `s_pbc.descriptions` of that source field), and a constructor
+/// parameter whose call sites pass FunDecl constants
 /// (`description.py FunctionDesc.pycall` unions arguments over call
 /// sites; `bookkeeper.py Bookkeeper.consider_call_site` sees a direct
 /// call and a call through a `SomePBC` of the storing function). A store
 /// that is not a recoverable FunDecl (a parameter with no such call site,
-/// a call result, a field of another type) marks the slot unknown; that
-/// field publishes no row (`FnPtrFamily::Unknown` / `graphs_from` None).
+/// a call result, a non-FnPtr place) marks the slot unknown; that field
+/// publishes no row (`FnPtrFamily::Unknown` / `graphs_from` None).
 pub fn discover_fnptr_field_families(llbc: &Llbc) -> Vec<(String, String, String)> {
     llbc_derived(llbc)
         .fnptr_field_families
@@ -630,6 +632,8 @@ enum FieldStore {
         arg_pos: usize,
     },
     /// Copy of another FnPtr field (`FunctionDesc` of that PBC).
+    /// Resolve unions the source field's FunDecls (`s_pbc.descriptions`);
+    /// an unknown source still opens the dest.
     Alias {
         struct_path: String,
         field: String,
@@ -689,12 +693,17 @@ pub(crate) fn resolve_fnptr_field_families(
                 field,
                 src_struct_path,
                 src_field,
-            } => aliases.push((
-                struct_path.clone(),
-                field.clone(),
-                src_struct_path.clone(),
-                src_field.clone(),
-            )),
+            } => {
+                let edge = (
+                    struct_path.clone(),
+                    field.clone(),
+                    src_struct_path.clone(),
+                    src_field.clone(),
+                );
+                if !aliases.contains(&edge) {
+                    aliases.push(edge);
+                }
+            }
             FieldStore::Param {
                 struct_path,
                 field,
@@ -1383,12 +1392,13 @@ fn record_param_stores(
 ///
 /// `ClosedCopy` is a read of the same `(struct, field)` (`from_access`-style
 /// `x.f` stored into `y.f` of the same type): it adds no new target.
+/// `Copies` is a read of another struct's FnPtr field: resolve unions
+/// that field's FunDecls (`FunctionReprBase.call` / `s_pbc.descriptions`).
 /// `Params` is a constructor argument; `resolve_fnptr_field_families`
 /// unions call sites of that FunDecl path (`FunctionDesc.pycall`).
 /// `Unknown` is any other non-FunDecl (a parameter whose call sites do
-/// not close, a call, a different field). `FunctionReprBase.call` unions
-/// `s_pbc.descriptions`; an unknown store means the annotated set is
-/// not closed.
+/// not close, a call, a non-FnPtr place). An unknown store means the
+/// annotated set is not closed (`graphanalyze.py` `graphs is None`).
 enum StoreSource {
     Funs(std::collections::BTreeSet<u64>),
     Params(std::collections::BTreeSet<(u64, usize)>),
