@@ -4387,7 +4387,7 @@ fn rewrite_body(
                                     match __control {
                                         majit_metainterp::PortalControl::JitException {
                                             exception: majit_metainterp::JitException::ContinueRunningNormally(mut __args),
-                                            terminal: mut __terminal,
+                                            terminal: __published,
                                         } => {
                                             let __resume_pc = __args.portal_pc();
                                             let __driver_meta = majit_metainterp::JitState::build_meta(
@@ -4399,13 +4399,12 @@ fn rewrite_body(
                                                 #state_expr,
                                                 &__driver_meta,
                                                 &mut __args,
-                                                __terminal.as_mut(),
+                                                __published,
                                                 #target_expr,
                                             );
                                             let __crn_args = &*__args;
                                             #green_assigns
                                             #driver_expr.recycle_merge_point_args(__args);
-                                            #driver_expr.store_terminal_scratch(__terminal);
                                             if __resume_pc == usize::MAX {
                                                 #single_pass_finish_exit
                                                 break;
@@ -5796,6 +5795,6 @@ mod tests {
         assert!(expanded.contains("JitException :: ContinueRunningNormally"));
         assert!(expanded.contains("apply_portal_crn"));
         assert!(expanded.contains("recycle_merge_point_args"));
-        assert!(expanded.contains("store_terminal_scratch"));
+        assert!(expanded.contains("terminal : __published"));
     }
 }

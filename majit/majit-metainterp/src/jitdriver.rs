@@ -4,15 +4,16 @@ use crate::jitexc::{ContinueRunningNormallyArgs, PortalResume};
 
 /// Return-value spelling of `warmspot.py handle_jitexception`'s `raise`.
 ///
-/// The blackhole path carries the original `JitException` and the still-owned
-/// bottom-frame image. `ResumeAt` is a compiled JUMP / tracing start / tick.
-/// `Legacy` is every assembler FINISH / Exit that never built an image
-/// (`consume_compiled_entry_result`) and every public-API `PortalResume`
-/// that `finish_portal_control` already consumed.
+/// The blackhole path carries the original `JitException`. The bottom-frame
+/// image stays in `MetaInterp::blackhole_terminal_scratch` when `terminal`
+/// is set (`BlackholeTerminalImage::store_into`). `ResumeAt` is a compiled
+/// JUMP / tracing start / tick. `Legacy` is every assembler FINISH / Exit
+/// that never built an image (`consume_compiled_entry_result`) and every
+/// public-API `PortalResume` that `finish_portal_control` already consumed.
 pub enum PortalControl {
     JitException {
         exception: crate::jitexc::JitException,
-        terminal: Option<crate::blackhole::BlackholeTerminalImage>,
+        terminal: bool,
     },
     ResumeAt(usize),
     Legacy(PortalResume),
@@ -33,6 +34,54 @@ impl PortalControl {
             Self::JitException { .. } => None,
         }
     }
+}
+
+/// `compile.py` `ResumeGuardDescr` field reads (`rd_numb`, `rd_consts`,
+/// `rd_virtuals`, `rd_pendingfields`, `types`, `rd_locs`) without going
+/// through `FailDescr`.
+#[inline]
+fn resume_guard_descr_fields(
+    d: &crate::compile::ResumeGuardDescr,
+) -> (
+    Option<&majit_ir::NumberingRef>,
+    &[majit_ir::Const],
+    Option<&[std::rc::Rc<majit_ir::RdVirtualInfo>]>,
+    &[majit_ir::Type],
+    &[majit_ir::GuardPendingFieldEntry],
+    &[u16],
+) {
+    (
+        d.payload.rd_numb_ref(),
+        d.payload.rd_consts().unwrap_or(&[]),
+        d.payload.rd_virtuals(),
+        unsafe { (*d.types.get()).as_slice() },
+        d.payload.rd_pendingfields().unwrap_or(&[]),
+        unsafe { (*d.rd_locs.get()).as_slice() },
+    )
+}
+
+/// `ResumeGuardCopiedDescr.get_resumestorage` chases `prev` through
+/// `FailDescr`; `resume_guard_from_fail` does not unwrap it.
+#[cold]
+#[inline(never)]
+fn fail_descr_resume_fields(
+    fd: &dyn majit_ir::FailDescr,
+) -> (
+    Option<&majit_ir::NumberingRef>,
+    &[majit_ir::Const],
+    Option<&[std::rc::Rc<majit_ir::RdVirtualInfo>]>,
+    &[majit_ir::Type],
+    &[majit_ir::GuardPendingFieldEntry],
+    &[u16],
+) {
+    (
+        fd.rd_numb_ref(),
+        fd.rd_consts().unwrap_or(&[]),
+        fd.rd_virtuals(),
+        fd.fail_arg_types(),
+        fd.rd_pendingfields().unwrap_or(&[]),
+        fd.rd_locs(),
+    )
 }
 
 /// Terminal state from a single-frame tracing-abort blackhole run.
@@ -7894,10 +7943,10 @@ impl<S: JitState> JitDriver<S> {
             }
             PortalControl::JitException {
                 exception,
-                terminal,
+                terminal: published,
             } => {
                 let _roots = crate::blackhole::root_jitexception_payload(exception);
-                if let Some(image) = terminal.as_mut() {
+                if *published && let Some(image) = self.meta.blackhole_terminal_scratch.as_mut() {
                     unsafe {
                         majit_gc::shadow_stack::push_resume_ref_roots(
                             image.registers_r.as_mut_slice(),
@@ -8488,26 +8537,16 @@ impl<S: JitState> JitDriver<S> {
         state: &mut S,
         env: &S::Env,
     ) -> Option<PortalControl> {
-        let rgd = rgd.or_else(|| crate::compile::resume_guard_from_fail(fd));
+        // `handle_fail` already holds `&ResumeGuardDescr`. Forced / Exc
+        // wrappers unwrap through `resume_guard_from_fail`; Copied descrs
+        // keep the `FailDescr` chase (`compile.py get_resumestorage`).
         let (rd_numb, rd_consts_slice, rd_virtuals_opt, fail_arg_types, rd_pendingfields, rd_locs) =
             if let Some(d) = rgd {
-                (
-                    d.payload.rd_numb_ref(),
-                    d.payload.rd_consts().unwrap_or(&[]),
-                    d.payload.rd_virtuals(),
-                    majit_ir::FailDescr::fail_arg_types(d),
-                    d.payload.rd_pendingfields().unwrap_or(&[]),
-                    majit_ir::FailDescr::rd_locs(d),
-                )
+                resume_guard_descr_fields(d)
+            } else if let Some(d) = crate::compile::resume_guard_from_fail(fd) {
+                resume_guard_descr_fields(d)
             } else {
-                (
-                    fd.rd_numb_ref(),
-                    fd.rd_consts().unwrap_or(&[]),
-                    fd.rd_virtuals(),
-                    fd.fail_arg_types(),
-                    fd.rd_pendingfields().unwrap_or(&[]),
-                    fd.rd_locs(),
-                )
+                fail_descr_resume_fields(fd)
             };
         let Some(rd_numb) = rd_numb else {
             return None;
@@ -8583,7 +8622,6 @@ impl<S: JitState> JitDriver<S> {
                 }
             }
         }
-        let mut terminal = self.meta.blackhole_terminal_scratch.take();
         let exception = {
             let mut pool = crate::pyjitpl::SharedBlackholeInterpPool::new(
                 &self.meta.staticdata.blackholeinterpbuilder,
@@ -8594,7 +8632,7 @@ impl<S: JitState> JitDriver<S> {
                 guard_exc,
                 None,
                 None,
-                Some(&mut terminal),
+                Some(&mut self.meta.blackhole_terminal_scratch),
             )
         };
         if crate::majit_log_enabled() {
@@ -8602,7 +8640,7 @@ impl<S: JitState> JitDriver<S> {
         }
         Some(PortalControl::JitException {
             exception,
-            terminal,
+            terminal: self.meta.blackhole_terminal_scratch.is_some(),
         })
     }
 
@@ -8631,48 +8669,47 @@ impl<S: JitState> JitDriver<S> {
         }
     }
 
-    fn restore_crn_from_terminal(
-        &mut self,
-        state: &mut S,
-        compiled_meta: &S::Meta,
-        terminal: &crate::blackhole::BlackholeTerminalImage,
-    ) {
+    fn restore_crn_from_terminal(&mut self, state: &mut S, compiled_meta: &S::Meta) {
         let layout = state.state_field_layout();
-        if crate::callee_rca_enabled() {
-            let int_base = layout.int_scalar_base.min(terminal.registers_i.len());
-            let ref_base = layout.ref_scalar_base.min(terminal.registers_r.len());
-            eprintln!(
-                "[callee-rca][crn-pre] layout={:?} int_base={} ref_base={}",
-                layout, int_base, ref_base,
-            );
-            if let Some(dump) = state.debug_state_fields(compiled_meta) {
-                eprintln!("[callee-rca][crn-state-before]\n{dump}");
+        let (jitcode_index, position, op_live) = {
+            let Some(terminal) = self.meta.blackhole_terminal_scratch.as_ref() else {
+                return;
+            };
+            if crate::callee_rca_enabled() {
+                let int_base = layout.int_scalar_base.min(terminal.registers_i.len());
+                let ref_base = layout.ref_scalar_base.min(terminal.registers_r.len());
+                eprintln!(
+                    "[callee-rca][crn-pre] layout={:?} int_base={} ref_base={}",
+                    layout, int_base, ref_base,
+                );
+                if let Some(dump) = state.debug_state_fields(compiled_meta) {
+                    eprintln!("[callee-rca][crn-state-before]\n{dump}");
+                }
             }
-        }
-        if layout.num_vable_identity_slots == 0 {
-            restore_banked3_from_terminal(state, compiled_meta, terminal);
-        } else {
-            let all_liveness = self.meta.staticdata.liveness_info.snapshot_arc();
-            let jc = std::sync::Arc::clone(&self.meta.jitcodes()[terminal.jitcode_index]);
-            writeback_live_state_scalars_from_blackhole(
-                state,
-                &layout,
-                &jc,
-                terminal.position,
-                terminal.op_live,
-                &terminal.registers_i,
-                &terminal.registers_r,
-                &terminal.registers_f,
-                all_liveness.as_ref(),
-            );
-        }
-    }
-
-    pub fn store_terminal_scratch(
-        &mut self,
-        terminal: Option<crate::blackhole::BlackholeTerminalImage>,
-    ) {
-        self.meta.blackhole_terminal_scratch = terminal;
+            if layout.num_vable_identity_slots == 0 {
+                restore_banked3_from_terminal(state, compiled_meta, terminal);
+                return;
+            }
+            (terminal.jitcode_index, terminal.position, terminal.op_live)
+        };
+        let all_liveness = self.meta.staticdata.liveness_info.snapshot_arc();
+        let jc = std::sync::Arc::clone(&self.meta.staticdata.jitcodes[jitcode_index]);
+        let terminal = self
+            .meta
+            .blackhole_terminal_scratch
+            .as_ref()
+            .expect("published terminal image");
+        writeback_live_state_scalars_from_blackhole(
+            state,
+            &layout,
+            &jc,
+            position,
+            op_live,
+            &terminal.registers_i,
+            &terminal.registers_r,
+            &terminal.registers_f,
+            all_liveness.as_ref(),
+        );
     }
 
     fn fail_blackhole_resume(&mut self, green_key: u64, state: &mut S) -> ! {
@@ -8694,11 +8731,11 @@ impl<S: JitState> JitDriver<S> {
         state: &mut S,
         compiled_meta: &S::Meta,
         args: &mut ContinueRunningNormallyArgs,
-        mut terminal: Option<&mut crate::blackhole::BlackholeTerminalImage>,
+        published: bool,
         target_pc: usize,
     ) {
         let terminal_root_depth = majit_gc::shadow_stack::resume_ref_roots_depth();
-        if let Some(image) = terminal.as_mut() {
+        if published && let Some(image) = self.meta.blackhole_terminal_scratch.as_mut() {
             unsafe {
                 majit_gc::shadow_stack::push_resume_ref_roots(image.registers_r.as_mut_slice());
             }
@@ -8723,8 +8760,8 @@ impl<S: JitState> JitDriver<S> {
                 }
             }
             state.restore_banked3(compiled_meta, &args.red_int, &args.red_ref, &args.red_float);
-        } else if let Some(terminal) = terminal.as_deref() {
-            self.restore_crn_from_terminal(state, compiled_meta, terminal);
+        } else if published {
+            self.restore_crn_from_terminal(state, compiled_meta);
         }
         state.recover_after_compiled_run();
         if crate::callee_rca_enabled()
@@ -8748,9 +8785,8 @@ impl<S: JitState> JitDriver<S> {
             PortalControl::Legacy(resume) => Some(resume),
             PortalControl::JitException {
                 exception: crate::jitexc::JitException::ContinueRunningNormally(_),
-                terminal,
+                terminal: _,
             } => {
-                self.store_terminal_scratch(terminal);
                 unreachable!(
                     "ContinueRunningNormally must be consumed by the generated portal \
                      or finish_portal_control, not consume_terminal_portal_control"
@@ -8762,10 +8798,10 @@ impl<S: JitState> JitDriver<S> {
                     | crate::jitexc::JitException::DoneWithThisFrameInt(_)
                     | crate::jitexc::JitException::DoneWithThisFrameRef(_)
                     | crate::jitexc::JitException::DoneWithThisFrameFloat(_)),
-                mut terminal,
+                terminal: published,
             } => {
                 let terminal_root_depth = majit_gc::shadow_stack::resume_ref_roots_depth();
-                if let Some(image) = terminal.as_mut() {
+                if published && let Some(image) = self.meta.blackhole_terminal_scratch.as_mut() {
                     unsafe {
                         majit_gc::shadow_stack::push_resume_ref_roots(
                             image.registers_r.as_mut_slice(),
@@ -8790,7 +8826,7 @@ impl<S: JitState> JitDriver<S> {
                         majit_gc::shadow_stack::push_resume_ref_roots(&mut finish_word);
                     }
                 }
-                if let Some(terminal) = terminal.as_ref() {
+                if published && let Some(terminal) = self.meta.blackhole_terminal_scratch.as_ref() {
                     restore_banked3_from_terminal(state, compiled_meta, terminal);
                 }
                 majit_gc::shadow_stack::pop_resume_ref_roots_to(finish_root_depth);
@@ -8800,52 +8836,55 @@ impl<S: JitState> JitDriver<S> {
                     self.meta.back_edge_finish_word = Some(word);
                 }
                 let resume = PortalResume::DoneWithThisFrame(Some(
-                    self.banks_from_published_terminal(terminal.as_ref()),
+                    self.banks_from_published_terminal(published),
                 ));
                 majit_gc::shadow_stack::pop_resume_ref_roots_to(terminal_root_depth);
-                self.store_terminal_scratch(terminal);
                 Some(resume)
             }
             PortalControl::JitException {
                 exception: crate::jitexc::JitException::BailToInterpreter,
-                mut terminal,
+                terminal: published,
             } => {
                 let terminal_root_depth = majit_gc::shadow_stack::resume_ref_roots_depth();
-                if let Some(image) = terminal.as_mut() {
+                if published && let Some(image) = self.meta.blackhole_terminal_scratch.as_mut() {
                     unsafe {
                         majit_gc::shadow_stack::push_resume_ref_roots(
                             image.registers_r.as_mut_slice(),
                         );
                     }
                 }
-                if let Some(terminal) = terminal.as_ref().filter(|image| !image.inner_portal) {
+                if published
+                    && let Some(terminal) = self
+                        .meta
+                        .blackhole_terminal_scratch
+                        .as_ref()
+                        .filter(|image| !image.inner_portal)
+                {
                     restore_banked3_from_terminal(state, compiled_meta, terminal);
                 }
                 let resume = PortalResume::BailToInterpreter(Some(
-                    self.banks_from_published_terminal(terminal.as_ref()),
+                    self.banks_from_published_terminal(published),
                 ));
                 majit_gc::shadow_stack::pop_resume_ref_roots_to(terminal_root_depth);
-                self.store_terminal_scratch(terminal);
                 Some(resume)
             }
             PortalControl::JitException {
                 exception: crate::jitexc::JitException::ExitFrameWithExceptionRef(exc_ref),
-                mut terminal,
+                terminal: published,
             } => {
                 let terminal_root_depth = majit_gc::shadow_stack::resume_ref_roots_depth();
-                if let Some(image) = terminal.as_mut() {
+                if published && let Some(image) = self.meta.blackhole_terminal_scratch.as_mut() {
                     unsafe {
                         majit_gc::shadow_stack::push_resume_ref_roots(
                             image.registers_r.as_mut_slice(),
                         );
                     }
                 }
-                let args = Some(self.banks_from_published_terminal(terminal.as_ref()));
+                let args = Some(self.banks_from_published_terminal(published));
                 let resume = state
                     .deliver_blackhole_exception(exc_ref)
                     .map(|pc| PortalResume::ExitFrameWithException { pc, args });
                 majit_gc::shadow_stack::pop_resume_ref_roots_to(terminal_root_depth);
-                self.store_terminal_scratch(terminal);
                 match resume {
                     Some(resume) => Some(resume),
                     None => self.fail_blackhole_resume(green_key, state),
@@ -8865,19 +8904,12 @@ impl<S: JitState> JitDriver<S> {
         match control {
             PortalControl::JitException {
                 exception: crate::jitexc::JitException::ContinueRunningNormally(mut args),
-                mut terminal,
+                terminal: published,
             } => {
-                self.apply_portal_crn(
-                    state,
-                    compiled_meta,
-                    args.as_mut(),
-                    terminal.as_mut(),
-                    target_pc,
-                );
+                self.apply_portal_crn(state, compiled_meta, args.as_mut(), published, target_pc);
                 let mut dest = self.meta.take_portal_resume_scratch();
                 std::mem::swap(&mut dest, args.as_mut());
                 self.recycle_merge_point_args(args);
-                self.store_terminal_scratch(terminal);
                 Some(continue_with_args(dest))
             }
             other => self.consume_terminal_portal_control(other, state, compiled_meta, green_key),
@@ -8907,22 +8939,43 @@ impl<S: JitState> JitDriver<S> {
         self.finish_portal_control(control, state, compiled_meta, target_pc, green_key)
     }
 
-    fn banks_from_terminal(
-        &mut self,
-        terminal: &crate::blackhole::BlackholeTerminalImage,
-    ) -> ContinueRunningNormallyArgs {
+    /// Fill portal greens from a published terminal image. A
+    /// `jitdriver_sd is None` walk (`_handle_jitexception`) publishes
+    /// nothing; the old loop kept that raising frame live, so the mapping
+    /// still returns with empty green banks.
+    fn banks_from_published_terminal(&mut self, published: bool) -> ContinueRunningNormallyArgs {
+        if !published {
+            let mut args = self.meta.take_portal_resume_scratch();
+            args.copy_green_banks_from(&[], &[], &[]);
+            return args;
+        }
         let portal = self.dispatch_jitcode().cloned();
+        let jitcode_index = self
+            .meta
+            .blackhole_terminal_scratch
+            .as_ref()
+            .map(|terminal| terminal.jitcode_index);
         let jc_fallback;
         let jc = match portal.as_deref() {
             Some(jc) => jc,
-            None => {
-                jc_fallback = std::sync::Arc::clone(&self.meta.jitcodes()[terminal.jitcode_index]);
-                jc_fallback.as_ref()
-            }
+            None => match jitcode_index {
+                Some(index) => {
+                    jc_fallback = std::sync::Arc::clone(&self.meta.staticdata.jitcodes[index]);
+                    jc_fallback.as_ref()
+                }
+                None => {
+                    let mut args = self.meta.take_portal_resume_scratch();
+                    args.copy_green_banks_from(&[], &[], &[]);
+                    return args;
+                }
+            },
         };
         let mut args = self.meta.take_portal_resume_scratch();
-        match jc.merge_point_green_regs() {
-            Some((gi, gr, gf)) => args.fill_greens_from_named_registers(
+        match (
+            jc.merge_point_green_regs(),
+            self.meta.blackhole_terminal_scratch.as_ref(),
+        ) {
+            (Some((gi, gr, gf)), Some(terminal)) => args.fill_greens_from_named_registers(
                 gi,
                 gr,
                 gf,
@@ -8930,27 +8983,9 @@ impl<S: JitState> JitDriver<S> {
                 &terminal.registers_r,
                 &terminal.registers_f,
             ),
-            None => args.copy_green_banks_from(&[], &[], &[]),
+            _ => args.copy_green_banks_from(&[], &[], &[]),
         }
         args
-    }
-
-    /// Fill portal greens from a published terminal image. A
-    /// `jitdriver_sd is None` walk (`_handle_jitexception`) publishes
-    /// nothing; the old loop kept that raising frame live, so the mapping
-    /// still returns with empty green banks.
-    fn banks_from_published_terminal(
-        &mut self,
-        terminal: Option<&crate::blackhole::BlackholeTerminalImage>,
-    ) -> ContinueRunningNormallyArgs {
-        match terminal {
-            Some(terminal) => self.banks_from_terminal(terminal),
-            None => {
-                let mut args = self.meta.take_portal_resume_scratch();
-                args.copy_green_banks_from(&[], &[], &[]);
-                args
-            }
-        }
     }
 
     fn back_edge_or_run_compiled_internal(
