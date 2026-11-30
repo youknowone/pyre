@@ -14750,7 +14750,7 @@ impl<M: Clone> MetaInterp<M> {
     ///
     /// `llmodel.py execute_token` writes each word by `token.inputarg_types()`;
     /// [`Backend::execute_token_done_int_raw`] is that store.
-    #[inline]
+    #[inline(always)]
     pub fn poll_raw_int_finish_raw(
         &mut self,
         procedure_token: &std::sync::Arc<majit_backend::JitCellToken>,

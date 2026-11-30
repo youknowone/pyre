@@ -1011,9 +1011,7 @@ impl ShadowStack {
     fn push(&self, gcref: GcRef) -> usize {
         let mut top = self.top.get();
         if top == self.limit.get() {
-            assert!(self.base.get().is_null(), "shadow stack overflow");
-            self.init();
-            top = self.top.get();
+            top = self.push_grow();
         }
         // SAFETY: `top` is below `limit`, so it names a live slot.
         unsafe {
@@ -1021,6 +1019,15 @@ impl ShadowStack {
             self.top.set(top.add(1));
         }
         self.len() - 1
+    }
+
+    /// First-use `_prepare_unused_stack` (`init`); overflow panics.
+    #[cold]
+    #[inline(never)]
+    fn push_grow(&self) -> *mut GcRef {
+        assert!(self.base.get().is_null(), "shadow stack overflow");
+        self.init();
+        self.top.get()
     }
 
     /// `decr_stack` to an absolute depth; a depth at or above the current one
@@ -1349,9 +1356,12 @@ pub struct ShadowRoot {
 impl ShadowRoot {
     #[inline]
     pub fn new(root: GcRef) -> Self {
-        let slot = shadow_stack_slot();
-        let index = slot.depth();
-        slot.push(root);
+        Self::new_in(shadow_stack_slot(), root)
+    }
+
+    #[inline(always)]
+    pub fn new_in(slot: ShadowStackSlot, root: GcRef) -> Self {
+        let index = slot.push(root);
         Self { slot, index }
     }
 
@@ -1365,16 +1375,11 @@ impl ShadowRoot {
         );
         self.slot.get(self.index)
     }
-}
 
-impl Drop for ShadowRoot {
-    #[inline]
-    fn drop(&mut self) {
-        let depth = self.slot.depth();
-        if depth == self.index + 1 {
-            // `shadowstack.py` `pop_stack`: `decr_stack(1)`.
-            self.slot.pop_to(self.index);
-        } else if self.index + 1 < depth {
+    #[cold]
+    #[inline(never)]
+    fn drop_not_lifo(&self, depth: usize) {
+        if self.index + 1 < depth {
             debug_assert!(
                 false,
                 "ShadowRoot dropped out of LIFO order (index {} depth {})",
@@ -1389,6 +1394,19 @@ impl Drop for ShadowRoot {
                 "ShadowRoot slot popped (index {} >= depth {})",
                 self.index, depth,
             );
+        }
+    }
+}
+
+impl Drop for ShadowRoot {
+    #[inline(always)]
+    fn drop(&mut self) {
+        let depth = self.slot.depth();
+        if depth == self.index + 1 {
+            // `shadowstack.py` `pop_stack`: `decr_stack(1)`.
+            self.slot.try_pop_to(self.index)
+        } else {
+            self.drop_not_lifo(depth)
         }
     }
 }
