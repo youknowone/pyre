@@ -7999,7 +7999,17 @@ impl<S: JitState> JitDriver<S> {
             // state-field machine) has no heap virtualizable to force, so it
             // takes the same straight-line function once the recording
             // context's saved pointer is put back.
-            let restore = match self.meta.virtualizable_info() {
+            // `pyjitpl.py` `self.jitdriver_sd.virtualizable_info` — this
+            // driver's slot. `MetaInterp::virtualizable_info` scans for an
+            // elected sibling; `handle_fail` is a method on this portal.
+            let jitdriver_sd = self.index().unwrap_or(0);
+            let restore = match self
+                .meta
+                .staticdata
+                .jitdrivers_sd
+                .get(jitdriver_sd)
+                .and_then(|jd| jd.virtualizable_info.as_ref())
+            {
                 None => Some(false),
                 Some(info) if !info.has_vable_token() => Some(true),
                 Some(_) => None,
@@ -8008,7 +8018,15 @@ impl<S: JitState> JitDriver<S> {
                 if restore {
                     self.restore_trace_vable_ptr(saved_vable_ptr);
                 }
-                return self.handle_fail(frame, green_key, target_pc, state, env, compiled_meta);
+                return self.handle_fail(
+                    frame,
+                    green_key,
+                    target_pc,
+                    state,
+                    env,
+                    compiled_meta,
+                    jitdriver_sd,
+                );
             }
         }
         let mut result = self.meta.consume_executed_frame(green_key, frame);
@@ -8105,43 +8123,45 @@ impl<S: JitState> JitDriver<S> {
         state: &mut S,
         env: &S::Env,
         compiled_meta: &S::Meta,
+        jitdriver_sd: usize,
     ) -> Option<PortalControl> {
-        crate::pyjitpl::MetaInterp::<S::Meta>::finish_compiled_run_io();
+        crate::io_buffer::io_buffer_commit();
         let rgd = crate::compile::resume_guard_from_fail(
             self.meta.backend().get_latest_descr(&deadframe),
         )
         .expect("plain handle_fail is ResumeGuardDescr");
         let fd: &dyn majit_ir::FailDescr = rgd;
-        let guard_value_operand = self.meta.resolve_guard_value_operand(fd, &deadframe);
-        let descr_owning_key = majit_backend::descr_owning_green_key(fd);
-        self.meta
-            .record_guard_failure_event(green_key, fd, fd.is_back_edge_poll());
+        self.meta.record_guard_failure_event(
+            green_key,
+            fd,
+            rgd.back_edge_poll
+                .load(std::sync::atomic::Ordering::Relaxed),
+        );
         if crate::majit_log_enabled() || crate::callee_rca_enabled() {
             self.log_guard_fail_diag(fd, Some(&deadframe), state, compiled_meta);
         }
-        // Resolved once for the whole event, where the run handed the descr
-        // back, and carried here: `compile.py handle_fail` reads
-        // `resumedescr.rd_loop_token` once and hands the loop it names to
-        // the `must_compile` call. A descr with no owner stamped is the
-        // loop that was entered.
-        let owning_key = descr_owning_key.unwrap_or(green_key);
-        // `guard_value_operand` was read off the deadframe while it was
-        // live (`compile.py must_compile` `cpu.get_value_direct`). The
-        // fail-values slice is only the fallback for backends that
-        // resolve the GUARD_VALUE index from the dense vector.
         // `warmstate.py execute_assembler` / `warmspot.py
         // assembler_call_helper` call `handle_fail(deadframe,
         // metainterp_sd, jitdriver_sd)` with this driver's `jitdriver_sd`.
-        let jitdriver_sd = self.index().unwrap_or(0);
         // `must_compile(self, deadframe, metainterp_sd, jitdriver_sd)`:
         // tick this portal's warmstate, the `jd` `execute_assembler` /
         // `assembler_call_helper` passed into `handle_fail`.
+        //
+        // `compile.py AbstractResumeGuardDescr.must_compile` /
+        // `ResumeGuardDescr.store_hash`: TY_NONE (`store_hash` writes
+        // `hash & ST_SHIFT_MASK`) uses `status` as the jitcounter hash
+        // and does not read the deadframe or `rd_loop_token`. The
+        // `ST_TYPE_MASK` arm (`make_a_counter_per_value`) is the only
+        // reader of `cpu.get_value_direct`. Pass the deadframe so that
+        // arm can load the operand; a plain guard does no
+        // `get_value_direct` / `descr_owning_clt` work.
         let (must_compile, _) = self.meta.must_compile_resume_guard(
             rgd,
             &[],
-            guard_value_operand,
-            owning_key,
+            None,
+            green_key,
             jitdriver_sd,
+            Some(&deadframe),
         );
         // compile.py: must_compile() and not stack_almost_full().
         // MAJIT_NO_BRIDGE (diagnostic): suppress bridge recording so every
