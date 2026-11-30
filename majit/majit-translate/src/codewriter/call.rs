@@ -12704,9 +12704,9 @@ impl CallControl {
             graph.return_is_str || effective == crate::translator::rtyper::cutover::STR_RETURN_TYPE;
         // Use the same declared repr as the annotator. A headerless native
         // layout alone does not make a nominal instance a raw-word owner.
-        // Intern of `*mut T` whose projector is `SomePtr` is int
-        // (`history.getkind`); a classed T stays Ref. The frontend token
-        // stays `"ref"`.
+        // Intern of `*mut T` whose projector is `SomePtr`, or a leftover
+        // `"ref"` of a non-GC `RawPtr` (`history.py getkind` of `Ptr` with
+        // `TO._gckind == 'raw'`), is int.
         if kind == Type::Ref
             && !returns_str
             && graph.return_class_root.as_deref().is_some_and(|root| {
@@ -13642,6 +13642,11 @@ impl CallControl {
         self.target_to_path_and_graph(target)
             .map(|(path, _)| path)
             .or_else(|| self.target_to_path(target))
+            // `graphanalyze.py` `GraphAnalyzer.analyze` reads funcobj.graph
+            // from the direct_call's function Constant. A residual fn-const
+            // still owns that graph even though target_to_path rejects it
+            // as a graph-discovery call.
+            .or_else(|| self.fn_const_canonical_path(target))
     }
 
     /// Graph key of a function-item constant: FunDecl identity, then
@@ -16636,8 +16641,8 @@ impl CallControl {
             }
             // Residual `leaf__inst_<types>` (`residual_generic_fun_segments` /
             // `annlowlevel.specialize`) is the specialized funcobj of the
-            // template FunDecl. `enqueue_residual_inst` does not copy a Void
-            // residual, so GraphStore has only the template. That graph is
+            // template FunDecl. A legacy graph store may carry only the
+            // template rather than the residual copy. That graph is
             // still `funcobj.graph` (`graphanalyze.py` `GraphAnalyzer.analyze`
             // `analyze_direct_call`). Signature checking stays on the
             // specialized call (`getcalldescr` `FUNC.ARGS`); only the
@@ -30009,11 +30014,14 @@ mod tests {
             cc.array_of_field_owner(&interned_elem).as_deref(),
             Some(elem.as_str())
         );
+        // One STRUCT per `get_ll_dict` instantiation: an unknown key type
+        // resolves to its own instantiation, never to the bare template.
         assert_eq!(
             cc.array_of_field_owner(
                 "rordereddict_entries::Entry<keymod::MissingKey,*mut PyObject>"
-            ),
-            None
+            )
+            .as_deref(),
+            Some("rordereddict_entries::Entry<keymod::MissingKey,*mut PyObject>")
         );
 
         let arr = {
@@ -31361,6 +31369,40 @@ mod tests {
         cc.register_function_graph(path.clone(), graph);
         assert_eq!(cc.declared_result_type_for_target(&target), Some(Type::Ref));
         assert_eq!(cc.declared_return_kind(&path), Some('r'));
+    }
+
+    #[test]
+    fn getcalldescr_gcarray_item_raw_ptr_intern_result_is_int() {
+        // `*mut Cell` GcArray ITEM: token `raw:Cell` / `i64`, class root
+        // `*mut Cell`, FUNC.RESULT Int, erased Signed.
+        let mut cc = CallControl::new();
+        let path = CallPath::from_segments(["cell_item_ptr"]);
+        let target = CallTarget::function_path(["cell_item_ptr"]);
+        let mut graph = simple_graph("cell_item_ptr").with_return_type("raw:Cell");
+        graph.return_class_root = Some("*mut Cell".into());
+        graph.hints.push("dont_look_inside".into());
+        cc.register_function_graph(path.clone(), graph);
+        assert_eq!(cc.declared_result_type_for_target(&target), Some(Type::Int));
+        assert_eq!(cc.declared_return_kind(&path), Some('i'));
+        let mut cache = AnalysisCache::default();
+        let descr = cc.getcalldescr(
+            &direct_call_op(target),
+            vec![],
+            Type::Int,
+            OopSpecIndex::None,
+            None,
+            &mut cache,
+            None,
+        );
+        assert_eq!(descr.result_ir_type(), Type::Int);
+        assert_eq!(
+            CallResultErasedKey::from_ir_type(Type::Int),
+            CallResultErasedKey::Signed
+        );
+        assert_ne!(
+            CallResultErasedKey::from_ir_type(Type::Int),
+            CallResultErasedKey::GcRef
+        );
     }
 
     #[test]
@@ -33936,8 +33978,8 @@ mod tests {
                 .is_some_and(|bs| bs.iter().any(|&b| b != 0)),
         );
         // `annlowlevel.specialize` names the residual `leaf__inst_<types>`
-        // while GraphStore keeps the template (`enqueue_residual_inst`
-        // skips a Void copy). Write analysis still walks `funcobj.graph`.
+        // while this test's GraphStore keeps only the template. Write
+        // analysis still walks `funcobj.graph`.
         let inst = cc.getcalldescr(
             &direct_call_op(CallTarget::function_path(["accessor__inst_i64"])),
             vec![Type::Ref],
@@ -33959,6 +34001,23 @@ mod tests {
                 ._write_descrs_fields
                 .as_ref()
                 .is_some_and(|v| !v.is_empty()),
+        );
+        let residual = cc.getcalldescr(
+            &direct_call_op(CallTarget::function_path(["__fn_const", "accessor"])),
+            vec![Type::Ref],
+            Type::Void,
+            OopSpecIndex::None,
+            None,
+            &mut cache,
+            None,
+        );
+        assert!(
+            residual
+                .extra_info
+                ._write_descrs_fields
+                .as_ref()
+                .is_some_and(|v| !v.is_empty()),
+            "a residual function Constant must retain its graph's writes"
         );
     }
 

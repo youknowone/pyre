@@ -4939,7 +4939,13 @@ impl<'l> CrateLowering<'l> {
         elaborate_vec_drops(llbc, &mut body);
         // Same bracket erasure as `build_decl_body`: a clause-spec copy is a
         // jitcode body too, and upstream never has `gc_push_roots` in one.
-        let body = shadow_stack_erase::erase_or_keep(fd, body, llbc);
+        let body = shadow_stack_erase::erase_or_keep(fd, body, llbc, &|cfd| {
+            crate::front::llbc_hints::fun_decl_has_harvested_hint(
+                llbc,
+                cfd,
+                &self.state.always_inline,
+            )
+        });
         let signature = crate::front::clause_spec::substituted_signature(
             &fd.signature,
             llbc,
@@ -8424,6 +8430,15 @@ pub(in crate::front::mir) fn derive_program_metadata(
                 if unresolved
                     && let Some(exact) = crate::codeobject_layout::exact_layout_for(&canonical_name)
                 {
+                    // Instantiation STRUCT identity is
+                    // `concrete_adt_struct_id`: template plus the intern
+                    // `<…>` suffix. `get_field_descr` / `llmemory.offsetof`
+                    // read that STRUCT; it has the probed host layout.
+                    if let Some(args) = majit_ir::descr::generic_args_span(&intern_spelling) {
+                        exact_layouts
+                            .entry(sid.instantiate(args))
+                            .or_insert_with(|| exact.clone());
+                    }
                     exact_layouts.insert(sid, exact);
                 }
                 // `bare leaf → crate-relative module`: drop the crate
@@ -11113,9 +11128,9 @@ pub(crate) use self::lltype::{
     items_block_accessor_returns_its_block, llbc_exception_class_hints, nonzero_option_zero,
     output_type_is_objectptr, push_unichr, raw_ptr_pointee_is_non_adt_spelling, same_nominal_adt,
     seed_program_exception_class_hints, stamp_fn_ptr_spelling, strip_crate_prefix,
-    struct_item_flexible_gcarray_block_annotation, type_arg_is_concrete, trait_impl_assoc_value, trait_payload_node,
-    trait_type_projection_args, traitref_impl_id, type_decl_ref_adt_id, type_decl_ref_builtin,
-    type_decl_ref_generics, tyref_is_fat_dyn, unichr_call,
+    struct_item_flexible_gcarray_block_annotation, trait_impl_assoc_value, trait_payload_node,
+    trait_type_projection_args, traitref_impl_id, type_arg_is_concrete, type_decl_ref_adt_id,
+    type_decl_ref_builtin, type_decl_ref_generics, tyref_is_fat_dyn, unichr_call,
 };
 #[cfg(any(test, feature = "mir-frontend"))]
 pub(crate) use self::lltype::{

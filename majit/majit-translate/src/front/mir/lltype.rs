@@ -3932,6 +3932,48 @@ pub(in crate::front::mir) fn raw_ptr_node_is_declared_raw(
     .is_some()
 }
 
+/// `history.py getkind` of a `Ptr` whose pointee is genuinely Raw:
+/// an `_alloc_flavor_ = raw` instance or a raw item Struct embedded
+/// in a `GcArray`. An ordinary class instance remains Ref.
+pub(in crate::front::mir) fn raw_ptr_nongc_adt_is_int_bank(
+    ty: &TyRef,
+    llbc: &Llbc,
+    raw_alloc_flavor_structs: &std::collections::HashSet<String>,
+    struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
+) -> bool {
+    if tyref_is_gcref_spelling(ty, llbc) || tyref_raw_ptr_pointee_is_string_value(ty, llbc) {
+        return false;
+    }
+
+    let Some(node) = tyref_node(ty, llbc).and_then(|n| type_node_peel_aliases(n, llbc)) else {
+        return false;
+    };
+    let Some(pointee) = node
+        .as_object()
+        .and_then(|obj| obj.get("RawPtr"))
+        .and_then(serde_json::Value::as_array)
+        .and_then(|args| args.first())
+        .and_then(|pointee| strip_ty_wrappers(pointee, llbc))
+    else {
+        return false;
+    };
+
+    if flavor_raw_adt_node(pointee, llbc, raw_alloc_flavor_structs) {
+        return true;
+    }
+
+    let Some(root) = adt_node_def_id(pointee)
+        .and_then(|id| llbc.type_by_id(id))
+        .map(|decl| decl.item_meta.name_path_stripped())
+    else {
+        return false;
+    };
+
+    struct_fields.is_some_and(|registry| {
+        crate::annotator::bookkeeper::struct_root_template_is_gcarray_item(registry, root)
+    })
+}
+
 pub(in crate::front::mir) fn tyref_to_value_type_with(
     ty: &TyRef,
     llbc: &Llbc,
@@ -4342,6 +4384,21 @@ pub(in crate::front::mir) fn tyref_to_value_type_with(
         raw_alloc_flavor_structs,
     ) {
         return ValueType::Ref(Some(root));
+    }
+    // `rptr.py` `InteriorPtrRepr.__init__` uses a GC Interior wrapper,
+    // not Ptr(ITEM), for a reference into a scanned array. Call results,
+    // inputs and copies must therefore use the reference bank as well as
+    // the return signature (`history.py` `getkind` of that lowleveltype).
+    if ty_is_gcarray_item_pointer(ty, llbc, gc_struct_ids, raw_alloc_flavor_structs) {
+        return ValueType::Ref(None);
+    }
+    // history.py getkind: Ptr with TO._gckind == 'raw' is 'int'.
+    // A harvested `_alloc_flavor_ = raw` ADT is that Ptr. Scanned array
+    // item references already selected Interior above. An ordinary class
+    // instance remains Ref. *mut u8 /
+    // GCREF / rstr already returned.
+    if raw_ptr_nongc_adt_is_int_bank(ty, llbc, raw_alloc_flavor_structs, struct_fields) {
+        return ValueType::Int;
     }
     ValueType::Ref(None)
 }
@@ -6191,6 +6248,13 @@ pub(in crate::front::mir) fn dont_look_inside_return_token(
     if frame_box::erased_tyref_lowering(kind_src, llbc).is_some() {
         return Some("ref".to_string());
     }
+    // `rptr.py` `InteriorPtrRepr.lowleveltype` is a Ptr to the GC
+    // `Interior` wrapper (`lltype.py` `Ptr._interior_ptr_type_with_index`).
+    // FUNC.RESULT and the variable bank both follow that repr
+    // (`history.py` `getkind`), rather than the source-level raw ITEM.
+    if ty_is_gcarray_item_pointer(kind_src, llbc, gc_struct_ids, raw_alloc_flavor_structs) {
+        return Some("ref".to_string());
+    }
     // Remaining-pointer `Option<&mut *mut T>` falls through to `"ref"`:
     // leftover intern is `InteriorPtrRepr` / parentptrtype
     // (`rptr.py` `InteriorPtrRepr.__init__`), not `llmemory.GCREF`.
@@ -6248,6 +6312,19 @@ pub(in crate::front::mir) fn dont_look_inside_return_token(
                 raw_alloc_flavor_structs,
             ) {
                 return Some(format!("raw:{root}"));
+            }
+            if let Some(root) = gcarray_item_ptr_return_class_root(kind_src, llbc, gc_struct_ids) {
+                let owner = root.strip_prefix("*mut ").unwrap_or(&root);
+                return Some(format!("raw:{owner}"));
+            }
+            if let Some(root) = nongc_raw_ptr_return_class_root(
+                kind_src,
+                llbc,
+                gc_struct_ids,
+                raw_alloc_flavor_structs,
+            ) {
+                let owner = root.strip_prefix("*mut ").unwrap_or(&root);
+                return Some(format!("raw:{owner}"));
             }
             // `getcalldescr` reads FUNC.RESULT; `get_call_descr` takes
             // `symbolic.get_size(RESULT)`. Stamp the precise scalar
@@ -6331,6 +6408,12 @@ pub(in crate::front::mir) fn dont_look_inside_return_class_root(
     if tyref_is_gcref_spelling(ty, llbc) {
         return None;
     }
+    // `rptr.py` `InteriorPtrRepr` carries the parent ARRAY in its
+    // lowleveltype. An ITEM ClassDef or raw `*mut ITEM` class key would
+    // replace that repr and recolour a GC Interior as an integer pointer.
+    if ty_is_gcarray_item_pointer(ty, llbc, gc_struct_ids, raw_alloc_flavor_structs) {
+        return None;
+    }
     // Erased TyRefs (FrameBox → the PyFrame instance). Same decision as
     // the token projector and as FrameAnchor's class root.
     if let Some(erased) = frame_box::erased_tyref_lowering(ty, llbc) {
@@ -6405,7 +6488,10 @@ pub(in crate::front::mir) fn dont_look_inside_return_class_root(
     // `llannotation.py` `lltype_to_annotation` of `Ptr(STRUCT)`
     // (`declared_return_annotation` / `project_struct_field_type`). A
     // monomorph `Entry<K, V>` is the same ITEM; intern of the suffix
-    // would mint a ClassDef (`bookkeeper.py` `getuniqueclassdef`).
+    // would mint a ClassDef (`bookkeeper.py` `getuniqueclassdef`). A
+    // `RawPtr` intern key is `*mut {ITEM}` so residual intern is
+    // `lltype.py` `SomePtr` of that `Ptr(DICTENTRY)`; `&T` keeps the ITEM
+    // class.
     if let Some(root) = gcarray_item_ptr_return_class_root(ty, llbc, gc_struct_ids) {
         return Some(root);
     }
@@ -6526,7 +6612,14 @@ pub(in crate::front::mir) fn gcarray_item_ptr_return_class_root(
     if struct_id_is_declared_gc(gc_struct_ids, struct_id_for_type_decl(td), &identity) {
         return None;
     }
-    type_decl_is_gcarray_item(td, llbc, gc_struct_ids).then_some(identity)
+    if !type_decl_is_gcarray_item(td, llbc, gc_struct_ids) {
+        return None;
+    }
+    if node.as_object().is_some_and(|o| o.contains_key("RawPtr")) {
+        Some(format!("*mut {identity}"))
+    } else {
+        Some(identity)
+    }
 }
 
 fn type_decl_unsuffixed_identity(td: &TypeDecl) -> String {

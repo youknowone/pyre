@@ -1199,20 +1199,27 @@ impl<'a> Lowering<'a> {
         item_ty: &TyRef,
     ) -> Variable {
         let (is_item, item_ptr_ty) = self.array_tail_gcarray_item_ptr_lltype(root, item_ty);
-        // Offset 0 of a non-item root is the header. A typed item cast
-        // still needs `cast_ptr_to_int` so `ann_cast_int_to_ptr` has an
-        // int operand (`direct_arrayitems`).
+        // history.py getkind of a raw Ptr dest is 'int'. A leftover
+        // 1-arg GCREF wrap would stamp Ref onto that dest (CFG r vs
+        // FUNC.RESULT i). Offset 0 of a non-item root is the header.
+        // A typed item cast still needs `cast_ptr_to_int` so
+        // `ann_cast_int_to_ptr` has an int operand (`direct_arrayitems`).
+        let dest_int = matches!(self.value_type_of(item_ty), ValueType::Int);
+        let keep_int = is_item || dest_int;
         let raw = if item_ptr_ty.is_some() || offset != 0 {
             let addr = push_cast_ptr_to_int(&mut self.graph, bb_id, base);
             let sum = self.array_items_int_operand(bb_id, addr, offset);
             if let Some(ptr_ty) = item_ptr_ty {
                 return emit_dest_typed_cast_int_to_ptr(&mut self.graph, bb_id, sum, ptr_ty);
             }
+            if keep_int {
+                return sum; // int address of the first item
+            }
             self.emit_untyped_cast_int_to_ptr(bb_id, sum)
         } else {
             base
         };
-        if is_item {
+        if keep_int {
             return raw;
         }
         let res = self

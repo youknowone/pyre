@@ -110,11 +110,12 @@ pub fn depth0_sep(spelling: &str, sep: char) -> Option<usize> {
 pub use majit_jitcode::codewriter::jtransform::canonical_array_type_id;
 
 /// Headerless ARRAY identity for a fat `Box<[T]>` / `&[T]` of a scalar
-/// `T`. `[u8]` / `[i64]` / `[f64]` are length-prefixed GcArray spellings
-/// shared with bytes blocks and list items; the fat box's data word has
-/// no header, so the index uses the `Vec<T>` identity (`nolength`, item
-/// width from `get_type_flag`). `[str]` and `String` are not scalars —
-/// `String` is three words — and stay unnamed here.
+/// `T`. The data word is `rffi.CArray(T)` (`cpu.arraydescrof`): no length
+/// header, `'raw'`, item width from `get_type_flag(T)`. `[u8]` / `[i64]` /
+/// `[f64]` are length-prefixed GcArray spellings, so those items use the
+/// existing `[T; N]` headerless run (`[T; 0]`). Other scalars reuse `[T]`,
+/// already a no-length raw item run. `[str]` and `String` are not scalars
+/// — `String` is three words — and stay unnamed here.
 pub fn fat_box_scalar_array_id(spelling: &str) -> Option<&'static str> {
     let spelling = spelling.trim();
     // `Box<[u8]>` does not end at the slice bracket. Take the body of the
@@ -137,21 +138,22 @@ pub fn fat_box_scalar_array_id(spelling: &str) -> Option<&'static str> {
         spelling
     };
     match inner {
-        "u8" => Some("Vec<u8>"),
-        "i8" => Some("Vec<i8>"),
-        "u16" => Some("Vec<u16>"),
-        "i16" => Some("Vec<i16>"),
-        "u32" => Some("Vec<u32>"),
-        "i32" => Some("Vec<i32>"),
-        "u64" => Some("Vec<u64>"),
-        "i64" => Some("Vec<i64>"),
-        "u128" => Some("Vec<u128>"),
-        "i128" => Some("Vec<i128>"),
-        "usize" => Some("Vec<usize>"),
-        "isize" => Some("Vec<isize>"),
-        "f32" => Some("Vec<f32>"),
-        "f64" => Some("Vec<f64>"),
-        "bool" => Some("Vec<bool>"),
+        // Length-prefixed GcArray names in `nolength_from_array_type_id`.
+        "u8" => Some("[u8; 0]"),
+        "i64" => Some("[i64; 0]"),
+        "f64" => Some("[f64; 0]"),
+        "i8" => Some("[i8]"),
+        "u16" => Some("[u16]"),
+        "i16" => Some("[i16]"),
+        "u32" => Some("[u32]"),
+        "i32" => Some("[i32]"),
+        "u64" => Some("[u64]"),
+        "u128" => Some("[u128]"),
+        "i128" => Some("[i128]"),
+        "usize" => Some("[usize]"),
+        "isize" => Some("[isize]"),
+        "f32" => Some("[f32]"),
+        "bool" => Some("[bool]"),
         _ => None,
     }
 }
@@ -236,11 +238,12 @@ pub fn nolength_from_array_type_id(array_type_id: Option<&str>) -> bool {
 /// `rewrite_op_getarrayitem` branches on `ARRAY._gckind`, independent of
 /// the `nolength` hint: `lltype.GcArray` is `'gc'` even with
 /// `_hints['nolength']`; `lltype.Array` / `rffi.CArray` is `'raw'`.
-/// A `Vec<T>` identity is the GC item-buffer of a `Box<[T]>` fat data
-/// word (`getfield_gc_r` then `getarrayitem_gc_*`). Classify with the
-/// same `spelling_is_alloc_vec` predicate as `nolength_from_array_type_id`:
+/// A `Vec<T>` identity is `lltype.GcArray` with `_hints['nolength']`
+/// (`rrustvec.rs` item buffer). Classify with the same
+/// `spelling_is_alloc_vec` predicate as `nolength_from_array_type_id`:
 /// a qualified type argument (`Vec<module::T>`) is still this ADT.
-/// A headerless `*const T` / `[T; N]` / `[u32]` item-run is `'raw'`.
+/// A headerless `*const T` / `[T; N]` / `[u32]` item-run is `'raw'`
+/// (`rffi.CArray`).
 /// Missing identity keeps the `getattr(ARRAY, '_gckind', 'gc')` default.
 pub fn gckind_from_array_type_id(array_type_id: Option<&str>) -> crate::model::ArrayGcKind {
     if !nolength_from_array_type_id(array_type_id) {
@@ -300,20 +303,39 @@ mod tests {
     }
 
     #[test]
-    fn fat_box_scalar_slice_uses_the_headerless_vec_identity() {
-        assert_eq!(fat_box_scalar_array_id("[u8]"), Some("Vec<u8>"));
-        assert_eq!(fat_box_scalar_array_id("Box<[u8]>"), Some("Vec<u8>"));
+    fn fat_box_scalar_slice_uses_the_nolength_raw_item_run() {
+        assert_eq!(fat_box_scalar_array_id("[u8]"), Some("[u8; 0]"));
+        assert_eq!(fat_box_scalar_array_id("Box<[u8]>"), Some("[u8; 0]"));
         assert_eq!(
             fat_box_scalar_array_id("alloc::boxed::Box<[u8]>"),
-            Some("Vec<u8>")
+            Some("[u8; 0]")
         );
-        assert_eq!(fat_box_scalar_array_id("&[i64]"), Some("Vec<i64>"));
-        assert_eq!(fat_box_scalar_array_id("u8"), Some("Vec<u8>"));
+        assert_eq!(fat_box_scalar_array_id("&[i64]"), Some("[i64; 0]"));
+        assert_eq!(fat_box_scalar_array_id("u8"), Some("[u8; 0]"));
+        assert_eq!(fat_box_scalar_array_id("[u32]"), Some("[u32]"));
         assert_eq!(fat_box_scalar_array_id("[str]"), None);
         assert_eq!(fat_box_scalar_array_id("Vec<String>"), None);
         assert_eq!(fat_box_scalar_array_id("[u8; 4]"), None);
         assert_eq!(fat_box_scalar_array_id("Box<[u8; 4]>"), None);
         assert_eq!(fat_box_scalar_array_id("[[u8]]"), None);
+        for id in ["[u8; 0]", "[i64; 0]", "[f64; 0]", "[u32]"] {
+            assert!(
+                nolength_from_array_type_id(Some(id)),
+                "{id} is rffi.CArray (no length word)"
+            );
+            assert_eq!(
+                gckind_from_array_type_id(Some(id)),
+                ArrayGcKind::Raw,
+                "{id} is lltype.Array"
+            );
+        }
+        let u8_id = fat_box_scalar_array_id("Box<[u8]>").expect("u8 fat box");
+        let u8_elem = crate::codewriter::call::extract_element_type_from_str(u8_id)
+            .expect("CArray item spelling");
+        assert_eq!(
+            crate::codewriter::call::get_type_flag(&u8_elem, &std::collections::HashSet::new()).2,
+            1
+        );
         assert!(nolength_from_array_type_id(Some("Vec<u8>")));
         assert!(!nolength_from_array_type_id(Some("[u8]")));
         assert_eq!(gckind_from_array_type_id(Some("Vec<u8>")), ArrayGcKind::Gc);

@@ -2718,7 +2718,9 @@ fn sub_not_implemented_resume_does_not_reach_a_blocker() {
     assert_callable("try_call_special");
     assert_callable("lookup_type_special");
 
-    let sub = crate::jitcode_runtime::named_jitcode("sub").expect("sub");
+    let sub =
+        crate::jitcode_runtime::pathed_jitcode("pyre_interpreter::objspace::descroperation::sub")
+            .expect("sub");
     let ops: Vec<_> = crate::jitcode_runtime::decoded_ops(&sub.code).collect();
     let not_impl = ops
         .iter()
@@ -2756,7 +2758,9 @@ fn sub_not_implemented_resume_does_not_reach_a_blocker() {
         "compute_range_length remaining after sub must not reach a blocker"
     );
 
-    let add = crate::jitcode_runtime::named_jitcode("add").expect("add");
+    let add =
+        crate::jitcode_runtime::pathed_jitcode("pyre_interpreter::objspace::descroperation::add")
+            .expect("add");
     let add_ops: Vec<_> = crate::jitcode_runtime::decoded_ops(&add.code).collect();
     let shortcut_add = add_ops
         .iter()

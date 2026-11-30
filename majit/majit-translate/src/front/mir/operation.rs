@@ -13466,9 +13466,11 @@ impl<'a> Lowering<'a> {
                     if element_is_pointer_word {
                         self.pointer_word_vars.insert(res.clone());
                     }
-                    // `Box<[T]>`'s data word has no length header. `[u8]` is
-                    // the length-prefixed byte block, so only this base is
-                    // remapped onto `Vec<T>`.
+                    // `Box<[T]>`'s data word is `rffi.CArray(T)`
+                    // (`cpu.arraydescrof`): no length header, `'raw'`.
+                    // `[u8]` is the length-prefixed byte block, so only
+                    // this base remaps onto the headerless `[T]` / `[T; N]`
+                    // identity (`fat_box_scalar_array_id`).
                     let fat_data = if string_byte_view || list_view {
                         None
                     } else {

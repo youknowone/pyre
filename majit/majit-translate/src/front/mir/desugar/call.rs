@@ -3183,9 +3183,9 @@ impl<'a> Lowering<'a> {
                     && (workspace_index || array_type_id.is_some() || element_is_addressable)
                 {
                     let mut array_type_id = array_type_id;
-                    // `Box<[u8]>[i]` addresses the data word. The `[u8]`
-                    // identity is length-prefixed; the fat box is not.
-                    // A list view of a W2 owner stays the list
+                    // `Box<[u8]>[i]` addresses the data word (`rffi.CArray`,
+                    // `cpu.arraydescrof`). `[u8]` is length-prefixed; the fat
+                    // box is not. A list view of a W2 owner stays the list
                     // (`rlist.py` `ll_getitem_nonneg`).
                     let fat_data = if first_arg_is_list_view {
                         None
@@ -4261,6 +4261,25 @@ impl<'a> Lowering<'a> {
                     // `ann_direct_arrayitems` is still deferred.
                     let dest_kind = self.value_type_of(&call.dest.ty);
                     let dest_is_ref = matches!(dest_kind, ValueType::Ref(_));
+                    // history.py getkind: Ptr with TO._gckind == 'raw' is
+                    // 'int'. A RawPtr of a non-GC ADT (GcArray ITEM) is
+                    // that Ptr, so dest_is_ref is false. Skipping
+                    // direct_arrayitems aliases the FieldRead (the array
+                    // value, Ref) onto dest and FUNC.RESULT=i disagrees
+                    // with CFG r. instance_narrow stays dest_is_ref:
+                    // a recast onto SomeInstance is a Ref dest.
+                    let dest_is_nongc_raw_int = matches!(dest_kind, ValueType::Int)
+                        && raw_ptr_nongc_adt_is_int_bank(
+                            &call.dest.ty,
+                            self.llbc,
+                            &self.raw_alloc_flavor_structs,
+                            self.struct_fields,
+                        );
+                    let array_tail = if dest_is_ref || dest_is_nongc_raw_int {
+                        self.taken_array_field_address(bb_id, &args[0], Some(&call.dest.ty))?
+                    } else {
+                        None
+                    };
                     // Dest rstr `STR` (`is_rstr_str_layout_declaration`).
                     // Aliasing keeps the source annotation (GCREF or the
                     // CCHARP `Ptr(Array)` `alloc_varsize_with_gc_header_immortal`
@@ -4307,9 +4326,7 @@ impl<'a> Lowering<'a> {
                             dest_root.as_deref(),
                         );
                         self.local_var[dest_local] = Some(LocalValue::One(raw));
-                    } else if dest_is_ref
-                        && let Some((base, offset)) =
-                            self.taken_array_field_address(bb_id, &args[0], Some(&call.dest.ty))?
+                    } else if let Some((base, offset)) = array_tail
                         && (self.ty_is_item_pointer(&call.dest.ty)
                             || tyref_class_root_with(
                                 &call.dest.ty,
@@ -10740,7 +10757,12 @@ impl<'a> Lowering<'a> {
         if class_root.is_none()
             && container_root.is_none()
             && !token.as_deref().is_some_and(|t| {
-                t.starts_with("raw:") || t == crate::translator::rtyper::cutover::GCREF_RETURN_TYPE
+                // `FunctionDesc.cachedgraph` / `GraphAnalyzer.analyze`
+                // specialize the inputs even when FUNC.RESULT is Void:
+                // a mutating residual still needs its concrete write set.
+                t == "()"
+                    || t.starts_with("raw:")
+                    || t == crate::translator::rtyper::cutover::GCREF_RETURN_TYPE
             })
         {
             return;
