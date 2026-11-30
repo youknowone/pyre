@@ -5875,14 +5875,17 @@ pub(crate) fn w_range_new(
 ) -> Result<PyObjectRef, crate::PyError> {
     // `with_roots!` is the walkable bracket (`RootBracketPlan`); free
     // `pin_root` inlines to a closure residual and aborts the descent.
-    pyre_object::with_roots!(start, stop, step => {
-        let mut w_length = compute_range_length(start, stop, step)?;
-        pyre_object::with_roots!(start, stop, step, w_length => {
-            Ok(pyre_object::w_range_allocate(
-                start, stop, step, w_length, promote_step,
-            ))
-        })
-    })
+    // Length is computed in its own bracket so start/stop/step reload
+    // (`framework.py` `push_roots`/`pop_roots`) before `w_range_allocate`.
+    let w_length =
+        pyre_object::with_roots!(start, stop, step => compute_range_length(start, stop, step))?;
+    Ok(pyre_object::w_range_allocate(
+        start,
+        stop,
+        step,
+        w_length,
+        promote_step,
+    ))
 }
 
 /// `functional.py W_Range.descr_new` nargs==1 after arity unpacking
