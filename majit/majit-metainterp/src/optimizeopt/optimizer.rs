@@ -6149,11 +6149,23 @@ mod tests {
     }
 
     #[derive(Debug)]
-    struct TestDescr(u32);
+    struct TestDescr {
+        index: u32,
+        parent: majit_ir::DescrRef,
+    }
+
+    impl TestDescr {
+        fn new(index: u32) -> Self {
+            Self {
+                index,
+                parent: test_parent_descr(),
+            }
+        }
+    }
 
     impl majit_ir::Descr for TestDescr {
         fn index(&self) -> u32 {
-            self.0
+            self.index
         }
         fn as_field_descr(&self) -> Option<&dyn majit_ir::FieldDescr> {
             Some(self)
@@ -6161,11 +6173,11 @@ mod tests {
     }
 
     impl majit_ir::FieldDescr for TestDescr {
-        fn get_parent_descr(&self) -> Option<majit_ir::DescrRef> {
-            Some(test_parent_descr())
+        fn get_parent_descr(&self) -> Option<&majit_ir::DescrRef> {
+            Some(&self.parent)
         }
         fn offset(&self) -> usize {
-            self.0 as usize * 8
+            self.index as usize * 8
         }
         fn field_size(&self) -> usize {
             8
@@ -7114,7 +7126,7 @@ mod tests {
         let mut opt = Optimizer::new();
         opt.add_pass(Box::new(SendForceLikeExtraOps {
             queued: Cell::new(false),
-            field_descr: std::sync::Arc::new(TestDescr(1)),
+            field_descr: std::sync::Arc::new(TestDescr::new(1)),
         }));
         opt.add_pass(Box::new(OptHeap::new()));
         opt.add_pass(Box::new(crate::optimizeopt::unroll::OptUnroll::new()));
@@ -7207,7 +7219,7 @@ mod tests {
         let mut opt = Optimizer::new();
         opt.add_pass(Box::new(SendTwoForceLikePairs {
             queued: Cell::new(false),
-            field_descr: std::sync::Arc::new(TestDescr(7)),
+            field_descr: std::sync::Arc::new(TestDescr::new(7)),
         }));
         opt.add_pass(Box::new(OptHeap::new()));
 
@@ -7255,7 +7267,7 @@ mod tests {
         }));
         opt.add_pass(Box::new(SendForceLikeExtraOps {
             queued: Cell::new(false),
-            field_descr: std::sync::Arc::new(TestDescr(9)),
+            field_descr: std::sync::Arc::new(TestDescr::new(9)),
         }));
         opt.add_pass(Box::new(RemoveAsConstant {
             target: OpRef::int_op(2),
@@ -7591,7 +7603,7 @@ mod tests {
     fn test_emit_operation_materializes_virtual_args_directly() {
         use crate::optimizeopt::info::{PtrInfo, VirtualStructInfo};
 
-        let test_descr = std::sync::Arc::new(TestDescr(0));
+        let test_descr = std::sync::Arc::new(TestDescr::new(0));
         let field_descr_typed: std::sync::Arc<dyn majit_ir::FieldDescr> = test_descr;
         // Bake the field descriptor into the SizeDescr so the descr-derived
         // `all_fielddescrs_from_descr` view (info.rs) returns it for force_box.
