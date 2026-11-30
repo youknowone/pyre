@@ -2178,7 +2178,9 @@ pub fn handle_operation_error_attach_tb(
     let ec = crate::call::getexecutioncontext() as *mut crate::PyExecutionContext;
     // The trace hooks run arbitrary Python and `record_application_traceback`
     // allocates a `PyTraceback`, so `frame` names the abandoned copy after any
-    // of them collect. Anchor it once and re-read at each use.
+    // of them collect. Anchor it once and re-read at each use. `pin_root` is a
+    // safepoint and `getorcreatedebug` may allocate, so neither keeps `frame`
+    // valid either.
     let frame_anchor = FrameAnchor::new(frame);
     let exc_obj = err.to_exc_object();
     if err.exc_object.is_null() {
@@ -2208,13 +2210,12 @@ pub fn handle_operation_error_attach_tb(
         let saved_trace_slot = pyre_object::gc_roots::shadow_stack_len();
         let saved_trace = pyre_object::gc_roots::pin_root(saved_trace);
         if !saved_trace.is_null() {
-            match frame.getorcreatedebug(-1) {
+            match unsafe { &mut *frame_anchor.live() }.getorcreatedebug(-1) {
                 Ok(d) => d.w_f_trace = pyre_object::PY_NULL,
                 Err(debug_err) => return Err(debug_err),
             }
         }
-        let after_exc_result =
-            unsafe { (*ec).bytecode_trace_after_exception(frame as *mut PyFrame) };
+        let after_exc_result = unsafe { (*ec).bytecode_trace_after_exception(frame_anchor.live()) };
         // The hook ran application code; restore the slot on the frame that
         // survived it.  `saved_trace` is a nursery function, so reload it
         // from the root rather than the pre-callback local.
