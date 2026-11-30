@@ -1081,7 +1081,6 @@ impl RPythonTyper {
     ///     s_obj = self.annotator.binding(var)
     ///     return s_obj
     /// ```
-    ///
     pub fn binding(&self, var: &Hlvalue) -> SomeValue {
         let ann = self
             .annotator
