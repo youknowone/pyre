@@ -764,6 +764,13 @@ extern "C" fn bh_try_gc_owns_object(addr: pyre_object::gc_hook::GCREF) -> i64 {
     pyre_object::gc_hook::try_gc_owns_object(addr) as i64
 }
 
+/// One-word ABI for `majit_gc::gc_owns_object_hook_installed`, the address
+/// blackhole `bh_call_*` calls. Same `bool` widening as `bh_try_gc_owns_object`.
+extern "C" fn bh_gc_owns_object_hook_installed() -> i64 {
+    majit_ir::icf_identity!("jit_fnaddr::bh_gc_owns_object_hook_installed");
+    i64::from(majit_gc::gc_owns_object_hook_installed())
+}
+
 /// `LoadAttr::name_idx` returns `u32`. Residual calls read an `i64` result.
 extern "C" fn bh_load_attr_name_idx(oparg: i64) -> i64 {
     i64::from(
@@ -5810,6 +5817,11 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>) {
         "pyre_object::gc_hook::try_gc_owns_object",
         "pyre_object::try_gc_owns_object",
         bh_try_gc_owns_object,
+    );
+    cp0!(
+        &mut entries,
+        "majit_gc::gc_owns_object_hook_installed",
+        bh_gc_owns_object_hook_installed,
     );
     cpa1!(
         &mut entries,
