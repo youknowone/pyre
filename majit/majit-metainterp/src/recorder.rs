@@ -2666,10 +2666,14 @@ impl Trace {
             let position = vs.position;
             vs.set_concrete(Some(value));
             self.note_concrete_ref(box_id, value);
-            if let Some(op) = self
-                .ops
-                .iter()
-                .find(|op| op.pos().get().raw() == position && op.result_type() != Type::Void)
+            // The decoded producer at `position` belongs to the box that is
+            // live there. A cut box keeps its own `_resref`
+            // (`history.py` `RefFrontendOp`) and shares only the number.
+            if self.live_box_id_at(position) == Some(box_id)
+                && let Some(op) = self
+                    .ops
+                    .iter()
+                    .find(|op| op.pos().get().raw() == position && op.result_type() != Type::Void)
             {
                 op.set_value(value);
             }
@@ -3163,6 +3167,30 @@ mod tests {
         rec.settle_young_concrete_refs(&mut |_| Some(moved.0), &|_| false);
         assert_eq!(retained.get_value(), Some(Value::Ref(moved)));
         assert!(rec.young_ref_slots.borrow().is_empty());
+    }
+
+    /// A cut box and the box recorded after the cut share a position.
+    /// Stamping the cut box leaves the decoded producer of the live one
+    /// alone.
+    #[test]
+    fn set_concrete_at_on_a_cut_box_leaves_the_live_producer_alone() {
+        let mut rec = Trace::new();
+        rec.record_input_arg(Type::Ref);
+        rec.attach_byte_buffer(std::sync::Arc::new(crate::MetaInterpStaticData::new()));
+        let saved = rec.get_position();
+        let cut = rec.record_op(OpCode::New, &[]);
+        rec.cut(saved);
+        let live = rec.record_op(OpCode::New, &[]);
+        assert_ne!(cut, live);
+        let live_ref = GcRef(0x1000);
+        assert!(rec.set_concrete_at(live.raw(), Value::Ref(live_ref)));
+        rec.materialize_into_ops();
+        let frontend = rec.box_for_operand(live);
+        let producer = rec.operand_for_optimizer(&frontend);
+        assert_eq!(producer.get_value(), Some(Value::Ref(live_ref)));
+        assert!(rec.set_concrete_at(cut.raw(), Value::Ref(GcRef(0x2000))));
+        assert_eq!(producer.get_value(), Some(Value::Ref(live_ref)));
+        assert_eq!(frontend.get_value(), Some(Value::Ref(live_ref)));
     }
 
     /// A flag set on a box, then `cut` before it, then a new box at the
