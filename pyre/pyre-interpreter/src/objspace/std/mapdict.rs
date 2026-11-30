@@ -4677,13 +4677,38 @@ fn erase_unboxed(values: &[i64]) -> PyObjectRef {
         "an unboxed list holds at least the attribute that created it"
     );
     unsafe {
-        let block = pyre_object::object_array::alloc_typed_items_block(
-            values.len(),
+        // PRE-EXISTING-ADAPTATION: incminimark.py `malloc_varsize` puts
+        // small unboxed attribute banks in the nursery. Keep this owner's
+        // previous non-collecting, non-moving birth until MapdictObject's
+        // generic `switch_map_and_write_increase_storage1` and
+        // `_mapdict_pop_attribute` can root and reload the carrier itself
+        // across `erase_unboxed`. A pinned block alone cannot repair an
+        // outstanding `&mut O` or MapdictCarrier.obj when its owner moves.
+        // Convergence requires carrying the rooted owner through that trait
+        // boundary, then using the ordinary typed-array nursery allocator.
+        let cap = values.len().max(1);
+        let layout = pyre_object::object_array::typed_items_block_layout(cap);
+        let raw = pyre_object::gc_hook::try_gc_alloc_stable(
             pyre_object::object_array::gc_int_array_gc_type_id(),
+            layout.size(),
         );
-        if pyre_object::gc_hook::gc_alloc_failed_pending() && block.is_null() {
+        let block = match pyre_object::gc_hook::GcAllocOutcome::from_hook(raw).allocated_or_raise()
+        {
+            Some(raw) => raw as *mut pyre_object::object_array::TypedItemsBlock,
+            None if pyre_object::gc_hook::gc_alloc_failed_pending() => {
+                return pyre_object::PY_NULL;
+            }
+            // Bare tests / pre-init: preserve the header-prefixed raw block
+            // understood by `dealloc_typed_items_block`.
+            None => pyre_object::object_array::alloc_typed_items_block(
+                cap,
+                pyre_object::object_array::gc_int_array_gc_type_id(),
+            ),
+        };
+        if block.is_null() {
             return pyre_object::PY_NULL;
         }
+        (*block).capacity = cap;
         std::ptr::copy_nonoverlapping(
             values.as_ptr(),
             pyre_object::object_array::typed_items_block_items_base(block) as *mut i64,
