@@ -2186,7 +2186,14 @@ impl Trace {
     /// (`Vec<Op>` recorder or post-`materialize_into_ops`).
     pub fn set_op_fail_args(&mut self, opref: OpRef, fail_args: &[OpRef]) {
         self.materialize_into_ops();
-        let boxed_fail_args = self.box_args(fail_args).iter().cloned().collect();
+        // The guard is a decoded op, so its fail args are the decoded
+        // producers (`opencoder.py` `TraceIterator._get`), not the
+        // front-end boxes.
+        let boxed_fail_args = self
+            .box_args(fail_args)
+            .iter()
+            .map(|operand| self.operand_for_optimizer(operand))
+            .collect();
         // Materialized `op.pos()` is `_index`; a front-end value box is a
         // box id (`FrontendOp.get_position`).
         let key = if matches!(opref, OpRef::VoidOp(_)) {
@@ -2356,20 +2363,16 @@ impl Trace {
         self.box_count = pos._index;
     }
 
+    /// `opencoder.py` `Trace.cut_at` rewinds `_pos` / `_count` / `_index`
+    /// and leaves the FrontendOp objects alone, so a cut box keeps its
+    /// concrete value. Its slot stays on `young_ref_slots`: a `Value::Ref`
+    /// there is settled against every collection like any other slot.
     fn kill_cut_value_slots(&mut self, keep: usize, live_index: u32) {
         let dead: Vec<u32> = self.live_boxes.get(keep..).unwrap_or(&[]).to_vec();
         for box_id in &dead {
             if let Some(vs) = self.value_slot_mut(*box_id) {
-                vs.set_concrete(None);
                 vs.heapc = majit_trace::heapcache::HeapcRecord::default();
-                vs.young_listed.set(false);
             }
-        }
-        // Box ids only grow, so every id from the first cut box on is dead.
-        if let Some(&first_dead) = dead.first() {
-            self.young_ref_slots
-                .borrow_mut()
-                .retain(|&id| id < first_dead);
         }
         self.young_fallback_positions
             .borrow_mut()
@@ -3131,21 +3134,35 @@ mod tests {
         assert_eq!(rec.num_inputargs(), 1);
     }
 
-    /// `cut_at` restores the recorder to the saved position: a slot listed
-    /// on `young_ref_slots` past that position leaves the list with it.
+    /// `cut_at` rewinds the trace and leaves the cut FrontendOp alone
+    /// (`opencoder.py` `Trace.cut_at`): its concrete value stays, on the
+    /// slot and on an operand handed out before the cut, and its slot
+    /// stays on `young_ref_slots` so a collection still settles it.
     #[test]
-    fn cut_drops_young_ref_slots_past_the_position() {
+    fn cut_keeps_the_concrete_value_of_a_cut_box() {
         let mut rec = Trace::new();
         rec.record_input_arg(Type::Ref);
+        rec.attach_byte_buffer(std::sync::Arc::new(crate::MetaInterpStaticData::new()));
         let kept = rec.record_op(OpCode::New, &[]);
         let saved = rec.get_position();
         let dropped = rec.record_op(OpCode::New, &[]);
         let young = GcRef(0x1000);
         assert!(rec.set_concrete_at(kept.raw(), Value::Ref(young)));
         assert!(rec.set_concrete_at(dropped.raw(), Value::Ref(young)));
+        let retained = rec.box_for_operand(dropped);
         assert_eq!(rec.young_ref_slots.borrow().len(), 2);
         rec.cut(saved);
-        assert_eq!(*rec.young_ref_slots.borrow(), vec![kept.raw()]);
+        assert!(!rec.frontend_value_box_is_live(dropped));
+        assert_eq!(retained.get_value(), Some(Value::Ref(young)));
+        assert_eq!(
+            *rec.young_ref_slots.borrow(),
+            vec![kept.raw(), dropped.raw()]
+        );
+        // The referent moves: the cut box follows it like a live one.
+        let moved = GcRef(0x2000);
+        rec.settle_young_concrete_refs(&mut |_| Some(moved.0), &|_| false);
+        assert_eq!(retained.get_value(), Some(Value::Ref(moved)));
+        assert!(rec.young_ref_slots.borrow().is_empty());
     }
 
     /// A flag set on a box, then `cut` before it, then a new box at the
@@ -5012,6 +5029,39 @@ mod tests {
         let reminted = rec.operand_for_optimizer(&bound);
         assert_eq!(reminted, bound);
         assert_eq!(reminted.to_opref().raw(), pos_b);
+    }
+
+    /// Fail args set on a materialized guard are the materialized
+    /// producers: after a cut the box id of a fail arg differs from its
+    /// `_index`.
+    #[test]
+    fn set_op_fail_args_stores_materialized_producers_after_cut() {
+        let mut rec = Trace::new();
+        let i0 = rec.record_input_arg(Type::Int);
+        rec.attach_byte_buffer(std::sync::Arc::new(crate::MetaInterpStaticData::new()));
+        let saved = rec.get_position();
+        let a = rec.record_op(OpCode::IntAdd, &[i0, i0]);
+        rec.cut(saved);
+        let b = rec.record_op(OpCode::IntSub, &[i0, i0]);
+        assert_ne!(a, b);
+        let guard = rec.record_guard(OpCode::GuardTrue, &[b], Some(make_fail_descr(0)));
+        rec.close_loop(&[i0]);
+        rec.materialize_into_ops();
+        let pos_b = rec.position_of(b);
+        assert_ne!(pos_b, b.raw());
+        rec.set_op_fail_args(guard, &[i0, b]);
+        let frontend = rec.box_for_operand(b);
+        let producer = rec.operand_for_optimizer(&frontend);
+        let trace = rec.get_trace();
+        let guard_op = trace
+            .ops
+            .iter()
+            .find(|op| op.opcode.is_guard())
+            .expect("guard");
+        let fail_args = guard_op.guard_fail_args().unwrap();
+        assert_eq!(fail_args[0].to_opref(), i0);
+        assert_eq!(fail_args[1].to_opref().raw(), pos_b);
+        assert_eq!(fail_args[1], producer);
     }
 
     /// A producer materialized before the closing JUMP is recorded names
