@@ -2759,15 +2759,22 @@ unsafe fn drop_descr_extra(lo: usize, hi: usize) {
     }
 }
 
-#[inline]
+#[inline(always)]
 fn slot_bits(w: u64) -> (usize, usize) {
     if w == 0 || is_stamp_inline(w) {
         (0, 0)
-    } else if w & SLOT_BOX_BIT != 0 {
-        let p = box_payload(w) as *const DescrWords;
-        unsafe { ((*p).lo, (*p).hi) }
     } else if is_thin_descr(w) {
         thin_to_lo_hi(w)
+    } else {
+        slot_bits_slow(w)
+    }
+}
+
+#[inline(never)]
+fn slot_bits_slow(w: u64) -> (usize, usize) {
+    if w & SLOT_BOX_BIT != 0 {
+        let p = box_payload(w) as *const DescrWords;
+        unsafe { ((*p).lo, (*p).hi) }
     } else if is_extra_inline(w) {
         (tagged_ptr(w), EXTRA_TAG)
     } else if is_both_inline(w) {
