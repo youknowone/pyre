@@ -484,6 +484,12 @@ pub(in crate::front::mir) struct AggregateField {
     /// STRUCT, not the untyped `Ref` a missing positional row would
     /// store. `None` is a scalar or a pointer word.
     pub(in crate::front::mir) by_value_struct: Option<String>,
+    /// Instantiated field kind (`tyref_to_value_type` of the ADT field
+    /// TyRef, or `tuple_field_value_type` of its spelling).
+    /// `InstanceRepr.rtype_setattr` / `Struct._flds[name]` take this as
+    /// FIELDTYPE. `None` when the resolver had no field type (a
+    /// synthetic tuple/array placeholder).
+    pub(in crate::front::mir) declared_vt: Option<ValueType>,
 }
 
 /// Owner of a constructor `setfield`.
@@ -800,10 +806,7 @@ fn ctor_ccharp_field_store(
             .as_variable()
             .cloned()
             .expect("harvested llptr store materialises a Variable");
-        return Ok((
-            stored,
-            positional_ctor_field_value_type(&ctor.result_owner, &field.name),
-        ));
+        return Ok((stored, ctor_setattr_field_value_type(ctor, field)));
     }
     let stored = match &field.narrow_root {
         Some(root) => {
@@ -817,15 +820,13 @@ fn ctor_ccharp_field_store(
         None => value.clone(),
     };
     // `S._flds[name]` is the inlined STRUCT (`flatten` / `getsubstruct`).
-    // The positional fallback is `Ref` with no class, which drops that
-    // identity before `flowin_op` can retarget `prefix.rest`.
+    // Missing intern plus a missing declared kind is `Ref` with no class,
+    // which drops that identity before `flowin_op` can retarget
+    // `prefix.rest`.
     if let Some(owner) = &field.by_value_struct {
         return Ok((stored, ValueType::Ref(Some(owner.clone()))));
     }
-    Ok((
-        stored,
-        positional_ctor_field_value_type(&ctor.result_owner, &field.name),
-    ))
+    Ok((stored, ctor_setattr_field_value_type(ctor, field)))
 }
 
 /// Untyped (`concretetype` missing) or int-kind (`history.py` `getkind` int).
@@ -849,14 +850,21 @@ fn ctor_field_is_raw_u8(ctor: &AggregateCtor, field: &AggregateField) -> bool {
     })
 }
 
-/// `TupleRepr` field bank of a positional ctor write (`rtuple.py`).
+/// `setfield` FIELDTYPE (`InstanceRepr.rtype_setattr`, `Struct._flds`).
 ///
-/// [`positional_shape_metadata`] intern's `__pos_N` from the shape
-/// spelling; a raw `*mut usize` item is `int` (`history.py` `getkind`).
-/// The write has to use that same bank so setattr and getattr agree.
-pub(in crate::front::mir) fn positional_ctor_field_value_type(
+/// A shaped tuple intern (`rtuple.py` `TupleRepr` / [`positional_shape_metadata`])
+/// is that kind; a raw `*mut usize` item is `int` (`history.py` `getkind`).
+/// An ADT variant (`Result<Wtf8Buf, E>::Ok.__pos_0`) has no tuple intern;
+/// the instantiated field kind is used instead of `Ref(None)`. The stored
+/// operand's kind is never consulted.
+fn ctor_setattr_field_value_type(ctor: &AggregateCtor, field: &AggregateField) -> ValueType {
+    ctor_setattr_field_value_type_with(&ctor.result_owner, &field.name, field.declared_vt.clone())
+}
+
+fn ctor_setattr_field_value_type_with(
     result_owner: &str,
     field_name: &str,
+    declared: Option<ValueType>,
 ) -> ValueType {
     crate::virtualizable_decl::overlay_virtualizable_llfield_value_type(
         result_owner,
@@ -868,6 +876,7 @@ pub(in crate::front::mir) fn positional_ctor_field_value_type(
                     .find(|(name, _)| name == field_name)
                     .map(|(_, vt)| vt)
             })
+            .or(declared)
             .unwrap_or(ValueType::Ref(None)),
     )
 }

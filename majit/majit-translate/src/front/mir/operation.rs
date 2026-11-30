@@ -14221,9 +14221,11 @@ impl<'a> Lowering<'a> {
                     if element_is_pointer_word {
                         self.pointer_word_vars.insert(res.clone());
                     }
-                    // `Box<[T]>`'s data word has no length header. `[u8]` is
-                    // the length-prefixed byte block, so only this base is
-                    // remapped onto `Vec<T>`.
+                    // `Box<[T]>`'s data word is `rffi.CArray(T)`
+                    // (`cpu.arraydescrof`): no length header, `'raw'`.
+                    // `[u8]` is the length-prefixed byte block, so only
+                    // this base remaps onto the headerless `[T]` / `[T; N]`
+                    // identity (`fat_box_scalar_array_id`).
                     let fat_data = if string_byte_view || list_view {
                         None
                     } else {
@@ -15889,6 +15891,22 @@ impl<'a> Lowering<'a> {
                     declared_ty.and_then(|ty| self.harvested_llptr_kind(field_owner, ty));
                 let list_store_root =
                     self.list_row_typed_items_store_root(field_owner, &name, declared_ty);
+                // `InstanceRepr.rtype_setattr` / `Struct._flds[name]`:
+                // FIELDTYPE is the instantiated field, not the stored
+                // value. `tyref_to_value_type` of the TyRef, then the
+                // spelling (`tuple_field_value_type`) when that is
+                // still an untyped `Ref`.
+                let from_ty = declared_ty.map(|ty| self.value_type_of(ty));
+                let declared_vt = match &from_ty {
+                    Some(ValueType::Unknown) | Some(ValueType::Ref(None)) | None => {
+                        if field_ty.is_empty() {
+                            from_ty
+                        } else {
+                            Some(tuple_field_value_type(&field_ty))
+                        }
+                    }
+                    _ => from_ty,
+                };
                 AggregateField {
                     name,
                     void,
@@ -15966,6 +15984,7 @@ impl<'a> Lowering<'a> {
                         )
                         .map(|nested| struct_copy_owner_keys(nested, self.tombstoned_leaves).0)
                     }),
+                    declared_vt,
                 }
             })
             .collect();

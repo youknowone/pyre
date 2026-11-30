@@ -13299,9 +13299,9 @@ impl CallControl {
             graph.return_is_str || effective == crate::translator::rtyper::cutover::STR_RETURN_TYPE;
         // Use the same declared repr as the annotator. A headerless native
         // layout alone does not make a nominal instance a raw-word owner.
-        // Intern of `*mut T` whose projector is `SomePtr` is int
-        // (`history.getkind`); a classed T stays Ref. The frontend token
-        // stays `"ref"`.
+        // Intern of `*mut T` whose projector is `SomePtr`, or a leftover
+        // `"ref"` of a non-GC `RawPtr` (`history.py getkind` of `Ptr` with
+        // `TO._gckind == 'raw'`), is int.
         if kind == Type::Ref
             && !returns_str
             && graph.return_class_root.as_deref().is_some_and(|root| {
@@ -14250,6 +14250,11 @@ impl CallControl {
         self.target_to_path_and_graph(target)
             .map(|(path, _)| path)
             .or_else(|| self.target_to_path(target))
+            // `graphanalyze.py` `GraphAnalyzer.analyze` reads funcobj.graph
+            // from the direct_call's function Constant. A residual fn-const
+            // still owns that graph even though target_to_path rejects it
+            // as a graph-discovery call.
+            .or_else(|| self.fn_const_canonical_path(target))
     }
 
     /// Graph key of a function-item constant: FunDecl identity, then
@@ -16344,6 +16349,16 @@ impl CallControl {
         let graph = match self.function_graphs.get(path) {
             Some(g) => g,
             None => {
+                // `writeanalyze.py` `ReadWriteAnalyzer` of a missing
+                // specialized copy still walks `funcobj.graph` of the
+                // template (`residual_inst_template_call_path`) and of
+                // `__majit_call_target_<fn>` (`user_path_behind_majit_call_target`).
+                if let Some(user) = user_path_behind_majit_call_target(path) {
+                    return self.analyze_can_collect(&user, seen, analyzed);
+                }
+                if let Some(template) = residual_inst_template_call_path(path) {
+                    return self.analyze_can_collect(&template, seen, analyzed);
+                }
                 // collectanalyze.py: analyze_external_call —
                 // if funcobj.random_effects_on_gcobjs → True,
                 // else → bottom_result() (False).
@@ -16434,9 +16449,19 @@ impl CallControl {
                         {
                             break 'walk true;
                         }
+                        // A 0-arg `__fn_const` is a function item
+                        // (`rewrite_op_direct_call` → `ConstFnAddr`), not
+                        // an invocation. RaiseAnalyzer skips it the same
+                        // way (`analyze_can_raise_impl`).
+                        OpKind::Call { target, args, .. }
+                            if crate::model::fn_const_segments(target).is_some()
+                                && args.is_empty() => {}
                         OpKind::Call { target, .. } => {
                             // graphanalyze.py: analyze_direct_call — recurse
-                            let callee_path = match self.target_to_path(target) {
+                            // `funcobj.graph` of the function Constant.
+                            // `target_to_path` rejects `__fn_const`;
+                            // `readwrite_callee_path` still names that graph.
+                            let callee_path = match self.readwrite_callee_path(target) {
                                 Some(p) => p,
                                 // graphanalyze.py: external call → bottom_result (False)
                                 None => continue,
@@ -16608,7 +16633,7 @@ impl CallControl {
     }
 
     fn cached_can_collect(&self, target: &CallTarget, cache: &mut AnalysisCache) -> bool {
-        let path = match self.target_to_path(target) {
+        let path = match self.readwrite_callee_path(target) {
             Some(p) => p,
             // graphanalyze.py: analyze_external_call → bottom_result() (False)
             None => return false,
@@ -17252,8 +17277,8 @@ impl CallControl {
             }
             // Residual `leaf__inst_<types>` (`residual_generic_fun_segments` /
             // `annlowlevel.specialize`) is the specialized funcobj of the
-            // template FunDecl. `enqueue_residual_inst` does not copy a Void
-            // residual, so GraphStore has only the template. That graph is
+            // template FunDecl. A legacy graph store may carry only the
+            // template rather than the residual copy. That graph is
             // still `funcobj.graph` (`graphanalyze.py` `GraphAnalyzer.analyze`
             // `analyze_direct_call`). Signature checking stays on the
             // specialized call (`getcalldescr` `FUNC.ARGS`); only the
@@ -31503,11 +31528,14 @@ mod tests {
             cc.array_of_field_owner(&interned_elem).as_deref(),
             Some(elem.as_str())
         );
+        // One STRUCT per `get_ll_dict` instantiation: an unknown key type
+        // resolves to its own instantiation, never to the bare template.
         assert_eq!(
             cc.array_of_field_owner(
                 "rordereddict_entries::Entry<keymod::MissingKey,*mut PyObject>"
-            ),
-            None
+            )
+            .as_deref(),
+            Some("rordereddict_entries::Entry<keymod::MissingKey,*mut PyObject>")
         );
 
         let arr = {
@@ -32943,6 +32971,40 @@ mod tests {
         cc.register_function_graph(path.clone(), graph);
         assert_eq!(cc.declared_result_type_for_target(&target), Some(Type::Ref));
         assert_eq!(cc.declared_return_kind(&path), Some('r'));
+    }
+
+    #[test]
+    fn getcalldescr_gcarray_item_raw_ptr_intern_result_is_int() {
+        // `*mut Cell` GcArray ITEM: token `raw:Cell` / `i64`, class root
+        // `*mut Cell`, FUNC.RESULT Int, erased Signed.
+        let mut cc = CallControl::new();
+        let path = CallPath::from_segments(["cell_item_ptr"]);
+        let target = CallTarget::function_path(["cell_item_ptr"]);
+        let mut graph = simple_graph("cell_item_ptr").with_return_type("raw:Cell");
+        graph.return_class_root = Some("*mut Cell".into());
+        graph.hints.push("dont_look_inside".into());
+        cc.register_function_graph(path.clone(), graph);
+        assert_eq!(cc.declared_result_type_for_target(&target), Some(Type::Int));
+        assert_eq!(cc.declared_return_kind(&path), Some('i'));
+        let mut cache = AnalysisCache::default();
+        let descr = cc.getcalldescr(
+            &direct_call_op(target),
+            vec![],
+            Type::Int,
+            OopSpecIndex::None,
+            None,
+            &mut cache,
+            None,
+        );
+        assert_eq!(descr.result_ir_type(), Type::Int);
+        assert_eq!(
+            CallResultErasedKey::from_ir_type(Type::Int),
+            CallResultErasedKey::Signed
+        );
+        assert_ne!(
+            CallResultErasedKey::from_ir_type(Type::Int),
+            CallResultErasedKey::GcRef
+        );
     }
 
     #[test]
@@ -34499,6 +34561,88 @@ mod tests {
         );
     }
 
+    /// `graphanalyze.py` `GraphAnalyzer.analyze` of a `direct_call` reads
+    /// `funcobj.graph` from the function Constant. `target_to_path` rejects
+    /// `__fn_const`; `readwrite_callee_path` still names that graph, so a
+    /// residual of an allocating body collects.
+    #[test]
+    fn fn_const_residual_of_allocating_graph_collects() {
+        let mut cc = CallControl::new();
+        let mut graph = FunctionGraph::new("allocating");
+        let start = graph.startblock;
+        graph.blocks[start.0].operations.push(SpaceOperation {
+            result: None,
+            kind: OpKind::New {
+                owner: "W_IntObject".to_string(),
+                owner_id: None,
+            },
+        });
+        graph.set_return(start, None);
+        cc.register_function_graph(CallPath::from_segments(["allocating"]), graph);
+
+        let target = CallTarget::function_path([crate::model::FN_CONST_HEAD, "allocating"]);
+        let mut cache = AnalysisCache::default();
+        let descriptor = cc.getcalldescr(
+            &direct_call_op(target.clone()),
+            Vec::new(),
+            Type::Void,
+            OopSpecIndex::None,
+            None,
+            &mut cache,
+            None,
+        );
+        assert!(
+            descriptor.extra_info.can_collect,
+            "fn-const residual of a graph whose only op is malloc collects"
+        );
+
+        let mut tramp = FunctionGraph::new("trampoline");
+        let start = tramp.startblock;
+        tramp.blocks[start.0].operations.push(SpaceOperation {
+            result: None,
+            kind: OpKind::Call {
+                target: target.clone(),
+                args: vec![crate::model::LinkArg::Value(
+                    crate::flowspace::model::Variable::new(),
+                )],
+                result_ty: ValueType::Void,
+            },
+        });
+        tramp.set_return(start, None);
+        let tramp_path = CallPath::from_segments(["trampoline"]);
+        cc.register_function_graph(tramp_path.clone(), tramp);
+        assert!(
+            cc.analyze_can_collect(
+                &tramp_path,
+                &mut CallTracker::new(),
+                &mut new_analyzed_calls()
+            ),
+            "CollectAnalyzer walks a residual fn-const the way readwrite_callee_path does"
+        );
+
+        let mut definer = FunctionGraph::new("definer");
+        let start = definer.startblock;
+        definer.blocks[start.0].operations.push(SpaceOperation {
+            result: None,
+            kind: OpKind::Call {
+                target,
+                args: vec![],
+                result_ty: ValueType::Void,
+            },
+        });
+        definer.set_return(start, None);
+        let definer_path = CallPath::from_segments(["definer"]);
+        cc.register_function_graph(definer_path.clone(), definer);
+        assert!(
+            !cc.analyze_can_collect(
+                &definer_path,
+                &mut CallTracker::new(),
+                &mut new_analyzed_calls()
+            ),
+            "a 0-arg __fn_const define is ConstFnAddr, not an invocation"
+        );
+    }
+
     /// `collectanalyze.py analyze_simple_operation` answers True for an
     /// allocation. Upstream sees one because it is an operation in a graph it
     /// lowered; a callee in a crate `scripts/extract-llbc.py` does not lower
@@ -35518,8 +35662,8 @@ mod tests {
                 .is_some_and(|bs| bs.iter().any(|&b| b != 0)),
         );
         // `annlowlevel.specialize` names the residual `leaf__inst_<types>`
-        // while GraphStore keeps the template (`enqueue_residual_inst`
-        // skips a Void copy). Write analysis still walks `funcobj.graph`.
+        // while this test's GraphStore keeps only the template. Write
+        // analysis still walks `funcobj.graph`.
         let inst = cc.getcalldescr(
             &direct_call_op(CallTarget::function_path(["accessor__inst_i64"])),
             vec![Type::Ref],
@@ -35541,6 +35685,23 @@ mod tests {
                 ._write_descrs_fields
                 .as_ref()
                 .is_some_and(|v| !v.is_empty()),
+        );
+        let residual = cc.getcalldescr(
+            &direct_call_op(CallTarget::function_path(["__fn_const", "accessor"])),
+            vec![Type::Ref],
+            Type::Void,
+            OopSpecIndex::None,
+            None,
+            &mut cache,
+            None,
+        );
+        assert!(
+            residual
+                .extra_info
+                ._write_descrs_fields
+                .as_ref()
+                .is_some_and(|v| !v.is_empty()),
+            "a residual function Constant must retain its graph's writes"
         );
     }
 

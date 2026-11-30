@@ -1281,9 +1281,35 @@ fn leftover_would_poison_memo(
         })
 }
 
+/// Graph-less builtin whose rtyped hop is only a Constant: `null_fn`,
+/// or `r_uint` of a constant (`rtype_r_uint` / `hop.inputargs` of
+/// Unsigned, no llop). Folding the op is `constfold.py` `canfold` /
+/// `LL_OPERATIONS[...].sideeffects`; a path-less `CallTarget` is not
+/// proof of purity (`function_path` also leaves `fun_decl_id` and
+/// `resolved_path` unset).
+fn is_rtype_const_result_builtin(kind: &OpKind, c: &Constant) -> bool {
+    if op_is_null_fn_call(kind) {
+        return true;
+    }
+    let OpKind::Call { target, .. } = kind else {
+        return false;
+    };
+    let void = matches!(c.concretetype.as_ref(), Some(LowLevelType::Void));
+    !void
+        && matches!(
+            target.path_segments().as_deref(),
+            Some(["rpython", "rlib", "rarithmetic", "r_uint"])
+        )
+}
+
 /// Replace FunctionGraph ops whose flowspace twin `specialize_block`
 /// rewrote to a Constant, so jtransform sees a `Const*` the way
 /// `jtransform.py` sees the rtyper's `Constant`.
+///
+/// `rtyper.py` `translate_hl_to_ll` keeps every llop the repr emitted and
+/// only makes the RESULT a constant (`same_as` / constant substitution of
+/// the result variable). Folding the op itself is `constfold.py` for ops
+/// without `LL_OPERATIONS[...].sideeffects` / `canfold`.
 #[expect(
     clippy::mutable_key_type,
     reason = "Eq and Hash use immutable identity/value data; interior mutation is excluded, matching RPython identity-keyed dict semantics"
@@ -1319,6 +1345,7 @@ pub(crate) fn apply_rtyper_const_results(
             };
             if matches!(op.kind, OpKind::Call { .. } | OpKind::IndirectCall { .. })
                 && !rtyper_const_replaces_call(&op.kind, function_graphs, call_registry)
+                && !is_rtype_const_result_builtin(&op.kind, c)
             {
                 continue;
             }
@@ -1335,6 +1362,19 @@ pub(crate) fn apply_rtyper_const_results(
                 {
                     continue;
                 }
+            }
+            // `rtyper.py` `translate_hl_to_ll` keeps every llop a hop emitted
+            // and only substitutes the Constant for the result. An effectful
+            // call (a graph call, a `setitem`/`write` lowered to Void) stays.
+            // A graph-less builtin whose `specialize_call` returns
+            // `hop.inputconst(...)` (`rbuiltin.py` `rtype_const_result`,
+            // `null`/`null_mut`, `r_uint` of a constant) emits no llop, so
+            // its op folds into the Constant.
+            if crate::model::op_has_side_effects(&op.kind)
+                && !rtyper_const_replaces_call(&op.kind, function_graphs, call_registry)
+                && !is_rtype_const_result_builtin(&op.kind, c)
+            {
+                continue;
             }
             if let Some(ct) = c.concretetype.clone() {
                 result.set_concretetype(Some(ct));
@@ -16809,6 +16849,119 @@ mod tests {
             && kind_of_rtyper_constant(c) == Some(ConcreteType::Signed)
     }
 
+    /// `rtyper.py` `translate_hl_to_ll` keeps an effectful llop when the
+    /// result is a Constant; `constfold.py` does not fold
+    /// `LL_OPERATIONS[...].sideeffects`.
+    #[test]
+    fn rtyper_const_result_keeps_effectful_call() {
+        let mut graph = LegacyGraph::new("effectful_const_result");
+        let entry = graph.startblock;
+        let result = graph
+            .push_op_var(
+                entry,
+                OpKind::Call {
+                    target: crate::model::CallTarget::function_path(["unresolved_effectful"]),
+                    args: vec![],
+                    result_ty: ValueType::Void,
+                },
+                true,
+            )
+            .unwrap();
+        let mut const_results = HashMap::new();
+        const_results.insert(
+            result.clone(),
+            Constant::with_concretetype(ConstValue::None, LowLevelType::Void),
+        );
+        apply_rtyper_const_results(&mut graph, &const_results, None, None);
+        let op = graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .find(|op| op.result.as_ref() == Some(&result))
+            .expect("call result op must remain");
+        assert!(
+            matches!(op.kind, OpKind::Call { .. }),
+            "effectful Call must stay; got {:?}",
+            op.kind
+        );
+    }
+
+    #[test]
+    fn rtyper_const_result_folds_graphless_builtin() {
+        let mut graph = LegacyGraph::new("graphless_builtin_const_result");
+        let entry = graph.startblock;
+        let result = graph
+            .push_op_var(
+                entry,
+                OpKind::Call {
+                    target: crate::model::CallTarget::function_path([
+                        "rpython",
+                        "rlib",
+                        "rarithmetic",
+                        "r_uint",
+                    ]),
+                    args: vec![],
+                    result_ty: ValueType::Int,
+                },
+                true,
+            )
+            .unwrap();
+        let mut const_results = HashMap::new();
+        const_results.insert(
+            result.clone(),
+            Constant::with_concretetype(ConstValue::Int(0), LowLevelType::Signed),
+        );
+        apply_rtyper_const_results(&mut graph, &const_results, None, None);
+        let op = graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .find(|op| op.result.as_ref() == Some(&result))
+            .expect("r_uint result op must remain as a constant definition");
+        assert!(
+            !matches!(op.kind, OpKind::Call { .. }),
+            "graph-less builtin must fold; got {:?}",
+            op.kind
+        );
+    }
+
+    #[test]
+    fn rtyper_const_result_replaces_pure_op() {
+        let mut graph = LegacyGraph::new("pure_const_result");
+        let entry = graph.startblock;
+        let lhs = graph.push_op_var(entry, OpKind::ConstInt(1), true).unwrap();
+        let rhs = graph.push_op_var(entry, OpKind::ConstInt(2), true).unwrap();
+        let sum = graph
+            .push_op_var(
+                entry,
+                OpKind::BinOp {
+                    op: "add".to_string(),
+                    lhs,
+                    rhs,
+                    result_ty: ValueType::Int,
+                },
+                true,
+            )
+            .unwrap();
+        let mut const_results = HashMap::new();
+        const_results.insert(
+            sum.clone(),
+            Constant::with_concretetype(ConstValue::Int(3), LowLevelType::Signed),
+        );
+        apply_rtyper_const_results(&mut graph, &const_results, None, None);
+        let op = graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .find(|op| op.result.as_ref() == Some(&sum))
+            .expect("add result op must remain as a constant definition");
+        assert!(
+            matches!(op.kind, OpKind::ConstInt(3)),
+            "pure add must fold; got {:?}",
+            op.kind
+        );
+    }
+
     /// Match-path: dual-gate Match. The spelled `null_fn` hop dest is
     /// `NoneRepr` Void (`ConstNone`, erased by jtransform /
     /// `flatten.py`). `insert_link_conversions` / `convertvar`
@@ -27314,6 +27467,8 @@ mod tests {
 
         // Registered non-GC owner with a ClassDef-bearing projection, not
         // a raw-word owner (`rclass.py` `getgcflavor` / `InstanceRepr`).
+        // Annotator shell stays SomeInstance; FUNC.RESULT kind is Int
+        // (`getcalldescr_nongc_classed_raw_ptr_intern_result_is_int`).
         let owner = "host::FrameDebugData";
         let word = "host::RawWord";
         let (layouts, _ids) = crate::test_support::raw_layout_table_for(&[owner, word]);
@@ -27833,10 +27988,32 @@ mod tests {
         .expect("lower identitydict nth_key");
 
         let entry_root = |f: &crate::front::semantic::SemanticFunction| {
-            f.graph()
-                .return_class_root
-                .clone()
-                .or_else(|| f.return_class_root.clone())
+            // InteriorPtrRepr owns the ARRAY type; no ITEM ClassDef is needed.
+            interior_return_lltype(f.graph())
+                .and_then(|ty| {
+                    let LowLevelType::Ptr(ptr) = ty else {
+                        return None;
+                    };
+                    let PtrTarget::Struct(interior) = ptr.TO else {
+                        return None;
+                    };
+                    let LowLevelType::Ptr(parent) = interior.getattr_field_type("ptr")? else {
+                        return None;
+                    };
+                    let PtrTarget::Array(array) = parent.TO else {
+                        return None;
+                    };
+                    let LowLevelType::Struct(item) = array.OF else {
+                        return None;
+                    };
+                    Some(item._name)
+                })
+                .or_else(|| {
+                    f.graph()
+                        .return_class_root
+                        .clone()
+                        .or_else(|| f.return_class_root.clone())
+                })
         };
         let is_item_entry_at = |f: &crate::front::semantic::SemanticFunction| {
             !f.name.contains("entry_at_mut")
@@ -27973,11 +28150,31 @@ mod tests {
             has_interior_malloc(item_ptr),
             "entries_item_ptr is Interior(array, 0), not cast_int_to_ptr"
         );
-        assert!(
-            !calls_leaf(item_ptr, "cast_int_to_ptr"),
-            "entries_item_ptr does not box an interior address, leaves {:?}",
-            call_leaves(item_ptr)
-        );
+        for op in item_ptr
+            .graph()
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+        {
+            let OpKind::Call { target, args, .. } = &op.kind else {
+                continue;
+            };
+            if !target
+                .path_segments()
+                .is_some_and(|segments| segments.last().copied() == Some("cast_int_to_ptr"))
+            {
+                continue;
+            }
+            assert!(
+                matches!(args.get(1), Some(crate::model::LinkArg::Const(c)) if c.value == ConstValue::Int(0)),
+                "entries_item_ptr only casts the null constant, never an interior address: {op:?}"
+            );
+            assert_eq!(
+                op.result.as_ref().and_then(|v| v.concretetype()),
+                interior_return_lltype(item_ptr.graph()),
+                "the null arm uses the same Interior TYPE as the non-null arm"
+            );
+        }
         let entry_at_mut = program
             .functions
             .iter()

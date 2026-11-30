@@ -484,6 +484,36 @@ impl<'a> Lowering<'a> {
                 .push_null_raw_ptr_with_spelling(bb_id, spelling.as_deref());
             return Some((bb_id, res));
         }
+        // history.py getkind: Ptr with TO._gckind == 'raw' is 'int'.
+        // lltype.py nullptr of that Ptr is cast_int_to_ptr(PTRTYPE, 0)
+        // (ann_cast_int_to_ptr). A leftover GC null_mut is
+        // ptr_null_constant's classdef-less Instance and cannot merge
+        // with the dest-typed int arm (direct_arrayitems).
+        if raw_ptr_nongc_adt_is_int_bank(
+            dest_ty,
+            self.llbc,
+            &self.raw_alloc_flavor_structs,
+            self.struct_fields,
+        ) {
+            let bb_id = self.emit_bb(mir_bb);
+            // `rptr.py` `InteriorPtrRepr.lowleveltype` determines both
+            // arms of the return: nullptr uses the same GC Interior TYPE
+            // as the non-null array item (`lltype.py` `nullptr`).
+            let ptr_ty = gcarray_item_pointer_concretetype(
+                dest_ty,
+                self.llbc,
+                self.gc_struct_ids,
+                &self.raw_alloc_flavor_structs,
+                self.struct_fields,
+            )
+            .or_else(|| self.nongc_raw_ptr_null_lltype(dest_ty));
+            let res = if let Some(ptr_ty) = ptr_ty {
+                emit_typed_nullptr(&mut self.graph, bb_id, ptr_ty)
+            } else {
+                self.graph.push_null_raw_ptr_with_spelling(bb_id, None)
+            };
+            return Some((bb_id, res));
+        }
         // A declared two-field `{integer, [T; 0]}` GcArray
         // (`TypedItemsBlock`) is `lltype.nullptr(GcArray(ITEM))`:
         // `try_lower_gcarray_ptr_null` emits `cast_int_to_ptr`. A spelled
@@ -668,6 +698,22 @@ impl<'a> Lowering<'a> {
         let link_args = self.edge_args(mir_bb, target)?;
         self.graph.set_goto(bb_id, target_bb, link_args);
         Ok(true)
+    }
+
+    /// `Ptr(ITEM)` of a non-GC ADT dest, for `lltype.nullptr` of that
+    /// raw `Ptr` (`lltype.py` `ann_cast_int_to_ptr`). None when the
+    /// ITEM overlay cannot be built; the caller keeps untyped `null_raw`.
+    fn nongc_raw_ptr_null_lltype(
+        &self,
+        dest_ty: &TyRef,
+    ) -> Option<crate::translator::rtyper::lltypesystem::lltype::LowLevelType> {
+        let reg = self.struct_fields?;
+        let identity =
+            instantiated_struct_item_spelling(dest_ty, self.llbc, self.tombstoned_leaves)?;
+        if !crate::annotator::bookkeeper::struct_root_template_is_gcarray_item(reg, &identity) {
+            return None;
+        }
+        gcarray_item_struct_ptr_lltype(reg, &identity)
     }
 
     /// Class-root argument of `null_raw` (`lltype.nullptr(T)`), or `None`
