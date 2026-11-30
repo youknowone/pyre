@@ -86,6 +86,15 @@ const DICT_INITSIZE: usize = 16;
 /// `PERTURB_SHIFT` (rordereddict.py).
 const PERTURB_SHIFT: u32 = 5;
 
+/// `n` is a nonzero power of two. Spelled as the bit test RPython code
+/// uses for index-table sizes (`rordereddict.py` sizes are powers of two;
+/// `n & (n - 1) == 0`), so the traced body is one `int_and`/`int_sub`
+/// compare instead of a population-count intrinsic.
+#[inline]
+fn is_index_size(n: usize) -> bool {
+    n != 0 && n & (n - 1) == 0
+}
+
 /// Walk live `d.entries` slots with `ll_getitem_fast`, not
 /// `Enumerate` / `FilterMap`.
 ///
@@ -1707,7 +1716,7 @@ where
     /// `ll_dict_reindex` (rordereddict.py). Rebuilds the probe table from
     /// `Entry.f_hash` (`ll_hash_from_cache`); does not call `keyhash`.
     fn reindex(&mut self, new_size: usize) -> bool {
-        debug_assert!(new_size.is_power_of_two());
+        debug_assert!(is_index_size(new_size));
         if !self.indexes.is_null() && self.index_len() == new_size {
             self.clear_indexes();
         } else if !self.install_index_block(new_size) {
@@ -2448,7 +2457,7 @@ where
         dst.num_live_items = live;
         dst.num_ever_used_items = n;
         let index_len = self.index_len();
-        let index_size = if index_len.is_power_of_two() && index_len != 0 {
+        let index_size = if is_index_size(index_len) {
             index_len
         } else {
             DICT_INITSIZE
@@ -2522,7 +2531,7 @@ where
         }
         dst.num_live_items = nlive;
         dst.num_ever_used_items = n;
-        let index_size = if index_len.is_power_of_two() && index_len != 0 {
+        let index_size = if is_index_size(index_len) {
             index_len
         } else {
             DICT_INITSIZE
@@ -2903,7 +2912,7 @@ mod tests {
                     assert_eq!(named[slot], 1, "slot {slot} named {} times", named[slot]);
                 }
             }
-            assert!(d.index_len().is_power_of_two());
+            assert!(is_index_size(d.index_len()));
             assert!(
                 d.index_words().contains(&FREE),
                 "index table has no FREE slot left"

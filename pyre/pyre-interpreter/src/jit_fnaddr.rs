@@ -74,11 +74,12 @@ impl<T> ResidualSlot for *mut T {}
 impl<T> ResidualRet for *const T {}
 impl<T> ResidualRet for *mut T {}
 
-/// One-word `repr(transparent)` dict keys. `IdentitySetKey` is two words
-/// and stays off this trait. `ObjectKey` is the object pointer
+/// One-word `repr(transparent)` dict keys. `IdentitySetKey` is a one-word
+/// `repr(transparent)` key. `ObjectKey` is the object pointer
 /// (`rordereddict.py get_ll_dict` DICTKEY = OBJECTPTR); the digest lives
 /// in `Entry.f_hash` (`ll_hash_from_cache`).
 impl ResidualSlot for pyre_object::identitydict::IdentityKey {}
+impl ResidualSlot for pyre_object::setobject::IdentitySetKey {}
 impl ResidualSlot for pyre_object::dictmultiobject::ObjectKey {}
 impl ResidualSlot for pyre_object::dictmultiobject::BytesKey {}
 impl ResidualSlot for pyre_object::celldict::StrKey {}
@@ -8006,6 +8007,31 @@ pub fn jit_static_ref_addrs() -> Vec<(&'static str, i64)> {
         ref_addr!(
             "dictmultiobject::INT_DICT_STRATEGY",
             dictmultiobject::INT_DICT_STRATEGY
+        ),
+        // `space.fromcache(<Strategy>)` prebuilt instances (setobject.py), same as the dict rows above.
+        ref_addr!(
+            "setobject::EMPTY_SET_STRATEGY",
+            setobject::EMPTY_SET_STRATEGY
+        ),
+        ref_addr!(
+            "setobject::OBJECT_SET_STRATEGY",
+            setobject::OBJECT_SET_STRATEGY
+        ),
+        ref_addr!(
+            "setobject::INTEGER_SET_STRATEGY",
+            setobject::INTEGER_SET_STRATEGY
+        ),
+        ref_addr!(
+            "setobject::BYTES_SET_STRATEGY",
+            setobject::BYTES_SET_STRATEGY
+        ),
+        ref_addr!(
+            "setobject::ASCII_SET_STRATEGY",
+            setobject::ASCII_SET_STRATEGY
+        ),
+        ref_addr!(
+            "setobject::IDENTITY_SET_STRATEGY",
+            setobject::IDENTITY_SET_STRATEGY
         ),
         // A translated `W_DictObject.dstrategy` holds the address of the
         // non-zero-sized holder, not the zero-sized strategy implementation.

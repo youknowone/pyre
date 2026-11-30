@@ -11,9 +11,7 @@
 //! and `ObjectSetStrategy` otherwise. `ObjectSetStrategy` stores `ObjectKey`
 //! in an [`rordereddict`] and reuses the dict object strategy's hashing and
 //! equality. `IdentitySetStrategy` stores the object itself
-//! ([`IdentitySetKey`]), plus insertion metadata: ordinary add uses
-//! `typedef.py default_identity_hash` (`identity ^ (identity >> 4)`);
-//! a digest-owning insert keeps the supplied hash.
+//! ([`IdentitySetKey`]); its digest is `typedef.py default_identity_hash`.
 
 #![allow(unsafe_op_in_unsafe_fn)]
 
@@ -860,30 +858,34 @@ impl crate::rordereddict::GcEntriesType for (crate::celldict::StrKey, ()) {
     }
 }
 
-/// Identity-set key. Equality and the table hash are the object pointer,
-/// the same contract as [`crate::identitydict::IdentityKey`]. `hash` is
-/// insertion metadata used by stored_hashes / iterkeys_with_hash and merge:
-/// ordinary add fills `typedef.py default_identity_hash`; a digest-owning
-/// insert keeps the supplied word. [`SetStrategy::stored_hashes`] does not
-/// call `hash_w` again.
-#[repr(C)]
+/// Identity-set key: the object itself (`IdentitySetStrategy.get_empty_dict`
+/// `{}`). Equality and the table hash are the object pointer, the same
+/// contract as [`crate::identitydict::IdentityKey`]. The insertion digest is
+/// `typedef.py default_identity_hash` of the object, recomputed by
+/// [`identity_set_digest`], not stored.
+#[repr(transparent)]
 #[derive(Clone, Copy)]
-pub struct IdentitySetKey {
-    pub obj: PyObjectRef,
-    pub hash: i64,
+pub struct IdentitySetKey(pub PyObjectRef);
+
+/// `typedef.py` `default_identity_hash`: the digest an identity-compared
+/// object hashes to, `identity ^ (identity >> 4)` over `gc_identityhash`.
+#[inline]
+pub(crate) fn identity_set_digest(obj: PyObjectRef) -> i64 {
+    let identity = crate::gc_hook::gc_identityhash(obj as usize) as i64;
+    identity ^ (identity >> 4)
 }
 
 impl std::hash::Hash for IdentitySetKey {
     #[inline]
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        crate::gc_hook::gc_identityhash(self.obj as usize).hash(state);
+        crate::gc_hook::gc_identityhash(self.0 as usize).hash(state);
     }
 }
 
 impl PartialEq for IdentitySetKey {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self.obj, other.obj)
+        std::ptr::eq(self.0, other.0)
     }
 }
 
@@ -891,22 +893,19 @@ impl Eq for IdentitySetKey {}
 
 impl crate::rordereddict::EntryDummy for IdentitySetKey {
     fn dummy() -> Self {
-        Self {
-            obj: std::ptr::null_mut(),
-            hash: 0,
-        }
+        Self(std::ptr::null_mut())
     }
 }
 
 impl crate::rordereddict::DirectCompare for IdentitySetKey {
     #[inline]
     fn direct_compare(&self, key: &Self) -> bool {
-        std::ptr::eq(self.obj, key.obj)
+        std::ptr::eq(self.0, key.0)
     }
 }
 
 impl crate::rordereddict::GcRefOffsets for IdentitySetKey {
-    const GC_REF_OFFSETS: &'static [usize] = &[std::mem::offset_of!(IdentitySetKey, obj)];
+    const GC_REF_OFFSETS: &'static [usize] = &[0];
 }
 
 /// `setobject.py IdentitySetStrategy.get_empty_dict` — `{}` keyed by
@@ -923,7 +922,7 @@ pub static IDENTITY_SET_ENTRIES_GC_TYPE_ID_CELL: crate::lltype::TypeIdCell =
 
 /// Runtime-assigned GC type id for the [`IdentitySetStorage`] entries array.
 /// The registration traces the object pointer on [`IdentitySetKey`]
-/// (`IdentitySetKey::GC_REF_OFFSETS`). The insertion digest is not a pointer.
+/// (`IdentitySetKey::GC_REF_OFFSETS`).
 static IDENTITY_SET_ENTRIES_GC_TYPE_ID: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(0);
 
@@ -1019,19 +1018,13 @@ pub trait AbstractUnwrappedSetStrategy: Sized {
     unsafe fn is_correct_type(&self, w_key: PyObjectRef) -> bool;
     /// `unwrap`.
     unsafe fn unwrap(&self, w_key: PyObjectRef) -> Self::Key;
-    /// Ordinary add's unwrap. Identity overrides this to fill insertion
-    /// metadata; int/bytes/ascii keep [`Self::unwrap`].
+    /// Ordinary add's unwrap. Defaults to [`Self::unwrap`].
     unsafe fn unwrap_for_add(&self, w_key: PyObjectRef) -> Self::Key {
         unsafe { self.unwrap(w_key) }
     }
-    /// `unwrap`, keeping `hash` when the key stores an insertion digest.
-    /// Int, bytes, and ascii ignore `hash`.
-    unsafe fn unwrap_with_hash(&self, w_key: PyObjectRef, hash: i64) -> Self::Key {
-        let _ = hash;
-        unsafe { self.unwrap(w_key) }
-    }
-    /// The key stores the `hash_w` digest from insertion.
-    /// Int, bytes, and ascii recompute; their digest is a function of the key.
+    /// True when [`Self::insertion_hash`] is the stored-hashes / iterkeys digest.
+    /// Identity uses `default_identity_hash`; int, bytes, and ascii recompute
+    /// via `hash_w`.
     fn stores_insertion_hash(&self) -> bool {
         false
     }
@@ -1039,11 +1032,6 @@ pub trait AbstractUnwrappedSetStrategy: Sized {
     fn insertion_hash(&self, key: &Self::Key) -> i64 {
         let _ = key;
         0
-    }
-    /// Put `hash` back on a key rebuilt from a pinned object.
-    fn key_with_insertion_hash(&self, key: Self::Key, hash: i64) -> Self::Key {
-        let _ = hash;
-        key
     }
     /// `wrap` (`newint` / `newbytes` / `newutf8`, or `IdentitySetStrategy.wrap`).
     unsafe fn wrap(&self, key: Self::Key) -> PyObjectRef;
@@ -1178,9 +1166,6 @@ struct KeySnap<K> {
     pins: Vec<usize>,
     /// Live `i64` keys, in slot order. Empty when [`key_is_gc_ref`] is set.
     plain: Vec<K>,
-    /// Insertion digests parallel to the live keys.
-    /// Empty unless [`AbstractUnwrappedSetStrategy::stores_insertion_hash`].
-    hashes: Vec<i64>,
     /// `RDict` probe-table length at the snapshot. Not a pointer.
     index_len: usize,
     nlive: usize,
@@ -1217,16 +1202,12 @@ unsafe fn snap_entries<S: AbstractUnwrappedSetStrategy>(
     let mut live = vec![false; n];
     let mut pins = Vec::new();
     let mut plain = Vec::new();
-    let mut hashes = Vec::new();
     for slot in 0..n {
         let set = unsafe { &*(crate::gc_roots::shadow_stack_get(set_slot) as *const W_SetObject) };
         let Some(key) = key_at_slot(strategy, set, slot) else {
             continue;
         };
         live[slot] = true;
-        if strategy.stores_insertion_hash() {
-            hashes.push(strategy.insertion_hash(&key));
-        }
         if strategy.key_is_gc_ref() {
             let idx = crate::gc_roots::shadow_stack_len();
             let _ = strategy.pin_key(key);
@@ -1244,7 +1225,6 @@ unsafe fn snap_entries<S: AbstractUnwrappedSetStrategy>(
         live,
         pins,
         plain,
-        hashes,
         index_len,
         nlive,
     }
@@ -1255,15 +1235,10 @@ unsafe fn snap_key<S: AbstractUnwrappedSetStrategy>(
     snap: &KeySnap<S::Key>,
     live_index: usize,
 ) -> S::Key {
-    let key = if strategy.key_is_gc_ref() {
+    if strategy.key_is_gc_ref() {
         strategy.key_from_pinned(crate::gc_roots::shadow_stack_get(snap.pins[live_index]))
     } else {
         snap.plain[live_index]
-    };
-    if strategy.stores_insertion_hash() {
-        strategy.key_with_insertion_hash(key, snap.hashes[live_index])
-    } else {
-        key
     }
 }
 
@@ -1405,8 +1380,8 @@ where
 /// `AbstractUnwrappedSetStrategy.add`'s correct-type arm,
 /// `d[self.unwrap(w_key)] = None`, on `w_set`, pinned in this function's own
 /// bracket. The table insert may allocate (`ll_dict_setitem`), so the set is
-/// read back from that bracket. A collector failure leaves the length
-/// unpublished.
+/// read back from that bracket. A collector failure leaves the length unpublished;
+/// otherwise the length is republished from the table (PyPy's `W_SetObject.length` reads the table).
 unsafe fn unwrapped_store<S>(
     strategy: &S,
     w_set: PyObjectRef,
@@ -1419,16 +1394,14 @@ where
     let roots = crate::gc_roots::push_roots();
     let base = roots.base();
     let _ = roots.pin_root(w_set);
-    let inserted = {
+    {
         let set = unsafe { &mut *(roots.get(base) as *mut W_SetObject) };
-        unsafe { (*strategy.storage_ptr(set)).insert(unwrapped, ()).is_none() }
-    };
+        let _ = unsafe { (*strategy.storage_ptr(set)).insert(unwrapped, ()) };
+    }
     if crate::gc_hook::gc_alloc_failed_pending() {
         return Err(SetUpdateError::Memory);
     }
-    if inserted {
-        publish_unwrapped_len(strategy, roots.get(base));
-    }
+    publish_unwrapped_len(strategy, roots.get(base));
     Ok(())
 }
 
@@ -1451,7 +1424,7 @@ where
     let _ = crate::gc_roots::pin_root(key.0);
     let key_obj = crate::gc_roots::shadow_stack_get(key_slot);
     if unsafe { strategy.is_correct_type(key_obj) } {
-        let unwrapped = unsafe { strategy.unwrap_with_hash(key_obj, hash) };
+        let unwrapped = unsafe { strategy.unwrap(key_obj) };
         unsafe {
             unwrapped_store(
                 strategy,
@@ -1722,7 +1695,7 @@ where
 /// One `iterkeys_with_hash` step.
 ///
 /// Int, bytes, and ascii take the digest from `hash_w` of `wrap(key)`.
-/// An identity key already stores that digest, so this does not call `hash_w`.
+/// Identity uses [`identity_set_digest`], so this does not call `hash_w`.
 unsafe fn unwrapped_key_object<S>(
     strategy: &S,
     w_set: PyObjectRef,
@@ -2257,42 +2230,21 @@ impl AbstractUnwrappedSetStrategy for IdentitySetStrategy {
     unsafe fn is_correct_type(&self, w_key: PyObjectRef) -> bool {
         crate::dictmultiobject::key_compares_by_identity(w_key)
     }
-    /// `IdentitySetStrategy.unwrap` — the object itself. Lookup keys do not
-    /// carry a digest; [`Self::unwrap_for_add`] is ordinary add, and
-    /// [`Self::unwrap_with_hash`] keeps a supplied digest.
+    /// `IdentitySetStrategy.unwrap` — the object itself
+    /// (`IdentitySetStrategy.get_empty_dict` `{}`).
     unsafe fn unwrap(&self, w_key: PyObjectRef) -> Self::Key {
-        IdentitySetKey {
-            obj: w_key,
-            hash: 0,
-        }
-    }
-    unsafe fn unwrap_for_add(&self, w_key: PyObjectRef) -> Self::Key {
-        let roots = crate::gc_roots::push_roots();
-        let base = roots.base();
-        let _ = roots.pin_root(w_key);
-        let identity = crate::gc_hook::gc_identityhash(roots.get(base) as usize) as i64;
-        IdentitySetKey {
-            obj: roots.get(base),
-            hash: identity ^ (identity >> 4),
-        }
-    }
-    unsafe fn unwrap_with_hash(&self, w_key: PyObjectRef, hash: i64) -> Self::Key {
-        IdentitySetKey { obj: w_key, hash }
+        IdentitySetKey(w_key)
     }
     fn stores_insertion_hash(&self) -> bool {
         true
     }
     fn insertion_hash(&self, ident: &Self::Key) -> i64 {
-        ident.hash
-    }
-    fn key_with_insertion_hash(&self, mut ident: Self::Key, hash: i64) -> Self::Key {
-        ident.hash = hash;
-        ident
+        identity_set_digest(ident.0)
     }
     /// `IdentitySetStrategy.wrap`. `IdentityIteratorImplementation.next_entry`
     /// returns `w_key`.
     unsafe fn wrap(&self, ident: Self::Key) -> PyObjectRef {
-        ident.obj
+        ident.0
     }
     fn may_contain_equal_elements(&self, other: SetStrategyKind) -> bool {
         // `IdentitySetStrategy.may_contain_equal_elements`.
@@ -2308,20 +2260,14 @@ impl AbstractUnwrappedSetStrategy for IdentitySetStrategy {
         true
     }
     fn pin_key(&self, ident: Self::Key) -> Self::Key {
-        IdentitySetKey {
-            obj: crate::gc_roots::pin_root(ident.obj),
-            hash: ident.hash,
-        }
+        IdentitySetKey(crate::gc_roots::pin_root(ident.0))
     }
     fn key_from_pinned(&self, pinned: PyObjectRef) -> Self::Key {
-        IdentitySetKey {
-            obj: pinned,
-            hash: 0,
-        }
+        IdentitySetKey(pinned)
     }
     unsafe fn trace_key(&self, key: &Self::Key, visitor: &mut dyn FnMut(*mut PyObjectRef)) {
         let key_ptr = key as *const Self::Key as *mut Self::Key;
-        visitor(std::ptr::addr_of_mut!((*key_ptr).obj));
+        visitor(std::ptr::addr_of_mut!((*key_ptr).0));
     }
 }
 
@@ -6261,8 +6207,7 @@ mod tests {
     }
 
     fn identity_insertion_hash(obj: PyObjectRef) -> i64 {
-        let identity = crate::gc_hook::gc_identityhash(obj as usize) as i64;
-        identity ^ (identity >> 4)
+        identity_set_digest(obj)
     }
 
     #[test]
@@ -6322,7 +6267,11 @@ mod tests {
             const SENTINEL: i64 = 0x1234_5678;
             assert!(w_set_add_hashed_checked(prehashed, hashed_inst, SENTINEL).is_ok());
             assert_eq!(strategy_kind(prehashed), SetStrategyKind::Identity);
-            assert_eq!(w_set_stored_hashes(prehashed), vec![SENTINEL]);
+            // IdentitySetStrategy.get_empty_dict keys the object itself.
+            assert_eq!(
+                w_set_stored_hashes(prehashed),
+                vec![identity_insertion_hash(hashed_inst)]
+            );
         }
     }
 
