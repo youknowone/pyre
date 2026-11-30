@@ -1522,18 +1522,11 @@ impl Trace {
             .collect()
     }
 
-    /// Whether `ops` holds every recorded operation: always for the
-    /// `Vec<Op>` recorder, and for the byte recorder only until the next
-    /// operation is recorded after `materialize_into_ops`.
-    fn materialized_ops_are_current(&self) -> bool {
-        self.trb.is_none() || self.ops.len() == self.slots.len()
-    }
-
     /// The front-end box behind `op`, as an operand of a new recording
     /// (`opencoder.py` `Trace._encode` reads `box.get_position()` off the
-    /// box object). A producer materialized by `box_for_operand` carries
-    /// its `_index`; the box occupying that position is the one it stands
-    /// for. Any other operand already names its box.
+    /// box object). A producer in `ops` carries its `_index`; the box
+    /// occupying that position is the one it stands for. Any other operand
+    /// already names its box.
     pub(crate) fn frontend_opref(&self, op: &Operand) -> OpRef {
         let opref = op.to_opref();
         if let Some(bound) = op.bound_op()
@@ -1776,12 +1769,12 @@ impl Trace {
     /// measured 0 hits across the corpus. `#[cfg(test)]` fixtures that build
     /// position-only synthetic operands bind a synthetic producer via
     /// `bound_from_opref` (`to_opref`-identical) rather than panicking.
-    /// Deterministic per recorded position: a ResOp / InputArg operand always
-    /// binds to the SAME producer `Rc` (`self.ops` / `self.inputargs` are
-    /// immutable once recorded), so two calls for the same `OpRef` return
-    /// `Operand`s that compare equal under `Operand::eq` (`Rc::ptr_eq`). This is
-    /// the real box object — `MIFrame.registers_r` holds these in `pyjitpl.py` —
-    /// so consumers can key by box identity instead of flat `OpRef`.
+    /// An InputArg operand always binds to the SAME `Rc` in
+    /// `self.inputargs`, and a ResOp operand of the `Vec<Op>` recorder to the
+    /// SAME producer in `self.ops`. A ResOp operand of the byte recorder is
+    /// named by its box id (`to_opref()`), which stays the box's identity
+    /// across `Trace::cut` and `materialize_into_ops`; the decoded producer
+    /// at its position comes from `operand_for_optimizer`.
     pub(crate) fn box_for_operand(&mut self, r: OpRef) -> Operand {
         if let Some(index) = r.const_ptr_index()
             && index != 0
@@ -1819,19 +1812,18 @@ impl Trace {
             && !matches!(r, OpRef::VoidOp(_))
             && let Some(vs) = self.value_slot(r.raw())
         {
-            let position = vs.position;
-            // `ops` filled by an earlier `materialize_into_ops` is a stale
-            // copy once more operations are recorded; its producers carry
-            // `_index`, which is not this box's identity any more.
-            if self.materialized_ops_are_current()
-                && let Some(op) = self.ops.iter().find(|op| {
-                    op.opcode.result_type() != Type::Void && op.pos().get().raw() == position
-                })
-            {
-                return Operand::from_bound_op(op);
-            }
+            // The byte recorder's box is named by its id for as long as it
+            // is traced. `ops` there is a decoded copy that a later
+            // `materialize_into_ops` replaces, and its producers carry
+            // `_index`; `operand_for_optimizer` hands those out.
             if self.byte_mode() {
                 return Operand::bound_from_opref(r);
+            }
+            let position = vs.position;
+            if let Some(op) = self.ops.iter().find(|op| {
+                op.opcode.result_type() != Type::Void && op.pos().get().raw() == position
+            }) {
+                return Operand::from_bound_op(op);
             }
         }
         // S3/#124: a ResOp operand always has a dense producer in `ops`
@@ -3161,24 +3153,28 @@ mod tests {
 
     #[test]
     fn box_for_operand_is_deterministic_per_position() {
-        // The canonical Operand bridge must be stable per recorded position: the
-        // same OpRef always binds to the same producer Rc, so a consumer can key
-        // by box identity (Operand::eq = Rc::ptr_eq) instead of flat OpRef and
-        // still get the "same value -> same key" behaviour, matching the
-        // box-object-keyed dicts in heapcache.py / registers_r in pyjitpl.py.
+        // The front-end box is named by its id for as long as it is traced
+        // (`history.py` `FrontendOp` is one object from `_make_op` on); the
+        // decoded producer is a separate object the optimizer side gets
+        // (`opencoder.py` `TraceIterator._cache`), one per position.
         let mut rec = Trace::new();
         let i0 = rec.record_input_arg(Type::Int);
         let i1 = rec.record_op(OpCode::IntAdd, &[i0, i0]);
         rec.materialize_into_ops();
 
-        // ResOp position: two calls resolve to the SAME producer box.
+        // ResOp box: every call names the same box id.
         let a = rec.box_for_operand(i1);
         let b = rec.box_for_operand(i1);
-        assert_eq!(a, b, "same position must yield ptr_eq-equal Operands");
+        assert_eq!(a.to_opref(), i1);
+        assert_eq!(b.to_opref(), i1);
+        // Both resolve to the SAME decoded producer.
+        let pa = rec.operand_for_optimizer(&a);
+        let pb = rec.operand_for_optimizer(&b);
+        assert_eq!(pa, pb, "same box must yield ptr_eq-equal producers");
         assert_eq!(
-            a.to_opref(),
+            pa.to_opref(),
             opt(&rec, i1),
-            "Operand round-trips to the producer position"
+            "the producer carries the box position"
         );
 
         // InputArg position: same invariant.
@@ -4963,7 +4959,10 @@ mod tests {
         assert_ne!(a, b);
         let pos_b = rec.position_of(b);
         rec.materialize_into_ops();
-        let bound = rec.box_for_operand(b);
+        // The front-end operand keeps the box id across materialization.
+        let frontend = rec.box_for_operand(b);
+        assert_eq!(frontend.to_opref(), b);
+        let bound = rec.operand_for_optimizer(&frontend);
         assert_eq!(bound.to_opref().raw(), pos_b);
         let reminted = rec.operand_for_optimizer(&bound);
         assert_eq!(reminted, bound);
@@ -4984,12 +4983,20 @@ mod tests {
         let b = rec.record_op(OpCode::IntSub, &[i0, i0]);
         assert_ne!(a, b);
         rec.materialize_into_ops();
-        let bound = rec.box_for_operand(b);
+        let frontend = rec.box_for_operand(b);
+        let bound = rec.operand_for_optimizer(&frontend);
         assert_ne!(bound.to_opref(), b);
         assert_eq!(rec.frontend_opref(&bound), b);
         rec.close_loop(&[rec.frontend_opref(&bound)]);
-        // `ops` is now a stale copy: the box is named by its id again.
-        assert_eq!(rec.box_for_operand(b).to_opref(), b);
+        // Recording the JUMP and decoding again leaves the front-end
+        // operand unchanged, and it still resolves to its position.
+        rec.materialize_into_ops();
+        let frontend = rec.box_for_operand(b);
+        assert_eq!(frontend.to_opref(), b);
+        assert_eq!(
+            rec.operand_for_optimizer(&frontend).to_opref().raw(),
+            rec.position_of(b)
+        );
     }
 
     /// Encoding a discarded FrontendOp is a front-end bug
