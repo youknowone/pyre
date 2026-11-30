@@ -54,6 +54,43 @@ struct ValueSlot {
     /// written into the byte stream. Rewound by a cut; a later live box
     /// can reuse this number while this record keeps its box id.
     position: u32,
+    /// The operand that names this box (`history.py` `History._make_op`
+    /// returns the one `FrontendOp`). Minted on the first
+    /// `box_for_operand`; every later call hands out the same `Rc`.
+    /// Its stamp follows `concrete`.
+    frontend: std::cell::OnceCell<Operand>,
+}
+
+impl ValueSlot {
+    /// The one operand for this box, stamped with its concrete value.
+    fn frontend_operand(&self, box_id: u32) -> Operand {
+        self.frontend
+            .get_or_init(|| {
+                let operand = Operand::bound_from_opref(OpRef::op_typed(box_id, self.ty));
+                if let (Some(op), Some(v)) = (operand.bound_op(), self.concrete.get()) {
+                    op.set_value(v);
+                }
+                operand
+            })
+            .clone()
+    }
+
+    /// Write `_resint` / `_resfloat` / `_resref` on the box and on the
+    /// operand that names it.
+    fn set_concrete(&self, value: Option<Value>) {
+        self.concrete.set(value);
+        self.stamp_frontend();
+    }
+
+    fn stamp_frontend(&self) {
+        let Some(op) = self.frontend.get().and_then(|operand| operand.bound_op()) else {
+            return;
+        };
+        match self.concrete.get() {
+            Some(v) => op.set_value(v),
+            None => op.clear_value(),
+        }
+    }
 }
 
 fn value_slot_index(box_id: u32, prefix: u32) -> Option<usize> {
@@ -1323,6 +1360,7 @@ impl Trace {
                 heapc: majit_trace::heapcache::HeapcRecord::default(),
                 young_listed: Cell::new(false),
                 position: box_index,
+                frontend: std::cell::OnceCell::new(),
             });
             self.live_boxes.push(box_id);
             if let Some(v) = value {
@@ -1817,7 +1855,7 @@ impl Trace {
             // `materialize_into_ops` replaces, and its producers carry
             // `_index`; `operand_for_optimizer` hands those out.
             if self.byte_mode() {
-                return Operand::bound_from_opref(r);
+                return vs.frontend_operand(r.raw());
             }
             let position = vs.position;
             if let Some(op) = self.ops.iter().find(|op| {
@@ -2322,7 +2360,7 @@ impl Trace {
         let dead: Vec<u32> = self.live_boxes.get(keep..).unwrap_or(&[]).to_vec();
         for box_id in &dead {
             if let Some(vs) = self.value_slot_mut(*box_id) {
-                vs.concrete.set(None);
+                vs.set_concrete(None);
                 vs.heapc = majit_trace::heapcache::HeapcRecord::default();
                 vs.young_listed.set(false);
             }
@@ -2623,7 +2661,7 @@ impl Trace {
             false
         } else if let Some(vs) = self.value_slot(box_id) {
             let position = vs.position;
-            vs.concrete.set(Some(value));
+            vs.set_concrete(Some(value));
             self.note_concrete_ref(box_id, value);
             if let Some(op) = self
                 .ops
@@ -2713,6 +2751,7 @@ impl Trace {
     /// its referent went, cleared if the referent died.
     fn settle_concrete_ref(vs: &ValueSlot, classify: &mut dyn FnMut(usize) -> Option<usize>) {
         Self::settle_resref_cell(&vs.concrete, classify);
+        vs.stamp_frontend();
     }
 
     /// Settle the value-slot `Value::Ref`s stamped since the last minor
@@ -3166,7 +3205,13 @@ mod tests {
         let a = rec.box_for_operand(i1);
         let b = rec.box_for_operand(i1);
         assert_eq!(a.to_opref(), i1);
-        assert_eq!(b.to_opref(), i1);
+        assert_eq!(a, b, "same box must yield the same operand");
+        // The operand carries the box's concrete value, also when it is
+        // stamped after the operand was handed out.
+        assert_eq!(a.get_value(), None);
+        assert!(rec.set_concrete_at(i1.raw(), Value::Int(7)));
+        assert_eq!(a.get_value(), Some(Value::Int(7)));
+        assert_eq!(rec.box_for_operand(i1).get_value(), Some(Value::Int(7)));
         // Both resolve to the SAME decoded producer.
         let pa = rec.operand_for_optimizer(&a);
         let pb = rec.operand_for_optimizer(&b);
