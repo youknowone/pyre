@@ -4367,7 +4367,8 @@ impl<'a> Lowering<'a> {
         else {
             return false;
         };
-        let Some((fn_id, _)) = crate::front::clause_spec::trait_impl_method(payload, self.llbc)
+        let Some((fn_id, _)) =
+            crate::front::clause_spec::trait_impl_method(payload, Some(&reg.generics), self.llbc)
         else {
             return false;
         };

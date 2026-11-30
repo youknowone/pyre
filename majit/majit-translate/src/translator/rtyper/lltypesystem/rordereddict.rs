@@ -3148,19 +3148,37 @@ impl Repr for OrderedDictRepr {
                 } else {
                     hop.exception_cannot_occur()?;
                 }
-                let helper = self.ll_dict_insert_helper(hop)?;
-                let v_res = hop.gendirectcall(&helper, args)?.ok_or_else(|| {
-                    TyperError::message(
-                        "rtype_method_insert: ll_dict_insert call produced no value",
-                    )
-                })?;
-                let (value_repr, external_value_repr) = self.base.recast_value();
-                let recast = hop.llops.borrow_mut().convertvar(
-                    v_res,
-                    value_repr.as_ref(),
-                    external_value_repr.as_ref(),
-                )?;
-                Ok(Some(recast))
+                // `rtype_setitem` / `ll_dict_setitem`: a set table is
+                // `RDict<K, (), S>` (`setobject.py` `AbstractUnwrappedSetStrategy.add`
+                // writes None into an r_dict whose values are Void). Nothing
+                // observes a displaced Void, so insert is setitem.
+                if matches!(self.base.value_repr.lowleveltype(), LowLevelType::Void) {
+                    let helper = self.ll_dict_setitem_helper(hop)?;
+                    hop.gendirectcall(&helper, args)?;
+                    let v_res = constant_with_lltype(ConstValue::None, LowLevelType::Void);
+                    match hop.r_result.borrow().as_ref() {
+                        Some(r_result) if r_result.lowleveltype() != &LowLevelType::Void => hop
+                            .llops
+                            .borrow_mut()
+                            .convertvar(v_res, self.base.value_repr.as_ref(), r_result.as_ref())
+                            .map(Some),
+                        _ => Ok(Some(v_res)),
+                    }
+                } else {
+                    let helper = self.ll_dict_insert_helper(hop)?;
+                    let v_res = hop.gendirectcall(&helper, args)?.ok_or_else(|| {
+                        TyperError::message(
+                            "rtype_method_insert: ll_dict_insert call produced no value",
+                        )
+                    })?;
+                    let (value_repr, external_value_repr) = self.base.recast_value();
+                    let recast = hop.llops.borrow_mut().convertvar(
+                        v_res,
+                        value_repr.as_ref(),
+                        external_value_repr.as_ref(),
+                    )?;
+                    Ok(Some(recast))
+                }
             }
             // RPython `OrderedDictRepr.rtype_method_iterkeys`/
             // `rtype_method_itervalues`/`rtype_method_iteritems`
@@ -17431,6 +17449,90 @@ mod tests {
             panic!("insert funcptr");
         };
         assert!(format!("{:?}", c.value).contains("ll_dict_insert"));
+    }
+
+    /// A Void-valued dict (`RDict<K, (), S>`) cannot mint `ll_dict_insert`
+    /// (`None` on miss). `insert` lowers as `rtype_setitem` / `ll_dict_setitem`
+    /// (`AbstractUnwrappedSetStrategy.add`).
+    #[test]
+    fn insert_on_void_valued_dict_lowers_to_setitem() {
+        use crate::translator::rtyper::rmodel::impossible_repr;
+        use crate::translator::rtyper::rtyper::LowLevelOpList;
+
+        let ann = Rc::new(RPythonAnnotator::new(None, None, None, false));
+        let rtyper = Rc::new(RPythonTyper::new(&ann));
+        rtyper.initialize_exceptiondata().expect("rtyper init");
+        let void = impossible_repr() as Arc<dyn Repr>;
+        let dictdef = DictDef::new(
+            None,
+            SomeValue::Integer(SomeInteger::default()),
+            SomeValue::Impossible,
+            false,
+            false,
+            false,
+        );
+        let repr = Arc::new(
+            OrderedDictRepr::new(
+                rtyper.clone(),
+                signed_repr() as Arc<dyn Repr>,
+                void.clone(),
+                dictdef,
+                None,
+                false,
+                false,
+            )
+            .expect("void-valued ordered dict repr"),
+        );
+        assert!(matches!(
+            repr.base.value_repr.lowleveltype(),
+            LowLevelType::Void
+        ));
+        let dict_lltype = repr.lowleveltype().clone();
+        let llops = Rc::new(std::cell::RefCell::new(LowLevelOpList::new(
+            rtyper.clone(),
+            None,
+        )));
+        let v_dict = Variable::new();
+        v_dict.set_concretetype(Some(dict_lltype));
+        let v_key = Variable::new();
+        v_key.set_concretetype(Some(LowLevelType::Signed));
+        let v_value = Variable::new();
+        v_value.set_concretetype(Some(LowLevelType::Void));
+        let v_result = Variable::new();
+        v_result.set_concretetype(Some(LowLevelType::Void));
+        let hop = HighLevelOp::new(
+            rtyper,
+            SpaceOperation::new(
+                "simple_call".to_string(),
+                vec![
+                    Hlvalue::Variable(v_dict),
+                    Hlvalue::Variable(v_key),
+                    Hlvalue::Variable(v_value),
+                ],
+                Hlvalue::Variable(v_result),
+            ),
+            vec![],
+            llops.clone(),
+        );
+        hop.args_v.borrow_mut().extend(hop.spaceop.args.clone());
+        hop.args_s.borrow_mut().extend([
+            SomeValue::Impossible,
+            SomeValue::Impossible,
+            SomeValue::Impossible,
+        ]);
+        hop.args_r.borrow_mut().extend([
+            Some(repr.clone() as Arc<dyn Repr>),
+            Some(signed_repr() as Arc<dyn Repr>),
+            Some(void),
+        ]);
+        let result = repr
+            .rtype_method("insert", &hop)
+            .unwrap_or_else(|err| panic!("void-valued insert: {err:?}"));
+        assert!(matches!(result, Some(Hlvalue::Constant(_))));
+        let Hlvalue::Constant(c) = &llops.borrow().ops[0].args[0] else {
+            panic!("insert funcptr");
+        };
+        assert!(format!("{:?}", c.value).contains("ll_dict_setitem"));
     }
 
     fn function_repr_callback(

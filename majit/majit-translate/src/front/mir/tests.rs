@@ -76617,3 +76617,182 @@ fn oparg_arg_get_lowers_without_try_get_unwrap() {
         "Arg::get identity must not residualize try_get/unwrap: {residual:?}"
     );
 }
+
+/// `get_ll_dict` one `DICTENTRY` per `(DICTKEY, DICTVALUE)`; `get_ll_dictiter`
+/// embeds that `DICTPTR`. A local generic holder with unit value
+/// (`LiveIter<ObjectKey,()>` / `LiveIter<IdentitySetKey,()>`) must split
+/// and project `entries` to that concrete array
+/// (`description.py` `FunctionDesc.specialize`).
+#[test]
+fn live_iter_unit_value_instantiations_split_and_project_concrete_entries() {
+    use crate::annotator::model::SomeValue;
+    use crate::translator::rtyper::lltypesystem::lltype::{LowLevelType, PtrTarget};
+    use std::rc::Rc;
+
+    let Some(llbc) =
+        crate::test_support::load_ullbc_if_present(crate::runtime_names::artifacts::OBJECT_ULLBC)
+    else {
+        return;
+    };
+    struct RestoreLocalCrateRoots(Vec<String>);
+    impl Drop for RestoreLocalCrateRoots {
+        fn drop(&mut self) {
+            crate::local_crates::register_local_crate_roots(std::mem::take(&mut self.0));
+        }
+    }
+    let _restore = RestoreLocalCrateRoots(crate::local_crates::local_crate_roots());
+    crate::local_crates::register_local_crate_roots([llbc.crate_name().to_string()]);
+    let tomb = super::no_tombstoned_leaves();
+    let live_iter_ids: Vec<u64> = llbc
+        .iter_type_decls()
+        .filter(|td| td.item_meta.name_path_str().ends_with("::LiveIter"))
+        .map(|td| td.def_id)
+        .collect();
+    assert!(
+        !live_iter_ids.is_empty(),
+        "pyre-object.ullbc must declare LiveIter"
+    );
+
+    let insts = super::collect_generic_struct_instantiations(llbc, tomb);
+    let live_iter_def = live_iter_ids
+        .iter()
+        .copied()
+        .find(|&id| {
+            let suffixes: Vec<&str> = insts
+                .iter()
+                .filter(|inst| inst.def_id == id)
+                .map(|inst| inst.suffix.as_str())
+                .collect();
+            suffixes.iter().any(|s| *s == "<ObjectKey,()>")
+                && suffixes.iter().any(|s| *s == "<IdentitySetKey,()>")
+        })
+        .unwrap_or_else(|| {
+            let related: Vec<(u64, String)> = insts
+                .iter()
+                .filter(|inst| live_iter_ids.contains(&inst.def_id))
+                .map(|inst| (inst.def_id, inst.suffix.clone()))
+                .collect();
+            panic!(
+                "LiveIter candidates must include <ObjectKey,()> and <IdentitySetKey,()> \
+                 for one declaration; got {related:?}"
+            )
+        });
+
+    let split = super::split_local_generic_struct_ids(llbc, tomb);
+    assert!(
+        split.contains(&live_iter_def),
+        "LiveIter with two unit-value suffixes must split; split={split:?}"
+    );
+
+    let gc = harvest_declared_gc_facts(llbc).gc_struct_ids();
+    let (mut known, _traits, mut fields, _disc, _origins, _attrs, mut exact, mut struct_ids) =
+        super::derive_program_metadata(
+            llbc,
+            &gc,
+            super::no_immutable_fields(),
+            &std::collections::HashSet::new(),
+            &[],
+        );
+    super::register_ordereddict_entry_rows(
+        llbc,
+        &mut known,
+        &mut fields,
+        &mut struct_ids,
+        &mut exact,
+        &gc,
+        tomb,
+    );
+    super::register_generic_struct_instantiation_rows(
+        llbc,
+        &mut known,
+        &mut fields,
+        &mut struct_ids,
+        &gc,
+        super::no_raw_alloc_flavor(),
+        tomb,
+    );
+
+    let live_iter_keys: Vec<String> = fields
+        .fields
+        .keys()
+        .filter(|k| k.contains("LiveIter"))
+        .cloned()
+        .collect();
+    let object_key_rows = fields
+        .fields
+        .iter()
+        .find(|(owner, _)| owner.contains("LiveIter<ObjectKey,()>"))
+        .map(|(_, rows)| rows.clone())
+        .unwrap_or_else(|| {
+            panic!("missing LiveIter<ObjectKey,()> STRUCT rows; LiveIter keys={live_iter_keys:?}")
+        });
+    assert!(
+        object_key_rows
+            .iter()
+            .all(|row| !row.ty.contains("??TypeVar")),
+        "LiveIter<ObjectKey,()> rows must substitute both parameters; rows={:?}",
+        object_key_rows
+            .iter()
+            .map(|row| (&row.name, &row.ty))
+            .collect::<Vec<_>>()
+    );
+
+    let identity_rows = fields
+        .fields
+        .iter()
+        .find(|(owner, _)| owner.contains("LiveIter<IdentitySetKey,()>"))
+        .map(|(_, rows)| rows.clone())
+        .unwrap_or_else(|| {
+            panic!(
+                "missing LiveIter<IdentitySetKey,()> STRUCT rows; LiveIter keys={live_iter_keys:?}"
+            )
+        });
+
+    let bk = Rc::new(crate::annotator::bookkeeper::Bookkeeper::new());
+    bk.set_struct_fields(Rc::new(fields));
+
+    let project_entries = |rows: &[crate::front::semantic::FieldRow], suffix: &str| -> String {
+        let entries = rows
+            .iter()
+            .find(|row| row.name == "entries")
+            .unwrap_or_else(|| {
+                panic!(
+                    "LiveIter{suffix} must harvest entries; rows={:?}",
+                    rows.iter()
+                        .map(|row| (&row.name, &row.ty))
+                        .collect::<Vec<_>>()
+                )
+            });
+        let projected = bk.project_struct_field_type(&entries.ty);
+        let SomeValue::Ptr(ptr) = projected else {
+            panic!(
+                "LiveIter{suffix}.entries ({}) must project SomePtr, got {projected:?}",
+                entries.ty
+            )
+        };
+        match &ptr.ll_ptrtype.TO {
+            PtrTarget::Array(arr) => match &arr.OF {
+                LowLevelType::Struct(st) => st._name.clone(),
+                other => panic!(
+                    "LiveIter{suffix}.entries must be Ptr(GcArray(STRUCT)), got ARRAY.OF={other:?}"
+                ),
+            },
+            other => panic!("LiveIter{suffix}.entries must be Ptr(GcArray), got {other:?}"),
+        }
+    };
+
+    let object_key_item = project_entries(&object_key_rows, "<ObjectKey,()>");
+    assert!(
+        object_key_item.contains("Entry<ObjectKey,()>"),
+        "LiveIter<ObjectKey,()>.entries must project Ptr(GcArray(Entry<ObjectKey,()>)), got {object_key_item}"
+    );
+    let identity_item = project_entries(&identity_rows, "<IdentitySetKey,()>");
+    assert!(
+        identity_item.contains("Entry<IdentitySetKey,()>"),
+        "LiveIter<IdentitySetKey,()>.entries must project Ptr(GcArray(Entry<IdentitySetKey,()>)), got {identity_item}"
+    );
+    assert_ne!(
+        object_key_item, identity_item,
+        "each LiveIter suffix must project its own Entry type"
+    );
+}

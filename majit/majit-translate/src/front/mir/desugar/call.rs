@@ -10642,8 +10642,10 @@ impl<'a> Lowering<'a> {
     pub(in crate::front::mir) fn specialized_trait_target(
         &self,
         payload: &serde_json::Value,
+        call_generics: Option<&serde_json::Value>,
     ) -> Option<(Vec<String>, Option<(String, String, Option<String>)>)> {
-        let (fn_id, generics) = crate::front::clause_spec::trait_impl_method(payload, self.llbc)?;
+        let (fn_id, generics) =
+            crate::front::clause_spec::trait_impl_method(payload, call_generics, self.llbc)?;
         let fd = self.llbc.fn_by_id(fn_id)?;
         // Blanket `Into` is `U::from(self)` (`blanket_into_devirt`).
         // Naming that graph residualizes the unspecialized Into path;
@@ -10762,12 +10764,15 @@ impl<'a> Lowering<'a> {
         // its own graph, including a look-inside generic whose body
         // names no `Clause`. The inner residual then sees the type
         // arguments. A still-open `Clause` ref refuses (`None`).
+        let mut generics_norm = generics.clone();
+        crate::front::clause_spec::normalize_trait_impl_projections(&mut generics_norm, self.llbc);
         let trait_refs =
-            crate::front::clause_spec::concrete_trait_refs_or_empty(generics, self.llbc)?;
+            crate::front::clause_spec::concrete_trait_refs_or_empty(&generics_norm, self.llbc)?;
         let (types, const_generics) =
-            crate::front::clause_spec::concrete_type_args(generics, self.llbc)?;
+            crate::front::clause_spec::concrete_type_args(&generics_norm, self.llbc)?;
         let leaf = path.rsplit("::").next().unwrap_or("fn").to_string();
-        let leaf = crate::front::clause_spec::spec_leaf(&leaf, fd.def_id, generics, self.llbc);
+        let leaf =
+            crate::front::clause_spec::spec_leaf(&leaf, fd.def_id, &generics_norm, self.llbc);
         spec.borrow_mut()
             .enqueue(crate::front::clause_spec::SpecRequest {
                 fn_id: fd.def_id,
@@ -10789,10 +10794,12 @@ impl<'a> Lowering<'a> {
         path: &str,
     ) -> Option<Vec<String>> {
         let cross = self.cross_crate?;
+        let mut generics_norm = generics.clone();
+        crate::front::clause_spec::normalize_trait_impl_projections(&mut generics_norm, self.llbc);
         let trait_refs =
-            crate::front::clause_spec::concrete_trait_refs_or_empty(generics, self.llbc)?;
+            crate::front::clause_spec::concrete_trait_refs_or_empty(&generics_norm, self.llbc)?;
         let (types, const_generics) =
-            crate::front::clause_spec::concrete_type_args(generics, self.llbc)?;
+            crate::front::clause_spec::concrete_type_args(&generics_norm, self.llbc)?;
         let mut result = None;
         let mut decline: Option<&'static str> = None;
         cross.with_crates(&mut |crates| {
@@ -11038,7 +11045,7 @@ impl<'a> Lowering<'a> {
                 if let Some(IntoDevirt::Target { segments, .. }) = self.blanket_into_devirt(reg) {
                     return Ok((segments, None));
                 }
-                if let Some(target) = self.specialized_trait_target(v) {
+                if let Some(target) = self.specialized_trait_target(v, Some(&reg.generics)) {
                     return Ok(target);
                 }
                 // `Vec<T>` as `Clone::clone` is `rlist.py` `ll_copy` when
