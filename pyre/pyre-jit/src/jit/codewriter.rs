@@ -21109,10 +21109,33 @@ mod tests {
             .enumerate()
             .filter_map(|(index, op)| (op.key == "catch_exception/L").then_some(index))
             .collect();
+        // The internal FOR_ITER catch, then one per can-raise call of the
+        // operation-error preamble on the uncovered StopIteration mismatch.
         assert_eq!(
             catch_positions.len(),
-            1,
-            "a loop outside a Python try has exactly the internal FOR_ITER catch"
+            4,
+            "a loop outside a Python try has the FOR_ITER catch plus the three preamble catches"
+        );
+        let from = pyre_jit_trace::jitcode_runtime::error_from_exc_object_jitcode_index().unwrap();
+        let attach = pyre_jit_trace::jitcode_runtime::
+            operation_error_attach_tb_access_directly_jitcode_index().unwrap();
+        for &position in &catch_positions[1..] {
+            assert_eq!(ops[position - 1].key, "live/");
+        }
+        assert!(inline_call_names_jitcode(
+            &pyjit.jitcode,
+            &ops[catch_positions[1] - 2],
+            from
+        ));
+        assert!(inline_call_names_jitcode(
+            &pyjit.jitcode,
+            &ops[catch_positions[2] - 2],
+            attach
+        ));
+        assert!(
+            ops[catch_positions[3] - 2]
+                .key
+                .starts_with("residual_call_")
         );
         let catch_index = catch_positions[0];
         assert_eq!(ops[catch_index - 1].key, "live/");
@@ -21219,16 +21242,9 @@ mod tests {
         let inline_target = |op: &pyre_jit_trace::jitcode_runtime::DecodedOp| {
             (op.opname == "inline_call_r_r")
                 .then(|| {
-                    pyjit
-                        .jitcode
-                        .descr_at(decoded_descr_u16(bytes, op.pc, 1))
-                        .and_then(majit_metainterp::jitcode::RuntimeBhDescr::as_bh_descr)
-                        .and_then(|descr| match descr {
-                            majit_jitcode::jitcode::BhDescr::JitCode { jitcode_index, .. } => {
-                                Some(*jitcode_index)
-                            }
-                            _ => None,
-                        })
+                    [from, attach]
+                        .into_iter()
+                        .find(|&index| inline_call_names_jitcode(&pyjit.jitcode, op, index))
                 })
                 .flatten()
         };
@@ -21256,16 +21272,22 @@ mod tests {
             .iter()
             .position(|op| op.pc == mismatch_pc)
             .expect("the false target must be an instruction boundary");
+        let preamble_start = ops
+            .iter()
+            .enumerate()
+            .skip(mismatch_index)
+            .find_map(|(index, op)| (op.opname != "live").then_some(index))
+            .expect("the false target must reach an operation past its live marker");
         assert_eq!(
-            inline_target(&ops[mismatch_index]),
+            inline_target(&ops[preamble_start]),
             Some(from),
-            "the post-match false target starts with from_exc_object"
+            "the post-match false target runs from_exc_object first"
         );
 
         let attach_index = ops
             .iter()
             .enumerate()
-            .skip(mismatch_index + 1)
+            .skip(preamble_start + 1)
             .find_map(|(index, op)| (inline_target(op) == Some(attach)).then_some(index))
             .expect("from_exc_object must flow to handle_operation_error_attach_tb");
         let convert_index = ops
@@ -21286,16 +21308,20 @@ mod tests {
             .skip(guard_class_index + 1)
             .find_map(|(index, op)| (op.key == "raise/r").then_some(index))
             .expect("the converted mismatch must leave through exceptblock");
-        assert!(mismatch_index < attach_index);
+        assert!(preamble_start < attach_index);
         assert!(attach_index < convert_index);
         assert!(convert_index < guard_class_index);
         assert!(guard_class_index < exceptblock_raise_index);
 
         let true_pc = split.next_pc;
-        let true_op = ops
+        let true_index = ops
             .iter()
-            .find(|op| op.pc == true_pc)
+            .position(|op| op.pc == true_pc)
             .expect("the StopIteration-true fallthrough must be an instruction boundary");
+        let true_op = ops[true_index..]
+            .iter()
+            .find(|op| op.opname != "live")
+            .expect("the StopIteration-true edge must reach an operation past its live marker");
         assert!(
             !matches!(inline_target(true_op), Some(index) if index == from || index == attach),
             "the StopIteration-true edge must not enter the operation-error preamble"
@@ -23374,6 +23400,28 @@ mod tests {
         u16::from_le_bytes([code[pc + offset], code[pc + offset + 1]]) as usize
     }
 
+    /// Whether the `inline_call_*` op at `op` names the jitcode
+    /// `ALL_JITCODES[index]`. The assembler stores an inline-call target as
+    /// `RuntimeBhDescr::JitCode(Arc<JitCode>)`, so the callee is read off that
+    /// `Arc` rather than off a `BhDescr::JitCode` index.
+    fn inline_call_names_jitcode(
+        jitcode: &majit_metainterp::jitcode::JitCode,
+        op: &pyre_jit_trace::jitcode_runtime::DecodedOp,
+        index: usize,
+    ) -> bool {
+        let Some(callee) = jitcode
+            .descr_at(decoded_descr_u16(&jitcode.code, op.pc, 1))
+            .and_then(majit_metainterp::jitcode::RuntimeBhDescr::as_jitcode)
+        else {
+            return false;
+        };
+        pyre_jit_trace::jitcode_runtime::get_runtime_jitcode_by_index(index).is_some_and(
+            |expected| {
+                std::sync::Arc::ptr_eq(callee, &expected) || callee.name() == expected.name()
+            },
+        )
+    }
+
     fn vable_field_index(
         jitcode: &majit_metainterp::jitcode::JitCode,
         descr_idx: usize,
@@ -24589,17 +24637,8 @@ def f(x):
             .iter()
             .find(|op| {
                 op.opname == "inline_call_r_r"
-                    && pyjit
-                        .jitcode
-                        .descr_at(decoded_descr_u16(&pyjit.jitcode.code, op.pc, 1))
-                        .and_then(majit_metainterp::jitcode::RuntimeBhDescr::as_bh_descr)
-                        .is_some_and(|descr| {
-                            matches!(descr,
-                                majit_jitcode::jitcode::BhDescr::JitCode { jitcode_index, .. }
-                                    if Some(*jitcode_index) == pyre_jit_trace::jitcode_runtime::
-                                        bytecode_only_trace_access_directly_jitcode_index()
-                            )
-                        })
+                    && pyre_jit_trace::jitcode_runtime::bytecode_only_trace_access_directly_jitcode_index()
+                        .is_some_and(|index| inline_call_names_jitcode(&pyjit.jitcode, op, index))
             })
             .map(|op| op.pc)
             .expect("bytecode_only_trace arm");
@@ -24705,17 +24744,8 @@ def f(x):
             .iter()
             .find(|op| {
                 op.opname == "inline_call_r_r"
-                    && pyjit
-                        .jitcode
-                        .descr_at(decoded_descr_u16(&pyjit.jitcode.code, op.pc, 1))
-                        .and_then(majit_metainterp::jitcode::RuntimeBhDescr::as_bh_descr)
-                        .is_some_and(|descr| {
-                            matches!(descr,
-                                majit_jitcode::jitcode::BhDescr::JitCode { jitcode_index, .. }
-                                    if Some(*jitcode_index) == pyre_jit_trace::jitcode_runtime::
-                                        bytecode_only_trace_access_directly_jitcode_index()
-                            )
-                        })
+                    && pyre_jit_trace::jitcode_runtime::bytecode_only_trace_access_directly_jitcode_index()
+                        .is_some_and(|index| inline_call_names_jitcode(&pyjit.jitcode, op, index))
             })
             .map(|op| op.pc)
             .expect("bytecode_only_trace arm");
@@ -24910,17 +24940,8 @@ def f(x):
             .iter()
             .find(|op| {
                 op.opname == "inline_call_r_r"
-                    && pyjit
-                        .jitcode
-                        .descr_at(decoded_descr_u16(&pyjit.jitcode.code, op.pc, 1))
-                        .and_then(majit_metainterp::jitcode::RuntimeBhDescr::as_bh_descr)
-                        .is_some_and(|descr| {
-                            matches!(descr,
-                                majit_jitcode::jitcode::BhDescr::JitCode { jitcode_index, .. }
-                                    if Some(*jitcode_index) == pyre_jit_trace::jitcode_runtime::
-                                        bytecode_only_trace_access_directly_jitcode_index()
-                            )
-                        })
+                    && pyre_jit_trace::jitcode_runtime::bytecode_only_trace_access_directly_jitcode_index()
+                        .is_some_and(|index| inline_call_names_jitcode(&pyjit.jitcode, op, index))
             })
             .map(|op| op.pc)
             .expect("bytecode_only_trace arm");
@@ -25449,16 +25470,9 @@ def f(x):
             if op.opname != "inline_call_r_r" {
                 continue;
             }
-            let idx = pyjit
-                .jitcode
-                .descr_at(decoded_descr_u16(&pyjit.jitcode.code, op.pc, 1))
-                .and_then(majit_metainterp::jitcode::RuntimeBhDescr::as_bh_descr)
-                .and_then(|d| match d {
-                    majit_jitcode::jitcode::BhDescr::JitCode { jitcode_index, .. } => {
-                        Some(*jitcode_index)
-                    }
-                    _ => None,
-                });
+            let idx = [from, attach]
+                .into_iter()
+                .find(|&index| inline_call_names_jitcode(&pyjit.jitcode, op, index));
             if idx == Some(from) || idx == Some(attach) {
                 assert_eq!(ops[i + 1].opname, "live");
                 assert_eq!(ops[i + 2].opname, "catch_exception");
