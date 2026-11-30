@@ -1377,6 +1377,32 @@ where
     Ok(())
 }
 
+/// `W_BaseSetObject.switch_to_object_strategy`. Dispatches on the set's
+/// current unwrapped strategy (`self.strategy.getdict_w(self)`) and installs
+/// the object strategy. Returns `0` on success and `1` when a key's
+/// `hash_w` raised (`DictKeyError`); the set then keeps its strategy.
+#[majit_macros::dont_look_inside]
+pub fn w_set_switch_to_object_strategy(w_set: PyObjectRef) -> i64 {
+    let kind = unsafe { (*(w_set as *const W_SetObject)).strategy.kind };
+    match on_unwrapped!(kind, strategy => unsafe {
+        unwrapped_switch_to_object(strategy, w_set)
+    }) {
+        Ok(()) => 0,
+        Err(_) => 1,
+    }
+}
+
+/// `space`-level call of [`w_set_switch_to_object_strategy`] as a `Result`.
+fn switch_to_object_strategy(
+    w_set: PyObjectRef,
+) -> Result<(), crate::dictmultiobject::DictKeyError> {
+    if w_set_switch_to_object_strategy(w_set) == 0 {
+        Ok(())
+    } else {
+        Err(crate::dictmultiobject::DictKeyError)
+    }
+}
+
 /// `AbstractUnwrappedSetStrategy.add`'s correct-type arm,
 /// `d[self.unwrap(w_key)] = None`, on `w_set`, pinned in this function's own
 /// bracket. The table insert may allocate (`ll_dict_setitem`), so the set is
@@ -1436,7 +1462,7 @@ where
     }
     // Wrong type: `switch_to_object_strategy`, then digest insertion.
     // `getdict_w` raises before the strategy word is published.
-    unwrapped_switch_to_object(strategy, crate::gc_roots::shadow_stack_get(obj_slot))
+    switch_to_object_strategy(crate::gc_roots::shadow_stack_get(obj_slot))
         .map_err(SetUpdateError::Key)?;
     set_insert_key_with_hash_unlocked(
         crate::gc_roots::shadow_stack_get(obj_slot),
@@ -1465,7 +1491,7 @@ where
         unwrapped_store(strategy, roots.get(base), key)?;
         return Ok(());
     }
-    unwrapped_switch_to_object(strategy, roots.get(base)).map_err(SetUpdateError::Key)?;
+    switch_to_object_strategy(roots.get(base)).map_err(SetUpdateError::Key)?;
     let w_set = roots.get(base);
     let status = (*(w_set as *const W_SetObject))
         .strategy
@@ -1498,7 +1524,7 @@ where
         let set = unsafe { &*(crate::gc_roots::shadow_stack_get(obj_slot) as *const W_SetObject) };
         return Ok(unsafe { (*strategy.storage_ptr(set)).contains_key(&unwrapped) });
     }
-    unwrapped_switch_to_object(strategy, crate::gc_roots::shadow_stack_get(obj_slot))?;
+    switch_to_object_strategy(crate::gc_roots::shadow_stack_get(obj_slot))?;
     let obj = crate::gc_roots::shadow_stack_get(obj_slot);
     let key = crate::dictmultiobject::ObjectKey(crate::gc_roots::shadow_stack_get(key_slot));
     unsafe {
@@ -1560,7 +1586,7 @@ where
             true,
         ));
     }
-    unwrapped_switch_to_object(strategy, crate::gc_roots::shadow_stack_get(obj_slot))?;
+    switch_to_object_strategy(crate::gc_roots::shadow_stack_get(obj_slot))?;
     let obj = crate::gc_roots::shadow_stack_get(obj_slot);
     let key = crate::dictmultiobject::ObjectKey(crate::gc_roots::shadow_stack_get(key_slot));
     unsafe {
@@ -1591,7 +1617,7 @@ where
             (*strategy.storage_ptr(set)).contains_key(&unwrapped)
         }))
     } else {
-        unwrapped_switch_to_object(strategy, crate::gc_roots::shadow_stack_get(set_slot))?;
+        switch_to_object_strategy(crate::gc_roots::shadow_stack_get(set_slot))?;
         Ok(None)
     }
 }
@@ -1611,7 +1637,7 @@ where
         unwrapped_delete(strategy, obj, key.0, false);
         Ok(Some(()))
     } else {
-        unwrapped_switch_to_object(strategy, crate::gc_roots::shadow_stack_get(set_slot))?;
+        switch_to_object_strategy(crate::gc_roots::shadow_stack_get(set_slot))?;
         Ok(None)
     }
 }
@@ -1942,7 +1968,7 @@ where
     }
     // A different strategy switches to object and retries. The kind is read
     // again because `switch_to_object_strategy` can run user code.
-    unwrapped_switch_to_object(strategy, crate::gc_roots::shadow_stack_get(dst_slot))
+    switch_to_object_strategy(crate::gc_roots::shadow_stack_get(dst_slot))
         .map_err(SetUpdateError::Key)?;
     update_object_from_other(dst_slot, src_slot)
 }
@@ -5941,6 +5967,22 @@ mod tests {
                 stored.1,
                 crate::dictmultiobject::object_key_for(crate::w_str_new("a")).1
             );
+        }
+    }
+
+    #[test]
+    fn switch_to_object_strategy_installs_object_strategy() {
+        install_test_hash_hook();
+        unsafe {
+            let s = w_set_new();
+            assert_eq!(w_set_add_checked(s, w_int_new(1)), SET_ADD_OK);
+            assert_eq!(w_set_add_checked(s, w_int_new(2)), SET_ADD_OK);
+            assert_eq!(strategy_kind(s), SetStrategyKind::Int);
+            assert_eq!(w_set_switch_to_object_strategy(s), 0);
+            assert_eq!(strategy_kind(s), SetStrategyKind::Object);
+            assert_eq!(w_set_len(s), 2);
+            assert!(w_set_contains(s, w_int_new(1)));
+            assert!(w_set_contains(s, w_int_new(2)));
         }
     }
 
