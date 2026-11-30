@@ -5796,5 +5796,43 @@ mod tests {
         assert!(expanded.contains("apply_portal_crn"));
         assert!(expanded.contains("recycle_merge_point_args"));
         assert!(expanded.contains("terminal : __published"));
+        assert!(
+            expanded.contains("CRN_RESTORE_CAN_COLLECT : bool = false"),
+            "empty recover must be CollectAnalyzer-false. Expansion was:\n{expanded}"
+        );
+    }
+
+    #[test]
+    fn generated_jit_state_crn_restore_can_collect_true_with_recover() {
+        let config: JitInterpConfig = syn::parse2(quote! {
+            state = S,
+            env = Bytecode,
+            greens = [pc, kind, program],
+            state_fields = { acc: int, cell: ref(u8), score: float },
+            recover = refresh,
+        })
+        .expect("fixture attribute must parse");
+        let func: ItemFn = parse_quote! {
+            fn mainloop(program: &Bytecode, threshold: u32) -> i64 {
+                let mut driver: majit_metainterp::JitDriver<S> =
+                    majit_metainterp::JitDriver::new(threshold);
+                let mut pc: usize = 0;
+                let mut state = S { acc: 0 };
+                let mut kind = 0usize;
+                while pc < program.len() {
+                    jit_merge_point!(driver, program, pc; state);
+                    can_enter_jit!(
+                        driver, pc, &mut state, program, || {}, pc, 0;
+                        pc, kind, program
+                    );
+                }
+                state.acc
+            }
+        };
+        let expanded = transform_jit_interp(config, func).to_string();
+        assert!(
+            expanded.contains("CRN_RESTORE_CAN_COLLECT : bool = true"),
+            "`recover =` calls user code. Expansion was:\n{expanded}"
+        );
     }
 }

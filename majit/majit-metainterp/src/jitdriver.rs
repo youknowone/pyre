@@ -8743,9 +8743,14 @@ impl<S: JitState> JitDriver<S> {
         );
     }
 
-    /// Restore CRN banks into native `state`. Roots cover the image
-    /// (non-identity overlay can allocate) and the CRN ref banks
-    /// (`warmspot.py handle_jitexception` ContinueRunningNormally).
+    /// Restore CRN banks into native `state`.
+    ///
+    /// `framework.py` `gct_direct_call` / `CollectAnalyzer` emit `push_roots`
+    /// only around a call that can collect. `warmspot.py` `handle_jitexception`
+    /// ContinueRunningNormally then calls `portal_ptr`; here the portal
+    /// continues after this returns, so roots cover restore/recover only when
+    /// those can collect or the non-identity overlay runs
+    /// (`restore_crn_from_terminal`).
     pub fn apply_portal_crn(
         &mut self,
         state: &mut S,
@@ -8754,22 +8759,45 @@ impl<S: JitState> JitDriver<S> {
         published: bool,
         target_pc: usize,
     ) {
-        let terminal_root_depth = majit_gc::shadow_stack::resume_ref_roots_depth();
-        if published && let Some(image) = self.meta.blackhole_terminal_scratch.as_mut() {
+        let layout = state.state_field_layout();
+        let identity = layout.has_no_scalar_identity() || layout.crn_reds_are_identity(args);
+        let needs_roots = S::CRN_RESTORE_CAN_COLLECT || !identity;
+        let terminal_root_depth = if needs_roots {
+            majit_gc::shadow_stack::resume_ref_roots_depth()
+        } else {
+            0
+        };
+        if needs_roots
+            && published
+            && let Some(image) = self.meta.blackhole_terminal_scratch.as_mut()
+        {
             unsafe {
                 majit_gc::shadow_stack::push_resume_ref_roots(image.registers_r.as_mut_slice());
             }
         }
         self.note_compiled_guard_crn(target_pc, args);
-        let args_root_depth = majit_gc::shadow_stack::resume_ref_roots_depth();
-        unsafe {
-            majit_gc::shadow_stack::push_resume_ref_roots_pair(
-                args.green_ref.as_mut_slice(),
-                args.red_ref.as_mut_slice(),
-            );
+        let args_root_depth = if needs_roots {
+            majit_gc::shadow_stack::resume_ref_roots_depth()
+        } else {
+            0
+        };
+        if needs_roots {
+            unsafe {
+                majit_gc::shadow_stack::push_resume_ref_roots_pair(
+                    args.green_ref.as_mut_slice(),
+                    args.red_ref.as_mut_slice(),
+                );
+            }
         }
-        let layout = state.state_field_layout();
-        if layout.has_no_scalar_identity() || layout.crn_reds_are_identity(args) {
+        #[cfg(debug_assertions)]
+        let counts_before = if !needs_roots && majit_gc::gc_sync::is_initialized() {
+            Some(majit_gc::gc_sync::gc_query_reentrant(|gc| {
+                gc.collection_counts()
+            }))
+        } else {
+            None
+        };
+        if identity {
             if crate::callee_rca_enabled() {
                 eprintln!(
                     "[callee-rca][crn-pre] target_pc={} layout={:?} red_int={:?} red_ref={:?} red_float={:?}",
@@ -8789,8 +8817,18 @@ impl<S: JitState> JitDriver<S> {
         {
             eprintln!("[callee-rca][crn-state-after]\n{dump}");
         }
-        majit_gc::shadow_stack::pop_resume_ref_roots_to(args_root_depth);
-        majit_gc::shadow_stack::pop_resume_ref_roots_to(terminal_root_depth);
+        #[cfg(debug_assertions)]
+        if let Some(before) = counts_before {
+            debug_assert_eq!(
+                majit_gc::gc_sync::gc_query_reentrant(|gc| gc.collection_counts()),
+                before,
+                "restore_banked3 / recover_after_compiled_run collected without roots",
+            );
+        }
+        if needs_roots {
+            majit_gc::shadow_stack::pop_resume_ref_roots_to(args_root_depth);
+            majit_gc::shadow_stack::pop_resume_ref_roots_to(terminal_root_depth);
+        }
     }
 
     pub fn consume_terminal_portal_control(
