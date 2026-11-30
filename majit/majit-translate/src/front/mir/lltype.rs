@@ -3881,10 +3881,29 @@ pub(in crate::front::mir) struct LlbcDerived {
     /// template share this class object (`bookkeeper.py`
     /// `getuniqueclassdef`).
     unique_foreign_struct_instantiation: std::sync::OnceLock<Vec<(String, String)>>,
+    /// `_immutable_fields_` of this artefact (`harvest_immutable_fields_from_llbcs`).
+    immutable_fields: std::sync::OnceLock<super::ImmutableFieldsTable>,
+    /// Adt nodes collected from this artefact's TypeDecls, signatures, and
+    /// FunDecl bodies for foreign generic struct instantiations. Spelling
+    /// the suffix still takes the caller's tombstone set.
+    pub(in crate::front::mir) foreign_generic_adt_nodes:
+        std::sync::OnceLock<Vec<(u64, serde_json::Map<String, serde_json::Value>)>>,
+    /// `(foreign_body_roots, foreign_callables)` of this artefact's local
+    /// body-carrying FunDecls.
+    pub(in crate::front::mir) body_crate_notes:
+        std::sync::OnceLock<(Vec<String>, Vec<(String, String)>)>,
 }
 
 pub(in crate::front::mir) fn llbc_derived(llbc: &Llbc) -> &LlbcDerived {
     llbc.derived(LlbcDerived::default)
+}
+
+pub(in crate::front::mir) fn artefact_immutable_fields(
+    llbc: &Llbc,
+) -> &super::ImmutableFieldsTable {
+    llbc_derived(llbc).immutable_fields.get_or_init(|| {
+        crate::front::llbc_hints::harvest_immutable_fields_from_llbcs(std::slice::from_ref(llbc))
+    })
 }
 
 /// Memoize [`crate::front::llbc_hints::global_marker_str`] per global def id.
