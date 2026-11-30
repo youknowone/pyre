@@ -5358,7 +5358,7 @@ pub(in crate::front::mir) fn tyref_fieldless_enum_class_root(
 /// integer and have no instance classdef.  A mixed enum — any variant
 /// carries a non-ZST field — is a `SomeInstance` of the enum-base class
 /// `Bookkeeper::getuniqueclassdef_for_struct_root` intern's.  The
-/// spelling matches `OpKind::Input.class_root` ([`tyref_class_root`]):
+/// spelling matches `OpKind::Input.class_root` (`tyref_class_root`):
 /// the ADT leaf, plus a per-instantiation suffix when the head splits.
 /// `None` when `ty` is not such an enum, or when the root resolver
 /// declines it (the core/std/alloc container family, which has dedicated
@@ -6475,6 +6475,7 @@ pub(in crate::front::mir) fn tyref_to_attr_value_type_for_struct_field(
 ///     a generic decl carry unresolved type-variable field strings, so
 ///     a seeded classdef would project bogus attr shells.
 // rtyper classdef root of a pointer ADT
+#[cfg(test)]
 pub(in crate::front::mir) fn tyref_class_root(ty: &TyRef, llbc: &Llbc) -> Option<String> {
     tyref_class_root_with(ty, llbc, no_tombstoned_leaves())
 }
@@ -14669,7 +14670,7 @@ pub(in crate::front::mir) fn typevar_bounded_by_into_string_value(
 /// trait default body's `&Self`) to the bound trait's qualified
 /// `name_path()`.
 ///
-/// [`tyref_class_root`] answers `None` for such a parameter — a
+/// `tyref_class_root` answers `None` for such a parameter — a
 /// `TypeVar` has no ADT decl — so `OpKind::Input.class_root` stayed
 /// empty and the subject graph annotated the receiver as the
 /// classdef-less `SomeInstance(None)` shell, which fails on the first

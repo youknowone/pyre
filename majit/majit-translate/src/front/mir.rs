@@ -9906,15 +9906,18 @@ impl<'a> LowerContext<'a> {
         // Same cell-instantiation pass [`CrateLoweringState::new`] runs
         // after the artefact's tombstone set is final.
         register_std_cell_instantiation_rows(llbc, &mut struct_fields, &tombstoned_leaves);
+        // One harvest: `dont_look_inside_set_of` used to call
+        // `harvest_hints_from_llbcs` again for the residual set.
+        let func_hints =
+            crate::front::llbc_hints::harvest_hints_from_llbcs(std::slice::from_ref(llbc));
+        let dont_look_inside = dont_look_inside_from_hints(&func_hints);
         Self {
             llbc,
             struct_field_attrs,
             foreign_callables: struct_fields.foreign_callables,
             struct_fields: struct_fields.fields.into(),
-            dont_look_inside: dont_look_inside_set_of(llbc),
-            func_hints: crate::front::llbc_hints::harvest_hints_from_llbcs(std::slice::from_ref(
-                llbc,
-            )),
+            dont_look_inside,
+            func_hints,
             tombstoned_leaves,
             gc_struct_ids,
             raw_alloc_flavor_structs,
@@ -10046,10 +10049,18 @@ fn lower_fun_decl_with_static_addrs_and_root_stack(
 /// the `CallTarget::Method` hint for the same residual callees the
 /// whole-program build does.
 pub(crate) fn dont_look_inside_set_of(llbc: &Llbc) -> std::collections::HashSet<String> {
-    crate::front::llbc_hints::harvest_hints_from_llbcs(std::slice::from_ref(llbc))
-        .into_iter()
-        .filter(|(_, hints)| hints.iter().any(|h| h == "dont_look_inside"))
-        .map(|(path, _)| path)
+    dont_look_inside_from_hints(&crate::front::llbc_hints::harvest_hints_from_llbcs(
+        std::slice::from_ref(llbc),
+    ))
+}
+
+fn dont_look_inside_from_hints(
+    hints: &std::collections::HashMap<String, Vec<String>>,
+) -> std::collections::HashSet<String> {
+    hints
+        .iter()
+        .filter(|(_, hs)| hs.iter().any(|h| h == "dont_look_inside"))
+        .map(|(path, _)| path.clone())
         .collect()
 }
 
