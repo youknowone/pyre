@@ -1120,6 +1120,7 @@ mod tests {
                     ty: ValueType::Ref(None),
                     class_root: None,
                     param: None,
+                    fn_item: None,
                 },
                 true,
             )
@@ -1132,6 +1133,7 @@ mod tests {
                     ty: ValueType::Ref(None),
                     class_root: None,
                     param: None,
+                    fn_item: None,
                 },
                 true,
             )
@@ -1223,6 +1225,7 @@ mod tests {
                     ty: ValueType::Ref(None),
                     class_root: None,
                     param: None,
+                    fn_item: None,
                 },
                 true,
             )
@@ -1365,6 +1368,7 @@ mod tests {
                     ty: ValueType::Int,
                     class_root: None,
                     param: None,
+                    fn_item: None,
                 },
                 true,
             )
@@ -1377,6 +1381,7 @@ mod tests {
                     ty: ValueType::Int,
                     class_root: None,
                     param: None,
+                    fn_item: None,
                 },
                 true,
             )
@@ -1501,6 +1506,7 @@ mod tests {
                     ty: ValueType::Ref(None),
                     class_root: None,
                     param: None,
+                    fn_item: None,
                 },
                 true,
             )
@@ -1513,6 +1519,7 @@ mod tests {
                     ty: ValueType::Int,
                     class_root: None,
                     param: None,
+                    fn_item: None,
                 },
                 true,
             )
@@ -1525,6 +1532,7 @@ mod tests {
                     ty: ValueType::Ref(None),
                     class_root: None,
                     param: None,
+                    fn_item: None,
                 },
                 true,
             )
@@ -1639,6 +1647,7 @@ mod tests {
                     ty: ValueType::Ref(None),
                     class_root: None,
                     param: None,
+                    fn_item: None,
                 },
                 true,
             )
@@ -1651,6 +1660,7 @@ mod tests {
                     ty: ValueType::Unsigned,
                     class_root: None,
                     param: None,
+                    fn_item: None,
                 },
                 true,
             )
@@ -1732,6 +1742,7 @@ mod tests {
                         ty,
                         class_root: None,
                         param: None,
+                        fn_item: None,
                     },
                     true,
                 )
@@ -1816,6 +1827,7 @@ mod tests {
                         ty,
                         class_root: None,
                         param: None,
+                        fn_item: None,
                     },
                     true,
                 )
@@ -1902,6 +1914,7 @@ mod tests {
                         ty,
                         class_root: None,
                         param: None,
+                        fn_item: None,
                     },
                     true,
                 )
@@ -1993,6 +2006,7 @@ mod tests {
                         ty,
                         class_root: None,
                         param: None,
+                        fn_item: None,
                     },
                     true,
                 )
@@ -2076,6 +2090,7 @@ mod tests {
                         ty,
                         class_root: None,
                         param: None,
+                        fn_item: None,
                     },
                     true,
                 )
@@ -2171,6 +2186,7 @@ mod tests {
                         ty,
                         class_root: None,
                         param: None,
+                        fn_item: None,
                     },
                     true,
                 )
@@ -2247,6 +2263,7 @@ mod tests {
                     ty: ValueType::Ref(None),
                     class_root: None,
                     param: None,
+                    fn_item: None,
                 },
                 true,
             )
@@ -2305,6 +2322,169 @@ mod tests {
                     if field.name == "ptr" && field.owner_root.as_deref() == Some("Interior")
             )),
             "FieldRead Interior.ptr stays; ops={ops:?}"
+        );
+    }
+
+    #[test]
+    fn interior_field_read_before_write_is_not_forwarded() {
+        use crate::model::FieldDescriptor;
+
+        let mut graph = FunctionGraph::new("read_before_write");
+        let entry = graph.startblock;
+        let a = graph
+            .push_op_var(
+                entry,
+                OpKind::Input {
+                    name: "a".into(),
+                    ty: ValueType::Ref(None),
+                    class_root: None,
+                    param: None,
+                    fn_item: None,
+                },
+                true,
+            )
+            .unwrap();
+        graph.push_inputarg_var(entry, a.clone());
+        let interior = graph
+            .push_op_var(
+                entry,
+                OpKind::New {
+                    owner: "Interior".into(),
+                    owner_id: None,
+                },
+                true,
+            )
+            .unwrap();
+        stamp_interior_concretetype(&interior);
+        let r0 = graph
+            .push_op_var(
+                entry,
+                OpKind::FieldRead {
+                    base: interior.clone(),
+                    field: FieldDescriptor::new("ptr", Some("Interior".into())),
+                    ty: ValueType::Ref(None),
+                    pure: false,
+                },
+                true,
+            )
+            .unwrap();
+        graph.push_op_var(
+            entry,
+            OpKind::FieldWrite {
+                base: interior,
+                field: FieldDescriptor::new("ptr", Some("Interior".into())),
+                value: LinkArg::Value(a),
+                ty: ValueType::Ref(None),
+            },
+            false,
+        );
+        graph.set_return(entry, Some(r0.clone()));
+        super::forward_interior_field_reads(&mut graph);
+        assert!(
+            graph.iter_block_ops().any(|(_, op)| {
+                op.result.as_ref() == Some(&r0)
+                    && matches!(
+                        &op.kind,
+                        OpKind::FieldRead { field, .. }
+                            if field.name == "ptr" && field.owner_root.as_deref() == Some("Interior")
+                    )
+            }),
+            "FieldRead before the write stays; ops={:?}",
+            graph
+                .iter_block_ops()
+                .map(|(_, op)| format!("{:?}", op.kind))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn interior_field_written_twice_is_not_forwarded() {
+        use crate::model::FieldDescriptor;
+
+        let mut graph = FunctionGraph::new("index_written_twice");
+        let entry = graph.startblock;
+        let i0 = graph
+            .push_op_var(
+                entry,
+                OpKind::Input {
+                    name: "i0".into(),
+                    ty: ValueType::Int,
+                    class_root: None,
+                    param: None,
+                    fn_item: None,
+                },
+                true,
+            )
+            .unwrap();
+        let i1 = graph
+            .push_op_var(
+                entry,
+                OpKind::Input {
+                    name: "i1".into(),
+                    ty: ValueType::Int,
+                    class_root: None,
+                    param: None,
+                    fn_item: None,
+                },
+                true,
+            )
+            .unwrap();
+        graph.push_inputarg_var(entry, i0.clone());
+        graph.push_inputarg_var(entry, i1.clone());
+        let interior = graph
+            .push_op_var(
+                entry,
+                OpKind::New {
+                    owner: "Interior".into(),
+                    owner_id: None,
+                },
+                true,
+            )
+            .unwrap();
+        stamp_interior_concretetype(&interior);
+        let write = |graph: &mut FunctionGraph, value: Variable| {
+            graph.push_op_var(
+                entry,
+                OpKind::FieldWrite {
+                    base: interior.clone(),
+                    field: FieldDescriptor::new("index", Some("Interior".into())),
+                    value: LinkArg::Value(value),
+                    ty: ValueType::Int,
+                },
+                false,
+            )
+        };
+        write(&mut graph, i0);
+        write(&mut graph, i1);
+        let r0 = graph
+            .push_op_var(
+                entry,
+                OpKind::FieldRead {
+                    base: interior,
+                    field: FieldDescriptor::new("index", Some("Interior".into())),
+                    ty: ValueType::Int,
+                    pure: false,
+                },
+                true,
+            )
+            .unwrap();
+        graph.set_return(entry, Some(r0.clone()));
+        super::forward_interior_field_reads(&mut graph);
+        assert!(
+            graph.iter_block_ops().any(|(_, op)| {
+                op.result.as_ref() == Some(&r0)
+                    && matches!(
+                        &op.kind,
+                        OpKind::FieldRead { field, .. }
+                            if field.name == "index"
+                                && field.owner_root.as_deref() == Some("Interior")
+                    )
+            }),
+            "FieldRead after two writes stays; ops={:?}",
+            graph
+                .iter_block_ops()
+                .map(|(_, op)| format!("{:?}", op.kind))
+                .collect::<Vec<_>>()
         );
     }
 }

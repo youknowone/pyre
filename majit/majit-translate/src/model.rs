@@ -8716,7 +8716,7 @@ fn model_op_llop_name(kind: &OpKind) -> Option<&str> {
 /// (a constant, an input, a jit marker, an arithmetic mnemonic the table
 /// does not spell) keeps [`crate::inline::is_pure_op`]'s classification.
 /// Calls are classified recursively by [`rec_op_has_side_effects`] instead.
-fn op_has_side_effects(kind: &OpKind) -> bool {
+pub(crate) fn op_has_side_effects(kind: &OpKind) -> bool {
     model_op_llop_name(kind)
         .and_then(|opname| {
             crate::translator::rtyper::lltypesystem::lloperation::ll_operations().get(opname)
