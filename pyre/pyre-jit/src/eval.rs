@@ -18777,7 +18777,7 @@ fn build_resumed_frames(
         // red is the jitdriver virtualizable (`consume_vable_info`). An
         // inlined callee's PyFrame is that section's `portal_frame_reg`
         // (`interp_jit.py` `reds = ['frame', 'ec']`), a virtual the reader
-        // materializes from TAGVIRTUAL.
+        // materializes from TAGVIRTUAL. Codeless helper levels have no PyFrame red.
         let (frame_reg, _) = pyre_jit_trace::state::portal_red_regs_at(frame.jitcode_index);
         // Codeless helper / continuation (`from_core_degenerate`,
         // `ctor_continuation`, `OperatorTail`): no Python pc, no PyFrame
@@ -22213,7 +22213,7 @@ mod tests {
     }
 
     #[test]
-    fn build_resumed_frames_skips_helper_section_in_two_section_numbering() {
+    fn build_resumed_frames_keeps_helper_section_in_two_section_numbering() {
         use majit_metainterp::jitcode::insns::BC_ABORT_RESULT_R;
         use pyre_interpreter::compile_exec;
 
@@ -22266,6 +22266,7 @@ mod tests {
         assert_eq!(frames.len(), 2);
         assert_eq!(frames[0].jitcode_index, portal_index as i32);
         assert_eq!(frames[1].jitcode_index, helper_index as i32);
+        assert_eq!(frames[1].jitcode_pc, 0);
         assert!(
             frames[1].code.is_null()
                 && frames[1].frame_ptr.is_null()

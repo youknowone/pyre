@@ -9549,7 +9549,7 @@ pub(crate) struct GuardCaptureScope {
 
     /// Operator-tail residual after the inlined dunder has returned: snapshot
     /// `GUARD_EXCEPTION` / `GUARD_NO_EXCEPTION` at the tail's after-call
-    /// `-live-` (empty live) so a raise of the tail helper
+    /// `-live-` with the residual's answer so a raise of the tail helper
     /// (`descroperation.py` `len` after `_len`: `index` then
     /// `_check_len_result`) resumes there instead of at the caller's CALL,
     /// which would re-enter the dunder. The caller is the rooted
@@ -9557,6 +9557,7 @@ pub(crate) struct GuardCaptureScope {
     pub operator_tail_after_call: Option<(
         crate::operator_continuation::OperatorTail,
         InlineParentFrame,
+        OpRef,
     )>,
 
     /// Select which already-recorded guard op receives the resume position.

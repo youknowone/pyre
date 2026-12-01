@@ -1933,11 +1933,7 @@ pub(crate) fn drive_bridge_frame_subwalk<Sym: WalkSym>(
                 return None;
             }
             let resume_pc = parent_recipe.jitcode_pc as usize;
-            let boxes = if parent_recipe.len_tail || parent_recipe.ctor_tail {
-                parent_recipe.registers_r.clone()
-            } else {
-                crate::state::recipe_live_boxes(parent_recipe)
-            };
+            let boxes = crate::state::recipe_live_boxes(parent_recipe);
             let nboxes = boxes.len();
             pending_tails.push(InlineParentFrame {
                 jitcode_index: parent_recipe.jitcode_index as u32,
@@ -2020,8 +2016,10 @@ pub(crate) fn drive_bridge_frame_subwalk<Sym: WalkSym>(
         .collect();
 
     let helper_index = callee_pjc.jitcode.try_index();
-    let helper_walk =
-        helper_index.is_some_and(|i| crate::state::jitcode_is_transparent_helper(i as i32));
+    // `resume.py rebuild_from_resumedata` gives continuation tails their
+    // own MIFrame too. Guards recorded while draining that level must
+    // capture its registers before returning to the paused root.
+    let helper_walk = helper_index.is_some() && callee_pjc.code_ptr.is_null();
     // A build-time helper body resolves its `d`/`j` operands through the
     // process-wide table, not a per-fn pool (`JitCode::from_canonical`), the
     // same swap `run_orthodox_helper_subwalk` makes on the forward walk.

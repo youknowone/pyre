@@ -1412,8 +1412,8 @@ pub(crate) fn walker_capture_snapshot_for_last_guard_impl<Sym: WalkSym>(
     if let Some((generator, pending, caller)) = scope.send_ex_assembler {
         return walker_capture_send_ex_assembler_guard(ctx, op_pc, generator, pending, caller);
     }
-    if let Some((tail, caller)) = scope.operator_tail_after_call {
-        return walker_capture_operator_tail_after_call_guard(ctx, op_pc, tail, caller);
+    if let Some((tail, caller, answer)) = scope.operator_tail_after_call {
+        return walker_capture_operator_tail_after_call_guard(ctx, op_pc, tail, caller, answer);
     }
     let ops_at_guard = ctx.trace_ctx.num_recorded_ops();
     // Snapshot semantics for walker-emitted guards
@@ -5746,7 +5746,8 @@ fn walker_capture_constructor_assembler_guard<Sym: WalkSym>(
 }
 
 /// Operator-tail residual after the inlined dunder has returned: the tail's
-/// after-call `-live-` is empty, so a failing `GUARD_NO_EXCEPTION` /
+/// after-call `-live-` names the residual answer, as `MIFrame.execute_varargs`
+/// writes it before capturing `GUARD_NO_EXCEPTION` (pyjitpl.py). A failing
 /// `GUARD_EXCEPTION` carries the exception and the blackhole continues from
 /// that coordinate (`descroperation.py` `len` after `_len`: `index` then
 /// `_check_len_result`). Resume at the first `-live-` would re-run the tail
@@ -5756,6 +5757,7 @@ fn walker_capture_operator_tail_after_call_guard<Sym: WalkSym>(
     op_pc: usize,
     tail: crate::operator_continuation::OperatorTail,
     mut caller: InlineParentFrame,
+    answer: OpRef,
 ) -> Result<(), DispatchError> {
     let after_call = crate::operator_continuation::after_call_pc(tail)
         .ok_or(DispatchError::callee_inline_unsupported(op_pc))?;
@@ -5764,8 +5766,8 @@ fn walker_capture_operator_tail_after_call_guard<Sym: WalkSym>(
     tail_frame.resume_pc = Some(after_call);
     tail_frame.resume_coord = ParentResumeCoord::Backxlat(after_call);
     tail_frame.resume_marker_jit_pc = Some(after_call);
-    tail_frame.boxes.clear();
-    tail_frame.result_slot = call_result_slot(tail_frame.jitcode_index, after_call, 0);
+    tail_frame.boxes = vec![answer];
+    tail_frame.result_slot = call_result_slot(tail_frame.jitcode_index, after_call, 1);
     refresh_paused_parent_blackhole(&mut caller);
     let mut parent_frames = {
         let session = ctx.session.borrow();
