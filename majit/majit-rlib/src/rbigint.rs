@@ -276,6 +276,7 @@ pub struct RBigInt {
 /// This deliberately remains an iterator-like parser over the original
 /// string.  In particular, underscore validation happens as digits are
 /// consumed, and the power-of-two conversion rewinds over the same stream.
+#[derive(Debug)]
 pub struct NumberStringParser<'a> {
     s: &'a str,
     pub start: i64,
@@ -284,7 +285,8 @@ pub struct NumberStringParser<'a> {
     pub original_base: i64,
     pub base: i64,
     allow_underscores: bool,
-    i: i64,
+    /// Stream cursor (`rstring.py` `NumberStringParser.i`).
+    pub i: i64,
 }
 
 impl<'a> NumberStringParser<'a> {
