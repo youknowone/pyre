@@ -30647,6 +30647,7 @@ mod tests {
                     ty: ValueType::Ref(None),
                     class_root: None,
                     param: None,
+                    fn_item: None,
                 },
                 arg,
             );

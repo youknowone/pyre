@@ -10810,6 +10810,7 @@ mod tests {
                             ty: ValueType::Ref(None),
                             class_root: Some(class_root.to_string()),
                             param: None,
+                            fn_item: None,
                         },
                         true,
                     )
@@ -10822,9 +10823,10 @@ mod tests {
                     bk.set_struct_layouts(cc.struct_layouts_handle());
                 }
 
-                let cells = derive_subject_inputcells(&graph, Some(&bk)).unwrap_or_else(|e| {
-                    panic!("{class_root} layout={with_layout} input must seed: {e}")
-                });
+                let cells =
+                    derive_subject_inputcells(&graph, Some(&bk), None).unwrap_or_else(|e| {
+                        panic!("{class_root} layout={with_layout} input must seed: {e}")
+                    });
                 let SomeValue::Ptr(ptr) = &cells[0] else {
                     panic!(
                         "{class_root} layout={with_layout} must seed SomePtr(GcArray), got {:?}",
@@ -10888,6 +10890,7 @@ mod tests {
                     ty: ValueType::Ref(None),
                     class_root: Some("*mut TypedItemsBlock".to_string()),
                     param: None,
+                    fn_item: None,
                 },
                 true,
             )
@@ -10896,7 +10899,7 @@ mod tests {
 
         let bk = Rc::new(Bookkeeper::new());
         bk.set_struct_fields(Rc::new(fields));
-        let cells = derive_subject_inputcells(&graph, Some(&bk))
+        let cells = derive_subject_inputcells(&graph, Some(&bk), None)
             .expect("*mut TypedItemsBlock with empty identity rows must seed");
         let SomeValue::Ptr(ptr) = &cells[0] else {
             panic!(
@@ -11011,7 +11014,7 @@ mod tests {
         })
         .collect();
 
-        let cells = derive_subject_inputcells(&graph, Some(&ann.bookkeeper)).unwrap_or_else(|e| {
+        let cells = derive_subject_inputcells(&graph, Some(&ann.bookkeeper), None).unwrap_or_else(|e| {
             panic!(
                 "typed_items_block_capacity Input must seed: {e}; harvest={}; inputs={}; arraylen={has_arraylen}; projected={}",
                 harvest.join(" | "),
