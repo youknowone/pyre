@@ -3774,12 +3774,32 @@ impl<'a> Lowering<'a> {
         if self.multi_assigned_locals.contains(&dest_local) {
             return;
         }
+        let dest_is_gc_mut_ref_option =
+            self.body
+                .locals
+                .locals
+                .get(dest_local)
+                .is_some_and(|local| {
+                    tyref_option_gc_mut_ref_cell_root(
+                        &local.ty,
+                        self.llbc,
+                        self.tombstoned_leaves,
+                        self.gc_struct_ids,
+                        &self.raw_alloc_flavor_structs,
+                        self.struct_fields,
+                    )
+                    .is_some()
+                });
         match rvalue {
             Rvalue::Use(Operand::Copy(src) | Operand::Move(src), _) => {
                 if let PlaceKind::Local(src_local) = src.kind {
                     let src_local = src_local as usize;
                     if self.gc_mut_ref_params.contains(&src_local) {
-                        self.gc_mut_ref_params.insert(dest_local);
+                        if dest_is_gc_mut_ref_option {
+                            self.gc_mut_ref_option_params.insert(dest_local);
+                        } else {
+                            self.gc_mut_ref_params.insert(dest_local);
+                        }
                     }
                     if self.gc_mut_ref_option_params.contains(&src_local) {
                         self.gc_mut_ref_option_params.insert(dest_local);
@@ -3790,6 +3810,18 @@ impl<'a> Lowering<'a> {
                 {
                     self.gc_mut_ref_params.insert(dest_local);
                 }
+            }
+            Rvalue::Aggregate(_, operands)
+                if dest_is_gc_mut_ref_option
+                    && (operands.is_empty()
+                        || operands.iter().any(|operand| {
+                            operand_local(Some(operand)).is_some_and(|src_local| {
+                                self.gc_mut_ref_params.contains(&src_local)
+                                    || self.gc_mut_ref_option_params.contains(&src_local)
+                            })
+                        })) =>
+            {
+                self.gc_mut_ref_option_params.insert(dest_local);
             }
             Rvalue::Ref { place, .. } => {
                 if let Some(cell) = deref_of_local(place)
