@@ -23931,7 +23931,6 @@ impl Drop for ParkedSubwalkDriver {
 
 static SUBWALK_DIRECT_RESUME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static SUBWALK_CALL_REPLAY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static SUBWALK_HEAP_CLONES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 // Per-thread mirror of `SUBWALK_DIRECT_RESUME` / `SUBWALK_CALL_REPLAY`. A unit
 // test walks on its own thread and asserts a before/after delta; the
@@ -23942,7 +23941,7 @@ thread_local! {
         const { std::cell::Cell::new((0, 0)) };
 }
 
-/// Nested-helper dest-write resumes, CALL replays, and heap-cache clones.
+/// Nested-helper dest-write resumes and CALL replays.
 pub fn subwalk_resume_counts() -> (u64, u64) {
     (
         SUBWALK_DIRECT_RESUME.load(std::sync::atomic::Ordering::Relaxed),
@@ -23954,10 +23953,6 @@ pub fn subwalk_resume_counts() -> (u64, u64) {
 #[cfg(test)]
 pub fn subwalk_resume_counts_this_thread() -> (u64, u64) {
     SUBWALK_RESUME_COUNTS_THIS_THREAD.with(|counts| counts.get())
-}
-
-pub fn subwalk_heap_clone_count() -> u64 {
-    SUBWALK_HEAP_CLONES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 struct SubWalkDriverGuard {
@@ -24424,10 +24419,10 @@ struct SubWalkExchange<'a, Sym: WalkSym> {
     step_effect_count: usize,
     step_heap_writing: usize,
     step_unjournaled: bool,
-    /// Heap-cache state at the start of the CALL step.  Parked on the
-    /// paused parent (`SubWalkFrame.replay_heap_cache`) so a later
-    /// `SubRaise` can still replay the CALL; a `SubReturn` drops it.
-    step_heap_cache: Option<majit_metainterp::heapcache::HeapCache>,
+    /// A residual step yielded a nested walk after recording a preamble.
+    /// `drive` cuts that preamble back to the step start so the replayed
+    /// CALL records it once.
+    cut_residual_preamble: bool,
     residual_step: bool,
     /// Prefix of `SubWalkDriver.frames` from `split_last_mut` while the last
     /// frame is in `drive()`. `walk` splices those ancestors into a helper
@@ -24476,7 +24471,7 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                 step_effect_count: 0,
                 step_heap_writing: 0,
                 step_unjournaled: false,
-                step_heap_cache: None,
+                cut_residual_preamble: false,
                 residual_step: false,
                 ancestor_frames: std::ptr::null(),
                 ancestor_len: 0,
@@ -25188,8 +25183,10 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                         "sub-walk push occurred after an unjournaled effect"
                     );
                     // Residual first entries may have recorded before
-                    // suspend; cut that preamble and restore the heap
-                    // cache so replay records the CALL once.  `inline_call_*`
+                    // suspend; cut that preamble and reset the heap cache
+                    // (`heapcache.py` `HeapCache.reset`: the version bump
+                    // also outdates the `_heapc_flags` the preamble set) so
+                    // replay records the CALL once.  `inline_call_*`
                     // records nothing before suspend and dest-write resume
                     // does not rewind it.
                     //
@@ -25203,13 +25200,21 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                     // (`emit_wrapper_args_array` then `run_sub_jitcode_walk`)
                     // still names those boxes; skip the cut the way
                     // `keep_residual_recordings_across_suspend` does.
-                    if let Some(heap_cache) = self.exchange.step_heap_cache.take() {
+                    if std::mem::take(&mut self.exchange.cut_residual_preamble) {
                         let position = self
                             .exchange
                             .step_trace_position
                             .expect("residual sub-walk missed the parent step boundary");
                         trace_ctx.cut_trace_with_snapshots(position);
-                        *trace_ctx.heap_cache_mut() = heap_cache;
+                        // The cut preamble set `_heapc_flags` on boxes that
+                        // outlive it (a cut GuardClass leaves
+                        // `HF_KNOWN_CLASS`), and those flags sit on the
+                        // boxes, outside any `HeapCache` copy. Only
+                        // `heapcache.py` `HeapCache.reset` (`head_version`)
+                        // outdates them. A step that suspends through a
+                        // parked continuation records no cut and keeps the
+                        // cache.
+                        trace_ctx.heap_cache_mut().reset();
                     }
                     {
                         let frame = self
@@ -25575,17 +25580,11 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
 /// these marks prove the replay crosses no concrete effect and delimit the IR
 /// preamble to cut.
 ///
-/// `pyjitpl.py MetaInterp.perform_call` changes frames only at a call. The
-/// local replay continuation needs a heap-cache checkpoint for that CALL's
-/// preamble, not for scalar operations, field reads or control flow. Both
+/// `pyjitpl.py MetaInterp.perform_call` changes frames only at a call. Both
 /// direct inline calls and descents entered through residual-call handlers
-/// can suspend. A non-call clears the checkpoint, so a suspension from an
-/// opcode that took none finds the slot empty and the driver cuts nothing,
-/// rather than replaying against another opcode's heap state.
-///
-/// The checkpoint itself is cloned later, by
-/// [`snapshot_residual_heap_before_suspend`] at the suspend, so this mark
-/// needs only the opname and the trace position.
+/// can suspend. Every step clears the preamble mark;
+/// [`mark_residual_preamble_for_cut`] sets it at the suspend of a residual
+/// step, so a suspension from any other opcode cuts nothing.
 ///
 /// Returns whether this step will consume a parked child
 /// (`SubWalkExchange.completed` after the pc filter) — residual replay of
@@ -25631,20 +25630,17 @@ pub(crate) fn note_subwalk_driver_step<Sym: WalkSym>(
         exchange.step_effect_count = fbw_executed_effect_count();
         exchange.step_heap_writing = fbw_heap_writing_effect_count();
         exchange.step_unjournaled = fbw_has_unjournaled_effect();
-        // `inline_call_*` records nothing before suspend.  A residual
-        // fold that fires and continues must not copy the heap cache;
-        // only a residual that actually yields clones, at the yield.
-        exchange.step_heap_cache = None;
+        // `inline_call_*` records nothing before suspend.  Only a
+        // residual that actually yields has a preamble to cut.
+        exchange.cut_residual_preamble = false;
         exchange.residual_step = opname.starts_with("residual_call_");
         !exchange.completed.is_empty()
     })
 }
 
-/// Snapshot the heap cache when a residual step yields a nested walk.
-/// Folds that fire without suspending never reach here.
-pub(crate) fn snapshot_residual_heap_before_suspend<Sym: WalkSym>(
-    heap_cache: &majit_metainterp::heapcache::HeapCache,
-) {
+/// Mark a residual step that yields a nested walk: `drive` cuts its
+/// preamble. Folds that fire without suspending never reach here.
+pub(crate) fn mark_residual_preamble_for_cut<Sym: WalkSym>() {
     SUBWALK_DRIVER.with(|slot| {
         let pointer = slot.get();
         if pointer.is_null() {
@@ -25652,9 +25648,8 @@ pub(crate) fn snapshot_residual_heap_before_suspend<Sym: WalkSym>(
         }
         // SAFETY: same scoped driver pointer as `note_subwalk_driver_step`.
         let exchange = unsafe { &mut *(pointer as *mut SubWalkExchange<'_, Sym>) };
-        if exchange.residual_step && exchange.step_heap_cache.is_none() {
-            SUBWALK_HEAP_CLONES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            exchange.step_heap_cache = Some(heap_cache.clone());
+        if exchange.residual_step {
+            exchange.cut_residual_preamble = true;
         }
     });
 }
@@ -26503,10 +26498,8 @@ fn splice_ancestor_helper_slice<Sym: WalkSym>(
 
 /// Keep ops the active residual handler recorded before it yields.
 ///
-/// `SubWalkDriver::drive` cuts a residual step back to the opcode start and
-/// restores the heap cache snapshotted at the yield. That cache still names
-/// the cut ops. A helper body that then uses one as a value box dies in
-/// `Trace::arg_to_box`. `orthodox_list_append_commit` records the Empty-list
+/// `SubWalkDriver::drive` cuts a residual step back to the opcode start.
+/// `orthodox_list_append_commit` records the Empty-list
 /// promotion and the class pins before `run_sub_jitcode_walk`; those boxes
 /// are the append body's inputs, so this step must not be cut. Replay of the
 /// same opcode sees the completed callee and must not record the prefix again.
@@ -26519,7 +26512,7 @@ pub(crate) fn keep_residual_recordings_across_suspend<Sym: WalkSym>() {
         // SAFETY: same scoped driver pointer as `note_subwalk_driver_step`.
         let exchange = unsafe { &mut *(pointer as *mut SubWalkExchange<'_, Sym>) };
         exchange.residual_step = false;
-        exchange.step_heap_cache = None;
+        exchange.cut_residual_preamble = false;
     });
 }
 
@@ -27152,7 +27145,7 @@ fn yield_pending_subwalk_frame<'a, Sym: WalkSym>(
     let driver_pointer = SUBWALK_DRIVER.with(|slot| slot.get());
     debug_assert!(!driver_pointer.is_null());
     if !is_python_portal {
-        snapshot_residual_heap_before_suspend::<Sym>(&ctx.trace_ctx.heap_cache());
+        mark_residual_preamble_for_cut::<Sym>();
     }
     // SAFETY: same scoped driver pointer as `park_send_ex_caller`.
     let exchange = unsafe { &mut *(driver_pointer as *mut SubWalkExchange<'a, Sym>) };
@@ -27328,7 +27321,7 @@ mod subwalk_checkpoint_tests {
             step_effect_count: 0,
             step_heap_writing: 0,
             step_unjournaled: false,
-            step_heap_cache: None,
+            cut_residual_preamble: false,
             residual_step: false,
             ancestor_frames: std::ptr::null(),
             ancestor_len: 0,
@@ -27347,7 +27340,6 @@ mod subwalk_checkpoint_tests {
             snapshot_array_data_len: 0,
             _box_id: 0,
         };
-        let heap_cache = majit_metainterp::heapcache::HeapCache::new();
         for (opname, keeps_checkpoint) in [
             ("inline_call_r_r", false),
             ("int_add", false),
@@ -27359,22 +27351,18 @@ mod subwalk_checkpoint_tests {
             ("int_return", false),
         ] {
             note_subwalk_driver_step::<crate::state::PyreSym>(opname, 0, position);
-            assert_eq!(
-                exchange.step_heap_cache.is_some(),
-                keeps_checkpoint,
-                "{opname}"
-            );
+            assert_eq!(exchange.cut_residual_preamble, keeps_checkpoint, "{opname}");
             assert_eq!(exchange.step_trace_position, Some(position));
         }
         note_subwalk_driver_step::<crate::state::PyreSym>("residual_call_ir_r", 0, position);
-        assert!(exchange.step_heap_cache.is_none());
-        snapshot_residual_heap_before_suspend::<crate::state::PyreSym>(&heap_cache);
-        assert!(exchange.step_heap_cache.is_some());
+        assert!(!exchange.cut_residual_preamble);
+        mark_residual_preamble_for_cut::<crate::state::PyreSym>();
+        assert!(exchange.cut_residual_preamble);
         keep_residual_recordings_across_suspend::<crate::state::PyreSym>();
-        assert!(exchange.step_heap_cache.is_none());
+        assert!(!exchange.cut_residual_preamble);
         assert!(!exchange.residual_step);
-        snapshot_residual_heap_before_suspend::<crate::state::PyreSym>(&heap_cache);
-        assert!(exchange.step_heap_cache.is_none());
+        mark_residual_preamble_for_cut::<crate::state::PyreSym>();
+        assert!(!exchange.cut_residual_preamble);
     }
 
     /// Two callees entered by one CALL step: the replay after the second
@@ -27402,7 +27390,7 @@ mod subwalk_checkpoint_tests {
             step_effect_count: 0,
             step_heap_writing: 0,
             step_unjournaled: false,
-            step_heap_cache: None,
+            cut_residual_preamble: false,
             residual_step: false,
             ancestor_frames: std::ptr::null(),
             ancestor_len: 0,
@@ -27459,7 +27447,7 @@ mod subwalk_checkpoint_tests {
             step_effect_count: 0,
             step_heap_writing: 0,
             step_unjournaled: false,
-            step_heap_cache: None,
+            cut_residual_preamble: false,
             residual_step: false,
             ancestor_frames: std::ptr::null(),
             ancestor_len: 0,
@@ -27535,7 +27523,7 @@ mod subwalk_checkpoint_tests {
             step_effect_count: 0,
             step_heap_writing: 0,
             step_unjournaled: false,
-            step_heap_cache: None,
+            cut_residual_preamble: false,
             residual_step: false,
             ancestor_frames: std::ptr::null(),
             ancestor_len: 0,
