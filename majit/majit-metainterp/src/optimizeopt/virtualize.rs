@@ -1606,6 +1606,7 @@ impl OptVirtualize {
 
         // virtualize.py: token = ResOperation(rop.FORCE_TOKEN, [])
         let token_op = majit_ir::OpRc::new(Op::new(OpCode::ForceToken, &[]));
+        ctx.arena.adopt_op(&token_op);
         if let Some(o) = opt.as_deref_mut() {
             if let Err(crate::optimize::InvalidLoop(reason)) =
                 o.send_extra_operation_after(ctx.current_pass_idx, &token_op, ctx)
@@ -1643,6 +1644,7 @@ impl OptVirtualize {
             &[],
             vref_descr.clone(),
         ));
+        ctx.arena.adopt_op(&newop);
         newop.pos().set(op_rc.pos().get());
         let vinfo = VirtualInfo {
             descr: vref_descr,
@@ -1721,6 +1723,7 @@ impl OptVirtualize {
             let set_forced = Op::new(OpCode::SetfieldGc, &[arg_vref.clone(), arg_obj.clone()]);
             set_forced.setdescr(descr_forced);
             let set_forced = OpRc::new(set_forced);
+            ctx.arena.adopt_op(&set_forced);
             send_extra_operation_from(opt, &set_forced, ctx);
         }
 
@@ -1731,6 +1734,7 @@ impl OptVirtualize {
         let set_token = Op::new(OpCode::SetfieldGc, &[arg_vref.clone(), arg_null.clone()]);
         set_token.setdescr(descr_virtual_token);
         let set_token = OpRc::new(set_token);
+        ctx.arena.adopt_op(&set_token);
         send_extra_operation_from(opt, &set_token, ctx);
 
         OptimizationResult::Remove

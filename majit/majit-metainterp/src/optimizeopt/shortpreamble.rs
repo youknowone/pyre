@@ -437,12 +437,14 @@ impl PreambleOp {
             let fresh = ctx.alloc_op_position_typed(preamble_op.result_type());
             preamble_op.pos().set(fresh);
         }
+        let preamble_op = OpRc::new(preamble_op);
+        ctx.arena.adopt_op(&preamble_op);
         Some(ProducedShortOp {
             kind: self.kind.clone(),
             // shortpreamble.py/85/170 `ProducedShortOp(self, ...)` —
             // short_op.res is the original result box.
             res: self.res.clone(),
-            preamble_op: OpRc::new(preamble_op),
+            preamble_op,
             source_op: self.source_op.clone().unwrap_or_else(|| self.op.clone()),
             invented_name: self.invented_name,
             same_as_source: self.same_as_source.clone(),
@@ -733,6 +735,7 @@ impl ShortBoxes {
         // `short_inputarg_refs[i]` so the box stays bound.
         let pos = ctx.alloc_op_position_typed(arg_type).raw();
         let renamed_ia = majit_ir::InputArg::from_type_rc(arg_type, pos);
+        ctx.arena.adopt_inputarg(&renamed_ia);
         let renamed = Operand::from_bound_inputarg(&renamed_ia);
         // shortpreamble.py `self.potential_ops[box] = ShortInputArg(...)`
         // is a plain dict assignment, so for a box duplicated across the
@@ -762,6 +765,8 @@ impl ShortBoxes {
         // rename is applied at import, where `produce_arg` maps the entry to
         // its `short_inputargs` slot through `label_arg_idx`.
         same_as.pos().set(arg.to_opref());
+        let same_as = OpRc::new(same_as);
+        ctx.arena.adopt_op(&same_as);
         // shortpreamble.py `self.potential_ops[box] = ShortInputArg(...)`
         // — keyed by the label-arg Box itself.
         self.potential_ops.insert(
@@ -769,7 +774,7 @@ impl ShortBoxes {
             std::rc::Rc::new(PotentialShortOp::Preamble(PreambleOp {
                 source_op: None,
                 res: arg,
-                op: OpRc::new(same_as),
+                op: same_as,
                 kind: PreambleOpKind::InputArg,
                 label_arg_idx: Some(live_slot),
                 invented_name: false,
@@ -965,9 +970,11 @@ impl ShortBoxes {
             // shortpreamble.py ProducedShortOp(short_op, preamble_op):
             // `short_op.res` is the Const; `copy_and_change` mints a
             // distinct preamble result box.
+            let preamble_op = OpRc::new(new_op);
+            ctx.arena.adopt_op(&preamble_op);
             short_boxes.push(ProducedShortOp {
                 res: short_op.res.clone(),
-                preamble_op: OpRc::new(new_op),
+                preamble_op,
                 source_op: short_op.source_op.unwrap_or_else(|| short_op.op.clone()),
                 kind: PreambleOpKind::Heap,
                 invented_name: false,

@@ -2579,6 +2579,7 @@ impl OptHeapState {
             let cmp_op = Op::new(OpCode::IntNe, &[cmp_arg0, cmp_arg1]);
             cmp_op.pos().set(cmp_pos);
             let cmp_rc = OpRc::new(cmp_op);
+            ctx.arena.adopt_op(&cmp_rc);
             ctx.emit_rc(cmp_rc.clone());
             // unroll.py:409 parity: synthetic guards inherit
             // rd_resume_position from patchguardop (the optimizer's

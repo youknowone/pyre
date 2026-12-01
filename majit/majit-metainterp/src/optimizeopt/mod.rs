@@ -2779,12 +2779,14 @@ impl OptContext {
         // `Forwarded::InputArg(_)` (`optimizer.py op.set_forwarded(newop)`).
         // Production traces own these via `TreeLoop.inputargs`; this
         // test-and-fallback helper has no upstream `TreeLoop`.
+        let arena = Rc::clone(&ctx.arena);
         ctx.inputargs = inputarg_types
             .iter()
             .enumerate()
             .map(|(i, &tp)| {
                 let inputarg =
                     majit_ir::InputArgRc::new(majit_ir::InputArg::from_type(tp, i as u32));
+                arena.adopt_inputarg(&inputarg);
                 Operand::from_bound_inputarg(&inputarg)
             })
             .collect();
@@ -2838,6 +2840,7 @@ impl OptContext {
             majit_ir::Type::Void => OpCode::Jump,
         };
         let synthetic = OpRc::new(Op::new(opcode, &[]));
+        self.arena.adopt_op(&synthetic);
         synthetic.pos().set(opref);
         self.live_synthetics_push(synthetic.clone());
         synthetic
@@ -3083,7 +3086,9 @@ impl OptContext {
         optimizer: &mut Option<&mut optimizer::Optimizer>,
         op: Op,
     ) -> OpRef {
-        self.emit_for_force_rc_with(optimizer, majit_ir::OpRc::new(op))
+        let op_rc = majit_ir::OpRc::new(op);
+        self.arena.adopt_op(&op_rc);
+        self.emit_for_force_rc_with(optimizer, op_rc)
     }
 
     /// `vstring.py` `optstring.emit_extra(op)` — walks the passes after
@@ -3204,6 +3209,7 @@ impl OptContext {
         };
         let arg1 = op.get_box_replacement(false);
         let lengthop = majit_ir::OpRc::new(majit_ir::Op::new(strlen_opcode, &[arg1]));
+        self.arena.adopt_op(&lengthop);
         let result = Operand::from_bound_op(&lengthop);
         // vstring.py StrPtrInfo.getstrlen: `lengthop.set_forwarded(self.getlenbound(mode))`
         // then `self.lgtop = lengthop` before `string_optimizer.emit_extra(lengthop)`.
@@ -3571,6 +3577,7 @@ impl OptContext {
         // `emit_rc`. `adopt_live_synthetic` / `link_replaced_producer`
         // forward the old box (`optimizer.py replace_op_with`).
         let op_rc = OpRc::new(op);
+        self.arena.adopt_op(&op_rc);
         // Catch up any `reserve_virtual_box` stand-in minted for this
         // position ahead of emit. `resoperation.py AbstractResOpOrInputArg
         // _forwarded` lives on the operation object; `adopt_live_synthetic`
@@ -3638,12 +3645,14 @@ impl OptContext {
                 // res operand; the produce loop looks the same box up via
                 // `produced_short_op(&self.res)`.
                 let res = Operand::from_bound_op(&entry.op);
+                let preamble_op = OpRc::new((*entry.op).clone());
+                self.arena.adopt_op(&preamble_op);
                 (
                     res.clone(),
                     crate::optimizeopt::shortpreamble::ProducedShortOp {
                         kind: entry.kind.clone(),
                         res,
-                        preamble_op: OpRc::new((*entry.op).clone()),
+                        preamble_op,
                         source_op: entry.source_op.clone().unwrap_or_else(|| entry.op.clone()),
                         invented_name: entry.invented_name,
                         same_as_source: entry.same_as_source.clone(),
@@ -3859,6 +3868,7 @@ impl OptContext {
                         op.setdescr(d);
                     }
                     let preamble_op = OpRc::new(op);
+                    self.arena.adopt_op(&preamble_op);
                     let res = Operand::from_bound_op(&preamble_op);
                     let new_pop = ProducedShortOp {
                         kind: PreambleOpKind::Pure,
@@ -3905,6 +3915,7 @@ impl OptContext {
                             op.pos().set(produced_op.preamble_op.pos().get());
                             op.setdescr(descr);
                             let preamble_op = OpRc::new(op);
+                            self.arena.adopt_op(&preamble_op);
                             let res = Operand::from_bound_op(&preamble_op);
                             ProducedShortOp {
                                 kind: PreambleOpKind::Heap,
@@ -3934,6 +3945,7 @@ impl OptContext {
                             op.pos().set(produced_op.preamble_op.pos().get());
                             op.setdescr(descr);
                             let preamble_op = OpRc::new(op);
+                            self.arena.adopt_op(&preamble_op);
                             let res = Operand::from_bound_op(&preamble_op);
                             ProducedShortOp {
                                 kind: PreambleOpKind::Heap,
@@ -3981,6 +3993,7 @@ impl OptContext {
                         None,
                     );
                     let preamble_op = OpRc::new(op);
+                    self.arena.adopt_op(&preamble_op);
                     let res = Operand::from_bound_op(&preamble_op);
                     let new_pop = ProducedShortOp {
                         kind: PreambleOpKind::LoopInvariant,
@@ -4231,6 +4244,7 @@ impl OptContext {
         // info.py FloatConstInfo.make_guards / ConstPtrInfo path —
         // single-value info classes emit a GUARD_VALUE that pins `op` to
         // the recorded constant.
+        let arena = Rc::clone(&self.arena);
         let emit_const_guard = |arg: &Operand, value: &Value, guards: &mut Vec<majit_ir::OpRc>| {
             // history.py Const{Int,Float,Ptr}.value inline — GUARD_VALUE
             // second operand is the inline-Const directly.
@@ -4239,10 +4253,9 @@ impl OptContext {
                 "emit_const_guard: ConstVoid not allowed"
             );
             let c = Operand::const_from_value(*value);
-            guards.push(majit_ir::OpRc::new(Op::new(
-                OpCode::GuardValue,
-                &[arg.clone(), c],
-            )));
+            let rc = majit_ir::OpRc::new(Op::new(OpCode::GuardValue, &[arg.clone(), c]));
+            arena.adopt_op(&rc);
+            guards.push(rc);
         };
         for entry in &arg_entries {
             match &entry.info {
@@ -4786,10 +4799,14 @@ impl OptContext {
                 builder
                     .extra_same_as()
                     .iter()
-                    .map(|op| ImportedShortAlias {
-                        result: Operand::from_bound_op(&OpRc::new(op.clone())),
-                        same_as_source: op.arg(0),
-                        same_as_opcode: op.opcode,
+                    .map(|op| {
+                        let rc = OpRc::new(op.clone());
+                        self.arena.adopt_op(&rc);
+                        ImportedShortAlias {
+                            result: Operand::from_bound_op(&rc),
+                            same_as_source: op.arg(0),
+                            same_as_opcode: op.opcode,
+                        }
                     })
                     .collect()
             })

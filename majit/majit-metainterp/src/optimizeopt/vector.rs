@@ -2003,7 +2003,9 @@ impl VectorizingOptimizerState {
             let vec_create =
                 sched_state.create_vec_op(OpCode::VecI, &[], datatype, bytesize, signed, count);
             let zero_vec = vec_create.pos().get();
-            sched_state.invariant_oplist.push(OpRc::new(vec_create));
+            let vec_create = OpRc::new(vec_create);
+            ctx.arena.adopt_op(&vec_create);
+            sched_state.invariant_oplist.push(vec_create);
 
             let xor_op = sched_state.create_vec_op(
                 OpCode::VecIntXor,
@@ -2014,7 +2016,9 @@ impl VectorizingOptimizerState {
                 count,
             );
             let zeroed_vec = xor_op.pos().get();
-            sched_state.invariant_oplist.push(OpRc::new(xor_op));
+            let xor_op = OpRc::new(xor_op);
+            ctx.arena.adopt_op(&xor_op);
+            sched_state.invariant_oplist.push(xor_op);
 
             // vector.py:866-869: pack the seed scalar into position 0
             let zero_const = OpRef::const_int(0);
@@ -2028,7 +2032,9 @@ impl VectorizingOptimizerState {
                 count,
             );
             let seed_vec = pack_op.pos().get();
-            sched_state.invariant_oplist.push(OpRc::new(pack_op));
+            let pack_op = OpRc::new(pack_op);
+            ctx.arena.adopt_op(&pack_op);
+            sched_state.invariant_oplist.push(pack_op);
 
             sched_state.accumulation.insert(
                 seed,
@@ -2077,7 +2083,9 @@ impl VectorizingOptimizerState {
                         // result is used as a scalar (e.g. carried by the jump).
                         // The renamed op becomes the new canonical producer box
                         // at this slot, so later consumers bind to this `Rc`.
-                        loop_.operations[member_idx] = OpRc::new(member_op);
+                        let member_op = OpRc::new(member_op);
+                        ctx.arena.adopt_op(&member_op);
+                        loop_.operations[member_idx] = member_op;
                     }
                     turn_into_vector(&mut sched_state, pack, &loop_.operations);
                 }

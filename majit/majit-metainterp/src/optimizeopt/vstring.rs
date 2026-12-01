@@ -69,6 +69,7 @@ pub(crate) fn _int_add_with(
     let arg1 = ctx.resolve_operand_operand(box1);
     let arg2 = ctx.resolve_operand_operand(box2);
     let op = majit_ir::OpRc::new(Op::new(OpCode::IntAdd, &[arg1, arg2]));
+    ctx.arena.adopt_op(&op);
     // vstring.py `_int_add`: `optstring.optimizer.send_extra_operation(op)`.
     send_extra_operation_from(optimizer, &op, ctx);
     Operand::from_bound_op(&op)
@@ -661,6 +662,7 @@ impl OptString {
         // `optstring.emit_extra` (`emit_for_force_rc_with`), walking the
         // passes after OptString during force too.
         let getop = OpRc::new(Op::new(get_opcode, &[arg_str.clone(), arg_index.clone()]));
+        ctx.arena.adopt_op(&getop);
         // vstring.py `_strgetitem`: `optstring.emit_extra(resbox)`.
         ctx.emit_for_force_rc_with(opt, getop.clone());
         Operand::from_bound_op(&getop)
@@ -1033,6 +1035,7 @@ impl OptString {
                         setitem_opcode,
                         &[dst_ref.clone(), arg_dst_index, char_box],
                     ));
+                    ctx.arena.adopt_op(&setitem);
                     if let Some(o) = opt.as_deref_mut() {
                         if let Err(crate::optimize::InvalidLoop(reason)) =
                             o.send_extra_operation_after(pass_idx, &setitem, ctx)
@@ -1111,6 +1114,7 @@ impl OptString {
         let arg_a = ctx.resolve_operand_operand(a);
         let arg_b = ctx.resolve_operand_operand(b);
         let op = majit_ir::OpRc::new(Op::new(OpCode::IntSub, &[arg_a.clone(), arg_b.clone()]));
+        ctx.arena.adopt_op(&op);
         // `optimizer.send_extra_operation` re-dispatches from `first_optimization`.
         send_extra_operation_from(optimizer, &op, ctx);
         Operand::from_bound_op(&op)

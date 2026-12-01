@@ -2084,7 +2084,9 @@ impl UnrollOptimizer {
                     // InvalidLoop; this function returns Result, so `?`
                     // carries it out (final_ctx is abandoned with the
                     // discarded trace).
-                    opt_p2.send_extra_operation(&OpRc::new(end_jump.clone()), &mut final_ctx)?;
+                    let end_jump_rc = OpRc::new(end_jump.clone());
+                    final_ctx.arena.adopt_op(&end_jump_rc);
+                    opt_p2.send_extra_operation(&end_jump_rc, &mut final_ctx)?;
                     let redirected_tail_ops: Vec<majit_ir::OpRc> = final_ctx.take_new_operations();
                     opt_p2.final_ctx = Some(final_ctx);
                     body_ops = splice_redirected_tail(&body_ops, &redirected_tail_ops);
@@ -3314,6 +3316,7 @@ impl OptUnroll {
                     assert!(!matches!(ty, Type::Void));
                     let pos = ctx.alloc_op_position_typed(ty).raw();
                     let ia = majit_ir::InputArg::from_type_rc(ty, pos);
+                    ctx.arena.adopt_inputarg(&ia);
                     inputargs.push(Operand::from_bound_inputarg(&ia));
                     refs.push(ia);
                 }
@@ -4045,6 +4048,7 @@ impl OptUnroll {
                     load.setdescr(descr);
                     load.pos().set(ctx.reserve_pos_typed(tp));
                     let load_rc = OpRc::new(load);
+                    ctx.arena.adopt_op(&load_rc);
                     if let Err(e) = optimizer.send_extra_operation(&load_rc, ctx) {
                         ctx.signal_invalid_loop(e.0);
                         return None;
@@ -4059,7 +4063,9 @@ impl OptUnroll {
             // the flag into the Err, so re-defer it for the caller's
             // take_invalid_loop barrier (the None return below then reads as an
             // aborted jump rather than a successful one).
-            if let Err(e) = optimizer.send_extra_operation(&OpRc::new(jump), ctx) {
+            let jump_rc = OpRc::new(jump);
+            ctx.arena.adopt_op(&jump_rc);
+            if let Err(e) = optimizer.send_extra_operation(&jump_rc, ctx) {
                 ctx.signal_invalid_loop(e.0);
             }
             return None; // successfully jumped (or aborted via deferred InvalidLoop)
@@ -4326,6 +4332,7 @@ impl OptUnroll {
                 // send_extra_operation(op). The mapping write happens before
                 // send_extra_operation.
                 let new_rc = OpRc::new(new_op);
+                ctx.arena.adopt_op(&new_rc);
                 mapping.insert(sp_op.pos().get(), Operand::from_bound_op(&new_rc));
                 replay_index += 1;
                 // unroll.py:414 lets send_extra_operation raise InvalidLoop.
@@ -4582,6 +4589,7 @@ impl OptUnroll {
     pub(crate) fn inputarg_from_tp(ctx: &mut OptContext, tp: Type) -> Operand {
         let pos = ctx.alloc_op_position_typed(tp).raw();
         let inputarg = majit_ir::InputArg::from_type_rc(tp, pos);
+        ctx.arena.adopt_inputarg(&inputarg);
         Operand::from_bound_inputarg(&inputarg)
     }
 
