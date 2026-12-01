@@ -12706,6 +12706,211 @@ fn number_string_parser_five_crate_strlen_is_not_unknown_receiver() {
     }
 }
 
+/// Five-crate two-phase of `ll_dyn_meta_slot_store`: `i64 as usize` is
+/// `cast_int_to_uint` of arg 1 before `raw_write_ptr`
+/// (`rint.py` `IntegerRepr.convert_from_to`). `ll_slice_len_slot_store`
+/// has no signedness cast.
+#[test]
+#[ignore]
+fn ll_dyn_meta_slot_store_five_crate_cast_int_to_uint_before_raw_write() {
+    use std::collections::HashSet;
+    use std::rc::Rc;
+
+    use crate::model::{CallTarget, OpKind};
+    use crate::runtime_names::artifacts;
+    use crate::translator::rtyper::call_registry::CallRegistry;
+    use crate::translator::rtyper::cutover::{
+        DualGateOutcome, dual_gate_outcome_from_cache, populate_call_registry_from_call_graphs,
+        run_two_phase_prepass,
+    };
+
+    let Some(rlib) = crate::test_support::load_ullbc_if_present(artifacts::MAJIT_RLIB_ULLBC) else {
+        return;
+    };
+    let Some(object) = crate::test_support::load_ullbc_if_present(artifacts::OBJECT_ULLBC) else {
+        return;
+    };
+    let Some(interpreter) =
+        crate::test_support::load_ullbc_if_present(artifacts::INTERPRETER_ULLBC)
+    else {
+        return;
+    };
+    let Some(module) = crate::test_support::load_ullbc_if_present(artifacts::MODULE_ULLBC) else {
+        return;
+    };
+    let Some(jit) = crate::test_support::load_ullbc_if_present(artifacts::JIT_ULLBC) else {
+        return;
+    };
+    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
+        &[rlib, object, interpreter, module, jit],
+        crate::HostStaticAddrs::default(),
+        &[],
+        &[
+            "ll_dyn_meta_slot_store",
+            "ll_slice_len_slot_store",
+            "raw_write_ptr",
+        ],
+    )
+    .expect("build five-crate slot-store graphs");
+
+    fn named<'a>(
+        program: &'a crate::front::semantic::SemanticProgram,
+        leaf: &str,
+    ) -> &'a crate::front::semantic::SemanticFunction {
+        program
+            .functions
+            .iter()
+            .find(|function| {
+                function.name == leaf
+                    || function.call_segments.last().map(String::as_str) == Some(leaf)
+                    || function.harvest_segments.last().map(String::as_str) == Some(leaf)
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "{leaf} in five-crate program; candidates={:?}",
+                    program
+                        .functions
+                        .iter()
+                        .map(|function| (
+                            &function.module_path,
+                            &function.name,
+                            &function.call_segments
+                        ))
+                        .collect::<Vec<_>>()
+                )
+            })
+    }
+
+    fn input_named(
+        graph: &crate::model::FunctionGraph,
+        name: &str,
+    ) -> crate::flowspace::model::Variable {
+        graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .find_map(|op| match &op.kind {
+                OpKind::Input { name: n, .. } if n == name => op.result.clone(),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("Input {name}; graph={}", graph.dump()))
+    }
+
+    fn path_of(function: &crate::front::semantic::SemanticFunction) -> crate::parse::CallPath {
+        let segments = if !function.call_segments.is_empty() {
+            function.call_segments.clone()
+        } else if !function.harvest_segments.is_empty() {
+            function.harvest_segments.clone()
+        } else if function.module_path.is_empty() {
+            vec![function.name.clone()]
+        } else {
+            function
+                .module_path
+                .split("::")
+                .map(str::to_string)
+                .chain(std::iter::once(function.name.clone()))
+                .collect()
+        };
+        crate::parse::CallPath::from_segments(segments)
+    }
+
+    let dyn_store = named(&program, "ll_dyn_meta_slot_store");
+    let slice_store = named(&program, "ll_slice_len_slot_store");
+    let dyn_graph = dyn_store.graph();
+    let slice_graph = slice_store.graph();
+    let meta = input_named(dyn_graph, "meta");
+    let mut saw_cast_of_meta = false;
+    let mut raw_write_uses_cast = false;
+    for op in graph_ops(dyn_graph) {
+        match &op.kind {
+            OpKind::UnaryOp {
+                op: name,
+                operand,
+                result_ty,
+            } if name == "cast_int_to_uint" && operand == &meta => {
+                assert_eq!(
+                    *result_ty,
+                    crate::model::ValueType::Unsigned,
+                    "cast_int_to_uint of meta is Unsigned; graph={}",
+                    dyn_graph.dump()
+                );
+                saw_cast_of_meta = true;
+                if let Some(result) = op.result.as_ref() {
+                    raw_write_uses_cast =
+                        graph_ops(dyn_graph).iter().any(|call| match &call.kind {
+                            OpKind::Call {
+                                target: CallTarget::FunctionPath { segments, .. },
+                                args,
+                                ..
+                            } if segments.last().map(String::as_str) == Some("raw_write_ptr") => {
+                                args.get(1).and_then(|arg| arg.as_variable()) == Some(result)
+                            }
+                            _ => false,
+                        });
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        saw_cast_of_meta,
+        "ll_dyn_meta_slot_store must cast_int_to_uint arg 1; graph={}",
+        dyn_graph.dump()
+    );
+    assert!(
+        raw_write_uses_cast,
+        "cast_int_to_uint of meta must feed raw_write_ptr; graph={}",
+        dyn_graph.dump()
+    );
+    assert!(
+        !graph_has_unary_op(slice_graph, "cast_int_to_uint")
+            && !graph_has_unary_op(slice_graph, "cast_uint_to_int"),
+        "ll_slice_len_slot_store has no signedness cast; graph={}",
+        slice_graph.dump()
+    );
+
+    let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
+    ann.bookkeeper
+        .set_struct_fields(Rc::new(program.struct_fields.clone()));
+    let registry = Rc::new(CallRegistry::new(ann.bookkeeper.clone()));
+    let mut graphs = crate::codewriter::call::GraphStore::default();
+    let mut subjects = HashSet::new();
+    for function in [dyn_store, slice_store] {
+        let path = path_of(function);
+        graphs.insert(path.clone(), function.graph().clone());
+        if !function.harvest_segments.is_empty() {
+            let harvest = crate::parse::CallPath::from_segments(function.harvest_segments.clone());
+            if harvest != path {
+                graphs.insert(harvest, function.graph().clone());
+            }
+        }
+        subjects.insert(path);
+    }
+    if let Some(raw_write) = program.functions.iter().find(|function| {
+        function.name == "raw_write_ptr"
+            || function.call_segments.last().map(String::as_str) == Some("raw_write_ptr")
+    }) {
+        graphs.insert(path_of(raw_write), raw_write.graph().clone());
+    }
+    populate_call_registry_from_call_graphs(&graphs, &[], &[], &[], &[], &registry)
+        .expect("populate slot-store graphs");
+    run_two_phase_prepass(&registry, &subjects, &graphs, &[]);
+    let dyn_path = path_of(dyn_store);
+    let outcome = dual_gate_outcome_from_cache(dyn_graph, &registry, &graphs, &dyn_path)
+        .expect("publish reads the cache");
+    assert!(
+        matches!(outcome, DualGateOutcome::Match { .. }),
+        "ll_dyn_meta_slot_store two-phase must Match, got {outcome:?}"
+    );
+    let slice_path = path_of(slice_store);
+    let slice_outcome = dual_gate_outcome_from_cache(slice_graph, &registry, &graphs, &slice_path)
+        .expect("publish reads the cache");
+    assert!(
+        matches!(slice_outcome, DualGateOutcome::Match { .. }),
+        "ll_slice_len_slot_store two-phase must Match, got {slice_outcome:?}"
+    );
+}
+
 /// A genuine `&str` formal is already rstr `STR` (`ValueType::Str`, no
 /// class_root). Dest-Str restore is `Ref → Str` only; casting that
 /// formal onto an rstr layout (`*const Utf8Str`) aliases the existing
@@ -24450,6 +24655,14 @@ pub(in crate::front::mir) fn u32_ty() -> serde_json::Value {
     serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}})
 }
 
+pub(in crate::front::mir) fn u64_ty() -> serde_json::Value {
+    serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U64"}}})
+}
+
+pub(in crate::front::mir) fn i32_ty() -> serde_json::Value {
+    serde_json::json!({"Scalar": {"Integer": {"Signed": "I32"}}})
+}
+
 pub(in crate::front::mir) fn usize_ty() -> serde_json::Value {
     serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}})
 }
@@ -25582,6 +25795,144 @@ pub(in crate::front::mir) fn as_usize_cast_fixture(
         }
     });
     Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses")
+}
+
+fn scalar_int_cast_fixture(
+    name: &str,
+    src_ty: serde_json::Value,
+    dest_ty: serde_json::Value,
+) -> Llbc {
+    let span = span_json();
+    let place = |index: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": index}, "ty": ty});
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": item_meta_json(&["fixture", name], "", true),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [src_ty.clone()],
+            "output": dest_ty.clone()
+        },
+        "body": {"Unstructured": {
+            "span": span,
+            "locals": {"arg_count": 1, "locals": [
+                {"index": 0, "name": null, "span": span, "ty": dest_ty.clone()},
+                {"index": 1, "name": "value", "span": span, "ty": src_ty.clone()}
+            ]},
+            "body": [{
+                "statements": [{
+                    "span": span,
+                    "kind": {"Assign": [
+                        place(0, &dest_ty),
+                        {"UnaryOp": [
+                            {"Cast": dest_ty.clone()},
+                            {"Read": place(1, &src_ty)}
+                        ]}
+                    ]}
+                }],
+                "terminator": {"span": span, "kind": "Return"}
+            }]
+        }}
+    });
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [],
+            "fun_decls": [caller],
+            "global_decls": [],
+            "trait_decls": [],
+            "trait_impls": []
+        }
+    });
+    Llbc::from_slice(file.to_string().as_bytes()).expect("scalar-int-cast fixture Llbc parses")
+}
+
+fn graph_has_unary_op(graph: &crate::model::FunctionGraph, name: &str) -> bool {
+    use crate::model::OpKind;
+    graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .any(|op| matches!(&op.kind, OpKind::UnaryOp { op, .. } if op == name))
+}
+
+/// `i64 as usize` is `rint.py` `IntegerRepr.convert_from_to`
+/// `cast_int_to_uint`. `usize as i64` is `cast_uint_to_int`.
+/// `u32 as u64` / `i32 as i64` keep the widening alias.
+#[test]
+fn scalar_same_width_signedness_cast_emits_convert_from_to_ops() {
+    use crate::model::{CallTarget, OpKind};
+
+    let has_rarithmetic = |graph: &crate::model::FunctionGraph, leaf: &str| {
+        graph_ops(graph).iter().any(|op| {
+            matches!(
+                &op.kind,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } if segments.last().map(String::as_str) == Some(leaf)
+            )
+        })
+    };
+
+    if crate::layout::target_word_size() == 8 {
+        let i64_as_usize = crate::test_support::lower_function(
+            &scalar_int_cast_fixture("i64_as_usize", i64_ty(), usize_ty()),
+            "i64_as_usize",
+        )
+        .expect("lower i64 as usize");
+        assert!(
+            graph_has_unary_op(&i64_as_usize, "cast_int_to_uint"),
+            "i64 as usize must emit cast_int_to_uint; graph={}",
+            i64_as_usize.dump()
+        );
+        assert!(
+            !has_rarithmetic(&i64_as_usize, "r_uint"),
+            "i64 as usize must not residualize r_uint; graph={}",
+            i64_as_usize.dump()
+        );
+
+        let usize_as_i64 = crate::test_support::lower_function(
+            &scalar_int_cast_fixture("usize_as_i64", usize_ty(), i64_ty()),
+            "usize_as_i64",
+        )
+        .expect("lower usize as i64");
+        assert!(
+            graph_has_unary_op(&usize_as_i64, "cast_uint_to_int"),
+            "usize as i64 must emit cast_uint_to_int; graph={}",
+            usize_as_i64.dump()
+        );
+        assert!(
+            !has_rarithmetic(&usize_as_i64, "intmask"),
+            "usize as i64 must not residualize intmask; graph={}",
+            usize_as_i64.dump()
+        );
+    }
+
+    let u32_as_u64 = crate::test_support::lower_function(
+        &scalar_int_cast_fixture("u32_as_u64", u32_ty(), u64_ty()),
+        "u32_as_u64",
+    )
+    .expect("lower u32 as u64");
+    assert!(
+        !graph_has_unary_op(&u32_as_u64, "cast_int_to_uint")
+            && !graph_has_unary_op(&u32_as_u64, "cast_uint_to_int"),
+        "u32 as u64 keeps the widening alias; graph={}",
+        u32_as_u64.dump()
+    );
+
+    let i32_as_i64 = crate::test_support::lower_function(
+        &scalar_int_cast_fixture("i32_as_i64", i32_ty(), i64_ty()),
+        "i32_as_i64",
+    )
+    .expect("lower i32 as i64");
+    assert!(
+        !graph_has_unary_op(&i32_as_i64, "cast_int_to_uint")
+            && !graph_has_unary_op(&i32_as_i64, "cast_uint_to_int"),
+        "i32 as i64 keeps the widening alias; graph={}",
+        i32_as_i64.dump()
+    );
 }
 
 fn path_call_leaves(
