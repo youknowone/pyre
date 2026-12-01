@@ -13107,6 +13107,18 @@ fn declared_int_result_layout(declared: &str) -> Option<(bool, usize)> {
     })
 }
 
+/// `descr.py get_call_descr` reads class and size from one `FUNC.RESULT`.
+/// `declared_result_argclass` uses `return_type` falling back to
+/// `residual_return_type`; integer width/sign uses the same token.
+fn graph_declared_int_result_layout(graph: &FunctionGraph) -> Option<(bool, usize)> {
+    let declared = graph
+        .return_type
+        .as_deref()
+        .or(graph.residual_return_type.as_deref())?;
+    let effective = crate::front::typestr::transparent_result_ok_type(declared).unwrap_or(declared);
+    declared_int_result_layout(effective)
+}
+
 impl CallControl {
     /// Return the completed `all_jitcodes[]` list in append order. Every
     /// entry must have both a body and a dense final `.index`.
@@ -16018,14 +16030,7 @@ impl CallControl {
                             "operation calling {target}: calling a function with signature {expected_result:?}, but the actual return type is {result_type:?}",
                         );
                     }
-                    declared_result_layout = graph
-                        .return_type
-                        .as_deref()
-                        .map(|declared| {
-                            crate::front::typestr::transparent_result_ok_type(declared)
-                                .unwrap_or(declared)
-                        })
-                        .and_then(declared_int_result_layout);
+                    declared_result_layout = graph_declared_int_result_layout(&graph);
                 }
             }
             CallShape::Indirect(graphs) => {
@@ -16063,14 +16068,7 @@ impl CallControl {
                                  is {result_type:?}",
                         );
                     }
-                    declared_result_layout = witness_graph
-                        .return_type
-                        .as_deref()
-                        .map(|declared| {
-                            crate::front::typestr::transparent_result_ok_type(declared)
-                                .unwrap_or(declared)
-                        })
-                        .and_then(declared_int_result_layout);
+                    declared_result_layout = graph_declared_int_result_layout(&witness_graph);
                 }
             }
         }
@@ -35634,6 +35632,62 @@ mod tests {
         let i64_descr = descr("ccall_i64", "i64");
         assert_eq!(i64_descr.result_size(), 8);
         assert!(i64_descr.is_result_signed());
+    }
+
+    /// `descr.py get_call_descr` derives class and size from one
+    /// `FUNC.RESULT`. Residual-only integer stamps use the same token
+    /// `declared_result_argclass` reads.
+    #[test]
+    fn getcalldescr_uses_residual_func_result_int_layout_when_return_type_unstamped() {
+        use majit_ir::value::Type;
+        let descr_of =
+            |leaf: &str, return_type: Option<&str>, residual: Option<&str>, indirect: bool| {
+                let mut cc = CallControl::new();
+                let path = CallPath::from_segments(["posix", leaf]);
+                let mut graph = simple_graph(leaf);
+                if let Some(rt) = return_type {
+                    graph.return_type = Some(rt.into());
+                }
+                if let Some(rt) = residual {
+                    graph.residual_return_type = Some(rt.into());
+                }
+                cc.register_function_graph(path.clone(), graph);
+                cc.find_all_graphs_for_tests();
+                if return_type.is_none() && (residual == Some("i32") || residual == Some("u8")) {
+                    assert_eq!(cc.declared_result_argclass(&path), Some('i'));
+                }
+                let call = if indirect {
+                    indirect_call_op(Some(vec![path]))
+                } else {
+                    direct_call_op(CallTarget::function_path(["posix", leaf]))
+                };
+                let mut cache = AnalysisCache::default();
+                cc.getcalldescr(
+                    &call,
+                    Vec::new(),
+                    Type::Int,
+                    OopSpecIndex::None,
+                    None,
+                    &mut cache,
+                    None,
+                )
+            };
+
+        let i32_descr = descr_of("ccall_residual_i32", None, Some("i32"), false);
+        assert_eq!(i32_descr.result_size(), 4);
+        assert!(i32_descr.is_result_signed());
+
+        let u8_descr = descr_of("ccall_residual_u8", None, Some("u8"), false);
+        assert_eq!(u8_descr.result_size(), 1);
+        assert!(!u8_descr.is_result_signed());
+
+        let indirect_i32 = descr_of("ccall_residual_i32_indirect", None, Some("i32"), true);
+        assert_eq!(indirect_i32.result_size(), 4);
+        assert!(indirect_i32.is_result_signed());
+
+        let stamped = descr_of("ccall_stamped_i64", Some("i64"), Some("i32"), false);
+        assert_eq!(stamped.result_size(), 8);
+        assert!(stamped.is_result_signed());
     }
 
     /// `call.py` `getcalldescr` indirect_call: a family member with
