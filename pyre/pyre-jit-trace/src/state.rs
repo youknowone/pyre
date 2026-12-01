@@ -10398,12 +10398,9 @@ fn reconstruct_helper_mi_frame_recipe(
 /// `locals_cells_stack_w` array and are rebuilt with that frame, exactly as
 /// `resume.py consume_boxes` rebuilds every MIFrame slot.
 ///
-/// The `None` fallback is semantically equivalent in program result: the caller
-/// declines the multi-frame inline reconstruction and routes to the
-/// conservative single-frame bridge / blackhole resume, which re-enters the
-/// interpreter and resumes correctly — only the inline-frame reconstruction
-/// optimization is forfeited, never correctness. The forward inline capture
-/// declines on the same conditions.
+/// On `None` the caller keeps an empty multi-frame carrier and aborts through
+/// `P2Drain::NoRecipes` to blackhole resume. A root-only bridge would discard
+/// the pending callee result, unlike `resume.py rebuild_from_resumedata`.
 pub(crate) fn reconstruct_inline_recipe(
     ctx: &mut majit_metainterp::TraceCtx,
     frame: &majit_ir::resumedata::RebuiltFrame,
@@ -10488,47 +10485,22 @@ pub(crate) fn reconstruct_inline_recipe(
     if crate::operator_continuation::is_installed_level(frame.jitcode_index)
         || crate::jitcode_dispatch::send_ex_continuation_is_installed_level(frame.jitcode_index)
     {
-        // `resume.py rebuild_from_resumedata` fills this level's registers
-        // from its section like any other frame's. The resume `-live-`
-        // names r0 (pending result) and any extra live refs the tail
-        // keeps (Format's receiver, `_send_ex`'s generator).
-        let mut registers_r = Vec::with_capacity(frame.values.len());
-        for value in &frame.values {
-            let (boxed, _) = bridge_decode_box(
-                ctx,
-                value,
-                Type::Ref,
-                rd_virtuals,
-                resume_data,
-                fail_values,
-                fail_types,
-                backend,
-                cache,
-            );
-            if boxed.is_none() {
-                decline!("OperatorTailBox");
-            }
-            registers_r.push(boxed);
-        }
-        return Some(ReconstructRecipe {
-            code_ptr: std::ptr::null(),
-            jitcode_index: frame.jitcode_index,
-            jitcode_pc: frame.pc,
-            nlocals: 0,
-            valuestackdepth: 0,
-            registers_i: Vec::new(),
-            registers_r,
-            registers_f: Vec::new(),
-            concrete_r: Vec::new(),
-            registers_r_color: Vec::new(),
-            concrete_r_color: Vec::new(),
-            frame: OpRef::NONE,
-            nargs: 0,
-            len_tail: true,
-            ctor_tail: false,
-            rebuilt_frame: None,
-            rebuilt_ec: None,
-        });
+        // `resume.py consume_boxes` fills the bank named by liveness.
+        // The post-residual Truth answer is an int, while its paused
+        // dunder result is a ref at the earlier resume coordinate.
+        let mut recipe = reconstruct_transparent_helper_recipe(
+            ctx,
+            frame,
+            rd_virtuals,
+            resume_data,
+            fail_values,
+            fail_types,
+            backend,
+            cache,
+            in_a_call,
+        )?;
+        recipe.len_tail = true;
+        return Some(recipe);
     }
     if jitcode_is_transparent_helper(frame.jitcode_index) {
         return reconstruct_transparent_helper_recipe(
@@ -14040,8 +14012,8 @@ impl JitState for PyreJitState {
         // continues at `framestack[-1]`). Decode each into a lightweight
         // recipe here (while `resume_data` / `virtuals_cache` are in scope);
         // `trace_bytecode` assembles+pushes them right before `interpret()`.
-        // Any callee that cannot be faithfully rebuilt aborts the whole
-        // multi-frame path back to the single-frame bridge.
+        // Any callee that cannot be faithfully rebuilt keeps an empty carrier
+        // so `P2Drain::NoRecipes` aborts the bridge to the full blackhole chain.
         // The outermost (root) frame resumes at its OWN pc once the
         // reconstructed callees return — NOT at the innermost pc that
         // `decode_and_restore_guard_failure` returns as the trace start.
@@ -17328,15 +17300,38 @@ mod tests {
     /// carrier.
     #[test]
     fn setup_bridge_sym_keeps_helper_resume_recipe() {
+        ensure_test_callbacks();
+        let (index, pc) = zip_two_tuple_next_helper_index_and_live_pc();
+        assert_setup_bridge_sym_keeps_codeless_resume_recipe(index, pc, false);
+    }
+
+    #[test]
+    fn setup_bridge_sym_keeps_completed_constructor_tail_resume_recipe() {
+        ensure_test_callbacks();
+        let index = crate::ctor_continuation::jitcode_index().expect("constructor tail");
+        let pc = crate::ctor_continuation::assembler_resume_pc().expect("post-call tail");
+        assert_eq!(frame_value_count_at(index, pc as i32), 2);
+        assert_setup_bridge_sym_keeps_codeless_resume_recipe(index, pc as i32, true);
+    }
+
+    fn assert_setup_bridge_sym_keeps_codeless_resume_recipe(
+        helper_index: i32,
+        live_pc: i32,
+        ctor_tail: bool,
+    ) {
         use majit_ir::resumedata::{RebuiltFrame, RebuiltValue};
         use majit_metainterp::jitcode::JitCodeBuilder;
         use pyre_interpreter::pyframe::PyFrame;
 
         ensure_test_callbacks();
 
-        let (helper_index, live_pc) = zip_two_tuple_next_helper_index_and_live_pc();
         let helper_banks = frame_liveness_reg_indices_by_bank_from_pc(helper_index, live_pc);
-        let helper_values = rebuilt_values_for_banks(&helper_banks);
+        let mut helper_values = rebuilt_values_for_banks(&helper_banks);
+        if ctor_tail {
+            helper_values.fill(RebuiltValue::Const(majit_ir::Const::from_gcref(
+                majit_ir::GcRef(pyre_object::w_none() as usize),
+            )));
+        }
         assert_eq!(helper_values.len(), helper_banks.total_len());
 
         let raw_code = compile_exec("len(x)").expect("test code should compile");
@@ -17347,6 +17342,10 @@ mod tests {
         let live_off = crate::state::intern_liveness(&[], &[0, 1, 2, 3, 4], &[])
             .expect("bridge liveness must fit in the shared buffer");
         let mut builder = JitCodeBuilder::new();
+        if ctor_tail {
+            builder.inline_call_r_r(0, &[], Some(0));
+        }
+        let root_pc = builder.current_pos();
         let patch = builder.live_placeholder();
         builder.patch_live_offset(patch, live_off);
         let runtime_jitcode = std::sync::Arc::new(builder.finish());
@@ -17354,7 +17353,7 @@ mod tests {
             runtime_jitcode,
             crate::PyJitCodeMetadata {
                 inline_call_continuations: Vec::new(),
-                forward_py_pc_marker_by_jit_pc: Vec::new(),
+                forward_py_pc_marker_by_jit_pc: vec![(root_pc, 0)],
                 forward_py_pc_pred_by_jit_pc: Vec::new(),
                 after_residual_call_resume_marker_by_jit_pc: Vec::new(),
                 after_residual_call_resume_pred_by_jit_pc: Vec::new(),
@@ -17381,7 +17380,7 @@ mod tests {
                 result_color_trivia_marker_by_jit_pc: Vec::new(),
                 result_color_trivia_pred_by_jit_pc: Vec::new(),
                 resume_marker_marker_by_jit_pc: Vec::new(),
-                resume_marker_pred_by_jit_pc: vec![(0, Some(0))],
+                resume_marker_pred_by_jit_pc: vec![(0, Some(root_pc))],
                 after_residual_marker_marker_by_jit_pc: Vec::new(),
                 after_residual_marker_pred_by_jit_pc: Vec::new(),
                 result_color_after_residual_marker_by_jit_pc: Vec::new(),
@@ -17399,9 +17398,9 @@ mod tests {
                 const_ref_slots_by_jit_pc: Vec::new(),
                 is_drained: true,
             },
-            std::ptr::null(),
+            frame.getcode() as *const CodeObject,
             false,
-            std::ptr::null(),
+            code_ref,
         ));
         let portal_index = METAINTERP_SD.with(|r| unsafe {
             let ptr = r.borrow_mut().jitcode_for(code_ref, Some(pyjit));
@@ -17427,7 +17426,7 @@ mod tests {
             frames: vec![
                 RebuiltFrame {
                     jitcode_index: portal_index,
-                    pc: 0,
+                    pc: root_pc as i32,
                     values: portal_values,
                 },
                 RebuiltFrame {
@@ -17485,12 +17484,16 @@ mod tests {
         );
         let recipe = &carrier.recipes[0];
         assert!(
-            jitcode_is_transparent_helper(recipe.jitcode_index),
+            jitcode_is_transparent_helper(recipe.jitcode_index) || recipe.ctor_tail,
             "innermost recipe must be a helper resume"
         );
         assert!(recipe.code_ptr.is_null());
         assert_eq!(recipe.jitcode_index, helper_index);
         assert_eq!(recipe.jitcode_pc, live_pc);
+        assert_eq!(recipe.ctor_tail, ctor_tail);
+        let live_boxes = recipe_live_boxes(recipe);
+        assert_eq!(live_boxes.len(), helper_banks.total_len());
+        assert!(live_boxes.iter().all(|value| !value.is_none()));
         assert!(!reconstructed_callee_recipe_is_portable(recipe));
 
         let helper_pjc = pyjitcode_for_jitcode_index(helper_index)
@@ -17501,6 +17504,60 @@ mod tests {
             entry.is_some(),
             "helper recipe must select a drive_bridge_frame_subwalk entry"
         );
+        if ctor_tail {
+            let wrapper = Box::new(JitCode {
+                index: portal_index,
+                payload: pyjitcode_for_jitcode_index(portal_index).expect("root payload"),
+            });
+            sym.jitcode = &*wrapper;
+            let session = std::cell::RefCell::new(crate::jitcode_dispatch::WalkSession::default());
+            let outcome = crate::jitcode_dispatch::drive_bridge_carrier_subwalk(
+                &mut ctx,
+                &session,
+                &sym,
+                root_pc,
+                &helper_pjc,
+                0,
+                0,
+                entry.unwrap(),
+                &recipe.registers_r,
+                &recipe.registers_i,
+                &recipe.registers_f,
+                &[],
+                &[],
+                &[],
+                &[],
+                0,
+                OpRef::NONE,
+                OpRef::NONE,
+                &[],
+                None,
+            )
+            .expect("constructor tail bridge frame")
+            .expect("constructor tail return");
+            assert!(matches!(
+                outcome.0,
+                crate::jitcode_dispatch::DispatchOutcome::SubReturn { .. }
+            ));
+            let resume_position = ctx
+                .ops()
+                .iter()
+                .find(|op| op.opcode == majit_ir::OpCode::GuardNoException)
+                .expect("tail check records its exception guard")
+                .rd_resume_position();
+            let snapshot = ctx.get_snapshot(resume_position).expect("tail snapshot");
+            assert_eq!(
+                snapshot.frames.len(),
+                2,
+                "tail guard keeps the paused root and the tail"
+            );
+            assert_eq!(snapshot.frames[1].jitcode_index as i32, helper_index);
+            assert_eq!(
+                snapshot.frames[1].boxes.len(),
+                1,
+                "instance remains live after the init check"
+            );
+        }
     }
 
     /// Numbered FOR_ITER + zip helper: the portal dest is null-seeded

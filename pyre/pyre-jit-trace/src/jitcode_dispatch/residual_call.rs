@@ -9199,7 +9199,7 @@ fn record_operator_tail_residual_inner<Sym: WalkSym>(
         walker_capture_snapshot_for_last_guard(ctx, op.pc)?;
     }
     let after_call_scope = after_call.map(|caller| GuardCaptureScope {
-        operator_tail_after_call: Some((tail, caller.clone())),
+        operator_tail_after_call: Some((tail, caller.clone(), recorded_residual.recorded)),
         ..GuardCaptureScope::default()
     });
     if recorded_residual.raised {

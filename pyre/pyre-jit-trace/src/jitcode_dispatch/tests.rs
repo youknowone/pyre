@@ -1201,6 +1201,92 @@ fn drop_parent_images_exec_load_global_chain() {
     assert_eq!(parent_jitcodes(&parents), vec![4805, 4804]);
 }
 
+/// `MIFrame.execute_varargs` keeps the residual answer live before its
+/// exception guard, so a shared guard can resume the successful tail return.
+#[test]
+fn operator_tail_exception_snapshot_keeps_the_residual_answer() {
+    use crate::operator_continuation::{OperatorTail, after_call_pc, jitcode_index};
+    use majit_metainterp::recorder::SnapshotTagged;
+
+    let caller_index = test_outer_resume_jitcode_index();
+    for (tail, ty) in [
+        (OperatorTail::Len, Type::Ref),
+        (OperatorTail::Truth, Type::Int),
+    ] {
+        let mut tc = TraceCtx::for_test_types(&[ty]);
+        let answer = match ty {
+            Type::Ref => OpRef::input_arg_ref(0),
+            Type::Int => OpRef::input_arg_int(0),
+            _ => unreachable!(),
+        };
+        let session = std::cell::RefCell::new(WalkSession::default());
+        let mut wc = WalkContext {
+            frame_state: WalkFrameState::new(WalkFrameStateData::default()),
+            inline_callee_consts: None,
+            fbw_mode: test_fbw_mode(),
+            session: &session,
+            registers_r: &RegisterBank::default(),
+            registers_i: &RegisterBank::default(),
+            registers_f: &RegisterBank::default(),
+            concrete_registers_i: &mut [],
+            descr_refs: &[],
+            raw_descrs: RawDescrPool::Global,
+            is_authoritative_executor: false,
+            trace_ctx: &mut tc,
+            is_top_level: false,
+            sub_jitcode_lookup: &no_sub_jitcodes,
+            entry_py_pc: EntryPyPc::Py(0),
+            outer_resume_marker_jit_pc: Some(0),
+            outer_jitcode_index: caller_index,
+            pending_guard_snapshot_error: None,
+            live_before_jit_pc: usize::MAX,
+            live_after_jit_pc: usize::MAX,
+        };
+        wc.trace_ctx.record_guard(OpCode::GuardNoException, &[]);
+        walker_capture_snapshot_for_last_guard_scoped(
+            &mut wc,
+            0,
+            GuardCaptureScope {
+                operator_tail_after_call: Some((
+                    tail,
+                    constructor_assembler_caller_frame(caller_index),
+                    answer,
+                )),
+                ..GuardCaptureScope::default()
+            },
+        )
+        .expect("tail exception snapshot");
+        let resume_position = wc
+            .trace_ctx
+            .ops()
+            .last()
+            .expect("exception guard")
+            .rd_resume_position();
+        let snapshot = wc
+            .trace_ctx
+            .get_snapshot(resume_position)
+            .expect("snapshot");
+        assert_eq!(snapshot.frames.len(), 2);
+        let section = &snapshot.frames[1];
+        assert_eq!(
+            section.jitcode_index as i32,
+            jitcode_index(tail).expect("tail")
+        );
+        assert_eq!(
+            section.pc as usize,
+            after_call_pc(tail).expect("after-call pc")
+        );
+        assert_eq!(section.boxes, vec![SnapshotTagged::Box(answer, ty)]);
+    }
+}
+
+#[test]
+fn len_tail_callback_has_random_effects() {
+    let effects = crate::operator_continuation::OperatorTail::Len.effect_info();
+    assert!(effects.has_random_effects());
+    assert!(effects.check_forces_virtual_or_virtualizable());
+}
+
 /// `capture_vable_shadow_stack_image` returns `None` when the virtualizable
 /// image is missing. The pre-inline admission must then decline so the walk
 /// takes the ordinary residual instead of entering the dunder.
