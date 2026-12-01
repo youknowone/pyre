@@ -2672,9 +2672,11 @@ pub unsafe fn w_module_dict_setitem_str_no_proxy(
 
 unsafe fn w_module_dict_setitem_str_internal(obj: PyObjectRef, key: &str, w_value: PyObjectRef) {
     // `ModuleDictStrategy.setitem_str` is a cell lookup plus `write_cell`.
-    // That arm allocates only through `malloc_typed_stable` and never runs
-    // user code, so it does not collect. The guard stays on the object-strategy
-    // arm, which wraps a new key or runs a str subclass `__eq__`/`__hash__`.
+    // `write_cell` / `VersionTag()` are no-collect nursery births
+    // (`malloc_typed_managed`). Dicttable reindex can collect
+    // (`alloc_typed_items_block`); `_setitem_str_cell_known` pins the
+    // value across those calls. The object-strategy arm still wraps a new
+    // key or runs a str subclass `__eq__`/`__hash__`.
     if w_module_dict_is_object_strategy(obj) {
         lock_dict_refs!(_module_guard, obj, w_value);
         // Module-dict storage is Box-immortal, reached only by the
@@ -2723,6 +2725,12 @@ unsafe fn w_module_dict_setitem_str_module_strategy(
     w_value: PyObjectRef,
 ) {
     let strategy = w_module_dict_module_strategy_mut(obj);
+    // In-place `write_cell` allocates nothing (`celldict.py`). Pinning
+    // `w_value` here would residualise `pin_root` into every STORE_GLOBAL
+    // the JIT looks inside. The allocating StoreBare/Replace arm of
+    // `_setitem_str_cell_known` pins the value across `mutated` /
+    // `_ll_malloc_entries`. A nursery Function in a compiled loop is a
+    // `load_from_gc_table` constant (`rewrite.py` `remove_constptr`).
     crate::with_roots!(obj => strategy.setitem_str(obj, key, w_value));
 }
 
@@ -4425,10 +4433,12 @@ pub unsafe fn w_dict_setitem_str_hashed(
     value: PyObjectRef,
 ) {
     // STORE_NAME / STORE_GLOBAL on a module dict still in
-    // `ModuleDictStrategy`. That arm is `setitem_str` → `write_cell` and
-    // does not collect, so the guard would root operands nothing moves.
-    // Every other strategy, including a module dict after
-    // `switch_to_object_strategy`, can run user code and keeps the guard.
+    // `ModuleDictStrategy`. `write_cell` / `VersionTag()` are no-collect
+    // nursery births; dicttable reindex can collect
+    // (`alloc_typed_items_block`). `_setitem_str_cell_known` pins the
+    // value. The generic arm keeps `lock_dict_refs!` because a non-module
+    // strategy (and a module dict after `switch_to_object_strategy`) can
+    // run user `__eq__` / `__hash__`.
     if is_module_dict(obj) && !w_module_dict_is_object_strategy(obj) {
         let _ = hash;
         w_module_dict_setitem_str_module_strategy(obj, key, value);

@@ -3161,23 +3161,9 @@ pub(crate) fn init_memoryview_type(ns: PyObjectRef) {
             crate::gateway::make_builtin_function_with_arity_and_doc(name, f, 1, doc),
         );
     }
-    // Nothing references the two classmethod carriers until they are wrapped
-    // and stored, several allocations later.  A function does not move, so one
-    // pin apiece keeps them from being swept and the words stay usable.
-    let class_getitem = make_builtin_function(
-        "__class_getitem__",
-        crate::_pypy_generic_alias::generic_alias_class_getitem,
-    );
-    let class_getitem = pyre_object::gc_roots::pin_root(class_getitem);
-    let from_flags = make_builtin_function_with_arity("_from_flags", memoryview_from_flags, 3);
-    let from_flags = pyre_object::gc_roots::pin_root(from_flags);
-    unsafe {
-        crate::function::fset_func_text_signature(class_getitem, w_str_new("($type, object, /)"));
-        crate::function::fset_func_text_signature(
-            from_flags,
-            w_str_new("($type, /, object, flags)"),
-        );
-    }
+    // `function_set_text_signature` / `w_classmethod_new` pin the newborn
+    // Function across `w_str_new` and the classmethod malloc
+    // (`gateway.py GatewayCache.build` / `framework.py push_roots`).
     type_ns_store(
         ns_slot,
         "__buffer__",
@@ -3195,12 +3181,21 @@ pub(crate) fn init_memoryview_type(ns: PyObjectRef) {
     type_ns_store(
         ns_slot,
         "__class_getitem__",
-        pyre_object::function::w_classmethod_new(class_getitem),
+        pyre_object::function::w_classmethod_new(crate::gateway::function_set_text_signature(
+            make_builtin_function(
+                "__class_getitem__",
+                crate::_pypy_generic_alias::generic_alias_class_getitem,
+            ),
+            Some("($type, object, /)"),
+        )),
     );
     type_ns_store(
         ns_slot,
         "_from_flags",
-        pyre_object::function::w_classmethod_new(from_flags),
+        pyre_object::function::w_classmethod_new(crate::gateway::function_set_text_signature(
+            make_builtin_function_with_arity("_from_flags", memoryview_from_flags, 3),
+            Some("($type, /, object, flags)"),
+        )),
     );
     type_ns_store(
         ns_slot,
@@ -3325,7 +3320,7 @@ pub(crate) fn init_memoryview_type(ns: PyObjectRef) {
             pyre_object::w_dict_getitem_str(pyre_object::gc_roots::shadow_stack_get(ns_slot), name)
         }
         .expect("memoryview TypeDef callable was just installed");
-        unsafe { crate::function::fset_func_text_signature(function, w_str_new(text_signature)) };
+        let _ = crate::gateway::function_set_text_signature(function, Some(text_signature));
     }
 }
 
@@ -3334,6 +3329,9 @@ pub(crate) fn init_memoryview_type(ns: PyObjectRef) {
 /// are the public `builtins` signatures, which take precedence when
 /// PyPy 3.11's generated signature differs.
 fn install_builtin_text_signatures(ns: PyObjectRef) {
+    let _roots = pyre_object::gc_roots::push_roots();
+    let ns_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(ns);
     const SIGNATURES: &[(&str, &str)] = &[
         (
             "__import__",
@@ -3396,11 +3394,9 @@ fn install_builtin_text_signatures(ns: PyObjectRef) {
     ];
 
     for &(name, signature) in SIGNATURES {
-        let function = crate::module_ns_get(ns, name)
+        let function = crate::module_ns_get(pyre_object::gc_roots::shadow_stack_get(ns_slot), name)
             .unwrap_or_else(|| panic!("missing builtin function {name}"));
-        unsafe {
-            crate::function::fset_func_text_signature(function, w_str_new(signature));
-        }
+        let _ = crate::gateway::function_set_text_signature(function, Some(signature));
     }
 
     // CPython's getset descriptor exposes a real `None` for builtins whose
@@ -3416,7 +3412,7 @@ fn install_builtin_text_signatures(ns: PyObjectRef) {
         "next",
         "vars",
     ] {
-        let function = crate::module_ns_get(ns, name)
+        let function = crate::module_ns_get(pyre_object::gc_roots::shadow_stack_get(ns_slot), name)
             .unwrap_or_else(|| panic!("missing builtin function {name}"));
         unsafe {
             crate::function::fset_func_text_signature(function, w_none());
