@@ -19,6 +19,7 @@ pub use dispatch::{
 pub use dispatch::{eval_binop_f, eval_binop_i, eval_float_cmp, eval_unary_f, eval_unary_i};
 pub use frame::{MIFrame, MIFrameStack};
 
+use std::rc::Rc;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -152,7 +153,8 @@ use crate::warmstate::{HotResult, WarmEnterState};
 use majit_ir::descr::DescrRef;
 use majit_ir::forwarding::ForwardingHost;
 use majit_ir::{
-    Const, FailDescr, GcRef, InputArg, InputArgRc, Op, OpCode, OpRc, OpRef, Type, Value,
+    CompileArena, Const, FailDescr, GcRef, InputArg, InputArgRc, Op, OpCode, OpRc, OpRef, Type,
+    Value,
 };
 
 use crate::blackhole::ExceptionState;
@@ -854,12 +856,14 @@ pub(crate) fn snapshot_tagged_to_box(tagged: &crate::recorder::SnapshotTagged) -
 fn prepare_retrace_snapshot(
     mut trace: crate::history::TreeLoop,
     roots: &mut crate::optimizeopt::CompileLiveOpRoots,
+    arena: &Rc<CompileArena>,
 ) -> crate::history::TreeLoop {
     // `TraceIterator::next` re-interns each source value. The reminted
     // ops are a second holder; publish that vec before `next` can collect.
     let _src = roots.publish_tree_loop(&mut trace);
     let (ops, reminted_inputargs, cache) = {
-        let mut iter = crate::opencoder::TraceIterator::new_with_inputargs(
+        let mut iter = crate::opencoder::TraceIterator::new_with_inputargs_in(
+            Rc::clone(arena),
             &trace.ops,
             0,
             trace.ops.len(),
@@ -1285,7 +1289,7 @@ mod byte_snapshot_map_tests {
         rec.set_last_guard_op_resume_position(id1);
 
         let live = rec.inputargs().to_vec();
-        let (ops, _inputargs, cache) = rec.get_iter_for_optimizer(&live, 10).unwrap();
+        let (ops, _inputargs, cache, _arena) = rec.get_iter_for_optimizer(&live, 10).unwrap();
         let guard = ops.iter().rev().find(|op| op.opcode.is_guard()).unwrap();
         assert_eq!(guard.rd_resume_position(), id1);
 
@@ -1491,6 +1495,7 @@ struct PreparedBridgeTrace {
     /// `None` on the `Vec<Op>` recorder, whose snapshots were already
     /// rewritten into `snapshot_boxes`.
     byte_unique_cache: Option<Vec<Option<Operand>>>,
+    arena: Rc<CompileArena>,
 }
 
 #[cfg(feature = "jit-audits")]
@@ -1734,6 +1739,7 @@ fn prepare_bridge_trace_from_owned(
         snapshot_frame_pcs,
         pending_bridge_rd,
         runtime_boxes,
+        CompileArena::new(),
     )
 }
 
@@ -1815,7 +1821,7 @@ fn prepare_bridge_from_byte_recorder(
     // the dead Ref (`make_equal_to` Box.type on compile_bridge).
     #[cfg(feature = "jit-audits")]
     next_audit_prepare_generation();
-    let (ops, reminted_inputargs, cache) =
+    let (ops, reminted_inputargs, cache, arena) =
         recorder.get_iter_for_optimizer(bridge_inputargs, bridge_inputarg_base)?;
     Some(finish_prepared_bridge(
         ops,
@@ -1829,6 +1835,7 @@ fn prepare_bridge_from_byte_recorder(
         snapshot_frame_pcs,
         pending_bridge_rd,
         runtime_boxes,
+        arena,
     ))
 }
 
@@ -1844,6 +1851,7 @@ fn finish_prepared_bridge(
     snapshot_frame_pcs: SnapshotFramePcs,
     pending_bridge_rd: Option<PendingBridgeRd>,
     runtime_boxes: Vec<Operand>,
+    arena: Rc<CompileArena>,
 ) -> PreparedBridgeTrace {
     let snapshot_boxes = translate_trace_iter_box_map(snapshot_boxes, &cache);
     let snapshot_vable_boxes = translate_trace_iter_box_map(snapshot_vable_boxes, &cache);
@@ -1871,6 +1879,7 @@ fn finish_prepared_bridge(
         pending_bridge_rd,
         runtime_boxes,
         byte_unique_cache: keep_unique_cache.then_some(cache),
+        arena,
     }
 }
 
@@ -1900,7 +1909,9 @@ where
     // RPython allocates fresh InputArg / ResOperation objects before
     // optimize_bridge() consumes the trace; majit's analogue is a fresh
     // TraceIterator walk with `start_fresh = bridge_inputarg_base`.
-    let mut iter = crate::opencoder::TraceIterator::new_with_inputargs(
+    let arena = CompileArena::new();
+    let mut iter = crate::opencoder::TraceIterator::new_with_inputargs_in(
+        Rc::clone(&arena),
         bridge_ops,
         0,
         bridge_ops.len(),
@@ -1976,6 +1987,7 @@ where
         pending_bridge_rd,
         runtime_boxes,
         byte_unique_cache: None,
+        arena,
     }
 }
 
@@ -2212,6 +2224,18 @@ pub struct PartialTrace {
     pub(crate) ops: Vec<majit_ir::OpRc>,
     /// Inputargs from the partial trace.
     pub(crate) inputargs: Vec<InputArgRc>,
+    /// Keepalive for `compile.py compile_retrace` `partial_trace` boxes.
+    pub(crate) arena: Rc<CompileArena>,
+}
+
+impl PartialTrace {
+    pub fn new(ops: Vec<majit_ir::OpRc>, inputargs: Vec<InputArgRc>) -> Self {
+        Self {
+            ops,
+            inputargs,
+            arena: CompileArena::new(),
+        }
+    }
 }
 
 /// The meta-tracing JIT engine.
@@ -11573,7 +11597,11 @@ impl<M: Clone> MetaInterp<M> {
                 ops.len()
             );
         }
-        self.partial_trace = Some(PartialTrace { ops, inputargs });
+        self.partial_trace = Some(PartialTrace {
+            ops,
+            inputargs,
+            arena: Rc::clone(&exported_state.arena),
+        });
         // pyjitpl.py:2410: self.retracing_from = self.potential_retrace_position
         self.retracing_from = self.potential_retrace_position;
         if !exported_state.has_shadow_roots() {
@@ -11863,7 +11891,9 @@ impl<M: Clone> MetaInterp<M> {
             // `inputargs[i].get_position()`, then `next` rewrites ops and
             // snapshots onto the fresh boxes. The unroll phases walk that
             // rewritten trace with a dense `TraceIterator::new`.
-            let trace = prepare_retrace_snapshot(trace, &mut self.compile_live_op_roots);
+            // Same compile arena as the export (`compile.py compile_retrace`).
+            let trace =
+                prepare_retrace_snapshot(trace, &mut self.compile_live_op_roots, &partial.arena);
             // Seed the retrace optimizer's `input_ops` directly. Retrace runs
             // no Phase 1, so the recorder ops carry no `_forwarded`, and
             // `trace.ops` (non-cut) are the recorder `Rc<Op>` themselves. Cut
@@ -16702,6 +16732,7 @@ impl<M: Clone> MetaInterp<M> {
             pending_bridge_rd,
             runtime_boxes: prepared_runtime_boxes,
             byte_unique_cache,
+            arena,
         } = prepared;
         // `TreeLoop::from_oprc` preserves the TraceIterator identities rather
         // than wrapping a second copy of every operation.  The inputargs on
@@ -16727,6 +16758,7 @@ impl<M: Clone> MetaInterp<M> {
         let bridge_runtime_boxes = prepared_runtime_boxes.as_slice();
 
         let mut optimizer = self.make_optimizer();
+        optimizer.arena = arena;
         optimizer.all_descrs = self.staticdata.all_descrs().lock().clone();
         let mut constants = bridge_constants;
         optimizer.call_pure_results = bridge_call_pure_results;
@@ -31678,10 +31710,7 @@ mod tests {
             ],
             10,
         );
-        meta.partial_trace = Some(PartialTrace {
-            ops: vec![OpRc::new(op)],
-            inputargs: Vec::new(),
-        });
+        meta.partial_trace = Some(PartialTrace::new(vec![OpRc::new(op)], Vec::new()));
 
         meta.walk_partial_trace_refs(|slot| {
             if slot.0 == 0x97_0000_4000 {
@@ -31712,10 +31741,7 @@ mod tests {
             Operand::from_opref(OpRef::const_ptr(GcRef(0x7000))),
             Operand::from_opref(OpRef::const_int(123)),
         ]);
-        meta.partial_trace = Some(PartialTrace {
-            ops: vec![OpRc::new(guard)],
-            inputargs: Vec::new(),
-        });
+        meta.partial_trace = Some(PartialTrace::new(vec![OpRc::new(guard)], Vec::new()));
 
         meta.walk_partial_trace_refs(|slot| {
             if slot.0 == 0x7000 {
@@ -37561,10 +37587,7 @@ mod tests {
             meta.has_compiled_targets(green_key.get_uhash()),
             "the fall-through compile_loop would give this key up"
         );
-        meta.partial_trace = Some(PartialTrace {
-            ops: Vec::new(),
-            inputargs: Vec::new(),
-        });
+        meta.partial_trace = Some(PartialTrace::new(Vec::new(), Vec::new()));
         meta.retracing_from = Some(start);
         let before = meta.trace_ctx().unwrap().current_merge_points.len();
         let jump_boxes = jump_boxes_from_recorder(&mut meta, &[OpRef::input_arg_int(0)]);
@@ -37635,10 +37658,7 @@ mod tests {
             meta.warm_state_for_driver(0)
                 .attach_procedure_to_interp_for_key(__p, __l, token)
         });
-        meta.partial_trace = Some(PartialTrace {
-            ops: Vec::new(),
-            inputargs: Vec::new(),
-        });
+        meta.partial_trace = Some(PartialTrace::new(Vec::new(), Vec::new()));
         meta.retracing_from = Some(start);
         meta.exported_state = Some(crate::optimizeopt::unroll::ExportedState::new(
             Vec::new(),
@@ -37746,10 +37766,7 @@ mod tests {
                 .resolve_cell_key(hash, || closed.clone()),
             minted
         );
-        meta.partial_trace = Some(PartialTrace {
-            ops: Vec::new(),
-            inputargs: Vec::new(),
-        });
+        meta.partial_trace = Some(PartialTrace::new(Vec::new(), Vec::new()));
         meta.retracing_from = Some(meta.trace_ctx().unwrap().current_merge_points[0].position);
         let jump_boxes = jump_boxes_from_recorder(&mut meta, &[OpRef::input_arg_int(0)]);
         let outcome = meta.compile_loop(&jump_boxes);
@@ -37846,10 +37863,7 @@ mod tests {
                 vec![majit_ir::GreenType::Int],
             ));
         }
-        meta.partial_trace = Some(PartialTrace {
-            ops: Vec::new(),
-            inputargs: Vec::new(),
-        });
+        meta.partial_trace = Some(PartialTrace::new(Vec::new(), Vec::new()));
         meta.retracing_from = Some(meta.trace_ctx().unwrap().current_merge_points[0].position);
         let jump_boxes = jump_boxes_from_recorder(&mut meta, &[OpRef::input_arg_int(0)]);
         let outcome = meta.compile_loop(&jump_boxes);
@@ -37887,7 +37901,8 @@ mod tests {
         let (inputargs, ops) = rec.clone_materialized_parts();
         let trace = crate::history::TreeLoop::from_oprc(inputargs, ops, Vec::new());
         let mut roots = crate::optimizeopt::CompileLiveOpRoots::default();
-        let prepared = prepare_retrace_snapshot(trace, &mut roots);
+        let arena = CompileArena::new();
+        let prepared = prepare_retrace_snapshot(trace, &mut roots, &arena);
         assert_eq!(
             prepared.ops[0].arg(1).to_opref(),
             prepared.inputargs[1].opref(),

@@ -13,8 +13,11 @@
 /// `pyjitpl.py+ self.history.record2(...)`.
 use crate::opencoder::{Box as OcBox, TraceRecordBuffer};
 use majit_ir::operand::Operand;
-use majit_ir::{DescrRef, GcRef, InputArg, InputArgRc, Op, OpCode, OpRc, OpRef, Type, Value};
+use majit_ir::{
+    CompileArena, DescrRef, GcRef, InputArg, InputArgRc, Op, OpCode, OpRc, OpRef, Type, Value,
+};
 use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 /// Compact stand-in for `history.py FrontendOp` while the live recorder
 /// writes `TraceRecordBuffer` bytes. The 240-byte `Op` is materialized
@@ -1649,7 +1652,12 @@ impl Trace {
         &self,
         live_inputargs: &[A],
         start_fresh: u32,
-    ) -> Option<(Vec<OpRc>, Vec<InputArgRc>, Vec<Option<Operand>>)> {
+    ) -> Option<(
+        Vec<OpRc>,
+        Vec<InputArgRc>,
+        Vec<Option<Operand>>,
+        Rc<CompileArena>,
+    )> {
         let trb = self.trb.as_ref()?;
         // ByteTraceIter still seeds from `InputArg` (opencoder Trace.inputargs).
         // Types and values come off the same InputArgRc boxes. `start_fresh`
@@ -1665,7 +1673,9 @@ impl Trace {
                 plain
             })
             .collect();
-        let mut iter = crate::opencoder::ByteTraceIter::new_with_inputargs(
+        let arena = CompileArena::new();
+        let mut iter = crate::opencoder::ByteTraceIter::new_with_inputargs_in(
+            Rc::clone(&arena),
             trb,
             trb._start as usize,
             trb._pos,
@@ -1709,7 +1719,7 @@ impl Trace {
             }
         }
 
-        Some((ops, iter.inputargs, iter._cache))
+        Some((ops, iter.inputargs, iter._cache, arena))
     }
 
     /// Register an input argument of the given type.
@@ -3511,7 +3521,7 @@ mod tests {
         rec.set_last_op_resume_position(4);
         rec.close_loop(&[add]);
         let live = rec.live_inputargs_cloned();
-        let (ops, reminted, cache) = rec
+        let (ops, reminted, cache, _arena) = rec
             .get_iter_for_optimizer(&live, 1000)
             .expect("byte buffer");
         assert_eq!(

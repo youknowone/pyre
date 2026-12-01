@@ -33,8 +33,9 @@
 /// into a `ShortPreamble` that is stored alongside the compiled loop.
 use indexmap::{IndexMap, IndexSet};
 use majit_ir::operand::Operand;
-use majit_ir::{GcRef, Op, OpCode, OpRc, OpRef};
+use majit_ir::{CompileArena, GcRef, Op, OpCode, OpRc, OpRef};
 use rustc_hash::FxBuildHasher;
+use std::rc::Rc;
 
 type FxIndexMap<K, V> = IndexMap<K, V, FxBuildHasher>;
 type FxIndexSet<K> = IndexSet<K, FxBuildHasher>;
@@ -96,6 +97,8 @@ pub struct ShortPreamble {
     /// Used by inline_short_preamble to propagate PtrInfo to jump_args
     /// so guards added by use_box are eliminated as redundant.
     pub inputarg_infos: Vec<Option<crate::optimizeopt::info::PtrInfo>>,
+    /// Keepalive for `history.py TargetToken.short_preamble` boxes.
+    pub arena: Rc<CompileArena>,
 }
 
 impl ShortPreamble {
@@ -109,6 +112,7 @@ impl ShortPreamble {
             exported_state: None,
             constants: majit_ir::ConstMap::default(),
             inputarg_infos: Vec::new(),
+            arena: CompileArena::new(),
         }
     }
 
@@ -279,6 +283,7 @@ impl CollectedShortPreambleBuilder {
             exported_state,
             constants: majit_ir::ConstMap::default(),
             inputarg_infos: Vec::new(),
+            arena: CompileArena::new(),
         }
     }
 }
@@ -1240,6 +1245,7 @@ impl CollectedExtendedShortPreambleBuilder {
             exported_state,
             constants: majit_ir::ConstMap::default(),
             inputarg_infos: Vec::new(),
+            arena: CompileArena::new(),
         }
     }
 }
@@ -2053,6 +2059,7 @@ fn build_short_preamble_struct_from_ops(
         exported_state: None,
         constants,
         inputarg_infos: Vec::new(),
+        arena: CompileArena::new(),
     }
 }
 
@@ -3169,6 +3176,7 @@ pub(crate) fn extract_short_preamble(peeled_ops: &[Op]) -> ShortPreamble {
         exported_state: None,
         constants: majit_ir::ConstMap::default(),
         inputarg_infos: Vec::new(),
+        arena: CompileArena::new(),
     }
 }
 
@@ -4707,6 +4715,7 @@ mod tests {
             exported_state: None,
             constants: majit_ir::ConstMap::default(),
             inputarg_infos: Vec::new(),
+            arena: CompileArena::new(),
         };
         let mut ctx = crate::optimizeopt::OptContext::new(128);
 
@@ -4858,6 +4867,7 @@ mod tests {
             exported_state: None,
             constants: majit_ir::ConstMap::default(),
             inputarg_infos: Vec::new(),
+            arena: CompileArena::new(),
         };
         let label_args = vec![i0.clone(), call_prod.res.clone()];
         assert!(

@@ -30,7 +30,7 @@ pub const ENABLE_ALL_OPTS: &str = "intbounds:rewrite:virtualize:string:pure:earl
 /// Translated from rpython/jit/metainterp/optimizeopt/optimizer.py.
 /// Chains multiple optimization passes and drives operations through them.
 use majit_ir::operand::Operand;
-use majit_ir::{DescrRef, Op, OpCode, OpRc, OpRef, Type};
+use majit_ir::{CompileArena, DescrRef, Op, OpCode, OpRc, OpRef, Type};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -344,6 +344,10 @@ pub struct Optimizer {
     pub supports_efficient_uint_mul_high: bool,
     /// optimizer.py Optimizer.jitdriver_sd
     pub jitdriver_sd: usize,
+    /// Per-compile keepalive (`opencoder.py TraceIterator` `cls()` boxes;
+    /// `compile.py compile_retrace` / `history.py TargetToken.short_preamble`
+    /// hold clones).
+    pub arena: Rc<CompileArena>,
     passes: Vec<Rc<dyn Optimization>>,
     pub pureop_historylength: usize,
     /// Final num_inputs after optimization (may increase if virtualizable
@@ -1361,6 +1365,7 @@ impl Optimizer {
         Optimizer {
             supports_efficient_uint_mul_high: true,
             jitdriver_sd: 0,
+            arena: CompileArena::new(),
             passes: Vec::new(),
             pureop_historylength: crate::jit::PARAMETERS.pureop_historylength as usize,
             final_num_inputs: 0,
@@ -1422,12 +1427,14 @@ impl Optimizer {
         inputarg_base: u32,
         start_next_pos: u32,
     ) -> OptContext {
-        OptContext::with_num_inputs_and_start_pos(
+        let mut ctx = OptContext::with_num_inputs_and_start_pos(
             estimated_ops,
             num_inputs,
             inputarg_base,
             start_next_pos,
-        )
+        );
+        ctx.arena = Rc::clone(&self.arena);
+        ctx
     }
 
     /// Record a CALL_PURE result for cross-iteration constant folding.

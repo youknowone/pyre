@@ -4,8 +4,9 @@
 #[cfg(test)]
 use majit_ir::OPCODE_COUNT;
 use majit_ir::operand::Operand;
-use majit_ir::{InputArg, OpCode, OpRc, OpRef, Type, Value};
+use majit_ir::{CompileArena, InputArg, OpCode, OpRc, OpRef, Type, Value};
 use smallvec::SmallVec;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 #[path = "trace_bufs.rs"]
@@ -509,6 +510,8 @@ pub struct TraceIterator<'a, T = majit_ir::OpRc> {
     /// the same trace produce disjoint OpRef ranges by passing different
     /// `start_fresh` values.
     pub _fresh: u32,
+    /// Keepalive for `opencoder.py TraceIterator` `cls()` boxes.
+    arena: Rc<CompileArena>,
 }
 
 impl<T> BaseTrace for TraceIterator<'_, T> where T: std::borrow::Borrow<majit_ir::Op> {}
@@ -534,12 +537,33 @@ where
         inputarg_types: &[majit_ir::Type],
         start_fresh: u32,
     ) -> Self {
+        Self::new_in(
+            CompileArena::new(),
+            trace,
+            start,
+            end,
+            force_inputargs,
+            inputarg_types,
+            start_fresh,
+        )
+    }
+
+    pub fn new_in(
+        arena: Rc<CompileArena>,
+        trace: &'a [T],
+        start: usize,
+        end: usize,
+        force_inputargs: Option<&[OpRef]>,
+        inputarg_types: &[majit_ir::Type],
+        start_fresh: u32,
+    ) -> Self {
         let dense_positions: Vec<OpRef> = inputarg_types
             .iter()
             .enumerate()
             .map(|(position, &tp)| OpRef::input_arg_typed(position as u32, tp))
             .collect();
         Self::new_with_input_layout(
+            arena,
             trace,
             start,
             end,
@@ -566,11 +590,32 @@ where
         inputargs: &[impl AsRef<InputArg>],
         start_fresh: u32,
     ) -> Self {
+        Self::new_with_inputargs_in(
+            CompileArena::new(),
+            trace,
+            start,
+            end,
+            force_inputargs,
+            inputargs,
+            start_fresh,
+        )
+    }
+
+    pub fn new_with_inputargs_in(
+        arena: Rc<CompileArena>,
+        trace: &'a [T],
+        start: usize,
+        end: usize,
+        force_inputargs: Option<&[OpRef]>,
+        inputargs: &[impl AsRef<InputArg>],
+        start_fresh: u32,
+    ) -> Self {
         let inputarg_types: Vec<majit_ir::Type> =
             inputargs.iter().map(|arg| arg.as_ref().tp.get()).collect();
         let inputarg_positions: Vec<OpRef> =
             inputargs.iter().map(|arg| arg.as_ref().opref()).collect();
         Self::new_with_input_layout(
+            arena,
             trace,
             start,
             end,
@@ -582,6 +627,7 @@ where
     }
 
     fn new_with_input_layout(
+        arena: Rc<CompileArena>,
         trace: &'a [T],
         start: usize,
         end: usize,
@@ -634,6 +680,7 @@ where
                     });
                     let r = InputArg::from_type_rc(tp, _fresh);
                     _fresh += 1;
+                    arena.adopt_inputarg(&r);
                     r
                 })
                 .collect();
@@ -654,6 +701,7 @@ where
                 .map(|&tp| {
                     let r = InputArg::from_type_rc(tp, _fresh);
                     _fresh += 1;
+                    arena.adopt_inputarg(&r);
                     r
                 })
                 .collect();
@@ -676,6 +724,7 @@ where
             start_index: start as u32,
             end,
             _fresh,
+            arena,
         }
     }
 
@@ -895,6 +944,7 @@ where
             res.pos().set(src.pos().get());
         }
         let res = OpRc::new(res);
+        self.arena.adopt_op(&res);
         // opencoder.py `self._cache[self._index] = res` — cache
         // the fresh op OBJECT itself so later references resolve to the
         // same identity.
@@ -1010,6 +1060,8 @@ pub(crate) struct ByteTraceIter<'a> {
     /// Majit-specific fresh OpRef counter (same role as
     /// `TraceIterator::_fresh` on the legacy walker).
     pub _fresh: u32,
+    /// Keepalive for `opencoder.py TraceIterator` `cls()` boxes.
+    arena: Rc<CompileArena>,
 }
 
 impl<'a> ByteTraceIter<'a> {
@@ -1046,6 +1098,24 @@ impl<'a> ByteTraceIter<'a> {
         live_inputargs: &[A],
         start_fresh: u32,
     ) -> Self {
+        Self::new_with_inputargs_in(
+            CompileArena::new(),
+            trace,
+            start,
+            end,
+            live_inputargs,
+            start_fresh,
+        )
+    }
+
+    pub(crate) fn new_with_inputargs_in<A: AsRef<InputArg>>(
+        arena: Rc<CompileArena>,
+        trace: &'a TraceRecordBuffer,
+        start: usize,
+        end: usize,
+        live_inputargs: &[A],
+        start_fresh: u32,
+    ) -> Self {
         let cache_size = (trace._index as usize).max(trace.max_num_inputargs as usize);
         let mut _cache: Vec<Option<Operand>> = vec![None; cache_size];
         // `_cache` is keyed by original `_index` (`get_position()`). The
@@ -1062,6 +1132,7 @@ impl<'a> ByteTraceIter<'a> {
                 if let Some(value) = ia.get_value() {
                     r.set_value(value);
                 }
+                arena.adopt_inputarg(&r);
                 r
             })
             .collect();
@@ -1084,6 +1155,7 @@ impl<'a> ByteTraceIter<'a> {
             _index: start as u32,
             start_index: start as u32,
             _fresh,
+            arena,
         }
     }
 
@@ -1105,6 +1177,7 @@ impl<'a> ByteTraceIter<'a> {
         index: u32,
         inputarg_templates: &[OpRef],
     ) -> Self {
+        let arena = CompileArena::new();
         let cache_size = (trace._index as usize).max(trace.max_num_inputargs as usize);
         let mut _cache: Vec<Option<Operand>> = vec![None; cache_size];
         let mut inputargs: Vec<majit_ir::InputArgRc> = Vec::with_capacity(inputarg_templates.len());
@@ -1130,6 +1203,7 @@ impl<'a> ByteTraceIter<'a> {
             });
             let fresh_ia = InputArg::from_type_rc(tp, _fresh);
             _fresh += 1;
+            arena.adopt_inputarg(&fresh_ia);
             let slot = template.raw() as usize;
             if slot >= _cache.len() {
                 _cache.resize(slot + 1, None);
@@ -1149,6 +1223,7 @@ impl<'a> ByteTraceIter<'a> {
             _index: index,
             start_index: index,
             _fresh,
+            arena,
         }
     }
 
@@ -1353,6 +1428,7 @@ impl<'a> Iterator for ByteTraceIter<'a> {
         // fresh op IS the cached box object, so a later TAGBOX arg binds
         // to this exact `Rc` (`from_bound_op` → `Operand::Op`).
         let op: majit_ir::OpRc = OpRc::new(op);
+        self.arena.adopt_op(&op);
         // opencoder.py combine_uint — cache non-void result at `_index`, bump.
         if ty != Type::Void {
             let slot = self._index as usize;
@@ -4003,6 +4079,47 @@ mod tests {
         let finish = iter.next().unwrap();
         assert_eq!(finish.arg(0).to_opref(), iop(3));
         assert!(iter.done());
+    }
+
+    #[test]
+    fn compile_arena_holds_iterator_minted_ops() {
+        // `opencoder.py TraceIterator` `cls()` boxes stay reachable through
+        // the compile arena after the walk drops.
+        let ops = vec![
+            op_at(2, majit_ir::OpCode::IntAdd, &[iarg(0), iarg(1)]),
+            majit_ir::Op::new(majit_ir::OpCode::Jump, &[box_arg_operand(iop(2))]),
+        ];
+        let inputarg_types = vec![majit_ir::Type::Int; 2];
+        let ops: Vec<majit_ir::OpRc> = ops.into_iter().map(OpRc::new).collect();
+        let arena = CompileArena::new();
+        let mut iter = TraceIterator::new_in(
+            Rc::clone(&arena),
+            &ops,
+            0,
+            ops.len(),
+            None,
+            &inputarg_types,
+            0,
+        );
+        let mut yielded = Vec::new();
+        while let Some(op) = iter.next() {
+            yielded.push(op);
+        }
+        assert_eq!(arena.op_count(), yielded.len());
+        for op in &yielded {
+            assert!(arena.holds_op(op));
+        }
+        for ia in &iter.inputargs {
+            assert!(arena.holds_inputarg(ia));
+        }
+        let kept = OpRc::clone(&yielded[0]);
+        drop(iter);
+        drop(yielded);
+        assert!(arena.holds_op(&kept));
+        assert!(
+            OpRc::strong_count(&kept) >= 2,
+            "CompileArena keepalive holds the minted op"
+        );
     }
 
     #[test]

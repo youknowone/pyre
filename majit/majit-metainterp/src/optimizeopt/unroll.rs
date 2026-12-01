@@ -1,5 +1,5 @@
 use majit_ir::operand::Operand;
-use majit_ir::{DescrRef, GcRef, Op, OpCode, OpRc, OpRef, Type, Value};
+use majit_ir::{CompileArena, DescrRef, GcRef, Op, OpCode, OpRc, OpRef, Type, Value};
 /// Loop unrolling pass (peel one iteration).
 ///
 /// Detects loops ending with a `Jump` back-edge and peels one iteration:
@@ -20,6 +20,7 @@ use majit_ir::{DescrRef, GcRef, Op, OpCode, OpRc, OpRef, Type, Value};
 /// OpRefs in the peeled iteration are remapped to new positions so they
 /// don't collide with the original ops.
 use std::cell::RefCell;
+use std::rc::Rc;
 
 use crate::history::TargetToken;
 use crate::optimizeopt::{
@@ -902,6 +903,13 @@ impl UnrollOptimizer {
         let _input_ops_root = self.publish_ops_span(ops);
         // compile.py: if imported_state is pre-set (compile_retrace path),
         // skip Phase 1 and go directly to Phase 2 with the imported state.
+        // Retrace / peel phase 2 append to this same arena
+        // (`unroll.py import_state`, `compile.py compile_retrace`).
+        let arena = self
+            .imported_state
+            .as_ref()
+            .map(|s| Rc::clone(&s.arena))
+            .unwrap_or_else(CompileArena::new);
         let (mut exported_state, consts_p1, p1_ops, p1_ops_in_for_p2) = if let Some(pre_imported) =
             self.imported_state.take()
         {
@@ -936,6 +944,7 @@ impl UnrollOptimizer {
             opt_p1.all_descrs = std::mem::take(&mut self.all_descrs);
             opt_p1.callinfocollection = self.callinfocollection.clone();
             self.pin_inner_optimizer(&mut opt_p1);
+            opt_p1.arena = Rc::clone(&arena);
             opt_p1.snapshot_boxes = self.snapshot_boxes.clone();
             opt_p1.snapshot_frame_sizes = self.snapshot_frame_sizes.clone();
             opt_p1.snapshot_vable_boxes = self.snapshot_vable_boxes.clone();
@@ -982,7 +991,8 @@ impl UnrollOptimizer {
             // `Vec<OpRc>` would allocate a second copy of every op that
             // nothing reads (the iterator caches the op it mints, not its
             // source).
-            let mut p1_iter = crate::opencoder::TraceIterator::new(
+            let mut p1_iter = crate::opencoder::TraceIterator::new_in(
+                Rc::clone(&arena),
                 ops,
                 0,
                 ops.len(),
@@ -1127,6 +1137,7 @@ impl UnrollOptimizer {
                         partial_trace_inputargs: Vec::new(),
                         partial_trace_operations: Vec::new(),
                         short_box_producer_roots: Vec::new(),
+                        arena: Rc::clone(&state.arena),
                         rooted_refs: Vec::new(),
                         rooted_const_ptr_slots: Vec::new(),
                         const_ptr_root: None,
@@ -1223,6 +1234,7 @@ impl UnrollOptimizer {
         opt_p2.all_descrs = std::mem::take(&mut self.all_descrs);
         opt_p2.callinfocollection = self.callinfocollection.clone();
         self.pin_inner_optimizer(&mut opt_p2);
+        opt_p2.arena = Rc::clone(&arena);
         // Phase 2 (peeled-loop pass) runtime value seed.
         // The remap is deferred until after the Phase 2 `TraceIterator`
         // builds its `_cache`, because both inputargs AND body op results
@@ -1335,7 +1347,8 @@ impl UnrollOptimizer {
             self.trace_inputargs.iter().map(Operand::type_).collect();
         // Fed straight to `TraceIterator` (a `Borrow<Op>` slice); `next` mints
         // the fresh per-op copy, so a pre-wrap would only duplicate it.
-        let mut iter = crate::opencoder::TraceIterator::new(
+        let mut iter = crate::opencoder::TraceIterator::new_in(
+            Rc::clone(&arena),
             ops,
             0,
             ops.len(),
@@ -1755,6 +1768,7 @@ impl UnrollOptimizer {
             }
             initial_sp.inputarg_infos = infos;
         }
+        initial_sp.arena = Rc::clone(&opt_p2.arena);
         let opt_unroll = OptUnroll::new();
         let (target_token, short_preamble_producer) = opt_unroll.finalize_short_preamble(
             self.target_tokens.len() as u64,
@@ -2443,6 +2457,9 @@ pub struct ExportedState {
     /// not `bound_op`) contributes nothing here and is rooted via
     /// `short_inputarg_refs` instead.
     pub(crate) short_box_producer_roots: Vec<majit_ir::OpRc>,
+    /// Keepalive for `unroll.py ExportedState` / `compile.py compile_retrace`
+    /// iterator-minted boxes.
+    pub arena: Rc<CompileArena>,
     /// Shadow stack rooting for GcRef values in exported_infos.
     /// (operand key, field kind, shadow stack index). The key is the
     /// `exported_infos` operand key for `InfoPtrInfoConstant` entries; other
@@ -2603,6 +2620,7 @@ impl ExportedState {
             partial_trace_inputargs: Vec::new(),
             partial_trace_operations: Vec::new(),
             short_box_producer_roots: Vec::new(),
+            arena: CompileArena::new(),
             rooted_refs: Vec::new(),
             rooted_const_ptr_slots: Vec::new(),
             const_ptr_root: None,
@@ -3100,6 +3118,7 @@ impl Clone for ExportedState {
             partial_trace_inputargs: self.partial_trace_inputargs.clone(),
             partial_trace_operations: self.partial_trace_operations.clone(),
             short_box_producer_roots: self.short_box_producer_roots.clone(),
+            arena: Rc::clone(&self.arena),
             rooted_refs: Vec::new(),
             rooted_const_ptr_slots: Vec::new(),
             const_ptr_root: None,
@@ -3418,6 +3437,7 @@ impl OptUnroll {
             })
             .collect();
         state.partial_trace_operations = optimizer.phase1_emit_ops.clone();
+        state.arena = Rc::clone(&ctx.arena);
         state
     }
 
@@ -3961,8 +3981,9 @@ impl OptUnroll {
                     if !ctx.has_pending_invalid_loop()
                         && let Some(builder) = optimizer.short_preamble_producer.as_ref()
                     {
-                        target_token.attrs().short_preamble =
-                            Some(builder.build_short_preamble_struct());
+                        let mut sp = builder.build_short_preamble_struct();
+                        sp.arena = Rc::clone(&ctx.arena);
+                        target_token.attrs().short_preamble = Some(sp);
                         // `history.TargetToken.short_preamble` is a traced GC
                         // field upstream, so this replacement invokes the
                         // normal MiniMark write barrier.
@@ -6607,6 +6628,7 @@ mod tests {
             }])),
             constants,
             inputarg_infos: vec![Some(PtrInfo::Constant(old))],
+            arena: CompileArena::new(),
         });
         let runtime_box = Operand::const_from_value(Value::Ref(old));
         state.runtime_boxes.push(runtime_box.clone());

@@ -45,7 +45,8 @@ use crate::optimizeopt::intutils::{IntBound, IntBoundMakeGuards};
 use crate::resume::SnapshotBox;
 use info::{EnsuredPtrInfo, PtrInfo};
 use majit_ir::operand::Operand;
-use majit_ir::{DescrRef, GcRef, Op, OpCode, OpRc, OpRef, Type, Value};
+use majit_ir::{CompileArena, DescrRef, GcRef, Op, OpCode, OpRc, OpRef, Type, Value};
+use std::rc::Rc;
 
 /// ConstPtr indexes created while an optimizer pass runs.
 ///
@@ -1611,6 +1612,10 @@ pub struct OptContext {
     pub supports_efficient_uint_mul_high: bool,
     /// optimizer.py Optimizer.jitdriver_sd
     pub jitdriver_sd: usize,
+    /// Per-compile keepalive (`opencoder.py TraceIterator` `cls()` boxes;
+    /// `compile.py compile_retrace` / `history.py TargetToken.short_preamble`
+    /// hold clones).
+    pub arena: Rc<CompileArena>,
     /// The output operation list being built.
     pub new_operations: Vec<majit_ir::OpRc>,
     /// Once the output buffer is drained, PtrInfo guard positions stamped
@@ -2665,6 +2670,7 @@ impl OptContext {
         OptContext {
             supports_efficient_uint_mul_high: true,
             jitdriver_sd: 0,
+            arena: CompileArena::new(),
             new_operations: Vec::with_capacity(estimated_ops),
             new_operations_drained: false,
             emitted_operations: indexmap::IndexSet::with_capacity_and_hasher(
@@ -2963,6 +2969,7 @@ impl OptContext {
         OptContext {
             supports_efficient_uint_mul_high: true,
             jitdriver_sd: 0,
+            arena: CompileArena::new(),
             new_operations: Vec::with_capacity(estimated_ops),
             new_operations_drained: false,
             emitted_operations: indexmap::IndexSet::with_capacity_and_hasher(
@@ -4741,7 +4748,9 @@ impl OptContext {
             // inline on the OpRef; producer-side `make_constant` writes
             // inline-Const variants into `op.args` directly, so no
             // `loop_constants` snapshot is needed at this boundary.
-            builder.build_short_preamble_struct()
+            let mut sp = builder.build_short_preamble_struct();
+            sp.arena = Rc::clone(&self.arena);
+            sp
         })
     }
 
@@ -4764,7 +4773,9 @@ impl OptContext {
                 // along every production path and the builder's
                 // `known_constants` set picks up Const operands intrinsically
                 // via `OpRef::is_constant()`.
-                builder.build_short_preamble_struct()
+                let mut sp = builder.build_short_preamble_struct();
+                sp.arena = Rc::clone(&self.arena);
+                sp
             })
     }
 
