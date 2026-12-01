@@ -3568,6 +3568,7 @@ impl ResumeDataLoopMemo {
     /// `cached` is the box object `opencoder.py TraceIterator._get` /
     /// `SnapshotIterator._untag` hold for the slot when the caller has it,
     /// so the replacement walk starts from the current iterator's box.
+    #[inline(always)]
     fn _number_one(
         &mut self,
         snapshot_box: SnapshotBox,

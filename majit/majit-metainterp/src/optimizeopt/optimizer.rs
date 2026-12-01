@@ -3414,6 +3414,30 @@ impl Optimizer {
         // positions already in `new_operations`; replacements from
         // `install_canonical_producer` / `mint_synthetic_resop` live in
         // `live_synthetics` below.
+        // Sorted list is the membership test of the original new_operations scan, built once per walk.
+        #[inline]
+        fn opref_membership_key(pos: OpRef) -> (u8, u32) {
+            match pos {
+                OpRef::None => (0, 0),
+                OpRef::ConstInt(v) => (1, v as u32),
+                OpRef::ConstFloat(v) => (2, v.to_bits() as u32),
+                OpRef::ConstPtr(v) => (3, v),
+                OpRef::InputArgInt(x) => (4, x),
+                OpRef::InputArgFloat(x) => (5, x),
+                OpRef::InputArgRef(x) => (6, x),
+                OpRef::IntOp(x) => (7, x),
+                OpRef::FloatOp(x) => (8, x),
+                OpRef::RefOp(x) => (9, x),
+                OpRef::VoidOp(x) => (10, x),
+                OpRef::TempVar(x) => (11, x),
+            }
+        }
+        let mut emitted_pos: Vec<(u8, u32)> = ctx
+            .new_operations
+            .iter()
+            .map(|e| opref_membership_key(e.pos().get()))
+            .collect();
+        emitted_pos.sort_unstable();
         for op in ops {
             let pos = op.pos().get();
             if pos.is_none() || pos.is_constant() {
@@ -3425,7 +3449,10 @@ impl Optimizer {
             ) {
                 continue;
             }
-            if ctx.new_operations.iter().any(|e| e.pos().get() == pos) {
+            if emitted_pos
+                .binary_search(&opref_membership_key(pos))
+                .is_ok()
+            {
                 continue;
             }
             self.phase1_emit_ops.push(op.clone());
