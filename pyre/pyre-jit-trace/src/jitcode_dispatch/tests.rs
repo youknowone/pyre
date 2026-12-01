@@ -33780,6 +33780,104 @@ fn getinteriorfield_gc_i_immortal_array_stamps_the_byte() {
     drop(storage);
 }
 
+/// `setinteriorfield_gc` into a pre-existing entries array journals the
+/// displaced `f_valid` byte (`walker_execute_gc_store`). A non-commit
+/// abort rolls it back; residual replay then applies the store once.
+#[test]
+fn setinteriorfield_gc_via_heapcache_fbw_journal_rollback_restores_f_valid() {
+    super::fbw_store_journal_reset();
+    let byte = *insns_opname_to_byte()
+        .get("setinteriorfield_gc_i/riid")
+        .expect("`setinteriorfield_gc_i/riid` must be in insns table");
+    // Operand layout `riid`: r-reg(2) + i-reg(3) index + i-reg(4) value +
+    // 2B descr(LE 1).
+    let code = [byte, 0x02, 0x03, 0x04, 0x01, 0x00];
+    let cpu = PureArrayTestCpu;
+    let items_base = 8usize;
+    let field_offset = 8usize;
+    let item_size = 32usize;
+    let field_size = 1usize;
+    let valid_at = items_base + field_offset;
+    let mut storage = vec![0u8; items_base + item_size];
+    storage[..std::mem::size_of::<usize>()].copy_from_slice(&1usize.to_ne_bytes());
+    storage[valid_at] = 0x01;
+    let ptr = storage.as_ptr() as i64;
+    let descr = crate::descr::make_interior_field_descr(
+        1,
+        items_base,
+        item_size,
+        field_offset,
+        field_size,
+        1,
+        2,
+    );
+    let descr_pool: Vec<DescrRef> = vec![make_fail_descr(0), descr];
+
+    let mut tc = fresh_trace_ctx();
+    tc.set_cpu(Some(&cpu));
+    let mut regs_r = distinct_const_refs(&mut tc, 8);
+    let mut regs_i = distinct_const_ints(&mut tc, 8);
+    regs_r[2] = tc.const_ref(ptr);
+    regs_i[3] = tc.const_int(0);
+    regs_i[4] = tc.const_int(0);
+    let session = std::cell::RefCell::new(WalkSession::default());
+    let mut wc = WalkContext {
+        frame_state: WalkFrameState::new(WalkFrameStateData {
+            callee_shadow: None,
+            concrete_registers_r: ([]).to_vec(),
+            outer_active_boxes: Vec::new(),
+            ..Default::default()
+        }),
+        inline_callee_consts: None,
+        fbw_mode: test_fbw_mode(),
+        session: &session,
+        registers_r: &RegisterBank::new(regs_r.iter().copied()),
+        registers_i: &RegisterBank::new(regs_i.iter().copied()),
+        registers_f: &RegisterBank::default(),
+        concrete_registers_i: &mut [],
+        descr_refs: &descr_pool,
+        raw_descrs: RawDescrPool::Global,
+        is_authoritative_executor: false,
+        trace_ctx: &mut tc,
+        is_top_level: true,
+        sub_jitcode_lookup: &no_sub_jitcodes,
+        entry_py_pc: EntryPyPc::Py(0),
+        outer_resume_marker_jit_pc: None,
+        outer_jitcode_index: 0,
+        pending_guard_snapshot_error: None,
+        live_before_jit_pc: usize::MAX,
+        live_after_jit_pc: usize::MAX,
+    };
+    step(&code, 0, &mut wc).expect("setinteriorfield_gc into a pre-existing array");
+    drop(wc);
+    assert_eq!(
+        storage[valid_at], 0x00,
+        "the walk must store the new f_valid byte"
+    );
+
+    super::fbw_store_journal_rollback();
+    assert_eq!(
+        storage[valid_at], 0x01,
+        "a non-commit abort must restore the pre-walk f_valid byte"
+    );
+
+    pyre_object::setinteriorfield(
+        storage.as_mut_ptr().cast::<pyre_object::GcTypedArray>(),
+        items_base,
+        0,
+        field_offset,
+        field_size,
+        item_size,
+        1,
+        0,
+    );
+    assert_eq!(
+        storage[valid_at], 0x00,
+        "residual replay of the region must apply the store once"
+    );
+    drop(storage);
+}
+
 #[test]
 fn getarrayitem_gc_r_cache_hit_returns_cached_box() {
     // Pre-cache (array, index, descr) →
