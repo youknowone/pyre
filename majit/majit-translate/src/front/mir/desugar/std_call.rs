@@ -6,10 +6,31 @@ use super::*;
 /// before the GC transform, so these calls do not survive: the backend
 /// rewrite inserts `COND_CALL_GC_WB` in front of the following
 /// `setfield_gc`.
+///
+/// `type_write_barrier` and `list_write_barrier` match the leaf.
+/// The store-side barrier matches its full host path
+/// `pyre_object::gc_hook::gc_store_write_barrier`, not the leaf, so a
+/// same-named function elsewhere keeps its call.
 fn is_source_write_barrier_name_path(path: &str) -> bool {
     let leaf = path.rsplit("::").next().unwrap_or(path);
     let leaf = leaf.strip_prefix("__majit_call_target_").unwrap_or(leaf);
-    leaf == "type_write_barrier" || leaf == "list_write_barrier"
+    matches!(leaf, "type_write_barrier" | "list_write_barrier")
+        || is_host_name_path(path, "pyre_object::gc_hook::gc_store_write_barrier")
+}
+
+/// Match `path` to a full host spelling. Strip a leading
+/// `__majit_call_target_`; otherwise split at the last `::`, strip that
+/// prefix from the leaf, and compare `head::leaf` to `host`.
+fn is_host_name_path(path: &str, host: &str) -> bool {
+    let path = path.strip_prefix("__majit_call_target_").unwrap_or(path);
+    if path == host {
+        return true;
+    }
+    if let Some((head, leaf)) = path.rsplit_once("::") {
+        let leaf = leaf.strip_prefix("__majit_call_target_").unwrap_or(leaf);
+        return format!("{head}::{leaf}") == host;
+    }
+    false
 }
 
 /// `majit_gc::gc_write_barrier_from_array` is the host spelling of
@@ -24,16 +45,7 @@ fn is_source_write_barrier_name_path(path: &str) -> bool {
 /// would also drop `try_gc_write_barrier_from_array`, which stays
 /// residual (`jtransform.rs` `is_gc_write_barrier_path`).
 fn is_gc_write_barrier_from_array_name_path(path: &str) -> bool {
-    const HOST: &str = "majit_gc::gc_write_barrier_from_array";
-    let path = path.strip_prefix("__majit_call_target_").unwrap_or(path);
-    if path == HOST {
-        return true;
-    }
-    if let Some((head, leaf)) = path.rsplit_once("::") {
-        let leaf = leaf.strip_prefix("__majit_call_target_").unwrap_or(leaf);
-        return format!("{head}::{leaf}") == HOST;
-    }
-    false
+    is_host_name_path(path, "majit_gc::gc_write_barrier_from_array")
 }
 
 /// `BuildHasherDefault<H>` / a `type T = BuildHasherDefault<H>` alias.
@@ -1227,7 +1239,8 @@ impl<'a> Lowering<'a> {
     /// Source-level write-barrier helpers in front of a following `setfield`.
     /// `typeobject::type_write_barrier` for `W_TypeObject` fields;
     /// `listobject::list_write_barrier` for `W_ListObject` item-block stores
-    /// (`_ll_list_resize_hint_really` `l.items = newitems`).
+    /// (`_ll_list_resize_hint_really` `l.items = newitems`);
+    /// `gc_hook::gc_store_write_barrier` for a generic store-side barrier.
     pub(in crate::front::mir) fn is_source_write_barrier_call(&self, reg: &RegularCall) -> bool {
         let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
             return false;

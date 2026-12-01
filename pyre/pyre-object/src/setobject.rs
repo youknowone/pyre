@@ -907,6 +907,15 @@ impl crate::rordereddict::DirectCompare for IdentitySetKey {
 
 impl crate::rordereddict::GcRefOffsets for IdentitySetKey {
     const GC_REF_OFFSETS: &'static [usize] = &[0];
+    const NEEDS_WRITE_BARRIER: bool = true;
+
+    fn gc_word(self) -> crate::pyobject::PyObjectRef {
+        self.0
+    }
+
+    fn with_gc_word(self, word: crate::pyobject::PyObjectRef) -> Self {
+        IdentitySetKey(word)
+    }
 }
 
 /// `setobject.py IdentitySetStrategy.get_empty_dict` — `{}` keyed by
@@ -1009,7 +1018,7 @@ pub trait AbstractUnwrappedSetStrategy: Sized {
         + crate::rordereddict::GcRefOffsets
         + crate::rordereddict::DirectCompare
         + 'static;
-    type Hasher: std::hash::BuildHasher + Clone + Default + 'static;
+    type Hasher: crate::rordereddict::RDictKeyHash<Self::Key> + Clone + Default + 'static;
 
     fn kind(&self) -> SetStrategyKind;
     fn strategy_ref(&self) -> &'static SetStrategyRef;
@@ -1057,10 +1066,7 @@ pub trait AbstractUnwrappedSetStrategy: Sized {
     where
         (Self::Key, ()): crate::rordereddict::GcEntriesType,
     {
-        crate::gc_storage::gc_alloc_storage_box(
-            crate::rordereddict::RDict::<Self::Key, (), Self::Hasher>::new(),
-            self.storage_gc_type_id(),
-        ) as GCREF
+        alloc_empty_set_storage::<Self::Key, Self::Hasher>(self.storage_gc_type_id()) as GCREF
     }
 
     /// True when `Key` is a GC block (`BytesKey`, `StrKey`, `IdentitySetKey`).
@@ -1102,6 +1108,20 @@ pub trait AbstractUnwrappedSetStrategy: Sized {
     unsafe fn trace_key(&self, key: &Self::Key, visitor: &mut dyn FnMut(*mut PyObjectRef)) {
         let _ = (key, visitor);
     }
+}
+
+/// `get_empty_dict` + `erase`: a fresh empty set storage box tagged `tid`.
+/// One residual graph per `(K, H)` instance (`getfunctionptr`), so each
+/// has its own published funcptr; the payload is built inside the call and
+/// only `tid` crosses the residual-call ABI.
+#[inline(never)]
+#[majit_macros::dont_look_inside]
+pub fn alloc_empty_set_storage<K, H>(tid: u32) -> *mut crate::rordereddict::RDict<K, (), H>
+where
+    K: 'static,
+    H: Default + 'static,
+{
+    crate::gc_storage::gc_alloc_storage_box(crate::rordereddict::RDict::<K, (), H>::new(), tid)
 }
 
 /// `AsciiSetStrategy.wrap` — `space.newutf8` (`w_str_from_storage`).
@@ -1432,7 +1452,7 @@ where
     let _ = roots.pin_root(w_set);
     {
         let set = unsafe { &mut *(roots.get(base) as *mut W_SetObject) };
-        let _ = unsafe { (*strategy.storage_ptr(set)).insert(unwrapped, ()) };
+        unsafe { (*strategy.storage_ptr(set)).setitem(unwrapped, ()) };
     }
     if crate::gc_hook::gc_alloc_failed_pending() {
         return Err(SetUpdateError::Memory);
@@ -1811,7 +1831,7 @@ where
         let storage = unsafe { &mut *strategy.storage_ptr(&*(dst as *mut W_SetObject)) };
         let mut failed = false;
         for key in keys {
-            storage.insert(key, ());
+            storage.setitem(key, ());
             if crate::gc_hook::gc_alloc_failed_pending() {
                 failed = true;
                 break;
@@ -1858,7 +1878,7 @@ where
         }
         let mut fresh = crate::rordereddict::RDict::<S::Key, (), S::Hasher>::new();
         for key in &keep {
-            fresh.insert(*key, ());
+            fresh.setitem(*key, ());
         }
         let len = fresh.len();
         let storage = crate::gc_storage::gc_alloc_storage_box(fresh, strategy.storage_gc_type_id());
@@ -1931,7 +1951,7 @@ where
     for live_i in keep_at {
         // Re-read the pin. A probe above may have moved a nursery block.
         let key = snap_key(strategy, &snap, live_i);
-        fresh.insert(key, ());
+        fresh.setitem(key, ());
     }
     let len = fresh.len();
     let storage = crate::gc_storage::gc_alloc_storage_box(fresh, strategy.storage_gc_type_id());
@@ -2518,12 +2538,22 @@ static SET_LOCKS: crate::objlock::LockFamily = crate::objlock::LockFamily::new()
 
 type SetGuard = crate::objlock::ObjectLockGuard;
 
-/// Acquire a set's stripe without letting a contending mutator prevent a GC
-/// stop-the-world. Only the acquire is opaque; the guarded set operation stays
-/// visible to source translation, matching listobject/dictmultiobject.
-#[majit_macros::dont_look_inside]
+/// PyPy runs every set operation under the GIL and has no per-set lock
+/// (`pypy/objspace/std/setobject.py`). `gil.py` `GILThreadLocals.gil_ready`
+/// (`_immutable_fields_ = ['gil_ready?']`) stays 0 until `setup_threads`, so
+/// while the process has no other thread the guard holds the zero word and
+/// its release does nothing: a traced body records no lock call. Publication
+/// fails the guard on the folded zero; the retrace calls
+/// [`w_set_lock_acquire`], whose stripe restores the indivisible operation
+/// boundary the GIL supplies. Same shape as `listobject::w_list_lock`.
 unsafe fn w_set_lock(obj: PyObjectRef) -> SetGuard {
-    crate::objlock::ObjectLockGuard::from_word(w_set_lock_acquire(obj))
+    let ready = crate::gil_ready::gil_ready_word();
+    let lock = if ready != 0 {
+        w_set_lock_acquire(obj)
+    } else {
+        0
+    };
+    crate::objlock::ObjectLockGuard::from_word(lock)
 }
 
 /// [`w_set_lock`] for the residual-call ABI: the guard's lock word.
@@ -3910,7 +3940,7 @@ unsafe fn w_set_insert_key_into(
         // comparisons and cannot break either.
         let mut live_key = key;
         live_key.0 = crate::gc_roots::shadow_stack_get(key_slot);
-        entries.insert_with_hash(hash as u64, live_key, ());
+        entries.setitem_with_hash(hash as u64, live_key, ());
         true
     }) {
         if result.map_err(SetUpdateError::Key)? {
@@ -4838,7 +4868,7 @@ fn int_storage_from_unwrapped(items: &[i64]) -> (GCREF, usize) {
     let dict = unsafe { &mut *(storage as *mut IntSetStorage) };
     let idx_slot = dict.pin_indexes();
     for &item in items {
-        dict.insert(item, ());
+        dict.setitem(item, ());
         dict.reload_indexes_root(idx_slot);
     }
     let len = dict.len();
@@ -4866,7 +4896,7 @@ fn bytes_storage_from_unwrapped(items: &[*const crate::bytesobject::BytesBlock])
     for index in 0..items.len() {
         let block =
             crate::gc_roots::shadow_stack_get(base + index) as *mut crate::bytesobject::BytesBlock;
-        dict.insert(crate::dictmultiobject::BytesKey(block), ());
+        dict.setitem(crate::dictmultiobject::BytesKey(block), ());
         dict.reload_indexes_root(idx_slot);
     }
     let len = dict.len();
@@ -4900,7 +4930,7 @@ fn ascii_storage_from_unwrapped(
     for index in 0..items.len() {
         let block =
             crate::gc_roots::shadow_stack_get(base + index) as *mut crate::unicodeobject::Utf8Str;
-        dict.insert(crate::celldict::StrKey(block), ());
+        dict.setitem(crate::celldict::StrKey(block), ());
         dict.reload_indexes_root(idx_slot);
     }
     let len = dict.len();
@@ -6939,5 +6969,16 @@ mod tests {
             object_set_strategy_ref(),
             object_set_strategy_ref()
         ));
+    }
+
+    #[test]
+    fn set_lock_takes_stripe_after_thread_publication() {
+        crate::gil_ready::publish_gil_ready_for_test();
+        let obj = w_set_new();
+        unsafe {
+            let guard = w_set_lock(obj);
+            assert_ne!(guard.word(), 0);
+            drop(guard);
+        }
     }
 }

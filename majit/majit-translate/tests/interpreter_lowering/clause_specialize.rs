@@ -937,10 +937,10 @@ fn lookup_int_strategy_is_looked_inside_from_checked() {
     );
 }
 
-/// `rordereddict.py` `fnkeyhash` for `IntDictStrategy` is `ll_hash_int`
-/// (`rint.py`). `ll_dict_hash_of` is looked inside so IntegerRepr
-/// `Hash::hash` / `Hasher::finish` / `BuildHasher::build_hasher` run
-/// from their bodies. Identity is what those bodies do.
+/// `get_ll_dict` `keyhash` (`rordereddict.py`): int keys are
+/// `ll_hash_int` (`rint.py` `intmask`), `RDictKeyHash<i64> for IntKeyHash`.
+/// Other keys look inside `ll_dict_hash_of` so `Hash::hash` /
+/// `Hasher::finish` / `BuildHasher::build_hasher` run from their bodies.
 #[test]
 fn rdict_hash_of_is_looked_inside() {
     let llbc = Llbc::load(OBJECT_LLBC).expect("load pyre-object.ullbc");
@@ -980,12 +980,19 @@ fn rdict_hash_of_is_looked_inside() {
             f.hints
         );
     }
+    assert!(
+        hashes
+            .iter()
+            .all(|f| !f.name.contains("ll_dict_hash_of__spec_i64")),
+        "i64 keys use RDictKeyHash::keyhash / ll_hash_int, not ll_dict_hash_of; names {:?}",
+        hashes.iter().map(|f| f.name.as_str()).collect::<Vec<_>>()
+    );
     let spec = hashes
         .iter()
-        .find(|f| f.name.contains("ll_dict_hash_of__spec_i64"))
+        .find(|f| f.name.contains("ll_dict_hash_of__spec_BytesKey"))
         .unwrap_or_else(|| {
             panic!(
-                "no i64 ll_dict_hash_of spec, names {:?}",
+                "no BytesKey ll_dict_hash_of spec, names {:?}",
                 hashes.iter().map(|f| f.name.as_str()).collect::<Vec<_>>()
             )
         });
@@ -1004,26 +1011,63 @@ fn rdict_hash_of_is_looked_inside() {
         .collect();
     let leaf = |s: &[String]| s.last().cloned().unwrap_or_default();
     assert!(
-        calls.iter().any(|s| leaf(s).starts_with("write_i")),
-        "i64 Hash::hash is write_i* (`core::hash`); calls={calls:?}"
+        calls.iter().any(|s| leaf(s).contains("hash__spec_")),
+        "BytesKey Hash::hash is a specialized body, not a residual trait method; calls={calls:?}"
+    );
+    let hash_spec_leaf = calls
+        .iter()
+        .find(|s| leaf(s).contains("hash__spec_"))
+        .map(|s| leaf(s))
+        .expect("specialized Hash::hash leaf");
+    let hash_body = program
+        .functions
+        .iter()
+        .find(|f| f.name.contains(&hash_spec_leaf))
+        .unwrap_or_else(|| {
+            panic!(
+                "no graph for {hash_spec_leaf}, names {:?}",
+                program
+                    .functions
+                    .iter()
+                    .map(|f| f.name.as_str())
+                    .filter(|n| n.contains("hash"))
+                    .collect::<Vec<_>>()
+            )
+        });
+    let hash_calls: Vec<Vec<String>> = hash_body
+        .graph()
+        .blocks
+        .iter()
+        .flat_map(|b| &b.operations)
+        .filter_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } => Some(segments.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        hash_calls.iter().any(|s| leaf(s).starts_with("write")),
+        "BytesKey Hash::hash writes hasher bytes (`core::hash`); hash_calls={hash_calls:?}"
     );
     assert!(
         calls.iter().any(|s| {
             let l = leaf(s);
             l == "finish" || l.starts_with("finish__")
         }),
-        "i64 fnkeyhash must Call Hasher::finish so the hasher body runs; calls={calls:?}"
+        "BytesKey fnkeyhash must Call Hasher::finish so the hasher body runs; calls={calls:?}"
     );
     assert!(
         calls.iter().any(|s| {
             let l = leaf(s);
             l == "default" || l.contains("default") || l == "build_hasher"
         }),
-        "i64 fnkeyhash must run Default / build_hasher; calls={calls:?}"
+        "BytesKey fnkeyhash must run Default / build_hasher; calls={calls:?}"
     );
     assert!(
         !calls.iter().any(|s| s.as_slice() == ["Hash", "hash"]),
-        "i64 Hash::hash must not residualize the trait method; calls={calls:?}"
+        "BytesKey Hash::hash must not residualize the trait method; calls={calls:?}"
     );
 }
 

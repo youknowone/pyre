@@ -5696,7 +5696,7 @@ unsafe fn typed_move_to_end<
         + crate::rordereddict::EntryDummy
         + crate::rordereddict::GcRefOffsets
         + crate::rordereddict::DirectCompare,
-    S: std::hash::BuildHasher,
+    S: crate::rordereddict::RDictKeyHash<K>,
 >(
     dict: *mut W_DictObject,
     k: &K,

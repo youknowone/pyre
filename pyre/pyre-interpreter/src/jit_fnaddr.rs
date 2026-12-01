@@ -28,6 +28,10 @@ pub trait ResidualSlot {}
 /// typed widening bridge before a word-returning dispatcher may call it.
 pub trait ResidualRet {}
 
+/// `()` is a ZST parameter: the residual ABI classifies it `Type::Void` and
+/// skips it (`resolve_non_void_arg_types_from_vars`); the Rust ABI does not
+/// pass it. Both sides agree it is absent, so it is describable.
+impl ResidualSlot for () {}
 impl ResidualRet for () {}
 
 macro_rules! residual_scalar {
@@ -405,27 +409,9 @@ extern "C" fn w_dict_lookup_int_strategy_word(obj: i64, key: i64) -> i64 {
     .unwrap_or(pyre_object::PY_NULL) as usize as i64
 }
 
-/// One-word residual ABI for [`pyre_object::rordereddict::ll_dict_hash_of`].
-/// The graph passes a one-word key by value (`rordereddict.py` `d.keyhash(key)`);
-/// the Rust item borrows it, so the host takes the word and borrows locally.
-/// Published as a plain Rust `fn`, matching `ll_dict_hash_of`, so `p2_inst!`
-/// can take the item (`publish_p2` proofs a `fn(...)`, not `extern "C" fn`).
-fn ll_dict_hash_of_word<K, V, S>(d: &pyre_object::rordereddict::RDict<K, V, S>, key: K) -> u64
-where
-    K: std::hash::Hash
-        + Eq
-        + Copy
-        + pyre_object::rordereddict::EntryDummy
-        + pyre_object::rordereddict::GcRefOffsets,
-    V: Copy + pyre_object::rordereddict::EntryDummy + pyre_object::rordereddict::GcRefOffsets,
-    S: std::hash::BuildHasher,
-    (K, V): pyre_object::rordereddict::GcEntriesType,
-{
-    pyre_object::rordereddict::ll_dict_hash_of::<K, V, S, K>(d, &key)
-}
-
 /// One-word residual ABI for [`pyre_object::rordereddict::ll_dict_lookup_trampoline`]
-/// (`ll_dict_lookup`). `rordereddict.py` `ll_dict_lookup(d, key, hash, store_flag, T)`.
+/// (`ll_call_lookup_function(d, key, hash, flag)`). The harvested oopspec
+/// injects `FLAG_LOOKUP` (`0`); FLAG_STORE uses the store trampolines.
 fn ll_dict_lookup_trampoline_word<K, V, S>(
     d: &pyre_object::rordereddict::RDict<K, V, S>,
     key: K,
@@ -435,7 +421,7 @@ fn ll_dict_lookup_trampoline_word<K, V, S>(
 where
     K: std::hash::Hash + Eq + Copy + pyre_object::rordereddict::EntryDummy,
     V: Copy + pyre_object::rordereddict::EntryDummy,
-    S: std::hash::BuildHasher,
+    S: pyre_object::rordereddict::RDictKeyHash<K>,
     (K, V): pyre_object::rordereddict::GcEntriesType,
     K: pyre_object::rordereddict::Equivalent<K>,
 {
@@ -451,7 +437,7 @@ fn ll_dict_contains_trampoline_word<K, V, S>(
 where
     K: std::hash::Hash + Eq + Copy + pyre_object::rordereddict::EntryDummy,
     V: Copy + pyre_object::rordereddict::EntryDummy,
-    S: std::hash::BuildHasher,
+    S: pyre_object::rordereddict::RDictKeyHash<K>,
     (K, V): pyre_object::rordereddict::GcEntriesType,
     K: pyre_object::rordereddict::Equivalent<K>,
 {
@@ -1319,6 +1305,30 @@ pub mod word_publish {
         }
     }
     impl WordAbi for pyre_object::identitydict::IdentityKey {
+        type Reg = i64;
+        const IS_WORD: bool = false;
+        /// # Safety
+        /// See [`WordAbi::from_reg`].
+        unsafe fn from_reg(reg: i64) -> Self {
+            Self(reg as usize as pyre_object::PyObjectRef)
+        }
+        fn into_reg(self) -> i64 {
+            self.0 as usize as i64
+        }
+    }
+    impl WordAbi for pyre_object::dictmultiobject::ObjectKey {
+        type Reg = i64;
+        const IS_WORD: bool = false;
+        /// # Safety
+        /// See [`WordAbi::from_reg`].
+        unsafe fn from_reg(reg: i64) -> Self {
+            Self(reg as usize as pyre_object::PyObjectRef)
+        }
+        fn into_reg(self) -> i64 {
+            self.0 as usize as i64
+        }
+    }
+    impl WordAbi for pyre_object::setobject::IdentitySetKey {
         type Reg = i64;
         const IS_WORD: bool = false;
         /// # Safety
@@ -7891,7 +7901,7 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         pyre_object::PyObjectRef,
         pyre_object::dictmultiobject::IntKeyHash,
     >(&mut entries);
-    // The graph passes a one-word key by value; the shim borrows it (see ll_dict_hash_of_word).
+    // The graph passes a one-word key by value (`rordereddict.py` `ll_call_lookup_function(d, key, hash, flag)`).
     register_rdict_key_word_inst::<
         i64,
         pyre_object::PyObjectRef,
@@ -7967,16 +7977,32 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         (),
         pyre_object::dictmultiobject::ObjectKeyBuildHasher,
     >(&mut entries);
+    register_rdict_setitem_inst::<
+        pyre_object::dictmultiobject::ObjectKey,
+        (),
+        pyre_object::dictmultiobject::ObjectKeyBuildHasher,
+    >(&mut entries);
     register_rdict_dont_look_inside_inst::<i64, (), pyre_object::dictmultiobject::IntKeyHash>(
         &mut entries,
     );
+    register_set_storage_inst::<i64, pyre_object::dictmultiobject::IntKeyHash>(&mut entries);
     register_rdict_key_word_inst::<i64, (), pyre_object::dictmultiobject::IntKeyHash>(&mut entries);
+    register_rdict_setitem_inst::<i64, (), pyre_object::dictmultiobject::IntKeyHash>(&mut entries);
     register_rdict_dont_look_inside_inst::<
         pyre_object::dictmultiobject::BytesKey,
         (),
         pyre_object::dictmultiobject::BytesKeyHash,
     >(&mut entries);
+    register_set_storage_inst::<
+        pyre_object::dictmultiobject::BytesKey,
+        pyre_object::dictmultiobject::BytesKeyHash,
+    >(&mut entries);
     register_rdict_key_by_address_inst::<
+        pyre_object::dictmultiobject::BytesKey,
+        (),
+        pyre_object::dictmultiobject::BytesKeyHash,
+    >(&mut entries);
+    register_rdict_setitem_inst::<
         pyre_object::dictmultiobject::BytesKey,
         (),
         pyre_object::dictmultiobject::BytesKeyHash,
@@ -7986,7 +8012,16 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         (),
         pyre_object::dictmultiobject::StrKeyBuildHasher,
     >(&mut entries);
+    register_set_storage_inst::<
+        pyre_object::celldict::StrKey,
+        pyre_object::dictmultiobject::StrKeyBuildHasher,
+    >(&mut entries);
     register_rdict_key_by_address_inst::<
+        pyre_object::celldict::StrKey,
+        (),
+        pyre_object::dictmultiobject::StrKeyBuildHasher,
+    >(&mut entries);
+    register_rdict_setitem_inst::<
         pyre_object::celldict::StrKey,
         (),
         pyre_object::dictmultiobject::StrKeyBuildHasher,
@@ -7994,7 +8029,16 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
     register_rdict_dont_look_inside_inst::<
         pyre_object::setobject::IdentitySetKey,
         (),
-        std::collections::hash_map::RandomState,
+        pyre_object::dictmultiobject::ObjectKeyBuildHasher,
+    >(&mut entries);
+    register_set_storage_inst::<
+        pyre_object::setobject::IdentitySetKey,
+        pyre_object::dictmultiobject::ObjectKeyBuildHasher,
+    >(&mut entries);
+    register_rdict_setitem_inst::<
+        pyre_object::setobject::IdentitySetKey,
+        (),
+        pyre_object::dictmultiobject::ObjectKeyBuildHasher,
     >(&mut entries);
     register_rdict_dont_look_inside_inst::<
         pyre_object::identitydict::IdentityKey,
@@ -8005,7 +8049,7 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
     register_rdict_key_by_address_inst::<
         pyre_object::setobject::IdentitySetKey,
         (),
-        std::collections::hash_map::RandomState,
+        pyre_object::dictmultiobject::ObjectKeyBuildHasher,
     >(&mut entries);
 
     // `support.py _ll_1_cast_uint_to_float` / `_ll_1_cast_float_to_uint`
@@ -8061,16 +8105,32 @@ fn register_replace_value_inst(entries: &mut Vec<(&'static str, i64)>) {
     );
 }
 
+fn register_set_storage_inst<K, H>(entries: &mut Vec<(&'static str, i64)>)
+where
+    K: 'static,
+    H: Default + 'static,
+{
+    let types = [std::any::type_name::<K>(), std::any::type_name::<H>()];
+    p1_inst!(
+        entries,
+        "pyre_object::setobject::alloc_empty_set_storage",
+        pyre_object::setobject::alloc_empty_set_storage::<K, H>,
+        &types,
+    );
+}
+
 fn register_rdict_dont_look_inside_inst<K, V, S>(entries: &mut Vec<(&'static str, i64)>)
 where
-    K: std::hash::Hash
+    K: ResidualSlot
+        + WasmWord
+        + std::hash::Hash
         + Eq
         + Copy
         + pyre_object::rordereddict::EntryDummy
         + pyre_object::rordereddict::GcRefOffsets
         + pyre_object::rordereddict::DirectCompare,
     V: Copy + pyre_object::rordereddict::EntryDummy + pyre_object::rordereddict::GcRefOffsets,
-    S: std::hash::BuildHasher,
+    S: pyre_object::rordereddict::RDictKeyHash<K>,
     (K, V): pyre_object::rordereddict::GcEntriesType,
 {
     let kvs = [
@@ -8082,6 +8142,12 @@ where
         entries,
         "pyre_object::rordereddict::ll_dict_grow_trampoline",
         pyre_object::rordereddict::ll_dict_grow_trampoline::<K, V, S>,
+        &kvs,
+    );
+    p1_inst!(
+        entries,
+        "pyre_object::rordereddict::ll_dict_create_initial_index_trampoline",
+        pyre_object::rordereddict::ll_dict_create_initial_index_trampoline::<K, V, S>,
         &kvs,
     );
     p1_inst!(
@@ -8106,14 +8172,16 @@ where
 
 fn register_rdict_key_by_address_inst<K, V, S>(entries: &mut Vec<(&'static str, i64)>)
 where
-    K: std::hash::Hash
+    K: ResidualSlot
+        + WasmWord
+        + std::hash::Hash
         + Eq
         + Copy
         + pyre_object::rordereddict::DirectCompare
         + pyre_object::rordereddict::EntryDummy
         + pyre_object::rordereddict::GcRefOffsets,
     V: Copy + pyre_object::rordereddict::EntryDummy + pyre_object::rordereddict::GcRefOffsets,
-    S: std::hash::BuildHasher,
+    S: pyre_object::rordereddict::RDictKeyHash<K>,
     (K, V): pyre_object::rordereddict::GcEntriesType,
 {
     let kvsk = [
@@ -8126,6 +8194,18 @@ where
         entries,
         "pyre_object::rordereddict::ll_dict_lookup_trampoline",
         pyre_object::rordereddict::ll_dict_lookup_trampoline::<K, V, S, K>,
+        &kvsk,
+    );
+    p4_inst!(
+        entries,
+        "pyre_object::rordereddict::ll_dict_lookup_for_store_trampoline",
+        pyre_object::rordereddict::ll_dict_lookup_for_store_trampoline::<K, V, S, K>,
+        &kvsk,
+    );
+    p4_inst!(
+        entries,
+        "pyre_object::rordereddict::ll_dict_lookup_for_store_orig_trampoline",
+        pyre_object::rordereddict::ll_dict_lookup_for_store_orig_trampoline::<K, V, S, K>,
         &kvsk,
     );
     p3_inst!(
@@ -8153,7 +8233,7 @@ where
         + pyre_object::rordereddict::GcRefOffsets
         + pyre_object::rordereddict::Equivalent<K>,
     V: Copy + pyre_object::rordereddict::EntryDummy + pyre_object::rordereddict::GcRefOffsets,
-    S: std::hash::BuildHasher,
+    S: pyre_object::rordereddict::RDictKeyHash<K>,
     (K, V): pyre_object::rordereddict::GcEntriesType,
 {
     let kvsk = [
@@ -8168,6 +8248,18 @@ where
         ll_dict_lookup_trampoline_word::<K, V, S>,
         &kvsk,
     );
+    p4_inst!(
+        entries,
+        "pyre_object::rordereddict::ll_dict_lookup_for_store_trampoline",
+        pyre_object::rordereddict::ll_dict_lookup_for_store_trampoline::<K, V, S, K>,
+        &kvsk,
+    );
+    p4_inst!(
+        entries,
+        "pyre_object::rordereddict::ll_dict_lookup_for_store_orig_trampoline",
+        pyre_object::rordereddict::ll_dict_lookup_for_store_orig_trampoline::<K, V, S, K>,
+        &kvsk,
+    );
     p3_inst!(
         entries,
         "pyre_object::rordereddict::ll_dict_contains_trampoline",
@@ -8177,7 +8269,7 @@ where
     p2_inst!(
         entries,
         "pyre_object::rordereddict::ll_dict_hash_of",
-        ll_dict_hash_of_word::<K, V, S>,
+        pyre_object::rordereddict::ll_dict_hash_of::<K, V, S, K>,
         &kvsk,
     );
 }
@@ -8196,7 +8288,7 @@ where
         + Copy
         + pyre_object::rordereddict::EntryDummy
         + pyre_object::rordereddict::GcRefOffsets,
-    S: std::hash::BuildHasher,
+    S: pyre_object::rordereddict::RDictKeyHash<K>,
     (K, V): pyre_object::rordereddict::GcEntriesType,
 {
     let kvs = [
@@ -10695,7 +10787,7 @@ mod tests {
         for (template, expected) in [
             (
                 "pyre_object::rordereddict::ll_dict_hash_of",
-                super::ll_dict_hash_of_word::<K, V, S> as *const (),
+                pyre_object::rordereddict::ll_dict_hash_of::<K, V, S, K> as *const (),
             ),
             (
                 "pyre_object::rordereddict::ll_dict_lookup_trampoline",
@@ -10720,13 +10812,13 @@ mod tests {
             super::ll_dict_lookup_trampoline_word(
                 &d,
                 7,
-                super::ll_dict_hash_of_word(&d, 7),
+                pyre_object::rordereddict::ll_dict_hash_of(&d, 7),
                 pyre_object::rordereddict::FLAG_LOOKUP,
             ) >= 0
         );
         assert!(!super::ll_dict_contains_trampoline_word(
             &d,
-            super::ll_dict_hash_of_word(&d, 8),
+            pyre_object::rordereddict::ll_dict_hash_of(&d, 8),
             8
         ));
     }
