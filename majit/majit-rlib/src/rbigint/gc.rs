@@ -456,6 +456,9 @@ pub fn alloc_rbigint_pair_item1_alias_nursery_collecting(
     let item0 = RBigIntGcRoot::new(item0);
     let _item1_root = unsafe { PendingPairItemRoot::new(&mut item1) };
     let mut item0 = alloc_rbigint_nursery_collecting(item0.translated_alias());
+    if majit_gc::gc_alloc_failed_pending() && item0.is_null() {
+        return std::ptr::null_mut();
+    }
     let _item0_root = unsafe { PendingPairItemRoot::new(&mut item0) };
     allocate_pair_from_rooted_items(&raw mut item0, &raw mut item1)
 }

@@ -29095,11 +29095,14 @@ mod tests {
             cc.array_of_field_owner(&interned_elem).as_deref(),
             Some(elem.as_str())
         );
+        // One STRUCT per `get_ll_dict` instantiation: an unknown key type
+        // resolves to its own instantiation, never to the bare template.
         assert_eq!(
             cc.array_of_field_owner(
                 "rordereddict_entries::Entry<keymod::MissingKey,*mut PyObject>"
-            ),
-            None
+            )
+            .as_deref(),
+            Some("rordereddict_entries::Entry<keymod::MissingKey,*mut PyObject>")
         );
 
         let arr = {

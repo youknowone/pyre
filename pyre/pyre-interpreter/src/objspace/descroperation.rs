@@ -344,6 +344,10 @@ pub extern "C" fn jit_bigint_div(
     unsafe {
         let ptr = match majit_rlib::rbigint::_divrem(&*a, &*b) {
             Ok(v) => pyre_object::longobject::alloc_bigint_nursery_collecting(v.0),
+            Err(majit_rlib::rbigint::RBigIntError::Memory) => {
+                pyre_object::interp_exceptions::publish_memory_error();
+                std::ptr::null_mut()
+            }
             Err(_) => {
                 pyre_object::interp_exceptions::publish_zero_division_error();
                 std::ptr::null_mut()
@@ -369,6 +373,10 @@ pub extern "C" fn jit_bigint_rem(
         }
         let ptr = match majit_rlib::rbigint::_divrem(&*a, &*b) {
             Ok(v) => pyre_object::longobject::alloc_bigint_nursery_collecting(v.1),
+            Err(majit_rlib::rbigint::RBigIntError::Memory) => {
+                pyre_object::interp_exceptions::publish_memory_error();
+                std::ptr::null_mut()
+            }
             Err(_) => {
                 pyre_object::interp_exceptions::publish_zero_division_error();
                 std::ptr::null_mut()
@@ -395,6 +403,10 @@ pub extern "C" fn jit_bigint_int_div_floor(
         }
         let ptr = match (&*a).int_floordiv(b) {
             Ok(v) => pyre_object::longobject::alloc_bigint_nursery_collecting(v),
+            Err(majit_rlib::rbigint::RBigIntError::Memory) => {
+                pyre_object::interp_exceptions::publish_memory_error();
+                std::ptr::null_mut()
+            }
             Err(_) => {
                 pyre_object::interp_exceptions::publish_zero_division_error();
                 std::ptr::null_mut()
@@ -415,6 +427,10 @@ pub extern "C" fn jit_bigint_int_mod_int_result(a: *const BigInt, b: i64) -> i64
     unsafe {
         match (&*a).int_mod_int_result(b) {
             Ok(v) => v,
+            Err(majit_rlib::rbigint::RBigIntError::Memory) => {
+                pyre_object::interp_exceptions::publish_memory_error();
+                0
+            }
             Err(_) => {
                 pyre_object::interp_exceptions::publish_zero_division_error();
                 0
@@ -444,6 +460,10 @@ pub extern "C" fn jit_bigint_int_divmod(
         let ptr = match (&*a).int_divmod(b) {
             Ok((div, modulo)) => {
                 pyre_object::longobject::alloc_bigint_pair_nursery_collecting(div, modulo)
+            }
+            Err(majit_rlib::rbigint::RBigIntError::Memory) => {
+                pyre_object::interp_exceptions::publish_memory_error();
+                std::ptr::null_mut()
             }
             Err(_) => {
                 pyre_object::interp_exceptions::publish_zero_division_error();
@@ -487,6 +507,10 @@ pub extern "C" fn jit_bigint_divmod(
             match (*a).divmod(&*b) {
                 Ok((div, modulo)) => {
                     pyre_object::longobject::alloc_bigint_pair_nursery_collecting(div, modulo)
+                }
+                Err(majit_rlib::rbigint::RBigIntError::Memory) => {
+                    pyre_object::interp_exceptions::publish_memory_error();
+                    std::ptr::null_mut()
                 }
                 Err(_) => {
                     pyre_object::interp_exceptions::publish_zero_division_error();
@@ -1210,6 +1234,9 @@ unsafe fn int_floordiv(a: PyObjectRef, b: PyObjectRef) -> PyResult {
         let vb = BigInt::from(vb);
         let z = match va.floordiv(&vb) {
             Ok(z) => z,
+            Err(majit_rlib::rbigint::RBigIntError::Memory) => {
+                return Err(PyError::memory_error(""));
+            }
             Err(_) => return Err(PyError::zero_division(ZERO_DIVISION_MSG)),
         };
         return Ok(bigint_result(z));
@@ -1234,6 +1261,9 @@ unsafe fn int_mod(a: PyObjectRef, b: PyObjectRef) -> PyResult {
         let vb = BigInt::from(vb);
         let z = match va.r#mod(&vb) {
             Ok(z) => z,
+            Err(majit_rlib::rbigint::RBigIntError::Memory) => {
+                return Err(PyError::memory_error(""));
+            }
             Err(_) => return Err(PyError::zero_division(ZERO_DIVISION_MSG)),
         };
         return Ok(bigint_result(z));
@@ -1385,6 +1415,7 @@ unsafe fn long_int_floordiv(a: PyObjectRef, other: i64) -> PyResult {
     }
     let z = match va.int_floordiv(other) {
         Ok(z) => z,
+        Err(majit_rlib::rbigint::RBigIntError::Memory) => return Err(PyError::memory_error("")),
         Err(_) => return Err(PyError::zero_division(ZERO_DIVISION_MSG)),
     };
     Ok(w_long_new(z))
@@ -1404,6 +1435,9 @@ unsafe fn long_floordiv(a: PyObjectRef, b: PyObjectRef) -> PyResult {
         // longobject.py: `except ZeroDivisionError: raise oefmt(...)`.
         let z = match va.floordiv(vb) {
             Ok(z) => z,
+            Err(majit_rlib::rbigint::RBigIntError::Memory) => {
+                return Err(PyError::memory_error(""));
+            }
             Err(_) => return Err(PyError::zero_division(ZERO_DIVISION_MSG)),
         };
         return Ok(w_long_new(z));
@@ -1416,6 +1450,7 @@ unsafe fn long_floordiv(a: PyObjectRef, b: PyObjectRef) -> PyResult {
     // `_floordiv` `newlong`s the quotient, keeping a long.
     let z = match va.floordiv(vb) {
         Ok(z) => z,
+        Err(majit_rlib::rbigint::RBigIntError::Memory) => return Err(PyError::memory_error("")),
         Err(_) => return Err(PyError::zero_division(ZERO_DIVISION_MSG)),
     };
     Ok(w_long_new(z))
@@ -1428,6 +1463,7 @@ unsafe fn long_int_mod(a: PyObjectRef, other: i64) -> PyResult {
     let va = w_long_get_value(a);
     let z = match va.int_mod_int_result(other) {
         Ok(z) => z,
+        Err(majit_rlib::rbigint::RBigIntError::Memory) => return Err(PyError::memory_error("")),
         Err(_) => return Err(PyError::zero_division(ZERO_DIVISION_MSG)),
     };
     Ok(w_int_new(z))
@@ -1443,6 +1479,9 @@ unsafe fn long_mod(a: PyObjectRef, b: PyObjectRef) -> PyResult {
         let vb = w_long_get_value(b);
         let z = match va.r#mod(vb) {
             Ok(z) => z,
+            Err(majit_rlib::rbigint::RBigIntError::Memory) => {
+                return Err(PyError::memory_error(""));
+            }
             Err(_) => return Err(PyError::zero_division(ZERO_DIVISION_MSG)),
         };
         return Ok(w_long_new(z));
@@ -1455,6 +1494,7 @@ unsafe fn long_mod(a: PyObjectRef, b: PyObjectRef) -> PyResult {
     let vb = w_long_get_value(b);
     let z = match bigint_mod(va, vb) {
         Ok(z) => z,
+        Err(majit_rlib::rbigint::RBigIntError::Memory) => return Err(PyError::memory_error("")),
         Err(_) => return Err(PyError::zero_division(ZERO_DIVISION_MSG)),
     };
     Ok(pyre_object::longobject::w_long_from_raw(z))
@@ -1466,6 +1506,7 @@ unsafe fn long_int_divmod(a: PyObjectRef, other: i64) -> PyResult {
     let va = live_long_num(a);
     let (q, r) = match va.int_divmod(other) {
         Ok(pair) => pair,
+        Err(majit_rlib::rbigint::RBigIntError::Memory) => return Err(PyError::memory_error("")),
         Err(_) => return Err(PyError::zero_division(ZERO_DIVISION_MSG)),
     };
     // Two live rbigints before either wrapper is allocated. The GC transform
@@ -1492,6 +1533,9 @@ unsafe fn integer_divmod_pair(mut a: PyObjectRef, mut b: PyObjectRef) -> PyResul
         if (va == i64::MIN) & (vb == -1) {
             let (q, r) = match BigInt::from(va).int_divmod(vb) {
                 Ok(pair) => pair,
+                Err(majit_rlib::rbigint::RBigIntError::Memory) => {
+                    return Err(PyError::memory_error(""));
+                }
                 Err(_) => return Err(PyError::zero_division(ZERO_DIVISION_MSG)),
             };
             let q = RBigIntGcRoot::new(q);
@@ -1528,6 +1572,7 @@ unsafe fn integer_divmod_pair(mut a: PyObjectRef, mut b: PyObjectRef) -> PyResul
     let vb = live_long_num(b);
     let (q, r) = match pyre_object::with_roots!(a, b => va.divmod(&vb)) {
         Ok(pair) => pair,
+        Err(majit_rlib::rbigint::RBigIntError::Memory) => return Err(PyError::memory_error("")),
         Err(_) => return Err(PyError::zero_division(ZERO_DIVISION_MSG)),
     };
     // `_divmod` produces two live rbigints before either wrapper is
