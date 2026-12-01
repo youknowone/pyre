@@ -2567,6 +2567,12 @@ impl<'a> Lowering<'a> {
                 "bb{mir_bb}: pair slice local {dest} from {detail}"
             )));
         };
+        // Fat-dyn dest is `{data, vtable}` without a GC owner word
+        // (`rtuple.py` `TupleRepr`; `rclass.py` `ClassRepr.getvtable`).
+        if tyref_is_fat_dyn(&dest_ty, self.llbc) {
+            self.bind_fat_dyn_pair(dest, ptr, len);
+            return Ok(());
+        }
         let ptr = if tyref_is_u8_window(&dest_ty, self.llbc)
             || tyref_is_mut_u8_slice(&dest_ty, self.llbc)
         {
@@ -2953,11 +2959,12 @@ impl<'a> Lowering<'a> {
     /// fat `&dyn Trait` / `*const dyn Trait` / `*mut dyn Trait`: an
     /// `Unsize` of a thin instance pointer whose `impl Trait for Src`
     /// vtable key resolves against `dest_ty`, a copy or `RawPtr` of a
-    /// local already bound as that pair, an `Unsize` of one (a
-    /// `VTableUpcast` keeps the same words), or a field of a registered
-    /// fat-dyn slot (`dyn_fat_field_parts`). `rclass.py` `OBJECT.typeptr`.
+    /// local already bound as that pair, a field of a registered fat-dyn
+    /// slot (`dyn_fat_field_parts`), or an `Unsize` of one (a
+    /// `VTableUpcast` keeps the same words). `rclass.py` `OBJECT.typeptr`.
     /// Charon records `Unsize(tgt, VTable(impl), extra)`; the assignment
-    /// dest names the trait, not the metadata word. An `Unsize` whose
+    /// dest names the trait, not the metadata word. A field copy into a
+    /// dest without a `len_shadow` stays one word. An `Unsize` whose
     /// vtable is unregistered stays one word.
     pub(in crate::front::mir) fn rvalue_is_dyn_fat_pair(
         &self,
@@ -3009,10 +3016,12 @@ impl<'a> Lowering<'a> {
         let (local, ty) = match &place.kind {
             PlaceKind::Local(local) => (*local as usize, &place.ty),
             PlaceKind::Projection(inner, ProjectionElem::Atom(atom)) if atom == "Deref" => {
-                let PlaceKind::Local(local) = inner.kind else {
-                    return false;
-                };
-                (local as usize, &inner.ty)
+                return self.place_is_dyn_fat_pair(inner);
+            }
+            PlaceKind::Projection(_, elem)
+                if elem.field_payload().is_some() && tyref_is_fat_dyn(&place.ty, self.llbc) =>
+            {
+                return true;
             }
             _ => return false,
         };
@@ -3077,6 +3086,114 @@ impl<'a> Lowering<'a> {
             },
             _ => Ok(None),
         }
+    }
+
+    /// `{data, vtable}` of a fat `&dyn Trait` field projection: two sibling
+    /// FieldReads of the same base/descriptor (`rtuple.py` `TupleRepr`;
+    /// `rclass.py` `ClassRepr.getvtable`).
+    fn dyn_fat_field_parts(
+        &mut self,
+        mir_bb: usize,
+        place: &Place,
+    ) -> Result<Option<(Variable, Variable)>, LowerError> {
+        if !tyref_is_fat_dyn(&place.ty, self.llbc)
+            || !matches!(
+                &place.kind,
+                PlaceKind::Projection(_, elem) if elem.field_payload().is_some()
+            )
+        {
+            return Ok(None);
+        }
+        let bb_id = self.emit_bb(mir_bb);
+        let produced = self.resolve_place(mir_bb, place.clone())?;
+        let last_is_field = self.graph.block(bb_id).operations.last().is_some_and(|op| {
+            matches!(
+                &op.kind,
+                OpKind::FieldRead { .. } if op.result.as_ref() == Some(&produced)
+            )
+        });
+        if last_is_field {
+            let (base, field, pure) = {
+                let last = self
+                    .graph
+                    .block_mut(bb_id)
+                    .operations
+                    .last_mut()
+                    .expect("last op is the field producer");
+                let OpKind::FieldRead {
+                    base,
+                    field,
+                    ty,
+                    pure,
+                    ..
+                } = &mut last.kind
+                else {
+                    return Ok(None);
+                };
+                field.vec_part = Some(crate::model::VecFieldPart::FatData);
+                field.taken_by_address = false;
+                field.inline_vec = false;
+                *ty = fat_part_value_type(
+                    crate::model::VecFieldPart::FatData,
+                    field.owner_declared_gc,
+                );
+                (base.clone(), field.clone(), *pure)
+            };
+            let meta = self.emit_fat_dyn_field_word(
+                bb_id,
+                base,
+                field,
+                pure,
+                crate::model::VecFieldPart::FatMeta,
+            );
+            return Ok(Some((produced, meta)));
+        }
+        let Some((base, field, pure)) = fat_field_producer_of(&self.graph, &produced)
+            .or_else(|| field_read_producer_of(&self.graph, &produced))
+        else {
+            return Ok(None);
+        };
+        let data = self.emit_fat_dyn_field_word(
+            bb_id,
+            base.clone(),
+            field.clone(),
+            pure,
+            crate::model::VecFieldPart::FatData,
+        );
+        let meta = self.emit_fat_dyn_field_word(
+            bb_id,
+            base,
+            field,
+            pure,
+            crate::model::VecFieldPart::FatMeta,
+        );
+        Ok(Some((data, meta)))
+    }
+
+    fn emit_fat_dyn_field_word(
+        &mut self,
+        bb_id: crate::model::BlockId,
+        base: Variable,
+        field: FieldDescriptor,
+        pure: bool,
+        part: crate::model::VecFieldPart,
+    ) -> Variable {
+        let mut field = field.with_vec_part(part);
+        field.inline_vec = false;
+        let ty = fat_part_value_type(part, field.owner_declared_gc);
+        let res = self
+            .graph
+            .alloc_value_var_with_type(fat_part_concretetype(&ty));
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: Some(res.clone()),
+            kind: OpKind::FieldRead {
+                base,
+                field,
+                ty,
+                pure,
+            },
+        });
+        res
     }
 
     fn dyn_fat_unsize_source(
@@ -4683,6 +4800,52 @@ pub(in crate::front::mir) fn fat_field_producer_of(
                         args,
                         ..
                     } if segments.last().map(|s| s.as_str()) == Some("cast_int_to_ptr")
+                        || segments.last().map(|s| s.as_str()) == Some("same_as") =>
+                    {
+                        next = args
+                            .first()
+                            .and_then(crate::model::LinkArg::as_variable)
+                            .cloned();
+                    }
+                    _ => {}
+                }
+            }
+        }
+        current = next?;
+    }
+    None
+}
+
+/// `(base, field, pure)` of the FieldRead that produced `var`, walking
+/// `same_as` / `cast_int_to_ptr` / `__cast_instance_intrinsic`.
+fn field_read_producer_of(
+    graph: &FunctionGraph,
+    var: &Variable,
+) -> Option<(Variable, crate::model::FieldDescriptor, bool)> {
+    let mut current = var.clone();
+    for _ in 0..8 {
+        let mut next = None;
+        for block in &graph.blocks {
+            for op in &block.operations {
+                if op.result.as_ref() != Some(&current) {
+                    continue;
+                }
+                match &op.kind {
+                    OpKind::FieldRead {
+                        base, field, pure, ..
+                    } => {
+                        return Some((base.clone(), field.clone(), *pure));
+                    }
+                    OpKind::UnaryOp { operand, .. } => {
+                        next = Some(operand.clone());
+                    }
+                    OpKind::Call {
+                        target: CallTarget::FunctionPath { segments, .. },
+                        args,
+                        ..
+                    } if segments.last().map(|s| s.as_str())
+                        == Some(crate::runtime_names::shims::CAST_INSTANCE)
+                        || segments.last().map(|s| s.as_str()) == Some("cast_int_to_ptr")
                         || segments.last().map(|s| s.as_str()) == Some("same_as") =>
                     {
                         next = args
@@ -7842,8 +8005,11 @@ pub(in crate::front::mir) fn dyn_unsize_src_trait_names(
 /// value (`rtuple.py` `TupleRepr`; `rclass.py` `ClassRepr.getvtable`).
 /// Formals, the return local, and Call dests of a registered fat-dyn
 /// trait, plus a registered `Unsize` dest, a field copy of a pair-ABI
-/// slot (and copies of those) take the pair ABI. An unregistered Unsize
-/// or unregistered fat-dyn formal stays one word.
+/// slot (and copies of those) take the pair ABI. That requirement
+/// propagates both ways through preserving copies, reborrows, and
+/// `VTableUpcast`s. A field copy outside such a pair chain stays one word
+/// (`dyn_trait_field_vtable_slot_reads_the_metadata_word`). An
+/// unregistered Unsize or unregistered fat-dyn formal stays one word.
 fn dyn_fat_pair_locals(body: &Unstructured, llbc: &Llbc) -> Vec<bool> {
     let n = body.locals.locals.len();
     let arg_count = body.locals.arg_count as usize;
@@ -7895,7 +8061,21 @@ fn dyn_fat_pair_locals(body: &Unstructured, llbc: &Llbc) -> Vec<bool> {
                     continue;
                 };
                 let dest = dest as usize;
-                if dest >= n || pair[dest] || !tyref_is_fat_dyn(&place.ty, llbc) {
+                if dest >= n || !tyref_is_fat_dyn(&place.ty, llbc) {
+                    continue;
+                }
+                // Pair ABI is a requirement as well as a value property.
+                // Propagate it backward through fat-dyn-preserving copies,
+                // reborrows and VTableUpcasts, stopping at a field origin.
+                if pair[dest] {
+                    if let Some(src) = rvalue_dyn_fat_src_local(rvalue)
+                        && src < n
+                        && !pair[src]
+                        && tyref_is_fat_dyn(&body.locals.locals[src].ty, llbc)
+                    {
+                        pair[src] = true;
+                        changed = true;
+                    }
                     continue;
                 }
                 if rvalue_copies_dyn_fat_pair(rvalue, &pair) {
