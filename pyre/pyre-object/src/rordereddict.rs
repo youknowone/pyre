@@ -1296,6 +1296,87 @@ where
     }
 }
 
+/// `ll_dict_lookup` FLAG_STORE. The slot already holding the key as `>= 0`,
+/// else `-1 - index_slot` for the index slot a new entry claims — the first
+/// [`DELETED`] one seen, else the [`FREE`] one that ended the probe.
+///
+/// look_inside_iff(isvirtual(d)) as [`ll_dict_lookup_orig`].
+#[majit_macros::unroll_safe]
+pub fn ll_dict_lookup_for_store_orig<K, V, S, Q>(d: &RDict<K, V, S>, hash: u64, key: &Q) -> isize
+where
+    K: Hash + Eq + Copy + EntryDummy,
+    V: Copy + EntryDummy,
+    S: BuildHasher,
+    (K, V): GcEntriesType,
+    Q: Equivalent<K> + ?Sized,
+{
+    let n = d.index_len();
+    debug_assert!(n != 0);
+    let mask = n - 1;
+    let mut i = (hash as usize) & mask;
+    let mut perturb = hash;
+    let mut deleted_slot: Option<usize> = None;
+    loop {
+        if i >= n {
+            return -1 - deleted_slot.unwrap_or(0) as isize;
+        }
+        let index = d.index_at(i);
+        if index == FREE {
+            return -1 - deleted_slot.unwrap_or(i) as isize;
+        }
+        if index == DELETED {
+            if deleted_slot.is_none() {
+                deleted_slot = Some(i);
+            }
+        } else {
+            let slot = (index - VALID_OFFSET) as usize;
+            if slot < d.num_ever_used_items && d.entry_valid(slot) {
+                let e = d.entry_at(slot);
+                if key.direct_compare(&e.key) {
+                    return slot as isize;
+                }
+                if e.f_hash == hash && key.equivalent(&e.key) {
+                    return slot as isize;
+                }
+            }
+        }
+        i = RDict::<K, V, S>::probe_next(i, perturb, mask);
+        perturb >>= PERTURB_SHIFT;
+    }
+}
+
+#[inline(never)]
+#[majit_macros::dont_look_inside]
+pub fn ll_dict_lookup_for_store_trampoline<K, V, S, Q>(
+    d: &RDict<K, V, S>,
+    hash: u64,
+    key: &Q,
+) -> isize
+where
+    K: Hash + Eq + Copy + EntryDummy,
+    V: Copy + EntryDummy,
+    S: BuildHasher,
+    (K, V): GcEntriesType,
+    Q: Equivalent<K> + ?Sized,
+{
+    ll_dict_lookup_for_store_orig(d, hash, key)
+}
+
+pub fn ll_dict_lookup_for_store<K, V, S, Q>(d: &RDict<K, V, S>, hash: u64, key: &Q) -> isize
+where
+    K: Hash + Eq + Copy + EntryDummy,
+    V: Copy + EntryDummy,
+    S: BuildHasher,
+    (K, V): GcEntriesType,
+    Q: Equivalent<K> + ?Sized,
+{
+    if !majit_rlib::jit::we_are_jitted() || rdict_lookup_iff(d, hash, key) {
+        ll_dict_lookup_for_store_orig(d, hash, key)
+    } else {
+        ll_dict_lookup_for_store_trampoline(d, hash, key)
+    }
+}
+
 /// `ll_dict_len` (`rordereddict.py`): `return d.num_live_items`.
 ///
 /// `OrderedDictRepr.rtype_len` is `hop.gendirectcall(ll_dict_len, v_dict)`.
@@ -1797,37 +1878,11 @@ where
     where
         Q: Equivalent<K> + ?Sized,
     {
-        let n = self.index_len();
-        debug_assert!(n != 0);
-        let mask = n - 1;
-        let mut i = (hash as usize) & mask;
-        let mut perturb = hash;
-        let mut deleted_slot: Option<usize> = None;
-        loop {
-            if i >= n {
-                return Err(deleted_slot.unwrap_or(0));
-            }
-            let index = self.index_at(i);
-            if index == FREE {
-                return Err(deleted_slot.unwrap_or(i));
-            }
-            if index == DELETED {
-                if deleted_slot.is_none() {
-                    deleted_slot = Some(i);
-                }
-            } else {
-                let slot = (index - VALID_OFFSET) as usize;
-                if slot < self.num_ever_used_items && self.entry_valid(slot) {
-                    if key.direct_compare(&self.key_at(slot)) {
-                        return Ok(slot);
-                    }
-                    if self.hash_at(slot) == hash && key.equivalent(&self.key_at(slot)) {
-                        return Ok(slot);
-                    }
-                }
-            }
-            i = Self::probe_next(i, perturb, mask);
-            perturb >>= PERTURB_SHIFT;
+        let i = ll_dict_lookup_for_store(self, hash, key);
+        if i >= 0 {
+            Ok(i as usize)
+        } else {
+            Err((-1 - i) as usize)
         }
     }
 
@@ -2082,8 +2137,11 @@ where
                 self.reload_table_and_entries(entries_slot);
                 reload_gcrefs(&_roots, &mut value, value_slot);
                 assert!(self.entry_valid(slot), "valid slot");
+                // `_ll_dict_setitem_lookup_done` found arm: `entry.value = value`.
                 let e = self.entry_at_mut(slot);
-                return Some(replace_value(&mut e.value, value));
+                let old = e.value;
+                e.value = value;
+                return Some(old);
             }
             Err(index_slot) => index_slot,
         };
@@ -3442,6 +3500,15 @@ mod tests {
 
     impl GcRefOffsets for Nasty {
         const GC_REF_OFFSETS: &'static [usize] = &[];
+
+        fn gc_word(self) -> crate::pyobject::PyObjectRef {
+            std::ptr::null_mut()
+        }
+
+        fn with_gc_word(self, word: crate::pyobject::PyObjectRef) -> Self {
+            let _ = word;
+            self
+        }
     }
 
     impl Hash for Nasty {
@@ -3569,6 +3636,15 @@ mod tests {
 
     impl GcRefOffsets for SplitKey {
         const GC_REF_OFFSETS: &'static [usize] = &[];
+
+        fn gc_word(self) -> crate::pyobject::PyObjectRef {
+            std::ptr::null_mut()
+        }
+
+        fn with_gc_word(self, word: crate::pyobject::PyObjectRef) -> Self {
+            let _ = word;
+            self
+        }
     }
 
     impl Hash for SplitKey {
@@ -3626,5 +3702,18 @@ mod tests {
         let lookup_hash = same_bucket_hash(3);
         assert_eq!(ll_dict_lookup(&d, lookup_hash, &probe), -1);
         assert!(d.lookup_for_store(lookup_hash, &probe).is_err());
+    }
+
+    #[test]
+    fn lookup_for_store_encodes_found_and_free_slot() {
+        let mut d: RDict<i64, (), crate::dictmultiobject::IntKeyHash> = RDict::new();
+        d.insert(1, ());
+        d.insert(2, ());
+        let hash_of_1 = d.hash_of(&1);
+        let found = d.lookup_for_store(hash_of_1, &1);
+        assert!(found.is_ok());
+        assert_eq!(found.ok(), d.lookup(hash_of_1, &1));
+        let h = d.hash_of(&99);
+        assert!(matches!(d.lookup_for_store(h, &99), Err(_)));
     }
 }

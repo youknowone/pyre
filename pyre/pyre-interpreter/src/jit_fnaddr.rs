@@ -7071,6 +7071,12 @@ where
     );
     p3_inst!(
         entries,
+        "pyre_object::rordereddict::ll_dict_lookup_for_store_trampoline",
+        pyre_object::rordereddict::ll_dict_lookup_for_store_trampoline::<K, V, S, K>,
+        &kvsk,
+    );
+    p3_inst!(
+        entries,
         "pyre_object::rordereddict::ll_dict_contains_trampoline",
         pyre_object::rordereddict::ll_dict_contains_trampoline::<K, V, S, K>,
         &kvsk,

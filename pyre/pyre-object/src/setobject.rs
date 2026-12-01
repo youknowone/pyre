@@ -906,6 +906,14 @@ impl crate::rordereddict::DirectCompare for IdentitySetKey {
 
 impl crate::rordereddict::GcRefOffsets for IdentitySetKey {
     const GC_REF_OFFSETS: &'static [usize] = &[0];
+
+    fn gc_word(self) -> crate::pyobject::PyObjectRef {
+        self.0
+    }
+
+    fn with_gc_word(self, word: crate::pyobject::PyObjectRef) -> Self {
+        IdentitySetKey(word)
+    }
 }
 
 /// `setobject.py IdentitySetStrategy.get_empty_dict` — `{}` keyed by
