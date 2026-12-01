@@ -28533,6 +28533,13 @@ mod tests {
             &HashSet::new(),
             &std::collections::HashMap::new(),
         );
+        let inst_size = inst_layout.size;
+        let inst_valid = inst_layout
+            .fields
+            .iter()
+            .find(|f| f.name == "f_valid")
+            .unwrap()
+            .offset;
         assert_eq!(
             template_layout
                 .fields
@@ -28542,15 +28549,7 @@ mod tests {
                 .offset,
             8
         );
-        assert_eq!(
-            inst_layout
-                .fields
-                .iter()
-                .find(|field| field.name == "f_valid")
-                .expect("instantiation f_valid")
-                .offset,
-            16
-        );
+        assert_eq!(inst_valid, 16);
         let mut cc = CallControl::new();
         cc.set_known_struct_names(names);
         let mut fields = crate::front::StructFieldRegistry::default();
@@ -28580,8 +28579,12 @@ mod tests {
             .interiorfielddescrof_keyed(1, &Some(atid.clone()), &Some(arr), "f_valid", None, None)
             .expect("interior field descr");
         let ifd = descr.as_interior_field_descr().expect("InteriorFieldDescr");
-        assert_eq!(ifd.field_descr().offset(), 16);
-        assert_eq!(ifd.array_descr().item_size(), 40);
+        assert_eq!(ifd.field_descr().offset(), inst_valid);
+        assert_eq!(ifd.array_descr().item_size(), inst_size);
+        if crate::layout::target_word_size() == 8 {
+            assert_eq!(ifd.field_descr().offset(), 16);
+            assert_eq!(ifd.array_descr().item_size(), 40);
+        }
         assert_ne!(ifd.field_descr().offset(), 8);
         assert_eq!(
             ifd.array_descr().cache_key(),
@@ -29116,6 +29119,13 @@ mod tests {
             &HashSet::new(),
             &std::collections::HashMap::new(),
         );
+        let inst_size = inst_layout.size;
+        let inst_valid = inst_layout
+            .fields
+            .iter()
+            .find(|f| f.name == "f_valid")
+            .unwrap()
+            .offset;
         assert_eq!(
             template_layout
                 .fields
@@ -29125,15 +29135,7 @@ mod tests {
                 .offset,
             8
         );
-        assert_eq!(
-            inst_layout
-                .fields
-                .iter()
-                .find(|field| field.name == "f_valid")
-                .expect("instantiation f_valid")
-                .offset,
-            16
-        );
+        assert_eq!(inst_valid, 16);
         let mut cc = CallControl::new();
         cc.set_known_struct_names(names);
         let mut fields = crate::front::StructFieldRegistry::default();
@@ -29170,8 +29172,12 @@ mod tests {
             )
             .expect("interior field descr");
         let ifd = descr.as_interior_field_descr().expect("InteriorFieldDescr");
-        assert_eq!(ifd.field_descr().offset(), 16);
-        assert_eq!(ifd.array_descr().item_size(), 40);
+        assert_eq!(ifd.field_descr().offset(), inst_valid);
+        assert_eq!(ifd.array_descr().item_size(), inst_size);
+        if crate::layout::target_word_size() == 8 {
+            assert_eq!(ifd.field_descr().offset(), 16);
+            assert_eq!(ifd.array_descr().item_size(), 40);
+        }
         assert_ne!(ifd.field_descr().offset(), 8);
         assert_eq!(
             ifd.array_descr().cache_key(),

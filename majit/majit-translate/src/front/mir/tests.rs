@@ -16562,11 +16562,12 @@ fn ptr_add_of_i64_scales_count_then_direct_ptradd() {
     );
 }
 
-/// Generic `repr(C)` `Entry` whose TypeDecl layout is OffsetOf, plus a
-/// concrete 8-byte pointer-shaped `ObjectKey` (`json_ty_byte_size` /
-/// `instantiated_field_size_align`).
+/// Generic `repr(C)` `Entry` whose TypeDecl layout is OffsetOf and whose
+/// `key` field is `TypeVar Bound[0,0]`, plus a concrete 8-byte
+/// pointer-shaped `ObjectKey` and a 16-byte `WideKey`
+/// (`json_ty_byte_size` / `instantiated_field_size_align`).
 fn generic_repr_c_entry_type_decls() -> Vec<serde_json::Value> {
-    let key_ty = interior_adt(1);
+    let key_ty = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
     let bool_ty = serde_json::json!({"Scalar": "Bool"});
     let thin_ptr = serde_json::json!({"RawPtr": [{"Tuple": []}, "Mut"]});
     let hash_ty = scalar_ty("U64");
@@ -16599,7 +16600,15 @@ fn generic_repr_c_entry_type_decls() -> Vec<serde_json::Value> {
         &[0],
         false,
     );
-    vec![entry, key]
+    let wide_key = interior_c_struct(
+        2,
+        &["fixture", "WideKey"],
+        &[("lo", scalar_ty("U64")), ("hi", scalar_ty("U64"))],
+        16,
+        &[0, 8],
+        false,
+    );
+    vec![entry, key, wide_key]
 }
 
 fn generic_repr_c_entry_adt_node() -> serde_json::Value {
@@ -16608,11 +16617,26 @@ fn generic_repr_c_entry_adt_node() -> serde_json::Value {
     })
 }
 
+fn generic_repr_c_entry_wide_adt_node() -> serde_json::Value {
+    serde_json::json!({
+        "Adt": {"id": 0, "generics": {"types": [{"Adt": {"id": 2}}]}}
+    })
+}
+
 #[test]
 fn json_ty_byte_size_generic_repr_c_entry_after_subst() {
     let llbc = llbc_with_types("fixture", generic_repr_c_entry_type_decls(), vec![]);
     let node = generic_repr_c_entry_adt_node();
     assert_eq!(super::json_ty_byte_size(&node, &llbc), Some(32));
+    let wide_node = generic_repr_c_entry_wide_adt_node();
+    let wide_layout = super::instantiated_field_size_align(&llbc, &wide_node, &[], &[], 0);
+    assert_eq!(
+        super::json_ty_byte_size(&wide_node, &llbc),
+        wide_layout.map(|(size, _)| size as i64)
+    );
+    if crate::layout::target_word_size() == 8 {
+        assert_eq!(wide_layout.map(|(size, _)| size), Some(40));
+    }
 }
 
 #[test]
