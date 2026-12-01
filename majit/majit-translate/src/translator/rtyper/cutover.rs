@@ -3899,8 +3899,7 @@ pub(crate) fn populate_call_registry_from_call_graphs(
         };
         if should_store {
             let signature = crate::codewriter::call::StoreCore::signature_from_graph(&graph);
-            let body = function_graphs
-                .body(path)
+            let body = source_body_for_funcobj(function_graphs, &entry, path)
                 .expect("a declared path names a funcobj");
             pending.insert(entry_ptr, (key, Rc::clone(graph), entry, signature, body));
         }
@@ -4113,9 +4112,42 @@ fn describe_declared_funcobj(
     alias_graphstore_spellings(Some(store), registry, key, &entry);
     publish_source_signature(&graph, &entry);
     seed_declared_funcptr_type(&graph, &entry, Some(registry.bookkeeper()));
-    let body = store.body(&path).expect("a declared path names a funcobj");
+    record_fun_decl_identity_for_graphstore_path(store, &entry, &path);
+    let body =
+        source_body_for_funcobj(store, &entry, &path).expect("a declared path names a funcobj");
     install_source_graph(registry, key, &graph, &entry, &signature, &body);
     Some(entry)
+}
+
+/// GraphStore body of a FunctionDesc (`bookkeeper.py Bookkeeper.getdesc` /
+/// `description.py FunctionDesc`). A Charon identity spelling in
+/// `funcobj_keys` that still resolves wins; other recorded keys next;
+/// `fallback` is the display name used only when none of those resolve.
+fn source_body_for_funcobj(
+    store: &crate::codewriter::call::GraphStore,
+    entry: &FunctionEntry,
+    fallback: &crate::parse::CallPath,
+) -> Option<crate::codewriter::call::StoredBody> {
+    let fd = entry.function_desc.borrow();
+    let mut other = None;
+    for key in &fd.funcobj_keys {
+        let path = key.call_path();
+        if path
+            .segments
+            .iter()
+            .any(|s| crate::front::mir::is_trait_impl_identity_segment(s))
+        {
+            if let Some(body) = store.body(&path) {
+                return Some(body);
+            }
+        } else if other.is_none() && store.names_funcobj(&path) {
+            other = Some(path);
+        }
+    }
+    if let Some(path) = other {
+        return store.body(&path);
+    }
+    store.body(fallback)
 }
 
 /// Already-registered GraphStore alias of `path`'s funcobj, if any.
@@ -4613,7 +4645,8 @@ fn alias_opaque_stub_keys_onto_graphstore(
         alias_graphstore_spellings(Some(store), registry, &key, &entry);
         publish_source_signature(&header, &entry);
         seed_declared_funcptr_type(&header, &entry, Some(registry.bookkeeper()));
-        if let Some(body) = store.body(&path) {
+        record_fun_decl_identity_for_graphstore_path(store, &entry, &path);
+        if let Some(body) = source_body_for_funcobj(store, &entry, &path) {
             install_source_graph(registry, &canonical_key, &header, &entry, &signature, &body);
         }
     }
@@ -17991,6 +18024,60 @@ mod tests {
         assert!(
             Rc::ptr_eq(&identity_entry, &inherent_entry),
             "declared GraphStore aliases of one funcobj must share one FunctionDesc"
+        );
+    }
+
+    /// Shared Charon `<Impl>::gc_word` display of two impls stays
+    /// unresolved (`bookkeeper.py Bookkeeper.getdesc` /
+    /// `description.py FunctionDesc`). Each identity spelling keeps its
+    /// own FunctionDesc; the display name on those descs does not change.
+    #[test]
+    fn populate_leaves_shared_impl_display_unresolved_and_keeps_identity_entries() {
+        let display =
+            crate::parse::CallPath::from_segments(["rordereddict_entries", "<Impl>", "gc_word"]);
+        let bytes_id = crate::parse::CallPath::from_segments([
+            "rordereddict_entries",
+            "<Impl>",
+            "<impl GcRefOffsets<BytesKey>>",
+            "gc_word",
+        ]);
+        let utf8_id = crate::parse::CallPath::from_segments([
+            "rordereddict_entries",
+            "<Impl>",
+            "<impl GcRefOffsets<Utf8Str>>",
+            "gc_word",
+        ]);
+        let mut bytes = empty_return_graph("rordereddict_entries::<Impl>::gc_word");
+        bytes.source_identity =
+            Some("rordereddict_entries::<Impl>::<impl GcRefOffsets<BytesKey>>::gc_word".into());
+        let mut utf8 = empty_return_graph("rordereddict_entries::<Impl>::gc_word");
+        utf8.source_identity =
+            Some("rordereddict_entries::<Impl>::<impl GcRefOffsets<Utf8Str>>::gc_word".into());
+        let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
+        let registry = std::rc::Rc::new(CallRegistry::new(ann.bookkeeper.clone()));
+        let mut graphs = crate::codewriter::call::GraphStore::default();
+        graphs.insert(bytes_id.clone(), bytes.clone());
+        graphs.insert(display.clone(), bytes);
+        graphs.insert(utf8_id.clone(), utf8.clone());
+        graphs.insert(display.clone(), utf8);
+        populate_call_registry_from_call_graphs(&graphs, &[], &[], &[], &[], &registry).unwrap();
+        assert!(
+            registry.lookup(&FunctionPathKey::from(&display)).is_none(),
+            "ambiguous display must not resolve to a FunctionDesc"
+        );
+        let bytes_entry = registry
+            .lookup(&FunctionPathKey::from(&bytes_id))
+            .expect("BytesKey identity FunctionDesc");
+        let utf8_entry = registry
+            .lookup(&FunctionPathKey::from(&utf8_id))
+            .expect("Utf8Str identity FunctionDesc");
+        assert!(
+            !Rc::ptr_eq(&bytes_entry, &utf8_entry),
+            "each impl keeps its own FunctionDesc"
+        );
+        assert_eq!(
+            bytes_entry.function_desc.borrow().name,
+            utf8_entry.function_desc.borrow().name
         );
     }
 

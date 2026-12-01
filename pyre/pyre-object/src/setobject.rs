@@ -906,6 +906,14 @@ impl crate::rordereddict::DirectCompare for IdentitySetKey {
 
 impl crate::rordereddict::GcRefOffsets for IdentitySetKey {
     const GC_REF_OFFSETS: &'static [usize] = &[0];
+
+    fn gc_word(self) -> crate::pyobject::PyObjectRef {
+        self.0
+    }
+
+    fn with_gc_word(self, word: crate::pyobject::PyObjectRef) -> Self {
+        IdentitySetKey(word)
+    }
 }
 
 /// `setobject.py IdentitySetStrategy.get_empty_dict` — `{}` keyed by
@@ -2502,12 +2510,22 @@ static SET_LOCKS: crate::objlock::LockFamily = crate::objlock::LockFamily::new()
 
 type SetGuard = crate::objlock::ObjectLockGuard;
 
-/// Acquire a set's stripe without letting a contending mutator prevent a GC
-/// stop-the-world. Only the acquire is opaque; the guarded set operation stays
-/// visible to source translation, matching listobject/dictmultiobject.
-#[majit_macros::dont_look_inside]
+/// PyPy runs every set operation under the GIL and has no per-set lock
+/// (`pypy/objspace/std/setobject.py`). `gil.py` `GILThreadLocals.gil_ready`
+/// (`_immutable_fields_ = ['gil_ready?']`) stays 0 until `setup_threads`, so
+/// while the process has no other thread the guard holds the zero word and
+/// its release does nothing: a traced body records no lock call. Publication
+/// fails the guard on the folded zero; the retrace calls
+/// [`w_set_lock_acquire`], whose stripe restores the indivisible operation
+/// boundary the GIL supplies. Same shape as `listobject::w_list_lock`.
 unsafe fn w_set_lock(obj: PyObjectRef) -> SetGuard {
-    crate::objlock::ObjectLockGuard::from_word(w_set_lock_acquire(obj))
+    let ready = crate::gil_ready::gil_ready_word();
+    let lock = if ready != 0 {
+        w_set_lock_acquire(obj)
+    } else {
+        0
+    };
+    crate::objlock::ObjectLockGuard::from_word(lock)
 }
 
 /// [`w_set_lock`] for the residual-call ABI: the guard's lock word.
@@ -6901,5 +6919,16 @@ mod tests {
             object_set_strategy_ref(),
             object_set_strategy_ref()
         ));
+    }
+
+    #[test]
+    fn set_lock_takes_stripe_after_thread_publication() {
+        crate::gil_ready::publish_gil_ready_for_test();
+        let obj = w_set_new();
+        unsafe {
+            let guard = w_set_lock(obj);
+            assert_ne!(guard.word(), 0);
+            drop(guard);
+        }
     }
 }

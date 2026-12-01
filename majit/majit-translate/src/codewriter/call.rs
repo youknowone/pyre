@@ -3148,6 +3148,13 @@ pub(crate) struct StoreCore {
     declarations: FuncObjDeclarations,
     /// How many of `declarations` this store has registered.
     declared_upto: std::cell::Cell<usize>,
+    /// Spellings that named two function objects (`bookkeeper.py
+    /// Bookkeeper.getdesc` / `description.py FunctionDesc`). Sorted so a
+    /// later registration cannot rebind them.
+    ambiguous_paths: std::cell::RefCell<Vec<Rc<CallPath>>>,
+    /// Owner-leaf spellings a trait-impl fill bound, sorted like
+    /// `ambiguous_paths` (`bookkeeper.py Bookkeeper.getdesc`).
+    filled_owner_leaves: std::cell::RefCell<Vec<Rc<CallPath>>>,
 }
 
 /// A funcobj the front end declared under the path its call sites name:
@@ -3728,17 +3735,30 @@ impl StoreCore {
     /// pass, so its build catches up on all of them. Another alias of the
     /// same funcobj folds its stamps onto the stored slot. A path already
     /// declared keeps its first funcobj, as `FunctionDesc.cachedgraph`
-    /// returns the graph it built first for a key.
+    /// returns the graph it built first for a key. A spelling already
+    /// bound to a different funcobj identity is left unresolved
+    /// (`bookkeeper.py Bookkeeper.getdesc`).
     fn declare(&self, declared: DeclaredFuncObj) {
         let DeclaredFuncObj {
             path,
             graph,
             transform,
         } = declared;
-        if self.path_to_key.borrow().contains_key(&path) {
+        let key = graph.graph_key();
+        let existing = self.path_to_key.borrow().get(&path).cloned();
+        let displaced = existing.as_ref().is_none_or(|old| old.0 != key.0)
+            && self.displace_filled_owner_leaf(&path);
+        if !displaced && self.is_ambiguous_path(&path) {
             return;
         }
-        let key = graph.graph_key();
+        if !displaced && let Some(existing) = existing {
+            if existing.0 == key.0 {
+                return;
+            }
+            self.unbind_path(&path);
+            self.record_ambiguous_path(Rc::new(path));
+            return;
+        }
         let identity = graph.header().func_identity_path.clone();
         let mut attrs = FuncObjAttrs::from_decorator_hints(&transform.hints);
         {
@@ -3764,7 +3784,7 @@ impl StoreCore {
                 }
             }
         }
-        self.bind_path(path.clone(), key);
+        self.bind_primary_path(path.clone(), key);
         self.bind_stamped_identity(&path, identity.as_deref());
     }
 
@@ -3977,7 +3997,7 @@ impl StoreCore {
                     .insert(key.clone(), std::rc::Rc::new(GraphSlot::built(graph)));
             }
         }
-        self.bind_path(path.clone(), key);
+        self.bind_primary_path(path.clone(), key);
         self.bind_stamped_identity(&path, identity.as_deref());
     }
 
@@ -4026,7 +4046,7 @@ impl StoreCore {
                     // Same GraphKey is one funcobj (`bookkeeper.py
                     // Bookkeeper.getdesc`). Bind this spelling even when the
                     // occupying LazyGraph is a different unbuilt handle.
-                    self.bind_path(path.clone(), key);
+                    self.bind_primary_path(path.clone(), key);
                     self.bind_stamped_identity(&path, identity.as_deref());
                     return;
                 };
@@ -4039,7 +4059,7 @@ impl StoreCore {
                 return;
             }
         }
-        self.bind_path(path.clone(), key);
+        self.bind_primary_path(path.clone(), key);
         self.bind_stamped_identity(&path, identity.as_deref());
     }
 
@@ -4745,8 +4765,16 @@ impl StoreCore {
 
     /// Record `path` as a spelling of `key`. The slot of `key` owns the
     /// sorted list (`bookkeeper.py getdesc`: one desc per callable).
+    /// An ambiguous spelling stays unresolved (`bookkeeper.py
+    /// Bookkeeper.getdesc` / `description.py FunctionDesc`).
     fn bind_path(&self, path: CallPath, key: GraphKey) {
         let path = Rc::new(path);
+        let previous = self.path_to_key.borrow().get(&path).cloned();
+        let displaced = previous.as_ref().is_none_or(|old| old.0 != key.0)
+            && self.displace_filled_owner_leaf(&path);
+        if !displaced && self.is_ambiguous_path(&path) {
+            return;
+        }
         let previous = self
             .path_to_key
             .borrow_mut()
@@ -4757,6 +4785,126 @@ impl StoreCore {
             self.remove_spelling(&old, &path);
         }
         self.add_spelling(&key, path);
+    }
+
+    /// Primary graph registration (`insert` / `insert_lazy` / `declare`).
+    /// `bookkeeper.py Bookkeeper.getdesc`: one desc per function object;
+    /// a spelling already bound to a different funcobj identity
+    /// (`GraphKey.0`) is unbound and recorded so a later registration
+    /// cannot rebind it. Identity spellings stay bound. Re-registration
+    /// of the same GraphKey, or of the same identity, keeps the current
+    /// overwrite. An inherent of a filled owner-leaf displaces the fill
+    /// rather than joining that equal-standing census.
+    fn bind_primary_path(&self, path: CallPath, key: GraphKey) {
+        let previous = self.path_to_key.borrow().get(&path).cloned();
+        if previous.as_ref().is_none_or(|old| old.0 != key.0)
+            && self.displace_filled_owner_leaf(&path)
+        {
+            self.bind_path(path, key);
+            return;
+        }
+        if self.is_ambiguous_path(&path) {
+            return;
+        }
+        match previous {
+            Some(old) if old == key => self.bind_path(path, key),
+            Some(old) if old.0 != key.0 => {
+                self.unbind_path(&path);
+                self.record_ambiguous_path(Rc::new(path));
+            }
+            _ => self.bind_path(path, key),
+        }
+    }
+
+    fn graph_spec_rank(spec: crate::parse::GraphSpecialization) -> u8 {
+        match spec {
+            crate::parse::GraphSpecialization::Regular => 0,
+            crate::parse::GraphSpecialization::AccessDirect => 1,
+        }
+    }
+
+    fn call_path_cmp(a: &CallPath, b: &CallPath) -> std::cmp::Ordering {
+        a.segments.cmp(&b.segments).then(
+            Self::graph_spec_rank(a.specialization).cmp(&Self::graph_spec_rank(b.specialization)),
+        )
+    }
+
+    fn is_ambiguous_path(&self, path: &CallPath) -> bool {
+        self.ambiguous_paths
+            .borrow()
+            .binary_search_by(|bound| Self::call_path_cmp(bound, path))
+            .is_ok()
+    }
+
+    fn record_ambiguous_path(&self, path: Rc<CallPath>) {
+        let mut paths = self.ambiguous_paths.borrow_mut();
+        match paths.binary_search_by(|bound| Self::call_path_cmp(bound, &path)) {
+            Ok(_) => {}
+            Err(i) => paths.insert(i, path),
+        }
+    }
+
+    fn is_filled_owner_leaf(&self, path: &CallPath) -> bool {
+        self.filled_owner_leaves
+            .borrow()
+            .binary_search_by(|bound| Self::call_path_cmp(bound, path))
+            .is_ok()
+    }
+
+    /// Record `path` as a trait-impl owner-leaf fill. A second fill of the
+    /// same spelling is equal-standing and stays unresolved
+    /// (`bookkeeper.py Bookkeeper.getdesc`).
+    pub(crate) fn record_owner_leaf_fill(&self, path: CallPath) {
+        let path = Rc::new(path);
+        let mut paths = self.filled_owner_leaves.borrow_mut();
+        match paths.binary_search_by(|bound| Self::call_path_cmp(bound, &path)) {
+            Ok(_) => {
+                drop(paths);
+                self.unbind_path(&path);
+                self.record_ambiguous_path(path);
+            }
+            Err(i) => paths.insert(i, path),
+        }
+    }
+
+    /// A second trait-impl fill of an already-filled owner-leaf stays
+    /// unresolved; an inherent occupying the spelling is left bound.
+    pub(crate) fn collide_owner_leaf_fill(&self, path: &CallPath) {
+        if !self.is_filled_owner_leaf(path) {
+            return;
+        }
+        self.unbind_path(path);
+        self.record_ambiguous_path(Rc::new(path.clone()));
+    }
+
+    fn take_filled_owner_leaf(&self, path: &CallPath) -> bool {
+        let mut paths = self.filled_owner_leaves.borrow_mut();
+        match paths.binary_search_by(|bound| Self::call_path_cmp(bound, path)) {
+            Ok(i) => {
+                paths.remove(i);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn clear_ambiguous_path(&self, path: &CallPath) {
+        let mut paths = self.ambiguous_paths.borrow_mut();
+        if let Ok(i) = paths.binary_search_by(|bound| Self::call_path_cmp(bound, path)) {
+            paths.remove(i);
+        }
+    }
+
+    /// An inherent registration of a filled owner-leaf displaces the
+    /// fill rather than marking the spelling ambiguous (`bookkeeper.py
+    /// Bookkeeper.getdesc`).
+    fn displace_filled_owner_leaf(&self, path: &CallPath) -> bool {
+        if !self.take_filled_owner_leaf(path) {
+            return false;
+        }
+        self.clear_ambiguous_path(path);
+        self.unbind_path(path);
+        true
     }
 
     /// Drop `path` from `path_to_key` and the slot spelling list.
@@ -4946,19 +5094,16 @@ impl StoreCore {
     /// store does not already bind it to a different key. Ambiguous
     /// spellings stay unbound (`bookkeeper.py Bookkeeper.getdesc`).
     pub(crate) fn bind_unique_alias_proposals(&mut self, mut proposals: Vec<(CallPath, GraphKey)>) {
-        fn spec_rank(spec: crate::parse::GraphSpecialization) -> u8 {
-            match spec {
-                crate::parse::GraphSpecialization::Regular => 0,
-                crate::parse::GraphSpecialization::AccessDirect => 1,
-            }
-        }
         proposals.sort_by(|a, b| {
             a.0.segments
                 .cmp(&b.0.segments)
-                .then(spec_rank(a.0.specialization).cmp(&spec_rank(b.0.specialization)))
+                .then(
+                    Self::graph_spec_rank(a.0.specialization)
+                        .cmp(&Self::graph_spec_rank(b.0.specialization)),
+                )
                 .then(a.1.0.cmp(&b.1.0))
                 .then(a.1.1.cmp(&b.1.1))
-                .then(spec_rank(a.1.2).cmp(&spec_rank(b.1.2)))
+                .then(Self::graph_spec_rank(a.1.2).cmp(&Self::graph_spec_rank(b.1.2)))
         });
         let mut i = 0;
         while i < proposals.len() {
@@ -4971,11 +5116,15 @@ impl StoreCore {
             let path = proposals[i].0.clone();
             if !unique {
                 self.unbind_path(&path);
+                self.record_ambiguous_path(Rc::new(path));
             } else {
                 match self.key_for(&path) {
                     None => self.bind_path(path, key0),
                     Some(existing) if existing == key0 => {}
-                    Some(_) => self.unbind_path(&path),
+                    Some(_) => {
+                        self.unbind_path(&path);
+                        self.record_ambiguous_path(Rc::new(path));
+                    }
                 }
             }
             i = j;
@@ -10499,11 +10648,14 @@ impl CallControl {
     /// Register a concrete trait-impl method under its trait-impl identity
     /// (`CallPath::for_trait_impl_method`, `<Impl#{id}>`).
     ///
-    /// When `fill_owner_leaf` is set, owner-leaf is filled only if vacant:
-    /// an inherent of this leaf on this owner already occupies it. The
-    /// `dyn Trait` PBC family lists the identity path, never the inherent
-    /// that may sit at owner-leaf. Primitive `Self` (no ADT owner) leaves
-    /// owner-leaf unset so two widths do not collapse onto one path.
+    /// When `fill_owner_leaf` is set, owner-leaf is a provisional fill if
+    /// vacant: an inherent of this leaf on this owner takes the spelling
+    /// in either registration order. A second trait-impl fill of an
+    /// already-filled spelling stays unresolved (`bookkeeper.py
+    /// Bookkeeper.getdesc`). The `dyn Trait` PBC family lists the identity
+    /// path, never the inherent that may sit at owner-leaf. Primitive
+    /// `Self` (no ADT owner) leaves owner-leaf unset so two widths do not
+    /// collapse onto one path.
     pub fn register_trait_impl_method(
         &mut self,
         impl_type: &str,
@@ -10522,7 +10674,10 @@ impl CallControl {
         if fill_owner_leaf {
             let owner_leaf = CallPath::for_impl_method(impl_type, method_name);
             if !self.function_graphs.names_funcobj(&owner_leaf) {
-                self.register_function_graph(owner_leaf, graph);
+                self.register_function_graph(owner_leaf.clone(), graph);
+                self.function_graphs.record_owner_leaf_fill(owner_leaf);
+            } else {
+                self.function_graphs.collide_owner_leaf_fill(&owner_leaf);
             }
         }
     }
@@ -22667,6 +22822,69 @@ mod tests {
             store.key_for(&harvest),
             Some(bound),
             "occupancy harvest DISPLAY must stay bound"
+        );
+    }
+
+    /// Shared Charon `<Impl>::gc_word` display of two trait-impl
+    /// funcobjs stays unresolved (`bookkeeper.py Bookkeeper.getdesc` /
+    /// `description.py FunctionDesc`). Identity spellings stay bound.
+    /// A third registration of the display does not rebind it. Same
+    /// GraphKey re-registration keeps the spelling bound.
+    #[test]
+    fn bind_path_leaves_shared_impl_display_spelling_unresolved() {
+        let display = CallPath::from_segments(["rordereddict_entries", "<Impl>", "gc_word"]);
+        let bytes_identity = CallPath::from_segments([
+            "rordereddict_entries",
+            "<Impl>",
+            "<impl GcRefOffsets<BytesKey>>",
+            "gc_word",
+        ]);
+        let utf8_identity = CallPath::from_segments([
+            "rordereddict_entries",
+            "<Impl>",
+            "<impl GcRefOffsets<Utf8Str>>",
+            "gc_word",
+        ]);
+        let mut bytes_graph = FunctionGraph::new("rordereddict_entries::<Impl>::gc_word");
+        bytes_graph.source_identity =
+            Some("rordereddict_entries::<Impl>::<impl GcRefOffsets<BytesKey>>::gc_word".into());
+        let mut utf8_graph = FunctionGraph::new("rordereddict_entries::<Impl>::gc_word");
+        utf8_graph.source_identity =
+            Some("rordereddict_entries::<Impl>::<impl GcRefOffsets<Utf8Str>>::gc_word".into());
+        assert_ne!(bytes_graph.graph_key().0, utf8_graph.graph_key().0);
+        let bytes_key = bytes_graph.graph_key();
+        let utf8_key = utf8_graph.graph_key();
+        let mut store = GraphStore::new();
+        store.insert(display.clone(), bytes_graph.clone());
+        store.insert(display.clone(), bytes_graph.clone());
+        assert_eq!(
+            store.key_for(&display),
+            Some(bytes_key.clone()),
+            "same GraphKey re-registration keeps the display bound"
+        );
+        store.insert(bytes_identity.clone(), bytes_graph);
+        store.insert(utf8_identity.clone(), utf8_graph.clone());
+        store.insert(display.clone(), utf8_graph);
+        assert_eq!(
+            store.key_for(&display),
+            None,
+            "ambiguous display stays unbound"
+        );
+        assert_eq!(store.key_for(&bytes_identity), Some(bytes_key));
+        assert_eq!(store.key_for(&utf8_identity), Some(utf8_key.clone()));
+        let mut str_graph = FunctionGraph::new("rordereddict_entries::<Impl>::gc_word");
+        str_graph.source_identity =
+            Some("rordereddict_entries::<Impl>::<impl GcRefOffsets<StrKey>>::gc_word".into());
+        store.insert(display.clone(), str_graph);
+        assert_eq!(
+            store.key_for(&display),
+            None,
+            "a third registration must not rebind an ambiguous display"
+        );
+        assert_eq!(
+            store.key_for(&utf8_identity),
+            Some(utf8_key),
+            "identity spelling stays bound"
         );
     }
 

@@ -28,6 +28,10 @@ pub trait ResidualSlot {}
 /// typed widening bridge before a word-returning dispatcher may call it.
 pub trait ResidualRet {}
 
+/// `()` is a ZST parameter: the residual ABI classifies it `Type::Void` and
+/// skips it (`resolve_non_void_arg_types_from_vars`); the Rust ABI does not
+/// pass it. Both sides agree it is absent, so it is describable.
+impl ResidualSlot for () {}
 impl ResidualRet for () {}
 
 macro_rules! residual_scalar {
@@ -381,31 +385,13 @@ extern "C" fn w_dict_lookup_int_strategy_word(obj: i64, key: i64) -> i64 {
     .unwrap_or(pyre_object::PY_NULL) as usize as i64
 }
 
-/// One-word residual ABI for [`pyre_object::rordereddict::ll_dict_hash_of`].
-/// The graph passes a one-word key by value (`rordereddict.py` `d.keyhash(key)`);
-/// the Rust item borrows it, so the host takes the word and borrows locally.
-/// Published as a plain Rust `fn`, matching `ll_dict_hash_of`, so `p2_inst!`
-/// can take the item (`publish_p2` proofs a `fn(...)`, not `extern "C" fn`).
-fn ll_dict_hash_of_word<K, V, S>(d: &pyre_object::rordereddict::RDict<K, V, S>, key: K) -> u64
-where
-    K: std::hash::Hash
-        + Eq
-        + Copy
-        + pyre_object::rordereddict::EntryDummy
-        + pyre_object::rordereddict::GcRefOffsets,
-    V: Copy + pyre_object::rordereddict::EntryDummy + pyre_object::rordereddict::GcRefOffsets,
-    S: std::hash::BuildHasher,
-    (K, V): pyre_object::rordereddict::GcEntriesType,
-{
-    pyre_object::rordereddict::ll_dict_hash_of::<K, V, S, K>(d, &key)
-}
-
 /// One-word residual ABI for [`pyre_object::rordereddict::ll_dict_lookup_trampoline`]
-/// (`ll_dict_lookup`).
+/// (`ll_dict_lookup`). Argument order is `ll_call_lookup_function(d, key, hash, flag)`.
 fn ll_dict_lookup_trampoline_word<K, V, S>(
     d: &pyre_object::rordereddict::RDict<K, V, S>,
-    hash: u64,
     key: K,
+    hash: u64,
+    flag: i64,
 ) -> isize
 where
     K: std::hash::Hash + Eq + Copy + pyre_object::rordereddict::EntryDummy,
@@ -414,7 +400,7 @@ where
     (K, V): pyre_object::rordereddict::GcEntriesType,
     K: pyre_object::rordereddict::Equivalent<K>,
 {
-    pyre_object::rordereddict::ll_dict_lookup_trampoline::<K, V, S, K>(d, hash, &key)
+    pyre_object::rordereddict::ll_dict_lookup_trampoline::<K, V, S, K>(d, &key, hash, flag)
 }
 
 /// One-word residual ABI for [`pyre_object::rordereddict::ll_dict_contains_trampoline`].
@@ -1173,6 +1159,30 @@ pub mod word_publish {
             self.0 as usize as i64
         }
     }
+    impl WordAbi for pyre_object::dictmultiobject::ObjectKey {
+        type Reg = i64;
+        const IS_WORD: bool = false;
+        /// # Safety
+        /// See [`WordAbi::from_reg`].
+        unsafe fn from_reg(reg: i64) -> Self {
+            Self(reg as usize as pyre_object::PyObjectRef)
+        }
+        fn into_reg(self) -> i64 {
+            self.0 as usize as i64
+        }
+    }
+    impl WordAbi for pyre_object::setobject::IdentitySetKey {
+        type Reg = i64;
+        const IS_WORD: bool = false;
+        /// # Safety
+        /// See [`WordAbi::from_reg`].
+        unsafe fn from_reg(reg: i64) -> Self {
+            Self(reg as usize as pyre_object::PyObjectRef)
+        }
+        fn into_reg(self) -> i64 {
+            self.0 as usize as i64
+        }
+    }
     impl WordAbi for pyre_object::dictmultiobject::BytesKey {
         type Reg = i64;
         const IS_WORD: bool = false;
@@ -1868,6 +1878,14 @@ macro_rules! p3 {
         publish_p3($e, $p, |a0, a1, a2| $f(a0, a1, a2), $f);
     };
 }
+macro_rules! p4 {
+    ($e:expr, $p:expr, $f:path $(,)?) => {
+        publish_p4($e, $p, $f, $f);
+    };
+    ($e:expr, $p:expr, $f:expr $(,)?) => {
+        publish_p4($e, $p, |a0, a1, a2, a3| $f(a0, a1, a2, a3), $f);
+    };
+}
 macro_rules! pa3 {
     ($e:expr, $m:expr, $r:expr, $f:path $(,)?) => {
         publish_pa3($e, $m, $r, $f, $f);
@@ -1995,6 +2013,11 @@ macro_rules! p2_inst {
 macro_rules! p3_inst {
     ($e:expr, $template:expr, $f:path, $types:expr $(,)?) => {
         p3!($e, interned_residual_inst_path($template, $types), $f);
+    };
+}
+macro_rules! p4_inst {
+    ($e:expr, $template:expr, $f:path, $types:expr $(,)?) => {
+        p4!($e, interned_residual_inst_path($template, $types), $f);
     };
 }
 macro_rules! p5_inst {
@@ -7461,7 +7484,7 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         pyre_object::PyObjectRef,
         pyre_object::dictmultiobject::IntKeyHash,
     >(&mut entries);
-    // The graph passes a one-word key by value; the shim borrows it (see ll_dict_hash_of_word).
+    // The graph passes a one-word key by value (`rordereddict.py` `ll_call_lookup_function(d, key, hash, flag)`).
     register_rdict_key_word_inst::<
         i64,
         pyre_object::PyObjectRef,
@@ -7537,16 +7560,22 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         (),
         pyre_object::dictmultiobject::ObjectKeyBuildHasher,
     >(&mut entries);
+    register_rdict_setitem_inst::<
+        pyre_object::dictmultiobject::ObjectKey,
+        (),
+        pyre_object::dictmultiobject::ObjectKeyBuildHasher,
+    >(&mut entries);
     register_rdict_dont_look_inside_inst::<i64, (), pyre_object::dictmultiobject::IntKeyHash>(
         &mut entries,
     );
     register_rdict_key_word_inst::<i64, (), pyre_object::dictmultiobject::IntKeyHash>(&mut entries);
-    register_rdict_dont_look_inside_inst::<
+    register_rdict_setitem_inst::<i64, (), pyre_object::dictmultiobject::IntKeyHash>(&mut entries);
+    register_rdict_key_by_address_inst::<
         pyre_object::dictmultiobject::BytesKey,
         (),
         pyre_object::dictmultiobject::BytesKeyHash,
     >(&mut entries);
-    register_rdict_key_by_address_inst::<
+    register_rdict_setitem_inst::<
         pyre_object::dictmultiobject::BytesKey,
         (),
         pyre_object::dictmultiobject::BytesKeyHash,
@@ -7561,7 +7590,17 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         (),
         pyre_object::dictmultiobject::StrKeyBuildHasher,
     >(&mut entries);
+    register_rdict_setitem_inst::<
+        pyre_object::celldict::StrKey,
+        (),
+        pyre_object::dictmultiobject::StrKeyBuildHasher,
+    >(&mut entries);
     register_rdict_dont_look_inside_inst::<
+        pyre_object::setobject::IdentitySetKey,
+        (),
+        std::collections::hash_map::RandomState,
+    >(&mut entries);
+    register_rdict_setitem_inst::<
         pyre_object::setobject::IdentitySetKey,
         (),
         std::collections::hash_map::RandomState,
@@ -7633,7 +7672,9 @@ fn register_replace_value_inst(entries: &mut Vec<(&'static str, i64)>) {
 
 fn register_rdict_dont_look_inside_inst<K, V, S>(entries: &mut Vec<(&'static str, i64)>)
 where
-    K: std::hash::Hash
+    K: ResidualSlot
+        + WasmWord
+        + std::hash::Hash
         + Eq
         + Copy
         + pyre_object::rordereddict::EntryDummy
@@ -7676,7 +7717,9 @@ where
 
 fn register_rdict_key_by_address_inst<K, V, S>(entries: &mut Vec<(&'static str, i64)>)
 where
-    K: std::hash::Hash
+    K: ResidualSlot
+        + WasmWord
+        + std::hash::Hash
         + Eq
         + Copy
         + pyre_object::rordereddict::DirectCompare
@@ -7692,10 +7735,22 @@ where
         std::any::type_name::<S>(),
         std::any::type_name::<K>(),
     ];
-    p3_inst!(
+    p4_inst!(
         entries,
         "pyre_object::rordereddict::ll_dict_lookup_trampoline",
         pyre_object::rordereddict::ll_dict_lookup_trampoline::<K, V, S, K>,
+        &kvsk,
+    );
+    p4_inst!(
+        entries,
+        "pyre_object::rordereddict::ll_dict_lookup_for_store_trampoline",
+        pyre_object::rordereddict::ll_dict_lookup_for_store_trampoline::<K, V, S, K>,
+        &kvsk,
+    );
+    p4_inst!(
+        entries,
+        "pyre_object::rordereddict::ll_dict_lookup_for_store_orig_trampoline",
+        pyre_object::rordereddict::ll_dict_lookup_for_store_orig_trampoline::<K, V, S, K>,
         &kvsk,
     );
     p3_inst!(
@@ -7732,10 +7787,22 @@ where
         std::any::type_name::<S>(),
         std::any::type_name::<K>(),
     ];
-    p3_inst!(
+    p4_inst!(
         entries,
         "pyre_object::rordereddict::ll_dict_lookup_trampoline",
         ll_dict_lookup_trampoline_word::<K, V, S>,
+        &kvsk,
+    );
+    p4_inst!(
+        entries,
+        "pyre_object::rordereddict::ll_dict_lookup_for_store_trampoline",
+        pyre_object::rordereddict::ll_dict_lookup_for_store_trampoline::<K, V, S, K>,
+        &kvsk,
+    );
+    p4_inst!(
+        entries,
+        "pyre_object::rordereddict::ll_dict_lookup_for_store_orig_trampoline",
+        pyre_object::rordereddict::ll_dict_lookup_for_store_orig_trampoline::<K, V, S, K>,
         &kvsk,
     );
     p3_inst!(
@@ -7747,7 +7814,7 @@ where
     p2_inst!(
         entries,
         "pyre_object::rordereddict::ll_dict_hash_of",
-        ll_dict_hash_of_word::<K, V, S>,
+        pyre_object::rordereddict::ll_dict_hash_of::<K, V, S, K>,
         &kvsk,
     );
 }
@@ -10197,7 +10264,7 @@ mod tests {
         for (template, expected) in [
             (
                 "pyre_object::rordereddict::ll_dict_hash_of",
-                super::ll_dict_hash_of_word::<K, V, S> as *const (),
+                pyre_object::rordereddict::ll_dict_hash_of::<K, V, S, K> as *const (),
             ),
             (
                 "pyre_object::rordereddict::ll_dict_lookup_trampoline",
@@ -10219,11 +10286,16 @@ mod tests {
         let mut d = pyre_object::dictmultiobject::IntDictStorage::new();
         d.insert(7, 1 as usize as pyre_object::PyObjectRef);
         assert!(
-            super::ll_dict_lookup_trampoline_word(&d, super::ll_dict_hash_of_word(&d, 7), 7) >= 0
+            super::ll_dict_lookup_trampoline_word(
+                &d,
+                7,
+                pyre_object::rordereddict::ll_dict_hash_of(&d, 7),
+                pyre_object::rordereddict::FLAG_LOOKUP,
+            ) >= 0
         );
         assert!(!super::ll_dict_contains_trampoline_word(
             &d,
-            super::ll_dict_hash_of_word(&d, 8),
+            pyre_object::rordereddict::ll_dict_hash_of(&d, 8),
             8
         ));
     }

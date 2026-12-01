@@ -60,40 +60,114 @@ impl<K, V> crate::lltype::GcType for GcEntries<K, V> {
 
 /// Byte offsets of the GC references inside one value of `Self`
 /// (`gctypelayout` `varofstoptrs` contribution).
-pub trait GcRefOffsets {
+pub trait GcRefOffsets: Copy {
     const GC_REF_OFFSETS: &'static [usize];
+
+    /// The type's GC word (`offsets_to_gc_pointers` has at most one), or null
+    /// when it has none. Pinned at a fixed root slot across a collecting call.
+    fn gc_word(self) -> crate::pyobject::PyObjectRef;
+    /// `self` with its GC word replaced by the (possibly forwarded) `word`;
+    /// `self` unchanged without one.
+    fn with_gc_word(self, word: crate::pyobject::PyObjectRef) -> Self;
 }
 
 impl GcRefOffsets for crate::pyobject::PyObjectRef {
     const GC_REF_OFFSETS: &'static [usize] = &[0];
+
+    fn gc_word(self) -> crate::pyobject::PyObjectRef {
+        self
+    }
+
+    fn with_gc_word(self, word: crate::pyobject::PyObjectRef) -> Self {
+        word
+    }
 }
 
 impl GcRefOffsets for crate::dictmultiobject::ObjectKey {
     const GC_REF_OFFSETS: &'static [usize] = &[0];
+
+    fn gc_word(self) -> crate::pyobject::PyObjectRef {
+        self.0
+    }
+
+    fn with_gc_word(self, word: crate::pyobject::PyObjectRef) -> Self {
+        crate::dictmultiobject::ObjectKey(word)
+    }
 }
 
 impl GcRefOffsets for crate::identitydict::IdentityKey {
     const GC_REF_OFFSETS: &'static [usize] = &[0];
+
+    fn gc_word(self) -> crate::pyobject::PyObjectRef {
+        self.0
+    }
+
+    fn with_gc_word(self, word: crate::pyobject::PyObjectRef) -> Self {
+        crate::identitydict::IdentityKey(word)
+    }
 }
 
 impl GcRefOffsets for crate::dictmultiobject::BytesKey {
     const GC_REF_OFFSETS: &'static [usize] = &[0];
+
+    fn gc_word(self) -> crate::pyobject::PyObjectRef {
+        self.0 as crate::pyobject::PyObjectRef
+    }
+
+    fn with_gc_word(self, word: crate::pyobject::PyObjectRef) -> Self {
+        crate::dictmultiobject::BytesKey(word as *mut crate::bytesobject::BytesBlock)
+    }
 }
 
 impl GcRefOffsets for crate::celldict::StrKey {
     const GC_REF_OFFSETS: &'static [usize] = &[0];
+
+    fn gc_word(self) -> crate::pyobject::PyObjectRef {
+        self.0 as crate::pyobject::PyObjectRef
+    }
+
+    fn with_gc_word(self, word: crate::pyobject::PyObjectRef) -> Self {
+        crate::celldict::StrKey(word as *mut crate::unicodeobject::Utf8Str)
+    }
 }
 
 impl GcRefOffsets for i64 {
     const GC_REF_OFFSETS: &'static [usize] = &[];
+
+    fn gc_word(self) -> crate::pyobject::PyObjectRef {
+        std::ptr::null_mut()
+    }
+
+    fn with_gc_word(self, word: crate::pyobject::PyObjectRef) -> Self {
+        let _ = word;
+        self
+    }
 }
 
 impl GcRefOffsets for u64 {
     const GC_REF_OFFSETS: &'static [usize] = &[];
+
+    fn gc_word(self) -> crate::pyobject::PyObjectRef {
+        std::ptr::null_mut()
+    }
+
+    fn with_gc_word(self, word: crate::pyobject::PyObjectRef) -> Self {
+        let _ = word;
+        self
+    }
 }
 
 impl GcRefOffsets for () {
     const GC_REF_OFFSETS: &'static [usize] = &[];
+
+    fn gc_word(self) -> crate::pyobject::PyObjectRef {
+        std::ptr::null_mut()
+    }
+
+    fn with_gc_word(self, word: crate::pyobject::PyObjectRef) -> Self {
+        let _ = word;
+        self
+    }
 }
 
 /// Per-`(K, V)` GC type id of [`GcEntries`].
