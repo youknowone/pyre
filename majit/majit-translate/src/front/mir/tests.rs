@@ -83056,7 +83056,7 @@ fn option_take_path_is_inlined_mem_exchange() {
 /// `CallTarget::Method` named `take`.
 #[test]
 fn option_take_on_field_lowers_to_read_and_none_store() {
-    use crate::model::{CallTarget, LinkArg, OpKind};
+    use crate::model::{CallTarget, LinkArg, OpKind, ValueType};
 
     let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
     let llbc = crate::test_support::load_ullbc(path);
@@ -83153,6 +83153,37 @@ fn option_take_on_field_lowers_to_read_and_none_store() {
     assert!(
         saw_none_store,
         "pending_loop_exit take must store emit_option_none's None (null_raw for this niche), not a scalar zero: {}",
+        graph.dump()
+    );
+    assert!(
+        ops.iter().any(|op| {
+            matches!(
+                &op.kind,
+                OpKind::FieldRead { field, .. } if field.name == "previous"
+            )
+        }),
+        "the Box payload extracted by take must expose ProfilerContext.previous: {}",
+        graph.dump()
+    );
+    assert!(
+        ops.iter().any(|op| {
+            crate::model::cast_instance_root(&op.kind)
+                .is_some_and(|root| root.ends_with("ProfilerContext"))
+                || matches!(
+                    &op.kind,
+                    OpKind::FieldRead { field, ty, .. }
+                        if field.name == "previous"
+                            && (field
+                                .owner_root
+                                .as_deref()
+                                .is_some_and(|root| root.ends_with("ProfilerContext"))
+                                || matches!(
+                                    ty,
+                                    ValueType::Ref(Some(root)) if root.ends_with("ProfilerContext")
+                                ))
+                )
+        }),
+        "the extracted Box payload must retain the ProfilerContext class root: {}",
         graph.dump()
     );
 }
