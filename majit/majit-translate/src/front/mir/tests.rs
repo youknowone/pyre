@@ -63527,6 +63527,200 @@ fn deref_store_through_option_mut_gc_handle_lowers() {
     );
 }
 
+/// `pypy/interpreter/executioncontext.py` `ExecutionContext.exception_trace`
+/// passes `Some(operationerr)` to `ExecutionContext._trace`; that edge and
+/// the ordinary `None` edge share `_trace`'s nullable MutRef formal.
+#[test]
+fn exception_trace_option_mut_ref_preserves_nullable_cell_abi() {
+    let unit = interior_unit_ty();
+    let operation_error = interior_adt(1);
+    let payload = interior_adt(2);
+    let mut_operation_error = serde_json::json!({
+        "Ref": ["Erased", operation_error.clone(), "Mut"]
+    });
+    let option_mut_operation_error = option_adt_node(0, mut_operation_error.clone());
+    let option_head = serde_json::json!({
+        "id": 0,
+        "generics": {
+            "regions": [],
+            "types": [mut_operation_error.clone()],
+            "const_generics": [],
+            "trait_refs": []
+        },
+        "builtin": null
+    });
+    let none = serde_json::json!({
+        "Aggregate": [
+            {"Adt": [option_head.clone(), 0, null]},
+            []
+        ]
+    });
+    let some = serde_json::json!({
+        "Aggregate": [
+            {"Adt": [option_head, 1, null]},
+            [{"Move": interior_place(5, &mut_operation_error)}]
+        ]
+    });
+    let four_units = || vec![unit.clone(), unit.clone(), unit.clone(), unit.clone()];
+    let trace = interior_fun(
+        1,
+        "_trace",
+        5,
+        {
+            let mut inputs = four_units();
+            inputs.push(option_mut_operation_error.clone());
+            inputs
+        },
+        unit.clone(),
+        vec![
+            interior_local(0, None, &unit),
+            interior_local(1, Some("self"), &unit),
+            interior_local(2, Some("frame"), &unit),
+            interior_local(3, Some("event"), &unit),
+            interior_local(4, Some("w_arg"), &unit),
+            interior_local(5, Some("operr"), &option_mut_operation_error),
+        ],
+        vec![interior_bb(vec![], interior_return())],
+    );
+    let call_args = |option_local: u64| {
+        vec![
+            interior_copy(interior_place(1, &unit)),
+            interior_copy(interior_place(2, &unit)),
+            interior_copy(interior_place(3, &unit)),
+            interior_copy(interior_place(4, &unit)),
+            serde_json::json!({"Move": interior_place(
+                option_local,
+                &option_mut_operation_error,
+            )}),
+        ]
+    };
+    let exception_trace = interior_caller(
+        "exception_trace",
+        5,
+        {
+            let mut inputs = four_units();
+            inputs.push(mut_operation_error.clone());
+            inputs
+        },
+        unit.clone(),
+        vec![
+            interior_local(0, None, &unit),
+            interior_local(1, Some("self"), &unit),
+            interior_local(2, Some("frame"), &unit),
+            interior_local(3, Some("event"), &unit),
+            interior_local(4, Some("w_arg"), &unit),
+            interior_local(5, Some("operr"), &mut_operation_error),
+            interior_local(6, Some("none"), &option_mut_operation_error),
+            interior_local(7, Some("some"), &option_mut_operation_error),
+        ],
+        vec![
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(6, &option_mut_operation_error),
+                    none,
+                )],
+                interior_call(1, call_args(6), interior_place(0, &unit), 1, 3),
+            ),
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(7, &option_mut_operation_error),
+                    some,
+                )],
+                interior_call(1, call_args(7), interior_place(0, &unit), 2, 3),
+            ),
+            interior_bb(vec![], interior_return()),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    );
+    let operation_error_decl = interior_struct(
+        1,
+        &["fixture", "OperationError"],
+        &[("value", interior_raw_mut(payload))],
+        8,
+        &[0],
+        true,
+    );
+    let payload_decl = interior_struct(2, &["fixture", "Payload"], &[], 0, &[], false);
+    let llbc = llbc_with_types_traits(
+        "fixture",
+        vec![option_enum(0), operation_error_decl, payload_decl],
+        vec![exception_trace, trace],
+        vec![gctype_trait_decl()],
+        vec![gctype_impl_row(2)],
+    );
+
+    let graph = crate::test_support::lower_function(&llbc, "exception_trace")
+        .expect("lower exception_trace");
+    let ops = graph_ops(&graph);
+    let mut_ref_vars: std::collections::HashSet<u64> = ops
+        .iter()
+        .filter_map(|op| {
+            let root = match &op.kind {
+                OpKind::Input {
+                    ty: ValueType::Ref(Some(root)),
+                    ..
+                } => Some(root.as_str()),
+                OpKind::Call {
+                    target: CallTarget::SyntheticTransparentCtor { name, .. },
+                    ..
+                } => Some(name.as_str()),
+                other => crate::model::cast_instance_root(other),
+            }?;
+            (root.starts_with("MutRef<"))
+                .then(|| op.result.as_ref().map(|var| var.id()))
+                .flatten()
+        })
+        .collect();
+    let trace_operr_args: Vec<_> = ops
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::Call { target, args, .. }
+                if matches!(
+                    target,
+                    CallTarget::FunctionPath { segments, .. }
+                        if segments.last().map(String::as_str) == Some("_trace")
+                ) =>
+            {
+                args.get(4).and_then(LinkArg::as_variable)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        trace_operr_args.len(),
+        2,
+        "exception_trace has None and Some calls to _trace; graph={}",
+        graph.dump()
+    );
+    assert!(
+        trace_operr_args
+            .iter()
+            .all(|arg| mut_ref_vars.contains(&arg.id())),
+        "both _trace operr actuals must be nullable MutRef cells, got {trace_operr_args:?}; graph={}",
+        graph.dump()
+    );
+
+    let trace_graph = crate::test_support::lower_function(&llbc, "_trace").expect("lower _trace");
+    let operr = trace_graph
+        .block(trace_graph.startblock)
+        .operations
+        .iter()
+        .find(|op| matches!(&op.kind, OpKind::Input { name, .. } if name == "operr"))
+        .expect("_trace operr input");
+    assert!(
+        matches!(
+            &operr.kind,
+            OpKind::Input {
+                ty: ValueType::Ref(Some(root)),
+                class_root: Some(class_root),
+                ..
+            } if root.starts_with("MutRef<") && class_root.starts_with("Option<MutRef<")
+        ),
+        "_trace operr formal must be the nullable MutRef cell, got {:?}",
+        operr.kind
+    );
+}
+
 /// `Atomic<u32>` is Opaque; the stored word is `T` (`tyref_atomic_arg`).
 /// The Struct arm still builds a field-wise move plan.
 #[test]
