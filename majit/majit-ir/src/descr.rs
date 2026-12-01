@@ -7129,6 +7129,14 @@ fn field_key_start(name: &str, field_key: &str) -> u32 {
     u32::try_from(start).expect("FieldDescr display-name prefix must fit in u32")
 }
 
+/// One `parent_descr` assignment. A re-point pushes a new node whose
+/// `prev` is the old one; old nodes stay until the descr drops, so a
+/// `&DescrRef` read before the re-point stays valid.
+struct ParentDescrNode {
+    parent: DescrRef,
+    prev: *mut ParentDescrNode,
+}
+
 /// Simple concrete FieldDescr for use by pyre-jit and tests.
 /// RPython: `FieldDescr(name, offset, size, flag, index_in_parent, is_pure)`.
 pub struct SimpleFieldDescr {
@@ -7204,7 +7212,9 @@ pub struct SimpleFieldDescr {
     /// for its struct key. Field and size descrs are interned for the
     /// process lifetime in `GcCache` (`descr.py` `_cache_size` /
     /// `_cache_field`).
-    pub parent_descr: AtomicPtr<DescrRef>,
+    /// Private: only `set_parent_descr` stores, always a `Box::into_raw`
+    /// node owned by this descr.
+    parent_descr: AtomicPtr<ParentDescrNode>,
     /// pyjitpl.py `vinfo = fielddescr.get_vinfo()` — backref to
     /// the owning `VirtualizableInfo`. Stored as `Weak<dyn VinfoMarker>`
     /// because the vinfo Arc keeps the descriptor alive (via its
@@ -7355,8 +7365,33 @@ impl Clone for SimpleFieldDescr {
             index_in_parent: self.index_in_parent,
             load_is_acquire: self.load_is_acquire,
             store_is_release: self.store_is_release,
-            parent_descr: AtomicPtr::new(self.parent_descr.load(Ordering::Acquire)),
+            parent_descr: {
+                let p = self.parent_descr.load(Ordering::Acquire);
+                if p.is_null() {
+                    AtomicPtr::new(std::ptr::null_mut())
+                } else {
+                    // SAFETY: every non-null pointer is a node this descr
+                    // allocated in `set_parent_descr` and frees only in `Drop`.
+                    let parent = unsafe { &(*p).parent }.clone();
+                    AtomicPtr::new(Box::into_raw(Box::new(ParentDescrNode {
+                        parent,
+                        prev: std::ptr::null_mut(),
+                    })))
+                }
+            },
             vinfo: RwLock::new(self.vinfo.read().clone()),
+        }
+    }
+}
+
+impl Drop for SimpleFieldDescr {
+    fn drop(&mut self) {
+        let mut p = *self.parent_descr.get_mut();
+        while !p.is_null() {
+            // SAFETY: every non-null pointer is a node this descr allocated
+            // in `set_parent_descr` or `Clone` and is uniquely owned here.
+            let node = unsafe { Box::from_raw(p) };
+            p = node.prev;
         }
     }
 }
@@ -7623,17 +7658,38 @@ impl SimpleFieldDescr {
 
     /// descr.py:238 — update this field's single parent backreference.
     pub fn set_parent_descr(&self, parent: &DescrRef) {
-        let existing = self.parent_descr.load(Ordering::Acquire);
+        let mut existing = self.parent_descr.load(Ordering::Acquire);
         if !existing.is_null() {
-            // SAFETY: same as `get_parent_descr`.
-            let existing_parent = unsafe { &*existing };
+            // SAFETY: every non-null pointer is a node this descr allocated in
+            // `set_parent_descr` and frees only in `Drop`.
+            let existing_parent = unsafe { &(*existing).parent };
             if Arc::ptr_eq(existing_parent, parent) {
                 return;
             }
         }
-        let p: *mut DescrRef = Box::leak(Box::new(parent.clone()));
-        // The previous box is intentionally not freed; a reader may hold a reference to it.
-        self.parent_descr.store(p, Ordering::Release);
+        let node = Box::into_raw(Box::new(ParentDescrNode {
+            parent: parent.clone(),
+            prev: existing,
+        }));
+        loop {
+            match self.parent_descr.compare_exchange(
+                existing,
+                node,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(current) => {
+                    // Concurrent re-point: retarget prev and retry so no node is lost.
+                    // SAFETY: `node` is still uniquely owned; the CAS has not
+                    // published it.
+                    unsafe {
+                        (*node).prev = current;
+                    }
+                    existing = current;
+                }
+            }
+        }
     }
 
     /// Builder: attach the owning `VirtualizableInfo` backreference that
@@ -7752,11 +7808,9 @@ impl FieldDescr for SimpleFieldDescr {
         if p.is_null() {
             None
         } else {
-            // SAFETY: every stored pointer comes from `Box::leak` and is never
-            // freed, so the reference lives as long as the program (field and
-            // size descrs are interned for the process lifetime in `GcCache`,
-            // as `descr.py` `_cache_size` / `_cache_field`).
-            Some(unsafe { &*p })
+            // SAFETY: every non-null pointer is a node this descr allocated in
+            // `set_parent_descr` and frees only in `Drop`.
+            Some(unsafe { &(*p).parent })
         }
     }
     fn get_vinfo(&self) -> Option<Arc<dyn VinfoMarker>> {
@@ -11983,6 +12037,31 @@ mod tests {
         assert!(is_option_of_u8_window_spelling("Option<Slice<u8>>"));
         assert!(!is_option_of_u8_window_spelling("Option<&mut [u8]>"));
         assert!(!is_option_of_u8_window_spelling("&[u8]"));
+    }
+
+    #[test]
+    fn parent_descr_repoint_keeps_old_ref_and_drop_does_not_leak() {
+        let a = make_size_descr(16);
+        let b = make_size_descr(24);
+        let a_count = Arc::strong_count(&a);
+        let b_count = Arc::strong_count(&b);
+        {
+            let fd = SimpleFieldDescr::new(0, 0, 8, Type::Int, false);
+            fd.set_parent_descr(&a);
+            let r = fd.get_parent_descr().unwrap();
+            fd.set_parent_descr(&b);
+            assert!(Arc::ptr_eq(r, &a));
+            assert!(Arc::ptr_eq(fd.get_parent_descr().unwrap(), &b));
+        }
+        assert_eq!(Arc::strong_count(&a), a_count);
+        assert_eq!(Arc::strong_count(&b), b_count);
+
+        let parent = make_size_descr(32);
+        let fd = SimpleFieldDescr::new(0, 0, 8, Type::Int, false);
+        fd.set_parent_descr(&parent);
+        let cloned = fd.clone();
+        drop(fd);
+        assert!(Arc::ptr_eq(cloned.get_parent_descr().unwrap(), &parent));
     }
 
     #[test]
