@@ -13089,6 +13089,13 @@ fn niche_option_pointee_class_root(
     if option_payload_remaining_pointer(payload_node, llbc) {
         return None;
     }
+    // `SomeInstance.noneify` keeps the pointee ClassDef when the nullable
+    // word is an owning `Box<T>` rather than a borrow.
+    if type_node_is_thin_box(payload_node, llbc) {
+        let pointee = type_node_box_pointee(payload_node, llbc)?;
+        let pointee = strip_ty_wrappers(pointee, llbc)?;
+        return adt_node_class_root_with(pointee, llbc, tombstoned);
+    }
     let pointee = payload_node.as_object()?.get("Ref")?.as_array()?.get(1)?;
     let pointee = strip_ty_indirections(pointee, llbc).unwrap_or(pointee);
     adt_node_class_root_with(pointee, llbc, tombstoned)
