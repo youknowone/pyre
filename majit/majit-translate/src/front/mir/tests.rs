@@ -65169,6 +65169,180 @@ fn interior_field_entries_item_ptr_reuses_header_arg() {
     );
 }
 
+/// Returning `_0` from `entries_item_ptr` is a use of the item pointer.
+/// The producer stays; erasing it would return the header.
+#[test]
+fn interior_field_entries_item_ptr_kept_when_return_place_is_producer() {
+    let i64_ty = interior_i64();
+    let usize_ty = interior_usize();
+    let entry = interior_adt(0);
+    let entry_ptr_ty = interior_raw_mut(entry.clone());
+    let header_ty =
+        interior_raw_mut(serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U8"}}}));
+    let entry_decl = interior_struct(
+        0,
+        &["fixture", "Entry"],
+        &[("pad", i64_ty.clone()), ("value", i64_ty.clone())],
+        16,
+        &[0, 8],
+        false,
+    );
+    let caller = interior_caller(
+        "return_entries_item",
+        2,
+        vec![header_ty.clone(), usize_ty.clone()],
+        entry_ptr_ty.clone(),
+        vec![
+            interior_local(0, None, &entry_ptr_ty),
+            interior_local(1, Some("header"), &header_ty),
+            interior_local(2, Some("i"), &usize_ty),
+            interior_local(3, Some("slot"), &entry_ptr_ty),
+            interior_local(4, Some("value"), &i64_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call(
+                    1,
+                    vec![interior_copy(interior_place(1, &header_ty))],
+                    interior_place(0, &entry_ptr_ty),
+                    2,
+                    1,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![],
+                interior_call(
+                    2,
+                    vec![
+                        interior_copy(interior_place(0, &entry_ptr_ty)),
+                        interior_copy(interior_place(2, &usize_ty)),
+                    ],
+                    interior_place(3, &entry_ptr_ty),
+                    3,
+                    1,
+                ),
+            ),
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(4, &i64_ty),
+                    interior_use(interior_field(3, &entry_ptr_ty, &entry, &i64_ty, 1)),
+                )],
+                interior_return(),
+            ),
+        ],
+    );
+    let items = interior_opaque(
+        1,
+        &["pyre_object", "rordereddict_entries", "entries_item_ptr"],
+        vec![header_ty.clone()],
+        entry_ptr_ty.clone(),
+    );
+    let add = interior_opaque(
+        2,
+        &["core", "ptr", "mut_ptr", "<Impl>", "add"],
+        vec![entry_ptr_ty.clone(), usize_ty],
+        entry_ptr_ty,
+    );
+    let llbc = llbc_with_types("fixture", vec![entry_decl], vec![caller, items, add]);
+    let graph = lower_interior(&llbc, "return_entries_item");
+    let ops = graph_ops(&graph);
+    assert!(
+        call_leafs(&ops)
+            .iter()
+            .any(|leaf| leaf == "entries_item_ptr"),
+        "returning _0 must keep entries_item_ptr; ops={ops:?}"
+    );
+}
+
+/// Dest is `_4`, used only by `add` and `(*q).field`. The producer is
+/// still erased (`rewrite_op_getinteriorfield`).
+#[test]
+fn interior_field_entries_item_ptr_erased_when_producer_is_not_return_place() {
+    let i64_ty = interior_i64();
+    let usize_ty = interior_usize();
+    let entry = interior_adt(0);
+    let entry_ptr_ty = interior_raw_mut(entry.clone());
+    let header_ty =
+        interior_raw_mut(serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U8"}}}));
+    let entry_decl = interior_struct(
+        0,
+        &["fixture", "Entry"],
+        &[("pad", i64_ty.clone()), ("value", i64_ty.clone())],
+        16,
+        &[0, 8],
+        false,
+    );
+    let caller = interior_caller(
+        "read_entries_item_dest4",
+        2,
+        vec![header_ty.clone(), usize_ty.clone()],
+        i64_ty.clone(),
+        vec![
+            interior_local(0, None, &i64_ty),
+            interior_local(1, Some("header"), &header_ty),
+            interior_local(2, Some("i"), &usize_ty),
+            interior_local(3, Some("slot"), &entry_ptr_ty),
+            interior_local(4, Some("item"), &entry_ptr_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call(
+                    1,
+                    vec![interior_copy(interior_place(1, &header_ty))],
+                    interior_place(4, &entry_ptr_ty),
+                    2,
+                    1,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![],
+                interior_call(
+                    2,
+                    vec![
+                        interior_copy(interior_place(4, &entry_ptr_ty)),
+                        interior_copy(interior_place(2, &usize_ty)),
+                    ],
+                    interior_place(3, &entry_ptr_ty),
+                    3,
+                    1,
+                ),
+            ),
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(0, &i64_ty),
+                    interior_use(interior_field(3, &entry_ptr_ty, &entry, &i64_ty, 1)),
+                )],
+                interior_return(),
+            ),
+        ],
+    );
+    let items = interior_opaque(
+        1,
+        &["pyre_object", "rordereddict_entries", "entries_item_ptr"],
+        vec![header_ty.clone()],
+        entry_ptr_ty.clone(),
+    );
+    let add = interior_opaque(
+        2,
+        &["core", "ptr", "mut_ptr", "<Impl>", "add"],
+        vec![entry_ptr_ty.clone(), usize_ty],
+        entry_ptr_ty,
+    );
+    let llbc = llbc_with_types("fixture", vec![entry_decl], vec![caller, items, add]);
+    let graph = lower_interior(&llbc, "read_entries_item_dest4");
+    let ops = graph_ops(&graph);
+    assert!(
+        !call_leafs(&ops)
+            .iter()
+            .any(|leaf| leaf == "entries_item_ptr"),
+        "address-only entries_item_ptr must disappear; ops={ops:?}"
+    );
+}
+
 /// `e = &*entries_item_ptr(h).add(i); e.f_valid; &e.key` is
 /// `getinteriorfield` of the array (`rordereddict.py` `LiveIter` /
 /// `rptr.py` `InteriorPtrRepr.rtype_getattr`). The whole-entry reborrow
