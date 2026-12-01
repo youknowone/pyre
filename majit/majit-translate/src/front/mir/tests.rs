@@ -12608,6 +12608,104 @@ fn number_string_parser_str_formal_owns_strlen_directly() {
     );
 }
 
+/// Five-crate two-phase annotate of `NumberStringParser::new`: a Wtf8
+/// view of the `s: &str` formal must not wall as
+/// `wtf8-strlen-unknown-receiver`. `__strlen` of that word is `len`
+/// (`rstr.py` `LLHelpers.ll_strlen`).
+#[test]
+#[ignore]
+fn number_string_parser_five_crate_strlen_is_not_unknown_receiver() {
+    use crate::model::OpKind;
+    use crate::runtime_names::artifacts;
+    use crate::translator::rtyper::call_registry::CallRegistry;
+    use crate::translator::rtyper::flowspace_adapter::function_graph_to_flowspace;
+
+    let Some(rlib) = crate::test_support::load_ullbc_if_present(artifacts::MAJIT_RLIB_ULLBC) else {
+        return;
+    };
+    let Some(object) = crate::test_support::load_ullbc_if_present(artifacts::OBJECT_ULLBC) else {
+        return;
+    };
+    let Some(interpreter) =
+        crate::test_support::load_ullbc_if_present(artifacts::INTERPRETER_ULLBC)
+    else {
+        return;
+    };
+    let Some(module) = crate::test_support::load_ullbc_if_present(artifacts::MODULE_ULLBC) else {
+        return;
+    };
+    let Some(jit) = crate::test_support::load_ullbc_if_present(artifacts::JIT_ULLBC) else {
+        return;
+    };
+    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
+        &[rlib, object, interpreter, module, jit],
+        crate::HostStaticAddrs::default(),
+        &["rbigint"],
+        &["new"],
+    )
+    .expect("build five-crate rbigint new graphs");
+    let function = program
+        .functions
+        .iter()
+        .find(|function| {
+            function
+                .self_ty_root
+                .as_deref()
+                .is_some_and(|root| root.contains("NumberStringParser"))
+                && calls_leaf(function.graph(), "__strlen")
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "NumberStringParser::new graph with __strlen; candidates={:?}",
+                program
+                    .functions
+                    .iter()
+                    .map(|function| (
+                        &function.module_path,
+                        &function.name,
+                        &function.self_ty_root
+                    ))
+                    .collect::<Vec<_>>()
+            )
+        });
+    let graph = function.graph();
+    let wtf8_casts: Vec<_> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .filter_map(|op| {
+            (crate::model::cast_instance_root(&op.kind) == Some("Wtf8")).then(|| {
+                let args = match &op.kind {
+                    OpKind::Call { args, .. } => args.clone(),
+                    _ => vec![],
+                };
+                let producer = args
+                    .first()
+                    .and_then(|arg| arg.as_variable())
+                    .and_then(|arg| {
+                        graph
+                            .blocks
+                            .iter()
+                            .flat_map(|block| &block.operations)
+                            .find(|candidate| candidate.result.as_ref() == Some(arg))
+                            .map(|candidate| format!("{:?}", candidate.kind))
+                    });
+                (op.result.clone(), producer, format!("{:?}", op.kind))
+            })
+        })
+        .collect();
+    let bk = std::rc::Rc::new(crate::annotator::bookkeeper::Bookkeeper::new());
+    bk.set_struct_fields(std::rc::Rc::new(program.struct_fields.clone()));
+    let registry = CallRegistry::new(bk);
+    if let Err(err) = function_graph_to_flowspace(graph, &registry) {
+        let msg = err.to_string();
+        assert!(
+            !msg.contains("wtf8-strlen-unknown-receiver"),
+            "NumberStringParser::new two-phase annotate: {msg}; wtf8_casts={wtf8_casts:#?}"
+        );
+    }
+}
+
 /// A genuine `&str` formal is already rstr `STR` (`ValueType::Str`, no
 /// class_root). Dest-Str restore is `Ref → Str` only; casting that
 /// formal onto an rstr layout (`*const Utf8Str`) aliases the existing
