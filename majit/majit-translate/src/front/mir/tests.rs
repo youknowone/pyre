@@ -3454,6 +3454,36 @@ fn copy_struct_item_of_str_key_payload_field_is_interior_field_write_of_key() {
     );
 }
 
+/// A one-argument Regular call whose callee path ends
+/// `gc_hook::gc_store_write_barrier` is erased at source translation
+/// (`is_source_write_barrier_call`). Jitcode is produced before the GC
+/// transform, so the call does not survive; the backend rewrite inserts
+/// `COND_CALL_GC_WB` in front of the following store.
+#[test]
+fn gc_store_write_barrier_call_is_erased_from_the_graph() {
+    let ptr_ty = serde_json::json!({
+        "RawPtr": [{"Scalar": {"Integer": {"Unsigned": "U8"}}}, "Mut"]
+    });
+    let unit = serde_json::json!({"Adt": {
+        "id": 0,
+        "builtin": "Tuple",
+        "generics": {"regions": [], "types": [], "const_generics": [], "trait_refs": []}
+    }});
+    let llbc = std_extern_call_fixture(
+        "call_gc_store_write_barrier",
+        &["pyre_object", "gc_hook", "gc_store_write_barrier"],
+        &[ptr_ty],
+        unit,
+    );
+    let graph = crate::test_support::lower_function(&llbc, "call_gc_store_write_barrier")
+        .expect("lower gc_store_write_barrier caller");
+    assert!(
+        !calls_leaf(&graph, "gc_store_write_barrier"),
+        "gc_store_write_barrier call was not erased\n{}",
+        graph.dump()
+    );
+}
+
 /// `write_cell`'s in-place `ObjectMutableCell` arm is
 /// `try_gc_write_barrier_prebuilt(cell); cell.w_value = w_value`. It does
 /// not call `try_gc_owns_object` itself. jtransform
