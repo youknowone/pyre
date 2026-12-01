@@ -19064,6 +19064,282 @@ fn harvested_entry_objectptr_field_load_cast_root_is_dest_class() {
     );
 }
 
+fn harvested_entry_objectptr_borrow_and_load_llbc() -> Llbc {
+    let classed = interior_adt(0);
+    let entry = interior_adt(1);
+    let classed_ptr = interior_raw_mut(classed);
+    let entry_ptr = interior_raw_mut(entry.clone());
+    let slot_ty = serde_json::json!({"Ref": ["Erased", classed_ptr.clone(), "Mut"]});
+    let usize_ty = interior_usize();
+    let classed_decl = interior_struct(
+        0,
+        &["pyre_object", "pyobject", "PyObject"],
+        &[("pad", interior_i64())],
+        8,
+        &[0],
+        false,
+    );
+    let entry_decl = interior_struct(
+        1,
+        &["fixture", "Entry"],
+        &[
+            ("hash", usize_ty.clone()),
+            ("key", classed_ptr.clone()),
+            ("value", classed_ptr.clone()),
+        ],
+        24,
+        &[0, 8, 16],
+        false,
+    );
+    let entries_decl = interior_struct(
+        2,
+        &["fixture", "GcEntries"],
+        &[
+            ("length", usize_ty.clone()),
+            ("items", interior_array_zero(entry.clone())),
+        ],
+        8,
+        &[0, 8],
+        false,
+    );
+    let borrow = interior_fun(
+        0,
+        "borrow_entry_value",
+        1,
+        vec![entry_ptr.clone()],
+        slot_ty.clone(),
+        vec![
+            interior_local(0, None, &slot_ty),
+            interior_local(1, Some("entry"), &entry_ptr),
+        ],
+        vec![interior_bb(
+            vec![interior_assign(
+                interior_place(0, &slot_ty),
+                interior_mut_ref_rvalue(interior_field(1, &entry_ptr, &entry, &classed_ptr, 2)),
+            )],
+            interior_return(),
+        )],
+    );
+    let load = interior_fun(
+        1,
+        "load_entry_value",
+        1,
+        vec![entry_ptr.clone()],
+        classed_ptr.clone(),
+        vec![
+            interior_local(0, None, &classed_ptr),
+            interior_local(1, Some("entry"), &entry_ptr),
+        ],
+        vec![interior_bb(
+            vec![interior_assign(
+                interior_place(0, &classed_ptr),
+                interior_use(interior_field(1, &entry_ptr, &entry, &classed_ptr, 2)),
+            )],
+            interior_return(),
+        )],
+    );
+    let shared_slot_ty = serde_json::json!({"Ref": ["Erased", classed_ptr.clone(), "Shared"]});
+    let pair_ty = serde_json::json!({
+        "Adt": {
+            "id": 0,
+            "builtin": "Tuple",
+            "generics": {
+                "regions": [],
+                "types": [shared_slot_ty.clone(), classed_ptr.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let pair = interior_fun(
+        2,
+        "pair_shared_and_load",
+        1,
+        vec![entry_ptr.clone()],
+        pair_ty.clone(),
+        vec![
+            interior_local(0, None, &pair_ty),
+            interior_local(1, Some("entry"), &entry_ptr),
+            interior_local(2, Some("shared"), &shared_slot_ty),
+        ],
+        vec![interior_bb(
+            vec![
+                interior_assign(
+                    interior_place(2, &shared_slot_ty),
+                    interior_shared_ref_rvalue(interior_field(
+                        1,
+                        &entry_ptr,
+                        &entry,
+                        &classed_ptr,
+                        2,
+                    )),
+                ),
+                interior_assign(
+                    interior_place(0, &pair_ty),
+                    serde_json::json!({
+                        "Aggregate": [
+                            {"Adt": [
+                                {
+                                    "id": 0,
+                                    "builtin": "Tuple",
+                                    "generics": {
+                                        "regions": [],
+                                        "types": [shared_slot_ty.clone(), classed_ptr.clone()],
+                                        "const_generics": [],
+                                        "trait_refs": []
+                                    }
+                                },
+                                null,
+                                null
+                            ]},
+                            [
+                                {"Move": interior_place(2, &shared_slot_ty)},
+                                interior_copy(interior_field(
+                                    1,
+                                    &entry_ptr,
+                                    &entry,
+                                    &classed_ptr,
+                                    2
+                                ))
+                            ]
+                        ]
+                    }),
+                ),
+            ],
+            interior_return(),
+        )],
+    );
+    llbc_with_declared_gc(
+        "fixture",
+        vec![classed_decl, entry_decl, entries_decl],
+        vec![borrow, load, pair],
+        &[0, 2],
+    )
+}
+
+/// `&mut (*entry).value` of a harvested OBJECTPTR field is
+/// `direct_fieldptr` (`lltype.py`): the FieldRead is `taken_by_address`
+/// and there is no `cast_base_ptr_to_instance`. A Use of the same field
+/// is still one `__cast_instance_intrinsic`.
+#[test]
+fn harvested_entry_objectptr_field_mut_borrow_is_slot_address_value_read_still_cast() {
+    let llbc = harvested_entry_objectptr_borrow_and_load_llbc();
+    let program = crate::test_support::build_semantic_program_from_llbc(&llbc)
+        .expect("build semantic program for harvested Entry value borrow/load");
+    let borrow = program_named_graph(&program, "borrow_entry_value");
+    let borrow_ops = graph_ops(borrow);
+    let (field_res, taken) = harvested_field_read(&borrow_ops, "value").unwrap_or_else(|| {
+        panic!(
+            "address-taking borrow of harvested OBJECTPTR Entry.value emits FieldRead; graph={}",
+            borrow.dump()
+        )
+    });
+    assert!(
+        taken,
+        "address-taking borrow marks FieldRead taken_by_address; graph={}",
+        borrow.dump()
+    );
+    assert!(
+        !wrap_arg_is_var(&borrow_ops, is_classed_cast_instance, field_res),
+        "cast_base_ptr_to_instance must not wrap the FieldRead of value; graph={}",
+        borrow.dump()
+    );
+
+    let load = program_named_graph(&program, "load_entry_value");
+    let load_ops = graph_ops(load);
+    let (root, _) = harvested_objectptr_field_load_cast(&load_ops, "value").unwrap_or_else(|| {
+        panic!(
+            "load of harvested OBJECTPTR Entry.value emits __cast_instance_intrinsic of the FieldRead; graph={}",
+            load.dump()
+        )
+    });
+    assert_eq!(
+        majit_ir::descr::class_root_leaf(root),
+        "PyObject",
+        "value-read cast root is the dest class; root={root:?} graph={}",
+        load.dump()
+    );
+    let (load_field, load_taken) = harvested_field_read(&load_ops, "value").unwrap_or_else(|| {
+        panic!(
+            "value read of harvested OBJECTPTR Entry.value emits FieldRead; graph={}",
+            load.dump()
+        )
+    });
+    assert!(
+        !load_taken,
+        "value read FieldRead is not taken_by_address; graph={}",
+        load.dump()
+    );
+    assert!(
+        wrap_arg_is_var(&load_ops, is_classed_cast_instance, load_field),
+        "cast_base_ptr_to_instance argument is the FieldRead of value; graph={}",
+        load.dump()
+    );
+}
+
+/// Shared `&(*entry).value` of a harvested OBJECTPTR field is `getfield`
+/// (`lltype.py` `SomePtr.getattr`): `hlstr` / `cast_base_ptr_to_instance`
+/// convert the value (`annlowlevel.py` `CastBasePtrToInstanceEntry`).
+/// Placed in a tuple next to a Use of the same field, the FieldRead is
+/// not `taken_by_address` and is not recast onto `llmemory.GCREF`.
+#[test]
+fn harvested_entry_objectptr_field_shared_borrow_is_value_cast_not_gcref() {
+    let llbc = harvested_entry_objectptr_borrow_and_load_llbc();
+    let program = crate::test_support::build_semantic_program_from_llbc(&llbc)
+        .expect("build semantic program for harvested Entry shared value borrow");
+    let pair = program_named_graph(&program, "pair_shared_and_load");
+    let ops = graph_ops(pair);
+    let value_reads: Vec<_> = ops
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::FieldRead { field, .. } | OpKind::InteriorFieldRead { field, .. }
+                if field.name == "value" =>
+            {
+                Some((op.result.as_ref()?, field.taken_by_address))
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !value_reads.is_empty(),
+        "shared borrow of harvested OBJECTPTR Entry.value emits FieldRead; graph={}",
+        pair.dump()
+    );
+    assert!(
+        value_reads.iter().all(|(_, taken)| !*taken),
+        "shared value borrow FieldRead is not taken_by_address; graph={}",
+        pair.dump()
+    );
+    let (root, _) = harvested_objectptr_field_load_cast(&ops, "value").unwrap_or_else(|| {
+        panic!(
+            "shared borrow of harvested OBJECTPTR Entry.value emits __cast_instance_intrinsic of the FieldRead; graph={}",
+            pair.dump()
+        )
+    });
+    assert_eq!(
+        majit_ir::descr::class_root_leaf(root),
+        "PyObject",
+        "shared-borrow cast root is the dest class; root={root:?} graph={}",
+        pair.dump()
+    );
+    assert!(
+        value_reads.iter().any(|(field_res, _)| wrap_arg_is_var(
+            &ops,
+            is_classed_cast_instance,
+            field_res
+        )),
+        "cast_base_ptr_to_instance argument is the FieldRead of value; graph={}",
+        pair.dump()
+    );
+    assert!(
+        !ops.iter()
+            .any(|op| crate::model::cast_instance_root(&op.kind)
+                .is_some_and(|r| r == super::lltype::REMAINING_POINTER_SLOT_ROOT)),
+        "shared leftover must not recast onto GCREF; graph={}",
+        pair.dump()
+    );
+}
+
 /// `fn f(h: &mut Holder, p: *mut PyObject) { h.value = p; }` — Holder is a
 /// high-level instance (declared GC, not a harvested low-level struct).
 /// Mix-level `cast_instance_to_base_ptr` is not emitted.
@@ -19516,6 +19792,208 @@ fn harvested_entry_strptr_field_load_emits_hlstr_and_annotates_somestring() {
     assert!(
         matches!(s_ret, SomeValue::String(_)),
         "hlstr result annotates as SomeString, got {s_ret:?}"
+    );
+}
+
+fn interior_mut_ref_rvalue(place: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"Ref": {"place": place, "kind": "Mut", "ptr_metadata": null}})
+}
+
+fn interior_shared_ref_rvalue(place: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"Ref": {"place": place, "kind": "Shared", "ptr_metadata": null}})
+}
+
+fn harvested_entry_strptr_borrow_and_load_llbc() -> Llbc {
+    let utf8 = interior_adt(0);
+    let entry = interior_adt(1);
+    let utf8_ptr = interior_raw_mut(utf8);
+    let entry_ptr = interior_raw_mut(entry.clone());
+    let slot_ty = serde_json::json!({"Ref": ["Erased", utf8_ptr.clone(), "Mut"]});
+    let usize_ty = interior_usize();
+    let utf8_decl = interior_struct(
+        0,
+        &["pyre_object", "unicodeobject", "Utf8Str"],
+        &[("hash", interior_i64())],
+        8,
+        &[0],
+        false,
+    );
+    let entry_decl = interior_struct(
+        1,
+        &["fixture", "Entry"],
+        &[("hash", usize_ty.clone()), ("key", utf8_ptr.clone())],
+        16,
+        &[0, 8],
+        false,
+    );
+    let entries_decl = interior_struct(
+        2,
+        &["fixture", "GcEntries"],
+        &[
+            ("length", usize_ty.clone()),
+            ("items", interior_array_zero(entry.clone())),
+        ],
+        8,
+        &[0, 8],
+        false,
+    );
+    let borrow = interior_fun(
+        0,
+        "borrow_entry_key",
+        1,
+        vec![entry_ptr.clone()],
+        slot_ty.clone(),
+        vec![
+            interior_local(0, None, &slot_ty),
+            interior_local(1, Some("entry"), &entry_ptr),
+        ],
+        vec![interior_bb(
+            vec![interior_assign(
+                interior_place(0, &slot_ty),
+                interior_mut_ref_rvalue(interior_field(1, &entry_ptr, &entry, &utf8_ptr, 1)),
+            )],
+            interior_return(),
+        )],
+    );
+    let load = interior_fun(
+        1,
+        "load_entry_key",
+        1,
+        vec![entry_ptr.clone()],
+        utf8_ptr.clone(),
+        vec![
+            interior_local(0, None, &utf8_ptr),
+            interior_local(1, Some("entry"), &entry_ptr),
+        ],
+        vec![interior_bb(
+            vec![interior_assign(
+                interior_place(0, &utf8_ptr),
+                interior_use(interior_field(1, &entry_ptr, &entry, &utf8_ptr, 1)),
+            )],
+            interior_return(),
+        )],
+    );
+    llbc_with_declared_gc(
+        "fixture",
+        vec![utf8_decl, entry_decl, entries_decl],
+        vec![borrow, load],
+        &[0, 2],
+    )
+}
+
+fn program_named_graph<'a>(
+    program: &'a crate::front::semantic::SemanticProgram,
+    name: &str,
+) -> &'a crate::model::FunctionGraph {
+    program
+        .functions
+        .iter()
+        .find(|f| f.name == name)
+        .unwrap_or_else(|| {
+            panic!(
+                "{name} in {:?}",
+                program
+                    .functions
+                    .iter()
+                    .map(|f| f.name.as_str())
+                    .collect::<Vec<_>>()
+            )
+        })
+        .graph()
+}
+
+fn harvested_field_read<'a>(
+    ops: &'a [&SpaceOperation],
+    field_name: &str,
+) -> Option<(&'a Variable, bool)> {
+    ops.iter().find_map(|op| match &op.kind {
+        OpKind::FieldRead { field, .. } | OpKind::InteriorFieldRead { field, .. }
+            if field.name == field_name =>
+        {
+            Some((op.result.as_ref()?, field.taken_by_address))
+        }
+        _ => None,
+    })
+}
+
+fn wrap_arg_is_var(
+    ops: &[&SpaceOperation],
+    is_wrap: impl Fn(&OpKind) -> bool,
+    var: &Variable,
+) -> bool {
+    ops.iter().any(|op| {
+        is_wrap(&op.kind)
+            && match &op.kind {
+                OpKind::Call { args, .. } => {
+                    args.first().and_then(LinkArg::as_variable) == Some(var)
+                }
+                _ => false,
+            }
+    })
+}
+
+fn is_classed_cast_instance(kind: &OpKind) -> bool {
+    crate::model::cast_instance_root(kind)
+        .is_some_and(|root| root != super::lltype::REMAINING_POINTER_SLOT_ROOT)
+}
+
+/// `&mut (*entry).key` of a harvested STRPTR field is `direct_fieldptr`
+/// (`lltype.py`): the FieldRead is `taken_by_address` and there is no
+/// `hlstr`. A Use of the same field is still one `hlstr`
+/// (`annlowlevel.py` `HLStrEntry`).
+#[test]
+fn harvested_entry_strptr_field_mut_borrow_is_slot_address_value_read_still_hlstr() {
+    let llbc = harvested_entry_strptr_borrow_and_load_llbc();
+    let program = crate::test_support::build_semantic_program_from_llbc(&llbc)
+        .expect("build semantic program for harvested Entry key borrow/load");
+    let borrow = program_named_graph(&program, "borrow_entry_key");
+    let borrow_ops = graph_ops(borrow);
+    let (field_res, taken) = harvested_field_read(&borrow_ops, "key").unwrap_or_else(|| {
+        panic!(
+            "address-taking borrow of harvested STRPTR Entry.key emits FieldRead; graph={}",
+            borrow.dump()
+        )
+    });
+    assert!(
+        taken,
+        "address-taking borrow marks FieldRead taken_by_address; graph={}",
+        borrow.dump()
+    );
+    assert!(
+        graph_hlstr_results(&borrow_ops).is_empty(),
+        "address-taking borrow of harvested STRPTR must not emit hlstr; graph={}",
+        borrow.dump()
+    );
+    assert!(
+        !wrap_arg_is_var(&borrow_ops, is_hlstr, field_res),
+        "hlstr must not wrap the FieldRead of key; graph={}",
+        borrow.dump()
+    );
+
+    let load = program_named_graph(&program, "load_entry_key");
+    let load_ops = graph_ops(load);
+    let wraps = graph_hlstr_results(&load_ops);
+    assert_eq!(
+        wraps.len(),
+        1,
+        "shared value read of harvested STRPTR Entry.key emits one hlstr; graph={}",
+        load.dump()
+    );
+    let (load_field, load_taken) = harvested_field_read(&load_ops, "key").unwrap_or_else(|| {
+        panic!(
+            "value read of harvested STRPTR Entry.key emits FieldRead; graph={}",
+            load.dump()
+        )
+    });
+    assert!(
+        !load_taken,
+        "value read FieldRead is not taken_by_address; graph={}",
+        load.dump()
+    );
+    assert!(
+        wrap_arg_is_var(&load_ops, is_hlstr, load_field),
+        "hlstr argument is the FieldRead of key; graph={}",
+        load.dump()
     );
 }
 

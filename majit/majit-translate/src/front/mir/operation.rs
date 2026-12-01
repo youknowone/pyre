@@ -1253,6 +1253,7 @@ impl<'a> Lowering<'a> {
         place_ty: &TyRef,
         container_is_enum: bool,
         owner_is_closure_env: bool,
+        convert_harvested_mix_level: bool,
     ) -> Result<Option<Variable>, LowerError> {
         let PlaceKind::Projection(pre, ProjectionElem::Atom(name)) = &inner.kind else {
             return Ok(None);
@@ -1347,23 +1348,15 @@ impl<'a> Lowering<'a> {
             });
             return Ok(Some(signed));
         }
-        if let Some(narrowed) = self.maybe_cast_harvested_objectptr_field_load(
+        if let Some(converted) = self.try_harvested_mix_level_field_load(
             bb_id,
             owner_root,
             place_ty,
             Some(field_ty),
             res.clone(),
+            convert_harvested_mix_level,
         ) {
-            return Ok(Some(narrowed));
-        }
-        if let Some(hl) = self.maybe_hlstr_harvested_strptr_field_load(
-            bb_id,
-            owner_root,
-            place_ty,
-            Some(field_ty),
-            res.clone(),
-        ) {
-            return Ok(Some(hl));
+            return Ok(Some(converted));
         }
         Ok(Some(res))
     }
@@ -1412,6 +1405,7 @@ impl<'a> Lowering<'a> {
             &place_ty,
             container_is_enum,
             owner_is_closure_env,
+            true,
         )
     }
 
@@ -3422,6 +3416,50 @@ impl<'a> Lowering<'a> {
         )
     }
 
+    /// Mix-level load of a harvested `STRPTR` / `OBJECTPTR` field
+    /// (`annlowlevel.py` `hlstr` / `HLStrEntry`, `cast_base_ptr_to_instance`
+    /// / `CastBasePtrToInstanceEntry`). `SomePtr.getattr` (`lltype.py`) of
+    /// the field stays `SomePtr`; a VALUE dest crosses at this boundary.
+    /// An exclusive / raw-mut address-taking borrow is `direct_fieldptr`
+    /// (`rbuiltin.py` `rtype_direct_fieldptr`) and keeps the FieldRead:
+    /// `hlstr` converts a value, not a slot address. A shared / Fake /
+    /// `&raw const` borrow is a value read (`getfield`) even when
+    /// [`BorrowAddress`] is Field. `convert` is that value-read case;
+    /// the row lltype is `rstr.STRPTR` / `rclass.OBJECTPTR`.
+    fn try_harvested_mix_level_field_load(
+        &mut self,
+        bb_id: BlockId,
+        owner_root: &str,
+        dest_ty: &TyRef,
+        alt_ty: Option<&TyRef>,
+        value: Variable,
+        convert: bool,
+    ) -> Option<Variable> {
+        if convert {
+            return self
+                .maybe_cast_harvested_objectptr_field_load(
+                    bb_id,
+                    owner_root,
+                    dest_ty,
+                    alt_ty,
+                    value.clone(),
+                )
+                .or_else(|| {
+                    self.maybe_hlstr_harvested_strptr_field_load(
+                        bb_id, owner_root, dest_ty, alt_ty, value,
+                    )
+                });
+        }
+        if self.harvested_objectptr_field(owner_root, dest_ty)
+            || alt_ty.is_some_and(|ty| self.harvested_objectptr_field(owner_root, ty))
+            || self.harvested_strptr_field(owner_root, dest_ty)
+            || alt_ty.is_some_and(|ty| self.harvested_strptr_field(owner_root, ty))
+        {
+            return Some(value);
+        }
+        None
+    }
+
     /// Rust field type-check is the proof needed to narrow that producer
     /// before `setattr`; this is an identity cast for non-null values and a
     /// typed null for null values.
@@ -4943,10 +4981,13 @@ impl<'a> Lowering<'a> {
                 } else {
                     BorrowAddress::None
                 };
-                let before = self.graph.block(self.emit_bb(mir_bb)).operations.len();
                 // A Deref reborrow of an existing `&[u8]` keeps the identity.
-                let v = self.resolve_place(mir_bb, place)?;
-                self.mark_place_address_of(mir_bb, address, before, &v);
+                let v = self.resolve_borrowed_place(
+                    mir_bb,
+                    place,
+                    address,
+                    borrow_kind_is_exclusive(&kind),
+                )?;
                 // Remaining-pointer `&mut *mut T` of a field is the slot
                 // address (`rdict.py` `ll_get` / `jtransform.py`
                 // `rewrite_op_getsubstruct`). Recast onto `llmemory.GCREF`
@@ -4968,7 +5009,7 @@ impl<'a> Lowering<'a> {
             // tracking lives outside the JIT).
             // `&raw const *p` is the address `p`. Resolving the deref
             // would `RawLoad` the pointee (`rewrite_op_raw_load`).
-            Rvalue::RawPtr { place, .. } => {
+            Rvalue::RawPtr { place, kind, .. } => {
                 if let Some(v) = self.whole_entry_interior_alias_var(dest_local, &place) {
                     return Ok((None, v));
                 }
@@ -5014,9 +5055,12 @@ impl<'a> Lowering<'a> {
                 // (`cast_ptr_to_adr` / `rewrite_op_getsubstruct`).
                 // `ann_direct_fieldptr` is not a jitcode address.
                 let address = self.place_borrow_takes_address(&place, dest_ty);
-                let before = self.graph.block(self.emit_bb(mir_bb)).operations.len();
-                let v = self.resolve_place(mir_bb, place)?;
-                self.mark_place_address_of(mir_bb, address, before, &v);
+                let v = self.resolve_borrowed_place(
+                    mir_bb,
+                    place,
+                    address,
+                    borrow_kind_is_exclusive(&kind),
+                )?;
                 Ok((None, v))
             }
             // `Repeat(elem, elem_ty, count)` — `[v; N]` literal. The
@@ -9244,6 +9288,7 @@ impl<'a> Lowering<'a> {
         inner: &Place,
         field_payload: &serde_json::Value,
         place_ty: &TyRef,
+        convert_harvested_mix_level: bool,
     ) -> Result<Variable, LowerError> {
         // Length header of a declared two-field `GcArray`
         // wrapper (`lltype.py`): offset-0 integer immediately
@@ -9738,26 +9783,21 @@ impl<'a> Lowering<'a> {
         // Mix-level load: harvested `OBJECTPTR` field stays
         // SomePtr (`lltype.py` `SomePtr.getattr`); recast onto
         // the dest instance (`annlowlevel.py`
-        // `cast_base_ptr_to_instance`). Return before the
-        // overlay / raw-owner GCREF recasts so those paths
-        // cannot skip as identity or emit a second cast.
-        if let Some(narrowed) = self.maybe_cast_harvested_objectptr_field_load(
+        // `cast_base_ptr_to_instance`). A harvested `STRPTR`
+        // field is `hlstr`. Return before the overlay /
+        // raw-owner GCREF recasts so those paths cannot skip
+        // as identity or emit a second cast. An exclusive
+        // address-taking borrow keeps the FieldRead
+        // (`direct_fieldptr`).
+        if let Some(converted) = self.try_harvested_mix_level_field_load(
             bb_id,
             &owner_root,
             &place_ty,
             Some(&field_ty),
             res.clone(),
+            convert_harvested_mix_level,
         ) {
-            return Ok(narrowed);
-        }
-        if let Some(hl) = self.maybe_hlstr_harvested_strptr_field_load(
-            bb_id,
-            &owner_root,
-            &place_ty,
-            Some(&field_ty),
-            res.clone(),
-        ) {
-            return Ok(hl);
+            return Ok(converted);
         }
         // Overlay `w_cls` is GCREF (`overlay_field_lltype`).
         // Recast that SomePtr getattr onto the instance so
@@ -10006,8 +10046,14 @@ impl<'a> Lowering<'a> {
             return Ok(None);
         };
         let owner = self.defined_local(mir_bb, local)?;
-        let res =
-            self.emit_resolved_adt_field_read(mir_bb, owner, &inner, &field_payload, &place_ty)?;
+        let res = self.emit_resolved_adt_field_read(
+            mir_bb,
+            owner,
+            &inner,
+            &field_payload,
+            &place_ty,
+            true,
+        )?;
         Ok(Some(res))
     }
 
@@ -10192,6 +10238,30 @@ impl<'a> Lowering<'a> {
         }
     }
 
+    /// Resolve a `Ref` / `RawPtr` place. `hlstr` /
+    /// `cast_base_ptr_to_instance` (`annlowlevel.py` `HLStrEntry` /
+    /// `CastBasePtrToInstanceEntry`) convert a `SomePtr.getattr` VALUE
+    /// (`lltype.py`). A shared / Fake / `&raw const` borrow is that
+    /// value read even when [`BorrowAddress`] is Field. An exclusive /
+    /// raw-mut address-taking borrow is `direct_fieldptr`
+    /// (`rbuiltin.py` `rtype_direct_fieldptr`) and keeps the FieldRead
+    /// so [`Self::mark_place_address_of`] stamps `taken_by_address`.
+    /// Decision is [`BorrowAddress`] plus exclusive vs shared, and the
+    /// harvested row lltype (`rstr.STRPTR` / `rclass.OBJECTPTR`).
+    fn resolve_borrowed_place(
+        &mut self,
+        mir_bb: usize,
+        place: Place,
+        address: BorrowAddress,
+        exclusive: bool,
+    ) -> Result<Variable, LowerError> {
+        let convert_harvested_mix_level = matches!(address, BorrowAddress::None) || !exclusive;
+        let before = self.graph.block(self.emit_bb(mir_bb)).operations.len();
+        let v = self.resolve_place_as(mir_bb, place, false, convert_harvested_mix_level)?;
+        self.mark_place_address_of(mir_bb, address, before, &v);
+        Ok(v)
+    }
+
     /// Record that the `Variable` just resolved for a place is the
     /// **address** of a field, not its value.
     ///
@@ -10339,17 +10409,22 @@ impl<'a> Lowering<'a> {
         mir_bb: usize,
         place: Place,
     ) -> Result<Variable, LowerError> {
-        self.resolve_place_as(mir_bb, place, false)
+        self.resolve_place_as(mir_bb, place, false, true)
     }
 
     /// [`Self::resolve_place`].  A projection whose value is a pair slice
     /// is two words, so it resolves only for `pair_field`, the pointer-word
-    /// read [`Self::pair_field_parts`] builds on.
+    /// read [`Self::pair_field_parts`] builds on. `convert_harvested_mix_level`
+    /// is a VALUE dest of a harvested `STRPTR` / `OBJECTPTR` field
+    /// (`annlowlevel.py` `hlstr` / `cast_base_ptr_to_instance`); an
+    /// exclusive / raw-mut address-taking borrow passes false so the
+    /// FieldRead stays the last op [`Self::mark_place_address_of`] stamps.
     pub(in crate::front::mir) fn resolve_place_as(
         &mut self,
         mir_bb: usize,
         place: Place,
         pair_field: bool,
+        convert_harvested_mix_level: bool,
     ) -> Result<Variable, LowerError> {
         let place_ty = clone_tyref(&place.ty);
         // A pair slice's `PtrMetadata` is its length word. A window's is
@@ -10673,6 +10748,7 @@ impl<'a> Lowering<'a> {
                         &place_ty,
                         tyref_is_enum_free(&inner.ty, self.llbc),
                         tyref_is_closure_env(&inner.ty, self.llbc),
+                        convert_harvested_mix_level,
                     )? {
                         return Ok(res);
                     }
@@ -10964,6 +11040,7 @@ impl<'a> Lowering<'a> {
                         &inner_place,
                         field_payload,
                         &place_ty,
+                        convert_harvested_mix_level,
                     );
                 }
                 // `xs[i]` element read — the symmetric counterpart of
@@ -11768,6 +11845,7 @@ impl<'a> Lowering<'a> {
                         &inner_place,
                         field_payload,
                         &place_ty,
+                        convert_harvested_mix_level,
                     );
                 }
                 if let ProjectionElem::Tagged(v) = &elem
