@@ -994,18 +994,26 @@ pub fn build_set_from_refs(items: &[PyObjectRef]) -> Result<PyObjectRef, crate::
 /// `str` arm is the `Utf8StringBuilder.append_utf8` + `newutf8` path and runs
 /// no user code.
 pub fn build_string_from_refs(parts: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
+    // `Utf8StringBuilder::new` / `append_utf8` allocate nursery STR / builder
+    // boxes (`bh_alloc_lowlevel_string` / `gc_alloc_nursery_storage_box`);
+    // those births do not collect. The fragments can move at the next minor
+    // collection, so pin them and reload on each append.
+    let _roots = pyre_object::gc_roots::push_roots();
+    let base = pyre_object::gc_roots::pin_roots(parts);
+    let n = parts.len();
     let mut builder = pyre_object::rutf8::Utf8StringBuilder::new(0);
-    for (i, part) in parts.iter().enumerate() {
+    for i in 0..n {
+        let part = pyre_object::gc_roots::shadow_stack_get(base + i);
         unsafe {
-            if !crate::baseobjspace::isinstance_str_w(*part) {
+            if !crate::baseobjspace::isinstance_str_w(part) {
                 return Err(crate::PyError::type_error(format!(
                     "sequence item {i}: expected str instance, {} found",
-                    crate::baseobjspace::object_functionstr_type_name(*part)
+                    crate::baseobjspace::object_functionstr_type_name(part)
                 )));
             }
             builder.append_utf8(
-                pyre_object::unicodeobject::w_str_storage(*part),
-                pyre_object::unicodeobject::w_str_len(*part) as i64,
+                pyre_object::unicodeobject::w_str_storage(part),
+                pyre_object::unicodeobject::w_str_len(part) as i64,
             );
         }
     }
