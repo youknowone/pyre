@@ -1874,31 +1874,34 @@ impl<'a> Lowering<'a> {
                 }
                 let mut cells = Vec::new();
                 for (index, ty) in fd.signature.inputs.iter().enumerate() {
-                    let root = tyref_gc_mut_ref_cell_root(
-                        ty,
-                        self.llbc,
-                        self.tombstoned_leaves,
-                        self.gc_struct_ids,
-                        &self.raw_alloc_flavor_structs,
-                        self.struct_fields,
-                    )
-                    .or_else(|| {
+                    let cell_root = |ty: &TyRef| {
+                        tyref_gc_mut_ref_cell_root(
+                            ty,
+                            self.llbc,
+                            self.tombstoned_leaves,
+                            self.gc_struct_ids,
+                            &self.raw_alloc_flavor_structs,
+                            self.struct_fields,
+                        )
+                        .or_else(|| {
+                            tyref_option_gc_mut_ref_cell_root(
+                                ty,
+                                self.llbc,
+                                self.tombstoned_leaves,
+                                self.gc_struct_ids,
+                                &self.raw_alloc_flavor_structs,
+                                self.struct_fields,
+                            )
+                        })
+                    };
+                    let root = cell_root(ty).or_else(|| {
                         if !tyref_is_type_var(ty, self.llbc) {
                             return None;
                         }
                         call_arg_tys
                             .get(index)
                             .and_then(Option::as_ref)
-                            .and_then(|arg_ty| {
-                                tyref_gc_mut_ref_cell_root(
-                                    arg_ty,
-                                    self.llbc,
-                                    self.tombstoned_leaves,
-                                    self.gc_struct_ids,
-                                    &self.raw_alloc_flavor_structs,
-                                    self.struct_fields,
-                                )
-                            })
+                            .and_then(cell_root)
                     });
                     let Some(root) = root else {
                         continue;
@@ -1947,6 +1950,40 @@ impl<'a> Lowering<'a> {
         }
     }
 
+    fn callee_formal_is_option_gc_mut_ref(&self, fun_id: u64, index: usize) -> bool {
+        self.llbc.fn_by_id(fun_id).is_some_and(|fd| {
+            fd.signature.inputs.get(index).is_some_and(|ty| {
+                tyref_option_gc_mut_ref_cell_root(
+                    ty,
+                    self.llbc,
+                    self.tombstoned_leaves,
+                    self.gc_struct_ids,
+                    &self.raw_alloc_flavor_structs,
+                    self.struct_fields,
+                )
+                .is_some()
+            })
+        })
+    }
+
+    /// `Option<&mut T>` of a GC handle is already the nullable MutRef
+    /// cell (`gc_mut_ref_input_stamp`). A constructed `None` / `Some`
+    /// dest of that type is the cell, even before provenance inherit
+    /// records it.
+    fn local_option_gc_mut_ref_cell(&self, local: usize) -> bool {
+        self.body.locals.locals.get(local).is_some_and(|decl| {
+            tyref_option_gc_mut_ref_cell_root(
+                &decl.ty,
+                self.llbc,
+                self.tombstoned_leaves,
+                self.gc_struct_ids,
+                &self.raw_alloc_flavor_structs,
+                self.struct_fields,
+            )
+            .is_some()
+        })
+    }
+
     /// `CellParam` only when the local already holds a MutRef cell.
     /// A `&mut T` GC local or a by-value GC ADT that is not yet a cell
     /// is `WholeLocal` so `install_gc_mut_ref_call` wraps it
@@ -1958,7 +1995,10 @@ impl<'a> Lowering<'a> {
         operand: Option<&Operand>,
     ) -> Result<GcMutRefArg, LowerError> {
         if let Some(local) = arg_local {
-            if self.gc_mut_ref_params.contains(&local) {
+            if self.gc_mut_ref_params.contains(&local)
+                || self.gc_mut_ref_option_params.contains(&local)
+                || self.local_option_gc_mut_ref_cell(local)
+            {
                 return Ok(GcMutRefArg::CellParam(local));
             }
             if let Some(recorded) = self.atomic_ref_place.get(&local).cloned() {
@@ -2068,14 +2108,25 @@ impl<'a> Lowering<'a> {
                 let Some(arg) = args.get(*index).and_then(LinkArg::as_variable) else {
                     continue;
                 };
-                if arg != &resolved_args[*index] {
+                let option_formal =
+                    fun_id.is_some_and(|id| self.callee_formal_is_option_gc_mut_ref(id, *index));
+                if !option_formal && arg != &resolved_args[*index] {
                     continue;
                 }
-                let arg_local = arg_locals.get(*index).copied().flatten();
+                let operand = arg_operands.get(*index);
+                let arg_local = arg_locals.get(*index).copied().flatten().or_else(|| {
+                    if !option_formal {
+                        return None;
+                    }
+                    let (Operand::Copy(place) | Operand::Move(place)) = operand? else {
+                        return None;
+                    };
+                    option_some_payload_local(place)
+                });
                 plan.push((
                     *index,
                     root.clone(),
-                    self.classify_gc_mut_ref_arg(arg_local, arg_operands.get(*index))?,
+                    self.classify_gc_mut_ref_arg(arg_local, operand)?,
                 ));
             }
             plan
