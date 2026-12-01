@@ -1422,6 +1422,7 @@ fn register_active_hooks(supports_guard_gc_type: bool) {
     majit_gc::set_active_alloc_nursery_collecting_typed_roots(Some(
         wasm_alloc_nursery_collecting_typed_roots,
     ));
+    majit_gc::set_active_collector_id(Some(wasm_active_collector_id));
     majit_gc::set_active_alloc_oldgen_typed(Some(wasm_alloc_oldgen_typed));
     majit_gc::set_active_alloc_young_nonmoving_typed(Some(wasm_alloc_young_nonmoving_typed));
     majit_gc::set_active_alloc_young_nonmoving_typed_no_collect(Some(
@@ -2889,6 +2890,13 @@ fn wasm_remember_const_pool(pool: &std::sync::Arc<majit_ir::SharedConstPool>) {
 
 fn wasm_active_gc_write_barrier_managed(obj: GcRef) {
     with_wasm_active_gc_mut(|gc| gc.write_barrier_managed(obj));
+}
+
+/// MiniMark id of this thread's box, or of the `gc_sync` singleton.
+/// Same lookup as the collecting alloc trampolines; 0 when neither is
+/// installed.
+fn wasm_active_collector_id() -> u32 {
+    with_wasm_active_gc(|gc| gc.collector_id()).unwrap_or(0)
 }
 
 /// Host-side `is_managed_heap_object` trampoline.

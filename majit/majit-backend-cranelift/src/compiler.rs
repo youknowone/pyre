@@ -363,6 +363,7 @@ fn register_active_hooks(supports_guard_gc_type: bool) {
     majit_gc::set_active_alloc_nursery_collecting_typed_roots(Some(
         alloc_nursery_collecting_typed_roots_via_active_runtime,
     ));
+    majit_gc::set_active_collector_id(Some(collector_id_via_active_runtime));
     majit_gc::set_active_alloc_oldgen_typed(Some(alloc_oldgen_typed_via_active_runtime));
     majit_gc::set_active_alloc_young_nonmoving_typed(Some(
         alloc_young_nonmoving_typed_via_active_runtime,
@@ -1901,6 +1902,19 @@ fn id_or_identityhash_via_active_runtime(addr: usize) -> usize {
         return majit_gc::gc_sync::gc_op(|gc| gc.id_or_identityhash(addr));
     }
     addr
+}
+
+/// MiniMark id of this thread's box, or of the `gc_sync` singleton.
+/// Same lookup as the collecting alloc trampolines; 0 when neither is
+/// installed. Read-only so it can run while a box borrow is held.
+fn collector_id_via_active_runtime() -> u32 {
+    if let Some(id) = gc_box::with_reentrant_ref(|gc| gc.collector_id()) {
+        return id;
+    }
+    if majit_gc::gc_sync::is_initialized() {
+        return majit_gc::gc_sync::gc_query_reentrant(|g| g.collector_id());
+    }
+    0
 }
 
 fn gc_owns_object_via_active_runtime(addr: usize) -> bool {

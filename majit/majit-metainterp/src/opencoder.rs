@@ -67,8 +67,9 @@ pub fn numbering_gc_type_id() -> u32 {
 
 /// `lltype.malloc(NUMBERING, len)` via the collecting nursery entry.
 /// Stores the length word; encoded bytes are written after this returns
-/// (`Writer.create_numbering`).
-fn alloc_numbering_bytes(len: usize) -> usize {
+/// (`Writer.create_numbering`). The owner is the MiniMark that served
+/// the nursery allocation (`active_collector_id`).
+fn alloc_numbering_bytes(len: usize) -> (usize, u32) {
     let payload = TRACE_OPS_CHARS + len;
     let mut live = majit_ir::GcRef(0);
     let mut needs_write_barrier = false;
@@ -86,9 +87,13 @@ fn alloc_numbering_bytes(len: usize) -> usize {
     unsafe {
         *(fresh.0 as *mut usize) = len;
     }
+    let owner = majit_gc::active_collector_id();
     let _ = needs_write_barrier;
+    // `live` drops here; `register_gc_slot` runs in `from_gc_addr` after
+    // this hook returns. Holding the root across that register would
+    // move slot construction into this function.
     let _ = live;
-    fresh.0
+    (fresh.0, owner)
 }
 
 fn trace_ops_gc_type_id() -> u32 {
