@@ -1253,7 +1253,7 @@ impl OwnerRootGuard {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn get(&self) -> GcRef {
         // SAFETY: `roots` is this thread's own `OWNER_ROOTS` cell, alive for
         // as long as the guard (which cannot leave the thread), and the slot
@@ -1261,18 +1261,31 @@ impl OwnerRootGuard {
         // raw view, the way a translated function reads its root-stack slot
         // by fixed offset (`shadowstack.py` `push_roots`): no reference into
         // the vector is held across this statement, so a collector walk or
-        // an `acquire_owner_root` on this thread cannot observe one.
-        unsafe { (&*(*self.roots).as_ptr())[self.index].expect("inactive owner-root guard") }
+        // an `acquire_owner_root` on this thread cannot observe one. `index`
+        // names a slot this guard acquired, so it is in bounds until `Drop`.
+        let slots = unsafe { &*(*self.roots).as_ptr() };
+        debug_assert!(self.index < slots.len());
+        match unsafe { *slots.get_unchecked(self.index) } {
+            Some(root) => root,
+            None => inactive_owner_root_guard(),
+        }
     }
 
     #[inline]
     pub fn set(&self, root: GcRef) {
         // SAFETY: same cell and slot lifetime as [`Self::get`]. The slot is
-        // written through the same raw view.
-        unsafe {
-            (&mut *(*self.roots).as_ptr())[self.index] = Some(root);
-        }
+        // written through the same raw view. `index` names a slot this guard
+        // acquired, so it is in bounds until `Drop`.
+        let slots = unsafe { &mut *(*self.roots).as_ptr() };
+        debug_assert!(self.index < slots.len());
+        unsafe { *slots.get_unchecked_mut(self.index) = Some(root) };
     }
+}
+
+#[cold]
+#[inline(never)]
+fn inactive_owner_root_guard() -> ! {
+    panic!("inactive owner-root guard")
 }
 
 impl Drop for OwnerRootGuard {

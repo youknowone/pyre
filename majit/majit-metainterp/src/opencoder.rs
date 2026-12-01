@@ -205,6 +205,7 @@ impl TraceOpsBuf {
         *self = next;
     }
 
+    #[inline(always)]
     fn addr(&self) -> *mut u8 {
         if let Some(guard) = &self.root {
             guard.get().0 as *mut u8
@@ -213,14 +214,17 @@ impl TraceOpsBuf {
         }
     }
 
+    #[inline(always)]
     fn chars(&self) -> *mut u8 {
         unsafe { self.addr().add(TRACE_OPS_CHARS) }
     }
 
+    #[inline(always)]
     fn bytes(&self) -> &[u8] {
         unsafe { std::slice::from_raw_parts(self.chars(), self.len) }
     }
 
+    #[inline(always)]
     fn bytes_mut(&mut self) -> &mut [u8] {
         unsafe { std::slice::from_raw_parts_mut(self.chars(), self.len) }
     }
@@ -2159,21 +2163,28 @@ impl Trace {
         } else {
             0
         };
-        // Re-read after `_double_ops`. The writes below do not allocate.
-        let buf = self._ops.bytes_mut();
+        // SAFETY: the loop above guarantees 4 writable bytes; no allocation
+        // happens between taking the pointer and the last write, so a moving
+        // collection cannot relocate the buffer. `opencoder.py`
+        // `Trace.append_int` holds `ops = self._ops; pos = self._pos` the
+        // same way.
+        debug_assert!(self._pos + 4 <= self._ops.len);
+        let ptr = self._ops.chars();
         let mut pos = self._pos;
-        buf[pos] = ((v & 0b0111_1111) as u8) | flag;
-        pos += 1;
-        v >>= 7;
-        buf[pos] = (v & 0xff) as u8;
-        pos += 1;
-        if flag != 0 {
-            v >>= 8;
+        unsafe {
+            *ptr.add(pos) = ((v & 0b0111_1111) as u8) | flag;
             pos += 1;
-            buf[pos - 1] = (v & 0xff) as u8;
-            v >>= 8;
-            buf[pos] = (v & 0xff) as u8;
+            v >>= 7;
+            *ptr.add(pos) = (v & 0xff) as u8;
             pos += 1;
+            if flag != 0 {
+                v >>= 8;
+                pos += 1;
+                *ptr.add(pos - 1) = (v & 0xff) as u8;
+                v >>= 8;
+                *ptr.add(pos) = (v & 0xff) as u8;
+                pos += 1;
+            }
         }
         self._pos = pos;
     }
