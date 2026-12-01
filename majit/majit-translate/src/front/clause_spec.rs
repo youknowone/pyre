@@ -1561,8 +1561,13 @@ pub(crate) fn normalize_trait_impl_projections(v: &mut Value, llbc: &Llbc) {
 fn trait_impl_projection_binding(v: &Value, llbc: &Llbc) -> Option<Value> {
     let payload = crate::front::mir::trait_payload_node(v, llbc).unwrap_or(v);
     let arr = crate::front::mir::trait_type_projection_args(payload)?;
-    let impl_id = crate::front::mir::traitref_impl_id(&arr[0], llbc, 0)?;
-    crate::front::mir::trait_impl_assoc_value(llbc, impl_id, &arr[1]).cloned()
+    let resolved = resolve_trait_ref(&arr[0], llbc, 0)?;
+    let impl_id = trait_impl_id(&resolved, llbc, 0)?;
+    let generics = resolved.pointer("/kind/TraitImpl/generics")?;
+    let (types, const_generics) = generic_args_lists(generics);
+    let mut binding = crate::front::mir::trait_impl_assoc_value(llbc, impl_id, &arr[1])?.clone();
+    substitute_type_vars(&mut binding, llbc, &types, &const_generics);
+    Some(binding)
 }
 
 /// Same shape as [`subst_vars`]: a function-level `Clause` is replaced in
@@ -3605,5 +3610,84 @@ mod tests {
             Value::Object(map) => map.values().any(value_has_depth0_clause),
             _ => false,
         }
+    }
+
+    /// `impl<T> Trait for Wrapper<T> { type Item = T }` substitutes the
+    /// projection's `TraitImpl` generics, not the raw impl-row binder.
+    #[test]
+    fn trait_impl_projection_substitutes_impl_generic_binding() {
+        let i64_ty = json!({"Scalar": {"Integer": {"Signed": "I64"}}});
+        let bool_ty = json!({"Scalar": "Bool"});
+        let type_var = json!({"TypeVar": {"Bound": [0, 0]}});
+        let wrapper_t = json!({
+            "Adt": {
+                "id": 0,
+                "generics": {
+                    "regions": [],
+                    "types": [type_var.clone()],
+                    "const_generics": [],
+                    "trait_refs": []
+                }
+            }
+        });
+        let row = json!({
+            "impl_trait": {
+                "id": 0,
+                "generics": {
+                    "regions": [],
+                    "types": [wrapper_t],
+                    "const_generics": [],
+                    "trait_refs": []
+                }
+            },
+            "types": [{
+                "kind": {"TraitType": [0, 0]},
+                "skip_binder": {"value": type_var}
+            }],
+            "implied_trait_refs": []
+        });
+        let file = json!({
+            "charon_version": "0.1.201",
+            "has_errors": false,
+            "translated": {
+                "crate_name": "fixture",
+                "type_decls": [],
+                "fun_decls": [],
+                "global_decls": [],
+                "trait_decls": [],
+                "trait_impls": [row],
+            }
+        });
+        let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture");
+        let empty_generics =
+            json!({"regions": [], "types": [], "const_generics": [], "trait_refs": []});
+        let projection = |ty: &Value| {
+            json!({
+                "TraitType": [
+                    {
+                        "kind": {
+                            "TraitImpl": {
+                                "id": 0,
+                                "generics": {
+                                    "regions": [],
+                                    "types": [ty],
+                                    "const_generics": [],
+                                    "trait_refs": []
+                                }
+                            }
+                        },
+                        "trait_decl_ref": {"skip_binder": {"id": 0}}
+                    },
+                    0,
+                    empty_generics
+                ]
+            })
+        };
+        let mut as_i64 = projection(&i64_ty);
+        normalize_trait_impl_projections(&mut as_i64, &llbc);
+        assert_eq!(as_i64, i64_ty);
+        let mut as_bool = projection(&bool_ty);
+        normalize_trait_impl_projections(&mut as_bool, &llbc);
+        assert_eq!(as_bool, bool_ty);
     }
 }

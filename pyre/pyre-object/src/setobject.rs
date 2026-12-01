@@ -1803,29 +1803,23 @@ where
         }
         keys
     };
-    let (grew, failed) = {
+    let failed = {
         let dst = crate::gc_roots::shadow_stack_get(dst_slot);
         let storage = unsafe { &mut *strategy.storage_ptr(&*(dst as *mut W_SetObject)) };
-        let mut grew = false;
         let mut failed = false;
         for key in keys {
-            let fresh = storage.insert(key, ()).is_none();
+            storage.insert(key, ());
             if crate::gc_hook::gc_alloc_failed_pending() {
                 failed = true;
                 break;
             }
-            if fresh {
-                grew = true;
-            }
         }
-        (grew, failed)
+        failed
     };
-    if grew {
-        publish_unwrapped_len(strategy, crate::gc_roots::shadow_stack_get(dst_slot));
-    }
     if failed {
         return Err(SetUpdateError::Memory);
     }
+    publish_unwrapped_len(strategy, crate::gc_roots::shadow_stack_get(dst_slot));
     Ok(())
 }
 
@@ -5703,6 +5697,48 @@ mod tests {
                 SetStrategyKind::Empty
             );
             assert!((*(other as *const W_SetObject)).sstorage.is_null());
+        }
+    }
+
+    #[test]
+    fn same_strategy_update_republishes_length_without_insert_result() {
+        install_test_hash_hook();
+        unsafe {
+            let dst = w_set_new();
+            w_set_add(dst, w_int_new(1));
+            w_set_add(dst, w_int_new(2));
+            assert_eq!(
+                (*(dst as *const W_SetObject)).strategy.kind,
+                SetStrategyKind::Int
+            );
+            assert_eq!(w_set_len(dst), 2);
+
+            let src = w_set_new();
+            w_set_add(src, w_int_new(2));
+            w_set_add(src, w_int_new(3));
+            assert_eq!(
+                (*(src as *const W_SetObject)).strategy.kind,
+                SetStrategyKind::Int
+            );
+            assert!(w_set_update_from_set(dst, src).is_ok());
+            assert_eq!(w_set_len(dst), 3);
+            assert!(w_set_contains(dst, w_int_new(1)));
+            assert!(w_set_contains(dst, w_int_new(2)));
+            assert!(w_set_contains(dst, w_int_new(3)));
+
+            let dups = w_set_new();
+            w_set_add(dups, w_int_new(1));
+            w_set_add(dups, w_int_new(2));
+            w_set_add(dups, w_int_new(3));
+            assert_eq!(
+                (*(dups as *const W_SetObject)).strategy.kind,
+                SetStrategyKind::Int
+            );
+            assert!(w_set_update_from_set(dst, dups).is_ok());
+            assert_eq!(w_set_len(dst), 3);
+            assert!(w_set_contains(dst, w_int_new(1)));
+            assert!(w_set_contains(dst, w_int_new(2)));
+            assert!(w_set_contains(dst, w_int_new(3)));
         }
     }
 
