@@ -3406,6 +3406,8 @@ impl ResumeDataLoopMemo {
     /// `ResOperation` inline; the pending op's args are already boxes on
     /// `GuardPendingFieldEntry` by the time finish() is called, so this
     /// method tags them in place (`ResumeDataVirtualAdder._add_pending_fields`).
+    /// After numbering, `target` / `value` are cleared: stored
+    /// `PENDINGFIELDSTRUCT` holds only `num` / `fieldnum`.
     fn _add_pending_fields(
         &mut self,
         pending_setfields: &mut [majit_ir::GuardPendingFieldEntry],
@@ -3419,6 +3421,8 @@ impl ResumeDataLoopMemo {
             // resume.py num = self._gettagged(box); fieldnum = self._gettagged(fieldbox)
             pf.target_tagged = self._gettagged(&target, env, liveboxes_from_env, new_liveboxes)?;
             pf.value_tagged = self._gettagged(&value, env, liveboxes_from_env, new_liveboxes)?;
+            pf.target = Operand::none();
+            pf.value = Operand::none();
         }
         Ok(())
     }

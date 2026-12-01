@@ -1142,8 +1142,6 @@ impl RdVirtualInfo {
 /// after virtual materialization.
 ///
 /// Fields mirror PENDINGFIELDSTRUCT (lldescr / num / fieldnum / itemindex).
-/// `target` / `value` are the boxes `ResumeDataVirtualAdder._add_pending_fields`
-/// reads via `get_box_replacement(op.getarg(0))` / `getarg(1)`.
 #[derive(Clone, Debug)]
 pub struct GuardPendingFieldEntry {
     /// resume.py:88 `lldescr`: the field/array descriptor itself. Carries
@@ -1153,16 +1151,19 @@ pub struct GuardPendingFieldEntry {
     /// resume.py:91 `itemindex` — for SETARRAYITEM_GC the constant array
     /// index, -1 for SETFIELD_GC.
     pub item_index: i32,
-    /// Target struct/array box (`util.get_box_replacement` of the pending op's
-    /// arg 0).
+    /// Compile-time scratch: `ResumeDataVirtualAdder._add_pending_fields`
+    /// reads `get_box_replacement` of the pending op's arg 0, then clears
+    /// this to `Operand::none()`.
     pub target: Operand,
-    /// Value box being stored (`util.get_box_replacement` of the pending op's
-    /// arg 1, or arg 2 for SETARRAYITEM_GC).
+    /// Compile-time scratch: `ResumeDataVirtualAdder._add_pending_fields`
+    /// reads `get_box_replacement` of the pending op's arg 1 (arg 2 for
+    /// SETARRAYITEM_GC), then clears this to `Operand::none()`.
     pub value: Operand,
-    /// resume.py `num` — tagged target (TAGBOX/TAGCONST/TAGVIRTUAL).
-    /// Set by store_final_boxes_in_guard when resume numbering is available.
+    /// resume.py `PENDINGFIELDSTRUCT.num` — tagged target
+    /// (TAGBOX/TAGCONST/TAGVIRTUAL). Written by `_add_pending_fields`.
     pub target_tagged: i16,
-    /// resume.py `fieldnum` — tagged value (TAGBOX/TAGCONST/TAGVIRTUAL).
+    /// resume.py `PENDINGFIELDSTRUCT.fieldnum` — tagged value
+    /// (TAGBOX/TAGCONST/TAGVIRTUAL). Written by `_add_pending_fields`.
     pub value_tagged: i16,
 }
 
