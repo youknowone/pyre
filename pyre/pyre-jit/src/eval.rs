@@ -6216,6 +6216,31 @@ fn build_gc() -> Box<MiniMarkGC> {
             (ty.set_id)(tid);
         }
     }
+    // _lsprof data / builtin_data / ProfilerEntry.calls entries (GcArray(DICTENTRY)); appended so no earlier id shifts.
+    register_dict_entries::<
+        pyre_object::identitydict::IdentityKey,
+        pyre_object::identitydict::AddressValue,
+    >(
+        &mut gc,
+        &pyre_object::rordereddict_entries::IDENTITY_KEY_ADDRESS_ENTRIES_GC_TYPE_ID_CELL,
+        pyre_object::rordereddict::set_identity_key_address_entries_gc_type_id,
+    );
+    register_dict_entries::<
+        pyre_object::identitydict::IdentityKeyPair,
+        pyre_object::identitydict::AddressValue,
+    >(
+        &mut gc,
+        &pyre_object::rordereddict_entries::IDENTITY_KEY_PAIR_ADDRESS_ENTRIES_GC_TYPE_ID_CELL,
+        pyre_object::rordereddict::set_identity_key_pair_address_entries_gc_type_id,
+    );
+    register_dict_entries::<
+        pyre_object::identitydict::AddressKey,
+        pyre_object::identitydict::AddressValue,
+    >(
+        &mut gc,
+        &pyre_object::rordereddict_entries::ADDRESS_KEY_ADDRESS_ENTRIES_GC_TYPE_ID_CELL,
+        pyre_object::rordereddict::set_address_key_address_entries_gc_type_id,
+    );
     gc.assign_inheritance_ids_now();
     pyre_interpreter::typedef::init_subclass_ranges();
     assert_subclass_ranges(
