@@ -1485,22 +1485,48 @@ mod tests {
         assert!(!unpaired.contains_key(&0x1111));
     }
 
-    /// The residual word of `&mut PyError` is the `PyErrorObject` instance; the
-    /// generated `PyError::to_exc_object` adapter must not read it as a pointer
-    /// to a handle.
+    #[repr(C)]
+    struct TestMutRef {
+        value: pyre_object::PyObjectRef,
+    }
+
+    impl pyre_object::lltype::GcType for TestMutRef {
+        fn type_id() -> u32 {
+            0
+        }
+
+        const SIZE: usize = std::mem::size_of::<Self>();
+    }
+
+    /// `getfunctionptr(graph)` accepts the graph's `MutRef<PyError>` input.
+    /// The generated adapter reads the handle word from the real one-field GC
+    /// cell and calls the Rust `&mut PyError` function without retaining an
+    /// interior reference across its safepoints.
     #[test]
-    fn pyerror_receiver_adapter_takes_the_instance_word() {
+    fn pyerror_receiver_adapter_takes_the_mutref_cell() {
         pyre_interpreter::typedef::init_typeobjects();
         let (_, addr) = super::generated_fnaddr_adapters::generated_fnaddr_adapters()
             .into_iter()
             .find(|(path, _)| *path == "error::PyError::to_exc_object")
             .expect("to_exc_object adapter is generated");
         let adapter: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(addr as usize) };
-        let mut err =
-            pyre_interpreter::PyError::new(pyre_interpreter::PyErrorKind::ValueError, "x");
-        let word = err.as_gc_ref() as usize as i64;
-        let via_adapter = adapter(word);
-        assert_eq!(via_adapter as usize, err.to_exc_object() as usize);
+        let err = pyre_interpreter::PyError::new(pyre_interpreter::PyErrorKind::ValueError, "x");
+        let cell = pyre_object::lltype::malloc_typed(TestMutRef {
+            value: err.as_gc_ref(),
+        });
+        let roots = pyre_object::gc_roots::push_roots();
+        let slot = pyre_object::gc_roots::shadow_stack_len();
+        let cell = roots.pin_root(cell.cast()) as *mut TestMutRef;
+        let via_adapter = adapter(cell as usize as i64);
+        let cell = roots.get(slot) as *mut TestMutRef;
+
+        assert!(unsafe { pyre_object::is_exception(via_adapter as usize as _) });
+        let mut from_cell = unsafe {
+            <pyre_interpreter::PyError as pyre_interpreter::jit_word_adapter::JitWordArg>::from_reg(
+                (*cell).value as usize as i64,
+            )
+        };
+        assert_eq!(from_cell.to_exc_object() as usize, via_adapter as usize);
     }
 
     /// Build a fresh `Arc<JitCode>` whose body carries `descs` plus a
