@@ -1581,6 +1581,14 @@ fn abort_op() -> Vec<u8> {
     ]
 }
 
+fn unreachable_op() -> Vec<u8> {
+    vec![
+        *insns_opname_to_byte()
+            .get("unreachable/")
+            .expect("`unreachable/` must be in insns table"),
+    ]
+}
+
 /// `conditional_call_ir_v/iiIRd` with empty I/R lists, funcbox in the second
 /// Int operand.
 fn conditional_call_ir_v_with_funcbox(funcbox: u8) -> Vec<u8> {
@@ -2438,6 +2446,23 @@ fn helper_resume_from_list_pop_end_switch_reaches_abort() {
         !super::inline_call::helper_resume_reaches_blocker(index, switch.pc, None),
         "the blackhole can finish a section seated at the strategy switch"
     );
+}
+
+/// Capture-time resume treats a remaining-body `unreachable` as a blocker
+/// (`bhimpl_unreachable`). Whole-body admission does not name it, and does
+/// not set `has_reachable_abort`, so a nested callee's switch-default
+/// `unreachable` does not collapse the caller.
+#[test]
+fn a_reachable_unreachable_is_a_resume_blocker() {
+    let mut code = unreachable_op();
+    code.extend(void_return());
+    let whole = super::inline_call::summarize_body_blockers(&code, 1, &[], |_| None);
+    assert!(!whole.has_reachable_abort);
+    assert_eq!(whole.blocker_effect_free, None);
+    assert_eq!(whole.blocker_after_effect, None);
+    let resume = super::inline_call::summarize_body_blockers_resume(0, &code, 1, &[], |_| None);
+    assert!(resume.has_reachable_abort);
+    assert_eq!(resume.blocker_effect_free, Some(0));
 }
 
 /// A continuation `inline_call` uses the callee's whole-body summary. An
@@ -32443,6 +32468,24 @@ fn residual_call_refused_up_front_numbered_may_force(
     pending_result: Option<(char, usize)>,
     regs_i: &[OpRef],
 ) -> Option<(&'static str, i64, i64)> {
+    residual_call_refused_up_front_numbered(
+        session,
+        helper_index,
+        post_call_pc,
+        pending_result,
+        regs_i,
+        majit_ir::OpCode::CallMayForceI,
+    )
+}
+
+fn residual_call_refused_up_front_numbered(
+    session: &std::cell::RefCell<WalkSession>,
+    helper_index: u32,
+    post_call_pc: usize,
+    pending_result: Option<(char, usize)>,
+    regs_i: &[OpRef],
+    call_opcode: majit_ir::OpCode,
+) -> Option<(&'static str, i64, i64)> {
     let mut tc = fresh_trace_ctx();
     let addr = pyre_interpreter::residual_word_addr!(2, add2_for_walker_test,) as i64;
     let funcbox = tc.const_int(addr);
@@ -32484,7 +32527,7 @@ fn residual_call_refused_up_front_numbered_may_force(
     };
     residual_call_refused_up_front(
         &mut wc,
-        majit_ir::OpCode::CallMayForceI,
+        call_opcode,
         &allboxes,
         call_descr,
         post_call_pc,
