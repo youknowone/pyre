@@ -1445,7 +1445,12 @@ impl VectorizingOptimizerState {
                         // result is used as a scalar (e.g. carried by the jump).
                         // The renamed op becomes the new canonical producer box
                         // at this slot, so later consumers bind to this `Rc`.
-                        loop_.operations[member_idx] = OpRc::new(member_op);
+                        let member_op = OpRc::new(member_op);
+                        // schedule.py keeps the original member box alive through the
+                        // operands that still name it; the arena owns both.
+                        arena.adopt_op(&loop_.operations[member_idx]);
+                        arena.adopt_op(&member_op);
+                        loop_.operations[member_idx] = member_op;
                     }
                     turn_into_vector(&mut sched_state, pack, &loop_.operations, arena);
                 }
@@ -2136,6 +2141,9 @@ impl VectorizingOptimizerState {
                         // The renamed op becomes the new canonical producer box
                         // at this slot, so later consumers bind to this `Rc`.
                         let member_op = OpRc::new(member_op);
+                        // schedule.py keeps the original member box alive through the
+                        // operands that still name it; the arena owns both.
+                        ctx.arena.adopt_op(&loop_.operations[member_idx]);
                         ctx.arena.adopt_op(&member_op);
                         loop_.operations[member_idx] = member_op;
                     }
@@ -3273,11 +3281,15 @@ mod tests {
         let label = all[0].clone();
         let jump = all[all.len() - 1].clone();
         let body: Vec<Op> = all[1..all.len() - 1].to_vec();
-        let mut vloop = VectorLoop::new(label, body, jump);
+        let body_rc: Vec<OpRc> = body.into_iter().map(OpRc::new).collect();
+        let keep_body = body_rc.clone();
+        let mut vloop = VectorLoop::new_rc(label, body_rc, jump);
 
         let mut info = crate::optimizeopt::version::LoopVersionInfo::new();
+        let arena = CompileArena::new();
         // vec_size 16 (SSE), cost_threshold 0.
-        let result = optimize_vector(&mut vloop, 0, 16, &mut info, false, &CompileArena::new());
+        let result = optimize_vector(&mut vloop, 0, 16, &mut info, false, &arena);
+        let _keep_body = keep_body;
 
         // Reaching Ok proves the whole pipeline ran past the profitability gate
         // and through GuardStrengthenOpt: gso runs unconditionally between

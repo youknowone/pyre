@@ -92,7 +92,7 @@ fn rewrite_operand(
     gcrefs_map: &mut FxIndexMap<usize, u32>,
     recently_loaded: &mut FxIndexMap<u32, Operand>,
     next_pos: &mut u32,
-    out: &mut Vec<Op>,
+    out: &mut Vec<OpRc>,
 ) -> Operand {
     // rewrite.py `get_box_replacement(arg)` — `not_const=False`.
     let replaced = operand.get_box_replacement(false);
@@ -148,7 +148,7 @@ fn intern_constptr_operand(
     gcrefs_map: &mut FxIndexMap<usize, u32>,
     recently_loaded: &mut FxIndexMap<u32, Operand>,
     next_pos: &mut u32,
-    out: &mut Vec<Op>,
+    out: &mut Vec<OpRc>,
 ) -> Option<Operand> {
     // rewrite.py `bool(arg.value)` — null stays inline.
     let Value::Ref(gcref) = operand.const_value()? else {
@@ -173,15 +173,15 @@ fn intern_constptr_operand(
             ));
             load_op.pos().set(OpRef::ref_op(*next_pos));
             *next_pos += 1;
-            out.push((*load_op).clone());
             let load = Operand::from_bound_op(&load_op);
             recently_loaded.insert(index, load.clone());
+            out.push(load_op);
             load
         }
     })
 }
 
-pub fn remove_ref_constants(ops: &[Op], next_pos: u32) -> (Vec<Op>, Vec<GcRef>) {
+pub fn remove_ref_constants(ops: &[Op], next_pos: u32) -> (Vec<OpRc>, Vec<GcRef>) {
     remove_ref_constants_for_inputs(ops, next_pos, &[])
 }
 
@@ -194,13 +194,13 @@ pub fn remove_ref_constants_for_inputs(
     ops: &[Op],
     mut next_pos: u32,
     input_indices: &[u32],
-) -> (Vec<Op>, Vec<GcRef>) {
+) -> (Vec<OpRc>, Vec<GcRef>) {
     // rewrite.py:352-354 `gcrefs_output_list` / `gcrefs_map` /
     // `gcrefs_recently_loaded`.
     let mut gcrefs: Vec<GcRef> = Vec::new();
     let mut gcrefs_map: FxIndexMap<usize, u32> = IndexMap::default();
     let mut recently_loaded: FxIndexMap<u32, Operand> = IndexMap::default();
-    let mut out: Vec<Op> = Vec::with_capacity(ops.len());
+    let mut out: Vec<OpRc> = Vec::with_capacity(ops.len());
     let mut defined: FxHashSet<u32> = ops
         .iter()
         .filter_map(|op| {
@@ -218,7 +218,7 @@ pub fn remove_ref_constants_for_inputs(
         if op.opcode == OpCode::Label {
             recently_loaded.clear();
         }
-        let op = op.clone();
+        let op = OpRc::new(op.clone());
         // rewrite.py:105 `keep` — JIT_DEBUG keeps its constants inline.
         if op.opcode != OpCode::JitDebug {
             for i in 0..op.num_args() {
@@ -7599,11 +7599,12 @@ mod tests {
         let ghost = Op::new(OpCode::SameAsI, &[ro(OpRef::int_op(3))]);
         ghost.pos().set(OpRef::int_op(10));
         ghost.set_forwarded_op(&live_rc);
+        let ghost_rc = OpRc::new(ghost);
 
         let cond = Op::new(OpCode::IntLt, &[ro(OpRef::int_op(3)), ro(OpRef::int_op(4))]);
         cond.pos().set(OpRef::int_op(5));
         let guard = Op::new(OpCode::GuardTrue, &[ro(OpRef::int_op(5))]);
-        guard.store_final_boxes(vec![Operand::from_bound_op(&OpRc::new(ghost))]);
+        guard.store_final_boxes(vec![Operand::from_bound_op(&ghost_rc)]);
 
         let (out, _gcrefs) = remove_ref_constants(&[live, cond, guard], 11);
         let rewritten_guard = out

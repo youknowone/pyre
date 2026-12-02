@@ -1651,13 +1651,10 @@ fn prepare_bridge_trace_from_owned(
     runtime_boxes: Vec<Operand>,
     bridge_inputarg_base: u32,
 ) -> PreparedBridgeTrace {
-    // `Operand::Op` already shares the producer `Rc`. Later uses hold a
-    // second strong ref, so `strong_count == 1` on every op is false on
-    // any real bridge and used to fall through to a second `cls()`.
-    // `pos` / `setarg` / guard extra are interior-mutable: rewrite the
-    // live objects and every operand already pointing at them sees the
-    // new `pos`. That is the one materialization `TraceIterator.next`
-    // would have done.
+    // `Operand` is a non-owning packed word. `pos` / `setarg` / guard extra
+    // are interior-mutable: rewrite the live objects and every operand
+    // already pointing at them sees the new `pos`. That is the one
+    // materialization `TraceIterator.next` would have done.
     #[cfg(feature = "jit-audits")]
     next_audit_prepare_generation();
     let mut max_pos = 0u32;
@@ -2065,7 +2062,7 @@ fn remap_densified(replacements: &crate::FxIndexMap<OpRef, Operand>, operand: &O
 /// producer box.
 fn densify_root_loop_inputargs(
     args: &[OpRef],
-    ops: Vec<majit_ir::OpRc>,
+    ops: &[majit_ir::OpRc],
 ) -> (Vec<InputArgRc>, Vec<majit_ir::OpRc>) {
     let mut replacements: crate::FxIndexMap<OpRef, majit_ir::operand::Operand> =
         crate::FxIndexMap::default();
@@ -2089,6 +2086,9 @@ fn densify_root_loop_inputargs(
         .collect();
 
     let mut out_ops = Vec::new();
+    // Borrow the source list: each `copy_and_change` drops the previous
+    // iteration's original `OpRc` if we move, and a later arg still packs
+    // that pointer (`Operand` is `Copy` and holds no strong count).
     for op in ops {
         let mut args = majit_ir::resoperation::OpArgVec::new();
         for operand in op.args_slice() {
@@ -10503,9 +10503,18 @@ impl<M: Clone> MetaInterp<M> {
             }
         };
         drop(_ops_live);
+        let _keep_pre_dense;
         let (root_inputargs, mut optimized_ops) = match renamed_root_args {
-            Some(args) => densify_root_loop_inputargs(&args, optimized_ops),
-            None => (trace.inputargs_cloned(), optimized_ops),
+            Some(args) => {
+                let densified = densify_root_loop_inputargs(&args, &optimized_ops);
+                // Unmatched densify args still name the pre-copy producers.
+                _keep_pre_dense = optimized_ops;
+                densified
+            }
+            None => {
+                _keep_pre_dense = Vec::new();
+                (trace.inputargs_cloned(), optimized_ops)
+            }
         };
         let _ops_live = self.publish_live_ops(&optimized_ops);
         if retried_without_unroll
@@ -33530,7 +33539,7 @@ mod tests {
                 .map(majit_ir::operand::Operand::bound_from_opref)
                 .collect(),
         );
-        let (inputargs, ops) = densify_root_loop_inputargs(&renamed, vec![guard]);
+        let (inputargs, ops) = densify_root_loop_inputargs(&renamed, &[guard]);
         assert_eq!(
             inputargs.iter().map(|arg| arg.opref()).collect::<Vec<_>>(),
             vec![

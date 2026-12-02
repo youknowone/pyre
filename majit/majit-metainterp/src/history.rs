@@ -5687,11 +5687,15 @@ mod history_record_tests {
         (arg_types, call_op.opcode)
     }
 
-    fn take_single_call_op(ctx: TraceCtx, jump_args: &[OpRef]) -> majit_ir::Op {
+    fn take_single_call_op(
+        ctx: TraceCtx,
+        jump_args: &[OpRef],
+    ) -> (majit_ir::OpRc, crate::history::TreeLoop) {
         let mut recorder = ctx.recorder;
         recorder.close_loop(jump_args);
         let mut trace = recorder.get_trace();
-        (*trace.ops.remove(0)).clone()
+        let op = trace.ops.remove(0);
+        (op, trace)
     }
 
     /// `MIFrame.implement_guard_value`'s `isinstance(box, Const)` arm, for all
@@ -5786,7 +5790,7 @@ mod history_record_tests {
         let mut token = JitCellToken::new(777);
         token.virtualizable_arg_index = std::cell::Cell::new(Some(1));
         let _ = ctx.call_assembler_ref_typed(&token, &args, &[Type::Ref, Type::Float, Type::Int]);
-        let op = take_single_call_op(ctx, &args);
+        let (op, _trace) = take_single_call_op(ctx, &args);
         assert_eq!(op.opcode, OpCode::CallAssemblerR);
         assert_eq!(
             op.args_slice()
@@ -5823,7 +5827,7 @@ mod history_record_tests {
 
         let _ = ctx.call_assembler_red_only_ref(999, &[frame], &[Type::Ref]);
 
-        let op = take_single_call_op(ctx, &[frame]);
+        let (op, _trace) = take_single_call_op(ctx, &[frame]);
         assert_eq!(op.opcode, OpCode::CallAssemblerR);
         assert_eq!(
             op.args_slice()

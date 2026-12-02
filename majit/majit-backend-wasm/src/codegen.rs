@@ -5046,6 +5046,16 @@ pub fn arg_inputargs(ops: &[Op]) -> Vec<InputArgRc> {
     out
 }
 
+/// Clone rewritten boxes to `Op` inners while those boxes still keep the
+/// producers the inners' args name, and return both. `Operand` holds no
+/// count; the `OpRc` list is [`ModuleBuildInputs::arg_producers`].
+pub fn ops_with_arg_keepalive(rewritten: Vec<OpRc>) -> (Vec<Op>, Vec<OpRc>) {
+    let ops: Vec<Op> = rewritten.iter().map(|rc| (**rc).clone()).collect();
+    let mut keep = arg_producers(&ops);
+    keep.extend(rewritten);
+    (ops, keep)
+}
+
 impl ModuleBuildInputs {
     /// Refill keepalive lists from the stored `ops` clones (and each
     /// inlined region's). Used after a rewrite replaces `ops`.
@@ -5185,7 +5195,7 @@ fn rebase_region_value_ids(
     // must not touch — the region is retained for the next re-emission. So each
     // moved reference is rebound to a synthetic producer carrying the new id.
     // The minted `OpRc` / `InputArgRc` is kept in `arg_producers` /
-    // `arg_inputargs` (`bound_from_opref` construction, owned by this
+    // `arg_inputargs` (`bound_from_opref_into`, owned by this
     // rebased `InlinedBridge`).
     let ops: Vec<Op> = bridge.ops.to_vec();
     let mut minted_ops: Vec<OpRc> = Vec::new();
@@ -5241,20 +5251,13 @@ fn rebase_region_value_ids(
 }
 
 /// Mint a synthetic producer for a shifted region id with
-/// `Operand::bound_from_opref` and push it so `InlinedBridge.arg_producers` / `arg_inputargs` own it.
+/// `Operand::bound_from_opref_into` so `InlinedBridge.arg_producers` / `arg_inputargs` own it.
 fn mint_rebased_operand(
     after: OpRef,
     arg_producers: &mut Vec<OpRc>,
     arg_inputargs: &mut Vec<InputArgRc>,
 ) -> Operand {
-    let operand = Operand::bound_from_opref(after);
-    if let Some(op) = operand.bound_op() {
-        arg_producers.push(op);
-    }
-    if let Some(ia) = operand.bound_inputarg() {
-        arg_inputargs.push(ia);
-    }
-    operand
+    Operand::bound_from_opref_into(after, arg_producers, arg_inputargs)
 }
 
 /// Build a wasm module from majit IR.

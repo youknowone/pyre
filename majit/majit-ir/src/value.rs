@@ -840,6 +840,23 @@ impl InputArgRc {
         }
     }
 
+    /// Debug builds: assert that `ptr` (an `InputArg` inside a live
+    /// `InputArgInner`) has not been released. No-op in release builds.
+    #[inline(always)]
+    pub(crate) fn debug_assert_live(ptr: *const InputArg) {
+        #[cfg(debug_assertions)]
+        {
+            let offset = std::mem::offset_of!(InputArgInner, value);
+            let inner = (ptr as usize).wrapping_sub(offset) as *mut InputArgInner;
+            debug_assert!(
+                unsafe { (*inner).strong.get() != RELEASED_STRONG },
+                "use of a released InputArg"
+            );
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = ptr;
+    }
+
     #[inline]
     pub unsafe fn increment_strong_count(value: *const InputArg) {
         let rc = unsafe { Self::from_raw(value) };

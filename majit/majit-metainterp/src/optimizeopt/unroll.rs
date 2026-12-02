@@ -6491,7 +6491,7 @@ mod tests {
         assert_eq!(exported.opref_high_water(), 110);
     }
 
-    fn run_unroll_pass(ops: &[Op]) -> Vec<Op> {
+    fn run_unroll_pass(ops: &[Op]) -> (Vec<OpRc>, Optimizer) {
         let mut opt = Optimizer::new();
         opt.add_pass(Box::new(OptUnroll::new()));
         // See `run_heap_opt` in heap.rs for the 1024-slot Ref seed
@@ -6512,7 +6512,15 @@ mod tests {
                 .unwrap_or_default()
         });
         opt.snapshot_boxes = snapshots;
-        opt.optimize_with_constants_and_inputs(&ops, &mut majit_ir::ConstMap::default(), 1024)
+        let ops_rc = Optimizer::rebind_wrapped_trace_ops(&ops, &opt.arena);
+        let result = opt
+            .optimize_with_constants_and_inputs_oprc(
+                &ops_rc,
+                &mut majit_ir::ConstMap::default(),
+                1024,
+            )
+            .expect("run_unroll_pass: unexpected InvalidLoop");
+        (result, opt)
     }
 
     #[test]
@@ -6531,7 +6539,7 @@ mod tests {
         ];
         assign_positions(&mut ops, 0);
 
-        let result = run_unroll_pass(&ops);
+        let (result, _opt) = run_unroll_pass(&ops);
 
         // IntAdd gets buffered, Finish is not a Jump so it gets buffered too.
         // Nothing is emitted because there's no Jump to trigger peeling.
@@ -6548,7 +6556,7 @@ mod tests {
         let mut ops = vec![Op::new(OpCode::Jump, &[])];
         assign_positions(&mut ops, 0);
 
-        let result = run_unroll_pass(&ops);
+        let (result, _opt) = run_unroll_pass(&ops);
 
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].opcode, OpCode::Jump);
@@ -6885,7 +6893,7 @@ mod tests {
         ];
         assign_positions(&mut ops, 0);
 
-        let result = run_unroll_pass(&ops);
+        let (result, _opt) = run_unroll_pass(&ops);
 
         assert_eq!(
             result.len(),
@@ -6919,7 +6927,7 @@ mod tests {
         ];
         assign_positions(&mut ops, 0);
 
-        let result = run_unroll_pass(&ops);
+        let (result, _opt) = run_unroll_pass(&ops);
 
         // 2 peeled + Label + 2 original + Jump = 6
         assert_eq!(result.len(), 6);
@@ -6971,7 +6979,7 @@ mod tests {
         ];
         assign_positions(&mut ops, 0);
 
-        let result = run_unroll_pass(&ops);
+        let (result, _opt) = run_unroll_pass(&ops);
 
         assert_eq!(result.len(), 6); // 2 peeled + Label + 2 body + Jump
 
@@ -7010,7 +7018,7 @@ mod tests {
         ];
         assign_positions(&mut ops, 0);
 
-        let result = run_unroll_pass(&ops);
+        let (result, _opt) = run_unroll_pass(&ops);
 
         // Peeled add should still reference v100 and v101.
         assert_eq!(result[0].arg(0).to_opref(), OpRef::int_op(100));
@@ -7037,7 +7045,7 @@ mod tests {
         ];
         assign_positions(&mut ops, 0);
 
-        let result = run_unroll_pass(&ops);
+        let (result, _opt) = run_unroll_pass(&ops);
 
         // peeled_guard, peeled_add, Label, body_guard, body_add, Jump
         assert_eq!(result.len(), 6);
@@ -7072,7 +7080,7 @@ mod tests {
         ];
         assign_positions(&mut ops, 0);
 
-        let result = run_unroll_pass(&ops);
+        let (result, _opt) = run_unroll_pass(&ops);
 
         // Check peeled guard's fail_args.
         let peeled_guard = &result[1];
@@ -7110,7 +7118,7 @@ mod tests {
         ];
         assign_positions(&mut ops, 0);
 
-        let result = run_unroll_pass(&ops);
+        let (result, _opt) = run_unroll_pass(&ops);
 
         // peeled_add, Label, body_add, Jump
         assert_eq!(result.len(), 4);
@@ -7197,7 +7205,7 @@ mod tests {
         ];
         assign_positions(&mut ops, 0);
 
-        let result = run_unroll_pass(&ops);
+        let (result, _opt) = run_unroll_pass(&ops);
 
         let label = result.iter().find(|o| o.opcode == OpCode::Label).unwrap();
         let jump_args = ops.last().unwrap().getarglist_copy();
@@ -7241,7 +7249,7 @@ mod tests {
         ];
         assign_positions(&mut ops, 0);
 
-        let result = run_unroll_pass(&ops);
+        let (result, _opt) = run_unroll_pass(&ops);
 
         // 4 peeled + Label + 4 body + Jump = 10
         assert_eq!(result.len(), 10);
@@ -7335,9 +7343,9 @@ mod tests {
         ];
         assign_positions(&mut ops, 0);
 
-        let result = run_unroll_pass(&ops);
+        let (result, _opt) = run_unroll_pass(&ops);
 
-        let guards: Vec<&Op> = result
+        let guards: Vec<&OpRc> = result
             .iter()
             .filter(|o| o.opcode == OpCode::GuardTrue)
             .collect();
@@ -7396,7 +7404,7 @@ mod tests {
         ];
         assign_positions(&mut ops, 0);
 
-        let result = run_unroll_pass(&ops);
+        let (result, _opt) = run_unroll_pass(&ops);
 
         // 3 peeled + Label + 3 body + Jump = 8
         assert_eq!(result.len(), 8);
@@ -8447,10 +8455,8 @@ mod tests {
 
         let mut ctx2 = crate::optimizeopt::OptContext::with_inputarg_types(4, &[Type::Int]);
         let source = ctx2.inputarg_at(0).expect("phase-2 input must be bound");
-        let decoy = Operand::from_bound_inputarg(&majit_ir::InputArg::from_type_rc(
-            source.type_(),
-            source.to_opref().raw(),
-        ));
+        let decoy_ia = majit_ir::InputArg::from_type_rc(source.type_(), source.to_opref().raw());
+        let decoy = Operand::from_bound_inputarg(&decoy_ia);
         assert_eq!(source.to_opref(), decoy.to_opref());
         assert!(!source.same_box(&decoy));
 
@@ -9595,7 +9601,7 @@ mod tests {
 
         let combined = assemble_peeled_trace(
             &[],
-            &[p2_guard, p2_add, p2_jump],
+            &[p2_guard.clone(), p2_add.clone(), p2_jump.clone()],
             &[label_box.clone()],
             &[i0.clone()],
             &[],

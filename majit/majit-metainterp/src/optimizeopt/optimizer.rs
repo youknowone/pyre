@@ -8265,10 +8265,8 @@ mod tests {
         opt.add_pass(Box::new(OptIntBounds::new()));
         let mut ctx = OptContext::with_inputarg_types(8, &[Type::Int]);
         let a = crate::optimizeopt::unroll::OptUnroll::inputarg_from_tp(&mut ctx, Type::Int);
-        let b = Operand::from_bound_inputarg(&majit_ir::InputArg::from_type_rc(
-            a.type_(),
-            a.to_opref().raw(),
-        ));
+        let b_ia = majit_ir::InputArg::from_type_rc(a.type_(), a.to_opref().raw());
+        let b = Operand::from_bound_inputarg(&b_ia);
         assert_eq!(a.to_opref().raw(), b.to_opref().raw());
         assert!(!a.same_box(&b));
         ctx.setintbound(&a, &IntBound::bounded(0, 10));

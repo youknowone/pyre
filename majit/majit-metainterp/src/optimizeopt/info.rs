@@ -2434,7 +2434,7 @@ mod tests {
         }
     }
 
-    fn one_field_virtual_struct(ctx: &mut OptContext) -> Operand {
+    fn one_field_virtual_struct(ctx: &mut OptContext) -> (Operand, OpRc) {
         let field: Arc<dyn FieldDescr> = Arc::new(ForceFieldDescr {
             offset: 16,
             field_size: 8,
@@ -2451,7 +2451,7 @@ mod tests {
         let new_rc = OpRc::new(Op::with_descr(OpCode::New, &[], descr));
         let virtual_box = Operand::from_bound_op(&new_rc);
         ctx.set_ptr_info(&virtual_box, info);
-        virtual_box
+        (virtual_box, new_rc)
     }
 
     /// `AbstractVirtualPtrInfo.force_box`: the returned box is `getlastop`
@@ -2466,7 +2466,7 @@ mod tests {
         ctx.current_pass_idx = 0;
         ctx.in_final_emission = false;
         ctx.force_direct = false;
-        let virtual_box = one_field_virtual_struct(&mut ctx);
+        let (virtual_box, _new_rc) = one_field_virtual_struct(&mut ctx);
 
         let forced = opt.force_box(&virtual_box, &mut ctx);
 
@@ -2525,7 +2525,7 @@ mod tests {
         ctx.current_pass_idx = 0;
         ctx.in_final_emission = false;
         ctx.force_direct = false;
-        let virtual_box = one_field_virtual_struct(&mut ctx);
+        let (virtual_box, _new_rc) = one_field_virtual_struct(&mut ctx);
 
         let mut info = ctx.take_ptr_info(&virtual_box).unwrap();
         let forced = super::force_box_impl(&mut info, &virtual_box, &mut ctx, &mut opt);
@@ -2578,7 +2578,7 @@ mod tests {
         ctx.current_pass_idx = 0;
         ctx.in_final_emission = false;
         ctx.force_direct = false;
-        let virtual_box = one_field_virtual_struct(&mut ctx);
+        let (virtual_box, _new_rc) = one_field_virtual_struct(&mut ctx);
 
         let forced = opt.force_box(&virtual_box, &mut ctx);
 

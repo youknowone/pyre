@@ -151,9 +151,10 @@ pub fn modulo_operations(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use majit_ir::OpRef;
 
     fn input() -> Operand {
-        Operand::from_bound_op(&OpRc::new(Op::new(OpCode::SameAsI, &[])))
+        Operand::bound_from_opref(OpRef::int_op(0))
     }
 
     fn opcodes(operations: &[OpRc]) -> Vec<OpCode> {

@@ -5924,12 +5924,14 @@ mod tests {
         let cut = t.cut_trace_from(cut_point, vec![OpRef::int_op(add1), i1]);
         // (i0, i1), l, iter = self.unpack(t2)
         let it = cut.get_iter();
+        let keep_inputargs = it.inputargs.clone();
         let fresh_add1 = it.inputargs[0].opref();
         let fresh_i1 = it.inputargs[1].opref();
         let mut ops = Vec::new();
         for op in it {
             ops.push(op);
         }
+        let _keep_inputargs = keep_inputargs;
         // assert len(l) == 3
         assert_eq!(ops.len(), 3, "cut sub-trace contains 3 ops");
         // assert l[0].getarglist() == [add1_fresh, i1_fresh]

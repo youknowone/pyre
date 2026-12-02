@@ -4026,7 +4026,8 @@ mod tests {
             majit_ir::make_field_descr(0, 8, majit_ir::Type::Int, majit_ir::ArrayFlag::Signed),
         );
         heap.pos().set(OpRef::int_op(21));
-        let heap_res = Operand::from_bound_op(&OpRc::new(heap.clone()));
+        let heap_rc = OpRc::new(heap.clone());
+        let heap_res = Operand::from_bound_op(&heap_rc);
         sb.add_heap_op(heap_res, heap);
         let produced = sb.produced_ops(&mut __ctx);
         // 3 ShortInputArgs (one per label arg) + the pure and heap ops.
@@ -4827,14 +4828,16 @@ mod tests {
             EffectInfo::new(ExtraEffect::ElidableCannotRaise, OopSpecIndex::None),
         ));
         call.pos().set(OpRef::ref_op(72));
-        let call_res = Operand::from_bound_op(&OpRc::new(call.clone()));
+        let call_rc = OpRc::new(call.clone());
+        let call_res = Operand::from_bound_op(&call_rc);
         let getfield = Op::with_descr(
             OpCode::GetfieldGcR,
             &[call_res.clone()],
             majit_ir::make_field_descr(0, 8, Type::Ref, majit_ir::ArrayFlag::Pointer),
         );
         getfield.pos().set(OpRef::ref_op(77));
-        let getfield_res = Operand::from_bound_op(&OpRc::new(getfield.clone()));
+        let getfield_rc = OpRc::new(getfield.clone());
+        let getfield_res = Operand::from_bound_op(&getfield_rc);
 
         let mut sb = ShortBoxes::with_label_args(&[i0.clone()]);
         sb.add_short_input_arg(&mut ctx, i0.clone());

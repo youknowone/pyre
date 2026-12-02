@@ -3028,7 +3028,11 @@ mod tests {
 
     /// Bind a `NEW` producer at `virtual_ref` and attach `VirtualStruct` info
     /// on that box (`info.py` `AbstractVirtualPtrInfo.force_box` emits `op`).
-    fn plant_virtual_struct(ctx: &mut OptContext, virtual_ref: OpRef, descr: DescrRef) -> Operand {
+    fn plant_virtual_struct(
+        ctx: &mut OptContext,
+        virtual_ref: OpRef,
+        descr: DescrRef,
+    ) -> (Operand, majit_ir::OpRc) {
         let alloc = Op::new(OpCode::New, &[]);
         alloc.setdescr(descr.clone());
         alloc.pos().set(virtual_ref);
@@ -3038,7 +3042,7 @@ mod tests {
             &virtual_box,
             PtrInfo::VirtualStruct(VirtualStructInfo::new(descr)),
         );
-        virtual_box
+        (virtual_box, alloc_rc)
     }
 
     /// Records opcodes that reach this pass. Used to check that a force-time
@@ -4005,7 +4009,7 @@ mod tests {
         let state = VirtualState::new(vec![VirtualStateInfo::NonNull]);
         // Generous Ref-typed inputarg pool for the test fixture.
         let mut ctx = OptContext::with_inputarg_types(32, &vec![Type::Ref; 1024]);
-        let virtual_box = plant_virtual_struct(&mut ctx, virtual_ref, descr);
+        let (virtual_box, _alloc_rc) = plant_virtual_struct(&mut ctx, virtual_ref, descr);
         let mut optimizer = crate::optimizeopt::optimizer::Optimizer::new();
 
         assert!(
@@ -4056,7 +4060,7 @@ mod tests {
         let virtual_ref = OpRef::ref_op(20);
         let state = VirtualState::new(vec![VirtualStateInfo::NonNull]);
         let mut ctx = OptContext::with_inputarg_types(32, &vec![Type::Ref; 1024]);
-        let virtual_box = plant_virtual_struct(&mut ctx, virtual_ref, descr);
+        let (virtual_box, _alloc_rc) = plant_virtual_struct(&mut ctx, virtual_ref, descr);
         let before = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let after = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let mut optimizer = crate::optimizeopt::optimizer::Optimizer::new();

@@ -3404,7 +3404,7 @@ mod tests {
     #[test]
     fn test_cond_call_constant_true_to_direct_call() {
         // CondCallN(condition=1, func, arg1) -> CallN(func, arg1)
-        let (result, _, _) = run_one(
+        let (result, _, _ops) = run_one(
             vec![
                 same_i(),
                 same_i(),
@@ -3450,7 +3450,7 @@ mod tests {
     #[test]
     fn test_cond_call_value_null_to_direct_call() {
         // CondCallValueI(value=0, func, arg1) -> CallPureI(func, arg1)
-        let (result, _, _) = run_one(
+        let (result, _, _ops) = run_one(
             vec![
                 same_i(),
                 same_i(),

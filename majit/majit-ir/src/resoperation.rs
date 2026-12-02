@@ -1502,6 +1502,23 @@ impl OpRc {
         }
     }
 
+    /// Debug builds: assert that `ptr` (an `Op` inside a live `OpInner`) has
+    /// not been released. No-op in release builds.
+    #[inline(always)]
+    pub(crate) fn debug_assert_live(ptr: *const Op) {
+        #[cfg(debug_assertions)]
+        {
+            let offset = std::mem::offset_of!(OpInner, value);
+            let inner = (ptr as usize).wrapping_sub(offset) as *mut OpInner;
+            debug_assert!(
+                unsafe { (*inner).strong.get() != RELEASED_STRONG },
+                "use of a released Op"
+            );
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = ptr;
+    }
+
     #[inline]
     pub unsafe fn increment_strong_count(value: *const Op) {
         let rc = unsafe { Self::from_raw(value) };
@@ -1721,12 +1738,8 @@ fn release_failargs(h: *mut FailArgHeader) {
             (*h).strong.set(strong);
             return;
         }
-        let len = (*h).len as usize;
         let cap = (*h).cap as usize;
-        let data = failarg_data(h);
-        for i in 0..len {
-            data.add(i).drop_in_place();
-        }
+        // Operand is Copy; failarg slots need no destructor.
         if cap <= FAILARG_SMALL {
             FAILARG8_HEAP.lock().free.push(h);
         } else if cap <= FAILARG_LARGE {
@@ -2334,20 +2347,12 @@ unsafe fn drop_arg_data(data: &mut ArgData, len: u8) {
     unsafe {
         let n = live_arg_len(len, data);
         if n <= ARG_INLINE {
-            for slot in (*data.inline).iter_mut().take(n) {
-                slot.assume_init_drop();
-            }
+            // Operand is Copy; inline slots need no destructor.
         } else {
             let heap = std::mem::ManuallyDrop::take(&mut data.heap);
             if heap.cap & ARG_SLAB_BIT != 0 {
-                for i in 0..n {
-                    heap.ptr.add(i).drop_in_place();
-                }
                 free_arg32(heap.ptr);
             } else if heap.cap & ARG_OVERFLOW_BIT != 0 {
-                for i in 0..n {
-                    heap.ptr.add(i).drop_in_place();
-                }
                 let header = overflow_header_size();
                 let base = heap.ptr.cast::<u8>().sub(header);
                 let layout = std::alloc::Layout::from_size_align(
@@ -2357,7 +2362,7 @@ unsafe fn drop_arg_data(data: &mut ArgData, len: u8) {
                 .expect("N_aryOp overflow arg heap");
                 std::alloc::dealloc(base, layout);
             } else {
-                let _ = Vec::from_raw_parts(heap.ptr, n, heap.cap);
+                let _ = Vec::from_raw_parts(heap.ptr, 0, heap.cap);
             }
         }
     }

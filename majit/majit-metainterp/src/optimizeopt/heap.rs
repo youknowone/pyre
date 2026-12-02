@@ -5761,6 +5761,7 @@ mod tests {
         ctx.set_ptr_info(&p0_box, seed);
 
         let mut folded = false;
+        let mut keep = Vec::new();
         for _ in 0..2 {
             let pos = ctx.reserve_pos_typed(Type::Ref);
             let op = Op::with_descr(OpCode::GetfieldGcR, &[p0_box.clone()], d.clone());
@@ -5774,7 +5775,9 @@ mod tests {
                     .optimize_getfield(&op, &op_rc, &mut None, &mut ctx),
                 OptimizationResult::Remove
             );
+            keep.push(op_rc);
         }
+        let _ = keep;
         folded
     }
 

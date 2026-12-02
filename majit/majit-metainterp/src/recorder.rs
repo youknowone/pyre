@@ -1596,27 +1596,48 @@ impl Trace {
         let Some(trb) = self.trb.as_ref() else {
             return self.ops.clone();
         };
-        let mut ops = Vec::with_capacity(self.slots.len());
-        ops.extend(crate::opencoder::ByteTraceIter::new(
+        // Mint into `self.arena` and keep the iterator alive while args
+        // are rebound onto the recorder's `InputArgRc`. `ByteTraceIter::new`
+        // used a throwaway arena; after Operand became a non-owning word,
+        // dropping the iterator released the reminted InputArgs that the
+        // collected ops still named.
+        let mut iter = crate::opencoder::ByteTraceIter::new_with_inputargs_in(
+            Rc::clone(&self.arena),
             trb,
             trb._start as usize,
             trb._pos,
+            &trb.inputargs,
             0,
-        ));
+        );
+        let mut ops = Vec::with_capacity(self.slots.len());
+        for op in iter.by_ref() {
+            ops.push(op);
+        }
+        let rebind = |arg: Operand| -> Operand {
+            if arg.is_inputarg()
+                && let Some(idx) = arg.position()
+            {
+                // `ByteTraceIter` remints the live list densely from
+                // `start_fresh=0`, so the reminted index is the live
+                // list index. Rebind onto the recorder's `InputArgRc`.
+                if let Some(ours) = self.inputargs.get(idx as usize) {
+                    return Operand::from_bound_inputarg(ours);
+                }
+            }
+            arg
+        };
         for op in &ops {
             for i in 0..op.num_args() {
                 let arg = op.arg(i);
-                if arg.is_inputarg()
-                    && let Some(idx) = arg.position()
-                {
-                    // `ByteTraceIter` remints the live list densely from
-                    // `start_fresh=0`, so the reminted index is the live
-                    // list index. Rebind onto the recorder's `InputArgRc`.
-                    if let Some(ours) = self.inputargs.get(idx as usize) {
-                        op.setarg(i, Operand::from_bound_inputarg(ours));
-                    }
+                if arg.is_inputarg() {
+                    op.setarg(i, rebind(arg));
                 }
             }
+            op.map_failargs_in_place(|slot| {
+                if slot.is_inputarg() {
+                    *slot = rebind(*slot);
+                }
+            });
         }
         // `ByteTraceIter` remints live inputargs densely from
         // `start_fresh=0`, so value-op `_fresh` would collide with a

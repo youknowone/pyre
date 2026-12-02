@@ -9823,10 +9823,10 @@ mod boxref_forwarding_tests {
     // operand-path helpers `is_virtual` / `is_nonnull` read the same
     // `_forwarded` slot that PyPy's getptrinfo() inspects.
 
-    fn ctx_with_one_ref_box() -> (OptContext, Operand) {
+    fn ctx_with_one_ref_box() -> (OptContext, Operand, InputArgRc) {
         let ctx = OptContext::with_num_inputs_and_start_pos(0, 1, 0, 1);
-        let (b, _ia) = bound_inputarg_operand(Type::Ref, 0);
-        (ctx, b)
+        let (b, ia) = bound_inputarg_operand(Type::Ref, 0);
+        (ctx, b, ia)
     }
 
     #[derive(Debug)]
@@ -9835,7 +9835,7 @@ mod boxref_forwarding_tests {
 
     #[test]
     fn h3_2c_is_virtual_matches_legacy_when_pool_plumbed() {
-        let (ctx, b) = ctx_with_one_ref_box();
+        let (ctx, b, _ia) = ctx_with_one_ref_box();
         let info = PtrInfo::Virtual(crate::optimizeopt::info::VirtualInfo {
             descr: std::sync::Arc::new(DummySizeDescr),
             known_class: None,
@@ -9851,20 +9851,20 @@ mod boxref_forwarding_tests {
 
     #[test]
     fn h3_2c_is_virtual_returns_false_for_nonnull_only() {
-        let (ctx, b) = ctx_with_one_ref_box();
+        let (ctx, b, _ia) = ctx_with_one_ref_box();
         ctx.set_ptr_info(&b, PtrInfo::NonNull { last_guard_pos: -1 });
         assert!(!ctx.is_virtual(&b));
     }
 
     #[test]
     fn h3_2c_is_virtual_returns_false_for_unset() {
-        let (ctx, b) = ctx_with_one_ref_box();
+        let (ctx, b, _ia) = ctx_with_one_ref_box();
         assert!(!ctx.is_virtual(&b));
     }
 
     #[test]
     fn h3_2c_is_nonnull_matches_set_info() {
-        let (ctx, b) = ctx_with_one_ref_box();
+        let (ctx, b, _ia) = ctx_with_one_ref_box();
         ctx.set_ptr_info(&b, PtrInfo::NonNull { last_guard_pos: -1 });
         assert!(ctx.peek_ptr_info(&b).is_some_and(|i| i.is_nonnull()));
         assert!(ctx.is_nonnull(&b));
@@ -9872,7 +9872,7 @@ mod boxref_forwarding_tests {
 
     #[test]
     fn h3_2c_is_nonnull_returns_false_for_unset() {
-        let (ctx, b) = ctx_with_one_ref_box();
+        let (ctx, b, _ia) = ctx_with_one_ref_box();
         assert!(!ctx.is_nonnull(&b));
     }
 
@@ -9884,7 +9884,7 @@ mod boxref_forwarding_tests {
 
     #[test]
     fn h3_2c_last_guard_pos_matches_legacy_when_pool_plumbed() {
-        let (ctx, b) = ctx_with_one_ref_box();
+        let (ctx, b, _ia) = ctx_with_one_ref_box();
         ctx.set_ptr_info(&b, PtrInfo::NonNull { last_guard_pos: 5 });
         assert_eq!(ctx.last_guard_pos(&b), Some(5));
         assert_eq!(
@@ -9895,7 +9895,7 @@ mod boxref_forwarding_tests {
 
     #[test]
     fn drained_operations_invalidate_recorded_guard_positions() {
-        let (mut ctx, b) = ctx_with_one_ref_box();
+        let (mut ctx, b, _ia) = ctx_with_one_ref_box();
         let guard = OpRc::new(Op::new(OpCode::GuardNonnull, std::slice::from_ref(&b)));
         ctx.push_new_operation(guard);
         ctx.set_ptr_info(&b, PtrInfo::NonNull { last_guard_pos: 0 });
@@ -9911,13 +9911,13 @@ mod boxref_forwarding_tests {
 
     #[test]
     fn h3_2c_last_guard_pos_returns_none_for_unset() {
-        let (ctx, b) = ctx_with_one_ref_box();
+        let (ctx, b, _ia) = ctx_with_one_ref_box();
         assert!(ctx.last_guard_pos(&b).is_none());
     }
 
     #[test]
     fn h3_2c_last_guard_pos_returns_none_when_no_recorded_guard() {
-        let (ctx, b) = ctx_with_one_ref_box();
+        let (ctx, b, _ia) = ctx_with_one_ref_box();
         // info.py last_guard_pos == -1 → get_last_guard_pos returns None.
         ctx.set_ptr_info(&b, PtrInfo::NonNull { last_guard_pos: -1 });
         assert!(ctx.last_guard_pos(&b).is_none());
@@ -9925,7 +9925,7 @@ mod boxref_forwarding_tests {
 
     #[test]
     fn h3_2c_is_virtualizable_via_box_matches_legacy_when_pool_plumbed() {
-        let (ctx, b) = ctx_with_one_ref_box();
+        let (ctx, b, _ia) = ctx_with_one_ref_box();
         ctx.set_ptr_info(
             &b,
             PtrInfo::Virtualizable(crate::optimizeopt::info::VirtualizableFieldState {
@@ -9945,20 +9945,20 @@ mod boxref_forwarding_tests {
 
     #[test]
     fn h3_2c_is_virtualizable_returns_false_for_nonnull_only() {
-        let (ctx, b) = ctx_with_one_ref_box();
+        let (ctx, b, _ia) = ctx_with_one_ref_box();
         ctx.set_ptr_info(&b, PtrInfo::NonNull { last_guard_pos: -1 });
         assert!(!ctx.is_virtualizable(&b));
     }
 
     #[test]
     fn h3_2c_is_virtualizable_returns_false_for_unset() {
-        let (ctx, b) = ctx_with_one_ref_box();
+        let (ctx, b, _ia) = ctx_with_one_ref_box();
         assert!(!ctx.is_virtualizable(&b));
     }
 
     #[test]
     fn h3_2c_has_ptr_info_matches_set_info() {
-        let (ctx, b) = ctx_with_one_ref_box();
+        let (ctx, b, _ia) = ctx_with_one_ref_box();
         ctx.set_ptr_info(&b, PtrInfo::NonNull { last_guard_pos: -1 });
         assert!(ctx.has_ptr_info(&b));
         assert!(ctx.peek_ptr_info(&b).is_some());
@@ -9966,13 +9966,13 @@ mod boxref_forwarding_tests {
 
     #[test]
     fn h3_2c_has_ptr_info_returns_false_for_unset() {
-        let (ctx, b) = ctx_with_one_ref_box();
+        let (ctx, b, _ia) = ctx_with_one_ref_box();
         assert!(!ctx.has_ptr_info(&b));
     }
 
     #[test]
     fn h3_2c_peek_ptr_info_returns_set_info() {
-        let (ctx, b) = ctx_with_one_ref_box();
+        let (ctx, b, _ia) = ctx_with_one_ref_box();
         ctx.set_ptr_info(&b, PtrInfo::NonNull { last_guard_pos: 5 });
         let via_box = ctx.peek_ptr_info(&b).expect("box clone");
         assert!(matches!(via_box, PtrInfo::NonNull { last_guard_pos: 5 }));
@@ -9980,7 +9980,7 @@ mod boxref_forwarding_tests {
 
     #[test]
     fn h3_2c_peek_ptr_info_returns_none_for_unset() {
-        let (ctx, b) = ctx_with_one_ref_box();
+        let (ctx, b, _ia) = ctx_with_one_ref_box();
         assert!(ctx.peek_ptr_info(&b).is_none());
     }
 
@@ -9991,7 +9991,7 @@ mod boxref_forwarding_tests {
 
     #[test]
     fn h3_2c_with_ptr_info_mut_mirrors_after_mutation_when_pool_plumbed() {
-        let (ctx, b) = ctx_with_one_ref_box();
+        let (ctx, b, _ia) = ctx_with_one_ref_box();
         ctx.set_ptr_info(&b, PtrInfo::NonNull { last_guard_pos: 0 });
         // Pre-condition: operand snapshot matches legacy at pos 0.
         assert_eq!(ctx.last_guard_pos(&b), Some(0));
@@ -10013,7 +10013,7 @@ mod boxref_forwarding_tests {
 
     #[test]
     fn h3_2c_with_ptr_info_mut_returns_none_for_unset() {
-        let (ctx, b) = ctx_with_one_ref_box();
+        let (ctx, b, _ia) = ctx_with_one_ref_box();
         // No PtrInfo installed at OpRef(0).
         let invoked = std::cell::Cell::new(false);
         let result = ctx.with_ptr_info_mut(&b, |_info| {
@@ -10029,7 +10029,7 @@ mod boxref_forwarding_tests {
     /// mutations — Python `is`-equivalent semantics for non-ConstPtrInfo.
     #[test]
     fn ptr_info_handle_live_identity_propagates_mutation() {
-        let (ctx, b) = ctx_with_one_ref_box();
+        let (ctx, b, _ia) = ctx_with_one_ref_box();
         ctx.set_ptr_info(&b, PtrInfo::NonNull { last_guard_pos: 0 });
         let h1 = ctx
             .getptrinfo_handle(&b)
@@ -10060,7 +10060,7 @@ mod boxref_forwarding_tests {
     fn with_ptrinfo_constant_live_none() {
         use majit_ir::GcRef;
 
-        let (ctx, live) = ctx_with_one_ref_box();
+        let (ctx, live, _ia) = ctx_with_one_ref_box();
         let constant = Operand::const_from_value(Value::Ref(GcRef(0x1000)));
         ctx.with_ptrinfo(&constant, |info| {
             assert!(matches!(info, Some(PtrInfo::Constant(g)) if g.0 == 0x1000));
@@ -10083,7 +10083,7 @@ mod boxref_forwarding_tests {
     /// A nested exclusive borrow of the same live cell panics (`RefCell`).
     #[test]
     fn with_ptrinfo_rejects_nested_mutable_borrow() {
-        let (ctx, b) = ctx_with_one_ref_box();
+        let (ctx, b, _ia) = ctx_with_one_ref_box();
         ctx.set_ptr_info(&b, PtrInfo::NonNull { last_guard_pos: 0 });
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             ctx.with_ptrinfo(&b, |_info| {
@@ -10100,7 +10100,7 @@ mod boxref_forwarding_tests {
     /// `_forwarded` write is allowed.
     #[test]
     fn with_ptrinfo_allows_forwarded_change_after_callback() {
-        let (ctx, b) = ctx_with_one_ref_box();
+        let (ctx, b, _ia) = ctx_with_one_ref_box();
         ctx.set_ptr_info(&b, PtrInfo::NonNull { last_guard_pos: 1 });
         ctx.with_ptrinfo(&b, |_| ());
         ctx.set_ptr_info(&b, PtrInfo::NonNull { last_guard_pos: 9 });
