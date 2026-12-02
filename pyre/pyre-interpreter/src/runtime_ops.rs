@@ -352,12 +352,17 @@ pub(crate) fn take_owed_memory_error() -> bool {
 /// allocation-driven MemoryError (`incminimark.py major_collection_step`
 /// `raise MemoryError`). Taking the owed breaker is that raise.
 ///
+/// Compare the prebuilt cell only (`memory_error_singleton_prebuilt`).
+/// `memory_error_singleton()` would allocate as a side effect of the
+/// identity test, and before `register_exc_class` that occupancy is a slim
+/// `W_BaseException` with no map.
+///
 /// Opaque with [`rpyexc_fetch_exception`]: the OnceLock static is not a
 /// CallRegistry path. `exception_object_matches_stop_iteration` is the same
 /// `dont_look_inside` identity test against a process cell.
 #[majit_macros::dont_look_inside]
 pub(crate) fn rpyexc_fetched_is_memory_error_singleton(value: PyObjectRef) -> bool {
-    if value == pyre_object::interp_exceptions::memory_error_singleton() {
+    if pyre_object::interp_exceptions::memory_error_singleton_prebuilt() == Some(value) {
         let _ = take_owed_memory_error();
         true
     } else {
