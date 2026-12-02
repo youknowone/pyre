@@ -525,10 +525,15 @@ pub trait PtrInfoExt {
     /// optimizer; extras append at `Optimizer.emit`.
     fn force_box(&mut self, op: &Operand, ctx: &mut crate::optimizeopt::OptContext) -> Operand;
 
-    /// info.py: `_is_immutable_and_filled_with_constants`
-    /// — used by `force_box` to decide whether a virtual can be
-    /// constant-folded.
-    fn is_immutable_and_filled_with_constants(&self, ctx: &crate::optimizeopt::OptContext) -> bool;
+    /// info.py `_is_immutable_and_filled_with_constants(optimizer, memo=None)`.
+    /// `this` is the box whose `PtrInfo` is `self` — the memo is keyed on it
+    /// because `peek_ptr_info` hands out a copy of the info.
+    fn is_immutable_and_filled_with_constants(
+        &self,
+        ctx: &crate::optimizeopt::OptContext,
+        this: &Operand,
+        memo: Option<&mut Vec<Operand>>,
+    ) -> bool;
 }
 
 impl PtrInfoExt for PtrInfo {
@@ -1079,20 +1084,13 @@ impl PtrInfoExt for PtrInfo {
         force_box_emit(self, op, ctx, None)
     }
 
-    /// info.py: _is_immutable_and_filled_with_constants
-    ///
-    /// ```text
-    /// if not self.descr.is_immutable():
-    ///     return False
-    /// for op in self._fields:
-    ///     if op is None:
-    ///         return False     # uninitialized field
-    ///     ...
-    /// ```
-    ///
-    /// Check if this virtual is immutable and all fields are constants.
-    /// Used by force_box to determine if the virtual can be constant-folded.
-    fn is_immutable_and_filled_with_constants(&self, ctx: &crate::optimizeopt::OptContext) -> bool {
+    /// info.py `_is_immutable_and_filled_with_constants(optimizer, memo=None)`.
+    fn is_immutable_and_filled_with_constants(
+        &self,
+        ctx: &crate::optimizeopt::OptContext,
+        this: &Operand,
+        memo: Option<&mut Vec<Operand>>,
+    ) -> bool {
         let (fields, descr) = match self {
             PtrInfo::Virtual(v) => (&v.fields, &v.descr),
             PtrInfo::VirtualStruct(v) => (&v.fields, &v.descr),
@@ -1113,6 +1111,14 @@ impl PtrInfoExt for PtrInfo {
         if fields.len() != size_descr.all_fielddescrs().len() {
             return false;
         }
+        // info.py: `if memo is not None and self in memo: return True` — recursive case: assume yes.
+        if let Some(m) = memo.as_deref()
+            && m.iter().any(|b| b.same_box(this))
+        {
+            return true;
+        }
+        let mut memo = memo;
+        let mut own_memo: Vec<Operand> = Vec::new();
         for (_, val) in fields {
             let resolved_box = ctx.resolve_operand_operand_opt(val);
             if resolved_box
@@ -1120,24 +1126,21 @@ impl PtrInfoExt for PtrInfo {
                 .and_then(|cb| cb.const_value())
                 .is_none()
             {
-                // Check if it's a virtual that is also immutable+constant.
-                // info.py:282-303 threads a `memo` keyed on the receiver info
-                // (`if self in memo: return True`) to break recursion on a
-                // cyclic immutable virtual (A.field -> B, B.field -> A). pyre
-                // omits the memo: a JIT-created virtual cannot close such a
-                // cycle, since immutable fields are written by SETFIELD in
-                // construction order and the second box does not exist when the
-                // first is sealed. Convergence path if a prebuilt cyclic
-                // immutable virtual ever reaches here: thread a
-                // `memo: &mut Vec<Operand>` keyed on the receiver box (operand
-                // Rc-identity) mirroring info.py:282-284.
-                if let Some(info) = resolved_box.as_ref().and_then(|b| ctx.peek_ptr_info(b))
+                // info.py: recursive check on a virtual field.
+                if let Some(b) = resolved_box.as_ref()
+                    && let Some(info) = ctx.peek_ptr_info(b)
                     && info.is_virtual()
-                    && info.is_immutable_and_filled_with_constants(ctx)
                 {
-                    continue;
+                    if memo.is_none() {
+                        own_memo.push(this.clone());
+                        memo = Some(&mut own_memo);
+                    }
+                    if !info.is_immutable_and_filled_with_constants(ctx, b, memo.as_deref_mut()) {
+                        return false;
+                    }
+                } else {
+                    return false;
                 }
-                return false;
             }
         }
         true
@@ -1381,7 +1384,7 @@ fn force_box_emit(
 
     // RPython info.py:140-145: immutable virtual filled with constants
     // → constant fold to a compile-time constant pointer.
-    if self_.is_immutable_and_filled_with_constants(ctx) {
+    if self_.is_immutable_and_filled_with_constants(ctx, op, None) {
         // info.py _force_elements_immutable: `subbox =
         // optimizer.force_box(fld)` materializes EACH field — including a
         // nested immutable virtual — into a Const before the parent's slots
@@ -2184,6 +2187,32 @@ mod tests {
 
         let virtual_struct = PtrInfo::virtual_struct(descr);
         assert!(virtual_struct.is_virtual());
+    }
+
+    #[test]
+    fn immutable_virtual_cycle_is_filled_with_constants() {
+        let field: Arc<dyn FieldDescr> = Arc::new(ForceFieldDescr {
+            offset: 0,
+            field_size: 8,
+            field_type: Type::Ref,
+            name: "f",
+        });
+        let mut size = SimpleSizeDescr::new(0, 8, 1);
+        size.is_immutable = true;
+        let descr: DescrRef = Arc::new(size.with_all_fielddescrs(vec![field]));
+
+        let mut info_a = PtrInfo::virtual_struct(descr.clone());
+        let mut info_b = PtrInfo::virtual_struct(descr);
+        let box_a = field_op(Type::Ref, 10);
+        let box_b = field_op(Type::Ref, 11);
+        info_a.setfield(0, box_b);
+        info_b.setfield(0, box_a);
+
+        let ctx = OptContext::new(8);
+        ctx.set_ptr_info(&box_a, info_a.clone());
+        ctx.set_ptr_info(&box_b, info_b);
+
+        assert!(info_a.is_immutable_and_filled_with_constants(&ctx, &box_a, None));
     }
 
     #[test]
