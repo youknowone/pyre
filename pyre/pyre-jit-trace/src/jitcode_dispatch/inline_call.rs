@@ -25497,13 +25497,43 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                     let residual_dest_write =
                         std::mem::take(&mut parent.resume_residual_by_dest_write)
                             || parent.pending_foriter_consume.is_some();
+                    // `MetaInterp.finishframe_exception` (`pyjitpl.py`) keeps
+                    // the exception a completed child raised and searches
+                    // this frame's `catch_exception`; it never re-executes
+                    // the call. A dest-write residual caller
+                    // (`resume_residual_caller_by_dest_write`) is the same
+                    // `perform_call` / `finishframe` pair as `inline_call_*`.
+                    // Park `pending_raise` the way
+                    // `finish_parked_resolved_user_call` does: the catch
+                    // scan is `try_catch_exception_at` from the CALL's
+                    // `next_pc` (`decode_op_at`). The helper body stays in
+                    // the trace. A pending FOR_ITER consume still ends the
+                    // walk: that consume is dest-write of a value return.
+                    if residual_dest_write
+                        && parent.pending_foriter_consume.is_none()
+                        && let Ok(DispatchOutcome::SubRaise { exc, exc_concrete }) = &result
+                    {
+                        if let Some(op) =
+                            crate::jitcode_runtime::decode_op_at(parent.body.code, caller_pc)
+                        {
+                            parent.fbw_mode.class_of_last_exc_is_const = class_state;
+                            parent.pending_raise = Some(PendingSubRaise {
+                                exc: *exc,
+                                exc_concrete: *exc_concrete,
+                                error_pc: caller_pc,
+                            });
+                            parent.pc = op.next_pc;
+                            continue;
+                        }
+                        self.unwind_all_frames(true);
+                        return result.map(|outcome| (outcome, class_state));
+                    }
                     // An unlowered helper body declines to the residual
                     // route (`orthodox_helper_subwalk_result`), and so does
-                    // a helper that raised or returned no value: the
-                    // residual call then produces that outcome. A FOR_ITER
-                    // consume in flight cannot be re-dispatched once the
-                    // helper ran to an outcome, and any other error ends
-                    // the walk.
+                    // a helper that returned no value: the residual call
+                    // then produces that outcome. A FOR_ITER consume in
+                    // flight cannot be re-dispatched once the helper ran to
+                    // an outcome, and any other error ends the walk.
                     let mut unwind_dest_write = false;
                     if residual_dest_write
                         && !matches!(&result, Ok(DispatchOutcome::SubReturn { .. }))
@@ -25515,6 +25545,7 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                                     DispatchError::AbortMarkerReached { .. }
                                     | DispatchError::OrthodoxSubWalkTraceUnsupported { .. },
                                 ) => true,
+                                Ok(DispatchOutcome::SubRaise { .. }) => false,
                                 Ok(_) => !consume_pending,
                                 Err(_) => false,
                             };
@@ -25559,12 +25590,7 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                                 );
                             }
                             self.unwind_all_frames(true);
-                            return match result {
-                                Ok(_) => {
-                                    Err(DispatchError::UnexpectedVoidSubReturn { pc: caller_pc })
-                                }
-                                Err(error) => Err(error),
-                            };
+                            return result.map(|outcome| (outcome, class_state));
                         }
                         parent.pc = caller_pc;
                         self.exchange.operator_residual_pc = Some(caller_pc);
@@ -25967,6 +25993,7 @@ struct KeepResidualNestedAbortArm {
     parent_index: usize,
     grandchild: SubJitCodeBody,
     preamble: OpRef,
+    dest_write: bool,
 }
 
 #[cfg(test)]
@@ -25992,6 +26019,27 @@ pub(crate) fn arm_test_keep_residual_nested_abort(parent_index: usize, grandchil
             parent_index,
             grandchild,
             preamble: OpRef::NONE,
+            dest_write: false,
+        }));
+    });
+}
+
+/// Residual dest-write resume whose nested helper raises.
+///
+/// `resume_residual_caller_by_dest_write` plus a `SubRaise` child must park
+/// `pending_raise` (`finishframe_exception`) instead of cutting the helper
+/// body and re-dispatching the CALL.
+#[cfg(test)]
+pub(crate) fn arm_test_dest_write_residual_subraise(
+    parent_index: usize,
+    grandchild: SubJitCodeBody,
+) {
+    TEST_KEEP_RESIDUAL_NESTED_ABORT.with(|slot| {
+        slot.replace(Some(KeepResidualNestedAbortArm {
+            parent_index,
+            grandchild,
+            preamble: OpRef::NONE,
+            dest_write: true,
         }));
     });
 }
@@ -26005,19 +26053,22 @@ pub(crate) fn maybe_test_keep_residual_nested_abort<Sym: WalkSym>(
     let Some(parent_index) = ctx.fbw_mode.transparent_helper_jitcode_index else {
         return None;
     };
-    let (grandchild, preamble) = TEST_KEEP_RESIDUAL_NESTED_ABORT.with(|slot| {
+    let (grandchild, preamble, dest_write) = TEST_KEEP_RESIDUAL_NESTED_ABORT.with(|slot| {
         let arm = slot.borrow();
         let Some(arm) = arm.as_ref() else {
-            return (None, OpRef::NONE);
+            return (None, OpRef::NONE, false);
         };
         if arm.parent_index != parent_index {
-            return (None, OpRef::NONE);
+            return (None, OpRef::NONE, false);
         }
-        (Some(arm.grandchild.clone()), arm.preamble)
+        (Some(arm.grandchild.clone()), arm.preamble, arm.dest_write)
     });
     let Some(grandchild) = grandchild else {
         return None;
     };
+    if dest_write && pc != 0 {
+        return None;
+    }
     if let Some(result) = take_completed_nested_subwalk(ctx, pc) {
         if !preamble.is_none() {
             let one = ctx.trace_ctx.const_int(1);
@@ -26030,6 +26081,26 @@ pub(crate) fn maybe_test_keep_residual_nested_abort<Sym: WalkSym>(
             Err(error) => Err(error),
         });
     }
+    keep_residual_recordings_across_suspend::<Sym>();
+    if dest_write {
+        resume_residual_caller_by_dest_write::<Sym>();
+        // Preamble after the residual opcode start. Dest-write `SubRaise`
+        // must keep it (`finishframe_exception` does not cut); a decline
+        // cut to `step_trace_position` would drop it.
+        let zero = ctx.trace_ctx.const_int(0);
+        let _ = ctx
+            .trace_ctx
+            .record_op(majit_ir::OpCode::IntAdd, &[zero, zero]);
+        let r0 = ctx.registers_r.get(0).unwrap_or(OpRef::NONE);
+        let r0_concrete = match ctx.trace_ctx.concrete_of_opref(r0) {
+            Some(majit_ir::Value::Ref(g)) => ConcreteValue::Ref(g.0 as pyre_object::PyObjectRef),
+            _ => ConcreteValue::Null,
+        };
+        return Some(
+            run_sub_jitcode_walk(ctx, pc, &grandchild, &[], &[], &[r0], &[r0_concrete], &[])
+                .map(|outcome| (outcome, next_pc)),
+        );
+    }
     let zero = ctx.trace_ctx.const_int(0);
     let new_preamble = ctx
         .trace_ctx
@@ -26039,7 +26110,6 @@ pub(crate) fn maybe_test_keep_residual_nested_abort<Sym: WalkSym>(
             arm.preamble = new_preamble;
         }
     });
-    keep_residual_recordings_across_suspend::<Sym>();
     Some(
         run_sub_jitcode_walk(ctx, pc, &grandchild, &[], &[], &[], &[], &[])
             .map(|outcome| (outcome, next_pc)),
