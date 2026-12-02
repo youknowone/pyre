@@ -69810,6 +69810,211 @@ fn exception_trace_option_mut_ref_preserves_nullable_cell_abi() {
     );
 }
 
+/// `_trace` does `operr.as_mut().map(|operr| operr.pin(..))`. Charon's
+/// `FnOnce::call_once` body receives `(operr,)`; the tuple stays a tuple and
+/// its field stores the existing `MutRef<PyError>` cell pointer.
+#[test]
+fn trace_operr_as_mut_map_pin_preserves_mut_ref_cell_abi() {
+    let llbc = crate::test_support::load_ullbc(crate::runtime_names::artifacts::INTERPRETER_ULLBC);
+
+    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
+        &[llbc], crate::HostStaticAddrs::default(), &["executioncontext"], &["_trace"],
+    ).expect("lower _trace and its Option::map specialization");
+    let mut checked_map_tuple = false;
+    for function in &program.functions {
+        if !function.name.starts_with("map__spec_") {
+            continue;
+        }
+        let map = function.graph();
+        if !graph_ops(map).iter().any(|op| {
+            matches!(&op.kind,
+                OpKind::Input { class_root: Some(root), .. } if root.starts_with("Option<MutRef<")
+            )
+        }) {
+            continue;
+        }
+        for block in &map.blocks {
+            for op in &block.operations {
+                if let OpKind::FieldWrite {
+                    field, value, ty, ..
+                } = &op.kind
+                    && field.name == "__pos_0"
+                    && field
+                        .owner_root
+                        .as_deref()
+                        .is_some_and(|root| root.starts_with("Tuple<MutRef<"))
+                {
+                    assert!(
+                        matches!(ty, ValueType::Ref(Some(root)) if root.starts_with("MutRef<"))
+                    );
+                    assert_eq!(
+                        value.as_variable(),
+                        block.inputargs.first(),
+                        "Option::map must put its Some-arm self cell directly in (x,); graph={}",
+                        map.dump()
+                    );
+                    checked_map_tuple = true;
+                }
+            }
+        }
+    }
+    assert!(
+        checked_map_tuple,
+        "must exercise the real Option::map caller tuple"
+    );
+
+    let mut closures: Vec<_> = llbc
+        .iter_fun_decls()
+        .filter(|fd| {
+            let name = fd.item_meta.name_path_str();
+            name.contains("executioncontext")
+                && name.contains("::_trace::")
+                && name.rsplit("::").next() == Some("call_once")
+                && fd.has_unstructured_body()
+        })
+        .collect();
+    closures.sort_by_key(|fd| fd.item_meta.name_path_str().len());
+
+    let mut pin_graph = None;
+    for closure in closures {
+        let name = closure.item_meta.name_path_str();
+        let Ok(graph) = crate::test_support::lower_function(llbc, name) else {
+            continue;
+        };
+        if graph_ops(&graph).iter().any(|op| {
+            matches!(
+                &op.kind,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } if segments.last().map(String::as_str) == Some("pin")
+            )
+        }) {
+            pin_graph = Some(graph);
+            break;
+        }
+    }
+    let graph = pin_graph.expect("_trace operr.pin closure");
+    let ops = graph_ops(&graph);
+
+    let tupled_args = ops
+        .iter()
+        .find(|op| matches!(&op.kind, OpKind::Input { name, .. } if name == "tupled_args"))
+        .expect("FnOnce tupled_args input");
+    assert!(
+        matches!(
+            &tupled_args.kind,
+            OpKind::Input { class_root: Some(class_root), .. } if class_root.starts_with("Tuple<MutRef<")
+        ),
+        "FnOnce arguments must remain Tuple<MutRef<PyError>>, got {:?}",
+        tupled_args.kind
+    );
+
+    let OpKind::Input {
+        class_root: Some(tuple_root),
+        ..
+    } = &tupled_args.kind
+    else {
+        unreachable!("tuple shape checked above");
+    };
+    let bk = std::rc::Rc::new(crate::annotator::bookkeeper::Bookkeeper::new());
+    bk.set_struct_fields(std::rc::Rc::new(
+        crate::front::StructFieldRegistry::default(),
+    ));
+    let crate::annotator::model::SomeValue::Tuple(tuple) = bk.project_shaped_tuple(tuple_root)
+    else {
+        panic!("closure input must seed SomeTuple");
+    };
+    let crate::annotator::model::SomeValue::Instance(item) = &tuple.items[0] else {
+        panic!(
+            "closure tuple item must seed the cell, got {:?}",
+            tuple.items[0]
+        );
+    };
+    assert!(
+        item.classdef
+            .as_ref()
+            .expect("cell ClassDef")
+            .borrow()
+            .name
+            .starts_with("MutRef<")
+    );
+
+    let (field_result, field_root) = ops
+        .iter()
+        .find_map(|op| match (&op.result, &op.kind) {
+            (
+                Some(result),
+                OpKind::FieldRead {
+                    field,
+                    ty: ValueType::Ref(Some(root)),
+                    ..
+                },
+            ) if field.name == "__pos_0" => Some((result, root)),
+            _ => None,
+        })
+        .expect("tupled_args.__pos_0 field read");
+    assert!(
+        field_root.starts_with("MutRef<"),
+        "FnOnce argument field must be the MutRef cell pointer, got {field_root}; graph={}",
+        graph.dump()
+    );
+
+    let pin_receiver = ops
+        .iter()
+        .find_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                args,
+                ..
+            } if segments.last().map(String::as_str) == Some("pin") => {
+                args.first().and_then(LinkArg::as_variable)
+            }
+            _ => None,
+        })
+        .expect("PyError::pin receiver");
+    assert_eq!(
+        pin_receiver.id(),
+        field_result.id(),
+        "pin must receive tupled_args.__pos_0, the MutRef cell; graph={}",
+        graph.dump()
+    );
+
+    // `_trace` also pins a by-value carrier when its callback raises. This
+    // is a separate call site from the closure's existing-cell receiver.
+    let trace = crate::test_support::lower_function(
+        llbc,
+        "pyre_interpreter::executioncontext::<Impl>::_trace",
+    )
+    .expect("lower _trace");
+    let trace_ops = graph_ops(&trace);
+    let receivers: Vec<_> = trace_ops
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                args,
+                ..
+            } if segments.last().map(String::as_str) == Some("pin") => {
+                args.first().and_then(LinkArg::as_variable)
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !receivers.is_empty(),
+        "_trace must exercise the direct pin path"
+    );
+    for receiver in receivers {
+        assert!(trace_ops.iter().any(|op| {
+            op.result.as_ref() == Some(receiver) && matches!(&op.kind,
+                OpKind::Call { target: CallTarget::SyntheticTransparentCtor { name, .. }, .. }
+                    if name.starts_with("MutRef<")
+            )
+        }), "_trace's by-value pin receiver must be wrapped in a cell; graph={}", trace.dump());
+    }
+}
+
 /// `Atomic<u32>` is Opaque; the stored word is `T` (`tyref_atomic_arg`).
 /// The Struct arm still builds a field-wise move plan.
 #[test]
