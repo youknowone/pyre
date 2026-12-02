@@ -5539,18 +5539,47 @@ pub const fn digits_max_for_base(base: i64) -> Digit {
     result as Digit
 }
 
-const fn make_base_max() -> [Digit; 37] {
-    let mut result = [0_i64; 37];
-    result[1] = 1;
-    let mut base = 2;
-    while base < result.len() {
-        result[base] = digits_max_for_base(base as i64);
-        base += 1;
-    }
-    result
-}
-
-pub const BASE_MAX: [Digit; 37] = make_base_max();
+/// rbigint.py `BASE_MAX = [0, 1] + [digits_max_for_base(_base) for _base in range(2, 37)]`,
+/// evaluated: the annotator sees the prebuilt list, not the comprehension.
+pub const BASE_MAX: [Digit; 37] = [
+    0,
+    1,
+    4611686018427387904,
+    4052555153018976267,
+    4611686018427387904,
+    7450580596923828125,
+    4738381338321616896,
+    3909821048582988049,
+    1152921504606846976,
+    1350851717672992089,
+    1000000000000000000,
+    5559917313492231481,
+    2218611106740436992,
+    8650415919381337933,
+    2177953337809371136,
+    6568408355712890625,
+    1152921504606846976,
+    2862423051509815793,
+    6746640616477458432,
+    799006685782884121,
+    1638400000000000000,
+    3243919932521508681,
+    6221821273427820544,
+    504036361936467383,
+    876488338465357824,
+    1490116119384765625,
+    2481152873203736576,
+    4052555153018976267,
+    6502111422497947648,
+    353814783205469041,
+    531441000000000000,
+    787662783788549761,
+    1152921504606846976,
+    1667889514952984961,
+    2386420683693101056,
+    3379220508056640625,
+    4738381338321616896,
+];
 pub const DEC_MAX: Digit = digits_max_for_base(10);
 
 /// rbigint.py `_decimalstr_to_bigint`.
@@ -5994,6 +6023,23 @@ pub fn tobytes_int(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const fn make_base_max() -> [Digit; 37] {
+        let mut result = [0_i64; 37];
+        result[1] = 1;
+        let mut base = 2;
+        while base < result.len() {
+            result[base] = digits_max_for_base(base as i64);
+            base += 1;
+        }
+        result
+    }
+
+    #[test]
+    fn base_max_is_digits_max_for_base_table() {
+        assert_eq!(BASE_MAX, make_base_max());
+        assert_eq!(DEC_MAX, BASE_MAX[10]); // rbigint.py `assert DEC_MAX == BASE_MAX[10]`
+    }
 
     #[test]
     fn test_representation_and_fromint() {
