@@ -12706,6 +12706,280 @@ fn number_string_parser_five_crate_strlen_is_not_unknown_receiver() {
     }
 }
 
+#[test]
+fn absorb_struct_field_rows_replaces_empty_opaque_identity_rows() {
+    use crate::front::semantic::StructFieldRegistry;
+
+    let mut dst = StructFieldRegistry::default();
+    dst.fields.insert(
+        "rlist::TypedItemsBlock".to_string(),
+        Vec::<(String, String)>::new(),
+    );
+    dst.fields.insert(
+        "Other".to_string(),
+        vec![("a".to_string(), "i64".to_string())],
+    );
+
+    let mut src = StructFieldRegistry::default();
+    src.fields.insert(
+        "rlist::TypedItemsBlock".to_string(),
+        vec![
+            ("capacity".to_string(), "usize".to_string()),
+            ("items".to_string(), "[u64; 0]".to_string()),
+        ],
+    );
+    src.fields.insert(
+        "Other".to_string(),
+        vec![("b".to_string(), "i64".to_string())],
+    );
+
+    super::absorb_struct_field_registry(&mut dst, &src);
+
+    let typed = dst
+        .fields
+        .get("rlist::TypedItemsBlock")
+        .expect("TypedItemsBlock rows");
+    assert_eq!(typed.len(), 2);
+    assert_eq!(typed[0].name, "capacity");
+    assert_eq!(typed[1].name, "items");
+    let other = dst.fields.get("Other").expect("Other rows");
+    assert_eq!(other.len(), 1);
+    assert_eq!(other[0].name, "a");
+}
+
+/// Five-crate `RDict::index_at`: `typed_items_block_items_base` is
+/// `ll_fixed_items` of the `GcArray(Signed)` behind `*mut TypedItemsBlock`,
+/// and `indexes[intmask(i)]` is one Signed `getarrayitem`
+/// (`rordereddict.py` `ll_dict_lookup`; `rptr.py`
+/// `pairtype(PtrRepr, IntegerRepr).rtype_getitem`).
+#[test]
+#[ignore]
+fn rdict_get_value_with_hash_five_crate_index_at_is_getarrayitem() {
+    use crate::model::{OpKind, ValueType};
+    use crate::runtime_names::artifacts;
+    use crate::translator::rtyper::call_registry::CallRegistry;
+    use crate::translator::rtyper::flowspace_adapter::function_graph_to_flowspace;
+
+    let Some(rlib) = crate::test_support::load_ullbc_if_present(artifacts::MAJIT_RLIB_ULLBC) else {
+        return;
+    };
+    let Some(object) = crate::test_support::load_ullbc_if_present(artifacts::OBJECT_ULLBC) else {
+        return;
+    };
+    let Some(interpreter) =
+        crate::test_support::load_ullbc_if_present(artifacts::INTERPRETER_ULLBC)
+    else {
+        return;
+    };
+    let Some(module) = crate::test_support::load_ullbc_if_present(artifacts::MODULE_ULLBC) else {
+        return;
+    };
+    let Some(jit) = crate::test_support::load_ullbc_if_present(artifacts::JIT_ULLBC) else {
+        return;
+    };
+    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
+        &[rlib, object, interpreter, module, jit],
+        crate::HostStaticAddrs::default(),
+        &["rordereddict", "dictmultiobject"],
+        &[
+            "get_value_with_hash",
+            "get_value",
+            "index_at",
+            "lookup",
+            "ll_dict_lookup",
+            "ll_dict_lookup_orig",
+            "ll_dict_lookup_trampoline",
+            "dict_entries_probe_str",
+            "dict_entries_probe_object",
+            "dict_entries_probe_hashed",
+            "_orig_dict_entries_probe_str",
+            "_orig_dict_entries_probe_object",
+            "_orig_dict_entries_probe_hashed",
+            "dict_entries_probe_str_trampoline",
+            "dict_entries_probe_object_trampoline",
+            "dict_entries_probe_hashed_trampoline",
+            "w_module_dict_lookup_object_entries",
+            "_orig_w_module_dict_lookup_object_entries",
+            "equivalent",
+        ],
+    )
+    .expect("build five-crate rordereddict index_at graphs");
+
+    fn candidates<'a>(
+        program: &'a crate::front::semantic::SemanticProgram,
+    ) -> Vec<(&'a str, &'a str, Option<&'a str>, &'a [String])> {
+        program
+            .functions
+            .iter()
+            .map(|function| {
+                (
+                    function.module_path.as_str(),
+                    function.name.as_str(),
+                    function.self_ty_root.as_deref(),
+                    function.harvest_segments.as_slice(),
+                )
+            })
+            .collect()
+    }
+
+    fn leaf_named<'a>(
+        program: &'a crate::front::semantic::SemanticProgram,
+        leaf: &str,
+    ) -> Vec<&'a crate::front::semantic::SemanticFunction> {
+        let spec = format!("{leaf}__spec_");
+        program
+            .functions
+            .iter()
+            .filter(|function| {
+                function.name == leaf
+                    || function.name.contains(&spec)
+                    || function.call_segments.last().map(String::as_str) == Some(leaf)
+                    || function.harvest_segments.last().map(String::as_str) == Some(leaf)
+            })
+            .collect()
+    }
+
+    fn has_key(function: &crate::front::semantic::SemanticFunction, key: &str) -> bool {
+        function.name.contains(key)
+            || function
+                .harvest_segments
+                .iter()
+                .any(|segment| segment.contains(key))
+            || function
+                .call_segments
+                .iter()
+                .any(|segment| segment.contains(key))
+    }
+
+    fn is_rdict(function: &crate::front::semantic::SemanticFunction) -> bool {
+        function
+            .self_ty_root
+            .as_deref()
+            .is_some_and(|root| root.contains("RDict"))
+            || function.module_path.contains("rordereddict")
+    }
+
+    fn assert_index_at_is_signed_getarrayitem(graph: &crate::model::FunctionGraph, label: &str) {
+        let ops = graph_ops(graph);
+        assert!(
+            typed_items_base_call(&ops).is_none(),
+            "{label} must drop typed_items_block_items_base; graph={}",
+            graph.dump()
+        );
+        let signed_reads: Vec<_> = ops
+            .iter()
+            .filter(|op| {
+                matches!(
+                    &op.kind,
+                    OpKind::ArrayRead {
+                        item_ty: ValueType::Int,
+                        ..
+                    }
+                )
+            })
+            .collect();
+        assert_eq!(
+            signed_reads.len(),
+            1,
+            "{label} must have one Signed getarrayitem; ops={ops:?} graph={}",
+            graph.dump()
+        );
+    }
+
+    let gets = leaf_named(&program, "get_value_with_hash");
+    let object_key_gets: Vec<_> = gets
+        .iter()
+        .copied()
+        .filter(|function| is_rdict(function) && has_key(function, "ObjectKey"))
+        .collect();
+    let str_gets: Vec<_> = gets
+        .iter()
+        .copied()
+        .filter(|function| is_rdict(function) && has_key(function, "StrLookupKey"))
+        .collect();
+    assert!(
+        !object_key_gets.is_empty(),
+        "get_value_with_hash ObjectKey spec; gets={:?} orig={:?} candidates={:?}",
+        gets.iter()
+            .map(|function| (
+                function.module_path.as_str(),
+                function.name.as_str(),
+                function.self_ty_root.as_deref()
+            ))
+            .collect::<Vec<_>>(),
+        program
+            .functions
+            .iter()
+            .filter(
+                |function| function.name.contains("_orig_dict_entries_probe")
+                    || function.name.contains("dict_entries_probe")
+            )
+            .map(|function| (function.name.as_str(), function.module_path.as_str()))
+            .collect::<Vec<_>>(),
+        candidates(&program)
+    );
+    assert!(
+        !str_gets.is_empty(),
+        "get_value_with_hash StrLookupKey spec; gets={:?} candidates={:?}",
+        gets.iter()
+            .map(|function| (
+                function.module_path.as_str(),
+                function.name.as_str(),
+                function.self_ty_root.as_deref()
+            ))
+            .collect::<Vec<_>>(),
+        candidates(&program)
+    );
+
+    let index_ats = leaf_named(&program, "index_at");
+    let index_ats: Vec<_> = index_ats
+        .into_iter()
+        .filter(|function| is_rdict(function))
+        .collect();
+    assert!(
+        !index_ats.is_empty(),
+        "index_at graphs; candidates={:?}",
+        candidates(&program)
+    );
+    let keyed_index_ats: Vec<_> = index_ats
+        .iter()
+        .copied()
+        .filter(|function| has_key(function, "ObjectKey") || has_key(function, "StrLookupKey"))
+        .collect();
+    let index_ats_to_check = if keyed_index_ats.is_empty() {
+        index_ats
+    } else {
+        keyed_index_ats
+    };
+    for function in &index_ats_to_check {
+        assert_index_at_is_signed_getarrayitem(
+            function.graph(),
+            &format!("{}::{}", function.module_path, function.name),
+        );
+    }
+
+    let bk = std::rc::Rc::new(crate::annotator::bookkeeper::Bookkeeper::new());
+    bk.set_struct_fields(std::rc::Rc::new(program.struct_fields.clone()));
+    let registry = CallRegistry::new(bk);
+    for function in object_key_gets
+        .iter()
+        .copied()
+        .chain(str_gets.iter().copied())
+        .chain(index_ats_to_check.iter().copied())
+    {
+        if let Err(err) = function_graph_to_flowspace(function.graph(), &registry) {
+            let msg = err.to_string();
+            assert!(
+                !msg.contains("typed_items_block_items_base"),
+                "{}::{} two-phase annotate: {msg}; graph={}",
+                function.module_path,
+                function.name,
+                function.graph().dump()
+            );
+        }
+    }
+}
+
 /// Five-crate two-phase of `ll_dyn_meta_slot_store`: `i64 as usize` is
 /// `cast_int_to_uint` of arg 1 before `raw_write_ptr`
 /// (`rint.py` `IntegerRepr.convert_from_to`). `ll_slice_len_slot_store`
@@ -23801,6 +24075,7 @@ fn with_struct_fields_lowering(llbc: &Llbc, f: impl FnOnce(&super::Lowering<'_>)
         None,
         None,
         crate::codewriter::call::StructLayoutTable::default(),
+        &[],
     );
     state.note_loaded_crate_bodies(llbc);
     let span = serde_json::json!({"data": {
@@ -24259,6 +24534,7 @@ fn harvested_entry_objectptr_integer_const_field_write_is_unsupported() {
         None,
         None,
         crate::codewriter::call::StructLayoutTable::default(),
+        &[],
     );
     state.note_loaded_crate_bodies(&llbc);
     let functions =
@@ -66630,6 +66906,7 @@ fn deref_of_a_struct_item_ptradd_is_getitem_zero() {
         None,
         None,
         layouts.clone(),
+        &[],
     );
     register_gcarray_item_entry_layouts(&layouts, state.struct_fields(), 32);
     match crate::front::mir::ptradd_item_lltype(
@@ -71446,6 +71723,7 @@ fn rordereddict_entry_at_real_rdict_i64_is_ptr_struct() {
             module_filter.as_ref(),
             Some(&function_filter),
             layouts.clone(),
+            &[],
         );
         register_gcarray_item_entry_layouts(&layouts, state.struct_fields(), 32);
         let jitdriver_receiver_roots =
@@ -72033,6 +72311,198 @@ fn typed_items_block_items_base_on_a_gcarray_is_the_operand() {
     assert!(
         link_carries(&graph, input),
         "the GcArray operand itself must flow onward; graph={}",
+        graph.dump()
+    );
+}
+
+/// `*(typed_items_block_items_base(block) as *const i64).add(i) as u32`
+/// is `getarrayitem_gc` of `GcArray(Signed)` with `intmask(i)`
+/// (`rordereddict.py` `ll_dict_lookup` `indexes[intmask(i)]`;
+/// `rptr.py` `pairtype(PtrRepr, IntegerRepr).rtype_getitem`).
+#[test]
+fn typed_items_block_ptr_add_load_is_getarrayitem() {
+    use crate::model::{CallTarget, LinkArg, OpKind, ValueType};
+
+    let usize_ty = interior_usize();
+    let i64_ty = interior_i64();
+    let u32_ty = interior_u32();
+    let u8_ptr = interior_raw_mut(interior_u8());
+    let i64_ptr = interior_raw_const(interior_i64());
+    let items = interior_array_zero(interior_u64());
+    let block = interior_struct(
+        0,
+        &["lltypesystem", "rlist", "TypedItemsBlock"],
+        &[("capacity", usize_ty.clone()), ("items", items)],
+        8,
+        &[0, 8],
+        false,
+    );
+    let block_ptr = interior_raw_mut(interior_adt(0));
+    let caller = interior_caller(
+        "index_at",
+        2,
+        vec![block_ptr.clone(), usize_ty.clone()],
+        u32_ty.clone(),
+        vec![
+            interior_local(0, None, &u32_ty),
+            interior_local(1, Some("block"), &block_ptr),
+            interior_local(2, Some("i"), &usize_ty),
+            interior_local(3, Some("tmp"), &u8_ptr),
+            interior_local(4, Some("p"), &i64_ptr),
+            interior_local(5, Some("q"), &i64_ptr),
+            interior_local(6, Some("loaded"), &i64_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call(
+                    1,
+                    vec![interior_copy(interior_place(1, &block_ptr))],
+                    interior_place(3, &u8_ptr),
+                    2,
+                    1,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(4, &i64_ptr),
+                    serde_json::json!({
+                        "Cast": [
+                            "RawPtr",
+                            interior_copy(interior_place(3, &u8_ptr)),
+                            i64_ptr.clone()
+                        ]
+                    }),
+                )],
+                interior_call(
+                    2,
+                    vec![
+                        interior_copy(interior_place(4, &i64_ptr)),
+                        interior_copy(interior_place(2, &usize_ty)),
+                    ],
+                    interior_place(5, &i64_ptr),
+                    4,
+                    3,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![
+                    interior_assign(
+                        interior_place(6, &i64_ty),
+                        interior_use(interior_deref(5, &i64_ptr, &i64_ty)),
+                    ),
+                    interior_assign(
+                        interior_place(0, &u32_ty),
+                        serde_json::json!({
+                            "UnaryOp": [
+                                {"Cast": u32_ty.clone()},
+                                interior_copy(interior_place(6, &i64_ty))
+                            ]
+                        }),
+                    ),
+                ],
+                interior_return(),
+            ),
+        ],
+    );
+    let accessor = interior_opaque(
+        1,
+        &[
+            "majit_rlib",
+            "lltypesystem",
+            "rlist",
+            "typed_items_block_items_base",
+        ],
+        vec![block_ptr],
+        u8_ptr,
+    );
+    let add = interior_opaque(
+        2,
+        &["core", "ptr", "const_ptr", "<Impl>", "add"],
+        vec![i64_ptr.clone(), usize_ty],
+        i64_ptr,
+    );
+    let llbc = llbc_with_declared_gc("fixture", vec![block], vec![caller, accessor, add], &[0]);
+    let graph = lower_interior(&llbc, "index_at");
+    let ops = graph_ops(&graph);
+    assert!(
+        typed_items_base_call(&ops).is_none(),
+        "typed_items_block_items_base must be dropped; ops={ops:?} graph={}",
+        graph.dump()
+    );
+    let signed_reads: Vec<_> = ops
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::ArrayRead {
+                item_ty: ValueType::Int,
+                index,
+                ..
+            } => Some((op.result.as_ref(), index)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        signed_reads.len(),
+        1,
+        "one Signed getarrayitem; ops={ops:?} graph={}",
+        graph.dump()
+    );
+    assert!(
+        graph_has_intmask(&graph),
+        "usize index is intmask before getarrayitem; graph={}",
+        graph.dump()
+    );
+    let intmask_result = ops.iter().find_map(|op| match &op.kind {
+        OpKind::Call {
+            target: CallTarget::FunctionPath { segments, .. },
+            ..
+        } if segments.as_slice() == ["rpython", "rlib", "rarithmetic", "intmask"] => {
+            op.result.clone()
+        }
+        _ => None,
+    });
+    assert_eq!(
+        signed_reads[0].1,
+        intmask_result.as_ref().expect("intmask result"),
+        "ArrayRead index is the intmask result; ops={ops:?}"
+    );
+    let loaded = signed_reads[0].0.expect("ArrayRead result");
+    let has_r_uint = ops.iter().any(|op| {
+        matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments.as_slice() == ["rpython", "rlib", "rarithmetic", "r_uint"]
+        )
+    });
+    let has_u32_mask = ops.iter().any(|op| {
+        matches!(&op.kind, OpKind::ConstUInt(0xffff_ffff))
+            || matches!(&op.kind, OpKind::BinOp { op, .. } if op == "and")
+    });
+    assert!(
+        has_r_uint && has_u32_mask,
+        "as u32 after getarrayitem stays r_uint then a u32 mask; ops={ops:?} graph={}",
+        graph.dump()
+    );
+    let ret = graph
+        .blocks
+        .iter()
+        .find_map(|block| {
+            block
+                .exits
+                .iter()
+                .find(|link| link.target == graph.returnblock)
+                .and_then(|link| link.args.first())
+                .and_then(LinkArg::as_variable)
+        })
+        .expect("index_at returns the narrowed word");
+    assert_ne!(
+        ret,
+        loaded,
+        "return is the u32 narrowing, not the Signed load; graph={}",
         graph.dump()
     );
 }

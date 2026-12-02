@@ -17938,6 +17938,7 @@ fn linked_transparent_definition_types_opaque_dependency_view() {
         None,
         super::no_tombstoned_leaves(),
         Default::default(),
+        &[],
     )
     .unwrap();
     let linked_ty = serde_json::from_value::<super::TyRef>(serde_json::json!({
@@ -21629,6 +21630,7 @@ fn lower_program(llbc: &Llbc) -> crate::front::semantic::SemanticProgram {
         None,
         None,
         table,
+        &[],
     );
     let functions = super::CrateLowering::new(llbc, crate::HostStaticAddrs::default(), &[], &state)
         .lower_all(None, None);

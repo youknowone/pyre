@@ -9985,11 +9985,8 @@ fn struct_root_is_gcarray_ptr_wrapper(
     gcarray_wrapper_items_field(root, registry).is_some()
 }
 
-/// Harvested `{integer, [T; 0]}` rows for a declared-Gc wrapper
-/// (`lltype.py` `GcArray`). A foreign-crate Opaque identity key can
-/// land empty first (`register_ambiguous_opaque_or_union_identity`);
-/// the leaf keeps the defining TypeDecl's `_flds`.
-fn gcarray_wrapper_items_field(
+/// Harvested `{integer, [T; 0]}` rows for a declared-Gc wrapper (`lltype.py` `GcArray`).
+pub(crate) fn gcarray_wrapper_items_field(
     root: &str,
     registry: Option<&crate::front::StructFieldRegistry>,
 ) -> Option<(String, String)> {
@@ -9997,12 +9994,7 @@ fn gcarray_wrapper_items_field(
     if !crate::front::mir::spelling_is_declared_gc(&reg.gc_struct_ids, root) {
         return None;
     }
-    let try_spelling =
-        |spelling: &str| flexible_gcarray_wrapper_items_field(reg.intern_field_rows(spelling)?);
-    try_spelling(root).or_else(|| {
-        let leaf = root.rsplit("::").next().unwrap_or(root);
-        (leaf != root).then(|| try_spelling(leaf)).flatten()
-    })
+    flexible_gcarray_wrapper_items_field(reg.intern_field_rows(root)?)
 }
 
 /// Non-GC `lltype.py` `Struct` inlined as `GcArray` ITEM (`rordereddict.py`
@@ -16456,11 +16448,7 @@ mod tests {
     }
 
     #[test]
-    fn project_struct_field_type_gcarray_wrapper_uses_leaf_when_qualified_empty() {
-        // 5-crate join: a foreign Opaque identity key lands empty
-        // (`register_ambiguous_opaque_or_union_identity`); the leaf
-        // keeps the defining `{integer, [T; 0]}` rows. `intern_class_key`
-        // still rewrites the leaf onto that identity spelling.
+    fn project_struct_field_type_gcarray_wrapper_reads_identity_rows() {
         use crate::front::StructFieldRegistry;
         use crate::translator::rtyper::lltypesystem::lltype::PtrTarget;
 
@@ -16474,9 +16462,8 @@ mod tests {
             ("items".to_string(), "[u64;0]".to_string()),
         ];
         reg.fields
-            .insert(identity.to_string(), Vec::<(String, String)>::new());
-        reg.fields
-            .insert(full.to_string(), Vec::<(String, String)>::new());
+            .insert(identity.to_string(), wrapper_rows.clone());
+        reg.fields.insert(full.to_string(), wrapper_rows.clone());
         reg.fields.insert(leaf.to_string(), wrapper_rows);
         harvest_class_identity(
             &mut reg,

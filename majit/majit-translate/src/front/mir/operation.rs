@@ -15403,35 +15403,49 @@ impl<'a> Lowering<'a> {
 
     /// ITEM of a declared two-field `{integer, scalar [T; 0]}` wrapper
     /// (`TypedItemsBlock`). The translated value is the GcArray itself
-    /// (`ll_fixed_items`). Requires a declared `GcType`; the two-field
-    /// shape is not enough. ITEM follows
+    /// (`rlist.py` `ll_fixed_items`). Requires a declared `GcType`; the
+    /// two-field shape is not enough. ITEM follows
     /// [`crate::annotator::bookkeeper::flexible_gcarray_primitive_item`].
+    ///
+    /// A foreign-crate Opaque TypeDecl has no fields in this artefact; the
+    /// defining crate's rows reach `struct_fields` through
+    /// `absorb_struct_field_registry`.
     pub(in crate::front::mir) fn tyref_scalar_flexible_gcarray_item(
         &self,
         ty: &TyRef,
     ) -> Option<crate::translator::rtyper::lltypesystem::lltype::LowLevelType> {
-        let adt = self.flexible_gcarray_field_base_adt(ty)?;
-        let type_id = type_decl_ref_adt_id(adt)?;
-        let td = self.llbc.type_by_id(type_id)?;
-        if !self.type_decl_is_declared_gc(td) {
-            return None;
-        }
-        let fields = type_decl_struct_fields(td, self.llbc)?;
-        if fields.len() != 2 {
-            return None;
-        }
-        if !tyref_is_integer_scalar(&fields[0].ty, self.llbc) {
-            return None;
-        }
-        let last = fields.last()?;
-        let last_spelling = tyref_to_field_layout_string(
-            &last.ty,
-            self.llbc,
-            self.gc_struct_ids,
-            &self.raw_alloc_flavor_structs,
-            self.struct_fields,
-        );
-        crate::annotator::bookkeeper::flexible_gcarray_primitive_item(&last_spelling)
+        let from_type_decl = (|| {
+            let adt = self.flexible_gcarray_field_base_adt(ty)?;
+            let type_id = type_decl_ref_adt_id(adt)?;
+            let td = self.llbc.type_by_id(type_id)?;
+            if !self.type_decl_is_declared_gc(td) {
+                return None;
+            }
+            let fields = type_decl_struct_fields(td, self.llbc)?;
+            if fields.len() != 2 {
+                return None;
+            }
+            if !tyref_is_integer_scalar(&fields[0].ty, self.llbc) {
+                return None;
+            }
+            let last = fields.last()?;
+            let last_spelling = tyref_to_field_layout_string(
+                &last.ty,
+                self.llbc,
+                self.gc_struct_ids,
+                &self.raw_alloc_flavor_structs,
+                self.struct_fields,
+            );
+            crate::annotator::bookkeeper::flexible_gcarray_primitive_item(&last_spelling)
+        })();
+        from_type_decl.or_else(|| {
+            let root = tyref_class_root_with(ty, self.llbc, self.tombstoned_leaves)?;
+            let (_, items_ty) = crate::annotator::bookkeeper::gcarray_wrapper_items_field(
+                &root,
+                self.struct_fields,
+            )?;
+            crate::annotator::bookkeeper::flexible_gcarray_primitive_item(&items_ty)
+        })
     }
 
     /// Two-field `{integer, scalar [T; 0]}` wrapper (`TypedItemsBlock`).

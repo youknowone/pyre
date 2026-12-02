@@ -10632,30 +10632,23 @@ mod tests {
     }
 
     #[test]
-    fn derive_subject_inputcells_seeds_raw_ptr_when_qualified_gcarray_rows_empty() {
-        // 5-crate join: foreign Opaque identity keys land empty first
-        // (`register_ambiguous_opaque_or_union_identity`); the leaf
-        // keeps `{integer, [T; 0]}`. `rptr.py` `PtrRepr.rtype_len` /
-        // `rlist.py` `ll_length`.
+    fn derive_subject_inputcells_seeds_raw_ptr_for_gcarray_wrapper_rows() {
+        // `rptr.py` `PtrRepr.rtype_len` / `rlist.py` `ll_length`.
         use crate::translator::rtyper::lltypesystem::lltype::PtrTarget;
 
         let identity = "lltypesystem::rlist::TypedItemsBlock";
         let full = "majit_rlib::lltypesystem::rlist::TypedItemsBlock";
         let leaf = "TypedItemsBlock";
         let mut fields = crate::front::StructFieldRegistry::default();
+        let wrapper_rows = vec![
+            ("capacity".to_string(), "usize".to_string()),
+            ("items".to_string(), "[u64;0]".to_string()),
+        ];
         fields
             .fields
-            .insert(identity.to_string(), Vec::<(String, String)>::new());
-        fields
-            .fields
-            .insert(full.to_string(), Vec::<(String, String)>::new());
-        fields.fields.insert(
-            leaf.to_string(),
-            vec![
-                ("capacity".to_string(), "usize".to_string()),
-                ("items".to_string(), "[u64;0]".to_string()),
-            ],
-        );
+            .insert(identity.to_string(), wrapper_rows.clone());
+        fields.fields.insert(full.to_string(), wrapper_rows.clone());
+        fields.fields.insert(leaf.to_string(), wrapper_rows);
         let sid = majit_ir::descr::StructId::from_canonical(identity);
         for alias in [full, identity, leaf] {
             fields.class_identity.insert(
