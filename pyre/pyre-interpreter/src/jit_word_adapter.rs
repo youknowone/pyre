@@ -176,6 +176,17 @@ impl JitWordRet for () {
     fn into_reg(self) -> Self::Reg {}
 }
 
+/// The residual word of a `PyError` is the `PyErrorObject` instance, not a
+/// pointer to a handle (`pyerror_to_exc_object`).
+impl JitWordArg for crate::PyError {
+    type Reg = i64;
+    fn from_reg(reg: Self::Reg) -> Self {
+        crate::PyError(<NonNull<pyre_object::PyObject> as JitWordArg>::from_reg(
+            reg,
+        ))
+    }
+}
+
 /// `PyError` is `#[repr(transparent)]` over `NonNull<PyObject>`: one word.
 impl JitWordRet for crate::PyError {
     type Reg = i64;
