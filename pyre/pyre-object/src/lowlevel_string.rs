@@ -929,16 +929,21 @@ fn str_hash_slot<'a>(s: *mut crate::unicodeobject::Utf8Str) -> &'a std::sync::at
     unsafe { std::sync::atomic::AtomicIsize::from_ptr(std::ptr::addr_of_mut!((*s).hash)) }
 }
 
+/// `_ll_strhash` digest of a byte string that has no STR: `_hash_string`,
+/// then the zero substitute, so it equals `objectmodel.compute_hash` of an
+/// rstr holding the same bytes.
+pub fn ll_strhash_bytes(bytes: &[u8]) -> isize {
+    let x = hash_string_bytes(bytes);
+    if x == 0 { 29872897 } else { x }
+}
+
 /// `LLHelpers._ll_strhash` (`rstr.py`). Zero is the uncomputed memo, so a
 /// real zero digest becomes `29872897` and is stored in `STR.hash`.
 #[inline(never)]
 #[majit_macros::dont_look_inside]
 fn _ll_strhash(s: *mut crate::unicodeobject::Utf8Str) -> isize {
     let bytes = unsafe { crate::unicodeobject::utf8_payload_bytes(s) };
-    let mut x = hash_string_bytes(bytes);
-    if x == 0 {
-        x = 29872897;
-    }
+    let x = ll_strhash_bytes(bytes);
     str_hash_slot(s).store(x, std::sync::atomic::Ordering::Relaxed);
     x
 }
