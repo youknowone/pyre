@@ -16133,13 +16133,13 @@ impl<M: Clone> MetaInterp<M> {
             }
         }
         // compile.py `BridgeCompileData` / unroll.py `optimize_bridge`:
-        // runtime_boxes are passed separately from the trace iterator and
-        // stay as the original live boxes from the closing JUMP, reminted
-        // to `_index` (`FrontendOp.get_position`) so the iterator cache
-        // keyed by recording position hits.
+        // runtime_boxes are the live `FrontendOp`s from the closing JUMP,
+        // reminted to `_index` (`FrontendOp.get_position`) so the iterator
+        // cache keyed by recording position hits. Resolve them to those
+        // positions without decoding the byte trace; `UnrollOptimizer.optimize_bridge`
+        // takes the live boxes and consumes `trace.get_iter()` once.
         let bridge_runtime_boxes: Vec<Operand> = if !jump_args.is_empty() {
-            if let Some(ctx) = self.tracing.as_mut() {
-                ctx.ensure_ops_materialized();
+            if let Some(ctx) = self.tracing.as_ref() {
                 jump_args
                     .iter()
                     .map(|b| ctx.recorder.operand_for_optimizer(b))
@@ -16728,18 +16728,14 @@ impl<M: Clone> MetaInterp<M> {
                 }
             }
         }
-        // compile.py: BridgeCompileData carries the trace/runtime boxes into
-        // `UnrollOptimizer.optimize_bridge`, whose first operation is
-        // `trace = trace.get_iter()`.  In the Rust port the CompileData
-        // dispatch is flattened into this method (compile.rs `CompileData`),
-        // so build its short-lived view over that iterator's canonical
-        // `Rc<Op>` objects.  Building a separate `TreeLoop` from
-        // `bridge_ops.to_vec()` here used to allocate one throw-away `Rc<Op>`
-        // for every recorded operation, immediately before TraceIterator
-        // allocated the real fresh objects consumed by the optimizer.
+        // compile.py `BridgeCompileData` / unroll.py `optimize_bridge`:
+        // runtime_boxes are the live `FrontendOp`s from the closing JUMP,
+        // reminted to `_index` (`FrontendOp.get_position`) so the iterator
+        // cache keyed by recording position hits. Resolve them to those
+        // positions without decoding the byte trace; `UnrollOptimizer.optimize_bridge`
+        // takes the live boxes and consumes `trace.get_iter()` once.
         let bridge_runtime_boxes: Vec<Operand> = if !jump_args.is_empty() {
-            if let Some(ctx) = self.tracing.as_mut() {
-                ctx.ensure_ops_materialized();
+            if let Some(ctx) = self.tracing.as_ref() {
                 jump_args
                     .iter()
                     .map(|b| ctx.recorder.operand_for_optimizer(b))
