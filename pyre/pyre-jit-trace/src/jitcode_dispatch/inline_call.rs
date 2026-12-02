@@ -30389,46 +30389,6 @@ pub(crate) fn dispatch_inline_call_dir_kind<Sym: WalkSym>(
         )
         .filter(|&tag| inplace_int_arith_tag(tag)),
     };
-    // Residual BINARY_OP records the raising arm before dest-write
-    // (`try_walker_specialize_binary_op_int_zero_div`).  Flatten lands
-    // `acc //= 0` here, so the same raise must fire before a helper
-    // walk dest-writes a wrap.  Skipping `GUARD_FALSE` of a proven
-    // `int_eq(0, 0)` avoided InvalidLoop but left that wrap as the
-    // compiled result (`exception_loop_warmup`).
-    //
-    // The raw I-list concrete is a BINARY tag only for `binary_value_from_tag`.
-    // `compare_value_from_tag` puts a COMPARE tag in the same slot, so reading
-    // it as a BINARY tag makes every `a < b` look like a divisor operand.  The
-    // helper-index fallback keys on the callee's name instead, so it needs no
-    // such gate.
-    let zero_div_tag = match int_arg_concretes.first() {
-        Some(ConcreteValue::Int(tag)) if is_binary_from_tag => Some(*tag),
-        _ => super::specialize::binary_op_tag_for_helper_index(
-            ctx.raw_descrs,
-            sub_index,
-            &int_arg_concretes,
-        ),
-    };
-    if dst_bank == 'r'
-        && ref_args.len() == 2
-        && let Some(div_tag) = zero_div_tag
-        && let Ok(setup) =
-            inline_fnaddr_call_setup(ctx, op.pc, descr_index, &int_args, &ref_args, &[])
-        && let Some(call_descr) = setup.descr.as_call_descr()
-        && let Some(outcome) = spec_gate(SpecFold::BinaryOpIntZeroDiv, || {
-            super::specialize::try_walker_specialize_binary_op_int_zero_div(
-                ctx,
-                op.pc,
-                div_tag,
-                &ref_args,
-                &setup.allboxes,
-                call_descr,
-                dst_bank,
-            )
-        })?
-    {
-        return Ok((outcome, op.next_pc));
-    }
     if dst_bank == 'r'
         && ref_args.len() == 2
         && let Some(op_tag) = op_tag
