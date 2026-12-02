@@ -12623,9 +12623,9 @@ impl CallControl {
             graph.return_is_str || effective == crate::translator::rtyper::cutover::STR_RETURN_TYPE;
         // Use the same declared repr as the annotator. A headerless native
         // layout alone does not make a nominal instance a raw-word owner.
-        // Intern of `*mut T` whose projector is `SomePtr` is int
-        // (`history.getkind`); a classed T stays Ref. The frontend token
-        // stays `"ref"`.
+        // Intern of `*mut T` whose projector is `SomePtr`, or a leftover
+        // `"ref"` of a non-GC `RawPtr` (`history.py getkind` of `Ptr` with
+        // `TO._gckind == 'raw'`), is int.
         if kind == Type::Ref
             && !returns_str
             && graph.return_class_root.as_deref().is_some_and(|root| {
@@ -30448,6 +30448,40 @@ mod tests {
         cc.register_function_graph(path.clone(), graph);
         assert_eq!(cc.declared_result_type_for_target(&target), Some(Type::Ref));
         assert_eq!(cc.declared_return_kind(&path), Some('r'));
+    }
+
+    #[test]
+    fn getcalldescr_gcarray_item_raw_ptr_intern_result_is_int() {
+        // `*mut Cell` GcArray ITEM: token `raw:Cell` / `i64`, class root
+        // `*mut Cell`, FUNC.RESULT Int, erased Signed.
+        let mut cc = CallControl::new();
+        let path = CallPath::from_segments(["cell_item_ptr"]);
+        let target = CallTarget::function_path(["cell_item_ptr"]);
+        let mut graph = simple_graph("cell_item_ptr").with_return_type("raw:Cell");
+        graph.return_class_root = Some("*mut Cell".into());
+        graph.hints.push("dont_look_inside".into());
+        cc.register_function_graph(path.clone(), graph);
+        assert_eq!(cc.declared_result_type_for_target(&target), Some(Type::Int));
+        assert_eq!(cc.declared_return_kind(&path), Some('i'));
+        let mut cache = AnalysisCache::default();
+        let descr = cc.getcalldescr(
+            &direct_call_op(target),
+            vec![],
+            Type::Int,
+            OopSpecIndex::None,
+            None,
+            &mut cache,
+            None,
+        );
+        assert_eq!(descr.result_ir_type(), Type::Int);
+        assert_eq!(
+            CallResultErasedKey::from_ir_type(Type::Int),
+            CallResultErasedKey::Signed
+        );
+        assert_ne!(
+            CallResultErasedKey::from_ir_type(Type::Int),
+            CallResultErasedKey::GcRef
+        );
     }
 
     #[test]

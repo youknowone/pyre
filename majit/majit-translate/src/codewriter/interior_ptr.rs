@@ -305,9 +305,31 @@ fn interior_getitem_malloc_ops(
     ops
 }
 
+/// RPython `pairtype(PtrRepr, IntegerRepr).rtype_getitem`: a getitem of a
+/// GC array whose item is a container has `SomeInteriorPtr`, even when the
+/// dual-gate graph has no published annotation map.
+fn array_read_interior_from_shape(op: &SpaceOperation) -> Option<SomeInteriorPtr> {
+    let OpKind::ArrayRead { base, array, .. } = &op.kind else {
+        return None;
+    };
+    let array = array.clone().or_else(|| {
+        crate::codewriter::call::array_from_concretetype(base.concretetype().as_ref())
+    })?;
+    if array._gckind != GcKind::Gc || !array.OF.is_container_type() {
+        return None;
+    }
+    let item = array.OF.clone();
+    Some(SomeInteriorPtr::new(InteriorPtr {
+        PARENTTYPE: Box::new(LowLevelType::Array(Box::new(array))),
+        TO: Box::new(item),
+        offsets: vec![InteriorOffset::Index(0)],
+    }))
+}
+
 fn array_read_interior_annotation(
     graph: &FunctionGraph,
     value_to_var: &LegacyToTyped,
+    op: &SpaceOperation,
     array_read_result: &Variable,
 ) -> Option<SomeInteriorPtr> {
     if let Some(ip) = interior_ptr_annotation(value_to_var, array_read_result)
@@ -315,14 +337,14 @@ fn array_read_interior_annotation(
     {
         return Some(ip);
     }
-    for (_, op) in graph.iter_block_ops() {
-        let OpKind::InteriorPtrExpose { base, .. } = &op.kind else {
+    for (_, expose) in graph.iter_block_ops() {
+        let OpKind::InteriorPtrExpose { base, .. } = &expose.kind else {
             continue;
         };
         if base != array_read_result {
             continue;
         }
-        let Some(exposed) = op.result.as_ref() else {
+        let Some(exposed) = expose.result.as_ref() else {
             continue;
         };
         if let Some(ip) = interior_ptr_annotation(value_to_var, exposed)
@@ -331,16 +353,19 @@ fn array_read_interior_annotation(
             return Some(ip);
         }
     }
-    None
+    array_read_interior_from_shape(op)
 }
 
-fn rewrite_interior_getitem_producers(graph: &mut FunctionGraph, value_to_var: &LegacyToTyped) {
+pub(crate) fn rewrite_interior_getitem_producers(
+    graph: &mut FunctionGraph,
+    value_to_var: &LegacyToTyped,
+) {
     let mut rewrite: Vec<(Variable, SomeInteriorPtr)> = Vec::new();
     for (_, op) in graph.iter_block_ops() {
         let (OpKind::ArrayRead { .. }, Some(result)) = (&op.kind, op.result.as_ref()) else {
             continue;
         };
-        if let Some(ip) = array_read_interior_annotation(graph, value_to_var, result) {
+        if let Some(ip) = array_read_interior_annotation(graph, value_to_var, op, result) {
             rewrite.push((result.clone(), ip));
         }
     }
@@ -1088,7 +1113,7 @@ mod tests {
     use crate::annotator::model::{SomeInteger, SomeValue};
     use crate::model::{RawWordDescr, ValueType};
     use crate::translator::rtyper::lltypesystem::lltype::{
-        Array, GCREF, InteriorOffset, InteriorPtr, Ptr, PtrTarget, Struct,
+        Array, GCREF, InteriorOffset, InteriorPtr, Ptr, PtrTarget, Struct, VOID,
     };
 
     fn gcarray_of_entry(fields: Vec<(String, LowLevelType)>) -> LowLevelType {
@@ -2322,6 +2347,151 @@ mod tests {
                     if field.name == "ptr" && field.owner_root.as_deref() == Some("Interior")
             )),
             "FieldRead Interior.ptr stays; ops={ops:?}"
+        );
+    }
+
+    fn unannotated_cell_getitem_graph(with_void_payload_read: bool) -> FunctionGraph {
+        use crate::model::{ArrayGcKind, FieldDescriptor};
+
+        let cell = Struct::new("Cell", vec![("payload".into(), VOID)]);
+        let array_ll = Array::gc(LowLevelType::Struct(Box::new(cell)));
+        let array_ct = LowLevelType::Ptr(Box::new(Ptr {
+            TO: PtrTarget::Array(array_ll),
+        }));
+        let mut graph = FunctionGraph::new("cell_getitem");
+        let entry = graph.startblock;
+        let array = graph
+            .push_op_var(
+                entry,
+                OpKind::Input {
+                    name: "array".into(),
+                    ty: ValueType::Ref(None),
+                    class_root: None,
+                    param: None,
+                    fn_item: None,
+                },
+                true,
+            )
+            .unwrap();
+        array.set_concretetype(Some(array_ct));
+        let index = graph
+            .push_op_var(
+                entry,
+                OpKind::Input {
+                    name: "index".into(),
+                    ty: ValueType::Int,
+                    class_root: None,
+                    param: None,
+                    fn_item: None,
+                },
+                true,
+            )
+            .unwrap();
+        index.set_concretetype(Some(LowLevelType::Signed));
+        graph.push_inputarg_var(entry, array.clone());
+        graph.push_inputarg_var(entry, index.clone());
+        let elem = graph
+            .push_op_var(
+                entry,
+                OpKind::ArrayRead {
+                    base: array,
+                    index,
+                    item_ty: ValueType::Ref(None),
+                    array_type_id: Some("GcArray<Cell>".into()),
+                    array: None,
+                    nolength: false,
+                    gckind: ArrayGcKind::Gc,
+                    pure: false,
+                },
+                true,
+            )
+            .unwrap();
+        if with_void_payload_read {
+            let payload = graph
+                .push_op_var(
+                    entry,
+                    OpKind::FieldRead {
+                        base: elem,
+                        field: FieldDescriptor::new("payload", Some("Cell".into())),
+                        ty: ValueType::Void,
+                        pure: false,
+                    },
+                    true,
+                )
+                .unwrap();
+            payload.set_concretetype(Some(VOID));
+            graph.set_return(entry, None);
+        } else {
+            graph.set_return(entry, Some(elem));
+        }
+        graph
+    }
+
+    /// `pairtype(PtrRepr, IntegerRepr).rtype_getitem`: a Skip-path
+    /// ArrayRead of a GcArray of container item becomes Interior
+    /// `{ptr,index}` from the array shape, without a published
+    /// SomeInteriorPtr annotation.
+    #[test]
+    fn unannotated_gcarray_of_container_getitem_mallocs_interior() {
+        let mut graph = unannotated_cell_getitem_graph(false);
+        rewrite_interior_getitem_producers(&mut graph, &LegacyToTyped::new());
+        assert!(
+            !graph
+                .iter_block_ops()
+                .any(|(_, op)| matches!(op.kind, OpKind::ArrayRead { .. }))
+        );
+        assert!(
+            graph.iter_block_ops().any(
+                |(_, op)| matches!(&op.kind, OpKind::New { owner, .. } if owner == "Interior")
+            )
+        );
+        assert_eq!(
+            graph
+                .iter_block_ops()
+                .filter(|(_, op)| matches!(
+                    &op.kind,
+                    OpKind::FieldWrite { field, .. }
+                        if field.owner_root.as_deref() == Some("Interior")
+                            && matches!(field.name.as_str(), "ptr" | "index")
+                ))
+                .count(),
+            2,
+        );
+        assert!(
+            !graph.iter_block_ops().any(|(_, op)| {
+                matches!(
+                    &op.kind,
+                    OpKind::ArrayRead {
+                        item_ty: ValueType::Ref(_),
+                        array,
+                        ..
+                    } if array.as_ref().is_some_and(|a| a.OF.is_container_type())
+                )
+            }),
+            "getarrayitem_gc_r of a struct-item array is impossible after rtype_getitem"
+        );
+    }
+
+    #[test]
+    fn unannotated_gcarray_of_container_void_payload_interior_read_is_dropped() {
+        let mut graph = unannotated_cell_getitem_graph(true);
+        rewrite_store_through_ptr(&mut graph, &LegacyToTyped::new(), &|_| false, &|_| None);
+        assert!(
+            graph.iter_block_ops().all(|(_, op)| {
+                !matches!(
+                    &op.kind,
+                    OpKind::FieldRead { field, .. } if field.name == "payload"
+                ) && !matches!(op.kind, OpKind::ArrayRead { .. })
+                    && !matches!(
+                        &op.kind,
+                        OpKind::InteriorFieldRead { field, .. } if field.name == "payload"
+                    )
+            }),
+            "Void payload read is gone; ops={:?}",
+            graph
+                .iter_block_ops()
+                .map(|(_, op)| format!("{:?}", op.kind))
+                .collect::<Vec<_>>()
         );
     }
 }

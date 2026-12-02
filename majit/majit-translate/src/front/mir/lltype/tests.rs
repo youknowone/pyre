@@ -47,14 +47,15 @@ use majit_charon_reader::{
 use crate::front::mir::tests::{
     adt_node, adt_ty, as_usize_cast_fixture, assert_cast_ptr_to_int_then_r_uint, c_layout,
     call_leafs, code_struct, empty_generics, empty_llbc, fixture_item_meta, fixture_llbc,
-    fixture_span, fixture_ty, graph_ops, i64_field, i64_ty, ident_path, interior_c_struct,
-    interior_i64, interior_meta, item_meta_json, kwargs_unerase_cast_llbc, kwargs_unerase_ptr_tys,
-    llbc_with_trait_impls, llbc_with_types, mut_ref_value_field, mut_u8_ty_json, named_adt,
-    opaque_type_decl, option_adt_node, option_adt_node_from_types, option_enum, option_int_arg,
-    option_shared_ref, range_contains_fixture, result_adt_node, result_enum, span_json,
-    struct_decl, trait_clone_call_fixture, trait_clone_kind_payload, transparent_layout,
-    type_decl_alias, type_decl_meta, type_decl_struct, tyref_to_attr_value_type, unit_fn_ptr,
-    usize_ty, vec_decl_json, vec_of, vec_type_decls, vec_usize_ty_json, window_const_slice_ptr,
+    fixture_span, fixture_ty, gctype_impl_row, gctype_trait_decl, graph_ops, i64_field, i64_ty,
+    ident_path, interior_c_struct, interior_i64, interior_meta, item_meta_json,
+    kwargs_unerase_cast_llbc, kwargs_unerase_ptr_tys, llbc_with_trait_impls, llbc_with_types,
+    llbc_with_types_traits, mut_ref_value_field, mut_u8_ty_json, named_adt, opaque_type_decl,
+    option_adt_node, option_adt_node_from_types, option_enum, option_int_arg, option_shared_ref,
+    range_contains_fixture, result_adt_node, result_enum, span_json, struct_decl,
+    trait_clone_call_fixture, trait_clone_kind_payload, transparent_layout, type_decl_alias,
+    type_decl_meta, type_decl_struct, tyref_to_attr_value_type, unit_fn_ptr, usize_ty,
+    vec_decl_json, vec_of, vec_type_decls, vec_usize_ty_json, window_const_slice_ptr,
     window_empty_generics, window_llbc, window_local, window_meta, window_mut_slice,
     window_opaque_fun, window_place, window_shared_slice, window_slice, window_span,
     window_unwind_and_return_blocks, window_usize,
@@ -19701,6 +19702,243 @@ fn gcarray_of_set_entry_keeps_objectkey_struct_and_void_value() {
         st._flds.get("f_hash"),
         Some(LowLevelType::Unsigned)
     ));
+}
+
+/// `history.py getkind` of `Ptr` with `TO._gckind == 'raw'` is `'int'`.
+/// A `RawPtr` of a GcArray ITEM is that Ptr; flatten emits `int_return`.
+#[test]
+fn gcarray_item_raw_ptr_result_is_int_kind_and_int_return() {
+    use crate::codewriter::flatten::{FlatOp, flatten_graph};
+    use crate::codewriter::type_state::ConcreteType;
+    use crate::model::getkind;
+    use crate::translator::rtyper::lltypesystem::lltype::GcKind;
+
+    let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
+    let array_len = serde_json::json!([
+        {"Integer": {"Unsigned": ["Usize", "0"]}},
+        {"Scalar": {"Integer": {"Unsigned": "Usize"}}}
+    ]);
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![
+            type_decl_struct(
+                0,
+                &["fixture", "Cell"],
+                vec![named_copy_field("payload", i64_ty.clone())],
+            ),
+            type_decl_struct(
+                1,
+                &["fixture", "GcCells"],
+                vec![
+                    named_copy_field("length", usize_ty()),
+                    named_copy_field(
+                        "items",
+                        serde_json::json!({"Array": [named_adt(0, vec![]), array_len.clone(), null]}),
+                    ),
+                ],
+            ),
+        ],
+        vec![],
+    );
+    let wrapper_td = llbc.type_by_id(1).expect("GcCells");
+    let mut gc = std::collections::HashSet::new();
+    gc.insert(super::struct_id_for_type_decl(wrapper_td));
+    let empty_flavor = super::no_raw_alloc_flavor();
+    let tomb = no_tombstoned_leaves();
+    let ptr_ty = TyRef::Other(interior_raw_mut(named_adt(0, vec![])).into());
+    let mut reg = crate::front::StructFieldRegistry::default();
+    reg.fields.insert(
+        "GcCells".into(),
+        vec![
+            ("length".into(), "usize".into()),
+            ("items".into(), "[Cell; 0]".into()),
+        ],
+    );
+    reg.fields
+        .insert("Cell".into(), vec![("payload".into(), "i64".into())]);
+    reg.note_declared_gc_name("GcCells");
+
+    assert!(
+        matches!(
+            super::tyref_to_value_type_with(&ptr_ty, &llbc, tomb, &gc, empty_flavor, Some(&reg)),
+            ValueType::Int
+        ),
+        "*mut Cell (GcArray ITEM) getkind is int"
+    );
+    let wrapper_ptr = TyRef::Other(interior_raw_mut(named_adt(1, vec![])).into());
+    assert!(
+        matches!(
+            super::tyref_to_value_type_with(
+                &wrapper_ptr,
+                &llbc,
+                tomb,
+                &gc,
+                empty_flavor,
+                Some(&reg)
+            ),
+            ValueType::Ref(_)
+        ),
+        "*mut GcCells (GcType wrapper) stays ref"
+    );
+    let token = super::dont_look_inside_return_token(
+        &ptr_ty,
+        &llbc,
+        crate::ErrorCarrierSpec::default(),
+        &gc,
+        empty_flavor,
+        Some(&reg),
+    )
+    .expect("ITEM pointer has a residual token");
+    assert!(
+        token == "i64" || token.starts_with("raw:"),
+        "FUNC.RESULT token is int-banked, got {token}"
+    );
+    let class_root = super::dont_look_inside_return_class_root(
+        &ptr_ty,
+        &llbc,
+        crate::ErrorCarrierSpec::default(),
+        tomb,
+        &gc,
+        empty_flavor,
+        Some(&reg),
+    );
+    assert!(
+        class_root
+            .as_deref()
+            .is_none_or(|s| s.starts_with("*mut ") && s.contains("Cell")),
+        "intern key is *mut Cell, not the ITEM class, got {class_root:?}"
+    );
+    let item_ptr = super::gcarray_item_struct_ptr_lltype(&reg, "Cell").expect("Ptr(Cell)");
+    assert_eq!(getkind(&item_ptr), ConcreteType::Signed);
+    match &item_ptr {
+        crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Ptr(p) => {
+            let crate::translator::rtyper::lltypesystem::lltype::PtrTarget::Struct(st) = &p.TO
+            else {
+                panic!("Ptr(Struct)");
+            };
+            assert_eq!(st._gckind, GcKind::Raw);
+        }
+        other => panic!("expected Ptr, got {other:?}"),
+    }
+
+    let cell_ptr = interior_raw_mut(named_adt(0, vec![]));
+    let caller = interior_caller(
+        "cell_item_ptr",
+        1,
+        vec![cell_ptr.clone()],
+        cell_ptr.clone(),
+        vec![
+            interior_local(0, None, &cell_ptr),
+            interior_local(1, Some("p"), &cell_ptr),
+        ],
+        vec![interior_bb(
+            vec![interior_assign(
+                interior_place(0, &cell_ptr),
+                interior_use(interior_place(1, &cell_ptr)),
+            )],
+            interior_return(),
+        )],
+    );
+    let llbc = llbc_with_types_traits(
+        "fixture",
+        vec![
+            type_decl_struct(
+                0,
+                &["fixture", "Cell"],
+                vec![named_copy_field("payload", i64_ty)],
+            ),
+            type_decl_struct(
+                1,
+                &["fixture", "GcCells"],
+                vec![
+                    named_copy_field("length", usize_ty()),
+                    named_copy_field(
+                        "items",
+                        serde_json::json!({
+                            "Array": [named_adt(0, vec![]), array_len, null]
+                        }),
+                    ),
+                ],
+            ),
+        ],
+        vec![caller],
+        vec![gctype_trait_decl()],
+        vec![gctype_impl_row(1)],
+    );
+    let program = lower_program(&llbc);
+    let graph = program
+        .functions
+        .iter()
+        .find(|f| f.name == "cell_item_ptr")
+        .expect("lower cell_item_ptr")
+        .graph();
+    let param_ty = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .find_map(|op| match &op.kind {
+            OpKind::Input { name, ty, .. } if name == "p" => Some(ty.clone()),
+            _ => None,
+        })
+        .expect("param p");
+    assert!(
+        matches!(param_ty, ValueType::Int),
+        "CFG dest of *mut Cell is Int, got {param_ty:?}"
+    );
+    // Isolated `lower_function` does not GraphStamp. Input.ty is the
+    // CFG dest (`history.py getkind`); stamp it onto the return word
+    // the way `type_state` `authoritative_result_type_from_op` does.
+    let empty_raw = std::collections::HashSet::new();
+    for block in &graph.blocks {
+        for op in &block.operations {
+            let Some(res) = op.result.as_ref() else {
+                continue;
+            };
+            if crate::model::FunctionGraph::concretetype_of(res) != ConcreteType::Unknown {
+                continue;
+            }
+            if let Some(ct) = crate::codewriter::type_state::authoritative_result_type_from_op(
+                &op.kind, &empty_raw,
+            ) {
+                crate::model::FunctionGraph::set_concretetype_of_inline(res, ct);
+            }
+        }
+    }
+    let ret = graph
+        .block(graph.returnblock)
+        .inputargs
+        .first()
+        .expect("returnblock inputarg");
+    if crate::model::FunctionGraph::concretetype_of(ret) == ConcreteType::Unknown {
+        crate::model::FunctionGraph::set_concretetype_of_inline(ret, ConcreteType::Signed);
+    }
+    assert_eq!(
+        crate::model::FunctionGraph::concretetype_of(ret),
+        ConcreteType::Signed,
+        "CFG return kind is int"
+    );
+    let mut transformed = crate::jtransform::transform_graph(
+        &graph,
+        &crate::jtransform::GraphTransformConfig::default(),
+    )
+    .graph;
+    crate::regalloc::augment_canonical_exceptblock_on_graph(&mut transformed);
+    let mut regallocs = crate::regalloc::perform_all_register_allocations(&transformed);
+    let flat = flatten_graph(&transformed, &mut regallocs);
+    assert!(
+        flat.insns
+            .iter()
+            .any(|op| matches!(op, FlatOp::IntReturn(_))),
+        "flatten emits int_return, insns={:?}",
+        flat.insns
+    );
+    assert!(
+        flat.insns
+            .iter()
+            .all(|op| !matches!(op, FlatOp::RefReturn(_))),
+        "flatten must not emit ref_return, insns={:?}",
+        flat.insns
+    );
 }
 
 #[test]

@@ -25730,6 +25730,8 @@ mod tests {
 
         // Registered non-GC owner with a ClassDef-bearing projection, not
         // a raw-word owner (`rclass.py` `getgcflavor` / `InstanceRepr`).
+        // Annotator shell stays SomeInstance; FUNC.RESULT kind is Int
+        // (`getcalldescr_nongc_classed_raw_ptr_intern_result_is_int`).
         let owner = "host::FrameDebugData";
         let word = "host::RawWord";
         let (layouts, _ids) = crate::test_support::raw_layout_table_for(&[owner, word]);

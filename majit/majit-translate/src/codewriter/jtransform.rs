@@ -5374,6 +5374,7 @@ impl<'a> Transformer<'a> {
     ) -> bool {
         self.flavor_raw_ref_is_int_banked(result_ty)
             || result.is_some_and(|r| self.get_value_kind_var(r) == 'i')
+            || result.is_some_and(result_lltype_is_raw_ptr)
     }
 
     fn stamp_int_banked_cast_int_to_ptr_result(
@@ -12017,6 +12018,15 @@ impl<'a> Transformer<'a> {
             crate::codewriter::call::array_from_concretetype(base.concretetype().as_ref())
         {
             array = Some(from_ct);
+        }
+        {
+            use crate::translator::rtyper::lltypesystem::lltype::GcKind;
+            assert!(
+                !array
+                    .as_ref()
+                    .is_some_and(|a| a._gckind == GcKind::Gc && a.OF.is_container_type()),
+                "GcArray of container item reached rewrite_op_getarrayitem; rtype_getitem must materialize Interior {{ptr,index}}"
+            );
         }
         // `rewrite_op_getarrayitem`: `immut = ARRAY._immutable_field(None)`
         // → `pure = '_pure'`. The front leaves ordinary reads `pure: false`;
@@ -22636,6 +22646,55 @@ mod tests {
                 "producer assertion must fire when emitted ARRAY differs from v_inst.concretetype.TO"
             );
         }
+    }
+
+    /// `pairtype(PtrRepr, IntegerRepr).rtype_getitem` must malloc Interior
+    /// `{ptr,index}` before `rewrite_op_getarrayitem`. A leftover Ref
+    /// ArrayRead of a GcArray of container item is a lowering error.
+    #[test]
+    #[should_panic(expected = "GcArray of container item reached rewrite_op_getarrayitem")]
+    fn rewrite_op_getarrayitem_rejects_gcarray_of_interior_container_item() {
+        use crate::model::ArrayGcKind;
+        use crate::translator::rtyper::lltypesystem::lltype::{
+            Array, LowLevelType, Ptr, PtrTarget, Struct, VOID,
+        };
+
+        let cell = Struct::new("Cell", vec![("payload".into(), VOID)]);
+        let array_ll = Array::gc(LowLevelType::Struct(Box::new(cell)));
+        let mut graph = FunctionGraph::new("cell_getitem");
+        let base = graph.alloc_value_var();
+        base.set_concretetype(Some(LowLevelType::Ptr(Box::new(Ptr {
+            TO: PtrTarget::Array(array_ll.clone()),
+        }))));
+        let index = graph.alloc_value_var();
+        let result = graph.alloc_value_var();
+        let op = SpaceOperation {
+            result: Some(result),
+            kind: OpKind::ArrayRead {
+                base: base.clone(),
+                index: index.clone(),
+                item_ty: ValueType::Ref(None),
+                array_type_id: Some("GcArray<Cell>".into()),
+                array: Some(array_ll),
+                nolength: false,
+                gckind: ArrayGcKind::Gc,
+                pure: false,
+            },
+        };
+        graph
+            .block_mut(graph.startblock)
+            .operations
+            .push(op.clone());
+        let config = GraphTransformConfig::default();
+        let mut transformer = Transformer::new(&config);
+        let _ = transformer.rewrite_op_getarrayitem(
+            &op,
+            &base,
+            &index,
+            &ValueType::Ref(None),
+            "cell_getitem",
+            &graph,
+        );
     }
 
     #[test]

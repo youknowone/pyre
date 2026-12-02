@@ -24,13 +24,14 @@ use majit_charon_reader::{Llbc, ullbc::TyRef};
 use crate::front::mir::tests::{
     adt_node, boxing_cluster_ctor_new_counts, boxing_cluster_with_nested_header, c_layout,
     calls_leaf, code_struct, control_flow_enum, count_branch_calls, count_method_calls, disc_site,
-    empty_llbc, empty_struct_attrs, fixture_item_meta, fixture_llbc, graph_call_leaves, graph_ops,
-    i64_field, ident_path, interior_bb, interior_caller, interior_i64, interior_local,
-    interior_meta, interior_opaque, interior_raw_mut, interior_return, interior_struct,
-    interior_usize, leftover_fmt_message_paths, llbc_with_types, lower_object_fn, named_adt,
-    ok_ctor_shape, option_adt_node, option_enum, option_int_arg, option_ok_or_else_site,
-    push_fn_const, replace_struct_ctors, result_adt_node, result_enum, rows, same_as_count,
-    some_ctor_ops, some_ctor_shape, struct_ctor_graph, struct_ctor_ops, struct_decl, struct_news,
+    empty_llbc, empty_struct_attrs, fixture_item_meta, fixture_llbc, gctype_impl_row,
+    gctype_trait_decl, graph_call_leaves, graph_ops, i64_field, ident_path, interior_bb,
+    interior_caller, interior_i64, interior_local, interior_meta, interior_opaque,
+    interior_raw_mut, interior_return, interior_struct, interior_usize, leftover_fmt_message_paths,
+    llbc_with_types, llbc_with_types_traits, lower_object_fn, named_adt, ok_ctor_shape,
+    option_adt_node, option_enum, option_int_arg, option_ok_or_else_site, push_fn_const,
+    replace_struct_ctors, result_adt_node, result_enum, rows, same_as_count, some_ctor_ops,
+    some_ctor_shape, struct_ctor_graph, struct_ctor_ops, struct_decl, struct_news,
     type_decl_struct, tyref_to_attr_value_type, window_call_leafs, window_empty_generics,
     window_graph_ops, window_llbc, window_local, window_meta, window_mut_u8_ptr, window_opaque_fun,
     window_place, window_shared_slice, window_slice, window_span, window_u8,
@@ -14648,7 +14649,13 @@ fn gc_mut_ref_option_param_payload_and_reborrow_join_the_cell_set() {
         serde_json::json!([]),
         false,
     );
-    let llbc = llbc_with_types("fixture", vec![option_enum(0), handle, payload], vec![]);
+    let llbc = llbc_with_types_traits(
+        "fixture",
+        vec![option_enum(0), handle, payload],
+        vec![],
+        vec![gctype_trait_decl()],
+        vec![gctype_impl_row(2)],
+    );
     let tomb = no_tombstoned_leaves();
     let gc_struct_ids = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
     let raw_alloc = std::collections::HashSet::<String>::new();
@@ -15934,7 +15941,7 @@ fn concrete_i64_entry_rows_publish_one_qualified_spelling() {
         ],
         vec![interior_bb(vec![], interior_return())],
     );
-    let llbc = llbc_with_types(
+    let llbc = llbc_with_types_traits(
         "pyre_object",
         vec![
             struct_decl(obj_ty, &["pyre_object", "pyobject", "PyObject"], vec![]),
@@ -15967,6 +15974,8 @@ fn concrete_i64_entry_rows_publish_one_qualified_spelling() {
             ),
         ],
         vec![malloc, generic],
+        vec![gctype_trait_decl()],
+        vec![gctype_impl_row(gc_entries)],
     );
     use crate::model::ValueType;
     let gc = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();

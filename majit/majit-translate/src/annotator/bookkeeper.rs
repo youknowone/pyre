@@ -1118,20 +1118,26 @@ fn raw_ptr_adt_pointee(class_root: &str) -> Option<&str> {
 /// Intern residual of `*mut T` / `*const T` banks as Int when the
 /// field projector of that spelling is `SomePtr` (`history.getkind`;
 /// `llannotation.py` `lltype_to_annotation` of `lltype.Ptr` of a raw
-/// struct). The frontend token stays `"ref"`; `CallControl` remaps that
-/// Ref to Int so `getcalldescr` FUNC.RESULT matches the annotator.
-/// A classed T stays `SomeInstance` (`rclass.py` `getgcflavor` /
-/// `InstanceRepr`) and stays Ref, even when its harvested layout
-/// gckind is not GC. No harvested layout is unknown.
+/// struct), or when the pointee is a non-GC `GcArray` ITEM
+/// (`struct_root_template_is_gcarray_item` and
+/// `gcarray_item_struct_ptr_lltype`). The frontend token may stay
+/// `"ref"`; `CallControl` remaps that Ref to Int so `getcalldescr`
+/// FUNC.RESULT matches the annotator. A GC pointee (`PyObjectRef`)
+/// stays Ref. An ordinary class instance remains Ref.
 pub(crate) fn intern_nongc_raw_ptr_result_is_int_bank(
     registry: &crate::front::StructFieldRegistry,
     layouts: &crate::codewriter::call::StructLayoutTable,
     class_root: &str,
 ) -> bool {
-    let Some(pointee) = raw_ptr_declared_owner_pointee(layouts, class_root) else {
+    let Some(pointee) = raw_ptr_declared_owner_pointee(layouts, class_root)
+        .or_else(|| raw_ptr_adt_pointee(class_root))
+    else {
         return false;
     };
+
     raw_struct_ptr_from_layout(registry, layouts, pointee).is_some()
+        || (struct_root_template_is_gcarray_item(registry, pointee)
+            && crate::front::mir::gcarray_item_struct_ptr_lltype(registry, pointee).is_some())
 }
 
 /// Container lltype of `name`: a finished `Struct`, or the `ForwardReference`
@@ -7709,6 +7715,17 @@ impl Bookkeeper {
                     | "f64"
             ) {
                 return super::model::s_int();
+            }
+            // `llannotation.py` `lltype_to_annotation` of `Ptr(DICTENTRY)`
+            // (`gcarray_item_struct_ptr_lltype`). Gated on the ITEM
+            // identity: that helper builds `Ptr(Struct raw)` from any
+            // field-row struct, and a classed non-ITEM `*mut T` stays
+            // `SomeInstance` (`rclass.py` `InstanceRepr`).
+            if let Some(reg) = self.struct_fields.borrow().as_ref()
+                && struct_root_template_is_gcarray_item(reg, pointee)
+                && let Some(ll) = crate::front::mir::gcarray_item_struct_ptr_lltype(reg, pointee)
+            {
+                return crate::translator::rtyper::llannotation::lltype_to_annotation(ll);
             }
             let s_pointee = self.project_struct_field_type(pointee);
             if matches!(

@@ -861,6 +861,11 @@ impl CodeWriter {
         // `ll_copy` (`rlist.py`) of a fixed GcArray into a raw `Vec`.
         // The rich graph still names `<[T]>::to_vec`; retarget a
         // `FixedSizeListRepr` self to `ll_vec_copy_from_fixed_list_{segment}`.
+        let empty_value_to_var = crate::translator::rtyper::flowspace_adapter::LegacyToTyped::new();
+        crate::codewriter::interior_ptr::rewrite_interior_getitem_producers(
+            &mut graph_owned,
+            real_value_to_var.as_ref().unwrap_or(&empty_value_to_var),
+        );
         if let Some(value_to_var) = real_value_to_var.as_ref() {
             crate::codewriter::list_to_raw::rewrite_fixed_list_to_vec(
                 &mut graph_owned,
