@@ -22,7 +22,7 @@ pub use frame::{MIFrame, MIFrameStack};
 use std::rc::Rc;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering},
 };
 
 use crate::jitprof::Instant;
@@ -3175,6 +3175,12 @@ pub struct HostHooks {
 /// return False`), so skip the lock.
 static STACK_ALMOST_FULL_INSTALLED: AtomicBool = AtomicBool::new(false);
 
+/// `stack.h` `LL_stack_criticalcode_start` / `_stop` are plain global
+/// calls. The host hook is published once by [`publish_host_hooks`]; the
+/// guard-failure path reads it without taking the `HOST_HOOKS` lock.
+static CRITICALCODE_START: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
+static CRITICALCODE_STOP: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
+
 static HOST_HOOKS: parking_lot::Mutex<HostHooks> = parking_lot::const_mutex(HostHooks {
     stack_almost_full: None,
     criticalcode_start: None,
@@ -3201,7 +3207,35 @@ pub fn host_hooks() -> HostHooks {
 pub fn publish_host_hooks(hooks: HostHooks) {
     let mut installed = HOST_HOOKS.lock();
     STACK_ALMOST_FULL_INSTALLED.store(hooks.stack_almost_full.is_some(), Ordering::Release);
+    CRITICALCODE_START.store(
+        hooks
+            .criticalcode_start
+            .map_or(std::ptr::null_mut(), |f| f as *mut ()),
+        Ordering::Release,
+    );
+    CRITICALCODE_STOP.store(
+        hooks
+            .criticalcode_stop
+            .map_or(std::ptr::null_mut(), |f| f as *mut ()),
+        Ordering::Release,
+    );
     *installed = hooks;
+}
+
+/// The published `criticalcode_start` hook, read without the lock.
+#[inline]
+pub(crate) fn criticalcode_start_hook() -> Option<fn()> {
+    let p = CRITICALCODE_START.load(Ordering::Acquire);
+    // SAFETY: only `publish_host_hooks` stores here, always a `fn()` or null.
+    (!p.is_null()).then(|| unsafe { std::mem::transmute::<*mut (), fn()>(p) })
+}
+
+/// The published `criticalcode_stop` hook, read without the lock.
+#[inline]
+pub(crate) fn criticalcode_stop_hook() -> Option<fn()> {
+    let p = CRITICALCODE_STOP.load(Ordering::Acquire);
+    // SAFETY: only `publish_host_hooks` stores here, always a `fn()` or null.
+    (!p.is_null()).then(|| unsafe { std::mem::transmute::<*mut (), fn()>(p) })
 }
 
 pub fn resolve_symbolic_fnaddr_path(fnaddr: i64) -> Option<&'static str> {
