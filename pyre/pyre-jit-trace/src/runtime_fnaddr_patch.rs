@@ -1485,6 +1485,24 @@ mod tests {
         assert!(!unpaired.contains_key(&0x1111));
     }
 
+    /// The residual word of `&mut PyError` is the `PyErrorObject` instance; the
+    /// generated `PyError::to_exc_object` adapter must not read it as a pointer
+    /// to a handle.
+    #[test]
+    fn pyerror_receiver_adapter_takes_the_instance_word() {
+        pyre_interpreter::typedef::init_typeobjects();
+        let (_, addr) = super::generated_fnaddr_adapters::generated_fnaddr_adapters()
+            .into_iter()
+            .find(|(path, _)| *path == "error::PyError::to_exc_object")
+            .expect("to_exc_object adapter is generated");
+        let adapter: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(addr as usize) };
+        let mut err =
+            pyre_interpreter::PyError::new(pyre_interpreter::PyErrorKind::ValueError, "x");
+        let word = err.as_gc_ref() as usize as i64;
+        let via_adapter = adapter(word);
+        assert_eq!(via_adapter as usize, err.to_exc_object() as usize);
+    }
+
     /// Build a fresh `Arc<JitCode>` whose body carries `descs` plus a
     /// `constants_r` pre-seeded with the matching sentinels, mirroring the
     /// assembler's emit (ordinal == position in `str_consts`).
