@@ -25761,11 +25761,11 @@ fn helper_residualized_inline_call_does_not_check_the_limit() {
     reset_single_frame_blackhole();
 }
 
-/// Residual replay of a nested `perform_call` (`do_residual_or_indirect_call`)
-/// is `_opimpl_recursive_call` / orthodox-descent's child-returned half:
-/// the CALL step consumes the parked child and `Continue`s. The walk-loop
+/// Nested `perform_call` (`do_residual_or_indirect_call` → `try_perform_call`)
+/// dest-writes through `finishframe` / `make_result_of_lastop`. The walk-loop
 /// parked-completed signal must fire after dest write, at the opcode after
-/// the residual CALL.
+/// the residual CALL. `_interpret` `blackhole_if_trace_too_long` then
+/// checks before the next opcode.
 ///
 /// The child body is a build-time helper `sub_jitcode_body_by_index` finds
 /// (`w_bool_from`: no nested call, no heap write). The parent is a synthetic
@@ -25927,25 +25927,25 @@ fn helper_residual_replay_checks_the_limit_after_the_child_returns() {
     let latched = latched_multi_frame_view();
     assert!(
         matches!(result, Err(DispatchError::TraceTooLong { .. })),
-        "the check must fire after residual replay dest-write: {result:?} \
-         ops {ops_at_entry} -> {} replay {replay_before} -> {replay_after} \
+        "the check must fire after finishframe dest-write: {result:?} \
+         ops {ops_at_entry} -> {} dest-write {direct_before} -> {direct_after} \
          latched={latched:?}",
         tc.num_recorded_ops()
     );
-    assert_eq!(
-        direct_after, direct_before,
-        "a residual perform_call must replay the CALL, not dest-write"
-    );
     assert!(
-        replay_after > replay_before,
-        "the nested residual must residual-replay"
+        direct_after > direct_before,
+        "perform_call dest-write is finishframe / make_result_of_lastop"
+    );
+    assert_eq!(
+        replay_after, replay_before,
+        "perform_call must dest-write, not residual-replay the CALL"
     );
     // `run_codewriter_helper_inline_call` needs `snapshot_sym`, so the
     // unit-test latch (`latch_test_helper_without_snapshot`) does not
     // run. Parent/child `newframe` saw `num_ops() == trace_limit` and
-    // did not abort; only the dest-write Continue (replay of the CALL)
-    // is over the limit. A latch, when the preflight accepts one, is
-    // the opcode after the CALL (`finishframe` / `make_result_of_lastop`).
+    // did not abort; only the dest-write Continue is over the limit. A
+    // latch, when the preflight accepts one, is the opcode after the
+    // CALL (`finishframe` / `make_result_of_lastop`).
     let innermost_pc = latched
         .as_ref()
         .and_then(|(_, frames)| frames.last().map(|(_, pc)| *pc));

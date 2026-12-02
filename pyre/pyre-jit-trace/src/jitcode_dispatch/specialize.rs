@@ -190,6 +190,9 @@ pub(crate) fn try_walker_orthodox_truth<Sym: WalkSym>(
     if !ctx.is_authoritative_executor || dst_bank != 'i' {
         return Ok(None);
     }
+    if take_operator_residual_decline::<Sym>(op_pc) {
+        return Ok(None);
+    }
     let Some(obj) = walker_concrete_ref_object(ctx, operand) else {
         return Ok(None);
     };
@@ -6882,6 +6885,9 @@ pub(crate) fn try_walker_orthodox_binary_slice<Sym: WalkSym>(
     if !ctx.is_authoritative_executor || dst_bank != 'r' || r_args.len() != 3 {
         return Ok(None);
     }
+    if take_operator_residual_decline::<Sym>(op.pc) {
+        return Ok(None);
+    }
     let Some(obj) = walker_concrete_ref_object(ctx, r_args[0]) else {
         return Ok(None);
     };
@@ -6932,6 +6938,9 @@ pub(crate) fn try_walker_orthodox_empty_newlist<Sym: WalkSym>(
     dst_bank: char,
 ) -> Result<Option<DispatchOutcome>, DispatchError> {
     if !ctx.is_authoritative_executor || dst_bank != 'r' || r_args.len() != 1 {
+        return Ok(None);
+    }
+    if take_operator_residual_decline::<Sym>(op_pc) {
         return Ok(None);
     }
     let arr = r_args[0];
@@ -7836,6 +7845,9 @@ pub(crate) fn try_walker_orthodox_unary_invert<Sym: WalkSym>(
     if !ctx.is_authoritative_executor || r_args.len() != 1 || dst_bank != 'r' {
         return Ok(None);
     }
+    if take_operator_residual_decline::<Sym>(op_pc) {
+        return Ok(None);
+    }
     let Some(obj) = walker_concrete_ref_object(ctx, r_args[0]) else {
         return Ok(None);
     };
@@ -8256,8 +8268,10 @@ fn run_prepared_orthodox_descent<Sym: WalkSym>(
     descent: &HelperDescent,
     boxed_out: Option<&mut Option<OpRef>>,
 ) -> Result<Option<DispatchOutcome>, DispatchError> {
+    let dest_write = boxed_out.is_none() && dst_bank != 'v';
     run_prepared_orthodox_descent_cut(
         ctx, op_pc, prep, int_args, ref_args, float_args, dst, dst_bank, descent, boxed_out, true,
+        dest_write,
     )
 }
 
@@ -8266,6 +8280,13 @@ fn run_prepared_orthodox_descent<Sym: WalkSym>(
 /// `false`: cutting after a Python `__iter__` would drop that IR, and
 /// residualizing the CALL would run it again
 /// (`finish_instance_iter_after_inline`).
+///
+/// `resume_by_dest_write` is the CallResult dest-write opt-in:
+/// `MetaInterp.perform_call` raises `ChangeFrame`; `finishframe` /
+/// `MIFrame.make_result_of_lastop` write the caller dest and `_interpret`
+/// continues after the call. A Converted `boxed_out`, a void dest, or a
+/// caller that still has work after the helper (`_ovf_zer` after `//` /
+/// `%`, zip allocate after iterators) passes `false`.
 #[allow(clippy::too_many_arguments)]
 fn run_prepared_orthodox_descent_cut<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
@@ -8279,7 +8300,12 @@ fn run_prepared_orthodox_descent_cut<Sym: WalkSym>(
     descent: &HelperDescent,
     boxed_out: Option<&mut Option<OpRef>>,
     cut_on_unsupported: bool,
+    resume_by_dest_write: bool,
 ) -> Result<Option<DispatchOutcome>, DispatchError> {
+    let dest_write = resume_by_dest_write && boxed_out.is_none() && dst_bank != 'v';
+    if dest_write && take_operator_residual_decline::<Sym>(op_pc) {
+        return Ok(None);
+    }
     let pre_fold_pos = ctx.trace_ctx.get_trace_position();
     // A box that already carries its object is authoritative: the collector
     // forwards `Box.value`, while the caller's copy predates whatever its
@@ -8318,6 +8344,13 @@ fn run_prepared_orthodox_descent_cut<Sym: WalkSym>(
     // still inside the CALL at `op_pc`: the return is not that CALL's result.
     let saved_call_entry_helper_chain = ctx.fbw_mode.call_entry_helper_chain;
     ctx.fbw_mode.call_entry_helper_chain |= boxed_out.is_some() && dst_bank == 'v';
+    if dest_write {
+        // `perform_call` raises `ChangeFrame`; `finishframe` /
+        // `make_result_of_lastop` write the dest and `_interpret` continues
+        // the caller after the call.
+        keep_residual_recordings_across_suspend::<Sym>();
+        resume_residual_caller_by_dest_write::<Sym>();
+    }
     let walk = run_orthodox_helper_subwalk(
         ctx,
         op_pc,
@@ -8783,6 +8816,9 @@ pub(crate) fn try_walker_inline_float_slot<Sym: WalkSym>(
     if !ctx.is_authoritative_executor || dst_bank != 'r' || r_args.len() != 4 {
         return Ok(None);
     }
+    if take_operator_residual_decline::<Sym>(op.pc) {
+        return Ok(None);
+    }
     if call_self_slot_is_populated(ctx, r_args[1]) {
         return Ok(None);
     }
@@ -9229,6 +9265,9 @@ pub(crate) fn try_walker_inline_int_slot<Sym: WalkSym>(
     if !ctx.is_authoritative_executor || dst_bank != 'r' || r_args.len() != 4 {
         return Ok(None);
     }
+    if take_operator_residual_decline::<Sym>(op.pc) {
+        return Ok(None);
+    }
     if call_self_slot_is_populated(ctx, r_args[1]) {
         return Ok(None);
     }
@@ -9577,6 +9616,9 @@ pub(crate) fn try_walker_orthodox_binary_op<Sym: WalkSym>(
     if !ctx.is_authoritative_executor || r_args.len() != 2 || dst_bank != 'r' {
         return Ok(None);
     }
+    // Decline re-dispatch is consumed in `run_prepared_orthodox_descent_cut`
+    // on the dest-write path. A take here would eat the token before
+    // `try_walker_inline_user_binop` sees it (`do_residual_or_indirect_call`).
     // `//` and `%` descend since `int_floordiv` / `int_mod` compute the
     // floor result through the `#[oopspec("int.py_div")]` /
     // `int.py_mod` twins of rint.py's `ll_int_py_div` / `ll_int_py_mod`:
@@ -9786,15 +9828,25 @@ pub(crate) fn try_walker_orthodox_binary_op<Sym: WalkSym>(
     } else {
         ctx.trace_ctx.const_int(plain_tag)
     };
-    let outcome = try_walker_orthodox_descent(
+    // `_ovf_zer` is recorded after this descent for `//` / `%`, so those
+    // tags stay off dest-write until that pair lives in the helper body.
+    let dest_write = !matches!(plain, B::FloorDivide | B::Remainder);
+    let Some(prep) = prepare_orthodox_descent(ctx, op_pc, &BINARY_OP_DESCENT) else {
+        return Ok(None);
+    };
+    let outcome = run_prepared_orthodox_descent_cut(
         ctx,
         op_pc,
+        prep,
         &[(tag, plain_tag)],
         &operands,
         &[],
         dst,
         dst_bank,
         &BINARY_OP_DESCENT,
+        None,
+        true,
+        dest_write,
     )?;
     // `_ovf_zer` belongs to `//` / `%` only.  Emitting it after every
     // descent promoted the freshly boxed `2` of `n < 2` / `n - 2`
@@ -10099,6 +10151,9 @@ pub(crate) fn try_walker_orthodox_compare_op<Sym: WalkSym>(
     if !ctx.is_authoritative_executor || r_args.len() != 2 || dst_bank != 'r' {
         return Ok(None);
     }
+    // Decline re-dispatch is consumed in `run_prepared_orthodox_descent_cut`
+    // on the dest-write path. A take here would eat the token before
+    // `try_walker_inline_contains_dunder` / `try_walker_inline_user_compareop`.
     if pyre_interpreter::runtime_ops::compare_op_tag_is_contains(op_tag) {
         let (Some(needle_obj), Some(haystack_obj)) = (
             walker_concrete_ref_object(ctx, r_args[0]),
@@ -11641,6 +11696,9 @@ pub(crate) fn try_walker_orthodox_range_new<Sym: WalkSym>(
     if !ctx.is_authoritative_executor || !(3..=5).contains(&r_args.len()) {
         return Ok(None);
     }
+    if take_operator_residual_decline::<Sym>(op.pc) {
+        return Ok(None);
+    }
     let n_bounds = r_args.len() - 2;
     let arg_concretes = read_ref_var_list_concrete(code, op, 1, ctx);
     let (ConcreteValue::Ref(concrete_callable), ConcreteValue::Ref(null_or_self)) =
@@ -11822,6 +11880,7 @@ pub(crate) fn try_walker_orthodox_zip_new<Sym: WalkSym>(
         iterators_descent,
         Some(&mut iterators_box),
         false,
+        false,
     ) {
         Ok(outcome) => outcome,
         Err(error @ DispatchError::OrthodoxSubWalkTraceUnsupported { .. }) => {
@@ -11869,7 +11928,9 @@ pub(crate) fn try_walker_orthodox_zip_new<Sym: WalkSym>(
     let iterators_obj = pinned_obj(&iterators_pin, iterators_obj);
     let _keep_item_pins = item_pins;
     let strict_op = ctx.trace_ctx.const_int(0);
-    let outcome = run_prepared_orthodox_descent(
+    // Allocate is a second walk after `build_iterators_from_args`. A
+    // dest-write decline would residualize `zip()` and re-run `__iter__`.
+    let outcome = run_prepared_orthodox_descent_cut(
         ctx,
         op.pc,
         alloc_prep,
@@ -11880,6 +11941,8 @@ pub(crate) fn try_walker_orthodox_zip_new<Sym: WalkSym>(
         'r',
         allocate_descent,
         None,
+        true,
+        false,
     )?;
     match outcome {
         Some(DispatchOutcome::Continue) | Some(DispatchOutcome::SubRaise { .. }) => Ok(outcome),
@@ -15169,6 +15232,9 @@ pub(crate) fn try_walker_orthodox_newdict<Sym: WalkSym>(
     if !ctx.is_authoritative_executor || dst_bank != 'r' {
         return Ok(None);
     }
+    if take_operator_residual_decline::<Sym>(op.pc) {
+        return Ok(None);
+    }
     try_walker_orthodox_descent(ctx, op.pc, &[], &[], &[], dst, dst_bank, &NEWDICT_DESCENT)
 }
 
@@ -15190,6 +15256,9 @@ pub(crate) fn try_walker_orthodox_float_call<Sym: WalkSym>(
     r_args: &[OpRef],
     dst: usize,
 ) -> Result<Option<()>, DispatchError> {
+    if take_operator_residual_decline::<Sym>(op.pc) {
+        return Ok(None);
+    }
     let Some((concrete_callable, [arg_obj, _])) =
         plain_builtin_call_concretes(ctx, code, op, r_args, 1)
     else {
@@ -15339,6 +15408,9 @@ pub(crate) fn try_walker_orthodox_complex_call<Sym: WalkSym>(
     r_args: &[OpRef],
     dst: usize,
 ) -> Result<Option<()>, DispatchError> {
+    if take_operator_residual_decline::<Sym>(op.pc) {
+        return Ok(None);
+    }
     let Some((concrete_callable, [arg_obj, _])) =
         plain_builtin_call_concretes(ctx, code, op, r_args, 1)
     else {
@@ -15462,6 +15534,9 @@ pub(crate) fn try_walker_orthodox_complex_member<Sym: WalkSym>(
     if !ctx.is_authoritative_executor || dst_bank != 'r' {
         return Ok(None);
     }
+    if take_operator_residual_decline::<Sym>(op_pc) {
+        return Ok(None);
+    }
     let descent = match name {
         "real" => &COMPLEX_REAL_DESCENT,
         "imag" => &COMPLEX_IMAG_DESCENT,
@@ -15509,6 +15584,9 @@ pub(crate) fn try_walker_orthodox_traceback_lineno<Sym: WalkSym>(
     dst_bank: char,
 ) -> Result<Option<()>, DispatchError> {
     if !ctx.is_authoritative_executor || dst_bank != 'r' || name != "tb_lineno" {
+        return Ok(None);
+    }
+    if take_operator_residual_decline::<Sym>(op_pc) {
         return Ok(None);
     }
     let Some(concrete) = walker_concrete_ref_object(ctx, obj) else {
@@ -15564,6 +15642,9 @@ pub(crate) fn try_walker_orthodox_frame_f_back<Sym: WalkSym>(
     dst_bank: char,
 ) -> Result<Option<()>, DispatchError> {
     if !ctx.is_authoritative_executor || dst_bank != 'r' || name != "f_back" {
+        return Ok(None);
+    }
+    if take_operator_residual_decline::<Sym>(op_pc) {
         return Ok(None);
     }
     let Some(concrete) = walker_concrete_ref_object(ctx, obj) else {
@@ -15623,6 +15704,9 @@ pub(crate) fn try_walker_orthodox_frame_f_code<Sym: WalkSym>(
     if !ctx.is_authoritative_executor || dst_bank != 'r' || name != "f_code" {
         return Ok(None);
     }
+    if take_operator_residual_decline::<Sym>(op_pc) {
+        return Ok(None);
+    }
     let Some(concrete) = walker_concrete_ref_object(ctx, obj) else {
         return Ok(None);
     };
@@ -15675,6 +15759,9 @@ pub(crate) fn try_walker_orthodox_str_call<Sym: WalkSym>(
     r_args: &[OpRef],
     dst: usize,
 ) -> Result<Option<()>, DispatchError> {
+    if take_operator_residual_decline::<Sym>(op.pc) {
+        return Ok(None);
+    }
     let Some((concrete_callable, [arg_obj, _])) =
         plain_builtin_call_concretes(ctx, code, op, r_args, 1)
     else {
@@ -15713,6 +15800,9 @@ fn try_walker_orthodox_int_descr_str<Sym: WalkSym>(
     obj: pyre_object::PyObjectRef,
     dst: usize,
 ) -> Result<Option<()>, DispatchError> {
+    if take_operator_residual_decline::<Sym>(op_pc) {
+        return Ok(None);
+    }
     let Some(prep) = prepare_orthodox_descent(ctx, op_pc, &INT_DESCR_STR_DESCENT) else {
         return Ok(None);
     };
@@ -15948,6 +16038,9 @@ pub(crate) fn try_walker_specialize_format_with_spec_int<Sym: WalkSym>(
     dst: usize,
 ) -> Result<Option<()>, DispatchError> {
     if r_args.len() != 2 {
+        return Ok(None);
+    }
+    if take_operator_residual_decline::<Sym>(op.pc) {
         return Ok(None);
     }
     let Some(concrete) = walker_concrete_ref_object(ctx, r_args[0]) else {
@@ -19978,6 +20071,9 @@ pub(crate) fn try_walker_orthodox_get_iter<Sym: WalkSym>(
     // in the inlined caller of a list-comp
     // (`f` on `comprehension_param_range_call_flush`).
     if !ctx.is_authoritative_executor || dst_bank != 'r' || r_args.len() != 1 {
+        return Ok(None);
+    }
+    if take_operator_residual_decline::<Sym>(op_pc) {
         return Ok(None);
     }
 

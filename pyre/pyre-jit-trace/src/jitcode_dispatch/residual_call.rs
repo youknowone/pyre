@@ -10151,6 +10151,9 @@ fn try_perform_call<Sym: WalkSym>(
     dst: usize,
     dst_bank: char,
 ) -> Result<Option<(DispatchOutcome, usize)>, DispatchError> {
+    if take_operator_residual_decline::<Sym>(op_pc) {
+        return Ok(None);
+    }
     if ctx.fbw_mode.transparent_helper_jitcode_index == Some(jitcode.index()) {
         // Already walking this jitcode. `perform_call` would push
         // another `MIFrame`; the walker is one walk with a reentry flag.
@@ -10187,6 +10190,13 @@ fn try_perform_call<Sym: WalkSym>(
     // its own frame. Installing it here made nested residual descents save
     // the caller's pc against the callee's unrelated bytecode.
     let exc_before = ctx.last_exc_value();
+    if dst_bank != 'v' {
+        // `perform_call` raises `ChangeFrame`; `finishframe` /
+        // `make_result_of_lastop` write the dest and `_interpret` continues
+        // the caller after the call.
+        keep_residual_recordings_across_suspend::<Sym>();
+        resume_residual_caller_by_dest_write::<Sym>();
+    }
     let walk = run_codewriter_helper_inline_call(
         ctx,
         op_pc,

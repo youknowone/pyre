@@ -8184,6 +8184,9 @@ fn walker_inline_builtin_call<Sym: WalkSym>(
     {
         return Ok(None);
     }
+    if take_operator_residual_decline::<Sym>(op.pc) {
+        return Ok(None);
+    }
 
     let mut arg_concretes = read_ref_var_list_concrete(code, op, ref_operand_offset, ctx);
     let concrete_lead = if is_call_kw { 3 } else { 2 };
@@ -9231,6 +9234,9 @@ pub(crate) fn walk_translated_builtin_wrapper<Sym: WalkSym>(
     site: BuiltinWrapperCallSite,
     type_call_init: Option<BuiltinWrapperTypeCallInit<'_>>,
 ) -> Result<Option<(DispatchOutcome, usize)>, DispatchError> {
+    if take_operator_residual_decline::<Sym>(op.pc) {
+        return Ok(None);
+    }
     let BuiltinWrapperCallSite {
         helper_return,
         nested_helper_entry,
@@ -9356,6 +9362,15 @@ pub(crate) fn walk_translated_builtin_wrapper<Sym: WalkSym>(
             _ => majit_ir::Value::Ref(majit_ir::GcRef(0)),
         },
     );
+    // `descr_call` still has to run `__init__` after `__new__`. Dest-write
+    // of this wrapper would skip that tail (`typeobject.py descr_call`).
+    if type_call_init.is_none() && helper_return == HelperReturn::CallResult {
+        // `perform_call` raises `ChangeFrame`; `finishframe` /
+        // `make_result_of_lastop` write the dest and `_interpret` continues
+        // the caller after the call. `keep_residual_recordings_across_suspend`
+        // already ran so the args-array preamble stays live.
+        resume_residual_caller_by_dest_write::<Sym>();
+    }
     let walk_result = run_sub_jitcode_walk(
         ctx,
         op.pc,
@@ -16635,6 +16650,9 @@ fn try_walker_descend_builtin_getattribute<Sym: WalkSym>(
     dst: usize,
     pre_fold_pos: majit_metainterp::recorder::TracePosition,
 ) -> Result<Option<(DispatchOutcome, usize)>, DispatchError> {
+    if take_operator_residual_decline::<Sym>(op.pc) {
+        return Ok(None);
+    }
     if !unsafe { pyre_interpreter::is_function_carrier(callable) } {
         return Ok(None);
     }
