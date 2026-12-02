@@ -6109,6 +6109,11 @@ pub(crate) fn positional_field_type(ty: &str) -> String {
 
 pub(crate) fn tuple_field_value_type(type_name: &str) -> ValueType {
     let type_name = type_name.trim();
+    // `rtuple.py` `TupleRepr` stores each item's own low-level repr. A
+    // mutable GC-reference carrier is the one-field cell, not its pointee.
+    if is_mut_ref_cell_name(type_name) {
+        return ValueType::Ref(Some(type_name.to_string()));
+    }
     // A one-word-item Vec is `Ptr(Struct(raw) "RustVec")`
     // (`rrustvec.rs rust_vec_lltype`); `getkind` of a raw pointer is
     // `'int'`. Same recognizer as `Bookkeeper::project_rust_vec`.

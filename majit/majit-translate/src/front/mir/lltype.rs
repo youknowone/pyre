@@ -4710,6 +4710,35 @@ pub(in crate::front::mir) fn tuple_element_field_value_type(
     raw_alloc_flavor_structs: &std::collections::HashSet<String>,
     struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
 ) -> ValueType {
+    // `FnOnce::call_once` receives closure arguments in an ordinary tuple.
+    // Its `&mut &mut T` item is the existing `MutRef<T>` cell pointer, just
+    // like the same field type in any other aggregate (`rtuple.py`
+    // `TupleRepr.getitem_internal`).
+    if let Some(root) = element_ty
+        .as_ref()
+        .and_then(|ty| {
+            tyref_gc_mut_ref_cell_root(
+                ty,
+                llbc,
+                tombstoned,
+                gc_struct_ids,
+                raw_alloc_flavor_structs,
+                struct_fields,
+            )
+        })
+        .or_else(|| {
+            tyref_gc_mut_ref_cell_root(
+                place_ty,
+                llbc,
+                tombstoned,
+                gc_struct_ids,
+                raw_alloc_flavor_structs,
+                struct_fields,
+            )
+        })
+    {
+        return ValueType::Ref(Some(root));
+    }
     if let Some(ccharp) = raw_u8_ccharp_bank(place_ty, llbc).or_else(|| {
         element_ty
             .as_ref()
@@ -15007,7 +15036,10 @@ pub(in crate::front::mir) fn gc_ref_pointer(
     let Some(node) = tyref_node(ty, llbc).and_then(|node| strip_ty_indirections(node, llbc)) else {
         return false;
     };
-    if let Some(target) = node.as_object().and_then(pointer_target_json).cloned() {
+    // Core pointer wrappers may be Opaque without layout rows. Their
+    // pointee still follows the same pointer-word lowering as a field
+    // (`rclass.py` `InstanceRepr`, `history.py` `getkind`).
+    if let Some(target) = one_level_pointer_pointee(node, llbc).cloned() {
         let Ok(target_ty) = serde_json::from_value::<TyRef>(target) else {
             return false;
         };
@@ -15117,6 +15149,10 @@ pub(in crate::front::mir) fn tyref_mut_ref_pointee(ty: &TyRef, llbc: &Llbc) -> O
 /// `InteriorPtrRepr` on the live `FieldInterior` (`rptr.py`
 /// `InteriorPtrRepr.__init__`); this predicate still names `&mut T` of
 /// a GC payload, including `&mut *mut T` when `*mut T` is that payload.
+///
+/// A reborrow `&mut &mut T` of an existing GC-reference carrier keeps the
+/// inner `MutRef<T>` cell. Peel a bounded number of mutable layers so aliases
+/// cannot make the type walk cycle.
 pub(in crate::front::mir) fn tyref_gc_mut_ref_cell_root(
     ty: &TyRef,
     llbc: &Llbc,
@@ -15125,16 +15161,25 @@ pub(in crate::front::mir) fn tyref_gc_mut_ref_cell_root(
     raw_alloc_flavor_structs: &std::collections::HashSet<String>,
     struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
 ) -> Option<String> {
-    tyref_mut_ref_pointee(ty, llbc).and_then(|pointee| {
-        mut_ref_cell_root_of(
+    let mut current = ty.clone();
+    let mut root = None;
+    for _ in 0..8 {
+        let Some(pointee) = tyref_mut_ref_pointee(&current, llbc) else {
+            break;
+        };
+        if let Some(cell) = mut_ref_cell_root_of(
             &pointee,
             llbc,
             tombstoned,
             gc_struct_ids,
             raw_alloc_flavor_structs,
             struct_fields,
-        )
-    })
+        ) {
+            root = Some(cell);
+        }
+        current = pointee;
+    }
+    root
 }
 
 pub(in crate::front::mir) fn tyref_is_type_var(ty: &TyRef, llbc: &Llbc) -> bool {
@@ -18229,11 +18274,41 @@ pub(in crate::front::mir) fn tyref_tuple_suffix(ty: &TyRef, llbc: &Llbc) -> Stri
     let Some(node) = tyref_node(ty, llbc).and_then(|n| strip_ty_wrappers(n, llbc)) else {
         return String::new();
     };
-    node.as_object()
+    let Some(adt) = node
+        .as_object()
         .and_then(|m| m.get("Adt"))
         .and_then(serde_json::Value::as_object)
-        .map(|adt| tuple_shape_suffix(adt, llbc, no_tombstoned_leaves()))
-        .unwrap_or_default()
+    else {
+        return String::new();
+    };
+    let plain = tuple_shape_suffix(adt, llbc, no_tombstoned_leaves());
+    if plain.is_empty() {
+        return plain;
+    }
+    let Some(inputs) = llbc_derived(llbc).value_type_inputs.get() else {
+        return plain;
+    };
+    let arity = tyref_tuple_arity(ty, llbc);
+    let mut args = render_adt_type_args(adt, llbc, 0, no_tombstoned_leaves());
+    if args.len() != arity {
+        return plain;
+    }
+    for (index, arg) in args.iter_mut().enumerate() {
+        let Some(element) = tyref_tuple_element(ty, index, llbc) else {
+            return plain;
+        };
+        if let Some(root) = tyref_gc_mut_ref_cell_root(
+            &element,
+            llbc,
+            no_tombstoned_leaves(),
+            &inputs.gc_struct_ids,
+            &inputs.raw_alloc_flavor_structs,
+            None,
+        ) {
+            *arg = root;
+        }
+    }
+    format!("<{}>", args.join(","))
 }
 
 /// Number of type arguments on a Charon `Tuple` Adt, including `()` as 0.

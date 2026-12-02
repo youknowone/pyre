@@ -1366,23 +1366,28 @@ impl<'a> Lowering<'a> {
     }
 
     pub(in crate::front::mir) fn deref_cell_param_local(&self, place: &Place) -> Option<usize> {
-        let PlaceKind::Projection(inner, elem) = &place.kind else {
-            return None;
-        };
-        if !matches!(elem, ProjectionElem::Atom(name) if name == "Deref") {
-            return None;
-        }
-        let PlaceKind::Local(local) = &inner.kind else {
-            return None;
-        };
-        let local = *local as usize;
+        let local = deref_of_local(place)?;
         self.gc_mut_ref_params.contains(&local).then_some(local)
     }
 
     /// `&mut *p` where `p` is a cell, or a temp whose borrow peels to one.
     pub(in crate::front::mir) fn reborrow_cell_param(&self, place: &Place) -> Option<usize> {
-        if let Some(cell) = self.deref_cell_param_local(place) {
-            return Some(cell);
+        // Nested mutable references share the innermost cell. An exclusive
+        // reborrow keeps its pointer (`rclass.py` `InstanceRepr`); only a
+        // value read loads `value`. Do not treat an aggregate field as its
+        // base local: that field has its own cell-valued binding.
+        let mut current = place;
+        while let PlaceKind::Projection(inner, ProjectionElem::Atom(name)) = &current.kind
+            && name == "Deref"
+        {
+            if let Some(cell) = self.deref_cell_param_local(current)
+                && self.mut_ref_cell_root(&place.ty).is_some_and(|root| {
+                    self.gc_mut_ref_param_root(cell).as_deref() == Some(root.as_str())
+                })
+            {
+                return Some(cell);
+            }
+            current = inner;
         }
         let PlaceKind::Projection(inner, elem) = &place.kind else {
             return None;
