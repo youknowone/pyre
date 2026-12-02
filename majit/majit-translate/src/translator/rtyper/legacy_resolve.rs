@@ -777,22 +777,23 @@ fn propagate_fn_ptr_stamps(graph: &FunctionGraph) {
 /// A stamped raw `Ptr` (`CArrayPtr` / `CCHARP`, `Ptr(FuncType)`,
 /// `Ptr(Struct)` spill cell, `Ptr(Array(Char))` varsize cell) is the
 /// `ann_malloc` / `ann_cast_int_to_ptr` concretetype.
-/// `history.getkind` of a raw `Ptr` is `'int'`. A later kind-only
-/// commit (`Signed` from `infer_op_type` `RawMalloc`, or `GcRef` from
-/// `somevalue_to_valuetype` of a non-function `SomePtr`) must not
-/// replace it with the canonical scalar.
+/// `history.getkind` of a raw `Ptr` and of `llmemory.Address` is `'int'`.
+/// A later kind-only commit (`Signed` from `infer_op_type` `RawMalloc`,
+/// or `GcRef` from `somevalue_to_valuetype` of a non-function `SomePtr`
+/// / `ConstRefAddr`) must not replace it with the canonical scalar.
 fn commit_concretetype(var: &Variable, concrete: ConcreteType) {
+    // Keep the lltype stamp. Also project `history.getkind` onto the
+    // kind overlay: `somevalue_to_valuetype` of `s_None` / a
+    // non-function PBC is `Ref`, and leaving that overlay as `GcRef`
+    // makes `graph_result_kind` `'r'` while `FUNC.RESULT` is `'i'`.
     if let Some(ty) = var.concretetype()
         && matches!(
             &ty,
             crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Ptr(_)
+                | crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Address
         )
         && crate::model::try_getkind(&ty, true, true, true) == Ok(ConcreteType::Signed)
     {
-        // Keep the lltype stamp. Also project `history.getkind` onto the
-        // kind overlay: `somevalue_to_valuetype` of `s_None` / a
-        // non-function PBC is `Ref`, and leaving that overlay as `GcRef`
-        // makes `graph_result_kind` `'r'` while `FUNC.RESULT` is `'i'`.
         FunctionGraph::set_concretetype_of_inline(var, ConcreteType::Signed);
         return;
     }
@@ -1127,6 +1128,35 @@ mod tests {
         assert!(
             matches!(ct, LowLevelType::Ptr(ref p) if matches!(p.TO, PtrTarget::Struct(_))),
             "TO is the spill Struct, got {ct:?}"
+        );
+    }
+
+    #[test]
+    fn resolve_types_keeps_address_stamped_const_ref_addr() {
+        use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+
+        // `history.getkind(llmemory.Address)` is `'int'`. A harvested
+        // `_alloc_flavor_ = raw` static stamps ConstRefAddr as Address.
+        // `infer_op_type` of ConstRefAddr is still `Ref(None)` (the
+        // GCREF singleton lane). `commit_concretetype` must keep the
+        // Address stamp the way it keeps a raw Ptr.
+        let mut graph = FunctionGraph::new("addr_const_ref_keep");
+        let entry = graph.startblock;
+        let v = graph
+            .push_op_var(entry, OpKind::ConstRefAddr(0x1111), true)
+            .unwrap();
+        FunctionGraph::set_concretetype_of_inline(&v, ConcreteType::Signed);
+        v.set_concretetype(Some(LowLevelType::Address));
+        graph.set_return(entry, Some(v.clone()));
+
+        annotate::annotate(&graph);
+        resolve_types(&graph, &HashSet::new());
+        assert_eq!(FunctionGraph::concretetype_of(&v), ConcreteType::Signed);
+        assert_eq!(
+            v.concretetype().as_ref(),
+            Some(&LowLevelType::Address),
+            "commit_concretetype must keep Address, got {:?}",
+            v.concretetype()
         );
     }
 

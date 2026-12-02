@@ -5793,11 +5793,12 @@ pub fn rtype_cast_instance_intrinsic(
         return Ok(Some(v_ptr));
     }
     // Primitive → raw `Ptr` is `cast_int_to_ptr` (`rbuiltin.py` `gen_cast`).
-    // Unsigned first `cast_uint_to_int`. A GC pointer to a raw dest is
-    // not this arm (`lltype.castable` / `rgcref.py`).
+    // Unsigned first `cast_uint_to_int`. Address is `cast_adr_to_ptr`
+    // (`gen_cast` `ORIG == llmemory.Address`). A GC pointer to a raw
+    // dest is not this arm (`lltype.castable` / `rgcref.py`).
     if matches!(
         r_arg0.lowleveltype(),
-        LowLevelType::Signed | LowLevelType::Unsigned
+        LowLevelType::Signed | LowLevelType::Unsigned | LowLevelType::Address
     ) && let LowLevelType::Ptr(dest) = &result_lltype
         && dest._gckind() == crate::translator::rtyper::lltypesystem::lltype::GcKind::Raw
     {
