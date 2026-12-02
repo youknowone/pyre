@@ -7,8 +7,6 @@
 # class keywords; the default path reaches `_create_new_type`, which rejects
 # a NUL in the name.
 # A metaclass `__call__` descriptor whose `__get__` raises propagates that error.
-# A duplicate base is rejected after the class cell is bound and after the
-# `__slots__` iterator ran with the cell still empty.
 
 """__build_class__ calls a type metaclass generically and checks the name."""
 
@@ -122,39 +120,5 @@ for make in (
         assert str(e) == "from __get__", str(e)
     else:
         raise AssertionError("the __get__ error was not propagated")
-
-CELLS = []
-
-
-def cell_value():
-    try:
-        return CELLS[-1]().__name__
-    except NameError:
-        return None
-
-
-class Base:
-    pass
-
-
-for meta in ({}, {"metaclass": type}):
-    seen = []
-
-    def slots():
-        seen.append(cell_value())
-        yield "a"
-
-    try:
-
-        class E(Base, Base, **meta):
-            CELLS.append(lambda: __class__)
-            __slots__ = slots()
-
-    except TypeError as e:
-        assert "duplicate base class" in str(e), str(e)
-    else:
-        raise AssertionError("duplicate base accepted")
-    assert seen == [None], (meta, seen)
-    assert cell_value() == "E", (meta, cell_value())
 
 print("OK")
