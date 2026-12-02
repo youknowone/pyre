@@ -34,8 +34,8 @@ use majit_ir::InputArg;
 use majit_ir::forwarding::ForwardingHost;
 use majit_ir::operand::Operand;
 use majit_ir::{
-    AccumInfo, CallDescr, DescrRef, EffectInfo, FailDescr, GcRef, HandleFailClass, InputArgRc,
-    OopSpecIndex, Op, OpCode, OpRc, OpRef, OpTypeIndex, Type, Value,
+    AccumInfo, CallDescr, CompileArena, DescrRef, EffectInfo, FailDescr, GcRef, HandleFailClass,
+    InputArgRc, OopSpecIndex, Op, OpCode, OpRc, OpRef, OpTypeIndex, Type, Value,
 };
 
 /// `have_debug_prints` — true only inside a debug section the `MAJIT_LOG`
@@ -9605,7 +9605,11 @@ fn renumber_bridge_ops(
 /// int/ref/float matching the argument. Those arguments were defined by ops
 /// the merge does not copy (or were the loop's inputargs), so they cannot
 /// keep their old raws. Each producer is minted once and shared.
-fn member_input_map(entry_args: &[Operand], next_raw: &mut u32) -> Vec<(Operand, Operand)> {
+fn member_input_map(
+    entry_args: &[Operand],
+    next_raw: &mut u32,
+    arena: &CompileArena,
+) -> Vec<(Operand, Operand)> {
     entry_args
         .iter()
         .map(|old| {
@@ -9615,7 +9619,7 @@ fn member_input_map(entry_args: &[Operand], next_raw: &mut u32) -> Vec<(Operand,
                 .expect("member entry argument is a typed value");
             let new_ref = OpRef::op_typed(*next_raw, tp);
             *next_raw = next_raw.saturating_add(1);
-            (old.clone(), Operand::bound_from_opref(new_ref))
+            (old.clone(), Operand::bound_from_opref_in(new_ref, arena))
         })
         .collect()
 }
@@ -10120,6 +10124,7 @@ fn append_bridge_tree(
 fn prepare_merged_recompile(
     token: &JitCellToken,
     source_fail_descr: &dyn FailDescr,
+    arena: &CompileArena,
 ) -> Option<(Vec<InputArgRc>, Vec<OpRc>, MergePlan)> {
     if token.is_invalidated() {
         return None;
@@ -10211,7 +10216,7 @@ fn prepare_merged_recompile(
         &mut spliced,
     )?;
     for member in &members {
-        let input_map = member_input_map(&member.entry_args, &mut next_raw);
+        let input_map = member_input_map(&member.entry_args, &mut next_raw, arena);
         let (renumbered, next) = renumber_ops(&member.ops, &input_map, next_raw);
         next_raw = next;
         let member_base = combined.len();
@@ -21609,7 +21614,9 @@ impl CraneliftBackend {
         token: &JitCellToken,
         source_fail_descr: &dyn FailDescr,
     ) {
-        let Some((inputargs, ops, plan)) = prepare_merged_recompile(token, source_fail_descr)
+        let arena = CompileArena::new();
+        let Some((inputargs, ops, plan)) =
+            prepare_merged_recompile(token, source_fail_descr, &arena)
         else {
             return;
         };
@@ -21619,6 +21626,9 @@ impl CraneliftBackend {
         else {
             return;
         };
+        // Keep `member_input_map` producers alive through `do_compile`.
+        // The merged `CompiledLoop` does not store those ops (`merge_source: None`).
+        let _keep_arena = arena;
         // `x86/assembler.py gcreftracers.append(tracer)` +
         // `gcreftracer.py llop.gc_writebarrier(tr)`, as `compile_loop` and
         // `compile_bridge` do: the new table may hold young references, so

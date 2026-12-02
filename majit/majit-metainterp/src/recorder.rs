@@ -66,10 +66,10 @@ struct ValueSlot {
 
 impl ValueSlot {
     /// The one operand for this box, stamped with its concrete value.
-    fn frontend_operand(&self, box_id: u32) -> Operand {
+    fn frontend_operand(&self, box_id: u32, arena: &CompileArena) -> Operand {
         self.frontend
             .get_or_init(|| {
-                let operand = Operand::bound_from_opref(OpRef::op_typed(box_id, self.ty));
+                let operand = Operand::bound_from_opref_in(OpRef::op_typed(box_id, self.ty), arena);
                 if let (Some(op), Some(v)) = (operand.bound_op(), self.concrete.get()) {
                     op.set_value(v);
                 }
@@ -374,6 +374,9 @@ pub struct Trace {
     /// prefix. Append-only: index = box id - prefix. `OpRef.raw()` for a
     /// front-end value op *is* that box id.
     value_slots: Box<Vec<ValueSlot>>,
+    /// Per-compile keepalive for the boxes this trace mints; `get_iter_for_optimizer` hands the same arena to the
+    /// optimizer. `opencoder.py` boxes are GC objects; this arena is their owner here.
+    arena: Rc<CompileArena>,
     /// FrontendOp heapc records for inputargs at positions `0.._start`
     /// (`warmstate.py` `wrap` builds `RefFrontendOp(position, value)`).
     inputarg_heapc: Vec<majit_trace::heapcache::HeapcRecord>,
@@ -633,6 +636,7 @@ impl Trace {
             trb: None,
             slots: Vec::new(),
             value_slots: Box::new(Vec::new()),
+            arena: CompileArena::new(),
             inputarg_heapc: Vec::new(),
             young_ref_slots: RefCell::new(Vec::new()),
             young_inputarg_positions: RefCell::new(Vec::new()),
@@ -1516,7 +1520,7 @@ impl Trace {
         {
             return Operand::from_bound_op(prod);
         }
-        Operand::bound_from_opref(OpRef::op_typed(pos, ty))
+        Operand::bound_from_opref_in(OpRef::op_typed(pos, ty), &self.arena)
     }
 
     /// Rewrite every TAGBOX in a decoded snapshot to the optimizer
@@ -1673,17 +1677,7 @@ impl Trace {
                 plain
             })
             .collect();
-        let arena = CompileArena::new();
-        for vs in self.value_slots.iter() {
-            if let Some(operand) = vs.frontend.get() {
-                if let Some(rc) = operand.bound_op() {
-                    arena.adopt_op(&rc);
-                }
-                if let Some(ia) = operand.bound_inputarg() {
-                    arena.adopt_inputarg(&ia);
-                }
-            }
-        }
+        let arena = Rc::clone(&self.arena);
         let mut iter = crate::opencoder::ByteTraceIter::new_with_inputargs_in(
             Rc::clone(&arena),
             trb,
@@ -1811,7 +1805,7 @@ impl Trace {
     /// asserts `get_position()` rather than mint); the S0/#121 probe
     /// measured 0 hits across the corpus. `#[cfg(test)]` fixtures that build
     /// position-only synthetic operands bind a synthetic producer via
-    /// `bound_from_opref` (`to_opref`-identical) rather than panicking.
+    /// `bound_from_opref_in` (`to_opref`-identical) rather than panicking.
     /// An InputArg operand always binds to the SAME `Rc` in
     /// `self.inputargs`, and a ResOp operand of the `Vec<Op>` recorder to the
     /// SAME producer in `self.ops`. A ResOp operand of the byte recorder is
@@ -1844,7 +1838,7 @@ impl Trace {
                 self.max_num_inputargs
             );
             #[cfg(test)]
-            return Operand::bound_from_opref(r);
+            return Operand::bound_from_opref_in(r, &self.arena);
         }
         // ResOp operand: value-producing `OpRef.raw()` is the box id.
         // The FrontendOp lives at `value_slots[box_id - _start]`. A
@@ -1860,7 +1854,7 @@ impl Trace {
             // `materialize_into_ops` replaces, and its producers carry
             // `_index`; `operand_for_optimizer` hands those out.
             if self.byte_mode() {
-                return vs.frontend_operand(r.raw());
+                return vs.frontend_operand(r.raw(), &self.arena);
             }
             let position = vs.position;
             if let Some(op) = self.ops.iter().find(|op| {
@@ -1878,7 +1872,7 @@ impl Trace {
             self.ops.len()
         );
         #[cfg(test)]
-        Operand::bound_from_opref(r)
+        Operand::bound_from_opref_in(r, &self.arena)
     }
 
     /// Record a regular (non-guard) operation.

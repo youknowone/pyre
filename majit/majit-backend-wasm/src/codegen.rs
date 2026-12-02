@@ -4827,8 +4827,7 @@ pub struct ModuleBuildInputs {
     pub arg_producers: Vec<OpRc>,
     /// InputArg producers named by `ops`' args and fail args. Some already
     /// sit in `inputargs`; `rebase_region_value_ids` and tests mint others
-    /// via `Operand::bound_from_opref` that are not `InputArgRc::ptr_eq`
-    /// any entry of that list.
+    /// that are not `InputArgRc::ptr_eq` any entry of that list.
     pub arg_inputargs: Vec<InputArgRc>,
     /// Loop-closing bridge regions emitted inside this loop's wasm function.
     /// Each is retained in its own trace's numbering; `build_wasm_module`
@@ -4924,8 +4923,8 @@ pub struct InlinedBridge {
     /// reachable from the retained operation list).
     pub arg_producers: Vec<OpRc>,
     /// InputArg producers named by `ops`' args and fail args. Some already
-    /// sit in `inputargs`; `Operand::bound_from_opref` mints others that
-    /// are not `InputArgRc::ptr_eq` any entry of that list.
+    /// sit in `inputargs`; rebase mints others that are not
+    /// `InputArgRc::ptr_eq` any entry of that list.
     pub arg_inputargs: Vec<InputArgRc>,
     /// Base of this already-interned region's GC table. Each region retains
     /// its own roots; codegen selects it by the LoadFromGcTable producer.
@@ -5026,8 +5025,8 @@ pub fn arg_producers(ops: &[Op]) -> Vec<OpRc> {
 
 /// Every `InputArgRc` an arg or fail arg of `ops` names
 /// (`Operand::bound_inputarg`). Duplicates allowed. Needed because
-/// `Operand::bound_from_opref` mints an InputArg that is not
-/// `InputArgRc::ptr_eq` the compile's `inputargs` list.
+/// rebase mints an InputArg that is not `InputArgRc::ptr_eq` the
+/// compile's `inputargs` list.
 pub fn arg_inputargs(ops: &[Op]) -> Vec<InputArgRc> {
     let mut out = Vec::new();
     for op in ops {
@@ -5154,8 +5153,6 @@ fn rebase_region_value_ids(
     bridge: &InlinedBridge,
     offset: u32,
 ) -> Result<(InlinedBridge, u32), BackendError> {
-    use majit_ir::operand::Operand;
-
     let shift = |r: OpRef| -> OpRef {
         match value_box_raw(r) {
             Some(id) => r.with_raw(id + offset),
@@ -5187,14 +5184,22 @@ fn rebase_region_value_ids(
     // them keep pointing at the region's original producers, whose `pos` this
     // must not touch — the region is retained for the next re-emission. So each
     // moved reference is rebound to a synthetic producer carrying the new id.
+    // The minted `OpRc` / `InputArgRc` is kept in `arg_producers` /
+    // `arg_inputargs` (`bound_from_opref` construction, owned by this
+    // rebased `InlinedBridge`).
     let ops: Vec<Op> = bridge.ops.to_vec();
+    let mut minted_ops: Vec<OpRc> = Vec::new();
+    let mut minted_inputargs: Vec<InputArgRc> = Vec::new();
     for op in &ops {
         op.pos().set(shift(op.pos().get()));
         for (i, arg) in op.getarglist().iter().enumerate() {
             let before = arg.to_opref();
             let after = shift(before);
             if after != before {
-                op.setarg(i, Operand::bound_from_opref(after));
+                op.setarg(
+                    i,
+                    mint_rebased_operand(after, &mut minted_ops, &mut minted_inputargs),
+                );
             }
         }
         if let Some(mut fail_args) = op.getfailargs() {
@@ -5203,7 +5208,7 @@ fn rebase_region_value_ids(
                 let before = slot.to_opref();
                 let after = shift(before);
                 if after != before {
-                    *slot = Operand::bound_from_opref(after);
+                    *slot = mint_rebased_operand(after, &mut minted_ops, &mut minted_inputargs);
                     moved = true;
                 }
             }
@@ -5213,6 +5218,11 @@ fn rebase_region_value_ids(
         }
     }
 
+    let mut producers = arg_producers(&ops);
+    producers.extend(minted_ops);
+    let mut inputarg_roots = arg_inputargs(&ops);
+    inputarg_roots.extend(minted_inputargs);
+
     Ok((
         InlinedBridge {
             source_fail_index: bridge.source_fail_index,
@@ -5220,14 +5230,31 @@ fn rebase_region_value_ids(
             outside_loop: bridge.outside_loop,
             trace_id: bridge.trace_id,
             inputargs,
-            arg_producers: arg_producers(&ops),
-            arg_inputargs: arg_inputargs(&ops),
+            arg_producers: producers,
+            arg_inputargs: inputarg_roots,
             ops,
             gc_table_base: bridge.gc_table_base,
             gc_const_keys: bridge.gc_const_keys.clone(),
         },
         width,
     ))
+}
+
+/// Mint a synthetic producer for a shifted region id with
+/// `Operand::bound_from_opref` and push it so `InlinedBridge.arg_producers` / `arg_inputargs` own it.
+fn mint_rebased_operand(
+    after: OpRef,
+    arg_producers: &mut Vec<OpRc>,
+    arg_inputargs: &mut Vec<InputArgRc>,
+) -> Operand {
+    let operand = Operand::bound_from_opref(after);
+    if let Some(op) = operand.bound_op() {
+        arg_producers.push(op);
+    }
+    if let Some(ia) = operand.bound_inputarg() {
+        arg_inputargs.push(ia);
+    }
+    operand
 }
 
 /// Build a wasm module from majit IR.
