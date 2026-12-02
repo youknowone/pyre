@@ -1513,6 +1513,12 @@ impl Trace {
         let ty = r
             .ty()
             .unwrap_or_else(|| panic!("operand_for_optimizer: {r:?} has no type"));
+        // `history.py` `InputArg*.get_position`: a live jumparg can still be
+        // the original input box. Bind that `InputArgRc` rather than minting
+        // a same-position `Op` into the arena.
+        if let Some(ia) = self.inputarg_at(pos) {
+            return Operand::from_bound_inputarg(ia);
+        }
         if let Some(prod) = self
             .ops
             .iter()

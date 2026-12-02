@@ -9936,14 +9936,17 @@ impl<M: Clone> MetaInterp<M> {
             .iter()
             .map(|b| recorder.operand_for_optimizer(b))
             .collect();
-        // Only the materialized cut/legacy path needs TreeLoop snapshots.
-        // An uncut byte trace keeps its recorder until optimize has numbered
-        // every guard; `snapshot_recorder` is not moved again, so the
-        // pointers the optimizers hold stay valid.
-        let (mut trace, snapshot_recorder) = if number_from_recorder {
-            (recorder.to_tree_loop(), Some(recorder))
+        // `Operand` is a non-owning packed word. Jumparg producers live on
+        // this recorder (`opencoder.py` `Trace`, `history.py` `History.trace`).
+        // `compile.py compile_loop` `trace.cut_trace_from` keeps that buffer.
+        // `get_trace` moved the ops into a TreeLoop that `cut_trace_from`
+        // then dropped, so `ExportedState.adopt_exported_graph` saw released
+        // Ops (`unroll.py export_state` `runtime_boxes`).
+        let mut trace = recorder.to_tree_loop();
+        let (snapshot_recorder, _recorder_keepalive) = if number_from_recorder {
+            (Some(recorder), None)
         } else {
-            (recorder.get_trace(), None)
+            (None, Some(recorder))
         };
         if !snapshots.is_empty() {
             trace.snapshots = snapshots;
@@ -10226,6 +10229,10 @@ impl<M: Clone> MetaInterp<M> {
                 preamble_data.runtime_boxes,
             )
         };
+        // `Operand` is a non-owning packed word: the jumparg producers live on
+        // this recorder until `export_state` has adopted them into the compile
+        // arena, so the recorder is released only here.
+        drop(_recorder_keepalive);
         let mut retried_without_unroll = false;
         let (optimized_ops, final_num_inputs, quasi_immutable_deps) = match optimize_result {
             Ok(result) => {
