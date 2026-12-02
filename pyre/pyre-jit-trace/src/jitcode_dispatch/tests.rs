@@ -2937,6 +2937,56 @@ fn list_type_call_resume_levels_do_not_reach_a_blocker() {
     );
 }
 
+/// `os_lock.py acquire_timed` is a nameable graph (`call.py getfunctionptr`).
+/// `W_RLock::acquire` residuals that wait as `bhimpl_residual_call_*` on a
+/// real funcptr, so a numbered after-poll resume (`acquire@` trailing live)
+/// can still run the wait (`reject_unresolved_call` must not bail).
+#[test]
+fn rlock_acquire_wait_residual_is_callable_fnaddr() {
+    let _ = crate::jitcode_runtime::all_jitcodes();
+    crate::jitcode_runtime::install_global_build_descr_pool();
+    let acquire = crate::jitcode_runtime::all_jitcodes()
+        .iter()
+        .find(|jc| {
+            jc.name == "acquire"
+                && matches!(
+                    &jc.fnaddr_reloc,
+                    Some(majit_jitcode::jitcode::ConstIRelocKind::FnAddr { path, .. })
+                        if path.contains("rlock_class")
+                )
+        })
+        .expect("W_RLock::acquire jitcode");
+    let mut wait_paths = 0usize;
+    for reloc in &acquire.reloc_consts_i {
+        let majit_jitcode::jitcode::ConstIRelocKind::FnAddr { path, symbolic } = &reloc.kind else {
+            continue;
+        };
+        if !path.contains("acquire_timed") {
+            continue;
+        }
+        assert!(
+            !path.contains("spec_closure"),
+            "W_RLock::acquire residual {path} is a closure specialization"
+        );
+        assert!(
+            !*symbolic,
+            "W_RLock::acquire residual {path} is unpublished"
+        );
+        let addr = acquire.constants_i[reloc.constants_i_index];
+        assert!(
+            majit_jitcode::codewriter::call::is_callable_fnaddr(addr),
+            "W_RLock::acquire residual {path} fnaddr {addr:#x} is not callable"
+        );
+        if !path.contains("rlock_class") && !path.contains("lock_class") {
+            wait_paths += 1;
+        }
+    }
+    assert!(
+        wait_paths > 0,
+        "W_RLock::acquire must residual a published acquire_timed"
+    );
+}
+
 /// `descroperation.py _make_binop_impl` / `call.py get_jitcode` store
 /// `getfunctionptr` so `blackhole.py bhimpl_inline_call_r_r` native-calls
 /// the helper. The not-taken arm of `sub`'s `is_not_implemented`
