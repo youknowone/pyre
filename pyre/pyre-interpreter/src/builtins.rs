@@ -7939,17 +7939,11 @@ fn type_create_new_type(
 
         let _dict_root = pyre_object::gc_roots::push_roots();
         let dict_root = pyre_object::gc_roots::shadow_stack_len();
-        let class_ns = pyre_object::gc_roots::shadow_stack_get(class_ns_root);
-        // Clone the assembled namespace preserving its cached key hashes,
-        // mirroring the final `PyDict_Copy` for the type's `__dict__`.  A
-        // per-key reinsert would hash every non-string key again, running a
-        // side-effecting `__hash__` an extra time (and dropping any error it
-        // raised, since the store cannot propagate one).
-        let dict_obj = unsafe { pyre_object::w_dict_copy(class_ns) };
-        if pyre_object::gc_hook::gc_alloc_failed_pending() && dict_obj.is_null() {
-            return Err(crate::runtime_ops::fetch_memory_error());
-        }
-        let dict_obj = pyre_object::gc_roots::pin_root(dict_obj);
+        // `_create_new_type` hands its one `dict_w` to the new type, and
+        // `type_new_init` keeps the one `PyDict_Copy` it edited: the scratch
+        // namespace built above becomes the type's dict without another copy.
+        let dict_obj =
+            pyre_object::gc_roots::pin_root(pyre_object::gc_roots::shadow_stack_get(class_ns_root));
         let w_type = pyre_object::w_type_new(
             &name,
             pyre_object::gc_roots::shadow_stack_get(effective_bases_slot),
