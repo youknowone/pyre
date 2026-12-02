@@ -10175,6 +10175,7 @@ impl InflightForiterOwner {
     }
 }
 
+#[derive(Clone, Copy)]
 struct InflightForiter {
     item: pyre_object::PyObjectRef,
     owner: InflightForiterOwner,
@@ -10190,9 +10191,6 @@ struct InflightForiter {
     /// during the walk — but a flush may still adopt the walk end state at
     /// the header WITHOUT delivery (the interpreter re-attempts the consume).
     body_completed: bool,
-    /// Pre-call sample for an orthodox list/range/zip `next` helper that has
-    /// not yet run its caller-opcode consume (`fbw_foriter_finish_helper_consume`).
-    pending_helper_consume: Option<ForiterPendingHelperConsume>,
 }
 
 /// Which `(seq, index)` pair a [`BridgeIterJournalEntry::Cursor`] restores.

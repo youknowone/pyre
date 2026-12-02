@@ -618,9 +618,6 @@ pub(crate) fn visit_inflight_foriter(
     visitor: &mut dyn FnMut(&mut majit_ir::GcRef),
 ) {
     visit_pyobject_ref(&mut entry.item, visitor);
-    if let Some(pending) = entry.pending_helper_consume.as_mut() {
-        pending.visit_gc_refs(visitor);
-    }
 }
 
 pub(crate) fn visit_pyobject_ref(
@@ -2177,8 +2174,9 @@ pub(crate) enum ForiterPendingCursor {
 }
 
 /// Caller-opcode sample for an orthodox FOR_ITER helper whose consume has
-/// not yet run. Lives on the in-flight attempt record until dest-write
-/// (`pending_subreturn`) or the synchronous specialization tail.
+/// not yet run. The specialization holds it as a local, or parks it on the
+/// caller `SubWalkFrame` (`pyjitpl.py` `MetaInterp.perform_call` /
+/// `MIFrame.make_result_of_lastop`) until dest-write.
 pub(crate) struct ForiterPendingHelperConsume {
     pub(crate) caller_pc: usize,
     pub(crate) iter_op: OpRef,
@@ -2191,84 +2189,9 @@ pub(crate) struct ForiterPendingHelperConsume {
 }
 
 impl ForiterPendingHelperConsume {
-    fn visit_gc_refs(&mut self, visitor: &mut dyn FnMut(&mut majit_ir::GcRef)) {
-        visit_pyobject_ref(&mut self.iter, visitor);
-        if let ForiterPendingCursor::List { seq_before, .. } = &mut self.cursor {
-            visit_pyobject_ref(seq_before, visitor);
-        }
-    }
-
     fn iter_now(&self) -> pyre_object::PyObjectRef {
         pinned_obj(&self.iter_pin, self.iter)
     }
-}
-
-fn inflight_entry_has_item(entry: &InflightForiter) -> bool {
-    !entry.item.is_null()
-}
-
-/// Attach the pre-call consume sample to the in-flight attempt for
-/// `owner`/`body`, creating a pending-only entry when none exists yet.
-pub(crate) fn fbw_foriter_set_pending_helper_consume(
-    owner: InflightForiterOwner,
-    body: InflightForiterBody,
-    pending: ForiterPendingHelperConsume,
-) {
-    FBW_FORITER_INFLIGHT.with(|c| {
-        let mut stack = c.borrow_mut();
-        if let Some(entry) = stack
-            .iter_mut()
-            .find(|entry| entry.owner == owner && entry.body == body)
-        {
-            entry.pending_helper_consume = Some(pending);
-            return;
-        }
-        stack.push(InflightForiter {
-            item: pyre_object::PY_NULL,
-            owner,
-            body,
-            body_effect_since_consume: false,
-            consume_journaled: false,
-            body_completed: false,
-            pending_helper_consume: Some(pending),
-        });
-    });
-}
-
-pub(crate) fn fbw_foriter_has_pending_helper_consume(
-    owner: InflightForiterOwner,
-    caller_pc: usize,
-) -> bool {
-    FBW_FORITER_INFLIGHT.with(|c| {
-        c.borrow().iter().any(|entry| {
-            entry.owner == owner
-                && entry
-                    .pending_helper_consume
-                    .as_ref()
-                    .is_some_and(|pending| pending.caller_pc == caller_pc)
-        })
-    })
-}
-
-pub(crate) fn fbw_foriter_take_pending_helper_consume(
-    owner: InflightForiterOwner,
-    caller_pc: usize,
-) -> Option<ForiterPendingHelperConsume> {
-    FBW_FORITER_INFLIGHT.with(|c| {
-        let mut stack = c.borrow_mut();
-        let at = stack.iter().rposition(|entry| {
-            entry.owner == owner
-                && entry
-                    .pending_helper_consume
-                    .as_ref()
-                    .is_some_and(|pending| pending.caller_pc == caller_pc)
-        })?;
-        let pending = stack[at].pending_helper_consume.take();
-        if !inflight_entry_has_item(&stack[at]) {
-            stack.remove(at);
-        }
-        pending
-    })
 }
 
 /// Restore a range cursor and cut to the specialization's pre-fold position.
@@ -2297,13 +2220,11 @@ pub(crate) fn fbw_foriter_apply_pending_unsupported_cut(
     trace_ctx.heap_cache_mut().reset();
 }
 
-pub(crate) fn fbw_foriter_cut_pending_helper_consume<Sym: WalkSym>(
+pub(crate) fn fbw_foriter_cut_pending_consume<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
-    owner: InflightForiterOwner,
-    caller_pc: usize,
+    mut pending: Option<ForiterPendingHelperConsume>,
     error: DispatchError,
 ) -> Result<Option<OpRef>, DispatchError> {
-    let mut pending = fbw_foriter_take_pending_helper_consume(owner, caller_pc);
     if abort_blackhole_latched() {
         return Err(error);
     }
@@ -2324,14 +2245,10 @@ pub(crate) fn fbw_foriter_cut_pending_helper_consume<Sym: WalkSym>(
 /// stay off.
 pub(crate) fn fbw_foriter_finish_helper_consume<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
-    caller_pc: usize,
+    pending: ForiterPendingHelperConsume,
     item_op: OpRef,
     helper_ran_in_child: bool,
 ) -> Result<bool, DispatchError> {
-    let owner = InflightForiterOwner::current(ctx.session);
-    let Some(pending) = fbw_foriter_take_pending_helper_consume(owner, caller_pc) else {
-        return Ok(true);
-    };
     match pending.cursor {
         ForiterPendingCursor::List {
             index_before,
@@ -2368,7 +2285,12 @@ pub(crate) fn fbw_foriter_finish_helper_consume<Sym: WalkSym>(
             if let Some(item) =
                 walker_concrete_ref_object(ctx, item_op).filter(|item| !item.is_null())
             {
-                fbw_foriter_inflight_capture(owner, item, pending.body, true);
+                fbw_foriter_inflight_capture(
+                    InflightForiterOwner::current(ctx.session),
+                    item,
+                    pending.body,
+                    true,
+                );
             }
             Ok(true)
         }
@@ -2523,7 +2445,6 @@ pub(crate) fn fbw_foriter_inflight_capture(
             body_effect_since_consume: false,
             body_completed: false,
             consume_journaled,
-            pending_helper_consume: None,
         };
         let Some(_body_pc) = inflight_foriter_body_pc(body) else {
             // An unresolvable native coordinate cannot identify an existing
@@ -2550,18 +2471,14 @@ pub(crate) fn fbw_foriter_inflight_capture(
 /// residual executor to decide whether a non-elidable concrete mutation
 /// counts as a body effect committed after the consume (Finding #1).
 pub(crate) fn fbw_foriter_inflight_active() -> bool {
-    FBW_FORITER_INFLIGHT.with(|c| c.borrow().iter().any(inflight_entry_has_item))
+    FBW_FORITER_INFLIGHT.with(|c| !c.borrow().is_empty())
 }
 
 /// An in-flight consume whose cursor [`fbw_bridge_iter_journal_capture`] did
 /// not record.  Entry replay would call `__next__` again;
 /// `convert_and_run_from_pyjitpl` continues the frame instead.
 pub(crate) fn fbw_foriter_unjournaled_consume() -> bool {
-    FBW_FORITER_INFLIGHT.with(|c| {
-        c.borrow()
-            .iter()
-            .any(|entry| inflight_entry_has_item(entry) && !entry.consume_journaled)
-    })
+    FBW_FORITER_INFLIGHT.with(|c| c.borrow().iter().any(|entry| !entry.consume_journaled))
 }
 
 /// Mark the in-flight entry for `body` body-completed: a NEW
@@ -2821,15 +2738,12 @@ pub fn fbw_foriter_inflight_take(
     let (stash, dropped) = FBW_FORITER_INFLIGHT.with(|c| {
         let mut stack = c.borrow_mut();
         let at = inflight_take_index(
-            stack
-                .iter()
-                .rposition(|entry| inflight_entry_has_item(entry) && entry.owner.is_portal()),
+            stack.iter().rposition(|entry| entry.owner.is_portal()),
             stack
                 .iter()
                 .enumerate()
                 .filter(|(_, entry)| {
-                    inflight_entry_has_item(entry)
-                        && entry.owner.is_portal()
+                    entry.owner.is_portal()
                         && foriter_body_matches_frame(entry.body, frame, parked_body_pc)
                 })
                 .map(|(at, _)| at),

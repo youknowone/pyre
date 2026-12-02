@@ -7911,6 +7911,9 @@ fn try_walker_orthodox_list_getitem<Sym: WalkSym>(
     let Some((sub_body, sym_ptr)) = orthodox_list_getitem_body_and_sym(ctx) else {
         return Ok(None);
     };
+    if take_operator_residual_decline::<Sym>(op_pc) {
+        return Ok(None);
+    }
     let sym = unsafe { &*sym_ptr };
     let pre_fold_pos = ctx.trace_ctx.get_trace_position();
     // `walker_guard_exact_instance` / `walker_unbox_int_typed` append to
@@ -7946,6 +7949,12 @@ fn try_walker_orthodox_list_getitem<Sym: WalkSym>(
         ctx.trace_ctx.heap_cache_mut().reset();
         return Ok(None);
     };
+    // `perform_call` raises `ChangeFrame`; `finishframe` /
+    // `make_result_of_lastop` write the dest and `_interpret` continues
+    // the caller after the call. The class/strategy/unbox boxes stay live,
+    // so this residual preamble is not cut at yield.
+    keep_residual_recordings_across_suspend::<Sym>();
+    resume_residual_caller_by_dest_write::<Sym>();
     let walk = run_orthodox_helper_subwalk(
         ctx,
         op_pc,
@@ -7959,6 +7968,7 @@ fn try_walker_orthodox_list_getitem<Sym: WalkSym>(
         &[],
     );
     match walk {
+        Err(error @ DispatchError::SubWalkSuspended { .. }) => Err(error),
         Err(error @ DispatchError::OrthodoxSubWalkTraceUnsupported { pc, .. }) => {
             if abort_blackhole_latched() {
                 return Err(error);
@@ -10338,6 +10348,9 @@ fn try_walker_orthodox_str_getitem<Sym: WalkSym>(
     let Ok(nested_entry) = orthodox_helper_nested_entry(ctx, op_pc, HelperReturn::Converted) else {
         return Ok(None);
     };
+    if take_operator_residual_decline::<Sym>(op_pc) {
+        return Ok(None);
+    }
 
     let pre_fold_pos = ctx.trace_ctx.get_trace_position();
     // `walker_guard_exact_str` / `walker_guard_exact_instance` append to
@@ -10359,6 +10372,12 @@ fn try_walker_orthodox_str_getitem<Sym: WalkSym>(
         key_op,
         majit_ir::Value::Ref(majit_ir::GcRef(key_obj as usize)),
     );
+    // `perform_call` raises `ChangeFrame`; `finishframe` /
+    // `make_result_of_lastop` write the dest and `_interpret` continues
+    // the caller after the call. The class pins stay live, so this residual
+    // preamble is not cut at yield.
+    keep_residual_recordings_across_suspend::<Sym>();
+    resume_residual_caller_by_dest_write::<Sym>();
     let walk = run_orthodox_helper_subwalk(
         ctx,
         op_pc,
@@ -10372,6 +10391,7 @@ fn try_walker_orthodox_str_getitem<Sym: WalkSym>(
         &[],
     );
     let (walk_outcome, _) = match walk {
+        Err(error @ DispatchError::SubWalkSuspended { .. }) => return Err(error),
         Ok(pair) => pair,
         Err(error @ DispatchError::OrthodoxSubWalkTraceUnsupported { pc, .. }) => {
             if abort_blackhole_latched() {
@@ -10454,6 +10474,9 @@ fn try_walker_orthodox_bytes_getitem<Sym: WalkSym>(
     let Ok(nested_entry) = orthodox_helper_nested_entry(ctx, op_pc, HelperReturn::Converted) else {
         return Ok(None);
     };
+    if take_operator_residual_decline::<Sym>(op_pc) {
+        return Ok(None);
+    }
 
     let pre_fold_pos = ctx.trace_ctx.get_trace_position();
     // The guards below append to `opencoder.py Trace._ops` and can
@@ -10479,6 +10502,12 @@ fn try_walker_orthodox_bytes_getitem<Sym: WalkSym>(
         key_op,
         majit_ir::Value::Ref(majit_ir::GcRef(key_obj as usize)),
     );
+    // `perform_call` raises `ChangeFrame`; `finishframe` /
+    // `make_result_of_lastop` write the dest and `_interpret` continues
+    // the caller after the call. The class pins stay live, so this residual
+    // preamble is not cut at yield.
+    keep_residual_recordings_across_suspend::<Sym>();
+    resume_residual_caller_by_dest_write::<Sym>();
     let walk = run_orthodox_helper_subwalk(
         ctx,
         op_pc,
@@ -10492,6 +10521,7 @@ fn try_walker_orthodox_bytes_getitem<Sym: WalkSym>(
         &[],
     );
     let (walk_outcome, _) = match walk {
+        Err(error @ DispatchError::SubWalkSuspended { .. }) => return Err(error),
         Ok(pair) => pair,
         Err(error @ DispatchError::OrthodoxSubWalkTraceUnsupported { pc, .. }) => {
             if abort_blackhole_latched() {
@@ -10854,26 +10884,26 @@ pub(crate) fn try_walker_orthodox_list_iter_next<Sym: WalkSym>(
     // `make_result_of_lastop` write the dest and `_interpret` continues
     // the caller after the call. The GuardClass boxes stay live, so
     // this residual preamble is not cut at yield.
-    fbw_foriter_set_pending_helper_consume(
-        InflightForiterOwner::current(ctx.session),
-        body,
-        ForiterPendingHelperConsume {
-            caller_pc: op_pc,
-            iter_op,
-            iter: iter_obj,
-            iter_pin: residual_call::owner_root_if_gc(iter_obj as usize),
-            cursor: ForiterPendingCursor::List {
-                index_before,
-                seq_before,
-                seq_pin: residual_call::owner_root_if_gc(seq_before as usize),
-            },
-            journal_mark,
-            body,
-            pre_fold_pos,
+    let mut pending = Some(ForiterPendingHelperConsume {
+        caller_pc: op_pc,
+        iter_op,
+        iter: iter_obj,
+        iter_pin: residual_call::owner_root_if_gc(iter_obj as usize),
+        cursor: ForiterPendingCursor::List {
+            index_before,
+            seq_before,
+            seq_pin: residual_call::owner_root_if_gc(seq_before as usize),
         },
-    );
+        journal_mark,
+        body,
+        pre_fold_pos,
+    });
+    if subwalk_driver_is_active()
+        && let Some(sample) = pending.take()
+    {
+        park_pending_foriter_consume::<Sym>(sample);
+    }
     keep_residual_recordings_across_suspend::<Sym>();
-    resume_residual_caller_by_dest_write::<Sym>();
     let walk = run_orthodox_helper_subwalk(
         ctx,
         op_pc,
@@ -10886,28 +10916,29 @@ pub(crate) fn try_walker_orthodox_list_iter_next<Sym: WalkSym>(
         &[ConcreteValue::Ref(iter_obj)],
         &[],
     );
-    let owner = InflightForiterOwner::current(ctx.session);
     let (walk_outcome, _) = match walk {
         Err(error @ DispatchError::SubWalkSuspended { .. }) => return Err(error),
         Ok(pair) => pair,
         Err(error @ DispatchError::OrthodoxSubWalkTraceUnsupported { .. }) => {
-            return fbw_foriter_cut_pending_helper_consume(ctx, owner, op_pc, error);
+            let pending = pending.take().or_else(take_pending_foriter_consume::<Sym>);
+            return fbw_foriter_cut_pending_consume(ctx, pending, error);
         }
         Err(error) => {
-            let _ = fbw_foriter_take_pending_helper_consume(owner, op_pc);
+            let _ = pending.take().or_else(take_pending_foriter_consume::<Sym>);
             return Err(error);
         }
     };
+    let pending = pending.take().or_else(take_pending_foriter_consume::<Sym>);
     let result = match walk_outcome {
         DispatchOutcome::SubReturn { result } => finish_inline_callee_return(ctx, result)
             .ok_or(DispatchError::UnexpectedVoidSubReturn { pc: op_pc })?,
-        _ => {
-            let _ = fbw_foriter_take_pending_helper_consume(owner, op_pc);
-            return Err(DispatchError::UnexpectedVoidSubReturn { pc: op_pc });
-        }
+        _ => return Err(DispatchError::UnexpectedVoidSubReturn { pc: op_pc }),
     };
     let _ = (iter_pin, seq_pin);
-    if !fbw_foriter_finish_helper_consume(ctx, op_pc, result, false)? {
+    let Some(pending) = pending else {
+        return Ok(Some(result));
+    };
+    if !fbw_foriter_finish_helper_consume(ctx, pending, result, false)? {
         return Ok(None);
     }
     Ok(Some(result))
@@ -20183,22 +20214,22 @@ pub(crate) fn try_walker_orthodox_zip_next<Sym: WalkSym>(
         .set_opref_concrete(zip_op, Value::Ref(majit_ir::GcRef(zip_obj as usize)));
 
     let descent = &ZIP_NEXT_DESCENT;
-    fbw_foriter_set_pending_helper_consume(
-        InflightForiterOwner::current(ctx.session),
+    let mut pending = Some(ForiterPendingHelperConsume {
+        caller_pc: op_pc,
+        iter_op: zip_op,
+        iter: zip_obj,
+        iter_pin: residual_call::owner_root_if_gc(zip_obj as usize),
+        cursor: ForiterPendingCursor::Zip,
+        journal_mark: fbw_effect_journal_mark(),
         body,
-        ForiterPendingHelperConsume {
-            caller_pc: op_pc,
-            iter_op: zip_op,
-            iter: zip_obj,
-            iter_pin: residual_call::owner_root_if_gc(zip_obj as usize),
-            cursor: ForiterPendingCursor::Zip,
-            journal_mark: fbw_effect_journal_mark(),
-            body,
-            pre_fold_pos: pre_guard,
-        },
-    );
+        pre_fold_pos: pre_guard,
+    });
+    if subwalk_driver_is_active()
+        && let Some(sample) = pending.take()
+    {
+        park_pending_foriter_consume::<Sym>(sample);
+    }
     keep_residual_recordings_across_suspend::<Sym>();
-    resume_residual_caller_by_dest_write::<Sym>();
     let walk = run_orthodox_helper_subwalk(
         ctx,
         op_pc,
@@ -20211,7 +20242,6 @@ pub(crate) fn try_walker_orthodox_zip_next<Sym: WalkSym>(
         &[ConcreteValue::Ref(zip_obj)],
         &[],
     );
-    let owner = InflightForiterOwner::current(ctx.session);
     let (walk_outcome, _) = match walk {
         Err(error @ DispatchError::SubWalkSuspended { .. }) => return Err(error),
         Ok(pair) => pair,
@@ -20219,22 +20249,24 @@ pub(crate) fn try_walker_orthodox_zip_next<Sym: WalkSym>(
             if fbw_debug_abort_enabled() {
                 eprintln!("[decline-why] {} pc={pc}", descent.decline_tag);
             }
-            return fbw_foriter_cut_pending_helper_consume(ctx, owner, op_pc, error);
+            let pending = pending.take().or_else(take_pending_foriter_consume::<Sym>);
+            return fbw_foriter_cut_pending_consume(ctx, pending, error);
         }
         Err(error) => {
-            let _ = fbw_foriter_take_pending_helper_consume(owner, op_pc);
+            let _ = pending.take().or_else(take_pending_foriter_consume::<Sym>);
             return Err(error);
         }
     };
+    let pending = pending.take().or_else(take_pending_foriter_consume::<Sym>);
     let result = match walk_outcome {
         DispatchOutcome::SubReturn { result } => finish_inline_callee_return(ctx, result)
             .ok_or(DispatchError::UnexpectedVoidSubReturn { pc: op_pc })?,
-        _ => {
-            let _ = fbw_foriter_take_pending_helper_consume(owner, op_pc);
-            return Err(DispatchError::UnexpectedVoidSubReturn { pc: op_pc });
-        }
+        _ => return Err(DispatchError::UnexpectedVoidSubReturn { pc: op_pc }),
     };
-    if !fbw_foriter_finish_helper_consume(ctx, op_pc, result, false)? {
+    let Some(pending) = pending else {
+        return Ok(Some(result));
+    };
+    if !fbw_foriter_finish_helper_consume(ctx, pending, result, false)? {
         return Ok(None);
     }
     Ok(Some(result))
@@ -20335,26 +20367,26 @@ fn try_walker_orthodox_for_iter_range_step_one<Sym: WalkSym>(
     // `make_result_of_lastop` write the dest and `_interpret` continues
     // the caller after the call. The GuardClass boxes stay live, so
     // this residual preamble is not cut at yield.
-    fbw_foriter_set_pending_helper_consume(
-        InflightForiterOwner::current(ctx.session),
-        body,
-        ForiterPendingHelperConsume {
-            caller_pc: op_pc,
-            iter_op,
-            iter: iter_obj,
-            iter_pin: residual_call::owner_root_if_gc(iter_obj as usize),
-            cursor: ForiterPendingCursor::Range {
-                shape,
-                current: concrete_current,
-                remaining: concrete_remaining,
-            },
-            journal_mark,
-            body,
-            pre_fold_pos,
+    let mut pending = Some(ForiterPendingHelperConsume {
+        caller_pc: op_pc,
+        iter_op,
+        iter: iter_obj,
+        iter_pin: residual_call::owner_root_if_gc(iter_obj as usize),
+        cursor: ForiterPendingCursor::Range {
+            shape,
+            current: concrete_current,
+            remaining: concrete_remaining,
         },
-    );
+        journal_mark,
+        body,
+        pre_fold_pos,
+    });
+    if subwalk_driver_is_active()
+        && let Some(sample) = pending.take()
+    {
+        park_pending_foriter_consume::<Sym>(sample);
+    }
     keep_residual_recordings_across_suspend::<Sym>();
-    resume_residual_caller_by_dest_write::<Sym>();
     let walk = run_orthodox_helper_subwalk(
         ctx,
         op_pc,
@@ -20367,28 +20399,29 @@ fn try_walker_orthodox_for_iter_range_step_one<Sym: WalkSym>(
         &[ConcreteValue::Ref(iter_obj)],
         &[],
     );
-    let owner = InflightForiterOwner::current(ctx.session);
     let (walk_outcome, _) = match walk {
         Err(error @ DispatchError::SubWalkSuspended { .. }) => return Err(error),
         Ok(pair) => pair,
         Err(error @ DispatchError::OrthodoxSubWalkTraceUnsupported { .. }) => {
-            return fbw_foriter_cut_pending_helper_consume(ctx, owner, op_pc, error);
+            let pending = pending.take().or_else(take_pending_foriter_consume::<Sym>);
+            return fbw_foriter_cut_pending_consume(ctx, pending, error);
         }
         Err(error) => {
-            let _ = fbw_foriter_take_pending_helper_consume(owner, op_pc);
+            let _ = pending.take().or_else(take_pending_foriter_consume::<Sym>);
             return Err(error);
         }
     };
+    let pending = pending.take().or_else(take_pending_foriter_consume::<Sym>);
     let result = match walk_outcome {
         DispatchOutcome::SubReturn { result } => finish_inline_callee_return(ctx, result)
             .ok_or(DispatchError::UnexpectedVoidSubReturn { pc: op_pc })?,
-        _ => {
-            let _ = fbw_foriter_take_pending_helper_consume(owner, op_pc);
-            return Err(DispatchError::UnexpectedVoidSubReturn { pc: op_pc });
-        }
+        _ => return Err(DispatchError::UnexpectedVoidSubReturn { pc: op_pc }),
     };
     let _ = iter_pin;
-    if !fbw_foriter_finish_helper_consume(ctx, op_pc, result, false)? {
+    let Some(pending) = pending else {
+        return Ok(Some(result));
+    };
+    if !fbw_foriter_finish_helper_consume(ctx, pending, result, false)? {
         return Ok(None);
     }
     Ok(Some(result))
@@ -21052,6 +21085,9 @@ pub(crate) fn try_walker_descend_frame_get_w_globals<Sym: WalkSym>(
     if dst_bank != 'r' {
         return Ok(None);
     }
+    if take_operator_residual_decline::<Sym>(op_pc) {
+        return Ok(None);
+    }
     if ctx.trace_ctx.standard_virtualizable_box() != Some(frame_op) {
         return inlined_callee_frame_w_globals(ctx, op_pc, frame_op, dst, dst_bank);
     }
@@ -21075,6 +21111,11 @@ pub(crate) fn try_walker_descend_frame_get_w_globals<Sym: WalkSym>(
         return Ok(None);
     }
     let frame_obj = frame_ptr as pyre_object::PyObjectRef;
+    // `perform_call` raises `ChangeFrame`; `finishframe` /
+    // `make_result_of_lastop` write the dest and `_interpret` continues
+    // the caller after the call.
+    keep_residual_recordings_across_suspend::<Sym>();
+    resume_residual_caller_by_dest_write::<Sym>();
     let walked = run_prepared_orthodox_descent(
         ctx,
         op_pc,
