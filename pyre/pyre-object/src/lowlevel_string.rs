@@ -949,19 +949,14 @@ fn _ll_strhash(s: *mut crate::unicodeobject::Utf8Str) -> isize {
 }
 
 /// `LLHelpers.ll_strhash` (`rstr.py`). Null STR hashes as 0; a live STR
-/// answers `s.hash` while it is already memoized.
-///
-/// Upstream is `jit.conditional_call_elidable(s.hash, _ll_strhash, s)`.
-/// This crate has no equivalent annotation on ordinary helpers.
+/// answers `s.hash` through `jit.conditional_call_elidable(s.hash,
+/// _ll_strhash, s)`, which calls `_ll_strhash` only while the memo reads 0.
 pub fn ll_strhash(s: *mut crate::unicodeobject::Utf8Str) -> isize {
     if s.is_null() {
         return 0;
     }
     let cached = str_hash_slot(s).load(std::sync::atomic::Ordering::Relaxed);
-    if cached != 0 {
-        return cached;
-    }
-    _ll_strhash(s)
+    majit_rlib::jit::conditional_call_elidable1(cached, _ll_strhash, s)
 }
 
 /// `Repr.rtype_str` for a rust-heap `String` (`{cap, ptr, len}`).
