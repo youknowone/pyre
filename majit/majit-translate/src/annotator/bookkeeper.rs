@@ -438,6 +438,12 @@ pub struct Bookkeeper {
     /// object, [`ImmutableCacheKey::PrebuiltDict`]; an `r_dict` host
     /// instance shares [`ImmutableCacheKey::HostObject`].
     pub immutable_cache: RefCell<HashMap<ImmutableCacheKey, SomeValue>>,
+    /// Keys inserted into [`Self::immutable_cache`] while an added-blocks
+    /// scope is active. An uncommitted scope rolls its list items back
+    /// to `Impossible`; it removes these entries too, so the next
+    /// `immutablevalue` rebuilds the prebuilt list populated. `None`
+    /// outside a scope.
+    pub(crate) immutable_cache_journal: RefCell<Option<Vec<ImmutableCacheKey>>>,
     /// RPython `self.pending_specializations = []` (bookkeeper.py).
     ///
     /// List of callbacks drained by
@@ -2543,6 +2549,7 @@ impl Bookkeeper {
             _jit_annotation_cache: RefCell::new(HashMap::new()),
             erasing_pairs_descs: RefCell::new(IndexMap::new()),
             immutable_cache: RefCell::new(HashMap::new()),
+            immutable_cache_journal: RefCell::new(None),
             pending_specializations: RefCell::new(Vec::new()),
             all_specializations: RefCell::new(IndexMap::new()),
             position_entered: std::cell::Cell::new(false),
@@ -8726,6 +8733,15 @@ impl Bookkeeper {
         self.pbc_call(pbc, &args, emulated)
     }
 
+    fn insert_immutable_cache(&self, key: ImmutableCacheKey, value: SomeValue) {
+        if let Ok(mut journal) = self.immutable_cache_journal.try_borrow_mut()
+            && let Some(journal) = journal.as_mut()
+        {
+            journal.push(key.clone());
+        }
+        self.immutable_cache.borrow_mut().insert(key, value);
+    }
+
     /// RPython `Bookkeeper.immutablevalue(x)` (bookkeeper.py).
     ///
     /// "The most precise SomeValue instance that contains the
@@ -8750,9 +8766,7 @@ impl Bookkeeper {
         let listdef = ListDef::new(Some(self.clone()), SomeValue::Impossible, false, false);
         let mut result = SomeList::new(listdef.clone());
         if let Some(cache_key) = &cache_key {
-            self.immutable_cache
-                .borrow_mut()
-                .insert(cache_key.clone(), SomeValue::List(result.clone()));
+            self.insert_immutable_cache(cache_key.clone(), SomeValue::List(result.clone()));
         }
         for e in items {
             let s_e = self.immutablevalue(e)?;
@@ -8762,9 +8776,7 @@ impl Bookkeeper {
         }
         result.base.const_box = Some(key.cloned().unwrap_or_else(|| Constant::new(x.clone())));
         if let Some(cache_key) = cache_key {
-            self.immutable_cache
-                .borrow_mut()
-                .insert(cache_key, SomeValue::List(result.clone()));
+            self.insert_immutable_cache(cache_key, SomeValue::List(result.clone()));
         }
         Ok(SomeValue::List(result))
     }
@@ -8800,9 +8812,7 @@ impl Bookkeeper {
             SomeDict::new(dictdef.clone())
         };
         if let Some(cache_key) = &cache_key {
-            self.immutable_cache
-                .borrow_mut()
-                .insert(cache_key.clone(), SomeValue::Dict(result.clone()));
+            self.insert_immutable_cache(cache_key.clone(), SomeValue::Dict(result.clone()));
         }
         if is_r_dict {
             let obj = match x {
@@ -8838,9 +8848,7 @@ impl Bookkeeper {
         }
         result.base.const_box = Some(key.cloned().unwrap_or_else(|| Constant::new(x.clone())));
         if let Some(cache_key) = cache_key {
-            self.immutable_cache
-                .borrow_mut()
-                .insert(cache_key, SomeValue::Dict(result.clone()));
+            self.insert_immutable_cache(cache_key, SomeValue::Dict(result.clone()));
         }
         Ok(SomeValue::Dict(result))
     }
