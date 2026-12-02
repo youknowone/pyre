@@ -2336,16 +2336,13 @@ pub struct MetaInterp<M: Clone> {
     /// warmspot.py `WarmRunnerDesc.memory_manager`, shared by every
     /// `jitdriver_sd.warmstate` (`warmstate.py set_param_retrace_limit`).
     pub memory_manager: crate::memmgr::MemoryManager,
-    /// The `loop_token` stack locals of the `warmstate.py execute_assembler`
-    /// frames that are currently inside `func_execute_token`, innermost last;
-    /// the GC root walk seeds from them as MiniMark does from those stack
-    /// locals. Not a side table: it is pushed and popped strictly around each
-    /// execute call. Boxed because a residual call inside
-    /// `func_execute_token` re-enters a nested `execute_assembler` on this
-    /// same `MetaInterp` while the outer frame still holds `&mut self`; held
-    /// inline, the outer pop reused the length and buffer it read before the
-    /// call and freed a stale slot.
-    executing_tokens: Box<std::cell::RefCell<Vec<Arc<JitCellToken>>>>,
+    /// `warmstate.py execute_assembler` `loop_token` stack locals: `Arc::as_ptr` of the token each
+    /// `execute_*` caller holds for the whole push/run/pop scope, so the stack holds no count of its own.
+    /// Boxed because a residual call inside `func_execute_token` re-enters a nested
+    /// `execute_assembler` on this same `MetaInterp` while the outer frame still holds
+    /// `&mut self`; held inline, the outer pop reused the length and buffer it read
+    /// before the call and freed a stale slot.
+    executing_tokens: Box<std::cell::RefCell<Vec<*const JitCellToken>>>,
     /// warmspot.py creates one `cpu` and hands the same object to
     /// `codewriter` / `metainterp_sd`. Boxed so the `BackendImpl` heap
     /// address stays stable across `MetaInterp` moves (`JitDriver { meta }`);
@@ -3764,14 +3761,14 @@ impl<M: Clone> MetaInterp<M> {
     /// Push `token` as the innermost `warmstate.py execute_assembler`
     /// `loop_token` stack local.
     fn enter_execute(&mut self, token: &Arc<JitCellToken>) {
-        self.executing_tokens.borrow_mut().push(Arc::clone(token));
+        self.executing_tokens.borrow_mut().push(Arc::as_ptr(token));
     }
 
     /// Pop the innermost executing token and record the run
     /// (`warmstate.py execute_assembler` `keep_loop_alive(loop_token)`).
     fn leave_execute(&mut self, token: &Arc<JitCellToken>) {
         let popped = self.executing_tokens.borrow_mut().pop().unwrap();
-        debug_assert!(Arc::ptr_eq(&popped, token));
+        debug_assert!(std::ptr::eq(popped, Arc::as_ptr(token)));
         self.memory_manager.keep_loop_alive(token);
     }
 
@@ -3785,10 +3782,17 @@ impl<M: Clone> MetaInterp<M> {
         // `warmstate.py execute_assembler` holds `loop_token` as a stack
         // local through `func_execute_token`. MiniMark traces that local;
         // `executing_tokens` is the same root.
-        for token in self.executing_tokens.borrow().iter() {
-            if !tokens.iter().any(|seen| Arc::ptr_eq(seen, token)) {
-                tokens.push(Arc::clone(token));
+        for &p in self.executing_tokens.borrow().iter() {
+            if tokens.iter().any(|seen| std::ptr::eq(Arc::as_ptr(seen), p)) {
+                continue;
             }
+            // SAFETY: `p` is `Arc::as_ptr` of a token whose `Arc` the enter_execute caller
+            // holds until leave_execute pops it, so the allocation is live.
+            let token = unsafe {
+                Arc::increment_strong_count(p);
+                Arc::from_raw(p)
+            };
+            tokens.push(token);
         }
         // The bridge being traced holds its source loop's token as
         // `pyjitpl.py MetaInterp.resumekey_original_loop_token`, which the GC traces.
@@ -8192,10 +8196,10 @@ impl<M: Clone> MetaInterp<M> {
         let memory_manager = &self.memory_manager;
         // Registers the callee's token like `enter_execute` (`warmstate.py execute_assembler` keeps `loop_token` live through `func_execute_token`).
         let execute_registered = |token: &Arc<JitCellToken>, reds: &[Value]| {
-            executing_tokens.borrow_mut().push(Arc::clone(token));
+            executing_tokens.borrow_mut().push(Arc::as_ptr(token));
             let result = runtime_state.borrow_mut().execute_token_raw(token, reds);
             let popped = executing_tokens.borrow_mut().pop().unwrap();
-            debug_assert!(Arc::ptr_eq(&popped, token));
+            debug_assert!(std::ptr::eq(popped, Arc::as_ptr(token)));
             memory_manager.keep_loop_alive(token);
             result
         };
