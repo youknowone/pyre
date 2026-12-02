@@ -75704,6 +75704,41 @@ fn option_take_path_is_inlined_mem_exchange() {
     ));
 }
 
+/// `interp_lsprof.py` `ProfilerContext._stop` calls `entry._stop(tt, it)` on
+/// the context's entry object; `_lsprof::stop_context` reaches its entry
+/// and the caller's subentry through instance pointers, with no `Vec`
+/// index over an inline entry.
+#[test]
+fn lsprof_stop_context_reaches_entry_without_vec_index() {
+    let path = crate::runtime_names::artifacts::MODULE_ULLBC;
+    let llbc = crate::test_support::load_ullbc(path);
+    let name = "pyre_module::module::_lsprof::<Impl>::stop_context";
+    let graph = crate::test_support::lower_function(llbc, name)
+        .unwrap_or_else(|err| panic!("lower {name}: {err:?}"));
+    let ops = graph_ops(&graph);
+    let leafs = call_leafs(&ops);
+    assert!(
+        !leafs
+            .iter()
+            .any(|leaf| leaf == "index" || leaf == "index_mut"),
+        "stop_context must not index a Vec of entries: {}",
+        graph.dump()
+    );
+    let has_stop = leafs.iter().any(|leaf| leaf == "stop")
+        || ops.iter().any(|op| match &op.kind {
+            crate::model::OpKind::Call {
+                target: crate::model::CallTarget::Method { name, .. },
+                ..
+            } => name == "stop",
+            _ => false,
+        });
+    assert!(
+        has_stop,
+        "stop_context must call the entry's stop: {}",
+        graph.dump()
+    );
+}
+
 /// `W_Profiler::enter_return` does `self.current_context.take()` on a niche
 /// `Option<Box<ProfilerContext>>` field. Inlining is `old = f; f = None`:
 /// a field read of `current_context`, a None store from `emit_option_none`,

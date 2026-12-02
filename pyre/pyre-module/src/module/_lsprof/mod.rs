@@ -22,7 +22,7 @@ pub struct W_Profiler {
     current_context: Option<Box<ProfilerContext>>,
     w_callable: PyObjectRef,
     time_unit: f64,
-    entries: Vec<ProfilerEntry>,
+    entries: Vec<Box<ProfilerEntry>>,
     builtin_entries: Vec<BuiltinEntry>,
     is_enabled: bool,
     total_timestamp: i64,
@@ -58,6 +58,7 @@ pub struct W_StatsSubEntry {
 
 #[derive(Clone)]
 struct ProfilerSubEntry {
+    entry: *mut ProfilerEntry,
     frame: PyObjectRef,
     ll_tt: i64,
     ll_it: i64,
@@ -73,17 +74,19 @@ struct ProfilerEntry {
     callcount: i64,
     recursivecallcount: i64,
     recursion_level: i64,
-    calls: Vec<ProfilerSubEntry>,
+    calls: Vec<Box<ProfilerSubEntry>>,
 }
 
+// `entries` owns every `ProfilerEntry`. These pointers are identity aliases;
+// `clear` flushes contexts and drops the builtin aliases before their owners.
 struct BuiltinEntry {
     w_func: PyObjectRef,
     w_type: PyObjectRef,
-    entry_index: usize,
+    entry: *mut ProfilerEntry,
 }
 
 struct ProfilerContext {
-    entry_index: usize,
+    entry: *mut ProfilerEntry,
     ll_subt: i64,
     previous: Option<Box<ProfilerContext>>,
     ll_t0: i64,
@@ -118,8 +121,9 @@ fn timer_factor_for_external_timer(time_unit: f64) -> f64 {
 }
 
 impl ProfilerSubEntry {
-    fn new(frame: PyObjectRef) -> Self {
+    fn new(entry: *mut ProfilerEntry, frame: PyObjectRef) -> Self {
         Self {
+            entry,
             frame,
             ll_tt: 0,
             ll_it: 0,
@@ -204,19 +208,22 @@ impl ProfilerEntry {
 
     fn get_or_make_subentry(
         &mut self,
+        entry: *mut ProfilerEntry,
         frame: PyObjectRef,
         make: bool,
-    ) -> Option<&mut ProfilerSubEntry> {
-        if let Some(index) = self
+    ) -> Option<*mut ProfilerSubEntry> {
+        if let Some(subentry) = self
             .calls
-            .iter()
-            .position(|subentry| subentry.frame == frame)
+            .iter_mut()
+            .find(|subentry| subentry.entry == entry)
         {
-            return self.calls.get_mut(index);
+            return Some(&mut **subentry);
         }
         if make {
-            self.calls.push(ProfilerSubEntry::new(frame));
-            return self.calls.last_mut();
+            let mut subentry = Box::new(ProfilerSubEntry::new(entry, frame));
+            let subentry_ref = &mut *subentry as *mut ProfilerSubEntry;
+            self.calls.push(subentry);
+            return Some(subentry_ref);
         }
         None
     }
@@ -515,14 +522,16 @@ impl W_Profiler {
         pyre_object::gc_hook::try_gc_write_barrier(self_obj as pyre_object::gc_hook::GCREF);
     }
 
-    fn get_or_make_entry(&mut self, frame: PyObjectRef, make: bool) -> Option<usize> {
-        if let Some(index) = self.entries.iter().position(|entry| entry.frame == frame) {
-            return Some(index);
+    fn get_or_make_entry(&mut self, frame: PyObjectRef, make: bool) -> Option<*mut ProfilerEntry> {
+        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.frame == frame) {
+            return Some(&mut **entry);
         }
         if make {
             self.write_barrier();
-            self.entries.push(ProfilerEntry::new(frame));
-            return Some(self.entries.len() - 1);
+            let mut entry = Box::new(ProfilerEntry::new(frame));
+            let entry_ref = &mut *entry as *mut ProfilerEntry;
+            self.entries.push(entry);
+            return Some(entry_ref);
         }
         None
     }
@@ -533,71 +542,80 @@ impl W_Profiler {
         w_type: PyObjectRef,
         w_frame: PyObjectRef,
         make: bool,
-    ) -> Option<usize> {
+    ) -> Option<*mut ProfilerEntry> {
         if let Some(entry) = self
             .builtin_entries
             .iter()
             .find(|entry| entry.w_func == w_func && entry.w_type == w_type)
         {
-            return Some(entry.entry_index);
+            return Some(entry.entry);
         }
         if make {
             self.write_barrier();
-            self.entries.push(ProfilerEntry::new(w_frame));
-            let entry_index = self.entries.len() - 1;
+            let mut entry = Box::new(ProfilerEntry::new(w_frame));
+            let entry_ref = &mut *entry as *mut ProfilerEntry;
+            self.entries.push(entry);
             self.builtin_entries.push(BuiltinEntry {
                 w_func,
                 w_type,
-                entry_index,
+                entry: entry_ref,
             });
-            return Some(entry_index);
+            return Some(entry_ref);
         }
         None
     }
 
-    fn enter_context(&mut self, entry_index: usize) {
+    fn enter_context(&mut self, entry: *mut ProfilerEntry) {
         let previous = self.current_context.take();
-        self.entries[entry_index].recursion_level += 1;
+        unsafe {
+            (*entry).recursion_level += 1;
+        }
         if self.subcalls
             && let Some(previous_context) = previous.as_ref()
         {
-            let caller_index = previous_context.entry_index;
-            let frame = self.entries[entry_index].frame;
+            let caller = previous_context.entry;
+            let frame = unsafe { (*entry).frame };
             self.write_barrier();
-            if let Some(subentry) = self.entries[caller_index].get_or_make_subentry(frame, true) {
-                subentry.recursion_level += 1;
+            if let Some(subentry) = unsafe { (*caller).get_or_make_subentry(entry, frame, true) } {
+                unsafe {
+                    (*subentry).recursion_level += 1;
+                }
             }
         }
         let ll_t0 = self.ll_timer();
         self.current_context = Some(Box::new(ProfilerContext {
-            entry_index,
+            entry,
             ll_subt: 0,
             previous,
             ll_t0,
         }));
     }
 
-    fn stop_context(&mut self, context: &mut ProfilerContext, entry_index: usize) {
+    fn stop_context(&mut self, context: &mut ProfilerContext, entry: *mut ProfilerEntry) {
         let tt = self.ll_timer() - context.ll_t0;
         let it = tt - context.ll_subt;
         if let Some(previous) = context.previous.as_mut() {
             previous.ll_subt += tt;
         }
-        self.entries[entry_index].stop(tt, it);
+        unsafe {
+            (*entry).stop(tt, it);
+        }
         if self.subcalls
             && let Some(previous) = context.previous.as_ref()
         {
-            let caller_index = previous.entry_index;
-            let frame = self.entries[entry_index].frame;
-            if let Some(subentry) = self.entries[caller_index].get_or_make_subentry(frame, false) {
-                subentry.stop(tt, it);
+            let caller = previous.entry;
+            let frame = unsafe { (*entry).frame };
+            if let Some(subentry) = unsafe { (*caller).get_or_make_subentry(entry, frame, false) } {
+                unsafe {
+                    (*subentry).stop(tt, it);
+                }
             }
         }
     }
 
     fn enter_call(&mut self, f_code: PyObjectRef) {
-        if let Some(entry_index) = self.get_or_make_entry(f_code, true) {
-            self.enter_context(entry_index);
+        if let Some(entry) = self.get_or_make_entry(f_code, true) {
+            self.enter_context(entry);
         }
     }
 
@@ -605,8 +623,8 @@ impl W_Profiler {
         let Some(mut context) = self.current_context.take() else {
             return;
         };
-        if let Some(entry_index) = self.get_or_make_entry(f_code, false) {
-            self.stop_context(&mut context, entry_index);
+        if let Some(entry) = self.get_or_make_entry(f_code, false) {
+            self.stop_context(&mut context, entry);
         }
         self.current_context = context.previous.take();
     }
@@ -621,13 +639,13 @@ impl W_Profiler {
         let _ = pyre_object::gc_roots::pin_root(w_frame);
         let this = W_Profiler::from_obj(pyre_object::gc_roots::shadow_stack_get(root_base))
             .expect("profile hook owns a live Profiler");
-        if let Some(entry_index) = this.get_or_make_builtin_entry(
+        if let Some(entry) = this.get_or_make_builtin_entry(
             w_func,
             w_type,
             pyre_object::gc_roots::shadow_stack_get(root_base + 2),
             true,
         ) {
-            this.enter_context(entry_index);
+            this.enter_context(entry);
         }
     }
 
@@ -636,8 +654,8 @@ impl W_Profiler {
             return;
         };
         let (w_func, w_type, w_frame) = prepare_spec(w_arg);
-        if let Some(entry_index) = self.get_or_make_builtin_entry(w_func, w_type, w_frame, false) {
-            self.stop_context(&mut context, entry_index);
+        if let Some(entry) = self.get_or_make_builtin_entry(w_func, w_type, w_frame, false) {
+            self.stop_context(&mut context, entry);
         }
         self.current_context = context.previous.take();
     }
@@ -645,8 +663,8 @@ impl W_Profiler {
     fn flush_unmatched(&mut self) {
         let mut context = self.current_context.take();
         while let Some(mut active) = context {
-            let entry_index = active.entry_index;
-            self.stop_context(&mut active, entry_index);
+            let entry = active.entry;
+            self.stop_context(&mut active, entry);
             context = active.previous.take();
         }
     }
@@ -679,9 +697,9 @@ impl W_Profiler {
                 visit(&mut subentry.frame, f);
             }
         }
-        for entry in &mut self.builtin_entries {
-            visit(&mut entry.w_func, f);
-            visit(&mut entry.w_type, f);
+        for builtin in &mut self.builtin_entries {
+            visit(&mut builtin.w_func, f);
+            visit(&mut builtin.w_type, f);
         }
     }
 }
@@ -799,8 +817,8 @@ mod profiler_methods {
         /// it, so the method belongs on the type.
         fn clear(&mut self) {
             self.flush_unmatched();
-            self.entries.clear();
             self.builtin_entries.clear();
+            self.entries.clear();
         }
 
         fn getstats(&self) -> Result<PyObjectRef, pyre_interpreter::PyError> {
