@@ -23243,6 +23243,25 @@ pub(crate) fn finish_inline_callee_return<Sym: WalkSym>(
     result
 }
 
+/// Concrete half of the caller's last_exc as it stood at `perform_call`.
+///
+/// Dest-write `finish_inline_callee_return` clears the session-wide slot
+/// (`metainterp.last_exc_value`). Each `MIFrame` keeps its own in
+/// `pyjitpl.py`; restore from `PendingSubReturn.exc_before` after the write.
+fn dest_write_caller_last_exc_concrete<Sym: WalkSym>(
+    ctx: &WalkContext<'_, '_, Sym>,
+    exc_before: Option<OpRef>,
+) -> ConcreteValue {
+    match exc_before {
+        Some(exc) if ctx.last_exc_value() == Some(exc) => ctx.last_exc_value_concrete(),
+        Some(exc) => match ctx.trace_ctx.concrete_of_opref(exc) {
+            Some(majit_ir::Value::Ref(g)) => ConcreteValue::Ref(g.0 as pyre_object::PyObjectRef),
+            _ => ConcreteValue::Null,
+        },
+        None => ConcreteValue::Null,
+    }
+}
+
 /// The `*_from_tag` helpers follow a publish-and-return-NULL convention: on a
 /// raise they set the exception and hand back NULL, so a sub-walk that
 /// recorded that arm looks like `SubReturn` with `last_exc_value` set.
@@ -24217,6 +24236,8 @@ impl<'a, Sym: WalkSym> SubWalkFrame<'a, Sym> {
                 published_raise = Some(DispatchOutcome::SubRaise { exc, exc_concrete });
                 None
             } else {
+                let restore_exc = pending.exc_before;
+                let restore_concrete = dest_write_caller_last_exc_concrete(&walk_ctx, restore_exc);
                 let written = finish_inline_callee_return(&mut walk_ctx, pending.result);
                 let applied = match written {
                     Some(value) => super::residual_call::write_residual_call_result_to_dst(
@@ -24227,9 +24248,30 @@ impl<'a, Sym: WalkSym> SubWalkFrame<'a, Sym> {
                         value,
                     )
                     .is_ok(),
-                    None => pending.dst_bank == 'v',
+                    None if pending.dst_bank == 'v' => {
+                        // `opimpl_residual_call_*_v` / `make_result_of_lastop`
+                        // with no result register: dest is populated by
+                        // skipping the write (`pyjitpl.py`).
+                        super::residual_call::note_residual_dest_populated(&walk_ctx, true);
+                        true
+                    }
+                    None => false,
                 };
                 if applied {
+                    // Session-wide last_exc vs per-`MIFrame`: `finishframe`
+                    // cleared the popped callee. A residual dest-write
+                    // caller is the Python frame that issued `perform_call`;
+                    // restore `PendingSubReturn.exc_before` so that frame
+                    // keeps the exception it held at the call. An
+                    // `inline_call_*` dest-write continues the helper
+                    // jitcode that issued the CALL (`space.len` after
+                    // `__len__` / `_check_len_result`), which reads the
+                    // slot as the callee's last_exc after `popframe`.
+                    if crate::jitcode_runtime::decode_op_at(self.body.code, pending.caller_pc)
+                        .is_some_and(|op| op.opname.starts_with("residual_call_"))
+                    {
+                        walk_ctx.restore_last_exc_value(restore_exc, restore_concrete);
+                    }
                     SUBWALK_DIRECT_RESUME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     #[cfg(test)]
                     SUBWALK_RESUME_COUNTS_THIS_THREAD.with(|counts| {
@@ -24346,6 +24388,9 @@ impl<'a, Sym: WalkSym> SubWalkFrame<'a, Sym> {
 
 /// Dest of an `inline_call_*` at `caller_pc`, or of a `residual_call_*`
 /// whose step kept its recordings and opted into dest-write resume.
+/// A void residual (`residual_call_*_v`) still resumes: `next_pc` comes
+/// from [`call_opcode_result_dst`] / `decode_op_at`, and dest-write
+/// skips the register write (`make_result_of_lastop` for `_v`).
 fn inline_call_subreturn_dst(
     code: &[u8],
     caller_pc: usize,
@@ -24356,11 +24401,7 @@ fn inline_call_subreturn_dst(
         return call_opcode_result_dst(code, caller_pc);
     }
     if residual_dest_write && op.opname.starts_with("residual_call_") {
-        let (bank, dst, next_pc) = call_opcode_result_dst(code, caller_pc)?;
-        if bank == 'v' {
-            return None;
-        }
-        return Some((bank, dst, next_pc));
+        return call_opcode_result_dst(code, caller_pc);
     }
     None
 }
@@ -25606,8 +25647,10 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                     {
                         // `inline_call_*` dest-write is `finishframe` /
                         // `make_result_of_lastop`. A residual caller takes
-                        // the same arm only when this step kept its
-                        // recordings and opted into dest-write resume.
+                        // the same arm when this step kept its recordings
+                        // and opted into dest-write resume, including a
+                        // void residual (`residual_call_*_v`): no dest
+                        // register, continue at `next_pc`.
                         let dst = inline_call_subreturn_dst(
                             parent.body.code,
                             caller_pc,

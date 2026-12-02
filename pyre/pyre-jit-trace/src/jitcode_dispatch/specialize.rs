@@ -10686,9 +10686,16 @@ fn try_walker_orthodox_frame_locals_getitem<Sym: WalkSym>(
     if !exact_str {
         return Ok(None);
     }
+    // `call.py get_jitcode` keys this graph as the type method, not the
+    // rtyper `<Impl>` spelling in `rtyper-skip-subjects.*.txt`.
     let Some(jc_arc) = crate::jitcode_runtime::pathed_jitcode(
-        "pyre_interpreter::pyframe::frame_locals_proxy::<Impl>::__getitem__",
-    ) else {
+        "pyframe::frame_locals_proxy::FrameLocalsProxy::__getitem__",
+    )
+    .or_else(|| {
+        crate::jitcode_runtime::pathed_jitcode(
+            "pyre_interpreter::pyframe::frame_locals_proxy::<Impl>::__getitem__",
+        )
+    }) else {
         return Ok(None);
     };
     let Some(sub_body) = sub_jitcode_body_by_index(jc_arc.index()) else {
@@ -10699,6 +10706,12 @@ fn try_walker_orthodox_frame_locals_getitem<Sym: WalkSym>(
         return Ok(None);
     }
     if unsafe { (&*sym_ptr).jitcode().is_null() } {
+        return Ok(None);
+    }
+    // BINARY_SUBSCR siblings (list/str/bytes getitem) do not apply to a
+    // `FrameLocalsProxy`; taking the token here cannot starve them
+    // (`try_walker_orthodox_compare_op` / CONTAINS).
+    if take_operator_residual_decline::<Sym>(op_pc) {
         return Ok(None);
     }
     let sym = unsafe { &*sym_ptr };
@@ -10729,6 +10742,13 @@ fn try_walker_orthodox_frame_locals_getitem<Sym: WalkSym>(
         key_op,
         majit_ir::Value::Ref(majit_ir::GcRef(key_obj as usize)),
     );
+    // `perform_call` raises `ChangeFrame`; `finishframe` /
+    // `make_result_of_lastop` write the dest and `_interpret` continues
+    // the caller after the call. Dest-write restores last_exc from
+    // `PendingSubReturn.exc_before`. The class/key boxes stay live, so
+    // this residual preamble is not cut at yield.
+    keep_residual_recordings_across_suspend::<Sym>();
+    resume_residual_caller_by_dest_write::<Sym>();
     let walk = run_orthodox_helper_subwalk(
         ctx,
         op_pc,
@@ -10822,6 +10842,12 @@ fn try_walker_orthodox_frame_locals_setitem<Sym: WalkSym>(
     if unsafe { (&*sym_ptr).jitcode().is_null() } {
         return Ok(None);
     }
+    // `try_walker_orthodox_list_setitem` is the STORE_SUBSCR sibling and
+    // does not apply to a `FrameLocalsProxy`; it also does not take this
+    // token (`take_completed_nested_subwalk` is its replay consume).
+    if take_operator_residual_decline::<Sym>(op_pc) {
+        return Ok(None);
+    }
     let sym = unsafe { &*sym_ptr };
     let Ok(nested_entry) = orthodox_helper_nested_entry(ctx, op_pc, HelperReturn::Converted) else {
         return Ok(None);
@@ -10856,6 +10882,11 @@ fn try_walker_orthodox_frame_locals_setitem<Sym: WalkSym>(
         value_op,
         majit_ir::Value::Ref(majit_ir::GcRef(value_obj as usize)),
     );
+    // `perform_call` raises `ChangeFrame`; `finishframe` for a void
+    // residual writes nothing and `_interpret` continues after the call.
+    // Dest-write restores last_exc from `PendingSubReturn.exc_before`.
+    keep_residual_recordings_across_suspend::<Sym>();
+    resume_residual_caller_by_dest_write::<Sym>();
     let walk = run_orthodox_helper_subwalk(
         ctx,
         op_pc,
