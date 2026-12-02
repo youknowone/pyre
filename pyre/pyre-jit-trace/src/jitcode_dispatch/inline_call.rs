@@ -29313,15 +29313,21 @@ pub(crate) fn dispatch_inline_call_dr_kind<Sym: WalkSym>(
         {
             return Ok(inlined);
         }
-        if is_subscr
-            && let Some(DispatchOutcome::SubReturn {
-                result: Some(boxed),
-            }) = spec_gate(SpecFold::Subscr, || {
+        if is_subscr {
+            match spec_gate(SpecFold::Subscr, || {
                 super::specialize::try_emit_list_int_getitem(ctx, op.pc, &args, dst, dst_bank)
-            })?
-        {
-            write_boxed(ctx, boxed)?;
-            return continue_after_no_driver_finishframe(ctx, op.next_pc, op.pc);
+            })? {
+                Some(DispatchOutcome::SubReturn {
+                    result: Some(boxed),
+                }) => {
+                    write_boxed(ctx, boxed)?;
+                    return continue_after_no_driver_finishframe(ctx, op.next_pc, op.pc);
+                }
+                Some(raised @ DispatchOutcome::SubRaise { .. }) => {
+                    return Ok((raised, op.next_pc));
+                }
+                Some(_) | None => {}
+            }
         }
         // Named `add`/`mul`/… helpers arrive as `dR>r`, not
         // `binary_value_from_tag`.  Descend the generated body the same
@@ -29653,22 +29659,28 @@ pub(crate) fn dispatch_inline_call_dir_kind<Sym: WalkSym>(
                     dst_bank,
                 )
             }) {
-                Ok(Some(())) => {
+                Ok(Some(outcome)) => {
                     super::residual_call::clear_residual_pc_advanced(ctx);
-                    return Ok((DispatchOutcome::Continue, op.next_pc));
+                    return Ok((outcome, op.next_pc));
                 }
                 Ok(None) => super::residual_call::clear_residual_pc_advanced(ctx),
                 Err(error) => return Err(error),
             }
         }
-        if let Some(DispatchOutcome::SubReturn {
-            result: Some(boxed),
-        }) = spec_gate(SpecFold::Subscr, || {
+        match spec_gate(SpecFold::Subscr, || {
             super::specialize::try_emit_list_int_getitem(ctx, op.pc, &ref_args, dst, dst_bank)
         })? {
-            let concrete_for_shadow = concrete_from_recorded_opref(ctx, boxed);
-            write_ref_reg(ctx, op.pc, dst, boxed, concrete_for_shadow)?;
-            return continue_after_no_driver_finishframe(ctx, op.next_pc, op.pc);
+            Some(DispatchOutcome::SubReturn {
+                result: Some(boxed),
+            }) => {
+                let concrete_for_shadow = concrete_from_recorded_opref(ctx, boxed);
+                write_ref_reg(ctx, op.pc, dst, boxed, concrete_for_shadow)?;
+                return continue_after_no_driver_finishframe(ctx, op.next_pc, op.pc);
+            }
+            Some(raised @ DispatchOutcome::SubRaise { .. }) => {
+                return Ok((raised, op.next_pc));
+            }
+            Some(_) | None => {}
         }
     }
 

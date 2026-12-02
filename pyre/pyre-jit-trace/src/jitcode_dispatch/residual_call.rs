@@ -10795,9 +10795,12 @@ pub(crate) fn dispatch_residual_call_iRd_kind<Sym: WalkSym>(
     if ctx.is_authoritative_executor
         && foldable_runtime_helper == majit_ir::RuntimeHelperKind::LoadImportGlobals
         && let Some(&frame_op) = r_args.first()
-        && try_walker_descend_frame_get_w_globals(ctx, op.pc, frame_op, dst, dst_bank)?.is_some()
+        && let Some(outcome) =
+            try_walker_descend_frame_get_w_globals(ctx, op.pc, frame_op, dst, dst_bank)?
     {
-        return Ok((DispatchOutcome::Continue, op.next_pc));
+        // `Continue` dest-writes; `SubRaise` is `finishframe_exception`
+        // (`try_walker_orthodox_range_new`, `walk` catch scan at `op.next_pc`).
+        return Ok((outcome, op.next_pc));
     }
 
     // `space.getexecutioncontext()` in an inlined translated helper is the
@@ -13150,13 +13153,18 @@ pub(crate) fn dispatch_residual_call_iIRd_kind<Sym: WalkSym>(
                         })? {
                             return Ok((outcome, op.next_pc));
                         }
-                        // BINARY_SUBSCR list[int] getitem (int/float storage);
-                        // falls through to the generic may-force leg otherwise.
-                        spec_gate(SpecFold::Subscr, || {
+                        // BINARY_SUBSCR list/str/bytes getitem. A helper
+                        // `SubRaise` is the CALL outcome (`pyjitpl.py`
+                        // `MetaInterp.finishframe_exception`), paired with
+                        // `op.next_pc` like `try_walker_orthodox_range_new`.
+                        if let Some(outcome) = spec_gate(SpecFold::Subscr, || {
                             try_walker_specialize_subscr(
                                 ctx, op.pc, &r_args, &allboxes, call_descr, dst, dst_bank,
                             )
-                        })?
+                        })? {
+                            return Ok((outcome, op.next_pc));
+                        }
+                        None
                     } else {
                         // The exact-int zero-divisor raise runs BEFORE the
                         // descent: the descended body reaches its

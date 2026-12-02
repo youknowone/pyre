@@ -24984,6 +24984,144 @@ fn dest_write_residual_subraise_jumps_to_caller_catch_exception() {
     reset_single_frame_blackhole();
 }
 
+/// In-place dest-write getitem (`try_walker_orthodox_bytes_getitem`) whose
+/// helper `raise/r`s: `MetaInterp.finishframe_exception` keeps the raise as
+/// the CALL outcome. The helper body stays in the trace; the CALL is not
+/// residualized (`UnexpectedVoidSubReturn`) and is not declined.
+#[test]
+fn dest_write_sync_helper_subraise_is_finishframe_exception() {
+    use crate::state::PyreSym;
+
+    let jc_arc =
+        crate::jitcode_runtime::pathed_jitcode("pyre_interpreter::baseobjspace::getitem_bytes")
+            .expect("getitem_bytes must be present in ALL_JITCODES");
+    let helper_index = jc_arc.index();
+    let raise_code: &'static [u8] = Box::leak(raise_r(0).into_boxed_slice());
+    let raise_body = SubJitCodeBody {
+        code: raise_code,
+        num_regs_r: 2,
+        num_regs_i: 0,
+        num_regs_f: 0,
+        constants_i: &[],
+        constants_r: &[],
+        constants_f: &[],
+        jitcode_index: Some(helper_index),
+    };
+    let lookup = {
+        let raise_body = raise_body.clone();
+        move |idx: usize| {
+            if idx == helper_index {
+                Some(raise_body.clone())
+            } else {
+                None
+            }
+        }
+    };
+
+    let void_ret = *insns_opname_to_byte()
+        .get("void_return/")
+        .expect("`void_return/` must be in insns table");
+    let mut parent_code = live();
+    parent_code.push(void_ret);
+    let source = "bytes_getitem_sync_subraise_parent = None";
+    let py_code = pyre_interpreter::compile_exec(source).expect("test code should compile");
+    let raw = Box::into_raw(Box::new(py_code));
+    let w_code = pyre_interpreter::w_code_new(raw as *const ()).unwrap() as *const ();
+    let runtime_jc = majit_metainterp::jitcode::JitCode::new("bytes_getitem_sync_subraise_parent");
+    runtime_jc.set_body(majit_jitcode::jitcode::JitCodeBody {
+        code: parent_code,
+        startpoints: Some([0_usize].into_iter().collect()),
+        c_num_regs_i: 0,
+        c_num_regs_r: 4,
+        ..Default::default()
+    });
+    let mut pyjit = crate::PyJitCode::skeleton(raw);
+    pyjit.jitcode = std::sync::Arc::new(runtime_jc);
+    pyjit.metadata.is_drained = true;
+    pyjit.metadata.n_py_instrs = 1;
+    pyjit.metadata.forward_py_pc_marker_by_jit_pc = vec![(0, 0)];
+    pyjit.metadata.forward_py_pc_pred_by_jit_pc = vec![(0, 0)];
+    pyjit.stamp_w_code(w_code);
+    let installed = crate::state::install_jitcode_for(w_code, std::sync::Arc::new(pyjit))
+        as *const crate::state::JitCode;
+    let parent_index = unsafe { (*installed).index as usize };
+
+    let mut tc = fresh_trace_ctx();
+    let regs_r = distinct_const_refs(&mut tc, 4);
+    let seq_obj = pyre_object::w_bytes_from_bytes(b"ab");
+    let key_obj = pyre_object::w_int_new(0);
+    let seq_op = dummy_ptr_eq_box(&mut tc);
+    let key_op = dummy_ptr_eq_box(&mut tc);
+    tc.set_opref_concrete(
+        seq_op,
+        majit_ir::Value::Ref(majit_ir::GcRef(seq_obj as usize)),
+    );
+    tc.set_opref_concrete(
+        key_op,
+        majit_ir::Value::Ref(majit_ir::GcRef(key_obj as usize)),
+    );
+    let ops_at_entry = tc.num_recorded_ops();
+    tc.clear_merge_points();
+    fbw_store_journal_reset();
+    reset_single_frame_blackhole();
+    let descr_pool: Vec<DescrRef> = (0..16).map(|i| make_fail_descr(1 + i)).collect();
+    let mut snapshot_sym = PyreSym::new_uninit(OpRef::NONE);
+    snapshot_sym.jitcode = installed;
+    let mut mode = test_fbw_mode();
+    mode.snapshot_sym = &snapshot_sym;
+    mode.transparent_helper_subwalk = true;
+    mode.transparent_helper_jitcode_index = Some(parent_index);
+    let session = std::cell::RefCell::new(WalkSession::default());
+    let mut wc = WalkContext {
+        frame_state: WalkFrameState::new(WalkFrameStateData {
+            callee_shadow: None,
+            concrete_registers_r: vec![ConcreteValue::Null; 4],
+            outer_active_boxes: Vec::new(),
+            ..Default::default()
+        }),
+        inline_callee_consts: None,
+        fbw_mode: mode,
+        session: &session,
+        registers_r: &RegisterBank::new(regs_r.iter().copied()),
+        registers_i: &RegisterBank::default(),
+        registers_f: &RegisterBank::default(),
+        concrete_registers_i: &mut [],
+        descr_refs: &descr_pool,
+        raw_descrs: RawDescrPool::Global,
+        is_authoritative_executor: true,
+        trace_ctx: &mut tc,
+        is_top_level: false,
+        sub_jitcode_lookup: &lookup,
+        entry_py_pc: EntryPyPc::Jit(0),
+        outer_resume_marker_jit_pc: Some(0),
+        outer_jitcode_index: parent_index as u32,
+        pending_guard_snapshot_error: None,
+        live_before_jit_pc: 0,
+        live_after_jit_pc: 0,
+    };
+    fbw_finish_payload_reset();
+    let result = super::try_walker_orthodox_bytes_getitem(
+        &mut wc, 0, seq_op, key_op, seq_obj, key_obj, 0, 'r',
+    );
+    drop(wc);
+    let ops_after = tc.num_recorded_ops();
+    match result {
+        Ok(Some(DispatchOutcome::SubRaise { .. })) => {}
+        Ok(None) => panic!("sync helper raise must not decline to a residual CALL"),
+        Err(DispatchError::UnexpectedVoidSubReturn { .. }) => {
+            panic!("sync helper raise must not become UnexpectedVoidSubReturn")
+        }
+        other => panic!("sync helper raise must be SubRaise, got {other:?}"),
+    }
+    assert!(
+        ops_after > ops_at_entry,
+        "the raising helper body must stay in the trace: {ops_at_entry} → {ops_after}"
+    );
+    fbw_store_journal_reset();
+    reset_single_frame_blackhole();
+    std::hint::black_box((&mut snapshot_sym, seq_obj, key_obj));
+}
+
 /// An ordinary residual stays in the same `run_one_step`
 /// (`do_residual_or_indirect_call` does not `perform_call`). The helper
 /// ChangeFrame check must not fire at that instruction.
