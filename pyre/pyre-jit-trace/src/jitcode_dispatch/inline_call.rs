@@ -1799,6 +1799,32 @@ fn blackhole_inline_callee_summary(
     })
 }
 
+/// [`blackhole_inline_callee_summary`] for a body with no `PyJitCode`
+/// payload: a build-time-table JitCode names its `inline_call_*` callee by
+/// an index into the global descr table, which `helper_resume_descr_at(None, ..)`
+/// reads (`blackhole.py` `read_descr`). A callee the blackhole calls natively
+/// (`bhimpl_inline_call_*` on a callable `jitcode.fnaddr`) contributes only
+/// its possible effect.
+fn blackhole_table_callee_summary(
+    descr_index: usize,
+    recursive: Option<(&mut Vec<usize>, &mut u64)>,
+) -> Option<DescentBlockerSummary> {
+    let callee_index = helper_resume_descr_at(None, descr_index)
+        .and_then(|descr| descr.as_jitcode_descr().map(|jc| jc.jitcode_index()))?;
+    let calls_native = jitcode_fnaddr_for_descr_in(None, descr_index)
+        .is_some_and(|fnaddr| !blackhole_interprets_inline_callee(fnaddr));
+    Some(if calls_native {
+        DescentBlockerSummary {
+            may_execute_effect: true,
+            ..DescentBlockerSummary::default()
+        }
+    } else if let Some((seen, cycle_hits)) = recursive {
+        summarize_blackhole_blockers_cached(callee_index, seen, cycle_hits)
+    } else {
+        blackhole_blocker_summary(callee_index)
+    })
+}
+
 /// Whether the blackhole, resuming the helper body `jitcode_index` at `pc`,
 /// can reach a residual or conditional call whose funcbox may be a symbolic
 /// placeholder (`is_symbolic_fnaddr`), an `abort` opcode (`bhimpl_abort`),
@@ -1975,7 +2001,9 @@ fn helper_walk_successors(
 ) -> Vec<usize> {
     let label = label_operand_offset(d.argcodes).map(|off| read_label(code, d, off));
     match d.opname {
-        "ref_return" | "int_return" | "float_return" | "void_return" | "abort" => Vec::new(),
+        "ref_return" | "int_return" | "float_return" | "void_return" | "abort" | "unreachable" => {
+            Vec::new()
+        }
         "goto" => label.into_iter().collect(),
         "raise" | "reraise" => crate::jitcode_dispatch::try_catch_exception_at(code, d.next_pc)
             .into_iter()
@@ -2495,24 +2523,23 @@ fn summarize_blackhole_blockers_inner(
     let descr_refs = payload_descrs.unwrap_or_else(|| descr_refs_for_jitcode_index(jitcode_index));
     let mut call_effect_free = |index| residual_call_is_effect_free_in(payload_descrs, index);
     let mut switch_targets = |index| switch_descr_targets_in(payload_descrs, index);
-    let mut callee_fnaddr = |index| {
-        payload
-            .as_deref()
-            .and_then(|p| helper_resume_inline_callee(p, index))
-            .map(|jc| jc.fnaddr)
+    let mut callee_fnaddr = |index| match payload.as_deref() {
+        Some(p) => helper_resume_inline_callee(p, index).map(|jc| jc.fnaddr),
+        None => jitcode_fnaddr_for_descr_in(None, index),
     };
     let summary = summarize_body_blockers_from(
         None,
         jitcode.code.as_slice(),
         jitcode.num_regs_i(),
         jitcode.constants_i.as_slice(),
-        |descr_index, _caller_effect, _entry_lens| {
-            blackhole_inline_callee_summary(
-                payload
-                    .as_deref()
-                    .and_then(|p| helper_resume_inline_callee(p, descr_index)),
+        |descr_index, _caller_effect, _entry_lens| match payload.as_deref() {
+            Some(p) => blackhole_inline_callee_summary(
+                helper_resume_inline_callee(p, descr_index),
                 Some((&mut *seen, &mut *cycle_hits)),
-            )
+            ),
+            None => {
+                blackhole_table_callee_summary(descr_index, Some((&mut *seen, &mut *cycle_hits)))
+            }
         },
         &mut |_blocker, _effect| true,
         &mut call_effect_free,
@@ -3829,9 +3856,22 @@ fn summarize_body_blockers_from(
             // (`helper_resume_reaches_blocker`) treats a reachable `abort` as
             // a blocker so the guard takes the CALL-entry fallback instead
             // of numbering a section that cannot complete.
-            "abort" => {
-                summary.has_reachable_abort = true;
+            // `bhimpl_unreachable` panics (`AssertionError("unreachable")`).
+            // A remaining-body path that reaches it is the same class of
+            // section the blackhole cannot finish. Whole-body
+            // `has_reachable_abort` stays `abort` only: a nested callee's
+            // `unreachable` is a switch default the runtime discriminant
+            // excludes (`w_tuple_getitem` specialised-tuple idx arms), and
+            // numbering the caller lets the blackhole interpret that callee
+            // with a real discriminant.
+            "abort" | "unreachable" => {
+                if d.opname == "abort" {
+                    summary.has_reachable_abort = true;
+                }
                 if resume_pc.is_some() && resumed {
+                    if d.opname == "unreachable" {
+                        summary.has_reachable_abort = true;
+                    }
                     let slot = if effect {
                         &mut summary.blocker_after_effect
                     } else {
