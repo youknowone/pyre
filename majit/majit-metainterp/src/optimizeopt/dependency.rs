@@ -11,7 +11,7 @@ use indexmap::IndexSet;
 
 use crate::optimizeopt::schedule::Pack;
 use majit_ir::operand::Operand;
-use majit_ir::{Op, OpCode, OpRef};
+use majit_ir::{CompileArena, Op, OpCode, OpRef};
 
 // ── dependency.py: LOAD/MODIFY_COMPLEX_OBJ tables ─────────
 
@@ -1205,14 +1205,18 @@ impl IndexVar {
     /// carrying the same `pos` (`bound_from_opref`, `to_opref()`-identical).
     /// `to_opref()` is preserved in every case; the constant arg `c` always
     /// sheds to `Operand::Const`.
-    pub fn get_operations(&self, mut next_const: impl FnMut(i64) -> OpRef) -> Vec<majit_ir::Op> {
+    pub fn get_operations(
+        &self,
+        mut next_const: impl FnMut(i64) -> OpRef,
+        arena: &CompileArena,
+    ) -> Vec<majit_ir::Op> {
         use majit_ir::{Op, OpCode};
         // First-var box: the captured bound box when its `to_opref()` still
         // matches `self.var` (it always does — `var`/`var_box` move together),
         // else a position-only box for a box-less (synthetic) var.
         let first_var = match &self.var_box {
             Some(b) if b.to_opref() == self.var => b.clone(),
-            _ => majit_ir::operand::Operand::bound_from_opref(self.var),
+            _ => majit_ir::operand::Operand::bound_from_opref_in(self.var, arena),
         };
         let mut var = self.var;
         let mut first = true;
@@ -1225,7 +1229,7 @@ impl IndexVar {
                 *first = false;
                 first_var.clone()
             } else {
-                majit_ir::operand::Operand::bound_from_opref(var)
+                majit_ir::operand::Operand::bound_from_opref_in(var, arena)
             }
         };
         if self.coefficient_mul != 1 {
@@ -1288,11 +1292,12 @@ impl IndexVar {
         &self,
         new_ops: &mut Vec<majit_ir::Op>,
         next_const: impl FnMut(i64) -> OpRef,
+        arena: &CompileArena,
     ) -> OpRef {
         if self.is_identity() {
             return self.var;
         }
-        let ops = self.get_operations(next_const);
+        let ops = self.get_operations(next_const, arena);
         let mut last = self.var;
         for op in ops {
             last = op.pos().get();

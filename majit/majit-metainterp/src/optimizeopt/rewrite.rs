@@ -943,7 +943,7 @@ impl OptRewrite {
         let b_res = send_extra_operations(
             opt,
             ctx,
-            intdiv::modulo_operations(&arg1, val, known_nonneg),
+            intdiv::modulo_operations(&arg1, val, known_nonneg, &ctx.arena),
         );
         let b_old = Operand::from_bound_op(op_rc);
         ctx.make_equal_to(&b_old, &b_res);
@@ -1044,7 +1044,7 @@ impl OptRewrite {
         let b_res = send_extra_operations(
             opt,
             ctx,
-            intdiv::division_operations(&arg1, val, known_nonneg),
+            intdiv::division_operations(&arg1, val, known_nonneg, &ctx.arena),
         );
         let b_old = Operand::from_bound_op(op_rc);
         ctx.make_equal_to(&b_old, &b_res);

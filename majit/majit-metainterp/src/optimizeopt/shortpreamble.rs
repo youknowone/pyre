@@ -2058,6 +2058,10 @@ fn build_short_preamble_struct_from_ops(
     // table — `arg` IS the `Const` box, so `_map_args(mapping, args)`
     // (`unroll.py:364`) passes it through unchanged.
     let constants: majit_ir::ConstMap<majit_ir::Const> = majit_ir::ConstMap::default();
+    let arena = CompileArena::new();
+    for op in ops {
+        arena.adopt_op(op);
+    }
     ShortPreamble {
         ops: entries,
         inputargs: short_inputargs.to_vec(),
@@ -2066,7 +2070,7 @@ fn build_short_preamble_struct_from_ops(
         exported_state: None,
         constants,
         inputarg_infos: Vec::new(),
-        arena: CompileArena::new(),
+        arena,
     }
 }
 

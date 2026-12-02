@@ -17,7 +17,7 @@ use indexmap::{IndexMap, IndexSet};
 use std::cell::RefCell;
 
 use majit_ir::operand::Operand;
-use majit_ir::{Op, OpCode, OpRc, OpRef};
+use majit_ir::{CompileArena, Op, OpCode, OpRc, OpRef};
 
 use crate::optimizeopt::dependency::{DependencyGraph, schedule_operations};
 use crate::optimizeopt::renamer::Renamer;
@@ -829,14 +829,14 @@ impl VectorLoop {
     }
 
     /// vector.py: clone — deep-clone the loop with renaming.
-    pub fn clone_loop(&self) -> Self {
+    pub fn clone_loop(&self, arena: &CompileArena) -> Self {
         let mut renamer = Renamer::new();
         let mut prefix: Vec<OpRc> = Vec::new();
         for op in &self.prefix {
             let mut newop = (**op).clone();
             renamer.rename(&mut newop);
             if newop.opcode.result_type() != majit_ir::Type::Void {
-                renamer.start_renaming(op.pos().get(), newop.pos().get());
+                renamer.start_renaming(op.pos().get(), newop.pos().get(), arena);
             }
             prefix.push(OpRc::new(newop));
         }
@@ -850,7 +850,7 @@ impl VectorLoop {
             let mut newop = (**op).clone();
             renamer.rename(&mut newop);
             if newop.opcode.result_type() != majit_ir::Type::Void {
-                renamer.start_renaming(op.pos().get(), newop.pos().get());
+                renamer.start_renaming(op.pos().get(), newop.pos().get(), arena);
             }
             operations.push(OpRc::new(newop));
         }
@@ -894,6 +894,7 @@ pub fn optimize_vector(
     vec_size: usize,
     info: &mut crate::optimizeopt::version::LoopVersionInfo,
     user_code: bool,
+    arena: &CompileArena,
 ) -> Result<(Vec<Op>, indexmap::IndexMap<OpRef, i64>), VectorizeError> {
     // vector.py:126-128
     if loop_.operations.is_empty() {
@@ -914,7 +915,7 @@ pub fn optimize_vector(
         .map(|a| a.to_opref())
         .collect();
     info.snapshot(&loop_.operations_as_ops(), &label_args);
-    let version = loop_.clone_loop();
+    let version = loop_.clone_loop(arena);
 
     let result = {
         // vector.py. `run_optimization` owns the scheduler state, so
@@ -923,7 +924,7 @@ pub fn optimize_vector(
         // internally, stamping each op's VectorizationInfo into the
         // `_forwarded` equivalent that `forwarded_vecinfo` reads.
         let opt = VectorizingOptimizer::new_with_params(cost_threshold, vec_size);
-        opt.run_optimization(loop_, info, user_code)
+        opt.run_optimization(loop_, info, user_code, arena)
     };
 
     if result.is_err() {
@@ -963,6 +964,7 @@ pub(crate) fn apply_loop_vectorization(
     vec_size: usize,
     cost_threshold: i32,
     user_code: bool,
+    arena: &CompileArena,
 ) -> Vec<Op> {
     // compile.py:322 — the loop header the closing JUMP targets is the last
     // LABEL in the assembled trace.
@@ -996,7 +998,14 @@ pub(crate) fn apply_loop_vectorization(
     let mut vloop = VectorLoop::new(label, body, jump);
     let mut info = crate::optimizeopt::version::LoopVersionInfo::new();
 
-    match optimize_vector(&mut vloop, cost_threshold, vec_size, &mut info, user_code) {
+    match optimize_vector(
+        &mut vloop,
+        cost_threshold,
+        vec_size,
+        &mut info,
+        user_code,
+        arena,
+    ) {
         // NotAVectorizeableLoop / NotAProfitableLoop — keep the scalar loop.
         Err(_) => optimized_ops,
         Ok((loop_ops, _gso_consts)) => {
@@ -1144,10 +1153,11 @@ impl VectorizingOptimizer {
         loop_: &mut VectorLoop,
         info: &mut crate::optimizeopt::version::LoopVersionInfo,
         user_code: bool,
+        arena: &CompileArena,
     ) -> Result<(Vec<Op>, indexmap::IndexMap<OpRef, i64>), VectorizeError> {
         self.state
             .borrow_mut()
-            .run_optimization(loop_, info, user_code)
+            .run_optimization(loop_, info, user_code, arena)
     }
 }
 
@@ -1194,6 +1204,7 @@ impl VectorizingOptimizerState {
         loop_: &mut VectorLoop,
         info: &mut crate::optimizeopt::version::LoopVersionInfo,
         user_code: bool,
+        arena: &CompileArena,
     ) -> Result<(Vec<Op>, indexmap::IndexMap<OpRef, i64>), VectorizeError> {
         // vector.py:221
         self.orig_label_args = Some(
@@ -1251,7 +1262,7 @@ impl VectorizingOptimizerState {
         // abstraction can override it.
         self.unroll_count = Self::get_unroll_count(byte_count, vsize);
         let align_unroll = self.unroll_count == 1 && self.should_align_unroll;
-        loop_.unroll_loop_iterations(self.unroll_count, align_unroll);
+        loop_.unroll_loop_iterations(self.unroll_count, align_unroll, arena);
 
         // vector.py:250-253: vectorize — build graph, find adjacent memory refs
         let graph = DependencyGraph::build(&loop_.operations_as_ops(), &constant_of);
@@ -1347,8 +1358,15 @@ impl VectorizingOptimizerState {
             let count = (vec_reg_size / bytesize) as usize;
             let signed = true;
 
-            let vec_create =
-                sched_state.create_vec_op(OpCode::VecI, &[], datatype, bytesize, signed, count);
+            let vec_create = sched_state.create_vec_op(
+                OpCode::VecI,
+                &[],
+                datatype,
+                bytesize,
+                signed,
+                count,
+                arena,
+            );
             let zero_vec = vec_create.pos().get();
             sched_state.invariant_oplist.push(OpRc::new(vec_create));
 
@@ -1359,6 +1377,7 @@ impl VectorizingOptimizerState {
                 bytesize,
                 signed,
                 count,
+                arena,
             );
             let zeroed_vec = xor_op.pos().get();
             sched_state.invariant_oplist.push(OpRc::new(xor_op));
@@ -1374,6 +1393,7 @@ impl VectorizingOptimizerState {
                 bytesize,
                 signed,
                 count,
+                arena,
             );
             let seed_vec = pack_op.pos().get();
             sched_state.invariant_oplist.push(OpRc::new(pack_op));
@@ -1387,7 +1407,7 @@ impl VectorizingOptimizerState {
                 },
             );
             sched_state.setvector_of_box(seed, 0, seed_vec);
-            sched_state.renamer.start_renaming(seed, seed_vec);
+            sched_state.renamer.start_renaming(seed, seed_vec, arena);
         }
 
         // Build node→pack mapping
@@ -1412,7 +1432,7 @@ impl VectorizingOptimizerState {
                     pack_emitted[pack_idx] = true;
                     for &member_idx in &pack.members {
                         let mut member_op = (*loop_.operations[member_idx]).clone();
-                        pre_emit_guard_accum(&sched_state, &mut member_op);
+                        pre_emit_guard_accum(&sched_state, &mut member_op, arena);
                         sched_state.renamer.rename(&mut member_op);
                         // Bind the renamed args (e.g. accumulation-renamed vec
                         // ops) to their producers already in `oplist`.
@@ -1427,13 +1447,13 @@ impl VectorizingOptimizerState {
                         // at this slot, so later consumers bind to this `Rc`.
                         loop_.operations[member_idx] = OpRc::new(member_op);
                     }
-                    turn_into_vector(&mut sched_state, pack, &loop_.operations);
+                    turn_into_vector(&mut sched_state, pack, &loop_.operations, arena);
                 }
             } else {
                 let mut scalar_op = (*loop_.operations[node_idx]).clone();
-                pre_emit_guard_accum(&sched_state, &mut scalar_op);
+                pre_emit_guard_accum(&sched_state, &mut scalar_op, arena);
                 sched_state.renamer.rename(&mut scalar_op);
-                ensure_args_unpacked(&mut sched_state, &mut scalar_op, &mut seen);
+                ensure_args_unpacked(&mut sched_state, &mut scalar_op, &mut seen, arena);
                 // Bind the renamed / unpacked args to their producer boxes in
                 // the already-emitted oplist (no position-only mint).
                 sched_state.rebind_op_args(&scalar_op);
@@ -1454,7 +1474,7 @@ impl VectorizingOptimizerState {
         // schedule.py: VecScheduleState.post_schedule — moves
         // invariant_oplist into loop.prefix and routes invariant_vector_vars
         // through prefix_label/jump.
-        sched_state.post_schedule(loop_, &mut seen);
+        sched_state.post_schedule(loop_, &mut seen, arena);
 
         // vector.py:259-260: gso = GuardStrengthenOpt(graph.index_vars);
         //                    gso.propagate_all_forward(info, loop, user_code).
@@ -1472,8 +1492,13 @@ impl VectorizingOptimizerState {
             .iter()
             .map(|a| a.to_opref())
             .collect();
-        let (strengthened, gso_consts) =
-            gso.propagate_all_forward(&loop_.operations_as_ops(), info, &gso_label_args, user_code);
+        let (strengthened, gso_consts) = gso.propagate_all_forward(
+            &loop_.operations_as_ops(),
+            info,
+            &gso_label_args,
+            user_code,
+            arena,
+        );
         // The guard-strengthened body is a fresh op list; wrap each into the
         // canonical producer `OpRc` as it re-enters the buffer.
         loop_.operations = strengthened.into_iter().map(OpRc::new).collect();
@@ -2000,8 +2025,15 @@ impl VectorizingOptimizerState {
             let count = (vec_reg_size / bytesize) as usize;
             let signed = true;
 
-            let vec_create =
-                sched_state.create_vec_op(OpCode::VecI, &[], datatype, bytesize, signed, count);
+            let vec_create = sched_state.create_vec_op(
+                OpCode::VecI,
+                &[],
+                datatype,
+                bytesize,
+                signed,
+                count,
+                &ctx.arena,
+            );
             let zero_vec = vec_create.pos().get();
             let vec_create = OpRc::new(vec_create);
             ctx.arena.adopt_op(&vec_create);
@@ -2014,6 +2046,7 @@ impl VectorizingOptimizerState {
                 bytesize,
                 signed,
                 count,
+                &ctx.arena,
             );
             let zeroed_vec = xor_op.pos().get();
             let xor_op = OpRc::new(xor_op);
@@ -2030,6 +2063,7 @@ impl VectorizingOptimizerState {
                 bytesize,
                 signed,
                 count,
+                &ctx.arena,
             );
             let seed_vec = pack_op.pos().get();
             let pack_op = OpRc::new(pack_op);
@@ -2045,7 +2079,9 @@ impl VectorizingOptimizerState {
                 },
             );
             sched_state.setvector_of_box(seed, 0, seed_vec);
-            sched_state.renamer.start_renaming(seed, seed_vec);
+            sched_state
+                .renamer
+                .start_renaming(seed, seed_vec, &ctx.arena);
         }
 
         // Build node→pack mapping
@@ -2070,7 +2106,7 @@ impl VectorizingOptimizerState {
                     pack_emitted[pack_idx] = true;
                     for &member_idx in &pack.members {
                         let mut member_op = (*loop_.operations[member_idx]).clone();
-                        pre_emit_guard_accum(&sched_state, &mut member_op);
+                        pre_emit_guard_accum(&sched_state, &mut member_op, &ctx.arena);
                         sched_state.renamer.rename(&mut member_op);
                         // Bind the renamed args (e.g. accumulation-renamed vec
                         // ops) to their producers already in `oplist`.
@@ -2087,13 +2123,13 @@ impl VectorizingOptimizerState {
                         ctx.arena.adopt_op(&member_op);
                         loop_.operations[member_idx] = member_op;
                     }
-                    turn_into_vector(&mut sched_state, pack, &loop_.operations);
+                    turn_into_vector(&mut sched_state, pack, &loop_.operations, &ctx.arena);
                 }
             } else {
                 let mut scalar_op = (*loop_.operations[node_idx]).clone();
-                pre_emit_guard_accum(&sched_state, &mut scalar_op);
+                pre_emit_guard_accum(&sched_state, &mut scalar_op, &ctx.arena);
                 sched_state.renamer.rename(&mut scalar_op);
-                ensure_args_unpacked(&mut sched_state, &mut scalar_op, &mut seen);
+                ensure_args_unpacked(&mut sched_state, &mut scalar_op, &mut seen, &ctx.arena);
                 // Bind the renamed / unpacked args to their producer boxes in
                 // the already-emitted oplist (no position-only mint).
                 sched_state.rebind_op_args(&scalar_op);
@@ -2115,7 +2151,7 @@ impl VectorizingOptimizerState {
         // because propagate_forward holds the LABEL (self.pending_label) until
         // the JUMP, builds this VectorLoop, and emits the finaloplist result —
         // so prefix ops land BEFORE the loop entry, not inside the body.
-        sched_state.post_schedule(loop_, &mut seen);
+        sched_state.post_schedule(loop_, &mut seen, &ctx.arena);
 
         // Emit the original loop label only when post_schedule did NOT mint a
         // prefix_label (which replaces the label as the vectorized loop entry):
@@ -2195,7 +2231,12 @@ impl VectorLoop {
     /// `self.operations` is replaced by the unrolled sequence. When unset,
     /// `self.operations` becomes `original + unrolled` (the default body
     /// shape).
-    pub fn unroll_loop_iterations(&mut self, count: usize, align_unroll_once: bool) {
+    pub fn unroll_loop_iterations(
+        &mut self,
+        count: usize,
+        align_unroll_once: bool,
+        arena: &CompileArena,
+    ) {
         if count == 0 {
             return;
         }
@@ -2236,6 +2277,7 @@ impl VectorLoop {
             original_body: &[OpRc],
             renamer: &mut Renamer,
             renamed: OpRef,
+            arena: &CompileArena,
         ) -> Operand {
             if let Some(rc) = produced.get(&renamed) {
                 return Operand::from_bound_op(rc);
@@ -2246,7 +2288,7 @@ impl VectorLoop {
             {
                 return Operand::from_bound_op(rc);
             }
-            renamer.bound_box(renamed)
+            renamer.bound_box(renamed, arena)
         }
         // vector.py `new_label = loop.label` — the label install-target
         // is the existing label by default; the align-unroll arm overwrites
@@ -2266,7 +2308,7 @@ impl VectorLoop {
                 let la = label_args[i].to_opref();
                 let ja = renamer.rename_box(jump_args[i].to_opref());
                 if la != ja {
-                    renamer.start_renaming(la, ja);
+                    renamer.start_renaming(la, ja, arena);
                 }
             }
 
@@ -2282,7 +2324,7 @@ impl VectorLoop {
                 // vector.py:307-310: new result box → rename mapping
                 let new_pos = op.pos().get().with_raw(op.pos().get().raw() + offset);
                 if !op.pos().get().is_none() {
-                    renamer.start_renaming(op.pos().get(), new_pos);
+                    renamer.start_renaming(op.pos().get(), new_pos, arena);
                 }
                 copied_op.pos().set(new_pos);
 
@@ -2291,7 +2333,7 @@ impl VectorLoop {
                     let renamed = renamer.rename_box(copied_op.arg(i).to_opref());
                     copied_op.setarg(
                         i,
-                        bind_unroll(&produced, &original_body, &mut renamer, renamed),
+                        bind_unroll(&produced, &original_body, &mut renamer, renamed, arena),
                     );
                 }
 
@@ -2324,7 +2366,7 @@ impl VectorLoop {
                     let renamed = renamer.rename_box(minted.arg(i).to_opref());
                     minted.setarg(
                         i,
-                        bind_unroll(&produced, &original_body, &mut renamer, renamed),
+                        bind_unroll(&produced, &original_body, &mut renamer, renamed, arena),
                     );
                 }
                 new_label = minted;
@@ -2336,7 +2378,7 @@ impl VectorLoop {
             let renamed = renamer.rename_box(self.jump.arg(i).to_opref());
             self.jump.setarg(
                 i,
-                bind_unroll(&produced, &original_body, &mut renamer, renamed),
+                bind_unroll(&produced, &original_body, &mut renamer, renamed, arena),
             );
         }
 
@@ -2359,7 +2401,7 @@ impl VectorLoop {
 /// For guard ops, scan failargs for accumulation variables. When found:
 ///   - attach AccumInfo to the guard descriptor (schedule.py)
 ///   - replace the failarg with the renamed seed (schedule.py)
-fn pre_emit_guard_accum(state: &VecScheduleState, op: &mut Op) {
+fn pre_emit_guard_accum(state: &VecScheduleState, op: &mut Op, arena: &CompileArena) {
     if !op.opcode.is_guard() {
         return;
     }
@@ -2400,7 +2442,7 @@ fn pre_emit_guard_accum(state: &VecScheduleState, op: &mut Op) {
                 *arg = state
                     .renamer
                     .lookup_box(entry.seed)
-                    .unwrap_or_else(|| Operand::bound_from_opref(entry.seed));
+                    .unwrap_or_else(|| Operand::bound_from_opref_in(entry.seed, arena));
             }
         }
         op.setfailargs(new_fa);
@@ -2417,6 +2459,7 @@ pub(crate) fn ensure_args_unpacked(
     state: &mut VecScheduleState,
     op: &mut Op,
     seen: &mut IndexSet<OpRef>,
+    arena: &CompileArena,
 ) {
     // schedule.py: unpack immediate-use args
     for j in 0..op.num_args() {
@@ -2431,12 +2474,12 @@ pub(crate) fn ensure_args_unpacked(
             if state.accumulation.contains_key(&arg) {
                 continue;
             }
-            let unpacked = unpack_from_vector(state, vec_ref, pos, 1);
-            state.renamer.start_renaming(arg, unpacked);
+            let unpacked = unpack_from_vector(state, vec_ref, pos, 1, arena);
+            state.renamer.start_renaming(arg, unpacked, arena);
             seen.insert(unpacked);
             // The VecUnpack producer was just appended to `oplist`; bind the
             // arg to it (no position-only mint).
-            op.setarg(j, state.bound_arg_boxref(unpacked));
+            op.setarg(j, state.bound_arg_boxref(unpacked, arena));
         }
     }
     // schedule.py: unpack guard failargs
@@ -2451,10 +2494,12 @@ pub(crate) fn ensure_args_unpacked(
                 if state.accumulation.contains_key(&arg.to_opref()) {
                     continue;
                 }
-                let unpacked = unpack_from_vector(state, vec_ref, pos, 1);
-                state.renamer.start_renaming(arg.to_opref(), unpacked);
+                let unpacked = unpack_from_vector(state, vec_ref, pos, 1, arena);
+                state
+                    .renamer
+                    .start_renaming(arg.to_opref(), unpacked, arena);
                 seen.insert(unpacked);
-                *arg = state.bound_arg_boxref(unpacked);
+                *arg = state.bound_arg_boxref(unpacked, arena);
             }
         }
         op.setfailargs(fail_args);
@@ -2614,7 +2659,7 @@ impl Optimization for VectorizingOptimizer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use majit_ir::{Op, OpCode, OpRef, Type};
+    use majit_ir::{CompileArena, Op, OpCode, OpRef, Type};
 
     /// oparser-faithful op-arg / fail-arg box for the position-keyed VectorLoop
     /// fixtures (`rpython/jit/tool/oparser.py`): an `OpRef` that names a producer
@@ -2765,10 +2810,18 @@ mod tests {
         let mut st = VecScheduleState::new(100);
         // Simulate accumulate_prepare (vector.rs run_optimization / try_vectorize):
         // three invariant ops — zero vector, xor-zero, pack seed into lane 0.
-        let vc = st.create_vec_op(OpCode::VecI, &[], 'i', 8, true, 2);
+        let vc = st.create_vec_op(OpCode::VecI, &[], 'i', 8, true, 2, &CompileArena::new());
         let vc_ref = vc.pos().get();
         st.invariant_oplist.push(OpRc::new(vc));
-        let xor = st.create_vec_op(OpCode::VecIntXor, &[vc_ref, vc_ref], 'i', 8, true, 2);
+        let xor = st.create_vec_op(
+            OpCode::VecIntXor,
+            &[vc_ref, vc_ref],
+            'i',
+            8,
+            true,
+            2,
+            &CompileArena::new(),
+        );
         st.invariant_oplist.push(OpRc::new(xor));
         let pack = st.create_vec_op(
             OpCode::VecPackI,
@@ -2782,6 +2835,7 @@ mod tests {
             8,
             true,
             2,
+            &CompileArena::new(),
         );
         let seed_vec = pack.pos().get();
         st.invariant_oplist.push(OpRc::new(pack));
@@ -2798,7 +2852,7 @@ mod tests {
             .iter()
             .map(|a| a.to_opref())
             .collect();
-        st.post_schedule(&mut vloop, &mut seen);
+        st.post_schedule(&mut vloop, &mut seen, &CompileArena::new());
 
         // schedule.py: prefix == the three invariant ops, in insertion order.
         assert_eq!(vloop.prefix.len(), 3);
@@ -2856,7 +2910,7 @@ mod tests {
             .iter()
             .map(|a| a.to_opref())
             .collect();
-        st.post_schedule(&mut vloop, &mut seen);
+        st.post_schedule(&mut vloop, &mut seen, &CompileArena::new());
 
         assert!(vloop.prefix.is_empty());
         assert!(vloop.prefix_label.is_none());
@@ -2969,7 +3023,15 @@ mod tests {
             let mut st = VecScheduleState::new(100);
             // turn_into_vector emits the vector op into the oplist and maps each
             // packed scalar to a lane via setvector_of_box.
-            let vecop = st.create_vec_op(OpCode::VecIntAdd, &[], 'i', 8, true, 2);
+            let vecop = st.create_vec_op(
+                OpCode::VecIntAdd,
+                &[],
+                'i',
+                8,
+                true,
+                2,
+                &CompileArena::new(),
+            );
             let vec_ref = vecop.pos().get();
             st.oplist.push(OpRc::new(vecop));
             st.setvector_of_box(member_ref, 0, vec_ref);
@@ -2985,7 +3047,7 @@ mod tests {
             if member_in_seen {
                 seen.insert(member_ref);
             }
-            st.post_schedule(&mut vloop, &mut seen);
+            st.post_schedule(&mut vloop, &mut seen, &CompileArena::new());
 
             let jump_arg0 = vloop.jump.getarglist_copy()[0].to_opref();
             let has_unpack = vloop
@@ -3041,7 +3103,7 @@ mod tests {
         let before_len = vloop.operations.len();
 
         let mut info = crate::optimizeopt::version::LoopVersionInfo::new();
-        let result = optimize_vector(&mut vloop, 0, 16, &mut info, false);
+        let result = optimize_vector(&mut vloop, 0, 16, &mut info, false, &CompileArena::new());
 
         // A scalar loop has no array access → byte_count == 0 → bail.
         assert!(result.is_err(), "scalar loop must bail (not vectorizeable)");
@@ -3127,7 +3189,7 @@ mod tests {
 
         let mut info = crate::optimizeopt::version::LoopVersionInfo::new();
         // vec_size 16 (SSE), cost_threshold 0.
-        let result = optimize_vector(&mut vloop, 0, 16, &mut info, false);
+        let result = optimize_vector(&mut vloop, 0, 16, &mut info, false, &CompileArena::new());
 
         // Reaching Ok proves the whole pipeline ran past the profitability gate
         // and through GuardStrengthenOpt: gso runs unconditionally between
@@ -3214,7 +3276,7 @@ mod tests {
             .iter()
             .map(|op| (op.opcode, op.pos().get().raw()))
             .collect();
-        let out = apply_loop_vectorization(assembled, 16, 0, false);
+        let out = apply_loop_vectorization(assembled, 16, 0, false, &CompileArena::new());
         let after: Vec<(OpCode, u32)> = out
             .iter()
             .map(|op| (op.opcode, op.pos().get().raw()))
@@ -3284,7 +3346,7 @@ mod tests {
         ];
         assign_positions(&mut assembled, 0);
 
-        let out = apply_loop_vectorization(assembled, 16, 0, false);
+        let out = apply_loop_vectorization(assembled, 16, 0, false, &CompileArena::new());
 
         // Prefix is preserved verbatim: start_label then the pos-1 IntAdd.
         assert_eq!(out[0].opcode, OpCode::Label);
@@ -4053,7 +4115,7 @@ mod tests {
         let mut vloop = VectorLoop::new(label, vec![body_op], jump);
         assert_eq!(vloop.body_len(), 1);
 
-        vloop.unroll_loop_iterations(2, false);
+        vloop.unroll_loop_iterations(2, false, &CompileArena::new());
         // Original 1 + 2 unrolled copies = 3
         assert_eq!(vloop.body_len(), 3);
     }

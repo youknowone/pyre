@@ -1676,6 +1676,7 @@ fn prepare_bridge_trace_from_owned(
     let cache_size = ((max_pos as usize) + 1).max(bridge_inputargs.len());
     let mut cache: Vec<Option<majit_ir::operand::Operand>> = vec![None; cache_size];
     let mut fresh = bridge_inputarg_base;
+    let arena = CompileArena::new();
     let reminted_inputargs: Vec<majit_ir::InputArgRc> = bridge_inputargs
         .iter()
         .map(|arg| {
@@ -1684,6 +1685,7 @@ fn prepare_bridge_trace_from_owned(
             if let Some(value) = arg.get_value() {
                 reminted.set_value(value);
             }
+            arena.adopt_inputarg(&reminted);
             reminted
         })
         .collect();
@@ -1739,7 +1741,7 @@ fn prepare_bridge_trace_from_owned(
         snapshot_frame_pcs,
         pending_bridge_rd,
         runtime_boxes,
-        CompileArena::new(),
+        arena,
     )
 }
 
@@ -10418,11 +10420,17 @@ impl<M: Clone> MetaInterp<M> {
                 // Vectorizer-internal stage still carries `Vec<Op>`;
                 // convert at this (vec_all-gated) boundary.
                 let plain_ops: Vec<Op> = optimized_ops.iter().map(|rc| (**rc).clone()).collect();
+                let vec_arena = unroll_opt
+                    .final_exported_state
+                    .as_ref()
+                    .map(|s| Rc::clone(&s.arena))
+                    .unwrap_or_else(CompileArena::new);
                 crate::optimizeopt::vector::apply_loop_vectorization(
                     plain_ops,
                     vec_size,
                     vec_cost as i32,
                     user_code,
+                    &vec_arena,
                 )
                 .into_iter()
                 .map(OpRc::new)

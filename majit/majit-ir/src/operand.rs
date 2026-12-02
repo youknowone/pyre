@@ -20,6 +20,7 @@
 //! `Operand` directly, and the `from_bound_*` constructors bind each producer
 //! identity at construction.
 
+use crate::compile_arena::CompileArena;
 use crate::forwarding::{
     Forwarded, ForwardingHost, IntBoundBorrow, IntBoundBorrowMut, PackedForwarded, PtrInfoBorrow,
     PtrInfoBorrowMut, classify_packed_forwarded,
@@ -705,6 +706,19 @@ impl Operand {
                 Operand::from_bound_op(&op)
             }
         }
+    }
+
+    /// [`bound_from_opref`](Self::bound_from_opref) plus keepalive: adopt the
+    /// minted producer into `arena` so the box lives for the compile.
+    pub fn bound_from_opref_in(r: OpRef, arena: &CompileArena) -> Operand {
+        let op = Self::bound_from_opref(r);
+        if let Some(rc) = op.bound_op() {
+            arena.adopt_op(&rc);
+        }
+        if let Some(ia) = op.bound_inputarg() {
+            arena.adopt_inputarg(&ia);
+        }
+        op
     }
 
     /// Flat-`OpRef` view for the OpRef-keyed side tables, `op.pos`

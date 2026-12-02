@@ -1674,6 +1674,16 @@ impl Trace {
             })
             .collect();
         let arena = CompileArena::new();
+        for vs in self.value_slots.iter() {
+            if let Some(operand) = vs.frontend.get() {
+                if let Some(rc) = operand.bound_op() {
+                    arena.adopt_op(&rc);
+                }
+                if let Some(ia) = operand.bound_inputarg() {
+                    arena.adopt_inputarg(&ia);
+                }
+            }
+        }
         let mut iter = crate::opencoder::ByteTraceIter::new_with_inputargs_in(
             Rc::clone(&arena),
             trb,
