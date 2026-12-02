@@ -11755,6 +11755,11 @@ impl<M: Clone> MetaInterp<M> {
             self.clear_trace_session();
             return false;
         }
+        // Retrace iterator mints (`compile.py compile_retrace`); Phase-1
+        // producers are adopted so this arena is a superset of the
+        // exported graph. Phase 2 later adopts it via imported_state.
+        let retrace_iter_arena = CompileArena::new();
+        retrace_iter_arena.adopt_all_from(&partial.arena);
         let (
             green_key,
             driver_descriptor,
@@ -11899,9 +11904,11 @@ impl<M: Clone> MetaInterp<M> {
             // `inputargs[i].get_position()`, then `next` rewrites ops and
             // snapshots onto the fresh boxes. The unroll phases walk that
             // rewritten trace with a dense `TraceIterator::new`.
-            // Same compile arena as the export (`compile.py compile_retrace`).
-            let trace =
-                prepare_retrace_snapshot(trace, &mut self.compile_live_op_roots, &partial.arena);
+            let trace = prepare_retrace_snapshot(
+                trace,
+                &mut self.compile_live_op_roots,
+                &retrace_iter_arena,
+            );
             // Seed the retrace optimizer's `input_ops` directly. Retrace runs
             // no Phase 1, so the recorder ops carry no `_forwarded`, and
             // `trace.ops` (non-cut) are the recorder `Rc<Op>` themselves. Cut
@@ -12049,6 +12056,9 @@ impl<M: Clone> MetaInterp<M> {
         unroll_opt.snapshot_frame_pcs = retrace_snapshot_frame_pcs;
         // Import the exported state from the first (failed) attempt so the
         // optimizer can continue from where it left off.
+        // The retrace iterator's fresh boxes (`compile.py compile_retrace`) and the
+        // exported graph it was seeded from: Phase 2 adopts this arena.
+        start_state.arena = Rc::clone(&retrace_iter_arena);
         unroll_opt.imported_state = Some(start_state);
         // compile.py:381-382 `loop.operations + extra_same_as + [label_op] +
         // loop_ops`: a retrace splices ONLY the loop label. The

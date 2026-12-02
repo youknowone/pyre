@@ -905,13 +905,13 @@ impl UnrollOptimizer {
         let _input_ops_root = self.publish_ops_span(ops);
         // compile.py: if imported_state is pre-set (compile_retrace path),
         // skip Phase 1 and go directly to Phase 2 with the imported state.
-        // Retrace / peel phase 2 append to this same arena
-        // (`unroll.py import_state`, `compile.py compile_retrace`).
-        let arena = self
-            .imported_state
-            .as_ref()
-            .map(|s| Rc::clone(&s.arena))
-            .unwrap_or_else(CompileArena::new);
+        // Phase 2 owns its own mints; the imported state's
+        // arena is adopted because Phase-2 output names Phase-1 boxes
+        // (`compile.py compile_retrace`).
+        let arena = CompileArena::new();
+        if let Some(s) = self.imported_state.as_ref() {
+            arena.adopt_all_from(&s.arena);
+        }
         let (mut exported_state, consts_p1, p1_ops, p1_ops_in_for_p2) = if let Some(pre_imported) =
             self.imported_state.take()
         {
@@ -1113,6 +1113,7 @@ impl UnrollOptimizer {
                         self.phase1_patchguardop = opt_p1.patchguardop.clone();
                     }
                     state.patchguardop = opt_p1.patchguardop.clone();
+                    state.adopt_exported_graph();
                     self.all_descrs = std::mem::take(&mut opt_p1.all_descrs);
                     // Box.type parity: retain Phase 1's renamed_inputargs so
                     // the backend can read the reduced LABEL's declared types
@@ -2629,6 +2630,32 @@ enum ExportedGcRefField {
     PartialTraceOpConstRef(usize),
 }
 
+fn push_preamble_op_operands(
+    entry: &crate::optimizeopt::shortpreamble::PreambleOp,
+    roots: &mut Vec<Operand>,
+) {
+    roots.push(Operand::from_bound_op(&entry.op));
+    if let Some(src) = &entry.source_op {
+        roots.push(Operand::from_bound_op(src));
+    }
+    roots.push(entry.res.clone());
+    if let Some(src) = &entry.same_as_source {
+        roots.push(src.clone());
+    }
+}
+
+fn push_produced_short_op_operands(
+    produced: &crate::optimizeopt::shortpreamble::ProducedShortOp,
+    roots: &mut Vec<Operand>,
+) {
+    roots.push(produced.res.clone());
+    roots.push(Operand::from_bound_op(&produced.preamble_op));
+    roots.push(Operand::from_bound_op(&produced.source_op));
+    if let Some(src) = &produced.same_as_source {
+        roots.push(src.clone());
+    }
+}
+
 impl ExportedState {
     /// unroll.py: ExportedState.__init__
     #[expect(
@@ -2692,6 +2719,59 @@ impl ExportedState {
         // order (longer-lived copy rooted first → lower shadow stack depth).
         // new() does NOT auto-root because the LIFO ordering depends on
         // the caller's storage pattern.
+    }
+
+    /// Keepalive for every producer `unroll.py export_state` names.
+    pub(crate) fn adopt_exported_graph(&self) {
+        self.arena.adopt_closure(&self.exported_graph_operands());
+    }
+
+    fn exported_graph_operands(&self) -> Vec<Operand> {
+        let mut roots = Vec::new();
+        roots.extend(self.end_args.iter().cloned());
+        roots.extend(self.next_iteration_args.iter().cloned());
+        for (key, info) in &self.exported_infos {
+            roots.push(key.clone());
+            if let Some(ptr) = info.get_ptr_info() {
+                ptr.borrow().for_each_box(&mut |b| roots.push(b.clone()));
+            }
+        }
+        for entry in self
+            .exported_short_boxes
+            .iter()
+            .chain(self.const_short_boxes.iter())
+        {
+            push_preamble_op_operands(entry, &mut roots);
+        }
+        for (key, produced) in &self.short_boxes {
+            roots.push(key.clone());
+            push_produced_short_op_operands(produced, &mut roots);
+        }
+        roots.extend(self.renamed_inputargs.iter().cloned());
+        roots.extend(self.short_inputargs.iter().cloned());
+        for ia in &self.short_inputarg_refs {
+            roots.push(Operand::from_bound_inputarg(ia));
+        }
+        roots.extend(self.runtime_boxes.iter().cloned());
+        if let Some(pg) = &self.patchguardop {
+            roots.extend(pg.args_slice().iter().cloned());
+            if let Some(fa) = pg.getfailargs() {
+                roots.extend(fa.iter().cloned());
+            }
+        }
+        for op in &self.partial_trace_operations {
+            roots.push(Operand::from_bound_op(op));
+        }
+        for ia in &self.partial_trace_inputargs {
+            roots.push(Operand::from_bound_inputarg(ia));
+        }
+        for op in &self.short_box_producer_roots {
+            roots.push(Operand::from_bound_op(op));
+        }
+        for (key, _, _) in &self.rooted_refs {
+            roots.push(key.clone());
+        }
+        roots
     }
 
     /// Visit every GC reference slot reachable from this exported optimizer
@@ -3498,15 +3578,10 @@ impl OptUnroll {
             })
             .collect();
         state.partial_trace_operations = optimizer.phase1_emit_ops.clone();
-        state.arena = Rc::clone(&ctx.arena);
-        // `exported_infos` keys and the boxes their infos store are read by
-        // `import_state` after this compile's ops are gone; the arena owns them.
-        for (key, info) in &state.exported_infos {
-            state.arena.adopt_operand(key);
-            if let Some(ptr) = info.get_ptr_info() {
-                state.arena.adopt_ptr_info(&ptr.borrow());
-            }
-        }
+        // `unroll.py export_state`: the exported state keeps only the graph it
+        // names, not every box this compile minted.
+        state.arena = CompileArena::new();
+        state.adopt_exported_graph();
         state
     }
 

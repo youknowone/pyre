@@ -1,8 +1,9 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use crate::forwarding::Forwarded;
 #[cfg(debug_assertions)]
-use crate::forwarding::{Forwarded, ForwardingHost};
+use crate::forwarding::ForwardingHost;
 use crate::operand::Operand;
 use crate::ptr_info::PtrInfo;
 #[cfg(debug_assertions)]
@@ -59,23 +60,63 @@ impl CompileArena {
     /// Adopt every box `info` stores, then the boxes stored in the infos those
     /// boxes carry, depth-first (`info.py` `visitor_walk_recursive`).
     pub fn adopt_ptr_info(&self, info: &PtrInfo) {
-        let mut stack: Vec<Operand> = Vec::new();
-        info.for_each_box(&mut |operand| stack.push(operand.clone()));
+        let mut roots: Vec<Operand> = Vec::new();
+        info.for_each_box(&mut |operand| roots.push(operand.clone()));
+        self.adopt_closure(&roots);
+    }
+
+    /// Adopt `roots` and everything reachable from them: each producer's args,
+    /// fail args, `_forwarded` target and the boxes its `PtrInfo` stores,
+    /// transitively (the objects the GC would keep alive from these roots).
+    /// A producer the arena already holds is not adopted again.
+    pub fn adopt_closure<'a>(&self, roots: impl IntoIterator<Item = &'a Operand>) {
+        let mut held: Vec<usize> = {
+            let ops = self.ops.borrow();
+            let inputargs = self.inputargs.borrow();
+            ops.iter()
+                .map(|rc| OpRc::as_ptr(rc) as usize)
+                .chain(inputargs.iter().map(|ia| InputArgRc::as_ptr(ia) as usize))
+                .collect()
+        };
+        held.sort_unstable();
+        let mut stack: Vec<Operand> = roots.into_iter().cloned().collect();
         let mut seen: Vec<usize> = Vec::new();
         while let Some(operand) = stack.pop() {
-            self.adopt_operand(&operand);
+            if operand.is_constant() || operand.is_none() {
+                continue;
+            }
             let Some(addr) = producer_addr(&operand) else {
                 continue;
             };
-            if let Err(i) = seen.binary_search(&addr) {
-                seen.insert(i, addr);
-            } else {
-                continue;
+            match seen.binary_search(&addr) {
+                Ok(_) => continue,
+                Err(i) => seen.insert(i, addr),
             }
+            if held.binary_search(&addr).is_err() {
+                self.adopt_operand(&operand);
+            }
+            if let Some(op) = operand.bound_op() {
+                stack.extend(op.args_slice().iter().cloned());
+                if let Some(fail_args) = op.getfailargs() {
+                    stack.extend(fail_args.iter().cloned());
+                }
+            }
+            push_forwarded_box(&mut stack, &operand);
             if let Some(borrow) = operand.ptr_info() {
                 borrow.for_each_box(&mut |child| stack.push(child.clone()));
             }
         }
+    }
+
+    /// Adopt every op and inputarg `other` holds.
+    pub fn adopt_all_from(&self, other: &CompileArena) {
+        if std::ptr::eq(self, other) {
+            return;
+        }
+        let ops = other.ops.borrow().clone();
+        let inputargs = other.inputargs.borrow().clone();
+        self.ops.borrow_mut().extend(ops);
+        self.inputargs.borrow_mut().extend(inputargs);
     }
 
     pub fn op_count(&self) -> usize {
@@ -167,6 +208,14 @@ fn producer_addr(operand: &Operand) -> Option<usize> {
         Some(InputArgRc::as_ptr(&ia) as usize)
     } else {
         None
+    }
+}
+
+fn push_forwarded_box(stack: &mut Vec<Operand>, operand: &Operand) {
+    match operand.get_forwarded() {
+        Forwarded::Op(target) => stack.push(Operand::from_bound_op(&target)),
+        Forwarded::InputArg(target) => stack.push(Operand::from_bound_inputarg(&target)),
+        _ => {}
     }
 }
 
@@ -262,7 +311,7 @@ mod tests {
     use super::*;
     use crate::descr::make_size_descr;
     use crate::op_info::OpInfo;
-    use crate::resoperation::OpRef;
+    use crate::resoperation::{Op, OpCode, OpRef};
 
     #[test]
     fn adopt_ptr_info_owns_nested_and_cyclic_boxes() {
@@ -291,5 +340,51 @@ mod tests {
         owner.set_forwarded_info(OpInfo::ptr(cyclic.clone()));
         arena.adopt_ptr_info(&cyclic);
         assert!(arena.holds_op(&owner_rc));
+    }
+
+    #[test]
+    fn adopt_closure_owns_arg_forwarded_and_self_cycle() {
+        let arena = CompileArena::new();
+
+        let third = Operand::bound_from_opref(OpRef::int_op(3));
+        let third_rc = third.bound_op().expect("bound op");
+
+        let mid = Operand::bound_from_opref(OpRef::int_op(2));
+        let mid_rc = mid.bound_op().expect("bound op");
+        mid.set_forwarded_op(&third_rc);
+
+        let outer = OpRc::new(Op::new(OpCode::SameAsI, std::slice::from_ref(&mid)));
+        let outer_operand = Operand::from_bound_op(&outer);
+        arena.adopt_closure(std::iter::once(&outer_operand));
+        assert!(arena.holds_op(&outer));
+        assert!(arena.holds_op(&mid_rc));
+        assert!(arena.holds_op(&third_rc));
+
+        let cyclic = OpRc::new(Op::new(OpCode::SameAsI, &[Operand::none()]));
+        let cyclic_operand = Operand::from_bound_op(&cyclic);
+        cyclic.args_slice_mut()[0] = cyclic_operand.clone();
+        arena.adopt_closure(std::iter::once(&cyclic_operand));
+        assert!(arena.holds_op(&cyclic));
+    }
+
+    #[test]
+    fn adopt_closure_does_not_duplicate_held_producers() {
+        let arena = CompileArena::new();
+
+        let third = Operand::bound_from_opref(OpRef::int_op(3));
+        let third_rc = third.bound_op().expect("bound op");
+
+        let mid = Operand::bound_from_opref(OpRef::int_op(2));
+        let mid_rc = mid.bound_op().expect("bound op");
+        mid.set_forwarded_op(&third_rc);
+
+        let outer = OpRc::new(Op::new(OpCode::SameAsI, std::slice::from_ref(&mid)));
+        let outer_operand = Operand::from_bound_op(&outer);
+        arena.adopt_closure(std::iter::once(&outer_operand));
+        arena.adopt_closure(std::iter::once(&outer_operand));
+        assert_eq!(arena.op_count(), 3);
+        assert!(arena.holds_op(&outer));
+        assert!(arena.holds_op(&mid_rc));
+        assert!(arena.holds_op(&third_rc));
     }
 }

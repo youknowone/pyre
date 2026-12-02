@@ -4605,6 +4605,7 @@ impl Optimizer {
                 &ctx.quasi_immutable_deps,
             );
             state.patchguardop = self.patchguardop.clone();
+            state.adopt_exported_graph();
             self.exported_loop_state = Some(state);
             // unroll.py:234-236 returns `self._newoperations` whole, so the
             // retrace is built on the flush + end-of-preamble force + failed
