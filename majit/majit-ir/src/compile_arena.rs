@@ -3,8 +3,8 @@ use std::rc::Rc;
 
 #[cfg(debug_assertions)]
 use crate::forwarding::{Forwarded, ForwardingHost};
-#[cfg(debug_assertions)]
 use crate::operand::Operand;
+use crate::ptr_info::PtrInfo;
 #[cfg(debug_assertions)]
 use crate::resoperation::Op;
 use crate::resoperation::OpRc;
@@ -41,6 +41,41 @@ impl CompileArena {
 
     pub fn adopt_inputarg(&self, ia: &InputArgRc) {
         self.inputargs.borrow_mut().push(InputArgRc::clone(ia));
+    }
+
+    /// Adopt the producer `operand` names (op or inputarg); constants and
+    /// `None` name none.
+    pub fn adopt_operand(&self, operand: &Operand) {
+        if operand.is_constant() || operand.is_none() {
+            return;
+        }
+        if let Some(op) = operand.bound_op() {
+            self.adopt_op(&op);
+        } else if let Some(ia) = operand.bound_inputarg() {
+            self.adopt_inputarg(&ia);
+        }
+    }
+
+    /// Adopt every box `info` stores, then the boxes stored in the infos those
+    /// boxes carry, depth-first (`info.py` `visitor_walk_recursive`).
+    pub fn adopt_ptr_info(&self, info: &PtrInfo) {
+        let mut stack: Vec<Operand> = Vec::new();
+        info.for_each_box(&mut |operand| stack.push(operand.clone()));
+        let mut seen: Vec<usize> = Vec::new();
+        while let Some(operand) = stack.pop() {
+            self.adopt_operand(&operand);
+            let Some(addr) = producer_addr(&operand) else {
+                continue;
+            };
+            if let Err(i) = seen.binary_search(&addr) {
+                seen.insert(i, addr);
+            } else {
+                continue;
+            }
+            if let Some(borrow) = operand.ptr_info() {
+                borrow.for_each_box(&mut |child| stack.push(child.clone()));
+            }
+        }
     }
 
     pub fn op_count(&self) -> usize {
@@ -122,6 +157,16 @@ impl CompileArena {
                 _ => {}
             }
         }
+    }
+}
+
+fn producer_addr(operand: &Operand) -> Option<usize> {
+    if let Some(op) = operand.bound_op() {
+        Some(OpRc::as_ptr(&op) as usize)
+    } else if let Some(ia) = operand.bound_inputarg() {
+        Some(InputArgRc::as_ptr(&ia) as usize)
+    } else {
+        None
     }
 }
 
@@ -209,5 +254,42 @@ fn audit_operand(
         }
         accept_ia(&ia, host, role, index, ia_snap);
         audit_forwarded_one_hop(operand, host, index, op_snap, ia_snap);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::descr::make_size_descr;
+    use crate::op_info::OpInfo;
+    use crate::resoperation::OpRef;
+
+    #[test]
+    fn adopt_ptr_info_owns_nested_and_cyclic_boxes() {
+        let arena = CompileArena::new();
+        let descr = make_size_descr(16);
+
+        let inner = Operand::bound_from_opref(OpRef::int_op(1));
+        let inner_rc = inner.bound_op().expect("bound op");
+        let mut inner_info = PtrInfo::virtual_obj(descr.clone(), None);
+        inner_info.setfield(0, inner);
+
+        let mid = Operand::bound_from_opref(OpRef::int_op(2));
+        let mid_rc = mid.bound_op().expect("bound op");
+        mid.set_forwarded_info(OpInfo::ptr(inner_info));
+
+        let mut outer = PtrInfo::virtual_obj(descr.clone(), None);
+        outer.setfield(0, mid);
+        arena.adopt_ptr_info(&outer);
+        assert!(arena.holds_op(&mid_rc));
+        assert!(arena.holds_op(&inner_rc));
+
+        let owner = Operand::bound_from_opref(OpRef::int_op(3));
+        let owner_rc = owner.bound_op().expect("bound op");
+        let mut cyclic = PtrInfo::virtual_obj(descr, None);
+        cyclic.setfield(0, owner.clone());
+        owner.set_forwarded_info(OpInfo::ptr(cyclic.clone()));
+        arena.adopt_ptr_info(&cyclic);
+        assert!(arena.holds_op(&owner_rc));
     }
 }

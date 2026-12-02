@@ -132,18 +132,19 @@ impl ShortPreamble {
     /// `ShortPreambleBuilder.build_short_preamble` keep only this graph on
     /// the token; the short JUMP has no target descr. Entries own their
     /// `Op` values. One level only: each non-constant arg / fail-arg of
-    /// those ops, and the bound op / inputarg of `inputargs`,
-    /// `used_boxes`, and `jump_args`. The arena holds the producers they
-    /// name.
+    /// those ops, the bound op / inputarg of `inputargs`,
+    /// `used_boxes`, and `jump_args`, and every box stored in
+    /// `inputarg_infos` (`PtrInfo::for_each_box`, including nested infos
+    /// those boxes carry). The arena holds the producers they name.
     pub(crate) fn adopt_reachable(&mut self) {
         self.arena = CompileArena::new();
         for entry in &self.ops {
             for arg in entry.op.args_slice() {
-                adopt_named_operand(&self.arena, arg);
+                self.arena.adopt_operand(arg);
             }
             if let Some(fail_args) = entry.op.guard_fail_args() {
                 for arg in fail_args {
-                    adopt_named_operand(&self.arena, arg);
+                    self.arena.adopt_operand(arg);
                 }
             }
         }
@@ -153,7 +154,10 @@ impl ShortPreamble {
             .chain(&self.used_boxes)
             .chain(&self.jump_args)
         {
-            adopt_named_operand(&self.arena, operand);
+            self.arena.adopt_operand(operand);
+        }
+        for info in self.inputarg_infos.iter().flatten() {
+            self.arena.adopt_ptr_info(info);
         }
     }
 
@@ -188,17 +192,6 @@ impl ShortPreamble {
         for info in self.inputarg_infos.iter_mut().flatten() {
             info.walk_const_ptr_refs_mut(visitor);
         }
-    }
-}
-
-fn adopt_named_operand(arena: &CompileArena, operand: &Operand) {
-    if operand.is_constant() || operand.is_none() {
-        return;
-    }
-    if let Some(op) = operand.bound_op() {
-        arena.adopt_op(&op);
-    } else if let Some(ia) = operand.bound_inputarg() {
-        arena.adopt_inputarg(&ia);
     }
 }
 
@@ -5019,5 +5012,44 @@ mod tests {
         assert_eq!(label_box.const_value(), Some(Value::Ref(new_label)));
         assert_eq!(used_box.const_value(), Some(Value::Ref(new_used)));
         assert_eq!(jump_box.const_value(), Some(Value::Ref(new_jump)));
+    }
+
+    #[test]
+    fn short_preamble_arena_owns_inputarg_info_boxes() {
+        use majit_ir::op_info::OpInfo;
+        use majit_ir::ptr_info::PtrInfo;
+
+        let descr = majit_ir::descr::make_size_descr(16);
+
+        let field = Operand::bound_from_opref(OpRef::int_op(100));
+        let field_rc = field.bound_op().expect("bound op");
+        let mut info = PtrInfo::virtual_obj(descr.clone(), None);
+        info.setfield(0, field);
+
+        let nested = Operand::bound_from_opref(OpRef::int_op(101));
+        let nested_rc = nested.bound_op().expect("bound op");
+        let mut nested_info = PtrInfo::virtual_obj(descr.clone(), None);
+        nested_info.setfield(0, nested);
+        let mid = Operand::bound_from_opref(OpRef::int_op(102));
+        let mid_rc = mid.bound_op().expect("bound op");
+        mid.set_forwarded_info(OpInfo::ptr(nested_info));
+        let mut outer = PtrInfo::virtual_obj(descr.clone(), None);
+        outer.setfield(0, mid);
+
+        let owner = Operand::bound_from_opref(OpRef::int_op(103));
+        let owner_rc = owner.bound_op().expect("bound op");
+        let mut cyclic = PtrInfo::virtual_obj(descr, None);
+        cyclic.setfield(0, owner.clone());
+        owner.set_forwarded_info(OpInfo::ptr(cyclic.clone()));
+
+        let mut sp = ShortPreamble::empty();
+        sp.inputarg_infos.push(Some(info));
+        sp.inputarg_infos.push(Some(outer));
+        sp.inputarg_infos.push(Some(cyclic));
+        sp.adopt_reachable();
+        assert!(sp.arena.holds_op(&field_rc));
+        assert!(sp.arena.holds_op(&mid_rc));
+        assert!(sp.arena.holds_op(&nested_rc));
+        assert!(sp.arena.holds_op(&owner_rc));
     }
 }

@@ -3499,6 +3499,14 @@ impl OptUnroll {
             .collect();
         state.partial_trace_operations = optimizer.phase1_emit_ops.clone();
         state.arena = Rc::clone(&ctx.arena);
+        // `exported_infos` keys and the boxes their infos store are read by
+        // `import_state` after this compile's ops are gone; the arena owns them.
+        for (key, info) in &state.exported_infos {
+            state.arena.adopt_operand(key);
+            if let Some(ptr) = info.get_ptr_info() {
+                state.arena.adopt_ptr_info(&ptr.borrow());
+            }
+        }
         state
     }
 
@@ -7831,6 +7839,13 @@ mod tests {
             }
             other => panic!("virtual field IntBound must be exported, got {other:?}"),
         }
+        let field_rc = field
+            .bound_op()
+            .expect("virtual field producer is a bound op");
+        assert!(
+            exported.arena.holds_op(&field_rc),
+            "exported_infos nested field producer must be arena-owned"
+        );
         assert!(
             matches!(obj.get_forwarded(), majit_ir::forwarding::Forwarded::None),
             "export_state must clean end_args after expanding infos"
