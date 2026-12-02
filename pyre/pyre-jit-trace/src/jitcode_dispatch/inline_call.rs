@@ -30373,13 +30373,15 @@ pub(crate) fn dispatch_inline_call_dir_kind<Sym: WalkSym>(
     // before residualizing the whole helper via fnaddr.
     //
     // Inplace tags (`a += i`) lower as a named `inplace_add` body, not
-    // `binary_value_from_tag`.  Without the I-list / helper-name tag
-    // those calls never reached `try_emit_exact_int_binop`.
+    // `binary_value_from_tag`; their tag comes from the callee's name.  The
+    // first int argument is a compact BINARY tag only for the verified
+    // `binary_value_from_tag` callee: `binary_value` passes a
+    // `BinaryOperator` discriminant in the same slot (`InplaceFloorDivide`
+    // is 15, the compact tag for `InplaceMultiply`).
     let is_binary_from_tag =
         super::specialize::jitcode_is_binary_value_from_tag(ctx.raw_descrs, sub_index, &sub_body);
     let op_tag = match int_arg_concretes.first() {
         Some(ConcreteValue::Int(tag)) if is_binary_from_tag => Some(*tag),
-        Some(ConcreteValue::Int(tag)) if inplace_int_arith_tag(*tag) => Some(*tag),
         _ => super::specialize::binary_op_tag_for_helper_index(
             ctx.raw_descrs,
             sub_index,
