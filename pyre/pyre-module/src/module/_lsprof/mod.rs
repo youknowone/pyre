@@ -97,7 +97,7 @@ fn profiler_clock() -> &'static Instant {
     START.get_or_init(Instant::now)
 }
 
-fn read_timestamp() -> i64 {
+pub(crate) extern "C" fn read_timestamp() -> i64 {
     // Composed from the seconds/subsecond pair rather than `Duration::as_nanos`,
     // whose `u128` result the codewriter cannot give a kind to.  The saturating
     // seconds term keeps the nanosecond product inside `i64` for the ~292 years
@@ -109,7 +109,7 @@ fn read_timestamp() -> i64 {
 }
 
 fn read_real_time() -> f64 {
-    profiler_clock().elapsed().as_secs_f64()
+    read_timestamp() as f64 * 1.0e-9
 }
 
 fn timer_factor_for_external_timer(time_unit: f64) -> f64 {
@@ -927,4 +927,33 @@ pub(crate) fn gc_types(types: &mut Vec<pyre_interpreter::importing::ModuleGcType
         },
         destructor: None,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timestamp_reads_are_nondecreasing() {
+        let first = read_timestamp();
+        let second = read_timestamp();
+        assert!(first >= 0);
+        assert!(second >= first);
+    }
+
+    #[test]
+    fn real_time_uses_the_nonnegative_timestamp_clock() {
+        assert!(read_real_time() >= 0.0);
+    }
+
+    #[test]
+    fn profiler_entry_records_a_nonnegative_clock_interval() {
+        let mut entry = ProfilerEntry::new(PY_NULL);
+        entry.recursion_level = 1;
+        let start = read_timestamp();
+        let elapsed = read_timestamp() - start;
+        entry.stop(elapsed, elapsed);
+        assert!(entry.ll_tt >= 0);
+        assert!(entry.ll_it >= 0);
+    }
 }
