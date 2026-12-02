@@ -23,6 +23,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use crate::history::TargetToken;
+#[cfg(debug_assertions)]
+use crate::optimizeopt::optimizer::audit_compile_arena;
 use crate::optimizeopt::{
     OptContext, Optimization, OptimizationResult, SnapshotBoxes, SnapshotFramePcs,
     SnapshotFrameSizes, next_snapshot_pos, snapshot_get, snapshot_insert,
@@ -1704,6 +1706,21 @@ impl UnrollOptimizer {
                 let rebuilt = final_ctx.build_imported_short_preamble();
                 let builder = final_ctx.imported_short_preamble_builder.clone();
                 imported_short_aliases = final_ctx.used_imported_short_aliases();
+                #[cfg(debug_assertions)]
+                {
+                    audit_compile_arena(
+                        &final_ctx.arena,
+                        &p2_ops,
+                        &final_ctx.live_synthetics,
+                        &final_ctx.inputargs,
+                    );
+                    audit_compile_arena(
+                        &final_ctx.arena,
+                        &final_ctx.new_operations,
+                        &final_ctx.live_synthetics,
+                        &final_ctx.inputargs,
+                    );
+                }
                 opt_p2.final_ctx = Some(final_ctx);
                 (builder, rebuilt)
             } else {
@@ -2017,6 +2034,27 @@ impl UnrollOptimizer {
                     jumped = false;
                 }
             }
+            #[cfg(debug_assertions)]
+            {
+                audit_compile_arena(
+                    &jump_ctx.arena,
+                    &body_ops,
+                    &jump_ctx.live_synthetics,
+                    &jump_ctx.inputargs,
+                );
+                audit_compile_arena(
+                    &jump_ctx.arena,
+                    &redirected_tail_ops,
+                    &jump_ctx.live_synthetics,
+                    &jump_ctx.inputargs,
+                );
+                audit_compile_arena(
+                    &jump_ctx.arena,
+                    &jump_ctx.new_operations,
+                    &jump_ctx.live_synthetics,
+                    &jump_ctx.inputargs,
+                );
+            }
             opt_p2.final_ctx = Some(jump_ctx);
             jumped
         };
@@ -2088,6 +2126,21 @@ impl UnrollOptimizer {
                     final_ctx.arena.adopt_op(&end_jump_rc);
                     opt_p2.send_extra_operation(&end_jump_rc, &mut final_ctx)?;
                     let redirected_tail_ops: Vec<majit_ir::OpRc> = final_ctx.take_new_operations();
+                    #[cfg(debug_assertions)]
+                    {
+                        audit_compile_arena(
+                            &final_ctx.arena,
+                            &body_ops,
+                            &final_ctx.live_synthetics,
+                            &final_ctx.inputargs,
+                        );
+                        audit_compile_arena(
+                            &final_ctx.arena,
+                            &redirected_tail_ops,
+                            &final_ctx.live_synthetics,
+                            &final_ctx.inputargs,
+                        );
+                    }
                     opt_p2.final_ctx = Some(final_ctx);
                     body_ops = splice_redirected_tail(&body_ops, &redirected_tail_ops);
                 } else {

@@ -398,6 +398,24 @@ pub(crate) mod test_support {
         operand
     }
 
+    /// `OpRc` / `InputArgRc` currently held by `PRODUCER_ROOTS`.
+    /// The debug compile-arena audit accepts these as compile-lifetime owners.
+    #[cfg(debug_assertions)]
+    pub(crate) fn rooted_producers() -> (Vec<OpRc>, Vec<InputArgRc>) {
+        PRODUCER_ROOTS.with(|p| {
+            let mut ops = Vec::new();
+            let mut inputargs = Vec::new();
+            for rooted in p.borrow().iter() {
+                if let Some(op) = rooted.downcast_ref::<OpRc>() {
+                    ops.push(OpRc::clone(op));
+                } else if let Some(ia) = rooted.downcast_ref::<InputArgRc>() {
+                    inputargs.push(InputArgRc::clone(ia));
+                }
+            }
+            (ops, inputargs)
+        })
+    }
+
     pub(crate) fn rooted_inputarg_operands(types: &[Type]) -> Vec<Operand> {
         types
             .iter()

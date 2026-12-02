@@ -1,7 +1,15 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+#[cfg(debug_assertions)]
+use crate::forwarding::{Forwarded, ForwardingHost};
+#[cfg(debug_assertions)]
+use crate::operand::Operand;
+#[cfg(debug_assertions)]
+use crate::resoperation::Op;
 use crate::resoperation::OpRc;
+#[cfg(debug_assertions)]
+use crate::value::InputArg;
 use crate::value::InputArgRc;
 
 /// Per-compile keepalive for iterator-minted `Op` / `InputArg` payloads.
@@ -48,5 +56,158 @@ impl CompileArena {
             .borrow()
             .iter()
             .any(|a| InputArgRc::ptr_eq(a, ia))
+    }
+
+    /// Sorted `OpRc::as_ptr` view of the keepalive list. Debug audit
+    /// lookup is `binary_search`; `holds_op` stays the linear unit-test
+    /// probe and is not used in the walk.
+    #[cfg(debug_assertions)]
+    pub fn op_ptr_snapshot(&self) -> Vec<*const Op> {
+        let mut v: Vec<*const Op> = self.ops.borrow().iter().map(OpRc::as_ptr).collect();
+        v.sort_unstable();
+        v
+    }
+
+    /// Sorted `InputArgRc::as_ptr` twin of [`Self::op_ptr_snapshot`].
+    #[cfg(debug_assertions)]
+    pub fn inputarg_ptr_snapshot(&self) -> Vec<*const InputArg> {
+        let mut v: Vec<*const InputArg> = self
+            .inputargs
+            .borrow()
+            .iter()
+            .map(InputArgRc::as_ptr)
+            .collect();
+        v.sort_unstable();
+        v
+    }
+
+    /// Walk every optimizer-emitted op's `ResOp._args` / `GuardResOp._fail_args`
+    /// / `_forwarded` (`Forwarded::Op` / `Forwarded::InputArg`) plus one hop of
+    /// each arg producer's `_forwarded`. A reachable `Op` / `InputArg` box must
+    /// sit in this arena, in `ops`, in `extra_ops` (`OptContext.live_synthetics`),
+    /// or in the `InputArg` boxes bound on `inputargs` (`OptContext.inputargs`).
+    /// `Const` / `Operand::None` are skipped. Lookup is sorted-ptr `binary_search`.
+    #[cfg(debug_assertions)]
+    pub fn audit_reachable(&self, ops: &[OpRc], extra_ops: &[OpRc], inputargs: &[Operand]) {
+        let mut op_snap = self.op_ptr_snapshot();
+        op_snap.extend(ops.iter().map(OpRc::as_ptr));
+        op_snap.extend(extra_ops.iter().map(OpRc::as_ptr));
+        op_snap.sort_unstable();
+
+        let mut ia_snap = self.inputarg_ptr_snapshot();
+        for operand in inputargs {
+            if let Some(ia) = operand.bound_inputarg() {
+                ia_snap.push(InputArgRc::as_ptr(&ia));
+            }
+        }
+        ia_snap.sort_unstable();
+
+        let mut seen: Vec<*const ()> = Vec::new();
+        for op in ops {
+            for (index, arg) in op.args_slice().iter().enumerate() {
+                audit_operand(arg, op, "arg", index, &op_snap, &ia_snap, &mut seen);
+            }
+            if let Some(fail_args) = op.guard_fail_args() {
+                for (index, arg) in fail_args.iter().enumerate() {
+                    audit_operand(arg, op, "fail-arg", index, &op_snap, &ia_snap, &mut seen);
+                }
+            }
+            match op.get_forwarded() {
+                Forwarded::Op(target) => {
+                    accept_op(&target, op, "forwarded", 0, &op_snap);
+                }
+                Forwarded::InputArg(target) => {
+                    accept_ia(&target, op, "forwarded", 0, &ia_snap);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+fn snapshot_contains<T>(snap: &[*const T], ptr: *const T) -> bool {
+    snap.binary_search(&ptr).is_ok()
+}
+
+#[cfg(debug_assertions)]
+fn seen_contains_or_insert(seen: &mut Vec<*const ()>, ptr: *const ()) -> bool {
+    match seen.binary_search(&ptr) {
+        Ok(_) => true,
+        Err(i) => {
+            seen.insert(i, ptr);
+            false
+        }
+    }
+}
+
+#[cfg(debug_assertions)]
+fn accept_op(box_: &OpRc, host: &Op, role: &str, index: usize, op_snap: &[*const Op]) {
+    if snapshot_contains(op_snap, OpRc::as_ptr(box_)) {
+        return;
+    }
+    panic!(
+        "optimizer arena audit: opcode={:?} pos={:?} {role}[{index}] is not arena-owned",
+        host.opcode,
+        host.pos().get(),
+    );
+}
+
+#[cfg(debug_assertions)]
+fn accept_ia(box_: &InputArgRc, host: &Op, role: &str, index: usize, ia_snap: &[*const InputArg]) {
+    if snapshot_contains(ia_snap, InputArgRc::as_ptr(box_)) {
+        return;
+    }
+    panic!(
+        "optimizer arena audit: opcode={:?} pos={:?} {role}[{index}] is not arena-owned",
+        host.opcode,
+        host.pos().get(),
+    );
+}
+
+#[cfg(debug_assertions)]
+fn audit_forwarded_one_hop(
+    operand: &Operand,
+    host: &Op,
+    index: usize,
+    op_snap: &[*const Op],
+    ia_snap: &[*const InputArg],
+) {
+    match operand.get_forwarded() {
+        Forwarded::Op(target) => accept_op(&target, host, "forwarded", index, op_snap),
+        Forwarded::InputArg(target) => accept_ia(&target, host, "forwarded", index, ia_snap),
+        _ => {}
+    }
+}
+
+#[cfg(debug_assertions)]
+fn audit_operand(
+    operand: &Operand,
+    host: &Op,
+    role: &str,
+    index: usize,
+    op_snap: &[*const Op],
+    ia_snap: &[*const InputArg],
+    seen: &mut Vec<*const ()>,
+) {
+    if operand.is_none() || operand.is_constant() {
+        return;
+    }
+    if let Some(rc) = operand.bound_op() {
+        let ptr = OpRc::as_ptr(&rc) as *const ();
+        if seen_contains_or_insert(seen, ptr) {
+            return;
+        }
+        accept_op(&rc, host, role, index, op_snap);
+        audit_forwarded_one_hop(operand, host, index, op_snap, ia_snap);
+        return;
+    }
+    if let Some(ia) = operand.bound_inputarg() {
+        let ptr = InputArgRc::as_ptr(&ia) as *const ();
+        if seen_contains_or_insert(seen, ptr) {
+            return;
+        }
+        accept_ia(&ia, host, role, index, ia_snap);
+        audit_forwarded_one_hop(operand, host, index, op_snap, ia_snap);
     }
 }

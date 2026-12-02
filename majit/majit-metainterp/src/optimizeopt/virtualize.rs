@@ -4439,7 +4439,7 @@ mod tests {
         for &idx in int_slots {
             types[idx as usize] = Type::Int;
         }
-        let ops_rc = Optimizer::rebind_wrapped_trace_ops(ops);
+        let ops_rc = Optimizer::rebind_wrapped_trace_ops(ops, &opt.arena);
         let snapshots = seed_virtualize_guard_snapshots_rc(&ops_rc);
         opt.trace_inputargs = trace_inputargs_from_ops(&ops_rc, &types);
         opt.snapshot_boxes = snapshots;
@@ -4493,10 +4493,9 @@ mod tests {
 
         // One object per position: a producer's result box is what later
         // args / fail_args at that position carry (`TraceIterator._cache`).
-        let wrapped = Optimizer::rebind_wrapped_trace_ops(&owned);
+        let mut ctx = OptContext::new(owned.len());
+        let wrapped = Optimizer::rebind_wrapped_trace_ops(&owned, &ctx.arena);
         let snapshots = seed_virtualize_guard_snapshots_rc(&wrapped);
-
-        let mut ctx = OptContext::new(wrapped.len());
         ctx.snapshot_boxes = snapshots;
 
         let pass = OptVirtualize::new();

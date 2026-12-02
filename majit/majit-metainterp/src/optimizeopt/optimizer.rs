@@ -38,6 +38,31 @@ use crate::optimizeopt::info::PtrInfo;
 use crate::optimizeopt::intutils::IntBound;
 use crate::optimizeopt::{SnapshotBoxes, SnapshotFramePcs, SnapshotFrameSizes};
 
+/// Debug-only: every optimizer-reachable box must outlive the compile.
+/// Production uses the arena / `live_synthetics` / `inputargs` snapshot.
+/// Tests also accept `history.rs` `test_support::PRODUCER_ROOTS`.
+#[cfg(debug_assertions)]
+pub(crate) fn audit_compile_arena(
+    arena: &CompileArena,
+    ops: &[OpRc],
+    live_synthetics: &[OpRc],
+    inputargs: &[Operand],
+) {
+    #[cfg(not(test))]
+    {
+        arena.audit_reachable(ops, live_synthetics, inputargs);
+    }
+    #[cfg(test)]
+    {
+        let (pool_ops, pool_ias) = crate::history::test_support::rooted_producers();
+        let mut extra_ops = live_synthetics.to_vec();
+        extra_ops.extend(pool_ops);
+        let mut extra_inputargs = inputargs.to_vec();
+        extra_inputargs.extend(pool_ias.iter().map(Operand::from_bound_inputarg));
+        arena.audit_reachable(ops, &extra_ops, &extra_inputargs);
+    }
+}
+
 /// optimizer.py OptimizationResult: result of an optimization pass.
 #[derive(Debug)]
 pub enum OptimizationResult {
@@ -2617,7 +2642,7 @@ impl Optimizer {
         // recorded positions, so this entry keeps each op's `pos` and only
         // rebinds a later arg / fail_arg onto the fresh `Rc` of the op that
         // owns that position. Void results stay uncached.
-        let ops_rc = Self::rebind_wrapped_trace_ops(ops);
+        let ops_rc = Self::rebind_wrapped_trace_ops(ops, &self.arena);
         // This `&[Op]` convenience overload backs unit-test fixtures and the
         // legacy `propagate_all_forward` / `optimize_trace_with_constants`
         // helpers, not the production JIT path (which uses the `_oprc` /
@@ -2634,13 +2659,17 @@ impl Optimizer {
     /// Wrap each recorded `Op` in a fresh `OpRc` and rebind later args the
     /// way `TraceIterator::_cache` does: a non-void result is the object
     /// later positions name. Positions stay as the fixture recorded them.
-    pub(crate) fn rebind_wrapped_trace_ops(ops: &[Op]) -> Vec<majit_ir::OpRc> {
+    pub(crate) fn rebind_wrapped_trace_ops(
+        ops: &[Op],
+        arena: &CompileArena,
+    ) -> Vec<majit_ir::OpRc> {
         let mut wrapped: Vec<majit_ir::OpRc> = Vec::with_capacity(ops.len());
         // First InputArg at each index. Later args at that index reuse it,
         // the same way `TraceIterator` seeds `_cache` once per input.
         let mut input_cache: Vec<(u32, Operand)> = Vec::new();
         for op in ops {
             let rc = OpRc::new(op.clone());
+            arena.adopt_op(&rc);
             for i in 0..rc.num_args() {
                 let arg = rc.arg(i);
                 if let Some(rebound) = Self::rebound_arg_to_wrapped(&arg, &wrapped)
@@ -4092,6 +4121,8 @@ impl Optimizer {
             }
         }
         drop(_ctx_roots);
+        #[cfg(debug_assertions)]
+        audit_compile_arena(&ctx.arena, &ops, &ctx.live_synthetics, &ctx.inputargs);
         self.final_ctx = Some(ctx);
         drop(_emitted);
         Ok(ops)
@@ -4372,6 +4403,15 @@ impl Optimizer {
                 let result =
                     self.jump_to_preamble(&terminal_jump, target_tokens, optimized_ops, &mut ctx);
                 drop(ctx_here);
+                #[cfg(debug_assertions)]
+                if let Ok((ref result_ops, _)) = result {
+                    audit_compile_arena(
+                        &ctx.arena,
+                        result_ops,
+                        &ctx.live_synthetics,
+                        &ctx.inputargs,
+                    );
+                }
                 self.final_ctx = Some(ctx);
                 return result;
             }
@@ -4472,6 +4512,15 @@ impl Optimizer {
                         &mut ctx,
                     );
                     drop(ctx_tail);
+                    #[cfg(debug_assertions)]
+                    if let Ok((ref result_ops, _)) = result {
+                        audit_compile_arena(
+                            &ctx.arena,
+                            result_ops,
+                            &ctx.live_synthetics,
+                            &ctx.inputargs,
+                        );
+                    }
                     self.final_ctx = Some(ctx);
                     return result;
                 }
@@ -4481,6 +4530,8 @@ impl Optimizer {
                 result.append(&mut ctx.new_operations);
                 drop(result_pub);
                 drop(ctx_tail);
+                #[cfg(debug_assertions)]
+                audit_compile_arena(&ctx.arena, &result, &ctx.live_synthetics, &ctx.inputargs);
                 self.final_ctx = Some(ctx);
                 return Ok((result, false));
             }
@@ -4494,6 +4545,8 @@ impl Optimizer {
             result.append(&mut ctx.new_operations);
             drop(result_pub);
             drop(ctx_tail);
+            #[cfg(debug_assertions)]
+            audit_compile_arena(&ctx.arena, &result, &ctx.live_synthetics, &ctx.inputargs);
             self.final_ctx = Some(ctx);
             return Ok((result, false));
         }
@@ -4568,6 +4621,8 @@ impl Optimizer {
             Self::clean_optimization_info(&result);
             drop(result_pub);
             drop(ctx_tail);
+            #[cfg(debug_assertions)]
+            audit_compile_arena(&ctx.arena, &result, &ctx.live_synthetics, &ctx.inputargs);
             self.final_ctx = Some(ctx);
             return Ok((result, true));
         }
@@ -4602,6 +4657,8 @@ impl Optimizer {
             result.append(&mut ctx.new_operations);
             drop(result_pub);
             drop(ctx_tail);
+            #[cfg(debug_assertions)]
+            audit_compile_arena(&ctx.arena, &result, &ctx.live_synthetics, &ctx.inputargs);
             self.final_ctx = Some(ctx);
             return Ok((result, false));
         }
@@ -4626,6 +4683,10 @@ impl Optimizer {
             Ok((result, false))
         };
         drop(ctx_tail);
+        #[cfg(debug_assertions)]
+        if let Ok((ref result_ops, _)) = result {
+            audit_compile_arena(&ctx.arena, result_ops, &ctx.live_synthetics, &ctx.inputargs);
+        }
         self.final_ctx = Some(ctx);
         result
     }
