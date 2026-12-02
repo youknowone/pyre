@@ -18,6 +18,13 @@ pub trait JitWordRet {
     fn into_reg(self) -> Self::Reg;
 }
 
+/// A one-word GC handle temporarily rebuilt for a generated fnaddr adapter.
+/// Cell-ABI adapters use this to write the possibly-forwarded final word back
+/// without knowing the handle's representation.
+pub trait JitWordHandle: JitWordArg<Reg = i64> {
+    fn handle_word(&self) -> i64;
+}
+
 macro_rules! word_int {
     ($($t:ty),* $(,)?) => {
         $(
@@ -196,18 +203,9 @@ impl JitWordRet for crate::PyError {
     }
 }
 
-/// The residual word is the `PyErrorObject *`, which is the handle itself
-/// (the by-value dual of `JitWordRet for PyError`).  A `&PyError` /
-/// `&mut PyError` parameter borrows a handle rebuilt from the word; reading
-/// the word as `&*(word as *const PyError)` would take the object's
-/// `ob_type` for the handle.
-impl JitWordArg for crate::PyError {
-    type Reg = i64;
-
-    fn from_reg(reg: Self::Reg) -> Self {
-        crate::PyError(unsafe {
-            ::core::ptr::NonNull::new_unchecked(reg as usize as *mut pyre_object::PyObject)
-        })
+impl JitWordHandle for crate::PyError {
+    fn handle_word(&self) -> i64 {
+        self.0.as_ptr() as usize as i64
     }
 }
 
