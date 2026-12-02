@@ -583,9 +583,12 @@ impl VecScheduleState {
     /// Wraps the finished op into the canonical producer `OpRc` as it enters
     /// `oplist`, so a later `create_vec_op` whose args reference this op's
     /// position binds directly to this `Rc` (`Operand::from_bound_op`) rather
-    /// than minting a position-only `Operand::Box`.
-    pub fn append_to_oplist(&mut self, op: Op) {
-        self.oplist.push(OpRc::new(op));
+    /// than minting a position-only `Operand::Box`. The producer is adopted
+    /// into the compile arena, which owns it for the compile.
+    pub fn append_to_oplist(&mut self, op: Op, arena: &CompileArena) {
+        let rc = OpRc::new(op);
+        arena.adopt_op(&rc);
+        self.oplist.push(rc);
     }
 
     /// schedule.py: remember_args_in_vector — after creating a new
@@ -848,7 +851,7 @@ pub fn unpack_from_vector(
     let result = unpack_op.pos().get();
     // schedule.py: costmodel.record_vector_unpack
     state.costmodel.record_vector_unpack(is_float, index, count);
-    state.append_to_oplist(unpack_op);
+    state.append_to_oplist(unpack_op, arena);
     result
 }
 
@@ -1054,7 +1057,7 @@ pub fn pack_into_vector(
         arena,
     );
     let result = vecop.pos().get();
-    state.append_to_oplist(vecop);
+    state.append_to_oplist(vecop, arena);
     // schedule.py: record cost
     state.costmodel.record_vector_pack(is_float, 0, scount);
     result
@@ -1115,7 +1118,7 @@ pub fn crop_vector(
                 arena,
             );
             let result = signext_op.pos().get();
-            state.append_to_oplist(signext_op);
+            state.append_to_oplist(signext_op, arena);
             // schedule.py: record cost
             state
                 .costmodel
@@ -1204,7 +1207,7 @@ pub fn expand(
             state.invariant_oplist.push(OpRc::new(vecop));
             state.invariant_vector_vars.insert(vecop_pos);
         } else {
-            state.append_to_oplist(vecop);
+            state.append_to_oplist(vecop, arena);
         }
         state.record_expansion(&[arg], vecop_pos);
         args[index] = vecop_pos;
@@ -1255,7 +1258,7 @@ pub fn expand(
     if is_invariant {
         state.invariant_oplist.push(OpRc::new(vec_create));
     } else {
-        state.append_to_oplist(vec_create);
+        state.append_to_oplist(vec_create, arena);
     }
 
     // schedule.py: pack each member's arg into the vector
@@ -1282,7 +1285,7 @@ pub fn expand(
         if is_invariant {
             state.invariant_oplist.push(OpRc::new(pack_op));
         } else {
-            state.append_to_oplist(pack_op);
+            state.append_to_oplist(pack_op, arena);
         }
     }
 
@@ -1375,6 +1378,6 @@ pub fn turn_into_vector(
         prepare_fail_arguments(state, pack, ops, &mut vecop, arena);
     }
 
-    state.append_to_oplist(vecop);
+    state.append_to_oplist(vecop, arena);
     assert!(count >= 1); // schedule.py
 }

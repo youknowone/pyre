@@ -1458,7 +1458,7 @@ impl VectorizingOptimizerState {
                 // the already-emitted oplist (no position-only mint).
                 sched_state.rebind_op_args(&scalar_op);
                 seen.insert(scalar_op.pos().get());
-                sched_state.append_to_oplist(scalar_op);
+                sched_state.append_to_oplist(scalar_op, arena);
             }
         }
 
@@ -1501,7 +1501,18 @@ impl VectorizingOptimizerState {
         );
         // The guard-strengthened body is a fresh op list; wrap each into the
         // canonical producer `OpRc` as it re-enters the buffer.
-        loop_.operations = strengthened.into_iter().map(OpRc::new).collect();
+        // The strengthened ops may still name these producers.
+        for rc in &loop_.operations {
+            arena.adopt_op(rc);
+        }
+        loop_.operations = strengthened
+            .into_iter()
+            .map(|op| {
+                let rc = OpRc::new(op);
+                arena.adopt_op(&rc);
+                rc
+            })
+            .collect();
 
         // vector.py: re-schedule the trace to drop pure operations left
         // dead by guard strengthening (graph = DependencyGraph(loop);
@@ -1532,6 +1543,11 @@ impl VectorizingOptimizerState {
         // compiler; None here skips the descr/token wiring (faithful for the
         // currently-disconnected compile path). `label=false` matches RPython's
         // default (the vector.py call omits the `label` argument).
+        // `finaloplist` hands out copies; the ops in `loop_` stay the producers that
+        // the emitted args name, so the compile arena keeps them.
+        for rc in loop_.prefix.iter().chain(loop_.operations.iter()) {
+            arena.adopt_op(rc);
+        }
         let ops = loop_.finaloplist(None, false, false, &mut sched_state);
         Ok((ops, gso_consts))
     }
@@ -2134,7 +2150,7 @@ impl VectorizingOptimizerState {
                 // the already-emitted oplist (no position-only mint).
                 sched_state.rebind_op_args(&scalar_op);
                 seen.insert(scalar_op.pos().get());
-                sched_state.append_to_oplist(scalar_op);
+                sched_state.append_to_oplist(scalar_op, &ctx.arena);
             }
         }
 
@@ -2563,6 +2579,11 @@ impl VectorizingOptimizerState {
                     // `vectorized` is the full finaloplist — it already includes
                     // the label (or prefix_label) and the (possibly rewritten)
                     // jump, so do NOT also emit the original label/jump.
+                    // `finaloplist` hands out copies; the ops in `loop_` stay the producers that
+                    // the emitted args name, so the compile arena keeps them.
+                    for rc in loop_.prefix.iter().chain(loop_.operations.iter()) {
+                        ctx.arena.adopt_op(rc);
+                    }
                     for vop in vectorized {
                         ctx.emit(vop);
                     }
@@ -2997,6 +3018,73 @@ mod tests {
         let label_pos = result.iter().position(|op| op.opcode == OpCode::Label);
         let jump_pos = result.iter().rposition(|op| op.opcode == OpCode::Jump);
         assert!(matches!((label_pos, jump_pos), (Some(l), Some(j)) if l < j));
+    }
+
+    /// Streaming `OptVectorize` through the full optimizer: two independent
+    /// raw float loads feed float adds that store back. The vectorizer packs
+    /// those into Vec* ops whose args name the schedule-state producers; the
+    /// debug arena audit (inside `optimize_with_constants_and_inputs`) is the
+    /// regression check that those producers are compile-arena owned.
+    #[test]
+    fn streaming_vectorized_loop_producers_are_arena_owned() {
+        use crate::optimizeopt::optimizer::Optimizer;
+        use majit_ir::{Type, make_array_descr};
+
+        let i = OpRef::input_arg_int(0);
+        let src = OpRef::input_arg_int(1);
+        let dst0 = OpRef::input_arg_int(2);
+        let dst1 = OpRef::input_arg_int(3);
+        let descr = make_array_descr(0, 8, Type::Float);
+
+        // Two isomorphic copies of `dst[i] = src[i] + src[i]` so the streaming
+        // packer (`find_packable_groups`) forms load / add / store packs.
+        // Distinct dest pointers keep the stores independent (no WAW), so they
+        // pack instead of scalar-unpacking the add vector (which is unprofitable).
+        //  0: Label [i, src, dst0, dst1]
+        //  1: a0 = RawLoadF [src, i]
+        //  2: a1 = RawLoadF [src, i]
+        //  3: s0 = FloatAdd [a0, a0]
+        //  4: s1 = FloatAdd [a1, a1]
+        //  5: RawStore [dst0, i, s0]
+        //  6: RawStore [dst1, i, s1]
+        //  7: Jump [i, src, dst0, dst1]
+        let mut ops = vec![
+            Op::new(OpCode::Label, &[bx(i), bx(src), bx(dst0), bx(dst1)]),
+            Op::with_descr(OpCode::RawLoadF, &[bx(src), bx(i)], descr.clone()),
+            Op::with_descr(OpCode::RawLoadF, &[bx(src), bx(i)], descr.clone()),
+            Op::new(
+                OpCode::FloatAdd,
+                &[bx(OpRef::float_op(1)), bx(OpRef::float_op(1))],
+            ),
+            Op::new(
+                OpCode::FloatAdd,
+                &[bx(OpRef::float_op(2)), bx(OpRef::float_op(2))],
+            ),
+            Op::with_descr(
+                OpCode::RawStore,
+                &[bx(dst0), bx(i), bx(OpRef::float_op(3))],
+                descr.clone(),
+            ),
+            Op::with_descr(
+                OpCode::RawStore,
+                &[bx(dst1), bx(i), bx(OpRef::float_op(4))],
+                descr,
+            ),
+            Op::new(OpCode::Jump, &[bx(i), bx(src), bx(dst0), bx(dst1)]),
+        ];
+        assign_positions(&mut ops, 0);
+
+        let mut opt = Optimizer::new();
+        opt.add_pass(Box::new(VectorizingOptimizer::new()));
+        let result =
+            opt.optimize_with_constants_and_inputs(&ops, &mut majit_ir::ConstMap::default(), 1024);
+
+        assert!(
+            result
+                .iter()
+                .any(|op| format!("{:?}", op.opcode).starts_with("Vec")),
+            "streaming vectorizer must emit at least one Vec* op"
+        );
     }
 
     /// schedule.py + 718-732: a packed scalar result that is loop-carried by
