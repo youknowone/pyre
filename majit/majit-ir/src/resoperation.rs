@@ -1282,6 +1282,12 @@ struct OpInner {
     value: Op,
 }
 
+/// `strong` of a released slot in debug builds; any later handle use asserts.
+#[cfg(debug_assertions)]
+const RELEASED_STRONG: usize = usize::MAX;
+#[cfg(debug_assertions)]
+const RELEASE_QUARANTINE: usize = 1024;
+
 const OP_INNER_CHUNK: usize = 1024;
 
 struct OpInnerHeap {
@@ -1299,6 +1305,13 @@ static OP_INNER_HEAP: parking_lot::Mutex<OpInnerHeap> = parking_lot::Mutex::new(
 
 fn alloc_op_inner() -> std::ptr::NonNull<OpInner> {
     let mut heap = OP_INNER_HEAP.lock();
+    // Debug builds reuse a released slot only after `RELEASE_QUARANTINE` later
+    // releases, so a use of a released handle still sees `RELEASED_STRONG`.
+    #[cfg(debug_assertions)]
+    if heap.free.len() > RELEASE_QUARANTINE {
+        return heap.free.remove(0);
+    }
+    #[cfg(not(debug_assertions))]
     if let Some(p) = heap.free.pop() {
         return p;
     }
@@ -1479,6 +1492,11 @@ impl OpRc {
     pub unsafe fn from_raw(value: *const Op) -> Self {
         let offset = std::mem::offset_of!(OpInner, value);
         let inner = (value as usize).wrapping_sub(offset) as *mut OpInner;
+        #[cfg(debug_assertions)]
+        debug_assert!(
+            unsafe { (*inner).strong.get() != RELEASED_STRONG },
+            "use of a released Op"
+        );
         OpRc {
             ptr: unsafe { std::ptr::NonNull::new_unchecked(inner) },
         }
@@ -1497,6 +1515,11 @@ impl Clone for OpRc {
     #[inline]
     fn clone(&self) -> Self {
         let inner = unsafe { self.ptr.as_ref() };
+        #[cfg(debug_assertions)]
+        debug_assert!(
+            inner.strong.get() != RELEASED_STRONG,
+            "use of a released Op"
+        );
         inner.strong.set(inner.strong.get() + 1);
         OpRc { ptr: self.ptr }
     }
@@ -1506,6 +1529,11 @@ impl Drop for OpRc {
     #[inline]
     fn drop(&mut self) {
         let inner = unsafe { self.ptr.as_ref() };
+        #[cfg(debug_assertions)]
+        debug_assert!(
+            inner.strong.get() != RELEASED_STRONG,
+            "use of a released Op"
+        );
         let n = inner.strong.get() - 1;
         if n == 0 {
             release_op_inner(self.ptr);
@@ -1520,6 +1548,10 @@ impl Drop for OpRc {
 #[cold]
 #[inline(never)]
 fn release_op_inner(ptr: std::ptr::NonNull<OpInner>) {
+    #[cfg(debug_assertions)]
+    unsafe {
+        (*ptr.as_ptr()).strong.set(RELEASED_STRONG);
+    }
     unsafe {
         std::ptr::drop_in_place(&mut (*ptr.as_ptr()).value);
     }
@@ -8057,5 +8089,17 @@ mod tests {
             }
         });
         assert_eq!(pool.as_slice()[0].getref_base(), live);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn released_op_handle_use_asserts() {
+        let rc = OpRc::new(Op::new(OpCode::SameAsI, &[]));
+        let raw = OpRc::as_ptr(&rc);
+        drop(rc);
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            OpRc::increment_strong_count(raw)
+        }));
+        assert!(r.is_err());
     }
 }
