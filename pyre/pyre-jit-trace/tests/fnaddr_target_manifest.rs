@@ -28,6 +28,7 @@ fn target_decl_emits_adapter_and_absent_host_decl_is_skipped() {
             output: TyShape::Bool,
         }),
         decl_path: Some("pyre_object::portable".to_string()),
+        cell_args: Vec::new(),
     };
     let absent = SymbolicFnaddrTarget {
         path: "host_only".to_string(),
@@ -35,6 +36,7 @@ fn target_decl_emits_adapter_and_absent_host_decl_is_skipped() {
         exception_transformed: false,
         decl: None,
         decl_path: None,
+        cell_args: Vec::new(),
     };
     fnaddr_adapters::write_generated_fnaddr_adapters(
         directory.to_str().unwrap(),
