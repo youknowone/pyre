@@ -7937,15 +7937,6 @@ fn type_create_new_type(
         // not laid out as type objects.
         crate::typedef::check_user_subclass(crate::typedef::w_type(), w_metaclass())?;
 
-        // This is type.__new__'s own construction path. A different winning
-        // metaclass above received the original bases without a C3 pre-check.
-        unsafe {
-            crate::baseobjspace::validate_c3_mro(
-                pyre_object::gc_roots::shadow_stack_get(effective_bases_slot),
-                false,
-            )?
-        };
-
         let _dict_root = pyre_object::gc_roots::push_roots();
         let dict_root = pyre_object::gc_roots::shadow_stack_len();
         let class_ns = pyre_object::gc_roots::shadow_stack_get(class_ns_root);
@@ -8004,6 +7995,24 @@ fn type_create_new_type(
             let classcell = pyre_object::gc_roots::shadow_stack_get(classcell_root);
             unsafe { pyre_object::w_cell_set(classcell, w_type()) };
         }
+
+        // `_create_new_type` stores the class cell before
+        // `W_TypeObject.__init__`, whose MRO computation rejects a duplicate
+        // base, so the cell is bound when that TypeError is raised.
+        // [3.15-spec] PyPy's `W_TypeObject.__init__` also iterates `__slots__`
+        // (`create_all_slots`) after the cell is stored, so an iterator there
+        // sees a bound cell. `type_new_impl` (Objects/typeobject.c, v3.15.0)
+        // reads `__slots__` in `type_new_slots` before `type_new_set_classcell`,
+        // and checks duplicate bases in `PyType_Ready` after it. A run at
+        // v3.15.0 shows a `__slots__` iterator seeing an empty cell and the
+        // duplicate-base TypeError leaving it bound. The check therefore runs
+        // here, after `create_all_slots` and the cell binding.
+        unsafe {
+            crate::baseobjspace::validate_c3_mro(
+                pyre_object::gc_roots::shadow_stack_get(effective_bases_slot),
+                false,
+            )?
+        };
 
         // typeobject.py compute_mro — a custom metaclass `mro`
         // runs after the class cell is bound and before ready().
