@@ -404,7 +404,12 @@ pub(crate) fn w_memoryview_new_raw_window(address: usize, length: usize) -> PyOb
     use pyre_object::buffer::Buffer;
     use pyre_object::bufferview::BufferView;
     unsafe {
+        // Nursery header (`try_gc_alloc_nursery_raw`); pin it across
+        // `bufferview_alloc` the same way `w_memoryview_new_plain` does.
+        let _roots = pyre_object::gc_roots::push_roots();
         let mv = pyre_object::memoryview::w_memoryview_alloc_header(false, false);
+        let mv_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(mv);
         let view = BufferView::Simple {
             backing: Buffer::External {
                 w_obj: pyre_object::w_none(),
@@ -416,6 +421,7 @@ pub(crate) fn w_memoryview_new_raw_window(address: usize, length: usize) -> PyOb
             length: length as i64,
         };
         let view_ptr = pyre_object::memoryview::bufferview_alloc(view);
+        let mv = pyre_object::gc_roots::shadow_stack_get(mv_slot);
         pyre_object::memoryview::w_memoryview_set_view(mv, view_ptr);
         mv
     }
@@ -26512,11 +26518,24 @@ pub unsafe fn fileio_writebuf(
     }
 
     unsafe {
+        // Nursery memoryview (`try_gc_alloc_nursery_raw`) is the readinto
+        // window. `ctypes_buffer_view` pins its own copy and pops it, so
+        // this local would otherwise keep the pre-collection address
+        // (`lookup` then loads 0xaaaa… from the poisoned header).
+        let _roots = pyre_object::gc_roots::push_roots();
+        let obj_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(obj);
         if let Some(hooks) = crate::importing::optional_module_hooks()
-            && let Some((address, length)) = (hooks.mini_buffer_params)(obj)
+            && let Some((address, length)) =
+                (hooks.mini_buffer_params)(pyre_object::gc_roots::shadow_stack_get(obj_slot))
         {
-            return Ok((std::slice::from_raw_parts_mut(address, length), obj, false));
+            return Ok((
+                std::slice::from_raw_parts_mut(address, length),
+                pyre_object::gc_roots::shadow_stack_get(obj_slot),
+                false,
+            ));
         }
+        let obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
         if pyre_object::bytearrayobject::is_bytearray(obj) {
             return Ok((
                 pyre_object::bytearrayobject::w_bytearray_data_mut(obj),
@@ -26532,25 +26551,28 @@ pub unsafe fn fileio_writebuf(
             ));
         }
         #[cfg(all(any(unix, windows), not(feature = "sandbox")))]
-        if let Some(view) = pyre_object::buffer::external_buffer_view(obj) {
+        if let Some(view) = pyre_object::buffer::external_buffer_view(
+            pyre_object::gc_roots::shadow_stack_get(obj_slot),
+        ) {
             let (address, length, readonly) = view.map_err(crate::PyError::value_error)?;
             if !readonly {
                 return Ok((
                     std::slice::from_raw_parts_mut(address as *mut u8, length),
-                    obj,
+                    pyre_object::gc_roots::shadow_stack_get(obj_slot),
                     false,
                 ));
             }
         }
         if let Some(hooks) = crate::importing::optional_module_hooks()
             && let Some((backing, offset, length, _format, _itemsize, _shape)) =
-                (hooks.ctypes_buffer_view)(obj)
+                (hooks.ctypes_buffer_view)(pyre_object::gc_roots::shadow_stack_get(obj_slot))
         {
             let full = pyre_object::bytearrayobject::w_bytearray_data_mut(backing);
             if offset <= full.len() && length <= full.len() - offset {
                 return Ok((&mut full[offset..offset + length], backing, false));
             }
         }
+        let obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
         if pyre_object::memoryview::is_w_memoryview(obj) {
             memoryview_check_released(obj)?;
             if pyre_object::memoryview::w_memoryview_readonly(obj) || !memoryview_contiguity(obj).0
@@ -26559,7 +26581,9 @@ pub unsafe fn fileio_writebuf(
             }
             let view = pyre_object::memoryview::w_memoryview_view(obj);
             let Some(full) = view.backing().as_bytes_mut() else {
-                return Err(type_error(obj));
+                return Err(type_error(pyre_object::gc_roots::shadow_stack_get(
+                    obj_slot,
+                )));
             };
             let offset = view.offset() as usize;
             let length = pyre_object::memoryview::w_memoryview_length(obj) as usize;
@@ -26568,20 +26592,29 @@ pub unsafe fn fileio_writebuf(
                     "memoryview buffer is no longer valid",
                 ));
             }
-            return Ok((&mut full[offset..offset + length], obj, false));
+            return Ok((
+                &mut full[offset..offset + length],
+                pyre_object::gc_roots::shadow_stack_get(obj_slot),
+                false,
+            ));
         }
         // `space.acquire_writebuf`: a Python `__buffer__` or C exporter that
         // the arms above did not name is asked for a writable window the same
         // way `w_memoryview_new_with_flags` answers `memoryview()`.  A
         // read-only export becomes the argument TypeError, matching the
         // `w*` converter.
-        let python_slot = unsafe { memoryview_python_buffer_descr(obj) }.is_some();
+        let python_slot = unsafe {
+            memoryview_python_buffer_descr(pyre_object::gc_roots::shadow_stack_get(obj_slot))
+        }
+        .is_some();
         #[cfg(all(
             feature = "cpyext",
             not(feature = "sandbox"),
             any(target_os = "macos", target_os = "linux")
         ))]
-        let c_exporter = crate::cpyext::buffer::exports_buffer(obj);
+        let c_exporter = crate::cpyext::buffer::exports_buffer(
+            pyre_object::gc_roots::shadow_stack_get(obj_slot),
+        );
         #[cfg(not(all(
             feature = "cpyext",
             not(feature = "sandbox"),
@@ -26589,9 +26622,6 @@ pub unsafe fn fileio_writebuf(
         )))]
         let c_exporter = false;
         if python_slot || c_exporter {
-            let _roots = pyre_object::gc_roots::push_roots();
-            let obj_slot = pyre_object::gc_roots::shadow_stack_len();
-            let _ = pyre_object::gc_roots::pin_root(obj);
             match w_memoryview_new_with_flags(
                 pyre_object::gc_roots::shadow_stack_get(obj_slot),
                 0x0001,
@@ -26616,7 +26646,9 @@ pub unsafe fn fileio_writebuf(
                 }
             }
         }
-        Err(type_error(obj))
+        Err(type_error(pyre_object::gc_roots::shadow_stack_get(
+            obj_slot,
+        )))
     }
 }
 
