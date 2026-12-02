@@ -5971,7 +5971,6 @@ pub(crate) fn try_walker_specialize_newtuple<Sym: WalkSym>(
     )?;
     if !matches!(outcome, Some(DispatchOutcome::Continue)) {
         ctx.trace_ctx.cut_trace_with_snapshots(pre_body);
-        ctx.trace_ctx.heap_cache_mut().reset();
         return Ok(None);
     }
     // `setfield_gc` cached `value0` / `value1`. Stamp the pair when the walk
@@ -7135,7 +7134,6 @@ fn descend_named_cell_helper<Sym: WalkSym>(
                 eprintln!("[decline-why] {} pc={pc}", descent.decline_tag);
             }
             ctx.trace_ctx.cut_trace_with_snapshots(pre_fold_pos);
-            ctx.trace_ctx.heap_cache_mut().reset();
             return Ok(None);
         }
         Ok(pair) => pair,
@@ -7958,7 +7956,6 @@ fn try_walker_orthodox_list_getitem<Sym: WalkSym>(
 
     let Ok(nested_entry) = orthodox_helper_nested_entry(ctx, op_pc, HelperReturn::Converted) else {
         ctx.trace_ctx.cut_trace_with_snapshots(pre_fold_pos);
-        ctx.trace_ctx.heap_cache_mut().reset();
         return Ok(None);
     };
     // `perform_call` raises `ChangeFrame`; `finishframe` /
@@ -7989,7 +7986,6 @@ fn try_walker_orthodox_list_getitem<Sym: WalkSym>(
                 eprintln!("[decline-why] LIST-GETITEM-SUBWALK pc={pc}");
             }
             ctx.trace_ctx.cut_trace_with_snapshots(pre_fold_pos);
-            ctx.trace_ctx.heap_cache_mut().reset();
             Ok(None)
         }
         Ok((
@@ -8000,7 +7996,6 @@ fn try_walker_orthodox_list_getitem<Sym: WalkSym>(
         )) => Ok(Some(boxed)),
         Ok(_) => {
             ctx.trace_ctx.cut_trace_with_snapshots(pre_fold_pos);
-            ctx.trace_ctx.heap_cache_mut().reset();
             Ok(None)
         }
         Err(error) => Err(error),
@@ -8378,7 +8373,6 @@ fn run_prepared_orthodox_descent_cut<Sym: WalkSym>(
                 eprintln!("[decline-why] {} pc={pc}", descent.decline_tag);
             }
             ctx.trace_ctx.cut_trace_with_snapshots(pre_fold_pos);
-            ctx.trace_ctx.heap_cache_mut().reset();
             return Ok(None);
         }
         Ok(pair) => pair,
@@ -8609,7 +8603,6 @@ fn orthodox_descent_unit<Sym: WalkSym>(
         None => {
             if let Some(pos) = cut_guards {
                 ctx.trace_ctx.cut_trace_with_snapshots(pos);
-                ctx.trace_ctx.heap_cache_mut().reset();
             }
             Ok(None)
         }
@@ -8894,7 +8887,6 @@ pub(crate) fn try_walker_inline_float_slot<Sym: WalkSym>(
     )?;
     if outcome.is_none() {
         ctx.trace_ctx.cut_trace_with_snapshots(pre_fold_pos);
-        ctx.trace_ctx.heap_cache_mut().reset();
         return decline("descent declined");
     }
     if fbw_inline_diag_enabled() {
@@ -9109,7 +9101,6 @@ pub(crate) fn try_walker_inline_float_subclass_new<Sym: WalkSym>(
     let concrete = pyre_object::w_float_subclass_new(val);
     if concrete.is_null() {
         ctx.trace_ctx.cut_trace_with_snapshots(pre_fold_pos);
-        ctx.trace_ctx.heap_cache_mut().reset();
         return Ok(None);
     }
     let concrete = pyre_interpreter::typedef::tag_subclass_instance(concrete, cls);
@@ -9352,7 +9343,6 @@ pub(crate) fn try_walker_inline_int_slot<Sym: WalkSym>(
     )?;
     if outcome.is_none() {
         ctx.trace_ctx.cut_trace_with_snapshots(pre_fold_pos);
-        ctx.trace_ctx.heap_cache_mut().reset();
         return decline("descent declined");
     }
     if fbw_inline_diag_enabled() {
@@ -9496,7 +9486,6 @@ pub(crate) fn try_walker_inline_int_subclass_new<Sym: WalkSym>(
     let concrete = pyre_object::w_int_subclass_new(val);
     if concrete.is_null() {
         ctx.trace_ctx.cut_trace_with_snapshots(pre_fold_pos);
-        ctx.trace_ctx.heap_cache_mut().reset();
         return Ok(None);
     }
     let concrete = pyre_interpreter::typedef::tag_subclass_instance(concrete, cls);
@@ -9583,7 +9572,6 @@ fn try_walker_rewind_int_add<Sym: WalkSym>(
     )?;
     if outcome.is_none() {
         ctx.trace_ctx.cut_trace_with_snapshots(pre_fold_pos);
-        ctx.trace_ctx.heap_cache_mut().reset();
         return Ok(None);
     }
     Ok(outcome)
@@ -10456,7 +10444,6 @@ fn try_walker_orthodox_str_getitem<Sym: WalkSym>(
                 eprintln!("[decline-why] STR-GETITEM-SUBWALK pc={pc}");
             }
             ctx.trace_ctx.cut_trace_with_snapshots(pre_fold_pos);
-            ctx.trace_ctx.heap_cache_mut().reset();
             return Ok(None);
         }
         Err(error) => return Err(error),
@@ -10586,7 +10573,6 @@ fn try_walker_orthodox_bytes_getitem<Sym: WalkSym>(
                 eprintln!("[decline-why] BYTES-GETITEM-SUBWALK pc={pc}");
             }
             ctx.trace_ctx.cut_trace_with_snapshots(pre_fold_pos);
-            ctx.trace_ctx.heap_cache_mut().reset();
             return Ok(None);
         }
         Err(error) => return Err(error),
@@ -10622,7 +10608,6 @@ fn decline_frame_locals_getitem<Sym: WalkSym>(
     exc_before: (Option<OpRef>, ConcreteValue),
 ) -> Result<Option<()>, DispatchError> {
     ctx.trace_ctx.cut_trace_with_snapshots(pre_fold_pos);
-    ctx.trace_ctx.heap_cache_mut().reset();
     ctx.restore_last_exc_value(exc_before.0, exc_before.1);
     let _ = pyre_interpreter::call::take_call_error();
     Ok(None)
@@ -10742,7 +10727,6 @@ fn decline_frame_locals_setitem<Sym: WalkSym>(
     exc_before: (Option<OpRef>, ConcreteValue),
 ) -> Result<Option<()>, DispatchError> {
     ctx.trace_ctx.cut_trace_with_snapshots(pre_fold_pos);
-    ctx.trace_ctx.heap_cache_mut().reset();
     ctx.restore_last_exc_value(exc_before.0, exc_before.1);
     let _ = pyre_interpreter::call::take_call_error();
     Ok(None)
@@ -11649,7 +11633,6 @@ pub(crate) fn try_walker_specialize_builtin_getattr<Sym: WalkSym>(
             Some(()) => return Ok(Some(())),
             None => {
                 ctx.trace_ctx.cut_trace_with_snapshots(pre_emit_pos);
-                ctx.trace_ctx.heap_cache_mut().reset();
                 return Ok(None);
             }
         }
@@ -11657,7 +11640,6 @@ pub(crate) fn try_walker_specialize_builtin_getattr<Sym: WalkSym>(
 
     let Ok(name) = name.as_str() else {
         ctx.trace_ctx.cut_trace_with_snapshots(pre_emit_pos);
-        ctx.trace_ctx.heap_cache_mut().reset();
         return Ok(None);
     };
 
@@ -11673,7 +11655,6 @@ pub(crate) fn try_walker_specialize_builtin_getattr<Sym: WalkSym>(
     }
     if (try_walker_specialize_load_attr(ctx, op.pc, r_args[2], name, dst, 'r')?).is_none() {
         ctx.trace_ctx.cut_trace_with_snapshots(pre_emit_pos);
-        ctx.trace_ctx.heap_cache_mut().reset();
         return Ok(None);
     }
     Ok(Some(()))
@@ -11762,7 +11743,6 @@ pub(crate) fn try_walker_orthodox_range_new<Sym: WalkSym>(
         Some(DispatchOutcome::Continue) | Some(DispatchOutcome::SubRaise { .. }) => Ok(outcome),
         Some(_) => {
             ctx.trace_ctx.cut_trace_with_snapshots(pre_guard);
-            ctx.trace_ctx.heap_cache_mut().reset();
             Ok(None)
         }
         None => Ok(None),
@@ -12000,7 +11980,6 @@ fn zip_new_after_iterator_effects<Sym: WalkSym>(
         });
     }
     ctx.trace_ctx.cut_trace_with_snapshots(pre_guard);
-    ctx.trace_ctx.heap_cache_mut().reset();
     Ok(None)
 }
 
@@ -13887,7 +13866,6 @@ pub(crate) fn try_walker_specialize_sys_getframe<Sym: WalkSym>(
             .set_opref_concrete(raw, majit_ir::Value::Int(depth_value));
         if !raw.is_constant() {
             ctx.trace_ctx.cut_trace_with_snapshots(pre_emit_pos);
-            ctx.trace_ctx.heap_cache_mut().reset();
             decline!("depth unbox is not a trace constant");
         }
     }
@@ -13896,7 +13874,6 @@ pub(crate) fn try_walker_specialize_sys_getframe<Sym: WalkSym>(
         // carried independently of the virtualizable frame.
         let Some(ec_op) = walker_ensure_execution_context(ctx) else {
             ctx.trace_ctx.cut_trace_with_snapshots(pre_emit_pos);
-            ctx.trace_ctx.heap_cache_mut().reset();
             decline!("walker_ensure_execution_context is None");
         };
         // `f = ec.gettopframe_nohidden()` (`vm.py getframe`). When
@@ -14053,7 +14030,6 @@ pub(crate) fn try_walker_specialize_sys_getframe<Sym: WalkSym>(
             }
         {
             ctx.trace_ctx.cut_trace_with_snapshots(pre_emit_pos);
-            ctx.trace_ctx.heap_cache_mut().reset();
             decline!("hop pycode is not CODE_TYPE");
         }
         walker_guard_class(ctx, op.pc, code_op, code_type_addr)?;
@@ -15313,7 +15289,6 @@ pub(crate) fn try_walker_orthodox_float_call<Sym: WalkSym>(
         .is_none()
         {
             ctx.trace_ctx.cut_trace_with_snapshots(pre_cast);
-            ctx.trace_ctx.heap_cache_mut().reset();
             return Ok(None);
         }
     } else {
@@ -15351,7 +15326,6 @@ fn walker_complex_decline<Sym: WalkSym>(
     pre: majit_metainterp::recorder::TracePosition,
 ) -> Result<Option<()>, DispatchError> {
     ctx.trace_ctx.cut_trace_with_snapshots(pre);
-    ctx.trace_ctx.heap_cache_mut().reset();
     Ok(None)
 }
 
@@ -15615,7 +15589,6 @@ pub(crate) fn try_walker_orthodox_traceback_lineno<Sym: WalkSym>(
         Some(DispatchOutcome::Continue)
     ) {
         ctx.trace_ctx.cut_trace_with_snapshots(pre);
-        ctx.trace_ctx.heap_cache_mut().reset();
         return Ok(None);
     }
     Ok(Some(()))
@@ -15673,7 +15646,6 @@ pub(crate) fn try_walker_orthodox_frame_f_back<Sym: WalkSym>(
         Some(DispatchOutcome::Continue)
     ) {
         ctx.trace_ctx.cut_trace_with_snapshots(pre);
-        ctx.trace_ctx.heap_cache_mut().reset();
         return Ok(None);
     }
     Ok(Some(()))
@@ -15733,7 +15705,6 @@ pub(crate) fn try_walker_orthodox_frame_f_code<Sym: WalkSym>(
         Some(DispatchOutcome::Continue)
     ) {
         ctx.trace_ctx.cut_trace_with_snapshots(pre);
-        ctx.trace_ctx.heap_cache_mut().reset();
         return Ok(None);
     }
     Ok(Some(()))
@@ -16152,7 +16123,6 @@ pub(crate) fn try_walker_specialize_format_with_spec_int<Sym: WalkSym>(
     )?;
     if !matches!(outcome, Some(DispatchOutcome::Continue)) {
         ctx.trace_ctx.cut_trace_with_snapshots(pre_body);
-        ctx.trace_ctx.heap_cache_mut().reset();
         return Ok(None);
     }
     Ok(Some(()))
@@ -19758,7 +19728,6 @@ fn finish_recorded_list_setitem<Sym: WalkSym>(
         fbw_store_journal_pop();
         if let Some(pos) = pre_fold_pos {
             ctx.trace_ctx.cut_trace_with_snapshots(pos);
-            ctx.trace_ctx.heap_cache_mut().reset();
         }
         Ok(None)
     };
@@ -19914,7 +19883,6 @@ fn try_walker_orthodox_list_setitem<Sym: WalkSym>(
 
     let Ok(nested_entry) = orthodox_helper_nested_entry(ctx, op_pc, HelperReturn::Converted) else {
         ctx.trace_ctx.cut_trace_with_snapshots(pre_fold_pos);
-        ctx.trace_ctx.heap_cache_mut().reset();
         return Ok(None);
     };
     // Nested in an active `SubWalkDriver`, the yield would cut this prefix

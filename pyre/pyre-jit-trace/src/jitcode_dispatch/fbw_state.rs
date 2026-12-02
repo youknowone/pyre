@@ -2217,7 +2217,6 @@ pub(crate) fn fbw_foriter_apply_pending_unsupported_cut(
         );
     }
     trace_ctx.cut_trace_with_snapshots(pending.pre_fold_pos);
-    trace_ctx.heap_cache_mut().reset();
 }
 
 pub(crate) fn fbw_foriter_cut_pending_consume<Sym: WalkSym>(

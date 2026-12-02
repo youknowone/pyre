@@ -6739,7 +6739,6 @@ pub(crate) fn cut_declined_subwalk<Sym: WalkSym>(
     pre_fold_pos: majit_metainterp::recorder::TracePosition,
 ) {
     ctx.trace_ctx.cut_trace_with_snapshots(pre_fold_pos);
-    ctx.trace_ctx.heap_cache_mut().reset();
 }
 
 /// The point a builtin descent cuts back to, with the effect state it was
@@ -18596,7 +18595,6 @@ pub(crate) fn try_walker_specialize_instance_iter<Sym: WalkSym>(
                 });
             }
             ctx.trace_ctx.cut_trace_with_snapshots(pre_emit_pos);
-            ctx.trace_ctx.heap_cache_mut().reset();
             return Ok(None);
         }
     };
@@ -18768,7 +18766,6 @@ pub(crate) fn try_walker_specialize_instance_next<Sym: WalkSym>(
                 });
             }
             ctx.trace_ctx.cut_trace_with_snapshots(pre_emit_pos);
-            ctx.trace_ctx.heap_cache_mut().reset();
             return Ok(None);
         }
     };
@@ -20048,7 +20045,6 @@ fn residualize_generator_resume_foriter<Sym: WalkSym>(
     }
     fbw_durable_frame_rollback_one(live_generator_frame(frame_root) as usize);
     ctx.trace_ctx.cut_trace_with_snapshots(pre_emit_pos);
-    ctx.trace_ctx.heap_cache_mut().reset();
     Ok(None)
 }
 
@@ -21146,7 +21142,6 @@ fn walk_generator_resume<Sym: WalkSym>(
                     return Err(error);
                 }
                 ctx.trace_ctx.cut_trace_with_snapshots(pre_emit_pos);
-                ctx.trace_ctx.heap_cache_mut().reset();
                 return Ok(None);
             }
         }
@@ -21435,7 +21430,6 @@ fn walk_generator_resume<Sym: WalkSym>(
             }
             fbw_durable_frame_rollback_one(live_generator_frame(frame_root) as usize);
             ctx.trace_ctx.cut_trace_with_snapshots(pre_emit_pos);
-            ctx.trace_ctx.heap_cache_mut().reset();
             return Ok(None);
         }
     };
@@ -22572,7 +22566,6 @@ fn finish_compareop_ni_after_inline<Sym: WalkSym>(
         ctx.trace_ctx.cut_trace_with_snapshots(pre_fold_pos);
         ctx.trace_ctx
             .restore_virtualref_boxes(pre_fold_virtualrefs.clone());
-        ctx.trace_ctx.heap_cache_mut().reset();
         if !rewind_outermost {
             return descent;
         }
@@ -22609,7 +22602,6 @@ fn finish_compareop_ni_after_inline<Sym: WalkSym>(
                 fbw_effect_journal_rollback_since(journal_mark);
                 ctx.trace_ctx.cut_trace_with_snapshots(pre_fold_pos);
                 ctx.trace_ctx.restore_virtualref_boxes(pre_fold_virtualrefs);
-                ctx.trace_ctx.heap_cache_mut().reset();
                 return Ok(None);
             }
             return Err(DispatchError::callee_inline_unsupported(op.pc));
@@ -25218,16 +25210,12 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                             .exchange
                             .step_trace_position
                             .expect("residual sub-walk missed the parent step boundary");
+                        // The cut resets the heap cache: the preamble set
+                        // `_heapc_flags` on boxes that outlive it (a cut
+                        // GuardClass leaves `HF_KNOWN_CLASS`). A step that
+                        // suspends through a parked continuation records no
+                        // cut and keeps the cache.
                         trace_ctx.cut_trace_with_snapshots(position);
-                        // The cut preamble set `_heapc_flags` on boxes that
-                        // outlive it (a cut GuardClass leaves
-                        // `HF_KNOWN_CLASS`), and those flags sit on the
-                        // boxes, outside any `HeapCache` copy. Only
-                        // `heapcache.py` `HeapCache.reset` (`head_version`)
-                        // outdates them. A step that suspends through a
-                        // parked continuation records no cut and keeps the
-                        // cache.
-                        trace_ctx.heap_cache_mut().reset();
                     }
                     {
                         let frame = self
@@ -25589,7 +25577,6 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                             fbw_foriter_apply_pending_unsupported_cut(trace_ctx, pending);
                         } else if let Some(position) = step_pos {
                             trace_ctx.cut_trace_with_snapshots(position);
-                            trace_ctx.heap_cache_mut().reset();
                         }
                         let _ = return_pin;
                         // The cut above undid the journaled stores. An effect
@@ -25650,7 +25637,6 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                         && let Some(position) = parent.suspend_trace_position.take()
                     {
                         trace_ctx.cut_trace_with_snapshots(position);
-                        trace_ctx.heap_cache_mut().reset();
                     }
                     // `_get_opimpl_method` has already advanced the nested
                     // frame past an executed residual. Replaying this CALL
@@ -26887,7 +26873,6 @@ fn finish_user_binop_dunder_after_descent<Sym: WalkSym>(
         ctx.trace_ctx.cut_trace_with_snapshots(pre_fold_pos);
         ctx.trace_ctx
             .restore_virtualref_boxes(pre_fold_virtualrefs.clone());
-        ctx.trace_ctx.heap_cache_mut().reset();
         // A nested refuse belongs to the enclosing rewind region.
         // Residualizing this BINARY_OP would apply the commit, and the
         // outermost cut would then residualize the operator and apply it
@@ -26916,7 +26901,6 @@ fn finish_user_binop_dunder_after_descent<Sym: WalkSym>(
             fbw_effect_journal_rollback_since(journal_mark);
             ctx.trace_ctx.cut_trace_with_snapshots(pre_fold_pos);
             ctx.trace_ctx.restore_virtualref_boxes(pre_fold_virtualrefs);
-            ctx.trace_ctx.heap_cache_mut().reset();
             if fbw_inline_diag_enabled() {
                 eprintln!(
                     "[binop-inline-decline] pc={} why=callee inline of {}.{dunder} aborted: {err:?}",
@@ -27013,7 +26997,6 @@ fn finish_user_binop_dunder_after_descent<Sym: WalkSym>(
                 fbw_effect_journal_rollback_since(journal_mark);
                 ctx.trace_ctx.cut_trace_with_snapshots(pre_fold_pos);
                 ctx.trace_ctx.restore_virtualref_boxes(pre_fold_virtualrefs);
-                ctx.trace_ctx.heap_cache_mut().reset();
                 return Ok(None);
             }
             return Err(DispatchError::callee_inline_unsupported(op.pc));
@@ -27101,7 +27084,6 @@ fn finish_instance_iter_after_inline<Sym: WalkSym>(
             return Ok(Some((DispatchOutcome::Continue, op.next_pc)));
         }
         ctx.trace_ctx.cut_trace_with_snapshots(pre_emit_pos);
-        ctx.trace_ctx.heap_cache_mut().reset();
         return Ok(None);
     }
     Ok(Some((DispatchOutcome::Continue, op.next_pc)))
@@ -29123,7 +29105,6 @@ pub(crate) fn try_walker_inline_helper_reached_funccall<Sym: WalkSym>(
     else {
         if ctx.trace_ctx.get_trace_position() != pre {
             ctx.trace_ctx.cut_trace_with_snapshots(pre);
-            ctx.trace_ctx.heap_cache_mut().reset();
         }
         if fbw_inline_diag_enabled() {
             eprintln!(
@@ -29174,7 +29155,6 @@ pub(crate) fn try_walker_inline_helper_reached_funccall<Sym: WalkSym>(
     )?;
     if inlined.is_none() && ctx.trace_ctx.get_trace_position() != pre {
         ctx.trace_ctx.cut_trace_with_snapshots(pre);
-        ctx.trace_ctx.heap_cache_mut().reset();
     }
     if inlined.is_none() && fbw_inline_diag_enabled() {
         eprintln!(

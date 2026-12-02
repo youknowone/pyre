@@ -6006,23 +6006,9 @@ pub(crate) fn write_no_driver_finishframe_dest<Sym: WalkSym>(
     helper_blackhole_after_no_driver_finishframe(ctx, latch_pc, op_pc)
 }
 
-/// `finishframe` / `make_result_of_lastop` dest-write of a list-iter helper,
-/// then continue at `next_pc` (`MetaInterp._interpret`).
-pub(crate) fn continue_after_list_iter_next_dest<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    op_pc: usize,
-    next_pc: usize,
-    dst: usize,
-    dst_bank: char,
-    result: OpRef,
-) -> Result<(DispatchOutcome, usize), DispatchError> {
-    write_no_driver_finishframe_dest(ctx, op_pc, next_pc, dst, dst_bank, result)?;
-    Ok((DispatchOutcome::Continue, next_pc))
-}
-
-/// Dest-write of a range-iter helper result, then continue at `next_pc`
-/// (`MetaInterp._interpret`).
-pub(crate) fn continue_after_range_iter_next_dest<Sym: WalkSym>(
+/// `finishframe` / `make_result_of_lastop` dest-write of a helper result
+/// with no driver, then continue at `next_pc` (`MetaInterp._interpret`).
+pub(crate) fn continue_after_helper_result_dest<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     op_pc: usize,
     next_pc: usize,

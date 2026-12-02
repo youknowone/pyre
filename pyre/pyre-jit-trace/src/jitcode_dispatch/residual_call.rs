@@ -11357,7 +11357,7 @@ pub(crate) fn dispatch_residual_call_iRd_kind<Sym: WalkSym>(
         if let Some(item_op) = spec_gate(SpecFold::ForIterNext, || {
             try_walker_specialize_for_iter_next(ctx, op.pc, op.next_pc, &r_args, dst, dst_bank)
         })? {
-            return continue_after_range_iter_next_dest(
+            return continue_after_helper_result_dest(
                 ctx, op.pc, op.next_pc, dst, dst_bank, item_op,
             );
         }
@@ -11367,7 +11367,7 @@ pub(crate) fn dispatch_residual_call_iRd_kind<Sym: WalkSym>(
         if let Some(item_op) =
             try_walker_orthodox_list_iter_next(ctx, op.pc, op.next_pc, &r_args, dst, dst_bank)?
         {
-            return continue_after_list_iter_next_dest(
+            return continue_after_helper_result_dest(
                 ctx, op.pc, op.next_pc, dst, dst_bank, item_op,
             );
         }

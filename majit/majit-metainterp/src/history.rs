@@ -2546,6 +2546,13 @@ impl TraceCtx {
         if let Some(observer) = self.cut_observer {
             observer(&pos);
         }
+        // A rewind discards ops that filled the heap cache: a cut
+        // `GuardClass` or `GETFIELD` leaves its fact on a surviving box
+        // (`_heapc_flags`) or its result box in a field / array / length
+        // entry. `HeapCache.reset` bumps `head_version`, outdating both.
+        // `History.cut` (`cut_trace`) drops only a trailing JUMP / FINISH
+        // (`MetaInterp.compile_trace`) and keeps the cache.
+        self.heap_cache.reset();
     }
 
     /// pyjitpl.py `MetaInterp.replace_box(oldbox, newbox)` —
