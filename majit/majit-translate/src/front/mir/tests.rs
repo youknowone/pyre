@@ -12706,6 +12706,145 @@ fn number_string_parser_five_crate_strlen_is_not_unknown_receiver() {
     }
 }
 
+/// Five-crate `parse_digit_string`: Relaxed loads of
+/// `HOLDER.MINSIZE_STR2INT` / `HOLDER.STR2INT_LIMIT` are Signed
+/// getfield of the static (`rbigint.py` `LimitHolder` /
+/// `HOLDER = LimitHolder()`; `rclass.py` `InstanceRepr.getfield`).
+/// `holder_limit` has no upstream counterpart.
+#[test]
+#[ignore]
+fn parse_digit_string_five_crate_holder_fields_are_getfield() {
+    use crate::model::{CallTarget, OpKind, ValueType};
+    use crate::runtime_names::artifacts;
+    use crate::translator::rtyper::call_registry::CallRegistry;
+    use crate::translator::rtyper::flowspace_adapter::function_graph_to_flowspace;
+
+    let Some(rlib) = crate::test_support::load_ullbc_if_present(artifacts::MAJIT_RLIB_ULLBC) else {
+        return;
+    };
+    let Some(object) = crate::test_support::load_ullbc_if_present(artifacts::OBJECT_ULLBC) else {
+        return;
+    };
+    let Some(interpreter) =
+        crate::test_support::load_ullbc_if_present(artifacts::INTERPRETER_ULLBC)
+    else {
+        return;
+    };
+    let Some(module) = crate::test_support::load_ullbc_if_present(artifacts::MODULE_ULLBC) else {
+        return;
+    };
+    let Some(jit) = crate::test_support::load_ullbc_if_present(artifacts::JIT_ULLBC) else {
+        return;
+    };
+    // Production `jit_static_ref_addrs` `rbigint::HOLDER` (`bookkeeper.py`
+    // `immutablevalue`). Without the row the Global is a nullary Call.
+    let refs = [("rbigint::HOLDER", 0x1234_5678_i64)];
+    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
+        &[rlib, object, interpreter, module, jit],
+        crate::HostStaticAddrs {
+            refs: &refs,
+            ..Default::default()
+        },
+        &["rbigint"],
+        &["parse_digit_string", "_from_numberstring_parser"],
+    )
+    .expect("build five-crate parse_digit_string graphs");
+
+    fn named<'a>(
+        program: &'a crate::front::semantic::SemanticProgram,
+        leaf: &str,
+    ) -> &'a crate::front::semantic::SemanticFunction {
+        program
+            .functions
+            .iter()
+            .find(|function| {
+                function.name == leaf
+                    || function.call_segments.last().map(String::as_str) == Some(leaf)
+                    || function.harvest_segments.last().map(String::as_str) == Some(leaf)
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "{leaf} in five-crate program; candidates={:?}",
+                    program
+                        .functions
+                        .iter()
+                        .map(|function| (
+                            &function.module_path,
+                            &function.name,
+                            &function.call_segments
+                        ))
+                        .collect::<Vec<_>>()
+                )
+            })
+    }
+
+    fn residual_holder_or_atomic_load(segments: &[String]) -> bool {
+        segments.iter().any(|segment| segment == "holder_limit")
+            || (segments.last().map(String::as_str) == Some("load")
+                && segments.iter().any(|segment| segment.contains("AtomicI64")))
+    }
+
+    let parse = named(&program, "parse_digit_string");
+    let graph = parse.graph();
+    let mut minsize = false;
+    let mut str2int = false;
+    let mut residual = Vec::new();
+    for op in graph.blocks.iter().flat_map(|block| &block.operations) {
+        match &op.kind {
+            OpKind::FieldRead { field, ty, .. } => {
+                if field.name == "MINSIZE_STR2INT" {
+                    assert_eq!(
+                        *ty,
+                        ValueType::Int,
+                        "MINSIZE_STR2INT is Signed; graph={}",
+                        graph.dump()
+                    );
+                    minsize = true;
+                }
+                if field.name == "STR2INT_LIMIT" {
+                    assert_eq!(
+                        *ty,
+                        ValueType::Int,
+                        "STR2INT_LIMIT is Signed; graph={}",
+                        graph.dump()
+                    );
+                    str2int = true;
+                }
+            }
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if residual_holder_or_atomic_load(segments) => {
+                residual.push(segments.clone());
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        minsize && str2int && residual.is_empty(),
+        "parse_digit_string getfield MINSIZE_STR2INT/STR2INT_LIMIT, no holder_limit/AtomicI64::load; minsize={minsize} str2int={str2int} residual={residual:?} graph={}",
+        graph.dump()
+    );
+
+    let bk = std::rc::Rc::new(crate::annotator::bookkeeper::Bookkeeper::new());
+    bk.set_struct_fields(std::rc::Rc::new(program.struct_fields.clone()));
+    let registry = CallRegistry::new(bk);
+    let from_parser = named(&program, "_from_numberstring_parser");
+    for (label, function) in [
+        ("parse_digit_string", parse),
+        ("_from_numberstring_parser", from_parser),
+    ] {
+        if let Err(err) = function_graph_to_flowspace(function.graph(), &registry) {
+            let msg = err.to_string();
+            assert!(
+                !msg.contains("holder_limit") && !msg.contains("AtomicI64"),
+                "{label} two-phase annotate: {msg}; graph={}",
+                function.graph().dump()
+            );
+        }
+    }
+}
+
 #[test]
 fn absorb_struct_field_rows_replaces_empty_opaque_identity_rows() {
     use crate::front::semantic::StructFieldRegistry;

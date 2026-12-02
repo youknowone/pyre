@@ -84,11 +84,6 @@ pub static HOLDER: LimitHolder = LimitHolder {
     MINSIZE_STR2INT: std::sync::atomic::AtomicI64::new(4000),
 };
 
-#[inline]
-fn holder_limit(slot: &std::sync::atomic::AtomicI64) -> i64 {
-    slot.load(std::sync::atomic::Ordering::Relaxed)
-}
-
 // rbigint.py `@specialize.argtype(0) _mask_digit`.
 //
 // RPython emits one graph for every concrete argument type.  Keep those
@@ -1895,7 +1890,7 @@ impl RBigInt {
             debug_assert!(int_in_valid_range(otherint));
             return this.int_divmod(otherint);
         }
-        let div_limit = holder_limit(&HOLDER.DIV_LIMIT);
+        let div_limit = HOLDER.DIV_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
         if this.numdigits() * 10 > other.numdigits() * 12 && other.numdigits() > div_limit * 2 {
             let (div, modulo) = divmod_big(&this, &other)?;
             // The check's `mul` and `add` collect.
@@ -3976,7 +3971,7 @@ fn div2n1n(
 ) -> Result<(RBigInt, RBigInt), RBigIntError> {
     let a_container = live_rbigint(a_container);
     let b = live_rbigint(b);
-    if n_s <= holder_limit(&HOLDER.DIV_LIMIT) {
+    if n_s <= HOLDER.DIV_LIMIT.load(std::sync::atomic::Ordering::Relaxed) {
         let a = _extract_digits(&a_container, a_startindex, 2 * n_s);
         if a.get_sign() == 0 {
             return Ok((RBigInt::zero(), RBigInt::zero()));
@@ -4103,7 +4098,7 @@ fn _divmod_fast_pos(a: &RBigInt, b: &RBigInt) -> Result<(RBigInt, RBigInt), RBig
     if m < n {
         return Ok((RBigInt::zero(), a.translated_alias()));
     }
-    let mut new_n = SHIFT * holder_limit(&HOLDER.DIV_LIMIT);
+    let mut new_n = SHIFT * HOLDER.DIV_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
     while new_n < n {
         new_n <<= 1;
     }
@@ -5601,10 +5596,21 @@ pub fn parse_digit_string(parser: &mut NumberStringParser<'_>) -> Result<RBigInt
     if base >= 2 && (base & (base - 1)) == 0 {
         return parse_string_from_binary_base(parser);
     }
-    if base == 10 && parser.end - parser.start > holder_limit(&HOLDER.MINSIZE_STR2INT) {
+    if base == 10
+        && parser.end - parser.start
+            > HOLDER
+                .MINSIZE_STR2INT
+                .load(std::sync::atomic::Ordering::Relaxed)
+    {
         let (s, start, end) = parser._all_digits10()?;
-        let mut a =
-            _str_to_int_big_base10(s.as_ref(), start, end, holder_limit(&HOLDER.STR2INT_LIMIT))?;
+        let mut a = _str_to_int_big_base10(
+            s.as_ref(),
+            start,
+            end,
+            HOLDER
+                .STR2INT_LIMIT
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )?;
         a._set_sign(a.get_sign() * parser.sign);
         return Ok(a);
     }
@@ -7429,7 +7435,7 @@ mod tests {
 
     #[test]
     fn test_burnikel_ziegler_divmod_cutoff() {
-        let div_limit = holder_limit(&HOLDER.DIV_LIMIT);
+        let div_limit = HOLDER.DIV_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
         let divisor_digits = vec![MASK; (div_limit * 2 + 1) as usize];
         let divisor = RBigInt::new(&divisor_digits, 1, divisor_digits.len() as i64);
         let mut quotient_digits = [0_i64; 20];
