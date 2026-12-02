@@ -147,10 +147,14 @@ fn is_pyerror_adt(ty: &TyShape) -> bool {
     matches!(ty, TyShape::Adt { path, .. } if path == PYERROR_PATH)
 }
 
+/// `&PyError` / `&mut PyError`: the residual word is the instance, so the
+/// adapter rebuilds a local handle and passes a reference to it.
 fn pyerror_ref_mutability(ty: &TyShape) -> Option<bool> {
     match ty {
         TyShape::Ref {
-            mutable, pointee, ..
+            mutable,
+            sized: true,
+            pointee,
         } if is_pyerror_adt(pointee) => Some(*mutable),
         _ => None,
     }
@@ -321,9 +325,18 @@ fn emit_adapter(out: &mut String, adapter: &SelectedAdapter<'_>) {
         'f' => out.push_str(") -> f64 {\n"),
         _ => out.push_str(") {\n"),
     }
-    out.push_str(
-        "    ::pyre_interpreter::jit_word_adapter::JitWordRet::into_reg(unsafe {\n        ",
-    );
+    out.push_str("    ::pyre_interpreter::jit_word_adapter::JitWordRet::into_reg(unsafe {\n");
+    for (i, mutable) in adapter.handle_refs.iter().enumerate() {
+        let Some(mutable) = *mutable else {
+            continue;
+        };
+        let binding = if mutable { "let mut" } else { "let" };
+        let _ = write!(
+            out,
+            "        {binding} a{i}_h = unsafe {{ <::pyre_interpreter::error::PyError as ::pyre_interpreter::jit_word_adapter::JitWordArg>::from_reg(a{i}) }};\n",
+        );
+    }
+    out.push_str("        ");
     out.push_str(&adapter.rust_path);
     out.push('(');
     if adapter.arg_abi.is_empty() {
@@ -331,14 +344,20 @@ fn emit_adapter(out: &mut String, adapter: &SelectedAdapter<'_>) {
     } else {
         out.push('\n');
         for i in 0..adapter.arg_abi.len() {
-            // A `&PyError` parameter borrows a handle rebuilt from the word (`JitWordArg for PyError`).
-            match adapter.handle_refs.get(i) {
-                Some(&Some(true)) => out.push_str("            &mut "),
-                Some(&Some(false)) => out.push_str("            &"),
-                _ => out.push_str("            "),
+            match adapter.handle_refs.get(i).copied().flatten() {
+                Some(true) => {
+                    let _ = write!(out, "            &mut a{i}_h,\n");
+                }
+                Some(false) => {
+                    let _ = write!(out, "            &a{i}_h,\n");
+                }
+                None => {
+                    out.push_str(
+                        "            unsafe { ::pyre_interpreter::jit_word_adapter::JitWordArg::from_reg(a",
+                    );
+                    let _ = write!(out, "{i}) }},\n");
+                }
             }
-            out.push_str("unsafe { ::pyre_interpreter::jit_word_adapter::JitWordArg::from_reg(a");
-            let _ = write!(out, "{i}) }},\n");
         }
         out.push_str("        )");
     }
