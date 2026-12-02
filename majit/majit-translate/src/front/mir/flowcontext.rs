@@ -4177,6 +4177,25 @@ impl<'a> Lowering<'a> {
                 {
                     self.gc_mut_ref_params.insert(dest_local);
                 }
+                // `rtuple.py` `TupleRepr.getitem_internal`: a tuple item
+                // whose repr is a GC-reference cell yields that cell, not
+                // the tuple or the pointee. Preserve it across a local copy
+                // and the subsequent exclusive reborrow.
+                if let PlaceKind::Projection(inner, ProjectionElem::Tagged(field)) = &src.kind
+                    && field.get("Field").is_some()
+                    && tyref_is_tuple(&inner.ty, self.llbc)
+                    && tyref_gc_mut_ref_cell_root(
+                        &src.ty,
+                        self.llbc,
+                        self.tombstoned_leaves,
+                        self.gc_struct_ids,
+                        &self.raw_alloc_flavor_structs,
+                        self.struct_fields,
+                    )
+                    .is_some()
+                {
+                    self.gc_mut_ref_params.insert(dest_local);
+                }
             }
             Rvalue::Aggregate(_, operands)
                 if dest_is_gc_mut_ref_option
@@ -4191,9 +4210,7 @@ impl<'a> Lowering<'a> {
                 self.gc_mut_ref_option_params.insert(dest_local);
             }
             Rvalue::Ref { place, .. } => {
-                if let Some(cell) = deref_of_local(place)
-                    && self.gc_mut_ref_params.contains(&cell)
-                {
+                if self.reborrow_cell_param(place).is_some() {
                     self.gc_mut_ref_params.insert(dest_local);
                 }
             }
