@@ -126,6 +126,37 @@ impl ShortPreamble {
         self.ops.len()
     }
 
+    /// Adopt the boxes this short preamble names into a dedicated arena.
+    ///
+    /// `unroll.py` `finalize_short_preamble` / `shortpreamble.py`
+    /// `ShortPreambleBuilder.build_short_preamble` keep only this graph on
+    /// the token; the short JUMP has no target descr. Entries own their
+    /// `Op` values. One level only: each non-constant arg / fail-arg of
+    /// those ops, and the bound op / inputarg of `inputargs`,
+    /// `used_boxes`, and `jump_args`. The arena holds the producers they
+    /// name.
+    pub(crate) fn adopt_reachable(&mut self) {
+        self.arena = CompileArena::new();
+        for entry in &self.ops {
+            for arg in entry.op.args_slice() {
+                adopt_named_operand(&self.arena, arg);
+            }
+            if let Some(fail_args) = entry.op.guard_fail_args() {
+                for arg in fail_args {
+                    adopt_named_operand(&self.arena, arg);
+                }
+            }
+        }
+        for operand in self
+            .inputargs
+            .iter()
+            .chain(&self.used_boxes)
+            .chain(&self.jump_args)
+        {
+            adopt_named_operand(&self.arena, operand);
+        }
+    }
+
     pub fn walk_const_ptr_refs_mut(&mut self, visitor: &mut dyn FnMut(&mut GcRef)) {
         self.walk_const_ptr_holders_mut(visitor);
         if let Some(exported_state) = self.exported_state.as_mut() {
@@ -157,6 +188,17 @@ impl ShortPreamble {
         for info in self.inputarg_infos.iter_mut().flatten() {
             info.walk_const_ptr_refs_mut(visitor);
         }
+    }
+}
+
+fn adopt_named_operand(arena: &CompileArena, operand: &Operand) {
+    if operand.is_constant() || operand.is_none() {
+        return;
+    }
+    if let Some(op) = operand.bound_op() {
+        arena.adopt_op(&op);
+    } else if let Some(ia) = operand.bound_inputarg() {
+        arena.adopt_inputarg(&ia);
     }
 }
 

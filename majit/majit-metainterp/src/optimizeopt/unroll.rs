@@ -1785,7 +1785,12 @@ impl UnrollOptimizer {
             }
             initial_sp.inputarg_infos = infos;
         }
-        initial_sp.arena = Rc::clone(&opt_p2.arena);
+        // `unroll.py` `finalize_short_preamble` / `shortpreamble.py`
+        // `ShortPreambleBuilder.build_short_preamble`: the token holds
+        // only the short preamble's own graph. The compile arena's
+        // closing JUMP descr is this token, so cloning that arena here
+        // would cycle.
+        initial_sp.adopt_reachable();
         let opt_unroll = OptUnroll::new();
         let (target_token, short_preamble_producer) = opt_unroll.finalize_short_preamble(
             self.target_tokens.len() as u64,
@@ -4038,7 +4043,10 @@ impl OptUnroll {
                         && let Some(builder) = optimizer.short_preamble_producer.as_ref()
                     {
                         let mut sp = builder.build_short_preamble_struct();
-                        sp.arena = Rc::clone(&ctx.arena);
+                        // `shortpreamble.py` `ShortPreambleBuilder.build_short_preamble`:
+                        // the short JUMP has no target descr; do not store the
+                        // compile arena (its closing JUMP descr is this token).
+                        sp.adopt_reachable();
                         target_token.attrs().short_preamble = Some(sp);
                         // `history.TargetToken.short_preamble` is a traced GC
                         // field upstream, so this replacement invokes the
@@ -7379,6 +7387,59 @@ mod tests {
             unroll_opt.optimize_trace_with_constants_and_inputs(&ops, &mut constants, 2);
         // The optimizer processes the trace; result should not be empty
         assert!(!result.is_empty(), "optimize_trace should produce output");
+    }
+
+    #[test]
+    fn short_preamble_arena_is_not_the_compile_arena() {
+        // `unroll.py` `finalize_short_preamble` stores only the short
+        // preamble's own graph on the token. Cloning the compile arena
+        // onto `ShortPreamble` cycles through the closing JUMP descr.
+        let mut unroll_opt = UnrollOptimizer::new();
+        let i0 = rooted_inputarg_operand(Type::Int, 0);
+        let i1 = rooted_inputarg_operand(Type::Int, 1);
+        unroll_opt.trace_inputargs = vec![i0.clone(), i1.clone()];
+        let mut ops = vec![
+            Op::new(OpCode::IntAdd, &[i0.clone(), i1]),
+            Op::new(OpCode::Jump, &[i0]),
+        ];
+        assign_positions(&mut ops, 2);
+        let mut constants: majit_ir::ConstMap<majit_ir::Value> = majit_ir::ConstMap::default();
+        let (result, _) =
+            unroll_opt.optimize_trace_with_constants_and_inputs(&ops, &mut constants, 2);
+        assert!(!result.is_empty(), "optimize_trace should produce output");
+
+        let compile_arena = Rc::clone(
+            &unroll_opt
+                .final_exported_state
+                .as_ref()
+                .expect("peeled loop retains the compile arena on ExportedState")
+                .arena,
+        );
+        let token = unroll_opt
+            .target_tokens
+            .iter()
+            .rev()
+            .find(|t| t.attrs().short_preamble.is_some())
+            .expect("finalize_short_preamble stores a short preamble on the loop token")
+            .clone();
+        {
+            let attrs = token.attrs();
+            let sp = attrs
+                .short_preamble
+                .as_ref()
+                .expect("loop token carries a short preamble");
+            assert!(
+                !Rc::ptr_eq(&sp.arena, &compile_arena),
+                "short preamble must not hold the compile arena"
+            );
+        }
+        drop(result);
+        drop(unroll_opt);
+        assert_eq!(
+            Rc::strong_count(&compile_arena),
+            1,
+            "compile arena must not stay reachable from the token's short preamble"
+        );
     }
 
     #[test]
