@@ -1565,9 +1565,22 @@ fn trait_impl_projection_binding(v: &Value, llbc: &Llbc) -> Option<Value> {
     let impl_id = trait_impl_id(&resolved, llbc, 0)?;
     let generics = resolved.pointer("/kind/TraitImpl/generics")?;
     let (types, const_generics) = generic_args_lists(generics);
-    let mut binding = crate::front::mir::trait_impl_assoc_value(llbc, impl_id, &arr[1])?.clone();
-    substitute_type_vars(&mut binding, llbc, &types, &const_generics);
-    Some(binding)
+    let trait_refs = peel_generic_args(generics)
+        .get("trait_refs")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    // `trait_impl_assoc_value` returns `skip_binder.value`. Recreate that
+    // associated-item binder so the impl's variables are walked at depth 1
+    // (`Bound(1, i)`), and nested binders continue at depth 2, ... .
+    let mut bound = serde_json::json!({
+        "regions": [],
+        "skip_binder": crate::front::mir::trait_impl_assoc_value(llbc, impl_id, &arr[1])?.clone(),
+    });
+    substitute_type_vars(&mut bound, llbc, &types, &const_generics);
+    substitute_clauses(&mut bound, llbc, trait_refs);
+    bound.as_object_mut()?.remove("skip_binder")
 }
 
 /// Same shape as [`subst_vars`]: a function-level `Clause` is replaced in
@@ -3618,15 +3631,30 @@ mod tests {
     fn trait_impl_projection_substitutes_impl_generic_binding() {
         let i64_ty = json!({"Scalar": {"Integer": {"Signed": "I64"}}});
         let bool_ty = json!({"Scalar": "Bool"});
-        let type_var = json!({"TypeVar": {"Bound": [0, 0]}});
+        let impl_type_var = json!({"TypeVar": {"Bound": [1, 0]}});
         let wrapper_t = json!({
             "Adt": {
                 "id": 0,
                 "generics": {
                     "regions": [],
-                    "types": [type_var.clone()],
+                    "types": [{"TypeVar": {"Bound": [0, 0]}}],
                     "const_generics": [],
                     "trait_refs": []
+                }
+            }
+        });
+        let nested = json!({
+            "FnPtr": {
+                "binder": {
+                    "params": {
+                        "regions": [],
+                        "types": [],
+                        "const_generics": [],
+                        "trait_clauses": [],
+                        "outlives": [],
+                        "trait_type_constraints": []
+                    },
+                    "skip_binder": {"TypeVar": {"Bound": [2, 0]}}
                 }
             }
         });
@@ -3640,10 +3668,16 @@ mod tests {
                     "trait_refs": []
                 }
             },
-            "types": [{
-                "kind": {"TraitType": [0, 0]},
-                "skip_binder": {"value": type_var}
-            }],
+            "types": [
+                {
+                    "kind": {"TraitType": [0, 0]},
+                    "skip_binder": {"value": impl_type_var}
+                },
+                {
+                    "kind": {"TraitType": [0, 1]},
+                    "skip_binder": {"value": nested}
+                }
+            ],
             "implied_trait_refs": []
         });
         let file = json!({
@@ -3661,7 +3695,7 @@ mod tests {
         let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture");
         let empty_generics =
             json!({"regions": [], "types": [], "const_generics": [], "trait_refs": []});
-        let projection = |ty: &Value| {
+        let projection = |ty: &Value, assoc: u64| {
             json!({
                 "TraitType": [
                     {
@@ -3678,16 +3712,23 @@ mod tests {
                         },
                         "trait_decl_ref": {"skip_binder": {"id": 0}}
                     },
-                    0,
+                    assoc,
                     empty_generics
                 ]
             })
         };
-        let mut as_i64 = projection(&i64_ty);
+        let mut as_i64 = projection(&i64_ty, 0);
         normalize_trait_impl_projections(&mut as_i64, &llbc);
         assert_eq!(as_i64, i64_ty);
-        let mut as_bool = projection(&bool_ty);
+        let mut as_bool = projection(&bool_ty, 0);
         normalize_trait_impl_projections(&mut as_bool, &llbc);
         assert_eq!(as_bool, bool_ty);
+        let mut as_fnptr = projection(&i64_ty, 1);
+        normalize_trait_impl_projections(&mut as_fnptr, &llbc);
+        assert_eq!(
+            as_fnptr.pointer("/FnPtr/binder/skip_binder"),
+            Some(&i64_ty),
+            "{as_fnptr}"
+        );
     }
 }
