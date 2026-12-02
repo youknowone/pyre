@@ -190,13 +190,13 @@ pub(crate) fn try_walker_orthodox_truth<Sym: WalkSym>(
     if !ctx.is_authoritative_executor || dst_bank != 'i' {
         return Ok(None);
     }
-    if take_operator_residual_decline::<Sym>(op_pc) {
-        return Ok(None);
-    }
     let Some(obj) = walker_concrete_ref_object(ctx, operand) else {
         return Ok(None);
     };
     if unsafe { !pyre_object::is_exact_builtin_instance(obj) } {
+        return Ok(None);
+    }
+    if take_operator_residual_decline::<Sym>(op_pc) {
         return Ok(None);
     }
     try_walker_orthodox_descent(
@@ -6890,9 +6890,6 @@ pub(crate) fn try_walker_orthodox_binary_slice<Sym: WalkSym>(
     if !ctx.is_authoritative_executor || dst_bank != 'r' || r_args.len() != 3 {
         return Ok(None);
     }
-    if take_operator_residual_decline::<Sym>(op.pc) {
-        return Ok(None);
-    }
     let Some(obj) = walker_concrete_ref_object(ctx, r_args[0]) else {
         return Ok(None);
     };
@@ -6902,6 +6899,9 @@ pub(crate) fn try_walker_orthodox_binary_slice<Sym: WalkSym>(
     let Some(stop) = walker_concrete_ref_object(ctx, r_args[2]) else {
         return Ok(None);
     };
+    if take_operator_residual_decline::<Sym>(op.pc) {
+        return Ok(None);
+    }
     try_walker_orthodox_descent(
         ctx,
         op.pc,
@@ -6945,9 +6945,6 @@ pub(crate) fn try_walker_orthodox_empty_newlist<Sym: WalkSym>(
     if !ctx.is_authoritative_executor || dst_bank != 'r' || r_args.len() != 1 {
         return Ok(None);
     }
-    if take_operator_residual_decline::<Sym>(op_pc) {
-        return Ok(None);
-    }
     let arr = r_args[0];
     let Some(len_op) = ctx.trace_ctx.heapcache_arraylen(arr) else {
         return Ok(None);
@@ -6955,6 +6952,9 @@ pub(crate) fn try_walker_orthodox_empty_newlist<Sym: WalkSym>(
     match len_op.inline_const_to_value() {
         Some(majit_ir::Value::Int(0)) => {}
         _ => return Ok(None),
+    }
+    if take_operator_residual_decline::<Sym>(op_pc) {
+        return Ok(None);
     }
     try_walker_orthodox_descent(
         ctx,
@@ -7849,9 +7849,6 @@ pub(crate) fn try_walker_orthodox_unary_invert<Sym: WalkSym>(
     if !ctx.is_authoritative_executor || r_args.len() != 1 || dst_bank != 'r' {
         return Ok(None);
     }
-    if take_operator_residual_decline::<Sym>(op_pc) {
-        return Ok(None);
-    }
     let Some(obj) = walker_concrete_ref_object(ctx, r_args[0]) else {
         return Ok(None);
     };
@@ -7861,6 +7858,9 @@ pub(crate) fn try_walker_orthodox_unary_invert<Sym: WalkSym>(
             && !pyre_object::is_bool(obj)
     };
     if !admitted {
+        return Ok(None);
+    }
+    if take_operator_residual_decline::<Sym>(op_pc) {
         return Ok(None);
     }
     let x = unsafe { pyre_object::w_int_get_value(obj) };
@@ -8852,9 +8852,6 @@ pub(crate) fn try_walker_inline_float_slot<Sym: WalkSym>(
     if !ctx.is_authoritative_executor || dst_bank != 'r' || r_args.len() != 4 {
         return Ok(None);
     }
-    if take_operator_residual_decline::<Sym>(op.pc) {
-        return Ok(None);
-    }
     if call_self_slot_is_populated(ctx, r_args[1]) {
         return Ok(None);
     }
@@ -8908,6 +8905,9 @@ pub(crate) fn try_walker_inline_float_slot<Sym: WalkSym>(
     }
     if leaf.compare && (float_slot_int_widens(&left_kind) || float_slot_int_widens(&right_kind)) {
         return decline("int is not exact as float");
+    }
+    if take_operator_residual_decline::<Sym>(op.pc) {
+        return Ok(None);
     }
 
     let pre_fold_pos = ctx.trace_ctx.get_trace_position();
@@ -9299,9 +9299,6 @@ pub(crate) fn try_walker_inline_int_slot<Sym: WalkSym>(
     if !ctx.is_authoritative_executor || dst_bank != 'r' || r_args.len() != 4 {
         return Ok(None);
     }
-    if take_operator_residual_decline::<Sym>(op.pc) {
-        return Ok(None);
-    }
     if call_self_slot_is_populated(ctx, r_args[1]) {
         return Ok(None);
     }
@@ -9368,6 +9365,9 @@ pub(crate) fn try_walker_inline_int_slot<Sym: WalkSym>(
     };
     if overflows {
         return decline("overflow");
+    }
+    if take_operator_residual_decline::<Sym>(op.pc) {
+        return Ok(None);
     }
 
     let pre_fold_pos = ctx.trace_ctx.get_trace_position();
@@ -10708,14 +10708,14 @@ fn try_walker_orthodox_frame_locals_getitem<Sym: WalkSym>(
     if unsafe { (&*sym_ptr).jitcode().is_null() } {
         return Ok(None);
     }
+    let sym = unsafe { &*sym_ptr };
+    let Ok(nested_entry) = orthodox_helper_nested_entry(ctx, op_pc, HelperReturn::Converted) else {
+        return Ok(None);
+    };
     // BINARY_SUBSCR siblings (list/str/bytes getitem) do not apply to a
     // `FrameLocalsProxy`; taking the token here cannot starve them
     // (`try_walker_orthodox_compare_op` / CONTAINS).
     if take_operator_residual_decline::<Sym>(op_pc) {
-        return Ok(None);
-    }
-    let sym = unsafe { &*sym_ptr };
-    let Ok(nested_entry) = orthodox_helper_nested_entry(ctx, op_pc, HelperReturn::Converted) else {
         return Ok(None);
     };
 
@@ -10842,14 +10842,14 @@ fn try_walker_orthodox_frame_locals_setitem<Sym: WalkSym>(
     if unsafe { (&*sym_ptr).jitcode().is_null() } {
         return Ok(None);
     }
+    let sym = unsafe { &*sym_ptr };
+    let Ok(nested_entry) = orthodox_helper_nested_entry(ctx, op_pc, HelperReturn::Converted) else {
+        return Ok(None);
+    };
     // `try_walker_orthodox_list_setitem` is the STORE_SUBSCR sibling and
     // does not apply to a `FrameLocalsProxy`; it also does not take this
     // token (`take_completed_nested_subwalk` is its replay consume).
     if take_operator_residual_decline::<Sym>(op_pc) {
-        return Ok(None);
-    }
-    let sym = unsafe { &*sym_ptr };
-    let Ok(nested_entry) = orthodox_helper_nested_entry(ctx, op_pc, HelperReturn::Converted) else {
         return Ok(None);
     };
 
@@ -10953,9 +10953,6 @@ pub(crate) fn try_walker_orthodox_list_iter_next<Sym: WalkSym>(
     if unsafe { !pyre_object::is_list_iter(iter_obj) } {
         return Ok(None);
     }
-    if take_operator_residual_decline::<Sym>(op_pc) {
-        return Ok(None);
-    }
     let Some(jc_arc) = crate::jitcode_runtime::pathed_jitcode(
         "pyre_interpreter::baseobjspace::list_iter_descr_next",
     ) else {
@@ -10973,6 +10970,9 @@ pub(crate) fn try_walker_orthodox_list_iter_next<Sym: WalkSym>(
     }
     let sym = unsafe { &*sym_ptr };
     let Ok(nested_entry) = orthodox_helper_nested_entry(ctx, op_pc, HelperReturn::Converted) else {
+        return Ok(None);
+    };
+    if take_operator_residual_decline::<Sym>(op_pc) {
         return Ok(None);
     };
 
@@ -11755,9 +11755,6 @@ pub(crate) fn try_walker_orthodox_range_new<Sym: WalkSym>(
     if !ctx.is_authoritative_executor || !(3..=5).contains(&r_args.len()) {
         return Ok(None);
     }
-    if take_operator_residual_decline::<Sym>(op.pc) {
-        return Ok(None);
-    }
     let n_bounds = r_args.len() - 2;
     let arg_concretes = read_ref_var_list_concrete(code, op, 1, ctx);
     let (ConcreteValue::Ref(concrete_callable), ConcreteValue::Ref(null_or_self)) =
@@ -11801,6 +11798,9 @@ pub(crate) fn try_walker_orthodox_range_new<Sym: WalkSym>(
     else {
         return Ok(None);
     };
+    if take_operator_residual_decline::<Sym>(op.pc) {
+        return Ok(None);
+    }
 
     let pre_guard = ctx.trace_ctx.get_trace_position();
     walker_guard_fold_callable(ctx, op.pc, r_args[0], concrete_callable)?;
@@ -15310,9 +15310,6 @@ pub(crate) fn try_walker_orthodox_float_call<Sym: WalkSym>(
     r_args: &[OpRef],
     dst: usize,
 ) -> Result<Option<()>, DispatchError> {
-    if take_operator_residual_decline::<Sym>(op.pc) {
-        return Ok(None);
-    }
     let Some((concrete_callable, [arg_obj, _])) =
         plain_builtin_call_concretes(ctx, code, op, r_args, 1)
     else {
@@ -15343,6 +15340,9 @@ pub(crate) fn try_walker_orthodox_float_call<Sym: WalkSym>(
     let Ok(boxed_result) = boxed_result else {
         return Ok(None);
     };
+    if take_operator_residual_decline::<Sym>(op.pc) {
+        return Ok(None);
+    }
 
     walker_guard_fold_callable(ctx, op.pc, r_args[0], concrete_callable)?;
     let arg_op = r_args[2];
@@ -15460,9 +15460,6 @@ pub(crate) fn try_walker_orthodox_complex_call<Sym: WalkSym>(
     r_args: &[OpRef],
     dst: usize,
 ) -> Result<Option<()>, DispatchError> {
-    if take_operator_residual_decline::<Sym>(op.pc) {
-        return Ok(None);
-    }
     let Some((concrete_callable, [arg_obj, _])) =
         plain_builtin_call_concretes(ctx, code, op, r_args, 1)
     else {
@@ -15537,6 +15534,9 @@ pub(crate) fn try_walker_orthodox_complex_call<Sym: WalkSym>(
     let Some(plan) = plan else {
         return Ok(None);
     };
+    if take_operator_residual_decline::<Sym>(op.pc) {
+        return Ok(None);
+    }
 
     let pre = ctx.trace_ctx.get_trace_position();
     walker_guard_fold_callable(ctx, op.pc, r_args[0], concrete_callable)?;
@@ -15586,9 +15586,6 @@ pub(crate) fn try_walker_orthodox_complex_member<Sym: WalkSym>(
     if !ctx.is_authoritative_executor || dst_bank != 'r' {
         return Ok(None);
     }
-    if take_operator_residual_decline::<Sym>(op_pc) {
-        return Ok(None);
-    }
     let descent = match name {
         "real" => &COMPLEX_REAL_DESCENT,
         "imag" => &COMPLEX_IMAG_DESCENT,
@@ -15598,6 +15595,9 @@ pub(crate) fn try_walker_orthodox_complex_member<Sym: WalkSym>(
         return Ok(None);
     };
     if unsafe { !pyre_object::is_exact_type(concrete, &pyre_object::pyobject::COMPLEX_TYPE) } {
+        return Ok(None);
+    }
+    if take_operator_residual_decline::<Sym>(op_pc) {
         return Ok(None);
     }
     let pre = ctx.trace_ctx.get_trace_position();
@@ -15638,13 +15638,13 @@ pub(crate) fn try_walker_orthodox_traceback_lineno<Sym: WalkSym>(
     if !ctx.is_authoritative_executor || dst_bank != 'r' || name != "tb_lineno" {
         return Ok(None);
     }
-    if take_operator_residual_decline::<Sym>(op_pc) {
-        return Ok(None);
-    }
     let Some(concrete) = walker_concrete_ref_object(ctx, obj) else {
         return Ok(None);
     };
     if unsafe { !pyre_interpreter::pytraceback::is_pytraceback(concrete) } {
+        return Ok(None);
+    }
+    if take_operator_residual_decline::<Sym>(op_pc) {
         return Ok(None);
     }
     let pre = ctx.trace_ctx.get_trace_position();
@@ -15695,13 +15695,13 @@ pub(crate) fn try_walker_orthodox_frame_f_back<Sym: WalkSym>(
     if !ctx.is_authoritative_executor || dst_bank != 'r' || name != "f_back" {
         return Ok(None);
     }
-    if take_operator_residual_decline::<Sym>(op_pc) {
-        return Ok(None);
-    }
     let Some(concrete) = walker_concrete_ref_object(ctx, obj) else {
         return Ok(None);
     };
     if unsafe { (*concrete).ob_type } != &pyre_interpreter::pyframe::FRAME_TYPE {
+        return Ok(None);
+    }
+    if take_operator_residual_decline::<Sym>(op_pc) {
         return Ok(None);
     }
     let pre = ctx.trace_ctx.get_trace_position();
@@ -15754,13 +15754,13 @@ pub(crate) fn try_walker_orthodox_frame_f_code<Sym: WalkSym>(
     if !ctx.is_authoritative_executor || dst_bank != 'r' || name != "f_code" {
         return Ok(None);
     }
-    if take_operator_residual_decline::<Sym>(op_pc) {
-        return Ok(None);
-    }
     let Some(concrete) = walker_concrete_ref_object(ctx, obj) else {
         return Ok(None);
     };
     if unsafe { (*concrete).ob_type } != &pyre_interpreter::pyframe::FRAME_TYPE {
+        return Ok(None);
+    }
+    if take_operator_residual_decline::<Sym>(op_pc) {
         return Ok(None);
     }
     let pre = ctx.trace_ctx.get_trace_position();
@@ -15808,9 +15808,6 @@ pub(crate) fn try_walker_orthodox_str_call<Sym: WalkSym>(
     r_args: &[OpRef],
     dst: usize,
 ) -> Result<Option<()>, DispatchError> {
-    if take_operator_residual_decline::<Sym>(op.pc) {
-        return Ok(None);
-    }
     let Some((concrete_callable, [arg_obj, _])) =
         plain_builtin_call_concretes(ctx, code, op, r_args, 1)
     else {
@@ -15832,6 +15829,9 @@ pub(crate) fn try_walker_orthodox_str_call<Sym: WalkSym>(
             return Ok(None);
         }
     }
+    if take_operator_residual_decline::<Sym>(op.pc) {
+        return Ok(None);
+    }
 
     walker_guard_fold_callable(ctx, op.pc, r_args[0], concrete_callable)?;
     try_walker_orthodox_int_descr_str(ctx, op.pc, r_args[2], arg_obj, dst)
@@ -15849,12 +15849,12 @@ fn try_walker_orthodox_int_descr_str<Sym: WalkSym>(
     obj: pyre_object::PyObjectRef,
     dst: usize,
 ) -> Result<Option<()>, DispatchError> {
-    if take_operator_residual_decline::<Sym>(op_pc) {
-        return Ok(None);
-    }
     let Some(prep) = prepare_orthodox_descent(ctx, op_pc, &INT_DESCR_STR_DESCENT) else {
         return Ok(None);
     };
+    if take_operator_residual_decline::<Sym>(op_pc) {
+        return Ok(None);
+    }
     let pre_fold_pos = ctx.trace_ctx.get_trace_position();
     let int_type_addr = &pyre_object::pyobject::INT_TYPE as *const _ as i64;
     let int_typeobj = pyre_object::pyobject::get_instantiate(&pyre_object::pyobject::INT_TYPE);
@@ -16093,9 +16093,6 @@ pub(crate) fn try_walker_specialize_format_with_spec_int<Sym: WalkSym>(
     if r_args.len() != 2 {
         return Ok(None);
     }
-    if take_operator_residual_decline::<Sym>(op.pc) {
-        return Ok(None);
-    }
     let Some(concrete) = walker_concrete_ref_object(ctx, r_args[0]) else {
         return Ok(None);
     };
@@ -16130,24 +16127,29 @@ pub(crate) fn try_walker_specialize_format_with_spec_int<Sym: WalkSym>(
         }
         pyre_object::w_int_get_value(concrete)
     };
+    if parsed.width != 0 || parsed.forced_sign.is_some() {
+        let Some(jc) =
+            crate::jitcode_runtime::pathed_jitcode_cached(FORMAT_INT_DECIMAL_DESCENT.path)
+        else {
+            return Ok(None);
+        };
+        if jc.calldescr().arg_classes != "iriir" {
+            if fbw_debug_abort_enabled() {
+                eprintln!(
+                    "[decline-why] FORMAT-INT-DECIMAL-ARG-CLASSES pc={} classes={}",
+                    op.pc,
+                    jc.calldescr().arg_classes
+                );
+            }
+            return Ok(None);
+        }
+    }
+    if take_operator_residual_decline::<Sym>(op.pc) {
+        return Ok(None);
+    }
     walker_guard_stamped_ref_pin(ctx, op.pc, spec, concrete_spec)?;
     if parsed.width == 0 && parsed.forced_sign.is_none() {
         return try_walker_orthodox_int_descr_str(ctx, op.pc, value, concrete, dst);
-    }
-
-    let Some(jc) = crate::jitcode_runtime::pathed_jitcode_cached(FORMAT_INT_DECIMAL_DESCENT.path)
-    else {
-        return Ok(None);
-    };
-    if jc.calldescr().arg_classes != "iriir" {
-        if fbw_debug_abort_enabled() {
-            eprintln!(
-                "[decline-why] FORMAT-INT-DECIMAL-ARG-CLASSES pc={} classes={}",
-                op.pc,
-                jc.calldescr().arg_classes
-            );
-        }
-        return Ok(None);
     }
 
     let pre_body = ctx.trace_ctx.get_trace_position();
@@ -20123,9 +20125,6 @@ pub(crate) fn try_walker_orthodox_get_iter<Sym: WalkSym>(
     if !ctx.is_authoritative_executor || dst_bank != 'r' || r_args.len() != 1 {
         return Ok(None);
     }
-    if take_operator_residual_decline::<Sym>(op_pc) {
-        return Ok(None);
-    }
 
     let obj_op = r_args[0];
     let Some(obj) = walker_concrete_ref_object(ctx, obj_op) else {
@@ -20281,6 +20280,9 @@ fn run_get_iter_helper_descent<Sym: WalkSym>(
     else {
         return Ok(None);
     };
+    if take_operator_residual_decline::<Sym>(op_pc) {
+        return Ok(None);
+    }
     walker_guard_fold_class(ctx, op_pc, obj_op, type_addr)?;
     run_prepared_orthodox_descent(
         ctx,
@@ -20475,9 +20477,6 @@ fn try_walker_orthodox_for_iter_range_step_one<Sym: WalkSym>(
     _dst: usize,
     _dst_bank: char,
 ) -> Result<Option<OpRef>, DispatchError> {
-    if take_operator_residual_decline::<Sym>(op_pc) {
-        return Ok(None);
-    }
     let Some(jc_arc) = crate::jitcode_runtime::pathed_jitcode_cached(shape.next_path()) else {
         return Ok(None);
     };
@@ -20490,6 +20489,9 @@ fn try_walker_orthodox_for_iter_range_step_one<Sym: WalkSym>(
     };
     let sym = unsafe { &*sym_ptr };
     let Ok(nested_entry) = orthodox_helper_nested_entry(ctx, op_pc, HelperReturn::Converted) else {
+        return Ok(None);
+    };
+    if take_operator_residual_decline::<Sym>(op_pc) {
         return Ok(None);
     };
 
@@ -21231,9 +21233,6 @@ pub(crate) fn try_walker_descend_frame_get_w_globals<Sym: WalkSym>(
     if dst_bank != 'r' {
         return Ok(None);
     }
-    if take_operator_residual_decline::<Sym>(op_pc) {
-        return Ok(None);
-    }
     if ctx.trace_ctx.standard_virtualizable_box() != Some(frame_op) {
         return Ok(
             inlined_callee_frame_w_globals(ctx, op_pc, frame_op, dst, dst_bank)?
@@ -21257,6 +21256,9 @@ pub(crate) fn try_walker_descend_frame_get_w_globals<Sym: WalkSym>(
         return Ok(None);
     };
     if prep.body.code.is_empty() {
+        return Ok(None);
+    }
+    if take_operator_residual_decline::<Sym>(op_pc) {
         return Ok(None);
     }
     let frame_obj = frame_ptr as pyre_object::PyObjectRef;
@@ -21320,12 +21322,18 @@ fn inlined_callee_frame_w_globals<Sym: WalkSym>(
         } else if walker_debugdata_box_is_known_null(ctx.trace_ctx, cached) {
             false
         } else {
+            if take_operator_residual_decline::<Sym>(op_pc) {
+                return Ok(None);
+            }
             match establish_nullity_of_box(ctx, op_pc, cached)? {
                 Some(value) => value,
                 None => return Ok(None),
             }
         };
         if present {
+            if take_operator_residual_decline::<Sym>(op_pc) {
+                return Ok(None);
+            }
             let globals_op = crate::state::opimpl_getfield_gc_r(
                 ctx.trace_ctx,
                 cached,
@@ -21371,6 +21379,9 @@ fn inlined_callee_frame_w_globals<Sym: WalkSym>(
         if !matches {
             return Ok(None);
         }
+    }
+    if take_operator_residual_decline::<Sym>(op_pc) {
+        return Ok(None);
     }
 
     // `pycode_bits` and `w_globals` are raw words read off the frame. Every

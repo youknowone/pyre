@@ -2510,6 +2510,13 @@ impl TraceCtx {
 
     /// history.py: cut — restore recorder to a saved position.
     ///
+    /// Keeps the heap cache. Callers that only drop a trailing JUMP /
+    /// FINISH (`MetaInterp.compile_trace`) can leave cached field /
+    /// array / arraylen facts: those boxes still live. Callers that
+    /// discard a whole speculative walk and keep this `TraceCtx` must
+    /// `heap_cache_mut().reset()` after the cut, or a surviving object's
+    /// cache entry can name a box whose defining op was cut.
+    ///
     /// Does NOT truncate `self.snapshots` — matches the pre-
     /// `recorder::Trace::cut` behavior where snapshots grew monotonically
     /// even across rewinds. Downstream code only indexes new snapshot ids
@@ -2550,8 +2557,8 @@ impl TraceCtx {
         // `GuardClass` or `GETFIELD` leaves its fact on a surviving box
         // (`_heapc_flags`) or its result box in a field / array / length
         // entry. `HeapCache.reset` bumps `head_version`, outdating both.
-        // `History.cut` (`cut_trace`) drops only a trailing JUMP / FINISH
-        // (`MetaInterp.compile_trace`) and keeps the cache.
+        // `cut_trace` keeps the cache: trailing JUMP / FINISH trims do
+        // not drop defining ops a later reader still names.
         self.heap_cache.reset();
     }
 

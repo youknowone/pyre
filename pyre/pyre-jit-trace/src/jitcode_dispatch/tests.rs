@@ -25136,6 +25136,216 @@ fn dest_write_void_residual_subreturn_continues_at_next_pc() {
     reset_single_frame_blackhole();
 }
 
+/// A decline token parked for a frame-getter pc must survive a
+/// `complex_member` candidate that is not that getter (`name` is `f_code`,
+/// not `real`/`imag`). Before the take moved after the name check, the
+/// complex candidate consumed the token and `f_code` descended again.
+#[test]
+fn complex_member_candidate_does_not_consume_a_frame_getter_decline_token() {
+    let pc = 42usize;
+    let mut tc = fresh_trace_ctx();
+    let session = std::cell::RefCell::new(WalkSession::default());
+    let regs_r = RegisterBank::default();
+    let regs_i = RegisterBank::default();
+    let regs_f = RegisterBank::default();
+    let mut concrete_i: [ConcreteValue; 0] = [];
+    let descr_pool: Vec<DescrRef> = Vec::new();
+    let lookup = |_idx: usize| None;
+    let mut wc = WalkContext {
+        frame_state: WalkFrameState::new(WalkFrameStateData {
+            callee_shadow: None,
+            concrete_registers_r: ([]).to_vec(),
+            outer_active_boxes: Vec::new(),
+            ..Default::default()
+        }),
+        inline_callee_consts: None,
+        fbw_mode: test_fbw_mode(),
+        session: &session,
+        registers_r: &regs_r,
+        registers_i: &regs_i,
+        registers_f: &regs_f,
+        concrete_registers_i: &mut concrete_i,
+        descr_refs: &descr_pool,
+        raw_descrs: RawDescrPool::Global,
+        is_authoritative_executor: true,
+        trace_ctx: &mut tc,
+        is_top_level: true,
+        sub_jitcode_lookup: &lookup,
+        entry_py_pc: EntryPyPc::Py(0),
+        outer_resume_marker_jit_pc: Some(0),
+        outer_jitcode_index: test_outer_resume_jitcode_index(),
+        pending_guard_snapshot_error: None,
+        live_before_jit_pc: usize::MAX,
+        live_after_jit_pc: usize::MAX,
+    };
+    let (result, remaining) = super::inline_call::with_test_operator_residual_pc(pc, || {
+        try_walker_orthodox_complex_member(&mut wc, pc, OpRef::NONE, "f_code", 0, 'r')
+    });
+    assert!(
+        matches!(result, Ok(None)),
+        "f_code is not a complex member: {result:?}"
+    );
+    assert_eq!(
+        remaining,
+        Some(pc),
+        "the complex-member candidate must leave a frame-getter decline token"
+    );
+}
+
+/// Dest-write residual CALL whose child completes with `SwitchToBlackhole`:
+/// `MetaInterp._interpret` control transfers are not "the helper returned
+/// nothing". The outcome is CALL-replayed; `operator_residual_pc` stays unset.
+#[test]
+fn dest_write_residual_control_outcome_is_not_a_decline() {
+    let _clear = ClearKeepResidualNestedAbort;
+    let residual_byte = *insns_opname_to_byte()
+        .get("residual_call_ir_i/iIRd>i")
+        .expect("`residual_call_ir_i/iIRd>i` must be in insns table");
+    let void_ret = *insns_opname_to_byte()
+        .get("void_return/")
+        .expect("`void_return/` must be in insns table");
+    let inline_byte = *insns_opname_to_byte()
+        .get("inline_call_ir_v/dIR")
+        .expect("`inline_call_ir_v/dIR` must be in insns table");
+    let record_byte = *insns_opname_to_byte()
+        .get("record_exact_value_i/ii")
+        .expect("`record_exact_value_i/ii` must be in insns table");
+    let child_code: &'static [u8] = Box::leak(Box::new([record_byte, 0, 1]));
+    let mut parent_code = vec![residual_byte, 0, 2, 1, 2, 0, 0, 0, 3];
+    parent_code.extend(live());
+    parent_code.push(void_ret);
+    let parent_code: &'static [u8] = Box::leak(parent_code.into_boxed_slice());
+    let parent_index = install_named_helper_jitcode(
+        "dest_write_control_parent_helper",
+        parent_code.to_vec(),
+        [0_usize],
+        4,
+        1,
+    );
+    let child_index = install_named_helper_jitcode(
+        "dest_write_control_child_helper",
+        child_code.to_vec(),
+        [0_usize],
+        2,
+        0,
+    );
+    let child_body = SubJitCodeBody {
+        code: child_code,
+        num_regs_r: 0,
+        num_regs_i: 2,
+        num_regs_f: 0,
+        constants_i: &[],
+        constants_r: &[],
+        constants_f: &[],
+        jitcode_index: Some(child_index),
+    };
+    super::inline_call::arm_test_dest_write_residual_subraise(parent_index, child_body.clone());
+    let parent_body = SubJitCodeBody {
+        code: parent_code,
+        num_regs_r: 1,
+        num_regs_i: 4,
+        num_regs_f: 0,
+        constants_i: &[],
+        constants_r: &[],
+        constants_f: &[],
+        jitcode_index: Some(parent_index),
+    };
+    let lookup = {
+        let parent_body = parent_body.clone();
+        let child_body = child_body.clone();
+        move |idx: usize| match idx {
+            7 => Some(parent_body.clone()),
+            8 => Some(child_body.clone()),
+            _ => None,
+        }
+    };
+    let caller_code = [
+        inline_byte,
+        0x07,
+        0x00,
+        0x02,
+        0x00,
+        0x01,
+        0x01,
+        0x00,
+        void_ret,
+    ];
+    let mut tc = fresh_trace_ctx();
+    let regs_r = distinct_const_refs(&mut tc, 4);
+    let a = dummy_int_add_box(&mut tc);
+    let b = dummy_int_add_box(&mut tc);
+    let mut concrete_i = [
+        ConcreteValue::Int(0),
+        ConcreteValue::Int(0),
+        ConcreteValue::Int(0),
+        ConcreteValue::Int(0),
+    ];
+    let regs_i = [a, b, a, a];
+    tc.clear_merge_points();
+    fbw_store_journal_reset();
+    reset_single_frame_blackhole();
+    let mut descr_pool: Vec<DescrRef> = (0..16).map(|i| make_fail_descr(1 + i)).collect();
+    descr_pool[7] = make_jitcode_descr(7);
+    descr_pool[8] = make_jitcode_descr(8);
+    let session = std::cell::RefCell::new(WalkSession::default());
+    let (_direct_before, replay_before) = super::subwalk_resume_counts_this_thread();
+    let mut wc = WalkContext {
+        frame_state: WalkFrameState::new(WalkFrameStateData {
+            callee_shadow: None,
+            concrete_registers_r: ([]).to_vec(),
+            outer_active_boxes: Vec::new(),
+            ..Default::default()
+        }),
+        inline_callee_consts: None,
+        fbw_mode: FbwWalkMode {
+            transparent_helper_subwalk: true,
+            transparent_helper_effects_at_entry: Some(0),
+            ..test_fbw_mode()
+        },
+        session: &session,
+        registers_r: &RegisterBank::new(regs_r.iter().copied()),
+        registers_i: &RegisterBank::new(regs_i.iter().copied()),
+        registers_f: &RegisterBank::default(),
+        concrete_registers_i: &mut concrete_i,
+        descr_refs: &descr_pool,
+        raw_descrs: RawDescrPool::Global,
+        is_authoritative_executor: true,
+        trace_ctx: &mut tc,
+        is_top_level: true,
+        sub_jitcode_lookup: &lookup,
+        entry_py_pc: EntryPyPc::Py(0),
+        outer_resume_marker_jit_pc: Some(0),
+        outer_jitcode_index: test_outer_resume_jitcode_index(),
+        pending_guard_snapshot_error: None,
+        live_before_jit_pc: usize::MAX,
+        live_after_jit_pc: usize::MAX,
+    };
+    fbw_finish_payload_reset();
+    let result = walk(&caller_code, 0, &mut wc);
+    let (_direct_after, replay_after) = super::subwalk_resume_counts_this_thread();
+    drop(wc);
+    assert!(
+        matches!(
+            result,
+            Ok((
+                DispatchOutcome::SwitchToBlackhole {
+                    reason: majit_metainterp::counters::ABORT_BAD_LOOP,
+                    raising_exception: false,
+                },
+                _
+            ))
+        ),
+        "a dest-write residual must deliver SwitchToBlackhole, not residualize: {result:?}"
+    );
+    assert!(
+        replay_after > replay_before,
+        "a non-return control outcome must CALL-replay, not set operator_residual_pc: \
+         {replay_before} → {replay_after}"
+    );
+    fbw_store_journal_reset();
+    reset_single_frame_blackhole();
+}
+
 /// In-place dest-write getitem (`try_walker_orthodox_bytes_getitem`) whose
 /// helper `raise/r`s: `MetaInterp.finishframe_exception` keeps the raise as
 /// the CALL outcome. The helper body stays in the trace; the CALL is not
