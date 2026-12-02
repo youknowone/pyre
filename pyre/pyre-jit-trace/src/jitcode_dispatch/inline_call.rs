@@ -14349,13 +14349,13 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
                 suspend_trace_position: None,
                 effects_at_call: None,
                 heap_writing_at_call: None,
-                iter_checkpoint_at_call: None,
                 send_ex_caller: None,
                 pending_generator_bind: None,
                 portal_jd_no: None,
                 pending_raise: None,
                 protocol_cont: None,
                 resolved_tail: Some(resolved_tail),
+                resume_residual_by_dest_write: false,
             };
             match yield_pending_subwalk_frame(ctx, frame, op.pc, true)? {}
         }
@@ -23984,53 +23984,6 @@ impl Drop for HelperLiveGuard<'_> {
     }
 }
 
-/// Pre-call list/range iterator cursor, parked with the nested helper
-/// result so replay does not re-sample after the child advanced
-/// (`MetaInterp._interpret` / `make_result_of_lastop`).
-pub(crate) struct CallEntryIterCheckpoint {
-    pub kind: CallEntryIterKind,
-    pub journal_mark: FbwEffectJournalMark,
-    seq_before: usize,
-    seq_pin: Option<majit_gc::shadow_stack::OwnerRootGuard>,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum CallEntryIterKind {
-    List { index_before: isize },
-    Range { current: i64, remaining: i64 },
-}
-
-impl CallEntryIterCheckpoint {
-    pub(crate) fn list(
-        index_before: isize,
-        seq_before: pyre_object::PyObjectRef,
-        journal_mark: FbwEffectJournalMark,
-    ) -> Self {
-        Self {
-            kind: CallEntryIterKind::List { index_before },
-            journal_mark,
-            seq_before: seq_before as usize,
-            seq_pin: residual_call::owner_root_if_gc(seq_before as usize),
-        }
-    }
-
-    pub(crate) fn range(current: i64, remaining: i64, journal_mark: FbwEffectJournalMark) -> Self {
-        Self {
-            kind: CallEntryIterKind::Range { current, remaining },
-            journal_mark,
-            seq_before: 0,
-            seq_pin: None,
-        }
-    }
-
-    pub(crate) fn seq_before(&self) -> pyre_object::PyObjectRef {
-        self.seq_pin
-            .as_ref()
-            .map(|pin| pin.get().0 as pyre_object::PyObjectRef)
-            .unwrap_or(self.seq_before as pyre_object::PyObjectRef)
-    }
-}
-
 /// `ExecutionContext.enter` / `leave` for a portal Python frame the helper
 /// residual yielded onto the explicit driver (`MetaInterp.perform_call`).
 /// Enter records IR, so it waits for the first `drive` — a residual CALL
@@ -24114,10 +24067,6 @@ struct SubWalkFrame<'a, Sym: WalkSym> {
     /// [`fbw_heap_writing_effect_count`] at that same CALL
     /// (`InlineFrame::entry_heap_writing_effects`).
     heap_writing_at_call: Option<usize>,
-    /// List/range cursor sampled at this CALL, before the nested helper ran.
-    /// Copied onto [`CompletedSubWalk`] so replay does not re-sample
-    /// (`MetaInterp._interpret` / `make_result_of_lastop`).
-    iter_checkpoint_at_call: Option<CallEntryIterCheckpoint>,
     /// FOR_ITER caller and residual dest captured before a nested generator
     /// body. The driver binds at pop (`_send_ex`) and skips CALL replay.
     send_ex_caller: Option<ParkedSendExCaller>,
@@ -24138,6 +24087,10 @@ struct SubWalkFrame<'a, Sym: WalkSym> {
     /// (`perform_call` / `ChangeFrame`). `finishframe` /
     /// `make_result_of_lastop` run from this at pop.
     resolved_tail: Option<ResolvedCallTailState<'a>>,
+    /// Residual CALL dest-write resume (`resume_residual_caller_by_dest_write`)
+    /// when the step also kept its recordings. Copied from the exchange at
+    /// `SubWalkSuspended`.
+    resume_residual_by_dest_write: bool,
 }
 
 struct PendingSubReturn {
@@ -24248,7 +24201,8 @@ impl<'a, Sym: WalkSym> SubWalkFrame<'a, Sym> {
                 published_raise = Some(DispatchOutcome::SubRaise { exc, exc_concrete });
                 None
             } else {
-                let applied = match finish_inline_callee_return(&mut walk_ctx, pending.result) {
+                let written = finish_inline_callee_return(&mut walk_ctx, pending.result);
+                let applied = match written {
                     Some(value) => super::residual_call::write_residual_call_result_to_dst(
                         &mut walk_ctx,
                         pending.caller_pc,
@@ -24267,7 +24221,24 @@ impl<'a, Sym: WalkSym> SubWalkFrame<'a, Sym> {
                         counts.set((direct + 1, replay));
                     });
                     finishframe_error_pc = Some(pending.caller_pc);
-                    None
+                    if let Some(value) = written {
+                        let owner = InflightForiterOwner::current(self.session);
+                        if fbw_foriter_has_pending_helper_consume(owner, pending.caller_pc) {
+                            match fbw_foriter_finish_helper_consume(
+                                &mut walk_ctx,
+                                pending.caller_pc,
+                                value,
+                                true,
+                            ) {
+                                Ok(_) => None,
+                                Err(error) => Some(error),
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
                 } else {
                     Some(DispatchError::UnexpectedVoidSubReturn {
                         pc: pending.caller_pc,
@@ -24358,14 +24329,25 @@ impl<'a, Sym: WalkSym> SubWalkFrame<'a, Sym> {
     }
 }
 
-/// Dest of an `inline_call_*` at `caller_pc`. Residual calls stay on
-/// the replay path so a cut specialize preamble is recorded again.
-fn inline_call_subreturn_dst(code: &[u8], caller_pc: usize) -> Option<(char, usize, usize)> {
+/// Dest of an `inline_call_*` at `caller_pc`, or of a `residual_call_*`
+/// whose step kept its recordings and opted into dest-write resume.
+fn inline_call_subreturn_dst(
+    code: &[u8],
+    caller_pc: usize,
+    residual_dest_write: bool,
+) -> Option<(char, usize, usize)> {
     let op = crate::jitcode_runtime::decode_op_at(code, caller_pc)?;
-    if !op.opname.starts_with("inline_call_") {
-        return None;
+    if op.opname.starts_with("inline_call_") {
+        return call_opcode_result_dst(code, caller_pc);
     }
-    call_opcode_result_dst(code, caller_pc)
+    if residual_dest_write && op.opname.starts_with("residual_call_") {
+        let (bank, dst, next_pc) = call_opcode_result_dst(code, caller_pc)?;
+        if bank == 'v' {
+            return None;
+        }
+        return Some((bank, dst, next_pc));
+    }
+    None
 }
 
 /// Dest bank, dest register, and the pc after a CALL-family opcode.
@@ -24392,8 +24374,6 @@ struct CompletedSubWalk {
     /// Pin of the child's `PyFrame` taken before `pop_frame`. After RETURN
     /// `gen.frame` may be None; `InlineConcreteFrameGuard` drops on pop.
     frame_pin: Option<majit_gc::shadow_stack::OwnerRootGuard>,
-    /// Pre-call list/range iterator cursor, if this CALL sampled one.
-    iter_checkpoint: Option<CallEntryIterCheckpoint>,
     /// Pre-body FOR_ITER caller for a generator-resume child, if this CALL
     /// captured one.
     send_ex_caller_parent: Option<InlineParentFrame>,
@@ -24431,19 +24411,20 @@ struct SubWalkExchange<'a, Sym: WalkSym> {
     ancestor_frames: *const SubWalkFrame<'a, Sym>,
     ancestor_len: usize,
     active_caller_pc: usize,
-    /// List/range cursor sampled at the current CALL, before the nested
-    /// helper ran. Copied onto the paused parent at `SubWalkSuspended`.
-    step_iter_checkpoint: Option<CallEntryIterCheckpoint>,
     /// FOR_ITER caller captured before a nested generator body. Copied onto
     /// the paused parent at `SubWalkSuspended`.
     step_send_ex_caller: Option<ParkedSendExCaller>,
     /// Protocol tail captured before a nested protocol dunder body.
     /// Copied onto the paused parent at `SubWalkSuspended` (`park_send_ex_caller`).
     step_protocol_cont: Option<ParkedProtocolCont<'a>>,
-    /// COMPARE_OP / BINARY_OP pc that a parked route residualized
-    /// (`do_residual_call`). The next walk of that opcode skips the
-    /// speculative dunder (`take_operator_residual_decline`).
+    /// Opcode pc that a parked route residualized (`do_residual_call`).
+    /// The next walk of that opcode skips the parked specialization
+    /// (`take_operator_residual_decline`).
     operator_residual_pc: Option<usize>,
+    /// Residual CALL dest-write resume, set by
+    /// [`resume_residual_caller_by_dest_write`]. Copied onto the paused
+    /// parent at `SubWalkSuspended` when the preamble is not marked for cut.
+    resume_residual_by_dest_write: bool,
 }
 
 struct SubWalkDriver<'a, Sym: WalkSym> {
@@ -24476,10 +24457,10 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                 ancestor_frames: std::ptr::null(),
                 ancestor_len: 0,
                 active_caller_pc: 0,
-                step_iter_checkpoint: None,
                 step_send_ex_caller: None,
                 step_protocol_cont: None,
                 operator_residual_pc: None,
+                resume_residual_by_dest_write: false,
             },
         };
         driver.push_frame(root);
@@ -25067,7 +25048,6 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
             class_of_last_exc_is_const: helper_class_state,
             generator_resume: None,
             frame_pin: None,
-            iter_checkpoint: None,
             send_ex_caller_parent: None,
         }];
         self.exchange.completed_cursor = 0;
@@ -25200,6 +25180,8 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                     // (`emit_wrapper_args_array` then `run_sub_jitcode_walk`)
                     // still names those boxes; skip the cut the way
                     // `keep_residual_recordings_across_suspend` does.
+                    let resume_residual_by_dest_write = self.exchange.resume_residual_by_dest_write
+                        && !self.exchange.cut_residual_preamble;
                     if std::mem::take(&mut self.exchange.cut_residual_preamble) {
                         let position = self
                             .exchange
@@ -25238,10 +25220,7 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                         // refuse replay after an effect this step applied.
                         frame.effects_at_call = Some(self.exchange.step_effect_count);
                         frame.heap_writing_at_call = Some(self.exchange.step_heap_writing);
-                        if frame.iter_checkpoint_at_call.is_none() {
-                            frame.iter_checkpoint_at_call =
-                                self.exchange.step_iter_checkpoint.take();
-                        }
+                        frame.resume_residual_by_dest_write = resume_residual_by_dest_write;
                         if frame.send_ex_caller.is_none() {
                             frame.send_ex_caller = self.exchange.step_send_ex_caller.take();
                         }
@@ -25480,26 +25459,73 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                     // a different pc stays for its own resolved-call pop
                     // (`finish_parked_resolved_user_call`).
                     let mut replay_interrupted_route = false;
-                    if let Some(parent) = self.frames.last_mut()
-                        && parent
-                            .protocol_cont
-                            .as_ref()
-                            .is_some_and(|cont| cont.park_pc() == caller_pc)
-                    {
-                        parent.protocol_cont = None;
-                        replay_interrupted_route = true;
+                    if let Some(parent) = self.frames.last_mut() {
+                        match parent.protocol_cont.take() {
+                            Some(cont) if cont.park_pc() == caller_pc => {
+                                replay_interrupted_route = true;
+                            }
+                            Some(cont) => {
+                                parent.protocol_cont = Some(cont);
+                            }
+                            None => {}
+                        }
                     }
                     let Some(parent) = self.frames.last_mut() else {
                         return result.map(|outcome| (outcome, class_state));
                     };
+                    let residual_dest_write =
+                        std::mem::take(&mut parent.resume_residual_by_dest_write);
+                    // Only an unlowered helper body declines to the residual
+                    // route (`orthodox_helper_subwalk_result`). Any other
+                    // error, or a helper that returned no value, ends the
+                    // walk.
+                    if residual_dest_write
+                        && !matches!(&result, Ok(DispatchOutcome::SubReturn { .. }))
+                        && (abort_blackhole_latched()
+                            || !matches!(
+                                &result,
+                                Err(DispatchError::AbortMarkerReached { .. }
+                                    | DispatchError::OrthodoxSubWalkTraceUnsupported { .. })
+                            ))
+                    {
+                        let owner = InflightForiterOwner::current(parent.session);
+                        let _ = fbw_foriter_take_pending_helper_consume(owner, caller_pc);
+                        self.unwind_all_frames(true);
+                        return match result {
+                            Ok(_) => Err(DispatchError::UnexpectedVoidSubReturn { pc: caller_pc }),
+                            Err(error) => Err(error),
+                        };
+                    }
+                    if residual_dest_write
+                        && !matches!(&result, Ok(DispatchOutcome::SubReturn { .. }))
+                    {
+                        parent.fbw_mode.class_of_last_exc_is_const = class_state;
+                        let owner = InflightForiterOwner::current(parent.session);
+                        let pending = fbw_foriter_take_pending_helper_consume(owner, caller_pc);
+                        let step_pos = parent.suspend_trace_position.take();
+                        if let Some(pending) = pending {
+                            fbw_foriter_apply_pending_unsupported_cut(trace_ctx, pending);
+                        } else if let Some(position) = step_pos {
+                            trace_ctx.cut_trace_with_snapshots(position);
+                            trace_ctx.heap_cache_mut().reset();
+                        }
+                        let _ = return_pin;
+                        parent.pc = caller_pc;
+                        self.exchange.operator_residual_pc = Some(caller_pc);
+                        continue;
+                    }
                     if !replay_interrupted_route
                         && let Ok(DispatchOutcome::SubReturn { result: ret }) = &result
                     {
                         // `inline_call_*` dest-write is `finishframe` /
-                        // `make_result_of_lastop`. Residual calls stay on
-                        // the replay path so a cut specialize preamble is
-                        // recorded again.
-                        let dst = inline_call_subreturn_dst(parent.body.code, caller_pc);
+                        // `make_result_of_lastop`. A residual caller takes
+                        // the same arm only when this step kept its
+                        // recordings and opted into dest-write resume.
+                        let dst = inline_call_subreturn_dst(
+                            parent.body.code,
+                            caller_pc,
+                            residual_dest_write,
+                        );
                         if let Some((dst_bank, dst, next_pc)) = dst {
                             parent.fbw_mode.class_of_last_exc_is_const = class_state;
                             parent.pending_subreturn = Some(PendingSubReturn {
@@ -25557,7 +25583,6 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                             .all(|entry| entry.caller_pc == caller_pc),
                         "a replay log spans two CALL steps"
                     );
-                    let iter_checkpoint = parent.iter_checkpoint_at_call.take();
                     parent.send_ex_caller.take();
                     parent.replay_log.push(CompletedSubWalk {
                         parent_id: parent.id,
@@ -25566,7 +25591,6 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                         class_of_last_exc_is_const: class_state,
                         generator_resume,
                         frame_pin,
-                        iter_checkpoint,
                         send_ex_caller_parent: None,
                     });
                 }
@@ -25610,7 +25634,6 @@ pub(crate) fn note_subwalk_driver_step<Sym: WalkSym>(
         // A replay of the CALL step starts consuming its log from the first
         // entry; any other step means that CALL finished and its log is spent.
         exchange.completed_cursor = 0;
-        exchange.step_iter_checkpoint = None;
         exchange.step_send_ex_caller = None;
         exchange.step_protocol_cont = None;
         if exchange
@@ -25634,6 +25657,7 @@ pub(crate) fn note_subwalk_driver_step<Sym: WalkSym>(
         // residual that actually yields has a preamble to cut.
         exchange.cut_residual_preamble = false;
         exchange.residual_step = opname.starts_with("residual_call_");
+        exchange.resume_residual_by_dest_write = false;
         !exchange.completed.is_empty()
     })
 }
@@ -26516,8 +26540,11 @@ pub(crate) fn keep_residual_recordings_across_suspend<Sym: WalkSym>() {
     });
 }
 
-/// Park the list/range cursor sampled before the nested helper runs.
-pub(crate) fn set_call_entry_iter_checkpoint<Sym: WalkSym>(checkpoint: CallEntryIterCheckpoint) {
+/// Opt this residual CALL into dest-write resume (`pending_subreturn`)
+/// after the helper `finishframe`. The step must also
+/// [`keep_residual_recordings_across_suspend`] so the specialize preamble
+/// is not cut; without that the CALL stays on replay.
+pub(crate) fn resume_residual_caller_by_dest_write<Sym: WalkSym>() {
     SUBWALK_DRIVER.with(|slot| {
         let pointer = slot.get();
         if pointer.is_null() {
@@ -26525,7 +26552,7 @@ pub(crate) fn set_call_entry_iter_checkpoint<Sym: WalkSym>(checkpoint: CallEntry
         }
         // SAFETY: same scoped driver pointer as `note_subwalk_driver_step`.
         let exchange = unsafe { &mut *(pointer as *mut SubWalkExchange<'_, Sym>) };
-        exchange.step_iter_checkpoint = Some(checkpoint);
+        exchange.resume_residual_by_dest_write = true;
     });
 }
 
@@ -27162,18 +27189,6 @@ pub(crate) fn take_completed_nested_subwalk<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     pc: usize,
 ) -> Option<Result<DispatchOutcome, DispatchError>> {
-    take_completed_nested_subwalk_ex(ctx, pc).map(|(result, _)| result)
-}
-
-/// Same as [`take_completed_nested_subwalk`], carrying the pre-call iterator
-/// checkpoint parked with that helper.
-pub(crate) fn take_completed_nested_subwalk_ex<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    pc: usize,
-) -> Option<(
-    Result<DispatchOutcome, DispatchError>,
-    Option<CallEntryIterCheckpoint>,
-)> {
     SUBWALK_DRIVER.with(|slot| {
         let pointer = slot.get();
         if pointer.is_null() {
@@ -27187,12 +27202,11 @@ pub(crate) fn take_completed_nested_subwalk_ex<Sym: WalkSym>(
         }
         let class_of_last_exc_is_const = completed.class_of_last_exc_is_const;
         let result = completed.result.clone();
-        let iter_checkpoint = completed.iter_checkpoint.take();
         exchange.completed_cursor += 1;
         if result.is_ok() {
             ctx.fbw_mode.class_of_last_exc_is_const = class_of_last_exc_is_const;
         }
-        Some((result, iter_checkpoint))
+        Some(result)
     })
 }
 
@@ -27214,7 +27228,7 @@ fn nested_subwalk_waiting_for<Sym: WalkSym>(pc: usize) -> bool {
 }
 
 /// Consume a parked operator residualize (`replay_operator_residual`).
-fn take_operator_residual_decline<Sym: WalkSym>(pc: usize) -> bool {
+pub(crate) fn take_operator_residual_decline<Sym: WalkSym>(pc: usize) -> bool {
     SUBWALK_DRIVER.with(|slot| {
         let pointer = slot.get();
         if pointer.is_null() {
@@ -27326,10 +27340,10 @@ mod subwalk_checkpoint_tests {
             ancestor_frames: std::ptr::null(),
             ancestor_len: 0,
             active_caller_pc: 0,
-            step_iter_checkpoint: None,
             step_send_ex_caller: None,
             step_protocol_cont: None,
             operator_residual_pc: None,
+            resume_residual_by_dest_write: false,
         };
         let _driver = SubWalkDriverGuard::install(&mut exchange);
         let position = majit_metainterp::recorder::TracePosition {
@@ -27377,7 +27391,6 @@ mod subwalk_checkpoint_tests {
             class_of_last_exc_is_const: false,
             generator_resume: None,
             frame_pin: None,
-            iter_checkpoint: None,
             send_ex_caller_parent: None,
         };
         let mut exchange = SubWalkExchange::<crate::state::PyreSym> {
@@ -27395,10 +27408,10 @@ mod subwalk_checkpoint_tests {
             ancestor_frames: std::ptr::null(),
             ancestor_len: 0,
             active_caller_pc: 0,
-            step_iter_checkpoint: None,
             step_send_ex_caller: None,
             step_protocol_cont: None,
             operator_residual_pc: None,
+            resume_residual_by_dest_write: false,
         };
         let _driver = SubWalkDriverGuard::install(&mut exchange);
         let position = majit_metainterp::recorder::TracePosition {
@@ -27452,10 +27465,10 @@ mod subwalk_checkpoint_tests {
             ancestor_frames: std::ptr::null(),
             ancestor_len: 0,
             active_caller_pc: 0,
-            step_iter_checkpoint: None,
             step_send_ex_caller: None,
             step_protocol_cont: None,
             operator_residual_pc: None,
+            resume_residual_by_dest_write: false,
         };
         let expected = &mut exchange as *mut SubWalkExchange<'_, crate::state::PyreSym> as *mut ();
         let _driver = SubWalkDriverGuard::install(&mut exchange);
@@ -27528,10 +27541,10 @@ mod subwalk_checkpoint_tests {
             ancestor_frames: std::ptr::null(),
             ancestor_len: 0,
             active_caller_pc: 0,
-            step_iter_checkpoint: None,
             step_send_ex_caller: None,
             step_protocol_cont: None,
             operator_residual_pc: None,
+            resume_residual_by_dest_write: false,
         };
         let _driver = SubWalkDriverGuard::install(&mut exchange);
         park_protocol_cont::<crate::state::PyreSym>(ParkedProtocolCont::Iter {
@@ -28531,13 +28544,13 @@ pub(crate) fn run_sub_jitcode_walk_from<'frame, 'a: 'frame, Sym: WalkSym>(
         suspend_trace_position: None,
         effects_at_call: None,
         heap_writing_at_call: None,
-        iter_checkpoint_at_call: None,
         send_ex_caller: None,
         pending_generator_bind: None,
         portal_jd_no: None,
         pending_raise: None,
         protocol_cont: None,
         resolved_tail: None,
+        resume_residual_by_dest_write: false,
     };
 
     if !driver_pointer.is_null() {

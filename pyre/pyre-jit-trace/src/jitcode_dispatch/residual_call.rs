@@ -11345,19 +11345,21 @@ pub(crate) fn dispatch_residual_call_iRd_kind<Sym: WalkSym>(
         && foldable_runtime_helper == majit_ir::RuntimeHelperKind::ForIterNext
     {
         if let Some(item_op) = spec_gate(SpecFold::ForIterNext, || {
-            try_walker_specialize_for_iter_next(ctx, op.pc, &r_args, dst, dst_bank)
+            try_walker_specialize_for_iter_next(ctx, op.pc, op.next_pc, &r_args, dst, dst_bank)
         })? {
-            write_residual_call_result_to_dst(ctx, op.pc, dst, dst_bank, item_op)?;
-            return Ok((DispatchOutcome::Continue, op.next_pc));
+            return continue_after_range_iter_next_dest(
+                ctx, op.pc, op.next_pc, dst, dst_bank, item_op,
+            );
         }
         // Every list iterator records `W_FastListIterObject.descr_next`
         // (`list_iter_descr_next`) by sub-walking the interpreter body.
         // Not a spec-fold row.
         if let Some(item_op) =
-            try_walker_orthodox_list_iter_next(ctx, op.pc, &r_args, dst, dst_bank)?
+            try_walker_orthodox_list_iter_next(ctx, op.pc, op.next_pc, &r_args, dst, dst_bank)?
         {
-            write_no_driver_finishframe_dest(ctx, op.pc, op.next_pc, dst, dst_bank, item_op)?;
-            return Ok((DispatchOutcome::Continue, op.next_pc));
+            return continue_after_list_iter_next_dest(
+                ctx, op.pc, op.next_pc, dst, dst_bank, item_op,
+            );
         }
         // Exact `zip` records `W_Zip.next_w` (`zip_two_tuple_next` /
         // `zip_next_method`). Not a spec-fold row.

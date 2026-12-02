@@ -6006,6 +6006,34 @@ pub(crate) fn write_no_driver_finishframe_dest<Sym: WalkSym>(
     helper_blackhole_after_no_driver_finishframe(ctx, latch_pc, op_pc)
 }
 
+/// `finishframe` / `make_result_of_lastop` dest-write of a list-iter helper,
+/// then continue at `next_pc` (`MetaInterp._interpret`).
+pub(crate) fn continue_after_list_iter_next_dest<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    op_pc: usize,
+    next_pc: usize,
+    dst: usize,
+    dst_bank: char,
+    result: OpRef,
+) -> Result<(DispatchOutcome, usize), DispatchError> {
+    write_no_driver_finishframe_dest(ctx, op_pc, next_pc, dst, dst_bank, result)?;
+    Ok((DispatchOutcome::Continue, next_pc))
+}
+
+/// Dest-write of a range-iter helper result, then continue at `next_pc`
+/// (`MetaInterp._interpret`).
+pub(crate) fn continue_after_range_iter_next_dest<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    op_pc: usize,
+    next_pc: usize,
+    dst: usize,
+    dst_bank: char,
+    result: OpRef,
+) -> Result<(DispatchOutcome, usize), DispatchError> {
+    write_no_driver_finishframe_dest(ctx, op_pc, next_pc, dst, dst_bank, result)?;
+    Ok((DispatchOutcome::Continue, next_pc))
+}
+
 /// Continue after a no-driver `finishframe` dest-write or caught-handler
 /// selection (`finishframe_exception` then `_interpret`).
 pub(crate) fn continue_after_no_driver_finishframe<Sym: WalkSym>(
@@ -10147,7 +10175,6 @@ impl InflightForiterOwner {
     }
 }
 
-#[derive(Clone, Copy)]
 struct InflightForiter {
     item: pyre_object::PyObjectRef,
     owner: InflightForiterOwner,
@@ -10163,6 +10190,9 @@ struct InflightForiter {
     /// during the walk — but a flush may still adopt the walk end state at
     /// the header WITHOUT delivery (the interpreter re-attempts the consume).
     body_completed: bool,
+    /// Pre-call sample for an orthodox list/range/zip `next` helper that has
+    /// not yet run its caller-opcode consume (`fbw_foriter_finish_helper_consume`).
+    pending_helper_consume: Option<ForiterPendingHelperConsume>,
 }
 
 /// Which `(seq, index)` pair a [`BridgeIterJournalEntry::Cursor`] restores.
@@ -10990,9 +11020,7 @@ pub unsafe fn fbw_store_journal_root_walker_area(
     // as a root.
     let foriter = unsafe { &mut *(*area.foriter).as_ptr() };
     for entry in foriter.iter_mut() {
-        // SAFETY: as above — only the `PyObjectRef` slot is a root; the
-        // `usize` body pc and the bool flag are plain scalars.
-        visitor(unsafe { &mut *(&mut entry.item as *mut pyre_object::PyObjectRef).cast() });
+        fbw_state::visit_inflight_foriter(entry, visitor);
     }
     // Same field list as `walk_parked_walk_tls_stack`: frame-address words
     // plus the slots those journals already forwarded
