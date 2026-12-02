@@ -5703,10 +5703,13 @@ unsafe fn holder_pick_attr(
     pyre_object::gc_roots::shadow_stack_get(new_attr_slot) as MapRef
 }
 
-/// mapdict.py `AbstractAttribute._get_new_attr`.
+/// mapdict.py `AbstractAttribute._get_new_attr` (`@jit.elidable`): the
+/// holder for `(name, attrkind)` is created once per map node and then
+/// always returned, so a call with constant arguments folds.
 ///
 /// # Safety
 /// `self_node` must point to a live map node.
+#[majit_macros::elidable]
 unsafe fn get_new_attr(
     self_node: MapRef,
     name: &Wtf8,
@@ -5755,10 +5758,12 @@ unsafe fn get_new_attr(
     holder
 }
 
-/// mapdict.py `AbstractAttribute._find_branch_to_move_into`.
+/// mapdict.py `AbstractAttribute._find_branch_to_move_into`
+/// (`@jit.elidable`).
 ///
 /// # Safety
 /// `self_node` and its chain must point to live map nodes.
+#[majit_macros::elidable]
 unsafe fn find_branch_to_move_into(
     self_node: MapRef,
     name: &Wtf8,
