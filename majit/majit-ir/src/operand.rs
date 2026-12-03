@@ -974,13 +974,6 @@ impl Operand {
                         Operand::SmallInt(enc).packed
                     };
                 }
-                PackedForwarded::SmallWide(id) => {
-                    return if not_const {
-                        cur
-                    } else {
-                        Operand::SmallWide(id).packed
-                    };
-                }
             }
         }
     }
@@ -1078,13 +1071,15 @@ impl Operand {
     /// `optimizer.py make_constant(box, constbox)` — terminates the chain
     /// in a value-typed payload. Routes to
     /// [`ForwardingHost::set_forwarded_const`].
-    pub fn set_forwarded_const(&self, value: Const) {
+    pub fn set_forwarded_const(&self, value: Const, arena: &CompileArena) {
         assert!(
             !self.is_constant(),
             "set_forwarded_const on Const violates the AbstractValue \
              invariant (Const has no _forwarded slot)"
         );
-        self.with_forwarding_host("set_forwarded_const", |h| h.set_forwarded_const(value));
+        self.with_forwarding_host("set_forwarded_const", |h| {
+            h.set_forwarded_const(value, arena)
+        });
     }
 
     /// `resoperation.py set_forwarded(forwarded_to)` — `Info` target.
@@ -1628,7 +1623,8 @@ mod tests {
         let a = op_at(0, Type::Int);
         let b = op_at(1, Type::Int);
         a.set_forwarded_op(&b);
-        b.set_forwarded_const(Const::Int(99));
+        let arena = CompileArena::new();
+        b.set_forwarded_const(Const::Int(99), &arena);
         let start = Operand::from_bound_op(&a);
         let before_a = OpRc::strong_count(&a);
         let before_b = OpRc::strong_count(&b);
@@ -1872,13 +1868,19 @@ mod tests {
     fn set_forwarded_const_wide_keeps_token_identity() {
         let host_op = op_at(0, Type::Ref);
         let host = Operand::from_bound_op(&host_op);
-        host.set_forwarded_const(Const::from_gcref(GcRef(0x1000)));
+        let arena = CompileArena::new();
+        host.set_forwarded_const(Const::from_gcref(GcRef(0x1000)), &arena);
         let first = host.get_box_replacement(false);
         let second = host.get_box_replacement(false);
-        assert!(first.is_small_wide());
+        assert!(first.is_constant());
+        assert!(!first.is_small_int());
         assert_eq!(first, second);
         assert_eq!(first.const_value(), Some(Value::Ref(GcRef(0x1000))));
         assert!(host.get_forwarded().is_const());
+        assert!(
+            matches!(host.get_forwarded(), Forwarded::Const(_)),
+            "wide ConstPtr must pack as owned ConstRc, not a slab token"
+        );
     }
 
     /// `opencoder.py Trace._cached_const_ptr` reserves ref-pool index zero for

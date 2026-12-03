@@ -4590,7 +4590,7 @@ mod tests {
         src.set_forwarded_op(&canon_op);
         let (fwd_const, _fwd_op) =
             crate::history::test_support::bound_resop_operand(majit_ir::Type::Int, 2);
-        fwd_const.set_forwarded_const(majit_ir::Const::Int(7));
+        fwd_const.set_forwarded_const(majit_ir::Const::Int(7), &arena);
         let boxes = [
             SnapshotBox::from_cached(src.clone()),
             SnapshotBox::from_cached(src.clone()),

@@ -2123,6 +2123,7 @@ impl Optimizer {
     ) -> majit_ir::operand::Operand {
         // optimizer.py Optimizer.force_box: op = get_box_replacement(op)
         if op.is_constant() {
+            ctx.arena.adopt_operand(op);
             return op.clone();
         }
         let resolved_box = op.get_box_replacement(false);
@@ -2158,8 +2159,10 @@ impl Optimizer {
         }
         // `optimizer.py Optimizer.force_box` returns a Const unchanged after
         // the potential-extra-op lookup: Const carries no PtrInfo and cannot
-        // be virtual.
+        // be virtual. `CompileArena::adopt_operand` is the owner of that
+        // non-forwarded Const (`history.py` Const in `ResOp.args`).
         if resolved_box.is_constant() {
+            ctx.arena.adopt_operand(&resolved_box);
             return resolved_box;
         }
         // optimizer.py Optimizer.force_box: if op.type == 'i' and

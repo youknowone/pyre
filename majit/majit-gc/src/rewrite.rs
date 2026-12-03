@@ -3919,7 +3919,8 @@ mod tests {
         // rewrite.py `remove_constptr` sees the Const after get_box_replacement.
         let ia = InputArg::new_ref_rc(99);
         let operand = Operand::from_bound_inputarg(&ia);
-        operand.set_forwarded_const(Const::from_gcref(GcRef(0x9C_0000_1100)));
+        let arena = CompileArena::new();
+        operand.set_forwarded_const(Const::from_gcref(GcRef(0x9C_0000_1100)), &arena);
         let label = Op::new(OpCode::Label, &[operand]);
         let (out, gcrefs, _arena) = remove_ref_constants(&[label], 0, CompileArena::new());
         assert_eq!(gcrefs, vec![GcRef(0x9C_0000_1100)]);
@@ -3965,7 +3966,8 @@ mod tests {
         // deopt would then call consume_vable_info with identity 0.
         let ia = InputArg::new_ref_rc(0);
         let operand = Operand::from_bound_inputarg(&ia);
-        operand.set_forwarded_const(Const::from_gcref(GcRef(0)));
+        let arena = CompileArena::new();
+        operand.set_forwarded_const(Const::from_gcref(GcRef(0)), &arena);
         let guard = Op::new(OpCode::GuardTrue, &[operand.clone()]);
         guard.setfailargs(vec![operand].into());
         let (out, gcrefs, _arena) =
@@ -7582,7 +7584,8 @@ mod tests {
         let r = majit_ir::GcRef(0x4000);
         let ia = InputArg::new_ref_rc(0);
         let operand = Operand::from_bound_inputarg(&ia);
-        operand.set_forwarded_const(Const::from_gcref(r));
+        let arena = CompileArena::new();
+        operand.set_forwarded_const(Const::from_gcref(r), &arena);
         let ops = vec![Op::new(OpCode::GuardNonnull, &[operand])];
 
         let (result, gcrefs, _arena) = rw.rewrite_ops_with_constants(&ops);

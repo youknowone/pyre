@@ -8922,6 +8922,7 @@ mod tests {
         inputargs: Vec<InputArgRc>,
         ops: Vec<Op>,
         arg_producers: Vec<OpRc>,
+        arena: Rc<CompileArena>,
     ) -> codegen::ModuleBuildInputs {
         codegen::ModuleBuildInputs {
             inputargs,
@@ -8950,7 +8951,7 @@ mod tests {
             external_jump_key: 0,
             frame: codegen::FrameGeometry::compact(5, 2, 0, 0),
             ca: codegen::CaParams::default(),
-            arena: CompileArena::new(),
+            arena,
         }
     }
 
@@ -8969,16 +8970,26 @@ mod tests {
     }
 
     /// The normalize + GC rewrite half of [`WasmBackend::compile_loop`], with
-    /// the codegen that follows it left off.
+    /// the codegen that follows it left off. Returns the rewrite arena so
+    /// `Operand` `OP_CONST` cells (`RewriteState::const_int` /
+    /// `CompileArena::mint_const`) stay alive after `rewrite_ops_for_gc`
+    /// returns — the same owner `compile_loop` keeps on
+    /// `ModuleBuildInputs.arena`.
     fn prepare_ops_for_compile(
         backend: &mut WasmBackend,
         inputargs: &[InputArgRc],
         ops: &[OpRc],
-    ) -> (Vec<Op>, Vec<OpRc>, Option<Arc<majit_gc::GcTable>>) {
+    ) -> (
+        Vec<Op>,
+        Vec<OpRc>,
+        Option<Arc<majit_gc::GcTable>>,
+        Rc<CompileArena>,
+    ) {
         let arena = CompileArena::new();
         let mut ops_owned = normalize_ops_for_codegen(inputargs, ops);
         codegen::materialize_unbound_label_args(inputargs, &mut ops_owned, &arena);
-        backend.rewrite_ops_for_gc(ops_owned, arena)
+        let (ops, keep, table) = backend.rewrite_ops_for_gc(ops_owned, Rc::clone(&arena));
+        (ops, keep, table, arena)
     }
 
     /// Adjacent `New`s merge into `CallMallocNursery` + `NurseryPtrIncrement`.
@@ -8992,7 +9003,7 @@ mod tests {
         let mut backend = WasmBackend::new();
         backend.set_gc_allocator(Box::new(gc));
         let (inputargs, ops) = u1_new_setfield_ops(type_id);
-        let (prepared, _keep, _) = prepare_ops_for_compile(&mut backend, &inputargs, &ops);
+        let (prepared, _keep, _, _arena) = prepare_ops_for_compile(&mut backend, &inputargs, &ops);
         assert!(
             prepared
                 .iter()
@@ -9033,7 +9044,7 @@ mod tests {
         same.pos().set(majit_ir::OpRef::ref_op(1));
         let finish = majit_ir::Op::new(majit_ir::OpCode::Finish, &[rb(majit_ir::OpRef::ref_op(1))]);
         finish.setfailargs(vec![rb(majit_ir::OpRef::const_ptr(root))].into());
-        let (prepared, _keep, table) =
+        let (prepared, _keep, table, _arena) =
             prepare_ops_for_compile(&mut backend, &[], &[OpRc::new(same), OpRc::new(finish)]);
         let table = table.expect("operand ConstPtr must intern into a gc table");
         assert_eq!(table.slot(0), root);
@@ -9100,7 +9111,7 @@ mod tests {
         arr.pos().set(majit_ir::OpRef::ref_op(1));
         let finish = majit_ir::Op::new(majit_ir::OpCode::Finish, &[]);
         let inputargs = vec![InputArg::from_type_rc(majit_ir::Type::Int, 0)];
-        let (prepared, keep, _) = prepare_ops_for_compile(
+        let (prepared, keep, _, arena) = prepare_ops_for_compile(
             &mut backend,
             &inputargs,
             &[OpRc::new(arr), OpRc::new(finish)],
@@ -9112,7 +9123,7 @@ mod tests {
             "runtime-length NewArray without a nursery must take the CallR slow path: {:?}",
             prepared.iter().map(|op| op.opcode).collect::<Vec<_>>()
         );
-        let inputs = test_module_inputs(inputargs, prepared, keep);
+        let inputs = test_module_inputs(inputargs, prepared, keep, arena);
         let (bytes, _, _, _) = codegen::build_wasm_module(&inputs).expect("slow-path module");
         let names = wasm_import_names(&bytes);
         assert!(
@@ -9150,7 +9161,7 @@ mod tests {
         new_op.setdescr(Arc::new(size));
         new_op.pos().set(majit_ir::OpRef::ref_op(1));
         let finish = majit_ir::Op::new(majit_ir::OpCode::Finish, &[]);
-        let (prepared, _keep, _) =
+        let (prepared, _keep, _, _arena) =
             prepare_ops_for_compile(&mut backend, &[], &[OpRc::new(new_op), OpRc::new(finish)]);
         let word = std::mem::size_of::<usize>() as i64;
         let sized = prepared.iter().any(|op| {

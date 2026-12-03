@@ -6394,8 +6394,9 @@ mod tests {
 
     #[test]
     fn forwarded_smallconst_negative_int_survives_the_descr_slot() {
+        let arena = crate::compile_arena::CompileArena::new();
         let op = Op::new(OpCode::SameAsI, &[]);
-        op.set_forwarded_const(crate::Const::from_value(Value::Int(-1)));
+        op.set_forwarded_const(crate::Const::from_value(Value::Int(-1)), &arena);
         assert!(
             matches!(
                 op.forwarded.borrow(),
@@ -6408,12 +6409,14 @@ mod tests {
 
     #[test]
     fn descr_plus_forwarded_roundtrips_without_dropping_descr() {
+        let arena = crate::compile_arena::CompileArena::new();
         let descr = crate::make_loop_target_descr(1, false);
         let op = Op::with_descr(OpCode::Label, &[], descr.clone());
         assert!(op.has_descr());
         op.forwarded
-            .set(crate::forwarding::Forwarded::from_const_value(
+            .set(crate::forwarding::Forwarded::from_const_value_in(
                 crate::value::Value::Int(7),
+                &arena,
             ));
         assert!(op.has_descr());
         assert_eq!(
@@ -6431,8 +6434,9 @@ mod tests {
         let descr = crate::make_loop_target_descr(2, false);
         let op = Op::with_descr(OpCode::Label, &[], descr);
         op.forwarded
-            .set(crate::forwarding::Forwarded::from_const_value(
+            .set(crate::forwarding::Forwarded::from_const_value_in(
                 crate::value::Value::Int(3),
+                &arena,
             ));
         op.set_value(crate::value::Value::Int(9), &arena);
         assert!(op.has_descr());
@@ -6665,8 +6669,9 @@ mod tests {
         let op = Op::new(OpCode::IntAdd, &[]);
         op.set_value(crate::value::Value::Int(1), &arena);
         op.forwarded
-            .set(crate::forwarding::Forwarded::from_const_value(
+            .set(crate::forwarding::Forwarded::from_const_value_in(
                 crate::value::Value::Int(9),
+                &arena,
             ));
         assert_eq!(op.get_value(), Some(crate::value::Value::Int(1)));
         assert_eq!(
@@ -6795,6 +6800,64 @@ mod tests {
             assert_eq!(stamp_strong(&op), 1);
             assert_eq!(op.get_value(), Some(replacement));
             drop(op);
+        }
+    }
+
+    #[test]
+    fn forwarded_small_int_remains_inline() {
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(std::mem::size_of::<ForwardedSlot>(), 8);
+        let arena = crate::compile_arena::CompileArena::new();
+        let chunks = arena.const_cursor().chunks_allocated();
+        let op = Op::new(OpCode::IntAdd, &[]);
+        op.set_forwarded_const(crate::Const::Int(7), &arena);
+        assert!(
+            matches!(
+                op.forwarded.borrow(),
+                crate::forwarding::Forwarded::SmallConst(_)
+            ),
+            "i32 ConstInt must pack as SmallConst"
+        );
+        assert_eq!(op.forwarded.borrow().const_value(), Some(Value::Int(7)));
+        assert!(op.forwarded.borrow().const_strong_count().is_none());
+        assert_eq!(
+            arena.const_cursor().chunks_allocated(),
+            chunks,
+            "i32 forwarded constants must not mint a ConstRc cell"
+        );
+    }
+
+    #[test]
+    fn forwarded_const_owns_cell_after_allocating_arena_drop() {
+        let cases = [
+            crate::value::Value::Float(1.25),
+            crate::value::Value::Int(i64::MAX),
+            crate::value::Value::Ref(crate::value::GcRef(0x5000)),
+        ];
+        for v in cases {
+            let op = Op::new(OpCode::SameAsI, &[]);
+            {
+                let arena = crate::compile_arena::CompileArena::new();
+                op.set_forwarded_const(crate::Const::from_value(v), &arena);
+                // Slot handle + `CompileArena::consts` adopt + `borrow` clone.
+                assert_eq!(op.forwarded.borrow().const_strong_count(), Some(3));
+                assert!(
+                    arena.const_cursor().chunks_allocated() >= 1,
+                    "wide forwarded const must mint a ConstRc cell"
+                );
+            }
+            assert_eq!(op.forwarded.borrow().const_value(), Some(v));
+            let held = op.forwarded.borrow();
+            assert_eq!(held.const_value(), Some(v));
+            assert_eq!(held.const_strong_count(), Some(2));
+            op.clear_forwarded();
+            assert_eq!(held.const_strong_count(), Some(1));
+            assert_eq!(held.const_value(), Some(v));
+            drop(held);
+            assert!(matches!(
+                op.forwarded.borrow(),
+                crate::forwarding::Forwarded::None
+            ));
         }
     }
 

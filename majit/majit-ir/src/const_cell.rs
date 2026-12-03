@@ -50,7 +50,10 @@ pub(crate) struct ConstChunkCursor {
     chunks_allocated: Cell<usize>,
 }
 
-pub(crate) struct ConstRc {
+/// Owning handle of one arena-chunk constant cell (`history.py` `ConstInt`
+/// / `ConstFloat` / `ConstPtr`). A `_forwarded` Const terminal and a wide
+/// `Op` stamp each own one transferred handle.
+pub struct ConstRc {
     ptr: NonNull<ConstInner>,
 }
 

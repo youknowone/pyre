@@ -17,6 +17,9 @@ use std::rc::Rc;
 
 #[cfg(feature = "test-support")]
 use crate::OpRef;
+use crate::compile_arena::CompileArena;
+pub use crate::const_cell::ConstRc;
+use crate::const_cell::WideStored;
 use crate::intbound::{IntBound, IntBoundRc};
 use crate::lifetime::Lifetime;
 use crate::op_info::OpInfo;
@@ -58,19 +61,14 @@ pub enum Forwarded {
     InputArg(crate::value::InputArgRc),
 
     /// `history.py ConstInt` / `ConstFloat` / `ConstPtr` object assigned to
-    /// `_forwarded`. Forwarding terminates here; chain walkers clone this
-    /// handle, so every read returns the SAME Const identity instead of
-    /// allocating a fresh wrapper from an inline value. The `Cell` permits
-    /// the explicit GC walker to forward `ConstPtr` in place.
-    Const(Rc<Cell<Value>>),
+    /// `_forwarded`. The slot owns one [`ConstRc`] handle (`optimizer.py`
+    /// `make_constant` stores the Const object). A Ref cell stores a
+    /// `const_ptr_table` index, never a raw `GcRef`.
+    Const(ConstRc),
 
     /// `Operand::SmallInt` twin — a freshly-minted `ConstInt` whose value
     /// fits in i32. Same identity-token encoding, no process allocator.
     SmallConst(u64),
-
-    /// `Operand::SmallWide` twin — `ConstFloat` / `ConstPtr` / out-of-i32
-    /// `ConstInt`. Same unique-token slab index, no `Rc<Cell<Value>>`.
-    SmallWide(u64),
 
     /// `optimizeopt/info.py AbstractInfo (is_info_class = True)` family —
     /// `PtrInfo`, `IntBound`, `FloatConstInfo`, `EmptyInfo`, etc.
@@ -101,27 +99,31 @@ pub enum Forwarded {
 
 impl Forwarded {
     /// Mint the `_forwarded` Const object `optimizer.py make_constant` stores.
-    pub fn from_const_value(value: Value) -> Self {
+    /// i32 ConstInts stay [`Self::SmallConst`]; every other constant is an
+    /// owned [`ConstRc`] cell (`resoperation.py` `set_forwarded`).
+    pub fn from_const_value_in(value: Value, arena: &CompileArena) -> Self {
         if let Value::Int(v) = value
             && let Some(enc) = crate::operand::fresh_small_int(v)
         {
             return Forwarded::SmallConst(enc);
         }
-        Forwarded::SmallWide(crate::operand::fresh_wide(value))
+        // `mint_const` / `from_opref_in` also `adopt_const`: Operand is Copy
+        // and names the cell without a count, so the arena keeps the Const
+        // object after `forget_optimization_info` clears `_forwarded`
+        // (`compile.py` `send_loop_to_backend`).
+        let rc = ConstRc::new_in(arena, crate::const_cell::store_wide(value));
+        arena.adopt_const(&rc);
+        Forwarded::Const(rc)
     }
 
     pub fn is_const(&self) -> bool {
-        matches!(
-            self,
-            Forwarded::Const(_) | Forwarded::SmallConst(_) | Forwarded::SmallWide(_)
-        )
+        matches!(self, Forwarded::Const(_) | Forwarded::SmallConst(_))
     }
 
     pub fn const_value(&self) -> Option<Value> {
         match self {
-            Forwarded::Const(c) => Some(c.get()),
+            Forwarded::Const(c) => Some(c.value()),
             Forwarded::SmallConst(enc) => Some(Value::Int(crate::operand::small_int_value(*enc))),
-            Forwarded::SmallWide(id) => Some(crate::operand::wide_value(*id)),
             _ => None,
         }
     }
@@ -134,19 +136,11 @@ impl Forwarded {
         }
     }
 
-    /// Forward an inline `ConstPtr` in place (`walk_const_ptr_refs`).
+    /// Trace a `ConstPtr` table index this terminal holds (`walk_const_ptr_refs`).
     pub fn walk_const_ptr_refs(&self, visitor: &mut dyn FnMut(&mut crate::value::GcRef)) {
         match self {
-            Forwarded::Const(cell) => {
-                let mut v = cell.get();
-                if let Value::Ref(gcref) = &mut v {
-                    visitor(gcref);
-                    cell.set(v);
-                }
-            }
-            // Wide `ConstPtr` stores a table index. This holder traces it.
-            Forwarded::SmallWide(id) => {
-                if let Some(index) = crate::operand::wide_ref_index(*id) {
+            Forwarded::Const(rc) => {
+                if let Some(index) = rc.ref_index() {
                     crate::const_ptr_table::trace_index(index, visitor);
                 }
             }
@@ -160,18 +154,20 @@ impl Forwarded {
         }
     }
 
-    /// Overwrite a const-ref terminal's `GcRef` after a collection.
+    /// Overwrite a const-ref terminal's table slot after a collection.
     pub fn refresh_const_ref(&self, updated: crate::value::GcRef) {
+        if let Forwarded::Const(rc) = self
+            && let Some(index) = rc.ref_index()
+        {
+            crate::const_ptr_table::set_slot(index, updated);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn const_strong_count(&self) -> Option<usize> {
         match self {
-            Forwarded::Const(cell) if matches!(cell.get(), Value::Ref(_)) => {
-                cell.set(Value::Ref(updated));
-            }
-            Forwarded::SmallWide(id) => {
-                if let Some(index) = crate::operand::wide_ref_index(*id) {
-                    crate::const_ptr_table::set_slot(index, updated);
-                }
-            }
-            _ => {}
+            Forwarded::Const(rc) => Some(ConstRc::strong_count(rc)),
+            _ => None,
         }
     }
 }
@@ -187,12 +183,9 @@ impl std::fmt::Debug for Forwarded {
             Forwarded::None => f.write_str("None"),
             Forwarded::Op(_) => f.write_str("Op(..)"),
             Forwarded::InputArg(_) => f.write_str("InputArg(..)"),
-            Forwarded::Const(c) => write!(f, "Const({:?})", c.get()),
+            Forwarded::Const(c) => write!(f, "Const({:?})", c.value()),
             Forwarded::SmallConst(enc) => {
                 write!(f, "SmallConst({})", crate::operand::small_int_value(*enc))
-            }
-            Forwarded::SmallWide(id) => {
-                write!(f, "SmallWide({:?})", crate::operand::wide_value(*id))
             }
             Forwarded::Info(_) => f.write_str("Info(..)"),
         }
@@ -254,12 +247,12 @@ pub trait ForwardingHost {
 
     /// `optimizer.py make_constant(box, constbox)` — terminate the chain
     /// in an inline constant value.
-    fn set_forwarded_const(&self, value: Const) {
+    fn set_forwarded_const(&self, value: Const, arena: &CompileArena) {
         // `optimizer.py make_constant` stores the Const object itself in the
         // box's `_forwarded` slot. Mint that object once at the write, not on
         // every `get_box_replacement` read. Small ConstInts use the same
         // inline identity encoding as `Operand::SmallInt`.
-        self.store_forwarded(Forwarded::from_const_value(value.to_value()));
+        self.store_forwarded(Forwarded::from_const_value_in(value.to_value(), arena));
     }
 
     /// `resoperation.py set_forwarded(forwarded_to)` — Info target.
@@ -478,7 +471,7 @@ const FW_OP: u64 = 0;
 const FW_INPUTARG: u64 = 1;
 const FW_CONST: u64 = 2;
 const FW_SMALL_CONST: u64 = 3;
-const FW_SMALL_WIDE: u64 = 4;
+// Tag 4 is kept free; do not reuse it in this change.
 const FW_INFO_PTR: u64 = 5;
 const FW_INFO_BOUND: u64 = 6;
 const FW_INFO_OTHER: u64 = 7;
@@ -524,7 +517,7 @@ pub(crate) fn pack_forwarded(v: Forwarded) -> u64 {
             p | FW_INPUTARG
         }
         Forwarded::Const(rc) => {
-            let p = Rc::into_raw(rc) as u64;
+            let p = ConstRc::into_raw(rc) as u64;
             debug_assert_eq!(p & FW_TAG, 0);
             p | FW_CONST
         }
@@ -533,10 +526,6 @@ pub(crate) fn pack_forwarded(v: Forwarded) -> u64 {
             let val = enc as u32 as u64;
             debug_assert!(id < (1 << 29), "SmallConst identity exceeds 29 bits");
             FW_SMALL_CONST | (val << 3) | (id << 35)
-        }
-        Forwarded::SmallWide(id) => {
-            debug_assert!(id < (1 << 61));
-            FW_SMALL_WIDE | (id << 3)
         }
         Forwarded::Info(info) => pack_info(info),
     }
@@ -636,8 +625,11 @@ pub(crate) fn unpack_forwarded(w: u64) -> Forwarded {
             out
         }
         FW_CONST => {
-            let rc = unsafe { Rc::from_raw(fwd_ptr(w) as *const Cell<Value>) };
-            let out = Forwarded::Const(Rc::clone(&rc));
+            // SAFETY: `FW_CONST` payload is `ConstRc::into_raw` of a live
+            // cell this slot owns. `forget` keeps the borrowed view from
+            // releasing it while `clone` takes another handle.
+            let rc = unsafe { ConstRc::from_raw(fwd_ptr(w) as *const Cell<WideStored>) };
+            let out = Forwarded::Const(rc.clone());
             std::mem::forget(rc);
             out
         }
@@ -646,7 +638,6 @@ pub(crate) fn unpack_forwarded(w: u64) -> Forwarded {
             let id = w >> 35;
             Forwarded::SmallConst((id << 32) | val)
         }
-        FW_SMALL_WIDE => Forwarded::SmallWide(w >> 3),
         FW_INFO_PTR => {
             let rc = unsafe { Rc::from_raw(fwd_ptr(w) as *const RefCell<PtrInfo>) };
             let out = Forwarded::Info(OpInfo::Ptr(Rc::clone(&rc)));
@@ -683,9 +674,8 @@ pub(crate) enum PackedForwarded {
     None,
     Op(*const Op),
     InputArg(*const InputArg),
-    Const(*const Cell<Value>),
+    Const(*const Cell<WideStored>),
     SmallConst(u64),
-    SmallWide(u64),
     Info,
 }
 
@@ -698,13 +688,12 @@ pub(crate) fn classify_packed_forwarded(w: u64) -> PackedForwarded {
     match w & FW_TAG {
         FW_OP => PackedForwarded::Op(fwd_ptr(w) as *const Op),
         FW_INPUTARG => PackedForwarded::InputArg(fwd_ptr(w) as *const InputArg),
-        FW_CONST => PackedForwarded::Const(fwd_ptr(w) as *const Cell<Value>),
+        FW_CONST => PackedForwarded::Const(fwd_ptr(w) as *const Cell<WideStored>),
         FW_SMALL_CONST => {
             let val = ((w >> 3) as u32) as u64;
             let id = w >> 35;
             PackedForwarded::SmallConst((id << 32) | val)
         }
-        FW_SMALL_WIDE => PackedForwarded::SmallWide(w >> 3),
         FW_INFO_PTR | FW_INFO_BOUND | FW_INFO_OTHER => PackedForwarded::Info,
         _ => PackedForwarded::None,
     }
@@ -719,7 +708,10 @@ pub(crate) fn drop_packed_forwarded(w: u64) {
         FW_INPUTARG => {
             drop(unsafe { crate::value::InputArgRc::from_raw(fwd_ptr(w) as *const InputArg) })
         }
-        FW_CONST => drop(unsafe { Rc::from_raw(fwd_ptr(w) as *const Cell<Value>) }),
+        FW_CONST => {
+            // SAFETY: this slot owned the `ConstRc` handle packed as `FW_CONST`.
+            drop(unsafe { ConstRc::from_raw(fwd_ptr(w) as *const Cell<WideStored>) })
+        }
         FW_INFO_PTR => drop(unsafe { Rc::from_raw(fwd_ptr(w) as *const RefCell<PtrInfo>) }),
         FW_INFO_BOUND => drop(unsafe { IntBoundRc::from_raw(fwd_ptr(w) as *const ()) }),
         FW_INFO_OTHER => {

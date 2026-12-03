@@ -396,6 +396,20 @@ fn forget_optimization_info<T: OptimizationInfoItem>(items: &[T]) {
     }
 }
 
+/// `history.py` `Const` objects in `ResOp.args` stay reachable after
+/// `compile.py` `forget_optimization_info` clears `_forwarded`. `Operand` is
+/// `Copy` and names an `OP_CONST` cell without a count, so the compile
+/// arena must adopt those cells (`CompileArena::adopt_closure`) before
+/// the slot drops.
+fn adopt_ops_constants(arena: &majit_ir::CompileArena, ops: &[OpRc]) {
+    for op in ops {
+        arena.adopt_closure(op.args_slice());
+        if let Some(fail_args) = op.guard_fail_args() {
+            arena.adopt_closure(fail_args);
+        }
+    }
+}
+
 trait OptimizationInfoItem {
     fn clear_optimization_info(&self);
 }
@@ -10305,6 +10319,7 @@ impl<M: Clone> MetaInterp<M> {
                         let mut retry_constants = constants_snapshot;
                         let mut simple_opt =
                             Optimizer::build_opt_chain(&enable_opts, vable_config.clone());
+                        simple_opt.arena = Rc::clone(&unroll_opt.compile_arena);
                         self.pin_optimizer_host_state(&mut simple_opt);
                         // Clone rather than move: only the success arm below hands
                         // the list back, so a retry that aborts would otherwise
@@ -10389,6 +10404,7 @@ impl<M: Clone> MetaInterp<M> {
                                 }
                                 retried_without_unroll = true;
                                 constants = retry_constants;
+                                unroll_opt.compile_arena.adopt_all_from(&simple_opt.arena);
                                 let ni = simple_opt.final_num_inputs();
                                 let deps = std::mem::take(&mut simple_opt.quasi_immutable_deps);
                                 // Return descrs to unroll_opt so take_back_all_descrs
@@ -10453,6 +10469,9 @@ impl<M: Clone> MetaInterp<M> {
                 let user_code = !driver_vec && vec_all;
                 // Vectorizer-internal stage still carries `Vec<Op>`;
                 // convert at this (vec_all-gated) boundary.
+                // `Op::clone` resets `_forwarded`; adopt Const cells first
+                // so the copied `OP_CONST` args stay alive (`history.py` Const).
+                adopt_ops_constants(&unroll_opt.compile_arena, &optimized_ops);
                 let plain_ops: Vec<Op> = optimized_ops.iter().map(|rc| (**rc).clone()).collect();
                 let vec_arena = Rc::clone(&unroll_opt.compile_arena);
                 crate::optimizeopt::vector::apply_loop_vectorization(
@@ -10841,6 +10860,7 @@ impl<M: Clone> MetaInterp<M> {
         // compile.py send_loop_to_backend: forget_optimization_info on the
         // operations and inputargs before the virtualizable reload rewrites
         // them through `_forwarded`.
+        adopt_ops_constants(&unroll_opt.compile_arena, &compiled_ops);
         forget_optimization_info(&compiled_ops);
         forget_optimization_info(&inputargs);
         self.patch_new_loop_to_load_virtualizable_fields(
@@ -12306,6 +12326,7 @@ impl<M: Clone> MetaInterp<M> {
         // compile.py send_loop_to_backend: forget_optimization_info on the
         // operations and inputargs before the virtualizable reload rewrites
         // them through `_forwarded`.
+        adopt_ops_constants(&unroll_opt.compile_arena, &combined_ops);
         forget_optimization_info(&combined_ops);
         forget_optimization_info(&inputargs);
         self.patch_new_loop_to_load_virtualizable_fields(
@@ -12570,6 +12591,7 @@ impl<M: Clone> MetaInterp<M> {
         // compile.py:589-599 `debug_start("jit-backend") +
         // profiler.start_backend() ... try: do_compile_bridge ... finally:
         // ... profiler.end_backend() + debug_stop("jit-backend")`.
+        adopt_ops_constants(&unroll_opt.compile_arena, &combined_ops);
         forget_optimization_info(&combined_ops);
         forget_optimization_info(&inputargs);
         // compile.py do_compile_bridge: log_trace(MARK_TRACE_OPT).write(...)
@@ -13181,6 +13203,7 @@ impl<M: Clone> MetaInterp<M> {
         let num_ops_before = trace_ops.len();
         let mut optimizer = Optimizer::build_opt_chain(&enable_opts, vable_config);
         self.pin_optimizer_host_state(&mut optimizer);
+        optimizer.arena = Rc::clone(&trace.arena);
         optimizer.all_descrs = self.staticdata.all_descrs().lock().clone();
         optimizer.call_pure_results = simple_data.call_pure_results.clone();
         // history.py:_make_op parity: every InputArg carries its type
@@ -13431,6 +13454,7 @@ impl<M: Clone> MetaInterp<M> {
         // compile.py send_loop_to_backend: forget_optimization_info on the
         // operations and inputargs before the virtualizable reload rewrites
         // them through `_forwarded`.
+        adopt_ops_constants(&optimizer.arena, &optimized_ops);
         forget_optimization_info(&optimized_ops);
         forget_optimization_info(&inputargs);
         self.patch_new_loop_to_load_virtualizable_fields(
@@ -13673,6 +13697,7 @@ impl<M: Clone> MetaInterp<M> {
         // Simple optimizer — no unrolling (compile.py SimpleCompileData).
         let mut optimizer = Optimizer::build_opt_chain(&enable_opts, vable_config);
         self.pin_optimizer_host_state(&mut optimizer);
+        optimizer.arena = Rc::clone(&trace.arena);
         optimizer.all_descrs = self.staticdata.all_descrs().lock().clone();
         optimizer.call_pure_results = simple_data.call_pure_results.clone();
         // history.py/261/307 — `Const.type` / `InputArg.type` are
@@ -13869,6 +13894,7 @@ impl<M: Clone> MetaInterp<M> {
         // compile.py send_loop_to_backend: forget_optimization_info on the
         // operations and inputargs before the virtualizable reload rewrites
         // them through `_forwarded`.
+        adopt_ops_constants(&optimizer.arena, &compiled_ops);
         forget_optimization_info(&compiled_ops);
         forget_optimization_info(&inputargs);
         self.patch_new_loop_to_load_virtualizable_fields(
@@ -16192,6 +16218,7 @@ impl<M: Clone> MetaInterp<M> {
         let bridge_runtime_boxes = prepared.runtime_boxes.as_slice();
 
         let mut optimizer = self.make_optimizer();
+        optimizer.arena = Rc::clone(&prepared.arena);
         optimizer.all_descrs = self.staticdata.all_descrs().lock().clone();
         let mut constants = bridge_constants;
         // bridge_inputargs already carry their type via the typed `InputArg`
@@ -16306,6 +16333,7 @@ impl<M: Clone> MetaInterp<M> {
         // compile.py send_loop_to_backend: forget_optimization_info on the
         // operations and inputargs before the virtualizable reload rewrites
         // them through `_forwarded`.
+        adopt_ops_constants(&optimizer.arena, &optimized_ops);
         forget_optimization_info(&optimized_ops);
         forget_optimization_info(&entry_inputargs);
         self.patch_new_loop_to_load_virtualizable_fields(
@@ -17060,6 +17088,7 @@ impl<M: Clone> MetaInterp<M> {
             // profiler.start_backend() ... try: do_compile_bridge ...
             // finally: ... profiler.end_backend() +
             // debug_stop("jit-backend")`.
+            adopt_ops_constants(&optimizer.arena, &optimized_ops);
             forget_optimization_info(&optimized_ops);
             forget_optimization_info(bridge_inputargs);
             // compile.py do_compile_bridge: log_trace(MARK_TRACE_OPT).write(...)
@@ -38525,11 +38554,11 @@ mod forget_optimization_info_tests {
         let guard = Op::new(OpCode::GuardTrue, &[Operand::from_bound_op(&recorded)]);
         guard.setfailargs(smallvec::smallvec![Operand::from_bound_op(&recorded)]);
         let guard = OpRc::new(guard);
-        recorded.set_forwarded_const(Const::Int(3));
+        recorded.set_forwarded_const(Const::Int(3), &arena);
         assert!(
             matches!(
                 recorded.get_forwarded(),
-                Forwarded::Const(_) | Forwarded::SmallConst(_) | Forwarded::SmallWide(_)
+                Forwarded::Const(_) | Forwarded::SmallConst(_)
             ),
             "i32 ConstInt packs as SmallConst"
         );

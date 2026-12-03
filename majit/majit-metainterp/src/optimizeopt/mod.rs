@@ -274,10 +274,6 @@ pub(crate) fn walk_live_op(op: &Op, visitor: &mut dyn FnMut(&mut GcRef)) {
             }
         })
     };
-    // A folded const can sit on `_forwarded` before emit copies it into an arg.
-    // `ForwardedSlot::borrow` copies the packed word; `walk_const_ptr_refs`
-    // still traces the `SmallWide` index.
-    op.forwarded().borrow().walk_const_ptr_refs(visitor);
     // recorder.rs `walk_const_ptr_refs` walks each slot's QuasiImmutDescr
     // (`quasiimmut.py self.struct` / `constantfieldbox`). After
     // `compile_tracing` is taken, this published-op walk is that holder.
@@ -300,11 +296,7 @@ fn walk_live_inputarg_operand(arg: &Operand, visitor: &mut dyn FnMut(&mut GcRef)
     let Some(ia) = arg.bound_inputarg() else {
         return;
     };
-    ia.forwarded.borrow().walk_const_ptr_refs(visitor);
-    if let Some(Value::Ref(mut gcref)) = ia.get_value() {
-        visitor(&mut gcref);
-        ia.set_value(Value::Ref(gcref));
-    }
+    ia.walk_const_ptr_refs_mut(visitor);
 }
 
 #[cfg(test)]
@@ -727,6 +719,99 @@ mod walk_live_op_quasiimmut_tests {
             moved,
             "stored const_ptr_table index is unchanged"
         );
+    }
+
+    /// A bound op forwards to a young Ref constant, is published through
+    /// `CompileLiveOpRoots`, and a moving minor rewrites the Const identity
+    /// (`resoperation.py` `AbstractResOpOrInputArg.set_forwarded`).
+    #[test]
+    fn forwarded_wide_ref_const_survives_moving_gc() {
+        use majit_gc::TypeInfo;
+        use majit_gc::collector::{GcConfig, MiniMarkGC};
+        use majit_gc::shadow_stack::{
+            MutatorExtraAreaGuard, mutator_is_registered, register_mutator, unregister_mutator,
+        };
+        use majit_ir::forwarding::ForwardingHost;
+
+        struct UnregisterOnDrop(bool);
+        impl Drop for UnregisterOnDrop {
+            fn drop(&mut self) {
+                if self.0 {
+                    unregister_mutator();
+                }
+            }
+        }
+
+        // SAFETY: `data` is the `CompileLiveOpRoots` that outlives the
+        // extra-area guard; collection walks it on this thread.
+        unsafe fn walk_compile_live_ops(data: *const (), visitor: &mut dyn FnMut(&mut GcRef)) {
+            // SAFETY: see the function safety comment.
+            let roots = unsafe { &*(data as *const CompileLiveOpRoots) };
+            roots.walk(visitor);
+        }
+
+        let registered_here = !mutator_is_registered();
+        if registered_here {
+            register_mutator();
+        }
+        let _unregister = UnregisterOnDrop(registered_here);
+
+        let mut gc = MiniMarkGC::with_config(GcConfig {
+            nursery_size: 65536,
+            large_object_threshold: 1024,
+            ..GcConfig::default()
+        });
+        let type_id = gc.register_type(TypeInfo::simple(16));
+        let obj = gc.alloc_with_type(type_id, 16);
+        // SAFETY: `alloc_with_type` returned a 16-byte nursery payload.
+        unsafe {
+            *(obj.0 as *mut u64) = 0xA11C_E7A7;
+        }
+
+        let arena = CompileArena::new();
+        let op = OpRc::new(Op::new(OpCode::SameAsR, &[]));
+        op.set_forwarded_const(majit_ir::Const::from_gcref(obj), &arena);
+        let index = majit_ir::const_ptr_table::intern(obj);
+        let host = Operand::from_bound_op(&op);
+        assert_eq!(
+            host.get_box_replacement(false).const_value(),
+            Some(Value::Ref(obj))
+        );
+
+        let ops = vec![op];
+        let mut roots = CompileLiveOpRoots::default();
+        let _published = roots.publish_vec(&ops);
+        // SAFETY: `roots` outlives this guard; the walker only reads it
+        // during `do_collect_nursery` on this thread.
+        let _area = unsafe {
+            MutatorExtraAreaGuard::new(
+                walk_compile_live_ops,
+                &roots as *const CompileLiveOpRoots as *const (),
+                "forwarded_wide_ref_const_survives_moving_gc",
+            )
+        };
+
+        gc.do_collect_nursery();
+
+        let first = Operand::from_bound_op(&ops[0]).get_box_replacement(false);
+        let second = Operand::from_bound_op(&ops[0]).get_box_replacement(false);
+        assert_eq!(
+            first, second,
+            "get_box_replacement reuses the same Const identity"
+        );
+        assert!(first.is_constant());
+        let Some(Value::Ref(moved)) = first.const_value() else {
+            panic!("forwarded const stays a Ref after the minor");
+        };
+        assert_ne!(moved, obj, "minor forwards the nursery ConstPtr");
+        // SAFETY: `moved` is the forwarded payload of `obj`.
+        assert_eq!(unsafe { *(moved.0 as *const u64) }, 0xA11C_E7A7);
+        assert_eq!(
+            majit_ir::const_ptr_table::resolve(index),
+            moved,
+            "stored const_ptr_table index is unchanged"
+        );
+        assert_eq!(second.const_value(), Some(Value::Ref(moved)));
     }
 }
 
@@ -4448,8 +4533,7 @@ impl OptContext {
         let result = match &fwd {
             majit_ir::forwarding::Forwarded::Info(info) => Some(info.clone()),
             majit_ir::forwarding::Forwarded::Const(_)
-            | majit_ir::forwarding::Forwarded::SmallConst(_)
-            | majit_ir::forwarding::Forwarded::SmallWide(_) => {
+            | majit_ir::forwarding::Forwarded::SmallConst(_) => {
                 // optimizer.py `getinfo` parity for the Const
                 // terminal — Refs surface as `ConstPtrInfo`, Floats as
                 // `FloatConstInfo`, Ints as `IntBound::from_constant`.
@@ -5080,7 +5164,7 @@ impl OptContext {
             let value = newop
                 .const_value()
                 .expect("is_constant() implies const_value() Some");
-            op.set_forwarded_const(majit_ir::Const::from_value(value));
+            op.set_forwarded_const(majit_ir::Const::from_value(value), &self.arena);
         } else if let Some(target_op) = newop.bound_op() {
             // Op-target chain step: route through Forwarded::Op(Rc<Op>)
             // so the chain refers to the canonical Rc<Op> (PyPy
@@ -5564,7 +5648,7 @@ impl OptContext {
             // `Forwarded::None` so an earlier pass's PtrInfo / IntBound /
             // Box(Const) forwarding is never clobbered.
             if matches!(box_.get_forwarded(), majit_ir::forwarding::Forwarded::None) {
-                box_.set_forwarded_const(majit_ir::Const::from_value(value));
+                box_.set_forwarded_const(majit_ir::Const::from_value(value), &self.arena);
             }
         }
     }
@@ -5809,7 +5893,7 @@ impl OptContext {
         if matches!(value, Value::Void) {
             panic!("make_constant: Value::Void has no ConstVoid upstream (history.py:220/261/307)");
         }
-        op.set_forwarded_const(value.to_const());
+        op.set_forwarded_const(value.to_const(), &self.arena);
     }
 
     /// info.py (AbstractStructPtrInfo) + info.py (ArrayPtrInfo)
@@ -6296,6 +6380,7 @@ impl OptContext {
     pub(crate) fn force_box_inline(&mut self, op: &Operand) -> Operand {
         // optimizer.py: op = get_box_replacement(op)
         if op.is_constant() {
+            self.arena.adopt_operand(op);
             return op.clone();
         }
         let resolved_box = self.resolve_operand_operand(op);
@@ -6306,6 +6391,7 @@ impl OptContext {
         // const-resolved results — otherwise the Const reaches `used_boxes`
         // and the carried label slot trips `OpRef::raw()` in unroll.rs.
         if resolved_box.is_constant() {
+            self.arena.adopt_operand(&resolved_box);
             return resolved_box;
         }
         let tracked = self
@@ -7561,7 +7647,6 @@ impl OptContext {
                 // walker into a fresh operand whose own slot is None.
                 Forwarded::Const(_)
                 | Forwarded::SmallConst(_)
-                | Forwarded::SmallWide(_)
                 | Forwarded::Op(_)
                 | Forwarded::InputArg(_) => {
                     unreachable!(
@@ -7725,7 +7810,6 @@ impl OptContext {
                 // walker into a fresh operand whose own slot is None.
                 Forwarded::Const(_)
                 | Forwarded::SmallConst(_)
-                | Forwarded::SmallWide(_)
                 | Forwarded::Op(_)
                 | Forwarded::InputArg(_) => {
                     unreachable!(
@@ -8291,7 +8375,6 @@ impl OptContext {
                         // and this arm fired.
                         Forwarded::Const(_)
                         | Forwarded::SmallConst(_)
-                        | Forwarded::SmallWide(_)
                         | Forwarded::Op(_)
                         | Forwarded::InputArg(_) => {
                             unreachable!("chain walker terminal")
@@ -9316,7 +9399,10 @@ mod opt_context_pos_tests {
         let pos = OpRef::int_op(5);
         let op = Op::new(OpCode::SameAsI, &[]);
         op.pos().set(pos);
-        op.set_forwarded_const(majit_ir::Const::from_value(majit_ir::Value::Int(7)));
+        op.set_forwarded_const(
+            majit_ir::Const::from_value(majit_ir::Value::Int(7)),
+            &ctx.arena,
+        );
         let op_rc = OpRc::new(op);
         let info = ctx
             .take_preamble_forwarded_opinfo(&op_rc)
@@ -9520,7 +9606,7 @@ mod boxref_forwarding_tests {
         let (a, _op_a) = bound_resop_operand(Type::Int, 10);
         let (b, op_b) = bound_resop_operand(Type::Int, 11);
         a.set_forwarded_op(&op_b);
-        b.set_forwarded_const(majit_ir::Const::Int(99));
+        b.set_forwarded_const(majit_ir::Const::Int(99), &ctx.arena);
         ctx.with_resolved_operand(&a, |got| {
             let owned = ctx.resolve_operand_operand(&a);
             assert!(got.same_box(&owned), "op-chain terminals must match");
@@ -9727,7 +9813,7 @@ mod boxref_forwarding_tests {
         ctx.make_equal_to(&b0, &const_box);
         assert!(b0.get_box_replacement(false).is_constant());
         // `Forwarded::Const(constval)` planted directly via set_forwarded_const.
-        b1.set_forwarded_const(majit_ir::Const::Int(42));
+        b1.set_forwarded_const(majit_ir::Const::Int(42), &ctx.arena);
         let first = b1.get_box_replacement(false);
         let second = b1.get_box_replacement(false);
         assert!(first.is_constant());
@@ -10544,7 +10630,7 @@ mod boxref_forwarding_tests {
         let recorder = majit_ir::InputArg::from_type_rc(Type::Ref, SLOT);
         let host = majit_ir::InputArg::from_type_rc(Type::Ref, BASE + SLOT);
         let host_arg = Operand::from_bound_inputarg(&host);
-        host_arg.set_forwarded_const(majit_ir::Const::from_gcref(majit_ir::GcRef(0)));
+        host_arg.set_forwarded_const(majit_ir::Const::from_gcref(majit_ir::GcRef(0)), &ctx.arena);
         ctx.inputargs = vec![Operand::none(); NUM_INPUTS];
         ctx.inputargs[SLOT as usize] = host_arg.clone();
 
@@ -10665,7 +10751,7 @@ mod boxref_forwarding_tests {
         // The position a shifted read would land on if the base were not 0.
         let decoy = majit_ir::InputArg::from_type_rc(Type::Ref, SLOT + 11);
         let decoy_arg = Operand::from_bound_inputarg(&decoy);
-        decoy_arg.set_forwarded_const(majit_ir::Const::from_gcref(majit_ir::GcRef(0)));
+        decoy_arg.set_forwarded_const(majit_ir::Const::from_gcref(majit_ir::GcRef(0)), &ctx.arena);
 
         let body_arg = Operand::from_bound_inputarg(&recorder);
         let resolved = ctx
