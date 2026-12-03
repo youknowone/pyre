@@ -1057,6 +1057,26 @@ pub mod word_publish {
             self.0 as usize as i64
         }
     }
+    impl WordAbi for pyre_object::dictmultiobject::ObjectKey {
+        type Reg = i64;
+        const IS_WORD: bool = false;
+        fn from_reg(reg: i64) -> Self {
+            Self(reg as usize as pyre_object::PyObjectRef)
+        }
+        fn into_reg(self) -> i64 {
+            self.0 as usize as i64
+        }
+    }
+    impl WordAbi for pyre_object::setobject::IdentitySetKey {
+        type Reg = i64;
+        const IS_WORD: bool = false;
+        fn from_reg(reg: i64) -> Self {
+            Self(reg as usize as pyre_object::PyObjectRef)
+        }
+        fn into_reg(self) -> i64 {
+            self.0 as usize as i64
+        }
+    }
     impl WordAbi for pyre_object::dictmultiobject::BytesKey {
         type Reg = i64;
         const IS_WORD: bool = false;
@@ -7004,7 +7024,9 @@ fn register_replace_value_inst(entries: &mut Vec<(&'static str, i64)>) {
 
 fn register_rdict_dont_look_inside_inst<K, V, S>(entries: &mut Vec<(&'static str, i64)>)
 where
-    K: std::hash::Hash
+    K: ResidualSlot
+        + WasmWord
+        + std::hash::Hash
         + Eq
         + Copy
         + pyre_object::rordereddict::EntryDummy

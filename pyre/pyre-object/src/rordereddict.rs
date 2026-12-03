@@ -452,6 +452,53 @@ impl<K, V, S: Default> Default for RDict<K, V, S> {
     }
 }
 
+/// `framework.py` `push_roots` of the table livevars (`d.entries`, `d.indexes`, and the table itself when it is
+/// a GC object), spelled out at the call site so the enclosing root bracket erases in jitcode. Answers the slot
+/// holding `d.entries`; `d.indexes` is the next slot. See [`RDict::pin_table_and_entries`].
+macro_rules! pin_table_and_entries {
+    ($d:expr) => {{
+        let entries_slot = crate::gc_roots::pin_roots(&[
+            $d.entries as crate::PyObjectRef,
+            $d.indexes as crate::PyObjectRef,
+        ]);
+        let entries = crate::gc_roots::shadow_stack_get(entries_slot);
+        if !entries.is_null() {
+            crate::gc_hook::gc_store_write_barrier(entries as crate::gc_hook::GCREF);
+        }
+        let table = &*$d as *const _ as crate::gc_hook::GCREF;
+        crate::gc_hook::gc_store_write_barrier(table);
+        crate::gc_roots::pin_root_if_owned(table as crate::PyObjectRef);
+        entries_slot
+    }};
+}
+
+/// `framework.py` `pop_roots` for the pinned `d.entries` / `d.indexes`. See
+/// [`RDict::reload_table_and_entries`].
+macro_rules! reload_table_and_entries {
+    ($d:expr, $entries_slot:expr) => {{
+        let entries_slot = $entries_slot;
+        // Address identity: after erasure the slot read is the published word itself, whose pointer type
+        // differs from the field's, so the comparison is on addresses.
+        let entries_word = crate::gc_roots::shadow_stack_get(entries_slot);
+        let indexes_word = crate::gc_roots::shadow_stack_get(entries_slot + 1);
+        if !($d.entries as usize == entries_word as usize && $d.indexes as usize == indexes_word as usize)
+            && !crate::gc_hook::try_gc_owns_object(&mut *$d as *mut _ as crate::gc_hook::GCREF)
+        {
+            $d.entries = entries_word as *mut _;
+            $d.indexes = indexes_word as *mut TypedItemsBlock;
+        }
+    }};
+}
+
+/// Publish the live `d.entries` / `d.indexes` into an existing pin. See [`RDict::publish_table_to_pin`].
+macro_rules! publish_table_to_pin {
+    ($d:expr, $entries_slot:expr) => {{
+        let entries_slot = $entries_slot;
+        crate::gc_roots::shadow_stack_set(entries_slot, $d.entries as PyObjectRef);
+        crate::gc_roots::shadow_stack_set(entries_slot + 1, $d.indexes as PyObjectRef);
+    }};
+}
+
 impl<K, V, S> RDict<K, V, S> {
     /// Sized for `capacity` entries without a reindex, which is what
     /// `_ll_dict_resize_to` would have picked once they were all in
@@ -535,9 +582,9 @@ impl<K, V, S> RDict<K, V, S> {
     #[inline]
     pub(crate) fn barrier_entries(&self) {
         if !self.entries.is_null() {
-            crate::gc_hook::try_gc_write_barrier(self.entries as crate::gc_hook::GCREF);
+            crate::gc_hook::gc_store_write_barrier(self.entries as crate::gc_hook::GCREF);
         }
-        crate::gc_hook::try_gc_write_barrier(self as *const Self as crate::gc_hook::GCREF);
+        crate::gc_hook::gc_store_write_barrier(self as *const Self as crate::gc_hook::GCREF);
     }
 
     /// `framework.py` `push_roots` around `_ll_malloc_entries`: the table
@@ -561,23 +608,7 @@ impl<K, V, S> RDict<K, V, S> {
     /// of re-reading the field.
     #[inline]
     pub(crate) fn pin_table_and_entries(&self) -> usize {
-        // Publish both array livevars (`framework.py` push_roots). A stack
-        // table has no traced owner slot that would otherwise keep its
-        // nursery index alive or rewrite `d.indexes` / `d.entries`.
-        let entries_slot = crate::gc_roots::pin_roots(&[
-            self.entries as crate::PyObjectRef,
-            self.indexes as crate::PyObjectRef,
-        ]);
-        let entries = crate::gc_roots::shadow_stack_get(entries_slot);
-        if !entries.is_null() {
-            crate::gc_hook::try_gc_write_barrier(entries as crate::gc_hook::GCREF);
-        }
-        let table = self as *const Self as crate::gc_hook::GCREF;
-        crate::gc_hook::try_gc_write_barrier(table);
-        if crate::gc_hook::try_gc_owns_object(table) {
-            let _ = crate::gc_roots::pin_root(table as crate::PyObjectRef);
-        }
-        entries_slot
+        pin_table_and_entries!(self)
     }
 
     /// `framework.py` `pop_roots` for the pinned `d.entries` / `d.indexes`.
@@ -598,16 +629,7 @@ impl<K, V, S> RDict<K, V, S> {
     /// store through a pointer derived from `&self`.
     #[inline]
     fn reload_table_and_entries(&mut self, entries_slot: usize) {
-        let entries = pinned_entries(entries_slot);
-        let indexes = crate::gc_roots::shadow_stack_get(entries_slot + 1) as *mut TypedItemsBlock;
-        if self.entries == entries && self.indexes == indexes {
-            return;
-        }
-        if crate::gc_hook::try_gc_owns_object(self as *mut Self as crate::gc_hook::GCREF) {
-            return;
-        }
-        self.entries = entries;
-        self.indexes = indexes;
+        reload_table_and_entries!(self, entries_slot)
     }
 
     /// Publish the live `d.entries` / `d.indexes` into an existing pin after
@@ -615,8 +637,7 @@ impl<K, V, S> RDict<K, V, S> {
     /// collecting call forwards the new arrays.
     #[inline]
     fn publish_table_to_pin(&self, entries_slot: usize) {
-        crate::gc_roots::shadow_stack_set(entries_slot, self.entries as PyObjectRef);
-        crate::gc_roots::shadow_stack_set(entries_slot + 1, self.indexes as PyObjectRef);
+        publish_table_to_pin!(self, entries_slot)
     }
 
     /// `ll_dict_copy` into a table that is already a GC object.
@@ -1192,7 +1213,7 @@ impl<K, V, S> RDict<K, V, S> {
 
 /// `ll_call_lookup_function` / `ll_dict_lookup` `look_inside_iff`:
 /// `jit.isvirtual(d)`.
-fn rdict_lookup_iff<K, V, S, Q: ?Sized>(d: &RDict<K, V, S>, _hash: u64, _key: &Q) -> bool {
+fn rdict_lookup_iff<K, V, S, Q>(d: &RDict<K, V, S>, _hash: u64, _key: Q) -> bool {
     majit_rlib::jit::isvirtual(d)
 }
 
@@ -1302,13 +1323,13 @@ where
 ///
 /// look_inside_iff(isvirtual(d)) as [`ll_dict_lookup_orig`].
 #[majit_macros::unroll_safe]
-pub fn ll_dict_lookup_for_store_orig<K, V, S, Q>(d: &RDict<K, V, S>, hash: u64, key: &Q) -> isize
+pub fn ll_dict_lookup_for_store_orig<K, V, S, Q>(d: &RDict<K, V, S>, hash: u64, key: Q) -> isize
 where
     K: Hash + Eq + Copy + EntryDummy,
     V: Copy + EntryDummy,
     S: BuildHasher,
     (K, V): GcEntriesType,
-    Q: Equivalent<K> + ?Sized,
+    Q: Equivalent<K>,
 {
     let n = d.index_len();
     debug_assert!(n != 0);
@@ -1350,25 +1371,25 @@ where
 pub fn ll_dict_lookup_for_store_trampoline<K, V, S, Q>(
     d: &RDict<K, V, S>,
     hash: u64,
-    key: &Q,
+    key: Q,
 ) -> isize
 where
     K: Hash + Eq + Copy + EntryDummy,
     V: Copy + EntryDummy,
     S: BuildHasher,
     (K, V): GcEntriesType,
-    Q: Equivalent<K> + ?Sized,
+    Q: Equivalent<K>,
 {
     ll_dict_lookup_for_store_orig(d, hash, key)
 }
 
-pub fn ll_dict_lookup_for_store<K, V, S, Q>(d: &RDict<K, V, S>, hash: u64, key: &Q) -> isize
+pub fn ll_dict_lookup_for_store<K, V, S, Q>(d: &RDict<K, V, S>, hash: u64, key: Q) -> isize
 where
     K: Hash + Eq + Copy + EntryDummy,
     V: Copy + EntryDummy,
     S: BuildHasher,
     (K, V): GcEntriesType,
-    Q: Equivalent<K> + ?Sized,
+    Q: Equivalent<K> + Copy,
 {
     if !majit_rlib::jit::we_are_jitted() || rdict_lookup_iff(d, hash, key) {
         ll_dict_lookup_for_store_orig(d, hash, key)
@@ -1485,13 +1506,13 @@ where
 /// `RandomState::build_hasher` is not a translation subject.
 #[inline(never)]
 #[majit_macros::dont_look_inside]
-pub fn ll_dict_hash_of<K, V, S, Q>(d: &RDict<K, V, S>, key: &Q) -> u64
+pub fn ll_dict_hash_of<K, V, S, Q>(d: &RDict<K, V, S>, key: Q) -> u64
 where
     K: Hash + Eq + Copy + EntryDummy + GcRefOffsets,
     V: Copy + EntryDummy + GcRefOffsets,
     S: BuildHasher,
     (K, V): GcEntriesType,
-    Q: Hash + ?Sized,
+    Q: Hash,
 {
     let mut state = d.hash_builder.build_hasher();
     key.hash(&mut state);
@@ -1623,8 +1644,8 @@ fn ll_dict_setitem_lookup_done_orig<K, V, S>(
     // allocates nothing.
     if d.num_ever_used_items == d.allocated_len() || rc <= 0 {
         let _roots = crate::gc_roots::push_roots();
-        let value_slot = pin_gcrefs(&_roots, &value);
-        let key_slot = pin_gcrefs(&_roots, &key);
+        let value_slot = _roots.pin_roots(&[value.gc_word()]);
+        let key_slot = _roots.pin_roots(&[key.gc_word()]);
         let entries_slot = d.pin_table_and_entries();
         if d.num_ever_used_items == d.allocated_len() {
             reindexed = ll_dict_grow(d);
@@ -1645,8 +1666,8 @@ fn ll_dict_setitem_lookup_done_orig<K, V, S>(
             reindexed = true;
             rc = d.resize_counter - 3;
         }
-        reload_gcrefs(&_roots, &mut value, value_slot);
-        reload_gcrefs(&_roots, &mut key, key_slot);
+        value = value.with_gc_word(_roots.get(value_slot));
+        key = key.with_gc_word(_roots.get(key_slot));
     }
     if reindexed || i < 0 {
         let slot = d.next_slot();
@@ -1658,18 +1679,15 @@ fn ll_dict_setitem_lookup_done_orig<K, V, S>(
     let key = reload_key_gc_refs(key, key_base);
     let value = reload_key_gc_refs(value, value_base);
     let slot = d.num_ever_used_items;
-    d.barrier_entries();
-    unsafe {
-        std::ptr::write(
-            d.entry_ptr().add(slot),
-            Entry {
-                key,
-                f_valid: true,
-                value,
-                f_hash: hash,
-            },
-        );
-    }
+    // `_ll_dict_setitem_lookup_done`: `entry.key = key`, `entry.value =
+    // value`, ... on the `GcArray(Struct)` item. Each is a
+    // `setinteriorfield_gc` that the backend rewrite barriers; a
+    // whole-struct copy would be a residual store with no barrier.
+    let entry = d.entry_at_mut(slot);
+    entry.key = key;
+    entry.f_valid = true;
+    entry.value = value;
+    entry.f_hash = hash;
     d.num_ever_used_items += 1;
     d.num_live_items += 1;
 }
@@ -1741,30 +1759,6 @@ where
     ll_dict_del_orig(d, hash, index);
 }
 
-/// Pin each GC word inside `val` (`framework.py` `push_roots`).
-///
-/// `_ll_malloc_entries` may collect; a Rust local is not a traced livevar,
-/// so the collector cannot rewrite it. The matching [`reload_gcrefs`]
-/// reads the forwarded word back after that malloc.
-fn pin_gcrefs<T: GcRefOffsets>(roots: &crate::gc_roots::RootScope, val: &T) -> usize {
-    let start = crate::gc_roots::shadow_stack_len();
-    let base = val as *const T as usize;
-    for &off in T::GC_REF_OFFSETS {
-        let p = unsafe { *((base + off) as *const crate::PyObjectRef) };
-        let _ = roots.pin_root(p);
-    }
-    start
-}
-
-fn reload_gcrefs<T: GcRefOffsets>(roots: &crate::gc_roots::RootScope, val: &mut T, start: usize) {
-    let base = val as *mut T as usize;
-    for (i, &off) in T::GC_REF_OFFSETS.iter().enumerate() {
-        unsafe {
-            *((base + off) as *mut crate::PyObjectRef) = roots.get(start + i);
-        }
-    }
-}
-
 impl<K, V, S> RDict<K, V, S>
 where
     K: Copy + EntryDummy + GcRefOffsets,
@@ -1826,7 +1820,7 @@ where
 {
     /// `d.keyhash` / `fnkeyhash` (rordereddict.py). Body is [`ll_dict_hash_of`].
     #[inline]
-    fn hash_of<Q: Hash + ?Sized>(&self, key: &Q) -> u64 {
+    fn hash_of<Q: Hash>(&self, key: Q) -> u64 {
         ll_dict_hash_of(self, key)
     }
 
@@ -1874,9 +1868,9 @@ where
     /// one that ended the probe (rordereddict.py).
     ///
     /// Carries [`Self::lookup`]'s note on a comparison that mutates the dict.
-    fn lookup_for_store<Q>(&self, hash: u64, key: &Q) -> Result<usize, usize>
+    fn lookup_for_store<Q>(&self, hash: u64, key: Q) -> Result<usize, usize>
     where
-        Q: Equivalent<K> + ?Sized,
+        Q: Equivalent<K> + Copy,
     {
         let i = ll_dict_lookup_for_store(self, hash, key);
         if i >= 0 {
@@ -2102,13 +2096,14 @@ where
         let _roots = crate::gc_roots::push_roots();
         let mut key = key;
         let mut value = value;
-        let value_slot = pin_gcrefs(&_roots, &value);
-        let key_slot = pin_gcrefs(&_roots, &key);
-        let entries_slot = self.pin_table_and_entries();
-        let hash = self.hash_of(&key);
-        self.reload_table_and_entries(entries_slot);
-        reload_gcrefs(&_roots, &mut value, value_slot);
-        reload_gcrefs(&_roots, &mut key, key_slot);
+        let value_slot = _roots.pin_roots(&[value.gc_word()]);
+        let key_slot = _roots.pin_roots(&[key.gc_word()]);
+        // The table pins are spelled out here (not a call) so this bracket erases (framework.py push_roots).
+        let entries_slot = pin_table_and_entries!(self);
+        let hash = self.hash_of(key);
+        reload_table_and_entries!(self, entries_slot);
+        value = value.with_gc_word(_roots.get(value_slot));
+        key = key.with_gc_word(_roots.get(key_slot));
         self.insert_with_hash(hash, key, value)
     }
 
@@ -2122,20 +2117,20 @@ where
         let _roots = crate::gc_roots::push_roots();
         let mut key = key;
         let mut value = value;
-        let value_slot = pin_gcrefs(&_roots, &value);
-        let key_slot = pin_gcrefs(&_roots, &key);
-        let entries_slot = self.pin_table_and_entries();
+        let value_slot = _roots.pin_roots(&[value.gc_word()]);
+        let key_slot = _roots.pin_roots(&[key.gc_word()]);
+        let entries_slot = pin_table_and_entries!(self);
         if self.index_len() == 0 {
             if !self.reindex(DICT_INITSIZE) {
-                self.reload_table_and_entries(entries_slot);
+                reload_table_and_entries!(self, entries_slot);
                 return None;
             }
-            self.publish_table_to_pin(entries_slot);
+            publish_table_to_pin!(self, entries_slot);
         }
-        let index_slot = match self.lookup_for_store(hash, &key) {
+        let index_slot = match self.lookup_for_store(hash, key) {
             Ok(slot) => {
-                self.reload_table_and_entries(entries_slot);
-                reload_gcrefs(&_roots, &mut value, value_slot);
+                reload_table_and_entries!(self, entries_slot);
+                value = value.with_gc_word(_roots.get(value_slot));
                 assert!(self.entry_valid(slot), "valid slot");
                 // `_ll_dict_setitem_lookup_done` found arm: `entry.value = value`.
                 let e = self.entry_at_mut(slot);
@@ -2145,9 +2140,9 @@ where
             }
             Err(index_slot) => index_slot,
         };
-        self.reload_table_and_entries(entries_slot);
-        reload_gcrefs(&_roots, &mut value, value_slot);
-        reload_gcrefs(&_roots, &mut key, key_slot);
+        reload_table_and_entries!(self, entries_slot);
+        value = value.with_gc_word(_roots.get(value_slot));
+        key = key.with_gc_word(_roots.get(key_slot));
         self.setitem_lookup_done(hash, Some(index_slot), key, value);
         None
     }
@@ -2175,13 +2170,13 @@ where
         let _roots = crate::gc_roots::push_roots();
         let mut key = key;
         let mut value = value;
-        let value_slot = pin_gcrefs(&_roots, &value);
-        let key_slot = pin_gcrefs(&_roots, &key);
-        let entries_slot = self.pin_table_and_entries();
-        let hash = self.hash_of(&key);
-        self.reload_table_and_entries(entries_slot);
-        reload_gcrefs(&_roots, &mut value, value_slot);
-        reload_gcrefs(&_roots, &mut key, key_slot);
+        let value_slot = _roots.pin_roots(&[value.gc_word()]);
+        let key_slot = _roots.pin_roots(&[key.gc_word()]);
+        let entries_slot = pin_table_and_entries!(self);
+        let hash = self.hash_of(key);
+        reload_table_and_entries!(self, entries_slot);
+        value = value.with_gc_word(_roots.get(value_slot));
+        key = key.with_gc_word(_roots.get(key_slot));
         self.insert_known_absent_with_hash(hash, key, value);
     }
 
@@ -2195,18 +2190,18 @@ where
         let _roots = crate::gc_roots::push_roots();
         let mut key = key;
         let mut value = value;
-        let value_slot = pin_gcrefs(&_roots, &value);
-        let key_slot = pin_gcrefs(&_roots, &key);
-        let entries_slot = self.pin_table_and_entries();
+        let value_slot = _roots.pin_roots(&[value.gc_word()]);
+        let key_slot = _roots.pin_roots(&[key.gc_word()]);
+        let entries_slot = pin_table_and_entries!(self);
         if self.index_len() == 0 {
             if !self.reindex(DICT_INITSIZE) {
-                self.reload_table_and_entries(entries_slot);
+                reload_table_and_entries!(self, entries_slot);
                 return;
             }
-            self.publish_table_to_pin(entries_slot);
+            publish_table_to_pin!(self, entries_slot);
         }
-        reload_gcrefs(&_roots, &mut value, value_slot);
-        reload_gcrefs(&_roots, &mut key, key_slot);
+        value = value.with_gc_word(_roots.get(value_slot));
+        key = key.with_gc_word(_roots.get(key_slot));
         self.setitem_lookup_done(hash, None, key, value);
     }
 
@@ -3682,7 +3677,7 @@ mod tests {
         let lookup_hash = same_bucket_hash(3);
         assert_ne!(lookup_hash, 3);
         assert_eq!(ll_dict_lookup(&d, lookup_hash, &key), 0);
-        assert_eq!(d.lookup_for_store(lookup_hash, &key), Ok(0));
+        assert_eq!(d.lookup_for_store(lookup_hash, key), Ok(0));
     }
 
     #[test]
@@ -3698,10 +3693,10 @@ mod tests {
         };
         assert_eq!(d.insert_with_hash(3, stored, 42), None);
         assert_eq!(ll_dict_lookup(&d, 3, &probe), 0);
-        assert_eq!(d.lookup_for_store(3, &probe), Ok(0));
+        assert_eq!(d.lookup_for_store(3, probe), Ok(0));
         let lookup_hash = same_bucket_hash(3);
         assert_eq!(ll_dict_lookup(&d, lookup_hash, &probe), -1);
-        assert!(d.lookup_for_store(lookup_hash, &probe).is_err());
+        assert!(d.lookup_for_store(lookup_hash, probe).is_err());
     }
 
     #[test]
@@ -3710,10 +3705,21 @@ mod tests {
         d.insert(1, ());
         d.insert(2, ());
         let hash_of_1 = d.hash_of(&1);
-        let found = d.lookup_for_store(hash_of_1, &1);
+        let found = d.lookup_for_store(hash_of_1, 1);
         assert!(found.is_ok());
         assert_eq!(found.ok(), d.lookup(hash_of_1, &1));
         let h = d.hash_of(&99);
-        assert!(matches!(d.lookup_for_store(h, &99), Err(_)));
+        assert!(matches!(d.lookup_for_store(h, 99), Err(_)));
+    }
+
+    #[test]
+    fn scalar_key_lookup_and_hash_helpers_take_the_key_by_value() {
+        let mut d: RDict<i64, (), crate::dictmultiobject::IntKeyHash> = RDict::new();
+        let f: fn(&RDict<i64, (), _>, u64, i64) -> isize =
+            ll_dict_lookup_for_store_trampoline::<i64, (), _, i64>;
+        let h: fn(&RDict<i64, (), _>, i64) -> u64 = ll_dict_hash_of::<i64, (), _, i64>;
+        d.insert(7, ());
+        assert!(f(&d, h(&d, 7), 7) >= 0);
+        assert!(f(&d, h(&d, 99), 99) < 0);
     }
 }
