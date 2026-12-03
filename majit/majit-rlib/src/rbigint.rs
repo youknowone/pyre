@@ -5784,13 +5784,19 @@ fn parse_string_from_binary_base(
 
     let mut n = 0_i64;
     while parser.next_digit()? >= 0 {
-        n = n.checked_add(1).ok_or(RBigIntError::ParseString)?;
+        n += 1;
     }
-    let bits = n
-        .checked_mul(bits_per_char)
-        .and_then(|value| value.checked_add(SHIFT - 1))
-        .ok_or(RBigIntError::ParseString)?;
-    let b = (bits / SHIFT).max(1);
+    // `b = ovfcheck(n * bits_per_char); b = ovfcheck(b + (SHIFT - 1))`;
+    // OverflowError is ParseStringError.
+    let b = match n.checked_mul(bits_per_char) {
+        Some(b) => b,
+        None => return Err(RBigIntError::ParseString),
+    };
+    let b = match b.checked_add(SHIFT - 1) {
+        Some(b) => b,
+        None => return Err(RBigIntError::ParseString),
+    };
+    let b = (b / SHIFT).max(1);
     let mut z = RBigInt::with_size(b, parser.sign);
 
     let mut accum = 0_u128;

@@ -12845,6 +12845,109 @@ fn parse_digit_string_five_crate_holder_fields_are_getfield() {
     }
 }
 
+/// `rbigint.py parse_string_from_binary_base` spells the bit-count as two
+/// `ovfcheck`s under `except OverflowError: raise ParseStringError`.  The
+/// port matches each `checked_mul` / `checked_add` on the spot, so both
+/// must lift to `*_ovf` with an OverflowError edge and leave no residual
+/// `checked_add` / `checked_mul`.  Loads the real five-crate LLBC, so
+/// ignored by default.
+#[test]
+#[ignore]
+fn parse_string_from_binary_base_checked_arith_is_ovf_op() {
+    use crate::model::{CallTarget, ExitSwitch, OpKind};
+    use crate::runtime_names::artifacts;
+
+    let Some(rlib) = crate::test_support::load_ullbc_if_present(artifacts::MAJIT_RLIB_ULLBC) else {
+        return;
+    };
+    let Some(object) = crate::test_support::load_ullbc_if_present(artifacts::OBJECT_ULLBC) else {
+        return;
+    };
+    let Some(interpreter) =
+        crate::test_support::load_ullbc_if_present(artifacts::INTERPRETER_ULLBC)
+    else {
+        return;
+    };
+    let Some(module) = crate::test_support::load_ullbc_if_present(artifacts::MODULE_ULLBC) else {
+        return;
+    };
+    let Some(jit) = crate::test_support::load_ullbc_if_present(artifacts::JIT_ULLBC) else {
+        return;
+    };
+    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
+        &[rlib, object, interpreter, module, jit],
+        crate::HostStaticAddrs::default(),
+        &["rbigint"],
+        &["parse_string_from_binary_base"],
+    )
+    .expect("build five-crate parse_string_from_binary_base graph");
+    let function = program
+        .functions
+        .iter()
+        .find(|function| {
+            function.name == "parse_string_from_binary_base"
+                || function.call_segments.last().map(String::as_str)
+                    == Some("parse_string_from_binary_base")
+                || function.harvest_segments.last().map(String::as_str)
+                    == Some("parse_string_from_binary_base")
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "parse_string_from_binary_base in five-crate program; candidates={:?}",
+                program
+                    .functions
+                    .iter()
+                    .map(|function| (
+                        &function.module_path,
+                        &function.name,
+                        &function.call_segments
+                    ))
+                    .collect::<Vec<_>>()
+            )
+        });
+    let graph = function.graph();
+    let residual_checked = graph
+        .blocks
+        .iter()
+        .flat_map(|b| b.operations.iter())
+        .filter(|op| {
+            matches!(
+                &op.kind,
+                OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, .. }
+                    if matches!(
+                        segments.last().map(String::as_str),
+                        Some("checked_add" | "checked_mul")
+                    )
+            )
+        })
+        .count();
+    assert_eq!(residual_checked, 0, "graph: {graph:#?}");
+    let mul_ovf_blocks = graph
+        .blocks
+        .iter()
+        .filter(|b| matches!(b.exitswitch, Some(ExitSwitch::LastException)))
+        .filter(|b| {
+            matches!(
+                b.operations.last().map(|op| &op.kind),
+                Some(OpKind::BinOp { op, .. }) if op == "mul_ovf"
+            )
+        })
+        .count();
+    assert!(mul_ovf_blocks >= 1, "graph: {graph:#?}");
+    let add_ovf_blocks = graph
+        .blocks
+        .iter()
+        .filter(|b| matches!(b.exitswitch, Some(ExitSwitch::LastException)))
+        .filter(|b| {
+            matches!(
+                b.operations.last().map(|op| &op.kind),
+                Some(OpKind::BinOp { op, .. }) if op == "add_ovf"
+            )
+        })
+        .count();
+    assert!(add_ovf_blocks >= 1, "graph: {graph:#?}");
+}
+
 #[test]
 fn absorb_struct_field_rows_replaces_empty_opaque_identity_rows() {
     use crate::front::semantic::StructFieldRegistry;
