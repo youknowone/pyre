@@ -41,6 +41,7 @@ use super::signature::ParamType;
 use crate::flowspace::argument::{CallShape, Signature};
 use crate::flowspace::model::{ConstValue, Constant, HostObject, host_getattr};
 use crate::flowspace::pygraph::PyGraph;
+use crate::parse::CallPath;
 use crate::tool::algo::unionfind::SharedUnionFindInfo;
 
 pub type GraphBuilder<'a> = Box<
@@ -1085,13 +1086,13 @@ pub(crate) fn desc_as_host_instance(entry: &DescEntry) -> HostObject {
 /// the key's storage.
 #[derive(Clone, Debug)]
 pub(crate) struct FuncobjKey {
-    segments: Rc<[String]>,
+    segments: Rc<CallPath>,
     skip: usize,
 }
 
 impl FuncobjKey {
     pub(crate) fn as_slice(&self) -> &[String] {
-        &self.segments[self.skip..]
+        &self.segments.segments[self.skip..]
     }
 }
 
@@ -1235,7 +1236,8 @@ impl FunctionDesc {
     /// [`crate::local_crates::call_registry_funcobj_spellings`] accepts,
     /// the same set `fn_const_registered_host` and
     /// `CallRegistry::lookup` compare through.
-    pub(crate) fn record_funcobj_key(&mut self, segments: &Rc<[String]>) {
+    pub(crate) fn record_funcobj_key(&mut self, path: &Rc<CallPath>) {
+        let segments = &path.segments;
         let stripped = crate::local_crates::strip_alias_crate_prefix(segments)
             .filter(|stripped| stripped.as_slice() != &segments[..]);
         if let Some(stripped) = &stripped {
@@ -1246,7 +1248,7 @@ impl FunctionDesc {
             let spelling = &segments[skip..];
             if !self.funcobj_keys.iter().any(|k| k.as_slice() == spelling) {
                 self.funcobj_keys.push(FuncobjKey {
-                    segments: Rc::clone(segments),
+                    segments: Rc::clone(path),
                     skip,
                 });
             }
