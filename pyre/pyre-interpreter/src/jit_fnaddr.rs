@@ -667,7 +667,6 @@ pub(crate) extern "C" fn w_bytes_from_bytes_word(ptr: i64, len: i64) -> i64 {
     pyre_object::bytesobject::w_bytes_from_bytes(bytes) as usize as i64
 }
 
-
 /// One-word residual ABI for `dict_entries_insert_hashed`.
 fn dict_entries_insert_hashed_word(
     entries: &mut pyre_object::ObjectDictStorage,

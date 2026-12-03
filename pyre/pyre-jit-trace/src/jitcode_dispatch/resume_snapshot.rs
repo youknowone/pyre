@@ -2039,7 +2039,8 @@ pub(crate) fn walker_capture_snapshot_for_last_guard_impl<Sym: WalkSym>(
                             None => majit_ir::resumedata::NO_JITCODE_PC,
                         }
                     }
-                };
+                }
+            };
             let guard_jitcode_pc = if after_residual_call || scope.carried_resume_jit_pc.is_some() {
                 guard_jitcode_pc
             } else {
