@@ -22,7 +22,7 @@
 
 use crate::compile_arena::CompileArena;
 use crate::const_cell::{
-    ConstRc, WideStored, store_wide, stored_same, stored_to_opref, stored_value, wide_stored_type,
+    ConstRc, WideStored, stored_same, stored_to_opref, stored_value, wide_stored_type,
 };
 use crate::forwarding::{
     Forwarded, ForwardingHost, IntBoundBorrow, IntBoundBorrowMut, PackedForwarded, PtrInfoBorrow,
@@ -36,9 +36,8 @@ use crate::value::{Const, GcRef, InputArgRc, Type, Value};
 use std::cell::{Cell, RefCell};
 use std::marker::PhantomData;
 use std::mem::ManuallyDrop;
-use std::ptr;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Allocation-free identity source for the small-`ConstInt` arm below.
 ///
@@ -65,116 +64,6 @@ pub(crate) fn small_int_value(encoded: u64) -> i64 {
     (encoded as u32 as i32) as i64
 }
 
-/// Allocation-free identity for `ConstFloat` / `ConstPtr` / out-of-i32
-/// `ConstInt`. The token is the slab index; a clone keeps it, a fresh mint
-/// gets a new one — the same `is` identity `SmallInt` keeps, without an
-/// `Rc<Cell<Value>>` (32 B). Not a value intern: two mints of the same
-/// bits are unequal. A `Ref` payload is a table index, so a minor does
-/// not stale the slot.
-const WIDE_CHUNK: usize = 512;
-const WIDE_MAX_CHUNKS: usize = 8192;
-
-static NEXT_WIDE_ID: AtomicU32 = AtomicU32::new(1);
-static WIDE_CHUNKS: [AtomicPtr<Cell<WideStored>>; WIDE_MAX_CHUNKS] =
-    [const { AtomicPtr::new(ptr::null_mut()) }; WIDE_MAX_CHUNKS];
-/// Chunk 0 of [`WIDE_CHUNKS`]. `const_ptr_table::resolve` loads `FIRST_CHUNK`
-/// the same way; this is that array slot, not a second table.
-static FIRST_WIDE: &AtomicPtr<Cell<WideStored>> = &WIDE_CHUNKS[0];
-
-#[cold]
-#[inline(never)]
-fn init_wide_chunk(chunk_i: usize) -> *mut Cell<WideStored> {
-    let boxed: Box<[Cell<WideStored>]> = (0..WIDE_CHUNK)
-        .map(|_| Cell::new(WideStored::Void))
-        .collect::<Vec<_>>()
-        .into_boxed_slice();
-    let raw = Box::into_raw(boxed) as *mut Cell<WideStored>;
-    match WIDE_CHUNKS[chunk_i].compare_exchange(
-        ptr::null_mut(),
-        raw,
-        Ordering::Release,
-        Ordering::Acquire,
-    ) {
-        Ok(_) => raw,
-        Err(existing) => {
-            unsafe {
-                drop(Box::from_raw(ptr::slice_from_raw_parts_mut(
-                    raw, WIDE_CHUNK,
-                )));
-            }
-            existing
-        }
-    }
-}
-
-#[inline]
-fn wide_slot(id: u32) -> &'static Cell<WideStored> {
-    let idx = id as usize;
-    if idx < WIDE_CHUNK {
-        let p = FIRST_WIDE.load(Ordering::Acquire);
-        let p = if p.is_null() { init_wide_chunk(0) } else { p };
-        return unsafe { &*p.add(idx) };
-    }
-    wide_slot_tail(id)
-}
-
-fn wide_slot_tail(id: u32) -> &'static Cell<WideStored> {
-    let idx = id as usize;
-    let chunk_i = idx / WIDE_CHUNK;
-    debug_assert!(
-        chunk_i < WIDE_MAX_CHUNKS,
-        "wide Const identity space exhausted"
-    );
-    let off = idx % WIDE_CHUNK;
-    let p = WIDE_CHUNKS[chunk_i].load(Ordering::Acquire);
-    let p = if p.is_null() {
-        init_wide_chunk(chunk_i)
-    } else {
-        p
-    };
-    unsafe { &*p.add(off) }
-}
-
-pub(crate) fn fresh_wide(value: Value) -> u64 {
-    fresh_wide_stored(store_wide(value))
-}
-
-fn fresh_wide_stored(stored: WideStored) -> u64 {
-    let id = NEXT_WIDE_ID
-        .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
-            let next = id.checked_add(1)?;
-            if (next as usize) / WIDE_CHUNK >= WIDE_MAX_CHUNKS {
-                None
-            } else {
-                Some(next)
-            }
-        })
-        .unwrap_or_else(|_| panic!("wide Const identity space exhausted"));
-    wide_slot(id).set(stored);
-    u64::from(id)
-}
-
-/// Snapshot of [`NEXT_WIDE_ID`]. Tests use this to prove a path did not mint.
-#[doc(hidden)]
-pub fn wide_ids_minted() -> u32 {
-    NEXT_WIDE_ID.load(Ordering::Relaxed)
-}
-
-/// `history.py` `ConstInt.getint` / `ConstFloat.value` / `ConstPtr.getref_base`.
-/// Int and Float are the stored payload; Ref is `const_ptr_table::resolve`.
-#[inline]
-pub(crate) fn wide_value(id: u64) -> Value {
-    stored_value(wide_slot(id as u32).get())
-}
-
-/// Table index stored for a wide `ConstPtr`, if this slot is a ref.
-pub(crate) fn wide_ref_index(id: u64) -> Option<u32> {
-    match wide_slot(id as u32).get() {
-        WideStored::Ref(index) => Some(index),
-        _ => None,
-    }
-}
-
 /// An operand stored in `Op.args` / `Op.fail_args`.
 ///
 /// Mirror of `OpRef`'s four logical cases, packing the producer pointer:
@@ -195,64 +84,8 @@ const OP_OP: u64 = 0;
 const OP_INPUTARG: u64 = 1;
 const OP_CONST: u64 = 2;
 const OP_SMALLINT: u64 = 3;
-const OP_SMALLWIDE: u64 = 4;
 const OP_NULLREF: u64 = 5;
 const OP_TEMPVAR: u64 = 6;
-
-/// `SmallWide` packed word (`history.py` Const carries its type on the object):
-/// bits 0–2 tag `OP_SMALLWIDE`, bits 3–61 slab index (59 bits), bits 62–63
-/// `Type`. The index field is 59 bits; `fresh_wide_stored` panics when
-/// `id / WIDE_CHUNK` would leave `WIDE_MAX_CHUNKS`, so the maximum index is
-/// `WIDE_MAX_CHUNKS * WIDE_CHUNK - 1` (4_194_303). `Operand` is always a
-/// `u64` and SmallWide is a slab index, not a stolen pointer, so bits 62–63
-/// are free on every pointer width. Type bits are a function of the slab
-/// entry: two operands naming the same index pack the same bits, so
-/// `PartialEq` / `Hash` of the packed word still identify by index.
-const SMALLWIDE_INDEX_SHIFT: u32 = 3;
-const SMALLWIDE_INDEX_BITS: u32 = 59;
-const SMALLWIDE_INDEX_MASK: u64 = (1u64 << 59) - 1;
-const SMALLWIDE_TYPE_SHIFT: u32 = 62;
-
-#[inline]
-fn type_to_small_wide_bits(tp: Type) -> u64 {
-    match tp {
-        Type::Int => 0,
-        Type::Ref => 1,
-        Type::Float => 2,
-        Type::Void => 3,
-    }
-}
-
-#[inline]
-fn small_wide_bits_to_type(bits: u64) -> Type {
-    match bits & 0b11 {
-        0 => Type::Int,
-        1 => Type::Ref,
-        2 => Type::Float,
-        _ => Type::Void,
-    }
-}
-
-#[inline]
-fn pack_small_wide(id: u64, tp: Type) -> u64 {
-    debug_assert!(
-        id < (1u64 << SMALLWIDE_INDEX_BITS),
-        "SmallWide index exceeds 59 bits"
-    );
-    OP_SMALLWIDE
-        | (id << SMALLWIDE_INDEX_SHIFT)
-        | (type_to_small_wide_bits(tp) << SMALLWIDE_TYPE_SHIFT)
-}
-
-#[inline]
-fn small_wide_index(packed: u64) -> u64 {
-    (packed >> SMALLWIDE_INDEX_SHIFT) & SMALLWIDE_INDEX_MASK
-}
-
-#[inline]
-fn small_wide_type(packed: u64) -> Type {
-    small_wide_bits_to_type(packed >> SMALLWIDE_TYPE_SHIFT)
-}
 
 /// Decoded view. Pointer variants borrow the operand's own reference without
 /// taking a count; the view must not outlive the operand it was read from.
@@ -261,7 +94,6 @@ enum Opnd {
     Op(ManuallyDrop<OpRc>),
     InputArg(ManuallyDrop<InputArgRc>),
     SmallInt(u64),
-    SmallWide(u64),
     NullRef,
     Const(ManuallyDrop<ConstRc>),
     TempVar(ManuallyDrop<TempVarRc>),
@@ -277,14 +109,12 @@ pub struct OperandView<'a> {
 
 impl OperandView<'_> {
     /// The operand's `Type` (`Int` / `Float` / `Ref` / `Void`).
-    /// SmallWide reads the packed 2-bit type and does not load the slab.
     #[inline(always)]
     pub fn type_(&self) -> Type {
         match &self.inner {
             Opnd::Op(op) => op.pos().get().ty().unwrap_or(op.type_),
             Opnd::InputArg(ia) => ia.tp.get(),
             Opnd::SmallInt(_) => Type::Int,
-            Opnd::SmallWide(packed) => small_wide_type(*packed),
             Opnd::NullRef => Type::Ref,
             Opnd::Const(cell) => wide_stored_type(cell.stored()),
             Opnd::None => Type::Void,
@@ -298,7 +128,6 @@ impl OperandView<'_> {
     pub fn const_value(&self) -> Option<Value> {
         match &self.inner {
             Opnd::SmallInt(encoded) => Some(Value::Int(small_int_value(*encoded))),
-            Opnd::SmallWide(packed) => Some(wide_value(small_wide_index(*packed))),
             Opnd::NullRef => Some(Value::Ref(GcRef::NULL)),
             Opnd::Const(cell) => Some(stored_value(cell.stored())),
             Opnd::Op(_) | Opnd::InputArg(_) | Opnd::TempVar(_) | Opnd::None => None,
@@ -309,7 +138,7 @@ impl OperandView<'_> {
     pub fn is_constant(&self) -> bool {
         matches!(
             self.inner,
-            Opnd::SmallInt(_) | Opnd::SmallWide(_) | Opnd::NullRef | Opnd::Const(_)
+            Opnd::SmallInt(_) | Opnd::NullRef | Opnd::Const(_)
         )
     }
 }
@@ -349,14 +178,6 @@ impl Operand {
         }
     }
 
-    #[allow(non_snake_case)]
-    pub fn SmallWide(id: u64) -> Operand {
-        let tp = wide_stored_type(wide_slot(id as u32).get());
-        Operand {
-            packed: pack_small_wide(id, tp),
-        }
-    }
-
     /// `regalloc.py TempVar()` as an operand. The caller keeps `tv` alive.
     pub fn temp_var(tv: &TempVarRc) -> Operand {
         let p = Rc::as_ptr(tv) as u64;
@@ -389,7 +210,6 @@ impl Operand {
                 let id = self.packed >> 35;
                 Opnd::SmallInt((id << 32) | val)
             }
-            OP_SMALLWIDE => Opnd::SmallWide(self.packed),
             OP_NULLREF => Opnd::NullRef,
             OP_TEMPVAR => Opnd::TempVar(ManuallyDrop::new(unsafe {
                 Rc::from_raw((self.packed & !OP_TAG) as *const TempVar)
@@ -400,10 +220,6 @@ impl Operand {
 
     pub fn is_small_int(&self) -> bool {
         self.packed != 0 && self.packed & OP_TAG == OP_SMALLINT
-    }
-
-    pub fn is_small_wide(&self) -> bool {
-        self.packed != 0 && self.packed & OP_TAG == OP_SMALLWIDE
     }
 
     pub fn is_null_ref(&self) -> bool {
@@ -431,10 +247,6 @@ impl std::fmt::Debug for Operand {
             Opnd::SmallInt(enc) => f
                 .debug_tuple("SmallInt")
                 .field(&small_int_value(enc))
-                .finish(),
-            Opnd::SmallWide(packed) => f
-                .debug_tuple("SmallWide")
-                .field(&wide_value(small_wide_index(packed)))
                 .finish(),
             Opnd::NullRef => f.write_str("NullRef"),
             Opnd::Const(c) => f
@@ -626,12 +438,6 @@ impl Operand {
                 let id = self.packed >> 35;
                 OpRef::const_int(small_int_value((id << 32) | val))
             }
-            OP_SMALLWIDE => match wide_slot(small_wide_index(self.packed) as u32).get() {
-                WideStored::Int(v) => OpRef::const_int(v),
-                WideStored::Float(v) => OpRef::const_float(v),
-                WideStored::Ref(index) => OpRef::ConstPtr(index),
-                WideStored::Void => OpRef::NONE,
-            },
             OP_NULLREF => OpRef::const_ptr(GcRef::NULL),
             OP_CONST => stored_to_opref(self.const_cell_stored()),
             OP_TEMPVAR => {
@@ -655,13 +461,10 @@ impl Operand {
     }
 
     /// The operand's `Type` (`Int` / `Float` / `Ref` / `Void`).
-    /// SmallWide reads the 2-bit type packed at mint (`history.py` Const type
-    /// on the object) and does not load the slab.
+    /// An arena `OP_CONST` cell reads `WideStored` (`history.py` Const type
+    /// on the object).
     #[inline(always)]
     pub fn type_(&self) -> Type {
-        if self.packed & OP_TAG == OP_SMALLWIDE {
-            return small_wide_type(self.packed);
-        }
         match self.packed & OP_TAG {
             OP_SMALLINT => Type::Int,
             OP_NULLREF => Type::Ref,
@@ -698,7 +501,6 @@ impl Operand {
                 let id = self.packed >> 35;
                 Some(Value::Int(small_int_value((id << 32) | val)))
             }
-            OP_SMALLWIDE => Some(wide_value(small_wide_index(self.packed))),
             OP_NULLREF => Some(Value::Ref(GcRef::NULL)),
             OP_CONST => Some(stored_value(self.const_cell_stored())),
             _ => None,
@@ -713,7 +515,6 @@ impl Operand {
     pub fn get_value(&self) -> Option<Value> {
         match self.view() {
             Opnd::SmallInt(encoded) => Some(Value::Int(small_int_value(encoded))),
-            Opnd::SmallWide(packed) => Some(wide_value(small_wide_index(packed))),
             Opnd::NullRef => Some(Value::Ref(GcRef::NULL)),
             Opnd::Const(cell) => Some(stored_value(cell.stored())),
             Opnd::Op(op) => op.get_value(),
@@ -727,10 +528,6 @@ impl Operand {
     pub fn const_int(&self) -> Option<i64> {
         match self.view() {
             Opnd::SmallInt(encoded) => Some(small_int_value(encoded)),
-            Opnd::SmallWide(packed) => match wide_value(small_wide_index(packed)) {
-                Value::Int(v) => Some(v),
-                _ => None,
-            },
             Opnd::Const(cell) => match cell.stored() {
                 WideStored::Int(v) => Some(v),
                 _ => None,
@@ -744,10 +541,8 @@ impl Operand {
         if self.packed == 0 {
             return false;
         }
-        matches!(
-            self.packed & OP_TAG,
-            OP_SMALLINT | OP_SMALLWIDE | OP_NULLREF | OP_CONST
-        ) || self.packed == OP_NULLREF
+        matches!(self.packed & OP_TAG, OP_SMALLINT | OP_NULLREF | OP_CONST)
+            || self.packed == OP_NULLREF
     }
 
     pub fn is_inputarg(&self) -> bool {
@@ -1108,18 +903,10 @@ impl Operand {
     }
 
     /// GC walk over any inline `ConstPtr` reachable from this operand
-    /// (`resoperation.py` `walk_const_ptr_refs`). A wide `Ref` stores a
-    /// [`crate::const_ptr_table`] index; tracing that index forwards
-    /// `ConstPtr.value` while this operand is live. An `OP_CONST` ref
-    /// cell holds the same index.
+    /// (`resoperation.py` `walk_const_ptr_refs`). An `OP_CONST` Ref cell
+    /// stores a [`crate::const_ptr_table`] index; tracing that index
+    /// forwards `ConstPtr.value` while this operand is live.
     pub fn walk_const_ptr_refs(&self, visitor: &mut dyn FnMut(&mut GcRef)) {
-        if self.packed != 0 && self.packed & OP_TAG == OP_SMALLWIDE {
-            let id = small_wide_index(self.packed);
-            if let Some(index) = wide_ref_index(id) {
-                crate::const_ptr_table::trace_index(index, visitor);
-            }
-            return;
-        }
         if self.packed == 0 || self.packed & OP_TAG != OP_CONST {
             return;
         }
@@ -1159,7 +946,6 @@ impl Operand {
                 let id = self.packed >> 35;
                 (id << 32) | val
             }))),
-            OP_SMALLWIDE => Some(wide_slot(small_wide_index(self.packed) as u32).get()),
             OP_NULLREF => Some(WideStored::Ref(0)),
             OP_CONST => Some(self.const_cell_stored()),
             _ => None,
@@ -1718,7 +1504,7 @@ mod tests {
     }
 
     #[test]
-    fn wide_const_keeps_fresh_object_identity_without_rc() {
+    fn wide_const_keeps_fresh_object_identity() {
         let arena = CompileArena::new();
         let f1 = Operand::const_in(Const::Float(1.5), &arena);
         let f2 = Operand::const_in(Const::Float(1.5), &arena);
@@ -1741,7 +1527,7 @@ mod tests {
     }
 
     #[test]
-    fn small_wide_type_bits_follow_slab_index_identity() {
+    fn arena_const_type_and_identity_follow_cell() {
         let arena = CompileArena::new();
         let f = Operand::const_in(Const::Float(1.5), &arena);
         assert!(f.const_handle().is_some());
@@ -1775,7 +1561,7 @@ mod tests {
     }
 
     #[test]
-    fn wide_value_int_float_ref_match_stored_payload() {
+    fn arena_const_int_float_ref_match_stored_payload() {
         let arena = CompileArena::new();
         let i = Operand::const_from_value_in(Value::Int(i64::MAX - 3), &arena);
         assert!(i.const_handle().is_some());
@@ -1815,7 +1601,7 @@ mod tests {
         assert!(host.get_forwarded().is_const());
         assert!(
             matches!(host.get_forwarded(), Forwarded::Const(_)),
-            "wide ConstPtr must pack as owned ConstRc, not a slab token"
+            "wide ConstPtr must pack as owned ConstRc"
         );
     }
 
@@ -1871,12 +1657,6 @@ mod tests {
             Opnd::Op(o) => o.pos().get(),
             Opnd::InputArg(ia) => OpRef::input_arg_typed(ia.index, ia.tp.get()),
             Opnd::SmallInt(encoded) => OpRef::const_int(small_int_value(encoded)),
-            Opnd::SmallWide(packed) => match wide_slot(small_wide_index(packed) as u32).get() {
-                WideStored::Int(v) => OpRef::const_int(v),
-                WideStored::Float(v) => OpRef::const_float(v),
-                WideStored::Ref(index) => OpRef::ConstPtr(index),
-                WideStored::Void => OpRef::NONE,
-            },
             Opnd::NullRef => OpRef::const_ptr(GcRef::NULL),
             Opnd::Const(cell) => stored_to_opref(cell.stored()),
             Opnd::TempVar(tv) => OpRef::TempVar(tv.id),
