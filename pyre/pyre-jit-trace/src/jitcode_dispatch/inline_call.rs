@@ -23639,6 +23639,11 @@ fn try_walker_descend_type_instancecheck<Sym: WalkSym>(
         );
     }
 
+    // Converted snapshot stays at CALL entry (`finish_inlined_bool` rewrites
+    // dest). Dest-write still writes the wrapper `W_Bool` so the CALL is not
+    // replayed (`perform_call` / `finishframe`).
+    keep_residual_recordings_across_suspend::<Sym>();
+    resume_residual_caller_by_dest_write::<Sym>();
     let Some(inlined) = walk_translated_builtin_wrapper(
         ctx,
         op,
@@ -25144,6 +25149,16 @@ impl<'a, Sym: WalkSym> SubWalkFrame<'a, Sym> {
     }
 }
 
+/// `popframe` the nested portal `note_inline_subwalk_start` pushed. Dest-write
+/// resume is the real pop (`finishframe` / `popframe`); ChangeFrame does not
+/// close it.
+fn close_dest_write_portal_if_open(portal_jd_no: Option<usize>) {
+    if portal_jd_no.is_some() {
+        crate::state::note_inline_subwalk_end();
+        super::close_nested_recursive_portal(true);
+    }
+}
+
 /// Dest of an `inline_call_*` at `caller_pc`, or of a `residual_call_*`
 /// whose step kept its recordings and opted into dest-write resume.
 /// A void residual (`residual_call_*_v`) still resumes: `next_pc` comes
@@ -25159,6 +25174,9 @@ fn inline_call_subreturn_dst(
         return call_opcode_result_dst(code, caller_pc);
     }
     if residual_dest_write && op.opname.starts_with("residual_call_") {
+        return call_opcode_result_dst(code, caller_pc);
+    }
+    if residual_dest_write && op.opname.starts_with("recursive_call_") {
         return call_opcode_result_dst(code, caller_pc);
     }
     None
@@ -26354,6 +26372,7 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                                 error_pc: caller_pc,
                             });
                             parent.pc = op.next_pc;
+                            close_dest_write_portal_if_open(portal_jd_no);
                             continue;
                         }
                         self.unwind_all_frames(true);
@@ -26507,6 +26526,7 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                                 exc_before: caller_exc_before,
                             });
                             parent.pc = next_pc;
+                            close_dest_write_portal_if_open(portal_jd_no);
                             continue;
                         }
                     }
@@ -26901,6 +26921,8 @@ struct KeepResidualNestedAbortArm {
     grandchild: SubJitCodeBody,
     preamble: OpRef,
     dest_write: bool,
+    /// `resume_perform_call_caller_by_dest_write` instead of ResidualFallback.
+    perform_call: bool,
     /// Child `ref_return` of NULL plus a published exception, so dest-write
     /// `promote_published_null_return_since` becomes `finishframe_exception`.
     publish_null: bool,
@@ -26931,6 +26953,7 @@ pub(crate) fn arm_test_keep_residual_nested_abort(parent_index: usize, grandchil
             grandchild,
             preamble: OpRef::NONE,
             dest_write: false,
+            perform_call: false,
             publish_null: false,
             helper_consume: None,
         }));
@@ -26953,6 +26976,28 @@ pub(crate) fn arm_test_dest_write_residual_subraise(
             grandchild,
             preamble: OpRef::NONE,
             dest_write: true,
+            perform_call: false,
+            publish_null: false,
+            helper_consume: None,
+        }));
+    });
+}
+
+/// Void `try_perform_call` dest-write (`residual_call_*_v` / portal
+/// `recursive_call_*`). `PerformCall` never residualizes after the
+/// generated body was entered.
+#[cfg(test)]
+pub(crate) fn arm_test_dest_write_void_perform_call(
+    parent_index: usize,
+    grandchild: SubJitCodeBody,
+) {
+    TEST_KEEP_RESIDUAL_NESTED_ABORT.with(|slot| {
+        slot.replace(Some(KeepResidualNestedAbortArm {
+            parent_index,
+            grandchild,
+            preamble: OpRef::NONE,
+            dest_write: true,
+            perform_call: true,
             publish_null: false,
             helper_consume: None,
         }));
@@ -26973,6 +27018,7 @@ pub(crate) fn arm_test_dest_write_list_append_consume(
             grandchild,
             preamble: OpRef::NONE,
             dest_write: true,
+            perform_call: false,
             publish_null: false,
             helper_consume: Some(consume),
         }));
@@ -26992,6 +27038,7 @@ pub(crate) fn arm_test_dest_write_published_null(parent_index: usize, grandchild
             grandchild,
             preamble: OpRef::NONE,
             dest_write: true,
+            perform_call: false,
             publish_null: true,
             helper_consume: None,
         }));
@@ -27029,19 +27076,20 @@ pub(crate) fn maybe_test_keep_residual_nested_abort<Sym: WalkSym>(
     let Some(parent_index) = ctx.fbw_mode.transparent_helper_jitcode_index else {
         return None;
     };
-    let (grandchild, preamble, dest_write, helper_consume) =
+    let (grandchild, preamble, dest_write, perform_call, helper_consume) =
         TEST_KEEP_RESIDUAL_NESTED_ABORT.with(|slot| {
             let mut arm = slot.borrow_mut();
             let Some(arm) = arm.as_mut() else {
-                return (None, OpRef::NONE, false, None);
+                return (None, OpRef::NONE, false, false, None);
             };
             if arm.parent_index != parent_index {
-                return (None, OpRef::NONE, false, None);
+                return (None, OpRef::NONE, false, false, None);
             }
             (
                 Some(arm.grandchild.clone()),
                 arm.preamble,
                 arm.dest_write,
+                arm.perform_call,
                 arm.helper_consume.take(),
             )
         });
@@ -27065,7 +27113,11 @@ pub(crate) fn maybe_test_keep_residual_nested_abort<Sym: WalkSym>(
     }
     keep_residual_recordings_across_suspend::<Sym>();
     if dest_write {
-        resume_residual_caller_by_dest_write::<Sym>();
+        if perform_call {
+            resume_perform_call_caller_by_dest_write::<Sym>();
+        } else {
+            resume_residual_caller_by_dest_write::<Sym>();
+        }
         if let Some(consume) = helper_consume {
             park_pending_helper_consume::<Sym>(consume);
         }
