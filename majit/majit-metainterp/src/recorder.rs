@@ -376,7 +376,7 @@ pub struct Trace {
     value_slots: Box<Vec<ValueSlot>>,
     /// Per-compile keepalive for the boxes this trace mints; `get_iter_for_optimizer` hands the same arena to the
     /// optimizer. `opencoder.py` boxes are GC objects; this arena is their owner here.
-    arena: Rc<CompileArena>,
+    pub(crate) arena: Rc<CompileArena>,
     /// FrontendOp heapc records for inputargs at positions `0.._start`
     /// (`warmstate.py` `wrap` builds `RefFrontendOp(position, value)`).
     inputarg_heapc: Vec<majit_trace::heapcache::HeapcRecord>,
@@ -1607,7 +1607,7 @@ impl Trace {
         // used a throwaway arena; after Operand became a non-owning word,
         // dropping the iterator released the reminted InputArgs that the
         // collected ops still named.
-        let mut iter = crate::opencoder::ByteTraceIter::new_with_inputargs_in(
+        let mut iter = crate::opencoder::ByteTraceIter::new_with_inputargs(
             Rc::clone(&self.arena),
             trb,
             trb._start as usize,
@@ -1705,7 +1705,7 @@ impl Trace {
             })
             .collect();
         let arena = Rc::clone(&self.arena);
-        let mut iter = crate::opencoder::ByteTraceIter::new_with_inputargs_in(
+        let mut iter = crate::opencoder::ByteTraceIter::new_with_inputargs(
             Rc::clone(&arena),
             trb,
             trb._start as usize,
@@ -2300,10 +2300,9 @@ impl Trace {
     /// Snapshots are NOT included — callers that need them should use
     /// `TraceCtx::into_tree_loop` instead.
     pub fn get_trace(self) -> crate::history::TreeLoop {
-        // `self.ops` is already `Vec<OpRc>`; `from_oprc` preserves that
-        // shared identity.
+        let arena = Rc::clone(&self.arena);
         let (inputargs, ops) = self.into_parts();
-        crate::history::TreeLoop::from_oprc(inputargs, ops, Vec::new())
+        crate::history::TreeLoop::from_oprc_in(inputargs, ops, Vec::new(), arena)
     }
 
     /// `TreeLoop` view of the recorded trace that leaves the recorder whole.
@@ -2316,10 +2315,11 @@ impl Trace {
     /// grown since the last fill so JUMP from `close_loop` is included.
     pub fn to_tree_loop(&mut self) -> crate::history::TreeLoop {
         self.materialize_into_ops();
-        crate::history::TreeLoop::from_oprc(
+        crate::history::TreeLoop::from_oprc_in(
             self.live_inputargs_cloned(),
             self.ops.clone(),
             Vec::new(),
+            Rc::clone(&self.arena),
         )
     }
 

@@ -1416,89 +1416,58 @@ fn force_box_emit(
     // sites don't need to re-borrow `self` while `vinfo` is borrowed.
     let cached_fielddescrs = self_.all_fielddescrs_from_descr();
 
-    // RPython info.py:140-145: immutable virtual filled with constants
-    // → constant fold to a compile-time constant pointer.
+    // info.py AbstractVirtualPtrInfo.force_box: an immutable virtual
+    // filled with constants constant-folds to a compile-time pointer.
+    // Order matches upstream: allocate the parent, forward the op to
+    // that constant and clear virtual, then force children and write.
     if self_.is_immutable_and_filled_with_constants(ctx, op, None) {
-        // info.py _force_elements_immutable: `subbox =
-        // optimizer.force_box(fld)` materializes EACH field — including a
-        // nested immutable virtual — into a Const before the parent's slots
-        // are written. `is_immutable_and_filled_with_constants` guarantees a
-        // non-Const field is itself an immutable virtual filled with
-        // constants, so `force_child` recurses through this same fold and
-        // const-folds it (no SETFIELD ops emitted). Run before borrowing
-        // `constant_fold_alloc` (force_child needs `&mut ctx`); a field that
-        // already resolves to a Const is left untouched.
-        // Should a nested field fail to const-fold (its own fold fell back to
-        // materialization), the parent's constant slot would be left
-        // uninitialized, so fold the parent only when every field is constant.
-        let mut can_fold_parent = true;
-        if ctx.constant_fold_alloc.is_some() {
-            let field_boxes: Vec<Operand> = match self_ {
-                PtrInfo::Virtual(v) => v.fields.iter().map(|(_, r)| r.clone()).collect(),
-                PtrInfo::VirtualStruct(v) => v.fields.iter().map(|(_, r)| r.clone()).collect(),
+        let obj_size = match self_ {
+            PtrInfo::Virtual(v) => v.descr.as_size_descr().map(|sd| sd.size()).unwrap_or(0),
+            PtrInfo::VirtualStruct(v) => v.descr.as_size_descr().map(|sd| sd.size()).unwrap_or(0),
+            _ => 0,
+        };
+        if ctx.constant_fold_alloc.is_some() && obj_size > 0 {
+            let fields: Vec<(u32, Operand)> = match self_ {
+                PtrInfo::Virtual(v) => v.fields.iter().cloned().collect(),
+                PtrInfo::VirtualStruct(v) => v.fields.iter().cloned().collect(),
                 _ => Vec::new(),
             };
-            for fb in field_boxes {
-                if ctx
-                    .resolve_operand_operand_opt(&fb)
-                    .and_then(|b| b.const_value())
-                    .is_none()
-                {
-                    force_child(&fb, ctx, &mut optimizer);
-                    if ctx
-                        .resolve_operand_operand_opt(&fb)
-                        .and_then(|b| b.const_value())
-                        .is_none()
-                    {
-                        can_fold_parent = false;
+            let field_descrs = cached_fielddescrs.clone();
+            let ptr = ctx
+                .constant_fold_alloc
+                .as_ref()
+                .expect("constant_fold_alloc is_some")(obj_size);
+            if !ptr.is_null() {
+                let const_ref = GcRef(ptr.0);
+                // info.py AbstractVirtualPtrInfo.force_box:
+                // `op.set_forwarded(constptr)`; `self._is_virtual = False`.
+                ctx.make_constant_arg(op, Value::Ref(const_ref));
+                ctx.set_ptr_info(op, PtrInfo::Constant(const_ref));
+                // info.py AbstractStructPtrInfo._force_elements_immutable
+                for (field_idx, val_ref) in fields {
+                    let subbox = force_child(&val_ref, ctx, &mut optimizer);
+                    let value = subbox
+                        .const_value()
+                        .expect("child replacement is a constant");
+                    let fd = lookup_field_descr(&field_descrs, field_idx)
+                        .expect("immutable field has a field descriptor");
+                    let field_d = fd
+                        .as_field_descr()
+                        .expect("immutable field descriptor is a FieldDescr");
+                    let offset = field_d.offset();
+                    match value {
+                        Value::Int(v) => unsafe {
+                            let dest = (ptr.0 as *mut u8).add(offset) as *mut i64;
+                            *dest = v;
+                        },
+                        Value::Ref(r) => unsafe {
+                            let dest = (ptr.0 as *mut u8).add(offset) as *mut usize;
+                            *dest = r.0;
+                        },
+                        _ => {}
                     }
                 }
-            }
-        }
-        if let Some(alloc_fn) = ctx.constant_fold_alloc.as_ref().filter(|_| can_fold_parent) {
-            let field_descrs = &cached_fielddescrs;
-            let (descr, fields) = match self_ {
-                PtrInfo::Virtual(v) => (&v.descr, &v.fields),
-                PtrInfo::VirtualStruct(v) => (&v.descr, &v.fields),
-                _ => unreachable!(),
-            };
-            let obj_size = descr.as_size_descr().map(|sd| sd.size()).unwrap_or(0);
-            if obj_size > 0 {
-                let ptr = alloc_fn(obj_size);
-                if !ptr.is_null() {
-                    // info.py: _force_elements_immutable
-                    // Write constant field values directly to the allocated memory.
-                    for (field_idx, val_ref) in fields.iter() {
-                        let field_idx = *field_idx;
-                        if let Some(value) = ctx
-                            .resolve_operand_operand_opt(val_ref)
-                            .and_then(|cb| cb.const_value())
-                            && let Some(fd) = lookup_field_descr(field_descrs, field_idx)
-                            && let Some(field_d) = fd.as_field_descr()
-                        {
-                            let offset = field_d.offset();
-                            match value {
-                                Value::Int(v) => unsafe {
-                                    let dest = (ptr.0 as *mut u8).add(offset) as *mut i64;
-                                    *dest = v;
-                                },
-                                Value::Ref(r) => unsafe {
-                                    let dest = (ptr.0 as *mut u8).add(offset) as *mut usize;
-                                    *dest = r.0;
-                                },
-                                _ => {}
-                            }
-                        }
-                    }
-                    // info.py:142: op.set_forwarded(constptr) — write
-                    // unconditional. `set_ptr_info` on `op` walks the
-                    // chain to the just-installed Const target (where it
-                    // is a no-op per Const-box invariant).
-                    let const_ref = GcRef(ptr.0);
-                    ctx.make_constant_arg(op, Value::Ref(const_ref));
-                    ctx.set_ptr_info(op, PtrInfo::Constant(const_ref));
-                    return op.get_box_replacement(false);
-                }
+                return op.get_box_replacement(false);
             }
         }
         // No allocator or size unknown: fall through to normal force.
@@ -2247,6 +2216,90 @@ mod tests {
         ctx.set_ptr_info(&box_b, info_b);
 
         assert!(info_a.is_immutable_and_filled_with_constants(&ctx, &box_a, None));
+    }
+
+    fn install_constant_fold_alloc(
+        ctx: &mut OptContext,
+    ) -> std::rc::Rc<std::cell::RefCell<Vec<Box<[u8]>>>> {
+        let allocs = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let allocs_fn = std::rc::Rc::clone(&allocs);
+        ctx.constant_fold_alloc = Some(Box::new(move |size| {
+            let mut buf = vec![0u8; size.max(1)].into_boxed_slice();
+            let ptr = buf.as_mut_ptr() as usize;
+            allocs_fn.borrow_mut().push(buf);
+            GcRef(ptr)
+        }));
+        allocs
+    }
+
+    #[test]
+    fn immutable_virtual_cycle_force_box_terminates() {
+        let field: Arc<dyn FieldDescr> = Arc::new(ForceFieldDescr {
+            offset: 0,
+            field_size: 8,
+            field_type: Type::Ref,
+            name: "f",
+        });
+        let mut size = SimpleSizeDescr::new(0, 8, 1);
+        size.is_immutable = true;
+        let descr: DescrRef = Arc::new(size.with_all_fielddescrs(vec![field]));
+
+        let mut info_a = PtrInfo::virtual_struct(descr.clone());
+        let mut info_b = PtrInfo::virtual_struct(descr);
+        let box_a = field_op(Type::Ref, 10);
+        let box_b = field_op(Type::Ref, 11);
+        info_a.setfield(0, box_b.clone());
+        info_b.setfield(0, box_a.clone());
+
+        let mut ctx = OptContext::new(8);
+        ctx.set_ptr_info(&box_a, info_a.clone());
+        ctx.set_ptr_info(&box_b, info_b);
+        let _allocs = install_constant_fold_alloc(&mut ctx);
+
+        let forced_a = info_a.force_box(&box_a, &mut ctx);
+        assert!(
+            forced_a.const_value().is_some(),
+            "forced cycle parent resolves to a constant"
+        );
+        assert!(
+            box_a.get_box_replacement(false).const_value().is_some(),
+            "box_a is a constant after force_box"
+        );
+        assert!(
+            box_b.get_box_replacement(false).const_value().is_some(),
+            "box_b is a constant after force_box"
+        );
+    }
+
+    #[test]
+    fn immutable_virtual_self_loop_force_box_terminates() {
+        let field: Arc<dyn FieldDescr> = Arc::new(ForceFieldDescr {
+            offset: 0,
+            field_size: 8,
+            field_type: Type::Ref,
+            name: "f",
+        });
+        let mut size = SimpleSizeDescr::new(0, 8, 1);
+        size.is_immutable = true;
+        let descr: DescrRef = Arc::new(size.with_all_fielddescrs(vec![field]));
+
+        let mut info = PtrInfo::virtual_struct(descr);
+        let box_a = field_op(Type::Ref, 10);
+        info.setfield(0, box_a.clone());
+
+        let mut ctx = OptContext::new(8);
+        ctx.set_ptr_info(&box_a, info.clone());
+        let _allocs = install_constant_fold_alloc(&mut ctx);
+
+        let forced = info.force_box(&box_a, &mut ctx);
+        assert!(
+            forced.const_value().is_some(),
+            "forced self-loop resolves to a constant"
+        );
+        assert!(
+            box_a.get_box_replacement(false).const_value().is_some(),
+            "self-loop box is a constant after force_box"
+        );
     }
 
     #[test]

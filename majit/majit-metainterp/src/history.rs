@@ -6,9 +6,12 @@
 ///
 /// Reference: rpython/jit/metainterp/history.py TreeLoop
 use majit_backend::JitCellToken;
-use majit_ir::{DescrRef, InputArg, InputArgRc, Op, OpCode, OpRc, OpRef, Type, Value};
+use majit_ir::{
+    CompileArena, DescrRef, InputArg, InputArgRc, Op, OpCode, OpRc, OpRef, Type, Value,
+};
 use parking_lot::Mutex;
 use smallvec::SmallVec;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
@@ -619,6 +622,9 @@ pub struct TreeLoop {
     /// offset), which is `Snapshot.resume_position`. Capture order is
     /// increasing offset, so `Snapshot::by_resume_position` binary-searches.
     pub snapshots: Vec<crate::recorder::Snapshot>,
+    /// Keepalive for `opencoder.py Trace.get_iter` boxes. Recorder
+    /// handoffs pass the recorder's arena; fixture constructors mint one.
+    pub arena: Rc<CompileArena>,
 }
 
 impl TreeLoop {
@@ -656,11 +662,11 @@ impl TreeLoop {
     /// consumer reaches the same `Op` object (history.py:528 PyPy
     /// `TreeLoop.operations` semantic).
     pub fn new(inputargs: Vec<InputArg>, ops: Vec<Op>) -> Self {
-        TreeLoop {
-            inputargs: inputargs.into_iter().map(InputArgRc::new).collect(),
-            ops: ops.into_iter().map(OpRc::new).collect(),
-            snapshots: Vec::new(),
-        }
+        Self::from_oprc(
+            inputargs.into_iter().map(InputArgRc::new).collect(),
+            ops.into_iter().map(OpRc::new).collect(),
+            Vec::new(),
+        )
     }
 
     /// Create a new trace with snapshots.
@@ -669,28 +675,46 @@ impl TreeLoop {
         ops: Vec<Op>,
         snapshots: Vec<crate::recorder::Snapshot>,
     ) -> Self {
-        TreeLoop {
-            inputargs: inputargs.into_iter().map(InputArgRc::new).collect(),
-            ops: ops.into_iter().map(OpRc::new).collect(),
+        Self::from_oprc(
+            inputargs.into_iter().map(InputArgRc::new).collect(),
+            ops.into_iter().map(OpRc::new).collect(),
             snapshots,
-        }
+        )
     }
 
-    /// Construct from `Vec<OpRc>` directly, preserving shared identity for
-    /// callers that already track Op via `Rc`. This is the canonical
-    /// constructor used internally once consumers traffic in `OpRc`; the
-    /// `new` / `with_snapshots` overloads above wrap a `Vec<Op>` into
-    /// `Vec<OpRc>` for legacy test sites still building ops by value.
-    pub fn from_oprc(
+    /// Construct from `Vec<OpRc>` with a caller-owned compile arena.
+    pub fn from_oprc_in(
         inputargs: Vec<majit_ir::InputArgRc>,
         ops: Vec<OpRc>,
         snapshots: Vec<crate::recorder::Snapshot>,
+        arena: Rc<CompileArena>,
     ) -> Self {
         TreeLoop {
             inputargs,
             ops,
             snapshots,
+            arena,
         }
+    }
+
+    /// Fixture constructor: mint an arena and adopt every inputarg plus
+    /// the producer graph named by each op's args and fail args.
+    pub fn from_oprc(
+        inputargs: Vec<majit_ir::InputArgRc>,
+        ops: Vec<OpRc>,
+        snapshots: Vec<crate::recorder::Snapshot>,
+    ) -> Self {
+        let arena = CompileArena::new();
+        for ia in &inputargs {
+            arena.adopt_inputarg(ia);
+        }
+        for op in &ops {
+            arena.adopt_closure(op.args_slice());
+            if let Some(fail_args) = op.guard_fail_args() {
+                arena.adopt_closure(fail_args);
+            }
+        }
+        Self::from_oprc_in(inputargs, ops, snapshots, arena)
     }
 
     /// Number of operations in the trace.
@@ -767,6 +791,7 @@ impl TreeLoop {
     /// `TraceIterator::new` directly with a higher `start_index`.
     pub fn get_iter(&self) -> crate::opencoder::TraceIterator<'_> {
         crate::opencoder::TraceIterator::new_with_inputargs(
+            Rc::clone(&self.arena),
             &self.ops,
             0,
             self.ops.len(),
@@ -1097,7 +1122,17 @@ impl TreeLoop {
                 }
             })
             .collect();
-        TreeLoop::from_oprc(new_inputargs, new_ops, remapped_snapshots)
+        let arena = CompileArena::new();
+        for ia in &new_inputargs {
+            arena.adopt_inputarg(ia);
+        }
+        for op in &new_ops {
+            arena.adopt_closure(op.args_slice());
+            if let Some(fail_args) = op.guard_fail_args() {
+                arena.adopt_closure(fail_args);
+            }
+        }
+        TreeLoop::from_oprc_in(new_inputargs, new_ops, remapped_snapshots, arena)
     }
 }
 
@@ -3270,13 +3305,14 @@ impl TraceCtx {
     /// come from the TraceCtx-owned side table (moved them off
     /// `recorder::Trace`); the recorder contributes only inputargs + ops.
     pub fn into_tree_loop(mut self) -> crate::history::TreeLoop {
-        // `ops` is already `Vec<OpRc>`; `from_oprc` preserves the recorder's
+        // `ops` is already `Vec<OpRc>`; `from_oprc_in` preserves the recorder's
         // shared `Rc<Op>` identity. Snapshots remint TAGBOX to `_index`
         // (`FrontendOp.get_position`) before they leave the front-end.
         self.ensure_snapshots_materialized();
         let snapshots = self.recorder.snapshots_for_optimizer(&self.snapshots);
+        let arena = Rc::clone(&self.recorder.arena);
         let (inputargs, ops) = self.recorder.into_parts();
-        crate::history::TreeLoop::from_oprc(inputargs, ops, snapshots)
+        crate::history::TreeLoop::from_oprc_in(inputargs, ops, snapshots, arena)
     }
 
     /// Non-consuming [`Self::into_tree_loop`]. The live recorder stays so
@@ -3286,7 +3322,12 @@ impl TraceCtx {
         self.ensure_snapshots_materialized();
         let snapshots = self.recorder.snapshots_for_optimizer(&self.snapshots);
         let (inputargs, ops) = self.recorder.clone_materialized_parts();
-        crate::history::TreeLoop::from_oprc(inputargs, ops, snapshots)
+        crate::history::TreeLoop::from_oprc_in(
+            inputargs,
+            ops,
+            snapshots,
+            Rc::clone(&self.recorder.arena),
+        )
     }
 
     /// Snapshot slice accessor — Pyre-level parity with

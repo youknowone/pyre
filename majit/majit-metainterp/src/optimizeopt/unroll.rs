@@ -319,6 +319,10 @@ pub struct UnrollOptimizer {
     /// (Box.type is intrinsic), but majit's `InputArg.tp.get()` side table is
     /// otherwise disconnected from the optimizer's reduced LABEL.
     pub final_exported_state: Option<ExportedState>,
+    /// Keepalive for one compile attempt (`compile.py compile_loop` /
+    /// `UnrollOptimizer.optimize_preamble`). Iterator-minted boxes and
+    /// exported state share this arena for the optimizer's lifetime.
+    pub(crate) compile_arena: Rc<CompileArena>,
     // RPython compile.py:278-284: Phase 1 results for retrace_needed.
     // In RPython, Phase 1 and Phase 2 are separate calls, so Phase 1
     // results are naturally accessible. In pyre, Phase 1 results are
@@ -578,6 +582,7 @@ impl UnrollOptimizer {
             imported_state: None,
             emit_start_label: true,
             final_exported_state: None,
+            compile_arena: CompileArena::new(),
             snapshot_boxes: Vec::new(),
             snapshot_frame_sizes: SnapshotFrameSizes::new(),
             snapshot_vable_boxes: Vec::new(),
@@ -908,7 +913,7 @@ impl UnrollOptimizer {
         // Phase 2 owns its own mints; the imported state's
         // arena is adopted because Phase-2 output names Phase-1 boxes
         // (`compile.py compile_retrace`).
-        let arena = CompileArena::new();
+        let arena = Rc::clone(&self.compile_arena);
         if let Some(s) = self.imported_state.as_ref() {
             arena.adopt_all_from(&s.arena);
         }
@@ -993,7 +998,7 @@ impl UnrollOptimizer {
             // `Vec<OpRc>` would allocate a second copy of every op that
             // nothing reads (the iterator caches the op it mints, not its
             // source).
-            let mut p1_iter = crate::opencoder::TraceIterator::new_in(
+            let mut p1_iter = crate::opencoder::TraceIterator::new(
                 Rc::clone(&arena),
                 ops,
                 0,
@@ -1350,7 +1355,7 @@ impl UnrollOptimizer {
             self.trace_inputargs.iter().map(Operand::type_).collect();
         // Fed straight to `TraceIterator` (a `Borrow<Op>` slice); `next` mints
         // the fresh per-op copy, so a pre-wrap would only duplicate it.
-        let mut iter = crate::opencoder::TraceIterator::new_in(
+        let mut iter = crate::opencoder::TraceIterator::new(
             Rc::clone(&arena),
             ops,
             0,
@@ -3578,9 +3583,9 @@ impl OptUnroll {
             })
             .collect();
         state.partial_trace_operations = optimizer.phase1_emit_ops.clone();
-        // `unroll.py export_state`: the exported state keeps only the graph it
-        // names, not every box this compile minted.
-        state.arena = CompileArena::new();
+        // `unroll.py export_state`: boxes named by this state stay
+        // reachable through the enclosing compile arena.
+        state.arena = Rc::clone(&ctx.arena);
         state.adopt_exported_graph();
         state
     }
@@ -7478,6 +7483,52 @@ mod tests {
             unroll_opt.optimize_trace_with_constants_and_inputs(&ops, &mut constants, 2);
         // The optimizer processes the trace; result should not be empty
         assert!(!result.is_empty(), "optimize_trace should produce output");
+    }
+
+    #[test]
+    fn finish_trace_keeps_compile_arena_after_optimizer_drop() {
+        // `UnrollOptimizer.optimize_preamble` with a terminal Finish does
+        // not export loop state. The compile arena, not the optimizer
+        // object, is the owner of iterator-minted inputargs named by the
+        // returned ops.
+        let mut unroll = UnrollOptimizer::new();
+        let i0 = rooted_inputarg_operand(Type::Int, 0);
+        unroll.trace_inputargs = vec![i0.clone()];
+        let mut ops = vec![
+            Op::new(OpCode::IntAdd, &[i0.clone(), i0.clone()]),
+            Op::new(OpCode::Finish, &[i0]),
+        ];
+        assign_positions(&mut ops, 1);
+        let ops: Vec<OpRc> = ops.into_iter().map(OpRc::new).collect();
+        let mut constants = majit_ir::ConstMap::default();
+        let (result, _) = unroll
+            .optimize_trace_with_constants_and_inputs_vable_out(
+                &ops,
+                &mut constants,
+                1,
+                None,
+                None,
+                &[],
+            )
+            .expect("finish trace should optimize");
+        assert!(
+            unroll.final_exported_state.is_none(),
+            "Finish does not export loop state"
+        );
+        let owner = Rc::clone(&unroll.compile_arena);
+        drop(unroll);
+        let arg = result[0].arg(0);
+        let ia = arg
+            .bound_inputarg()
+            .expect("returned op names a phase-1 reminted inputarg");
+        assert!(
+            owner.holds_inputarg(&ia),
+            "compile arena must own the reminted inputarg after UnrollOptimizer drop"
+        );
+        #[cfg(debug_assertions)]
+        owner.audit_reachable(&result, &[], &[]);
+        drop(result);
+        let _ = owner.op_count();
     }
 
     #[test]

@@ -862,7 +862,7 @@ fn prepare_retrace_snapshot(
     // ops are a second holder; publish that vec before `next` can collect.
     let _src = roots.publish_tree_loop(&mut trace);
     let (ops, reminted_inputargs, cache) = {
-        let mut iter = crate::opencoder::TraceIterator::new_with_inputargs_in(
+        let mut iter = crate::opencoder::TraceIterator::new_with_inputargs(
             Rc::clone(arena),
             &trace.ops,
             0,
@@ -923,6 +923,7 @@ fn prepare_retrace_snapshot(
     }
     trace.ops = ops;
     trace.inputargs = reminted_inputargs;
+    trace.arena = Rc::clone(arena);
     drop(_src);
     trace
 }
@@ -1909,7 +1910,7 @@ where
     // optimize_bridge() consumes the trace; majit's analogue is a fresh
     // TraceIterator walk with `start_fresh = bridge_inputarg_base`.
     let arena = CompileArena::new();
-    let mut iter = crate::opencoder::TraceIterator::new_with_inputargs_in(
+    let mut iter = crate::opencoder::TraceIterator::new_with_inputargs(
         Rc::clone(&arena),
         bridge_ops,
         0,
@@ -10465,11 +10466,7 @@ impl<M: Clone> MetaInterp<M> {
                 // Vectorizer-internal stage still carries `Vec<Op>`;
                 // convert at this (vec_all-gated) boundary.
                 let plain_ops: Vec<Op> = optimized_ops.iter().map(|rc| (**rc).clone()).collect();
-                let vec_arena = unroll_opt
-                    .final_exported_state
-                    .as_ref()
-                    .map(|s| Rc::clone(&s.arena))
-                    .unwrap_or_else(CompileArena::new);
+                let vec_arena = Rc::clone(&unroll_opt.compile_arena);
                 crate::optimizeopt::vector::apply_loop_vectorization(
                     plain_ops,
                     vec_size,
@@ -16808,8 +16805,12 @@ impl<M: Clone> MetaInterp<M> {
         // this CompileData-only view remain the original pre-iterator boxes,
         // matching BridgeCompileData.__init__; optimizer consumers below use
         // `prepared_inputargs`, matching `trace.get_iter().inputargs`.
-        let bridge_trace_data =
-            TreeLoop::from_oprc(bridge_inputargs.to_vec(), prepared_ops, Vec::new());
+        let bridge_trace_data = TreeLoop::from_oprc_in(
+            bridge_inputargs.to_vec(),
+            prepared_ops,
+            Vec::new(),
+            Rc::clone(&arena),
+        );
         // `enable_opts` must be owned before the optimizer borrows.
         // CompileData.resumestorage is the same payload as
         // `pending_bridge_rd` (compile.py BridgeCompileData.resumestorage);
