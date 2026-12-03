@@ -1658,9 +1658,9 @@ impl ProducedShortOp {
             preamble_op: replay_rc,
             same_as_source: self.same_as_source.clone(),
         };
-        let parent_descr = getfield_op
-            .with_field_descr(|fd| fd.get_parent_descr().cloned())
-            .flatten();
+        // SAFETY: op's descr is not set or cleared while this view lives.
+        let parent_descr =
+            unsafe { getfield_op.with_field_descr(|fd| fd.get_parent_descr().cloned()) }.flatten();
         if let Some(info) = ctx.get_const_info_mut_box(&source_obj, parent_descr) {
             info.set_preamble_field(descr_idx, pop.clone());
         }

@@ -174,7 +174,9 @@ impl Path {
             }
             let op = node.op();
             if op.opcode.is_guard() {
-                let exits_early = op.with_fail_descr(|fd| fd.exits_early()).unwrap_or(false);
+                // SAFETY: op's descr is not set or cleared while this view lives.
+                let exits_early =
+                    unsafe { op.with_fail_descr(|fd| fd.exits_early()) }.unwrap_or(false);
                 if !exits_early {
                     return false;
                 }
@@ -385,9 +387,8 @@ impl Node {
     pub fn exits_early(&self) -> bool {
         if self.op().opcode.is_guard() {
             // dependency.py: descr = self.op.getdescr(); return descr.exits_early()
-            self.op()
-                .with_fail_descr(|fd| fd.exits_early())
-                .unwrap_or(false)
+            // SAFETY: op's descr is not set or cleared while this view lives.
+            unsafe { self.op().with_fail_descr(|fd| fd.exits_early()) }.unwrap_or(false)
         } else {
             false
         }

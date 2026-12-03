@@ -781,7 +781,8 @@ impl OptPureState {
     }
 
     fn call_pure_can_raise(op: &Op) -> bool {
-        op.with_call_descr(|cd| cd.get_extra_info().check_can_raise(true))
+        // SAFETY: op's descr is not set or cleared while this view lives.
+        unsafe { op.with_call_descr(|cd| cd.get_extra_info().check_can_raise(true)) }
             .unwrap_or(true)
     }
 

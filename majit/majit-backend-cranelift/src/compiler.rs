@@ -20961,7 +20961,10 @@ fn collect_guards(
             // set by the tracer and represent the caller's view of the return
             // type, which may differ from the op's inferred type (e.g. New
             // produces Ref but the value is treated as Int by the caller).
-            let types = if let Some(dt) = op.with_fail_descr(|fd| fd.fail_arg_types().to_vec()) {
+            // SAFETY: op's descr is not set or cleared while this view lives.
+            let types = if let Some(dt) =
+                unsafe { op.with_fail_descr(|fd| fd.fail_arg_types().to_vec()) }
+            {
                 if dt.len() == refs.len() {
                     dt
                 } else {

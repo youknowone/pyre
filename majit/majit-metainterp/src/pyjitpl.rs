@@ -15205,11 +15205,10 @@ impl<M: Clone> MetaInterp<M> {
         //
         // `compile.py:183` `for op in loop.operations`.
         for op in ops.iter() {
-            // `compile.py descr = op.getdescr()`. Borrow the stored descr
-            // for the isinstance walk; drop the view before
-            // `cleardescr()` on the JitCellToken / TargetToken branches
-            // below.
-            let Some(descr) = op.descr_ref() else {
+            // `compile.py descr = op.getdescr()`. Owned so `cleardescr()`
+            // on the JitCellToken / TargetToken branches below cannot
+            // drop the last count while the descr is still in use.
+            let Some(descr) = op.getdescr() else {
                 // `compile.py:184` returns `None` for ops without a
                 // descr; the subsequent `isinstance` checks all fail.
                 continue;
@@ -15297,7 +15296,6 @@ impl<M: Clone> MetaInterp<M> {
                 // no longer needed and is released to break any
                 // loop ↔ JitCellToken cycle a downstream consumer
                 // (e.g., debug/tests) might form.
-                drop(descr);
                 op.cleardescr();
                 continue;
             }
@@ -15336,7 +15334,6 @@ impl<M: Clone> MetaInterp<M> {
                 // `if not we_are_translated()` (test-only debug
                 // aid); pyre has no consumer of that weakref so
                 // the cleardescr stands alone.
-                drop(descr);
                 op.cleardescr();
             }
         }
@@ -15971,7 +15968,8 @@ impl<M: Clone> MetaInterp<M> {
             if !op.opcode.is_guard() {
                 continue;
             }
-            let Some(descr) = op.descr_ref() else {
+            // SAFETY: op's descr is not set or cleared while this view lives.
+            let Some(descr) = (unsafe { op.descr_ref() }) else {
                 continue;
             };
             let Some(fd) = descr.as_fail_descr() else {
@@ -35117,7 +35115,8 @@ mod tests {
             .into_iter()
             .find(|op| op.opcode == OpCode::CallAssemblerI)
             .expect("CALL_ASSEMBLER_I recorded");
-        let call_token = call.with_call_descr(|cd| cd.call_target_token()).flatten();
+        // SAFETY: op's descr is not set or cleared while this view lives.
+        let call_token = unsafe { call.with_call_descr(|cd| cd.call_target_token()) }.flatten();
         assert_eq!(call_token, Some(4242));
     }
 
@@ -35203,7 +35202,8 @@ mod tests {
             .into_iter()
             .find(|op| op.opcode == OpCode::CallAssemblerI)
             .expect("CALL_ASSEMBLER_I recorded");
-        let call_token2 = call.with_call_descr(|cd| cd.call_target_token()).flatten();
+        // SAFETY: op's descr is not set or cleared while this view lives.
+        let call_token2 = unsafe { call.with_call_descr(|cd| cd.call_target_token()) }.flatten();
         assert_eq!(call_token2, Some(token_number));
     }
 
@@ -35304,7 +35304,8 @@ mod tests {
             .into_iter()
             .find(|op| op.opcode == OpCode::CallAssemblerI)
             .expect("CALL_ASSEMBLER_I recorded");
-        let call_token = call.with_call_descr(|cd| cd.call_target_token()).flatten();
+        // SAFETY: op's descr is not set or cleared while this view lives.
+        let call_token = unsafe { call.with_call_descr(|cd| cd.call_target_token()) }.flatten();
         assert_eq!(
             call_token,
             Some(22),

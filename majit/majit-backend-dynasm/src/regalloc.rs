@@ -1179,7 +1179,8 @@ pub struct RegAlloc<'a> {
 }
 
 pub(crate) fn is_math_sqrt_call(op: &Op) -> bool {
-    op.with_call_descr(|cd| cd.get_extra_info().oopspecindex)
+    // SAFETY: op's descr is not set or cleared while this view lives.
+    (unsafe { op.with_call_descr(|cd| cd.get_extra_info().oopspecindex) })
         == Some(majit_ir::OopSpecIndex::MathSqrt)
 }
 

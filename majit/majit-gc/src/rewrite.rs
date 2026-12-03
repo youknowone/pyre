@@ -2356,7 +2356,10 @@ impl GcRewriterImpl {
     /// false (in their `gc_rewriter`), activating the delayed-zero
     /// tracking.
     fn consider_setfield_gc(&self, op: &Op, st: &mut RewriteState) {
-        let Some(descr) = op.descr_ref() else { return };
+        // SAFETY: op's descr is not set or cleared while this view lives.
+        let Some(descr) = (unsafe { op.descr_ref() }) else {
+            return;
+        };
         let Some(fd) = descr.as_field_descr() else {
             return;
         };
@@ -2753,7 +2756,8 @@ impl GcRewriterImpl {
         }
         // rewrite.py:222-227 RAW_STORE
         if matches!(opnum, OpCode::RawStore) {
-            let descr = op.descr_ref().expect("RAW_STORE needs ArrayDescr");
+            // SAFETY: op's descr is not set or cleared while this view lives.
+            let descr = unsafe { op.descr_ref() }.expect("RAW_STORE needs ArrayDescr");
             let ad = descr
                 .as_array_descr()
                 .expect("RAW_STORE descr must be ArrayDescr");
@@ -2767,7 +2771,8 @@ impl GcRewriterImpl {
         }
         // rewrite.py:228-232 RAW_LOAD_{I,F}
         if matches!(opnum, OpCode::RawLoadI | OpCode::RawLoadF) {
-            let descr = op.descr_ref().expect("RAW_LOAD needs ArrayDescr");
+            // SAFETY: op's descr is not set or cleared while this view lives.
+            let descr = unsafe { op.descr_ref() }.expect("RAW_LOAD needs ArrayDescr");
             let ad = descr
                 .as_array_descr()
                 .expect("RAW_LOAD descr must be ArrayDescr");
@@ -2784,9 +2789,9 @@ impl GcRewriterImpl {
             opnum,
             OpCode::GetinteriorfieldGcI | OpCode::GetinteriorfieldGcR | OpCode::GetinteriorfieldGcF
         ) {
-            let descr = op
-                .descr_ref()
-                .expect("GETINTERIORFIELD needs InteriorFieldDescr");
+            // SAFETY: op's descr is not set or cleared while this view lives.
+            let descr =
+                unsafe { op.descr_ref() }.expect("GETINTERIORFIELD needs InteriorFieldDescr");
             let ifd = descr
                 .as_interior_field_descr()
                 .expect("GETINTERIORFIELD descr must be InteriorFieldDescr");
@@ -2806,9 +2811,9 @@ impl GcRewriterImpl {
             opnum,
             OpCode::SetinteriorfieldRaw | OpCode::SetinteriorfieldGc
         ) {
-            let descr = op
-                .descr_ref()
-                .expect("SETINTERIORFIELD needs InteriorFieldDescr");
+            // SAFETY: op's descr is not set or cleared while this view lives.
+            let descr =
+                unsafe { op.descr_ref() }.expect("SETINTERIORFIELD needs InteriorFieldDescr");
             let ifd = descr
                 .as_interior_field_descr()
                 .expect("SETINTERIORFIELD descr must be InteriorFieldDescr");
@@ -2842,7 +2847,8 @@ impl GcRewriterImpl {
                 | OpCode::GetfieldRawR
                 | OpCode::GetfieldRawF
         ) {
-            let descr = op.descr_ref().expect("GETFIELD needs FieldDescr");
+            // SAFETY: op's descr is not set or cleared while this view lives.
+            let descr = unsafe { op.descr_ref() }.expect("GETFIELD needs FieldDescr");
             let fd = descr
                 .as_field_descr()
                 .expect("GETFIELD descr must be FieldDescr");
@@ -2889,7 +2895,8 @@ impl GcRewriterImpl {
         }
         // rewrite.py:262-266 SETFIELD_{GC,RAW}
         if matches!(opnum, OpCode::SetfieldGc | OpCode::SetfieldRaw) {
-            let descr = op.descr_ref().expect("SETFIELD needs FieldDescr");
+            // SAFETY: op's descr is not set or cleared while this view lives.
+            let descr = unsafe { op.descr_ref() }.expect("SETFIELD needs FieldDescr");
             let fd = descr
                 .as_field_descr()
                 .expect("SETFIELD descr must be FieldDescr");
@@ -2914,7 +2921,8 @@ impl GcRewriterImpl {
         }
         // rewrite.py:267-272 ARRAYLEN_GC
         if matches!(opnum, OpCode::ArraylenGc) {
-            let descr = op.descr_ref().expect("ARRAYLEN_GC needs ArrayDescr");
+            // SAFETY: op's descr is not set or cleared while this view lives.
+            let descr = unsafe { op.descr_ref() }.expect("ARRAYLEN_GC needs ArrayDescr");
             let ad = descr
                 .as_array_descr()
                 .expect("ARRAYLEN_GC descr must be ArrayDescr");
@@ -2935,9 +2943,9 @@ impl GcRewriterImpl {
         // unsigned.
         if matches!(opnum, OpCode::Strlen | OpCode::Unicodelen) {
             let word = std::mem::size_of::<usize>() as i64;
-            let descr = op
-                .descr_ref()
-                .expect("STRLEN/UNICODELEN op must carry an ArrayDescr");
+            // SAFETY: op's descr is not set or cleared while this view lives.
+            let descr =
+                unsafe { op.descr_ref() }.expect("STRLEN/UNICODELEN op must carry an ArrayDescr");
             let ad = descr
                 .as_array_descr()
                 .expect("STRLEN/UNICODELEN descr must be an ArrayDescr");
@@ -2956,9 +2964,9 @@ impl GcRewriterImpl {
         // (offset, size); pyre injects a FieldDescr that carries both.
         if matches!(opnum, OpCode::Strhash | OpCode::Unicodehash) {
             let word = std::mem::size_of::<usize>() as i64;
-            let descr = op
-                .descr_ref()
-                .expect("STRHASH/UNICODEHASH op must carry a FieldDescr");
+            // SAFETY: op's descr is not set or cleared while this view lives.
+            let descr =
+                unsafe { op.descr_ref() }.expect("STRHASH/UNICODEHASH op must carry a FieldDescr");
             let fd = descr
                 .as_field_descr()
                 .expect("STRHASH/UNICODEHASH descr must be a FieldDescr");

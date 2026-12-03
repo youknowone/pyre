@@ -3048,7 +3048,8 @@ fn call_can_collect(op: &Op) -> bool {
     ) {
         return true;
     }
-    op.with_call_descr(|descr| descr.get_extra_info().check_can_collect())
+    // SAFETY: op's descr is not set or cleared while this view lives.
+    unsafe { op.with_call_descr(|descr| descr.get_extra_info().check_can_collect()) }
         .unwrap_or(true)
 }
 
@@ -10473,7 +10474,8 @@ fn build_function(
             | OpCode::CallReleaseGilF => {
                 // llgraph `runner.py` `_do_math_sqrt` / x86 `genop_math_sqrt`:
                 // OS_MATH_SQRT is `f64.sqrt`, not a residual call.
-                if op.with_call_descr(|cd| cd.get_extra_info().oopspecindex)
+                // SAFETY: op's descr is not set or cleared while this view lives.
+                if (unsafe { op.with_call_descr(|cd| cd.get_extra_info().oopspecindex) })
                     == Some(majit_ir::OopSpecIndex::MathSqrt)
                 {
                     let vi = op.pos().get().raw();
@@ -11782,9 +11784,10 @@ fn emit_scaled_index_addr(
 /// Leave `base + index * item_size` on the wasm stack as an i32 address, and
 /// return the `base_size` displacement the access still owes.
 fn emit_array_addr(sink: &mut PeepSink<'_, '_>, value_types: &ValueLocals, op: &Op) -> u64 {
-    let (base_size, item_size) = op
-        .with_array_descr(|ad| (ad.base_size() as u64, ad.item_size() as u64))
-        .unwrap_or_else(|| missing_layout_descr("array descr (base/item size)", op));
+    // SAFETY: op's descr is not set or cleared while this view lives.
+    let (base_size, item_size) =
+        unsafe { op.with_array_descr(|ad| (ad.base_size() as u64, ad.item_size() as u64)) }
+            .unwrap_or_else(|| missing_layout_descr("array descr (base/item size)", op));
     emit_scaled_index_addr(
         sink,
         value_types,
@@ -11811,13 +11814,16 @@ const GUEST_PTR_SIZE: usize = 4;
 /// The address stride still comes from the descriptor's own `item_size`
 /// (`emit_array_addr`), which is what the allocation laid the array out with.
 fn array_item_access_size_sign(op: &Op) -> (usize, bool) {
-    op.with_array_descr(|ad| {
-        if ad.is_array_of_pointers() {
-            (GUEST_PTR_SIZE, false)
-        } else {
-            (ad.item_size(), ad.is_item_signed())
-        }
-    })
+    // SAFETY: op's descr is not set or cleared while this view lives.
+    unsafe {
+        op.with_array_descr(|ad| {
+            if ad.is_array_of_pointers() {
+                (GUEST_PTR_SIZE, false)
+            } else {
+                (ad.item_size(), ad.is_item_signed())
+            }
+        })
+    }
     .unwrap_or_else(|| missing_layout_descr("array descr (item size/sign)", op))
 }
 
@@ -14422,7 +14428,8 @@ fn emit_float_load(
 }
 
 fn array_item_is_float_from_descr(op: &Op) -> bool {
-    op.with_array_descr(|ad| ad.item_type() == Type::Float)
+    // SAFETY: op's descr is not set or cleared while this view lives.
+    unsafe { op.with_array_descr(|ad| ad.item_type() == Type::Float) }
         .unwrap_or_else(|| missing_layout_descr("array descr (item is_float)", op))
 }
 
@@ -14458,10 +14465,13 @@ fn field_offset_from_descr(op: &Op) -> u64 {
 /// field into the high half. Falls back to the conventional offset / word
 /// width when no length descr is registered.
 fn array_len_layout_from_descr(op: &Op) -> (u64, usize) {
-    op.with_array_descr(|ad| {
-        ad.len_descr()
-            .map(|ld| (ld.offset() as u64, ld.field_size()))
-    })
+    // SAFETY: op's descr is not set or cleared while this view lives.
+    unsafe {
+        op.with_array_descr(|ad| {
+            ad.len_descr()
+                .map(|ld| (ld.offset() as u64, ld.field_size()))
+        })
+    }
     .flatten()
     .unwrap_or_else(|| missing_layout_descr("array descr (len layout)", op))
 }

@@ -1685,7 +1685,8 @@ impl OptIntBoundsState {
             // there, so it satisfies the sub-word test below and would ask
             // for an integer bound on a `Ref` box.
             OpCode::GetfieldRawI | OpCode::GetfieldGcI | OpCode::GetinteriorfieldGcI => {
-                if let Some(d) = op.descr_ref() {
+                // SAFETY: op's descr is not set or cleared while this view lives.
+                if let Some(d) = unsafe { op.descr_ref() } {
                     let (field_size, signed) = d.field_size_and_sign();
                     // descr.py `FieldDescr.is_integer_bounded`: only a field
                     // narrower than `symbolic.WORD` carries a size bound.
@@ -1703,7 +1704,8 @@ impl OptIntBoundsState {
 
             // ── Array item accesses ──
             OpCode::GetarrayitemRawI | OpCode::GetarrayitemGcI => {
-                if let Some(d) = op.descr_ref()
+                // SAFETY: op's descr is not set or cleared while this view lives.
+                if let Some(d) = unsafe { op.descr_ref() }
                     && let Some(ad) = d.as_array_descr()
                 {
                     let item_size = ad.item_size();
@@ -1744,7 +1746,8 @@ impl OptIntBoundsState {
             // "match upstream" would silently delete `mod_bound` /
             // `py_div_bound` on every demoted call — the opposite of parity.
             OpCode::CallPureI | OpCode::CallI => {
-                if let Some(d) = op.descr_ref()
+                // SAFETY: op's descr is not set or cleared while this view lives.
+                if let Some(d) = unsafe { op.descr_ref() }
                     && let Some(cd) = d.as_call_descr()
                 {
                     let ei = cd.get_extra_info();

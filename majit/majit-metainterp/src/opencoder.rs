@@ -1404,6 +1404,7 @@ impl<'a> Iterator for ByteTraceIter<'a> {
 
 /// opencoder.py `Trace.get_iter()` — byte-stream form.
 impl Trace {
+    #[cfg(test)]
     pub(crate) fn get_byte_iter(&self, arena: Rc<CompileArena>) -> ByteTraceIter<'_> {
         ByteTraceIter::new(
             arena,

@@ -3160,7 +3160,14 @@ impl DescrSlot {
         take_word(w)
     }
 
-    pub fn peek(&self) -> Option<DescrBorrow<'_>> {
+    /// Reconstructs a view of the stored descr without incrementing the
+    /// Arc count.
+    ///
+    /// # Safety
+    /// While the returned view lives, the slot's descriptor must not be
+    /// replaced or cleared (`set_descr`, `Op::setdescr`, `Op::cleardescr`),
+    /// directly or through code the caller runs while holding the view.
+    pub unsafe fn peek(&self) -> Option<DescrBorrow<'_>> {
         let (lo, hi) = self.bits();
         unsafe { view_descr(lo, hi) }.map(|arc| DescrBorrow {
             arc,
@@ -3169,7 +3176,8 @@ impl DescrSlot {
     }
 
     pub fn borrow(&self) -> Option<DescrRef> {
-        self.peek().map(|d| (*d).clone())
+        // SAFETY: the view is dropped before this function returns and no caller code runs while it lives.
+        unsafe { self.peek().map(|d| (*d).clone()) }
     }
 
     pub fn set_descr(&self, v: Option<DescrRef>) {
@@ -3838,7 +3846,8 @@ impl Op {
     /// the bool return type when callers in the same file write
     /// `!op.has_descr()`.
     pub fn has_descr(&self) -> bool {
-        self.descr.peek().is_some()
+        // SAFETY: the view is dropped before this function returns and no caller code runs while it lives.
+        unsafe { self.descr.peek().is_some() }
     }
 
     // `getdescr` / `setdescr` / `cleardescr` /
@@ -6268,7 +6277,8 @@ mod tests {
         fn check(op: &Op, installed: &DescrRef) {
             let before = std::sync::Arc::strong_count(installed);
             {
-                let view = op.descr.peek().expect("peek sees the descr");
+                // SAFETY: op's descr is not set or cleared while this view lives.
+                let view = unsafe { op.descr.peek() }.expect("peek sees the descr");
                 assert!(std::sync::Arc::ptr_eq(&*view, installed));
                 assert_eq!(std::sync::Arc::strong_count(installed), before);
             }
@@ -6297,6 +6307,24 @@ mod tests {
         let both = Op::with_descr(OpCode::GuardTrue, &[arg], descr_c.clone());
         both.set_rd_resume_position(7);
         check(&both, &descr_c);
+    }
+
+    #[test]
+    fn descr_owned_getdescr_survives_cleardescr() {
+        let descr = crate::make_loop_target_descr(1, false);
+        let before = std::sync::Arc::strong_count(&descr);
+        let op = Op::with_descr(OpCode::Label, &[], descr.clone());
+        assert_eq!(std::sync::Arc::strong_count(&descr), before + 1);
+        let owned = op.getdescr().expect("installed");
+        assert!(std::sync::Arc::ptr_eq(&owned, &descr));
+        assert_eq!(std::sync::Arc::strong_count(&descr), before + 2);
+        op.cleardescr();
+        assert!(!op.has_descr());
+        assert_eq!(std::sync::Arc::strong_count(&descr), before + 1);
+        assert!(std::sync::Arc::ptr_eq(&owned, &descr));
+        assert_eq!(owned.index(), descr.index());
+        drop(owned);
+        assert_eq!(std::sync::Arc::strong_count(&descr), before);
     }
 
     #[test]

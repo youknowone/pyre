@@ -5722,8 +5722,8 @@ mod history_record_tests {
         recorder.close_loop(jump_args);
         let trace = recorder.get_trace();
         let call_op = &trace.ops[0];
-        let arg_types = call_op
-            .with_call_descr(|cd| cd.arg_types().to_vec())
+        // SAFETY: op's descr is not set or cleared while this view lives.
+        let arg_types = unsafe { call_op.with_call_descr(|cd| cd.arg_types().to_vec()) }
             .expect("call op should carry CallDescr");
         (arg_types, call_op.opcode)
     }

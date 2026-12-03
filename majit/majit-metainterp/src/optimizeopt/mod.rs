@@ -259,18 +259,21 @@ pub(crate) fn walk_live_op(op: &Op, visitor: &mut dyn FnMut(&mut GcRef)) {
     // guards still own the shared pool (resume.py ResumeDataVirtualAdder.finish).
     // Follow that owner here, including ResumeGuardCopiedDescr.prev, rather
     // than relying on the weak in-flight memo or the not-yet-published loop.
-    op.with_fail_descr(|fd| {
-        fd.visit_rd_numb(visitor);
-        if let Some(pool) = fd.rd_consts_pool() {
-            // SAFETY: this is the stop-the-world compile root walk. Update
-            // the shared holder so every guard reading the pool sees moves.
-            for constant in unsafe { pool.as_mut_vec_for_gc() } {
-                if let majit_ir::Const::Ref(gcref) = constant {
-                    visitor(gcref);
+    // SAFETY: op's descr is not set or cleared while this view lives.
+    unsafe {
+        op.with_fail_descr(|fd| {
+            fd.visit_rd_numb(visitor);
+            if let Some(pool) = fd.rd_consts_pool() {
+                // Stop-the-world compile root walk: update the shared holder
+                // so every guard reading the pool sees moves.
+                for constant in pool.as_mut_vec_for_gc() {
+                    if let majit_ir::Const::Ref(gcref) = constant {
+                        visitor(gcref);
+                    }
                 }
             }
-        }
-    });
+        })
+    };
     // A folded const can sit on `_forwarded` before emit copies it into an arg.
     // `ForwardedSlot::borrow` copies the packed word; `walk_const_ptr_refs`
     // still traces the `SmallWide` index.
@@ -6315,12 +6318,19 @@ impl OptContext {
         // `Optimizer::emit_guard_operation` once; the OptContext path is
         // limited to the standalone test entry.  Either way only fresh
         // descrs reach this function.
+        // SAFETY: op's descr is not set or cleared while this view lives.
+        let (is_resume_guard, descr_kind, descr_copied) = unsafe {
+            (
+                op.descr_ref().is_none_or(|d| d.is_resume_guard()),
+                op.descr_ref().map(|d| d.index()),
+                op.descr_ref().is_some_and(|d| d.is_resume_guard_copied()),
+            )
+        };
         assert!(
-            op.descr_ref().is_none_or(|d| d.is_resume_guard()),
+            is_resume_guard,
             "optimizer.py `store_final_boxes_in_guard` expects \
              ResumeGuardDescr, got non-resume descr (kind={:?}, copied={})",
-            op.descr_ref().map(|d| d.index()),
-            op.descr_ref().is_some_and(|d| d.is_resume_guard_copied())
+            descr_kind, descr_copied
         );
 
         // resume.py `assert not storage.rd_numb` — finish() runs at
@@ -6694,7 +6704,8 @@ impl OptContext {
         // (`is_resume_at_position()`, `loop_version()`) survive
         // `store_final_boxes_in_guard` (compile.py:1035-1043, mirrored
         // in `pyjitpl.rs`'s `compile_bridge` `is_resume_at_position()`).
-        match op.descr_ref() {
+        // SAFETY: op's descr is not set or cleared while this view lives.
+        match unsafe { op.descr_ref() } {
             Some(existing) => {
                 if let Some(fd) = existing.as_fail_descr() {
                     fd.set_fail_arg_types(new_types);
@@ -6744,7 +6755,8 @@ impl OptContext {
         } else {
             Some(pending_setfields)
         };
-        if let Some(d) = op.descr_ref()
+        // SAFETY: op's descr is not set or cleared while this view lives.
+        if let Some(d) = unsafe { op.descr_ref() }
             && let Some(fd) = d.as_fail_descr()
         {
             // pyjitpl.py `initialize_state_from_guard_failure` receives
@@ -8423,9 +8435,9 @@ impl OptContext {
             a0.const_value().is_some().then(|| a0.clone())
         });
         if let Some(arg0) = const_arg0 {
-            let parent_descr = op
-                .with_field_descr(|fd| fd.get_parent_descr().cloned())
-                .flatten();
+            // SAFETY: op's descr is not set or cleared while this view lives.
+            let parent_descr =
+                unsafe { op.with_field_descr(|fd| fd.get_parent_descr().cloned()) }.flatten();
             if let Some(info) = self.get_const_info_mut_box(&arg0, parent_descr.clone()) {
                 if let Some(parent) = parent_descr {
                     info.init_fields(parent, field_idx as usize);
@@ -8445,15 +8457,16 @@ impl OptContext {
         // that owns a listed class word records it from
         // `virtualize.rs optimize_setfield_gc`, which reads the slot off the
         // layout; nothing is lost by declining here.
-        let is_header_word = op
-            .with_field_descr(|fd| fd.is_typeptr() || fd.is_w_class())
-            .unwrap_or(false);
+        // SAFETY: op's descr is not set or cleared while this view lives.
+        let is_header_word =
+            unsafe { op.with_field_descr(|fd| fd.is_typeptr() || fd.is_w_class()) }
+                .unwrap_or(false);
         // info.py AbstractStructPtrInfo.setfield: mutate `_fields`
         // in the PtrInfo object stored in the operand's `_forwarded` slot.
         // PyPy has the same single-object behavior via `box._forwarded`.
-        let parent_descr = op
-            .with_field_descr(|fd| fd.get_parent_descr().cloned())
-            .flatten();
+        // SAFETY: op's descr is not set or cleared while this view lives.
+        let parent_descr =
+            unsafe { op.with_field_descr(|fd| fd.get_parent_descr().cloned()) }.flatten();
         self.with_ensured_ptr_info_arg0(op, |mut handle| {
             if let Some(mut pi) = handle.as_mut() {
                 if is_header_word && pi.is_virtual() {
