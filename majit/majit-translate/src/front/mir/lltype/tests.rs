@@ -29224,3 +29224,19 @@ fn interpreter_pyframe_identity_survives_frame_anchor_class_root() {
         "intern of pyframe::PyFrame must yield a ClassDef"
     );
 }
+
+#[test]
+fn nested_mut_ref_keeps_a_distinct_outer_write_level() {
+    let llbc = empty_llbc();
+    let leaf = serde_json::json!({"Scalar": "Bool"});
+    let inner = serde_json::json!({"Ref": ["Erased", leaf, "Mut"]});
+    let nested = serde_json::json!({"Ref": ["Erased", inner.clone(), "Mut"]});
+    let shared_outer = serde_json::json!({"Ref": ["Erased", inner.clone(), "Shared"]});
+    let inner: TyRef = serde_json::from_value(inner).unwrap();
+    let nested: TyRef = serde_json::from_value(nested).unwrap();
+    let shared_outer: TyRef = serde_json::from_value(shared_outer).unwrap();
+
+    assert!(!super::tyref_is_nested_mut_ref(&inner, &llbc));
+    assert!(super::tyref_is_nested_mut_ref(&nested, &llbc));
+    assert!(!super::tyref_is_nested_mut_ref(&shared_outer, &llbc));
+}
