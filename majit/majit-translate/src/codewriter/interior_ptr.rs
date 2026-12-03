@@ -1104,6 +1104,29 @@ pub(crate) fn rewrite_store_through_ptr(
     cleanup_virtual_interior_mallocs(graph, struct_layout, is_raw_flavor);
 }
 
+/// Skip-path scheduling: raw-address `LoadThroughPtr` / `StoreThroughPtr`
+/// first, then the Interior representation rewrite with an empty
+/// `LegacyToTyped`. `InteriorPtrRepr` is a representation rewrite and
+/// does not depend on which annotation route published the graph.
+pub(crate) fn lower_unannotated_interior_accesses(
+    graph: &mut FunctionGraph,
+    struct_is_repr_transparent: &dyn Fn(&str) -> bool,
+    struct_layout: &dyn Fn(
+        &str,
+    )
+        -> Option<crate::translator::backendopt::malloc::MallocStructLayout>,
+    is_raw_flavor: &dyn Fn(&str) -> bool,
+) {
+    lower_through_ptr_without_annotation(graph);
+    rewrite_store_through_ptr(
+        graph,
+        &LegacyToTyped::new(),
+        struct_is_repr_transparent,
+        struct_layout,
+        is_raw_flavor,
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1911,6 +1934,88 @@ mod tests {
             })
             .collect();
         assert_eq!(writes, vec!["value".to_string()]);
+        assert!(graph.iter_block_ops().all(|(_, op)| {
+            !matches!(
+                &op.kind,
+                OpKind::FieldWrite { field, .. } if field.owner_root.as_deref() == Some("Entry")
+            )
+        }));
+    }
+
+    /// Skip-path `Call` result whose concretetype is the Interior
+    /// `{ptr,index}` wrapper: element FieldWrites become
+    /// `InteriorFieldWrite` even with an empty `LegacyToTyped`.
+    #[test]
+    fn unannotated_interior_call_result_field_writes_become_interior_field_writes() {
+        use crate::model::{CallTarget, FieldDescriptor};
+
+        let mut graph = FunctionGraph::new("call_result_entry_store");
+        let entry = graph.startblock;
+        let input = |graph: &mut FunctionGraph, name: &str, ty: ValueType| {
+            graph
+                .push_op_var(
+                    entry,
+                    OpKind::Input {
+                        name: name.into(),
+                        ty,
+                        class_root: None,
+                        param: None,
+                        fn_item: None,
+                    },
+                    true,
+                )
+                .unwrap()
+        };
+        let entries = input(&mut graph, "entries", ValueType::Ref(None));
+        let index = input(&mut graph, "i", ValueType::Int);
+        let value = input(&mut graph, "v", ValueType::Ref(None));
+        let n = input(&mut graph, "n", ValueType::Int);
+        graph.push_inputarg_var(entry, entries.clone());
+        graph.push_inputarg_var(entry, index.clone());
+        graph.push_inputarg_var(entry, value.clone());
+        graph.push_inputarg_var(entry, n.clone());
+        let interior = graph
+            .push_op_var(
+                entry,
+                OpKind::Call {
+                    target: CallTarget::function_path(["entry_at"]),
+                    args: crate::model::call_args(vec![entries, index]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        stamp_interior_concretetype(&interior);
+        graph.push_op_var(
+            entry,
+            OpKind::FieldWrite {
+                base: interior.clone(),
+                field: FieldDescriptor::new("value", Some("Entry".into())),
+                value: LinkArg::Value(value),
+                ty: ValueType::Ref(None),
+            },
+            false,
+        );
+        graph.push_op_var(
+            entry,
+            OpKind::FieldWrite {
+                base: interior,
+                field: FieldDescriptor::new("n", Some("Entry".into())),
+                value: LinkArg::Value(n),
+                ty: ValueType::Int,
+            },
+            false,
+        );
+        graph.set_return(entry, None);
+        lower_unannotated_interior_accesses(&mut graph, &|_| false, &|_| None, &|_| false);
+        let writes: Vec<_> = graph
+            .iter_block_ops()
+            .filter_map(|(_, op)| match &op.kind {
+                OpKind::InteriorFieldWrite { field, .. } => Some(field.name.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(writes, vec!["value".to_string(), "n".to_string()]);
         assert!(graph.iter_block_ops().all(|(_, op)| {
             !matches!(
                 &op.kind,
