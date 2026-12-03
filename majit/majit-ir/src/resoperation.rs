@@ -6159,8 +6159,9 @@ mod tests {
         // to truncate at the pos-tag nibble on `arg_len`, so `num_args`
         // became `n & 15` and the heap `ArgHeap.cap` was read as arg1.
         let n = 130usize;
+        let arena = crate::compile_arena::CompileArena::new();
         let args: Vec<crate::operand::Operand> = (0..n)
-            .map(|i| crate::operand::Operand::from_opref(OpRef::const_int(i as i64)))
+            .map(|i| crate::operand::Operand::from_opref_in(OpRef::const_int(i as i64), &arena))
             .collect();
         let op = Op::new(OpCode::Jump, &args);
         op.pos().set(OpRef::VoidOp(143));
@@ -6181,8 +6182,9 @@ mod tests {
         // still has to round-trip as JUMP reds so numbering can
         // TagOverflow / giveup instead of panicking at construction.
         let n = 300usize;
+        let arena = crate::compile_arena::CompileArena::new();
         let args: Vec<crate::operand::Operand> = (0..n)
-            .map(|i| crate::operand::Operand::from_opref(OpRef::const_int(i as i64)))
+            .map(|i| crate::operand::Operand::from_opref_in(OpRef::const_int(i as i64), &arena))
             .collect();
         let op = Op::new(OpCode::Jump, &args);
         assert_eq!(op.num_args(), n);
@@ -8305,7 +8307,11 @@ mod tests {
             pool: std::sync::Arc::clone(&pool),
             arg_types: Vec::new(),
         });
-        let op = Op::new(OpCode::GuardTrue, &[Operand::const_(Const::Int(1))]);
+        let arena = crate::compile_arena::CompileArena::new();
+        let op = Op::new(
+            OpCode::GuardTrue,
+            &[Operand::const_in(Const::Int(1), &arena)],
+        );
         op.setdescr(descr);
         op.walk_const_ptr_refs_mut(&mut |slot: &mut GcRef| {
             if slot.0 == dead.0 {
