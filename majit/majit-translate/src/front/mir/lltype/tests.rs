@@ -16240,6 +16240,67 @@ fn transparent_gc_handle_keeps_the_wrapper_class() {
     assert_handle_class(&llbc, &ty, Some("Handle"));
 }
 
+/// A fieldless (C-like) enum payload is the discriminant integer: no
+/// ClassDef, so [`super::enum_payload_instance_class_root`] is `None`.
+/// A borrow of one is the same integer. A raw pointer `*const E` keeps
+/// the class root the function already returned for it.
+#[test]
+fn enum_payload_instance_class_root_is_none_for_fieldless_enum() {
+    let decls = vec![(
+        1,
+        serde_json::json!({
+            "def_id": 1,
+            "item_meta": fixture_item_meta(ident_path(&["fixture", "AccessMode"])),
+            "kind": {"Enum": [
+                {
+                    "name": "ReadWrite",
+                    "fields": [],
+                    "discriminant": {"Scalar": {"Unsigned": ["U8", "0"]}}
+                },
+                {
+                    "name": "ReadOnly",
+                    "fields": [],
+                    "discriminant": {"Scalar": {"Unsigned": ["U8", "1"]}}
+                }
+            ]},
+            "layout": [{
+                "key": "fixture-target",
+                "value": {
+                    "size": 1,
+                    "align": 1,
+                    "variant_layouts": [
+                        {"field_offsets": []},
+                        {"field_offsets": []}
+                    ],
+                    "repr": {"transparent": false}
+                }
+            }]
+        }),
+    )];
+    let (llbc, ty) = load_handle(decls, serde_json::json!([]), 1);
+    let tomb = no_tombstoned_leaves();
+    assert_eq!(
+        super::enum_payload_instance_class_root(&ty, &llbc, tomb).as_deref(),
+        None
+    );
+    let shared = serde_json::from_value::<TyRef>(serde_json::json!({
+        "Value": [9104, {"Ref": ["Erased", adt_body(1), "Shared"]}]
+    }))
+    .expect("shared-borrow TyRef parses");
+    assert_eq!(
+        super::enum_payload_instance_class_root(&shared, &llbc, tomb).as_deref(),
+        None
+    );
+    let ptr = serde_json::from_value::<TyRef>(serde_json::json!({
+        "Value": [9103, {"RawPtr": [adt_body(1), "Const"]}]
+    }))
+    .expect("pointer TyRef parses");
+    assert_eq!(
+        super::enum_payload_instance_class_root(&ptr, &llbc, tomb).as_deref(),
+        Some("AccessMode")
+    );
+}
+
 /// Intern ROW of a transparent handle is `*mut {Deref::Target}` for every
 /// type-argument shape CAST still spells as the handle leaf: numeric `Adt`,
 /// hash-cons `Value` / `Deduplicated` / `HashConsedValue`, a published

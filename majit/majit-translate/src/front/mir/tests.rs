@@ -12948,6 +12948,73 @@ fn parse_string_from_binary_base_checked_arith_is_ovf_op() {
     assert!(add_ovf_blocks >= 1, "graph: {graph:#?}");
 }
 
+/// Fieldless `RBigIntError` is a discriminant integer with no ClassDef.
+/// `parse_string_from_binary_base` must not recast the Err payload onto
+/// `rbigint::RBigIntError` via `__cast_instance_intrinsic`.  Loads the
+/// real five-crate LLBC, so ignored by default.
+#[test]
+#[ignore]
+fn parse_string_from_binary_base_fieldless_err_payload_is_not_recast() {
+    use crate::runtime_names::artifacts;
+
+    let Some(rlib) = crate::test_support::load_ullbc_if_present(artifacts::MAJIT_RLIB_ULLBC) else {
+        return;
+    };
+    let Some(object) = crate::test_support::load_ullbc_if_present(artifacts::OBJECT_ULLBC) else {
+        return;
+    };
+    let Some(interpreter) =
+        crate::test_support::load_ullbc_if_present(artifacts::INTERPRETER_ULLBC)
+    else {
+        return;
+    };
+    let Some(module) = crate::test_support::load_ullbc_if_present(artifacts::MODULE_ULLBC) else {
+        return;
+    };
+    let Some(jit) = crate::test_support::load_ullbc_if_present(artifacts::JIT_ULLBC) else {
+        return;
+    };
+    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
+        &[rlib, object, interpreter, module, jit],
+        crate::HostStaticAddrs::default(),
+        &["rbigint"],
+        &["parse_string_from_binary_base"],
+    )
+    .expect("build five-crate parse_string_from_binary_base graph");
+    let function = program
+        .functions
+        .iter()
+        .find(|function| {
+            function.name == "parse_string_from_binary_base"
+                || function.call_segments.last().map(String::as_str)
+                    == Some("parse_string_from_binary_base")
+                || function.harvest_segments.last().map(String::as_str)
+                    == Some("parse_string_from_binary_base")
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "parse_string_from_binary_base in five-crate program; candidates={:?}",
+                program
+                    .functions
+                    .iter()
+                    .map(|function| (
+                        &function.module_path,
+                        &function.name,
+                        &function.call_segments
+                    ))
+                    .collect::<Vec<_>>()
+            )
+        });
+    let graph = function.graph();
+    let recast = graph
+        .blocks
+        .iter()
+        .flat_map(|b| b.operations.iter())
+        .filter(|op| crate::model::cast_instance_root(&op.kind) == Some("rbigint::RBigIntError"))
+        .count();
+    assert_eq!(recast, 0, "graph: {graph:#?}");
+}
+
 #[test]
 fn absorb_struct_field_rows_replaces_empty_opaque_identity_rows() {
     use crate::front::semantic::StructFieldRegistry;
