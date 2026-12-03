@@ -24032,6 +24032,16 @@ fn run_inline_call_subwalk<Sym: WalkSym>(
         .is_some_and(|jitcode| jitcode.uses_global_descr_pool())
         && global_slot_is_callee)
         || !ctx.fbw_mode.snapshot_sym.is_null();
+    // `inline_call_*` is `pyjitpl.py MIFrame.perform_call` of the generated
+    // helper. Dest-write resume is `finishframe` / `make_result_of_lastop`;
+    // an unlowered op residualizes this CALL (`do_residual_call`) instead of
+    // replaying it (`ResidualDestWrite::ResidualFallback`). A parked
+    // `operator_residual_pc` is that residualize: skip the body walk.
+    let operator_residual_decline = take_operator_residual_decline::<Sym>(pc);
+    if !operator_residual_decline {
+        keep_residual_recordings_across_suspend::<Sym>();
+        resume_residual_caller_by_dest_write::<Sym>();
+    }
     let pre_fold_pos = ctx.trace_ctx.get_trace_position();
     let rewind = SubWalkRewind::new(
         pre_fold_pos,
@@ -24040,7 +24050,9 @@ fn run_inline_call_subwalk<Sym: WalkSym>(
     );
     let saved_subwalk_floor = ctx.fbw_mode.subwalk_floor;
     ctx.fbw_mode.subwalk_floor = Some(pre_fold_pos);
-    let walk = if !uses_global_descr_pool {
+    let walk = if operator_residual_decline {
+        Err(DispatchError::OrthodoxSubWalkTraceUnsupported { pc, symbolic: 0 })
+    } else if !uses_global_descr_pool {
         run_sub_jitcode_walk(
             ctx,
             pc,
