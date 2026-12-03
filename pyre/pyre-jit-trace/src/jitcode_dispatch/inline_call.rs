@@ -22306,6 +22306,10 @@ fn try_walker_inline_user_binop_dunder<Sym: WalkSym>(
     };
     let op_kind = pyre_interpreter::runtime_ops::binary_op_from_tag(op_tag)
         .expect("binop dunder has a BinaryOperator");
+    // Roots for the recursive NotImplemented arm below: the descent collects.
+    let other_pin = residual_call::owner_root_if_gc(concrete_other as usize);
+    let typ_other_pin = residual_call::owner_root_if_gc(w_typ_other as usize);
+    let class_pin = residual_call::owner_root_if_gc(w_class as usize);
     if subwalk_driver_is_active() {
         park_protocol_cont::<Sym>(ParkedProtocolCont::Binop {
             park_pc: op.pc,
@@ -22407,6 +22411,9 @@ fn try_walker_inline_user_binop_dunder<Sym: WalkSym>(
         other,
         concrete_other,
         w_typ_other,
+        other_pin,
+        typ_other_pin,
+        class_pin,
         receiver_is_lhs,
     });
     finish_user_binop_dunder_after_descent(
@@ -27344,6 +27351,13 @@ struct BinopParkedNi<'a> {
     other: OpRef,
     concrete_other: pyre_object::PyObjectRef,
     w_typ_other: pyre_object::PyObjectRef,
+    /// Roots for the raw copies above and for the forward dunder's class:
+    /// the descent and the NotImplemented guard collect, so the reflected
+    /// call reads the live addresses through these (`framework.py`
+    /// `gct_fv_gc_malloc`).
+    other_pin: Option<majit_gc::shadow_stack::OwnerRootGuard>,
+    typ_other_pin: Option<majit_gc::shadow_stack::OwnerRootGuard>,
+    class_pin: Option<majit_gc::shadow_stack::OwnerRootGuard>,
     receiver_is_lhs: bool,
 }
 
@@ -27471,10 +27485,6 @@ fn finish_user_binop_dunder_after_descent<Sym: WalkSym>(
             }
             if let Some(parked) = parked {
                 if parked.receiver_is_lhs {
-                    let Some(concrete_lhs) = walker_concrete_ref_object(ctx, parked.receiver)
-                    else {
-                        return Err(DispatchError::callee_inline_unsupported(op.pc));
-                    };
                     // Settled last arm of `_call_binop_impl`: the forward
                     // `_invoke_binop` produced NotImplemented, so `__r*__`
                     // is a real `get_and_call_function` (`perform_call`).
@@ -27482,6 +27492,15 @@ fn finish_user_binop_dunder_after_descent<Sym: WalkSym>(
                     // the reflected arm; fail keeps this box as the operator
                     // result.
                     emit_binop_not_implemented_guard(ctx, op.pc, result, OpCode::GuardTrue)?;
+                    // The guard's snapshot capture collects: read every operand
+                    // after it, from its root.
+                    let Some(concrete_lhs) = walker_concrete_ref_object(ctx, parked.receiver)
+                    else {
+                        return Err(DispatchError::callee_inline_unsupported(op.pc));
+                    };
+                    let w_class = pinned_obj(&parked.class_pin, w_class);
+                    let concrete_other = pinned_obj(&parked.other_pin, parked.concrete_other);
+                    let w_typ_other = pinned_obj(&parked.typ_other_pin, parked.w_typ_other);
                     return match try_walker_inline_user_binop_reflected(
                         ctx,
                         op,
@@ -27495,8 +27514,8 @@ fn finish_user_binop_dunder_after_descent<Sym: WalkSym>(
                         concrete_lhs,
                         w_class,
                         parked.other,
-                        parked.concrete_other,
-                        parked.w_typ_other,
+                        concrete_other,
+                        w_typ_other,
                         false,
                     ) {
                         Ok(None) => Err(DispatchError::callee_inline_unsupported(op.pc)),
@@ -27727,6 +27746,9 @@ fn finish_resolved_call_route_cont<Sym: WalkSym>(
                 other,
                 concrete_other,
                 w_typ_other,
+                other_pin,
+                typ_other_pin,
+                class_pin,
                 receiver_is_lhs,
             });
             finish_user_binop_dunder_after_descent(
