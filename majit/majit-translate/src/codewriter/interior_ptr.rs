@@ -1168,7 +1168,6 @@ mod tests {
                     ty: ValueType::Ref(None),
                     class_root: None,
                     param: None,
-                    fn_item: None,
                 },
                 true,
             )
@@ -1181,7 +1180,6 @@ mod tests {
                     ty: ValueType::Ref(None),
                     class_root: None,
                     param: None,
-                    fn_item: None,
                 },
                 true,
             )
@@ -1273,7 +1271,6 @@ mod tests {
                     ty: ValueType::Ref(None),
                     class_root: None,
                     param: None,
-                    fn_item: None,
                 },
                 true,
             )
@@ -1416,7 +1413,6 @@ mod tests {
                     ty: ValueType::Int,
                     class_root: None,
                     param: None,
-                    fn_item: None,
                 },
                 true,
             )
@@ -1429,7 +1425,6 @@ mod tests {
                     ty: ValueType::Int,
                     class_root: None,
                     param: None,
-                    fn_item: None,
                 },
                 true,
             )
@@ -1554,7 +1549,6 @@ mod tests {
                     ty: ValueType::Ref(None),
                     class_root: None,
                     param: None,
-                    fn_item: None,
                 },
                 true,
             )
@@ -1567,7 +1561,6 @@ mod tests {
                     ty: ValueType::Int,
                     class_root: None,
                     param: None,
-                    fn_item: None,
                 },
                 true,
             )
@@ -1580,7 +1573,6 @@ mod tests {
                     ty: ValueType::Ref(None),
                     class_root: None,
                     param: None,
-                    fn_item: None,
                 },
                 true,
             )
@@ -1695,7 +1687,6 @@ mod tests {
                     ty: ValueType::Ref(None),
                     class_root: None,
                     param: None,
-                    fn_item: None,
                 },
                 true,
             )
@@ -1708,7 +1699,6 @@ mod tests {
                     ty: ValueType::Unsigned,
                     class_root: None,
                     param: None,
-                    fn_item: None,
                 },
                 true,
             )
@@ -1790,7 +1780,6 @@ mod tests {
                         ty,
                         class_root: None,
                         param: None,
-                        fn_item: None,
                     },
                     true,
                 )
@@ -1875,7 +1864,6 @@ mod tests {
                         ty,
                         class_root: None,
                         param: None,
-                        fn_item: None,
                     },
                     true,
                 )
@@ -1960,7 +1948,6 @@ mod tests {
                         ty,
                         class_root: None,
                         param: None,
-                        fn_item: None,
                     },
                     true,
                 )
@@ -2044,7 +2031,6 @@ mod tests {
                         ty,
                         class_root: None,
                         param: None,
-                        fn_item: None,
                     },
                     true,
                 )
@@ -2136,7 +2122,6 @@ mod tests {
                         ty,
                         class_root: None,
                         param: None,
-                        fn_item: None,
                     },
                     true,
                 )
@@ -2220,7 +2205,6 @@ mod tests {
                         ty,
                         class_root: None,
                         param: None,
-                        fn_item: None,
                     },
                     true,
                 )
@@ -2316,7 +2300,6 @@ mod tests {
                         ty,
                         class_root: None,
                         param: None,
-                        fn_item: None,
                     },
                     true,
                 )
@@ -2393,7 +2376,6 @@ mod tests {
                     ty: ValueType::Ref(None),
                     class_root: None,
                     param: None,
-                    fn_item: None,
                 },
                 true,
             )
@@ -2473,7 +2455,6 @@ mod tests {
                     ty: ValueType::Ref(None),
                     class_root: None,
                     param: None,
-                    fn_item: None,
                 },
                 true,
             )
@@ -2487,7 +2468,6 @@ mod tests {
                     ty: ValueType::Int,
                     class_root: None,
                     param: None,
-                    fn_item: None,
                 },
                 true,
             )
@@ -2580,7 +2560,13 @@ mod tests {
     #[test]
     fn unannotated_gcarray_of_container_void_payload_interior_read_is_dropped() {
         let mut graph = unannotated_cell_getitem_graph(true);
-        rewrite_store_through_ptr(&mut graph, &LegacyToTyped::new(), &|_| false, &|_| None);
+        rewrite_store_through_ptr(
+            &mut graph,
+            &LegacyToTyped::new(),
+            &|_| false,
+            &|_| None,
+            &|_| false,
+        );
         assert!(
             graph.iter_block_ops().all(|(_, op)| {
                 !matches!(

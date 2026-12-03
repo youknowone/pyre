@@ -29055,6 +29055,7 @@ mod tests {
             &std::collections::HashMap::new(),
             &std::collections::HashMap::new(),
             &HashSet::new(),
+            &std::collections::HashMap::new(),
         );
         let key_sizes = std::collections::HashMap::from([(key_ty.to_string(), 16usize)]);
         let key_aligns = std::collections::HashMap::from([(key_ty.to_string(), 8usize)]);
@@ -29065,6 +29066,7 @@ mod tests {
             &key_aligns,
             &std::collections::HashMap::new(),
             &HashSet::new(),
+            &std::collections::HashMap::new(),
         );
         let template_valid = template_layout
             .fields
@@ -29178,6 +29180,7 @@ mod tests {
             &std::collections::HashMap::new(),
             &std::collections::HashMap::new(),
             &HashSet::new(),
+            &std::collections::HashMap::new(),
         );
         let key_sizes = std::collections::HashMap::from([(key_ty.to_string(), 16usize)]);
         let key_aligns = std::collections::HashMap::from([(key_ty.to_string(), 8usize)]);
@@ -29188,6 +29191,7 @@ mod tests {
             &key_aligns,
             &std::collections::HashMap::new(),
             &HashSet::new(),
+            &std::collections::HashMap::new(),
         );
         let inst_valid = inst_layout
             .fields
@@ -30684,7 +30688,6 @@ mod tests {
                     ty: ValueType::Ref(None),
                     class_root: None,
                     param: None,
-                    fn_item: None,
                 },
                 arg,
             );

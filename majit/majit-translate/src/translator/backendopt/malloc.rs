@@ -1410,7 +1410,6 @@ mod tests {
                     ty: ValueType::Int,
                     class_root: None,
                     param: None,
-                    fn_item: None,
                 },
                 true,
             )
@@ -1679,7 +1678,6 @@ mod tests {
                     ty: ValueType::Int,
                     class_root: None,
                     param: None,
-                    fn_item: None,
                 },
                 true,
             )
@@ -1704,7 +1702,6 @@ mod tests {
                     ty: ValueType::Int,
                     class_root: None,
                     param: None,
-                    fn_item: None,
                 },
                 true,
             )

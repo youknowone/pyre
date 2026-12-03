@@ -75533,7 +75533,7 @@ fn str_family_payload_cast_len_annotates_someinteger_from_instance_input() {
     let lifted = function_graph_to_flowspace(&graph, &registry)
         .expect("lift (*mut STR as *const).payload.len()");
     crate::translator::simplify::simplify_graph(&lifted.graph.borrow(), None);
-    let cells = derive_subject_inputcells(&graph, Some(&ann.bookkeeper), None)
+    let cells = derive_subject_inputcells(&graph, Some(&ann.bookkeeper))
         .expect("typed Input ops must project to definite SomeValue cells");
     assert!(
         cells
