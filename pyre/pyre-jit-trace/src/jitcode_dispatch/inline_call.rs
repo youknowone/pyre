@@ -22400,9 +22400,9 @@ fn try_walker_inline_user_binop_dunder<Sym: WalkSym>(
             other
         }
     };
-    // Recursive complete: the forward arm runs `_call_binop_impl` here.  Only the
-    // reflected-last-arm (`receiver_is_lhs == false`) keeps the cut-and-residualize
-    // answer to NotImplemented.
+    // Recursive complete: the forward arm runs `_call_binop_impl` here.  A
+    // reflected arm (`receiver_is_lhs == false`, reflected-first or last) keeps
+    // the cut-and-residualize answer to NotImplemented.
     let parked = receiver_is_lhs.then_some(BinopParkedNi {
         code,
         op_kind,
@@ -27524,7 +27524,8 @@ fn finish_user_binop_dunder_after_descent<Sym: WalkSym>(
                 }
                 return Err(DispatchError::callee_inline_unsupported(op.pc));
             }
-            // Recursive reflected last arm (`parked` is None): its NotImplemented is a TypeError.
+            // Recursive reflected arm (`parked` is None): the residual operator
+            // runs the rest of `_call_binop_impl`.
             // Hand the result back to the full binary protocol.  Cutting the
             // recorded descent away and letting the ordinary residual run
             // applies the dunder exactly once -- but only while this walk has
