@@ -6226,14 +6226,6 @@ fn build_gc() -> Box<MiniMarkGC> {
         pyre_object::rordereddict::set_identity_key_address_entries_gc_type_id,
     );
     register_dict_entries::<
-        pyre_object::identitydict::IdentityKeyPair,
-        pyre_object::identitydict::AddressValue,
-    >(
-        &mut gc,
-        &pyre_object::rordereddict_entries::IDENTITY_KEY_PAIR_ADDRESS_ENTRIES_GC_TYPE_ID_CELL,
-        pyre_object::rordereddict::set_identity_key_pair_address_entries_gc_type_id,
-    );
-    register_dict_entries::<
         pyre_object::identitydict::AddressKey,
         pyre_object::identitydict::AddressValue,
     >(
