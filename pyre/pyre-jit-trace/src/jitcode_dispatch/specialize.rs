@@ -11088,9 +11088,11 @@ fn try_walker_orthodox_frame_locals_getitem<Sym: WalkSym>(
     };
 
     let pre_fold_pos = ctx.trace_ctx.get_trace_position();
-    // The slot is session-wide: inside an `except` whose type expression
-    // reads the proxy, it holds the exception the match is about to test.
-    // `finish_inline_callee_return` clears it, so put it back after the walk.
+    // `finishframe` clears `last_exc_value`. A later `last_exc_value` /
+    // `reraise` / `goto_if_exception_mismatch` in this jitcode still
+    // reads the slot. `flatten.py generate_last_exc` emits those ops at
+    // the handler entry before any residual_call; until the portal
+    // lowering matches, put the slot back after this in-place walk.
     let exc_before = (ctx.last_exc_value(), ctx.last_exc_value_concrete());
     let pytype = <pyre_interpreter::pyframe::frame_locals_proxy::FrameLocalsProxy as pyre_object::lltype::PyreClassPyTypeOf>::PYTYPE;
     let proxy_typeobj = pyre_object::pyobject::get_instantiate(unsafe { &*pytype });
@@ -11112,8 +11114,7 @@ fn try_walker_orthodox_frame_locals_getitem<Sym: WalkSym>(
     );
     // `perform_call` raises `ChangeFrame`; `finishframe` /
     // `make_result_of_lastop` write the dest and `_interpret` continues
-    // the caller after the call. Dest-write restores last_exc from
-    // `PendingSubReturn.exc_before`. The class/key boxes stay live, so
+    // the caller after the call. The class/key boxes stay live, so
     // this residual preamble is not cut at yield.
     keep_residual_recordings_across_suspend::<Sym>();
     resume_residual_caller_by_dest_write::<Sym>();
@@ -11260,7 +11261,6 @@ fn try_walker_orthodox_frame_locals_setitem<Sym: WalkSym>(
     );
     // `perform_call` raises `ChangeFrame`; `finishframe` for a void
     // residual writes nothing and `_interpret` continues after the call.
-    // Dest-write restores last_exc from `PendingSubReturn.exc_before`.
     keep_residual_recordings_across_suspend::<Sym>();
     resume_residual_caller_by_dest_write::<Sym>();
     let walk = run_orthodox_helper_subwalk(
@@ -11318,6 +11318,8 @@ fn try_walker_orthodox_frame_locals_setitem<Sym: WalkSym>(
         }
         _ => return Err(DispatchError::callee_inline_abort(op_pc, true)),
     }
+    // Same consume-before-call wall as getitem: `finishframe` cleared the
+    // slot and this jitcode may still read it.
     ctx.restore_last_exc_value(exc_before.0, exc_before.1);
     Ok(Some(()))
 }

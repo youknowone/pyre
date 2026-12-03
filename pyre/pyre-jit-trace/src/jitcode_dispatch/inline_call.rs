@@ -23919,33 +23919,15 @@ pub(crate) fn allocate_callee_register_banks(
 /// callee's value for caller-side shape handling.
 ///
 /// `pyjitpl.py finishframe` clears `last_exc_value` before `popframe()`. The
-/// slot lives on the `WalkSession`, shared by every frame in the walk, so this
-/// one clear is what the resumed caller observes.
+/// slot lives on the `WalkSession` (`metainterp.last_exc_value`);
+/// `MIFrame.opimpl_last_exc_value` reads that one slot. A successful helper
+/// leaves it cleared.
 pub(crate) fn finish_inline_callee_return<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     result: Option<OpRef>,
 ) -> Option<OpRef> {
     ctx.clear_last_exc_value();
     result
-}
-
-/// Concrete half of the caller's last_exc as it stood at `perform_call`.
-///
-/// Dest-write `finish_inline_callee_return` clears the session-wide slot
-/// (`metainterp.last_exc_value`). Each `MIFrame` keeps its own in
-/// `pyjitpl.py`; restore from `PendingSubReturn.exc_before` after the write.
-fn dest_write_caller_last_exc_concrete<Sym: WalkSym>(
-    ctx: &WalkContext<'_, '_, Sym>,
-    exc_before: Option<OpRef>,
-) -> ConcreteValue {
-    match exc_before {
-        Some(exc) if ctx.last_exc_value() == Some(exc) => ctx.last_exc_value_concrete(),
-        Some(exc) => match ctx.trace_ctx.concrete_of_opref(exc) {
-            Some(majit_ir::Value::Ref(g)) => ConcreteValue::Ref(g.0 as pyre_object::PyObjectRef),
-            _ => ConcreteValue::Null,
-        },
-        None => ConcreteValue::Null,
-    }
 }
 
 /// The `*_from_tag` helpers follow a publish-and-return-NULL convention: on a
@@ -24941,44 +24923,32 @@ impl<'a, Sym: WalkSym> SubWalkFrame<'a, Sym> {
         // ChangeFrame: dest-write from the finished callee, then walk at
         // the opcode after the CALL.  The first CALL step already ran live
         // bookkeeping before it suspended.
-        let mut published_raise = None;
-        let mut finishframe_error_pc = None;
-        if let Some(mut pending) = self.pending_raise.take() {
-            if let Some(target) = try_catch_exception_at(self.body.code, self.pc) {
-                record_caller_frame_traceback(
-                    &mut walk_ctx,
-                    pending.exc,
-                    &mut pending.exc_concrete,
-                    pending.error_pc,
-                )?;
-                walk_ctx.set_last_exc_value(pending.exc, pending.exc_concrete);
-                self.pc = target;
-                finishframe_error_pc = Some(pending.error_pc);
-            } else {
-                published_raise = Some(DispatchOutcome::SubRaise {
-                    exc: pending.exc,
-                    exc_concrete: pending.exc_concrete,
+        //
+        // A published-NULL dest-write return is `finishframe_exception` of
+        // the CALL (`promote_published_null_return_since`). Park it as the
+        // same `PendingSubRaise` a child `SubRaise` parks; `self.pc` is
+        // already the CALL's `next_pc`. Residual and `inline_call_*`
+        // dest-write callers share the catch scan below.
+        let mut dest_err = None;
+        let mut dest_write_error_pc = None;
+        if self.pending_raise.is_none()
+            && let Some(pending) = self.pending_subreturn.take()
+        {
+            let promoted = promote_published_null_return_since(
+                &mut walk_ctx,
+                DispatchOutcome::SubReturn {
+                    result: pending.result,
+                },
+                pending.caller_pc,
+                pending.exc_before,
+            );
+            if let DispatchOutcome::SubRaise { exc, exc_concrete } = promoted? {
+                self.pending_raise = Some(PendingSubRaise {
+                    exc,
+                    exc_concrete,
+                    error_pc: pending.caller_pc,
                 });
-            }
-        }
-        let dest_err = if published_raise.is_some() {
-            None
-        } else if let Some(pending) = self.pending_subreturn.take() {
-            if let DispatchOutcome::SubRaise { exc, exc_concrete } =
-                promote_published_null_return_since(
-                    &mut walk_ctx,
-                    DispatchOutcome::SubReturn {
-                        result: pending.result,
-                    },
-                    pending.caller_pc,
-                    pending.exc_before,
-                )?
-            {
-                published_raise = Some(DispatchOutcome::SubRaise { exc, exc_concrete });
-                None
             } else {
-                let restore_exc = pending.exc_before;
-                let restore_concrete = dest_write_caller_last_exc_concrete(&walk_ctx, restore_exc);
                 let written = finish_inline_callee_return(&mut walk_ctx, pending.result);
                 let applied = match written {
                     Some(value) => super::residual_call::write_residual_call_result_to_dst(
@@ -24998,29 +24968,15 @@ impl<'a, Sym: WalkSym> SubWalkFrame<'a, Sym> {
                     }
                     None => Ok(false),
                 };
-                match applied {
+                dest_err = match applied {
                     Ok(true) => {
-                        // Session-wide last_exc vs per-`MIFrame`: `finishframe`
-                        // cleared the popped callee. A residual dest-write
-                        // caller is the Python frame that issued `perform_call`;
-                        // restore `PendingSubReturn.exc_before` so that frame
-                        // keeps the exception it held at the call. An
-                        // `inline_call_*` dest-write continues the helper
-                        // jitcode that issued the CALL (`space.len` after
-                        // `__len__` / `_check_len_result`), which reads the
-                        // slot as the callee's last_exc after `popframe`.
-                        if crate::jitcode_runtime::decode_op_at(self.body.code, pending.caller_pc)
-                            .is_some_and(|op| op.opname.starts_with("residual_call_"))
-                        {
-                            walk_ctx.restore_last_exc_value(restore_exc, restore_concrete);
-                        }
                         SUBWALK_DIRECT_RESUME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         #[cfg(test)]
                         SUBWALK_RESUME_COUNTS_THIS_THREAD.with(|counts| {
                             let (direct, replay) = counts.get();
                             counts.set((direct + 1, replay));
                         });
-                        finishframe_error_pc = Some(pending.caller_pc);
+                        dest_write_error_pc = Some(pending.caller_pc);
                         if let Some(value) = written {
                             if let Some(foriter_pending) = self.pending_foriter_consume.take() {
                                 match fbw_foriter_finish_helper_consume(
@@ -25043,11 +24999,29 @@ impl<'a, Sym: WalkSym> SubWalkFrame<'a, Sym> {
                         pc: pending.caller_pc,
                     }),
                     Err(err) => Some(err),
-                }
+                };
             }
-        } else {
-            None
-        };
+        }
+        let mut published_raise = None;
+        let mut finishframe_error_pc = dest_write_error_pc;
+        if let Some(mut pending) = self.pending_raise.take() {
+            if let Some(target) = try_catch_exception_at(self.body.code, self.pc) {
+                record_caller_frame_traceback(
+                    &mut walk_ctx,
+                    pending.exc,
+                    &mut pending.exc_concrete,
+                    pending.error_pc,
+                )?;
+                walk_ctx.set_last_exc_value(pending.exc, pending.exc_concrete);
+                self.pc = target;
+                finishframe_error_pc = Some(pending.error_pc);
+            } else {
+                published_raise = Some(DispatchOutcome::SubRaise {
+                    exc: pending.exc,
+                    exc_concrete: pending.exc_concrete,
+                });
+            }
+        }
         // The bank is rooted by `SubWalkDriver::push_frame` for this frame's
         // whole residency, which outlasts this call.
         let mut result = if let Some(raised) = published_raise {
@@ -25057,6 +25031,8 @@ impl<'a, Sym: WalkSym> SubWalkFrame<'a, Sym> {
         } else {
             #[cfg(test)]
             maybe_test_helper_before_walk_bump(self.body.jitcode_index);
+            #[cfg(test)]
+            maybe_test_publish_null_exc_before_walk(&mut walk_ctx, self.body.jitcode_index);
             if let Some(error_pc) = finishframe_error_pc {
                 // `MetaInterp.finishframe` / `make_result_of_lastop` delivered
                 // the dest; `_interpret` then checks before the next opcode.
@@ -26862,6 +26838,9 @@ struct KeepResidualNestedAbortArm {
     grandchild: SubJitCodeBody,
     preamble: OpRef,
     dest_write: bool,
+    /// Child `ref_return` of NULL plus a published exception, so dest-write
+    /// `promote_published_null_return_since` becomes `finishframe_exception`.
+    publish_null: bool,
 }
 
 #[cfg(test)]
@@ -26888,6 +26867,7 @@ pub(crate) fn arm_test_keep_residual_nested_abort(parent_index: usize, grandchil
             grandchild,
             preamble: OpRef::NONE,
             dest_write: false,
+            publish_null: false,
         }));
     });
 }
@@ -26908,8 +26888,49 @@ pub(crate) fn arm_test_dest_write_residual_subraise(
             grandchild,
             preamble: OpRef::NONE,
             dest_write: true,
+            publish_null: false,
         }));
     });
+}
+
+/// Residual dest-write resume whose nested helper returns NULL with a
+/// published exception (`*_from_tag` convention).
+///
+/// `promote_published_null_return_since` turns that `SubReturn` into
+/// `finishframe_exception`; the CALL's `catch_exception` must run.
+#[cfg(test)]
+pub(crate) fn arm_test_dest_write_published_null(parent_index: usize, grandchild: SubJitCodeBody) {
+    TEST_KEEP_RESIDUAL_NESTED_ABORT.with(|slot| {
+        slot.replace(Some(KeepResidualNestedAbortArm {
+            parent_index,
+            grandchild,
+            preamble: OpRef::NONE,
+            dest_write: true,
+            publish_null: true,
+        }));
+    });
+}
+
+#[cfg(test)]
+fn maybe_test_publish_null_exc_before_walk<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    jitcode_index: Option<usize>,
+) {
+    let publish = TEST_KEEP_RESIDUAL_NESTED_ABORT.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|arm| arm.publish_null && arm.grandchild.jitcode_index == jitcode_index)
+    });
+    if !publish {
+        return;
+    }
+    let exc = pyre_object::interp_exceptions::w_exception_new(
+        pyre_object::interp_exceptions::ExcKind::ValueError,
+        "published-null",
+    );
+    let exc_op = ctx.trace_ctx.const_ref(exc as i64);
+    ctx.set_last_exc_value(exc_op, ConcreteValue::Ref(exc));
+    ctx.fbw_mode.class_of_last_exc_is_const = true;
 }
 
 #[cfg(test)]
@@ -26952,6 +26973,9 @@ pub(crate) fn maybe_test_keep_residual_nested_abort<Sym: WalkSym>(
     keep_residual_recordings_across_suspend::<Sym>();
     if dest_write {
         resume_residual_caller_by_dest_write::<Sym>();
+        // Residual `do_residual_call` stamps `live_after_jit_pc` before
+        // the nested walk; this intercept replaces that opcode.
+        ctx.live_after_jit_pc = next_pc;
         // Preamble after the residual opcode start. Dest-write `SubRaise`
         // must keep it (`finishframe_exception` does not cut); a decline
         // cut to `step_trace_position` would drop it.
