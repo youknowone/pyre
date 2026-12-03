@@ -16569,7 +16569,7 @@ fn transparent_scalar_decl_size(decl: &TypeDecl, llbc: &Llbc) -> u64 {
 }
 
 /// The physical type spelling of a top-level Rust reference field.
-fn tyref_reference_layout_string_with(
+pub(in crate::front::mir) fn tyref_reference_layout_string_with(
     ty: &TyRef,
     llbc: &Llbc,
     ambiguous_leaves: &std::collections::HashSet<String>,
@@ -16776,12 +16776,9 @@ pub(in crate::front::mir) fn pointee_spelling(spelling: &str) -> (&str, bool) {
 }
 
 /// A borrowed `[T; N]` whose `&[T]` reader is a length-prefixed GcArray,
-/// except `u8`. Every indexed `&[u8; N]` / `&mut [u8; N]` in the
-/// interpreter is a host or inline byte array (codec state, hex tables,
-/// md5 chunks, hash secrets, `smallbuf`, `Utf8LocElem::ofs`), so item 0
-/// is the first byte. No `&[i64; N]`, `&[f64; N]`, `&[str; N]`, or
-/// object-pointer fixed-array index exists; a borrow of those is the
-/// ctor value `do_fixed_newlist` allocated.
+/// except `u8`. Indexed `&[u8; N]` / `&mut [u8; N]` values are host or inline
+/// byte arrays, so item 0 is the first byte. Other fixed arrays represented
+/// by `do_fixed_newlist` keep the length-prefixed slice-reader identity.
 pub(in crate::front::mir) fn borrowed_fixed_list_is_gcarray(fixed: &str) -> bool {
     let Some((item, _)) = shaped_array_parts(fixed) else {
         return false;
