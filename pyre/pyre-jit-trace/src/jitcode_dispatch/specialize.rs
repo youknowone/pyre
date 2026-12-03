@@ -5804,17 +5804,30 @@ pub(crate) fn try_walker_specialize_newtuple<Sym: WalkSym>(
     };
 
     let pre_body = ctx.trace_ctx.get_trace_position();
-    let mut produced = None;
-    let outcome = try_walker_orthodox_descent_ex(
+    let Some(prep) = prepare_orthodox_descent_with_return(
         ctx,
         op_pc,
+        &SPECIALISED_TUPLE2_DESCENT,
+        HelperReturn::CallResult,
+    ) else {
+        return Ok(None);
+    };
+    // `makespecialisedtuple2` return is the BUILD_TUPLE dest
+    // (`make_result_of_lastop`). Dest-write so a nested helper that
+    // suspends does not replay the CALL.
+    let outcome = run_prepared_orthodox_descent_cut(
+        ctx,
+        op_pc,
+        prep,
         &[],
         &[(e0, c0), (e1, c1)],
         &[],
         dst,
         dst_bank,
         &SPECIALISED_TUPLE2_DESCENT,
-        Some(&mut produced),
+        None,
+        true,
+        true,
     )?;
     if !matches!(outcome, Some(DispatchOutcome::Continue)) {
         ctx.trace_ctx.cut_trace_with_snapshots(pre_body);
@@ -5822,7 +5835,7 @@ pub(crate) fn try_walker_specialize_newtuple<Sym: WalkSym>(
     }
     // `setfield_gc` cached `value0` / `value1`. Stamp the pair when the walk
     // published no concrete, so a star-call unpack still sees this allocation.
-    let Some(tuple) = produced else {
+    let Some(tuple) = ctx.registers_r.get(dst) else {
         return Err(DispatchError::UnexpectedVoidSubReturn { pc: op_pc });
     };
     if !matches!(
