@@ -3751,6 +3751,24 @@ impl<'a> Lowering<'a> {
         // memory cannot hold a GC reference, so `*p = v` writes the
         // cell's `value` field.
         if let Some(local) = inner_local
+            && self.gc_mut_ref_param_root(local).is_some()
+            && self
+                .body
+                .locals
+                .locals
+                .get(local)
+                .is_some_and(|local| tyref_is_nested_mut_ref(&local.ty, self.llbc))
+            && tyref_mut_ref_pointee(dest_ty, self.llbc).is_some()
+        {
+            // `rptr.py` `PtrRepr.rtype_setattr`: writing through the outer
+            // pointer replaces its pointer-valued field. The current carrier
+            // has only the innermost MutRef cell, so lowering this as a write
+            // to that cell's `value` would silently overwrite the pointee.
+            return Err(LowerError::Unsupported(format!(
+                "bb{mir_bb}: write through nested mutable reference requires an outer cell"
+            )));
+        }
+        if let Some(local) = inner_local
             && let Some(root) = self.gc_mut_ref_param_root(local)
         {
             return Ok(Some(OpKind::FieldWrite {

@@ -15193,6 +15193,12 @@ pub(in crate::front::mir) fn tyref_mut_ref_pointee(ty: &TyRef, llbc: &Llbc) -> O
     serde_json::from_value(reference.get(1)?.clone()).ok()
 }
 
+pub(in crate::front::mir) fn tyref_is_nested_mut_ref(ty: &TyRef, llbc: &Llbc) -> bool {
+    tyref_mut_ref_pointee(ty, llbc)
+        .and_then(|pointee| tyref_mut_ref_pointee(&pointee, llbc))
+        .is_some()
+}
+
 /// `&mut T` occupies a MutRef cell when `T` is a GC pointer.
 /// Shared by callee input seeding (`gc_mut_ref_param_locals`), caller
 /// wrapping (`gc_mut_ref_signature`), and Method routing
