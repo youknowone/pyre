@@ -20462,13 +20462,6 @@ enum ParkedProtocolCont<'a> {
         w_class: pyre_object::PyObjectRef,
         class_pin: Option<majit_gc::shadow_stack::OwnerRootGuard>,
         speculative_rewind: bool,
-        /// True when the parent opcode is the operator residual
-        /// (`residual_call` BINARY_OP). False when the parent is the
-        /// named `add`/`mul` helper `inline_call_*`. Both run
-        /// [`finish_user_binop_dunder_after_descent`]; the helper
-        /// passes `parked=None` so `_invoke_binop` continues in the
-        /// helper after dest-write.
-        handle_ni_in_cont: bool,
         rewind: Option<BinopRewindInlineGuard<'a>>,
         journal_mark: FbwEffectJournalMark,
         pre_fold_pos: majit_metainterp::recorder::TracePosition,
@@ -22311,9 +22304,9 @@ fn try_walker_inline_user_binop_dunder<Sym: WalkSym>(
     let ConcreteValue::Ref(concrete_other) = arg_concretes[3] else {
         unreachable!("arg_concretes[3] is built as a Ref")
     };
+    let op_kind = pyre_interpreter::runtime_ops::binary_op_from_tag(op_tag)
+        .expect("binop dunder has a BinaryOperator");
     if subwalk_driver_is_active() {
-        let op_kind = pyre_interpreter::runtime_ops::binary_op_from_tag(op_tag)
-            .expect("binop dunder has a BinaryOperator");
         park_protocol_cont::<Sym>(ParkedProtocolCont::Binop {
             park_pc: op.pc,
             dst,
@@ -22321,7 +22314,6 @@ fn try_walker_inline_user_binop_dunder<Sym: WalkSym>(
             w_class,
             class_pin: residual_call::owner_root_if_gc(w_class as usize),
             speculative_rewind,
-            handle_ni_in_cont: !op.opname.starts_with("inline_call_"),
             rewind: rewind_guard.take(),
             journal_mark,
             pre_fold_pos,
@@ -22404,10 +22396,23 @@ fn try_walker_inline_user_binop_dunder<Sym: WalkSym>(
             other
         }
     };
+    // Recursive complete: the forward arm runs `_call_binop_impl` here.  Only the
+    // reflected-last-arm (`receiver_is_lhs == false`) keeps the cut-and-residualize
+    // answer to NotImplemented.
+    let parked = receiver_is_lhs.then_some(BinopParkedNi {
+        code,
+        op_kind,
+        op_tag,
+        receiver,
+        other,
+        concrete_other,
+        w_typ_other,
+        receiver_is_lhs,
+    });
     finish_user_binop_dunder_after_descent(
         ctx,
         op,
-        None,
+        parked,
         dst,
         dunder,
         w_class,
@@ -27328,10 +27333,10 @@ fn note_callee_inline_subwalk_start(
     )
 }
 
-/// Parked BINARY_OP NotImplemented arm: invoke `__r*__` in the cont
-/// (`descroperation.py` `_call_binop_impl` second `_invoke_binop`).
+/// `descroperation.py` `_call_binop_impl` after the forward `_invoke_binop`
+/// answered NotImplemented: guard it (`_check_notimplemented`) and invoke
+/// `__r*__` as the reflected `_invoke_binop`.
 struct BinopParkedNi<'a> {
-    handle_ni_in_cont: bool,
     code: &'a [u8],
     op_kind: pyre_interpreter::bytecode::BinaryOperator,
     op_tag: i64,
@@ -27465,7 +27470,7 @@ fn finish_user_binop_dunder_after_descent<Sym: WalkSym>(
                 );
             }
             if let Some(parked) = parked {
-                if parked.handle_ni_in_cont && parked.receiver_is_lhs {
+                if parked.receiver_is_lhs {
                     let Some(concrete_lhs) = walker_concrete_ref_object(ctx, parked.receiver)
                     else {
                         return Err(DispatchError::callee_inline_unsupported(op.pc));
@@ -27498,11 +27503,9 @@ fn finish_user_binop_dunder_after_descent<Sym: WalkSym>(
                         other => other,
                     };
                 }
-                if !parked.handle_ni_in_cont {
-                    return Ok(Some(inlined));
-                }
                 return Err(DispatchError::callee_inline_unsupported(op.pc));
             }
+            // Recursive reflected last arm (`parked` is None): its NotImplemented is a TypeError.
             // Hand the result back to the full binary protocol.  Cutting the
             // recorded descent away and letting the ordinary residual run
             // applies the dunder exactly once -- but only while this walk has
@@ -27695,7 +27698,6 @@ fn finish_resolved_call_route_cont<Sym: WalkSym>(
             w_class,
             class_pin,
             speculative_rewind,
-            handle_ni_in_cont,
             rewind,
             journal_mark,
             pre_fold_pos,
@@ -27717,8 +27719,7 @@ fn finish_resolved_call_route_cont<Sym: WalkSym>(
             let w_class = pinned_obj(&class_pin, w_class);
             let concrete_other = pinned_obj(&other_pin, concrete_other);
             let w_typ_other = pinned_obj(&typ_other_pin, w_typ_other);
-            let parked = handle_ni_in_cont.then_some(BinopParkedNi {
-                handle_ni_in_cont,
+            let parked = Some(BinopParkedNi {
                 code,
                 op_kind,
                 op_tag,
@@ -28309,7 +28310,6 @@ mod subwalk_checkpoint_tests {
             w_class: std::ptr::null_mut(),
             class_pin: None,
             speculative_rewind: false,
-            handle_ni_in_cont: true,
             rewind: None,
             journal_mark: fbw_effect_journal_mark(),
             pre_fold_pos: majit_metainterp::recorder::TracePosition {
