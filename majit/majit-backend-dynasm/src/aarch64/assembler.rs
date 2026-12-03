@@ -5011,7 +5011,7 @@ impl<'a> AssemblerARM64<'a> {
         // that was written to jf_force_descr.
         let descr: majit_ir::DescrRef = if let Some(pre) = self.pending_force_descr.take() {
             pre
-        } else if let Some(d) = op.getdescr() {
+        } else if let Some(d) = op.descr_ref() {
             // Guard exit — `compile.py` ResumeGuardDescr family.
             // Use the metainterp `AbstractFailDescr` Arc from `op.descr`
             // directly.  Refresh the descr's `fail_arg_types` slot when the
@@ -5027,7 +5027,7 @@ impl<'a> AssemblerARM64<'a> {
             if let Some(fd) = d.as_fail_descr() {
                 self.ensure_fail_arg_types(op, Some(op_index), fd);
             }
-            d
+            (*d).clone()
         } else {
             // Test scaffold: tests synthesise guard ops without op.descr.
             // Mint a fresh metainterp ResumeGuardDescr to carry the

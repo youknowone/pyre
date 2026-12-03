@@ -2856,6 +2856,23 @@ pub struct DescrSlot {
     word: std::cell::UnsafeCell<u64>,
 }
 
+/// `ResOpWithDescr.getdescr` returns `self._descr` itself. A view of the
+/// descr the slot owns: it derefs to the slot's `DescrRef` without touching
+/// the count, and `(*d).clone()` takes an owned reference when one is needed.
+/// The slot must not be rewritten (`setdescr` / `cleardescr` / `set_descr`)
+/// while a view is alive.
+pub struct DescrBorrow<'a> {
+    arc: std::mem::ManuallyDrop<DescrRef>,
+    _slot: std::marker::PhantomData<&'a DescrSlot>,
+}
+
+impl std::ops::Deref for DescrBorrow<'_> {
+    type Target = DescrRef;
+    fn deref(&self) -> &DescrRef {
+        &self.arc
+    }
+}
+
 impl DescrSlot {
     pub fn new(v: Option<DescrRef>) -> Self {
         Self::from_parts(v, None)
@@ -3005,9 +3022,16 @@ impl DescrSlot {
         take_word(w)
     }
 
-    pub fn borrow(&self) -> Option<DescrRef> {
+    pub fn peek(&self) -> Option<DescrBorrow<'_>> {
         let (lo, hi) = self.bits();
-        unsafe { peek_descr(lo, hi) }
+        unsafe { view_descr(lo, hi) }.map(|arc| DescrBorrow {
+            arc,
+            _slot: std::marker::PhantomData,
+        })
+    }
+
+    pub fn borrow(&self) -> Option<DescrRef> {
+        self.peek().map(|d| (*d).clone())
     }
 
     pub fn set_descr(&self, v: Option<DescrRef>) {
@@ -3062,14 +3086,16 @@ unsafe fn decode_descr_extra(lo: usize, hi: usize) -> (Option<DescrRef>, Option<
     }
 }
 
-unsafe fn peek_descr(lo: usize, hi: usize) -> Option<DescrRef> {
+unsafe fn view_descr(lo: usize, hi: usize) -> Option<std::mem::ManuallyDrop<DescrRef>> {
     unsafe {
         if lo == 0 && hi == 0 || hi == EXTRA_TAG {
             None
         } else if hi == BOTH_TAG {
-            Some((*(lo as *const BothPayload)).descr.clone())
+            Some(std::mem::ManuallyDrop::new(std::ptr::read(
+                &(*(lo as *const BothPayload)).descr,
+            )))
         } else {
-            Some(descr_arc_clone_from_bits(lo, hi))
+            Some(std::mem::ManuallyDrop::new(descr_arc_from_bits(lo, hi)))
         }
     }
 }
@@ -3084,15 +3110,6 @@ fn descr_arc_from_bits(lo: usize, hi: usize) -> DescrRef {
     let raw: *const dyn crate::descr::Descr =
         unsafe { std::mem::transmute((lo as *const u8, hi as *const u8)) };
     unsafe { std::sync::Arc::from_raw(raw) }
-}
-
-fn descr_arc_clone_from_bits(lo: usize, hi: usize) -> DescrRef {
-    let raw: *const dyn crate::descr::Descr =
-        unsafe { std::mem::transmute((lo as *const u8, hi as *const u8)) };
-    unsafe {
-        std::sync::Arc::increment_strong_count(raw);
-        std::sync::Arc::from_raw(raw)
-    }
 }
 
 unsafe fn peek_extra<'a>(lo: usize, hi: usize) -> Option<&'a OpKindExtra> {
@@ -3683,7 +3700,7 @@ impl Op {
     /// the bool return type when callers in the same file write
     /// `!op.has_descr()`.
     pub fn has_descr(&self) -> bool {
-        self.descr.borrow().is_some()
+        self.descr.peek().is_some()
     }
 
     // `getdescr` / `setdescr` / `cleardescr` /
@@ -6106,6 +6123,42 @@ mod tests {
         assert_eq!(op.get_value(), Some(crate::value::Value::Int(42)));
         op.set_value(crate::value::Value::Int(-7));
         assert_eq!(op.get_value(), Some(crate::value::Value::Int(-7)));
+    }
+
+    #[test]
+    fn descr_peek_leaves_count_unchanged() {
+        fn check(op: &Op, installed: &DescrRef) {
+            let before = std::sync::Arc::strong_count(installed);
+            {
+                let view = op.descr.peek().expect("peek sees the descr");
+                assert!(std::sync::Arc::ptr_eq(&*view, installed));
+                assert_eq!(std::sync::Arc::strong_count(installed), before);
+            }
+            assert_eq!(std::sync::Arc::strong_count(installed), before);
+            let owned = op.descr.borrow().expect("borrow clones");
+            assert!(std::sync::Arc::ptr_eq(&owned, installed));
+            assert_eq!(std::sync::Arc::strong_count(installed), before + 1);
+            drop(owned);
+            assert_eq!(std::sync::Arc::strong_count(installed), before);
+        }
+
+        // (a) plain thin descr
+        let descr = crate::make_loop_target_descr(1, false);
+        let op = Op::with_descr(OpCode::Label, &[], descr.clone());
+        check(&op, &descr);
+
+        // (b) small stamp via set_value → set_stamp_word
+        let descr_b = crate::make_loop_target_descr(2, false);
+        let stamped = Op::with_descr(OpCode::GetfieldGcI, &[], descr_b.clone());
+        stamped.set_value(crate::value::Value::Int(1));
+        check(&stamped, &descr_b);
+
+        // (c) both-payload: descr + OpKindExtra
+        let descr_c = crate::make_loop_target_descr(3, false);
+        let arg = crate::forwarding::test_support::bound_resop_operand(Type::Int, 0);
+        let both = Op::with_descr(OpCode::GuardTrue, &[arg], descr_c.clone());
+        both.set_rd_resume_position(7);
+        check(&both, &descr_c);
     }
 
     #[test]

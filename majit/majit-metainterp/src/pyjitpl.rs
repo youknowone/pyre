@@ -15208,12 +15208,11 @@ impl<M: Clone> MetaInterp<M> {
         //
         // `compile.py:183` `for op in loop.operations`.
         for op in ops.iter() {
-            // `compile.py descr = op.getdescr()`. Clone the Arc
-            // (single atomic bump) so the rest of this loop iteration
-            // can hold the descr value while still freely mutating
-            // `op.descr` to land the `compile.py:191/202 cleardescr()`
-            // calls on the JitCellToken/TargetToken branches below.
-            let Some(descr) = op.getdescr() else {
+            // `compile.py descr = op.getdescr()`. Borrow the stored descr
+            // for the isinstance walk; drop the view before
+            // `cleardescr()` on the JitCellToken / TargetToken branches
+            // below.
+            let Some(descr) = op.descr_ref() else {
                 // `compile.py:184` returns `None` for ops without a
                 // descr; the subsequent `isinstance` checks all fail.
                 continue;
@@ -15301,6 +15300,7 @@ impl<M: Clone> MetaInterp<M> {
                 // no longer needed and is released to break any
                 // loop ↔ JitCellToken cycle a downstream consumer
                 // (e.g., debug/tests) might form.
+                drop(descr);
                 op.cleardescr();
                 continue;
             }
@@ -15339,6 +15339,7 @@ impl<M: Clone> MetaInterp<M> {
                 // `if not we_are_translated()` (test-only debug
                 // aid); pyre has no consumer of that weakref so
                 // the cleardescr stands alone.
+                drop(descr);
                 op.cleardescr();
             }
         }
@@ -15973,7 +15974,7 @@ impl<M: Clone> MetaInterp<M> {
             if !op.opcode.is_guard() {
                 continue;
             }
-            let Some(descr) = op.getdescr() else {
+            let Some(descr) = op.descr_ref() else {
                 continue;
             };
             let Some(fd) = descr.as_fail_descr() else {

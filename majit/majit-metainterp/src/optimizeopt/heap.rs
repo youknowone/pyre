@@ -3667,7 +3667,7 @@ impl OptHeapState {
                 // already emitted one via generate_guard (pyjitpl.py).
                 // Records quasi_immutable_deps for invalidation tracking.
                 let obj_arg = op.arg_ref(0);
-                let descr = op.getdescr();
+                let descr = op.descr_ref();
                 // heap.py `optimize_QUASIIMMUT_FIELD`:
                 //     structvalue = self.ensure_ptr_info_arg0(op)
                 //     if not structvalue.is_constant():
@@ -3724,7 +3724,7 @@ impl OptHeapState {
                     let key = Self::field_cache_identity(
                         descr
                             .as_quasi_immut_descr()
-                            .map_or(descr, |q| q.fielddescr()),
+                            .map_or(&**descr, |q| q.fielddescr()),
                     );
                     let obj_key = DictArgKey::from_resolved(&obj_box, ctx);
                     self.quasi_immut_cache

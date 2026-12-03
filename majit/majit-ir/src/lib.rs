@@ -66,8 +66,9 @@ pub use effectinfo::{
 pub use indexmap_ext::{ConstMap, IndexMapExt};
 pub use op_type_index::{OpTypeIndex, PosIndex};
 pub use resoperation::{
-    AbstractValue, ArrayDescrInfo, BoxEnv, FieldDescrInfo, GuardPendingFieldEntry, OPCODE_COUNT,
-    Op, OpCode, OpRc, OpRef, RdVirtualInfo, VectorizationInfo, VirtualFieldsInfo, format_trace,
+    AbstractValue, ArrayDescrInfo, BoxEnv, DescrBorrow, FieldDescrInfo, GuardPendingFieldEntry,
+    OPCODE_COUNT, Op, OpCode, OpRc, OpRef, RdVirtualInfo, VectorizationInfo, VirtualFieldsInfo,
+    format_trace,
 };
 pub use resumecode::NumberingRef;
 pub use tempvar::{TempVar, TempVarRc};

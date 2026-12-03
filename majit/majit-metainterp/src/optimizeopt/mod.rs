@@ -6315,11 +6315,11 @@ impl OptContext {
         // limited to the standalone test entry.  Either way only fresh
         // descrs reach this function.
         assert!(
-            op.getdescr().is_none_or(|d| d.is_resume_guard()),
+            op.descr_ref().is_none_or(|d| d.is_resume_guard()),
             "optimizer.py `store_final_boxes_in_guard` expects \
              ResumeGuardDescr, got non-resume descr (kind={:?}, copied={})",
-            op.getdescr().map(|d| d.index()),
-            op.getdescr().is_some_and(|d| d.is_resume_guard_copied())
+            op.descr_ref().map(|d| d.index()),
+            op.descr_ref().is_some_and(|d| d.is_resume_guard_copied())
         );
 
         // resume.py `assert not storage.rd_numb` — finish() runs at
@@ -6693,7 +6693,7 @@ impl OptContext {
         // (`is_resume_at_position()`, `loop_version()`) survive
         // `store_final_boxes_in_guard` (compile.py:1035-1043, mirrored
         // in `pyjitpl.rs`'s `compile_bridge` `is_resume_at_position()`).
-        match op.getdescr() {
+        match op.descr_ref() {
             Some(existing) => {
                 if let Some(fd) = existing.as_fail_descr() {
                     fd.set_fail_arg_types(new_types);
@@ -6743,8 +6743,9 @@ impl OptContext {
         } else {
             Some(pending_setfields)
         };
-        let __descr_arc = op.getdescr();
-        if let Some(fd) = __descr_arc.as_ref().and_then(|d| d.as_fail_descr()) {
+        if let Some(d) = op.descr_ref()
+            && let Some(fd) = d.as_fail_descr()
+        {
             // pyjitpl.py `initialize_state_from_guard_failure` receives
             // `inputargs_and_holes` and returns only its non-None boxes.
             // Keep that distinction on the ResumeGuardDescr before handing
