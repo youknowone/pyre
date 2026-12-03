@@ -6750,7 +6750,7 @@ mod tests {
                     &[Operand::from_opref_in(old_ref, &arena)],
                 )),
                 source_op: None,
-                res: Operand::bound_from_opref(old_ref),
+                res: Operand::bound_from_opref_in(old_ref, &arena),
                 kind: PreambleOpKind::Pure,
                 label_arg_idx: None,
                 invented_name: false,

@@ -5221,7 +5221,12 @@ fn rebase_region_value_ids(
             if after != before {
                 op.setarg(
                     i,
-                    mint_rebased_operand(after, &mut minted_ops, &mut minted_inputargs),
+                    mint_rebased_operand(
+                        after,
+                        &mut minted_ops,
+                        &mut minted_inputargs,
+                        &bridge.arena,
+                    ),
                 );
             }
         }
@@ -5231,7 +5236,12 @@ fn rebase_region_value_ids(
                 let before = slot.to_opref();
                 let after = shift(before);
                 if after != before {
-                    *slot = mint_rebased_operand(after, &mut minted_ops, &mut minted_inputargs);
+                    *slot = mint_rebased_operand(
+                        after,
+                        &mut minted_ops,
+                        &mut minted_inputargs,
+                        &bridge.arena,
+                    );
                     moved = true;
                 }
             }
@@ -5265,13 +5275,16 @@ fn rebase_region_value_ids(
 }
 
 /// Mint a synthetic producer for a shifted region id with
-/// `Operand::bound_from_opref_into` so `InlinedBridge.arg_producers` / `arg_inputargs` own it.
+/// `Operand::bound_from_opref_into` so `InlinedBridge.arg_producers` /
+/// `arg_inputargs` own it. Constant cells live on `arena`
+/// (`InlinedBridge.arena`).
 fn mint_rebased_operand(
     after: OpRef,
     arg_producers: &mut Vec<OpRc>,
     arg_inputargs: &mut Vec<InputArgRc>,
+    arena: &CompileArena,
 ) -> Operand {
-    Operand::bound_from_opref_into(after, arg_producers, arg_inputargs)
+    Operand::bound_from_opref_into(after, arg_producers, arg_inputargs, arena)
 }
 
 /// Build a wasm module from majit IR.

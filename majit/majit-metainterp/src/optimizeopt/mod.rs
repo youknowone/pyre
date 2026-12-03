@@ -353,7 +353,8 @@ mod walk_live_op_quasiimmut_tests {
             std::sync::Arc::new(Handle),
             None,
         )) as DescrRef;
-        let obj = Operand::bound_from_opref(OpRef::input_arg_typed(0, Type::Ref));
+        let arena = CompileArena::new();
+        let obj = Operand::bound_from_opref_in(OpRef::input_arg_typed(0, Type::Ref), &arena);
         let op = OpRc::new(Op::with_descr(
             OpCode::QuasiimmutField,
             &[obj],
@@ -12085,7 +12086,7 @@ mod imported_short_preamble_fallback_tests {
         // pop.op carries the body-visible OpRef directly (no forwarding chain
         // installed for non-invented Pure).
         let pop = crate::optimizeopt::info::PreambleOp {
-            op: majit_ir::operand::Operand::bound_from_opref(OpRef::int_op(41)),
+            op: majit_ir::operand::Operand::bound_from_opref_in(OpRef::int_op(41), &ctx.arena),
             invented_name: false,
             preamble_op: OpRc::new(replay_op),
             same_as_source: None,

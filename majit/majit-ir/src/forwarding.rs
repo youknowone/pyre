@@ -726,15 +726,17 @@ pub(crate) fn drop_packed_forwarded(w: u64) {
 }
 
 /// Turn an `OpRef` into a **bound** [`Operand`](crate::operand::Operand) for
-/// op-argument / fail-arg fixtures: `None` / `Const` shed inline, an
-/// `InputArg` / `ResOp` position binds to a freshly-minted synthetic producer
-/// (`Operand::Op` / `Operand::InputArg`) carrying the same `pos`. Test helper:
-/// the minted producer is never released (`Operand::bound_from_opref`). Used
-/// behind the per-crate `as rb` import in the backend / gc / jit-trace test
-/// suites.
+/// op-argument / fail-arg fixtures: `None` / `Const` shed inline or into
+/// `arena`, an `InputArg` / `ResOp` position binds to a freshly-minted
+/// synthetic producer (`Operand::Op` / `Operand::InputArg`) carrying the same
+/// `pos`. The minted producer is adopted into `arena`. Used behind the
+/// per-crate `as rb` import in the backend / gc / jit-trace test suites.
 #[cfg(feature = "test-support")]
-pub fn bound_operand_from_opref(a: OpRef) -> crate::operand::Operand {
-    crate::operand::Operand::bound_from_opref(a)
+pub fn bound_operand_from_opref(
+    a: OpRef,
+    arena: &crate::compile_arena::CompileArena,
+) -> crate::operand::Operand {
+    crate::operand::Operand::bound_from_opref_in(a, arena)
 }
 
 /// Shared helpers for building **bound** operands from majit-ir test modules
@@ -743,12 +745,13 @@ pub fn bound_operand_from_opref(a: OpRef) -> crate::operand::Operand {
 /// operands directly must do the same.
 #[cfg(test)]
 pub(crate) mod test_support {
+    use crate::compile_arena::CompileArena;
     use crate::operand::Operand;
     use crate::{OpRef, Type};
 
-    /// A bound `Operand::Op` at `position`. Test helper: the minted producer
-    /// is never released (`Operand::bound_from_opref`).
-    pub(crate) fn bound_resop_operand(tp: Type, position: u32) -> Operand {
-        Operand::bound_from_opref(OpRef::op_typed(position, tp))
+    /// A bound `Operand::Op` at `position`. The minted producer is adopted
+    /// into `arena`.
+    pub(crate) fn bound_resop_operand(tp: Type, position: u32, arena: &CompileArena) -> Operand {
+        Operand::bound_from_opref_in(OpRef::op_typed(position, tp), arena)
     }
 }

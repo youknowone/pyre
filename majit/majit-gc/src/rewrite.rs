@@ -4279,17 +4279,29 @@ mod tests {
         }
     }
 
-    fn mk_op(opcode: OpCode, args: &[OpRef], pos: u32) -> Op {
-        let args: Vec<Operand> = args.iter().map(|a| ro(*a)).collect();
+    fn mk_op(opcode: OpCode, args: &[OpRef], pos: u32, arena: &CompileArena) -> Op {
+        let args: Vec<Operand> = args
+            .iter()
+            .map(|a| majit_ir::forwarding::bound_operand_from_opref(*a, arena))
+            .collect();
         let op = Op::new(opcode, &args);
         op.pos().set(OpRef::op_typed(pos, opcode.result_type()));
         op
     }
 
-    use majit_ir::forwarding::bound_operand_from_opref as ro;
+    use majit_ir::forwarding::bound_operand_from_opref;
 
-    fn mk_op_with_descr(opcode: OpCode, args: &[OpRef], pos: u32, descr: DescrRef) -> Op {
-        let args: Vec<Operand> = args.iter().map(|a| ro(*a)).collect();
+    fn mk_op_with_descr(
+        opcode: OpCode,
+        args: &[OpRef],
+        pos: u32,
+        descr: DescrRef,
+        arena: &CompileArena,
+    ) -> Op {
+        let args: Vec<Operand> = args
+            .iter()
+            .map(|a| bound_operand_from_opref(*a, arena))
+            .collect();
         let op = Op::with_descr(opcode, &args, descr);
         op.pos().set(OpRef::op_typed(pos, opcode.result_type()));
         op
@@ -4545,6 +4557,8 @@ mod tests {
     /// header is stamped by the helper itself.
     #[test]
     fn test_non_moving_new_array_declines_nursery_at_small_length() {
+        let arena = CompileArena::new();
+        let ro = |r| bound_operand_from_opref(r, &arena);
         let rw = make_rewriter();
         let num_elem = 3;
         let len_ref = OpRef::const_int(num_elem);
@@ -4661,6 +4675,8 @@ mod tests {
 
     #[test]
     fn test_new_array_rewrite() {
+        let arena = CompileArena::new();
+        let ro = |r| bound_operand_from_opref(r, &arena);
         let rw = make_rewriter();
         let length_ref = OpRef::int_op(100); // some prior op producing the length
         let ops = vec![Op::with_descr(
@@ -4689,6 +4705,8 @@ mod tests {
     /// the same length/itemsize args, and no `GcHeader` in the bump.
     #[test]
     fn test_headerless_new_array_uses_headerless_varsize() {
+        let arena = CompileArena::new();
+        let ro = |r| bound_operand_from_opref(r, &arena);
         let mut rw = make_rewriter();
         rw.headerless_fixedsize = true;
         let length_ref = OpRef::int_op(100);
@@ -4725,6 +4743,8 @@ mod tests {
     /// descriptor's type id directly.
     #[test]
     fn test_new_array_const_oversize_uses_malloc_array_helper() {
+        let arena = CompileArena::new();
+        let ro = |r| bound_operand_from_opref(r, &arena);
         let rw = make_rewriter(); // max_nursery_size = 4096
         let len_ref = OpRef::const_int(512);
         // array_descr_ref: base_size=8, item_size=8 →
@@ -4785,6 +4805,8 @@ mod tests {
         // rewrite.py + 401-404: transform_to_gc_load forwards
         // SETFIELD_GC to GC_STORE; the write-barrier arm emits WB then
         // emit_maybe_forwarded follows the forward.
+        let arena = CompileArena::new();
+        let ro = |r| bound_operand_from_opref(r, &arena);
         let rw = make_rewriter();
         let obj = OpRef::ref_op(0);
         let val = OpRef::ref_op(1);
@@ -4815,6 +4837,8 @@ mod tests {
         // (`emit_write_barrier_fastpath_for_base` expects a descriptor
         // because `COND_CALL_GC_WB` only exists if the rewriter emitted
         // one), so emitting a barrier here would panic at assembly time.
+        let arena = CompileArena::new();
+        let ro = |r| bound_operand_from_opref(r, &arena);
         let mut rw = make_rewriter();
         rw.wb_descr = None;
         let obj = OpRef::ref_op(0);
@@ -4841,6 +4865,8 @@ mod tests {
     fn test_no_write_barrier_descr_still_lowers_setarrayitem() {
         // rewrite.py — the `else` arm calls `consider_setarrayitem_gc`
         // and leaves the store to the ordinary lowering.
+        let arena = CompileArena::new();
+        let ro = |r| bound_operand_from_opref(r, &arena);
         let mut rw = make_rewriter();
         rw.wb_descr = None;
         let arr = OpRef::ref_op(0);
@@ -4877,6 +4903,8 @@ mod tests {
         // reads earlier at codewriter time.  If one somehow reaches
         // the rewriter here it must pass through — otherwise we would
         // be enabling a code path upstream explicitly disallows.
+        let arena = CompileArena::new();
+        let ro = |r| bound_operand_from_opref(r, &arena);
         let rw = make_rewriter();
         let obj = OpRef::ref_op(0);
         let idx = OpRef::int_op(1);
@@ -4902,6 +4930,8 @@ mod tests {
 
     #[test]
     fn test_setfield_gc_int_no_wb() {
+        let arena = CompileArena::new();
+        let ro = |r| bound_operand_from_opref(r, &arena);
         let rw = make_rewriter();
         let obj = OpRef::ref_op(0);
         let val = OpRef::ref_op(1);
@@ -4924,6 +4954,8 @@ mod tests {
 
     #[test]
     fn test_setfield_gc_release_int_stays_setfield() {
+        let arena = CompileArena::new();
+        let ro = |r| bound_operand_from_opref(r, &arena);
         let rw = make_rewriter();
         let obj = OpRef::ref_op(0);
         let val = OpRef::int_op(1);
@@ -4949,6 +4981,8 @@ mod tests {
 
     #[test]
     fn test_setfield_gc_release_ref_stays_setfield_after_wb() {
+        let arena = CompileArena::new();
+        let ro = |r| bound_operand_from_opref(r, &arena);
         let rw = make_rewriter();
         let obj = OpRef::ref_op(0);
         let val = OpRef::ref_op(1);
@@ -4976,6 +5010,8 @@ mod tests {
 
     #[test]
     fn test_getfield_gc_i_acquire_stays_getfield() {
+        let arena = CompileArena::new();
+        let ro = |r| bound_operand_from_opref(r, &arena);
         let rw = make_rewriter();
         let obj = OpRef::ref_op(0);
         let descr = ordered_field_descr(8, Type::Int, true, false);
@@ -4996,6 +5032,8 @@ mod tests {
 
     #[test]
     fn test_getfield_gc_i_unordered_becomes_gc_load() {
+        let arena = CompileArena::new();
+        let ro = |r| bound_operand_from_opref(r, &arena);
         let rw = make_rewriter();
         let obj = OpRef::ref_op(0);
         let ops = vec![Op::with_descr(
@@ -5107,6 +5145,8 @@ mod tests {
     #[test]
     fn test_consider_setfield_gc_drops_overwritten_offset() {
         let _const_ptr_table = const_ptr_table_test_guard();
+        let arena = CompileArena::new();
+        let ro = |r| bound_operand_from_opref(r, &arena);
         let mut rw = make_rewriter();
         rw.malloc_zero_filled = false;
         let gc_fields = vec![ref_field_descr_at(24), ref_field_descr_at(32)];
@@ -5193,6 +5233,8 @@ mod tests {
     #[test]
     fn test_headerless_consider_setfield_gc_drops_overwritten_offset() {
         let _const_ptr_table = const_ptr_table_test_guard();
+        let arena = CompileArena::new();
+        let ro = |r| bound_operand_from_opref(r, &arena);
         let mut rw = make_rewriter();
         rw.malloc_zero_filled = false;
         let gc_fields = vec![ref_field_descr_at(0), ref_field_descr_at(8)];
@@ -5234,6 +5276,8 @@ mod tests {
 
     #[test]
     fn test_passthrough() {
+        let arena = CompileArena::new();
+        let ro = |r| bound_operand_from_opref(r, &arena);
         let rw = make_rewriter();
         let ops = vec![
             Op::new(
@@ -5256,6 +5300,8 @@ mod tests {
     fn test_guard_copy_and_change_even_when_failargs_are_resolved() {
         // rewrite.py emit_op: `if rop.is_guard(opnum): op = copy_and_change`
         // even when no arg changed, so failargs remap on the copy.
+        let arena = CompileArena::new();
+        let ro = |r| bound_operand_from_opref(r, &arena);
         let rw = make_rewriter();
         let guard = Op::new(OpCode::GuardTrue, &[ro(OpRef::int_op(2))]);
         guard.pos().set(OpRef::void_op(3));
@@ -5269,7 +5315,6 @@ mod tests {
             OpRc::new(Op::new(OpCode::Jump, &[])),
         ];
         let recorded = boxed[1].clone();
-        let arena = CompileArena::new();
         let result = GcRewriter::rewrite_for_gc(&rw, &boxed, Rc::clone(&arena));
         let out = result
             .iter()
@@ -5358,6 +5403,8 @@ mod tests {
 
     #[test]
     fn test_call_breaks_batch() {
+        let arena = CompileArena::new();
+        let ro = |r| bound_operand_from_opref(r, &arena);
         let rw = make_rewriter();
         let ops = vec![
             Op::with_descr(OpCode::New, &[], size_descr(24, 1)),
@@ -5493,6 +5540,8 @@ mod tests {
     /// a recycled nursery slot in the callee's frame argument.
     #[test]
     fn test_call_assembler_stores_args_at_frame_item_width() {
+        let arena = CompileArena::new();
+        let ro = |r| bound_operand_from_opref(r, &arena);
         #[derive(Debug)]
         struct TestLoopToken(u64);
         impl majit_ir::Descr for TestLoopToken {
@@ -5577,6 +5626,8 @@ mod tests {
 
     #[test]
     fn test_wb_not_duplicated() {
+        let arena = CompileArena::new();
+        let ro = |r| bound_operand_from_opref(r, &arena);
         let rw = make_rewriter();
         let obj = OpRef::ref_op(0);
         let val1 = OpRef::ref_op(1);
@@ -5607,6 +5658,8 @@ mod tests {
 
     #[test]
     fn test_fresh_alloc_skips_wb() {
+        let arena = CompileArena::new();
+        let ro = |r| bound_operand_from_opref(r, &arena);
         let rw = make_rewriter();
         let ops = vec![
             Op::with_descr(OpCode::New, &[], size_descr(32, 1)),
@@ -5649,8 +5702,9 @@ mod tests {
         // a spliced fail arg names it. `GcRewriterAssembler.rewrite` runs
         // once per bridge, so the store still gets a barrier. One trace
         // would see the allocation's `wb_applied` and elide it.
-        let rw = make_rewriter();
         let arena = CompileArena::new();
+        let ro = |r| bound_operand_from_opref(r, &arena);
+        let rw = make_rewriter();
         let new_op = Op::with_descr(OpCode::New, &[], size_descr(32, 1));
         new_op.pos().set(OpRef::ref_op(5));
         let store = Op::with_descr(
@@ -5977,6 +6031,8 @@ mod tests {
         // emitted inline inside emit_gc_store_or_indexed while the
         // GC_STORE_INDEXED itself is forwarded and emitted only after
         // the WB via `emit_maybe_forwarded`.
+        let arena = CompileArena::new();
+        let ro = |r| bound_operand_from_opref(r, &arena);
         let rw = make_rewriter();
         let obj = OpRef::ref_op(0);
         let idx = OpRef::int_op(1);
@@ -6000,6 +6056,8 @@ mod tests {
 
     #[test]
     fn test_collecting_op_clears_wb() {
+        let arena = CompileArena::new();
+        let ro = |r| bound_operand_from_opref(r, &arena);
         let rw = make_rewriter();
         let obj = OpRef::ref_op(0);
         let val = OpRef::ref_op(1);
@@ -6030,7 +6088,12 @@ mod tests {
         new_a.pos().set(OpRef::ref_op(2));
         let new_b = Op::with_descr(OpCode::New, &[], size_descr(16, 2));
         new_b.pos().set(OpRef::ref_op(3));
-        let ops = vec![new_a, new_b, mk_op(OpCode::Finish, &[OpRef::ref_op(3)], 4)];
+        let arena = CompileArena::new();
+        let ops = vec![
+            new_a,
+            new_b,
+            mk_op(OpCode::Finish, &[OpRef::ref_op(3)], 4, &arena),
+        ];
 
         let (result, _arena) = rw.rewrite_ops(&ops);
 
@@ -6067,6 +6130,7 @@ mod tests {
     fn test_result_less_trace_reserves_input_arg_positions() {
         let rw = make_rewriter();
         let none = OpRef::NONE.raw();
+        let arena = CompileArena::new();
         let ops = vec![
             mk_op(
                 OpCode::Label,
@@ -6076,6 +6140,7 @@ mod tests {
                     OpRef::input_arg_int(2),
                 ],
                 none,
+                &arena,
             ),
             // 4-byte items, and `make_rewriter` takes the llmodel.py:39
             // `load_supported_factors = (1,)` default, so the factor forces a
@@ -6089,8 +6154,9 @@ mod tests {
                 ],
                 none,
                 array_descr_int(),
+                &arena,
             ),
-            mk_op(OpCode::Finish, &[], none),
+            mk_op(OpCode::Finish, &[], none, &arena),
         ];
 
         let (result, _arena) = rw.rewrite_ops(&ops);
@@ -6123,17 +6189,20 @@ mod tests {
         // SETARRAYITEM — matching upstream rather than an idempotence
         // shortcut.
         let rw = make_rewriter();
+        let arena = CompileArena::new();
         let once = vec![
             mk_op(
                 OpCode::CondCallGcWbArray,
                 &[OpRef::ref_op(5), OpRef::int_op(1)],
                 7,
+                &arena,
             ),
             mk_op_with_descr(
                 OpCode::SetarrayitemGc,
                 &[OpRef::ref_op(5), OpRef::int_op(1), OpRef::ref_op(6)],
                 8,
                 array_descr_ref(),
+                &arena,
             ),
         ];
 
@@ -6173,6 +6242,8 @@ mod tests {
         // with the comparison's result appearing in the guard's failargs.
         // The rewriter must emit SAME_AS_I(0) before the comparison and
         // rewrite the guard's failargs to reference the SAME_AS_I output.
+        let arena = CompileArena::new();
+        let ro = |r| bound_operand_from_opref(r, &arena);
         let rw = make_rewriter();
 
         let int_lt = Op::new(OpCode::IntLt, &[ro(OpRef::int_op(0)), ro(OpRef::int_op(1))]);
@@ -6222,6 +6293,8 @@ mod tests {
     #[test]
     fn test_comparison_guard_false_hoists_with_one_constant() {
         // GUARD_FALSE: rewrite.py:463 `value = int(opnum == GUARD_FALSE)` ⇒ 1.
+        let arena = CompileArena::new();
+        let ro = |r| bound_operand_from_opref(r, &arena);
         let rw = make_rewriter();
         let int_eq = Op::new(OpCode::IntEq, &[ro(OpRef::int_op(0)), ro(OpRef::int_op(1))]);
         int_eq.pos().set(OpRef::int_op(2));
@@ -6251,6 +6324,8 @@ mod tests {
         // rewrite.py:419-425: GUARD_ALWAYS_FAILS ⇒ SAME_AS_I(0) +
         // GUARD_VALUE(same_as, 1). Failargs are propagated via
         // copy_and_change.
+        let arena = CompileArena::new();
+        let ro = |r| bound_operand_from_opref(r, &arena);
         let rw = make_rewriter();
         let guard = Op::new(OpCode::GuardAlwaysFails, &[]);
         guard.store_final_boxes(vec![ro(OpRef::int_op(10)), ro(OpRef::int_op(11))]);
@@ -6344,6 +6419,8 @@ mod tests {
     fn test_comparison_guard_mismatch_is_passthrough() {
         // Guard that does NOT test the previous op's result: merge does
         // not fire, no SAME_AS_I is emitted.
+        let arena = CompileArena::new();
+        let ro = |r| bound_operand_from_opref(r, &arena);
         let rw = make_rewriter();
         let int_lt = Op::new(OpCode::IntLt, &[ro(OpRef::int_op(0)), ro(OpRef::int_op(1))]);
         int_lt.pos().set(OpRef::int_op(2));
@@ -6370,6 +6447,8 @@ mod tests {
         //
         // malloc_zero_filled=false exercises the `clear_varsize_gc_fields`
         // path (rewrite.py:521) that actually emits ZERO_ARRAY.
+        let arena = CompileArena::new();
+        let ro = |r| bound_operand_from_opref(r, &arena);
         let mut rw = make_rewriter();
         rw.malloc_zero_filled = false;
         let new_array = Op::with_descr(
@@ -6437,6 +6516,8 @@ mod tests {
         // A ConstPtr array with a ConstInt index is not a pending-zero write,
         // so the NEW_ARRAY_CLEAR ZERO_ARRAY is not trimmed.
         let _const_ptr_table = const_ptr_table_test_guard();
+        let arena = CompileArena::new();
+        let ro = |r| bound_operand_from_opref(r, &arena);
         let mut rw = make_rewriter();
         rw.malloc_zero_filled = false;
         let new_array = Op::with_descr(
@@ -6492,6 +6573,8 @@ mod tests {
         // NEW_ARRAY_CLEAR(4) + SET[0] + SET[1] → ZERO_ARRAY trimmed to
         // start=2 items, length=2 items → byte_start=8, byte_len=8.
         // Index OpRefs 10/11 are ConstInt 0/1 per rewrite.py:514-518.
+        let arena = CompileArena::new();
+        let ro = |r| bound_operand_from_opref(r, &arena);
         let mut rw = make_rewriter();
         rw.malloc_zero_filled = false;
         let new_array = Op::with_descr(
@@ -6574,6 +6657,8 @@ mod tests {
     #[test]
     fn test_pending_zero_flushed_at_guard() {
         // Guard forces pending zero flush even if no indices were SET.
+        let arena = CompileArena::new();
+        let ro = |r| bound_operand_from_opref(r, &arena);
         let mut rw = make_rewriter();
         rw.malloc_zero_filled = false;
         let new_array = Op::with_descr(
@@ -6631,6 +6716,8 @@ mod tests {
         // index 0), stop=4 (skip index 4), length=3.  Index 2 falls
         // inside the zero range and is re-zeroed before the SET.
         // Index OpRefs 10/12/14 hold ConstInt 0/2/4 per rewrite.py:514-518.
+        let arena = CompileArena::new();
+        let ro = |r| bound_operand_from_opref(r, &arena);
         let mut rw = make_rewriter();
         rw.malloc_zero_filled = false;
         let new_array = Op::with_descr(
@@ -6703,6 +6790,8 @@ mod tests {
     #[test]
     fn test_pending_zero_no_clear() {
         // Plain NEW_ARRAY (not CLEAR) should NOT produce any ZERO_ARRAY.
+        let arena = CompileArena::new();
+        let ro = |r| bound_operand_from_opref(r, &arena);
         let rw = make_rewriter();
         let new_array =
             Op::with_descr(OpCode::NewArray, &[ro(OpRef::int_op(3))], array_descr_int());
@@ -6788,6 +6877,8 @@ mod tests {
     /// large arm is `external_malloc(typeid, 0, alloc_young=True)`.
     #[test]
     fn test_setfield_gc_after_big_fixedsize_alloc_no_wb() {
+        let arena = CompileArena::new();
+        let ro = |r| bound_operand_from_opref(r, &arena);
         let rw = make_rewriter();
         let new_op = Op::with_descr(OpCode::New, &[], size_descr(8192, 71));
         new_op.pos().set(OpRef::ref_op(0));
@@ -6826,6 +6917,8 @@ mod tests {
     /// the next minor.
     #[test]
     fn test_setfield_gc_after_non_moving_alloc_keeps_wb() {
+        let arena = CompileArena::new();
+        let ro = |r| bound_operand_from_opref(r, &arena);
         let rw = make_rewriter();
         let new_op = Op::with_descr(OpCode::New, &[], non_moving_size_descr(32, 72));
         new_op.pos().set(OpRef::ref_op(0));
@@ -6869,6 +6962,8 @@ mod tests {
         // nursery), so neither gen_write_barrier_array branch fires
         // (LARGE threshold logic stays gated behind path #4 fallback,
         // not yet ported in pyre).
+        let arena = CompileArena::new();
+        let ro = |r| bound_operand_from_opref(r, &arena);
         for &num_elem in &[10_i64, 200_i64] {
             let rw = make_rewriter_with_cards();
             let len_ref = OpRef::const_int(num_elem);
@@ -6919,6 +7014,8 @@ mod tests {
     /// is exactly the shape a later optimizer removes by accident.
     #[test]
     fn a_varsize_nursery_array_is_not_exempt_from_the_write_barrier() {
+        let arena = CompileArena::new();
+        let ro = |r| bound_operand_from_opref(r, &arena);
         let rw = make_rewriter_with_cards();
         // A non-constant length: no entry in `constants`, so `resolve_constant`
         // answers None and `handle_new_array` takes the varsize nursery path.
@@ -6963,6 +7060,8 @@ mod tests {
     #[test]
     fn test_setarrayitem_gc_unknown_length_uses_wb_array() {
         // rewrite.py:962: unknown length defaults to LARGE → WB_ARRAY.
+        let arena = CompileArena::new();
+        let ro = |r| bound_operand_from_opref(r, &arena);
         let rw = make_rewriter_with_cards();
         // No NEW_ARRAY, so v_base has unknown length.
         let ops = vec![
@@ -6991,6 +7090,8 @@ mod tests {
         // The stored value is an int-typed box; resoperation.py:567
         // pins `IntOp.type = 'i'`, so the write-barrier check sees
         // `val_is_ref = false`.
+        let arena = CompileArena::new();
+        let ro = |r| bound_operand_from_opref(r, &arena);
         let rw = make_rewriter_with_cards();
         let ops = vec![
             Op::with_descr(
@@ -7062,6 +7163,8 @@ mod tests {
     // `test_rewrite_copystrcontents`.
     #[test]
     fn test_rewrite_copystrcontents() {
+        let arena = CompileArena::new();
+        let ro = |r| bound_operand_from_opref(r, &arena);
         let rw = make_rewriter();
         // [p0, p1, i0, i1, i_len]
         let p0 = OpRef::ref_op(0);
@@ -7134,6 +7237,8 @@ mod tests {
     // ── COPYUNICODECONTENT with non-constant length → LEA × 2 + LSHIFT + CALL_N ──
     #[test]
     fn test_rewrite_copyunicodecontents_dynamic_length() {
+        let arena = CompileArena::new();
+        let ro = |r| bound_operand_from_opref(r, &arena);
         let rw = make_rewriter();
         let p0 = OpRef::ref_op(0);
         let p1 = OpRef::ref_op(1);
@@ -7189,6 +7294,8 @@ mod tests {
     // `test_rewrite_copystrcontents_without_load_effective_address`.
     #[test]
     fn test_rewrite_copystrcontents_without_load_effective_address() {
+        let arena = CompileArena::new();
+        let ro = |r| bound_operand_from_opref(r, &arena);
         let mut rw = make_rewriter();
         rw.supports_load_effective_address = false;
         let p0 = OpRef::ref_op(0);
@@ -7250,6 +7357,8 @@ mod tests {
     // `test_rewrite_copyunicodecontents_without_load_effective_address`.
     #[test]
     fn test_rewrite_copyunicodecontents_without_load_effective_address() {
+        let arena = CompileArena::new();
+        let ro = |r| bound_operand_from_opref(r, &arena);
         let mut rw = make_rewriter();
         rw.supports_load_effective_address = false;
         let p0 = OpRef::ref_op(0);
@@ -7347,17 +7456,19 @@ mod tests {
     fn test_guard_exception_result_keeps_pos_and_forwards_to_consumer() {
         let rw = make_rewriter();
         let exc_box = OpRef::ref_op(1);
+        let arena = CompileArena::new();
         let ops = vec![
             // Expands to CallMallocNursery + GcStore(tid), shifting the
             // rewriter's position counter past the guard's original pos.
-            mk_op_with_descr(OpCode::New, &[], 0, size_descr(16, 7)),
-            mk_op(OpCode::GuardException, &[OpRef::int_op(99)], 1),
+            mk_op_with_descr(OpCode::New, &[], 0, size_descr(16, 7), &arena),
+            mk_op(OpCode::GuardException, &[OpRef::int_op(99)], 1, &arena),
             // Downstream consumer of the caught exception.
             mk_op_with_descr(
                 OpCode::SetfieldGc,
                 &[OpRef::ref_op(0), exc_box],
                 2,
                 ref_field_descr(),
+                &arena,
             ),
         ];
 
@@ -7662,6 +7773,8 @@ mod tests {
         // Optimizer forwarded an off-stream producer (pos 10) onto a live
         // loop value (pos 3). `forget_optimization_info` never sees the
         // off-stream box, so `_forwarded` survives into the backend rewrite.
+        let arena = CompileArena::new();
+        let ro = |r| bound_operand_from_opref(r, &arena);
         let live = Op::new(
             OpCode::IntAdd,
             &[ro(OpRef::int_op(1)), ro(OpRef::int_op(2))],
@@ -7701,9 +7814,10 @@ mod tests {
         // rewrite.py emit_op intern's only op args. A ConstPtr failarg
         // stays a constant; the table still records it so deopt can
         // rematerialize a forwarded address.
+        let arena = CompileArena::new();
+        let ro = |r| bound_operand_from_opref(r, &arena);
         let cond = Op::new(OpCode::IntLt, &[ro(OpRef::int_op(1)), ro(OpRef::int_op(2))]);
         cond.pos().set(OpRef::int_op(3));
-        let arena = CompileArena::new();
         let guard = Op::new(OpCode::GuardTrue, &[ro(OpRef::int_op(3))]);
         guard.setfailargs(
             vec![Operand::const_from_value_in(

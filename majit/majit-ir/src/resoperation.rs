@@ -6217,6 +6217,7 @@ static OPNAME: [&str; OPCODE_COUNT] = {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compile_arena::CompileArena;
     use crate::forwarding::ForwardingHost;
 
     #[test]
@@ -6282,20 +6283,28 @@ mod tests {
         // setfailargs / clone / copy_failargs_shared for the regex
         // and/or lengths (4, 8, 9, 16) and an empty list distinct from
         // unset.
-        fn boxes(n: usize) -> OpArgVec {
+        let arena = CompileArena::new();
+        let boxes = |n: usize| -> OpArgVec {
             (0..n)
-                .map(|i| crate::forwarding::test_support::bound_resop_operand(Type::Int, i as u32))
+                .map(|i| {
+                    crate::forwarding::test_support::bound_resop_operand(
+                        Type::Int,
+                        i as u32,
+                        &arena,
+                    )
+                })
                 .collect()
-        }
-        fn guard() -> Op {
+        };
+        let guard = || {
             Op::new(
                 OpCode::GuardTrue,
                 &[crate::forwarding::test_support::bound_resop_operand(
                     Type::Int,
                     0,
+                    &arena,
                 )],
             )
-        }
+        };
         for n in [0usize, 4, 8, 9, 16, 20] {
             let op = guard();
             op.setfailargs(boxes(n));
@@ -6321,7 +6330,8 @@ mod tests {
         // wasm32 Extra/Both slots were 4-aligned, so `is_extra_inline`
         // (`w & 7 == 0`) missed the word `extra_replace` just stored
         // and `ensure_guard_extra` panicked in ByteTraceIter.
-        let arg = crate::forwarding::test_support::bound_resop_operand(Type::Int, 0);
+        let arena = CompileArena::new();
+        let arg = crate::forwarding::test_support::bound_resop_operand(Type::Int, 0, &arena);
         let op = Op::new(OpCode::GuardTrue, &[arg.clone()]);
         op.set_rd_resume_position(42);
         assert_eq!(op.rd_resume_position(), 42);
@@ -6493,7 +6503,7 @@ mod tests {
 
         // (c) both-payload: descr + OpKindExtra
         let descr_c = crate::make_loop_target_descr(3, false);
-        let arg = crate::forwarding::test_support::bound_resop_operand(Type::Int, 0);
+        let arg = crate::forwarding::test_support::bound_resop_operand(Type::Int, 0, &arena);
         let both = Op::with_descr(OpCode::GuardTrue, &[arg], descr_c.clone());
         both.set_rd_resume_position(7);
         check(&both, &descr_c);
@@ -7700,8 +7710,9 @@ mod tests {
         // `opclasses[INT_ADD].arity` = 2). The operands bind to synthetic
         // producers (kept alive by `_lp`/`_rp`) so `Op::new` carries
         // `Operand::Op`, not an unbound position-only box.
-        let lhs_op = crate::forwarding::test_support::bound_resop_operand(Type::Int, 0);
-        let rhs_op = crate::forwarding::test_support::bound_resop_operand(Type::Int, 1);
+        let arena = CompileArena::new();
+        let lhs_op = crate::forwarding::test_support::bound_resop_operand(Type::Int, 0, &arena);
+        let rhs_op = crate::forwarding::test_support::bound_resop_operand(Type::Int, 1, &arena);
         let lhs = lhs_op.to_opref();
         let rhs = rhs_op.to_opref();
         let op = Op::new(OpCode::IntAdd, &[lhs_op.clone(), rhs_op.clone()]);
@@ -7717,8 +7728,9 @@ mod tests {
 
     #[test]
     fn test_op_getarg() {
-        let lhs_op = crate::forwarding::test_support::bound_resop_operand(Type::Int, 10);
-        let rhs_op = crate::forwarding::test_support::bound_resop_operand(Type::Int, 20);
+        let arena = CompileArena::new();
+        let lhs_op = crate::forwarding::test_support::bound_resop_operand(Type::Int, 10, &arena);
+        let rhs_op = crate::forwarding::test_support::bound_resop_operand(Type::Int, 20, &arena);
         let lhs = lhs_op.to_opref();
         let rhs = rhs_op.to_opref();
         let op = Op::new(OpCode::IntAdd, &[lhs_op.clone(), rhs_op.clone()]);
@@ -7921,22 +7933,23 @@ mod tests {
 
     #[test]
     fn test_format_trace_readable_output() {
+        let arena = CompileArena::new();
         let ops = vec![
             op! {
                 opcode: OpCode::IntAdd,
-                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 1), crate::forwarding::test_support::bound_resop_operand(Type::Int, 2)]),
+                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 1, &arena), crate::forwarding::test_support::bound_resop_operand(Type::Int, 2, &arena)]),
                 descr: DescrSlot::new(None),
                 pos: OpPos::new(OpRef::int_op(3)),
             },
             op! {
                 opcode: OpCode::IntAdd,
-                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 3), crate::forwarding::test_support::bound_resop_operand(Type::Int, 10_000)]),
+                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 3, &arena), crate::forwarding::test_support::bound_resop_operand(Type::Int, 10_000, &arena)]),
                 descr: DescrSlot::new(None),
                 pos: OpPos::new(OpRef::int_op(4)),
             },
             op! {
                 opcode: OpCode::Jump,
-                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 0), crate::forwarding::test_support::bound_resop_operand(Type::Int, 4), crate::forwarding::test_support::bound_resop_operand(Type::Int, 3)]),
+                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 0, &arena), crate::forwarding::test_support::bound_resop_operand(Type::Int, 4, &arena), crate::forwarding::test_support::bound_resop_operand(Type::Int, 3, &arena)]),
                 descr: DescrSlot::new(None),
                 pos: OpPos::new(OpRef::NONE),
             },
@@ -7951,9 +7964,10 @@ mod tests {
 
     #[test]
     fn test_op_display_int_result() {
+        let arena = CompileArena::new();
         let op = op! {
             opcode: OpCode::IntAdd,
-            args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 1), crate::forwarding::test_support::bound_resop_operand(Type::Int, 2)]),
+            args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 1, &arena), crate::forwarding::test_support::bound_resop_operand(Type::Int, 2, &arena)]),
             descr: DescrSlot::new(None),
             pos: OpPos::new(OpRef::int_op(6)),
         };
@@ -7963,9 +7977,10 @@ mod tests {
 
     #[test]
     fn test_op_display_void() {
+        let arena = CompileArena::new();
         let op = op! {
             opcode: OpCode::SetfieldGc,
-            args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 0), crate::forwarding::test_support::bound_resop_operand(Type::Int, 1)]),
+            args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 0, &arena), crate::forwarding::test_support::bound_resop_operand(Type::Int, 1, &arena)]),
             descr: DescrSlot::new(None),
             pos: OpPos::new(OpRef::NONE),
         };
@@ -7975,17 +7990,18 @@ mod tests {
 
     #[test]
     fn test_op_display_guard_with_fail_args() {
+        let arena = CompileArena::new();
         let op = op! {
             opcode: OpCode::GuardTrue,
-            args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 0)]),
+            args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 0, &arena)]),
             descr: DescrSlot::new(None),
             pos: OpPos::new(OpRef::NONE),
             // FAIL_ARGS applied below
         };
         op.setfailargs(
             vec![
-                crate::forwarding::test_support::bound_resop_operand(Type::Int, 0),
-                crate::forwarding::test_support::bound_resop_operand(Type::Int, 1),
+                crate::forwarding::test_support::bound_resop_operand(Type::Int, 0, &arena),
+                crate::forwarding::test_support::bound_resop_operand(Type::Int, 1, &arena),
             ]
             .into(),
         );
@@ -7995,9 +8011,10 @@ mod tests {
 
     #[test]
     fn test_op_display_guard_without_fail_args() {
+        let arena = CompileArena::new();
         let op = op! {
             opcode: OpCode::GuardTrue,
-            args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 0)]),
+            args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 0, &arena)]),
             descr: DescrSlot::new(None),
             pos: OpPos::new(OpRef::NONE),
         };
@@ -8007,9 +8024,10 @@ mod tests {
 
     #[test]
     fn test_format_trace_constants_rendered_with_values() {
+        let arena = CompileArena::new();
         let ops = vec![op! {
             opcode: OpCode::IntAdd,
-            args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 0), crate::forwarding::test_support::bound_resop_operand(Type::Int, 10_000)]),
+            args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 0, &arena), crate::forwarding::test_support::bound_resop_operand(Type::Int, 10_000, &arena)]),
             descr: DescrSlot::new(None),
             pos: OpPos::new(OpRef::int_op(1)),
         }];
@@ -8022,24 +8040,25 @@ mod tests {
 
     #[test]
     fn test_format_trace_guards_show_fail_args() {
+        let arena = CompileArena::new();
         let ops = vec![
             op! {
                 opcode: OpCode::IntAdd,
-                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 0), crate::forwarding::test_support::bound_resop_operand(Type::Int, 10_000)]),
+                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 0, &arena), crate::forwarding::test_support::bound_resop_operand(Type::Int, 10_000, &arena)]),
                 descr: DescrSlot::new(None),
                 pos: OpPos::new(OpRef::int_op(1)),
             },
             {
                 let op = op! {
                     opcode: OpCode::GuardTrue,
-                    args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 0)]),
+                    args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 0, &arena)]),
                     descr: DescrSlot::new(None),
                     pos: OpPos::new(OpRef::NONE),
                 };
                 op.setfailargs(
                     vec![
-                        crate::forwarding::test_support::bound_resop_operand(Type::Int, 0),
-                        crate::forwarding::test_support::bound_resop_operand(Type::Int, 1),
+                        crate::forwarding::test_support::bound_resop_operand(Type::Int, 0, &arena),
+                        crate::forwarding::test_support::bound_resop_operand(Type::Int, 1, &arena),
                     ]
                     .into(),
                 );
@@ -8047,7 +8066,7 @@ mod tests {
             },
             op! {
                 opcode: OpCode::Finish,
-                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 1)]),
+                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 1, &arena)]),
                 descr: DescrSlot::new(None),
                 pos: OpPos::new(OpRef::NONE),
             },
@@ -8060,17 +8079,18 @@ mod tests {
 
     #[test]
     fn test_format_trace_constants_in_fail_args() {
+        let arena = CompileArena::new();
         let ops = vec![{
             let op = op! {
                 opcode: OpCode::GuardTrue,
-                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 0)]),
+                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 0, &arena)]),
                 descr: DescrSlot::new(None),
                 pos: OpPos::new(OpRef::NONE),
             };
             op.setfailargs(
                 vec![
-                    crate::forwarding::test_support::bound_resop_operand(Type::Int, 0),
-                    crate::forwarding::test_support::bound_resop_operand(Type::Int, 10_000),
+                    crate::forwarding::test_support::bound_resop_operand(Type::Int, 0, &arena),
+                    crate::forwarding::test_support::bound_resop_operand(Type::Int, 10_000, &arena),
                 ]
                 .into(),
             );
@@ -8096,28 +8116,29 @@ mod tests {
     fn test_format_trace_full_loop_label_to_jump() {
         // Parity with test_simple: a full loop trace from Label to Jump
         // should format each op on its own line with readable names and args.
+        let arena = CompileArena::new();
         let ops = vec![
             op! {
                 opcode: OpCode::Label,
-                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 0), crate::forwarding::test_support::bound_resop_operand(Type::Int, 1), crate::forwarding::test_support::bound_resop_operand(Type::Int, 2)]),
+                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 0, &arena), crate::forwarding::test_support::bound_resop_operand(Type::Int, 1, &arena), crate::forwarding::test_support::bound_resop_operand(Type::Int, 2, &arena)]),
                 descr: DescrSlot::new(None),
                 pos: OpPos::new(OpRef::NONE),
             },
             op! {
                 opcode: OpCode::IntAdd,
-                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 1), crate::forwarding::test_support::bound_resop_operand(Type::Int, 2)]),
+                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 1, &arena), crate::forwarding::test_support::bound_resop_operand(Type::Int, 2, &arena)]),
                 descr: DescrSlot::new(None),
                 pos: OpPos::new(OpRef::int_op(3)),
             },
             op! {
                 opcode: OpCode::IntAdd,
-                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 3), crate::forwarding::test_support::bound_resop_operand(Type::Int, 10_000)]),
+                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 3, &arena), crate::forwarding::test_support::bound_resop_operand(Type::Int, 10_000, &arena)]),
                 descr: DescrSlot::new(None),
                 pos: OpPos::new(OpRef::int_op(4)),
             },
             op! {
                 opcode: OpCode::Jump,
-                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 0), crate::forwarding::test_support::bound_resop_operand(Type::Int, 4), crate::forwarding::test_support::bound_resop_operand(Type::Int, 3)]),
+                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 0, &arena), crate::forwarding::test_support::bound_resop_operand(Type::Int, 4, &arena), crate::forwarding::test_support::bound_resop_operand(Type::Int, 3, &arena)]),
                 descr: DescrSlot::new(None),
                 pos: OpPos::new(OpRef::NONE),
             },
@@ -8142,30 +8163,31 @@ mod tests {
     #[test]
     fn test_format_trace_bridge_guard_to_finish() {
         // Parity with test_guard: a bridge trace starts with ops and ends with Finish.
+        let arena = CompileArena::new();
         let ops = vec![
             op! {
                 opcode: OpCode::IntSub,
-                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 0), crate::forwarding::test_support::bound_resop_operand(Type::Int, 10_000)]),
+                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 0, &arena), crate::forwarding::test_support::bound_resop_operand(Type::Int, 10_000, &arena)]),
                 descr: DescrSlot::new(None),
                 pos: OpPos::new(OpRef::int_op(1)),
             },
             op! {
                 opcode: OpCode::IntGt,
-                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 1), crate::forwarding::test_support::bound_resop_operand(Type::Int, 10_001)]),
+                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 1, &arena), crate::forwarding::test_support::bound_resop_operand(Type::Int, 10_001, &arena)]),
                 descr: DescrSlot::new(None),
                 pos: OpPos::new(OpRef::int_op(2)),
             },
             {
                 let op = op! {
                     opcode: OpCode::GuardTrue,
-                    args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 2)]),
+                    args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 2, &arena)]),
                     descr: DescrSlot::new(None),
                     pos: OpPos::new(OpRef::NONE),
                 };
                 op.setfailargs(
                     vec![
-                        crate::forwarding::test_support::bound_resop_operand(Type::Int, 0),
-                        crate::forwarding::test_support::bound_resop_operand(Type::Int, 1),
+                        crate::forwarding::test_support::bound_resop_operand(Type::Int, 0, &arena),
+                        crate::forwarding::test_support::bound_resop_operand(Type::Int, 1, &arena),
                     ]
                     .into(),
                 );
@@ -8173,7 +8195,7 @@ mod tests {
             },
             op! {
                 opcode: OpCode::Finish,
-                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 1)]),
+                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 1, &arena)]),
                 descr: DescrSlot::new(None),
                 pos: OpPos::new(OpRef::NONE),
             },
@@ -8222,36 +8244,37 @@ mod tests {
     fn test_format_trace_complex_with_guards_and_constants() {
         // Parity with test_guard: complex trace with mixed ops, guards, constants,
         // and fail_args all render correctly and can be round-tripped.
+        let arena = CompileArena::new();
         let ops = vec![
             op! {
                 opcode: OpCode::Label,
-                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 0), crate::forwarding::test_support::bound_resop_operand(Type::Int, 1)]),
+                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 0, &arena), crate::forwarding::test_support::bound_resop_operand(Type::Int, 1, &arena)]),
                 descr: DescrSlot::new(None),
                 pos: OpPos::new(OpRef::NONE),
             },
             op! {
                 opcode: OpCode::IntAdd,
-                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 0), crate::forwarding::test_support::bound_resop_operand(Type::Int, 1)]),
+                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 0, &arena), crate::forwarding::test_support::bound_resop_operand(Type::Int, 1, &arena)]),
                 descr: DescrSlot::new(None),
                 pos: OpPos::new(OpRef::int_op(2)),
             },
             op! {
                 opcode: OpCode::IntLt,
-                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 2), crate::forwarding::test_support::bound_resop_operand(Type::Int, 10_000)]),
+                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 2, &arena), crate::forwarding::test_support::bound_resop_operand(Type::Int, 10_000, &arena)]),
                 descr: DescrSlot::new(None),
                 pos: OpPos::new(OpRef::int_op(3)),
             },
             {
                 let op = op! {
                     opcode: OpCode::GuardTrue,
-                    args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 3)]),
+                    args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 3, &arena)]),
                     descr: DescrSlot::new(None),
                     pos: OpPos::new(OpRef::NONE),
                 };
                 op.setfailargs(
                     vec![
-                        crate::forwarding::test_support::bound_resop_operand(Type::Int, 0),
-                        crate::forwarding::test_support::bound_resop_operand(Type::Int, 2),
+                        crate::forwarding::test_support::bound_resop_operand(Type::Int, 0, &arena),
+                        crate::forwarding::test_support::bound_resop_operand(Type::Int, 2, &arena),
                     ]
                     .into(),
                 );
@@ -8259,13 +8282,13 @@ mod tests {
             },
             op! {
                 opcode: OpCode::IntSub,
-                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 0), crate::forwarding::test_support::bound_resop_operand(Type::Int, 10_001)]),
+                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 0, &arena), crate::forwarding::test_support::bound_resop_operand(Type::Int, 10_001, &arena)]),
                 descr: DescrSlot::new(None),
                 pos: OpPos::new(OpRef::int_op(4)),
             },
             op! {
                 opcode: OpCode::Jump,
-                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 4), crate::forwarding::test_support::bound_resop_operand(Type::Int, 2)]),
+                args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 4, &arena), crate::forwarding::test_support::bound_resop_operand(Type::Int, 2, &arena)]),
                 descr: DescrSlot::new(None),
                 pos: OpPos::new(OpRef::NONE),
             },
@@ -8290,11 +8313,12 @@ mod tests {
     #[test]
     fn test_format_trace_multiple_guards_with_different_fail_args() {
         // Multiple guards in a single trace, each with distinct fail_args.
+        let arena = CompileArena::new();
         let ops = vec![
             {
                 let op = op! {
                     opcode: OpCode::GuardTrue,
-                    args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 0)]),
+                    args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 0, &arena)]),
                     descr: DescrSlot::new(None),
                     pos: OpPos::new(OpRef::NONE),
                 };
@@ -8302,6 +8326,7 @@ mod tests {
                     vec![crate::forwarding::test_support::bound_resop_operand(
                         Type::Int,
                         0,
+                        &arena,
                     )]
                     .into(),
                 );
@@ -8310,15 +8335,15 @@ mod tests {
             {
                 let op = op! {
                     opcode: OpCode::GuardFalse,
-                    args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 1)]),
+                    args: ArgSlot::new(smallvec::smallvec![crate::forwarding::test_support::bound_resop_operand(Type::Int, 1, &arena)]),
                     descr: DescrSlot::new(None),
                     pos: OpPos::new(OpRef::NONE),
                 };
                 op.setfailargs(
                     vec![
-                        crate::forwarding::test_support::bound_resop_operand(Type::Int, 0),
-                        crate::forwarding::test_support::bound_resop_operand(Type::Int, 1),
-                        crate::forwarding::test_support::bound_resop_operand(Type::Int, 2),
+                        crate::forwarding::test_support::bound_resop_operand(Type::Int, 0, &arena),
+                        crate::forwarding::test_support::bound_resop_operand(Type::Int, 1, &arena),
+                        crate::forwarding::test_support::bound_resop_operand(Type::Int, 2, &arena),
                     ]
                     .into(),
                 );

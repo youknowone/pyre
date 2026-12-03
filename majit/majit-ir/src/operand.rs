@@ -452,20 +452,12 @@ enum MintedBox {
     InputArg(InputArgRc),
 }
 
-fn mint_bound_producer(r: OpRef) -> MintedBox {
-    mint_bound_producer_with(r, None)
-}
-
-fn mint_bound_producer_with(r: OpRef, arena: Option<&CompileArena>) -> MintedBox {
+fn mint_bound_producer(r: OpRef, arena: &CompileArena) -> MintedBox {
     use crate::resoperation::Op;
     use crate::resoperation::OpCode;
     use crate::value::InputArg;
     if r.is_none() || r.is_constant() {
-        let o = match arena {
-            Some(arena) => Operand::from_opref_in(r, arena),
-            None => Operand::from_opref(r),
-        };
-        return MintedBox::Plain(o);
+        return MintedBox::Plain(Operand::from_opref_in(r, arena));
     }
     let ty = r.ty().unwrap_or(Type::Void);
     match r {
@@ -479,7 +471,7 @@ fn mint_bound_producer_with(r: OpRef, arena: Option<&CompileArena>) -> MintedBox
                 Type::Ref => OpCode::SameAsR,
                 Type::Void => OpCode::Jump,
             };
-            let op: OpRc = OpRc::new(Op::new(opcode, &[]));
+            let op: OpRc = OpRc::new_in(arena, Op::new(opcode, &[]));
             op.pos().set(r);
             MintedBox::Op(op)
         }
@@ -487,23 +479,6 @@ fn mint_bound_producer_with(r: OpRef, arena: Option<&CompileArena>) -> MintedBox
 }
 
 impl Operand {
-    #[inline]
-    fn fresh_const_value(value: Value) -> Operand {
-        if value == Value::Ref(GcRef::NULL) {
-            return Operand::NullRef;
-        }
-        if let Value::Int(value) = value
-            && let Some(encoded) = fresh_small_int(value)
-        {
-            return Operand::SmallInt(encoded);
-        }
-        let stored = store_wide(value);
-        let id = fresh_wide_stored(stored);
-        Operand {
-            packed: pack_small_wide(id, wide_stored_type(stored)),
-        }
-    }
-
     /// Wrap a bound op as `Operand::Op`. The successor
     /// (`resoperation.py AbstractResOp`) — no `box_cache` memoization; the
     /// pointer IS the stable identity. The caller keeps the `OpRc` alive.
@@ -528,25 +503,15 @@ impl Operand {
         }
     }
 
-    /// A constant operand — mints a fresh const box (`history.py:227`
-    /// `ConstInt(value)` object construction; identity starts here and is
-    /// shared by every read of the slot).
-    pub fn const_(value: Const) -> Operand {
-        Self::fresh_const_value(value.to_value())
-    }
-
-    /// A constant operand straight from a [`Value`] — the successor to
-    /// a fresh `Rc<Cell<Value>>` const identity (`history.py` `ConstInt`).
-    pub fn const_from_value(value: Value) -> Operand {
-        Self::fresh_const_value(value)
-    }
-
-    /// Arena-owned sibling of [`const_`](Self::const_).
+    /// A constant operand minted in `arena` (`history.py` `ConstInt(value)`
+    /// object construction; identity starts here and is shared by every
+    /// read of the slot).
     pub fn const_in(value: Const, arena: &CompileArena) -> Operand {
         arena.mint_const(value.to_value())
     }
 
-    /// Arena-owned sibling of [`const_from_value`](Self::const_from_value).
+    /// A constant operand straight from a [`Value`], minted in `arena`
+    /// (`history.py` `ConstInt`).
     pub fn const_from_value_in(value: Value, arena: &CompileArena) -> Operand {
         arena.mint_const(value)
     }
@@ -559,38 +524,14 @@ impl Operand {
     /// Build an operand from a flat `OpRef`, for the producer-resolution sites
     /// that pick between a bound producer and the absent/const cases off a
     /// position ref. `None` and the three `Const*` variants carry their value
-    /// inline (the non-position `OpRef` arms); a
+    /// inline or in an arena cell (the non-position `OpRef` arms); a
     /// position-only ref (a `*Op` / `InputArg*` with no producer `Rc`) has no
     /// `Operand` representation under the #9 union and panics, the same
     /// #9 invariant tripwire the operand-union relies on. Callers route bound
     /// positions through [`from_bound_op`](Self::from_bound_op) /
     /// [`from_bound_inputarg`](Self::from_bound_inputarg) and reach here only on
-    /// `None` / `Const`.
-    pub fn from_opref(r: OpRef) -> Operand {
-        match r {
-            OpRef::None => Operand::None,
-            OpRef::ConstInt(v) => Self::fresh_const_value(Value::Int(v)),
-            OpRef::ConstFloat(v) => Self::fresh_const_value(Value::Float(v)),
-            OpRef::ConstPtr(0) => Operand::NullRef,
-            // The index already names the slot holding `ConstPtr.value`.
-            // Resolving it and interning the word again would hash that
-            // word through `id_or_identityhash`, which takes only a live
-            // address.
-            OpRef::ConstPtr(v) => {
-                let id = fresh_wide_stored(WideStored::Ref(v));
-                Operand {
-                    packed: pack_small_wide(id, Type::Ref),
-                }
-            }
-            _ => panic!(
-                "from_opref: position-only ref {r:?} has no producer to bind — \
-                 every operand source must carry a bound producer or a const (#9)"
-            ),
-        }
-    }
-
-    /// Arena-owned sibling of [`from_opref`](Self::from_opref).
-    /// `ConstPtr(index)` stores that index; it is not resolved and re-interned.
+    /// `None` / `Const`. `ConstPtr(index)` stores that index; it is not
+    /// resolved and re-interned.
     pub fn from_opref_in(r: OpRef, arena: &CompileArena) -> Operand {
         match r {
             OpRef::None => Operand::None,
@@ -611,35 +552,12 @@ impl Operand {
     }
 
     /// Bind `r` to a producer-carrying operand whose [`to_opref`](Self::to_opref)
-    /// equals `r` — the binding sibling of [`from_opref`](Self::from_opref). A
-    /// `None`/`Const` ref sheds inline (identical to `from_opref`); a ResOp /
-    /// InputArg position — which `from_opref` cannot represent and panics on —
-    /// binds to a freshly-minted synthetic producer (`SameAs*` / `InputArg`)
-    /// carrying the same `pos`.
-    ///
-    /// Test helper: the minted producer is never released. Production code
-    /// mints with [`bound_from_opref_in`] / [`bound_from_opref_into`] so a
-    /// keepalive owner holds the box.
-    pub fn bound_from_opref(r: OpRef) -> Operand {
-        match mint_bound_producer(r) {
-            MintedBox::Plain(o) => o,
-            MintedBox::Op(rc) => {
-                let operand = Operand::Op(&rc);
-                std::mem::forget(rc);
-                operand
-            }
-            MintedBox::InputArg(ia) => {
-                let operand = Operand::InputArg(&ia);
-                std::mem::forget(ia);
-                operand
-            }
-        }
-    }
-
-    /// [`bound_from_opref`](Self::bound_from_opref) plus keepalive: adopt the
-    /// minted producer into `arena` so the box lives for the compile.
+    /// equals `r`. A `None`/`Const` ref sheds through [`from_opref_in`]; a
+    /// ResOp / InputArg position binds to a freshly-minted synthetic producer
+    /// (`SameAs*` / `InputArg`) carrying the same `pos`, adopted into `arena`
+    /// so the box lives for the compile.
     pub fn bound_from_opref_in(r: OpRef, arena: &CompileArena) -> Operand {
-        match mint_bound_producer_with(r, Some(arena)) {
+        match mint_bound_producer(r, arena) {
             MintedBox::Plain(o) => o,
             MintedBox::Op(rc) => {
                 arena.adopt_op(&rc);
@@ -652,15 +570,16 @@ impl Operand {
         }
     }
 
-    /// [`bound_from_opref`](Self::bound_from_opref) plus keepalive: push the
-    /// minted producer into `ops` / `inputargs` so a non-`CompileArena` list
-    /// holds the box.
+    /// [`bound_from_opref_in`](Self::bound_from_opref_in) plus keepalive in
+    /// explicit lists: push the minted producer into `ops` / `inputargs` so a
+    /// non-`CompileArena` list holds the box. `arena` owns any constant cell.
     pub fn bound_from_opref_into(
         r: OpRef,
         ops: &mut Vec<OpRc>,
         inputargs: &mut Vec<InputArgRc>,
+        arena: &CompileArena,
     ) -> Operand {
-        match mint_bound_producer(r) {
+        match mint_bound_producer(r, arena) {
             MintedBox::Plain(o) => o,
             MintedBox::Op(rc) => {
                 let operand = Operand::Op(&rc);
@@ -1411,29 +1330,30 @@ mod tests {
 
     #[test]
     fn same_box_wide_constants_compare_stored_values() {
+        let arena = CompileArena::new();
         let v = i64::MAX - 7;
-        let a = Operand::const_from_value(Value::Int(v));
-        let b = Operand::const_from_value(Value::Int(v));
-        assert!(a.is_small_wide());
-        assert!(b.is_small_wide());
+        let a = Operand::const_from_value_in(Value::Int(v), &arena);
+        let b = Operand::const_from_value_in(Value::Int(v), &arena);
+        assert!(a.const_handle().is_some());
+        assert!(b.const_handle().is_some());
         assert!(a.same_box(&b));
-        assert!(!a.same_box(&Operand::const_from_value(Value::Int(v - 1))));
+        assert!(!a.same_box(&Operand::const_from_value_in(Value::Int(v - 1), &arena)));
 
-        let f1 = Operand::const_from_value(Value::Float(1.25));
-        let f2 = Operand::const_from_value(Value::Float(1.25));
-        assert!(f1.is_small_wide());
+        let f1 = Operand::const_from_value_in(Value::Float(1.25), &arena);
+        let f2 = Operand::const_from_value_in(Value::Float(1.25), &arena);
+        assert!(f1.const_handle().is_some());
         assert!(f1.same_box(&f2));
 
-        let n1 = Operand::const_from_value(Value::Float(f64::NAN));
-        let n2 = Operand::const_from_value(Value::Float(f64::NAN));
+        let n1 = Operand::const_from_value_in(Value::Float(f64::NAN), &arena);
+        let n2 = Operand::const_from_value_in(Value::Float(f64::NAN), &arena);
         assert!(n1.same_box(&n2));
 
         assert!(
-            !Operand::const_from_value(Value::Float(0.0))
-                .same_box(&Operand::const_from_value(Value::Float(-0.0)))
+            !Operand::const_from_value_in(Value::Float(0.0), &arena)
+                .same_box(&Operand::const_from_value_in(Value::Float(-0.0), &arena))
         );
 
-        assert!(!a.same_box(&Operand::const_from_value(Value::Float(1.0))));
+        assert!(!a.same_box(&Operand::const_from_value_in(Value::Float(1.0), &arena)));
         assert!(a.same_box(&a.clone()));
     }
 
@@ -1442,13 +1362,14 @@ mod tests {
     /// operand representation and panics (#9 invariant tripwire).
     #[test]
     fn from_opref_none_and_const_arms() {
-        assert!(Operand::from_opref(OpRef::None).is_none());
+        let arena = CompileArena::new();
+        assert!(Operand::from_opref_in(OpRef::None, &arena).is_none());
         assert_eq!(
-            Operand::from_opref(OpRef::ConstInt(7)).const_value(),
+            Operand::from_opref_in(OpRef::ConstInt(7), &arena).const_value(),
             Some(Value::Int(7))
         );
         assert_eq!(
-            Operand::from_opref(OpRef::ConstFloat(1.5)).const_value(),
+            Operand::from_opref_in(OpRef::ConstFloat(1.5), &arena).const_value(),
             Some(Value::Float(1.5))
         );
     }
@@ -1469,7 +1390,8 @@ mod tests {
     #[test]
     #[should_panic(expected = "position-only")]
     fn from_opref_position_only_panics() {
-        let _ = Operand::from_opref(OpRef::IntOp(3));
+        let arena = CompileArena::new();
+        let _ = Operand::from_opref_in(OpRef::IntOp(3), &arena);
     }
 
     #[test]
@@ -1773,8 +1695,9 @@ mod tests {
     /// without allocating the small values that opencoder.py writes inline.
     #[test]
     fn small_int_is_inline_but_keeps_fresh_object_identity() {
-        let first = Operand::const_(Const::Int(42));
-        let second = Operand::const_(Const::Int(42));
+        let arena = CompileArena::new();
+        let first = Operand::const_in(Const::Int(42), &arena);
+        let second = Operand::const_in(Const::Int(42), &arena);
         assert!(first.is_small_int());
         assert!(second.is_small_int());
         assert_ne!(
@@ -1784,10 +1707,10 @@ mod tests {
         assert_eq!(first, first.clone(), "cloning preserves ConstInt identity");
         assert!(first.same_box(&second), "ConstInt.same_box compares values");
 
-        let edge = Operand::const_(Const::Int(i32::MAX as i64));
-        let outside = Operand::const_(Const::Int(i32::MAX as i64 + 1));
+        let edge = Operand::const_in(Const::Int(i32::MAX as i64), &arena);
+        let outside = Operand::const_in(Const::Int(i32::MAX as i64 + 1), &arena);
         assert!(edge.is_small_int());
-        assert!(outside.is_small_wide());
+        assert!(outside.const_handle().is_some());
 
         // Tagged-word packing: four inline Operand slots stay in 32 B.
         #[cfg(target_pointer_width = "64")]
@@ -1796,17 +1719,18 @@ mod tests {
 
     #[test]
     fn wide_const_keeps_fresh_object_identity_without_rc() {
-        let f1 = Operand::const_(Const::Float(1.5));
-        let f2 = Operand::const_(Const::Float(1.5));
-        assert!(f1.is_small_wide());
-        assert!(f2.is_small_wide());
+        let arena = CompileArena::new();
+        let f1 = Operand::const_in(Const::Float(1.5), &arena);
+        let f2 = Operand::const_in(Const::Float(1.5), &arena);
+        assert!(f1.const_handle().is_some());
+        assert!(f2.const_handle().is_some());
         assert_ne!(f1, f2, "fresh ConstFloat objects have distinct identity");
         assert_eq!(f1, f1.clone(), "cloning preserves ConstFloat identity");
         assert!(f1.same_box(&f2), "ConstFloat.same_box compares bits");
 
-        let p1 = Operand::const_(Const::from_gcref(GcRef(0x1000)));
-        let p2 = Operand::const_(Const::from_gcref(GcRef(0x1000)));
-        assert!(p1.is_small_wide());
+        let p1 = Operand::const_in(Const::from_gcref(GcRef(0x1000)), &arena);
+        let p2 = Operand::const_in(Const::from_gcref(GcRef(0x1000)), &arena);
+        assert!(p1.const_handle().is_some());
         assert_ne!(p1, p2, "fresh ConstPtr objects have distinct identity");
         assert_eq!(p1, p1.clone());
         assert!(p1.same_box(&p2));
@@ -1818,48 +1742,60 @@ mod tests {
 
     #[test]
     fn small_wide_type_bits_follow_slab_index_identity() {
-        let f = Operand::const_(Const::Float(1.5));
-        assert!(f.is_small_wide());
+        let arena = CompileArena::new();
+        let f = Operand::const_in(Const::Float(1.5), &arena);
+        assert!(f.const_handle().is_some());
         assert_eq!(f.type_(), Type::Float);
         f.with_view(|v| assert_eq!(v.type_(), Type::Float));
         assert_eq!(f, f.clone());
-        let rebuilt = Operand::SmallWide(small_wide_index(f.packed));
+        let rebuilt = Operand::from_bound_const(&f.const_handle().expect("arena const"));
         assert_eq!(rebuilt, f);
         assert_eq!(rebuilt.type_(), Type::Float);
-        let f2 = Operand::const_(Const::Float(1.5));
+        let f2 = Operand::const_in(Const::Float(1.5), &arena);
         assert_ne!(f, f2);
+        assert!(f.same_box(&f2));
 
-        let r = Operand::const_(Const::from_gcref(GcRef(0x1000)));
+        let r = Operand::const_in(Const::from_gcref(GcRef(0x1000)), &arena);
         assert_eq!(r.type_(), Type::Ref);
         r.with_view(|v| assert_eq!(v.type_(), Type::Ref));
-        assert_eq!(Operand::SmallWide(small_wide_index(r.packed)), r);
+        assert_eq!(
+            Operand::from_bound_const(&r.const_handle().expect("arena const")),
+            r
+        );
 
-        let n = Operand::const_(Const::Int(i32::MAX as i64 + 1));
-        assert!(n.is_small_wide());
+        let n = Operand::const_in(Const::Int(i32::MAX as i64 + 1), &arena);
+        assert!(n.const_handle().is_some());
         assert_eq!(n.type_(), Type::Int);
         n.with_view(|v| assert_eq!(v.type_(), Type::Int));
-        assert_eq!(Operand::SmallWide(small_wide_index(n.packed)), n);
+        assert_eq!(
+            Operand::from_bound_const(&n.const_handle().expect("arena const")),
+            n
+        );
         assert_eq!(n.const_value(), Some(Value::Int(i32::MAX as i64 + 1)));
     }
 
     #[test]
     fn wide_value_int_float_ref_match_stored_payload() {
-        let i = Operand::const_from_value(Value::Int(i64::MAX - 3));
-        assert!(i.is_small_wide());
+        let arena = CompileArena::new();
+        let i = Operand::const_from_value_in(Value::Int(i64::MAX - 3), &arena);
+        assert!(i.const_handle().is_some());
         assert_eq!(i.const_value(), Some(Value::Int(i64::MAX - 3)));
         assert_eq!(
-            wide_value(small_wide_index(i.packed)),
+            i.const_handle().expect("arena const").value(),
             Value::Int(i64::MAX - 3)
         );
 
-        let f = Operand::const_from_value(Value::Float(-0.0));
+        let f = Operand::const_from_value_in(Value::Float(-0.0), &arena);
         assert_eq!(f.const_value(), Some(Value::Float(-0.0)));
-        assert_eq!(wide_value(small_wide_index(f.packed)), Value::Float(-0.0));
+        assert_eq!(
+            f.const_handle().expect("arena const").value(),
+            Value::Float(-0.0)
+        );
 
-        let r = Operand::const_from_value(Value::Ref(GcRef(0x2000)));
+        let r = Operand::const_from_value_in(Value::Ref(GcRef(0x2000)), &arena);
         assert_eq!(r.const_value(), Some(Value::Ref(GcRef(0x2000))));
         assert_eq!(
-            wide_value(small_wide_index(r.packed)),
+            r.const_handle().expect("arena const").value(),
             Value::Ref(GcRef(0x2000))
         );
     }
@@ -1887,13 +1823,13 @@ mod tests {
     /// null, so recording and decoding it must not mint a forwarding cell.
     #[test]
     fn null_ref_is_inline_and_round_trips() {
-        let null = Operand::from_opref(OpRef::const_ptr(GcRef::NULL));
+        let arena = CompileArena::new();
+        let null = Operand::from_opref_in(OpRef::const_ptr(GcRef::NULL), &arena);
         assert!(null.is_null_ref());
         assert!(null.is_constant());
         assert_eq!(null.type_(), Type::Ref);
         assert_eq!(null.const_value(), Some(Value::Ref(GcRef::NULL)));
         assert_eq!(null.to_opref(), OpRef::const_ptr(GcRef::NULL));
-        let arena = CompileArena::new();
         assert!(null.same_box(&Operand::const_in(Const::from_gcref(GcRef::NULL), &arena)));
 
         #[cfg(target_pointer_width = "64")]
@@ -1958,10 +1894,10 @@ mod tests {
     #[test]
     fn type_const_value_to_opref_match_view_for_each_kind() {
         let arena = CompileArena::new();
-        assert_accessors_match_view(&Operand::const_(Const::Int(42)));
-        assert_accessors_match_view(&Operand::const_(Const::Int(i32::MAX as i64 + 1)));
-        assert_accessors_match_view(&Operand::const_(Const::Float(1.5)));
-        assert_accessors_match_view(&Operand::const_(Const::from_gcref(GcRef(0x1000))));
+        assert_accessors_match_view(&Operand::const_in(Const::Int(42), &arena));
+        assert_accessors_match_view(&Operand::const_in(Const::Int(i32::MAX as i64 + 1), &arena));
+        assert_accessors_match_view(&Operand::const_in(Const::Float(1.5), &arena));
+        assert_accessors_match_view(&Operand::const_in(Const::from_gcref(GcRef(0x1000)), &arena));
         assert_accessors_match_view(&Operand::NullRef);
         assert_accessors_match_view(&Operand::none());
         assert_accessors_match_view(&arena.mint_const(Value::Int(7)));

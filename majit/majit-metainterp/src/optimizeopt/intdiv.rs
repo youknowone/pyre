@@ -177,8 +177,8 @@ mod tests {
     use super::*;
     use majit_ir::OpRef;
 
-    fn input() -> Operand {
-        Operand::bound_from_opref(OpRef::int_op(0))
+    fn input(arena: &CompileArena) -> Operand {
+        Operand::bound_from_opref_in(OpRef::int_op(0), arena)
     }
 
     fn opcodes(operations: &[OpRc]) -> Vec<OpCode> {
@@ -269,8 +269,8 @@ mod tests {
 
     #[test]
     fn test_division_ops_emits_correct_sequence() {
-        let n = input();
         let arena = CompileArena::new();
+        let n = input(&arena);
         let operations = division_operations(&n, 7, false, &arena);
         assert_eq!(
             opcodes(&operations),
@@ -291,8 +291,8 @@ mod tests {
 
     #[test]
     fn test_division_ops_known_nonneg() {
-        let n = input();
         let arena = CompileArena::new();
+        let n = input(&arena);
         let operations = division_operations(&n, 7, true, &arena);
         assert_eq!(
             opcodes(&operations),
@@ -305,8 +305,8 @@ mod tests {
 
     #[test]
     fn test_modulo_ops_emits_correct_sequence() {
-        let n = input();
         let arena = CompileArena::new();
+        let n = input(&arena);
         let operations = modulo_operations(&n, 7, false, &arena);
         assert_eq!(operations.len(), 7);
         assert_eq!(operations[5].opcode, OpCode::IntMul);
@@ -321,8 +321,8 @@ mod tests {
 
     #[test]
     fn test_modulo_ops_known_nonneg() {
-        let n = input();
         let arena = CompileArena::new();
+        let n = input(&arena);
         let operations = modulo_operations(&n, 7, true, &arena);
         assert_eq!(
             opcodes(&operations),

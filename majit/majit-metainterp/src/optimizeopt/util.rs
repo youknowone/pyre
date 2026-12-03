@@ -196,8 +196,9 @@ mod tests {
 
     #[test]
     fn args_eq_distinguishes_non_const_box_identity() {
-        let a = Some(Operand::bound_from_opref(OpRef::int_op(0)));
-        let b = Some(Operand::bound_from_opref(OpRef::int_op(0)));
+        let arena = CompileArena::new();
+        let a = Some(Operand::bound_from_opref_in(OpRef::int_op(0), &arena));
+        let b = Some(Operand::bound_from_opref_in(OpRef::int_op(0), &arena));
         assert!(!args_eq(&[a], &[b]));
     }
 

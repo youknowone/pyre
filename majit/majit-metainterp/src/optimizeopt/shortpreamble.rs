@@ -5036,23 +5036,24 @@ mod tests {
         use majit_ir::ptr_info::PtrInfo;
 
         let descr = majit_ir::descr::make_size_descr(16);
+        let source = CompileArena::new();
 
-        let field = Operand::bound_from_opref(OpRef::int_op(100));
+        let field = Operand::bound_from_opref_in(OpRef::int_op(100), &source);
         let field_rc = field.bound_op().expect("bound op");
         let mut info = PtrInfo::virtual_obj(descr.clone(), None);
         info.setfield(0, field);
 
-        let nested = Operand::bound_from_opref(OpRef::int_op(101));
+        let nested = Operand::bound_from_opref_in(OpRef::int_op(101), &source);
         let nested_rc = nested.bound_op().expect("bound op");
         let mut nested_info = PtrInfo::virtual_obj(descr.clone(), None);
         nested_info.setfield(0, nested);
-        let mid = Operand::bound_from_opref(OpRef::int_op(102));
+        let mid = Operand::bound_from_opref_in(OpRef::int_op(102), &source);
         let mid_rc = mid.bound_op().expect("bound op");
         mid.set_forwarded_info(OpInfo::ptr(nested_info));
         let mut outer = PtrInfo::virtual_obj(descr.clone(), None);
         outer.setfield(0, mid);
 
-        let owner = Operand::bound_from_opref(OpRef::int_op(103));
+        let owner = Operand::bound_from_opref_in(OpRef::int_op(103), &source);
         let owner_rc = owner.bound_op().expect("bound op");
         let mut cyclic = PtrInfo::virtual_obj(descr, None);
         cyclic.setfield(0, owner.clone());

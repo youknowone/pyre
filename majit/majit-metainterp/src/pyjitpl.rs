@@ -33649,7 +33649,7 @@ mod tests {
         guard.setfailargs(
             [renamed[2]]
                 .into_iter()
-                .map(majit_ir::operand::Operand::bound_from_opref)
+                .map(|a| majit_ir::operand::Operand::bound_from_opref_in(a, &arena))
                 .collect(),
         );
         let (inputargs, ops) = densify_root_loop_inputargs(&renamed, &[guard]);
@@ -38449,10 +38449,13 @@ mod loop_side_table_tests {
 mod closing_jump_fixes_label_slots_tests {
     use super::*;
     use majit_ir::operand::Operand;
-    use majit_ir::{Op, OpRef, Type};
+    use majit_ir::{CompileArena, Op, OpRef, Type};
 
-    fn op(opcode: OpCode, args: &[OpRef]) -> majit_ir::OpRc {
-        let args: Vec<Operand> = args.iter().map(|a| Operand::bound_from_opref(*a)).collect();
+    fn op(opcode: OpCode, args: &[OpRef], arena: &CompileArena) -> majit_ir::OpRc {
+        let args: Vec<Operand> = args
+            .iter()
+            .map(|a| Operand::bound_from_opref_in(*a, arena))
+            .collect();
         OpRc::new(Op::new(opcode, &args))
     }
 
@@ -38464,9 +38467,10 @@ mod closing_jump_fixes_label_slots_tests {
 
     #[test]
     fn a_constant_against_a_declared_box_is_the_specializing_shape() {
+        let arena = CompileArena::new();
         let ops = vec![
-            op(OpCode::Label, &[boxed(1), boxed(2)]),
-            op(OpCode::Jump, &[boxed(1), OpRef::ConstInt(605)]),
+            op(OpCode::Label, &[boxed(1), boxed(2)], &arena),
+            op(OpCode::Jump, &[boxed(1), OpRef::ConstInt(605)], &arena),
         ];
         assert!(
             MetaInterp::<()>::closing_jump_fixes_label_slots(&ops),
@@ -38480,9 +38484,10 @@ mod closing_jump_fixes_label_slots_tests {
     /// would cost bridges for nothing.
     #[test]
     fn a_jump_that_returns_every_slot_unchanged_is_a_general_entry() {
+        let arena = CompileArena::new();
         let ops = vec![
-            op(OpCode::Label, &[boxed(1), boxed(2)]),
-            op(OpCode::Jump, &[boxed(1), boxed(2)]),
+            op(OpCode::Label, &[boxed(1), boxed(2)], &arena),
+            op(OpCode::Jump, &[boxed(1), boxed(2)], &arena),
         ];
         assert!(!MetaInterp::<()>::closing_jump_fixes_label_slots(&ops));
     }
@@ -38492,9 +38497,10 @@ mod closing_jump_fixes_label_slots_tests {
     /// constant back adds nothing.
     #[test]
     fn a_constant_the_label_itself_declares_is_not_this_defect() {
+        let arena = CompileArena::new();
         let ops = vec![
-            op(OpCode::Label, &[boxed(1), OpRef::ConstInt(605)]),
-            op(OpCode::Jump, &[boxed(1), OpRef::ConstInt(605)]),
+            op(OpCode::Label, &[boxed(1), OpRef::ConstInt(605)], &arena),
+            op(OpCode::Jump, &[boxed(1), OpRef::ConstInt(605)], &arena),
         ];
         assert!(!MetaInterp::<()>::closing_jump_fixes_label_slots(&ops));
     }
@@ -38502,10 +38508,12 @@ mod closing_jump_fixes_label_slots_tests {
     /// Without a back edge there is no loop to speak about.
     #[test]
     fn an_op_list_without_a_closing_jump_answers_no() {
+        let arena = CompileArena::new();
         assert!(!MetaInterp::<()>::closing_jump_fixes_label_slots(&[]));
         assert!(!MetaInterp::<()>::closing_jump_fixes_label_slots(&[op(
             OpCode::Label,
-            &[boxed(1)]
+            &[boxed(1)],
+            &arena
         )]));
     }
 
@@ -38515,13 +38523,16 @@ mod closing_jump_fixes_label_slots_tests {
     /// JUMP alone is what lets the check sit ahead of the token.
     #[test]
     fn a_jump_with_no_label_yet_answers_from_the_jump_alone() {
+        let arena = CompileArena::new();
         assert!(MetaInterp::<()>::closing_jump_fixes_label_slots(&[op(
             OpCode::Jump,
-            &[boxed(1), OpRef::ConstInt(605)]
+            &[boxed(1), OpRef::ConstInt(605)],
+            &arena
         )]));
         assert!(!MetaInterp::<()>::closing_jump_fixes_label_slots(&[op(
             OpCode::Jump,
-            &[boxed(1), boxed(2)]
+            &[boxed(1), boxed(2)],
+            &arena
         )]));
     }
 }

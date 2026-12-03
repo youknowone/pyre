@@ -382,14 +382,15 @@ mod tests {
     #[test]
     fn adopt_ptr_info_owns_nested_and_cyclic_boxes() {
         let arena = CompileArena::new();
+        let source = CompileArena::new();
         let descr = make_size_descr(16);
 
-        let inner = Operand::bound_from_opref(OpRef::int_op(1));
+        let inner = Operand::bound_from_opref_in(OpRef::int_op(1), &source);
         let inner_rc = inner.bound_op().expect("bound op");
         let mut inner_info = PtrInfo::virtual_obj(descr.clone(), None);
         inner_info.setfield(0, inner);
 
-        let mid = Operand::bound_from_opref(OpRef::int_op(2));
+        let mid = Operand::bound_from_opref_in(OpRef::int_op(2), &source);
         let mid_rc = mid.bound_op().expect("bound op");
         mid.set_forwarded_info(OpInfo::ptr(inner_info));
 
@@ -399,7 +400,7 @@ mod tests {
         assert!(arena.holds_op(&mid_rc));
         assert!(arena.holds_op(&inner_rc));
 
-        let owner = Operand::bound_from_opref(OpRef::int_op(3));
+        let owner = Operand::bound_from_opref_in(OpRef::int_op(3), &source);
         let owner_rc = owner.bound_op().expect("bound op");
         let mut cyclic = PtrInfo::virtual_obj(descr, None);
         cyclic.setfield(0, owner.clone());
@@ -411,11 +412,12 @@ mod tests {
     #[test]
     fn adopt_closure_owns_arg_forwarded_and_self_cycle() {
         let arena = CompileArena::new();
+        let source = CompileArena::new();
 
-        let third = Operand::bound_from_opref(OpRef::int_op(3));
+        let third = Operand::bound_from_opref_in(OpRef::int_op(3), &source);
         let third_rc = third.bound_op().expect("bound op");
 
-        let mid = Operand::bound_from_opref(OpRef::int_op(2));
+        let mid = Operand::bound_from_opref_in(OpRef::int_op(2), &source);
         let mid_rc = mid.bound_op().expect("bound op");
         mid.set_forwarded_op(&third_rc);
 
@@ -436,11 +438,12 @@ mod tests {
     #[test]
     fn adopt_closure_does_not_duplicate_held_producers() {
         let arena = CompileArena::new();
+        let source = CompileArena::new();
 
-        let third = Operand::bound_from_opref(OpRef::int_op(3));
+        let third = Operand::bound_from_opref_in(OpRef::int_op(3), &source);
         let third_rc = third.bound_op().expect("bound op");
 
-        let mid = Operand::bound_from_opref(OpRef::int_op(2));
+        let mid = Operand::bound_from_opref_in(OpRef::int_op(2), &source);
         let mid_rc = mid.bound_op().expect("bound op");
         mid.set_forwarded_op(&third_rc);
 

@@ -3267,7 +3267,7 @@ mod tests {
         );
         replay.pos().set(OpRef::int_op(88));
         let pop = PreambleOp {
-            op: majit_ir::operand::Operand::bound_from_opref(OpRef::int_op(88)),
+            op: majit_ir::operand::Operand::bound_from_opref_in(OpRef::int_op(88), &arena),
             invented_name: false,
             preamble_op: OpRc::new(replay),
             same_as_source: None,
@@ -3290,6 +3290,7 @@ mod tests {
 
     #[test]
     fn test_all_items_exposes_preamble_source_box() {
+        let arena = CompileArena::new();
         let descr: DescrRef = Arc::new(TestDescr);
         let mut info = PtrInfo::instance(Some(descr), None);
         let replay = Op::new(
@@ -3300,7 +3301,7 @@ mod tests {
             )],
         );
         let pop = PreambleOp {
-            op: majit_ir::operand::Operand::bound_from_opref(OpRef::int_op(88)),
+            op: majit_ir::operand::Operand::bound_from_opref_in(OpRef::int_op(88), &arena),
             invented_name: false,
             preamble_op: OpRc::new(replay),
             same_as_source: None,
