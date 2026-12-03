@@ -5030,7 +5030,7 @@ mod tests {
         );
     }
 
-    use majit_ir::forwarding::{ForwardingHost, bound_operand_from_opref as rb};
+    use majit_ir::forwarding::{ForwardingHost, bound_operand_from_opref};
 
     #[derive(Debug)]
     struct TestPlainCallDescr {
@@ -5068,8 +5068,11 @@ mod tests {
         }
     }
 
-    fn mk_op(opcode: OpCode, args: &[OpRef], pos: u32) -> majit_ir::OpRc {
-        let bx: Vec<Operand> = args.iter().map(|a| rb(*a)).collect();
+    fn mk_op(opcode: OpCode, args: &[OpRef], pos: u32, arena: &CompileArena) -> majit_ir::OpRc {
+        let bx: Vec<Operand> = args
+            .iter()
+            .map(|a| bound_operand_from_opref(*a, arena))
+            .collect();
         let op = Op::new(opcode, &bx);
         op.pos().set(OpRef::op_typed(pos, opcode.result_type()));
         OpRc::new(op)
@@ -5077,7 +5080,7 @@ mod tests {
 
     /// `rewrite.py` `gen_initialize_tid`: `GcStore` of the constant tid at
     /// offset `-GcHeader::SIZE`, width one word.
-    fn gc_store_initialize_tid(obj: OpRef, tid: i64) -> majit_ir::OpRc {
+    fn gc_store_initialize_tid(obj: OpRef, tid: i64, arena: &CompileArena) -> majit_ir::OpRc {
         mk_op(
             OpCode::GcStore,
             &[
@@ -5087,6 +5090,7 @@ mod tests {
                 OpRef::const_int(std::mem::size_of::<usize>() as i64),
             ],
             OpRef::NONE.raw(),
+            arena,
         )
     }
 
@@ -5277,6 +5281,7 @@ mod tests {
 
     #[test]
     fn compile_loop_records_token_inputarg_types() {
+        let arena = CompileArena::new();
         let mut backend = DynasmBackend::new();
         // `compile.py make_and_attach_done_descrs` parity:
         // FINISH emission stamps the cpu-attached singleton Arc into
@@ -5292,6 +5297,7 @@ mod tests {
             OpCode::Finish,
             &[OpRef::input_arg_ref(0), OpRef::input_arg_int(1)],
             OpRef::NONE.raw(),
+            &arena,
         )];
 
         let token = JitCellToken::new(1499);
@@ -5303,6 +5309,7 @@ mod tests {
 
     #[test]
     fn compile_loop_accepts_nonzero_inputarg_indices() {
+        let arena = CompileArena::new();
         let mut backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
         let inputargs = vec![InputArg::new_int_rc(10), InputArg::new_int_rc(20)];
@@ -5311,8 +5318,14 @@ mod tests {
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(10), OpRef::input_arg_int(20)],
                 30,
+                &arena,
             ),
-            mk_op(OpCode::Finish, &[OpRef::int_op(30)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::int_op(30)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(1500);
@@ -5333,6 +5346,8 @@ mod tests {
     /// drop returns both the depth and the walked-root count to baseline.
     #[test]
     fn gc_guard_failure_owner_root_returns_to_baseline() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         install_test_libc_jitframe_tracer();
         let mut gc = MiniMarkGC::new();
         let mut backend = DynasmBackend::new();
@@ -5345,13 +5360,24 @@ mod tests {
             OpCode::GuardTrue,
             &[OpRef::input_arg_int(0)],
             OpRef::NONE.raw(),
+            &arena,
         );
         guard.set_fail_arg_types(vec![Type::Int]);
         guard.setfailargs(vec![rb(OpRef::input_arg_int(0))].into());
         let ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_int(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_int(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             guard,
-            mk_op(OpCode::Finish, &[OpRef::const_int(1)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::const_int(1)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
         let token = JitCellToken::new(1620);
         rebind_trace_arg_boxes(&inputargs, &ops);
@@ -5373,24 +5399,37 @@ mod tests {
     /// `LibcJitFrame`.
     #[test]
     fn raw_fail_path_mints_deadframe_from_owner_root_without_ranframe() {
-        fn failing_guard_ops() -> (Vec<InputArgRc>, Vec<OpRc>) {
+        fn failing_guard_ops(arena: &CompileArena) -> (Vec<InputArgRc>, Vec<OpRc>) {
+            let rb = |r| bound_operand_from_opref(r, arena);
             let inputargs = vec![InputArg::new_int_rc(0)];
             let guard = mk_op(
                 OpCode::GuardTrue,
                 &[OpRef::input_arg_int(0)],
                 OpRef::NONE.raw(),
+                arena,
             );
             guard.set_fail_arg_types(vec![Type::Int]);
             guard.setfailargs(vec![rb(OpRef::input_arg_int(0))].into());
             let ops = vec![
-                mk_op(OpCode::Label, &[OpRef::input_arg_int(0)], OpRef::NONE.raw()),
+                mk_op(
+                    OpCode::Label,
+                    &[OpRef::input_arg_int(0)],
+                    OpRef::NONE.raw(),
+                    arena,
+                ),
                 guard,
-                mk_op(OpCode::Finish, &[OpRef::const_int(1)], OpRef::NONE.raw()),
+                mk_op(
+                    OpCode::Finish,
+                    &[OpRef::const_int(1)],
+                    OpRef::NONE.raw(),
+                    arena,
+                ),
             ];
             rebind_trace_arg_boxes(&inputargs, &ops);
             (inputargs, ops)
         }
 
+        let arena = CompileArena::new();
         install_test_libc_jitframe_tracer();
         let mut gc = MiniMarkGC::new();
         let mut backend = DynasmBackend::new();
@@ -5398,7 +5437,7 @@ mod tests {
         register_jitframe_type(&mut gc);
         backend.set_gc_allocator(Box::new(gc));
 
-        let (inputargs, ops) = failing_guard_ops();
+        let (inputargs, ops) = failing_guard_ops(&arena);
         let token = JitCellToken::new(1625);
         backend.compile_loop(&inputargs, &ops, &token).unwrap();
 
@@ -5443,7 +5482,7 @@ mod tests {
 
         let mut host = DynasmBackend::new();
         host.attach_default_test_descrs();
-        let (inputargs, ops) = failing_guard_ops();
+        let (inputargs, ops) = failing_guard_ops(&arena);
         let host_token = JitCellToken::new(1626);
         host.compile_loop(&inputargs, &ops, &host_token).unwrap();
         let host_baseline = walked_root_count();
@@ -5470,6 +5509,7 @@ mod tests {
         // only `INT_MUL` would run. Both inputs stay live across the
         // high multiply, which clobbers EAX and EDX.
         fn product(a: i64, b: i64) -> i64 {
+            let arena = CompileArena::new();
             let mut backend = DynasmBackend::new();
             backend.attach_default_test_descrs();
             let ops = vec![
@@ -5477,16 +5517,19 @@ mod tests {
                     OpCode::UintMulHigh,
                     &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                     2,
+                    &arena,
                 ),
                 mk_op(
                     OpCode::IntMul,
                     &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                     3,
+                    &arena,
                 ),
                 mk_op(
                     OpCode::Finish,
                     &[OpRef::int_op(3), OpRef::int_op(2)],
                     OpRef::NONE.raw(),
+                    &arena,
                 ),
             ];
             let token = JitCellToken::new(1501);
@@ -5507,6 +5550,7 @@ mod tests {
 
     #[test]
     fn test_gc_alloc_and_init_with_configured_runtime() {
+        let arena = CompileArena::new();
         install_test_libc_jitframe_tracer();
         let mut gc = MiniMarkGC::new();
         gc.register_type(TypeInfo::simple(16));
@@ -5519,7 +5563,12 @@ mod tests {
 
         let inputargs = vec![];
         let ops = vec![
-            mk_op(OpCode::CallMallocNursery, &[OpRef::const_int(32_i64)], 0),
+            mk_op(
+                OpCode::CallMallocNursery,
+                &[OpRef::const_int(32_i64)],
+                0,
+                &arena,
+            ),
             mk_op(
                 OpCode::GcStore,
                 &[
@@ -5529,6 +5578,7 @@ mod tests {
                     OpRef::const_int(8_i64),
                 ],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             mk_op(
                 OpCode::GcStore,
@@ -5539,6 +5589,7 @@ mod tests {
                     OpRef::const_int(8_i64),
                 ],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             mk_op(
                 OpCode::GcStore,
@@ -5549,8 +5600,14 @@ mod tests {
                     OpRef::const_int(8_i64),
                 ],
                 OpRef::NONE.raw(),
+                &arena,
             ),
-            mk_op(OpCode::Finish, &[OpRef::ref_op(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::ref_op(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(1500);
@@ -5622,6 +5679,7 @@ mod tests {
 
     #[test]
     fn test_gc_varsize_alloc_and_length_init_with_configured_runtime() {
+        let arena = CompileArena::new();
         install_test_libc_jitframe_tracer();
         let mut gc = MiniMarkGC::with_config(GcConfig {
             nursery_size: 1 << 20,
@@ -5643,6 +5701,7 @@ mod tests {
                 OpRef::input_arg_int(0),
             ],
             1,
+            &arena,
         );
         alloc.setdescr(Arc::new(SimpleArrayDescr::new(
             0,
@@ -5653,7 +5712,12 @@ mod tests {
         )));
         let inputargs = vec![InputArg::new_int_rc(0)];
         let ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_int(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_int(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             alloc,
             mk_op(
                 OpCode::GcStore,
@@ -5664,8 +5728,14 @@ mod tests {
                     OpRef::const_int(8_i64), // length-store width
                 ],
                 OpRef::NONE.raw(),
+                &arena,
             ),
-            mk_op(OpCode::Finish, &[OpRef::ref_op(1)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::ref_op(1)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(1501);
@@ -5692,6 +5762,7 @@ mod tests {
 
     #[test]
     fn test_collecting_alloc_preserves_initialized_header_and_payload() {
+        let arena = CompileArena::new();
         install_test_libc_jitframe_tracer();
         let mut gc = MiniMarkGC::with_config(GcConfig {
             nursery_size: 96,
@@ -5708,8 +5779,13 @@ mod tests {
 
         let inputargs = vec![];
         let ops = vec![
-            mk_op(OpCode::CallMallocNursery, &[OpRef::const_int(32_i64)], 0),
-            gc_store_initialize_tid(OpRef::ref_op(0), tid as i64),
+            mk_op(
+                OpCode::CallMallocNursery,
+                &[OpRef::const_int(32_i64)],
+                0,
+                &arena,
+            ),
+            gc_store_initialize_tid(OpRef::ref_op(0), tid as i64, &arena),
             mk_op(
                 OpCode::GcStore,
                 &[
@@ -5719,6 +5795,7 @@ mod tests {
                     OpRef::const_int(8_i64),
                 ],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             mk_op(
                 OpCode::GcStore,
@@ -5729,13 +5806,29 @@ mod tests {
                     OpRef::const_int(8_i64),
                 ],
                 OpRef::NONE.raw(),
+                &arena,
             ),
-            mk_op(OpCode::CallMallocNursery, &[OpRef::const_int(32_i64)], 1),
-            gc_store_initialize_tid(OpRef::ref_op(1), tid as i64),
-            mk_op(OpCode::CallMallocNursery, &[OpRef::const_int(32_i64)], 2),
-            gc_store_initialize_tid(OpRef::ref_op(2), tid as i64),
-            mk_op(OpCode::CallMallocNursery, &[OpRef::const_int(32_i64)], 3),
-            gc_store_initialize_tid(OpRef::ref_op(3), tid as i64),
+            mk_op(
+                OpCode::CallMallocNursery,
+                &[OpRef::const_int(32_i64)],
+                1,
+                &arena,
+            ),
+            gc_store_initialize_tid(OpRef::ref_op(1), tid as i64, &arena),
+            mk_op(
+                OpCode::CallMallocNursery,
+                &[OpRef::const_int(32_i64)],
+                2,
+                &arena,
+            ),
+            gc_store_initialize_tid(OpRef::ref_op(2), tid as i64, &arena),
+            mk_op(
+                OpCode::CallMallocNursery,
+                &[OpRef::const_int(32_i64)],
+                3,
+                &arena,
+            ),
+            gc_store_initialize_tid(OpRef::ref_op(3), tid as i64, &arena),
             mk_op(
                 OpCode::Finish,
                 &[
@@ -5745,6 +5838,7 @@ mod tests {
                     OpRef::ref_op(3),
                 ],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
 
@@ -5763,6 +5857,7 @@ mod tests {
     #[test]
     #[cfg(target_arch = "aarch64")]
     fn test_varsize_frame_fastpath_does_not_overlap_previous_object_payload() {
+        let arena = CompileArena::new();
         let mut gc = MiniMarkGC::new();
         gc.register_type(TypeInfo::simple(24));
 
@@ -5773,7 +5868,12 @@ mod tests {
 
         let inputargs = vec![InputArg::new_int_rc(0)];
         let ops = vec![
-            mk_op(OpCode::CallMallocNursery, &[OpRef::const_int(32_i64)], 0),
+            mk_op(
+                OpCode::CallMallocNursery,
+                &[OpRef::const_int(32_i64)],
+                0,
+                &arena,
+            ),
             mk_op(
                 OpCode::GcStore,
                 &[
@@ -5783,6 +5883,7 @@ mod tests {
                     OpRef::const_int(8_i64),
                 ],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             mk_op(
                 OpCode::GcStore,
@@ -5793,6 +5894,7 @@ mod tests {
                     OpRef::const_int(8_i64),
                 ],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             mk_op(
                 OpCode::GcStore,
@@ -5803,11 +5905,13 @@ mod tests {
                     OpRef::const_int(8_i64),
                 ],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             mk_op(
                 OpCode::CallMallocNurseryVarsizeFrame,
                 &[OpRef::input_arg_int(0)],
                 1,
+                &arena,
             ),
             mk_op(
                 OpCode::GcStore,
@@ -5818,8 +5922,14 @@ mod tests {
                     OpRef::const_int(8_i64),
                 ],
                 OpRef::NONE.raw(),
+                &arena,
             ),
-            mk_op(OpCode::Finish, &[OpRef::ref_op(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::ref_op(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(1502);
@@ -5835,6 +5945,7 @@ mod tests {
     #[test]
     #[cfg(target_arch = "aarch64")]
     fn test_varsize_frame_gcstore_round_trips_first_user_slot() {
+        let arena = CompileArena::new();
         install_test_libc_jitframe_tracer();
         let mut gc = MiniMarkGC::with_config(GcConfig {
             nursery_size: 1 << 20,
@@ -5853,11 +5964,12 @@ mod tests {
         // Size must be a register box; Const becomes Imm and panics.
         // SameAsI at result pos 0 (existing results stay 1 and 2).
         let ops = vec![
-            mk_op(OpCode::SameAsI, &[OpRef::const_int(264)], 0),
+            mk_op(OpCode::SameAsI, &[OpRef::const_int(264)], 0, &arena),
             mk_op(
                 OpCode::CallMallocNurseryVarsizeFrame,
                 &[OpRef::int_op(0)],
                 1,
+                &arena,
             ),
             mk_op(
                 OpCode::GcStore,
@@ -5868,6 +5980,7 @@ mod tests {
                     OpRef::const_int(8_i64),
                 ],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             mk_op(
                 OpCode::GcLoadR,
@@ -5877,8 +5990,14 @@ mod tests {
                     OpRef::const_int(8_i64),
                 ],
                 2,
+                &arena,
             ),
-            mk_op(OpCode::Finish, &[OpRef::ref_op(2)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::ref_op(2)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
 
         let token = JitCellToken::new(1503);
@@ -5896,6 +6015,8 @@ mod tests {
     #[test]
     #[cfg(target_arch = "x86_64")]
     fn test_guard_nonnull_class_null_and_wrong_class_reach_the_bridge() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut gc = MiniMarkGC::with_config(GcConfig {
             nursery_size: 1 << 20,
             large_object_threshold: 1 << 20,
@@ -5929,15 +6050,22 @@ mod tests {
                 OpRef::const_int(payload_vtable as i64),
             ],
             OpRef::NONE.raw(),
+            &arena,
         );
         guard.setfailargs(vec![rb(OpRef::input_arg_ref(0))].into());
         let ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_ref(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_ref(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             guard,
             mk_op(
                 OpCode::Finish,
                 &[OpRef::input_arg_ref(0)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
         rebind_trace_arg_boxes(&inputargs, &ops);
@@ -5955,11 +6083,17 @@ mod tests {
         assert_ne!(guard_descr.as_fail_descr().unwrap().adr_jump_offset(), 0);
 
         let bridge_ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_ref(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_ref(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             mk_op(
                 OpCode::Finish,
                 &[OpRef::input_arg_ref(0)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
         for ia in &inputargs {
@@ -5990,6 +6124,8 @@ mod tests {
     #[test]
     #[cfg(target_arch = "aarch64")]
     fn test_bridge_materializes_register_ref_inputs_for_resolve_opref_ops() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut gc = MiniMarkGC::with_config(GcConfig {
             nursery_size: 1 << 20,
             large_object_threshold: 1 << 20,
@@ -6022,15 +6158,22 @@ mod tests {
                 OpRef::const_int(wrong_vtable as i64),
             ],
             OpRef::NONE.raw(),
+            &arena,
         );
         guard.setfailargs(vec![rb(OpRef::input_arg_ref(0))].into());
         let ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_ref(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_ref(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             guard,
             mk_op(
                 OpCode::Finish,
                 &[OpRef::input_arg_ref(0)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
         rebind_trace_arg_boxes(&inputargs, &ops);
@@ -6050,12 +6193,23 @@ mod tests {
                 OpRef::const_int(return_ref_passthrough as *const () as usize as i64),
             ],
             1,
+            &arena,
         );
         bridge_value.setdescr(make_plain_call_descr(vec![], Type::Ref));
         let bridge_ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_ref(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_ref(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             bridge_value,
-            mk_op(OpCode::Finish, &[OpRef::ref_op(1)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::ref_op(1)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
         rebind_trace_arg_boxes(&inputargs, &bridge_ops);
         backend
@@ -6075,6 +6229,8 @@ mod tests {
     #[test]
     #[cfg(target_arch = "aarch64")]
     fn test_bridge_materializes_two_register_ref_inputs_before_unused_raw_load() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut gc = MiniMarkGC::with_config(GcConfig {
             nursery_size: 1 << 20,
             large_object_threshold: 1 << 20,
@@ -6114,6 +6270,7 @@ mod tests {
                 OpRef::const_int(wrong_vtable as i64),
             ],
             OpRef::NONE.raw(),
+            &arena,
         );
         guard.setfailargs(vec![rb(OpRef::input_arg_ref(0)), rb(OpRef::input_arg_ref(1))].into());
         let ops = vec![
@@ -6121,12 +6278,14 @@ mod tests {
                 OpCode::Label,
                 &[OpRef::input_arg_ref(0), OpRef::input_arg_ref(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             guard,
             mk_op(
                 OpCode::Finish,
                 &[OpRef::input_arg_ref(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
         rebind_trace_arg_boxes(&inputargs, &ops);
@@ -6144,19 +6303,21 @@ mod tests {
 
         let field_descr: DescrRef =
             Arc::new(majit_ir::SimpleFieldDescr::new(0, 16, 8, Type::Int, false));
-        let getfield = mk_op(OpCode::GetfieldRawI, &[OpRef::input_arg_ref(0)], 2);
+        let getfield = mk_op(OpCode::GetfieldRawI, &[OpRef::input_arg_ref(0)], 2, &arena);
         getfield.setdescr(field_descr);
         let bridge_ops = vec![
             mk_op(
                 OpCode::Label,
                 &[OpRef::input_arg_ref(0), OpRef::input_arg_ref(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             getfield,
             mk_op(
                 OpCode::Finish,
                 &[OpRef::input_arg_ref(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
         rebind_trace_arg_boxes(&inputargs, &bridge_ops);
@@ -6204,6 +6365,7 @@ mod tests {
     /// deliberately NOT equal to `i1`.
     #[test]
     fn test_cond_call_value_passes_a_register_resident_op_result_argument() {
+        let arena = CompileArena::new();
         let mut backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
 
@@ -6218,6 +6380,7 @@ mod tests {
                 OpRef::int_op(2),
             ],
             3,
+            &arena,
         );
         cond_call.setdescr(make_plain_call_descr(vec![Type::Int], Type::Int));
 
@@ -6226,12 +6389,14 @@ mod tests {
                 OpCode::Label,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             // i2 = i1 + i1, an op result distinct from every inputarg value.
             mk_op(
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(1), OpRef::input_arg_int(1)],
                 2,
+                &arena,
             ),
             cond_call,
             // Naming i2 again keeps it live across the cond-call.
@@ -6239,6 +6404,7 @@ mod tests {
                 OpCode::Finish,
                 &[OpRef::int_op(3), OpRef::int_op(2)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
 
@@ -6257,6 +6423,7 @@ mod tests {
     /// is not shared with a parallel test.
     #[test]
     fn test_cond_call_value_i_hit_and_miss() {
+        let arena = CompileArena::new();
         let mut backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
 
@@ -6267,6 +6434,7 @@ mod tests {
             OpCode::CondCallValueI,
             &[OpRef::int_op(2), helper, OpRef::input_arg_int(1)],
             3,
+            &arena,
         );
         hit.setdescr(make_plain_call_descr(vec![Type::Int], Type::Int));
         let hit_ops = vec![
@@ -6274,17 +6442,20 @@ mod tests {
                 OpCode::Label,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             mk_op(
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(0)],
                 2,
+                &arena,
             ),
             hit,
             mk_op(
                 OpCode::Finish,
                 &[OpRef::int_op(3), OpRef::int_op(2)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
         let hit_token = JitCellToken::new(1620);
@@ -6308,6 +6479,7 @@ mod tests {
             OpCode::CondCallValueI,
             &[OpRef::input_arg_int(0), helper, OpRef::int_op(2)],
             3,
+            &arena,
         );
         miss.setdescr(make_plain_call_descr(vec![Type::Int], Type::Int));
         let miss_ops = vec![
@@ -6315,17 +6487,20 @@ mod tests {
                 OpCode::Label,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             mk_op(
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(1), OpRef::input_arg_int(1)],
                 2,
+                &arena,
             ),
             miss,
             mk_op(
                 OpCode::Finish,
                 &[OpRef::int_op(3), OpRef::int_op(2)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
         let miss_token = JitCellToken::new(1621);
@@ -6344,6 +6519,7 @@ mod tests {
     /// MISS: null ref, helper called once, result is the helper word.
     #[test]
     fn test_cond_call_value_r_hit_and_miss() {
+        let arena = CompileArena::new();
         let inputargs = vec![InputArg::new_ref_rc(0), InputArg::new_ref_rc(1)];
         let helper = OpRef::const_int(cond_call_value_r_helper as *const () as usize as i64);
 
@@ -6353,6 +6529,7 @@ mod tests {
             OpCode::CondCallValueR,
             &[OpRef::input_arg_ref(0), helper, OpRef::input_arg_ref(1)],
             2,
+            &arena,
         );
         hit.setdescr(make_plain_call_descr(vec![Type::Ref], Type::Ref));
         let hit_ops = vec![
@@ -6360,12 +6537,14 @@ mod tests {
                 OpCode::Label,
                 &[OpRef::input_arg_ref(0), OpRef::input_arg_ref(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             hit,
             mk_op(
                 OpCode::Finish,
                 &[OpRef::ref_op(2), OpRef::input_arg_ref(0)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
         let hit_token = JitCellToken::new(1622);
@@ -6391,6 +6570,7 @@ mod tests {
             OpCode::CondCallValueR,
             &[OpRef::input_arg_ref(0), helper, OpRef::input_arg_ref(1)],
             2,
+            &arena,
         );
         miss.setdescr(make_plain_call_descr(vec![Type::Ref], Type::Ref));
         let miss_ops = vec![
@@ -6398,9 +6578,15 @@ mod tests {
                 OpCode::Label,
                 &[OpRef::input_arg_ref(0), OpRef::input_arg_ref(1)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
             miss,
-            mk_op(OpCode::Finish, &[OpRef::ref_op(2)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::ref_op(2)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
         let miss_token = JitCellToken::new(1623);
         rebind_trace_arg_boxes(&inputargs, &miss_ops);
@@ -6416,6 +6602,7 @@ mod tests {
 
     #[test]
     fn test_label_uses_absolute_jitframe_input_slots_for_resolve_opref_ops() {
+        let arena = CompileArena::new();
         let mut gc = MiniMarkGC::with_config(GcConfig {
             nursery_size: 1 << 20,
             large_object_threshold: 1 << 20,
@@ -6444,12 +6631,23 @@ mod tests {
                 OpRef::const_int(return_ref_passthrough as *const () as usize as i64),
             ],
             1,
+            &arena,
         );
         passthrough.setdescr(make_plain_call_descr(vec![], Type::Ref));
         let ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_ref(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_ref(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             passthrough,
-            mk_op(OpCode::Finish, &[OpRef::ref_op(1)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::ref_op(1)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
         rebind_trace_arg_boxes(&inputargs, &ops);
         backend.compile_loop(&inputargs, &ops, &token).unwrap();
@@ -6462,6 +6660,7 @@ mod tests {
     #[test]
     #[cfg(target_arch = "aarch64")]
     fn test_plain_call_returns_fresh_gc_ref_without_call_assembler() {
+        let arena = CompileArena::new();
         install_test_libc_jitframe_tracer();
         let mut gc = MiniMarkGC::with_config(GcConfig {
             nursery_size: 96,
@@ -6485,11 +6684,17 @@ mod tests {
                 alloc_marked_ref as *const () as usize as i64,
             )],
             0,
+            &arena,
         );
         plain_call.setdescr(make_plain_call_descr(vec![], Type::Ref));
         let ops = vec![
             plain_call,
-            mk_op(OpCode::Finish, &[OpRef::ref_op(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::ref_op(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
         let token = JitCellToken::new(1612);
         rebind_trace_arg_boxes(&[], &ops);
@@ -6507,6 +6712,7 @@ mod tests {
     #[test]
     #[cfg(target_arch = "aarch64")]
     fn test_plain_call_preserves_ref_result_across_collecting_helper_call() {
+        let arena = CompileArena::new();
         install_test_libc_jitframe_tracer();
         let mut gc = MiniMarkGC::with_config(GcConfig {
             nursery_size: 96,
@@ -6530,11 +6736,17 @@ mod tests {
                 alloc_marked_ref_collecting as *const () as usize as i64,
             )],
             0,
+            &arena,
         );
         plain_call.setdescr(make_plain_call_descr(vec![], Type::Ref));
         let ops = vec![
             plain_call,
-            mk_op(OpCode::Finish, &[OpRef::ref_op(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Finish,
+                &[OpRef::ref_op(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
         ];
         let token = JitCellToken::new(1613);
         rebind_trace_arg_boxes(&[], &ops);
@@ -6555,6 +6767,7 @@ mod tests {
     /// may still name the corpse. Slot 0 is the moved input ref.
     #[test]
     fn test_raw_done_ref_returns_moved_object_after_minor_collection() {
+        let arena = CompileArena::new();
         install_test_libc_jitframe_tracer();
         let mut gc = MiniMarkGC::with_config(GcConfig {
             nursery_size: 160,
@@ -6582,15 +6795,22 @@ mod tests {
                 collect_nursery_via_dynasm_gc as *const () as usize as i64,
             )],
             OpRef::NONE.raw(),
+            &arena,
         );
         collect.setdescr(make_plain_call_descr(vec![], Type::Void));
         let ops = vec![
-            mk_op(OpCode::Label, &[OpRef::input_arg_ref(0)], OpRef::NONE.raw()),
+            mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_ref(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ),
             collect,
             mk_op(
                 OpCode::Finish,
                 &[OpRef::input_arg_ref(0)],
                 OpRef::NONE.raw(),
+                &arena,
             ),
         ];
         let token = JitCellToken::new(1618);

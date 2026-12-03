@@ -7950,7 +7950,7 @@ mod tests {
         let add = OpRc::new(Op::new(
             OpCode::FloatAdd,
             &[
-                bound_operand_from_opref(OpRef::input_arg_float(0)),
+                bound_operand_from_opref(OpRef::input_arg_float(0), &arena),
                 Operand::from_opref_in(OpRef::const_float(1.5), &arena),
             ],
         ));
@@ -8027,7 +8027,7 @@ mod tests {
     fn compile_eval_breaker_poll_trace(
         trace_id: u64,
         word_addr: usize,
-    ) -> (DynasmBackend, JitCellToken) {
+    ) -> (DynasmBackend, JitCellToken, std::rc::Rc<CompileArena>) {
         let mut backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
         let token = JitCellToken::new(trace_id as i64);
@@ -8045,7 +8045,7 @@ mod tests {
         backend
             .compile_loop(&[], &ops, &token)
             .expect("compile eval-breaker poll IR");
-        (backend, token)
+        (backend, token, arena)
     }
 
     #[test]
@@ -8053,7 +8053,7 @@ mod tests {
         let test_word = AtomicUsize::new(0);
         let word_addr = &test_word as *const AtomicUsize as usize;
 
-        let (backend, token) = compile_eval_breaker_poll_trace(518, word_addr);
+        let (backend, token, _arena) = compile_eval_breaker_poll_trace(518, word_addr);
         let frame = backend.execute_token(&token, &[]);
         assert!(
             backend.get_latest_descr(&frame).is_finish(),
@@ -8068,7 +8068,7 @@ mod tests {
         );
         test_word.fetch_and(!majit_ir::eval_breaker_word::EB_STW, Ordering::Relaxed);
 
-        let (backend_after_clear, token_after_clear) =
+        let (backend_after_clear, token_after_clear, _arena_after_clear) =
             compile_eval_breaker_poll_trace(519, word_addr);
         let frame = backend_after_clear.execute_token(&token_after_clear, &[]);
         assert!(
@@ -8277,21 +8277,22 @@ mod tests {
     fn run_cond_call_gc_wb_array(trace_id: u64, obj: GcRef, index: i64, index_in_register: bool) {
         let mut backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
+        let arena = CompileArena::new();
 
         let mut inputargs = vec![InputArg::new_ref_rc(0)];
         let mut values = vec![Value::Ref(obj)];
         let index_operand = if index_in_register {
             inputargs.push(InputArg::new_int_rc(1));
             values.push(Value::Int(index));
-            bound_operand_from_opref(OpRef::input_arg_int(1))
+            bound_operand_from_opref(OpRef::input_arg_int(1), &arena)
         } else {
-            bound_operand_from_opref(OpRef::const_int(index))
+            bound_operand_from_opref(OpRef::const_int(index), &arena)
         };
 
         let barrier = Op::new(
             OpCode::CondCallGcWbArray,
             &[
-                bound_operand_from_opref(OpRef::input_arg_ref(0)),
+                bound_operand_from_opref(OpRef::input_arg_ref(0), &arena),
                 index_operand,
             ],
         );
