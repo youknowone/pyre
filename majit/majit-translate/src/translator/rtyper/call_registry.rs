@@ -108,6 +108,12 @@ impl FunctionPathKey {
         &self.segments
     }
 
+    /// The shared segment storage, for holders that keep the spelling
+    /// alive without copying it.
+    pub(crate) fn segments_rc(&self) -> &Rc<[String]> {
+        &self.segments
+    }
+
     /// Last segment, or empty string when the path is empty.
     /// Used as the synthetic GraphFunc / FunctionDesc display name.
     pub fn name(&self) -> &str {
@@ -1603,7 +1609,7 @@ impl CallRegistry {
             existing
                 .function_desc
                 .borrow_mut()
-                .record_funcobj_key(key.segments());
+                .record_funcobj_key(key.segments_rc());
             return existing.clone();
         }
         // `annlowlevel.specialize` / `getfunctionptr` name residual
@@ -1625,7 +1631,7 @@ impl CallRegistry {
             existing
                 .function_desc
                 .borrow_mut()
-                .record_funcobj_key(key.segments());
+                .record_funcobj_key(key.segments_rc());
             return existing;
         }
         // `bookkeeper.py Bookkeeper.getdesc`: a GraphStore funcobj already
@@ -1649,7 +1655,7 @@ impl CallRegistry {
             entry
                 .function_desc
                 .borrow_mut()
-                .record_funcobj_key(key.segments());
+                .record_funcobj_key(key.segments_rc());
             return entry;
         }
         let name = key.name().to_string();
@@ -1692,7 +1698,7 @@ impl CallRegistry {
             existing
                 .function_desc
                 .borrow_mut()
-                .record_funcobj_key(key.segments());
+                .record_funcobj_key(key.segments_rc());
             return existing;
         }
         let host_object = HostObject::new_user_function(graph_func);
@@ -1726,7 +1732,7 @@ impl CallRegistry {
             .insert(host_object.clone(), desc);
         function_desc
             .borrow_mut()
-            .record_funcobj_key(key.segments());
+            .record_funcobj_key(key.segments_rc());
         let entry = Rc::new(FunctionEntry {
             host_object,
             function_desc,
@@ -1813,7 +1819,7 @@ impl CallRegistry {
             entry
                 .function_desc
                 .borrow_mut()
-                .record_funcobj_key(alias_key.segments());
+                .record_funcobj_key(alias_key.segments_rc());
         }
         self.aliases
             .borrow_mut()

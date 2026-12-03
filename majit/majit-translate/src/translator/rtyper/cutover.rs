@@ -3592,13 +3592,13 @@ fn entry_records_other_callable(
         return true;
     }
     if keys.iter().any(|segs| {
-        let key = FunctionPathKey::from_segments(segs.iter().cloned());
+        let key = FunctionPathKey::from_segments(segs.as_slice().iter().cloned());
         &key != ident_key && identities.contains(&key)
     }) {
         return true;
     }
     keys.iter().any(|segs| {
-        crate::local_crates::call_registry_funcobj_spellings(segs)
+        crate::local_crates::call_registry_funcobj_spellings(segs.as_slice())
             .into_iter()
             .all(|spelling| !claimed.contains(&FunctionPathKey::from_segments(spelling)))
     })
@@ -5315,7 +5315,7 @@ pub(crate) fn register_unsafe_fn_stubs(
             entry
                 .function_desc
                 .borrow_mut()
-                .record_funcobj_key(ident_key.segments());
+                .record_funcobj_key(ident_key.segments_rc());
             if ident_key != key
                 && stub_display_unique(&key, &ident_key)
                 && function_graphs.is_none_or(|store| {
@@ -26164,7 +26164,7 @@ mod tests {
             .expect("host-name occupant")
             .function_desc
             .borrow_mut()
-            .record_funcobj_key(&other.segments);
+            .record_funcobj_key(FunctionPathKey::from(&other).segments_rc());
         let local = crate::parse::CallPath::from_segments(["local_mod", "f"]);
         let harvest = vec!["local_mod".to_string(), "f".to_string()];
         alias_fun_decl_identities_onto_registered_display(
