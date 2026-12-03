@@ -31085,6 +31085,66 @@ fn generic_unspecialized_template_is_not_a_subject() {
     );
 }
 
+/// A nullary generic is reachable only through a call carrying its concrete
+/// generic arguments. `FunctionDesc.cachedgraph` is that specialized copy;
+/// the unsubstituted template is not a graph (`FunctionDesc.pycall` /
+/// `specialize_argtype`).
+#[test]
+#[ignore]
+fn rordereddict_new_does_not_keep_unresolved_default_call() {
+    use crate::model::{CallTarget, OpKind};
+
+    let llbc = crate::test_support::load_ullbc(crate::runtime_names::artifacts::OBJECT_ULLBC);
+    let program =
+        crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
+            &[llbc],
+            crate::HostStaticAddrs::default(),
+            &["identitydict", "rordereddict"],
+            &["get_empty_storage", "new"],
+        )
+        .expect("lower concrete RDict::new specialization");
+    let new_functions: Vec<_> = program
+        .functions
+        .iter()
+        .filter(|function| {
+            function
+                .self_ty_root
+                .as_deref()
+                .and_then(|root| root.rsplit("::").next())
+                == Some("RDict")
+                && crate::front::clause_spec::unspecialized_leaf(&function.name) == "new"
+        })
+        .collect();
+    assert!(
+        new_functions
+            .iter()
+            .any(|function| function.name.contains("__spec_")),
+        "a concrete RDict::new specialization must be declared; functions={:?}",
+        new_functions
+            .iter()
+            .map(|function| &function.name)
+            .collect::<Vec<_>>()
+    );
+    for function in new_functions {
+        let graph = function.graph();
+        let unresolved = graph_ops(graph).iter().any(|op| {
+            matches!(
+                &op.kind,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } if segments == &["Default".to_string(), "default".to_string()]
+            )
+        });
+        assert!(
+            !unresolved,
+            "{} retained unresolved Default::default:\n{}",
+            function.name,
+            graph.dump()
+        );
+    }
+}
+
 /// `specialize.py` `specialize_argtype` / `FunctionDesc.cachedgraph`: an
 /// `__inst_` copy of a generic `dont_look_inside` `fn<T>(T, u32) -> *mut T`
 /// is annotated with the substituted output. Unbound `*mut T` stays

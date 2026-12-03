@@ -4472,12 +4472,20 @@ impl<'l> CrateLowering<'l> {
         if fun_decl_is_jit_conditional_call(fd) {
             return false;
         }
-        // A foreign generic template is not a graph of this artefact
-        // (`specialize.py` `FunctionDesc.cachedgraph`). Spec copies are
-        // declared from the caller's concrete arguments. A local generic
-        // template stays: this artefact's own `cachedgraph` (`execute_opcode_step`
-        // with a clause) is the dispatcher the codewriter looks up.
-        if crate::front::clause_spec::decl_is_generic(fd) && !fd.item_meta.is_local {
+        // A foreign generic template is not a graph of this artefact, and a
+        // nullary generic has no input annotation from which to select a
+        // graph (`description.py` `FunctionDesc.pycall` / `specialize.py`
+        // `specialize_argtype`). Spec copies are declared from the caller's
+        // concrete generic arguments. A local generic with inputs stays:
+        // this artefact's own `cachedgraph` (`execute_opcode_step` with a
+        // clause) is the dispatcher the codewriter looks up.
+        //
+        // Keeping a nullary template would lower its unsubstituted trait
+        // clauses as a graph even though every reachable call has already
+        // queued the concrete `FunctionDesc.cachedgraph` copy.
+        if crate::front::clause_spec::decl_is_generic(fd)
+            && (!fd.item_meta.is_local || fd.signature.inputs.is_empty())
+        {
             return false;
         }
         // Harvest keys impl methods `{owner}::{leaf}` (`fun_decl_hint_keys`);
