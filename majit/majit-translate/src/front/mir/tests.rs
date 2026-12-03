@@ -82892,6 +82892,94 @@ fn option_take_path_is_inlined_mem_exchange() {
     ));
 }
 
+/// `PyFrame.locals2fast` passes a string item from either name array.
+/// Follow the SSA edges so the check covers the varname projection as
+/// well as the cell/free-name join (`binaryop.py` list `getitem`).
+#[test]
+fn locals2fast_name_producers_are_strings() {
+    use crate::model::{LinkArg, OpKind, ValueType};
+
+    let llbc = crate::test_support::load_ullbc(crate::runtime_names::artifacts::INTERPRETER_ULLBC);
+    let graph =
+        crate::test_support::lower_function(llbc, "pyre_interpreter::pyframe::<Impl>::locals2fast")
+            .expect("lower locals2fast");
+    let ops = graph_ops(&graph);
+    let mut checked = 0;
+    for op in &ops {
+        let OpKind::Call { target, args, .. } = &op.kind else {
+            continue;
+        };
+        if !target
+            .path_segments()
+            .is_some_and(|segs| segs.last() == Some(&"finditem_str_object"))
+        {
+            continue;
+        }
+        checked += 1;
+        let mut pending = vec![args[1].as_variable().expect("name variable").clone()];
+        let mut seen = Vec::new();
+        while let Some(value) = pending.pop() {
+            if seen.contains(&value.id()) {
+                continue;
+            }
+            seen.push(value.id());
+            if let Some(producer) = ops.iter().find(|op| op.result.as_ref() == Some(&value)) {
+                let string = matches!(
+                    &producer.kind,
+                    OpKind::Input {
+                        ty: ValueType::Str,
+                        ..
+                    } | OpKind::UnaryOp {
+                        result_ty: ValueType::Str,
+                        ..
+                    } | OpKind::Call {
+                        result_ty: ValueType::Str,
+                        ..
+                    } | OpKind::FieldRead {
+                        ty: ValueType::Str,
+                        ..
+                    }
+                ) || crate::model::cast_instance_root(&producer.kind) == Some("str");
+                assert!(
+                    string,
+                    "name has a non-string producer: {producer:?}\n{}",
+                    graph.dump()
+                );
+                continue;
+            }
+            let (block, pos) = graph
+                .blocks
+                .iter()
+                .find_map(|block| {
+                    block
+                        .inputargs
+                        .iter()
+                        .position(|arg| arg == &value)
+                        .map(|pos| (block.id, pos))
+                })
+                .expect("name is a block parameter");
+            let incoming: Vec<_> = graph
+                .blocks
+                .iter()
+                .flat_map(|block| &block.exits)
+                .filter(|link| link.target == block)
+                .map(|link| link.args[pos].clone())
+                .collect();
+            assert!(!incoming.is_empty(), "name has no incoming definition");
+            for arg in incoming {
+                let LinkArg::Value(arg) = arg else {
+                    panic!("name must be a string variable");
+                };
+                pending.push(arg);
+            }
+        }
+    }
+    assert!(
+        checked >= 2,
+        "both name loops must reach finditem_str_object"
+    );
+}
+
 /// `ExecutionContext::take_pending_loop_exit` does
 /// `self.pending_loop_exit.take()` on a niche `Option<PendingLoopExit>`
 /// field. Inlining is `old = f; f = None`: a field read of
