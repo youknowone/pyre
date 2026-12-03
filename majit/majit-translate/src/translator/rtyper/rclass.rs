@@ -66,7 +66,8 @@ thread_local! {
 }
 
 use crate::annotator::classdesc::{ClassDef, ClassDesc, ClassDictEntry};
-use crate::annotator::description::{ClassDefKey, DescEntry};
+pub(crate) use crate::annotator::description::ClassDefKey;
+use crate::annotator::description::DescEntry;
 use crate::annotator::model::{DescKind, SomeInstance, SomePBC, SomeValue};
 use crate::codewriter::type_state::ConcreteType;
 use crate::flowspace::model::{ConstValue, Constant, Hlvalue, HostObject, Variable};
@@ -3741,6 +3742,87 @@ fn record_field_carrier_matches(
     ))
 }
 
+fn record_decline_arm(annotation: &SomeValue) -> Result<&'static str, TyperError> {
+    if crate::translator::rtyper::llannotation::annotation_to_lltype(annotation, None).is_ok() {
+        return Ok("lltype-differs");
+    }
+    if record_pointer_annotation_gckind(annotation)?.is_none() {
+        return Ok("no-pointer-kind");
+    }
+    Ok("gckind-or-not-ptr")
+}
+
+fn record_decline_annotation_label(annotation: &SomeValue) -> String {
+    match annotation {
+        SomeValue::Instance(instance) => {
+            let name = instance
+                .classdef
+                .as_ref()
+                .map(|classdef| classdef.borrow().name.clone())
+                .unwrap_or_else(|| "<root>".to_string());
+            format!("Instance({name})")
+        }
+        SomeValue::Impossible => "Impossible".to_string(),
+        SomeValue::Object(_) => "Object".to_string(),
+        SomeValue::Type(_) => "Type".to_string(),
+        SomeValue::Float(_) => "Float".to_string(),
+        SomeValue::SingleFloat(_) => "SingleFloat".to_string(),
+        SomeValue::LongFloat(_) => "LongFloat".to_string(),
+        SomeValue::Integer(_) => "Integer".to_string(),
+        SomeValue::Bool(_) => "Bool".to_string(),
+        SomeValue::String(_) => "String".to_string(),
+        SomeValue::UnicodeString(_) => "UnicodeString".to_string(),
+        SomeValue::ByteArray(_) => "ByteArray".to_string(),
+        SomeValue::Char(_) => "Char".to_string(),
+        SomeValue::UnicodeCodePoint(_) => "UnicodeCodePoint".to_string(),
+        SomeValue::List(_) => "List".to_string(),
+        SomeValue::Tuple(_) => "Tuple".to_string(),
+        SomeValue::Dict(_) => "Dict".to_string(),
+        SomeValue::Iterator(_) => "Iterator".to_string(),
+        SomeValue::Exception(_) => "Exception".to_string(),
+        SomeValue::PBC(_) => "PBC".to_string(),
+        SomeValue::None_(_) => "None_".to_string(),
+        SomeValue::Property(_) => "Property".to_string(),
+        SomeValue::Ptr(_) => "Ptr".to_string(),
+        SomeValue::InteriorPtr(_) => "InteriorPtr".to_string(),
+        SomeValue::Address(_) => "Address".to_string(),
+        SomeValue::TypedAddressAccess(_) => "TypedAddressAccess".to_string(),
+        SomeValue::LLADTMeth(_) => "LLADTMeth".to_string(),
+        SomeValue::ExternalFunction(_) => "ExternalFunction".to_string(),
+        SomeValue::Builtin(_) => "Builtin".to_string(),
+        SomeValue::BuiltinMethod(_) => "BuiltinMethod".to_string(),
+        SomeValue::WeakRef(_) => "WeakRef".to_string(),
+        SomeValue::TypeOf(_) => "TypeOf".to_string(),
+        SomeValue::StringBuilder(_) => "StringBuilder".to_string(),
+        SomeValue::UnicodeBuilder(_) => "UnicodeBuilder".to_string(),
+        SomeValue::RustVec(_) => "RustVec".to_string(),
+    }
+}
+
+fn record_decline_lltype_label(t: &LowLevelType) -> String {
+    match t {
+        LowLevelType::Ptr(pointer) => {
+            let target = match &pointer.TO {
+                PtrTarget::Func(_) => "Func",
+                PtrTarget::Struct(_) => "Struct",
+                PtrTarget::Array(_) => "Array",
+                PtrTarget::FixedSizeArray(_) => "FixedSizeArray",
+                PtrTarget::Opaque(_) => "Opaque",
+                PtrTarget::ForwardReference(_) => "ForwardReference",
+            };
+            format!("Ptr({:?}){target}", pointer.TO._gckind())
+        }
+        LowLevelType::Struct(_) => "InlineStruct".to_string(),
+        LowLevelType::Array(_) => "Array".to_string(),
+        LowLevelType::FixedSizeArray(_) => "FixedSizeArray".to_string(),
+        LowLevelType::InteriorPtr(_) => "InteriorPtr".to_string(),
+        LowLevelType::Opaque(_) => "Opaque".to_string(),
+        LowLevelType::ForwardReference(_) => "ForwardReference".to_string(),
+        LowLevelType::Func(_) => "Func".to_string(),
+        other => format!("{other:?}").chars().take(40).collect(),
+    }
+}
+
 impl RecordRepr {
     pub fn new(
         rtyper: &Rc<RPythonTyper>,
@@ -3763,6 +3845,8 @@ impl RecordRepr {
             Flavor::Gc => GcKind::Gc,
             Flavor::Raw => GcKind::Raw,
         };
+        let verbose = crate::translator::rtyper::cutover::rtyper_verbose_enabled();
+        let mut declined = false;
         for row in &declaration.rows {
             let declared_type = declared_body._flds.get(&row.name).ok_or_else(|| {
                 TyperError::message(format!(
@@ -3773,8 +3857,22 @@ impl RecordRepr {
             if let Some(annotation) = ClassDef::about_attribute(classdef, &row.name)
                 && !record_field_carrier_matches(&annotation, declared_type)?
             {
-                return Ok(None);
+                if !verbose {
+                    return Ok(None);
+                }
+                declined = true;
+                eprintln!(
+                    "RTYPER record-declined class={} field={} arm={} annotation={} declared={}",
+                    classdef.borrow().name,
+                    row.name,
+                    record_decline_arm(&annotation)?,
+                    record_decline_annotation_label(&annotation),
+                    record_decline_lltype_label(declared_type),
+                );
             }
+        }
+        if declined {
+            return Ok(None);
         }
         let forward = match gcflavor {
             Flavor::Gc => ForwardReference::gc(),
@@ -5590,6 +5688,49 @@ pub(crate) fn externalvsinternal(
     Ok((external, item_repr))
 }
 
+/// Decides whether `classdef` is represented by a [`RecordRepr`] and
+/// returns that repr. The decision is cached per ClassDef in
+/// `rtyper.record_reprs`, so `rtyper_makerepr` and `getinstancerepr`
+/// observe the same answer regardless of which one asks first.
+///
+/// A ClassDef qualifies when its layout is `LayoutKind::Record`, it has no
+/// base and no live subclass, it carries a record declaration, and
+/// `RecordRepr::new` accepts every declared field carrier.
+#[expect(
+    clippy::arc_with_non_send_sync,
+    reason = "Arc preserves shared runtime descriptor/JitCode identity while non-Send translator payload remains confined to the single-threaded build phase"
+)]
+pub(crate) fn getrecordrepr(
+    rtyper: &Rc<RPythonTyper>,
+    classdef: &Rc<RefCell<ClassDef>>,
+) -> Result<Option<Arc<RecordRepr>>, TyperError> {
+    let key = ClassDefKey::from_classdef(classdef);
+    if let Some(existing) = rtyper.record_reprs.borrow().get(&key) {
+        return Ok(existing.clone());
+    }
+    let declaration = {
+        let classdef_ref = classdef.borrow();
+        let has_live_subdefs = classdef_ref
+            .subdefs
+            .iter()
+            .any(|subdef| subdef.upgrade().is_some());
+        (classdef_ref.layout_kind() == LayoutKind::Record
+            && classdef_ref.basedef.is_none()
+            && !has_live_subdefs)
+            .then(|| classdef_ref.record_declaration())
+            .flatten()
+    };
+    let result = match declaration {
+        Some(declaration) => {
+            let flavor = getgcflavor(classdef)?;
+            RecordRepr::new(rtyper, classdef, declaration, flavor)?.map(Arc::new)
+        }
+        None => None,
+    };
+    rtyper.record_reprs.borrow_mut().insert(key, result.clone());
+    Ok(result)
+}
+
 #[expect(
     clippy::arc_with_non_send_sync,
     reason = "Arc preserves shared runtime descriptor/JitCode identity while non-Send translator payload remains confined to the single-threaded build phase"
@@ -5607,6 +5748,14 @@ pub fn getinstancerepr(
     let key = (classdef_key, flavor);
     if let Some(existing) = rtyper.instance_reprs.borrow().get(&key) {
         return Ok(existing.clone());
+    }
+    if let Some(classdef_rc) = classdef
+        && getrecordrepr(rtyper, classdef_rc)?.is_some()
+    {
+        return Err(TyperError::message(format!(
+            "getinstancerepr: {} is represented by RecordRepr",
+            classdef_rc.borrow().name
+        )));
     }
     let result = Arc::new(buildinstancerepr(rtyper, classdef, flavor)?);
     rtyper
@@ -5963,7 +6112,19 @@ pub fn buildinstancerepr(
     // here upstream too, so this arm owns that parity case.
     match classdef {
         None => Ok(InstanceRepr::new_rootinstance(rtyper, gcflavor)),
-        Some(classdef_rc) => Ok(InstanceRepr::new(rtyper, Some(classdef_rc), gcflavor)),
+        Some(classdef_rc) => {
+            if crate::translator::rtyper::cutover::rtyper_verbose_enabled() {
+                let classdef_ref = classdef_rc.borrow();
+                let kind = classdef_ref.layout_kind();
+                if kind != LayoutKind::ObjectHeaded {
+                    eprintln!(
+                        "RTYPER nonheaded-instancerepr kind={kind:?} class={}",
+                        classdef_ref.name
+                    );
+                }
+            }
+            Ok(InstanceRepr::new(rtyper, Some(classdef_rc), gcflavor))
+        }
     }
 }
 
@@ -9646,6 +9807,9 @@ pub(crate) mod tests {
         );
         let base = ClassDef::new_standalone("fixture::Base", None);
         classdef.borrow_mut().basedef = Some(base);
+        // The fixture's `getrepr` already cached a decision for this
+        // ClassDef; drop it so the gate reads the mutated ClassDef.
+        rtyper.record_reprs.borrow_mut().clear();
         let annotation =
             SomeValue::Instance(SomeInstance::new(Some(classdef), false, BTreeMap::new()));
         let repr = crate::translator::rtyper::rmodel::rtyper_makerepr(&annotation, &rtyper)
@@ -9884,6 +10048,9 @@ pub(crate) mod tests {
             .get_mut("value")
             .unwrap()
             .s_value = SomeValue::Instance(SomeInstance::new(None, false, BTreeMap::new()));
+        // The fixture's `getrepr` already cached a decision for this
+        // ClassDef; drop it so the gate reads the mutated ClassDef.
+        rtyper.record_reprs.borrow_mut().clear();
         let declaration = classdef.borrow().record_declaration().unwrap();
         let candidate = RecordRepr::new(&rtyper, &classdef, declaration, Flavor::Gc).unwrap();
         assert!(candidate.is_none());
