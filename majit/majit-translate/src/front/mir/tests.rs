@@ -77981,6 +77981,51 @@ fn lsprof_stop_context_reaches_entry_without_vec_index() {
     );
 }
 
+/// A `Box<RDict<K,V,S>>` field dereference keeps the monomorphized dictionary
+/// class identity that a typed `&RDict<K,V,S>` result carries. The shared
+/// `get_value` graph must not receive a second, bare `RDict` classdef.
+#[test]
+fn lsprof_get_value_receiver_keeps_rdict_instantiation() {
+    use crate::model::{LinkArg, OpKind};
+
+    let module = crate::test_support::load_ullbc(crate::runtime_names::artifacts::MODULE_ULLBC);
+    let name = "pyre_module::module::_lsprof::<Impl>::get_or_make_entry";
+    let graph = crate::test_support::lower_function(module, name)
+        .unwrap_or_else(|err| panic!("lower {name}: {err:?}"));
+    let ops = graph_ops(&graph);
+    let mut calls = 0usize;
+    for op in &ops {
+        let OpKind::Call { target, args, .. } = &op.kind else {
+            continue;
+        };
+        let Some(segments) = target.path_segments() else {
+            continue;
+        };
+        let Some(leaf) = segments.last() else {
+            continue;
+        };
+        if crate::front::clause_spec::unspecialized_leaf(leaf) != "get_value" {
+            continue;
+        }
+        calls += 1;
+        let receiver = args
+            .first()
+            .and_then(LinkArg::as_variable)
+            .unwrap_or_else(|| panic!("get_value receiver is not a variable: {}", graph.dump()));
+        let root = ops
+            .iter()
+            .find(|candidate| candidate.result.as_ref() == Some(receiver))
+            .and_then(|candidate| crate::model::cast_instance_root(&candidate.kind));
+        assert_eq!(
+            root,
+            Some("rordereddict::RDict<IdentityKey,i64,BuildHasherDefault<ObjectKeyHasher>>"),
+            "get_value receiver lost its monomorphized RDict identity:\n{}",
+            graph.dump()
+        );
+    }
+    assert_eq!(calls, 1, "expected one get_value call: {}", graph.dump());
+}
+
 /// `W_Profiler::enter_return` does `self.current_context.take()` on a niche
 /// `Option<Box<ProfilerContext>>` field. Inlining is `old = f; f = None`:
 /// a field read of `current_context`, a None store from `emit_option_none`,
