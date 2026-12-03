@@ -352,7 +352,7 @@ fn bracket_closes_when_the_drop_is_not_adjacent_to_the_binding() {
             let Some(body) = fd.unstructured() else {
                 continue;
             };
-            let erased = erased_root_bracket_guards(llbc, fd, &body, &root_stack_state);
+            let erased = erased_root_bracket_guards(context, fd, &body, &root_stack_state);
             let moved = moved_out_locals(&body);
             let opens = opener_blocks(llbc, &body);
             let distant = guard_drop_sites(llbc, &body).any(|(bb, local)| {
@@ -439,7 +439,7 @@ fn only_a_moved_out_or_erased_guard_keeps_its_bracket_open() {
             }
             let name = fd.item_meta.name_path().to_string();
             let moved = moved_out_locals(&body);
-            let erased = erased_root_bracket_guards(llbc, fd, &body, &root_stack_state);
+            let erased = erased_root_bracket_guards(context, fd, &body, &root_stack_state);
             let excused = guard_drop_sites(llbc, &body)
                 .any(|(_, local)| moved.contains(&local) || erased.contains(&(local as usize)));
             assert!(
@@ -544,7 +544,7 @@ fn nearly_every_dropped_bracket_closes() {
                 let Some(body) = fd.unstructured() else {
                     continue;
                 };
-                let want = owed_closes(llbc, fd, &body, &root_stack_state);
+                let want = owed_closes(context, llbc, fd, &body, &root_stack_state);
                 if want == 0 {
                     continue;
                 }
@@ -604,13 +604,14 @@ fn nearly_every_dropped_bracket_closes() {
 /// only the drops the front lowers. A cleanup-only drop is not one of them —
 /// the front does not follow `on_unwind`.
 fn owed_closes(
+    context: &LowerContext<'_>,
     llbc: &Llbc,
     fd: &majit_charon_reader::ullbc::FunDecl,
     body: &Unstructured,
     root_stack_state: &RootStackState,
 ) -> usize {
     let moved = moved_out_locals(body);
-    let erased = erased_root_bracket_guards(llbc, fd, body, root_stack_state);
+    let erased = erased_root_bracket_guards(context, fd, body, root_stack_state);
     let live = reachable_without_unwind(llbc, body);
     guard_drop_sites(llbc, body)
         .filter(|(bb, local)| {

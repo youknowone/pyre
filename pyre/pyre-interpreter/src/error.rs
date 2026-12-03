@@ -1021,6 +1021,7 @@ impl PyError {
     /// [`Self::reload`] stores it, as `shadowstack.py expand_pop_roots`
     /// writes every live variable after `pop_roots`.
     #[inline(always)]
+    #[majit_macros::always_inline]
     pub fn pin(&mut self, roots: &pyre_object::gc_roots::RootScope) -> usize {
         let slot = pyre_object::gc_roots::shadow_stack_len();
         self.0 = unsafe { std::ptr::NonNull::new_unchecked(roots.pin_root(self.0.as_ptr())) };
@@ -1039,6 +1040,7 @@ impl PyError {
     /// `shadowstack.py gc_restore_root` / `expand_pop_roots`: the local read
     /// after the call is the slot, not the word from before the call.
     #[inline(always)]
+    #[majit_macros::always_inline]
     pub fn reload(&mut self, roots: &pyre_object::gc_roots::RootScope, slot: usize) {
         self.0 = unsafe { std::ptr::NonNull::new_unchecked(roots.get(slot)) };
     }

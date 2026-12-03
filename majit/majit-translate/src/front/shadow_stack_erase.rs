@@ -56,7 +56,7 @@ use majit_charon_reader::Llbc;
 use majit_charon_reader::ullbc::{
     CallFunc, FunDecl, Operand, Place, PlaceKind, ProjectionElem, RegularCall, Rvalue, SpanRef,
     Statement, StmtKind, SwitchTargets, TermKind, TyRef, Unstructured, UnwindKind,
-    operand_json_place,
+    operand_json_place, splice_call_site,
 };
 use serde_json::{Value, json};
 
@@ -4839,10 +4839,158 @@ fn unstructured_json_from_body(body: &Unstructured) -> Value {
     })
 }
 
+/// Whether `body` contains a root-bracket opener (`Leaf::Open` /
+/// `Leaf::ItemsOpen` / `Leaf::GuardNew`).
+fn body_has_root_bracket_opener(body: &Unstructured, llbc: &Llbc) -> bool {
+    body.body().iter().any(|bb| {
+        matches!(
+            bb.term_ref(llbc),
+            Ok(TermKind::Call { call, .. })
+                if matches!(
+                    classify_call(call, llbc).map(|(leaf, _)| leaf),
+                    Some(Leaf::Open | Leaf::ItemsOpen | Leaf::GuardNew)
+                )
+        )
+    })
+}
+
+/// Type / const generic parameters on the declaration. Trait clauses
+/// alone do not count: an inherent method may carry them without being
+/// `from_pinned_slot<T>`.
+fn fun_decl_has_generic_type_or_const_params(fd: &FunDecl) -> bool {
+    fd.generics
+        .as_ref()
+        .is_some_and(|g| g.has_types || g.has_const_generics)
+}
+
+/// Generic type / const arguments on the Call. A missing Regular
+/// `generics` object cannot be told from a generic helper, so skip.
+/// Generic helpers such as `from_pinned_slot<T>` are not spliced in
+/// this first cut; `inline.py auto_inline_graphs` still sees them later.
+fn call_has_generic_type_or_const_args(call: &majit_charon_reader::ullbc::CallPayload) -> bool {
+    let CallFunc::Regular(reg) = &call.func else {
+        return true;
+    };
+    let Some(obj) = reg.generics.as_object() else {
+        return true;
+    };
+    let nonempty = |key: &str| {
+        obj.get(key)
+            .and_then(Value::as_array)
+            .is_some_and(|items| !items.is_empty())
+    };
+    nonempty("types") || nonempty("const_generics")
+}
+
+/// `WarmRunnerDesc.__init__` → `prejit_optimizations` →
+/// `backend_optimizations` → `inline.auto_inline_graphs`
+/// (`always_inline(graph)` forces inlining of `_always_inline_` graphs;
+/// a failure raises `CannotInline`). `ShadowStackFrameworkGCTransformer.push_roots`
+/// / `pop_roots` run afterwards on the inlined graphs. Erase is the inverse
+/// of that transform, so it must see the same post-inline shape: splice
+/// `_always_inline_` stack helpers into a body that already opens a bracket,
+/// then `analyze` the inlined CFG.
+fn inline_stack_helpers(
+    fd: &FunDecl,
+    body: &Unstructured,
+    llbc: &Llbc,
+    always_inline: &dyn Fn(&FunDecl) -> bool,
+) -> Option<Unstructured> {
+    if !body_has_root_bracket_opener(body, llbc) {
+        return None;
+    }
+    let mut spliced = body.clone();
+    let mut n_spliced = 0u32;
+    loop {
+        let mut found: Option<(usize, u64)> = None;
+        for (i, bb) in spliced.body().iter().enumerate() {
+            let Ok(TermKind::Call { call, .. }) = bb.term_ref(llbc) else {
+                continue;
+            };
+            if classify_call(call, llbc).is_some() || call_is_anchor_identity(call, llbc) {
+                continue;
+            }
+            let Some(cfd) = callee_fun_decl(call, llbc) else {
+                continue;
+            };
+            if !always_inline(cfd) || cfd.def_id == fd.def_id {
+                continue;
+            }
+            if fun_decl_has_generic_type_or_const_params(cfd)
+                || call_has_generic_type_or_const_args(call)
+            {
+                continue;
+            }
+            // Depth-neutral hinted callees are left to the flow-level
+            // `inline.rs`; only `refuses_erase` helpers (LeavesAbove /
+            // ParamSlots / ReturnsIndex) are spliced here.
+            if !resolved_callee_effect(call, llbc, &|id| callee_effect_of(llbc, id)).refuses_erase()
+            {
+                continue;
+            }
+            let Some(fun_id) = call_fun_decl_id(call) else {
+                continue;
+            };
+            if cfd.unstructured().is_none() {
+                continue;
+            }
+            found = Some((i, fun_id));
+            break;
+        }
+        let Some((call_bb, fun_id)) = found else {
+            break;
+        };
+        if n_spliced >= 64 {
+            crate::decline::record(
+                crate::decline::gate::SHADOW_STACK_ERASE,
+                "always-inline-limit",
+                format_args!("{}", fd.item_meta.name_path_str()),
+            );
+            return None;
+        }
+        let callee_body = llbc.fn_by_id(fun_id).and_then(|cfd| cfd.unstructured())?;
+        if splice_call_site(&mut spliced, call_bb, &callee_body).is_err() {
+            return None;
+        }
+        n_spliced += 1;
+    }
+    (n_spliced > 0).then_some(spliced)
+}
+
+/// [`erase_shadow_stack`] after splicing the `always_inline` stack helpers,
+/// falling back to the body as extracted when the spliced body does not
+/// erase. Shared by [`erase_or_keep`] and the census helper
+/// `gcroot::erased_root_bracket_guards`, so both make one decision.
+pub(super) fn erase_after_inlining(
+    fd: &FunDecl,
+    body: &Unstructured,
+    llbc: &Llbc,
+    always_inline: &dyn Fn(&FunDecl) -> bool,
+) -> Result<Option<Unstructured>, &'static str> {
+    if let Some(spliced) = inline_stack_helpers(fd, body, llbc, always_inline) {
+        if let Ok(Some(erased)) = erase_shadow_stack(fd, &spliced, llbc) {
+            return Ok(Some(erased));
+        }
+    }
+    erase_shadow_stack(fd, body, llbc)
+}
+
 /// [`erase_shadow_stack`], falling back to the body as extracted.  A refusal is
 /// counted under its reason.
-pub(super) fn erase_or_keep(fd: &FunDecl, body: Unstructured, llbc: &Llbc) -> Unstructured {
-    match erase_shadow_stack(fd, &body, llbc) {
+///
+/// `WarmRunnerDesc.__init__` → `prejit_optimizations` →
+/// `backend_optimizations` → `inline.auto_inline_graphs` (`always_inline(graph)`
+/// forces inlining of `_always_inline_` graphs; a failure raises
+/// `CannotInline`). `ShadowStackFrameworkGCTransformer.push_roots` /
+/// `pop_roots` run afterwards on the inlined graphs. Erase is the inverse
+/// of that transform, so it splices those helpers before `analyze`.
+pub(super) fn erase_or_keep(
+    fd: &FunDecl,
+    body: Unstructured,
+    llbc: &Llbc,
+    always_inline: &dyn Fn(&FunDecl) -> bool,
+) -> Unstructured {
+    match erase_after_inlining(fd, &body, llbc, always_inline) {
         Ok(Some(erased)) => erased,
         Ok(None) => body,
         Err(reason) => {
@@ -8352,6 +8500,115 @@ mod tests {
         );
     }
 
+    fn always_inline_pin_llbc() -> Llbc {
+        let dummy = json!({"Unstructured": {
+            "span": span(),
+            "locals": {"arg_count": 0, "locals": [local_decl(0)]},
+            "body": [bb(json!("Return"))]
+        }});
+        let helper = json!({"Unstructured": {
+            "span": span(),
+            "locals": {
+                "arg_count": 1,
+                "locals": [local_decl(0), local_decl(1), local_decl(2)]
+            },
+            "body": [
+                bb(call_fun(3, vec![], 0, 1)),
+                bb(call_fun(4, vec![json!({"Read": place(1)})], 2, 2)),
+                bb(json!("Return"))
+            ]
+        }});
+        let file = json!({
+            "charon_version": "t",
+            "has_errors": false,
+            "translated": {
+                "crate_name": "c",
+                "type_decls": [frame_anchor_type_decl(), root_scope_type_decl()],
+                "fun_decls": [
+                    null,
+                    opaque_fun(1, &["pyre_object", "gc_roots", "push_roots"], json!("Opaque")),
+                    opaque_fun(2, &["pyre_object", "gc_roots", "shadow_stack_get"], json!("Opaque")),
+                    opaque_fun(3, &["pyre_object", "gc_roots", "shadow_stack_len"], json!("Opaque")),
+                    opaque_fun(4, &["pyre_object", "gc_roots", "pin_root"], json!("Opaque")),
+                    opaque_fun(5, &["other", "caller"], dummy),
+                    opaque_fun(6, &["other", "pin_helper"], helper)
+                ]
+            }
+        });
+        let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc");
+        let id = |suffix: &str| stack_fn_identity(&llbc, suffix);
+        llbc.register_stack_sensitive_fns([id("pin_helper")]);
+        llbc.register_stack_leaves_above_fns([id("pin_helper")]);
+        llbc.register_stack_returns_index_fns([id("pin_helper")]);
+        llbc.mark_stack_sensitive_fns_complete();
+        llbc
+    }
+
+    fn pin_helper_caller_body() -> Unstructured {
+        let copy = |i| json!({"Read": place(i)});
+        body_of(
+            4,
+            vec![
+                bb(call_fun(1, vec![], 1, 1)),
+                bb(call_fun(6, vec![copy(0)], 2, 2)),
+                bb(call_fun(2, vec![copy(2)], 3, 3)),
+                bb(drop_local(1, 4)),
+                bb(json!("Return")),
+                bb_cleanup(json!("UnwindResume")),
+            ],
+        )
+    }
+
+    fn body_calls_fun_id(body: &Unstructured, llbc: &Llbc, id: u64) -> bool {
+        body.body().iter().any(|bb| {
+            matches!(
+                bb.term_ref(llbc),
+                Ok(TermKind::Call { call, .. }) if super::call_fun_decl_id(call) == Some(id)
+            )
+        })
+    }
+
+    /// A caller that opens a bracket, calls a Len-then-Pin helper, then
+    /// Gets the returned slot. With `always_inline`, the helper is spliced
+    /// so `analyze` sees `Leaf::Len` / `Leaf::Pin` and erases `push_roots`.
+    #[test]
+    fn erase_splices_always_inline_pin_helper() {
+        let llbc = always_inline_pin_llbc();
+        let fd = llbc.fn_by_id(5).expect("caller");
+        let body = pin_helper_caller_body();
+        assert!(
+            body_calls_fun_id(&body, &llbc, 1),
+            "fixture caller should call push_roots"
+        );
+        let erased = erase_or_keep(fd, body, &llbc, &|_| true);
+        assert!(
+            !body_calls_fun_id(&erased, &llbc, 1),
+            "spliced pin helper should let erase remove push_roots"
+        );
+        assert!(
+            !body_calls_fun_id(&erased, &llbc, 6),
+            "always_inline helper Call should be spliced away"
+        );
+    }
+
+    /// The same caller without the hint keeps the helper Call, so
+    /// `analyze` still refuses and the extracted body is unchanged.
+    #[test]
+    fn erase_keeps_unhinted_pin_helper_refused() {
+        let llbc = always_inline_pin_llbc();
+        let fd = llbc.fn_by_id(5).expect("caller");
+        let body = pin_helper_caller_body();
+        let kept = erase_or_keep(fd, body, &llbc, &|_| false);
+        assert!(
+            body_calls_fun_id(&kept, &llbc, 1),
+            "unhinted helper must not splice; push_roots stays"
+        );
+        assert!(
+            body_calls_fun_id(&kept, &llbc, 6),
+            "unhinted pin_helper Call must remain"
+        );
+    }
+
     fn effect_params(slots: Vec<u8>) -> CalleeEffect {
         CalleeEffect {
             observes: false,
@@ -10943,7 +11200,7 @@ mod tests {
             Ok(None) => panic!("take should refuse the rewrite, not skip it as no bracket"),
             Err(reason) => panic!("expected unmodeled-stack-op, got {reason}"),
         }
-        let kept = erase_or_keep(fd, body, &llbc);
+        let kept = erase_or_keep(fd, body, &llbc, &|_| false);
         let paths = rooted_items_call_paths(&kept, &llbc);
         assert!(
             paths.iter().any(|p| p.ends_with("::take")),
