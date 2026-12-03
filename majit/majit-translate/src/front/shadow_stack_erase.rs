@@ -5504,6 +5504,10 @@ fn stack_walk(
     let mut why = String::new();
     let mut saw_open = false;
     let mut depth_in: Vec<Option<Depth>> = vec![None; n_blocks];
+    // Per-path stack of the guard locals opened and not yet closed on the
+    // path into each block, innermost last; the per-path counterpart of
+    // `analyze`'s `open`.
+    let mut open_in: Vec<Option<Vec<usize>>> = vec![None; n_blocks];
     let mut guards: HashMap<usize, Depth> = HashMap::new();
     let mut aliases: HashMap<usize, usize> = HashMap::new();
     let mut indices: HashMap<usize, Depth> = HashMap::new();
@@ -5521,6 +5525,7 @@ fn stack_walk(
     }
     let mut param_slots: Vec<u8> = Vec::new();
     depth_in[0] = Some(Depth::Known(0));
+    open_in[0] = Some(Vec::new());
     let mut queue: VecDeque<usize> = VecDeque::from([0]);
     let mut reads_below = false;
     // The first read below entry. The walk goes on past it so the exits
@@ -5531,6 +5536,11 @@ fn stack_walk(
     let mut unknown_exit = false;
     let mut returns_index: Option<bool> = None;
     let mut rounds = 0usize;
+    fn close_guard(open: &mut Vec<usize>, g: usize) {
+        if let Some(pos) = open.iter().position(|&x| x == g) {
+            open.truncate(pos);
+        }
+    }
     while let Some(bb) = queue.pop_front() {
         rounds += 1;
         if rounds > n_blocks * 8 + 64 {
@@ -5546,6 +5556,7 @@ fn stack_walk(
             };
         }
         let mut depth = depth_in[bb].expect("queued blocks have a depth");
+        let mut open: Vec<usize> = open_in[bb].clone().unwrap_or_default();
         let block = &body.body()[bb];
         for stmt in &block.statements {
             let Ok(StmtKind::Assign(place, rvalue)) = stmt.stmt_kind_ref() else {
@@ -5797,6 +5808,9 @@ fn stack_walk(
                                 if let Some(dest) = place_local(&call.dest) {
                                     let entry = guards.entry(dest).or_insert(depth);
                                     *entry = entry.join(depth);
+                                    if !open.contains(&dest) {
+                                        open.push(dest);
+                                    }
                                 }
                                 if matches!(leaf, Leaf::GuardNew) {
                                     depth = depth.add(1);
@@ -5814,8 +5828,11 @@ fn stack_walk(
                                 } else {
                                     guard
                                 };
-                                if let Some(d) = g.and_then(|g| guards.get(&g).copied()) {
+                                if let Some((g, d)) =
+                                    g.and_then(|g| guards.get(&g).copied().map(|d| (g, d)))
+                                {
                                     depth = d;
+                                    close_guard(&mut open, g);
                                 } else if let Some(l) = call.args.get(arg0).and_then(operand_local)
                                 {
                                     depth = guards
@@ -5826,6 +5843,11 @@ fn stack_walk(
                                             aliases.get(&l).and_then(|g| guards.get(g).copied())
                                         })
                                         .unwrap_or(Depth::Unknown);
+                                    if guards.contains_key(&l) {
+                                        close_guard(&mut open, l);
+                                    } else if let Some(&ag) = aliases.get(&l) {
+                                        close_guard(&mut open, ag);
+                                    }
                                 } else {
                                     depth = Depth::Unknown;
                                 }
@@ -5971,6 +5993,7 @@ fn stack_walk(
                 successors.push(*target);
                 if let Some(g) = place_local(place).filter(|l| guards.contains_key(l)) {
                     depth = guards[&g];
+                    close_guard(&mut open, g);
                 } else if place_local(place).is_some_and(|l| {
                     is_root_scope_local(body, llbc, l) || is_rooted_items_local(body, llbc, l)
                 }) {
@@ -6004,8 +6027,19 @@ fn stack_walk(
                         .any(|((l, _), d)| *l == 0 && d.lower_bound().is_some())
                     || slice_bases.contains(&0);
                 returns_index = Some(returns_index.unwrap_or(true) && this_returns_index);
+                // On Return each guard still open on this path is dropped, innermost
+                // first; the outermost one rewinds to the depth it opened at. A guard
+                // that is the return place itself is handed to the caller, so it does
+                // not rewind here. Push/pop roots are per graph
+                // (`ShadowStackFrameworkGCTransformer.push_roots`), so the slots above
+                // that depth are this graph's own.
+                let exit_depth = open
+                    .iter()
+                    .find(|&&g| g != 0)
+                    .and_then(|g| guards.get(g).copied())
+                    .unwrap_or(depth);
                 note_exit(
-                    depth,
+                    exit_depth,
                     "returns-at",
                     &mut why,
                     &mut leaves_above,
@@ -6033,8 +6067,18 @@ fn stack_walk(
                 None => depth,
                 Some(old) => old.join(depth),
             };
-            if depth_in[target] != Some(next) {
+            let next_open = match &open_in[target] {
+                None => open.clone(),
+                Some(old) => {
+                    let n = old.iter().zip(&open).take_while(|(a, b)| a == b).count();
+                    old[..n].to_vec()
+                }
+            };
+            let changed_depth = depth_in[target] != Some(next);
+            let changed_open = open_in[target].as_ref() != Some(&next_open);
+            if changed_depth || changed_open {
                 depth_in[target] = Some(next);
+                open_in[target] = Some(next_open);
                 queue.push_back(target);
             }
         }
@@ -7688,6 +7732,198 @@ mod tests {
             Ok(None) => panic!("expected returns-slot-index, got no bracket"),
             Err(reason) => panic!("expected returns-slot-index, got {reason}"),
         }
+    }
+
+    /// Harvest Return while this body's own Open is still live is the
+    /// entry depth of that bracket (`analyze` forgives the same Return).
+    /// A caller of such a helper is not `calls-stack-sensitive-fn`.
+    #[test]
+    fn harvest_treats_return_inside_own_bracket_as_depth_neutral() {
+        let llbc = stack_ops_llbc();
+        let copy = |i| json!({"Read": place(i)});
+        let helper = body_of(
+            4,
+            vec![
+                bb(call_fun(1, vec![], 1, 1)),
+                bb_stmts(
+                    vec![assign_local(
+                        2,
+                        json!({"Aggregate": [
+                            {"Array": [ty(), {"Deduplicated": 1}, null]},
+                            [{"Move": place(0)}]
+                        ]}),
+                    )],
+                    call_fun(8, vec![json!({"Move": place(2)})], 3, 2),
+                ),
+                bb(call_fun(2, vec![copy(3)], 0, 3)),
+                bb(json!("Return")),
+                json!({
+                    "statements": [],
+                    "terminator": {"span": span(), "kind": drop_local(1, 5)},
+                    "kind": "Cleanup"
+                }),
+                bb_cleanup(json!("UnwindResume")),
+            ],
+        );
+        let walk = stack_walk(&helper, &llbc, &|_| CalleeEffect::none());
+        assert!(
+            !walk.effect().leaves_above && walk.effect().is_none() && walk.saw_open,
+            "Return inside own bracket must be depth-neutral: {}",
+            walk.effect().describe()
+        );
+        assert!(
+            is_neutral(&helper, &llbc),
+            "harvest classifies the helper as effect none with saw_open"
+        );
+
+        let file = json!({
+            "charon_version": "t",
+            "has_errors": false,
+            "translated": {
+                "crate_name": "c",
+                "type_decls": [frame_anchor_type_decl(), root_scope_type_decl()],
+                "fun_decls": [
+                    null,
+                    opaque_fun(1, &["pyre_object", "gc_roots", "push_roots"], json!("Opaque")),
+                    opaque_fun(2, &["pyre_object", "gc_roots", "pin_roots"], json!("Opaque")),
+                    opaque_fun(3, &["pyre_object", "gc_roots", "shadow_stack_get"], json!("Opaque")),
+                    opaque_fun(
+                        4,
+                        &["fixture", "own_bracket_helper"],
+                        unstructured_fun_body(
+                            4,
+                            vec![
+                                bb(call_fun(1, vec![], 1, 1)),
+                                bb_stmts(
+                                    vec![assign_local(
+                                        2,
+                                        json!({"Aggregate": [
+                                            {"Array": [ty(), {"Deduplicated": 1}, null]},
+                                            [{"Move": place(0)}]
+                                        ]}),
+                                    )],
+                                    call_fun(2, vec![json!({"Move": place(2)})], 3, 2),
+                                ),
+                                bb(call_fun(3, vec![copy(3)], 0, 3)),
+                                bb(json!("Return")),
+                                json!({
+                                    "statements": [],
+                                    "terminator": {"span": span(), "kind": drop_local(1, 5)},
+                                    "kind": "Cleanup"
+                                }),
+                                bb_cleanup(json!("UnwindResume")),
+                            ],
+                        ),
+                    ),
+                    opaque_fun(
+                        5,
+                        &["fixture", "own_bracket_caller"],
+                        unstructured_fun_body(
+                            3,
+                            vec![
+                                bb(call_fun(1, vec![], 1, 1)),
+                                bb(call_fun(4, vec![], 2, 2)),
+                                bb(drop_local(1, 3)),
+                                bb(json!("Return")),
+                            ],
+                        ),
+                    )
+                ]
+            }
+        });
+        let harvested = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc");
+        ensure_stack_sensitive_fns(&harvested);
+        let helper_id = stack_fn_identity(&harvested, "own_bracket_helper");
+        assert!(
+            harvested.is_stack_depth_neutral_fn(&helper_id),
+            "discover_stack_effects must publish the helper as depth-neutral"
+        );
+        assert!(
+            !harvested.is_stack_leaves_above_fn(&helper_id),
+            "discover_stack_effects must not mark the helper leaves_above"
+        );
+        let caller_fd = harvested.fn_by_id(5).expect("caller");
+        let caller = caller_fd.unstructured().expect("caller body");
+        match analyze(&caller, &harvested) {
+            Err("calls-stack-sensitive-fn") => {
+                panic!(
+                    "caller of a depth-neutral own-bracket helper must not be calls-stack-sensitive-fn"
+                )
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => panic!("expected accepted erase of the caller, got no bracket"),
+            Err(reason) => panic!("expected accepted erase of the caller, got {reason}"),
+        }
+    }
+
+    /// Nested Open A then Open B, Return with both still open: the
+    /// outermost rewind is A's entry depth, not the join of A and B.
+    #[test]
+    fn harvest_nested_brackets_return_at_outer_entry_depth() {
+        let llbc = stack_ops_llbc();
+        let copy = |i| json!({"Read": place(i)});
+        let body = body_of(
+            5,
+            vec![
+                bb(call_fun(1, vec![], 1, 1)),
+                bb(call_fun(4, vec![copy(0)], 2, 2)),
+                bb(call_fun(1, vec![], 3, 3)),
+                bb(call_fun(4, vec![copy(0)], 4, 4)),
+                bb(json!("Return")),
+                json!({
+                    "statements": [],
+                    "terminator": {"span": span(), "kind": drop_local(3, 6)},
+                    "kind": "Cleanup"
+                }),
+                json!({
+                    "statements": [],
+                    "terminator": {"span": span(), "kind": drop_local(1, 7)},
+                    "kind": "Cleanup"
+                }),
+                bb_cleanup(json!("UnwindResume")),
+            ],
+        );
+        let walk = stack_walk(&body, &llbc, &|_| CalleeEffect::none());
+        assert!(
+            !walk.effect().leaves_above && walk.effect().is_none() && walk.saw_open,
+            "Return inside nested brackets must rewind to the outer entry: {}",
+            walk.effect().describe()
+        );
+    }
+
+    /// One arm opens a bracket then Returns; the other arm pins with no
+    /// Open. The bracketless pin is `leaves_above` and is not forgiven by
+    /// the other arm's Open.
+    #[test]
+    fn harvest_return_after_bracketless_pin_on_other_arm_leaves_above() {
+        let llbc = stack_ops_llbc();
+        let copy = |i| json!({"Read": place(i)});
+        let body = body_of(
+            4,
+            vec![
+                bb(json!({"Switch": {
+                    "discr": {"Read": place(0)},
+                    "targets": {"If": [1, 2]}
+                }})),
+                bb(call_fun(1, vec![], 1, 3)),
+                bb(call_fun(4, vec![copy(0)], 2, 4)),
+                bb(call_fun(4, vec![copy(0)], 2, 5)),
+                bb(json!("Return")),
+                bb(json!("Return")),
+                json!({
+                    "statements": [],
+                    "terminator": {"span": span(), "kind": drop_local(1, 7)},
+                    "kind": "Cleanup"
+                }),
+                bb_cleanup(json!("UnwindResume")),
+            ],
+        );
+        let walk = stack_walk(&body, &llbc, &|_| CalleeEffect::none());
+        assert!(
+            walk.effect().leaves_above,
+            "bracketless pin on one arm must be leaves_above: {}",
+            walk.effect().describe()
+        );
     }
 
     /// Identity of `SharedOpcodeHandler::anchor` (`eval::<Impl>::anchor`):
