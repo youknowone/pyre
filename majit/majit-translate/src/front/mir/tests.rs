@@ -83995,3 +83995,69 @@ fn interpreter_fixed_array_scalar_indexes_are_array_ops() {
         graph.dump()
     );
 }
+
+/// A value-used `w_none` function item is the function PBC passed by the caller.
+/// `tyref_fn_def_input_class_root` names it with the `"fn"` root so the
+/// `Option::unwrap_or_else` template does not seed its `f` argument as a
+/// classdef-less instance before `FunctionDesc.pycall` propagates that PBC.
+#[test]
+fn real_unwrap_or_else_fn_item_input_starts_at_bottom() {
+    use crate::annotator::model::SomeValue;
+    use crate::model::OpKind;
+    use crate::translator::rtyper::flowspace_adapter::derive_subject_inputcells;
+
+    let interpreter =
+        crate::test_support::load_ullbc(crate::runtime_names::artifacts::INTERPRETER_ULLBC);
+    let object = crate::test_support::load_ullbc(crate::runtime_names::artifacts::OBJECT_ULLBC);
+    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
+        &[interpreter, object],
+        crate::HostStaticAddrs {
+            error_carrier: crate::ErrorCarrierSpec {
+                carrier_path: "pyre_interpreter::error::PyError",
+                carrier_class: "",
+                carrier_wrappers: &[],
+                to_exc_object: Some(&[
+                    "pyre_interpreter",
+                    "error",
+                    "pyerror_to_exc_object",
+                ]),
+                from_exc_object: Some(("PyError", "from_exc_object")),
+            },
+            ..Default::default()
+        },
+        &[],
+        &["sys_displayhook", "unwrap_or_else", "w_none"],
+    )
+    .expect("lower the real Option::unwrap_or_else<w_none> specialization");
+    let names: Vec<&str> = program.functions.iter().map(|f| f.name.as_str()).collect();
+    let function = program
+        .functions
+        .iter()
+        .find(|f| f.name.starts_with("unwrap_or_else__spec_") && f.name.contains("w_none"))
+        .unwrap_or_else(|| panic!("missing unwrap_or_else<w_none>; functions={names:?}"));
+    let graph = function.graph();
+    let f_input = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .find_map(|op| match &op.kind {
+            OpKind::Input {
+                name, class_root, ..
+            } if name == "f" => Some(class_root.as_deref()),
+            _ => None,
+        });
+    assert_eq!(
+        f_input,
+        Some(Some("fn")),
+        "function-item input must retain its callable marker; graph={}",
+        graph.dump()
+    );
+
+    let cells = derive_subject_inputcells(graph, None)
+        .expect("real unwrap_or_else Inputs must have annotation seeds");
+    assert!(
+        matches!(cells.get(1), Some(SomeValue::Impossible)),
+        "slot 1 (`f`) must start at bottom for the caller's function PBC; cells={cells:?}\n{}",
+        graph.dump()
+    );
+}
