@@ -2852,11 +2852,12 @@ impl<'a> Lowering<'a> {
                 // read collapses to the bound element), and record the
                 // `(base, index)` pair so the paired `*p = v` write
                 // (`arr[i] = v` desugar) emits `ArrayWrite` from the
-                // `emit_projection_write` `Deref` arm.  `Vec<T>::index` /
-                // `Vec<T>::index_mut` ([`is_vec_index_call`]) lower
-                // identically — the resized-list indirection is supplied
-                // downstream by the repr-dispatched `getitem` / `setitem`,
-                // not here.
+                // `emit_projection_write` `Deref` arm. Fixed arrays and
+                // `Vec<T>::index` / `Vec<T>::index_mut`
+                // ([`is_array_index_call`] / [`is_vec_index_call`]) lower
+                // identically. The resized-list indirection for Vec is
+                // supplied downstream by the repr-dispatched `getitem` /
+                // `setitem`, not here.
                 //
                 // `Vec<T>::index_mut` yields a `&mut T`; binding
                 // `local_var[dest]` to the element value is sound only when
@@ -2868,6 +2869,7 @@ impl<'a> Lowering<'a> {
                 // escape guard (a failing shape stays residual — safe).  The
                 // read leaf (`index`, a value copy) needs no such guard.
                 let workspace_index = self.is_workspace_index_call(&reg);
+                let array_index = self.is_array_index_call(&reg, second_arg_ty.as_ref());
                 // `&vec[..]` / `&mut vec[..]` is Rust's whole-list borrowed
                 // view (`Index<RangeFull>`). RPython has no borrow wrapper:
                 // both sides are the same `SomeList` value.  Preserve that
@@ -3070,6 +3072,17 @@ impl<'a> Lowering<'a> {
                 let index_leg = args.len() == 2
                     && (workspace_index
                         || vable_array_var.is_some()
+                        || (array_index
+                            && (!is_array_index_mut_call(
+                                &reg,
+                                second_arg_ty.as_ref(),
+                                self.llbc,
+                                self.gc_struct_ids,
+                                &self.raw_alloc_flavor_structs,
+                                self.struct_fields,
+                            ) || index_mut_result_is_element(
+                                self.llbc, self.body, dest_local,
+                            )))
                         || (self.is_vec_index_call(&reg, second_arg_ty.as_ref())
                             && (!is_vec_index_mut_call(
                                 &reg,
@@ -3161,6 +3174,18 @@ impl<'a> Lowering<'a> {
                     let array_type_id = if workspace_index {
                         matches!(item_ty, ValueType::Ref(_))
                             .then(|| OBJECT_REF_GCARRAY_TYPE_ID.to_string())
+                    } else if array_index {
+                        first_arg_ty.as_ref().and_then(|ty| {
+                            let spelling = match tyref_reference_layout_string_with(
+                                ty,
+                                self.llbc,
+                                self.tombstoned_leaves,
+                            ) {
+                                Some(spelling) => spelling,
+                                None => tyref_to_ast_string(ty, self.llbc),
+                            };
+                            fixed_array_index_identity(false, &spelling).0
+                        })
                     } else if self.is_vec_index_call(&reg, second_arg_ty.as_ref())
                         && !reaches_declared_vable_array(&self.graph, &args[0])
                     {

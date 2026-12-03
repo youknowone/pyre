@@ -83963,3 +83963,35 @@ fn gil_ready_word_stays_int_banked_after_promote() {
         "raw-flavor static must stay llmemory.Address after Skip-arm resolve and promote_gc_field_bases, got {const_ref:?} owners={field_owners:?} harvest={harvested:?}"
     );
 }
+
+/// Fixed-size arrays are RPython `FixedSizeArray` values: scalar indexing is
+/// getarrayitem/setarrayitem, not a residual Rust trait call.
+#[test]
+fn interpreter_fixed_array_scalar_indexes_are_array_ops() {
+    let llbc = crate::test_support::load_ullbc(crate::runtime_names::artifacts::INTERPRETER_ULLBC);
+    let name = "pyre_interpreter::builtins::builtin_super";
+    let graph = crate::test_support::lower_function(llbc, name)
+        .unwrap_or_else(|err| panic!("lower {name}: {err:?}"));
+    let ops = graph_ops(&graph);
+    let residual: Vec<_> = ops
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments.starts_with(&["core".to_string(), "array".to_string()])
+                && segments
+                    .last()
+                    .is_some_and(|leaf| leaf == "index" || leaf == "index_mut") =>
+            {
+                Some(segments)
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        residual.is_empty(),
+        "{name} must lower fixed-array scalar indexing to array ops; residual={residual:?}\n{}",
+        graph.dump()
+    );
+}
