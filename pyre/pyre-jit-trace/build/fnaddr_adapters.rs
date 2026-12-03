@@ -367,29 +367,31 @@ fn emit_adapter(out: &mut String, adapter: &SelectedAdapter<'_>) {
         'f' => out.push_str(") -> f64 {\n"),
         _ => out.push_str(") {\n"),
     }
-    for (i, plan) in adapter.handle_refs.iter().enumerate() {
-        let Some(plan) = plan else {
-            continue;
-        };
-        if plan.cell {
-            let _ = writeln!(
-                out,
-                "    let a{i}_roots = ::pyre_object::gc_roots::push_roots();"
-            );
-            let _ = writeln!(
-                out,
-                "    let a{i}_slot = ::pyre_object::gc_roots::shadow_stack_len();"
-            );
-            let _ = writeln!(
-                out,
-                "    let a{i}_cell = a{i}_roots.pin_root(a{i} as usize as ::pyre_object::PyObjectRef);"
-            );
+    let rooted_args: Vec<_> = adapter
+        .handle_refs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, plan)| plan.as_ref().map(|plan| (i, plan)))
+        .collect();
+    if !rooted_args.is_empty() {
+        out.push_str("    let adapter_roots = ::pyre_object::gc_roots::push_roots();\n");
+        out.push_str("    let adapter_root_base = adapter_roots.pin_roots(&[\n");
+        for (i, _) in &rooted_args {
+            let _ = writeln!(out, "        a{i} as usize as ::pyre_object::PyObjectRef,");
         }
+        out.push_str("    ]);\n");
+    }
+    // `shadowstack.py` `push_roots`: publish the complete live set before
+    // reloading and unpacking any handle. Nothing between this loop and the
+    // native call can collect.
+    for (root_index, (i, plan)) in rooted_args.iter().enumerate() {
         let binding = if plan.mutable { "let mut" } else { "let" };
         let reg = if plan.cell {
-            format!("unsafe {{ *(a{i}_cell as *const i64) }}")
+            format!(
+                "unsafe {{ *(adapter_roots.get(adapter_root_base + {root_index}) as *const i64) }}"
+            )
         } else {
-            format!("a{i}")
+            format!("adapter_roots.get(adapter_root_base + {root_index}) as usize as i64")
         };
         let _ = write!(
             out,
@@ -423,14 +425,14 @@ fn emit_adapter(out: &mut String, adapter: &SelectedAdapter<'_>) {
         out.push_str("        )");
     }
     out.push_str("\n    };\n");
-    for (i, plan) in adapter.handle_refs.iter().enumerate() {
-        let Some(plan) = plan else {
-            continue;
-        };
+    for (root_index, (i, plan)) in rooted_args.iter().enumerate() {
         if !plan.cell || !plan.mutable {
             continue;
         }
-        let _ = writeln!(out, "    let a{i}_cell = a{i}_roots.get(a{i}_slot);");
+        let _ = writeln!(
+            out,
+            "    let a{i}_cell = adapter_roots.get(adapter_root_base + {root_index});"
+        );
         let _ = writeln!(
             out,
             "    ::pyre_object::gc_hook::try_gc_write_barrier(a{i}_cell as ::pyre_object::gc_hook::GCREF);"
