@@ -6,12 +6,12 @@ use std::sync::Arc;
 
 use majit_backend::{Backend, JitCellToken};
 use majit_backend_cranelift::{CraneliftBackend, force_token_to_dead_frame, jit_exc_raise};
-use majit_ir::forwarding::bound_operand_from_opref as rb;
+use majit_ir::forwarding::bound_operand_from_opref;
 use majit_ir::operand::Operand;
 use majit_ir::test_support::{RecordedTrace, Trace};
 use majit_ir::{
-    ArrayDescr, Descr, DescrRef, FieldDescr, GcRef, InputArg, InputArgRc, Op, OpCode, OpRc, OpRef,
-    Type, Value,
+    ArrayDescr, CompileArena, Descr, DescrRef, FieldDescr, GcRef, InputArg, InputArgRc, Op, OpCode,
+    OpRc, OpRef, Type, Value,
 };
 
 /// The recorder's inputarg identities, cloned as handles (same boxes).
@@ -2171,6 +2171,8 @@ fn test_compiled_bridge_guard_failure() {
 
 #[test]
 fn test_compiled_callee_guard_failure_preserves_fail_args() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     // Compile a callee trace with a guard that fails:
     //   input(x) -> cmp = x > 10 -> guard_true(cmp) -> finish(x)
     let callee_inputargs = vec![InputArg::new_int_rc(0)];
