@@ -11207,8 +11207,13 @@ impl<'a> Lowering<'a> {
         if matches!(crate_root, "core" | "std" | "alloc") {
             return None;
         }
+        // `MethodDesc.func_args` prepends the receiver's own classdef, and
+        // `Bookkeeper.getuniqueclassdef` keys one per instantiation: read
+        // `self` from the call's substituted signature.
+        let self_ty = super::super::address::call_substituted_inputs(fd, &reg.generics, self.llbc)
+            .and_then(|inputs| inputs.into_iter().next());
         tyref_input_class_root(
-            fd.signature.inputs.first()?,
+            self_ty.as_ref().or(fd.signature.inputs.first())?,
             self.llbc,
             self.tombstoned_leaves,
             self.struct_fields,
