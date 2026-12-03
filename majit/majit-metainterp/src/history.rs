@@ -504,9 +504,9 @@ pub(crate) mod test_support {
             .collect()
     }
 
-    pub(crate) fn rooted_operand_from_opref(a: OpRef) -> Operand {
+    pub(crate) fn rooted_operand_from_opref(a: OpRef, arena: &CompileArena) -> Operand {
         if a.is_none() || a.is_constant() {
-            return Operand::from_opref(a);
+            return Operand::from_opref_in(a, arena);
         }
         let ty = a.ty().unwrap_or(Type::Void);
         match a {

@@ -2171,9 +2171,10 @@ impl Optimizer {
             && let Some(bound) = ctx.peek_intbound_box(&resolved_box)
             && bound.is_constant()
         {
-            return majit_ir::operand::Operand::const_(majit_ir::Const::Int(
-                bound.get_constant_int(),
-            ));
+            return majit_ir::operand::Operand::const_in(
+                majit_ir::Const::Int(bound.get_constant_int()),
+                &ctx.arena,
+            );
         }
         if ctx.is_virtual(&resolved_box) {
             // Virtualizable represents an existing heap object with tracked
@@ -6989,7 +6990,7 @@ mod tests {
                 OpCode::IntGt,
                 &[
                     rooted_resop_operand(Type::Int, 5),
-                    Operand::const_from_value(majit_ir::Value::Int(27)),
+                    Operand::const_from_value_in(majit_ir::Value::Int(27), &opt.arena),
                 ],
             ),
         ];
@@ -7033,7 +7034,7 @@ mod tests {
                 OpCode::IntGt,
                 &[
                     rooted_resop_operand(Type::Int, 3),
-                    Operand::const_from_value(majit_ir::Value::Int(27)),
+                    Operand::const_from_value_in(majit_ir::Value::Int(27), &opt.arena),
                 ],
             ),
         ];
@@ -7830,8 +7831,8 @@ mod tests {
         let call_rc = OpRc::new(Op::with_descr(
             OpCode::CallI,
             &[
-                Operand::const_from_value(majit_ir::Value::Int(0x2000)),
-                Operand::const_from_value(majit_ir::Value::Int(24)),
+                Operand::const_from_value_in(majit_ir::Value::Int(0x2000), &ctx.arena),
+                Operand::const_from_value_in(majit_ir::Value::Int(24), &ctx.arena),
             ],
             malloc_descr,
         ));
@@ -7846,7 +7847,10 @@ mod tests {
         let mut opt = Optimizer::new();
         let op = Op::with_descr(
             OpCode::RawLoadI,
-            &[b10, Operand::const_from_value(majit_ir::Value::Int(16))],
+            &[
+                b10,
+                Operand::const_from_value_in(majit_ir::Value::Int(16), &ctx.arena),
+            ],
             array_descr,
         );
         let (mut seeded_ops, snapshots) =
@@ -8121,7 +8125,8 @@ mod tests {
 
         let a = rooted_inputarg_operand(Type::Int, 0);
         let b_arg = rooted_inputarg_operand(Type::Int, 1);
-        let four = Operand::const_from_value(majit_ir::Value::Int(4));
+        let mut unroll = UnrollOptimizer::new();
+        let four = Operand::const_from_value_in(majit_ir::Value::Int(4), &unroll.compile_arena);
         let cmp = Op::new(OpCode::IntGe, &[a.clone(), b_arg.clone()]);
         cmp.pos().set(OpRef::int_op(2));
         let guard_true = Op::with_descr(
@@ -8140,7 +8145,6 @@ mod tests {
         jump.pos().set(OpRef::void_op(5));
         let ops = vec![cmp, guard_true, guard_value, jump];
         let (ops, snapshots) = crate::optimizeopt::seed_empty_guard_snapshots(&ops);
-        let mut unroll = UnrollOptimizer::new();
         unroll.trace_inputargs = vec![a.clone(), b_arg.clone()];
         unroll.snapshot_boxes = snapshots;
         let (result, _) = unroll.optimize_trace_with_constants_and_inputs(

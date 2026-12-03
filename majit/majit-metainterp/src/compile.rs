@@ -1301,17 +1301,21 @@ mod tests {
     #[test]
     fn test_stamp_guard_descr_keeps_vable_array_out_of_frame_slots() {
         let mut memo = ResumeDataLoopMemo::new();
-        let mut env = SimpleBoxEnv::new(CompileArena::new());
+        let arena = CompileArena::new();
+        let mut env = SimpleBoxEnv::new(arena.clone());
         env.types.insert(0, Type::Ref);
         env.types.insert(1, Type::Int);
 
         let snapshot = Snapshot {
             vable_array: vec![
-                SnapshotBox::from_cached(rooted_operand_from_opref(OpRef::input_arg_ref(0))),
-                SnapshotBox::from_cached(rooted_operand_from_opref(OpRef::const_int(8))),
-                SnapshotBox::from_cached(rooted_operand_from_opref(OpRef::const_int(777))), // code object payload
-                SnapshotBox::from_cached(rooted_operand_from_opref(OpRef::const_int(2))),
-                SnapshotBox::from_cached(rooted_operand_from_opref(OpRef::const_int(999))), // namespace payload
+                SnapshotBox::from_cached(rooted_operand_from_opref(
+                    OpRef::input_arg_ref(0),
+                    &arena,
+                )),
+                SnapshotBox::from_cached(rooted_operand_from_opref(OpRef::const_int(8), &arena)),
+                SnapshotBox::from_cached(rooted_operand_from_opref(OpRef::const_int(777), &arena)), // code object payload
+                SnapshotBox::from_cached(rooted_operand_from_opref(OpRef::const_int(2), &arena)),
+                SnapshotBox::from_cached(rooted_operand_from_opref(OpRef::const_int(999), &arena)), // namespace payload
             ],
             vref_array: vec![],
             framestack: vec![SnapshotFrame {
@@ -1320,6 +1324,7 @@ mod tests {
                 py_pc: 8,
                 boxes: vec![SnapshotBox::from_cached(rooted_operand_from_opref(
                     OpRef::input_arg_int(1),
+                    &arena,
                 ))],
             }],
         };

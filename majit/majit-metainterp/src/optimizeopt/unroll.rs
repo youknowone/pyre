@@ -6317,10 +6317,12 @@ mod tests {
             ResumeDataLoopMemo, SimpleBoxEnv, Snapshot, SnapshotBox, TAGBOX, untag,
         };
 
-        let env = SimpleBoxEnv::new(CompileArena::new());
-        let caught = crate::history::test_support::rooted_operand_from_opref(OpRef::ref_op(27));
+        let arena = CompileArena::new();
+        let env = SimpleBoxEnv::new(std::rc::Rc::clone(&arena));
+        let caught =
+            crate::history::test_support::rooted_operand_from_opref(OpRef::ref_op(27), &arena);
         let null_result =
-            crate::history::test_support::rooted_operand_from_opref(OpRef::ref_op(26));
+            crate::history::test_support::rooted_operand_from_opref(OpRef::ref_op(26), &arena);
         assert!(
             !caught.same_box(&null_result),
             "the two refs must be distinct boxes"

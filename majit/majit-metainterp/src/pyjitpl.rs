@@ -33669,12 +33669,15 @@ mod tests {
             vec![
                 SnapshotBox::from_cached(crate::history::test_support::rooted_operand_from_opref(
                     OpRef::input_arg_int(0),
+                    &arena,
                 )),
                 SnapshotBox::from_cached(crate::history::test_support::rooted_operand_from_opref(
                     OpRef::ref_op(2),
+                    &arena,
                 )),
                 SnapshotBox::from_cached(crate::history::test_support::rooted_operand_from_opref(
                     OpRef::int_op(3),
+                    &arena,
                 )),
             ]
             .into(),
@@ -33686,9 +33689,11 @@ mod tests {
             vec![
                 SnapshotBox::from_cached(crate::history::test_support::rooted_operand_from_opref(
                     OpRef::input_arg_ref(1),
+                    &arena,
                 )),
                 SnapshotBox::from_cached(crate::history::test_support::rooted_operand_from_opref(
                     OpRef::ref_op(2),
+                    &arena,
                 )),
             ]
             .into(),
