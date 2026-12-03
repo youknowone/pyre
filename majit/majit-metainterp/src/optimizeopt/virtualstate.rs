@@ -2506,7 +2506,7 @@ impl GuardRequirement {
                 let class_b = Operand::const_from_value(Value::Int(*expected_class));
                 let op = Op::new(OpCode::GuardClass, &[box_.clone(), class_b]);
                 op.setfailargs(Default::default());
-                let rc = majit_ir::OpRc::new(op);
+                let rc = majit_ir::OpRc::new_in(&ctx.arena, op);
                 ctx.arena.adopt_op(&rc);
                 vec![rc]
             }
@@ -2521,14 +2521,14 @@ impl GuardRequirement {
                 let class_b = Operand::const_from_value(Value::Int(*expected_class));
                 let op = Op::new(OpCode::GuardNonnullClass, &[box_.clone(), class_b]);
                 op.setfailargs(Default::default());
-                let rc = majit_ir::OpRc::new(op);
+                let rc = majit_ir::OpRc::new_in(&ctx.arena, op);
                 ctx.arena.adopt_op(&rc);
                 vec![rc]
             }
             GuardRequirement::GuardNonnull { box_, .. } => {
                 let op = Op::new(OpCode::GuardNonnull, std::slice::from_ref(box_));
                 op.setfailargs(Default::default());
-                let rc = majit_ir::OpRc::new(op);
+                let rc = majit_ir::OpRc::new_in(&ctx.arena, op);
                 ctx.arena.adopt_op(&rc);
                 vec![rc]
             }
@@ -2549,7 +2549,7 @@ impl GuardRequirement {
                 };
                 let op = Op::new(OpCode::GuardValue, &[box_.clone(), val_b]);
                 op.setfailargs(Default::default());
-                let rc = majit_ir::OpRc::new(op);
+                let rc = majit_ir::OpRc::new_in(&ctx.arena, op);
                 ctx.arena.adopt_op(&rc);
                 vec![rc]
             }

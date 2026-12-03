@@ -948,7 +948,7 @@ where
         } else {
             res.pos().set(src.pos().get());
         }
-        let res = OpRc::new(res);
+        let res = OpRc::new_in(&self.arena, res);
         if !is_void_result {
             // opencoder.py caches (and so keeps) only value ops.
             self.arena.adopt_op(&res);
@@ -1435,7 +1435,7 @@ impl<'a> Iterator for ByteTraceIter<'a> {
         // opencoder.py `self._cache[self._index] = res` — the
         // fresh op IS the cached box object, so a later TAGBOX arg binds
         // to this exact `Rc` (`from_bound_op` → `Operand::Op`).
-        let op: majit_ir::OpRc = OpRc::new(op);
+        let op: majit_ir::OpRc = OpRc::new_in(&self.arena, op);
         // opencoder.py combine_uint — cache non-void result at `_index`, bump.
         if ty != Type::Void {
             // opencoder.py caches (and so keeps) only value ops.

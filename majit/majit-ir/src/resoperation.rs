@@ -1333,6 +1333,119 @@ fn free_op_inner(p: std::ptr::NonNull<OpInner>) {
     OP_INNER_HEAP.lock().free.push(p);
 }
 
+/// Arena op chunks are `OP_CHUNK_BYTES`-aligned, so a slot finds its chunk
+/// header by masking its address.
+const OP_CHUNK_BYTES: usize = 8 * 1024;
+/// `OpInner.strong` bit set on a slot that lives in an arena chunk. The low
+/// bits stay the handle count.
+const ARENA_SLOT: usize = 1 << (usize::BITS - 2);
+
+#[repr(C)]
+struct OpChunkHeader {
+    /// Starts at the chunk's slot capacity. Each released slot subtracts one;
+    /// retiring the chunk subtracts the never-used slots. Zero frees the chunk.
+    live: std::sync::atomic::AtomicUsize,
+}
+
+const fn op_chunk_first_slot_offset() -> usize {
+    std::mem::size_of::<OpChunkHeader>().next_multiple_of(std::mem::align_of::<OpInner>())
+}
+
+const fn op_chunk_capacity() -> usize {
+    (OP_CHUNK_BYTES - op_chunk_first_slot_offset()) / std::mem::size_of::<OpInner>()
+}
+
+const _: () = {
+    assert!(op_chunk_capacity() >= 16);
+    assert!(std::mem::align_of::<OpInner>() <= OP_CHUNK_BYTES);
+};
+
+fn op_chunk_layout() -> std::alloc::Layout {
+    std::alloc::Layout::from_size_align(OP_CHUNK_BYTES, OP_CHUNK_BYTES).unwrap()
+}
+
+fn op_chunk_header(slot: *mut OpInner) -> *const OpChunkHeader {
+    ((slot as usize) & !(OP_CHUNK_BYTES - 1)) as *const OpChunkHeader
+}
+
+fn op_chunk_sub(header: *const OpChunkHeader, n: usize) {
+    if n == 0 {
+        return;
+    }
+    let prev = unsafe {
+        (*header)
+            .live
+            .fetch_sub(n, std::sync::atomic::Ordering::AcqRel)
+    };
+    debug_assert!(prev >= n);
+    if prev == n {
+        unsafe {
+            std::alloc::dealloc(header as *mut u8, op_chunk_layout());
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct OpChunkCursor {
+    base: std::cell::Cell<*mut u8>,
+    next: std::cell::Cell<usize>,
+}
+
+impl OpChunkCursor {
+    pub(crate) const fn new() -> Self {
+        Self {
+            base: std::cell::Cell::new(std::ptr::null_mut()),
+            next: std::cell::Cell::new(0),
+        }
+    }
+
+    fn alloc(&self) -> std::ptr::NonNull<OpInner> {
+        let capacity = op_chunk_capacity();
+        if self.base.get().is_null() || self.next.get() == capacity {
+            self.retire();
+            let layout = op_chunk_layout();
+            let raw = unsafe { std::alloc::alloc(layout) };
+            if raw.is_null() {
+                std::alloc::handle_alloc_error(layout);
+            }
+            unsafe {
+                (raw as *mut OpChunkHeader).write(OpChunkHeader {
+                    live: std::sync::atomic::AtomicUsize::new(capacity),
+                });
+            }
+            self.base.set(raw);
+            self.next.set(0);
+        }
+        let next = self.next.get();
+        let slot = unsafe {
+            self.base
+                .get()
+                .add(op_chunk_first_slot_offset() + next * std::mem::size_of::<OpInner>())
+                as *mut OpInner
+        };
+        self.next.set(next + 1);
+        unsafe { std::ptr::NonNull::new_unchecked(slot) }
+    }
+
+    fn retire(&self) {
+        let base = self.base.get();
+        if !base.is_null() {
+            op_chunk_sub(
+                base as *const OpChunkHeader,
+                op_chunk_capacity() - self.next.get(),
+            );
+            self.base.set(std::ptr::null_mut());
+            self.next.set(0);
+        }
+    }
+}
+
+impl Drop for OpChunkCursor {
+    fn drop(&mut self) {
+        self.retire();
+    }
+}
+
 /// `GuardResOp` extra lives on the ResOperation in the nursery upstream.
 /// Chunked slots keep `Box<OpKindExtra>` (32–40 B) off the process
 /// allocator on the regex `and`/`or` leaf.
@@ -1471,6 +1584,20 @@ impl OpRc {
         OpRc { ptr }
     }
 
+    /// `resoperation.py` ResOperation(): the compile's nursery. Same handle
+    /// semantics as [`OpRc::new`]; the slot lives in `arena`'s chunk and
+    /// outlives the arena while any handle remains.
+    pub fn new_in(arena: &crate::compile_arena::CompileArena, op: Op) -> Self {
+        let ptr = arena.op_cursor().alloc();
+        unsafe {
+            ptr.as_ptr().write(OpInner {
+                strong: std::cell::Cell::new(1 | ARENA_SLOT),
+                value: op,
+            });
+        }
+        OpRc { ptr }
+    }
+
     pub fn ptr_eq(this: &Self, other: &Self) -> bool {
         this.ptr == other.ptr
     }
@@ -1480,7 +1607,12 @@ impl OpRc {
     }
 
     pub fn strong_count(this: &Self) -> usize {
-        unsafe { this.ptr.as_ref().strong.get() }
+        let w = unsafe { this.ptr.as_ref().strong.get() };
+        #[cfg(debug_assertions)]
+        if w == RELEASED_STRONG {
+            return w;
+        }
+        w & !ARENA_SLOT
     }
 
     pub fn into_raw(this: Self) -> *const Op {
@@ -1551,8 +1683,9 @@ impl Drop for OpRc {
             inner.strong.get() != RELEASED_STRONG,
             "use of a released Op"
         );
-        let n = inner.strong.get() - 1;
-        if n == 0 {
+        let w = inner.strong.get();
+        let n = w - 1;
+        if n & !ARENA_SLOT == 0 {
             release_op_inner(self.ptr);
         } else {
             inner.strong.set(n);
@@ -1565,6 +1698,7 @@ impl Drop for OpRc {
 #[cold]
 #[inline(never)]
 fn release_op_inner(ptr: std::ptr::NonNull<OpInner>) {
+    let arena = unsafe { (*ptr.as_ptr()).strong.get() & ARENA_SLOT != 0 };
     #[cfg(debug_assertions)]
     unsafe {
         (*ptr.as_ptr()).strong.set(RELEASED_STRONG);
@@ -1572,7 +1706,11 @@ fn release_op_inner(ptr: std::ptr::NonNull<OpInner>) {
     unsafe {
         std::ptr::drop_in_place(&mut (*ptr.as_ptr()).value);
     }
-    free_op_inner(ptr);
+    if arena {
+        op_chunk_sub(op_chunk_header(ptr.as_ptr()), 1);
+    } else {
+        free_op_inner(ptr);
+    }
 }
 
 impl std::ops::Deref for OpRc {
@@ -8159,5 +8297,50 @@ mod tests {
             OpRc::increment_strong_count(raw)
         }));
         assert!(r.is_err());
+    }
+
+    #[test]
+    fn arena_ops_outlive_their_arena() {
+        let arena = crate::compile_arena::CompileArena::new();
+        let n = 2 * op_chunk_capacity() + 3;
+        let mut kept = Vec::new();
+        for i in 0..n {
+            let op = OpRc::new_in(&arena, Op::new(OpCode::SameAsI, &[]));
+            if i % 7 == 0 {
+                kept.push(op);
+            }
+        }
+        drop(arena);
+        for op in &kept {
+            assert_eq!(op.opcode, OpCode::SameAsI);
+            assert_eq!(OpRc::strong_count(op), 1);
+        }
+        drop(kept);
+    }
+
+    #[test]
+    fn arena_op_count_ignores_flag() {
+        let arena = crate::compile_arena::CompileArena::new();
+        let op = OpRc::new_in(&arena, Op::new(OpCode::SameAsI, &[]));
+        assert_eq!(OpRc::strong_count(&op), 1);
+        let cloned = op.clone();
+        assert_eq!(OpRc::strong_count(&op), 2);
+        drop(cloned);
+        assert_eq!(OpRc::strong_count(&op), 1);
+    }
+
+    #[test]
+    fn heap_and_arena_ops_drop_their_payload_once() {
+        let descr = crate::make_loop_target_descr(1, false);
+        let before = std::sync::Arc::strong_count(&descr);
+        {
+            let heap = OpRc::new(Op::with_descr(OpCode::Label, &[], descr.clone()));
+            let arena = crate::compile_arena::CompileArena::new();
+            let arena_op = OpRc::new_in(&arena, Op::with_descr(OpCode::Label, &[], descr.clone()));
+            drop(heap);
+            drop(arena_op);
+            drop(arena);
+        }
+        assert_eq!(std::sync::Arc::strong_count(&descr), before);
     }
 }

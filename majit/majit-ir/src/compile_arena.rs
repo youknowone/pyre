@@ -19,6 +19,7 @@ use crate::value::InputArgRc;
 /// `history.py TargetToken.short_preamble`, `unroll.py ExportedState`,
 /// and `compile.py compile_retrace` `partial_trace` keep those objects
 /// reachable after `compile_*` returns. This list is that reachability.
+/// Arena-minted ops are bump-allocated in this arena's chunks.
 ///
 /// Single-thread compile only. `TargetToken` already `unsafe impl Send
 /// + Sync` over `Rc`-carrying `ShortPreamble` (`history.rs` TargetToken).
@@ -26,6 +27,7 @@ use crate::value::InputArgRc;
 pub struct CompileArena {
     ops: RefCell<Vec<OpRc>>,
     inputargs: RefCell<Vec<InputArgRc>>,
+    op_cursor: crate::resoperation::OpChunkCursor,
 }
 
 impl CompileArena {
@@ -33,7 +35,12 @@ impl CompileArena {
         Rc::new(Self {
             ops: RefCell::new(Vec::new()),
             inputargs: RefCell::new(Vec::new()),
+            op_cursor: crate::resoperation::OpChunkCursor::new(),
         })
+    }
+
+    pub(crate) fn op_cursor(&self) -> &crate::resoperation::OpChunkCursor {
+        &self.op_cursor
     }
 
     pub fn adopt_op(&self, op: &OpRc) {

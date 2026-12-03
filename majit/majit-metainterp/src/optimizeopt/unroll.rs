@@ -2128,7 +2128,7 @@ impl UnrollOptimizer {
                     // InvalidLoop; this function returns Result, so `?`
                     // carries it out (final_ctx is abandoned with the
                     // discarded trace).
-                    let end_jump_rc = OpRc::new(end_jump.clone());
+                    let end_jump_rc = OpRc::new_in(&final_ctx.arena, end_jump.clone());
                     final_ctx.arena.adopt_op(&end_jump_rc);
                     opt_p2.send_extra_operation(&end_jump_rc, &mut final_ctx)?;
                     let redirected_tail_ops: Vec<majit_ir::OpRc> = final_ctx.take_new_operations();
@@ -4191,7 +4191,7 @@ impl OptUnroll {
                     let load = Op::new(opcode, std::slice::from_ref(&frame_operand));
                     load.setdescr(descr);
                     load.pos().set(ctx.reserve_pos_typed(tp));
-                    let load_rc = OpRc::new(load);
+                    let load_rc = OpRc::new_in(&ctx.arena, load);
                     ctx.arena.adopt_op(&load_rc);
                     if let Err(e) = optimizer.send_extra_operation(&load_rc, ctx) {
                         ctx.signal_invalid_loop(e.0);
@@ -4207,7 +4207,7 @@ impl OptUnroll {
             // the flag into the Err, so re-defer it for the caller's
             // take_invalid_loop barrier (the None return below then reads as an
             // aborted jump rather than a successful one).
-            let jump_rc = OpRc::new(jump);
+            let jump_rc = OpRc::new_in(&ctx.arena, jump);
             ctx.arena.adopt_op(&jump_rc);
             if let Err(e) = optimizer.send_extra_operation(&jump_rc, ctx) {
                 ctx.signal_invalid_loop(e.0);
@@ -4475,7 +4475,7 @@ impl OptUnroll {
                 // unroll.py `inline_short_preamble`: mapping[sop] = op, then
                 // send_extra_operation(op). The mapping write happens before
                 // send_extra_operation.
-                let new_rc = OpRc::new(new_op);
+                let new_rc = OpRc::new_in(&ctx.arena, new_op);
                 ctx.arena.adopt_op(&new_rc);
                 mapping.insert(sp_op.pos().get(), Operand::from_bound_op(&new_rc));
                 replay_index += 1;

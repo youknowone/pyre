@@ -73,39 +73,39 @@ impl IntBoundMakeGuards for IntBound {
         let arena = std::rc::Rc::clone(&ctx.arena);
         // `op = ResOperation(opnum, [box, ConstInt(c)]); guards.append(op)`
         let mut producer = |opcode: OpCode, c: i64, guards: &mut Vec<OpRc>| {
-            let op = OpRc::new(Op::new(opcode, &[box_.clone(), const_int(c)]));
+            let op = OpRc::new_in(&arena, Op::new(opcode, &[box_.clone(), const_int(c)]));
             arena.adopt_op(&op);
             op.pos().set(ctx.alloc_op_position_typed(Type::Int));
             guards.push(op.clone());
             Operand::from_bound_op(&op)
         };
         if self.is_constant() {
-            let rc = OpRc::new(Op::new(
-                OpCode::GuardValue,
-                &[box_.clone(), const_int(self.upper)],
-            ));
+            let rc = OpRc::new_in(
+                &arena,
+                Op::new(OpCode::GuardValue, &[box_.clone(), const_int(self.upper)]),
+            );
             arena.adopt_op(&rc);
             guards.push(rc);
             return;
         }
         if self.lower > i64::MIN {
             let op = producer(OpCode::IntGe, self.lower, guards);
-            let rc = OpRc::new(Op::new(OpCode::GuardTrue, &[op]));
+            let rc = OpRc::new_in(&arena, Op::new(OpCode::GuardTrue, &[op]));
             arena.adopt_op(&rc);
             guards.push(rc);
         }
         if self.upper < i64::MAX {
             let op = producer(OpCode::IntLe, self.upper, guards);
-            let rc = OpRc::new(Op::new(OpCode::GuardTrue, &[op]));
+            let rc = OpRc::new_in(&arena, Op::new(OpCode::GuardTrue, &[op]));
             arena.adopt_op(&rc);
             guards.push(rc);
         }
         if !self.are_knownbits_implied() {
             let op = producer(OpCode::IntAnd, !self.tmask as i64, guards);
-            let rc = OpRc::new(Op::new(
-                OpCode::GuardValue,
-                &[op, const_int(self.tvalue as i64)],
-            ));
+            let rc = OpRc::new_in(
+                &arena,
+                Op::new(OpCode::GuardValue, &[op, const_int(self.tvalue as i64)]),
+            );
             arena.adopt_op(&rc);
             guards.push(rc);
         }

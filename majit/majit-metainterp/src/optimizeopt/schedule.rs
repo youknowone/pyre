@@ -586,7 +586,7 @@ impl VecScheduleState {
     /// than minting a position-only `Operand::Box`. The producer is adopted
     /// into the compile arena, which owns it for the compile.
     pub fn append_to_oplist(&mut self, op: Op, arena: &CompileArena) {
-        let rc = OpRc::new(op);
+        let rc = OpRc::new_in(arena, op);
         arena.adopt_op(&rc);
         self.oplist.push(rc);
     }

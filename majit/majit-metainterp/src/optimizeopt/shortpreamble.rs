@@ -472,7 +472,7 @@ impl PreambleOp {
             let fresh = ctx.alloc_op_position_typed(preamble_op.result_type());
             preamble_op.pos().set(fresh);
         }
-        let preamble_op = OpRc::new(preamble_op);
+        let preamble_op = OpRc::new_in(&ctx.arena, preamble_op);
         ctx.arena.adopt_op(&preamble_op);
         Some(ProducedShortOp {
             kind: self.kind.clone(),
@@ -800,7 +800,7 @@ impl ShortBoxes {
         // rename is applied at import, where `produce_arg` maps the entry to
         // its `short_inputargs` slot through `label_arg_idx`.
         same_as.pos().set(arg.to_opref());
-        let same_as = OpRc::new(same_as);
+        let same_as = OpRc::new_in(&ctx.arena, same_as);
         ctx.arena.adopt_op(&same_as);
         // shortpreamble.py `self.potential_ops[box] = ShortInputArg(...)`
         // — keyed by the label-arg Box itself.
@@ -1005,7 +1005,7 @@ impl ShortBoxes {
             // shortpreamble.py ProducedShortOp(short_op, preamble_op):
             // `short_op.res` is the Const; `copy_and_change` mints a
             // distinct preamble result box.
-            let preamble_op = OpRc::new(new_op);
+            let preamble_op = OpRc::new_in(&ctx.arena, new_op);
             ctx.arena.adopt_op(&preamble_op);
             short_boxes.push(ProducedShortOp {
                 res: short_op.res.clone(),

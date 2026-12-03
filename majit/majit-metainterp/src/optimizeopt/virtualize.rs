@@ -1608,7 +1608,7 @@ impl OptVirtualize {
         let vref_descr: DescrRef = self.vrefinfo.borrow().descr.clone();
 
         // virtualize.py: token = ResOperation(rop.FORCE_TOKEN, [])
-        let token_op = majit_ir::OpRc::new(Op::new(OpCode::ForceToken, &[]));
+        let token_op = majit_ir::OpRc::new_in(&ctx.arena, Op::new(OpCode::ForceToken, &[]));
         ctx.arena.adopt_op(&token_op);
         if let Some(o) = opt.as_deref_mut() {
             if let Err(crate::optimize::InvalidLoop(reason)) =
@@ -1642,11 +1642,10 @@ impl OptVirtualize {
         // virtualize.py: newop = ResOperation(rop.NEW_WITH_VTABLE, [],
         // descr=vref_descr). It takes the VIRTUAL_REF's position, which
         // resolves to it through `op.set_forwarded(newop)`.
-        let newop = majit_ir::OpRc::new(Op::with_descr(
-            OpCode::NewWithVtable,
-            &[],
-            vref_descr.clone(),
-        ));
+        let newop = majit_ir::OpRc::new_in(
+            &ctx.arena,
+            Op::with_descr(OpCode::NewWithVtable, &[], vref_descr.clone()),
+        );
         ctx.arena.adopt_op(&newop);
         newop.pos().set(op_rc.pos().get());
         let vinfo = VirtualInfo {
@@ -1725,7 +1724,7 @@ impl OptVirtualize {
             let arg_obj = obj_box.clone();
             let set_forced = Op::new(OpCode::SetfieldGc, &[arg_vref.clone(), arg_obj.clone()]);
             set_forced.setdescr(descr_forced);
-            let set_forced = OpRc::new(set_forced);
+            let set_forced = OpRc::new_in(&ctx.arena, set_forced);
             ctx.arena.adopt_op(&set_forced);
             send_extra_operation_from(opt, &set_forced, ctx);
         }
@@ -1736,7 +1735,7 @@ impl OptVirtualize {
         let arg_null = Operand::const_(majit_ir::Const::from_gcref(majit_ir::GcRef::NULL));
         let set_token = Op::new(OpCode::SetfieldGc, &[arg_vref.clone(), arg_null.clone()]);
         set_token.setdescr(descr_virtual_token);
-        let set_token = OpRc::new(set_token);
+        let set_token = OpRc::new_in(&ctx.arena, set_token);
         ctx.arena.adopt_op(&set_token);
         send_extra_operation_from(opt, &set_token, ctx);
 

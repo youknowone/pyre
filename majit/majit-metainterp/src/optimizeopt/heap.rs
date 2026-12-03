@@ -2578,7 +2578,7 @@ impl OptHeapState {
             let cmp_arg1 = Operand::const_(majit_ir::Const::Int(0));
             let cmp_op = Op::new(OpCode::IntNe, &[cmp_arg0, cmp_arg1]);
             cmp_op.pos().set(cmp_pos);
-            let cmp_rc = OpRc::new(cmp_op);
+            let cmp_rc = OpRc::new_in(&ctx.arena, cmp_op);
             ctx.arena.adopt_op(&cmp_rc);
             ctx.emit_rc(cmp_rc.clone());
             // unroll.py:409 parity: synthetic guards inherit

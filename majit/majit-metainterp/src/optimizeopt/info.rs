@@ -630,7 +630,10 @@ impl PtrInfoExt for PtrInfo {
             // info.py: PtrInfo base — no-op
             PtrInfo::NonNull { .. } => {
                 // info.py: NonNullPtrInfo.make_guards
-                let rc = OpRc::new(Op::new(OpCode::GuardNonnull, std::slice::from_ref(&op_b)));
+                let rc = OpRc::new_in(
+                    &ctx.arena,
+                    Op::new(OpCode::GuardNonnull, std::slice::from_ref(&op_b)),
+                );
                 ctx.arena.adopt_op(&rc);
                 short.push(rc);
             }
@@ -673,25 +676,32 @@ impl PtrInfoExt for PtrInfo {
                     // `cls_of_box()`.
                     let class_ref = alloc_const(Value::Int(cls));
                     if !ctx.remove_gctypeptr {
-                        let rc =
-                            OpRc::new(Op::new(OpCode::GuardNonnull, std::slice::from_ref(&op_b)));
+                        let rc = OpRc::new_in(
+                            &ctx.arena,
+                            Op::new(OpCode::GuardNonnull, std::slice::from_ref(&op_b)),
+                        );
                         ctx.arena.adopt_op(&rc);
                         short.push(rc);
-                        let rc =
-                            OpRc::new(Op::new(OpCode::GuardIsObject, std::slice::from_ref(&op_b)));
+                        let rc = OpRc::new_in(
+                            &ctx.arena,
+                            Op::new(OpCode::GuardIsObject, std::slice::from_ref(&op_b)),
+                        );
                         ctx.arena.adopt_op(&rc);
                         short.push(rc);
-                        let rc = OpRc::new(Op::new(
-                            OpCode::GuardClass,
-                            &[op_b.clone(), class_ref.clone()],
-                        ));
+                        let rc = OpRc::new_in(
+                            &ctx.arena,
+                            Op::new(OpCode::GuardClass, &[op_b.clone(), class_ref.clone()]),
+                        );
                         ctx.arena.adopt_op(&rc);
                         short.push(rc);
                     } else {
-                        let rc = OpRc::new(Op::new(
-                            OpCode::GuardNonnullClass,
-                            &[op_b.clone(), class_ref.clone()],
-                        ));
+                        let rc = OpRc::new_in(
+                            &ctx.arena,
+                            Op::new(
+                                OpCode::GuardNonnullClass,
+                                &[op_b.clone(), class_ref.clone()],
+                            ),
+                        );
                         ctx.arena.adopt_op(&rc);
                         short.push(rc);
                     }
@@ -718,25 +728,33 @@ impl PtrInfoExt for PtrInfo {
                         )
                         .vtable() as i64;
                     let vtable_const = alloc_const(Value::Int(vtable));
-                    let rc = OpRc::new(Op::new(OpCode::GuardNonnull, std::slice::from_ref(&op_b)));
+                    let rc = OpRc::new_in(
+                        &ctx.arena,
+                        Op::new(OpCode::GuardNonnull, std::slice::from_ref(&op_b)),
+                    );
                     ctx.arena.adopt_op(&rc);
                     short.push(rc);
                     if !ctx.remove_gctypeptr {
-                        let rc =
-                            OpRc::new(Op::new(OpCode::GuardIsObject, std::slice::from_ref(&op_b)));
+                        let rc = OpRc::new_in(
+                            &ctx.arena,
+                            Op::new(OpCode::GuardIsObject, std::slice::from_ref(&op_b)),
+                        );
                         ctx.arena.adopt_op(&rc);
                         short.push(rc);
                     }
-                    let rc = OpRc::new(Op::new(
-                        OpCode::GuardSubclass,
-                        &[op_b.clone(), vtable_const.clone()],
-                    ));
+                    let rc = OpRc::new_in(
+                        &ctx.arena,
+                        Op::new(OpCode::GuardSubclass, &[op_b.clone(), vtable_const.clone()]),
+                    );
                     ctx.arena.adopt_op(&rc);
                     short.push(rc);
                 } else {
                     // info.py:353 fall-through with neither class nor
                     // descr — base NonNullPtrInfo.make_guards.
-                    let rc = OpRc::new(Op::new(OpCode::GuardNonnull, std::slice::from_ref(&op_b)));
+                    let rc = OpRc::new_in(
+                        &ctx.arena,
+                        Op::new(OpCode::GuardNonnull, std::slice::from_ref(&op_b)),
+                    );
                     ctx.arena.adopt_op(&rc);
                     short.push(rc);
                 }
@@ -783,16 +801,19 @@ impl PtrInfoExt for PtrInfo {
                 } else {
                     None
                 };
-                let rc = OpRc::new(Op::new(OpCode::GuardNonnull, std::slice::from_ref(&op_b)));
+                let rc = OpRc::new_in(
+                    &ctx.arena,
+                    Op::new(OpCode::GuardNonnull, std::slice::from_ref(&op_b)),
+                );
                 ctx.arena.adopt_op(&rc);
                 short.push(rc);
                 if let Some(type_id) = type_id {
                     let type_id = type_id as i64;
                     let type_id_const = alloc_const(Value::Int(type_id));
-                    let rc = OpRc::new(Op::new(
-                        OpCode::GuardGcType,
-                        &[op_b.clone(), type_id_const.clone()],
-                    ));
+                    let rc = OpRc::new_in(
+                        &ctx.arena,
+                        Op::new(OpCode::GuardGcType, &[op_b.clone(), type_id_const.clone()]),
+                    );
                     ctx.arena.adopt_op(&rc);
                     short.push(rc);
                 }
@@ -800,7 +821,10 @@ impl PtrInfoExt for PtrInfo {
             PtrInfo::Constant(gcref) => {
                 // info.py: ConstPtrInfo.make_guards
                 let c = alloc_const(Value::Ref(*gcref));
-                let rc = OpRc::new(Op::new(OpCode::GuardValue, &[op_b.clone(), c.clone()]));
+                let rc = OpRc::new_in(
+                    &ctx.arena,
+                    Op::new(OpCode::GuardValue, &[op_b.clone(), c.clone()]),
+                );
                 ctx.arena.adopt_op(&rc);
                 short.push(rc);
             }
@@ -845,16 +869,19 @@ impl PtrInfoExt for PtrInfo {
                 } else {
                     None
                 };
-                let rc = OpRc::new(Op::new(OpCode::GuardNonnull, std::slice::from_ref(&op_b)));
+                let rc = OpRc::new_in(
+                    &ctx.arena,
+                    Op::new(OpCode::GuardNonnull, std::slice::from_ref(&op_b)),
+                );
                 ctx.arena.adopt_op(&rc);
                 short.push(rc);
                 if let Some(type_id) = type_id {
                     let type_id = type_id as i64;
                     let type_id_const = alloc_const(Value::Int(type_id));
-                    let rc = OpRc::new(Op::new(
-                        OpCode::GuardGcType,
-                        &[op_b.clone(), type_id_const.clone()],
-                    ));
+                    let rc = OpRc::new_in(
+                        &ctx.arena,
+                        Op::new(OpCode::GuardGcType, &[op_b.clone(), type_id_const.clone()]),
+                    );
                     ctx.arena.adopt_op(&rc);
                     short.push(rc);
                 }
@@ -880,11 +907,14 @@ impl PtrInfoExt for PtrInfo {
                 // in memory there is no length any guard could establish.
                 let has_length = ad.len_descr().is_some();
                 if has_length && !info.lenbound.is_unbounded() {
-                    let lenop = OpRc::new(Op::with_descr(
-                        OpCode::ArraylenGc,
-                        std::slice::from_ref(&op_b),
-                        info.descr.clone(),
-                    ));
+                    let lenop = OpRc::new_in(
+                        &ctx.arena,
+                        Op::with_descr(
+                            OpCode::ArraylenGc,
+                            std::slice::from_ref(&op_b),
+                            info.descr.clone(),
+                        ),
+                    );
                     ctx.arena.adopt_op(&lenop);
                     // ArrayPtrInfo.make_guards `lenop = ResOperation(
                     // ARRAYLEN_GC, [op])` followed by
@@ -915,20 +945,23 @@ impl PtrInfoExt for PtrInfo {
                 let zero = alloc_const(Value::Int(0));
                 // `op = ResOperation(INT_EQ, [op, CONST_0])` is then the
                 // GUARD_FALSE arg itself.
-                let eq_op = OpRc::new(Op::new(OpCode::IntEq, &[op_b.clone(), zero]));
+                let eq_op = OpRc::new_in(&ctx.arena, Op::new(OpCode::IntEq, &[op_b.clone(), zero]));
                 ctx.arena.adopt_op(&eq_op);
                 eq_op.pos().set(ctx.alloc_op_position_typed(Type::Int));
                 short.push(eq_op.clone());
-                let rc = OpRc::new(Op::new(
-                    OpCode::GuardFalse,
-                    &[Operand::from_bound_op(&eq_op)],
-                ));
+                let rc = OpRc::new_in(
+                    &ctx.arena,
+                    Op::new(OpCode::GuardFalse, &[Operand::from_bound_op(&eq_op)]),
+                );
                 ctx.arena.adopt_op(&rc);
                 short.push(rc);
             }
             PtrInfo::Str(sinfo) => {
                 // vstring.py: StrPtrInfo.make_guards
-                let rc = OpRc::new(Op::new(OpCode::GuardNonnull, std::slice::from_ref(&op_b)));
+                let rc = OpRc::new_in(
+                    &ctx.arena,
+                    Op::new(OpCode::GuardNonnull, std::slice::from_ref(&op_b)),
+                );
                 ctx.arena.adopt_op(&rc);
                 short.push(rc);
                 if let Some(ref bound) = sinfo.lenbound
@@ -943,7 +976,8 @@ impl PtrInfoExt for PtrInfo {
                     // [op])` is the box of `bound.make_guards(lenop, ...)`,
                     // which chains INT_GE/INT_LE/INT_AND →
                     // GUARD_TRUE/GUARD_VALUE pairs against it.
-                    let lenop = OpRc::new(Op::new(lenop_code, std::slice::from_ref(&op_b)));
+                    let lenop =
+                        OpRc::new_in(&ctx.arena, Op::new(lenop_code, std::slice::from_ref(&op_b)));
                     ctx.arena.adopt_op(&lenop);
                     lenop.pos().set(ctx.alloc_op_position_typed(Type::Int));
                     short.push(lenop.clone());
@@ -1324,7 +1358,7 @@ fn force_box_emit(
         optimizer: &mut Option<&mut crate::optimizeopt::optimizer::Optimizer>,
         op: Op,
     ) -> majit_ir::OpRc {
-        let rc = majit_ir::OpRc::new(op);
+        let rc = majit_ir::OpRc::new_in(&ctx.arena, op);
         ctx.arena.adopt_op(&rc);
         emit_op_rc(ctx, optimizer, rc)
     }

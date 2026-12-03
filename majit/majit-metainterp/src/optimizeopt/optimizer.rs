@@ -1063,7 +1063,7 @@ impl Optimizer {
             // Op.type_ carries `tp` intrinsically (`ResOperation.type` /
             // `same_as_for_type`); the immediate push below makes the
             // SameAs producer the authoritative type source.
-            let op_rc = OpRc::new(op);
+            let op_rc = OpRc::new_in(&ctx.arena, op);
             ctx.arena.adopt_op(&op_rc);
             ctx.emitted_operations
                 .insert(majit_ir::operand::Operand::from_bound_op(&op_rc));
@@ -2668,7 +2668,7 @@ impl Optimizer {
         // the same way `TraceIterator` seeds `_cache` once per input.
         let mut input_cache: Vec<(u32, Operand)> = Vec::new();
         for op in ops {
-            let rc = OpRc::new(op.clone());
+            let rc = OpRc::new_in(arena, op.clone());
             arena.adopt_op(&rc);
             for i in 0..rc.num_args() {
                 let arg = rc.arg(i);
@@ -4083,13 +4083,13 @@ impl Optimizer {
                 .unwrap_or(ops.len());
             let extra_same_as_len = loop_info.extra_same_as.len();
             for (offset, op) in loop_info.extra_same_as.into_iter().enumerate() {
-                let rc = OpRc::new(op);
+                let rc = OpRc::new_in(&self.arena, op);
                 self.arena.adopt_op(&rc);
                 ops.insert(term_idx + offset, rc);
             }
             let before_label_idx = term_idx + extra_same_as_len;
             for (offset, op) in loop_info.extra_before_label.into_iter().enumerate() {
-                let rc = OpRc::new(op);
+                let rc = OpRc::new_in(&self.arena, op);
                 self.arena.adopt_op(&rc);
                 ops.insert(before_label_idx + offset, rc);
             }
@@ -4737,7 +4737,7 @@ impl Optimizer {
                 ));
             }
         }
-        let jump_rc = OpRc::new(jump_op.clone());
+        let jump_rc = OpRc::new_in(&self.arena, jump_op.clone());
         self.arena.adopt_op(&jump_rc);
         self.send_extra_operation(&jump_rc, ctx)?;
         optimized_ops.append(&mut ctx.new_operations);
@@ -4955,7 +4955,7 @@ impl Optimizer {
                         // rewrite.py `replace_op_with`: the new op becomes the
                         // producer at this position before the next pass sees it;
                         // this also covers an argument-count change.
-                        let created = OpRc::new(op.clone());
+                        let created = OpRc::new_in(&self.arena, op.clone());
                         self.arena.adopt_op(&created);
                         OptContext::link_replaced_producer(walk_rc, &created);
                         minted = Some(created);
@@ -5004,7 +5004,7 @@ impl Optimizer {
                     );
                     // 5: Restart's new op carries `Op.type_` from
                     // construction; no side-table refresh needed.
-                    let restart_op_rc = OpRc::new(op);
+                    let restart_op_rc = OpRc::new_in(&self.arena, op);
                     self.arena.adopt_op(&restart_op_rc);
                     // replace_op_with: the walked-in producer (recorder /
                     // iterator box) is in hand. Forward it onto the rewrite
@@ -5081,7 +5081,7 @@ impl Optimizer {
             self.emit(rc.clone(), ctx)?;
             rc
         } else {
-            let created = OpRc::new((*current_op).clone());
+            let created = OpRc::new_in(&self.arena, (*current_op).clone());
             self.arena.adopt_op(&created);
             OptContext::link_replaced_producer(minted.as_ref().unwrap_or(op_rc), &created);
             self.emit_operation_inner(created.clone(), ctx, false)?;
@@ -5309,7 +5309,7 @@ impl Optimizer {
 
             // optimizer.py: op = self.emit_guard_operation(op, pendingfields)
             if let Some(newop) = self.emit_guard_operation(&op, ctx) {
-                let created = OpRc::new(newop);
+                let created = OpRc::new_in(&self.arena, newop);
                 self.arena.adopt_op(&created);
                 // Guard resume sharing copies into a second object.
                 OptContext::link_replaced_producer(&op, &created);
@@ -5815,7 +5815,7 @@ impl Optimizer {
             debug_assert!(false, "virtualize.py:89 assert i >= 0");
             return;
         };
-        let guard_rc = OpRc::new(guard_op);
+        let guard_rc = OpRc::new_in(&ctx.arena, guard_op);
         ctx.arena.adopt_op(&guard_rc);
         ctx.new_operations.insert(i, guard_rc);
     }

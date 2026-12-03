@@ -1445,7 +1445,7 @@ impl VectorizingOptimizerState {
                         // result is used as a scalar (e.g. carried by the jump).
                         // The renamed op becomes the new canonical producer box
                         // at this slot, so later consumers bind to this `Rc`.
-                        let member_op = OpRc::new(member_op);
+                        let member_op = OpRc::new_in(arena, member_op);
                         // schedule.py keeps the original member box alive through the
                         // operands that still name it; the arena owns both.
                         arena.adopt_op(&loop_.operations[member_idx]);
@@ -1513,7 +1513,7 @@ impl VectorizingOptimizerState {
         loop_.operations = strengthened
             .into_iter()
             .map(|op| {
-                let rc = OpRc::new(op);
+                let rc = OpRc::new_in(arena, op);
                 arena.adopt_op(&rc);
                 rc
             })
@@ -2056,7 +2056,7 @@ impl VectorizingOptimizerState {
                 &ctx.arena,
             );
             let zero_vec = vec_create.pos().get();
-            let vec_create = OpRc::new(vec_create);
+            let vec_create = OpRc::new_in(&ctx.arena, vec_create);
             ctx.arena.adopt_op(&vec_create);
             sched_state.invariant_oplist.push(vec_create);
 
@@ -2070,7 +2070,7 @@ impl VectorizingOptimizerState {
                 &ctx.arena,
             );
             let zeroed_vec = xor_op.pos().get();
-            let xor_op = OpRc::new(xor_op);
+            let xor_op = OpRc::new_in(&ctx.arena, xor_op);
             ctx.arena.adopt_op(&xor_op);
             sched_state.invariant_oplist.push(xor_op);
 
@@ -2087,7 +2087,7 @@ impl VectorizingOptimizerState {
                 &ctx.arena,
             );
             let seed_vec = pack_op.pos().get();
-            let pack_op = OpRc::new(pack_op);
+            let pack_op = OpRc::new_in(&ctx.arena, pack_op);
             ctx.arena.adopt_op(&pack_op);
             sched_state.invariant_oplist.push(pack_op);
 
@@ -2140,7 +2140,7 @@ impl VectorizingOptimizerState {
                         // result is used as a scalar (e.g. carried by the jump).
                         // The renamed op becomes the new canonical producer box
                         // at this slot, so later consumers bind to this `Rc`.
-                        let member_op = OpRc::new(member_op);
+                        let member_op = OpRc::new_in(&ctx.arena, member_op);
                         // schedule.py keeps the original member box alive through the
                         // operands that still name it; the arena owns both.
                         ctx.arena.adopt_op(&loop_.operations[member_idx]);
