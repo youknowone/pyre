@@ -2164,6 +2164,7 @@ impl<'a> Lowering<'a> {
             &forward_reached,
             dont_look_inside,
             &oopspec_fns,
+            struct_fields,
         );
         let function_scope_plan = collect_function_scope_spill_cells(
             llbc,
@@ -2174,6 +2175,7 @@ impl<'a> Lowering<'a> {
             dont_look_inside,
             &oopspec_fns,
             &cell_plan.locals,
+            struct_fields,
         );
         let function_scope_start = n_slots;
         n_slots += function_scope_plan.len();
