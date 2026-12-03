@@ -5949,6 +5949,11 @@ impl<'a> Lowering<'a> {
                 // (`PtrRepr.rtype_getattr` `getsubstruct`). The shared
                 // inlined-struct case above is the exception: it is the
                 // leaf copy, and `taken_by_address` stays unset.
+                let string_item = !borrow_kind_is_exclusive(&kind)
+                    && tyref_is_rust_heap_string(&place.ty, self.llbc)
+                    && matches!(&place.kind,
+                        PlaceKind::Projection(_, ProjectionElem::Tagged(index))
+                            if index.get("Index").is_some());
                 let v = self.resolve_borrowed_place(
                     mir_bb,
                     place,
@@ -5956,6 +5961,22 @@ impl<'a> Lowering<'a> {
                     borrow_kind_is_exclusive(&kind),
                     shared_struct,
                 )?;
+                if string_item {
+                    // `binaryop.py` `pairtype(SomeList, SomeInteger).getitem`
+                    // yields the string item. The host array projection is
+                    // its header address; convert at the shared item borrow,
+                    // as `bind_str_view_of_receiver` does for `as_ref`.
+                    let value = self
+                        .graph
+                        .alloc_value_var_with_type(crate::model::ConcreteType::GcRef);
+                    stamp_as_rstr_str(&value);
+                    let bb = self.emit_bb(mir_bb);
+                    self.graph
+                        .block_mut(bb)
+                        .operations
+                        .push(str_render_op(&v, value.clone()));
+                    return Ok((None, value));
+                }
                 // Remaining-pointer `&mut owner.gc_field` keeps the
                 // `taken_by_address` FieldRead (`InteriorPtrRepr`
                 // `numitemoffsets==0`). The leftover Variable is that
