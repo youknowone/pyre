@@ -627,6 +627,7 @@ fn compile_bridge_terminal_decline_invalidates_ca_callers() {
     use majit_backend_wasm::failguard::CompiledWasmLoop;
 
     let _serialized = HOST_COMPILE_LOCK.lock();
+    let arena = CompileArena::new();
     let mut backend = majit_backend_wasm::WasmBackend::new();
     let token = std::sync::Arc::new(majit_backend::JitCellToken::new(1));
     let clt = std::sync::Arc::new(majit_backend::CompiledLoopToken::new(1));
@@ -634,7 +635,11 @@ fn compile_bridge_terminal_decline_invalidates_ca_callers() {
     token.set_compiled_loop_token(Some(clt));
     let label_descr = majit_ir::make_loop_target_descr(70, false);
     backend
-        .compile_loop(&host_loop_inputargs(), &host_loop_ops(&label_descr), &token)
+        .compile_loop(
+            &host_loop_inputargs(),
+            &host_loop_ops(&label_descr, &arena),
+            &token,
+        )
         .expect("owner loop compiles");
 
     let caller_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -660,7 +665,7 @@ fn compile_bridge_terminal_decline_invalidates_ca_callers() {
         .compile_bridge(
             &fail_descr,
             &[InputArg::from_type_rc(Type::Int, 40)],
-            &host_bridge_ops(&label_descr),
+            &host_bridge_ops(&label_descr, &arena),
             &token,
         )
         .expect_err("arity mismatch is a terminal decline");
@@ -755,7 +760,7 @@ fn wasm_outlier_bridges_stay_compiled_at_runtime() {
 /// rewrite.py `get_box_replacement`: SameAsR/I is a forwarding edge.
 /// rewrite.rs `resolve` only follows `record_result_mapping`, so fold
 /// those aliases before the production rewrite sees the stores.
-fn fold_same_as_replacements(ops: Vec<Op>) -> Vec<Op> {
+fn fold_same_as_replacements(ops: Vec<Op>, arena: &CompileArena) -> Vec<Op> {
     let mut map = std::collections::HashMap::<OpRef, OpRef>::new();
     let resolve = |r: OpRef, map: &std::collections::HashMap<OpRef, OpRef>| {
         let mut cur = r;
@@ -783,7 +788,10 @@ fn fold_same_as_replacements(ops: Vec<Op>) -> Vec<Op> {
             let r = op.arg(i).to_opref();
             let resolved = resolve(r, &map);
             if resolved != r {
-                op.setarg(i, majit_ir::forwarding::bound_operand_from_opref(resolved));
+                op.setarg(
+                    i,
+                    majit_ir::forwarding::bound_operand_from_opref(resolved, arena),
+                );
             }
         }
     }
@@ -797,7 +805,7 @@ fn rewrite_ops_for_gc(
     wb: &codegen::WriteBarrierHelpers,
     arena: std::rc::Rc<CompileArena>,
 ) -> (Vec<Op>, Vec<OpRc>) {
-    let ops = fold_same_as_replacements(ops);
+    let ops = fold_same_as_replacements(ops, &arena);
     let mut rewriter = gc_rewriter();
     rewriter.malloc_zero_filled = false;
     let mut wb_descr = rewriter
@@ -902,14 +910,17 @@ fn rewrite_module_inputs(mut inputs: codegen::ModuleBuildInputs) -> codegen::Mod
     inputs
 }
 
-fn make_op(opcode: OpCode, args: &[OpRef], pos: OpRef) -> Op {
-    let bx: Vec<Operand> = args.iter().map(|a| rb(*a)).collect();
+fn make_op(opcode: OpCode, args: &[OpRef], pos: OpRef, arena: &CompileArena) -> Op {
+    let bx: Vec<Operand> = args
+        .iter()
+        .map(|a| bound_operand_from_opref(*a, arena))
+        .collect();
     let op = Op::new(opcode, &bx);
     op.pos().set(pos);
     op
 }
 
-use majit_ir::forwarding::bound_operand_from_opref as rb;
+use majit_ir::forwarding::bound_operand_from_opref;
 
 fn rewrite_frontend_ops(
     inputargs: &[InputArgRc],
@@ -945,10 +956,19 @@ fn rewrite_frontend_ops_with_gc(
     (ops, keep, arena)
 }
 
-fn make_guard(opcode: OpCode, args: &[OpRef], fail_args: &[OpRef]) -> Op {
-    let bx: Vec<Operand> = args.iter().map(|a| rb(*a)).collect();
+fn make_guard(opcode: OpCode, args: &[OpRef], fail_args: &[OpRef], arena: &CompileArena) -> Op {
+    let bx: Vec<Operand> = args
+        .iter()
+        .map(|a| bound_operand_from_opref(*a, arena))
+        .collect();
     let op = Op::new(opcode, &bx);
-    op.setfailargs(fail_args.iter().copied().map(rb).collect());
+    op.setfailargs(
+        fail_args
+            .iter()
+            .copied()
+            .map(|a| bound_operand_from_opref(a, arena))
+            .collect(),
+    );
     op
 }
 
@@ -1106,6 +1126,8 @@ fn module_shape(bytes: &[u8]) -> (Vec<(usize, usize)>, Vec<u32>, HashMap<String,
 
 #[test]
 fn sparse_value_ids_declare_only_addressable_value_locals() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![
         InputArg::from_type_rc(Type::Int, 0),
         InputArg::from_type_rc(Type::Int, 1),
@@ -1115,16 +1137,19 @@ fn sparse_value_ids_declare_only_addressable_value_locals() {
             OpCode::IntAdd,
             &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
             OpRef::int_op(2),
+            &arena,
         ),
         make_op(
             OpCode::IntAdd,
             &[OpRef::int_op(2), OpRef::const_int(1)],
             OpRef::int_op(40),
+            &arena,
         ),
         make_op(
             OpCode::IntAdd,
             &[OpRef::int_op(40), OpRef::const_int(1)],
             OpRef::int_op(900),
+            &arena,
         ),
         Op::new(OpCode::Finish, &[rb(OpRef::int_op(900))]),
     ];
@@ -1140,17 +1165,21 @@ fn sparse_value_ids_declare_only_addressable_value_locals() {
 
 #[test]
 fn same_as_reuses_its_source_local() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let ops = vec![
         make_op(
             OpCode::SameAsI,
             &[OpRef::input_arg_int(0)],
             OpRef::int_op(1),
+            &arena,
         ),
         make_op(
             OpCode::IntAdd,
             &[OpRef::int_op(1), OpRef::const_int(1)],
             OpRef::int_op(2),
+            &arena,
         ),
         Op::new(OpCode::Finish, &[rb(OpRef::int_op(2))]),
     ];
@@ -1166,6 +1195,8 @@ fn same_as_reuses_its_source_local() {
 
 #[test]
 fn same_as_does_not_alias_a_mutable_label_local() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let ops = vec![
         Op::new(OpCode::Label, &[rb(OpRef::input_arg_int(0))]),
@@ -1173,11 +1204,13 @@ fn same_as_does_not_alias_a_mutable_label_local() {
             OpCode::SameAsI,
             &[OpRef::input_arg_int(0)],
             OpRef::int_op(1),
+            &arena,
         ),
         make_op(
             OpCode::IntAdd,
             &[OpRef::input_arg_int(0), OpRef::const_int(1)],
             OpRef::int_op(2),
+            &arena,
         ),
         Op::new(OpCode::Jump, &[rb(OpRef::int_op(2))]),
     ];
@@ -1196,19 +1229,28 @@ fn same_as_before_label_defines_a_fresh_label_arg() {
     // Peeled header: preamble produces v1, SameAs copies it into the
     // LABEL-arg box, fall-through then reads that box. Without the
     // SameAs the backend declines (see the next test).
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let ops = vec![
         make_op(
             OpCode::IntAdd,
             &[OpRef::input_arg_int(0), OpRef::const_int(1)],
             OpRef::int_op(1),
+            &arena,
         ),
-        make_op(OpCode::SameAsI, &[OpRef::int_op(1)], OpRef::int_op(100)),
+        make_op(
+            OpCode::SameAsI,
+            &[OpRef::int_op(1)],
+            OpRef::int_op(100),
+            &arena,
+        ),
         Op::new(OpCode::Label, &[rb(OpRef::int_op(100))]),
         make_op(
             OpCode::IntAdd,
             &[OpRef::int_op(100), OpRef::const_int(1)],
             OpRef::int_op(2),
+            &arena,
         ),
         Op::new(OpCode::Jump, &[rb(OpRef::int_op(2))]),
     ];
@@ -1222,12 +1264,15 @@ fn unbound_read_without_a_producer_declines() {
     // A LABEL arg with no producer is a peeled-header live-in and is
     // defined at the LABEL. A Finish that reads a never-written box
     // is not; that local would stay the zero wasm initializes it to.
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let ops = vec![
         make_op(
             OpCode::IntAdd,
             &[OpRef::input_arg_int(0), OpRef::const_int(1)],
             OpRef::int_op(1),
+            &arena,
         ),
         Op::new(OpCode::Finish, &[rb(OpRef::int_op(100))]),
     ];
@@ -1276,6 +1321,8 @@ fn unbound_read_without_a_producer_declines() {
 /// parameters (`consider_label`); they must not trip unbound-pool decline.
 #[test]
 fn label_livein_inputarg_is_defined_at_the_label() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let live_in = OpRef::input_arg_int(101);
     let ops = vec![
@@ -1284,8 +1331,9 @@ fn label_livein_inputarg_is_defined_at_the_label() {
             OpCode::IntAdd,
             &[OpRef::input_arg_int(0), OpRef::const_int(1)],
             OpRef::int_op(1),
+            &arena,
         ),
-        make_guard(OpCode::GuardTrue, &[OpRef::int_op(1)], &[live_in]),
+        make_guard(OpCode::GuardTrue, &[OpRef::int_op(1)], &[live_in], &arena),
         Op::new(OpCode::Jump, &[rb(OpRef::int_op(1)), rb(live_in)]),
     ];
     let (bytes, guards) = build_module_default(&inputargs, &ops);
@@ -1300,6 +1348,8 @@ fn label_livein_inputarg_is_defined_at_the_label() {
 /// `label_ref_phi_without_a_producer_declines`.
 #[test]
 fn label_livein_inputarg_ref_is_defined_at_the_label() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let live_in = OpRef::input_arg_ref(101);
     let ops = vec![
@@ -1308,8 +1358,9 @@ fn label_livein_inputarg_ref_is_defined_at_the_label() {
             OpCode::IntAdd,
             &[OpRef::input_arg_int(0), OpRef::const_int(1)],
             OpRef::int_op(1),
+            &arena,
         ),
-        make_guard(OpCode::GuardTrue, &[OpRef::int_op(1)], &[live_in]),
+        make_guard(OpCode::GuardTrue, &[OpRef::int_op(1)], &[live_in], &arena),
         Op::new(OpCode::Jump, &[rb(OpRef::int_op(1)), rb(live_in)]),
     ];
     let (bytes, guards) = build_module_default(&inputargs, &ops);
@@ -1432,12 +1483,15 @@ fn build_module_with_gc_table(
 
 fn module_with_collecting_calls(call_count: usize) -> Vec<u8> {
     const WB_TARGET: i64 = 127;
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let mut ops = Vec::with_capacity(call_count + 2);
     for i in 0..call_count {
         let call = make_op(
             OpCode::CallMayForceI,
             &[OpRef::const_int(42)],
             OpRef::int_op(1 + i as u32),
+            &arena,
         );
         call.setdescr(majit_ir::descr::make_call_descr_full(
             0,
@@ -1488,7 +1542,7 @@ fn module_with_collecting_calls(call_count: usize) -> Vec<u8> {
         external_jump_key: 0,
         frame: codegen::FrameGeometry::compact(5, 2, 0, force_slots),
         ca,
-        arena: CompileArena::new(),
+        arena: std::rc::Rc::clone(&arena),
     };
     let (bytes, _, _, _) = codegen::build_wasm_module(&rewrite_module_inputs(inputs))
         .expect("wasm codegen should succeed");
@@ -1588,6 +1642,8 @@ fn body_has_loop(ops: &[wasmparser::Operator]) -> bool {
 /// arity 1 does not admit a spill helper, so an outlined exit is the only
 /// extra function.
 fn guard_exit_module(guard_count: usize, ref_fail: bool, exit_table_base: u32) -> Vec<u8> {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let fail = if ref_fail {
         OpRef::input_arg_ref(0)
     } else {
@@ -1599,6 +1655,7 @@ fn guard_exit_module(guard_count: usize, ref_fail: bool, exit_table_base: u32) -
             OpCode::CallMayForceI,
             &[OpRef::const_int(42)],
             OpRef::int_op(1),
+            &arena,
         );
         call.setdescr(majit_ir::descr::make_call_descr_full(
             0,
@@ -1615,6 +1672,7 @@ fn guard_exit_module(guard_count: usize, ref_fail: bool, exit_table_base: u32) -
             OpCode::GuardTrue,
             &[OpRef::const_int(1)],
             &[fail],
+            &arena,
         ));
     }
     let finish = Op::new(OpCode::Finish, &[rb(fail)]);
@@ -1654,7 +1712,7 @@ fn guard_exit_module(guard_count: usize, ref_fail: bool, exit_table_base: u32) -
         external_jump_key: 0,
         frame: codegen::FrameGeometry::compact(8, 4, 0, 0),
         ca,
-        arena: CompileArena::new(),
+        arena: std::rc::Rc::clone(&arena),
     };
     let (bytes, _, _, _) = codegen::build_wasm_module(&rewrite_module_inputs(inputs))
         .expect("wasm codegen should succeed");
@@ -1707,11 +1765,13 @@ fn write_barrier_elision_keeps_one_barrier_per_base() {
     use majit_ir::descr::{SimpleFieldDescr, SimpleSizeDescr};
     use std::sync::Arc;
 
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     const WB_TARGET: i64 = 0x4a11;
     let pointer_field = Arc::new(SimpleFieldDescr::new(0, 0, 8, Type::Ref, false));
     let finish = Op::new(OpCode::Finish, &[]);
 
-    let new_obj = make_op(OpCode::New, &[], OpRef::ref_op(2));
+    let new_obj = make_op(OpCode::New, &[], OpRef::ref_op(2), &arena);
     new_obj.setdescr(Arc::new(SimpleSizeDescr::new(0, 16, 1)));
     let new_store_a = Op::new(
         OpCode::SetfieldGc,
@@ -1772,11 +1832,12 @@ fn write_barrier_elision_keeps_one_barrier_per_base() {
 #[test]
 fn nursery_new_seeds_write_barrier_applied() {
     const WB_TARGET: i64 = 0x4a11;
+    let arena = CompileArena::new();
     let mut inputs = nursery_new_inputs(
         vec![
-            new_with_gc_field(1, 53, 8),
-            setfield_gc(1, OpRef::input_arg_int(0), 8),
-            finish_int_arg0(),
+            new_with_gc_field(1, 53, 8, &arena),
+            setfield_gc(1, OpRef::input_arg_int(0), 8, &arena),
+            finish_int_arg0(&arena),
         ],
         53,
     );
@@ -1796,11 +1857,12 @@ fn nursery_new_seeds_write_barrier_applied() {
 #[test]
 fn nursery_const_newarray_seeds_write_barrier_applied() {
     const WB_TARGET: i64 = 0x4a11;
+    let arena = CompileArena::new();
     let mut inputs = nursery_new_inputs(
         vec![
-            plain_new_array(1, 53, 2),
-            setarrayitem_gc(1, 0, OpRef::input_arg_int(0), 53),
-            finish_int_arg0(),
+            plain_new_array(1, 53, 2, &arena),
+            setarrayitem_gc(1, 0, OpRef::input_arg_int(0), 53, &arena),
+            finish_int_arg0(&arena),
         ],
         53,
     );
@@ -1820,6 +1882,8 @@ fn write_barrier_elision_follows_same_as_r_base() {
     use majit_ir::descr::SimpleFieldDescr;
     use std::sync::Arc;
 
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     const WB_TARGET: i64 = 0x4a11;
     let pointer_field = Arc::new(SimpleFieldDescr::new(0, 0, 8, Type::Ref, false));
     let store_before_alias = Op::new(
@@ -1831,6 +1895,7 @@ fn write_barrier_elision_follows_same_as_r_base() {
         OpCode::SameAsR,
         &[OpRef::input_arg_ref(0)],
         OpRef::ref_op(3),
+        &arena,
     );
     let store_through_alias = Op::new(
         OpCode::SetfieldGc,
@@ -1866,6 +1931,8 @@ fn execute_ovf_trace_with_guard(
     a: i64,
     b: i64,
 ) -> (i64, i64) {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![
         InputArg::from_type_rc(Type::Int, 0),
         InputArg::from_type_rc(Type::Int, 1),
@@ -1879,6 +1946,7 @@ fn execute_ovf_trace_with_guard(
             opcode,
             &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
             OpRef::int_op(2),
+            &arena,
         ),
         guard,
         finish,
@@ -1933,6 +2001,8 @@ fn execute_ovf_trace(opcode: OpCode, a: i64, b: i64) -> (i64, i64) {
 /// folded-bound form instead of the sign-comparison one. `const_first` puts
 /// it on the left, which only addition accepts.
 fn execute_ovf_trace_const(opcode: OpCode, a: i64, c: i64, const_first: bool) -> (i64, i64) {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let guard = Op::new(OpCode::GuardNoOverflow, &[]);
     guard.setfailargs(smallvec![rb(OpRef::input_arg_int(0))]);
@@ -1943,7 +2013,11 @@ fn execute_ovf_trace_const(opcode: OpCode, a: i64, c: i64, const_first: bool) ->
     } else {
         [OpRef::input_arg_int(0), OpRef::const_int(c)]
     };
-    let ops = vec![make_op(opcode, &args, OpRef::int_op(1)), guard, finish];
+    let ops = vec![
+        make_op(opcode, &args, OpRef::int_op(1), &arena),
+        guard,
+        finish,
+    ];
     let (bytes, _) = build_module_default(&inputargs, &ops);
 
     let engine = Engine::default();
@@ -2049,6 +2123,8 @@ fn test_int_sub_ovf_guards_overflow() {
 
 #[test]
 fn test_int_mul_ovf_fuses_its_adjacent_overflow_guard() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![
         InputArg::from_type_rc(Type::Int, 0),
         InputArg::from_type_rc(Type::Int, 1),
@@ -2060,6 +2136,7 @@ fn test_int_mul_ovf_fuses_its_adjacent_overflow_guard() {
             OpCode::IntMulOvf,
             &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
             OpRef::int_op(2),
+            &arena,
         ),
         guard,
         Op::new(OpCode::Finish, &[rb(OpRef::int_op(2))]),
@@ -2136,6 +2213,8 @@ fn test_int_mul_ovf_guards_overflow() {
 
 #[test]
 fn test_int_mul_ovf_emits_signed32_fast_path_and_full_width_fallback() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![
         InputArg::from_type_rc(Type::Int, 0),
         InputArg::from_type_rc(Type::Int, 1),
@@ -2147,6 +2226,7 @@ fn test_int_mul_ovf_emits_signed32_fast_path_and_full_width_fallback() {
             OpCode::IntMulOvf,
             &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
             OpRef::int_op(2),
+            &arena,
         ),
         guard,
         Op::new(OpCode::Finish, &[rb(OpRef::int_op(2))]),
@@ -2179,6 +2259,8 @@ fn test_int_mul_ovf_emits_signed32_fast_path_and_full_width_fallback() {
 /// bridge-dispatch epilogue.
 #[test]
 fn test_guard_fail_args_spill_in_their_own_failure_arms() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![
         InputArg::from_type_rc(Type::Int, 0),
         InputArg::from_type_rc(Type::Int, 1),
@@ -2237,6 +2319,8 @@ fn test_guard_fail_args_spill_in_their_own_failure_arms() {
 
 #[test]
 fn test_fused_integer_guard_true_uses_inverse_comparison_directly() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![
         InputArg::from_type_rc(Type::Int, 0),
         InputArg::from_type_rc(Type::Int, 1),
@@ -2245,11 +2329,13 @@ fn test_fused_integer_guard_true_uses_inverse_comparison_directly() {
         OpCode::IntLt,
         &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
         OpRef::int_op(2),
+        &arena,
     );
     let guard = make_guard(
         OpCode::GuardTrue,
         &[OpRef::int_op(2)],
         &[OpRef::input_arg_int(0)],
+        &arena,
     );
     let finish = Op::new(OpCode::Finish, &[rb(OpRef::input_arg_int(1))]);
     let (bytes, _) = build_module_default(&inputargs, &[compare, guard, finish]);
@@ -2276,6 +2362,8 @@ fn test_fused_integer_guard_true_uses_inverse_comparison_directly() {
 #[test]
 fn test_cold_guard_recovery_preserves_nonzero_base_and_typed_bits() {
     const FAIL_INDEX_BASE: u32 = 37;
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![
         InputArg::from_type_rc(Type::Int, 0),
         InputArg::from_type_rc(Type::Ref, 1),
@@ -2377,6 +2465,8 @@ fn test_guard_overflow_uses_pending_flag() {
 
 #[test]
 fn test_empty_trace() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let ops = vec![{
         let op = Op::new(OpCode::Finish, &[rb(OpRef::input_arg_int(0))]);
@@ -2449,17 +2539,25 @@ fn a_deferred_merge_trips_once_at_its_threshold() {
     const CELL_INDEX: u32 = 2;
     const THRESHOLD: u64 = 3;
 
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let ops = vec![
         make_op(
             OpCode::IntAdd,
             &[OpRef::input_arg_int(0), OpRef::const_int(1)],
             OpRef::int_op(1),
+            &arena,
         ),
-        make_guard(OpCode::GuardTrue, &[OpRef::int_op(1)], &[OpRef::int_op(1)]),
+        make_guard(
+            OpCode::GuardTrue,
+            &[OpRef::int_op(1)],
+            &[OpRef::int_op(1)],
+            &arena,
+        ),
         Op::new(OpCode::Finish, &[rb(OpRef::int_op(1))]),
     ];
-    let mut inputs = inline_region_inputs(&inputargs, ops, Vec::new());
+    let mut inputs = inline_region_inputs(&inputargs, ops, Vec::new(), std::rc::Rc::clone(&arena));
     inputs.inline_trip = Some(codegen::InlineTripProbe {
         counter_addr: COUNTER_ADDR,
         threshold: THRESHOLD,
@@ -2547,6 +2645,7 @@ fn inline_region_inputs(
     inputargs: &[InputArgRc],
     ops: Vec<Op>,
     inlined_bridges: Vec<codegen::InlinedBridge>,
+    arena: std::rc::Rc<CompileArena>,
 ) -> codegen::ModuleBuildInputs {
     codegen::ModuleBuildInputs {
         inputargs: inputargs.to_vec(),
@@ -2575,17 +2674,20 @@ fn inline_region_inputs(
         external_jump_key: 0,
         frame: codegen::FrameGeometry::fixed(),
         ca: codegen::CaParams::default(),
-        arena: CompileArena::new(),
+        arena,
     }
 }
 
 #[test]
 fn inlined_bridge_without_owner_loop_label_declines() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let guard = make_guard(
         OpCode::GuardTrue,
         &[OpRef::input_arg_int(0)],
         &[OpRef::input_arg_int(0)],
+        &arena,
     );
     let finish = Op::new(OpCode::Finish, &[rb(OpRef::input_arg_int(0))]);
     let inputs = inline_region_inputs(
@@ -2602,8 +2704,9 @@ fn inlined_bridge_without_owner_loop_label_declines() {
             arg_inputargs: Vec::new(),
             gc_table_base: 0,
             gc_const_keys: Vec::new(),
-            arena: CompileArena::new(),
+            arena: std::rc::Rc::clone(&arena),
         }],
+        std::rc::Rc::clone(&arena),
     );
 
     let error = match codegen::build_wasm_module(&inputs) {
@@ -2699,6 +2802,8 @@ fn inlined_bridge_carrying_an_unarmed_call_assembler_declines() {
         region_ops: Vec<Op>,
         ca: codegen::CaParams,
     ) -> Result<Vec<u8>, majit_backend::BackendError> {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let inputargs = vec![
             InputArg::from_type_rc(Type::Int, 0),
             InputArg::from_type_rc(Type::Int, 1),
@@ -2712,11 +2817,13 @@ fn inlined_bridge_carrying_an_unarmed_call_assembler_declines() {
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(0), OpRef::const_int(1)],
                 OpRef::int_op(2),
+                &arena,
             ),
             make_guard(
                 OpCode::GuardTrue,
                 &[OpRef::int_op(2)],
                 &[OpRef::int_op(2), OpRef::input_arg_int(1)],
+                &arena,
             ),
             Op::new(
                 OpCode::Jump,
@@ -2742,7 +2849,7 @@ fn inlined_bridge_carrying_an_unarmed_call_assembler_declines() {
                 ops: region_ops,
                 gc_table_base: 0,
                 gc_const_keys: Vec::new(),
-                arena: CompileArena::new(),
+                arena: std::rc::Rc::clone(&arena),
             }],
             vtable_offset: Some(0),
             classptr_to_typeid: HashMap::new(),
@@ -2765,7 +2872,7 @@ fn inlined_bridge_carrying_an_unarmed_call_assembler_declines() {
             external_jump_key: 0,
             frame: codegen::FrameGeometry::fixed(),
             ca,
-            arena: CompileArena::new(),
+            arena: std::rc::Rc::clone(&arena),
         };
         codegen::build_wasm_module(&inputs).map(|(bytes, _, _, _)| bytes)
     }
@@ -2781,11 +2888,14 @@ fn inlined_bridge_carrying_an_unarmed_call_assembler_declines() {
         opcode: OpCode,
         result: OpRef,
         token: Option<std::sync::Arc<majit_backend::JitCellToken>>,
+        arena: &CompileArena,
     ) -> Vec<Op> {
+        let rb = |r| bound_operand_from_opref(r, arena);
         let call = make_op(
             opcode,
             &[OpRef::input_arg_int(40), OpRef::input_arg_int(41)],
             result,
+            arena,
         );
         if let Some(token) = token {
             call.setdescr(std::sync::Arc::new(TargetTokenCallDescr {
@@ -2805,8 +2915,9 @@ fn inlined_bridge_carrying_an_unarmed_call_assembler_declines() {
 
     // The same region under an ordinary opcode, to pin that what declines
     // below is the CALL_ASSEMBLER and not the fixture.
+    let arena = CompileArena::new();
     let plain = build(
-        region_ops(OpCode::IntAdd, OpRef::int_op(42), None),
+        region_ops(OpCode::IntAdd, OpRef::int_op(42), None, &arena),
         codegen::CaParams::default(),
     )
     .expect("a loop-closing region with no CALL_ASSEMBLER merges into its owner");
@@ -2836,7 +2947,7 @@ fn inlined_bridge_carrying_an_unarmed_call_assembler_declines() {
             // A CALL_ASSEMBLER that names no callee at all.
             ("no callee token", None, codegen::CaParams::default()),
         ] {
-            let error = match build(region_ops(opcode, result, token), ca) {
+            let error = match build(region_ops(opcode, result, token, &arena), ca) {
                 Ok(_) => {
                     panic!("{opcode:?} with {case} must decline, not build a module")
                 }
@@ -2853,9 +2964,16 @@ fn inlined_bridge_carrying_an_unarmed_call_assembler_declines() {
 #[test]
 fn call_assembler_accepts_float_and_void_result_locals() {
     fn build(opcode: OpCode, result: OpRef, input_type: Type) -> Vec<u8> {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let token = test_ca_token();
         let inputargs = vec![InputArg::from_type_rc(input_type, 0)];
-        let call = make_op(opcode, &[OpRef::input_arg_typed(0, input_type)], result);
+        let call = make_op(
+            opcode,
+            &[OpRef::input_arg_typed(0, input_type)],
+            result,
+            &arena,
+        );
         call.setdescr(std::sync::Arc::new(TargetTokenCallDescr {
             arg_types: vec![input_type],
             result_type: opcode.result_type(),
@@ -2910,7 +3028,7 @@ fn call_assembler_accepts_float_and_void_result_locals() {
                 ca_reload_caller_fn_ptr: 5,
                 ..codegen::CaParams::default()
             },
-            arena: CompileArena::new(),
+            arena: std::rc::Rc::clone(&arena),
         };
         codegen::build_wasm_module(&inputs)
             .expect("Float/Void CALL_ASSEMBLER should compile")
@@ -2933,6 +3051,8 @@ fn call_assembler_accepts_float_and_void_result_locals() {
 
 #[test]
 fn call_assembler_inlines_malloc_cond_varsize_frame() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let token = test_ca_token();
     let nursery_free = 0x1000_u32;
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
@@ -2941,8 +3061,14 @@ fn call_assembler_inlines_malloc_cond_varsize_frame() {
         OpCode::CallMallocNurseryVarsizeFrame,
         &[OpRef::input_arg_int(0)],
         frame_ref,
+        &arena,
     );
-    let call = make_op(OpCode::CallAssemblerI, &[frame_ref], OpRef::int_op(1));
+    let call = make_op(
+        OpCode::CallAssemblerI,
+        &[frame_ref],
+        OpRef::int_op(1),
+        &arena,
+    );
     call.setdescr(std::sync::Arc::new(TargetTokenCallDescr {
         arg_types: vec![Type::Int],
         result_type: Type::Int,
@@ -3010,7 +3136,7 @@ fn call_assembler_inlines_malloc_cond_varsize_frame() {
             }),
             ..codegen::CaParams::default()
         },
-        arena: CompileArena::new(),
+        arena: std::rc::Rc::clone(&arena),
     };
     let bytes = codegen::build_wasm_module(&inputs)
         .expect("inline CA frame alloc should compile")
@@ -3050,6 +3176,8 @@ fn call_assembler_inlines_malloc_cond_varsize_frame() {
 /// CALL_ASSEMBLER is wasted work (`fib_recursive`).
 #[test]
 fn entry_prologue_does_not_null_unmarked_home_padding() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let ops = vec![Op::new(OpCode::Finish, &[rb(OpRef::input_arg_int(0))])];
     let frame = codegen::FrameGeometry::compact(64, 128, 2, 0);
@@ -3084,7 +3212,7 @@ fn entry_prologue_does_not_null_unmarked_home_padding() {
             home_gcmap_ptr: 0x1000,
             ..codegen::CaParams::default()
         },
-        arena: CompileArena::new(),
+        arena: std::rc::Rc::clone(&arena),
     };
     let bytes = codegen::build_wasm_module(&inputs)
         .expect("frozen-home entry prologue should compile")
@@ -3119,6 +3247,8 @@ fn entry_prologue_does_not_null_unmarked_home_padding() {
 #[test]
 fn call_assembler_pop_reads_callee_gnf2_from_snapshot() {
     fn build(with_caller_gnf2: bool) -> Vec<u8> {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let token = test_ca_token();
         let ca_pop_fn_ptr = 0x77_i64;
         let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
@@ -3126,6 +3256,7 @@ fn call_assembler_pop_reads_callee_gnf2_from_snapshot() {
             OpCode::CallAssemblerI,
             &[OpRef::input_arg_int(0)],
             OpRef::int_op(1),
+            &arena,
         );
         call.setdescr(std::sync::Arc::new(TargetTokenCallDescr {
             arg_types: vec![Type::Int],
@@ -3138,6 +3269,7 @@ fn call_assembler_pop_reads_callee_gnf2_from_snapshot() {
                 OpCode::GuardNotForced2,
                 &[],
                 &[OpRef::int_op(1)],
+                &arena,
             ));
         }
         ops.push(Op::new(OpCode::Finish, &[rb(OpRef::int_op(1))]));
@@ -3190,7 +3322,7 @@ fn call_assembler_pop_reads_callee_gnf2_from_snapshot() {
                 }),
                 ..codegen::CaParams::default()
             },
-            arena: CompileArena::new(),
+            arena: std::rc::Rc::clone(&arena),
         };
         codegen::build_wasm_module(&inputs)
             .expect("inline CA pop should compile")
@@ -3251,7 +3383,8 @@ fn call_assembler_pop_reads_callee_gnf2_from_snapshot() {
 /// not be observable in the emitted code.
 #[test]
 fn inlined_bridge_emission_is_independent_of_the_regions_own_numbering() {
-    fn owner_ops() -> Vec<Op> {
+    fn owner_ops(arena: &CompileArena) -> Vec<Op> {
+        let rb = |r| bound_operand_from_opref(r, arena);
         vec![
             // Defined before the LABEL and read after it, so it is live across
             // the back edge and is restored only on preamble/resume entry.
@@ -3259,6 +3392,7 @@ fn inlined_bridge_emission_is_independent_of_the_regions_own_numbering() {
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
                 OpRef::int_op(2),
+                arena,
             ),
             Op::new(
                 OpCode::Label,
@@ -3268,31 +3402,37 @@ fn inlined_bridge_emission_is_independent_of_the_regions_own_numbering() {
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(0), OpRef::const_int(1)],
                 OpRef::int_op(3),
+                arena,
             ),
             make_op(
                 OpCode::IntLt,
                 &[OpRef::int_op(3), OpRef::const_int(10)],
                 OpRef::int_op(4),
+                arena,
             ),
             make_guard(
                 OpCode::GuardTrue,
                 &[OpRef::int_op(4)],
                 &[OpRef::int_op(3), OpRef::input_arg_int(1)],
+                arena,
             ),
             make_op(
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(1), OpRef::int_op(2)],
                 OpRef::int_op(5),
+                arena,
             ),
             make_op(
                 OpCode::IntLt,
                 &[OpRef::int_op(5), OpRef::const_int(1000)],
                 OpRef::int_op(6),
+                arena,
             ),
             make_guard(
                 OpCode::GuardTrue,
                 &[OpRef::int_op(6)],
                 &[OpRef::int_op(3), OpRef::int_op(5)],
+                arena,
             ),
             Op::new(OpCode::Jump, &[rb(OpRef::int_op(3)), rb(OpRef::int_op(5))]),
         ]
@@ -3314,6 +3454,8 @@ fn inlined_bridge_emission_is_independent_of_the_regions_own_numbering() {
     }
 
     fn build_with(base: u32) -> Result<Vec<u8>, majit_backend::BackendError> {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let inputargs = vec![
             InputArg::from_type_rc(Type::Int, 0),
             InputArg::from_type_rc(Type::Int, 1),
@@ -3326,11 +3468,13 @@ fn inlined_bridge_emission_is_independent_of_the_regions_own_numbering() {
                 OpCode::IntAdd,
                 &[OpRef::input_arg_int(base), OpRef::input_arg_int(base + 1)],
                 OpRef::int_op(base + 2),
+                &arena,
             ),
             make_op(
                 OpCode::IntAdd,
                 &[OpRef::int_op(base + 2), OpRef::const_int(0x05a5_a007)],
                 OpRef::int_op(base + 4),
+                &arena,
             ),
             Op::new(
                 OpCode::Jump,
@@ -3340,7 +3484,7 @@ fn inlined_bridge_emission_is_independent_of_the_regions_own_numbering() {
                 ],
             ),
         ];
-        let ops = owner_ops();
+        let ops = owner_ops(&arena);
         let inputs = codegen::ModuleBuildInputs {
             inputargs: inputargs.to_vec(),
             arg_producers: codegen::arg_producers(&ops),
@@ -3360,7 +3504,7 @@ fn inlined_bridge_emission_is_independent_of_the_regions_own_numbering() {
                 ops: region_ops,
                 gc_table_base: 0,
                 gc_const_keys: Vec::new(),
-                arena: CompileArena::new(),
+                arena: std::rc::Rc::clone(&arena),
             }],
             vtable_offset: Some(0),
             classptr_to_typeid: HashMap::new(),
@@ -3383,7 +3527,7 @@ fn inlined_bridge_emission_is_independent_of_the_regions_own_numbering() {
             external_jump_key: 0,
             frame: codegen::FrameGeometry::fixed(),
             ca: codegen::CaParams::default(),
-            arena: CompileArena::new(),
+            arena: std::rc::Rc::clone(&arena),
         };
         codegen::build_wasm_module(&inputs).map(|(bytes, _, _, _)| bytes)
     }
@@ -3399,6 +3543,8 @@ fn inlined_bridge_emission_is_independent_of_the_regions_own_numbering() {
 fn test_int_add_loop() {
     // Label(i, sum) -> IntAdd(sum, i) -> IntAdd(i, 1) -> IntLt(i, 100)
     // -> GuardTrue -> Jump(new_i, new_sum)
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![
         InputArg::from_type_rc(Type::Int, 0), // i
         InputArg::from_type_rc(Type::Int, 1), // sum
@@ -3416,21 +3562,25 @@ fn test_int_add_loop() {
             OpCode::IntAdd,
             &[OpRef::input_arg_int(1), OpRef::input_arg_int(0)],
             OpRef::int_op(2),
+            &arena,
         ), // sum + i
         make_op(
             OpCode::IntAdd,
             &[OpRef::input_arg_int(0), const_1],
             OpRef::int_op(3),
+            &arena,
         ), // i + 1
         make_op(
             OpCode::IntLt,
             &[OpRef::int_op(3), const_100],
             OpRef::int_op(4),
+            &arena,
         ), // i+1 < 100
         make_guard(
             OpCode::GuardTrue,
             &[OpRef::int_op(4)],
             &[OpRef::int_op(3), OpRef::int_op(2)],
+            &arena,
         ),
         Op::new(OpCode::Jump, &[rb(OpRef::int_op(3)), rb(OpRef::int_op(2))]),
     ];
@@ -3445,6 +3595,8 @@ fn test_int_add_loop() {
 fn label_int_phi_without_a_producer_still_compiles() {
     // A body LABEL can carry a virtualstate int box the peel never wrote.
     // Treating that id as unbound declined every wasm loop.
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![
         InputArg::from_type_rc(Type::Int, 0),
         InputArg::from_type_rc(Type::Int, 1),
@@ -3464,21 +3616,25 @@ fn label_int_phi_without_a_producer_still_compiles() {
             OpCode::IntAdd,
             &[OpRef::input_arg_int(1), OpRef::input_arg_int(0)],
             OpRef::int_op(2),
+            &arena,
         ),
         make_op(
             OpCode::IntAdd,
             &[OpRef::input_arg_int(0), const_1],
             OpRef::int_op(3),
+            &arena,
         ),
         make_op(
             OpCode::IntLt,
             &[OpRef::int_op(3), const_100],
             OpRef::int_op(4),
+            &arena,
         ),
         make_guard(
             OpCode::GuardTrue,
             &[OpRef::int_op(4)],
             &[OpRef::int_op(3), OpRef::int_op(2), OpRef::int_op(85)],
+            &arena,
         ),
         Op::new(
             OpCode::Jump,
@@ -3497,6 +3653,8 @@ fn label_int_phi_without_a_producer_still_compiles() {
 fn label_ref_phi_without_a_producer_declines() {
     // A residual virtualizable Ref on the LABEL is not a phi wasm can
     // bind to a local. Compiling it stores null on failarg writeback.
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![
         InputArg::from_type_rc(Type::Int, 0),
         InputArg::from_type_rc(Type::Ref, 1),
@@ -3510,16 +3668,19 @@ fn label_ref_phi_without_a_producer_declines() {
             OpCode::IntAdd,
             &[OpRef::input_arg_int(0), OpRef::const_int(1)],
             OpRef::int_op(2),
+            &arena,
         ),
         make_op(
             OpCode::IntLt,
             &[OpRef::int_op(2), OpRef::const_int(100)],
             OpRef::int_op(3),
+            &arena,
         ),
         make_guard(
             OpCode::GuardTrue,
             &[OpRef::int_op(3)],
             &[OpRef::int_op(2), OpRef::ref_op(85)],
+            &arena,
         ),
         Op::new(OpCode::Jump, &[rb(OpRef::int_op(2)), rb(OpRef::ref_op(85))]),
     ];
@@ -3550,7 +3711,7 @@ fn label_ref_phi_without_a_producer_declines() {
         external_jump_key: 0,
         frame: codegen::FrameGeometry::fixed(),
         ca: codegen::CaParams::default(),
-        arena: CompileArena::new(),
+        arena: std::rc::Rc::clone(&arena),
     };
     let error = match codegen::build_wasm_module(&inputs) {
         Ok(_) => panic!("an unbound LABEL Ref must not compile as a null local"),
@@ -3564,6 +3725,8 @@ fn label_ref_phi_without_a_producer_declines() {
 
 #[test]
 fn compute_home_gcmap_simple_loop_is_valid() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![
         InputArg::from_type_rc(Type::Int, 0),
         InputArg::from_type_rc(Type::Int, 1),
@@ -3579,21 +3742,25 @@ fn compute_home_gcmap_simple_loop_is_valid() {
             OpCode::IntAdd,
             &[OpRef::input_arg_int(1), OpRef::input_arg_int(0)],
             OpRef::int_op(2),
+            &arena,
         ),
         make_op(
             OpCode::IntAdd,
             &[OpRef::input_arg_int(0), const_1],
             OpRef::int_op(3),
+            &arena,
         ),
         make_op(
             OpCode::IntLt,
             &[OpRef::int_op(3), const_100],
             OpRef::int_op(4),
+            &arena,
         ),
         make_guard(
             OpCode::GuardTrue,
             &[OpRef::int_op(4)],
             &[OpRef::int_op(3), OpRef::int_op(2)],
+            &arena,
         ),
         Op::new(OpCode::Jump, &[rb(OpRef::int_op(3)), rb(OpRef::int_op(2))]),
     ];
@@ -3627,7 +3794,7 @@ fn compute_home_gcmap_simple_loop_is_valid() {
         external_jump_key: 0,
         frame,
         ca,
-        arena: CompileArena::new(),
+        arena: std::rc::Rc::clone(&arena),
     };
     let (bytes, _, _, _) =
         codegen::build_wasm_module(&inputs).expect("compute_home_gcmap loop should build");
@@ -3636,6 +3803,8 @@ fn compute_home_gcmap_simple_loop_is_valid() {
 
 #[test]
 fn home_gcmap_union_call_validates_on_a_reload_only_residual_family() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![
         InputArg::from_type_rc(Type::Int, 0),
         InputArg::from_type_rc(Type::Int, 1),
@@ -3651,21 +3820,25 @@ fn home_gcmap_union_call_validates_on_a_reload_only_residual_family() {
             OpCode::IntAdd,
             &[OpRef::input_arg_int(1), OpRef::input_arg_int(0)],
             OpRef::int_op(2),
+            &arena,
         ),
         make_op(
             OpCode::IntAdd,
             &[OpRef::input_arg_int(0), const_1],
             OpRef::int_op(3),
+            &arena,
         ),
         make_op(
             OpCode::IntLt,
             &[OpRef::int_op(3), const_100],
             OpRef::int_op(4),
+            &arena,
         ),
         make_guard(
             OpCode::GuardTrue,
             &[OpRef::int_op(4)],
             &[OpRef::int_op(3), OpRef::int_op(2)],
+            &arena,
         ),
         Op::new(OpCode::Jump, &[rb(OpRef::int_op(3)), rb(OpRef::int_op(2))]),
     ];
@@ -3700,7 +3873,7 @@ fn home_gcmap_union_call_validates_on_a_reload_only_residual_family() {
         external_jump_key: 0,
         frame,
         ca,
-        arena: CompileArena::new(),
+        arena: std::rc::Rc::clone(&arena),
     };
     let (bytes, _, _, _) = codegen::build_wasm_module(&inputs)
         .expect("reload-only residual family must declare arity 2 for union");
@@ -3714,6 +3887,8 @@ fn home_gcmap_union_call_validates_on_a_reload_only_residual_family() {
 /// compare.
 #[test]
 fn home_gcmap_publish_pointer_eq_guards_the_union_call() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![
         InputArg::from_type_rc(Type::Int, 0),
         InputArg::from_type_rc(Type::Int, 1),
@@ -3729,21 +3904,25 @@ fn home_gcmap_publish_pointer_eq_guards_the_union_call() {
             OpCode::IntAdd,
             &[OpRef::input_arg_int(1), OpRef::input_arg_int(0)],
             OpRef::int_op(2),
+            &arena,
         ),
         make_op(
             OpCode::IntAdd,
             &[OpRef::input_arg_int(0), const_1],
             OpRef::int_op(3),
+            &arena,
         ),
         make_op(
             OpCode::IntLt,
             &[OpRef::int_op(3), const_100],
             OpRef::int_op(4),
+            &arena,
         ),
         make_guard(
             OpCode::GuardTrue,
             &[OpRef::int_op(4)],
             &[OpRef::int_op(3), OpRef::int_op(2)],
+            &arena,
         ),
         Op::new(OpCode::Jump, &[rb(OpRef::int_op(3)), rb(OpRef::int_op(2))]),
     ];
@@ -3778,7 +3957,7 @@ fn home_gcmap_publish_pointer_eq_guards_the_union_call() {
         external_jump_key: 0,
         frame,
         ca,
-        arena: CompileArena::new(),
+        arena: std::rc::Rc::clone(&arena),
     };
     let (bytes, _, _, _) = codegen::build_wasm_module(&inputs)
         .expect("cover-check publish must still declare the union residual");
@@ -3807,6 +3986,8 @@ fn home_gcmap_publish_pointer_eq_guards_the_union_call() {
 /// asked to null only the newly marked slots before publishing.
 #[test]
 fn reemit_nulls_grown_label_homes_and_builds() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![
         InputArg::from_type_rc(Type::Ref, 0),
         InputArg::from_type_rc(Type::Ref, 1),
@@ -3817,6 +3998,7 @@ fn reemit_nulls_grown_label_homes_and_builds() {
             OpCode::GuardTrue,
             &[OpRef::const_int(1)],
             &[OpRef::input_arg_ref(0), OpRef::input_arg_ref(1)],
+            &arena,
         ),
         Op::new(OpCode::Jump, &[rb(OpRef::input_arg_ref(0))]),
     ];
@@ -3853,7 +4035,7 @@ fn reemit_nulls_grown_label_homes_and_builds() {
         external_jump_key: 0,
         frame,
         ca,
-        arena: CompileArena::new(),
+        arena: std::rc::Rc::clone(&arena),
     };
     let (bytes, _, _, used_labels) =
         codegen::build_wasm_module(&inputs).expect("re-emission grown LABEL tail should build");
@@ -3867,6 +4049,8 @@ fn reemit_nulls_grown_label_homes_and_builds() {
 /// read of a never-written local.
 #[test]
 fn label_arg_import_hole_is_not_an_unbound_read() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![
         InputArg::from_type_rc(Type::Int, 0),
         InputArg::from_type_rc(Type::Int, 1),
@@ -3881,6 +4065,7 @@ fn label_arg_import_hole_is_not_an_unbound_read() {
             OpCode::IntAdd,
             &[OpRef::input_arg_int(0), const_1],
             OpRef::int_op(200),
+            &arena,
         ),
         Op::new(
             OpCode::Jump,
@@ -3917,7 +4102,7 @@ fn label_arg_import_hole_is_not_an_unbound_read() {
         external_jump_key: 0,
         frame,
         ca,
-        arena: CompileArena::new(),
+        arena: std::rc::Rc::clone(&arena),
     };
     let (bytes, _, _, _) = codegen::build_wasm_module(&inputs)
         .expect("stale LABEL import hole must not decline the module");
@@ -3927,11 +4112,13 @@ fn label_arg_import_hole_is_not_an_unbound_read() {
 /// A real read of an unbound hole (not a LABEL phi name) is still declined.
 #[test]
 fn unbound_non_label_read_of_import_hole_is_declined() {
+    let arena = CompileArena::new();
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let ops = vec![make_op(
         OpCode::IntAdd,
         &[OpRef::input_arg_int(0), OpRef::input_arg_ref(128)],
         OpRef::int_op(200),
+        &arena,
     )];
     let err = match codegen::build_wasm_module(&codegen::ModuleBuildInputs {
         inputargs: inputargs.to_vec(),
@@ -3960,7 +4147,7 @@ fn unbound_non_label_read_of_import_hole_is_declined() {
         external_jump_key: 0,
         frame: codegen::FrameGeometry::compact(16, 8, 0, 0),
         ca: codegen::CaParams::default(),
-        arena: CompileArena::new(),
+        arena: std::rc::Rc::clone(&arena),
     }) {
         Err(err) => err,
         Ok(_) => panic!("a real read of the hole must still decline"),
@@ -3976,6 +4163,8 @@ fn unbound_non_label_read_of_import_hole_is_declined() {
 fn test_folded_producer_value_seeds_unbound_local() {
     // Folded constants travel as Const operands (`history.py` `ConstInt.value`).
     // A leftover producer position is an SSA local; the optimizer mints Const.
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let folded = rb(OpRef::const_int(7));
 
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
@@ -3999,6 +4188,7 @@ fn test_folded_producer_ref_is_interned() {
     producer.pos().set(OpRef::ref_op(99));
     let folded = Operand::from_bound_op(&producer);
     let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     folded.set_forwarded_const(majit_ir::Const::from_gcref(majit_ir::GcRef(0x1000)), &arena);
 
     let inputargs = vec![InputArg::from_type_rc(Type::Ref, 0)];
@@ -4028,6 +4218,8 @@ fn test_folded_producer_ref_is_interned() {
 fn test_stray_label_inputarg_is_seeded() {
     // Loop LABEL / JUMP carry an InputArg that is not in the token input
     // list (peeled fallthrough leftover). Must compile, not decline.
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![
         InputArg::from_type_rc(Type::Ref, 0),
         InputArg::from_type_rc(Type::Ref, 1),
@@ -4045,6 +4237,7 @@ fn test_stray_label_inputarg_is_seeded() {
             OpCode::SameAsR,
             &[OpRef::input_arg_ref(0)],
             OpRef::ref_op(2),
+            &arena,
         ),
         Op::new(
             OpCode::Jump,
@@ -4063,6 +4256,8 @@ fn test_stray_label_inputarg_is_seeded() {
 fn test_external_jump_leftover_inputarg_declines() {
     // A leftover InputArg on a JUMP that does not land on a LABEL in this
     // stream is a live transfer. Seeding 0 would hand the target null.
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![
         InputArg::from_type_rc(Type::Ref, 0),
         InputArg::from_type_rc(Type::Ref, 1),
@@ -4117,7 +4312,7 @@ fn test_external_jump_leftover_inputarg_declines() {
         external_jump_key: 0,
         frame: codegen::FrameGeometry::fixed(),
         ca: codegen::CaParams::default(),
-        arena: CompileArena::new(),
+        arena: std::rc::Rc::clone(&arena),
     }) {
         Err(err) => err,
         Ok(_) => panic!("an external JUMP leftover must decline, not seed 0"),
@@ -4135,6 +4330,8 @@ fn test_stray_failarg_ref_declines() {
     // A failarg InputArg that is not a token input and not a LABEL
     // live-in has no producer. #1780 treats LABEL args as defined;
     // a snapshot-only leftover is still a null identity at deopt.
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![
         InputArg::from_type_rc(Type::Ref, 0),
         InputArg::from_type_rc(Type::Ref, 1),
@@ -4147,6 +4344,7 @@ fn test_stray_failarg_ref_declines() {
             OpRef::input_arg_ref(1),
             OpRef::input_arg_ref(99),
         ],
+        &arena,
     );
     let ops = vec![
         Op::new(
@@ -4186,7 +4384,7 @@ fn test_stray_failarg_ref_declines() {
         external_jump_key: 0,
         frame: codegen::FrameGeometry::fixed(),
         ca: codegen::CaParams::default(),
-        arena: CompileArena::new(),
+        arena: std::rc::Rc::clone(&arena),
     };
     let error = match codegen::build_wasm_module(&inputs) {
         Ok(_) => panic!("a stray Ref failarg must decline, not compile as null"),
@@ -4205,10 +4403,13 @@ fn test_force_arm_accepts_constptr_failarg() {
     // `emit_force_arm` used to call `OpRef::raw()` on every failarg.
     // An inline `ConstPtr` (null or interned) has no raw index and panicked
     // while compiling a `CallMayForce` + `GuardNotForced` bridge.
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let call = make_op(
         OpCode::CallMayForceI,
         &[OpRef::const_int(42)],
         OpRef::int_op(1),
+        &arena,
     );
     call.setdescr(majit_ir::descr::make_call_descr_full(
         0,
@@ -4256,11 +4457,14 @@ fn test_force_arm_rematerializes_constptr_from_gc_table() {
     // A movable non-null ConstPtr must not be stored as its compile-time
     // address in the untraced force slot. Tag the GC-table slot so
     // `dead_frame_from_forced_frame` reloads after a collection.
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let table_base = 0x2000u32;
     let call = make_op(
         OpCode::CallMayForceI,
         &[OpRef::const_int(42)],
         OpRef::int_op(1),
+        &arena,
     );
     call.setdescr(majit_ir::descr::make_call_descr_full(
         0,
@@ -4300,6 +4504,8 @@ fn test_force_arm_rematerializes_constptr_from_gc_table() {
 fn test_force_arm_rebinding_keeps_compile_time_constptr_key() {
     // After a collection forwards the live slot, rebind must still find
     // the leftover ConstPtr by its compile-time address.
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let table = majit_gc::GcTable::from_gcrefs(&[majit_ir::GcRef(0x1000)]);
     table.trace(&mut |r| {
         if r.0 == 0x1000 {
@@ -4310,6 +4516,7 @@ fn test_force_arm_rebinding_keeps_compile_time_constptr_key() {
         OpCode::CallMayForceI,
         &[OpRef::const_int(42)],
         OpRef::int_op(1),
+        &arena,
     );
     call.setdescr(majit_ir::descr::make_call_descr_full(
         0,
@@ -4353,6 +4560,8 @@ fn test_force_arm_rebinding_keeps_compile_time_constptr_key() {
 fn test_force_arm_lookup_stays_on_the_emitting_table() {
     // Two tables can share a compile-time nursery address after a move.
     // Force-arm must tag the emitting region's slot, not the later table's.
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let owner = majit_gc::GcTable::from_gcrefs(&[majit_ir::GcRef(0x1000)]);
     owner.trace(&mut |r| {
         if r.0 == 0x1000 {
@@ -4364,6 +4573,7 @@ fn test_force_arm_lookup_stays_on_the_emitting_table() {
         OpCode::CallMayForceI,
         &[OpRef::const_int(42)],
         OpRef::int_op(1),
+        &arena,
     );
     call.setdescr(majit_ir::descr::make_call_descr_full(
         0,
@@ -4406,6 +4616,8 @@ fn test_inputarg_observation_is_not_a_folded_scalar() {
     // that sample would freeze the first loop counter into later iterations.
     // A body read of a box that is not a token input and not a LABEL
     // parameter is unbound (`LLFrame.lookup`).
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let ia = InputArg::new_int_rc(99);
     ia.set_value(majit_ir::Value::Int(7));
     let add = Op::new(
@@ -4449,7 +4661,7 @@ fn test_inputarg_observation_is_not_a_folded_scalar() {
         external_jump_key: 0,
         frame: codegen::FrameGeometry::fixed(),
         ca: codegen::CaParams::default(),
-        arena: CompileArena::new(),
+        arena: std::rc::Rc::clone(&arena),
     }) {
         Err(err) => err,
         Ok(_) => panic!("a body read of an InputArg observation must decline, not seed 7"),
@@ -4464,6 +4676,8 @@ fn test_inputarg_observation_is_not_a_folded_scalar() {
 
 #[test]
 fn test_float_ops() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![
         InputArg::from_type_rc(Type::Float, 0),
         InputArg::from_type_rc(Type::Float, 1),
@@ -4474,28 +4688,43 @@ fn test_float_ops() {
             OpCode::FloatAdd,
             &[OpRef::input_arg_float(0), OpRef::input_arg_float(1)],
             OpRef::float_op(2),
+            &arena,
         ),
         make_op(
             OpCode::FloatSub,
             &[OpRef::input_arg_float(0), OpRef::input_arg_float(1)],
             OpRef::float_op(3),
+            &arena,
         ),
         make_op(
             OpCode::FloatMul,
             &[OpRef::float_op(2), OpRef::float_op(3)],
             OpRef::float_op(4),
+            &arena,
         ),
         make_op(
             OpCode::FloatTrueDiv,
             &[OpRef::float_op(4), OpRef::input_arg_float(0)],
             OpRef::float_op(5),
+            &arena,
         ),
-        make_op(OpCode::FloatNeg, &[OpRef::float_op(5)], OpRef::float_op(6)),
-        make_op(OpCode::FloatAbs, &[OpRef::float_op(6)], OpRef::float_op(7)),
+        make_op(
+            OpCode::FloatNeg,
+            &[OpRef::float_op(5)],
+            OpRef::float_op(6),
+            &arena,
+        ),
+        make_op(
+            OpCode::FloatAbs,
+            &[OpRef::float_op(6)],
+            OpRef::float_op(7),
+            &arena,
+        ),
         make_op(
             OpCode::FloatLt,
             &[OpRef::input_arg_float(0), OpRef::input_arg_float(1)],
             OpRef::int_op(8),
+            &arena,
         ),
         {
             let op = Op::new(OpCode::Finish, &[rb(OpRef::float_op(7))]);
@@ -4511,6 +4740,8 @@ fn test_float_ops() {
 
 #[test]
 fn test_call_generates_import() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
 
     let func_ptr = OpRef::const_int(42); // fake func_ptr
@@ -4520,6 +4751,7 @@ fn test_call_generates_import() {
             OpCode::CallI,
             &[func_ptr, OpRef::input_arg_int(0)],
             OpRef::int_op(1),
+            &arena,
         ),
         {
             let op = Op::new(OpCode::Finish, &[rb(OpRef::int_op(1))]);
@@ -4551,8 +4783,8 @@ fn test_call_generates_import() {
     assert!(has_jit_call, "module should import jit_call_compact");
 }
 
-fn void_call(arg_types: Vec<Type>, args: &[OpRef], result_size: usize) -> Op {
-    void_call_with_helper(arg_types, args, result_size, RuntimeHelperKind::None)
+fn void_call(arg_types: Vec<Type>, args: &[OpRef], result_size: usize, arena: &CompileArena) -> Op {
+    void_call_with_helper(arg_types, args, result_size, RuntimeHelperKind::None, arena)
 }
 
 fn void_call_with_helper(
@@ -4560,7 +4792,9 @@ fn void_call_with_helper(
     args: &[OpRef],
     result_size: usize,
     helper: RuntimeHelperKind,
+    arena: &CompileArena,
 ) -> Op {
+    let rb = |r| bound_operand_from_opref(r, arena);
     let mut operands = vec![rb(OpRef::const_int(42))];
     operands.extend(args.iter().copied().map(rb));
     let op = Op::new(OpCode::CallN, &operands);
@@ -4709,6 +4943,7 @@ fn parameter_entry_bridge_inputs(
     inputargs: Vec<InputArgRc>,
     ops: Vec<Op>,
     bridge_param_dispatch: bool,
+    arena: std::rc::Rc<CompileArena>,
 ) -> codegen::ModuleBuildInputs {
     codegen::ModuleBuildInputs {
         inputargs,
@@ -4737,17 +4972,19 @@ fn parameter_entry_bridge_inputs(
         external_jump_key: 0,
         frame: codegen::FrameGeometry::fixed(),
         ca: codegen::CaParams::default(),
-        arena: CompileArena::new(),
+        arena,
     }
 }
 
-fn mixed_arity_parameter_entry_ops() -> (Vec<InputArgRc>, Vec<Op>) {
+fn mixed_arity_parameter_entry_ops(arena: &CompileArena) -> (Vec<InputArgRc>, Vec<Op>) {
+    let rb = |r| bound_operand_from_opref(r, arena);
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let ops = vec![
         make_guard(
             OpCode::GuardTrue,
             &[OpRef::input_arg_int(0)],
             &[OpRef::input_arg_int(0), OpRef::const_int(1)],
+            arena,
         ),
         Op::new(OpCode::Finish, &[rb(OpRef::input_arg_int(0))]),
     ];
@@ -4779,8 +5016,9 @@ fn parameter_entry_does_not_arm_guard_param_dispatch() {
     // for those guards. Seeding `param_type_indices` with the entry arity
     // made emit_guard_exit look up the GuardTrue's live fail-arg count (2)
     // in a map that only held the entry arity (1).
-    let (inputargs, ops) = mixed_arity_parameter_entry_ops();
-    let inputs = parameter_entry_bridge_inputs(inputargs, ops, false);
+    let arena = CompileArena::new();
+    let (inputargs, ops) = mixed_arity_parameter_entry_ops(&arena);
+    let inputs = parameter_entry_bridge_inputs(inputargs, ops, false, std::rc::Rc::clone(&arena));
     let (bytes, guards, _, _) =
         codegen::build_wasm_module(&inputs).expect("wasm codegen should succeed");
     validate_wasm(&bytes);
@@ -4800,8 +5038,9 @@ fn parameter_entry_does_not_arm_guard_param_dispatch() {
 fn parameter_entry_registers_distinct_guard_fail_arities() {
     // Same stream with param dispatch on: the GuardTrue's arity-2 recovery
     // is a different wasm type from the arity-1 entry, and both are declared.
-    let (inputargs, ops) = mixed_arity_parameter_entry_ops();
-    let inputs = parameter_entry_bridge_inputs(inputargs, ops, true);
+    let arena = CompileArena::new();
+    let (inputargs, ops) = mixed_arity_parameter_entry_ops(&arena);
+    let inputs = parameter_entry_bridge_inputs(inputargs, ops, true, std::rc::Rc::clone(&arena));
     let (bytes, guards, _, _) =
         codegen::build_wasm_module(&inputs).expect("wasm codegen should succeed");
     validate_wasm(&bytes);
@@ -4828,12 +5067,15 @@ fn attached_frame_entry_bridge_enters_with_jf_descr_clear() {
     const FRAME_PTR: i32 = 4096;
     const BRIDGE_SLOT: u32 = 1;
 
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let ops = vec![
         make_guard(
             OpCode::GuardTrue,
             &[OpRef::input_arg_int(0)],
             &[OpRef::input_arg_int(0)],
+            &arena,
         ),
         Op::new(OpCode::Finish, &[rb(OpRef::input_arg_int(0))]),
     ];
@@ -4866,7 +5108,7 @@ fn attached_frame_entry_bridge_enters_with_jf_descr_clear() {
         external_jump_key: 0,
         frame: codegen::FrameGeometry::fixed(),
         ca,
-        arena: CompileArena::new(),
+        arena: std::rc::Rc::clone(&arena),
     };
     let (bytes, guards, _, _) =
         codegen::build_wasm_module(&inputs).expect("wasm codegen should succeed");
@@ -4979,11 +5221,14 @@ fn building_a_module_does_not_stamp_the_guard_cell_on_its_descr() {
         }
     }
 
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let guard = make_guard(
         OpCode::GuardTrue,
         &[OpRef::input_arg_int(0)],
         &[OpRef::input_arg_int(0)],
+        &arena,
     );
     let descr = std::sync::Arc::new(CellDescr {
         types: vec![Type::Int],
@@ -5021,7 +5266,7 @@ fn building_a_module_does_not_stamp_the_guard_cell_on_its_descr() {
         external_jump_key: 0,
         frame: codegen::FrameGeometry::fixed(),
         ca: codegen::CaParams::default(),
-        arena: CompileArena::new(),
+        arena: std::rc::Rc::clone(&arena),
     };
     let (bytes, guards, _, _) = codegen::build_wasm_module(&inputs).unwrap();
 
@@ -5036,9 +5281,11 @@ fn building_a_module_does_not_stamp_the_guard_cell_on_its_descr() {
 
 #[test]
 fn test_nullary_true_void_call_uses_indirect_call_without_drop() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let ops = vec![
-        void_call(vec![], &[], 0),
+        void_call(vec![], &[], 0, &arena),
         Op::new(OpCode::Finish, &[rb(OpRef::input_arg_int(0))]),
     ];
     let (bytes, guards) = build_module_default(&inputargs, &ops);
@@ -5054,6 +5301,8 @@ fn test_nullary_true_void_call_uses_indirect_call_without_drop() {
 
 #[test]
 fn test_true_void_int_ref_call_uses_void_result_type_without_drop() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![
         InputArg::from_type_rc(Type::Int, 0),
         InputArg::from_type_rc(Type::Ref, 1),
@@ -5063,6 +5312,7 @@ fn test_true_void_int_ref_call_uses_void_result_type_without_drop() {
             vec![Type::Int, Type::Ref],
             &[OpRef::input_arg_int(0), OpRef::input_arg_ref(1)],
             0,
+            &arena,
         ),
         Op::new(OpCode::Finish, &[rb(OpRef::input_arg_int(0))]),
     ];
@@ -5089,8 +5339,10 @@ fn an_allocation_is_followed_by_a_memory_error_check() {
     use majit_ir::descr::SimpleSizeDescr;
     use std::sync::Arc;
 
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
-    let new_op = make_op(OpCode::New, &[], OpRef::ref_op(1));
+    let new_op = make_op(OpCode::New, &[], OpRef::ref_op(1), &arena);
     new_op.setdescr(Arc::new(SimpleSizeDescr::new(0, 32, 53)));
     let ops = vec![
         new_op,
@@ -5126,6 +5378,8 @@ fn a_pointer_array_item_is_read_and_written_at_the_same_width() {
     // and whichever of the two the arms take, the read and the write have to
     // take the same one: a four-byte read of an eight-byte write returns half a
     // pointer, and an eight-byte write over four-byte items clobbers the next.
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let descr: majit_ir::DescrRef = Arc::new(SimpleArrayDescr::new(0, 16, 8, 71, Type::Ref));
     let inputargs = vec![
         InputArg::from_type_rc(Type::Ref, 0),
@@ -5136,6 +5390,7 @@ fn a_pointer_array_item_is_read_and_written_at_the_same_width() {
         OpCode::GetarrayitemGcR,
         &[OpRef::input_arg_ref(0), OpRef::input_arg_int(1)],
         OpRef::ref_op(3),
+        &arena,
     );
     get.setdescr(Arc::clone(&descr));
     let set = make_op(
@@ -5146,6 +5401,7 @@ fn a_pointer_array_item_is_read_and_written_at_the_same_width() {
             OpRef::input_arg_ref(2),
         ],
         OpRef::NONE,
+        &arena,
     );
     set.setdescr(descr);
     let ops = vec![get, set, Op::new(OpCode::Finish, &[rb(OpRef::ref_op(3))])];
@@ -5191,18 +5447,21 @@ fn test_true_void_family_does_not_shift_new_call_type() {
     use majit_ir::descr::SimpleSizeDescr;
     use std::sync::Arc;
 
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![
         InputArg::from_type_rc(Type::Ref, 0),
         InputArg::from_type_rc(Type::Ref, 1),
         InputArg::from_type_rc(Type::Int, 2),
     ];
-    let new_op = make_op(OpCode::New, &[], OpRef::ref_op(3));
+    let new_op = make_op(OpCode::New, &[], OpRef::ref_op(3), &arena);
     new_op.setdescr(Arc::new(SimpleSizeDescr::new(0, 32, 53)));
     let ops = vec![
         void_call(
             vec![Type::Ref, Type::Ref],
             &[OpRef::input_arg_ref(0), OpRef::input_arg_ref(1)],
             0,
+            &arena,
         ),
         new_op,
         Op::new(OpCode::Finish, &[rb(OpRef::input_arg_int(2))]),
@@ -5239,12 +5498,14 @@ fn test_list_append_word_abi_and_new_type_indices_match_declared_i64_types() {
     use majit_ir::descr::SimpleSizeDescr;
     use std::sync::Arc;
 
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![
         InputArg::from_type_rc(Type::Ref, 0),
         InputArg::from_type_rc(Type::Ref, 1),
         InputArg::from_type_rc(Type::Int, 2),
     ];
-    let new_op = make_op(OpCode::New, &[], OpRef::ref_op(3));
+    let new_op = make_op(OpCode::New, &[], OpRef::ref_op(3), &arena);
     new_op.setdescr(Arc::new(SimpleSizeDescr::new(0, 32, 53)));
     let ops = vec![
         void_call_with_helper(
@@ -5252,6 +5513,7 @@ fn test_list_append_word_abi_and_new_type_indices_match_declared_i64_types() {
             &[OpRef::input_arg_ref(0), OpRef::input_arg_ref(1)],
             8,
             RuntimeHelperKind::ListAppendValue,
+            &arena,
         ),
         new_op,
         Op::new(OpCode::Finish, &[rb(OpRef::input_arg_int(2))]),
@@ -5285,12 +5547,14 @@ fn test_list_append_word_abi_and_new_type_indices_match_declared_i64_types() {
 
 #[test]
 fn test_true_void_float_arg_call_lowers_in_module() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![
         InputArg::from_type_rc(Type::Float, 0),
         InputArg::from_type_rc(Type::Int, 1),
     ];
     let ops = vec![
-        void_call(vec![Type::Float], &[OpRef::input_arg_float(0)], 0),
+        void_call(vec![Type::Float], &[OpRef::input_arg_float(0)], 0, &arena),
         Op::new(OpCode::Finish, &[rb(OpRef::input_arg_int(1))]),
     ];
     let (bytes, guards) = build_module_default(&inputargs, &ops);
@@ -5310,9 +5574,11 @@ fn test_true_void_float_arg_call_lowers_in_module() {
 
 #[test]
 fn test_void_word_abi_call_uses_i64_result_type_and_drop() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let ops = vec![
-        void_call(vec![Type::Int], &[OpRef::input_arg_int(0)], 8),
+        void_call(vec![Type::Int], &[OpRef::input_arg_int(0)], 8, &arena),
         Op::new(OpCode::Finish, &[rb(OpRef::input_arg_int(0))]),
     ];
     let (bytes, guards) = build_module_default(&inputargs, &ops);
@@ -5342,9 +5608,11 @@ fn test_void_word_abi_call_uses_i64_result_type_and_drop() {
 /// backend's own host takes.
 #[test]
 fn test_frame_reload_is_emitted_only_when_a_reload_helper_is_published() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let ops = vec![
-        void_call(vec![Type::Int], &[OpRef::input_arg_int(0)], 8),
+        void_call(vec![Type::Int], &[OpRef::input_arg_int(0)], 8, &arena),
         Op::new(OpCode::Finish, &[rb(OpRef::input_arg_int(0))]),
     ];
     let build = |ca| {
@@ -5381,14 +5649,17 @@ fn test_frame_reload_is_emitted_only_when_a_reload_helper_is_published() {
 
 #[test]
 fn test_true_void_type_index_accounts_for_trampoline_type() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let ops = vec![
         make_op(
             OpCode::CallI,
             &[OpRef::const_int(43), OpRef::input_arg_int(0)],
             OpRef::int_op(1),
+            &arena,
         ),
-        void_call(vec![], &[], 0),
+        void_call(vec![], &[], 0, &arena),
         Op::new(OpCode::Finish, &[rb(OpRef::int_op(1))]),
     ];
     let (bytes, guards) = build_module_default(&inputargs, &ops);
@@ -5403,6 +5674,8 @@ fn test_true_void_type_index_accounts_for_trampoline_type() {
 
 #[test]
 fn test_guard_types() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![
         InputArg::from_type_rc(Type::Int, 0),
         InputArg::from_type_rc(Type::Int, 1),
@@ -5418,30 +5691,35 @@ fn test_guard_types() {
             OpCode::GuardTrue,
             &[OpRef::input_arg_int(0)],
             &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
+            &arena,
         ),
         // GuardFalse
         make_guard(
             OpCode::GuardFalse,
             &[OpRef::input_arg_int(1)],
             &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
+            &arena,
         ),
         // GuardValue
         make_guard(
             OpCode::GuardValue,
             &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
             &[OpRef::input_arg_int(0)],
+            &arena,
         ),
         // GuardNonnull
         make_guard(
             OpCode::GuardNonnull,
             &[OpRef::input_arg_int(0)],
             &[OpRef::input_arg_int(0)],
+            &arena,
         ),
         // GuardIsnull
         make_guard(
             OpCode::GuardIsnull,
             &[OpRef::input_arg_int(1)],
             &[OpRef::input_arg_int(1)],
+            &arena,
         ),
         // GuardNoOverflow (0 args)
         {
@@ -5471,6 +5749,8 @@ fn test_guard_types() {
 /// covered by global_quasiimmut_invalidation.py; this pins the emitted load.
 #[test]
 fn test_guard_not_invalidated_loads_runtime_flag() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let guard = Op::new(OpCode::GuardNotInvalidated, &[]);
     guard.setfailargs(smallvec![rb(OpRef::input_arg_int(0))]);
@@ -5505,7 +5785,7 @@ fn test_guard_not_invalidated_loads_runtime_flag() {
         external_jump_key: 0,
         frame: codegen::FrameGeometry::fixed(),
         ca: codegen::CaParams::default(),
-        arena: CompileArena::new(),
+        arena: std::rc::Rc::clone(&arena),
     };
     let (bytes, guards, _, _) =
         codegen::build_wasm_module(&inputs).expect("wasm codegen should succeed");
@@ -5535,6 +5815,8 @@ fn test_guard_not_invalidated_loads_runtime_flag() {
 /// slots. Validates the emitted bytecode is well-formed (stack-balanced).
 #[test]
 fn test_exception_guards() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
 
     let ops = vec![
@@ -5579,6 +5861,8 @@ fn test_exception_guards() {
 /// classptr — no `mem32[obj + 0]` read, no classptr→typeid lookup.
 #[test]
 fn test_guard_gc_type_uses_immediate_typeid() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
 
     // Inline-Const carrying the immediate typeid 0x42
@@ -5589,6 +5873,7 @@ fn test_guard_gc_type_uses_immediate_typeid() {
             OpCode::GuardGcType,
             &[OpRef::input_arg_int(0), OpRef::const_int(0x42)],
             &[OpRef::input_arg_int(0)],
+            &arena,
         ),
         Op::new(OpCode::Jump, &[rb(OpRef::input_arg_int(0))]),
     ];
@@ -5632,6 +5917,8 @@ fn enabled_guard_gc_type_info() -> codegen::GuardGcTypeInfo {
 /// runs; the resulting module must validate as legal wasm.
 #[test]
 fn test_guard_is_object_lowers_to_typeinfo_test() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
 
     let ops = vec![
@@ -5640,6 +5927,7 @@ fn test_guard_is_object_lowers_to_typeinfo_test() {
             OpCode::GuardIsObject,
             &[OpRef::input_arg_int(0)],
             &[OpRef::input_arg_int(0)],
+            &arena,
         ),
         Op::new(OpCode::Jump, &[rb(OpRef::input_arg_int(0))]),
     ];
@@ -5657,6 +5945,8 @@ fn test_guard_is_object_lowers_to_typeinfo_test() {
 /// lowering runs to completion.
 #[test]
 fn test_guard_subclass_lowers_to_subclassrange_check() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
 
     // model.py `cls_of_box()` returns `ConstInt(ptr2int(typeptr))` —
@@ -5671,6 +5961,7 @@ fn test_guard_subclass_lowers_to_subclassrange_check() {
             OpCode::GuardSubclass,
             &[OpRef::input_arg_int(0), class_constant],
             &[OpRef::input_arg_int(0)],
+            &arena,
         ),
         Op::new(OpCode::Jump, &[rb(OpRef::input_arg_int(0))]),
     ];
@@ -5692,6 +5983,8 @@ fn test_guard_subclass_lowers_to_subclassrange_check() {
 
 #[test]
 fn test_sameas_and_conversions() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
 
     let ops = vec![
@@ -5699,38 +5992,55 @@ fn test_sameas_and_conversions() {
             OpCode::SameAsI,
             &[OpRef::input_arg_int(0)],
             OpRef::int_op(1),
+            &arena,
         ),
         make_op(
             OpCode::CastIntToFloat,
             &[OpRef::input_arg_int(0)],
             OpRef::float_op(2),
+            &arena,
         ),
         make_op(
             OpCode::CastFloatToInt,
             &[OpRef::float_op(2)],
             OpRef::int_op(3),
+            &arena,
         ),
         make_op(
             OpCode::CastIntToPtr,
             &[OpRef::input_arg_int(0)],
             OpRef::ref_op(4),
+            &arena,
         ),
-        make_op(OpCode::CastPtrToInt, &[OpRef::ref_op(4)], OpRef::int_op(5)),
-        make_op(OpCode::IntNeg, &[OpRef::input_arg_int(0)], OpRef::int_op(6)),
+        make_op(
+            OpCode::CastPtrToInt,
+            &[OpRef::ref_op(4)],
+            OpRef::int_op(5),
+            &arena,
+        ),
+        make_op(
+            OpCode::IntNeg,
+            &[OpRef::input_arg_int(0)],
+            OpRef::int_op(6),
+            &arena,
+        ),
         make_op(
             OpCode::IntInvert,
             &[OpRef::input_arg_int(0)],
             OpRef::int_op(7),
+            &arena,
         ),
         make_op(
             OpCode::IntIsTrue,
             &[OpRef::input_arg_int(0)],
             OpRef::int_op(8),
+            &arena,
         ),
         make_op(
             OpCode::IntIsZero,
             &[OpRef::input_arg_int(0)],
             OpRef::int_op(9),
+            &arena,
         ),
         {
             let op = Op::new(OpCode::Finish, &[rb(OpRef::int_op(9))]);
@@ -5745,6 +6055,8 @@ fn test_sameas_and_conversions() {
 
 #[test]
 fn test_overflow_ops() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![
         InputArg::from_type_rc(Type::Int, 0),
         InputArg::from_type_rc(Type::Int, 1),
@@ -5755,6 +6067,7 @@ fn test_overflow_ops() {
             OpCode::IntAddOvf,
             &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
             OpRef::int_op(2),
+            &arena,
         ),
         {
             let op = Op::new(OpCode::GuardNoOverflow, &[]);
@@ -5765,6 +6078,7 @@ fn test_overflow_ops() {
             OpCode::IntSubOvf,
             &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
             OpRef::int_op(3),
+            &arena,
         ),
         {
             let op = Op::new(OpCode::GuardNoOverflow, &[]);
@@ -5790,6 +6104,8 @@ fn test_single_label_peeled_loop_validates() {
     // skip dispatch (block $exit / $past_loader / $skip_preamble + br_if, with
     // the preamble at br-depth 2 and the body at 1). This validates the new
     // control-flow nesting and br depths via wasmparser.
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)]; // i
     let const_1 = OpRef::const_int(1);
     let const_100 = OpRef::const_int(100);
@@ -5800,6 +6116,7 @@ fn test_single_label_peeled_loop_validates() {
             OpCode::IntAdd,
             &[OpRef::input_arg_int(0), const_1],
             OpRef::int_op(1),
+            &arena,
         ),
         // loop header carrying v1 (single LABEL, with the preamble before it)
         Op::new(OpCode::Label, &[rb(OpRef::int_op(1))]),
@@ -5808,13 +6125,20 @@ fn test_single_label_peeled_loop_validates() {
             OpCode::IntAdd,
             &[OpRef::int_op(1), const_1],
             OpRef::int_op(2),
+            &arena,
         ),
         make_op(
             OpCode::IntLt,
             &[OpRef::int_op(2), const_100],
             OpRef::int_op(3),
+            &arena,
         ),
-        make_guard(OpCode::GuardTrue, &[OpRef::int_op(3)], &[OpRef::int_op(2)]),
+        make_guard(
+            OpCode::GuardTrue,
+            &[OpRef::int_op(3)],
+            &[OpRef::int_op(2)],
+            &arena,
+        ),
         Op::new(OpCode::Jump, &[rb(OpRef::int_op(2))]),
     ];
 
@@ -5832,12 +6156,15 @@ fn test_single_label_peeled_loop_validates() {
 /// preamble. `build_function`'s `br_table` uses that numbering.
 #[test]
 fn peeled_loop_dispatch_key_enters_the_label_not_the_preamble() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let ops = vec![
         make_op(
             OpCode::IntAdd,
             &[OpRef::input_arg_int(0), OpRef::const_int(1000)],
             OpRef::int_op(1),
+            &arena,
         ),
         Op::new(OpCode::Label, &[rb(OpRef::int_op(1))]),
         Op::new(OpCode::Finish, &[rb(OpRef::int_op(1))]),
@@ -5864,6 +6191,8 @@ fn peeled_loop_dispatch_key_enters_the_label_not_the_preamble() {
 #[test]
 fn wide_label_dispatch_key_preserves_every_argument() {
     const N: usize = 17;
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let mut ops = Vec::new();
     let mut label_args = vec![rb(OpRef::input_arg_int(0))];
@@ -5872,6 +6201,7 @@ fn wide_label_dispatch_key_preserves_every_argument() {
             OpCode::IntAdd,
             &[OpRef::input_arg_int(0), OpRef::const_int(k as i64)],
             OpRef::int_op(k as u32),
+            &arena,
         ));
         label_args.push(rb(OpRef::int_op(k as u32)));
     }
@@ -5885,6 +6215,7 @@ fn wide_label_dispatch_key_preserves_every_argument() {
             OpCode::IntMul,
             &[acc, OpRef::const_int(100)],
             scaled,
+            &arena,
         ));
         let summed = OpRef::int_op(next);
         next += 1;
@@ -5892,6 +6223,7 @@ fn wide_label_dispatch_key_preserves_every_argument() {
             OpCode::IntAdd,
             &[scaled, OpRef::int_op(k as u32)],
             summed,
+            &arena,
         ));
         acc = summed;
     }
@@ -5922,17 +6254,21 @@ fn wide_label_dispatch_key_preserves_every_argument() {
 
 #[test]
 fn vec_guard_true_compiles() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let ops = vec![
         make_op(
             OpCode::IntLt,
             &[OpRef::input_arg_int(0), OpRef::const_int(10)],
             OpRef::int_op(1),
+            &arena,
         ),
         make_guard(
             OpCode::VecGuardTrue,
             &[OpRef::int_op(1)],
             &[OpRef::input_arg_int(0)],
+            &arena,
         ),
         Op::new(OpCode::Finish, &[rb(OpRef::input_arg_int(0))]),
     ];
@@ -5948,12 +6284,15 @@ fn vec_guard_true_compiles() {
 /// The argument is an input, so `next_op_can_accept_cc` does not fuse.
 #[test]
 fn vec_guard_false_direct_polarity() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let ops = vec![
         make_guard(
             OpCode::VecGuardFalse,
             &[OpRef::input_arg_int(0)],
             &[OpRef::const_int(20)],
+            &arena,
         ),
         Op::new(OpCode::Finish, &[rb(OpRef::const_int(10))]),
     ];
@@ -5969,17 +6308,21 @@ fn vec_guard_false_direct_polarity() {
 /// comparison is true.
 #[test]
 fn vec_guard_false_fused_comparison_polarity() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let ops = vec![
         make_op(
             OpCode::IntLt,
             &[OpRef::input_arg_int(0), OpRef::const_int(10)],
             OpRef::int_op(1),
+            &arena,
         ),
         make_guard(
             OpCode::VecGuardFalse,
             &[OpRef::int_op(1)],
             &[OpRef::const_int(20)],
+            &arena,
         ),
         Op::new(OpCode::Finish, &[rb(OpRef::const_int(10))]),
     ];
@@ -6000,28 +6343,34 @@ fn vec_guard_false_fused_comparison_polarity() {
 /// where the trace puts it and leaves that decision to the optimizer.
 #[test]
 fn gc_table_load_inside_a_loop_body_is_emitted_inside_the_loop() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let ops = vec![
         make_op(
             OpCode::IntAdd,
             &[OpRef::input_arg_int(0), OpRef::const_int(1)],
             OpRef::int_op(1),
+            &arena,
         ),
         Op::new(OpCode::Label, &[rb(OpRef::int_op(1))]),
         make_op(
             OpCode::LoadFromGcTable,
             &[OpRef::const_int(0)],
             OpRef::ref_op(2),
+            &arena,
         ),
         make_guard(
             OpCode::GuardNonnull,
             &[OpRef::ref_op(2)],
             &[OpRef::int_op(1)],
+            &arena,
         ),
         make_op(
             OpCode::IntAdd,
             &[OpRef::int_op(1), OpRef::const_int(1)],
             OpRef::int_op(3),
+            &arena,
         ),
         Op::new(OpCode::Jump, &[rb(OpRef::int_op(3))]),
     ];
@@ -6053,7 +6402,7 @@ fn gc_table_load_inside_a_loop_body_is_emitted_inside_the_loop() {
         external_jump_key: 0,
         frame: codegen::FrameGeometry::fixed(),
         ca: codegen::CaParams::default(),
-        arena: CompileArena::new(),
+        arena: std::rc::Rc::clone(&arena),
     };
     let (bytes, _, _, _) =
         codegen::build_wasm_module(&inputs).expect("wasm codegen should succeed");
@@ -6117,28 +6466,34 @@ fn gc_table_load_inside_a_loop_body_is_emitted_inside_the_loop() {
 /// collecting back edge — cranelift `resolve_failarg_opref`.
 #[test]
 fn preamble_gc_table_failarg_is_reloaded_inside_the_loop() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let ops = vec![
         make_op(
             OpCode::LoadFromGcTable,
             &[OpRef::const_int(0)],
             OpRef::ref_op(1),
+            &arena,
         ),
         make_op(
             OpCode::IntAdd,
             &[OpRef::input_arg_int(0), OpRef::const_int(1)],
             OpRef::int_op(2),
+            &arena,
         ),
         Op::new(OpCode::Label, &[rb(OpRef::int_op(2))]),
         make_guard(
             OpCode::GuardTrue,
             &[OpRef::int_op(2)],
             &[OpRef::ref_op(1), OpRef::int_op(2)],
+            &arena,
         ),
         make_op(
             OpCode::IntAdd,
             &[OpRef::int_op(2), OpRef::const_int(1)],
             OpRef::int_op(3),
+            &arena,
         ),
         Op::new(OpCode::Jump, &[rb(OpRef::int_op(3))]),
     ];
@@ -6170,7 +6525,7 @@ fn preamble_gc_table_failarg_is_reloaded_inside_the_loop() {
         external_jump_key: 0,
         frame: codegen::FrameGeometry::compact(5, 3, 1, 0),
         ca: codegen::CaParams::default(),
-        arena: CompileArena::new(),
+        arena: std::rc::Rc::clone(&arena),
     };
     let (bytes, _, _, _) =
         codegen::build_wasm_module(&inputs).expect("wasm codegen should succeed");
@@ -6225,6 +6580,8 @@ fn preamble_gc_table_failarg_is_reloaded_inside_the_loop() {
 
 #[test]
 fn test_peeled_label_captures_missing_ref_livein_in_frozen_frame() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![
         InputArg::from_type_rc(Type::Ref, 0),
         InputArg::from_type_rc(Type::Int, 1),
@@ -6234,6 +6591,7 @@ fn test_peeled_label_captures_missing_ref_livein_in_frozen_frame() {
             OpCode::IntAdd,
             &[OpRef::input_arg_int(1), OpRef::const_int(1)],
             OpRef::int_op(2),
+            &arena,
         ),
         // The Ref input remains live in the body but is intentionally absent
         // from the semantic LABEL args: it must be restored from a GC-rooted
@@ -6243,11 +6601,13 @@ fn test_peeled_label_captures_missing_ref_livein_in_frozen_frame() {
             OpCode::GuardNonnull,
             &[OpRef::input_arg_ref(0)],
             &[OpRef::input_arg_ref(0), OpRef::int_op(2)],
+            &arena,
         ),
         make_op(
             OpCode::IntAdd,
             &[OpRef::int_op(2), OpRef::const_int(1)],
             OpRef::int_op(3),
+            &arena,
         ),
         Op::new(OpCode::Jump, &[rb(OpRef::int_op(3))]),
     ];
@@ -6286,6 +6646,8 @@ fn test_multi_label_peeled_resumes_at_last_label_validates() {
     // `loop` is). This proves the wrapper + br depths stay valid for a
     // multi-label source — the case `compile_bridge` newly accepts when a
     // loop-closing bridge targets that last label.
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)]; // i
     let const_1 = OpRef::const_int(1);
     let const_100 = OpRef::const_int(100);
@@ -6296,6 +6658,7 @@ fn test_multi_label_peeled_resumes_at_last_label_validates() {
             OpCode::IntAdd,
             &[OpRef::input_arg_int(0), const_1],
             OpRef::int_op(1),
+            &arena,
         ),
         // outer entry LABEL carrying v1 (no `loop` — a codegen no-op)
         Op::new(OpCode::Label, &[rb(OpRef::int_op(1))]),
@@ -6306,13 +6669,20 @@ fn test_multi_label_peeled_resumes_at_last_label_validates() {
             OpCode::IntAdd,
             &[OpRef::int_op(1), const_1],
             OpRef::int_op(2),
+            &arena,
         ),
         make_op(
             OpCode::IntLt,
             &[OpRef::int_op(2), const_100],
             OpRef::int_op(3),
+            &arena,
         ),
-        make_guard(OpCode::GuardTrue, &[OpRef::int_op(3)], &[OpRef::int_op(2)]),
+        make_guard(
+            OpCode::GuardTrue,
+            &[OpRef::int_op(3)],
+            &[OpRef::int_op(2)],
+            &arena,
+        ),
         Op::new(OpCode::Jump, &[rb(OpRef::int_op(2))]),
     ];
 
@@ -6336,6 +6706,8 @@ fn test_multi_label_peeled_resumes_at_last_label_validates() {
 /// turn every such call into a trap rather than a decline.
 #[test]
 fn peeled_loop_exports_a_narrow_shim_beside_its_wide_entry() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let const_1 = OpRef::const_int(1);
     let const_100 = OpRef::const_int(100);
@@ -6345,19 +6717,27 @@ fn peeled_loop_exports_a_narrow_shim_beside_its_wide_entry() {
             OpCode::IntAdd,
             &[OpRef::input_arg_int(0), const_1],
             OpRef::int_op(1),
+            &arena,
         ),
         Op::new(OpCode::Label, &[rb(OpRef::int_op(1))]),
         make_op(
             OpCode::IntAdd,
             &[OpRef::int_op(1), const_1],
             OpRef::int_op(2),
+            &arena,
         ),
         make_op(
             OpCode::IntLt,
             &[OpRef::int_op(2), const_100],
             OpRef::int_op(3),
+            &arena,
         ),
-        make_guard(OpCode::GuardTrue, &[OpRef::int_op(3)], &[OpRef::int_op(2)]),
+        make_guard(
+            OpCode::GuardTrue,
+            &[OpRef::int_op(3)],
+            &[OpRef::int_op(2)],
+            &arena,
+        ),
         Op::new(OpCode::Jump, &[rb(OpRef::int_op(2))]),
     ];
 
@@ -6423,7 +6803,8 @@ fn compile_loop_publishes_trace_sized_jitframe_for_a_small_recursive_loop() {
     let token = majit_backend::JitCellToken::new(9_900_081);
     let inputargs = host_loop_inputargs();
     let label = majit_ir::make_loop_target_descr(81, false);
-    let ops = host_loop_ops(&label);
+    let arena = CompileArena::new();
+    let ops = host_loop_ops(&label, &arena);
     backend
         .compile_loop(&inputargs, &ops, &token)
         .expect("small recursive loop compiles");
@@ -6487,6 +6868,8 @@ fn compile_loop_publishes_trace_sized_jitframe_for_a_small_recursive_loop() {
 /// `br_table` arm, which runs before any parameter is read.
 #[test]
 fn a_loop_closing_jump_passes_its_args_to_a_published_wide_entry() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let const_1 = OpRef::const_int(1);
 
@@ -6496,6 +6879,7 @@ fn a_loop_closing_jump_passes_its_args_to_a_published_wide_entry() {
             OpCode::IntAdd,
             &[OpRef::input_arg_int(0), const_1],
             OpRef::int_op(1),
+            &arena,
         ),
         Op::new(OpCode::Jump, &[rb(OpRef::int_op(1))]),
     ];
@@ -6544,6 +6928,8 @@ fn a_jump_wider_than_sixteen_args_uses_the_wide_entry() {
         n <= majit_backend_wasm::FROZEN_LABEL_PARAM_ARITY,
         "17 must fit the published wide type"
     );
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs: Vec<_> = (0..n)
         .map(|i| InputArg::from_type_rc(Type::Int, i as u32))
         .collect();
@@ -6581,6 +6967,8 @@ fn cross_geometry_jump_delivers_label_args() {
     assert_ne!(ga.dispatch_key_ofs, gb.dispatch_key_ofs);
     assert_ne!(ga.home_slot_base, gb.home_slot_base);
 
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let bridge_ops = vec![Op::new(OpCode::Jump, &[rb(OpRef::input_arg_int(0))])];
     let descr = majit_ir::make_loop_target_descr(1, false);
@@ -6593,6 +6981,7 @@ fn cross_geometry_jump_delivers_label_args() {
             OpCode::IntAdd,
             &[OpRef::input_arg_int(0), OpRef::const_int(1)],
             OpRef::int_op(1),
+            &arena,
         ),
         label,
         Op::new(OpCode::Finish, &[rb(OpRef::int_op(1))]),
@@ -6732,12 +7121,15 @@ fn attached_bridge_does_not_leave_jf_descr_for_guard_not_forced() {
     const BRIDGE_SLOT: u32 = 2;
     const CALL_SLOT: i64 = 3;
 
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let frame = codegen::FrameGeometry::fixed();
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let call = make_op(
         OpCode::CallMayForceI,
         &[OpRef::const_int(CALL_SLOT)],
         OpRef::int_op(2),
+        &arena,
     );
     call.setdescr(majit_ir::descr::make_call_descr_full(
         0,
@@ -6747,11 +7139,17 @@ fn attached_bridge_does_not_leave_jf_descr_for_guard_not_forced() {
         8,
         EffectInfo::default(),
     ));
-    let gnf = make_guard(OpCode::GuardNotForced, &[], &[OpRef::input_arg_int(0)]);
+    let gnf = make_guard(
+        OpCode::GuardNotForced,
+        &[],
+        &[OpRef::input_arg_int(0)],
+        &arena,
+    );
     let guard = make_guard(
         OpCode::GuardTrue,
         &[OpRef::input_arg_int(0)],
         &[OpRef::input_arg_int(0)],
+        &arena,
     );
     let finish = Op::new(OpCode::Finish, &[rb(OpRef::input_arg_int(0))]);
     finish.setfailargs(smallvec![rb(OpRef::input_arg_int(0))]);
@@ -6785,7 +7183,7 @@ fn attached_bridge_does_not_leave_jf_descr_for_guard_not_forced() {
         external_jump_key: 0,
         frame,
         ca,
-        arena: CompileArena::new(),
+        arena: std::rc::Rc::clone(&arena),
     };
     let (loop_bytes, loop_guards, _, _) =
         codegen::build_wasm_module(&loop_inputs).expect("loop module builds");
@@ -6899,12 +7297,15 @@ fn attached_bridge_does_not_write_jf_descr() {
     const DUMMY_SLOT: u32 = 3;
     const SENTINEL: u32 = 0x1111_1111;
 
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let frame = codegen::FrameGeometry::fixed();
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let guard = make_guard(
         OpCode::GuardTrue,
         &[OpRef::input_arg_int(0)],
         &[OpRef::input_arg_int(0)],
+        &arena,
     );
     let finish = Op::new(OpCode::Finish, &[rb(OpRef::input_arg_int(0))]);
     finish.setfailargs(smallvec![rb(OpRef::input_arg_int(0))]);
@@ -6938,7 +7339,7 @@ fn attached_bridge_does_not_write_jf_descr() {
         external_jump_key: 0,
         frame,
         ca,
-        arena: CompileArena::new(),
+        arena: std::rc::Rc::clone(&arena),
     };
     let (loop_bytes, loop_guards, _, _) =
         codegen::build_wasm_module(&loop_inputs).expect("loop module builds");
@@ -7188,6 +7589,8 @@ fn test_non_last_label_backedge_validates() {
     // LABEL followed by a narrower peeled header, while the closing JUMP
     // targets the earlier entry label.  The LABEL/JUMP descr identity, not
     // source position, is the loop target and determines the parallel move.
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let wide_descr = majit_ir::make_loop_target_descr(10, false);
     let narrow_descr = majit_ir::make_loop_target_descr(11, false);
@@ -7210,18 +7613,21 @@ fn test_non_last_label_backedge_validates() {
             OpCode::IntAdd,
             &[OpRef::input_arg_int(0), OpRef::const_int(1)],
             OpRef::int_op(1),
+            &arena,
         ),
         wide_label,
         make_op(
             OpCode::IntAdd,
             &[OpRef::int_op(1), OpRef::const_int(1)],
             OpRef::int_op(2),
+            &arena,
         ),
         narrow_label,
         make_op(
             OpCode::IntAdd,
             &[OpRef::int_op(2), OpRef::const_int(1)],
             OpRef::int_op(3),
+            &arena,
         ),
         jump,
     ];
@@ -7254,6 +7660,8 @@ fn test_registration_loop_stamps_label_block_id() {
     // the JUMP's descr in `compile_bridge`. Reproduce that here: build two LABELs
     // each with its own descr, run the registration loop's stamping (ordinals 0,
     // 1), and confirm the JUMP that shares the second LABEL's descr reads back 1.
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let descr0 = majit_ir::make_loop_target_descr(10, false);
     let descr1 = majit_ir::make_loop_target_descr(11, false);
 
@@ -7309,6 +7717,8 @@ fn loop_and_br_table_shape(bytes: &[u8]) -> (usize, Vec<usize>) {
 fn build_owner_with_region_closing_at(
     which: usize,
 ) -> Result<Vec<u8>, majit_backend::BackendError> {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let descr0 = majit_ir::make_loop_target_descr(10, false);
     let descr1 = majit_ir::make_loop_target_descr(11, false);
 
@@ -7324,25 +7734,34 @@ fn build_owner_with_region_closing_at(
             OpCode::IntAdd,
             &[OpRef::input_arg_int(0), OpRef::const_int(1)],
             OpRef::int_op(1),
+            &arena,
         ),
         label0,
         make_op(
             OpCode::IntAdd,
             &[OpRef::int_op(1), OpRef::const_int(1)],
             OpRef::int_op(2),
+            &arena,
         ),
         label1,
         make_op(
             OpCode::IntAdd,
             &[OpRef::int_op(2), OpRef::const_int(1)],
             OpRef::int_op(3),
+            &arena,
         ),
         make_op(
             OpCode::IntLt,
             &[OpRef::int_op(3), OpRef::const_int(100)],
             OpRef::int_op(4),
+            &arena,
         ),
-        make_guard(OpCode::GuardTrue, &[OpRef::int_op(4)], &[OpRef::int_op(3)]),
+        make_guard(
+            OpCode::GuardTrue,
+            &[OpRef::int_op(4)],
+            &[OpRef::int_op(3)],
+            &arena,
+        ),
         jump,
     ];
     // Both LABELs precede the header, so both are resume points.
@@ -7356,6 +7775,7 @@ fn build_owner_with_region_closing_at(
             OpCode::IntAdd,
             &[OpRef::input_arg_int(10), OpRef::const_int(1)],
             OpRef::int_op(11),
+            &arena,
         ),
         region_jump,
     ];
@@ -7375,8 +7795,9 @@ fn build_owner_with_region_closing_at(
             ops: region_ops,
             gc_table_base: 0,
             gc_const_keys: Vec::new(),
-            arena: CompileArena::new(),
+            arena: std::rc::Rc::clone(&arena),
         }],
+        std::rc::Rc::clone(&arena),
     );
     codegen::build_wasm_module(&inputs).map(|(bytes, _, _, _)| bytes)
 }
@@ -7447,6 +7868,8 @@ fn region_closing_at_a_non_header_label_carries_a_ref_label_arg() {
 }
 
 fn run_non_header_region_repro(with_ref: bool) -> (i64, i64, i64) {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let descr0 = majit_ir::make_loop_target_descr(20, false);
     let descr1 = majit_ir::make_loop_target_descr(21, false);
 
@@ -7478,40 +7901,51 @@ fn run_non_header_region_repro(with_ref: bool) -> (i64, i64, i64) {
     } else {
         vec![OpRef::int_op(3)]
     };
-    let guard_to_region = make_guard(OpCode::GuardTrue, &[OpRef::int_op(4)], &region_failargs);
+    let guard_to_region = make_guard(
+        OpCode::GuardTrue,
+        &[OpRef::int_op(4)],
+        &region_failargs,
+        &arena,
+    );
     let guard_exit = make_guard(
         OpCode::GuardTrue,
         &[OpRef::int_op(5)],
         &[OpRef::int_op(3), OpRef::int_op(2), OpRef::int_op(1)],
+        &arena,
     );
     let ops = vec![
         make_op(
             OpCode::IntAdd,
             &[OpRef::input_arg_int(0), OpRef::const_int(1)],
             OpRef::int_op(1),
+            &arena,
         ),
         label0,
         make_op(
             OpCode::IntAdd,
             &[OpRef::int_op(1), OpRef::const_int(1)],
             OpRef::int_op(2),
+            &arena,
         ),
         label1,
         make_op(
             OpCode::IntAdd,
             &[OpRef::int_op(2), OpRef::const_int(1)],
             OpRef::int_op(3),
+            &arena,
         ),
         make_op(
             OpCode::IntGt,
             &[OpRef::int_op(3), OpRef::const_int(10)],
             OpRef::int_op(4),
+            &arena,
         ),
         guard_to_region,
         make_op(
             OpCode::IntLt,
             &[OpRef::int_op(3), OpRef::const_int(1000)],
             OpRef::int_op(5),
+            &arena,
         ),
         guard_exit,
         jump,
@@ -7524,6 +7958,7 @@ fn run_non_header_region_repro(with_ref: bool) -> (i64, i64, i64) {
         OpCode::IntAdd,
         &[OpRef::input_arg_int(10), OpRef::const_int(5000)],
         OpRef::int_op(11),
+        &arena,
     )];
     if with_ref {
         // The region rebinds the Ref label arg to its own live-in copy, so the
@@ -7532,6 +7967,7 @@ fn run_non_header_region_repro(with_ref: bool) -> (i64, i64, i64) {
             OpCode::SameAsR,
             &[OpRef::ref_op(13)],
             OpRef::ref_op(12),
+            &arena,
         ));
     }
     region_ops.push(region_jump);
@@ -7561,8 +7997,9 @@ fn run_non_header_region_repro(with_ref: bool) -> (i64, i64, i64) {
             ops: region_ops,
             gc_table_base: 0,
             gc_const_keys: Vec::new(),
-            arena: CompileArena::new(),
+            arena: std::rc::Rc::clone(&arena),
         }],
+        std::rc::Rc::clone(&arena),
     );
     let (exit_index, slot0, slot1, slot2) = run_inline_region_trace(&inputs);
     assert_eq!(exit_index, 1, "the second guard is the one that exits");
@@ -7598,12 +8035,15 @@ fn test_non_moving_descr_allocates_through_the_oldgen_helper() {
     let array_descr = SimpleArrayDescr::new(1, 8, 8, 55, Type::Ref);
     array_descr.set_non_moving(true);
 
-    let new_op = make_op(OpCode::New, &[], OpRef::ref_op(1));
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
+    let new_op = make_op(OpCode::New, &[], OpRef::ref_op(1), &arena);
     new_op.setdescr(Arc::new(size_descr));
     let new_array_op = make_op(
         OpCode::NewArrayClear,
         &[OpRef::input_arg_int(0)],
         OpRef::ref_op(2),
+        &arena,
     );
     new_array_op.setdescr(Arc::new(array_descr));
     let finish = Op::new(OpCode::Finish, &[rb(OpRef::input_arg_int(0))]);
@@ -7629,7 +8069,7 @@ fn test_non_moving_descr_allocates_through_the_oldgen_helper() {
         "non_moving NewArrayClear must CallR an oldgen array helper: {call_r_targets:?}"
     );
 
-    let mut inputs = inline_region_inputs(&inputargs, ops, vec![]);
+    let mut inputs = inline_region_inputs(&inputargs, ops, vec![], std::rc::Rc::clone(&arena));
     inputs.frame = codegen::FrameGeometry::compact(8, 4, 0, 0);
     let (bytes, _, _, _) =
         codegen::build_wasm_module(&inputs).expect("wasm codegen should succeed");
@@ -7684,7 +8124,11 @@ impl majit_ir::descr::FailDescr for HostFailDescr {
 /// A two-input loop whose single LABEL sits at the entry, so
 /// `stamp_and_publish_label_targets` publishes it as a re-enterable target and
 /// a bridge closing onto `label_descr` resolves in-module.
-fn host_loop_ops(label_descr: &std::sync::Arc<dyn majit_ir::Descr>) -> Vec<OpRc> {
+fn host_loop_ops(
+    label_descr: &std::sync::Arc<dyn majit_ir::Descr>,
+    arena: &CompileArena,
+) -> Vec<OpRc> {
+    let rb = |r| bound_operand_from_opref(r, arena);
     let label = OpRc::new(Op::new(
         OpCode::Label,
         &[rb(OpRef::input_arg_int(0)), rb(OpRef::input_arg_int(1))],
@@ -7694,11 +8138,13 @@ fn host_loop_ops(label_descr: &std::sync::Arc<dyn majit_ir::Descr>) -> Vec<OpRc>
         OpCode::IntAdd,
         &[OpRef::input_arg_int(0), OpRef::const_int(1)],
         OpRef::int_op(2),
+        arena,
     ));
     let guard = OpRc::new(make_guard(
         OpCode::GuardTrue,
         &[OpRef::int_op(2)],
         &[OpRef::int_op(2), OpRef::input_arg_int(1)],
+        arena,
     ));
     // Bind the JUMP to the real producer, not to a synthetic stand-in: the
     // loop-carried advance is read off the arg's producing opcode.
@@ -7715,11 +8161,16 @@ fn host_loop_ops(label_descr: &std::sync::Arc<dyn majit_ir::Descr>) -> Vec<OpRc>
 
 /// A loop-closing bridge for the loop above: it advances one loop-carried
 /// value and jumps back onto the owner's published label.
-fn host_bridge_ops(label_descr: &std::sync::Arc<dyn majit_ir::Descr>) -> Vec<OpRc> {
+fn host_bridge_ops(
+    label_descr: &std::sync::Arc<dyn majit_ir::Descr>,
+    arena: &CompileArena,
+) -> Vec<OpRc> {
+    let rb = |r| bound_operand_from_opref(r, arena);
     let advance = OpRc::new(make_op(
         OpCode::IntAdd,
         &[OpRef::input_arg_int(40), OpRef::const_int(1)],
         OpRef::int_op(42),
+        arena,
     ));
     let jump = OpRc::new(Op::new(
         OpCode::Jump,
@@ -7734,13 +8185,17 @@ fn host_bridge_ops(label_descr: &std::sync::Arc<dyn majit_ir::Descr>) -> Vec<OpR
 
 /// Same close as [`host_bridge_ops`], plus `GUARD_NOT_INVALIDATED` so the
 /// region would take the eager-merge arm if the owner were still small.
-fn host_gni_bridge_ops(label_descr: &std::sync::Arc<dyn majit_ir::Descr>) -> Vec<OpRc> {
+fn host_gni_bridge_ops(
+    label_descr: &std::sync::Arc<dyn majit_ir::Descr>,
+    arena: &CompileArena,
+) -> Vec<OpRc> {
+    let rb = |r| bound_operand_from_opref(r, arena);
     let gni = OpRc::new(Op::new(OpCode::GuardNotInvalidated, &[]));
     gni.setfailargs(smallvec![
         rb(OpRef::input_arg_int(40)),
         rb(OpRef::input_arg_int(41)),
     ]);
-    let mut ops = host_bridge_ops(label_descr);
+    let mut ops = host_bridge_ops(label_descr, arena);
     ops.insert(0, gni);
     ops
 }
@@ -7749,8 +8204,12 @@ fn host_gni_bridge_ops(label_descr: &std::sync::Arc<dyn majit_ir::Descr>) -> Vec
 /// the last feeds the guard and the JUMP, so none of the adds are dead. The
 /// chain is long enough that the emitted module exceeds the eager-merge
 /// ceiling (`DEFAULT_INLINE_EAGER_MAX_BYTES`, 4096).
-fn host_oversized_loop_ops(label_descr: &std::sync::Arc<dyn majit_ir::Descr>) -> Vec<OpRc> {
-    let mut ops = host_loop_ops(label_descr);
+fn host_oversized_loop_ops(
+    label_descr: &std::sync::Arc<dyn majit_ir::Descr>,
+    arena: &CompileArena,
+) -> Vec<OpRc> {
+    let rb = |r| bound_operand_from_opref(r, arena);
+    let mut ops = host_loop_ops(label_descr, arena);
     let mut producer = ops[1].clone();
     // `host_loop_ops` is [label, advance, guard, jump]. The chain replaces
     // the guard and the JUMP so both read the last add.
@@ -7774,6 +8233,7 @@ fn host_oversized_loop_ops(label_descr: &std::sync::Arc<dyn majit_ir::Descr>) ->
         OpCode::GuardTrue,
         &[carried],
         &[carried, OpRef::input_arg_int(1)],
+        arena,
     ));
     let jump = OpRc::new(Op::new(
         OpCode::Jump,
@@ -7813,7 +8273,9 @@ fn host_loop_inputargs() -> Vec<InputArgRc> {
 fn jump_to_preamble_two_label_ops(
     start: &std::sync::Arc<dyn majit_ir::Descr>,
     body: &std::sync::Arc<dyn majit_ir::Descr>,
+    arena: &CompileArena,
 ) -> Vec<OpRc> {
+    let rb = |r| bound_operand_from_opref(r, arena);
     let start_label = OpRc::new(Op::new(
         OpCode::Label,
         &[rb(OpRef::input_arg_int(0)), rb(OpRef::input_arg_int(1))],
@@ -7823,6 +8285,7 @@ fn jump_to_preamble_two_label_ops(
         OpCode::IntAdd,
         &[OpRef::input_arg_int(0), OpRef::const_int(1)],
         OpRef::int_op(2),
+        arena,
     ));
     let body_label = OpRc::new(Op::new(
         OpCode::Label,
@@ -7833,11 +8296,13 @@ fn jump_to_preamble_two_label_ops(
         OpCode::IntAdd,
         &[OpRef::int_op(2), OpRef::const_int(1)],
         OpRef::int_op(3),
+        arena,
     ));
     let guard = OpRc::new(make_guard(
         OpCode::GuardTrue,
         &[OpRef::int_op(3)],
         &[OpRef::int_op(3), OpRef::input_arg_int(1)],
+        arena,
     ));
     let jump = OpRc::new(Op::new(
         OpCode::Jump,
@@ -7865,7 +8330,8 @@ fn jump_to_preamble_body_token_is_a_chainable_bridge_target() {
     token.set_compiled_loop_token(Some(clt));
     let start = majit_ir::make_loop_target_descr(90, true);
     let body = majit_ir::make_loop_target_descr(91, false);
-    let loop_ops = jump_to_preamble_two_label_ops(&start, &body);
+    let arena = CompileArena::new();
+    let loop_ops = jump_to_preamble_two_label_ops(&start, &body, &arena);
     let fail_descr = stamp_host_fail_descr(&loop_ops);
     backend
         .compile_loop(&host_loop_inputargs(), &loop_ops, &token)
@@ -7879,7 +8345,7 @@ fn jump_to_preamble_body_token_is_a_chainable_bridge_target() {
         .compile_bridge(
             fail_descr.as_ref(),
             &host_bridge_inputargs(),
-            &host_bridge_ops(&body),
+            &host_bridge_ops(&body, &arena),
             &token,
         )
         .expect("extra-close onto the body token compiles");
@@ -7905,7 +8371,9 @@ fn jump_to_preamble_extra_guard_close_onto_body_token() {
     token.set_compiled_loop_token(Some(clt));
     let start = majit_ir::make_loop_target_descr(92, true);
     let body = majit_ir::make_loop_target_descr(93, false);
-    let loop_ops = jump_to_preamble_two_label_ops(&start, &body);
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
+    let loop_ops = jump_to_preamble_two_label_ops(&start, &body, &arena);
     let fail_descr = stamp_host_fail_descr(&loop_ops);
     backend
         .compile_loop(&host_loop_inputargs(), &loop_ops, &token)
@@ -7914,11 +8382,13 @@ fn jump_to_preamble_extra_guard_close_onto_body_token() {
         OpCode::IntGe,
         &[OpRef::input_arg_int(40), OpRef::const_int(0)],
         OpRef::int_op(42),
+        &arena,
     ));
     let extra_guard = OpRc::new(make_guard(
         OpCode::GuardTrue,
         &[OpRef::int_op(42)],
         &[OpRef::input_arg_int(40), OpRef::input_arg_int(41)],
+        &arena,
     ));
     let jump = OpRc::new(Op::new(
         OpCode::Jump,
@@ -7968,10 +8438,12 @@ fn assert_valid_owner_defers_inline_trial(case: &str, preamble: bool, large_head
     clt.set_loop_token_wref(std::sync::Arc::downgrade(&token));
     token.set_compiled_loop_token(Some(clt));
     let label_descr = majit_ir::make_loop_target_descr(70, false);
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let mut loop_ops = if large_header {
-        host_oversized_loop_ops(&label_descr)
+        host_oversized_loop_ops(&label_descr, &arena)
     } else {
-        host_loop_ops(&label_descr)
+        host_loop_ops(&label_descr, &arena)
     };
     let mut bridge_target = label_descr.clone();
     if preamble {
@@ -7987,11 +8459,12 @@ fn assert_valid_owner_defers_inline_trial(case: &str, preamble: bool, large_head
                 OpCode::GuardTrue,
                 &[OpRef::input_arg_int(0)],
                 &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
+                &arena,
             )),
         );
         loop_ops.insert(0, entry);
     }
-    let mut bridge_ops = host_bridge_ops(&bridge_target);
+    let mut bridge_ops = host_bridge_ops(&bridge_target, &arena);
     if preamble || large_header {
         bridge_ops.insert(
             0,
@@ -7999,6 +8472,7 @@ fn assert_valid_owner_defers_inline_trial(case: &str, preamble: bool, large_head
                 OpCode::GuardNotInvalidated,
                 &[],
                 &[OpRef::input_arg_int(40), OpRef::input_arg_int(41)],
+                &arena,
             )),
         );
     }
@@ -8081,7 +8555,8 @@ fn an_oversized_owner_defers_a_gni_region_instead_of_dropping_it() {
     clt.set_loop_token_wref(std::sync::Arc::downgrade(&token));
     token.set_compiled_loop_token(Some(clt));
     let label_descr = majit_ir::make_loop_target_descr(71, false);
-    let loop_ops = host_oversized_loop_ops(&label_descr);
+    let arena = CompileArena::new();
+    let loop_ops = host_oversized_loop_ops(&label_descr, &arena);
     let fail_descr = stamp_host_fail_descr(&loop_ops);
 
     let owner = backend
@@ -8101,7 +8576,7 @@ fn an_oversized_owner_defers_a_gni_region_instead_of_dropping_it() {
         .compile_bridge(
             fail_descr.as_ref(),
             &host_bridge_inputargs(),
-            &host_gni_bridge_ops(&label_descr),
+            &host_gni_bridge_ops(&label_descr, &arena),
             &token,
         )
         .expect("the GNI bridge still compiles out of line");
@@ -8141,9 +8616,14 @@ fn a_bridge_compiled_after_the_owner_was_invalidated_starts_valid() {
     let mut backend = majit_backend_wasm::WasmBackend::new();
     let token = majit_backend::JitCellToken::new(1);
     let label_descr = majit_ir::make_loop_target_descr(71, false);
+    let arena = CompileArena::new();
 
     backend
-        .compile_loop(&host_loop_inputargs(), &host_loop_ops(&label_descr), &token)
+        .compile_loop(
+            &host_loop_inputargs(),
+            &host_loop_ops(&label_descr, &arena),
+            &token,
+        )
         .expect("the owner loop compiles");
     assert!(
         token.latest_bridge_invalidation_flag().is_none(),
@@ -8161,7 +8641,7 @@ fn a_bridge_compiled_after_the_owner_was_invalidated_starts_valid() {
         .compile_bridge(
             &fail_descr,
             &host_bridge_inputargs(),
-            &host_bridge_ops(&label_descr),
+            &host_bridge_ops(&label_descr, &arena),
             &token,
         )
         .expect("the loop-closing bridge compiles out of line");
@@ -8190,6 +8670,8 @@ fn region_closing_at_a_non_header_label_restores_that_labels_captures() {
 }
 
 fn run_non_header_capture_repro() -> (i64, i64, i64) {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let descr0 = majit_ir::make_loop_target_descr(30, false);
     let descr1 = majit_ir::make_loop_target_descr(31, false);
 
@@ -8205,6 +8687,7 @@ fn run_non_header_capture_repro() -> (i64, i64, i64) {
             OpCode::IntAdd,
             &[OpRef::input_arg_int(0), OpRef::const_int(1)],
             OpRef::int_op(1),
+            &arena,
         ),
         // Produced before LABEL0, not one of its args, read after the header:
         // the capture plan must hold it across both resume paths.
@@ -8212,39 +8695,51 @@ fn run_non_header_capture_repro() -> (i64, i64, i64) {
             OpCode::IntAdd,
             &[OpRef::input_arg_int(0), OpRef::const_int(100)],
             OpRef::int_op(7),
+            &arena,
         ),
         label0,
         make_op(
             OpCode::IntAdd,
             &[OpRef::int_op(1), OpRef::const_int(1)],
             OpRef::int_op(2),
+            &arena,
         ),
         label1,
         make_op(
             OpCode::IntAdd,
             &[OpRef::int_op(2), OpRef::const_int(1)],
             OpRef::int_op(3),
+            &arena,
         ),
         make_op(
             OpCode::IntAdd,
             &[OpRef::int_op(3), OpRef::int_op(7)],
             OpRef::int_op(8),
+            &arena,
         ),
         make_op(
             OpCode::IntGt,
             &[OpRef::int_op(3), OpRef::const_int(10)],
             OpRef::int_op(4),
+            &arena,
         ),
-        make_guard(OpCode::GuardTrue, &[OpRef::int_op(4)], &[OpRef::int_op(3)]),
+        make_guard(
+            OpCode::GuardTrue,
+            &[OpRef::int_op(4)],
+            &[OpRef::int_op(3)],
+            &arena,
+        ),
         make_op(
             OpCode::IntLt,
             &[OpRef::int_op(3), OpRef::const_int(1000)],
             OpRef::int_op(5),
+            &arena,
         ),
         make_guard(
             OpCode::GuardTrue,
             &[OpRef::int_op(5)],
             &[OpRef::int_op(3), OpRef::int_op(2), OpRef::int_op(8)],
+            &arena,
         ),
         jump,
     ];
@@ -8257,6 +8752,7 @@ fn run_non_header_capture_repro() -> (i64, i64, i64) {
             OpCode::IntAdd,
             &[OpRef::input_arg_int(10), OpRef::const_int(5000)],
             OpRef::int_op(11),
+            &arena,
         ),
         region_jump,
     ];
@@ -8276,8 +8772,9 @@ fn run_non_header_capture_repro() -> (i64, i64, i64) {
             ops: region_ops,
             gc_table_base: 0,
             gc_const_keys: Vec::new(),
-            arena: CompileArena::new(),
+            arena: std::rc::Rc::clone(&arena),
         }],
+        std::rc::Rc::clone(&arena),
     );
     let (exit_index, slot0, slot1, slot2) = run_inline_region_trace(&inputs);
     assert_eq!(exit_index, 1, "the second guard is the one that exits");
@@ -8306,6 +8803,8 @@ fn two_regions_closing_at_a_non_header_label_each_reenter_at_their_own_depth() {
 }
 
 fn run_two_non_header_regions_repro() -> (i64, i64, i64) {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let descr0 = majit_ir::make_loop_target_descr(40, false);
     let descr1 = majit_ir::make_loop_target_descr(41, false);
 
@@ -8321,40 +8820,57 @@ fn run_two_non_header_regions_repro() -> (i64, i64, i64) {
             OpCode::IntAdd,
             &[OpRef::input_arg_int(0), OpRef::const_int(1)],
             OpRef::int_op(1),
+            &arena,
         ),
         label0,
         make_op(
             OpCode::IntAdd,
             &[OpRef::int_op(1), OpRef::const_int(1)],
             OpRef::int_op(2),
+            &arena,
         ),
         label1,
         make_op(
             OpCode::IntAdd,
             &[OpRef::int_op(2), OpRef::const_int(1)],
             OpRef::int_op(3),
+            &arena,
         ),
         make_op(
             OpCode::IntGt,
             &[OpRef::int_op(3), OpRef::const_int(10)],
             OpRef::int_op(4),
+            &arena,
         ),
-        make_guard(OpCode::GuardTrue, &[OpRef::int_op(4)], &[OpRef::int_op(3)]),
+        make_guard(
+            OpCode::GuardTrue,
+            &[OpRef::int_op(4)],
+            &[OpRef::int_op(3)],
+            &arena,
+        ),
         make_op(
             OpCode::IntGt,
             &[OpRef::int_op(3), OpRef::const_int(6000)],
             OpRef::int_op(5),
+            &arena,
         ),
-        make_guard(OpCode::GuardTrue, &[OpRef::int_op(5)], &[OpRef::int_op(3)]),
+        make_guard(
+            OpCode::GuardTrue,
+            &[OpRef::int_op(5)],
+            &[OpRef::int_op(3)],
+            &arena,
+        ),
         make_op(
             OpCode::IntLt,
             &[OpRef::int_op(3), OpRef::const_int(100000)],
             OpRef::int_op(6),
+            &arena,
         ),
         make_guard(
             OpCode::GuardTrue,
             &[OpRef::int_op(6)],
             &[OpRef::int_op(3), OpRef::int_op(2), OpRef::int_op(1)],
+            &arena,
         ),
         jump,
     ];
@@ -8367,6 +8883,7 @@ fn run_two_non_header_regions_repro() -> (i64, i64, i64) {
             OpCode::IntAdd,
             &[OpRef::input_arg_int(10), OpRef::const_int(5000)],
             OpRef::int_op(11),
+            &arena,
         ),
         region_a_jump,
     ];
@@ -8377,6 +8894,7 @@ fn run_two_non_header_regions_repro() -> (i64, i64, i64) {
             OpCode::IntAdd,
             &[OpRef::input_arg_int(20), OpRef::const_int(50000)],
             OpRef::int_op(21),
+            &arena,
         ),
         region_b_jump,
     ];
@@ -8397,7 +8915,7 @@ fn run_two_non_header_regions_repro() -> (i64, i64, i64) {
                 ops: region_a,
                 gc_table_base: 0,
                 gc_const_keys: Vec::new(),
-                arena: CompileArena::new(),
+                arena: std::rc::Rc::clone(&arena),
             },
             codegen::InlinedBridge {
                 external_jump: None,
@@ -8410,9 +8928,10 @@ fn run_two_non_header_regions_repro() -> (i64, i64, i64) {
                 ops: region_b,
                 gc_table_base: 0,
                 gc_const_keys: Vec::new(),
-                arena: CompileArena::new(),
+                arena: std::rc::Rc::clone(&arena),
             },
         ],
+        std::rc::Rc::clone(&arena),
     );
     let (exit_index, slot0, slot1, slot2) = run_inline_region_trace(&inputs);
     assert_eq!(exit_index, 2, "the third guard is the one that exits");
@@ -8454,6 +8973,7 @@ fn an_inlined_preamble_region_observes_later_token_invalidation() {
             OpCode::GuardNotInvalidated,
             &[],
             &[OpRef::input_arg_int(10)],
+            &inputs.arena,
         ),
     );
     let (bytes, _, _, _) = codegen::build_wasm_module(&inputs).unwrap();
@@ -8489,6 +9009,8 @@ fn an_inlined_preamble_region_observes_later_token_invalidation() {
 }
 
 fn preamble_region_inputs() -> codegen::ModuleBuildInputs {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let descr0 = majit_ir::make_loop_target_descr(50, false);
     let descr1 = majit_ir::make_loop_target_descr(51, false);
 
@@ -8499,28 +9021,37 @@ fn preamble_region_inputs() -> codegen::ModuleBuildInputs {
     let jump = Op::new(OpCode::Jump, &[rb(OpRef::int_op(3))]);
     jump.setdescr(descr1);
 
-    let guard_to_region = make_guard(OpCode::GuardTrue, &[OpRef::int_op(4)], &[OpRef::int_op(2)]);
+    let guard_to_region = make_guard(
+        OpCode::GuardTrue,
+        &[OpRef::int_op(4)],
+        &[OpRef::int_op(2)],
+        &arena,
+    );
     let guard_exit = make_guard(
         OpCode::GuardTrue,
         &[OpRef::int_op(5)],
         &[OpRef::int_op(3), OpRef::int_op(2), OpRef::int_op(1)],
+        &arena,
     );
     let ops = vec![
         make_op(
             OpCode::IntAdd,
             &[OpRef::input_arg_int(0), OpRef::const_int(1)],
             OpRef::int_op(1),
+            &arena,
         ),
         label0,
         make_op(
             OpCode::IntAdd,
             &[OpRef::int_op(1), OpRef::const_int(1)],
             OpRef::int_op(2),
+            &arena,
         ),
         make_op(
             OpCode::IntGt,
             &[OpRef::int_op(2), OpRef::const_int(10)],
             OpRef::int_op(4),
+            &arena,
         ),
         guard_to_region,
         label1,
@@ -8528,11 +9059,13 @@ fn preamble_region_inputs() -> codegen::ModuleBuildInputs {
             OpCode::IntAdd,
             &[OpRef::int_op(2), OpRef::const_int(1)],
             OpRef::int_op(3),
+            &arena,
         ),
         make_op(
             OpCode::IntLt,
             &[OpRef::int_op(3), OpRef::const_int(1000)],
             OpRef::int_op(5),
+            &arena,
         ),
         guard_exit,
         jump,
@@ -8546,6 +9079,7 @@ fn preamble_region_inputs() -> codegen::ModuleBuildInputs {
             OpCode::IntAdd,
             &[OpRef::input_arg_int(10), OpRef::const_int(5000)],
             OpRef::int_op(11),
+            &arena,
         ),
         region_jump,
     ];
@@ -8565,8 +9099,9 @@ fn preamble_region_inputs() -> codegen::ModuleBuildInputs {
             ops: region_ops,
             gc_table_base: 0,
             gc_const_keys: Vec::new(),
-            arena: CompileArena::new(),
+            arena: std::rc::Rc::clone(&arena),
         }],
+        std::rc::Rc::clone(&arena),
     )
 }
 
@@ -8576,6 +9111,8 @@ fn preamble_region_inputs() -> codegen::ModuleBuildInputs {
 /// it instead. The exit ordinal is what decides.
 #[test]
 fn a_preamble_guard_is_classified_apart_from_a_loop_body_one() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let descr0 = majit_ir::make_loop_target_descr(50, false);
     let descr1 = majit_ir::make_loop_target_descr(51, false);
 
@@ -8591,38 +9128,53 @@ fn a_preamble_guard_is_classified_apart_from_a_loop_body_one() {
             OpCode::IntAdd,
             &[OpRef::input_arg_int(0), OpRef::const_int(1)],
             OpRef::int_op(1),
+            &arena,
         ),
         label0,
         make_op(
             OpCode::IntLt,
             &[OpRef::int_op(1), OpRef::const_int(50)],
             OpRef::int_op(6),
+            &arena,
         ),
         // exit 0: in the preamble, between the two LABELs.
-        make_guard(OpCode::GuardTrue, &[OpRef::int_op(6)], &[OpRef::int_op(1)]),
+        make_guard(
+            OpCode::GuardTrue,
+            &[OpRef::int_op(6)],
+            &[OpRef::int_op(1)],
+            &arena,
+        ),
         make_op(
             OpCode::IntAdd,
             &[OpRef::int_op(1), OpRef::const_int(1)],
             OpRef::int_op(2),
+            &arena,
         ),
         label1,
         make_op(
             OpCode::IntAdd,
             &[OpRef::int_op(2), OpRef::const_int(1)],
             OpRef::int_op(3),
+            &arena,
         ),
         make_op(
             OpCode::IntLt,
             &[OpRef::int_op(3), OpRef::const_int(100)],
             OpRef::int_op(4),
+            &arena,
         ),
         // exit 1: in the loop body.
-        make_guard(OpCode::GuardTrue, &[OpRef::int_op(4)], &[OpRef::int_op(3)]),
+        make_guard(
+            OpCode::GuardTrue,
+            &[OpRef::int_op(4)],
+            &[OpRef::int_op(3)],
+            &arena,
+        ),
         jump,
     ];
 
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
-    let inputs = inline_region_inputs(&inputargs, ops, vec![]);
+    let inputs = inline_region_inputs(&inputargs, ops, vec![], std::rc::Rc::clone(&arena));
     assert!(codegen::source_guard_precedes_loop_label(&inputs.ops, 0));
     assert!(!codegen::source_guard_precedes_loop_label(&inputs.ops, 1));
 }
@@ -8655,6 +9207,8 @@ fn a_preamble_region_and_a_loop_body_region_each_reach_their_own_block() {
 }
 
 fn run_mixed_region_families_repro() -> (i64, i64, i64) {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let descr0 = majit_ir::make_loop_target_descr(60, false);
     let descr1 = majit_ir::make_loop_target_descr(61, false);
 
@@ -8670,40 +9224,57 @@ fn run_mixed_region_families_repro() -> (i64, i64, i64) {
             OpCode::IntAdd,
             &[OpRef::input_arg_int(0), OpRef::const_int(1)],
             OpRef::int_op(1),
+            &arena,
         ),
         label0,
         make_op(
             OpCode::IntAdd,
             &[OpRef::int_op(1), OpRef::const_int(1)],
             OpRef::int_op(2),
+            &arena,
         ),
         make_op(
             OpCode::IntGt,
             &[OpRef::int_op(2), OpRef::const_int(10)],
             OpRef::int_op(6),
+            &arena,
         ),
-        make_guard(OpCode::GuardTrue, &[OpRef::int_op(6)], &[OpRef::int_op(2)]),
+        make_guard(
+            OpCode::GuardTrue,
+            &[OpRef::int_op(6)],
+            &[OpRef::int_op(2)],
+            &arena,
+        ),
         label1,
         make_op(
             OpCode::IntAdd,
             &[OpRef::int_op(2), OpRef::const_int(1)],
             OpRef::int_op(3),
+            &arena,
         ),
         make_op(
             OpCode::IntGt,
             &[OpRef::int_op(3), OpRef::const_int(6000)],
             OpRef::int_op(7),
+            &arena,
         ),
-        make_guard(OpCode::GuardTrue, &[OpRef::int_op(7)], &[OpRef::int_op(3)]),
+        make_guard(
+            OpCode::GuardTrue,
+            &[OpRef::int_op(7)],
+            &[OpRef::int_op(3)],
+            &arena,
+        ),
         make_op(
             OpCode::IntLt,
             &[OpRef::int_op(3), OpRef::const_int(100000)],
             OpRef::int_op(5),
+            &arena,
         ),
         make_guard(
             OpCode::GuardTrue,
             &[OpRef::int_op(5)],
             &[OpRef::int_op(3), OpRef::int_op(2), OpRef::int_op(1)],
+            &arena,
         ),
         jump,
     ];
@@ -8718,6 +9289,7 @@ fn run_mixed_region_families_repro() -> (i64, i64, i64) {
             OpCode::IntAdd,
             &[OpRef::input_arg_int(10), OpRef::const_int(5000)],
             OpRef::int_op(11),
+            &arena,
         ),
         region_a_jump,
     ];
@@ -8728,6 +9300,7 @@ fn run_mixed_region_families_repro() -> (i64, i64, i64) {
             OpCode::IntAdd,
             &[OpRef::input_arg_int(20), OpRef::const_int(50000)],
             OpRef::int_op(21),
+            &arena,
         ),
         region_b_jump,
     ];
@@ -8748,7 +9321,7 @@ fn run_mixed_region_families_repro() -> (i64, i64, i64) {
                 ops: region_b,
                 gc_table_base: 0,
                 gc_const_keys: Vec::new(),
-                arena: CompileArena::new(),
+                arena: std::rc::Rc::clone(&arena),
             },
             codegen::InlinedBridge {
                 external_jump: None,
@@ -8761,9 +9334,10 @@ fn run_mixed_region_families_repro() -> (i64, i64, i64) {
                 ops: region_a,
                 gc_table_base: 0,
                 gc_const_keys: Vec::new(),
-                arena: CompileArena::new(),
+                arena: std::rc::Rc::clone(&arena),
             },
         ],
+        std::rc::Rc::clone(&arena),
     );
     let (exit_index, slot0, slot1, slot2) = run_inline_region_trace(&inputs);
     assert_eq!(exit_index, 2, "the third guard is the one that exits");
@@ -8777,6 +9351,8 @@ fn run_mixed_region_families_repro() -> (i64, i64, i64) {
 /// declined rather than resumed onto cleared slots.
 #[test]
 fn a_preamble_region_closing_at_a_label_past_its_guard_declines() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let descr0 = majit_ir::make_loop_target_descr(70, false);
     let descr1 = majit_ir::make_loop_target_descr(71, false);
 
@@ -8792,31 +9368,46 @@ fn a_preamble_region_closing_at_a_label_past_its_guard_declines() {
             OpCode::IntAdd,
             &[OpRef::input_arg_int(0), OpRef::const_int(1)],
             OpRef::int_op(1),
+            &arena,
         ),
         label0,
         make_op(
             OpCode::IntAdd,
             &[OpRef::int_op(1), OpRef::const_int(1)],
             OpRef::int_op(2),
+            &arena,
         ),
         make_op(
             OpCode::IntGt,
             &[OpRef::int_op(2), OpRef::const_int(10)],
             OpRef::int_op(6),
+            &arena,
         ),
-        make_guard(OpCode::GuardTrue, &[OpRef::int_op(6)], &[OpRef::int_op(2)]),
+        make_guard(
+            OpCode::GuardTrue,
+            &[OpRef::int_op(6)],
+            &[OpRef::int_op(2)],
+            &arena,
+        ),
         label1,
         make_op(
             OpCode::IntAdd,
             &[OpRef::int_op(2), OpRef::const_int(1)],
             OpRef::int_op(3),
+            &arena,
         ),
         make_op(
             OpCode::IntLt,
             &[OpRef::int_op(3), OpRef::const_int(1000)],
             OpRef::int_op(5),
+            &arena,
         ),
-        make_guard(OpCode::GuardTrue, &[OpRef::int_op(5)], &[OpRef::int_op(3)]),
+        make_guard(
+            OpCode::GuardTrue,
+            &[OpRef::int_op(5)],
+            &[OpRef::int_op(3)],
+            &arena,
+        ),
         jump,
     ];
 
@@ -8840,6 +9431,7 @@ fn a_preamble_region_closing_at_a_label_past_its_guard_declines() {
             OpCode::IntAdd,
             &[OpRef::input_arg_int(10), OpRef::const_int(5000)],
             OpRef::int_op(11),
+            &arena,
         ),
         region_jump,
     ];
@@ -8857,8 +9449,9 @@ fn a_preamble_region_closing_at_a_label_past_its_guard_declines() {
             ops: region_ops,
             gc_table_base: 0,
             gc_const_keys: Vec::new(),
-            arena: CompileArena::new(),
+            arena: std::rc::Rc::clone(&arena),
         }],
+        std::rc::Rc::clone(&arena),
     );
 
     let error = match codegen::build_wasm_module(&inputs) {
@@ -8911,6 +9504,8 @@ fn region_closing_at_the_header_exits_through_its_own_guard() {
 fn region_closing_at_the_header_permutes_two_ref_label_args() {
     const REF_A: i64 = 0x5EF0;
     const REF_B: i64 = 0x6EF0;
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let descr0 = majit_ir::make_loop_target_descr(40, false);
     let descr1 = majit_ir::make_loop_target_descr(41, false);
 
@@ -8947,38 +9542,45 @@ fn region_closing_at_the_header_permutes_two_ref_label_args() {
             OpCode::IntAdd,
             &[OpRef::input_arg_int(0), OpRef::const_int(1)],
             OpRef::int_op(1),
+            &arena,
         ),
         label0,
         make_op(
             OpCode::IntAdd,
             &[OpRef::int_op(1), OpRef::const_int(1)],
             OpRef::int_op(2),
+            &arena,
         ),
         label1,
         make_op(
             OpCode::IntAdd,
             &[OpRef::int_op(2), OpRef::const_int(1)],
             OpRef::int_op(3),
+            &arena,
         ),
         make_op(
             OpCode::IntGt,
             &[OpRef::int_op(3), OpRef::const_int(10)],
             OpRef::int_op(4),
+            &arena,
         ),
         make_guard(
             OpCode::GuardTrue,
             &[OpRef::int_op(4)],
             &[OpRef::int_op(3), OpRef::ref_op(6), OpRef::ref_op(7)],
+            &arena,
         ),
         make_op(
             OpCode::IntLt,
             &[OpRef::int_op(3), OpRef::const_int(1000)],
             OpRef::int_op(5),
+            &arena,
         ),
         make_guard(
             OpCode::GuardTrue,
             &[OpRef::int_op(5)],
             &[OpRef::int_op(3), OpRef::ref_op(6), OpRef::ref_op(7)],
+            &arena,
         ),
         jump,
     ];
@@ -9001,6 +9603,7 @@ fn region_closing_at_the_header_permutes_two_ref_label_args() {
                 OpRef::const_ptr(majit_ir::GcRef(REF_A as usize)),
             ],
             OpRef::int_op(15),
+            &arena,
         ),
         make_guard(
             OpCode::GuardTrue,
@@ -9010,11 +9613,13 @@ fn region_closing_at_the_header_permutes_two_ref_label_args() {
                 OpRef::ref_op(13),
                 OpRef::ref_op(16),
             ],
+            &arena,
         ),
         make_op(
             OpCode::IntAdd,
             &[OpRef::input_arg_int(10), OpRef::const_int(5000)],
             OpRef::int_op(11),
+            &arena,
         ),
         region_jump,
     ];
@@ -9044,7 +9649,7 @@ fn region_closing_at_the_header_permutes_two_ref_label_args() {
             ops: region_ops,
             gc_table_base: 0,
             gc_const_keys: Vec::new(),
-            arena: CompileArena::new(),
+            arena: std::rc::Rc::clone(&arena),
         }],
         vtable_offset: Some(0),
         classptr_to_typeid: HashMap::new(),
@@ -9067,7 +9672,7 @@ fn region_closing_at_the_header_permutes_two_ref_label_args() {
         external_jump_key: 0,
         frame: codegen::FrameGeometry::fixed(),
         ca: codegen::CaParams::default(),
-        arena: CompileArena::new(),
+        arena: std::rc::Rc::clone(&arena),
     };
     let (bytes, _, _, _) = codegen::build_wasm_module(&inputs).expect("permuting region merges");
     validate_wasm(&bytes);
@@ -9135,6 +9740,8 @@ fn region_closing_at_the_header_with_a_short_jump_is_declined() {
 
 fn run_header_region_repro(full_arity: bool, region_guard: RegionGuard) {
     const REF_IN: i64 = 0x5EF0;
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let descr0 = majit_ir::make_loop_target_descr(30, false);
     let descr1 = majit_ir::make_loop_target_descr(31, false);
 
@@ -9149,40 +9756,47 @@ fn run_header_region_repro(full_arity: bool, region_guard: RegionGuard) {
         OpCode::GuardTrue,
         &[OpRef::int_op(4)],
         &[OpRef::int_op(3), OpRef::ref_op(6)],
+        &arena,
     );
     let guard_exit = make_guard(
         OpCode::GuardTrue,
         &[OpRef::int_op(5)],
         &[OpRef::int_op(3), OpRef::int_op(2), OpRef::ref_op(6)],
+        &arena,
     );
     let ops = vec![
         make_op(
             OpCode::IntAdd,
             &[OpRef::input_arg_int(0), OpRef::const_int(1)],
             OpRef::int_op(1),
+            &arena,
         ),
         label0,
         make_op(
             OpCode::IntAdd,
             &[OpRef::int_op(1), OpRef::const_int(1)],
             OpRef::int_op(2),
+            &arena,
         ),
         label1,
         make_op(
             OpCode::IntAdd,
             &[OpRef::int_op(2), OpRef::const_int(1)],
             OpRef::int_op(3),
+            &arena,
         ),
         make_op(
             OpCode::IntGt,
             &[OpRef::int_op(3), OpRef::const_int(10)],
             OpRef::int_op(4),
+            &arena,
         ),
         guard_to_region,
         make_op(
             OpCode::IntLt,
             &[OpRef::int_op(3), OpRef::const_int(1000)],
             OpRef::int_op(5),
+            &arena,
         ),
         guard_exit,
         jump,
@@ -9199,6 +9813,7 @@ fn run_header_region_repro(full_arity: bool, region_guard: RegionGuard) {
         OpCode::IntAdd,
         &[OpRef::input_arg_int(10), OpRef::const_int(5000)],
         OpRef::int_op(11),
+        &arena,
     )];
     if region_guard != RegionGuard::None {
         // Passes on 5003 > 0; fails on 5003 > 100000.
@@ -9211,17 +9826,20 @@ fn run_header_region_repro(full_arity: bool, region_guard: RegionGuard) {
             OpCode::IntGt,
             &[OpRef::int_op(11), OpRef::const_int(threshold)],
             OpRef::int_op(14),
+            &arena,
         ));
         region_ops.push(make_guard(
             OpCode::GuardTrue,
             &[OpRef::int_op(14)],
             &[OpRef::int_op(11), OpRef::ref_op(13)],
+            &arena,
         ));
     }
     region_ops.push(make_op(
         OpCode::SameAsR,
         &[OpRef::ref_op(13)],
         OpRef::ref_op(12),
+        &arena,
     ));
     region_ops.push(region_jump);
 
@@ -9248,7 +9866,7 @@ fn run_header_region_repro(full_arity: bool, region_guard: RegionGuard) {
             ops: region_ops,
             gc_table_base: 0,
             gc_const_keys: Vec::new(),
-            arena: CompileArena::new(),
+            arena: std::rc::Rc::clone(&arena),
         }],
         vtable_offset: Some(0),
         classptr_to_typeid: HashMap::new(),
@@ -9271,7 +9889,7 @@ fn run_header_region_repro(full_arity: bool, region_guard: RegionGuard) {
         external_jump_key: 0,
         frame: codegen::FrameGeometry::fixed(),
         ca: codegen::CaParams::default(),
-        arena: CompileArena::new(),
+        arena: std::rc::Rc::clone(&arena),
     };
     let built = codegen::build_wasm_module(&inputs);
     if !full_arity {
@@ -9376,27 +9994,33 @@ fn guard_value_parks_its_operand_past_every_exits_fail_args() {
     // fail args" would put the word in slot 1, which is the GUARD_TRUE's
     // second fail argument — a slot another exit reads back as a fail value.
     // The slot is one per trace, past every exit's fail args.
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let ops = vec![
         make_op(
             OpCode::IntAdd,
             &[OpRef::input_arg_int(0), OpRef::const_int(7)],
             OpRef::int_op(1),
+            &arena,
         ),
         make_op(
             OpCode::IntAdd,
             &[OpRef::input_arg_int(0), OpRef::const_int(100)],
             OpRef::int_op(2),
+            &arena,
         ),
         make_op(
             OpCode::IntAdd,
             &[OpRef::input_arg_int(0), OpRef::const_int(5)],
             OpRef::int_op(3),
+            &arena,
         ),
         make_op(
             OpCode::IntAdd,
             &[OpRef::input_arg_int(0), OpRef::const_int(1)],
             OpRef::int_op(4),
+            &arena,
         ),
         // Two fail args, and it holds: this exit is never taken, it only makes
         // the trace's value area two slots wide.
@@ -9404,11 +10028,13 @@ fn guard_value_parks_its_operand_past_every_exits_fail_args() {
             OpCode::GuardTrue,
             &[OpRef::int_op(4)],
             &[OpRef::int_op(2), OpRef::int_op(3)],
+            &arena,
         ),
         make_guard(
             OpCode::GuardValue,
             &[OpRef::int_op(1), OpRef::const_int(999)],
             &[OpRef::int_op(2)],
+            &arena,
         ),
         Op::new(OpCode::Finish, &[rb(OpRef::int_op(2))]),
     ];
@@ -9500,6 +10126,8 @@ fn sparse_resume_positions_use_compact_exit_and_force_locations() {
         (false, Some(17)),
         (true, None),
     ] {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let inputargs: Vec<_> = (0..3)
             .map(|i| InputArg::from_type_rc(Type::Int, i))
             .collect();
@@ -9514,12 +10142,13 @@ fn sparse_resume_positions_use_compact_exit_and_force_locations() {
         locs[17] = 17;
         locs[99] = 99;
         let guard = if force {
-            make_guard(OpCode::GuardNotForced2, &[], &failargs)
+            make_guard(OpCode::GuardNotForced2, &[], &failargs, &arena)
         } else {
             make_guard(
                 OpCode::GuardValue,
                 &[OpRef::input_arg_int(0), OpRef::const_int(0)],
                 &failargs,
+                &arena,
             )
         };
         let descr = std::sync::Arc::new(SparseDescr {
@@ -9613,6 +10242,8 @@ fn sparse_resume_positions_use_compact_exit_and_force_locations() {
 /// conditional reservation would make the second one slot wider than the first.
 #[test]
 fn a_counterless_trace_reserves_the_slot_a_bridge_may_need() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     // Shared prefix: three values, a two-fail-arg exit, and a FINISH.
     let common = vec![
@@ -9620,21 +10251,25 @@ fn a_counterless_trace_reserves_the_slot_a_bridge_may_need() {
             OpCode::IntAdd,
             &[OpRef::input_arg_int(0), OpRef::const_int(100)],
             OpRef::int_op(2),
+            &arena,
         ),
         make_op(
             OpCode::IntAdd,
             &[OpRef::input_arg_int(0), OpRef::const_int(5)],
             OpRef::int_op(3),
+            &arena,
         ),
         make_op(
             OpCode::IntAdd,
             &[OpRef::input_arg_int(0), OpRef::const_int(1)],
             OpRef::int_op(4),
+            &arena,
         ),
         make_guard(
             OpCode::GuardTrue,
             &[OpRef::int_op(4)],
             &[OpRef::int_op(2), OpRef::int_op(3)],
+            &arena,
         ),
     ];
 
@@ -9649,11 +10284,13 @@ fn a_counterless_trace_reserves_the_slot_a_bridge_may_need() {
         OpCode::IntAdd,
         &[OpRef::input_arg_int(0), OpRef::const_int(7)],
         OpRef::int_op(1),
+        &arena,
     ));
     with_counter.push(make_guard(
         OpCode::GuardValue,
         &[OpRef::int_op(1), OpRef::const_int(999)],
         &[OpRef::int_op(2)],
+        &arena,
     ));
     with_counter.push(Op::new(OpCode::Finish, &[rb(OpRef::int_op(2))]));
 
@@ -9754,17 +10391,19 @@ fn ref_array_store(
     descr: &std::sync::Arc<majit_ir::descr::SimpleArrayDescr>,
     idx: OpRef,
     val: OpRef,
+    arena: &CompileArena,
 ) -> Op {
     let op = make_op(
         OpCode::SetarrayitemGc,
         &[OpRef::input_arg_ref(0), idx, val],
         OpRef::NONE,
+        arena,
     );
     op.setdescr(descr.clone());
     op
 }
 
-fn two_ref_array_stores() -> (Vec<InputArgRc>, Vec<Op>) {
+fn two_ref_array_stores(arena: &CompileArena) -> (Vec<InputArgRc>, Vec<Op>) {
     use majit_ir::descr::SimpleArrayDescr;
     use std::sync::Arc;
     let descr = Arc::new(SimpleArrayDescr::new(1, 16, 8, 55, Type::Ref));
@@ -9775,8 +10414,13 @@ fn two_ref_array_stores() -> (Vec<InputArgRc>, Vec<Op>) {
         InputArg::from_type_rc(Type::Ref, 3),
     ];
     let ops = vec![
-        ref_array_store(&descr, OpRef::input_arg_int(1), OpRef::input_arg_ref(2)),
-        ref_array_store(&descr, OpRef::const_int(5), OpRef::input_arg_ref(3)),
+        ref_array_store(
+            &descr,
+            OpRef::input_arg_int(1),
+            OpRef::input_arg_ref(2),
+            arena,
+        ),
+        ref_array_store(&descr, OpRef::const_int(5), OpRef::input_arg_ref(3), arena),
         Op::new(OpCode::Finish, &[]),
     ];
     (inputargs, ops)
@@ -9787,7 +10431,8 @@ fn two_ref_array_stores() -> (Vec<InputArgRc>, Vec<Op>) {
 /// remembers nothing, so the second store to the same base barriers again.
 #[test]
 fn array_write_barrier_marks_a_card_when_the_collector_has_them() {
-    let (inputargs, ops) = two_ref_array_stores();
+    let arena = CompileArena::new();
+    let (inputargs, ops) = two_ref_array_stores(&arena);
     let bytes = build_module_with_barrier_helpers(
         &inputargs,
         &ops,
@@ -9813,7 +10458,8 @@ fn array_write_barrier_marks_a_card_when_the_collector_has_them() {
 /// `jit_wb_cards_set` is 0, and that arm *is* remembered.
 #[test]
 fn array_write_barrier_without_cards_is_the_plain_remembered_barrier() {
-    let (inputargs, ops) = two_ref_array_stores();
+    let arena = CompileArena::new();
+    let (inputargs, ops) = two_ref_array_stores(&arena);
     let bytes = build_module_with_barrier_helpers(&inputargs, &ops, wb_helpers_without_cards());
     assert_eq!(
         count_i32_store8(&bytes),
@@ -9840,6 +10486,8 @@ fn a_remembered_base_suppresses_a_later_array_barrier() {
     use majit_ir::descr::{SimpleArrayDescr, SimpleFieldDescr};
     use std::sync::Arc;
 
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let array = Arc::new(SimpleArrayDescr::new(1, 16, 8, 55, Type::Ref));
     let field = Op::new(
         OpCode::SetfieldGc,
@@ -9854,7 +10502,12 @@ fn a_remembered_base_suppresses_a_later_array_barrier() {
     ];
     let ops = vec![
         field,
-        ref_array_store(&array, OpRef::input_arg_int(1), OpRef::input_arg_ref(3)),
+        ref_array_store(
+            &array,
+            OpRef::input_arg_int(1),
+            OpRef::input_arg_ref(3),
+            &arena,
+        ),
         Op::new(OpCode::Finish, &[]),
     ];
     let bytes = build_module_with_barrier_helpers(
@@ -9887,12 +10540,14 @@ fn a_statically_short_array_takes_the_plain_barrier() {
     use majit_ir::descr::SimpleArrayDescr;
     use std::sync::Arc;
 
+    let arena = CompileArena::new();
     let descr = Arc::new(SimpleArrayDescr::new(1, 16, 8, 55, Type::Ref));
     let build = |length: i64| {
         let new = make_op(
             OpCode::NewArrayClear,
             &[OpRef::const_int(length)],
             OpRef::ref_op(4),
+            &arena,
         );
         new.setdescr(descr.clone());
         let store = |val: OpRef| {
@@ -9900,6 +10555,7 @@ fn a_statically_short_array_takes_the_plain_barrier() {
                 OpCode::SetarrayitemGc,
                 &[OpRef::ref_op(4), OpRef::input_arg_int(1), val],
                 OpRef::NONE,
+                &arena,
             );
             op.setdescr(descr.clone());
             op
@@ -9972,11 +10628,14 @@ fn array_get_bytes(item_size: usize, index: OpRef) -> Vec<u8> {
     use majit_ir::descr::SimpleArrayDescr;
     use std::sync::Arc;
 
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let descr = Arc::new(SimpleArrayDescr::new(1, 16, item_size, 55, Type::Int));
     let get = make_op(
         OpCode::GetarrayitemGcI,
         &[OpRef::input_arg_ref(0), index],
         OpRef::int_op(2),
+        &arena,
     );
     get.setdescr(descr);
     let inputargs = vec![
@@ -10017,11 +10676,14 @@ fn array_addr_uses_get_scale_instead_of_multiply() {
     {
         use majit_ir::descr::SimpleArrayDescr;
         use std::sync::Arc;
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let descr = Arc::new(SimpleArrayDescr::new(1, 16, 3, 55, Type::Int));
         let get = make_op(
             OpCode::GetarrayitemGcI,
             &[OpRef::input_arg_ref(0), OpRef::input_arg_int(1)],
             OpRef::int_op(2),
+            &arena,
         );
         get.setdescr(descr);
         let inputargs = vec![
@@ -10029,8 +10691,8 @@ fn array_addr_uses_get_scale_instead_of_multiply() {
             InputArg::from_type_rc(Type::Int, 1),
         ];
         let ops = vec![get, Op::new(OpCode::Finish, &[rb(OpRef::int_op(2))])];
-        let (ops, _keep, _rewrite_arena) = rewrite_frontend_ops(&inputargs, ops);
-        let inputs = inline_region_inputs(&inputargs, ops, vec![]);
+        let (ops, _keep, rewrite_arena) = rewrite_frontend_ops(&inputargs, ops);
+        let inputs = inline_region_inputs(&inputargs, ops, vec![], rewrite_arena);
         match codegen::build_wasm_module(&inputs) {
             Err(majit_backend::BackendError::Unsupported(msg)) => {
                 assert!(
@@ -10060,6 +10722,8 @@ fn interior_field_ops_compile() {
     };
     use std::sync::Arc;
 
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let interior = |item_size: usize| {
         let array: Arc<dyn ArrayDescr> =
             Arc::new(SimpleArrayDescr::new(1, 8, item_size, 55, Type::Int));
@@ -10071,6 +10735,7 @@ fn interior_field_ops_compile() {
         OpCode::GetinteriorfieldGcI,
         &[OpRef::input_arg_ref(0), OpRef::input_arg_int(1)],
         OpRef::int_op(3),
+        &arena,
     );
     get.setdescr(interior(16));
     let set = make_op(
@@ -10081,6 +10746,7 @@ fn interior_field_ops_compile() {
             OpRef::input_arg_int(2),
         ],
         OpRef::NONE,
+        &arena,
     );
     set.setdescr(interior(16));
     let raw = make_op(
@@ -10091,6 +10757,7 @@ fn interior_field_ops_compile() {
             OpRef::input_arg_int(2),
         ],
         OpRef::NONE,
+        &arena,
     );
     raw.setdescr(interior(8));
 
@@ -10128,6 +10795,7 @@ fn setinteriorfield_gc_ref_without_rewrite_is_rejected() {
     };
     use std::sync::Arc;
 
+    let arena = CompileArena::new();
     let array: Arc<dyn ArrayDescr> = Arc::new(SimpleArrayDescr::new(1, 8, 16, 55, Type::Ref));
     let field: Arc<dyn FieldDescr> = Arc::new(SimpleFieldDescr::new(0, 0, 4, Type::Ref, false));
     let interior = Arc::new(SimpleInteriorFieldDescr::new(0, array, field));
@@ -10139,6 +10807,7 @@ fn setinteriorfield_gc_ref_without_rewrite_is_rejected() {
             OpRef::input_arg_ref(2),
         ],
         OpRef::NONE,
+        &arena,
     );
     set.setdescr(interior);
     let inputargs = vec![
@@ -10150,7 +10819,12 @@ fn setinteriorfield_gc_ref_without_rewrite_is_rejected() {
     // Same module inputs as `build_module_default`, including its rewrite
     // gate. `SetinteriorfieldGc` is not in that gate, so the op reaches
     // codegen unlowered.
-    let inputs = rewrite_module_inputs(inline_region_inputs(&inputargs, ops, vec![]));
+    let inputs = rewrite_module_inputs(inline_region_inputs(
+        &inputargs,
+        ops,
+        vec![],
+        std::rc::Rc::clone(&arena),
+    ));
     match codegen::build_wasm_module(&inputs) {
         Err(majit_backend::BackendError::Unsupported(msg)) => {
             assert!(
@@ -10186,6 +10860,8 @@ fn cond_call_value_tests_its_value_and_calls_arg_one() {
     use majit_ir::descr::SimpleCallDescr;
     use std::sync::Arc;
 
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![
         InputArg::from_type_rc(Type::Int, 0),
         InputArg::from_type_rc(Type::Int, 1),
@@ -10198,6 +10874,7 @@ fn cond_call_value_tests_its_value_and_calls_arg_one() {
             OpRef::input_arg_int(1),
         ],
         OpRef::int_op(2),
+        &arena,
     );
     call.setdescr(Arc::new(SimpleCallDescr::new(
         0,
@@ -10249,12 +10926,14 @@ fn cond_call_n_reloads_when_effectinfo_cannot_collect() {
         ))
     };
 
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let build = |opcode: OpCode, args: &[OpRef]| {
         let inputargs = vec![
             InputArg::from_type_rc(Type::Int, 0),
             InputArg::from_type_rc(Type::Ref, 1),
         ];
-        let call = make_op(opcode, args, OpRef::NONE);
+        let call = make_op(opcode, args, OpRef::NONE, &arena);
         call.setdescr(make_descr());
         let ops = vec![
             call,
@@ -10332,6 +11011,8 @@ fn cond_call_n_reloads_when_effectinfo_cannot_collect() {
 /// decided by a read of linear-memory address 0, which on wasm does not trap.
 #[test]
 fn guard_nonnull_class_also_tests_for_null() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let build = |opcode: OpCode| {
         let inputargs = vec![InputArg::from_type_rc(Type::Ref, 0)];
         let ops = vec![
@@ -10339,6 +11020,7 @@ fn guard_nonnull_class_also_tests_for_null() {
                 opcode,
                 &[OpRef::input_arg_ref(0), OpRef::const_int(0x55)],
                 &[OpRef::input_arg_ref(0)],
+                &arena,
             ),
             Op::new(OpCode::Finish, &[rb(OpRef::input_arg_ref(0))]),
         ];
@@ -10373,6 +11055,8 @@ fn call_release_gil_takes_its_callee_from_arg_one() {
     use majit_ir::descr::SimpleCallDescr;
     use std::sync::Arc;
 
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let call = make_op(
         OpCode::CallReleaseGilI,
@@ -10382,6 +11066,7 @@ fn call_release_gil_takes_its_callee_from_arg_one() {
             OpRef::input_arg_int(0), // its one argument
         ],
         OpRef::int_op(1),
+        &arena,
     );
     call.setdescr(Arc::new(SimpleCallDescr::new(
         0x5100_0000,
@@ -10418,6 +11103,8 @@ fn raw_load_f_loads_a_double() {
     use majit_ir::descr::SimpleArrayDescr;
     use std::sync::Arc;
 
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let descr = Arc::new(SimpleArrayDescr::new(1, 0, 8, 55, Type::Float));
     let inputargs = vec![
         InputArg::from_type_rc(Type::Ref, 0),
@@ -10427,6 +11114,7 @@ fn raw_load_f_loads_a_double() {
         OpCode::RawLoadF,
         &[OpRef::input_arg_ref(0), OpRef::input_arg_int(1)],
         OpRef::float_op(2),
+        &arena,
     );
     load.setdescr(descr);
     let ops = vec![load, Op::new(OpCode::Finish, &[rb(OpRef::float_op(2))])];
@@ -10448,12 +11136,15 @@ fn raw_load_const_offset_uses_memarg_displacement() {
     use std::sync::Arc;
 
     const OFFSET: u64 = 24;
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let descr = Arc::new(SimpleArrayDescr::new(1, 0, 8, 55, Type::Int));
     let inputargs = vec![InputArg::from_type_rc(Type::Ref, 0)];
     let load = make_op(
         OpCode::RawLoadI,
         &[OpRef::input_arg_ref(0), OpRef::const_int(OFFSET as i64)],
         OpRef::int_op(1),
+        &arena,
     );
     load.setdescr(descr);
     let ops = vec![load, Op::new(OpCode::Finish, &[rb(OpRef::int_op(1))])];
@@ -10481,6 +11172,8 @@ fn raw_load_const_offset_uses_memarg_displacement() {
 /// resoperation.py `int_between(a, b, c)` is `a <= b < c`, signed.
 #[test]
 fn int_between_is_two_signed_comparisons() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![
         InputArg::from_type_rc(Type::Int, 0),
         InputArg::from_type_rc(Type::Int, 1),
@@ -10495,6 +11188,7 @@ fn int_between_is_two_signed_comparisons() {
                 OpRef::input_arg_int(2),
             ],
             OpRef::int_op(3),
+            &arena,
         ),
         Op::new(OpCode::Finish, &[rb(OpRef::int_op(3))]),
     ];
@@ -10512,6 +11206,8 @@ fn int_between_is_two_signed_comparisons() {
 
 #[test]
 fn float_mod_uses_a_guest_side_typed_helper() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![
         InputArg::from_type_rc(Type::Float, 0),
         InputArg::from_type_rc(Type::Float, 1),
@@ -10521,6 +11217,7 @@ fn float_mod_uses_a_guest_side_typed_helper() {
             OpCode::FloatMod,
             &[OpRef::input_arg_float(0), OpRef::input_arg_float(1)],
             OpRef::float_op(2),
+            &arena,
         ),
         Op::new(OpCode::Finish, &[rb(OpRef::float_op(2))]),
     ];
@@ -10542,12 +11239,15 @@ fn float_mod_uses_a_guest_side_typed_helper() {
 
 #[test]
 fn check_memory_error_keeps_the_non_null_path_compiled() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let ops = vec![
         make_op(
             OpCode::CheckMemoryError,
             &[OpRef::input_arg_int(0)],
             OpRef::NONE,
+            &arena,
         ),
         Op::new(OpCode::Finish, &[rb(OpRef::input_arg_int(0))]),
     ];
@@ -10564,6 +11264,8 @@ fn check_memory_error_keeps_the_non_null_path_compiled() {
 
 #[test]
 fn same_as_and_load_effective_address_do_not_decline() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![
         InputArg::from_type_rc(Type::Ref, 0),
         InputArg::from_type_rc(Type::Int, 1),
@@ -10573,6 +11275,7 @@ fn same_as_and_load_effective_address_do_not_decline() {
             OpCode::SameAsR,
             &[OpRef::input_arg_ref(0)],
             OpRef::ref_op(2),
+            &arena,
         ),
         make_op(
             OpCode::LoadEffectiveAddress,
@@ -10583,6 +11286,7 @@ fn same_as_and_load_effective_address_do_not_decline() {
                 OpRef::const_int(3),
             ],
             OpRef::int_op(3),
+            &arena,
         ),
         Op::new(OpCode::Finish, &[rb(OpRef::int_op(3))]),
     ];
@@ -10644,6 +11348,8 @@ fn execute_trace_at_key(bytes: &[u8], inputs: &[i64], key_ofs: u64, dispatch_key
 
 #[test]
 fn int_signext_accepts_a_runtime_width() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![
         InputArg::from_type_rc(Type::Int, 0),
         InputArg::from_type_rc(Type::Int, 1),
@@ -10653,6 +11359,7 @@ fn int_signext_accepts_a_runtime_width() {
             OpCode::IntSignext,
             &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
             OpRef::int_op(2),
+            &arena,
         ),
         Op::new(OpCode::Finish, &[rb(OpRef::int_op(2))]),
     ];
@@ -10675,17 +11382,21 @@ fn int_signext_accepts_a_runtime_width() {
 
 #[test]
 fn singlefloat_casts_round_trip_through_wasm_f32() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![InputArg::from_type_rc(Type::Float, 0)];
     let ops = vec![
         make_op(
             OpCode::CastFloatToSinglefloat,
             &[OpRef::input_arg_float(0)],
             OpRef::int_op(1),
+            &arena,
         ),
         make_op(
             OpCode::CastSinglefloatToFloat,
             &[OpRef::int_op(1)],
             OpRef::float_op(2),
+            &arena,
         ),
         Op::new(OpCode::Finish, &[rb(OpRef::float_op(2))]),
     ];
@@ -10709,6 +11420,8 @@ fn singlefloat_casts_round_trip_through_wasm_f32() {
 
 #[test]
 fn gc_rewrite_bare_load_store_execute_with_dynamic_offset() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![
         InputArg::from_type_rc(Type::Ref, 0),
         InputArg::from_type_rc(Type::Int, 1),
@@ -10724,6 +11437,7 @@ fn gc_rewrite_bare_load_store_execute_with_dynamic_offset() {
                 OpRef::const_int(4),
             ],
             OpRef::NONE,
+            &arena,
         ),
         make_op(
             OpCode::GcLoadI,
@@ -10733,6 +11447,7 @@ fn gc_rewrite_bare_load_store_execute_with_dynamic_offset() {
                 OpRef::const_int(-4),
             ],
             OpRef::int_op(3),
+            &arena,
         ),
         Op::new(OpCode::Finish, &[rb(OpRef::int_op(3))]),
     ];
@@ -10745,6 +11460,8 @@ fn gc_rewrite_bare_load_store_execute_with_dynamic_offset() {
 fn gc_store_halfword_at_negative_offset_uses_store16() {
     // GcStore offset -6, width 2. Negative offsets cannot use MemArg, so
     // the address is folded; width 2 is i64.store16.
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![
         InputArg::from_type_rc(Type::Ref, 0),
         InputArg::from_type_rc(Type::Int, 1),
@@ -10759,6 +11476,7 @@ fn gc_store_halfword_at_negative_offset_uses_store16() {
                 OpRef::const_int(2),
             ],
             OpRef::NONE,
+            &arena,
         ),
         make_op(
             OpCode::GcLoadI,
@@ -10768,6 +11486,7 @@ fn gc_store_halfword_at_negative_offset_uses_store16() {
                 OpRef::const_int(-2),
             ],
             OpRef::int_op(2),
+            &arena,
         ),
         Op::new(OpCode::Finish, &[rb(OpRef::int_op(2))]),
     ];
@@ -10785,6 +11504,8 @@ fn gc_store_halfword_at_negative_offset_uses_store16() {
 
 #[test]
 fn gc_rewrite_indexed_load_store_execute() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![
         InputArg::from_type_rc(Type::Ref, 0),
         InputArg::from_type_rc(Type::Int, 1),
@@ -10802,6 +11523,7 @@ fn gc_rewrite_indexed_load_store_execute() {
                 OpRef::const_int(4),
             ],
             OpRef::NONE,
+            &arena,
         ),
         make_op(
             OpCode::GcLoadIndexedI,
@@ -10813,6 +11535,7 @@ fn gc_rewrite_indexed_load_store_execute() {
                 OpRef::const_int(-4),
             ],
             OpRef::int_op(3),
+            &arena,
         ),
         Op::new(OpCode::Finish, &[rb(OpRef::int_op(3))]),
     ];
@@ -10826,6 +11549,8 @@ fn zero_array_uses_memory_fill_for_the_rewriter_range() {
     use majit_ir::descr::SimpleArrayDescr;
     use std::sync::Arc;
 
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![
         InputArg::from_type_rc(Type::Ref, 0),
         InputArg::from_type_rc(Type::Int, 1),
@@ -10839,6 +11564,7 @@ fn zero_array_uses_memory_fill_for_the_rewriter_range() {
             OpRef::const_int(8),
         ],
         OpRef::NONE,
+        &arena,
     );
     let zero = make_op(
         OpCode::ZeroArray,
@@ -10850,6 +11576,7 @@ fn zero_array_uses_memory_fill_for_the_rewriter_range() {
             OpRef::const_int(1),
         ],
         OpRef::NONE,
+        &arena,
     );
     zero.setdescr(Arc::new(SimpleArrayDescr::new(1, 16, 1, 55, Type::Int)));
     let load = make_op(
@@ -10860,6 +11587,7 @@ fn zero_array_uses_memory_fill_for_the_rewriter_range() {
             OpRef::const_int(8),
         ],
         OpRef::int_op(2),
+        &arena,
     );
     let ops = vec![
         store,
@@ -10888,6 +11616,8 @@ fn cond_call_reload_sits_on_the_arm_that_called() {
     use majit_ir::descr::SimpleCallDescr;
     use std::sync::Arc;
 
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![
         InputArg::from_type_rc(Type::Int, 0),
         InputArg::from_type_rc(Type::Ref, 1),
@@ -10900,6 +11630,7 @@ fn cond_call_reload_sits_on_the_arm_that_called() {
             OpRef::input_arg_ref(1),
         ],
         OpRef::NONE,
+        &arena,
     );
     call.setdescr(Arc::new(SimpleCallDescr::new(
         0,
@@ -10958,6 +11689,8 @@ fn cond_call_n_emits_predicate_and_direct_call() {
     use majit_ir::descr::SimpleCallDescr;
     use std::sync::Arc;
 
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![
         InputArg::from_type_rc(Type::Int, 0),
         InputArg::from_type_rc(Type::Int, 1),
@@ -10970,6 +11703,7 @@ fn cond_call_n_emits_predicate_and_direct_call() {
             OpRef::input_arg_int(1),
         ],
         OpRef::NONE,
+        &arena,
     );
     call.setdescr(Arc::new(SimpleCallDescr::new(
         0,
@@ -11005,6 +11739,8 @@ fn cond_call_n_i32_arg_is_called_in_module() {
 
     let encoded = majit_backend_wasm::encode_func_sig(&[majit_backend_wasm::FuncSigVal::I32], None);
     with_table_sig(0x100, Some(encoded), || {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let inputargs = vec![
             InputArg::from_type_rc(Type::Int, 0),
             InputArg::from_type_rc(Type::Ref, 1),
@@ -11017,6 +11753,7 @@ fn cond_call_n_i32_arg_is_called_in_module() {
                 OpRef::input_arg_ref(1),
             ],
             OpRef::NONE,
+            &arena,
         );
         call.setdescr(Arc::new(SimpleCallDescr::new(
             0,
@@ -11061,6 +11798,8 @@ fn cond_call_value_i32_result_is_called_in_module() {
         (OpCode::CondCallValueR, false, false),
     ] {
         with_table_sig(0x100, Some(encoded), || {
+            let arena = CompileArena::new();
+            let rb = |r| bound_operand_from_opref(r, &arena);
             let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
             let result = if opcode == OpCode::CondCallValueI {
                 OpRef::int_op(1)
@@ -11071,6 +11810,7 @@ fn cond_call_value_i32_result_is_called_in_module() {
                 opcode,
                 &[OpRef::input_arg_int(0), OpRef::const_int(0x100)],
                 result,
+                &arena,
             );
             call.setdescr(Arc::new(SimpleCallDescr::new(
                 0,
@@ -11113,6 +11853,8 @@ fn cond_call_value_i32_result_is_called_in_module() {
 
 #[test]
 fn cond_call_without_call_descr_is_unsupported() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![
         InputArg::from_type_rc(Type::Int, 0),
         InputArg::from_type_rc(Type::Int, 1),
@@ -11126,6 +11868,7 @@ fn cond_call_without_call_descr_is_unsupported() {
                 OpRef::input_arg_int(1),
             ],
             OpRef::NONE,
+            &arena,
         ),
         Op::new(OpCode::Finish, &[rb(OpRef::input_arg_int(0))]),
     ];
@@ -11156,7 +11899,7 @@ fn cond_call_without_call_descr_is_unsupported() {
         external_jump_key: 0,
         frame: codegen::FrameGeometry::fixed(),
         ca: codegen::CaParams::default(),
-        arena: CompileArena::new(),
+        arena: std::rc::Rc::clone(&arena),
     };
     assert!(
         matches!(
@@ -11172,6 +11915,8 @@ fn descr_proven_cond_call_n_uses_direct_table_call() {
     use majit_ir::descr::SimpleCallDescr;
     use std::sync::Arc;
 
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![
         InputArg::from_type_rc(Type::Int, 0),
         InputArg::from_type_rc(Type::Int, 1),
@@ -11184,6 +11929,7 @@ fn descr_proven_cond_call_n_uses_direct_table_call() {
             OpRef::input_arg_int(1),
         ],
         OpRef::NONE,
+        &arena,
     );
     call.setdescr(Arc::new(SimpleCallDescr::new(
         0,
@@ -11217,6 +11963,8 @@ fn descr_proven_cond_call_value_uses_direct_table_call() {
     use majit_ir::descr::SimpleCallDescr;
     use std::sync::Arc;
 
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![
         InputArg::from_type_rc(Type::Int, 0),
         InputArg::from_type_rc(Type::Int, 1),
@@ -11229,6 +11977,7 @@ fn descr_proven_cond_call_value_uses_direct_table_call() {
             OpRef::input_arg_int(1),
         ],
         OpRef::int_op(2),
+        &arena,
     );
     call.setdescr(Arc::new(SimpleCallDescr::new(
         0,
@@ -11264,10 +12013,12 @@ fn descr_proven_cond_call_value_uses_direct_table_call() {
 /// code and neither may cost the trace its compile.
 #[test]
 fn debug_and_record_metadata_opcodes_compile_instead_of_declining() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     for opcode in [OpCode::JitDebug, OpCode::RecordKnownResult] {
         let ops = vec![
-            make_op(opcode, &[OpRef::input_arg_int(0)], OpRef::NONE),
+            make_op(opcode, &[OpRef::input_arg_int(0)], OpRef::NONE, &arena),
             Op::new(OpCode::Finish, &[rb(OpRef::input_arg_int(0))]),
         ];
         let (bytes, _) = build_module_default(&inputargs, &ops);
@@ -11280,6 +12031,8 @@ fn fused_cond_call_n_consumes_the_comparison_i32() {
     use majit_ir::descr::SimpleCallDescr;
     use std::sync::Arc;
 
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![
         InputArg::from_type_rc(Type::Int, 0),
         InputArg::from_type_rc(Type::Int, 1),
@@ -11288,6 +12041,7 @@ fn fused_cond_call_n_consumes_the_comparison_i32() {
         OpCode::IntLt,
         &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
         OpRef::int_op(2),
+        &arena,
     );
     let call = make_op(
         OpCode::CondCallN,
@@ -11297,6 +12051,7 @@ fn fused_cond_call_n_consumes_the_comparison_i32() {
             OpRef::input_arg_int(0),
         ],
         OpRef::NONE,
+        &arena,
     );
     call.setdescr(Arc::new(SimpleCallDescr::new(
         0x5200_0000,
@@ -11335,6 +12090,8 @@ fn fused_cond_call_value_consumes_the_comparison_i32() {
     use majit_ir::descr::SimpleCallDescr;
     use std::sync::Arc;
 
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![
         InputArg::from_type_rc(Type::Int, 0),
         InputArg::from_type_rc(Type::Int, 1),
@@ -11343,6 +12100,7 @@ fn fused_cond_call_value_consumes_the_comparison_i32() {
         OpCode::IntEq,
         &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
         OpRef::int_op(2),
+        &arena,
     );
     let call = make_op(
         OpCode::CondCallValueI,
@@ -11352,6 +12110,7 @@ fn fused_cond_call_value_consumes_the_comparison_i32() {
             OpRef::input_arg_int(0),
         ],
         OpRef::int_op(3),
+        &arena,
     );
     call.setdescr(Arc::new(SimpleCallDescr::new(
         0x5200_0000,
@@ -11386,6 +12145,8 @@ fn fused_cond_call_value_consumes_the_comparison_i32() {
 
 #[test]
 fn fused_guard_isnull_uses_the_comparison_directly() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![
         InputArg::from_type_rc(Type::Int, 0),
         InputArg::from_type_rc(Type::Int, 1),
@@ -11394,11 +12155,13 @@ fn fused_guard_isnull_uses_the_comparison_directly() {
         OpCode::IntEq,
         &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
         OpRef::int_op(2),
+        &arena,
     );
     let guard = make_guard(
         OpCode::GuardIsnull,
         &[OpRef::int_op(2)],
         &[OpRef::input_arg_int(0)],
+        &arena,
     );
     let finish = Op::new(OpCode::Finish, &[rb(OpRef::input_arg_int(1))]);
     let (bytes, _) = build_module_default(&inputargs, &[compare, guard, finish]);
@@ -11420,6 +12183,8 @@ fn fused_guard_isnull_uses_the_comparison_directly() {
 #[test]
 fn threadlocalref_get_lowers_through_the_tls_helper() {
     for offset in [-8, 0, 7, 8, 512, i64::MAX] {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut inputs = inline_region_inputs(
             &[],
             vec![
@@ -11427,10 +12192,12 @@ fn threadlocalref_get_lowers_through_the_tls_helper() {
                     OpCode::ThreadlocalrefGet,
                     &[OpRef::const_int(offset)],
                     OpRef::int_op(1),
+                    &arena,
                 ),
                 Op::new(OpCode::Finish, &[rb(OpRef::int_op(1))]),
             ],
             vec![],
+            std::rc::Rc::clone(&arena),
         );
         inputs.inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
         inputs.alloc.threadlocal_fn_ptr = 0x66;
@@ -11453,12 +12220,14 @@ fn threadlocalref_get_lowers_through_the_tls_helper() {
 fn cond_call_materializes_a_condition_reused_as_an_argument_or_callee() {
     use majit_ir::descr::SimpleCallDescr;
     use std::sync::Arc;
+    let arena = CompileArena::new();
     for condition_is_callee in [false, true] {
         let condition = OpRef::int_op(2);
         let compare = make_op(
             OpCode::IntLt,
             &[OpRef::input_arg_int(0), OpRef::input_arg_int(1)],
             condition,
+            &arena,
         );
         let call = make_op(
             OpCode::CondCallN,
@@ -11472,6 +12241,7 @@ fn cond_call_materializes_a_condition_reused_as_an_argument_or_callee() {
                 condition,
             ],
             OpRef::NONE,
+            &arena,
         );
         call.setdescr(Arc::new(SimpleCallDescr::new(
             0x5200_0000,
@@ -11501,6 +12271,8 @@ fn cond_call_materializes_a_condition_reused_as_an_argument_or_callee() {
 
 #[test]
 fn unlowered_virtual_refs_and_errno_calls_decline() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     for opcode in [
         OpCode::VirtualRefI,
         OpCode::VirtualRefR,
@@ -11514,11 +12286,13 @@ fn unlowered_virtual_refs_and_errno_calls_decline() {
             } else {
                 OpRef::ref_op(1)
             },
+            &arena,
         );
         let inputs = inline_region_inputs(
             &[InputArg::from_type_rc(Type::Ref, 0)],
             vec![op, Op::new(OpCode::Finish, &[])],
             vec![],
+            std::rc::Rc::clone(&arena),
         );
         assert!(matches!(
             codegen::build_wasm_module(&inputs),
@@ -11530,11 +12304,13 @@ fn unlowered_virtual_refs_and_errno_calls_decline() {
             OpCode::CallReleaseGilI,
             &[save_err, OpRef::const_int(0x22)],
             OpRef::int_op(1),
+            &arena,
         );
         let inputs = inline_region_inputs(
             &[InputArg::from_type_rc(Type::Int, 0)],
             vec![call, Op::new(OpCode::Finish, &[rb(OpRef::int_op(1))])],
             vec![],
+            std::rc::Rc::clone(&arena),
         );
         assert!(matches!(
             codegen::build_wasm_module(&inputs),
@@ -11545,15 +12321,19 @@ fn unlowered_virtual_refs_and_errno_calls_decline() {
 
 #[test]
 fn call_release_gil_save_err_lowers_through_the_errno_helpers() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let call = make_op(
         OpCode::CallReleaseGilI,
         &[OpRef::const_int(1), OpRef::const_int(0x22)],
         OpRef::int_op(1),
+        &arena,
     );
     let mut inputs = inline_region_inputs(
         &[InputArg::from_type_rc(Type::Int, 0)],
         vec![call, Op::new(OpCode::Finish, &[rb(OpRef::int_op(1))])],
         vec![],
+        std::rc::Rc::clone(&arena),
     );
     inputs.alloc.write_real_errno_fn_ptr = 0x77;
     inputs.alloc.read_real_errno_fn_ptr = 0x78;
@@ -11576,13 +12356,15 @@ fn count_rewritten_malloc_nursery(ops: &[Op]) -> (usize, usize) {
 
 #[test]
 fn consecutive_allocations_home_and_reload_before_each_collection() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let refs = [OpRef::ref_op(1), OpRef::ref_op(2), OpRef::ref_op(3)];
     let mut ops: Vec<_> = refs
         .iter()
-        .map(|&result| call_malloc_nursery(result.raw(), 32))
+        .map(|&result| call_malloc_nursery(result.raw(), 32, &arena))
         .collect();
     ops.push(Op::new(OpCode::Finish, &refs.map(rb)));
-    let mut inputs = inline_region_inputs(&[], ops, vec![]);
+    let mut inputs = inline_region_inputs(&[], ops, vec![], std::rc::Rc::clone(&arena));
     inputs.frame = codegen::FrameGeometry::compact(5, 2, 0, 0);
     inputs.alloc.new_fn_ptr = 1;
     inputs.nursery = None;
@@ -11791,7 +12573,7 @@ fn nursery_malloc_arm_stores(bytes: &[u8]) -> (NurseryArmStores, NurseryArmStore
     (slow, fast)
 }
 
-fn tid_gc_store(obj: u32, tid: i64) -> Op {
+fn tid_gc_store(obj: u32, tid: i64, arena: &CompileArena) -> Op {
     make_op(
         OpCode::GcStore,
         &[
@@ -11802,30 +12584,32 @@ fn tid_gc_store(obj: u32, tid: i64) -> Op {
             OpRef::const_int(std::mem::size_of::<usize>() as i64),
         ],
         OpRef::NONE,
+        arena,
     )
 }
 
-fn finish_int_arg0() -> Op {
+fn finish_int_arg0(arena: &CompileArena) -> Op {
+    let rb = |r| bound_operand_from_opref(r, arena);
     let finish = Op::new(OpCode::Finish, &[rb(OpRef::input_arg_int(0))]);
     finish.setfailargs(smallvec![rb(OpRef::input_arg_int(0))]);
     finish
 }
 
-fn plain_new(result: u32, type_id: u32) -> Op {
-    sized_new(result, type_id, 16)
+fn plain_new(result: u32, type_id: u32, arena: &CompileArena) -> Op {
+    sized_new(result, type_id, 16, arena)
 }
 
-fn sized_new(result: u32, type_id: u32, size: usize) -> Op {
+fn sized_new(result: u32, type_id: u32, size: usize, arena: &CompileArena) -> Op {
     use majit_ir::descr::SimpleSizeDescr;
     use std::sync::Arc;
     let descr = SimpleSizeDescr::new(0, size, type_id);
     descr.set_non_moving(false);
-    let op = make_op(OpCode::New, &[], OpRef::ref_op(result));
+    let op = make_op(OpCode::New, &[], OpRef::ref_op(result), arena);
     op.setdescr(Arc::new(descr));
     op
 }
 
-fn plain_new_array(result: u32, type_id: u32, length: i64) -> Op {
+fn plain_new_array(result: u32, type_id: u32, length: i64, arena: &CompileArena) -> Op {
     use majit_ir::descr::SimpleArrayDescr;
     use std::sync::Arc;
     let descr = SimpleArrayDescr::new(1, 16, 8, type_id, Type::Int);
@@ -11833,12 +12617,13 @@ fn plain_new_array(result: u32, type_id: u32, length: i64) -> Op {
         OpCode::NewArray,
         &[OpRef::const_int(length)],
         OpRef::ref_op(result),
+        arena,
     );
     op.setdescr(Arc::new(descr));
     op
 }
 
-fn plain_new_array_clear(result: u32, type_id: u32, length: i64) -> Op {
+fn plain_new_array_clear(result: u32, type_id: u32, length: i64, arena: &CompileArena) -> Op {
     use majit_ir::descr::SimpleArrayDescr;
     use std::sync::Arc;
     let descr = SimpleArrayDescr::new(1, 16, 8, type_id, Type::Int);
@@ -11846,18 +12631,20 @@ fn plain_new_array_clear(result: u32, type_id: u32, length: i64) -> Op {
         OpCode::NewArrayClear,
         &[OpRef::const_int(length)],
         OpRef::ref_op(result),
+        arena,
     );
     op.setdescr(Arc::new(descr));
     op
 }
 
-fn setarrayitem_gc(array: u32, index: i64, value: OpRef, type_id: u32) -> Op {
+fn setarrayitem_gc(array: u32, index: i64, value: OpRef, type_id: u32, arena: &CompileArena) -> Op {
     use majit_ir::descr::SimpleArrayDescr;
     use std::sync::Arc;
     let op = make_op(
         OpCode::SetarrayitemGc,
         &[OpRef::ref_op(array), OpRef::const_int(index), value],
         OpRef::NONE,
+        arena,
     );
     op.setdescr(Arc::new(SimpleArrayDescr::new(
         1,
@@ -11882,7 +12669,11 @@ fn memory_fill_count(bytes: &[u8]) -> usize {
 /// rewrite.py: plain NEW_ARRAY never emits ZERO_ARRAY.
 #[test]
 fn inline_newarray_does_not_memory_fill() {
-    let inputs = nursery_new_inputs(vec![plain_new_array(1, 53, 2), finish_int_arg0()], 53);
+    let arena = CompileArena::new();
+    let inputs = nursery_new_inputs(
+        vec![plain_new_array(1, 53, 2, &arena), finish_int_arg0(&arena)],
+        53,
+    );
     let (bytes, _, _, _) =
         codegen::build_wasm_module(&inputs).expect("wasm codegen should succeed");
     validate_wasm(&bytes);
@@ -11897,12 +12688,13 @@ fn inline_newarray_does_not_memory_fill() {
 /// rewrites ZERO_ARRAY to a no-op.
 #[test]
 fn inline_newarray_clear_skips_fill_when_every_item_is_stored() {
+    let arena = CompileArena::new();
     let inputs = nursery_new_inputs(
         vec![
-            plain_new_array_clear(1, 53, 2),
-            setarrayitem_gc(1, 0, OpRef::const_int(7), 53),
-            setarrayitem_gc(1, 1, OpRef::const_int(8), 53),
-            finish_int_arg0(),
+            plain_new_array_clear(1, 53, 2, &arena),
+            setarrayitem_gc(1, 0, OpRef::const_int(7), 53, &arena),
+            setarrayitem_gc(1, 1, OpRef::const_int(8), 53, &arena),
+            finish_int_arg0(&arena),
         ],
         53,
     );
@@ -11917,11 +12709,12 @@ fn inline_newarray_clear_skips_fill_when_every_item_is_stored() {
 
 #[test]
 fn inline_newarray_clear_fills_when_an_item_is_unwritten() {
+    let arena = CompileArena::new();
     let inputs = nursery_new_inputs(
         vec![
-            plain_new_array_clear(1, 53, 2),
-            setarrayitem_gc(1, 0, OpRef::const_int(7), 53),
-            finish_int_arg0(),
+            plain_new_array_clear(1, 53, 2, &arena),
+            setarrayitem_gc(1, 0, OpRef::const_int(7), 53, &arena),
+            finish_int_arg0(&arena),
         ],
         53,
     );
@@ -11958,18 +12751,20 @@ fn memory_fill_lengths(bytes: &[u8]) -> Vec<i32> {
 /// does not cancel ZERO_ARRAY for the unwritten slot.
 #[test]
 fn inline_newarray_clear_fills_when_a_guard_splits_the_stores() {
+    let arena = CompileArena::new();
     let guard = make_guard(
         OpCode::GuardTrue,
         &[OpRef::input_arg_int(0)],
         &[OpRef::input_arg_int(0)],
+        &arena,
     );
     let inputs = nursery_new_inputs(
         vec![
-            plain_new_array_clear(1, 53, 2),
-            setarrayitem_gc(1, 0, OpRef::const_int(7), 53),
+            plain_new_array_clear(1, 53, 2, &arena),
+            setarrayitem_gc(1, 0, OpRef::const_int(7), 53, &arena),
             guard,
-            setarrayitem_gc(1, 1, OpRef::const_int(8), 53),
-            finish_int_arg0(),
+            setarrayitem_gc(1, 1, OpRef::const_int(8), 53, &arena),
+            finish_int_arg0(&arena),
         ],
         53,
     );
@@ -11982,24 +12777,25 @@ fn inline_newarray_clear_fills_when_a_guard_splits_the_stores() {
     );
 }
 
-fn new_with_gc_field(result: u32, type_id: u32, field_offset: usize) -> Op {
+fn new_with_gc_field(result: u32, type_id: u32, field_offset: usize, arena: &CompileArena) -> Op {
     use majit_ir::descr::{SimpleFieldDescr, SimpleSizeDescr};
     use std::sync::Arc;
     let fd = Arc::new(SimpleFieldDescr::new(0, field_offset, 4, Type::Ref, false));
     let descr = SimpleSizeDescr::new(0, 16, type_id).with_all_fielddescrs(vec![fd]);
     descr.set_non_moving(false);
-    let op = make_op(OpCode::New, &[], OpRef::ref_op(result));
+    let op = make_op(OpCode::New, &[], OpRef::ref_op(result), arena);
     op.setdescr(Arc::new(descr));
     op
 }
 
-fn setfield_gc(obj: u32, value: OpRef, offset: usize) -> Op {
+fn setfield_gc(obj: u32, value: OpRef, offset: usize, arena: &CompileArena) -> Op {
     use majit_ir::descr::SimpleFieldDescr;
     use std::sync::Arc;
     let op = make_op(
         OpCode::SetfieldGc,
         &[OpRef::ref_op(obj), value],
         OpRef::NONE,
+        arena,
     );
     op.setdescr(Arc::new(SimpleFieldDescr::new(
         0,
@@ -12032,7 +12828,8 @@ fn i32_store_const0_count(bytes: &[u8]) -> usize {
 /// no ZERO / NULL stores. IncrementalMiniMark does not fill the payload.
 #[test]
 fn inline_new_does_not_memory_fill() {
-    let inputs = nursery_new_inputs(vec![plain_new(1, 53), finish_int_arg0()], 53);
+    let arena = CompileArena::new();
+    let inputs = nursery_new_inputs(vec![plain_new(1, 53, &arena), finish_int_arg0(&arena)], 53);
     let (bytes, _, _, _) =
         codegen::build_wasm_module(&inputs).expect("wasm codegen should succeed");
     validate_wasm(&bytes);
@@ -12047,7 +12844,11 @@ fn inline_new_does_not_memory_fill() {
 /// pointer-width NULL stores, not a payload fill.
 #[test]
 fn inline_new_nulls_unwritten_gc_field() {
-    let inputs = nursery_new_inputs(vec![new_with_gc_field(1, 53, 8), finish_int_arg0()], 53);
+    let arena = CompileArena::new();
+    let inputs = nursery_new_inputs(
+        vec![new_with_gc_field(1, 53, 8, &arena), finish_int_arg0(&arena)],
+        53,
+    );
     let (bytes, _, _, _) =
         codegen::build_wasm_module(&inputs).expect("wasm codegen should succeed");
     validate_wasm(&bytes);
@@ -12062,12 +12863,16 @@ fn inline_new_nulls_unwritten_gc_field() {
 /// before the next flush, so emit_pending_zeros is empty.
 #[test]
 fn inline_new_skips_null_when_setfield_covers() {
-    let uncovered = nursery_new_inputs(vec![new_with_gc_field(1, 53, 8), finish_int_arg0()], 53);
+    let arena = CompileArena::new();
+    let uncovered = nursery_new_inputs(
+        vec![new_with_gc_field(1, 53, 8, &arena), finish_int_arg0(&arena)],
+        53,
+    );
     let covered = nursery_new_inputs(
         vec![
-            new_with_gc_field(1, 53, 8),
-            setfield_gc(1, OpRef::input_arg_int(0), 8),
-            finish_int_arg0(),
+            new_with_gc_field(1, 53, 8, &arena),
+            setfield_gc(1, OpRef::input_arg_int(0), 8, &arena),
+            finish_int_arg0(&arena),
         ],
         53,
     );
@@ -12094,15 +12899,24 @@ fn inline_new_nulls_gc_field_read_before_setfield() {
         use std::sync::Arc;
         Arc::new(SimpleFieldDescr::new(0, 8, 4, Type::Ref, false))
     };
-    let getfield = make_op(OpCode::GetfieldGcR, &[OpRef::ref_op(1)], OpRef::ref_op(2));
+    let arena = CompileArena::new();
+    let getfield = make_op(
+        OpCode::GetfieldGcR,
+        &[OpRef::ref_op(1)],
+        OpRef::ref_op(2),
+        &arena,
+    );
     getfield.setdescr(fd);
-    let uncovered = nursery_new_inputs(vec![new_with_gc_field(1, 53, 8), finish_int_arg0()], 53);
+    let uncovered = nursery_new_inputs(
+        vec![new_with_gc_field(1, 53, 8, &arena), finish_int_arg0(&arena)],
+        53,
+    );
     let read_then_store = nursery_new_inputs(
         vec![
-            new_with_gc_field(1, 53, 8),
+            new_with_gc_field(1, 53, 8, &arena),
             getfield,
-            setfield_gc(1, OpRef::input_arg_int(0), 8),
-            finish_int_arg0(),
+            setfield_gc(1, OpRef::input_arg_int(0), 8, &arena),
+            finish_int_arg0(&arena),
         ],
         53,
     );
@@ -12123,6 +12937,7 @@ fn inline_new_nulls_gc_field_read_before_setfield() {
 /// later GETARRAYITEM, so a store after that read must not trim the fill.
 #[test]
 fn inline_newarray_clear_fills_when_an_item_is_read_before_store() {
+    let arena = CompileArena::new();
     let getitem = {
         use majit_ir::descr::SimpleArrayDescr;
         use std::sync::Arc;
@@ -12130,16 +12945,17 @@ fn inline_newarray_clear_fills_when_an_item_is_read_before_store() {
             OpCode::GetarrayitemGcI,
             &[OpRef::ref_op(1), OpRef::const_int(0)],
             OpRef::int_op(2),
+            &arena,
         );
         op.setdescr(Arc::new(SimpleArrayDescr::new(1, 16, 8, 53, Type::Int)));
         op
     };
     let inputs = nursery_new_inputs(
         vec![
-            plain_new_array_clear(1, 53, 1),
+            plain_new_array_clear(1, 53, 1, &arena),
             getitem,
-            setarrayitem_gc(1, 0, OpRef::const_int(7), 53),
-            finish_int_arg0(),
+            setarrayitem_gc(1, 0, OpRef::const_int(7), 53, &arena),
+            finish_int_arg0(&arena),
         ],
         53,
     );
@@ -12161,9 +12977,10 @@ fn inline_new_nulls_class_word_when_w_class_is_not_stamped() {
     let fd = Arc::new(SimpleFieldDescr::new(0, 8, 4, Type::Ref, false).with_class_word(true));
     let descr = SimpleSizeDescr::new(0, 16, 53).with_all_fielddescrs(vec![fd]);
     descr.set_non_moving(false);
-    let new_op = make_op(OpCode::New, &[], OpRef::ref_op(1));
+    let arena = CompileArena::new();
+    let new_op = make_op(OpCode::New, &[], OpRef::ref_op(1), &arena);
     new_op.setdescr(Arc::new(descr));
-    let inputs = nursery_new_inputs(vec![new_op, finish_int_arg0()], 53);
+    let inputs = nursery_new_inputs(vec![new_op, finish_int_arg0(&arena)], 53);
     let (bytes, _, _, _) =
         codegen::build_wasm_module(&inputs).expect("wasm codegen should succeed");
     validate_wasm(&bytes);
@@ -12177,7 +12994,13 @@ fn inline_new_nulls_class_word_when_w_class_is_not_stamped() {
 /// `get_box_replacement`, so SameAsR aliases of the array still trim.
 #[test]
 fn inline_newarray_clear_trims_stores_through_same_as_r() {
-    let alias = make_op(OpCode::SameAsR, &[OpRef::ref_op(1)], OpRef::ref_op(2));
+    let arena = CompileArena::new();
+    let alias = make_op(
+        OpCode::SameAsR,
+        &[OpRef::ref_op(1)],
+        OpRef::ref_op(2),
+        &arena,
+    );
     let store0 = {
         use majit_ir::descr::SimpleArrayDescr;
         use std::sync::Arc;
@@ -12185,6 +13008,7 @@ fn inline_newarray_clear_trims_stores_through_same_as_r() {
             OpCode::SetarrayitemGc,
             &[OpRef::ref_op(2), OpRef::const_int(0), OpRef::const_int(7)],
             OpRef::NONE,
+            &arena,
         );
         op.setdescr(Arc::new(SimpleArrayDescr::new(1, 16, 8, 53, Type::Int)));
         op
@@ -12196,17 +13020,18 @@ fn inline_newarray_clear_trims_stores_through_same_as_r() {
             OpCode::SetarrayitemGc,
             &[OpRef::ref_op(2), OpRef::const_int(1), OpRef::const_int(8)],
             OpRef::NONE,
+            &arena,
         );
         op.setdescr(Arc::new(SimpleArrayDescr::new(1, 16, 8, 53, Type::Int)));
         op
     };
     let inputs = nursery_new_inputs(
         vec![
-            plain_new_array_clear(1, 53, 2),
+            plain_new_array_clear(1, 53, 2, &arena),
             alias,
             store0,
             store1,
-            finish_int_arg0(),
+            finish_int_arg0(&arena),
         ],
         53,
     );
@@ -12223,18 +13048,23 @@ fn inline_newarray_clear_trims_stores_through_same_as_r() {
 /// guard does not cancel the NULL store.
 #[test]
 fn inline_new_nulls_gc_field_when_a_guard_splits_the_store() {
+    let arena = CompileArena::new();
     let guard = make_guard(
         OpCode::GuardTrue,
         &[OpRef::input_arg_int(0)],
         &[OpRef::input_arg_int(0)],
+        &arena,
     );
-    let uncovered = nursery_new_inputs(vec![new_with_gc_field(1, 53, 8), finish_int_arg0()], 53);
+    let uncovered = nursery_new_inputs(
+        vec![new_with_gc_field(1, 53, 8, &arena), finish_int_arg0(&arena)],
+        53,
+    );
     let split = nursery_new_inputs(
         vec![
-            new_with_gc_field(1, 53, 8),
+            new_with_gc_field(1, 53, 8, &arena),
             guard,
-            setfield_gc(1, OpRef::input_arg_int(0), 8),
-            finish_int_arg0(),
+            setfield_gc(1, OpRef::input_arg_int(0), 8, &arena),
+            finish_int_arg0(&arena),
         ],
         53,
     );
@@ -12252,8 +13082,13 @@ fn inline_new_nulls_gc_field_when_a_guard_splits_the_store() {
 }
 #[test]
 fn consecutive_new_ops_share_one_nursery_bump() {
+    let arena = CompileArena::new();
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
-    let frontend = vec![plain_new(1, 53), plain_new(2, 53), finish_int_arg0()];
+    let frontend = vec![
+        plain_new(1, 53, &arena),
+        plain_new(2, 53, &arena),
+        finish_int_arg0(&arena),
+    ];
     let (rewritten, _keep, _rewrite_arena) = rewrite_frontend_ops(&inputargs, frontend.clone());
     let (mallocs, npis) = count_rewritten_malloc_nursery(&rewritten);
     assert_eq!(mallocs, 1, "gen_malloc_nursery merges consecutive New ops");
@@ -12273,10 +13108,11 @@ fn consecutive_new_ops_share_one_nursery_bump() {
 fn news_that_fill_the_nursery_threshold_keep_separate_bumps() {
     // Each half of `nursery_new_inputs`'s 4096 `large_threshold` still takes
     // the bump; the two together do not, so the batch cannot merge them.
+    let arena = CompileArena::new();
     let frontend = vec![
-        sized_new(1, 53, 2048),
-        sized_new(2, 53, 2048),
-        finish_int_arg0(),
+        sized_new(1, 53, 2048, &arena),
+        sized_new(2, 53, 2048, &arena),
+        finish_int_arg0(&arena),
     ];
     let inputs = nursery_new_inputs(frontend, 53);
     let (mallocs, _) = count_rewritten_malloc_nursery(&inputs.ops);
@@ -12292,6 +13128,8 @@ fn news_that_fill_the_nursery_threshold_keep_separate_bumps() {
 
 #[test]
 fn inlined_region_new_does_not_join_the_owners_nursery_batch() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let descr = majit_ir::make_loop_target_descr(10, false);
     let label = Op::new(OpCode::Label, &[rb(OpRef::input_arg_int(0))]);
     label.setdescr(descr.clone());
@@ -12299,6 +13137,7 @@ fn inlined_region_new_does_not_join_the_owners_nursery_batch() {
         OpCode::GuardTrue,
         &[OpRef::input_arg_int(0)],
         &[OpRef::input_arg_int(0)],
+        &arena,
     );
     let jump = Op::new(OpCode::Jump, &[rb(OpRef::input_arg_int(0))]);
     jump.setdescr(descr);
@@ -12307,10 +13146,12 @@ fn inlined_region_new_does_not_join_the_owners_nursery_batch() {
 
     let owner_ia = vec![InputArg::from_type_rc(Type::Int, 0)];
     let region_ia = vec![InputArg::from_type_rc(Type::Int, 10)];
-    let (owner_ops, _owner_keep, _owner_arena) =
-        rewrite_frontend_ops(&owner_ia, vec![label, plain_new(2, 53), guard, jump]);
+    let (owner_ops, _owner_keep, _owner_arena) = rewrite_frontend_ops(
+        &owner_ia,
+        vec![label, plain_new(2, 53, &arena), guard, jump],
+    );
     let (region_ops, _region_keep, _region_arena) =
-        rewrite_frontend_ops(&region_ia, vec![plain_new(11, 53), region_finish]);
+        rewrite_frontend_ops(&region_ia, vec![plain_new(11, 53, &arena), region_finish]);
     let (owner_mallocs, _) = count_rewritten_malloc_nursery(&owner_ops);
     let (region_mallocs, _) = count_rewritten_malloc_nursery(&region_ops);
     assert_eq!(owner_mallocs, 1, "owner rewritten on its own");
@@ -12336,7 +13177,7 @@ fn inlined_region_new_does_not_join_the_owners_nursery_batch() {
         ops: region_ops,
         gc_table_base: 0,
         gc_const_keys: Vec::new(),
-        arena: CompileArena::new(),
+        arena: std::rc::Rc::clone(&arena),
     }];
     let inputs = rewrite_module_inputs(inputs);
     let (bytes, _, _, _) =
@@ -12354,6 +13195,8 @@ fn collecting_op_between_news_keeps_separate_nursery_bumps() {
     use majit_ir::descr::SimpleCallDescr;
     use std::sync::Arc;
 
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let call = Op::new(OpCode::CallN, &[rb(OpRef::const_int(0x99))]);
     call.setdescr(Arc::new(SimpleCallDescr::new(
         0x5300_0000,
@@ -12364,7 +13207,12 @@ fn collecting_op_between_news_keeps_separate_nursery_bumps() {
         EffectInfo::default(),
     )));
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
-    let frontend = vec![plain_new(1, 53), call, plain_new(2, 53), finish_int_arg0()];
+    let frontend = vec![
+        plain_new(1, 53, &arena),
+        call,
+        plain_new(2, 53, &arena),
+        finish_int_arg0(&arena),
+    ];
     let (rewritten, _keep, _rewrite_arena) = rewrite_frontend_ops(&inputargs, frontend.clone());
     let (mallocs, _) = count_rewritten_malloc_nursery(&rewritten);
     assert_eq!(
@@ -12383,19 +13231,21 @@ fn runtime_newarray_flushes_the_nursery_batch() {
     use majit_ir::descr::SimpleArrayDescr;
     use std::sync::Arc;
 
+    let arena = CompileArena::new();
     let descr = SimpleArrayDescr::new(1, 16, 8, 55, Type::Int);
     let runtime = make_op(
         OpCode::NewArray,
         &[OpRef::input_arg_int(0)],
         OpRef::ref_op(2),
+        &arena,
     );
     runtime.setdescr(Arc::new(descr));
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let frontend = vec![
-        plain_new(1, 53),
+        plain_new(1, 53, &arena),
         runtime,
-        plain_new(3, 53),
-        finish_int_arg0(),
+        plain_new(3, 53, &arena),
+        finish_int_arg0(&arena),
     ];
     let (rewritten, _keep, _rewrite_arena) = rewrite_frontend_ops(&inputargs, frontend.clone());
     let (mallocs, _) = count_rewritten_malloc_nursery(&rewritten);
@@ -12424,9 +13274,15 @@ fn runtime_newarray_flushes_the_nursery_batch() {
 
 #[test]
 fn newstr_without_a_descr_injects_the_builtin_layout() {
-    let newstr = make_op(OpCode::Newstr, &[OpRef::const_int(3)], OpRef::ref_op(1));
+    let arena = CompileArena::new();
+    let newstr = make_op(
+        OpCode::Newstr,
+        &[OpRef::const_int(3)],
+        OpRef::ref_op(1),
+        &arena,
+    );
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
-    let frontend = vec![newstr, finish_int_arg0()];
+    let frontend = vec![newstr, finish_int_arg0(&arena)];
     let (rewritten, _keep, _rewrite_arena) = rewrite_frontend_ops(&inputargs, frontend.clone());
     assert!(
         rewritten.iter().all(|op| op.opcode != OpCode::Newstr),
@@ -12457,17 +13313,22 @@ fn newstr_without_a_descr_injects_the_builtin_layout() {
     );
 }
 
-fn call_malloc_nursery(result: u32, size: i64) -> Op {
+fn call_malloc_nursery(result: u32, size: i64, arena: &CompileArena) -> Op {
     make_op(
         OpCode::CallMallocNursery,
         &[OpRef::const_int(size)],
         OpRef::ref_op(result),
+        arena,
     )
 }
 
 #[test]
 fn call_malloc_nursery_uses_one_inline_bump() {
-    let inputs = nursery_new_inputs(vec![call_malloc_nursery(1, 32), finish_int_arg0()], 53);
+    let arena = CompileArena::new();
+    let inputs = nursery_new_inputs(
+        vec![call_malloc_nursery(1, 32, &arena), finish_int_arg0(&arena)],
+        53,
+    );
     let (bytes, _, _, _) =
         codegen::build_wasm_module(&inputs).expect("wasm codegen should succeed");
     validate_wasm(&bytes);
@@ -12485,11 +13346,12 @@ fn call_malloc_nursery_uses_one_inline_bump() {
 /// New; that is the skip this test pins.
 #[test]
 fn call_malloc_nursery_tid_store_is_one_fast_path_header_store() {
+    let arena = CompileArena::new();
     let inputs = nursery_new_inputs(
         vec![
-            call_malloc_nursery(1, 32),
-            tid_gc_store(1, 53),
-            finish_int_arg0(),
+            call_malloc_nursery(1, 32, &arena),
+            tid_gc_store(1, 53, &arena),
+            finish_int_arg0(&arena),
         ],
         53,
     );
@@ -12519,7 +13381,11 @@ fn call_malloc_nursery_tid_store_is_one_fast_path_header_store() {
 
 #[test]
 fn call_malloc_nursery_without_tid_store_still_zeros_the_header() {
-    let inputs = nursery_new_inputs(vec![call_malloc_nursery(1, 32), finish_int_arg0()], 53);
+    let arena = CompileArena::new();
+    let inputs = nursery_new_inputs(
+        vec![call_malloc_nursery(1, 32, &arena), finish_int_arg0(&arena)],
+        53,
+    );
     let (bytes, _, _, _) =
         codegen::build_wasm_module(&inputs).expect("wasm codegen should succeed");
     validate_wasm(&bytes);
@@ -12543,7 +13409,8 @@ fn call_malloc_nursery_without_tid_store_still_zeros_the_header() {
 
 #[test]
 fn inline_nursery_new_does_not_fill_payload() {
-    let inputs = nursery_new_inputs(vec![plain_new(1, 53), finish_int_arg0()], 53);
+    let arena = CompileArena::new();
+    let inputs = nursery_new_inputs(vec![plain_new(1, 53, &arena), finish_int_arg0(&arena)], 53);
     let (bytes, _, _, _) =
         codegen::build_wasm_module(&inputs).expect("wasm codegen should succeed");
     validate_wasm(&bytes);
@@ -12554,12 +13421,12 @@ fn inline_nursery_new_does_not_fill_payload() {
     );
 }
 
-fn vtable_new(result: u32, type_id: u32) -> Op {
+fn vtable_new(result: u32, type_id: u32, arena: &CompileArena) -> Op {
     use majit_ir::descr::SimpleSizeDescr;
     use std::sync::Arc;
     let descr = SimpleSizeDescr::with_vtable(0, 24, type_id, 0x100);
     descr.set_non_moving(false);
-    let op = make_op(OpCode::NewWithVtable, &[], OpRef::ref_op(result));
+    let op = make_op(OpCode::NewWithVtable, &[], OpRef::ref_op(result), arena);
     op.setdescr(Arc::new(descr));
     op
 }
@@ -12569,7 +13436,8 @@ fn inline_nursery_new_with_vtable_skips_payload_fill() {
     // malloc_cond does not zero the payload. A NewWithVtable whose descr
     // has no leftover gc Refs (W_IntObject: only w_class, stamped here)
     // must not memory.fill — fannkuch does eight of these at JUMP.
-    let inputs = nursery_new_inputs(vec![vtable_new(1, 53), finish_int_arg0()], 53);
+    let arena = CompileArena::new();
+    let inputs = nursery_new_inputs(vec![vtable_new(1, 53, &arena), finish_int_arg0(&arena)], 53);
     let (bytes, _, _, _) =
         codegen::build_wasm_module(&inputs).expect("wasm codegen should succeed");
     validate_wasm(&bytes);
@@ -12587,13 +13455,19 @@ fn inline_nursery_new_with_vtable_skips_payload_fill() {
 
 #[test]
 fn call_malloc_nursery_and_ptr_increment_share_one_bump() {
+    let arena = CompileArena::new();
     let incr = make_op(
         OpCode::NurseryPtrIncrement,
         &[OpRef::ref_op(1), OpRef::const_int(32)],
         OpRef::ref_op(2),
+        &arena,
     );
     let inputs = nursery_new_inputs(
-        vec![call_malloc_nursery(1, 72), incr, finish_int_arg0()],
+        vec![
+            call_malloc_nursery(1, 72, &arena),
+            incr,
+            finish_int_arg0(&arena),
+        ],
         53,
     );
     let (bytes, _, _, _) =
@@ -12618,12 +13492,14 @@ fn call_malloc_nursery_variants_lower() {
     use majit_ir::descr::SimpleArrayDescr;
     use std::sync::Arc;
 
+    let arena = CompileArena::new();
     let headerless = make_op(
         OpCode::CallMallocNurseryHeaderless,
         &[OpRef::const_int(32)],
         OpRef::ref_op(1),
+        &arena,
     );
-    let inputs = nursery_new_inputs(vec![headerless, finish_int_arg0()], 53);
+    let inputs = nursery_new_inputs(vec![headerless, finish_int_arg0(&arena)], 53);
     let (bytes, _, _, _) = codegen::build_wasm_module(&inputs).expect("headerless should lower");
     validate_wasm(&bytes);
     assert_eq!(nursery_top_compare_count(&bytes), 1);
@@ -12638,8 +13514,9 @@ fn call_malloc_nursery_variants_lower() {
         OpCode::CallMallocNurseryHeaderless,
         &[OpRef::const_int(20)],
         OpRef::ref_op(1),
+        &arena,
     );
-    let inputs = nursery_new_inputs(vec![headerless_odd, finish_int_arg0()], 53);
+    let inputs = nursery_new_inputs(vec![headerless_odd, finish_int_arg0(&arena)], 53);
     let (bytes, _, _, _) =
         codegen::build_wasm_module(&inputs).expect("unaligned headerless should lower");
     validate_wasm(&bytes);
@@ -12652,8 +13529,9 @@ fn call_malloc_nursery_variants_lower() {
         OpCode::CallMallocNurseryVarsizeFrame,
         &[OpRef::const_int(60)],
         OpRef::ref_op(1),
+        &arena,
     );
-    let inputs = nursery_new_inputs(vec![frame, finish_int_arg0()], 53);
+    let inputs = nursery_new_inputs(vec![frame, finish_int_arg0(&arena)], 53);
     let (bytes, _, _, _) = codegen::build_wasm_module(&inputs).expect("varsize frame should lower");
     validate_wasm(&bytes);
     assert_eq!(nursery_top_compare_count(&bytes), 1);
@@ -12676,9 +13554,10 @@ fn call_malloc_nursery_variants_lower() {
             OpRef::const_int(4),
         ],
         OpRef::ref_op(1),
+        &arena,
     );
     varsize.setdescr(Arc::new(SimpleArrayDescr::new(1, 16, 8, 53, Type::Int)));
-    let inputs = nursery_new_inputs(vec![varsize, finish_int_arg0()], 53);
+    let inputs = nursery_new_inputs(vec![varsize, finish_int_arg0(&arena)], 53);
     let (bytes, _, _, _) = codegen::build_wasm_module(&inputs).expect("varsize should lower");
     validate_wasm(&bytes);
     assert_eq!(nursery_top_compare_count(&bytes), 1);
@@ -12697,6 +13576,8 @@ fn call_malloc_nursery_varsize_helper_publishes_the_site_gcmap() {
     use majit_ir::descr::SimpleArrayDescr;
     use std::sync::Arc;
 
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let varsize = make_op(
         OpCode::CallMallocNurseryVarsize,
         &[
@@ -12705,6 +13586,7 @@ fn call_malloc_nursery_varsize_helper_publishes_the_site_gcmap() {
             OpRef::input_arg_int(0),
         ],
         OpRef::ref_op(2),
+        &arena,
     );
     varsize.setdescr(Arc::new(SimpleArrayDescr::new(1, 16, 8, 53, Type::Int)));
     let finish = Op::new(OpCode::Finish, &[rb(OpRef::input_arg_ref(1))]);
@@ -12778,7 +13660,9 @@ fn inline_nursery_new_elides_the_barrier_like_gen_malloc_nursery() {
 
     const WB_TARGET: i64 = 0x4a11;
     let size_descr = SimpleSizeDescr::new(0, 16, 53);
-    let new_op = make_op(OpCode::New, &[], OpRef::ref_op(1));
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
+    let new_op = make_op(OpCode::New, &[], OpRef::ref_op(1), &arena);
     new_op.setdescr(Arc::new(size_descr));
     let store = Op::new(
         OpCode::SetfieldGc,
@@ -12824,7 +13708,7 @@ fn inline_nursery_new_elides_the_barrier_like_gen_malloc_nursery() {
         external_jump_key: 0,
         frame: codegen::FrameGeometry::compact(5, 2, 0, 0),
         ca: codegen::CaParams::default(),
-        arena: CompileArena::new(),
+        arena: std::rc::Rc::clone(&arena),
     };
     let nursery = Some(codegen::NurseryAllocParams {
         free_addr: 0x1000,
@@ -12854,10 +13738,13 @@ fn inline_nursery_new_elides_the_barrier_like_gen_malloc_nursery() {
 /// spills it.
 #[test]
 fn a_constant_fail_arg_in_a_force_bracket_is_published_as_a_literal() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let call = make_op(
         OpCode::CallMayForceI,
         &[OpRef::const_int(42)],
         OpRef::int_op(1),
+        &arena,
     );
     call.setdescr(majit_ir::descr::make_call_descr_full(
         0,
@@ -12891,7 +13778,9 @@ fn a_constant_fail_arg_in_a_force_bracket_is_published_as_a_literal() {
 #[test]
 fn plain_call_before_guard_not_forced_does_not_arm_the_force_descr() {
     fn module(opcode: OpCode) -> Vec<u8> {
-        let call = make_op(opcode, &[OpRef::const_int(42)], OpRef::int_op(1));
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
+        let call = make_op(opcode, &[OpRef::const_int(42)], OpRef::int_op(1), &arena);
         call.setdescr(majit_ir::descr::make_call_descr_full(
             0,
             vec![],
@@ -12948,6 +13837,7 @@ fn plain_call_before_guard_not_forced_does_not_arm_the_force_descr() {
 #[test]
 fn cond_call_gc_wb_emits_the_field_barrier() {
     const WB_TARGET: i64 = 0x4a11;
+    let arena = CompileArena::new();
     let inputargs = [
         InputArg::from_type_rc(Type::Ref, 0),
         InputArg::from_type_rc(Type::Ref, 1),
@@ -12956,6 +13846,7 @@ fn cond_call_gc_wb_emits_the_field_barrier() {
         OpCode::CondCallGcWb,
         &[OpRef::input_arg_ref(0)],
         OpRef::NONE,
+        &arena,
     );
     let store = make_op(
         OpCode::GcStore,
@@ -12966,6 +13857,7 @@ fn cond_call_gc_wb_emits_the_field_barrier() {
             OpRef::const_int(4),
         ],
         OpRef::NONE,
+        &arena,
     );
     let finish = Op::new(OpCode::Finish, &[]);
     let with_wb = build_module_with_write_barrier_target(
@@ -12994,6 +13886,7 @@ fn cond_call_gc_wb_emits_the_field_barrier() {
 /// marking when the collector has cards.
 #[test]
 fn cond_call_gc_wb_array_emits_the_array_barrier() {
+    let arena = CompileArena::new();
     let inputargs = [
         InputArg::from_type_rc(Type::Ref, 0),
         InputArg::from_type_rc(Type::Int, 1),
@@ -13003,6 +13896,7 @@ fn cond_call_gc_wb_array_emits_the_array_barrier() {
         OpCode::CondCallGcWbArray,
         &[OpRef::input_arg_ref(0), OpRef::input_arg_int(1)],
         OpRef::NONE,
+        &arena,
     );
     let store = make_op(
         OpCode::GcStoreIndexed,
@@ -13015,6 +13909,7 @@ fn cond_call_gc_wb_array_emits_the_array_barrier() {
             OpRef::const_int(4),
         ],
         OpRef::NONE,
+        &arena,
     );
     let finish = Op::new(OpCode::Finish, &[]);
     let wb_helpers = codegen::WriteBarrierHelpers::for_current_gc(WB_FIELD, WB_ARRAY);
@@ -13058,7 +13953,8 @@ fn count_ops(bytes: &[u8], pred: impl Fn(&wasmparser::Operator<'_>) -> bool) -> 
     n
 }
 
-fn call_i_two_ints() -> (Vec<InputArgRc>, Vec<Op>) {
+fn call_i_two_ints(arena: &CompileArena) -> (Vec<InputArgRc>, Vec<Op>) {
+    let rb = |r| bound_operand_from_opref(r, arena);
     let inputargs = vec![
         InputArg::from_type_rc(Type::Int, 0),
         InputArg::from_type_rc(Type::Int, 1),
@@ -13124,7 +14020,8 @@ fn i32_table_type_is_not_the_calldescr_word() {
 /// `descr.py CallDescr.create_call_stub` / `callbuilder.py load_result`:
 /// a Ref residual is one word. wasm codegen emits `(i64…) -> i64`; a
 /// two-word `(i64, i64)` result would be a different `call_indirect` type.
-fn call_r_two_refs() -> (Vec<InputArgRc>, Vec<Op>) {
+fn call_r_two_refs(arena: &CompileArena) -> (Vec<InputArgRc>, Vec<Op>) {
+    let rb = |r| bound_operand_from_opref(r, arena);
     let inputargs = vec![
         InputArg::from_type_rc(Type::Ref, 0),
         InputArg::from_type_rc(Type::Ref, 1),
@@ -13160,7 +14057,8 @@ fn call_r_lowers_as_one_word_i64_result() {
         Some(majit_backend_wasm::FuncSigVal::I64),
     );
     with_table_sig(42, Some(encoded), || {
-        let (inputargs, ops) = call_r_two_refs();
+        let arena = CompileArena::new();
+        let (inputargs, ops) = call_r_two_refs(&arena);
         let (bytes, _) = build_module_default(&inputargs, &ops);
         validate_wasm(&bytes);
         assert_eq!(import_func_type(&bytes, "jit_call_compact"), None);
@@ -13185,7 +14083,8 @@ fn test_oracle_i64_call_lowers_in_module_without_vouch() {
         Some(majit_backend_wasm::FuncSigVal::I64),
     );
     with_table_sig(42, Some(encoded), || {
-        let (inputargs, ops) = call_i_two_ints();
+        let arena = CompileArena::new();
+        let (inputargs, ops) = call_i_two_ints(&arena);
         let (bytes, _) = build_module_default(&inputargs, &ops);
         validate_wasm(&bytes);
         assert_eq!(import_func_type(&bytes, "jit_call_compact"), None);
@@ -13204,7 +14103,8 @@ fn i32_table_callee_is_called_in_module_with_wrap_and_extend() {
         Some(majit_backend_wasm::FuncSigVal::I32),
     );
     with_table_sig(42, Some(encoded), || {
-        let (inputargs, ops) = call_i_two_ints();
+        let arena = CompileArena::new();
+        let (inputargs, ops) = call_i_two_ints(&arena);
         let (bytes, _) = build_module_default(&inputargs, &ops);
         validate_wasm(&bytes);
         assert_eq!(import_func_type(&bytes, "jit_call_compact"), None);
@@ -13242,7 +14142,8 @@ fn arity_mismatch_table_type_keeps_trampoline() {
         Some(majit_backend_wasm::FuncSigVal::I32),
     );
     with_table_sig(42, Some(encoded), || {
-        let (inputargs, ops) = call_i_two_ints();
+        let arena = CompileArena::new();
+        let (inputargs, ops) = call_i_two_ints(&arena);
         let (bytes, _) = build_module_default(&inputargs, &ops);
         validate_wasm(&bytes);
         assert_eq!(import_func_type(&bytes, "jit_call_compact"), Some(1));
@@ -13258,6 +14159,8 @@ fn test_oracle_f32_int_bits_call_indirect() {
         Some(majit_backend_wasm::FuncSigVal::I64),
     );
     with_table_sig(42, Some(encoded), || {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
         let call = {
             let op = Op::new(
@@ -13283,6 +14186,8 @@ fn test_oracle_f32_int_bits_call_indirect() {
 
 #[test]
 fn test_oracle_singlefloat_result_returns_f32_bits() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let call = {
         let op = Op::new(
@@ -13325,6 +14230,8 @@ fn test_oracle_singlefloat_result_returns_f32_bits() {
 
 #[test]
 fn test_oracle_singlefloat_arg_passes_f32_bits() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let call = {
         let op = Op::new(
@@ -13373,6 +14280,8 @@ fn f32_table_float_callee_is_called_in_module_with_demote_and_promote() {
         Some(majit_backend_wasm::FuncSigVal::F32),
     );
     with_table_sig(42, Some(encoded), || {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let inputargs = vec![InputArg::from_type_rc(Type::Float, 0)];
         let call = {
             let op = Op::new(
@@ -13424,6 +14333,8 @@ fn test_oracle_f64_param_on_int_descr_keeps_trampoline() {
         Some(majit_backend_wasm::FuncSigVal::I64),
     );
     with_table_sig(42, Some(encoded), || {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
         let call = {
             let op = Op::new(
@@ -13461,6 +14372,8 @@ fn test_trampolined_narrow_signed_int_sign_extends() {
         Some(majit_backend_wasm::FuncSigVal::I32),
     );
     with_table_sig(42, Some(encoded), || {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
         let call = {
             let op = Op::new(
@@ -13499,6 +14412,8 @@ fn test_cond_call_value_mismatch_uses_trampoline() {
         Some(majit_backend_wasm::FuncSigVal::I32),
     );
     with_table_sig(42, Some(encoded), || {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let inputargs = vec![
             InputArg::from_type_rc(Type::Int, 0),
             InputArg::from_type_rc(Type::Int, 1),
@@ -13552,6 +14467,8 @@ fn residual_trampoline_accepts_a_full_call_area() {
         majit_backend_wasm::encode_func_sig(&wide, Some(majit_backend_wasm::FuncSigVal::I64));
     assert_ne!(encoded, 0);
     with_table_sig(1, Some(encoded), || {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut args = vec![rb(OpRef::const_int(1))];
         let mut types = Vec::new();
         for i in 0..codegen::MAX_CALL_ARGS {
@@ -13578,7 +14495,8 @@ fn residual_trampoline_accepts_a_full_call_area() {
 #[test]
 fn test_oracle_unknown_follows_descr_not_vouch_list() {
     with_table_sig(42, None, || {
-        let (inputargs, ops) = call_i_two_ints();
+        let arena = CompileArena::new();
+        let (inputargs, ops) = call_i_two_ints(&arena);
         let (bytes, _) = build_module_default(&inputargs, &ops);
         validate_wasm(&bytes);
         assert_eq!(import_func_type(&bytes, "jit_call_compact"), None);
@@ -13587,9 +14505,17 @@ fn test_oracle_unknown_follows_descr_not_vouch_list() {
 
 #[test]
 fn test_calln_void_direct_when_table_matches_descr() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
-    let call_n =
-        |result_size: usize| void_call(vec![Type::Int], &[OpRef::input_arg_int(0)], result_size);
+    let call_n = |result_size: usize| {
+        void_call(
+            vec![Type::Int],
+            &[OpRef::input_arg_int(0)],
+            result_size,
+            &arena,
+        )
+    };
     let finish = || Op::new(OpCode::Finish, &[rb(OpRef::input_arg_int(0))]);
 
     let true_void =
@@ -13675,6 +14601,8 @@ fn test_func_sig_codec_golden() {
 #[test]
 #[ignore = "runtime integration test: executes a generated module through the indirect-call realloc helper"]
 fn bridge_with_a_larger_frame_reallocates_and_returns_its_exit_values() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![
         InputArg::from_type_rc(Type::Int, 0),
         InputArg::from_type_rc(Type::Ref, 1),
@@ -13684,11 +14612,13 @@ fn bridge_with_a_larger_frame_reallocates_and_returns_its_exit_values() {
         OpCode::IntAdd,
         &[OpRef::input_arg_int(0), OpRef::const_int(1)],
         OpRef::int_op(3),
+        &arena,
     );
     let guard = make_guard(
         OpCode::GuardNotForced,
         &[],
         &[OpRef::input_arg_ref(1), OpRef::input_arg_ref(2)],
+        &arena,
     );
     let finish = Op::new(
         OpCode::Finish,
@@ -13753,7 +14683,7 @@ fn bridge_with_a_larger_frame_reallocates_and_returns_its_exit_values() {
         external_jump_key: 0,
         frame,
         ca,
-        arena: CompileArena::new(),
+        arena: std::rc::Rc::clone(&arena),
     };
     let (bytes, _, homes, _) =
         codegen::build_wasm_module(&inputs).expect("extended bridge compiles");
@@ -13867,6 +14797,7 @@ fn bridge_with_a_larger_frame_reallocates_and_returns_its_exit_values() {
 /// `Some(0), Some(1), ...`.
 #[test]
 fn geometry_without_a_tail_keeps_identity_fail_locations() {
+    let arena = CompileArena::new();
     let frame = codegen::FrameGeometry::compact(8, 1, 0, 0);
     assert!(!frame.has_tail());
     for i in 0..8u64 {
@@ -13884,6 +14815,7 @@ fn geometry_without_a_tail_keeps_identity_fail_locations() {
             OpRef::const_int(7),
             OpRef::const_int(9),
         ],
+        &arena,
     );
     let (_bytes, guards) = build_module_with_frame(
         &inputargs,
@@ -13908,6 +14840,7 @@ fn tail_fail_args_decode_through_the_deadframe() {
     use majit_backend::jitframe::{FIRST_ITEM_OFFSET, JitFrame, alloc_off_gc_jitframe};
     use majit_backend_wasm::failguard::{WasmFailDescr, WasmFrameData};
 
+    let arena = CompileArena::new();
     let inputargs = vec![InputArg::from_type_rc(Type::Ref, 0)];
     let guard = make_guard(
         OpCode::GuardFalse,
@@ -13920,6 +14853,7 @@ fn tail_fail_args_decode_through_the_deadframe() {
             OpRef::input_arg_ref(0),
             OpRef::const_int(55),
         ],
+        &arena,
     );
     guard.set_fail_arg_types(vec![
         Type::Int,
@@ -13973,7 +14907,7 @@ fn tail_fail_args_decode_through_the_deadframe() {
         external_jump_key: 0,
         frame,
         ca,
-        arena: CompileArena::new(),
+        arena: std::rc::Rc::clone(&arena),
     };
     let (bytes, guards, _, _) = codegen::build_wasm_module(&inputs).expect("tail guard compiles");
     let exit = &guards[0];
@@ -14099,6 +15033,8 @@ fn tail_fail_args_decode_through_the_deadframe() {
 /// arm returns through `propagate_exception_descr`.
 #[test]
 fn realloc_zero_takes_the_memory_error_exit() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let source = codegen::FrameGeometry::compact(2, 0, 0, 0);
     let frame = source.extend(4, 0, 0);
@@ -14134,7 +15070,7 @@ fn realloc_zero_takes_the_memory_error_exit() {
         external_jump_key: 0,
         frame,
         ca,
-        arena: CompileArena::new(),
+        arena: std::rc::Rc::clone(&arena),
     };
     let (bytes, _, _, _) = codegen::build_wasm_module(&inputs).expect("realloc module");
     validate_wasm(&bytes);
@@ -14213,11 +15149,12 @@ fn nursery_entry_frame_moves_and_the_host_decodes_ref_and_int() {
     use majit_backend::jitframe::{FIRST_ITEM_OFFSET, JitFrame, alloc_off_gc_jitframe};
     use majit_backend_wasm::failguard::{WasmFailDescr, WasmFrameData};
 
+    let arena = CompileArena::new();
     let inputargs = vec![
         InputArg::from_type_rc(Type::Int, 0),
         InputArg::from_type_rc(Type::Ref, 1),
     ];
-    let malloc = call_malloc_nursery(2, 32);
+    let malloc = call_malloc_nursery(2, 32, &arena);
     let guard = make_guard(
         OpCode::GuardFalse,
         &[OpRef::const_int(1)],
@@ -14226,6 +15163,7 @@ fn nursery_entry_frame_moves_and_the_host_decodes_ref_and_int() {
             OpRef::const_int(99),
             OpRef::input_arg_ref(1),
         ],
+        &arena,
     );
     guard.set_fail_arg_types(vec![Type::Int, Type::Int, Type::Ref]);
     let ops = vec![malloc, guard];
@@ -14262,7 +15200,7 @@ fn nursery_entry_frame_moves_and_the_host_decodes_ref_and_int() {
             jf_top_addr: Some(0x2000),
             ..codegen::CaParams::default()
         },
-        arena: CompileArena::new(),
+        arena: std::rc::Rc::clone(&arena),
     };
     inputs = rewrite_module_inputs(inputs);
     let value_slots = codegen::frame_value_slots(&inputs.inputargs, &inputs.ops).max(8);

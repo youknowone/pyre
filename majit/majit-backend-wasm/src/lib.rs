@@ -7531,7 +7531,7 @@ mod tests {
     use majit_gc::collector::MiniMarkGC;
     use majit_gc::trace::TypeInfo;
     use majit_ir::InputArg;
-    use majit_ir::forwarding::bound_operand_from_opref as rb;
+    use majit_ir::forwarding::bound_operand_from_opref;
 
     #[test]
     fn boxed_identity_hash_reads_through_the_raw_mirror() {
@@ -7625,7 +7625,12 @@ mod tests {
 
     /// Peeled loop: preamble value `kept` is used after the LABEL and is not
     /// a LABEL argument, so the resume loader reads a capture slot.
-    fn compile_peeled_label(token_number: u64, capture: bool) -> (WasmBackend, JitCellToken) {
+    fn compile_peeled_label(
+        token_number: u64,
+        capture: bool,
+    ) -> (WasmBackend, JitCellToken, Rc<CompileArena>) {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut backend = WasmBackend::new();
         let token = JitCellToken::new(token_number as i64);
         let label = majit_ir::make_loop_target_descr(token_number, false);
@@ -7665,19 +7670,20 @@ mod tests {
         backend
             .compile_loop(&inputargs, &[kept, carried, label_op, finish, jump], &token)
             .expect("peeled loop compiles");
-        (backend, token)
+        (backend, token, arena)
     }
 
     #[test]
     fn dispatch_key_entry_refuses_a_label_that_reads_captures() {
         let _compile_guard = failguard::lock_cpu();
-        let (capture_backend, capture_token) = compile_peeled_label(9_910_301, true);
+        let (capture_backend, capture_token, _capture_arena) =
+            compile_peeled_label(9_910_301, true);
         assert!(capture_backend.supports_dispatch_key_entry());
         assert!(
             !capture_backend.supports_dispatch_key_entry_for(&capture_token, 1),
             "a LABEL resume loader that reads a capture slot cannot take a fresh host frame"
         );
-        let (plain_backend, plain_token) = compile_peeled_label(9_910_302, false);
+        let (plain_backend, plain_token, _plain_arena) = compile_peeled_label(9_910_302, false);
         assert!(plain_backend.supports_dispatch_key_entry_for(&plain_token, 1));
     }
 
@@ -7734,6 +7740,8 @@ mod tests {
     #[test]
     fn free_loop_releases_slot_cells_and_registries() {
         let _compile_guard = failguard::lock_cpu();
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut backend = WasmBackend::new();
         let token = JitCellToken::new(9_910_001);
         let label = majit_ir::make_loop_target_descr(70, false);
@@ -7885,6 +7893,8 @@ mod tests {
     #[test]
     fn closing_jump_resolves_after_unrelated_loop_is_freed() {
         let _compile_guard = failguard::lock_cpu();
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut backend = WasmBackend::new();
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_int_rc(1)];
         let token = JitCellToken::new(9_910_101);
@@ -7997,6 +8007,8 @@ mod tests {
     #[test]
     fn bridge_attached_reads_the_patched_descr() {
         let _compile_guard = failguard::lock_cpu();
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut backend = WasmBackend::new();
         let token = std::sync::Arc::new(JitCellToken::new(9_910_401));
         let clt = token.compiled_loop_token_expect();
@@ -8563,7 +8575,14 @@ mod tests {
     #[test]
     fn redirect_call_assembler_grows_tmp_callback_frame_info() {
         let _compile_guard = failguard::lock_cpu();
-        fn compile_with_depth(backend: &mut WasmBackend, token: &JitCellToken, value_count: u32) {
+        let arena = CompileArena::new();
+        fn compile_with_depth(
+            backend: &mut WasmBackend,
+            token: &JitCellToken,
+            value_count: u32,
+            arena: &CompileArena,
+        ) {
+            let rb = |r| bound_operand_from_opref(r, arena);
             let inputargs = vec![InputArg::new_int_rc(0)];
             let mut previous = majit_ir::OpRef::input_arg_int(0);
             let mut ops = Vec::new();
@@ -8600,8 +8619,8 @@ mod tests {
         let mut backend = WasmBackend::new();
         let tmp = JitCellToken::new(9_900_060);
         let real = JitCellToken::new(9_900_061);
-        compile_with_depth(&mut backend, &tmp, 1);
-        compile_with_depth(&mut backend, &real, 96);
+        compile_with_depth(&mut backend, &tmp, 1, &arena);
+        compile_with_depth(&mut backend, &real, 96, &arena);
 
         let tmp_clt = tmp.compiled_loop_token().expect("tmp callback CLT");
         let real_clt = real.compiled_loop_token().expect("real loop CLT");
@@ -8634,6 +8653,8 @@ mod tests {
     #[test]
     fn compile_loop_publishes_full_signed_item_depth() {
         let _compile_guard = failguard::lock_cpu();
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut backend = WasmBackend::new();
         let token = JitCellToken::new(9_900_071);
         let inputargs = vec![InputArg::new_int_rc(0)];
@@ -8766,6 +8787,8 @@ mod tests {
     #[test]
     fn compile_loop_remembers_gc_table_for_minor_collection() {
         let _compile_guard = failguard::lock_cpu();
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut gc = MiniMarkGC::with_config(majit_gc::collector::GcConfig {
             nursery_size: 65536,
             large_object_threshold: 1024,
@@ -8818,6 +8841,8 @@ mod tests {
     #[test]
     fn nursery_alloc_params_accepts_call_malloc_nursery() {
         let _compile_guard = failguard::FAIL_DESCR_TEST_LOCK.lock();
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let gc = MiniMarkGC::new();
         let mut backend = WasmBackend::new();
         backend.set_gc_allocator(Box::new(gc));
@@ -8873,9 +8898,10 @@ mod tests {
         let _ = backend;
     }
 
-    fn u1_new_setfield_ops(type_id: u32) -> (Vec<InputArgRc>, Vec<OpRc>) {
+    fn u1_new_setfield_ops(type_id: u32, arena: &CompileArena) -> (Vec<InputArgRc>, Vec<OpRc>) {
         use majit_ir::descr::{SimpleFieldDescr, SimpleSizeDescr};
         use std::sync::Arc;
+        let rb = |r| bound_operand_from_opref(r, arena);
         let pointer_field = Arc::new(SimpleFieldDescr::new(
             0,
             0,
@@ -9002,7 +9028,8 @@ mod tests {
         let type_id = gc.register_type(TypeInfo::simple(16));
         let mut backend = WasmBackend::new();
         backend.set_gc_allocator(Box::new(gc));
-        let (inputargs, ops) = u1_new_setfield_ops(type_id);
+        let arena = CompileArena::new();
+        let (inputargs, ops) = u1_new_setfield_ops(type_id, &arena);
         let (prepared, _keep, _, _arena) = prepare_ops_for_compile(&mut backend, &inputargs, &ops);
         assert!(
             prepared
@@ -9028,6 +9055,8 @@ mod tests {
     #[test]
     fn gc_rewrite_on_one_table_for_operand_and_failarg_constptr() {
         let _compile_guard = failguard::FAIL_DESCR_TEST_LOCK.lock();
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let mut gc = MiniMarkGC::with_config(majit_gc::collector::GcConfig {
             nursery_size: 65536,
             large_object_threshold: 1024,
@@ -9094,6 +9123,8 @@ mod tests {
     #[test]
     fn gc_rewrite_newarray_slow_path_has_no_jit_call() {
         let _compile_guard = failguard::FAIL_DESCR_TEST_LOCK.lock();
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         use majit_ir::descr::SimpleArrayDescr;
         use std::sync::Arc;
         let mut backend = WasmBackend::new();

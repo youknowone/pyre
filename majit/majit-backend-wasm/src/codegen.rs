@@ -13691,7 +13691,9 @@ mod tests {
         // Value boxes are opencoder `_index`; voids are `_count` and must
         // not widen the wasm local namespace to the all-ops sequence.
         let _cpu = cpu();
-        use majit_ir::forwarding::bound_operand_from_opref as rb;
+        use majit_ir::forwarding::bound_operand_from_opref;
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
         let guard = Op::new(OpCode::GuardTrue, &[rb(OpRef::input_arg_int(0))]);
         guard.pos().set(OpRef::void_op(1));
@@ -13714,7 +13716,9 @@ mod tests {
         // writes getarglist() (`genop_finish` / `exit_fail_args`). A guard
         // reads getfailargs() (`locs_for_fail`).
         let _cpu = cpu();
-        use majit_ir::forwarding::bound_operand_from_opref as rb;
+        use majit_ir::forwarding::bound_operand_from_opref;
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let i0 = rb(OpRef::input_arg_int(0));
         let finish = Op::new(OpCode::Finish, std::slice::from_ref(&i0));
         assert!(finish.getfailargs().is_none());
@@ -13758,7 +13762,7 @@ mod tests {
             external_jump_key: 0,
             frame: FrameGeometry::fixed(),
             ca: CaParams::default(),
-            arena: CompileArena::new(),
+            arena: Rc::clone(&arena),
         };
         build_wasm_module(&inputs).expect("FINISH getarglist arity must find a param type");
     }
@@ -13766,7 +13770,9 @@ mod tests {
     #[test]
     #[should_panic(expected = "GuardTrue reached the backend without fail args")]
     fn absent_guard_fail_args_are_malformed() {
-        use majit_ir::forwarding::bound_operand_from_opref as rb;
+        use majit_ir::forwarding::bound_operand_from_opref;
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let i0 = rb(OpRef::input_arg_int(0));
         let guard_no_fa = Op::new(OpCode::GuardTrue, std::slice::from_ref(&i0));
         assert!(guard_no_fa.getfailargs().is_none());
@@ -13778,7 +13784,9 @@ mod tests {
         // A later VoidOp(_count) must not retag the FloatOp(_index) that
         // already owns that payload; the wasm local stays f64.
         let _cpu = cpu();
-        use majit_ir::forwarding::bound_operand_from_opref as rb;
+        use majit_ir::forwarding::bound_operand_from_opref;
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let inputargs = vec![InputArg::from_type_rc(Type::Float, 0)];
         let add = Op::new(
             OpCode::FloatAdd,
@@ -13801,7 +13809,9 @@ mod tests {
     fn jump_phi_coalesces_new_onto_dead_label_slot() {
         let _cpu = cpu();
         use majit_ir::descr::SimpleSizeDescr;
-        use majit_ir::forwarding::bound_operand_from_opref as rb;
+        use majit_ir::forwarding::bound_operand_from_opref;
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let descr: majit_ir::DescrRef = std::sync::Arc::new(SimpleSizeDescr::new(0, 24, 1));
         let p0 = OpRef::input_arg_ref(0);
         let label = Op::new(OpCode::Label, &[rb(p0)]);
@@ -13826,7 +13836,9 @@ mod tests {
     fn loop_invariant_keeps_its_local_across_the_backedge() {
         let _cpu = cpu();
         use majit_ir::descr::SimpleSizeDescr;
-        use majit_ir::forwarding::bound_operand_from_opref as rb;
+        use majit_ir::forwarding::bound_operand_from_opref;
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let descr: majit_ir::DescrRef = std::sync::Arc::new(SimpleSizeDescr::new(0, 24, 1));
         let label = Op::new(OpCode::Label, &[]);
         label.setdescr(descr.clone());
@@ -13856,7 +13868,9 @@ mod tests {
     fn jump_phi_does_not_coalesce_jump_arg_defined_before_label() {
         let _cpu = cpu();
         use majit_ir::descr::SimpleSizeDescr;
-        use majit_ir::forwarding::bound_operand_from_opref as rb;
+        use majit_ir::forwarding::bound_operand_from_opref;
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let descr: majit_ir::DescrRef = std::sync::Arc::new(SimpleSizeDescr::new(0, 24, 1));
         let p0 = OpRef::input_arg_ref(0);
         let new = Op::new(OpCode::NewWithVtable, &[]);
@@ -13894,7 +13908,9 @@ mod tests {
     fn jump_phi_does_not_coalesce_when_label_slot_is_still_live() {
         let _cpu = cpu();
         use majit_ir::descr::SimpleSizeDescr;
-        use majit_ir::forwarding::bound_operand_from_opref as rb;
+        use majit_ir::forwarding::bound_operand_from_opref;
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let descr: majit_ir::DescrRef = std::sync::Arc::new(SimpleSizeDescr::new(0, 24, 1));
         let p0 = OpRef::input_arg_ref(0);
         let label = Op::new(OpCode::Label, &[rb(p0)]);
@@ -13916,7 +13932,9 @@ mod tests {
     fn jump_phi_does_not_coalesce_swapped_label_args() {
         let _cpu = cpu();
         use majit_ir::descr::SimpleSizeDescr;
-        use majit_ir::forwarding::bound_operand_from_opref as rb;
+        use majit_ir::forwarding::bound_operand_from_opref;
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let descr: majit_ir::DescrRef = std::sync::Arc::new(SimpleSizeDescr::new(0, 24, 1));
         let p0 = OpRef::input_arg_ref(0);
         let p1 = OpRef::input_arg_ref(1);
@@ -13935,7 +13953,9 @@ mod tests {
     fn jump_phi_does_not_coalesce_rotated_label_args() {
         let _cpu = cpu();
         use majit_ir::descr::SimpleSizeDescr;
-        use majit_ir::forwarding::bound_operand_from_opref as rb;
+        use majit_ir::forwarding::bound_operand_from_opref;
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let descr: majit_ir::DescrRef = std::sync::Arc::new(SimpleSizeDescr::new(0, 24, 1));
         let p0 = OpRef::input_arg_ref(0);
         let p1 = OpRef::input_arg_ref(1);
@@ -13955,7 +13975,9 @@ mod tests {
     fn ref_homes_keep_distinct_slots_for_swapped_label_args() {
         let _cpu = cpu();
         use majit_ir::descr::SimpleSizeDescr;
-        use majit_ir::forwarding::bound_operand_from_opref as rb;
+        use majit_ir::forwarding::bound_operand_from_opref;
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let descr: majit_ir::DescrRef = std::sync::Arc::new(SimpleSizeDescr::new(0, 24, 1));
         let p0 = OpRef::input_arg_ref(0);
         let p1 = OpRef::input_arg_ref(1);
@@ -13980,7 +14002,9 @@ mod tests {
     #[test]
     fn label_arg_import_hole_is_not_an_unbound_read() {
         let _cpu = cpu();
-        use majit_ir::forwarding::bound_operand_from_opref as rb;
+        use majit_ir::forwarding::bound_operand_from_opref;
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let inputargs = vec![
             InputArg::from_type_rc(Type::Int, 0),
             InputArg::from_type_rc(Type::Int, 1),
@@ -14002,7 +14026,9 @@ mod tests {
     #[test]
     fn debug_merge_point_import_hole_is_not_an_unbound_read() {
         let _cpu = cpu();
-        use majit_ir::forwarding::bound_operand_from_opref as rb;
+        use majit_ir::forwarding::bound_operand_from_opref;
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let inputargs = vec![
             InputArg::from_type_rc(Type::Int, 0),
             InputArg::from_type_rc(Type::Int, 1),
@@ -14025,7 +14051,9 @@ mod tests {
     #[test]
     fn guard_failarg_import_hole_is_not_an_unbound_read() {
         let _cpu = cpu();
-        use majit_ir::forwarding::bound_operand_from_opref as rb;
+        use majit_ir::forwarding::bound_operand_from_opref;
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let inputargs = vec![
             InputArg::from_type_rc(Type::Int, 0),
             InputArg::from_type_rc(Type::Int, 1),
