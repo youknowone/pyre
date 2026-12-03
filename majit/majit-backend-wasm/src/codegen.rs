@@ -12,12 +12,13 @@
 /// The residual-call trampoline scratch is stored separately at the static
 /// base returned by `jit_call_area_addr`.
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use majit_backend::BackendError;
 use majit_gc::header::{GcHeader, TYPE_ID_MASK};
 use majit_ir::operand::Operand;
-use majit_ir::{InputArg, InputArgRc, Op, OpCode, OpRc, OpRef, Type};
+use majit_ir::{CompileArena, InputArg, InputArgRc, Op, OpCode, OpRc, OpRef, Type};
 use wasm_encoder::{
     BlockType, CodeSection, ConstExpr, EntityType, ExportKind, ExportSection, Function,
     FunctionSection, GlobalSection, GlobalType, ImportSection, InstructionSink, MemArg, MemoryType,
@@ -33,7 +34,11 @@ use wasm_encoder::{
 /// locals start at zero, so a later deopt writes a null local back as
 /// bytecode state. Clone an existing array load in this trace — same
 /// descr, same array pointer — and store into the missing LABEL id.
-pub fn materialize_unbound_label_args(inputargs: &[InputArgRc], ops: &mut Vec<Op>) {
+pub fn materialize_unbound_label_args(
+    inputargs: &[InputArgRc],
+    ops: &mut Vec<Op>,
+    arena: &CompileArena,
+) {
     let produced: std::collections::HashSet<u32> = ops
         .iter()
         .filter_map(result_value_raw)
@@ -102,7 +107,10 @@ pub fn materialize_unbound_label_args(inputargs: &[InputArgRc], ops: &mut Vec<Op
         let load = template.clone();
         load.setarg(
             1,
-            majit_ir::operand::Operand::const_from_value(majit_ir::Value::Int(array_index)),
+            majit_ir::operand::Operand::const_from_value_in(
+                majit_ir::Value::Int(array_index),
+                arena,
+            ),
         );
         let result_ty = match template.opcode {
             OpCode::GetarrayitemGcI => Type::Int,
@@ -4874,6 +4882,7 @@ pub struct ModuleBuildInputs {
     pub external_jump_wide_slot: u32,
     pub frame: FrameGeometry,
     pub ca: CaParams,
+    pub arena: Rc<CompileArena>,
 }
 
 /// The cross-module target of a region's closing JUMP, as `compile_bridge`
@@ -4932,6 +4941,7 @@ pub struct InlinedBridge {
     pub gc_table_base: u32,
     /// `GcTable::compile_key` for each slot at `gc_table_base`, in order.
     pub gc_const_keys: Vec<usize>,
+    pub arena: Rc<CompileArena>,
 }
 
 /// Whether the exact operation stream emitted for `inputs` has a local loop
@@ -5083,6 +5093,7 @@ impl Clone for InlinedBridge {
             arg_inputargs: self.arg_inputargs.clone(),
             gc_table_base: self.gc_table_base,
             gc_const_keys: self.gc_const_keys.clone(),
+            arena: Rc::clone(&self.arena),
         }
     }
 }
@@ -5116,6 +5127,7 @@ impl Clone for ModuleBuildInputs {
             external_jump_wide_slot: self.external_jump_wide_slot,
             frame: self.frame,
             ca: self.ca.clone(),
+            arena: Rc::clone(&self.arena),
         }
     }
 }
@@ -5246,6 +5258,7 @@ fn rebase_region_value_ids(
             ops,
             gc_table_base: bridge.gc_table_base,
             gc_const_keys: bridge.gc_const_keys.clone(),
+            arena: Rc::clone(&bridge.arena),
         },
         width,
     ))
@@ -5302,6 +5315,7 @@ pub(crate) fn build_wasm_module_reporting_shortage(
         external_jump_wide_slot,
         frame,
         ca,
+        arena: _,
     } = inputs;
     let ops_with_string_descrs;
     let ops: &[Op] = if ops.iter().any(needs_builtin_string_descr) {
@@ -13731,6 +13745,7 @@ mod tests {
             external_jump_key: 0,
             frame: FrameGeometry::fixed(),
             ca: CaParams::default(),
+            arena: CompileArena::new(),
         };
         build_wasm_module(&inputs).expect("FINISH getarglist arity must find a param type");
     }

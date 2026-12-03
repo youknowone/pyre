@@ -388,7 +388,7 @@ pub(crate) mod test_support {
     //! operands directly must do the same.
     use majit_ir::operand::Operand;
     use majit_ir::resoperation::{Op, OpCode, OpRc};
-    use majit_ir::{InputArg, InputArgRc, OpRef, Type, Value};
+    use majit_ir::{CompileArena, InputArg, InputArgRc, OpRef, Type, Value};
 
     /// Bind a header input to a rooted `InputArg` producer: the operand IS the
     /// producer handle, so forwarding asserts read the same canonical
@@ -521,6 +521,7 @@ pub(crate) mod test_support {
         ops: Vec<OpRc>,
         inputs: Vec<Type>,
         next_pos: u32,
+        arena: std::rc::Rc<CompileArena>,
     }
 
     impl TraceBuilder {
@@ -529,6 +530,7 @@ pub(crate) mod test_support {
                 ops: Vec::new(),
                 inputs: Vec::new(),
                 next_pos: 0,
+                arena: CompileArena::new(),
             }
         }
 
@@ -542,7 +544,7 @@ pub(crate) mod test_support {
         }
 
         pub(crate) fn const_int(&self, v: i64) -> Operand {
-            Operand::const_from_value(Value::Int(v))
+            Operand::const_from_value_in(Value::Int(v), &self.arena)
         }
 
         pub(crate) fn op(&mut self, opcode: OpCode, args: &[Operand]) -> Operand {
@@ -1043,6 +1045,7 @@ impl TreeLoop {
         };
 
         use majit_ir::operand::Operand;
+        let arena = CompileArena::new();
         let bind_remapped =
             |r: OpRef, producers: &[OpRc], inputargs: &[majit_ir::InputArgRc]| -> Operand {
                 if r.is_none() {
@@ -1050,7 +1053,7 @@ impl TreeLoop {
                 }
                 if let Some(value) = r.inline_const_to_value() {
                     // ConstInt.__init__ — the Const-namespace OpRef is the box.
-                    return Operand::const_from_value(value);
+                    return Operand::const_from_value_in(value, &arena);
                 }
                 if matches!(
                     r,
@@ -1160,7 +1163,6 @@ impl TreeLoop {
                 }
             })
             .collect();
-        let arena = CompileArena::new();
         for ia in &new_inputargs {
             arena.adopt_inputarg(ia);
         }
@@ -1706,10 +1708,11 @@ mod tests {
     #[test]
     #[should_panic(expected = "is none")]
     fn test_check_consistency_none_arg_invalid() {
+        let arena = CompileArena::new();
         let ia0 = InputArg::new_int_rc(0);
         let add = OpRc::new(Op::new(
             OpCode::IntAdd,
-            &[box_ia(&ia0), Operand::from_opref(OpRef::NONE)],
+            &[box_ia(&ia0), Operand::from_opref_in(OpRef::NONE, &arena)],
         ));
         let finish = OpRc::new(Op::new(OpCode::Finish, &[]));
         let trace = TreeLoop::from_oprc(vec![ia0], vec![add, finish], vec![]);
@@ -1718,10 +1721,14 @@ mod tests {
 
     #[test]
     fn test_check_consistency_const_arg_ok() {
+        let arena = CompileArena::new();
         let ia0 = InputArg::new_int_rc(0);
         let op0 = OpRc::new(Op::new(
             OpCode::IntAdd,
-            &[box_ia(&ia0), Operand::from_opref(OpRef::const_int(0))],
+            &[
+                box_ia(&ia0),
+                Operand::from_opref_in(OpRef::const_int(0), &arena),
+            ],
         ));
         op0.pos().set(iop(1));
         let finish = OpRc::new(Op::new(OpCode::Finish, &[box_op(&op0)]));
@@ -1773,9 +1780,11 @@ mod tests {
     fn test_check_consistency_fail_args_const_invalid() {
         let ia0 = InputArg::new_int_rc(0);
         let guard = Op::new(OpCode::GuardTrue, &[box_ia(&ia0)]);
-        guard.setfailargs(smallvec::smallvec![Operand::from_opref(OpRef::const_int(
-            0
-        ))]);
+        let arena = CompileArena::new();
+        guard.setfailargs(smallvec::smallvec![Operand::from_opref_in(
+            OpRef::const_int(0),
+            &arena
+        )]);
         guard.setdescr(std::sync::Arc::new(DummyGuardDescr));
         let finish = OpRc::new(Op::new(OpCode::Finish, &[]));
         let trace = TreeLoop::from_oprc(vec![ia0], vec![OpRc::new(guard), finish], vec![]);
@@ -2020,10 +2029,11 @@ mod tests {
         let op0 = Op::new(OpCode::IntAdd, &[iarg_box(0), iarg_box(0)]);
         op0.pos().set(iop(1));
         ops.push(op0);
+        let arena = CompileArena::new();
         let const_ref = OpRef::const_int(0);
         let op1 = Op::new(
             OpCode::IntAdd,
-            &[iarg_box(0), Operand::from_opref(const_ref)],
+            &[iarg_box(0), Operand::from_opref_in(const_ref, &arena)],
         );
         op1.pos().set(iop(2));
         ops.push(op1);

@@ -1,4 +1,5 @@
 use indexmap::IndexMap;
+use std::rc::Rc;
 use std::sync::Arc;
 /// runner.py: AbstractX86CPU — the Backend trait implementation.
 ///
@@ -24,7 +25,7 @@ use majit_backend::{AsmInfo, Backend, BackendError, DeadFrame, JitCellToken};
 // its methods to resolve on that type.
 use majit_gc::GcAllocator;
 use majit_gc::shadow_stack::ShadowRoot;
-use majit_ir::{FailDescr, GcRef, InputArgRc, OpRc, OpRef, Type, Value};
+use majit_ir::{CompileArena, FailDescr, GcRef, InputArgRc, OpRc, OpRef, Type, Value};
 
 #[cfg(target_arch = "aarch64")]
 use crate::aarch64::assembler::{AssemblerARM64 as Asm, CompiledCode};
@@ -2673,7 +2674,7 @@ impl DynasmBackend {
         &mut self,
         inputargs: &[InputArgRc],
         ops: &[OpRc],
-    ) -> (Vec<OpRc>, Vec<GcRef>) {
+    ) -> (Vec<OpRc>, Vec<GcRef>, Rc<CompileArena>) {
         let num_inputs = inputargs.len() as u32;
         // rewrite.py assemble_loop mutates the same ResOperation objects.
         // `pos` and `descr` are interior-mutable, so the incoming `OpRc`
@@ -2691,11 +2692,14 @@ impl DynasmBackend {
         }
         // rewrite.py:489 parity: inject str_descr/unicode_descr for NEWSTR/NEWUNICODE
         inject_builtin_string_descrs(ops);
+        let arena = CompileArena::new();
         {
             let rewriter = self.gc_rewriter();
             use majit_gc::GcRewriter;
             // `RewriteState::const_int` emits fresh `ConstInt`s inline.
-            rewriter.rewrite_for_gc_with_constants(ops)
+            let (rewritten, gcrefs) =
+                rewriter.rewrite_for_gc_with_constants(ops, Rc::clone(&arena));
+            (rewritten, gcrefs, arena)
         }
     }
 
@@ -3381,7 +3385,7 @@ impl Backend for DynasmBackend {
         self.next_trace_id += 1;
         let header_pc = self.next_header_pc;
         // gc.py rewrite_assembler parity: run GC rewriter before regalloc.
-        let (prepared_ops, gcrefs) = self.prepare_ops_for_compile(inputargs, ops);
+        let (prepared_ops, gcrefs, _rewrite_arena) = self.prepare_ops_for_compile(inputargs, ops);
         let pinned_gcrefs = self.pin_rewrite_gcrefs(&gcrefs);
         if crate::trace_ops_diag_id() == Some(trace_id) {
             eprintln!(
@@ -3688,7 +3692,7 @@ impl Backend for DynasmBackend {
         self.next_trace_id += 1;
 
         let arglocs = Asm::rebuild_faillocs_from_descr(fail_descr, inputargs);
-        let (prepared_ops, gcrefs) = self.prepare_ops_for_compile(inputargs, ops);
+        let (prepared_ops, gcrefs, _rewrite_arena) = self.prepare_ops_for_compile(inputargs, ops);
         let pinned_gcrefs = self.pin_rewrite_gcrefs(&gcrefs);
         let trace_ops_diag = crate::trace_ops_diag_id() == Some(trace_id);
         if trace_ops_diag {

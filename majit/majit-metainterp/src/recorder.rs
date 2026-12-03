@@ -1850,7 +1850,7 @@ impl Trace {
             self.hold_const_ptr_index(index);
         }
         if r.is_none() || r.is_constant() {
-            return Operand::from_opref(r);
+            return Operand::from_opref_in(r, &self.arena);
         }
         if let OpRef::InputArgInt(_) | OpRef::InputArgFloat(_) | OpRef::InputArgRef(_) = r {
             if let Some(ia) = self.inputarg_at(r.raw()) {
@@ -3990,7 +3990,7 @@ mod tests {
             vable_boxes: vec![],
             vref_boxes: vec![],
         });
-        let env = crate::resume::SimpleBoxEnv::new();
+        let env = crate::resume::SimpleBoxEnv::new(majit_ir::CompileArena::new());
         let mut memo = crate::resume::ResumeDataLoopMemo::new();
         let first = rec
             .number_byte_snapshot(offset, &[], &mut memo, &env, -1)

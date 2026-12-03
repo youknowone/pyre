@@ -7794,8 +7794,8 @@ mod tests {
     use majit_ir::forwarding::bound_operand_from_opref;
     use majit_ir::operand::Operand;
     use majit_ir::{
-        GcRef, InputArg, Op, OpCode, OpRc, OpRef, Type, Value, make_array_descr_signed,
-        make_loop_target_descr,
+        CompileArena, GcRef, InputArg, Op, OpCode, OpRc, OpRef, Type, Value,
+        make_array_descr_signed, make_loop_target_descr,
     };
 
     use crate::regalloc::rebind_trace_arg_boxes;
@@ -7905,9 +7905,10 @@ mod tests {
         let mut backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
 
+        let arena = CompileArena::new();
         let malloc = OpRc::new(Op::new(
             OpCode::CallMallocNursery,
-            &[Operand::from_opref(OpRef::const_int(32))],
+            &[Operand::from_opref_in(OpRef::const_int(32), &arena)],
         ));
         malloc.pos().set(OpRef::ref_op(0));
 
@@ -7944,12 +7945,13 @@ mod tests {
     fn float_constant_loads_from_literal_pool() {
         let mut backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
+        let arena = CompileArena::new();
         let inputargs = vec![InputArg::new_float_rc(0)];
         let add = OpRc::new(Op::new(
             OpCode::FloatAdd,
             &[
                 bound_operand_from_opref(OpRef::input_arg_float(0)),
-                Operand::from_opref(OpRef::const_float(1.5)),
+                Operand::from_opref_in(OpRef::const_float(1.5), &arena),
             ],
         ));
         add.pos().set(OpRef::float_op(1));
@@ -7996,12 +7998,16 @@ mod tests {
         assert!(parked, "float bits must live in the machine data block");
     }
 
-    fn eval_breaker_poll_ops(word_addr: usize, first_pos: u32) -> (OpRc, OpRc, OpRc) {
+    fn eval_breaker_poll_ops(
+        word_addr: usize,
+        first_pos: u32,
+        arena: &CompileArena,
+    ) -> (OpRc, OpRc, OpRc) {
         let word = OpRc::new(Op::with_descr(
             OpCode::RawLoadI,
             &[
-                Operand::from_opref(OpRef::const_int(word_addr as i64)),
-                Operand::from_opref(OpRef::const_int(0)),
+                Operand::from_opref_in(OpRef::const_int(word_addr as i64), arena),
+                Operand::from_opref_in(OpRef::const_int(0), arena),
             ],
             make_array_descr_signed(0, 8, Type::Int, true),
         ));
@@ -8025,8 +8031,9 @@ mod tests {
         let mut backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
         let token = JitCellToken::new(trace_id as i64);
+        let arena = CompileArena::new();
 
-        let (word, armed, guard) = eval_breaker_poll_ops(word_addr, 0);
+        let (word, armed, guard) = eval_breaker_poll_ops(word_addr, 0, &arena);
 
         let finish = Op::new(OpCode::Finish, &[]);
         finish.pos().set(OpRef::void_op(3));
@@ -8092,7 +8099,8 @@ mod tests {
         label.pos().set(OpRef::void_op(0));
         label.setdescr(target_descr.clone());
 
-        let (word, armed, guard) = eval_breaker_poll_ops(word_addr, 1);
+        let arena = CompileArena::new();
+        let (word, armed, guard) = eval_breaker_poll_ops(word_addr, 1, &arena);
 
         let finish = Op::new(OpCode::Finish, &[]);
         finish.pos().set(OpRef::void_op(4));
@@ -8157,8 +8165,9 @@ mod tests {
             let label = Op::new(OpCode::Label, &[]);
             label.pos().set(OpRef::void_op(0));
             label.setdescr(target_descr.clone());
+            let arena = CompileArena::new();
             let (word, armed, guard) =
-                eval_breaker_poll_ops(Arc::as_ptr(&worker_test_word) as usize, 1);
+                eval_breaker_poll_ops(Arc::as_ptr(&worker_test_word) as usize, 1, &arena);
             let jump = Op::new(OpCode::Jump, &[]);
             jump.pos().set(OpRef::void_op(4));
             jump.setdescr(target_descr);

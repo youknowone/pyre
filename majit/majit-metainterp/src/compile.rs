@@ -22,7 +22,7 @@ use majit_backend::{Backend, BackendError, CompiledLoopToken, DeadFrame, JitCell
 use majit_ir::forwarding::ForwardingHost;
 use majit_ir::operand::Operand;
 use majit_ir::{
-    AccumInfo, Const, DescrRef, FailDescr, GcRef, GreenKey, GuardPendingFieldEntry,
+    AccumInfo, CompileArena, Const, DescrRef, FailDescr, GcRef, GreenKey, GuardPendingFieldEntry,
     HandleFailClass, InputArg, InputArgRc, Op, OpCode, OpRc, OpRef, RdVirtualInfo, Type, Value,
 };
 
@@ -619,6 +619,7 @@ pub fn patch_new_loop_to_load_virtualizable_fields(
     vable_array_lengths: &[usize],
     entry_prefix_len: usize,
     index_of_virtualizable: usize,
+    arena: &CompileArena,
 ) {
     // `compile.py:425-461` redirects each stripped entry inputarg at its own
     // `_forwarded` slot — `box.set_forwarded(extra_ops[-1])` — and `emit_op`
@@ -839,7 +840,7 @@ pub fn patch_new_loop_to_load_virtualizable_fields(
                 item_opcode,
                 &[
                     item_base.clone(),
-                    Operand::const_from_value(Value::Int(index as i64)),
+                    Operand::const_from_value_in(Value::Int(index as i64), arena),
                 ],
             );
             elem_op
@@ -1090,6 +1091,9 @@ pub fn compile_tmp_callback(
         })
         .collect();
     let num_inputs = inputargs.len() as u32;
+    // compile.py synthesizes a standalone tmp-callback loop; there is no
+    // pre-existing TreeLoop arena (`compile.py` `compile_tmp_callback`).
+    let arena = CompileArena::new();
     //
     // compile.py:
     //     k = jitdriver_sd.portal_runner_adr
@@ -1097,13 +1101,14 @@ pub fn compile_tmp_callback(
     //     callargs = [funcbox] + greenboxes + inputargs
     // ConstInt.__init__ — a fresh Const box per use.
     let mut callargs_box: Vec<Operand> = Vec::with_capacity(1 + greenboxes.len() + inputargs.len());
-    callargs_box.push(Operand::const_from_value(Value::Int(
-        jitdriver_sd.portal_runner_adr,
-    )));
+    callargs_box.push(Operand::const_from_value_in(
+        Value::Int(jitdriver_sd.portal_runner_adr),
+        &arena,
+    ));
     for gb in greenboxes.iter() {
         match *gb {
             Value::Void => panic!("compile_tmp_callback: void greenbox"),
-            value => callargs_box.push(Operand::const_from_value(value)),
+            value => callargs_box.push(Operand::const_from_value_in(value, &arena)),
         }
     }
     // Red args — bound to the inputarg objects themselves
@@ -1296,7 +1301,7 @@ mod tests {
     #[test]
     fn test_stamp_guard_descr_keeps_vable_array_out_of_frame_slots() {
         let mut memo = ResumeDataLoopMemo::new();
-        let mut env = SimpleBoxEnv::new();
+        let mut env = SimpleBoxEnv::new(CompileArena::new());
         env.types.insert(0, Type::Ref);
         env.types.insert(1, Type::Int);
 
@@ -1417,7 +1422,16 @@ mod tests {
         };
         let mut ops: Vec<majit_ir::OpRc> = vec![op0, op1, op2];
 
-        patch_new_loop_to_load_virtualizable_fields(&mut ops, &mut inputargs, &vinfo, &[], 1, 0);
+        let arena = CompileArena::new();
+        patch_new_loop_to_load_virtualizable_fields(
+            &mut ops,
+            &mut inputargs,
+            &vinfo,
+            &[],
+            1,
+            0,
+            &arena,
+        );
 
         assert_eq!(
             inputargs.iter().map(|a| a.opref()).collect::<Vec<_>>(),
@@ -1489,7 +1503,16 @@ mod tests {
                 .collect::<Vec<_>>(),
         )];
         let mut ops: Vec<majit_ir::OpRc> = ops.into_iter().map(OpRc::new).collect();
-        patch_new_loop_to_load_virtualizable_fields(&mut ops, &mut inputargs, &vinfo, &[2], 1, 0);
+        let arena = CompileArena::new();
+        patch_new_loop_to_load_virtualizable_fields(
+            &mut ops,
+            &mut inputargs,
+            &vinfo,
+            &[2],
+            1,
+            0,
+            &arena,
+        );
 
         assert_eq!(
             inputargs.iter().map(|a| a.opref()).collect::<Vec<_>>(),
@@ -1556,7 +1579,16 @@ mod tests {
             ],
         ))];
 
-        patch_new_loop_to_load_virtualizable_fields(&mut ops, &mut inputargs, &vinfo, &[1], 1, 0);
+        let arena = CompileArena::new();
+        patch_new_loop_to_load_virtualizable_fields(
+            &mut ops,
+            &mut inputargs,
+            &vinfo,
+            &[1],
+            1,
+            0,
+            &arena,
+        );
 
         assert_eq!(
             inputargs.iter().map(|a| a.opref()).collect::<Vec<_>>(),
@@ -1615,7 +1647,16 @@ mod tests {
         )];
         let mut ops: Vec<majit_ir::OpRc> = ops.into_iter().map(OpRc::new).collect();
 
-        patch_new_loop_to_load_virtualizable_fields(&mut ops, &mut inputargs, &vinfo, &[2], 2, 1);
+        let arena = CompileArena::new();
+        patch_new_loop_to_load_virtualizable_fields(
+            &mut ops,
+            &mut inputargs,
+            &vinfo,
+            &[2],
+            2,
+            1,
+            &arena,
+        );
 
         // The scalar at slot 0 survives the truncation alongside the
         // virtualizable; only the two array elements are reconstructed.

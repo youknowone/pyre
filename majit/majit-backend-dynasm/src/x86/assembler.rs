@@ -115,7 +115,8 @@ mod tests {
     use majit_ir::forwarding::bound_operand_from_opref;
     use majit_ir::operand::Operand;
     use majit_ir::{
-        GcRef, InputArg, Op, OpCode, OpRc, OpRef, Type, Value, make_array_descr_signed,
+        CompileArena, GcRef, InputArg, Op, OpCode, OpRc, OpRef, Type, Value,
+        make_array_descr_signed,
     };
 
     use crate::regalloc::rebind_trace_arg_boxes;
@@ -133,10 +134,11 @@ mod tests {
     fn malloc_nursery_result_does_not_grow_frame_depth() {
         let mut backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
+        let arena = CompileArena::new();
 
         let malloc = OpRc::new(Op::new(
             OpCode::CallMallocNursery,
-            &[Operand::from_opref(OpRef::const_int(32))],
+            &[Operand::from_opref_in(OpRef::const_int(32), &arena)],
         ));
         malloc.pos().set(OpRef::ref_op(0));
 
@@ -172,12 +174,13 @@ mod tests {
         let mut backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
         let token = JitCellToken::new(trace_id as i64);
+        let arena = CompileArena::new();
 
         let word = OpRc::new(Op::with_descr(
             OpCode::RawLoadI,
             &[
-                Operand::from_opref(OpRef::const_int(word_addr as i64)),
-                Operand::from_opref(OpRef::const_int(0)),
+                Operand::from_opref_in(OpRef::const_int(word_addr as i64), &arena),
+                Operand::from_opref_in(OpRef::const_int(0), &arena),
             ],
             make_array_descr_signed(0, 8, Type::Int, true),
         ));
@@ -247,12 +250,13 @@ mod tests {
     fn float_constant_loads_from_literal_pool() {
         let mut backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
+        let arena = CompileArena::new();
         let inputargs = vec![majit_ir::InputArg::new_float_rc(0)];
         let add = OpRc::new(Op::new(
             OpCode::FloatAdd,
             &[
                 majit_ir::forwarding::bound_operand_from_opref(OpRef::input_arg_float(0)),
-                Operand::from_opref(OpRef::const_float(1.5)),
+                Operand::from_opref_in(OpRef::const_float(1.5), &arena),
             ],
         ));
         add.pos().set(OpRef::float_op(1));
@@ -358,14 +362,19 @@ mod tests {
         );
         effect.can_collect = false;
 
+        let arena = CompileArena::new();
         let mut args = Vec::with_capacity(10);
-        args.push(Operand::from_opref(OpRef::const_int(
-            ninth as *const () as i64,
-        )));
+        args.push(Operand::from_opref_in(
+            OpRef::const_int(ninth as *const () as i64),
+            &arena,
+        ));
         for i in 0..8 {
-            args.push(Operand::from_opref(OpRef::const_float((i as f64) + 10.0)));
+            args.push(Operand::from_opref_in(
+                OpRef::const_float((i as f64) + 10.0),
+                &arena,
+            ));
         }
-        args.push(Operand::from_opref(OpRef::const_float(1.5)));
+        args.push(Operand::from_opref_in(OpRef::const_float(1.5), &arena));
 
         let call = OpRc::new(Op::new(OpCode::CallF, &args));
         call.pos().set(OpRef::float_op(0));
@@ -404,14 +413,15 @@ mod tests {
         let mut buf = [0u8; 8];
         let mut backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
+        let arena = CompileArena::new();
         let inputargs = vec![majit_ir::InputArg::new_ref_rc(0)];
         let store = OpRc::new(Op::new(
             OpCode::GcStore,
             &[
                 Operand::from_bound_inputarg(&inputargs[0]),
-                Operand::from_opref(OpRef::const_int(0)),
-                Operand::from_opref(OpRef::const_float(1.5)),
-                Operand::from_opref(OpRef::const_int(8)),
+                Operand::from_opref_in(OpRef::const_int(0), &arena),
+                Operand::from_opref_in(OpRef::const_float(1.5), &arena),
+                Operand::from_opref_in(OpRef::const_int(8), &arena),
             ],
         ));
         store.pos().set(OpRef::void_op(1));
@@ -444,14 +454,15 @@ mod tests {
     fn guard_fail_arg_float_box() {
         let mut backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
+        let arena = CompileArena::new();
         let same = OpRc::new(Op::new(
             OpCode::SameAsF,
-            &[Operand::from_opref(OpRef::const_float(1.5))],
+            &[Operand::from_opref_in(OpRef::const_float(1.5), &arena)],
         ));
         same.pos().set(OpRef::float_op(0));
         let armed = OpRc::new(Op::new(
             OpCode::IntIsTrue,
-            &[Operand::from_opref(OpRef::const_int(0))],
+            &[Operand::from_opref_in(OpRef::const_int(0), &arena)],
         ));
         armed.pos().set(OpRef::int_op(1));
         let guard = Op::new(OpCode::GuardTrue, &[Operand::from_bound_op(&armed)]);

@@ -5,6 +5,7 @@
 use indexmap::{IndexMap, IndexSet};
 use majit_ir::IndexMapExt;
 use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -5086,8 +5087,9 @@ mod longevity_last_usage_tests {
 
         const K0: i64 = 0x00ab_c123;
         const K1: i64 = 0x007e_57ed;
-        let c0 = Operand::const_(Const::Int(K0));
-        let c1 = Operand::const_(Const::Int(K1));
+        let arena = CompileArena::new();
+        let c0 = Operand::const_in(Const::Int(K0), &arena);
+        let c1 = Operand::const_in(Const::Int(K1), &arena);
 
         let (i0, b0) = ia(Type::Int, 0);
         let unused_add = mk_rc(OpCode::IntAdd, &[c0.clone(), c1.clone()], 1);
@@ -9692,14 +9694,16 @@ fn refresh_retained_constptrs(
     first_op: usize,
     constptrs: &[RetainedConstPtr],
     table: Option<&majit_gc::GcTable>,
+    arena: &CompileArena,
 ) -> Option<()> {
     for bound in constptrs {
         let Some(op) = bound.op.checked_sub(first_op).and_then(|i| ops.get(i)) else {
             continue;
         };
-        let fresh = majit_ir::operand::Operand::from_opref(OpRef::const_ptr(
-            table?.slot(bound.table_index),
-        ));
+        let fresh = majit_ir::operand::Operand::from_opref_in(
+            OpRef::const_ptr(table?.slot(bound.table_index)),
+            arena,
+        );
         match bound.at {
             ConstPtrUse::Arg(i) => op.args_slice_mut()[i] = fresh,
             ConstPtrUse::FailArg(i) => {
@@ -9870,6 +9874,7 @@ fn collect_merged_bridges(
     owner_ops: &[OpRc],
     owner: &JitCellToken,
     inherited_noexc: bool,
+    arena: &CompileArena,
 ) -> Option<Vec<MergedBridgePiece>> {
     // `guard_must_save_exception` used to make `merge_source_eligible` and
     // `ops_refuse_merge` drop every trace that contains `GuardNoException`.
@@ -9928,6 +9933,7 @@ fn collect_merged_bridges(
             0,
             &bridge_src.constptrs,
             bridge.gc_table.as_deref(),
+            arena,
         )?;
         pieces.push(MergedBridgePiece {
             source_guard_op: op_idx,
@@ -9958,6 +9964,7 @@ fn try_accept_family_member(
     owner: Arc<JitCellToken>,
     target_label_id: usize,
     members: &[FamilyMember],
+    arena: &CompileArena,
 ) -> Option<FamilyMember> {
     if std::ptr::eq(loop_token, &*owner) {
         return None;
@@ -9997,6 +10004,7 @@ fn try_accept_family_member(
             first_label,
             &src.constptrs,
             compiled.gc_table.as_deref(),
+            arena,
         )?;
         if ops_refuse_merge(&ops) {
             return None;
@@ -10004,7 +10012,7 @@ fn try_accept_family_member(
     }
     // `compiled` borrowed `owner`. Bridge collection needs `&owner` again.
     let invalidation_flag_ptr = token_invalidation_flag_ptr(&owner);
-    let bridges = collect_merged_bridges(&ops, &owner, false)?;
+    let bridges = collect_merged_bridges(&ops, &owner, false, arena)?;
     if bridges
         .iter()
         .any(|bridge| ops_refuse_merge(&bridge.ops) || !bridge_fail_arity_matches(&ops, bridge))
@@ -10065,6 +10073,7 @@ fn append_bridge_tree(
     pieces: &[MergedBridgePiece],
     owner: &JitCellToken,
     spliced: &mut Vec<usize>,
+    arena: &CompileArena,
 ) -> Option<()> {
     let mut appended = Vec::new();
     for bridge in pieces {
@@ -10083,7 +10092,8 @@ fn append_bridge_tree(
     while next < appended.len() {
         let (start, end, noexc_above) = appended[next];
         next += 1;
-        let Some(nested) = collect_merged_bridges(&combined[start..end], owner, noexc_above) else {
+        let Some(nested) = collect_merged_bridges(&combined[start..end], owner, noexc_above, arena)
+        else {
             continue;
         };
         for bridge in &nested {
@@ -10150,11 +10160,17 @@ fn prepare_merged_recompile(
             direct,
         )
     };
-    let pieces = collect_merged_bridges(&loop_ops, token, false)?;
+    let pieces = collect_merged_bridges(&loop_ops, token, false, arena)?;
     if pieces.is_empty() {
         return None;
     }
-    refresh_retained_constptrs(&loop_ops, 0, &loop_constptrs, loop_gc_table.as_deref())?;
+    refresh_retained_constptrs(
+        &loop_ops,
+        0,
+        &loop_constptrs,
+        loop_gc_table.as_deref(),
+        arena,
+    )?;
     if ops_refuse_merge(&loop_ops) {
         return None;
     }
@@ -10191,7 +10207,7 @@ fn prepare_merged_recompile(
         let Ok(owner) = handle.downcast::<JitCellToken>() else {
             continue;
         };
-        let Some(member) = try_accept_family_member(token, owner, id, &members) else {
+        let Some(member) = try_accept_family_member(token, owner, id, &members, arena) else {
             continue;
         };
         push_label_ids(&member.ops, &mut family_labels);
@@ -10214,6 +10230,7 @@ fn prepare_merged_recompile(
         &pieces,
         token,
         &mut spliced,
+        arena,
     )?;
     for member in &members {
         let input_map = member_input_map(&member.entry_args, &mut next_raw, arena);
@@ -10234,6 +10251,7 @@ fn prepare_merged_recompile(
             &member.bridges,
             &member.token,
             &mut spliced,
+            arena,
         )?;
     }
     // The recompile exists to splice the bridge just attached. A source
@@ -11779,20 +11797,23 @@ impl CraneliftBackend {
         &mut self,
         inputargs: &[InputArgRc],
         ops: &[OpRc],
-    ) -> (Vec<OpRc>, Vec<GcRef>) {
+    ) -> (Vec<OpRc>, Vec<GcRef>, Rc<CompileArena>) {
         // rewrite.py assemble_loop mutates the same ResOperation objects.
         normalize_ops_for_codegen_simple(inputargs, ops);
         inject_builtin_string_descrs(ops);
+        let arena = CompileArena::new();
         #[cfg(test)]
         if self.skip_gc_rewrite {
-            return (ops.to_vec(), vec![]);
+            return (ops.to_vec(), vec![], arena);
         }
         {
             let rewriter = self.gc_rewriter();
             // `RewriteState::const_int` emits fresh `ConstInt`s inline.
             // The rewriter emits `OpRc` producers whose consumers' args
             // point at them.
-            rewriter.rewrite_for_gc_with_constants(ops)
+            let (rewritten, gcrefs) =
+                rewriter.rewrite_for_gc_with_constants(ops, Rc::clone(&arena));
+            (rewritten, gcrefs, arena)
         }
     }
 
@@ -11805,6 +11826,7 @@ impl CraneliftBackend {
         inputargs: &[InputArgRc],
         ops: &[OpRc],
         segments: &[MergeSegment],
+        arena: Rc<CompileArena>,
     ) -> Result<(Vec<OpRc>, Vec<GcRef>, Vec<usize>), BackendError> {
         normalize_ops_for_codegen_simple(inputargs, ops);
         inject_builtin_string_descrs(ops);
@@ -11821,7 +11843,7 @@ impl CraneliftBackend {
         }
         parts.push(&ops[cursor..]);
         let rewriter = self.gc_rewriter();
-        let Some((rewritten, gcrefs)) = rewriter.rewrite_for_gc_segments(&parts) else {
+        let Some((rewritten, gcrefs)) = rewriter.rewrite_for_gc_segments(&parts, arena) else {
             return Err(BackendError::CompilationFailed(
                 "gc rewriter has no segmented rewrite".into(),
             ));
@@ -12184,20 +12206,31 @@ impl CraneliftBackend {
         is_bridge: bool,
         merge: Option<&MergePlan>,
         bridge_source_slots: Option<Vec<usize>>,
+        merge_arena: Option<Rc<CompileArena>>,
     ) -> Result<CompiledLoop, BackendError> {
         let mut merge_segment_buf: Vec<MergeSegment> =
             merge.map(|plan| plan.segments.clone()).unwrap_or_default();
         validate_call_assembler_rewrite_prereqs(ops)?;
+        let rewrite_arena;
         let (owner_prepared, gcrefs) = if merge_segment_buf.is_empty() {
-            self.prepare_ops_for_compile(inputargs, ops)
+            let (prepared, gcrefs, arena) = self.prepare_ops_for_compile(inputargs, ops);
+            rewrite_arena = arena;
+            (prepared, gcrefs)
         } else {
-            let (prepared, gcrefs, starts) =
-                self.prepare_merged_ops_for_compile(inputargs, ops, &merge_segment_buf)?;
+            let arena = merge_arena.unwrap_or_else(CompileArena::new);
+            let (prepared, gcrefs, starts) = self.prepare_merged_ops_for_compile(
+                inputargs,
+                ops,
+                &merge_segment_buf,
+                Rc::clone(&arena),
+            )?;
+            rewrite_arena = arena;
             for (segment, start) in merge_segment_buf.iter_mut().zip(starts) {
                 segment.start_op = start;
             }
             (prepared, gcrefs)
         };
+        let _keep_rewrite_arena = rewrite_arena;
         let ops = owner_prepared.as_slice();
         let source_guard_ops = resolve_merged_source_guards(ops, &merge_segment_buf)?;
         let merge_segments: &[MergeSegment] = &merge_segment_buf;
@@ -21624,9 +21657,15 @@ impl CraneliftBackend {
             return;
         };
         let flag_ptr = Arc::as_ptr(&token.invalidated) as *const AtomicBool as usize;
-        let Ok(mut merged) =
-            self.do_compile(&inputargs, &ops, Some(flag_ptr), false, Some(&plan), None)
-        else {
+        let Ok(mut merged) = self.do_compile(
+            &inputargs,
+            &ops,
+            Some(flag_ptr),
+            false,
+            Some(&plan),
+            None,
+            Some(Rc::clone(&arena)),
+        ) else {
             return;
         };
         // Keep `member_input_map` producers alive through `do_compile`.
@@ -21888,7 +21927,8 @@ impl majit_backend::Backend for CraneliftBackend {
         // would never define.
         let merge_source =
             merge_source_eligible(ops).then(|| retained_merge_source(inputargs, ops));
-        let mut compiled = self.do_compile(inputargs, ops, Some(flag_ptr), false, None, None)?;
+        let mut compiled =
+            self.do_compile(inputargs, ops, Some(flag_ptr), false, None, None, None)?;
         compiled.merge_source = merge_source.and_then(|source| {
             finish_merge_source(source, compiled.trace_id, compiled.gc_table.as_deref())
         });
@@ -22056,6 +22096,7 @@ impl majit_backend::Backend for CraneliftBackend {
             true,
             None,
             Some(bridge_source_slots),
+            None,
         );
         let mut compiled = compiled?;
         let merge_source = merge_source.and_then(|source| {
@@ -28458,11 +28499,13 @@ mod tests {
         ovf.pos().set(OpRef::void_op(11));
         ovf.set_fail_arg_types(vec![Type::Int]);
         ovf.setfailargs(smallvec::smallvec![rb(OpRef::input_arg_int(0))]);
+        let arena = CompileArena::new();
         let debug = Op::new(
             OpCode::DebugMergePoint,
-            &[majit_ir::operand::Operand::from_opref(OpRef::const_ptr(
-                majit_ir::GcRef(0x3e5d_f0dc),
-            ))],
+            &[majit_ir::operand::Operand::from_opref_in(
+                OpRef::const_ptr(majit_ir::GcRef(0x3e5d_f0dc)),
+                &arena,
+            )],
         );
         debug.pos().set(OpRef::void_op(12));
         let inputargs = vec![InputArg::new_int_rc(0)];
@@ -28535,11 +28578,13 @@ mod tests {
         let label = make_label_descr(23);
         let exit_descr = mk_test_resume_guard_descr(vec![Type::Int]);
         let hot_descr = mk_test_resume_guard_descr(vec![Type::Int]);
+        let arena = CompileArena::new();
         let debug = Op::new(
             OpCode::DebugMergePoint,
-            &[majit_ir::operand::Operand::from_opref(OpRef::const_ptr(
-                majit_ir::GcRef(0x3e5d_f0dc),
-            ))],
+            &[majit_ir::operand::Operand::from_opref_in(
+                OpRef::const_ptr(majit_ir::GcRef(0x3e5d_f0dc)),
+                &arena,
+            )],
         );
         debug.pos().set(OpRef::void_op(12));
         let inputargs = vec![InputArg::new_int_rc(0)];
@@ -28771,12 +28816,14 @@ mod tests {
     fn retained_constptr_reads_its_gc_table_slot() {
         let _const_ptr_guard = const_ptr_gc_test_guard();
         let ptr = majit_ir::GcRef(0x93_0000_A000);
+        let arena = CompileArena::new();
         let const_op = |opcode| {
             OpRc::new(Op::new(
                 opcode,
-                &[majit_ir::operand::Operand::from_opref(OpRef::const_ptr(
-                    ptr,
-                ))],
+                &[majit_ir::operand::Operand::from_opref_in(
+                    OpRef::const_ptr(ptr),
+                    &arena,
+                )],
             ))
         };
         for opcode in [OpCode::DebugMergePoint, OpCode::JitDebug] {
@@ -28805,7 +28852,10 @@ mod tests {
         };
         majit_ir::const_ptr_table::set_slot(index, majit_ir::GcRef(0x93_0000_C000));
         let ops = snapshot_ops(std::slice::from_ref(&used));
-        assert!(refresh_retained_constptrs(&ops, 0, &bound, Some(table.as_ref())).is_some());
+        let arena = CompileArena::new();
+        assert!(
+            refresh_retained_constptrs(&ops, 0, &bound, Some(table.as_ref()), &arena).is_some()
+        );
         assert_eq!(ops[0].arg(0).const_value(), Some(majit_ir::Value::Ref(ptr)));
     }
 
@@ -28825,11 +28875,13 @@ mod tests {
         // `gc_is_young_object` (ACTIVE_GC_IS_YOUNG_OBJECT / gc_sync) reports
         // the nursery object young and `const_ptr_table` queues the slot.
         let _backend = backend_with_gc(gc);
+        let arena = CompileArena::new();
         let used = OpRc::new(Op::new(
             OpCode::SameAsR,
-            &[majit_ir::operand::Operand::from_opref(OpRef::const_ptr(
-                root,
-            ))],
+            &[majit_ir::operand::Operand::from_opref_in(
+                OpRef::const_ptr(root),
+                &arena,
+            )],
         ));
         with_cranelift_gc_required(|gc| gc.collect_nursery());
         let moved = table.slot(0);

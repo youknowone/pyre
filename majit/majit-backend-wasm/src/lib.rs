@@ -56,6 +56,7 @@ mod glue;
 use parking_lot::Mutex;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
@@ -780,7 +781,7 @@ use failguard::{
 };
 use majit_backend::{AsmInfo, BackendError, DeadFrame, JitCellToken};
 use majit_gc::GcAllocator;
-use majit_ir::{FailDescr, GcRef, InputArgRc, Op, OpRc, Value};
+use majit_ir::{CompileArena, FailDescr, GcRef, InputArgRc, Op, OpRc, Value};
 
 /// A pending guard that has no dispatch cell (host build, or no cell array)
 /// still carries a non-zero `adr_jump_offset`, because 0 means "patched"
@@ -2547,14 +2548,17 @@ pub fn gc_rewriter() -> majit_gc::rewrite::GcRewriterImpl {
 /// The `Vec<OpRc>` keeps every producer the cloned `Op` inners' args name
 /// (`Operand` holds no count; dynasm/cranelift keep the rewritten `OpRc`s).
 #[doc(hidden)]
-pub fn rewrite_ops_for_gc(ops: Vec<Op>) -> (Vec<Op>, Vec<OpRc>, Option<Arc<majit_gc::GcTable>>) {
+pub fn rewrite_ops_for_gc(
+    ops: Vec<Op>,
+    arena: Rc<CompileArena>,
+) -> (Vec<Op>, Vec<OpRc>, Option<Arc<majit_gc::GcTable>>) {
     let mut rewriter = gc_rewriter();
     rewriter.call_assembler_callee_locs = Some(Box::new(|ltd| {
         ltd.token_handle_any()
             .and_then(|any| any.downcast_ref::<std::sync::Arc<JitCellToken>>())
             .and_then(|tok| ca_locs_from_token(tok))
     }));
-    rewrite_ops_for_gc_with(&rewriter, ops)
+    rewrite_ops_for_gc_with(&rewriter, ops, arena)
 }
 
 /// [`rewrite_ops_for_gc`] with an explicit rewriter (tests that need
@@ -2563,6 +2567,7 @@ pub fn rewrite_ops_for_gc(ops: Vec<Op>) -> (Vec<Op>, Vec<OpRc>, Option<Arc<majit
 pub fn rewrite_ops_for_gc_with(
     rewriter: &majit_gc::rewrite::GcRewriterImpl,
     ops: Vec<Op>,
+    arena: Rc<CompileArena>,
 ) -> (Vec<Op>, Vec<OpRc>, Option<Arc<majit_gc::GcTable>>) {
     use majit_gc::GcRewriter;
     // rewrite.py `gen_malloc_str` parity: inject str_descr/unicode_descr for
@@ -2574,7 +2579,7 @@ pub fn rewrite_ops_for_gc_with(
     let boxed: Vec<majit_ir::OpRc> = ops.into_iter().map(majit_ir::OpRc::new).collect();
     // `RewriteState::const_int` emits fresh `ConstInt`s inline.
     // ZeroArray scales are `st.const_int`.
-    let (rewritten, gcrefs) = rewriter.rewrite_for_gc_with_constants(&boxed);
+    let (rewritten, gcrefs) = rewriter.rewrite_for_gc_with_constants(&boxed, arena);
     let (ops, mut keep) = codegen::ops_with_arg_keepalive(rewritten);
     keep.extend(boxed);
     let table = (!gcrefs.is_empty()).then(|| majit_gc::GcTable::from_gcrefs(&gcrefs));
@@ -3795,8 +3800,9 @@ impl WasmBackend {
     fn rewrite_ops_for_gc(
         &mut self,
         ops: Vec<Op>,
+        arena: Rc<CompileArena>,
     ) -> (Vec<Op>, Vec<OpRc>, Option<Arc<majit_gc::GcTable>>) {
-        crate::rewrite_ops_for_gc(ops)
+        crate::rewrite_ops_for_gc(ops, arena)
     }
     /// `x86/assembler.py` `gcreftracers.append(tracer)` — keep the
     /// per-loop table alive for as long as the compiled trace that bakes its
@@ -5479,8 +5485,9 @@ impl majit_backend::Backend for WasmBackend {
         if let Some(clt) = token.compiled_loop_token() {
             majit_backend::record_compiled_loop_token(&self.cpu_tracker, &clt);
         }
+        let arena = CompileArena::new();
         let mut ops_owned: Vec<Op> = normalize_ops_for_codegen(inputargs, ops);
-        codegen::materialize_unbound_label_args(inputargs, &mut ops_owned);
+        codegen::materialize_unbound_label_args(inputargs, &mut ops_owned, &arena);
         // Locs are read by `rewrite_ops_for_gc`. An entry bridge's tail
         // offsets depend only on the target's prefix and `frame_bytes`, which
         // `extend` keeps even when the post-rewrite slot count is larger.
@@ -5510,7 +5517,8 @@ impl majit_backend::Backend for WasmBackend {
             diag_bump(25);
             return decline_compile_loop(BackendError::Unsupported(reason));
         }
-        let (ops_owned, rewrite_keep, gc_table) = self.rewrite_ops_for_gc(ops_owned);
+        let (ops_owned, rewrite_keep, gc_table) =
+            self.rewrite_ops_for_gc(ops_owned, Rc::clone(&arena));
         let gc_table_base = gc_table.as_ref().map_or(0, |t| t.base_addr() as u32);
         let ops: &[Op] = &ops_owned;
         // Freeze this token's generated frame layout before CA resolution.  A
@@ -5656,6 +5664,7 @@ impl majit_backend::Backend for WasmBackend {
                     ..codegen::CaParams::default()
                 },
             ),
+            arena,
         };
         // `assembler.py` `_check_frame_depth`: a loop can run on a JITFRAME
         // another trace allocated (CALL_ASSEMBLER, a JUMP, a re-emitted
@@ -6016,6 +6025,7 @@ impl majit_backend::Backend for WasmBackend {
         // positional slot `k`, independently of the bridge value id, so no
         // extra recovery layout is needed. `descr_owning_jct` names the
         // source loop (`compile.py do_compile_bridge` / `assemble_bridge`).
+        let arena = CompileArena::new();
         let ops_owned: Vec<Op> = normalize_ops_for_codegen(inputargs, ops);
         if let Some(reason) = missing_call_assembler_locs(&ops_owned) {
             diag_bump(1);
@@ -6024,7 +6034,8 @@ impl majit_backend::Backend for WasmBackend {
             return Err(BackendError::CompilationFailed(reason));
         }
         // A bridge gets its own table, like `compile_loop`'s.
-        let (ops_owned, rewrite_keep, gc_table) = self.rewrite_ops_for_gc(ops_owned);
+        let (ops_owned, rewrite_keep, gc_table) =
+            self.rewrite_ops_for_gc(ops_owned, Rc::clone(&arena));
         let gc_table_base = gc_table.as_ref().map_or(0, |t| t.base_addr() as u32);
         let ops: &[Op] = &ops_owned;
         diag_bump(0); // compile_bridge entered
@@ -6606,6 +6617,7 @@ impl majit_backend::Backend for WasmBackend {
                             arg_inputargs: codegen::arg_inputargs(&ops_owned),
                             gc_table_base,
                             gc_const_keys: gc_const_keys_of(gc_table.as_deref()),
+                            arena: Rc::clone(&arena),
                         };
                         if self.install_inline_region(&owner, region) {
                             self.trace_counter += 1;
@@ -6713,6 +6725,7 @@ impl majit_backend::Backend for WasmBackend {
                 arg_inputargs: codegen::arg_inputargs(&ops_owned),
                 gc_table_base,
                 gc_const_keys: gc_const_keys_of(gc_table.as_deref()),
+                arena: Rc::clone(&arena),
             };
             // The owner's size prices this merge alone.
             let owner_module_bytes =
@@ -6755,6 +6768,7 @@ impl majit_backend::Backend for WasmBackend {
             external_jump_wide_slot,
             frame: source_frame,
             ca: ca_params,
+            arena,
         };
         // `assembler.py` `_assemble` takes `max(frame_depth, target jfi_frame_depth)`.
         // `assemble_bridge` always emits `_check_frame_depth` and
@@ -7690,6 +7704,7 @@ mod tests {
                 arg_inputargs: Vec::new(),
                 gc_table_base: 0,
                 gc_const_keys: Vec::new(),
+                arena: CompileArena::new(),
             },
             remap: None,
             retry_on_sibling: false,
@@ -8935,6 +8950,7 @@ mod tests {
             external_jump_key: 0,
             frame: codegen::FrameGeometry::compact(5, 2, 0, 0),
             ca: codegen::CaParams::default(),
+            arena: CompileArena::new(),
         }
     }
 
@@ -8959,9 +8975,10 @@ mod tests {
         inputargs: &[InputArgRc],
         ops: &[OpRc],
     ) -> (Vec<Op>, Vec<OpRc>, Option<Arc<majit_gc::GcTable>>) {
+        let arena = CompileArena::new();
         let mut ops_owned = normalize_ops_for_codegen(inputargs, ops);
-        codegen::materialize_unbound_label_args(inputargs, &mut ops_owned);
-        backend.rewrite_ops_for_gc(ops_owned)
+        codegen::materialize_unbound_label_args(inputargs, &mut ops_owned, &arena);
+        backend.rewrite_ops_for_gc(ops_owned, arena)
     }
 
     /// Adjacent `New`s merge into `CallMallocNursery` + `NurseryPtrIncrement`.

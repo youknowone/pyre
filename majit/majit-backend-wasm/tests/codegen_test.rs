@@ -35,7 +35,8 @@ use majit_backend_wasm::codegen;
 use majit_backend_wasm::{gc_rewriter, rewrite_ops_for_gc_with};
 use majit_ir::operand::Operand;
 use majit_ir::{
-    EffectInfo, InputArg, InputArgRc, Op, OpCode, OpRc, OpRef, RuntimeHelperKind, Type,
+    CompileArena, EffectInfo, InputArg, InputArgRc, Op, OpCode, OpRc, OpRef, RuntimeHelperKind,
+    Type,
 };
 use smallvec::smallvec;
 use wasmi::{Engine, Linker, Memory, MemoryType, Module, Store, Table, TableType, Val, ValType};
@@ -794,6 +795,7 @@ fn rewrite_ops_for_gc(
     nursery: Option<&codegen::NurseryAllocParams>,
     alloc: &codegen::AllocHelpers,
     wb: &codegen::WriteBarrierHelpers,
+    arena: std::rc::Rc<CompileArena>,
 ) -> (Vec<Op>, Vec<OpRc>) {
     let ops = fold_same_as_replacements(ops);
     let mut rewriter = gc_rewriter();
@@ -825,7 +827,7 @@ fn rewrite_ops_for_gc(
         rewriter.nursery_free_addr = 0;
         rewriter.nursery_top_addr = 0;
     }
-    let (ops, keep, _table) = rewrite_ops_for_gc_with(&rewriter, ops);
+    let (ops, keep, _table) = rewrite_ops_for_gc_with(&rewriter, ops, arena);
     (ops, keep)
 }
 
@@ -851,8 +853,14 @@ fn rewrite_module_inputs(mut inputs: codegen::ModuleBuildInputs) -> codegen::Mod
             .any(|region| ops_need_gc_rewrite(&region.ops))
     {
         let nursery = inputs.nursery.clone();
-        let (ops, keep) =
-            rewrite_ops_for_gc(inputs.ops, nursery.as_ref(), &inputs.alloc, &inputs.wb);
+        let arena = std::rc::Rc::clone(&inputs.arena);
+        let (ops, keep) = rewrite_ops_for_gc(
+            inputs.ops,
+            nursery.as_ref(),
+            &inputs.alloc,
+            &inputs.wb,
+            std::rc::Rc::clone(&arena),
+        );
         inputs.ops = ops;
         inputs.arg_producers = keep;
         for region in &mut inputs.inlined_bridges {
@@ -861,9 +869,11 @@ fn rewrite_module_inputs(mut inputs: codegen::ModuleBuildInputs) -> codegen::Mod
                 nursery.as_ref(),
                 &inputs.alloc,
                 &inputs.wb,
+                std::rc::Rc::clone(&arena),
             );
             region.ops = ops;
             region.arg_producers = keep;
+            region.arena = std::rc::Rc::clone(&arena);
         }
         let value_slots = codegen::frame_value_slots(&inputs.inputargs, &inputs.ops)
             .max(inputs.frame.value_slots);
@@ -901,7 +911,10 @@ fn make_op(opcode: OpCode, args: &[OpRef], pos: OpRef) -> Op {
 
 use majit_ir::forwarding::bound_operand_from_opref as rb;
 
-fn rewrite_frontend_ops(inputargs: &[InputArgRc], ops: Vec<Op>) -> (Vec<Op>, Vec<OpRc>) {
+fn rewrite_frontend_ops(
+    inputargs: &[InputArgRc],
+    ops: Vec<Op>,
+) -> (Vec<Op>, Vec<OpRc>, std::rc::Rc<CompileArena>) {
     rewrite_frontend_ops_with_gc(inputargs, ops, majit_gc::collector::MiniMarkGC::new())
 }
 
@@ -912,7 +925,7 @@ fn rewrite_frontend_ops_with_gc(
     inputargs: &[InputArgRc],
     mut ops: Vec<Op>,
     mut gc: majit_gc::collector::MiniMarkGC,
-) -> (Vec<Op>, Vec<OpRc>) {
+) -> (Vec<Op>, Vec<OpRc>, std::rc::Rc<CompileArena>) {
     let num_inputs = inputargs.len() as u32;
     for (op_idx, op) in ops.iter().enumerate() {
         if op.result_type() != Type::Void && op.pos().get().is_none() {
@@ -922,12 +935,14 @@ fn rewrite_frontend_ops_with_gc(
             ));
         }
     }
-    codegen::materialize_unbound_label_args(inputargs, &mut ops);
+    let arena = CompileArena::new();
+    codegen::materialize_unbound_label_args(inputargs, &mut ops, &arena);
     let mut backend = majit_backend_wasm::WasmBackend::new();
     gc.register_type(majit_gc::TypeInfo::simple(16));
     backend.set_gc_allocator(Box::new(gc));
-    let (ops, keep, _table) = majit_backend_wasm::rewrite_ops_for_gc(ops);
-    (ops, keep)
+    let (ops, keep, _table) =
+        majit_backend_wasm::rewrite_ops_for_gc(ops, std::rc::Rc::clone(&arena));
+    (ops, keep, arena)
 }
 
 fn make_guard(opcode: OpCode, args: &[OpRef], fail_args: &[OpRef]) -> Op {
@@ -1010,6 +1025,7 @@ fn build_module_with_ca(
         external_jump_key: 0,
         frame,
         ca,
+        arena: CompileArena::new(),
     };
     let (bytes, guards, _, _) = codegen::build_wasm_module(&rewrite_module_inputs(inputs))
         .expect("wasm codegen should succeed");
@@ -1243,6 +1259,7 @@ fn unbound_read_without_a_producer_declines() {
         external_jump_key: 0,
         frame: codegen::FrameGeometry::fixed(),
         ca: codegen::CaParams::default(),
+        arena: CompileArena::new(),
     };
     let error = match codegen::build_wasm_module(&inputs) {
         Ok(_) => panic!("a read with no producer and no pool entry must decline"),
@@ -1365,6 +1382,7 @@ fn build_module_with_write_barrier_target(
         // GUARD_VALUE counter slot `normal_frame_value_slots` always reserves.
         frame: codegen::FrameGeometry::compact(5, 2, 0, codegen::frame_force_slots(inputargs, ops)),
         ca: codegen::CaParams::default(),
+        arena: CompileArena::new(),
     };
     let (bytes, _, _, _) = codegen::build_wasm_module(&rewrite_module_inputs(inputs))
         .expect("wasm codegen should succeed");
@@ -1405,6 +1423,7 @@ fn build_module_with_gc_table(
         external_jump_key: 0,
         frame: codegen::FrameGeometry::compact(5, 2, 0, codegen::frame_force_slots(inputargs, ops)),
         ca: codegen::CaParams::default(),
+        arena: CompileArena::new(),
     };
     let (bytes, _, _, _) =
         codegen::build_wasm_module(&inputs).expect("wasm codegen should succeed");
@@ -1469,6 +1488,7 @@ fn module_with_collecting_calls(call_count: usize) -> Vec<u8> {
         external_jump_key: 0,
         frame: codegen::FrameGeometry::compact(5, 2, 0, force_slots),
         ca,
+        arena: CompileArena::new(),
     };
     let (bytes, _, _, _) = codegen::build_wasm_module(&rewrite_module_inputs(inputs))
         .expect("wasm codegen should succeed");
@@ -1634,6 +1654,7 @@ fn guard_exit_module(guard_count: usize, ref_fail: bool, exit_table_base: u32) -
         external_jump_key: 0,
         frame: codegen::FrameGeometry::compact(8, 4, 0, 0),
         ca,
+        arena: CompileArena::new(),
     };
     let (bytes, _, _, _) = codegen::build_wasm_module(&rewrite_module_inputs(inputs))
         .expect("wasm codegen should succeed");
@@ -2297,6 +2318,7 @@ fn test_cold_guard_recovery_preserves_nonzero_base_and_typed_bits() {
         external_jump_key: 0,
         frame: codegen::FrameGeometry::fixed(),
         ca: codegen::CaParams::default(),
+        arena: CompileArena::new(),
     };
     let (bytes, guards, _, _) =
         codegen::build_wasm_module(&inputs).expect("wasm codegen should succeed");
@@ -2553,6 +2575,7 @@ fn inline_region_inputs(
         external_jump_key: 0,
         frame: codegen::FrameGeometry::fixed(),
         ca: codegen::CaParams::default(),
+        arena: CompileArena::new(),
     }
 }
 
@@ -2579,6 +2602,7 @@ fn inlined_bridge_without_owner_loop_label_declines() {
             arg_inputargs: Vec::new(),
             gc_table_base: 0,
             gc_const_keys: Vec::new(),
+            arena: CompileArena::new(),
         }],
     );
 
@@ -2718,6 +2742,7 @@ fn inlined_bridge_carrying_an_unarmed_call_assembler_declines() {
                 ops: region_ops,
                 gc_table_base: 0,
                 gc_const_keys: Vec::new(),
+                arena: CompileArena::new(),
             }],
             vtable_offset: Some(0),
             classptr_to_typeid: HashMap::new(),
@@ -2740,6 +2765,7 @@ fn inlined_bridge_carrying_an_unarmed_call_assembler_declines() {
             external_jump_key: 0,
             frame: codegen::FrameGeometry::fixed(),
             ca,
+            arena: CompileArena::new(),
         };
         codegen::build_wasm_module(&inputs).map(|(bytes, _, _, _)| bytes)
     }
@@ -2884,6 +2910,7 @@ fn call_assembler_accepts_float_and_void_result_locals() {
                 ca_reload_caller_fn_ptr: 5,
                 ..codegen::CaParams::default()
             },
+            arena: CompileArena::new(),
         };
         codegen::build_wasm_module(&inputs)
             .expect("Float/Void CALL_ASSEMBLER should compile")
@@ -2983,6 +3010,7 @@ fn call_assembler_inlines_malloc_cond_varsize_frame() {
             }),
             ..codegen::CaParams::default()
         },
+        arena: CompileArena::new(),
     };
     let bytes = codegen::build_wasm_module(&inputs)
         .expect("inline CA frame alloc should compile")
@@ -3056,6 +3084,7 @@ fn entry_prologue_does_not_null_unmarked_home_padding() {
             home_gcmap_ptr: 0x1000,
             ..codegen::CaParams::default()
         },
+        arena: CompileArena::new(),
     };
     let bytes = codegen::build_wasm_module(&inputs)
         .expect("frozen-home entry prologue should compile")
@@ -3161,6 +3190,7 @@ fn call_assembler_pop_reads_callee_gnf2_from_snapshot() {
                 }),
                 ..codegen::CaParams::default()
             },
+            arena: CompileArena::new(),
         };
         codegen::build_wasm_module(&inputs)
             .expect("inline CA pop should compile")
@@ -3330,6 +3360,7 @@ fn inlined_bridge_emission_is_independent_of_the_regions_own_numbering() {
                 ops: region_ops,
                 gc_table_base: 0,
                 gc_const_keys: Vec::new(),
+                arena: CompileArena::new(),
             }],
             vtable_offset: Some(0),
             classptr_to_typeid: HashMap::new(),
@@ -3352,6 +3383,7 @@ fn inlined_bridge_emission_is_independent_of_the_regions_own_numbering() {
             external_jump_key: 0,
             frame: codegen::FrameGeometry::fixed(),
             ca: codegen::CaParams::default(),
+            arena: CompileArena::new(),
         };
         codegen::build_wasm_module(&inputs).map(|(bytes, _, _, _)| bytes)
     }
@@ -3518,6 +3550,7 @@ fn label_ref_phi_without_a_producer_declines() {
         external_jump_key: 0,
         frame: codegen::FrameGeometry::fixed(),
         ca: codegen::CaParams::default(),
+        arena: CompileArena::new(),
     };
     let error = match codegen::build_wasm_module(&inputs) {
         Ok(_) => panic!("an unbound LABEL Ref must not compile as a null local"),
@@ -3594,6 +3627,7 @@ fn compute_home_gcmap_simple_loop_is_valid() {
         external_jump_key: 0,
         frame,
         ca,
+        arena: CompileArena::new(),
     };
     let (bytes, _, _, _) =
         codegen::build_wasm_module(&inputs).expect("compute_home_gcmap loop should build");
@@ -3666,6 +3700,7 @@ fn home_gcmap_union_call_validates_on_a_reload_only_residual_family() {
         external_jump_key: 0,
         frame,
         ca,
+        arena: CompileArena::new(),
     };
     let (bytes, _, _, _) = codegen::build_wasm_module(&inputs)
         .expect("reload-only residual family must declare arity 2 for union");
@@ -3743,6 +3778,7 @@ fn home_gcmap_publish_pointer_eq_guards_the_union_call() {
         external_jump_key: 0,
         frame,
         ca,
+        arena: CompileArena::new(),
     };
     let (bytes, _, _, _) = codegen::build_wasm_module(&inputs)
         .expect("cover-check publish must still declare the union residual");
@@ -3817,6 +3853,7 @@ fn reemit_nulls_grown_label_homes_and_builds() {
         external_jump_key: 0,
         frame,
         ca,
+        arena: CompileArena::new(),
     };
     let (bytes, _, _, used_labels) =
         codegen::build_wasm_module(&inputs).expect("re-emission grown LABEL tail should build");
@@ -3880,6 +3917,7 @@ fn label_arg_import_hole_is_not_an_unbound_read() {
         external_jump_key: 0,
         frame,
         ca,
+        arena: CompileArena::new(),
     };
     let (bytes, _, _, _) = codegen::build_wasm_module(&inputs)
         .expect("stale LABEL import hole must not decline the module");
@@ -3922,6 +3960,7 @@ fn unbound_non_label_read_of_import_hole_is_declined() {
         external_jump_key: 0,
         frame: codegen::FrameGeometry::compact(16, 8, 0, 0),
         ca: codegen::CaParams::default(),
+        arena: CompileArena::new(),
     }) {
         Err(err) => err,
         Ok(_) => panic!("a real read of the hole must still decline"),
@@ -3967,7 +4006,8 @@ fn test_folded_producer_ref_is_interned() {
     let ops = vec![same, Op::new(OpCode::Finish, &[rb(OpRef::ref_op(1))])];
     // `compile_loop` rewrite intern runs this pass first; a leftover
     // `_resref` must become LoadFromGcTable.
-    let (ops_rc, gcrefs) = majit_gc::rewrite::remove_ref_constants(&ops, 2);
+    let (ops_rc, gcrefs, _rewrite_arena) =
+        majit_gc::rewrite::remove_ref_constants(&ops, 2, CompileArena::new());
     assert_eq!(gcrefs, vec![majit_ir::GcRef(0x1000)]);
     let load = ops_rc
         .iter()
@@ -4076,6 +4116,7 @@ fn test_external_jump_leftover_inputarg_declines() {
         external_jump_key: 0,
         frame: codegen::FrameGeometry::fixed(),
         ca: codegen::CaParams::default(),
+        arena: CompileArena::new(),
     }) {
         Err(err) => err,
         Ok(_) => panic!("an external JUMP leftover must decline, not seed 0"),
@@ -4144,6 +4185,7 @@ fn test_stray_failarg_ref_declines() {
         external_jump_key: 0,
         frame: codegen::FrameGeometry::fixed(),
         ca: codegen::CaParams::default(),
+        arena: CompileArena::new(),
     };
     let error = match codegen::build_wasm_module(&inputs) {
         Ok(_) => panic!("a stray Ref failarg must decline, not compile as null"),
@@ -4406,6 +4448,7 @@ fn test_inputarg_observation_is_not_a_folded_scalar() {
         external_jump_key: 0,
         frame: codegen::FrameGeometry::fixed(),
         ca: codegen::CaParams::default(),
+        arena: CompileArena::new(),
     }) {
         Err(err) => err,
         Ok(_) => panic!("a body read of an InputArg observation must decline, not seed 7"),
@@ -4649,6 +4692,7 @@ fn zero_arity_parameter_entry_is_structurally_type_zero() {
         external_jump_key: 0,
         frame: codegen::FrameGeometry::fixed(),
         ca: codegen::CaParams::default(),
+        arena: CompileArena::new(),
     };
     let (bytes, _, _, _) = codegen::build_wasm_module(&inputs).unwrap();
 
@@ -4692,6 +4736,7 @@ fn parameter_entry_bridge_inputs(
         external_jump_key: 0,
         frame: codegen::FrameGeometry::fixed(),
         ca: codegen::CaParams::default(),
+        arena: CompileArena::new(),
     }
 }
 
@@ -4820,6 +4865,7 @@ fn attached_frame_entry_bridge_enters_with_jf_descr_clear() {
         external_jump_key: 0,
         frame: codegen::FrameGeometry::fixed(),
         ca,
+        arena: CompileArena::new(),
     };
     let (bytes, guards, _, _) =
         codegen::build_wasm_module(&inputs).expect("wasm codegen should succeed");
@@ -4974,6 +5020,7 @@ fn building_a_module_does_not_stamp_the_guard_cell_on_its_descr() {
         external_jump_key: 0,
         frame: codegen::FrameGeometry::fixed(),
         ca: codegen::CaParams::default(),
+        arena: CompileArena::new(),
     };
     let (bytes, guards, _, _) = codegen::build_wasm_module(&inputs).unwrap();
 
@@ -5048,7 +5095,7 @@ fn an_allocation_is_followed_by_a_memory_error_check() {
         new_op,
         Op::new(OpCode::Finish, &[rb(OpRef::input_arg_int(0))]),
     ];
-    let (ops, _keep) = rewrite_frontend_ops(&inputargs, ops);
+    let (ops, _keep, _rewrite_arena) = rewrite_frontend_ops(&inputargs, ops);
     let (bytes, _guards) = build_module_default(&inputargs, &ops);
     validate_wasm(&bytes);
 
@@ -5101,7 +5148,7 @@ fn a_pointer_array_item_is_read_and_written_at_the_same_width() {
     );
     set.setdescr(descr);
     let ops = vec![get, set, Op::new(OpCode::Finish, &[rb(OpRef::ref_op(3))])];
-    let (ops, _keep) = rewrite_frontend_ops(&inputargs, ops);
+    let (ops, _keep, _rewrite_arena) = rewrite_frontend_ops(&inputargs, ops);
     let (bytes, _guards) = build_module_default(&inputargs, &ops);
     validate_wasm(&bytes);
 
@@ -5120,7 +5167,7 @@ fn a_pointer_array_item_is_read_and_written_at_the_same_width() {
         counts
     };
     let finish_only = vec![Op::new(OpCode::Finish, &[rb(OpRef::input_arg_ref(0))])];
-    let (finish_only, _keep_finish) = rewrite_frontend_ops(&inputargs, finish_only);
+    let (finish_only, _keep_finish, _finish_arena) = rewrite_frontend_ops(&inputargs, finish_only);
     let (entry_bytes, _guards) = build_module_default(&inputargs, &finish_only);
     validate_wasm(&entry_bytes);
     let entry = count_widths(&entry_bytes);
@@ -5159,7 +5206,7 @@ fn test_true_void_family_does_not_shift_new_call_type() {
         new_op,
         Op::new(OpCode::Finish, &[rb(OpRef::input_arg_int(2))]),
     ];
-    let (ops, _keep) = rewrite_frontend_ops(&inputargs, ops);
+    let (ops, _keep, _rewrite_arena) = rewrite_frontend_ops(&inputargs, ops);
     let (bytes, guards) = build_module_default(&inputargs, &ops);
 
     validate_wasm(&bytes);
@@ -5208,7 +5255,7 @@ fn test_list_append_word_abi_and_new_type_indices_match_declared_i64_types() {
         new_op,
         Op::new(OpCode::Finish, &[rb(OpRef::input_arg_int(2))]),
     ];
-    let (ops, _keep) = rewrite_frontend_ops(&inputargs, ops);
+    let (ops, _keep, _rewrite_arena) = rewrite_frontend_ops(&inputargs, ops);
     let (bytes, guards) = build_module_default(&inputargs, &ops);
 
     validate_wasm(&bytes);
@@ -5457,6 +5504,7 @@ fn test_guard_not_invalidated_loads_runtime_flag() {
         external_jump_key: 0,
         frame: codegen::FrameGeometry::fixed(),
         ca: codegen::CaParams::default(),
+        arena: CompileArena::new(),
     };
     let (bytes, guards, _, _) =
         codegen::build_wasm_module(&inputs).expect("wasm codegen should succeed");
@@ -6004,6 +6052,7 @@ fn gc_table_load_inside_a_loop_body_is_emitted_inside_the_loop() {
         external_jump_key: 0,
         frame: codegen::FrameGeometry::fixed(),
         ca: codegen::CaParams::default(),
+        arena: CompileArena::new(),
     };
     let (bytes, _, _, _) =
         codegen::build_wasm_module(&inputs).expect("wasm codegen should succeed");
@@ -6120,6 +6169,7 @@ fn preamble_gc_table_failarg_is_reloaded_inside_the_loop() {
         external_jump_key: 0,
         frame: codegen::FrameGeometry::compact(5, 3, 1, 0),
         ca: codegen::CaParams::default(),
+        arena: CompileArena::new(),
     };
     let (bytes, _, _, _) =
         codegen::build_wasm_module(&inputs).expect("wasm codegen should succeed");
@@ -6382,7 +6432,8 @@ fn compile_loop_publishes_trace_sized_jitframe_for_a_small_recursive_loop() {
         .and_then(|c| c.downcast_ref::<CompiledWasmLoop>())
         .expect("compiled wasm loop");
     let mut ops_plain: Vec<Op> = ops.iter().map(|op| (**op).clone()).collect();
-    codegen::materialize_unbound_label_args(&inputargs, &mut ops_plain);
+    let materialize_arena = CompileArena::new();
+    codegen::materialize_unbound_label_args(&inputargs, &mut ops_plain, &materialize_arena);
     let value_slots = codegen::frame_value_slots(&inputargs, &ops_plain);
     let homes = codegen::count_ref_homes(&inputargs, &ops_plain);
     let labels = codegen::label_ref_capture_slots(&inputargs, &ops_plain);
@@ -6733,6 +6784,7 @@ fn attached_bridge_does_not_leave_jf_descr_for_guard_not_forced() {
         external_jump_key: 0,
         frame,
         ca,
+        arena: CompileArena::new(),
     };
     let (loop_bytes, loop_guards, _, _) =
         codegen::build_wasm_module(&loop_inputs).expect("loop module builds");
@@ -6885,6 +6937,7 @@ fn attached_bridge_does_not_write_jf_descr() {
         external_jump_key: 0,
         frame,
         ca,
+        arena: CompileArena::new(),
     };
     let (loop_bytes, loop_guards, _, _) =
         codegen::build_wasm_module(&loop_inputs).expect("loop module builds");
@@ -7020,6 +7073,7 @@ fn build_framed_module(
         external_jump_key,
         frame,
         ca,
+        arena: CompileArena::new(),
     };
     let (bytes, guards, _, _) = codegen::build_wasm_module(&inputs).expect("wasm codegen");
     (bytes, guards)
@@ -7090,6 +7144,7 @@ fn build_external_jump_module(
         external_jump_key,
         frame: codegen::FrameGeometry::fixed(),
         ca: codegen::CaParams::default(),
+        arena: CompileArena::new(),
     };
     let (bytes, guards, _, _) =
         codegen::build_wasm_module(&inputs).expect("wasm codegen should succeed");
@@ -7319,6 +7374,7 @@ fn build_owner_with_region_closing_at(
             ops: region_ops,
             gc_table_base: 0,
             gc_const_keys: Vec::new(),
+            arena: CompileArena::new(),
         }],
     );
     codegen::build_wasm_module(&inputs).map(|(bytes, _, _, _)| bytes)
@@ -7504,6 +7560,7 @@ fn run_non_header_region_repro(with_ref: bool) -> (i64, i64, i64) {
             ops: region_ops,
             gc_table_base: 0,
             gc_const_keys: Vec::new(),
+            arena: CompileArena::new(),
         }],
     );
     let (exit_index, slot0, slot1, slot2) = run_inline_region_trace(&inputs);
@@ -7552,7 +7609,8 @@ fn test_non_moving_descr_allocates_through_the_oldgen_helper() {
     finish.setfailargs(smallvec![rb(OpRef::input_arg_int(0))]);
 
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
-    let (ops, _keep) = rewrite_frontend_ops(&inputargs, vec![new_op, new_array_op, finish]);
+    let (ops, _keep, _rewrite_arena) =
+        rewrite_frontend_ops(&inputargs, vec![new_op, new_array_op, finish]);
     let call_r_targets: Vec<i64> = ops
         .iter()
         .filter(|op| op.opcode == OpCode::CallR)
@@ -8217,6 +8275,7 @@ fn run_non_header_capture_repro() -> (i64, i64, i64) {
             ops: region_ops,
             gc_table_base: 0,
             gc_const_keys: Vec::new(),
+            arena: CompileArena::new(),
         }],
     );
     let (exit_index, slot0, slot1, slot2) = run_inline_region_trace(&inputs);
@@ -8337,6 +8396,7 @@ fn run_two_non_header_regions_repro() -> (i64, i64, i64) {
                 ops: region_a,
                 gc_table_base: 0,
                 gc_const_keys: Vec::new(),
+                arena: CompileArena::new(),
             },
             codegen::InlinedBridge {
                 external_jump: None,
@@ -8349,6 +8409,7 @@ fn run_two_non_header_regions_repro() -> (i64, i64, i64) {
                 ops: region_b,
                 gc_table_base: 0,
                 gc_const_keys: Vec::new(),
+                arena: CompileArena::new(),
             },
         ],
     );
@@ -8503,6 +8564,7 @@ fn preamble_region_inputs() -> codegen::ModuleBuildInputs {
             ops: region_ops,
             gc_table_base: 0,
             gc_const_keys: Vec::new(),
+            arena: CompileArena::new(),
         }],
     )
 }
@@ -8685,6 +8747,7 @@ fn run_mixed_region_families_repro() -> (i64, i64, i64) {
                 ops: region_b,
                 gc_table_base: 0,
                 gc_const_keys: Vec::new(),
+                arena: CompileArena::new(),
             },
             codegen::InlinedBridge {
                 external_jump: None,
@@ -8697,6 +8760,7 @@ fn run_mixed_region_families_repro() -> (i64, i64, i64) {
                 ops: region_a,
                 gc_table_base: 0,
                 gc_const_keys: Vec::new(),
+                arena: CompileArena::new(),
             },
         ],
     );
@@ -8792,6 +8856,7 @@ fn a_preamble_region_closing_at_a_label_past_its_guard_declines() {
             ops: region_ops,
             gc_table_base: 0,
             gc_const_keys: Vec::new(),
+            arena: CompileArena::new(),
         }],
     );
 
@@ -8978,6 +9043,7 @@ fn region_closing_at_the_header_permutes_two_ref_label_args() {
             ops: region_ops,
             gc_table_base: 0,
             gc_const_keys: Vec::new(),
+            arena: CompileArena::new(),
         }],
         vtable_offset: Some(0),
         classptr_to_typeid: HashMap::new(),
@@ -9000,6 +9066,7 @@ fn region_closing_at_the_header_permutes_two_ref_label_args() {
         external_jump_key: 0,
         frame: codegen::FrameGeometry::fixed(),
         ca: codegen::CaParams::default(),
+        arena: CompileArena::new(),
     };
     let (bytes, _, _, _) = codegen::build_wasm_module(&inputs).expect("permuting region merges");
     validate_wasm(&bytes);
@@ -9180,6 +9247,7 @@ fn run_header_region_repro(full_arity: bool, region_guard: RegionGuard) {
             ops: region_ops,
             gc_table_base: 0,
             gc_const_keys: Vec::new(),
+            arena: CompileArena::new(),
         }],
         vtable_offset: Some(0),
         classptr_to_typeid: HashMap::new(),
@@ -9202,6 +9270,7 @@ fn run_header_region_repro(full_arity: bool, region_guard: RegionGuard) {
         external_jump_key: 0,
         frame: codegen::FrameGeometry::fixed(),
         ca: codegen::CaParams::default(),
+        arena: CompileArena::new(),
     };
     let built = codegen::build_wasm_module(&inputs);
     if !full_arity {
@@ -9663,6 +9732,7 @@ fn build_module_with_barrier_helpers(
         external_jump_key: 0,
         frame: codegen::FrameGeometry::compact(6, 3, 0, 0),
         ca: codegen::CaParams::default(),
+        arena: CompileArena::new(),
     };
     let (bytes, _, _, _) = codegen::build_wasm_module(&rewrite_module_inputs(inputs))
         .expect("write barrier module compiles");
@@ -9913,7 +9983,7 @@ fn array_get_bytes(item_size: usize, index: OpRef) -> Vec<u8> {
         InputArg::from_type_rc(Type::Int, 1),
     ];
     let ops = vec![get, Op::new(OpCode::Finish, &[rb(OpRef::int_op(2))])];
-    let (ops, _keep) = rewrite_frontend_ops(&inputargs, ops);
+    let (ops, _keep, _rewrite_arena) = rewrite_frontend_ops(&inputargs, ops);
     let (bytes, _) = build_module_default(&inputargs, &ops);
     validate_wasm(&bytes);
     bytes
@@ -9958,7 +10028,7 @@ fn array_addr_uses_get_scale_instead_of_multiply() {
             InputArg::from_type_rc(Type::Int, 1),
         ];
         let ops = vec![get, Op::new(OpCode::Finish, &[rb(OpRef::int_op(2))])];
-        let (ops, _keep) = rewrite_frontend_ops(&inputargs, ops);
+        let (ops, _keep, _rewrite_arena) = rewrite_frontend_ops(&inputargs, ops);
         let inputs = inline_region_inputs(&inputargs, ops, vec![]);
         match codegen::build_wasm_module(&inputs) {
             Err(majit_backend::BackendError::Unsupported(msg)) => {
@@ -10034,7 +10104,7 @@ fn interior_field_ops_compile() {
         get,
         Op::new(OpCode::Finish, &[rb(OpRef::int_op(3))]),
     ];
-    let (ops, _keep) = rewrite_frontend_ops(&inputargs, ops);
+    let (ops, _keep, _rewrite_arena) = rewrite_frontend_ops(&inputargs, ops);
     let (bytes, guards) = build_module_default(&inputargs, &ops);
     validate_wasm(&bytes);
     assert_eq!(guards.len(), 1);
@@ -10359,7 +10429,7 @@ fn raw_load_f_loads_a_double() {
     );
     load.setdescr(descr);
     let ops = vec![load, Op::new(OpCode::Finish, &[rb(OpRef::float_op(2))])];
-    let (ops, _keep) = rewrite_frontend_ops(&inputargs, ops);
+    let (ops, _keep, _rewrite_arena) = rewrite_frontend_ops(&inputargs, ops);
     let (bytes, _) = build_module_default(&inputargs, &ops);
     validate_wasm(&bytes);
     let mut f64_loads = 0;
@@ -10386,7 +10456,7 @@ fn raw_load_const_offset_uses_memarg_displacement() {
     );
     load.setdescr(descr);
     let ops = vec![load, Op::new(OpCode::Finish, &[rb(OpRef::int_op(1))])];
-    let (ops, _keep) = rewrite_frontend_ops(&inputargs, ops);
+    let (ops, _keep, _rewrite_arena) = rewrite_frontend_ops(&inputargs, ops);
     let (bytes, _) = build_module_default(&inputargs, &ops);
     validate_wasm(&bytes);
     let mut adds = 0;
@@ -11085,6 +11155,7 @@ fn cond_call_without_call_descr_is_unsupported() {
         external_jump_key: 0,
         frame: codegen::FrameGeometry::fixed(),
         ca: codegen::CaParams::default(),
+        arena: CompileArena::new(),
     };
     assert!(
         matches!(
@@ -11630,6 +11701,7 @@ fn nursery_new_inputs(ops: Vec<Op>, plain_tid: u32) -> codegen::ModuleBuildInput
         external_jump_key: 0,
         frame: codegen::FrameGeometry::fixed(),
         ca: codegen::CaParams::default(),
+        arena: CompileArena::new(),
     };
     rewrite_module_inputs(inputs)
 }
@@ -12181,7 +12253,7 @@ fn inline_new_nulls_gc_field_when_a_guard_splits_the_store() {
 fn consecutive_new_ops_share_one_nursery_bump() {
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let frontend = vec![plain_new(1, 53), plain_new(2, 53), finish_int_arg0()];
-    let (rewritten, _keep) = rewrite_frontend_ops(&inputargs, frontend.clone());
+    let (rewritten, _keep, _rewrite_arena) = rewrite_frontend_ops(&inputargs, frontend.clone());
     let (mallocs, npis) = count_rewritten_malloc_nursery(&rewritten);
     assert_eq!(mallocs, 1, "gen_malloc_nursery merges consecutive New ops");
     assert_eq!(npis, 1);
@@ -12234,9 +12306,9 @@ fn inlined_region_new_does_not_join_the_owners_nursery_batch() {
 
     let owner_ia = vec![InputArg::from_type_rc(Type::Int, 0)];
     let region_ia = vec![InputArg::from_type_rc(Type::Int, 10)];
-    let (owner_ops, _owner_keep) =
+    let (owner_ops, _owner_keep, _owner_arena) =
         rewrite_frontend_ops(&owner_ia, vec![label, plain_new(2, 53), guard, jump]);
-    let (region_ops, _region_keep) =
+    let (region_ops, _region_keep, _region_arena) =
         rewrite_frontend_ops(&region_ia, vec![plain_new(11, 53), region_finish]);
     let (owner_mallocs, _) = count_rewritten_malloc_nursery(&owner_ops);
     let (region_mallocs, _) = count_rewritten_malloc_nursery(&region_ops);
@@ -12263,6 +12335,7 @@ fn inlined_region_new_does_not_join_the_owners_nursery_batch() {
         ops: region_ops,
         gc_table_base: 0,
         gc_const_keys: Vec::new(),
+        arena: CompileArena::new(),
     }];
     let inputs = rewrite_module_inputs(inputs);
     let (bytes, _, _, _) =
@@ -12291,7 +12364,7 @@ fn collecting_op_between_news_keeps_separate_nursery_bumps() {
     )));
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let frontend = vec![plain_new(1, 53), call, plain_new(2, 53), finish_int_arg0()];
-    let (rewritten, _keep) = rewrite_frontend_ops(&inputargs, frontend.clone());
+    let (rewritten, _keep, _rewrite_arena) = rewrite_frontend_ops(&inputargs, frontend.clone());
     let (mallocs, _) = count_rewritten_malloc_nursery(&rewritten);
     assert_eq!(
         mallocs, 2,
@@ -12323,7 +12396,7 @@ fn runtime_newarray_flushes_the_nursery_batch() {
         plain_new(3, 53),
         finish_int_arg0(),
     ];
-    let (rewritten, _keep) = rewrite_frontend_ops(&inputargs, frontend.clone());
+    let (rewritten, _keep, _rewrite_arena) = rewrite_frontend_ops(&inputargs, frontend.clone());
     let (mallocs, _) = count_rewritten_malloc_nursery(&rewritten);
     let call_r = rewritten
         .iter()
@@ -12353,7 +12426,7 @@ fn newstr_without_a_descr_injects_the_builtin_layout() {
     let newstr = make_op(OpCode::Newstr, &[OpRef::const_int(3)], OpRef::ref_op(1));
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let frontend = vec![newstr, finish_int_arg0()];
-    let (rewritten, _keep) = rewrite_frontend_ops(&inputargs, frontend.clone());
+    let (rewritten, _keep, _rewrite_arena) = rewrite_frontend_ops(&inputargs, frontend.clone());
     assert!(
         rewritten.iter().all(|op| op.opcode != OpCode::Newstr),
         "the compile path injects str_descr and the rewrite consumes Newstr"
@@ -12750,6 +12823,7 @@ fn inline_nursery_new_elides_the_barrier_like_gen_malloc_nursery() {
         external_jump_key: 0,
         frame: codegen::FrameGeometry::compact(5, 2, 0, 0),
         ca: codegen::CaParams::default(),
+        arena: CompileArena::new(),
     };
     let nursery = Some(codegen::NurseryAllocParams {
         free_addr: 0x1000,
@@ -13678,6 +13752,7 @@ fn bridge_with_a_larger_frame_reallocates_and_returns_its_exit_values() {
         external_jump_key: 0,
         frame,
         ca,
+        arena: CompileArena::new(),
     };
     let (bytes, _, homes, _) =
         codegen::build_wasm_module(&inputs).expect("extended bridge compiles");
@@ -13897,6 +13972,7 @@ fn tail_fail_args_decode_through_the_deadframe() {
         external_jump_key: 0,
         frame,
         ca,
+        arena: CompileArena::new(),
     };
     let (bytes, guards, _, _) = codegen::build_wasm_module(&inputs).expect("tail guard compiles");
     let exit = &guards[0];
@@ -14057,6 +14133,7 @@ fn realloc_zero_takes_the_memory_error_exit() {
         external_jump_key: 0,
         frame,
         ca,
+        arena: CompileArena::new(),
     };
     let (bytes, _, _, _) = codegen::build_wasm_module(&inputs).expect("realloc module");
     validate_wasm(&bytes);
@@ -14184,6 +14261,7 @@ fn nursery_entry_frame_moves_and_the_host_decodes_ref_and_int() {
             jf_top_addr: Some(0x2000),
             ..codegen::CaParams::default()
         },
+        arena: CompileArena::new(),
     };
     inputs = rewrite_module_inputs(inputs);
     let value_slots = codegen::frame_value_slots(&inputs.inputargs, &inputs.ops).max(8);

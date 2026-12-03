@@ -10,12 +10,13 @@ use indexmap::IndexMap;
 use rustc_hash::FxBuildHasher;
 use smallvec::SmallVec;
 use std::ops::{Deref, DerefMut};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use majit_backend::{ExitPendingFieldLayout, ExitValueSourceLayout, FailArgSource};
 use majit_gc::shadow_stack::ShadowRoot;
 use majit_ir::operand::Operand;
-use majit_ir::{Const, GcRef, OpRef, Type};
+use majit_ir::{CompileArena, Const, GcRef, OpRef, Type};
 
 // RPython resume.py TagOverflow — structural port (i16 tags).
 
@@ -511,16 +512,17 @@ pub struct SimpleBoxEnv {
     /// env holds no producer Ops, so it memoizes here to give `Rc::ptr_eq` dedup
     /// parity with production (where `from_bound_op` memoizes on the Op).
     box_cache: std::cell::RefCell<indexmap::IndexMap<majit_ir::OpRef, majit_ir::operand::Operand>>,
+    arena: Rc<CompileArena>,
 }
 
 impl Default for SimpleBoxEnv {
     fn default() -> Self {
-        Self::new()
+        Self::new(CompileArena::new())
     }
 }
 
 impl SimpleBoxEnv {
-    pub fn new() -> Self {
+    pub fn new(arena: Rc<CompileArena>) -> Self {
         SimpleBoxEnv {
             constants: indexmap::IndexMap::new(),
             replacements: indexmap::IndexMap::new(),
@@ -528,6 +530,7 @@ impl SimpleBoxEnv {
             virtuals: indexmap::IndexSet::new(),
             virtual_fields: indexmap::IndexMap::new(),
             box_cache: std::cell::RefCell::new(indexmap::IndexMap::new()),
+            arena,
         }
     }
 }
@@ -571,7 +574,7 @@ impl BoxEnv for SimpleBoxEnv {
         #[cfg(test)]
         let b = crate::history::test_support::rooted_operand_from_opref(root);
         #[cfg(not(test))]
-        let b = majit_ir::operand::Operand::from_opref(root);
+        let b = majit_ir::operand::Operand::from_opref_in(root, &self.arena);
         self.box_cache.borrow_mut().insert(root, b.clone());
         b
     }
@@ -4576,7 +4579,7 @@ mod tests {
             }
         }
         let env = Env {
-            inner: SimpleBoxEnv::new(),
+            inner: SimpleBoxEnv::new(CompileArena::new()),
             resolutions: std::cell::Cell::new(0),
         };
         let (canon, canon_op) =
@@ -4749,7 +4752,7 @@ mod tests {
     fn test_memo_number_simple() {
         use majit_ir::OpRef;
         let mut memo = ResumeDataLoopMemo::new();
-        let env = SimpleBoxEnv::new();
+        let env = SimpleBoxEnv::new(CompileArena::new());
         let snapshot = Snapshot::single_frame_boxes(
             0,
             8,
@@ -4798,7 +4801,7 @@ mod tests {
             vable_array: vec![planted(OpRef::ref_op(0)), planted(OpRef::const_int(7))],
             vref_array: Vec::new(),
         };
-        let env = SimpleBoxEnv::new();
+        let env = SimpleBoxEnv::new(CompileArena::new());
         let expected = ResumeDataLoopMemo::new()
             .number(&snapshot, &env, -1)
             .unwrap()
@@ -4829,7 +4832,7 @@ mod tests {
             vable_array: Vec::new(),
             vref_array: Vec::new(),
         };
-        let env = SimpleBoxEnv::new();
+        let env = SimpleBoxEnv::new(CompileArena::new());
         let expected = ResumeDataLoopMemo::new()
             .number(&snapshot, &env, -1)
             .unwrap()
@@ -4850,7 +4853,7 @@ mod tests {
     fn test_number_rebuild_roundtrip() {
         use majit_ir::OpRef;
         let mut memo = ResumeDataLoopMemo::new();
-        let env = SimpleBoxEnv::new();
+        let env = SimpleBoxEnv::new(CompileArena::new());
         let snapshot = Snapshot::single_frame_boxes(
             0,
             8,
@@ -4890,7 +4893,7 @@ mod tests {
     fn test_number_rebuild_with_virtual() {
         use majit_ir::OpRef;
         let mut memo = ResumeDataLoopMemo::new();
-        let mut env = SimpleBoxEnv::new();
+        let mut env = SimpleBoxEnv::new(CompileArena::new());
         env.virtuals.insert(2); // OpRef::ref_op(2) is virtual (Ref type)
         env.types.insert(2, majit_ir::Type::Ref);
         let snapshot = Snapshot::single_frame_boxes(
@@ -4928,7 +4931,7 @@ mod tests {
     fn test_memo_number_with_virtual() {
         use majit_ir::OpRef;
         let mut memo = ResumeDataLoopMemo::new();
-        let mut env = SimpleBoxEnv::new();
+        let mut env = SimpleBoxEnv::new(CompileArena::new());
         env.virtuals.insert(2);
         env.types.insert(2, majit_ir::Type::Ref);
         let snapshot = Snapshot::single_frame_boxes(
@@ -5079,7 +5082,7 @@ mod tests {
     fn test_multi_frame_snapshot() {
         use majit_ir::OpRef;
         let mut memo = ResumeDataLoopMemo::new();
-        let env = SimpleBoxEnv::new();
+        let env = SimpleBoxEnv::new(CompileArena::new());
 
         let snapshot = Snapshot {
             vable_array: vec![],
@@ -5144,7 +5147,7 @@ mod tests {
     fn test_finish_produces_rd_numb_and_liveboxes() {
         use majit_ir::OpRef;
         let mut memo = ResumeDataLoopMemo::new();
-        let mut env = SimpleBoxEnv::new();
+        let mut env = SimpleBoxEnv::new(CompileArena::new());
         env.virtuals.insert(2);
         env.types.insert(2, majit_ir::Type::Ref);
 
@@ -5246,7 +5249,7 @@ mod tests {
         let numbered = OpRef::input_arg_ref(231);
         let collapsed = OpRef::input_arg_ref(1);
         let env = KeepNumberedInputArgEnv {
-            inner: SimpleBoxEnv::new(),
+            inner: SimpleBoxEnv::new(CompileArena::new()),
             numbered,
             collapsed,
             collapsed_operand: crate::history::test_support::rooted_operand_from_opref(collapsed),
@@ -5314,7 +5317,7 @@ mod tests {
     #[test]
     fn guard_storages_share_the_memos_growing_const_pool() {
         let mut memo = ResumeDataLoopMemo::new();
-        let env = SimpleBoxEnv::new();
+        let env = SimpleBoxEnv::new(CompileArena::new());
 
         let first = Snapshot::single_frame_boxes(0, 1, vec![planted(OpRef::const_int(1))]);
         let first_state = memo.number(&first, &env, -1).unwrap();
@@ -5334,7 +5337,7 @@ mod tests {
         use majit_ir::OpRef;
 
         let mut memo = ResumeDataLoopMemo::new();
-        let mut env = SimpleBoxEnv::new();
+        let mut env = SimpleBoxEnv::new(CompileArena::new());
         env.types.insert(7, majit_ir::Type::Ref);
         env.types.insert(1, majit_ir::Type::Int);
 

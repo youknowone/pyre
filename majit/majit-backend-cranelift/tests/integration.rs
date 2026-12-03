@@ -88,7 +88,7 @@ fn set_guard_failargs(trace: &RecordedTrace, guard: OpRef, args: &[OpRef]) {
 
 fn bind_trace_box(trace: &RecordedTrace, opref: OpRef) -> Operand {
     if opref.is_none() || opref.is_constant() {
-        return Operand::from_opref(opref);
+        return Operand::from_opref_in(opref, &trace.arena);
     }
     if matches!(
         opref,
@@ -101,7 +101,7 @@ fn bind_trace_box(trace: &RecordedTrace, opref: OpRef) -> Operand {
     if let Some(op) = trace.ops.iter().find(|op| op.pos().get() == opref) {
         return Operand::from_bound_op(op);
     }
-    Operand::from_opref(opref)
+    Operand::from_opref_in(opref, &trace.arena)
 }
 
 fn rebind_trace_arg_boxes(inputargs: &[InputArgRc], operations: &[OpRc]) {

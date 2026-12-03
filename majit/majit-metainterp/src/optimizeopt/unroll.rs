@@ -6317,7 +6317,7 @@ mod tests {
             ResumeDataLoopMemo, SimpleBoxEnv, Snapshot, SnapshotBox, TAGBOX, untag,
         };
 
-        let env = SimpleBoxEnv::new();
+        let env = SimpleBoxEnv::new(CompileArena::new());
         let caught = crate::history::test_support::rooted_operand_from_opref(OpRef::ref_op(27));
         let null_result =
             crate::history::test_support::rooted_operand_from_opref(OpRef::ref_op(26));
