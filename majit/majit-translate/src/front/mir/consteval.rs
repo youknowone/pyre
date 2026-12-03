@@ -4201,7 +4201,7 @@ pub(in crate::front::mir) fn mem_size_align(
         })
         .unwrap_or_default();
     let decl = llbc.type_by_id(id)?;
-    let target = std::env::var("TARGET").unwrap_or_default();
+    let target = layout_target();
     if args.is_empty()
         && let Some(layout) = decl.layout_for_target(llbc, &target)
         && let (Some(size), Some(align)) = (layout.size, layout.align)
@@ -4272,8 +4272,24 @@ fn json_ty_pointee_is_unsized(llbc: &Llbc, ty: &serde_json::Value) -> bool {
         .is_some_and(|builtin| builtin == "Str" || builtin == "Slice")
 }
 
+/// True when `ty` occupies two pointer words in the field's own storage.
+/// A `Ref` / `RawPtr` whose pointee is unsized ([`json_ty_pointee_is_unsized`]),
+/// or `Box<[T]>` / `Box<str>` ([`type_node_box_pointee`]). `&&[T]` is one
+/// pointer word: the pointee `&[T]` is sized (`symbolic.py` `get_size`).
+pub(in crate::front::mir) fn tyref_is_fat_pointer_storage(ty: &TyRef, llbc: &Llbc) -> bool {
+    let json = tyref_json(ty);
+    let Some(body) = tyexpr_body(llbc, &json) else {
+        return false;
+    };
+    if let Some(pointee) = ref_or_rawptr_pointee(body) {
+        return json_ty_pointee_is_unsized(llbc, pointee);
+    }
+    type_node_box_pointee(body, llbc)
+        .is_some_and(|pointee| json_ty_pointee_is_unsized(llbc, pointee))
+}
+
 /// `Align(n)` from the recorded `repr`, if any. `Pack` is not an Align.
-fn decl_repr_align_bytes(decl: &TypeDecl, target: &str) -> Option<u64> {
+pub(in crate::front::mir) fn decl_repr_align_bytes(decl: &TypeDecl, target: &str) -> Option<u64> {
     let raw = decl.layout.as_ref()?;
     let entries: Vec<serde_json::Value> = serde_json::from_str(raw.get()).ok()?;
     let entry = if let Some(found) = entries
@@ -4416,7 +4432,7 @@ pub(in crate::front::mir) fn instantiated_field_size_align(
     let adt = body.get("Adt").unwrap_or(body);
     let id = adt.get("id")?.as_u64()?;
     let decl = llbc.type_by_id(id)?;
-    let target = std::env::var("TARGET").unwrap_or_default();
+    let target = layout_target();
     if let Some((size, align)) = decl.size_align_for_target(llbc, &target)
         && let (Some(s), Some(a)) = (size, align)
     {
@@ -4483,6 +4499,11 @@ pub(in crate::front::mir) fn instantiated_field_size_align(
     Some((align_up_bytes(offset, max_align)?, max_align))
 }
 
+/// Build-script `TARGET`. Empty when unset (host / sole-entry Charon).
+pub(in crate::front::mir) fn layout_target() -> String {
+    std::env::var("TARGET").unwrap_or_default()
+}
+
 /// Byte offset of field `field_idx` of a `repr(C)` struct at `subst`.
 ///
 /// A resolved `layout_for_target` row is `llmemory.offsetof` (the
@@ -4497,7 +4518,7 @@ pub(in crate::front::mir) fn repr_c_struct_field_offset(
     subst: &[serde_json::Value],
     field_idx: usize,
 ) -> Option<u64> {
-    let target = std::env::var("TARGET").unwrap_or_default();
+    let target = layout_target();
     if let Some(layout) = decl.layout_for_target(llbc, &target)
         && let Some(n) = layout.struct_field_offset(field_idx)
         && n != u64::MAX
