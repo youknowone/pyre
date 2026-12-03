@@ -8,6 +8,7 @@
 
 use std::alloc::Layout;
 use std::cell::Cell;
+use std::mem;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -64,6 +65,8 @@ pub(crate) const fn const_chunk_capacity() -> usize {
 const _: () = {
     assert!(const_chunk_capacity() >= 16);
     assert!(std::mem::align_of::<ConstInner>() <= CONST_CHUNK_BYTES);
+    assert!(std::mem::align_of::<ConstInner>() >= 8);
+    assert!(std::mem::offset_of!(ConstInner, value) % 8 == 0);
 };
 
 fn const_chunk_layout() -> Layout {
@@ -185,6 +188,12 @@ impl ConstRc {
         unsafe { ptr::addr_of!((*this.ptr.as_ptr()).value) }
     }
 
+    pub(crate) fn into_raw(this: ConstRc) -> *const Cell<WideStored> {
+        let p = Self::as_ptr(&this);
+        mem::forget(this);
+        p
+    }
+
     #[cfg(test)]
     pub(crate) fn strong_count(this: &Self) -> usize {
         // SAFETY: the handle keeps the inner alive.
@@ -201,6 +210,17 @@ impl ConstRc {
         Self::debug_assert_live(Self::as_ptr(self));
         // SAFETY: the handle keeps the inner alive.
         unsafe { self.ptr.as_ref().value.get() }
+    }
+
+    pub(crate) fn ref_index(&self) -> Option<u32> {
+        match self.stored() {
+            WideStored::Ref(index) => Some(index),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn value(&self) -> Value {
+        stored_value(self.stored())
     }
 
     /// SAFETY: `value` must point at the `value` field of a live `ConstInner`

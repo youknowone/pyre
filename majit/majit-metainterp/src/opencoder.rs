@@ -839,7 +839,7 @@ where
         // this structured walker must keep the stamp or fannkuch grows
         // two extra JUMP bridges (22 → 24, 5049 → 5450 guard_failures).
         if let Some(v) = src.get_value() {
-            res.set_value(v);
+            res.set_value(v, &self.arena);
         }
         if let Some(vecinfo) = src.get_vecinfo() {
             res.set_vecinfo(vecinfo);
@@ -4368,7 +4368,7 @@ mod tests {
         // The structured walker must copy it onto the cls() result.
         let arena = CompileArena::new();
         let add = op_at(1, majit_ir::OpCode::IntAdd, &[iarg(0), iarg(0)], &arena);
-        add.set_value(majit_ir::value::Value::Int(7));
+        add.set_value(majit_ir::value::Value::Int(7), &arena);
         let ops = vec![add];
         let ops: Vec<majit_ir::OpRc> = ops.into_iter().map(OpRc::new).collect();
         let mut iter = TraceIterator::new(

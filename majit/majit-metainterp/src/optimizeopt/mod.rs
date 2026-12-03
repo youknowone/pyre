@@ -278,10 +278,6 @@ pub(crate) fn walk_live_op(op: &Op, visitor: &mut dyn FnMut(&mut GcRef)) {
     // `ForwardedSlot::borrow` copies the packed word; `walk_const_ptr_refs`
     // still traces the `SmallWide` index.
     op.forwarded().borrow().walk_const_ptr_refs(visitor);
-    if let Some(Value::Ref(mut gcref)) = op.get_value() {
-        visitor(&mut gcref);
-        op.set_value(Value::Ref(gcref));
-    }
     // recorder.rs `walk_const_ptr_refs` walks each slot's QuasiImmutDescr
     // (`quasiimmut.py self.struct` / `constantfieldbox`). After
     // `compile_tracing` is taken, this published-op walk is that holder.
@@ -650,6 +646,86 @@ mod walk_live_op_quasiimmut_tests {
         assert_eq!(
             ctx.new_operations[0].arg(0).const_value(),
             Some(Value::Ref(new))
+        );
+    }
+
+    /// Stamp a nursery object on an arena-owned `Op`, publish it through
+    /// `CompileLiveOpRoots`, and assert a moving minor rewrites `get_value`
+    /// while the stored `const_ptr_table` index stays the same
+    /// (`resoperation.py` `RefOp._resref`).
+    #[test]
+    fn wide_ref_stamp_survives_moving_gc() {
+        use majit_gc::TypeInfo;
+        use majit_gc::collector::{GcConfig, MiniMarkGC};
+        use majit_gc::shadow_stack::{
+            MutatorExtraAreaGuard, mutator_is_registered, register_mutator, unregister_mutator,
+        };
+
+        struct UnregisterOnDrop(bool);
+        impl Drop for UnregisterOnDrop {
+            fn drop(&mut self) {
+                if self.0 {
+                    unregister_mutator();
+                }
+            }
+        }
+
+        unsafe fn walk_compile_live_ops(data: *const (), visitor: &mut dyn FnMut(&mut GcRef)) {
+            // SAFETY: `data` is the `CompileLiveOpRoots` that outlives the
+            // extra-area guard; collection walks it on this thread.
+            let roots = unsafe { &*(data as *const CompileLiveOpRoots) };
+            roots.walk(visitor);
+        }
+
+        let registered_here = !mutator_is_registered();
+        if registered_here {
+            register_mutator();
+        }
+        let _unregister = UnregisterOnDrop(registered_here);
+
+        let mut gc = MiniMarkGC::with_config(GcConfig {
+            nursery_size: 65536,
+            large_object_threshold: 1024,
+            ..GcConfig::default()
+        });
+        let type_id = gc.register_type(TypeInfo::simple(16));
+        let obj = gc.alloc_with_type(type_id, 16);
+        // SAFETY: `alloc_with_type` returned a 16-byte nursery payload.
+        unsafe {
+            *(obj.0 as *mut u64) = 0xA11C_E7A7;
+        }
+
+        let arena = CompileArena::new();
+        let op = OpRc::new(Op::new(OpCode::SameAsR, &[]));
+        op.set_value(Value::Ref(obj), &arena);
+        let index = majit_ir::const_ptr_table::intern(obj);
+        assert_eq!(op.get_value(), Some(Value::Ref(obj)));
+
+        let ops = vec![op];
+        let mut roots = CompileLiveOpRoots::default();
+        let _published = roots.publish_vec(&ops);
+        // SAFETY: `roots` outlives this guard; the walker only reads it
+        // during `do_collect_nursery` on this thread.
+        let _area = unsafe {
+            MutatorExtraAreaGuard::new(
+                walk_compile_live_ops,
+                &roots as *const CompileLiveOpRoots as *const (),
+                "wide_ref_stamp_survives_moving_gc",
+            )
+        };
+
+        gc.do_collect_nursery();
+
+        let Some(Value::Ref(moved)) = ops[0].get_value() else {
+            panic!("stamp stays a Ref after the minor");
+        };
+        assert_ne!(moved, obj, "minor forwards the stamped nursery object");
+        // SAFETY: `moved` is the forwarded payload of `obj`.
+        assert_eq!(unsafe { *(moved.0 as *const u64) }, 0xA11C_E7A7);
+        assert_eq!(
+            majit_ir::const_ptr_table::resolve(index),
+            moved,
+            "stored const_ptr_table index is unchanged"
         );
     }
 }

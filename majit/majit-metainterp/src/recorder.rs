@@ -71,7 +71,7 @@ impl ValueSlot {
             .get_or_init(|| {
                 let operand = Operand::bound_from_opref_in(OpRef::op_typed(box_id, self.ty), arena);
                 if let (Some(op), Some(v)) = (operand.bound_op(), self.concrete.get()) {
-                    op.set_value(v);
+                    op.set_value(v, arena);
                 }
                 operand
             })
@@ -80,17 +80,21 @@ impl ValueSlot {
 
     /// Write `_resint` / `_resfloat` / `_resref` on the box and on the
     /// operand that names it.
-    fn set_concrete(&self, value: Option<Value>) {
+    fn set_concrete(&self, value: Option<Value>, arena: &CompileArena) {
         self.concrete.set(value);
-        self.stamp_frontend();
+        self.stamp_frontend(arena);
     }
 
-    fn stamp_frontend(&self) {
+    fn stamp_frontend(&self, arena: &CompileArena) {
         let Some(op) = self.frontend.get().and_then(|operand| operand.bound_op()) else {
             return;
         };
         match self.concrete.get() {
-            Some(v) => op.set_value(v),
+            Some(Value::Ref(updated)) => match op.get_value() {
+                Some(Value::Ref(_)) => op.refresh_value_ref(updated),
+                _ => op.set_value(Value::Ref(updated), arena),
+            },
+            Some(v) => op.set_value(v, arena),
             None => op.clear_value(),
         }
     }
@@ -1660,7 +1664,7 @@ impl Trace {
                 if let Some(vs) = self.value_slot(live.raw())
                     && let Some(v) = vs.concrete.get()
                 {
-                    op.set_value(v);
+                    op.set_value(v, &self.arena);
                 }
                 orig += 1;
             }
@@ -1741,7 +1745,7 @@ impl Trace {
                 if let Some(vs) = self.value_slot(live.raw())
                     && let Some(v) = vs.concrete.get()
                 {
-                    op.set_value(v);
+                    op.set_value(v, &self.arena);
                 }
                 orig += 1;
             }
@@ -2552,18 +2556,7 @@ impl Trace {
         }
         if self.trb.is_none() {
             for op in &self.ops {
-                for arg in op.args_slice().iter() {
-                    arg.walk_const_ptr_refs(visitor);
-                }
-                if let Some(fail_args) = op.guard_fail_args() {
-                    for arg in fail_args.iter() {
-                        arg.walk_const_ptr_refs(visitor);
-                    }
-                }
-                if let Some(Value::Ref(mut gcref)) = op.get_value() {
-                    visitor(&mut gcref);
-                    op.set_value(Value::Ref(gcref));
-                }
+                op.walk_const_ptr_refs_mut(visitor);
                 if let Some(descr) = op.getdescr()
                     && let Some(qd) = descr.as_quasi_immut_descr()
                 {
@@ -2686,7 +2679,7 @@ impl Trace {
             false
         } else if let Some(vs) = self.value_slot(box_id) {
             let position = vs.position;
-            vs.set_concrete(Some(value));
+            vs.set_concrete(Some(value), &self.arena);
             self.note_concrete_ref(box_id, value);
             // The decoded producer at `position` belongs to the box that is
             // live there. A cut box keeps its own `_resref`
@@ -2697,7 +2690,7 @@ impl Trace {
                     .iter()
                     .find(|op| op.pos().get().raw() == position && op.result_type() != Type::Void)
             {
-                op.set_value(value);
+                op.set_value(value, &self.arena);
             }
             true
         } else if let Some(op) = self
@@ -2705,7 +2698,7 @@ impl Trace {
             .iter()
             .find(|op| op.pos().get().raw() == box_id && op.result_type() != Type::Void)
         {
-            op.set_value(value);
+            op.set_value(value, &self.arena);
             Self::note_position_list(&self.young_fallback_positions, box_id, value);
             true
         } else {
@@ -2778,9 +2771,13 @@ impl Trace {
 
     /// Settle one slot's `Value::Ref` against a collection: moved to where
     /// its referent went, cleared if the referent died.
-    fn settle_concrete_ref(vs: &ValueSlot, classify: &mut dyn FnMut(usize) -> Option<usize>) {
+    fn settle_concrete_ref(
+        vs: &ValueSlot,
+        classify: &mut dyn FnMut(usize) -> Option<usize>,
+        arena: &CompileArena,
+    ) {
         Self::settle_resref_cell(&vs.concrete, classify);
-        vs.stamp_frontend();
+        vs.stamp_frontend(arena);
     }
 
     /// Settle the value-slot `Value::Ref`s stamped since the last minor
@@ -2811,7 +2808,7 @@ impl Trace {
                 continue;
             };
             vs.young_listed.set(false);
-            Self::settle_concrete_ref(vs, classify);
+            Self::settle_concrete_ref(vs, classify, &self.arena);
             if let Some(v) = vs.concrete.get()
                 && let Value::Ref(gcref) = v
                 && in_nursery(gcref.0)
@@ -2854,7 +2851,7 @@ impl Trace {
                             }
                         }
                         Some(addr) => {
-                            op.set_value(Value::Ref(GcRef(addr)));
+                            op.refresh_value_ref(GcRef(addr));
                             if in_nursery(addr) {
                                 Self::note_position_list(
                                     &self.young_fallback_positions,
@@ -2878,7 +2875,7 @@ impl Trace {
     /// old referent this major frees, so it is settled here too.
     pub(crate) fn settle_concrete_refs(&self, classify: &mut dyn FnMut(usize) -> Option<usize>) {
         for vs in self.value_slots.iter() {
-            Self::settle_concrete_ref(vs, classify);
+            Self::settle_concrete_ref(vs, classify, &self.arena);
         }
         for ia in self.inputargs.iter() {
             Self::settle_resref_cell(&ia.value, classify);
@@ -2903,7 +2900,7 @@ impl Trace {
                             );
                         }
                         Some(addr) => {
-                            op.set_value(Value::Ref(GcRef(addr)));
+                            op.refresh_value_ref(GcRef(addr));
                             Self::note_position_list(
                                 &self.young_fallback_positions,
                                 position,

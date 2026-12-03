@@ -878,7 +878,7 @@ fn prepare_retrace_snapshot(
         }
         for (src, dst) in trace.ops.iter().zip(ops.iter()) {
             if let Some(value) = src.get_value() {
-                dst.set_value(value);
+                dst.set_value(value, arena);
             }
         }
         for (arg, ia) in trace.inputargs.iter().zip(iter.inputargs.iter()) {
@@ -1951,7 +1951,7 @@ where
         .zip(ops.iter())
     {
         if let Some(value) = src.get_value() {
-            dst.set_value(value);
+            dst.set_value(value, &arena);
         }
     }
     for (arg, ia) in bridge_inputargs.iter().zip(iter.inputargs.iter()) {
@@ -31969,11 +31969,11 @@ mod tests {
             5,
             &arena,
         );
-        op.set_value(Value::Ref(GcRef(0xA000)));
+        op.set_value(Value::Ref(GcRef(0xA000)), &arena);
         let live = op.pos().get();
         trace_ctx.recorder.push_op_for_test(op);
         let int_op = mk_op(OpCode::IntAdd, &[OpRef::input_arg_int(0)], 6, &arena);
-        int_op.set_value(Value::Int(7));
+        int_op.set_value(Value::Int(7), &arena);
         trace_ctx.recorder.push_op_for_test(int_op);
         meta.tracing = Some(Box::new(trace_ctx));
 

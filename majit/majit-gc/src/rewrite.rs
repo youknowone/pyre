@@ -3946,9 +3946,10 @@ mod tests {
 
     #[test]
     fn remove_ref_constants_does_not_intern_offstream_resref_observation() {
+        let arena = CompileArena::new();
         let producer = OpRc::new(Op::new(OpCode::SameAsR, &[]));
         producer.pos().set(OpRef::ref_op(99));
-        producer.set_value(Value::Ref(GcRef(0x1000)));
+        producer.set_value(Value::Ref(GcRef(0x1000)), &arena);
         let operand = Operand::from_bound_op(&producer);
         let label = Op::new(OpCode::Label, &[operand]);
         let (out, gcrefs, _arena) = remove_ref_constants(&[label], 0, CompileArena::new());

@@ -7805,9 +7805,10 @@ mod tests {
         let mut unroll_opt = UnrollOptimizer::new();
         let i0 = rooted_inputarg_operand(Type::Int, 0);
         unroll_opt.trace_inputargs = vec![i0.clone()];
+        let arena = CompileArena::new();
         let add = Op::new(OpCode::IntAdd, &[i0.clone(), i0]);
         add.pos().set(OpRef::int_op(1));
-        add.set_value(Value::Int(73));
+        add.set_value(Value::Int(73), &arena);
         let add_rc = OpRc::new(add);
         let runtime_boxes = vec![Operand::from_bound_op(&add_rc)];
         let jump = Op::new(OpCode::Jump, std::slice::from_ref(&runtime_boxes[0]));
