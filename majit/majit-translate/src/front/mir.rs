@@ -5312,7 +5312,7 @@ fn note_body_crate_root_into(
 /// that crate's artefact carries (`is_crate_alias_root`). An Opaque
 /// FunDecl of the artefact's own crate has no graph (`extfunc.py`). A
 /// harvested foreign callable is the same (`foreign_callables`).
-fn fun_decl_has_body_in_loaded_crate(
+pub(in crate::front::mir) fn fun_decl_has_body_in_loaded_crate(
     fd: &FunDecl,
     fields: Option<&crate::front::semantic::StructFieldRegistry>,
     llbc: &Llbc,
