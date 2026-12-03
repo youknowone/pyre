@@ -332,7 +332,7 @@ fn fun_decl_has_oopspec(fd: &FunDecl, oopspec_fns: &OopspecFns<'_>) -> bool {
     oopspec_fns.contains(fd.item_meta.name_path_stripped())
 }
 
-fn call_substituted_inputs(
+pub(in crate::front::mir) fn call_substituted_inputs(
     fd: &FunDecl,
     generics: &serde_json::Value,
     llbc: &Llbc,

@@ -12161,7 +12161,15 @@ pub(in crate::front::mir) fn struct_instantiation_suffix(
     llbc: &Llbc,
     tombstoned: &std::collections::HashSet<String>,
 ) -> Option<String> {
-    entry_struct_instantiation_suffix(name_path, adt, llbc, tombstoned)
+    // `get_ll_dict` makes one dictionary type per representation;
+    // `Bookkeeper.getuniqueclassdef` therefore keeps `<K,V,S>` in the key.
+    let rdict = if name_path.ends_with("::rordereddict::RDict") {
+        split_struct_instantiation_suffix(adt, llbc, tombstoned)
+    } else {
+        None
+    };
+    rdict
+        .or_else(|| entry_struct_instantiation_suffix(name_path, adt, llbc, tombstoned))
         .or_else(|| gc_entries_struct_instantiation_suffix(name_path, adt, llbc, tombstoned))
         .or_else(|| range_struct_instantiation_suffix(name_path, adt, llbc, tombstoned))
         .or_else(|| range_inclusive_struct_instantiation_suffix(name_path, adt, llbc, tombstoned))
