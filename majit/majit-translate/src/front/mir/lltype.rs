@@ -15298,14 +15298,18 @@ mod translator_residual_path_tests {
     }
 }
 
-/// A callee reached through its real Rust ABI. It has no unstructured
-/// body to enter, or its path is in `dont_look_inside`.
+/// A callee reached through its native ABI. It has no graph anywhere in
+/// the loaded corpus, or its path is in `dont_look_inside`. This is
+/// `call.py` `CallControl.guess_call_kind`: a direct call is residual when
+/// its funcobj has no graph, or when policy refuses to look inside it.
 pub(in crate::front::mir) fn fun_decl_is_residual(
     llbc: &Llbc,
     fd: &FunDecl,
     dont_look_inside: &std::collections::HashSet<String>,
+    struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
 ) -> bool {
-    !fd.has_unstructured_body() || fun_decl_is_dont_look_inside(llbc, fd, dont_look_inside)
+    fun_decl_is_dont_look_inside(llbc, fd, dont_look_inside)
+        || !fun_decl_has_body_in_loaded_crate(fd, struct_fields, llbc)
 }
 
 pub(in crate::front::mir) fn gc_mut_ref_param_locals(

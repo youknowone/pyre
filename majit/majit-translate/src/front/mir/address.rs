@@ -507,8 +507,9 @@ fn residual_scalar_ref_callee(
     fd: &FunDecl,
     dont_look_inside: &std::collections::HashSet<String>,
     oopspec_fns: &OopspecFns<'_>,
+    struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
 ) -> bool {
-    fun_decl_is_residual(llbc, fd, dont_look_inside)
+    fun_decl_is_residual(llbc, fd, dont_look_inside, struct_fields)
         && !fun_decl_has_oopspec(fd, oopspec_fns)
         && !is_inlined_mem_exchange_path(fd.item_meta.name_path_str())
 }
@@ -521,6 +522,7 @@ pub(in crate::front::mir) fn collect_cell_scalar_locals(
     forward: &[bool],
     dont_look_inside: &std::collections::HashSet<String>,
     oopspec_fns: &OopspecFns<'_>,
+    struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
 ) -> CellScalarPlan {
     let n_locals = body.locals.locals.len();
     let mut locals = bit_set::BitSet::with_capacity(n_locals);
@@ -546,7 +548,7 @@ pub(in crate::front::mir) fn collect_cell_scalar_locals(
             .as_deref()
             .unwrap_or(fd.signature.inputs.as_slice());
         let residual_ref_callee =
-            residual_scalar_ref_callee(llbc, fd, dont_look_inside, oopspec_fns);
+            residual_scalar_ref_callee(llbc, fd, dont_look_inside, oopspec_fns, struct_fields);
         for (index, declared) in inputs.iter().enumerate() {
             let residual_ref =
                 residual_ref_callee && declared_residual_scalar_ref(declared, llbc, gc_struct_ids);
@@ -878,6 +880,7 @@ pub(in crate::front::mir) fn collect_function_scope_spill_cells(
     dont_look_inside: &std::collections::HashSet<String>,
     oopspec_fns: &OopspecFns<'_>,
     cell_locals: &bit_set::BitSet,
+    struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
 ) -> Vec<FunctionScopeCellPlan> {
     let mut out = Vec::new();
     for (bb_idx, block) in body.body().iter().enumerate() {
@@ -901,7 +904,7 @@ pub(in crate::front::mir) fn collect_function_scope_spill_cells(
             .as_deref()
             .unwrap_or(fd.signature.inputs.as_slice());
         let residual_ref_callee =
-            residual_scalar_ref_callee(llbc, fd, dont_look_inside, oopspec_fns);
+            residual_scalar_ref_callee(llbc, fd, dont_look_inside, oopspec_fns, struct_fields);
         for (index, declared) in inputs.iter().enumerate() {
             let residual_ref =
                 residual_ref_callee && declared_residual_scalar_ref(declared, llbc, gc_struct_ids);
@@ -1868,13 +1871,11 @@ impl<'a> Lowering<'a> {
             CallFunc::Regular(reg) => {
                 let id = regular_call_fun_decl_id(&reg.kind)?;
                 let fd = self.llbc.fn_by_id(id)?;
-                // A `dont_look_inside` body is entered through its Rust
-                // ABI, which takes the address of the word
-                // (`unwrap_residual_gc_mut_ref`). An Opaque import still
-                // has `&mut T` in its signature: wrap so pycall of the
-                // defining graph (`FunctionDesc.pycall`) sees the cell
-                // (`expand_pop_roots`).
-                if fun_decl_is_dont_look_inside(self.llbc, fd, self.dont_look_inside) {
+                // A residual call takes the native address of the word
+                // (`unwrap_residual_gc_mut_ref`). An Opaque import whose
+                // defining graph is loaded is regular: wrap so
+                // `FunctionDesc.pycall` sees the cell (`expand_pop_roots`).
+                if fun_decl_is_residual(self.llbc, fd, self.dont_look_inside, self.struct_fields) {
                     return None;
                 }
                 let mut cells = Vec::new();
@@ -2323,8 +2324,13 @@ impl<'a> Lowering<'a> {
         let inputs = subst_inputs
             .as_deref()
             .unwrap_or(fd.signature.inputs.as_slice());
-        let residual_ref_callee =
-            residual_scalar_ref_callee(self.llbc, fd, self.dont_look_inside, &self.oopspec_fns);
+        let residual_ref_callee = residual_scalar_ref_callee(
+            self.llbc,
+            fd,
+            self.dont_look_inside,
+            &self.oopspec_fns,
+            self.struct_fields,
+        );
         let mut spills = Vec::new();
         for (index, declared) in inputs.iter().enumerate() {
             let residual_ref = residual_ref_callee
@@ -2469,7 +2475,13 @@ impl<'a> Lowering<'a> {
         let Some(fd) = self.llbc.fn_by_id(*id) else {
             return Ok(());
         };
-        if !residual_scalar_ref_callee(self.llbc, fd, self.dont_look_inside, &self.oopspec_fns) {
+        if !residual_scalar_ref_callee(
+            self.llbc,
+            fd,
+            self.dont_look_inside,
+            &self.oopspec_fns,
+            self.struct_fields,
+        ) {
             return Ok(());
         }
         let subst_inputs = call_substituted_inputs(fd, &reg.generics, self.llbc);

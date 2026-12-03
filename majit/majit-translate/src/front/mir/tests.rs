@@ -84209,3 +84209,45 @@ fn real_unwrap_or_else_fn_item_input_starts_at_bottom() {
         graph.dump()
     );
 }
+
+/// `call.py` `CallControl.guess_call_kind`: a call is residual when its
+/// funcobj has no graph. `_lsprof`'s `RDict::get_value` is Opaque in the
+/// module artefact, but the object artefact carries its graph, so the call
+/// is regular; a std function with no loaded graph stays residual.
+#[test]
+fn opaque_import_with_a_loaded_graph_is_not_residual() {
+    let llbc = crate::test_support::load_ullbc(crate::runtime_names::artifacts::MODULE_ULLBC);
+    let no_dont_look_inside = std::collections::HashSet::new();
+    let find = |suffix: &str| {
+        llbc.iter_fun_decls()
+            .find(|fd| fd.item_meta.name_path_str().ends_with(suffix))
+            .unwrap_or_else(|| panic!("no FunDecl ending in {suffix}"))
+    };
+    let get_value = find("rordereddict::<Impl>::get_value");
+    assert!(!get_value.has_unstructured_body());
+    let now = find("time::<Impl>::now");
+    assert!(!now.has_unstructured_body());
+    // Stand-alone MODULE_ULLBC does not seed the prepass crate-root set.
+    // `fun_decl_has_body_in_loaded_crate` treats an Opaque import as a
+    // loaded graph only when that first segment is a local crate root.
+    let crate_root = get_value
+        .item_meta
+        .name_path_str()
+        .split("::")
+        .next()
+        .expect("get_value crate root");
+    crate::local_crates::with_local_crate_root(crate_root, || {
+        assert!(!super::lltype::fun_decl_is_residual(
+            llbc,
+            get_value,
+            &no_dont_look_inside,
+            None,
+        ));
+        assert!(super::lltype::fun_decl_is_residual(
+            llbc,
+            now,
+            &no_dont_look_inside,
+            None,
+        ));
+    });
+}
