@@ -54,58 +54,6 @@ impl crate::rordereddict::DirectCompare for IdentityKey {
     }
 }
 
-/// Two-object identity key for translated dictionaries keyed by a pair of
-/// GC objects. Both slots are rewritten by the owning object's custom trace.
-#[repr(C)]
-#[derive(Clone, Copy)]
-pub struct IdentityKeyPair {
-    pub first: IdentityKey,
-    pub second: IdentityKey,
-}
-
-impl IdentityKeyPair {
-    pub fn new(first: PyObjectRef, second: PyObjectRef) -> Self {
-        Self {
-            first: IdentityKey(first),
-            second: IdentityKey(second),
-        }
-    }
-}
-
-impl std::hash::Hash for IdentityKeyPair {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.first.hash(state);
-        self.second.hash(state);
-    }
-}
-
-impl PartialEq for IdentityKeyPair {
-    fn eq(&self, other: &Self) -> bool {
-        self.first == other.first && self.second == other.second
-    }
-}
-
-impl Eq for IdentityKeyPair {}
-
-impl crate::rordereddict::EntryDummy for IdentityKeyPair {
-    fn dummy() -> Self {
-        Self::new(std::ptr::null_mut(), std::ptr::null_mut())
-    }
-}
-
-impl crate::rordereddict::DirectCompare for IdentityKeyPair {
-    fn direct_compare(&self, key: &Self) -> bool {
-        self == key
-    }
-}
-
-impl crate::rordereddict::GcRefOffsets for IdentityKeyPair {
-    const GC_REF_OFFSETS: &'static [usize] = &[
-        std::mem::offset_of!(IdentityKeyPair, first),
-        std::mem::offset_of!(IdentityKeyPair, second),
-    ];
-}
-
 /// Stable native-address identity used as an RPython object-identity key.
 /// Signed word so `DICTENTRY.value` / `DICTENTRY.key` are primitives the
 /// codewriter already has interior-field descrs for.
@@ -148,10 +96,6 @@ pub type IdentityAddressDictStorage = crate::rordereddict::RDict<
     AddressValue,
     crate::dictmultiobject::ObjectKeyBuildHasher,
 >;
-
-/// `_lsprof` `W_Profiler.builtin_data`. Harvested as
-/// `Entry<IdentityKeyPair, AddressValue>`.
-pub type IdentityPairAddressDictStorage = crate::rordereddict::RDict<IdentityKeyPair, AddressValue>;
 
 /// `_lsprof` `ProfilerEntry.calls`. Harvested as `Entry<AddressKey, AddressValue>`.
 pub type AddressAddressDictStorage = crate::rordereddict::RDict<AddressKey, AddressValue>;
