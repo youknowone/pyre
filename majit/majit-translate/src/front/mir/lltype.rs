@@ -8074,7 +8074,7 @@ fn tyref_by_value_struct_shape<'l>(
     // is two words. An unsized slice paints `Ref`, so the
     // `gc_ref_pointer` exit would drop the metadata word; the aggregate
     // copy stays.
-    let raw_spelling = transparent_rawptr_payload_spelling(td, node, llbc);
+    let raw_spelling = transparent_rawptr_payload_spelling(td, node, llbc, tombstoned);
     let raw_is_fat = raw_spelling
         .as_deref()
         .is_some_and(crate::fat_ptr_layout::spelling_is_fat_ptr);
@@ -9537,6 +9537,7 @@ fn transparent_rawptr_payload_spelling(
     decl: &TypeDecl,
     owner: &serde_json::Value,
     llbc: &Llbc,
+    tombstoned: &std::collections::HashSet<String>,
 ) -> Option<String> {
     let (index, _) = transparent_nonzst_field(decl, llbc)?;
     let TypeDeclKind::Struct(fields) = &decl.kind else {
@@ -9548,7 +9549,9 @@ fn transparent_rawptr_payload_spelling(
     let node = tyref_node(&concrete, llbc)?;
     let peeled = type_node_peel_aliases(node, llbc).unwrap_or(node);
     type_node_raw_ptr_pointee(peeled, llbc)?;
-    Some(charon_type_value_to_ast_string(peeled, llbc, 0))
+    Some(charon_type_value_to_ast_string_with(
+        peeled, llbc, 0, tombstoned,
+    ))
 }
 
 /// `*mut` / `*const` spelling when `decl` is `#[repr(transparent)]` and
@@ -9567,8 +9570,9 @@ pub(in crate::front::mir) fn transparent_rawptr_field_spelling(
     decl: &TypeDecl,
     owner: &serde_json::Value,
     llbc: &Llbc,
+    tombstoned: &std::collections::HashSet<String>,
 ) -> Option<String> {
-    let spelling = transparent_rawptr_payload_spelling(decl, owner, llbc)?;
+    let spelling = transparent_rawptr_payload_spelling(decl, owner, llbc, tombstoned)?;
     if crate::fat_ptr_layout::spelling_is_fat_ptr(&spelling) {
         return None;
     }
@@ -11561,7 +11565,7 @@ fn field_ty_names_entry_family_holder(
 /// type arguments are type variables and one of whose fields is that
 /// holder (`field_ty_names_entry_family_typevar`).
 ///
-/// `visited` is the TypeDecl ids on the current path (`bookkeeper.py`
+/// `visited` is the TypeDecl ids searched in this query (`bookkeeper.py`
 /// `getdesc`). A revisited declaration is not a further holder.
 fn adt_node_is_entry_family_holder(
     node: &serde_json::Value,
@@ -11592,7 +11596,6 @@ fn adt_node_is_entry_family_holder(
     let holds = fields
         .iter()
         .any(|field| field_ty_names_entry_family_holder(&field.ty, llbc, visited));
-    visited.remove(&def_id);
     holds
 }
 
