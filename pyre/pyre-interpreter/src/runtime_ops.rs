@@ -2440,7 +2440,10 @@ pub fn range_iter_next_or_null(iter: PyObjectRef) -> Result<PyObjectRef, PyError
                 let item = if is_list(pyre_object::gc_roots::shadow_stack_get(base + 1)) {
                     w_list_getitem(pyre_object::gc_roots::shadow_stack_get(base + 1), idx_i64)
                 } else if is_str(pyre_object::gc_roots::shadow_stack_get(base + 1)) {
-                    pyre_object::w_str_getitem(pyre_object::gc_roots::shadow_stack_get(base + 1), idx_i64)
+                    pyre_object::w_str_getitem(
+                        pyre_object::gc_roots::shadow_stack_get(base + 1),
+                        idx_i64,
+                    )
                 } else {
                     w_tuple_getitem(pyre_object::gc_roots::shadow_stack_get(base + 1), idx_i64)
                 };
