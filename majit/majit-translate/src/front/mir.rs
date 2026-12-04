@@ -4866,7 +4866,13 @@ impl<'l> CrateLowering<'l> {
         elaborate_vec_drops(llbc, &mut body);
         // Same bracket erasure as `build_decl_body`: a clause-spec copy is a
         // jitcode body too, and upstream never has `gc_push_roots` in one.
-        let body = shadow_stack_erase::erase_or_keep(fd, body, llbc);
+        let body = shadow_stack_erase::erase_or_keep(fd, body, llbc, &|cfd| {
+            crate::front::llbc_hints::fun_decl_has_harvested_hint(
+                llbc,
+                cfd,
+                &self.state.always_inline,
+            )
+        });
         let signature = crate::front::clause_spec::substituted_signature(
             &fd.signature,
             llbc,
