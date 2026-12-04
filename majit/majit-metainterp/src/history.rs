@@ -6,6 +6,7 @@
 ///
 /// Reference: rpython/jit/metainterp/history.py TreeLoop
 use majit_backend::JitCellToken;
+use majit_ir::operand::Operand;
 use majit_ir::{
     CompileArena, DescrRef, InputArg, InputArgRc, Op, OpCode, OpRc, OpRef, Type, Value,
 };
@@ -748,12 +749,14 @@ impl TreeLoop {
         for ia in &inputargs {
             arena.adopt_inputarg(ia);
         }
+        let mut roots: Vec<Operand> = Vec::new();
         for op in &ops {
-            arena.adopt_closure(op.args_slice());
+            roots.extend(op.args_slice().iter().cloned());
             if let Some(fail_args) = op.guard_fail_args() {
-                arena.adopt_closure(fail_args);
+                roots.extend(fail_args.iter().cloned());
             }
         }
+        arena.adopt_closure(&roots);
         Self::from_oprc_in(inputargs, ops, snapshots, arena)
     }
 
@@ -1166,12 +1169,14 @@ impl TreeLoop {
         for ia in &new_inputargs {
             arena.adopt_inputarg(ia);
         }
+        let mut roots: Vec<Operand> = Vec::new();
         for op in &new_ops {
-            arena.adopt_closure(op.args_slice());
+            roots.extend(op.args_slice().iter().cloned());
             if let Some(fail_args) = op.guard_fail_args() {
-                arena.adopt_closure(fail_args);
+                roots.extend(fail_args.iter().cloned());
             }
         }
+        arena.adopt_closure(&roots);
         TreeLoop::from_oprc_in(new_inputargs, new_ops, remapped_snapshots, arena)
     }
 }
