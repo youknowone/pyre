@@ -2251,11 +2251,20 @@ pub struct PartialTrace {
 }
 
 impl PartialTrace {
+    /// Fixture constructor: mint an arena and adopt the boxes `ops` name,
+    /// matching `TreeLoop::from_oprc`. Production `retrace_needed` clones
+    /// `ExportedState.arena` (`compile.py` `compile_retrace` keeps
+    /// `partial_trace.operations` reachable as GC objects).
     pub fn new(ops: Vec<majit_ir::OpRc>, inputargs: Vec<InputArgRc>) -> Self {
+        let arena = CompileArena::new();
+        for ia in &inputargs {
+            arena.adopt_inputarg(ia);
+        }
+        arena.adopt_args_of(&ops);
         Self {
             ops,
             inputargs,
-            arena: CompileArena::new(),
+            arena,
         }
     }
 }
@@ -31868,6 +31877,33 @@ mod tests {
         assert_eq!(fail_args[0].to_opref().as_const_ptr(), Some(GcRef(0x8000)));
         // Non-Ref inline-Const slots untouched.
         assert_eq!(fail_args[1].to_opref(), OpRef::const_int(123));
+    }
+
+    /// `compile.py` `compile_retrace` `partial_trace.operations` keeps the
+    /// Const objects in args after the minting optimizer arena drops.
+    #[test]
+    fn partial_trace_new_keeps_const_args_after_source_arena_drop() {
+        let partial = {
+            let source = majit_ir::CompileArena::new();
+            let op = mk_op(
+                OpCode::PtrEq,
+                &[
+                    OpRef::const_ptr(GcRef(0x97_0000_4000)),
+                    OpRef::const_ptr(GcRef::NULL),
+                ],
+                10,
+                &source,
+            );
+            PartialTrace::new(vec![OpRc::new(op)], Vec::new())
+        };
+        assert_eq!(
+            partial.ops[0].arg(0).to_opref().as_const_ptr(),
+            Some(GcRef(0x97_0000_4000))
+        );
+        assert_eq!(
+            partial.ops[0].arg(1).to_opref().as_const_ptr(),
+            Some(GcRef::NULL)
+        );
     }
 
     /// Put the original address back. `intern` finds a slot by the address

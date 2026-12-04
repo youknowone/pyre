@@ -2491,7 +2491,7 @@ impl GuardRequirement {
     /// (`NotVirtualStateInfo._generate_guards`,
     /// `NotVirtualStateInfoPtr._generate_guards_knownclass`,
     /// `IntBound.make_guards`); pyre builds those constant args with
-    /// `Operand::const_from_value`.
+    /// `Operand::const_from_value_in`.
     ///
     /// Most variants emit a single guard; `GuardBounds` expands to the
     /// int_ge/int_le/int_and pairs of `IntBound::make_guards`

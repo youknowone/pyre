@@ -9306,7 +9306,7 @@ mod tests {
             .unwrap()
             .produced_short_op(&Operand::from_bound_op(&add20))
             .unwrap();
-        let const_box = Operand::const_from_value(Value::Int(1));
+        let const_box = Operand::const_from_value_in(Value::Int(1), &ctx.arena);
         let pop = crate::optimizeopt::info::PreambleOp {
             op: const_box.clone(),
             invented_name: false,
