@@ -1,14 +1,14 @@
 # pyre-check: max-pypy-ratio=12
 # pyre-check: jitstats-band=guard_failures=232
-# dynasm reads guard_failures 9334 (16 loops, 28 bridges, 1 aborted loop) at
-# check.py's 4MB PYPY_GC_NURSERY pin. `hit` also gets an entry trace at `#39`,
-# as PyPy grows mid-body `hit` entries. `use_contains`'s function-entry trace
-# aborts on a virtualizable escape during the `compare_value_from_tag` residual
-# call (`pyjitpl.py vable_after_residual_call`), where PyPy compiles it and
-# looks inside `list.find`; that abort is an open divergence. `use_subscript`,
-# whose `table[k]` is one residual call, gets no function-entry trace, as in
-# PyPy, whose entry bridges here are `use_contains`, `use_int`, `use_map` and
-# `use_str`.
+# Tracing use_contains can encounter a forcing callback during its residual
+# compare_value_from_tag and leave through ABORT_ESCAPE
+# (`pyjitpl.py MetaInterp.vable_after_residual_call`). PyPy 8 also records one
+# such escape with function_threshold=200 or 1700; entry-tracing timing decides
+# whether it encounters that callback. The checksums still require each callback
+# to run exactly once. Frame-chain links retain the runtime force operation
+# even when recording sees a plain frame: `virtualref.py force_virtual_if_necessary`
+# also accepts a JitVirtualRef on later entries. The internal force guard must
+# retain the enclosing CALL-entry image until getframe produces its result.
 # The wasm guest runs the minor-GC schedule off its allocation
 # volume, and moving the builtin module from each ExecutionContext to the
 # object space changed that volume. The band covers guard_failures only. The

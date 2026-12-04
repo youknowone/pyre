@@ -23754,7 +23754,10 @@ mod tests {
             StructLayout {
                 size: 16,
                 align: word,
-                gckind: crate::translator::rtyper::lltypesystem::lltype::GcKind::Raw,
+                // The explicit shell is the GC box written by setfield_gc_r.
+                // `jtransform.py rewrite_op_getfield` requires a GC owner for
+                // this mutable Ref load; raw-ref safety is tested separately.
+                gckind: crate::translator::rtyper::lltypesystem::lltype::GcKind::Gc,
                 repr_transparent: false,
                 fields: vec![
                     StructFieldLayout {
@@ -23844,7 +23847,7 @@ mod tests {
                 OpKind::FieldRead { field, .. } if field.name == "__pos_0"
             )
         });
-        let read = read.expect("payload seat stays a getfield");
+        let read = read.unwrap_or_else(|| panic!("payload seat stays a getfield; ops={ops:?}"));
         assert_eq!(
             read.result.as_ref(),
             Some(&payload),

@@ -1955,7 +1955,9 @@ fn abort_reachable_from(code: &[u8], pc: usize) -> bool {
         }
         let label = label_operand_offset(d.argcodes).map(|off| read_label(code, &d, off));
         let succs: Vec<usize> = match d.opname {
-            "ref_return" | "int_return" | "float_return" | "void_return" => Vec::new(),
+            "ref_return" | "int_return" | "float_return" | "void_return" | "unreachable" => {
+                Vec::new()
+            }
             "goto" => label.into_iter().collect(),
             "raise" | "reraise" => crate::jitcode_dispatch::try_catch_exception_at(code, d.next_pc)
                 .into_iter()
@@ -2477,9 +2479,9 @@ pub(crate) fn blackhole_blocker_summary(jitcode_index: usize) -> DescentBlockerS
 /// [`summarize_blackhole_blockers_inner`] for a callee, memoized on the
 /// callee's body when the answer belongs to that body.
 ///
-/// Cycle-safe the same way [`summarize_descent_blockers_cached`] is: a body
-/// already on the stack answers "executes an effect, names no blocker" for
-/// the occurrence that opened the cycle, and that answer is not stored.
+/// A body already on this blackhole scan's stack answers "executes an effect,
+/// names no blocker" for the occurrence that opened the cycle. `cycle_hits`
+/// prevents caching any answer that depends on that active-path result.
 fn summarize_blackhole_blockers_cached(
     jitcode_index: usize,
     seen: &mut Vec<usize>,
@@ -3990,7 +3992,16 @@ fn summarize_body_blockers_from(
                             for target in targets {
                                 push!(points, work, target, state.clone());
                             }
-                            push!(points, work, d.next_pc, state);
+                            // `flatten.py GraphFlattener.insert_exits` emits
+                            // `unreachable; ---` when the source switch has
+                            // no default link. It is a trap for invalid
+                            // discriminants, not a reachable flow-graph exit.
+                            // Preserve real default arms (including aborts).
+                            if crate::jitcode_runtime::decode_op_at(code, d.next_pc)
+                                .is_none_or(|next| next.opname != "unreachable")
+                            {
+                                push!(points, work, d.next_pc, state);
+                            }
                         }
                         None => {
                             for &target in &starts {
@@ -29074,15 +29085,17 @@ mod subwalk_checkpoint_tests {
                 step_effect_count: 0,
                 step_heap_writing: 0,
                 step_unjournaled: false,
-                step_heap_cache: None,
+                cut_residual_preamble: false,
                 residual_step: false,
                 ancestor_frames: std::ptr::null(),
                 ancestor_len: 0,
                 active_caller_pc: 0,
-                step_iter_checkpoint: None,
+                active_registers_r: std::ptr::null(),
                 step_send_ex_caller: None,
                 step_protocol_cont: None,
                 operator_residual_pc: None,
+                resume_residual_by_dest_write: ResidualDestWrite::No,
+                pending_foriter_consume: None,
             }
         }
 
@@ -31691,6 +31704,41 @@ pub(crate) fn dispatch_inline_call_dirf_kind<Sym: WalkSym>(
             unreachable!(
                 "walk() only exits on Terminate / SubReturn / SubRaise / SwitchToBlackhole"
             )
+        }
+    }
+}
+
+#[cfg(test)]
+mod resume_switch_tests {
+    use super::*;
+
+    #[test]
+    fn exhaustive_switch_trap_is_not_a_resume_successor() {
+        let opcodes = crate::jitcode_runtime::insns_opname_to_byte();
+        for (default, blocked) in [("unreachable/", false), ("abort/", true)] {
+            let code = [
+                opcodes["switch/id"],
+                0,
+                0,
+                0,
+                opcodes[default],
+                opcodes["void_return/"],
+            ];
+            let summary = summarize_body_blockers_from(
+                Some(0),
+                &code,
+                1,
+                &[],
+                |_, _, _| None,
+                &mut |_, _| true,
+                &mut |_| false,
+                &mut |_| Some(vec![5]),
+                &[],
+                &mut |_| None,
+                &[],
+            );
+            assert!(!summary.body_not_walked, "{default}: {summary:?}");
+            assert_eq!(summary.blocker_effect_free.is_some(), blocked, "{default}");
         }
     }
 }

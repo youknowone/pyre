@@ -17189,13 +17189,13 @@ mod tests {
                 majit_ir::Value::Ref(majit_ir::GcRef(live_cell as usize)),
             )),
         );
-        // The array item comes from the vable section (`resume.py consume_vable_info`); the after-call result stays in the
-        // register (`registers_r[2]`) until the resumed jitcode stores it.
+        // The array item comes from the vable section (`resume.py consume_vable_info`),
+        // which this after-call fixture explicitly seeds with the result.
         assert_eq!(
             ctx.virtualizable_entry_at(array_base + 2),
             Some((
-                OpRef::input_arg_ref(6),
-                majit_ir::Value::Ref(majit_ir::GcRef(local0 as usize)),
+                OpRef::input_arg_ref(8),
+                majit_ir::Value::Ref(majit_ir::GcRef(stack0 as usize)),
             )),
         );
         assert_eq!(

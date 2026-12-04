@@ -2013,7 +2013,7 @@ mod tests {
         assert!(pjc.pcdep_trivia_exact_for_jitcode_pc(4).is_none());
         assert_eq!(
             pjc.pcdep_trivia_for_jitcode_pc(4),
-            Some(&[(1u8, 2u16, 7u16)][..])
+            Some(vec![(1u8, 2u16, 7u16)])
         );
     }
 }
