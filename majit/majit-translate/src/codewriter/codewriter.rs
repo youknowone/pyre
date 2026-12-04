@@ -886,6 +886,13 @@ impl CodeWriter {
                 &|name| struct_is_repr_transparent(callcontrol, name),
                 &|name| interior_struct_layout(callcontrol, name),
                 &|name| struct_is_raw_flavor(callcontrol, name),
+                &|target| {
+                    callcontrol
+                        .target_to_path_and_graph(target)
+                        .and_then(|(_, callee)| {
+                            crate::codewriter::interior_ptr::graph_interior_return_type(&callee)
+                        })
+                },
             );
         }
         // rstr.py `StringRepr.convert_const` resolves string literals into

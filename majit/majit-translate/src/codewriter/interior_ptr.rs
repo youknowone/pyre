@@ -16,8 +16,8 @@ use std::collections::{HashMap, HashSet};
 use crate::annotator::model::SomeValue;
 use crate::flowspace::model::{ConstValue, Variable};
 use crate::model::{
-    ConcreteType, ExitSwitch, FieldDescriptor, FunctionGraph, LinkArg, OpKind, RawWordDescr,
-    SpaceOperation, ValueType,
+    CallTarget, ConcreteType, ExitSwitch, FieldDescriptor, FunctionGraph, LinkArg, OpKind,
+    RawWordDescr, SpaceOperation, ValueType,
 };
 use crate::translator::rtyper::flowspace_adapter::LegacyToTyped;
 use crate::translator::rtyper::llannotation::SomeInteriorPtr;
@@ -859,9 +859,9 @@ fn rewrite_block_stores(
     }
 }
 
-fn concretetype_is_interior_struct(var: &Variable) -> bool {
-    match var.concretetype() {
-        Some(LowLevelType::Ptr(ptr)) => match &ptr.TO {
+fn lltype_is_interior_ptr(ty: &LowLevelType) -> bool {
+    match ty {
+        LowLevelType::Ptr(ptr) => match &ptr.TO {
             PtrTarget::Struct(struct_t) => {
                 struct_t._name == "Interior"
                     && matches!(
@@ -872,6 +872,126 @@ fn concretetype_is_interior_struct(var: &Variable) -> bool {
             _ => false,
         },
         _ => false,
+    }
+}
+
+fn concretetype_is_interior_struct(var: &Variable) -> bool {
+    var.concretetype()
+        .as_ref()
+        .is_some_and(lltype_is_interior_ptr)
+}
+
+/// `InteriorPtrRepr.lowleveltype`: `Ptr(_interior_ptr_type_with_index(TO))`
+/// when the interior pointer has an index offset (`rptr.py`).
+fn interior_object_lltype(ip: &SomeInteriorPtr) -> Option<LowLevelType> {
+    let item_ty = interior_getitem_item_type(ip)?;
+    let parent = ptr_from_container_lowleveltype(&ip.ll_ptrtype);
+    Some(LowLevelType::Ptr(Box::new(Ptr {
+        TO: PtrTarget::Struct(parent._interior_ptr_type_with_index(&item_ty)),
+    })))
+}
+
+/// Values the graph returns: the returnblock phi and each predecessor
+/// link argument (`FunctionGraph.returnblock` / `Link.args`).
+fn returned_values(graph: &FunctionGraph) -> Vec<Variable> {
+    let mut out = Vec::new();
+    if let Some(phi) = graph.block(graph.returnblock).inputargs.first() {
+        out.push(phi.clone());
+    }
+    for block in graph.iter_blocks() {
+        for link in &block.exits {
+            if link.target != graph.returnblock {
+                continue;
+            }
+            if let Some(LinkArg::Value(v)) = link.args.first() {
+                out.push(v.clone());
+            }
+        }
+    }
+    out
+}
+
+#[expect(
+    clippy::mutable_key_type,
+    reason = "Eq and Hash use immutable identity/value data; interior mutation is excluded, matching RPython identity-keyed dict semantics"
+)]
+fn interior_type_of_value(
+    graph: &FunctionGraph,
+    var: &Variable,
+    visiting: &mut HashSet<Variable>,
+) -> Option<LowLevelType> {
+    if !visiting.insert(var.clone()) {
+        return None;
+    }
+    if let Some(ct) = var.concretetype()
+        && lltype_is_interior_ptr(&ct)
+    {
+        return Some(ct);
+    }
+    if let Some(ann) = var.annotation.borrow().as_ref()
+        && let SomeValue::InteriorPtr(ip) = ann.as_ref()
+        && let Some(ty) = interior_object_lltype(ip)
+    {
+        return Some(ty);
+    }
+    for (_, op) in graph.iter_block_ops() {
+        if op.result.as_ref() != Some(var) {
+            continue;
+        }
+        return match &op.kind {
+            OpKind::UnaryOp {
+                op: name, operand, ..
+            } if name == "same_as" => interior_type_of_value(graph, operand, visiting),
+            OpKind::ArrayRead { .. } => {
+                array_read_interior_from_shape(op).and_then(|ip| interior_object_lltype(&ip))
+            }
+            OpKind::New { owner, .. } if owner == "Interior" => {
+                var.concretetype().filter(|ct| lltype_is_interior_ptr(ct))
+            }
+            _ => None,
+        };
+    }
+    None
+}
+
+/// Callee `FUNC.RESULT` when that result is an Interior `{ptr, index}`
+/// object (`InteriorPtrRepr.lowleveltype`).
+pub(crate) fn graph_interior_return_type(graph: &FunctionGraph) -> Option<LowLevelType> {
+    let mut visiting = HashSet::new();
+    for var in returned_values(graph) {
+        visiting.clear();
+        if let Some(ty) = interior_type_of_value(graph, &var, &mut visiting) {
+            return Some(ty);
+        }
+    }
+    None
+}
+
+/// `rtyper.py` `translate_hl_to_ll`: `op.result.concretetype =
+/// hop.r_result.lowleveltype`. `HighLevelOp.setup` sets `r_result` from
+/// the callee return annotation; for an Interior that is
+/// `InteriorPtrRepr.lowleveltype`.
+fn stamp_call_results_from_callee_interior(
+    graph: &FunctionGraph,
+    callee_return_type: &dyn Fn(&CallTarget) -> Option<LowLevelType>,
+) {
+    for (_, op) in graph.iter_block_ops() {
+        let OpKind::Call { target, .. } = &op.kind else {
+            continue;
+        };
+        let Some(result) = op.result.as_ref() else {
+            continue;
+        };
+        if concretetype_is_interior_struct(result) {
+            continue;
+        }
+        let Some(ty) = callee_return_type(target) else {
+            continue;
+        };
+        if !lltype_is_interior_ptr(&ty) {
+            continue;
+        }
+        result.set_concretetype(Some(ty));
     }
 }
 
@@ -1105,9 +1225,11 @@ pub(crate) fn rewrite_store_through_ptr(
 }
 
 /// Skip-path scheduling: raw-address `LoadThroughPtr` / `StoreThroughPtr`
-/// first, then the Interior representation rewrite with an empty
-/// `LegacyToTyped`. `InteriorPtrRepr` is a representation rewrite and
-/// does not depend on which annotation route published the graph.
+/// first, stamp Call results whose callee returns an Interior object
+/// (`rtype_direct_call` / `hop.r_result.lowleveltype`), then the Interior
+/// representation rewrite with an empty `LegacyToTyped`.
+/// `InteriorPtrRepr` is a representation rewrite and does not depend on
+/// which annotation route published the graph.
 pub(crate) fn lower_unannotated_interior_accesses(
     graph: &mut FunctionGraph,
     struct_is_repr_transparent: &dyn Fn(&str) -> bool,
@@ -1116,8 +1238,10 @@ pub(crate) fn lower_unannotated_interior_accesses(
     )
         -> Option<crate::translator::backendopt::malloc::MallocStructLayout>,
     is_raw_flavor: &dyn Fn(&str) -> bool,
+    callee_return_type: &dyn Fn(&CallTarget) -> Option<LowLevelType>,
 ) {
     lower_through_ptr_without_annotation(graph);
+    stamp_call_results_from_callee_interior(graph, callee_return_type);
     rewrite_store_through_ptr(
         graph,
         &LegacyToTyped::new(),
@@ -1994,7 +2118,115 @@ mod tests {
             false,
         );
         graph.set_return(entry, None);
-        lower_unannotated_interior_accesses(&mut graph, &|_| false, &|_| None, &|_| false);
+        lower_unannotated_interior_accesses(&mut graph, &|_| false, &|_| None, &|_| false, &|_| {
+            None
+        });
+        let writes: Vec<_> = graph
+            .iter_block_ops()
+            .filter_map(|(_, op)| match &op.kind {
+                OpKind::InteriorFieldWrite { field, .. } => Some(field.name.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(writes, vec!["value".to_string(), "n".to_string()]);
+        assert!(graph.iter_block_ops().all(|(_, op)| {
+            !matches!(
+                &op.kind,
+                OpKind::FieldWrite { field, .. } if field.owner_root.as_deref() == Some("Entry")
+            )
+        }));
+    }
+
+    /// Skip-path `Call` whose result has no Interior concretetype: the
+    /// callee graph returns an Interior object, so the result is stamped
+    /// (`rtype_direct_call` / `hop.r_result`) and element FieldWrites
+    /// become `InteriorFieldWrite`.
+    #[test]
+    fn unannotated_call_returning_interior_field_writes_become_interior_stores() {
+        use crate::model::{CallTarget, FieldDescriptor};
+
+        let callee = unannotated_cell_getitem_graph(false);
+        let interior_ty = super::graph_interior_return_type(&callee)
+            .expect("callee ArrayRead of a container item is Interior");
+        let mut graph = FunctionGraph::new("call_result_entry_store_unstamped");
+        let entry = graph.startblock;
+        let input = |graph: &mut FunctionGraph, name: &str, ty: ValueType| {
+            graph
+                .push_op_var(
+                    entry,
+                    OpKind::Input {
+                        name: name.into(),
+                        ty,
+                        class_root: None,
+                        param: None,
+                    },
+                    true,
+                )
+                .unwrap()
+        };
+        let entries = input(&mut graph, "entries", ValueType::Ref(None));
+        let index = input(&mut graph, "i", ValueType::Int);
+        let value = input(&mut graph, "v", ValueType::Ref(None));
+        let n = input(&mut graph, "n", ValueType::Int);
+        graph.push_inputarg_var(entry, entries.clone());
+        graph.push_inputarg_var(entry, index.clone());
+        graph.push_inputarg_var(entry, value.clone());
+        graph.push_inputarg_var(entry, n.clone());
+        let interior = graph
+            .push_op_var(
+                entry,
+                OpKind::Call {
+                    target: CallTarget::function_path(["callee_getitem"]),
+                    args: crate::model::call_args(vec![entries, index]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        assert!(
+            !concretetype_is_interior_struct(&interior),
+            "Call result starts without Interior concretetype"
+        );
+        graph.push_op_var(
+            entry,
+            OpKind::FieldWrite {
+                base: interior.clone(),
+                field: FieldDescriptor::new("value", Some("Entry".into())),
+                value: LinkArg::Value(value),
+                ty: ValueType::Ref(None),
+            },
+            false,
+        );
+        graph.push_op_var(
+            entry,
+            OpKind::FieldWrite {
+                base: interior.clone(),
+                field: FieldDescriptor::new("n", Some("Entry".into())),
+                value: LinkArg::Value(n),
+                ty: ValueType::Int,
+            },
+            false,
+        );
+        graph.set_return(entry, None);
+        let interior_ty_for_lookup = interior_ty.clone();
+        lower_unannotated_interior_accesses(
+            &mut graph,
+            &|_| false,
+            &|_| None,
+            &|_| false,
+            &|target| match target {
+                CallTarget::FunctionPath { segments, .. }
+                    if segments.last().map(String::as_str) == Some("callee_getitem") =>
+                {
+                    Some(interior_ty_for_lookup.clone())
+                }
+                _ => None,
+            },
+        );
+        assert!(
+            concretetype_is_interior_struct(&interior),
+            "Call result is stamped with the callee Interior type"
+        );
         let writes: Vec<_> = graph
             .iter_block_ops()
             .filter_map(|(_, op)| match &op.kind {
