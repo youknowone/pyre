@@ -402,14 +402,7 @@ fn forget_optimization_info<T: OptimizationInfoItem>(items: &[T]) {
 /// arena must adopt those cells (`CompileArena::adopt_closure`) before
 /// the slot drops.
 fn adopt_ops_constants(arena: &majit_ir::CompileArena, ops: &[OpRc]) {
-    let mut roots: Vec<Operand> = Vec::new();
-    for op in ops {
-        roots.extend(op.args_slice().iter().cloned());
-        if let Some(fail_args) = op.guard_fail_args() {
-            roots.extend(fail_args.iter().cloned());
-        }
-    }
-    arena.adopt_closure(&roots);
+    arena.adopt_args_of(ops);
 }
 
 trait OptimizationInfoItem {

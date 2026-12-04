@@ -172,6 +172,19 @@ impl CompileArena {
         }
     }
 
+    /// Adopt everything reachable from the args and fail args of `ops`, in one
+    /// `adopt_closure` walk.
+    pub fn adopt_args_of(&self, ops: &[OpRc]) {
+        let mut roots: Vec<Operand> = Vec::new();
+        for op in ops {
+            roots.extend(op.args_slice().iter().cloned());
+            if let Some(fail_args) = op.guard_fail_args() {
+                roots.extend(fail_args.iter().cloned());
+            }
+        }
+        self.adopt_closure(&roots);
+    }
+
     /// Adopt every op, inputarg, and const `other` holds.
     pub fn adopt_all_from(&self, other: &CompileArena) {
         if std::ptr::eq(self, other) {

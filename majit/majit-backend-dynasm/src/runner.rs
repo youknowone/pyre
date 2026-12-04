@@ -2697,8 +2697,7 @@ impl DynasmBackend {
             let rewriter = self.gc_rewriter();
             use majit_gc::GcRewriter;
             // `RewriteState::const_int` emits fresh `ConstInt`s inline.
-            let (rewritten, gcrefs) =
-                rewriter.rewrite_for_gc_with_constants(ops, Rc::clone(&arena));
+            let (rewritten, gcrefs) = rewriter.rewrite_for_gc_with_constants(ops, &arena);
             (rewritten, gcrefs, arena)
         }
     }

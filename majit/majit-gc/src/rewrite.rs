@@ -3846,7 +3846,7 @@ impl GcRewriterImpl {
 }
 
 impl GcRewriter for GcRewriterImpl {
-    fn rewrite_for_gc(&self, ops: &[OpRc], arena: Rc<CompileArena>) -> Vec<OpRc> {
+    fn rewrite_for_gc(&self, ops: &[OpRc], arena: &Rc<CompileArena>) -> Vec<OpRc> {
         let (rewritten, gcrefs) = self.rewrite_for_gc_with_constants(ops, arena);
         // This wrapper drops the gc_table output list. A non-null ConstPtr
         // operand is rewritten to LoadFromGcTable, which needs that list to
@@ -3863,7 +3863,7 @@ impl GcRewriter for GcRewriterImpl {
     fn rewrite_for_gc_with_constants(
         &self,
         ops: &[OpRc],
-        arena: Rc<CompileArena>,
+        arena: &Rc<CompileArena>,
     ) -> (Vec<OpRc>, Vec<GcRef>) {
         let (mut parts, gcrefs) = self
             .rewrite_for_gc_segments(std::slice::from_ref(&ops), arena)
@@ -3874,7 +3874,7 @@ impl GcRewriter for GcRewriterImpl {
     fn rewrite_for_gc_segments(
         &self,
         segments: &[&[OpRc]],
-        arena: Rc<CompileArena>,
+        arena: &Rc<CompileArena>,
     ) -> Option<(Vec<Vec<OpRc>>, Vec<GcRef>)> {
         // `GcRewriterAssembler.rewrite` runs once per assemble_bridge, so
         // each segment starts from a fresh RewriteState. The result-position
@@ -3891,7 +3891,7 @@ impl GcRewriter for GcRewriterImpl {
         let mut gcrefs = Vec::new();
         let mut outs = Vec::with_capacity(views.len());
         for ops in views {
-            let mut st = RewriteState::new(ops.len(), next_pos, Rc::clone(&arena));
+            let mut st = RewriteState::new(ops.len(), next_pos, Rc::clone(arena));
             st.gcrefs_output_list = std::mem::take(&mut gcrefs);
             self.rewrite_ops_with_state(ops, &mut st);
             next_pos = st.next_pos;
@@ -3985,7 +3985,7 @@ mod tests {
         fn rewrite_ops(&self, ops: &[Op]) -> (Vec<OpRc>, Rc<CompileArena>) {
             let arena = CompileArena::new();
             let boxed: Vec<OpRc> = ops.iter().cloned().map(OpRc::new).collect();
-            let rewritten = GcRewriter::rewrite_for_gc(self, &boxed, Rc::clone(&arena));
+            let rewritten = GcRewriter::rewrite_for_gc(self, &boxed, &arena);
             (rewritten, arena)
         }
 
@@ -3995,7 +3995,7 @@ mod tests {
         ) -> (Vec<OpRc>, Vec<GcRef>, Rc<CompileArena>) {
             let arena = CompileArena::new();
             let boxed: Vec<OpRc> = ops.iter().cloned().map(OpRc::new).collect();
-            let (rewritten, gcrefs) = self.rewrite_for_gc_with_constants(&boxed, Rc::clone(&arena));
+            let (rewritten, gcrefs) = self.rewrite_for_gc_with_constants(&boxed, &arena);
             (rewritten, gcrefs, arena)
         }
     }
@@ -5315,7 +5315,7 @@ mod tests {
             OpRc::new(Op::new(OpCode::Jump, &[])),
         ];
         let recorded = boxed[1].clone();
-        let result = GcRewriter::rewrite_for_gc(&rw, &boxed, Rc::clone(&arena));
+        let result = GcRewriter::rewrite_for_gc(&rw, &boxed, &arena);
         let out = result
             .iter()
             .find(|o| o.opcode == OpCode::GuardTrue)
@@ -5718,14 +5718,14 @@ mod tests {
         let seg1: Vec<OpRc> = vec![OpRc::new(new_op.clone())];
         let seg2: Vec<OpRc> = vec![OpRc::new(store.clone())];
         let (parts, _gcrefs) = rw
-            .rewrite_for_gc_segments(&[&seg1, &seg2], Rc::clone(&arena))
+            .rewrite_for_gc_segments(&[&seg1, &seg2], &arena)
             .expect("segmented rewrite");
         assert!(
             parts[1].iter().any(|op| op.opcode == OpCode::CondCallGcWb),
             "segment 2 must barrier a store into an object allocated in segment 1"
         );
         let combined = vec![OpRc::new(new_op), OpRc::new(store)];
-        let (flat, _) = rw.rewrite_for_gc_with_constants(&combined, Rc::clone(&arena));
+        let (flat, _) = rw.rewrite_for_gc_with_constants(&combined, &arena);
         assert!(
             !flat.iter().any(|op| op.opcode == OpCode::CondCallGcWb),
             "one trace elides the barrier because wb_applied survives the allocation"
@@ -6394,7 +6394,7 @@ mod tests {
         let guard_rc = OpRc::new(guard);
         let boxed = vec![alloc_rc, guard_rc.clone()];
         let arena = CompileArena::new();
-        let (result, _) = rw.rewrite_for_gc_with_constants(&boxed, Rc::clone(&arena));
+        let (result, _) = rw.rewrite_for_gc_with_constants(&boxed, &arena);
         assert_eq!(
             guard_rc.pos().get(),
             OpRef::void_op(11),

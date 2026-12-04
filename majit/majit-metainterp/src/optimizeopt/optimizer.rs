@@ -6961,7 +6961,7 @@ mod tests {
         b.op(OpCode::IntAdd, &[x.clone(), y.clone()]);
         b.op(OpCode::IntAdd, &[x.clone(), y.clone()]);
         b.op(OpCode::Jump, &[]);
-        let (ops, inputs) = b.build();
+        let (ops, inputs, _arena) = b.build();
         opt.trace_inputargs = vec![x.clone(), y.clone()];
         let num_inputs = inputs.len();
         let result = opt
@@ -7134,7 +7134,7 @@ mod tests {
         let x = b.input(Type::Int, 0);
         let y = b.input(Type::Int, 1);
         b.op(OpCode::Finish, std::slice::from_ref(&x));
-        let (ops, inputs) = b.build();
+        let (ops, inputs, _arena) = b.build();
         opt.trace_inputargs = vec![x.clone(), y.clone()];
         opt.snapshot_boxes = seed_empty_guard_snapshots_oprc(&ops);
         opt.optimize_with_constants_and_inputs_oprc(
@@ -7171,7 +7171,7 @@ mod tests {
         b.op(OpCode::IntAdd, &[x.clone(), y.clone()]);
         b.op(OpCode::GuardNonnull, &[x.clone()]);
         b.op(OpCode::Finish, &[]);
-        let (ops, inputs) = b.build();
+        let (ops, inputs, _arena) = b.build();
         opt.trace_inputargs = vec![x.clone(), y.clone()];
         let num_inputs = inputs.len();
         opt.snapshot_boxes = seed_empty_guard_snapshots_oprc(&ops);
@@ -7958,7 +7958,7 @@ mod tests {
         b.op(OpCode::IntAdd, &[x.clone(), y.clone()]);
         b.op(OpCode::GuardTrue, std::slice::from_ref(&x));
         b.op(OpCode::Finish, &[]);
-        let (ops, inputs) = b.build();
+        let (ops, inputs, _arena) = b.build();
         // The GuardTrue (ops[1]) keeps both header inputs as fail args; bind
         // them to the same canonical InputArg boxes the header threads.
         ops[1].setfailargs(vec![x.clone(), y.clone()].into());
@@ -8231,7 +8231,7 @@ mod tests {
         let y = b.input(Type::Int, 1);
         b.op(OpCode::IntAdd, &[x.clone(), y.clone()]);
         b.op(OpCode::Jump, &[x.clone(), x.clone()]);
-        let (ops, inputs) = b.build();
+        let (ops, inputs, _arena) = b.build();
         opt.trace_inputargs = vec![x.clone(), y.clone()];
         let result = opt
             .optimize_with_constants_and_inputs_oprc(
@@ -8295,7 +8295,7 @@ mod tests {
         let mut b = TraceBuilder::new();
         let p_new = b.op_with_descr(OpCode::New, &[], make_size_descr(16));
         b.op(OpCode::Jump, std::slice::from_ref(&p_new));
-        let (ops, inputs) = b.build();
+        let (ops, inputs, _arena) = b.build();
 
         let mut opt = Optimizer::default_pipeline();
         let mut constants = majit_ir::ConstMap::default();

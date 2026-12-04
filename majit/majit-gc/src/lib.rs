@@ -2398,7 +2398,7 @@ pub trait GcRewriter: Send {
     /// Input and output stay `OpRc` so the rewriter can hand the same
     /// objects `rewrite.py GcRewriterAssembler.rewrite` appends to
     /// `self.newops` — no `Op` clone at the backend boundary.
-    fn rewrite_for_gc(&self, ops: &[OpRc], arena: Rc<CompileArena>) -> Vec<OpRc>;
+    fn rewrite_for_gc(&self, ops: &[OpRc], arena: &Rc<CompileArena>) -> Vec<OpRc>;
     /// Rewrite and collect the gc_table gcrefs. The gcrefs list is the
     /// per-loop reference-constant list collected by `remove_constptr`
     /// (`GcRewriterAssembler.rewrite`'s `gcrefs_output_list`); the backend
@@ -2408,7 +2408,7 @@ pub trait GcRewriter: Send {
     fn rewrite_for_gc_with_constants(
         &self,
         ops: &[OpRc],
-        arena: Rc<CompileArena>,
+        arena: &Rc<CompileArena>,
     ) -> (Vec<OpRc>, Vec<GcRef>) {
         (self.rewrite_for_gc(ops, arena), Vec::new())
     }
@@ -2419,7 +2419,7 @@ pub trait GcRewriter: Send {
     fn rewrite_for_gc_segments(
         &self,
         segments: &[&[OpRc]],
-        arena: Rc<CompileArena>,
+        arena: &Rc<CompileArena>,
     ) -> Option<(Vec<Vec<OpRc>>, Vec<GcRef>)> {
         let _ = (segments, arena);
         None

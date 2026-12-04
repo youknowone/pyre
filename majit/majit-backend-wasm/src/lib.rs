@@ -2579,7 +2579,7 @@ pub fn rewrite_ops_for_gc_with(
     let boxed: Vec<majit_ir::OpRc> = ops.into_iter().map(majit_ir::OpRc::new).collect();
     // `RewriteState::const_int` emits fresh `ConstInt`s inline.
     // ZeroArray scales are `st.const_int`.
-    let (rewritten, gcrefs) = rewriter.rewrite_for_gc_with_constants(&boxed, arena);
+    let (rewritten, gcrefs) = rewriter.rewrite_for_gc_with_constants(&boxed, &arena);
     let (ops, mut keep) = codegen::ops_with_arg_keepalive(rewritten);
     keep.extend(boxed);
     let table = (!gcrefs.is_empty()).then(|| majit_gc::GcTable::from_gcrefs(&gcrefs));
@@ -4759,9 +4759,14 @@ unsafe impl Send for WasmBackend {}
 /// out of bounds. The native backends normalize positions before codegen
 /// (dynasm `prepare_ops_for_compile`, cranelift `normalize_ops_for_codegen_simple`);
 /// the wasm backend does the same here.
-fn normalize_ops_for_codegen(inputargs: &[InputArgRc], ops: &[OpRc]) -> Vec<Op> {
+fn normalize_ops_for_codegen(
+    inputargs: &[InputArgRc],
+    ops: &[OpRc],
+    arena: &CompileArena,
+) -> Vec<Op> {
     let num_inputs = inputargs.len() as u32;
-    ops.iter()
+    let normalized: Vec<Op> = ops
+        .iter()
         .enumerate()
         .map(|(op_idx, op)| {
             let normalized = (**op).clone();
@@ -4773,7 +4778,9 @@ fn normalize_ops_for_codegen(inputargs: &[InputArgRc], ops: &[OpRc]) -> Vec<Op> 
             }
             normalized
         })
-        .collect()
+        .collect();
+    arena.adopt_args_of(ops);
+    normalized
 }
 
 fn wasm_unsupported_trace_reason(ops: &[Op], allow_ca: bool) -> Option<String> {
@@ -5486,7 +5493,7 @@ impl majit_backend::Backend for WasmBackend {
             majit_backend::record_compiled_loop_token(&self.cpu_tracker, &clt);
         }
         let arena = CompileArena::new();
-        let mut ops_owned: Vec<Op> = normalize_ops_for_codegen(inputargs, ops);
+        let mut ops_owned: Vec<Op> = normalize_ops_for_codegen(inputargs, ops, &arena);
         codegen::materialize_unbound_label_args(inputargs, &mut ops_owned, &arena);
         // Locs are read by `rewrite_ops_for_gc`. An entry bridge's tail
         // offsets depend only on the target's prefix and `frame_bytes`, which
@@ -6026,7 +6033,7 @@ impl majit_backend::Backend for WasmBackend {
         // extra recovery layout is needed. `descr_owning_jct` names the
         // source loop (`compile.py do_compile_bridge` / `assemble_bridge`).
         let arena = CompileArena::new();
-        let ops_owned: Vec<Op> = normalize_ops_for_codegen(inputargs, ops);
+        let ops_owned: Vec<Op> = normalize_ops_for_codegen(inputargs, ops, &arena);
         if let Some(reason) = missing_call_assembler_locs(&ops_owned) {
             diag_bump(1);
             // This trace's callee locs are unpublished. A later trace of
@@ -9012,7 +9019,7 @@ mod tests {
         Rc<CompileArena>,
     ) {
         let arena = CompileArena::new();
-        let mut ops_owned = normalize_ops_for_codegen(inputargs, ops);
+        let mut ops_owned = normalize_ops_for_codegen(inputargs, ops, &arena);
         codegen::materialize_unbound_label_args(inputargs, &mut ops_owned, &arena);
         let (ops, keep, table) = backend.rewrite_ops_for_gc(ops_owned, Rc::clone(&arena));
         (ops, keep, table, arena)

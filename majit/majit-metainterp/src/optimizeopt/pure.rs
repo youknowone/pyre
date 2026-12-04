@@ -2241,7 +2241,7 @@ mod tests {
         let mut b = crate::history::test_support::TraceBuilder::new();
         let funcptr = b.input(Type::Ref, 0);
         b.op(OpCode::CallPureR, &[funcptr]);
-        let (ops, inputs) = b.build();
+        let (ops, inputs, _arena) = b.build();
 
         let mut opt = Optimizer::new();
         opt.trace_inputargs = trace_inputargs_from_ops(&ops, &inputs);
@@ -2267,7 +2267,7 @@ mod tests {
         let struct_box = b.input(Type::Ref, 0);
         let value = b.input(Type::Int, 1);
         b.op(OpCode::SetfieldGc, &[struct_box, value]);
-        let (ops, inputs) = b.build();
+        let (ops, inputs, _arena) = b.build();
 
         let mut opt = Optimizer::new();
         opt.trace_inputargs = trace_inputargs_from_ops(&ops, &inputs);
@@ -2372,7 +2372,7 @@ mod tests {
         let f1 = b.input(Type::Float, 1);
         b.op(OpCode::FloatAdd, &[f0.clone(), f1.clone()]);
         b.op(OpCode::FloatAdd, &[f0, f1]);
-        let (ops, inputs) = b.build();
+        let (ops, inputs, _arena) = b.build();
 
         let mut opt = Optimizer::new();
         opt.trace_inputargs = trace_inputargs_from_ops(&ops, &inputs);
@@ -2399,7 +2399,7 @@ mod tests {
         b.op(OpCode::FloatNeg, &[x.clone()]);
         let neg_one = Operand::const_from_value_in(Value::Float(-1.0), &arena);
         b.op(OpCode::FloatMul, &[x, neg_one]);
-        let (ops, inputs) = b.build();
+        let (ops, inputs, _arena) = b.build();
 
         let mut opt = Optimizer::new();
         opt.trace_inputargs = trace_inputargs_from_ops(&ops, &inputs);
@@ -2440,7 +2440,7 @@ mod tests {
         b.op(OpCode::IntAddOvf, &[a, rhs]);
         let neg_one = Operand::const_from_value_in(Value::Float(-1.0), &arena);
         b.op(OpCode::FloatMul, &[x, neg_one]);
-        let (ops, inputs) = b.build();
+        let (ops, inputs, _arena) = b.build();
 
         let mut opt = Optimizer::new();
         opt.trace_inputargs = trace_inputargs_from_ops(&ops, &inputs);
@@ -2744,7 +2744,7 @@ mod tests {
         let f0 = b.input(Type::Float, 0);
         b.op(OpCode::CallPureF, std::slice::from_ref(&f0));
         b.op(OpCode::CallPureN, &[f0]);
-        let (ops, inputs) = b.build();
+        let (ops, inputs, _arena) = b.build();
 
         let mut opt = Optimizer::new();
         opt.trace_inputargs = trace_inputargs_from_ops(&ops, &inputs);

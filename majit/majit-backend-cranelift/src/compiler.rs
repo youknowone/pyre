@@ -9481,11 +9481,15 @@ fn snapshot_ops(ops: &[OpRc]) -> Vec<OpRc> {
 /// The trace id is assigned by `do_compile`; the caller fills it in once the
 /// compile succeeds.
 fn retained_merge_source(inputargs: &[InputArgRc], ops: &[OpRc]) -> MergeSource {
+    let ops = snapshot_ops(ops);
+    let arena = CompileArena::new();
+    arena.adopt_args_of(&ops);
     MergeSource {
         trace_id: 0,
         inputargs: snapshot_inputargs(inputargs),
-        ops: snapshot_ops(ops),
+        ops,
         constptrs: Vec::new(),
+        arena,
     }
 }
 
@@ -11811,8 +11815,7 @@ impl CraneliftBackend {
             // `RewriteState::const_int` emits fresh `ConstInt`s inline.
             // The rewriter emits `OpRc` producers whose consumers' args
             // point at them.
-            let (rewritten, gcrefs) =
-                rewriter.rewrite_for_gc_with_constants(ops, Rc::clone(&arena));
+            let (rewritten, gcrefs) = rewriter.rewrite_for_gc_with_constants(ops, &arena);
             (rewritten, gcrefs, arena)
         }
     }
@@ -11843,7 +11846,7 @@ impl CraneliftBackend {
         }
         parts.push(&ops[cursor..]);
         let rewriter = self.gc_rewriter();
-        let Some((rewritten, gcrefs)) = rewriter.rewrite_for_gc_segments(&parts, arena) else {
+        let Some((rewritten, gcrefs)) = rewriter.rewrite_for_gc_segments(&parts, &arena) else {
             return Err(BackendError::CompilationFailed(
                 "gc rewriter has no segmented rewrite".into(),
             ));

@@ -3765,7 +3765,7 @@ mod tests {
         let neg_one = b.const_int(-1);
         let prod = b.op(OpCode::IntMul, &[x.clone(), neg_one]);
         b.op(OpCode::Finish, &[prod]);
-        let (ops, inputs) = b.build();
+        let (ops, inputs, _arena) = b.build();
 
         let mut opt = crate::optimizeopt::optimizer::Optimizer::new();
         opt.trace_inputargs = vec![x.clone()];
@@ -3793,7 +3793,7 @@ mod tests {
         let neg_one = Operand::const_from_value_in(Value::Float(-1.0), &arena);
         let prod = b.op(OpCode::FloatMul, &[x.clone(), neg_one]);
         b.op(OpCode::Finish, &[prod]);
-        let (ops, inputs) = b.build();
+        let (ops, inputs, _arena) = b.build();
 
         let mut opt = crate::optimizeopt::optimizer::Optimizer::new();
         opt.trace_inputargs = vec![x.clone()];
@@ -3815,7 +3815,7 @@ mod tests {
         let arg = b.input(majit_ir::Type::Int, 1);
         b.op(OpCode::CondCallN, &[cond, func.clone(), arg.clone()]);
         b.op(OpCode::Finish, &[]);
-        let (ops, inputs) = b.build();
+        let (ops, inputs, _arena) = b.build();
         let mut opt = crate::optimizeopt::optimizer::Optimizer::new();
         opt.trace_inputargs = vec![func.clone(), arg.clone()];
         opt.add_pass(Box::new(OptRewrite::new()));
@@ -3839,7 +3839,7 @@ mod tests {
         let arg = b.input(majit_ir::Type::Int, 1);
         b.op(OpCode::CondCallN, &[cond, func.clone(), arg.clone()]);
         b.op(OpCode::Finish, &[]);
-        let (ops, inputs) = b.build();
+        let (ops, inputs, _arena) = b.build();
         let mut opt = crate::optimizeopt::optimizer::Optimizer::new();
         opt.trace_inputargs = vec![func.clone(), arg.clone()];
         opt.add_pass(Box::new(OptRewrite::new()));

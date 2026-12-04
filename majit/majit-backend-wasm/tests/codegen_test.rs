@@ -881,6 +881,7 @@ fn rewrite_module_inputs(mut inputs: codegen::ModuleBuildInputs) -> codegen::Mod
             );
             region.ops = ops;
             region.arg_producers = keep;
+            arena.adopt_all_from(&region.arena);
             region.arena = std::rc::Rc::clone(&arena);
         }
         let value_slots = codegen::frame_value_slots(&inputs.inputargs, &inputs.ops)

@@ -6,7 +6,6 @@
 ///
 /// Reference: rpython/jit/metainterp/history.py TreeLoop
 use majit_backend::JitCellToken;
-use majit_ir::operand::Operand;
 use majit_ir::{
     CompileArena, DescrRef, InputArg, InputArgRc, Op, OpCode, OpRc, OpRef, Type, Value,
 };
@@ -573,8 +572,8 @@ pub(crate) mod test_support {
             result
         }
 
-        pub(crate) fn build(self) -> (Vec<OpRc>, Vec<Type>) {
-            (self.ops, self.inputs)
+        pub(crate) fn build(self) -> (Vec<OpRc>, Vec<Type>, std::rc::Rc<CompileArena>) {
+            (self.ops, self.inputs, self.arena)
         }
     }
 }
@@ -749,14 +748,7 @@ impl TreeLoop {
         for ia in &inputargs {
             arena.adopt_inputarg(ia);
         }
-        let mut roots: Vec<Operand> = Vec::new();
-        for op in &ops {
-            roots.extend(op.args_slice().iter().cloned());
-            if let Some(fail_args) = op.guard_fail_args() {
-                roots.extend(fail_args.iter().cloned());
-            }
-        }
-        arena.adopt_closure(&roots);
+        arena.adopt_args_of(&ops);
         Self::from_oprc_in(inputargs, ops, snapshots, arena)
     }
 
@@ -1169,14 +1161,7 @@ impl TreeLoop {
         for ia in &new_inputargs {
             arena.adopt_inputarg(ia);
         }
-        let mut roots: Vec<Operand> = Vec::new();
-        for op in &new_ops {
-            roots.extend(op.args_slice().iter().cloned());
-            if let Some(fail_args) = op.guard_fail_args() {
-                roots.extend(fail_args.iter().cloned());
-            }
-        }
-        arena.adopt_closure(&roots);
+        arena.adopt_args_of(&new_ops);
         TreeLoop::from_oprc_in(new_inputargs, new_ops, remapped_snapshots, arena)
     }
 }

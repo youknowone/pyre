@@ -90,10 +90,6 @@ impl ValueSlot {
             return;
         };
         match self.concrete.get() {
-            Some(Value::Ref(updated)) => match op.get_value() {
-                Some(Value::Ref(_)) => op.refresh_value_ref(updated),
-                _ => op.set_value(Value::Ref(updated), arena),
-            },
             Some(v) => op.set_value(v, arena),
             None => op.clear_value(),
         }
@@ -3155,6 +3151,47 @@ mod tests {
         rec.cut(saved);
         assert_eq!(rec.num_ops(), 0);
         assert_eq!(rec.num_inputargs(), 1);
+    }
+
+    /// `RefOp.setref_base` rebinds `_resref`. Reassignment must replace the
+    /// stamp cell, so a clone that still holds the previous stamp keeps A.
+    #[test]
+    fn stamp_frontend_rebinds_ref_without_overwriting_shared_slot() {
+        let arena = CompileArena::new();
+        let slot = ValueSlot {
+            ty: Type::Ref,
+            concrete: Cell::new(Some(Value::Ref(GcRef(0x1000)))),
+            opcode: OpCode::New,
+            heapc: majit_trace::heapcache::HeapcRecord::default(),
+            young_listed: Cell::new(false),
+            position: 0,
+            frontend: std::cell::OnceCell::new(),
+        };
+        let operand = slot.frontend_operand(1, &arena);
+        let op = operand.bound_op().expect("frontend op");
+        let a = Value::Ref(GcRef(0x1000));
+        assert_eq!(op.get_value(), Some(a));
+        let other = (*op).clone();
+        assert_eq!(other.get_value(), Some(a));
+        let b = Value::Ref(GcRef(0x2000));
+        slot.set_concrete(Some(b), &arena);
+        assert_eq!(op.get_value(), Some(b));
+        assert_eq!(other.get_value(), Some(a));
+
+        let null_slot = ValueSlot {
+            ty: Type::Ref,
+            concrete: Cell::new(Some(Value::Ref(GcRef::NULL))),
+            opcode: OpCode::New,
+            heapc: majit_trace::heapcache::HeapcRecord::default(),
+            young_listed: Cell::new(false),
+            position: 1,
+            frontend: std::cell::OnceCell::new(),
+        };
+        let null_operand = null_slot.frontend_operand(2, &arena);
+        let null_op = null_operand.bound_op().expect("frontend op");
+        assert_eq!(null_op.get_value(), Some(Value::Ref(GcRef::NULL)));
+        null_slot.set_concrete(Some(b), &arena);
+        assert_eq!(null_op.get_value(), Some(b));
     }
 
     /// `cut_at` rewinds the trace and leaves the cut FrontendOp alone
