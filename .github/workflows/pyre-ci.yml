@@ -1,103 +1,53 @@
-name: Callee native diagnostic
+name: Callee kernel diagnostic
 on:
   workflow_dispatch:
 permissions:
   contents: read
-  actions: read
-env:
-  PYRE_SHARED_BUILD: ${{ github.workspace }}/.pyre-build
-  CHARON_VERSION: nightly-2026.11.25
 jobs:
-  native:
+  kernel:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
-        with:
-          ref: baf178a214ff1e210d861a4048dce45be3549675
-      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
-        with:
-          toolchain: stable
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
-        id: pypy
-        with:
-          python-version: pypy3.11-v8.0.0
-      - uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16
-        with:
-          cache-bin: false
-          shared-key: X64-check
-          save-if: false
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
-        with:
-          name: charon-Linux-X64
-          path: .pyre-build/charon
-          run-id: 47301584970
-          github-token: ${{ github.token }}
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
-        with:
-          name: llbc-Linux-X64
-          path: target/llbc
-          run-id: 47301584970
-          github-token: ${{ github.token }}
-      - name: Build the product
+      - name: Sweep store and poll addresses
         run: |
-          chmod +x .pyre-build/charon/*/*/charon .pyre-build/charon/*/*/charon-driver
-          cargo build --release -p pyrex --bin pyre-dynasm --no-default-features --features dynasm,cpyext,pyre-module,mimalloc
-      - name: Measure each loop and capture code
-        env:
-          PYPY: ${{ steps.pypy.outputs.python-path }}
-        run: |
-          mkdir -p callee-diagnostic
-          lscpu > callee-diagnostic/cpu.txt
-          python3 - <<'PY'
-          import os, pathlib, subprocess, time
-          source = pathlib.Path('pyre/bench/synth/callee_return_side_effect.py').read_text()
-          out = pathlib.Path('callee-diagnostic')
-          for kind in ('int', 'float'):
-              for n in (1000000, 10000000, 184860000):
-                  text = source.replace('N = 184860000', f'N = {n}')
-                  text = text.replace('print(run_float())' if kind == 'int' else 'print(run_int())', '')
-                  script = out / f'{kind}-{n}.py'
-                  script.write_text(text)
-                  for binary in (os.environ['PYPY'], 'target/release/pyre-dynasm'):
-                      start = time.monotonic()
-                      result = subprocess.run([binary, str(script)], capture_output=True, text=True, check=True)
-                      print(kind, n, binary, time.monotonic() - start, result.stdout.strip(), flush=True)
-          env = dict(os.environ, MAJIT_LOG='1', MAJIT_DUMP='1', MAJIT_STATS='1')
-          with (out / 'trace.log').open('w') as log:
-              subprocess.run(['target/release/pyre-dynasm', 'pyre/bench/synth/callee_return_side_effect.py'], env=env, stdout=log, stderr=log, check=True)
-          PY
-      - name: Compare the benchmark environment
-        env:
-          PYRE_CHECK_PYPY3: ${{ steps.pypy.outputs.python-path }}
-        run: |
+          mkdir -p callee-kernel
+          lscpu > callee-kernel/cpu.txt
+          cat > callee-kernel/kernel.c <<'C'
+          #include <stdint.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <time.h>
+          static uint64_t poll_words[1024] __attribute__((aligned(4096)));
+          static uint64_t banks[1024] __attribute__((aligned(4096)));
+          static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec+t.tv_nsec*1e-9; }
+          __attribute__((noinline)) static void run(uint64_t *bank, uint64_t *poll) {
+              __asm__ volatile (
+                  "mov %%rdi,%%r13\n mov %%rdx,%%r11\n xor %%ecx,%%ecx\n xor %%esi,%%esi\n xor %%r14d,%%r14d\n"
+                  ".p2align 4\n 1: cmp $1000000,%%rsi\n jge 2f\n mov %%rcx,%%r12\n add $1,%%r12\n jo 2f\n"
+                  "mov %%r12,8(%%r13)\n mov %%r14,%%rdi\n add $7,%%rdi\n jo 2f\n add $1,%%rsi\n"
+                  "mov (%%r11),%%rcx\n cmp $2,%%rcx\n jae 2f\n mov %%rdi,%%r14\n mov %%r12,%%rcx\n jmp 1b\n 2:"
+                  : "+D"(bank) : "d"(poll) : "rcx","rsi","r13","r11","r12","r14","memory","cc");
+          }
+          int main(void) {
+              uint64_t *poll=&poll_words[0x98/8];
+              for (int repeat=0;repeat<3;repeat++)
+                  for (int offset=0;offset<4096;offset+=8) {
+                      double start=now(); run(&banks[offset/8],poll); double elapsed=now()-start;
+                      if (banks[offset/8+1]!=1000000) return 1;
+                      printf("%d %x %.9f\n",repeat,offset+8,elapsed);
+                  }
+          }
+          C
+          cc -O2 -o callee-kernel/kernel callee-kernel/kernel.c
+          callee-kernel/kernel > callee-kernel/result.txt
           python3 - <<'PYTHON'
-          import os, pathlib, runpy, subprocess, time
-          check = runpy.run_path('pyre/check.py', run_name='diagnostic')
-          base = dict(os.environ)
-          exact = check['pyre_env']()
-          variants = [('default', base), ('check', exact)]
-          for key in ('MAJIT_STRICT', 'MAJIT_STATS', 'PYRE_DESCR_SPELLING_GATE', 'PYTHONSAFEPATH', 'PYPY_GC_NURSERY', 'PYPY_GC_MIN'):
-              env = dict(base)
-              env[key] = exact[key]
-              variants.append((key, env))
-          for name, env in variants:
-              start = time.monotonic()
-              result = subprocess.run(['target/release/pyre-dynasm', 'pyre/bench/synth/callee_return_side_effect.py'], env=env, capture_output=True, text=True, check=True)
-              print(name, time.monotonic()-start, result.stdout.strip(), flush=True)
-              pathlib.Path(f'callee-diagnostic/{name}.stderr').write_text(result.stderr)
-          for name, env in [('default', base), ('check', exact)]:
-              env = dict(env, MAJIT_DUMP='1', MAJIT_STATS='1')
-              start = time.monotonic()
-              with pathlib.Path(f'callee-diagnostic/{name}-dump.log').open('w') as log:
-                  subprocess.run(['target/release/pyre-dynasm', 'pyre/bench/synth/callee_return_side_effect.py'], env=env, stdout=log, stderr=log, check=True)
-              print(name+'-dump', time.monotonic()-start, flush=True)
+          import pathlib, statistics
+          rows=[(int(r),int(o,16),float(t)) for r,o,t in (x.split() for x in pathlib.Path('callee-kernel/result.txt').read_text().splitlines())]
+          print('median',statistics.median(t for _,_,t in rows))
+          print('slowest',sorted(rows,key=lambda row:row[2],reverse=True)[:25])
+          print('matching poll address',[r for r in rows if r[1]==0x98])
           PYTHON
-          cp target/release/pyre-dynasm callee-diagnostic/pyre-dynasm
-          strip callee-diagnostic/pyre-dynasm
-          ldd target/release/pyre-dynasm > callee-diagnostic/ldd.txt
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        if: always()
         with:
-          name: callee-native-diagnostic
-          path: callee-diagnostic
+          name: callee-kernel
+          path: callee-kernel
