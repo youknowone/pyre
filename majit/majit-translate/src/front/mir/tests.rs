@@ -49716,6 +49716,7 @@ fn class_dict_strategy_ref_has_no_process_wide_oncelock() {
         None,
         Some(&function_filter),
         crate::codewriter::call::StructLayoutTable::default(),
+        &[],
     );
     let jitdriver_receiver_roots =
         crate::codewriter::jtransform::default_jitdriver_receiver_roots();

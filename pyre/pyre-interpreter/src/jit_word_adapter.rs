@@ -297,6 +297,7 @@ mod tests {
         fn object_of(e: &mut crate::PyError) -> i64 {
             e.0.as_ptr() as usize as i64
         }
-        assert_eq!(object_of(&mut JitWordArg::from_reg(word)), word);
+        // `err` keeps the non-null PyError object alive while its handle is rebuilt.
+        assert_eq!(object_of(&mut unsafe { JitWordArg::from_reg(word) }), word);
     }
 }

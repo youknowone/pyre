@@ -722,9 +722,9 @@ mod tests {
             let mut i = 0;
             while i < N {
                 let name = format!("a{i}");
-                CLASS_DICT_SLOT.setitem_str(w_dict, &name, pyre_object::w_int_new(0));
+                CLASS_DICT_SLOT.setitem_str(w_dict, sk(&name), pyre_object::w_int_new(0));
                 assert!(crate::call::take_call_error().is_none());
-                CLASS_DICT_SLOT.setitem_str(w_dict, &name, pyre_object::w_int_new(i + 1));
+                CLASS_DICT_SLOT.setitem_str(w_dict, sk(&name), pyre_object::w_int_new(i + 1));
                 assert!(crate::call::take_call_error().is_none());
                 i += 1;
             }
