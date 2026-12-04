@@ -3021,7 +3021,7 @@ mod tests {
     fn absorb_semantic_program_later_exact_layout_moves_dotted_rows_with_parent() {
         let sid = majit_ir::descr::StructId::from_canonical("AbsorbLayout");
         let mut first = SemanticProgram::default();
-        let mut first_offsets = HashMap::new();
+        let mut first_offsets = ExactFieldMap::default();
         first_offsets.insert("a".to_string(), 8u64);
         first_offsets.insert("b".to_string(), 16u64);
         first_offsets.insert("a.leaf".to_string(), 8u64);
@@ -3037,7 +3037,7 @@ mod tests {
             },
         );
         let mut second = SemanticProgram::default();
-        let mut second_offsets = HashMap::new();
+        let mut second_offsets = ExactFieldMap::default();
         second_offsets.insert("a".to_string(), 4u64);
         second_offsets.insert("b".to_string(), 8u64);
         second.exact_layouts.insert(
