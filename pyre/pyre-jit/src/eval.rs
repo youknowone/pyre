@@ -12213,10 +12213,6 @@ fn drive_sortkey_trace(
         use majit_metainterp::JitCodeSym;
         sym.loop_header_pc()
     };
-    let start_cell_key = meta
-        .trace_ctx()
-        .map(|ctx| ctx.root_green_key())
-        .unwrap_or(green_key);
 
     use majit_metainterp::{JitState, TraceAction};
     loop {
@@ -12353,11 +12349,7 @@ fn drive_sortkey_trace(
                     continue;
                 }
                 majit_metainterp::CompileOutcome::Cancelled => {
-                    let jd_no = meta
-                        .active_jitdriver_sd
-                        .unwrap_or(pyre_jit_trace::sortkey_state::SORTKEY_JD_INDEX);
-                    meta.warm_state_for_driver(jd_no)
-                        .mark_force_finish_tracing(start_cell_key);
+                    // `warmstate.py bound_reached` `finally` is NestedTraceGuard Drop.
                     if produced.is_some() {
                         return sortkey_from_produced(produced);
                     }
