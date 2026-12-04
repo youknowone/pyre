@@ -15048,8 +15048,14 @@ pub(in crate::front::mir) fn gc_ref_pointer(
     };
     // Core pointer wrappers may be Opaque without layout rows. Their
     // pointee still follows the same pointer-word lowering as a field
-    // (`rclass.py` `InstanceRepr`, `history.py` `getkind`).
-    if let Some(target) = one_level_pointer_pointee(node, llbc).cloned() {
+    // (`rclass.py` `InstanceRepr`, `history.py` `getkind`). An owning Box
+    // is the raw allocation pointer, not `Ptr(GcStruct)` merely because its
+    // payload has ref kind (`lltype.py` `Struct`, `history.py` `getkind`).
+    if let Some(target) = (!type_node_is_thin_box(node, llbc))
+        .then(|| one_level_pointer_pointee(node, llbc))
+        .flatten()
+        .cloned()
+    {
         let Ok(target_ty) = serde_json::from_value::<TyRef>(target) else {
             return false;
         };
