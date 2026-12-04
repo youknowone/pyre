@@ -10329,7 +10329,18 @@ pub(crate) fn try_walker_orthodox_binary_op<Sym: WalkSym>(
     // `_ovf_zer` is recorded after this descent for `//` / `%`, so those
     // tags stay off dest-write until that pair lives in the helper body.
     let dest_write = !matches!(plain, B::FloorDivide | B::Remainder);
-    let Some(prep) = prepare_orthodox_descent(ctx, op_pc, &BINARY_OP_DESCENT) else {
+    // `pyjitpl.py perform_call` pauses the caller after its CALL; the
+    // helper's return is written by `make_result_of_lastop`. A direct
+    // result must keep that caller on the numbered frame stack instead of
+    // pairing a CALL-entry caller with already-resumed helper sections.
+    let helper_return = if dest_write {
+        HelperReturn::CallResult
+    } else {
+        HelperReturn::Converted
+    };
+    let Some(prep) =
+        prepare_orthodox_descent_with_return(ctx, op_pc, &BINARY_OP_DESCENT, helper_return)
+    else {
         return Ok(None);
     };
     let outcome = run_prepared_orthodox_descent_cut(
@@ -14410,7 +14421,12 @@ pub(crate) fn try_walker_specialize_sys_getframe<Sym: WalkSym>(
         let raw_is_vref = unsafe {
             majit_metainterp::virtualref::ptr_is_virtual_ref(raw_ptr as majit_gc::header::GCREF)
         };
-        let (next_op, next_ptr) = if raw_is_vref {
+        let (next_op, next_ptr) = if raw_is_vref || raw_ptr as usize != standard_vable_ptr {
+            // `virtualref.py force_virtual_if_necessary` performs its typeptr
+            // test at runtime. A plain frame observed while recording can be
+            // a JitVirtualRef on a later entry, so every nonstandard hop
+            // records the force operation. `optimize_JIT_FORCE_VIRTUAL`
+            // folds it when the optimizer proves the reference virtual.
             // `_do_jit_force_virtual` (`pyjitpl.py`) returns the standard
             // virtualizable or None; a non-standard vref is
             // `do_residual_call` / `jit_force_virtual`. A live pair still
@@ -14420,9 +14436,13 @@ pub(crate) fn try_walker_specialize_sys_getframe<Sym: WalkSym>(
             // that list (`virtualref.py` `virtual_ref_finish`); residual
             // force returns that pointer and there is no virtual box.
             let live_pair = ctx.trace_ctx.live_virtualref_pair_for_ptr(raw_ptr as usize);
-            let referent = unsafe {
-                majit_metainterp::virtualref::vref_forced(raw_ptr as majit_gc::header::GCREF)
-                    as *mut pyre_interpreter::PyFrame
+            let referent = if raw_is_vref {
+                unsafe {
+                    majit_metainterp::virtualref::vref_forced(raw_ptr as majit_gc::header::GCREF)
+                        as *mut pyre_interpreter::PyFrame
+                }
+            } else {
+                std::ptr::null_mut()
             };
             let tracked_virtual = live_pair.map(|pair| pair.0).or_else(|| {
                 if referent.is_null() {
@@ -14463,12 +14483,25 @@ pub(crate) fn try_walker_specialize_sys_getframe<Sym: WalkSym>(
                 majit_ir::Value::Ref(majit_ir::GcRef(next_ptr as usize)),
             );
             ctx.trace_ctx.record_guard(OpCode::GuardNotForced, &[]);
-            walker_capture_snapshot_for_last_guard(ctx, op.pc)?;
+            // This force is inside the existing getframe trace, before the
+            // enclosing CALL has produced its result. The ordinary
+            // `pyjitpl.py do_residual_call` after-call image would skip that
+            // CALL with the builtin function still in its result register.
+            // Keep the CALL-entry image here; forcing an already forced
+            // reference is an identity (`virtualref.py force_virtual`).
+            // Once getframe has its own generated JitCode, its helper frame
+            // can carry the after-force continuation instead.
+            walker_capture_snapshot_for_last_guard_impl(
+                ctx,
+                op.pc,
+                false,
+                GuardCaptureScope::default(),
+            )?;
             match tracked_virtual {
                 Some(virtual_op) => (virtual_op, next_ptr),
                 None => (forced_op, next_ptr),
             }
-        } else if raw_ptr as usize == standard_vable_ptr {
+        } else {
             // `_do_jit_force_virtual`: the standard virtualizable identity
             // short-circuits before residual-call preparation.  Heapcache
             // normally gives us the same OpRef; keep the runtime proof for an
@@ -14477,15 +14510,6 @@ pub(crate) fn try_walker_specialize_sys_getframe<Sym: WalkSym>(
                 walker_guard_stamped_ptr_eq(ctx, op.pc, raw_op, standard_vable_op)?;
             }
             (standard_vable_op, raw_ptr)
-        } else {
-            // Non-vref heap ancestor. `getnextframe_nohidden`
-            // (`executioncontext.py`) calls `f_backref()`; `force_vref` on a
-            // non-vref returns the pointer (`executioncontext.rs`
-            // `force_vref`). `_do_jit_force_virtual` (`pyjitpl.py`) only
-            // short-circuits the standard virtualizable — a heap frame is
-            // the hop result. Residual `getframe` is `CALL_MAY_FORCE` and
-            // `force_pyframe`s this portal (`vm.py` `getframe`).
-            (raw_op, raw_ptr)
         };
         if next_ptr.is_null() || unsafe { (*next_ptr).hide() } {
             unreachable!("the pre-emission frame-chain census accepted this hop")

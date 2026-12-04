@@ -2412,8 +2412,10 @@ fn helper_resume_from_a_pruned_goto_if_still_reaches_abort() {
 /// with a callable `fnaddr`, which `bhimpl_inline_call_*` calls natively
 /// instead of interpreting its body (`blackhole.py`
 /// `convert_and_run_from_pyjitpl`).
+/// `flatten.py GraphFlattener.insert_exits` adds an unreachable trap for
+/// the absent default link; that trap is not a remaining-body successor.
 #[test]
-fn helper_resume_from_list_pop_end_switch_reaches_abort() {
+fn helper_resume_from_list_pop_end_switch_skips_synthetic_trap() {
     let jc = crate::jitcode_runtime::list_pop_end_jitcode()
         .expect("w_list_pop_end_inner must be a discovered jitcode");
     let index = jc.index();
