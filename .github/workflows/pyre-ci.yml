@@ -67,6 +67,35 @@ jobs:
           with (out / 'trace.log').open('w') as log:
               subprocess.run(['target/release/pyre-dynasm', 'pyre/bench/synth/callee_return_side_effect.py'], env=env, stdout=log, stderr=log, check=True)
           PY
+      - name: Compare the benchmark environment
+        env:
+          PYRE_CHECK_PYPY3: ${{ steps.pypy.outputs.python-path }}
+        run: |
+          python3 - <<'PYTHON'
+          import os, pathlib, runpy, subprocess, time
+          check = runpy.run_path('pyre/check.py', run_name='diagnostic')
+          base = dict(os.environ)
+          exact = check['pyre_env']()
+          variants = [('default', base), ('check', exact)]
+          for key in ('MAJIT_STRICT', 'MAJIT_STATS', 'PYRE_DESCR_SPELLING_GATE', 'PYTHONSAFEPATH', 'PYPY_GC_NURSERY', 'PYPY_GC_MIN'):
+              env = dict(base)
+              env[key] = exact[key]
+              variants.append((key, env))
+          for name, env in variants:
+              start = time.monotonic()
+              result = subprocess.run(['target/release/pyre-dynasm', 'pyre/bench/synth/callee_return_side_effect.py'], env=env, capture_output=True, text=True, check=True)
+              print(name, time.monotonic()-start, result.stdout.strip(), flush=True)
+              pathlib.Path(f'callee-diagnostic/{name}.stderr').write_text(result.stderr)
+          for name, env in [('default', base), ('check', exact)]:
+              env = dict(env, MAJIT_DUMP='1', MAJIT_STATS='1')
+              start = time.monotonic()
+              with pathlib.Path(f'callee-diagnostic/{name}-dump.log').open('w') as log:
+                  subprocess.run(['target/release/pyre-dynasm', 'pyre/bench/synth/callee_return_side_effect.py'], env=env, stdout=log, stderr=log, check=True)
+              print(name+'-dump', time.monotonic()-start, flush=True)
+          PYTHON
+          cp target/release/pyre-dynasm callee-diagnostic/pyre-dynasm
+          strip callee-diagnostic/pyre-dynasm
+          ldd target/release/pyre-dynasm > callee-diagnostic/ldd.txt
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         if: always()
         with:
