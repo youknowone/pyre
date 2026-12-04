@@ -1517,8 +1517,69 @@ fn void_return() -> Vec<u8> {
     ]
 }
 
-fn test_summary_body(code: Vec<u8>, constants_i: Vec<i64>) -> super::inline_call::TestSummaryBody {
-    super::inline_call::TestSummaryBody {
+// Synthetic bodies use the production bytecode scanner and the upstream
+// `graphanalyze.py DependencyTracker` protocol used by `analyze_direct_call`.
+struct TestSummaryBody {
+    code: Vec<u8>,
+    num_regs_i: usize,
+    constants_i: Vec<i64>,
+}
+
+struct TestSummaryAnalysis {
+    bodies: Vec<TestSummaryBody>,
+    tracker: super::inline_call::DependencyTracker,
+    scans: Vec<usize>,
+}
+
+impl TestSummaryAnalysis {
+    fn new(bodies: Vec<TestSummaryBody>) -> Self {
+        let n = bodies.len();
+        Self {
+            bodies,
+            tracker: super::inline_call::DependencyTracker::with_len(n),
+            scans: vec![0; n],
+        }
+    }
+
+    fn solve(&mut self, index: usize) -> majit_jitcode::codewriter::jitcode::DescentBlockerSummary {
+        if !self.tracker.enter(index) {
+            return self.tracker.get_cached_result(index);
+        }
+        self.scans[index] += 1;
+        let code = self.bodies[index].code.clone();
+        let constants_i = self.bodies[index].constants_i.clone();
+        let num_regs_i = self.bodies[index].num_regs_i;
+        let local = super::inline_call::summarize_body_blockers(
+            &code,
+            num_regs_i,
+            &constants_i,
+            |callee| Some(self.solve(callee)),
+        );
+        self.tracker.leave_with(local);
+        self.tracker.get_cached_result(index)
+    }
+
+    fn descent_decline(&mut self, index: usize) -> Option<super::inline_call::DescentDecline> {
+        let summary = self.solve(index);
+        if summary.body_not_walked {
+            return Some(super::inline_call::DescentDecline::BodyNotWalked);
+        }
+        summary
+            .blocker_after_effect
+            .map(super::inline_call::DescentDecline::Helper)
+    }
+
+    fn solve_scan_count(&self) -> usize {
+        self.scans.iter().sum()
+    }
+
+    fn solve_scan_count_for(&self, index: usize) -> usize {
+        self.scans[index]
+    }
+}
+
+fn test_summary_body(code: Vec<u8>, constants_i: Vec<i64>) -> TestSummaryBody {
+    TestSummaryBody {
         code,
         num_regs_i: 1,
         constants_i,
@@ -2750,15 +2811,12 @@ fn descent_summary_two_cycle_propagates_b_blocker_to_b_root() {
     let mut b = inline_call_with_descr(0);
     b.extend(residual_call_with_funcbox(1));
     b.extend(void_return());
-    let mut analysis = super::inline_call::DescentSummaryAnalysis::with_test_bodies(
-        &[],
-        vec![
-            test_summary_body(inline_call_then_return(1), Vec::new()),
-            test_summary_body(b, vec![symbolic]),
-        ],
-    );
-    let a_sum = analysis.solve(0, super::inline_call::EntryMode::FactFree);
-    let b_sum = analysis.solve(1, super::inline_call::EntryMode::FactFree);
+    let mut analysis = TestSummaryAnalysis::new(vec![
+        test_summary_body(inline_call_then_return(1), Vec::new()),
+        test_summary_body(b, vec![symbolic]),
+    ]);
+    let a_sum = analysis.solve(0);
+    let b_sum = analysis.solve(1);
     assert!(
         a_sum.blocker_effect_free.is_some() || a_sum.blocker_after_effect.is_some(),
         "A as root must see B's blocker"
@@ -2768,7 +2826,7 @@ fn descent_summary_two_cycle_propagates_b_blocker_to_b_root() {
         "B as root must see its own blocker"
     );
     let scans = analysis.solve_scan_count();
-    let b_again = analysis.solve(1, super::inline_call::EntryMode::FactFree);
+    let b_again = analysis.solve(1);
     assert_eq!(
         analysis.solve_scan_count(),
         scans,
@@ -2778,8 +2836,8 @@ fn descent_summary_two_cycle_propagates_b_blocker_to_b_root() {
     assert_eq!(b_again.blocker_effect_free, b_sum.blocker_effect_free);
 }
 
-/// Diamond A→{B,C}→D→A: discovery visits each state once; D is solve-scanned
-/// once per lattice growth, not once per incoming path.
+/// Diamond A→{B,C}→D→A: the tracker scans every body once, including D
+/// reached through both diamond paths.
 #[test]
 fn descent_summary_scc_diamond_walks_each_stable_body_once() {
     let mut a = goto_if_not(0, 10);
@@ -2788,61 +2846,50 @@ fn descent_summary_scc_diamond_walks_each_stable_body_once() {
     assert_eq!(a.len(), 10);
     a.extend(inline_call_with_descr(2));
     a.extend(void_return());
-    let mut analysis = super::inline_call::DescentSummaryAnalysis::with_test_bodies(
-        &[],
-        vec![
-            test_summary_body(a, Vec::new()),
-            test_summary_body(inline_call_then_return(3), Vec::new()),
-            test_summary_body(inline_call_then_return(3), Vec::new()),
-            test_summary_body(inline_call_then_return(0), Vec::new()),
-        ],
-    );
-    analysis.solve(0, super::inline_call::EntryMode::FactFree);
+    let mut analysis = TestSummaryAnalysis::new(vec![
+        test_summary_body(a, Vec::new()),
+        test_summary_body(inline_call_then_return(3), Vec::new()),
+        test_summary_body(inline_call_then_return(3), Vec::new()),
+        test_summary_body(inline_call_then_return(0), Vec::new()),
+    ]);
+    analysis.solve(0);
     assert_eq!(
-        analysis.discover_scan_count(),
+        analysis.solve_scan_count(),
         4,
         "discovery visits every reachable state once"
     );
     let d_scans = analysis.solve_scan_count_for(3);
-    assert!(
-        d_scans >= 1 && d_scans <= 7,
-        "D is solve-scanned once per lattice growth, not per diamond path; got {d_scans}"
-    );
-    assert!(
-        analysis.solve_scan_count() <= 4 * 7,
-        "total solve scans bounded by 4 nodes times lattice height 7, got {}",
-        analysis.solve_scan_count()
-    );
+    assert_eq!(d_scans, 1, "D is scanned once across both diamond paths");
 }
 
-/// Candidate (a) counterexample: A calls B then blocker X; B calls A. Query A
-/// then B as a root; B must still see X after the forced internal edge.
+/// A calls B then blocker X; B calls A. Query A then B as a root;
+/// B must still see X. The cycle has no effect, so X stays rewindable
+/// (`DescentBlockerSummary::close_over_cycle`).
 #[test]
 fn descent_summary_scc_member_later_root_sees_ancestor_blocker() {
     let symbolic = majit_jitcode::codewriter::call::symbolic_fnaddr_for_segments(["__len"]);
     let mut a = inline_call_with_descr(1);
     a.extend(residual_call_with_funcbox(1));
     a.extend(void_return());
-    let mut analysis = super::inline_call::DescentSummaryAnalysis::with_test_bodies(
-        &[],
-        vec![
-            test_summary_body(a, vec![symbolic]),
-            test_summary_body(inline_call_then_return(0), Vec::new()),
-        ],
-    );
-    analysis.solve(0, super::inline_call::EntryMode::FactFree);
+    let mut analysis = TestSummaryAnalysis::new(vec![
+        test_summary_body(a, vec![symbolic]),
+        test_summary_body(inline_call_then_return(0), Vec::new()),
+    ]);
+    analysis.solve(0);
     let scans_after_a = analysis.solve_scan_count();
-    let b_sum = analysis.solve(1, super::inline_call::EntryMode::FactFree);
+    let b_sum = analysis.solve(1);
     assert_eq!(
         analysis.solve_scan_count(),
         scans_after_a,
         "querying B as a root after A performs zero further body scans"
     );
     assert_eq!(
-        b_sum.blocker_after_effect,
+        b_sum.blocker_effect_free,
         Some(symbolic),
-        "B as root must report A's X after-effect under the forced internal edge"
+        "B as root must report A's blocker from the closed dependency"
     );
+    assert!(!b_sum.may_execute_effect);
+    assert_eq!(b_sum.blocker_after_effect, None);
 }
 
 /// wrapper → callee → leaf, leaf is an effectful residual then a refused one.
@@ -2859,15 +2906,12 @@ fn descent_summary_wrapper_callee_leaf_effect_then_blocker_is_a_helper_decline()
     leaf.extend(abort_op());
     leaf.extend(residual_call_with_funcbox(2));
     leaf.extend(void_return());
-    let mut analysis = super::inline_call::DescentSummaryAnalysis::with_test_bodies(
-        &[],
-        vec![
-            test_summary_body(inline_call_then_return(1), Vec::new()),
-            test_summary_body(inline_call_then_return(2), Vec::new()),
-            test_summary_body(leaf, vec![real, symbolic]),
-        ],
-    );
-    let decline = analysis.descent_decline(0, super::inline_call::EntryMode::FactFree);
+    let mut analysis = TestSummaryAnalysis::new(vec![
+        test_summary_body(inline_call_then_return(1), Vec::new()),
+        test_summary_body(inline_call_then_return(2), Vec::new()),
+        test_summary_body(leaf, vec![real, symbolic]),
+    ]);
+    let decline = analysis.descent_decline(0);
     assert!(
         matches!(decline, Some(super::inline_call::DescentDecline::Helper(_))),
         "wrapper must decline: leaf effect then blocker, got {decline:?}"
@@ -2885,15 +2929,12 @@ fn descent_summary_wrapper_callee_leaf_blocker_before_effect_is_admitted() {
     let mut leaf = residual_call_with_funcbox(1);
     leaf.extend(residual_call_with_funcbox(2));
     leaf.extend(void_return());
-    let mut analysis = super::inline_call::DescentSummaryAnalysis::with_test_bodies(
-        &[],
-        vec![
-            test_summary_body(inline_call_then_return(1), Vec::new()),
-            test_summary_body(inline_call_then_return(2), Vec::new()),
-            test_summary_body(leaf, vec![symbolic, real]),
-        ],
-    );
-    let decline = analysis.descent_decline(0, super::inline_call::EntryMode::FactFree);
+    let mut analysis = TestSummaryAnalysis::new(vec![
+        test_summary_body(inline_call_then_return(1), Vec::new()),
+        test_summary_body(inline_call_then_return(2), Vec::new()),
+        test_summary_body(leaf, vec![symbolic, real]),
+    ]);
+    let decline = analysis.descent_decline(0);
     assert_eq!(
         decline, None,
         "blocker before any effect is a rewind, not a decline"
