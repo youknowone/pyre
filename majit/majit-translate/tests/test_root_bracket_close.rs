@@ -33,9 +33,9 @@
 mod common;
 
 use common::{
-    INTERPRETER_LLBC, JIT_LLBC, MODULE_LLBC, OBJECT_LLBC, RLIB_LLBC, interpreter_llbc, load_llbc, module_llbc,
-    object_llbc, object_root_stack_touching_paths, shared_context, with_llbc_link_read,
-    with_llbc_link_state, with_llbc_link_write, with_shared_lowering,
+    INTERPRETER_LLBC, JIT_LLBC, MODULE_LLBC, OBJECT_LLBC, RLIB_LLBC, interpreter_llbc, load_llbc,
+    module_llbc, object_llbc, object_root_stack_touching_paths, shared_context,
+    with_llbc_link_read, with_llbc_link_state, with_llbc_link_write, with_shared_lowering,
 };
 use majit_charon_reader::Llbc;
 use majit_charon_reader::ullbc::{
