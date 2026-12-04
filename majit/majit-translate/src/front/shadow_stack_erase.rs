@@ -3228,30 +3228,6 @@ fn analyze(body: &Unstructured, llbc: &Llbc) -> Result<Option<Plan>, Refusal> {
     // in the jitcode, so the registered effect must not keep the bracket.
     let owned_scope_locals = owned_scope_receiver_locals(body, llbc, &forward_blocks);
     let mut getter_cache: HashMap<u64, Option<SlotGetter>> = HashMap::new();
-    for (bb, block) in body.body().iter().enumerate() {
-        if !forward_blocks[bb] {
-            continue;
-        }
-        if let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc)
-            && classify_call(call, llbc).is_none()
-            && !call_is_anchor_identity(call, llbc)
-        {
-            let effect = resolved_callee_effect(call, llbc, &|id| callee_effect_of(llbc, id));
-            if effect.refuses_erase()
-                && !callee_leftover_is_owned_scope(call, llbc, &owned_scope_locals)
-                && !call_is_root_slot_getter(call, llbc, &mut getter_cache)
-            {
-                if crate::decline::enabled() {
-                    eprintln!(
-                        "[erase] refuses_erase {} as {}",
-                        callee_path(call, llbc).as_deref().unwrap_or(""),
-                        effect.as_str()
-                    );
-                }
-                return Err("calls-stack-sensitive-fn");
-            }
-        }
-    }
     if classified
         .values()
         .any(|(leaf, _)| leaf_unmodeled_for_erase(*leaf))
