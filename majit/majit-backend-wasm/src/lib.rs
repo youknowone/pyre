@@ -7457,6 +7457,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn normalized_ops_own_wide_args_and_failargs() {
+        use majit_ir::OpCode;
+        use majit_ir::operand::Operand;
+
+        // history.py TreeLoop.operations keeps its Const boxes reachable;
+        // deferred module builds must retain them after the frontend drops.
+        let frontend = CompileArena::new();
+        let arena = CompileArena::new();
+        let value = Value::Int(i64::MAX);
+        let guard = OpRc::new(Op::new(
+            OpCode::GuardTrue,
+            &[Operand::const_from_value_in(value, &frontend)],
+        ));
+        guard.setfailargs(smallvec::smallvec![Operand::const_from_value_in(
+            Value::Float(-0.0),
+            &frontend,
+        )]);
+        let ops = normalize_ops_for_codegen(&[], &[guard], &arena);
+        assert_eq!(arena.const_count(), 2);
+        drop(frontend);
+        assert_eq!(ops[0].arg(0).const_value(), Some(value));
+        let failargs = ops[0].getfailargs().unwrap();
+        assert_eq!(
+            failargs[0].const_value().unwrap().as_float().to_bits(),
+            (-0.0_f64).to_bits(),
+        );
+    }
+
+    #[test]
     fn force_arg_word_reads_precomputed_locs_with_holes_and_tail() {
         let source = codegen::FrameGeometry::compact(1, 0, 0, 2);
         let frame = source.extend(1, 0, 4);

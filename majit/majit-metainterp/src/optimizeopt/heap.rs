@@ -8593,7 +8593,8 @@ mod tests {
         );
         let dest = rooted_inputarg_operand(Type::Int, 100);
         let src = rooted_inputarg_operand(Type::Int, 101);
-        let idx = Operand::const_from_value(majit_ir::Value::Int(0));
+        let arena = CompileArena::new();
+        let idx = Operand::const_from_value_in(majit_ir::Value::Int(0), &arena);
         let mut ops = vec![
             Op::with_descr(
                 OpCode::GetarrayitemRawI,
@@ -8606,9 +8607,9 @@ mod tests {
                     rooted_inputarg_operand(Type::Ref, 200),
                     src,
                     dest.clone(),
-                    Operand::const_from_value(majit_ir::Value::Int(0)),
-                    Operand::const_from_value(majit_ir::Value::Int(0)),
-                    Operand::const_from_value(majit_ir::Value::Int(8)),
+                    Operand::const_from_value_in(majit_ir::Value::Int(0), &arena),
+                    Operand::const_from_value_in(majit_ir::Value::Int(0), &arena),
+                    Operand::const_from_value_in(majit_ir::Value::Int(8), &arena),
                 ],
                 call_d,
             ),
