@@ -116,6 +116,24 @@ impl Forwarded {
         Forwarded::Const(rc)
     }
 
+    /// `resoperation.py` `set_forwarded(newop)` with a Const `newop`: the
+    /// slot names that same Const object.
+    pub fn from_const_operand_in(operand: &crate::operand::Operand, arena: &CompileArena) -> Self {
+        if let Some(enc) = operand.small_int_encoding() {
+            return Forwarded::SmallConst(enc);
+        }
+        if let Some(cell) = operand.const_handle() {
+            arena.adopt_const(&cell);
+            return Forwarded::Const(cell);
+        }
+        Self::from_const_value_in(
+            operand
+                .const_value()
+                .expect("from_const_operand_in requires a Const operand"),
+            arena,
+        )
+    }
+
     pub fn is_const(&self) -> bool {
         matches!(self, Forwarded::Const(_) | Forwarded::SmallConst(_))
     }
@@ -253,6 +271,12 @@ pub trait ForwardingHost {
         // every `get_box_replacement` read. Small ConstInts use the same
         // inline identity encoding as `Operand::SmallInt`.
         self.store_forwarded(Forwarded::from_const_value_in(value.to_value(), arena));
+    }
+
+    /// `optimizer.py Optimizer.make_equal_to` — terminate the chain at the
+    /// Const object `newop` already is.
+    fn set_forwarded_const_operand(&self, newop: &crate::operand::Operand, arena: &CompileArena) {
+        self.store_forwarded(Forwarded::from_const_operand_in(newop, arena));
     }
 
     /// `resoperation.py set_forwarded(forwarded_to)` — Info target.

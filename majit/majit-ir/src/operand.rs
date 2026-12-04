@@ -48,14 +48,29 @@ use std::sync::atomic::{AtomicU32, Ordering};
 /// object. The high word is an object-identity token; the low word is the
 /// sign-preserving `i32` payload. A clone keeps the token, while a fresh mint
 /// gets a new one, preserving `AbstractValue` identity and hashing.
+///
+/// The token is packed in 29 bits (`Operand::SmallInt` / `Forwarded::SmallConst`).
+/// Once this inline identity space is used up, `fresh_small_int` returns `None`
+/// and callers mint an arena `ConstRc` cell instead.
 static NEXT_SMALL_INT_ID: AtomicU32 = AtomicU32::new(1);
 
+/// Packed-word identity bits for `Operand::SmallInt` / `Forwarded::SmallConst`
+/// (`id << 35` beside a 3-bit tag). `try_update` returns the old id, so the
+/// largest issued id is `SMALL_INT_ID_LIMIT - 1`.
+const SMALL_INT_ID_LIMIT: u32 = 1 << 29;
+
+/// Encode `value` as an inline small `ConstInt`, or `None` if `value` is
+/// outside i32 or the 29-bit identity space is exhausted. Exhaustion
+/// falls back to an arena cell (`CompileArena::mint_const`,
+/// `Forwarded::from_const_value_in`).
 #[inline]
 pub(crate) fn fresh_small_int(value: i64) -> Option<u64> {
     let value = i32::try_from(value).ok()?;
     let id = NEXT_SMALL_INT_ID
-        .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-        .unwrap_or_else(|_| panic!("small ConstInt identity space exhausted"));
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
+            id.checked_add(1).filter(|next| *next <= SMALL_INT_ID_LIMIT)
+        })
+        .ok()?;
     Some((u64::from(id) << 32) | u64::from(value as u32))
 }
 
@@ -220,6 +235,14 @@ impl Operand {
 
     pub fn is_small_int(&self) -> bool {
         self.packed != 0 && self.packed & OP_TAG == OP_SMALLINT
+    }
+
+    /// Packed identity+payload word of an inline `Operand::SmallInt`.
+    pub(crate) fn small_int_encoding(&self) -> Option<u64> {
+        match self.view() {
+            Opnd::SmallInt(enc) => Some(enc),
+            _ => None,
+        }
     }
 
     pub fn is_null_ref(&self) -> bool {
@@ -793,6 +816,21 @@ impl Operand {
         );
         self.with_forwarding_host("set_forwarded_const", |h| {
             h.set_forwarded_const(value, arena)
+        });
+    }
+
+    /// `optimizer.py Optimizer.make_equal_to` / `resoperation.py`
+    /// `set_forwarded(newop)` with a Const `newop`: the slot names that
+    /// same Const object. Routes to
+    /// [`ForwardingHost::set_forwarded_const_operand`].
+    pub fn set_forwarded_const_operand(&self, newop: &Operand, arena: &CompileArena) {
+        assert!(
+            !self.is_constant(),
+            "set_forwarded_const_operand on Const violates the AbstractValue \
+             invariant (Const has no _forwarded slot)"
+        );
+        self.with_forwarding_host("set_forwarded_const_operand", |h| {
+            h.set_forwarded_const_operand(newop, arena)
         });
     }
 
@@ -1602,6 +1640,34 @@ mod tests {
         assert!(
             matches!(host.get_forwarded(), Forwarded::Const(_)),
             "wide ConstPtr must pack as owned ConstRc"
+        );
+    }
+
+    #[test]
+    fn set_forwarded_const_operand_keeps_wide_and_small_identity() {
+        let arena = CompileArena::new();
+        let host_op = op_at(0, Type::Ref);
+        let host = Operand::from_bound_op(&host_op);
+        let wide = Operand::const_from_value_in(Value::Ref(GcRef(0x1000)), &arena);
+        host.set_forwarded_const_operand(&wide, &arena);
+        let replaced = host.get_box_replacement(false);
+        assert_eq!(replaced, wide);
+        assert!(ConstRc::ptr_eq(
+            &replaced.const_handle().expect("wide replacement"),
+            &wide.const_handle().expect("wide const"),
+        ));
+
+        let host_int = op_at(1, Type::Int);
+        let host_int_op = Operand::from_bound_op(&host_int);
+        let small = Operand::const_in(Const::Int(7), &arena);
+        assert!(small.is_small_int());
+        host_int_op.set_forwarded_const_operand(&small, &arena);
+        let replaced_small = host_int_op.get_box_replacement(false);
+        assert_eq!(replaced_small, small);
+        assert!(replaced_small.is_small_int());
+        assert_eq!(
+            replaced_small.small_int_encoding(),
+            small.small_int_encoding()
         );
     }
 

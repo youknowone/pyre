@@ -5159,13 +5159,10 @@ impl OptContext {
             ) => Some(opinfo.clone()),
             _ => None,
         };
-        // `optimizer.py Optimizer.make_equal_to`: `newop` is the box the
-        // writer minted. An unbound operand here is a writer bug.
+        // `optimizer.py Optimizer.make_equal_to`: `op.set_forwarded(newop)`
+        // keeps `newop`'s Const identity.
         if newop.is_constant() {
-            let value = newop
-                .const_value()
-                .expect("is_constant() implies const_value() Some");
-            op.set_forwarded_const(majit_ir::Const::from_value(value), &self.arena);
+            op.set_forwarded_const_operand(newop, &self.arena);
         } else if let Some(target_op) = newop.bound_op() {
             // Op-target chain step: route through Forwarded::Op(Rc<Op>)
             // so the chain refers to the canonical Rc<Op> (PyPy
