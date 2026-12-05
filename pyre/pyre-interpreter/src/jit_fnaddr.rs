@@ -4109,8 +4109,9 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>) {
     // The same shape over four more runtime-mutable cells:
     // `_io::unsupported_operation_type` reads the `UNSUPPORTED_OPERATION_TYPE`
     // `OnceLock` the `_io` module init stamps with its module-local
-    // `UnsupportedOperation` class, `eval::current_frame` the `CURRENT_FRAME`
-    // thread-local `install_current_frame` moves, the two `display::repr_*`
+    // `UnsupportedOperation` class, `eval::current_frame` /
+    // `eval::swap_current_frame` the `CURRENT_FRAME` thread-local
+    // `install_current_frame` moves, the two `display::repr_*`
     // twins the execution-context mid-repr set (the
     // `note_eval_activation_{enter,exit}` twin shape), and `autoflusher_add`
     // the process-global `AUTOFLUSHER` handle table owned by the object space.
@@ -4125,6 +4126,12 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>) {
         "pyre_interpreter::eval::current_frame",
         "pyre_interpreter::current_frame",
         crate::eval::current_frame,
+    );
+    pa1!(
+        &mut entries,
+        "pyre_interpreter::eval::swap_current_frame",
+        "pyre_interpreter::swap_current_frame",
+        crate::eval::swap_current_frame,
     );
     pa1!(
         &mut entries,
