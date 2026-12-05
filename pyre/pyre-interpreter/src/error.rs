@@ -907,6 +907,9 @@ fn make_pyerror_from_exc_object(
     .as_ptr()
 }
 
+/// `#[inline(never)]` for the reason [`make_pyerror_deferred_t`] gives: the
+/// walker records `new_with_vtable` + setfield for this body.
+#[inline(never)]
 fn alloc_pyerror_object(
     kind: PyErrorKind,
     exc_object: pyre_object::PyObjectRef,
@@ -1401,21 +1404,21 @@ pub unsafe fn operation_error_normalize_exception(
 }
 
 /// [`PyError::from_exc_object`] behind the residual-call ABI:
-/// one pointer in, one pointer out, and a body the codewriter does not
-/// look inside.
+/// one pointer in, one pointer out. A carrier that is not prebuilt passes
+/// through; otherwise the body is the carrier allocation from the
+/// exception's kind and class ([`alloc_pyerror_object`]).
 ///
 /// `error_carrier_edges` `land_from_exc_object` rebuilds the carrier from
 /// `last_exc_value` the way `exceptiontransform.py` rewrites
-/// `except OperationError as e`. Interpreting that body residual-calls
-/// `make_pyerror_from_exc_object` (`dont_look_inside`) at a symbolic
-/// fnaddr, so the blackhole's `bhimpl_inline_call_*` must
-/// `cpu.bh_call_*(jitcode.fnaddr)` instead. The pointer spellings are
+/// `except OperationError as e`. The `getfunctionptr` binding in
+/// `jit_fnaddr.rs` keeps the blackhole's `bhimpl_inline_call_*` able to
+/// `cpu.bh_call_*(jitcode.fnaddr)`. The pointer spellings are
 /// load-bearing: the call-target trampoline reads word-sized arguments
 /// and cannot see through a reference or the `PyObjectRef` alias.
 ///
 /// # Safety
 /// `obj` must point to a live `PyErrorObject` or `W_BaseException`.
-#[majit_macros::dont_look_inside]
+#[majit_macros::getfunctionptr]
 pub unsafe fn pyerror_from_exc_object(mut obj: *mut pyre_object::PyObject) -> *mut PyErrorObject {
     let mut carrier_traceback = std::ptr::null_mut();
     if is_pyerror_object(obj) {
@@ -1452,19 +1455,17 @@ pub unsafe fn pyerror_from_exc_object(mut obj: *mut pyre_object::PyObject) -> *m
         // raise propagation, and stringifying the args eagerly would
         // execute their `__str__` at raise time instead of at
         // display time.
-        PyError(std::ptr::NonNull::new_unchecked(
-            make_pyerror_from_exc_object(
-                PyError::kind_from_exc(kind),
-                obj,
-                roots.get(tb_slot),
-                true,
-                false,
-                -1,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                crate::baseobjspace::exception_getclass(obj),
-            ),
-        ))
+        alloc_pyerror_object(
+            PyError::kind_from_exc(kind),
+            obj,
+            roots.get(tb_slot),
+            true,
+            false,
+            -1,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            crate::baseobjspace::exception_getclass(obj),
+        )
         .raw()
     }
 }
