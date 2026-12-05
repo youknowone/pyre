@@ -26473,6 +26473,61 @@ mod tests {
         );
     }
 
+    /// `residual_return_annotation(None)` is unknown, not unit. A
+    /// ResidualStubSpec whose FUNC.RESULT token is missing is skipped
+    /// (`register_unsafe_fn_stubs` `continue`s with no registry key).
+    /// The production `majit_gc::bh_probe_note_store` probe returns `()`;
+    /// stamp `"()"` so the residual shells as `s_None`.
+    #[test]
+    fn register_unsafe_fn_stubs_unit_token_registers_bh_probe_note_store() {
+        use crate::annotator::bookkeeper::Bookkeeper;
+        use crate::annotator::model::SomeValue;
+        use crate::translator::rtyper::call_registry::CallRegistry;
+
+        let segments = ["majit_gc".to_string(), "bh_probe_note_store".to_string()];
+        let signature = Signature::new(
+            vec!["obj".to_string(), "offset".to_string(), "site".to_string()],
+            None,
+            None,
+        );
+        let missing = vec![(
+            segments.to_vec(),
+            signature.clone(),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )];
+        let registry_missing = CallRegistry::new(std::rc::Rc::new(Bookkeeper::new()));
+        register_unsafe_fn_stubs(&registry_missing, &missing, None, &[]);
+        assert!(
+            registry_missing
+                .lookup(&FunctionPathKey::from_segments(segments.clone()))
+                .is_none(),
+            "a missing FUNC.RESULT token must not mint a CallRegistry key"
+        );
+
+        let specs = vec![(
+            segments.to_vec(),
+            signature,
+            Some("()".to_string()),
+            None,
+            None,
+            None,
+            None,
+        )];
+        let registry = CallRegistry::new(std::rc::Rc::new(Bookkeeper::new()));
+        register_unsafe_fn_stubs(&registry, &specs, None, &[]);
+        let entry = registry
+            .lookup(&FunctionPathKey::from_segments(segments))
+            .expect("() FUNC.RESULT must register the probe");
+        assert!(
+            matches!(stub_link_result(&entry), SomeValue::None_(_)),
+            "unit residual shells as s_None"
+        );
+    }
+
     /// `register_external` residual: an `unsafe fn` the JIT never looks
     /// inside. The fallback `GraphFunc::new` (no GraphStore funcobj) still
     /// carries `_jit_look_inside_ = False`.

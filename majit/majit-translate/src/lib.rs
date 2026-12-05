@@ -3418,6 +3418,11 @@ fn analyze_pipeline_from_module_paths(
         // carrier as `shadow_stack::push`. Leaving it undeclared
         // poisons `ExecutionContext::enter` and every `eval_frame_*`
         // caller (`CallRegistry` / `bh_probe_note_store`).
+        //
+        // `register_unsafe_fn_stubs` skips a spec whose FUNC.RESULT
+        // token is missing (`residual_return_annotation(None)` is
+        // unknown, not unit). The probe returns `()`; stamp `"()"` so
+        // the residual shells as `s_None`.
         (
             vec!["majit_gc".into(), "bh_probe_note_store".into()],
             Signature::new(
@@ -3425,7 +3430,7 @@ fn analyze_pipeline_from_module_paths(
                 None,
                 None,
             ),
-            None,
+            Some("()".into()),
             None,
             None,
             None,
