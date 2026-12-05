@@ -49080,7 +49080,10 @@ fn class_dict_strategy_ref_has_no_process_wide_oncelock() {
         &mut struct_ids,
         &gc,
         super::lltype::llbc_exception_class_hints(llbc),
+        &mut std::collections::HashMap::new(),
+        &mut Vec::new(),
         tombstones,
+        &field_ctx.raw_alloc_flavor_structs,
     );
     let struct_fields = std::rc::Rc::new(struct_fields);
     ann.bookkeeper.set_struct_fields(struct_fields.clone());
