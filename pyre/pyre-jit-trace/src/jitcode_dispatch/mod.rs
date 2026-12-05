@@ -15068,6 +15068,10 @@ struct ReachedLoopHeader {
     /// `generatorentry_driver` greens are `[pycode]`; pypyjit is
     /// `(next_instr, is_being_profiled, pycode)`.
     generatorentry_green: bool,
+    /// Merge-point `jitdrivers_sd` index. `MetaInterp.reached_loop_header`
+    /// reads `self.jitdriver_sd.virtualizable_info` off this driver, not
+    /// the trace context's vinfo.
+    jd_index: usize,
     reds: Vec<OpRef>,
     /// Register indices of the int/ref/float red lists, in that order.
     red_i_regs: Vec<usize>,
@@ -15096,6 +15100,7 @@ fn reached_loop_header<Sym: WalkSym>(
         next_instr,
         is_being_profiled,
         generatorentry_green,
+        jd_index,
         reds,
         red_i_regs,
         red_r_regs,
@@ -15104,6 +15109,14 @@ fn reached_loop_header<Sym: WalkSym>(
         snapshot_jit_pc,
         markers,
     } = header;
+    // MetaInterp.reached_loop_header: virtualizable work only
+    // `if self.jitdriver_sd.virtualizable_info is not None`. The merge-point
+    // driver is `staticdata.jitdrivers_sd[jd_index]`, the same slot
+    // `recursive_call_inline_or_assembler` reads; TraceCtx vinfo is the
+    // pypyjit frame and would treat generatorentry red 0 (`gen`) as one.
+    let driver_has_vable = crate::driver::try_driver_pair()
+        .and_then(|(driver, _)| driver.meta_interp().jitdriver_has_vinfo(jd_index))
+        .unwrap_or(false);
     // Snapshot / intern below can collect. Pin the nursery `W_Code` on
     // the extra-area before the first such call (`gctransform/shadowstack.py`
     // `push_roots`). Extra-area, not `GreenRefPin`: this function may
@@ -15126,59 +15139,65 @@ fn reached_loop_header<Sym: WalkSym>(
         state.current_exception_seed_concrete = pyre_object::PY_NULL;
     }
     ctx.fbw_mode.current_exception_seed_from_walk_store = false;
-    // `close_loop_args_at` syncs the merge-point vable `last_instr` before
-    // the jump args are built. The scalar is `merge_pc - 1`: a resume into
-    // the target loop re-enters at the header. Without it the compile_trace
-    // JUMP carries the last guard's `last_instr` (fannkuch resumes at the
-    // wrong bytecode and never reaches its exit).
-    // A crossed `compile_trace` walk keeps the origin frame's
-    // `virtualizable_boxes`. Dest LABEL arity is dest's
-    // `locals_cells_stack_w` length (`virtualizable.py get_array_length`).
-    // Re-derive dest boxes with recorded GETFIELD_GC / GETARRAYITEM_GC
-    // (`initialize_virtualizable` `read_boxes` as IR,
-    // `patch_new_loop_to_load_virtualizable_fields`) so the JUMP args are
-    // boxes, not constants, and match dest. Re-sync replaces the cache,
-    // including last_instr; pin dest's slot after that write.
-    if let Some(&frame) = reds.first() {
-        ctx.trace_ctx.gen_load_from_other_virtualizable(frame);
-    }
-    sync_intermediate_merge_point_last_instr(ctx.trace_ctx, next_instr);
-    // Array index `>= valuestackdepth` is the dead stack tail
-    // (`pyframe.py popvalue_maybe_none`). majit's fill is generic
-    // (`virtualizable.py VirtualizableInfo`); supply the boundary
-    // from the concrete frame, falling back to the symbolic mirror
-    // the same way `close_loop_args_at` does.
-    //
-    // `close_loop_args_at` also pins the STANDARD `valuestackdepth`
-    // box and nulls occupied dead-tail leftovers. JUMP args are
-    // `virtualizable_data_boxes()` (`pyjitpl.py reached_loop_header`);
-    // `fill()` only covers `OpRef::NONE` holes, so a leftover from a
-    // reconstructed inlined return stays in the JUMP.
-    // `unroll.py jump_to_preamble` keeps that arglist.
-    let dead_array_tail_from = (!ctx.fbw_mode.snapshot_sym.is_null()).then(|| {
-        let sym = unsafe { &*ctx.fbw_mode.snapshot_sym };
-        let frame = sym.tracing_vable_frame_addr();
-        crate::state::merge_point_stack_depth_to_recover(frame, next_instr)
-            .or_else(|| crate::state::concrete_stack_depth(frame))
-            .unwrap_or_else(|| sym.valuestackdepth())
-    });
-    if let Some(vsd) = dead_array_tail_from {
-        let opref = ctx.trace_ctx.const_int(vsd as i64);
-        crate::trace_opcode::mirror_vable_static_to_boxes(
-            ctx.trace_ctx,
-            "valuestackdepth",
-            opref,
-            Value::Int(vsd as i64),
-        );
-    }
-    ctx.trace_ctx
-        .fill_virtualizable_boxes_to_declared_layout(dead_array_tail_from);
-    if let Some(from) = dead_array_tail_from {
-        crate::trace_opcode::null_vable_dead_array_tail(ctx.trace_ctx, from);
+    if driver_has_vable {
+        // `close_loop_args_at` syncs the merge-point vable `last_instr` before
+        // the jump args are built. The scalar is `merge_pc - 1`: a resume into
+        // the target loop re-enters at the header. Without it the compile_trace
+        // JUMP carries the last guard's `last_instr` (fannkuch resumes at the
+        // wrong bytecode and never reaches its exit).
+        // A crossed `compile_trace` walk keeps the origin frame's
+        // `virtualizable_boxes`. Dest LABEL arity is dest's
+        // `locals_cells_stack_w` length (`virtualizable.py get_array_length`).
+        // Re-derive dest boxes with recorded GETFIELD_GC / GETARRAYITEM_GC
+        // (`initialize_virtualizable` `read_boxes` as IR,
+        // `patch_new_loop_to_load_virtualizable_fields`) so the JUMP args are
+        // boxes, not constants, and match dest. Re-sync replaces the cache,
+        // including last_instr; pin dest's slot after that write.
+        if let Some(&frame) = reds.first() {
+            ctx.trace_ctx.gen_load_from_other_virtualizable(frame);
+        }
+        sync_intermediate_merge_point_last_instr(ctx.trace_ctx, next_instr);
+        // Array index `>= valuestackdepth` is the dead stack tail
+        // (`pyframe.py popvalue_maybe_none`). majit's fill is generic
+        // (`virtualizable.py VirtualizableInfo`); supply the boundary
+        // from the concrete frame, falling back to the symbolic mirror
+        // the same way `close_loop_args_at` does.
+        //
+        // `close_loop_args_at` also pins the STANDARD `valuestackdepth`
+        // box and nulls occupied dead-tail leftovers. JUMP args are
+        // `virtualizable_data_boxes()` (`pyjitpl.py reached_loop_header`);
+        // `fill()` only covers `OpRef::NONE` holes, so a leftover from a
+        // reconstructed inlined return stays in the JUMP.
+        // `unroll.py jump_to_preamble` keeps that arglist.
+        let dead_array_tail_from = (!ctx.fbw_mode.snapshot_sym.is_null()).then(|| {
+            let sym = unsafe { &*ctx.fbw_mode.snapshot_sym };
+            let frame = sym.tracing_vable_frame_addr();
+            crate::state::merge_point_stack_depth_to_recover(frame, next_instr)
+                .or_else(|| crate::state::concrete_stack_depth(frame))
+                .unwrap_or_else(|| sym.valuestackdepth())
+        });
+        if let Some(vsd) = dead_array_tail_from {
+            let opref = ctx.trace_ctx.const_int(vsd as i64);
+            crate::trace_opcode::mirror_vable_static_to_boxes(
+                ctx.trace_ctx,
+                "valuestackdepth",
+                opref,
+                Value::Int(vsd as i64),
+            );
+        }
+        ctx.trace_ctx
+            .fill_virtualizable_boxes_to_declared_layout(dead_array_tail_from);
+        if let Some(from) = dead_array_tail_from {
+            crate::trace_opcode::null_vable_dead_array_tail(ctx.trace_ctx, from);
+        }
     }
     let prior_frame_red = reds.first().copied();
     let red_len = reds.len();
-    let mut live_args = append_virtualizable_boxes(ctx.trace_ctx, reds);
+    let mut live_args = if driver_has_vable {
+        append_virtualizable_boxes(ctx.trace_ctx, reds)
+    } else {
+        reds
+    };
     let before = live_args.clone();
     // One `duplicates` set across reds and `virtualizable_boxes[:-1]`.
     // Untyped boxes stay as they are (`remove_consts_and_duplicates_untyped`).
@@ -15205,10 +15224,12 @@ fn reached_loop_header<Sym: WalkSym>(
         }
     }
     // `remove_consts_and_duplicates` mutates `virtualizable_boxes` in place.
-    for i in red_len..live_args.len() {
-        if before[i] != live_args[i] {
-            ctx.trace_ctx
-                .set_virtualizable_box_at(i - red_len, live_args[i]);
+    if driver_has_vable {
+        for i in red_len..live_args.len() {
+            if before[i] != live_args[i] {
+                ctx.trace_ctx
+                    .set_virtualizable_box_at(i - red_len, live_args[i]);
+            }
         }
     }
     // pyjitpl.py `reached_loop_header`: one `GUARD_FUTURE_CONDITION` before
@@ -18718,6 +18739,14 @@ fn handle<Sym: WalkSym>(
                     }
                 };
                 if ctx.is_top_level {
+                    // `opimpl_jit_merge_point`: `assert jitdriver_sd is
+                    // self.metainterp.jitdriver_sd` on the loop-close path.
+                    assert_eq!(
+                        crate::driver::try_driver_pair()
+                            .and_then(|(driver, _)| driver.meta_interp().active_jitdriver_sd),
+                        Some(jdindex),
+                        "opimpl_jit_merge_point"
+                    );
                     let _merge_code_roots = pyre_object::gc_roots::push_roots();
                     let merge_code_slot =
                         _merge_code_roots.pin_roots(&[pycode_ptr as pyre_object::PyObjectRef]);
@@ -18730,6 +18759,7 @@ fn handle<Sym: WalkSym>(
                             next_instr: 0,
                             is_being_profiled: false,
                             generatorentry_green: true,
+                            jd_index: jdindex,
                             reds: red_ops,
                             red_i_regs,
                             red_r_regs: red_r_regs.clone(),
@@ -19207,6 +19237,7 @@ fn handle<Sym: WalkSym>(
                     next_instr,
                     is_being_profiled,
                     generatorentry_green: false,
+                    jd_index: jdindex,
                     reds,
                     red_i_regs,
                     red_r_regs: red_r_regs.clone(),

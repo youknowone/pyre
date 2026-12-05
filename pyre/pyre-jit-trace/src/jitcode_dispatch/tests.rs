@@ -35923,6 +35923,7 @@ fn install_generatorentry_driver_descriptor() {
         }
         meta.finish_setup_descrs_for_jitdrivers();
     }
+    meta.active_jitdriver_sd = Some(crate::genentry_state::GENERATORENTRY_JD_INDEX);
     let descriptor = &meta.staticdata.jitdrivers_sd[crate::genentry_state::GENERATORENTRY_JD_INDEX];
     assert_eq!(descriptor.green_kind_counts(), (0, 1, 0));
     assert_eq!(descriptor.red_kind_counts(), (0, 2, 0));
@@ -36105,6 +36106,104 @@ fn jit_merge_point_generatorentry_top_level_with_ops_closes_loop() {
             assert_eq!(jump_args.len(), 2);
         }
         other => panic!("expected reached_loop_header CloseLoop, got {other:?}"),
+    }
+}
+
+/// A pypyjit `virtualizable_info` on the same TraceCtx must not make a
+/// generatorentry loop close treat red 0 (`gen`) as a PyFrame.
+#[test]
+fn generatorentry_loop_close_skips_pypyjit_vable() {
+    install_generatorentry_driver_descriptor();
+    let code = generatorentry_merge_point_bytes();
+    let pycode_ptr = test_pycode_ptr();
+    let green_key_typed =
+        crate::genentry_state::genentry_green_key(pycode_ptr as pyre_object::PyObjectRef);
+    let green_key = green_key_typed.get_uhash();
+    let mut tc = TraceCtx::for_test_types_with_green_key(&[Type::Ref, Type::Ref], green_key);
+    tc.set_green_key_values(green_key_typed.clone());
+    tc.seed_compile_and_run_once_merge_point();
+    assert!(
+        tc.has_merge_point_with_shape_assert(&green_key_typed, 2),
+        "seed must match header live-arg length so the first visit closes"
+    );
+    let _ = dummy_int_add_box(&mut tc);
+    assert!(tc.num_ops() > 0);
+    let info = crate::frame_layout::build_pyframe_virtualizable_info();
+    let array_len = 3;
+    let slot_count = info.num_static_extra_boxes + array_len;
+    let null = Value::Ref(majit_ir::GcRef::NULL);
+    let vable = tc.const_ref(1);
+    let initial_boxes = vec![tc.const_null(); slot_count];
+    let initial_values = vec![null; slot_count];
+    tc.install_virtualizable_info(info.clone());
+    tc.init_virtualizable_boxes(
+        &info,
+        vable,
+        Value::Ref(majit_ir::GcRef(1)),
+        &initial_boxes,
+        &initial_values,
+        &[array_len],
+    );
+    let pycode = tc.const_ref(pycode_ptr as i64);
+    let generator = tc.const_ref(0x2_0000);
+    let w_arg = tc.const_ref(0x3_0000);
+    let regs_r = RegisterBank::new([pycode, generator, w_arg]);
+    done_descr_ref_for_tests();
+    let session = std::cell::RefCell::new(WalkSession::default());
+    let mut wc = WalkContext {
+        frame_state: WalkFrameState::new(WalkFrameStateData {
+            callee_shadow: None,
+            concrete_registers_r: ([]).to_vec(),
+            outer_active_boxes: Vec::new(),
+            ..Default::default()
+        }),
+        inline_callee_consts: None,
+        fbw_mode: test_fbw_mode(),
+        session: &session,
+        registers_r: &regs_r,
+        registers_i: &RegisterBank::default(),
+        registers_f: &RegisterBank::default(),
+        concrete_registers_i: &mut [],
+        descr_refs: &[],
+        raw_descrs: RawDescrPool::Global,
+        is_authoritative_executor: false,
+        trace_ctx: &mut tc,
+        is_top_level: true,
+        sub_jitcode_lookup: &no_sub_jitcodes,
+        entry_py_pc: EntryPyPc::Py(0),
+        outer_resume_marker_jit_pc: None,
+        outer_jitcode_index: 0,
+        pending_guard_snapshot_error: None,
+        live_before_jit_pc: usize::MAX,
+        live_after_jit_pc: usize::MAX,
+    };
+    let (outcome, next_pc) = step(&code, 0, &mut wc).expect("generatorentry top-level merge");
+    assert_eq!(next_pc, code.len());
+    assert_eq!(wc.trace_ctx.seen_loop_header_for_jdindex, -1);
+    match outcome {
+        DispatchOutcome::CloseLoop { jump_args, .. } => {
+            assert_eq!(jump_args.len(), 2);
+            assert_eq!(
+                wc.trace_ctx.concrete_of_opref(jump_args[0]),
+                Some(Value::Ref(majit_ir::GcRef(0x2_0000))),
+            );
+            assert_eq!(
+                wc.trace_ctx.concrete_of_opref(jump_args[1]),
+                Some(Value::Ref(majit_ir::GcRef(0x3_0000))),
+            );
+        }
+        other => panic!("expected reached_loop_header CloseLoop, got {other:?}"),
+    }
+    for op in wc.trace_ctx.ops() {
+        if op.opcode.is_getfield() || op.opcode.is_getarrayitem() {
+            let args: Vec<_> = op.getarglist().iter().map(|a| a.to_opref()).collect();
+            assert_ne!(
+                args.first().copied(),
+                Some(generator),
+                "generatorentry loop close must not GETFIELD/GETARRAYITEM gen, got {:?}",
+                op.opcode
+            );
+        }
     }
 }
 
