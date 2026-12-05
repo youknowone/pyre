@@ -231,6 +231,21 @@ impl UnicodeArray {
         }
     }
 
+    /// The block's items as the GCREF words `ItemsBlock` holds — the erased
+    /// side of `rerased.py new_erasing_pair("ascii")`.
+    #[inline]
+    fn as_erased_slice(&self) -> &[PyObjectRef] {
+        unsafe { std::slice::from_raw_parts(self.base() as *const PyObjectRef, self.len_relaxed()) }
+    }
+
+    /// `AsciiListStrategy.unerase(w_list.lstorage)[index]`: the item leaves
+    /// the erased block as rstr `Ptr(STR)` (`lltype.cast_opaque_ptr`), so a
+    /// `len()` of it is `ll_strlen`.
+    #[inline]
+    pub fn getitem_unerased(&self, index: usize) -> *const UnicodeValueStorage {
+        self.as_erased_slice()[index] as *const UnicodeValueStorage
+    }
+
     pub fn as_mut_slice(&mut self) -> &mut [*const UnicodeValueStorage] {
         unsafe {
             std::slice::from_raw_parts_mut(
@@ -271,7 +286,7 @@ impl UnicodeArray {
 
     pub fn remove(&mut self, index: usize) -> *const UnicodeValueStorage {
         assert!(index < self.len_relaxed());
-        let value = self.as_slice()[index];
+        let value = self.getitem_unerased(index);
         let newlength = self.len_relaxed() - 1;
         unsafe {
             // rlist.py `ll_delitem_nonneg`: `ll_arraymove` then
