@@ -4993,7 +4993,16 @@ pub unsafe fn w_set_listview_int(obj: PyObjectRef) -> Option<Vec<i64>> {
         return None;
     }
     let storage = &*(set.sstorage as *const IntSetStorage);
-    Some(storage.keys().copied().collect())
+    // Walk the slots by index (`_ll_dictnext`), as the ll dict's keys() does.
+    let mut keys = Vec::with_capacity(storage.len());
+    let mut slot = crate::rordereddict::ll_dictnext(storage, 0);
+    while slot >= 0 {
+        if let Some((key, _)) = storage.get_slot(slot as usize) {
+            keys.push(*key);
+        }
+        slot = crate::rordereddict::ll_dictnext(storage, slot as usize + 1);
+    }
+    Some(keys)
 }
 
 /// `BytesSetStrategy.listview_bytes`.
@@ -5015,12 +5024,16 @@ pub unsafe fn w_set_listview_bytes(
         return None;
     }
     let storage = &*(set.sstorage as *const BytesSetStorage);
-    Some(
-        storage
-            .keys()
-            .map(|key| key.0 as *const crate::bytesobject::BytesBlock)
-            .collect(),
-    )
+    // Walk the slots by index (`_ll_dictnext`), as the ll dict's keys() does.
+    let mut keys = Vec::with_capacity(storage.len());
+    let mut slot = crate::rordereddict::ll_dictnext(storage, 0);
+    while slot >= 0 {
+        if let Some((key, _)) = storage.get_slot(slot as usize) {
+            keys.push(key.0 as *const crate::bytesobject::BytesBlock);
+        }
+        slot = crate::rordereddict::ll_dictnext(storage, slot as usize + 1);
+    }
+    Some(keys)
 }
 
 /// `AsciiSetStrategy.listview_ascii`.
@@ -5042,12 +5055,16 @@ pub unsafe fn w_set_listview_ascii(
         return None;
     }
     let storage = &*(set.sstorage as *const AsciiSetStorage);
-    Some(
-        storage
-            .keys()
-            .map(|key| key.0 as *const crate::unicodeobject::UnicodeValueStorage)
-            .collect(),
-    )
+    // Walk the slots by index (`_ll_dictnext`), as the ll dict's keys() does.
+    let mut keys = Vec::with_capacity(storage.len());
+    let mut slot = crate::rordereddict::ll_dictnext(storage, 0);
+    while slot >= 0 {
+        if let Some((key, _)) = storage.get_slot(slot as usize) {
+            keys.push(key.0 as *const crate::unicodeobject::UnicodeValueStorage);
+        }
+        slot = crate::rordereddict::ll_dictnext(storage, slot as usize + 1);
+    }
+    Some(keys)
 }
 
 /// `objspace.py listview_bytes` for an exact list or an exact dict.
@@ -5112,11 +5129,27 @@ unsafe fn listview_int_of(obj: PyObjectRef) -> Option<Vec<i64>> {
             return None;
         }
         let storage = unsafe { crate::dictmultiobject::w_dict_int_storage(obj) };
-        return Some(storage.keys().copied().collect());
+        // Walk the slots by index (`_ll_dictnext`), as the ll dict's keys() does.
+        let mut keys = Vec::with_capacity(storage.len());
+        let mut slot = crate::rordereddict::ll_dictnext(storage, 0);
+        while slot >= 0 {
+            if let Some((key, _)) = storage.get_slot(slot as usize) {
+                keys.push(*key);
+            }
+            slot = crate::rordereddict::ll_dictnext(storage, slot as usize + 1);
+        }
+        return Some(keys);
     }
     if unsafe { crate::is_exact_type(obj, &crate::BYTES_TYPE) } {
         let data = unsafe { crate::w_bytes_data(obj) };
-        return Some(data.iter().map(|&byte| i64::from(byte)).collect());
+        // Index loop over the bytes, as `_create_list_from_bytes` does.
+        let mut ints = Vec::with_capacity(data.len());
+        let mut i = 0;
+        while i < data.len() {
+            ints.push(i64::from(data[i]));
+            i += 1;
+        }
+        return Some(ints);
     }
     None
 }
