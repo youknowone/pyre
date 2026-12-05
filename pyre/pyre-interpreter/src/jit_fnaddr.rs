@@ -3570,6 +3570,17 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>) {
         "pyre_object::w_str_compute_index_storage",
         pyre_object::unicodeobject::w_str_compute_index_storage,
     );
+    // One-word residual of `conditional_call_elidable` (`rlib/jit.py`).
+    // `w_str_hash_memoized` (`rstr.py LLHelpers.ll_strhash`) records this
+    // as the miss callee of `COND_CALL_VALUE_I`; without a row, the
+    // codewriter bakes `SYMBOLIC_FNADDR_BASE | hash` and
+    // `patch_constants_i_fnaddrs` cannot rebind it.
+    upa1!(
+        &mut entries,
+        "pyre_object::unicodeobject::w_str_compute_hash",
+        "pyre_object::w_str_compute_hash",
+        pyre_object::unicodeobject::w_str_compute_hash,
+    );
     upa1!(
         &mut entries,
         "pyre_object::unicodeobject::w_str_first_surrogate",
@@ -9016,6 +9027,21 @@ mod tests {
         assert_eq!(
             bindings["pyre_object::w_str_compute_index_storage"],
             compute_index_addr
+        );
+
+        let compute_hash: unsafe fn(pyre_object::PyObjectRef) -> i64 =
+            pyre_object::unicodeobject::w_str_compute_hash;
+        let compute_hash_addr = occupied_published_addr(
+            "pyre_object::unicodeobject::w_str_compute_hash",
+            compute_hash as *const () as usize as i64,
+        );
+        assert_eq!(
+            bindings["pyre_object::unicodeobject::w_str_compute_hash"],
+            compute_hash_addr
+        );
+        assert_eq!(
+            bindings["pyre_object::w_str_compute_hash"],
+            compute_hash_addr
         );
 
         let obj_hint = pyre_object::listobject::__majit_call_target_ll_list_obj_resize_hint_really
