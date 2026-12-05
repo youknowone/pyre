@@ -1209,8 +1209,13 @@ impl PyError {
     }
 
     pub fn set_exc_object(&mut self, exc_object: pyre_object::PyObjectRef) {
-        unsafe { (*self.raw()).exc_object = exc_object };
-        self.write_barrier();
+        // The barrier is spelled beside the store, not through
+        // `write_barrier`: `rewrite.py handle_write_barrier_setfield` owns
+        // the barrier of a traced `setfield_gc`, and the codewriter drops
+        // this call only when it sees the store next to it.
+        let raw = self.raw();
+        unsafe { (*raw).exc_object = exc_object };
+        pyre_object::gc_hook::try_gc_write_barrier(raw as pyre_object::gc_hook::GCREF);
     }
 
     pub fn set_application_traceback(&mut self, application_traceback: PyObjectRef) {
