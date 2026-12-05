@@ -1025,14 +1025,12 @@ pub trait AbstractUnwrappedSetStrategy: Sized {
     /// `may_contain_equal_elements`.
     fn may_contain_equal_elements(&self, other: SetStrategyKind) -> bool;
 
-    /// `unerase`. The cast is the same for every unwrapped box.
+    /// `unerase`. Each concrete strategy owns its erasing pair
+    /// (`rerased.new_erasing_pair`), so each one names its own dict type.
     unsafe fn storage_ptr(
         &self,
         set: &W_SetObject,
-    ) -> *mut crate::rordereddict::RDict<Self::Key, (), Self::Hasher> {
-        debug_assert_eq!(set.strategy.kind, self.kind());
-        set.sstorage as *mut crate::rordereddict::RDict<Self::Key, (), Self::Hasher>
-    }
+    ) -> *mut crate::rordereddict::RDict<Self::Key, (), Self::Hasher>;
 
     /// `get_empty_storage` — `erase(get_empty_dict())`.
     fn get_empty_storage(&self) -> GCREF
@@ -2024,6 +2022,12 @@ impl AbstractUnwrappedSetStrategy for IntegerSetStrategy {
     type Key = i64;
     type Hasher = crate::dictmultiobject::IntKeyHash;
 
+    /// `IntegerSetStrategy.unerase`.
+    unsafe fn storage_ptr(&self, set: &W_SetObject) -> *mut IntSetStorage {
+        debug_assert_eq!(set.strategy.kind, self.kind());
+        set.sstorage as *mut IntSetStorage
+    }
+
     fn kind(&self) -> SetStrategyKind {
         SetStrategyKind::Int
     }
@@ -2057,6 +2061,12 @@ impl AbstractUnwrappedSetStrategy for IntegerSetStrategy {
 impl AbstractUnwrappedSetStrategy for BytesSetStrategy {
     type Key = crate::dictmultiobject::BytesKey;
     type Hasher = crate::dictmultiobject::BytesKeyHash;
+
+    /// `BytesSetStrategy.unerase`.
+    unsafe fn storage_ptr(&self, set: &W_SetObject) -> *mut BytesSetStorage {
+        debug_assert_eq!(set.strategy.kind, self.kind());
+        set.sstorage as *mut BytesSetStorage
+    }
 
     fn kind(&self) -> SetStrategyKind {
         SetStrategyKind::Bytes
@@ -2107,6 +2117,12 @@ impl AbstractUnwrappedSetStrategy for BytesSetStrategy {
 impl AbstractUnwrappedSetStrategy for AsciiSetStrategy {
     type Key = crate::celldict::StrKey;
     type Hasher = crate::dictmultiobject::StrKeyBuildHasher;
+
+    /// `AsciiSetStrategy.unerase`.
+    unsafe fn storage_ptr(&self, set: &W_SetObject) -> *mut AsciiSetStorage {
+        debug_assert_eq!(set.strategy.kind, self.kind());
+        set.sstorage as *mut AsciiSetStorage
+    }
 
     fn kind(&self) -> SetStrategyKind {
         SetStrategyKind::Ascii
@@ -2165,6 +2181,12 @@ impl AbstractUnwrappedSetStrategy for AsciiSetStrategy {
 impl AbstractUnwrappedSetStrategy for IdentitySetStrategy {
     type Key = IdentitySetKey;
     type Hasher = crate::dictmultiobject::ObjectKeyBuildHasher;
+
+    /// `IdentitySetStrategy.unerase`.
+    unsafe fn storage_ptr(&self, set: &W_SetObject) -> *mut IdentitySetStorage {
+        debug_assert_eq!(set.strategy.kind, self.kind());
+        set.sstorage as *mut IdentitySetStorage
+    }
 
     fn kind(&self) -> SetStrategyKind {
         SetStrategyKind::Identity
