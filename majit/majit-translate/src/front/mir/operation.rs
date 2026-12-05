@@ -5349,6 +5349,34 @@ impl<'a> Lowering<'a> {
                     {
                         return Ok(lowered);
                     }
+                    // `rbigint.py` `_widen_digit` / `_unsigned_widen_digit`
+                    // are `rffi.cast(LONG_TYPE, x)` / `rffi.cast(ULONG_TYPE, x)`
+                    // (`LONG_TYPE = rffi.__INT128_T`,
+                    // `ULONG_TYPE = rffi.__UINT128_T`). `rffi.py` `cast` is
+                    // `ll2ctypes.force_cast`; the analyzer returns
+                    // `lltype_to_annotation(SignedLongLongLong /
+                    // UnsignedLongLongLong)`. Rust `as` into i128/u128 has
+                    // the same C-cast semantics (sign-extend a signed source,
+                    // zero-extend an unsigned one). `int_cast_action`
+                    // returns None when `dst_bits > 64`, so the operand
+                    // would otherwise alias and keep its signed `int`
+                    // annotation. Const operands have no place width and
+                    // fold elsewhere.
+                    if let Some((src_bits, _)) = src_width
+                        && src_bits <= 64
+                        && let Some((128, dst_unsigned)) = self.literal_int_width(dest_ty)
+                    {
+                        use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+                        let (restype, result_ty) = if dst_unsigned {
+                            (LowLevelType::UnsignedLongLongLong, ValueType::UInt128)
+                        } else {
+                            (LowLevelType::SignedLongLongLong, ValueType::Int128)
+                        };
+                        let res = self
+                            .graph
+                            .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+                        return Ok((Some(rffi_cast_kind(restype, arg, result_ty)), res));
+                    }
                     // Signedness-flipping int cast (`w_tuple_len(obj) as i64`)
                     // — aliasing keeps the source `r_uint` annotation on the
                     // signed destination, tripping the SomeInteger signedness
