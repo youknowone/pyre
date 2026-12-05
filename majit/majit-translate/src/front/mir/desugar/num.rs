@@ -724,13 +724,7 @@ impl<'a> Lowering<'a> {
         if !crate::annotator::bookkeeper::struct_root_template_is_gcarray_item(reg, &identity) {
             return None;
         }
-        gcarray_item_struct_ptr_from_item_ty(
-            reg,
-            &identity,
-            dest_ty,
-            self.llbc,
-            self.tombstoned_leaves,
-        )
+        gcarray_item_struct_ptr_lltype(reg, &identity)
     }
 
     /// Class-root argument of `null_raw` (`lltype.nullptr(T)`), or `None`

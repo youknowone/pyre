@@ -48755,7 +48755,11 @@ fn class_dict_strategy_ref_has_no_process_wide_oncelock() {
                     (*id, serde_json::Value::clone(&reg.generics))
                 }
                 CallKind::Trait(payload) => {
-                    match crate::front::clause_spec::trait_impl_method(payload, llbc) {
+                    match crate::front::clause_spec::trait_impl_method(
+                        payload,
+                        Some(&reg.generics),
+                        llbc,
+                    ) {
                         Some((id, g)) => (id, g),
                         None => continue,
                     }

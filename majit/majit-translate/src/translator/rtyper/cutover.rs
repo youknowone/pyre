@@ -1324,6 +1324,7 @@ pub(crate) fn apply_rtyper_const_results(
             };
             if matches!(op.kind, OpKind::Call { .. } | OpKind::IndirectCall { .. })
                 && !rtyper_const_replaces_call(&op.kind, function_graphs, call_registry)
+                && !is_rtype_const_result_builtin(&op.kind, c)
             {
                 continue;
             }
@@ -1349,6 +1350,7 @@ pub(crate) fn apply_rtyper_const_results(
             // `null`/`null_mut`, `r_uint` of a constant) emits no llop, so
             // its op folds into the Constant.
             if crate::model::op_has_side_effects(&op.kind)
+                && !rtyper_const_replaces_call(&op.kind, function_graphs, call_registry)
                 && !is_rtype_const_result_builtin(&op.kind, c)
             {
                 continue;
@@ -12164,6 +12166,7 @@ pub(crate) fn dual_gate_outcome_from_cache(
             return Ok(DualGateOutcome::Skip(
                 "two-phase compared set empty".to_string(),
             ));
+        }
     }
     let rtyper = call_registry.session_if_started().map(|(_, rtyper)| rtyper);
     let const_results = collect_specialize_const_results(
@@ -15240,7 +15243,7 @@ mod tests {
             result.clone(),
             Constant::with_concretetype(ConstValue::None, LowLevelType::Void),
         );
-        apply_rtyper_const_results(&mut graph, &const_results);
+        apply_rtyper_const_results(&mut graph, &const_results, None, None);
         let op = graph
             .blocks
             .iter()
@@ -15279,7 +15282,7 @@ mod tests {
             result.clone(),
             Constant::with_concretetype(ConstValue::Int(0), LowLevelType::Signed),
         );
-        apply_rtyper_const_results(&mut graph, &const_results);
+        apply_rtyper_const_results(&mut graph, &const_results, None, None);
         let op = graph
             .blocks
             .iter()
@@ -15316,7 +15319,7 @@ mod tests {
             sum.clone(),
             Constant::with_concretetype(ConstValue::Int(3), LowLevelType::Signed),
         );
-        apply_rtyper_const_results(&mut graph, &const_results);
+        apply_rtyper_const_results(&mut graph, &const_results, None, None);
         let op = graph
             .blocks
             .iter()

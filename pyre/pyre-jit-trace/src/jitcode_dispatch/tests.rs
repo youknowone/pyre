@@ -20905,7 +20905,6 @@ fn empty_str_concat_helper_aborts_before_the_unwired_op_is_dispatched() {
                 ty: ValueType::Ref(None),
                 class_root: None,
                 param: None,
-                fn_item: None,
             },
             true,
         )
@@ -20918,7 +20917,6 @@ fn empty_str_concat_helper_aborts_before_the_unwired_op_is_dispatched() {
                 ty: ValueType::Ref(None),
                 class_root: None,
                 param: None,
-                fn_item: None,
             },
             true,
         )
