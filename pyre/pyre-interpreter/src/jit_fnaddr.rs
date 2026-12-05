@@ -4686,6 +4686,12 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         "pyre_interpreter::w_code_lookup_exceptiontable",
         crate::pycode::w_code_lookup_exceptiontable_jit_abi,
     );
+    cpa2!(
+        &mut entries,
+        "pyre_interpreter::pycode::w_code_owning_instruction",
+        "pyre_interpreter::w_code_owning_instruction",
+        crate::pycode::w_code_owning_instruction_jit_abi,
+    );
     // `get_w_globals` is a quasi-immutable field read upstream. The body here
     // is an atomic load the translator declines, so the residual keeps the
     // real function. One pointer in, one pointer out.
