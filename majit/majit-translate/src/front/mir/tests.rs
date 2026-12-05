@@ -69448,11 +69448,11 @@ fn exception_trace_option_mut_ref_preserves_nullable_cell_abi() {
     );
 }
 
-/// `_trace` does `operr.as_mut().map(|operr| operr.pin(..))`. Charon's
-/// `FnOnce::call_once` body receives `(operr,)`; the tuple stays a tuple and
-/// its field stores the existing `MutRef<PyError>` cell pointer.
+/// `PyError::pin` is a translator residual. The closure's `(x,)` item stays the
+/// `MutRef` cell, and the residual call reads the cell's `value`; `_trace`'s
+/// by-value receiver is passed unwrapped.
 #[test]
-fn trace_operr_as_mut_map_pin_preserves_mut_ref_cell_abi() {
+fn trace_operr_as_mut_map_pin_passes_the_cell_value_to_residual_pin() {
     let llbc = crate::test_support::load_ullbc(crate::runtime_names::artifacts::INTERPRETER_ULLBC);
 
     let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
@@ -69611,15 +69611,19 @@ fn trace_operr_as_mut_map_pin_preserves_mut_ref_cell_abi() {
             _ => None,
         })
         .expect("PyError::pin receiver");
-    assert_eq!(
-        pin_receiver.id(),
-        field_result.id(),
-        "pin must receive tupled_args.__pos_0, the MutRef cell; graph={}",
+    assert!(
+        ops.iter().any(|op| op.result.as_ref() == Some(pin_receiver)
+            && matches!(&op.kind,
+                OpKind::FieldRead { base, field, .. }
+                    if base.id() == field_result.id()
+                        && field.name == "value"
+                        && field.owner_root.as_deref().is_some_and(|root| root.starts_with("MutRef<"))
+            )),
+        "residual pin must receive the value of tupled_args.__pos_0's MutRef cell; graph={}",
         graph.dump()
     );
 
-    // `_trace` also pins a by-value carrier when its callback raises. This
-    // is a separate call site from the closure's existing-cell receiver.
+    // `_trace` also pins a by-value carrier when its callback raises; the residual takes it as is.
     let trace = crate::test_support::lower_function(
         llbc,
         "pyre_interpreter::executioncontext::<Impl>::_trace",
@@ -69644,12 +69648,12 @@ fn trace_operr_as_mut_map_pin_preserves_mut_ref_cell_abi() {
         "_trace must exercise the direct pin path"
     );
     for receiver in receivers {
-        assert!(trace_ops.iter().any(|op| {
+        assert!(!trace_ops.iter().any(|op| {
             op.result.as_ref() == Some(receiver) && matches!(&op.kind,
                 OpKind::Call { target: CallTarget::SyntheticTransparentCtor { name, .. }, .. }
                     if name.starts_with("MutRef<")
             )
-        }), "_trace's by-value pin receiver must be wrapped in a cell; graph={}", trace.dump());
+        }), "_trace's by-value receiver goes to the residual pin unwrapped; graph={}", trace.dump());
     }
 }
 
