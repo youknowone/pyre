@@ -6321,12 +6321,18 @@ const NO_EFFECT_EXTERNALS: &[(&[&str], &[&str], LowLevelType)] = &[
 /// `extfunc.py register_external` / `@jit.dont_look_inside`: the annotator
 /// sees an opaque stub so the caller graph can finish, and the codewriter
 /// residualizes the real call. `set_gc_interp` arms a breaker bit;
-/// `slot_from_cached` is the shadow-stack slot handle.
+/// `load` reads the breaker word; `slot_from_cached` is the shadow-stack
+/// slot handle.
 const RUNTIME_RESIDUAL_EXTERNALS: &[(&[&str], &[&str], LowLevelType)] = &[
     (
         &["majit_ir", "eval_breaker_word", "set_gc_interp"],
         &[],
         LowLevelType::Void,
+    ),
+    (
+        &["majit_ir", "eval_breaker_word", "load"],
+        &[],
+        LowLevelType::Unsigned,
     ),
     (
         &["majit_gc", "shadow_stack", "slot_from_cached"],
@@ -26739,6 +26745,7 @@ mod tests {
         register_runtime_residual_externals(&registry);
         for segments in [
             ["majit_ir", "eval_breaker_word", "set_gc_interp"].as_slice(),
+            ["majit_ir", "eval_breaker_word", "load"].as_slice(),
             ["majit_gc", "shadow_stack", "slot_from_cached"].as_slice(),
             ["majit_gc", "shadow_stack", "cache_root_stack_slot"].as_slice(),
             ["majit_gc", "shadow_stack", "shadow_stack_slot"].as_slice(),
@@ -26758,6 +26765,15 @@ mod tests {
                     .collect::<Vec<_>>()
             ),
             "set_gc_interp arms a breaker bit; jtransform must residualize it"
+        );
+        assert!(
+            !is_no_effect_external(
+                &["majit_ir", "eval_breaker_word", "load"]
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect::<Vec<_>>()
+            ),
+            "load reads the breaker word; jtransform must residualize it"
         );
     }
 
