@@ -532,9 +532,18 @@ impl W_Profiler {
         pyre_object::gc_hook::try_gc_write_barrier(self_obj as pyre_object::gc_hook::GCREF);
     }
 
-    fn get_or_make_entry(&mut self, frame: PyObjectRef, make: bool) -> Option<*mut ProfilerEntry> {
-        let key: CodeKey = IdentityKey(frame);
-        if let Some(entry) = self.data.get_value(&key) {
+    fn get_or_make_entry(
+        &mut self,
+        mut frame: PyObjectRef,
+        make: bool,
+    ) -> Option<*mut ProfilerEntry> {
+        // `get_value` / `insert` hash the key, which can collect; the key is
+        // rebuilt from the reloaded `frame` after each call.
+        let found = pyre_object::with_roots!(frame => {
+            let key: CodeKey = IdentityKey(frame);
+            self.data.get_value(&key)
+        });
+        if let Some(entry) = found {
             return Some(address_as_ptr(entry));
         }
         if make {
@@ -543,6 +552,7 @@ impl W_Profiler {
             let entry_ref = &mut *entry as *mut ProfilerEntry;
             // Publish `frame` through the custom owner trace before insertion.
             self.owned_entries.push(entry);
+            let key: CodeKey = IdentityKey(frame);
             self.data.insert(key, address_from_ptr(entry_ref));
             return Some(entry_ref);
         }
@@ -551,30 +561,36 @@ impl W_Profiler {
 
     fn get_or_make_builtin_entry(
         &mut self,
-        w_func: PyObjectRef,
-        w_type: PyObjectRef,
-        w_frame: PyObjectRef,
+        mut w_func: PyObjectRef,
+        mut w_type: PyObjectRef,
+        mut w_frame: PyObjectRef,
         make: bool,
     ) -> Option<*mut ProfilerEntry> {
         // Nested struct keys have no interior-field descr, so `(w_func, w_type)`
         // is two IdentityKey maps: func then type. Both layouts already lower.
-        let func_key = IdentityKey(w_func);
-        let inner = match self.builtin_data.get_value(&func_key) {
+        // `get_value` / `insert` hash their key, which can collect; every key
+        // is rebuilt from the reloaded locals after each call.
+        let found = pyre_object::with_roots!(w_func, w_type, w_frame => self
+            .builtin_data
+            .get_value(&IdentityKey(w_func)));
+        let inner = match found {
             Some(addr) => address_as_ptr::<IdentityAddressDictStorage>(addr),
             None if make => {
                 self.write_barrier();
                 let mut inner = Box::new(RDict::new());
                 let inner_ref = &mut *inner as *mut IdentityAddressDictStorage;
                 self.owned_builtin_inners.push(inner);
-                self.builtin_data
-                    .insert(func_key, address_from_ptr(inner_ref));
+                pyre_object::with_roots!(w_type, w_frame => self
+                    .builtin_data
+                    .insert(IdentityKey(w_func), address_from_ptr(inner_ref)));
                 inner_ref
             }
             None => return None,
         };
-        let type_key = IdentityKey(w_type);
         let inner = unsafe { &mut *inner };
-        if let Some(entry) = inner.get_value(&type_key) {
+        let found = pyre_object::with_roots!(w_type, w_frame => inner
+            .get_value(&IdentityKey(w_type)));
+        if let Some(entry) = found {
             return Some(address_as_ptr(entry));
         }
         if make {
@@ -582,7 +598,7 @@ impl W_Profiler {
             let mut entry = Box::new(ProfilerEntry::new(w_frame));
             let entry_ref = &mut *entry as *mut ProfilerEntry;
             self.owned_entries.push(entry);
-            inner.insert(type_key, address_from_ptr(entry_ref));
+            inner.insert(IdentityKey(w_type), address_from_ptr(entry_ref));
             return Some(entry_ref);
         }
         None
