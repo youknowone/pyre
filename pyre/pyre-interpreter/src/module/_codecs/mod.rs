@@ -1132,7 +1132,7 @@ pub(crate) fn encode_text_codec(
     // it back rather than indexing the word the lookup answered.
     let info_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(lookup_text_codec("encode", encoding)?);
-    if crate::importing::dev_mode_flag() {
+    if crate::module::sys::get_flag("dev_mode")? != 0 {
         validate_error_handler(errors)?;
     }
     let w_obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
@@ -1170,7 +1170,7 @@ pub(crate) fn decode_text_codec(
     // it back rather than indexing the word the lookup answered.
     let info_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(lookup_text_codec("decode", encoding)?);
-    if crate::importing::dev_mode_flag() {
+    if crate::module::sys::get_flag("dev_mode")? != 0 {
         validate_error_handler(errors)?;
     }
     let w_obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);

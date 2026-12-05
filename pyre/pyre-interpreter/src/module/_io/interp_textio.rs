@@ -483,7 +483,7 @@ impl W_TextIOWrapper {
     /// the text0 + utf-8 strict-encode checks, so the only remaining step is
     /// the dev-mode error-handler name lookup.
     fn io_check_errors(errors: &str) -> Result<(), crate::PyError> {
-        if crate::importing::dev_mode_flag() {
+        if crate::module::sys::get_flag("dev_mode")? != 0 {
             crate::module::_codecs::validate_error_handler(errors)?;
         }
         Ok(())
@@ -1432,7 +1432,7 @@ impl W_TextIOWrapper {
         // `__index__` is accepted here — and a `__bool__` that raises ends
         // the call before `self->ok = 0`, leaving a stream that was already
         // open still open.
-        let unspecified = if crate::importing::utf8_mode_flag() != 0 {
+        let unspecified = if crate::module::sys::get_flag("utf8_mode")? != 0 {
             "utf-8"
         } else {
             "locale"
@@ -1480,7 +1480,7 @@ impl W_TextIOWrapper {
         // here, at this frame.  [3.15-spec] No trailing period, as in
         // `textio.c _io_TextIOWrapper___init___impl`; see `text_encoding`.
         if unsafe { pyre_object::is_none(encoding) }
-            && crate::importing::warn_default_encoding_flag()
+            && crate::module::sys::get_flag("warn_default_encoding")? != 0
         {
             pyre_object::with_roots!(buffer, errors, newline => crate::warn::warn_category("'encoding' argument not specified", "EncodingWarning", 1))?;
         }

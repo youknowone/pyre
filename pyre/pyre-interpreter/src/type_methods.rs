@@ -4896,7 +4896,7 @@ pub fn encode_object(
     } else {
         encoding
     };
-    if crate::importing::dev_mode_flag()
+    if crate::module::sys::get_flag("dev_mode")? != 0
         && matches!(
             enc_lower,
             "utf-8"

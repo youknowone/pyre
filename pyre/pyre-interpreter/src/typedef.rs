@@ -30517,7 +30517,7 @@ pub(crate) fn descr_decode(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::P
 /// development mode the whole check is skipped; the two exempt lists are the
 /// names whose lookup it declines to pay for, and it matches them unnormalized.
 fn unicode_check_encoding_errors(encoding: &str, errors: &str) -> Result<(), crate::PyError> {
-    if !crate::importing::dev_mode_flag() {
+    if crate::module::sys::get_flag("dev_mode")? == 0 {
         return Ok(());
     }
     if !matches!(encoding, "utf-8" | "utf8" | "ascii") {
