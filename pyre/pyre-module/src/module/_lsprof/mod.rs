@@ -651,7 +651,7 @@ impl W_Profiler {
         {
             let mut caller = previous_context.entry;
             self.write_barrier();
-            let subentry = pyre_object::with_roots!(entry, caller => {
+            let subentry = pyre_object::with_roots!(entry, caller, previous => {
                 match ProfilerEntry::from_obj(caller) {
                     Some(caller_entry) => caller_entry.get_or_make_subentry(entry, true),
                     None => None,
@@ -772,10 +772,12 @@ impl W_Profiler {
             let Some(active) = ProfilerContext::from_obj(context) else {
                 break;
             };
-            let entry = active.entry;
-            let previous = active.previous;
+            let mut entry = active.entry;
+            let mut previous = active.previous;
             if !entry.is_null() {
-                self.stop_context(context, entry);
+                pyre_object::with_roots!(context, entry, previous => {
+                    self.stop_context(context, entry);
+                });
             }
             context = previous;
         }
