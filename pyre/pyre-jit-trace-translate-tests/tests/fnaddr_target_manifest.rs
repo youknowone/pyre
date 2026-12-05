@@ -104,3 +104,47 @@ fn cell_adapter_publishes_every_root_before_unpacking_handles() {
     assert!(generated.contains("adapter_root_base + 1"));
     std::fs::remove_dir_all(&directory).unwrap();
 }
+
+#[test]
+fn root_scope_ref_arg_emits_borrow_word() {
+    let directory = std::env::temp_dir().join(format!(
+        "fnaddr-root-scope-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&directory).unwrap();
+    let target = SymbolicFnaddrTarget {
+        path: "gc_roots::RootScope::base".to_string(),
+        abi: Some("w>w".to_string()),
+        exception_transformed: false,
+        decl: Some(SymbolicTargetDecl {
+            public: true,
+            is_local: true,
+            is_generic: false,
+            is_method: true,
+            is_unsafe: false,
+            inputs: vec![TyShape::Ref {
+                mutable: false,
+                sized: true,
+                pointee: Box::new(TyShape::Adt {
+                    path: "pyre_object::gc_roots::RootScope".to_string(),
+                    args: Vec::new(),
+                }),
+            }],
+            output: TyShape::Int {
+                signed: false,
+                bits: 64,
+            },
+        }),
+        decl_path: Some("pyre_object::gc_roots::RootScope::base".to_string()),
+        cell_args: Vec::new(),
+    };
+    fnaddr_adapters::write_generated_fnaddr_adapters(directory.to_str().unwrap(), &[target]);
+    let generated =
+        std::fs::read_to_string(directory.join("generated_fnaddr_adapters.rs")).unwrap();
+    assert!(generated.contains("RootScope::borrow_word(&(a0 as usize))"));
+    std::fs::remove_dir_all(&directory).unwrap();
+}
