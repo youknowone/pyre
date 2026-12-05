@@ -989,17 +989,29 @@ fn checksignals() -> Result<(), crate::PyError> {
     }
 }
 
+/// `rthread.py Lock.acquire_timed` (`intr_flag=1`) with `aroundstate.before`.
+/// `dont_look_inside`: the wait is `RPyThreadAcquireLockTimed`; a look-inside
+/// of [`acquire_timed`] residuals this FunDecl rather than a closure.
+#[majit_macros::dont_look_inside]
+fn rthread_acquire_timed(lock: &ThreadLock, microseconds: i64) -> i64 {
+    // A potentially blocking native lock wait leaves the collector's
+    // RUNNING census.  This does not serialize Python execution.  The
+    // guard ends with the primitive, so the signal handlers the caller
+    // runs on `RPY_LOCK_INTR` execute back inside the census.
+    let _blocked = before_external_block();
+    lock.acquire_timed(microseconds, true)
+}
+
 /// `os_lock.py acquire_timed` — "Helper to acquire an interruptible lock
 /// with a timeout."  `RPY_LOCK_INTR` reports a wait that a signal handler cut
 /// short: deliver the signal, then retry with whatever time is left.
 ///
-/// `acquire` is the `RPyThreadAcquireLockTimed` primitive of the lock being
-/// taken; upstream reaches it as `lock.acquire_timed`
-/// (`rthread.py Lock.acquire_timed`, `intr_flag=1`).
-fn acquire_timed(
-    mut microseconds: i64,
-    mut acquire: impl FnMut(i64) -> i64,
-) -> Result<i64, crate::PyError> {
+/// `lock.acquire_timed` is `rthread.py Lock.acquire_timed` (`intr_flag=1`).
+/// A nameable graph with a published `getfunctionptr(graph)`
+/// (`call.py get_jitcode`), so a blackhole resume inside the caller can
+/// run the wait as a residual call.
+#[majit_macros::getfunctionptr]
+fn acquire_timed(lock: &ThreadLock, mut microseconds: i64) -> Result<i64, crate::PyError> {
     // `_PyMutex_LockTimed`: an uncontested take still succeeds after
     // interpreter shutdown has begun; a wait would park, and the owner
     // (typically a daemon already told to exit) can never release, so
@@ -1007,7 +1019,7 @@ fn acquire_timed(
     // finalizing thread runs Python code at that phase, so the check is
     // its own. `os_lock.py descr_lock_acquire` has no equivalent check.
     if microseconds != 0 && current_is_finalizing_thread() {
-        let poll = acquire(0);
+        let poll = rthread_acquire_timed(lock, 0);
         if poll == RPY_LOCK_ACQUIRED {
             return Ok(poll);
         }
@@ -1015,12 +1027,12 @@ fn acquire_timed(
             "cannot acquire lock at interpreter finalization",
         )));
     }
-    // os_lock.py:45 `endtime`, measured here on the monotonic clock the
+    // os_lock.py `endtime`, measured here on the monotonic clock the
     // `time_sleep` retry loop already uses for its deadline.
     let start = Instant::now();
     let endtime = microseconds;
     loop {
-        let mut result = acquire(microseconds);
+        let mut result = rthread_acquire_timed(lock, microseconds);
         if result == RPY_LOCK_INTR {
             // Run signal handlers if we were interrupted
             checksignals()?;
@@ -1073,7 +1085,7 @@ mod lock_class {
             timeout: Option<PyObjectRef>,
         ) -> Result<bool, crate::PyError> {
             let microseconds = parse_acquire_args(blocking, timeout)?;
-            let result = super::acquire_timed(microseconds, |us| self.acquire_timed(us))?;
+            let result = super::acquire_timed(&self.lock, microseconds)?;
             Ok(result == RPY_LOCK_ACQUIRED)
         }
 
@@ -1111,20 +1123,6 @@ mod lock_class {
             // vanished at fork.  PyPy's rthread lock reinit replaces the native
             // lock without trying to acquire or destroy the inherited one.
             self.lock.reinit();
-        }
-    }
-
-    impl W_Lock {
-        /// `thread_pthread.c RPyThreadAcquireLockTimed` and
-        /// `rthread.py Lock.acquire_timed` (`intr_flag=1`).
-        #[majit_macros::dont_look_inside]
-        fn acquire_timed(&self, microseconds: i64) -> i64 {
-            // A potentially blocking native lock wait leaves the collector's
-            // RUNNING census.  This does not serialize Python execution.  The
-            // guard ends with the primitive, so the signal handlers the caller
-            // runs on `RPY_LOCK_INTR` execute back inside the census.
-            let _blocked = before_external_block();
-            self.lock.acquire_timed(microseconds, true)
         }
     }
 }
@@ -1230,8 +1228,7 @@ mod rlock_class {
                 if blocking == 0 {
                     return Ok(false);
                 }
-                r = super::acquire_timed(microseconds, |us| self.acquire_timed(us))?
-                    == RPY_LOCK_ACQUIRED;
+                r = super::acquire_timed(&self.lock, microseconds)? == RPY_LOCK_ACQUIRED;
             }
             if r {
                 self.owner.store(tid, Ordering::Relaxed);
@@ -1342,12 +1339,9 @@ mod rlock_class {
     }
 
     impl W_RLock {
-        /// `thread_pthread.c RPyThreadAcquireLockTimed` and
         /// `rthread.py Lock.acquire_timed` (`intr_flag=1`).
-        #[majit_macros::dont_look_inside]
         fn acquire_timed(&self, microseconds: i64) -> i64 {
-            let _blocked = before_external_block();
-            self.lock.acquire_timed(microseconds, true)
+            super::rthread_acquire_timed(&self.lock, microseconds)
         }
 
         /// `rthread.py Lock.acquire(True)` / `RPyThreadAcquireLock` (`intr_flag=0`).
