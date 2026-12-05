@@ -43,7 +43,8 @@ use crate::object_array::{
 pub use crate::rordereddict_entries::{
     Entry, EntryDummy, GcEntries, GcEntriesType, GcRefOffsets, alloc_entries,
     entries_allocated_len, entries_item_ptr, i64_pyobject_entries_gc_type_id, ll_arraycopy,
-    set_bytes_key_pyobject_entries_gc_type_id, set_i64_pyobject_entries_gc_type_id,
+    set_address_key_address_entries_gc_type_id, set_bytes_key_pyobject_entries_gc_type_id,
+    set_i64_pyobject_entries_gc_type_id, set_identity_key_address_entries_gc_type_id,
     set_identity_key_pyobject_entries_gc_type_id, set_object_key_pyobject_entries_gc_type_id,
     set_object_key_unit_entries_gc_type_id, set_str_key_pyobject_entries_gc_type_id,
 };

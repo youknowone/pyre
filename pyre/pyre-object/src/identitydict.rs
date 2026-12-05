@@ -54,6 +54,25 @@ impl crate::rordereddict::DirectCompare for IdentityKey {
     }
 }
 
+/// Stable native-address identity used as an RPython object-identity key.
+/// Signed word so `DICTENTRY.value` / `DICTENTRY.key` are primitives the
+/// codewriter already has interior-field descrs for.
+pub type AddressKey = i64;
+
+/// Native pointer carried as an `RDict` value. It is not a collector edge;
+/// the Rust owner separately keeps the allocation alive.
+pub type AddressValue = i64;
+
+#[majit_macros::dont_look_inside]
+pub fn address_from_ptr<T>(ptr: *mut T) -> i64 {
+    ptr as i64
+}
+
+#[majit_macros::dont_look_inside]
+pub fn address_as_ptr<T>(addr: i64) -> *mut T {
+    addr as *mut T
+}
+
 /// `IdentityDictStrategy` backing — erased identity-keyed `{}`
 /// (`identitydict.py`). GC-managed storage box (mirrors the other
 /// dict strategies; see `dictmultiobject::ObjectDictStorage`).
@@ -68,6 +87,18 @@ pub type IdentityDictStorage = crate::rordereddict::RDict<
     PyObjectRef,
     crate::dictmultiobject::ObjectKeyBuildHasher,
 >;
+
+/// `_lsprof` `W_Profiler.data`. Named here so `register_ordereddict_entry_rows`
+/// harvests `Entry<IdentityKey, AddressValue>` from this crate's TypeDecls;
+/// the module crate's use is a foreign ADT and is not scanned.
+pub type IdentityAddressDictStorage = crate::rordereddict::RDict<
+    IdentityKey,
+    AddressValue,
+    crate::dictmultiobject::ObjectKeyBuildHasher,
+>;
+
+/// `_lsprof` `ProfilerEntry.calls`. Harvested as `Entry<AddressKey, AddressValue>`.
+pub type AddressAddressDictStorage = crate::rordereddict::RDict<AddressKey, AddressValue>;
 
 /// `gctypelayout.py` `TypeLayoutBuilder.get_type_id` identity for [`IdentityDictStorage`].
 pub static IDENTITY_DICT_STORAGE_GC_TYPE_ID_CELL: crate::lltype::TypeIdCell =

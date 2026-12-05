@@ -564,6 +564,13 @@ fn publish_optional_fnaddrs(entries: &mut Vec<(&'static str, i64)>) {
         "pymath::math::misc::ulp",
         pymath::math::ulp as *const (),
     );
+    // `rtimer.py ReadTimestampEntry.specialize_call` leaves one scalar
+    // residual call. `_lsprof` owns the optional-module implementation.
+    single(
+        entries,
+        "pyre_module::module::_lsprof::read_timestamp",
+        module::_lsprof::read_timestamp as *const (),
+    );
     // `rpython/rlib/rrandom.py Random.genrand32` contains the Mersenne Twister
     // refill loops. `JitPolicy.look_inside_graph` rejects the loopy graph (it is
     // not `@jit.unroll_safe`), so `Random.random` keeps two ordinary residual
@@ -1045,6 +1052,17 @@ mod tests {
         ] {
             assert!(bindings.contains_key(key), "{why}");
         }
+    }
+
+    #[test]
+    fn lsprof_read_timestamp_fnaddr_is_published() {
+        crate::register();
+        let bindings: HashMap<&'static str, i64> =
+            pyre_interpreter::jit_trace_fnaddrs().into_iter().collect();
+        assert_ne!(
+            bindings["pyre_module::module::_lsprof::read_timestamp"], 0,
+            "_lsprof read_timestamp must publish a residual fnaddr"
+        );
     }
 
     #[cfg(all(

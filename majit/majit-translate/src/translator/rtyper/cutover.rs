@@ -6361,11 +6361,25 @@ const RUNTIME_RESIDUAL_EXTERNALS: &[(&[&str], &[&str], LowLevelType)] = &[
         &[],
         LowLevelType::Bool,
     ),
+    // `w_pytraceback_new` asks whether a collector is installed before
+    // asserting the frame is GC-owned.
+    (
+        &["majit_gc", "gc_owns_object_hook_installed"],
+        &[],
+        LowLevelType::Bool,
+    ),
     // `OnceLock<fn(...)>` for the `sys.exc_info` JIT-direct helper.
     (
         &["pyre_interpreter", "function", "SYS_EXC_INFO_DIRECT_FN"],
         &[],
         LowLevelType::Address,
+    ),
+    // `rtimer.py ReadTimestampEntry.specialize_call` emits the opaque
+    // scalar `ll_read_timestamp`; the optional module publishes its address.
+    (
+        &["pyre_module", "module", "_lsprof", "read_timestamp"],
+        &[],
+        LowLevelType::Signed,
     ),
 ];
 
@@ -26703,6 +26717,38 @@ mod tests {
                     .collect::<Vec<_>>()
             ),
             "set_gc_interp arms a breaker bit; jtransform must residualize it"
+        );
+    }
+
+    #[test]
+    fn lsprof_read_timestamp_is_runtime_residual_external() {
+        use crate::annotator::bookkeeper::Bookkeeper;
+        use crate::annotator::model::SomeValue;
+        use crate::translator::rtyper::call_registry::CallRegistry;
+
+        let registry = CallRegistry::new(std::rc::Rc::new(Bookkeeper::new()));
+        register_runtime_residual_externals(&registry);
+        let key =
+            FunctionPathKey::from_segments(["pyre_module", "module", "_lsprof", "read_timestamp"]);
+        let entry = registry
+            .lookup(&key)
+            .expect("read_timestamp runtime residual must register");
+        let result = entry
+            .function_desc
+            .borrow()
+            .residual_signature_result()
+            .expect("read_timestamp must declare its signed result");
+        assert!(
+            matches!(result, SomeValue::Integer(ref value) if !value.unsigned),
+            "read_timestamp must annotate as Signed, got {result:?}"
+        );
+        assert!(
+            entry.function_desc.borrow().getgraphs().is_empty(),
+            "runtime residual must not acquire a cached graph"
+        );
+        assert!(
+            entry.function_desc.borrow().has_external_registration(),
+            "runtime residual must remain an opaque residual call"
         );
     }
 

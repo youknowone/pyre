@@ -2112,6 +2112,7 @@ impl<'a> Lowering<'a> {
             &forward_reached,
             dont_look_inside,
             &oopspec_fns,
+            struct_fields,
         );
         let function_scope_plan = collect_function_scope_spill_cells(
             llbc,
@@ -2122,6 +2123,7 @@ impl<'a> Lowering<'a> {
             dont_look_inside,
             &oopspec_fns,
             &cell_plan.locals,
+            struct_fields,
         );
         let function_scope_start = n_slots;
         n_slots += function_scope_plan.len();
@@ -3718,12 +3720,32 @@ impl<'a> Lowering<'a> {
         if self.multi_assigned_locals.contains(&dest_local) {
             return;
         }
+        let dest_is_gc_mut_ref_option =
+            self.body
+                .locals
+                .locals
+                .get(dest_local)
+                .is_some_and(|local| {
+                    tyref_option_gc_mut_ref_cell_root(
+                        &local.ty,
+                        self.llbc,
+                        self.tombstoned_leaves,
+                        self.gc_struct_ids,
+                        &self.raw_alloc_flavor_structs,
+                        self.struct_fields,
+                    )
+                    .is_some()
+                });
         match rvalue {
             Rvalue::Use(Operand::Copy(src) | Operand::Move(src), _) => {
                 if let PlaceKind::Local(src_local) = src.kind {
                     let src_local = src_local as usize;
                     if self.gc_mut_ref_params.contains(&src_local) {
-                        self.gc_mut_ref_params.insert(dest_local);
+                        if dest_is_gc_mut_ref_option {
+                            self.gc_mut_ref_option_params.insert(dest_local);
+                        } else {
+                            self.gc_mut_ref_params.insert(dest_local);
+                        }
                     }
                     if self.gc_mut_ref_option_params.contains(&src_local) {
                         self.gc_mut_ref_option_params.insert(dest_local);
@@ -3734,11 +3756,40 @@ impl<'a> Lowering<'a> {
                 {
                     self.gc_mut_ref_params.insert(dest_local);
                 }
+                // `rtuple.py` `TupleRepr.getitem_internal`: a tuple item
+                // whose repr is a GC-reference cell yields that cell, not
+                // the tuple or the pointee. Preserve it across a local copy
+                // and the subsequent exclusive reborrow.
+                if let PlaceKind::Projection(inner, ProjectionElem::Tagged(field)) = &src.kind
+                    && field.get("Field").is_some()
+                    && tyref_is_tuple(&inner.ty, self.llbc)
+                    && tyref_gc_mut_ref_cell_root(
+                        &src.ty,
+                        self.llbc,
+                        self.tombstoned_leaves,
+                        self.gc_struct_ids,
+                        &self.raw_alloc_flavor_structs,
+                        self.struct_fields,
+                    )
+                    .is_some()
+                {
+                    self.gc_mut_ref_params.insert(dest_local);
+                }
+            }
+            Rvalue::Aggregate(_, operands)
+                if dest_is_gc_mut_ref_option
+                    && (operands.is_empty()
+                        || operands.iter().any(|operand| {
+                            operand_local(Some(operand)).is_some_and(|src_local| {
+                                self.gc_mut_ref_params.contains(&src_local)
+                                    || self.gc_mut_ref_option_params.contains(&src_local)
+                            })
+                        })) =>
+            {
+                self.gc_mut_ref_option_params.insert(dest_local);
             }
             Rvalue::Ref { place, .. } => {
-                if let Some(cell) = deref_of_local(place)
-                    && self.gc_mut_ref_params.contains(&cell)
-                {
+                if self.reborrow_cell_param(place).is_some() {
                     self.gc_mut_ref_params.insert(dest_local);
                 }
             }

@@ -172,6 +172,22 @@ entries_gc_type_id!(
     crate::celldict::StrKey,
     crate::pyobject::PyObjectRef
 );
+entries_gc_type_id!(
+    IDENTITY_KEY_ADDRESS_ENTRIES_GC_TYPE_ID,
+    IDENTITY_KEY_ADDRESS_ENTRIES_GC_TYPE_ID_CELL,
+    set_identity_key_address_entries_gc_type_id,
+    identity_key_address_entries_gc_type_id,
+    crate::identitydict::IdentityKey,
+    crate::identitydict::AddressValue
+);
+entries_gc_type_id!(
+    ADDRESS_KEY_ADDRESS_ENTRIES_GC_TYPE_ID,
+    ADDRESS_KEY_ADDRESS_ENTRIES_GC_TYPE_ID_CELL,
+    set_address_key_address_entries_gc_type_id,
+    address_key_address_entries_gc_type_id,
+    crate::identitydict::AddressKey,
+    crate::identitydict::AddressValue
+);
 
 /// GC-reference offsets inside one [`Entry`], relative to the item start.
 pub fn entry_gc_ref_offsets<K: GcRefOffsets, V: GcRefOffsets>() -> Vec<usize> {

@@ -14840,11 +14840,11 @@ fn gc_mut_ref_option_param_payload_and_reborrow_join_the_cell_set() {
     );
 }
 
-/// A `dont_look_inside` callee is not given a cell signature (the Rust
-/// ABI takes the address of the word). An Opaque import of a `&mut` GC
-/// pointer still wraps so pycall of the defining graph sees the cell
-/// (`expand_pop_roots`). The traced callee with the same formal is a
-/// cell.
+/// A residual callee is not given a cell signature (the native ABI takes
+/// the address of the word). That includes `dont_look_inside` and a
+/// bodyless declaration from this artefact. A loaded sibling's Opaque
+/// import is regular and still wraps so `FunctionDesc.pycall` sees the
+/// cell (`expand_pop_roots`). A traced callee does the same.
 #[test]
 fn mut_ref_cell_signature_skips_a_residual_callee() {
     let span = serde_json::json!({"data": {
@@ -14912,17 +14912,20 @@ fn mut_ref_cell_signature_skips_a_residual_callee() {
     assert!(!super::fun_decl_is_residual(
         &llbc,
         llbc.fn_by_id(0).unwrap(),
-        &dont_look_inside
+        &dont_look_inside,
+        None,
     ));
     assert!(super::fun_decl_is_residual(
         &llbc,
         llbc.fn_by_id(1).unwrap(),
-        &dont_look_inside
+        &dont_look_inside,
+        None,
     ));
     assert!(super::fun_decl_is_residual(
         &llbc,
         llbc.fn_by_id(2).unwrap(),
-        &dont_look_inside
+        &dont_look_inside,
+        None,
     ));
 
     let subject: super::Unstructured = serde_json::from_value(serde_json::json!({
@@ -14972,11 +14975,7 @@ fn mut_ref_cell_signature_skips_a_residual_callee() {
         .expect("a traced &mut GC pointer is a cell");
     assert_eq!(traced.0, Some(0));
     assert!(traced.1[0].1.starts_with("MutRef<"));
-    let opaque = lowering
-        .gc_mut_ref_signature(&call(1), &[])
-        .expect("an Opaque &mut GC pointer is a cell");
-    assert_eq!(opaque.0, Some(1));
-    assert!(opaque.1[0].1.starts_with("MutRef<"));
+    assert!(lowering.gc_mut_ref_signature(&call(1), &[]).is_none());
     assert!(lowering.gc_mut_ref_signature(&call(2), &[]).is_none());
 }
 

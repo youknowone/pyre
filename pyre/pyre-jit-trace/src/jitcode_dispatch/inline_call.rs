@@ -6711,6 +6711,7 @@ pub(crate) struct SubWalkRewind {
     pre_fold_pos: majit_metainterp::recorder::TracePosition,
     effects_before: usize,
     unjournaled_kinds_before: (bool, bool),
+    crossed_inline_subwalk_before: bool,
 }
 
 impl SubWalkRewind {
@@ -6718,11 +6719,13 @@ impl SubWalkRewind {
         pre_fold_pos: majit_metainterp::recorder::TracePosition,
         effects_before: usize,
         unjournaled_kinds_before: (bool, bool),
+        crossed_inline_subwalk_before: bool,
     ) -> Self {
         Self {
             pre_fold_pos,
             effects_before,
             unjournaled_kinds_before,
+            crossed_inline_subwalk_before,
         }
     }
 
@@ -6761,13 +6764,16 @@ impl SubWalkRewind {
         fbw_executed_effect_count() == self.effects_before
     }
 
-    /// Drop this descent's recorded ops and put the unjournaled flags back
-    /// to the snapshot taken at entry.  Residuals the walk recorded without
-    /// executing are gone with the cut, so the enclosing walk must not keep
-    /// their poison (`decline_frame_locals_setitem`).
+    /// Drop this descent's recorded ops and put the unjournaled flags and
+    /// `crossed_inline_subwalk` back to the snapshot taken at entry.
+    /// Residuals the walk recorded without executing are gone with the cut,
+    /// so the enclosing walk must not keep their poison
+    /// (`decline_frame_locals_setitem`). A recovered decline must not poison
+    /// a later caller-only continuation (`try_adopt_single_frame_blackhole`).
     pub(crate) fn cut<Sym: WalkSym>(&self, ctx: &mut WalkContext<'_, '_, Sym>) {
         cut_declined_subwalk(ctx, self.pre_fold_pos);
         fbw_restore_unjournaled_kinds(self.unjournaled_kinds_before);
+        ctx.session.borrow_mut().crossed_inline_subwalk = self.crossed_inline_subwalk_before;
     }
 }
 
@@ -9283,6 +9289,7 @@ pub(crate) fn walk_translated_builtin_wrapper<Sym: WalkSym>(
         pre_fold_pos,
         fbw_executed_effect_count(),
         fbw_unjournaled_kinds(),
+        ctx.session.borrow().crossed_inline_subwalk,
     );
     let numbered_call_result = !nested_helper
         && helper_return == HelperReturn::CallResult
@@ -9560,14 +9567,10 @@ pub(crate) fn walk_translated_builtin_wrapper<Sym: WalkSym>(
             }
             None => Err(DispatchError::UnexpectedVoidSubReturn { pc: op.pc }),
         },
-        DispatchOutcome::SubRaise {
-            exc,
-            mut exc_concrete,
-        } => {
+        DispatchOutcome::SubRaise { exc, exc_concrete } => {
             if let Some(target) = try_catch_exception_at(code, op.next_pc) {
                 // The helper body's own `walk()` catch already emitted the
                 // context call (`resolve_exception_context`); a second call would duplicate it.
-                record_caller_frame_traceback(ctx, exc, &mut exc_concrete, op.pc)?;
                 ctx.set_last_exc_value(exc, exc_concrete);
                 Ok(Some(super::continue_after_no_driver_finishframe(
                     ctx, target, op.pc,
@@ -9935,14 +9938,10 @@ fn try_walker_inline_type_call_builtin_init<Sym: WalkSym>(
                 ctx, op.next_pc, op.pc,
             )?))
         }
-        DispatchOutcome::SubRaise {
-            exc,
-            mut exc_concrete,
-        } => {
+        DispatchOutcome::SubRaise { exc, exc_concrete } => {
             if let Some(target) = try_catch_exception_at(code, op.next_pc) {
                 // The helper body's own `walk()` catch already emitted the
                 // context call (`resolve_exception_context`); a second call would duplicate it.
-                record_caller_frame_traceback(ctx, exc, &mut exc_concrete, op.pc)?;
                 ctx.set_last_exc_value(exc, exc_concrete);
                 Ok(Some(super::continue_after_no_driver_finishframe(
                     ctx, target, op.pc,
@@ -11443,32 +11442,7 @@ fn finish_resolved_user_call_after_walk<'sess, Sym: WalkSym>(
                         op.next_pc,
                     )))
                 } else {
-                    // The handler this routes to is part of the trace, so once the
-                    // trace runs compiled it catches the exception itself and this
-                    // frame never surfaces an error the interpreter's
-                    // `handle_exception` could record a node from.  Emit the node
-                    // at runtime as well as applying it for the recording pass.
-                    let node = record_prepend_application_traceback(ctx, exc, exc_concrete, op.pc)?;
-                    let emit_runtime = node.is_none();
                     record_inline_exception_context(ctx.trace_ctx, exc, exc_concrete);
-                    record_inline_application_traceback(
-                        ctx,
-                        exc,
-                        &mut exc_concrete,
-                        op.pc,
-                        true,
-                        emit_runtime,
-                        node,
-                    );
-                    record_top_level_application_traceback(
-                        ctx,
-                        exc,
-                        &mut exc_concrete,
-                        op.pc,
-                        true,
-                        emit_runtime,
-                        node,
-                    );
                     ctx.set_last_exc_value(exc, exc_concrete);
                     Ok(Some((DispatchOutcome::Continue, target)))
                 }
@@ -23772,6 +23746,7 @@ fn run_inline_call_subwalk<Sym: WalkSym>(
         pre_fold_pos,
         fbw_executed_effect_count(),
         fbw_unjournaled_kinds(),
+        ctx.session.borrow().crossed_inline_subwalk,
     );
     let saved_subwalk_floor = ctx.fbw_mode.subwalk_floor;
     ctx.fbw_mode.subwalk_floor = Some(pre_fold_pos);
@@ -23811,6 +23786,11 @@ fn run_inline_call_subwalk<Sym: WalkSym>(
         // the helper (`do_residual_call`) the same way
         // `try_execute_residual_call_via_executor_inner` does.
         Err(error @ DispatchError::GuardResumeCoordinateUnavailable { .. }) => {
+            if Some(sub_index)
+                == crate::jitcode_runtime::operation_error_attach_tb_access_directly_jitcode_index()
+            {
+                return Err(error);
+            }
             // Resume has no coordinate for this subwalk, so the call
             // stays residual (`do_residual_call`).
             if abort_blackhole_latched() {
@@ -23834,6 +23814,11 @@ fn run_inline_call_subwalk<Sym: WalkSym>(
             )
         }
         Err(error @ DispatchError::OrthodoxSubWalkTraceUnsupported { .. }) => {
+            if Some(sub_index)
+                == crate::jitcode_runtime::operation_error_attach_tb_access_directly_jitcode_index()
+            {
+                return Err(error);
+            }
             // `SwitchToBlackhole` unwinds `_interpret`. A deeper helper
             // already staged its MIFrame; cutting and residualizing this
             // CALL would apply the executed residual a second time.
@@ -24661,14 +24646,8 @@ impl<'a, Sym: WalkSym> SubWalkFrame<'a, Sym> {
         // bookkeeping before it suspended.
         let mut published_raise = None;
         let mut finishframe_error_pc = None;
-        if let Some(mut pending) = self.pending_raise.take() {
+        if let Some(pending) = self.pending_raise.take() {
             if let Some(target) = try_catch_exception_at(self.body.code, self.pc) {
-                record_caller_frame_traceback(
-                    &mut walk_ctx,
-                    pending.exc,
-                    &mut pending.exc_concrete,
-                    pending.error_pc,
-                )?;
                 walk_ctx.set_last_exc_value(pending.exc, pending.exc_concrete);
                 self.pc = target;
                 finishframe_error_pc = Some(pending.error_pc);
@@ -29512,22 +29491,6 @@ pub(crate) fn run_sub_jitcode_walk_from<'frame, 'a: 'frame, Sym: WalkSym>(
     }
 }
 
-/// The caller Python frame's `pyopcode.py handle_operation_error` →
-/// `pytraceback.record_application_traceback` node, emitted at runtime as well
-/// as applied for the recording pass because the handler is inside the trace.
-fn record_caller_frame_traceback<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    exc: OpRef,
-    exc_concrete: &mut ConcreteValue,
-    pc: usize,
-) -> Result<(), DispatchError> {
-    let node = record_prepend_application_traceback(ctx, exc, *exc_concrete, pc)?;
-    let emit_runtime = node.is_none();
-    record_inline_application_traceback(ctx, exc, exc_concrete, pc, true, emit_runtime, node);
-    record_top_level_application_traceback(ctx, exc, exc_concrete, pc, true, emit_runtime, node);
-    Ok(())
-}
-
 /// Whether `obj` carries a Python `ob_type` that is itself a type.
 ///
 /// A rtyper `FixedSizeListRepr` argument is `Ptr(GcArray(GCREF))`. Reading
@@ -30160,37 +30123,9 @@ pub(crate) fn dispatch_inline_call_dr_kind<Sym: WalkSym>(
                 Err(DispatchError::UnexpectedVoidSubReturn { pc: op.pc })
             }
         },
-        DispatchOutcome::SubRaise {
-            exc,
-            mut exc_concrete,
-        } => {
+        DispatchOutcome::SubRaise { exc, exc_concrete } => {
             if let Some(target) = try_catch_exception_at(code, op.next_pc) {
-                // The handler this routes to is part of the trace, so once the
-                // trace runs compiled it catches the exception itself and this
-                // frame never surfaces an error the interpreter's
-                // `handle_exception` could record a node from.  Emit the node
-                // at runtime as well as applying it for the recording pass.
-                let node = record_prepend_application_traceback(ctx, exc, exc_concrete, op.pc)?;
-                let emit_runtime = node.is_none();
                 record_inline_exception_context(ctx.trace_ctx, exc, exc_concrete);
-                record_inline_application_traceback(
-                    ctx,
-                    exc,
-                    &mut exc_concrete,
-                    op.pc,
-                    true,
-                    emit_runtime,
-                    node,
-                );
-                record_top_level_application_traceback(
-                    ctx,
-                    exc,
-                    &mut exc_concrete,
-                    op.pc,
-                    true,
-                    emit_runtime,
-                    node,
-                );
                 // `finishframe_exception` hands the handler the exception
                 // the callee raised, concrete shadow included, so a
                 // downstream `raise/r` / `reraise/` in the caller's handler
@@ -30674,37 +30609,9 @@ pub(crate) fn dispatch_inline_call_dir_kind<Sym: WalkSym>(
                 Err(DispatchError::UnexpectedVoidSubReturn { pc: op.pc })
             }
         },
-        DispatchOutcome::SubRaise {
-            exc,
-            mut exc_concrete,
-        } => {
+        DispatchOutcome::SubRaise { exc, exc_concrete } => {
             if let Some(target) = try_catch_exception_at(code, op.next_pc) {
-                // The handler this routes to is part of the trace, so once the
-                // trace runs compiled it catches the exception itself and this
-                // frame never surfaces an error the interpreter's
-                // `handle_exception` could record a node from.  Emit the node
-                // at runtime as well as applying it for the recording pass.
-                let node = record_prepend_application_traceback(ctx, exc, exc_concrete, op.pc)?;
-                let emit_runtime = node.is_none();
                 record_inline_exception_context(ctx.trace_ctx, exc, exc_concrete);
-                record_inline_application_traceback(
-                    ctx,
-                    exc,
-                    &mut exc_concrete,
-                    op.pc,
-                    true,
-                    emit_runtime,
-                    node,
-                );
-                record_top_level_application_traceback(
-                    ctx,
-                    exc,
-                    &mut exc_concrete,
-                    op.pc,
-                    true,
-                    emit_runtime,
-                    node,
-                );
                 // `finishframe_exception` hands the handler the exception
                 // the callee raised, concrete shadow included, so a
                 // downstream `raise/r` / `reraise/` in the caller's handler
@@ -30927,37 +30834,9 @@ pub(crate) fn dispatch_inline_call_dirf_kind<Sym: WalkSym>(
                 Err(DispatchError::UnexpectedVoidSubReturn { pc: op.pc })
             }
         },
-        DispatchOutcome::SubRaise {
-            exc,
-            mut exc_concrete,
-        } => {
+        DispatchOutcome::SubRaise { exc, exc_concrete } => {
             if let Some(target) = try_catch_exception_at(code, op.next_pc) {
-                // The handler this routes to is part of the trace, so once the
-                // trace runs compiled it catches the exception itself and this
-                // frame never surfaces an error the interpreter's
-                // `handle_exception` could record a node from.  Emit the node
-                // at runtime as well as applying it for the recording pass.
-                let node = record_prepend_application_traceback(ctx, exc, exc_concrete, op.pc)?;
-                let emit_runtime = node.is_none();
                 record_inline_exception_context(ctx.trace_ctx, exc, exc_concrete);
-                record_inline_application_traceback(
-                    ctx,
-                    exc,
-                    &mut exc_concrete,
-                    op.pc,
-                    true,
-                    emit_runtime,
-                    node,
-                );
-                record_top_level_application_traceback(
-                    ctx,
-                    exc,
-                    &mut exc_concrete,
-                    op.pc,
-                    true,
-                    emit_runtime,
-                    node,
-                );
                 // `finishframe_exception` hands the handler the exception
                 // the callee raised, concrete shadow included, so a
                 // downstream `raise/r` / `reraise/` in the caller's handler
