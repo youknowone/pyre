@@ -2309,6 +2309,61 @@ pub(crate) fn fbw_helper_consume_apply_unsupported_cut(consume: PendingHelperCon
     }
 }
 
+/// Retire parked bookkeeping when the helper raised
+/// (`pyjitpl.py MetaInterp.finishframe_exception`): no dest write and no
+/// re-applied store. A store the body already executed before raising is
+/// journaled so an aborted walk still rewinds it.
+pub(crate) fn fbw_helper_consume_retire_after_raise(consume: PendingHelperConsume) {
+    match consume {
+        PendingHelperConsume::ListAppend {
+            list,
+            list_pin,
+            len_before,
+            ..
+        } => {
+            let list = PendingHelperConsume::list_now(&list_pin, list);
+            if unsafe { pyre_object::w_list_len(list) } > len_before {
+                fbw_list_journal_push_append(list, len_before);
+            }
+        }
+        // The pre-walk journal root already covers a store that ran. It
+        // stays journaled, so it counts on the executed-effect odometer.
+        PendingHelperConsume::ListSetitem => {
+            fbw_bump_executed_effect("store_journal");
+        }
+        PendingHelperConsume::ListPop {
+            list,
+            list_pin,
+            len_before,
+            w_item,
+            item_pin,
+            ..
+        } => {
+            let list = PendingHelperConsume::list_now(&list_pin, list);
+            let w_item = PendingHelperConsume::list_now(&item_pin, w_item);
+            if unsafe { pyre_object::w_list_len(list) } < len_before {
+                fbw_list_journal_push_pop_end(list, len_before, w_item);
+            }
+        }
+        PendingHelperConsume::CellWrite {
+            stored,
+            stored_pin,
+            before_int,
+            before_obj,
+            before_obj_pin,
+            ..
+        } => {
+            let stored = PendingHelperConsume::list_now(&stored_pin, stored);
+            if let Some(before) = before_int {
+                fbw_cell_store_journal_push(stored, before);
+            } else if let Some(before) = before_obj {
+                let before = PendingHelperConsume::list_now(&before_obj_pin, before);
+                fbw_obj_cell_store_journal_push(stored, before);
+            }
+        }
+    }
+}
+
 /// Run parked bookkeeping once the dest-write `finishframe` has written dest.
 ///
 /// `Ok(false)`: `write_cell` replaced the cell, so the recorded in-place
@@ -2349,7 +2404,12 @@ pub(crate) fn apply_pending_helper_consume<Sym: WalkSym>(
             }
             Ok(true)
         }
-        PendingHelperConsume::ListSetitem => Ok(true),
+        PendingHelperConsume::ListSetitem => {
+            // `fbw_store_journal_root` pushed without bumping; the kept
+            // root is one journal entry on the executed-effect odometer.
+            fbw_bump_executed_effect("store_journal");
+            Ok(true)
+        }
         PendingHelperConsume::ListPop {
             list,
             list_pin,

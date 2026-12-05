@@ -24965,6 +24965,11 @@ impl<'a, Sym: WalkSym> SubWalkFrame<'a, Sym> {
                 pending.exc_before,
             );
             if let DispatchOutcome::SubRaise { exc, exc_concrete } = promoted? {
+                // `finishframe_exception`: the failed call's value-return
+                // continuation never runs.
+                if let Some(consume) = self.pending_helper_consume.take() {
+                    fbw_helper_consume_retire_after_raise(consume);
+                }
                 self.pending_raise = Some(PendingSubRaise {
                     exc,
                     exc_concrete,
@@ -25151,10 +25156,10 @@ impl<'a, Sym: WalkSym> SubWalkFrame<'a, Sym> {
 
 /// `popframe` the nested portal `note_inline_subwalk_start` pushed. Dest-write
 /// resume is the real pop (`finishframe` / `popframe`); ChangeFrame does not
-/// close it.
+/// close it. One push, one pop: the replayed CALL this replaces closed it
+/// with the same single `close_nested_recursive_portal`.
 fn close_dest_write_portal_if_open(portal_jd_no: Option<usize>) {
     if portal_jd_no.is_some() {
-        crate::state::note_inline_subwalk_end();
         super::close_nested_recursive_portal(true);
     }
 }
@@ -26366,6 +26371,11 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                             crate::jitcode_runtime::decode_op_at(parent.body.code, caller_pc)
                         {
                             parent.fbw_mode.class_of_last_exc_is_const = class_state;
+                            // `finishframe_exception`: the failed call's
+                            // value-return continuation never runs.
+                            if let Some(consume) = parent.pending_helper_consume.take() {
+                                fbw_helper_consume_retire_after_raise(consume);
+                            }
                             parent.pending_raise = Some(PendingSubRaise {
                                 exc: *exc,
                                 exc_concrete: *exc_concrete,

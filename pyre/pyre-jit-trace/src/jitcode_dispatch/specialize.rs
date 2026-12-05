@@ -20139,8 +20139,8 @@ fn orthodox_list_setitem_body_and_sym<Sym: WalkSym>(
 ///
 /// The body's `setarrayitem_gc` (`W_ListObject.setitem`,
 /// `rlist.py ll_setitem_fast`) is the store. Dest-write consume is
-/// decline-only (`fbw_store_journal_pop`); the extra executed-effect
-/// bump is the body's `walker_execute_gc_store`.
+/// pops the journal root on decline (`fbw_store_journal_pop`) and counts
+/// the kept root on the executed-effect odometer on success.
 ///
 /// Returns `Ok(None)` when the body is missing or the walk hits an unlowered
 /// helper. The generic residual then serves the site.
@@ -20243,7 +20243,8 @@ fn try_walker_orthodox_list_setitem<Sym: WalkSym>(
         return Ok(None);
     };
     // `perform_call` / `finishframe` / `make_result_of_lastop` continue
-    // the STORE at the next pc. The journal root is decline-only consume.
+    // the STORE at the next pc. The consume pops the journal root on decline
+    // and counts it on success.
     let mut pending = Some(PendingHelperConsume::ListSetitem);
     if subwalk_driver_is_active()
         && let Some(sample) = pending.take()
