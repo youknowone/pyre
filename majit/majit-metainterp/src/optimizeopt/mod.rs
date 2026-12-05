@@ -4209,7 +4209,10 @@ impl OptContext {
         // object-native rather than positional.
         let resolved = preamble_op.op.get_box_replacement(false);
         let result_type = preamble_op.preamble_op.result_type();
-        let is_constant = resolved.const_value().is_some();
+        // unroll.py UnrollOptimizer.force_op_from_preamble:
+        // `if not preamble_op.op.is_constant()` — the original box, not
+        // its replacement.
+        let is_constant = preamble_op.op.is_constant();
         // unroll.py OptUnroll.force_op_from_preamble: use_box(op, preamble_op.preamble_op, self).
         // RPython passes the preamble_op directly — no lookup miss possible.
         // majit prefers the produced_short_boxes lookup (Phase-2 remapped pos)
@@ -4294,19 +4297,24 @@ impl OptContext {
         // (`op_typed`); priority 0 of `opref_type`
         // resolves it from the variant tag without a side-table seed.
         let _ = result_type;
-        // unroll.py OptUnroll.force_op_from_preamble: potential_extra_ops[op] = preamble_op
+        // unroll.py UnrollOptimizer.force_op_from_preamble:
+        //   if not preamble_op.op.is_constant():
+        //       if preamble_op.invented_name:
+        //           op = get_box_replacement(op)
+        //       potential_extra_ops[op] = preamble_op
         if !is_constant {
-            // unroll.py OptUnroll.force_op_from_preamble keys by `preamble_op.op`,
-            // which is short_op.res: the exact Box returned to and held by the
-            // body. The replay result is deliberately a different Box.
-            let key = resolved.clone();
+            let key = if preamble_op.invented_name {
+                preamble_op.op.get_box_replacement(false)
+            } else {
+                preamble_op.op.clone()
+            };
             if crate::optimizeopt::majit_log_enabled() {
                 eprintln!(
                     "[jit] potential_extra_ops.insert key={key:?} resolved={resolved:?} invented={}",
                     preamble_op.invented_name
                 );
             }
-            // unroll.py OptUnroll.force_op_from_preamble dict-assign semantics —
+            // unroll.py UnrollOptimizer.force_op_from_preamble dict-assign —
             // overwrite if the key already exists, otherwise append.
             self.potential_extra_ops.insert(key, preamble_op.clone());
         }
