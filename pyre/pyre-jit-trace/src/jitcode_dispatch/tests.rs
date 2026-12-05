@@ -36167,6 +36167,229 @@ fn jit_merge_point_generatorentry_nested_with_ops_call_assembler() {
     }
 }
 
+/// Nested generatorentry merge (`MIFrame.opimpl_jit_merge_point`) records
+/// `do_recursive_call(assembler_call=True)` (`direct_assembler_call`) with
+/// the driver's own reds `[gen, w_arg]`, then `leave_portal_frame`.
+#[test]
+fn nested_generatorentry_merge_point_records_call_assembler_with_own_reds() {
+    extern "C" fn generatorentry_portal_runner_stub(_pycode: i64, _gen: i64, _w_arg: i64) -> i64 {
+        0
+    }
+
+    install_generatorentry_driver_descriptor();
+    let jd_index = crate::genentry_state::GENERATORENTRY_JD_INDEX;
+    assert!(
+        crate::jitcode_runtime::portal_jitcode_for_key(crate::genentry_state::GENENTRY_PORTAL_KEY)
+            .and_then(|jc| super::sub_jitcode_body_by_index(jc.index()))
+            .is_some(),
+        "generatorentry portal body must exist so the inline path can close the nested merge"
+    );
+    {
+        let (driver, _) = crate::driver::driver_pair();
+        let meta = driver.meta_interp_mut();
+        if let Some(slot) = meta.jitdriver_sd_mut(jd_index) {
+            slot.portal_runner_adr = generatorentry_portal_runner_stub as *const () as i64;
+        }
+        meta.finish_setup_descrs_for_jitdrivers();
+    }
+
+    let mut tc = fresh_trace_ctx();
+    let pycode_ptr = test_pycode_ptr();
+    let pycode = tc.const_ref(pycode_ptr as i64);
+    let generator = tc.const_ref(0x2_0000);
+    let w_arg = tc.const_ref(0x3_0000);
+    let frame = tc.const_ref(0x4_0000);
+    let ec = tc.const_ref(0x5_0000);
+    let regs_r = RegisterBank::new([pycode, generator, w_arg, frame, ec]);
+    let session = std::cell::RefCell::new(WalkSession::default());
+    let op = crate::jitcode_runtime::DecodedOp {
+        key: "recursive_call_r",
+        opname: "recursive_call_r",
+        argcodes: "",
+        pc: 0,
+        next_pc: 1,
+    };
+    let jitcode_index = test_outer_resume_jitcode_index();
+    let mut wc = WalkContext {
+        frame_state: WalkFrameState::new(WalkFrameStateData {
+            callee_shadow: None,
+            concrete_registers_r: ([]).to_vec(),
+            outer_active_boxes: Vec::new(),
+            ..Default::default()
+        }),
+        inline_callee_consts: None,
+        fbw_mode: test_fbw_mode(),
+        session: &session,
+        registers_r: &regs_r,
+        registers_i: &RegisterBank::default(),
+        registers_f: &RegisterBank::default(),
+        concrete_registers_i: &mut [],
+        descr_refs: &[],
+        raw_descrs: RawDescrPool::Global,
+        is_authoritative_executor: true,
+        trace_ctx: &mut tc,
+        is_top_level: false,
+        sub_jitcode_lookup: &no_sub_jitcodes,
+        entry_py_pc: EntryPyPc::Py(0),
+        outer_resume_marker_jit_pc: Some(0),
+        outer_jitcode_index: jitcode_index,
+        pending_guard_snapshot_error: None,
+        live_before_jit_pc: usize::MAX,
+        live_after_jit_pc: usize::MAX,
+    };
+
+    let closed = super::finish_recursive_inline(
+        &mut wc,
+        &op,
+        0,
+        'r',
+        DispatchOutcome::SubLoopCalleeCallAssembler {
+            token: None,
+            target_pc: 0,
+        },
+        &[],
+        &[pycode],
+        &[generator, w_arg],
+        jd_index,
+    )
+    .expect("nested generatorentry merge must close without a portal leave");
+    assert!(
+        closed.is_none(),
+        "nested non-pypyjit merge must fall through to do_recursive_call(assembler_call=True), got {closed:?}"
+    );
+    assert!(
+        !wc.trace_ctx.ops().iter().any(|recorded| {
+            matches!(
+                recorded.opcode,
+                majit_ir::OpCode::CallAssemblerI
+                    | majit_ir::OpCode::CallAssemblerR
+                    | majit_ir::OpCode::CallAssemblerF
+                    | majit_ir::OpCode::CallAssemblerN
+            )
+        }),
+        "finish_recursive_inline must not emit a pypyjit-shaped CALL_ASSEMBLER"
+    );
+
+    // Seed a compiled cell so `get_or_make_jitdriver_assembler_token_arc`
+    // returns it and does not `compile_tmp_callback` (unit tests have no
+    // write-barrier slowpath).
+    let token = std::sync::Arc::new(majit_backend::JitCellToken::new(11));
+    token.set_compiled(Box::new(()));
+    {
+        let (driver, _) = crate::driver::driver_pair();
+        let meta = driver.meta_interp_mut();
+        let green_key =
+            crate::genentry_state::genentry_green_key(pycode_ptr as pyre_object::PyObjectRef);
+        let pin = majit_metainterp::GreenRefPin::pin(&green_key);
+        let mut live = pin.live_clone(&green_key);
+        meta.warm_state_for_driver(jd_index)
+            .attach_procedure_to_interp_for_key(&pin, &mut live, std::sync::Arc::clone(&token));
+    }
+
+    let (adr, descr) = {
+        let (driver, _) = crate::driver::driver_pair();
+        let jd = &driver.meta_interp().staticdata.jitdrivers_sd[jd_index];
+        (
+            jd.portal_runner_adr,
+            jd.portal_calldescr
+                .clone()
+                .expect("generatorentry portal_calldescr"),
+        )
+    };
+    assert_ne!(adr, 0, "generatorentry portal_runner_adr");
+    let call_descr = descr
+        .as_call_descr()
+        .expect("generatorentry portal_calldescr must be a CallDescr");
+
+    let walked = super::inline_call::with_test_completed_nested_subwalk(
+        op.pc,
+        DispatchOutcome::SubLoopCalleeCallAssembler {
+            token: None,
+            target_pc: 0,
+        },
+        || {
+            super::recursive_call_inline_or_assembler(
+                &mut wc,
+                &op,
+                jd_index,
+                'r',
+                0,
+                majit_ir::OpCode::CallMayForceR,
+                &[],
+                &[pycode],
+                &[],
+                &[],
+                &[generator, w_arg],
+                &[],
+                adr,
+                &descr,
+                call_descr,
+            )
+        },
+    );
+    let _ = walked;
+
+    let ops = wc.trace_ctx.ops();
+    let call_assembler_ops: Vec<_> = ops
+        .iter()
+        .filter(|recorded| {
+            matches!(
+                recorded.opcode,
+                majit_ir::OpCode::CallAssemblerI
+                    | majit_ir::OpCode::CallAssemblerR
+                    | majit_ir::OpCode::CallAssemblerF
+                    | majit_ir::OpCode::CallAssemblerN
+            )
+        })
+        .collect();
+    assert!(
+        !call_assembler_ops.is_empty(),
+        "nested generatorentry merge must record CALL_ASSEMBLER; opcodes={:?}",
+        ops.iter()
+            .map(|recorded| recorded.opcode)
+            .collect::<Vec<_>>()
+    );
+    for recorded in &call_assembler_ops {
+        let args: Vec<_> = recorded
+            .getarglist()
+            .iter()
+            .map(|arg| arg.to_opref())
+            .collect();
+        assert_eq!(
+            args,
+            vec![generator, w_arg],
+            "CALL_ASSEMBLER must carry generatorentry reds [gen, w_arg]"
+        );
+        assert_ne!(
+            args,
+            vec![frame, ec],
+            "CALL_ASSEMBLER must not carry frame/ec"
+        );
+    }
+    let ca_pos = ops
+        .iter()
+        .position(|recorded| {
+            matches!(
+                recorded.opcode,
+                majit_ir::OpCode::CallAssemblerI
+                    | majit_ir::OpCode::CallAssemblerR
+                    | majit_ir::OpCode::CallAssemblerF
+                    | majit_ir::OpCode::CallAssemblerN
+            )
+        })
+        .expect("CALL_ASSEMBLER position");
+    if let Some(leave_pos) = ops
+        .iter()
+        .position(|recorded| recorded.opcode == majit_ir::OpCode::LeavePortalFrame)
+    {
+        assert!(
+            leave_pos > ca_pos,
+            "leave_portal_frame must follow CALL_ASSEMBLER"
+        );
+    }
+    let _keep_token = token;
+}
+
 /// `debug_merge_point` segmented-trace check runs for generatorentry
 /// (`force_finish_trace` and length > 0.8 * trace_limit) before the old
 /// generatorentry `Continue` return.

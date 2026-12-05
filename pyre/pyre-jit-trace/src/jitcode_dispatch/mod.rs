@@ -4884,6 +4884,26 @@ fn recursive_call_inline_or_assembler<Sym: WalkSym>(
             .disable_noninlinable_function_for_key(&pin, &mut live);
     }
     let inline = can_inline && count < max_unroll;
+    // `MIFrame.opimpl_jit_merge_point` nested arm: after
+    // `MetaInterp.finishframe(None, leave_portal_frame=False)` the caller
+    // records `do_recursive_call(assembler_call=True)` (`direct_assembler_call`)
+    // then `leave_portal_frame`. Arm this when `finish_recursive_inline`
+    // closed that frame and asked the assembler tail to record the call.
+    struct LeavePortalAfterAssembler {
+        jd_index: usize,
+        armed: bool,
+    }
+    impl Drop for LeavePortalAfterAssembler {
+        fn drop(&mut self) {
+            if self.armed {
+                inline_call::record_deferred_portal_leave(Some(self.jd_index));
+            }
+        }
+    }
+    let mut leave_portal_after_assembler = LeavePortalAfterAssembler {
+        jd_index,
+        armed: false,
+    };
     if inline {
         // PYPYJIT: walk the user per-fn portal (`walk_generator_resume`
         // shape). Walking `eval_loop_jit_portal` as the body replays
@@ -4954,61 +4974,76 @@ fn recursive_call_inline_or_assembler<Sym: WalkSym>(
                         }
                         Ok(outcome) => outcome,
                     };
-                    return Ok(Some(finish_recursive_inline(
+                    match finish_recursive_inline(
                         ctx, op, dst, dst_bank, walked, greens_i, greens_r, reds_r, jd_index,
-                    )?));
-                }
-                // pyjitpl.py `_opimpl_recursive_call`: `perform_call(portal_code, allboxes, greenkey=greenboxes)`.
-                // `get_uhash` → `id_or_identityhash` / `_find_shadow`. Hash
-                // the reloaded key, then reload again before the log clone.
-                pin.reload(&mut live);
-                let hash = live.get_uhash();
-                pin.reload(&mut live);
-                let _subwalk_jd = crate::state::note_inline_subwalk_start(
-                    (hash, live.clone()),
-                    Some(index),
-                    &recursive_call_argboxes(
+                    )? {
+                        Some(r) => return Ok(Some(r)),
+                        None => {
+                            // Nested merge point closed the frame without a
+                            // portal leave. Record `do_recursive_call(
+                            // assembler_call=True)` via the tail, then
+                            // `leave_portal_frame`.
+                            leave_portal_after_assembler.armed = true;
+                        }
+                    }
+                } else {
+                    // pyjitpl.py `_opimpl_recursive_call`: `perform_call(portal_code, allboxes, greenkey=greenboxes)`.
+                    // `get_uhash` → `id_or_identityhash` / `_find_shadow`. Hash
+                    // the reloaded key, then reload again before the log clone.
+                    pin.reload(&mut live);
+                    let hash = live.get_uhash();
+                    pin.reload(&mut live);
+                    let _subwalk_jd = crate::state::note_inline_subwalk_start(
+                        (hash, live.clone()),
+                        Some(index),
+                        &recursive_call_argboxes(
+                            &int_args,
+                            &int_concretes,
+                            &ref_args,
+                            &ref_concretes,
+                            &float_args,
+                            &float_concretes,
+                        ),
+                        ctx.walk_jitcode_index(),
+                        op.next_pc,
+                    );
+                    let inline_w_code = recursive_call_inline_w_code(ctx, jd_index, greens_r);
+                    let walked = match inline_call::run_driver_portal_subwalk(
+                        ctx,
+                        op.pc,
+                        &body,
                         &int_args,
                         &int_concretes,
                         &ref_args,
                         &ref_concretes,
                         &float_args,
-                        &float_concretes,
-                    ),
-                    ctx.walk_jitcode_index(),
-                    op.next_pc,
-                );
-                let inline_w_code = recursive_call_inline_w_code(ctx, jd_index, greens_r);
-                let walked = match inline_call::run_driver_portal_subwalk(
-                    ctx,
-                    op.pc,
-                    &body,
-                    &int_args,
-                    &int_concretes,
-                    &ref_args,
-                    &ref_concretes,
-                    &float_args,
-                    inline_w_code,
-                ) {
-                    // `popframe` records `LEAVE_PORTAL_FRAME`. The raise has
-                    // already left `_interpret`, so the close must not run.
-                    Err(error @ DispatchError::TraceTooLong { .. }) => return Err(error),
-                    // Nested driver still owns the portal `MIFrame`
-                    // `note_inline_subwalk_start` pushed. Close it when
-                    // the completed child is replayed.
-                    Err(error @ DispatchError::SubWalkSuspended { .. }) => return Err(error),
-                    other => other,
-                };
-                let walked = match walked {
-                    Ok(outcome) => outcome,
-                    Err(error) => {
-                        close_nested_recursive_portal(true);
-                        return Err(error);
+                        inline_w_code,
+                    ) {
+                        // `popframe` records `LEAVE_PORTAL_FRAME`. The raise has
+                        // already left `_interpret`, so the close must not run.
+                        Err(error @ DispatchError::TraceTooLong { .. }) => return Err(error),
+                        // Nested driver still owns the portal `MIFrame`
+                        // `note_inline_subwalk_start` pushed. Close it when
+                        // the completed child is replayed.
+                        Err(error @ DispatchError::SubWalkSuspended { .. }) => return Err(error),
+                        other => other,
+                    };
+                    let walked = match walked {
+                        Ok(outcome) => outcome,
+                        Err(error) => {
+                            close_nested_recursive_portal(true);
+                            return Err(error);
+                        }
+                    };
+                    match finish_recursive_inline(
+                        ctx, op, dst, dst_bank, walked, greens_i, greens_r, reds_r, jd_index,
+                    )? {
+                        Some(r) => return Ok(Some(r)),
+                        None => {
+                            leave_portal_after_assembler.armed = true;
+                        }
                     }
-                };
-                return Ok(Some(finish_recursive_inline(
-                    ctx, op, dst, dst_bank, walked, greens_i, greens_r, reds_r, jd_index,
-                )?));
+                }
             }
         }
     }
@@ -5449,9 +5484,9 @@ fn try_walk_recursive_user_portal<Sym: WalkSym>(
             }
             Ok(outcome) => outcome,
         };
-        return Ok(Some(finish_recursive_inline(
+        return Ok(finish_recursive_inline(
             ctx, op, dst, dst_bank, walked, greens_i, greens_r, reds_r, jd_index,
-        )?));
+        )?);
     }
     // `note_inline_subwalk_start` still names mainjitcode: the metainterp
     // portal `MIFrame` is `eval_loop`; the walker executes the per-fn body.
@@ -5496,9 +5531,9 @@ fn try_walk_recursive_user_portal<Sym: WalkSym>(
             return Err(error);
         }
     };
-    Ok(Some(finish_recursive_inline(
+    Ok(finish_recursive_inline(
         ctx, op, dst, dst_bank, walked, greens_i, greens_r, reds_r, jd_index,
-    )?))
+    )?)
 }
 
 fn finish_recursive_inline<Sym: WalkSym>(
@@ -5511,7 +5546,7 @@ fn finish_recursive_inline<Sym: WalkSym>(
     greens_r: &[OpRef],
     reds_r: &[OpRef],
     jd_index: usize,
-) -> Result<(DispatchOutcome, usize), DispatchError> {
+) -> Result<Option<(DispatchOutcome, usize)>, DispatchError> {
     match walked {
         DispatchOutcome::SubReturn { result } => {
             close_nested_recursive_portal(true);
@@ -5519,12 +5554,15 @@ fn finish_recursive_inline<Sym: WalkSym>(
                 write_residual_call_result_to_dst(ctx, op.pc, dst, dst_bank, result)?;
             }
             helper_blackhole_after_no_driver_finishframe(ctx, op.next_pc, op.pc)?;
-            Ok((DispatchOutcome::Continue, op.next_pc))
+            Ok(Some((DispatchOutcome::Continue, op.next_pc)))
         }
         DispatchOutcome::SubRaise { exc, exc_concrete } => {
             close_nested_recursive_portal(true);
             ctx.set_last_exc_value(exc, exc_concrete);
-            Ok((DispatchOutcome::SubRaise { exc, exc_concrete }, op.next_pc))
+            Ok(Some((
+                DispatchOutcome::SubRaise { exc, exc_concrete },
+                op.next_pc,
+            )))
         }
         DispatchOutcome::SubLoopCalleeCallAssembler { token, target_pc }
             if jd_index == crate::state::PyreJitState::PYPYJIT_JD_INDEX
@@ -5579,11 +5617,26 @@ fn finish_recursive_inline<Sym: WalkSym>(
                 None,
             )?;
             inline_call::record_deferred_portal_leave(Some(jd_index));
-            emitted.ok_or_else(|| DispatchError::callee_inline_unsupported(op.pc))
+            Ok(Some(emitted.ok_or_else(|| {
+                DispatchError::callee_inline_unsupported(op.pc)
+            })?))
+        }
+        DispatchOutcome::SubLoopCalleeCallAssembler { .. }
+            if jd_index != crate::state::PyreJitState::PYPYJIT_JD_INDEX =>
+        {
+            // `MIFrame.opimpl_jit_merge_point` nested arm: `portal_call_depth != 0`.
+            // `MetaInterp.finishframe(None, leave_portal_frame=False)`, then
+            // `do_recursive_call(..., assembler_call=True)` (`direct_assembler_call`)
+            // with this driver's reds, then `leave_portal_frame`.
+            // `Ok(None)` falls through to the assembler tail; the caller records
+            // `leave_portal_frame` after that call.
+            close_nested_recursive_portal(false);
+            ctx.clear_last_exc_value();
+            Ok(None)
         }
         other => {
             close_nested_recursive_portal(true);
-            Ok((other, op.next_pc))
+            Ok(Some((other, op.next_pc)))
         }
     }
 }
