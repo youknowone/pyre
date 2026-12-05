@@ -478,6 +478,19 @@ impl RootScope {
         self.save_point
     }
 
+    /// Borrow a guard from its `save_point` word.
+    ///
+    /// A jitcode carries a `RootScope`, and a borrow of one, as that word
+    /// (`root_scope_close_word`), so a native entry reached from
+    /// `blackhole.py bhimpl_inline_call_*` receives the word where the Rust
+    /// signature says `&RootScope`. The borrow owns nothing: no `Drop` runs
+    /// and the shadow stack is not rewound.
+    #[inline]
+    pub fn borrow_word(word: &usize) -> &RootScope {
+        // SAFETY: `RootScope` is `#[repr(transparent)]` over `save_point: usize`.
+        unsafe { &*(word as *const usize).cast::<RootScope>() }
+    }
+
     /// [`pin_root`]; the guard only scopes the call.
     #[inline]
     #[majit_macros::always_inline]

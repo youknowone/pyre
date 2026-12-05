@@ -3180,8 +3180,11 @@ pub trait ActionFlagOps {
     }
 }
 
-/// Events the per-bytecode head used to poll, now run from
-/// `action_dispatcher` after `fire_action_ticker` forced the ticker negative.
+/// `AbstractActionFlag._rebuild_action_dispatcher` marks the generated action
+/// dispatcher `dont_look_inside`: it observes cross-thread breaker state and
+/// runs external actions, including the scheduler rendezvous in
+/// `rgil.yield_thread`.
+#[majit_macros::dont_look_inside]
 pub(crate) fn service_eval_breaker(
     ec: *mut ExecutionContext,
     frame: *mut PyFrame,

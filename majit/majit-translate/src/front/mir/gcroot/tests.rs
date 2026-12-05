@@ -317,7 +317,7 @@ fn rust_vec_drop_of_definitely_init_vec_frees_at_the_drop() {
         vec![],
     );
     let mut body = llbc.local_fn(name).unwrap().unstructured().unwrap();
-    super::elaborate_vec_drops(&llbc, &mut body);
+    super::elaborate_moved_out_drops(&llbc, &mut body);
     assert!(
         drop_term_is_drop(&body, &llbc, 1),
         "definitely-init Drop stays a Drop"
@@ -619,7 +619,7 @@ fn rust_vec_drop_after_move_into_call_does_not_free() {
         vec![],
     );
     let mut body = llbc.local_fn(name).unwrap().unstructured().unwrap();
-    super::elaborate_vec_drops(&llbc, &mut body);
+    super::elaborate_moved_out_drops(&llbc, &mut body);
     assert!(
         drop_term_is_goto(&body, &llbc, 2),
         "moved-out Drop becomes Goto"
@@ -704,7 +704,7 @@ fn rust_vec_drop_after_store_into_struct_does_not_free() {
         vec![],
     );
     let mut body = llbc.local_fn(name).unwrap().unstructured().unwrap();
-    super::elaborate_vec_drops(&llbc, &mut body);
+    super::elaborate_moved_out_drops(&llbc, &mut body);
     assert!(
         drop_term_is_goto(&body, &llbc, 2),
         "stored-into-struct Drop becomes Goto"
@@ -770,7 +770,7 @@ fn rust_vec_drop_maybe_initialised_declines_without_free() {
         vec![],
     );
     let mut body = llbc.local_fn(name).unwrap().unstructured().unwrap();
-    super::elaborate_vec_drops(&llbc, &mut body);
+    super::elaborate_moved_out_drops(&llbc, &mut body);
     assert!(
         drop_term_is_drop(&body, &llbc, 4),
         "maybe-init Drop is left unlowered"
@@ -6586,7 +6586,7 @@ fn proven_add_and_remove_erases_local_registration() {
 /// A local with a user `Drop` impl that was moved into a call (the
 /// `FrameBox::new_placed` `ptr::write(ptr, frame)` / `mem::forget(frame)`
 /// shape) is uninitialised at its trailing Charon `Drop`, so
-/// `elaborate_vec_drops` rewrites that `Drop` to `Goto`.
+/// `elaborate_moved_out_drops` rewrites that `Drop` to `Goto`.
 #[test]
 fn moved_out_user_drop_elaborates_to_goto() {
     let span = serde_json::json!({
@@ -6744,7 +6744,7 @@ fn moved_out_user_drop_elaborates_to_goto() {
         &llbc
     ));
     let mut body = llbc.local_fn("caller").unwrap().unstructured().unwrap();
-    super::elaborate_vec_drops(&llbc, &mut body);
+    super::elaborate_moved_out_drops(&llbc, &mut body);
     assert!(
         drop_term_is_goto(&body, &llbc, 1),
         "moved-out user-Drop local must elaborate to Goto"

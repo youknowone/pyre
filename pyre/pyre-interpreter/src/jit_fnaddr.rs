@@ -1331,16 +1331,16 @@ pub mod word_publish {
             self as i64
         }
     }
-    impl WordAbi for crate::eval::ContextSource {
+    impl WordAbi for pyre_object::dictmultiobject::ObjectKey {
         type Reg = i64;
         const IS_WORD: bool = false;
         /// # Safety
         /// See [`WordAbi::from_reg`].
         unsafe fn from_reg(reg: i64) -> Self {
-            super::context_source_arg(reg)
+            Self(reg as usize as pyre_object::PyObjectRef)
         }
         fn into_reg(self) -> i64 {
-            self as i64
+            self.0 as usize as i64
         }
     }
     impl WordAbi for pyre_object::identitydict::IdentityKey {
@@ -3686,6 +3686,29 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         "pyre_interpreter::baseobjspace::call_method_add",
         crate::opcode_ops::jit_baseobjspace_call_method_add,
     );
+    // `SetStrategy::{add,remove,has_key}` lower to these `dont_look_inside`
+    // residual trampolines (`desugar/call.rs`). `rlib/jit.py dont_look_inside`
+    // leaves a residual CALL of the real `getfunctionptr`; bind the word-ABI
+    // adapters so `w_set_insert_key_checked`'s residual call has an address,
+    // same as `extend_from_tuple_trampoline`.
+    cpa3!(
+        &mut entries,
+        "pyre_object::setobject::set_strategy_add_key_ptr",
+        "setobject::set_strategy_add_key_ptr",
+        pyre_object::setobject::set_strategy_add_key_ptr,
+    );
+    cpa3!(
+        &mut entries,
+        "pyre_object::setobject::set_strategy_remove_key_ptr",
+        "setobject::set_strategy_remove_key_ptr",
+        pyre_object::setobject::set_strategy_remove_key_ptr,
+    );
+    cpa3!(
+        &mut entries,
+        "pyre_object::setobject::set_strategy_has_key_ptr",
+        "setobject::set_strategy_has_key_ptr",
+        pyre_object::setobject::set_strategy_has_key_ptr,
+    );
     // `try_hash_value` is a residual in every jitcode that calls it
     // (`set_add_value`'s non-int arm among them); this is its one-word bridge.
     cp1!(
@@ -4982,14 +5005,14 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
     );
     cpa2!(
         &mut entries,
+        "eval::handle_bytecode_record_context",
         "pyre_interpreter::eval::handle_bytecode_record_context",
-        "pyre_interpreter::handle_bytecode_record_context",
         eval_handle_bytecode_record_context_word,
     );
     cpa3!(
         &mut entries,
+        "eval::handle_operation_error_unwind",
         "pyre_interpreter::eval::handle_operation_error_unwind",
-        "pyre_interpreter::handle_operation_error_unwind",
         eval_handle_operation_error_unwind_word,
     );
     // `handle_exception_with_context` is `dont_look_inside`; without a
@@ -4998,8 +5021,8 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
     // bool widened to a word out (`CallDescr.create_call_stub`).
     cpa4!(
         &mut entries,
+        "eval::handle_exception_with_context",
         "pyre_interpreter::eval::handle_exception_with_context",
-        "pyre_interpreter::handle_exception_with_context",
         handle_exception_with_context_word,
     );
     // `mmap_type` / `cdata_bytes_object` residuals live on the optional-module
@@ -7520,16 +7543,6 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         "pyre_interpreter::set_current_exception",
         crate::eval::set_current_exception,
     );
-    // `pyframe.py handle_exception` / `handle_exception_with_context`.
-    // `dont_look_inside`; inlining `execute_frame` into `sortkey` reaches
-    // this residual. Unbound, the codewriter leaves a
-    // `symbolic_fnaddr_for_path` hash and the tracer aborts.
-    pa4!(
-        &mut entries,
-        "eval::handle_exception_with_context",
-        "pyre_interpreter::eval::handle_exception_with_context",
-        crate::eval::handle_exception_with_context,
-    );
 
     // `w_type` / `w_object` — the `type` / `object` typeobject accessors
     // read the space's `w_type` / `w_object` attributes set once at
@@ -9675,6 +9688,10 @@ pub fn jit_static_int_values() -> Vec<(&'static str, i64)> {
             crate::function::FUNCTION_OBJECT_SIZE as i64,
         ),
         (
+            "pyframe::GC_HEADER_SIZE",
+            crate::pyframe::GC_HEADER_SIZE as i64,
+        ),
+        (
             "dictmultiobject::W_DICT_OBJECT_SIZE",
             pyre_object::dictmultiobject::W_DICT_OBJECT_SIZE as i64,
         ),
@@ -11596,13 +11613,39 @@ mod tests {
     }
 
     #[test]
-    fn handle_exception_with_context_residual_is_the_native_function() {
+    fn handle_exception_with_context_residual_is_the_word_adapter() {
         let bindings: std::collections::HashMap<&'static str, i64> =
             jit_trace_fnaddrs().into_iter().collect();
-        let handle = crate::eval::handle_exception_with_context as *const () as usize as i64;
+        let handle = handle_exception_with_context_word as *const () as usize as i64;
         for path in [
             "eval::handle_exception_with_context",
             "pyre_interpreter::eval::handle_exception_with_context",
+        ] {
+            assert_occupied_binding(&bindings, path, handle);
+        }
+    }
+
+    #[test]
+    fn handle_bytecode_record_context_residual_is_the_word_adapter() {
+        let bindings: std::collections::HashMap<&'static str, i64> =
+            jit_trace_fnaddrs().into_iter().collect();
+        let handle = eval_handle_bytecode_record_context_word as *const () as usize as i64;
+        for path in [
+            "eval::handle_bytecode_record_context",
+            "pyre_interpreter::eval::handle_bytecode_record_context",
+        ] {
+            assert_occupied_binding(&bindings, path, handle);
+        }
+    }
+
+    #[test]
+    fn handle_operation_error_unwind_residual_is_the_word_adapter() {
+        let bindings: std::collections::HashMap<&'static str, i64> =
+            jit_trace_fnaddrs().into_iter().collect();
+        let handle = eval_handle_operation_error_unwind_word as *const () as usize as i64;
+        for path in [
+            "eval::handle_operation_error_unwind",
+            "pyre_interpreter::eval::handle_operation_error_unwind",
         ] {
             assert_occupied_binding(&bindings, path, handle);
         }
