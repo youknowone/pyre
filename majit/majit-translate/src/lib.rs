@@ -3321,7 +3321,9 @@ fn analyze_pipeline_from_module_paths(
                 "try_pop_to".into(),
             ],
             Signature::new(vec!["depth".into()], None, None),
-            None,
+            // Returns `()`. Stamp `"()"` so `register_unsafe_fn_stubs` does
+            // not skip the spec (`residual_return_annotation(None)` is unknown).
+            Some("()".into()),
             None,
             None,
             None,
@@ -3352,7 +3354,9 @@ fn analyze_pipeline_from_module_paths(
                 "release_owner_root".into(),
             ],
             Signature::new(vec!["index".into()], None, None),
-            None,
+            // Returns `()`. Stamp `"()"` so `register_unsafe_fn_stubs` does
+            // not skip the spec (`residual_return_annotation(None)` is unknown).
+            Some("()".into()),
             None,
             None,
             None,
@@ -3378,7 +3382,9 @@ fn analyze_pipeline_from_module_paths(
                 "set_owner_root".into(),
             ],
             Signature::new(vec!["index".into(), "root".into()], None, None),
-            None,
+            // Returns `()`. Stamp `"()"` so `register_unsafe_fn_stubs` does
+            // not skip the spec (`residual_return_annotation(None)` is unknown).
+            Some("()".into()),
             None,
             None,
             None,
