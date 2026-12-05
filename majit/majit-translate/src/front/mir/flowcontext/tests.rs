@@ -151,7 +151,9 @@ fn unknown_array_items_offset_stops_direct_arrayitems() {
 /// `Entry`, pinned by `array_field_items_offset` above).
 #[test]
 fn entries_item_ptr_gcentries_i64_gcref_items_offset_is_8() {
+    use crate::flowspace::model::ConstValue;
     use crate::model::{CallTarget, OpKind};
+    use crate::translator::rtyper::lltypesystem::lltype::{LowLevelType, PtrTarget};
     let path = crate::runtime_names::artifacts::OBJECT_ULLBC;
     let llbc = crate::test_support::load_ullbc(path);
     let name_path = "pyre_object::rordereddict_entries::entries_item_ptr";
@@ -252,7 +254,7 @@ fn entries_item_ptr_gcentries_i64_gcref_items_offset_is_8() {
         let mut saw_interior = false;
         let mut saw_ptr = false;
         let mut saw_index = false;
-        let mut saw_cast = false;
+        let mut saw_address_cast = false;
         let mut nonzero_const = None;
         for block in &graph.blocks {
             for op in &block.operations {
@@ -272,12 +274,21 @@ fn entries_item_ptr_gcentries_i64_gcref_items_offset_is_8() {
                     }
                     OpKind::Call {
                         target: CallTarget::FunctionPath { segments, .. },
+                        args,
                         ..
                     } if segments
                         .last()
                         .is_some_and(|leaf| leaf == "cast_int_to_ptr") =>
                     {
-                        saw_cast = true;
+                        // The null branch is nullptr(Interior), not an
+                        // address into the array. Both branches use the
+                        // same InteriorPtrRepr.lowleveltype.
+                        let is_null = matches!(args.get(1), Some(crate::model::LinkArg::Const(c)) if c.value == ConstValue::Int(0));
+                        let is_interior = op.result.as_ref().and_then(|v| v.concretetype()).is_some_and(|ty| {
+                            matches!(ty, LowLevelType::Ptr(ptr) if matches!(&ptr.TO, PtrTarget::Struct(st)
+                                if st._hints.get("interior_ptr_type") == Some(&ConstValue::Bool(true))))
+                        });
+                        saw_address_cast |= !is_null || !is_interior;
                     }
                     OpKind::ConstInt(n) if *n != 0 => nonzero_const = Some(*n),
                     _ => {}
@@ -289,7 +300,7 @@ fn entries_item_ptr_gcentries_i64_gcref_items_offset_is_8() {
             "entries_item_ptr returns Interior(array, 0); interior={saw_interior} ptr={saw_ptr} index={saw_index}"
         );
         assert!(
-            !saw_cast,
+            !saw_address_cast,
             "a GcArray item pointer is not cast_int_to_ptr of an interior address"
         );
         assert_eq!(

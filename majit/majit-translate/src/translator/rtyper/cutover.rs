@@ -26254,10 +26254,32 @@ mod tests {
         .expect("lower identitydict nth_key");
 
         let entry_root = |f: &crate::front::semantic::SemanticFunction| {
-            f.graph()
-                .return_class_root
-                .clone()
-                .or_else(|| f.return_class_root.clone())
+            // InteriorPtrRepr owns the ARRAY type; no ITEM ClassDef is needed.
+            interior_return_lltype(f.graph())
+                .and_then(|ty| {
+                    let LowLevelType::Ptr(ptr) = ty else {
+                        return None;
+                    };
+                    let PtrTarget::Struct(interior) = ptr.TO else {
+                        return None;
+                    };
+                    let LowLevelType::Ptr(parent) = interior.getattr_field_type("ptr")? else {
+                        return None;
+                    };
+                    let PtrTarget::Array(array) = parent.TO else {
+                        return None;
+                    };
+                    let LowLevelType::Struct(item) = array.OF else {
+                        return None;
+                    };
+                    Some(item._name)
+                })
+                .or_else(|| {
+                    f.graph()
+                        .return_class_root
+                        .clone()
+                        .or_else(|| f.return_class_root.clone())
+                })
         };
         let is_item_entry_at = |f: &crate::front::semantic::SemanticFunction| {
             !f.name.contains("entry_at_mut")
@@ -26394,11 +26416,31 @@ mod tests {
             has_interior_malloc(item_ptr),
             "entries_item_ptr is Interior(array, 0), not cast_int_to_ptr"
         );
-        assert!(
-            !calls_leaf(item_ptr, "cast_int_to_ptr"),
-            "entries_item_ptr does not box an interior address, leaves {:?}",
-            call_leaves(item_ptr)
-        );
+        for op in item_ptr
+            .graph()
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+        {
+            let OpKind::Call { target, args, .. } = &op.kind else {
+                continue;
+            };
+            if !target
+                .path_segments()
+                .is_some_and(|segments| segments.last().copied() == Some("cast_int_to_ptr"))
+            {
+                continue;
+            }
+            assert!(
+                matches!(args.get(1), Some(crate::model::LinkArg::Const(c)) if c.value == ConstValue::Int(0)),
+                "entries_item_ptr only casts the null constant, never an interior address: {op:?}"
+            );
+            assert_eq!(
+                op.result.as_ref().and_then(|v| v.concretetype()),
+                interior_return_lltype(item_ptr.graph()),
+                "the null arm uses the same Interior TYPE as the non-null arm"
+            );
+        }
         let entry_at_mut = program
             .functions
             .iter()

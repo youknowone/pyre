@@ -19705,9 +19705,10 @@ fn gcarray_of_set_entry_keeps_objectkey_struct_and_void_value() {
 }
 
 /// `history.py getkind` of `Ptr` with `TO._gckind == 'raw'` is `'int'`.
-/// A `RawPtr` of a GcArray ITEM is that Ptr; flatten emits `int_return`.
+/// An ITEM pointer in a scanned GcArray translates through
+/// `rptr.py` `InteriorPtrRepr`, whose GC wrapper returns by reference.
 #[test]
-fn gcarray_item_raw_ptr_result_is_int_kind_and_int_return() {
+fn gcarray_item_raw_ptr_result_uses_interior_repr_and_ref_return() {
     use crate::codewriter::flatten::{FlatOp, flatten_graph};
     use crate::codewriter::type_state::ConcreteType;
     use crate::model::getkind;
@@ -19761,9 +19762,9 @@ fn gcarray_item_raw_ptr_result_is_int_kind_and_int_return() {
     assert!(
         matches!(
             super::tyref_to_value_type_with(&ptr_ty, &llbc, tomb, &gc, empty_flavor, Some(&reg)),
-            ValueType::Int
+            ValueType::Ref(_)
         ),
-        "*mut Cell (GcArray ITEM) getkind is int"
+        "a scanned Cell pointer uses InteriorPtrRepr's reference bank"
     );
     let wrapper_ptr = TyRef::Other(interior_raw_mut(named_adt(1, vec![])).into());
     assert!(
@@ -19789,9 +19790,9 @@ fn gcarray_item_raw_ptr_result_is_int_kind_and_int_return() {
         Some(&reg),
     )
     .expect("ITEM pointer has a residual token");
-    assert!(
-        token == "i64" || token.starts_with("raw:"),
-        "FUNC.RESULT token is int-banked, got {token}"
+    assert_eq!(
+        token, "ref",
+        "FUNC.RESULT uses InteriorPtrRepr.lowleveltype"
     );
     let class_root = super::dont_look_inside_return_class_root(
         &ptr_ty,
@@ -19803,10 +19804,8 @@ fn gcarray_item_raw_ptr_result_is_int_kind_and_int_return() {
         Some(&reg),
     );
     assert!(
-        class_root
-            .as_deref()
-            .is_none_or(|s| s.starts_with("*mut ") && s.contains("Cell")),
-        "intern key is *mut Cell, not the ITEM class, got {class_root:?}"
+        class_root.is_none(),
+        "Interior carries its parent ARRAY type, got {class_root:?}"
     );
     let item_ptr = super::gcarray_item_struct_ptr_lltype(&reg, "Cell").expect("Ptr(Cell)");
     assert_eq!(getkind(&item_ptr), ConcreteType::Signed);
@@ -19882,40 +19881,18 @@ fn gcarray_item_raw_ptr_result_is_int_kind_and_int_return() {
         })
         .expect("param p");
     assert!(
-        matches!(param_ty, ValueType::Int),
-        "CFG dest of *mut Cell is Int, got {param_ty:?}"
+        matches!(param_ty, ValueType::Ref(_)),
+        "CFG input uses InteriorPtrRepr's reference bank, got {param_ty:?}"
     );
-    // Isolated `lower_function` does not GraphStamp. Input.ty is the
-    // CFG dest (`history.py getkind`); stamp it onto the return word
-    // the way `type_state` `authoritative_result_type_from_op` does.
-    let empty_raw = std::collections::HashSet::new();
-    for block in &graph.blocks {
-        for op in &block.operations {
-            let Some(res) = op.result.as_ref() else {
-                continue;
-            };
-            if crate::model::FunctionGraph::concretetype_of(res) != ConcreteType::Unknown {
-                continue;
-            }
-            if let Some(ct) = crate::codewriter::type_state::authoritative_result_type_from_op(
-                &op.kind, &empty_raw,
-            ) {
-                crate::model::FunctionGraph::set_concretetype_of_inline(res, ct);
-            }
-        }
-    }
     let ret = graph
         .block(graph.returnblock)
         .inputargs
         .first()
         .expect("returnblock inputarg");
-    if crate::model::FunctionGraph::concretetype_of(ret) == ConcreteType::Unknown {
-        crate::model::FunctionGraph::set_concretetype_of_inline(ret, ConcreteType::Signed);
-    }
     assert_eq!(
         crate::model::FunctionGraph::concretetype_of(ret),
-        ConcreteType::Signed,
-        "CFG return kind is int"
+        ConcreteType::GcRef,
+        "Interior keeps the scanned parent alive"
     );
     let mut transformed = crate::jtransform::transform_graph(
         &graph,
@@ -19928,15 +19905,15 @@ fn gcarray_item_raw_ptr_result_is_int_kind_and_int_return() {
     assert!(
         flat.insns
             .iter()
-            .any(|op| matches!(op, FlatOp::IntReturn(_))),
-        "flatten emits int_return, insns={:?}",
+            .any(|op| matches!(op, FlatOp::RefReturn(_))),
+        "flatten emits ref_return, insns={:?}",
         flat.insns
     );
     assert!(
         flat.insns
             .iter()
-            .all(|op| !matches!(op, FlatOp::RefReturn(_))),
-        "flatten must not emit ref_return, insns={:?}",
+            .all(|op| !matches!(op, FlatOp::IntReturn(_))),
+        "flatten must not emit int_return, insns={:?}",
         flat.insns
     );
 }

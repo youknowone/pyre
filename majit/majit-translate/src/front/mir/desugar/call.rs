@@ -10630,7 +10630,12 @@ impl<'a> Lowering<'a> {
         if class_root.is_none()
             && container_root.is_none()
             && !token.as_deref().is_some_and(|t| {
-                t.starts_with("raw:") || t == crate::translator::rtyper::cutover::GCREF_RETURN_TYPE
+                // `FunctionDesc.cachedgraph` / `GraphAnalyzer.analyze`
+                // specialize the inputs even when FUNC.RESULT is Void:
+                // a mutating residual still needs its concrete write set.
+                t == "()"
+                    || t.starts_with("raw:")
+                    || t == crate::translator::rtyper::cutover::GCREF_RETURN_TYPE
             })
         {
             return;

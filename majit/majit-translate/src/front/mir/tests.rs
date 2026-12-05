@@ -31389,10 +31389,10 @@ fn null_mut_of_raw_struct_is_null_raw_without_cast() {
     );
 }
 
-/// `null_mut` dest `*mut T` of a GcArray ITEM is `lltype.nullptr` of a raw
-/// `Ptr` (`history.py getkind` `'int'`), not a GC `null_mut`.
+/// `null_mut` of a scanned GcArray ITEM is `lltype.nullptr` of the
+/// same GC wrapper used by `rptr.py` `InteriorPtrRepr.lowleveltype`.
 #[test]
-fn null_mut_of_nongc_adt_raw_ptr_is_int_banked() {
+fn null_mut_of_gcarray_item_uses_interior_repr() {
     use crate::model::{CallTarget, OpKind, ValueType};
     let dest = interior_raw_mut(named_adt(0, vec![]));
     let array_len = serde_json::json!([
@@ -31470,23 +31470,27 @@ fn null_mut_of_nongc_adt_raw_ptr_is_int_banked() {
     );
     assert!(
         ops.iter().any(|op| match &op.kind {
-            OpKind::Call { result_ty, .. } => matches!(result_ty, ValueType::Int),
-            OpKind::ConstInt(_) => true,
+            OpKind::Call { result_ty, .. } =>
+                matches!(result_ty, ValueType::Ref(_))
+                    && op
+                        .result
+                        .as_ref()
+                        .is_some_and(|v| crate::model::FunctionGraph::concretetype_of(v)
+                            == crate::model::ConcreteType::GcRef),
             _ => false,
         }),
-        "null of *mut Cell is int-banked; ops={ops:?}"
+        "null of scanned Cell has the GC Interior TYPE; ops={ops:?}"
     );
 }
 
-/// `addr_of_mut!((*header).items).cast()` is `lltype.py` `direct_arrayitems`.
-/// Dest `*mut Cell` is a raw Ptr (`history.py getkind` `'int'`):
-/// `cast_ptr_to_int`, `int_add` of the items offset, int dest, not a
-/// FieldRead of the array aliased as a GC ref.
+/// An address into a scanned `GcArray` carries its parent and item index.
+/// `rptr.py` `InteriorPtrRepr` and `lltype.py`
+/// `Ptr._interior_ptr_type_with_index` represent it as `GcStruct("Interior")`.
 #[test]
-fn gcarray_item_addr_of_items_cast_is_int_banked() {
+fn gcarray_item_addr_of_items_cast_is_interior_pointer() {
     use crate::codewriter::flatten::{FlatOp, flatten_graph};
     use crate::codewriter::type_state::ConcreteType;
-    use crate::model::{CallTarget, OpKind, ValueType};
+    use crate::model::OpKind;
 
     let i64_ty = interior_i64();
     let usize_ty = interior_usize();
@@ -31569,38 +31573,36 @@ fn gcarray_item_addr_of_items_cast_is_int_banked() {
         vec![gctype_impl_row(1)],
     );
     let graph = lower_harvested(&llbc, "cell_items_ptr");
+    assert_eq!(
+        graph.residual_return_type.as_deref(),
+        Some("ref"),
+        "FUNC.RESULT must carry InteriorPtrRepr's GC wrapper"
+    );
+    assert!(
+        graph.return_class_root.is_none(),
+        "Interior's parent ARRAY determines its repr, not the raw ITEM class"
+    );
     let ops = graph_ops(&graph);
-    let leaves = call_leafs(&ops);
-    assert!(
-        leaves.iter().any(|leaf| *leaf == "cast_ptr_to_int"),
-        "direct_arrayitems starts at cast_ptr_to_int; ops={ops:?}"
-    );
-    assert!(
-        ops.iter().any(|op| matches!(&op.kind, OpKind::ConstInt(8))),
-        "items offset is the length word; ops={ops:?}"
-    );
     assert!(
         ops.iter()
-            .any(|op| matches!(&op.kind, OpKind::BinOp { op: add, .. } if add == "add")),
-        "direct_arrayitems adds the items offset; ops={ops:?}"
+            .any(|op| matches!(&op.kind, OpKind::New { owner, .. } if owner == "Interior")),
+        "a scanned array item keeps its parent alive; ops={ops:?}"
+    );
+    for name in ["ptr", "index"] {
+        assert!(
+            ops.iter()
+                .any(|op| matches!(&op.kind, OpKind::FieldWrite { field, .. }
+                if field.owner_root.as_deref() == Some("Interior") && field.name == name)),
+            "Interior.{name} must be initialized; ops={ops:?}"
+        );
+    }
+    assert!(
+        ops.iter().any(|op| matches!(&op.kind, OpKind::ConstInt(0))),
+        "direct_arrayitems starts at item index zero; ops={ops:?}"
     );
     assert!(
-        ops.iter().any(|op| match &op.kind {
-            OpKind::Call {
-                target: CallTarget::FunctionPath { segments, .. },
-                result_ty,
-                ..
-            } if segments.last().map(String::as_str) == Some("cast_int_to_ptr") => {
-                matches!(result_ty, ValueType::Int)
-            }
-            OpKind::BinOp {
-                op,
-                result_ty: ValueType::Int,
-                ..
-            } if op == "add" => true,
-            _ => false,
-        }),
-        "ITEM dest stays in the int bank; ops={ops:?}"
+        !ops.iter().any(|op| op_boxes_interior_address(op)),
+        "a scanned array item must not become a raw address; ops={ops:?}"
     );
     let ret = graph
         .block(graph.returnblock)
@@ -31608,13 +31610,11 @@ fn gcarray_item_addr_of_items_cast_is_int_banked() {
         .first()
         .expect("returnblock inputarg");
     let ret_ct = crate::model::FunctionGraph::concretetype_of(ret);
-    assert!(
-        ret_ct == ConcreteType::Signed || ret_ct == ConcreteType::Unknown,
-        "CFG return is int-banked, got {ret_ct:?}; ops={ops:?}"
+    assert_eq!(
+        ret_ct,
+        ConcreteType::GcRef,
+        "Interior return is GC-traced; ops={ops:?}"
     );
-    if ret_ct == ConcreteType::Unknown {
-        crate::model::FunctionGraph::set_concretetype_of_inline(ret, ConcreteType::Signed);
-    }
     let mut transformed = crate::jtransform::transform_graph(
         &graph,
         &crate::jtransform::GraphTransformConfig::default(),
@@ -31626,15 +31626,15 @@ fn gcarray_item_addr_of_items_cast_is_int_banked() {
     assert!(
         flat.insns
             .iter()
-            .any(|op| matches!(op, FlatOp::IntReturn(_))),
-        "flatten emits int_return, insns={:?}",
+            .any(|op| matches!(op, FlatOp::RefReturn(_))),
+        "flatten emits ref_return, insns={:?}",
         flat.insns
     );
     assert!(
         flat.insns
             .iter()
-            .all(|op| !matches!(op, FlatOp::RefReturn(_))),
-        "flatten must not emit ref_return, insns={:?}",
+            .all(|op| !matches!(op, FlatOp::IntReturn(_))),
+        "flatten must not emit int_return, insns={:?}",
         flat.insns
     );
 }

@@ -13549,6 +13549,11 @@ impl CallControl {
         self.target_to_path_and_graph(target)
             .map(|(path, _)| path)
             .or_else(|| self.target_to_path(target))
+            // `graphanalyze.py` `GraphAnalyzer.analyze` reads funcobj.graph
+            // from the direct_call's function Constant. A residual fn-const
+            // still owns that graph even though target_to_path rejects it
+            // as a graph-discovery call.
+            .or_else(|| self.fn_const_canonical_path(target))
     }
 
     /// Graph key of a function-item constant: FunDecl identity, then
@@ -16567,8 +16572,8 @@ impl CallControl {
             }
             // Residual `leaf__inst_<types>` (`residual_generic_fun_segments` /
             // `annlowlevel.specialize`) is the specialized funcobj of the
-            // template FunDecl. `enqueue_residual_inst` does not copy a Void
-            // residual, so GraphStore has only the template. That graph is
+            // template FunDecl. A legacy graph store may carry only the
+            // template rather than the residual copy. That graph is
             // still `funcobj.graph` (`graphanalyze.py` `GraphAnalyzer.analyze`
             // `analyze_direct_call`). Signature checking stays on the
             // specialized call (`getcalldescr` `FUNC.ARGS`); only the
@@ -33061,8 +33066,8 @@ mod tests {
                 .is_some_and(|bs| bs.iter().any(|&b| b != 0)),
         );
         // `annlowlevel.specialize` names the residual `leaf__inst_<types>`
-        // while GraphStore keeps the template (`enqueue_residual_inst`
-        // skips a Void copy). Write analysis still walks `funcobj.graph`.
+        // while this test's GraphStore keeps only the template. Write
+        // analysis still walks `funcobj.graph`.
         let inst = cc.getcalldescr(
             &direct_call_op(CallTarget::function_path(["accessor__inst_i64"])),
             vec![Type::Ref],
@@ -33084,6 +33089,23 @@ mod tests {
                 ._write_descrs_fields
                 .as_ref()
                 .is_some_and(|v| !v.is_empty()),
+        );
+        let residual = cc.getcalldescr(
+            &direct_call_op(CallTarget::function_path(["__fn_const", "accessor"])),
+            vec![Type::Ref],
+            Type::Void,
+            OopSpecIndex::None,
+            None,
+            &mut cache,
+            None,
+        );
+        assert!(
+            residual
+                .extra_info
+                ._write_descrs_fields
+                .as_ref()
+                .is_some_and(|v| !v.is_empty()),
+            "a residual function Constant must retain its graph's writes"
         );
     }
 

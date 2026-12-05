@@ -2480,7 +2480,10 @@ fn list_type_call_resume_levels_do_not_reach_a_blocker() {
 #[test]
 fn sub_not_implemented_resume_does_not_reach_a_blocker() {
     fn assert_callable(name: &str) {
-        let jc = crate::jitcode_runtime::named_jitcode(name)
+        // `call.py` `CallControl.get_jitcode` keys by graph identity;
+        // SetStrategy.add and the arithmetic add legitimately share a leaf.
+        let path = format!("pyre_interpreter::objspace::descroperation::{name}");
+        let jc = crate::jitcode_runtime::pathed_jitcode(&path)
             .unwrap_or_else(|| panic!("{name} must be a discovered jitcode"));
         assert!(
             majit_jitcode::codewriter::call::is_callable_fnaddr(jc.fnaddr),
@@ -2493,7 +2496,9 @@ fn sub_not_implemented_resume_does_not_reach_a_blocker() {
     assert_callable("add_impl");
     assert_callable("floordiv");
 
-    let sub = crate::jitcode_runtime::named_jitcode("sub").expect("sub");
+    let sub =
+        crate::jitcode_runtime::pathed_jitcode("pyre_interpreter::objspace::descroperation::sub")
+            .expect("sub");
     let ops: Vec<_> = crate::jitcode_runtime::decoded_ops(&sub.code).collect();
     let not_impl = ops
         .iter()
@@ -2531,7 +2536,9 @@ fn sub_not_implemented_resume_does_not_reach_a_blocker() {
         "compute_range_length remaining after sub must not reach a blocker"
     );
 
-    let add = crate::jitcode_runtime::named_jitcode("add").expect("add");
+    let add =
+        crate::jitcode_runtime::pathed_jitcode("pyre_interpreter::objspace::descroperation::add")
+            .expect("add");
     let add_ops: Vec<_> = crate::jitcode_runtime::decoded_ops(&add.code).collect();
     let shortcut_add = add_ops
         .iter()

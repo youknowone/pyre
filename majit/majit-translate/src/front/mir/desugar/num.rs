@@ -532,7 +532,18 @@ impl<'a> Lowering<'a> {
             self.struct_fields,
         ) {
             let bb_id = self.emit_bb(mir_bb);
-            let res = if let Some(ptr_ty) = self.nongc_raw_ptr_null_lltype(&call.dest.ty) {
+            // `rptr.py` `InteriorPtrRepr.lowleveltype` determines both
+            // arms of the return: nullptr uses the same GC Interior TYPE
+            // as the non-null array item (`lltype.py` `nullptr`).
+            let ptr_ty = gcarray_item_pointer_concretetype(
+                &call.dest.ty,
+                self.llbc,
+                self.gc_struct_ids,
+                &self.raw_alloc_flavor_structs,
+                self.struct_fields,
+            )
+            .or_else(|| self.nongc_raw_ptr_null_lltype(&call.dest.ty));
+            let res = if let Some(ptr_ty) = ptr_ty {
                 emit_typed_nullptr(&mut self.graph, bb_id, ptr_ty)
             } else {
                 self.graph.push_null_raw_ptr_with_spelling(bb_id, None)

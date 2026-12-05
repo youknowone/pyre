@@ -4385,9 +4385,17 @@ pub(in crate::front::mir) fn tyref_to_value_type_with(
     ) {
         return ValueType::Ref(Some(root));
     }
+    // `rptr.py` `InteriorPtrRepr.__init__` uses a GC Interior wrapper,
+    // not Ptr(ITEM), for a reference into a scanned array. Call results,
+    // inputs and copies must therefore use the reference bank as well as
+    // the return signature (`history.py` `getkind` of that lowleveltype).
+    if ty_is_gcarray_item_pointer(ty, llbc, gc_struct_ids, raw_alloc_flavor_structs) {
+        return ValueType::Ref(None);
+    }
     // history.py getkind: Ptr with TO._gckind == 'raw' is 'int'.
-    // A harvested `_alloc_flavor_ = raw` ADT or a GcArray ITEM struct
-    // is that Ptr. An ordinary class instance remains Ref. *mut u8 /
+    // A harvested `_alloc_flavor_ = raw` ADT is that Ptr. Scanned array
+    // item references already selected Interior above. An ordinary class
+    // instance remains Ref. *mut u8 /
     // GCREF / rstr already returned.
     if raw_ptr_nongc_adt_is_int_bank(ty, llbc, raw_alloc_flavor_structs, struct_fields) {
         return ValueType::Int;
@@ -6240,6 +6248,13 @@ pub(in crate::front::mir) fn dont_look_inside_return_token(
     if frame_box::erased_tyref_lowering(kind_src, llbc).is_some() {
         return Some("ref".to_string());
     }
+    // `rptr.py` `InteriorPtrRepr.lowleveltype` is a Ptr to the GC
+    // `Interior` wrapper (`lltype.py` `Ptr._interior_ptr_type_with_index`).
+    // FUNC.RESULT and the variable bank both follow that repr
+    // (`history.py` `getkind`), rather than the source-level raw ITEM.
+    if ty_is_gcarray_item_pointer(kind_src, llbc, gc_struct_ids, raw_alloc_flavor_structs) {
+        return Some("ref".to_string());
+    }
     // Remaining-pointer `Option<&mut *mut T>` falls through to `"ref"`:
     // leftover intern is `InteriorPtrRepr` / parentptrtype
     // (`rptr.py` `InteriorPtrRepr.__init__`), not `llmemory.GCREF`.
@@ -6391,6 +6406,12 @@ pub(in crate::front::mir) fn dont_look_inside_return_class_root(
     let payload = crate::front::result_exc::result_exc_projected_ok(output, llbc, spec);
     let ty = payload.as_ref().unwrap_or(output);
     if tyref_is_gcref_spelling(ty, llbc) {
+        return None;
+    }
+    // `rptr.py` `InteriorPtrRepr` carries the parent ARRAY in its
+    // lowleveltype. An ITEM ClassDef or raw `*mut ITEM` class key would
+    // replace that repr and recolour a GC Interior as an integer pointer.
+    if ty_is_gcarray_item_pointer(ty, llbc, gc_struct_ids, raw_alloc_flavor_structs) {
         return None;
     }
     // Erased TyRefs (FrameBox → the PyFrame instance). Same decision as
