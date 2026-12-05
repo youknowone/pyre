@@ -5757,9 +5757,14 @@ impl<'a> Lowering<'a> {
                             } else {
                                 ValueType::Int
                             };
+                            // `IntegerRepr.convert_from_to` (`rint.py`)
+                            // `genop(..., resulttype=Unsigned|Signed)`.
+                            // `history.py getkind` of that Primitive is
+                            // `'int'`; `Unknown` is `'r'`
+                            // (`get_value_kind_var`).
                             let res = self
                                 .graph
-                                .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+                                .alloc_value_var_with_type(concretetype_for_field(&result_ty));
                             return Ok((
                                 Some(OpKind::UnaryOp {
                                     op: label,
