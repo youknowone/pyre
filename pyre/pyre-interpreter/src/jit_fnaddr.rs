@@ -1314,6 +1314,18 @@ pub mod word_publish {
             self as i64
         }
     }
+    impl WordAbi for pyre_object::dictmultiobject::ObjectKey {
+        type Reg = i64;
+        const IS_WORD: bool = false;
+        /// # Safety
+        /// See [`WordAbi::from_reg`].
+        unsafe fn from_reg(reg: i64) -> Self {
+            Self(reg as usize as pyre_object::PyObjectRef)
+        }
+        fn into_reg(self) -> i64 {
+            self.0 as usize as i64
+        }
+    }
     impl WordAbi for pyre_object::identitydict::IdentityKey {
         type Reg = i64;
         const IS_WORD: bool = false;
@@ -3508,6 +3520,29 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         &mut entries,
         "pyre_interpreter::baseobjspace::call_method_add",
         crate::opcode_ops::jit_baseobjspace_call_method_add,
+    );
+    // `SetStrategy::{add,remove,has_key}` lower to these `dont_look_inside`
+    // residual trampolines (`desugar/call.rs`). `rlib/jit.py dont_look_inside`
+    // leaves a residual CALL of the real `getfunctionptr`; bind the word-ABI
+    // adapters so `w_set_insert_key_checked`'s residual call has an address,
+    // same as `extend_from_tuple_trampoline`.
+    cpa3!(
+        &mut entries,
+        "pyre_object::setobject::set_strategy_add_key_ptr",
+        "setobject::set_strategy_add_key_ptr",
+        pyre_object::setobject::set_strategy_add_key_ptr,
+    );
+    cpa3!(
+        &mut entries,
+        "pyre_object::setobject::set_strategy_remove_key_ptr",
+        "setobject::set_strategy_remove_key_ptr",
+        pyre_object::setobject::set_strategy_remove_key_ptr,
+    );
+    cpa3!(
+        &mut entries,
+        "pyre_object::setobject::set_strategy_has_key_ptr",
+        "setobject::set_strategy_has_key_ptr",
+        pyre_object::setobject::set_strategy_has_key_ptr,
     );
     // `try_hash_value` is a residual in every jitcode that calls it
     // (`set_add_value`'s non-int arm among them); this is its one-word bridge.
