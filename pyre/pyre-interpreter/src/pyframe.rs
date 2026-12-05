@@ -6910,7 +6910,7 @@ impl PyFrame {
         } else {
             Some(w_function)
         };
-        crate::argument::Arguments::new(&args_w, None, None, None, None, methodcall, w_function)
+        crate::argument::Arguments::new(args_w, None, None, None, None, methodcall, w_function)
     }
 
     /// PyPy-compatible argument list builder.

@@ -1215,12 +1215,20 @@ fn tagged_int_option_leaves_from_constructed_object(
     Some((TaggedIntOptionDisc::Tag(tag), payload))
 }
 
+/// Also reads through `getitem(newtuple(..), i)` (`rtuple.py` `getitem_internal`).
 fn peel_cast_instance(graph: &FunctionGraph, obj: &Variable) -> Variable {
     let mut cur = obj.clone();
     for _ in 0..8 {
         let Some(op) = graph_defining_op(graph, &cur) else {
             break;
         };
+        if let Some(item) = peel_newtuple_getitem(graph, op) {
+            if item == cur {
+                break;
+            }
+            cur = item;
+            continue;
+        }
         if crate::model::cast_instance_root(&op.kind).is_none() {
             break;
         }
@@ -1236,6 +1244,133 @@ fn peel_cast_instance(graph: &FunctionGraph, obj: &Variable) -> Variable {
         cur = inner.clone();
     }
     cur
+}
+
+fn peel_newtuple_getitem(
+    graph: &FunctionGraph,
+    op: &crate::model::SpaceOperation,
+) -> Option<Variable> {
+    let (base, index) = getitem_base_and_index(graph, &op.kind)?;
+    if index < 0 {
+        return None;
+    }
+    let i = index as usize;
+    newtuple_item(graph, &base, i)
+}
+
+fn getitem_base_and_index(graph: &FunctionGraph, kind: &OpKind) -> Option<(Variable, i64)> {
+    match kind {
+        OpKind::FieldRead { base, field, .. } => {
+            let index = pos_field_index(&field.name)?;
+            if !is_tuple_getitem_base(graph, base, field) {
+                return None;
+            }
+            Some((base.clone(), index))
+        }
+        OpKind::ArrayRead { base, index, .. } => {
+            let index = variable_const_int(graph, index)?;
+            Some((base.clone(), index))
+        }
+        OpKind::Call { target, args, .. } if call_target_is_getitem(target) => {
+            let base = args.first()?.as_variable()?.clone();
+            let index = linkarg_const_int(graph, args.get(1)?)?;
+            Some((base, index))
+        }
+        _ => None,
+    }
+}
+
+fn call_target_is_getitem(target: &CallTarget) -> bool {
+    match target {
+        CallTarget::Method { name, .. } => name == "getitem" || name == "__getitem__",
+        CallTarget::FunctionPath { segments, .. } => matches!(
+            segments.last().map(|s| s.as_str()),
+            Some("getitem" | "__getitem__")
+        ),
+        _ => false,
+    }
+}
+
+fn pos_field_index(name: &str) -> Option<i64> {
+    name.strip_prefix("__pos_")?.parse().ok()
+}
+
+fn is_tuple_name(name: &str) -> bool {
+    majit_ir::descr::is_shaped_tuple_name(name) || majit_ir::descr::is_ll_tuple_name(name)
+}
+
+fn is_tuple_getitem_base(
+    graph: &FunctionGraph,
+    base: &Variable,
+    field: &crate::model::FieldDescriptor,
+) -> bool {
+    if field.owner_root.as_deref().is_some_and(is_tuple_name) {
+        return true;
+    }
+    base_is_newtuple_or_tuple_owner(graph, base)
+}
+
+fn base_is_newtuple_or_tuple_owner(graph: &FunctionGraph, base: &Variable) -> bool {
+    let Some(op) = graph_defining_op(graph, base) else {
+        return false;
+    };
+    match &op.kind {
+        OpKind::NewTuple { .. } => true,
+        OpKind::Call {
+            result_ty: ValueType::Ref(Some(owner)),
+            ..
+        }
+        | OpKind::Input {
+            ty: ValueType::Ref(Some(owner)),
+            ..
+        } => is_tuple_name(owner),
+        _ => false,
+    }
+}
+
+fn newtuple_item(graph: &FunctionGraph, base: &Variable, index: usize) -> Option<Variable> {
+    let base_op = graph_defining_op(graph, base)?;
+    if let OpKind::NewTuple { args } = &base_op.kind {
+        return args.get(index).cloned();
+    }
+    // Adapter rebuilds ctor + FieldWrite `__pos_N` as `newtuple`.
+    let name = format!("__pos_{index}");
+    for block in &graph.blocks {
+        for op in &block.operations {
+            let OpKind::FieldWrite {
+                base: write_base,
+                field,
+                value: crate::model::LinkArg::Value(stored),
+                ..
+            } = &op.kind
+            else {
+                continue;
+            };
+            if write_base == base && field.name == name {
+                return Some(stored.clone());
+            }
+        }
+    }
+    None
+}
+
+fn variable_const_int(graph: &FunctionGraph, v: &Variable) -> Option<i64> {
+    match &graph_defining_op(graph, v)?.kind {
+        OpKind::ConstInt(i) => Some(*i),
+        OpKind::ConstUInt(u) if *u <= i64::MAX as u64 => Some(*u as i64),
+        _ => None,
+    }
+}
+
+fn linkarg_const_int(graph: &FunctionGraph, arg: &crate::model::LinkArg) -> Option<i64> {
+    match arg {
+        crate::model::LinkArg::Value(v) => variable_const_int(graph, v),
+        crate::model::LinkArg::Const(c) => match c.value {
+            crate::flowspace::model::ConstValue::Int(i) => Some(i),
+            crate::flowspace::model::ConstValue::UInt(u) if u <= i64::MAX as u64 => Some(u as i64),
+            _ => None,
+        },
+    }
 }
 
 fn variable_is_none_like(graph: &FunctionGraph, v: &Variable) -> bool {

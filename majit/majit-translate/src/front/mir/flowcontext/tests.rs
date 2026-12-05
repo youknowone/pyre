@@ -343,6 +343,7 @@ fn inline_vec_field_part_uses_ssi_local_as_field_read_base() {
         ValueType::Int,
     )
     .expect("inline vec len read");
+    graph.thread_undefined_field_bases();
     let op = graph
         .block(target)
         .operations
@@ -361,6 +362,72 @@ fn inline_vec_field_part_uses_ssi_local_as_field_read_base() {
                 read_base.id(),
                 base.id(),
                 "component read does not bind the dominating producer"
+            );
+        }
+        _ => panic!("expected FieldRead, got {:?}", op.kind),
+    }
+}
+
+/// `match &self.keyword_names_w { Some(names) => names.len() }` passes the
+/// GC Option<Vec> FieldRead through a successor phi, then
+/// `__cast_instance_intrinsic` onto `Option::Some`. `.len()` is still
+/// `{field}.len` (`rptr.py` `InteriorPtrRepr` field-only `parentptrtype`).
+#[test]
+fn inline_vec_len_retargets_gc_option_field_through_phi_and_cast() {
+    let mut graph = FunctionGraph::new("inline_vec_phi_cast");
+    let pred = graph.startblock;
+    let target = graph.create_block();
+    let holder = graph
+        .push_op_var(
+            pred,
+            OpKind::Input {
+                name: "arguments".into(),
+                ty: ValueType::Ref(Some("argument::Arguments".into())),
+                class_root: None,
+                param: None,
+            },
+            true,
+        )
+        .unwrap();
+    let header = graph.alloc_value_var();
+    graph.block_mut(pred).operations.push(SpaceOperation {
+        result: Some(header.clone()),
+        kind: OpKind::FieldRead {
+            base: holder.clone(),
+            field: FieldDescriptor::new("keyword_names_w", Some("argument::Arguments".into()))
+                .with_inline_vec(true)
+                .with_owner_declared_gc(Some(true)),
+            ty: ValueType::Ref(Some("option::Option<Vec<*mut PyObject>>".into())),
+            pure: false,
+        },
+    });
+    let phi = header.copy();
+    graph.block_mut(target).inputargs = vec![phi.clone()];
+    graph.set_goto(pred, target, vec![header.clone()]);
+    let cast = graph.alloc_value_var();
+    graph.block_mut(target).operations.push(SpaceOperation {
+        result: Some(cast.clone()),
+        kind: crate::model::cast_instance_call("option::Option<Vec<*mut PyObject>>::Some", phi),
+    });
+
+    let len =
+        super::inline_vec_field_part(&mut graph, target, &cast, VecFieldPart::Len, ValueType::Int)
+            .expect("GC Option<Vec> Some-arm len");
+    graph.thread_undefined_field_bases();
+    let op = graph
+        .block(target)
+        .operations
+        .iter()
+        .find(|op| op.result.as_ref() == Some(&len))
+        .expect("len FieldRead");
+    match &op.kind {
+        OpKind::FieldRead { field, base, .. } => {
+            assert_eq!(field.name, "keyword_names_w");
+            assert_eq!(field.vec_part, Some(VecFieldPart::Len));
+            assert_eq!(field.owner_declared_gc, Some(true));
+            assert!(
+                graph.variable_defined_in_block(target, base),
+                "Len getfield base is defined in the Some arm"
             );
         }
         other => panic!("expected FieldRead, got {other:?}"),
@@ -20942,6 +21009,67 @@ fn struct_ptr_write_copies_inlined_struct_field_leaves() {
         assert!(
             header_leaves.contains(&"w_class") && !header_leaves.contains(&"ob_type"),
             "offset-0 header is the `super` chain: inner PyObject descriptors, got {header_leaves:?}"
+        );
+    });
+}
+
+/// Charon keeps a scope-end `Drop` of a by-value frame local after the
+/// return-place `Move`. `rustc_mir_transform::elaborate_drops` removes
+/// open drops of a definitely-uninitialised place; elaboration turns
+/// those terminators into `Goto` so lowering does not emit the
+/// destructor on the Ok path.
+#[test]
+fn finish_for_call_moved_out_frame_drop_is_elided() {
+    use crate::model::{CallTarget, OpKind};
+    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
+    let llbc = crate::test_support::load_ullbc(path);
+    let fd = llbc
+        .iter_local_fns()
+        .find(|fd| {
+            fd.item_meta
+                .name_path()
+                .ends_with("finish_for_call_with_globals_obj")
+        })
+        .expect("finish_for_call_with_globals_obj");
+    crate::test_support::with_lowering(llbc, |context| {
+        let graph =
+            super::lower_fun_decl(context, fd).expect("lower finish_for_call_with_globals_obj");
+        let frame_drops: Vec<_> = graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .filter_map(|op| match &op.kind {
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } => {
+                    let leaf = segments.last().map(String::as_str);
+                    let is_drop = leaf == Some("drop") || leaf == Some("drop_in_place");
+                    (is_drop && segments.iter().any(|segment| segment == "PyFrame"))
+                        .then(|| segments.join("::"))
+                }
+                OpKind::Call {
+                    target:
+                        CallTarget::Method {
+                            name,
+                            receiver_root,
+                            ..
+                        },
+                    ..
+                } => {
+                    let is_drop = name == "drop" || name == "drop_in_place";
+                    (is_drop
+                        && receiver_root
+                            .as_deref()
+                            .is_some_and(|root| root.ends_with("PyFrame")))
+                    .then(|| format!("{receiver_root:?}::{name}"))
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            frame_drops.is_empty(),
+            "moved-out frame Drop on the Ok path must not emit destructor glue, got {frame_drops:?}"
         );
     });
 }

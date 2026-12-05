@@ -2346,6 +2346,7 @@ impl<'a> Lowering<'a> {
                             self.bind_str_view_of_receiver(
                                 dest_local,
                                 arg,
+                                first_arg_ty.as_ref(),
                                 &arg_locals,
                                 &call.dest.ty,
                                 bb_id,
@@ -2585,6 +2586,7 @@ impl<'a> Lowering<'a> {
                     self.bind_str_view_of_receiver(
                         dest_local,
                         arg,
+                        first_arg_ty.as_ref(),
                         &arg_locals,
                         &call.dest.ty,
                         bb_id,
@@ -2604,6 +2606,7 @@ impl<'a> Lowering<'a> {
                     self.bind_str_view_of_receiver(
                         dest_local,
                         arg,
+                        first_arg_ty.as_ref(),
                         &arg_locals,
                         &call.dest.ty,
                         bb_id,
@@ -2621,6 +2624,7 @@ impl<'a> Lowering<'a> {
                     self.bind_str_view_of_receiver(
                         dest_local,
                         args[0].clone(),
+                        first_arg_ty.as_ref(),
                         &arg_locals,
                         &call.dest.ty,
                         bb_id,

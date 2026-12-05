@@ -7110,7 +7110,8 @@ fn build_jit_driver_pair() -> JitDriverPair {
     // after jd3 (`tuple.hash`) so it is `jitdrivers_sd[4]`.
     let mut jd4 = pyre_jit_trace::extend_state::ExtendJitState::list_extend_driver_descriptor();
     jd4.result_type = majit_ir::Type::Int;
-    jd4.portal_runner_adr = ll_list_extend_portal_runner_shim as *const () as i64;
+    jd4.portal_runner_adr =
+        pyre_interpreter::residual_word_addr!(6, ll_list_extend_portal_runner_shim,) as i64;
     jd4.handle_jitexc_from_bh = Some(list_extend_portal_runner);
     d.meta_interp_mut().register_jitdriver_sd(jd4);
     d.meta_interp_mut()
@@ -7123,7 +7124,8 @@ fn build_jit_driver_pair() -> JitDriverPair {
     // Registered immediately after jd4 so it is `jitdrivers_sd[5]`.
     let mut jd5 = pyre_jit_trace::filter_state::FilterJitState::filter_driver_descriptor();
     jd5.result_type = majit_ir::Type::Ref;
-    jd5.portal_runner_adr = ll_filter_portal_runner_shim as *const () as i64;
+    jd5.portal_runner_adr =
+        pyre_interpreter::residual_word_addr!(6, ll_filter_portal_runner_shim,) as i64;
     jd5.handle_jitexc_from_bh = Some(filter_portal_runner);
     d.meta_interp_mut().register_jitdriver_sd(jd5);
     d.meta_interp_mut()
@@ -7139,7 +7141,8 @@ fn build_jit_driver_pair() -> JitDriverPair {
     let mut jd6 =
         pyre_jit_trace::unpack_into_state::UnpackIntoJitState::unpack_into_driver_descriptor();
     jd6.result_type = majit_ir::Type::Void;
-    jd6.portal_runner_adr = ll_unpack_into_w_portal_runner_shim as *const () as i64;
+    jd6.portal_runner_adr =
+        pyre_interpreter::residual_word_addr!(4, ll_unpack_into_w_portal_runner_shim,) as i64;
     jd6.handle_jitexc_from_bh = Some(unpack_into_w_portal_runner);
     d.meta_interp_mut().register_jitdriver_sd(jd6);
     d.meta_interp_mut()

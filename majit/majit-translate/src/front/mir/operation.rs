@@ -6057,7 +6057,7 @@ impl<'a> Lowering<'a> {
                         } else {
                             let unsigned = self
                                 .graph
-                                .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+                                .alloc_value_var_with_type(crate::model::ConcreteType::Signed);
                             self.graph.block_mut(bb_id).operations.push(SpaceOperation {
                                 result: Some(unsigned.clone()),
                                 kind: OpKind::Call {
@@ -6079,14 +6079,14 @@ impl<'a> Lowering<'a> {
                         };
                         let mask_var = self
                             .graph
-                            .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+                            .alloc_value_var_with_type(crate::model::ConcreteType::Signed);
                         self.graph.block_mut(bb_id).operations.push(SpaceOperation {
                             result: Some(mask_var.clone()),
                             kind: OpKind::ConstUInt(mask),
                         });
                         let res = self
                             .graph
-                            .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+                            .alloc_value_var_with_type(crate::model::ConcreteType::Signed);
                         return Ok((
                             Some(OpKind::BinOp {
                                 op: "and".to_string(),
@@ -18411,14 +18411,14 @@ impl<'a> Lowering<'a> {
             IntCastAction::And(mask) => {
                 let mask_var = self
                     .graph
-                    .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+                    .alloc_value_var_with_type(crate::model::ConcreteType::Signed);
                 self.graph.block_mut(bb_id).operations.push(SpaceOperation {
                     result: Some(mask_var.clone()),
                     kind: OpKind::ConstUInt(mask),
                 });
                 let res = self
                     .graph
-                    .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+                    .alloc_value_var_with_type(crate::model::ConcreteType::Signed);
                 (
                     Some(OpKind::BinOp {
                         op: "and".to_string(),
@@ -18432,14 +18432,14 @@ impl<'a> Lowering<'a> {
             IntCastAction::SignExt(nbytes) => {
                 let width = self
                     .graph
-                    .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+                    .alloc_value_var_with_type(crate::model::ConcreteType::Signed);
                 self.graph.block_mut(bb_id).operations.push(SpaceOperation {
                     result: Some(width.clone()),
                     kind: OpKind::ConstInt(nbytes),
                 });
                 let res = self
                     .graph
-                    .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+                    .alloc_value_var_with_type(crate::model::ConcreteType::Signed);
                 (
                     Some(OpKind::BinOp {
                         op: "signext".to_string(),
@@ -20325,7 +20325,9 @@ pub(crate) fn signedness_retype_op(
     arg: Variable,
     dest_signed: bool,
 ) -> (OpKind, Variable) {
-    let result = graph.alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+    // `rint.py IntegerRepr.convert_from_to` / `history.py getkind`:
+    // both `intmask` (`Signed`) and `r_uint` (`Unsigned`) are integer-banked.
+    let result = graph.alloc_value_var_with_type(crate::model::ConcreteType::Signed);
     let kind = if dest_signed {
         rarithmetic_mask("intmask", arg, ValueType::Int)
     } else {

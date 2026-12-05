@@ -2666,6 +2666,106 @@ fn emit_aggregate_ctor_splits_tagged_int_option_field() {
     );
 }
 
+/// `getitem(newtuple(x, instantiate(Option<usize>::None)), 1)` is the
+/// stored None (`rtuple.py` `getitem_internal`). Tagged field copy
+/// sees disc 0 / payload 0; it does not getfield `__pos_0`.
+#[test]
+fn tagged_int_option_field_from_tuple_item_none_is_tag_zero() {
+    use crate::flowspace::model::{ConstValue, Constant};
+    use crate::model::{CallTarget, LinkArg, OpKind, ValueType};
+
+    let mut graph = FunctionGraph::new("tagged_int_option_tuple_getitem");
+    let block = graph.startblock;
+    let roots = graph
+        .push_op_var(block, OpKind::ConstInt(0), true)
+        .expect("roots");
+    let x = graph
+        .push_op_var(block, OpKind::ConstInt(0), true)
+        .expect("x");
+    let none = crate::front::option_variant::emit_option_variant(
+        &mut graph,
+        block,
+        "core::option::Option<usize>",
+        0,
+        None,
+        None,
+    );
+    let tup = graph
+        .push_op_var(
+            block,
+            OpKind::NewTuple {
+                args: vec![x, none],
+            },
+            true,
+        )
+        .expect("newtuple");
+    let item = graph
+        .push_op_var(
+            block,
+            OpKind::Call {
+                target: CallTarget::method("getitem", None),
+                args: vec![
+                    LinkArg::Value(tup),
+                    LinkArg::Const(Constant::new(ConstValue::Int(1))),
+                ],
+                result_ty: ValueType::Ref(Some("core::option::Option<usize>".into())),
+            },
+            true,
+        )
+        .expect("getitem");
+    let mut arg_slot = scalar_aggregate_field("arg_slot");
+    arg_slot.tagged_int_option = Some(ValueType::Unsigned);
+    let ctor = super::AggregateCtor {
+        target: CallTarget::synthetic_transparent_struct_ctor(vec!["eval".into()], "ResumePins"),
+        result_owner: "eval::ResumePins".into(),
+        owner_id: None,
+        owner_path: vec!["eval".into()],
+        ctor_name: "ResumePins".into(),
+        fields: vec![scalar_aggregate_field("roots"), arg_slot],
+    };
+    super::emit_aggregate_ctor(&mut graph, block, &ctor, &[roots, item]).expect("ctor");
+    let is_const_int_zero =
+        |stored: &Variable| {
+            graph.blocks.iter().flat_map(|b| &b.operations).any(|op| {
+                op.result.as_ref() == Some(stored) && matches!(op.kind, OpKind::ConstInt(0))
+            })
+        };
+    let writes: Vec<_> = graph.blocks[block.0]
+        .operations
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::FieldWrite {
+                field,
+                ty,
+                value: LinkArg::Value(stored),
+                ..
+            } => Some((field.name.clone(), ty.clone(), stored.clone())),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        writes.iter().any(|(name, ty, stored)| {
+            name == "arg_slot.__discriminant" && *ty == ValueType::Int && is_const_int_zero(stored)
+        }),
+        "discriminant write is ConstInt(0): {writes:?}"
+    );
+    assert!(
+        writes.iter().any(|(name, ty, stored)| {
+            name == "arg_slot" && *ty == ValueType::Unsigned && is_const_int_zero(stored)
+        }),
+        "payload write is ConstInt(0): {writes:?}"
+    );
+    assert!(
+        graph.blocks[block.0].operations.iter().all(|op| {
+            !matches!(
+                &op.kind,
+                OpKind::FieldRead { field, .. } if field.name == "__pos_0"
+            )
+        }),
+        "tuple-unpacked None must not FieldRead __pos_0"
+    );
+}
+
 /// Tagged `Option<isize>` payload leaf is `ValueType::Int`
 /// (`descr.py get_type_flag` of a Signed TYPE).
 #[test]

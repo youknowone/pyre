@@ -1090,8 +1090,8 @@ pub struct FieldDescriptor {
     /// is what makes two reads of one field distinct.
     pub inline_vec: bool,
     /// Which word of an inline aggregate this read loads. `None` is the
-    /// field's own value. `Cap` / `Buf` / `Len` add `vec_layout::probe`'s offset;
-    /// `FatData` / `FatLen` / `FatMeta` / `FatVtable` add
+    /// field's own value. `Cap` / `Buf` / `Len` add `vec_layout::probe`'s
+    /// offset; `FatData` / `FatLen` / `FatMeta` / `FatVtable` add
     /// `fat_ptr_layout::probe`'s offset. The add sits on top of the
     /// field's own offset.
     pub vec_part: Option<VecFieldPart>,
