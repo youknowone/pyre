@@ -21099,6 +21099,9 @@ mod tests {
         let from = pyre_jit_trace::jitcode_runtime::error_from_exc_object_jitcode_index().unwrap();
         let attach = pyre_jit_trace::jitcode_runtime::
             operation_error_attach_tb_access_directly_jitcode_index().unwrap();
+        let normalize =
+            pyre_jit_trace::jitcode_runtime::operation_error_normalize_exception_jitcode_index()
+                .unwrap();
         for &position in &catch_positions[1..] {
             assert_eq!(ops[position - 1].key, "live/");
         }
@@ -21113,10 +21116,14 @@ mod tests {
             attach
         ));
         assert!(
-            ops[catch_positions[3] - 2]
-                .key
-                .starts_with("residual_call_")
+            ops[catch_positions[3] - 2].key.starts_with("inline_call_"),
+            "the catch-arm preamble's third step is an inline_call of operation_error_normalize_exception"
         );
+        assert!(inline_call_names_jitcode(
+            &pyjit.jitcode,
+            &ops[catch_positions[3] - 2],
+            normalize
+        ));
         let catch_index = catch_positions[0];
         assert_eq!(ops[catch_index - 1].key, "live/");
         assert!(
