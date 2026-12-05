@@ -563,7 +563,12 @@ pub unsafe fn record_application_traceback(
         // `w_pytraceback_for_frame`, which collects; the local is not
         // rewritten, so re-read the pin after that constructor — the same
         // address the walker writes back into the in-flight cell.
-        crate::eval::set_in_flight_exception(cell);
+        // A trace keeps the exception in a live box and the blackhole in a
+        // ref register; only a host `PyError` on the native stack needs the
+        // side root.
+        if !majit_metainterp::jit::we_are_jitted() {
+            crate::eval::set_in_flight_exception(cell);
+        }
         // `tb = operror.get_traceback()` — the read that grows the chain
         // marks the previous head's frame, matching `get_traceback`.
         let prev_tb = crate::error::exc_cell_application_traceback(roots.get(cell_slot));
@@ -582,7 +587,9 @@ pub unsafe fn record_application_traceback(
         }
         let cell = roots.get(cell_slot);
         crate::error::set_exc_cell_application_traceback(cell, new_tb);
-        crate::eval::set_in_flight_exception(cell);
+        if !majit_metainterp::jit::we_are_jitted() {
+            crate::eval::set_in_flight_exception(cell);
+        }
     }
     true
 }
