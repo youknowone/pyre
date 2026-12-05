@@ -5441,23 +5441,24 @@ fn new_shadow_graph(code: &CodeObject) -> super::flow::FunctionGraph {
 
 /// The callees of `pyopcode.py PyFrame.handle_bytecode`'s except arm that
 /// the dispatch jitcode inlines: `from_exc_object`, the AccessDirect
-/// `handle_operation_error_attach_tb`, and the `pyerror_to_exc_object`
-/// helper slot.
+/// `handle_operation_error_attach_tb`, and the
+/// `operation_error_normalize_exception` jitcode.
 #[derive(Clone, Copy)]
 struct OperationErrorPreambleFns {
     from_index: usize,
     attach_index: usize,
-    to_fn_idx: u16,
+    normalize_index: usize,
 }
 
 fn resolve_operation_error_preamble_fns(
-    assembler: &mut SSAReprEmitter,
+    _assembler: &mut SSAReprEmitter,
 ) -> Option<OperationErrorPreambleFns> {
     use pyre_jit_trace::jitcode_runtime as rt;
     let from_index = rt::error_from_exc_object_jitcode_index()?;
     let attach_index = rt::operation_error_attach_tb_access_directly_jitcode_index()?;
+    let normalize_index = rt::operation_error_normalize_exception_jitcode_index()?;
     rt::install_global_build_descr_pool();
-    for index in [from_index, attach_index] {
+    for index in [from_index, attach_index, normalize_index] {
         let body = rt::get_runtime_jitcode_by_index(index)?;
         body.startpoints.as_ref()?;
         if body.fnaddr == 0
@@ -5467,20 +5468,10 @@ fn resolve_operation_error_preamble_fns(
             return None;
         }
     }
-    let addr = pyre_jit_trace::runtime_fnaddr_patch::runtime_fnaddr_by_path(
-        "pyre_interpreter::error::pyerror_to_exc_object",
-    )?;
-    if addr == 0 || majit_jitcode::codewriter::call::is_symbolic_fnaddr(addr) {
-        return None;
-    }
-    let to_fn_idx = assembler.add_fn_ptr_with_slot(
-        addr as usize as *const (),
-        slot_for_call_flavor(CallFlavor::Plain),
-    );
     Some(OperationErrorPreambleFns {
         from_index,
         attach_index,
-        to_fn_idx,
+        normalize_index,
     })
 }
 
@@ -5700,7 +5691,6 @@ fn emit_operation_error_preamble(
     offset: i64,
     all_walker_blocks: &mut Vec<SpamBlockRef>,
 ) -> (SpamBlockRef, FrameState, Option<super::flow::Variable>) {
-    use super::flow::{FlowListOfKind, SpaceOperationArg};
     let (_, caught_value) = exception_edge_extravars(ingress_state);
     let (attach, attach_state, carrier_in, attach_lasti) = preamble_continuation(
         graph,
@@ -5752,21 +5742,11 @@ fn emit_operation_error_preamble(
         value_lasti.is_some(),
         all_walker_blocks,
     );
-    let converted = emit_graph_op_with_result(
+    let converted = emit_preamble_inline_ref_call(
         graph,
         &value.block(),
-        "residual_call_r_r",
-        vec![
-            super::flow::Constant::signed(i64::from(fns.to_fn_idx)).into(),
-            SpaceOperationArg::ListOfKind(FlowListOfKind::new(Kind::Ref, vec![carrier2_in.into()])),
-            super::flatten::intern_call_descr_stub(
-                super::flatten::effect_info_for_call_flavor(CallFlavor::Plain),
-                vec![Kind::Ref],
-                Some(Kind::Ref),
-            )
-            .into(),
-        ],
-        Kind::Ref,
+        fns.normalize_index,
+        vec![carrier2_in.into()],
         offset,
     );
     close_preamble_call(
@@ -21285,10 +21265,13 @@ mod tests {
         let from = pyre_jit_trace::jitcode_runtime::error_from_exc_object_jitcode_index().unwrap();
         let attach = pyre_jit_trace::jitcode_runtime::
             operation_error_attach_tb_access_directly_jitcode_index().unwrap();
+        let normalize =
+            pyre_jit_trace::jitcode_runtime::operation_error_normalize_exception_jitcode_index()
+                .unwrap();
         let inline_target = |op: &pyre_jit_trace::jitcode_runtime::DecodedOp| {
             (op.opname == "inline_call_r_r")
                 .then(|| {
-                    [from, attach]
+                    [from, attach, normalize]
                         .into_iter()
                         .find(|&index| inline_call_names_jitcode(&pyjit.jitcode, op, index))
                 })
@@ -21340,14 +21323,14 @@ mod tests {
             .iter()
             .enumerate()
             .skip(attach_index + 1)
-            .find_map(|(index, op)| (op.key == "residual_call_r_r/iRd>r").then_some(index))
-            .expect("attach_tb must flow to pyerror_to_exc_object");
+            .find_map(|(index, op)| (inline_target(op) == Some(normalize)).then_some(index))
+            .expect("attach_tb must flow to operation_error_normalize_exception");
         let guard_class_index = ops
             .iter()
             .enumerate()
             .skip(convert_index + 1)
             .find_map(|(index, op)| op.key.starts_with("guard_class/r>").then_some(index))
-            .expect("pyerror_to_exc_object must rebuild the exception class");
+            .expect("operation_error_normalize_exception must rebuild the exception class");
         let exceptblock_raise_index = ops
             .iter()
             .enumerate()
@@ -25405,7 +25388,7 @@ def f(x):
         for (block, expected) in
             blocks[..3]
                 .iter()
-                .zip(["inline_call_r_r", "inline_call_r_r", "residual_call_r_r"])
+                .zip(["inline_call_r_r", "inline_call_r_r", "inline_call_r_r"])
         {
             let b = block.block();
             let b = b.borrow();

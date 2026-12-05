@@ -763,6 +763,7 @@ static FROM_EXC_OBJECT_JITCODE_INDEX: OnceLock<Option<usize>> = OnceLock::new();
 
 static OPERATION_ERROR_ATTACH_TB_AD_JITCODE_INDEX: OnceLock<Option<usize>> = OnceLock::new();
 static ERROR_FROM_EXC_OBJECT_JITCODE_INDEX: OnceLock<Option<usize>> = OnceLock::new();
+static OPERATION_ERROR_NORMALIZE_JITCODE_INDEX: OnceLock<Option<usize>> = OnceLock::new();
 
 pub fn operation_error_attach_tb_access_directly_jitcode_index() -> Option<usize> {
     *OPERATION_ERROR_ATTACH_TB_AD_JITCODE_INDEX.get_or_init(|| {
@@ -773,6 +774,11 @@ pub fn operation_error_attach_tb_access_directly_jitcode_index() -> Option<usize
 pub fn error_from_exc_object_jitcode_index() -> Option<usize> {
     *ERROR_FROM_EXC_OBJECT_JITCODE_INDEX
         .get_or_init(|| compute_named_jitcode_index("from_exc_object"))
+}
+
+pub fn operation_error_normalize_exception_jitcode_index() -> Option<usize> {
+    *OPERATION_ERROR_NORMALIZE_JITCODE_INDEX
+        .get_or_init(|| compute_named_jitcode_index("operation_error_normalize_exception"))
 }
 /// Generated Regular `executioncontext.py call_trace` graph.
 static CALL_TRACE_JITCODE_INDEX: OnceLock<Option<usize>> = OnceLock::new();

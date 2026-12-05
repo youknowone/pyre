@@ -843,6 +843,11 @@ fn real_main() {
                     "eval",
                     "handle_operation_error_attach_tb",
                 ]),
+                majit_translate::CallPath::from_segments([
+                    "pyre_interpreter",
+                    "error",
+                    "operation_error_normalize_exception",
+                ]),
                 // SET_ADD's `inline_call` target (`flatten.rs
                 // inline_call_targets::SET_ADD`). `pyopcode.py SET_ADD` is
                 // `space.call_method(w_set, 'add', w_value)`; the exact-set
