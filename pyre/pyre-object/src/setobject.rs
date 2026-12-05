@@ -1165,9 +1165,10 @@ unsafe fn key_at_slot<S: AbstractUnwrappedSetStrategy>(
     slot: usize,
 ) -> Option<S::Key> {
     unsafe {
-        (*strategy.storage_ptr(set))
-            .get_slot(slot)
-            .map(|(key, _)| *key)
+        match (*strategy.storage_ptr(set)).slot_key(slot) {
+            Some(key) => Some(*key),
+            None => None,
+        }
     }
 }
 
@@ -5019,7 +5020,7 @@ pub unsafe fn w_set_listview_int(obj: PyObjectRef) -> Option<Vec<i64>> {
     let mut keys = Vec::with_capacity(storage.len());
     let mut slot = crate::rordereddict::ll_dictnext(storage, 0);
     while slot >= 0 {
-        if let Some((key, _)) = storage.get_slot(slot as usize) {
+        if let Some(key) = storage.slot_key(slot as usize) {
             keys.push(*key);
         }
         slot = crate::rordereddict::ll_dictnext(storage, slot as usize + 1);
@@ -5050,7 +5051,7 @@ pub unsafe fn w_set_listview_bytes(
     let mut keys = Vec::with_capacity(storage.len());
     let mut slot = crate::rordereddict::ll_dictnext(storage, 0);
     while slot >= 0 {
-        if let Some((key, _)) = storage.get_slot(slot as usize) {
+        if let Some(key) = storage.slot_key(slot as usize) {
             keys.push(key.0 as *const crate::bytesobject::BytesBlock);
         }
         slot = crate::rordereddict::ll_dictnext(storage, slot as usize + 1);
@@ -5081,7 +5082,7 @@ pub unsafe fn w_set_listview_ascii(
     let mut keys = Vec::with_capacity(storage.len());
     let mut slot = crate::rordereddict::ll_dictnext(storage, 0);
     while slot >= 0 {
-        if let Some((key, _)) = storage.get_slot(slot as usize) {
+        if let Some(key) = storage.slot_key(slot as usize) {
             keys.push(key.0 as *const crate::unicodeobject::UnicodeValueStorage);
         }
         slot = crate::rordereddict::ll_dictnext(storage, slot as usize + 1);
