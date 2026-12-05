@@ -4263,9 +4263,18 @@ fn analyze_pipeline_from_module_paths(
     // body did not lower) and still be the target of a residual call.
     // Decorator attrs live on the funcobj either way (`call.py`
     // `guess_call_kind` / `getcalldescr`).
+    drop(trait_method_overrides);
+    drop(trait_concrete_impl_types);
     apply_harvested_funcobj_hints(&mut call_control, &program.harvested_hints);
     let function_count = program.functions.len();
     drop(std::mem::take(&mut program.functions));
+    // `find_all_graphs` is the RSS high-water. Every `SemanticProgram` table
+    // the BFS still needs was already cloned onto `call_control`. Keep only
+    // `inherited_trait_defaults` for the pipeline snapshot after
+    // `make_jitcodes`; drop the rest so the BFS does not sit on a second copy
+    // of `struct_fields` / layouts / ids.
+    let inherited_trait_defaults = std::mem::take(&mut program.inherited_trait_defaults);
+    drop(program);
 
     // RPython: setup_jitdriver(jitdriver_sd) — register every explicit
     // portal and its green/red layout. Portal binding and graph discovery
@@ -4676,7 +4685,7 @@ fn analyze_pipeline_from_module_paths(
         }
         pipeline.jitcode_alias_paths = alias_groups;
     }
-    pipeline.inherited_trait_defaults = program.inherited_trait_defaults.clone();
+    pipeline.inherited_trait_defaults = inherited_trait_defaults;
     pipeline.insns = insns;
     pipeline.descrs = descrs;
     // Snapshotted in `make_jitcodes` from the assembler's shared `all_liveness`
