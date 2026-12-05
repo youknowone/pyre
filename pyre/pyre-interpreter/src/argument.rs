@@ -713,21 +713,11 @@ pub fn combine_starstarargs_wrapped(
 /// `combine_starargs_wrapped` / `combine_starstarargs_wrapped`
 /// in-place, matching the upstream constructor flow.
 ///
-/// TODO(justified): PyPy stores RPython list
-/// references — the same mutable list object can be aliased between
-/// the caller's `args` and `Arguments.arguments_w`.  Pyre owns
-/// `Vec<PyObjectRef>` and clones at construction.  Rust's borrow
-/// checker forbids `replace_arguments` (argument.py) and
-/// `_combine_starargs_wrapped` (argument.py) from building a
-/// new `Arguments` that aliases `&self.arguments_w` while the
-/// existing instance still holds a `&mut` to it.  Wrapping in
-/// `Rc<RefCell<Vec<PyObjectRef>>>` would restore the alias shape
-/// but adds runtime refcount + per-access borrow check overhead and
-/// would diverge from pyre's owned-Vec convention used elsewhere
-/// (`PyFrame.locals_w`, `Signature.argnames`, etc.).  Functional
-/// consequence is identical — PyPy's call paths consume `Arguments`
-/// before mutating the source, so post-construction mutations to
-/// either side never propagate either way.
+/// Representation debt: PyPy's `Arguments.__init__` keeps references to
+/// fixed-size RPython lists. This port still uses owned native Vec headers;
+/// `new` consumes the caller's lists, while slice-based convenience wrappers
+/// clone them. Convergence requires the shared fixed-size GC-list representation
+/// selected by `make_sure_not_resized`, including aliasing and moving-GC roots.
 pub struct Arguments {
     /// argument.py:36 `self.arguments_w = args_w`.
     pub arguments_w: Vec<PyObjectRef>,
@@ -783,8 +773,8 @@ impl Arguments {
     ///
     /// `space` is implicit in pyre (carried by call sites).
     /// `_combine_wrapped(w_stararg, w_starstararg, w_function)` runs
-    /// the star expansion in-place against the freshly-cloned Vec
-    /// storage so that `Arguments::new(.., w_stararg=Some(w), ..)`
+    /// the star expansion in-place against the owned list storage so that
+    /// `Arguments::new(.., w_stararg=Some(w), ..)`
     /// behaves like PyPy's `Arguments(space, args_w, ..., w_stararg=w)`
     /// constructor (the helpers it depends on — `space.fixedview`,
     /// `space.view_as_kwargs`, `space.unpackiterable`,
@@ -793,16 +783,16 @@ impl Arguments {
     /// the helpers when the star expansion fails (e.g. non-iterable
     /// `*` arg).
     pub fn new(
-        args_w: &[PyObjectRef],
-        keyword_names_w: Option<&[PyObjectRef]>,
-        keywords_w: Option<&[PyObjectRef]>,
+        args_w: Vec<PyObjectRef>,
+        keyword_names_w: Option<Vec<PyObjectRef>>,
+        keywords_w: Option<Vec<PyObjectRef>>,
         w_stararg: Option<PyObjectRef>,
         w_starstararg: Option<PyObjectRef>,
         methodcall: bool,
         w_function: Option<PyObjectRef>,
     ) -> Result<Self, crate::PyError> {
         // argument.py:40-44 — keyword_names_w / keywords_w invariant.
-        if let (Some(names), Some(values)) = (keyword_names_w, keywords_w) {
+        if let (Some(names), Some(values)) = (&keyword_names_w, &keywords_w) {
             debug_assert_eq!(names.len(), values.len());
         } else {
             debug_assert!(
@@ -810,24 +800,27 @@ impl Arguments {
                 "keyword_names_w and keywords_w must agree on Some/None"
             );
         }
+        // argument.py `Arguments.__init__` stores its lists directly.
+        // `PyFrame::make_arguments` already owns the list from `peekvalues`.
+        let jit_few_keywords = match &keyword_names_w {
+            None => true,
+            Some(names) => majit_rlib::jit::isconstant(&names.len()),
+        };
         let mut arguments = Self {
-            arguments_w: args_w.to_vec(),
-            keyword_names_w: keyword_names_w.map(|s| s.to_vec()),
-            keywords_w: keywords_w.map(|s| s.to_vec()),
+            arguments_w: args_w,
+            keyword_names_w,
+            keywords_w,
             // argument.py `__init__` writes `_jit_few_keywords` after
             // `_combine_wrapped`; seed the same formula so the field is
             // defined before that helper runs.
-            jit_few_keywords: match keyword_names_w {
-                None => true,
-                Some(names) => majit_rlib::jit::isconstant(&names.len()),
-            },
+            jit_few_keywords,
             methodcall,
         };
         let w_function = w_function.unwrap_or(pyre_object::PY_NULL);
         arguments._combine_wrapped(w_stararg, w_starstararg, w_function)?;
-        // argument.py — recompute after `_combine_wrapped`, since
-        // that helper may have grown `keyword_names_w`.
-        arguments.jit_few_keywords = match arguments.keyword_names_w.as_deref() {
+        // `_combine_wrapped` may grow `keyword_names_w`; recompute
+        // `_jit_few_keywords` as `None or jit.isconstant(len(...))`.
+        arguments.jit_few_keywords = match &arguments.keyword_names_w {
             None => true,
             Some(names) => majit_rlib::jit::isconstant(&names.len()),
         };
@@ -854,6 +847,11 @@ impl Arguments {
         w_starstararg: Option<PyObjectRef>,
         w_function: PyObjectRef,
     ) -> Result<(), crate::PyError> {
+        // argument.py `_combine_wrapped`: without either star, neither
+        // arm runs Python and the native shadow-stack bracket is unnecessary.
+        if w_stararg.is_none() && w_starstararg.is_none() {
+            return Ok(());
+        }
         // Unpacking `*` runs Python, so the mapping the `**` arm has yet to
         // read, the callable and the positional words the first arm leaves in
         // `arguments_w` are published here and read back where the second arm
@@ -902,7 +900,7 @@ impl Arguments {
     /// star args to unpack.
     #[inline]
     pub fn positional_only(args_w: &[PyObjectRef]) -> Self {
-        Self::new(args_w, None, None, None, None, false, None)
+        Self::new(args_w.to_vec(), None, None, None, None, false, None)
             .expect("positional_only cannot fail without star args")
     }
 
@@ -924,9 +922,9 @@ impl Arguments {
         keywords_w: &[PyObjectRef],
     ) -> Self {
         Self::new(
-            args_w,
-            Some(keyword_names_w),
-            Some(keywords_w),
+            args_w.to_vec(),
+            Some(keyword_names_w.to_vec()),
+            Some(keywords_w.to_vec()),
             None,
             None,
             false,
@@ -948,9 +946,9 @@ impl Arguments {
         methodcall: bool,
     ) -> Self {
         Self::new(
-            args_w,
-            keyword_names_w,
-            keywords_w,
+            args_w.to_vec(),
+            keyword_names_w.map(|names| names.to_vec()),
+            keywords_w.map(|values| values.to_vec()),
             None,
             None,
             methodcall,
@@ -1063,15 +1061,14 @@ impl Arguments {
         let _roots = pyre_object::gc_roots::push_roots();
         let args_n = self.arguments_w.len();
         let args_base = pyre_object::gc_roots::publish_roots(&self.arguments_w);
-        let (names_n, names_base, values_base) =
-            match (self.keyword_names_w.as_deref(), self.keywords_w.as_deref()) {
-                (Some(names), Some(values)) => {
-                    let names_base = pyre_object::gc_roots::publish_roots(names);
-                    let values_base = pyre_object::gc_roots::publish_roots(values);
-                    (names.len(), Some(names_base), Some(values_base))
-                }
-                _ => (0, None, None),
-            };
+        let (names_n, names_base, values_base) = match (&self.keyword_names_w, &self.keywords_w) {
+            (Some(names), Some(values)) => {
+                let names_base = pyre_object::gc_roots::publish_roots(names);
+                let values_base = pyre_object::gc_roots::publish_roots(values);
+                (names.len(), Some(names_base), Some(values_base))
+            }
+            _ => (0, None, None),
+        };
         pyre_object::gc_roots::normalize_roots(args_base, args_n);
         if let (Some(names_base), Some(values_base)) = (names_base, values_base) {
             pyre_object::gc_roots::normalize_roots(names_base, names_n);
@@ -1132,7 +1129,7 @@ impl Arguments {
             arguments_w: args_w,
             // argument.py `replace_arguments` builds a new `Arguments`
             // through `__init__`, which recomputes `_jit_few_keywords`.
-            jit_few_keywords: match keyword_names_w.as_deref() {
+            jit_few_keywords: match &keyword_names_w {
                 None => true,
                 Some(names) => majit_rlib::jit::isconstant(&names.len()),
             },
@@ -1192,10 +1189,9 @@ impl Arguments {
 
         // argument.py:191-201 — put `w_firstarg` into the scope.
         let mut upfront: usize = 0;
-        // PyPy can prepend `[w_firstarg] + args_w` (line 201) when the
-        // callee shape is `def meth(*args)` and a method-call adds
-        // `self`; pyre clones into a Vec for that rare path.
-        let mut args_w_owned: Option<Vec<PyObjectRef>> = None;
+        // `Arguments._match_signature` `w_firstarg` fall-back keeps the prepend in a Vec so
+        // `&Vec` / `&self.arguments_w` coerce through `vec::Vec::deref`.
+        let mut args_w_owned = Vec::new();
         let args_w: &[PyObjectRef] = if !w_firstarg.is_null() {
             if co_argcount > 0 {
                 scope_w[0] = w_firstarg;
@@ -1203,11 +1199,10 @@ impl Arguments {
                 &self.arguments_w
             } else {
                 // argument.py:198-201 fall-back.
-                let mut v = Vec::with_capacity(self.arguments_w.len() + 1);
-                v.push(w_firstarg);
-                v.extend_from_slice(&self.arguments_w);
-                args_w_owned = Some(v);
-                args_w_owned.as_deref().unwrap()
+                args_w_owned.reserve(self.arguments_w.len() + 1);
+                args_w_owned.push(w_firstarg);
+                args_w_owned.extend_from_slice(&self.arguments_w);
+                &args_w_owned
             }
         } else {
             &self.arguments_w
@@ -1216,8 +1211,10 @@ impl Arguments {
         let avail = num_args + upfront;
 
         // argument.py:206-209 — kwds count.
-        let keyword_names_w: Option<&[PyObjectRef]> = self.keyword_names_w.as_deref();
-        let num_kwds = keyword_names_w.map(|k| k.len()).unwrap_or(0);
+        let num_kwds = match &self.keyword_names_w {
+            Some(names) => names.len(),
+            None => 0,
+        };
 
         // argument.py — positional copy.
         let mut input_argcount = upfront;
@@ -1235,15 +1232,24 @@ impl Arguments {
         // `normalize_roots` runs once
         // (`ShadowStackFrameworkGCTransformer.push_roots`).
         let _roots = pyre_object::gc_roots::push_roots();
-        let keywords_w = self.keywords_w.as_deref().unwrap_or(&[]);
-        let names_w = self.keyword_names_w.as_deref().unwrap_or(&[]);
+        let keywords_len = match &self.keywords_w {
+            Some(values) => values.len(),
+            None => 0,
+        };
+        let names_len = match &self.keyword_names_w {
+            Some(names) => names.len(),
+            None => 0,
+        };
         let defaults_slice = defaults_w.unwrap_or_default();
-        let mut live = Vec::with_capacity(
-            1 + keywords_w.len() + names_w.len() + args_w.len() + defaults_slice.len(),
-        );
+        let mut live =
+            Vec::with_capacity(1 + keywords_len + names_len + args_w.len() + defaults_slice.len());
         live.push(w_kw_defs);
-        live.extend_from_slice(keywords_w);
-        live.extend_from_slice(names_w);
+        if let Some(values) = &self.keywords_w {
+            live.extend_from_slice(values);
+        }
+        if let Some(names) = &self.keyword_names_w {
+            live.extend_from_slice(names);
+        }
         live.extend_from_slice(args_w);
         live.extend_from_slice(defaults_slice);
         let kw_defs_slot = pyre_object::gc_roots::publish_roots(&live);
@@ -1261,8 +1267,8 @@ impl Arguments {
         );
         let w_kw_defs = pyre_object::gc_roots::shadow_stack_get(kw_defs_slot);
         let keywords_base = kw_defs_slot + 1;
-        let names_base = keywords_base + keywords_w.len();
-        let args_base = names_base + names_w.len();
+        let names_base = keywords_base + keywords_len;
+        let args_base = names_base + names_len;
         let defaults_base = args_base + args_w.len();
         let kwds_slot = scope_base + scope_w.len();
         // `_match_signature` assigns `scope_w[i]`. The shadow slot is that
@@ -1310,14 +1316,13 @@ impl Arguments {
 
         // argument.py:244-271 — keyword arg matching.
         let mut num_remainingkwds: usize = 0;
-        let keywords_w: Option<&[PyObjectRef]> = self.keywords_w.as_deref();
         let mut kwds_mapping: Option<Vec<isize>> = None;
         if num_kwds > 0 {
             // argument.py — pre-init `kwds_mapping[i] = -1`.
             let mapping_len = co_argcount + co_kwonlyargcount - input_argcount;
             let mut mapping = vec![-1isize; mapping_len];
             // argument.py:259-262 — match keyword names to argnames.
-            let names_w: Vec<PyObjectRef> = (0..keyword_names_w.unwrap().len())
+            let names_w: Vec<PyObjectRef> = (0..num_kwds)
                 .map(|i| pyre_object::gc_roots::shadow_stack_get(names_base + i))
                 .collect();
             num_remainingkwds = match_keywords(
@@ -1335,7 +1340,7 @@ impl Arguments {
                     // The helper pins whatever slice it is handed, so it takes
                     // the published words rather than the ones the vector has
                     // been holding since the two allocations above.
-                    let values_w: Vec<PyObjectRef> = (0..keywords_w.unwrap().len())
+                    let values_w: Vec<PyObjectRef> = (0..keywords_len)
                         .map(|i| pyre_object::gc_roots::shadow_stack_get(keywords_base + i))
                         .collect();
                     collect_keyword_args(
@@ -1650,7 +1655,7 @@ impl Arguments {
         w_args: Option<PyObjectRef>,
         w_kwds: Option<PyObjectRef>,
     ) -> Result<Self, crate::PyError> {
-        Self::new(&[], None, None, w_args, w_kwds, false, None)
+        Self::new(Vec::new(), None, None, w_args, w_kwds, false, None)
     }
 
     /// pypy/interpreter/argument.py `topacked`.
@@ -2625,7 +2630,7 @@ mod tests {
         let pos = [pyre_object::w_int_new(1)];
         let stararg =
             pyre_object::w_list_new(vec![pyre_object::w_int_new(2), pyre_object::w_int_new(3)]);
-        let arguments = Arguments::new(&pos, None, None, Some(stararg), None, false, None)
+        let arguments = Arguments::new(pos.to_vec(), None, None, Some(stararg), None, false, None)
             .expect("star expansion should succeed");
         assert_eq!(arguments.arguments_w.len(), 3);
         unsafe {
@@ -2646,7 +2651,7 @@ mod tests {
         unsafe {
             pyre_object::w_dict_setitem_str(dict, "k", pyre_object::w_int_new(99));
         }
-        let arguments = Arguments::new(&pos, None, None, None, Some(dict), false, None)
+        let arguments = Arguments::new(pos.to_vec(), None, None, None, Some(dict), false, None)
             .expect("starstar expansion should succeed");
         assert_eq!(arguments.arguments_w.len(), 1);
         let names = arguments.keyword_names_w.expect("kwargs should be Some");

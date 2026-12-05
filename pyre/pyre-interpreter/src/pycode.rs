@@ -4487,28 +4487,30 @@ pub unsafe fn w_code_frame_stores_global(obj: PyObjectRef, w_globals: PyObjectRe
         // before the publication, so a collection that observes the new child
         // through this slot finds the slot already remembered. A lost race
         // leaves only a conservative barrier behind.
-        let rooted =
-            publish_code_slot_store_rooting(roots.get(root_base), &[roots.get(root_base + 1)]);
-        let obj = rooted.owner();
+        // `obj` and `w_globals` are already published on `roots`; a second
+        // bracket here is what `shadow_stack_erase` refuses (nested Open whose
+        // scope escapes in `RootedSlotStore`). Read both back after the barrier.
+        publish_code_slot_store(roots.get(root_base));
+        let obj = roots.get(root_base);
         let code = obj as *mut PyCode;
-        let w_globals = rooted.get(0);
+        let w_globals = roots.get(root_base + 1);
         // `rclass.py hook_setfield` ahead of the store to `pycode.py`
         // `"w_globals?"`. The null check, the sweep and the store share the
         // watcher lock. A lost race must not sweep the winner's watcher.
-        match unsafe {
+        let previous = unsafe {
             pyre_object::quasiimmut::publish_quasi_immut_cas(
-                &(*code).mutate_w_globals,
-                std::ptr::addr_of_mut!((*code).w_globals),
+                obj,
+                core::mem::offset_of!(PyCode, mutate_w_globals),
+                core::mem::offset_of!(PyCode, w_globals),
                 pyre_object::PY_NULL,
                 w_globals,
             )
-        } {
-            Ok(()) => {
-                register_w_globals_stamped_code(obj);
-                return false;
-            }
-            Err(winner) => published = winner,
+        };
+        if previous.is_null() {
+            register_w_globals_stamped_code(obj);
+            return false;
         }
+        published = previous;
     }
     let w_globals = roots.get(root_base + 1);
     !std::ptr::eq(published, w_globals)
