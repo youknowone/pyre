@@ -14177,10 +14177,7 @@ pub(in crate::front::mir) fn object_pointer_slice_list_root(
     };
     let pointee = strip_ty_indirections(pointee, llbc)?;
     let item = pointee.get("Slice")?.as_array()?.first()?;
-    let item = strip_ty_indirections(item, llbc)?;
-    let root = raw_ptr_pointee_class_root(item, llbc)
-        .or_else(|| adt_node_class_root_identity(item, llbc, no_tombstoned_leaves()))?;
-    Some(format!("[{root}]"))
+    object_pointer_slice_item_list_root(item, llbc)
 }
 
 /// List spelling of a shared / const object-pointer slice, including
@@ -14198,7 +14195,24 @@ pub(in crate::front::mir) fn object_pointer_gcarray_list_root(
     }
     let node = tyref_node(ty, llbc).and_then(|node| strip_ty_indirections(node, llbc))?;
     let item = node.get("Slice")?.as_array()?.first()?;
+    object_pointer_slice_item_list_root(item, llbc)
+}
+
+/// Element list root of a slice item node.
+///
+/// Call sites may name a `type T = *mut Class` alias at the item, or a
+/// `TraitType` projection (`H::Value`) whose unique impl binds that
+/// alias. Peel the alias and follow [`trait_assoc_projection_target`]
+/// so the `RawPtr` is visible. The class is the pointee's own leaf
+/// (`bookkeeper.py` `getuniqueclassdef`), matching
+/// [`object_stored_ptr_class_root`].
+fn object_pointer_slice_item_list_root(item: &serde_json::Value, llbc: &Llbc) -> Option<String> {
     let item = strip_ty_indirections(item, llbc)?;
+    let item = type_node_peel_aliases(item, llbc)?;
+    if let Some(bound) = trait_assoc_projection_target(item, llbc) {
+        let bound = tyref_node(&bound, llbc)?;
+        return object_pointer_slice_item_list_root(bound, llbc);
+    }
     let root = raw_ptr_pointee_class_root(item, llbc)
         .or_else(|| adt_node_class_root_identity(item, llbc, no_tombstoned_leaves()))?;
     Some(format!("[{root}]"))

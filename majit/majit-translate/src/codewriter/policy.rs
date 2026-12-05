@@ -1185,6 +1185,51 @@ mod tests {
         assert!(!contains_unsupported_variable_type(&g, true, true, true));
     }
 
+    /// A pop_n-like helper: native Vec header words are integers
+    /// (`rrustvec.rs` `rust_vec_lltype`, raw Ptr); the Shared slice dest
+    /// is the length-prefixed object GcArray (GC Ptr, kind ref). Both
+    /// `getkind` (`history.py`) and `look_inside_graph` accept them.
+    #[test]
+    fn pop_n_like_vec_locals_are_look_inside_candidates() {
+        use crate::model::{ConcreteType, try_getkind};
+        use crate::translator::rtyper::lltypesystem::lltype::{
+            Array, GCREF, LowLevelType, Ptr, PtrTarget,
+        };
+        use crate::translator::rtyper::rrustvec::rust_vec_lltype;
+
+        let header = rust_vec_lltype(&*GCREF);
+        assert_eq!(
+            try_getkind(&header, true, true, true),
+            Ok(ConcreteType::Signed),
+            "native Vec header is a raw Ptr, kind int"
+        );
+        let list = LowLevelType::Ptr(Box::new(Ptr {
+            TO: PtrTarget::Array(Array::gc((*GCREF).clone())),
+        }));
+        assert_eq!(
+            try_getkind(&list, true, true, true),
+            Ok(ConcreteType::GcRef),
+            "object GcArray list is a GC Ptr, kind ref"
+        );
+
+        let mut g = FunctionGraph::new("pop_n_like");
+        let items = crate::flowspace::model::Variable::named("items");
+        items.set_concretetype(Some(header));
+        g.block_mut(g.startblock).inputargs.push(items);
+        let dest = crate::flowspace::model::Variable::named("dest");
+        dest.set_concretetype(Some(list));
+        g.block_mut(g.startblock).inputargs.push(dest);
+        assert!(
+            !contains_unsupported_variable_type(&g, true, true, true),
+            "pop_n-like Vec header and list dest must be getkind-able"
+        );
+        let mut policy = DefaultJitPolicy::new();
+        assert!(
+            policy.look_inside_graph(&g),
+            "pop_n-like helper graph is a look-inside candidate"
+        );
+    }
+
     /// `getkind` on a 128-bit concretetype raises. The policy residualizes
     /// the graph instead of panicking.
     #[test]

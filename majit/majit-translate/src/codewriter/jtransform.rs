@@ -11293,6 +11293,32 @@ impl<'a> Transformer<'a> {
         // Leaving it as `getfield` asks the assembler for `getfield_raw_r`,
         // which `rewrite_op_getfield` refuses. A GC container keeps the
         // value read; an interior pointer there is the refusal above.
+        //
+        // Field-only `InteriorPtrRepr` (`rptr.py` `numitemoffsets == 0`,
+        // `lowleveltype = parentptrtype`): a GC `Vec` / `Option<Vec>`
+        // header is the in-object words. A whole-field Ref getfield would
+        // intern the niched cap word as GCREF (`None` is `usize::MAX`)
+        // and later `getfield_gc_i` would use that sentinel as a base.
+        // Cap/Buf/Len already name the words; this result is the parent.
+        // `Option::Some.__pos_0` is the tagged JIT-local payload, not the
+        // in-parent header (`views.rs` `is_gc_parent_inline_vec_field`).
+        if field.owner_declared_gc == Some(true)
+            && field.inline_vec
+            && field.vec_part.is_none()
+            && !field.taken_by_address
+            && matches!(ty, ValueType::Ref(_))
+            && !field.owner_root.as_deref().is_some_and(|owner| {
+                owner.rsplit("::").next() == Some("Some")
+                    && (owner.contains("option::Option")
+                        || owner.contains("::Option")
+                        || owner.contains("Option<"))
+            })
+        {
+            let OpKind::FieldRead { base, .. } = &op.kind else {
+                unreachable!("rewrite_op_getfield called on non-FieldRead op")
+            };
+            return RewriteResult::Identity(base.clone());
+        }
         let cc = self.callcontrol.as_deref();
         let word_offset = if inline_aggregate_offset(field, cc).is_none() {
             inline_struct_field_offset(field, cc)
@@ -14122,7 +14148,7 @@ impl<'a> Transformer<'a> {
         }
         // RPython: guess_call_kind(op) → dispatch to handle_*_call;
         if self.callcontrol.is_some() {
-            let kind = self.callcontrol.as_mut().unwrap().guess_call_kind(op);
+            let kind = self.callcontrol.as_ref().unwrap().guess_call_kind(op);
             return match kind {
                 crate::call::CallKind::Regular => {
                     // RPython call.py:230: the call result must have the same
@@ -17157,8 +17183,12 @@ impl<'a> Transformer<'a> {
         // qualified key (in `call.rs`) and leaves the shell body-less in
         // `drain_pending_graphs`.
         let jitcode = if let Some(cc) = self.callcontrol.as_mut() {
+            // `jtransform.py handle_regular_call`: `get_jitcode(targetgraph)`
+            // where `targetgraph` is `graphs_from` / `funcobj.graph`.
             let path = cc
-                .target_to_path(target)
+                .graphs_from(op)
+                .and_then(|graphs| graphs.into_iter().next())
+                .or_else(|| cc.target_to_path(target))
                 .unwrap_or_else(|| target_to_call_path(target));
             crate::jitcode::JitCodeHandle::new(cc.get_jitcode(&path))
         } else {
@@ -52464,6 +52494,80 @@ mod tests {
                 })
             }),
             "a GC tuple Ref store must stay a FieldWrite"
+        );
+    }
+
+    /// `Arguments::new` `if let (Some, Some) = (&keyword_names_w, &keywords_w)`
+    /// builds `Tuple<Option<Vec>, Option<Vec>>`. UNSIGNED cap intern made
+    /// that Tuple RAW; POINTER intern keeps `setfield_gc_r`
+    /// (`rtuple.py` `GcStruct`).
+    #[test]
+    fn rewrite_op_setfield_gc_option_vec_tuple_ref_is_kept() {
+        use crate::call::CallControl;
+
+        let owner = "Tuple<option::Option<Vec<*mut PyObject>>,option::Option<Vec<*mut PyObject>>>";
+        let mut cc = CallControl::new();
+        let empty = std::collections::HashSet::new();
+        let sizes = std::collections::HashMap::new();
+        let aligns = std::collections::HashMap::new();
+        let ranks = std::collections::HashMap::new();
+        let nested = std::collections::HashMap::new();
+        let layout = crate::call::StructLayout::from_type_strings(
+            &[
+                (
+                    "__pos_0".into(),
+                    "option::Option<Vec<*mut PyObject>>".into(),
+                ),
+                (
+                    "__pos_1".into(),
+                    "option::Option<Vec<*mut PyObject>>".into(),
+                ),
+            ],
+            &empty,
+            &sizes,
+            &aligns,
+            &ranks,
+            &empty,
+            &nested,
+        );
+        let owner_id = majit_ir::descr::StructId::from_canonical(owner);
+        cc.set_struct_layout(owner_id, layout);
+        let mut graph = FunctionGraph::new("option_vec_tuple_store");
+        let bb = graph.startblock;
+        let base =
+            graph.alloc_value_var_with_type(crate::codewriter::type_state::ConcreteType::GcRef);
+        graph.block_mut(bb).inputargs.push(base.clone());
+        let value =
+            graph.alloc_value_var_with_type(crate::codewriter::type_state::ConcreteType::GcRef);
+        graph.block_mut(bb).inputargs.push(value.clone());
+        graph.push_op_var(
+            bb,
+            OpKind::FieldWrite {
+                base,
+                field: crate::model::FieldDescriptor::new("__pos_0", Some(owner.into())),
+                value: LinkArg::Value(value),
+                ty: ValueType::Ref(None),
+            },
+            false,
+        );
+        let transformed = Transformer::new(&GraphTransformConfig::default())
+            .with_callcontrol(&mut cc)
+            .transform(&graph);
+        assert!(
+            transformed.graph.blocks.iter().all(|block| {
+                block
+                    .operations
+                    .iter()
+                    .all(|op| !matches!(op.kind, OpKind::Abort { .. }))
+            }),
+            "a Tuple of Option<Vec> Ref store must not abort: {:?}",
+            transformed
+                .graph
+                .blocks
+                .iter()
+                .flat_map(|block| block.operations.iter())
+                .map(|op| op.kind.clone())
+                .collect::<Vec<_>>()
         );
     }
 

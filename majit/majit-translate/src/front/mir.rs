@@ -13722,6 +13722,8 @@ fn lower_unstructured_body(
         // base defined only in a predecessor. Thread once every edge exists.
         // Doing so earlier leaves a later edge short one link arg
         // (`simplify.py` `len(link.args) == len(link.target.inputargs)`).
+        lo.finish_gc_header_views()?;
+        crate::model::thread_undefined_op_operands(&mut lo.graph);
         lo.graph.thread_undefined_field_bases();
         // `flowcontext.py` `fixeggblocks`, once the body is a finished graph.
         lo.graph.fixeggblocks();

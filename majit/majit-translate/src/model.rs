@@ -989,8 +989,8 @@ pub struct FieldDescriptor {
     /// is what makes two reads of one field distinct.
     pub inline_vec: bool,
     /// Which word of an inline aggregate this read loads. `None` is the
-    /// field's own value. `Buf` / `Len` add `vec_layout::probe`'s offset;
-    /// `FatData` / `FatLen` / `FatMeta` / `FatVtable` add
+    /// field's own value. `Cap` / `Buf` / `Len` add `vec_layout::probe`'s
+    /// offset; `FatData` / `FatLen` / `FatMeta` / `FatVtable` add
     /// `fat_ptr_layout::probe`'s offset. The add sits on top of the
     /// field's own offset.
     pub vec_part: Option<VecFieldPart>,
@@ -1021,13 +1021,14 @@ pub struct FieldDescriptor {
 
 /// One word of an inline aggregate the field read does not load whole.
 ///
-/// `Buf` / `Len` are `alloc::vec::Vec<T>` (`vec_layout`). `FatData` /
-/// `FatLen` are the two words of `Box<[T]>` (`fat_ptr_layout`).
-/// `FatMeta` is the metadata word of `&dyn Trait` typed as Int (the
-/// vtable pointer as `GetfieldGcI`); `FatVtable` is that same slot typed
-/// as a pointer. Slice `FatLen` stays `len(getattr)` (`ListRepr.rtype_len`);
-/// dyn `FatMeta` is `getitem` of `two_word_fat_struct` (`rtuple.py`
-/// `rtype_getitem`).
+/// `Cap` / `Buf` / `Len` are `alloc::vec::Vec<T>` (`vec_layout`). `Cap`
+/// is word 0 of a native header, including the `Option<Vec<one-word>>`
+/// niche (`host_tag.rs`). `FatData` / `FatLen` are the two words of
+/// `Box<[T]>` (`fat_ptr_layout`). `FatMeta` is the metadata word of
+/// `&dyn Trait` typed as Int (the vtable pointer as `GetfieldGcI`);
+/// `FatVtable` is that same slot typed as a pointer. Slice `FatLen`
+/// stays `len(getattr)` (`ListRepr.rtype_len`); dyn `FatMeta` is
+/// `getitem` of `two_word_fat_struct` (`rtuple.py` `rtype_getitem`).
 ///
 /// `HostNicheWord` is the first word of a host-niche string-option field
 /// (`Option<Cow<str>>`): the annotator sees `getattr` + `is None`, and
@@ -1043,6 +1044,7 @@ pub enum VecFieldPart {
     FatMeta,
     FatVtable,
     HostNicheWord,
+    Cap,
 }
 
 impl PartialEq for FieldDescriptor {

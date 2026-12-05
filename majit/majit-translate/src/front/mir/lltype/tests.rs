@@ -57,11 +57,11 @@ use crate::front::mir::tests::{
     call_leafs, code_struct, empty_generics, empty_llbc, fixture_item_meta, fixture_llbc,
     fixture_span, fixture_ty, graph_ops, i64_field, i64_ty, ident_path, interior_c_struct,
     interior_i64, interior_meta, item_meta_json, kwargs_unerase_cast_llbc, kwargs_unerase_ptr_tys,
-    llbc_with_trait_impls, llbc_with_types, mut_ref_value_field, mut_u8_ty_json, named_adt,
-    opaque_type_decl, option_adt_node, option_adt_node_from_types, option_enum, option_int_arg,
-    option_shared_ref, range_contains_fixture, result_adt_node, result_enum, span_json,
-    struct_decl, trait_clone_call_fixture, trait_clone_kind_payload, transparent_layout,
-    type_decl_alias, type_decl_c_struct, type_decl_meta, type_decl_struct,
+    llbc_with_trait_impls, llbc_with_types, llbc_with_types_impls, mut_ref_value_field,
+    mut_u8_ty_json, named_adt, opaque_type_decl, option_adt_node, option_adt_node_from_types,
+    option_enum, option_int_arg, option_shared_ref, range_contains_fixture, result_adt_node,
+    result_enum, span_json, struct_decl, trait_clone_call_fixture, trait_clone_kind_payload,
+    transparent_layout, type_decl_alias, type_decl_c_struct, type_decl_meta, type_decl_struct,
     tyref_to_attr_value_type, unit_fn_ptr, usize_ty, vec_decl_json, vec_of, vec_type_decls,
     vec_usize_ty_json, window_const_slice_ptr, window_empty_generics, window_llbc, window_local,
     window_meta, window_mut_slice, window_opaque_fun, window_place, window_shared_slice,
@@ -7720,6 +7720,113 @@ fn object_pointer_slice_names_its_element_list() {
     assert_eq!(
         object_pointer_slice_list_root(&raw, &llbc).as_deref(),
         Some("[PyObject]")
+    );
+}
+
+/// Shared `&items` after a pop_n-like helper: Charon keeps
+/// `type T = *mut Class` as an Adt of the alias, not a top-level
+/// RawPtr. list_root peels that alias the same way
+/// `object_stored_ptr_class_root` does, so the dest is a candidate
+/// `[Class]` ListDef (`FixedSizeListRepr`).
+#[test]
+fn object_pointer_alias_slice_names_its_element_list() {
+    use super::{object_pointer_gcarray_list_root, object_pointer_slice_list_root};
+
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![
+            type_decl_struct(0, &["pyobject", "PyObject"], vec![]),
+            type_decl_alias(
+                1,
+                &["pyobject", "PyObjectRef"],
+                serde_json::json!({"RawPtr": [adt_node(0), "Mut"]}),
+            ),
+        ],
+        vec![],
+    );
+    let alias_item = adt_node(1);
+    let slice = TyRef::Other(
+        serde_json::json!({
+            "Ref": ["_", {"Slice": [alias_item.clone(), null]}, "Shared"]
+        })
+        .into(),
+    );
+    assert_eq!(
+        object_pointer_slice_list_root(&slice, &llbc).as_deref(),
+        Some("[PyObject]"),
+        "Shared &[alias] dest names the pointee list"
+    );
+    let raw = TyRef::Other(
+        serde_json::json!({
+            "RawPtr": [{"Slice": [alias_item.clone(), null]}, "Const"]
+        })
+        .into(),
+    );
+    assert_eq!(
+        object_pointer_slice_list_root(&raw, &llbc).as_deref(),
+        Some("[PyObject]"),
+        "*const [alias] dest names the pointee list"
+    );
+    let bare = TyRef::Other(serde_json::json!({"Slice": [alias_item, null]}).into());
+    assert_eq!(
+        object_pointer_gcarray_list_root(&bare, &llbc).as_deref(),
+        Some("[PyObject]"),
+        "bare [alias] Option payload names the pointee list"
+    );
+}
+
+/// Shared `&items` of a pop_n-like helper whose item is `H::Value`
+/// (`TraitType` of the unique `SharedOpcodeHandler` impl). The dest
+/// AST prints `*mut Class` through `resolve_trait_assoc_type`; list_root
+/// follows the same unique-impl binding so the dest is `[Class]`.
+#[test]
+fn object_pointer_trait_assoc_slice_names_its_element_list() {
+    use super::object_pointer_slice_list_root;
+
+    let binding = serde_json::json!({"RawPtr": [adt_node(0), "Mut"]});
+    let impl_row = serde_json::json!({
+        "impl_trait": {"id": 0, "generics": {"types": [adt_node(0)]}},
+        "types": [{
+            "kind": {"TraitType": [0, 0]},
+            "skip_binder": {"value": binding}
+        }],
+        "implied_trait_refs": []
+    });
+    let llbc = llbc_with_types_impls(
+        "fixture",
+        vec![type_decl_struct(0, &["pyobject", "PyObject"], vec![])],
+        vec![],
+        vec![impl_row],
+    );
+    let clause = serde_json::json!({
+        "kind": {"Clause": [{"Bound": [0, 0]}, {"regions": []}]},
+        "trait_decl_ref": {
+            "id": 0,
+            "generics": {
+                "regions": [],
+                "types": [{"TypeVar": {"Bound": [0, 0]}}],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let item = serde_json::json!({
+        "TraitType": [
+            clause,
+            0,
+            {"regions": [], "types": [], "const_generics": [], "trait_refs": []}
+        ]
+    });
+    let slice = TyRef::Other(
+        serde_json::json!({
+            "Ref": ["_", {"Slice": [item, null]}, "Shared"]
+        })
+        .into(),
+    );
+    assert_eq!(
+        object_pointer_slice_list_root(&slice, &llbc).as_deref(),
+        Some("[PyObject]"),
+        "Shared &[H::Value] dest names the unique-impl pointee list"
     );
 }
 
