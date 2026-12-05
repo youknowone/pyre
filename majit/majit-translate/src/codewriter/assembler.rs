@@ -7444,6 +7444,12 @@ pub(crate) fn fielddescrof(
         let fat_layout = crate::fat_ptr_layout::probe();
         let word = crate::layout::target_word_size();
         let (add, ty, flag, suffix) = match part {
+            crate::model::VecFieldPart::Cap => (
+                vec_layout.cap_offset,
+                majit_ir::value::Type::Int,
+                majit_ir::descr::ArrayFlag::Unsigned,
+                ".cap",
+            ),
             crate::model::VecFieldPart::Buf => (
                 vec_layout.ptr_offset,
                 majit_ir::value::Type::Ref,
@@ -8507,9 +8513,10 @@ mod tests {
                     VecFieldPart::Buf | VecFieldPart::FatData | VecFieldPart::FatVtable => {
                         ValueType::Ref(None)
                     }
-                    VecFieldPart::Len | VecFieldPart::FatLen | VecFieldPart::FatMeta => {
-                        ValueType::Int
-                    }
+                    VecFieldPart::Cap
+                    | VecFieldPart::Len
+                    | VecFieldPart::FatLen
+                    | VecFieldPart::FatMeta => ValueType::Int,
                 },
                 Some(&cc),
                 true,
@@ -8526,6 +8533,7 @@ mod tests {
             };
             let fat = crate::fat_ptr_layout::probe();
             let add = match part {
+                VecFieldPart::Cap => layout.cap_offset,
                 VecFieldPart::Buf => layout.ptr_offset,
                 VecFieldPart::Len => layout.len_offset,
                 VecFieldPart::FatData => fat.data_offset,
@@ -8539,12 +8547,14 @@ mod tests {
                 VecFieldPart::Buf | VecFieldPart::FatData | VecFieldPart::FatVtable => {
                     ArrayFlag::Pointer
                 }
-                VecFieldPart::Len | VecFieldPart::FatLen | VecFieldPart::FatMeta => {
-                    ArrayFlag::Unsigned
-                }
+                VecFieldPart::Cap
+                | VecFieldPart::Len
+                | VecFieldPart::FatLen
+                | VecFieldPart::FatMeta => ArrayFlag::Unsigned,
             };
             assert_eq!(flag, expect_flag);
             assert!(name.ends_with(match part {
+                VecFieldPart::Cap => ".cap",
                 VecFieldPart::Buf => ".buf",
                 VecFieldPart::Len | VecFieldPart::FatLen | VecFieldPart::FatMeta => ".len",
                 VecFieldPart::FatData => ".data",
@@ -8588,6 +8598,7 @@ mod tests {
                 }
             }
         };
+        check("bytes", 0, VecFieldPart::Cap, "Vec<u8>", 1);
         check("bytes", 0, VecFieldPart::Buf, "Vec<u8>", 1);
         check("bytes", 0, VecFieldPart::Len, "Vec<u8>", 1);
         check("words", 3 * word, VecFieldPart::Buf, "Vec<i64>", word);
@@ -8611,6 +8622,136 @@ mod tests {
             } => {
                 assert_eq!(offset, layout.ptr_offset);
                 assert_eq!(field_size, word);
+            }
+            other => panic!("expected field descr, got {other:?}"),
+        }
+    }
+
+    /// An ordinary GC pointer field requested as Int keeps the POINTER
+    /// overlay. Rewriting every such contradiction to UNSIGNED hid
+    /// bank/layout defects (`descr.py` `get_type_flag` FLAG_POINTER).
+    #[test]
+    fn fielddescrof_gc_pointer_int_ty_keeps_pointer_flag() {
+        use crate::call::{CallControl, StructFieldLayout, StructLayout};
+        use crate::model::{FieldDescriptor, ValueType};
+        use crate::translator::rtyper::lltypesystem::lltype::GcKind;
+        use majit_ir::descr::ArrayFlag;
+        use majit_ir::value::Type;
+
+        let word = crate::layout::target_word_size();
+        let owner = "gc_pointer_int_ty::Holder";
+        let owner_id = majit_ir::descr::StructId::from_canonical(owner);
+        let _guard =
+            crate::test_support::register_struct_ids_serialized(std::collections::HashMap::from([
+                (owner.to_string(), Some(owner_id)),
+            ]));
+        let mut cc = CallControl::new();
+        cc.set_struct_layout(
+            owner_id,
+            StructLayout {
+                size: word,
+                align: word,
+                gckind: GcKind::Gc,
+                repr_transparent: false,
+                fields: vec![StructFieldLayout {
+                    name: "item".into(),
+                    offset: 0,
+                    size: word,
+                    flag: ArrayFlag::Pointer,
+                    field_type: Type::Ref,
+                    rank: None,
+                }],
+                host: None,
+                ll_struct: std::cell::RefCell::new(None),
+                ll_struct_by_args: std::cell::RefCell::new(std::collections::HashMap::new()),
+            },
+        );
+        let descr = fielddescrof(
+            &FieldDescriptor::new("item", Some(owner.into()))
+                .with_owner_id(Some(owner_id))
+                .with_owner_declared_gc(Some(true)),
+            &ValueType::Int,
+            Some(&cc),
+            true,
+        );
+        match descr {
+            crate::jitcode::BhDescr::Field {
+                field_flag,
+                field_type,
+                field_size,
+                ..
+            } => {
+                assert_eq!(field_flag, ArrayFlag::Pointer);
+                assert_eq!(field_type, Type::Ref);
+                assert_eq!(field_size, word);
+            }
+            other => panic!("expected field descr, got {other:?}"),
+        }
+    }
+
+    /// Native `Option<Vec<one-word>>` cap/niche is `VecFieldPart::Cap`,
+    /// even when spelling intern is FLAG_POINTER (`rtuple.py` GcStruct).
+    #[test]
+    fn fielddescrof_gc_option_vec_cap_is_unsigned_word() {
+        use crate::call::{CallControl, StructFieldLayout, StructLayout};
+        use crate::model::{FieldDescriptor, ValueType, VecFieldPart};
+        use crate::translator::rtyper::lltypesystem::lltype::GcKind;
+        use majit_ir::descr::ArrayFlag;
+        use majit_ir::value::Type;
+
+        let word = crate::layout::target_word_size();
+        let layout = crate::vec_layout::probe();
+        let owner = "gc_option_vec_cap::Arguments";
+        let owner_id = majit_ir::descr::StructId::from_canonical(owner);
+        let _guard =
+            crate::test_support::register_struct_ids_serialized(std::collections::HashMap::from([
+                (owner.to_string(), Some(owner_id)),
+            ]));
+        let mut cc = CallControl::new();
+        cc.set_struct_layout(
+            owner_id,
+            StructLayout {
+                size: 3 * word,
+                align: word,
+                gckind: GcKind::Gc,
+                repr_transparent: false,
+                fields: vec![StructFieldLayout {
+                    name: "keyword_names_w".into(),
+                    offset: 0,
+                    size: word,
+                    flag: ArrayFlag::Pointer,
+                    field_type: Type::Ref,
+                    rank: None,
+                }],
+                host: None,
+                ll_struct: std::cell::RefCell::new(None),
+                ll_struct_by_args: std::cell::RefCell::new(std::collections::HashMap::new()),
+            },
+        );
+        let descr = fielddescrof(
+            &FieldDescriptor::new("keyword_names_w", Some(owner.into()))
+                .with_owner_id(Some(owner_id))
+                .with_owner_declared_gc(Some(true))
+                .with_inline_vec(false)
+                .with_vec_part(VecFieldPart::Cap),
+            &ValueType::Int,
+            Some(&cc),
+            true,
+        );
+        match descr {
+            crate::jitcode::BhDescr::Field {
+                offset,
+                field_size,
+                field_flag,
+                field_type,
+                name,
+                ..
+            } => {
+                assert_eq!(offset, layout.cap_offset);
+                assert_eq!(field_size, word);
+                assert_eq!(field_flag, ArrayFlag::Unsigned);
+                assert_eq!(field_type, Type::Int);
+                assert!(name.ends_with(".cap"));
             }
             other => panic!("expected field descr, got {other:?}"),
         }

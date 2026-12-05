@@ -5741,13 +5741,14 @@ mod tests {
             shelled_result_layout("core::result::Result::Err", true);
         let (_ok_sd, ok_tag, _ok_payload) = shelled_result_layout("core::result::Result::Ok", true);
         let (_base_sd, base_tag, _) = shelled_result_layout("core::result::Result", false);
+        let arena = CompileArena::new();
         let mut ops = vec![
             Op::with_descr(OpCode::NewWithVtable, &[], err_sd),
             Op::with_descr(
                 OpCode::SetfieldGc,
                 &[
                     crate::history::test_support::rooted_resop_operand(Type::Ref, 0),
-                    Operand::const_from_value(Value::Int(1)),
+                    Operand::const_from_value_in(Value::Int(1), &arena),
                 ],
                 base_tag,
             ),
@@ -5784,13 +5785,14 @@ mod tests {
         let (err_sd, _err_tag, err_payload) =
             shelled_result_layout("core::result::Result::Err", true);
         let (_ok_sd, _ok_tag, ok_payload) = shelled_result_layout("core::result::Result::Ok", true);
+        let arena = CompileArena::new();
         let mut ops = vec![
             Op::with_descr(OpCode::NewWithVtable, &[], err_sd),
             Op::with_descr(
                 OpCode::SetfieldGc,
                 &[
                     crate::history::test_support::rooted_resop_operand(Type::Ref, 0),
-                    Operand::const_from_value(Value::Int(100)),
+                    Operand::const_from_value_in(Value::Int(100), &arena),
                 ],
                 err_payload.expect("Err shell lists __pos_0"),
             ),

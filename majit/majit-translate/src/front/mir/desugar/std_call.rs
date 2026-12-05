@@ -2481,6 +2481,15 @@ impl<'a> Lowering<'a> {
         value: &Variable,
         address: Option<Variable>,
     ) -> Result<bool, LowerError> {
+        // GC `Vec` / `Option<Vec>` field: copy the native 24-byte header
+        // onto the parent (`InteriorPtrRepr` field-only `parentptrtype`).
+        if let Some((base, container, field_ty)) =
+            self.resolve_gc_header_field_dest(mir_bb, place)?
+        {
+            let _ = address;
+            self.emit_gc_header_field_store(mir_bb, &base, container, value, &field_ty)?;
+            return Ok(true);
+        }
         let Some(plan) = self.move_plan(&place.ty) else {
             return Ok(false);
         };
@@ -2859,6 +2868,420 @@ impl<'a> Lowering<'a> {
                 })
             }
             _ => None,
+        }
+    }
+
+    /// Dest is a GC `Vec<one-word>` or `Option<Vec<one-word>>` field.
+    /// The container descriptor is the parent field (`InteriorPtrRepr`).
+    /// The Variable is the GC parent, never a materialized field address.
+    fn resolve_gc_header_field_dest(
+        &mut self,
+        mir_bb: usize,
+        place: &Place,
+    ) -> Result<Option<(Variable, FieldDescriptor, TyRef)>, LowerError> {
+        let field_place = match &place.kind {
+            PlaceKind::Projection(inner, ProjectionElem::Atom(name)) if name == "Deref" => {
+                inner.as_ref()
+            }
+            _ => place,
+        };
+        if let PlaceKind::Projection(inner, ProjectionElem::Tagged(elem)) = &field_place.kind
+            && let Some(field_payload) = elem.as_object().and_then(|m| m.get("Field"))
+            && container_declared_gc(
+                &inner.ty,
+                self.llbc,
+                self.gc_struct_ids,
+                self.immutable_fields,
+                &self.raw_alloc_flavor_structs,
+            ) == Some(true)
+            && let Some((owner_root, field_name, field_ty, owner_id, host_index)) =
+                self.resolve_adt_field(&inner.ty, field_payload)
+            && (tyref_rust_vec_item_kind(&field_ty, self.llbc).is_some()
+                || tyref_is_option_of_inline_vec(&field_ty, self.llbc)
+                || tyref_rust_vec_item_kind(&place.ty, self.llbc).is_some()
+                || tyref_is_option_of_inline_vec(&place.ty, self.llbc))
+        {
+            let field = FieldDescriptor::new(field_name, Some(owner_root))
+                .with_owner_id(owner_id)
+                .with_owner_declared_gc(Some(true))
+                .with_host_index(host_index)
+                .with_inline_vec(true);
+            let ty = if tyref_rust_vec_item_kind(&field_ty, self.llbc).is_some()
+                || tyref_is_option_of_inline_vec(&field_ty, self.llbc)
+            {
+                field_ty
+            } else {
+                clone_tyref(&place.ty)
+            };
+            let base = self.resolve_place(mir_bb, (**inner).clone())?;
+            return Ok(Some((base, field, ty)));
+        }
+        if let PlaceKind::Local(i) = &field_place.kind
+            && let Some(var) = self
+                .local_var
+                .get(*i as usize)
+                .and_then(|slot| slot.as_ref())
+                .and_then(|v| v.one().ok())
+            && let Some((base, field)) = Self::field_read_producer(&self.graph, &var)
+            && field.owner_declared_gc == Some(true)
+            && (tyref_rust_vec_item_kind(&place.ty, self.llbc).is_some()
+                || tyref_is_option_of_inline_vec(&place.ty, self.llbc))
+        {
+            return Ok(Some((
+                base,
+                field.with_inline_vec(true),
+                clone_tyref(&place.ty),
+            )));
+        }
+        Ok(None)
+    }
+
+    /// Replace constructor FieldWrites of GC `Vec` / `Option<Vec>` with
+    /// native 24-byte header stores (`InteriorPtrRepr` parent leaves).
+    pub(in crate::front::mir) fn rewrite_gc_header_ctor_stores(
+        &mut self,
+        mir_bb: usize,
+        dest_ty: &TyRef,
+        res: &Variable,
+    ) -> Result<(), LowerError> {
+        if container_declared_gc(
+            dest_ty,
+            self.llbc,
+            self.gc_struct_ids,
+            self.immutable_fields,
+            &self.raw_alloc_flavor_structs,
+        ) != Some(true)
+        {
+            return Ok(());
+        }
+        let bb_id = self.emit_bb(mir_bb);
+        let mut rewrites: Vec<(usize, FieldDescriptor, Variable, TyRef)> = Vec::new();
+        for (i, op) in self.graph.block(bb_id).operations.iter().enumerate() {
+            let OpKind::FieldWrite {
+                base, field, value, ..
+            } = &op.kind
+            else {
+                continue;
+            };
+            if base != res {
+                continue;
+            }
+            let LinkArg::Value(src) = value else {
+                continue;
+            };
+            let Some(decl) = self.named_field_decl(dest_ty, &field.name) else {
+                continue;
+            };
+            if tyref_rust_vec_item_kind(&decl.ty, self.llbc).is_none()
+                && !tyref_is_option_of_inline_vec(&decl.ty, self.llbc)
+            {
+                continue;
+            }
+            rewrites.push((i, field.clone(), src.clone(), clone_tyref(&decl.ty)));
+        }
+        for (i, _, _, _) in rewrites.iter().rev() {
+            self.graph.block_mut(bb_id).operations.remove(*i);
+        }
+        for (_, field, src, field_ty) in rewrites {
+            let mut field = field;
+            field.owner_declared_gc = Some(true);
+            field.inline_vec = true;
+            field.taken_by_address = false;
+            self.emit_gc_header_field_store(mir_bb, res, field, &src, &field_ty)?;
+        }
+        Ok(())
+    }
+
+    /// Store a JIT-local `Vec` / tagged `Option<Vec>` into a GC field as
+    /// the native 24-byte cap-niched header (`vec_layout::probe`).
+    pub(in crate::front::mir) fn emit_gc_header_field_store(
+        &mut self,
+        mir_bb: usize,
+        dest_base: &Variable,
+        dest_field: FieldDescriptor,
+        src: &Variable,
+        field_ty: &TyRef,
+    ) -> Result<(), LowerError> {
+        if tyref_is_option_of_inline_vec(field_ty, self.llbc) {
+            self.emit_gc_option_vec_field_store(mir_bb, dest_base, dest_field, src, field_ty)
+        } else {
+            self.emit_gc_vec_field_store(mir_bb, dest_base, dest_field, src);
+            Ok(())
+        }
+    }
+
+    fn emit_gc_vec_field_store(
+        &mut self,
+        mir_bb: usize,
+        dest_base: &Variable,
+        dest_field: FieldDescriptor,
+        src: &Variable,
+    ) {
+        let (cap, buf, len) = self.load_vec_header_words(mir_bb, src);
+        self.store_vec_header_words(mir_bb, dest_base, dest_field, cap, buf, len);
+    }
+
+    fn emit_gc_option_vec_field_store(
+        &mut self,
+        mir_bb: usize,
+        dest_base: &Variable,
+        dest_field: FieldDescriptor,
+        src: &Variable,
+        field_ty: &TyRef,
+    ) -> Result<(), LowerError> {
+        let source_header =
+            gc_parent_inline_vec_field_var(&self.graph, src).unwrap_or_else(|| src.clone());
+        let native_src = Self::field_read_producer(&self.graph, &source_header)
+            .filter(|(_, field)| field.owner_declared_gc == Some(true) && field.vec_part.is_none());
+        let tag = self.raw_enum_host_tag(field_ty).ok_or_else(|| {
+            LowerError::Unsupported("native Option<Vec> field has no niche layout".into())
+        })?;
+        let none_word = crate::front::host_layout::host_tag_value_for_variant(&tag, 0)
+            .unwrap_or(0)
+            .min(u128::from(u64::MAX)) as u64;
+        // A native None initializes only the niche word. Do not read its
+        // inactive buffer/length payload, especially not as a GC reference.
+        let local_tag = if let Some((base, field)) = &native_src {
+            let bb = self.emit_bb(mir_bb);
+            let cap = self
+                .graph
+                .push_op_var(
+                    bb,
+                    OpKind::FieldRead {
+                        base: base.clone(),
+                        field: field
+                            .clone()
+                            .with_taken_by_address(false)
+                            .with_inline_vec(false)
+                            .with_vec_part(crate::model::VecFieldPart::Cap),
+                        ty: ValueType::Int,
+                        pure: false,
+                    },
+                    true,
+                )
+                .expect("native Option cap");
+            self.emit_host_variant_index(mir_bb, cap, &tag)
+        } else {
+            self.emit_explicit_shell_tag(mir_bb, src.clone(), field_ty)
+        };
+        let head = self.emit_bb(mir_bb);
+        let none_bb = self.graph.create_block();
+        let some_bb = self.graph.create_block();
+        let join = self.graph.create_block();
+        self.emit_block.set(mir_bb, none_bb);
+        let none_cap = self
+            .graph
+            .push_op_var(none_bb, OpKind::ConstUInt(none_word), true)
+            .expect("None cap niche");
+        let zero = self
+            .graph
+            .push_op_var(none_bb, OpKind::ConstUInt(0), true)
+            .expect("None zero word");
+        self.store_vec_header_words(
+            mir_bb,
+            dest_base,
+            dest_field.clone(),
+            none_cap,
+            zero.clone(),
+            zero,
+        );
+        self.graph.set_goto(none_bb, join, Vec::new());
+        self.emit_block.set(mir_bb, some_bb);
+        if let Some((base, field)) = native_src {
+            let (cap, buf, len) = self.load_inline_vec_field_words(mir_bb, &base, field);
+            self.store_vec_header_words(mir_bb, dest_base, dest_field, cap, buf, len);
+        } else {
+            let header = self.emit_option_some_vec_header(mir_bb, src, field_ty);
+            self.emit_gc_vec_field_store(mir_bb, dest_base, dest_field, &header);
+        }
+        self.graph.set_goto(some_bb, join, Vec::new());
+        let links = vec![
+            Link::from_variables(
+                &self.graph,
+                Vec::new(),
+                none_bb,
+                Some(ExitCase::Const(ConstValue::Int(0))),
+            )
+            .with_prevblock(head)
+            .with_llexitcase_from_exitcase(),
+            Link::from_variables(
+                &self.graph,
+                Vec::new(),
+                some_bb,
+                Some(ExitCase::Const(ConstValue::Int(1))),
+            )
+            .with_prevblock(head)
+            .with_llexitcase_from_exitcase(),
+        ];
+        self.graph.block_mut(head).exitswitch = Some(ExitSwitch::Value(local_tag));
+        self.graph.closeblock(head, links);
+        self.emit_block.set(mir_bb, join);
+        Ok(())
+    }
+
+    /// JIT-local tagged `Option<Vec>` Some payload is the Vec header
+    /// address (`RustVecRepr`), not the Option local itself.
+    fn emit_option_some_vec_header(
+        &mut self,
+        mir_bb: usize,
+        src: &Variable,
+        field_ty: &TyRef,
+    ) -> Variable {
+        let owner = self
+            .tyref_adt_class_root(field_ty)
+            .map(|root| format!("{root}::Some"));
+        let owner_id = owner
+            .as_deref()
+            .map(majit_ir::descr::StructId::from_canonical);
+        let bb_id = self.emit_bb(mir_bb);
+        self.graph
+            .push_op_var(
+                bb_id,
+                OpKind::FieldRead {
+                    base: src.clone(),
+                    field: FieldDescriptor::new("__pos_0", owner)
+                        .with_owner_id(owner_id)
+                        .with_owner_declared_gc(Some(false)),
+                    ty: ValueType::Int,
+                    pure: true,
+                },
+                true,
+            )
+            .expect("Option Some Vec header")
+    }
+
+    fn load_vec_header_words(
+        &mut self,
+        mir_bb: usize,
+        src: &Variable,
+    ) -> (Variable, Variable, Variable) {
+        if let Some((src_base, src_field)) = Self::field_read_producer(&self.graph, src)
+            && src_field.vec_part.is_none()
+            && (src_field.inline_vec || src_field.owner_declared_gc == Some(true))
+        {
+            return self.load_inline_vec_field_words(mir_bb, &src_base, src_field);
+        }
+        let layout = crate::vec_layout::probe();
+        let cap = self.emit_vec_header_word(mir_bb, src, layout.cap_offset);
+        let bb_id = self.emit_bb(mir_bb);
+        let buf =
+            retarget_vec_operand(&mut self.graph, bb_id, src, crate::model::VecFieldPart::Buf);
+        let len =
+            retarget_vec_operand(&mut self.graph, bb_id, src, crate::model::VecFieldPart::Len);
+        (cap, buf, len)
+    }
+
+    fn load_inline_vec_field_words(
+        &mut self,
+        mir_bb: usize,
+        src_base: &Variable,
+        src_field: FieldDescriptor,
+    ) -> (Variable, Variable, Variable) {
+        let bb_id = self.emit_bb(mir_bb);
+        let cap = self
+            .graph
+            .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+        let mut cap_field = src_field
+            .clone()
+            .with_taken_by_address(false)
+            .with_vec_part(crate::model::VecFieldPart::Cap);
+        cap_field.inline_vec = false;
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: Some(cap.clone()),
+            kind: OpKind::FieldRead {
+                base: src_base.clone(),
+                field: cap_field,
+                ty: ValueType::Int,
+                pure: false,
+            },
+        });
+        let buf =
+            self.emit_vec_part_read(bb_id, src_base, &src_field, crate::model::VecFieldPart::Buf);
+        let len =
+            self.emit_vec_part_read(bb_id, src_base, &src_field, crate::model::VecFieldPart::Len);
+        (cap, buf, len)
+    }
+
+    fn emit_vec_part_read(
+        &mut self,
+        bb_id: crate::model::BlockId,
+        base: &Variable,
+        field: &FieldDescriptor,
+        part: crate::model::VecFieldPart,
+    ) -> Variable {
+        let ty = match part {
+            crate::model::VecFieldPart::Buf => ValueType::Ref(None),
+            _ => ValueType::Int,
+        };
+        let res = self
+            .graph
+            .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: Some(res.clone()),
+            kind: OpKind::FieldRead {
+                base: base.clone(),
+                field: field
+                    .clone()
+                    .with_taken_by_address(false)
+                    .with_vec_part(part),
+                ty,
+                pure: false,
+            },
+        });
+        res
+    }
+
+    fn emit_vec_header_word(
+        &mut self,
+        mir_bb: usize,
+        header: &Variable,
+        offset: usize,
+    ) -> Variable {
+        let off = self.emit_i64(mir_bb, offset as i64);
+        self.emit_raw_tag_load(
+            mir_bb,
+            header.clone(),
+            off,
+            crate::layout::target_word_size(),
+        )
+    }
+
+    fn store_vec_header_words(
+        &mut self,
+        mir_bb: usize,
+        dest_base: &Variable,
+        dest_field: FieldDescriptor,
+        cap: Variable,
+        buf: Variable,
+        len: Variable,
+    ) {
+        let bb_id = self.emit_bb(mir_bb);
+        let mut cap_field = dest_field
+            .clone()
+            .with_taken_by_address(false)
+            .with_vec_part(crate::model::VecFieldPart::Cap);
+        cap_field.inline_vec = false;
+        let buf_field = dest_field
+            .clone()
+            .with_taken_by_address(false)
+            .with_vec_part(crate::model::VecFieldPart::Buf);
+        let len_field = dest_field
+            .with_taken_by_address(false)
+            .with_vec_part(crate::model::VecFieldPart::Len);
+        for (field, value, ty) in [
+            (cap_field, cap, ValueType::Int),
+            (buf_field, buf, ValueType::Ref(None)),
+            (len_field, len, ValueType::Int),
+        ] {
+            self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                result: None,
+                kind: OpKind::FieldWrite {
+                    base: dest_base.clone(),
+                    field,
+                    value: crate::model::LinkArg::Value(value),
+                    ty,
+                },
+            });
         }
     }
 
