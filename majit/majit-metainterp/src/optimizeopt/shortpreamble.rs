@@ -134,8 +134,9 @@ impl ShortPreamble {
     /// `Op` values. One level only: each non-constant arg / fail-arg of
     /// those ops, the bound op / inputarg of `inputargs`,
     /// `used_boxes`, and `jump_args`, and every box stored in
-    /// `inputarg_infos` (`PtrInfo::for_each_box`, including nested infos
-    /// those boxes carry). The arena holds the producers they name.
+    /// `inputarg_infos` (`PtrInfo::for_each_box` into one `adopt_closure`
+    /// walk, including nested infos those boxes carry). The arena holds
+    /// the producers they name.
     pub(crate) fn adopt_reachable(&mut self) {
         self.arena = CompileArena::new();
         for entry in &self.ops {
@@ -156,8 +157,12 @@ impl ShortPreamble {
         {
             self.arena.adopt_operand(operand);
         }
+        let mut info_roots: Vec<Operand> = Vec::new();
         for info in self.inputarg_infos.iter().flatten() {
-            self.arena.adopt_ptr_info(info);
+            info.for_each_box(&mut |operand| info_roots.push(operand.clone()));
+        }
+        if !info_roots.is_empty() {
+            self.arena.adopt_closure(&info_roots);
         }
     }
 
