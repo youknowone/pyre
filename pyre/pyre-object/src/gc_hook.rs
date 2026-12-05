@@ -472,9 +472,14 @@ pub fn try_gc_alloc_nursery_raw(type_id: u32, payload_size: usize) -> GCREF {
     if GC_ALLOC_HOOK.get().is_some() {
         assert_gil_held_for_alloc();
     }
-    GcAllocOutcome::from_hook(try_gc_alloc(type_id, payload_size))
+    let p = GcAllocOutcome::from_hook(try_gc_alloc(type_id, payload_size))
         .allocated_or_raise()
-        .unwrap_or(core::ptr::null_mut())
+        .unwrap_or(core::ptr::null_mut());
+    if !p.is_null() {
+        // Residual malloc clears its payload (`gct_do_malloc_fixedsize_clear`).
+        unsafe { core::ptr::write_bytes(p as *mut u8, 0, payload_size) };
+    }
+    p
 }
 
 majit_gc::global_hook!(static GC_ALLOC_COLLECTING_HOOK: GcAllocHookFn);
