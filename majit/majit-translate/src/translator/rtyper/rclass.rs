@@ -3834,6 +3834,35 @@ fn record_decline_lltype_label(t: &LowLevelType) -> String {
     }
 }
 
+/// Census for `MAJIT_RTYPER_VERBOSE`: prints every field of a declined
+/// record whose carrier does not match. A field whose lookup or check
+/// fails is skipped, so the census never changes the decline result.
+fn report_record_decline(
+    classdef: &Rc<RefCell<ClassDef>>,
+    declared_body: &Struct,
+    rows: &[crate::front::semantic::FieldRow],
+) {
+    for row in rows {
+        let Some(declared_type) = declared_body._flds.get(&row.name) else {
+            continue;
+        };
+        let Some(annotation) = ClassDef::about_attribute(classdef, &row.name) else {
+            continue;
+        };
+        let Ok(false) = record_field_carrier_matches(&annotation, declared_type) else {
+            continue;
+        };
+        eprintln!(
+            "RTYPER record-declined class={} field={} arm={} annotation={} declared={}",
+            classdef.borrow().name,
+            row.name,
+            record_decline_arm(&annotation).unwrap_or("error"),
+            record_decline_annotation_label(&annotation),
+            record_decline_lltype_label(declared_type),
+        );
+    }
+}
+
 impl RecordRepr {
     pub fn new(
         rtyper: &Rc<RPythonTyper>,
@@ -3856,8 +3885,6 @@ impl RecordRepr {
             Flavor::Gc => GcKind::Gc,
             Flavor::Raw => GcKind::Raw,
         };
-        let verbose = crate::translator::rtyper::cutover::rtyper_verbose_enabled();
-        let mut declined = false;
         for row in &declaration.rows {
             let declared_type = declared_body._flds.get(&row.name).ok_or_else(|| {
                 TyperError::message(format!(
@@ -3868,22 +3895,11 @@ impl RecordRepr {
             if let Some(annotation) = ClassDef::about_attribute(classdef, &row.name)
                 && !record_field_carrier_matches(&annotation, declared_type)?
             {
-                if !verbose {
-                    return Ok(None);
+                if crate::translator::rtyper::cutover::rtyper_verbose_enabled() {
+                    report_record_decline(classdef, &declared_body, &declaration.rows);
                 }
-                declined = true;
-                eprintln!(
-                    "RTYPER record-declined class={} field={} arm={} annotation={} declared={}",
-                    classdef.borrow().name,
-                    row.name,
-                    record_decline_arm(&annotation)?,
-                    record_decline_annotation_label(&annotation),
-                    record_decline_lltype_label(declared_type),
-                );
+                return Ok(None);
             }
-        }
-        if declined {
-            return Ok(None);
         }
         let forward = match gcflavor {
             Flavor::Gc => ForwardReference::gc(),
@@ -5712,6 +5728,7 @@ pub(crate) fn externalvsinternal(
 /// A ClassDef qualifies when its layout is `LayoutKind::Record`, it has no
 /// base and no live subclass, it carries a record declaration, and
 /// `RecordRepr::new` accepts every declared field carrier.
+/// A new RecordRepr is queued with `add_pendingsetup`, as `getinstancerepr` does for an InstanceRepr.
 #[expect(
     clippy::arc_with_non_send_sync,
     reason = "Arc preserves shared runtime descriptor/JitCode identity while non-Send translator payload remains confined to the single-threaded build phase"
@@ -5744,6 +5761,9 @@ pub(crate) fn getrecordrepr(
         None => None,
     };
     rtyper.record_reprs.borrow_mut().insert(key, result.clone());
+    if let Some(record) = &result {
+        rtyper.add_pendingsetup(record.clone() as Arc<dyn Repr>);
+    }
     Ok(result)
 }
 
