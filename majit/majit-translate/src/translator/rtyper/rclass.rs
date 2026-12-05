@@ -1373,17 +1373,28 @@ impl ClassRepr {
         //           rinstance.setup();
         //           if rinstance.gcflavor == 'gc':
         //               vtable.rtti = getRuntimeTypeInfo(rinstance.object_type)`.
-        let rinstance = getinstancerepr(&rtyper, Some(&classdef), Flavor::Gc)?;
-        Repr::setup(rinstance.as_ref() as &dyn Repr)?;
-        if rinstance.gcflavor() == Flavor::Gc {
+        // A ClassDef represented by `RecordRepr` keeps its instance layout
+        // there, so the rtti is read from that layout.
+        let (gcflavor, object_type) = match getrecordrepr(&rtyper, &classdef)? {
+            Some(record) => {
+                Repr::setup(record.as_ref() as &dyn Repr)?;
+                (record.gcflavor(), record.object_type().clone())
+            }
+            None => {
+                let rinstance = getinstancerepr(&rtyper, Some(&classdef), Flavor::Gc)?;
+                Repr::setup(rinstance.as_ref() as &dyn Repr)?;
+                (rinstance.gcflavor(), rinstance.object_type().clone())
+            }
+        };
+        if gcflavor == Flavor::Gc {
             // `object_type` for non-None classdefs is a
             // ForwardReference that `_setup_repr.r#become` resolves to
             // a `Struct`. `getRuntimeTypeInfo` only accepts `Struct`
             // directly, so resolve before passing.
-            let object_lltype = match rinstance.object_type().clone() {
+            let object_lltype = match object_type {
                 LowLevelType::ForwardReference(fwd) => fwd.resolved().ok_or_else(|| {
                     TyperError::message(
-                        "ClassRepr.fill_vtable_root: InstanceRepr.object_type \
+                        "ClassRepr.fill_vtable_root: instance object_type \
                          ForwardReference not resolved",
                     )
                 })?,
@@ -4161,11 +4172,16 @@ impl Repr for RecordRepr {
                 internal_repr,
             });
         }
-        let body = Struct::registry_fields(
+        let mut body = Struct::registry_fields(
             &self.declared_body._name,
             logical_fields,
             self.declared_body._gckind,
         );
+        // `InstanceRepr._setup_repr` passes `rtti=True` for every gc
+        // instance struct; the record layout is that struct for its ClassDef.
+        if body._gckind == GcKind::Gc {
+            body.install_rtti();
+        }
         let LowLevelType::ForwardReference(forward) = &self.object_type else {
             return Err(TyperError::message(
                 "RecordRepr.object_type must be ForwardReference",
@@ -6632,6 +6648,47 @@ pub(crate) mod tests {
         assert_eq!(func.graph, Some(GraphKey::of(&graph).as_usize()));
         assert!(func.TYPE.args.is_empty());
         assert_eq!(&func.TYPE.result, &*OBJECTPTR);
+    }
+
+    #[test]
+    fn fill_vtable_root_reads_rtti_from_record_layout() {
+        use crate::front::mir::tests::interior_i64;
+        use crate::translator::rtyper::lltypesystem::lltype::LowLevelValue;
+
+        let (_ann, rtyper, classdef, _repr, _layout, _registry) = record_repr_fixture(
+            "fixture::VtableRecord",
+            vec![("value", interior_i64())],
+            vec![],
+            Flavor::Gc,
+        );
+        assert!(getrecordrepr(&rtyper, &classdef).unwrap().is_some());
+
+        classdef.borrow_mut().minid = Some(3);
+        classdef.borrow_mut().maxid = Some(3);
+
+        let repr_arc = match getclassrepr_arc(&rtyper, Some(&classdef)).expect("getclassrepr") {
+            ClassReprArc::Inst(r) => r,
+            _ => panic!("classdef != None routes to Inst"),
+        };
+        Repr::setup(repr_arc.as_ref()).expect("setup");
+        repr_arc.init_vtable().expect("init_vtable");
+        let mut vtable = repr_arc.vtable.borrow().clone().expect("vtable");
+        let slot = loop {
+            if let Ok(slot) = vtable.getattr("rtti") {
+                break slot;
+            }
+            let LowLevelValue::Ptr(parent) = vtable.getattr("super").expect("vtable super") else {
+                panic!("vtable super must be a pointer");
+            };
+            vtable = *parent;
+        };
+        let LowLevelValue::Ptr(rtti_ptr) = slot else {
+            panic!("rtti must be a Ptr value, got {slot:?}");
+        };
+        assert!(
+            rtti_ptr.nonzero(),
+            "rtti pointer must be live for Gc flavor"
+        );
     }
 
     #[test]
