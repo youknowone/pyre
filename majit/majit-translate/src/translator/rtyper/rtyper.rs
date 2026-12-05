@@ -674,6 +674,11 @@ impl RPythonTyper {
         for repr in self.instance_reprs.borrow().values() {
             result.insert(repr.lowleveltype().clone(), repr.classdef());
         }
+        // A ClassDef represented by `RecordRepr` has no entry in
+        // `instance_reprs`; its layout maps back to it the same way.
+        for repr in self.record_reprs.borrow().values().flatten() {
+            result.insert(repr.lowleveltype().clone(), Some(repr.classdef()));
+        }
         result
     }
 
