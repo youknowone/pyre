@@ -96,6 +96,7 @@ fn profiler_clock() -> &'static Instant {
     START.get_or_init(Instant::now)
 }
 
+#[majit_macros::dont_look_inside]
 pub(crate) extern "C" fn read_timestamp() -> i64 {
     // Composed from the seconds/subsecond pair rather than `Duration::as_nanos`,
     // whose `u128` result the codewriter cannot give a kind to.  The saturating
