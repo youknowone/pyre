@@ -1368,6 +1368,38 @@ pub unsafe fn pyerror_to_exc_object(err: *mut PyError) -> *mut pyre_object::PyOb
     }
 }
 
+/// The slow half of [`operation_error_normalize_exception`]: the same body
+/// as [`pyerror_to_exc_object`], opaque because `PyError::to_exc_object`
+/// allocates under a root bracket.
+///
+/// # Safety
+/// `err` must be a live `PyErrorObject` (the [`PyError`] handle word).
+#[majit_macros::dont_look_inside]
+pub unsafe fn pyerror_slow_to_exc_object(err: *mut PyError) -> *mut pyre_object::PyObject {
+    unsafe { pyerror_to_exc_object(err) }
+}
+
+/// `error.py OperationError.normalize_exception` as
+/// `pyopcode.py PyFrame.handle_operation_error` calls it before
+/// `pushvalue`: an error whose value is already an exception instance
+/// answers that instance with one field read.
+///
+/// # Safety
+/// `err` must be a live `PyErrorObject`.
+#[inline(never)]
+#[majit_macros::getfunctionptr]
+pub unsafe fn operation_error_normalize_exception(
+    err: *mut PyErrorObject,
+) -> *mut pyre_object::PyObject {
+    unsafe {
+        let w_value = (*err).exc_object;
+        if !w_value.is_null() && pyre_object::is_exception(w_value) {
+            return w_value;
+        }
+        pyerror_slow_to_exc_object(err as *mut PyError)
+    }
+}
+
 /// [`PyError::from_exc_object`] behind the residual-call ABI:
 /// one pointer in, one pointer out, and a body the codewriter does not
 /// look inside.
