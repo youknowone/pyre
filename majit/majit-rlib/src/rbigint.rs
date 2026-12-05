@@ -5580,7 +5580,9 @@ pub const BASE_MAX: [Digit; 37] = [
     3379220508056640625,
     4738381338321616896,
 ];
-pub const DEC_MAX: Digit = digits_max_for_base(10);
+/// rbigint.py `DEC_MAX = digits_max_for_base(10)`, evaluated: the annotator sees the
+/// prebuilt int, not the call.
+pub const DEC_MAX: Digit = 1_000_000_000_000_000_000;
 
 /// rbigint.py `_decimalstr_to_bigint`.
 fn _decimalstr_to_bigint(s: &str, start: i64, lim: i64) -> RBigInt {
@@ -6044,6 +6046,7 @@ mod tests {
     #[test]
     fn base_max_is_digits_max_for_base_table() {
         assert_eq!(BASE_MAX, make_base_max());
+        assert_eq!(DEC_MAX, digits_max_for_base(10));
         assert_eq!(DEC_MAX, BASE_MAX[10]); // rbigint.py `assert DEC_MAX == BASE_MAX[10]`
     }
 
