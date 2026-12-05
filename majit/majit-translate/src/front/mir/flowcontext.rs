@@ -804,6 +804,9 @@ pub(in crate::front::mir) struct Lowering<'a> {
     /// `new` wrote. A `cast_int_to_ptr` of that read would take the integer
     /// bank, which does not hold the reference.
     pub(in crate::front::mir) guard_word_vars: std::collections::HashSet<Variable>,
+    /// Enum tag sites whose native header provenance can become visible only
+    /// after SSI edges close (`InteriorPtrRepr` through a tuple/phi).
+    pub(in crate::front::mir) native_header_tag_sites: Vec<(Variable, TyRef)>,
     /// Arrays that received a [`Self::pointer_word_vars`] store. A later
     /// `getitem` is that same word, not the wrapper's inner integer.
     pub(in crate::front::mir) pointer_word_arrays: std::collections::HashSet<Variable>,
@@ -2647,6 +2650,7 @@ impl<'a> Lowering<'a> {
             raw_address_uint_src: std::collections::HashMap::new(),
             pointer_word_vars: std::collections::HashSet::new(),
             guard_word_vars: std::collections::HashSet::new(),
+            native_header_tag_sites: Vec::new(),
             refcell_payload_vars: Vec::new(),
             pointer_word_arrays: std::collections::HashSet::new(),
             unsize_vtable_impl: std::collections::HashMap::new(),

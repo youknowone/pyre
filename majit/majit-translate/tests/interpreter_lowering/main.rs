@@ -8,6 +8,7 @@
 mod common;
 
 mod alloc_instance_object;
+mod arguments_new_gc_vec_field;
 mod dyn_impl_vtables;
 mod fast2locals_codewriter;
 mod gc_root_type_ids;
