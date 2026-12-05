@@ -5383,6 +5383,34 @@ pub extern "C" fn w_code_lookup_exceptiontable_jit_abi(obj: PyObjectRef, instr_o
     unsafe { w_code_lookup_exceptiontable(obj, instr_offset as u32) }
 }
 
+/// [`crate::pyopcode::owning_instruction`] keyed on the code object.
+///
+/// `instructions` is in `_immutable_fields_CodeObject`, so the answer is a
+/// function of `(code, pos)` and a constant pair folds when the trace is
+/// recorded. The residual ABI takes the `PyCode`, not a table slice, for
+/// the reason [`w_code_lookup_exceptiontable`] gives.
+///
+/// # Safety
+/// `obj` must be null or point to a valid `PyCode`.
+#[inline]
+#[majit_macros::elidable]
+pub unsafe extern "C" fn w_code_owning_instruction(obj: PyObjectRef, pos: i64) -> i64 {
+    if obj.is_null() || pos < 0 {
+        return pos;
+    }
+    let code_ptr = unsafe { (*(obj as *const PyCode)).code_ptr };
+    if code_ptr.is_null() {
+        return pos;
+    }
+    let code = unsafe { &*(code_ptr as *const crate::CodeObject) };
+    crate::pyopcode::owning_instruction(&code.instructions, pos as usize) as i64
+}
+
+/// Residual ABI is one i64 per slot on every backend, including wasm32.
+pub extern "C" fn w_code_owning_instruction_jit_abi(obj: PyObjectRef, pos: i64) -> i64 {
+    unsafe { w_code_owning_instruction(obj, pos) }
+}
+
 /// No handler: `-1`. A hit cannot collide because `target`/`depth` are
 /// non-negative bytecode/stack quantities.
 pub const EXCEPTIONTABLE_LOOKUP_NONE: i64 = -1;
