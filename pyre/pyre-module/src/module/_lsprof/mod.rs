@@ -22,7 +22,7 @@ use std::time::Instant;
 pub struct W_Profiler {
     subcalls: bool,
     builtins: bool,
-    current_context: Option<Box<ProfilerContext>>,
+    current_context: PyObjectRef,
     w_callable: PyObjectRef,
     time_unit: f64,
     data: Box<IdentityDictStorage>,
@@ -84,11 +84,34 @@ pub struct ProfilerEntry {
     calls: PyObjectRef,
 }
 
-struct ProfilerContext {
+/// `interp_lsprof.py ProfilerContext`. `previous` is the enclosing context
+/// or null.
+#[pyre_interpreter::pyre_class("_lsprof._ProfilerContext")]
+pub struct ProfilerContext {
     entry: PyObjectRef,
     ll_subt: i64,
-    previous: Option<Box<ProfilerContext>>,
+    previous: PyObjectRef,
     ll_t0: i64,
+}
+
+impl ProfilerContext {
+    fn new(entry: PyObjectRef, previous: PyObjectRef, ll_t0: i64) -> PyObjectRef {
+        let _roots = pyre_object::gc_roots::push_roots();
+        let entry_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(entry);
+        let previous_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(previous);
+        ProfilerContext::allocate(ProfilerContext {
+            ob: PyObject {
+                ob_type: std::ptr::null(),
+                w_class: std::ptr::null_mut(),
+            },
+            entry: pyre_object::gc_roots::shadow_stack_get(entry_slot),
+            ll_subt: 0,
+            previous: pyre_object::gc_roots::shadow_stack_get(previous_slot),
+            ll_t0,
+        })
+    }
 }
 
 fn profiler_clock() -> &'static Instant {
@@ -618,12 +641,13 @@ impl W_Profiler {
     }
 
     fn enter_context(&mut self, mut entry: PyObjectRef) {
-        let previous = self.current_context.take();
+        let mut previous = self.current_context;
         if let Some(e) = ProfilerEntry::from_obj(entry) {
             e.recursion_level += 1;
         }
         if self.subcalls
-            && let Some(previous_context) = previous.as_ref()
+            && !previous.is_null()
+            && let Some(previous_context) = ProfilerContext::from_obj(previous)
         {
             let mut caller = previous_context.entry;
             self.write_barrier();
@@ -639,29 +663,35 @@ impl W_Profiler {
                 sub.recursion_level += 1;
             }
         }
-        let ll_t0 = pyre_object::with_roots!(entry => self.ll_timer());
-        self.current_context = Some(Box::new(ProfilerContext {
-            entry,
-            ll_subt: 0,
-            previous,
-            ll_t0,
-        }));
+        let ll_t0 = pyre_object::with_roots!(entry, previous => self.ll_timer());
+        let context = ProfilerContext::new(entry, previous, ll_t0);
+        self.write_barrier();
+        self.current_context = context;
     }
 
-    fn stop_context(&mut self, context: &mut ProfilerContext, mut entry: PyObjectRef) {
-        let tt = pyre_object::with_roots!(entry => self.ll_timer()) - context.ll_t0;
-        let it = tt - context.ll_subt;
-        if let Some(previous) = context.previous.as_mut() {
-            previous.ll_subt += tt;
+    /// `ProfilerContext._stop`.
+    fn stop_context(&mut self, mut context: PyObjectRef, mut entry: PyObjectRef) {
+        let now = pyre_object::with_roots!(context, entry => self.ll_timer());
+        let Some(active) = ProfilerContext::from_obj(context) else {
+            return;
+        };
+        let tt = now - active.ll_t0;
+        let it = tt - active.ll_subt;
+        let mut previous = active.previous;
+        if !previous.is_null()
+            && let Some(previous_context) = ProfilerContext::from_obj(previous)
+        {
+            previous_context.ll_subt += tt;
         }
         if let Some(e) = ProfilerEntry::from_obj(entry) {
             e.stop(tt, it);
         }
         if self.subcalls
-            && let Some(previous) = context.previous.as_ref()
+            && !previous.is_null()
+            && let Some(previous_context) = ProfilerContext::from_obj(previous)
         {
-            let mut caller = previous.entry;
-            let subentry = pyre_object::with_roots!(entry, caller => {
+            let mut caller = previous_context.entry;
+            let subentry = pyre_object::with_roots!(entry, caller, previous => {
                 match ProfilerEntry::from_obj(caller) {
                     Some(caller_entry) => caller_entry.get_or_make_subentry(entry, false),
                     None => None,
@@ -675,6 +705,14 @@ impl W_Profiler {
         }
     }
 
+    /// `self.current_context = context.previous`.
+    fn pop_context(&mut self, context: PyObjectRef) {
+        if let Some(active) = ProfilerContext::from_obj(context) {
+            self.write_barrier();
+            self.current_context = active.previous;
+        }
+    }
+
     fn enter_call(&mut self, f_code: PyObjectRef) {
         if let Some(entry) = self.get_or_make_entry(f_code, true) {
             self.enter_context(entry);
@@ -682,13 +720,16 @@ impl W_Profiler {
     }
 
     fn enter_return(&mut self, f_code: PyObjectRef) {
-        let Some(mut context) = self.current_context.take() else {
+        let mut context = self.current_context;
+        if context.is_null() {
             return;
-        };
-        if let Some(entry) = self.get_or_make_entry(f_code, false) {
-            self.stop_context(&mut context, entry);
         }
-        self.current_context = context.previous.take();
+        pyre_object::with_roots!(context => {
+            if let Some(entry) = self.get_or_make_entry(f_code, false) {
+                self.stop_context(context, entry);
+            }
+        });
+        self.pop_context(context);
     }
 
     fn enter_builtin_call(&mut self, self_obj: PyObjectRef, w_arg: PyObjectRef) {
@@ -712,23 +753,34 @@ impl W_Profiler {
     }
 
     fn enter_builtin_return(&mut self, w_arg: PyObjectRef) {
-        let Some(mut context) = self.current_context.take() else {
+        let mut context = self.current_context;
+        if context.is_null() {
             return;
-        };
-        let (w_func, w_type, w_frame) = prepare_spec(w_arg);
-        if let Some(entry) = self.get_or_make_builtin_entry(w_func, w_type, w_frame, false) {
-            self.stop_context(&mut context, entry);
         }
-        self.current_context = context.previous.take();
+        pyre_object::with_roots!(context => {
+            let (w_func, w_type, w_frame) = prepare_spec(w_arg);
+            if let Some(entry) = self.get_or_make_builtin_entry(w_func, w_type, w_frame, false) {
+                self.stop_context(context, entry);
+            }
+        });
+        self.pop_context(context);
     }
 
     fn flush_unmatched(&mut self) {
-        let mut context = self.current_context.take();
-        while let Some(mut active) = context {
+        let mut context = self.current_context;
+        while !context.is_null() {
+            let Some(active) = ProfilerContext::from_obj(context) else {
+                break;
+            };
             let entry = active.entry;
-            self.stop_context(&mut active, entry);
-            context = active.previous.take();
+            let previous = active.previous;
+            if !entry.is_null() {
+                self.stop_context(context, entry);
+            }
+            context = previous;
         }
+        self.write_barrier();
+        self.current_context = pyre_object::PY_NULL;
     }
 
     fn stats(&self, factor: f64) -> PyObjectRef {
@@ -807,11 +859,7 @@ impl W_Profiler {
         visit(&mut self.w_callable, f);
         walk_table(&mut self.data, f);
         walk_table(&mut self.builtin_data, f);
-        let mut context = self.current_context.as_deref_mut();
-        while let Some(active) = context {
-            visit(&mut active.entry, f);
-            context = active.previous.as_deref_mut();
-        }
+        visit(&mut self.current_context, f);
     }
 }
 
@@ -992,9 +1040,8 @@ unsafe fn profiler_custom_trace(obj_addr: usize, f: &mut dyn FnMut(*mut majit_ir
 }
 
 /// User layout (`typedef.py` `_getusercls`): the base edges plus
-/// `MapdictStorageMixin` storage. The Box tables and context chain have no
-/// inline offset, so this hook walks them itself rather than inheriting
-/// fixed offsets.
+/// `MapdictStorageMixin` storage. The Box tables have no inline offset,
+/// so this hook walks them itself rather than inheriting fixed offsets.
 unsafe fn profiler_user_custom_trace(obj_addr: usize, f: &mut dyn FnMut(*mut majit_ir::GcRef)) {
     unsafe { profiler_custom_trace(obj_addr, f) };
     unsafe {
@@ -1046,6 +1093,11 @@ pub(crate) fn gc_types(types: &mut Vec<pyre_interpreter::importing::ModuleGcType
     });
     types.push(ModuleGcType {
         descriptor: <ProfilerEntry as PyreClassPyTypeOf>::DESCRIPTOR,
+        layout: ModuleGcLayout::WithGcPtrs,
+        destructor: None,
+    });
+    types.push(ModuleGcType {
+        descriptor: <ProfilerContext as PyreClassPyTypeOf>::DESCRIPTOR,
         layout: ModuleGcLayout::WithGcPtrs,
         destructor: None,
     });
