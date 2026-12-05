@@ -1235,9 +1235,23 @@ unsafe fn int_floordiv(a: PyObjectRef, b: PyObjectRef) -> PyResult {
         let z = match va.floordiv(&vb) {
             Ok(z) => z,
             Err(majit_rlib::rbigint::RBigIntError::Memory) => {
-                return Err(PyError::memory_error(""));
+                // `error.py` `get_converted_unexpected_exception`:
+                // OperationError(space.w_MemoryError, space.w_None).
+                return Err(PyError::from_type_and_value(
+                    pyre_object::interp_exceptions::lookup_exc_class_for_kind(
+                        pyre_object::interp_exceptions::ExcKind::MemoryError,
+                    ),
+                    pyre_object::w_none(),
+                ));
             }
-            Err(_) => return Err(PyError::zero_division(ZERO_DIVISION_MSG)),
+            // `longobject.py` `W_LongObject._floordiv` / `_mod` also
+            // raise through oefmt after the machine-word overflow delegates.
+            Err(_) => {
+                return Err(crate::error::oefmt_noargs(
+                    PyErrorKind::ZeroDivisionError,
+                    ZERO_DIVISION_MSG,
+                ));
+            }
         };
         return Ok(bigint_result(z));
     }
@@ -1262,9 +1276,23 @@ unsafe fn int_mod(a: PyObjectRef, b: PyObjectRef) -> PyResult {
         let z = match va.r#mod(&vb) {
             Ok(z) => z,
             Err(majit_rlib::rbigint::RBigIntError::Memory) => {
-                return Err(PyError::memory_error(""));
+                // `error.py` `get_converted_unexpected_exception`:
+                // OperationError(space.w_MemoryError, space.w_None).
+                return Err(PyError::from_type_and_value(
+                    pyre_object::interp_exceptions::lookup_exc_class_for_kind(
+                        pyre_object::interp_exceptions::ExcKind::MemoryError,
+                    ),
+                    pyre_object::w_none(),
+                ));
             }
-            Err(_) => return Err(PyError::zero_division(ZERO_DIVISION_MSG)),
+            // `longobject.py` `W_LongObject._floordiv` / `_mod` also
+            // raise through oefmt after the machine-word overflow delegates.
+            Err(_) => {
+                return Err(crate::error::oefmt_noargs(
+                    PyErrorKind::ZeroDivisionError,
+                    ZERO_DIVISION_MSG,
+                ));
+            }
         };
         return Ok(bigint_result(z));
     }

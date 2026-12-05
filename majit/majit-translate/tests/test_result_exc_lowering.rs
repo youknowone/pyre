@@ -1125,6 +1125,9 @@ fn raise_path_calls_in(llbc: &'static Llbc, name: &str) -> (usize, usize, usize)
                 | Some("pyerror_value_error_to_exc_object")
                 | Some("pyerror_index_error_to_exc_object") => fused += 1,
                 Some("pyerror_to_exc_object") => materialise += 1,
+                // OperationError(w_type, w_value) already carries its lazy
+                // value. It is not an eager message-taking PyError ctor.
+                Some("from_type_and_value") => {}
                 Some(_) if segments.len() >= 2 && segments[segments.len() - 2] == "PyError" => {
                     ctors += 1
                 }
