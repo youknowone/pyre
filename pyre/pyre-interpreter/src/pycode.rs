@@ -1062,10 +1062,7 @@ pub unsafe fn w_code_filename_obj(w_code: PyObjectRef) -> PyObjectRef {
 /// inserting `CODE_TYPE` into `pytype_to_tid`) makes the foreign loop
 /// skip `CODE_TYPE`, so the net register-call count up to
 /// `W_MODULE_DICT_GC_TYPE_ID = 48` is unchanged and no downstream tid
-/// shifts.  The numeric value coincides with the dormant
-/// `pytraceback::PYTRACEBACK_GC_TYPE_ID` constant, but `PyTraceback`
-/// is still host-allocated and is never GC-registered, so tid 43 only
-/// ever tags a `PyCode` at runtime and the two do not collide.
+/// shifts.  `pytraceback::PYTRACEBACK_GC_TYPE_ID` is 44, the next slot, so the two do not collide.
 pub const W_CODE_GC_TYPE_ID: u32 = 43;
 /// `gctypelayout.py` `TypeLayoutBuilder.get_type_id` identity for `PyCode`.
 pub static W_CODE_GC_TYPE_ID_CELL: pyre_object::lltype::TypeIdCell =

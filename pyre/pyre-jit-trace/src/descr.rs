@@ -17936,6 +17936,9 @@ static DECLARED_GROUPS: &[(&str, fn())] = &[
     ("error::PyErrorObject", || {
         LazyLock::force(&PYERROR_DESCR_GROUP);
     }),
+    ("pytraceback::PyTraceback", || {
+        LazyLock::force(&PYTRACEBACK_DESCR_GROUP);
+    }),
     ("pyopcode::SApplicationException", || {
         LazyLock::force(&S_APPLICATION_EXCEPTION_DESCR_GROUP);
     }),
