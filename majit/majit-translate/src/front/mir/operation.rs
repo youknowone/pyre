@@ -4244,6 +4244,34 @@ impl<'a> Lowering<'a> {
         })
     }
 
+    /// List-row root a TypedItemsBlock pointer is recast onto at a store,
+    /// or `None` when the published row is not a list spelling or the
+    /// declared field is not a raw `TypedItemsBlock` pointer.
+    ///
+    /// `FixedSizeListRepr` (`rlist.py`) has `lowleveltype` `Ptr(GcArray(ITEM))`
+    /// (`get_itemarray_lowleveltype`); the ll-level block crosses back to
+    /// the list at the attribute boundary, like the reader-side cast.
+    /// `rbigint.__init__` (`rbigint.py`) calls `make_sure_not_resized` on
+    /// `_digits`, so that field is this never-resized list.
+    pub(in crate::front::mir) fn list_row_typed_items_store_root(
+        &self,
+        owner_root: &str,
+        field_name: &str,
+        declared_ty: Option<&TyRef>,
+    ) -> Option<String> {
+        let row = self.struct_fields?.field_type(owner_root, field_name)?;
+        if !majit_ir::descr::is_list_container_spelling(row) {
+            return None;
+        }
+        let ty = declared_ty?;
+        let pointee = tyref_peel_one_raw_ptr_node(ty, self.llbc)?;
+        let pointee_spelling = charon_type_value_to_ast_string(pointee, self.llbc, 0);
+        if !type_spelling_is_typed_items_block(&pointee_spelling) {
+            return None;
+        }
+        Some(row.to_string())
+    }
+
     /// Class root of a registered-GC pointer field (`PyObjectRef` /
     /// `*mut PyObject`). `None` for flavor-raw overlays (`MapNode`),
     /// GCREF erasure, list/tuple/string owners (`rlist` / `rtuple` /
@@ -11717,7 +11745,15 @@ impl<'a> Lowering<'a> {
                         kind,
                     )?;
                 } else if item_word.is_none() {
-                    value = self.narrow_typed_ref_field_value(bb_id, value, Some(dest_ty));
+                    if let Some(root) = self.list_row_typed_items_store_root(
+                        &owner_root,
+                        &field_name,
+                        Some(dest_ty),
+                    ) {
+                        value = self.narrow_value_to_instance_root(bb_id, value, &root);
+                    } else {
+                        value = self.narrow_typed_ref_field_value(bb_id, value, Some(dest_ty));
+                    }
                 }
                 // `PyError.0 = pin_root(...)`: the declared field
                 // is `PyObjectRef`, the class row is the inner
@@ -14856,6 +14892,8 @@ impl<'a> Lowering<'a> {
                 let field_owner = owner_root.as_deref().unwrap_or(result_owner.as_str());
                 let harvested_llptr =
                     declared_ty.and_then(|ty| self.harvested_llptr_kind(field_owner, ty));
+                let list_store_root =
+                    self.list_row_typed_items_store_root(field_owner, &name, declared_ty);
                 AggregateField {
                     name,
                     void,
@@ -14863,8 +14901,8 @@ impl<'a> Lowering<'a> {
                     narrow_root: if harvested_llptr.is_some() {
                         None
                     } else {
-                        handle_store_root
-                            .clone()
+                        list_store_root
+                            .or_else(|| handle_store_root.clone())
                             .or_else(|| self.error_carrier_inner_class_root(dest_ty))
                             .or_else(|| self.typed_ref_field_narrow_root(declared_ty))
                     },

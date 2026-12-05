@@ -37801,6 +37801,78 @@ fn rbigint_digits_still_folds_capacity_length_view() {
     );
 }
 
+/// `with_size` stores the allocated items-block into `_digits` through
+/// `cast_instance` onto the published list row (`[i64]`), so setattr
+/// sees SomeList rather than SomePtr(GcArray). Loads the majit-rlib
+/// LLBC, ignored.
+#[test]
+#[ignore]
+fn rbigint_digits_store_casts_block_to_list_row() {
+    use crate::model::{LinkArg, OpKind};
+    let path = crate::runtime_names::artifacts::MAJIT_RLIB_ULLBC;
+    let llbc = crate::test_support::load_ullbc(path);
+    let graph = crate::test_support::lower_function(llbc, "rbigint::<Impl>::with_size")
+        .or_else(|_| crate::test_support::lower_function(llbc, "with_size"))
+        .expect("lower with_size");
+    let ops: Vec<_> = graph
+        .blocks
+        .iter()
+        .flat_map(|b| b.operations.iter())
+        .collect();
+    let producer = |var: &crate::flowspace::model::Variable| {
+        ops.iter()
+            .copied()
+            .find(|op| op.result.as_ref() == Some(var))
+    };
+    let unwrap_same_as = |mut var: crate::flowspace::model::Variable| {
+        for _ in 0..16 {
+            let Some(op) = producer(&var) else {
+                break;
+            };
+            match &op.kind {
+                OpKind::UnaryOp {
+                    op: name, operand, ..
+                } if name == "same_as" || name == "cast_pointer" => {
+                    var = operand.clone();
+                }
+                _ => break,
+            }
+        }
+        var
+    };
+    let mut stores = Vec::new();
+    for op in &ops {
+        match &op.kind {
+            OpKind::FieldWrite { field, value, .. } if field.name == "_digits" => {
+                stores.push(value.clone());
+            }
+            OpKind::InteriorFieldWrite { field, value, .. } if field.name == "_digits" => {
+                stores.push(value.clone());
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        !stores.is_empty(),
+        "with_size must store _digits; graph={graph:#?}"
+    );
+    for stored in &stores {
+        let LinkArg::Value(var) = stored else {
+            panic!("_digits store is not a Variable: {stored:?}; graph={graph:#?}");
+        };
+        let var = unwrap_same_as(var.clone());
+        let Some(op) = producer(&var) else {
+            panic!("_digits store {var:?} has no producer; graph={graph:#?}");
+        };
+        assert_eq!(
+            crate::model::cast_instance_root(&op.kind),
+            Some("[i64]"),
+            "_digits store must be cast_instance onto the list row; producer={:?}; graph={graph:#?}",
+            op.kind
+        );
+    }
+}
+
 /// `rbuilder.py ll_grow_by` spells its growth as three `ovfcheck`s under
 /// one `except OverflowError: raise MemoryError`.  The port matches each
 /// `checked_add` on the spot, so all three must lift to `add_ovf` with an
