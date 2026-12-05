@@ -28,6 +28,10 @@ pub trait ResidualSlot {}
 /// typed widening bridge before a word-returning dispatcher may call it.
 pub trait ResidualRet {}
 
+/// `()` is a ZST parameter: the residual ABI classifies it `Type::Void` and
+/// skips it (`resolve_non_void_arg_types_from_vars`); the Rust ABI does not
+/// pass it. Both sides agree it is absent, so it is describable.
+impl ResidualSlot for () {}
 impl ResidualRet for () {}
 
 macro_rules! residual_scalar {
@@ -74,11 +78,12 @@ impl<T> ResidualSlot for *mut T {}
 impl<T> ResidualRet for *const T {}
 impl<T> ResidualRet for *mut T {}
 
-/// One-word `repr(transparent)` dict keys. `IdentitySetKey` is two words
-/// and stays off this trait. `ObjectKey` is the object pointer
+/// One-word `repr(transparent)` dict keys. `IdentitySetKey` is a one-word
+/// `repr(transparent)` key. `ObjectKey` is the object pointer
 /// (`rordereddict.py get_ll_dict` DICTKEY = OBJECTPTR); the digest lives
 /// in `Entry.f_hash` (`ll_hash_from_cache`).
 impl ResidualSlot for pyre_object::identitydict::IdentityKey {}
+impl ResidualSlot for pyre_object::setobject::IdentitySetKey {}
 impl ResidualSlot for pyre_object::dictmultiobject::ObjectKey {}
 impl ResidualSlot for pyre_object::dictmultiobject::BytesKey {}
 impl ResidualSlot for pyre_object::celldict::StrKey {}
@@ -363,25 +368,6 @@ extern "C" fn w_dict_lookup_int_strategy_word(obj: i64, key: i64) -> i64 {
         )
     }
     .unwrap_or(pyre_object::PY_NULL) as usize as i64
-}
-
-/// One-word residual ABI for [`pyre_object::rordereddict::ll_dict_hash_of`].
-/// The graph passes a one-word key by value (`rordereddict.py` `d.keyhash(key)`);
-/// the Rust item borrows it, so the host takes the word and borrows locally.
-/// Published as a plain Rust `fn`, matching `ll_dict_hash_of`, so `p2_inst!`
-/// can take the item (`publish_p2` proofs a `fn(...)`, not `extern "C" fn`).
-fn ll_dict_hash_of_word<K, V, S>(d: &pyre_object::rordereddict::RDict<K, V, S>, key: K) -> u64
-where
-    K: std::hash::Hash
-        + Eq
-        + Copy
-        + pyre_object::rordereddict::EntryDummy
-        + pyre_object::rordereddict::GcRefOffsets,
-    V: Copy + pyre_object::rordereddict::EntryDummy + pyre_object::rordereddict::GcRefOffsets,
-    S: std::hash::BuildHasher,
-    (K, V): pyre_object::rordereddict::GcEntriesType,
-{
-    pyre_object::rordereddict::ll_dict_hash_of::<K, V, S, K>(d, &key)
 }
 
 /// One-word residual ABI for [`pyre_object::rordereddict::ll_dict_lookup_trampoline`]
@@ -1047,6 +1033,26 @@ pub mod word_publish {
         }
     }
     impl WordAbi for pyre_object::identitydict::IdentityKey {
+        type Reg = i64;
+        const IS_WORD: bool = false;
+        fn from_reg(reg: i64) -> Self {
+            Self(reg as usize as pyre_object::PyObjectRef)
+        }
+        fn into_reg(self) -> i64 {
+            self.0 as usize as i64
+        }
+    }
+    impl WordAbi for pyre_object::dictmultiobject::ObjectKey {
+        type Reg = i64;
+        const IS_WORD: bool = false;
+        fn from_reg(reg: i64) -> Self {
+            Self(reg as usize as pyre_object::PyObjectRef)
+        }
+        fn into_reg(self) -> i64 {
+            self.0 as usize as i64
+        }
+    }
+    impl WordAbi for pyre_object::setobject::IdentitySetKey {
         type Reg = i64;
         const IS_WORD: bool = false;
         fn from_reg(reg: i64) -> Self {
@@ -4380,17 +4386,6 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>) {
         "pyre_interpreter::objspace::descroperation::jit_bigint_divrem_returns_lhs_remainder",
         crate::objspace::descroperation::jit_bigint_divrem_returns_lhs_remainder,
     );
-    // Floored `divmod` projections used by the zero-checked interpreter seams.
-    cp2!(
-        &mut entries,
-        "pyre_interpreter::objspace::descroperation::jit_bigint_div_floor",
-        crate::objspace::descroperation::jit_bigint_div_floor,
-    );
-    cp2!(
-        &mut entries,
-        "pyre_interpreter::objspace::descroperation::jit_bigint_mod_floor",
-        crate::objspace::descroperation::jit_bigint_mod_floor,
-    );
     // Machine-int-divisor legs of the same seams (`_int_floordiv` / `_int_mod`).
     cp2!(
         &mut entries,
@@ -5208,12 +5203,6 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>) {
         "pyre_object::jit_int_set_has_key",
         pyre_object::setobject::jit_int_set_has_key,
     );
-    cpa2!(
-        &mut entries,
-        "pyre_object::setobject::jit_int_set_add",
-        "pyre_object::jit_int_set_add",
-        pyre_object::setobject::jit_int_set_add,
-    );
     cpa1!(
         &mut entries,
         "pyre_object::unicodeobject::jit_str_is_true",
@@ -6001,16 +5990,6 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>) {
         "pyre_object::dictmultiobject::w_dict_unicode_key_hash",
         "pyre_object::w_dict_unicode_key_hash",
         pyre_object::dictmultiobject::__majit_call_target_w_dict_unicode_key_hash,
-    );
-    // A runtime-mutable global counter, not a build-time constant: bind the
-    // read seam by address so the JIT calls it instead of folding whatever
-    // serial the build process saw. Same shape for the `W_SetObject.set_id`
-    // counter the `w_set_new` body calls.
-    pa0!(
-        &mut entries,
-        "pyre_object::setobject::fresh_set_id",
-        "pyre_object::fresh_set_id",
-        pyre_object::setobject::fresh_set_id,
     );
     // `quasiimmut.py _invalidate_now`, shared by both `?` fields.
     upa1!(
@@ -6858,7 +6837,7 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>) {
         pyre_object::PyObjectRef,
         pyre_object::dictmultiobject::IntKeyHash,
     >(&mut entries);
-    // The graph passes a one-word key by value; the shim borrows it (see ll_dict_hash_of_word).
+    // The graph passes a one-word key by value (`rordereddict.py` `ll_call_lookup_function(d, key, hash, flag)`).
     register_rdict_key_word_inst::<
         i64,
         pyre_object::PyObjectRef,
@@ -6934,16 +6913,22 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>) {
         (),
         pyre_object::dictmultiobject::ObjectKeyBuildHasher,
     >(&mut entries);
+    register_rdict_setitem_inst::<
+        pyre_object::dictmultiobject::ObjectKey,
+        (),
+        pyre_object::dictmultiobject::ObjectKeyBuildHasher,
+    >(&mut entries);
     register_rdict_dont_look_inside_inst::<i64, (), pyre_object::dictmultiobject::IntKeyHash>(
         &mut entries,
     );
     register_rdict_key_word_inst::<i64, (), pyre_object::dictmultiobject::IntKeyHash>(&mut entries);
-    register_rdict_dont_look_inside_inst::<
+    register_rdict_setitem_inst::<i64, (), pyre_object::dictmultiobject::IntKeyHash>(&mut entries);
+    register_rdict_key_by_address_inst::<
         pyre_object::dictmultiobject::BytesKey,
         (),
         pyre_object::dictmultiobject::BytesKeyHash,
     >(&mut entries);
-    register_rdict_key_by_address_inst::<
+    register_rdict_setitem_inst::<
         pyre_object::dictmultiobject::BytesKey,
         (),
         pyre_object::dictmultiobject::BytesKeyHash,
@@ -6958,7 +6943,17 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>) {
         (),
         pyre_object::dictmultiobject::StrKeyBuildHasher,
     >(&mut entries);
+    register_rdict_setitem_inst::<
+        pyre_object::celldict::StrKey,
+        (),
+        pyre_object::dictmultiobject::StrKeyBuildHasher,
+    >(&mut entries);
     register_rdict_dont_look_inside_inst::<
+        pyre_object::setobject::IdentitySetKey,
+        (),
+        std::collections::hash_map::RandomState,
+    >(&mut entries);
+    register_rdict_setitem_inst::<
         pyre_object::setobject::IdentitySetKey,
         (),
         std::collections::hash_map::RandomState,
@@ -7030,7 +7025,9 @@ fn register_replace_value_inst(entries: &mut Vec<(&'static str, i64)>) {
 
 fn register_rdict_dont_look_inside_inst<K, V, S>(entries: &mut Vec<(&'static str, i64)>)
 where
-    K: std::hash::Hash
+    K: ResidualSlot
+        + WasmWord
+        + std::hash::Hash
         + Eq
         + Copy
         + pyre_object::rordereddict::EntryDummy
@@ -7073,7 +7070,9 @@ where
 
 fn register_rdict_key_by_address_inst<K, V, S>(entries: &mut Vec<(&'static str, i64)>)
 where
-    K: std::hash::Hash
+    K: ResidualSlot
+        + WasmWord
+        + std::hash::Hash
         + Eq
         + Copy
         + pyre_object::rordereddict::DirectCompare
@@ -7093,6 +7092,12 @@ where
         entries,
         "pyre_object::rordereddict::ll_dict_lookup_trampoline",
         pyre_object::rordereddict::ll_dict_lookup_trampoline::<K, V, S, K>,
+        &kvsk,
+    );
+    p3_inst!(
+        entries,
+        "pyre_object::rordereddict::ll_dict_lookup_for_store_trampoline",
+        pyre_object::rordereddict::ll_dict_lookup_for_store_trampoline::<K, V, S, K>,
         &kvsk,
     );
     p3_inst!(
@@ -7137,6 +7142,12 @@ where
     );
     p3_inst!(
         entries,
+        "pyre_object::rordereddict::ll_dict_lookup_for_store_trampoline",
+        pyre_object::rordereddict::ll_dict_lookup_for_store_trampoline::<K, V, S, K>,
+        &kvsk,
+    );
+    p3_inst!(
+        entries,
         "pyre_object::rordereddict::ll_dict_contains_trampoline",
         ll_dict_contains_trampoline_word::<K, V, S>,
         &kvsk,
@@ -7144,7 +7155,7 @@ where
     p2_inst!(
         entries,
         "pyre_object::rordereddict::ll_dict_hash_of",
-        ll_dict_hash_of_word::<K, V, S>,
+        pyre_object::rordereddict::ll_dict_hash_of::<K, V, S, K>,
         &kvsk,
     );
 }
@@ -8033,6 +8044,31 @@ pub fn jit_static_ref_addrs() -> Vec<(&'static str, i64)> {
         ref_addr!(
             "dictmultiobject::INT_DICT_STRATEGY",
             dictmultiobject::INT_DICT_STRATEGY
+        ),
+        // `space.fromcache(<Strategy>)` prebuilt instances (setobject.py), same as the dict rows above.
+        ref_addr!(
+            "setobject::EMPTY_SET_STRATEGY",
+            setobject::EMPTY_SET_STRATEGY
+        ),
+        ref_addr!(
+            "setobject::OBJECT_SET_STRATEGY",
+            setobject::OBJECT_SET_STRATEGY
+        ),
+        ref_addr!(
+            "setobject::INTEGER_SET_STRATEGY",
+            setobject::INTEGER_SET_STRATEGY
+        ),
+        ref_addr!(
+            "setobject::BYTES_SET_STRATEGY",
+            setobject::BYTES_SET_STRATEGY
+        ),
+        ref_addr!(
+            "setobject::ASCII_SET_STRATEGY",
+            setobject::ASCII_SET_STRATEGY
+        ),
+        ref_addr!(
+            "setobject::IDENTITY_SET_STRATEGY",
+            setobject::IDENTITY_SET_STRATEGY
         ),
         // A translated `W_DictObject.dstrategy` holds the address of the
         // non-zero-sized holder, not the zero-sized strategy implementation.
@@ -9355,7 +9391,7 @@ mod tests {
         for (template, expected) in [
             (
                 "pyre_object::rordereddict::ll_dict_hash_of",
-                super::ll_dict_hash_of_word::<K, V, S> as *const (),
+                pyre_object::rordereddict::ll_dict_hash_of::<K, V, S, K> as *const (),
             ),
             (
                 "pyre_object::rordereddict::ll_dict_lookup_trampoline",
@@ -9377,11 +9413,15 @@ mod tests {
         let mut d = pyre_object::dictmultiobject::IntDictStorage::new();
         d.insert(7, 1 as usize as pyre_object::PyObjectRef);
         assert!(
-            super::ll_dict_lookup_trampoline_word(&d, super::ll_dict_hash_of_word(&d, 7), 7) >= 0
+            super::ll_dict_lookup_trampoline_word(
+                &d,
+                pyre_object::rordereddict::ll_dict_hash_of(&d, 7),
+                7
+            ) >= 0
         );
         assert!(!super::ll_dict_contains_trampoline_word(
             &d,
-            super::ll_dict_hash_of_word(&d, 8),
+            pyre_object::rordereddict::ll_dict_hash_of(&d, 8),
             8
         ));
     }
@@ -10670,15 +10710,6 @@ mod tests {
             set_int
         );
         assert_eq!(bindings["pyre_object::jit_int_set_has_key"], set_int);
-        let set_add_int = occupied_published_addr(
-            "pyre_object::setobject::jit_int_set_add",
-            pyre_object::setobject::jit_int_set_add as *const () as usize as i64,
-        );
-        assert_eq!(
-            bindings["pyre_object::setobject::jit_int_set_add"],
-            set_add_int
-        );
-        assert_eq!(bindings["pyre_object::jit_int_set_add"], set_add_int);
     }
 
     #[test]

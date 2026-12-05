@@ -1211,6 +1211,17 @@ pub extern "C" fn try_gc_write_barrier(obj: GCREF) -> bool {
     }
 }
 
+/// Source spelling of `llop.gc_writebarrier` in front of a GC store the
+/// caller performs next. Native execution runs [`try_gc_write_barrier`];
+/// jitcode is produced before the GC transform, so source translation erases
+/// this call and the backend rewrite (`rewrite.py`
+/// `handle_write_barrier_setfield` / `handle_write_barrier_setarrayitem`)
+/// supplies the barrier in front of the store.
+#[inline]
+pub fn gc_store_write_barrier(obj: GCREF) {
+    let _ = try_gc_write_barrier(obj);
+}
+
 /// Write barrier for a store into an object that may belong to the
 /// prebuilt family.
 ///

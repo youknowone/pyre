@@ -2640,6 +2640,13 @@ pub fn overflowerror_exitcase() -> ExitCase {
     ExitCase::Const(ConstValue::builtin("OverflowError"))
 }
 
+/// `except ZeroDivisionError`. Same `ConstValue::builtin` shape as
+/// [`overflowerror_exitcase`]; `rbigint.divmod` / `int_divmod` /
+/// `int_floordiv` raise it (`rpython/rlib/rbigint.py`).
+pub fn zerodivisionerror_exitcase() -> ExitCase {
+    ExitCase::Const(ConstValue::builtin("ZeroDivisionError"))
+}
+
 /// RPython `Link.args` items are Variables or Constants —
 /// `Link.args: List[Hlvalue]` (`flowspace/model.py`) where
 /// `Hlvalue = Variable | Constant`.  Both arms carry the
@@ -8709,7 +8716,7 @@ fn model_op_llop_name(kind: &OpKind) -> Option<&str> {
 /// (a constant, an input, a jit marker, an arithmetic mnemonic the table
 /// does not spell) keeps [`crate::inline::is_pure_op`]'s classification.
 /// Calls are classified recursively by [`rec_op_has_side_effects`] instead.
-fn op_has_side_effects(kind: &OpKind) -> bool {
+pub(crate) fn op_has_side_effects(kind: &OpKind) -> bool {
     model_op_llop_name(kind)
         .and_then(|opname| {
             crate::translator::rtyper::lltypesystem::lloperation::ll_operations().get(opname)

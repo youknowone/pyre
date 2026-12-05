@@ -10,9 +10,10 @@ use crate::model::{CallTarget, OpKind};
 use majit_charon_reader::{Llbc, ullbc::NameSeg};
 
 use crate::front::mir::tests::{
-    const_artifact, empty_generics, empty_llbc, fixture_llbc, init_fun, item_meta_json,
-    llbc_with_types, llbc_with_types_funs_globals, named_const_global, nullary_calls_ending,
-    option_enum, reader_fun, scalar_ty, span_json, u32_ty, unit_fn_ptr, usize_ty,
+    const_artifact, empty_generics, empty_llbc, fixture_llbc, gctype_impl_row, gctype_trait_decl,
+    init_fun, item_meta_json, llbc_with_types, llbc_with_types_funs_globals,
+    llbc_with_types_funs_globals_traits, named_const_global, nullary_calls_ending, option_enum,
+    reader_fun, scalar_ty, span_json, u32_ty, unit_fn_ptr, usize_ty,
 };
 
 /// `Isize`/`Usize` truncate to the target word (`lltype.py` `cast_primitive`).
@@ -4089,7 +4090,7 @@ fn oncelock_usize_get_or_init_cast_to_struct_ptr_llbc(
             "ty": cell_ty
         }),
     ];
-    llbc_with_types_funs_globals(
+    llbc_with_types_funs_globals_traits(
         "fixture",
         vec![
             oncelock_fn_type_decl(
@@ -4103,6 +4104,8 @@ fn oncelock_usize_get_or_init_cast_to_struct_ptr_llbc(
         ],
         funs,
         globals,
+        vec![gctype_trait_decl()],
+        vec![gctype_impl_row(1)],
     )
 }
 

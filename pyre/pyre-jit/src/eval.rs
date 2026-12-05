@@ -988,9 +988,9 @@ unsafe fn ascii_set_storage_custom_trace(obj_addr: usize, f: &mut dyn FnMut(*mut
 }
 
 /// `IdentitySetStrategy` / `rerased.new_erasing_pair("identityset")` for a set.
-/// The key is an `IdentitySetKey` (the object, plus its insertion digest).
+/// The key is an `IdentitySetKey` (the object itself).
 /// Forward the entries array; its type registration traces the object
-/// pointer. The digest is not a GC reference. Values are `()`.
+/// pointer. Values are `()`.
 unsafe fn identity_set_storage_custom_trace(
     obj_addr: usize,
     f: &mut dyn FnMut(*mut majit_ir::GcRef),
@@ -5953,10 +5953,9 @@ fn build_gc() -> Box<MiniMarkGC> {
     );
     // `IdentitySetStrategy` storage box. After the ascii set pair so no
     // existing type id moves. The entries array traces the object pointer
-    // on `IdentitySetKey` (`IdentitySetKey::GC_REF_OFFSETS`); the insertion
-    // digest is not a pointer, and values are `()`. The identity-dict
-    // entries id is `(IdentityKey, PyObjectRef)`; this pair is
-    // `(IdentitySetKey, ())`.
+    // on `IdentitySetKey` (`IdentitySetKey::GC_REF_OFFSETS`); values are
+    // `()`. The identity-dict entries id is `(IdentityKey, PyObjectRef)`;
+    // this pair is `(IdentitySetKey, ())`.
     register_traced_storage_box::<pyre_object::setobject::IdentitySetStorage>(
         &mut gc,
         &pyre_object::setobject::IDENTITY_SET_STORAGE_GC_TYPE_ID_CELL,
@@ -21095,7 +21094,6 @@ mod tests {
             symbolic_stack_types: vec![Type::Ref, Type::Int],
             registers_r: vec![OpRef::NONE; max_color + 1],
             concrete_stack: vec![],
-            concrete_namespace: frame.get_w_globals(),
             vable_last_instr: ctx.const_int(999),
             vable_pycode: ctx.const_ref(0xdead),
             vable_valuestackdepth: ctx.const_int(111),
@@ -21211,7 +21209,6 @@ mod tests {
             symbolic_stack_types: vec![Type::Ref, Type::Int],
             registers_r,
             concrete_stack: vec![],
-            concrete_namespace: frame.get_w_globals(),
             vable_last_instr: ctx.const_int(0),
             vable_pycode: ctx.const_ref(0),
             vable_valuestackdepth: ctx.const_int(0),
@@ -21305,7 +21302,6 @@ mod tests {
             symbolic_stack_types: vec![Type::Ref, Type::Int],
             registers_r: vec![OpRef::NONE; max_color + 1],
             concrete_stack: vec![],
-            concrete_namespace: frame.get_w_globals(),
             vable_last_instr: ctx.const_int(0),
             vable_pycode: ctx.const_ref(0),
             vable_valuestackdepth: ctx.const_int(0),
@@ -21380,7 +21376,6 @@ mod tests {
             symbolic_stack_types: vec![Type::Ref, Type::Int],
             registers_r: vec![OpRef::NONE; max_color + 1],
             concrete_stack: vec![],
-            concrete_namespace: frame.get_w_globals(),
             vable_last_instr: ctx.const_int(0),
             vable_pycode: ctx.const_ref(0),
             vable_valuestackdepth: ctx.const_int(0),
@@ -21506,7 +21501,6 @@ mod tests {
                 symbolic_stack_types: vec![Type::Ref, Type::Ref, Type::Ref, Type::Ref],
                 registers_r: vec![OpRef::NONE; 8],
                 concrete_stack: vec![],
-                concrete_namespace: frame.get_w_globals(),
                 vable_last_instr: ctx.const_int(resume_pc as i64 - 1),
                 vable_pycode: ctx.const_ref(frame.pycode as usize as i64),
                 vable_valuestackdepth: ctx.const_int(7),
@@ -21673,7 +21667,6 @@ mod tests {
             symbolic_stack_types: vec![Type::Ref, Type::Ref, Type::Ref, Type::Ref],
             registers_r: vec![OpRef::NONE; 8],
             concrete_stack: vec![],
-            concrete_namespace: frame.get_w_globals(),
             vable_last_instr: ctx.const_int(resume_pc as i64 - 1),
             vable_pycode: ctx.const_ref(frame.pycode as usize as i64),
             vable_valuestackdepth: ctx.const_int(7),
@@ -21810,7 +21803,6 @@ mod tests {
             symbolic_stack_types: vec![Type::Ref, Type::Ref],
             registers_r: vec![local0, stack0, stack1],
             concrete_stack: vec![],
-            concrete_namespace: frame.get_w_globals(),
             vable_last_instr: ctx.const_int(target_pc as i64 - 1),
             vable_pycode: ctx.const_ref(frame.pycode as usize as i64),
             vable_valuestackdepth: ctx.const_int(3),
