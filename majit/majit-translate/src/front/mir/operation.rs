@@ -5243,6 +5243,11 @@ impl<'a> Lowering<'a> {
         dest_ty: &TyRef,
         dest_local: Option<usize>,
     ) -> Result<(Option<OpKind>, Variable), LowerError> {
+        self.require_gcarray_item_ptr_producer(
+            mir_bb,
+            dest_ty,
+            GcArrayItemPtrProducer::Rvalue(&rvalue),
+        )?;
         match rvalue {
             Rvalue::Use(operand, _) => {
                 let v = self.resolve_operand(mir_bb, operand)?;

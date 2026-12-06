@@ -4975,6 +4975,11 @@ impl<'a> Lowering<'a> {
         dest: Place,
         rvalue: Rvalue,
     ) -> Result<(), LowerError> {
+        self.require_gcarray_item_ptr_producer(
+            mir_bb,
+            &dest.ty,
+            GcArrayItemPtrProducer::Rvalue(&rvalue),
+        )?;
         // The destination place's post-projection type is the rvalue's
         // result type (for both a `Local` slot and a `place.field`
         // write).  `build_rvalue` reads it to pick a cast's result bank.

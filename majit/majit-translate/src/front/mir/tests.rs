@@ -84909,6 +84909,168 @@ fn gcarray_item_pointer_returned_from_helper_is_getinteriorfield() {
     );
 }
 
+fn item_ptr_producer_llbc(caller: serde_json::Value) -> Llbc {
+    let i64_ty = interior_i64();
+    let usize_ty = interior_usize();
+    let item = interior_adt(0);
+    let item_decl = interior_struct(
+        0,
+        &["fixture", "Item"],
+        &[("value", i64_ty)],
+        8,
+        &[0],
+        false,
+    );
+    let wrapper = interior_struct(
+        1,
+        &["fixture", "ItemArray"],
+        &[("length", usize_ty), ("items", interior_array_zero(item))],
+        16,
+        &[0, 8],
+        false,
+    );
+    llbc_with_declared_gc("fixture", vec![item_decl, wrapper], vec![caller], &[1])
+}
+
+fn item_ptr_producer_body(
+    name: &str,
+    arg_count: u64,
+    inputs: Vec<serde_json::Value>,
+    output: serde_json::Value,
+    extra_locals: Vec<serde_json::Value>,
+    rvalue: serde_json::Value,
+) -> serde_json::Value {
+    let mut locals = vec![interior_local(0, None, &output)];
+    locals.extend(extra_locals);
+    interior_caller(
+        name,
+        arg_count,
+        inputs,
+        output.clone(),
+        locals,
+        vec![interior_bb(
+            vec![interior_assign(interior_place(0, &output), rvalue)],
+            interior_return(),
+        )],
+    )
+}
+
+fn assert_item_ptr_producer_rejected(name: &str, llbc: &Llbc, shape: &str) {
+    let err = crate::test_support::lower_function(llbc, name)
+        .expect_err("item pointer producer must be Unsupported");
+    match err {
+        super::LowerError::Unsupported(msg) => {
+            assert!(msg.contains(name), "{msg}");
+            assert!(msg.contains("must come from its GcArray"), "{msg}");
+            assert!(msg.contains("Item"), "{msg}");
+            assert!(msg.contains(shape), "{msg}");
+        }
+        other => panic!("expected Unsupported, got {other:?}"),
+    }
+}
+
+/// `&raw mut` of a by-value item is not `direct_arrayitems`.
+/// `_ptr._expose` keeps that address an ordinary pointer.
+#[test]
+fn item_ptr_standalone_local_address_is_rejected() {
+    let item = interior_adt(0);
+    let item_ptr = interior_raw_mut(item.clone());
+    let name = "item_ptr_standalone_local_address_is_rejected";
+    let caller = item_ptr_producer_body(
+        name,
+        0,
+        vec![],
+        item_ptr.clone(),
+        vec![interior_local(1, Some("item"), &item)],
+        serde_json::json!({
+            "RawPtr": {
+                "place": interior_place(1, &item),
+                "kind": "Mut",
+                "ptr_metadata": null
+            }
+        }),
+    );
+    let llbc = item_ptr_producer_llbc(caller);
+    assert_item_ptr_producer_rejected(name, &llbc, "RawPtr");
+}
+
+/// `usize as *mut Item` is not an item pointer from the `GcArray`.
+#[test]
+fn item_ptr_usize_cast_is_rejected() {
+    let item_ptr = interior_raw_mut(interior_adt(0));
+    let usize_ty = interior_usize();
+    let name = "item_ptr_usize_cast_is_rejected";
+    let caller = item_ptr_producer_body(
+        name,
+        1,
+        vec![usize_ty.clone()],
+        item_ptr.clone(),
+        vec![interior_local(1, Some("bits"), &usize_ty)],
+        serde_json::json!({
+            "UnaryOp": [
+                {"Cast": {"RawPtr": [usize_ty.clone(), item_ptr.clone()]}},
+                {"Move": interior_place(1, &usize_ty)}
+            ]
+        }),
+    );
+    let llbc = item_ptr_producer_llbc(caller);
+    assert_item_ptr_producer_rejected(name, &llbc, "UnaryOp");
+}
+
+/// `*mut u8 as *mut Item` is a different pointee, not the items field.
+#[test]
+fn item_ptr_other_pointee_cast_is_rejected() {
+    let item_ptr = interior_raw_mut(interior_adt(0));
+    let byte_ptr = interior_raw_mut(interior_u8());
+    let name = "item_ptr_other_pointee_cast_is_rejected";
+    let caller = item_ptr_producer_body(
+        name,
+        1,
+        vec![byte_ptr.clone()],
+        item_ptr.clone(),
+        vec![interior_local(1, Some("bytes"), &byte_ptr)],
+        serde_json::json!({
+            "Cast": [
+                "PtrToPtr",
+                {"Move": interior_place(1, &byte_ptr)},
+                item_ptr.clone()
+            ]
+        }),
+    );
+    let llbc = item_ptr_producer_llbc(caller);
+    assert_item_ptr_producer_rejected(name, &llbc, "Cast");
+}
+
+/// `*mut Item as *const Item` forwards the same item pointer.
+#[test]
+fn item_ptr_mut_to_const_cast_lowers() {
+    let item = interior_adt(0);
+    let item_mut = interior_raw_mut(item.clone());
+    let item_const = interior_raw_const(item);
+    let name = "item_ptr_mut_to_const_cast_lowers";
+    let caller = item_ptr_producer_body(
+        name,
+        1,
+        vec![item_mut.clone()],
+        item_const.clone(),
+        vec![interior_local(1, Some("ptr"), &item_mut)],
+        serde_json::json!({
+            "Cast": [
+                "PtrToPtr",
+                {"Move": interior_place(1, &item_mut)},
+                item_const
+            ]
+        }),
+    );
+    let llbc = item_ptr_producer_llbc(caller);
+    let graph = lower_interior(&llbc, name);
+    assert!(
+        graph.name.contains(name),
+        "same-pointee cast must lower; name={}",
+        graph.name
+    );
+}
+
 fn mut_container_ref_assign(
     dest: u64,
     dest_ty: &serde_json::Value,

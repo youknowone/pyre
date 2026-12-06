@@ -138,14 +138,19 @@ impl<'a> Lowering<'a> {
         // Destination must be a plain `Local(i)` — projection-typed
         // destinations are not produced for monomorphized calls in any
         // body we extract today; fail-loud if Charon surfaces one.
-        let dest_local = match call.dest.kind {
-            PlaceKind::Local(i) => i as usize,
+        let dest_local = match &call.dest.kind {
+            PlaceKind::Local(i) => *i as usize,
             _ => {
                 return Err(LowerError::Unsupported(format!(
                     "bb{mir_bb}: Call with projection-destination not supported"
                 )));
             }
         };
+        self.require_gcarray_item_ptr_producer(
+            mir_bb,
+            &call.dest.ty,
+            GcArrayItemPtrProducer::Call(&call),
+        )?;
         self.clear_atomic_slots(dest_local);
         // `FromResidual::from_residual` of remaining-pointer
         // `Option<&mut V>` is `None` (`option.rs` `from_residual`).
