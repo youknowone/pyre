@@ -2,7 +2,7 @@
 # Ratcheted by scripts/check-rtyper-skip-subjects.py: a name may
 # leave this list, and may not join it.  Empty is the epic's
 # done-when.
-# corpus=7b737aee5bf3660e platform=darwin
+# corpus=75d0f60b424006ff platform=darwin
 two-phase-annotate-skipped	baseobjspace::fixedview_impl__spec_c684d1c2f14dd62d
 two-phase-annotate-skipped	bool::<Impl>::then__spec_PyError_closure_1_87bfa570c7a93d51
 two-phase-annotate-skipped	builtins::os_error_family_new__spec_exc_os_error_____4bdc9cd5fef31fb7
@@ -253,6 +253,7 @@ two-phase-annotate-skipped	pyre_interpreter::baseobjspace::set
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::setattr_str
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::setitem
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::setitem_bytearray
+two-phase-annotate-skipped	pyre_interpreter::baseobjspace::setitem_bytearray_slice
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::setitem_instance
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::setitem_list
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::setitem_slot
@@ -461,6 +462,8 @@ two-phase-annotate-skipped	pyre_interpreter::eval::<Impl>::unpack_ex__AccessDire
 two-phase-annotate-skipped	pyre_interpreter::eval::<Impl>::unpack_sequence__AccessDirect_None
 two-phase-annotate-skipped	pyre_interpreter::eval::<Impl>::with_except_start__AccessDirect_None
 two-phase-annotate-skipped	pyre_interpreter::eval::eval_frame_plain_with_resume
+two-phase-annotate-skipped	pyre_interpreter::eval::handle_operation_error_attach_tb
+two-phase-annotate-skipped	pyre_interpreter::eval::handle_operation_error_attach_tb__AccessDirect_None
 two-phase-annotate-skipped	pyre_interpreter::eval::instantiate_raised_class
 two-phase-annotate-skipped	pyre_interpreter::eval::load_super_attr_value_w__AccessDirect_None
 two-phase-annotate-skipped	pyre_interpreter::eval::normalize_raise_cause
@@ -474,11 +477,15 @@ two-phase-annotate-skipped	pyre_interpreter::eval::with_except_start_values
 two-phase-annotate-skipped	pyre_interpreter::executioncontext::<Impl>::_trace
 two-phase-annotate-skipped	pyre_interpreter::executioncontext::<Impl>::_trace::<Impl>::call
 two-phase-annotate-skipped	pyre_interpreter::executioncontext::<Impl>::_trace__AccessDirect_None
+two-phase-annotate-skipped	pyre_interpreter::executioncontext::<Impl>::bytecode_only_trace
 two-phase-annotate-skipped	pyre_interpreter::executioncontext::<Impl>::bytecode_only_trace__AccessDirect_None
+two-phase-annotate-skipped	pyre_interpreter::executioncontext::<Impl>::bytecode_trace_after_exception
+two-phase-annotate-skipped	pyre_interpreter::executioncontext::<Impl>::bytecode_trace_after_exception__AccessDirect_None
 two-phase-annotate-skipped	pyre_interpreter::executioncontext::<Impl>::call_trace
 two-phase-annotate-skipped	pyre_interpreter::executioncontext::<Impl>::exception_trace
 two-phase-annotate-skipped	pyre_interpreter::executioncontext::<Impl>::exception_trace__AccessDirect_None
 two-phase-annotate-skipped	pyre_interpreter::executioncontext::<Impl>::return_trace
+two-phase-annotate-skipped	pyre_interpreter::executioncontext::<Impl>::run_trace_func
 two-phase-annotate-skipped	pyre_interpreter::executioncontext::<Impl>::run_trace_func__AccessDirect_None
 two-phase-annotate-skipped	pyre_interpreter::executioncontext::<Impl>::take_pending_loop_exit
 two-phase-annotate-skipped	pyre_interpreter::executioncontext::app_profile_call
@@ -1257,9 +1264,6 @@ two-phase-annotate-skipped	pyre_interpreter::pyopcode::opcode_store_global__Acce
 two-phase-annotate-skipped	pyre_interpreter::pyopcode::opcode_store_name__AccessDirect_None
 two-phase-annotate-skipped	pyre_interpreter::pyopcode::opcode_unary_invert__AccessDirect_None
 two-phase-annotate-skipped	pyre_interpreter::pyopcode::opcode_unary_negative__AccessDirect_None
-two-phase-annotate-skipped	pyre_interpreter::pytraceback::record_application_traceback__AccessDirect_None
-two-phase-annotate-skipped	pyre_interpreter::pytraceback::w_pytraceback_for_frame__AccessDirect_None
-two-phase-annotate-skipped	pyre_interpreter::pytraceback::w_pytraceback_new__AccessDirect_None
 two-phase-annotate-skipped	pyre_interpreter::runtime_ops::binary_slice_values
 two-phase-annotate-skipped	pyre_interpreter::runtime_ops::binary_slice_values_inner
 two-phase-annotate-skipped	pyre_interpreter::runtime_ops::format_value
@@ -1335,8 +1339,6 @@ two-phase-annotate-skipped	pyre_interpreter::warn::warn_category_w_source
 two-phase-annotate-skipped	pyre_interpreter::warn::warn_deprecation
 two-phase-annotate-skipped	pyre_jit::eval::eval_loop_jit
 two-phase-annotate-skipped	pyre_jit::eval::report_exit_frame_delivery__AccessDirect_None
-two-phase-annotate-skipped	pyre_jit::eval::screen_exit_frame_delivery__AccessDirect_None
-two-phase-annotate-skipped	pyre_jit::eval::screen_frame_already_recorded__AccessDirect_None
 two-phase-annotate-skipped	pyre_jit::eval::take_pending_loop_exit
 two-phase-annotate-skipped	pyre_module::module::_cffi_backend::cdataobj::__majit_wrap_cdata_call
 two-phase-annotate-skipped	pyre_module::module::_cffi_backend::cglob::fetch_global_var_addr
@@ -1438,7 +1440,6 @@ two-phase-annotate-skipped	pyre_module::module::_lsprof::<Impl>::enter_return
 two-phase-annotate-skipped	pyre_module::module::_lsprof::<Impl>::ll_timer
 two-phase-annotate-skipped	pyre_module::module::_lsprof::<Impl>::stop_context
 two-phase-annotate-skipped	pyre_module::module::_lsprof::lsprof_call
-two-phase-annotate-skipped	pyre_module::module::_lsprof::profiler_clock
 two-phase-annotate-skipped	pyre_module::module::_lsprof::profiler_methods::<Impl>::__new__
 two-phase-annotate-skipped	pyre_module::module::_lsprof::profiler_methods::<Impl>::clear
 two-phase-annotate-skipped	pyre_module::module::_lsprof::profiler_methods::<Impl>::disable
@@ -1450,8 +1451,6 @@ two-phase-annotate-skipped	pyre_module::module::_lsprof::profiler_methods::__maj
 two-phase-annotate-skipped	pyre_module::module::_lsprof::profiler_methods::__majit_wrap_clear
 two-phase-annotate-skipped	pyre_module::module::_lsprof::profiler_methods::__majit_wrap_disable
 two-phase-annotate-skipped	pyre_module::module::_lsprof::profiler_methods::__majit_wrap_enable
-two-phase-annotate-skipped	pyre_module::module::_lsprof::read_real_time
-two-phase-annotate-skipped	pyre_module::module::_lsprof::read_timestamp
 two-phase-annotate-skipped	pyre_module::module::_lsprof::stats_entry_methods::<Impl>::__repr__
 two-phase-annotate-skipped	pyre_module::module::_lsprof::stats_entry_methods::__fastfunc___repr__
 two-phase-annotate-skipped	pyre_module::module::_lsprof::stats_entry_methods::__majit_wrap___repr__
@@ -1738,7 +1737,6 @@ two-phase-annotate-skipped	pyre_object::listobject::w_list_items_copy_as_vec_mod
 two-phase-annotate-skipped	pyre_object::lltype::malloc_typed
 two-phase-annotate-skipped	pyre_object::module::w_module_new_managed
 two-phase-annotate-skipped	pyre_object::setobject::<Impl>::key_at
-two-phase-annotate-skipped	pyre_object::setobject::key_at_slot
 two-phase-annotate-skipped	pyre_object::setobject::unwrapped_key_object
 two-phase-annotate-skipped	rustpython_sre_engine::engine::<Impl>::default
 two-phase-annotate-skipped	rustpython_sre_engine::string::<Impl>::adjust_cursor
