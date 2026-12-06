@@ -1623,17 +1623,7 @@ pub(crate) fn walker_capture_snapshot_for_last_guard_impl<Sym: WalkSym>(
                     false,
                 );
                 let helper_sections_ok = match &frames {
-                    Ok(frames) => frames.iter().all(|f| {
-                        if !crate::state::jitcode_is_transparent_helper(f.jitcode_index as i32) {
-                            return true;
-                        }
-                        match f.resume_marker_jit_pc {
-                            Some(pc) => {
-                                !helper_resume_reaches_blocker(f.jitcode_index as usize, pc, None)
-                            }
-                            None => false,
-                        }
-                    }),
+                    Ok(frames) => helper_sections_have_unblocked_markers(frames),
                     Err(_) => false,
                 };
                 if let (Ok(frames), true) = (frames, helper_sections_ok) {
@@ -5533,6 +5523,22 @@ fn looked_inside_helper_resume_frames<Sym: WalkSym>(
     Ok(frames)
 }
 
+/// Every helper section has a `resume_marker_jit_pc` that
+/// [`helper_resume_reaches_blocker`] cannot reach. Python frames pass.
+/// `blackhole.py` `blackhole_from_resumedata` refuses a numbered pc whose
+/// remaining body can still reach `bhimpl_abort`.
+fn helper_sections_have_unblocked_markers(frames: &[InlineParentFrame]) -> bool {
+    frames.iter().all(|f| {
+        if !crate::state::jitcode_is_transparent_helper(f.jitcode_index as i32) {
+            return true;
+        }
+        match f.resume_marker_jit_pc {
+            Some(pc) => !helper_resume_reaches_blocker(f.jitcode_index as usize, pc, None),
+            None => false,
+        }
+    })
+}
+
 /// Assemble the numbered helper frames at `op_pc` and whether they are
 /// runnable: `capture_resumedata` can number the helper section at this
 /// guard, so the blackhole resumes inside the helper rather than at the
@@ -6580,6 +6586,42 @@ pub(crate) fn walker_capture_multi_frame_inline_snapshot<Sym: WalkSym>(
     guard_stamp: GuardStampTarget,
 ) -> Result<(), DispatchError> {
     if ctx.fbw_mode.transparent_helper_subwalk {
+        // `pyjitpl.py` `MetaInterp.capture_resumedata` / `opencoder.py`
+        // `Trace.capture_resumedata` number every `MIFrame`, including the
+        // innermost executing helper. A CallResult/Converted helper whose
+        // innermost Python parent is a dest-cleared after-CALL leftover
+        // (`innermost_python_in_a_call_leftover`) is numbered with its
+        // unpublished ancestors (`looked_inside_helper_resume_frames`,
+        // `call_entry_parent=false`): `blackhole.py` `_setup_return_value_r`
+        // fills that dest from the helper section.
+        // A CALL-entry parent (`Backxlat`) keeps the CALL-entry image because
+        // the parent walk owns the conversion, e.g.
+        // `binary_slice_values_inner` → `w_str_from_storage_and_length`,
+        // `W_ListObject.descr_pop` around `w_list_pop_end_inner`.
+        // `CalleePrologue` (void `call_trace`) is not the CALL's result.
+        // A missing marker or a remaining body that
+        // `helper_resume_reaches_blocker` can reach keeps `parent_frames`
+        // unchanged; the leftover then collapses/refuses in
+        // `walker_capture_transparent_helper_snapshot`.
+        let leftover = parent_frames
+            .last()
+            .is_some_and(innermost_python_in_a_call_leftover);
+        let parent_frames =
+            if ctx.fbw_mode.helper_return != HelperReturn::CalleePrologue && leftover {
+                match looked_inside_helper_resume_frames(
+                    ctx,
+                    callee_op_pc,
+                    after_residual_call,
+                    &scope,
+                    parent_frames.clone(),
+                    false,
+                ) {
+                    Ok(frames) if helper_sections_have_unblocked_markers(&frames) => frames,
+                    _ => parent_frames,
+                }
+            } else {
+                parent_frames
+            };
         return walker_capture_transparent_helper_snapshot(
             ctx,
             callee_op_pc,
