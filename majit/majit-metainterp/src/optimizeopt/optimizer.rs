@@ -4636,6 +4636,7 @@ impl Optimizer {
             state.patchguardop = self.patchguardop.clone();
             #[cfg(any(debug_assertions, feature = "jit-audits"))]
             state.audit_exported_graph("export_bridge");
+            // unexercised by the arena audit; walk kept
             state.adopt_exported_graph();
             self.exported_loop_state = Some(state);
             // unroll.py:234-236 returns `self._newoperations` whole, so the

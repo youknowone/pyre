@@ -396,19 +396,18 @@ fn forget_optimization_info<T: OptimizationInfoItem>(items: &[T]) {
     }
 }
 
-/// `history.py` `Const` objects in `ResOp.args` stay reachable after
-/// `compile.py` `forget_optimization_info` clears `_forwarded`. `Operand` is
-/// `Copy` and names an `OP_CONST` cell without a count, so the compile
-/// arena must adopt those cells (`CompileArena::adopt_closure`) before
-/// the slot drops.
-fn adopt_ops_constants(arena: &majit_ir::CompileArena, site: &'static str, ops: &[OpRc]) {
+/// Gated producer-held audit for a compiled op list (`CompileArena::audit_args_held`).
+/// Release builds are empty. Unexercised sites keep `CompileArena::adopt_args_of`
+/// at the call site (`history.py` Const cells named by `Operand` after
+/// `compile.py` `forget_optimization_info`).
+#[inline(always)]
+fn audit_ops_held(arena: &majit_ir::CompileArena, site: &'static str, ops: &[OpRc]) {
     #[cfg(any(debug_assertions, feature = "jit-audits"))]
     arena.audit_args_held(site, ops);
     #[cfg(not(any(debug_assertions, feature = "jit-audits")))]
     {
-        let _ = site;
+        let _ = (arena, site, ops);
     }
-    arena.adopt_args_of(ops);
 }
 
 trait OptimizationInfoItem {
@@ -10503,7 +10502,9 @@ impl<M: Clone> MetaInterp<M> {
                 // convert at this (vec_all-gated) boundary.
                 // `Op::clone` resets `_forwarded`; adopt Const cells first
                 // so the copied `OP_CONST` args stay alive (`history.py` Const).
-                adopt_ops_constants(&unroll_opt.compile_arena, "loop_vec", &optimized_ops);
+                audit_ops_held(&unroll_opt.compile_arena, "loop_vec", &optimized_ops);
+                // unexercised by the arena audit; walk kept
+                unroll_opt.compile_arena.adopt_args_of(&optimized_ops);
                 let plain_ops: Vec<Op> = optimized_ops.iter().map(|rc| (**rc).clone()).collect();
                 let vec_arena = Rc::clone(&unroll_opt.compile_arena);
                 crate::optimizeopt::vector::apply_loop_vectorization(
@@ -10893,7 +10894,7 @@ impl<M: Clone> MetaInterp<M> {
         // compile.py send_loop_to_backend: forget_optimization_info on the
         // operations and inputargs before the virtualizable reload rewrites
         // them through `_forwarded`.
-        adopt_ops_constants(&unroll_opt.compile_arena, "loop", &compiled_ops);
+        audit_ops_held(&unroll_opt.compile_arena, "loop", &compiled_ops);
         forget_optimization_info(&compiled_ops);
         forget_optimization_info(&inputargs);
         self.patch_new_loop_to_load_virtualizable_fields(
@@ -12366,7 +12367,9 @@ impl<M: Clone> MetaInterp<M> {
         // compile.py send_loop_to_backend: forget_optimization_info on the
         // operations and inputargs before the virtualizable reload rewrites
         // them through `_forwarded`.
-        adopt_ops_constants(&unroll_opt.compile_arena, "retrace", &combined_ops);
+        audit_ops_held(&unroll_opt.compile_arena, "retrace", &combined_ops);
+        // unexercised by the arena audit; walk kept
+        unroll_opt.compile_arena.adopt_args_of(&combined_ops);
         forget_optimization_info(&combined_ops);
         forget_optimization_info(&inputargs);
         self.patch_new_loop_to_load_virtualizable_fields(
@@ -12631,7 +12634,9 @@ impl<M: Clone> MetaInterp<M> {
         // compile.py:589-599 `debug_start("jit-backend") +
         // profiler.start_backend() ... try: do_compile_bridge ... finally:
         // ... profiler.end_backend() + debug_stop("jit-backend")`.
-        adopt_ops_constants(&unroll_opt.compile_arena, "retrace_bridge", &combined_ops);
+        audit_ops_held(&unroll_opt.compile_arena, "retrace_bridge", &combined_ops);
+        // unexercised by the arena audit; walk kept
+        unroll_opt.compile_arena.adopt_args_of(&combined_ops);
         forget_optimization_info(&combined_ops);
         forget_optimization_info(&inputargs);
         // compile.py do_compile_bridge: log_trace(MARK_TRACE_OPT).write(...)
@@ -13494,7 +13499,7 @@ impl<M: Clone> MetaInterp<M> {
         // compile.py send_loop_to_backend: forget_optimization_info on the
         // operations and inputargs before the virtualizable reload rewrites
         // them through `_forwarded`.
-        adopt_ops_constants(&optimizer.arena, "finish", &optimized_ops);
+        audit_ops_held(&optimizer.arena, "finish", &optimized_ops);
         forget_optimization_info(&optimized_ops);
         forget_optimization_info(&inputargs);
         self.patch_new_loop_to_load_virtualizable_fields(
@@ -13934,7 +13939,9 @@ impl<M: Clone> MetaInterp<M> {
         // compile.py send_loop_to_backend: forget_optimization_info on the
         // operations and inputargs before the virtualizable reload rewrites
         // them through `_forwarded`.
-        adopt_ops_constants(&optimizer.arena, "simple_loop", &compiled_ops);
+        audit_ops_held(&optimizer.arena, "simple_loop", &compiled_ops);
+        // unexercised by the arena audit; walk kept
+        optimizer.arena.adopt_args_of(&compiled_ops);
         forget_optimization_info(&compiled_ops);
         forget_optimization_info(&inputargs);
         self.patch_new_loop_to_load_virtualizable_fields(
@@ -16373,7 +16380,7 @@ impl<M: Clone> MetaInterp<M> {
         // compile.py send_loop_to_backend: forget_optimization_info on the
         // operations and inputargs before the virtualizable reload rewrites
         // them through `_forwarded`.
-        adopt_ops_constants(&optimizer.arena, "entry_bridge", &optimized_ops);
+        audit_ops_held(&optimizer.arena, "entry_bridge", &optimized_ops);
         forget_optimization_info(&optimized_ops);
         forget_optimization_info(&entry_inputargs);
         self.patch_new_loop_to_load_virtualizable_fields(
@@ -17128,7 +17135,7 @@ impl<M: Clone> MetaInterp<M> {
             // profiler.start_backend() ... try: do_compile_bridge ...
             // finally: ... profiler.end_backend() +
             // debug_stop("jit-backend")`.
-            adopt_ops_constants(&optimizer.arena, "bridge", &optimized_ops);
+            audit_ops_held(&optimizer.arena, "bridge", &optimized_ops);
             forget_optimization_info(&optimized_ops);
             forget_optimization_info(bridge_inputargs);
             // compile.py do_compile_bridge: log_trace(MARK_TRACE_OPT).write(...)

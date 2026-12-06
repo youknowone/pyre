@@ -1167,7 +1167,6 @@ impl UnrollOptimizer {
                     state.patchguardop = opt_p1.patchguardop.clone();
                     #[cfg(any(debug_assertions, feature = "jit-audits"))]
                     state.audit_exported_graph("export_p1");
-                    state.adopt_exported_graph();
                     self.all_descrs = std::mem::take(&mut opt_p1.all_descrs);
                     // Box.type parity: retain Phase 1's renamed_inputargs so
                     // the backend can read the reduced LABEL's declared types
@@ -3659,7 +3658,6 @@ impl OptUnroll {
         state.arena = Rc::clone(&ctx.arena);
         #[cfg(any(debug_assertions, feature = "jit-audits"))]
         state.audit_exported_graph("export");
-        state.adopt_exported_graph();
         state
     }
 
