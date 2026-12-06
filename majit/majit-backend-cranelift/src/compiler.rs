@@ -38035,6 +38035,8 @@ mod tests {
 
     #[test]
     fn merged_bridge_keeps_each_guard_not_forced_2_image_after_finish() {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
         let _const_ptr_guard = const_ptr_gc_test_guard();
         let mut gc = MiniMarkGC::with_config(GcConfig {
             nursery_size: 1 << 20,
@@ -38049,6 +38051,7 @@ mod tests {
             &[OpRef::input_arg_int(0)],
             OpRef::NONE.raw(),
             mk_test_resume_guard_descr(vec![Type::Int, Type::Ref]),
+            &arena,
         );
         branch.setfailargs(smallvec::smallvec![
             rb(OpRef::input_arg_int(0)),
@@ -38060,6 +38063,7 @@ mod tests {
                 &[],
                 OpRef::NONE.raw(),
                 mk_test_resume_guard_descr(vec![Type::Int, Type::Ref]),
+                &arena,
             );
             force.setfailargs(smallvec::smallvec![
                 rb(OpRef::int_op(2)),
@@ -38070,10 +38074,16 @@ mod tests {
                     OpCode::IntAdd,
                     &[OpRef::input_arg_int(0), OpRef::const_int(increment)],
                     2,
+                    &arena,
                 ),
-                mk_op(OpCode::ForceToken, &[], 3),
+                mk_op(OpCode::ForceToken, &[], 3, &arena),
                 force,
-                mk_op(OpCode::Finish, &[OpRef::ref_op(3)], OpRef::NONE.raw()),
+                mk_op(
+                    OpCode::Finish,
+                    &[OpRef::ref_op(3)],
+                    OpRef::NONE.raw(),
+                    &arena,
+                ),
             ]
         };
         let mut ops = vec![branch];
@@ -38115,6 +38125,7 @@ mod tests {
             OpCode::Finish,
             &[OpRef::const_int(42)],
             OpRef::NONE.raw(),
+            &arena,
         )];
         backend
             .compile_bridge(as_fd(&branch_descr), &inputargs, &plain, &token)
