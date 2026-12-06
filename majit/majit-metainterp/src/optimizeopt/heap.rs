@@ -43,7 +43,8 @@ fn sort_array_index_entries_untranslated<T>(entries: &mut [(i64, T)]) {
 }
 
 use majit_ir::{
-    DescrRef, IndexMapExt, OopSpecIndex, Op, OpCode, OpRc, Value, descr::descr_identity,
+    CompileArena, DescrRef, IndexMapExt, OopSpecIndex, Op, OpCode, OpRc, Value,
+    descr::descr_identity,
 };
 use std::sync::Arc;
 
@@ -423,7 +424,9 @@ impl CachedField {
                 .unwrap_or(OpCode::GetfieldGcI);
             let op = Op::with_descr(opcode, &[structbox_box.clone()], descr.clone());
             op.pos().set(cached_val);
-            sb.add_heap_op(cached_box, op);
+            let op_rc = OpRc::new_in(&ctx.arena, op);
+            ctx.arena.adopt_op(&op_rc);
+            sb.add_heap_op(cached_box, op_rc);
         }
     }
 }
@@ -647,7 +650,9 @@ impl ArrayCachedItem {
             let idx_b = Operand::const_in(majit_ir::Const::Int(self.index), &ctx.arena);
             let op = Op::with_descr(opcode, &[arraybox_box.clone(), idx_b], descr.clone());
             op.pos().set(cached_val);
-            sb.add_heap_op(cached_box, op);
+            let op_rc = OpRc::new_in(&ctx.arena, op);
+            ctx.arena.adopt_op(&op_rc);
+            sb.add_heap_op(cached_box, op_rc);
         }
     }
 }
@@ -1906,11 +1911,12 @@ impl OptHeapState {
     /// `heap.py self.postponed_op = op` keeps the op object itself.
     /// A previous pass's Replace mints once and `replace_op_with`s the
     /// walked-in producer onto it (`pure.py postponed_received_nextop`).
-    fn postpone_held_op(op: &Op, op_rc: &OpRc) -> OpRc {
+    fn postpone_held_op(op: &Op, op_rc: &OpRc, arena: &CompileArena) -> OpRc {
         if std::ptr::eq(op, op_rc.as_ref()) {
             op_rc.clone()
         } else {
-            let created = OpRc::new(op.clone());
+            let created = OpRc::new_in(arena, op.clone());
+            arena.adopt_op(&created);
             OptContext::link_replaced_producer(op_rc, &created);
             created
         }
@@ -3596,7 +3602,7 @@ impl OptHeapState {
                 // residuals carry `effectinfo_from_writeanalyze` descrs.
                 self.force_call_argument_lazy_sets(&escaped_owners, opt, ctx);
                 // Postpone the call — it will be emitted when GUARD_NOT_FORCED arrives.
-                self.postponed_op = Some(Self::postpone_held_op(op, op_rc));
+                self.postponed_op = Some(Self::postpone_held_op(op, op_rc, &ctx.arena));
                 if Self::call_has_random_effects(op) {
                     self.force_all_lazy_sets(opt, ctx);
                     self.clean_caches(ctx);
@@ -3879,10 +3885,10 @@ impl OptHeapState {
             OptimizationResult::Emit(emit_op)
                 if emit_op.opcode.is_comparison() || emit_op.opcode.is_ovf() =>
             {
-                Some(Self::postpone_held_op(emit_op, op_rc))
+                Some(Self::postpone_held_op(emit_op, op_rc, &ctx.arena))
             }
             OptimizationResult::PassOn if op.opcode.is_comparison() || op.opcode.is_ovf() => {
-                Some(Self::postpone_held_op(op, op_rc))
+                Some(Self::postpone_held_op(op, op_rc, &ctx.arena))
             }
             _ => None,
         };
