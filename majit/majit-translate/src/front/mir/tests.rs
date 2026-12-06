@@ -78170,7 +78170,9 @@ fn lsprof_get_value_receiver_keeps_rdict_instantiation() {
             .and_then(|candidate| crate::model::cast_instance_root(&candidate.kind));
         assert_eq!(
             root,
-            Some("rordereddict::RDict<IdentityKey,i64,BuildHasherDefault<ObjectKeyHasher>>"),
+            Some(
+                "rordereddict::RDict<IdentityKey,*mut PyObject,BuildHasherDefault<ObjectKeyHasher>>"
+            ),
             "get_value receiver lost its monomorphized RDict identity:\n{}",
             graph.dump()
         );
@@ -78178,19 +78180,148 @@ fn lsprof_get_value_receiver_keeps_rdict_instantiation() {
     assert_eq!(calls, 1, "expected one get_value call: {}", graph.dump());
 }
 
-/// `W_Profiler::enter_return` does `self.current_context.take()` on a niche
-/// `Option<Box<ProfilerContext>>` field. Inlining is `old = f; f = None`:
-/// a field read of `current_context`, a None store from `emit_option_none`,
-/// and no `CallTarget::Method` named `take`.
+/// Synthetic `TakeHost { current: Option<Box<TakeCtx>> }` /
+/// `TakeCtx { previous: Option<Box<TakeCtx>>, .. }` fixture: `pop` does
+/// `let old = h.current.take(); if let Some(ctx) = old { h.current = ctx.previous; }`.
+/// Inlining is `old = f; f = None`: a field read of `current`, a None
+/// store from `emit_option_none`, and no call named `take`.
 #[test]
-fn option_take_on_field_lowers_to_read_and_none_store() {
+fn option_take_on_box_field_lowers_to_read_and_none_store() {
     use crate::model::{CallTarget, LinkArg, OpKind, ValueType};
 
-    let path = crate::runtime_names::artifacts::MODULE_ULLBC;
-    let llbc = crate::test_support::load_ullbc(path);
-    let name = "pyre_module::module::_lsprof::<Impl>::enter_return";
-    let graph = crate::test_support::lower_function(llbc, name)
-        .unwrap_or_else(|err| panic!("lower {name}: {err:?}"));
+    let ctx_adt = interior_adt(0);
+    let host_adt = interior_adt(1);
+    let box_ty = serde_json::json!({
+        "Adt": {
+            "id": 3,
+            "builtin": "Box",
+            "generics": {
+                "regions": [],
+                "types": [ctx_adt.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let opt_ty = option_adt_node(2, box_ty.clone());
+    let host_ref = interior_mut_ref(host_adt.clone());
+    let opt_mut = interior_mut_ref(opt_ty.clone());
+    let unit = interior_unit_ty();
+    let disc_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "Isize"}}});
+    let pad_ty = interior_i64();
+    let take_ctx = interior_struct(
+        0,
+        &["fixture", "TakeCtx"],
+        &[("previous", opt_ty.clone()), ("pad", pad_ty)],
+        16,
+        &[0, 8],
+        false,
+    );
+    let take_host = interior_struct(
+        1,
+        &["fixture", "TakeHost"],
+        &[("current", opt_ty.clone())],
+        8,
+        &[0],
+        false,
+    );
+    let box_decl = serde_json::json!({
+        "def_id": 3,
+        "item_meta": interior_meta(&["alloc", "boxed", "Box"], false),
+        "kind": {"Struct": []},
+        "src": {"Builtin": "Box"}
+    });
+    let current_place = interior_field(1, &host_ref, &host_adt, &opt_ty, 0);
+    let opt_ref_place = interior_place(2, &opt_mut);
+    let old_place = interior_place(3, &opt_ty);
+    let disc_place = interior_place(4, &disc_ty);
+    let ctx_place = interior_place(5, &box_ty);
+    let prev_place = interior_place(6, &opt_ty);
+    let some_payload = serde_json::json!({
+        "kind": {"Projection": [old_place.clone(), {"Field": [1, 0]}]},
+        "ty": box_ty
+    });
+    let previous_field = interior_field(5, &box_ty, &ctx_adt, &opt_ty, 0);
+    let caller = interior_caller(
+        "pop",
+        1,
+        vec![host_ref.clone()],
+        unit.clone(),
+        vec![
+            interior_local(0, None, &unit),
+            interior_local(1, Some("h"), &host_ref),
+            interior_local(2, Some("slot"), &opt_mut),
+            interior_local(3, Some("old"), &opt_ty),
+            interior_local(4, Some("disc"), &disc_ty),
+            interior_local(5, Some("ctx"), &box_ty),
+            interior_local(6, Some("previous"), &opt_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![
+                    interior_assign(
+                        interior_place(0, &unit),
+                        serde_json::json!({"Aggregate": ["Tuple", []]}),
+                    ),
+                    interior_assign(
+                        opt_ref_place.clone(),
+                        interior_mut_ref_rvalue(current_place.clone()),
+                    ),
+                ],
+                interior_call(
+                    1,
+                    vec![interior_copy(opt_ref_place)],
+                    old_place.clone(),
+                    1,
+                    4,
+                ),
+            ),
+            interior_bb(
+                vec![interior_assign(
+                    disc_place.clone(),
+                    serde_json::json!({"Discriminant": old_place.clone()}),
+                )],
+                serde_json::json!({
+                    "span": interior_span(),
+                    "kind": {"Switch": {
+                        "discr": {"Read": disc_place},
+                        "targets": {"SwitchInt": [
+                            null,
+                            [
+                                [{"Scalar": {"Signed": ["Isize", "1"]}}, 2],
+                                [{"Scalar": {"Signed": ["Isize", "0"]}}, 3]
+                            ],
+                            3
+                        ]}
+                    }}
+                }),
+            ),
+            interior_bb(
+                vec![
+                    interior_assign(ctx_place, interior_use(some_payload)),
+                    interior_assign(prev_place.clone(), interior_use(previous_field)),
+                    interior_assign(current_place, interior_use(prev_place)),
+                ],
+                interior_return(),
+            ),
+            interior_bb(vec![], interior_return()),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    );
+    let take = interior_opaque(
+        1,
+        &["core", "option", "<Impl>", "take"],
+        vec![opt_mut],
+        opt_ty,
+    );
+    let llbc = llbc_with_declared_gc(
+        "fixture",
+        vec![take_ctx, take_host, option_enum(2), box_decl],
+        vec![caller, take],
+        &[0],
+    );
+    let graph = crate::test_support::lower_function(&llbc, "pop")
+        .unwrap_or_else(|err| panic!("lower pop: {err:?}"));
     let ops = graph_ops(&graph);
     let has_take = ops.iter().any(|op| match &op.kind {
         OpKind::Call {
@@ -78203,34 +78334,28 @@ fn option_take_on_field_lowers_to_read_and_none_store() {
         } => segments.last().is_some_and(|leaf| leaf == "take"),
         _ => false,
     });
-    assert!(
-        !has_take,
-        "enter_return residualized Option::take: {}",
-        graph.dump()
-    );
+    assert!(!has_take, "pop residualized Option::take: {}", graph.dump());
     let reads_field = ops.iter().any(|op| {
         matches!(
             &op.kind,
-            OpKind::FieldRead { field, .. } if field.name == "current_context"
+            OpKind::FieldRead { field, .. } if field.name == "current"
         )
     });
     let writes: Vec<_> = ops
         .iter()
         .filter_map(|op| match &op.kind {
-            OpKind::FieldWrite { field, value, .. } if field.name == "current_context" => {
-                Some(value)
-            }
+            OpKind::FieldWrite { field, value, .. } if field.name == "current" => Some(value),
             _ => None,
         })
         .collect();
     assert!(
         reads_field,
-        "enter_return must read current_context (the old Option): {}",
+        "pop must read current (the old Option): {}",
         graph.dump()
     );
     assert!(
         !writes.is_empty(),
-        "enter_return must store None into current_context: {}",
+        "pop must store None into current: {}",
         graph.dump()
     );
     let defining_kind = |stored: &LinkArg| -> Option<&OpKind> {
@@ -78258,18 +78383,18 @@ fn option_take_on_field_lowers_to_read_and_none_store() {
     for value in &writes {
         match value {
             LinkArg::Const(constant) => panic!(
-                "current_context take stored a constant {constant:?}, not emit_option_none: {}",
+                "current take stored a constant {constant:?}, not emit_option_none: {}",
                 graph.dump()
             ),
             LinkArg::Value(_) => {
                 let Some(kind) = defining_kind(value) else {
-                    // `self.current_context = previous.take()` writes a
-                    // block-input old value, not the None construction.
+                    // `h.current = ctx.previous` writes a block-input old
+                    // value, not the None construction.
                     continue;
                 };
                 assert!(
                     !is_integer_zero(kind),
-                    "current_context take stored integer 0 ({kind:?}): {}",
+                    "current take stored integer 0 ({kind:?}): {}",
                     graph.dump()
                 );
                 if is_emit_option_none(kind) {
@@ -78280,7 +78405,7 @@ fn option_take_on_field_lowers_to_read_and_none_store() {
     }
     assert!(
         saw_none_store,
-        "current_context take must store emit_option_none's None (null_raw for this niche), not a scalar zero: {}",
+        "current take must store emit_option_none's None (null_raw for this niche), not a scalar zero: {}",
         graph.dump()
     );
     assert!(
@@ -78290,13 +78415,12 @@ fn option_take_on_field_lowers_to_read_and_none_store() {
                 OpKind::FieldRead { field, .. } if field.name == "previous"
             )
         }),
-        "the Box payload extracted by take must expose ProfilerContext.previous: {}",
+        "the Box payload extracted by take must expose TakeCtx.previous: {}",
         graph.dump()
     );
     assert!(
         ops.iter().any(|op| {
-            crate::model::cast_instance_root(&op.kind)
-                .is_some_and(|root| root.ends_with("ProfilerContext"))
+            crate::model::cast_instance_root(&op.kind).is_some_and(|root| root.ends_with("TakeCtx"))
                 || matches!(
                     &op.kind,
                     OpKind::FieldRead { field, ty, .. }
@@ -78304,14 +78428,14 @@ fn option_take_on_field_lowers_to_read_and_none_store() {
                             && (field
                                 .owner_root
                                 .as_deref()
-                                .is_some_and(|root| root.ends_with("ProfilerContext"))
+                                .is_some_and(|root| root.ends_with("TakeCtx"))
                                 || matches!(
                                     ty,
-                                    ValueType::Ref(Some(root)) if root.ends_with("ProfilerContext")
+                                    ValueType::Ref(Some(root)) if root.ends_with("TakeCtx")
                                 ))
                 )
         }),
-        "the extracted Box payload must retain the ProfilerContext class root: {}",
+        "the extracted Box payload must retain the TakeCtx class root: {}",
         graph.dump()
     );
 }
