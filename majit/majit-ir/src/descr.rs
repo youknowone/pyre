@@ -5529,9 +5529,7 @@ pub struct RdLocs {
 
 impl RdLocs {
     pub fn new() -> Self {
-        Self {
-            inner: std::sync::Arc::from([]),
-        }
+        Self::default()
     }
 
     pub fn from_vec(v: Vec<u16>) -> Self {
