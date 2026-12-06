@@ -1111,6 +1111,21 @@ impl OptHeapState {
         {
             let fields = size.all_fielddescrs();
             let minted = field_descr.index_in_parent();
+            // The list entry at the descr's own index is the descr itself in the
+            // common case (`descr.py get_field_descr` caches one object per
+            // (STRUCT, fieldname)); identity needs no field comparison.
+            if let Some(slot) = fields.get(minted)
+                && std::ptr::addr_eq(
+                    std::sync::Arc::as_ptr(slot),
+                    field_descr as *const dyn majit_ir::FieldDescr,
+                )
+            {
+                debug_assert!(crate::optimizeopt::virtualize::slot_holds_field(
+                    slot.as_ref(),
+                    field_descr
+                ));
+                return minted as u32;
+            }
             if fields.get(minted).is_some_and(|slot| {
                 crate::optimizeopt::virtualize::slot_holds_field(slot.as_ref(), field_descr)
             }) {
