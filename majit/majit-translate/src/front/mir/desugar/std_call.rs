@@ -1382,11 +1382,15 @@ impl<'a> Lowering<'a> {
             },
             _ => None,
         };
+        // Unknown parent: no concretetype, so this stays unset.
+        // `StructId::instantiate` keys the descr on the parent pointer
+        // (`descr.py` `get_size_descr` / `get_field_descr`).
+        let owner_id = crate::codewriter::call::interior_struct_id_of_var(&res);
         self.graph.block_mut(bb_id).operations.push(SpaceOperation {
             result: Some(res.clone()),
             kind: OpKind::New {
                 owner: "Interior".to_string(),
-                owner_id: None,
+                owner_id,
             },
         });
         self.graph.block_mut(bb_id).operations.push(SpaceOperation {
@@ -1394,6 +1398,7 @@ impl<'a> Lowering<'a> {
             kind: OpKind::FieldWrite {
                 base: res.clone(),
                 field: FieldDescriptor::new("ptr", Some("Interior".to_string()))
+                    .with_owner_id(owner_id)
                     .with_owner_declared_gc(Some(true)),
                 value: LinkArg::Value(array_ptr),
                 ty: ValueType::Ref(None),
@@ -1404,6 +1409,7 @@ impl<'a> Lowering<'a> {
             kind: OpKind::FieldWrite {
                 base: res.clone(),
                 field: FieldDescriptor::new("index", Some("Interior".to_string()))
+                    .with_owner_id(owner_id)
                     .with_owner_declared_gc(Some(true)),
                 value: LinkArg::Value(index),
                 ty: ValueType::Int,
@@ -1456,11 +1462,20 @@ impl<'a> Lowering<'a> {
         if let Some(ptr) = ptr_ll {
             array_ptr.set_concretetype(Some(ptr));
         }
+        let owner_id =
+            crate::codewriter::call::interior_struct_id_of_var(&interior).or_else(|| {
+                annotated_interior(&interior).and_then(|ann| {
+                    crate::codewriter::call::interior_struct_id_from_container(
+                        ann.ll_ptrtype.PARENTTYPE.as_ref(),
+                    )
+                })
+            });
         self.graph.block_mut(bb_id).operations.push(SpaceOperation {
             result: Some(array_ptr.clone()),
             kind: OpKind::FieldRead {
                 base: interior.clone(),
                 field: FieldDescriptor::new("ptr", Some("Interior".to_string()))
+                    .with_owner_id(owner_id)
                     .with_owner_declared_gc(Some(true)),
                 ty: ValueType::Ref(None),
                 pure: false,
@@ -1474,6 +1489,7 @@ impl<'a> Lowering<'a> {
             kind: OpKind::FieldRead {
                 base: interior,
                 field: FieldDescriptor::new("index", Some("Interior".to_string()))
+                    .with_owner_id(owner_id)
                     .with_owner_declared_gc(Some(true)),
                 ty: ValueType::Int,
                 pure: false,
