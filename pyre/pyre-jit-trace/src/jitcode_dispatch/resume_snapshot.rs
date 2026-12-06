@@ -5100,6 +5100,30 @@ fn outermost_helper_journal_mark<Sym: WalkSym>(
         .or(ctx.fbw_mode.transparent_helper_journal_at_entry)
 }
 
+/// Heap-writing odometer of the outermost live helper, taken at the CALL
+/// that entered the chain (`range(...)` / `space.index`). Nested helpers
+/// (`compute_range_length`) stamp a later count, after a helper-reached
+/// residual; using that later count would CALL-collapse and re-run the
+/// residual (`blackhole.py` `convert_and_run_from_pyjitpl`).
+fn outermost_helper_heap_writing_at_entry<Sym: WalkSym>(
+    ctx: &WalkContext<'_, '_, Sym>,
+) -> Option<usize> {
+    let session = ctx.session.borrow();
+    if let Some(n) = session
+        .framestack
+        .iter()
+        .rev()
+        .take_while(|frame| frame.is_helper_level())
+        .last()
+        .map(|frame| frame.entry_heap_writing_effects)
+    {
+        return Some(n);
+    }
+    drop(session);
+    super::inline_call::outermost_paused_driver_helper_heap_writing_at_entry(ctx)
+        .or(ctx.fbw_mode.transparent_helper_heap_writing_at_entry)
+}
+
 /// `store_attr_direct` bumps the executed odometer without a list/cell
 /// journal entry. CALL-entry collapse re-applies that store
 /// (`capture_converted_driver_helper_guard`; `functional.py` `__index__`).
@@ -5111,29 +5135,22 @@ fn helper_unjournaled_effect_since(mark: FbwEffectJournalMark) -> bool {
 }
 
 /// True when a heap-writing residual, a journaled live-heap effect, or an
-/// unjournaled store has run since the CALL that entered this helper.
-/// CALL-entry collapse would re-execute that CALL (`blackhole.py`
-/// `convert_and_run_from_pyjitpl`).
+/// unjournaled store has run since the CALL that entered the outermost
+/// helper (published on `session.framestack`, or driver-held) to this
+/// guard. CALL-entry collapse would re-execute that CALL (`pyjitpl.py`
+/// `MetaInterp.capture_resumedata`; `blackhole.py`
+/// `convert_and_run_from_pyjitpl`). A missing mark cannot prove the
+/// interval effect-free, so the caller refuses the guard.
 fn helper_guard_effect_since_call<Sym: WalkSym>(ctx: &WalkContext<'_, '_, Sym>) -> bool {
-    let heap_moved = ctx
-        .fbw_mode
-        .transparent_helper_heap_writing_at_entry
-        .is_some_and(|n| fbw_heap_writing_effect_count() != n);
-    let journal_moved = ctx
-        .fbw_mode
-        .transparent_helper_journal_at_entry
-        .is_some_and(|m| fbw_journaled_effect_delta_since(m) != 0);
-    let unjournaled = {
-        let session = ctx.session.borrow();
-        session
-            .framestack
-            .iter()
-            .rev()
-            .take_while(|frame| frame.is_helper_level())
-            .last()
-            .is_some_and(|frame| helper_unjournaled_effect_since(frame.entry_journal_mark))
+    let Some(mark) = outermost_helper_journal_mark(ctx) else {
+        return true;
     };
-    heap_moved || journal_moved || unjournaled
+    let Some(heap_at_entry) = outermost_helper_heap_writing_at_entry(ctx) else {
+        return true;
+    };
+    fbw_heap_writing_effect_count() != heap_at_entry
+        || fbw_journaled_effect_delta_since(mark) != 0
+        || helper_unjournaled_effect_since(mark)
 }
 
 /// Innermost paused Python frame at the CALL entry of the helper this

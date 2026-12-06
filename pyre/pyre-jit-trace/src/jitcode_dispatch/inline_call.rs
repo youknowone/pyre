@@ -29067,6 +29067,31 @@ pub(crate) fn outermost_paused_driver_helper_journal_mark<Sym: WalkSym>(
     })
 }
 
+/// Heap-writing odometer of the outermost paused helper on the explicit
+/// driver. Nested `compute_range_length` stamps a later count; the
+/// `range(...)` CALL's helper is this first ancestor (`capture_resumedata`).
+pub(crate) fn outermost_paused_driver_helper_heap_writing_at_entry<Sym: WalkSym>(
+    _ctx: &WalkContext<'_, '_, Sym>,
+) -> Option<usize> {
+    SUBWALK_DRIVER.with(|slot| {
+        let pointer = slot.get();
+        if pointer.is_null() {
+            return None;
+        }
+        // SAFETY: same exchange as `collect_paused_driver_helper_parents`.
+        let exchange = unsafe { &*(pointer as *const SubWalkExchange<'_, Sym>) };
+        if exchange.ancestor_len == 0 {
+            return None;
+        }
+        let ancestors =
+            unsafe { std::slice::from_raw_parts(exchange.ancestor_frames, exchange.ancestor_len) };
+        ancestors
+            .iter()
+            .find(|frame| frame.fbw_mode.transparent_helper_subwalk)
+            .and_then(|frame| frame.fbw_mode.transparent_helper_heap_writing_at_entry)
+    })
+}
+
 fn collect_paused_driver_helper_parents<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
 ) -> Vec<InlineParentFrame> {
