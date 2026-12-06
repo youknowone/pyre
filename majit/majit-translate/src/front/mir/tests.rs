@@ -29252,6 +29252,211 @@ fn map_or_niche_fn_option_body_tests_against_null_fn() {
     );
 }
 
+/// `Option<fn>::is_some` into a cell-local bool. `FlowContext.not_` /
+/// `BlockRecorder.guessbool` forks on `is_(opt, null_fn)`; the false
+/// exit stores `Const(true)` and the true exit stores `Const(false)`
+/// with the same cell store a non-forking predicate uses.
+#[test]
+fn fn_niche_option_is_some_cell_local_forks_on_is() {
+    use crate::model::{ExitCase, ExitSwitch};
+
+    let bool_ty = serde_json::json!({"Scalar": "Bool"});
+    let fn_ty = unit_fn_ptr();
+    let opt_ty = option_adt_node(0, fn_ty);
+    let bool_ptr = interior_raw_mut(bool_ty.clone());
+    let flag = interior_place(2, &bool_ty);
+    let flag_raw = interior_place(3, &bool_ptr);
+    let opt = interior_place(1, &opt_ty);
+    let caller = interior_caller(
+        "is_some_cell",
+        1,
+        vec![opt_ty.clone()],
+        bool_ty.clone(),
+        vec![
+            interior_local(0, None, &bool_ty),
+            interior_local(1, Some("opt"), &opt_ty),
+            interior_local(2, Some("flag"), &bool_ty),
+            interior_local(3, Some("flag_raw"), &bool_ptr),
+        ],
+        vec![
+            interior_bb(
+                vec![interior_assign(
+                    flag_raw,
+                    serde_json::json!({
+                        "RawPtr": {
+                            "place": flag.clone(),
+                            "kind": "Mut",
+                            "ptr_metadata": null
+                        }
+                    }),
+                )],
+                interior_call(
+                    1,
+                    vec![serde_json::json!({"Move": opt})],
+                    flag.clone(),
+                    2,
+                    1,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(0, &bool_ty),
+                    serde_json::json!({"Use": [{"Read": flag}, "No"]}),
+                )],
+                interior_return(),
+            ),
+        ],
+    );
+    let is_some = interior_opaque(
+        1,
+        &["core", "option", "<Impl>", "is_some"],
+        vec![opt_ty],
+        bool_ty,
+    );
+    let llbc = llbc_with_types("fixture", vec![option_enum(0)], vec![caller, is_some]);
+    let graph = lower_interior(&llbc, "is_some_cell");
+    let ops = graph_ops(&graph);
+    let cell_ptr = ops
+        .iter()
+        .find_map(|op| match &op.kind {
+            OpKind::RawMalloc { owner, .. } if owner == super::RAW_SCALAR_CELL_OWNER => {
+                op.result.clone()
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("flag must be a Char-varsize cell; ops={ops:?}"));
+    let head = graph
+        .blocks
+        .iter()
+        .find(|block| {
+            block
+                .operations
+                .iter()
+                .any(|op| matches!(&op.kind, OpKind::BinOp { op, .. } if op == "is_"))
+        })
+        .unwrap_or_else(|| panic!("is_some must emit is_; ops={ops:?}"));
+    let v_is = head
+        .operations
+        .iter()
+        .find_map(|op| match &op.kind {
+            OpKind::BinOp { op: name, rhs, .. } if name == "is_" => {
+                let null_fn = head.operations.iter().any(|prod| {
+                    prod.result.as_ref() == Some(rhs)
+                        && matches!(
+                            &prod.kind,
+                            OpKind::Call { target, .. }
+                                if target.to_string().ends_with("null_fn")
+                        )
+                });
+                assert!(null_fn, "is_ rhs must be null_fn; ops={ops:?}");
+                op.result.clone()
+            }
+            _ => None,
+        })
+        .expect("is_ result");
+    assert!(
+        !head.operations.iter().any(|op| {
+            matches!(&op.kind, OpKind::BinOp { op, .. } if op == "eq")
+                || matches!(&op.kind, OpKind::ConstBool(_))
+                || matches!(&op.kind, OpKind::RawStore { .. })
+        }),
+        "the is_ block must not compute eq(is_, false); graph={}",
+        graph.dump()
+    );
+    assert_eq!(
+        head.exitswitch,
+        Some(ExitSwitch::Value(v_is.clone())),
+        "guessbool exitswitch is the is_; graph={}",
+        graph.dump()
+    );
+    assert_eq!(
+        head.exits.len(),
+        2,
+        "guessbool has two exits; graph={}",
+        graph.dump()
+    );
+    assert_eq!(
+        head.exits[0].exitcase,
+        Some(ExitCase::Bool(false)),
+        "false exit is first; graph={}",
+        graph.dump()
+    );
+    assert_eq!(
+        head.exits[1].exitcase,
+        Some(ExitCase::Bool(true)),
+        "true exit is second; graph={}",
+        graph.dump()
+    );
+    let mut join = None;
+    for (exit_is_none, stored) in [(false, true), (true, false)] {
+        let link = head
+            .exits
+            .iter()
+            .find(|link| link.exitcase == Some(ExitCase::Bool(exit_is_none)))
+            .unwrap_or_else(|| panic!("missing Bool({exit_is_none}) exit"));
+        let egg = &graph.blocks[link.target.0];
+        let constant = egg
+            .operations
+            .iter()
+            .find_map(|op| match &op.kind {
+                OpKind::ConstBool(value) if *value == stored => op.result.clone(),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("Bool({exit_is_none}) egg missing ConstBool({stored})"));
+        let store_base = egg.operations.iter().find_map(|op| match &op.kind {
+            OpKind::RawStore {
+                value,
+                base,
+                item_ty: ValueType::Bool,
+                ..
+            } if value == &constant => Some(base.clone()),
+            _ => None,
+        });
+        let store_base = store_base.unwrap_or_else(|| {
+            panic!("Bool({exit_is_none}) egg must RawStore ConstBool({stored}) into the cell")
+        });
+        let input_at = egg
+            .inputargs
+            .iter()
+            .position(|var| var == &store_base)
+            .unwrap_or_else(|| panic!("RawStore base must be an egg inputarg"));
+        let fed = link
+            .args
+            .get(input_at)
+            .and_then(LinkArg::as_variable)
+            .unwrap_or_else(|| panic!("egg link arg {input_at} is not a variable"));
+        assert_eq!(
+            fed,
+            &cell_ptr,
+            "cell store base is the malloc pointer; graph={}",
+            graph.dump()
+        );
+        assert_eq!(egg.exits.len(), 1, "egg gotos the call target");
+        assert!(egg.exits[0].exitcase.is_none(), "egg goto has no exitcase");
+        match join {
+            None => join = Some(egg.exits[0].target),
+            Some(prev) => assert_eq!(prev, egg.exits[0].target, "both eggs join the same target"),
+        }
+    }
+    let join = join.expect("eggs goto a target");
+    assert!(
+        graph.blocks[join.0]
+            .operations
+            .iter()
+            .any(|op| matches!(&op.kind, OpKind::RawLoad { .. })),
+        "the call target reads the cell; graph={}",
+        graph.dump()
+    );
+    assert!(
+        !ops.iter().any(|op| {
+            matches!(&op.kind, OpKind::BinOp { op, lhs, .. } if op == "eq" && lhs == &v_is)
+        }),
+        "is_some must not residualize eq(is_, false); graph={}",
+        graph.dump()
+    );
+}
+
 /// `opt.map_or(default, f)` on `Option<&RawEnum>`: a raw-enum borrow is
 /// an int-bank Address, so the niche null shares that bank and `is_`
 /// operands agree (`rnone.py` `rtype_is_None`).
