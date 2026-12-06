@@ -25745,7 +25745,7 @@ fn run_inline_call_subwalk<Sym: WalkSym>(
         // the helper (`do_residual_call`) the same way
         // `try_execute_residual_call_via_executor_inner` does.
         Err(error @ DispatchError::GuardResumeCoordinateUnavailable { .. }) => {
-            if Some(sub_index)
+            if sub_body.jitcode_index
                 == crate::jitcode_runtime::operation_error_attach_tb_access_directly_jitcode_index()
             {
                 return Err(error);
@@ -25773,7 +25773,7 @@ fn run_inline_call_subwalk<Sym: WalkSym>(
             )
         }
         Err(error @ DispatchError::OrthodoxSubWalkTraceUnsupported { .. }) => {
-            if Some(sub_index)
+            if sub_body.jitcode_index
                 == crate::jitcode_runtime::operation_error_attach_tb_access_directly_jitcode_index()
             {
                 return Err(error);
