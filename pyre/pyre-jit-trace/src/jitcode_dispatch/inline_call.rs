@@ -26567,6 +26567,10 @@ enum ResidualDestWrite {
     ResidualFallback,
     /// `try_perform_call` dest-write: an unlowered op aborts tracing.
     PerformCall,
+    /// `_opimpl_recursive_call` dest-write: `PerformCall`, and the caller
+    /// pushed the canonical portal (`note_inline_subwalk_start`) that
+    /// `finishframe` pops.
+    PortalCall,
 }
 
 struct PendingSubReturn {
@@ -26854,8 +26858,8 @@ impl<'a, Sym: WalkSym> SubWalkFrame<'a, Sym> {
 /// resume is the real pop (`finishframe` / `popframe`); ChangeFrame does not
 /// close it. One push, one pop: the replayed CALL this replaces closed it
 /// with the same single `close_nested_recursive_portal`.
-fn close_dest_write_portal_if_open(portal_jd_no: Option<usize>) {
-    if portal_jd_no.is_some() {
+fn close_dest_write_portal_if_open(portal_jd_no: Option<usize>, dest_kind: ResidualDestWrite) {
+    if portal_jd_no.is_some() || dest_kind == ResidualDestWrite::PortalCall {
         super::close_nested_recursive_portal(true);
     }
 }
@@ -28089,7 +28093,7 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                                 error_pc: caller_pc,
                             });
                             parent.pc = op.next_pc;
-                            close_dest_write_portal_if_open(portal_jd_no);
+                            close_dest_write_portal_if_open(portal_jd_no, dest_kind);
                             continue;
                         }
                         self.unwind_all_frames(true);
@@ -28120,7 +28124,8 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                                     DispatchError::AbortMarkerReached { .. }
                                     | DispatchError::OrthodoxSubWalkTraceUnsupported { .. },
                                 ) => match dest_kind {
-                                    ResidualDestWrite::PerformCall => {
+                                    ResidualDestWrite::PerformCall
+                                    | ResidualDestWrite::PortalCall => {
                                         abort_perform_call = Some(match &result {
                                             Err(
                                                 DispatchError::OrthodoxSubWalkTraceUnsupported {
@@ -28243,7 +28248,7 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                                 exc_before: caller_exc_before,
                             });
                             parent.pc = next_pc;
-                            close_dest_write_portal_if_open(portal_jd_no);
+                            close_dest_write_portal_if_open(portal_jd_no, dest_kind);
                             continue;
                         }
                     }
@@ -29479,6 +29484,22 @@ pub(crate) fn resume_residual_caller_by_dest_write<Sym: WalkSym>() {
         // SAFETY: same scoped driver pointer as `note_subwalk_driver_step`.
         let exchange = unsafe { &mut *(pointer as *mut SubWalkExchange<'_, Sym>) };
         exchange.resume_residual_by_dest_write = ResidualDestWrite::ResidualFallback;
+    });
+}
+
+/// Opt an `_opimpl_recursive_call` caller that pushed the canonical portal
+/// (`note_inline_subwalk_start`) into dest-write resume. `finishframe`
+/// pops that portal once; otherwise as
+/// [`resume_perform_call_caller_by_dest_write`].
+pub(crate) fn resume_portal_call_caller_by_dest_write<Sym: WalkSym>() {
+    SUBWALK_DRIVER.with(|slot| {
+        let pointer = slot.get();
+        if pointer.is_null() {
+            return;
+        }
+        // SAFETY: same scoped driver pointer as `note_subwalk_driver_step`.
+        let exchange = unsafe { &mut *(pointer as *mut SubWalkExchange<'_, Sym>) };
+        exchange.resume_residual_by_dest_write = ResidualDestWrite::PortalCall;
     });
 }
 
