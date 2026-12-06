@@ -9623,22 +9623,17 @@ fn collect_outer_active_boxes_into<Sym: WalkSym>(
                             // `self` then resumed publishing `self` as the
                             // exception.
                             //
-                            // A bridge inputarg left in the register after the
-                            // virtualizable slot moved on is not that temp. The
-                            // merge point publishes the shadow box
-                            // (`reached_loop_header` `live_arg_boxes +=
-                            // virtualizable_boxes`), and `CutTrace` treats that
-                            // box as a loop inputarg. Naming the stale inputarg
-                            // instead makes the loop cut decline a box the entry
-                            // contract does not carry.
-                            let walk_real = walk_box
-                                .filter(|&b| b != OpRef::NONE && !opref_is_null_const_ptr(b));
-                            let shadow_real =
-                                vbox.filter(|&b| b != OpRef::NONE && !opref_is_null_const_ptr(b));
-                            match (walk_real, shadow_real) {
-                                (Some(w), Some(s)) if w != s && w.is_input_arg() => s,
-                                _ => walk_real.or(vbox).unwrap_or_else(fallback),
-                            }
+                            // `MIFrame.get_list_of_active_boxes` reads the live
+                            // register even when it is an inputarg. A color's
+                            // predecessor slot map does not bind a later SSA
+                            // temporary to that local: `getcode()` can reuse
+                            // the color and carry its PyCode as a bridge input.
+                            // Replacing that input with the local shadow makes
+                            // blackhole LOAD_ATTR receive the local as its code.
+                            walk_box
+                                .filter(|&b| b != OpRef::NONE && !opref_is_null_const_ptr(b))
+                                .or(vbox)
+                                .unwrap_or_else(fallback)
                         }
                     }
                     // `semantic_idx` is `None`: this Ref color names no live

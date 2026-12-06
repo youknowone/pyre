@@ -5068,6 +5068,72 @@ fn orgpc_liveness_banks_match_decoder_when_previous_insn_is_live() {
     assert_eq!(encoder.float, vec![2]);
 }
 
+/// A bridge's getcode() input can reuse the color that the predecessor
+/// Python-PC map assigns to local `self`. PyPy's live-register snapshot must
+/// keep the PyCode input, or blackhole LOAD_ATTR receives `self` as its code.
+#[test]
+fn snapshot_keeps_live_inputarg_when_its_color_reuses_a_local_slot() {
+    use crate::state::PyreSym;
+    use majit_ir::Value;
+
+    let live = crate::state::op_live();
+    let offset = crate::state::intern_liveness(&[], &[0], &[]).unwrap();
+    let mut code = vec![live];
+    majit_jitcode::liveness::encode_offset(offset as usize, &mut code);
+    let runtime_jc = majit_metainterp::jitcode::JitCode::new("getcode_reuses_local_color");
+    runtime_jc.set_body(majit_jitcode::jitcode::JitCodeBody {
+        code,
+        c_num_regs_r: 1,
+        startpoints: Some([0].into_iter().collect()),
+        ..Default::default()
+    });
+    let mut pyjit = crate::PyJitCode::skeleton(std::ptr::null());
+    pyjit.jitcode = std::sync::Arc::new(runtime_jc);
+    pyjit.metadata.is_drained = true;
+    pyjit.metadata.pcdep_by_jit_pc = vec![(0, vec![(1, 0, 0)])];
+    pyjit.metadata.portal_frame_reg = u16::MAX;
+    pyjit.metadata.portal_ec_reg = u16::MAX;
+    let jitcode = crate::state::install_jitcode_for(std::ptr::null(), std::sync::Arc::new(pyjit))
+        as *const crate::state::JitCode;
+    let index = unsafe { (*jitcode).index as u32 };
+
+    let mut tc = TraceCtx::for_test_types(&[Type::Ref; 7]);
+    let info = crate::frame_layout::build_pyframe_virtualizable_info();
+    let slots = info.num_static_extra_boxes + 1;
+    let mut boxes = vec![tc.const_null(); slots];
+    let values = vec![Value::Ref(majit_ir::GcRef::NULL); slots];
+    let code_input = OpRef::input_arg_ref(3);
+    let self_input = OpRef::input_arg_ref(6);
+    boxes[info.num_static_extra_boxes] = self_input;
+    let frame = OpRef::input_arg_ref(0);
+    tc.install_virtualizable_info(info.clone());
+    tc.init_virtualizable_boxes(
+        &info,
+        frame,
+        Value::Ref(majit_ir::GcRef::NULL),
+        &boxes,
+        &values,
+        &[1],
+    );
+    let mut sym = PyreSym::new_uninit(frame);
+    sym.nlocals = 1;
+    sym.jitcode = jitcode;
+    sym.become_active_vable_owner();
+    let regs_r = RegisterBank::new(vec![code_input]);
+    let active = super::collect_outer_active_boxes(
+        &sym,
+        &mut tc,
+        &RegisterBank::default(),
+        &regs_r,
+        &RegisterBank::default(),
+        index,
+        0,
+        0,
+        super::OuterActiveBoxesEntryTwin::Plain,
+    );
+    assert_eq!(active, vec![code_input]);
+}
+
 /// A helper bank whose colors 4/5 hold ConstPtrs must not number the
 /// portal section of a `newbool` fail. The paused portal banks hold
 /// InputArgRef(0)/(1) there (`portal_frame_reg` / `portal_ec_reg`).
