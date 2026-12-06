@@ -3379,6 +3379,7 @@ fn emit_trace_arm_exception_dispatch(
         preamble_fns,
         offset,
         all_walker_blocks,
+        None,
     );
     for block in &all_walker_blocks[first_preamble_block..] {
         arm_blocks.push(block.block());
@@ -5663,6 +5664,7 @@ fn emit_operation_error_preamble(
     fns: OperationErrorPreambleFns,
     offset: i64,
     all_walker_blocks: &mut Vec<SpamBlockRef>,
+    mut continuations: Option<(&mut Vec<InlineCallContinuation>, usize)>,
 ) -> (SpamBlockRef, FrameState, Option<super::flow::Variable>) {
     let (_, caught_value) = exception_edge_extravars(ingress_state);
     let (attach, attach_state, carrier_in, attach_lasti) = preamble_continuation(
@@ -5678,6 +5680,18 @@ fn emit_operation_error_preamble(
         vec![caught_value.into()],
         offset,
     );
+    // The caller frame stays paused at the call's trailing `-live-` while the helper runs
+    // (`pyjitpl.py MIFrame.get_list_of_active_boxes(in_a_call=True)`, `capture_resumedata`);
+    // the row gives resume the block's own frame image instead of the owning opcode's.
+    if let Some((rows, py_pc)) = continuations.as_mut() {
+        rows.push(InlineCallContinuation {
+            block: ingress.block(),
+            result: carrier,
+            state: ingress_state.clone(),
+            py_pc: *py_pc,
+            result_on_stack: false,
+        });
+    }
     close_preamble_call(
         graph,
         ingress,
@@ -5700,6 +5714,15 @@ fn emit_operation_error_preamble(
         vec![frame_var.into(), carrier_in.into()],
         offset,
     );
+    if let Some((rows, py_pc)) = continuations.as_mut() {
+        rows.push(InlineCallContinuation {
+            block: attach.block(),
+            result: carrier2,
+            state: attach_state.clone(),
+            py_pc: *py_pc,
+            result_on_stack: false,
+        });
+    }
     close_preamble_call(
         graph,
         &attach,
@@ -5722,6 +5745,15 @@ fn emit_operation_error_preamble(
         vec![carrier2_in.into()],
         offset,
     );
+    if let Some((rows, py_pc)) = continuations.as_mut() {
+        rows.push(InlineCallContinuation {
+            block: value.block(),
+            result: converted,
+            state: value_state.clone(),
+            py_pc: *py_pc,
+            result_on_stack: false,
+        });
+    }
     close_preamble_call(
         graph,
         &value,
@@ -14266,6 +14298,7 @@ impl CodeWriter {
                                     operation_error_preamble_fns,
                                     py_pc as i64,
                                     &mut all_walker_blocks,
+                                    Some((&mut inline_call_continuations, py_pc)),
                                 );
                                 // `PyFrame.FOR_ITER` re-raises the converted value: the
                                 // `raise` of `flowcontext.py Raise.nomoreblocks` carries
@@ -17216,6 +17249,7 @@ impl CodeWriter {
                         operation_error_preamble_fns,
                         -1,
                         &mut all_walker_blocks,
+                        Some((&mut inline_call_continuations, handler_py_pc)),
                     );
                     let landing_lasti = push_lasti.then(|| graph.fresh_variable(Kind::Int));
                     if let Some(lasti) = landing_lasti {
@@ -18265,7 +18299,8 @@ impl CodeWriter {
         // `_stack_start`).
         let inline_call_continuations = inline_call_continuations
             .into_iter()
-            .map(|entry| {
+            .filter_map(|entry| {
+                let &result_color = ref_coloring.get(&entry.result.id)?;
                 let mut slots = Vec::new();
                 let mut constants = Vec::new();
                 let values = entry
@@ -18290,9 +18325,9 @@ impl CodeWriter {
                         None => {}
                     }
                 }
-                ColoredInlineCallContinuation {
+                Some(ColoredInlineCallContinuation {
                     block: entry.block,
-                    result_color: ref_coloring[&entry.result.id],
+                    result_color,
                     py_pc: entry.py_pc,
                     depth: entry.state.stack.len() as u16,
                     result_slot: entry.result_on_stack.then(|| {
@@ -18304,7 +18339,7 @@ impl CodeWriter {
                     }),
                     slots,
                     constants,
-                }
+                })
             })
             .collect();
         self.finalize_jitcode(
@@ -25273,6 +25308,7 @@ def f(x):
             fns,
             0,
             &mut blocks,
+            None,
         );
         assert_eq!(blocks.len(), 4);
         assert!(lasti.is_some());
