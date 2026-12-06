@@ -3730,8 +3730,9 @@ mod tests {
                 .arg(0)
                 .same_box(&Operand::from_bound_op(&produced[0].1.preamble_op))
         );
-        let info = crate::optimizeopt::info::OpInfo::int_bound(
+        let info = crate::optimizeopt::info::OpInfo::int_bound_in(
             crate::optimizeopt::intutils::IntBound::from_constant(7),
+            &arena,
         );
         Operand::from_bound_op(&produced[0].1.preamble_op).set_forwarded_info(info.clone());
         match produced[1].1.preamble_op.arg(0).get_forwarded() {
@@ -3821,8 +3822,9 @@ mod tests {
             same_as_source: None,
             label_arg_idx: None,
         };
-        let info = crate::optimizeopt::info::OpInfo::int_bound(
+        let info = crate::optimizeopt::info::OpInfo::int_bound_in(
             crate::optimizeopt::intutils::IntBound::from_constant(0),
+            &arena,
         );
         Operand::from_bound_op(&preamble).set_forwarded_info(info);
         let mut ctx = crate::optimizeopt::OptContext::new(64);
