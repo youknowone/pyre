@@ -3256,6 +3256,12 @@ impl DependencyTracker {
             self.result[r]
         }
     }
+
+    /// Whether `g`'s dependency holds a cycle.
+    pub(crate) fn is_cyclic(&mut self, g: usize) -> bool {
+        let r = self.find(g);
+        self.cyclic[r]
+    }
 }
 
 /// `graphanalyze.py` `GraphAnalyzer.analyze_direct_call`.
@@ -3300,10 +3306,16 @@ fn analyze_direct_call(
             }
         }
     }
-    // Upstream `GraphAnalyzer.analyze_direct_call` returns the local result,
-    // equivalent only for a pure join. This summary is path-sensitive, so
-    // the closed cached join is the answer a caller must see.
-    tracker.get_cached_result(jitcode_index)
+    // `GraphAnalyzer.analyze_direct_call` returns the local result. Inside a
+    // cycle the local result was computed against a partial stub of its own
+    // dependency, and this summary records order (a blocker after an
+    // effect), which the plain join loses, so a cyclic member answers with
+    // the closed dependency result (`close_over_cycle`).
+    if tracker.is_cyclic(jitcode_index) {
+        tracker.get_cached_result(jitcode_index)
+    } else {
+        local
+    }
 }
 
 fn walk_descent_body(
