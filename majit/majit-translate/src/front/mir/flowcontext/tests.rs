@@ -14426,6 +14426,148 @@ fn option_rust_vec_some_payload_annotates_as_rust_vec() {
     );
 }
 
+/// `match opt { Some(v) => v.len(), None => 0 }` over
+/// `Option<Vec<PyObjectRef>>`: the Some payload is the header word
+/// (`rnone.py rtype_is_None` / `rclass.py InstanceRepr.null_instance`),
+/// not a tagged `Option::Some.__pos_0` field load at host offset 8.
+#[test]
+fn option_of_rust_vec_some_payload_is_the_header_word() {
+    let objptr = serde_json::json!({"RawPtr": [adt_node(2), "Mut"]});
+    let vec_ty = serde_json::json!({
+        "Adt": {
+            "id": 1,
+            "generics": {
+                "regions": [],
+                "types": [objptr],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let option_ty = option_adt_node(0, vec_ty.clone());
+    let n = window_usize();
+    let disc_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "Isize"}}});
+    let opt_place = window_place(serde_json::json!({"Local": 1}), &option_ty);
+    let ret_place = window_place(serde_json::json!({"Local": 0}), &n);
+    let disc_place = window_place(serde_json::json!({"Local": 2}), &disc_ty);
+    let v_place = window_place(serde_json::json!({"Local": 3}), &vec_ty);
+    let some_payload = window_place(
+        serde_json::json!({"Projection": [
+            window_place(
+                serde_json::json!({"Projection": [opt_place.clone(), {"Downcast": 1}]}),
+                &option_ty
+            ),
+            {"Field": [1, 0]}
+        ]}),
+        &vec_ty,
+    );
+    let vec_decl = serde_json::json!({
+        "def_id": 1,
+        "item_meta": fixture_item_meta(ident_path(&["alloc", "vec", "Vec"])),
+        "kind": {"Struct": []}
+    });
+    let object_decl = code_struct(2, &["pyre_object", "pyobject", "PyObject"]);
+    let (unwind, ret) = window_unwind_and_return_blocks();
+    let vec_len = window_opaque_fun(
+        1,
+        &["alloc", "vec", "<Impl>", "len"],
+        vec![vec_ty.clone()],
+        n.clone(),
+    );
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "option_of_rust_vec_some_payload"], true),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [option_ty.clone()],
+            "output": n.clone()
+        },
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 1, "locals": [
+                window_local(0, &n),
+                window_local(1, &option_ty),
+                window_local(2, &disc_ty),
+                window_local(3, &vec_ty)
+            ]},
+            "body": [
+                {
+                    "statements": [{
+                        "span": window_span(),
+                        "kind": {"Assign": [
+                            disc_place.clone(),
+                            {"Discriminant": opt_place.clone()}
+                        ]}
+                    }],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Switch": {
+                        "discr": {"Read": disc_place.clone()},
+                        "targets": {"SwitchInt": [
+                            null,
+                            [
+                                [{"Scalar": {"Signed": ["Isize", "1"]}}, 1],
+                                [{"Scalar": {"Signed": ["Isize", "0"]}}, 2]
+                            ],
+                            2
+                        ]}
+                    }}}
+                },
+                {
+                    "statements": [{
+                        "span": window_span(),
+                        "kind": {"Assign": [
+                            v_place.clone(),
+                            {"Use": [{"Read": some_payload}, "No"]}
+                        ]}
+                    }],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 1},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": [{"Read": v_place}]},
+                        "dest": ret_place.clone(),
+                        "target": 4,
+                        "on_unwind": 3
+                    }}}
+                },
+                {
+                    "statements": [{
+                        "span": window_span(),
+                        "kind": {"Assign": [
+                            ret_place.clone(),
+                            {"Use": [{"Const": [
+                                {"Integer": {"Unsigned": ["Usize", "0"]}},
+                                n.clone()
+                            ]}, "No"]}
+                        ]}
+                    }],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": "Return"}
+                },
+                unwind,
+                ret
+            ]
+        }}
+    });
+    let llbc = window_llbc(
+        vec![option_enum(0), vec_decl, object_decl],
+        vec![caller, vec_len],
+    );
+    let graph = crate::test_support::lower_function(&llbc, "option_of_rust_vec_some_payload")
+        .unwrap_or_else(|err| panic!("lower Option<Vec> Some payload: {err}"));
+    let pos0 =
+        graph.blocks.iter().flat_map(|block| &block.operations).any(
+            |op| matches!(&op.kind, OpKind::FieldRead { field, .. } if field.name == "__pos_0"),
+        );
+    assert!(
+        !pos0,
+        "Some arm must not getattr \"__pos_0\"; graph={}",
+        graph.dump()
+    );
+}
+
 /// Real `()` still folds to Void `ConstNone` (`emit_unit` / `NoneRepr`).
 #[test]
 fn unit_aggregate_is_still_void_const_none() {
@@ -16995,6 +17137,65 @@ fn cached_root_raw_has_no_cast_ptr_to_int() {
     assert!(
         hits.is_empty(),
         "cached_root_raw leftover cast_ptr_to_int: {hits:#?}"
+    );
+    let gc = super::harvest_declared_gc_facts(interpreter).gc_struct_ids();
+    let raw = std::collections::HashSet::<String>::new();
+    let slot_ty = harvested_named_field_ty(
+        interpreter,
+        "pyre_interpreter::executioncontext::ExecutionContext",
+        "root_stack_slot",
+    );
+    let slot_layout = super::tyref_to_field_layout_string(
+        &slot_ty,
+        interpreter,
+        &gc,
+        &raw,
+        Some(&program.struct_fields),
+    );
+    assert_eq!(
+        slot_layout, "usize",
+        "root_stack_slot field layout is the usize payload, got {slot_layout}"
+    );
+}
+
+fn harvested_named_field_ty(llbc: &Llbc, owner_path: &str, field_name: &str) -> TyRef {
+    let td = llbc
+        .iter_type_decls()
+        .find(|td| td.item_meta.name_path_str() == owner_path)
+        .unwrap_or_else(|| panic!("{owner_path} TypeDecl"));
+    let fields = super::type_decl_struct_fields(td, llbc)
+        .unwrap_or_else(|| panic!("{owner_path} struct fields"));
+    fields
+        .iter()
+        .find(|field| field.name.as_deref() == Some(field_name))
+        .unwrap_or_else(|| panic!("{owner_path}.{field_name}"))
+        .ty
+        .clone()
+}
+
+/// `Cell<bool>` and `Cell<*mut …>` fields spell as the payload: `bool`
+/// and the pointer word (`Signed`/`Bool`/`Ptr`), not the `Cell` wrapper.
+#[test]
+fn cell_payload_field_layout_is_the_inner_type() {
+    let object = crate::test_support::load_ullbc(crate::runtime_names::artifacts::OBJECT_ULLBC);
+    let gc = super::harvest_declared_gc_facts(object).gc_struct_ids();
+    let raw = std::collections::HashSet::<String>::new();
+    let bool_ty = harvested_named_field_ty(
+        object,
+        "pyre_object::nestedscope::CellFamily",
+        "ever_mutated",
+    );
+    let bool_layout = super::tyref_to_field_layout_string(&bool_ty, object, &gc, &raw, None);
+    assert_eq!(
+        bool_layout, "bool",
+        "CellFamily.ever_mutated field layout is the bool payload, got {bool_layout}"
+    );
+    let ptr_ty = harvested_named_field_ty(object, "pyre_object::gc_roots::RootStack", "base");
+    let ptr_layout = super::tyref_to_field_layout_string(&ptr_ty, object, &gc, &raw, None);
+    assert!(
+        (ptr_layout.starts_with("*mut ") || ptr_layout.starts_with("*const "))
+            && !ptr_layout.contains("Cell"),
+        "RootStack.base field layout is the pointer payload, got {ptr_layout}"
     );
 }
 

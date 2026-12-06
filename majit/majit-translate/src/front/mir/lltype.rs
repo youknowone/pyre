@@ -5709,6 +5709,18 @@ pub(in crate::front::mir) fn tuple_element_field_value_type(
     raw_alloc_flavor_structs: &std::collections::HashSet<String>,
     struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
 ) -> ValueType {
+    // `Option<Vec<one-word>>` is a boxed GCREF item (`rtuple.py`
+    // `TUPLE_TYPE`), not the named-field FLAG_UNSIGNED overlay
+    // (`rrustvec.rs rust_vec_lltype`). The place may be `&Option<Vec>`
+    // (`positional_field_type`); peel the same shared borrow
+    // `option_nonzero_word_kind_inner` peels before classifying the word.
+    if option_of_rust_vec_including_shared_borrow(place_ty, llbc)
+        || element_ty
+            .as_ref()
+            .is_some_and(|ty| option_of_rust_vec_including_shared_borrow(ty, llbc))
+    {
+        return ValueType::Ref(None);
+    }
     if let Some(ccharp) = raw_u8_ccharp_bank(place_ty, llbc).or_else(|| {
         element_ty
             .as_ref()
@@ -8362,6 +8374,14 @@ pub(in crate::front::mir) fn tyref_to_attr_value_type_for_struct_field(
         return ValueType::Unknown;
     }
     if type_decl_is_closure_env(owner) {
+        // A borrowed or raw-pointer Vec capture is one pointer to a list
+        // instance (`model.py` `SomeList`); `history.py` `getkind` banks a
+        // raw pointer as int only after rtyping.
+        if tyref_rust_vec_item_kind(ty, llbc).is_some()
+            && tyref_inline_rust_vec_item_kind(ty, llbc).is_none()
+        {
+            return ValueType::Ref(None);
+        }
         if let Some(peeled) =
             tyref_shared_borrow_primitive_value(ty, llbc, struct_fields).or_else(|| {
                 tyref_is_borrowed_transparent_scalar(
@@ -19334,6 +19354,23 @@ pub(in crate::front::mir) fn tyref_to_field_layout_string_with(
     }
     if let Some(spelling) = one_word_handle_field_spelling(ty, llbc, no_tombstoned_leaves()) {
         return spelling;
+    }
+    // `Cell<T>` stores its payload inline with no header, so the field's
+    // lltype is the payload's (`Signed`, `Bool`, `Ptr(..)`). Spell the
+    // instantiated generic argument, not the TypeDecl's unbound template
+    // field. `UnsafeCell` keeps its wrapper spelling, which
+    // `field_row_struct_identity` reads.
+    if tyref_is_std_cell(ty, llbc) {
+        if let Some(inner) = tyref_adt_generics_type_arg(ty, 0, llbc) {
+            return tyref_to_field_layout_string_with(
+                &inner,
+                llbc,
+                gc_struct_ids,
+                raw_alloc_flavor_structs,
+                ambiguous_leaves,
+                struct_fields,
+            );
+        }
     }
     // An atomic wrapper is layout-transparent over its inner scalar, and the
     // typed side already models a field of one as that inner value
