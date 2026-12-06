@@ -627,17 +627,21 @@ pub unsafe fn _setitem_slice_helper(
     if step == 1 {
         let delta = slicelength - len2 as i64;
         if delta < 0 {
-            let delta = delta.wrapping_neg() as usize;
-            let newsize = oldsize + delta;
-            let mut n = 0usize;
+            let delta = delta.wrapping_neg();
+            let newsize = oldsize as i64 + delta;
+            let mut n = 0i64;
             while n < delta {
                 items.push(0);
                 n += 1;
             }
-            let lim = start as usize + len2;
-            let mut i = newsize;
-            while i > lim {
-                items[i - 1] = items[i - 1 - delta];
+            let lim = start + len2 as i64;
+            // Taken after the pushes: growing may move the buffer.
+            let p = items.as_mut_ptr();
+            let mut i = newsize - 1;
+            while i >= lim {
+                unsafe {
+                    *p.add(i as usize) = *p.add((i - delta) as usize);
+                }
                 i -= 1;
             }
         } else if delta > 0 {
@@ -649,9 +653,12 @@ pub unsafe fn _setitem_slice_helper(
     } else {
         debug_assert_eq!(len2 as i64, slicelength);
     }
+    let p = items.as_mut_ptr();
     let mut k = 0usize;
     while k < len2 {
-        items[start as usize] = sequence2[k];
+        unsafe {
+            *p.add(start as usize) = sequence2[k];
+        }
         k += 1;
         // A normalized step may be `i64::MAX`; skip the unused successor.
         if k < len2 {
