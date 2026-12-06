@@ -3375,7 +3375,6 @@ fn emit_trace_arm_exception_dispatch(
         &ingress,
         &ingress_state,
         None,
-        false,
         frame_var,
         preamble_fns,
         offset,
@@ -5660,7 +5659,6 @@ fn emit_operation_error_preamble(
     ingress: &SpamBlockRef,
     ingress_state: &FrameState,
     ingress_lasti: Option<super::flow::Variable>,
-    replace_handler_stack_value: bool,
     frame_var: super::flow::Variable,
     fns: OperationErrorPreambleFns,
     offset: i64,
@@ -5752,11 +5750,6 @@ fn emit_operation_error_preamble(
         offset,
     );
     let new_value: super::flow::FlowValue = converted_in.into();
-    if replace_handler_stack_value {
-        if let Some(slot) = done_state.stack.last_mut() {
-            *slot = new_value.clone();
-        }
-    }
     done_state.last_exception = Some((etype.into(), new_value));
     // Keep done's stored ENTRY state: etype is defined in its body.
     // Return the EXIT state separately for outgoing links.
@@ -14269,7 +14262,6 @@ impl CodeWriter {
                                     &mismatch_block,
                                     &stop_match_state,
                                     None,
-                                    false,
                                     frame_var,
                                     operation_error_preamble_fns,
                                     py_pc as i64,
@@ -17220,7 +17212,6 @@ impl CodeWriter {
                         &ingress,
                         &ingress_state,
                         ingress_lasti,
-                        true,
                         frame_var,
                         operation_error_preamble_fns,
                         -1,
@@ -25278,7 +25269,6 @@ def f(x):
             &ingress,
             &ingress_state,
             memo[0].lasti_int,
-            true,
             frame,
             fns,
             0,
@@ -25324,7 +25314,7 @@ def f(x):
             vec!["-live-", "guard_class"]
         );
         let (new_type, new_value) = exit_state.last_exception.as_ref().unwrap();
-        assert_eq!(exit_state.stack.last(), Some(new_value));
+        assert!(exit_state.stack.is_empty());
         assert_ne!(
             Some((new_type.clone(), new_value.clone())),
             done.framestate().unwrap().last_exception
