@@ -849,12 +849,31 @@ impl UnrollOptimizer {
         constants: &mut majit_ir::ConstMap<majit_ir::Value>,
         num_inputs: usize,
     ) -> (Vec<majit_ir::OpRc>, usize) {
-        let ops_rc: Vec<OpRc> = ops.iter().cloned().map(OpRc::new).collect();
+        // Fixture `&[Op]` entry: mint into this compile's arena the way
+        // `Optimizer::rebind_wrapped_trace_ops` does. Production
+        // `compile_loop` / `compile_retrace` call `_vable_out` with
+        // iterator-minted `OpRc`s and never take this wrap.
+        let ops_rc: Vec<OpRc> = ops
+            .iter()
+            .cloned()
+            .map(|op| {
+                let rc = OpRc::new_in(&self.compile_arena, op);
+                self.compile_arena.adopt_op(&rc);
+                rc
+            })
+            .collect();
+        self.compile_arena.adopt_args_of(&ops_rc);
+        for operand in &self.trace_inputargs {
+            if let Some(ia) = operand.bound_inputarg() {
+                self.compile_arena.adopt_inputarg(&ia);
+            }
+        }
         let runtime_boxes: Vec<Operand> = ops
             .iter()
             .rfind(|op| op.opcode == OpCode::Jump)
             .map(|op| op.getarglist_copy().to_vec())
             .unwrap_or_default();
+        self.compile_arena.adopt_closure(&runtime_boxes);
         self.optimize_trace_with_constants_and_inputs_vable(
             &ops_rc,
             constants,
@@ -908,6 +927,24 @@ impl UnrollOptimizer {
         // asks `id_or_identityhash` and can collect. The source ops are the
         // only holders of those refs once `compile_tracing` has been taken.
         let _input_ops_root = self.publish_ops_span(ops);
+        #[cfg(test)]
+        {
+            // Fixture traces enter here (`history.py` `TreeLoop.inputargs`).
+            // Host-minted `OpRc::new` / `rooted_inputarg_operand` helpers
+            // have no arena at the mint site.
+            for op in ops {
+                self.compile_arena.adopt_op(op);
+            }
+            self.compile_arena.adopt_args_of(ops);
+            for operand in &self.trace_inputargs {
+                if let Some(ia) = operand.bound_inputarg() {
+                    self.compile_arena.adopt_inputarg(&ia);
+                }
+            }
+            for operand in runtime_boxes {
+                self.compile_arena.adopt_operand(operand);
+            }
+        }
         // compile.py: if imported_state is pre-set (compile_retrace path),
         // skip Phase 1 and go directly to Phase 2 with the imported state.
         // Phase 2 owns its own mints; the imported state's
@@ -915,7 +952,7 @@ impl UnrollOptimizer {
         // (`compile.py compile_retrace`).
         let arena = Rc::clone(&self.compile_arena);
         if let Some(s) = self.imported_state.as_ref() {
-            arena.adopt_all_from(&s.arena);
+            arena.add_parent(&s.arena);
         }
         let (mut exported_state, consts_p1, p1_ops, p1_ops_in_for_p2) = if let Some(pre_imported) =
             self.imported_state.take()
@@ -1128,6 +1165,8 @@ impl UnrollOptimizer {
                         self.phase1_patchguardop = opt_p1.patchguardop.clone();
                     }
                     state.patchguardop = opt_p1.patchguardop.clone();
+                    #[cfg(any(debug_assertions, feature = "jit-audits"))]
+                    state.audit_exported_graph("export_p1");
                     state.adopt_exported_graph();
                     self.all_descrs = std::mem::take(&mut opt_p1.all_descrs);
                     // Box.type parity: retain Phase 1's renamed_inputargs so
@@ -2741,6 +2780,12 @@ impl ExportedState {
         self.arena.adopt_closure(&self.exported_graph_operands());
     }
 
+    #[cfg(any(debug_assertions, feature = "jit-audits"))]
+    pub(crate) fn audit_exported_graph(&self, site: &'static str) {
+        self.arena
+            .audit_closure_held(site, &self.exported_graph_operands());
+    }
+
     fn exported_graph_operands(&self) -> Vec<Operand> {
         let mut roots = Vec::new();
         roots.extend(self.end_args.iter().cloned());
@@ -3360,6 +3405,22 @@ impl OptUnroll {
             &crate::FxIndexMap<majit_ir::operand::Operand, crate::optimizeopt::intutils::IntBound>,
         >,
     ) -> ExportedState {
+        #[cfg(test)]
+        {
+            // Fixture JUMP / LABEL boxes enter export here. Host-minted
+            // `rooted_resop_operand` helpers have no arena at the mint site.
+            ctx.arena.adopt_closure(original_label_args);
+            ctx.arena.adopt_closure(renamed_inputargs);
+            for preamble in &ctx.exported_const_short_boxes {
+                ctx.arena.adopt_op(&preamble.op);
+                ctx.arena.adopt_args_of(std::slice::from_ref(&preamble.op));
+                ctx.arena.adopt_operand(&preamble.res);
+                if let Some(source) = &preamble.source_op {
+                    ctx.arena.adopt_op(source);
+                    ctx.arena.adopt_args_of(std::slice::from_ref(source));
+                }
+            }
+        }
         // The preview's VS/inputarg evaluation, when it ran to completion.
         // `None` covers both "no preview ran" and the bridge arm that broke out
         // of the export before the VS capture; the latter still left
@@ -3596,6 +3657,8 @@ impl OptUnroll {
         // `unroll.py export_state`: boxes named by this state stay
         // reachable through the enclosing compile arena.
         state.arena = Rc::clone(&ctx.arena);
+        #[cfg(any(debug_assertions, feature = "jit-audits"))]
+        state.audit_exported_graph("export");
         state.adopt_exported_graph();
         state
     }
@@ -4245,6 +4308,7 @@ impl OptUnroll {
         optimizer: &mut crate::optimizeopt::optimizer::Optimizer,
         ctx: &mut OptContext,
     ) -> Vec<Operand> {
+        ctx.arena.add_parent(&short_preamble.arena);
         // history.py/268/314 — `Const{Int,Float,Ptr}.value` is inline on
         // the OpRef. All production short-preamble capture sites early-return
         // on Const OpRefs (`shortpreamble.rs`), so
@@ -6451,6 +6515,24 @@ mod tests {
             short_inputargs.len(),
             "short_inputarg_refs must root every short_inputargs entry",
         );
+        for ia in &short_inputarg_refs {
+            ctx.arena.adopt_inputarg(ia);
+        }
+        for operand in &short_inputargs {
+            ctx.arena.adopt_operand(operand);
+        }
+        for preamble in &short_boxes {
+            ctx.arena.adopt_op(&preamble.op);
+            ctx.arena.adopt_args_of(std::slice::from_ref(&preamble.op));
+            ctx.arena.adopt_operand(&preamble.res);
+            if let Some(source) = &preamble.source_op {
+                ctx.arena.adopt_op(source);
+                ctx.arena.adopt_args_of(std::slice::from_ref(source));
+            }
+            if let Some(src) = &preamble.same_as_source {
+                ctx.arena.adopt_operand(src);
+            }
+        }
         ctx.preview_short_state = Some(crate::optimizeopt::PreviewShortState {
             short_inputargs,
             short_inputarg_refs,
@@ -6472,6 +6554,7 @@ mod tests {
         for &ty in types {
             let pos = ctx.alloc_op_position_typed(ty).raw();
             let ia = majit_ir::InputArg::from_type_rc(ty, pos);
+            ctx.arena.adopt_inputarg(&ia);
             inputargs.push(Operand::from_bound_inputarg(&ia));
             refs.push(ia);
         }
@@ -7603,6 +7686,57 @@ mod tests {
     }
 
     #[test]
+    fn inline_short_preamble_parents_the_short_preamble_arena() {
+        let mut optimizer = Optimizer::new();
+        let mut ctx = crate::optimizeopt::OptContext::with_num_inputs(0, 0);
+        let short_preamble = crate::optimizeopt::shortpreamble::ShortPreamble::empty();
+        let extra =
+            OptUnroll::inline_short_preamble(&[], &[], &short_preamble, &mut optimizer, &mut ctx);
+        let _ = extra;
+        assert_eq!(ctx.arena.parent_count(), 1);
+        assert_eq!(short_preamble.arena.parent_count(), 0);
+    }
+
+    #[test]
+    fn imported_state_arena_becomes_parent_not_copied() {
+        let mut seed = UnrollOptimizer::new();
+        let i0 = rooted_inputarg_operand(Type::Int, 0);
+        let i1 = rooted_inputarg_operand(Type::Int, 1);
+        seed.trace_inputargs = vec![i0.clone(), i1.clone()];
+        let mut ops = vec![
+            Op::new(OpCode::IntAdd, &[i0.clone(), i1.clone()]),
+            Op::new(OpCode::Jump, &[i0.clone()]),
+        ];
+        assign_positions(&mut ops, 2);
+        let mut constants: majit_ir::ConstMap<majit_ir::Value> = majit_ir::ConstMap::default();
+        let _ = seed.optimize_trace_with_constants_and_inputs(&ops, &mut constants, 2);
+        let mut imported = seed
+            .final_exported_state
+            .take()
+            .expect("peeled loop exports state");
+        let imported_arena = Rc::clone(&imported.arena);
+        let marker = Operand::bound_from_opref_in(OpRef::int_op(99_001), &imported_arena);
+        let marker_rc = marker.bound_op().expect("bound op");
+        imported.arena = Rc::clone(&imported_arena);
+
+        let unroll_opt = UnrollOptimizer::new();
+        let before = unroll_opt.compile_arena.op_count();
+        // `optimize_trace_with_constants_and_inputs_vable_out` parents
+        // `imported_state.arena` (`compile.py` `compile_retrace`). Drive
+        // that edge here: a second peel of this fixture has empty
+        // `next_iteration_args` against a one-slot virtual state.
+        unroll_opt.compile_arena.add_parent(&imported.arena);
+        assert_eq!(unroll_opt.compile_arena.parent_count(), 1);
+        assert!(!unroll_opt.compile_arena.holds_op(&marker_rc));
+        assert!(imported_arena.holds_op(&marker_rc));
+        assert_eq!(
+            before, 0,
+            "fresh compile_arena starts empty; import must not copy parent ops"
+        );
+        assert_eq!(unroll_opt.compile_arena.op_count(), 0);
+    }
+
+    #[test]
     fn short_preamble_arena_is_not_the_compile_arena() {
         // `unroll.py` `finalize_short_preamble` stores only the short
         // preamble's own graph on the token. Cloning the compile arena
@@ -7645,6 +7779,7 @@ mod tests {
                 !Rc::ptr_eq(&sp.arena, &compile_arena),
                 "short preamble must not hold the compile arena"
             );
+            assert_eq!(sp.arena.parent_count(), 0);
         }
         drop(result);
         drop(unroll_opt);

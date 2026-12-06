@@ -1619,6 +1619,16 @@ impl OpRc {
         w & !ARENA_SLOT
     }
 
+    #[cfg(any(debug_assertions, feature = "jit-audits"))]
+    pub(crate) fn is_arena_slot(this: &Self) -> bool {
+        let w = unsafe { this.ptr.as_ref().strong.get() };
+        #[cfg(debug_assertions)]
+        if w == RELEASED_STRONG {
+            return false;
+        }
+        w & ARENA_SLOT != 0
+    }
+
     pub fn into_raw(this: Self) -> *const Op {
         let p = Self::as_ptr(&this);
         std::mem::forget(this);

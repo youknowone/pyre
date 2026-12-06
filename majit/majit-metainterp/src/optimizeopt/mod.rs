@@ -2969,6 +2969,7 @@ impl OptContext {
     /// Append an emitted op (`optimizer.py Optimizer._emit_operation`
     /// `_newoperations.append(op)`).
     pub(crate) fn push_new_operation(&mut self, op: majit_ir::OpRc) {
+        self.arena.adopt_op(&op);
         self.new_operations.push(op);
     }
 
