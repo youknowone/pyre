@@ -755,7 +755,8 @@ extern "C" fn bh_load_attr_name_idx(oparg: i64) -> i64 {
     i64::from(
         rustpython_compiler_core::bytecode::oparg::LoadAttr::name_idx(
             rustpython_compiler_core::bytecode::oparg::LoadAttr::from_u32(oparg as u32),
-        ),
+        )
+        .as_u32(),
     )
 }
 
@@ -1848,11 +1849,6 @@ macro_rules! p5 {
     };
     ($e:expr, $p:expr, $f:expr $(,)?) => {
         publish_p5($e, $p, |a0, a1, a2, a3, a4| $f(a0, a1, a2, a3, a4), $f);
-    };
-}
-macro_rules! pa5 {
-    ($e:expr, $m:expr, $r:expr, $f:path $(,)?) => {
-        publish_pa5($e, $m, $r, $f, $f);
     };
 }
 macro_rules! cpa5 {
@@ -3114,11 +3110,6 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>) {
         &mut entries,
         "pyre_interpreter::baseobjspace::filterfalse_next_w",
         crate::opcode_ops::jit_baseobjspace_filterfalse_next_w,
-    );
-    cp1!(
-        &mut entries,
-        "pyre_interpreter::opcode_ops::newlist_from_iter_hint",
-        crate::opcode_ops::jit_newlist_from_iter_hint,
     );
     cp2!(
         &mut entries,
