@@ -3341,11 +3341,14 @@ fn walk_with_entry_facts(
     entry_array_lengths: &[(usize, usize)],
     tracker: &mut DependencyTracker,
 ) -> DescentBlockerSummary {
-    // A trampoline cycle with entry facts is not a dependency member;
-    // declining is the sound answer (the old stub answered
-    // `{may_execute_effect: true, no blocker}`).
+    // A trampoline that re-enters itself with entry facts answers with the
+    // body's fact-free summary: entry facts only narrow the walk, so that
+    // summary covers this occurrence, and recursion alone does not make the
+    // body unavailable (`pyjitpl.py` `MetaInterp.perform_call` enters the
+    // callee frame). The fact-free walk is a dependency member, so its own
+    // cycles go through the tracker.
     if tracker.entry_stack.contains(&idx) {
-        return body_not_walked();
+        return analyze_direct_call(idx, tracker);
     }
     tracker.entry_stack.push(idx);
     let summary = walk_descent_body(idx, entry_array_lengths, tracker);
