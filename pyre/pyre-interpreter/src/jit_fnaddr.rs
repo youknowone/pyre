@@ -587,6 +587,20 @@ pub(crate) extern "C" fn pyframe_get_w_globals_word(frame: i64) -> i64 {
     frame.get_w_globals() as usize as i64
 }
 
+/// The exception edge's `inline_call` target, the graph
+/// `eval::handle_operation_error_attach_tb`. Its Rust `Result` is a different
+/// ABI, so this bridge is the one-word address blackhole calls: `Ok` returns
+/// the carrier word, `Err` publishes the error as the residual exception.
+pub(crate) extern "C" fn eval_handle_operation_error_attach_tb_word(frame: i64, err: i64) -> i64 {
+    majit_ir::icf_identity!("jit_fnaddr::eval_handle_operation_error_attach_tb_word");
+    let frame = unsafe { &mut *(frame as usize as *mut crate::pyframe::PyFrame) };
+    let err = crate::PyError::from_raw(err as usize as pyre_object::PyObjectRef);
+    match crate::eval::handle_operation_error_attach_tb(frame, err) {
+        Ok(operr) => operr.as_raw() as usize as i64,
+        Err(err) => crate::runtime_ops::jit_publish_residual_error_ref(err) as usize as i64,
+    }
+}
+
 /// One-word residual ABI for `PyFrame.load_name_value`
 /// (`pyopcode.py LOAD_NAME`); `llmodel.py bh_call_r` passes the `&str`
 /// as one rstr STR word.
@@ -748,6 +762,13 @@ extern "C" fn bh_w_type_get_flag_map_or_seq(w_type: i64) -> i64 {
 /// target defines only `al` on SysV x86_64.
 extern "C" fn bh_try_gc_owns_object(addr: pyre_object::gc_hook::GCREF) -> i64 {
     pyre_object::gc_hook::try_gc_owns_object(addr) as i64
+}
+
+/// One-word ABI for `majit_gc::gc_owns_object_hook_installed`, the address
+/// blackhole `bh_call_*` calls. Same `bool` widening as `bh_try_gc_owns_object`.
+extern "C" fn bh_gc_owns_object_hook_installed() -> i64 {
+    majit_ir::icf_identity!("jit_fnaddr::bh_gc_owns_object_hook_installed");
+    i64::from(majit_gc::gc_owns_object_hook_installed())
 }
 
 /// `LoadAttr::name_idx` returns `u32`. Residual calls read an `i64` result.
@@ -3160,6 +3181,14 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>) {
         "pyframe::PyFrame::get_w_globals",
         pyframe_get_w_globals_word,
     );
+    // The exception edge's `inline_call` of `handle_operation_error_attach_tb`.
+    // The graph is that function; this bridge is the one-word address
+    // blackhole calls. Argument order is the graph's (frame, err).
+    cp2!(
+        &mut entries,
+        "pyre_interpreter::eval::handle_operation_error_attach_tb",
+        eval_handle_operation_error_attach_tb_word,
+    );
     // LOAD_GLOBAL's `inline_call_ir_r` (`flatten.rs inline_call_targets`).
     // The graph is `PyFrame.load_global_value`; this bridge is the one-word
     // address blackhole `bh_call_r` calls. Argument order is the graph's
@@ -4539,6 +4568,12 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>) {
         "pyre_interpreter::pycode::w_code_lookup_exceptiontable",
         "pyre_interpreter::w_code_lookup_exceptiontable",
         crate::pycode::w_code_lookup_exceptiontable_jit_abi,
+    );
+    cpa2!(
+        &mut entries,
+        "pyre_interpreter::pycode::w_code_owning_instruction",
+        "pyre_interpreter::w_code_owning_instruction",
+        crate::pycode::w_code_owning_instruction_jit_abi,
     );
     // `get_w_globals` is a quasi-immutable field read upstream. The body here
     // is an atomic load the translator declines, so the residual keeps the
@@ -5961,6 +5996,18 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>) {
         "pyre_interpreter::pyerror_to_exc_object",
         crate::error::__majit_call_target_pyerror_to_exc_object,
     );
+    cpa1!(
+        &mut entries,
+        "pyre_interpreter::error::pyerror_slow_to_exc_object",
+        "pyre_interpreter::pyerror_slow_to_exc_object",
+        crate::error::__majit_call_target_pyerror_slow_to_exc_object,
+    );
+    cpa1!(
+        &mut entries,
+        "pyre_interpreter::error::operation_error_normalize_exception",
+        "pyre_interpreter::operation_error_normalize_exception",
+        crate::error::__majit_call_target_operation_error_normalize_exception,
+    );
     // `error_carrier_edges` `land_from_exc_object` / `PyError::from_exc_object`.
     // The blackhole's `bhimpl_inline_call_*` calls `cpu.bh_call_*(jitcode.fnaddr)`
     // (`blackhole.py`); without this binding the jitcode stays a symbolic
@@ -6042,6 +6089,11 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>) {
         "pyre_object::gc_hook::try_gc_owns_object",
         "pyre_object::try_gc_owns_object",
         bh_try_gc_owns_object,
+    );
+    cp0!(
+        &mut entries,
+        "majit_gc::gc_owns_object_hook_installed",
+        bh_gc_owns_object_hook_installed,
     );
     cpa1!(
         &mut entries,
@@ -8784,20 +8836,21 @@ mod tests {
         MemoArg, PREBUILT_TEXT_GET_CALLEE, dict_entries_insert_hashed_word,
         dict_entries_key_obj_at_word, dict_entries_probe_hashed_word,
         dict_entries_probe_object_word, dyn_impl_vtable_for, dyn_impl_vtables,
-        encode_memo_row_name, finditem_str_named_word, handle_alloc_error_word_jit_abi,
-        interned_residual_inst_path, is_abi_unsound_argument_residual, is_ascii_strategy_item_word,
-        is_bytes_strategy_item_word, is_exact_type_word, is_float_strategy_item_word,
-        is_list_write_barrier, is_plain_int1_word, is_pyframe_operand_stack_accessor,
-        is_rerunnable_bookkeeping_residual, jit_static_identity_ref_keys, jit_static_memo_addrs,
-        jit_static_pytype_addrs, jit_static_ref_addrs, jit_trace_fnaddrs,
-        ll_list_ascii_resize_ge_word, ll_list_float_resize_ge_word, ll_list_int_resize_ge_word,
-        ll_list_obj_resize_ge_word, majit_stringbuilder_append_jit_abi,
-        majit_stringbuilder_build_jit_abi, module_dict_getdictvalue_no_unwrapping_pure_word,
-        object_dict_getitem_str_hashed_word, object_dict_getitem_str_word, occupied_published_addr,
-        pyframe_get_w_globals_word, pyframe_load_global_value_word, pyframe_load_name_value_word,
-        pyre_class_pytype_addrs, pyre_class_pytype_by_struct_addrs, pyre_class_typeidcell_addrs,
-        replace_value_word_jit_abi, shadow_stack_get_word, shadow_stack_push_word,
-        shadow_stack_try_pop_to_word, slot_from_cached_word, switch_to_correct_strategy_word,
+        encode_memo_row_name, eval_handle_operation_error_attach_tb_word, finditem_str_named_word,
+        handle_alloc_error_word_jit_abi, interned_residual_inst_path,
+        is_abi_unsound_argument_residual, is_ascii_strategy_item_word, is_bytes_strategy_item_word,
+        is_exact_type_word, is_float_strategy_item_word, is_list_write_barrier, is_plain_int1_word,
+        is_pyframe_operand_stack_accessor, is_rerunnable_bookkeeping_residual,
+        jit_static_identity_ref_keys, jit_static_memo_addrs, jit_static_pytype_addrs,
+        jit_static_ref_addrs, jit_trace_fnaddrs, ll_list_ascii_resize_ge_word,
+        ll_list_float_resize_ge_word, ll_list_int_resize_ge_word, ll_list_obj_resize_ge_word,
+        majit_stringbuilder_append_jit_abi, majit_stringbuilder_build_jit_abi,
+        module_dict_getdictvalue_no_unwrapping_pure_word, object_dict_getitem_str_hashed_word,
+        object_dict_getitem_str_word, occupied_published_addr, pyframe_get_w_globals_word,
+        pyframe_load_global_value_word, pyframe_load_name_value_word, pyre_class_pytype_addrs,
+        pyre_class_pytype_by_struct_addrs, pyre_class_typeidcell_addrs, replace_value_word_jit_abi,
+        shadow_stack_get_word, shadow_stack_push_word, shadow_stack_try_pop_to_word,
+        slot_from_cached_word, switch_to_correct_strategy_word,
         unicode_dict_getitem_str_hashed_word, unicode_dict_getitem_str_word,
         w_dict_getitem_str_object_strategy_hashed_word, w_dict_lookup_bytes_strategy_word,
         w_dict_lookup_identity_strategy_word, w_dict_lookup_int_strategy_word,
@@ -10065,6 +10118,10 @@ mod tests {
                 "pyre_interpreter::baseobjspace::dict_display_setitem",
                 crate::opcode_ops::jit_baseobjspace_dict_display_setitem as *const () as usize
                     as i64,
+            ),
+            (
+                "pyre_interpreter::eval::handle_operation_error_attach_tb",
+                eval_handle_operation_error_attach_tb_word as *const () as usize as i64,
             ),
             (
                 "pyre_interpreter::eval::store_name_value_w",

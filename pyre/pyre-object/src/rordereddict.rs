@@ -43,7 +43,8 @@ use crate::object_array::{
 pub use crate::rordereddict_entries::{
     Entry, EntryDummy, GcEntries, GcEntriesType, GcRefOffsets, alloc_entries,
     entries_allocated_len, entries_item_ptr, i64_pyobject_entries_gc_type_id, ll_arraycopy,
-    set_bytes_key_pyobject_entries_gc_type_id, set_i64_pyobject_entries_gc_type_id,
+    set_address_key_address_entries_gc_type_id, set_bytes_key_pyobject_entries_gc_type_id,
+    set_i64_pyobject_entries_gc_type_id, set_identity_key_address_entries_gc_type_id,
     set_identity_key_pyobject_entries_gc_type_id, set_object_key_pyobject_entries_gc_type_id,
     set_object_key_unit_entries_gc_type_id, set_str_key_pyobject_entries_gc_type_id,
 };
@@ -208,7 +209,10 @@ pub struct LiveValues<'a, K, V> {
 impl<'a, K, V> Iterator for LiveValues<'a, K, V> {
     type Item = &'a V;
     fn next(&mut self) -> Option<Self::Item> {
-        self.inner.next().map(|(_, v)| v)
+        match self.inner.next() {
+            Some((_, v)) => Some(v),
+            None => None,
+        }
     }
 }
 
@@ -292,7 +296,10 @@ pub struct LiveValuesMut<'a, K, V> {
 impl<'a, K, V> Iterator for LiveValuesMut<'a, K, V> {
     type Item = &'a mut V;
     fn next(&mut self) -> Option<Self::Item> {
-        self.inner.next().map(|(_, v)| v)
+        match self.inner.next() {
+            Some((_, v)) => Some(v),
+            None => None,
+        }
     }
 }
 

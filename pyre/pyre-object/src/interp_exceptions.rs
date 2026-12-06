@@ -1985,8 +1985,9 @@ pub unsafe fn w_exception_get_traceback(obj: PyObjectRef) -> PyObjectRef {
 pub unsafe fn w_exception_set_traceback(obj: PyObjectRef, value: PyObjectRef) {
     unsafe {
         (*(obj as *mut W_BaseException)).w_traceback = value;
-        exception_write_barrier(obj);
     }
+    // Spelled beside the store; see `exception_write_barrier`.
+    crate::gc_hook::try_gc_write_barrier(obj as crate::gc_hook::GCREF);
 }
 
 // W_BaseException.getdict / setdict run under PyPy's GIL
