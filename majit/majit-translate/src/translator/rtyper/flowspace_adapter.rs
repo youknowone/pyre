@@ -6683,6 +6683,18 @@ pub(crate) fn derive_subject_inputcells(
                 cells.push(bk.profilefunc_pbc_or_none());
                 continue;
             }
+            // A generic `F: FnOnce` / `FnMut` / `Fn` formal carries the
+            // bound trait's qualified path (`tyref_generic_callable_bound_root`).
+            // It is non-nullable: seed Impossible so `FunctionDesc.specialize`
+            // / `FunctionDesc.pycall` (`description.py`) supply the actual
+            // function or closure PBC as the first real annotation. Do not
+            // seed `s_None`; that is the `Option<fn>` branch below.
+            if let Some(root) = class_root.as_deref()
+                && crate::front::mir::callable_trait_input_root(root)
+            {
+                cells.push(crate::annotator::model::SomeValue::Impossible);
+                continue;
+            }
             // A function pointer is the same Int bank (`history.getkind` of
             // `Ptr(FuncType)`) named `fn(inputs) -> output` /
             // `Option<fn(inputs) -> output>`. `valuetype_to_someshell` would
@@ -7690,6 +7702,16 @@ fn reachable_block_ids(legacy: &FunctionGraph) -> std::collections::HashSet<Bloc
     seen
 }
 
+/// A `{vtable}` `method_*` FieldRead result, or `None`.
+pub(crate) fn vtable_method_slot_read_result(op: &SpaceOperation) -> Option<&Variable> {
+    match (op.result.as_ref(), &op.kind) {
+        (Some(result), OpKind::FieldRead { field, .. }) if field.is_vtable_method_slot() => {
+            Some(result)
+        }
+        _ => None,
+    }
+}
+
 /// Value ids of `{vtable}` `method_*` FieldRead results that must not
 /// become flowspace ops.
 ///
@@ -7705,9 +7727,7 @@ fn vtable_method_slot_reads_dropped_at_annotator(legacy: &FunctionGraph) -> Hash
     let mut candidates: HashSet<u64> = HashSet::new();
     for block in &legacy.blocks {
         for op in &block.operations {
-            if let (Some(result), OpKind::FieldRead { field, .. }) = (op.result.as_ref(), &op.kind)
-                && field.is_vtable_method_slot()
-            {
+            if let Some(result) = vtable_method_slot_read_result(op) {
                 candidates.insert(result.id());
             }
         }
@@ -8280,9 +8300,7 @@ fn function_graph_to_flowspace_inner(
             }
             // The family-keyed IndirectCall arm drops `funcptr`; do not
             // emit `getattr(FatMeta, "method_*")` for that dead slot.
-            if let (Some(result_var), OpKind::FieldRead { field, .. }) =
-                (legacy_op.result.as_ref(), &legacy_op.kind)
-                && field.is_vtable_method_slot()
+            if let Some(result_var) = vtable_method_slot_read_result(legacy_op)
                 && dropped_vtable_method_reads.contains(&result_var.id())
             {
                 continue;
@@ -9969,6 +9987,227 @@ mod tests {
             matches!(cells[0], SomeValue::None_(_)),
             "Int + class_root Option<fn> must seed s_None, got {:?}",
             cells[0],
+        );
+    }
+
+    fn function_pbc(bk: &Rc<Bookkeeper>) -> SomeValue {
+        use crate::flowspace::model::{ConstValue, Constant, GraphFunc};
+        let func = GraphFunc::new(
+            "callback",
+            Constant::new(ConstValue::Dict(Default::default())),
+        );
+        bk.immutablevalue(&ConstValue::Function(Box::new(func)))
+            .expect("function annotates as SomePBC")
+    }
+
+    fn merge_startblock_formal(
+        graph: &LegacyGraph,
+        seed: SomeValue,
+        incoming: SomeValue,
+    ) -> SomeValue {
+        use crate::annotator::annrpython::RPythonAnnotator;
+        use crate::flowspace::model::Hlvalue;
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let registry = CallRegistry::new(ann.bookkeeper.clone());
+        let lifted =
+            function_graph_to_flowspace(graph, &registry).expect("callback graph must lift");
+        ann.addpendinggraph(&lifted.graph, &[Some(seed)]);
+        ann.addpendinggraph(&lifted.graph, &[Some(incoming)]);
+        let start = lifted.graph.borrow().startblock.clone();
+        let bound = {
+            let blk = start.borrow();
+            match blk.inputargs.first() {
+                Some(Hlvalue::Variable(v)) => {
+                    v.annotation.borrow().as_ref().map(|rc| (**rc).clone())
+                }
+                other => panic!("startblock inputarg must be a Variable, got {other:?}"),
+            }
+        };
+        bound.expect("merged formal must be bound")
+    }
+
+    fn generic_fnonce_callback_llbc() -> majit_charon_reader::Llbc {
+        let span = serde_json::json!({"data": {
+            "file_id": 0,
+            "beg": {"line": 1, "col": 0},
+            "end": {"line": 1, "col": 1}
+        }});
+        let item_meta = |path: &[&str], is_local: bool| {
+            serde_json::json!({
+                "name": path.iter().map(|s| serde_json::json!({"Ident": [s, 0]})).collect::<Vec<_>>(),
+                "span": span,
+                "source_text": null,
+                "attr_info": {
+                    "attributes": [],
+                    "inline": null,
+                    "rename": null,
+                    "public": true
+                },
+                "is_local": is_local
+            })
+        };
+        let type_var = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
+        let unit = serde_json::json!({"Tuple": []});
+        let fun = serde_json::json!({
+            "def_id": 0,
+            "item_meta": item_meta(&["fixture", "takes_cb"], true),
+            "signature": {
+                "is_unsafe": false,
+                "inputs": [type_var.clone()],
+                "output": unit.clone()
+            },
+            "generics": {
+                "regions": [],
+                "types": [{"index": 0, "name": "F"}],
+                "const_generics": [],
+                "trait_clauses": [{
+                    "clause_id": 0,
+                    "trait_": {
+                        "skip_binder": {
+                            "id": 0,
+                            "generics": {
+                                "types": [{"TypeVar": {"Bound": [1, 0]}}]
+                            }
+                        }
+                    }
+                }]
+            },
+            "body": {
+                "Unstructured": {
+                    "span": span,
+                    "locals": {
+                        "arg_count": 1,
+                        "locals": [
+                            {"index": 0, "name": null, "span": span, "ty": unit},
+                            {"index": 1, "name": "f_", "span": span, "ty": type_var}
+                        ]
+                    },
+                    "body": [{
+                        "statements": [],
+                        "terminator": {"span": span, "kind": "Return"}
+                    }]
+                }
+            }
+        });
+        let trait_decl = serde_json::json!({
+            "def_id": 0,
+            "item_meta": item_meta(&["core", "ops", "function", "FnOnce"], false),
+            "methods": []
+        });
+        let file = serde_json::json!({
+            "charon_version": "0.1.201",
+            "has_errors": false,
+            "translated": {
+                "crate_name": "fixture",
+                "type_decls": [],
+                "fun_decls": [fun],
+                "global_decls": [],
+                "trait_decls": [trait_decl],
+                "trait_impls": []
+            }
+        });
+        majit_charon_reader::Llbc::from_slice(file.to_string().as_bytes())
+            .expect("generic FnOnce fixture Llbc parses")
+    }
+
+    #[test]
+    fn derive_subject_inputcells_generic_fnonce_is_impossible_then_pbc() {
+        let llbc = generic_fnonce_callback_llbc();
+        let graph = crate::test_support::lower_function(&llbc, "takes_cb")
+            .expect("lower generic FnOnce formal");
+        let start = graph
+            .blocks
+            .iter()
+            .find(|b| b.id == graph.startblock)
+            .expect("startblock");
+        let f_root = start.operations.iter().find_map(|op| match &op.kind {
+            OpKind::Input {
+                name, class_root, ..
+            } if name == "f_" => class_root.clone(),
+            _ => None,
+        });
+        assert_eq!(
+            f_root.as_deref(),
+            Some("core::ops::function::FnOnce"),
+            "generic FnOnce formal must keep callable class_root, inputs={:?}",
+            start
+                .operations
+                .iter()
+                .filter_map(|op| match &op.kind {
+                    OpKind::Input {
+                        name,
+                        ty,
+                        class_root,
+                        ..
+                    } => Some((name.clone(), ty.clone(), class_root.clone())),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        );
+
+        let cells = derive_subject_inputcells(&graph, None)
+            .expect("generic FnOnce Input must project to a definite SomeValue cell");
+        assert_eq!(cells.len(), 1);
+        assert!(
+            matches!(cells[0], SomeValue::Impossible),
+            "generic F: FnOnce must seed Impossible, got {:?}",
+            cells[0],
+        );
+
+        let bk = Rc::new(Bookkeeper::new());
+        let pbc = function_pbc(&bk);
+        let SomeValue::PBC(expected) = &pbc else {
+            panic!("function annotates as SomePBC, got {pbc:?}");
+        };
+        assert!(!expected.can_be_none);
+        let merged = merge_startblock_formal(&graph, cells[0].clone(), pbc.clone());
+        let SomeValue::PBC(got) = merged else {
+            panic!("Impossible ∪ function PBC must stay that PBC, got {merged:?}");
+        };
+        assert!(
+            !got.can_be_none,
+            "generic FnOnce is non-nullable, got {got:?}"
+        );
+        assert_eq!(got.descriptions, expected.descriptions);
+    }
+
+    #[test]
+    fn derive_subject_inputcells_option_fn_is_none_then_nullable_pbc() {
+        let mut graph = LegacyGraph::new("takes_option_fn");
+        let entry = graph.startblock;
+        let f_var = graph
+            .push_op_var(
+                entry,
+                OpKind::Input {
+                    name: "func".to_string(),
+                    ty: ValueType::Int,
+                    class_root: Some("Option<fn>".to_string()),
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        graph.push_inputarg_var(entry, f_var);
+
+        let cells = derive_subject_inputcells(&graph, None)
+            .expect("Option<fn> Input must project to a definite SomeValue cell");
+        assert_eq!(cells.len(), 1);
+        assert!(
+            matches!(cells[0], SomeValue::None_(_)),
+            "Int + class_root Option<fn> must seed s_None, got {:?}",
+            cells[0],
+        );
+
+        let bk = Rc::new(Bookkeeper::new());
+        let pbc = function_pbc(&bk);
+        let merged = crate::annotator::model::union(&cells[0], &pbc)
+            .expect("s_None ∪ function PBC must be a nullable PBC");
+        let SomeValue::PBC(got) = merged else {
+            panic!("s_None ∪ function PBC must be a nullable PBC, got {merged:?}");
+        };
+        assert!(
+            got.can_be_none,
+            "Option<fn> unions to SomePBC(can_be_none=true), got {got:?}"
         );
     }
 

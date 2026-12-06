@@ -1698,6 +1698,9 @@ fn stamp_traceback_node_concrete<Sym: WalkSym>(
     if exc_ptr.is_null() || frame_ptr.is_null() {
         return;
     }
+    if pyre_interpreter::error::is_reusable_ll_exc_instance(exc_ptr) {
+        return;
+    }
     let frame_pin = residual_call::owner_root_if_gc(frame_ptr as usize);
     let frame_ptr = frame_pin
         .as_ref()
@@ -2304,6 +2307,9 @@ fn record_prepend_application_traceback<Sym: WalkSym>(
         .as_ref()
         .map(|pin| pin.get().0 as pyre_object::PyObjectRef)
         .unwrap_or(exc_ptr);
+    if pyre_interpreter::error::is_reusable_ll_exc_instance(exc_ptr) {
+        return Ok(None);
+    }
     // `tb = operror.get_traceback()`.  MUST precede the node's own store, or
     // the heapcache answers with the node being built and `w_next` self-links.
     let traceback_descr = if pyre_interpreter::error::is_pyerror_object(exc_ptr) {
@@ -2414,6 +2420,9 @@ fn record_fresh_application_traceback<Sym: WalkSym>(
         .as_ref()
         .map(|pin| pin.get().0 as pyre_object::PyObjectRef)
         .unwrap_or(exc_ptr);
+    if pyre_interpreter::error::is_reusable_ll_exc_instance(exc_ptr) {
+        return Ok(None);
+    }
     let traceback_descr = if pyre_interpreter::error::is_pyerror_object(exc_ptr) {
         crate::descr::pyerror_application_traceback_descr()
     } else {

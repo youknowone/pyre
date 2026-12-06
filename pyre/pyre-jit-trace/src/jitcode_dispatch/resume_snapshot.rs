@@ -4550,13 +4550,17 @@ pub(crate) fn helper_parent_call_live(
 }
 
 /// Capture the current inlined Python frame at a translated helper call's
-/// entry boundary, for a helper whose return is not the call's result
-/// ([`HelperReturn::Converted`] / [`HelperReturn::CalleePrologue`]). No
-/// `MIFrame` holds that conversion, so a guard inside the helper rebuilds
-/// its Python caller at the CALL and re-executes the call, while the
-/// already-paused outer frames remain below it. The caller still needs its
-/// own concrete blackhole image: without it the multi-frame conversion
-/// declines and the helper-local abort pc can escape into an outer frame's
+/// entry boundary.
+///
+/// [`HelperReturn::Converted`] / [`HelperReturn::CalleePrologue`] helpers
+/// have no `MIFrame` for the conversion (`pyframe.py execute_frame`
+/// `call_trace` is void and not the CALL's result). A guard rebuilds this
+/// Python caller at the CALL and re-executes the call.
+/// [`HelperReturn::CallResult`] numbers the helper instead
+/// (`capture_resumedata`); this frame is only the CALL-entry fallback of a
+/// numbered level (`HelperCallEntry`). The caller still needs its own
+/// concrete blackhole image: without it the multi-frame conversion declines
+/// and the helper-local abort pc can escape into an outer frame's
 /// coordinate space.
 pub(crate) fn compute_inline_helper_call_entry_frame<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
@@ -5268,42 +5272,62 @@ fn numbered_helper_sections_blocker_free<Sym: WalkSym>(
     let mut sections_have_markers = true;
     let mut ancestor_blocker = false;
     let mut trailing_blocker = false;
-    // Transparent-helper ancestors below the trailing helper levels also run their continuation in the blackhole (`blackhole.py` `_resume_mainloop` runs every recorded frame), so they are checked like the trailing sections.
-    for frame in &parent_frames[..split] {
-        if !crate::state::jitcode_is_transparent_helper(frame.jitcode_index as i32) {
-            continue;
+    // Innermost section (`helper_innermost_resume_frame`): `resume_marker_jit_pc`.
+    // Every other helper section and every outer transparent-helper frame:
+    // CALL `next_pc` (`paused_parent_resume_pc`). `None` is a section with
+    // no resume coordinate. `_setup_return_value_*` (`blackhole.py`) writes
+    // `code[position-1]`, so a paused parent sits at that CALL `next_pc`.
+    let innermost = parent_frames.len().saturating_sub(1);
+    let section_resume_pc = |frame: &InlineParentFrame, is_innermost: bool| {
+        if is_innermost {
+            frame.resume_marker_jit_pc
+        } else {
+            crate::state::pyjitcode_for_jitcode_index(frame.jitcode_index as i32).and_then(|pjc| {
+                crate::jitcode_dispatch::residual_call::paused_parent_resume_pc(
+                    frame.call_jitcode_pc,
+                    frame.resume_marker_jit_pc,
+                    &pjc.jitcode.code,
+                )
+            })
         }
-        match frame.resume_marker_jit_pc {
+    };
+    let mut check = |frame: &InlineParentFrame,
+                     i: usize,
+                     entry_array_len: Option<usize>,
+                     trailing: bool| {
+        match section_resume_pc(frame, i == innermost) {
             Some(pc) => {
-                if helper_resume_reaches_blocker(frame.jitcode_index as usize, pc, None) {
+                if helper_resume_reaches_blocker(frame.jitcode_index as usize, pc, entry_array_len)
+                {
+                    if trailing {
+                        trailing_blocker = true;
+                    } else {
+                        ancestor_blocker = true;
+                    }
+                }
+            }
+            None => {
+                sections_have_markers = false;
+                if trailing {
+                    trailing_blocker = true;
+                } else {
                     ancestor_blocker = true;
                 }
             }
-            None => {
-                sections_have_markers = false;
-                ancestor_blocker = true;
-            }
+        }
+    };
+    // Transparent-helper ancestors below the trailing helper levels also run their continuation in the blackhole (`blackhole.py` `_resume_mainloop` runs every recorded frame), so they are checked like the trailing sections.
+    for (i, frame) in parent_frames[..split].iter().enumerate() {
+        if crate::state::jitcode_is_transparent_helper(frame.jitcode_index as i32) {
+            check(frame, i, None, false);
         }
     }
-    for (frame, helper_entry_array_len) in parent_frames[split..]
+    for (i, (frame, helper_entry_array_len)) in parent_frames[split..]
         .iter()
         .zip(helper_entry_array_lens.iter().rev())
+        .enumerate()
     {
-        match frame.resume_marker_jit_pc {
-            Some(pc) => {
-                if helper_resume_reaches_blocker(
-                    frame.jitcode_index as usize,
-                    pc,
-                    *helper_entry_array_len,
-                ) {
-                    trailing_blocker = true;
-                }
-            }
-            None => {
-                sections_have_markers = false;
-                trailing_blocker = true;
-            }
-        }
+        check(frame, split + i, *helper_entry_array_len, true);
     }
     // A carrier walk already rebuilt every captured `MIFrame`
     // (`resume.py` `rebuild_from_resumedata`; `pyjitpl.py`

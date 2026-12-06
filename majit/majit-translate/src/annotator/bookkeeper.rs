@@ -1124,20 +1124,26 @@ fn raw_ptr_adt_pointee(class_root: &str) -> Option<&str> {
 /// Intern residual of `*mut T` / `*const T` banks as Int when the
 /// field projector of that spelling is `SomePtr` (`history.getkind`;
 /// `llannotation.py` `lltype_to_annotation` of `lltype.Ptr` of a raw
-/// struct). The frontend token stays `"ref"`; `CallControl` remaps that
-/// Ref to Int so `getcalldescr` FUNC.RESULT matches the annotator.
-/// A classed T stays `SomeInstance` (`rclass.py` `getgcflavor` /
-/// `InstanceRepr`) and stays Ref, even when its harvested layout
-/// gckind is not GC. No harvested layout is unknown.
+/// struct), or when the pointee is a non-GC `GcArray` ITEM
+/// (`struct_root_template_is_gcarray_item` and
+/// `gcarray_item_struct_ptr_lltype`). The frontend token may stay
+/// `"ref"`; `CallControl` remaps that Ref to Int so `getcalldescr`
+/// FUNC.RESULT matches the annotator. A GC pointee (`PyObjectRef`)
+/// stays Ref. An ordinary class instance remains Ref.
 pub(crate) fn intern_nongc_raw_ptr_result_is_int_bank(
     registry: &crate::front::StructFieldRegistry,
     layouts: &crate::codewriter::call::StructLayoutTable,
     class_root: &str,
 ) -> bool {
-    let Some(pointee) = raw_ptr_declared_owner_pointee(layouts, class_root) else {
+    let Some(pointee) = raw_ptr_declared_owner_pointee(layouts, class_root)
+        .or_else(|| raw_ptr_adt_pointee(class_root))
+    else {
         return false;
     };
+
     raw_struct_ptr_from_layout(registry, layouts, pointee).is_some()
+        || (struct_root_template_is_gcarray_item(registry, pointee)
+            && crate::front::mir::gcarray_item_struct_ptr_lltype(registry, pointee).is_some())
 }
 
 /// Container lltype of `name`: a finished `Struct`, or the `ForwardReference`
@@ -2922,7 +2928,7 @@ impl Bookkeeper {
         // particular a thin Arc word denotes its refcount header, not T
         // (`lltype.py` `cast_pointer` requires the matching pointee layout).
         let annotation = if field_row.is_positional || field_row.name.starts_with("__pos_") {
-            self.by_value_payload_annotation(&field_row.ty)
+            self.constructor_payload_row_annotation(owner, &field_row)
         } else {
             self.project_struct_field_type(&field_row.ty)
         };
@@ -3587,16 +3593,209 @@ impl Bookkeeper {
         self: &Rc<Self>,
         ty: &str,
     ) -> Option<SomeValue> {
+        let root = self.fieldless_enum_intern_root(ty)?;
+        if let Some(s) = self.struct_instance_annotation(&root) {
+            return Some(s);
+        }
+        // Harvest skips the discriminant-only base of a fieldless enum
+        // (`derive_program_metadata`). Intern the class object anyway so
+        // setattr of the unit-variant instance unions against the same
+        // parent `intern_enum_variant_host` uses.
+        let host = self.intern_class_by_qualname(&root);
+        match self.getuniqueclassdef(&host) {
+            Ok(classdef) => Some(SomeValue::Instance(super::model::SomeInstance::new(
+                Some(classdef),
+                false,
+                std::collections::BTreeMap::new(),
+            ))),
+            Err(_) => None,
+        }
+    }
+
+    /// Registry or discriminant-map spelling of a fieldless enum `ty`.
+    ///
+    /// A scalar intern row (`i32`) is the discriminant width, not the
+    /// enum; callers recover the enum from the variant owner's type
+    /// arguments. Payload enums (`Result`, `Option`) stay out.
+    fn fieldless_enum_intern_root(&self, ty: &str) -> Option<String> {
         let stripped = constructor_payload_spelling(ty);
-        let named = majit_ir::descr::strip_generic_args(stripped);
-        let is_fieldless = self.struct_fields.borrow().as_ref().is_some_and(|reg| {
-            (reg.is_enum_base(named.as_ref()) && !reg.enum_base_has_payload(named.as_ref()))
-                || (reg.is_enum_base(stripped) && !reg.enum_base_has_payload(stripped))
-        });
-        if !is_fieldless {
+        if stripped.is_empty() || scalar_lltype(stripped).is_some() {
             return None;
         }
-        self.struct_instance_annotation(stripped)
+        // Payload sums stay their own intern (`unaryop.py` setattr of
+        // Option/Result variants). Their discriminant-only template
+        // still registers as `is_enum_base` because payload rows live
+        // on instantiations. A fieldless intern has no `<…>` args.
+        if stripped.contains('<') || is_nullable_sum_spelling(stripped) {
+            return None;
+        }
+        let named = majit_ir::descr::strip_generic_args(stripped);
+        {
+            let guard = self.struct_fields.borrow();
+            if let Some(reg) = guard.as_ref() {
+                let named_ref = named.as_ref();
+                if reg.is_enum_base(named_ref) && !reg.enum_base_has_payload(named_ref) {
+                    return Some(
+                        reg.enum_base_registry_key(named_ref)
+                            .unwrap_or_else(|| named_ref.to_string()),
+                    );
+                }
+                if reg.is_enum_base(stripped) && !reg.enum_base_has_payload(stripped) {
+                    return Some(
+                        reg.enum_base_registry_key(stripped)
+                            .unwrap_or_else(|| stripped.to_string()),
+                    );
+                }
+            }
+        }
+        self.fieldless_enum_intern_root_from_variant_map(stripped)
+    }
+
+    fn fieldless_enum_intern_root_from_variant_map(&self, ty: &str) -> Option<String> {
+        let named = majit_ir::descr::strip_generic_args(ty);
+        let leaf = named.rsplit("::").next().unwrap_or(named.as_ref());
+        let canon = crate::front::mir::strip_crate_prefix(named.as_ref());
+        let map_guard = self.enum_variant_by_discriminant.borrow();
+        let map = map_guard.as_ref()?;
+        let by_discr = map
+            .get(named.as_ref())
+            .or_else(|| map.get(ty))
+            .or_else(|| map.get(canon.as_str()))
+            .or_else(|| map.get(leaf))?;
+        if by_discr.is_empty() {
+            return None;
+        }
+        if !self.variant_map_entry_is_fieldless(named.as_ref(), by_discr) {
+            return None;
+        }
+        let mut qualified: Vec<String> = map
+            .keys()
+            .filter(|k| !k.contains('<') && k.contains("::") && k.rsplit("::").next() == Some(leaf))
+            .cloned()
+            .collect();
+        qualified.sort();
+        qualified.dedup();
+        if qualified.len() == 1 {
+            Some(qualified.pop().expect("one qualified fieldless enum key"))
+        } else if map.contains_key(named.as_ref()) {
+            Some(named.into_owned())
+        } else if map.contains_key(ty) {
+            Some(ty.to_string())
+        } else {
+            None
+        }
+    }
+
+    fn variant_map_entry_is_fieldless(
+        &self,
+        enum_root: &str,
+        by_discr: &HashMap<i64, String>,
+    ) -> bool {
+        let guard = self.struct_fields.borrow();
+        let Some(reg) = guard.as_ref() else {
+            return true;
+        };
+        let leaf = enum_root.rsplit("::").next().unwrap_or(enum_root);
+        let canon = crate::front::mir::strip_crate_prefix(enum_root);
+        // Harvest records no rows on a fieldless variant
+        // (`derive_program_metadata` skips fieldless enums). A named
+        // payload (`Variant { value: i64 }`) is not fieldless.
+        by_discr.values().all(|variant| {
+            [
+                format!("{enum_root}::{variant}"),
+                format!("{canon}::{variant}"),
+                format!("{leaf}::{variant}"),
+            ]
+            .iter()
+            .all(|key| reg.fields.get(key).is_none_or(|rows| rows.is_empty()))
+        })
+    }
+
+    /// Fieldless-enum class of a constructor owner, when unique.
+    ///
+    /// The payload's class comes from the assigned value
+    /// (`classdesc.py` `generalize_attr`); an owner with several enum
+    /// arguments gives no single answer.
+    fn fieldless_enum_type_from_owner(&self, owner: &str) -> Option<String> {
+        let mut roots: Vec<String> = owner_type_args(owner)
+            .into_iter()
+            .filter_map(|arg| self.fieldless_enum_intern_root(arg))
+            .collect();
+        roots.sort();
+        roots.dedup();
+        (roots.len() == 1).then(|| roots.pop().expect("one fieldless enum root"))
+    }
+
+    /// Intern of a constructor `__pos_N` / positional payload row.
+    ///
+    /// A fieldless enum's intern row may spell the discriminant integer
+    /// while unit-variant instantiate writes an Instance
+    /// (`unaryop.py` `SomeInstance.setattr` /
+    /// `classdesc.py` `ClassDef.generalize_attr`). Seed the Instance so
+    /// those kinds union.
+    fn constructor_payload_row_annotation(
+        self: &Rc<Self>,
+        owner: &str,
+        row: &crate::front::semantic::FieldRow,
+    ) -> SomeValue {
+        let payload_ty = constructor_payload_spelling(&row.ty);
+        if let Some(s) = self.fieldless_enum_constructor_payload_annotation(payload_ty) {
+            return s;
+        }
+        if row.is_fieldless_enum
+            && let Some(s) = self
+                .fieldless_enum_type_from_owner(owner)
+                .and_then(|ty| self.fieldless_enum_constructor_payload_annotation(&ty))
+        {
+            return s;
+        }
+        let s = self.by_value_payload_annotation(&row.ty);
+        let s = self.rewrite_constructor_tuple_ptr_items(s, payload_ty);
+        if matches!(s, SomeValue::Integer(_)) {
+            self.fieldless_enum_constructor_payload_annotation(payload_ty)
+                .unwrap_or(s)
+        } else {
+            s
+        }
+    }
+
+    fn patch_fieldless_enum_constructor_payload_rows(
+        self: &Rc<Self>,
+        n: &str,
+        fields: &[crate::front::semantic::FieldRow],
+    ) -> Result<(), AnnotatorError> {
+        let owner_leaf = n.rsplit("::").next().unwrap_or(n);
+        if majit_charon_reader::ullbc::is_closure_leaf(owner_leaf) {
+            return Ok(());
+        }
+        let host = self.intern_class_by_qualname(n);
+        let classdef = self.getuniqueclassdef(&host)?;
+        for row in fields {
+            if !(row.is_positional || row.name.starts_with("__pos_")) {
+                continue;
+            }
+            let s = self.constructor_payload_row_annotation(n, row);
+            if !matches!(&s, SomeValue::Instance(inst) if inst.classdef.is_some()) {
+                continue;
+            }
+            let replaced = {
+                let mut classdef_mut = classdef.borrow_mut();
+                let Some(attr) = classdef_mut.attrs.get_mut(&row.name) else {
+                    continue;
+                };
+                if matches!(attr.s_value, SomeValue::Integer(_)) {
+                    attr.s_value = s;
+                    true
+                } else {
+                    false
+                }
+            };
+            if replaced {
+                // classdesc.py ClassDef._generalize_attr / Bookkeeper.update_attr
+                self.update_attr(&classdef, &row.name)?;
+            }
+        }
+        Ok(())
     }
 
     /// Intern of a constructor tuple whose items are classed structs.
@@ -6277,6 +6476,10 @@ impl Bookkeeper {
         // same class — project its rows once onto that interned host.
         let intern_key = self.intern_class_key(n);
         if !self.projected_struct_rows.borrow_mut().insert(intern_key) {
+            // A prior intern may have seeded `__pos_N` as the discriminant
+            // Integer before this owner knew the payload was a fieldless
+            // enum. Replace that Integer with the constructor Instance.
+            self.patch_fieldless_enum_constructor_payload_rows(n, &fields)?;
             return Ok(());
         }
         let host = self.intern_class_by_qualname(n);
@@ -6338,35 +6541,23 @@ impl Bookkeeper {
                 && (row.is_positional || row.name.starts_with("__pos_"));
             // Intern-drop spelling checks strip the harvest `&`. Intern of
             // a constructor payload (positional or harvested `__pos_N`)
-            // is `by_value_payload_annotation` so dest of instantiate
+            // is `constructor_payload_row_annotation` so dest of instantiate
             // setattr is the same kind as the live source
             // (`unaryop.py` `SomeInstance.setattr` /
             // `classdesc.py` `ClassDef.generalize_attr`). A named
             // non-constructor field stays `project_struct_field_type`.
-            let payload_ty = if constructor_payload {
-                constructor_payload_spelling(&row.ty)
-            } else {
-                row.ty.as_str()
-            };
             let s_value = if constructor_payload {
-                let s = self.by_value_payload_annotation(&row.ty);
-                let s = self.rewrite_constructor_tuple_ptr_items(s, payload_ty);
                 // Named-field intern of a fieldless enum is Signed
                 // (`project_struct_field_type` /
                 // `fieldless_enum_projects_to_signed_integer`): the
                 // stored word is the discriminant. Constructor payload
-                // intern is the variant ClassDef (`rclass.py`
+                // intern is the enum ClassDef (`rclass.py`
                 // `getinstancerepr` / intern of unit-variant
                 // `InstanceRepr.convert_const`). `unaryop.py`
-                // `SomeInstance.setattr` of Overflow onto FORCE
+                // `SomeInstance.setattr` of a unit variant onto FORCE
                 // Integer of `Result::Err.__pos_0` otherwise unions
                 // Instance ∪ Integer.
-                if matches!(s, SomeValue::Integer(_)) {
-                    self.fieldless_enum_constructor_payload_annotation(payload_ty)
-                        .unwrap_or(s)
-                } else {
-                    s
-                }
+                self.constructor_payload_row_annotation(n, row)
             } else {
                 self.project_struct_field_type(&row.ty)
             };
@@ -7719,6 +7910,17 @@ impl Bookkeeper {
                     | "f64"
             ) {
                 return super::model::s_int();
+            }
+            // `llannotation.py` `lltype_to_annotation` of `Ptr(DICTENTRY)`
+            // (`gcarray_item_struct_ptr_lltype`). Gated on the ITEM
+            // identity: that helper builds `Ptr(Struct raw)` from any
+            // field-row struct, and a classed non-ITEM `*mut T` stays
+            // `SomeInstance` (`rclass.py` `InstanceRepr`).
+            if let Some(reg) = self.struct_fields.borrow().as_ref()
+                && struct_root_template_is_gcarray_item(reg, pointee)
+                && let Some(ll) = crate::front::mir::gcarray_item_struct_ptr_lltype(reg, pointee)
+            {
+                return crate::translator::rtyper::llannotation::lltype_to_annotation(ll);
             }
             let s_pointee = self.project_struct_field_type(pointee);
             if matches!(
@@ -26312,6 +26514,145 @@ mod tests {
         ));
         ClassDef::generalize_attr(&err_cd, "__pos_0", Some(s_overflow))
             .expect("setattr of Overflow onto intern Instance of RBigIntError");
+    }
+
+    #[test]
+    fn fieldless_enum_err_payload_row_unions_with_its_instance() {
+        // Intern of `Result<i64, E>::Err.__pos_0` spells the discriminant
+        // integer (`i32`) while unit-variant instantiate writes Instance
+        // of `E::Variant`. Seed the enum Instance so setattr unions
+        // (`unaryop.py` `SomeInstance.setattr` /
+        // `classdesc.py` `ClassDef.generalize_attr`).
+        use crate::annotator::classdesc::ClassDef;
+        use crate::annotator::model::SomeInstance;
+        use crate::front::StructFieldRegistry;
+        use crate::front::semantic::FieldRow;
+        use std::collections::HashMap;
+
+        let err = "payload::Kind";
+        let result_err = "result::Result<i64,payload::Kind>::Err";
+        let bk = bk();
+        crate::annotator::classdesc::register_struct_fields(
+            result_err,
+            &[("__pos_0".to_string(), crate::model::ValueType::Int)],
+        );
+        let mut reg = StructFieldRegistry::default();
+        reg.fields.insert(
+            result_err.to_string(),
+            vec![FieldRow::positional("__pos_0", "i32").with_fieldless_enum(true)],
+        );
+        bk.set_struct_fields(Rc::new(reg));
+
+        let mut by_discr: HashMap<i64, String> = HashMap::new();
+        by_discr.insert(0, "Zero".to_string());
+        let mut map: HashMap<String, HashMap<i64, String>> = HashMap::new();
+        map.insert(err.to_string(), by_discr);
+        bk.set_enum_variant_by_discriminant(Rc::new(map));
+
+        let err_cd = bk
+            .getuniqueclassdef_for_struct_root(result_err)
+            .expect("Result::Err registers");
+        let payload = err_cd
+            .borrow()
+            .attrs
+            .get("__pos_0")
+            .expect("__pos_0 attr present")
+            .s_value
+            .clone();
+        assert!(
+            matches!(&payload, SomeValue::Instance(inst) if inst.classdef.is_some()),
+            "constructor payload of fieldless enum intern is SomeInstance, got {payload:?}"
+        );
+        let zero_host = bk.intern_enum_variant_host(err, "Zero");
+        let zero_cd = bk.getuniqueclassdef(&zero_host).expect("Zero classdef");
+        let s_zero =
+            SomeValue::Instance(SomeInstance::new(Some(zero_cd), false, Default::default()));
+        ClassDef::generalize_attr(&err_cd, "__pos_0", Some(s_zero))
+            .expect("setattr of variant onto intern Instance of the fieldless enum");
+        let after = err_cd
+            .borrow()
+            .attrs
+            .get("__pos_0")
+            .expect("__pos_0 attr present")
+            .s_value
+            .clone();
+        assert!(
+            matches!(&after, SomeValue::Instance(inst) if inst.classdef.is_some()),
+            "__pos_0 stays SomeInstance after setattr, got {after:?}"
+        );
+    }
+
+    #[test]
+    fn fieldless_enum_type_from_owner_needs_unique_root() {
+        use std::collections::HashMap;
+
+        let bk = bk();
+        let mut by_a: HashMap<i64, String> = HashMap::new();
+        by_a.insert(0, "A0".to_string());
+        let mut by_b: HashMap<i64, String> = HashMap::new();
+        by_b.insert(0, "B0".to_string());
+        let mut map: HashMap<String, HashMap<i64, String>> = HashMap::new();
+        map.insert("payload::EnumA".to_string(), by_a);
+        map.insert("payload::EnumB".to_string(), by_b);
+        bk.set_enum_variant_by_discriminant(Rc::new(map));
+
+        assert_eq!(
+            bk.fieldless_enum_type_from_owner("result::Result<payload::EnumA,payload::EnumB>::Err"),
+            None,
+            "two fieldless enum args give no single payload class"
+        );
+        assert_eq!(
+            bk.fieldless_enum_type_from_owner("result::Result<i64,payload::EnumA>::Err"),
+            Some("payload::EnumA".to_string()),
+            "one fieldless enum arg is the payload class"
+        );
+    }
+
+    #[test]
+    fn variant_map_entry_is_fieldless_rejects_named_payload() {
+        use crate::front::StructFieldRegistry;
+        use crate::front::semantic::FieldRow;
+        use std::collections::HashMap;
+
+        let bk = bk();
+        let mut reg = StructFieldRegistry::default();
+        // Harvest records no rows on a fieldless variant.
+        reg.fields
+            .insert("payload::Unit::Zero".to_string(), Vec::<FieldRow>::new());
+        // Named payload is not fieldless (`Variant { value: i64 }`).
+        reg.fields.insert(
+            "payload::Named::HasValue".to_string(),
+            vec![FieldRow::named("value", "i64")],
+        );
+        bk.set_struct_fields(Rc::new(reg));
+
+        let mut unit_disc: HashMap<i64, String> = HashMap::new();
+        unit_disc.insert(0, "Zero".to_string());
+        let mut named_disc: HashMap<i64, String> = HashMap::new();
+        named_disc.insert(0, "HasValue".to_string());
+
+        assert!(
+            bk.variant_map_entry_is_fieldless("payload::Unit", &unit_disc),
+            "empty variant rows are fieldless"
+        );
+        assert!(
+            !bk.variant_map_entry_is_fieldless("payload::Named", &named_disc),
+            "named payload field is not fieldless"
+        );
+
+        let mut map: HashMap<String, HashMap<i64, String>> = HashMap::new();
+        map.insert("payload::Unit".to_string(), unit_disc);
+        map.insert("payload::Named".to_string(), named_disc);
+        bk.set_enum_variant_by_discriminant(Rc::new(map));
+        assert!(
+            bk.fieldless_enum_intern_root_from_variant_map("payload::Unit")
+                .is_some()
+        );
+        assert!(
+            bk.fieldless_enum_intern_root_from_variant_map("payload::Named")
+                .is_none(),
+            "payload enum stays out of fieldless intern"
+        );
     }
 
     #[test]

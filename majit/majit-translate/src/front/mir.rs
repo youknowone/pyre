@@ -1449,7 +1449,7 @@ fn intern_enqueue_regular_call(
         // the harvest queues the same spec copy.
         CallKind::Trait(payload) => {
             if let Some((fn_id, generics)) =
-                crate::front::clause_spec::trait_impl_method(payload, llbc)
+                crate::front::clause_spec::trait_impl_method(payload, Some(&reg.generics), llbc)
             {
                 intern_enqueue_fun_spec(llbc, fn_id, &generics, queue, seen);
             }
@@ -3275,7 +3275,7 @@ fn register_ordereddict_entry_rows(
     }
 }
 
-struct ForeignStructInst {
+struct GenericStructInst {
     def_id: u64,
     suffix: String,
     args: Vec<String>,
@@ -3315,32 +3315,6 @@ fn push_foreign_generic_adt_node(
     }
     let key = serde_json::to_string(&adt).expect("an ADT node serializes");
     found.entry((def_id, key)).or_insert(adt);
-}
-
-fn consider_foreign_struct_adt(
-    adt: &(u64, serde_json::Map<String, serde_json::Value>),
-    llbc: &Llbc,
-    tombstoned: &std::collections::HashSet<String>,
-    found: &mut std::collections::BTreeSet<(u64, String, Vec<String>)>,
-) {
-    let (def_id, adt) = adt;
-    let Some(td) = llbc.type_by_id(*def_id) else {
-        return;
-    };
-    let name = td.item_meta.name_path_str();
-    let Some(suffix) =
-        foreign_body_generic_struct_own_instantiation_suffix(name, adt, llbc, tombstoned)
-    else {
-        return;
-    };
-    let args = render_adt_type_args(adt, llbc, 0, tombstoned);
-    if args
-        .iter()
-        .any(|a| a.starts_with("TypeVar") || a.starts_with("??"))
-    {
-        return;
-    }
-    found.insert((*def_id, suffix, args));
 }
 
 fn collect_foreign_generic_adt_nodes_compute(
@@ -3425,17 +3399,50 @@ fn artefact_foreign_generic_adt_nodes(
         .get_or_init(|| collect_foreign_generic_adt_nodes_compute(llbc))
 }
 
-fn collect_foreign_generic_struct_instantiations(
+/// Spell one cached ADT node with [`generic_struct_own_instantiation_suffix`]:
+/// harvested-foreign first (`foreign_body_generic_struct_own_instantiation_suffix`),
+/// then a local concrete struct. Tombstones stay on this spelling pass so the
+/// artefact node list can be reused (`bookkeeper.py` `getuniqueclassdef`).
+fn consider_generic_struct_adt(
+    adt: &(u64, serde_json::Map<String, serde_json::Value>),
     llbc: &Llbc,
     tombstoned: &std::collections::HashSet<String>,
-) -> Vec<ForeignStructInst> {
+    found: &mut std::collections::BTreeSet<(u64, String, Vec<String>)>,
+) {
+    let (def_id, adt) = adt;
+    let Some(td) = llbc.type_by_id(*def_id) else {
+        return;
+    };
+    let name = td.item_meta.name_path_str();
+    let Some(suffix) = generic_struct_own_instantiation_suffix(name, adt, llbc, tombstoned) else {
+        return;
+    };
+    let args = render_adt_type_args(adt, llbc, 0, tombstoned);
+    if args
+        .iter()
+        .any(|a| a.starts_with("TypeVar") || a.starts_with("??"))
+    {
+        return;
+    }
+    found.insert((*def_id, suffix, args));
+}
+
+/// Concrete, non-container, non-closure `Struct` instantiations from
+/// TypeDecl fields, signatures, locals, and substituted generic-callee
+/// copies (`specialize.py` `FunctionDesc.cachedgraph`). Local and
+/// harvested-foreign ownership both contribute; the split policy is
+/// applied later (`bookkeeper.py` `getuniqueclassdef`).
+pub(in crate::front::mir) fn collect_generic_struct_instantiations(
+    llbc: &Llbc,
+    tombstoned: &std::collections::HashSet<String>,
+) -> Vec<GenericStructInst> {
     let mut found = std::collections::BTreeSet::new();
     for adt in artefact_foreign_generic_adt_nodes(llbc) {
-        consider_foreign_struct_adt(adt, llbc, tombstoned, &mut found);
+        consider_generic_struct_adt(adt, llbc, tombstoned, &mut found);
     }
     found
         .into_iter()
-        .map(|(def_id, suffix, args)| ForeignStructInst {
+        .map(|(def_id, suffix, args)| GenericStructInst {
             def_id,
             suffix,
             args,
@@ -3443,16 +3450,91 @@ fn collect_foreign_generic_struct_instantiations(
         .collect()
 }
 
+fn generic_struct_def_is_harvested_foreign(llbc: &Llbc, def_id: u64) -> bool {
+    let Some(td) = llbc.type_by_id(def_id) else {
+        return false;
+    };
+    let path = td.item_meta.name_path_str();
+    let crate_root = path.split("::").next().unwrap_or(path);
+    llbc_harvested_foreign_body_crate_root(llbc, crate_root)
+}
+
+/// Memoize [`split_local_generic_struct_ids`] for the current local-crate
+/// roots. Harvested-foreign classification follows
+/// `llbc_harvested_foreign_body_crate_root`, so a later
+/// `register_local_crate_roots` must not reuse a set computed under a
+/// different root list (`bookkeeper.py` `getuniqueclassdef`).
+pub(in crate::front::mir) fn cached_split_local_generic_struct_ids(
+    llbc: &Llbc,
+    tombstoned: &std::collections::HashSet<String>,
+) -> std::sync::Arc<Vec<u64>> {
+    let roots = crate::local_crates::local_crate_roots();
+    let cache = &llbc_derived(llbc).split_local_generic_structs;
+    {
+        let guard = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((cached_roots, ids)) = guard.as_ref() {
+            if cached_roots == &roots {
+                return std::sync::Arc::clone(ids);
+            }
+        }
+    }
+    let ids = std::sync::Arc::new(split_local_generic_struct_ids(llbc, tombstoned));
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some((cached_roots, cached_ids)) = guard.as_ref() {
+        if cached_roots == &roots {
+            return std::sync::Arc::clone(cached_ids);
+        }
+    }
+    *guard = Some((roots, std::sync::Arc::clone(&ids)));
+    ids
+}
+
+/// Local generic structs with two or more distinct concrete suffixes.
+/// A single observed suffix keeps the unsuffixed template
+/// (`bookkeeper.py` `getuniqueclassdef`). Harvested-foreign structs are
+/// omitted: they always split.
+pub(in crate::front::mir) fn split_local_generic_struct_ids(
+    llbc: &Llbc,
+    tombstoned: &std::collections::HashSet<String>,
+) -> Vec<u64> {
+    let insts = collect_generic_struct_instantiations(llbc, tombstoned);
+    let mut groups: Vec<(u64, Vec<String>)> = Vec::new();
+    for inst in insts {
+        if generic_struct_def_is_harvested_foreign(llbc, inst.def_id) {
+            continue;
+        }
+        match groups.iter_mut().find(|(id, _)| *id == inst.def_id) {
+            Some((_, suffixes)) => {
+                if !suffixes.iter().any(|s| s == &inst.suffix) {
+                    suffixes.push(inst.suffix);
+                }
+            }
+            None => groups.push((inst.def_id, vec![inst.suffix])),
+        }
+    }
+    groups
+        .into_iter()
+        .filter(|(_, suffixes)| suffixes.len() >= 2)
+        .map(|(id, _)| id)
+        .collect()
+}
+
 /// Per-instantiation STRUCT rows for a harvested-foreign generic struct
-/// (`engine::Request<Utf8Drive>`). Derive published the TypeVar template;
-/// `adt_node_class_root_identity` paints a suffixed ClassDef
-/// (`bookkeeper.py` `getuniqueclassdef`). `program_struct_layouts` keys
-/// by `struct_fields.fields`, so the instance sid must have its own rows
-/// (`rclass.py` `InstanceRepr._setup_repr`). Walk generic-callee
-/// substitutions (`collect_ref_enum_instantiations` /
-/// `intern_enqueue_generic_calls`): `Request<Utf8Drive>` is not on
-/// TypeDecl fields, signatures, or template locals.
-pub(in crate::front::mir) fn register_foreign_generic_struct_instantiation_rows(
+/// (`engine::Request<Utf8Drive>`) and for a local generic that splits
+/// (`bookkeeper.py` `getuniqueclassdef`). Derive published the TypeVar
+/// template; `adt_node_class_root_identity` paints a suffixed ClassDef.
+/// `program_struct_layouts` keys by `struct_fields.fields`, so the
+/// instance sid must have its own rows (`rclass.py`
+/// `InstanceRepr._setup_repr`). Walk generic-callee substitutions
+/// (`collect_ref_enum_instantiations` / `intern_enqueue_generic_calls`):
+/// `Request<Utf8Drive>` is not on TypeDecl fields, signatures, or
+/// template locals. A local declaration with one concrete suffix keeps
+/// the unsuffixed template.
+pub(in crate::front::mir) fn register_generic_struct_instantiation_rows(
     llbc: &Llbc,
     known_struct_names: &mut std::collections::HashSet<String>,
     struct_fields: &mut crate::front::semantic::StructFieldRegistry,
@@ -3461,7 +3543,8 @@ pub(in crate::front::mir) fn register_foreign_generic_struct_instantiation_rows(
     raw_alloc_flavor_structs: &std::collections::HashSet<String>,
     tombstoned: &std::collections::HashSet<String>,
 ) {
-    let insts = collect_foreign_generic_struct_instantiations(llbc, tombstoned);
+    let insts = collect_generic_struct_instantiations(llbc, tombstoned);
+    let split_local = cached_split_local_generic_struct_ids(llbc, tombstoned);
     let gc_seeds: Vec<_> = gc_struct_ids.iter().copied().collect();
     for inst in insts {
         let Some(td) = llbc.type_by_id(inst.def_id) else {
@@ -3473,13 +3556,25 @@ pub(in crate::front::mir) fn register_foreign_generic_struct_instantiation_rows(
         let TypeDeclKind::Struct(fields) = &td.kind else {
             continue;
         };
-        let rows = alias_instance_field_rows(
+        let foreign = generic_struct_def_is_harvested_foreign(llbc, inst.def_id);
+        if !foreign && !split_local.iter().any(|id| *id == inst.def_id) {
+            continue;
+        }
+        let mut rows = alias_instance_field_rows(
             fields,
             &inst.args,
             llbc,
             gc_struct_ids,
             raw_alloc_flavor_structs,
         );
+        if !inst.args.is_empty() {
+            let args: Vec<&str> = inst.args.iter().map(String::as_str).collect();
+            for row in &mut rows {
+                if row.ty.contains("??TypeVar") {
+                    row.ty = substitute_typevar_markers(&row.ty, &args);
+                }
+            }
+        }
         if rows.is_empty() || rows.iter().any(|r| r.ty.contains("??")) {
             continue;
         }
@@ -4008,16 +4103,16 @@ impl CrateLoweringState {
             &tombstoned_leaves,
         );
         // Per-instantiation STRUCT rows for a harvested-foreign generic
-        // struct (`engine::Request<Utf8Drive>`). Derive published the
-        // TypeVar template; `adt_node_class_root_identity` paints a
-        // suffixed ClassDef (`bookkeeper.py` `getuniqueclassdef`).
-        // `program_struct_layouts` keys by `struct_fields.fields`, so the
-        // instance sid must have its own rows (`rclass.py`
-        // `InstanceRepr._setup_repr`). Walk generic-callee substitutions
-        // (`collect_ref_enum_instantiations` / `intern_enqueue_generic_calls`):
-        // `Request<Utf8Drive>` is not on TypeDecl fields, signatures, or
-        // template locals.
-        register_foreign_generic_struct_instantiation_rows(
+        // struct (`engine::Request<Utf8Drive>`) and for a local generic
+        // that splits (`bookkeeper.py` `getuniqueclassdef`). Derive
+        // published the TypeVar template; `adt_node_class_root_identity`
+        // paints a suffixed ClassDef. `program_struct_layouts` keys by
+        // `struct_fields.fields`, so the instance sid must have its own
+        // rows (`rclass.py` `InstanceRepr._setup_repr`). Walk generic-callee
+        // substitutions (`collect_ref_enum_instantiations` /
+        // `intern_enqueue_generic_calls`): `Request<Utf8Drive>` is not on
+        // TypeDecl fields, signatures, or template locals.
+        register_generic_struct_instantiation_rows(
             llbc,
             &mut known_struct_names,
             &mut struct_fields,
@@ -4842,6 +4937,15 @@ impl<'l> CrateLowering<'l> {
         clear_unreachable_blocks(llbc, &mut body);
         elaborate_explicit_root_closes(llbc, &mut body, &|reg| regular_call_name_path(reg, llbc));
         elaborate_vec_drops(llbc, &mut body);
+        // Same bracket erasure as `build_decl_body`: a clause-spec copy is a
+        // jitcode body too, and upstream never has `gc_push_roots` in one.
+        let body = shadow_stack_erase::erase_or_keep(fd, body, llbc, &|cfd| {
+            crate::front::llbc_hints::fun_decl_has_harvested_hint(
+                llbc,
+                cfd,
+                &self.state.always_inline,
+            )
+        });
         let signature = crate::front::clause_spec::substituted_signature(
             &fd.signature,
             llbc,
@@ -8326,6 +8430,15 @@ pub(in crate::front::mir) fn derive_program_metadata(
                 if unresolved
                     && let Some(exact) = crate::codeobject_layout::exact_layout_for(&canonical_name)
                 {
+                    // Instantiation STRUCT identity is
+                    // `concrete_adt_struct_id`: template plus the intern
+                    // `<…>` suffix. `get_field_descr` / `llmemory.offsetof`
+                    // read that STRUCT; it has the probed host layout.
+                    if let Some(args) = majit_ir::descr::generic_args_span(&intern_spelling) {
+                        exact_layouts
+                            .entry(sid.instantiate(args))
+                            .or_insert_with(|| exact.clone());
+                    }
                     exact_layouts.insert(sid, exact);
                 }
                 // `bare leaf → crate-relative module`: drop the crate
@@ -10950,6 +11063,7 @@ use self::framestate::*;
 #[cfg(test)]
 pub(crate) use self::gcroot::identity_type_value;
 use self::gcroot::*;
+pub(crate) use self::lltype::callable_trait_input_root;
 pub(in crate::front::mir) use self::lltype::*;
 use self::malloc::*;
 pub(crate) use self::operation::signedness_retype_op;
@@ -11014,7 +11128,8 @@ pub(crate) use self::lltype::{
     items_block_accessor_returns_its_block, llbc_exception_class_hints, nonzero_option_zero,
     output_type_is_objectptr, push_unichr, raw_ptr_pointee_is_non_adt_spelling, same_nominal_adt,
     seed_program_exception_class_hints, stamp_fn_ptr_spelling, strip_crate_prefix,
-    struct_item_flexible_gcarray_block_annotation, type_arg_is_concrete, type_decl_ref_adt_id,
+    struct_item_flexible_gcarray_block_annotation, trait_impl_assoc_value, trait_payload_node,
+    trait_type_projection_args, traitref_impl_id, type_arg_is_concrete, type_decl_ref_adt_id,
     type_decl_ref_builtin, type_decl_ref_generics, tyref_is_fat_dyn, unichr_call,
 };
 #[cfg(any(test, feature = "mir-frontend"))]
@@ -11405,23 +11520,23 @@ fn lower_unstructured_with_static_addrs_and_attrs(
                 lo.graph.name, site.call_once_owner
             )));
         }
-        // `jit_bigint_toint().map_err(...)?` fuses onto the toint
-        // OverflowError catch before simplify and `result_exc`: the carrier
-        // map_err rewrite below would FieldRead `__discriminant` of the
-        // reminted i64. Every other carrier map_err rewrite waits until
-        // after result_exc hung LastException on the dest-is-carrier call.
-        let fused_toint_map_err =
-            if !lo.toint_call_results.is_empty() && !lo.result_map_err_sites.is_empty() {
-                crate::front::result_exc::fuse_toint_map_err_sites(
+        // `residual.map_err(...)?` fuses onto the rbigint residual's typed
+        // catch before simplify and `result_exc`: the carrier map_err rewrite
+        // below would FieldRead `__discriminant` of the reminted payload.
+        // Every other carrier map_err rewrite waits until after result_exc
+        // hung LastException on the dest-is-carrier call.
+        let fused_rbigint_map_err =
+            if !lo.fallible_rbigint_sites.is_empty() && !lo.result_map_err_sites.is_empty() {
+                crate::front::result_exc::fuse_fallible_rbigint_map_err_sites(
                     &mut lo.graph,
-                    &lo.toint_call_results,
+                    &mut lo.fallible_rbigint_sites,
                     &lo.result_map_err_sites,
                 )
                 .map_err(LowerError::Unsupported)?
             } else {
                 Vec::new()
             };
-        let toint_map_err_fused = fused_toint_map_err.len();
+        let rbigint_map_err_fused = fused_rbigint_map_err.len();
 
         // `map(it, f).collect()` denotes a loop. Rewrite it at the
         // construction site — where `f` is a concrete closure ADT or a
@@ -11467,8 +11582,8 @@ fn lower_unstructured_with_static_addrs_and_attrs(
         let residual_slice_iter_next =
             crate::front::iter_next::graph_has_residual_slice_iter_next(&lo.graph);
         if !lo.result_exc_call_results.is_empty()
-            || !lo.toint_call_results.is_empty()
-            || !lo.toint_combinator_sites.is_empty()
+            || !lo.fallible_rbigint_sites.is_empty()
+            || !lo.rbigint_combinator_sites.is_empty()
             || !lo.option_ok_or_else_try_sites.is_empty()
             || !lo.carrier_combinator_sites.is_empty()
             || !lo.result_map_err_sites.is_empty()
@@ -11490,6 +11605,15 @@ fn lower_unstructured_with_static_addrs_and_attrs(
             // matcher sees the switch, leaving the plain 0/1 pair.
             // Untouched graphs skip this and keep their single
             // end-of-lowering simplify, byte-identical.
+            let rbigint_before = if lo.fallible_rbigint_sites.is_empty() {
+                Vec::new()
+            } else {
+                crate::front::result_exc::snapshot_fallible_rbigint_producers(
+                    &lo.graph,
+                    &lo.fallible_rbigint_sites,
+                )
+                .map_err(LowerError::Unsupported)?
+            };
             let guard_words = lo.guard_word_vars.clone();
             simplify_lowered_graph_expanding(
                 &mut lo.graph,
@@ -11499,6 +11623,11 @@ fn lower_unstructured_with_static_addrs_and_attrs(
                 &expand_inline_struct,
                 func_hints,
             )?;
+            crate::front::result_exc::drop_cleared_fallible_rbigint_sites(
+                &lo.graph,
+                &mut lo.fallible_rbigint_sites,
+                &rbigint_before,
+            );
         }
         lo.next_call_results.extend(map_collect_synthesized);
         lo.next_call_results.extend(iterator_any_synthesized);
@@ -11556,6 +11685,7 @@ fn lower_unstructured_with_static_addrs_and_attrs(
                 &mut lo.graph,
                 &lo.option_ok_or_else_try_sites,
                 result_exc_callee,
+                &mut lo.fallible_rbigint_sites,
             )
         };
         let (option_ok_or_else_sites, disc_combinator_sites): (Vec<_>, Vec<_>) =
@@ -11591,17 +11721,18 @@ fn lower_unstructured_with_static_addrs_and_attrs(
         // `LastException` join (`try/except OperationError`, or the implicit
         // `AssertionError` panic for `core` `Result::expect`) before
         // [`catch_and_rewrap`] can rebuild a Result shell around the same call.
-        // `Result<T, RBigIntError>::unwrap_or` uses the OverflowError catch
-        // of `jit_bigint_toint` (`rpython/rlib/rbigint.py` `rbigint.toint`).
+        // `Result<T, RBigIntError>::unwrap_or` uses the typed catch of the
+        // recorded rbigint residual (`rpython/rlib/rbigint.py` `rbigint.toint`).
         let result_unwrap_or_rewritten = {
-            let overflow = if lo.toint_combinator_sites.is_empty() {
+            let overflow = if lo.rbigint_combinator_sites.is_empty() {
                 0
             } else {
-                crate::front::result_exc::rewire_overflow_combinator_sites(
+                crate::front::result_exc::rewire_rbigint_combinator_sites(
                     &mut lo.graph,
-                    &lo.toint_combinator_sites,
-                    &lo.toint_call_results,
+                    &lo.rbigint_combinator_sites,
+                    &mut lo.fallible_rbigint_sites,
                 )
+                .map_err(LowerError::Unsupported)?
             };
             let carrier = if lo.carrier_combinator_sites.is_empty() {
                 0
@@ -11609,6 +11740,7 @@ fn lower_unstructured_with_static_addrs_and_attrs(
                 crate::front::result_exc::rewire_carrier_combinator_sites(
                     &mut lo.graph,
                     &lo.carrier_combinator_sites,
+                    &mut lo.fallible_rbigint_sites,
                 )
             };
             overflow + carrier
@@ -11659,7 +11791,7 @@ fn lower_unstructured_with_static_addrs_and_attrs(
                 .result_exc_call_results
                 .iter()
                 .filter(|call| {
-                    fused_toint_map_err
+                    fused_rbigint_map_err
                         .iter()
                         .all(|fused| fused != &call.result)
                 })
@@ -11671,28 +11803,29 @@ fn lower_unstructured_with_static_addrs_and_attrs(
                     &remaining_exc,
                     result_exc_callee,
                     static_addrs.error_carrier,
+                    &mut lo.fallible_rbigint_sites,
                 )
                 .map_err(LowerError::Unsupported)?;
                 tail_forwarded_returns = outcome.tail_forwards;
             }
         }
-        if !lo.toint_call_results.is_empty() {
-            crate::front::result_exc::rewire_toint_call_sites(
+        if !lo.fallible_rbigint_sites.is_empty() {
+            crate::front::result_exc::rewire_fallible_rbigint_call_sites(
                 &mut lo.graph,
-                &lo.toint_call_results,
+                &mut lo.fallible_rbigint_sites,
             )
             .map_err(LowerError::Unsupported)?;
         }
         // After result_exc: the dest-is-carrier call block now has
         // LastException. Err calls the mapper and raises; a declined
-        // site stays the extracted helper graph. Fused toint map_err
+        // site stays the extracted helper graph. Fused rbigint map_err
         // sites are gone; skip them so the generic rewrite does not
         // bind a leftover `map_err` in the same body.
         let remaining_map_err: Vec<_> = lo
             .result_map_err_sites
             .iter()
             .filter(|site| {
-                fused_toint_map_err
+                fused_rbigint_map_err
                     .iter()
                     .all(|fused| fused != &site.result_var)
             })
@@ -11701,7 +11834,7 @@ fn lower_unstructured_with_static_addrs_and_attrs(
         let result_map_err_rewritten = crate::front::result_map_err::rewire_result_map_err_sites(
             &mut lo.graph,
             &remaining_map_err,
-        ) + toint_map_err_fused;
+        ) + rbigint_map_err_fused;
 
         if result_exc_callee {
             // `exceptiontransform.py` `ExceptionTransformer.create_exception_handling`:
@@ -12045,7 +12178,7 @@ fn lower_unstructured_with_static_addrs_and_attrs(
             .map_err(LowerError::Unsupported)?;
         }
         if !lo.result_exc_call_results.is_empty()
-            || !lo.toint_call_results.is_empty()
+            || !lo.fallible_rbigint_sites.is_empty()
             || result_exc_callee
             || option_ok_or_else_try_rewritten > 0
             || result_unwrap_or_rewritten > 0

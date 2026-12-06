@@ -2609,6 +2609,153 @@ impl RPythonAnnotator {
             .insert(bkey, (Rc::clone(block), Rc::clone(graph), None));
     }
 
+    /// Truncate a `mergeinputargs` UnionError cell Debug dump to 600
+    /// characters so the old/new lines stay one line each.
+    fn truncate_mergeinputargs_cell(cell: &SomeValue) -> String {
+        let s = format!("{cell:?}");
+        match s.char_indices().nth(600) {
+            None => s,
+            Some((i, _)) => s[..i].to_string(),
+        }
+    }
+
+    /// Linear scan of existing annotator graph collections for the
+    /// `FunctionGraph` whose identity hash equals `graph_id`. Used only
+    /// from a `mergeinputargs` UnionError dump when `PositionKey`'s
+    /// weak ref does not upgrade.
+    fn mergeinputargs_find_graph(&self, graph_id: usize) -> Option<GraphRef> {
+        let is_id = |g: &GraphRef| GraphKey::of(g).as_usize() == graph_id;
+        if let Some(g) = self
+            .translator
+            .graphs
+            .borrow()
+            .iter()
+            .find(|g| is_id(g))
+            .cloned()
+        {
+            return Some(g);
+        }
+        if let Some(g) = self
+            .fixed_graphs
+            .borrow()
+            .values()
+            .find(|g| is_id(g))
+            .cloned()
+        {
+            return Some(g);
+        }
+        if let Some(g) = self
+            .annotated
+            .borrow()
+            .values()
+            .filter_map(|g| g.as_ref())
+            .find(|g| is_id(g))
+            .cloned()
+        {
+            return Some(g);
+        }
+        if let Some(g) = self
+            .blocked_graphs
+            .borrow()
+            .values()
+            .map(|(g, _)| g)
+            .find(|g| is_id(g))
+            .cloned()
+        {
+            return Some(g);
+        }
+        for pending in self.genpendingblocks.borrow().iter() {
+            if let Some(g) = pending.values().map(|(_, g)| g).find(|g| is_id(g)).cloned() {
+                return Some(g);
+            }
+        }
+        None
+    }
+
+    /// Linear scan of existing annotator block collections for the
+    /// `Block` whose identity hash equals `block_id`. `graph` is the
+    /// already-resolved owner, if any, so `iterblocks` can recover a
+    /// block that never entered `all_blocks`.
+    fn mergeinputargs_find_block(
+        &self,
+        block_id: usize,
+        graph: Option<&GraphRef>,
+    ) -> Option<BlockRef> {
+        let is_id = |b: &BlockRef| BlockKey::of(b).as_usize() == block_id;
+        if let Some(b) = self
+            .all_blocks
+            .borrow()
+            .values()
+            .find(|b| is_id(b))
+            .cloned()
+        {
+            return Some(b);
+        }
+        if let Some(b) = self
+            .blocked_blocks
+            .borrow()
+            .values()
+            .map(|(b, _, _)| b)
+            .find(|b| is_id(b))
+            .cloned()
+        {
+            return Some(b);
+        }
+        if let Some(b) = self
+            .failed_blocks
+            .borrow()
+            .values()
+            .find(|b| is_id(b))
+            .cloned()
+        {
+            return Some(b);
+        }
+        if let Some(added) = self.added_blocks.borrow().as_ref()
+            && let Some(b) = added.values().find(|b| is_id(b)).cloned()
+        {
+            return Some(b);
+        }
+        if let Some(g) = graph {
+            for b in g.borrow().iterblocks() {
+                if is_id(&b) {
+                    return Some(b);
+                }
+            }
+        }
+        None
+    }
+
+    /// Resolve the bookkeeper's current position to the caller graph
+    /// name and the operation at `op_index`. Weak refs on the
+    /// `PositionKey` are preferred; otherwise a linear scan of the
+    /// annotator's existing collections. Unresolved keys print raw
+    /// ids; a missing current position prints `<none>`.
+    fn mergeinputargs_incoming_position(&self) -> String {
+        let Some(pk) = self.bookkeeper.current_position_key() else {
+            return "<none>".to_string();
+        };
+        let graph = pk
+            .graph()
+            .or_else(|| self.mergeinputargs_find_graph(pk.graph_id));
+        let block = pk
+            .block()
+            .or_else(|| self.mergeinputargs_find_block(pk.block_id, graph.as_ref()));
+        let gname = graph.as_ref().map(|g| g.borrow().name.clone());
+        let op = block.as_ref().and_then(|b| {
+            b.borrow()
+                .operations
+                .get(pk.op_index)
+                .map(|op| format!("{op}"))
+        });
+        match (gname, op) {
+            (Some(name), Some(op)) => format!("{name}\n{op}"),
+            _ => format!(
+                "graph_id={} block_id={} op_index={}",
+                pk.graph_id, pk.block_id, pk.op_index
+            ),
+        }
+    }
+
     /// RPython `mergeinputargs(self, graph, block, inputcells)`
     /// (annrpython.py).
     ///
@@ -2717,7 +2864,18 @@ impl RPythonAnnotator {
                                 .join("\n")
                         }
                     };
-                    let e = format!("{e}\n\n[mergeinputargs slot={slot}]\n{source}\n{ops}");
+                    let incoming = self.mergeinputargs_incoming_position();
+                    let old_s = Self::truncate_mergeinputargs_cell(&oldcells[slot]);
+                    let new_s = Self::truncate_mergeinputargs_cell(
+                        inputcells[slot]
+                            .as_ref()
+                            .expect("mergeinputargs UnionError slot was Some at unionof"),
+                    );
+                    let e = format!(
+                        "{e}\n\n[mergeinputargs slot={slot}]\n{source}\n{ops}\n\
+                         [mergeinputargs incoming position]\n{incoming}\n\
+                         [mergeinputargs old/new slot={slot}]\nold = {old_s}\nnew = {new_s}"
+                    );
                     // Upstream keeps going when `self.keepgoing` is set;
                     // otherwise re-raises.
                     if self.keepgoing {
@@ -3727,6 +3885,85 @@ mod tests {
             }
         };
         assert!(matches!(bound, Some(SomeValue::Float(_))));
+    }
+
+    #[test]
+    fn mergeinputargs_unionerror_dumps_incoming() {
+        use super::super::super::flowspace::model::SpaceOperation;
+        use super::super::model::s_str0;
+
+        let ann = RPythonAnnotator::new(None, None, None, true);
+        let callee = mk_graph("callee_merge", 1);
+        let callee_block = callee.borrow().startblock.clone();
+        ann.addpendinggraph(&callee, &[Some(SomeValue::Integer(SomeInteger::default()))]);
+
+        let incoming = s_str0();
+        ann.mergeinputargs(&callee, &callee_block, &[Some(incoming.clone())]);
+        let first = ann
+            .errors
+            .borrow()
+            .last()
+            .cloned()
+            .expect("keepgoing records the UnionError");
+        assert!(
+            first.contains("[mergeinputargs incoming position]\n<none>"),
+            "got {first}"
+        );
+        assert!(
+            first.contains("[mergeinputargs old/new slot=0]\nold = "),
+            "got {first}"
+        );
+        assert!(first.contains("\nnew = "), "got {first}");
+
+        let caller = mk_graph("caller_union_src", 1);
+        let caller_block = caller.borrow().startblock.clone();
+        let op = SpaceOperation::new(
+            "simple_call",
+            vec![Hlvalue::Variable(Variable::named("fn"))],
+            Hlvalue::Variable(Variable::named("res")),
+        );
+        caller_block.borrow_mut().operations.push(op.clone());
+        ann.translator.graphs.borrow_mut().push(Rc::clone(&caller));
+        ann.all_blocks
+            .borrow_mut()
+            .insert(BlockKey::of(&caller_block), Rc::clone(&caller_block));
+
+        {
+            let pk = PositionKey::from_refs(&caller, &caller_block, 0);
+            let _pg = ann.bookkeeper.at_position(Some(pk));
+            ann.mergeinputargs(&callee, &callee_block, &[Some(incoming.clone())]);
+        }
+        let second = ann
+            .errors
+            .borrow()
+            .last()
+            .cloned()
+            .expect("keepgoing records the UnionError");
+        let op_txt = format!("{op}");
+        assert!(
+            second.contains("[mergeinputargs incoming position]\ncaller_union_src\n"),
+            "got {second}"
+        );
+        assert!(second.contains(&op_txt), "got {second}");
+
+        let pk = PositionKey::new(
+            Rc::as_ptr(&caller) as usize,
+            Rc::as_ptr(&caller_block) as usize,
+            0,
+        );
+        ann.bookkeeper.set_position_key(Some(pk));
+        ann.mergeinputargs(&callee, &callee_block, &[Some(incoming)]);
+        let third = ann
+            .errors
+            .borrow()
+            .last()
+            .cloned()
+            .expect("keepgoing records the UnionError");
+        assert!(
+            third.contains("[mergeinputargs incoming position]\ncaller_union_src\n"),
+            "got {third}"
+        );
+        assert!(third.contains(&op_txt), "got {third}");
     }
 
     #[test]

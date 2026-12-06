@@ -472,9 +472,14 @@ pub fn try_gc_alloc_nursery_raw(type_id: u32, payload_size: usize) -> GCREF {
     if GC_ALLOC_HOOK.get().is_some() {
         assert_gil_held_for_alloc();
     }
-    GcAllocOutcome::from_hook(try_gc_alloc(type_id, payload_size))
+    let p = GcAllocOutcome::from_hook(try_gc_alloc(type_id, payload_size))
         .allocated_or_raise()
-        .unwrap_or(core::ptr::null_mut())
+        .unwrap_or(core::ptr::null_mut());
+    if !p.is_null() {
+        // Residual malloc clears its payload (`gct_do_malloc_fixedsize_clear`).
+        unsafe { core::ptr::write_bytes(p as *mut u8, 0, payload_size) };
+    }
+    p
 }
 
 majit_gc::global_hook!(static GC_ALLOC_COLLECTING_HOOK: GcAllocHookFn);
@@ -1209,6 +1214,17 @@ pub extern "C" fn try_gc_write_barrier(obj: GCREF) -> bool {
         }
         None => false,
     }
+}
+
+/// Source spelling of `llop.gc_writebarrier` in front of a GC store the
+/// caller performs next. Native execution runs [`try_gc_write_barrier`];
+/// jitcode is produced before the GC transform, so source translation erases
+/// this call and the backend rewrite (`rewrite.py`
+/// `handle_write_barrier_setfield` / `handle_write_barrier_setarrayitem`)
+/// supplies the barrier in front of the store.
+#[inline]
+pub fn gc_store_write_barrier(obj: GCREF) {
+    let _ = try_gc_write_barrier(obj);
 }
 
 /// Write barrier for a store into an object that may belong to the

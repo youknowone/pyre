@@ -47,14 +47,15 @@ use majit_charon_reader::{
 use crate::front::mir::tests::{
     adt_node, adt_ty, as_usize_cast_fixture, assert_cast_ptr_to_int_then_r_uint, c_layout,
     call_leafs, code_struct, empty_generics, empty_llbc, fixture_item_meta, fixture_llbc,
-    fixture_span, fixture_ty, graph_ops, i64_field, i64_ty, ident_path, interior_c_struct,
-    interior_i64, interior_meta, item_meta_json, kwargs_unerase_cast_llbc, kwargs_unerase_ptr_tys,
-    llbc_with_trait_impls, llbc_with_types, mut_ref_value_field, mut_u8_ty_json, named_adt,
-    opaque_type_decl, option_adt_node, option_adt_node_from_types, option_enum, option_int_arg,
-    option_shared_ref, range_contains_fixture, result_adt_node, result_enum, span_json,
-    struct_decl, trait_clone_call_fixture, trait_clone_kind_payload, transparent_layout,
-    type_decl_alias, type_decl_meta, type_decl_struct, tyref_to_attr_value_type, unit_fn_ptr,
-    usize_ty, vec_decl_json, vec_of, vec_type_decls, vec_usize_ty_json, window_const_slice_ptr,
+    fixture_span, fixture_ty, gctype_impl_row, gctype_trait_decl, graph_ops, i64_field, i64_ty,
+    ident_path, interior_c_struct, interior_i64, interior_meta, item_meta_json,
+    kwargs_unerase_cast_llbc, kwargs_unerase_ptr_tys, llbc_with_trait_impls, llbc_with_types,
+    llbc_with_types_traits, mut_ref_value_field, mut_u8_ty_json, named_adt, opaque_type_decl,
+    option_adt_node, option_adt_node_from_types, option_enum, option_int_arg, option_shared_ref,
+    range_contains_fixture, result_adt_node, result_enum, span_json, struct_decl,
+    trait_clone_call_fixture, trait_clone_kind_payload, transparent_layout, type_decl_alias,
+    type_decl_meta, type_decl_struct, tyref_to_attr_value_type, unit_fn_ptr, usize_ty,
+    vec_decl_json, vec_of, vec_type_decls, vec_usize_ty_json, window_const_slice_ptr,
     window_empty_generics, window_llbc, window_local, window_meta, window_mut_slice,
     window_opaque_fun, window_place, window_shared_slice, window_slice, window_span,
     window_unwind_and_return_blocks, window_usize,
@@ -5858,6 +5859,256 @@ fn foreign_generic_struct_with_adt_arg_splits_per_instantiation() {
     );
 }
 
+/// Local generic `Snap<K> { plain: Vec<K> }` with two concrete
+/// instantiations is one ClassDef per suffix (`bookkeeper.py`
+/// `getuniqueclassdef`). `Vec<i64>` stays `SomeRustVec`; a non-word
+/// item stays `SomeList`. A local generic with one observed suffix
+/// (`CodeObject<ConstantData>`) keeps the unsuffixed template.
+#[test]
+fn local_generic_struct_multiple_concrete_instantiations_split_classdefs() {
+    let tvar = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
+    let vec_td = type_decl_struct(0, &["alloc", "vec", "Vec"], vec![]);
+    let snap = serde_json::json!({
+        "def_id": 1,
+        "item_meta": item_meta_json(&["pyre_object", "snap", "Snap"], "", true),
+        "kind": {"Struct": [
+            {"name": "plain", "ty": vec_of(tvar), "attr_info": null}
+        ]}
+    });
+    let heavy = type_decl_struct(
+        2,
+        &["pyre_object", "snap", "Heavy"],
+        vec![
+            named_copy_field("lo", i64_ty()),
+            named_copy_field("hi", i64_ty()),
+        ],
+    );
+    let code_object = serde_json::json!({
+        "def_id": 3,
+        "item_meta": item_meta_json(
+            &["pyre_interpreter", "bytecode", "CodeObject"],
+            "",
+            true
+        ),
+        "kind": {"Struct": [
+            {"name": "consts", "ty": serde_json::json!({"TypeVar": {"Bound": [0, 0]}}), "attr_info": null}
+        ]}
+    });
+    let constant_data = serde_json::json!({
+        "def_id": 4,
+        "item_meta": item_meta_json(
+            &["pyre_interpreter", "bytecode", "ConstantData"],
+            "",
+            true
+        ),
+        "kind": {"Struct": []}
+    });
+    let body = serde_json::json!({
+        "Unstructured": {
+            "span": span_json(),
+            "locals": {
+                "arg_count": 0,
+                "locals": [
+                    {"index": 0, "name": null, "span": span_json(), "ty": {"Scalar": "Bool"}}
+                ]
+            },
+            "body": [{"statements": [], "terminator": {"span": span_json(), "kind": "Return"}}]
+        }
+    });
+    let fun = |def_id: u64, leaf: &str, output: serde_json::Value| {
+        serde_json::json!({
+            "def_id": def_id,
+            "item_meta": item_meta_json(&["fixture", leaf], "", true),
+            "signature": {
+                "is_unsafe": false,
+                "inputs": [],
+                "output": output
+            },
+            "body": body.clone()
+        })
+    };
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![vec_td, snap, heavy, code_object, constant_data],
+        vec![
+            fun(
+                0,
+                "make_int_snap",
+                generic_struct_adt(serde_json::json!(1), i64_ty()),
+            ),
+            fun(
+                1,
+                "make_heavy_snap",
+                generic_struct_adt(serde_json::json!(1), named_adt(2, vec![])),
+            ),
+            fun(
+                2,
+                "make_code",
+                generic_struct_adt(serde_json::json!(3), named_adt(4, vec![])),
+            ),
+        ],
+    );
+    assert!(llbc.has_body_under_crate_root("fixture"));
+    assert!(!llbc.has_body_under_crate_root("pyre_object"));
+    assert!(!llbc.has_body_under_crate_root("pyre_interpreter"));
+    let tomb = super::no_tombstoned_leaves();
+    assert!(!super::llbc_harvested_foreign_body_crate_root(
+        &llbc,
+        "pyre_object"
+    ));
+    let split = super::super::split_local_generic_struct_ids(&llbc, tomb);
+    assert!(
+        split.contains(&1),
+        "Snap with two concrete suffixes must split; split={split:?}"
+    );
+    assert!(
+        !split.contains(&3),
+        "CodeObject with one concrete suffix stays unsuffixed; split={split:?}"
+    );
+
+    let node_i64 = generic_struct_adt(serde_json::json!(1), i64_ty());
+    let node_heavy = generic_struct_adt(serde_json::json!(1), named_adt(2, vec![]));
+    let node_code = generic_struct_adt(serde_json::json!(3), named_adt(4, vec![]));
+    fn adt_of(node: &serde_json::Value) -> &serde_json::Map<String, serde_json::Value> {
+        node.get("Adt")
+            .and_then(serde_json::Value::as_object)
+            .expect("Adt")
+    }
+    let snap_path = "pyre_object::snap::Snap";
+    let suffix_i64 = super::struct_instantiation_suffix(snap_path, adt_of(&node_i64), &llbc, tomb);
+    let suffix_heavy =
+        super::struct_instantiation_suffix(snap_path, adt_of(&node_heavy), &llbc, tomb);
+    assert_eq!(suffix_i64.as_deref(), Some("<i64>"));
+    assert_eq!(suffix_heavy.as_deref(), Some("<Heavy>"));
+    assert_ne!(suffix_i64, suffix_heavy);
+    let root_i64 = super::adt_node_class_root_identity(&node_i64, &llbc, tomb);
+    let root_heavy = super::adt_node_class_root_identity(&node_heavy, &llbc, tomb);
+    assert_eq!(root_i64.as_deref(), Some("snap::Snap<i64>"));
+    assert_eq!(root_heavy.as_deref(), Some("snap::Snap<Heavy>"));
+    assert_ne!(root_i64, root_heavy);
+
+    let code_path = "pyre_interpreter::bytecode::CodeObject";
+    assert_eq!(
+        super::struct_instantiation_suffix(code_path, adt_of(&node_code), &llbc, tomb),
+        None,
+        "local CodeObject<ConstantData> stays unsuffixed"
+    );
+    assert_eq!(
+        super::adt_node_class_root_identity(&node_code, &llbc, tomb).as_deref(),
+        Some("bytecode::CodeObject")
+    );
+
+    let gc = super::super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
+    let (mut known, _traits, mut fields, _disc, _origins, _attrs, _exact, mut struct_ids) =
+        super::super::derive_program_metadata(
+            &llbc,
+            &gc,
+            super::no_immutable_fields(),
+            &std::collections::HashSet::new(),
+            &[],
+        );
+    super::super::register_generic_struct_instantiation_rows(
+        &llbc,
+        &mut known,
+        &mut fields,
+        &mut struct_ids,
+        &gc,
+        super::no_raw_alloc_flavor(),
+        tomb,
+    );
+    let rows_i64 = fields
+        .fields
+        .get("snap::Snap<i64>")
+        .expect("Snap<i64> STRUCT rows");
+    assert!(
+        rows_i64
+            .iter()
+            .any(|r| r.name == "plain" && r.ty == "Vec<i64>"),
+        "Snap<i64>.plain must be Vec<i64>; rows={:?}",
+        rows_i64
+            .iter()
+            .map(|r| (&r.name, &r.ty))
+            .collect::<Vec<_>>()
+    );
+    let rows_heavy = fields
+        .fields
+        .get("snap::Snap<Heavy>")
+        .expect("Snap<Heavy> STRUCT rows");
+    assert!(
+        rows_heavy
+            .iter()
+            .any(|r| r.name == "plain" && r.ty == "Vec<Heavy>"),
+        "Snap<Heavy>.plain must be Vec<Heavy>; rows={:?}",
+        rows_heavy
+            .iter()
+            .map(|r| (&r.name, &r.ty))
+            .collect::<Vec<_>>()
+    );
+    let sid_i64 = fields
+        .class_identity
+        .get("snap::Snap<i64>")
+        .and_then(|slot| slot.as_ref())
+        .map(|ci| ci.id)
+        .expect("Snap<i64> StructId");
+    let sid_heavy = fields
+        .class_identity
+        .get("snap::Snap<Heavy>")
+        .and_then(|slot| slot.as_ref())
+        .map(|ci| ci.id)
+        .expect("Snap<Heavy> StructId");
+    assert_ne!(
+        sid_i64, sid_heavy,
+        "split instantiations keep distinct StructIds"
+    );
+
+    use crate::annotator::bookkeeper::Bookkeeper;
+    use crate::annotator::model::SomeValue;
+    let bk = std::rc::Rc::new(Bookkeeper::new());
+    bk.set_struct_fields(std::rc::Rc::new(fields));
+    let cd_i64 = bk
+        .getuniqueclassdef_for_struct_root("snap::Snap<i64>")
+        .expect("Snap<i64> classdef");
+    let cd_heavy = bk
+        .getuniqueclassdef_for_struct_root("snap::Snap<Heavy>")
+        .expect("Snap<Heavy> classdef");
+    assert!(
+        !std::rc::Rc::ptr_eq(&cd_i64, &cd_heavy),
+        "Snap instantiations intern as different ClassDefs"
+    );
+    {
+        let plain = cd_i64
+            .borrow()
+            .attrs
+            .get("plain")
+            .expect("Snap<i64>.plain")
+            .s_value
+            .clone();
+        match plain {
+            SomeValue::RustVec(v) => {
+                assert!(
+                    matches!(*v.s_item, SomeValue::Integer(_)),
+                    "Snap<i64>.plain is SomeRustVec(SomeInteger), item={:?}",
+                    v.s_item
+                );
+            }
+            other => panic!("Snap<i64>.plain is SomeRustVec(SomeInteger), got {other:?}"),
+        }
+    }
+    {
+        let plain = cd_heavy
+            .borrow()
+            .attrs
+            .get("plain")
+            .expect("Snap<Heavy>.plain")
+            .s_value
+            .clone();
+        assert!(
+            matches!(plain, SomeValue::List(_)),
+            "Snap<Heavy>.plain is SomeList, got {plain:?}"
+        );
+    }
+}
+
 fn empty_adt_node(def_id: u64) -> serde_json::Value {
     serde_json::json!({
         "Adt": {
@@ -6565,6 +6816,13 @@ fn foreign_generic_struct_instantiation_publishes_substituted_layout() {
     ) else {
         return;
     };
+    // `foreign_body_generic_struct_own_instantiation_suffix` admits a
+    // crate only when Charon harvested unstructured bodies under it
+    // (`--include rustpython_sre_engine::_`). An artefact that still
+    // stores those FunDecls as `Opaque` cannot publish `Request<Utf8Drive>`.
+    if !llbc.has_body_under_crate_root("rustpython_sre_engine") {
+        return;
+    }
     eprintln!(
         "foreign_generic_struct_instantiation_publishes_substituted_layout loaded crate={}",
         llbc.crate_name()
@@ -6591,7 +6849,7 @@ fn foreign_generic_struct_instantiation_publishes_substituted_layout() {
             &[],
         );
     super::register_std_cell_instantiation_rows(llbc, &mut fields, tomb);
-    super::super::register_foreign_generic_struct_instantiation_rows(
+    super::super::register_generic_struct_instantiation_rows(
         llbc,
         &mut known,
         &mut fields,
@@ -7627,6 +7885,195 @@ fn trait_assoc_impl_ref_resolves_its_own_binding() {
     assert_eq!(
         super::resolve_trait_assoc_type_value(&clause, &assoc, &llbc),
         None
+    );
+}
+
+/// A `TraitType` projection whose trait ref is a concrete `TraitImpl` is
+/// that impl's associated-type binding (`get_ll_dict` / `cachedgraph`).
+#[test]
+fn trait_impl_projection_normalizes_to_impl_binding() {
+    let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
+    let bool_ty = serde_json::json!({"Scalar": "Bool"});
+    let binding = |ty: &serde_json::Value| {
+        serde_json::json!({
+            "kind": {"TraitType": [0, 0]},
+            "skip_binder": {"value": ty}
+        })
+    };
+    let row = |ty: &serde_json::Value| {
+        serde_json::json!({
+            "impl_trait": {"id": 0, "generics": {"types": []}},
+            "types": [binding(ty)],
+            "implied_trait_refs": []
+        })
+    };
+    let impl_ref = |id: u64| {
+        serde_json::json!({
+            "kind": {"TraitImpl": {"id": id, "generics": {"regions": [], "types": [], "const_generics": [], "trait_refs": []}}},
+            "trait_decl_ref": {"skip_binder": {"id": 0}}
+        })
+    };
+    let llbc = llbc_with_trait_impls(serde_json::json!([row(&i64_ty), row(&bool_ty)]));
+    let assoc = serde_json::json!(0);
+    let clause_proj = serde_json::json!({
+        "TraitType": [
+            {
+                "kind": {"Clause": {"Bound": [0, 0]}},
+                "trait_decl_ref": {"skip_binder": {"id": 0}}
+            },
+            assoc,
+            {}
+        ]
+    });
+    let mut tree = serde_json::json!({
+        "outer": [
+            {"Value": [7, {
+                "TraitType": [impl_ref(0), assoc, {}]
+            }]},
+            clause_proj
+        ]
+    });
+    crate::front::clause_spec::normalize_trait_impl_projections(&mut tree, &llbc);
+    assert_eq!(tree["outer"][0], i64_ty);
+    assert_eq!(
+        tree["outer"][1],
+        serde_json::json!({
+            "TraitType": [
+                {
+                    "kind": {"Clause": {"Bound": [0, 0]}},
+                    "trait_decl_ref": {"skip_binder": {"id": 0}}
+                },
+                0,
+                {}
+            ]
+        })
+    );
+}
+
+/// Method-level `where` clauses on a provided trait method live on the
+/// call's `RegularCall.generics`, not on the impl's `GenericArgs`.
+/// `description.py` `FunctionDesc.specialize` keys the copy by those
+/// arguments (`objectmodel.py` `import_from_mixin`).
+#[test]
+fn provided_trait_method_takes_method_level_call_generics() {
+    let span = serde_json::json!({"data": {
+        "file_id": 0,
+        "beg": {"line": 1, "col": 0},
+        "end": {"line": 1, "col": 1}
+    }});
+    let clause = |id: u64| {
+        serde_json::json!({
+            "trait_": {
+                "skip_binder": {
+                    "id": id,
+                    "generics": {"types": []}
+                }
+            }
+        })
+    };
+    let impl_ref = |id: u64| {
+        serde_json::json!({
+            "kind": {
+                "TraitImpl": {
+                    "id": id,
+                    "generics": {
+                        "regions": [],
+                        "types": [],
+                        "const_generics": [],
+                        "trait_refs": []
+                    }
+                }
+            },
+            "trait_decl_ref": {"skip_binder": {"id": 1}}
+        })
+    };
+    let file = serde_json::json!({
+        "charon_version": "t",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "fun_decls": [{
+                "def_id": 0,
+                "item_meta": {
+                    "name": [
+                        {"Ident": ["fixture", 0]},
+                        {"Ident": ["Trait", 0]},
+                        {"Ident": ["provided", 0]}
+                    ],
+                    "span": span,
+                    "source_text": null,
+                    "attr_info": {
+                        "attributes": [],
+                        "inline": null,
+                        "rename": null,
+                        "public": true
+                    },
+                    "is_local": true
+                },
+                "signature": {
+                    "is_unsafe": false,
+                    "inputs": [],
+                    "output": {"Deduplicated": 0}
+                },
+                "generics": {
+                    "types": [],
+                    "const_generics": [],
+                    "trait_clauses": [clause(1), clause(2)]
+                },
+                "src": {"TraitDefault": {"trait_ref": {"id": 1}, "item_id": 0}},
+                "body": null
+            }],
+            "trait_impls": [{
+                "def_id": 0,
+                "impl_trait": {
+                    "id": 1,
+                    "generics": {
+                        "types": [],
+                        "const_generics": [],
+                        "trait_refs": []
+                    }
+                },
+                "methods": [{
+                    "kind": {"TraitMethod": [1, 0]},
+                    "skip_binder": {"id": 0, "generics": {}}
+                }]
+            }]
+        }
+    });
+    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
+    let payload = serde_json::json!([impl_ref(0), 0]);
+    let call_ref = impl_ref(7);
+    let call_generics = serde_json::json!({
+        "types": [],
+        "const_generics": [],
+        "trait_refs": [call_ref]
+    });
+    let with_call =
+        crate::front::clause_spec::trait_impl_method(&payload, Some(&call_generics), &llbc)
+            .expect("provided method with call generics");
+    let with_refs = with_call
+        .1
+        .get("trait_refs")
+        .and_then(serde_json::Value::as_array)
+        .expect("call generics trait_refs");
+    assert_eq!(
+        with_refs.len(),
+        2,
+        "Self impl ref + the call's method-level ref"
+    );
+    assert_eq!(with_refs[1], impl_ref(7));
+
+    let without = crate::front::clause_spec::trait_impl_method(&payload, None, &llbc)
+        .expect("old result without call generics");
+    assert_eq!(without.0, with_call.0);
+    let without_refs = without
+        .1
+        .get("trait_refs")
+        .and_then(serde_json::Value::as_array);
+    assert_ne!(
+        without_refs.map(Vec::len),
+        Some(2),
+        "None keeps the impl GenericArgs fallback"
     );
 }
 
@@ -11657,14 +12104,11 @@ fn bodyless_trait_method_on_a_trait_object_uses_indirect_dispatch() {
 }
 
 /// Nested `Deref+Field+Deref` through a RawPtr cast onto a GC struct,
-/// then `SetStrategyRef::deref` returning `{data, vtable}`
-/// (`rtuple.py` `TupleRepr`) and a Dynamic `getkeys`. Every FieldRead
-/// base must be a block inputarg or op result —
-/// `rclass.py InstanceRepr.getfield`'s `vinst`.
-#[test]
-fn nested_rawptr_strategy_deref_fieldread_bases_are_defined() {
-    use crate::model::{FieldDescriptor, OpKind};
-
+/// then a trait-impl field accessor returning `{data, vtable}`
+/// (`rtuple.py` `TupleRepr`) and a Dynamic method. Shared by
+/// [`nested_rawptr_strategy_deref_fieldread_bases_are_defined`] and
+/// [`fat_dyn_trait_impl_field_accessor_lowers_to_inline_call`].
+fn nested_rawptr_strategy_deref_llbc() -> Llbc {
     let span = serde_json::json!({"data": {
         "file_id": 0,
         "beg": {"line": 1, "col": 0},
@@ -11691,7 +12135,8 @@ fn nested_rawptr_strategy_deref_fieldread_bases_are_defined() {
     let obj_ty = serde_json::json!({"Ref": [null, set_adt, "Shared"]});
     let raw_ty = serde_json::json!({"RawPtr": [set_adt, "Const"]});
     let holder_ref = serde_json::json!({"Ref": ["static", holder_adt, "Shared"]});
-    let fat_ty = serde_json::json!({"Ref": ["static", {"DynTrait": {}}, "Shared"]});
+    let dyn_ty = serde_json::json!({"DynTrait": {}});
+    let fat_ty = serde_json::json!({"Ref": ["static", dyn_ty.clone(), "Shared"]});
     let vtable_ptr = serde_json::json!({"RawPtr": [vtable_adt, "Const"]});
     let fn_ptr = serde_json::json!({"FnPtr": {"inputs": [fat_ty.clone(), obj_ty.clone()], "output": {"Tuple": []}}});
     let unit = serde_json::json!({"Tuple": []});
@@ -11773,6 +12218,16 @@ fn nested_rawptr_strategy_deref_fieldread_bases_are_defined() {
         ]}),
         &fat_ty,
     );
+    let deref_imp_deref = place(
+        serde_json::json!({"Projection": [deref_imp.clone(), "Deref"]}),
+        &dyn_ty,
+    );
+    let deref_imp_metadata = place(
+        serde_json::json!({"Projection": [deref_imp.clone(), "PtrMetadata"]}),
+        &vtable_ptr,
+    );
+    let deref_local = |i: u64| place(serde_json::json!({"Local": i}), &fat_ty);
+    let upcast_payload = serde_json::json!([fat_ty.clone(), {"VTableUpcast": []}, []]);
     let deref_fn = serde_json::json!({
         "def_id": 2,
         "item_meta": meta(&["fixture", "SetStrategyRef", "<Impl>", "deref"]),
@@ -11785,13 +12240,59 @@ fn nested_rawptr_strategy_deref_fieldread_bases_are_defined() {
             "span": span,
             "locals": {"arg_count": 1, "locals": [
                 local(0, &fat_ty),
-                local(1, &holder_ref)
+                local(1, &holder_ref),
+                local(2, &fat_ty),
+                local(3, &fat_ty),
+                local(4, &fat_ty)
             ]},
             "body": [{
-                "statements": [{"span": span, "kind": {"Assign": [
-                    place(serde_json::json!({"Local": 0}), &fat_ty),
-                    {"Use": [{"Read": deref_imp}, "No"]}
-                ]}}],
+                "statements": [
+                    {"span": span, "kind": {"StorageLive": 0}},
+                    {"span": span, "kind": {"StorageLive": 2}},
+                    {"span": span, "kind": {"StorageLive": 3}},
+                    {"span": span, "kind": {"StorageLive": 4}},
+                    {"span": span, "kind": {"Assign": [
+                        deref_local(4),
+                        {"Ref": {
+                            "place": deref_imp_deref,
+                            "kind": "Shared",
+                            "ptr_metadata": {"Read": deref_imp_metadata}
+                        }}
+                    ]}},
+                    {"span": span, "kind": {"Assign": [
+                        deref_local(3),
+                        {"UnaryOp": [
+                            {"Cast": {"Unsize": upcast_payload.clone()}},
+                            {"Move": deref_local(4)}
+                        ]}
+                    ]}},
+                    {"span": span, "kind": {"StorageDead": 4}},
+                    {"span": span, "kind": {"Assign": [
+                        deref_local(2),
+                        {"Ref": {
+                            "place": place(
+                                serde_json::json!({"Projection": [deref_local(3), "Deref"]}),
+                                &dyn_ty,
+                            ),
+                            "kind": "Shared",
+                            "ptr_metadata": {"Read": place(
+                                serde_json::json!({"Projection": [
+                                    deref_local(3), "PtrMetadata"
+                                ]}),
+                                &vtable_ptr,
+                            )}
+                        }}
+                    ]}},
+                    {"span": span, "kind": {"Assign": [
+                        deref_local(0),
+                        {"UnaryOp": [
+                            {"Cast": {"Unsize": upcast_payload}},
+                            {"Move": deref_local(2)}
+                        ]}
+                    ]}},
+                    {"span": span, "kind": {"StorageDead": 3}},
+                    {"span": span, "kind": {"StorageDead": 2}}
+                ],
                 "terminator": {"span": span, "kind": "Return"}
             }]
         }}
@@ -11920,7 +12421,19 @@ fn nested_rawptr_strategy_deref_fieldread_bases_are_defined() {
             "trait_impls": [gctype_impl_for_adt(0)]
         }
     });
-    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
+    Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses")
+}
+
+/// Nested `Deref+Field+Deref` through a RawPtr cast onto a GC struct,
+/// then `SetStrategyRef::deref` returning `{data, vtable}`
+/// (`rtuple.py` `TupleRepr`) and a Dynamic `getkeys`. Every FieldRead
+/// base must be a block inputarg or op result —
+/// `rclass.py InstanceRepr.getfield`'s `vinst`.
+#[test]
+fn nested_rawptr_strategy_deref_fieldread_bases_are_defined() {
+    use crate::model::{FieldDescriptor, OpKind};
+
+    let llbc = nested_rawptr_strategy_deref_llbc();
     let graph =
         super::lower_function(&llbc, "getkeys_via_strategy").expect("lower getkeys_via_strategy");
     assert_graph_operands_defined(&graph);
@@ -11963,6 +12476,112 @@ fn nested_rawptr_strategy_deref_fieldread_bases_are_defined() {
         method_reads > 0,
         "must read method_getkeys\n{}",
         graph.dump()
+    );
+}
+
+/// A trait-impl field accessor (`self.imp`) assigned to the fat-dyn
+/// return local lowers as FatData + FatMeta FieldReads and
+/// `ll_dyn_meta_slot_store`, so `call.py CallControl.graphs_from` can
+/// classify the call regular and `jtransform.py handle_regular_call`
+/// emits `inline_call`.
+#[test]
+fn fat_dyn_trait_impl_field_accessor_lowers_to_inline_call() {
+    use crate::CallPath;
+    use crate::call::{CallControl, CallKind};
+    use crate::model::{CallTarget, OpKind, VecFieldPart};
+
+    let llbc = nested_rawptr_strategy_deref_llbc();
+    let deref = super::lower_function(&llbc, "deref").expect("deref accessor must lower");
+    let deref_ops = graph_ops(&deref);
+    assert!(
+        deref_ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::FieldRead { field, .. }
+                if field.vec_part == Some(VecFieldPart::FatData)
+        )),
+        "deref field copy must emit FatData; ops={deref_ops:?}\n{}",
+        deref.dump()
+    );
+    assert!(
+        deref_ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::FieldRead { field, .. }
+                if field.vec_part == Some(VecFieldPart::FatMeta)
+        )),
+        "deref field copy must emit FatMeta; ops={deref_ops:?}\n{}",
+        deref.dump()
+    );
+    let deref_leafs = call_leafs(&deref_ops);
+    assert!(
+        deref_leafs
+            .iter()
+            .any(|leaf| leaf == "ll_dyn_meta_slot_store"),
+        "fat-dyn return stores the vtable word through the slot; leafs={deref_leafs:?}\n{}",
+        deref.dump()
+    );
+
+    let caller =
+        super::lower_function(&llbc, "getkeys_via_strategy").expect("lower getkeys_via_strategy");
+    let deref_call = caller
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .find(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } => segments.last().map(String::as_str) == Some("deref"),
+            _ => false,
+        })
+        .expect("caller calls deref");
+    let deref_segments = match &deref_call.kind {
+        OpKind::Call {
+            target: CallTarget::FunctionPath { segments, .. },
+            ..
+        } => segments.clone(),
+        _ => unreachable!("deref call is a FunctionPath"),
+    };
+    let deref = std::rc::Rc::new(deref);
+    let mut call_control = CallControl::new();
+    call_control.register_function_graph(
+        CallPath::from_segments(deref_segments),
+        std::rc::Rc::clone(&deref),
+    );
+    call_control.find_all_graphs_for_tests();
+    assert_eq!(
+        call_control.guess_call_kind(deref_call),
+        CallKind::Regular,
+        "accessor graph is a candidate (`call.py CallControl.graphs_from`)"
+    );
+
+    let config = crate::codewriter::jtransform::GraphTransformConfig::default();
+    let rewritten = crate::codewriter::jtransform::Transformer::new(&config)
+        .with_callcontrol(&mut call_control)
+        .transform(&caller);
+    let rewritten_ops = rewritten
+        .graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations);
+    assert!(
+        rewritten_ops.clone().any(|op| matches!(
+            &op.kind,
+            OpKind::InlineCall { jitcode, .. }
+                if jitcode.name == "deref" || jitcode.name.ends_with("::deref")
+        )),
+        "handle_regular_call must emit inline_call of deref; graph={}",
+        rewritten.graph.dump()
+    );
+    assert!(
+        !rewritten.graph.blocks.iter().flat_map(|block| &block.operations).any(|op| matches!(
+            &op.kind,
+            OpKind::CallResidual {
+                funcptr: crate::model::CallFuncPtr::Target(CallTarget::FunctionPath { segments, .. }),
+                ..
+            } if segments.last().map(String::as_str) == Some("deref")
+        )),
+        "accessor must not residualize; graph={}",
+        rewritten.graph.dump()
     );
 }
 
@@ -16448,6 +17067,116 @@ fn transparent_gc_ptr_wrapper_peels_unless_wrapper_is_gc_class() {
     assert_eq!(peel_transparent_inner(&llbc, &ty), None);
 }
 
+/// A transparent wrapper over a STR/GC pointer is one stored word
+/// (`rordereddict.py` `get_ll_dict`: `entryfields.append(("key", DICTKEY))`).
+/// Flattening it into `key.__pos_0` misses the registered `Entry` row.
+#[test]
+fn transparent_pointer_wrapper_entry_store_keeps_top_level_key() {
+    let mut decls = pointer_handle_decls();
+    decls.push((
+        6,
+        struct_decl(
+            6,
+            ident_path(&["pyre_object", "unicodeobject", "Utf8Str"]),
+            empty_fields(),
+            false,
+        ),
+    ));
+    decls.push((
+        7,
+        struct_decl(
+            7,
+            ident_path(&["fixture", "StrKey"]),
+            raw_ptr_field(6),
+            true,
+        ),
+    ));
+    decls.push((
+        8,
+        struct_decl(8, ident_path(&["fixture", "Pair"]), two_i64_fields(), false),
+    ));
+    let (llbc, wrapper_ty) = load_handle(decls, serde_json::json!([null]), 7);
+    let pair_ty = serde_json::from_value::<TyRef>(serde_json::json!({
+        "Value": [9008, adt_body(8)]
+    }))
+    .expect("pair TyRef parses");
+
+    assert!(
+        matches!(
+            peel_transparent_inner(&llbc, &wrapper_ty),
+            Some(ValueType::Str)
+        ),
+        "transparent *mut Utf8Str wrapper projects to Str"
+    );
+    assert!(
+        super::tyref_by_value_struct_decl(
+            &wrapper_ty,
+            &llbc,
+            no_tombstoned_leaves(),
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            None,
+        )
+        .is_none(),
+        "a transparent wrapper over a STR pointer is that one stored word"
+    );
+    assert!(
+        super::tyref_by_value_struct_decl(
+            &pair_ty,
+            &llbc,
+            no_tombstoned_leaves(),
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            None,
+        )
+        .is_some(),
+        "a non-transparent two-field struct is an inlined struct"
+    );
+}
+
+/// `Option` of a `#[repr(transparent)]` string-pointer wrapper is the
+/// nullable STR (`StringRepr.convert_const(None)`), so match uses
+/// `is_(v, None)` rather than `__discriminant`. A transparent i64
+/// wrapper stays tagged.
+#[test]
+fn option_of_transparent_string_pointer_uses_null_discriminant() {
+    let mut decls = pointer_handle_decls();
+    decls.push((0, option_enum(0)));
+    decls.push((
+        6,
+        struct_decl(
+            6,
+            ident_path(&["pyre_object", "unicodeobject", "Utf8Str"]),
+            empty_fields(),
+            false,
+        ),
+    ));
+    decls.push((
+        7,
+        struct_decl(
+            7,
+            ident_path(&["fixture", "StrKey"]),
+            raw_ptr_field(6),
+            true,
+        ),
+    ));
+    decls.push((
+        8,
+        struct_decl(8, ident_path(&["fixture", "Wrap"]), i64_field(), true),
+    ));
+    let (llbc, _) = load_handle(decls, serde_json::json!([null]), 7);
+    let opt = TyRef::Other(option_adt_node(0, adt_body(7)).into());
+    let opt_wrap = TyRef::Other(option_adt_node(0, adt_body(8)).into());
+    assert!(
+        super::tyref_is_niche_option(&opt, &llbc),
+        "Option of a transparent string-pointer wrapper is the null STR"
+    );
+    assert!(
+        !super::tyref_is_niche_option(&opt_wrap, &llbc),
+        "Option of a transparent i64 wrapper stays tagged"
+    );
+}
+
 /// A by-value store of a `#[repr(transparent)]` GC handle into an
 /// enum-variant payload is one `setfield` of the container field
 /// (`heaptracker.all_fielddescrs` / `Transformer.zero_contents`: a Ptr
@@ -18887,6 +19616,7 @@ fn string_storage_pointer_seeds_the_rpython_string_field_repr() {
             trait_id: Some(1),
             types: vec![serde_json::json!({"TypeVar": {"Bound": [1, 0]}}), pointee],
         }],
+        n_types: 0,
     };
     assert_eq!(
         super::tyref_generic_trait_bound_root(&generic_message, &llbc, Some(&generics),).as_deref(),
@@ -19034,6 +19764,220 @@ fn gcarray_of_set_entry_keeps_objectkey_struct_and_void_value() {
         st._flds.get("f_hash"),
         Some(LowLevelType::Unsigned)
     ));
+}
+
+/// `history.py getkind` of `Ptr` with `TO._gckind == 'raw'` is `'int'`.
+/// An ITEM pointer in a scanned GcArray translates through
+/// `rptr.py` `InteriorPtrRepr`, whose GC wrapper returns by reference.
+#[test]
+fn gcarray_item_raw_ptr_result_uses_interior_repr_and_ref_return() {
+    use crate::codewriter::flatten::{FlatOp, flatten_graph};
+    use crate::codewriter::type_state::ConcreteType;
+    use crate::model::getkind;
+    use crate::translator::rtyper::lltypesystem::lltype::GcKind;
+
+    let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
+    let array_len = serde_json::json!([
+        {"Integer": {"Unsigned": ["Usize", "0"]}},
+        {"Scalar": {"Integer": {"Unsigned": "Usize"}}}
+    ]);
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![
+            type_decl_struct(
+                0,
+                &["fixture", "Cell"],
+                vec![named_copy_field("payload", i64_ty.clone())],
+            ),
+            type_decl_struct(
+                1,
+                &["fixture", "GcCells"],
+                vec![
+                    named_copy_field("length", usize_ty()),
+                    named_copy_field(
+                        "items",
+                        serde_json::json!({"Array": [named_adt(0, vec![]), array_len.clone(), null]}),
+                    ),
+                ],
+            ),
+        ],
+        vec![],
+    );
+    let wrapper_td = llbc.type_by_id(1).expect("GcCells");
+    let mut gc = std::collections::HashSet::new();
+    gc.insert(super::struct_id_for_type_decl(wrapper_td));
+    let empty_flavor = super::no_raw_alloc_flavor();
+    let tomb = no_tombstoned_leaves();
+    let ptr_ty = TyRef::Other(interior_raw_mut(named_adt(0, vec![])).into());
+    let mut reg = crate::front::StructFieldRegistry::default();
+    reg.fields.insert(
+        "GcCells".into(),
+        vec![
+            ("length".into(), "usize".into()),
+            ("items".into(), "[Cell; 0]".into()),
+        ],
+    );
+    reg.fields
+        .insert("Cell".into(), vec![("payload".into(), "i64".into())]);
+    reg.note_declared_gc_name("GcCells");
+
+    assert!(
+        matches!(
+            super::tyref_to_value_type_with(&ptr_ty, &llbc, tomb, &gc, empty_flavor, Some(&reg)),
+            ValueType::Ref(_)
+        ),
+        "a scanned Cell pointer uses InteriorPtrRepr's reference bank"
+    );
+    let wrapper_ptr = TyRef::Other(interior_raw_mut(named_adt(1, vec![])).into());
+    assert!(
+        matches!(
+            super::tyref_to_value_type_with(
+                &wrapper_ptr,
+                &llbc,
+                tomb,
+                &gc,
+                empty_flavor,
+                Some(&reg)
+            ),
+            ValueType::Ref(_)
+        ),
+        "*mut GcCells (GcType wrapper) stays ref"
+    );
+    let token = super::dont_look_inside_return_token(
+        &ptr_ty,
+        &llbc,
+        crate::ErrorCarrierSpec::default(),
+        &gc,
+        empty_flavor,
+        Some(&reg),
+    )
+    .expect("ITEM pointer has a residual token");
+    assert_eq!(
+        token, "ref",
+        "FUNC.RESULT uses InteriorPtrRepr.lowleveltype"
+    );
+    let class_root = super::dont_look_inside_return_class_root(
+        &ptr_ty,
+        &llbc,
+        crate::ErrorCarrierSpec::default(),
+        tomb,
+        &gc,
+        empty_flavor,
+        Some(&reg),
+    );
+    assert!(
+        class_root.is_none(),
+        "Interior carries its parent ARRAY type, got {class_root:?}"
+    );
+    let item_ptr = super::gcarray_item_struct_ptr_lltype(&reg, "Cell").expect("Ptr(Cell)");
+    assert_eq!(getkind(&item_ptr), ConcreteType::Signed);
+    match &item_ptr {
+        crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Ptr(p) => {
+            let crate::translator::rtyper::lltypesystem::lltype::PtrTarget::Struct(st) = &p.TO
+            else {
+                panic!("Ptr(Struct)");
+            };
+            assert_eq!(st._gckind, GcKind::Raw);
+        }
+        other => panic!("expected Ptr, got {other:?}"),
+    }
+
+    let cell_ptr = interior_raw_mut(named_adt(0, vec![]));
+    let caller = interior_caller(
+        "cell_item_ptr",
+        1,
+        vec![cell_ptr.clone()],
+        cell_ptr.clone(),
+        vec![
+            interior_local(0, None, &cell_ptr),
+            interior_local(1, Some("p"), &cell_ptr),
+        ],
+        vec![interior_bb(
+            vec![interior_assign(
+                interior_place(0, &cell_ptr),
+                interior_use(interior_place(1, &cell_ptr)),
+            )],
+            interior_return(),
+        )],
+    );
+    let llbc = llbc_with_types_traits(
+        "fixture",
+        vec![
+            type_decl_struct(
+                0,
+                &["fixture", "Cell"],
+                vec![named_copy_field("payload", i64_ty)],
+            ),
+            type_decl_struct(
+                1,
+                &["fixture", "GcCells"],
+                vec![
+                    named_copy_field("length", usize_ty()),
+                    named_copy_field(
+                        "items",
+                        serde_json::json!({
+                            "Array": [named_adt(0, vec![]), array_len, null]
+                        }),
+                    ),
+                ],
+            ),
+        ],
+        vec![caller],
+        vec![gctype_trait_decl()],
+        vec![gctype_impl_row(1)],
+    );
+    let program = lower_program(&llbc);
+    let graph = program
+        .functions
+        .iter()
+        .find(|f| f.name == "cell_item_ptr")
+        .expect("lower cell_item_ptr")
+        .graph();
+    let param_ty = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .find_map(|op| match &op.kind {
+            OpKind::Input { name, ty, .. } if name == "p" => Some(ty.clone()),
+            _ => None,
+        })
+        .expect("param p");
+    assert!(
+        matches!(param_ty, ValueType::Ref(_)),
+        "CFG input uses InteriorPtrRepr's reference bank, got {param_ty:?}"
+    );
+    let ret = graph
+        .block(graph.returnblock)
+        .inputargs
+        .first()
+        .expect("returnblock inputarg");
+    assert_eq!(
+        crate::model::FunctionGraph::concretetype_of(ret),
+        ConcreteType::GcRef,
+        "Interior keeps the scanned parent alive"
+    );
+    let mut transformed = crate::jtransform::transform_graph(
+        &graph,
+        &crate::jtransform::GraphTransformConfig::default(),
+    )
+    .graph;
+    crate::regalloc::augment_canonical_exceptblock_on_graph(&mut transformed);
+    let mut regallocs = crate::regalloc::perform_all_register_allocations(&transformed);
+    let flat = flatten_graph(&transformed, &mut regallocs);
+    assert!(
+        flat.insns
+            .iter()
+            .any(|op| matches!(op, FlatOp::RefReturn(_))),
+        "flatten emits ref_return, insns={:?}",
+        flat.insns
+    );
+    assert!(
+        flat.insns
+            .iter()
+            .all(|op| !matches!(op, FlatOp::IntReturn(_))),
+        "flatten must not emit int_return, insns={:?}",
+        flat.insns
+    );
 }
 
 #[test]
@@ -19257,6 +20201,28 @@ fn entry_family_holder_instantiation_splits_key_class() {
         ),
         None,
         "an unsubstituted holder is not an instantiation"
+    );
+    let unit = serde_json::json!({"Tuple": []});
+    let with_unit = named_adt(2, vec![u64_ty.clone(), unit]);
+    assert_eq!(
+        super::entry_family_holder_struct_instantiation_suffix(
+            "fixture::Table",
+            adt_of(&with_unit),
+            &llbc,
+            &tomb,
+        )
+        .as_deref(),
+        Some("<u64,()>")
+    );
+    let half_open = named_adt(2, vec![u64_ty.clone(), tvar(1)]);
+    assert_eq!(
+        super::entry_family_holder_struct_instantiation_suffix(
+            "fixture::Table",
+            adt_of(&half_open),
+            &llbc,
+            &tomb,
+        ),
+        None
     );
 }
 
@@ -28978,6 +29944,121 @@ fn fieldless_enum_stays_raw_storage() {
     assert!(
         adt_is_raw_storage(&llbc, 0, no_raw_alloc_flavor()),
         "fieldless enum stays the discriminant integer"
+    );
+}
+
+/// An enum whose variants carry only zero-sized fields is the discriminant
+/// integer, so it has no instance class root for `__cast_instance_intrinsic`.
+#[test]
+fn fieldless_enum_with_zst_payload_has_no_instance_class_root() {
+    let span = || {
+        serde_json::json!({"data": {
+            "file_id": 0,
+            "beg": {"line": 1, "col": 0},
+            "end": {"line": 1, "col": 1}
+        }})
+    };
+    let item_meta = |name: &str| {
+        serde_json::json!({
+            "name": [
+                {"Ident": ["fixture", 0]},
+                {"Ident": [name, 0]}
+            ],
+            "span": span(),
+            "source_text": null,
+            "attr_info": {
+                "attributes": [],
+                "inline": null,
+                "rename": null,
+                "public": true
+            },
+            "is_local": true
+        })
+    };
+    let adt = |def_id: u64, hash: u64| {
+        serde_json::json!({"Value": [hash, {
+            "Adt": {
+                "id": def_id,
+                "generics": {
+                    "regions": [],
+                    "types": [],
+                    "const_generics": [],
+                    "trait_refs": []
+                }
+            }
+        }]})
+    };
+    let field =
+        |ty: serde_json::Value| serde_json::json!({"name": null, "ty": ty, "attr_info": null});
+    let variant = |name: &str, fields: Vec<serde_json::Value>, discriminant: u64| {
+        serde_json::json!({
+            "name": name,
+            "fields": fields,
+            "discriminant": {"Scalar": {"Unsigned": ["U8", discriminant.to_string()]}}
+        })
+    };
+    let layout = |size: u64, field_offsets: Vec<u64>| {
+        serde_json::json!([{
+            "key": "fixture-target",
+            "value": {
+                "size": size,
+                "align": 1,
+                "variant_layouts": [{"field_offsets": field_offsets}],
+                "repr": {"transparent": false}
+            }
+        }])
+    };
+    let unit = serde_json::json!({
+        "def_id": 0,
+        "item_meta": item_meta("DictKeyError"),
+        "kind": {"Struct": []},
+        "layout": layout(0, vec![])
+    });
+    let fieldless = serde_json::json!({
+        "def_id": 1,
+        "item_meta": item_meta("SetUpdateError"),
+        "kind": {"Enum": [
+            variant("Key", vec![field(adt(0, 10))], 0),
+            variant("ChangedSize", vec![], 1)
+        ]},
+        "layout": layout(1, vec![0])
+    });
+    let handle = serde_json::json!({
+        "def_id": 2,
+        "item_meta": item_meta("PyObject"),
+        "kind": {"Struct": []},
+        "layout": layout(8, vec![])
+    });
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [unit, fieldless, handle],
+            "fun_decls": [],
+            "global_decls": [],
+            "trait_decls": [],
+            "trait_impls": []
+        }
+    });
+    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
+    let fieldless_ty = serde_json::from_value::<TyRef>(adt(1, 21)).expect("fieldless TyRef");
+    let handle_ty = serde_json::from_value::<TyRef>(adt(2, 22)).expect("handle TyRef");
+    let tomb = no_tombstoned_leaves();
+    assert!(
+        super::type_decl_is_fieldless_enum(
+            llbc.type_by_id(1).expect("SetUpdateError declaration"),
+            &llbc
+        ),
+        "ZST-payload enum is fieldless"
+    );
+    assert_eq!(
+        super::enum_payload_instance_class_root(&fieldless_ty, &llbc, tomb),
+        None
+    );
+    assert_eq!(
+        super::enum_payload_instance_class_root(&handle_ty, &llbc, tomb).as_deref(),
+        Some("PyObject")
     );
 }
 
