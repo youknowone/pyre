@@ -248,35 +248,66 @@ impl CompileArena {
             .any(|a| InputArgRc::ptr_eq(a, ia))
     }
 
-    /// Sorted `OpRc::as_ptr` view of the keepalive list. Debug audit
-    /// lookup is `binary_search`; `holds_op` stays the linear unit-test
-    /// probe and is not used in the walk.
+    /// Sorted `OpRc::as_ptr` view of the keepalive list of this arena
+    /// and its ancestors (`add_parent`). Debug audit lookup is
+    /// `binary_search`; `holds_op` stays the linear unit-test probe
+    /// and is not used in the walk.
     #[cfg(debug_assertions)]
     pub fn op_ptr_snapshot(&self) -> Vec<*const Op> {
-        let mut v: Vec<*const Op> = self.ops.borrow().iter().map(OpRc::as_ptr).collect();
+        let mut v = Vec::new();
+        let mut visited = Vec::new();
+        self.collect_op_ptrs(&mut v, &mut visited);
         v.sort_unstable();
         v
+    }
+
+    #[cfg(debug_assertions)]
+    fn collect_op_ptrs(&self, out: &mut Vec<*const Op>, visited: &mut Vec<*const CompileArena>) {
+        let me = self as *const CompileArena;
+        if visited.contains(&me) {
+            return;
+        }
+        visited.push(me);
+        out.extend(self.ops.borrow().iter().map(OpRc::as_ptr));
+        for p in self.parents.borrow().iter() {
+            p.collect_op_ptrs(out, visited);
+        }
     }
 
     /// Sorted `InputArgRc::as_ptr` twin of [`Self::op_ptr_snapshot`].
     #[cfg(debug_assertions)]
     pub fn inputarg_ptr_snapshot(&self) -> Vec<*const InputArg> {
-        let mut v: Vec<*const InputArg> = self
-            .inputargs
-            .borrow()
-            .iter()
-            .map(InputArgRc::as_ptr)
-            .collect();
+        let mut v = Vec::new();
+        let mut visited = Vec::new();
+        self.collect_inputarg_ptrs(&mut v, &mut visited);
         v.sort_unstable();
         v
+    }
+
+    #[cfg(debug_assertions)]
+    fn collect_inputarg_ptrs(
+        &self,
+        out: &mut Vec<*const InputArg>,
+        visited: &mut Vec<*const CompileArena>,
+    ) {
+        let me = self as *const CompileArena;
+        if visited.contains(&me) {
+            return;
+        }
+        visited.push(me);
+        out.extend(self.inputargs.borrow().iter().map(InputArgRc::as_ptr));
+        for p in self.parents.borrow().iter() {
+            p.collect_inputarg_ptrs(out, visited);
+        }
     }
 
     /// Walk every optimizer-emitted op's `ResOp._args` / `GuardResOp._fail_args`
     /// / `_forwarded` (`Forwarded::Op` / `Forwarded::InputArg`) plus one hop of
     /// each arg producer's `_forwarded`. A reachable `Op` / `InputArg` box must
-    /// sit in this arena, in `ops`, in `extra_ops` (`OptContext.live_synthetics`),
-    /// or in the `InputArg` boxes bound on `inputargs` (`OptContext.inputargs`).
-    /// `Const` / `Operand::None` are skipped. Lookup is sorted-ptr `binary_search`.
+    /// sit in this arena or an ancestor, in `ops`, in `extra_ops`
+    /// (`OptContext.live_synthetics`), or in the `InputArg` boxes bound on
+    /// `inputargs` (`OptContext.inputargs`). `Const` / `Operand::None` are
+    /// skipped. Lookup is sorted-ptr `binary_search`.
     #[cfg(debug_assertions)]
     pub fn audit_reachable(&self, ops: &[OpRc], extra_ops: &[OpRc], inputargs: &[Operand]) {
         let mut op_snap = self.op_ptr_snapshot();
@@ -784,6 +815,28 @@ mod tests {
             panic_message(three).contains("Rc cycle"),
             "three-arena cycle must mention Rc cycle"
         );
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn audit_reachable_accepts_parent_held_producers() {
+        let parent = CompileArena::new();
+        let child = CompileArena::new();
+        let parent_held = Operand::bound_from_opref_in(OpRef::int_op(1), &parent);
+        let child_op = OpRc::new(Op::new(OpCode::SameAsI, std::slice::from_ref(&parent_held)));
+        child.add_parent(&parent);
+        child.audit_reachable(&[child_op], &[], &[]);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "is not arena-owned")]
+    fn audit_reachable_panics_on_foreign_arena_producer() {
+        let parent = CompileArena::new();
+        let child = CompileArena::new();
+        let parent_held = Operand::bound_from_opref_in(OpRef::int_op(1), &parent);
+        let child_op = OpRc::new(Op::new(OpCode::SameAsI, std::slice::from_ref(&parent_held)));
+        child.audit_reachable(&[child_op], &[], &[]);
     }
 
     #[cfg(any(debug_assertions, feature = "jit-audits"))]
