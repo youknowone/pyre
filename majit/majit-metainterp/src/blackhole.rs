@@ -942,28 +942,34 @@ impl BlackholeInterpreter {
         self.init_register_files_from_runtime_jitcode(jitcode);
         self.reset_position_state(position);
         if crate::bh_debug_enabled() {
-            let code = &self.jitcode.code;
-            let dest = position
-                .checked_sub(1)
-                .and_then(|i| code.get(i).copied())
-                .unwrap_or(0xff);
-            let start = position.saturating_sub(12);
-            let result_kind = self
-                .jitcode
-                .try_body()
-                .and_then(|body| body.resulttypes.as_ref())
-                .and_then(|types| types.get(&position).copied());
-            eprintln!(
-                "[bh-setpos] jitcode={:?} index={:?} position={position} code_len={} num_regs=({},{},{}) dest_byte={dest} resulttypes={result_kind:?} bytes[{start}..{position}]={:?}",
-                self.jitcode.name,
-                self.jitcode.try_index(),
-                self.jitcode.code.len(),
-                self.jitcode.num_regs_i(),
-                self.jitcode.num_regs_r(),
-                self.jitcode.num_regs_f(),
-                code.get(start..position.min(code.len())).unwrap_or(&[]),
-            );
+            self.trace_setposition(position);
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn trace_setposition(&self, position: usize) {
+        let code = &self.jitcode.code;
+        let dest = position
+            .checked_sub(1)
+            .and_then(|i| code.get(i).copied())
+            .unwrap_or(0xff);
+        let start = position.saturating_sub(12);
+        let result_kind = self
+            .jitcode
+            .try_body()
+            .and_then(|body| body.resulttypes.as_ref())
+            .and_then(|types| types.get(&position).copied());
+        eprintln!(
+            "[bh-setpos] jitcode={:?} index={:?} position={position} code_len={} num_regs=({},{},{}) dest_byte={dest} resulttypes={result_kind:?} bytes[{start}..{position}]={:?}",
+            self.jitcode.name,
+            self.jitcode.try_index(),
+            self.jitcode.code.len(),
+            self.jitcode.num_regs_i(),
+            self.jitcode.num_regs_r(),
+            self.jitcode.num_regs_f(),
+            code.get(start..position.min(code.len())).unwrap_or(&[]),
+        );
     }
 
     /// blackhole.py `get_portal_runner(jdindex)`.
@@ -15089,18 +15095,38 @@ fn handler_setlistitem_gc_f(
 /// the opcode: the callee is owned by an `Arc` in this frame's jitcode pool or
 /// in the process-global pool (a back edge's target is kept alive by its
 /// caller), and neither changes while the handler runs.
+///
+/// `blackhole.py` `_get_method` argcode `'j'` is one indexed load
+/// `self.descrs[index]` plus `assert isinstance(value, JitCode)`. An executing
+/// `j` back edge names a callee that is alive: the owning edge in the jitcode
+/// table holds it — the same invariant `RuntimeBhDescr::as_jitcode_exec`
+/// documents. That helper still returns `None` for a dead back edge; this
+/// path does not consult it.
+#[inline(always)]
 fn read_inline_call_jitcode(
     bh: &BlackholeInterpreter,
     code: &[u8],
     p: usize,
 ) -> (usize, *const JitCode, usize) {
     let idx = (code[p] as usize) | ((code[p + 1] as usize) << 8);
-    let jitcode = bh
-        .jitcode
-        .descr_at(idx)
-        .and_then(crate::jitcode::RuntimeBhDescr::as_jitcode_exec)
-        .unwrap_or_else(|| panic!("inline_call: descrs[{idx}] is not a JitCode entry"));
-    (idx, jitcode as *const JitCode, p + 2)
+    let jitcode = match bh.jitcode.descr_at(idx) {
+        Some(jitcode::RuntimeBhDescr::JitCode(arc)) => std::sync::Arc::as_ptr(arc),
+        Some(jitcode::RuntimeBhDescr::JitCodeBackEdge(weak)) => {
+            debug_assert!(
+                weak.strong_count() != 0,
+                "executing j back edge names a live callee; the owning edge in the jitcode table holds it",
+            );
+            weak.as_ptr()
+        }
+        _ => read_inline_call_jitcode_not_jitcode(idx),
+    };
+    (idx, jitcode, p + 2)
+}
+
+#[cold]
+#[inline(never)]
+fn read_inline_call_jitcode_not_jitcode(idx: usize) -> *const JitCode {
+    panic!("inline_call: descrs[{idx}] is not a JitCode entry");
 }
 
 /// Whether `fnaddr` is a `symbolic_fnaddr_for_path` hash rather than a real
