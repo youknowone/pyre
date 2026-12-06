@@ -423,6 +423,9 @@ pub(in crate::front::mir) struct DiscCombinatorSite {
     /// Receiver is a one-word niche `Option` (nullable pointer). Its tag is
     /// a null test, and the `Some` payload is the pointer itself.
     pub(in crate::front::mir) recv_niche: bool,
+    /// Receiver TyRef when it is a GC-inline `Option<Vec<_>>` whose tag is
+    /// the cap niche (`tyref_is_option_of_inline_vec`).
+    pub(in crate::front::mir) recv_ty: Option<TyRef>,
     /// Receiver is `Option<NonZero*>`: `None` is 0 and `Some` is the integer
     /// itself (`rint.py` `IntegerRepr.rtype_bool`).
     pub(in crate::front::mir) scalar_niche: bool,
@@ -1637,14 +1640,27 @@ pub(crate) fn emit_aggregate_value(
     }
 }
 
+#[cfg(test)]
 pub(in crate::front::mir) fn rewire_disc_combinator_sites(
     graph: &mut FunctionGraph,
     sites: &[DiscCombinatorSite],
     spec: crate::ErrorCarrierSpec<'_>,
 ) -> usize {
+    let mut unused = Vec::new();
+    rewire_disc_combinator_sites_into(graph, sites, spec, &mut unused)
+}
+
+pub(in crate::front::mir) fn rewire_disc_combinator_sites_into(
+    graph: &mut FunctionGraph,
+    sites: &[DiscCombinatorSite],
+    spec: crate::ErrorCarrierSpec<'_>,
+    native_header_tag_sites: &mut Vec<(Variable, TyRef)>,
+) -> usize {
     let rewritten = sites
         .iter()
-        .filter(|site| rewire_one_disc_combinator(graph, site, spec).is_ok())
+        .filter(|site| {
+            rewire_one_disc_combinator(graph, site, spec, native_header_tag_sites).is_ok()
+        })
         .count();
     crate::front::result_exc::split_trailing_ops_off_canraise_blocks(graph);
     rewritten
@@ -1654,12 +1670,23 @@ pub(in crate::front::mir) fn rewire_one_disc_combinator(
     graph: &mut FunctionGraph,
     site: &DiscCombinatorSite,
     spec: crate::ErrorCarrierSpec<'_>,
+    native_header_tag_sites: &mut Vec<(Variable, TyRef)>,
 ) -> Result<(), String> {
     match site.kind {
         DiscCombinator::ResultIsOk | DiscCombinator::ResultIsErr => {
             rewire_result_is_ok_err(graph, site)
         }
-        _ => rewire_disc_combinator_diamond(graph, site, spec),
+        _ => rewire_disc_combinator_diamond(graph, site, spec, native_header_tag_sites),
+    }
+}
+
+fn record_inline_vec_option_tag(
+    site: &DiscCombinatorSite,
+    disc: &Variable,
+    sink: &mut Vec<(Variable, TyRef)>,
+) {
+    if let Some(ty) = &site.recv_ty {
+        sink.push((disc.clone(), clone_tyref(ty)));
     }
 }
 
@@ -1855,6 +1882,7 @@ pub(in crate::front::mir) fn rewire_disc_combinator_diamond(
     graph: &mut FunctionGraph,
     site: &DiscCombinatorSite,
     spec: crate::ErrorCarrierSpec<'_>,
+    native_header_tag_sites: &mut Vec<(Variable, TyRef)>,
 ) -> Result<(), String> {
     let name = graph.name.clone();
     let method = site.kind.method_name();
@@ -1865,7 +1893,17 @@ pub(in crate::front::mir) fn rewire_disc_combinator_diamond(
         .ok_or_else(|| format!("{name}: {method} missing receiver"))?;
     let extra = args.get(1).cloned();
     if site.kind == DiscCombinator::OptionFilter {
-        return rewire_option_filter_diamond(graph, site, a, ci, recv, extra, flow_result, &name);
+        return rewire_option_filter_diamond(
+            graph,
+            site,
+            a,
+            ci,
+            recv,
+            extra,
+            flow_result,
+            &name,
+            native_header_tag_sites,
+        );
     }
     let exception_lowered = matches!(graph.blocks[a].exitswitch, Some(ExitSwitch::LastException));
     let [exit] = graph.blocks[a].exits.as_slice() else {
@@ -2008,6 +2046,7 @@ pub(in crate::front::mir) fn rewire_disc_combinator_diamond(
     // (`emit_option_recv_tag`). Result combinators fall through to
     // `__discriminant`.
     let disc = emit_option_recv_tag(graph, a_id, recv, site);
+    record_inline_vec_option_tag(site, &disc, native_header_tag_sites);
     if then_is_tag1 {
         graph.set_branch(a_id, disc, then_bb, then_sources, else_bb, else_sources);
     } else {
@@ -2026,6 +2065,7 @@ pub(in crate::front::mir) fn rewire_option_filter_diamond(
     extra: Option<Variable>,
     flow_result: Variable,
     name: &str,
+    native_header_tag_sites: &mut Vec<(Variable, TyRef)>,
 ) -> Result<(), String> {
     use crate::front::option_variant::emit_narrow;
     use crate::front::option_variant::{
@@ -2174,6 +2214,7 @@ pub(in crate::front::mir) fn rewire_option_filter_diamond(
         graph.blocks[a].operations.remove(ci);
     }
     let disc = emit_option_recv_tag(graph, a_id, recv, site);
+    record_inline_vec_option_tag(site, &disc, native_header_tag_sites);
     graph.set_branch(a_id, disc, some_bb, some_sources, none_bb, none_sources);
     Ok(())
 }

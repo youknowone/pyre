@@ -459,8 +459,13 @@ fn stored_scoped_result(payload_ty: ValueType) -> super::StoredScopedResult {
 }
 
 fn rewire_one_site(graph: &mut FunctionGraph, site: super::DiscCombinatorSite) {
-    super::rewire_one_disc_combinator(graph, &site, crate::ErrorCarrierSpec::default())
-        .unwrap_or_else(|err| panic!("{err}"));
+    super::rewire_one_disc_combinator(
+        graph,
+        &site,
+        crate::ErrorCarrierSpec::default(),
+        &mut Vec::new(),
+    )
+    .unwrap_or_else(|err| panic!("{err}"));
     crate::front::result_exc::split_trailing_ops_off_canraise_blocks(graph);
 }
 
@@ -1210,6 +1215,7 @@ fn option_ok_or_else_does_not_carry_reminted_call_identity() {
         &mut graph,
         &option_ok_or_else_site(payload),
         crate::ErrorCarrierSpec::default(),
+        &mut Vec::new(),
     )
     .expect_err("reminted-away identity is a dangling non-removed exit arg");
     assert!(
@@ -1256,6 +1262,7 @@ fn option_ok_or_else_declines_dangling_non_removed_exit_arg() {
         &mut graph,
         &option_ok_or_else_site(call_result),
         crate::ErrorCarrierSpec::default(),
+        &mut Vec::new(),
     )
     .expect_err("dangling non-removed exit arg must decline");
     assert!(

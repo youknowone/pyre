@@ -5705,6 +5705,18 @@ pub(in crate::front::mir) fn tuple_element_field_value_type(
     raw_alloc_flavor_structs: &std::collections::HashSet<String>,
     struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
 ) -> ValueType {
+    // `Option<Vec<one-word>>` is a boxed GCREF item (`rtuple.py`
+    // `TUPLE_TYPE`), not the named-field FLAG_UNSIGNED overlay
+    // (`rrustvec.rs rust_vec_lltype`). The place may be `&Option<Vec>`
+    // (`positional_field_type`); peel the same shared borrow
+    // `option_nonzero_word_kind_inner` peels before classifying the word.
+    if option_of_rust_vec_including_shared_borrow(place_ty, llbc)
+        || element_ty
+            .as_ref()
+            .is_some_and(|ty| option_of_rust_vec_including_shared_borrow(ty, llbc))
+    {
+        return ValueType::Ref(None);
+    }
     if let Some(ccharp) = raw_u8_ccharp_bank(place_ty, llbc).or_else(|| {
         element_ty
             .as_ref()
@@ -8359,6 +8371,14 @@ pub(in crate::front::mir) fn tyref_to_attr_value_type_for_struct_field(
         return ValueType::Unknown;
     }
     if type_decl_is_closure_env(owner) {
+        // A borrowed or raw-pointer Vec capture is one pointer to a list
+        // instance (`model.py` `SomeList`); `history.py` `getkind` banks a
+        // raw pointer as int only after rtyping.
+        if tyref_rust_vec_item_kind(ty, llbc).is_some()
+            && tyref_inline_rust_vec_item_kind(ty, llbc).is_none()
+        {
+            return ValueType::Ref(None);
+        }
         if let Some(peeled) =
             tyref_shared_borrow_primitive_value(ty, llbc, struct_fields).or_else(|| {
                 tyref_is_borrowed_transparent_scalar(
@@ -10856,6 +10876,11 @@ fn adt_node_name_path(node: &serde_json::Value, llbc: &Llbc) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Top-level `alloc::vec::Vec` Adt. Does not peel `Ref`.
+fn type_node_is_alloc_vec(node: &serde_json::Value, llbc: &Llbc) -> bool {
+    adt_node_name_path(node, llbc).as_deref() == Some("alloc::vec::Vec")
+}
+
 /// `majit_gc::hook_cell::FnPtrCell<F>` — a `global_hook!` cell. Keyed on
 /// the ADT path, never on the static's name.
 pub(in crate::front::mir) fn tyref_is_fnptrcell(ty: &TyRef, llbc: &Llbc) -> bool {
@@ -11661,6 +11686,13 @@ fn type_node_is_rustc_pointer_niche(node: &serde_json::Value, llbc: &Llbc) -> bo
         if type_node_raw_ptr_pointee(stripped, llbc).is_some() {
             return true;
         }
+        // `&Vec<_>` is one nullable header address. Do not wait on the
+        // Vec TypeDecl layout: an Opaque / unconcrete size would fall
+        // through, `strip_ty_wrappers` would peel `Ref`, and the Vec
+        // arm below would treat a borrowed payload as by-value.
+        if type_node_is_alloc_vec(stripped, llbc) {
+            return true;
+        }
         if let Some(def_id) = adt_node_def_id(stripped)
             && llbc.type_by_id(def_id).is_some_and(|td| {
                 let target = std::env::var("TARGET").unwrap_or_default();
@@ -11684,9 +11716,9 @@ fn type_node_is_rustc_pointer_niche(node: &serde_json::Value, llbc: &Llbc) -> bo
         .map(|td| td.item_meta.name_path_str())
     {
         Some("core::ptr::non_null::NonNull") => true,
-        Some("alloc::vec::Vec") => {
-            tyref_rust_vec_item_kind(&TyRef::Other(stripped.clone().into()), llbc).is_none()
-        }
+        // Same `Option<Vec<T>>` payload as `tyref_is_niche_option`: not a
+        // one-word pointer niche.
+        Some("alloc::vec::Vec") => false,
         _ => false,
     }
 }
@@ -15061,14 +15093,11 @@ pub(in crate::front::mir) fn tyref_is_niche_option(ty: &TyRef, llbc: &Llbc) -> b
     if tyref_is_option_of_object_pointer_slice(ty, llbc) {
         return true;
     }
-    // A `Vec` of one-word items is the header address, never null
-    // (`RustVecRepr`). Charon's `Option<Vec<T>>` layout may still be
-    // a pointer niche (the source `Unique` word); the translated
-    // Option keeps its tag so the payload stays `Int` for
-    // `ll_vec_length` / `gcarray_from_pyobject_vec`.
-    if crate::front::result_exc::tyref_option_payload(ty, llbc)
-        .is_some_and(|payload| tyref_rust_vec_item_kind(&payload, llbc).is_some())
-    {
+    // By-value `Option<Vec<T>>` is the three-word header niched on
+    // `cap` (`tyref_is_option_of_inline_vec`). `tyref_rust_vec_item_kind`
+    // peels `Ref`, so it must not veto `Option<&Vec<_>>` — that stays
+    // the one-word pointer niche (`is_null` disc).
+    if tyref_is_option_of_inline_vec(ty, llbc) {
         return false;
     }
     // Instantiated `Option<T>` whose Charon layout occupies one
@@ -15179,6 +15208,13 @@ pub(in crate::front::mir) fn tyref_is_niche_option(ty: &TyRef, llbc: &Llbc) -> b
         if type_node_raw_ptr_pointee(stripped, llbc).is_some() {
             return true;
         }
+        // `&Vec<_>` is one nullable header address, not the inline
+        // three-word `Option<Vec<_>>` header. A missing Vec layout
+        // must not fall through to the by-value `Vec => false` arm
+        // after `strip_ty_wrappers` peels `Ref`.
+        if type_node_is_alloc_vec(stripped, llbc) {
+            return true;
+        }
         if let Some(def_id) = adt_node_def_id(stripped)
             && llbc.type_by_id(def_id).is_some_and(|td| {
                 let target = std::env::var("TARGET").unwrap_or_default();
@@ -15278,19 +15314,13 @@ pub(in crate::front::mir) fn tyref_is_niche_option(ty: &TyRef, llbc: &Llbc) -> b
     let payload_path = llbc
         .type_by_id(def_id)
         .map(|td| td.item_meta.name_path_str());
-    // PyPy TextIOWrapper.pending_bytes is `None` or an ordinary RPython
-    // list (`interp_textio.py:_writeflush`). Rust's `Vec<T>` is a
-    // three-word source spelling, but the front translates it to the same
-    // one-pointer `SomeList`; retaining Rust's enum tag after that
-    // projection manufactures an attribute no RPython object has.
-    // A `Vec` of one-word items is instead the address of its raw
-    // `{ptr, len, cap}` header, which is never null, so its `Option`
-    // keeps the tagged aggregate.
+    // A GC-inline `Option<Vec<T>>` is the three-word Vec header niched on
+    // `cap` (`vec_layout::option_none_cap_niche`) for every `T`, read as
+    // an interior header (`rptr.py` `InteriorPtrRepr`) by
+    // `finish_gc_header_views`, never a one-word nullable list pointer.
     match payload_path {
         Some("core::ptr::non_null::NonNull") => true,
-        Some("alloc::vec::Vec") => {
-            tyref_rust_vec_item_kind(&TyRef::Other(payload.clone().into()), llbc).is_none()
-        }
+        Some("alloc::vec::Vec") => false,
         _ => false,
     }
 }
@@ -19399,6 +19429,23 @@ pub(in crate::front::mir) fn tyref_to_field_layout_string_with(
     }
     if let Some(spelling) = one_word_handle_field_spelling(ty, llbc, no_tombstoned_leaves()) {
         return spelling;
+    }
+    // `Cell<T>` stores its payload inline with no header, so the field's
+    // lltype is the payload's (`Signed`, `Bool`, `Ptr(..)`). Spell the
+    // instantiated generic argument, not the TypeDecl's unbound template
+    // field. `UnsafeCell` keeps its wrapper spelling, which
+    // `field_row_struct_identity` reads.
+    if tyref_is_std_cell(ty, llbc) {
+        if let Some(inner) = tyref_adt_generics_type_arg(ty, 0, llbc) {
+            return tyref_to_field_layout_string_with(
+                &inner,
+                llbc,
+                gc_struct_ids,
+                raw_alloc_flavor_structs,
+                ambiguous_leaves,
+                struct_fields,
+            );
+        }
     }
     // An atomic wrapper is layout-transparent over its inner scalar, and the
     // typed side already models a field of one as that inner value

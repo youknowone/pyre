@@ -6340,13 +6340,42 @@ fn is_known_by_value_struct(
         || type_name.starts_with("Arc<")
         || type_name.starts_with("Rc<")
         || crate::vec_layout::field_layout_is_inline_vec(type_name)
-        || type_name.starts_with("Option<")
+        || crate::front::result_exc::option_spelling_payload(type_name).is_some()
         || type_name == "String"
         || atomic_wrapper_leaf(type_name, &HashSet::new()).is_some()
     {
         return false;
     }
     known_structs.contains(type_name) || majit_ir::descr::positional_shape_id(type_name).is_some()
+}
+
+/// Leaf spellings this registry dual-published as a qualified copy of the
+/// same STRUCT (`derive_program_metadata` clones the field rows onto the
+/// leaf and the `module::Leaf` key). `consider_struct` keys on that STRUCT;
+/// the leaf alias is not a second identity.
+fn dual_published_leaf_aliases(
+    registry: &crate::front::semantic::StructFieldRegistry,
+) -> std::collections::HashSet<String> {
+    let fields = &registry.fields;
+    let mut aliases = std::collections::HashSet::new();
+    for (key, rows) in fields {
+        let Some((_, leaf)) = key.rsplit_once("::") else {
+            continue;
+        };
+        // `heaptracker.py all_fielddescrs` follows lltype STRUCT identity.
+        // Equal layouts alone do not make two declarations aliases.
+        let same_identity = match (
+            registry.class_identity.get(key).and_then(Option::as_ref),
+            registry.class_identity.get(leaf).and_then(Option::as_ref),
+        ) {
+            (Some(qualified), Some(bare)) => qualified.id == bare.id,
+            _ => false,
+        };
+        if same_identity && fields.get(leaf).is_some_and(|leaf_rows| leaf_rows == rows) {
+            aliases.insert(leaf.to_string());
+        }
+    }
+    aliases
 }
 
 /// Balanced `<…>` with no unsubstituted `??` — a `get_ll_dict` DICTENTRY
@@ -9770,15 +9799,20 @@ impl CallControl {
     /// [`crate::front::mir::is_flattened_storage_leaf`] names.
     fn by_value_embedding_leaves(&self, owner: &str, path: &str) -> Vec<(String, String)> {
         let rows = self.by_value_embedders.get_or_init(|| {
+            // Dual-publish clones the same field rows under the leaf and a
+            // qualified spelling. `consider_struct` keys on the STRUCT;
+            // skip the leaf only when this registry records the same
+            // declaration and field rows under the qualified key. A process-global
+            // `canonical_struct_name` rewrite is not a second key here:
+            // another module's `other::W_ListObject` shares the leaf and
+            // is a different identity.
+            let dual_published_leaves = dual_published_leaf_aliases(&self.struct_fields);
             let mut rows: Vec<(String, String, String)> = (&self.struct_fields.fields)
                 .into_iter()
                 .filter(|(outer, _)| {
-                    // Dual-publish also stores a leaf alias; `consider_struct`
-                    // keys on the STRUCT, which `canonical_struct_name` is.
-                    majit_ir::descr::canonical_struct_name(outer).as_str() == outer.as_str()
+                    outer.contains("::") || !dual_published_leaves.contains(outer.as_str())
                 })
                 .flat_map(|(outer, fields)| {
-                    let outer = majit_ir::descr::canonical_struct_name(outer);
                     fields
                         .iter()
                         .filter(|row| self.is_known_struct(&row.ty))
@@ -12233,11 +12267,14 @@ impl CallControl {
                     resolved_path,
                     ..
                 } => {
-                    if function_path_matches {
+                    // `call_op_callees` already resolved this op to `from`.
+                    // `default_specialize` replaces `funcobj.graph` with the
+                    // specialized copy; stamp the whole CallPath so emit
+                    // `graphs_from` / `guess_call_kind` read that graph even
+                    // when harvest `segments` were not an alias of `from`.
+                    if function_path_matches || resolved_matches {
                         *segments = to.segments.clone();
                         *specialization = to.specialization;
-                    }
-                    if function_path_matches || resolved_matches {
                         *resolved_path = Some(to.clone());
                     }
                 }
@@ -13221,7 +13258,8 @@ impl CallControl {
             // target is a candidate, the same check BFS applies to an
             // indirect-call callee.
             for path in &fastfunc_2 {
-                let look_inside = match self.function_graphs.get(path) {
+                let path = self.function_graphs.canonical_path(path);
+                let look_inside = match self.function_graphs.get(&path) {
                     Some(graph_ref) => policy.look_inside_graph(&graph_ref),
                     None => false,
                 };
@@ -16198,8 +16236,16 @@ impl CallControl {
                         .then_with(|| a.segments.cmp(&b.segments))
                 })
                 .expect("address bucket holds at least one alias");
-            result.push(pick);
+            // The family names that object the way `get_jitcode` keys it.
+            result.push(self.function_graphs.canonical_path(&pick));
         }
+        // The family is put in path order: the jitcode numbering that follows
+        // from it is then the same for every build of one tree.
+        result.sort_by(|a, b| {
+            a.display_name()
+                .cmp(&b.display_name())
+                .then_with(|| a.segments.cmp(&b.segments))
+        });
         result
     }
 
@@ -21120,6 +21166,29 @@ pub(crate) fn type_str_leaf_is_void_zst(type_str: &str) -> bool {
     crate::front::result_exc::type_spelling_is_uninhabited(type_str) || leaf == "??scalar"
 }
 
+/// Native `Option<Vec<T>>` of a one-word item: the Vec header itself, with
+/// the Option tag in the cap niche (`vec_header_layout`). `Option<`,
+/// `option::Option<`, and `core::option::Option<` peel the same way.
+/// Spelling intern matches a bare `Vec` (`rust_vec_item_kind_for_spelling`);
+/// `get_type_flag_known` uses this recognizer so the field is FLAG_UNSIGNED.
+/// A borrow or raw pointer of that Option is FLAG_POINTER (`rtuple.py`
+/// `TUPLE_TYPE`); `option_spelling_payload` peels `&option::Option<…>`.
+fn option_of_one_word_inline_vec_spelling(type_str: &str) -> bool {
+    let type_str = type_str.trim();
+    if type_str.starts_with('&') || type_str.starts_with('*') {
+        return false;
+    }
+    let Some(payload) = crate::front::result_exc::option_spelling_payload(type_str) else {
+        return false;
+    };
+    crate::vec_layout::field_layout_is_inline_vec(payload)
+        && majit_ir::rvec::rust_vec_item_kind_for_spelling(
+            payload,
+            crate::layout::target_word_size(),
+        )
+        .is_some()
+}
+
 /// descr.py get_type_flag: a Ptr whose immediate target `TO._gckind == 'raw'`
 /// is FLAG_UNSIGNED (int-banked, word size), regardless of what the target
 /// contains. A Rust pointer's gckind comes from the pointee type's
@@ -21296,7 +21365,8 @@ pub(crate) fn get_type_flag_known(
         // raw Ptr is FLAG_UNSIGNED. Qualified
         // `core::option::Option<Vec<…>>` misses the `Option<` prefix the
         // same way `core::option::Option<*mut T>` did, and must not fall
-        // through to FLAG_STRUCT of the host 24-byte niche.
+        // through to FLAG_STRUCT of the host 24-byte niche. A borrow of
+        // that Option stays FLAG_POINTER (`rtuple.py` `TUPLE_TYPE`).
         s if majit_ir::rvec::option_of_rust_vec_item_kind_for_spelling(
             s,
             crate::layout::target_word_size(),
@@ -21385,7 +21455,12 @@ pub(crate) fn get_type_flag_known(
         {
             return None;
         }
-        // RPython: isinstance(TYPE, lltype.Ptr) and TYPE.TO._gckind == 'gc' → FLAG_POINTER
+        // descr.py get_type_flag: FLAG_POINTER only when TYPE is Ptr and
+        // TYPE.TO._gckind == 'gc'. `Option<T>` is that one-word GCREF when
+        // T is a GC reference (`Option<NonNull<..>>` of a GC type).
+        // `Option<Vec<one-word>>` is the native header
+        // (`rust_vec_item_kind_for_spelling`); a borrow of that Option
+        // stays FLAG_POINTER (`rtuple.py` `TUPLE_TYPE`).
         // Fat `Box<[T]>` / `Box<str>` already took the STRUCT arm;
         // `Box<dyn _>` already took the FLAG_POINTER fat-dyn arm. This
         // arm is the thin `Box<T>` word.
@@ -21393,7 +21468,6 @@ pub(crate) fn get_type_flag_known(
             || s.starts_with("Box<")
             || s.starts_with("Arc<")
             || s.starts_with("Rc<")
-            || s.starts_with("Option<")
             || s == "String" =>
         {
             (
@@ -21402,6 +21476,30 @@ pub(crate) fn get_type_flag_known(
                 crate::layout::target_word_size(),
             )
         }
+        // `Option<Vec<one-word>>` is the native Vec header with the Option tag in
+        // the cap niche: an integer word, not a GC pointer.
+        s if option_of_one_word_inline_vec_spelling(s) => (
+            ArrayFlag::Unsigned,
+            majit_ir::value::Type::Int,
+            crate::layout::target_word_size(),
+        ),
+        // `Option<&[T]>`-style fat payloads keep the native window: the
+        // Option tag lives in a niche of the header. `Option<Vec<ObjectRef>>`
+        // is the one-word GCREF overlay, not the three-word Vec intern.
+        s if let Some(payload) = crate::front::result_exc::option_spelling_payload(s)
+            && crate::fat_ptr_layout::spelling_is_fat_ptr(payload)
+            && let Some(flag) = get_type_flag_known(payload, raw_alloc_flavor_structs) =>
+        {
+            flag
+        }
+        // Any other `Option<T>` field holds the materialized enum object: one GCREF
+        // word (`rtuple.py` `TupleRepr` stores each item's lowtype; the Option object
+        // keeps its own tag/payload leaves).
+        s if crate::front::result_exc::option_spelling_payload(s).is_some() => (
+            ArrayFlag::Pointer,
+            majit_ir::value::Type::Ref,
+            crate::layout::target_word_size(),
+        ),
         // Unresized list of str (`FixedSizeListRepr`): one
         // `Ptr(GcArray(GCREF))` word (`externalvsinternal` wraps
         // `Ptr(STR)`). `HighLevelOp.convertvar` stores that pointer.
@@ -21519,8 +21617,9 @@ fn unknown_type_flag(
 ///
 /// A scalar or pointer aligns to its size. `[T; N]` aligns as `T`.
 /// `Vec<T>` is three word fields (pointer, length, capacity), so it
-/// aligns to one word. Any other non-power-of-two size is an aggregate
-/// whose fields are not in hand: that fails instead of assuming a word.
+/// aligns to one word. `Option<Vec<_>>` is that same header. Any other
+/// non-power-of-two size is an aggregate whose fields are not in hand:
+/// that fails instead of assuming a word.
 pub(crate) fn type_align(type_str: &str, raw_alloc_flavor_structs: &HashSet<String>) -> usize {
     if let Some((elem, len)) = crate::front::mir::shaped_array_parts(type_str) {
         return if len == 0 {
@@ -21538,6 +21637,12 @@ pub(crate) fn type_align(type_str: &str, raw_alloc_flavor_structs: &HashSet<Stri
         || crate::fat_ptr_layout::spelling_is_fat_ptr(type_str)
         || crate::front::result_exc::option_of_thin_raw_ptr_spelling(type_str)
         || crate::front::result_exc::option_of_word_integer_spelling(type_str)
+    {
+        return crate::layout::target_word_size();
+    }
+    if let Some(payload) = crate::front::result_exc::option_spelling_payload(type_str)
+        && (crate::vec_layout::field_layout_is_inline_vec(payload)
+            || crate::fat_ptr_layout::spelling_is_fat_ptr(payload))
     {
         return crate::layout::target_word_size();
     }
@@ -25423,6 +25528,130 @@ mod tests {
         assert_eq!(layout.fields[1].offset, 2 * word);
     }
 
+    /// `Option<Vec<one-word>>` is the native header, same as a bare
+    /// `Vec` (`rust_vec_item_kind_for_spelling`): UNSIGNED int word, not
+    /// FLAG_POINTER. `Option<*mut PyObject>` is the tagged two-word host
+    /// Option (`option_of_thin_raw_ptr_spelling`). A borrow of
+    /// `Option<Vec<one-word>>` is FLAG_POINTER (`rtuple.py` `TUPLE_TYPE`).
+    #[test]
+    fn get_type_flag_option_of_one_word_vec_is_int_word() {
+        use majit_ir::descr::ArrayFlag;
+
+        let word = crate::layout::target_word_size();
+        for spelling in [
+            "Option<Vec<*mut u8>>",
+            "option::Option<Vec<*mut PyObject>>",
+            "core::option::Option<Vec<PyObjectRef>>",
+            "Option<Vec<PyObjectRef>>",
+        ] {
+            assert!(
+                option_of_one_word_inline_vec_spelling(spelling),
+                "{spelling}"
+            );
+            let (flag, ty, size) = get_type_flag(spelling, &HashSet::new());
+            assert_eq!(size, word, "{spelling}");
+            assert_eq!(flag, ArrayFlag::Unsigned, "{spelling}");
+            assert_eq!(ty, majit_ir::value::Type::Int, "{spelling}");
+        }
+        let (flag, ty, size) = get_type_flag("Option<*mut PyObject>", &HashSet::new());
+        assert_eq!(size, 2 * word);
+        assert_eq!(flag, ArrayFlag::Struct);
+        assert_eq!(ty, majit_ir::value::Type::Int);
+        let (flag, ty, size) =
+            get_type_flag("&option::Option<Vec<*mut PyObject>>", &HashSet::new());
+        assert_eq!(size, word);
+        assert_eq!(flag, ArrayFlag::Pointer);
+        assert_eq!(ty, majit_ir::value::Type::Ref);
+        let mut known = HashSet::new();
+        known.insert("option::Option<Vec<*mut u8>>".to_string());
+        assert!(!is_known_by_value_struct(
+            &known,
+            "option::Option<Vec<*mut u8>>"
+        ));
+    }
+
+    /// A materialized `Option<f64>` field is one GCREF word
+    /// (`rtuple.py` `TupleRepr` item lowtype), not FLAG_FLOAT.
+    #[test]
+    fn get_type_flag_option_of_float_is_gcref_word() {
+        use majit_ir::descr::ArrayFlag;
+
+        let word = crate::layout::target_word_size();
+        let (flag, ty, size) = get_type_flag("Option<f64>", &HashSet::new());
+        assert_eq!(size, word);
+        assert_eq!(flag, ArrayFlag::Pointer);
+        assert_eq!(ty, majit_ir::value::Type::Ref);
+    }
+
+    /// A Tuple of `Option<Vec<one-word>>` is the native headers
+    /// (`rust_vec_item_kind_for_spelling`), not a `GcStruct` of GCREFs.
+    /// `heaptracker.gc_fielddescrs` therefore does not list those slots.
+    #[test]
+    fn from_type_strings_option_vec_tuple_is_gc() {
+        use crate::translator::rtyper::lltypesystem::lltype::GcKind;
+        use majit_ir::descr::ArrayFlag;
+
+        let empty = HashSet::new();
+        let sizes = std::collections::HashMap::new();
+        let aligns = std::collections::HashMap::new();
+        let ranks = std::collections::HashMap::new();
+        let nested = std::collections::HashMap::new();
+        let layout = StructLayout::from_type_strings(
+            &[
+                (
+                    "__pos_0".into(),
+                    "option::Option<Vec<*mut PyObject>>".into(),
+                ),
+                (
+                    "__pos_1".into(),
+                    "option::Option<Vec<*mut PyObject>>".into(),
+                ),
+            ],
+            &empty,
+            &sizes,
+            &aligns,
+            &ranks,
+            &empty,
+            &nested,
+        );
+        assert_eq!(layout.gckind, GcKind::Raw);
+        assert!(!layout.holds_gc_pointer());
+        assert_eq!(layout.fields[0].flag, ArrayFlag::Unsigned);
+        assert_eq!(layout.fields[0].field_type, majit_ir::value::Type::Int);
+        assert_eq!(layout.fields[1].flag, ArrayFlag::Unsigned);
+    }
+
+    /// A Tuple of materialized `Option<f64>` objects is a `GcStruct` of
+    /// GCREFs (`rtuple.py` `TupleRepr`).
+    #[test]
+    fn from_type_strings_option_float_pair_is_gc() {
+        use crate::translator::rtyper::lltypesystem::lltype::GcKind;
+        use majit_ir::descr::ArrayFlag;
+
+        let empty = HashSet::new();
+        let sizes = std::collections::HashMap::new();
+        let aligns = std::collections::HashMap::new();
+        let ranks = std::collections::HashMap::new();
+        let nested = std::collections::HashMap::new();
+        let layout = StructLayout::from_type_strings(
+            &[
+                ("__pos_0".into(), "Option<f64>".into()),
+                ("__pos_1".into(), "Option<f64>".into()),
+            ],
+            &empty,
+            &sizes,
+            &aligns,
+            &ranks,
+            &empty,
+            &nested,
+        );
+        assert_eq!(layout.gckind, GcKind::Gc);
+        assert_eq!(layout.fields[0].flag, ArrayFlag::Pointer);
+        assert_eq!(layout.fields[0].field_type, majit_ir::value::Type::Ref);
+        assert_eq!(layout.fields[1].flag, ArrayFlag::Pointer);
+        assert_eq!(layout.fields[1].field_type, majit_ir::value::Type::Ref);
+    }
+
     /// An rtyper `tuple2` of a GC pointer and a Signed is two words,
     /// `item0` at 0 and `item1` at the word. `TupleRepr` / `symbolic.get_field_token`
     /// size the STRUCT from the item lltypes; the spelling is that layout.
@@ -26036,6 +26265,51 @@ mod tests {
         let has_keywords = field("has_keywords");
         assert_eq!(has_keywords.offset, 72);
         assert_eq!(layout.size, 80);
+    }
+
+    /// Exact span of a niched `Option<Vec>` is 24 bytes. Intern stays the
+    /// UNSIGNED int word (`rust_vec_item_kind_for_spelling`), not
+    /// FLAG_STRUCT 24. Cap-word Int loads restore UNSIGNED in
+    /// `fielddescrof`; `vec_part` Buf/Len name the other words.
+    #[test]
+    fn apply_exact_layout_keeps_option_of_inline_vec_at_pointer_word() {
+        use majit_ir::descr::ArrayFlag;
+
+        let word = crate::layout::target_word_size();
+        let rows = [(
+            "keyword_names_w".into(),
+            "option::Option<Vec<*mut PyObject>>".into(),
+        )];
+        let empty_known = std::collections::HashSet::new();
+        let empty_sizes = std::collections::HashMap::new();
+        let mut layout = StructLayout::from_type_strings(
+            &rows,
+            &empty_known,
+            &empty_sizes,
+            &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+            &HashSet::new(),
+            &std::collections::HashMap::new(),
+        );
+        layout.apply_exact_layout(
+            &rows,
+            &crate::front::semantic::ExactFieldMap::from_offsets(std::collections::HashMap::from(
+                [("keyword_names_w".to_string(), 8u64)],
+            )),
+            Some(8 + 3 * word as u64),
+            &empty_known,
+            &empty_sizes,
+            &std::collections::HashMap::new(),
+            &HashSet::new(),
+        );
+        let field = layout
+            .fields
+            .iter()
+            .find(|field| field.name == "keyword_names_w")
+            .expect("keyword_names_w");
+        assert_eq!(field.flag, ArrayFlag::Unsigned);
+        assert_eq!(field.field_type, majit_ir::value::Type::Int);
+        assert_eq!(field.size, word);
     }
 
     /// `char` is `lltype.UniChar`: unsigned, int-banked, 4 bytes.
@@ -30949,6 +31223,108 @@ mod tests {
             .filter_map(call_op_target_path)
             .collect();
         assert_eq!(targets, vec![access_directly_path(&leaf_path)]);
+    }
+
+    /// Harvest template-leaf spelling with `resolved_path` naming a spec
+    /// graph that is not an alias of that leaf. `default_specialize`
+    /// selects the spec graph's AccessDirect copy. Emit follows the
+    /// op's target and does not re-specialize a wiped Regular spelling.
+    #[test]
+    fn spec_resolved_template_spelling_uses_access_directly_copy() {
+        let mut cc = CallControl::new();
+        let spec =
+            CallPath::from_segments(["shared_opcode", "opcode_build_list__spec_PyFrame_deadbeef"]);
+        let template = CallPath::from_segments(["shared_opcode", "opcode_build_list"]);
+        let mut callee = FunctionGraph::new("opcode_build_list__spec_PyFrame_deadbeef");
+        let cp = callee.alloc_value_var();
+        callee.block_mut(callee.startblock).inputargs.push(cp);
+        cc.register_function_graph(spec.clone(), callee);
+
+        let caller_path = CallPath::from_segments(["caller"]);
+        let mut caller = FunctionGraph::new("caller");
+        let entry = caller.startblock;
+        let frame = caller.alloc_value_var();
+        let hinted = caller.alloc_value_var();
+        caller.block_mut(entry).operations.push(SpaceOperation {
+            result: Some(hinted.clone()),
+            kind: OpKind::Call {
+                target: CallTarget::function_path(["hint_access_directly"]),
+                args: crate::model::call_args([frame]),
+                result_ty: ValueType::Ref(None),
+            },
+        });
+        caller.block_mut(entry).operations.push(SpaceOperation {
+            result: None,
+            kind: OpKind::Call {
+                target: CallTarget::FunctionPath {
+                    segments: template.segments.clone(),
+                    resolved_path: Some(spec.clone()),
+                    fun_decl_id: None,
+                    specialization: GraphSpecialization::Regular,
+                    is_closure_body: false,
+                },
+                args: crate::model::call_args([hinted]),
+                result_ty: ValueType::Void,
+            },
+        });
+        cc.register_function_graph(caller_path.clone(), caller);
+
+        let mut policy = crate::policy::DefaultJitPolicy::new();
+        cc.find_helper_graphs(&mut policy, &[caller_path.clone()]);
+
+        let ad = access_directly_path(&spec);
+        assert!(
+            cc.is_candidate(&ad),
+            "BFS must reach the spec graph's AccessDirect copy"
+        );
+        assert!(
+            !cc.is_candidate(&spec),
+            "Regular spec graph is not a portal-reachable candidate"
+        );
+        assert!(!cc.function_graphs().contains_key(&template));
+
+        let caller = cc.function_graphs().get(&caller_path).expect("caller");
+        let targets: Vec<_> = caller.blocks[0]
+            .operations
+            .iter()
+            .filter_map(call_op_target_path)
+            .collect();
+        assert!(
+            targets.contains(&ad),
+            "retarget must name the spec AccessDirect copy: {targets:?}"
+        );
+
+        let mut lost = FunctionGraph::clone(&caller);
+        let lost_op = lost.blocks[0]
+            .operations
+            .iter_mut()
+            .find_map(|op| match &mut op.kind {
+                OpKind::Call {
+                    target:
+                        CallTarget::FunctionPath {
+                            segments,
+                            specialization,
+                            resolved_path,
+                            ..
+                        },
+                    ..
+                } if resolved_path.as_ref() == Some(&ad)
+                    || *specialization == GraphSpecialization::AccessDirect
+                    || segments == &ad.segments =>
+                {
+                    *resolved_path = None;
+                    *specialization = GraphSpecialization::Regular;
+                    *segments = spec.segments.clone();
+                    Some(op.clone())
+                }
+                _ => None,
+            })
+            .expect("AccessDirect call to wipe");
+        assert_eq!(
+            cc.guess_call_kind(&lost_op),
+            CallKind::Residual,
+            "Regular spec spelling is not a candidate"
+        );
     }
 
     /// `fn id(f) { hint_access_directly(f) }` returns a flagged value, so
@@ -36713,6 +37089,31 @@ mod tests {
         let family_path = cc.builtin_wrapper_indirect_graphs()[0].clone();
         assert_eq!(family_path, harvest);
         assert!(!cc.builtin_wrapper_indirect_graphs().contains(&identity));
+
+        let shell = cc.get_jitcode(&identity);
+        assert!(
+            cc.jitcodes()
+                .get(&family_path)
+                .is_some_and(|got| std::sync::Arc::ptr_eq(got, &shell)),
+            "family member must be the jitcodes harvest key"
+        );
+    }
+
+    /// The fastfunc_2 PBC family names the graph object (`canonical_path`).
+    #[test]
+    fn builtin_fastfunc_2_family_names_the_canonical_graph() {
+        let mut cc = CallControl::new();
+        let harvest = CallPath::from_segments(["mod", "__majit_fastfunc_2_f"]);
+        let identity = CallPath::from_segments(["crate", "mod", "__majit_fastfunc_2_f"]);
+        cc.register_function_graph(identity.clone(), FunctionGraph::new("__majit_fastfunc_2_f"));
+        cc.function_graphs_mut()
+            .share_path(harvest.clone(), &identity);
+        cc.function_graphs_mut().mark_canonical_path(&harvest);
+        cc.register_function_fnaddr(identity.clone(), 0x1000);
+
+        let family_path = cc.builtin_fastfunc_2_indirect_graphs()[0].clone();
+        assert_eq!(family_path, harvest);
+        assert!(!cc.builtin_fastfunc_2_indirect_graphs().contains(&identity));
 
         let shell = cc.get_jitcode(&identity);
         assert!(
@@ -45678,6 +46079,176 @@ mod tests {
             !write_fields(&effects).contains(&other_dotted),
             "a same-leaf STRUCT in another module is not this owner's dotted leaf"
         );
+    }
+
+    /// A process-global origin rewrite of the GC owner's leaf is not a
+    /// dual-publish alias in this CallControl. `canonical_struct_name`
+    /// would spell `other::W_ListObject`; that key is absent here, so
+    /// the registered leaf still names `int_items.len`.
+    #[test]
+    fn readwrite_nested_struct_field_keeps_owner_leaf_under_foreign_origin() {
+        let _origins = crate::test_support::register_struct_origins_serialized(
+            std::collections::HashMap::from([("W_ListObject".to_string(), "other".to_string())]),
+        );
+        let mut cc = CallControl::new();
+        let mut cache = AnalysisCache::default();
+        let mut fields = crate::front::StructFieldRegistry::default();
+        fields.fields.insert(
+            "IntArray".to_string(),
+            vec![
+                ("block".to_string(), "*mut u8".to_string()),
+                ("len".to_string(), "usize".to_string()),
+            ],
+        );
+        fields.fields.insert(
+            "W_ListObject".to_string(),
+            vec![
+                ("strategy".to_string(), "usize".to_string()),
+                ("int_items".to_string(), "IntArray".to_string()),
+            ],
+        );
+        cc.set_struct_fields(fields);
+        cc.set_known_struct_names(["IntArray".to_string()].into_iter().collect());
+        let list = Some("W_ListObject".to_string());
+        rw_register(&mut cc, "set_len", vec![rw_write_field("IntArray", "len")]);
+        let effects = rw_of(&cc, &mut cache, "set_len");
+        let own = cc
+            .descr_indices
+            .field_index(&Some("IntArray".to_string()), "len");
+        let len = cc.descr_indices.field_index(&list, "int_items.len");
+        assert_eq!(write_fields(&effects), vec![own, len]);
+    }
+
+    /// `other::W_ListObject` in this registry is a different STRUCT from
+    /// the leaf, even when `canonical_struct_name("W_ListObject")` rewrites
+    /// to that qualified spelling. Dual-publish skips a leaf only when the
+    /// qualified copy has the same field rows.
+    #[test]
+    fn readwrite_method_on_embedded_struct_keeps_owner_leaf_under_foreign_origin() {
+        let _origins = crate::test_support::register_struct_origins_serialized(
+            std::collections::HashMap::from([("W_ListObject".to_string(), "other".to_string())]),
+        );
+        let mut cc = CallControl::new();
+        let mut cache = AnalysisCache::default();
+        let mut fields = crate::front::StructFieldRegistry::default();
+        fields.fields.insert(
+            "int_array::IntArray".to_string(),
+            vec![
+                ("block".to_string(), "*mut u8".to_string()),
+                ("len".to_string(), "usize".to_string()),
+            ],
+        );
+        fields.fields.insert(
+            "W_ListObject".to_string(),
+            vec![
+                ("strategy".to_string(), "usize".to_string()),
+                ("int_items".to_string(), "int_array::IntArray".to_string()),
+            ],
+        );
+        fields.fields.insert(
+            "other::IntArray".to_string(),
+            vec![
+                ("block".to_string(), "*mut u8".to_string()),
+                ("len".to_string(), "usize".to_string()),
+            ],
+        );
+        fields.fields.insert(
+            "other::W_ListObject".to_string(),
+            vec![
+                ("strategy".to_string(), "usize".to_string()),
+                ("int_items".to_string(), "other::IntArray".to_string()),
+            ],
+        );
+        cc.set_struct_fields(fields);
+        cc.set_known_struct_names(
+            [
+                "int_array::IntArray".to_string(),
+                "other::IntArray".to_string(),
+            ]
+            .into_iter()
+            .collect(),
+        );
+
+        let registered = CallPath::for_impl_method("int_array::IntArray", "set_len");
+        let mut set_len = FunctionGraph::new("set_len");
+        let entry = set_len.startblock;
+        let write = rw_write_field("int_array::IntArray", "len");
+        if let OpKind::FieldWrite { base, .. } = &write {
+            set_len.push_inputarg_var(entry, base.clone());
+        }
+        set_len.push_op_var(entry, write, false);
+        cc.register_function_graph(registered.clone(), set_len);
+
+        let mut helper = FunctionGraph::new("ll_set_len");
+        let entry = helper.startblock;
+        helper.push_op_var(
+            entry,
+            OpKind::Call {
+                target: CallTarget::method("set_len", Some("int_array::IntArray".into()))
+                    .with_resolved_path(registered),
+                args: Vec::new(),
+                result_ty: ValueType::Void,
+            },
+            false,
+        );
+        cc.register_function_graph(CallPath::from_segments(["ll_set_len"]), helper);
+
+        let effects = rw_of(&cc, &mut cache, "ll_set_len");
+        let list = Some("W_ListObject".to_string());
+        let dotted = cc.descr_indices.field_index(&list, "int_items.len");
+        assert!(
+            write_fields(&effects).contains(&dotted),
+            "Method set_len write of IntArray.len is W_ListObject.int_items.len"
+        );
+        let other = Some("other::W_ListObject".to_string());
+        let other_dotted = cc.descr_indices.field_index(&other, "int_items.len");
+        assert!(
+            !write_fields(&effects).contains(&other_dotted),
+            "a same-leaf STRUCT in another module is not this owner's dotted leaf"
+        );
+    }
+
+    /// Two declarations may have identical fields; `all_fielddescrs`
+    /// follows STRUCT identity, so both embedders still receive the effect.
+    #[test]
+    fn readwrite_equal_layout_distinct_declarations_keep_both_embedders() {
+        let _origins = crate::test_support::register_struct_origins_serialized(
+            std::collections::HashMap::new(),
+        );
+        let mut cc = CallControl::new();
+        let mut cache = AnalysisCache::default();
+        let mut fields = crate::front::StructFieldRegistry::default();
+        fields.fields.insert(
+            "IntArray".to_string(),
+            vec![("len".to_string(), "usize".to_string())],
+        );
+        for owner in ["W_ListObject", "other::W_ListObject"] {
+            fields.fields.insert(
+                owner.to_string(),
+                vec![("int_items".to_string(), "IntArray".to_string())],
+            );
+            fields.class_identity.insert(
+                owner.to_string(),
+                Some(crate::front::semantic::ClassIdentity::new(
+                    majit_ir::descr::StructId::from_canonical(owner),
+                    owner,
+                    crate::front::semantic::LayoutKind::ObjectHeaded,
+                )),
+            );
+        }
+        cc.set_struct_fields(fields);
+        cc.set_known_struct_names(["IntArray".to_string()].into_iter().collect());
+        rw_register(&mut cc, "set_len", vec![rw_write_field("IntArray", "len")]);
+        let effects = rw_of(&cc, &mut cache, "set_len");
+        for owner in ["W_ListObject", "other::W_ListObject"] {
+            let dotted = cc
+                .descr_indices
+                .field_index(&Some(owner.to_string()), "int_items.len");
+            assert!(
+                write_fields(&effects).contains(&dotted),
+                "missing {owner}.int_items.len"
+            );
+        }
     }
 
     /// Every graph a walk enters keeps its set in `_analyzed_calls`; a

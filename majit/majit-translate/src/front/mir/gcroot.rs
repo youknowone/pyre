@@ -1214,6 +1214,10 @@ impl<'a> Lowering<'a> {
             &option_owner,
             none_vsid.or(some_vsid),
         );
+        if tyref_is_option_of_inline_vec(&option_ty, self.llbc) {
+            self.native_header_tag_sites
+                .push((disc.clone(), clone_tyref(&option_ty)));
+        }
         let null_cast = self.option_niche_null_cast(&call.dest.ty);
         self.close_call_diamond(
             mir_bb,

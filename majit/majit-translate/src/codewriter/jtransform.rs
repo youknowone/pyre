@@ -7891,18 +7891,23 @@ impl<'a> Transformer<'a> {
                     graph_name,
                     graph,
                 ),
-            // Mixed i+r `eq`/`ne`: the front's unified BinOp. A falsy
+            // Mixed i+r `eq`/`ne`/`is_`: the front's unified BinOp. A falsy
             // operand is `_rewrite_equality` on `ptr_eq` / `ptr_ne`
             // (`ptr_iszero` / `ptr_nonzero`), then `_rewrite_cmp_ptrs`.
             // Coercing the Ref through `cast_ptr_to_int` would keep that
             // llop live as a fused `int_eq`, which `prune_dead_phis`
             // cannot drop (`CanRemove` still sees the use).
+            //
+            // `rtype_is_` is `ptr_eq` (`rmodel.py`); mixed `is_` is the
+            // same `_rewrite_equality` path as `eq`. Leaving `is_` for
+            // the assembler prefixes `int_is_/ir>i`, which blackhole
+            // cannot dispatch.
             OpKind::BinOp {
                 op: binop_name,
                 lhs,
                 rhs,
                 result_ty,
-            } if (binop_name == "eq" || binop_name == "ne")
+            } if matches!(binop_name.as_str(), "eq" | "ne" | "is_")
                 && (self.get_value_kind_var(lhs) == 'r' || self.get_value_kind_var(rhs) == 'r') =>
             {
                 if is_renamed_falsy_constant(graph, lhs, &self.aliases, &self.renamings_constants)
@@ -7913,16 +7918,9 @@ impl<'a> Transformer<'a> {
                         &self.renamings_constants,
                     )
                 {
-                    let unary_name = if binop_name == "eq" {
-                        "ptr_iszero"
-                    } else {
-                        "ptr_nonzero"
-                    };
-                    let binop_llop = if binop_name == "eq" {
-                        "ptr_eq"
-                    } else {
-                        "ptr_ne"
-                    };
+                    let eq = binop_name != "ne";
+                    let unary_name = if eq { "ptr_iszero" } else { "ptr_nonzero" };
+                    let binop_llop = if eq { "ptr_eq" } else { "ptr_ne" };
                     let after_eq = self
                         .rewrite_equality(graph, op, lhs, rhs, binop_llop, unary_name, result_ty);
                     self.rewrite_cmp_ptrs(after_eq)
@@ -7930,10 +7928,14 @@ impl<'a> Transformer<'a> {
                     let (lhs_coerced, mut ops) = self.coerce_operand_to_int(graph, lhs);
                     let (rhs_coerced, rhs_ops) = self.coerce_operand_to_int(graph, rhs);
                     ops.extend(rhs_ops);
+                    // `is_` of two ints is `_rewrite_nongc_ptrs` `int_eq`;
+                    // keep the rtyped `eq`/`ne` name so the assembler
+                    // cannot prefix leftover `is_` into `int_is_/ii>i`.
+                    let cmp = if binop_name == "ne" { "ne" } else { "eq" };
                     ops.push(SpaceOperation {
                         result: op.result.clone(),
                         kind: OpKind::BinOp {
-                            op: binop_name.clone(),
+                            op: cmp.into(),
                             lhs: lhs_coerced,
                             rhs: rhs_coerced,
                             result_ty: result_ty.clone(),
@@ -11547,6 +11549,139 @@ impl<'a> Transformer<'a> {
                 return RewriteResult::Replace(Vec::new());
             }
         }
+        // Native-vec `Option<Vec<T>>` is the header word (`None` = 0)
+        // (`rrustvec.rs rust_vec_lltype`; optional `header & mask`).
+        // Charon `Rvalue::Discriminant` is still `FieldRead("__discriminant")`.
+        // A load at offset 0 of that word is address 0 for None.
+        // `rnone.py rtype_is_None` of a nullable Ptr is `ptr_nonzero`;
+        // `push_niche_is_some` is the same 0/1 Option tag.
+        if let OpKind::FieldRead { base, .. } = &op.kind
+            && field.name == "__discriminant"
+            && field.owner_root.as_deref().is_some_and(|owner| {
+                majit_ir::rvec::option_of_rust_vec_item_kind_for_spelling(
+                    owner,
+                    crate::layout::target_word_size(),
+                )
+                .is_some()
+            })
+        {
+            let base = resolve_alias(base, &self.aliases);
+            if let Some(kind) =
+                renamed_constant_of(graph, &base, &self.aliases, &self.renamings_constants)
+                && !matches!(kind, ConstKind::Other)
+            {
+                if let Some(result) = &op.result {
+                    let zero = none_switch_zero_like_constant(graph, result)
+                        .unwrap_or_else(|| zero_like_for_disc_result(result));
+                    let c = if kind.is_falsy() || kind.is_null_ref() {
+                        zero
+                    } else {
+                        one_like_matching_zero(&zero)
+                    };
+                    stamp_switch_constant_type(result, &c);
+                    return RewriteResult::Constant(c);
+                }
+                return RewriteResult::Replace(Vec::new());
+            }
+            self.stamp_value_kind(
+                graph,
+                op.result.clone(),
+                crate::codewriter::type_state::ConcreteType::Signed,
+            );
+            if let Some(result) = &op.result {
+                result.set_concretetype(Some(
+                    crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Signed,
+                ));
+            }
+            let opname = if self.get_value_kind_var(&base) == 'r' {
+                "ptr_nonzero"
+            } else {
+                "int_is_true"
+            };
+            self.notes.push(GraphTransformNote {
+                function: graph_name.to_string(),
+                detail: format!(
+                    "rewrite: getfield(__discriminant) → {opname} of native-vec Option header"
+                ),
+            });
+            return RewriteResult::Replace(vec![SpaceOperation {
+                result: op.result.clone(),
+                kind: OpKind::UnaryOp {
+                    op: opname.into(),
+                    operand: base,
+                    result_ty: ValueType::Int,
+                },
+            }]);
+        }
+        // Native-vec `Option<Vec<T>>` Some payload is the header word.
+        // `rnone.py rtype_is_None` / `rclass.py InstanceRepr.null_instance`:
+        // an Option of a Ptr is the nullable Ptr; the Some payload IS the
+        // same value. Host explicit-sum-shell `__pos_0` sits at offset 8;
+        // a load there of a header address reads `VEC_PTR_WORD` (dangling
+        // 8 for empty Vec) and `rewrite_native_vec_store` then `raw_load`s
+        // that dangling pointer as a new header.
+        if let OpKind::FieldRead { base, .. } = &op.kind
+            && (field.name == "__pos_0" || field.name == "_0")
+            && field.owner_root.as_deref().is_some_and(|owner| {
+                majit_ir::rvec::option_of_rust_vec_item_kind_for_spelling(
+                    owner,
+                    crate::layout::target_word_size(),
+                )
+                .is_some()
+            })
+            && matches!(
+                field.vec_part,
+                None | Some(crate::model::VecFieldPart::Cap)
+                    | Some(crate::model::VecFieldPart::Buf)
+                    | Some(crate::model::VecFieldPart::Len)
+            )
+        {
+            let base = resolve_alias(base, &self.aliases);
+            if let Some(part) = field.vec_part {
+                let word = crate::layout::target_word_size();
+                let index = match part {
+                    crate::model::VecFieldPart::Cap => majit_ir::rvec::VEC_CAP_WORD,
+                    crate::model::VecFieldPart::Buf => majit_ir::rvec::VEC_PTR_WORD,
+                    crate::model::VecFieldPart::Len => majit_ir::rvec::VEC_LEN_WORD,
+                    crate::model::VecFieldPart::FatData
+                    | crate::model::VecFieldPart::FatLen
+                    | crate::model::VecFieldPart::FatMeta
+                    | crate::model::VecFieldPart::FatVtable
+                    | crate::model::VecFieldPart::HostNicheWord => {
+                        unreachable!("Option Some payload rewrite is gated to Cap/Buf/Len")
+                    }
+                };
+                let offset = majit_ir::rvec::vec_word_offset(index, word);
+                let mut word_field = Self::native_vec_word(field, 0, offset);
+                word_field.vec_part = None;
+                self.stamp_value_kind(
+                    graph,
+                    op.result.clone(),
+                    crate::codewriter::type_state::ConcreteType::Signed,
+                );
+                self.notes.push(GraphTransformNote {
+                    function: graph_name.to_string(),
+                    detail: format!(
+                        "rewrite: getfield(Some.__pos_0.{part:?}) → header word at {offset}"
+                    ),
+                });
+                return RewriteResult::Replace(vec![SpaceOperation {
+                    result: op.result.clone(),
+                    kind: OpKind::FieldRead {
+                        base,
+                        field: word_field,
+                        ty: ValueType::Unsigned,
+                        pure: false,
+                    },
+                }]);
+            }
+            self.notes.push(GraphTransformNote {
+                function: graph_name.to_string(),
+                detail: "rewrite: getfield(Some.__pos_0) → identity of native-vec Option header"
+                    .into(),
+            });
+            return RewriteResult::Identity(base);
+        }
         // Host-niche string-option Discriminant: the flow graph is
         // `getattr` + `is None` (`SomeString`). Load the first word as
         // Int so assemble emits `getfield_raw_i` / `_pure` with an
@@ -11744,6 +11879,32 @@ impl<'a> Transformer<'a> {
         // Leaving it as `getfield` asks the assembler for `getfield_raw_r`,
         // which `rewrite_op_getfield` refuses. A GC container keeps the
         // value read; an interior pointer there is the refusal above.
+        //
+        // Field-only `InteriorPtrRepr` (`rptr.py` `numitemoffsets == 0`,
+        // `lowleveltype = parentptrtype`): a GC `Vec` / `Option<Vec>`
+        // header is the in-object words. A whole-field Ref getfield would
+        // intern the niched cap word as GCREF (`None` is `usize::MAX`)
+        // and later `getfield_gc_i` would use that sentinel as a base.
+        // Cap/Buf/Len already name the words; this result is the parent.
+        // `Option::Some.__pos_0` is the tagged JIT-local payload, not the
+        // in-parent header (`views.rs` `is_gc_parent_inline_vec_field`).
+        if field.owner_declared_gc == Some(true)
+            && field.inline_vec
+            && field.vec_part.is_none()
+            && !field.taken_by_address
+            && matches!(ty, ValueType::Ref(_))
+            && !field.owner_root.as_deref().is_some_and(|owner| {
+                owner.rsplit("::").next() == Some("Some")
+                    && (owner.contains("option::Option")
+                        || owner.contains("::Option")
+                        || owner.contains("Option<"))
+            })
+        {
+            let OpKind::FieldRead { base, .. } = &op.kind else {
+                unreachable!("rewrite_op_getfield called on non-FieldRead op")
+            };
+            return RewriteResult::Identity(base.clone());
+        }
         let cc = self.callcontrol.as_deref();
         let word_offset = if inline_aggregate_offset(field, cc).is_none() {
             inline_struct_field_offset(field, cc)
@@ -12865,16 +13026,14 @@ impl<'a> Transformer<'a> {
         base: &crate::flowspace::model::Variable,
         graph_name: &str,
     ) -> RewriteResult {
+        let base = resolve_alias(base, &self.aliases);
         let Some(VableArrayVar {
             vable_base,
             array_index: arr_idx,
             itemsize,
             is_signed,
             owner,
-        }) = self
-            .vable_array_vars
-            .get(&resolve_alias(base, &self.aliases))
-            .cloned()
+        }) = self.vable_array_vars.get(&base).cloned()
         else {
             // `rewrite_op_getarraysize` asserts `_gckind == 'gc'` then
             // emits `arraylen_gc`. Stamp that from the operand, the same
@@ -12895,7 +13054,7 @@ impl<'a> Transformer<'a> {
             {
                 array = Some(from_ct);
             }
-            let gckind = self.array_gckind_from_base(base, source_gckind);
+            let gckind = self.array_gckind_from_base(&base, source_gckind);
             if gckind != source_gckind || array != had_array {
                 return RewriteResult::Replace(vec![SpaceOperation {
                     result: op.result.clone(),
@@ -14631,7 +14790,7 @@ impl<'a> Transformer<'a> {
         }
         // RPython: guess_call_kind(op) → dispatch to handle_*_call;
         if self.callcontrol.is_some() {
-            let kind = self.callcontrol.as_mut().unwrap().guess_call_kind(op);
+            let kind = self.callcontrol.as_ref().unwrap().guess_call_kind(op);
             return match kind {
                 crate::call::CallKind::Regular => {
                     // RPython call.py:230: the call result must have the same
@@ -17685,8 +17844,12 @@ impl<'a> Transformer<'a> {
         // qualified key (in `call.rs`) and leaves the shell body-less in
         // `drain_pending_graphs`.
         let (jitcode, callee_return_kind) = if let Some(cc) = self.callcontrol.as_mut() {
+            // `jtransform.py handle_regular_call`: `get_jitcode(targetgraph)`
+            // where `targetgraph` is `graphs_from` / `funcobj.graph`.
             let path = cc
-                .target_to_path(target)
+                .graphs_from(op)
+                .and_then(|graphs| graphs.into_iter().next())
+                .or_else(|| cc.target_to_path(target))
                 .unwrap_or_else(|| target_to_call_path(target));
             let jitcode = cc.get_jitcode(&path);
             let return_kind = Self::known_inline_callee_return_kind(&jitcode);
@@ -20794,6 +20957,18 @@ fn zero_like_for_disc_result(
         Some(LowLevelType::Unsigned | LowLevelType::UnsignedLongLong) => ConstValue::UInt(0),
         Some(LowLevelType::Bool) => ConstValue::Bool(false),
         _ => ConstValue::Int(0),
+    };
+    crate::flowspace::model::Constant::new(value)
+}
+
+fn one_like_matching_zero(
+    zero: &crate::flowspace::model::Constant,
+) -> crate::flowspace::model::Constant {
+    use crate::flowspace::model::ConstValue;
+    let value = match &zero.value {
+        ConstValue::UInt(_) => ConstValue::UInt(1),
+        ConstValue::Bool(_) => ConstValue::Bool(true),
+        _ => ConstValue::Int(1),
     };
     crate::flowspace::model::Constant::new(value)
 }
@@ -27137,7 +27312,7 @@ mod tests {
                         base: tags,
                         field: FieldDescriptor::new("buf", Some("alloc::vec::Vec".into()))
                             .with_vec_part(VecFieldPart::Buf),
-                        ty: ValueType::Ref(None),
+                        ty: ValueType::Int,
                         pure: false,
                     },
                     true,
@@ -41690,6 +41865,227 @@ mod tests {
         assert_eq!(entry_block.exits.len(), 2);
     }
 
+    /// Native-vec `Option<Vec<T>>` is the header word (`None` = 0).
+    /// `Rvalue::Discriminant` is still `FieldRead("__discriminant")`;
+    /// rewrite it to a null test (`rnone.py rtype_is_None` /
+    /// `push_niche_is_some`), not `getfield_raw_i` at offset 0.
+    #[test]
+    fn an_option_vec_discriminant_is_a_null_test_of_the_header_word() {
+        use crate::model::FieldDescriptor;
+
+        let mut graph = FunctionGraph::new("option_vec_disc");
+        let entry = graph.startblock;
+        let header =
+            graph.alloc_value_var_with_type(crate::codewriter::type_state::ConcreteType::Signed);
+        graph.push_inputarg_var(entry, header.clone());
+        let disc = graph
+            .push_op_var(
+                entry,
+                OpKind::FieldRead {
+                    base: header.clone(),
+                    field: FieldDescriptor::new(
+                        "__discriminant",
+                        Some("option::Option<Vec<GCREF>>".into()),
+                    )
+                    .with_owner_declared_gc(Some(false)),
+                    ty: ValueType::Int,
+                    pure: true,
+                },
+                true,
+            )
+            .expect("discriminant FieldRead");
+        graph.set_return(entry, Some(disc));
+
+        let result = transform_graph(&graph, &GraphTransformConfig::default());
+        let entry_block = result.graph.block(entry);
+        let has_null_test = entry_block.operations.iter().any(|op| {
+            matches!(
+                &op.kind,
+                OpKind::UnaryOp { op, operand, .. }
+                    if (op == "int_is_true" || op == "ptr_nonzero") && operand == &header
+            )
+        });
+        assert!(
+            has_null_test,
+            "Option<Vec> discriminant must be a null test of the header word: {:?}",
+            entry_block.operations
+        );
+        assert!(
+            entry_block.operations.iter().all(|op| !matches!(
+                &op.kind,
+                OpKind::FieldRead { field, .. } if field.name == "__discriminant"
+            )),
+            "must not emit getfield_raw_i of __discriminant: {:?}",
+            entry_block.operations
+        );
+    }
+
+    /// Native-vec `Option<Vec<T>>` is the header word (`None` = 0).
+    /// `Some.__pos_0` is that same word (`rnone.py` / `rclass.py`
+    /// none-or-instance: the non-None payload IS the nullable Ptr).
+    /// A host-shell load at offset 8 reads `VEC_PTR_WORD` of the header.
+    #[test]
+    fn an_option_vec_some_payload_pos0_is_identity_of_the_header_word() {
+        use crate::model::FieldDescriptor;
+
+        let mut graph = FunctionGraph::new("option_vec_pos0");
+        let entry = graph.startblock;
+        let header =
+            graph.alloc_value_var_with_type(crate::codewriter::type_state::ConcreteType::Signed);
+        graph.push_inputarg_var(entry, header.clone());
+        let payload = graph
+            .push_op_var(
+                entry,
+                OpKind::FieldRead {
+                    base: header.clone(),
+                    field: FieldDescriptor::new(
+                        "__pos_0",
+                        Some("core::option::Option<Vec<*mut PyObject>>::Some".into()),
+                    )
+                    .with_owner_declared_gc(Some(false)),
+                    ty: ValueType::Unsigned,
+                    pure: false,
+                },
+                true,
+            )
+            .expect("Some.__pos_0 FieldRead");
+        graph.set_return(entry, Some(payload.clone()));
+
+        let result = transform_graph(&graph, &GraphTransformConfig::default());
+        let entry_block = result.graph.block(entry);
+        assert!(
+            entry_block.operations.iter().all(|op| !matches!(
+                &op.kind,
+                OpKind::FieldRead { field, .. } if field.name == "__pos_0" && field.vec_part.is_none()
+            )),
+            "must not emit getfield_raw_i of Some.__pos_0: {:?}",
+            entry_block.operations
+        );
+        let ret = result
+            .graph
+            .block(entry)
+            .exits
+            .first()
+            .and_then(|l| l.args.first());
+        assert!(
+            ret.is_some_and(|arg| match arg {
+                crate::model::LinkArg::Value(v) => v == &header,
+                _ => false,
+            }),
+            "Some.__pos_0 must be the header word itself: {:?}",
+            result.graph.block(entry)
+        );
+    }
+
+    /// Nested `Some.__pos_0.len` is `VEC_LEN_WORD` of the header (offset 16),
+    /// not the host-shell slot at 24 (`fielddescrof` host offset 8 + len 16).
+    #[test]
+    fn an_option_vec_some_payload_pos0_len_reads_vec_len_word_of_the_header() {
+        use crate::model::{FieldDescriptor, VecFieldPart};
+
+        let mut graph = FunctionGraph::new("option_vec_pos0_len");
+        let entry = graph.startblock;
+        let header =
+            graph.alloc_value_var_with_type(crate::codewriter::type_state::ConcreteType::Signed);
+        graph.push_inputarg_var(entry, header.clone());
+        let len = graph
+            .push_op_var(
+                entry,
+                OpKind::FieldRead {
+                    base: header.clone(),
+                    field: FieldDescriptor::new(
+                        "__pos_0",
+                        Some("core::option::Option<Vec<*mut PyObject>>::Some".into()),
+                    )
+                    .with_owner_declared_gc(Some(false))
+                    .with_vec_part(VecFieldPart::Len),
+                    ty: ValueType::Int,
+                    pure: false,
+                },
+                true,
+            )
+            .expect("Some.__pos_0.len FieldRead");
+        graph.set_return(entry, Some(len));
+
+        let result = transform_graph(&graph, &GraphTransformConfig::default());
+        let entry_block = result.graph.block(entry);
+        let word = crate::layout::target_word_size();
+        let want = majit_ir::rvec::vec_word_offset(majit_ir::rvec::VEC_LEN_WORD, word);
+        let got = entry_block.operations.iter().find_map(|op| match &op.kind {
+            OpKind::FieldRead { field, base, .. }
+                if base == &header && field.vec_part.is_none() =>
+            {
+                field.scalar_word.map(|w| w.offset)
+            }
+            _ => None,
+        });
+        assert_eq!(
+            got,
+            Some(want),
+            "Some.__pos_0.len must read header word at {want}, not host 24: {:?}",
+            entry_block.operations
+        );
+    }
+
+    /// Nested `Some.__pos_0` buffer word is `VEC_PTR_WORD` (offset 8 of the
+    /// header), which is the dangling 8 of an empty Vec — still a header
+    /// field, never a `raw_load` of that dangling pointer as a new base.
+    #[test]
+    fn an_option_vec_some_payload_pos0_buf_reads_vec_ptr_word_of_the_header() {
+        use crate::model::{FieldDescriptor, VecFieldPart};
+
+        let mut graph = FunctionGraph::new("option_vec_pos0_buf");
+        let entry = graph.startblock;
+        let header =
+            graph.alloc_value_var_with_type(crate::codewriter::type_state::ConcreteType::Signed);
+        graph.push_inputarg_var(entry, header.clone());
+        let buf = graph
+            .push_op_var(
+                entry,
+                OpKind::FieldRead {
+                    base: header.clone(),
+                    field: FieldDescriptor::new(
+                        "__pos_0",
+                        Some("option::Option<Vec<GCREF>>::Some".into()),
+                    )
+                    .with_owner_declared_gc(Some(false))
+                    .with_vec_part(VecFieldPart::Buf),
+                    ty: ValueType::Unsigned,
+                    pure: false,
+                },
+                true,
+            )
+            .expect("Some.__pos_0.buf FieldRead");
+        graph.set_return(entry, Some(buf));
+
+        let result = transform_graph(&graph, &GraphTransformConfig::default());
+        let entry_block = result.graph.block(entry);
+        let word = crate::layout::target_word_size();
+        let want = majit_ir::rvec::vec_word_offset(majit_ir::rvec::VEC_PTR_WORD, word);
+        let got = entry_block.operations.iter().find_map(|op| match &op.kind {
+            OpKind::FieldRead { field, base, .. }
+                if base == &header && field.vec_part.is_none() =>
+            {
+                field.scalar_word.map(|w| w.offset)
+            }
+            _ => None,
+        });
+        assert_eq!(
+            got,
+            Some(want),
+            "Some.__pos_0.buf must read header PTR word at {want}: {:?}",
+            entry_block.operations
+        );
+        assert!(
+            entry_block
+                .operations
+                .iter()
+                .all(|op| !matches!(op.kind, OpKind::RawLoad { .. })),
+            "must not raw_load the buffer pointer as a header: {:?}",
+            entry_block.operations
+        );
+    }
+
     /// Dual-gate types a live `Option<NonNull>` / `Option<fn>` argument Void.
     /// `is_(self, None)` is `rtype_is_None` → `ptr_iszero` (`rnone.py`), not
     /// `is_(None, None)` `Constant(True)`. That True recasts to Signed
@@ -54300,6 +54696,91 @@ mod tests {
         );
     }
 
+    /// `Arguments::new` `if let (Some, Some) = (&keyword_names_w, &keywords_w)`
+    /// builds `Tuple<Option<Vec>, Option<Vec>>`. POINTER intern keeps
+    /// `setfield_gc_r` (`rtuple.py` `GcStruct`).
+    #[test]
+    fn rewrite_op_setfield_gc_option_vec_tuple_ref_is_kept() {
+        use crate::call::CallControl;
+
+        let owner = "Tuple<option::Option<Vec<*mut PyObject>>,option::Option<Vec<*mut PyObject>>>";
+        let mut cc = CallControl::new();
+        let empty = std::collections::HashSet::new();
+        let sizes = std::collections::HashMap::new();
+        let aligns = std::collections::HashMap::new();
+        let ranks = std::collections::HashMap::new();
+        let nested = std::collections::HashMap::new();
+        let layout = crate::call::StructLayout::from_type_strings(
+            &[
+                (
+                    "__pos_0".into(),
+                    "&option::Option<Vec<*mut PyObject>>".into(),
+                ),
+                (
+                    "__pos_1".into(),
+                    "&option::Option<Vec<*mut PyObject>>".into(),
+                ),
+            ],
+            &empty,
+            &sizes,
+            &aligns,
+            &ranks,
+            &empty,
+            &nested,
+        );
+        let owner_id = majit_ir::descr::StructId::from_canonical(owner);
+        cc.set_struct_layout(owner_id, layout);
+        let mut graph = FunctionGraph::new("option_vec_tuple_store");
+        let bb = graph.startblock;
+        let base =
+            graph.alloc_value_var_with_type(crate::codewriter::type_state::ConcreteType::GcRef);
+        graph.block_mut(bb).inputargs.push(base.clone());
+        let value =
+            graph.alloc_value_var_with_type(crate::codewriter::type_state::ConcreteType::GcRef);
+        graph.block_mut(bb).inputargs.push(value.clone());
+        graph.push_op_var(
+            bb,
+            OpKind::FieldWrite {
+                base,
+                field: crate::model::FieldDescriptor::new("__pos_0", Some(owner.into())),
+                value: LinkArg::Value(value),
+                ty: ValueType::Ref(None),
+            },
+            false,
+        );
+        let transformed = Transformer::new(&GraphTransformConfig::default())
+            .with_callcontrol(&mut cc)
+            .transform(&graph);
+        assert!(
+            transformed.graph.blocks.iter().all(|block| {
+                block
+                    .operations
+                    .iter()
+                    .all(|op| !matches!(op.kind, OpKind::Abort { .. }))
+            }),
+            "a Tuple of Option<Vec> Ref store must not abort: {:?}",
+            transformed
+                .graph
+                .blocks
+                .iter()
+                .flat_map(|block| block.operations.iter())
+                .map(|op| op.kind.clone())
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            transformed.graph.blocks.iter().any(|block| {
+                block.operations.iter().any(|op| {
+                    matches!(
+                        &op.kind,
+                        OpKind::FieldWrite { field, ty: ValueType::Ref(_), .. }
+                            if field.name == "__pos_0"
+                    )
+                })
+            }),
+            "a Tuple of Option<Vec> Ref store must stay a FieldWrite"
+        );
+    }
+
     /// Same owner as `rewrite_op_setfield_gc_tuple_ref_is_kept`: a mutable
     /// Ref load is `getfield_gc_r`, not `getfield_raw_r`.
     #[test]
@@ -54353,6 +54834,121 @@ mod tests {
                 })
             }),
             "a GC tuple Ref load must stay a FieldRead"
+        );
+    }
+
+    /// A GC tuple of materialized `Option<f64>` objects
+    /// (`rtuple.py` `TupleRepr` / `GcStruct`) lowers to `setfield_gc_r`.
+    #[test]
+    fn rewrite_op_setfield_gc_option_float_pair_ref_is_kept() {
+        use crate::call::CallControl;
+
+        let owner = "Tuple<Option<f64>,Option<f64>>";
+        let mut cc = CallControl::new();
+        let mut graph = FunctionGraph::new("option_float_pair_store");
+        let bb = graph.startblock;
+        let base =
+            graph.alloc_value_var_with_type(crate::codewriter::type_state::ConcreteType::GcRef);
+        graph.block_mut(bb).inputargs.push(base.clone());
+        let value =
+            graph.alloc_value_var_with_type(crate::codewriter::type_state::ConcreteType::GcRef);
+        graph.block_mut(bb).inputargs.push(value.clone());
+        graph.push_op_var(
+            bb,
+            OpKind::FieldWrite {
+                base,
+                field: crate::model::FieldDescriptor::new("__pos_0", Some(owner.into())),
+                value: LinkArg::Value(value),
+                ty: ValueType::Ref(None),
+            },
+            false,
+        );
+        let transformed = Transformer::new(&GraphTransformConfig::default())
+            .with_callcontrol(&mut cc)
+            .transform(&graph);
+        assert!(
+            transformed.graph.blocks.iter().all(|block| {
+                block
+                    .operations
+                    .iter()
+                    .all(|op| !matches!(op.kind, OpKind::Abort { .. }))
+            }),
+            "a Tuple of Option<f64> Ref store must not abort: {:?}",
+            transformed
+                .graph
+                .blocks
+                .iter()
+                .flat_map(|block| block.operations.iter())
+                .map(|op| op.kind.clone())
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            transformed.graph.blocks.iter().any(|block| {
+                block.operations.iter().any(|op| {
+                    matches!(
+                        &op.kind,
+                        OpKind::FieldWrite { field, ty: ValueType::Ref(_), .. }
+                            if field.name == "__pos_0"
+                    )
+                })
+            }),
+            "a Tuple of Option<f64> Ref store must stay a FieldWrite"
+        );
+    }
+
+    /// Same owner as `rewrite_op_setfield_gc_option_float_pair_ref_is_kept`:
+    /// a mutable Ref load is `getfield_gc_r`.
+    #[test]
+    fn rewrite_op_getfield_gc_option_float_pair_ref_is_kept() {
+        use crate::call::CallControl;
+
+        let owner = "Tuple<Option<f64>,Option<f64>>";
+        let mut cc = CallControl::new();
+        let mut graph = FunctionGraph::new("option_float_pair_load");
+        let bb = graph.startblock;
+        let base =
+            graph.alloc_value_var_with_type(crate::codewriter::type_state::ConcreteType::GcRef);
+        graph.block_mut(bb).inputargs.push(base.clone());
+        let result = graph
+            .push_op_var(
+                bb,
+                OpKind::FieldRead {
+                    base,
+                    field: crate::model::FieldDescriptor::new("__pos_0", Some(owner.into())),
+                    ty: ValueType::Ref(None),
+                    pure: false,
+                },
+                true,
+            )
+            .unwrap();
+        FunctionGraph::set_concretetype_of_inline(
+            &result,
+            crate::codewriter::type_state::ConcreteType::GcRef,
+        );
+        graph.set_return(bb, Some(result));
+        let transformed = Transformer::new(&GraphTransformConfig::default())
+            .with_callcontrol(&mut cc)
+            .transform(&graph);
+        assert!(
+            transformed.graph.blocks.iter().all(|block| {
+                block
+                    .operations
+                    .iter()
+                    .all(|op| !matches!(op.kind, OpKind::Abort { .. }))
+            }),
+            "a Tuple of Option<f64> Ref load must not abort"
+        );
+        assert!(
+            transformed.graph.blocks.iter().any(|block| {
+                block.operations.iter().any(|op| {
+                    matches!(
+                        &op.kind,
+                        OpKind::FieldRead { field, ty: ValueType::Ref(_), pure: false, .. }
+                            if field.name == "__pos_0"
+                    )
+                })
+            }),
+            "a Tuple of Option<f64> Ref load must stay a FieldRead"
         );
     }
 
@@ -59136,6 +59732,114 @@ mod tests {
                     OpKind::UnaryOp { op, .. } if op == "cast_ptr_to_int"
                 )),
                 "must not insert cast_ptr_to_int: {ops:?}"
+            );
+        }
+
+        /// `rtype_is_` is `ptr_eq` (`rmodel.py`); mixed i+r `is_(p, False)`
+        /// is the same `_rewrite_equality` as `eq`, not leftover `is_` that
+        /// the assembler prefixes to `int_is_/ri>i`.
+        #[test]
+        fn a_ref_identity_against_false_becomes_ptr_iszero() {
+            let (ops, x) = transform_binop(
+                "is_",
+                OpKind::ConstBool(false),
+                ConcreteType::Signed,
+                ConcreteType::GcRef,
+                ValueType::Ref(None),
+                false,
+            );
+            assert_eq!(
+                unary_op(&ops),
+                Some(("ptr_iszero".to_string(), x)),
+                "`p is False` must fold to ptr_iszero(p): {ops:?}"
+            );
+            assert!(
+                binary_op(&ops).is_none_or(|(op, _, _)| op != "is_"),
+                "mixed is_ must not remain a binary is_: {ops:?}"
+            );
+        }
+
+        /// `is_(0, p)` is the `ir` operand order of the same fold:
+        /// `_rewrite_equality` on `ptr_eq` then `ptr_iszero(p)`.
+        #[test]
+        fn an_int_false_identity_against_a_ref_becomes_ptr_iszero() {
+            let (ops, x) = transform_binop(
+                "is_",
+                OpKind::ConstBool(false),
+                ConcreteType::Signed,
+                ConcreteType::GcRef,
+                ValueType::Ref(None),
+                true,
+            );
+            assert_eq!(
+                unary_op(&ops),
+                Some(("ptr_iszero".to_string(), x)),
+                "`False is p` must fold to ptr_iszero(p): {ops:?}"
+            );
+            assert!(
+                binary_op(&ops).is_none_or(|(op, _, _)| op != "is_"),
+                "mixed is_ must not remain a binary is_: {ops:?}"
+            );
+        }
+
+        /// Two live mixed-kind `is_` operands: coerce both to int
+        /// (`mixed i+r eq/ne`) so the assembler emits `int_eq/ii>i`,
+        /// never `int_is_/ir>i`.
+        #[test]
+        fn a_live_int_and_ref_identity_coerces_to_int_eq() {
+            let mut graph = FunctionGraph::new("live_is_ir");
+            let lhs = graph
+                .push_op_var(
+                    graph.startblock,
+                    OpKind::Input {
+                        name: "i".into(),
+                        ty: ValueType::Int,
+                        class_root: None,
+                        param: None,
+                    },
+                    true,
+                )
+                .unwrap();
+            let rhs = graph
+                .push_op_var(
+                    graph.startblock,
+                    OpKind::Input {
+                        name: "r".into(),
+                        ty: ValueType::Ref(None),
+                        class_root: None,
+                        param: None,
+                    },
+                    true,
+                )
+                .unwrap();
+            let result = graph
+                .push_op_var(
+                    graph.startblock,
+                    OpKind::BinOp {
+                        op: "is_".into(),
+                        lhs: lhs.clone(),
+                        rhs: rhs.clone(),
+                        result_ty: ValueType::Bool,
+                    },
+                    true,
+                )
+                .unwrap();
+            graph.set_return(graph.startblock, Some(result.clone()));
+            FunctionGraph::set_concretetype_of_inline(&lhs, ConcreteType::Signed);
+            FunctionGraph::set_concretetype_of_inline(&rhs, ConcreteType::GcRef);
+            FunctionGraph::set_concretetype_of_inline(&result, ConcreteType::Signed);
+            let transformed = Transformer::new(&GraphTransformConfig::default()).transform(&graph);
+            let ops = transformed.graph.block(graph.startblock).operations.clone();
+            assert!(
+                binary_op(&ops).is_none_or(|(op, _, _)| op != "is_"),
+                "live mixed is_ must not remain a binary is_: {ops:?}"
+            );
+            assert!(
+                ops.iter().any(|op| matches!(
+                    &op.kind,
+                    OpKind::UnaryOp { op, .. } if op == "cast_ptr_to_int"
+                )) || binary_op(&ops).is_some_and(|(op, _, _)| op == "eq" || op == "int_eq"),
+                "live mixed is_ coerces the Ref and compares as int_eq: {ops:?}"
             );
         }
 

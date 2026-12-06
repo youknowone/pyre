@@ -8222,8 +8222,14 @@ pub(crate) fn option_spelling_payload(ty: &str) -> Option<&str> {
 /// Host `Option` of a thin raw pointer to a named ADT: rustc keeps a
 /// tag (`*mut T` has no null niche), two words. Overlay SSA is still the
 /// nullable payload pointer. Scalar / VOIDP / pointer-to-pointer payloads
-/// stay tagged Options in SSA and are not this shape.
+/// stay tagged Options in SSA and are not this shape. A borrow or raw
+/// pointer of that Option is the GCREF word, not the tagged host Option:
+/// `option_spelling_payload` peels `&option::Option<…>` via `type_leaf`.
 pub(crate) fn option_of_thin_raw_ptr_spelling(ty: &str) -> bool {
+    let ty = ty.trim();
+    if ty.starts_with('&') || ty.starts_with('*') {
+        return false;
+    }
     let Some(payload) = option_spelling_payload(ty) else {
         return false;
     };
@@ -8435,6 +8441,8 @@ mod uninhabited_atom_tests {
             "Option<*mut *mut c_void>",
             "core::option::Option<*mut dyn AsyncActionOps>",
             "Option<*const [u8]>",
+            "&Option<*mut PyObject>",
+            "&option::Option<*mut PyObject>",
             "String",
         ] {
             assert!(!option_of_thin_raw_ptr_spelling(ty), "{ty}");

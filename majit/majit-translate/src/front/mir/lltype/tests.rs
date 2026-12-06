@@ -30820,52 +30820,102 @@ fn vec_adt_node(def_id: u64, arg: serde_json::Value) -> serde_json::Value {
     })
 }
 
-/// `Option<Vec<Vec<u8>>>` is the nullable list. `Discriminant` is a
-/// null test; the param seeds `SomeList` of `Vec<u8>`.
+/// `Option<Vec<Vec<u8>>>` is the cap-niched Vec header, not a one-word
+/// nullable list. Paint is the Option enum class (`tyref_is_niche_option`
+/// is false).
 #[test]
-fn option_of_vec_of_vec_u8_is_nullable_list() {
+fn option_of_vec_of_vec_u8_is_cap_niched_header() {
     use crate::model::ValueType;
     let llbc = llbc_with_types("fixture", vec![option_enum(0), vec_struct(1)], vec![]);
     let u8_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U8"}}});
     let vec_vec_u8 = vec_adt_node(1, vec_adt_node(1, u8_ty));
     let option_ty = TyRef::Other(option_adt_node(0, vec_vec_u8.clone()).into());
-    let list_root = Some("Vec<Vec<u8>>".to_string());
+    let option_root = Some("option::Option<Vec<Vec<u8>>>".to_string());
     assert_eq!(
         super::tyref_to_value_type(&option_ty, &llbc),
-        ValueType::Ref(list_root.clone()),
-        "Option<Vec<Vec<u8>>> paints as the nullable list"
+        ValueType::Ref(option_root.clone()),
+        "Option<Vec<Vec<u8>>> paints as the tagged Option class"
     );
     let tomb = super::no_tombstoned_leaves();
     assert_eq!(
         super::tyref_ref_param_class_root(&option_ty, &llbc, tomb, None, None),
-        list_root,
-        "Option<Vec<Vec<u8>>> param seeds SomeList"
+        option_root,
+        "Option<Vec<Vec<u8>>> param seeds the Option class"
     );
     let borrowed = TyRef::Other(option_shared_ref(option_adt_node(0, vec_vec_u8)).into());
     assert_eq!(
         super::tyref_to_value_type(&borrowed, &llbc),
-        ValueType::Ref(list_root.clone()),
-        "&Option<Vec<Vec<u8>>> value paint is the nullable list"
+        ValueType::Ref(option_root.clone()),
+        "&Option<Vec<Vec<u8>>> value paint is the tagged Option class"
     );
     assert_eq!(
         super::tyref_ref_param_class_root(&borrowed, &llbc, tomb, None, None),
-        list_root,
-        "&Option<Vec<Vec<u8>>> param seeds SomeList"
+        option_root,
+        "&Option<Vec<Vec<u8>>> param seeds the Option class"
     );
     with_fixture_lowering(&llbc, |lowering| {
         assert!(
-            lowering.tyref_is_niche_option_ptr(&option_ty),
-            "Option<Vec<Vec<u8>>> is the nullable-list niche"
+            !lowering.tyref_is_niche_option_ptr(&option_ty),
+            "Option<Vec<Vec<u8>>> is not a one-word pointer niche"
         );
         assert_eq!(
             lowering.option_niche_null_cast(&option_ty),
-            Some((
-                "Vec<Vec<u8>>".to_string(),
-                ValueType::Ref(Some("Vec<Vec<u8>>".into()))
-            )),
-            "None is convert_const(None) on that ListRepr"
+            None,
+            "cap-niched Option<Vec> has no convert_const(None) list pointer"
         );
     });
+}
+
+/// `tyref_is_option_of_inline_vec` is the by-value Vec header. A
+/// borrowed Vec stays the one-word pointer niche (`is_null` disc).
+#[test]
+fn option_of_borrowed_vec_is_not_inline_header() {
+    let llbc = llbc_with_types("fixture", vec![option_enum(0), vec_struct(1)], vec![]);
+    let u8_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U8"}}});
+    let vec_u8 = vec_adt_node(1, u8_ty.clone());
+    let vec_vec_u8 = vec_adt_node(1, vec_adt_node(1, u8_ty));
+    let cases = [
+        (
+            TyRef::Other(option_adt_node(0, vec_u8.clone()).into()),
+            true,
+            "Option<Vec<u8>>",
+        ),
+        (
+            TyRef::Other(option_adt_node(0, vec_vec_u8.clone()).into()),
+            true,
+            "Option<Vec<Vec<u8>>>",
+        ),
+        (
+            TyRef::Other(option_adt_node(0, option_shared_ref(vec_u8)).into()),
+            false,
+            "Option<&Vec<u8>>",
+        ),
+        (
+            TyRef::Other(
+                option_adt_node(0, serde_json::json!({"Ref": ["Erased", vec_vec_u8, "Mut"]}))
+                    .into(),
+            ),
+            false,
+            "Option<&mut Vec<Vec<u8>>>",
+        ),
+    ];
+    for (ty, want, label) in cases {
+        assert_eq!(
+            crate::front::mir::tyref_is_option_of_inline_vec(&ty, &llbc),
+            want,
+            "{label}"
+        );
+        assert_eq!(
+            crate::front::mir::tyref_is_option_of_header_niche(&ty, &llbc),
+            want,
+            "{label} header-niche"
+        );
+        assert_eq!(
+            super::tyref_is_niche_option(&ty, &llbc),
+            !want,
+            "{label} pointer-niche"
+        );
+    }
 }
 
 /// Mut object-pointer slices are the `{ptr, len}` pair at call sites

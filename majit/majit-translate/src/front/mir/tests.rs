@@ -282,6 +282,22 @@ fn rust_vec_header_pointer_tuple_field_is_int_banked() {
             "{spelling}"
         );
     }
+    for spelling in [
+        "Option<Vec<*mut u8>>",
+        "option::Option<Vec<*mut usize>>",
+        "core::option::Option<Vec<u64>>",
+    ] {
+        assert_eq!(
+            super::tuple_field_value_type(spelling),
+            ValueType::Ref(None),
+            "{spelling}"
+        );
+        assert_eq!(
+            super::positional_field_type(spelling),
+            format!("&{spelling}"),
+            "{spelling} tuple item is a boxed instance"
+        );
+    }
 }
 
 /// `history.py` `getkind` of a raw `Ptr` to a non-byte primitive is
@@ -7056,6 +7072,171 @@ fn window_opaque_slice_len_uses_pair_length() {
         returns_window_len,
         "count must return a *_len Input or FatLen; graph={}",
         graph.dump()
+    );
+}
+
+/// `<[T]>::len` of a `VecFieldPart::Buf` producer is `rlist.ll_length`.
+#[test]
+fn slice_len_of_vec_buf_producer_is_length_word() {
+    use crate::model::{FieldDescriptor, FunctionGraph, OpKind, ValueType, VecFieldPart};
+
+    let mut graph = FunctionGraph::new("buf_len");
+    let bb = graph.startblock;
+    let vec = graph.alloc_value_var_with_type(crate::model::ConcreteType::Signed);
+    graph.block_mut(bb).inputargs.push(vec.clone());
+    let buf = graph
+        .push_op_var(
+            bb,
+            OpKind::FieldRead {
+                base: vec.clone(),
+                field: FieldDescriptor::new("buf", Some("alloc::vec::Vec".into()))
+                    .with_vec_part(VecFieldPart::Buf),
+                ty: ValueType::Int,
+                pure: false,
+            },
+            true,
+        )
+        .expect("Buf field");
+    let (owner, field) =
+        super::vec_buf_length_field(&graph, &buf).expect("Buf producer names the Vec length word");
+    assert_eq!(owner, vec);
+    assert_eq!(field.vec_part, Some(VecFieldPart::Len));
+    assert_eq!(field.name, "len");
+}
+
+/// `fn f(s: &CodeUnits) -> usize { s.units.len() }` with
+/// `units: UnsafeCell<Box<[u8]>>`. The cell has no runtime class
+/// (`rclass.py` / `lltype.py` `getfield`); `<[T]>::len` is FatLen of
+/// `units` (`rlist.py` `ll_length`).
+#[test]
+fn unsafecell_box_slice_len_is_fat_len() {
+    use crate::model::{OpKind, VecFieldPart};
+
+    let usize_ty = window_usize();
+    let box_ty = serde_json::json!({
+        "Adt": {
+            "id": 2,
+            "builtin": "Box",
+            "generics": {
+                "regions": [],
+                "types": [window_slice()],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let cell_ty = serde_json::json!({
+        "Adt": {
+            "id": 1,
+            "builtin": null,
+            "generics": {
+                "regions": [],
+                "types": [box_ty.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let holder_adt = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": window_empty_generics()}
+    });
+    let holder_ref = serde_json::json!({"Ref": ["Erased", holder_adt.clone(), "Shared"]});
+    let unsafecell = serde_json::json!({
+        "def_id": 1,
+        "item_meta": window_meta(&["core", "cell", "UnsafeCell"], false),
+        "kind": {"Struct": [{
+            "name": "value",
+            "ty": {"TypeVar": {"Bound": [0, 0]}},
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}
+        }]}
+    });
+    let holder = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "CodeUnits"], true),
+        "kind": {"Struct": [{
+            "name": "units",
+            "ty": cell_ty,
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}
+        }]}
+    });
+    let units_place = window_place(
+        serde_json::json!({"Projection": [
+            window_place(serde_json::json!({"Projection": [
+                window_place(serde_json::json!({"Local": 1}), &holder_ref),
+                "Deref"
+            ]}), &holder_adt),
+            {"Field": [null, 0]}
+        ]}),
+        &cell_ty,
+    );
+    let field_len = window_opaque_fun(
+        1,
+        &["core", "slice", "<Impl>", "len"],
+        vec![cell_ty.clone()],
+        usize_ty.clone(),
+    );
+    let (field_unwind, field_ret) = window_unwind_and_return_blocks();
+    let field_caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "units_len"], true),
+        "signature": {"is_unsafe": false, "inputs": [holder_ref], "output": usize_ty},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 1, "locals": [
+                window_local(0, &usize_ty),
+                window_local(1, &holder_ref),
+                window_local(2, &cell_ty)
+            ]},
+            "body": [
+                {
+                    "statements": [{
+                        "span": window_span(),
+                        "kind": {"Assign": [
+                            window_place(serde_json::json!({"Local": 2}), &cell_ty),
+                            {"Use": [{"Read": units_place}, "No"]}
+                        ]}
+                    }],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 1},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": [{"Read": window_place(serde_json::json!({"Local": 2}), &cell_ty)}]}, "dest": window_place(serde_json::json!({"Local": 0}), &usize_ty), "target": 2, "on_unwind": 1}}}
+                },
+                field_unwind,
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": "Return"}
+                },
+                field_ret
+            ]
+        }}
+    });
+    let field_llbc = window_llbc(vec![holder, unsafecell], vec![field_caller, field_len]);
+    let field_graph = crate::test_support::lower_function(&field_llbc, "units_len")
+        .expect("lower CodeUnits.units.len()");
+    let field_ops = window_graph_ops(&field_graph);
+    let field_leafs = window_call_leafs(&field_graph);
+    let units_fat_len = field_ops.iter().any(|op| {
+        matches!(
+            &op.kind,
+            OpKind::FieldRead { field, .. }
+                if field.name == "units" && field.vec_part == Some(VecFieldPart::FatLen)
+        )
+    });
+    assert!(
+        units_fat_len,
+        "UnsafeCell<Box<[u8]>> field len is FatLen of units; leafs={field_leafs:?} graph={}",
+        field_graph.dump()
+    );
+    assert!(
+        !field_ops
+            .iter()
+            .any(|op| matches!(&op.kind, OpKind::ArrayLen { .. })),
+        "UnsafeCell<Box<[u8]>> field len is not ArrayLen; graph={}",
+        field_graph.dump()
     );
 }
 
@@ -49681,31 +49862,132 @@ fn builtin_docstring_option_str_is_nullable_somestring() {
     );
 }
 
-/// PyPy `W_TextIOWrapper.pending_bytes` is `None` or one ordinary list.
-/// The Rust `Option<Vec<Vec<u8>>>` spelling therefore translates to a
-/// nullable `SomeList`, not an enum shell around the list.
+fn option_predicate_call_leaf(op: &crate::model::SpaceOperation, leaf: &str) -> bool {
+    use crate::model::{CallTarget, OpKind};
+    match &op.kind {
+        OpKind::Call {
+            target: CallTarget::Method { name, .. },
+            ..
+        } => name == leaf,
+        OpKind::Call {
+            target: CallTarget::FunctionPath { segments, .. },
+            ..
+        } => segments.last().map(String::as_str) == Some(leaf),
+        _ => false,
+    }
+}
+
+fn pending_bytes_cap_ne_none_niche(graph: &crate::model::FunctionGraph) -> bool {
+    use crate::model::{OpKind, VecFieldPart};
+    let niche = crate::vec_layout::option_none_cap_niche(crate::layout::target_word_size()) as u64;
+    let mut cap_results = Vec::new();
+    let mut niche_results = Vec::new();
+    let mut ne_pairs = Vec::new();
+    for block in &graph.blocks {
+        for op in &block.operations {
+            match &op.kind {
+                OpKind::FieldRead { field, .. }
+                    if field.name == "pending_bytes"
+                        && field.vec_part == Some(VecFieldPart::Cap) =>
+                {
+                    if let Some(result) = op.result.as_ref() {
+                        cap_results.push(result.clone());
+                    }
+                }
+                OpKind::ConstUInt(value) if *value == niche => {
+                    if let Some(result) = op.result.as_ref() {
+                        niche_results.push(result.clone());
+                    }
+                }
+                OpKind::BinOp {
+                    op: name, lhs, rhs, ..
+                } if name == "ne" => {
+                    ne_pairs.push((lhs.clone(), rhs.clone()));
+                }
+                _ => {}
+            }
+        }
+    }
+    ne_pairs
+        .iter()
+        .any(|(lhs, rhs)| cap_results.contains(lhs) && niche_results.contains(rhs))
+}
+
+/// Native `Option<Vec<Vec<u8>>>` is the cap-niched Vec header
+/// (`vec_layout::option_none_cap_niche`); None is `cap == usize::MAX`.
+/// `lower_function` already runs `finish_gc_header_views`. After that
+/// rewrite the graph must not test `pending_bytes` with `is_` against
+/// null, must not keep a raw `__discriminant` FieldRead of that
+/// field, and must not residualize `Option::is_none`. The predicate is
+/// the cap word compared with the None niche.
 #[test]
 #[ignore]
-fn textio_pending_bytes_option_vec_is_nullable_somelist() {
+fn textio_pending_bytes_option_vec_is_cap_niched_header() {
     use crate::model::OpKind;
     let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
     let llbc = crate::test_support::load_ullbc(path);
     let graph = crate::test_support::lower_function(llbc, "write_flush")
         .expect("lower TextIOWrapper.write_flush");
     let ops = || graph.blocks.iter().flat_map(|b| b.operations.iter());
-    assert_eq!(
-        ops()
-            .filter(|op| matches!(&op.kind, OpKind::FieldRead { field, .. }
-                    if field.name == "__discriminant"))
-            .count(),
-        0,
-        "Option<Vec<_>> must test the nullable SomeList, not read an enum tag"
+    assert!(
+        ops().any(|op| matches!(
+            &op.kind,
+            OpKind::FieldRead { field, .. }
+                if field.name == "pending_bytes" && field.inline_vec
+        )),
+        "pending_bytes must be the GC-inline Vec header: {graph:#?}"
     );
     assert!(
-        !ops().any(|op| matches!(&op.kind,
-                OpKind::Call { target: CallTarget::Method { name, .. }, .. }
-                    if name == "is_some" || name == "is_none")),
-        "the Option predicate must not survive as a residual Rust method"
+        !ops().any(|op| matches!(&op.kind, OpKind::BinOp { op, .. } if op == "is_")),
+        "None must not be an is_ null test of a one-word field: {graph:#?}"
+    );
+    assert!(
+        !ops().any(|op| matches!(
+            &op.kind,
+            OpKind::FieldRead { field, .. } if field.name == "__discriminant"
+        )),
+        "pending_bytes tag must not remain a raw __discriminant FieldRead: {graph:#?}"
+    );
+    assert!(
+        !ops().any(|op| option_predicate_call_leaf(op, "is_none")),
+        "write_flush must not residualize Option::is_none: {graph:#?}"
+    );
+    assert!(
+        pending_bytes_cap_ne_none_niche(&graph),
+        "write_flush is_none must be pending_bytes cap != option_none_cap_niche: {graph:#?}"
+    );
+}
+
+/// `write_flush_loop` predicates on `pending_bytes.is_some()`; that
+/// call must lower to the same cap-niche compare as `write_flush`.
+#[test]
+#[ignore]
+fn textio_pending_bytes_write_flush_loop_is_some_is_cap_niche() {
+    use crate::model::OpKind;
+    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
+    let llbc = crate::test_support::load_ullbc(path);
+    let graph = crate::test_support::lower_function(llbc, "write_flush_loop")
+        .expect("lower TextIOWrapper.write_flush_loop");
+    let ops = || graph.blocks.iter().flat_map(|b| b.operations.iter());
+    assert!(
+        !ops().any(|op| option_predicate_call_leaf(op, "is_some")),
+        "write_flush_loop must not residualize Option::is_some: {graph:#?}"
+    );
+    assert!(
+        !ops().any(|op| matches!(
+            &op.kind,
+            OpKind::FieldRead { field, .. }
+                if field.name == "__discriminant"
+                    && field
+                        .owner_root
+                        .as_deref()
+                        .is_some_and(|owner| owner.contains("W_TextIOWrapper"))
+        )),
+        "write_flush_loop pending_bytes tag must not remain a raw __discriminant on W_TextIOWrapper: {graph:#?}"
+    );
+    assert!(
+        pending_bytes_cap_ne_none_niche(&graph),
+        "write_flush_loop is_some must be pending_bytes cap != option_none_cap_niche: {graph:#?}"
     );
 }
 
@@ -66711,6 +66993,7 @@ pub(in crate::front::mir) fn disc_site(
         call_result_class: None,
         carrier_recv: false,
         recv_niche: false,
+        recv_ty: None,
         scalar_niche: false,
         result_niche: false,
         result_scalar_niche: false,

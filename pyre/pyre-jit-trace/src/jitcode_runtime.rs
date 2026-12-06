@@ -6404,6 +6404,79 @@ mod tests {
         );
     }
 
+    /// `Arguments::new` tuple of boxed `Option<Vec>` items is `setfield_gc_r`
+    /// (`rtuple.py` `TUPLE_TYPE`), not `abort/` from a raw-owner Ref store.
+    #[test]
+    fn arguments_new_built_jitcode_has_no_abort_instruction() {
+        let mut found = Vec::new();
+        for (i, path) in jitcode_index().paths.iter().enumerate() {
+            let Some(path) = path.as_ref() else {
+                continue;
+            };
+            let key = path.canonical_key();
+            let hit = key == "argument::Arguments::new"
+                || key.ends_with("::argument::Arguments::new")
+                || key.contains("argument::<Impl>::new")
+                || key.ends_with("::argument::new");
+            if !hit {
+                continue;
+            }
+            found.push((key, get_jitcode_by_index(i).expect("index resolves")));
+        }
+        assert!(
+            !found.is_empty(),
+            "expected JitCode for argument::Arguments::new"
+        );
+        for (path, jc) in &found {
+            let starts = jc
+                .startpoints
+                .as_ref()
+                .unwrap_or_else(|| panic!("{path} must be assembled"));
+            for &pc in starts {
+                let op = decode_op_at(&jc.code, pc)
+                    .unwrap_or_else(|| panic!("{path} startpoint {pc} must decode"));
+                assert_ne!(
+                    op.opname, "abort",
+                    "{path} startpoint {pc} is abort opcode {}",
+                    op.key
+                );
+            }
+            let ops: Vec<_> = decoded_ops(&jc.code).collect();
+            let keys: Vec<&str> = ops.iter().map(|op| op.key).collect();
+            assert!(
+                ops.iter().any(|op| op.key.starts_with("new/d>r")),
+                "{path} must contain new/d>r; ops={keys:?}"
+            );
+            // The first `new` may be a tagged two-word `Option<*mut T>`
+            // (`option_of_thin_raw_ptr_spelling`): two `setfield_gc_i`.
+            // Boxed `Option<Vec>` tuple items stay `setfield_gc_r`
+            // (`rtuple.py` `TUPLE_TYPE`).
+            assert!(
+                ops.windows(2)
+                    .any(|w| { w[0].opname == "setfield_gc_r" && w[1].opname == "setfield_gc_r" }),
+                "{path} boxed Option<Vec> tuple items must be setfield_gc_r; ops={keys:?}"
+            );
+        }
+        let mut plain = 0usize;
+        let mut total = 0usize;
+        let mut n_codes = 0usize;
+        for i in 0..jitcode_count() {
+            let Some(jc) = get_jitcode_by_index(i) else {
+                continue;
+            };
+            n_codes += 1;
+            for op in decoded_ops(&jc.code) {
+                if op.opname == "abort" {
+                    total += 1;
+                    if op.key == "abort/" {
+                        plain += 1;
+                    }
+                }
+            }
+        }
+        eprintln!("abort census: {plain} plain / {total} total across {n_codes} JitCodes");
+    }
+
     #[test]
     fn pathed_tables_are_sorted_with_unique_keys() {
         for table in [PATHED_JITCODE_REGULAR, PATHED_JITCODE_ACCESS_DIRECT] {
