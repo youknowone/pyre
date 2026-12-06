@@ -11155,22 +11155,9 @@ pub(crate) fn dispatch_residual_call_iRd_kind_at<Sym: WalkSym>(
         return Ok((DispatchOutcome::Continue, op.next_pc));
     }
 
-    // Offer the specific pop fold before generic builtin inlining. Now that
-    // `list.pop` has a `__majit_wrap_*` gateway, the generic path finds its
-    // jitcode and otherwise descends into the wrapper until `w_list_pop_end`'s
-    // `w_list_lock`. Inside an inline subwalk the fold's guards must resume in the
-    // callee (`capture_resumedata` snapshots every `MIFrame`); where they still
-    // collapse to the caller CALL boundary, the resume would repeat an earlier
-    // caller side effect.
-    if ctx.is_authoritative_executor
-        && (!ctx.fbw_mode.inline_subwalk
-            || crate::jitcode_dispatch::walker_inline_guard_resumes_in_callee(ctx))
-        && dst_bank == 'r'
-        && foldable_runtime_helper == majit_ir::RuntimeHelperKind::CallFn
-        && try_walker_orthodox_list_pop(ctx, code, op, &r_args, dst)?.is_some()
-    {
-        return continue_after_no_driver_finishframe(ctx, op.next_pc, op.pc);
-    }
+    // `listobject.py W_ListObject.descr_pop` owns the empty check and
+    // IndexError before `pop_end`. Enter its generated builtin gateway below:
+    // the inner pop helper's Option return is not the Python CALL result.
 
     // `ABCMeta.__instancecheck__` is Python.  Enter it before the wrapper
     // descent: an `Err` from that descent aborts the trace.  Ordinary
