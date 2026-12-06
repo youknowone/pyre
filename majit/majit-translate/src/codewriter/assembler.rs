@@ -7629,9 +7629,11 @@ pub(crate) fn fielddescrof(
                 ".cap",
             ),
             crate::model::VecFieldPart::Buf => (
+                // history.py getkind of a raw Ptr(Array(ITEM, nolength)) is
+                // 'int'; only a GcArray header is 'ref'.
                 vec_layout.ptr_offset,
-                majit_ir::value::Type::Ref,
-                majit_ir::descr::ArrayFlag::Pointer,
+                majit_ir::value::Type::Int,
+                majit_ir::descr::ArrayFlag::Unsigned,
                 ".buf",
             ),
             crate::model::VecFieldPart::Len => (
@@ -8757,8 +8759,8 @@ mod tests {
                         name: "buf".into(),
                         offset: 0,
                         size: word,
-                        flag: ArrayFlag::Pointer,
-                        field_type: Type::Ref,
+                        flag: ArrayFlag::Unsigned,
+                        field_type: Type::Int,
                         rank: None,
                     },
                     StructFieldLayout {
@@ -8782,10 +8784,9 @@ mod tests {
                     .with_owner_id(Some(owner_id))
                     .with_vec_part(part),
                 &match part {
-                    VecFieldPart::Buf | VecFieldPart::FatData | VecFieldPart::FatVtable => {
-                        ValueType::Ref(None)
-                    }
-                    VecFieldPart::Cap
+                    VecFieldPart::FatData | VecFieldPart::FatVtable => ValueType::Ref(None),
+                    VecFieldPart::Buf
+                    | VecFieldPart::Cap
                     | VecFieldPart::Len
                     | VecFieldPart::FatLen
                     | VecFieldPart::FatMeta
@@ -8819,10 +8820,9 @@ mod tests {
             assert_eq!(offset, field_off + add, "{field} {part:?}");
             assert_eq!(size, word);
             let expect_flag = match part {
-                VecFieldPart::Buf | VecFieldPart::FatData | VecFieldPart::FatVtable => {
-                    ArrayFlag::Pointer
-                }
-                VecFieldPart::Cap
+                VecFieldPart::FatData | VecFieldPart::FatVtable => ArrayFlag::Pointer,
+                VecFieldPart::Buf
+                | VecFieldPart::Cap
                 | VecFieldPart::Len
                 | VecFieldPart::FatLen
                 | VecFieldPart::FatMeta
@@ -8890,7 +8890,7 @@ mod tests {
         let boxed = fielddescrof(
             &FieldDescriptor::new("buf", Some("alloc::vec::Vec".into()))
                 .with_vec_part(VecFieldPart::Buf),
-            &ValueType::Ref(None),
+            &ValueType::Int,
             Some(&cc),
             true,
         );

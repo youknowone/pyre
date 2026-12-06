@@ -2048,11 +2048,7 @@ impl<'a> Lowering<'a> {
                     op.kind = OpKind::FieldRead {
                         base,
                         field,
-                        ty: if part == crate::model::VecFieldPart::Buf {
-                            ValueType::Ref(None)
-                        } else {
-                            ValueType::Int
-                        },
+                        ty: ValueType::Int,
                         pure: false,
                     };
                 }
@@ -5715,11 +5711,7 @@ fn emit_gc_header_word(
             OpKind::FieldRead {
                 base: base.clone(),
                 field,
-                ty: if part == crate::model::VecFieldPart::Buf {
-                    ValueType::Ref(None)
-                } else {
-                    ValueType::Int
-                },
+                ty: ValueType::Int,
                 pure: false,
             },
             true,
@@ -5741,15 +5733,7 @@ fn spill_gc_header(
         (crate::model::VecFieldPart::Buf, layout.ptr_offset),
         (crate::model::VecFieldPart::Len, layout.len_offset),
     ] {
-        let mut value = emit_gc_header_word(graph, bb, base, field, part);
-        if part == crate::model::VecFieldPart::Buf {
-            let (cast, result) = push_ptr_to_unsigned_cast(graph, bb, value);
-            graph.block_mut(bb).operations.push(SpaceOperation {
-                result: Some(result.clone()),
-                kind: cast,
-            });
-            value = result;
-        }
+        let value = emit_gc_header_word(graph, bb, base, field, part);
         words.push((value, offset));
     }
     let raw = super::address::emit_raw_cell_malloc(graph, bb, 3 * word);
@@ -6071,7 +6055,7 @@ pub(in crate::front::mir) fn retarget_vec_operand(
     if reaches_declared_vable_array(graph, vec_var) {
         return vec_var.clone();
     }
-    let buf_ty = ValueType::Ref(None);
+    let buf_ty = ValueType::Int;
     if let Some(res) = inline_vec_field_part(graph, bb_id, vec_var, part, buf_ty) {
         return res;
     }
@@ -6090,10 +6074,11 @@ pub(in crate::front::mir) fn retarget_vec_operand(
         }
     };
     let ty = match part {
+        crate::model::VecFieldPart::FatData | crate::model::VecFieldPart::FatVtable => {
+            ValueType::Ref(None)
+        }
         crate::model::VecFieldPart::Buf
-        | crate::model::VecFieldPart::FatData
-        | crate::model::VecFieldPart::FatVtable => ValueType::Ref(None),
-        crate::model::VecFieldPart::Cap
+        | crate::model::VecFieldPart::Cap
         | crate::model::VecFieldPart::Len
         | crate::model::VecFieldPart::FatLen
         | crate::model::VecFieldPart::FatMeta
@@ -6111,6 +6096,48 @@ pub(in crate::front::mir) fn retarget_vec_operand(
         },
     });
     res
+}
+
+/// Length-word FieldRead of a `VecFieldPart::Buf` producer.
+///
+/// `rlist.ll_length` of that owner. `jtransform.py` `rewrite_op_getarraysize`
+/// is the GcArray rewrite; a native buffer pointer is never that op.
+pub(in crate::front::mir) fn vec_buf_length_field(
+    graph: &FunctionGraph,
+    data: &Variable,
+) -> Option<(Variable, FieldDescriptor)> {
+    let mut current = data.clone();
+    let mut visited: Vec<u64> = Vec::new();
+    for _ in 0..8 {
+        if visited.contains(&current.id()) {
+            return None;
+        }
+        visited.push(current.id());
+        let (block_id, idx) = resolve_to_producer_op(graph, &current)?;
+        let op = graph
+            .blocks
+            .iter()
+            .find(|block| block.id == block_id)
+            .and_then(|block| block.operations.get(idx))?;
+        match &op.kind {
+            OpKind::UnaryOp {
+                op: name, operand, ..
+            } if name == "same_as" => {
+                current = operand.clone();
+            }
+            OpKind::FieldRead { base, field, .. }
+                if field.vec_part == Some(crate::model::VecFieldPart::Buf) =>
+            {
+                let mut len_field = field.clone().with_vec_part(crate::model::VecFieldPart::Len);
+                if len_field.name == "buf" {
+                    len_field.name = "len".to_string();
+                }
+                return Some((base.clone(), len_field));
+            }
+            _ => return None,
+        }
+    }
+    None
 }
 
 /// Field read of an inline fat pointer (`Box<[T]>`), if `var` is that
@@ -6206,10 +6233,11 @@ pub(crate) fn fat_part_value_type(
 ) -> ValueType {
     match part {
         crate::model::VecFieldPart::FatData if owner_declared_gc == Some(false) => ValueType::Int,
+        crate::model::VecFieldPart::FatData | crate::model::VecFieldPart::FatVtable => {
+            ValueType::Ref(None)
+        }
         crate::model::VecFieldPart::Buf
-        | crate::model::VecFieldPart::FatData
-        | crate::model::VecFieldPart::FatVtable => ValueType::Ref(None),
-        crate::model::VecFieldPart::Cap
+        | crate::model::VecFieldPart::Cap
         | crate::model::VecFieldPart::Len
         | crate::model::VecFieldPart::FatLen
         | crate::model::VecFieldPart::FatMeta

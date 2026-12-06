@@ -19411,9 +19411,8 @@ pub(crate) fn type_str_leaf_is_void_zst(type_str: &str) -> bool {
 /// Native `Option<Vec<T>>` of a one-word item: the Vec header itself, with
 /// the Option tag in the cap niche (`vec_header_layout`). `Option<`,
 /// `option::Option<`, and `core::option::Option<` peel the same way.
-/// Spelling intern is FLAG_POINTER (`rtuple.py` `GcStruct`); tests keep
-/// this recognizer so FLAG_STRUCT 24 cannot return.
-#[cfg_attr(not(test), allow(dead_code))]
+/// Spelling intern matches a bare `Vec` (`rust_vec_item_kind_for_spelling`);
+/// `get_type_flag_known` uses this recognizer so the field is FLAG_UNSIGNED.
 fn option_of_one_word_inline_vec_spelling(type_str: &str) -> bool {
     let Some(payload) = crate::front::result_exc::option_spelling_payload(type_str) else {
         return false;
@@ -19625,20 +19624,17 @@ pub(crate) fn get_type_flag_known(
         // `Option<Never>` / `Option<Infallible>` is Void;
         // `Option<*const T>` keeps FLAG_POINTER (`get_type_flag`).
         s if type_str_leaf_is_void_zst(s) => (ArrayFlag::Void, majit_ir::value::Type::Void, 0),
-        // `Option<Vec<one-word>>` intern is FLAG_POINTER: a Tuple of those
-        // Options is a `GcStruct` of GCREFs (`rtuple.py`). UNSIGNED cap
-        // intern made that Tuple RAW, so `rewrite_op_setfield` aborted
-        // `setfield_raw_r` (`jtransform.py`). Native header word 0 is the
-        // cap (`host_tag.rs`); `VecFieldPart::Cap` makes `fielddescrof`
-        // mint UNSIGNED at `vec_layout.cap_offset`. `option::Option<Vec<…>>`
-        // does not start with `Option<`; `option_spelling_payload` still
-        // matches.
-        // RPython: isinstance(TYPE, lltype.Ptr) and TYPE.TO._gckind == 'gc' → FLAG_POINTER
+        // descr.py get_type_flag: FLAG_POINTER only when TYPE is Ptr and
+        // TYPE.TO._gckind == 'gc'. `Option<T>` is that one-word GCREF when
+        // T is (`Option` of a GC reference, `Option<NonNull<..>>` of a
+        // GC type). `Option<Vec<..>>` is the native header, same as a
+        // bare `Vec` (`rust_vec_item_kind_for_spelling` /
+        // `field_layout_is_inline_vec`): heaptracker.gc_fielddescrs is
+        // all_fielddescrs(only_gc=True).
         s if s.starts_with('&')
             || s.starts_with("Box<")
             || s.starts_with("Arc<")
             || s.starts_with("Rc<")
-            || crate::front::result_exc::option_spelling_payload(s).is_some()
             || s == "String" =>
         {
             (
@@ -19647,6 +19643,30 @@ pub(crate) fn get_type_flag_known(
                 crate::layout::target_word_size(),
             )
         }
+        // `Option<Vec<one-word>>` is the native Vec header with the Option tag in
+        // the cap niche: an integer word, not a GC pointer.
+        s if option_of_one_word_inline_vec_spelling(s) => (
+            ArrayFlag::Unsigned,
+            majit_ir::value::Type::Int,
+            crate::layout::target_word_size(),
+        ),
+        // `Option<Vec<..>>` / `Option<&[T]>`-style fat payloads keep the native
+        // header layout: the Option tag lives in a niche of the header.
+        s if let Some(payload) = crate::front::result_exc::option_spelling_payload(s)
+            && (crate::vec_layout::field_layout_is_inline_vec(payload)
+                || crate::fat_ptr_layout::spelling_is_fat_ptr(payload))
+            && let Some(flag) = get_type_flag_known(payload, raw_alloc_flavor_structs) =>
+        {
+            flag
+        }
+        // Any other `Option<T>` field holds the materialized enum object: one GCREF
+        // word (`rtuple.py` `TupleRepr` stores each item's lowtype; the Option object
+        // keeps its own tag/payload leaves).
+        s if crate::front::result_exc::option_spelling_payload(s).is_some() => (
+            ArrayFlag::Pointer,
+            majit_ir::value::Type::Ref,
+            crate::layout::target_word_size(),
+        ),
         // Unresized list of str (`FixedSizeListRepr`): one
         // `Ptr(GcArray(GCREF))` word (`externalvsinternal` wraps
         // `Ptr(STR)`). `HighLevelOp.convertvar` stores that pointer.
@@ -19764,8 +19784,9 @@ fn unknown_type_flag(
 ///
 /// A scalar or pointer aligns to its size. `[T; N]` aligns as `T`.
 /// `Vec<T>` is three word fields (pointer, length, capacity), so it
-/// aligns to one word. Any other non-power-of-two size is an aggregate
-/// whose fields are not in hand: that fails instead of assuming a word.
+/// aligns to one word. `Option<Vec<_>>` is that same header. Any other
+/// non-power-of-two size is an aggregate whose fields are not in hand:
+/// that fails instead of assuming a word.
 pub(crate) fn type_align(type_str: &str, raw_alloc_flavor_structs: &HashSet<String>) -> usize {
     if let Some((elem, len)) = crate::front::mir::shaped_array_parts(type_str) {
         return if len == 0 {
@@ -19779,6 +19800,12 @@ pub(crate) fn type_align(type_str: &str, raw_alloc_flavor_structs: &HashSet<Stri
     }
     if crate::vec_layout::field_layout_is_inline_vec(type_str)
         || crate::fat_ptr_layout::spelling_is_fat_ptr(type_str)
+    {
+        return crate::layout::target_word_size();
+    }
+    if let Some(payload) = crate::front::result_exc::option_spelling_payload(type_str)
+        && (crate::vec_layout::field_layout_is_inline_vec(payload)
+            || crate::fat_ptr_layout::spelling_is_fat_ptr(payload))
     {
         return crate::layout::target_word_size();
     }
@@ -23376,13 +23403,11 @@ mod tests {
         assert_ne!(ty_u32, majit_ir::value::Type::Ref);
     }
 
-    /// Crate-prefixed `option::Option<Vec<one-word>>` intern is FLAG_POINTER
-    /// so a Tuple of those Options is a `GcStruct` (`rtuple.py`). It used
-    /// to miss `Option<` and fall through to FLAG_STRUCT 24
-    /// (`read_int_at_mem` size 24). Cap-word Int loads restore UNSIGNED
-    /// in `fielddescrof`.
+    /// `Option<Vec<one-word>>` is the native header, same as a bare
+    /// `Vec` (`rust_vec_item_kind_for_spelling`): UNSIGNED int word, not
+    /// FLAG_POINTER. `Option<*mut PyObject>` stays the one-word GCREF.
     #[test]
-    fn get_type_flag_option_of_one_word_vec_is_pointer_word() {
+    fn get_type_flag_option_of_one_word_vec_is_int_word() {
         use majit_ir::descr::ArrayFlag;
 
         let word = crate::layout::target_word_size();
@@ -23398,8 +23423,8 @@ mod tests {
             );
             let (flag, ty, size) = get_type_flag(spelling, &HashSet::new());
             assert_eq!(size, word, "{spelling}");
-            assert_eq!(flag, ArrayFlag::Pointer, "{spelling}");
-            assert_eq!(ty, majit_ir::value::Type::Ref, "{spelling}");
+            assert_eq!(flag, ArrayFlag::Unsigned, "{spelling}");
+            assert_eq!(ty, majit_ir::value::Type::Int, "{spelling}");
         }
         let (flag, _, size) = get_type_flag("Option<*mut PyObject>", &HashSet::new());
         assert_eq!(size, word);
@@ -23412,8 +23437,22 @@ mod tests {
         ));
     }
 
-    /// `rtuple.py` `GcStruct`: a Tuple of `Option<Vec<one-word>>` holds
-    /// GCREFs, not two RAW cap words.
+    /// A materialized `Option<f64>` field is one GCREF word
+    /// (`rtuple.py` `TupleRepr` item lowtype), not FLAG_FLOAT.
+    #[test]
+    fn get_type_flag_option_of_float_is_gcref_word() {
+        use majit_ir::descr::ArrayFlag;
+
+        let word = crate::layout::target_word_size();
+        let (flag, ty, size) = get_type_flag("Option<f64>", &HashSet::new());
+        assert_eq!(size, word);
+        assert_eq!(flag, ArrayFlag::Pointer);
+        assert_eq!(ty, majit_ir::value::Type::Ref);
+    }
+
+    /// A Tuple of `Option<Vec<one-word>>` is the native headers
+    /// (`rust_vec_item_kind_for_spelling`), not a `GcStruct` of GCREFs.
+    /// `heaptracker.gc_fielddescrs` therefore does not list those slots.
     #[test]
     fn from_type_strings_option_vec_tuple_is_gc() {
         use crate::translator::rtyper::lltypesystem::lltype::GcKind;
@@ -23442,11 +23481,42 @@ mod tests {
             &empty,
             &nested,
         );
+        assert_eq!(layout.gckind, GcKind::Raw);
+        assert!(!layout.holds_gc_pointer());
+        assert_eq!(layout.fields[0].flag, ArrayFlag::Unsigned);
+        assert_eq!(layout.fields[0].field_type, majit_ir::value::Type::Int);
+        assert_eq!(layout.fields[1].flag, ArrayFlag::Unsigned);
+    }
+
+    /// A Tuple of materialized `Option<f64>` objects is a `GcStruct` of
+    /// GCREFs (`rtuple.py` `TupleRepr`).
+    #[test]
+    fn from_type_strings_option_float_pair_is_gc() {
+        use crate::translator::rtyper::lltypesystem::lltype::GcKind;
+        use majit_ir::descr::ArrayFlag;
+
+        let empty = HashSet::new();
+        let sizes = std::collections::HashMap::new();
+        let aligns = std::collections::HashMap::new();
+        let ranks = std::collections::HashMap::new();
+        let nested = std::collections::HashMap::new();
+        let layout = StructLayout::from_type_strings(
+            &[
+                ("__pos_0".into(), "Option<f64>".into()),
+                ("__pos_1".into(), "Option<f64>".into()),
+            ],
+            &empty,
+            &sizes,
+            &aligns,
+            &ranks,
+            &empty,
+            &nested,
+        );
         assert_eq!(layout.gckind, GcKind::Gc);
-        assert!(layout.holds_gc_pointer());
         assert_eq!(layout.fields[0].flag, ArrayFlag::Pointer);
         assert_eq!(layout.fields[0].field_type, majit_ir::value::Type::Ref);
         assert_eq!(layout.fields[1].flag, ArrayFlag::Pointer);
+        assert_eq!(layout.fields[1].field_type, majit_ir::value::Type::Ref);
     }
 
     /// An rtyper `tuple2` of a GC pointer and a Signed is two words,
@@ -23843,8 +23913,9 @@ mod tests {
         assert_eq!(raw_ptr.size, word);
         assert_eq!(raw_ptr.field_type, majit_ir::value::Type::Ref);
         let names = field("names");
-        assert_eq!(names.flag, ArrayFlag::Pointer);
-        assert_eq!(names.size, word);
+        assert_eq!(names.flag, ArrayFlag::Struct);
+        assert_eq!(names.size, 3 * word);
+        assert_eq!(names.field_type, majit_ir::value::Type::Ref);
         // The gap to `queue` is one word, so the fallback pointer stays.
         let storage = field("storage");
         assert_eq!(storage.flag, ArrayFlag::Pointer);
@@ -23981,8 +24052,9 @@ mod tests {
     }
 
     /// Exact span of a niched `Option<Vec>` is 24 bytes. Intern stays the
-    /// pointer word (not FLAG_STRUCT 24). Cap-word Int loads restore
-    /// UNSIGNED in `fielddescrof`; `vec_part` Buf/Len name the other words.
+    /// UNSIGNED int word (`rust_vec_item_kind_for_spelling`), not
+    /// FLAG_STRUCT 24. Cap-word Int loads restore UNSIGNED in
+    /// `fielddescrof`; `vec_part` Buf/Len name the other words.
     #[test]
     fn apply_exact_layout_keeps_option_of_inline_vec_at_pointer_word() {
         use majit_ir::descr::ArrayFlag;
@@ -24019,8 +24091,8 @@ mod tests {
             .iter()
             .find(|field| field.name == "keyword_names_w")
             .expect("keyword_names_w");
-        assert_eq!(field.flag, ArrayFlag::Pointer);
-        assert_eq!(field.field_type, majit_ir::value::Type::Ref);
+        assert_eq!(field.flag, ArrayFlag::Unsigned);
+        assert_eq!(field.field_type, majit_ir::value::Type::Int);
         assert_eq!(field.size, word);
     }
 

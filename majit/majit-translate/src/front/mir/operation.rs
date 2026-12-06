@@ -12532,6 +12532,8 @@ impl<'a> Lowering<'a> {
             || tyref_is_u8_window(&field_ty, self.llbc)
             || tyref_is_u8_window(&place_ty, self.llbc)
             || constants_box
+            || peel_unsafecell_box_to_slice_spelling(&field_ty, self.llbc).is_some()
+            || peel_unsafecell_box_to_slice_spelling(&place_ty, self.llbc).is_some()
         {
             self.fat_box_vars.push(res.clone());
         }

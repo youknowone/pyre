@@ -12413,16 +12413,14 @@ impl<'a> Transformer<'a> {
         base: &crate::flowspace::model::Variable,
         graph_name: &str,
     ) -> RewriteResult {
+        let base = resolve_alias(base, &self.aliases);
         let Some(VableArrayVar {
             vable_base,
             array_index: arr_idx,
             itemsize,
             is_signed,
             owner,
-        }) = self
-            .vable_array_vars
-            .get(&resolve_alias(base, &self.aliases))
-            .cloned()
+        }) = self.vable_array_vars.get(&base).cloned()
         else {
             // `rewrite_op_getarraysize` asserts `_gckind == 'gc'` then
             // emits `arraylen_gc`. Stamp that from the operand, the same
@@ -12443,7 +12441,7 @@ impl<'a> Transformer<'a> {
             {
                 array = Some(from_ct);
             }
-            let gckind = self.array_gckind_from_base(base, source_gckind);
+            let gckind = self.array_gckind_from_base(&base, source_gckind);
             if gckind != source_gckind || array != had_array {
                 return RewriteResult::Replace(vec![SpaceOperation {
                     result: op.result.clone(),
@@ -25975,7 +25973,7 @@ mod tests {
                         base: tags,
                         field: FieldDescriptor::new("buf", Some("alloc::vec::Vec".into()))
                             .with_vec_part(VecFieldPart::Buf),
-                        ty: ValueType::Ref(None),
+                        ty: ValueType::Int,
                         pure: false,
                     },
                     true,
@@ -52498,9 +52496,8 @@ mod tests {
     }
 
     /// `Arguments::new` `if let (Some, Some) = (&keyword_names_w, &keywords_w)`
-    /// builds `Tuple<Option<Vec>, Option<Vec>>`. UNSIGNED cap intern made
-    /// that Tuple RAW; POINTER intern keeps `setfield_gc_r`
-    /// (`rtuple.py` `GcStruct`).
+    /// builds `Tuple<Option<Vec>, Option<Vec>>`. POINTER intern keeps
+    /// `setfield_gc_r` (`rtuple.py` `GcStruct`).
     #[test]
     fn rewrite_op_setfield_gc_option_vec_tuple_ref_is_kept() {
         use crate::call::CallControl;
@@ -52516,11 +52513,11 @@ mod tests {
             &[
                 (
                     "__pos_0".into(),
-                    "option::Option<Vec<*mut PyObject>>".into(),
+                    "&option::Option<Vec<*mut PyObject>>".into(),
                 ),
                 (
                     "__pos_1".into(),
-                    "option::Option<Vec<*mut PyObject>>".into(),
+                    "&option::Option<Vec<*mut PyObject>>".into(),
                 ),
             ],
             &empty,
@@ -52568,6 +52565,18 @@ mod tests {
                 .flat_map(|block| block.operations.iter())
                 .map(|op| op.kind.clone())
                 .collect::<Vec<_>>()
+        );
+        assert!(
+            transformed.graph.blocks.iter().any(|block| {
+                block.operations.iter().any(|op| {
+                    matches!(
+                        &op.kind,
+                        OpKind::FieldWrite { field, ty: ValueType::Ref(_), .. }
+                            if field.name == "__pos_0"
+                    )
+                })
+            }),
+            "a Tuple of Option<Vec> Ref store must stay a FieldWrite"
         );
     }
 
@@ -52624,6 +52633,121 @@ mod tests {
                 })
             }),
             "a GC tuple Ref load must stay a FieldRead"
+        );
+    }
+
+    /// A GC tuple of materialized `Option<f64>` objects
+    /// (`rtuple.py` `TupleRepr` / `GcStruct`) lowers to `setfield_gc_r`.
+    #[test]
+    fn rewrite_op_setfield_gc_option_float_pair_ref_is_kept() {
+        use crate::call::CallControl;
+
+        let owner = "Tuple<Option<f64>,Option<f64>>";
+        let mut cc = CallControl::new();
+        let mut graph = FunctionGraph::new("option_float_pair_store");
+        let bb = graph.startblock;
+        let base =
+            graph.alloc_value_var_with_type(crate::codewriter::type_state::ConcreteType::GcRef);
+        graph.block_mut(bb).inputargs.push(base.clone());
+        let value =
+            graph.alloc_value_var_with_type(crate::codewriter::type_state::ConcreteType::GcRef);
+        graph.block_mut(bb).inputargs.push(value.clone());
+        graph.push_op_var(
+            bb,
+            OpKind::FieldWrite {
+                base,
+                field: crate::model::FieldDescriptor::new("__pos_0", Some(owner.into())),
+                value: LinkArg::Value(value),
+                ty: ValueType::Ref(None),
+            },
+            false,
+        );
+        let transformed = Transformer::new(&GraphTransformConfig::default())
+            .with_callcontrol(&mut cc)
+            .transform(&graph);
+        assert!(
+            transformed.graph.blocks.iter().all(|block| {
+                block
+                    .operations
+                    .iter()
+                    .all(|op| !matches!(op.kind, OpKind::Abort { .. }))
+            }),
+            "a Tuple of Option<f64> Ref store must not abort: {:?}",
+            transformed
+                .graph
+                .blocks
+                .iter()
+                .flat_map(|block| block.operations.iter())
+                .map(|op| op.kind.clone())
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            transformed.graph.blocks.iter().any(|block| {
+                block.operations.iter().any(|op| {
+                    matches!(
+                        &op.kind,
+                        OpKind::FieldWrite { field, ty: ValueType::Ref(_), .. }
+                            if field.name == "__pos_0"
+                    )
+                })
+            }),
+            "a Tuple of Option<f64> Ref store must stay a FieldWrite"
+        );
+    }
+
+    /// Same owner as `rewrite_op_setfield_gc_option_float_pair_ref_is_kept`:
+    /// a mutable Ref load is `getfield_gc_r`.
+    #[test]
+    fn rewrite_op_getfield_gc_option_float_pair_ref_is_kept() {
+        use crate::call::CallControl;
+
+        let owner = "Tuple<Option<f64>,Option<f64>>";
+        let mut cc = CallControl::new();
+        let mut graph = FunctionGraph::new("option_float_pair_load");
+        let bb = graph.startblock;
+        let base =
+            graph.alloc_value_var_with_type(crate::codewriter::type_state::ConcreteType::GcRef);
+        graph.block_mut(bb).inputargs.push(base.clone());
+        let result = graph
+            .push_op_var(
+                bb,
+                OpKind::FieldRead {
+                    base,
+                    field: crate::model::FieldDescriptor::new("__pos_0", Some(owner.into())),
+                    ty: ValueType::Ref(None),
+                    pure: false,
+                },
+                true,
+            )
+            .unwrap();
+        FunctionGraph::set_concretetype_of_inline(
+            &result,
+            crate::codewriter::type_state::ConcreteType::GcRef,
+        );
+        graph.set_return(bb, Some(result));
+        let transformed = Transformer::new(&GraphTransformConfig::default())
+            .with_callcontrol(&mut cc)
+            .transform(&graph);
+        assert!(
+            transformed.graph.blocks.iter().all(|block| {
+                block
+                    .operations
+                    .iter()
+                    .all(|op| !matches!(op.kind, OpKind::Abort { .. }))
+            }),
+            "a Tuple of Option<f64> Ref load must not abort"
+        );
+        assert!(
+            transformed.graph.blocks.iter().any(|block| {
+                block.operations.iter().any(|op| {
+                    matches!(
+                        &op.kind,
+                        OpKind::FieldRead { field, ty: ValueType::Ref(_), pure: false, .. }
+                            if field.name == "__pos_0"
+                    )
+                })
+            }),
+            "a Tuple of Option<f64> Ref load must stay a FieldRead"
         );
     }
 

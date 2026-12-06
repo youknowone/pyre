@@ -5922,45 +5922,13 @@ impl<'a> Lowering<'a> {
                     } else if let Some(len_var) = fat_len {
                         len_var
                     } else {
-                        let len = self
-                            .graph
-                            .alloc_value_var_with_type(crate::model::ConcreteType::Signed);
-                        let len_kind = if str_family_len {
-                            OpKind::Call {
-                                target: CallTarget::FunctionPath {
-                                    segments: vec!["__strlen".to_string()],
-                                    resolved_path: None,
-                                    fun_decl_id: None,
-                                    specialization: crate::parse::GraphSpecialization::Regular,
-                                },
-                                args: crate::model::call_args(vec![args[0].clone()]),
-                                result_ty: ValueType::Int,
-                            }
-                        } else if first_arg_is_list_view {
-                            OpKind::Call {
-                                target: CallTarget::FunctionPath {
-                                    segments: vec!["__len".to_string()],
-                                    resolved_path: None,
-                                    fun_decl_id: None,
-                                    specialization: crate::parse::GraphSpecialization::Regular,
-                                },
-                                args: crate::model::call_args(vec![args[0].clone()]),
-                                result_ty: ValueType::Int,
-                            }
-                        } else {
-                            OpKind::ArrayLen {
-                                base: self.object_slice_arraylen_base(bb_id, &reg, args[0].clone()),
-                                array_type_id: self.slice_object_array_type_id(&reg),
-                                array: None,
-                                nolength: false,
-                                gckind: crate::model::ArrayGcKind::Gc,
-                            }
-                        };
-                        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
-                            result: Some(len.clone()),
-                            kind: len_kind,
-                        });
-                        len
+                        self.emit_slice_len(
+                            bb_id,
+                            &args[0],
+                            str_family_len,
+                            first_arg_is_list_view,
+                            self.slice_object_array_type_id(&reg),
+                        )
                     };
                     self.emit_int_eq_zero(bb_id, dest_local, len);
                     let target_bb = self.block_id[target];

@@ -252,6 +252,24 @@ fn arguments_new_gc_option_vec_fields_are_parent_getfields() {
         reads_parent_len,
         "match Some(names) of a GC Option<Vec> field must getfield parent {{field}}.len\n{summary}"
     );
+
+    let tuple_option_vec_ref = graph.blocks.iter().any(|block| {
+        block.operations.iter().any(|op| match &op.kind {
+            OpKind::FieldRead { field, ty, .. } => {
+                field.name.starts_with("__pos_")
+                    && field
+                        .owner_root
+                        .as_deref()
+                        .is_some_and(|o| o.starts_with("Tuple<") && o.contains("Option<Vec"))
+                    && matches!(ty, ValueType::Ref(_))
+            }
+            _ => false,
+        })
+    });
+    assert!(
+        tuple_option_vec_ref,
+        "Tuple<Option<Vec>, …> item is a GC pointer (`rtuple.py` TUPLE_TYPE)\n{summary}"
+    );
 }
 
 /// `jtransform.py` `rewrite_op_getsubstruct` is raw-only. Driving the

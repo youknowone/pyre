@@ -7429,6 +7429,8 @@ pub(crate) fn shaped_array_parts(shape: &str) -> Option<(&str, usize)> {
 /// prefixed with `&`. An inline `[T; N]` is the array payload itself:
 /// `get_type_flag` sizes `[u8; 4]` as four bytes, and prefixing `&` would
 /// turn that item into a word-sized reference.
+/// An `Option` of a one-word-item `Vec` is a boxed instance too; other
+/// `Option`s stay inline.
 pub(crate) fn positional_field_type(ty: &str) -> String {
     let ty = ty.trim();
     let value_type = tuple_field_value_type(ty);
@@ -7442,7 +7444,7 @@ pub(crate) fn positional_field_type(ty: &str) -> String {
         && !ty.starts_with("Arc<")
         && !ty.starts_with("Rc<")
         && !crate::vec_layout::field_layout_is_inline_vec(ty)
-        && !ty.starts_with("Option<")
+        && !(ty.starts_with("Option<") && !option_wraps_one_word_vec(ty))
         && !is_rust_heap_string_root(ty)
         && !is_os_path_family_root(ty)
         && !is_os_path_family_root(&majit_ir::descr::canonical_struct_name(ty))
@@ -7451,6 +7453,15 @@ pub(crate) fn positional_field_type(ty: &str) -> String {
     } else {
         ty.to_string()
     }
+}
+
+/// `Option<Vec<one-word>>` held by a tuple is a boxed instance: one GC
+/// pointer item (`rtuple.py` `TUPLE_TYPE`), not the inline header word.
+fn option_wraps_one_word_vec(ty: &str) -> bool {
+    crate::front::result_exc::option_spelling_payload(ty).is_some_and(|payload| {
+        majit_ir::rvec::rust_vec_item_kind_for_spelling(payload, crate::layout::target_word_size())
+            .is_some()
+    })
 }
 
 pub(crate) fn tuple_field_value_type(type_name: &str) -> ValueType {

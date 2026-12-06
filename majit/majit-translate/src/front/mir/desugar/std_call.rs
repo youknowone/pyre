@@ -3803,10 +3803,7 @@ impl<'a> Lowering<'a> {
         field: &FieldDescriptor,
         part: crate::model::VecFieldPart,
     ) -> Variable {
-        let ty = match part {
-            crate::model::VecFieldPart::Buf => ValueType::Ref(None),
-            _ => ValueType::Int,
-        };
+        let ty = ValueType::Int;
         let res = self
             .graph
             .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
@@ -3864,7 +3861,7 @@ impl<'a> Lowering<'a> {
             .with_vec_part(crate::model::VecFieldPart::Len);
         for (field, value, ty) in [
             (cap_field, cap, ValueType::Int),
-            (buf_field, buf, ValueType::Ref(None)),
+            (buf_field, buf, ValueType::Int),
             (len_field, len, ValueType::Int),
         ] {
             self.graph.block_mut(bb_id).operations.push(SpaceOperation {
@@ -10791,6 +10788,21 @@ impl<'a> Lowering<'a> {
         {
             return Some(len);
         }
+        if let Some((owner, field)) = crate::front::mir::vec_buf_length_field(&self.graph, data) {
+            let len = self
+                .graph
+                .alloc_value_var_with_type(crate::model::ConcreteType::Signed);
+            self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                result: Some(len.clone()),
+                kind: OpKind::FieldRead {
+                    base: owner,
+                    field,
+                    ty: ValueType::Int,
+                    pure: false,
+                },
+            });
+            return Some(len);
+        }
         let owner = self.fat_owner_of_window_data(data)?;
         if let Some(len) = self.window_len_companion(&owner) {
             return Some(len);
@@ -10944,24 +10956,6 @@ impl<'a> Lowering<'a> {
     /// ARRAY identity of a `<[T]>::len` / `is_empty` receiver whose `T` is
     /// an object pointer. Every other slice keeps the identity-less length
     /// read. The identity string itself comes from [`slice_array_type_id`].
-    /// `<[PyObject]>::len` / `is_empty` sees the list, so `len` is
-    /// `AbstractListRepr.rtype_len`. A classdef-less receiver takes
-    /// `len_SomeInstance`, which looks up `__len__`.
-    pub(in crate::front::mir) fn object_slice_arraylen_base(
-        &mut self,
-        bb_id: BlockId,
-        reg: &RegularCall,
-        base: Variable,
-    ) -> Variable {
-        if self.slice_object_array_type_id(reg).is_none() {
-            return base;
-        }
-        self.narrow_value_to_instance_root(bb_id, crate::model::LinkArg::Value(base), "[PyObject]")
-            .as_variable()
-            .expect("an object-pointer slice base stays a Variable")
-            .clone()
-    }
-
     pub(in crate::front::mir) fn slice_object_array_type_id(
         &self,
         reg: &RegularCall,

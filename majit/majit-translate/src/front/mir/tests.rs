@@ -282,6 +282,22 @@ fn rust_vec_header_pointer_tuple_field_is_int_banked() {
             "{spelling}"
         );
     }
+    for spelling in [
+        "Option<Vec<*mut u8>>",
+        "option::Option<Vec<*mut usize>>",
+        "core::option::Option<Vec<u64>>",
+    ] {
+        assert_eq!(
+            super::tuple_field_value_type(spelling),
+            ValueType::Ref(None),
+            "{spelling}"
+        );
+        assert_eq!(
+            super::positional_field_type(spelling),
+            format!("&{spelling}"),
+            "{spelling} tuple item is a boxed instance"
+        );
+    }
 }
 
 /// `history.py` `getkind` of a raw `Ptr` to a non-byte primitive is
@@ -6555,6 +6571,171 @@ fn window_opaque_slice_len_uses_pair_length() {
         returns_window_len,
         "count must return a *_len Input or FatLen; graph={}",
         graph.dump()
+    );
+}
+
+/// `<[T]>::len` of a `VecFieldPart::Buf` producer is `rlist.ll_length`.
+#[test]
+fn slice_len_of_vec_buf_producer_is_length_word() {
+    use crate::model::{FieldDescriptor, FunctionGraph, OpKind, ValueType, VecFieldPart};
+
+    let mut graph = FunctionGraph::new("buf_len");
+    let bb = graph.startblock;
+    let vec = graph.alloc_value_var_with_type(crate::model::ConcreteType::Signed);
+    graph.block_mut(bb).inputargs.push(vec.clone());
+    let buf = graph
+        .push_op_var(
+            bb,
+            OpKind::FieldRead {
+                base: vec.clone(),
+                field: FieldDescriptor::new("buf", Some("alloc::vec::Vec".into()))
+                    .with_vec_part(VecFieldPart::Buf),
+                ty: ValueType::Int,
+                pure: false,
+            },
+            true,
+        )
+        .expect("Buf field");
+    let (owner, field) =
+        super::vec_buf_length_field(&graph, &buf).expect("Buf producer names the Vec length word");
+    assert_eq!(owner, vec);
+    assert_eq!(field.vec_part, Some(VecFieldPart::Len));
+    assert_eq!(field.name, "len");
+}
+
+/// `fn f(s: &CodeUnits) -> usize { s.units.len() }` with
+/// `units: UnsafeCell<Box<[u8]>>`. The cell has no runtime class
+/// (`rclass.py` / `lltype.py` `getfield`); `<[T]>::len` is FatLen of
+/// `units` (`rlist.py` `ll_length`).
+#[test]
+fn unsafecell_box_slice_len_is_fat_len() {
+    use crate::model::{OpKind, VecFieldPart};
+
+    let usize_ty = window_usize();
+    let box_ty = serde_json::json!({
+        "Adt": {
+            "id": 2,
+            "builtin": "Box",
+            "generics": {
+                "regions": [],
+                "types": [window_slice()],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let cell_ty = serde_json::json!({
+        "Adt": {
+            "id": 1,
+            "builtin": null,
+            "generics": {
+                "regions": [],
+                "types": [box_ty.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let holder_adt = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": window_empty_generics()}
+    });
+    let holder_ref = serde_json::json!({"Ref": ["Erased", holder_adt.clone(), "Shared"]});
+    let unsafecell = serde_json::json!({
+        "def_id": 1,
+        "item_meta": window_meta(&["core", "cell", "UnsafeCell"], false),
+        "kind": {"Struct": [{
+            "name": "value",
+            "ty": {"TypeVar": {"Bound": [0, 0]}},
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}
+        }]}
+    });
+    let holder = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "CodeUnits"], true),
+        "kind": {"Struct": [{
+            "name": "units",
+            "ty": cell_ty,
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}
+        }]}
+    });
+    let units_place = window_place(
+        serde_json::json!({"Projection": [
+            window_place(serde_json::json!({"Projection": [
+                window_place(serde_json::json!({"Local": 1}), &holder_ref),
+                "Deref"
+            ]}), &holder_adt),
+            {"Field": [null, 0]}
+        ]}),
+        &cell_ty,
+    );
+    let field_len = window_opaque_fun(
+        1,
+        &["core", "slice", "<Impl>", "len"],
+        vec![cell_ty.clone()],
+        usize_ty.clone(),
+    );
+    let (field_unwind, field_ret) = window_unwind_and_return_blocks();
+    let field_caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "units_len"], true),
+        "signature": {"is_unsafe": false, "inputs": [holder_ref], "output": usize_ty},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 1, "locals": [
+                window_local(0, &usize_ty),
+                window_local(1, &holder_ref),
+                window_local(2, &cell_ty)
+            ]},
+            "body": [
+                {
+                    "statements": [{
+                        "span": window_span(),
+                        "kind": {"Assign": [
+                            window_place(serde_json::json!({"Local": 2}), &cell_ty),
+                            {"Use": [{"Read": units_place}, "No"]}
+                        ]}
+                    }],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 1},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": [{"Read": window_place(serde_json::json!({"Local": 2}), &cell_ty)}]}, "dest": window_place(serde_json::json!({"Local": 0}), &usize_ty), "target": 2, "on_unwind": 1}}}
+                },
+                field_unwind,
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": "Return"}
+                },
+                field_ret
+            ]
+        }}
+    });
+    let field_llbc = window_llbc(vec![holder, unsafecell], vec![field_caller, field_len]);
+    let field_graph = crate::test_support::lower_function(&field_llbc, "units_len")
+        .expect("lower CodeUnits.units.len()");
+    let field_ops = window_graph_ops(&field_graph);
+    let field_leafs = window_call_leafs(&field_graph);
+    let units_fat_len = field_ops.iter().any(|op| {
+        matches!(
+            &op.kind,
+            OpKind::FieldRead { field, .. }
+                if field.name == "units" && field.vec_part == Some(VecFieldPart::FatLen)
+        )
+    });
+    assert!(
+        units_fat_len,
+        "UnsafeCell<Box<[u8]>> field len is FatLen of units; leafs={field_leafs:?} graph={}",
+        field_graph.dump()
+    );
+    assert!(
+        !field_ops
+            .iter()
+            .any(|op| matches!(&op.kind, OpKind::ArrayLen { .. })),
+        "UnsafeCell<Box<[u8]>> field len is not ArrayLen; graph={}",
+        field_graph.dump()
     );
 }
 
