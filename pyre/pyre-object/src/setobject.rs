@@ -1031,6 +1031,12 @@ pub trait AbstractUnwrappedSetStrategy: Sized {
         &self,
         set: &W_SetObject,
     ) -> *mut crate::rordereddict::RDict<Self::Key, (), Self::Hasher>;
+    /// `_ll_dictnext` on this strategy's own dict.
+    unsafe fn storage_next_slot(&self, set: &W_SetObject, from: usize) -> isize;
+    /// `d.num_ever_used_items` of this strategy's own dict.
+    unsafe fn storage_entry_slots(&self, set: &W_SetObject) -> usize;
+    /// `entries[slot].key` of this strategy's own dict, `None` on a dead slot.
+    unsafe fn storage_key_at(&self, set: &W_SetObject, slot: usize) -> Option<Self::Key>;
 
     /// `get_empty_storage` — `erase(get_empty_dict())`.
     fn get_empty_storage(&self) -> GCREF
@@ -1164,12 +1170,7 @@ unsafe fn key_at_slot<S: AbstractUnwrappedSetStrategy>(
     set: &W_SetObject,
     slot: usize,
 ) -> Option<S::Key> {
-    unsafe {
-        match (*strategy.storage_ptr(set)).slot_key(slot) {
-            Some(key) => Some(*key),
-            None => None,
-        }
-    }
+    unsafe { strategy.storage_key_at(set, slot) }
 }
 
 /// Snapshot live keys, rooting GC blocks first.
@@ -2019,15 +2020,39 @@ unsafe fn update_object_from_other(dst_slot: usize, src_slot: usize) -> Result<(
     }
 }
 
+/// The storage methods each concrete strategy owns. `setobject.py`
+/// `AbstractUnwrappedSetStrategy` is `_mixin_ = True`: every concrete class
+/// gets its own copy, over its own erasing pair and its own dict type.
+macro_rules! unwrapped_storage_methods {
+    ($storage:ty, $key:ty) => {
+        /// `unerase`.
+        unsafe fn storage_ptr(&self, set: &W_SetObject) -> *mut $storage {
+            debug_assert_eq!(set.strategy.kind, self.kind());
+            set.sstorage as *mut $storage
+        }
+        unsafe fn storage_next_slot(&self, set: &W_SetObject, from: usize) -> isize {
+            let storage = unsafe { &*(set.sstorage as *const $storage) };
+            crate::rordereddict::ll_dictnext(storage, from)
+        }
+        unsafe fn storage_entry_slots(&self, set: &W_SetObject) -> usize {
+            let storage = unsafe { &*(set.sstorage as *const $storage) };
+            storage.entry_slots()
+        }
+        unsafe fn storage_key_at(&self, set: &W_SetObject, slot: usize) -> Option<$key> {
+            let storage = unsafe { &*(set.sstorage as *const $storage) };
+            match storage.slot_key(slot) {
+                Some(key) => Some(*key),
+                None => None,
+            }
+        }
+    };
+}
+
 impl AbstractUnwrappedSetStrategy for IntegerSetStrategy {
     type Key = i64;
     type Hasher = crate::dictmultiobject::IntKeyHash;
 
-    /// `IntegerSetStrategy.unerase`.
-    unsafe fn storage_ptr(&self, set: &W_SetObject) -> *mut IntSetStorage {
-        debug_assert_eq!(set.strategy.kind, self.kind());
-        set.sstorage as *mut IntSetStorage
-    }
+    unwrapped_storage_methods!(IntSetStorage, i64);
 
     fn kind(&self) -> SetStrategyKind {
         SetStrategyKind::Int
@@ -2063,11 +2088,7 @@ impl AbstractUnwrappedSetStrategy for BytesSetStrategy {
     type Key = crate::dictmultiobject::BytesKey;
     type Hasher = crate::dictmultiobject::BytesKeyHash;
 
-    /// `BytesSetStrategy.unerase`.
-    unsafe fn storage_ptr(&self, set: &W_SetObject) -> *mut BytesSetStorage {
-        debug_assert_eq!(set.strategy.kind, self.kind());
-        set.sstorage as *mut BytesSetStorage
-    }
+    unwrapped_storage_methods!(BytesSetStorage, crate::dictmultiobject::BytesKey);
 
     fn kind(&self) -> SetStrategyKind {
         SetStrategyKind::Bytes
@@ -2119,11 +2140,7 @@ impl AbstractUnwrappedSetStrategy for AsciiSetStrategy {
     type Key = crate::celldict::StrKey;
     type Hasher = crate::dictmultiobject::StrKeyBuildHasher;
 
-    /// `AsciiSetStrategy.unerase`.
-    unsafe fn storage_ptr(&self, set: &W_SetObject) -> *mut AsciiSetStorage {
-        debug_assert_eq!(set.strategy.kind, self.kind());
-        set.sstorage as *mut AsciiSetStorage
-    }
+    unwrapped_storage_methods!(AsciiSetStorage, crate::celldict::StrKey);
 
     fn kind(&self) -> SetStrategyKind {
         SetStrategyKind::Ascii
@@ -2183,11 +2200,7 @@ impl AbstractUnwrappedSetStrategy for IdentitySetStrategy {
     type Key = IdentitySetKey;
     type Hasher = crate::dictmultiobject::ObjectKeyBuildHasher;
 
-    /// `IdentitySetStrategy.unerase`.
-    unsafe fn storage_ptr(&self, set: &W_SetObject) -> *mut IdentitySetStorage {
-        debug_assert_eq!(set.strategy.kind, self.kind());
-        set.sstorage as *mut IdentitySetStorage
-    }
+    unwrapped_storage_methods!(IdentitySetStorage, IdentitySetKey);
 
     fn kind(&self) -> SetStrategyKind {
         SetStrategyKind::Identity
@@ -2333,7 +2346,7 @@ where
 
     unsafe fn next_slot(&self, w_set: PyObjectRef, from: usize) -> isize {
         let set = unsafe { &*(w_set as *const W_SetObject) };
-        unsafe { crate::rordereddict::ll_dictnext(&*self.storage_ptr(set), from) }
+        unsafe { self.storage_next_slot(set, from) }
     }
 
     unsafe fn key_at(&self, w_set: PyObjectRef, slot: usize) -> PyObjectRef {
@@ -2345,7 +2358,7 @@ where
 
     unsafe fn num_ever_used_items(&self, w_set: PyObjectRef) -> usize {
         let set = unsafe { &*(w_set as *const W_SetObject) };
-        unsafe { (*self.storage_ptr(set)).entry_slots() }
+        unsafe { self.storage_entry_slots(set) }
     }
 
     unsafe fn iterkey_at(&self, w_set: PyObjectRef, index: usize) -> *mut PyObject {
