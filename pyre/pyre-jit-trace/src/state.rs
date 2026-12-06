@@ -1656,6 +1656,188 @@ fn restore_one_inner_blackhole_stack(
     }
 }
 
+/// The runner is `warmspot.py ll_portal_runner`'s `portal_ptr`
+/// (`PyFrame.dispatch` inside the open enter/leave). pyre-jit owns it
+/// because it runs the eval loop.
+static PYTHON_PORTAL_BH_RUNNER: std::sync::OnceLock<extern "C" fn(i64, i64, i64, i64, i64) -> i64> =
+    std::sync::OnceLock::new();
+
+/// Install the Python-portal blackhole runner. Set once; a second call
+/// with the same function is a no-op.
+pub fn register_python_portal_bh_runner(f: extern "C" fn(i64, i64, i64, i64, i64) -> i64) {
+    if let Some(&existing) = PYTHON_PORTAL_BH_RUNNER.get() {
+        if std::ptr::fn_addr_eq(existing, f) {
+            return;
+        }
+    }
+    let _ = PYTHON_PORTAL_BH_RUNNER.set(f);
+}
+
+/// `get_portal_runner` table for a Python-portal blackhole.
+///
+/// `bhimpl_jit_merge_point`'s recursive-portal arm calls
+/// `portal_runner_adr`. The static table copies `ll_portal_runner_shim`,
+/// which is `execute_frame` for a fresh activation (`compile_tmp_callback`).
+/// Convert, resume, and walker-abort cash walk an already-entered chain, so
+/// the runner is the registered Python-portal blackhole runner (`portal_ptr` =
+/// `PyFrame.dispatch` inside the open enter/leave), the same jd0
+/// `resume_in_blackhole` installs.
+pub fn python_portal_bh_jitdrivers_sd(
+    sd: &majit_metainterp::MetaInterpStaticData,
+) -> std::sync::Arc<[majit_metainterp::blackhole::BhJitDriverSd]> {
+    // `blackhole.py get_portal_runner`:
+    //   jitdriver_sd = self.builder.metainterp_sd.jitdrivers_sd[jdindex]
+    //   fnptr        = adr2int(jitdriver_sd.portal_runner_adr)
+    //   calldescr    = jitdriver_sd.mainjitcode.calldescr
+    //
+    // The table keeps every driver at its own `jdindex`: a resumed jd1 or jd2
+    // jitcode still carries that index, so a one-slot table would leave its
+    // `handle_jitexc_from_bh` unreachable. Only jd0's slot is replaced.
+    let mut table = sd.bh_jitdrivers_sd().to_vec();
+    let extra_info = table
+        .first()
+        .map(|jd| jd.mainjitcode_calldescr.extra_info.clone())
+        .unwrap_or_default();
+    let jd0 =
+        majit_metainterp::blackhole::BhJitDriverSd {
+            result_type: majit_metainterp::blackhole::BhReturnType::Ref,
+            portal_runner_ptr: Some(*PYTHON_PORTAL_BH_RUNNER.get().expect(
+                "register_python_portal_bh_runner must run before a Python-portal blackhole",
+            )),
+            handle_jitexc_from_bh: sd
+                .jitdrivers_sd
+                .first()
+                .and_then(|jd| jd.handle_jitexc_from_bh),
+            mainjitcode_calldescr: {
+                // `get_portal_runner` returns this descr paired with the
+                // Python-portal blackhole runner, and the blackhole
+                // recursive-portal resume (`bhimpl_recursive_call_r` ->
+                // `bh_call_r`) verifies the merged green+red argument banks
+                // against it — so it must describe the portal runner, not the
+                // traced function. The runner consumes the warmspot
+                // `portalfunc_ARGS` (`warmspot.py ll_portal_runner`): greens
+                // `[next_instr:i, is_being_profiled:i, pycode:r]` + reds
+                // `[frame:r, ec:r]` (`interp_jit.py`) = 2 int + 3 ref.
+                // Fresh descr so `descr.py CallDescr.create_call_stub` sees
+                // `"iirrr"` / `'r'`. Cloning a traced-function calldescr and
+                // rewriting those two fields would keep a stub selected for
+                // the traced function (`BhCallDescr::clone` copies a resolved
+                // `call_stub`). `from_arg_classes` leaves the stub unresolved
+                // and keeps extra_info from table[0].
+                majit_metainterp::blackhole::BhCallDescr::from_arg_classes(
+                    "iirrr".to_string(),
+                    'r',
+                    extra_info,
+                )
+            },
+        };
+    match table.first_mut() {
+        Some(slot) => *slot = jd0,
+        None => table.push(jd0),
+    }
+    std::sync::Arc::from(table)
+}
+
+/// Inner `finally` then outer `finally` of `pyframe.py execute_frame`:
+/// `executioncontext.py return_trace`, then `ExecutionContext.leave`.
+///
+/// `blackhole.py bhimpl_ref_return` is `LeaveFrame` only; upstream's
+/// `execute_frame` jitcode above that level runs these hooks. Per-code
+/// jitcode has no such wrapper, so the leave callback does it here.
+/// `Some(exc)` replaces the pending outcome (`execute_frame`).
+pub fn per_code_return_trace_then_leave(
+    frame: *mut pyre_interpreter::PyFrame,
+    mut w_exitvalue: pyre_object::PyObjectRef,
+    mut got_exception: bool,
+) -> Option<i64> {
+    let ec =
+        pyre_interpreter::call::getexecutioncontext() as *mut pyre_interpreter::PyExecutionContext;
+    if ec.is_null() || frame.is_null() {
+        return None;
+    }
+    let anchor = unsafe { pyre_interpreter::eval::FrameAnchor::from_raw(frame) };
+    let roots = pyre_object::gc_roots::push_roots();
+    let exit_slot = roots.base();
+    let exit = roots.pin_root(w_exitvalue);
+    let trace = unsafe { (*ec).return_trace(anchor.live(), exit) };
+    let leave_result = match trace {
+        Err(err) => {
+            got_exception = true;
+            w_exitvalue = roots.get(exit_slot);
+            let mut pending: pyre_interpreter::PyResult = Err(err);
+            let pinned = pyre_interpreter::executioncontext::PinnedResult::pin(&mut pending);
+            let leave_result = unsafe { (*ec).leave(anchor.live(), w_exitvalue, got_exception) };
+            pinned.reload(&mut pending);
+            match leave_result {
+                Err(leave_err) => Err(leave_err),
+                Ok(_) => pending,
+            }
+        }
+        Ok(live) => {
+            w_exitvalue = live;
+            unsafe { (*ec).leave(anchor.live(), w_exitvalue, got_exception) }
+        }
+    };
+    match leave_result {
+        // pyframe.py execute_frame: return_trace/leave replace the pending
+        // outcome. Do not park it on residual-call cells.
+        Err(mut err) => Some(err.to_exc_object() as i64),
+        Ok(_) => None,
+    }
+}
+
+/// Per-code blackhole `on_leave_level`: finished bit, then `execute_frame`'s
+/// finally. Every such level already ran `ExecutionContext.enter`
+/// (`walker_ec_enter` while inlining / CA-cut, republished as `topframeref`
+/// by convert's `on_enter_level`). `leave` has no identity check.
+pub fn finish_per_code_blackhole_level(
+    frame_ptr: i64,
+    w_exitvalue: pyre_object::PyObjectRef,
+    got_exception: bool,
+) -> Option<i64> {
+    finish_blackhole_level_frame(frame_ptr, got_exception);
+    if frame_ptr == 0 {
+        return None;
+    }
+    per_code_return_trace_then_leave(
+        frame_ptr as *mut pyre_interpreter::PyFrame,
+        w_exitvalue,
+        got_exception,
+    )
+}
+
+/// `on_leave_level` for convert-and-run. Per-code levels take
+/// `finish_per_code_blackhole_level`. The portal level is
+/// `continue_entered_frame` → `portal_return_trace_then_leave`
+/// (`bhimpl_jit_merge_point` recursive arm / bottommost CRN).
+pub fn finish_blackhole_level(
+    frame_ptr: i64,
+    portal_frame: i64,
+    ec: *mut pyre_interpreter::PyExecutionContext,
+    exit: majit_metainterp::blackhole::LevelExit,
+) -> Option<i64> {
+    if frame_ptr != 0 && frame_ptr != portal_frame {
+        let (w_exitvalue, got_exception) = match &exit {
+            majit_metainterp::blackhole::LevelExit::Return(word) => {
+                (*word as pyre_object::PyObjectRef, false)
+            }
+            majit_metainterp::blackhole::LevelExit::Exception => (pyre_object::w_none(), true),
+        };
+        return finish_per_code_blackhole_level(frame_ptr, w_exitvalue, got_exception);
+    }
+    // Only no-handler exception leave stores the bit (`handle_operation_error`); a return executed its own flags store.
+    finish_blackhole_level_frame(
+        frame_ptr,
+        matches!(exit, majit_metainterp::blackhole::LevelExit::Exception),
+    );
+    if !ec.is_null() && frame_ptr != 0 {
+        unsafe {
+            (*ec).set_topframeref((*(frame_ptr as *mut pyre_interpreter::PyFrame)).f_backref);
+        }
+    }
+    None
+}
+
 /// `walk_bh_regs` calls this before visiting a blackhole register bank.
 ///
 /// `bhimpl_live` only records the marker pc. Precise liveness is a
@@ -1952,7 +2134,7 @@ pub(crate) fn sub_jitcode_entry_param_colors(code: *const ()) -> Option<Vec<(u8,
         return None;
     }
     let pjc = pyjitcode_for_code(code)?;
-    pjc.pcdep_for_jitcode_pc(0).map(<[_]>::to_vec)
+    pjc.pcdep_for_jitcode_pc(0)
 }
 
 pub(crate) type SubDescrPool = (
@@ -2572,7 +2754,6 @@ pub fn pcdep_trivia_at(jitcode_index: i32, jit_pc: i32) -> Option<Vec<(u8, u16, 
             .get(jitcode_index as usize)?
             .payload
             .pcdep_trivia_for_jitcode_pc(usize::try_from(jit_pc).ok()?)
-            .map(ToOwned::to_owned)
     })
 }
 
@@ -2794,10 +2975,7 @@ pub(crate) fn bridge_semantic_maps_at_with_jitcode_pc(
             // `jitcode_pc` via the predecessor-keyed twins.  Once liveness is
             // decodable, the two sidecars are independently optional: a miss
             // in one must not discard the other.
-            let pcdep = payload
-                .pcdep_for_jitcode_pc(jp)
-                .map(<[_]>::to_vec)
-                .unwrap_or_default();
+            let pcdep = payload.pcdep_for_jitcode_pc(jp).unwrap_or_default();
             let depth = payload
                 .depth_for_jitcode_pc_pred(jp)
                 .map(usize::from)
@@ -3807,18 +3985,12 @@ pub struct PyreSym {
     /// back to NONE, and so the full-body-walk argbox seed can recover the
     /// kept conditional-expression / short-circuit value (#124).
     pub(crate) bridge_stack_oprefs: crate::jitcode_dispatch::RegisterList,
-    /// Kept-stack branch-guard resume coordinate for the full-body walk: the
-    /// guard's OWN jitcode byte offset (`frame0.jitcode_pc`, the mid-opcode
-    /// `goto_if_not`), resolved the same way the blackhole resolves its
-    /// `setposition` (`resolve_resume_pc_with_jitcode_pc`).  A chained-compare /
-    /// short-circuit guard resumes mid-opcode: the opcode-entry marker
-    /// for `py_pc` re-executes the whole comparison from the top, reading
-    /// abstract-register colors that were live at entry but dead (recolored /
-    /// consumed) at the guard — colors the guard snapshot never preserved.  The
-    /// walk must resume where the blackhole does (the guard offset), so the
-    /// re-executed suffix only reads colors the resume data actually carries.
-    /// `None` for a non-branch-guard resume, where the walk
-    /// keeps the opcode-entry offset for `py_pc`.
+    /// Guard-resume walk entry: the encoded rd_numb top-frame jitcode pc
+    /// (`resume.py` `rebuild_from_resumedata` / `blackhole.py` `setposition`).
+    /// A copied guard's storage is the donor's (`get_resumestorage`); the
+    /// walker re-records donor→sharer from that offset, including a trailing
+    /// `-live-` that is not an opcode-entry startpoint. `None` only when the
+    /// resume section stored no non-negative pc.
     pub(crate) bridge_walk_entry_pc: Option<usize>,
     /// JitCode body that owns `bridge_walk_entry_pc`. `resume.py:1049-1056`
     /// constructs the resumed frame and applies its PC from the same resume
@@ -8863,7 +9035,7 @@ impl PyreJitState {
 
     /// Address of the live virtualizable after any minor that ran since
     /// [`Self::publish_frame`].
-    pub(crate) fn live_frame(&self) -> usize {
+    pub fn live_frame(&self) -> usize {
         if let Some(root) = self.frame_root.inner.as_ref() {
             let now = root.get().0;
             if now != 0 {
@@ -10182,12 +10354,9 @@ fn reconstruct_helper_mi_frame_recipe(
 /// `locals_cells_stack_w` array and are rebuilt with that frame, exactly as
 /// `resume.py consume_boxes` rebuilds every MIFrame slot.
 ///
-/// The `None` fallback is semantically equivalent in program result: the caller
-/// declines the multi-frame inline reconstruction and routes to the
-/// conservative single-frame bridge / blackhole resume, which re-enters the
-/// interpreter and resumes correctly — only the inline-frame reconstruction
-/// optimization is forfeited, never correctness. The forward inline capture
-/// declines on the same conditions.
+/// On `None` the caller keeps an empty multi-frame carrier and aborts through
+/// `P2Drain::NoRecipes` to blackhole resume. A root-only bridge would discard
+/// the pending callee result, unlike `resume.py rebuild_from_resumedata`.
 pub(crate) fn reconstruct_inline_recipe(
     ctx: &mut majit_metainterp::TraceCtx,
     frame: &majit_ir::resumedata::RebuiltFrame,
@@ -10272,47 +10441,22 @@ pub(crate) fn reconstruct_inline_recipe(
     if crate::operator_continuation::is_installed_level(frame.jitcode_index)
         || crate::jitcode_dispatch::send_ex_continuation_is_installed_level(frame.jitcode_index)
     {
-        // `resume.py rebuild_from_resumedata` fills this level's registers
-        // from its section like any other frame's. The resume `-live-`
-        // names r0 (pending result) and any extra live refs the tail
-        // keeps (Format's receiver, `_send_ex`'s generator).
-        let mut registers_r = Vec::with_capacity(frame.values.len());
-        for value in &frame.values {
-            let (boxed, _) = bridge_decode_box(
-                ctx,
-                value,
-                Type::Ref,
-                rd_virtuals,
-                resume_data,
-                fail_values,
-                fail_types,
-                backend,
-                cache,
-            );
-            if boxed.is_none() {
-                decline!("OperatorTailBox");
-            }
-            registers_r.push(boxed);
-        }
-        return Some(ReconstructRecipe {
-            code_ptr: std::ptr::null(),
-            jitcode_index: frame.jitcode_index,
-            jitcode_pc: frame.pc,
-            nlocals: 0,
-            valuestackdepth: 0,
-            registers_i: Vec::new(),
-            registers_r,
-            registers_f: Vec::new(),
-            concrete_r: Vec::new(),
-            registers_r_color: Vec::new(),
-            concrete_r_color: Vec::new(),
-            frame: OpRef::NONE,
-            nargs: 0,
-            len_tail: true,
-            ctor_tail: false,
-            rebuilt_frame: None,
-            rebuilt_ec: None,
-        });
+        // `resume.py consume_boxes` fills the bank named by liveness.
+        // The post-residual Truth answer is an int, while its paused
+        // dunder result is a ref at the earlier resume coordinate.
+        let mut recipe = reconstruct_transparent_helper_recipe(
+            ctx,
+            frame,
+            rd_virtuals,
+            resume_data,
+            fail_values,
+            fail_types,
+            backend,
+            cache,
+            in_a_call,
+        )?;
+        recipe.len_tail = true;
+        return Some(recipe);
     }
     if jitcode_is_transparent_helper(frame.jitcode_index) {
         return reconstruct_transparent_helper_recipe(
@@ -13670,7 +13814,11 @@ impl JitState for PyreJitState {
                 // `load_list_of_boxes`).  Those streams stay apart: stack
                 // values cross an instruction boundary only through
                 // `locals_cells_stack_w` (`pyopcode.py` `pushvalue` /
-                // `popvalue` / `peekvalue`).
+                // `popvalue` / `peekvalue`). A register color (including a
+                // dead Const left in a reused color) is not copied into the
+                // vable section. An after-residual call result stays in its
+                // register until the resumed jitcode's `setarrayitem_vable`
+                // stores it.
                 let mut bridge_array_values = live_array_values.clone();
                 bridge_array_values.resize(
                     bridge_array_len,
@@ -13731,24 +13879,14 @@ impl JitState for PyreJitState {
                 // rebuilt registers_r and the full-body-walk argbox seed recover the
                 // kept conditional-expression / short-circuit value.
                 sym.bridge_stack_oprefs.replace(bridge_stack);
-                // Kept-stack branch guards resume the full-body walk at the
-                // guard's OWN mid-opcode jitcode offset — the same resolved
-                // coordinate stored in the frame pc, which blackhole
-                // `setposition`s to — instead of the opcode-entry marker for
-                // `py_pc`. A type-guard deopt (p2 float flip) has live_stack
-                // matching that mid-opcode predecessor, not the opcode-entry
-                // marker's pre-op depth; walking from the marker then declines
-                // (`run_perfn_walk` marker-entry depth check).
-                //
-                // A GETFIELD immediately after a `-live-` (extra-arg `tb_next`)
-                // is also a resolved startpoint. Snapshot capture falls back
-                // to the containing opcode's resume marker
-                // (`resume_snapshot` floor / `portal_merge`) so that walk
-                // still keys a real `-live-`. `None` leaves the walk on the
-                // opcode-entry marker.
-                sym.bridge_walk_entry_pc =
-                    crate::state::frame_pc_is_resolved_offset_at(frame0.jitcode_index, frame0.pc)
-                        .then_some(frame0.pc as usize);
+                // resume.py rebuild_from_resumedata / blackhole.py setposition:
+                // the encoded rd_numb top-frame jitcode pc is the walk entry
+                // (`MIFrame.pc`), even when it is not a startpoint `-live-`.
+                // A copied guard's storage is the donor's (`get_resumestorage`);
+                // the walker re-records donor→sharer from that offset.
+                if frame0.pc >= 0 {
+                    sym.bridge_walk_entry_pc = Some(frame0.pc as usize);
+                }
                 sym.bridge_walk_entry_jitcode_index = frame0.jitcode_index;
                 sym.bridge_local_types = Some(bridge_local_types);
                 // consume_boxes (resume.py) fills `f.registers_r` by abstract
@@ -13830,8 +13968,8 @@ impl JitState for PyreJitState {
         // continues at `framestack[-1]`). Decode each into a lightweight
         // recipe here (while `resume_data` / `virtuals_cache` are in scope);
         // `trace_bytecode` assembles+pushes them right before `interpret()`.
-        // Any callee that cannot be faithfully rebuilt aborts the whole
-        // multi-frame path back to the single-frame bridge.
+        // Any callee that cannot be faithfully rebuilt keeps an empty carrier
+        // so `P2Drain::NoRecipes` aborts the bridge to the full blackhole chain.
         // The outermost (root) frame resumes at its OWN pc once the
         // reconstructed callees return — NOT at the innermost pc that
         // `decode_and_restore_guard_failure` returns as the trace start.
@@ -14178,19 +14316,12 @@ impl JitState for PyreJitState {
         // `write_from_resume_data_partial`, resume.py).  The
         // per-frame liveness section fills the blackhole REGISTERS and never
         // touches the vable (blackhole.py:1376+), so the positional restore
-        // is authoritative for the frame.  Validate it and clear stale slots
-        // beyond valuestackdepth (blackhole fresh-frame parity), which the
-        // vable section restore does not perform.
-        if !self.validate_frame() {
-            return false;
-        }
-        let vsd = self.valuestackdepth();
-        if let Some(arr) = self.locals_cells_stack_array_mut() {
-            for i in vsd..arr.len() {
-                arr[i] = pyre_object::PY_NULL;
-            }
-        }
-        true
+        // is authoritative for the frame.  Callers trim slots above the
+        // *aligned* vsd (`decode_and_restore_guard_failure` after
+        // `correct_resume_vsd`; `restore_reconstructed_frame_values` at
+        // the restored depth). Trimming here at the snapshot vsd would
+        // NULL live locals a later raise is about to reveal.
+        self.validate_frame()
     }
 
     /// resume.py consume_boxes(info, boxes_i, boxes_r, boxes_f) parity:
@@ -14231,7 +14362,12 @@ impl JitState for PyreJitState {
         exception: &majit_metainterp::blackhole::ExceptionState,
     ) -> bool {
         // resume.py consume_boxes parity: write values to the frame.
-        self.restore_guard_failure_values(meta, values, exception)
+        if !self.restore_guard_failure_values(meta, values, exception) {
+            return false;
+        }
+        let vsd = self.valuestackdepth();
+        self.clear_stack_above(vsd);
+        true
     }
 
     /// blackhole.py:1800 parity: multi-frame support.
@@ -16861,6 +16997,7 @@ mod tests {
                 dispatch_switch_pc: None,
                 dispatch_head_by_jit_pc: Vec::new(),
                 pcdep_by_jit_pc: vec![(0, Vec::new())],
+                pcdep_after_pops_by_jit_pc: Vec::new(),
                 depth_pred_by_jit_pc: vec![(0, 1)],
                 depth_trivia_marker_by_jit_pc: vec![(0, Some(1))],
                 depth_trivia_pred_by_jit_pc: vec![(0, Some(1))],
@@ -17052,6 +17189,8 @@ mod tests {
                 majit_ir::Value::Ref(majit_ir::GcRef(live_cell as usize)),
             )),
         );
+        // The array item comes from the vable section (`resume.py consume_vable_info`),
+        // which this after-call fixture explicitly seeds with the result.
         assert_eq!(
             ctx.virtualizable_entry_at(array_base + 2),
             Some((
@@ -17116,15 +17255,38 @@ mod tests {
     /// carrier.
     #[test]
     fn setup_bridge_sym_keeps_helper_resume_recipe() {
+        ensure_test_callbacks();
+        let (index, pc) = zip_two_tuple_next_helper_index_and_live_pc();
+        assert_setup_bridge_sym_keeps_codeless_resume_recipe(index, pc, false);
+    }
+
+    #[test]
+    fn setup_bridge_sym_keeps_completed_constructor_tail_resume_recipe() {
+        ensure_test_callbacks();
+        let index = crate::ctor_continuation::jitcode_index().expect("constructor tail");
+        let pc = crate::ctor_continuation::assembler_resume_pc().expect("post-call tail");
+        assert_eq!(frame_value_count_at(index, pc as i32), 2);
+        assert_setup_bridge_sym_keeps_codeless_resume_recipe(index, pc as i32, true);
+    }
+
+    fn assert_setup_bridge_sym_keeps_codeless_resume_recipe(
+        helper_index: i32,
+        live_pc: i32,
+        ctor_tail: bool,
+    ) {
         use majit_ir::resumedata::{RebuiltFrame, RebuiltValue};
         use majit_metainterp::jitcode::JitCodeBuilder;
         use pyre_interpreter::pyframe::PyFrame;
 
         ensure_test_callbacks();
 
-        let (helper_index, live_pc) = zip_two_tuple_next_helper_index_and_live_pc();
         let helper_banks = frame_liveness_reg_indices_by_bank_from_pc(helper_index, live_pc);
-        let helper_values = rebuilt_values_for_banks(&helper_banks);
+        let mut helper_values = rebuilt_values_for_banks(&helper_banks);
+        if ctor_tail {
+            helper_values.fill(RebuiltValue::Const(majit_ir::Const::from_gcref(
+                majit_ir::GcRef(pyre_object::w_none() as usize),
+            )));
+        }
         assert_eq!(helper_values.len(), helper_banks.total_len());
 
         let raw_code = compile_exec("len(x)").expect("test code should compile");
@@ -17135,13 +17297,17 @@ mod tests {
         let live_off = crate::state::intern_liveness(&[], &[0, 1, 2, 3, 4], &[])
             .expect("bridge liveness must fit in the shared buffer");
         let mut builder = JitCodeBuilder::new();
+        if ctor_tail {
+            builder.inline_call_r_r(0, &[], Some(0));
+        }
+        let root_pc = builder.current_pos();
         let patch = builder.live_placeholder();
         builder.patch_live_offset(patch, live_off);
         let runtime_jitcode = std::sync::Arc::new(builder.finish());
         let pyjit = std::sync::Arc::new(crate::PyJitCode::from_parts(
             runtime_jitcode,
             crate::PyJitCodeMetadata {
-                forward_py_pc_marker_by_jit_pc: Vec::new(),
+                forward_py_pc_marker_by_jit_pc: vec![(root_pc, 0)],
                 forward_py_pc_pred_by_jit_pc: Vec::new(),
                 after_residual_call_resume_marker_by_jit_pc: Vec::new(),
                 after_residual_call_resume_pred_by_jit_pc: Vec::new(),
@@ -17155,6 +17321,7 @@ mod tests {
                 dispatch_switch_pc: None,
                 dispatch_head_by_jit_pc: Vec::new(),
                 pcdep_by_jit_pc: vec![(0, Vec::new())],
+                pcdep_after_pops_by_jit_pc: Vec::new(),
                 depth_pred_by_jit_pc: vec![(0, 1)],
                 depth_trivia_marker_by_jit_pc: vec![(0, Some(1))],
                 depth_trivia_pred_by_jit_pc: vec![(0, Some(1))],
@@ -17167,7 +17334,7 @@ mod tests {
                 result_color_trivia_marker_by_jit_pc: Vec::new(),
                 result_color_trivia_pred_by_jit_pc: Vec::new(),
                 resume_marker_marker_by_jit_pc: Vec::new(),
-                resume_marker_pred_by_jit_pc: vec![(0, Some(0))],
+                resume_marker_pred_by_jit_pc: vec![(0, Some(root_pc))],
                 after_residual_marker_marker_by_jit_pc: Vec::new(),
                 after_residual_marker_pred_by_jit_pc: Vec::new(),
                 result_color_after_residual_marker_by_jit_pc: Vec::new(),
@@ -17185,9 +17352,9 @@ mod tests {
                 const_ref_slots_by_jit_pc: Vec::new(),
                 is_drained: true,
             },
-            std::ptr::null(),
+            frame.getcode() as *const CodeObject,
             false,
-            std::ptr::null(),
+            code_ref,
         ));
         let portal_index = METAINTERP_SD.with(|r| unsafe {
             let ptr = r.borrow_mut().jitcode_for(code_ref, Some(pyjit));
@@ -17213,7 +17380,7 @@ mod tests {
             frames: vec![
                 RebuiltFrame {
                     jitcode_index: portal_index,
-                    pc: 0,
+                    pc: root_pc as i32,
                     values: portal_values,
                 },
                 RebuiltFrame {
@@ -17271,12 +17438,16 @@ mod tests {
         );
         let recipe = &carrier.recipes[0];
         assert!(
-            jitcode_is_transparent_helper(recipe.jitcode_index),
+            jitcode_is_transparent_helper(recipe.jitcode_index) || recipe.ctor_tail,
             "innermost recipe must be a helper resume"
         );
         assert!(recipe.code_ptr.is_null());
         assert_eq!(recipe.jitcode_index, helper_index);
         assert_eq!(recipe.jitcode_pc, live_pc);
+        assert_eq!(recipe.ctor_tail, ctor_tail);
+        let live_boxes = recipe_live_boxes(recipe);
+        assert_eq!(live_boxes.len(), helper_banks.total_len());
+        assert!(live_boxes.iter().all(|value| !value.is_none()));
         assert!(!reconstructed_callee_recipe_is_portable(recipe));
 
         let helper_pjc = pyjitcode_for_jitcode_index(helper_index)
@@ -17287,6 +17458,60 @@ mod tests {
             entry.is_some(),
             "helper recipe must select a drive_bridge_frame_subwalk entry"
         );
+        if ctor_tail {
+            let wrapper = Box::new(JitCode {
+                index: portal_index,
+                payload: pyjitcode_for_jitcode_index(portal_index).expect("root payload"),
+            });
+            sym.jitcode = &*wrapper;
+            let session = std::cell::RefCell::new(crate::jitcode_dispatch::WalkSession::default());
+            let outcome = crate::jitcode_dispatch::drive_bridge_carrier_subwalk(
+                &mut ctx,
+                &session,
+                &sym,
+                root_pc,
+                &helper_pjc,
+                0,
+                0,
+                entry.unwrap(),
+                &recipe.registers_r,
+                &recipe.registers_i,
+                &recipe.registers_f,
+                &[],
+                &[],
+                &[],
+                &[],
+                0,
+                OpRef::NONE,
+                OpRef::NONE,
+                &[],
+                None,
+            )
+            .expect("constructor tail bridge frame")
+            .expect("constructor tail return");
+            assert!(matches!(
+                outcome.0,
+                crate::jitcode_dispatch::DispatchOutcome::SubReturn { .. }
+            ));
+            let resume_position = ctx
+                .ops()
+                .iter()
+                .find(|op| op.opcode == majit_ir::OpCode::GuardNoException)
+                .expect("tail check records its exception guard")
+                .rd_resume_position();
+            let snapshot = ctx.get_snapshot(resume_position).expect("tail snapshot");
+            assert_eq!(
+                snapshot.frames.len(),
+                2,
+                "tail guard keeps the paused root and the tail"
+            );
+            assert_eq!(snapshot.frames[1].jitcode_index as i32, helper_index);
+            assert_eq!(
+                snapshot.frames[1].boxes.len(),
+                1,
+                "instance remains live after the init check"
+            );
+        }
     }
 
     /// Numbered FOR_ITER + zip helper: the portal dest is null-seeded
@@ -17364,6 +17589,7 @@ mod tests {
                 dispatch_switch_pc: None,
                 dispatch_head_by_jit_pc: Vec::new(),
                 pcdep_by_jit_pc: vec![(0, Vec::new())],
+                pcdep_after_pops_by_jit_pc: Vec::new(),
                 depth_pred_by_jit_pc: vec![(0, 1)],
                 depth_trivia_marker_by_jit_pc: vec![(portal_live_pc, Some(1))],
                 depth_trivia_pred_by_jit_pc: vec![(0, Some(1))],
@@ -20434,8 +20660,10 @@ pub(crate) fn setup_reconstructed_callee_frame(
     // value at the color the dispatcher will touch. Placing it at the raw slot
     // index (the old identity assumption) lands it under the wrong register and
     // leaves the true color still holding the portal-red seed (frame/ec) whose
-    // color the register allocator reused for this stack slot. Runs AFTER the
-    // frame/ec seeding so a reused color resolves to the live stack value.
+    // color the register allocator reused for this stack slot. A slot image
+    // does not replace a box the numbering stream put in that color; it still
+    // replaces a frame/ec red seed whose color the register allocator reused
+    // for this stack slot.
     // Falls back to identity when no live color owns the slot (empty map /
     // non-diverging coloring).
     //
