@@ -9966,6 +9966,10 @@ impl<M: Clone> MetaInterp<M> {
         // then dropped, so `ExportedState.adopt_exported_graph` saw released
         // Ops (`unroll.py export_state` `runtime_boxes`).
         let mut trace = recorder.to_tree_loop();
+        // `unroll.py export_state` `runtime_boxes` are these jumpargs. Capture
+        // the recorder arena before `cut_trace_from` mints a suffix arena
+        // (`opencoder.py` `CutTrace`) and drops the source TreeLoop.
+        let jumparg_arena = Rc::clone(&trace.arena);
         let (snapshot_recorder, _recorder_keepalive) = if number_from_recorder {
             (Some(recorder), None)
         } else {
@@ -10124,6 +10128,9 @@ impl<M: Clone> MetaInterp<M> {
         // `UnrollOptimizer::new` mints a fresh compile arena; parent the
         // older trace arena so those boxes stay in the keepalive DAG.
         unroll_opt.compile_arena.add_parent(&trace.arena);
+        // Jumpargs named by `runtime_boxes` stay on `jumparg_arena` when a
+        // cut replaced `trace.arena` (`compile.py` `trace.cut_trace_from`).
+        unroll_opt.compile_arena.add_parent(&jumparg_arena);
         unroll_opt.enable_opts = enable_opts.clone();
         unroll_opt.supports_efficient_uint_mul_high =
             self.backend.supports_efficient_uint_mul_high();
@@ -11950,6 +11957,10 @@ impl<M: Clone> MetaInterp<M> {
             // Decode snapshots and copy `FrontendSlot.concrete` while
             // `walk_active_trace_refs` still forwards this recorder.
             let parked_trace = self.compile_tracing.as_mut().unwrap().snapshot_tree_loop();
+            // `unroll.py export_state` `runtime_boxes` are jumpargs on this
+            // recorder arena. Parent it before `cut_trace_from` replaces
+            // `trace.arena` (`opencoder.py` `CutTrace`).
+            retrace_iter_arena.add_parent(&parked_trace.arena);
             let ctx = self.compile_tracing.take().unwrap();
             let runtime_boxes: Vec<Operand> = jump_args
                 .iter()
