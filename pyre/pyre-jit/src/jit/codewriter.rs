@@ -25085,7 +25085,7 @@ def f(x):
         let site = synthetic_catch_site(&target);
         let source = FrameState::new(Vec::new(), Vec::new(), None, Vec::new(), 0);
         let seeded = exception_landing_state(&mut graph, &source);
-        let edge = handler_entry_state_from_catch_site(&code, &mut graph, &seeded, &site);
+        let edge = unwind_landing_state_from_catch_site(&code, &mut graph, &seeded, &site);
         let mut memo = Vec::new();
         let (plain, _) =
             lookup_or_create_shared_unwind(&mut graph, &mut memo, &site, &edge, &target, 0, false);
@@ -25341,7 +25341,7 @@ def f(x):
         let target = SpamBlockRef::new(graph.new_block(Vec::new()), None);
         let site = synthetic_catch_site(&target);
         let seeded = exception_landing_state(&mut graph, &source);
-        let edge = handler_entry_state_from_catch_site(&code, &mut graph, &seeded, &site);
+        let edge = unwind_landing_state_from_catch_site(&code, &mut graph, &seeded, &site);
         let mut memo = Vec::new();
         let (old, _) =
             lookup_or_create_shared_unwind(&mut graph, &mut memo, &site, &edge, &target, 0, true);
