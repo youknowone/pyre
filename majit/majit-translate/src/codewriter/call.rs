@@ -7957,16 +7957,30 @@ impl CallControl {
     /// pointer); a struct aligns to its widest field, which its total size
     /// does not report. An unregistered struct falls back to the length word,
     /// the alignment every length-prefixed block already satisfies.
+    ///
+    /// An inline `[T; N]` aligns as `T` (`type_align`). `get_type_flag`
+    /// reports the whole span, and `scalar_align` of that span is not the
+    /// element `symbolic.get_array_token` rounds the length word up to.
     fn element_align(&self, elem: Option<&str>, item_size: usize) -> usize {
         let word = crate::layout::target_word_size();
         let scalar_align = |size: usize| size.clamp(1, 8).next_power_of_two();
-        match elem.filter(|name| self.is_known_struct(name)) {
-            Some(name) => self
+        if let Some(name) = elem.filter(|name| self.is_known_struct(name)) {
+            return self
                 .struct_layout_for(name)
                 .and_then(|layout| layout.fields.iter().map(|f| scalar_align(f.size)).max())
-                .unwrap_or(word),
-            None => scalar_align(item_size),
+                .unwrap_or(word);
         }
+        if let Some(name) = elem
+            && crate::front::mir::shaped_array_parts(name).is_some()
+        {
+            let align = type_align(name, &self.raw_alloc_flavor_structs);
+            // `[T; 0]` reports 0 so it does not widen a struct. The length
+            // word is already placed; rounding by 0 panics.
+            if align > 0 {
+                return align;
+            }
+        }
+        scalar_align(item_size)
     }
 
     /// Byte offset of the first item of a `GcTypedArray` — the flat
@@ -9342,9 +9356,18 @@ impl CallControl {
             let at = self
                 .layout_field_offset(sid, owner, fname)
                 .unwrap_or_else(|| {
-                    // `symbolic.get_field_token`: padding belongs before
-                    // this field, not to the preceding field's width.
-                    array_items_base(offset, self.element_align(Some(fty), field_size))
+                    // `symbolic.get_field_token`: `ofs = cstruct offsetof`.
+                    // Padding belongs before this field. `[T; N]` aligns as
+                    // `T` (`type_align`); the span `get_type_flag` stored in
+                    // `field_size` is not that alignment. A known struct
+                    // keeps the alignment `element_align` reads off its fields.
+                    let align = if self.is_known_struct(fty) {
+                        self.element_align(Some(fty), field_size)
+                    } else {
+                        let align = type_align(fty, &self.raw_alloc_flavor_structs);
+                        if align == 0 { 1 } else { align }
+                    };
+                    array_items_base(offset, align)
                 });
             if self.is_known_struct(fty) {
                 if let Some(rest) = path
@@ -29555,6 +29578,17 @@ mod tests {
         assert_eq!(cc.array_items_base(4, Some("u8"), 1), 4);
     }
 
+    /// An inline `[T; N]` element aligns as `T`. The span `get_type_flag`
+    /// reports (3, 12, 16) is not that alignment: rounding a byte header up
+    /// to the span would place `[u8; 3]` at 4 and `[u32; 3]` at 8.
+    #[test]
+    fn array_items_base_aligns_an_inline_array_as_its_element() {
+        let cc = CallControl::new();
+        assert_eq!(cc.array_items_base(1, Some("[u8; 3]"), 3), 1);
+        assert_eq!(cc.array_items_base(1, Some("[u32; 3]"), 12), 4);
+        assert_eq!(cc.array_items_base(1, Some("[u64; 2]"), 16), 8);
+    }
+
     /// The two runtime blocks disagree on where items start. `TypedItemsBlock`
     /// (unboxed list int/float storage) and a length-prefixed `GcArray<T>`
     /// descr are element-aligned via [`CallControl::array_items_base`].
@@ -38592,6 +38626,108 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    /// `{ tag: u8, bytes: [u8; 3], value: u8 }` with no exact layout.
+    /// `symbolic.get_field_token` places `bytes` at 1 and `value` at 4.
+    /// The span of `[u8; 3]` is 3; rounding that span up would put `bytes`
+    /// at 4 and `value` at 7.
+    #[test]
+    fn nested_struct_leaf_places_inline_byte_array_at_element_align() {
+        let mut cc = CallControl::new();
+        let mut fields = crate::front::StructFieldRegistry::default();
+        fields.fields.insert(
+            "InlineByteArray".to_string(),
+            vec![
+                ("tag".to_string(), "u8".to_string()),
+                ("bytes".to_string(), "[u8; 3]".to_string()),
+                ("value".to_string(), "u8".to_string()),
+            ],
+        );
+        cc.set_struct_fields(fields);
+        let (_, _, bytes_size, bytes_at) = cc
+            .nested_struct_leaf("InlineByteArray", "bytes")
+            .expect("bytes");
+        assert_eq!(bytes_at, 1);
+        assert_eq!(bytes_size, 3);
+        let (_, _, value_size, value_at) = cc
+            .nested_struct_leaf("InlineByteArray", "value")
+            .expect("value");
+        assert_eq!(value_at, 4);
+        assert_eq!(value_size, 1);
+    }
+
+    /// `{ tag: u8, words: [u32; 3], next: u8 }`. `[u32; 3]` aligns to 4, so
+    /// `words` starts at 4 and the following field at 16. The span 12 would
+    /// round to 8 and land `next` at 20.
+    #[test]
+    fn nested_struct_leaf_places_inline_u32_array_on_a_four_byte_boundary() {
+        let mut cc = CallControl::new();
+        let mut fields = crate::front::StructFieldRegistry::default();
+        fields.fields.insert(
+            "InlineU32Array".to_string(),
+            vec![
+                ("tag".to_string(), "u8".to_string()),
+                ("words".to_string(), "[u32; 3]".to_string()),
+                ("next".to_string(), "u8".to_string()),
+            ],
+        );
+        cc.set_struct_fields(fields);
+        let (_, _, words_size, words_at) = cc
+            .nested_struct_leaf("InlineU32Array", "words")
+            .expect("words");
+        assert_eq!(words_at, 4);
+        assert_eq!(words_size, 12);
+        let (_, _, _, next_at) = cc
+            .nested_struct_leaf("InlineU32Array", "next")
+            .expect("next");
+        assert_eq!(next_at, 16);
+    }
+
+    /// A known struct field keeps the alignment `element_align` reads off
+    /// its fields (widest scalar), not `type_align` of the struct's name.
+    /// `AlignedInner { x: u32 }` therefore starts at 4 after a leading `u8`,
+    /// and the byte after it sits at 8.
+    #[test]
+    fn nested_struct_leaf_keeps_known_struct_field_alignment() {
+        let inner = "inline_array_align::AlignedInner";
+        let outer = "inline_array_align::AlignedOuter";
+        let layout = StructLayout::from_type_strings(
+            &[("x".into(), "u32".into())],
+            &std::collections::HashSet::new(),
+            &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+            &std::collections::HashSet::new(),
+            &std::collections::HashMap::new(),
+        );
+        assert_eq!(layout.fields[0].size, 4);
+        assert_eq!(layout.size, 4);
+
+        let mut cc = CallControl::new();
+        let sid = majit_ir::descr::struct_id_for_name(inner)
+            .unwrap_or_else(|| majit_ir::descr::StructId::from_canonical(inner));
+        cc.set_struct_layout(sid, layout);
+        cc.set_known_struct_names(std::collections::HashSet::from([inner.to_string()]));
+        let mut fields = crate::front::StructFieldRegistry::default();
+        fields.fields.insert(
+            inner.to_string(),
+            vec![("x".to_string(), "u32".to_string())],
+        );
+        fields.fields.insert(
+            outer.to_string(),
+            vec![
+                ("tag".to_string(), "u8".to_string()),
+                ("nested".to_string(), inner.to_string()),
+                ("tail".to_string(), "u8".to_string()),
+            ],
+        );
+        cc.set_struct_fields(fields);
+
+        let (_, _, _, nested_x) = cc.nested_struct_leaf(outer, "nested.x").expect("nested.x");
+        assert_eq!(nested_x, 4);
+        let (_, _, _, tail) = cc.nested_struct_leaf(outer, "tail").expect("tail");
+        assert_eq!(tail, 8);
     }
 
     /// A GC pointer leaf of a non-first inlined struct is
