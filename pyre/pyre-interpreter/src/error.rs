@@ -1619,7 +1619,8 @@ pub unsafe fn pyerror_slow_to_exc_object(err: *mut PyError) -> *mut pyre_object:
 /// `error.py OperationError.normalize_exception` as
 /// `pyopcode.py PyFrame.handle_operation_error` calls it before
 /// `pushvalue`: an error whose value is already an exception instance
-/// answers that instance with one field read.
+/// answers that instance after publishing the carrier's traceback on it
+/// (`w_value.w_traceback = tb`), one field read + one store.
 ///
 /// # Safety
 /// `err` must be a live `PyErrorObject`.
@@ -1631,7 +1632,14 @@ pub unsafe fn operation_error_normalize_exception(
     unsafe {
         let w_value = (*err).exc_object;
         if !w_value.is_null() && pyre_object::is_exception(w_value) {
-            return w_value;
+            let tb = (*err).application_traceback;
+            if tb.is_null() {
+                return w_value;
+            }
+            if crate::pytraceback::is_pytraceback(tb) {
+                pyre_object::interp_exceptions::w_exception_set_traceback(w_value, tb);
+                return w_value;
+            }
         }
         pyerror_slow_to_exc_object(err as *mut PyError)
     }
