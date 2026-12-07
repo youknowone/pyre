@@ -1103,6 +1103,47 @@ fn build_object_descr_group_with_extra_gc_edges(
     )
 }
 
+/// Rows of `spec` for the declared `payload`, in declared order, when
+/// every declared field names a shipped row of the same geometry and
+/// purity. `None` keeps the declaration as the STRUCT's producer.
+fn shipped_rows_for_declaration(
+    spec: &majit_jitcode::jitcode::BhSizeSpec,
+    obj_size: usize,
+    payload: &[(&'static str, usize, usize, Type, bool, bool, bool)],
+) -> Option<Vec<usize>> {
+    if spec.size != obj_size {
+        return None;
+    }
+    let mut rows = Vec::with_capacity(payload.len());
+    for &(field_key, offset, field_size, field_type, signed, immutable, quasi) in payload {
+        let j = spec.all_fielddescrs.iter().position(|row| {
+            packed_field_intern_key(row) == field_key || row.field_key() == field_key
+        })?;
+        if rows.contains(&j) {
+            return None;
+        }
+        let row = &spec.all_fielddescrs[j];
+        if row.offset != offset
+            || row.field_size != field_size
+            || row.field_type != field_type
+            || row.field_flag != runtime_array_flag(field_type, signed)
+            || row.is_immutable != immutable
+            || row.is_quasi_immutable != quasi
+        {
+            return None;
+        }
+        rows.push(j);
+    }
+    // `publish_borrowed_struct_layout_inner` requires an inlined parent
+    // field to keep `index_in_parent() == leading.len() + i`. Those descrs
+    // are this group's `field_descrs`, so a reordered payload (shipped
+    // slots not a contiguous run) poisons the child mint.
+    if rows.windows(2).any(|pair| pair[1] != pair[0] + 1) {
+        return None;
+    }
+    Some(rows)
+}
+
 /// [`build_object_descr_group_with_extra_gc_edges`] for a struct whose first
 /// field is another object struct (`base: W_BaseException`).
 ///
@@ -1137,6 +1178,72 @@ fn build_object_descr_group_inlining_parent(
         simple_name
     };
     let (_, cache_key) = majit_ir::descr::struct_key_from_owner_or_name(spelling, "");
+    let payload: Vec<_> = fields
+        .iter()
+        .copied()
+        .filter(|&(_, offset, ..)| headerless || offset != pyre_object::pyobject::W_CLASS_OFFSET)
+        .collect();
+    if inlined_parent.is_empty()
+        && majit_ir::descr::struct_layout_absent(cache_key)
+        && let Some(spec) = crate::jitcode_runtime::packed_parent_layout_for(cache_key)
+        && let Some(rows) = shipped_rows_for_declaration(&spec, obj_size, &payload)
+    {
+        let mut specs: Vec<majit_ir::descr::SimpleFieldDescrSpec> = spec
+            .all_fielddescrs
+            .iter()
+            .map(simple_field_spec_from_bh)
+            .collect();
+        for (d, &j) in rows.iter().enumerate() {
+            specs[j].index = field_indices.get(d).copied().unwrap_or(u32::MAX);
+            specs[j].is_class_word = Some(false);
+        }
+        // `get_size_descr_listed` prepends extra_gc `is_w_class` as
+        // `leading`. The shipped list is already `heaptracker.all_fielddescrs`,
+        // so that class word is in `specs`; a second leading duplicates it
+        // (`all_fielddescrs` longer than the packed record) and adds
+        // `leading_len` to every `index_in_parent`. Caller extra_gc edges
+        // stay (gc-only unless they themselves are the class word).
+        let gc_edges: Vec<Arc<dyn FieldDescr>> = extra_gc_edges.to_vec();
+        // Owned-spec arm passes `false`; stage-0 census did not print
+        // `BhSizeSpec.is_immutable`, and no flipped STRUCT was named as
+        // an immutable SizeDescr. Pass `false` as today.
+        let group = majit_ir::descr::make_simple_descr_group_keyed_with_inlined_parent(
+            SIZE_DESCR_TAG | (obj_size as u32 & 0x0FFF_FFFF),
+            obj_size,
+            type_id,
+            cache_key,
+            vtable,
+            true,
+            headerless,
+            false,
+            &specs,
+            &gc_edges,
+            &[],
+        );
+        let field_descrs = rows
+            .iter()
+            .map(|&j| group.field_descrs[j].clone())
+            .collect();
+        let size_descr = group.size_descr;
+        if !simple_name.is_empty() {
+            let key = majit_ir::descr::LLType::Struct(majit_ir::descr::path_hash(simple_name));
+            majit_ir::descr_registry::register_keyed_size(
+                key,
+                size_descr.clone() as majit_ir::DescrRef,
+            );
+        }
+        if !def_path.is_empty() && def_path != simple_name {
+            let key = majit_ir::descr::LLType::Struct(majit_ir::descr::path_hash(def_path));
+            majit_ir::descr_registry::register_keyed_size(
+                key,
+                size_descr.clone() as majit_ir::DescrRef,
+            );
+        }
+        return PyreObjectDescrGroup {
+            size_descr,
+            field_descrs,
+        };
+    }
     // descr.py `get_field_descr` fills `cache[STRUCT][fieldname]` when the
     // name is requested. An absent STRUCT publishes the static field key
     // directly; the owned-spec path below is the second publication.
@@ -1144,13 +1251,6 @@ fn build_object_descr_group_inlining_parent(
         // Same drop as the owned-spec path below: the inherited header
         // leaf is prepended from `(PyObject, w_class)`, not minted under
         // this STRUCT (`heaptracker.all_fielddescrs`).
-        let payload: Vec<_> = fields
-            .iter()
-            .copied()
-            .filter(|&(_, offset, ..)| {
-                headerless || offset != pyre_object::pyobject::W_CLASS_OFFSET
-            })
-            .collect();
         let borrowed: Vec<majit_ir::descr::BorrowedField> = payload
             .iter()
             .enumerate()
@@ -1229,11 +1329,6 @@ fn build_object_descr_group_inlining_parent(
     // The inherited header leaf is prepended from `(PyObject, w_class)`,
     // not minted under this STRUCT. Drop a spec that names those bytes so
     // the outer list contains one descr object for the nested field.
-    let payload: Vec<_> = fields
-        .iter()
-        .copied()
-        .filter(|&(_, offset, ..)| headerless || offset != pyre_object::pyobject::W_CLASS_OFFSET)
-        .collect();
     let specs: Vec<majit_ir::descr::SimpleFieldDescrSpec> = payload
         .iter()
         .enumerate()
@@ -11331,6 +11426,33 @@ mod tests {
         );
     }
 
+    /// Stage 0: `intobject::W_IntObject` is not all-`same` (`intval` status
+    /// `immutable`). First all-`same` STRUCT is `error::PyErrorObject`.
+    #[test]
+    fn a_flipped_group_lists_every_shipped_field_at_its_own_index() {
+        let _ = &*PYERROR_DESCR_GROUP;
+        let key = majit_ir::descr::struct_key_from_owner_or_name("error::PyErrorObject", "").1;
+        let Some(spec) = crate::jitcode_runtime::packed_parent_layout_for(key) else {
+            return;
+        };
+        let size = PYERROR_DESCR_GROUP.size_descr.as_ref();
+        let listed = SizeDescr::all_fielddescrs(size);
+        assert_eq!(listed.len(), spec.all_fielddescrs.len());
+        for (i, fd) in listed.iter().enumerate() {
+            assert_eq!(fd.index_in_parent(), i);
+        }
+        // Declared tuple count after the W_CLASS_OFFSET filter: 14 payload
+        // rows. The static lists a trailing `w_class` that the builder drops.
+        assert_eq!(PYERROR_DESCR_GROUP.field_descrs.len(), 14);
+        let named = field_descr_from_group_named(&*PYERROR_DESCR_GROUP, "kind");
+        let listed_kind = listed
+            .iter()
+            .find(|fd| fd.field_key() == "kind")
+            .cloned()
+            .expect("kind listed");
+        assert!(std::sync::Arc::ptr_eq(&named, &(listed_kind as DescrRef)));
+    }
+
     /// Every layout's class word is the inherited `PyObject` header slot, and
     /// both accessors must name that one field.
     ///
@@ -17729,6 +17851,7 @@ pub(crate) fn declared_group_census(packed: &[u8]) {
         field_flag: majit_ir::descr::ArrayFlag,
         is_immutable: bool,
         is_quasi_immutable: bool,
+        index_in_parent: usize,
         is_header: bool,
     }
     struct DeclaredRow {
@@ -17767,6 +17890,7 @@ pub(crate) fn declared_group_census(packed: &[u8]) {
                     field_flag: fd.field_flag(),
                     is_immutable: fd.is_immutable(),
                     is_quasi_immutable: fd.is_quasi_immutable(),
+                    index_in_parent: fd.index_in_parent(),
                     is_header: fd.is_w_class() || fd.is_typeptr(),
                 })
                 .collect();
@@ -17886,6 +18010,28 @@ pub(crate) fn declared_group_census(packed: &[u8]) {
                 row.key, packed_only,
             );
         }
+
+        let source = if let Some(spec) = first {
+            let shipped = row
+                .fields
+                .iter()
+                .filter(|field| !field.is_header)
+                .all(|field| {
+                    spec.all_fielddescrs.iter().position(|packed_field| {
+                        packed_field_intern_key(packed_field) == field.field_key
+                            || packed_field.field_key() == field.field_key
+                    }) == Some(field.index_in_parent)
+                });
+            if shipped { "shipped" } else { "declared" }
+        } else {
+            "declared"
+        };
+        eprintln!(
+            "[declared-census] producer key={:#x} listed={} source={}",
+            row.key,
+            row.fields.len(),
+            source,
+        );
 
         if matching.is_empty() {
             let decl_leaf = census_last_path_segment(&spelling);
