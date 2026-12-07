@@ -1303,6 +1303,15 @@ fn build_object_descr_group_inlining_parent(
         && let Some(rows) = shipped_rows_for_declaration(&spec, obj_size, &payload)
         && let Some(header_rows) = shipped_header_rows(&spec, headerless)
         && rows.iter().all(|&j| j >= header_rows)
+        // `rclass.py InstanceRepr._setup_repr` types the hidden word
+        // `OBJECTPTR`; a shipped row that the declaration did not name
+        // carries the host field's kind instead, and listing it would take
+        // the word out of `gc_fielddescrs` (`rewrite.py clear_gc_fields`).
+        // Remove this condition when the shipped record types mutate words
+        // itself (section 3).
+        && !spec.all_fielddescrs.iter().enumerate().any(|(j, row)| {
+            !rows.contains(&j) && field_key_is_mutate_word(row.field_key())
+        })
     {
         // The header rows are listed as the parent STRUCT's descr
         // (`leading` in `get_size_descr_listed`), which adds their count
@@ -7578,7 +7587,7 @@ static W_LONG_USER_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|
 });
 
 static W_STATICMETHOD_USER_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
-    build_native_user_mapdict_group(
+    build_native_user_mapdict_group_inlining(
         std::mem::size_of::<pyre_object::function::StaticMethodUser>(),
         pyre_object::function::W_STATICMETHOD_USER_GC_TYPE_ID_CELL.get(),
         &pyre_object::function::STATICMETHOD_USER_TYPE as *const _ as usize,
@@ -7587,11 +7596,12 @@ static W_STATICMETHOD_USER_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLoc
         "StaticMethodUser",
         "function::StaticMethodUser",
         NATIVE_MAPDICT_DESCR_TAG | 0xF40,
+        &W_STATICMETHOD_DESCR_GROUP.field_descrs,
     )
 });
 
 static W_CLASSMETHOD_USER_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
-    build_native_user_mapdict_group(
+    build_native_user_mapdict_group_inlining(
         std::mem::size_of::<pyre_object::function::ClassMethodUser>(),
         pyre_object::function::W_CLASSMETHOD_USER_GC_TYPE_ID_CELL.get(),
         &pyre_object::function::CLASSMETHOD_USER_TYPE as *const _ as usize,
@@ -7600,6 +7610,7 @@ static W_CLASSMETHOD_USER_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock
         "ClassMethodUser",
         "function::ClassMethodUser",
         NATIVE_MAPDICT_DESCR_TAG | 0xF50,
+        &W_CLASSMETHOD_DESCR_GROUP.field_descrs,
     )
 });
 
@@ -11770,6 +11781,70 @@ mod tests {
              header row:\n  {}",
             violations.len(),
             groups.len(),
+            violations.join("\n  "),
+        );
+    }
+
+    /// Every listed `mutate_*` word is a pointer field in `gc_fielddescrs`.
+    ///
+    /// `rclass.py InstanceRepr._setup_repr` appends `('mutate_' + name,
+    /// OBJECTPTR)`. `heaptracker.gc_fielddescrs` lists it;
+    /// `rewrite.py clear_gc_fields` stores NULL into it at every JIT
+    /// allocation (`malloc_zero_filled = false`). An Int listed row
+    /// drops that clear.
+    #[test]
+    fn every_declared_mutate_word_is_a_cleared_pointer_field() {
+        force_all_declared_groups();
+        let gc = majit_ir::descr::gc_cache().lock();
+        let mut violations: Vec<String> = Vec::new();
+        let mut seen_keys: Vec<u64> = Vec::new();
+        let mut check_size = |label: &str, size: &dyn SizeDescr| {
+            let key = size.cache_key();
+            if seen_keys.contains(&key) {
+                return;
+            }
+            seen_keys.push(key);
+            let gc_fields = size.gc_fielddescrs();
+            for fd in size.all_fielddescrs() {
+                if !field_key_is_mutate_word(fd.field_key()) {
+                    continue;
+                }
+                let pointer = fd.is_pointer_field();
+                let gc_listed = gc_fields.iter().any(|gc_fd| Arc::ptr_eq(gc_fd, fd));
+                if pointer && gc_listed {
+                    continue;
+                }
+                violations.push(format!(
+                    "{label} key={:#x} field={} type={:?} is_pointer_field={pointer} \
+                     gc_listed={gc_listed}",
+                    key,
+                    fd.field_key(),
+                    fd.field_type(),
+                ));
+            }
+        };
+        for (def_path, _) in DECLARED_GROUPS {
+            let raw_key = majit_ir::descr::path_hash_for_gc_kind(def_path, false);
+            let gc_key = majit_ir::descr::path_hash_for_gc_kind(def_path, true);
+            for key in [raw_key, gc_key] {
+                let Some(size_ref) = gc._cache_size.get(&majit_ir::descr::LLType::Struct(key))
+                else {
+                    continue;
+                };
+                let Some(size) = size_ref.as_size_descr() else {
+                    continue;
+                };
+                check_size(def_path, size);
+            }
+        }
+        for entry in MODULE_USER_LAYOUT_DESCR_GROUPS.iter() {
+            check_size(entry.def_path, entry.group.size_descr.as_ref());
+        }
+        assert!(
+            violations.is_empty(),
+            "{} listed mutate word(s) are not pointer fields in \
+             gc_fielddescrs — JIT allocation will not NULL them:\n  {}",
+            violations.len(),
             violations.join("\n  "),
         );
     }
@@ -17891,6 +17966,18 @@ fn census_last_path_segment(path: &str) -> &str {
     path.rsplit("::").next().unwrap_or(path)
 }
 
+/// Hidden `mutate_<name>` / `mutate_<name>_lock` word
+/// (`rclass.py InstanceRepr._setup_repr` / `quasiimmut.py
+/// get_mutate_field_name`). The last dotted segment is the field
+/// name: an inlined parent spells `base.mutate_fget`.
+fn field_key_is_mutate_word(field_key: &str) -> bool {
+    field_key
+        .rsplit('.')
+        .next()
+        .unwrap_or(field_key)
+        .starts_with("mutate_")
+}
+
 /// Owner string a packed record carries, or the display-name prefix the
 /// codewriter wrote as `bh_field_name(owner, field)` when `BhSizeSpec.owner`
 /// is empty (`bh_size_spec_for` stores `String::new()`).
@@ -18031,6 +18118,7 @@ pub(crate) fn declared_group_census(packed: &[u8]) {
         is_quasi_immutable: bool,
         index_in_parent: usize,
         is_header: bool,
+        gc_listed: bool,
     }
     struct DeclaredRow {
         key: u64,
@@ -18057,7 +18145,9 @@ pub(crate) fn declared_group_census(packed: &[u8]) {
             ) else {
                 continue;
             };
-            let fields = SizeDescr::all_fielddescrs(size.as_ref())
+            let listed = SizeDescr::all_fielddescrs(size.as_ref());
+            let gc_fields = SizeDescr::gc_fielddescrs(size.as_ref());
+            let fields = listed
                 .iter()
                 .map(|fd| DeclaredField {
                     field_key: fd.field_key().to_string(),
@@ -18070,6 +18160,7 @@ pub(crate) fn declared_group_census(packed: &[u8]) {
                     is_quasi_immutable: fd.is_quasi_immutable(),
                     index_in_parent: fd.index_in_parent(),
                     is_header: fd.is_w_class() || fd.is_typeptr(),
+                    gc_listed: gc_fields.iter().any(|gc_fd| Arc::ptr_eq(gc_fd, fd)),
                 })
                 .collect();
             rows.push(DeclaredRow {
@@ -18148,6 +18239,8 @@ pub(crate) fn declared_group_census(packed: &[u8]) {
                 );
             }
         }
+        let mut all_payload_same = true;
+        let mut positions_agree = first.is_some();
         for (decl_slot, field) in row.fields.iter().enumerate() {
             if field.is_header {
                 continue;
@@ -18158,6 +18251,9 @@ pub(crate) fn declared_group_census(packed: &[u8]) {
                         || packed_field.field_key() == field.field_key
                 })
             });
+            if packed_slot != Some(field.index_in_parent) {
+                positions_agree = false;
+            }
             let status = match (first, packed_slot) {
                 (None, _) | (_, None) => "absent",
                 (Some(spec), Some(j)) => {
@@ -18179,13 +18275,29 @@ pub(crate) fn declared_group_census(packed: &[u8]) {
                     }
                 }
             };
+            if status != "same" {
+                all_payload_same = false;
+            }
             let packed_slot_text = packed_slot
                 .map(|j| j.to_string())
                 .unwrap_or_else(|| "-".to_string());
-            eprintln!(
-                "[declared-census] field key={:#x} name={} status={} decl_slot={} packed_slot={}",
-                row.key, field.field_key, status, decl_slot, packed_slot_text,
-            );
+            if field_key_is_mutate_word(&field.field_key) {
+                eprintln!(
+                    "[declared-census] field key={:#x} name={} status={} decl_slot={} packed_slot={} listed_type={:?} gc_listed={}",
+                    row.key,
+                    field.field_key,
+                    status,
+                    decl_slot,
+                    packed_slot_text,
+                    field.field_type,
+                    field.gc_listed,
+                );
+            } else {
+                eprintln!(
+                    "[declared-census] field key={:#x} name={} status={} decl_slot={} packed_slot={}",
+                    row.key, field.field_key, status, decl_slot, packed_slot_text,
+                );
+            }
             eprintln!(
                 "[declared-census] decl key={:#x} slot={} name={} offset={} size={} type={:?} flag={:?} imm={} quasi={}",
                 row.key,
@@ -18218,26 +18330,22 @@ pub(crate) fn declared_group_census(packed: &[u8]) {
             );
         }
 
-        let source = if let Some(spec) = first {
-            let shipped = row
-                .fields
-                .iter()
-                .filter(|field| !field.is_header)
-                .all(|field| {
-                    spec.all_fielddescrs.iter().position(|packed_field| {
-                        packed_field_intern_key(packed_field) == field.field_key
-                            || packed_field.field_key() == field.field_key
-                    }) == Some(field.index_in_parent)
-                });
-            if shipped { "shipped" } else { "declared" }
+        // `source=shipped` is every non-header listed field `status=same`
+        // (offset/size/type/flag/imm/quasi), matching
+        // `shipped_rows_for_declaration` / `make_declared_simple_group`.
+        // `positions_agree` is the older position-only verdict
+        // (`index_in_parent` coincides with the packed slot).
+        let source = if first.is_some() && all_payload_same {
+            "shipped"
         } else {
             "declared"
         };
         eprintln!(
-            "[declared-census] producer key={:#x} listed={} source={}",
+            "[declared-census] producer key={:#x} listed={} source={} positions_agree={}",
             row.key,
             row.fields.len(),
             source,
+            positions_agree,
         );
 
         if matching.is_empty() {
