@@ -675,7 +675,7 @@ fn simple_size_needs_mint_tid(sd: &SimpleSizeDescr) -> bool {
         && sd.cache_key() != 0
         && !sd.collector_tid_is_fixed()
         && !simple_size_carries_collector_tid(sd)
-        && !(sd.fieldless_shell_mint && sd.all_fielddescrs().is_empty())
+        && !sd.is_fieldless_shell()
 }
 
 /// Descriptor-cache identity for a named low-level struct.
@@ -6368,6 +6368,12 @@ pub trait SizeDescr: Descr {
         &[]
     }
 
+    /// A `get_size_descr` entry whose `heaptracker.all_fielddescrs` list was
+    /// never assigned.
+    fn is_fieldless_shell(&self) -> bool {
+        false
+    }
+
     /// descr.py `self.gc_fielddescrs = gc_fielddescrs`, populated by
     /// `heaptracker.gc_fielddescrs(gccache, STRUCT)` which is
     /// `all_fielddescrs(only_gc=True)` (heaptracker.py + :70 filter
@@ -8262,6 +8268,9 @@ impl SizeDescr for SimpleSizeDescr {
                 .get()
                 .map_or(&[], Vec::as_slice)
         }
+    }
+    fn is_fieldless_shell(&self) -> bool {
+        self.fieldless_shell_mint && self.all_fielddescrs().is_empty()
     }
     fn gc_fielddescrs(&self) -> &[Arc<dyn FieldDescr>] {
         if !self.gc_fielddescrs.is_empty() {
