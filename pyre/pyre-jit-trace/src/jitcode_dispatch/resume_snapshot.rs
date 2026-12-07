@@ -5545,8 +5545,10 @@ fn looked_inside_helper_resume_frames<Sym: WalkSym>(
 
 /// Every helper section has a `resume_marker_jit_pc` that
 /// [`helper_resume_reaches_blocker`] cannot reach. Python frames pass.
-/// `blackhole.py` `blackhole_from_resumedata` refuses a numbered pc whose
-/// remaining body can still reach `bhimpl_abort`.
+/// `resume.py` `blackhole_from_resumedata` rebuilds every encoded section
+/// and runs it from its saved pc without such a scan. The scan stands in
+/// for pyre lowering gaps the blackhole cannot execute (a symbolic fnaddr,
+/// an `abort/` region); closing those gaps retires it.
 fn helper_sections_have_unblocked_markers(frames: &[InlineParentFrame]) -> bool {
     frames.iter().all(|f| {
         if !crate::state::jitcode_is_transparent_helper(f.jitcode_index as i32) {
