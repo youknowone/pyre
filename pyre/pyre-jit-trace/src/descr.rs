@@ -5347,7 +5347,7 @@ static W_TYPE_OBJECT_DESCR_GROUP: LazyLock<majit_ir::descr::SimpleDescrGroup> =
                 mro_w_offset,
                 WORD,
                 Type::Ref,
-                false,
+                true,
                 true,
                 ArrayFlag::Pointer,
                 6,
@@ -5645,11 +5645,9 @@ fn mutate_descr_for_quasi_field_of_parent(field: &DescrRef, parent: &DescrRef) -
 /// Both flags are true: a declared rank is always pure (`descr.py` `!= False`).
 /// Its HeapCache `index` is the interned `(STRUCT, fieldname)` identity.
 ///
-/// `caches` is `celldict.py ModuleDictStrategy.caches`. `heaptracker.py
-/// all_fielddescrs` walks every field of the STRUCT; the JIT never loads
-/// this storage, so each of its words is an opaque `Int` the way
-/// `W_ObjectObject.map` is, one word per slot like `FUNCTION_DESCR_GROUP`
-/// `mutate_*_lock`.
+/// `caches` is `celldict.py ModuleDictStrategy.caches`. `descr.py
+/// get_field_descr` is one descr per STRUCT field; `get_type_flag` of a
+/// nested Struct is `FLAG_STRUCT`. The JIT never loads this storage.
 ///
 /// `mutate_version` is the hidden OBJECTPTR `rclass.py InstanceRepr._setup_repr`
 /// adds (`quasiimmut.py get_mutate_field_name`). `mutate_version_lock` is the
@@ -5691,67 +5689,52 @@ static MODULE_DICT_STRATEGY_DESCR_GROUP: LazyLock<majit_ir::descr::SimpleDescrGr
                 store_is_release: false,
             }
         };
-        let mut specs = vec![field(
-            u32::MAX,
-            "version",
-            version_offset,
-            8,
-            Type::Ref,
-            true,
-            true,
-            ArrayFlag::Pointer,
-            0,
-        )];
-        let mut index_in_parent = 1;
-        let mut remaining = caches_size;
-        let mut caches_offset_cur = caches_offset;
-        let mut caches_word = 0;
-        while remaining > 0 {
-            let field_size = remaining.min(WORD);
-            let key = if caches_word == 0 {
-                "caches".to_string()
-            } else {
-                format!("caches_{caches_word}")
-            };
-            specs.push(field(
+        let specs = vec![
+            field(
                 u32::MAX,
-                &key,
-                caches_offset_cur,
-                field_size,
+                "version",
+                version_offset,
+                8,
+                Type::Ref,
+                true,
+                true,
+                ArrayFlag::Pointer,
+                0,
+            ),
+            field(
+                u32::MAX,
+                "caches",
+                caches_offset,
+                caches_size,
                 Type::Int,
                 false,
                 false,
-                ArrayFlag::Unsigned,
-                index_in_parent,
-            ));
-            caches_offset_cur += field_size;
-            remaining -= field_size;
-            caches_word += 1;
-            index_in_parent += 1;
-        }
-        specs.push(field(
-            u32::MAX,
-            "mutate_version",
-            mutate_offset,
-            WORD,
-            Type::Ref,
-            false,
-            false,
-            ArrayFlag::Pointer,
-            index_in_parent,
-        ));
-        index_in_parent += 1;
-        specs.push(field(
-            u32::MAX,
-            "mutate_version_lock",
-            mutate_lock_offset,
-            WORD,
-            Type::Ref,
-            false,
-            false,
-            ArrayFlag::Pointer,
-            index_in_parent,
-        ));
+                ArrayFlag::Struct,
+                1,
+            ),
+            field(
+                u32::MAX,
+                "mutate_version",
+                mutate_offset,
+                WORD,
+                Type::Ref,
+                false,
+                false,
+                ArrayFlag::Pointer,
+                2,
+            ),
+            field(
+                u32::MAX,
+                "mutate_version_lock",
+                mutate_lock_offset,
+                WORD,
+                Type::Ref,
+                false,
+                false,
+                ArrayFlag::Pointer,
+                3,
+            ),
+        ];
         let cache_key = majit_ir::descr::path_hash("celldict::ModuleDictStrategy");
         let type_id = pyre_object::celldict::module_dict_strategy_gc_type_id();
         // `gc_alloc_storage_box` (`gc_storage.rs`) lays `[GcHeader | T]` and
@@ -5831,10 +5814,10 @@ pub fn is_module_dict_version_field(descr: &DescrRef) -> bool {
 /// `GUARD_GC_TYPE` must not fire against type_id 0.
 ///
 /// `kind` is the stored `StrategyKind` discriminant (`strategy_is` reads it
-/// as a getfield). `imp` is `&'static dyn DictStrategy`
-/// (`two_word_fat_struct`); its data word is `imp`, and the metadata word
-/// is both `imp.vtable` (`VecFieldPart::FatVtable`, Ref) and `imp.len`
-/// (`VecFieldPart::FatLen`, Int) at the same offset — `dyn_fat.rs` emits
+/// as a getfield). `imp` is `&'static dyn DictStrategy` (two-word fat
+/// pointer, `symbolic.get_field_token` size). `imp.vtable`
+/// (`VecFieldPart::FatVtable`, Ref) and `imp.len` (`VecFieldPart::FatLen`,
+/// Int) name the metadata word at the same offset — `dyn_fat.rs` emits
 /// the Int spelling when the word feeds `method_*`. `descr.py
 /// get_field_descr` is one FieldDescr per `(STRUCT, name)` sharing the
 /// parent SizeDescr; without `imp.len` in this group the translator mints
@@ -5847,7 +5830,7 @@ pub fn is_module_dict_version_field(descr: &DescrRef) -> bool {
 static DICT_STRATEGY_REF_DESCR_GROUP: LazyLock<majit_ir::descr::SimpleDescrGroup> =
     LazyLock::new(|| {
         use majit_ir::descr::{ArrayFlag, SimpleFieldDescrSpec};
-        use pyre_object::dictmultiobject::{DictStrategyRef, StrategyKind};
+        use pyre_object::dictmultiobject::{DictStrategy, DictStrategyRef, StrategyKind};
         let kind_offset = core::mem::offset_of!(DictStrategyRef, kind);
         let imp_offset = core::mem::offset_of!(DictStrategyRef, imp);
         let owner_offset = core::mem::offset_of!(DictStrategyRef, owner);
@@ -5893,7 +5876,7 @@ static DICT_STRATEGY_REF_DESCR_GROUP: LazyLock<majit_ir::descr::SimpleDescrGroup
                 u32::MAX,
                 "imp",
                 imp_offset,
-                WORD,
+                core::mem::size_of::<&'static dyn DictStrategy>(),
                 Type::Ref,
                 true,
                 false,
@@ -15466,6 +15449,7 @@ mod tests {
 
     #[test]
     fn module_dict_strategy_field_descrs_have_parent_and_index() {
+        use majit_ir::descr::ArrayFlag;
         let version = module_dict_version_descr();
         let mutate = module_dict_mutate_version_descr();
         let version_field = version.as_field_descr().expect("version field descr");
@@ -15489,7 +15473,6 @@ mod tests {
         let caches_size = core::mem::size_of::<
             parking_lot::Mutex<Option<pyre_object::celldict::GlobalCacheRegistry>>,
         >();
-        let caches_words = caches_size.div_ceil(WORD);
         assert_eq!(version_field.index_in_parent(), 0);
         let caches = &MODULE_DICT_STRATEGY_DESCR_GROUP.field_descrs[1];
         assert_eq!(caches.field_key(), "caches");
@@ -15498,11 +15481,13 @@ mod tests {
             core::mem::offset_of!(pyre_object::celldict::ModuleDictStrategy, caches),
         );
         assert_eq!(caches.field_type(), Type::Int);
+        assert_eq!(caches.field_size(), caches_size);
+        assert_eq!(caches.field_flag(), ArrayFlag::Struct);
         assert_eq!(caches.index_in_parent(), 1);
-        assert_eq!(mutate_field.index_in_parent(), 1 + caches_words);
-        let mutate_lock = &MODULE_DICT_STRATEGY_DESCR_GROUP.field_descrs[2 + caches_words];
+        assert_eq!(mutate_field.index_in_parent(), 2);
+        let mutate_lock = &MODULE_DICT_STRATEGY_DESCR_GROUP.field_descrs[3];
         assert_eq!(mutate_lock.field_key(), "mutate_version_lock");
-        assert_eq!(mutate_lock.index_in_parent(), 2 + caches_words);
+        assert_eq!(mutate_lock.index_in_parent(), 3);
         for (i, descr) in MODULE_DICT_STRATEGY_DESCR_GROUP
             .field_descrs
             .iter()
@@ -15594,7 +15579,10 @@ mod tests {
         );
         assert_eq!(vtable_field.offset(), imp_field.offset() + WORD);
         assert_eq!(len_field.offset(), vtable_field.offset());
-        assert_eq!(imp_field.field_size(), WORD);
+        assert_eq!(
+            imp_field.field_size(),
+            core::mem::size_of::<&'static dyn pyre_object::dictmultiobject::DictStrategy>(),
+        );
         assert_eq!(vtable_field.field_size(), WORD);
         assert_eq!(len_field.field_size(), WORD);
         assert_eq!(imp_field.field_type(), Type::Ref);
