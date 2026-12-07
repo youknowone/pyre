@@ -6883,25 +6883,25 @@ fn consume_published_residual_error_for_cut<Sym: WalkSym>(ctx: &mut WalkContext<
 pub(crate) struct SubWalkRewind {
     pre_fold_pos: majit_metainterp::recorder::TracePosition,
     effects_before: usize,
-    unjournaled_kinds_before: (bool, bool),
+    unjournaled_counts_before: (usize, usize),
 }
 
 impl SubWalkRewind {
     pub(crate) fn new(
         pre_fold_pos: majit_metainterp::recorder::TracePosition,
         effects_before: usize,
-        unjournaled_kinds_before: (bool, bool),
+        unjournaled_counts_before: (usize, usize),
     ) -> Self {
         Self {
             pre_fold_pos,
             effects_before,
-            unjournaled_kinds_before,
+            unjournaled_counts_before,
         }
     }
 
     /// Enclosing walk already carried a recorded-but-unexecuted residual.
     pub(crate) fn unjournaled_before(&self) -> bool {
-        self.unjournaled_kinds_before.0 || self.unjournaled_kinds_before.1
+        self.unjournaled_counts_before.0 != 0 || self.unjournaled_counts_before.1 != 0
     }
 
     /// Whether the walk applied nothing since the rewind point, so the
@@ -6911,7 +6911,7 @@ impl SubWalkRewind {
     /// gateway's rollback arm in [`try_walker_inline_builtin_call`] cannot
     /// flush a `CloseLoop` end after continuing past the rolled-back call.
     /// A mark this descent added is a recorded-but-unexecuted residual
-    /// [`Self::cut`] drops (`fbw_restore_unjournaled_kinds`, the same
+    /// [`Self::cut`] drops (`fbw_restore_unjournaled_counts`, the same
     /// restore `decline_frame_locals_setitem` does), so it does not count.
     pub(crate) fn nothing_applied(&self) -> bool {
         fbw_executed_effect_count() == self.effects_before && !self.unjournaled_before()
@@ -6934,13 +6934,13 @@ impl SubWalkRewind {
         fbw_executed_effect_count() == self.effects_before
     }
 
-    /// Drop this descent's recorded ops and put the unjournaled flags back
+    /// Drop this descent's recorded ops and put the unjournaled counts back
     /// to the snapshot taken at entry.  Residuals the walk recorded without
     /// executing are gone with the cut, so the enclosing walk must not keep
     /// their poison (`decline_frame_locals_setitem`).
     pub(crate) fn cut<Sym: WalkSym>(&self, ctx: &mut WalkContext<'_, '_, Sym>) {
         cut_declined_subwalk(ctx, self.pre_fold_pos);
-        fbw_restore_unjournaled_kinds(self.unjournaled_kinds_before);
+        fbw_restore_unjournaled_counts(self.unjournaled_counts_before);
     }
 }
 
@@ -7858,7 +7858,7 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
     let binder_rewind = SubWalkRewind::new(
         saved_pos,
         fbw_executed_effect_count(),
-        fbw_unjournaled_kinds(),
+        fbw_unjournaled_counts(),
     );
     let array_descr = crate::state::pyobject_gcarray_descr();
     let scope_len_op = ctx.trace_ctx.const_int(nlocals as i64);
@@ -10886,7 +10886,7 @@ pub(crate) fn walk_translated_builtin_wrapper<Sym: WalkSym>(
     let rewind = SubWalkRewind::new(
         pre_fold_pos,
         fbw_executed_effect_count(),
-        fbw_unjournaled_kinds(),
+        fbw_unjournaled_counts(),
     );
     let numbered_call_result = !nested_helper
         && helper_return == HelperReturn::CallResult
@@ -25712,7 +25712,7 @@ fn run_inline_call_subwalk<Sym: WalkSym>(
     let rewind = SubWalkRewind::new(
         pre_fold_pos,
         fbw_executed_effect_count(),
-        fbw_unjournaled_kinds(),
+        fbw_unjournaled_counts(),
     );
     let saved_subwalk_floor = ctx.fbw_mode.subwalk_floor;
     ctx.fbw_mode.subwalk_floor = Some(pre_fold_pos);
