@@ -5127,10 +5127,14 @@ fn helper_unjournaled_effect_since(mark: FbwEffectJournalMark) -> bool {
 /// True when a heap-writing residual, a journaled live-heap effect, or an
 /// unjournaled store has run since the CALL that entered the outermost
 /// helper (published on `session.framestack`, or driver-held) to this
-/// guard. CALL-entry collapse would re-execute that CALL (`pyjitpl.py`
-/// `MetaInterp.capture_resumedata`; `blackhole.py`
-/// `convert_and_run_from_pyjitpl`). A missing mark cannot prove the
-/// interval effect-free, so the caller refuses the guard.
+/// guard, or when the walk holds a recorded residual it declined to
+/// execute (`fbw_mark_unjournaled_effect`). CALL-entry collapse would
+/// re-execute that CALL (`pyjitpl.py` `MetaInterp.capture_resumedata`;
+/// `blackhole.py` `convert_and_run_from_pyjitpl`), and compiled code runs
+/// every recorded residual before the guard fails. The declined-residual
+/// flags are walk-wide, not relative to the helper entry, so any one of
+/// them refuses. A missing mark cannot prove the interval effect-free, so
+/// the caller refuses the guard.
 fn helper_guard_effect_since_call<Sym: WalkSym>(ctx: &WalkContext<'_, '_, Sym>) -> bool {
     let Some(mark) = outermost_helper_journal_mark(ctx) else {
         return true;
@@ -5141,6 +5145,7 @@ fn helper_guard_effect_since_call<Sym: WalkSym>(ctx: &WalkContext<'_, '_, Sym>) 
     fbw_heap_writing_effect_count() != heap_at_entry
         || fbw_journaled_effect_delta_since(mark) != 0
         || helper_unjournaled_effect_since(mark)
+        || fbw_has_unjournaled_effect()
 }
 
 /// Innermost paused Python frame at the CALL entry of the helper this
