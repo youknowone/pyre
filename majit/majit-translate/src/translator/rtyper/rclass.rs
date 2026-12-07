@@ -4801,12 +4801,6 @@ impl Repr for InstanceRepr {
                 .first()
                 .ok_or_else(|| TyperError::message("InstanceRepr.rtype_type: args_s[0] missing"))?
                 .can_be_none();
-            if can_be_none {
-                let name = self.classname();
-                return Err(TyperError::message(format!(
-                    "rtype_type: enum-mode {name} can be None (rtagged ll_unboxed_getclass_canbenone analog not ported)"
-                )));
-            }
             // upstream `vinst, = hop.inputargs(self.common_repr())`.
             let instance_repr = self.common_repr()?;
             let mut vinst =
@@ -4814,6 +4808,25 @@ impl Repr for InstanceRepr {
             let vinst = vinst
                 .pop()
                 .expect("one converted argument for unary type operation");
+            if can_be_none {
+                // rtagged `ll_unboxed_getclass_canbenone`: the common
+                // repr is the enum base; a leaf is upcast first.
+                let table = instance_repr.enum_class_table()?;
+                let table_lltype = table.concretetype.clone().ok_or_else(|| {
+                    TyperError::message(
+                        "InstanceRepr.rtype_type: enum class table missing concretetype",
+                    )
+                })?;
+                let rtyper = self.rtyper.upgrade().ok_or_else(|| {
+                    TyperError::message("InstanceRepr.rtype_type: rtyper weak ref expired")
+                })?;
+                let helper = rtyper.lowlevel_helper_function(
+                    "ll_enum_getclass_canbenone",
+                    vec![instance_repr.lowleveltype().clone(), table_lltype],
+                    CLASSTYPE.clone(),
+                )?;
+                return hop.gendirectcall(&helper, vec![vinst, Hlvalue::Constant(table)]);
+            }
             let mut llops = hop.llops.borrow_mut();
             return Ok(Some(instance_repr.gettype_from_enum(vinst, &mut llops)?));
         }
@@ -5412,15 +5425,49 @@ impl Repr for InstanceRepr {
                     TyperError::message("InstanceRepr.rtype_isinstance: args_s[0] missing")
                 })?
                 .can_be_none();
-            if can_be_none {
-                let name = self.classname();
-                return Err(TyperError::message(format!(
-                    "rtype_isinstance: enum-mode {name} can be None (rtagged `if not obj` arm not ported)"
-                )));
-            }
             // rtagged `v_obj, v_cls = hop.inputargs(self.common_repr(), ...)`.
             let instance_repr = self.common_repr()?;
             let v_obj = hop.inputarg(instance_repr.as_ref() as &dyn Repr, 0)?;
+            if can_be_none {
+                let self_cd = self.classdef.as_ref().ok_or_else(|| {
+                    TyperError::message("InstanceRepr.rtype_isinstance: enum-mode classdef missing")
+                })?;
+                if self_cd.borrow().issubclass(&classdef) {
+                    let v = hop
+                        .llops
+                        .borrow_mut()
+                        .genop(
+                            "ptr_nonzero",
+                            vec![v_obj],
+                            GenopResult::LLType(LowLevelType::Bool),
+                        )
+                        .expect("ptr_nonzero with Bool result yields a Variable");
+                    return Ok(Some(Hlvalue::Variable(v)));
+                }
+                let is_variant_of_this_base = self.is_enum_base()
+                    && classdef
+                        .borrow()
+                        .basedef
+                        .as_ref()
+                        .is_some_and(|bd| Rc::ptr_eq(bd, self_cd));
+                if !is_variant_of_this_base {
+                    return Ok(Some(Hlvalue::Constant(Constant::with_concretetype(
+                        ConstValue::Bool(false),
+                        LowLevelType::Bool,
+                    ))));
+                }
+                let tag = enum_variant_tag(&classdef)?;
+                let c_tag = Constant::with_concretetype(ConstValue::Int(tag), LowLevelType::Signed);
+                let rtyper = self.rtyper.upgrade().ok_or_else(|| {
+                    TyperError::message("InstanceRepr.rtype_isinstance: rtyper weak ref expired")
+                })?;
+                let helper = rtyper.lowlevel_helper_function(
+                    "ll_enum_isinstance_const",
+                    vec![instance_repr.lowleveltype().clone(), LowLevelType::Signed],
+                    LowLevelType::Bool,
+                )?;
+                return hop.gendirectcall(&helper, vec![v_obj, Hlvalue::Constant(c_tag)]);
+            }
             let mut llops = hop.llops.borrow_mut();
             return Ok(Some(
                 instance_repr.rtype_isinstance_enum(&classdef, v_obj, &mut llops)?,
@@ -8306,6 +8353,21 @@ pub(crate) mod tests {
         Hlvalue::Variable(v)
     }
 
+    fn helper_graph_opnames(helper: &LowLevelFunction) -> Vec<String> {
+        let pygraph = helper.graph.as_ref().expect("helper graph");
+        let graph = pygraph.graph.borrow();
+        let mut names = Vec::new();
+        let start = graph.startblock.borrow();
+        names.extend(start.operations.iter().map(|op| op.opname.clone()));
+        for exit in &start.exits {
+            if let Some(target) = &exit.borrow().target {
+                let block = target.borrow();
+                names.extend(block.operations.iter().map(|op| op.opname.clone()));
+            }
+        }
+        names
+    }
+
     #[test]
     fn enum_base_class_reads_vtable_table_by_discriminant() {
         use crate::translator::rtyper::lltypesystem::lltype::LowLevelValue;
@@ -8453,6 +8515,238 @@ pub(crate) mod tests {
             llops_leaf.ops.is_empty(),
             "variant vs base does not emit ops, ops={:?}",
             llops_leaf.ops
+        );
+    }
+
+    #[test]
+    fn enum_nullable_type_uses_getclass_canbenone_helper() {
+        use crate::annotator::model::{SomeInstance, SomeObject, SomeTypeOf, SomeValue};
+        use crate::flowspace::model::SpaceOperation;
+        use crate::translator::rtyper::lltypesystem::lltype::_ptr_obj;
+        use crate::translator::rtyper::normalizecalls::assign_inheritance_ids;
+        use std::cell::RefCell as StdRef;
+
+        let (ann, rtyper, base, variant_cd, base_repr, variant_repr, _tag) =
+            fixture_choice_enum("Yes");
+        assign_inheritance_ids(&ann);
+        let table = base_repr.enum_class_table().expect("enum class table");
+        let table_lltype = table.concretetype.clone().expect("table concretetype");
+        let helper = rtyper
+            .lowlevel_helper_function(
+                "ll_enum_getclass_canbenone",
+                vec![base_repr.lowleveltype().clone(), table_lltype],
+                CLASSTYPE.clone(),
+            )
+            .expect("ll_enum_getclass_canbenone");
+        let opnames = helper_graph_opnames(&helper);
+        assert!(
+            opnames.iter().any(|n| n == "ptr_nonzero"),
+            "helper must null-check, ops={opnames:?}"
+        );
+        assert!(
+            opnames.iter().any(|n| n == "getfield"),
+            "helper must read inst___discriminant, ops={opnames:?}"
+        );
+        assert!(
+            opnames.iter().any(|n| n == "getarrayitem"),
+            "helper must index the class table, ops={opnames:?}"
+        );
+
+        let make_hop = |repr: &Arc<InstanceRepr>, classdef: Rc<RefCell<ClassDef>>| {
+            let v_obj = Variable::new();
+            v_obj.set_concretetype(Some(repr.lowleveltype().clone()));
+            let v_obj_h = Hlvalue::Variable(v_obj.clone());
+            let v_result = Variable::new();
+            let spaceop =
+                SpaceOperation::new("type", vec![v_obj_h.clone()], Hlvalue::Variable(v_result));
+            let llops = Rc::new(StdRef::new(LowLevelOpList::new(rtyper.clone(), None)));
+            let hop = HighLevelOp::new(rtyper.clone(), spaceop, Vec::new(), llops);
+            hop.args_v.borrow_mut().push(v_obj_h);
+            hop.args_s
+                .borrow_mut()
+                .push(SomeValue::Instance(SomeInstance {
+                    base: SomeObject::default(),
+                    classdef: Some(classdef),
+                    can_be_none: true,
+                    flags: Default::default(),
+                }));
+            hop.args_r.borrow_mut().push(Some(repr.clone()));
+            *hop.s_result.borrow_mut() =
+                Some(SomeValue::TypeOf(SomeTypeOf::new(vec![Rc::new(v_obj)])));
+            *hop.r_result.borrow_mut() = Some(get_type_repr(&rtyper).expect("type repr"));
+            hop
+        };
+
+        let hop = make_hop(&base_repr, base.clone());
+        let out = base_repr
+            .rtype_type(&hop)
+            .expect("nullable enum type() must rtype")
+            .expect("type() returns a class pointer");
+        assert!(matches!(out, Hlvalue::Variable(_)));
+        let ops = hop.llops.borrow();
+        assert!(
+            ops.ops.iter().any(|op| op.opname == "direct_call"),
+            "nullable rtype_type must gendirectcall the helper, ops={:?}",
+            ops.ops
+        );
+        let call = ops
+            .ops
+            .iter()
+            .find(|op| op.opname == "direct_call")
+            .expect("direct_call");
+        let Hlvalue::Constant(c_func) = &call.args[0] else {
+            panic!("direct_call arg0 must be a function pointer constant");
+        };
+        let ConstValue::LLPtr(ptr) = &c_func.value else {
+            panic!("direct_call arg0 must carry LLPtr");
+        };
+        let Ok(_ptr_obj::Func(func)) = ptr._obj() else {
+            panic!("direct_call arg0 must point to a function");
+        };
+        assert_eq!(func._name, "ll_enum_getclass_canbenone");
+
+        let hop_leaf = make_hop(&variant_repr, variant_cd);
+        variant_repr
+            .rtype_type(&hop_leaf)
+            .expect("nullable variant type() must rtype")
+            .expect("type() returns a class pointer");
+        let leaf_ops = hop_leaf.llops.borrow();
+        assert!(
+            leaf_ops.ops.iter().any(|op| op.opname == "direct_call"),
+            "nullable leaf rtype_type upcasts to the base helper, ops={:?}",
+            leaf_ops.ops
+        );
+    }
+
+    #[test]
+    fn enum_nullable_isinstance_helper_graph() {
+        use crate::annotator::model::{SomeInstance, SomeObject, SomePBC, SomeValue};
+        use crate::flowspace::model::SpaceOperation;
+        use crate::translator::rtyper::lltypesystem::lltype::_ptr_obj;
+        use crate::translator::rtyper::normalizecalls::assign_inheritance_ids;
+        use std::cell::RefCell as StdRef;
+
+        let (ann, rtyper, base, variant_cd, base_repr, variant_repr, _tag) =
+            fixture_choice_enum("Yes");
+        assign_inheritance_ids(&ann);
+        let helper = rtyper
+            .lowlevel_helper_function(
+                "ll_enum_isinstance_const",
+                vec![base_repr.lowleveltype().clone(), LowLevelType::Signed],
+                LowLevelType::Bool,
+            )
+            .expect("ll_enum_isinstance_const");
+        let opnames = helper_graph_opnames(&helper);
+        assert!(
+            opnames.iter().any(|n| n == "ptr_nonzero"),
+            "helper must null-check, ops={opnames:?}"
+        );
+        assert!(
+            opnames.iter().any(|n| n == "getfield"),
+            "helper must read inst___discriminant, ops={opnames:?}"
+        );
+        assert!(
+            opnames.iter().any(|n| n == "int_eq"),
+            "helper must compare the tag, ops={opnames:?}"
+        );
+
+        let classdesc = variant_cd.borrow().classdesc.clone();
+        let s_cls = SomeValue::PBC(SomePBC::new(vec![DescEntry::Class(classdesc)], false));
+        let v_obj = Variable::new();
+        v_obj.set_concretetype(Some(base_repr.lowleveltype().clone()));
+        let v_obj_h = Hlvalue::Variable(v_obj);
+        let v_cls = Variable::new();
+        v_cls.set_concretetype(Some(CLASSTYPE.clone()));
+        let v_result = Variable::new();
+        let spaceop = SpaceOperation::new(
+            "isinstance",
+            vec![v_obj_h.clone(), Hlvalue::Variable(v_cls)],
+            Hlvalue::Variable(v_result),
+        );
+        let llops = Rc::new(StdRef::new(LowLevelOpList::new(rtyper.clone(), None)));
+        let hop = HighLevelOp::new(rtyper.clone(), spaceop, Vec::new(), llops);
+        hop.args_v.borrow_mut().push(v_obj_h);
+        hop.args_s
+            .borrow_mut()
+            .push(SomeValue::Instance(SomeInstance {
+                base: SomeObject::default(),
+                classdef: Some(base),
+                can_be_none: true,
+                flags: Default::default(),
+            }));
+        hop.args_s.borrow_mut().push(s_cls);
+        hop.args_r.borrow_mut().push(Some(base_repr.clone()));
+
+        let out = base_repr
+            .rtype_isinstance(&hop)
+            .expect("nullable enum isinstance must rtype")
+            .expect("isinstance returns Bool");
+        assert!(matches!(out, Hlvalue::Variable(_)));
+        let ops = hop.llops.borrow();
+        let call = ops
+            .ops
+            .iter()
+            .find(|op| op.opname == "direct_call")
+            .expect("nullable variant isinstance gendirectcalls the helper");
+        let Hlvalue::Constant(c_func) = &call.args[0] else {
+            panic!("direct_call arg0 must be a function pointer constant");
+        };
+        let ConstValue::LLPtr(ptr) = &c_func.value else {
+            panic!("direct_call arg0 must carry LLPtr");
+        };
+        let Ok(_ptr_obj::Func(func)) = ptr._obj() else {
+            panic!("direct_call arg0 must point to a function");
+        };
+        assert_eq!(func._name, "ll_enum_isinstance_const");
+
+        let hop_leaf = {
+            let v_obj = Variable::new();
+            v_obj.set_concretetype(Some(variant_repr.lowleveltype().clone()));
+            let v_obj_h = Hlvalue::Variable(v_obj);
+            let v_result = Variable::new();
+            let spaceop = SpaceOperation::new(
+                "isinstance",
+                vec![v_obj_h.clone()],
+                Hlvalue::Variable(v_result),
+            );
+            let llops = Rc::new(StdRef::new(LowLevelOpList::new(rtyper.clone(), None)));
+            let hop = HighLevelOp::new(rtyper, spaceop, Vec::new(), llops);
+            hop.args_v.borrow_mut().push(v_obj_h);
+            hop.args_s
+                .borrow_mut()
+                .push(SomeValue::Instance(SomeInstance {
+                    base: SomeObject::default(),
+                    classdef: Some(variant_cd.clone()),
+                    can_be_none: true,
+                    flags: Default::default(),
+                }));
+            let base_desc = variant_cd
+                .borrow()
+                .basedef
+                .as_ref()
+                .map(|bd| bd.borrow().classdesc.clone());
+            let classdesc = base_desc.expect("variant has a base");
+            hop.args_s.borrow_mut().push(SomeValue::PBC(SomePBC::new(
+                vec![DescEntry::Class(classdesc)],
+                false,
+            )));
+            hop.args_r.borrow_mut().push(Some(variant_repr.clone()));
+            hop
+        };
+        variant_repr
+            .rtype_isinstance(&hop_leaf)
+            .expect("nullable leaf isinstance base")
+            .expect("isinstance returns Bool");
+        let leaf_ops = hop_leaf.llops.borrow();
+        assert!(
+            leaf_ops.ops.iter().any(|op| op.opname == "ptr_nonzero"),
+            "leaf isinstance of the base is ptr_nonzero, ops={:?}",
+            leaf_ops.ops
+        );
+        assert!(
+            leaf_ops.ops.iter().all(|op| op.opname != "direct_call"),
+            "leaf isinstance of the base does not call the helper, ops={:?}",
+            leaf_ops.ops
         );
     }
 
