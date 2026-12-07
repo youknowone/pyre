@@ -128,7 +128,7 @@ majit's GC (`majit-gc`) ports the same lineage (nursery + oldgen + incremental m
 
 RPython's vectorizer targets SSE/AVX directly.
 
-majit uses Cranelift's `I64X2`/`F64X2` SIMD types for platform-independent vectorization, including dependency graph analysis, pack group detection, cost modeling, and instruction scheduling.
+majit ports the vectorizer pass (`optimizeopt::vector`, with `I64X2`/`F64X2` SIMD lowering in `majit-backend-cranelift`), currently **Cranelift-only and default-OFF** (`vec_all=0`). The primary `dynasm` backend (x86 SSE/AVX, AArch64 NEON) and `wasm` do not yet implement vector lowering (`vector_register_size() == 0`).
 
 ## Crate structure
 
@@ -148,8 +148,9 @@ majit/                        # facade crate (re-exports the crates below)
 ├── majit-gc/                 # GC: nursery + oldgen + incremental + card marking
 ├── majit-macros/             # Proc macros: #[jit_driver], #[elidable], #[dont_look_inside], …
 ├── charon-corpus/            # Checked-in LLBC corpus for translate tests
-└── examples/                 # 11 toy interpreters (tl, tla, tlc, tlr, tiny2, tiny3,
-                              #   tinyframe, braininterp, calc, dualtape, i64env)
+└── examples/                 # 14 toy interpreters (13 using #[jit_interp]: tl, tla, tlc, tlr,
+                              #   tiny2, tiny3, tinyframe, braininterp, cel, dualtape, i64env,
+                              #   regex, spcount; plus calc)
 ```
 
 Consumers today: **pyre** (`pyre-jit`, `pyre-jit-trace` — the Charon path),
