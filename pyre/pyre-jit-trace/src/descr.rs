@@ -1103,6 +1103,26 @@ fn build_object_descr_group_with_extra_gc_edges(
     )
 }
 
+/// Number of leading shipped rows that are the inherited `PyObject`
+/// header leaf. `heaptracker.py all_fielddescrs` lists that leaf as
+/// `get_field_descr(gccache, PARENT, name)`, the parent STRUCT's own
+/// FieldDescr, so the group lists `shared_pyobject_w_class_descr()` in
+/// its place. `None` when a headered record does not open with it.
+fn shipped_header_rows(
+    spec: &majit_jitcode::jitcode::BhSizeSpec,
+    headerless: bool,
+) -> Option<usize> {
+    if headerless {
+        return Some(0);
+    }
+    let row = spec.all_fielddescrs.first()?;
+    (row.offset == pyre_object::pyobject::W_CLASS_OFFSET
+        && row.field_type == Type::Ref
+        && row.field_size == WORD
+        && row.index_in_parent == 0)
+        .then_some(1)
+}
+
 /// Rows of `spec` for the declared `payload`, in declared order, when
 /// every declared field names a shipped row of the same geometry and
 /// purity. `None` keeps the declaration as the STRUCT's producer.
@@ -1281,23 +1301,30 @@ fn build_object_descr_group_inlining_parent(
         && majit_ir::descr::struct_layout_absent(cache_key)
         && let Some(spec) = crate::jitcode_runtime::packed_parent_layout_for(cache_key)
         && let Some(rows) = shipped_rows_for_declaration(&spec, obj_size, &payload)
+        && let Some(header_rows) = shipped_header_rows(&spec, headerless)
+        && rows.iter().all(|&j| j >= header_rows)
     {
-        let mut specs: Vec<majit_ir::descr::SimpleFieldDescrSpec> = spec
-            .all_fielddescrs
+        // The header rows are listed as the parent STRUCT's descr
+        // (`leading` in `get_size_descr_listed`), which adds their count
+        // back onto every `index_in_parent` below.
+        let mut specs: Vec<majit_ir::descr::SimpleFieldDescrSpec> = spec.all_fielddescrs
+            [header_rows..]
             .iter()
             .map(simple_field_spec_from_bh)
             .collect();
-        for (d, &j) in rows.iter().enumerate() {
-            specs[j].index = field_indices.get(d).copied().unwrap_or(u32::MAX);
-            specs[j].is_class_word = Some(false);
+        for s in &mut specs {
+            s.index_in_parent -= header_rows;
         }
-        // `get_size_descr_listed` prepends extra_gc `is_w_class` as
-        // `leading`. The shipped list is already `heaptracker.all_fielddescrs`,
-        // so that class word is in `specs`; a second leading duplicates it
-        // (`all_fielddescrs` longer than the packed record) and adds
-        // `leading_len` to every `index_in_parent`. Caller extra_gc edges
-        // stay (gc-only unless they themselves are the class word).
-        let gc_edges: Vec<Arc<dyn FieldDescr>> = extra_gc_edges.to_vec();
+        for (d, &j) in rows.iter().enumerate() {
+            let s = &mut specs[j - header_rows];
+            s.index = field_indices.get(d).copied().unwrap_or(u32::MAX);
+            s.is_class_word = Some(false);
+        }
+        let mut gc_edges: Vec<Arc<dyn FieldDescr>> = Vec::new();
+        if header_rows != 0 {
+            gc_edges.push(inherited_w_class_gc_edge());
+        }
+        gc_edges.extend(extra_gc_edges.iter().cloned());
         // Owned-spec arm passes `false`; stage-0 census did not print
         // `BhSizeSpec.is_immutable`, and no flipped STRUCT was named as
         // an immutable SizeDescr. Pass `false` as today.
@@ -1316,7 +1343,7 @@ fn build_object_descr_group_inlining_parent(
         );
         let field_descrs = rows
             .iter()
-            .map(|&j| group.field_descrs[j].clone())
+            .map(|&j| group.field_descrs[j - header_rows].clone())
             .collect();
         let size_descr = group.size_descr;
         if !simple_name.is_empty() {
@@ -11547,6 +11574,67 @@ mod tests {
         assert!(std::sync::Arc::ptr_eq(&named, &(listed_kind as DescrRef)));
     }
 
+    /// `heaptracker.py all_fielddescrs` lists the inherited header as
+    /// `get_field_descr(gccache, PARENT, name)`. A headered record that
+    /// opens on that leaf contributes one leading row; a headerless
+    /// record contributes none; a headered record that opens on a
+    /// payload field is not this shape.
+    #[test]
+    fn shipped_header_rows_names_the_leading_class_word() {
+        use majit_ir::descr::ArrayFlag;
+        use majit_jitcode::jitcode::{BhFieldSpec, BhSizeSpec};
+
+        let class_word = BhFieldSpec {
+            index: 0,
+            field_key: "w_class".into(),
+            name: "PyObject.w_class".into(),
+            offset: W_CLASS_OFFSET,
+            field_size: WORD,
+            field_type: Type::Ref,
+            field_flag: ArrayFlag::Pointer,
+            is_field_signed: false,
+            is_immutable: false,
+            is_quasi_immutable: false,
+            index_in_parent: 0,
+            is_class_word: Some(true),
+            load_is_acquire: false,
+            store_is_release: false,
+        };
+        let intval = BhFieldSpec {
+            index: 1,
+            field_key: "intval".into(),
+            name: "W_IntObject.intval".into(),
+            offset: 16,
+            field_size: 8,
+            field_type: Type::Int,
+            field_flag: ArrayFlag::Signed,
+            is_field_signed: true,
+            is_immutable: true,
+            is_quasi_immutable: false,
+            index_in_parent: 1,
+            is_class_word: Some(false),
+            load_is_acquire: false,
+            store_is_release: false,
+        };
+        let spec = BhSizeSpec {
+            size: 24,
+            type_id: 0,
+            vtable: 0,
+            owner: String::new(),
+            is_gc_managed: true,
+            headerless: false,
+            is_immutable: false,
+            all_fielddescrs: vec![class_word.clone(), intval.clone()],
+        };
+        assert_eq!(shipped_header_rows(&spec, false), Some(1));
+        assert_eq!(shipped_header_rows(&spec, true), Some(0));
+        let payload_first = BhSizeSpec {
+            all_fielddescrs: vec![intval],
+            ..spec
+        };
+        assert_eq!(shipped_header_rows(&payload_first, false), None);
+    }
+
     /// Every layout's class word is the inherited `PyObject` header slot, and
     /// both accessors must name that one field.
     ///
@@ -11625,7 +11713,15 @@ mod tests {
                     fd.field_name(),
                     fd.offset(),
                 )),
-                Some(_) => {}
+                Some(fd) => {
+                    let shared: Arc<dyn FieldDescr> = shared_pyobject_w_class_descr();
+                    if !std::sync::Arc::ptr_eq(fd, &shared) {
+                        violations.push(format!(
+                            "{label}: class word is `{}`, not the shared PyObject header descr",
+                            fd.field_name(),
+                        ));
+                    }
+                }
             }
 
             // (b) the positional answer indexes that same field.
