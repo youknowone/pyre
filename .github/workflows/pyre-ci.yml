@@ -392,6 +392,12 @@ jobs:
       env:
         PYTHONUNBUFFERED: "1"
       run: |
+        if [ "${LLBC_LAYOUT_TARGETS:-}" = "none" ]; then
+          # Drop any cross-target layout sidecars unpacked by `restore-keys`
+          # from an older cache entry so neither Save LLBC nor Upload LLBC
+          # artifact carries unused sidecars.
+          rm -f target/llbc/*.layouts.ullbc
+        fi
         log="$RUNNER_TEMP/llbc-extract.log"
         scripts/extract-llbc.py majit-rlib pyre-object pyre-interpreter pyre-module pyre-jit | tee "$log"
         for crate in majit-rlib pyre-object pyre-interpreter pyre-module pyre-jit; do
@@ -554,6 +560,13 @@ jobs:
     # many times before anyone asks whether it is portable. Every job of the
     # two platforms hangs off its prepare job, so skipping here skips them all.
     if: ${{ github.event.pull_request.draft != true }}
+    env:
+      # Only the Linux dynasm leg installs `wasm32-unknown-unknown` and builds
+      # the wasm backend; macOS never reads `*.wasm32-unknown-unknown.layouts.ullbc`.
+      # Skipping the four wasm32 Charon passes cuts macOS prepare time ~40%
+      # (~7 min x 10x billing weight) and drops ~373 MB from the macOS cache
+      # and artifact. Uses `none` rather than `""` to stay identical to Windows.
+      LLBC_LAYOUT_TARGETS: none
     steps: *prepare-charon-llbc-steps
 
   prepare-charon-llbc-windows:
@@ -581,6 +594,10 @@ jobs:
       # `--extern` fails with E0463. A two-level target dir brings the line
       # to about 29k.
       CHARON_TARGET_DIR: D:\ct
+      # Only the Linux dynasm leg builds wasm32; Windows never reads the
+      # wasm32 layout sidecars (~6.5 min of extraction + ~373 MB of cache/artifact).
+      # `none` avoids empty env var stripping under Win32/runner shells.
+      LLBC_LAYOUT_TARGETS: none
     steps: *prepare-charon-llbc-steps
 
   cargo-test-linux:
