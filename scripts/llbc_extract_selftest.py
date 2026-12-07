@@ -767,6 +767,18 @@ def run_parse_layout_targets_env(engine) -> int:
         else:
             failures += 1
             print(f"FAIL parse_layout_targets_env({raw!r}): expected {expected!r}, got {actual!r}")
+    reject_cases = [
+        "none,wasm32-unknown-unknown",
+        "wasm32-unknown-unknown, NONE",
+    ]
+    for raw in reject_cases:
+        try:
+            actual = engine.parse_layout_targets_env(raw)
+        except SystemExit:
+            print(f"ok   parse_layout_targets_env({raw!r}) raises SystemExit")
+            continue
+        failures += 1
+        print(f"FAIL parse_layout_targets_env({raw!r}): expected SystemExit, got {actual!r}")
     return failures
 
 

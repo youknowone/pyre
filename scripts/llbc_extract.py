@@ -4839,11 +4839,15 @@ def self_test(eng: Engine, crates: list[str], cargo_features: str) -> None:
 def parse_layout_targets_env(value: str) -> tuple[str, ...]:
     """Parse `LLBC_LAYOUT_TARGETS`; empty or `none` selects host layouts only.
 
-    Windows strips empty environment values across some runner/shell
-    boundaries (Win32 `SetEnvironmentVariable` treats empty as unset), so CI
-    jobs that want host-only extraction pass `none` rather than `""`.
+    `none` exists because an empty value does not survive every layer on
+    Windows: the GitHub Actions runner drops an environment variable whose
+    value is empty, so CI passes `none` instead of `""`.
     """
     items = tuple(t.strip() for t in value.split(",") if t.strip())
+    if any(item.lower() == "none" for item in items) and len(items) > 1:
+        raise SystemExit(
+            f"LLBC_LAYOUT_TARGETS: 'none' cannot be combined with other targets: {value!r}"
+        )
     if len(items) == 1 and items[0].lower() == "none":
         return ()
     return items

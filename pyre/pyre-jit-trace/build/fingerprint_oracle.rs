@@ -40,13 +40,6 @@ pub fn current_fingerprints(
     let mut answers = vec![None; requests.len()];
     for group in request_groups(requests) {
         let first = &requests[group[0]];
-        // Windows runners/shells can drop empty env values, so replay an empty
-        // `layout_targets=` stamp via the explicit non-empty `none` sentinel.
-        let layout_targets_env = if first.layout_targets.is_empty() {
-            "none"
-        } else {
-            &first.layout_targets
-        };
         for python in ["python3", "python"] {
             let child = Command::new(python)
                 .arg(driver)
@@ -54,7 +47,7 @@ pub fn current_fingerprints(
                 .args(group.iter().map(|&index| requests[index].crate_name))
                 .current_dir(repo_root)
                 .env("CARGO_FEATURES", &first.features)
-                .env("LLBC_LAYOUT_TARGETS", layout_targets_env)
+                .env("LLBC_LAYOUT_TARGETS", &first.layout_targets)
                 .env("LLBC_DEST", llbc_dir)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())

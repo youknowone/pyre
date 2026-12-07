@@ -157,6 +157,16 @@ jobs:
       if: runner.os == 'Windows'
       shell: bash
       run: git config --global core.longpaths true
+    - name: Extract host layouts only (macOS/Windows)
+      # Only the Linux dynasm leg installs `wasm32-unknown-unknown` and builds
+      # the wasm backend, so macOS and Windows never read the
+      # `*.wasm32-unknown-unknown.layouts.ullbc` sidecars. Skipping their
+      # Charon passes saves ~7 min on macOS and ~6.5 min on Windows, and ~373 MB
+      # of cache and artifact per OS. `none` rather than `""`: the Windows runner
+      # does not keep an environment variable whose value is empty.
+      if: runner.os != 'Linux'
+      shell: bash
+      run: echo "LLBC_LAYOUT_TARGETS=none" >> "$GITHUB_ENV"
     - name: Check the LLBC fingerprint input walk
       # Ahead of the Charon install so a regression reports in seconds. An
       # `include*!` spelling the walk cannot resolve widens no digest and fails
@@ -560,13 +570,6 @@ jobs:
     # many times before anyone asks whether it is portable. Every job of the
     # two platforms hangs off its prepare job, so skipping here skips them all.
     if: ${{ github.event.pull_request.draft != true }}
-    env:
-      # Only the Linux dynasm leg installs `wasm32-unknown-unknown` and builds
-      # the wasm backend; macOS never reads `*.wasm32-unknown-unknown.layouts.ullbc`.
-      # Skipping the four wasm32 Charon passes cuts macOS prepare time ~40%
-      # (~7 min x 10x billing weight) and drops ~373 MB from the macOS cache
-      # and artifact. Uses `none` rather than `""` to stay identical to Windows.
-      LLBC_LAYOUT_TARGETS: none
     steps: *prepare-charon-llbc-steps
 
   prepare-charon-llbc-windows:
@@ -594,10 +597,6 @@ jobs:
       # `--extern` fails with E0463. A two-level target dir brings the line
       # to about 29k.
       CHARON_TARGET_DIR: D:\ct
-      # Only the Linux dynasm leg builds wasm32; Windows never reads the
-      # wasm32 layout sidecars (~6.5 min of extraction + ~373 MB of cache/artifact).
-      # `none` avoids empty env var stripping under Win32/runner shells.
-      LLBC_LAYOUT_TARGETS: none
     steps: *prepare-charon-llbc-steps
 
   cargo-test-linux:
@@ -1318,6 +1317,13 @@ jobs:
       # against the same bench run on dynasm.
       if: runner.os == 'Linux' && matrix.backend == 'dynasm'
       run: rustup target add wasm32-unknown-unknown
+    - name: Check host layouts only (macOS/Windows)
+      # `pyre/check.py` runs `extract-llbc.py --check`, which compares each
+      # stamp's `layout_targets=` against this variable, so it has to match
+      # the `prepare-charon-llbc` step that extracted the artefacts.
+      if: runner.os != 'Linux'
+      shell: bash
+      run: echo "LLBC_LAYOUT_TARGETS=none" >> "$GITHUB_ENV"
     - name: Build pyre backends
       # Split from the run below only so that the two are timed apart. One
       # invocation reports one duration for a build plus a measurement, and
@@ -1577,10 +1583,6 @@ jobs:
         include:
         - backend: dynasm,cranelift
           label: dynasm+cranelift
-    env:
-      # Match `prepare-charon-llbc-macos`: `pyre/check.py` runs
-      # `extract-llbc.py --check`, which compares against `LLBC_LAYOUT_TARGETS`.
-      LLBC_LAYOUT_TARGETS: none
     steps: *pyre-check-steps
 
   pyre-check-windows:
@@ -1601,7 +1603,4 @@ jobs:
           label: dynasm
     env:
       CARGO_NET_GIT_FETCH_WITH_CLI: "true"
-      # Match `prepare-charon-llbc-windows`: `pyre/check.py` runs
-      # `extract-llbc.py --check`, which compares against `LLBC_LAYOUT_TARGETS`.
-      LLBC_LAYOUT_TARGETS: none
     steps: *pyre-check-steps
