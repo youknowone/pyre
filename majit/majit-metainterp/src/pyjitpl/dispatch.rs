@@ -9,6 +9,7 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use majit_ir::{GreenKey, GreenType, OpCode, OpRef, Type, Value};
+use majit_jitcode::jitcode::BhFieldSpec;
 use smallvec::SmallVec;
 
 use super::{MIFrame, MIFrameStack};
@@ -257,34 +258,6 @@ fn heapcache_index_for_split_part(
     index_in_parent.unwrap_or(0) as u32
 }
 
-/// Mirror a serialized `BhFieldSpec` onto a `SimpleFieldDescrSpec` so
-/// `make_simple_descr_group_keyed` can rebuild the runtime
-/// `SizeDescr.all_fielddescrs` / per-field `FieldDescr` group with the
-/// parent back-references the optimizer's virtualize pass relies on.
-fn field_spec_from_bh(
-    f: &majit_jitcode::jitcode::BhFieldSpec,
-) -> majit_ir::descr::SimpleFieldDescrSpec {
-    majit_ir::descr::SimpleFieldDescrSpec {
-        index: f.index,
-        field_key: f.field_key().to_string(),
-        // Carry the producer's declaration through unchanged, `None` included:
-        // a spec that declared nothing leaves the question to the name
-        // fallback rather than arriving as a declaration of the guess.
-        is_class_word: f.is_class_word,
-        name: f.name.clone(),
-        offset: f.offset,
-        field_size: f.field_size,
-        field_type: f.field_type,
-        is_immutable: f.is_immutable,
-        is_quasi_immutable: f.is_quasi_immutable,
-        flag: f.field_flag,
-        virtualizable: false,
-        index_in_parent: f.index_in_parent,
-        load_is_acquire: f.load_is_acquire,
-        store_is_release: f.store_is_release,
-    }
-}
-
 /// Whether `_cache_size[STRUCT]` may skip the group builder.
 ///
 /// `register_keyed_size` recognizes a fieldless `get_size_descr` shell by
@@ -340,7 +313,10 @@ fn size_descr_ref_from_bh(descr: &crate::blackhole::BhDescr) -> majit_ir::DescrR
     } = descr
         && !all_fielddescrs.is_empty()
     {
-        let specs: Vec<_> = all_fielddescrs.iter().map(field_spec_from_bh).collect();
+        let specs: Vec<_> = all_fielddescrs
+            .iter()
+            .map(BhFieldSpec::simple_field_spec)
+            .collect();
         // descr.py get_size_descr: cache[STRUCT] is first-write-wins
         // for a *complete* entry. A fieldless shell still needs the
         // group builder (`register_keyed_size`) to receive its field
@@ -515,8 +491,11 @@ pub fn field_descr_ref_from_bh(descr: &crate::blackhole::BhDescr) -> (usize, maj
                     if let Some(expected) = expected {
                         majit_ir::descr::census_attached_index(expected, *index_in_parent);
                     }
-                    let mut specs: Vec<_> =
-                        p.all_fielddescrs.iter().map(field_spec_from_bh).collect();
+                    let mut specs: Vec<_> = p
+                        .all_fielddescrs
+                        .iter()
+                        .map(BhFieldSpec::simple_field_spec)
+                        .collect();
                     if p.type_id == 0 {
                         // Same no-identity sentinel the empty-list branch below
                         // carves out, and the same one
