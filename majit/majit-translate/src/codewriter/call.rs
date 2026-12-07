@@ -6136,6 +6136,20 @@ fn atomic_ptr_pointee(type_name: &str) -> Option<&str> {
         .flatten()
 }
 
+/// Payload spelling of a `Cell<T>` / `UnsafeCell<T>` field. Both are
+/// `repr(transparent)` over `T`, and lltype has no cell: the field is `T`.
+/// A pointer or reference to a cell is the pointer field, not the payload.
+fn transparent_cell_payload(type_name: &str) -> Option<&str> {
+    let type_name = type_name.trim_start();
+    if type_name.starts_with('*') || type_name.starts_with('&') {
+        return None;
+    }
+    let (base, args) = type_name.split_once('<')?;
+    matches!(outer_type_leaf(base), "Cell" | "UnsafeCell")
+        .then(|| args.strip_suffix('>'))
+        .flatten()
+}
+
 /// Last path segment of a type spelling's outer constructor, its generic
 /// arguments dropped first so a qualified argument (`AtomicPtr<a::B>`)
 /// does not supply the segment.
@@ -19133,6 +19147,11 @@ pub(crate) fn get_type_flag_known(
             let (flag, item_type, elem_size) = get_type_flag(elem, raw_alloc_flavor_structs);
             (flag, item_type, elem_size.saturating_mul(len))
         }
+        // A cell is its payload (`descr.py get_type_flag` reads the field's
+        // own lltype). An unknown payload stays the unknown-name arm.
+        s if let Some(inner) = transparent_cell_payload(s) => {
+            return get_type_flag_known(inner, raw_alloc_flavor_structs);
+        }
         s if let Some(leaf) = atomic_wrapper_leaf(s, raw_alloc_flavor_structs) => leaf,
         // descr.py get_type_flag reads FLAG_* off the lltype. A linked
         // `repr(transparent)` wrapper is that inner scalar; the assembler
@@ -19190,6 +19209,9 @@ pub(crate) fn type_align(type_str: &str, raw_alloc_flavor_structs: &HashSet<Stri
         } else {
             type_align(elem, raw_alloc_flavor_structs)
         };
+    }
+    if let Some(inner) = transparent_cell_payload(type_str) {
+        return type_align(inner, raw_alloc_flavor_structs);
     }
     if crate::vec_layout::field_layout_is_inline_vec(type_str)
         || crate::fat_ptr_layout::spelling_is_fat_ptr(type_str)
@@ -23922,6 +23944,47 @@ mod tests {
         assert_eq!(flag, ArrayFlag::Pointer);
         assert_eq!(ty, majit_ir::value::Type::Ref);
         assert_eq!(size, word);
+    }
+
+    /// A by-value `Cell<T>` / `UnsafeCell<T>` is T (`descr.py get_type_flag`
+    /// reads the field's own lltype). A pointer to a cell stays a pointer.
+    #[test]
+    fn get_type_flag_peels_a_transparent_cell_to_its_payload() {
+        use majit_ir::descr::ArrayFlag;
+        use majit_ir::value::Type;
+        let empty = HashSet::new();
+        let word = crate::layout::target_word_size();
+        assert_eq!(
+            get_type_flag("Cell<bool>", &empty),
+            (ArrayFlag::Unsigned, Type::Int, 1)
+        );
+        assert_eq!(
+            get_type_flag("core::cell::Cell<usize>", &empty),
+            (ArrayFlag::Unsigned, Type::Int, word)
+        );
+        assert_eq!(
+            get_type_flag("Cell<*mut u8>", &empty),
+            get_type_flag("*mut u8", &empty)
+        );
+        assert_eq!(
+            get_type_flag("UnsafeCell<i32>", &empty),
+            (ArrayFlag::Signed, Type::Int, 4)
+        );
+        assert_eq!(
+            get_type_flag("RefCell<bool>", &empty),
+            unknown_type_flag("RefCell<bool>", None)
+        );
+        assert!(get_type_flag_known("RefCell<bool>", &empty).is_none());
+        let pointer = (ArrayFlag::Pointer, Type::Ref, word);
+        assert_eq!(get_type_flag("*const cell::Cell<i64>", &empty), pointer);
+        assert_eq!(
+            get_type_flag("*const cell::UnsafeCell<Vec<*mut u8>>", &empty),
+            pointer
+        );
+        assert_eq!(
+            type_align("cell::UnsafeCell<[i64;33]>", &empty),
+            type_align("[i64;33]", &empty)
+        );
     }
 
     /// `BuildHasherDefault<H>` is `PhantomData` (`hash.rs`); RPython's
