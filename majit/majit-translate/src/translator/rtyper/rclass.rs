@@ -2620,12 +2620,7 @@ impl InstanceRepr {
         let mut max_tag: i64 = -1;
         for variant in &variants {
             let tag = enum_variant_tag(variant)?;
-            if tag < 0 || tag >= 256 {
-                let vname = variant.borrow().name.clone();
-                return Err(TyperError::message(format!(
-                    "enum class table: {vname} has discriminant {tag} outside 0..256"
-                )));
-            }
+            debug_assert!((0..=255).contains(&tag));
             if tag > max_tag {
                 max_tag = tag;
             }
@@ -3505,9 +3500,23 @@ impl InstanceRepr {
                 .map(|(name, (mangled, r))| (name.clone(), (mangled.clone(), r.clone())))
                 .collect();
             if !fields_snapshot.is_empty() {
-                let classdef_b = _self_classdef.borrow();
-                let classdesc = classdef_b.classdesc.clone();
-                drop(classdef_b);
+                // InstanceRepr.initialize_prebuilt_data looks up
+                // getattr(value, name) first, which finds a class-level
+                // __discriminant on the concrete class through the MRO;
+                // self.classdef.classdesc.read_attribute is only its
+                // fallback.
+                let classdesc = if self.enum_mode {
+                    classdef
+                        .unwrap_or(_self_classdef)
+                        .borrow()
+                        .classdesc
+                        .clone()
+                } else {
+                    let classdef_b = _self_classdef.borrow();
+                    let classdesc = classdef_b.classdesc.clone();
+                    drop(classdef_b);
+                    classdesc
+                };
                 for (name, (mangled_name, r)) in &fields_snapshot {
                     let llattrvalue = if matches!(r.lowleveltype(), LowLevelType::Void) {
                         // upstream `if r.lowleveltype is Void: llattrvalue = None` —
@@ -6414,6 +6423,10 @@ enum EnumModeVerdict {
     NotEnum,
     NoDiscriminant,
     Niche,
+    /// A tag outside 0..=255: the discriminant-indexed class table is
+    /// not used; the enum keeps the typeptr path, as rpbc
+    /// `SmallFunctionSetPBCRepr` is only chosen under its size threshold.
+    WideTag,
     Tagged,
 }
 
@@ -6467,6 +6480,14 @@ fn enum_mode_verdict(classdef: &Rc<RefCell<ClassDef>>, rtyper: &RPythonTyper) ->
     }
     match rtyper.annotator.upgrade() {
         Some(ann) if ann.bookkeeper.enum_tag_is_niche(&name) => EnumModeVerdict::Niche,
+        Some(ann)
+            if ann
+                .bookkeeper
+                .enum_variant_tags(&name)
+                .is_some_and(|tags| tags.iter().any(|tag| !(0..=255).contains(tag))) =>
+        {
+            EnumModeVerdict::WideTag
+        }
         _ => EnumModeVerdict::Tagged,
     }
 }
@@ -6577,6 +6598,7 @@ pub fn buildinstancerepr(
                 let reason = match verdict {
                     EnumModeVerdict::NoDiscriminant => Some("no-discriminant"),
                     EnumModeVerdict::Niche => Some("niche"),
+                    EnumModeVerdict::WideTag => Some("wide-tag"),
                     EnumModeVerdict::NotEnum | EnumModeVerdict::Tagged => None,
                 };
                 if let Some(reason) = reason {
@@ -8079,6 +8101,35 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn enum_reusable_prebuilt_variant_keeps_its_tag() {
+        let (_ann, _rtyper, _base, _variant_cd, _base_repr, variant_repr, _tag) =
+            fixture_choice_enum("Yes");
+        let prebuilt = variant_repr
+            .get_reusable_prebuilt_instance()
+            .expect("reusable prebuilt variant");
+        let _ptr_obj_actual = prebuilt
+            ._obj()
+            .expect("prebuilt _ptr must expose underlying object");
+        let lltype::_ptr_obj::Struct(outer) = _ptr_obj_actual else {
+            panic!("prebuilt instance must be a Struct");
+        };
+        let super_field = outer
+            ._getattr("super")
+            .expect("variant instance has 'super' field");
+        let lltype::LowLevelValue::Struct(super_struct) = super_field else {
+            panic!("super field must be a Struct value");
+        };
+        let disc = super_struct
+            ._getattr("inst___discriminant")
+            .expect("enum base stores inst___discriminant");
+        assert_eq!(
+            disc,
+            lltype::LowLevelValue::Signed(1),
+            "reusable prebuilt variant keeps tag 1"
+        );
+    }
+
+    #[test]
     fn enum_without_discriminant_stays_object_headed() {
         use crate::annotator::annrpython::RPythonAnnotator;
         use crate::front::StructFieldRegistry;
@@ -8121,6 +8172,69 @@ pub(crate) mod tests {
             .get("super")
             .expect("compat path keeps super → OBJECT");
         assert_eq!(*super_field, OBJECT.clone());
+    }
+
+    #[test]
+    fn enum_wide_tag_keeps_typeptr_path() {
+        use crate::annotator::annrpython::RPythonAnnotator;
+        use crate::front::StructFieldRegistry;
+        use crate::front::semantic::ClassIdentity;
+        use std::collections::HashMap;
+
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let rtyper = Rc::new(RPythonTyper::new(&ann));
+        rtyper
+            .initialize_exceptiondata()
+            .expect("initialize_exceptiondata");
+
+        let mut fields = StructFieldRegistry::default();
+        fields.fields.insert(
+            "fixture::Choice".to_string(),
+            vec![("__discriminant".to_string(), "i64".to_string())],
+        );
+        fields.fields.insert(
+            "fixture::Choice::Yes".to_string(),
+            vec![("__pos_0".to_string(), "i64".to_string())],
+        );
+        fields.fields.insert(
+            "fixture::Choice::No".to_string(),
+            Vec::<(String, String)>::new(),
+        );
+        let id = majit_ir::descr::StructId::from_canonical("fixture::Choice");
+        fields.class_identity.insert(
+            "fixture::Choice".to_string(),
+            Some(ClassIdentity::new(id, "fixture::Choice", LayoutKind::Enum)),
+        );
+        ann.bookkeeper.set_struct_fields(Rc::new(fields));
+
+        let mut by_discr: HashMap<i64, String> = HashMap::new();
+        by_discr.insert(0, "No".to_string());
+        by_discr.insert(300, "Yes".to_string());
+        let mut variants = HashMap::new();
+        variants.insert("fixture::Choice".to_string(), by_discr);
+        ann.bookkeeper
+            .set_enum_variant_by_discriminant(Rc::new(variants));
+
+        let base = ann
+            .bookkeeper
+            .getuniqueclassdef_for_struct_root("fixture::Choice")
+            .expect("enum base classdef");
+        let variant_cd = ann
+            .bookkeeper
+            .getuniqueclassdef_for_enum_variant("fixture::Choice", "Yes")
+            .expect("variant classdef");
+        let base_repr =
+            getinstancerepr(&rtyper, Some(&base), Flavor::Gc).expect("base getinstancerepr");
+        let variant_repr = getinstancerepr(&rtyper, Some(&variant_cd), Flavor::Gc)
+            .expect("variant getinstancerepr");
+        assert!(
+            !base_repr.enum_mode,
+            "a tag outside 0..=255 keeps the typeptr path"
+        );
+        assert!(
+            !variant_repr.enum_mode,
+            "a tag outside 0..=255 keeps the typeptr path"
+        );
     }
 
     fn dummy_instance(repr: &InstanceRepr) -> Hlvalue {

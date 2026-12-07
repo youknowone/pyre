@@ -2769,23 +2769,45 @@ impl Bookkeeper {
         );
     }
 
+    /// Harvested `discriminant → variant` map for `enum_root`.
+    ///
+    /// `intern_class_key` of the generic-stripped root, then
+    /// `map.get(template)` else `map.get(leaf)`.
+    fn enum_variant_by_discr_map<'a>(
+        &self,
+        enum_root: &str,
+        map: &'a HashMap<String, HashMap<i64, String>>,
+    ) -> Option<&'a HashMap<i64, String>> {
+        let template = self.intern_class_key(&majit_ir::descr::strip_generic_args(enum_root));
+        let leaf = template.rsplit("::").next().unwrap_or(template.as_str());
+        map.get(template.as_str()).or_else(|| map.get(leaf))
+    }
+
     /// Tag of `variant` on harvested enum `enum_root`.
     ///
     /// Exact `intern_enum_variant_host` lookup: interned template, then its
     /// leaf, then `discriminant → variant` (`map.get(template)` else
     /// `map.get(leaf)`).
     fn enum_variant_discriminant_tag(&self, enum_root: &str, variant: &str) -> Option<i64> {
-        let template = self.intern_class_key(&majit_ir::descr::strip_generic_args(enum_root));
         let guard = self.enum_variant_by_discriminant.borrow();
         let map = guard.as_ref()?;
-        let leaf = template.rsplit("::").next().unwrap_or(template.as_str());
-        map.get(template.as_str())
-            .or_else(|| map.get(leaf))
+        self.enum_variant_by_discr_map(enum_root, map)
             .and_then(|by_discr| {
                 by_discr
                     .iter()
                     .find_map(|(tag, name)| (name.as_str() == variant).then_some(*tag))
             })
+    }
+
+    /// Discriminant tags of harvested enum `enum_root`.
+    ///
+    /// Same key resolution as [`Self::enum_variant_discriminant_tag`].
+    /// `None` when the table has no entry for the root.
+    pub(crate) fn enum_variant_tags(&self, enum_root: &str) -> Option<Vec<i64>> {
+        let guard = self.enum_variant_by_discriminant.borrow();
+        let map = guard.as_ref()?;
+        self.enum_variant_by_discr_map(enum_root, map)
+            .map(|by_discr| by_discr.keys().copied().collect())
     }
 
     /// A Rust enum variant's `__discriminant` is a class-body constant
