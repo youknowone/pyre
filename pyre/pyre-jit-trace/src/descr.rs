@@ -18046,6 +18046,23 @@ pub(crate) fn declared_group_census(packed: &[u8]) {
         );
 
         let first = matching.first().copied();
+        if let Some(spec) = first {
+            for (j, packed_field) in spec.all_fielddescrs.iter().enumerate() {
+                eprintln!(
+                    "[declared-census] packed key={:#x} slot={} name={} offset={} size={} type={:?} flag={:?} imm={} quasi={} class_word={:?}",
+                    row.key,
+                    j,
+                    packed_field.field_key(),
+                    packed_field.offset,
+                    packed_field.field_size,
+                    packed_field.field_type,
+                    packed_field.field_flag,
+                    packed_field.is_immutable,
+                    packed_field.is_quasi_immutable,
+                    packed_field.is_class_word,
+                );
+            }
+        }
         for (decl_slot, field) in row.fields.iter().enumerate() {
             if field.is_header {
                 continue;
@@ -18083,6 +18100,18 @@ pub(crate) fn declared_group_census(packed: &[u8]) {
             eprintln!(
                 "[declared-census] field key={:#x} name={} status={} decl_slot={} packed_slot={}",
                 row.key, field.field_key, status, decl_slot, packed_slot_text,
+            );
+            eprintln!(
+                "[declared-census] decl key={:#x} slot={} name={} offset={} size={} type={:?} flag={:?} imm={} quasi={}",
+                row.key,
+                decl_slot,
+                field.field_key,
+                field.offset,
+                field.field_size,
+                field.field_type,
+                field.field_flag,
+                field.is_immutable,
+                field.is_quasi_immutable,
             );
         }
 
