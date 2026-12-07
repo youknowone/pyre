@@ -1144,6 +1144,100 @@ fn shipped_rows_for_declaration(
     Some(rows)
 }
 
+/// `make_simple_descr_group_keyed_with_headerless` whose list is the
+/// shipped STRUCT record when it agrees with `declared`.
+fn make_declared_simple_group(
+    index: u32,
+    size: usize,
+    type_id: u32,
+    cache_key: u64,
+    vtable: usize,
+    is_gc_managed: bool,
+    headerless: bool,
+    is_immutable: bool,
+    declared: &[majit_ir::descr::SimpleFieldDescrSpec],
+    extra_gc_fielddescrs: &[Arc<dyn FieldDescr>],
+) -> majit_ir::descr::SimpleDescrGroup {
+    let agreed = majit_ir::descr::struct_layout_absent(cache_key)
+        .then(|| crate::jitcode_runtime::packed_parent_layout_for(cache_key))
+        .flatten()
+        .and_then(|spec| {
+            if spec.size != size
+                || spec.is_gc_managed != is_gc_managed
+                || spec.headerless != headerless
+            {
+                return None;
+            }
+            let mut rows = Vec::with_capacity(declared.len());
+            for decl in declared {
+                let j = spec.all_fielddescrs.iter().position(|row| {
+                    packed_field_intern_key(row) == decl.field_key
+                        || row.field_key() == decl.field_key
+                })?;
+                if rows.contains(&j) {
+                    return None;
+                }
+                let row = &spec.all_fielddescrs[j];
+                if row.offset != decl.offset
+                    || row.field_size != decl.field_size
+                    || row.field_type != decl.field_type
+                    || row.field_flag != decl.flag
+                    || row.is_immutable != decl.is_immutable
+                    || row.is_quasi_immutable != decl.is_quasi_immutable
+                {
+                    return None;
+                }
+                rows.push(j);
+            }
+            Some((spec, rows))
+        });
+    if let Some((spec, rows)) = agreed {
+        let mut specs: Vec<majit_ir::descr::SimpleFieldDescrSpec> = spec
+            .all_fielddescrs
+            .iter()
+            .map(simple_field_spec_from_bh)
+            .collect();
+        for (d, &j) in rows.iter().enumerate() {
+            specs[j].index = declared[d].index;
+            specs[j].is_class_word = declared[d].is_class_word;
+            specs[j].virtualizable = declared[d].virtualizable;
+            specs[j].load_is_acquire = declared[d].load_is_acquire;
+            specs[j].store_is_release = declared[d].store_is_release;
+        }
+        let group = majit_ir::descr::make_simple_descr_group_keyed_with_headerless(
+            index,
+            size,
+            type_id,
+            cache_key,
+            vtable,
+            is_gc_managed,
+            headerless,
+            is_immutable,
+            &specs,
+            extra_gc_fielddescrs,
+        );
+        return majit_ir::descr::SimpleDescrGroup {
+            size_descr: group.size_descr,
+            field_descrs: rows
+                .iter()
+                .map(|&j| group.field_descrs[j].clone())
+                .collect(),
+        };
+    }
+    majit_ir::descr::make_simple_descr_group_keyed_with_headerless(
+        index,
+        size,
+        type_id,
+        cache_key,
+        vtable,
+        is_gc_managed,
+        headerless,
+        is_immutable,
+        declared,
+        extra_gc_fielddescrs,
+    )
+}
+
 /// [`build_object_descr_group_with_extra_gc_edges`] for a struct whose first
 /// field is another object struct (`base: W_BaseException`).
 ///
@@ -5373,7 +5467,7 @@ static W_TYPE_OBJECT_DESCR_GROUP: LazyLock<majit_ir::descr::SimpleDescrGroup> =
         } else {
             vec![inherited_w_class_gc_edge()]
         };
-        let group = majit_ir::descr::make_simple_descr_group_keyed_with_headerless(
+        let group = make_declared_simple_group(
             u32::MAX,
             core::mem::size_of::<W_TypeObject>(),
             type_id,
@@ -5639,7 +5733,7 @@ static MODULE_DICT_STRATEGY_DESCR_GROUP: LazyLock<majit_ir::descr::SimpleDescrGr
         // false once the tid is published (`build_gc`); a still-zero tid cannot
         // name the header, so `GUARD_GC_TYPE` must not fire against type_id 0.
         let headerless = type_id == 0;
-        majit_ir::descr::make_simple_descr_group_keyed_with_headerless(
+        make_declared_simple_group(
             u32::MAX,
             core::mem::size_of::<ModuleDictStrategy>(),
             type_id,
@@ -5816,7 +5910,7 @@ static DICT_STRATEGY_REF_DESCR_GROUP: LazyLock<majit_ir::descr::SimpleDescrGroup
         let cache_key = majit_ir::descr::path_hash("dictmultiobject::DictStrategyRef");
         let type_id = pyre_object::dictmultiobject::dict_strategy_ref_gc_type_id();
         let headerless = type_id == 0;
-        majit_ir::descr::make_simple_descr_group_keyed_with_headerless(
+        make_declared_simple_group(
             u32::MAX,
             core::mem::size_of::<DictStrategyRef>(),
             type_id,
@@ -5916,7 +6010,7 @@ fn make_mapdict_quasi_descr_group(
             2,
         ),
     ];
-    majit_ir::descr::make_simple_descr_group_keyed_with_headerless(
+    make_declared_simple_group(
         u32::MAX,
         size,
         0,
@@ -6151,7 +6245,7 @@ static HOLDER_DESCR_GROUP: LazyLock<majit_ir::descr::SimpleDescrGroup> = LazyLoc
             5,
         ),
     ];
-    majit_ir::descr::make_simple_descr_group_keyed_with_headerless(
+    make_declared_simple_group(
         u32::MAX,
         core::mem::size_of::<CachedAttributeHolder>(),
         0,
@@ -6386,7 +6480,7 @@ static W_PROPERTY_DESCR_GROUP: LazyLock<majit_ir::descr::SimpleDescrGroup> = Laz
     let cache_key = majit_ir::descr::path_hash("descriptor::W_Property");
     let type_id = pyre_object::descriptor::W_PROPERTY_GC_TYPE_ID;
     let headerless = type_id == 0;
-    majit_ir::descr::make_simple_descr_group_keyed_with_headerless(
+    make_declared_simple_group(
         u32::MAX,
         core::mem::size_of::<W_Property>(),
         type_id,
@@ -10249,7 +10343,7 @@ static EC_DESCR_GROUP: LazyLock<majit_ir::descr::SimpleDescrGroup> = LazyLock::n
     } else {
         published
     };
-    let group = majit_ir::descr::make_simple_descr_group_keyed_with_headerless(
+    let group = make_declared_simple_group(
         u32::MAX,
         pyre_interpreter::EC_SIZE,
         type_id,
@@ -10385,7 +10479,7 @@ static GIL_READY_DESCR_GROUP: LazyLock<majit_ir::descr::SimpleDescrGroup> = Lazy
     // A cache_key of 0 never occupies that slot, so `stamp_effect_info_descr`
     // cannot find the quasi field `gil.py` `GILThreadLocals.gil_ready` already is.
     let cache_key = majit_ir::descr::path_hash("gil_ready::GilReadyState");
-    majit_ir::descr::make_simple_descr_group_keyed_with_headerless(
+    make_declared_simple_group(
         u32::MAX,
         std::mem::size_of::<GilReadyState>(),
         0,
@@ -11432,9 +11526,8 @@ mod tests {
     fn a_flipped_group_lists_every_shipped_field_at_its_own_index() {
         let _ = &*PYERROR_DESCR_GROUP;
         let key = majit_ir::descr::struct_key_from_owner_or_name("error::PyErrorObject", "").1;
-        let Some(spec) = crate::jitcode_runtime::packed_parent_layout_for(key) else {
-            return;
-        };
+        let spec = crate::jitcode_runtime::packed_parent_layout_for(key)
+            .expect("error::PyErrorObject has a shipped record");
         let size = PYERROR_DESCR_GROUP.size_descr.as_ref();
         let listed = SizeDescr::all_fielddescrs(size);
         assert_eq!(listed.len(), spec.all_fielddescrs.len());
