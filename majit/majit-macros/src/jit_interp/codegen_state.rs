@@ -100,11 +100,12 @@ fn interned_size_descr_tokens(ty: &impl quote::ToTokens) -> TokenStream {
         let __name = ::std::any::type_name::<#ty>();
         let __specs = __info.field_specs(__name);
         if __specs.is_empty() {
-            __gc.get_size_descr(
+            __gc.get_size_descr_fieldless(
                 majit_ir::descr::LLType::Struct(majit_ir::descr::path_hash(__name)),
                 ::std::mem::size_of::<#ty>(),
                 0,
                 false,
+                majit_ir::descr::FieldlessShell::NoFields,
             )
         } else {
             let __listed: majit_ir::descr::DescrRef = __gc

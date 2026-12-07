@@ -1178,6 +1178,14 @@ impl OptHeapState {
                 Some(size.map(|s| s.all_fielddescrs().len()).unwrap_or(0)),
             );
         }
+        debug_assert!(
+            !field_descr
+                .get_parent_descr()
+                .and_then(|p| p.as_size_descr())
+                .is_some_and(|s| s.is_fieldless_shell()),
+            "field {} reached the optimizer under a fieldless SizeDescr (descr.py get_size_descr assigns all_fielddescrs before returning)",
+            field_descr.field_key(),
+        );
         Self::UNSLOTTED_FIELD_SLOT_BASE + field_descr.offset() as u32
     }
 

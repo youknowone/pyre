@@ -2604,12 +2604,13 @@ impl GcCache {
     /// TypeLayoutBuilder.get_type_id`). A fieldless shell waits for
     /// `heaptracker.all_fielddescrs`. A registered collector tid from
     /// `_cache_gcstruct2vtable` is the vtable object's TypeIdCell.
-    pub fn get_size_descr(
+    pub fn get_size_descr_fieldless(
         &mut self,
         key: LLType,
         size: usize,
         vtable: usize,
         immutable_flag: bool,
+        why: FieldlessShell,
     ) -> DescrRef {
         // descr.py:108-109: cache hit
         if let Some(descr) = self._cache_size.get(&key) {
@@ -2642,7 +2643,7 @@ impl GcCache {
         if cache_key != 0 {
             sd.set_cache_key(cache_key);
         }
-        sd.mark_fieldless_shell_mint();
+        sd.mark_fieldless_shell(why);
         FIELD_MINT
             .fieldless_size_shell_mints
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -4188,7 +4189,7 @@ impl GcCache {
                 .get(&key)
                 .and_then(|old| old.as_any())
                 .and_then(|old| old.downcast_ref::<SimpleSizeDescr>())
-                .is_some_and(|old| old.fieldless_shell_mint)
+                .is_some_and(|old| old.fieldless_shell.is_some())
                 && descr
                     .as_size_descr()
                     .is_some_and(|sd| !sd.all_fielddescrs().is_empty());
@@ -7963,6 +7964,19 @@ mod simple_field_descr_purity_tests {
     }
 }
 
+/// Why a `get_size_descr` mint carries no `heaptracker.all_fielddescrs` list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldlessShell {
+    /// The STRUCT has no non-Void leaf.
+    NoFields,
+    /// A STRUCT named only by an effect recipe; the recipe carries no layout.
+    EffectOnlyStruct,
+    /// No `StructLayout` exists for the STRUCT.
+    LayoutUnknown,
+    /// A host group publishes the list afterwards through `register_keyed_size`.
+    HostGroupPending,
+}
+
 /// Simple concrete SizeDescr.
 #[derive(Debug)]
 pub struct SimpleSizeDescr {
@@ -7982,9 +7996,9 @@ pub struct SimpleSizeDescr {
     /// landing on a different cache slot and breaking round-trip
     /// identity).
     cache_key: u64,
-    /// Census marker for a fieldless shell minted by `get_size_descr` before
-    /// any producer published the struct's positional field list.
-    fieldless_shell_mint: bool,
+    /// Census marker for a fieldless shell minted by `get_size_descr_fieldless`
+    /// before any producer published the struct's positional field list.
+    fieldless_shell: Option<FieldlessShell>,
     /// descr.py: SizeDescr.immutable_flag
     pub is_immutable: bool,
     vtable: usize,
@@ -8036,7 +8050,7 @@ impl Clone for SimpleSizeDescr {
             size: self.size,
             type_id: AtomicU32::new(self.type_id.load(Ordering::Relaxed)),
             cache_key: self.cache_key,
-            fieldless_shell_mint: self.fieldless_shell_mint,
+            fieldless_shell: self.fieldless_shell,
             is_immutable: self.is_immutable,
             vtable: self.vtable,
             is_gc_managed: self.is_gc_managed,
@@ -8078,7 +8092,7 @@ impl SimpleSizeDescr {
             size,
             type_id: AtomicU32::new(type_id),
             cache_key: 0,
-            fieldless_shell_mint: false,
+            fieldless_shell: None,
             is_immutable: false,
             vtable: 0,
             is_gc_managed: true,
@@ -8100,7 +8114,7 @@ impl SimpleSizeDescr {
             size,
             type_id: AtomicU32::new(type_id),
             cache_key: 0,
-            fieldless_shell_mint: false,
+            fieldless_shell: None,
             is_immutable: false,
             vtable,
             is_gc_managed: true,
@@ -8123,8 +8137,12 @@ impl SimpleSizeDescr {
         self.cache_key = key;
     }
 
-    fn mark_fieldless_shell_mint(&mut self) {
-        self.fieldless_shell_mint = true;
+    fn mark_fieldless_shell(&mut self, why: FieldlessShell) {
+        self.fieldless_shell = Some(why);
+    }
+
+    pub fn fieldless_reason(&self) -> Option<FieldlessShell> {
+        self.fieldless_shell
     }
 
     /// descr.py writes `sizedescr.all_fielddescrs = all_fielddescrs` onto
@@ -8270,7 +8288,7 @@ impl SizeDescr for SimpleSizeDescr {
         }
     }
     fn is_fieldless_shell(&self) -> bool {
-        self.fieldless_shell_mint && self.all_fielddescrs().is_empty()
+        self.fieldless_shell.is_some() && self.all_fielddescrs().is_empty()
     }
     fn gc_fielddescrs(&self) -> &[Arc<dyn FieldDescr>] {
         if !self.gc_fielddescrs.is_empty() {
@@ -9905,7 +9923,13 @@ fn incminimark_hdr_struct_key() -> LLType {
 pub fn vtable_field_descr(cache: &mut GcCache) -> DescrRef {
     let key = rclass_object_struct_key();
     let word = std::mem::size_of::<usize>();
-    cache.get_size_descr(key.clone(), word, 0, false);
+    cache.get_size_descr_fieldless(
+        key.clone(),
+        word,
+        0,
+        false,
+        FieldlessShell::HostGroupPending,
+    );
     cache.get_field_descr(
         key,
         "typeptr",
@@ -9963,7 +9987,13 @@ pub fn vtable_field_descr(cache: &mut GcCache) -> DescrRef {
 pub fn tid_field_descr(cache: &mut GcCache) -> DescrRef {
     let key = incminimark_hdr_struct_key();
     let word = std::mem::size_of::<usize>();
-    let parent = cache.get_size_descr(key.clone(), word, 0, false);
+    let parent = cache.get_size_descr_fieldless(
+        key.clone(),
+        word,
+        0,
+        false,
+        FieldlessShell::HostGroupPending,
+    );
     let tid = cache.get_field_descr(
         key,
         "tid",
@@ -10374,7 +10404,7 @@ mod register_keyed_size_authority_tests {
         let mut gc = GcCache::new();
         gc.set_collector_tid_register(Some(test_mint_struct_tid), None);
         let key = LLType::Struct(0xaaaabbbbccccddd1);
-        let shell = gc.get_size_descr(key, 24, 0, false);
+        let shell = gc.get_size_descr_fieldless(key, 24, 0, false, FieldlessShell::NoFields);
         assert_eq!(
             shell.as_size_descr().expect("SizeDescr").type_id(),
             0,
@@ -10922,7 +10952,13 @@ mod register_keyed_size_authority_tests {
         let cache_key = 0x08fc_660a_deff_3a2e_u64;
         let _shell = {
             let mut gc = gc_cache().lock();
-            gc.get_size_descr(LLType::struct_key(cache_key), 48, 0, false)
+            gc.get_size_descr_fieldless(
+                LLType::struct_key(cache_key),
+                48,
+                0,
+                false,
+                FieldlessShell::NoFields,
+            )
         };
         let class = make_simple_descr_group_keyed_with_headerless(
             7,
@@ -11927,7 +11963,7 @@ mod register_keyed_size_authority_tests {
         let cache_key = 0x1_0000_0c11_u64;
         let key = LLType::Struct(cache_key);
         gc.register_gcstruct_vtable(cache_key, 0xabc0, 263);
-        let descr = gc.get_size_descr(key, 64, 0, false);
+        let descr = gc.get_size_descr_fieldless(key, 64, 0, false, FieldlessShell::NoFields);
         let sd = descr.as_size_descr().expect("SizeDescr");
         assert!(sd.is_object());
         assert_eq!(sd.vtable(), 0xabc0);
@@ -12355,7 +12391,7 @@ mod tests {
         let key = LLType::Struct(0xf1b1_5000_f0b0_0002);
         let shell = {
             let mut gc = gc_cache().lock();
-            gc.get_size_descr(key.clone(), 16, 0, false)
+            gc.get_size_descr_fieldless(key.clone(), 16, 0, false, FieldlessShell::NoFields)
         };
         assert!(
             shell
@@ -12451,7 +12487,7 @@ mod tests {
         let key = LLType::Struct(0xf1b1_5000_f0b0_0004);
         let shell = {
             let mut gc = gc_cache().lock();
-            gc.get_size_descr(key.clone(), 16, 0, false)
+            gc.get_size_descr_fieldless(key.clone(), 16, 0, false, FieldlessShell::NoFields)
         };
         let foreign: DescrRef = Arc::new(
             SimpleSizeDescr::new(u32::MAX, 72, 0).with_all_fielddescrs(vec![
@@ -12499,7 +12535,7 @@ mod tests {
         let key = LLType::Struct(0xaaaabbbbccccdddd);
         let shell = {
             let mut gc = gc_cache().lock();
-            gc.get_size_descr(key.clone(), 24, 0, false)
+            gc.get_size_descr_fieldless(key.clone(), 24, 0, false, FieldlessShell::NoFields)
         };
         assert_eq!(
             shell
@@ -13858,7 +13894,13 @@ mod tests {
         assert!(Arc::ptr_eq(&a, &b));
         let key = LLType::Struct(path_hash("rclass.OBJECT"));
         let word = std::mem::size_of::<usize>();
-        let parent = cache.get_size_descr(key.clone(), word, 0, false);
+        let parent = cache.get_size_descr_fieldless(
+            key.clone(),
+            word,
+            0,
+            false,
+            FieldlessShell::HostGroupPending,
+        );
         let direct = cache.get_field_descr(
             key,
             "typeptr",
@@ -13896,7 +13938,13 @@ mod tests {
         assert!(Arc::ptr_eq(&a, &b));
         let key = LLType::Struct(path_hash("incminimark.HDR"));
         let word = std::mem::size_of::<usize>();
-        let parent = cache.get_size_descr(key.clone(), word, 0, false);
+        let parent = cache.get_size_descr_fieldless(
+            key.clone(),
+            word,
+            0,
+            false,
+            FieldlessShell::HostGroupPending,
+        );
         let direct = cache.get_field_descr(
             key,
             "tid",

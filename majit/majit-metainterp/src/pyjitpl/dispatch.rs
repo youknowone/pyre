@@ -778,11 +778,12 @@ pub fn field_descr_ref_from_bh(descr: &crate::blackhole::BhDescr) -> (usize, maj
                     // descr.py get_size_descr: immutable_flag =
                     // heaptracker.is_immutable_struct(STRUCT). The serialized
                     // parent spec carries that hint as `BhSizeSpec.is_immutable`.
-                    gc.get_size_descr(
+                    gc.get_size_descr_fieldless(
                         struct_key.clone(),
                         p.size,
                         p.vtable as usize,
                         p.is_immutable,
+                        majit_ir::descr::FieldlessShell::LayoutUnknown,
                     );
                     let fd = gc.get_field_descr(
                         struct_key,
@@ -7348,7 +7349,13 @@ mod tests {
         let key = majit_ir::descr::LLType::Struct(TID);
         let shell = {
             let mut gc = majit_ir::descr::gc_cache().lock();
-            gc.get_size_descr(key, SIZE, 0, false)
+            gc.get_size_descr_fieldless(
+                key,
+                SIZE,
+                0,
+                false,
+                majit_ir::descr::FieldlessShell::NoFields,
+            )
         };
         assert!(
             shell

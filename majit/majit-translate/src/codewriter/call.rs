@@ -8567,17 +8567,23 @@ impl CallControl {
                     .size_descr as majit_ir::descr::DescrRef
             }
             spec => {
+                let why = if spec.is_some() {
+                    majit_ir::descr::FieldlessShell::NoFields
+                } else {
+                    majit_ir::descr::FieldlessShell::LayoutUnknown
+                };
                 if majit_ir::descr::field_mint_trace_enabled() {
                     let kind = if spec.is_some() { "empty" } else { "none" };
                     eprintln!(
-                        "MAJIT_FIELD_MINT_TRACE fieldless owner_root={owner_root:?} spec={kind}"
+                        "MAJIT_FIELD_MINT_TRACE fieldless owner_root={owner_root:?} spec={kind} reason={why:?}"
                     );
                 }
-                majit_ir::descr::gc_cache().lock().get_size_descr(
+                majit_ir::descr::gc_cache().lock().get_size_descr_fieldless(
                     struct_key.clone(),
                     struct_size,
                     0,
                     self.size_descr_immutable_flag(owner_root, owner_id),
+                    why,
                 )
             }
         }
@@ -18436,11 +18442,12 @@ fn all_interiorfielddescrs(
     // `parent_descr` to the size descr instead of `None` (`descr.py`).
     let size_descr_arc = {
         let mut gc = majit_ir::descr::gc_cache().lock();
-        gc.get_size_descr(
+        gc.get_size_descr_fieldless(
             struct_key.clone(),
             item_size,
             0,
             cc.size_descr_immutable_flag(struct_name, None),
+            majit_ir::descr::FieldlessShell::LayoutUnknown,
         )
     };
     let mut result = Vec::new();

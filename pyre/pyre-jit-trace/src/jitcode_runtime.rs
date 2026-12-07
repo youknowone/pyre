@@ -4424,7 +4424,13 @@ mod tests {
         let mut cache = majit_ir::descr::GcCache::new();
         cache.set_collector_tid_register(Some(stamp_struct_a), Some(stamp_array));
         let key = majit_ir::descr::LLType::Struct(cache_key);
-        let descr = cache.get_size_descr(key.clone(), 8, 0, false);
+        let descr = cache.get_size_descr_fieldless(
+            key.clone(),
+            8,
+            0,
+            false,
+            majit_ir::descr::FieldlessShell::HostGroupPending,
+        );
         assert_eq!(
             descr.as_size_descr().unwrap().type_id(),
             0,
@@ -4469,7 +4475,13 @@ mod tests {
         let mut cache2 = majit_ir::descr::GcCache::new();
         cache2.set_collector_tid_register(Some(stamp_struct_b), Some(stamp_array));
         let key2 = majit_ir::descr::LLType::Struct(0x1234_5678_9abc_def6);
-        let descr2 = cache2.get_size_descr(key2.clone(), 8, 0, false);
+        let descr2 = cache2.get_size_descr_fieldless(
+            key2.clone(),
+            8,
+            0,
+            false,
+            majit_ir::descr::FieldlessShell::HostGroupPending,
+        );
         let populated2: majit_ir::DescrRef = std::sync::Arc::new(
             majit_ir::descr::SimpleSizeDescr::new(u32::MAX, 8, 0)
                 .with_all_fielddescrs(ref_fields()),

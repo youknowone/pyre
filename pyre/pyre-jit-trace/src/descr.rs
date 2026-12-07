@@ -4402,7 +4402,13 @@ fn register_shared_pyobject_w_class_in(
     let size = std::mem::size_of::<pyre_object::pyobject::PyObject>();
     for name in names {
         let key = LLType::Struct(path_hash(name));
-        let parent = gc.get_size_descr(key.clone(), size, 0, false);
+        let parent = gc.get_size_descr_fieldless(
+            key.clone(),
+            size,
+            0,
+            false,
+            majit_ir::descr::FieldlessShell::HostGroupPending,
+        );
         // `descr.py get_size_descr` assigns
         // `heaptracker.all_fielddescrs(STRUCT)` onto the SizeDescr it
         // mints; `typeptr` (`ob_type`) is skipped, which leaves `w_class`
@@ -10656,11 +10662,12 @@ mod tests {
             gc._cache_gcstruct2vtable.get(&key).map(|(vt, _)| *vt),
             Some(descr.pytype_ptr as usize),
         );
-        let parent = gc.get_size_descr(
+        let parent = gc.get_size_descr_fieldless(
             majit_ir::descr::LLType::Struct(key),
             descr.object_size,
             0,
             false,
+            majit_ir::descr::FieldlessShell::HostGroupPending,
         );
         let sd = parent.as_size_descr().expect("SizeDescr");
         assert!(
@@ -10690,17 +10697,19 @@ mod tests {
         let int_vtable = &pyre_object::celldict::INT_MUTABLE_CELL_TYPE as *const _ as usize;
         let obj_vtable = &pyre_object::celldict::OBJECT_MUTABLE_CELL_TYPE as *const _ as usize;
         let mut gc = majit_ir::descr::gc_cache().lock();
-        let int_parent = gc.get_size_descr(
+        let int_parent = gc.get_size_descr_fieldless(
             majit_ir::descr::LLType::Struct(int_key),
             pyre_object::celldict::W_INT_MUTABLE_CELL_OBJECT_SIZE,
             0,
             false,
+            majit_ir::descr::FieldlessShell::HostGroupPending,
         );
-        let obj_parent = gc.get_size_descr(
+        let obj_parent = gc.get_size_descr_fieldless(
             majit_ir::descr::LLType::Struct(obj_key),
             pyre_object::celldict::W_OBJECT_MUTABLE_CELL_OBJECT_SIZE,
             0,
             false,
+            majit_ir::descr::FieldlessShell::HostGroupPending,
         );
         drop(gc);
 
@@ -13178,7 +13187,13 @@ mod tests {
         let type_id: u64 = 0xf1b1_5000_f0b0_0001;
         let shell = {
             let mut gc = gc_cache().lock();
-            gc.get_size_descr(LLType::Struct(type_id), 16, 0, false)
+            gc.get_size_descr_fieldless(
+                LLType::Struct(type_id),
+                16,
+                0,
+                false,
+                majit_ir::descr::FieldlessShell::HostGroupPending,
+            )
         };
         assert!(
             shell
@@ -13236,7 +13251,13 @@ mod tests {
         let type_id: u64 = 0xf1b1_5000_f0b0_00d1;
         let foreign = {
             let mut gc = gc_cache().lock();
-            gc.get_size_descr(LLType::Struct(type_id), 72, 0x1000, false)
+            gc.get_size_descr_fieldless(
+                LLType::Struct(type_id),
+                72,
+                0x1000,
+                false,
+                majit_ir::descr::FieldlessShell::HostGroupPending,
+            )
         };
         assert_eq!(
             foreign.as_size_descr().expect("foreign SizeDescr").size(),
@@ -20030,7 +20051,13 @@ fn mint_field(
     // `descr.py fielddescr.parent_descr = get_size_descr(gccache, STRUCT,
     // vtable)`; the analyzer has no vtable surface, so 0 — a runtime publish
     // that carries one wins the slot either way.
-    let _parent = gc.get_size_descr(struct_key.clone(), *struct_size, 0, false);
+    let _parent = gc.get_size_descr_fieldless(
+        struct_key.clone(),
+        *struct_size,
+        0,
+        false,
+        majit_ir::descr::FieldlessShell::HostGroupPending,
+    );
     Some(gc.get_field_descr(
         struct_key,
         field_name,
