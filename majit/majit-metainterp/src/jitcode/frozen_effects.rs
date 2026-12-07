@@ -91,6 +91,9 @@ fn mint_field(
         );
         return Some(existing.clone());
     }
+    // descr.py get_size_descr assigns all_fielddescrs in the same call.
+    // Reached only for a STRUCT no opcode names: the frozen effect recipe
+    // carries no STRUCT layout, so this mint stays a fieldless shell.
     gc.get_size_descr(key.clone(), *struct_size, 0, false);
     Some(gc.get_field_descr(
         key,

@@ -301,7 +301,7 @@ fn cached_size_descr_is_complete_hit(
 /// (`optimizeopt/info.rs init_fields`, `virtualize.rs` debug_assert).
 /// A transient fieldless allocation carries only size + vtable + type
 /// identity, matching `bh_new`/`bh_new_with_vtable` dispatch descrs.
-fn size_descr_ref_from_bh(descr: &crate::blackhole::BhDescr) -> majit_ir::DescrRef {
+pub(crate) fn size_descr_ref_from_bh(descr: &crate::blackhole::BhDescr) -> majit_ir::DescrRef {
     let headerless = descr.is_headerless();
     if let crate::blackhole::BhDescr::Size {
         size,
@@ -767,6 +767,13 @@ pub fn field_descr_ref_from_bh(descr: &crate::blackhole::BhDescr) -> (usize, maj
                         return (*offset, fd as majit_ir::DescrRef);
                     }
                     let struct_key = majit_ir::descr::LLType::Struct(p.type_id);
+                    #[cfg(debug_assertions)]
+                    if std::env::var_os("MAJIT_FIELD_SLOT_TRACE").is_some() {
+                        eprintln!(
+                            "[field-slot] bh-empty-parent owner={} field={}",
+                            p.owner, name
+                        );
+                    }
                     let mut gc = majit_ir::descr::gc_cache().lock();
                     // descr.py get_size_descr: immutable_flag =
                     // heaptracker.is_immutable_struct(STRUCT). The serialized
