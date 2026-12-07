@@ -1479,6 +1479,9 @@ fn publish_packed_parent_layouts() {
     const BYTES: &'static [u8] = include_bytes!(concat!(env!("OUT_DIR"), "/descr_layouts.bin"));
     // `descr.py` `get_size_descr` sees groups translation already built.
     crate::descr::force_all_declared_groups();
+    if std::env::var_os("PYRE_DECLARED_GROUP_CENSUS").is_some() {
+        crate::descr::declared_group_census(BYTES);
+    }
     // Rows `get_size_descr` already returned. Later records of the same
     // layout compare this table instead of locking `GcCache` again.
     let mut known = crate::descr::kind0_vtable_field_counts();

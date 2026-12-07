@@ -17586,6 +17586,334 @@ pub(crate) fn force_all_declared_groups() {
     std::sync::LazyLock::force(&MODULE_USER_LAYOUT_DESCR_GROUPS);
 }
 
+/// Last `::` segment of a STRUCT spelling. A name with no `::` is itself.
+fn census_last_path_segment(path: &str) -> &str {
+    path.rsplit("::").next().unwrap_or(path)
+}
+
+/// Owner string a packed record carries, or the display-name prefix the
+/// codewriter wrote as `bh_field_name(owner, field)` when `BhSizeSpec.owner`
+/// is empty (`bh_size_spec_for` stores `String::new()`).
+fn census_packed_layout_owner(spec: &majit_jitcode::jitcode::BhSizeSpec) -> &str {
+    if !spec.owner.is_empty() {
+        return spec.owner.as_str();
+    }
+    for field in &spec.all_fielddescrs {
+        if let Some((prefix, _)) = field.name.rsplit_once('.')
+            && !prefix.is_empty()
+        {
+            return prefix;
+        }
+    }
+    ""
+}
+
+/// Which hasher of `spelling` yields `want`, in the order `bh_size_type_id`
+/// consults: `path_hash`, then `path_hash_for_gc_kind` (gc / raw), then
+/// `struct_id_for_name`. `path_hash_for_gc_kind(s, true)` is `path_hash(s)`.
+fn census_hash_reproduces(spelling: &str, want: u64) -> Option<&'static str> {
+    if majit_ir::descr::path_hash(spelling) == want {
+        Some("path_hash")
+    } else if majit_ir::descr::path_hash_for_gc_kind(spelling, true) == want {
+        Some("path_hash_for_gc_kind(gc=true)")
+    } else if majit_ir::descr::path_hash_for_gc_kind(spelling, false) == want {
+        Some("path_hash_for_gc_kind(gc=false)")
+    } else if majit_ir::descr::struct_id_for_name(spelling).is_some_and(|id| id.as_u64() == want) {
+        Some("struct_id_for_name")
+    } else {
+        None
+    }
+}
+
+/// Spellings hashed outside [`DECLARED_GROUPS`] / dual-publish last segments.
+///
+/// `register_shared_pyobject_w_class_in` hashes the three `PyObject` names.
+/// `build_bare_gcstruct_descr_group` hashes `stringbuilder` / `stringpiece` /
+/// `rlist.LIST`. `FRAME_DEBUG_DATA_ALLOC_SIZE_DESCR` hashes
+/// `pyframe::FrameDebugData.gc`. `PYTRACEBACK_DESCR_GROUP` keys
+/// `cache_key_name` `"PyTraceback"` (`struct_key_from_owner_or_name`).
+const CENSUS_EXTRA_SPELLINGS: &[&str] = &[
+    "PyObject",
+    "pyobject::PyObject",
+    "pyre_object::pyobject::PyObject",
+    "stringbuilder",
+    "stringpiece",
+    "rlist.LIST",
+    "pyframe::FrameDebugData.gc",
+    "FrameDebugData",
+    "PyTraceback",
+    "pytraceback::PyTraceback",
+];
+
+fn census_try_spelling(spelling: &str, key: u64, found: &mut String, fallback: &mut String) {
+    if !found.is_empty() {
+        return;
+    }
+    if majit_ir::descr::path_hash(spelling) == key {
+        found.push_str(spelling);
+        return;
+    }
+    if fallback.is_empty() && census_hash_reproduces(spelling, key).is_some() {
+        fallback.push_str(spelling);
+    }
+}
+
+/// Recover the string the declared side hashed for `key`.
+///
+/// Groups store only the `path_hash` / `struct_key_from_owner_or_name` u64
+/// (`descr.py get_size_descr` keys on the lltype STRUCT object). Recompute
+/// from the spellings those producers hash: [`DECLARED_GROUPS`] def-path and
+/// dual-published last segment, [`CENSUS_EXTRA_SPELLINGS`], crate-stripped
+/// `#[pyre_class]` paths, then a field display-name prefix.
+fn census_spelling_for_key(key: u64, field_names: &[String], class_paths: &[&str]) -> String {
+    let mut found = String::new();
+    let mut fallback = String::new();
+    for (def_path, _) in DECLARED_GROUPS {
+        census_try_spelling(def_path, key, &mut found, &mut fallback);
+        if let Some((_, leaf)) = def_path.rsplit_once("::") {
+            census_try_spelling(leaf, key, &mut found, &mut fallback);
+        }
+    }
+    for spelling in CENSUS_EXTRA_SPELLINGS {
+        census_try_spelling(spelling, key, &mut found, &mut fallback);
+    }
+    for path in class_paths {
+        census_try_spelling(path, key, &mut found, &mut fallback);
+        let stripped = match path.split_once("::") {
+            Some((_, rest)) => rest,
+            None => path,
+        };
+        if stripped != *path {
+            census_try_spelling(stripped, key, &mut found, &mut fallback);
+        }
+        let leaf = census_last_path_segment(stripped);
+        if leaf != stripped {
+            census_try_spelling(leaf, key, &mut found, &mut fallback);
+        }
+    }
+    for name in field_names {
+        if let Some((prefix, _)) = name.rsplit_once('.') {
+            census_try_spelling(prefix, key, &mut found, &mut fallback);
+        }
+    }
+    if !found.is_empty() {
+        found
+    } else if !fallback.is_empty() {
+        fallback
+    } else {
+        "?".to_string()
+    }
+}
+
+/// Env-gated census of declared STRUCTs against `descr_layouts.bin`.
+///
+/// `descr.py get_size_descr` is the one producer per STRUCT. This print
+/// names every declared cache row and whether a shipped record of the
+/// same key exists, before `publish_packed_parent_layouts` walks the
+/// packed table.
+pub(crate) fn declared_group_census(packed: &[u8]) {
+    let mut records = Vec::new();
+    let mut rest = packed;
+    while !rest.is_empty() {
+        let (spec, consumed) = majit_jitcode::jitcode::BhSizeSpec::unpack_from(rest);
+        rest = &rest[consumed..];
+        records.push(spec);
+    }
+
+    struct DeclaredField {
+        field_key: String,
+        field_name: String,
+        offset: usize,
+        field_size: usize,
+        field_type: Type,
+        field_flag: majit_ir::descr::ArrayFlag,
+        is_immutable: bool,
+        is_quasi_immutable: bool,
+        is_header: bool,
+    }
+    struct DeclaredRow {
+        key: u64,
+        size: usize,
+        vtable: usize,
+        headerless: bool,
+        fields: Vec<DeclaredField>,
+    }
+
+    let mut class_paths: Vec<&str> = Vec::new();
+    pyre_object::lltype::for_each_class_descriptor(|descr| {
+        class_paths.push(descr.struct_path);
+    });
+
+    let snapshot: Vec<DeclaredRow> = {
+        let gc = majit_ir::descr::gc_cache().lock();
+        let mut rows = Vec::new();
+        for (lltype, size_ref) in &gc._cache_size {
+            let majit_ir::descr::LLType::Struct(key) = *lltype else {
+                continue;
+            };
+            let Ok(size) = majit_ir::descr::try_downcast_arc::<majit_ir::descr::SimpleSizeDescr>(
+                size_ref.clone(),
+            ) else {
+                continue;
+            };
+            let fields = SizeDescr::all_fielddescrs(size.as_ref())
+                .iter()
+                .map(|fd| DeclaredField {
+                    field_key: fd.field_key().to_string(),
+                    field_name: fd.field_name().to_string(),
+                    offset: fd.offset(),
+                    field_size: fd.field_size(),
+                    field_type: fd.field_type(),
+                    field_flag: fd.field_flag(),
+                    is_immutable: fd.is_immutable(),
+                    is_quasi_immutable: fd.is_quasi_immutable(),
+                    is_header: fd.is_w_class() || fd.is_typeptr(),
+                })
+                .collect();
+            rows.push(DeclaredRow {
+                key,
+                size: size.size(),
+                vtable: size.vtable(),
+                headerless: size.headerless(),
+                fields,
+            });
+        }
+        rows
+    };
+
+    for row in &snapshot {
+        let matching: Vec<&majit_jitcode::jitcode::BhSizeSpec> = records
+            .iter()
+            .filter(|spec| spec.type_id == row.key)
+            .collect();
+        let owner = matching
+            .first()
+            .map(|spec| spec.owner.as_str())
+            .unwrap_or("?");
+        let packed_n = matching
+            .first()
+            .map(|spec| spec.all_fielddescrs.len().to_string())
+            .unwrap_or_else(|| "none".to_string());
+        let identical = matching.windows(2).all(|pair| {
+            pair[0].size == pair[1].size
+                && pair[0].all_fielddescrs.len() == pair[1].all_fielddescrs.len()
+                && pair[0]
+                    .all_fielddescrs
+                    .iter()
+                    .zip(&pair[1].all_fielddescrs)
+                    .all(|(left, right)| {
+                        left.field_key() == right.field_key()
+                            && left.offset == right.offset
+                            && left.field_size == right.field_size
+                            && left.field_type == right.field_type
+                    })
+        });
+        let field_names: Vec<String> = row
+            .fields
+            .iter()
+            .filter(|field| !field.is_header)
+            .map(|field| field.field_name.clone())
+            .collect();
+        let spelling = census_spelling_for_key(row.key, &field_names, &class_paths);
+        eprintln!(
+            "[declared-census] struct key={:#x} owner={} declared={} packed={} records={} identical={} vtable={} headerless={} spelling={}",
+            row.key,
+            owner,
+            row.fields.len(),
+            packed_n,
+            matching.len(),
+            identical,
+            u8::from(row.vtable != 0),
+            row.headerless,
+            spelling,
+        );
+
+        let first = matching.first().copied();
+        for (decl_slot, field) in row.fields.iter().enumerate() {
+            if field.is_header {
+                continue;
+            }
+            let packed_slot = first.and_then(|spec| {
+                spec.all_fielddescrs.iter().position(|packed_field| {
+                    packed_field_intern_key(packed_field) == field.field_key
+                        || packed_field.field_key() == field.field_key
+                })
+            });
+            let status = match (first, packed_slot) {
+                (None, _) | (_, None) => "absent",
+                (Some(spec), Some(j)) => {
+                    let packed_field = &spec.all_fielddescrs[j];
+                    if packed_field.offset != field.offset {
+                        "offset"
+                    } else if packed_field.field_size != field.field_size {
+                        "size"
+                    } else if packed_field.field_type != field.field_type {
+                        "type"
+                    } else if packed_field.field_flag != field.field_flag {
+                        "flag"
+                    } else if packed_field.is_immutable != field.is_immutable {
+                        "immutable"
+                    } else if packed_field.is_quasi_immutable != field.is_quasi_immutable {
+                        "quasi"
+                    } else {
+                        "same"
+                    }
+                }
+            };
+            let packed_slot_text = packed_slot
+                .map(|j| j.to_string())
+                .unwrap_or_else(|| "-".to_string());
+            eprintln!(
+                "[declared-census] field key={:#x} name={} status={} decl_slot={} packed_slot={}",
+                row.key, field.field_key, status, decl_slot, packed_slot_text,
+            );
+        }
+
+        if let Some(spec) = first {
+            let packed_only = spec
+                .all_fielddescrs
+                .iter()
+                .filter(|packed_field| {
+                    let intern_key = packed_field_intern_key(packed_field);
+                    let packed_key = packed_field.field_key();
+                    !row.fields
+                        .iter()
+                        .any(|field| intern_key == field.field_key || packed_key == field.field_key)
+                })
+                .count();
+            eprintln!(
+                "[declared-census] extra key={:#x} packed_only={}",
+                row.key, packed_only,
+            );
+        }
+
+        if matching.is_empty() {
+            let decl_leaf = census_last_path_segment(&spelling);
+            let mut printed = 0usize;
+            for spec in &records {
+                if printed >= 3 {
+                    break;
+                }
+                let rec_owner = census_packed_layout_owner(spec);
+                let rec_leaf = census_last_path_segment(rec_owner);
+                if spelling == "?" || decl_leaf.is_empty() || rec_leaf != decl_leaf {
+                    continue;
+                }
+                eprintln!(
+                    "[declared-census] cand key={:#x} rec_type_id={:#x} rec_owner={} rec_gc={} rec_size={} decl_size={}",
+                    row.key, spec.type_id, rec_owner, spec.is_gc_managed, spec.size, row.size,
+                );
+                let via = census_hash_reproduces(rec_owner, spec.type_id).unwrap_or("none");
+                eprintln!(
+                    "[declared-census] cand_hash key={:#x} rec_type_id={:#x} rec_owner={} via={} spelling={}",
+                    row.key, spec.type_id, rec_owner, via, rec_owner,
+                );
+                printed += 1;
+            }
+        }
+    }
+}
+
 /// `descr.py` `get_size_descr` / `get_field_descr` return the cached descr.
 /// `force_declared_group` already published this STRUCT, so rebuilding it
 /// from the serialized spec would clone every field name and mint a second
