@@ -27,6 +27,7 @@ mod rdict_len_field;
 mod residual_dunder_arg_slots;
 mod result_exc_lowering;
 mod root_bracket_foreign_effects;
+mod shared_opcode_pop_n;
 mod trait_assoc_type_bank;
 mod trait_const_mir;
 mod unicode_error_codewriter;

@@ -6871,13 +6871,20 @@ impl<'a> Lowering<'a> {
                 // `v.reverse()` reaches `<[T]>::reverse` through
                 // `Vec::deref_mut`, which aliases the slice to the `Vec`
                 // header; that is `ll_reverse` on the list.
+                // A whole-list view already lowered to an object-Vec header
+                // has no Rust-typed deref provenance; it is the Ref instance
+                // of the same `ll_reverse`.
                 let (segments, method_hint) = match arg_locals
                     .first()
                     .copied()
                     .flatten()
                     .filter(|_| args.len() == 1 && is_core_slice_reverse(&original_segments))
-                    .and_then(|local| local_is_rust_vec_deref(self.body, self.llbc, local))
-                {
+                    .and_then(|local| {
+                        local_is_rust_vec_deref(self.body, self.llbc, local).or_else(|| {
+                            self.local_is_object_vec_header(local)
+                                .then_some(majit_ir::rvec::VecItemKind::Ref)
+                        })
+                    }) {
                     Some(kind) => (
                         rust_vec_helper_segments(majit_ir::rvec::VecOp::Reverse, kind),
                         None,
