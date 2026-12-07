@@ -3749,7 +3749,8 @@ unsafe fn complex_pow(a: PyObjectRef, b: PyObjectRef) -> PyResult {
             ));
         }
         (0.0, 0.0)
-    } else if bi == 0.0 && (-100.0..=100.0).contains(&br) && br == br.trunc() {
+    } else if bi == 0.0 && (-100.0..=100.0).contains(&br) && br == br as i64 as f64 {
+        // `complexobject.py` `descr_pow`: `r == int(r)` after the range check.
         return complex_powi(ar, ai, br as i64);
     } else {
         let vabs = ar.hypot(ai);
