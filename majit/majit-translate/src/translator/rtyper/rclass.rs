@@ -2427,7 +2427,7 @@ pub struct InstanceRepr {
     /// rtagged `TaggedInstanceRepr` analog: the class is a directly tagged
     /// Rust enum (base or variant); the instance has no typeptr and the
     /// enum base struct is the root.
-    enum_mode: bool,
+    pub(crate) enum_mode: bool,
     /// rpbc `SmallFunctionSetPBCRepr.c_pointer_table` analog for an enum
     /// base: variant vtables indexed by `__discriminant`, and the subdef
     /// count it was built from.
@@ -2788,10 +2788,21 @@ impl InstanceRepr {
     /// for non-GC flavors). `rtype_isinstance` (rclass.py)
     /// uses this to convert `v_obj` to the common base type before the
     /// runtime check.
+    ///
+    /// In enum mode the hierarchy root is the enum base (no OBJECT super).
+    /// rtagged has no `TaggedInstanceRepr.common_repr`; `gettype_from_unboxed`
+    /// and `rtype_isinstance` call inherited `InstanceRepr.common_repr`.
     pub fn common_repr(&self) -> Result<Arc<InstanceRepr>, TyperError> {
         let rtyper = self.rtyper.upgrade().ok_or_else(|| {
             TyperError::message("InstanceRepr.common_repr: rtyper weak ref expired")
         })?;
+        if self.enum_mode {
+            let classdef = self.classdef.as_ref().ok_or_else(|| {
+                TyperError::message("InstanceRepr.common_repr: enum-mode classdef missing")
+            })?;
+            let root = classdef_hierarchy_root(classdef);
+            return getinstancerepr(&rtyper, Some(&root), self.gcflavor);
+        }
         getinstancerepr(&rtyper, None, self.gcflavor)
     }
 
@@ -4796,10 +4807,15 @@ impl Repr for InstanceRepr {
                     "rtype_type: enum-mode {name} can be None (rtagged ll_unboxed_getclass_canbenone analog not ported)"
                 )));
             }
-            let vinst = hop.inputarg(self as &dyn Repr, 0)?;
-            let arc_self = self.arc_self()?;
+            // upstream `vinst, = hop.inputargs(self.common_repr())`.
+            let instance_repr = self.common_repr()?;
+            let mut vinst =
+                hop.inputargs(vec![ConvertedTo::Repr(instance_repr.as_ref() as &dyn Repr)])?;
+            let vinst = vinst
+                .pop()
+                .expect("one converted argument for unary type operation");
             let mut llops = hop.llops.borrow_mut();
-            return Ok(Some(arc_self.gettype_from_enum(vinst, &mut llops)?));
+            return Ok(Some(instance_repr.gettype_from_enum(vinst, &mut llops)?));
         }
 
         // upstream: `instance_repr = self.common_repr();
@@ -5402,11 +5418,12 @@ impl Repr for InstanceRepr {
                     "rtype_isinstance: enum-mode {name} can be None (rtagged `if not obj` arm not ported)"
                 )));
             }
-            let v_obj = hop.inputarg(self, 0)?;
-            let arc_self = self.arc_self()?;
+            // rtagged `v_obj, v_cls = hop.inputargs(self.common_repr(), ...)`.
+            let instance_repr = self.common_repr()?;
+            let v_obj = hop.inputarg(instance_repr.as_ref() as &dyn Repr, 0)?;
             let mut llops = hop.llops.borrow_mut();
             return Ok(Some(
-                arc_self.rtype_isinstance_enum(&classdef, v_obj, &mut llops)?,
+                instance_repr.rtype_isinstance_enum(&classdef, v_obj, &mut llops)?,
             ));
         }
 
@@ -5622,6 +5639,12 @@ impl Repr for InstanceRepr {
             //            result = rinstance.convert_const(value);
             //            return self.upcast(result)`.
             let rinstance = getinstancerepr(&rtyper, Some(&classdef), Flavor::Gc)?;
+            if self.classdef.is_none() && rinstance.enum_mode {
+                let name = rinstance.classname();
+                return Err(TyperError::message(format!(
+                    "enum-mode {name} has no OBJECT root; it cannot be converted through the classless InstanceRepr"
+                )));
+            }
             let sub_result = (rinstance.as_ref() as &dyn Repr).convert_const(value)?;
             let ConstValue::LLPtr(sub_ptr) = &sub_result.value else {
                 return Err(TyperError::message(format!(
@@ -6017,6 +6040,42 @@ pub(crate) fn getclassrepr_arc(
 ///     return result
 /// ```
 ///
+/// Walk `basedef` to the hierarchy root ClassDef.
+fn classdef_hierarchy_root(classdef: &Rc<RefCell<ClassDef>>) -> Rc<RefCell<ClassDef>> {
+    let mut root = classdef.clone();
+    loop {
+        let basedef = root.borrow().basedef.clone();
+        match basedef {
+            Some(base) => root = base,
+            None => return root,
+        }
+    }
+}
+
+fn same_enum_hierarchy(a: &InstanceRepr, b: &InstanceRepr) -> bool {
+    if !a.enum_mode || !b.enum_mode {
+        return false;
+    }
+    match (&a.classdef, &b.classdef) {
+        (Some(ca), Some(cb)) => {
+            Rc::ptr_eq(&classdef_hierarchy_root(ca), &classdef_hierarchy_root(cb))
+        }
+        _ => false,
+    }
+}
+
+fn enum_pair_share_no_root(a: &InstanceRepr, b: &InstanceRepr) -> Result<(), TyperError> {
+    if (a.enum_mode || b.enum_mode) && !same_enum_hierarchy(a, b) {
+        Err(TyperError::message(format!(
+            "enum-mode {} and {} share no root",
+            a.classname(),
+            b.classname()
+        )))
+    } else {
+        Ok(())
+    }
+}
+
 /// RPython `externalvsinternal(rtyper, item_repr, gcref=False)`
 /// (rmodel.py).
 ///
@@ -6037,6 +6096,8 @@ pub(crate) fn getclassrepr_arc(
 /// (TupleRepr / ListRepr / DictRepr) to store GC `InstanceRepr`s as
 /// the root `InstanceRepr` (gcflavor='gc', classdef=None) internally
 /// while preserving the concrete external repr at the surface.
+/// rmodel.py `externalvsinternal` erases to the root of the instance
+/// hierarchy, which for an enum-mode class is its enum base.
 ///
 /// Pyre placement deviation: upstream lives in `rmodel.py` and lazy-
 /// imports `rclass`; the Rust port flips that — InstanceRepr lives in
@@ -6071,7 +6132,7 @@ pub(crate) fn externalvsinternal(
     if let Some(inst) = any_r.downcast_ref::<InstanceRepr>()
         && inst.gcflavor() == Flavor::Gc
     {
-        let internal = getinstancerepr(rtyper, None, Flavor::Gc)?;
+        let internal = inst.common_repr()?;
         let external = item_repr.clone();
         return Ok((external, internal as Arc<dyn Repr>));
     }
@@ -6269,6 +6330,7 @@ pub(super) fn pair_instance_instance_convert_from_to(
         .ok_or_else(|| {
             TyperError::message("pair_instance_instance_convert_from_to: r_to is not InstanceRepr")
         })?;
+    enum_pair_share_no_root(r_ins1, r_ins2)?;
     let basedef = match (&r_ins1.classdef, &r_ins2.classdef) {
         (Some(c1), Some(c2)) => ClassDef::commonbase(c1, c2),
         _ => None,
@@ -6386,6 +6448,7 @@ pub(super) fn pair_instance_instance_rtype_is_(
         )?;
         return hop.gendirectcall(&helper, v_args);
     }
+    enum_pair_share_no_root(r_ins1, r_ins2)?;
     let basedef = match (&r_ins1.classdef, &r_ins2.classdef) {
         (Some(c1), Some(c2)) => ClassDef::commonbase(c1, c2),
         _ => None,
@@ -8390,6 +8453,64 @@ pub(crate) mod tests {
             llops_leaf.ops.is_empty(),
             "variant vs base does not emit ops, ops={:?}",
             llops_leaf.ops
+        );
+    }
+
+    #[test]
+    fn enum_common_repr_is_enum_base() {
+        let (_ann, _rtyper, _base, _variant_cd, base_repr, variant_repr, _tag) =
+            fixture_choice_enum("Yes");
+        let common_base = base_repr.common_repr().expect("base common_repr");
+        let common_variant = variant_repr.common_repr().expect("variant common_repr");
+        assert!(
+            Arc::ptr_eq(&common_base, &base_repr),
+            "enum base common_repr is itself"
+        );
+        assert!(
+            Arc::ptr_eq(&common_variant, &base_repr),
+            "enum variant common_repr is the enum base"
+        );
+    }
+
+    #[test]
+    fn enum_externalvsinternal_erases_to_enum_base() {
+        let (_ann, rtyper, _base, _variant_cd, base_repr, variant_repr, _tag) =
+            fixture_choice_enum("Yes");
+        let variant_dyn: Arc<dyn Repr> = variant_repr.clone();
+        let (external, internal) =
+            externalvsinternal(&rtyper, variant_dyn.clone(), false).expect("externalvsinternal");
+        assert!(
+            Arc::ptr_eq(&external, &variant_dyn),
+            "external repr stays the variant"
+        );
+        let base_dyn: Arc<dyn Repr> = base_repr.clone();
+        assert!(
+            Arc::ptr_eq(&internal, &base_dyn),
+            "internal repr of the variant is the enum base"
+        );
+        assert_eq!(
+            internal.lowleveltype(),
+            base_repr.lowleveltype(),
+            "internal lowleveltype matches the enum base"
+        );
+    }
+
+    #[test]
+    fn enum_root_convert_const_rejects_enum_variant() {
+        use crate::flowspace::model::HostObject;
+
+        let (_ann, rtyper, _base, variant_cd, _base_repr, _variant_repr, _tag) =
+            fixture_choice_enum("Yes");
+        let class_host = variant_cd.borrow().classdesc.borrow().pyobj.clone();
+        let prebuilt = HostObject::new_instance(class_host, vec![]);
+        let root = getinstancerepr(&rtyper, None, Flavor::Gc).expect("classless root");
+        Repr::setup(root.as_ref()).expect("setup root");
+        let err = (root.as_ref() as &dyn Repr)
+            .convert_const(&ConstValue::HostObject(prebuilt))
+            .expect_err("enum variant cannot convert through classless InstanceRepr");
+        assert!(
+            err.to_string().contains("has no OBJECT root"),
+            "root convert_const error, got {err}"
         );
     }
 
