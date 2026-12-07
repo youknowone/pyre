@@ -1039,6 +1039,12 @@ const NULL_PTR_BUILTIN_QUALNAMES: &[&str] = &[
 /// away when those graphs are Match.
 const NULL_FN_BUILTIN_QUALNAMES: &[&str] = &["core.ptr.null_fn"];
 
+/// Raw-address / flavor-raw `lltype.nullptr(T)` (`rbuiltin.py`
+/// `rtype_null_raw`, `annotator/builtin.rs` `raw_ptr_null_constant`).
+/// The front emits `core.ptr.null_raw` with an optional ByteStr class-root
+/// spelling; `history.getkind` of that `Ptr` is `'int'`.
+const NULL_RAW_BUILTIN_QUALNAMES: &[&str] = &["core.ptr.null_raw"];
+
 /// Whether a 0-arg `FunctionPath` call names a `HOST_ENV` builtin whose
 /// `HostObject::qualname` is in `qualnames`.
 ///
@@ -1080,10 +1086,16 @@ fn resolves_to_null_fn_builtin(segments: &[String]) -> bool {
     resolves_to_host_qualname(segments, NULL_FN_BUILTIN_QUALNAMES)
 }
 
+/// Whether a `FunctionPath` call names `core.ptr.null_raw`.
+fn resolves_to_null_raw_builtin(segments: &[String]) -> bool {
+    resolves_to_host_qualname(segments, NULL_RAW_BUILTIN_QUALNAMES)
+}
+
 /// Result banks on which `ptr::null_fn()` is `lltype.nullptr(FUNC)`.
 ///
 /// Function pointers live in the int bank (`history.getkind` of
 /// `Ptr(FuncType)`). A Skip-path IntegerRepr is Signed / Unsigned / Bool.
+/// `null_raw` uses the same banks (`rtype_null_raw` of a raw `Ptr`).
 fn is_null_fn_result(result_ty: &ValueType) -> bool {
     matches!(
         result_ty,
@@ -2018,15 +2030,17 @@ fn const_kind_of_op(kind: &OpKind) -> Option<ConstKind> {
             ConstValue::None
         }
         // Spelling `ByteStr` is a Constant (`call_arg_vars` skips it), so the
-        // unrewritten `null_fn` Call is still a 0-Variable nullptr. Falsy
-        // Signed 0 lets `_rewrite_equality` fold `is_` / `eq` against it.
+        // unrewritten `null_fn` / `null_raw` Call is still a 0-Variable
+        // nullptr. Falsy Signed 0 lets `_rewrite_equality` fold `is_` / `eq`
+        // against it.
         OpKind::Call {
             target: CallTarget::FunctionPath { segments, .. },
             args,
             result_ty,
         } if crate::model::call_arg_vars(args).is_empty()
             && is_null_fn_result(result_ty)
-            && resolves_to_null_fn_builtin(segments) =>
+            && (resolves_to_null_fn_builtin(segments)
+                || resolves_to_null_raw_builtin(segments)) =>
         {
             ConstValue::Int(0)
         }
@@ -13684,17 +13698,18 @@ impl<'a> Transformer<'a> {
                 kind: OpKind::ConstRefNull,
             }]);
         }
-        // `rbuiltin.py rtype_const_result` (`lltype.nullptr(FUNC)`):
-        // `history.getkind` of `Ptr(FuncType)` is `'int'`. Pyre's rtyper
-        // types an ephemeral oracle rather than rewriting the surviving
-        // model graph, so the `direct_call` of `core.ptr.null_fn` is still
-        // here. Fold it to Signed 0 — the int-bank twin of ConstRefNull
-        // above. A spelling `ByteStr` is a Constant (`call_arg_vars`
-        // already dropped it from `args`).
+        // `rbuiltin.py rtype_const_result` (`lltype.nullptr(FUNC)`) and
+        // `rtype_null_raw` (`lltype.nullptr(T)` of a raw / flavor-raw
+        // pointee): `history.getkind` of that `Ptr` is `'int'`. Pyre's
+        // rtyper types an ephemeral oracle rather than rewriting the
+        // surviving model graph, so the `direct_call` of `core.ptr.null_fn`
+        // / `core.ptr.null_raw` is still here. Fold it to Signed 0 — the
+        // int-bank twin of ConstRefNull above. A spelling `ByteStr` is a
+        // Constant (`call_arg_vars` already dropped it from `args`).
         if let CallTarget::FunctionPath { segments, .. } = target
             && args.is_empty()
             && is_null_fn_result(result_ty)
-            && resolves_to_null_fn_builtin(segments)
+            && (resolves_to_null_fn_builtin(segments) || resolves_to_null_raw_builtin(segments))
         {
             if let Some(result) = &op.result {
                 result.set_concretetype(Some(
@@ -43073,6 +43088,17 @@ mod tests {
         )
     }
 
+    fn is_null_raw_call_kind(kind: &OpKind) -> bool {
+        matches!(
+            kind,
+            OpKind::Call { target, .. }
+                if matches!(
+                    target.path_segments().as_deref(),
+                    Some(["core", "ptr", "null_raw"])
+                )
+        )
+    }
+
     fn op_is_int_zero_test(kind: &OpKind) -> bool {
         match kind {
             OpKind::ConstInt(0) => true,
@@ -43170,6 +43196,99 @@ mod tests {
                 .flat_map(|block| &block.operations)
                 .any(|op| is_null_fn_call_kind(&op.kind)),
             "null_fn Call must not survive"
+        );
+    }
+
+    /// `rtype_null_raw` (`lltype.nullptr(T)`): the front's `null_raw`
+    /// Call is still on the graph. Fold it to Signed 0 — the int-bank
+    /// twin of ConstRefNull.
+    #[test]
+    fn ptr_null_raw_rewrites_to_int_constant_zero() {
+        let config = GraphTransformConfig::default();
+        let mut graph = FunctionGraph::new("ptr_null_raw_untyped");
+        let entry = graph.startblock;
+        let result_var = graph
+            .push_op_var(
+                entry,
+                OpKind::Call {
+                    target: CallTarget::function_path(["core", "ptr", "null_raw"]),
+                    args: crate::model::call_args(vec![]),
+                    result_ty: ValueType::Int,
+                },
+                true,
+            )
+            .unwrap();
+        FunctionGraph::set_concretetype_of_inline(&result_var, ConcreteType::Signed);
+        graph.set_return(entry, Some(result_var.clone()));
+
+        let result = transform_graph(&graph, &config);
+        let folded = result
+            .graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .find(|op| op.result.as_ref() == Some(&result_var))
+            .expect("null_raw result must survive as a constant definition");
+        assert!(
+            matches!(folded.kind, OpKind::ConstInt(0)),
+            "untyped null_raw stayed {:?}",
+            folded.kind
+        );
+        assert!(
+            !result
+                .graph
+                .blocks
+                .iter()
+                .flat_map(|block| &block.operations)
+                .any(|op| is_null_raw_call_kind(&op.kind)),
+            "null_raw Call must not survive"
+        );
+    }
+
+    /// Spelled `null_raw` carries a ByteStr class-root; `call_arg_vars`
+    /// drops it, so the rewrite is the same Signed 0.
+    #[test]
+    fn ptr_null_raw_spelled_rewrites_to_int_constant_zero() {
+        use crate::flowspace::model::ConstValue;
+
+        let config = GraphTransformConfig::default();
+        let mut graph = FunctionGraph::new("ptr_null_raw_spelled");
+        let entry = graph.startblock;
+        let result_var = graph
+            .push_op_var(
+                entry,
+                OpKind::Call {
+                    target: CallTarget::function_path(["core", "ptr", "null_raw"]),
+                    args: vec![LinkArg::from(ConstValue::byte_str("R"))],
+                    result_ty: ValueType::Int,
+                },
+                true,
+            )
+            .unwrap();
+        FunctionGraph::set_concretetype_of_inline(&result_var, ConcreteType::Signed);
+        graph.set_return(entry, Some(result_var.clone()));
+
+        let result = transform_graph(&graph, &config);
+        let folded = result
+            .graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .find(|op| op.result.as_ref() == Some(&result_var))
+            .expect("spelled null_raw result must survive as a constant definition");
+        assert!(
+            matches!(folded.kind, OpKind::ConstInt(0)),
+            "spelled null_raw stayed {:?}",
+            folded.kind
+        );
+        assert!(
+            !result
+                .graph
+                .blocks
+                .iter()
+                .flat_map(|block| &block.operations)
+                .any(|op| is_null_raw_call_kind(&op.kind)),
+            "null_raw Call must not survive"
         );
     }
 
