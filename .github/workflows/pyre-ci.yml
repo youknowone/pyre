@@ -1577,6 +1577,10 @@ jobs:
         include:
         - backend: dynasm,cranelift
           label: dynasm+cranelift
+    env:
+      # Match `prepare-charon-llbc-macos`: `pyre/check.py` runs
+      # `extract-llbc.py --check`, which compares against `LLBC_LAYOUT_TARGETS`.
+      LLBC_LAYOUT_TARGETS: none
     steps: *pyre-check-steps
 
   pyre-check-windows:
@@ -1597,4 +1601,7 @@ jobs:
           label: dynasm
     env:
       CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+      # Match `prepare-charon-llbc-windows`: `pyre/check.py` runs
+      # `extract-llbc.py --check`, which compares against `LLBC_LAYOUT_TARGETS`.
+      LLBC_LAYOUT_TARGETS: none
     steps: *pyre-check-steps
