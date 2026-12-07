@@ -8,8 +8,8 @@ authority:
 1. **The current PyPy/RPython source tree** (`pypy/`, `rpython/` in this
    repository) — the living, corrected result of twenty years of evolution.
    For any mechanism, this is ground truth for *what* to build.
-2. **The PyPy EU reports (2004–2007)** — digested in `../eu_report.md`,
-   judged in `../eu_report_assessment.md`. The reports are the canonical
+2. **The PyPy EU reports (2004–2007)** — digested in `docs/eu_report.md`,
+   judged in `docs/eu_report_assessment.md`. The reports are the canonical
    statement of *why* the architecture is shaped this way: the founders'
    reasoning, their measurements, and — read against later history — a
    catalog of dead ends that must not be re-explored. Code tells us what

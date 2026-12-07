@@ -141,7 +141,7 @@ majit/                        # facade crate (re-exports the crates below)
 ├── majit-translate/          # Build-time translation pipeline:
 │                             #   front → flowspace → annotator → rtyper → codewriter
 ├── majit-charon-reader/      # Parser for Charon .llbc/.ullbc JSON (majit-translate input)
-├── majit-backend/            # Backend trait (AbstractCPU parity)
+├── majit-backend/            # Backend trait (AbstractCPU parity); eager IR compilation API (EAGER.md)
 ├── majit-backend-cranelift/  # Cranelift code generation
 ├── majit-backend-dynasm/     # dynasm-rs direct machine-code backend
 ├── majit-backend-wasm/       # WebAssembly backend (wasm-encoder)

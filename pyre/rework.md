@@ -432,6 +432,20 @@ impeding PyPy-class performance across native (`dynasm`, `cranelift`) and
 
 ### Smaller open items
 
+- **Flatten-graph / Path 4 residual surface.** Phases 1–7 of the 2026-07
+  closure roadmap landed; `stack_slot_color_map`, `local_slot_color_map`,
+  `pair_walker_slot`, `filter_cross_slot_coalesce_pairs`,
+  `walker_slot_for_variable`, `kept_stack_has_boxed_int_hazard`,
+  `drive_bridge_framestack_walk` and runtime `metadata.pc_map` are deleted
+  (`walker_slot_for_variable` survives as a name in two doc comments in
+  `pyre-jit/src/jit/regalloc.rs`). Still standing:
+  `semantic_ref_slot_for_reg_color` (`pyre-jit-trace/src/state.rs`),
+  `restore_guard_failure_values` (`majit-metainterp/src/jit_state.rs`,
+  `pyre-jit-trace/src/state.rs`), `derive_pc_live_indices_from_sparse` with
+  the compile-time exit-recovery `pc_map` (`pyre-jit/src/jit/codewriter.rs`),
+  and `perform_register_allocation_with_pairs` /
+  `perform_register_allocation_all_kinds_with_pairs`
+  (`pyre-jit/src/jit/regalloc.rs`).
 - **`blackhole_resume_via_rd_numb` hand-inlines a `_run_forever` loop**
   (`pyre-jit/src/call_jit.rs`) although `blackhole.rs` now provides
   `run_forever_with_portal` with a `LevelExit` (`Return` / `Exception`)
@@ -495,6 +509,8 @@ Close every item via N4/N5/N7, **then delete its section here.**
 - *Three trace-time executors:* `is_full_body_walk`, `PYRE_FULL_BODY_WALK`, and the `OpcodeHandler`-on-`MIFrame` twin are deleted.
 - *Undocumented env gates:* `pyre/pyrex/tests/gate_triage_complete.rs` enforces bi-directional parity across `pyre/gate-triage.md` (107 `PYRE_*`) and `majit/gate-triage.md` (92 `MAJIT_*`; 199 total).
 - *F16 — const identity slabs:* `WIDE_CHUNKS` deleted (replaced by refcounted deallocating `const_cell.rs`); `NEXT_SMALL_INT_ID` falls back to arena `ConstRc` without panicking.
+- *Dense→sparse `pc_map` migration (#209):* refuted. Guard liveness needs carry-forward semantics a sparse map cannot supply; key resume/liveness by jitcode PC (the `blackhole.py` model).
+- *Relaxing the `reconstruct_inline_recipe` register-section `color == semantic` gate:* never done; the gate was deleted. The 2026-07-10 census (4264 recipe reconstructions: 4257 vable-array, 7 int/float-bank declines, 0 register-section) describes that tree, not this one. The rule stands: an inert relaxation of a decline nothing exercises is not landed in the resume zone.
 
 **Deliberate adaptations — keep:**
 - `MIFrame` distinct from `PyFrame` (upstream parity); Snapshots stay `Box` while frames are `W_Root`; TLS ports of upstream GIL-justified singletons that cite their upstream owner at the site; three thin backends behind one trait (§3.4); Rust/3.15t substrate adaptations (§3.9).
