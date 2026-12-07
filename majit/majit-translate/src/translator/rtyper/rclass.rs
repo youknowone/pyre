@@ -2428,6 +2428,10 @@ pub struct InstanceRepr {
     /// Rust enum (base or variant); the instance has no typeptr and the
     /// enum base struct is the root.
     enum_mode: bool,
+    /// rpbc `SmallFunctionSetPBCRepr.c_pointer_table` analog for an enum
+    /// base: variant vtables indexed by `__discriminant`, and the subdef
+    /// count it was built from.
+    enum_class_table: RefCell<Option<(Constant, usize)>>,
     /// RPython `self.object_type = OBJECT_BY_FLAVOR[LLFLAVOR[gcflavor]]`
     /// when classdef is None (rclass.py), otherwise a fresh
     /// `ForwardReference` (rclass.py). The FR target resolves
@@ -2502,6 +2506,7 @@ impl InstanceRepr {
             classdef: classdef.cloned(),
             layout_kind,
             enum_mode: false,
+            enum_class_table: RefCell::new(None),
             object_type,
             lowleveltype,
             gcflavor,
@@ -2545,15 +2550,225 @@ impl InstanceRepr {
                 .is_some_and(|cd| cd.borrow().basedef.is_none())
     }
 
-    fn no_typeptr_error(&self, op: &str) -> TyperError {
-        let name = self
-            .classdef
+    fn classname(&self) -> String {
+        self.classdef
             .as_ref()
             .map(|cd| cd.borrow().name.clone())
-            .unwrap_or_default();
+            .unwrap_or_default()
+    }
+
+    /// This repr as the `Arc` cached in `rtyper.instance_reprs`.
+    fn arc_self(&self) -> Result<Arc<InstanceRepr>, TyperError> {
+        let rtyper = self
+            .rtyper
+            .upgrade()
+            .ok_or_else(|| TyperError::message("InstanceRepr.arc_self: rtyper weak ref expired"))?;
+        getinstancerepr(&rtyper, self.classdef.as_ref(), self.gcflavor)
+    }
+
+    fn no_typeptr_error(&self, op: &str) -> TyperError {
+        let name = self.classname();
         TyperError::message(format!(
             "{op}: enum-mode {name} has no typeptr (rtagged gettype_from_unboxed analog not ported)"
         ))
+    }
+
+    /// rpbc `SmallFunctionSetPBCRepr.c_pointer_table` analog for an enum
+    /// base: lazily built, cached, variant vtables indexed by
+    /// `__discriminant`.
+    fn enum_class_table(self: &Arc<Self>) -> Result<Constant, TyperError> {
+        use crate::translator::rtyper::lltypesystem::lltype::{
+            self as lltype, Array, LowLevelValue, MallocFlavor,
+        };
+
+        if !self.is_enum_base() {
+            let name = self.classname();
+            return Err(TyperError::message(format!(
+                "InstanceRepr.enum_class_table: {name} is not an enum base"
+            )));
+        }
+        let classdef = self.classdef.as_ref().ok_or_else(|| {
+            TyperError::message("InstanceRepr.enum_class_table: enum base has no classdef")
+        })?;
+        let name = classdef.borrow().name.clone();
+        let variants: Vec<Rc<RefCell<ClassDef>>> = classdef
+            .borrow()
+            .subdefs
+            .iter()
+            .filter_map(|sub| sub.upgrade())
+            .collect();
+        let n_subdefs = variants.len();
+        if let Some((cached, old_len)) = self.enum_class_table.borrow().clone() {
+            if old_len != n_subdefs {
+                return Err(TyperError::message(format!(
+                    "enum class table for {name} built from {old_len} variants, now {n_subdefs}"
+                )));
+            }
+            return Ok(cached);
+        }
+
+        let rtyper = self.rtyper.upgrade().ok_or_else(|| {
+            TyperError::message("InstanceRepr.enum_class_table: rtyper weak ref expired")
+        })?;
+        let LowLevelType::Ptr(classtype_ptr) = CLASSTYPE.clone() else {
+            return Err(TyperError::message(
+                "InstanceRepr.enum_class_table: CLASSTYPE must be Ptr",
+            ));
+        };
+
+        let mut tagged: Vec<(i64, _ptr)> = Vec::new();
+        let mut max_tag: i64 = -1;
+        for variant in &variants {
+            let tag = enum_variant_tag(variant)?;
+            if tag < 0 || tag >= 256 {
+                let vname = variant.borrow().name.clone();
+                return Err(TyperError::message(format!(
+                    "enum class table: {vname} has discriminant {tag} outside 0..256"
+                )));
+            }
+            if tag > max_tag {
+                max_tag = tag;
+            }
+            let rclass = getclassrepr_arc(&rtyper, Some(variant))?;
+            Repr::setup(rclass.as_repr().as_ref())?;
+            tagged.push((tag, rclass.getruntime(&CLASSTYPE)?));
+        }
+
+        let n = if max_tag < 0 {
+            0
+        } else {
+            (max_tag + 1) as usize
+        };
+        let mut slots: Vec<Option<_ptr>> = vec![None; n];
+        for (tag, vtable) in tagged {
+            slots[tag as usize] = Some(vtable);
+        }
+
+        let array_type = Array::with_hints(
+            CLASSTYPE.clone(),
+            vec![
+                ("nolength".to_string(), ConstValue::Bool(true)),
+                ("immutable".to_string(), ConstValue::Bool(true)),
+                ("static_immutable".to_string(), ConstValue::Bool(true)),
+            ],
+        );
+        let array_lltype = LowLevelType::Array(Box::new(array_type));
+        let mut pointer_table =
+            lltype::malloc(array_lltype.clone(), Some(n), MallocFlavor::Gc, true)
+                .map_err(TyperError::message)?;
+        for (i, slot) in slots.into_iter().enumerate() {
+            let ptr = match slot {
+                Some(vtable) => vtable,
+                None => classtype_ptr._defl(),
+            };
+            pointer_table
+                .setitem(i, LowLevelValue::Ptr(Box::new(ptr)))
+                .map_err(TyperError::message)?;
+        }
+        let ptr_type = LowLevelType::Ptr(Box::new(
+            lltype::Ptr::from_container_type(array_lltype.clone()).map_err(TyperError::message)?,
+        ));
+        let constant =
+            Constant::with_concretetype(ConstValue::LLPtr(Box::new(pointer_table)), ptr_type);
+        *self.enum_class_table.borrow_mut() = Some((constant.clone(), n_subdefs));
+        Ok(constant)
+    }
+
+    fn signed_discriminant(
+        self: &Arc<Self>,
+        vinst: Hlvalue,
+        llops: &mut LowLevelOpList,
+    ) -> Result<Hlvalue, TyperError> {
+        let r_tag = self.getfieldrepr("__discriminant")?;
+        let v_tag = self.getfield(vinst, "__discriminant", llops, false, &Flags::default())?;
+        if r_tag.lowleveltype() == &LowLevelType::Signed {
+            Ok(Hlvalue::Variable(v_tag))
+        } else {
+            llops.convertvar(
+                Hlvalue::Variable(v_tag),
+                r_tag.as_ref(),
+                crate::translator::rtyper::rint::signed_repr().as_ref(),
+            )
+        }
+    }
+
+    /// rtagged `TaggedInstanceRepr.gettype_from_unboxed` analog: a variant's
+    /// class is constant; the enum base reads it from `enum_class_table` by
+    /// `__discriminant`.
+    fn gettype_from_enum(
+        self: &Arc<Self>,
+        vinst: Hlvalue,
+        llops: &mut LowLevelOpList,
+    ) -> Result<Hlvalue, TyperError> {
+        if self.is_enum_base() {
+            let table = self.enum_class_table()?;
+            let v_tag = self.signed_discriminant(vinst, llops)?;
+            let vcls = llops
+                .genop(
+                    "getarrayitem",
+                    vec![Hlvalue::Constant(table), v_tag],
+                    GenopResult::LLType(CLASSTYPE.clone()),
+                )
+                .expect("getarrayitem with CLASSTYPE result yields a Variable");
+            Ok(Hlvalue::Variable(vcls))
+        } else {
+            let rclass = self.rclass().ok_or_else(|| {
+                TyperError::message(
+                    "InstanceRepr.gettype_from_enum: rclass not populated — call setup() first",
+                )
+            })?;
+            Repr::setup(rclass.as_repr().as_ref())?;
+            let vtable = rclass.getruntime(&CLASSTYPE)?;
+            Ok(Hlvalue::Constant(Constant::with_concretetype(
+                ConstValue::LLPtr(Box::new(vtable)),
+                CLASSTYPE.clone(),
+            )))
+        }
+    }
+
+    /// rtagged `TaggedInstanceRepr.rtype_isinstance` analog: a leaf is a
+    /// constant `issubclass`; an enum base compares `__discriminant` against
+    /// the target variant tag (`ll_unboxed_isinstance_const`).
+    fn rtype_isinstance_enum(
+        self: &Arc<Self>,
+        classdef: &Rc<RefCell<ClassDef>>,
+        v_obj: Hlvalue,
+        llops: &mut LowLevelOpList,
+    ) -> Result<Hlvalue, TyperError> {
+        let self_cd = self.classdef.as_ref().ok_or_else(|| {
+            TyperError::message("InstanceRepr.rtype_isinstance_enum: enum-mode classdef missing")
+        })?;
+        let constant_bool = |value: bool| {
+            Hlvalue::Constant(Constant::with_concretetype(
+                ConstValue::Bool(value),
+                LowLevelType::Bool,
+            ))
+        };
+        if !self.is_enum_base() {
+            return Ok(constant_bool(self_cd.borrow().issubclass(classdef)));
+        }
+        if self_cd.borrow().issubclass(classdef) {
+            return Ok(constant_bool(true));
+        }
+        let is_variant_of_this_base = classdef
+            .borrow()
+            .basedef
+            .as_ref()
+            .is_some_and(|bd| Rc::ptr_eq(bd, self_cd));
+        if !is_variant_of_this_base {
+            return Ok(constant_bool(false));
+        }
+        let v_tag = self.signed_discriminant(v_obj, llops)?;
+        let tag = enum_variant_tag(classdef)?;
+        let c_tag = Constant::with_concretetype(ConstValue::Int(tag), LowLevelType::Signed);
+        let v_eq = llops
+            .genop(
+                "int_eq",
+                vec![v_tag, Hlvalue::Constant(c_tag)],
+                GenopResult::LLType(LowLevelType::Bool),
+            )
+            .expect("int_eq with Bool result yields a Variable");
+        Ok(Hlvalue::Variable(v_eq))
     }
 
     /// RPython `InstanceRepr.object_type` (rclass.py).
@@ -2827,7 +3042,18 @@ impl InstanceRepr {
                 .expect("getfield with non-Void resulttype yields a Variable"));
         }
         if attr == "__class__" && self.enum_mode {
-            return Err(self.no_typeptr_error("getfield"));
+            match self.gettype_from_enum(vinst, llops)? {
+                Hlvalue::Variable(v) => return Ok(v),
+                Hlvalue::Constant(c) => {
+                    return Ok(llops
+                        .genop(
+                            "same_as",
+                            vec![Hlvalue::Constant(c)],
+                            GenopResult::LLType(CLASSTYPE.clone()),
+                        )
+                        .expect("same_as with CLASSTYPE result yields a Variable"));
+                }
+            }
         }
         // upstream: `if self.classdef is None: raise MissingRTypeAttribute(attr)`.
         // An enum-mode base is the root of its own struct (no OBJECT rbase).
@@ -2958,11 +3184,7 @@ impl InstanceRepr {
         nonmovable: bool,
     ) -> Result<Hlvalue, TyperError> {
         if self.is_enum_base() {
-            let name = self
-                .classdef
-                .as_ref()
-                .map(|cd| cd.borrow().name.clone())
-                .unwrap_or_default();
+            let name = self.classname();
             return Err(TyperError::message(format!(
                 "InstanceRepr.new_instance: enum base {name} is abstract; only a variant is instantiated"
             )));
@@ -4533,10 +4755,6 @@ impl Repr for InstanceRepr {
         use crate::annotator::model::SomeObjectTrait;
         use crate::translator::rtyper::rtyper::ConvertedTo;
 
-        if self.enum_mode {
-            return Err(self.no_typeptr_error("rtype_type"));
-        }
-
         // upstream: `if hop.s_result.is_constant(): ...`.
         let s_result = hop
             .s_result
@@ -4554,6 +4772,25 @@ impl Repr for InstanceRepr {
             return HighLevelOp::inputconst(ConvertedTo::Repr(r_result.as_ref()), value)
                 .map(Hlvalue::Constant)
                 .map(Some);
+        }
+
+        if self.enum_mode {
+            let can_be_none = hop
+                .args_s
+                .borrow()
+                .first()
+                .ok_or_else(|| TyperError::message("InstanceRepr.rtype_type: args_s[0] missing"))?
+                .can_be_none();
+            if can_be_none {
+                let name = self.classname();
+                return Err(TyperError::message(format!(
+                    "rtype_type: enum-mode {name} can be None (rtagged ll_unboxed_getclass_canbenone analog not ported)"
+                )));
+            }
+            let vinst = hop.inputarg(self as &dyn Repr, 0)?;
+            let arc_self = self.arc_self()?;
+            let mut llops = hop.llops.borrow_mut();
+            return Ok(Some(arc_self.gettype_from_enum(vinst, &mut llops)?));
         }
 
         // upstream: `instance_repr = self.common_repr();
@@ -5119,7 +5356,49 @@ impl Repr for InstanceRepr {
         use crate::translator::rtyper::rtyper::{ConvertedTo, make_ll_isinstance};
 
         if self.enum_mode {
-            return Err(self.no_typeptr_error("rtype_isinstance"));
+            use crate::annotator::model::SomeObjectTrait;
+            let classdef = {
+                let args_s = hop.args_s.borrow();
+                let s_cls = args_s
+                    .get(1)
+                    .ok_or_else(|| TyperError::message("isinstance() too complicated"))?;
+                if !s_cls.is_constant() {
+                    return Err(TyperError::message("isinstance() too complicated"));
+                }
+                let SomeValue::PBC(pbc) = s_cls else {
+                    return Err(TyperError::message("isinstance() too complicated"));
+                };
+                if pbc.descriptions.len() != 1 {
+                    return Err(TyperError::message("isinstance() too complicated"));
+                }
+                let DescEntry::Class(classdesc) =
+                    pbc.descriptions.values().next().cloned().expect("len == 1")
+                else {
+                    return Err(TyperError::message("isinstance() too complicated"));
+                };
+                ClassDesc::getuniqueclassdef(&classdesc)
+                    .map_err(|e| TyperError::message(e.to_string()))?
+            };
+            let can_be_none = hop
+                .args_s
+                .borrow()
+                .first()
+                .ok_or_else(|| {
+                    TyperError::message("InstanceRepr.rtype_isinstance: args_s[0] missing")
+                })?
+                .can_be_none();
+            if can_be_none {
+                let name = self.classname();
+                return Err(TyperError::message(format!(
+                    "rtype_isinstance: enum-mode {name} can be None (rtagged `if not obj` arm not ported)"
+                )));
+            }
+            let v_obj = hop.inputarg(self, 0)?;
+            let arc_self = self.arc_self()?;
+            let mut llops = hop.llops.borrow_mut();
+            return Ok(Some(
+                arc_self.rtype_isinstance_enum(&classdef, v_obj, &mut llops)?,
+            ));
         }
 
         // upstream: `class_repr = get_type_repr(hop.rtyper)`.
@@ -6136,6 +6415,26 @@ enum EnumModeVerdict {
     NoDiscriminant,
     Niche,
     Tagged,
+}
+
+/// The variant's `__discriminant` class constant, stamped by
+/// `Bookkeeper::intern_enum_variant_host`.
+fn enum_variant_tag(variant: &Rc<RefCell<ClassDef>>) -> Result<i64, TyperError> {
+    let (vname, classdesc) = {
+        let v = variant.borrow();
+        (v.name.clone(), v.classdesc.clone())
+    };
+    match ClassDesc::read_attribute(&classdesc, "__discriminant") {
+        Some(ClassDictEntry::Constant(c)) => match c.value {
+            ConstValue::Int(t) => Ok(t),
+            other => Err(TyperError::message(format!(
+                "{vname} __discriminant is not Int (got {other:?})"
+            ))),
+        },
+        _ => Err(TyperError::message(format!(
+            "{vname} lacks an Int __discriminant tag"
+        ))),
+    }
 }
 
 /// rtagged `buildinstancerepr` `usetagging` analog — a directly tagged
@@ -7822,6 +8121,162 @@ pub(crate) mod tests {
             .get("super")
             .expect("compat path keeps super → OBJECT");
         assert_eq!(*super_field, OBJECT.clone());
+    }
+
+    fn dummy_instance(repr: &InstanceRepr) -> Hlvalue {
+        let v = Variable::new();
+        v.set_concretetype(Some(repr.lowleveltype().clone()));
+        Hlvalue::Variable(v)
+    }
+
+    #[test]
+    fn enum_base_class_reads_vtable_table_by_discriminant() {
+        use crate::translator::rtyper::lltypesystem::lltype::LowLevelValue;
+        use crate::translator::rtyper::normalizecalls::assign_inheritance_ids;
+
+        let (ann, rtyper, _base, variant_cd, base_repr, _variant_repr, tag) =
+            fixture_choice_enum("Yes");
+        assign_inheritance_ids(&ann);
+        let mut llops = LowLevelOpList::new(rtyper.clone(), None);
+        base_repr
+            .getfield(
+                dummy_instance(&base_repr),
+                "__class__",
+                &mut llops,
+                false,
+                &Flags::default(),
+            )
+            .expect("enum base getfield __class__");
+        let opnames: Vec<&str> = llops.ops.iter().map(|op| op.opname.as_str()).collect();
+        assert_eq!(
+            opnames,
+            ["getfield", "getarrayitem"],
+            "enum base __class__ is discriminant then table, ops={:?}",
+            llops.ops
+        );
+        let Hlvalue::Constant(cname) = &llops.ops[0].args[1] else {
+            panic!("getfield attr must be a Constant, ops={:?}", llops.ops);
+        };
+        assert_eq!(
+            cname.value,
+            ConstValue::byte_str("inst___discriminant"),
+            "first getfield reads the mangled discriminant, ops={:?}",
+            llops.ops
+        );
+        let Hlvalue::Constant(table) = &llops.ops[1].args[0] else {
+            panic!("getarrayitem table must be a Constant, ops={:?}", llops.ops);
+        };
+        let ConstValue::LLPtr(table_ptr) = &table.value else {
+            panic!("enum class table must be LLPtr, got {:?}", table.value);
+        };
+        let LowLevelValue::Ptr(item_ptr) = table_ptr
+            .getitem(tag as usize)
+            .expect("table item at variant tag")
+        else {
+            panic!("table[{tag}] must be a CLASSTYPE pointer");
+        };
+        let rclass = getclassrepr_arc(&rtyper, Some(&variant_cd)).expect("variant class repr");
+        Repr::setup(rclass.as_repr().as_ref()).expect("setup variant class repr");
+        let expected = rclass.getruntime(&CLASSTYPE).expect("variant vtable");
+        assert_eq!(
+            *item_ptr, expected,
+            "table[{tag}] must be the variant vtable"
+        );
+    }
+
+    #[test]
+    fn enum_variant_class_is_constant_vtable() {
+        use crate::translator::rtyper::normalizecalls::assign_inheritance_ids;
+
+        let (ann, rtyper, _base, _variant_cd, _base_repr, variant_repr, _tag) =
+            fixture_choice_enum("Yes");
+        assign_inheritance_ids(&ann);
+        let mut llops = LowLevelOpList::new(rtyper.clone(), None);
+        variant_repr
+            .getfield(
+                dummy_instance(&variant_repr),
+                "__class__",
+                &mut llops,
+                false,
+                &Flags::default(),
+            )
+            .expect("enum variant getfield __class__");
+        let opnames: Vec<&str> = llops.ops.iter().map(|op| op.opname.as_str()).collect();
+        assert_eq!(
+            opnames,
+            ["same_as"],
+            "variant __class__ is a constant vtable, ops={:?}",
+            llops.ops
+        );
+        let Hlvalue::Constant(c) = &llops.ops[0].args[0] else {
+            panic!(
+                "same_as arg must be the vtable constant, ops={:?}",
+                llops.ops
+            );
+        };
+        let ConstValue::LLPtr(got) = &c.value else {
+            panic!("variant vtable constant must be LLPtr, got {:?}", c.value);
+        };
+        let rclass = variant_repr.rclass().expect("variant rclass");
+        Repr::setup(rclass.as_repr().as_ref()).expect("setup variant class repr");
+        let expected = rclass.getruntime(&CLASSTYPE).expect("variant vtable");
+        assert_eq!(**got, expected, "same_as arg is the variant vtable");
+    }
+
+    #[test]
+    fn enum_isinstance_compares_discriminant() {
+        use crate::translator::rtyper::normalizecalls::assign_inheritance_ids;
+
+        let (ann, rtyper, base, variant_cd, base_repr, variant_repr, tag) =
+            fixture_choice_enum("Yes");
+        assign_inheritance_ids(&ann);
+        let mut llops = LowLevelOpList::new(rtyper.clone(), None);
+        let out = base_repr
+            .rtype_isinstance_enum(&variant_cd, dummy_instance(&base_repr), &mut llops)
+            .expect("base isinstance variant");
+        assert!(
+            matches!(out, Hlvalue::Variable(_)),
+            "base vs variant isinstance is a runtime compare, got {out:?}"
+        );
+        let opnames: Vec<&str> = llops.ops.iter().map(|op| op.opname.as_str()).collect();
+        assert_eq!(
+            opnames,
+            ["getfield", "int_eq"],
+            "base isinstance variant compares the discriminant, ops={:?}",
+            llops.ops
+        );
+        let Hlvalue::Constant(cname) = &llops.ops[0].args[1] else {
+            panic!("getfield attr must be a Constant, ops={:?}", llops.ops);
+        };
+        assert_eq!(
+            cname.value,
+            ConstValue::byte_str("inst___discriminant"),
+            "isinstance reads the mangled discriminant, ops={:?}",
+            llops.ops
+        );
+        let Hlvalue::Constant(c_tag) = &llops.ops[1].args[1] else {
+            panic!("int_eq tag must be a Constant, ops={:?}", llops.ops);
+        };
+        assert_eq!(
+            c_tag.value,
+            ConstValue::Int(tag),
+            "int_eq compares against the variant tag, ops={:?}",
+            llops.ops
+        );
+
+        let mut llops_leaf = LowLevelOpList::new(rtyper, None);
+        let out_leaf = variant_repr
+            .rtype_isinstance_enum(&base, dummy_instance(&variant_repr), &mut llops_leaf)
+            .expect("variant isinstance base");
+        let Hlvalue::Constant(c) = out_leaf else {
+            panic!("variant vs base isinstance is constant True, got {out_leaf:?}");
+        };
+        assert_eq!(c.value, ConstValue::Bool(true));
+        assert!(
+            llops_leaf.ops.is_empty(),
+            "variant vs base does not emit ops, ops={:?}",
+            llops_leaf.ops
+        );
     }
 
     #[test]
