@@ -2766,18 +2766,12 @@ fn real_main() {
         return;
     }
 
-    if let Err(e) = store_codegen_cache(&cache_dir, &out_dir) {
+    if let Err(e) = store_codegen_cache(&cache_dir, &out_dir, emit_jit_metadata) {
         eprintln!(
             "[pyre-jit-trace build.rs] warning: could not store generated JIT trace cache {}: {e}",
             cache_key
         );
         return;
-    }
-    if emit_jit_metadata {
-        let _ = std::fs::copy(
-            format!("{out_dir}/jit_metadata.json"),
-            cache_dir.join("jit_metadata.json"),
-        );
     }
     touch_codegen_cache_entry(&cache_dir);
     prune_codegen_cache(&repo_root, &cache_dir);
@@ -3237,7 +3231,11 @@ fn restore_codegen_cache(cache_dir: &std::path::Path, out_dir: &str) -> bool {
     true
 }
 
-fn store_codegen_cache(cache_dir: &std::path::Path, out_dir: &str) -> std::io::Result<()> {
+fn store_codegen_cache(
+    cache_dir: &std::path::Path,
+    out_dir: &str,
+    emit_jit_metadata: bool,
+) -> std::io::Result<()> {
     if CODEGEN_OUTPUTS
         .iter()
         .all(|name| cache_dir.join(name).is_file())
@@ -3263,6 +3261,14 @@ fn store_codegen_cache(cache_dir: &std::path::Path, out_dir: &str) -> std::io::R
     for name in CODEGEN_OUTPUTS {
         let src = std::path::Path::new(out_dir).join(name);
         let dst = tmp_dir.join(name);
+        std::fs::copy(src, dst)?;
+    }
+    if emit_jit_metadata {
+        // Stage beside the binaries from this exact generation so `rename`
+        // publishes one consistent snapshot; an already-existing cache entry
+        // returned early above and is never mixed with a later generation's JSON.
+        let src = std::path::Path::new(out_dir).join("jit_metadata.json");
+        let dst = tmp_dir.join("jit_metadata.json");
         std::fs::copy(src, dst)?;
     }
     match std::fs::rename(&tmp_dir, cache_dir) {
