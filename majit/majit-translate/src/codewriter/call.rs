@@ -8485,10 +8485,7 @@ impl CallControl {
             struct_id: sid.as_u64(),
             field_name: field_name.to_string(),
         };
-        let _parent = {
-            let mut gc = majit_ir::descr::gc_cache().lock();
-            gc.get_size_descr(struct_key.clone(), struct_size, 0, false)
-        };
+        let _parent = self.get_size_descr(&canonical, None, &struct_key, struct_size);
         let descr = majit_ir::descr::gc_cache().lock().get_field_descr(
             struct_key,
             field_name,
@@ -8529,7 +8526,7 @@ impl CallControl {
     /// descr.py get_size_descr(gccache, STRUCT): `cache[STRUCT]` on a hit;
     /// on a miss the SizeDescr is minted together with its
     /// `heaptracker.all_fielddescrs` list.
-    fn get_size_descr(
+    pub(crate) fn get_size_descr(
         &self,
         owner_root: &str,
         owner_id: Option<majit_ir::descr::StructId>,
@@ -9337,15 +9334,7 @@ impl CallControl {
         let rank = self.field_immutability(Some(&elem_name), field_name);
         let is_immutable = rank.map(|r| r.is_immutable()).unwrap_or(false);
         let is_quasi_immutable = rank.map(|r| r.is_quasi_immutable()).unwrap_or(false);
-        let size_descr_arc = {
-            let mut gc = majit_ir::descr::gc_cache().lock();
-            gc.get_size_descr(
-                struct_key.clone(),
-                struct_size,
-                0,
-                self.size_descr_immutable_flag(&elem_name, None),
-            )
-        };
+        let size_descr_arc = self.get_size_descr(&elem_name, sid, &struct_key, struct_size);
         // Field-walk pass (same convergence pattern as
         // `fielddescrof_concrete` B-3): when runtime published
         // the element struct's SizeDescr via
@@ -18273,18 +18262,7 @@ fn all_interiorfielddescrs(
     // accumulated offsets after the heuristic walk.
     // Path 1: actual layout from runtime (RPython: symbolic.get_field_token)
     if let Some(layout) = cc.struct_layout_for(struct_name) {
-        let size_descr_arc = {
-            let mut gc = majit_ir::descr::gc_cache().lock();
-            // descr.py get_size_descr: vtable=0 here — pyre struct-array
-            // interior fields are not GcStruct-of-Object so no vtable.
-            // immutable_flag = heaptracker.is_immutable_struct(STRUCT).
-            gc.get_size_descr(
-                struct_key.clone(),
-                layout.size,
-                0,
-                cc.size_descr_immutable_flag(struct_name, None),
-            )
-        };
+        let size_descr_arc = cc.get_size_descr(struct_name, None, &struct_key, layout.size);
         let mut entries: Vec<(
             String,
             usize,
@@ -18450,6 +18428,8 @@ fn all_interiorfielddescrs(
         None if offset == 0 => 0,
         _ => panic!("struct `{struct_name}` has no layout and no fields"),
     };
+    // Named fallback: no `StructLayout` for the element STRUCT; item size is
+    // the `struct_field_entries` heuristic.
     // Path 2 mirror of the Path 1 `get_size_descr` seed — populates
     // `_cache_size[struct_key]` before the per-field loop so each
     // `gc_cache.get_field_descr` cache-miss-mint resolves
