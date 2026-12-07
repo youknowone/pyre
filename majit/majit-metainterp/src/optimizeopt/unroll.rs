@@ -11431,6 +11431,203 @@ mod tests {
         );
     }
 
+    /// `NotVirtualStateInfo._enum` / `enum_forced_boxes` drop a
+    /// `LEVEL_CONSTANT` slot from `make_inputargs`; `import_state`
+    /// `set_forwarded` to the Const; `_generate_guards` constant==constant
+    /// emits no extra GuardValue.
+    #[test]
+    fn peeled_label_drops_a_slot_the_preamble_proved_constant() {
+        use majit_ir::{Type, Value};
+
+        let mut unroll = UnrollOptimizer::new();
+        let p0 = rooted_inputarg_operand(Type::Ref, 0);
+        let i1 = rooted_inputarg_operand(Type::Int, 1);
+        let seven = Operand::const_from_value_in(Value::Int(7), &unroll.compile_arena);
+        let zero = Operand::const_from_value_in(Value::Int(0), &unroll.compile_arena);
+        let guard = Op::new(OpCode::GuardValue, &[i1.clone(), seven]);
+        let add = Op::new(OpCode::IntAdd, &[i1.clone(), zero]);
+        let jump = Op::new(
+            OpCode::Jump,
+            &[p0.clone(), rooted_resop_operand(Type::Int, 3)],
+        );
+        let mut ops = vec![guard, add, jump];
+        assign_positions(&mut ops, 2);
+
+        let (ops, snapshots) = crate::optimizeopt::seed_empty_guard_snapshots(&ops);
+        unroll.trace_inputargs = trace_inputargs_from_ops(&ops, &[Type::Ref, Type::Int]);
+        unroll.snapshot_boxes = snapshots;
+        let (result, _) = unroll.optimize_trace_with_constants_and_inputs(
+            &ops,
+            &mut majit_ir::ConstMap::default(),
+            2,
+        );
+
+        let labels: Vec<usize> = result
+            .iter()
+            .enumerate()
+            .filter_map(|(index, op)| (op.opcode == OpCode::Label).then_some(index))
+            .collect();
+        assert_eq!(
+            labels.len(),
+            2,
+            "expected preamble and peeled-body labels; ops={:?}",
+            result.iter().map(|op| op.opcode).collect::<Vec<_>>()
+        );
+        let first_label = &result[labels[0]];
+        let last_label = &result[labels[1]];
+        assert_eq!(first_label.num_args(), 2);
+        assert!(
+            last_label
+                .args_slice()
+                .iter()
+                .all(|arg| arg.type_() != Type::Int && !arg.is_constant()),
+            "last LABEL must drop the constant Int slot; args={:?}",
+            last_label
+                .args_slice()
+                .iter()
+                .map(|a| (a.type_(), a.is_constant(), a.to_opref()))
+                .collect::<Vec<_>>()
+        );
+        let jump = result.last().expect("result ends in Jump");
+        assert_eq!(jump.opcode, OpCode::Jump);
+        let jump_descr = jump.getdescr().expect("JUMP descr");
+        let label_descr = last_label.getdescr().expect("LABEL descr");
+        assert_eq!(
+            majit_ir::descr_identity(&jump_descr),
+            majit_ir::descr_identity(&label_descr)
+        );
+        assert_eq!(jump.num_args(), last_label.num_args());
+        assert!(
+            !result[labels[1] + 1..]
+                .iter()
+                .any(|op| op.opcode == OpCode::GuardValue),
+            "no GuardValue after the last LABEL"
+        );
+    }
+
+    /// `heap.py optimize_GETFIELD_GC_I` (`is_always_pure` + constant arg),
+    /// `shortpreamble.py PureOp.produce_op`, `finalize_short_preamble`.
+    #[test]
+    fn peeled_loop_pure_getfield_of_a_constant_struct_carries_no_slot() {
+        use majit_ir::descr::{SimpleFieldDescrSpec, make_simple_descr_group};
+        use majit_ir::{ArrayFlag, Type, Value};
+
+        let mut unroll = UnrollOptimizer::new();
+        let i0 = rooted_inputarg_operand(Type::Int, 0);
+        // test_util.LLtypeMixin.immut: lltype.malloc(INTOBJ_IMMUT) backs ConstPtr
+        // so optimize_GETFIELD_GC_I's constant_fold can load the field.
+        let mut struct_buf = Box::new([0i64; 4]);
+        struct_buf[1] = 7;
+        let c = Operand::const_from_value_in(
+            Value::Ref(GcRef(struct_buf.as_ptr() as usize)),
+            &unroll.compile_arena,
+        );
+        let group = make_simple_descr_group(
+            1,
+            16,
+            1,
+            0,
+            &[SimpleFieldDescrSpec {
+                is_class_word: Some(false),
+                index: 1,
+                field_key: "intval".to_string(),
+                name: "intval".to_string(),
+                offset: 8,
+                field_size: 8,
+                field_type: Type::Int,
+                is_immutable: true,
+                is_quasi_immutable: false,
+                flag: ArrayFlag::Signed,
+                virtualizable: false,
+                index_in_parent: 0,
+                load_is_acquire: false,
+                store_is_release: false,
+            }],
+        );
+        let descr = group.field_descrs[0].clone();
+        let getfield = Op::with_descr(OpCode::GetfieldGcI, std::slice::from_ref(&c), descr);
+        let add = Op::new(
+            OpCode::IntAdd,
+            &[i0.clone(), rooted_resop_operand(Type::Int, 2)],
+        );
+        let jump = Op::new(OpCode::Jump, &[rooted_resop_operand(Type::Int, 3)]);
+        let mut ops = vec![getfield, add, jump];
+        assign_positions(&mut ops, 2);
+
+        let (ops, snapshots) = crate::optimizeopt::seed_empty_guard_snapshots(&ops);
+        unroll.trace_inputargs = trace_inputargs_from_ops(&ops, &[Type::Int]);
+        unroll.snapshot_boxes = snapshots;
+        let (result, _) = unroll.optimize_trace_with_constants_and_inputs(
+            &ops,
+            &mut majit_ir::ConstMap::default(),
+            1,
+        );
+
+        let labels: Vec<usize> = result
+            .iter()
+            .enumerate()
+            .filter_map(|(index, op)| (op.opcode == OpCode::Label).then_some(index))
+            .collect();
+        assert!(
+            !labels.is_empty(),
+            "expected a peeled LABEL; ops={:?}",
+            result.iter().map(|op| op.opcode).collect::<Vec<_>>()
+        );
+        let last_label = &result[*labels.last().unwrap()];
+        assert_eq!(last_label.num_args(), 1);
+        let jump = result.last().expect("result ends in Jump");
+        assert_eq!(jump.opcode, OpCode::Jump);
+        let jump_descr = jump.getdescr().expect("JUMP descr");
+        let label_descr = last_label.getdescr().expect("LABEL descr");
+        assert_eq!(
+            majit_ir::descr_identity(&jump_descr),
+            majit_ir::descr_identity(&label_descr)
+        );
+        assert_eq!(jump.num_args(), 1);
+        assert!(
+            !result.iter().any(|op| op.opcode == OpCode::GuardValue),
+            "no GuardValue in the result"
+        );
+        let getfields: Vec<usize> = result
+            .iter()
+            .enumerate()
+            .filter_map(|(index, op)| (op.opcode == OpCode::GetfieldGcI).then_some(index))
+            .collect();
+        assert!(
+            getfields.len() <= 1,
+            "at most one GetfieldGcI; ops={:?}",
+            result.iter().map(|op| op.opcode).collect::<Vec<_>>()
+        );
+        let last_label_at = *labels.last().unwrap();
+        assert!(
+            getfields.iter().all(|&index| index <= last_label_at),
+            "no GetfieldGcI after the last LABEL; getfields={getfields:?} last_label={last_label_at}"
+        );
+        assert!(
+            result.iter().any(|op| {
+                op.opcode == OpCode::IntAdd
+                    && op
+                        .args_slice()
+                        .iter()
+                        .any(|arg| arg.const_value() == Some(Value::Int(7)))
+            }),
+            "folded GETFIELD_GC_I of the constant struct must be 7; ops={:?}",
+            result
+                .iter()
+                .map(|op| {
+                    (
+                        op.opcode,
+                        op.args_slice()
+                            .iter()
+                            .map(|arg| (arg.is_constant(), arg.const_value()))
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect::<Vec<_>>(),
+        );
+        let _keep = struct_buf;
+    }
+
     /// Analog of `test_optimizeopt.BaseTestOptimize.test_setgetfield_counter`:
     /// a residual object is loop-carried and its field is incremented. The
     /// preamble hoists `GETFIELD.intval` as a heap short box; the peeled JUMP
