@@ -55,9 +55,10 @@ pub(crate) fn expand(_attr: TokenStream, item: TokenStream) -> TokenStream {
         .map(|f| f.ident.as_ref().unwrap().to_string())
         .collect();
 
-    let field_specs = fields.named.iter().enumerate().map(|(idx, field)| {
+    let field_specs = fields.named.iter().map(|field| {
         let fname = field.ident.as_ref().unwrap();
         let fname_str = fname.to_string();
+        let idx = fielddescr_index_in(&field_names, &fname_str);
         let fty = &field.ty;
         let (ir_type_tok, flag_tok) = classify_field_type(fty);
         quote! {
@@ -146,6 +147,25 @@ pub(crate) fn expand(_attr: TokenStream, item: TokenStream) -> TokenStream {
             }
         }
     }
+}
+
+/// `heaptracker.get_fielddescr_index_in`: walk `STRUCT._names`, skip
+/// `typeptr` without incrementing (`dealt otherwise`), and increment for
+/// every other field including `c__pad*`. Upstream also skips `lltype.Void`;
+/// the field-type classifier has no analogue, so only `typeptr` is skipped.
+/// Nested inlined structs are not visible at proc-macro time.
+fn fielddescr_index_in(names: &[String], fieldname: &str) -> usize {
+    let mut cur_index = 0usize;
+    for name in names {
+        if name == "typeptr" {
+            continue;
+        }
+        if name == fieldname {
+            return cur_index;
+        }
+        cur_index += 1;
+    }
+    cur_index
 }
 
 /// Classify a Rust field type into (IR Type, ArrayFlag).
