@@ -1646,7 +1646,7 @@ pub(crate) fn walker_capture_snapshot_for_last_guard_impl<Sym: WalkSym>(
                 .fbw_mode
                 .transparent_helper_journal_at_entry
                 .is_some_and(|m| fbw_journaled_effect_delta_since(m) != 0);
-            if heap_moved || journal_moved {
+            if heap_moved || journal_moved || fbw_has_unjournaled_effect() {
                 if fbw_debug_abort_enabled() {
                     eprintln!("[looked-inside-guard] refuse op_pc={op_pc} converted={converted}");
                 }
@@ -5245,11 +5245,13 @@ fn capture_converted_driver_helper_guard<Sym: WalkSym>(
     // (`store_attr_direct`, `self.n += 1`) would apply twice. Bound's
     // `__index__` is a pure load; its executed-effect delta is the cell/gc
     // journal of W_Range setfields (`fbw_gc_store_journal_push`) and must
-    // keep the CALL-entry snapshot (stable failargs).
+    // keep the CALL-entry snapshot (stable failargs). A declined residual
+    // (`fbw_mark_unjournaled_effect`) stays recorded and also runs before
+    // the guard.
     let Some(mark) = outermost_helper_journal_mark(ctx) else {
         return false;
     };
-    if !helper_unjournaled_effect_since(mark) {
+    if !helper_unjournaled_effect_since(mark) && !fbw_has_unjournaled_effect() {
         return false;
     }
     let Ok(innermost) = helper_innermost_resume_frame(
@@ -5816,13 +5818,14 @@ pub(crate) fn numbered_helper_guard_resume<Sym: WalkSym>(
         }
         return Ok(NumberedHelperGuard::Frames(parent_frames));
     }
-    if heap_moved || journal_delta != 0 || helper_effect_past_call {
+    if heap_moved || journal_delta != 0 || helper_effect_past_call || fbw_has_unjournaled_effect() {
         // The residual already ran. CALL-entry collapse would re-enter
         // the Python CALL and run the callback twice (`blackhole.py`
         // `convert_and_run_from_pyjitpl` copies `MIFrame.pc`). Forward
         // `capture_resumedata` still numbers the live helper
         // (`pyjitpl.py`). A carrier walk that numbers a blocked
         // innermost remaining body is `bhimpl_cast_ptr_to_int`.
+        // A declined residual (`fbw_mark_unjournaled_effect`) is recorded and runs in compiled code before the guard as well.
         let (sections_have_markers, _, trailing_blocker) =
             numbered_helper_sections_blocker_free(ctx, &parent_frames);
         if python_chain_complete
