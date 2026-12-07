@@ -1929,10 +1929,10 @@ static W_UNICODE_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| 
 });
 
 /// `W_BytesObject`, laid out the same way as [`W_UNICODE_DESCR_GROUP`]: a
-/// pointer to the heap byte buffer plus a precomputed length.  `len` is
-/// immutable because bytes is, so a length read hoists out of a loop the way
-/// `bytesobject.py`'s `strlen(self._value)` does once the receiver's class is
-/// pinned.
+/// pointer to the heap byte buffer plus a precomputed length.  `data` is
+/// `_value` (`bytesobject.py W_BytesObject._immutable_fields_`). `len` is
+/// `len(_value)` (`strlen(self._value)`), written only at construction, so
+/// it is an immutable derived value of that listed field.
 ///
 /// The group exists so `bytes_len_descr()` mints its FieldDescr with a live
 /// `parent_descr`, which `protect_speculative_field` asks for the expected
@@ -8664,7 +8664,8 @@ pub fn frame_debug_data_hidden_operationerr_descr() -> DescrRef {
 
 /// `len(bytes)` returns the byte count.  `bytesobject.py` reads it as
 /// `len(self._value)` on the RPython string; pyre precomputes it into
-/// `W_BytesObject.len`, so the same answer is one immutable field read.
+/// `W_BytesObject.len` (`len(_value)`), so the same answer is one
+/// immutable field read.
 pub fn bytes_len_descr() -> DescrRef {
     field_descr_from_group(&W_BYTES_DESCR_GROUP, 1)
 }
