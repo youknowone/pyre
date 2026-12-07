@@ -2421,8 +2421,13 @@ pub struct InstanceRepr {
     classdef: Option<Rc<RefCell<ClassDef>>>,
     /// Representation-boundary input captured by `rclass.getinstancerepr`.
     /// Object-headed classes and classes rejected by the record gate use
-    /// this representation. Enum classes retain the compatibility path.
+    /// this representation. Enum classes take the enum mode when
+    /// `enum_mode_verdict` is Tagged.
     layout_kind: crate::front::semantic::LayoutKind,
+    /// rtagged `TaggedInstanceRepr` analog: the class is a directly tagged
+    /// Rust enum (base or variant); the instance has no typeptr and the
+    /// enum base struct is the root.
+    enum_mode: bool,
     /// RPython `self.object_type = OBJECT_BY_FLAVOR[LLFLAVOR[gcflavor]]`
     /// when classdef is None (rclass.py), otherwise a fresh
     /// `ForwardReference` (rclass.py). The FR target resolves
@@ -2496,6 +2501,7 @@ impl InstanceRepr {
             rtyper: Rc::downgrade(rtyper),
             classdef: classdef.cloned(),
             layout_kind,
+            enum_mode: false,
             object_type,
             lowleveltype,
             gcflavor,
@@ -2528,6 +2534,26 @@ impl InstanceRepr {
     /// Structural representation input captured by `rclass.getinstancerepr`.
     pub fn layout_kind(&self) -> crate::front::semantic::LayoutKind {
         self.layout_kind
+    }
+
+    /// rtagged `TaggedInstanceRepr` `is_parent`: the enum base is the root of its own struct (no OBJECT rbase, no typeptr).
+    fn is_enum_base(&self) -> bool {
+        self.enum_mode
+            && self
+                .classdef
+                .as_ref()
+                .is_some_and(|cd| cd.borrow().basedef.is_none())
+    }
+
+    fn no_typeptr_error(&self, op: &str) -> TyperError {
+        let name = self
+            .classdef
+            .as_ref()
+            .map(|cd| cd.borrow().name.clone())
+            .unwrap_or_default();
+        TyperError::message(format!(
+            "{op}: enum-mode {name} has no typeptr (rtagged gettype_from_unboxed analog not ported)"
+        ))
     }
 
     /// RPython `InstanceRepr.object_type` (rclass.py).
@@ -2608,7 +2634,8 @@ impl InstanceRepr {
             return Ok(r);
         }
         // upstream: `if self.classdef is None: raise MissingRTypeAttribute(attr)`.
-        if self.classdef.is_none() {
+        // An enum-mode base is the root of its own struct (no OBJECT rbase).
+        if self.classdef.is_none() || self.is_enum_base() {
             return Err(TyperError::message(format!(
                 "InstanceRepr.getfieldrepr: MissingRTypeAttribute({attr:?})"
             )));
@@ -2799,8 +2826,12 @@ impl InstanceRepr {
                 )
                 .expect("getfield with non-Void resulttype yields a Variable"));
         }
+        if attr == "__class__" && self.enum_mode {
+            return Err(self.no_typeptr_error("getfield"));
+        }
         // upstream: `if self.classdef is None: raise MissingRTypeAttribute(attr)`.
-        if self.classdef.is_none() {
+        // An enum-mode base is the root of its own struct (no OBJECT rbase).
+        if self.classdef.is_none() || self.is_enum_base() {
             return Err(TyperError::message(format!(
                 "InstanceRepr.getfield: MissingRTypeAttribute({attr:?})"
             )));
@@ -2873,8 +2904,12 @@ impl InstanceRepr {
             llops.genop("setfield", vec![vinst, cname, vvalue], GenopResult::Void);
             return Ok(());
         }
+        if attr == "__class__" && self.enum_mode {
+            return Err(self.no_typeptr_error("setfield"));
+        }
         // upstream: `if self.classdef is None: raise MissingRTypeAttribute(attr)`.
-        if self.classdef.is_none() {
+        // An enum-mode base is the root of its own struct (no OBJECT rbase).
+        if self.classdef.is_none() || self.is_enum_base() {
             return Err(TyperError::message(format!(
                 "InstanceRepr.setfield: MissingRTypeAttribute({attr:?})"
             )));
@@ -2922,6 +2957,16 @@ impl InstanceRepr {
         _classcallhop: Option<&crate::translator::rtyper::rtyper::HighLevelOp>,
         nonmovable: bool,
     ) -> Result<Hlvalue, TyperError> {
+        if self.is_enum_base() {
+            let name = self
+                .classdef
+                .as_ref()
+                .map(|cd| cd.borrow().name.clone())
+                .unwrap_or_default();
+            return Err(TyperError::message(format!(
+                "InstanceRepr.new_instance: enum base {name} is abstract; only a variant is instantiated"
+            )));
+        }
         // upstream: `ctype = inputconst(Void, self.object_type)` — the
         // Void-typed type tag carrying the resolved object Struct lltype,
         // exactly as `TupleRepr::newtuple` encodes its malloc type arg.
@@ -2973,23 +3018,26 @@ impl InstanceRepr {
         // resolved — set it up here, same guard style as
         // `rtype_new_instance` / `fromtypeptr`.  Idempotent.
         Repr::setup(rclass.as_repr().as_ref())?;
-        // upstream `self.rclass.getvtable()` — `getruntime(CLASSTYPE)` is
-        // the `ClassReprArc`-polymorphic accessor that asserts the
-        // expected type then returns the vtable pointer.
-        let vtable = rclass.getruntime(&CLASSTYPE)?;
-        let ctypeptr = Hlvalue::Constant(Constant::with_concretetype(
-            ConstValue::LLPtr(Box::new(vtable)),
-            CLASSTYPE.clone(),
-        ));
-        // upstream: `self.setfield(vptr, '__class__', ctypeptr, llops)`.
-        self.setfield(
-            vptr.clone(),
-            "__class__",
-            ctypeptr,
-            llops,
-            false,
-            &Flags::default(),
-        )?;
+        // rtagged `TaggedInstanceRepr.new_instance`: the tag replaces the typeptr store.
+        if !self.enum_mode {
+            // upstream `self.rclass.getvtable()` — `getruntime(CLASSTYPE)` is
+            // the `ClassReprArc`-polymorphic accessor that asserts the
+            // expected type then returns the vtable pointer.
+            let vtable = rclass.getruntime(&CLASSTYPE)?;
+            let ctypeptr = Hlvalue::Constant(Constant::with_concretetype(
+                ConstValue::LLPtr(Box::new(vtable)),
+                CLASSTYPE.clone(),
+            ));
+            // upstream: `self.setfield(vptr, '__class__', ctypeptr, llops)`.
+            self.setfield(
+                vptr.clone(),
+                "__class__",
+                ctypeptr,
+                llops,
+                false,
+                &Flags::default(),
+            )?;
+        }
         // upstream rclass.py:745-748 — zero the
         // `special_memory_pressure` counter slot when the object struct
         // carries one.  The slot is minted by the
@@ -3188,16 +3236,20 @@ impl InstanceRepr {
     ) -> Result<(), TyperError> {
         if let Some(_self_classdef) = self.classdef.as_ref() {
             // upstream rclass.py:949 — recurse into rbase first.
-            let rbase = self.rbase.borrow().clone().ok_or_else(|| {
-                TyperError::message(
-                    "InstanceRepr.initialize_prebuilt_data: rbase missing — \
-                     call setup() first",
-                )
-            })?;
-            let mut next_path = Vec::with_capacity(path.len() + 1);
-            next_path.extend_from_slice(path);
-            next_path.push("super");
-            rbase.initialize_prebuilt_data(_value, classdef, result, &next_path)?;
+            // An enum-mode base is the root (rtagged `is_parent`); there is
+            // no OBJECT rbase and no typeptr to write.
+            if !self.is_enum_base() {
+                let rbase = self.rbase.borrow().clone().ok_or_else(|| {
+                    TyperError::message(
+                        "InstanceRepr.initialize_prebuilt_data: rbase missing — \
+                         call setup() first",
+                    )
+                })?;
+                let mut next_path = Vec::with_capacity(path.len() + 1);
+                next_path.extend_from_slice(path);
+                next_path.push("super");
+                rbase.initialize_prebuilt_data(_value, classdef, result, &next_path)?;
+            }
             // upstream rclass.py:951-971 — per-level fields:
             //   for name, (mangled_name, r) in self.fields.items():
             //       if r.lowleveltype is Void:
@@ -4481,6 +4533,10 @@ impl Repr for InstanceRepr {
         use crate::annotator::model::SomeObjectTrait;
         use crate::translator::rtyper::rtyper::ConvertedTo;
 
+        if self.enum_mode {
+            return Err(self.no_typeptr_error("rtype_type"));
+        }
+
         // upstream: `if hop.s_result.is_constant(): ...`.
         let s_result = hop
             .s_result
@@ -5062,6 +5118,10 @@ impl Repr for InstanceRepr {
     fn rtype_isinstance(&self, hop: &HighLevelOp) -> RTypeResult {
         use crate::translator::rtyper::rtyper::{ConvertedTo, make_ll_isinstance};
 
+        if self.enum_mode {
+            return Err(self.no_typeptr_error("rtype_isinstance"));
+        }
+
         // upstream: `class_repr = get_type_repr(hop.rtyper)`.
         let rtyper = self.rtyper.upgrade().ok_or_else(|| {
             TyperError::message("InstanceRepr.rtype_isinstance: rtyper weak ref expired")
@@ -5344,10 +5404,17 @@ impl Repr for InstanceRepr {
         // self.rbase.setup()`.
         // `is_quasi_immutable` walks `rbase`, so the parent chain is
         // stored before the attr mangle loop uses that test.
+        // rtagged `TaggedInstanceRepr`: an enum-mode base is the root
+        // GcStruct (`is_parent`); it has no OBJECT `super` and no rbase.
         let basedef = classdef_rc.borrow().basedef.clone();
-        let rbase = getinstancerepr(&rtyper, basedef.as_ref(), self.gcflavor)?;
-        Repr::setup(rbase.as_ref())?;
-        *self.rbase.borrow_mut() = Some(rbase.clone());
+        let rbase = if self.is_enum_base() {
+            None
+        } else {
+            let rbase = getinstancerepr(&rtyper, basedef.as_ref(), self.gcflavor)?;
+            Repr::setup(rbase.as_ref())?;
+            *self.rbase.borrow_mut() = Some(rbase.clone());
+            Some(rbase)
+        };
 
         // rclass.py `_check_for_immutable_hints`:
         // `self.immutable_field_set = classdesc.immutable_fields`.
@@ -5446,7 +5513,9 @@ impl Repr for InstanceRepr {
         }
         let name = classdef_rc.borrow().name.clone();
         let mut struct_fields = Vec::with_capacity(1 + myllfields.len());
-        struct_fields.push(("super".into(), rbase.object_type().clone()));
+        if let Some(rbase) = &rbase {
+            struct_fields.push(("super".into(), rbase.object_type().clone()));
+        }
         struct_fields.extend(myllfields);
         let body = match self.gcflavor {
             Flavor::Gc => Struct::gc_rtti_with_hints(&name, struct_fields, struct_hints),
@@ -5465,8 +5534,10 @@ impl Repr for InstanceRepr {
         // self.rbase.allinstancefields); allinstancefields.update(
         // fields); self.fields = fields;
         // self.allinstancefields = allinstancefields`.
-        for (k, v) in rbase.allinstancefields.borrow().iter() {
-            allinstancefields.insert(k.clone(), v.clone());
+        if let Some(rbase) = &rbase {
+            for (k, v) in rbase.allinstancefields.borrow().iter() {
+                allinstancefields.insert(k.clone(), v.clone());
+            }
         }
         for (k, v) in fields.iter() {
             allinstancefields.insert(k.clone(), v.clone());
@@ -6060,6 +6131,47 @@ pub(super) fn pair_instance_instance_rtype_ne(
     ))
 }
 
+enum EnumModeVerdict {
+    NotEnum,
+    NoDiscriminant,
+    Niche,
+    Tagged,
+}
+
+/// rtagged `buildinstancerepr` `usetagging` analog — a directly tagged
+/// payload enum carries its own `__discriminant` instead of the OBJECT typeptr.
+fn enum_mode_verdict(classdef: &Rc<RefCell<ClassDef>>, rtyper: &RPythonTyper) -> EnumModeVerdict {
+    let mut root = classdef.clone();
+    loop {
+        let basedef = root.borrow().basedef.clone();
+        match basedef {
+            Some(base) => root = base,
+            None => break,
+        }
+    }
+    let (kind, has_writable_discriminant, name) = {
+        let root_ref = root.borrow();
+        (
+            root_ref.layout_kind(),
+            root_ref
+                .attrs
+                .get("__discriminant")
+                .is_some_and(|attr| !attr.readonly),
+            root_ref.name.clone(),
+        )
+    };
+    if kind != LayoutKind::Enum {
+        return EnumModeVerdict::NotEnum;
+    }
+    if !has_writable_discriminant {
+        return EnumModeVerdict::NoDiscriminant;
+    }
+    match rtyper.annotator.upgrade() {
+        Some(ann) if ann.bookkeeper.enum_tag_is_niche(&name) => EnumModeVerdict::Niche,
+        _ => EnumModeVerdict::Tagged,
+    }
+}
+
 /// RPython `buildinstancerepr(rtyper, classdef, gcflavor='gc')`
 /// (`rclass.py`).
 ///
@@ -6159,7 +6271,21 @@ pub fn buildinstancerepr(
                     );
                 }
             }
-            Ok(InstanceRepr::new(rtyper, Some(classdef_rc), gcflavor))
+            let mut repr = InstanceRepr::new(rtyper, Some(classdef_rc), gcflavor);
+            let verdict = enum_mode_verdict(classdef_rc, rtyper);
+            repr.enum_mode = matches!(verdict, EnumModeVerdict::Tagged);
+            if crate::translator::rtyper::cutover::rtyper_verbose_enabled() {
+                let reason = match verdict {
+                    EnumModeVerdict::NoDiscriminant => Some("no-discriminant"),
+                    EnumModeVerdict::Niche => Some("niche"),
+                    EnumModeVerdict::NotEnum | EnumModeVerdict::Tagged => None,
+                };
+                if let Some(reason) = reason {
+                    let name = classdef_rc.borrow().name.clone();
+                    eprintln!("RTYPER enum-compat class={name} reason={reason}");
+                }
+            }
+            Ok(repr)
         }
     }
 }
@@ -7476,6 +7602,226 @@ pub(crate) mod tests {
             "payloadless new_instance wrote extra inst_ fields {extra_inst_fields:?}, ops={:?}",
             llops.ops
         );
+    }
+
+    fn fixture_choice_enum(
+        variant: &str,
+    ) -> (
+        Rc<crate::annotator::annrpython::RPythonAnnotator>,
+        Rc<RPythonTyper>,
+        Rc<RefCell<ClassDef>>,
+        Rc<RefCell<ClassDef>>,
+        Arc<InstanceRepr>,
+        Arc<InstanceRepr>,
+        i64,
+    ) {
+        use crate::annotator::annrpython::RPythonAnnotator;
+        use crate::front::StructFieldRegistry;
+        use crate::front::semantic::ClassIdentity;
+        use std::collections::HashMap;
+
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let rtyper = Rc::new(RPythonTyper::new(&ann));
+        rtyper
+            .initialize_exceptiondata()
+            .expect("initialize_exceptiondata");
+
+        let mut fields = StructFieldRegistry::default();
+        fields.fields.insert(
+            "fixture::Choice".to_string(),
+            vec![("__discriminant".to_string(), "i64".to_string())],
+        );
+        fields.fields.insert(
+            "fixture::Choice::Yes".to_string(),
+            vec![("__pos_0".to_string(), "i64".to_string())],
+        );
+        fields.fields.insert(
+            "fixture::Choice::No".to_string(),
+            Vec::<(String, String)>::new(),
+        );
+        let id = majit_ir::descr::StructId::from_canonical("fixture::Choice");
+        fields.class_identity.insert(
+            "fixture::Choice".to_string(),
+            Some(ClassIdentity::new(id, "fixture::Choice", LayoutKind::Enum)),
+        );
+        ann.bookkeeper.set_struct_fields(Rc::new(fields));
+
+        let mut by_discr: HashMap<i64, String> = HashMap::new();
+        by_discr.insert(0, "No".to_string());
+        by_discr.insert(1, "Yes".to_string());
+        let tag = by_discr
+            .iter()
+            .find_map(|(t, name)| (name.as_str() == variant).then_some(*t))
+            .expect("registered table carries the variant");
+        let mut variants = HashMap::new();
+        variants.insert("fixture::Choice".to_string(), by_discr);
+        ann.bookkeeper
+            .set_enum_variant_by_discriminant(Rc::new(variants));
+
+        let base = ann
+            .bookkeeper
+            .getuniqueclassdef_for_struct_root("fixture::Choice")
+            .expect("enum base classdef");
+        let variant_cd = ann
+            .bookkeeper
+            .getuniqueclassdef_for_enum_variant("fixture::Choice", variant)
+            .expect("variant classdef");
+        let base_repr =
+            getinstancerepr(&rtyper, Some(&base), Flavor::Gc).expect("base getinstancerepr");
+        let variant_repr = getinstancerepr(&rtyper, Some(&variant_cd), Flavor::Gc)
+            .expect("variant getinstancerepr");
+        Repr::setup(variant_repr.as_ref()).expect("setup variant repr");
+        Repr::setup(base_repr.as_ref()).expect("setup base repr");
+        (ann, rtyper, base, variant_cd, base_repr, variant_repr, tag)
+    }
+
+    fn resolved_instance_struct(repr: &InstanceRepr) -> Struct {
+        let LowLevelType::ForwardReference(fwd) = repr.object_type() else {
+            panic!("object_type must be ForwardReference");
+        };
+        let resolved = fwd.resolved().expect("object_type resolved");
+        let LowLevelType::Struct(body) = resolved else {
+            panic!("object_type must resolve to Struct");
+        };
+        *body
+    }
+
+    #[test]
+    fn enum_mode_base_struct_is_root_without_typeptr() {
+        let (_ann, _rtyper, _base, _variant_cd, base_repr, variant_repr, _tag) =
+            fixture_choice_enum("Yes");
+        assert!(base_repr.enum_mode, "enum base takes enum mode");
+        assert!(variant_repr.enum_mode, "enum variant takes enum mode");
+
+        let base_body = resolved_instance_struct(&base_repr);
+        assert!(
+            base_body._flds.get("inst___discriminant").is_some(),
+            "enum base stores the discriminant field, fields={:?}",
+            base_body._names
+        );
+        assert!(
+            base_body._flds.get("super").is_none(),
+            "enum base is the root struct, fields={:?}",
+            base_body._names
+        );
+        assert!(
+            base_body._flds.get("typeptr").is_none(),
+            "enum base has no typeptr, fields={:?}",
+            base_body._names
+        );
+        assert!(
+            base_body._runtime_type_info.is_some(),
+            "gc flavor still installs rtti on the enum base"
+        );
+
+        let variant_body = resolved_instance_struct(&variant_repr);
+        assert_eq!(
+            variant_body._names.first().map(String::as_str),
+            Some("super"),
+            "variant struct starts with super, fields={:?}",
+            variant_body._names
+        );
+        let super_field = variant_body
+            ._flds
+            .get("super")
+            .expect("variant object_type must have super");
+        let LowLevelType::ForwardReference(super_fwd) = super_field else {
+            panic!("variant super field must be a ForwardReference pointing at the base");
+        };
+        let LowLevelType::ForwardReference(base_fwd) = base_repr.object_type() else {
+            panic!("base object_type must be ForwardReference");
+        };
+        assert_eq!(
+            super_fwd.resolved().expect("super field resolved"),
+            base_fwd.resolved().expect("base resolved")
+        );
+    }
+
+    #[test]
+    fn enum_mode_new_instance_writes_discriminant_not_class() {
+        let (_ann, rtyper, _base, _variant_cd, base_repr, variant_repr, tag) =
+            fixture_choice_enum("Yes");
+        let mut llops = LowLevelOpList::new(rtyper.clone(), None);
+        variant_repr
+            .new_instance(&mut llops, None, false)
+            .expect("variant new_instance");
+        assert_eq!(llops.ops[0].opname, "malloc");
+        let tags = discriminant_setfields(&llops.ops);
+        assert_eq!(
+            tags.as_slice(),
+            &[&ConstValue::Int(tag)],
+            "malloc then setfield(inst___discriminant, Constant({tag})), ops={:?}",
+            llops.ops
+        );
+        let wrote_class = llops.ops.iter().any(|op| {
+            op.opname == "setfield"
+                && op.args.get(1).is_some_and(|arg| {
+                    matches!(
+                        arg,
+                        Hlvalue::Constant(c)
+                            if c.value == ConstValue::byte_str("typeptr")
+                                || c.value == ConstValue::byte_str("__class__")
+                    )
+                })
+        });
+        assert!(
+            !wrote_class,
+            "enum-mode new_instance must not store typeptr/__class__, ops={:?}",
+            llops.ops
+        );
+
+        let err = base_repr
+            .new_instance(&mut LowLevelOpList::new(rtyper, None), None, false)
+            .expect_err("enum base is abstract");
+        assert!(
+            err.to_string().contains("enum base"),
+            "enum base new_instance error, got {err}"
+        );
+    }
+
+    #[test]
+    fn enum_without_discriminant_stays_object_headed() {
+        use crate::annotator::annrpython::RPythonAnnotator;
+        use crate::front::StructFieldRegistry;
+        use crate::front::semantic::ClassIdentity;
+
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let rtyper = Rc::new(RPythonTyper::new(&ann));
+        rtyper
+            .initialize_exceptiondata()
+            .expect("initialize_exceptiondata");
+
+        let mut fields = StructFieldRegistry::default();
+        fields.fields.insert(
+            "fixture::Raised".to_string(),
+            vec![("code".to_string(), "i64".to_string())],
+        );
+        let id = majit_ir::descr::StructId::from_canonical("fixture::Raised");
+        fields.class_identity.insert(
+            "fixture::Raised".to_string(),
+            Some(ClassIdentity::new(id, "fixture::Raised", LayoutKind::Enum)),
+        );
+        ann.bookkeeper.set_struct_fields(Rc::new(fields));
+
+        let classdef = ann
+            .bookkeeper
+            .getuniqueclassdef_for_struct_root("fixture::Raised")
+            .expect("enum-kind classdef without discriminant");
+        assert_eq!(classdef.borrow().layout_kind(), LayoutKind::Enum);
+        assert!(!classdef.borrow().attrs.contains_key("__discriminant"));
+
+        let repr = getinstancerepr(&rtyper, Some(&classdef), Flavor::Gc).expect("getinstancerepr");
+        assert!(
+            !repr.enum_mode,
+            "exception-class enums keep the typeptr path"
+        );
+        Repr::setup(repr.as_ref()).expect("setup");
+        let body = resolved_instance_struct(&repr);
+        let super_field = body
+            ._flds
+            .get("super")
+            .expect("compat path keeps super → OBJECT");
+        assert_eq!(*super_field, OBJECT.clone());
     }
 
     #[test]

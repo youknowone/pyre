@@ -4004,6 +4004,21 @@ impl Bookkeeper {
         })
     }
 
+    /// A niche tag is decoded from payload bits, so the enum has no directly stored `__discriminant` field.
+    pub(crate) fn enum_tag_is_niche(&self, enum_root: &str) -> bool {
+        self.layout_of_named(enum_root).is_some_and(|layout| {
+            layout.host.as_ref().is_some_and(|host| {
+                matches!(
+                    host.tag.as_ref(),
+                    Some(tag) if matches!(
+                        tag.encoding,
+                        majit_charon_reader::ullbc::TagEncoding::Niche { .. }
+                    )
+                )
+            })
+        })
+    }
+
     /// TODO: no upstream equivalent.  Wire the enum
     /// `discriminant → variant` tables consumed by
     /// [`Self::enum_variant_narrowing_knowntypedata`].  Idempotent: a
