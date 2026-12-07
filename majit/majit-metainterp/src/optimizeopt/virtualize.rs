@@ -2403,56 +2403,41 @@ pub(crate) fn slot_in_field_list(
     fields: &[Arc<dyn FieldDescr>],
     field: &dyn FieldDescr,
 ) -> Option<u32> {
+    let minted = field.index_in_parent();
+    if let Some(slot) = fields.get(minted)
+        && std::ptr::addr_eq(Arc::as_ptr(slot), field as *const dyn FieldDescr)
+    {
+        return Some(minted as u32);
+    }
     if let Some(i) = fields.iter().position(|slot| {
         slot.index() == field.index()
             && slot.offset() == field.offset()
             && setfield_kind_matches(slot.as_ref(), field)
             && named_field_keys_agree(slot.as_ref(), field)
     }) {
-        #[cfg(debug_assertions)]
-        slot_in_list_trace("first", None);
         return Some(i as u32);
     }
-    let minted = field.index_in_parent();
     if fields
         .get(minted)
         .is_some_and(|slot| slot_holds_field(slot.as_ref(), field))
     {
-        #[cfg(debug_assertions)]
-        slot_in_list_trace("minted", Some(field.field_key()));
         return Some(minted as u32);
     }
     if let Some(i) = fields
         .iter()
         .position(|slot| slot_holds_field(slot.as_ref(), field))
     {
-        #[cfg(debug_assertions)]
-        slot_in_list_trace("scan", Some(field.field_key()));
         return Some(i as u32);
     }
-    let found = fields.iter().position(|slot| {
-        slot.offset() == field.offset()
-            && setfield_kind_matches(slot.as_ref(), field)
-            && slot.field_type() == field.field_type()
-            && named_field_keys_agree(slot.as_ref(), field)
-    });
-    #[cfg(debug_assertions)]
-    match found {
-        Some(_) => slot_in_list_trace("offset", Some(field.field_key())),
-        None => slot_in_list_trace("none", Some(field.field_key())),
-    }
-    found.map(|i| i as u32)
-}
-
-#[cfg(debug_assertions)]
-fn slot_in_list_trace(kind: &str, key: Option<&str>) {
-    if std::env::var_os("MAJIT_FIELD_SLOT_TRACE").is_none() {
-        return;
-    }
-    match key {
-        None => eprintln!("[slot-in-list] {kind}"),
-        Some(key) => eprintln!("[slot-in-list] {kind} key={key}"),
-    }
+    fields
+        .iter()
+        .position(|slot| {
+            slot.offset() == field.offset()
+                && setfield_kind_matches(slot.as_ref(), field)
+                && slot.field_type() == field.field_type()
+                && named_field_keys_agree(slot.as_ref(), field)
+        })
+        .map(|i| i as u32)
 }
 
 /// Slot in `owner`'s `all_fielddescrs` when that is a SizeDescr that

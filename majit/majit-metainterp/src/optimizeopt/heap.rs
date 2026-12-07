@@ -901,21 +901,6 @@ impl OptHeap {
     }
 }
 
-#[cfg(debug_assertions)]
-fn field_slot_trace(kind: &str, key: Option<&str>, shell: Option<bool>, listed: Option<usize>) {
-    if std::env::var_os("MAJIT_FIELD_SLOT_TRACE").is_none() {
-        return;
-    }
-    match (key, shell, listed) {
-        (None, None, None) => eprintln!("[field-slot] {kind}"),
-        (Some(key), None, None) => eprintln!("[field-slot] {kind} key={key}"),
-        (Some(key), Some(shell), Some(listed)) => {
-            eprintln!("[field-slot] {kind} key={key} shell={shell} listed={listed}")
-        }
-        _ => eprintln!("[field-slot] {kind}"),
-    }
-}
-
 impl OptHeapState {
     pub fn new(home: Weak<RefCell<Option<Box<OptHeapState>>>>) -> Self {
         OptHeapState {
@@ -1139,22 +1124,16 @@ impl OptHeapState {
                     slot.as_ref(),
                     field_descr
                 ));
-                #[cfg(debug_assertions)]
-                field_slot_trace("identity", None, None, None);
                 return minted as u32;
             }
             if fields.get(minted).is_some_and(|slot| {
                 crate::optimizeopt::virtualize::slot_holds_field(slot.as_ref(), field_descr)
             }) {
-                #[cfg(debug_assertions)]
-                field_slot_trace("minted-compare", Some(field_descr.field_key()), None, None);
                 return minted as u32;
             }
             if let Some(i) = fields.iter().position(|slot| {
                 crate::optimizeopt::virtualize::slot_holds_field(slot.as_ref(), field_descr)
             }) {
-                #[cfg(debug_assertions)]
-                field_slot_trace("scan", Some(field_descr.field_key()), None, None);
                 return i as u32;
             }
         }
@@ -1167,17 +1146,6 @@ impl OptHeapState {
         // Offset is the identity such a field does carry, so key it by
         // that: descriptors naming the same word alias, descriptors naming
         // different words never do.
-        #[cfg(debug_assertions)]
-        {
-            let parent = field_descr.get_parent_descr();
-            let size = parent.and_then(|p| p.as_size_descr());
-            field_slot_trace(
-                "unslotted",
-                Some(field_descr.field_key()),
-                Some(size.is_some_and(|s| s.is_fieldless_shell())),
-                Some(size.map(|s| s.all_fielddescrs().len()).unwrap_or(0)),
-            );
-        }
         debug_assert!(
             !field_descr
                 .get_parent_descr()

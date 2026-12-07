@@ -767,13 +767,6 @@ pub fn field_descr_ref_from_bh(descr: &crate::blackhole::BhDescr) -> (usize, maj
                         return (*offset, fd as majit_ir::DescrRef);
                     }
                     let struct_key = majit_ir::descr::LLType::Struct(p.type_id);
-                    #[cfg(debug_assertions)]
-                    if std::env::var_os("MAJIT_FIELD_SLOT_TRACE").is_some() {
-                        eprintln!(
-                            "[field-slot] bh-empty-parent owner={} field={}",
-                            p.owner, name
-                        );
-                    }
                     let mut gc = majit_ir::descr::gc_cache().lock();
                     // descr.py get_size_descr: immutable_flag =
                     // heaptracker.is_immutable_struct(STRUCT). The serialized
