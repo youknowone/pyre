@@ -6310,6 +6310,7 @@ fn type_string_generic_args(type_str: &str) -> Vec<&str> {
     for (i, b) in type_str.bytes().enumerate().skip(open) {
         match b {
             b'<' => depth += 1,
+            b'>' if crate::front::typestr::is_thin_arrow_gt(type_str.as_bytes(), i) => {}
             b'>' => {
                 depth -= 1;
                 if depth == 0 {
@@ -43089,5 +43090,13 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert_eq!(converted_raise("da", graph), CanRaise::No);
+    }
+
+    #[test]
+    fn type_string_generic_args_keep_return_arrow() {
+        assert_eq!(
+            type_string_generic_args("Foo<fn() -> u8>"),
+            vec!["fn() -> u8"]
+        );
     }
 }

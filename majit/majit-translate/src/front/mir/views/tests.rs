@@ -1102,3 +1102,11 @@ fn user_alloc_vec_helpers_index_is_not_window_subslice() {
         graph.dump()
     );
 }
+
+#[test]
+fn path_segments_split_keeps_return_arrow() {
+    assert_eq!(
+        super::path_segments_respecting_angles("Foo::<fn() -> bar::Baz>"),
+        vec!["Foo".to_string(), "<fn() -> bar::Baz>".to_string()]
+    );
+}
