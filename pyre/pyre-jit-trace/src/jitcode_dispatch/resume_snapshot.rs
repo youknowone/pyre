@@ -4758,6 +4758,12 @@ fn compute_inline_helper_call_entry_frame_with<Sym: WalkSym>(
     } else {
         None
     };
+    // The CALL-entry image belongs to the paused Python caller. Without it
+    // the guard-time banks are the helper's own (`pyjitpl.py` reads each
+    // `MIFrame`'s registers), so decline instead of mixing frames.
+    if from_paused_python && paused.is_none() {
+        return Err(unavail("Unavail::Helper/NoPausedCaller"));
+    }
     let paused_regs_r = paused.as_ref().map(|live| live.registers_r.clone());
     let paused_regs_i = paused.as_ref().map(|live| live.registers_i.clone());
     let paused_regs_f = paused.as_ref().map(|live| live.registers_f.clone());
