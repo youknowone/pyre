@@ -8526,6 +8526,66 @@ impl CallControl {
         Some((descr as majit_ir::descr::DescrRef, member))
     }
 
+    /// descr.py get_size_descr(gccache, STRUCT): `cache[STRUCT]` on a hit;
+    /// on a miss the SizeDescr is minted together with its
+    /// `heaptracker.all_fielddescrs` list.
+    fn get_size_descr(
+        &self,
+        owner_root: &str,
+        owner_id: Option<majit_ir::descr::StructId>,
+        struct_key: &majit_ir::descr::LLType,
+        struct_size: usize,
+    ) -> majit_ir::descr::DescrRef {
+        let mut gc = majit_ir::descr::gc_cache().lock();
+        if let Some(hit) = gc._cache_size.get(struct_key) {
+            return hit.clone();
+        }
+        drop(gc);
+        let spec = crate::codewriter::assembler::bh_size_spec_for(self, owner_root, owner_id);
+        match spec {
+            Some(spec) if !spec.all_fielddescrs.is_empty() => {
+                let majit_ir::descr::LLType::Struct(cache_key) = struct_key else {
+                    unreachable!("get_size_descr keys a STRUCT");
+                };
+                let specs: Vec<_> = spec
+                    .all_fielddescrs
+                    .iter()
+                    .map(|f| f.simple_field_spec())
+                    .collect();
+                majit_ir::descr::gc_cache()
+                    .lock()
+                    .get_size_descr_listed(
+                        u32::MAX,
+                        spec.size,
+                        0,
+                        *cache_key,
+                        0,
+                        spec.is_gc_managed,
+                        spec.headerless,
+                        self.size_descr_immutable_flag(owner_root, owner_id),
+                        &specs,
+                        &[],
+                        &[],
+                    )
+                    .size_descr as majit_ir::descr::DescrRef
+            }
+            spec => {
+                if majit_ir::descr::field_mint_trace_enabled() {
+                    let kind = if spec.is_some() { "empty" } else { "none" };
+                    eprintln!(
+                        "MAJIT_FIELD_MINT_TRACE fieldless owner_root={owner_root:?} spec={kind}"
+                    );
+                }
+                majit_ir::descr::gc_cache().lock().get_size_descr(
+                    struct_key.clone(),
+                    struct_size,
+                    0,
+                    self.size_descr_immutable_flag(owner_root, owner_id),
+                )
+            }
+        }
+    }
+
     fn fielddescrof_concrete(
         &self,
         _idx: u32,
@@ -8738,79 +8798,20 @@ impl CallControl {
             struct_id,
             field_name: field_name.to_string(),
         };
-        let size_descr_arc = {
-            let mut gc = majit_ir::descr::gc_cache().lock();
-            gc.get_size_descr(
-                struct_key.clone(),
-                struct_size,
-                0,
-                self.size_descr_immutable_flag(owner_root, owner_id),
-            )
-        };
-        // Field-walk pass (PyPy `cpu.fielddescrof` per-tuple
-        // identity convergence): when the runtime published
-        // a SizeDescr under this `struct_key` (via
-        // `build_object_descr_group` →
-        // `register_keyed_size`), its `PyreFieldDescr`s live
-        // in `size_descr.all_fielddescrs()` already.  Return
-        // that Arc directly so analyzer's `set_ei_index`
-        // lands on the SAME slot the runtime reads.  Name
-        // match: PyreFieldDescr stores `"STRUCT.field"`
-        // (descr.py format) so the analyzer's bare
-        // `field_name` must match as suffix; SimpleFieldDescr
-        // mints store either form so exact match also wins.
-        if let Some(sd) = size_descr_arc.as_size_descr() {
-            let needle = format!(".{}", field_name);
-            for fd in sd.all_fielddescrs() {
-                let stored = fd.field_name();
-                if stored == field_name || stored.ends_with(&needle) {
-                    // This slot is filled in *this* process; the
-                    // runtime's own cache is a different one, so the
-                    // layout still has to travel. Read it back off the
-                    // descr rather than off the locals below, which
-                    // describe the mint that did not happen.
-                    trace_field_ei_descr_mint(
-                        "parent_field",
-                        owner_root,
-                        owner_id.is_some(),
-                        registry_struct_id,
-                        struct_size_path,
-                    );
-                    let spec = majit_ir::effectinfo::DescrMintSpec::Field {
-                        struct_size,
-                        offset: fd.offset(),
-                        field_size: fd.field_size(),
-                        field_type: fd.field_type(),
-                        flag: fd.field_flag(),
-                        is_immutable: fd.is_immutable(),
-                        is_quasi_immutable: fd.is_quasi_immutable(),
-                        index_in_parent: fd.index_in_parent(),
-                    };
-                    self.field_footprint.borrow_mut().mint = Some((member.clone(), spec.clone()));
-                    majit_ir::descr::record_ei_descr_mint(member.clone(), spec);
-                    return Some((fd.clone() as majit_ir::descr::DescrRef, member));
-                }
-            }
-        }
-        // No runtime publish for this `(STRUCT, fieldname)`
-        // tuple — fall back to analyzer-only mint.  The
-        // `SimpleFieldDescr.parent_descr` Weak still binds to
-        // the cached SizeDescr (which may be a PyreSizeDescr
-        // if the runtime published the parent but not this
-        // field, or a SimpleSizeDescr from line above).
-        // `descr.py STRUCT._immutable_field(fieldname)` parity.
-        //
-        // `symbolic.py` `get_field_token` returns the
-        // exact offset; prefer `struct_layouts` (rtyper-resolved /
-        // Charon-exact via `apply_exact_layout`) over the heuristic
-        // `offset` accumulation, which only approximates `#[repr(C)]`
-        // and diverges under `#[repr(Rust)]` reordering — the
-        // divergence that matters for enum variant payloads keyed
-        // by `{enum_leaf}::{variant}`.  Falls back to the
-        // accumulator only for a struct absent from `struct_layouts`.
-        // descr.py: index = heaptracker.get_fielddescr_index_in(
-        // STRUCT, fieldname).
-        let index_in_parent = field_pos_in(self, owner_root, field_name);
+        let _parent = self.get_size_descr(owner_root, owner_id, &struct_key, struct_size);
+        // `field_pos_in` is used only on a miss (an unlisted field: a
+        // container or a header word). Do not call it on hits: it panics
+        // for rows the layout lists and the name walker does not
+        // (`__discriminant`).
+        let index_in_parent = _parent
+            .as_size_descr()
+            .and_then(|sd| {
+                sd.all_fielddescrs()
+                    .iter()
+                    .find(|fd| fd.field_key() == field_name)
+                    .map(|fd| fd.index_in_parent())
+            })
+            .unwrap_or_else(|| field_pos_in(self, owner_root, field_name));
         let load_is_acquire =
             is_quasi_immutable && self.field_row_is_atomic(owner_root, field_name);
         let store_is_release =
@@ -8828,16 +8829,25 @@ impl CallControl {
             u32::MAX,
             false,
             // Always a claim: `field_pos_in` walks the owner's layout and
-            // panics rather than hand back an unnumbered field.
+            // panics rather than hand back an unnumbered field. On a listed
+            // hit the number is the listed row's; `get_field_descr` uses it
+            // only on a miss.
             Some(index_in_parent),
             load_is_acquire,
             store_is_release,
         );
-        // Same arguments this `get_field_descr` miss just used, kept so
-        // the runtime's own cache can take the same miss branch
-        // (`descr.py`) instead of finding an empty slot.
+        let field: std::sync::Arc<dyn majit_ir::descr::FieldDescr> = descr.clone();
+        let listed = _parent.as_size_descr().is_some_and(|sd| {
+            sd.all_fielddescrs()
+                .iter()
+                .any(|fd| std::sync::Arc::ptr_eq(fd, &field))
+        });
         trace_field_ei_descr_mint(
-            "analyzer_field",
+            if listed {
+                "parent_field"
+            } else {
+                "analyzer_field"
+            },
             owner_root,
             owner_id.is_some(),
             registry_struct_id,
@@ -8845,13 +8855,13 @@ impl CallControl {
         );
         let spec = majit_ir::effectinfo::DescrMintSpec::Field {
             struct_size,
-            offset: field_offset,
-            field_size,
-            field_type: ir_type,
-            flag,
-            is_immutable,
-            is_quasi_immutable,
-            index_in_parent,
+            offset: field.offset(),
+            field_size: field.field_size(),
+            field_type: field.field_type(),
+            flag: field.field_flag(),
+            is_immutable: field.is_immutable(),
+            is_quasi_immutable: field.is_quasi_immutable(),
+            index_in_parent: field.index_in_parent(),
         };
         self.field_footprint.borrow_mut().mint = Some((member.clone(), spec.clone()));
         majit_ir::descr::record_ei_descr_mint(member.clone(), spec);
@@ -37469,6 +37479,47 @@ mod tests {
             cc.fielddescrof_keyed(0, "PointerOuter", None, "nested.ptr")
                 .is_none(),
             "pointer field leaf must not flatten onto the outer object"
+        );
+    }
+
+    /// A STRUCT with a nested struct and a direct field that shares a
+    /// leaf name (`a: Inner{x}`, `x`). `descr.py get_field_descr` is
+    /// `cache[STRUCT][fieldname]`; the listed row for `"x"` is that
+    /// direct field, not the nested leaf `a.x`.
+    #[test]
+    fn fielddescrof_parent_lists_every_leaf_at_its_own_index() {
+        let mut cc = CallControl::new();
+        let mut fields = crate::front::StructFieldRegistry::default();
+        fields.fields.insert(
+            "NestedShareInner".to_string(),
+            vec![("x".to_string(), "i64".to_string())],
+        );
+        fields.fields.insert(
+            "NestedShareOuter".to_string(),
+            vec![
+                ("a".to_string(), "NestedShareInner".to_string()),
+                ("x".to_string(), "i64".to_string()),
+            ],
+        );
+        cc.set_struct_fields(fields);
+        cc.set_known_struct_names(["NestedShareInner".to_string()].into_iter().collect());
+        let (descr, _) = cc
+            .fielddescrof_keyed(0, "NestedShareOuter", None, "x")
+            .expect("direct field x resolves");
+        let fd = descr.as_field_descr().expect("field descr");
+        assert_eq!(fd.field_key(), "x");
+        let parent = fd.get_parent_descr().expect("parent");
+        let sd = parent.as_size_descr().expect("size descr");
+        let listed = sd.all_fielddescrs();
+        assert!(!listed.is_empty());
+        for (i, row) in listed.iter().enumerate() {
+            assert_eq!(row.index_in_parent(), i);
+        }
+        assert!(
+            listed
+                .iter()
+                .any(|row| std::ptr::addr_eq(std::sync::Arc::as_ptr(row), fd)),
+            "returned descr is the listed row"
         );
     }
 
