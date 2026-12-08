@@ -6979,6 +6979,7 @@ fn build_jit_driver_pair() -> JitDriverPair {
     jd.result_type = majit_ir::Type::Ref;
     jd.virtualizable_info = Some(info.clone());
     jd.portal_runner_adr = crate::call_jit::ll_portal_runner_shim as *const () as i64;
+    pyre_jit_trace::state::register_python_portal_bh_runner(crate::call_jit::bh_portal_runner_c);
     jd.handle_jitexc_from_bh = Some(pyre_portal_runner);
     // warmstate.py get_unique_id(greenkey) → interp_jit.py get_unique_id.
     jd.get_unique_id = Some(portal_unique_id_from_greens);
@@ -8942,7 +8943,8 @@ pub(crate) fn run_blackhole_interp_to_cancel_tracing(
     );
     let portal_frame = per_frame.first().map(|&(p, _)| p).unwrap_or(0);
     let finish_level = |frame_ptr: i64, exit: majit_metainterp::blackhole::LevelExit| {
-        let replaced = crate::call_jit::finish_blackhole_level(frame_ptr, portal_frame, ec, exit);
+        let replaced =
+            pyre_jit_trace::state::finish_blackhole_level(frame_ptr, portal_frame, ec, exit);
         if frame_ptr != 0 {
             level_recursion.borrow_mut().pop();
         }
@@ -15117,8 +15119,9 @@ fn handle_fail(
             crate::call_jit::BridgeResolution::ResumeBlackhole => {}
         }
     }
-    // compile.py:710-716 / pyjitpl.py:2906 (SwitchToBlackhole):
-    // resume_in_blackhole(metainterp_sd, jitdriver_sd, self, deadframe)
+    // compile.py AbstractResumeGuardDescr.handle_fail: must_compile is
+    // the `self` (copied) descr; `resume_in_blackhole` reads
+    // `get_resumestorage`, which is `self.prev` for a copied descr.
     (
         HandleFailOutcome::ResumeInBlackhole,
         savedata.map(|_| majit_ir::GcRef(savedata_slot[0] as usize)),
@@ -18640,6 +18643,10 @@ fn sync_virtualizable_after_guard_failure(
         // over without filling. `decode_and_restore_guard_failure`
         // corrects vsd first, then trims.
     }
+    // `write_from_resume_data_partial` does not trim. The caller
+    // (`decode_and_restore_guard_failure`) aligns vsd to the storage
+    // resume pc first, then `clear_stack_above` at that depth, so a
+    // too-low donor vsd cannot NULL live locals.
 }
 
 /// resume.py `consume_one_section` / `enumerate_vars`: the live Ref at
@@ -18938,7 +18945,7 @@ fn build_resumed_frames(
         // red is the jitdriver virtualizable (`consume_vable_info`). An
         // inlined callee's PyFrame is that section's `portal_frame_reg`
         // (`interp_jit.py` `reds = ['frame', 'ec']`), a virtual the reader
-        // materializes from TAGVIRTUAL.
+        // materializes from TAGVIRTUAL. Codeless helper levels have no PyFrame red.
         let (frame_reg, _) = pyre_jit_trace::state::portal_red_regs_at(frame.jitcode_index);
         // Codeless helper / continuation (`from_core_degenerate`,
         // `ctor_continuation`, `OperatorTail`): no Python pc, no PyFrame
@@ -22403,7 +22410,7 @@ mod tests {
     }
 
     #[test]
-    fn build_resumed_frames_skips_helper_section_in_two_section_numbering() {
+    fn build_resumed_frames_keeps_helper_section_in_two_section_numbering() {
         use majit_metainterp::jitcode::insns::BC_ABORT_RESULT_R;
         use pyre_interpreter::compile_exec;
 
@@ -22456,6 +22463,7 @@ mod tests {
         assert_eq!(frames.len(), 2);
         assert_eq!(frames[0].jitcode_index, portal_index as i32);
         assert_eq!(frames[1].jitcode_index, helper_index as i32);
+        assert_eq!(frames[1].jitcode_pc, 0);
         assert!(
             frames[1].code.is_null()
                 && frames[1].frame_ptr.is_null()

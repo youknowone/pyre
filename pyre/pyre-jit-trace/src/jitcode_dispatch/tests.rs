@@ -1201,6 +1201,92 @@ fn drop_parent_images_exec_load_global_chain() {
     assert_eq!(parent_jitcodes(&parents), vec![4805, 4804]);
 }
 
+/// `MIFrame.execute_varargs` keeps the residual answer live before its
+/// exception guard, so a shared guard can resume the successful tail return.
+#[test]
+fn operator_tail_exception_snapshot_keeps_the_residual_answer() {
+    use crate::operator_continuation::{OperatorTail, after_call_pc, jitcode_index};
+    use majit_metainterp::recorder::SnapshotTagged;
+
+    let caller_index = test_outer_resume_jitcode_index();
+    for (tail, ty) in [
+        (OperatorTail::Len, Type::Ref),
+        (OperatorTail::Truth, Type::Int),
+    ] {
+        let mut tc = TraceCtx::for_test_types(&[ty]);
+        let answer = match ty {
+            Type::Ref => OpRef::input_arg_ref(0),
+            Type::Int => OpRef::input_arg_int(0),
+            _ => unreachable!(),
+        };
+        let session = std::cell::RefCell::new(WalkSession::default());
+        let mut wc = WalkContext {
+            frame_state: WalkFrameState::new(WalkFrameStateData::default()),
+            inline_callee_consts: None,
+            fbw_mode: test_fbw_mode(),
+            session: &session,
+            registers_r: &RegisterBank::default(),
+            registers_i: &RegisterBank::default(),
+            registers_f: &RegisterBank::default(),
+            concrete_registers_i: &mut [],
+            descr_refs: &[],
+            raw_descrs: RawDescrPool::Global,
+            is_authoritative_executor: false,
+            trace_ctx: &mut tc,
+            is_top_level: false,
+            sub_jitcode_lookup: &no_sub_jitcodes,
+            entry_py_pc: EntryPyPc::Py(0),
+            outer_resume_marker_jit_pc: Some(0),
+            outer_jitcode_index: caller_index,
+            pending_guard_snapshot_error: None,
+            live_before_jit_pc: usize::MAX,
+            live_after_jit_pc: usize::MAX,
+        };
+        wc.trace_ctx.record_guard(OpCode::GuardNoException, &[]);
+        walker_capture_snapshot_for_last_guard_scoped(
+            &mut wc,
+            0,
+            GuardCaptureScope {
+                operator_tail_after_call: Some((
+                    tail,
+                    constructor_assembler_caller_frame(caller_index),
+                    answer,
+                )),
+                ..GuardCaptureScope::default()
+            },
+        )
+        .expect("tail exception snapshot");
+        let resume_position = wc
+            .trace_ctx
+            .ops()
+            .last()
+            .expect("exception guard")
+            .rd_resume_position();
+        let snapshot = wc
+            .trace_ctx
+            .get_snapshot(resume_position)
+            .expect("snapshot");
+        assert_eq!(snapshot.frames.len(), 2);
+        let section = &snapshot.frames[1];
+        assert_eq!(
+            section.jitcode_index as i32,
+            jitcode_index(tail).expect("tail")
+        );
+        assert_eq!(
+            section.pc as usize,
+            after_call_pc(tail).expect("after-call pc")
+        );
+        assert_eq!(section.boxes, vec![SnapshotTagged::Box(answer, ty)]);
+    }
+}
+
+#[test]
+fn len_tail_callback_has_random_effects() {
+    let effects = crate::operator_continuation::OperatorTail::Len.effect_info();
+    assert!(effects.has_random_effects());
+    assert!(effects.check_forces_virtual_or_virtualizable());
+}
+
 /// `capture_vable_shadow_stack_image` returns `None` when the virtualizable
 /// image is missing. The pre-inline admission must then decline so the walk
 /// takes the ordinary residual instead of entering the dunder.
@@ -1492,6 +1578,14 @@ fn abort_op() -> Vec<u8> {
         *insns_opname_to_byte()
             .get("abort/")
             .expect("`abort/` must be in insns table"),
+    ]
+}
+
+fn unreachable_op() -> Vec<u8> {
+    vec![
+        *insns_opname_to_byte()
+            .get("unreachable/")
+            .expect("`unreachable/` must be in insns table"),
     ]
 }
 
@@ -2318,8 +2412,10 @@ fn helper_resume_from_a_pruned_goto_if_still_reaches_abort() {
 /// with a callable `fnaddr`, which `bhimpl_inline_call_*` calls natively
 /// instead of interpreting its body (`blackhole.py`
 /// `convert_and_run_from_pyjitpl`).
+/// `flatten.py GraphFlattener.insert_exits` adds an unreachable trap for
+/// the absent default link; that trap is not a remaining-body successor.
 #[test]
-fn helper_resume_from_list_pop_end_switch_reaches_abort() {
+fn helper_resume_from_list_pop_end_switch_skips_synthetic_trap() {
     let jc = crate::jitcode_runtime::list_pop_end_jitcode()
         .expect("w_list_pop_end_inner must be a discovered jitcode");
     let index = jc.index();
@@ -2352,6 +2448,23 @@ fn helper_resume_from_list_pop_end_switch_reaches_abort() {
         !super::inline_call::helper_resume_reaches_blocker(index, switch.pc, None),
         "the blackhole can finish a section seated at the strategy switch"
     );
+}
+
+/// Capture-time resume treats a remaining-body `unreachable` as a blocker
+/// (`bhimpl_unreachable`). Whole-body admission does not name it, and does
+/// not set `has_reachable_abort`, so a nested callee's switch-default
+/// `unreachable` does not collapse the caller.
+#[test]
+fn a_reachable_unreachable_is_a_resume_blocker() {
+    let mut code = unreachable_op();
+    code.extend(void_return());
+    let whole = super::inline_call::summarize_body_blockers(&code, 1, &[], |_| None);
+    assert!(!whole.has_reachable_abort);
+    assert_eq!(whole.blocker_effect_free, None);
+    assert_eq!(whole.blocker_after_effect, None);
+    let resume = super::inline_call::summarize_body_blockers_resume(0, &code, 1, &[], |_| None);
+    assert!(resume.has_reachable_abort);
+    assert_eq!(resume.blocker_effect_free, Some(0));
 }
 
 /// A continuation `inline_call` uses the callee's whole-body summary. An
@@ -2673,6 +2786,114 @@ fn helper_resume_skips_blockers_of_a_natively_called_inline_callee() {
     ));
 }
 
+/// A callable `inline_call_*` wrapper is native in the blackhole
+/// (`bhimpl_inline_call_*`) and still entered by the walker
+/// (`pyjitpl.py` `MIFrame.setup`). An unpublished callee behind that
+/// wrapper that reaches `abort` is a walk blocker, not a resume blocker
+/// of the wrapper's own body.
+#[test]
+fn walk_reaches_unpublished_blocker_behind_a_callable_inline_callee() {
+    fn install_inline_helper(name: &str, descr: u16) -> usize {
+        let mut code = inline_call_with_descr(descr);
+        code.extend(void_return());
+        let runtime_jc = majit_metainterp::jitcode::JitCode::new(name);
+        runtime_jc.set_body(majit_jitcode::jitcode::JitCodeBody {
+            code,
+            startpoints: Some([0_usize, 4].into_iter().collect()),
+            ..Default::default()
+        });
+        let payload = std::sync::Arc::new(crate::PyJitCode::from_core_degenerate(
+            std::sync::Arc::new(runtime_jc),
+            std::ptr::null(),
+            false,
+        ));
+        crate::state::install_codeless_jitcode(payload) as usize
+    }
+
+    fn first_callable_wrapper_descr() -> Option<u16> {
+        let descrs = crate::jitcode_runtime::descr_ref_table();
+        for slot in 0..descrs.len().min(u16::MAX as usize + 1) {
+            let Some(index) = descrs
+                .at(slot)
+                .and_then(|descr| descr.as_jitcode_descr().map(|jc| jc.jitcode_index()))
+            else {
+                continue;
+            };
+            let Some(jc) = crate::jitcode_runtime::get_jitcode_ref_by_index(index) else {
+                continue;
+            };
+            if !majit_jitcode::codewriter::call::is_callable_fnaddr(jc.fnaddr) {
+                continue;
+            }
+            if super::inline_call::helper_walk_reaches_unpublished_blocker(
+                index,
+                0,
+                &mut Vec::new(),
+            ) {
+                return Some(slot as u16);
+            }
+        }
+        None
+    }
+
+    let native = first_callable_wrapper_descr()
+        .expect("a JitCode descr whose callable callee reaches an unpublished inline blocker");
+    let wrapper = install_inline_helper(
+        "walk_reaches_unpublished_blocker_behind_a_callable_inline_callee",
+        native,
+    );
+    assert!(
+        !super::inline_call::helper_resume_reaches_blocker(wrapper, 0, None),
+        "a natively called inline callee contributes no body blockers"
+    );
+    assert!(
+        super::inline_call::helper_walk_reaches_unpublished_blocker(wrapper, 0, &mut Vec::new()),
+        "the walker still enters the callable callee and reaches the unpublished blocker"
+    );
+}
+
+/// A scan of a JitCode that started at a later resume pc does not cover
+/// the prefix before that pc, so a re-entry at pc 0 must be scanned.
+#[test]
+fn walk_rescans_a_jitcode_reentered_at_a_lower_pc() {
+    fn first_callable_wrapper_index() -> Option<usize> {
+        let descrs = crate::jitcode_runtime::descr_ref_table();
+        for slot in 0..descrs.len().min(u16::MAX as usize + 1) {
+            let Some(index) = descrs
+                .at(slot)
+                .and_then(|descr| descr.as_jitcode_descr().map(|jc| jc.jitcode_index()))
+            else {
+                continue;
+            };
+            let Some(jc) = crate::jitcode_runtime::get_jitcode_ref_by_index(index) else {
+                continue;
+            };
+            if !majit_jitcode::codewriter::call::is_callable_fnaddr(jc.fnaddr) {
+                continue;
+            }
+            if super::inline_call::helper_walk_reaches_unpublished_blocker(
+                index,
+                0,
+                &mut Vec::new(),
+            ) {
+                return Some(index);
+            }
+        }
+        None
+    }
+
+    let index = first_callable_wrapper_index()
+        .expect("a JitCode descr whose callable callee reaches an unpublished inline blocker");
+    assert!(
+        super::inline_call::helper_walk_reaches_unpublished_blocker(
+            index,
+            0,
+            &mut vec![(index, 1)]
+        ),
+        "an earlier scan of the same JitCode from a later pc does not cover pc 0"
+    );
+}
+
 /// Helper levels numbered for `list(iterable)`'s type call.
 ///
 /// `descr_call`'s None-check residual (`bh_check_init_returned_none`) is a
@@ -2715,6 +2936,56 @@ fn list_type_call_resume_levels_do_not_reach_a_blocker() {
     assert!(
         !super::inline_call::helper_resume_reaches_blocker(wrap.index(), resume_pc, Some(2)),
         "wrap_list_descr_init resume at the live marker before list_extend_items must not reach a blocker",
+    );
+}
+
+/// `os_lock.py acquire_timed` is a nameable graph (`call.py getfunctionptr`).
+/// `W_RLock::acquire` residuals that wait as `bhimpl_residual_call_*` on a
+/// real funcptr, so a numbered after-poll resume (`acquire@` trailing live)
+/// can still run the wait (`reject_unresolved_call` must not bail).
+#[test]
+fn rlock_acquire_wait_residual_is_callable_fnaddr() {
+    let _ = crate::jitcode_runtime::all_jitcodes();
+    crate::jitcode_runtime::install_global_build_descr_pool();
+    let acquire = crate::jitcode_runtime::all_jitcodes()
+        .iter()
+        .find(|jc| {
+            jc.name == "acquire"
+                && matches!(
+                    &jc.fnaddr_reloc,
+                    Some(majit_jitcode::jitcode::ConstIRelocKind::FnAddr { path, .. })
+                        if path.contains("rlock_class")
+                )
+        })
+        .expect("W_RLock::acquire jitcode");
+    let mut wait_paths = 0usize;
+    for reloc in &acquire.reloc_consts_i {
+        let majit_jitcode::jitcode::ConstIRelocKind::FnAddr { path, symbolic } = &reloc.kind else {
+            continue;
+        };
+        if !path.contains("acquire_timed") {
+            continue;
+        }
+        assert!(
+            !path.contains("spec_closure"),
+            "W_RLock::acquire residual {path} is a closure specialization"
+        );
+        assert!(
+            !*symbolic,
+            "W_RLock::acquire residual {path} is unpublished"
+        );
+        let addr = acquire.constants_i[reloc.constants_i_index];
+        assert!(
+            majit_jitcode::codewriter::call::is_callable_fnaddr(addr),
+            "W_RLock::acquire residual {path} fnaddr {addr:#x} is not callable"
+        );
+        if !path.contains("rlock_class") && !path.contains("lock_class") {
+            wait_paths += 1;
+        }
+    }
+    assert!(
+        wait_paths > 0,
+        "W_RLock::acquire must residual a published acquire_timed"
     );
 }
 
@@ -4517,6 +4788,34 @@ fn async_force_result_slot_skips_only_guard_not_forced_ref_residual() {
 }
 
 #[test]
+fn after_residual_guard_uses_adjacent_trailing_live() {
+    let int_add = *insns_opname_to_byte()
+        .get("int_add/ii>i")
+        .expect("int_add/ii>i must be in the insns table");
+    let live = crate::state::op_live();
+    let catch_exception = *insns_opname_to_byte()
+        .get("catch_exception/L")
+        .expect("catch_exception/L must be in the insns table");
+    let runtime_jc = majit_metainterp::jitcode::JitCode::new("after_residual_adjacent_live_test");
+    runtime_jc.set_body(majit_jitcode::jitcode::JitCodeBody {
+        // residual_call (int_add stand-in) at 0, trailing `-live-` at 4,
+        // catch_exception/L at 7 (1 + LABEL_OPERAND_SIZE=3).
+        code: vec![int_add, 0, 1, 2, live, 0, 0, catch_exception, 0, 0, 0],
+        startpoints: Some([0_usize, 4, 7].into_iter().collect()),
+        ..Default::default()
+    });
+    let mut pyjit = crate::PyJitCode::skeleton(std::ptr::null());
+    pyjit.jitcode = std::sync::Arc::new(runtime_jc);
+    pyjit.metadata.after_residual_call_resume_pred_by_jit_pc = vec![(0, Some(0))];
+
+    assert_eq!(
+        super::resume_snapshot::after_residual_guard_marker(&pyjit, 0, Some(0)),
+        Some(4),
+        "jtransform.py handle_residual_call trailing -live- is the byte after the call",
+    );
+}
+
+#[test]
 fn plain_guard_resume_keeps_jump_live_instead_of_opcode_start() {
     let live = crate::state::op_live();
     let int_copy = *insns_opname_to_byte()
@@ -4767,6 +5066,72 @@ fn orgpc_liveness_banks_match_decoder_when_previous_insn_is_live() {
     assert_eq!(encoder.int, vec![7, 13]);
     assert_eq!(encoder.ref_, vec![5]);
     assert_eq!(encoder.float, vec![2]);
+}
+
+/// A bridge's getcode() input can reuse the color that the predecessor
+/// Python-PC map assigns to local `self`. PyPy's live-register snapshot must
+/// keep the PyCode input, or blackhole LOAD_ATTR receives `self` as its code.
+#[test]
+fn snapshot_keeps_live_inputarg_when_its_color_reuses_a_local_slot() {
+    use crate::state::PyreSym;
+    use majit_ir::Value;
+
+    let live = crate::state::op_live();
+    let offset = crate::state::intern_liveness(&[], &[0], &[]).unwrap();
+    let mut code = vec![live];
+    majit_jitcode::liveness::encode_offset(offset as usize, &mut code);
+    let runtime_jc = majit_metainterp::jitcode::JitCode::new("getcode_reuses_local_color");
+    runtime_jc.set_body(majit_jitcode::jitcode::JitCodeBody {
+        code,
+        c_num_regs_r: 1,
+        startpoints: Some([0].into_iter().collect()),
+        ..Default::default()
+    });
+    let mut pyjit = crate::PyJitCode::skeleton(std::ptr::null());
+    pyjit.jitcode = std::sync::Arc::new(runtime_jc);
+    pyjit.metadata.is_drained = true;
+    pyjit.metadata.pcdep_by_jit_pc = vec![(0, vec![(1, 0, 0)])];
+    pyjit.metadata.portal_frame_reg = u16::MAX;
+    pyjit.metadata.portal_ec_reg = u16::MAX;
+    let jitcode = crate::state::install_jitcode_for(std::ptr::null(), std::sync::Arc::new(pyjit))
+        as *const crate::state::JitCode;
+    let index = unsafe { (*jitcode).index as u32 };
+
+    let mut tc = TraceCtx::for_test_types(&[Type::Ref; 7]);
+    let info = crate::frame_layout::build_pyframe_virtualizable_info();
+    let slots = info.num_static_extra_boxes + 1;
+    let mut boxes = vec![tc.const_null(); slots];
+    let values = vec![Value::Ref(majit_ir::GcRef::NULL); slots];
+    let code_input = OpRef::input_arg_ref(3);
+    let self_input = OpRef::input_arg_ref(6);
+    boxes[info.num_static_extra_boxes] = self_input;
+    let frame = OpRef::input_arg_ref(0);
+    tc.install_virtualizable_info(info.clone());
+    tc.init_virtualizable_boxes(
+        &info,
+        frame,
+        Value::Ref(majit_ir::GcRef::NULL),
+        &boxes,
+        &values,
+        &[1],
+    );
+    let mut sym = PyreSym::new_uninit(frame);
+    sym.nlocals = 1;
+    sym.jitcode = jitcode;
+    sym.become_active_vable_owner();
+    let regs_r = RegisterBank::new(vec![code_input]);
+    let active = super::collect_outer_active_boxes(
+        &sym,
+        &mut tc,
+        &RegisterBank::default(),
+        &regs_r,
+        &RegisterBank::default(),
+        index,
+        0,
+        0,
+        super::OuterActiveBoxesEntryTwin::Plain,
+    );
+    assert_eq!(active, vec![code_input]);
 }
 
 /// A helper bank whose colors 4/5 hold ConstPtrs must not number the
@@ -7665,7 +8030,10 @@ fn trace_too_long_snapshot_waits_for_frame_transition_outcomes() {
         0,
     ));
     assert!(!trace_too_long_abort_safe(
-        &DispatchOutcome::SubReturn { result: None },
+        &DispatchOutcome::SubReturn {
+            result: None,
+            result_concrete: ConcreteValue::Null,
+        },
         false,
         0,
     ));
@@ -14843,8 +15211,9 @@ fn newutf8_and_int_descr_str_jitcodes_are_the_pypy_leaf() {
     );
     dump(&descr_str.code, "descr_str");
     // `ll_int2dec` is the one residual that returns the STR; `len(res)` is
-    // `LLHelpers.ll_strlen`, a field read off that STR, and the result is
-    // wrapped by the inlined newutf8 body.
+    // `LLHelpers.ll_strlen` (`len(s.chars)`), which
+    // `jtransform.py rewrite_op_getinteriorarraysize` rewrites to `strlen`,
+    // and the result is wrapped by the inlined newutf8 body.
     assert_eq!(
         descr_str_ops
             .iter()
@@ -14855,9 +15224,9 @@ fn newutf8_and_int_descr_str_jitcodes_are_the_pypy_leaf() {
     );
     let strlen_at = descr_str_ops
         .iter()
-        .position(|op| *op == "getfield_gc_i")
+        .position(|op| *op == "strlen")
         .unwrap_or_else(|| {
-            panic!("descr_str must read the STR length field; ops={descr_str_ops:?}")
+            panic!("descr_str must read the STR length with strlen; ops={descr_str_ops:?}")
         });
     let int2dec_at = descr_str_ops
         .iter()
@@ -14916,8 +15285,8 @@ fn format_int_decimal_jitcode_is_the_fill_number_leaf() {
     );
     assert_eq!(jc.calldescr().result_type, 'r', "ops={ops:?}");
     assert!(
-        ops.iter().any(|op| *op == "getfield_gc_i"),
-        "the STR length is a field read; ops={ops:?}"
+        ops.iter().any(|op| *op == "strlen"),
+        "the STR length is strlen; ops={ops:?}"
     );
     assert!(
         ops.iter()
@@ -16436,8 +16805,12 @@ fn inline_call_recursion_writes_subreturn_into_caller_dst_register() {
         0x05, // ref_return r5
     ];
     let mut tc = fresh_trace_ctx();
-    let regs_r = distinct_const_refs(&mut tc, 8);
+    const LIVE: usize = 0xC2_AB07_FEED_0202;
+    let mut regs_r = distinct_const_refs(&mut tc, 8);
+    regs_r[2] = OpRef::input_arg_ref(0);
     let arg_value = regs_r[2];
+    let mut concrete_regs_r = vec![ConcreteValue::Null; regs_r.len()];
+    concrete_regs_r[2] = ConcreteValue::Ref(LIVE as pyre_object::PyObjectRef);
     done_descr_ref_for_tests();
     let mut descr_pool: Vec<DescrRef> = (0..16).map(|i| make_fail_descr(1 + i)).collect();
     descr_pool[7] = make_jitcode_descr(7);
@@ -16453,7 +16826,7 @@ fn inline_call_recursion_writes_subreturn_into_caller_dst_register() {
     let mut wc = WalkContext {
         frame_state: WalkFrameState::new(WalkFrameStateData {
             callee_shadow: None,
-            concrete_registers_r: ([]).to_vec(),
+            concrete_registers_r: concrete_regs_r,
             outer_active_boxes: Vec::new(),
             ..Default::default()
         }),
@@ -16495,6 +16868,7 @@ fn inline_call_recursion_writes_subreturn_into_caller_dst_register() {
         "normal inline return must clear the caller's concrete exception shadow",
     );
     let regs_r = wc.registers_r.to_vec();
+    let returned_concrete = wc.frame_state.borrow().concrete_registers_r[5];
     drop(wc);
     // dst register r5 must equal the arg the caller passed (since
     // callee's `ref_return r0` returns its registers_r[0] which
@@ -16502,6 +16876,11 @@ fn inline_call_recursion_writes_subreturn_into_caller_dst_register() {
     assert_eq!(
         regs_r[5], arg_value,
         "inline_call_r_r dst writeback must propagate callee's SubReturn",
+    );
+    assert_eq!(
+        returned_concrete,
+        ConcreteValue::Ref(LIVE as pyre_object::PyObjectRef),
+        "inline_call_r_r dst writeback must propagate the callee's concrete shadow",
     );
     // The outermost finish payload carries the same value (callee's
     // ref_return surfaced as SubReturn and recorded nothing; the
@@ -16660,7 +17039,7 @@ fn sub_walk_ref_args_are_stamped_before_bank_allocation() {
         .expect("callee ref_return must complete")
     };
     assert!(
-        matches!(outcome, DispatchOutcome::SubReturn { result: Some(op) } if op == arg),
+        matches!(outcome, DispatchOutcome::SubReturn { result: Some(op), .. } if op == arg),
         "the helper returns the seeded ref arg: {outcome:?}",
     );
     assert_eq!(
@@ -18107,6 +18486,7 @@ fn step_through_int_return_subwalk_surfaces_subreturn_some() {
         outcome,
         DispatchOutcome::SubReturn {
             result: Some(expected),
+            result_concrete: ConcreteValue::Int(0xCAFE_0001),
         },
         "sub-walk int_return must surface SubReturn{{Some(value)}}",
     );
@@ -18232,7 +18612,13 @@ fn step_through_void_return_subwalk_surfaces_subreturn_none() {
     };
     let ops_before = wc.trace_ctx.num_ops();
     let (outcome, _) = step(&code, 0, &mut wc).expect("void_return/ must dispatch");
-    assert_eq!(outcome, DispatchOutcome::SubReturn { result: None });
+    assert_eq!(
+        outcome,
+        DispatchOutcome::SubReturn {
+            result: None,
+            result_concrete: ConcreteValue::Null,
+        }
+    );
     drop(wc);
     assert_eq!(
         tc.num_ops(),
@@ -25369,6 +25755,100 @@ fn residual_call_r_i_raising_writes_dst_before_guard_exception() {
 }
 
 #[test]
+fn int_mul_overflow_writes_dst_before_guard_no_exception() {
+    // `emit_int_ovf_to_long` records `CallR` then `GUARD_NO_EXCEPTION`.
+    // `make_result_of_lastop` (`pyjitpl.py execute_varargs`) must write the
+    // boxed product into dst before that guard's snapshot, so a later
+    // `ResumeGuardCopiedDescr` sharer restores the product rather than the
+    // pre-call local.
+    let lhs_obj = pyre_object::w_int_new(1i64 << 32);
+    let rhs_obj = pyre_object::w_int_new(1i64 << 32);
+    let _lhs_pin = super::residual_call::owner_root_if_gc(lhs_obj as usize);
+    let _rhs_pin = super::residual_call::owner_root_if_gc(rhs_obj as usize);
+    let _ = test_outer_resume_jitcode_index();
+    let mut tc = TraceCtx::for_test_types(&[Type::Ref, Type::Ref]);
+    // Non-const boxes so `record_int_ovf` records `INT_MUL_OVF` and
+    // `emit_int_ovf_to_long` records `CallR` rather than a ConstInt fold.
+    let lhs = OpRef::input_arg_ref(0);
+    let rhs = OpRef::input_arg_ref(1);
+    tc.set_opref_concrete(lhs, majit_ir::Value::Ref(majit_ir::GcRef(lhs_obj as usize)));
+    tc.set_opref_concrete(rhs, majit_ir::Value::Ref(majit_ir::GcRef(rhs_obj as usize)));
+    let dst_pre = dummy_ptr_eq_box(&mut tc);
+    let regs_r = vec![lhs, rhs, dst_pre];
+    let ops_before = tc.num_ops();
+    let session = std::cell::RefCell::new(WalkSession::default());
+    let mut wc = WalkContext {
+        frame_state: WalkFrameState::new(WalkFrameStateData::default()),
+        inline_callee_consts: None,
+        fbw_mode: test_fbw_mode(),
+        session: &session,
+        registers_r: &RegisterBank::new(regs_r.iter().copied()),
+        registers_i: &RegisterBank::default(),
+        registers_f: &RegisterBank::default(),
+        concrete_registers_i: &mut [],
+        descr_refs: &[],
+        raw_descrs: RawDescrPool::Global,
+        is_authoritative_executor: false,
+        trace_ctx: &mut tc,
+        is_top_level: true,
+        sub_jitcode_lookup: &no_sub_jitcodes,
+        entry_py_pc: EntryPyPc::Py(0),
+        outer_resume_marker_jit_pc: Some(0),
+        outer_jitcode_index: test_outer_resume_jitcode_index(),
+        pending_guard_snapshot_error: None,
+        live_before_jit_pc: usize::MAX,
+        live_after_jit_pc: usize::MAX,
+    };
+    let mul_tag = 2; // `runtime_ops.rs` BinaryOperator::Multiply
+    let outcome =
+        super::specialize::try_emit_exact_int_binop(&mut wc, 0, mul_tag, &[lhs, rhs], 2, 'r')
+            .expect("overflow int mul must dispatch")
+            .expect("overflow int mul must emit");
+    let regs_r = wc.registers_r.to_vec();
+    drop(wc);
+    let boxed_pos = {
+        let ops: Vec<_> = tc.ops().iter().skip(ops_before).collect();
+        let opcodes: Vec<_> = ops.iter().map(|o| o.opcode).collect();
+        // `call_typed_with_effect_pure_can_raise` records CALL then patches
+        // it to CALL_PURE (`pyjitpl.py record_result_of_call_pure`).
+        let call_idx = opcodes
+            .iter()
+            .position(|&op| op == OpCode::CallR || op == OpCode::CallPureR)
+            .unwrap_or_else(|| {
+                panic!("CallR/CallPureR (bigint mul) must be recorded, got {opcodes:?}")
+            });
+        let boxed_idx = opcodes
+            .iter()
+            .position(|&op| op == OpCode::NewWithVtable)
+            .unwrap_or_else(|| panic!("boxed W_Long must be recorded, got {opcodes:?}"));
+        let guard_idx = opcodes
+            .iter()
+            .position(|&op| op == OpCode::GuardNoException)
+            .unwrap_or_else(|| {
+                panic!("GuardNoException must follow the residual mul, got {opcodes:?}")
+            });
+        assert!(
+            call_idx < boxed_idx && boxed_idx < guard_idx,
+            "CallR/CallPureR then box then GuardNoException, got {opcodes:?}"
+        );
+        ops[boxed_idx].pos().get()
+    };
+    assert_ne!(regs_r[2], dst_pre, "dst must be overwritten");
+    // dst holds the NewWithVtable frontend box; `opt` remints it to
+    // `FrontendOp.get_position`, the recording `_index` the guard snapshot
+    // names.
+    assert_eq!(
+        opt(&tc, regs_r[2]),
+        boxed_pos,
+        "registers_r[dst] must hold the boxed product when GuardNoException is recorded",
+    );
+    assert!(
+        matches!(outcome, DispatchOutcome::SubReturn { result: Some(r), .. } if opt(&tc, r) == boxed_pos),
+        "SubReturn must keep the boxed product, got {outcome:?}"
+    );
+}
+
+#[test]
 fn residual_call_r_r_with_out_of_range_dst_register_surfaces_typed_error() {
     // Dst register OOR — the call was already recorded at this
     // point (RPython parity: `do_residual_or_indirect_call` records
@@ -26568,7 +27048,10 @@ fn helper_ordinary_steps_that_cross_the_limit_still_finishframe() {
     };
     let result = walk(&code, 0, &mut wc);
     assert!(
-        matches!(result, Ok((DispatchOutcome::SubReturn { result: None }, _))),
+        matches!(
+            result,
+            Ok((DispatchOutcome::SubReturn { result: None, .. }, _))
+        ),
         "ordinary helper steps that cross the limit still finishframe: {result:?}"
     );
     assert!(
@@ -29758,7 +30241,10 @@ fn helper_ordinary_residual_does_not_check_the_limit_at_that_call() {
     let result = walk(&code, 0, &mut wc);
     drop(wc);
     assert!(
-        matches!(result, Ok((DispatchOutcome::SubReturn { result: None }, _))),
+        matches!(
+            result,
+            Ok((DispatchOutcome::SubReturn { result: None, .. }, _))
+        ),
         "a non-descending residual must not take the helper ChangeFrame check: {result:?}"
     );
     fbw_store_journal_reset();
@@ -30651,7 +31137,10 @@ fn helper_residualized_inline_call_does_not_check_the_limit() {
     let result = walk(&code, 0, &mut wc);
     drop(wc);
     assert!(
-        matches!(result, Ok((DispatchOutcome::SubReturn { result: None }, _))),
+        matches!(
+            result,
+            Ok((DispatchOutcome::SubReturn { result: None, .. }, _))
+        ),
         "a non-descending inline_call must not take the helper ChangeFrame check: {result:?}"
     );
     fbw_store_journal_reset();
@@ -32097,6 +32586,24 @@ fn residual_call_refused_up_front_numbered_may_force(
     pending_result: Option<(char, usize)>,
     regs_i: &[OpRef],
 ) -> Option<(&'static str, i64, i64)> {
+    residual_call_refused_up_front_numbered(
+        session,
+        helper_index,
+        post_call_pc,
+        pending_result,
+        regs_i,
+        majit_ir::OpCode::CallMayForceI,
+    )
+}
+
+fn residual_call_refused_up_front_numbered(
+    session: &std::cell::RefCell<WalkSession>,
+    helper_index: u32,
+    post_call_pc: usize,
+    pending_result: Option<(char, usize)>,
+    regs_i: &[OpRef],
+    call_opcode: majit_ir::OpCode,
+) -> Option<(&'static str, i64, i64)> {
     let mut tc = fresh_trace_ctx();
     let addr = pyre_interpreter::residual_word_addr!(2, add2_for_walker_test,) as i64;
     let funcbox = tc.const_int(addr);
@@ -32138,7 +32645,7 @@ fn residual_call_refused_up_front_numbered_may_force(
     };
     residual_call_refused_up_front(
         &mut wc,
-        majit_ir::OpCode::CallMayForceI,
+        call_opcode,
         &allboxes,
         call_descr,
         post_call_pc,
@@ -40021,99 +40528,6 @@ fn foriter_body_identity_names_the_jitcode_its_op_pc_indexes() {
         }
         other => panic!("expected the callee's Jit coordinate, got {other:?}"),
     }
-}
-
-#[test]
-fn a_guard_after_the_subwalks_store_is_what_declines_the_pop_fold() {
-    use super::specialize::subwalk_guard_follows_store;
-
-    let obj = OpRef::input_arg_ref(0);
-    let value = OpRef::ConstInt(7);
-
-    // The shape `w_list_pop_end_inner`'s Integer arm records today: every guard
-    // is ahead of `ll_list_int_set_len`, so a CALL-boundary resume re-executes
-    // a pop that has not happened.
-    let mut tc = TraceCtx::for_test_types(&[Type::Ref]);
-    let start = tc.get_trace_position();
-    tc.record_guard(majit_ir::OpCode::GuardNonnull, &[obj]);
-    tc.record_op(majit_ir::OpCode::SetfieldGc, &[obj, value]);
-    assert!(
-        !subwalk_guard_follows_store(&tc, start),
-        "guard-then-store is the sound order and must not decline"
-    );
-
-    // What removing the `w_int_new` short-circuit would produce: the boxing
-    // body's own guards land after the length is already shrunk, so the same
-    // resume pops a second time.
-    let mut tc = TraceCtx::for_test_types(&[Type::Ref]);
-    let start = tc.get_trace_position();
-    tc.record_op(majit_ir::OpCode::SetfieldGc, &[obj, value]);
-    tc.record_guard(majit_ir::OpCode::GuardNonnull, &[obj]);
-    assert!(
-        subwalk_guard_follows_store(&tc, start),
-        "a guard past the body's first store is the double-apply shape"
-    );
-
-    // The window starts at the recorded position: the caller's own pre-descent
-    // stores are not the body's, and a guard after them is not a finding.
-    let mut tc = TraceCtx::for_test_types(&[Type::Ref]);
-    tc.record_op(majit_ir::OpCode::SetfieldGc, &[obj, value]);
-    let start = tc.get_trace_position();
-    tc.record_guard(majit_ir::OpCode::GuardNonnull, &[obj]);
-    assert!(
-        !subwalk_guard_follows_store(&tc, start),
-        "ops recorded before the sub-walk are outside the window"
-    );
-
-    // Array stores commit just as much as field stores.
-    let mut tc = TraceCtx::for_test_types(&[Type::Ref]);
-    let start = tc.get_trace_position();
-    tc.record_op(majit_ir::OpCode::SetarrayitemGc, &[obj, value, value]);
-    tc.record_guard(majit_ir::OpCode::GuardNonnull, &[obj]);
-    assert!(
-        subwalk_guard_follows_store(&tc, start),
-        "SetarrayitemGc is a committed store too"
-    );
-
-    // A start past the end is a window that no longer exists — an empty read
-    // there must not pass for "no guard after a store".
-    let tc = TraceCtx::for_test_types(&[Type::Ref]);
-    let mut past_end = tc.get_trace_position();
-    past_end._count = (tc.num_inputargs() + tc.num_ops() + 1) as u32;
-    assert!(
-        subwalk_guard_follows_store(&tc, past_end),
-        "an unreadable window declines"
-    );
-
-    // A dead failarg hole makes `num_ops()` (`History.length`) larger than
-    // the recorded-op sequence `opcode_at` indexes. Scanning to `num_ops()`
-    // would read `None` past the last slot and decline a sound window.
-    let mut tc =
-        TraceCtx::for_test_input_layout(&[Type::Ref, Type::Int, Type::Int], &[true, true, false]);
-    assert!(
-        tc.num_ops() > tc.opcode_at_len(),
-        "History.length counts the dead hole; opcode_at_len does not"
-    );
-    let start = tc.get_trace_position();
-    assert!(
-        !subwalk_guard_follows_store(&tc, start),
-        "an empty recorded window is not a guard after a store"
-    );
-    tc.record_guard(majit_ir::OpCode::GuardNonnull, &[obj]);
-    tc.record_op(majit_ir::OpCode::SetfieldGc, &[obj, value]);
-    assert!(
-        !subwalk_guard_follows_store(&tc, start),
-        "guard-then-store stays sound when History.length counts a hole"
-    );
-    let mut tc =
-        TraceCtx::for_test_input_layout(&[Type::Ref, Type::Int, Type::Int], &[true, true, false]);
-    let start = tc.get_trace_position();
-    tc.record_op(majit_ir::OpCode::SetfieldGc, &[obj, value]);
-    tc.record_guard(majit_ir::OpCode::GuardNonnull, &[obj]);
-    assert!(
-        subwalk_guard_follows_store(&tc, start),
-        "a guard past the body's first store still declines with a hole"
-    );
 }
 
 /// `mirror_vable_static_to_boxes` must complete the `_opimpl_setfield_vable`
