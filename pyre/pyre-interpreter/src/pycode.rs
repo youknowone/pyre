@@ -598,7 +598,9 @@ pub const _immutable_fields_Signature: &str =
     "co_nlocals",
     "co_stacksize",
     "co_nfreevars",
-    "co_flags"
+    "co_flags",
+    "co_firstlineno_raw",
+    "w_filename"
 )]
 pub struct PyCode {
     pub ob_header: PyObject,

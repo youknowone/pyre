@@ -9,7 +9,11 @@ use pyre_macros::pyre_class;
 // PyPy: pypy/interpreter/function.py Method
 
 /// Python bound method wrapper.
+///
+/// `_Method._immutable_fields_ = ['w_function', 'w_instance']`; pyre's
+/// `w_self` is that `w_instance` slot.
 #[pyre_class("method", type_id = 16, static_name = "METHOD", weakrefable)]
+#[majit_macros::jit_immutable_fields("w_function", "w_self")]
 pub struct Method {
     pub w_function: PyObjectRef,
     pub w_self: PyObjectRef,

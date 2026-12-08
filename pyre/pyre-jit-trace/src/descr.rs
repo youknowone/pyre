@@ -1937,7 +1937,7 @@ static W_BOOL_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
             BOOL_INTVAL_OFFSET,
             8,
             Type::Int,
-            false,
+            true,
             true,
             false,
         )],
@@ -2619,7 +2619,7 @@ static W_ZIP_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
                 std::mem::size_of::<bool>(),
                 Type::Int,
                 false,
-                false,
+                true,
                 false,
             ),
             (
@@ -2658,7 +2658,7 @@ static RANGE_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
                 WORD,
                 Type::Ref,
                 false,
-                true,
+                false,
                 false,
             ),
             (
@@ -2667,7 +2667,7 @@ static RANGE_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
                 WORD,
                 Type::Ref,
                 false,
-                true,
+                false,
                 false,
             ),
             (
@@ -2676,7 +2676,7 @@ static RANGE_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
                 WORD,
                 Type::Ref,
                 false,
-                true,
+                false,
                 false,
             ),
             (
@@ -2685,7 +2685,7 @@ static RANGE_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
                 WORD,
                 Type::Ref,
                 false,
-                true,
+                false,
                 false,
             ),
             (
@@ -3161,7 +3161,7 @@ static W_DICT_VIEW_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|
                 std::mem::size_of::<pyre_object::dictmultiobject::DictViewKind>(),
                 Type::Int,
                 false,
-                true,
+                false,
                 false,
             ),
             (
@@ -3170,7 +3170,7 @@ static W_DICT_VIEW_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|
                 WORD,
                 Type::Ref,
                 false,
-                true,
+                false,
                 false,
             ),
             (
@@ -5920,7 +5920,7 @@ static DICT_STRATEGY_REF_DESCR_GROUP: LazyLock<majit_ir::descr::SimpleDescrGroup
                 Type::Int,
                 true,
                 false,
-                ArrayFlag::Signed,
+                ArrayFlag::Unsigned,
                 0,
             ),
             field(

@@ -229,6 +229,7 @@ pub fn dummy_family_payload_addr() -> i64 {
 /// Layout: `[ob_type: *const PyType | contents: PyObjectRef | family]`
 /// `contents` is `PY_NULL` when the cell is empty.
 #[pyre_class("cell", type_id = 15, static_name = "CELL")]
+#[majit_macros::jit_immutable_fields("family")]
 pub struct Cell {
     pub contents: PyObjectRef,
     /// nestedscope.py `Cell` `_immutable_fields_ = ['family']` — the
