@@ -11867,6 +11867,7 @@ fn lower_unstructured_with_static_addrs_and_attrs(
             || residual_slice_iter_next
             || skip_rewritten > 0
             || !lo.checked_arith_call_results.is_empty()
+            || !lo.vec_pop_call_results.is_empty()
             || !lo.result_try_sites.is_empty()
             || !lo.disc_combinator_sites.is_empty()
             || !lo.slice_index_rangefrom_sites.is_empty()
@@ -12205,6 +12206,22 @@ fn lower_unstructured_with_static_addrs_and_attrs(
                 &lo.checked_arith_uint_sites,
             )
         };
+        // The vec-pop rewrite (`front::vec_pop`) runs on the same
+        // simplified graph as the checked-arith / `next`-diamond rewrites:
+        // the Option discriminant switch's default→Abort arm must be
+        // pruned first.  It is fail-safe — a non-diamond `Option` match is
+        // left as the residual call — so it runs over every recorded site
+        // and reports how many it actually rewrote.  Only an actual
+        // rewrite detaches the discriminant switch's block, so the
+        // unreachable-block sweep is gated on that count.
+        let vec_pop_rewritten = if lo.vec_pop_call_results.is_empty() {
+            0
+        } else {
+            crate::front::vec_pop::rewire_vec_pop_call_sites(
+                &mut lo.graph,
+                &lo.vec_pop_call_results,
+            )
+        };
         // `rewire_checked_arith_ok_or_else` rebuilds `Result::Ok(sum)` /
         // `Result::Err(closure())` shells on the two edges it fuses, and it
         // runs after the callee rule above.  A scoped callee whose return WAS
@@ -12444,6 +12461,7 @@ fn lower_unstructured_with_static_addrs_and_attrs(
             || result_map_err_rewritten > 0
             || next_rewritten > 0
             || checked_arith_rewritten.total > 0
+            || vec_pop_rewritten > 0
             || checked_arith_uint_rewritten > 0
             || from_size_align_call_rewritten > 0
             || from_size_align_rewritten > 0

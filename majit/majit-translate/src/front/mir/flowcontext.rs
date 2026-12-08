@@ -682,6 +682,12 @@ pub(in crate::front::mir) struct Lowering<'a> {
     /// (`front::checked_arith`) that runs after the body lowering
     /// completes, rewriting each into an `*_ovf` op + OverflowError edge.
     pub(in crate::front::mir) checked_arith_call_results: Vec<Variable>,
+    /// List-family `Vec::pop()` call results (`Option<T>`-typed) recorded
+    /// for the vec-pop rewiring pass (`front::vec_pop`) that runs after
+    /// the body lowering completes, rewriting each residual into a raising
+    /// `[__vec_pop]` marker + IndexError edge (`rlist.py`
+    /// `rtype_method_pop` / `ll_pop_default`).
+    pub(in crate::front::mir) vec_pop_call_results: Vec<Variable>,
     /// `Option::ok_or_else` continuations that may directly consume one of
     /// the signed checked-arith results above.  Type-owned closure/Result
     /// metadata is captured here so `front::checked_arith` can fuse that
@@ -2672,6 +2678,7 @@ impl<'a> Lowering<'a> {
             iterator_find_sites: Vec::new(),
             iterator_position_sites: Vec::new(),
             checked_arith_call_results: Vec::new(),
+            vec_pop_call_results: Vec::new(),
             checked_arith_ok_or_else_sites: Vec::new(),
             checked_arith_uint_sites: Vec::new(),
             tagged_pair_aggregate_sites: Vec::new(),
