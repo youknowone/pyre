@@ -315,8 +315,8 @@ pub fn w_staticmethod_new(func: PyObjectRef) -> PyObjectRef {
                     ob: header,
                     w_function: func,
                     w_dict: PY_NULL,
-                    mutate_w_function: crate::quasiimmut::null_mutate_word(),
-                    mutate_w_function_lock: crate::quasiimmut::null_mutate_lock(),
+                    mutate_w_function: crate::quasiimmut::NULL_MUTATE_WORD,
+                    mutate_w_function_lock: crate::quasiimmut::NULL_MUTATE_LOCK,
                 },
             );
         }
@@ -330,8 +330,8 @@ pub fn w_staticmethod_new(func: PyObjectRef) -> PyObjectRef {
         ob: header,
         w_function: func,
         w_dict: PY_NULL,
-        mutate_w_function: crate::quasiimmut::null_mutate_word(),
-        mutate_w_function_lock: crate::quasiimmut::null_mutate_lock(),
+        mutate_w_function: crate::quasiimmut::NULL_MUTATE_WORD,
+        mutate_w_function_lock: crate::quasiimmut::NULL_MUTATE_LOCK,
     })
 }
 
@@ -588,8 +588,8 @@ pub fn w_classmethod_new(func: PyObjectRef) -> PyObjectRef {
                     ob: header,
                     w_function: func,
                     w_dict: PY_NULL,
-                    mutate_w_function: crate::quasiimmut::null_mutate_word(),
-                    mutate_w_function_lock: crate::quasiimmut::null_mutate_lock(),
+                    mutate_w_function: crate::quasiimmut::NULL_MUTATE_WORD,
+                    mutate_w_function_lock: crate::quasiimmut::NULL_MUTATE_LOCK,
                 },
             );
         }
@@ -603,8 +603,8 @@ pub fn w_classmethod_new(func: PyObjectRef) -> PyObjectRef {
         ob: header,
         w_function: func,
         w_dict: PY_NULL,
-        mutate_w_function: crate::quasiimmut::null_mutate_word(),
-        mutate_w_function_lock: crate::quasiimmut::null_mutate_lock(),
+        mutate_w_function: crate::quasiimmut::NULL_MUTATE_WORD,
+        mutate_w_function_lock: crate::quasiimmut::NULL_MUTATE_LOCK,
     })
 }
 

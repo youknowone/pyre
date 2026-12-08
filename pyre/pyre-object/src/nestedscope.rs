@@ -6,7 +6,7 @@
 
 use crate::lltype::{GcType, TypeIdCell};
 use crate::pyobject::*;
-use crate::quasiimmut::{QuasiImmut, QuasiImmutLock, null_mutate_lock, null_mutate_word};
+use crate::quasiimmut::{NULL_MUTATE_LOCK, NULL_MUTATE_WORD, QuasiImmut, QuasiImmutLock};
 use pyre_macros::pyre_class;
 use std::sync::Arc;
 
@@ -137,8 +137,8 @@ impl CellFamily {
         Self {
             name,
             ever_mutated: std::cell::Cell::new(false),
-            mutate_ever_mutated: null_mutate_word(),
-            mutate_ever_mutated_lock: null_mutate_lock(),
+            mutate_ever_mutated: NULL_MUTATE_WORD,
+            mutate_ever_mutated_lock: NULL_MUTATE_LOCK,
         }
     }
 
