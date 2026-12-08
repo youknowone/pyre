@@ -7334,25 +7334,6 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
     // `String` argument is a three-word aggregate with no one-word
     // residual-call ABI.
 
-    // `blackhole.py bhimpl_inline_call_r`: the translated receiver is the
-    // carrier word. The native Rust method takes a reference to its handle,
-    // so publish the carrier-ABI entry under both method spellings.
-    cpa1!(
-        &mut entries,
-        "pyre_interpreter::error::PyError::to_exc_object",
-        "pyre_interpreter::PyError::to_exc_object",
-        crate::error::to_exc_object_method_jit_abi,
-    );
-    // `OperationError.normalize_exception` returns a W or raises. Its
-    // JitCode carries no Rust Result aggregate across
-    // `blackhole.py bhimpl_inline_call_r`.
-    cpa2!(
-        &mut entries,
-        "pyre_interpreter::error::PyError::normalize_exception",
-        "pyre_interpreter::PyError::normalize_exception",
-        crate::error::normalize_exception_method_jit_abi,
-    );
-
     // RPython convention (cross-reference `support.py:255-271` for
     // the C-trunc helpers, `rint.py:398/495` for the Python-floor
     // ones) is to keep the two semantic flavours under DISTINCT
