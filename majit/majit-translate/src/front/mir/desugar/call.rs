@@ -11025,7 +11025,7 @@ impl<'a> Lowering<'a> {
             let Some(fd) = self.llbc.fn_by_id(id) else {
                 return Vec::new();
             };
-            if fun_decl_is_residual(self.llbc, fd, self.dont_look_inside) {
+            if fun_decl_is_residual(self.llbc, fd, self.dont_look_inside, self.struct_fields) {
                 return Vec::new();
             }
             fds.push(fd);

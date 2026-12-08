@@ -8212,6 +8212,7 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
         saved_pos,
         fbw_executed_effect_count(),
         fbw_unjournaled_counts(),
+        ctx.session.borrow().crossed_inline_subwalk,
     );
     let array_descr = crate::state::pyobject_gcarray_descr();
     let scope_len_op = ctx.trace_ctx.const_int(nlocals as i64);

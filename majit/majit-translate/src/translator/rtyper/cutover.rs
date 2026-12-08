@@ -6594,6 +6594,7 @@ const RUNTIME_RESIDUAL_EXTERNALS: &[(&[&str], &[&str], Option<&[LowLevelType]>, 
     (
         &["majit_gc", "gc_owns_object_hook_installed"],
         &[],
+        Some(&[]),
         LowLevelType::Bool,
     ),
     // `OnceLock<fn(...)>` for the `sys.exc_info` JIT-direct helper.
