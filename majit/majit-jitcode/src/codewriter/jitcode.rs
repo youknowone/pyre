@@ -2376,15 +2376,23 @@ impl BhFieldSpec {
         }
     }
 
-    /// The `get_field_descr` arguments this serialized row stands for.
-    /// Valid only for a row already known to be local: a nonzero
-    /// `declaring_struct_key` is the nested STRUCT `all_fielddescrs` passed
-    /// to `get_field_descr`, and must be resolved before this conversion.
-    pub fn simple_field_spec(&self) -> majit_ir::descr::SimpleFieldDescrSpec {
-        debug_assert_eq!(
-            self.declaring_struct_key, 0,
-            "simple_field_spec is a local-row conversion; a parent key must be routed first"
-        );
+    /// STRUCT key this packed row interned under (`descr.py` `get_field_descr`).
+    ///
+    /// A nonzero `declaring_struct_key` is that nested STRUCT; 0 is the
+    /// enclosing size record's `type_id`.
+    pub fn packed_struct_key(&self, size_type_id: u64) -> u64 {
+        if self.declaring_struct_key != 0 {
+            self.declaring_struct_key
+        } else {
+            size_type_id
+        }
+    }
+
+    /// Geometry of this row as a `SimpleFieldDescrSpec`.
+    ///
+    /// Does not check `declaring_struct_key`. A parented row must be interned
+    /// under [`Self::packed_struct_key`] rather than treated as a local spec.
+    pub fn field_descr_spec(&self) -> majit_ir::descr::SimpleFieldDescrSpec {
         majit_ir::descr::SimpleFieldDescrSpec {
             index: self.index,
             field_key: self.field_key().to_string(),
@@ -2404,6 +2412,18 @@ impl BhFieldSpec {
             load_is_acquire: self.load_is_acquire,
             store_is_release: self.store_is_release,
         }
+    }
+
+    /// The `get_field_descr` arguments this serialized row stands for.
+    /// Valid only for a row already known to be local: a nonzero
+    /// `declaring_struct_key` is the nested STRUCT `all_fielddescrs` passed
+    /// to `get_field_descr`, and must be resolved before this conversion.
+    pub fn simple_field_spec(&self) -> majit_ir::descr::SimpleFieldDescrSpec {
+        debug_assert_eq!(
+            self.declaring_struct_key, 0,
+            "simple_field_spec is a local-row conversion; a parent key must be routed first"
+        );
+        self.field_descr_spec()
     }
 
     /// Whether two serialized field rows describe the same PyPy
@@ -2867,6 +2887,44 @@ pub struct StaticParentField {
     pub is_class_word: Option<bool>,
     pub load_is_acquire: bool,
     pub store_is_release: bool,
+}
+
+impl StaticParentField {
+    /// STRUCT key this packed row interned under (`descr.py` `get_field_descr`).
+    pub fn packed_struct_key(&self, size_type_id: u64) -> u64 {
+        if self.declaring_struct_key != 0 {
+            self.declaring_struct_key
+        } else {
+            size_type_id
+        }
+    }
+
+    /// Geometry of this row as a `SimpleFieldDescrSpec`.
+    ///
+    /// A parented row must be interned under [`Self::packed_struct_key`].
+    pub fn field_descr_spec(&self) -> majit_ir::descr::SimpleFieldDescrSpec {
+        let field_key = if self.field_key.is_empty() {
+            self.name.rsplit('.').next().unwrap_or(self.name)
+        } else {
+            self.field_key
+        };
+        majit_ir::descr::SimpleFieldDescrSpec {
+            index: self.index,
+            field_key: field_key.to_string(),
+            is_class_word: self.is_class_word,
+            name: self.name.to_string(),
+            offset: self.offset,
+            field_size: self.field_size,
+            field_type: self.field_type,
+            is_immutable: self.is_immutable,
+            is_quasi_immutable: self.is_quasi_immutable,
+            flag: self.field_flag,
+            virtualizable: false,
+            index_in_parent: self.index_in_parent,
+            load_is_acquire: self.load_is_acquire,
+            store_is_release: self.store_is_release,
+        }
+    }
 }
 
 fn push_u32(out: &mut Vec<u8>, value: u32) {

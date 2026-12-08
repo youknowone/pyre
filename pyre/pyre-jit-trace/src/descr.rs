@@ -15167,6 +15167,274 @@ mod tests {
         assert!(std::sync::Arc::ptr_eq(&found, &leftover_ref));
     }
 
+    fn g9s3_int_field(
+        key: &str,
+        declaring: u64,
+        offset: usize,
+        index: usize,
+        name: &str,
+    ) -> majit_jitcode::jitcode::BhFieldSpec {
+        use majit_ir::descr::ArrayFlag;
+        majit_jitcode::jitcode::BhFieldSpec {
+            index: index as u32,
+            field_key: key.into(),
+            declaring_struct_key: declaring,
+            name: name.into(),
+            offset,
+            field_size: 8,
+            field_type: Type::Int,
+            field_flag: ArrayFlag::Signed,
+            is_field_signed: true,
+            is_immutable: false,
+            is_quasi_immutable: false,
+            index_in_parent: index,
+            is_class_word: Some(false),
+            load_is_acquire: false,
+            store_is_release: false,
+        }
+    }
+
+    fn g9s3_size(
+        owner: &str,
+        type_id: u64,
+        size: usize,
+        fields: Vec<majit_jitcode::jitcode::BhFieldSpec>,
+    ) -> majit_jitcode::jitcode::BhSizeSpec {
+        majit_jitcode::jitcode::BhSizeSpec {
+            size,
+            type_id,
+            vtable: 0,
+            owner: owner.into(),
+            is_gc_managed: false,
+            headerless: true,
+            is_immutable: false,
+            all_fielddescrs: fields,
+        }
+    }
+
+    fn g9s3_cached(
+        key: u64,
+        name: &str,
+    ) -> Option<std::sync::Arc<majit_ir::descr::SimpleFieldDescr>> {
+        majit_ir::descr::gc_cache()
+            .lock()
+            ._cache_field
+            .get(&majit_ir::descr::LLType::Struct(key))
+            .and_then(|inner| inner.get(name))
+            .cloned()
+    }
+
+    fn g9s3_assert_parent_child_cache(parent_id: u64, child_id: u64) {
+        let parent_x = g9s3_cached(parent_id, "x").expect("Parent.x interned");
+        assert!(
+            g9s3_cached(child_id, "x").is_none(),
+            "Child must not intern x"
+        );
+        assert!(
+            g9s3_cached(child_id, "base.x").is_none(),
+            "Child must not intern base.x"
+        );
+        let child_y = g9s3_cached(child_id, "y").expect("Child.y interned");
+        let child_size = majit_ir::descr::gc_cache()
+            .lock()
+            ._cache_size
+            .get(&majit_ir::descr::LLType::Struct(child_id))
+            .cloned()
+            .expect("Child SizeDescr");
+        let listed = child_size
+            .as_size_descr()
+            .expect("SizeDescr")
+            .all_fielddescrs();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].offset(), 0);
+        assert_eq!(listed[0].index_in_parent(), 0);
+        assert_eq!(listed[1].offset(), 8);
+        assert_eq!(listed[1].index_in_parent(), 1);
+        let parent_x_dyn: Arc<dyn FieldDescr> = parent_x;
+        let child_y_dyn: Arc<dyn FieldDescr> = child_y;
+        assert!(std::sync::Arc::ptr_eq(&listed[0], &parent_x_dyn));
+        assert!(std::sync::Arc::ptr_eq(&listed[1], &child_y_dyn));
+    }
+
+    /// Kind-0 publication interned a packed `(Parent, x)` under Parent and
+    /// listed that Arc first on Child (`get_field_descr`).
+    #[test]
+    fn g9s3_kind0_parent_owned_row_shares_parent_arc() {
+        let parent_id = majit_ir::descr::path_hash("g9s3_k0_Parent");
+        let child_id = majit_ir::descr::path_hash("g9s3_k0_Child");
+        let parent = g9s3_size(
+            "g9s3_k0_Parent",
+            parent_id,
+            8,
+            vec![g9s3_int_field("x", 0, 0, 0, "g9s3_k0_Parent.x")],
+        );
+        let child = g9s3_size(
+            "g9s3_k0_Child",
+            child_id,
+            16,
+            vec![
+                g9s3_int_field("x", parent_id, 0, 0, "g9s3_k0_Parent.x"),
+                g9s3_int_field("y", 0, 8, 1, "g9s3_k0_Child.y"),
+            ],
+        );
+        publish_kind0_parent_layout(parent);
+        publish_kind0_parent_layout(child);
+        g9s3_assert_parent_child_cache(parent_id, child_id);
+    }
+
+    /// Static borrowed publication keeps `declaring_struct_key` and interned
+    /// the inherited row under Parent.
+    #[test]
+    fn g9s3_borrowed_parent_owned_row_shares_parent_arc() {
+        use majit_ir::descr::ArrayFlag;
+        use majit_jitcode::jitcode::{StaticParentField, StaticParentLayout};
+
+        let parent_id = majit_ir::descr::path_hash("g9s3_br_Parent");
+        let child_id = majit_ir::descr::path_hash("g9s3_br_Child");
+        let static_field = |key, declaring, offset, index, name| StaticParentField {
+            index: index as u32,
+            name,
+            field_key: key,
+            declaring_struct_key: declaring,
+            offset,
+            field_size: 8,
+            field_type: Type::Int,
+            field_flag: ArrayFlag::Signed,
+            is_field_signed: true,
+            is_immutable: false,
+            is_quasi_immutable: false,
+            index_in_parent: index,
+            is_class_word: Some(false),
+            load_is_acquire: false,
+            store_is_release: false,
+        };
+        publish_borrowed_parent_layout(StaticParentLayout {
+            size: 8,
+            type_id: parent_id,
+            vtable: 0,
+            is_gc_managed: false,
+            headerless: true,
+            is_immutable: false,
+            owner: "g9s3_br_Parent",
+            fields: vec![static_field("x", 0, 0, 0, "g9s3_br_Parent.x")],
+        });
+        publish_borrowed_parent_layout(StaticParentLayout {
+            size: 16,
+            type_id: child_id,
+            vtable: 0,
+            is_gc_managed: false,
+            headerless: true,
+            is_immutable: false,
+            owner: "g9s3_br_Child",
+            fields: vec![
+                static_field("x", parent_id, 0, 0, "g9s3_br_Parent.x"),
+                static_field("y", 0, 8, 1, "g9s3_br_Child.y"),
+            ],
+        });
+        g9s3_assert_parent_child_cache(parent_id, child_id);
+    }
+
+    /// Owned Size decode and `field_descr_from_bh_field` share Parent's Arc.
+    #[test]
+    fn g9s3_owned_decode_and_field_descr_from_bh_field_share_parent_arc() {
+        use majit_jitcode::jitcode::BhDescr;
+
+        let parent_id = majit_ir::descr::path_hash("g9s3_ow_Parent");
+        let child_id = majit_ir::descr::path_hash("g9s3_ow_Child");
+        let parent = g9s3_size(
+            "g9s3_ow_Parent",
+            parent_id,
+            8,
+            vec![g9s3_int_field("x", 0, 0, 0, "g9s3_ow_Parent.x")],
+        );
+        let child = g9s3_size(
+            "g9s3_ow_Child",
+            child_id,
+            16,
+            vec![
+                g9s3_int_field("x", parent_id, 0, 0, "g9s3_ow_Parent.x"),
+                g9s3_int_field("y", 0, 8, 1, "g9s3_ow_Child.y"),
+            ],
+        );
+        let parent_size = make_descr_from_bh(&BhDescr::Size {
+            size: parent.size,
+            type_id: parent.type_id,
+            vtable: parent.vtable,
+            owner: parent.owner.clone(),
+            all_fielddescrs: parent.all_fielddescrs.clone(),
+            is_gc_managed: parent.is_gc_managed,
+        });
+        assert_eq!(
+            parent_size
+                .as_size_descr()
+                .expect("Parent SizeDescr")
+                .all_fielddescrs()
+                .len(),
+            1
+        );
+        let child_size = make_descr_from_bh(&BhDescr::Size {
+            size: child.size,
+            type_id: child.type_id,
+            vtable: child.vtable,
+            owner: child.owner.clone(),
+            all_fielddescrs: child.all_fielddescrs.clone(),
+            is_gc_managed: child.is_gc_managed,
+        });
+        assert_eq!(
+            child_size
+                .as_size_descr()
+                .expect("Child SizeDescr")
+                .all_fielddescrs()
+                .len(),
+            2
+        );
+        g9s3_assert_parent_child_cache(parent_id, child_id);
+
+        let from_bh = field_descr_from_bh_field(&child.all_fielddescrs[0], Some(&child), Some(0));
+        let parent_x = g9s3_cached(parent_id, "x").expect("Parent.x");
+        let parent_x_ref: DescrRef = parent_x.clone();
+        assert!(std::sync::Arc::ptr_eq(&from_bh, &parent_x_ref));
+
+        let field_bh = make_descr_from_bh(&BhDescr::Field {
+            offset: 0,
+            field_size: 8,
+            field_type: Type::Int,
+            field_flag: majit_ir::descr::ArrayFlag::Signed,
+            is_field_signed: true,
+            is_immutable: false,
+            is_quasi_immutable: false,
+            index_in_parent: Some(0),
+            parent: Some(std::sync::Arc::new(child)),
+            name: "x".into(),
+            owner: "g9s3_ow_Child".into(),
+            load_is_acquire: false,
+            store_is_release: false,
+        });
+        let parent_x_ref: DescrRef = parent_x;
+        assert!(std::sync::Arc::ptr_eq(&field_bh, &parent_x_ref));
+    }
+
+    /// A non-first nested STRUCT stays `(Child, "nested.x")`.
+    #[test]
+    fn g9s3_non_first_nested_stays_child_owned() {
+        let nested_id = majit_ir::descr::path_hash("g9s3_nf_Nested");
+        let child_id = majit_ir::descr::path_hash("g9s3_nf_Child");
+        let child = g9s3_size(
+            "g9s3_nf_Child",
+            child_id,
+            16,
+            vec![
+                g9s3_int_field("y", 0, 0, 0, "g9s3_nf_Child.y"),
+                g9s3_int_field("nested.x", 0, 8, 1, "g9s3_nf_Child.nested.x"),
+            ],
+        );
+        publish_kind0_parent_layout(child);
+        assert!(g9s3_cached(child_id, "nested.x").is_some());
+        assert!(g9s3_cached(child_id, "x").is_none());
+        assert!(g9s3_cached(nested_id, "x").is_none());
+        assert!(g9s3_cached(nested_id, "nested.x").is_none());
+    }
+
     #[test]
     fn make_descr_from_bh_bridges_pyobject_w_class_to_the_walker_descr() {
         let canonical = w_class_descr();
@@ -18122,10 +18390,12 @@ pub(crate) fn declared_group_census(packed: &[u8]) {
         if let Some(spec) = first {
             for (j, packed_field) in spec.all_fielddescrs.iter().enumerate() {
                 eprintln!(
-                    "[declared-census] packed key={:#x} slot={} name={} offset={} size={} type={:?} flag={:?} imm={} quasi={} class_word={:?}",
+                    "[declared-census] packed key={:#x} slot={} name={} field_key={} row_struct_key={:#x} offset={} size={} type={:?} flag={:?} imm={} quasi={} class_word={:?}",
                     row.key,
                     j,
+                    packed_field.name,
                     packed_field.field_key(),
+                    packed_field_struct_key(spec, packed_field),
                     packed_field.offset,
                     packed_field.field_size,
                     packed_field.field_type,
@@ -18270,6 +18540,21 @@ pub(crate) fn declared_group_census(packed: &[u8]) {
             }
         }
     }
+
+    let mut nonzero_declaring = 0usize;
+    let mut packed_row_total = 0usize;
+    for spec in &records {
+        for packed_field in &spec.all_fielddescrs {
+            packed_row_total += 1;
+            if packed_field.declaring_struct_key != 0 {
+                nonzero_declaring += 1;
+            }
+        }
+    }
+    eprintln!(
+        "[declared-census] packed_rows nonzero_declaring_struct_key={} total={}",
+        nonzero_declaring, packed_row_total,
+    );
 }
 
 /// `descr.py` `get_size_descr` / `get_field_descr` return the cached descr.
@@ -18297,7 +18582,6 @@ fn published_declared_group(
     if size_descr.vtable() == 0 && size_descr.all_fielddescrs().is_empty() {
         return None;
     }
-    let fields = gc._cache_field.get(&key)?;
     // A declared group that lists a subset (mapdict tail only) still owns
     // the STRUCT. Rebuilding from the packed kind-0 walk would reuse those
     // FieldDescr objects inside a longer listed list and trip
@@ -18305,13 +18589,16 @@ fn published_declared_group(
     // Skip packed names the runtime group did not mint; the SizeDescr walk
     // stays the declared list. Leftover names are interned into
     // `_cache_field` by [`intern_packed_fields_into_gccache`].
+    // Parent-owned rows intern under `declaring_struct_key`, not `key`.
     let mut field_descrs = Vec::with_capacity(spec.all_fielddescrs.len());
     for field in &spec.all_fielddescrs {
         let intern_key = packed_field_intern_key(field);
-        let Some(descr) = fields
-            .get(intern_key)
-            .or_else(|| fields.get(field.field_key()))
-        else {
+        let row_key = majit_ir::descr::LLType::Struct(packed_field_struct_key(spec, field));
+        let Some(descr) = gc._cache_field.get(&row_key).and_then(|fields| {
+            fields
+                .get(intern_key)
+                .or_else(|| fields.get(field.field_key()))
+        }) else {
             continue;
         };
         if let Some(is_class_word) = field.is_class_word {
@@ -18383,12 +18670,6 @@ fn simple_descr_group_from_bh_size(
             return group;
         }
     }
-    let field_specs: Vec<_> = spec
-        .all_fielddescrs
-        .iter()
-        .map(simple_field_spec_from_bh)
-        .collect();
-
     if spec.type_id == 0 {
         // Never intern under STRUCT key 0. Prefer the serialized owner;
         // fall back to the display-name prefix, then a unique spelling so
@@ -18399,7 +18680,8 @@ fn simple_descr_group_from_bh_size(
             .map(|f| f.name.as_str())
             .unwrap_or("");
         let (_, cache_key) = majit_ir::descr::struct_key_from_owner_or_name(&spec.owner, display);
-        return majit_ir::descr::make_simple_descr_group_keyed_with_headerless(
+        let (listed, own) = intern_packed_field_rows(spec, cache_key);
+        let group = majit_ir::descr::make_simple_descr_group_keyed_with_inlined_parent(
             u32::MAX,
             spec.size,
             spec.type_id as u32,
@@ -18408,9 +18690,12 @@ fn simple_descr_group_from_bh_size(
             spec.is_gc_managed,
             spec.headerless,
             spec.is_immutable,
-            &field_specs,
             &[],
+            &[],
+            &listed,
         );
+        bind_own_fields_to_size(&group.size_descr, &own);
+        return group;
     }
     // The spec describes every field as plain mutable: the codewriter's
     // `immutable_fields_by_struct` is empty for the whole LLBC pipeline, so a
@@ -18422,8 +18707,12 @@ fn simple_descr_group_from_bh_size(
     // keyed publish: GcCache is the sole owner/cache for this STRUCT.
     // `init_size_descr` passes `get_type_id` as the tid, and the cache
     // key stays the STRUCT identity.
+    // Parent-owned rows intern under the nested STRUCT; key-0 own rows
+    // intern under this STRUCT. Listed order is the walker's flattened
+    // order (`heaptracker.py all_fielddescrs`).
     let tid = minted_size_collector_tid(&spec.owner, spec.vtable, spec.type_id as u32);
-    let group = majit_ir::descr::make_simple_descr_group_keyed_with_headerless(
+    let (listed, own) = intern_packed_field_rows(spec, spec.type_id);
+    let group = majit_ir::descr::make_simple_descr_group_keyed_with_inlined_parent(
         u32::MAX,
         spec.size,
         tid,
@@ -18432,9 +18721,11 @@ fn simple_descr_group_from_bh_size(
         spec.is_gc_managed,
         spec.headerless,
         spec.is_immutable,
-        &field_specs,
         &[],
+        &[],
+        &listed,
     );
+    bind_own_fields_to_size(&group.size_descr, &own);
     bind_minted_size_descr(spec.type_id, &spec.owner, spec.vtable);
     group
 }
@@ -18447,6 +18738,10 @@ fn simple_descr_group_from_bh_size(
 fn field_spec_from_owned_bh(
     spec: majit_jitcode::jitcode::BhFieldSpec,
 ) -> majit_ir::descr::SimpleFieldDescrSpec {
+    debug_assert_eq!(
+        spec.declaring_struct_key, 0,
+        "field_spec_from_owned_bh is a local-row conversion; a parent key must be routed first"
+    );
     // `descr.py` `get_field_descr` keeps one display name. An empty field key
     // is that name; moving it avoids the clone `simple_field_spec_from_bh`
     // does for a borrowed spec.
@@ -18630,6 +18925,64 @@ fn packed_field_intern_key(field: &majit_jitcode::jitcode::BhFieldSpec) -> &str 
     }
 }
 
+/// STRUCT key a packed row interned under (`descr.py` `get_field_descr`).
+///
+/// A nonzero `declaring_struct_key` is that nested STRUCT; 0 is the
+/// enclosing size record's `type_id`.
+fn packed_field_struct_key(
+    size: &majit_jitcode::jitcode::BhSizeSpec,
+    row: &majit_jitcode::jitcode::BhFieldSpec,
+) -> u64 {
+    row.packed_struct_key(size.type_id)
+}
+
+fn intern_packed_row_declaring(
+    gc: &mut majit_ir::descr::GcCache,
+    size: &majit_jitcode::jitcode::BhSizeSpec,
+    row: &majit_jitcode::jitcode::BhFieldSpec,
+) -> Arc<majit_ir::descr::SimpleFieldDescr> {
+    let struct_key = majit_ir::descr::LLType::Struct(packed_field_struct_key(size, row));
+    gc.get_field_descr_declaring_spec(struct_key, &row.field_descr_spec())
+}
+
+/// Intern packed `all_fielddescrs` in walker order (`descr.py`
+/// `get_field_descr`). A nonzero `declaring_struct_key` is the nested
+/// STRUCT; key 0 uses `child_cache_key`. Non-first nested STRUCTs can
+/// sit between parent-owned leaves, so this is not a prefix split.
+fn intern_packed_field_rows(
+    spec: &majit_jitcode::jitcode::BhSizeSpec,
+    child_cache_key: u64,
+) -> (
+    Vec<Arc<majit_ir::descr::SimpleFieldDescr>>,
+    Vec<Arc<majit_ir::descr::SimpleFieldDescr>>,
+) {
+    let mut listed = Vec::new();
+    let mut own = Vec::new();
+    {
+        let mut gc = majit_ir::descr::gc_cache().lock();
+        for row in &spec.all_fielddescrs {
+            let struct_key =
+                majit_ir::descr::LLType::Struct(row.packed_struct_key(child_cache_key));
+            let fd = gc.get_field_descr_declaring_spec(struct_key, &row.field_descr_spec());
+            if row.declaring_struct_key == 0 {
+                own.push(fd.clone());
+            }
+            listed.push(fd);
+        }
+    }
+    (listed, own)
+}
+
+fn bind_own_fields_to_size(
+    size: &Arc<majit_ir::descr::SimpleSizeDescr>,
+    own: &[Arc<majit_ir::descr::SimpleFieldDescr>],
+) {
+    let parent: DescrRef = size.clone();
+    for fd in own {
+        fd.set_parent_descr(&parent);
+    }
+}
+
 /// `descr.py` `get_field_descr`: intern each packed field whose
 /// `(STRUCT, fieldname)` slot is still vacant.
 ///
@@ -18640,9 +18993,13 @@ pub(crate) fn intern_packed_fields_into_gccache(spec: &majit_jitcode::jitcode::B
     if spec.type_id == 0 {
         return;
     }
-    let struct_key = majit_ir::descr::LLType::Struct(spec.type_id);
     let mut gc = majit_ir::descr::gc_cache().lock();
     for field in &spec.all_fielddescrs {
+        let row_key = packed_field_struct_key(spec, field);
+        if row_key == 0 {
+            continue;
+        }
+        let struct_key = majit_ir::descr::LLType::Struct(row_key);
         let intern_key = packed_field_intern_key(field);
         let already = gc._cache_field.get(&struct_key).and_then(|inner| {
             inner
@@ -18652,23 +19009,7 @@ pub(crate) fn intern_packed_fields_into_gccache(spec: &majit_jitcode::jitcode::B
         if already.is_some() {
             continue;
         }
-        let _ = gc.get_field_descr_declaring(
-            struct_key.clone(),
-            intern_key,
-            Some(field.name.as_str()),
-            field.offset,
-            field.field_size,
-            field.field_type,
-            field.is_immutable,
-            field.is_quasi_immutable,
-            field.field_flag,
-            u32::MAX,
-            false,
-            Some(field.index_in_parent),
-            field.is_class_word,
-            field.load_is_acquire,
-            field.store_is_release,
-        );
+        let _ = intern_packed_row_declaring(&mut gc, spec, field);
     }
 }
 
@@ -18689,12 +19030,8 @@ pub(crate) fn publish_kind0_parent_layout(spec: majit_jitcode::jitcode::BhSizeSp
     let vtable = spec.vtable;
     let owner = spec.owner.clone();
     let tid = minted_size_collector_tid(&owner, vtable, cache_key as u32);
-    let field_specs: Vec<_> = spec
-        .all_fielddescrs
-        .into_iter()
-        .map(field_spec_from_owned_bh)
-        .collect();
-    let _group = majit_ir::descr::make_simple_descr_group_keyed_with_headerless(
+    let (listed, own) = intern_packed_field_rows(&spec, cache_key);
+    let group = majit_ir::descr::make_simple_descr_group_keyed_with_inlined_parent(
         u32::MAX,
         spec.size,
         tid,
@@ -18703,9 +19040,11 @@ pub(crate) fn publish_kind0_parent_layout(spec: majit_jitcode::jitcode::BhSizeSp
         spec.is_gc_managed,
         spec.headerless,
         spec.is_immutable,
-        &field_specs,
         &[],
+        &[],
+        &listed,
     );
+    bind_own_fields_to_size(&group.size_descr, &own);
     bind_minted_size_descr(cache_key, &owner, vtable);
 }
 
@@ -18719,26 +19058,20 @@ pub(crate) fn publish_borrowed_parent_layout(layout: majit_jitcode::jitcode::Sta
     let vtable = layout.vtable;
     let cache_key = layout.type_id;
     let tid = minted_size_collector_tid(owner, vtable, cache_key as u32);
-    let fields = layout
-        .fields
-        .into_iter()
-        .map(|field| majit_ir::descr::BorrowedField {
-            index: field.index,
-            name: Cow::Borrowed(field.name),
-            field_key: field.field_key,
-            offset: field.offset,
-            field_size: field.field_size,
-            field_type: field.field_type,
-            flag: field.field_flag,
-            is_immutable: field.is_immutable,
-            is_quasi_immutable: field.is_quasi_immutable,
-            index_in_parent: field.index_in_parent,
-            is_class_word: field.is_class_word,
-            load_is_acquire: field.load_is_acquire,
-            store_is_release: field.store_is_release,
-        })
-        .collect();
-    let _group = majit_ir::descr::publish_borrowed_struct_layout(
+    let mut listed = Vec::new();
+    let mut own = Vec::new();
+    {
+        let mut gc = majit_ir::descr::gc_cache().lock();
+        for field in &layout.fields {
+            let struct_key = majit_ir::descr::LLType::Struct(field.packed_struct_key(cache_key));
+            let fd = gc.get_field_descr_declaring_spec(struct_key, &field.field_descr_spec());
+            if field.declaring_struct_key == 0 {
+                own.push(fd.clone());
+            }
+            listed.push(fd);
+        }
+    }
+    let group = majit_ir::descr::make_simple_descr_group_keyed_with_inlined_parent(
         u32::MAX,
         layout.size,
         tid,
@@ -18746,9 +19079,12 @@ pub(crate) fn publish_borrowed_parent_layout(layout: majit_jitcode::jitcode::Sta
         vtable as usize,
         layout.is_gc_managed,
         layout.headerless,
+        layout.is_immutable,
         &[],
-        fields,
+        &[],
+        &listed,
     );
+    bind_own_fields_to_size(&group.size_descr, &own);
     bind_minted_size_descr(cache_key, owner, vtable);
 }
 
@@ -18773,8 +19109,9 @@ fn field_descr_from_bh_field(
         // an adapter wrapper is unnecessary on this path — analyzer
         // raw-set Arcs and runtime allocator descrs share
         // one identity slot.
-        if parent.type_id != 0 {
-            let key = majit_ir::descr::LLType::Struct(parent.type_id);
+        let row_key = packed_field_struct_key(parent, field);
+        if row_key != 0 {
+            let key = majit_ir::descr::LLType::Struct(row_key);
             let field_key = field.field_key();
             let mut gc = majit_ir::descr::gc_cache().lock();
             // `descr.py cache[STRUCT][fieldname]` hit.
@@ -19792,25 +20129,36 @@ pub fn make_descr_from_bh(bh: &majit_jitcode::jitcode::BhDescr) -> DescrRef {
                 return items_block_capacity_descr();
             }
             if let Some(parent) = parent {
-                if parent.type_id != 0 {
+                let packed_row = parent.all_fielddescrs.iter().find(|spec| {
+                    spec.offset == *offset
+                        && (spec.field_key() == field_key
+                            || packed_field_intern_key(spec) == field_key)
+                });
+                let row_key = packed_row
+                    .map(|row| packed_field_struct_key(parent, row))
+                    .unwrap_or(parent.type_id);
+                if row_key != 0 {
                     // Before the lookup, not after it: a declared group that
                     // has not been forced yet leaves the slot empty, and the
                     // rebuild below would then fill it from the spec.
-                    force_declared_group(parent.type_id);
-                    let key = majit_ir::descr::LLType::Struct(parent.type_id);
+                    if parent.type_id != 0 {
+                        force_declared_group(parent.type_id);
+                    }
+                    let key = majit_ir::descr::LLType::Struct(row_key);
+                    let intern_key = packed_row.map(packed_field_intern_key).unwrap_or(field_key);
                     let cached = {
                         let gc = majit_ir::descr::gc_cache().lock();
                         // The first field of a STRUCT publishes every row under
                         // `BhFieldSpec::field_key`. A later row whose wire name
                         // strips to a different spelling still names that row.
                         gc._cache_field.get(&key).and_then(|inner| {
+                            if let Some(fd) = inner.get(intern_key) {
+                                return Some(fd.clone());
+                            }
                             if let Some(fd) = inner.get(field_key) {
                                 return Some(fd.clone());
                             }
-                            let spec = parent.all_fielddescrs.iter().find(|spec| {
-                                spec.offset == *offset && spec.field_size == *field_size
-                            })?;
-                            inner.get(spec.field_key()).cloned()
+                            packed_row.and_then(|spec| inner.get(spec.field_key()).cloned())
                         })
                     };
                     if let Some(fd) = cached {

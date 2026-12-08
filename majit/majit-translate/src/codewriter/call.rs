@@ -8723,6 +8723,33 @@ impl CallControl {
         Some((descr as majit_ir::descr::DescrRef, member))
     }
 
+    /// Intern packed `all_fielddescrs` in walker order (`descr.py`
+    /// `get_field_descr`). A nonzero `declaring_struct_key` is the nested
+    /// STRUCT; key 0 uses `child_cache_key`. Non-first nested STRUCTs can
+    /// sit between parent-owned leaves, so this is not a prefix split.
+    fn intern_packed_size_fields(
+        child_cache_key: u64,
+        rows: &[crate::jitcode::BhFieldSpec],
+    ) -> (
+        Vec<std::sync::Arc<majit_ir::descr::SimpleFieldDescr>>,
+        Vec<std::sync::Arc<majit_ir::descr::SimpleFieldDescr>>,
+    ) {
+        let mut listed = Vec::new();
+        let mut own = Vec::new();
+        {
+            let mut gc = majit_ir::descr::gc_cache().lock();
+            for row in rows {
+                let key = majit_ir::descr::LLType::Struct(row.packed_struct_key(child_cache_key));
+                let fd = gc.get_field_descr_declaring_spec(key, &row.field_descr_spec());
+                if row.declaring_struct_key == 0 {
+                    own.push(fd.clone());
+                }
+                listed.push(fd);
+            }
+        }
+        (listed, own)
+    }
+
     /// descr.py get_size_descr(gccache, STRUCT): `cache[STRUCT]` on a hit;
     /// on a miss the SizeDescr is minted together with its
     /// `heaptracker.all_fielddescrs` list.
@@ -8733,7 +8760,7 @@ impl CallControl {
         struct_key: &majit_ir::descr::LLType,
         struct_size: usize,
     ) -> majit_ir::descr::DescrRef {
-        let mut gc = majit_ir::descr::gc_cache().lock();
+        let gc = majit_ir::descr::gc_cache().lock();
         if let Some(hit) = gc._cache_size.get(struct_key) {
             return hit.clone();
         }
@@ -8744,27 +8771,26 @@ impl CallControl {
                 let majit_ir::descr::LLType::Struct(cache_key) = struct_key else {
                     unreachable!("get_size_descr keys a STRUCT");
                 };
-                let specs: Vec<_> = spec
-                    .all_fielddescrs
-                    .iter()
-                    .map(|f| f.simple_field_spec())
-                    .collect();
-                majit_ir::descr::gc_cache()
-                    .lock()
-                    .get_size_descr_listed(
-                        u32::MAX,
-                        spec.size,
-                        0,
-                        *cache_key,
-                        0,
-                        spec.is_gc_managed,
-                        spec.headerless,
-                        self.size_descr_immutable_flag(owner_root, owner_id),
-                        &specs,
-                        &[],
-                        &[],
-                    )
-                    .size_descr as majit_ir::descr::DescrRef
+                let (listed, own) =
+                    Self::intern_packed_size_fields(*cache_key, &spec.all_fielddescrs);
+                let group = majit_ir::descr::make_simple_descr_group_keyed_with_inlined_parent(
+                    u32::MAX,
+                    spec.size,
+                    0,
+                    *cache_key,
+                    0,
+                    spec.is_gc_managed,
+                    spec.headerless,
+                    self.size_descr_immutable_flag(owner_root, owner_id),
+                    &[],
+                    &[],
+                    &listed,
+                );
+                let parent: majit_ir::descr::DescrRef = group.size_descr.clone();
+                for fd in &own {
+                    fd.set_parent_descr(&parent);
+                }
+                group.size_descr as majit_ir::descr::DescrRef
             }
             spec => {
                 let why = if spec.is_some() {
