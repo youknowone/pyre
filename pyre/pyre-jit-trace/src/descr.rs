@@ -906,20 +906,10 @@ fn field_descr_from_group_named(group: &dyn FieldDescrGroup, field_key: &str) ->
 }
 
 /// Build a SizeDescr group for a runtime PyObject layout and publish
-/// it into `gc_cache._cache_size` under both the simple-name slot
-/// AND the crate-stripped def-path slot.  PyPy `cache[STRUCT]`
-/// collapses both into a single lltype-object identity; pyre's
-/// analyzer currently hashes the simple name (use-site bare
-/// identifier — collect_struct_names registers top-level structs by
-/// `simple_name`) so that slot is the de-facto convergence point.
-/// The def-path slot is published alongside as a forward-compatible
-/// alias for the future analyzer use-import resolver (B-5 follow-up):
-/// when that lands, analyzer's `owner_root` switches to qualified
-/// form and the SAME `Arc<PyreSizeDescr>` is reachable via the
-/// qualified hash. `register_keyed_size` keeps one `_cache_size`
-/// entry per logical SizeDescr while allowing fuller-layout upgrades.
-///
-/// `def_path` empty (or equal to `simple_name`) → single publish.
+/// it into `gc_cache._cache_size`. `descr.py get_size_descr` has one
+/// `cache[STRUCT]` entry: the crate-stripped def-path is the STRUCT
+/// key when supplied; the simple name is published only when it *is*
+/// that key (`def_path` empty or equal to `simple_name`).
 fn build_object_descr_group_with_def_path(
     obj_size: usize,
     type_id: u32,
@@ -1339,7 +1329,7 @@ fn build_object_descr_group_inlining_parent(
             .map(|&j| group.field_descrs[j - header_rows].clone())
             .collect();
         let size_descr = group.size_descr;
-        if !simple_name.is_empty() {
+        if !simple_name.is_empty() && (def_path.is_empty() || def_path == simple_name) {
             let key = majit_ir::descr::LLType::Struct(majit_ir::descr::path_hash(simple_name));
             majit_ir::descr_registry::register_keyed_size(
                 key,
@@ -1421,7 +1411,7 @@ fn build_object_descr_group_inlining_parent(
         );
         let field_descrs = group.field_descrs;
         let size_descr = group.size_descr;
-        if !simple_name.is_empty() {
+        if !simple_name.is_empty() && (def_path.is_empty() || def_path == simple_name) {
             let key = majit_ir::descr::LLType::Struct(majit_ir::descr::path_hash(simple_name));
             majit_ir::descr_registry::register_keyed_size(
                 key,
@@ -1511,21 +1501,12 @@ fn build_object_descr_group_inlining_parent(
     let size_descr = group.size_descr;
     // The class word is the positional prefix. Any other extra edge stays
     // a gc-only pointer.
-    // Dual-publish: register under BOTH the simple-name slot AND
-    // (when supplied) the crate-stripped def-path slot.
-    //
-    // PyPy `cache[STRUCT]` collapses both namespaces into a single
-    // lltype-object identity; pyre's analyzer currently hashes the
-    // use-site bare identifier (collect_struct_names registers
-    // top-level structs at simple-name) so the simple-name slot is
-    // the primary cache hit point.  The def-path slot is published
-    // alongside as a forward-compatible alias for the future
-    // analyzer use-import resolver (B-5 follow-up): when that lands,
-    // analyzer's `owner_root` switches to qualified form and the
-    // SAME `Arc<PyreSizeDescr>` is reachable via the qualified
-    // hash. `register_keyed_size` keeps one `_cache_size` entry
-    // per logical SizeDescr while allowing fuller-layout upgrades.
-    if !simple_name.is_empty() {
+    // `descr.py get_size_descr` has one `cache[STRUCT]` entry. Publish
+    // under the simple name only when that name *is* the STRUCT key
+    // (no def-path, or the two spell the same); otherwise the
+    // crate-stripped def-path is the key and the leaf name is not a
+    // second SizeDescr.
+    if !simple_name.is_empty() && (def_path.is_empty() || def_path == simple_name) {
         let key = majit_ir::descr::LLType::Struct(majit_ir::descr::path_hash(simple_name));
         majit_ir::descr_registry::register_keyed_size(
             key,
@@ -4603,38 +4584,47 @@ fn register_shared_pyobject_w_class_in(
     fd: &Arc<majit_ir::descr::SimpleFieldDescr>,
 ) {
     use majit_ir::descr::{LLType, path_hash};
-    let names = [
-        "PyObject",
-        "pyobject::PyObject",
-        "pyre_object::pyobject::PyObject",
-    ];
+    // `descr.py get_size_descr` one `cache[STRUCT]` entry; the STRUCT key
+    // is the crate-stripped def path (`path_hash_stripped_crate`,
+    // `getuniqueclassdef_for_struct_root("pyobject::PyObject")`).
+    // The two other spellings still have readers (`make_descr_from_bh`
+    // owners `"PyObject"` / `"pyre_object::pyobject::PyObject"`, and
+    // `_cache_field` lookups in `w_class_descr_registers_without_replacing_a_cached_row`);
+    // they share this Arc rather than minting a second SizeDescr.
     let size = std::mem::size_of::<pyre_object::pyobject::PyObject>();
-    for name in names {
-        let key = LLType::Struct(path_hash(name));
-        let parent = gc.get_size_descr_fieldless(
-            key.clone(),
-            size,
-            0,
-            false,
-            majit_ir::descr::FieldlessShell::HostGroupPending,
-        );
-        // `descr.py get_size_descr` assigns
-        // `heaptracker.all_fielddescrs(STRUCT)` onto the SizeDescr it
-        // mints; `typeptr` (`ob_type`) is skipped, which leaves `w_class`
-        // alone at index 0, as the leaf's `index_in_parent` says.
-        if parent
-            .as_size_descr()
-            .is_some_and(|sd| sd.all_fielddescrs().is_empty())
-        {
-            let listed = majit_ir::descr::SimpleSizeDescr::new(u32::MAX, size, 0)
-                .with_all_fielddescrs(vec![fd.clone() as Arc<dyn FieldDescr>]);
-            gc.register_keyed_size(key.clone(), Arc::new(listed));
-        }
-        if fd.get_parent_descr().is_none() {
-            fd.set_parent_descr(&parent);
-        }
+    let key = LLType::Struct(path_hash("pyobject::PyObject"));
+    let parent = gc.get_size_descr_fieldless(
+        key.clone(),
+        size,
+        0,
+        false,
+        majit_ir::descr::FieldlessShell::HostGroupPending,
+    );
+    // `descr.py get_size_descr` assigns
+    // `heaptracker.all_fielddescrs(STRUCT)` onto the SizeDescr it
+    // mints; `typeptr` (`ob_type`) is skipped, which leaves `w_class`
+    // alone at index 0, as the leaf's `index_in_parent` says.
+    if parent
+        .as_size_descr()
+        .is_some_and(|sd| sd.all_fielddescrs().is_empty())
+    {
+        let listed = majit_ir::descr::SimpleSizeDescr::new(u32::MAX, size, 0)
+            .with_all_fielddescrs(vec![fd.clone() as Arc<dyn FieldDescr>]);
+        gc.register_keyed_size(key.clone(), Arc::new(listed));
+    }
+    if fd.get_parent_descr().is_none() {
+        fd.set_parent_descr(&parent);
+    }
+    gc._cache_field
+        .entry(key)
+        .or_default()
+        .entry("w_class".to_string())
+        .or_insert_with(|| fd.clone());
+    for name in ["PyObject", "pyre_object::pyobject::PyObject"] {
+        let alias_key = LLType::Struct(path_hash(name));
+        gc.register_keyed_size(alias_key.clone(), parent.clone());
         gc._cache_field
-            .entry(key)
+            .entry(alias_key)
             .or_default()
             .entry("w_class".to_string())
             .or_insert_with(|| fd.clone());
@@ -17925,7 +17915,7 @@ fn census_hash_reproduces(spelling: &str, want: u64) -> Option<&'static str> {
 
 /// Spellings hashed outside [`DECLARED_GROUPS`] / dual-publish last segments.
 ///
-/// `register_shared_pyobject_w_class_in` hashes the three `PyObject` names.
+/// `register_shared_pyobject_w_class_in` hashes `pyobject::PyObject`.
 /// `build_bare_gcstruct_descr_group` hashes `stringbuilder` / `stringpiece` /
 /// `rlist.LIST`. `FRAME_DEBUG_DATA_ALLOC_SIZE_DESCR` hashes
 /// `pyframe::FrameDebugData.gc`. `PYTRACEBACK_DESCR_GROUP` keys
