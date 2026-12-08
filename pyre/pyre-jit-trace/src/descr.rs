@@ -6827,69 +6827,36 @@ fn build_native_user_mapdict_group_inlining(
 }
 
 static W_INT_USER_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
-    // `W_IntObjectUser` embeds `W_IntObject` ahead of the mapdict tail, so
-    // `intval` shares `INT_INTVAL_OFFSET` with the exact int. It is a
-    // different `(STRUCT, fieldname)` from `int_intval_descr`: a virtual
-    // built on this group folds only a getfield of this field. Fields 0 and 1
-    // stay map and storage; `mapdict_map_descr` / `mapdict_storage_descr`
-    // index those slots.
-    //
-    // Field 3 is the inherited header, listed the way `W_FloatObjectUser`
-    // lists `PyObject.w_class`. `tag_subclass_instance` stores a class the
-    // allocation's canonical word does not already hold; without the slot
-    // `optimize_setfield_gc` forces a real `NewWithVtable` every iteration.
+    // `W_IntObjectUser` embeds `W_IntObject` ahead of the mapdict tail.
+    // `heaptracker.py all_fielddescrs` reuses the parent STRUCT's FieldDescr
+    // for `intval` (`descr.py get_field_descr` — one object per
+    // `(STRUCT, fieldname)`). Fields 0 and 1 stay map and storage;
+    // `mapdict_map_descr` / `mapdict_storage_descr` index those slots.
     let tag = NATIVE_MAPDICT_DESCR_TAG;
-    // Listed order is declaration order after dropping typeptr: intval
-    // then mapdict. `mapdict_map_descr` still wants payload slots 0/1
-    // as map/storage, so the group vector is rebuilt below.
-    let group = build_object_descr_group_with_field_indices(
+    let group = build_native_user_mapdict_group_inlining(
         pyre_object::intobject::W_INT_USER_OBJECT_SIZE,
         pyre_object::intobject::W_INT_USER_GC_TYPE_ID,
         &pyre_object::pyobject::INT_USER_TYPE as *const _ as usize,
-        &[
-            ("intval", INT_INTVAL_OFFSET, 8, Type::Int, true, true, false),
-            (
-                "map",
-                std::mem::offset_of!(pyre_object::intobject::W_IntObjectUser, map),
-                WORD,
-                Type::Ref,
-                false,
-                false,
-                false,
-            ),
-            (
-                "storage",
-                std::mem::offset_of!(pyre_object::intobject::W_IntObjectUser, storage),
-                WORD,
-                Type::Ref,
-                false,
-                false,
-                false,
-            ),
-            (
-                "PyObject.w_class",
-                pyre_object::pyobject::W_CLASS_OFFSET,
-                WORD,
-                Type::Ref,
-                false,
-                false,
-                false,
-            ),
-        ],
+        std::mem::offset_of!(pyre_object::intobject::W_IntObjectUser, map),
+        std::mem::offset_of!(pyre_object::intobject::W_IntObjectUser, storage),
         "W_IntObjectUser",
         "intobject::W_IntObjectUser",
-        &[tag | 2, tag, tag | 1, tag | 3],
+        tag,
+        &inherited_rows(&W_INT_DESCR_GROUP),
     );
-    // `get_field_descr` reuses a placeholder shell whose index is `u32::MAX`.
-    // Stamp after the cache lookup so HeapCache cannot alias the fields.
-    // `PyObject.w_class` is dropped from the payload: the builder prepends
-    // the shared header leaf, so the listed walk is intval, map, storage.
-    let intval = group
+    // `field_descr_from_group_named(&*W_INT_DESCR_GROUP, "intval")` as the
+    // interned Arc: the row is the base STRUCT's descr and keeps the
+    // base's HeapCache number (`descr.py get_field_descr`).
+    let intval = W_INT_DESCR_GROUP
         .field_descrs
         .iter()
         .find(|d| d.field_key() == "intval")
-        .expect("W_IntObjectUser lists intval")
+        .expect("W_IntObject lists intval")
         .clone();
+    debug_assert!(std::sync::Arc::ptr_eq(
+        &(intval.clone() as DescrRef),
+        &field_descr_from_group_named(&*W_INT_DESCR_GROUP, "intval"),
+    ));
     let map = group
         .field_descrs
         .iter()
@@ -6902,9 +6869,6 @@ static W_INT_USER_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(||
         .find(|d| d.field_key() == "storage")
         .expect("W_IntObjectUser lists storage")
         .clone();
-    map.set_index(tag);
-    storage.set_index(tag | 1);
-    intval.set_index(tag | 2);
     PyreObjectDescrGroup {
         size_descr: group.size_descr,
         field_descrs: vec![map, storage, intval],
@@ -6940,81 +6904,36 @@ static W_TUPLE_USER_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(
 });
 
 static W_FLOAT_USER_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
-    // `W_FloatObjectUser` embeds `W_FloatObject` ahead of the mapdict tail, so
-    // `floatval` shares `FLOAT_FLOATVAL_OFFSET` with the exact float. It is a
-    // different `(STRUCT, fieldname)` from `float_floatval_descr`: a virtual
-    // built on this group folds only a getfield of this field. Fields 0 and 1
-    // stay map and storage; `mapdict_map_descr` / `mapdict_storage_descr`
-    // index those slots.
-    //
-    // The spec list ends with `PyObject.w_class`, the same row
-    // `W_LIST_DESCR_GROUP` lists. A headered group also prepends the nested
-    // `PyObject.w_class` leaf (`heaptracker.py` `all_fielddescrs`), and
-    // `class_word_index_in_parent` answers that leading row.
-    // `tag_subclass_instance`
-    // stores a class the allocation's canonical word does not already hold;
-    // without the slot `optimize_setfield_gc` cannot record the store on the
-    // virtual and forces a real `NewWithVtable` every iteration. The flags
-    // match the other positional header rows. The trace still writes the
-    // shared quasi-immutable singleton; this row is only the slot that
-    // records that store.
+    // `W_FloatObjectUser` embeds `W_FloatObject` ahead of the mapdict tail.
+    // `heaptracker.py all_fielddescrs` reuses the parent STRUCT's FieldDescr
+    // for `floatval` (`descr.py get_field_descr` — one object per
+    // `(STRUCT, fieldname)`). Fields 0 and 1 stay map and storage;
+    // `mapdict_map_descr` / `mapdict_storage_descr` index those slots.
     let tag = NATIVE_MAPDICT_DESCR_TAG | 0x30;
-    let group = build_object_descr_group_with_field_indices(
+    let group = build_native_user_mapdict_group_inlining(
         pyre_object::floatobject::W_FLOAT_USER_OBJECT_SIZE,
         pyre_object::floatobject::W_FLOAT_USER_GC_TYPE_ID,
         &pyre_object::pyobject::FLOAT_USER_TYPE as *const _ as usize,
-        &[
-            (
-                "floatval",
-                FLOAT_FLOATVAL_OFFSET,
-                8,
-                Type::Float,
-                false,
-                true,
-                false,
-            ),
-            (
-                "map",
-                std::mem::offset_of!(pyre_object::floatobject::W_FloatObjectUser, map),
-                WORD,
-                Type::Ref,
-                false,
-                false,
-                false,
-            ),
-            (
-                "storage",
-                std::mem::offset_of!(pyre_object::floatobject::W_FloatObjectUser, storage),
-                WORD,
-                Type::Ref,
-                false,
-                false,
-                false,
-            ),
-            (
-                "PyObject.w_class",
-                pyre_object::pyobject::W_CLASS_OFFSET,
-                WORD,
-                Type::Ref,
-                false,
-                false,
-                false,
-            ),
-        ],
+        std::mem::offset_of!(pyre_object::floatobject::W_FloatObjectUser, map),
+        std::mem::offset_of!(pyre_object::floatobject::W_FloatObjectUser, storage),
         "W_FloatObjectUser",
         "floatobject::W_FloatObjectUser",
-        &[tag | 2, tag, tag | 1, tag | 3],
+        tag,
+        &inherited_rows(&W_FLOAT_DESCR_GROUP),
     );
-    // `get_field_descr` reuses a placeholder shell whose index is `u32::MAX`.
-    // Stamp after the cache lookup so HeapCache cannot alias the fields.
-    // `PyObject.w_class` is dropped from the payload: the builder prepends
-    // the shared header leaf, so the listed walk is floatval, map, storage.
-    let floatval = group
+    // `field_descr_from_group_named(&*W_FLOAT_DESCR_GROUP, "floatval")` as
+    // the interned Arc: the row is the base STRUCT's descr and keeps the
+    // base's HeapCache number (`descr.py get_field_descr`).
+    let floatval = W_FLOAT_DESCR_GROUP
         .field_descrs
         .iter()
         .find(|d| d.field_key() == "floatval")
-        .expect("W_FloatObjectUser lists floatval")
+        .expect("W_FloatObject lists floatval")
         .clone();
+    debug_assert!(std::sync::Arc::ptr_eq(
+        &(floatval.clone() as DescrRef),
+        &field_descr_from_group_named(&*W_FLOAT_DESCR_GROUP, "floatval"),
+    ));
     let map = group
         .field_descrs
         .iter()
@@ -7027,9 +6946,6 @@ static W_FLOAT_USER_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(
         .find(|d| d.field_key() == "storage")
         .expect("W_FloatObjectUser lists storage")
         .clone();
-    map.set_index(tag);
-    storage.set_index(tag | 1);
-    floatval.set_index(tag | 2);
     PyreObjectDescrGroup {
         size_descr: group.size_descr,
         field_descrs: vec![map, storage, floatval],
@@ -7037,7 +6953,7 @@ static W_FLOAT_USER_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(
 });
 
 static W_COMPLEX_USER_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
-    build_native_user_mapdict_group_with_parent(
+    build_native_user_mapdict_group_inlining(
         pyre_object::complexobject::W_COMPLEX_USER_OBJECT_SIZE,
         pyre_object::complexobject::W_COMPLEX_USER_GC_TYPE_ID,
         &pyre_object::pyobject::COMPLEX_USER_TYPE as *const _ as usize,
@@ -7046,26 +6962,7 @@ static W_COMPLEX_USER_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::ne
         "W_ComplexObjectUser",
         "complexobject::W_ComplexObjectUser",
         NATIVE_MAPDICT_DESCR_TAG | 0x40,
-        &[
-            (
-                "real",
-                COMPLEX_REAL_OFFSET,
-                8,
-                Type::Float,
-                false,
-                true,
-                false,
-            ),
-            (
-                "imag",
-                COMPLEX_IMAG_OFFSET,
-                8,
-                Type::Float,
-                false,
-                true,
-                false,
-            ),
-        ],
+        &inherited_rows(&W_COMPLEX_DESCR_GROUP),
     )
 });
 
@@ -7581,7 +7478,7 @@ static W_GENERIC_ALIAS_USER_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLo
 });
 
 static W_LONG_USER_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
-    build_native_user_mapdict_group_with_parent(
+    build_native_user_mapdict_group_inlining(
         pyre_object::longobject::W_LONG_USER_OBJECT_SIZE,
         pyre_object::longobject::W_LONG_USER_GC_TYPE_ID,
         &pyre_object::pyobject::LONG_USER_TYPE as *const _ as usize,
@@ -7590,15 +7487,7 @@ static W_LONG_USER_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|
         "W_LongObjectUser",
         "longobject::W_LongObjectUser",
         NATIVE_MAPDICT_DESCR_TAG | 0xF30,
-        &[(
-            "value",
-            pyre_object::longobject::LONG_VALUE_OFFSET,
-            WORD,
-            Type::Ref,
-            false,
-            true,
-            false,
-        )],
+        &inherited_rows(&W_LONG_DESCR_GROUP),
     )
 });
 
@@ -8491,9 +8380,9 @@ pub fn int_intval_descr() -> DescrRef {
     field_descr_from_group(&W_INT_DESCR_GROUP, 0)
 }
 
-/// `W_IntObjectUser.intval`. Same byte offset as [`int_intval_descr`];
-/// the descr identity is this group's field 2, which is what a virtual from
-/// [`w_int_user_size_descr`] stores.
+/// `W_IntObjectUser.intval`. Same FieldDescr object as [`int_intval_descr`]
+/// (`heaptracker.py all_fielddescrs` / `descr.py get_field_descr`). A virtual
+/// from [`w_int_user_size_descr`] stores through this group's field 2.
 pub fn int_user_intval_descr() -> DescrRef {
     field_descr_from_group(&W_INT_USER_DESCR_GROUP, 2)
 }
@@ -8549,9 +8438,10 @@ pub fn float_floatval_descr() -> DescrRef {
     field_descr_from_group(&W_FLOAT_DESCR_GROUP, 0)
 }
 
-/// `W_FloatObjectUser.floatval`. Same byte offset as [`float_floatval_descr`];
-/// the descr identity is this group's field 2, which is what a virtual from
-/// [`w_float_user_size_descr`] stores.
+/// `W_FloatObjectUser.floatval`. Same FieldDescr object as
+/// [`float_floatval_descr`] (`heaptracker.py all_fielddescrs` /
+/// `descr.py get_field_descr`). A virtual from [`w_float_user_size_descr`]
+/// stores through this group's field 2.
 pub fn float_user_floatval_descr() -> DescrRef {
     field_descr_from_group(&W_FLOAT_USER_DESCR_GROUP, 2)
 }
@@ -11104,7 +10994,10 @@ mod tests {
     fn native_user_mapdict_fields_replace_prepass_placeholder_indices() {
         assert_eq!(W_INT_USER_DESCR_GROUP.field_descrs[0].index(), 0x6100_0000);
         assert_eq!(W_INT_USER_DESCR_GROUP.field_descrs[1].index(), 0x6100_0001);
-        assert_eq!(W_INT_USER_DESCR_GROUP.field_descrs[2].index(), 0x6100_0002);
+        assert!(std::sync::Arc::ptr_eq(
+            &(W_INT_USER_DESCR_GROUP.field_descrs[2].clone() as DescrRef),
+            &int_intval_descr(),
+        ));
         // `heaptracker.py all_fielddescrs` recurses into the inlined header
         // and does not re-list those bytes on the child STRUCT. Payload is
         // map, storage, intval; the nested leaf is `all_fielddescrs[0]`.
@@ -11132,10 +11025,10 @@ mod tests {
             W_FLOAT_USER_DESCR_GROUP.field_descrs[1].index(),
             0x6100_0031
         );
-        assert_eq!(
-            W_FLOAT_USER_DESCR_GROUP.field_descrs[2].index(),
-            0x6100_0032
-        );
+        assert!(std::sync::Arc::ptr_eq(
+            &(W_FLOAT_USER_DESCR_GROUP.field_descrs[2].clone() as DescrRef),
+            &float_floatval_descr(),
+        ));
         assert_eq!(W_FLOAT_USER_DESCR_GROUP.field_descrs.len(), 3);
         assert_eq!(
             W_FLOAT_USER_DESCR_GROUP
