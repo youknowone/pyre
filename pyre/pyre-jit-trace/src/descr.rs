@@ -1154,13 +1154,6 @@ fn shipped_rows_for_declaration(
         }
         rows.push(j);
     }
-    // `publish_borrowed_struct_layout_inner` requires an inlined parent
-    // field to keep `index_in_parent() == leading.len() + i`. Those descrs
-    // are this group's `field_descrs`, so a reordered payload (shipped
-    // slots not a contiguous run) poisons the child mint.
-    if rows.windows(2).any(|pair| pair[1] != pair[0] + 1) {
-        return None;
-    }
     Some(rows)
 }
 
@@ -6730,6 +6723,38 @@ fn build_native_user_mapdict_group_with_parent(
     }
 }
 
+/// The parent STRUCT's `heaptracker.all_fielddescrs` list without its
+/// class word: what an inlining child's list starts with.
+///
+/// Each row is the `Arc` `descr.py get_field_descr` interned at
+/// `GcCache._cache_field[LLType::Struct(cache_key)][field_key]`. This
+/// helper does not mint.
+fn inherited_rows(parent: &PyreObjectDescrGroup) -> Vec<Arc<majit_ir::descr::SimpleFieldDescr>> {
+    let cache_key = parent.size_descr.cache_key();
+    let cached = {
+        let gc = majit_ir::descr::gc_cache().lock();
+        gc._cache_field
+            .get(&majit_ir::descr::LLType::Struct(cache_key))
+            .cloned()
+    };
+    parent
+        .size_descr
+        .all_fielddescrs()
+        .iter()
+        .filter(|fd| !fd.is_w_class() && !fd.is_typeptr())
+        .map(|fd| {
+            let field_key = fd.field_key();
+            cached
+                .as_ref()
+                .and_then(|fields| fields.get(field_key))
+                .cloned()
+                .unwrap_or_else(|| {
+                    panic!("inherited_rows missing {field_key} under STRUCT {cache_key:#x}")
+                })
+        })
+        .collect()
+}
+
 /// [`build_native_user_mapdict_group`] whose realbase is another published
 /// object group. `inlined_parent` is that group's payload FieldDescr
 /// objects, in `all_fielddescrs` order after the inherited class word
@@ -6896,7 +6921,7 @@ static W_UNICODE_USER_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::ne
         "W_UnicodeObjectUser",
         "unicodeobject::W_UnicodeObjectUser",
         NATIVE_MAPDICT_DESCR_TAG | 0x10,
-        &W_UNICODE_DESCR_GROUP.field_descrs,
+        &inherited_rows(&W_UNICODE_DESCR_GROUP),
     )
 });
 
@@ -6910,7 +6935,7 @@ static W_TUPLE_USER_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(
         "W_TupleObjectUser",
         "tupleobject::W_TupleObjectUser",
         NATIVE_MAPDICT_DESCR_TAG | 0x20,
-        &W_TUPLE_DESCR_GROUP.field_descrs,
+        &inherited_rows(&W_TUPLE_DESCR_GROUP),
     )
 });
 
@@ -7054,7 +7079,7 @@ static W_BYTES_USER_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(
         "W_BytesObjectUser",
         "bytesobject::W_BytesObjectUser",
         NATIVE_MAPDICT_DESCR_TAG | 0x50,
-        &W_BYTES_DESCR_GROUP.field_descrs,
+        &inherited_rows(&W_BYTES_DESCR_GROUP),
     )
 });
 
@@ -7068,7 +7093,7 @@ static W_BYTEARRAY_USER_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::
         "W_BytearrayObjectUser",
         "bytearrayobject::W_BytearrayObjectUser",
         NATIVE_MAPDICT_DESCR_TAG | 0x60,
-        &W_BYTEARRAY_DESCR_GROUP.field_descrs,
+        &inherited_rows(&W_BYTEARRAY_DESCR_GROUP),
     )
 });
 
@@ -7082,7 +7107,7 @@ static W_LIST_USER_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|
         "W_ListObjectUser",
         "listobject::W_ListObjectUser",
         NATIVE_MAPDICT_DESCR_TAG | 0x70,
-        &W_LIST_DESCR_GROUP.field_descrs,
+        &inherited_rows(&W_LIST_DESCR_GROUP),
     )
 });
 
@@ -7100,7 +7125,7 @@ static W_SET_USER_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(||
         "W_SetObjectUser",
         "setobject::W_SetObjectUser",
         NATIVE_MAPDICT_DESCR_TAG | 0x80,
-        &W_SET_DESCR_GROUP.field_descrs,
+        &inherited_rows(&W_SET_DESCR_GROUP),
     )
 });
 
@@ -7587,7 +7612,7 @@ static W_STATICMETHOD_USER_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLoc
         "StaticMethodUser",
         "function::StaticMethodUser",
         NATIVE_MAPDICT_DESCR_TAG | 0xF40,
-        &W_STATICMETHOD_DESCR_GROUP.field_descrs,
+        &inherited_rows(&W_STATICMETHOD_DESCR_GROUP),
     )
 });
 
@@ -7601,7 +7626,7 @@ static W_CLASSMETHOD_USER_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock
         "ClassMethodUser",
         "function::ClassMethodUser",
         NATIVE_MAPDICT_DESCR_TAG | 0xF50,
-        &W_CLASSMETHOD_DESCR_GROUP.field_descrs,
+        &inherited_rows(&W_CLASSMETHOD_DESCR_GROUP),
     )
 });
 
