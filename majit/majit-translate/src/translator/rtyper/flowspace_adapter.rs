@@ -2758,7 +2758,9 @@ fn enum_discriminant_getattr_ops(
             "getattr",
             vec![
                 narrowed,
-                Hlvalue::Constant(Constant::new(ConstValue::byte_str(&field.name))),
+                Hlvalue::Constant(Constant::new(ConstValue::byte_str(field_read_attr_name(
+                    field,
+                )))),
             ],
             result,
         ),
@@ -2894,7 +2896,9 @@ fn enum_payload_getattr_ops(
             "getattr",
             vec![
                 narrowed,
-                Hlvalue::Constant(Constant::new(ConstValue::byte_str(&field.name))),
+                Hlvalue::Constant(Constant::new(ConstValue::byte_str(field_read_attr_name(
+                    field,
+                )))),
             ],
             result,
         ),
@@ -4559,7 +4563,9 @@ pub fn translate_op(
                         "getattr",
                         vec![
                             narrowed,
-                            Hlvalue::Constant(Constant::new(ConstValue::byte_str(&field.name))),
+                            Hlvalue::Constant(Constant::new(ConstValue::byte_str(
+                                field_read_attr_name(field),
+                            ))),
                         ],
                         result,
                     ),
@@ -4592,7 +4598,9 @@ pub fn translate_op(
                         "getattr",
                         vec![
                             base_hl,
-                            Hlvalue::Constant(Constant::new(ConstValue::byte_str(&field.name))),
+                            Hlvalue::Constant(Constant::new(ConstValue::byte_str(
+                                field_read_attr_name(field),
+                            ))),
                         ],
                         list.clone(),
                     ),
@@ -4616,7 +4624,9 @@ pub fn translate_op(
                 "getattr",
                 vec![
                     base_hl,
-                    Hlvalue::Constant(Constant::new(ConstValue::byte_str(&field.name))),
+                    Hlvalue::Constant(Constant::new(ConstValue::byte_str(field_read_attr_name(
+                        field,
+                    )))),
                 ],
                 result,
             )])
@@ -7545,6 +7555,15 @@ fn shaped_tuple_item_index(field: &crate::model::FieldDescriptor) -> Option<i64>
         .and_then(|n| n.parse::<i64>().ok())
 }
 
+/// `rlist.py` `ll_items`: the semantic buffer part of a Vec header is
+/// the `ptr` field `rust_vec_lltype` declares.
+fn field_read_attr_name(field: &crate::model::FieldDescriptor) -> &str {
+    match field.vec_part {
+        Some(crate::model::VecFieldPart::Buf) => "ptr",
+        _ => field.name.as_str(),
+    }
+}
+
 /// Select one field of `base_hl`: `getitem(t, N)` for a shaped-tuple
 /// `__pos_N` (`rtuple.py` `rtype_getitem`), otherwise `getattr` of the
 /// field name (`rclass.py` `InstanceRepr.getfield`).
@@ -7567,7 +7586,9 @@ fn select_owner_field_ops(
             "getattr",
             vec![
                 base_hl,
-                Hlvalue::Constant(Constant::new(ConstValue::byte_str(&field.name))),
+                Hlvalue::Constant(Constant::new(ConstValue::byte_str(field_read_attr_name(
+                    field,
+                )))),
             ],
             dest,
         )]
@@ -18363,6 +18384,71 @@ mod tests {
             name_const.value,
             ConstValue::ByteStr(ref bytes) if bytes == b"f"
         ));
+    }
+
+    #[test]
+    fn translate_op_field_read_vec_buf_lowers_to_getattr_ptr() {
+        // `retarget_vec_operand` FieldRead of `VecFieldPart::Buf` keeps
+        // the front spelling `"buf"`; the annotator getattr is the
+        // header `ptr` field (`rlist.py` `ll_items`). A plain FieldRead
+        // still uses `field.name`.
+        use crate::annotator::model::SomeRustVec;
+        use crate::model::VecFieldPart;
+
+        let mut value_map: HashMap<Variable, Hlvalue> = HashMap::new();
+        let base_var = Hlvalue::Variable(Variable::new());
+        let result_var = Hlvalue::Variable(Variable::new());
+        let mut graph = LegacyGraph::new("translate_op_vec_buf_fixture");
+        let vars = mint_vars(&mut graph, 4);
+        *vars[1].annotation.borrow_mut() = Some(Rc::new(SomeValue::RustVec(
+            SomeRustVec::for_kind(majit_ir::rvec::VecItemKind::Ref),
+        )));
+        value_map.insert(vars[1].clone(), base_var.clone());
+        value_map.insert(vars[2].clone(), result_var.clone());
+
+        let buf = SpaceOperation {
+            result: Some(vars[2].clone()),
+            kind: OpKind::FieldRead {
+                base: vars[1].clone(),
+                field: crate::model::FieldDescriptor::new("buf", Some("alloc::vec::Vec".into()))
+                    .with_vec_part(VecFieldPart::Buf),
+                ty: ValueType::Int,
+                pure: false,
+            },
+        };
+        let translated = translate_op(&buf, &value_map, &empty_call_registry())
+            .expect("Buf FieldRead arm must lower");
+        assert_eq!(translated.len(), 1);
+        assert_eq!(translated[0].opname, "getattr");
+        let Hlvalue::Constant(ref name_const) = translated[0].args[1] else {
+            panic!("Buf FieldRead lowering must pass the attr as Hlvalue::Constant");
+        };
+        assert!(
+            matches!(name_const.value, ConstValue::ByteStr(ref bytes) if bytes == b"ptr"),
+            "Buf FieldRead must getattr ptr, got {:?}",
+            name_const.value
+        );
+
+        value_map.insert(vars[3].clone(), Hlvalue::Variable(Variable::new()));
+        let plain = SpaceOperation {
+            result: Some(vars[3].clone()),
+            kind: OpKind::FieldRead {
+                base: vars[1].clone(),
+                field: crate::model::FieldDescriptor::new("f", Some("Owner".into())),
+                ty: ValueType::Int,
+                pure: false,
+            },
+        };
+        let translated = translate_op(&plain, &value_map, &empty_call_registry())
+            .expect("plain FieldRead arm must lower");
+        let Hlvalue::Constant(ref name_const) = translated[0].args[1] else {
+            panic!("plain FieldRead lowering must pass field name as Hlvalue::Constant");
+        };
+        assert!(
+            matches!(name_const.value, ConstValue::ByteStr(ref bytes) if bytes == b"f"),
+            "plain FieldRead must keep field.name, got {:?}",
+            name_const.value
+        );
     }
 
     #[test]
