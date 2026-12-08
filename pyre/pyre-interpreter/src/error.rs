@@ -1240,10 +1240,6 @@ impl PyError {
         }
     }
 
-    fn write_barrier(&self) {
-        pyre_object::gc_hook::try_gc_write_barrier(self.0.as_ptr() as pyre_object::gc_hook::GCREF);
-    }
-
     fn raw(&self) -> *mut PyErrorObject {
         self.0.as_ptr() as *mut PyErrorObject
     }
@@ -1252,14 +1248,20 @@ impl PyError {
         unsafe { (*self.raw()).kind = kind };
     }
 
+    /// The barrier is spelled beside the store: `rewrite.py
+    /// handle_write_barrier_setfield` owns the barrier of a traced
+    /// `setfield_gc`, and the codewriter drops this call only when it
+    /// sees the store next to it. Every GC-field setter uses this shape.
     pub fn set_w_type(&mut self, w_type: pyre_object::PyObjectRef) {
-        unsafe { (*self.raw()).w_type = w_type };
-        self.write_barrier();
+        let raw = self.raw();
+        unsafe { (*raw).w_type = w_type };
+        pyre_object::gc_hook::try_gc_write_barrier(raw as pyre_object::gc_hook::GCREF);
     }
 
     pub fn set_message_ptr(&mut self, message: pyre_object::gc_hook::GCREF) {
-        unsafe { (*self.raw()).message = message };
-        self.write_barrier();
+        let raw = self.raw();
+        unsafe { (*raw).message = message };
+        pyre_object::gc_hook::try_gc_write_barrier(raw as pyre_object::gc_hook::GCREF);
     }
 
     pub fn set_display_message(&mut self, message: DisplayMessage) {
@@ -1277,18 +1279,15 @@ impl PyError {
     }
 
     pub fn set_exc_object(&mut self, exc_object: pyre_object::PyObjectRef) {
-        // The barrier is spelled beside the store, not through
-        // `write_barrier`: `rewrite.py handle_write_barrier_setfield` owns
-        // the barrier of a traced `setfield_gc`, and the codewriter drops
-        // this call only when it sees the store next to it.
         let raw = self.raw();
         unsafe { (*raw).exc_object = exc_object };
         pyre_object::gc_hook::try_gc_write_barrier(raw as pyre_object::gc_hook::GCREF);
     }
 
     pub fn set_application_traceback(&mut self, application_traceback: PyObjectRef) {
-        unsafe { (*self.raw()).application_traceback = application_traceback };
-        self.write_barrier();
+        let raw = self.raw();
+        unsafe { (*raw).application_traceback = application_traceback };
+        pyre_object::gc_hook::try_gc_write_barrier(raw as pyre_object::gc_hook::GCREF);
     }
 
     pub fn set_attach_tb(&mut self, attach_tb: bool) {
@@ -1304,18 +1303,21 @@ impl PyError {
     }
 
     pub fn set_w_name_context(&mut self, w_name_context: pyre_object::PyObjectRef) {
-        unsafe { (*self.raw()).w_name_context = w_name_context };
-        self.write_barrier();
+        let raw = self.raw();
+        unsafe { (*raw).w_name_context = w_name_context };
+        pyre_object::gc_hook::try_gc_write_barrier(raw as pyre_object::gc_hook::GCREF);
     }
 
     pub fn set_w_obj_context(&mut self, w_obj_context: pyre_object::PyObjectRef) {
-        unsafe { (*self.raw()).w_obj_context = w_obj_context };
-        self.write_barrier();
+        let raw = self.raw();
+        unsafe { (*raw).w_obj_context = w_obj_context };
+        pyre_object::gc_hook::try_gc_write_barrier(raw as pyre_object::gc_hook::GCREF);
     }
 
     pub fn set_fmt_x0(&mut self, fmt_x0: pyre_object::gc_hook::GCREF) {
-        unsafe { (*self.raw()).fmt_x0 = fmt_x0 };
-        self.write_barrier();
+        let raw = self.raw();
+        unsafe { (*raw).fmt_x0 = fmt_x0 };
+        pyre_object::gc_hook::try_gc_write_barrier(raw as pyre_object::gc_hook::GCREF);
     }
 
     pub fn as_raw(&self) -> *mut PyErrorObject {
