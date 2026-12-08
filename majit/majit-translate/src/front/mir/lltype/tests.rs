@@ -7121,6 +7121,99 @@ fn foreign_instantiation_unique_typevar_holder_reuses_derived_struct_id() {
     );
 }
 
+/// A cross-target layout sidecar (`target_fun_decls().is_some()`) strips
+/// `trait_impls`, so `transparent_handle_field_spelling` cannot detect
+/// `impl Deref` handles. `derive_program_metadata` must not emit
+/// `transparent_inners` from a layout sidecar, and must never peel the
+/// exception carrier handle to `NonNull<Obj>` (`alias_exception_carrier_handle`).
+#[test]
+fn layout_sidecar_and_exception_carrier_skip_transparent_inner() {
+    let make_llbc = |with_target_fun_decls: bool, set_carrier: bool| {
+        let nonnull = serde_json::json!({
+            "def_id": 0,
+            "item_meta": item_meta_json(&["core", "ptr", "non_null", "NonNull"], "", false),
+            "kind": "Opaque"
+        });
+        let obj = serde_json::json!({
+            "def_id": 1,
+            "item_meta": item_meta_json(&["fixture_obj", "obj", "Obj"], "", false),
+            "kind": {"Struct": []}
+        });
+        let nonnull_obj = serde_json::json!({
+            "Adt": {
+                "id": 0,
+                "builtin": null,
+                "generics": {
+                    "regions": [],
+                    "types": [{"Adt": {"id": 1, "builtin": null, "generics": {"regions": [], "types": [], "const_generics": [], "trait_refs": []}}}],
+                    "const_generics": [],
+                    "trait_refs": []
+                }
+            }
+        });
+        let carrier = serde_json::json!({
+            "def_id": 2,
+            "item_meta": item_meta_json(&["fixture_interp", "error", "ErrHandle"], "", true),
+            "kind": {"Struct": [
+                {"name": null, "ty": nonnull_obj, "attr_info": null}
+            ]},
+            "layout": transparent_layout()
+        });
+        let mut translated = serde_json::json!({
+            "crate_name": "fixture_interp",
+            "type_decls": [nonnull, obj, carrier],
+            "fun_decls": [],
+            "files": []
+        });
+        if with_target_fun_decls {
+            translated["target_fun_decls_version"] = serde_json::json!(1);
+            translated["target_fun_decls"] = serde_json::json!([]);
+        }
+        let file = serde_json::json!({
+            "charon_version": "t",
+            "has_errors": false,
+            "translated": translated
+        });
+        let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture parses");
+        if set_carrier {
+            llbc.set_exception_carrier("fixture_interp::error::ErrHandle");
+        }
+        llbc
+    };
+
+    let gc = std::collections::HashSet::new();
+    let imm = super::ImmutableFieldsTable::default();
+
+    let sidecar = make_llbc(true, false);
+    assert!(sidecar.target_fun_decls().is_some());
+    let (_, _, sidecar_fields, _, _, _, _, _) = super::super::derive_program_metadata(
+        &sidecar,
+        &gc,
+        &imm,
+        super::no_raw_alloc_flavor(),
+        &[],
+    );
+    assert!(
+        sidecar_fields.transparent_inners.is_empty(),
+        "layout sidecar must not emit transparent_inners, got {:?}",
+        sidecar_fields.transparent_inners
+    );
+
+    let carrier = make_llbc(false, true);
+    let (_, _, carrier_fields, _, _, _, _, _) = super::super::derive_program_metadata(
+        &carrier,
+        &gc,
+        &imm,
+        super::no_raw_alloc_flavor(),
+        &[],
+    );
+    assert!(
+        carrier_fields.transparent_inners.is_empty(),
+        "exception carrier must not peel to NonNull<Obj>, got {:?}",
+        carrier_fields.transparent_inners
+    );
+}
+
 /// A unique foreign `Holder<T> { p: *const T }` whose suffixed intern
 /// already has a StructId, a published exact layout, and `??` template
 /// rows keeps that StructId, layout, and intern rows (`descr.py`

@@ -6060,6 +6060,21 @@ fn foreign_instantiation_exact_layout_ignores_foreign_triple_only() {
         exact.is_none(),
         "foreign-triple-only entry must not publish, got {exact:?}"
     );
+    if !target.is_empty() {
+        let adt_ty = serde_json::json!({
+            "Adt": {"id": 0, "builtin": null, "generics": empty_generics()}
+        });
+        assert_eq!(
+            super::mem_size_align(&llbc, &adt_ty, &[], 0),
+            None,
+            "mem_size_align must not leak a sole foreign-triple layout"
+        );
+        assert_eq!(
+            super::instantiated_field_size_align(&llbc, &adt_ty, &[], &[], 0),
+            None,
+            "instantiated_field_size_align must not leak a sole foreign-triple layout"
+        );
+    }
 }
 
 /// `repr(C) S<T> { a: T, b: u64 }` with `T` an 8-byte word records field

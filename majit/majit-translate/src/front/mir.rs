@@ -3836,6 +3836,8 @@ pub(in crate::front::mir) fn register_foreign_generic_struct_instantiation_rows(
         // `known_struct_names` so `Cell<usize>` / `Padding<[u8;112]>`
         // do not flatten (`x.value.value`, `x.__pos_0`).
         let known_struct = !td.is_repr_transparent();
+        let is_exception_carrier = !llbc.exception_carrier().is_empty()
+            && td.item_meta.name_path_str() == llbc.exception_carrier();
         let owner_ty = type_decl_adt_tyref(td.def_id);
         let handle_payload = transparent_handle_field_spelling(
             &owner_ty,
@@ -3844,7 +3846,9 @@ pub(in crate::front::mir) fn register_foreign_generic_struct_instantiation_rows(
             gc_struct_ids,
             raw_alloc_flavor_structs,
         );
-        let transparent_inner = if td.is_repr_transparent()
+        let transparent_inner = if llbc.target_fun_decls().is_none()
+            && td.is_repr_transparent()
+            && !is_exception_carrier
             && handle_payload.is_none()
             && let Some((index, _)) = transparent_nonzst_field(td, llbc)
             && let Some(field) = fields.get(index)
@@ -8808,7 +8812,17 @@ pub(in crate::front::mir) fn derive_program_metadata(
                 // inner. `field_row_lltype` peels before the nested
                 // inline Struct arm (`rordereddict.py` `get_ll_dict`;
                 // `lltype.py` `_interior_ptr._expose` of a Ptr field).
-                if td.is_repr_transparent()
+                // A layout sidecar (`target_fun_decls().is_some()`) strips
+                // `trait_impls`, so `handle_payload` cannot detect `impl Deref`
+                // handles (`PyError`, `FrameAnchor`, `ExecutionContextRef`)
+                // there; only the host artefact records `transparent_inners`.
+                // Never peel the exception carrier handle either
+                // (`alias_exception_carrier_handle`).
+                let is_exception_carrier = !llbc.exception_carrier().is_empty()
+                    && td.item_meta.name_path_str() == llbc.exception_carrier();
+                if llbc.target_fun_decls().is_none()
+                    && td.is_repr_transparent()
+                    && !is_exception_carrier
                     && handle_payload.is_none()
                     && let Some((index, _)) = transparent_nonzst_field(td, llbc)
                     && let Some(field) = fields.get(index)

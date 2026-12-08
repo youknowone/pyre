@@ -4203,6 +4203,7 @@ pub(in crate::front::mir) fn mem_size_align(
     let decl = llbc.type_by_id(id)?;
     let target = layout_target();
     if args.is_empty()
+        && decl.has_layout_entry_for(&target)
         && let Some(layout) = decl.layout_for_target(llbc, &target)
         && let (Some(size), Some(align)) = (layout.size, layout.align)
     {
@@ -4433,7 +4434,8 @@ pub(in crate::front::mir) fn instantiated_field_size_align(
     let id = adt.get("id")?.as_u64()?;
     let decl = llbc.type_by_id(id)?;
     let target = layout_target();
-    if let Some((size, align)) = decl.size_align_for_target(llbc, &target)
+    if decl.has_layout_entry_for(&target)
+        && let Some((size, align)) = decl.size_align_for_target(llbc, &target)
         && let (Some(s), Some(a)) = (size, align)
     {
         return Some((s, a));
