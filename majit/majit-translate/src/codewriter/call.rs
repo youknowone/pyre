@@ -8849,11 +8849,11 @@ impl CallControl {
             // type string, so `is_known_struct` is false and it stays a
             // single pointer leaf.
             if self.is_known_struct(fty) {
-                // pyre names a leaf of a by-value nested struct with the
-                // dotted `outer.inner` spelling on the outer GC owner
-                // (`heaptracker.py all_fielddescrs` flattens the nested
-                // STRUCT's leaves into the owner). Resolve that leaf here
-                // so the owner's `(STRUCT, fieldname)` descr exists.
+                // Dotted `outer.inner` on the GC owner names a leaf of a
+                // by-value nested struct. Geometry is the flattened
+                // offset (`heaptracker.py all_fielddescrs`). The mint
+                // tail rekeys an offset-zero first-field leaf as
+                // `(Parent, x)` (`descr.py get_field_descr`).
                 if let Some(tail) = field_name
                     .strip_prefix(fname.as_str())
                     .and_then(|rest| rest.strip_prefix('.'))
@@ -8880,6 +8880,22 @@ impl CallControl {
             offset = offset.saturating_add(field_size);
         }
         let (flag, ir_type, field_size, offset) = leaf?;
+        // `heaptracker.py all_fielddescrs` + `descr.py get_field_descr`:
+        // a dotted leaf on the offset-zero first-field chain is the
+        // nested STRUCT's own field, so the mint tail keys
+        // `(Parent, x)` rather than `(Child, "base.x")`.
+        // `rclass.py InstanceRepr.getfield` casts to that base.
+        let declaring = crate::codewriter::heaptracker::declaring_owner_of_dotted_leaf(
+            self, owner_root, field_name,
+        );
+        let (owner_root, field_name, owner_id) = match &declaring {
+            Some((declaring_owner, local_leaf)) => (
+                declaring_owner.as_str(),
+                local_leaf.as_str(),
+                majit_ir::descr::struct_id_for_name(declaring_owner),
+            ),
+            None => (owner_root, field_name, owner_id),
+        };
         // `descr.py get_field_descr(gccache, STRUCT,
         // fieldname)` cache-or-mint: a `(STRUCT, fieldname)`
         // cache hit returns the runtime
@@ -38069,6 +38085,177 @@ mod tests {
                 .any(|row| std::ptr::addr_eq(std::sync::Arc::as_ptr(row), fd)),
             "returned descr is the listed row"
         );
+    }
+
+    fn g9s2_cc(rows: &[(&str, &[(&str, &str)])]) -> CallControl {
+        let mut cc = CallControl::new();
+        let mut fields = crate::front::StructFieldRegistry::default();
+        let mut known = std::collections::HashSet::new();
+        for (owner, fs) in rows {
+            known.insert((*owner).to_string());
+            fields.fields.insert(
+                (*owner).to_string(),
+                fs.iter()
+                    .map(|(n, t)| ((*n).to_string(), (*t).to_string()))
+                    .collect::<Vec<_>>(),
+            );
+        }
+        cc.set_known_struct_names(known);
+        cc.set_struct_fields(fields);
+        cc
+    }
+
+    fn g9s2_struct_key(owner: &str) -> majit_ir::descr::LLType {
+        majit_ir::descr::LLType::Struct(majit_ir::descr::path_hash(
+            &majit_ir::descr::canonical_struct_name(owner),
+        ))
+    }
+
+    fn g9s2_assert_field_identity(
+        member: &majit_ir::effectinfo::DescrSetMember,
+        fd: &dyn majit_ir::descr::FieldDescr,
+        owner: &str,
+        local: &str,
+    ) {
+        let key = g9s2_struct_key(owner);
+        match member {
+            majit_ir::effectinfo::DescrSetMember::Field {
+                struct_id,
+                field_name,
+            } => {
+                assert_eq!(majit_ir::descr::LLType::Struct(*struct_id), key);
+                assert_eq!(field_name, local);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(fd.field_key(), local);
+        let parent = fd.get_parent_descr().expect("parent size descr");
+        assert_eq!(parent.as_size_descr().expect("size descr").cache_key(), {
+            let majit_ir::descr::LLType::Struct(id) = key else {
+                unreachable!("g9s2_struct_key is LLType::Struct")
+            };
+            id
+        });
+    }
+
+    /// `child.base.x` on the offset-zero first-field chain is
+    /// `get_field_descr(Parent, x)`.
+    #[test]
+    fn fielddescrof_inherited_dotted_leaf_is_parent_owned_one_hop() {
+        use crate::model::ImmutableRank;
+        let parent = "g9s2_hop1_Parent";
+        let child = "g9s2_hop1_Child";
+        let mut cc = g9s2_cc(&[
+            (parent, &[("x", "i64")]),
+            (child, &[("base", parent), ("y", "i64")]),
+        ]);
+        cc.immutable_fields_by_struct.insert(
+            parent.to_string(),
+            vec![("x".to_string(), ImmutableRank::Immutable)],
+        );
+        let (from_parent, parent_member) = cc
+            .fielddescrof_keyed(0, parent, None, "x")
+            .expect("direct Parent.x");
+        let (from_child, child_member) = cc
+            .fielddescrof_keyed(1, child, None, "base.x")
+            .expect("inherited Child.base.x");
+        let fd = from_child.as_field_descr().expect("field descr");
+        g9s2_assert_field_identity(&child_member, fd, parent, "x");
+        g9s2_assert_field_identity(
+            &parent_member,
+            from_parent.as_field_descr().expect("parent field"),
+            parent,
+            "x",
+        );
+        assert!(
+            std::sync::Arc::ptr_eq(&from_parent, &from_child),
+            "inherited leaf shares the Parent cache Arc"
+        );
+        assert!(fd.is_immutable(), "immutability is Parent.x");
+    }
+
+    #[test]
+    fn fielddescrof_inherited_dotted_leaf_is_parent_owned_two_hops() {
+        let parent = "g9s2_hop2_Parent";
+        let mid = "g9s2_hop2_Mid";
+        let child = "g9s2_hop2_Child";
+        let cc = g9s2_cc(&[
+            (parent, &[("x", "i64")]),
+            (mid, &[("base", parent)]),
+            (child, &[("base", mid), ("y", "i64")]),
+        ]);
+        let (descr, member) = cc
+            .fielddescrof_keyed(0, child, None, "base.base.x")
+            .expect("two-hop inherited leaf");
+        let fd = descr.as_field_descr().expect("field descr");
+        g9s2_assert_field_identity(&member, fd, parent, "x");
+    }
+
+    #[test]
+    fn fielddescrof_first_field_at_nonzero_offset_stays_child_owned() {
+        use crate::codewriter::call::{StructFieldLayout, StructLayout};
+        let parent = "g9s2_nz_Parent";
+        let child = "g9s2_nz_Child";
+        let mut cc = g9s2_cc(&[
+            (parent, &[("x", "i64")]),
+            (child, &[("base", parent), ("y", "i64")]),
+        ]);
+        let child_id = majit_ir::descr::StructId::from_canonical(child);
+        cc.set_struct_layout(
+            child_id,
+            StructLayout {
+                size: 16,
+                align: 8,
+                gckind: crate::translator::rtyper::lltypesystem::lltype::GcKind::Gc,
+                repr_transparent: false,
+                fields: vec![StructFieldLayout {
+                    name: "base".to_string(),
+                    offset: 8,
+                    size: 8,
+                    flag: majit_ir::descr::ArrayFlag::Struct,
+                    field_type: majit_ir::value::Type::Ref,
+                    rank: None,
+                }],
+                host: None,
+                ll_struct: std::cell::RefCell::new(None),
+                ll_struct_by_args: std::cell::RefCell::new(std::collections::HashMap::new()),
+            },
+        );
+        let (descr, member) = cc
+            .fielddescrof_keyed(0, child, Some(child_id), "base.x")
+            .expect("nonzero-offset first nested leaf");
+        let fd = descr.as_field_descr().expect("field descr");
+        g9s2_assert_field_identity(&member, fd, child, "base.x");
+    }
+
+    #[test]
+    fn fielddescrof_non_first_nested_struct_stays_child_owned() {
+        let nested = "g9s2_nf_Nested";
+        let child = "g9s2_nf_Child";
+        let cc = g9s2_cc(&[
+            (nested, &[("x", "i64")]),
+            (child, &[("y", "i64"), ("nested", nested)]),
+        ]);
+        let (descr, member) = cc
+            .fielddescrof_keyed(0, child, None, "nested.x")
+            .expect("non-first nested leaf");
+        let fd = descr.as_field_descr().expect("field descr");
+        g9s2_assert_field_identity(&member, fd, child, "nested.x");
+    }
+
+    #[test]
+    fn fielddescrof_direct_field_stays_on_the_enclosing_struct() {
+        let parent = "g9s2_df_Parent";
+        let child = "g9s2_df_Child";
+        let cc = g9s2_cc(&[
+            (parent, &[("x", "i64")]),
+            (child, &[("base", parent), ("y", "i64")]),
+        ]);
+        let (descr, member) = cc
+            .fielddescrof_keyed(0, child, None, "y")
+            .expect("direct child field");
+        let fd = descr.as_field_descr().expect("field descr");
+        g9s2_assert_field_identity(&member, fd, child, "y");
     }
 
     /// The embedded object header contributes no slot, the way recursing
