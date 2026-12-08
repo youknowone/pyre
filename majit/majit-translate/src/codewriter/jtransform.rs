@@ -11633,6 +11633,32 @@ impl<'a> Transformer<'a> {
         RewriteResult::Replace(ops)
     }
 
+    /// Constant 0 of int kind, or a null pointer constant, including an
+    /// Identity of either (`renamings` / `renamings_constants`).
+    fn stored_value_is_constant_null(&self, graph: &FunctionGraph, value: &LinkArg) -> bool {
+        if crate::model::link_arg_is_int_zero(graph, value) {
+            return true;
+        }
+        match value {
+            LinkArg::Const(c) => ConstKind::from_constant(c).is_null_ref(),
+            LinkArg::Value(variable) => {
+                renamed_constant_of(graph, variable, &self.aliases, &self.renamings_constants)
+                    .is_some_and(|kind| {
+                        kind.is_null_ref()
+                            || matches!(
+                                kind,
+                                ConstKind::Value(
+                                    crate::flowspace::model::ConstValue::Int(0)
+                                        | crate::flowspace::model::ConstValue::UInt(0)
+                                        | crate::flowspace::model::ConstValue::Int128(0)
+                                        | crate::flowspace::model::ConstValue::UInt128(0)
+                                )
+                            )
+                    })
+            }
+        }
+    }
+
     /// RPython: rewrite_op_setfield
     fn rewrite_op_setfield(
         &mut self,
@@ -11656,6 +11682,21 @@ impl<'a> Transformer<'a> {
                 .callcontrol
                 .as_deref()
                 .is_some_and(|cc| crate::codewriter::heaptracker::is_typeptr_field(cc, field))
+        {
+            self.notes.push(GraphTransformNote {
+                function: graph_name.to_string(),
+                detail: format!("rewrite: setfield({}) → dropped", field.name),
+            });
+            return RewriteResult::Replace(Vec::new());
+        }
+        // The mutate word is initialised by `new` (`rewrite.py clear_gc_fields`,
+        // `_bh_malloc` clear), as typeptr is.
+        if matches!(&op.kind, OpKind::FieldWrite { .. })
+            && self
+                .callcontrol
+                .as_deref()
+                .is_some_and(|cc| cc.field_is_mutate_word(field.owner_root.as_deref(), &field.name))
+            && self.stored_value_is_constant_null(graph, value)
         {
             self.notes.push(GraphTransformNote {
                 function: graph_name.to_string(),
@@ -50411,6 +50452,145 @@ mod tests {
                 })
             }),
             "typeptr store on new_with_vtable must drop"
+        );
+    }
+
+    fn install_quasi_layout(cc: &mut crate::call::CallControl, owner: &str, field: &str) {
+        let layout = crate::call::StructLayout {
+            size: 8,
+            align: 8,
+            gckind: crate::translator::rtyper::lltypesystem::lltype::GcKind::Gc,
+            repr_transparent: false,
+            fields: vec![crate::call::StructFieldLayout {
+                name: field.to_string(),
+                offset: 0,
+                size: 8,
+                flag: majit_ir::descr::ArrayFlag::Pointer,
+                field_type: majit_ir::value::Type::Ref,
+                rank: Some(crate::model::ImmutableRank::QuasiImmutable),
+            }],
+            host: None,
+            ll_struct: std::cell::RefCell::new(None),
+            ll_struct_by_args: std::cell::RefCell::new(std::collections::HashMap::new()),
+        };
+        cc.set_struct_layout(majit_ir::descr::StructId::from_canonical(owner), layout);
+    }
+
+    /// Constant-null store of a mutate word drops, as typeptr does
+    /// (`rewrite.py clear_gc_fields` / `_bh_malloc` clear).
+    #[test]
+    fn rewrite_op_setfield_drops_constant_null_mutate_word() {
+        use crate::call::CallControl;
+
+        let mut cc = CallControl::new();
+        install_quasi_layout(&mut cc, "ModuleDictStrategy", "version");
+
+        let mut graph = FunctionGraph::new("new");
+        let bb = graph.startblock;
+        let obj = graph
+            .push_op_var(
+                bb,
+                OpKind::Input {
+                    name: "strategy".to_string(),
+                    ty: ValueType::Ref(None),
+                    class_root: None,
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        let zero = graph.push_op_var(bb, OpKind::ConstInt(0), true).unwrap();
+        graph.push_op_var(
+            bb,
+            OpKind::FieldWrite {
+                base: obj.clone(),
+                field: crate::model::FieldDescriptor::new(
+                    "mutate_version",
+                    Some("ModuleDictStrategy".into()),
+                ),
+                value: LinkArg::Value(zero),
+                ty: ValueType::Int,
+            },
+            false,
+        );
+        graph.set_return(bb, Some(obj));
+        let result = Transformer::new(&GraphTransformConfig::default())
+            .with_callcontrol(&mut cc)
+            .transform(&graph);
+        assert!(
+            result.graph.blocks.iter().all(|block| {
+                block.operations.iter().all(|op| {
+                    !matches!(
+                        &op.kind,
+                        OpKind::FieldWrite { field, .. } if field.name == "mutate_version"
+                    )
+                })
+            }),
+            "constant-null mutate_version store must drop"
+        );
+    }
+
+    /// A non-null store to a mutate word is not dropped.
+    #[test]
+    fn rewrite_op_setfield_keeps_non_null_mutate_word_store() {
+        use crate::call::CallControl;
+
+        let mut cc = CallControl::new();
+        install_quasi_layout(&mut cc, "ModuleDictStrategy", "version");
+
+        let mut graph = FunctionGraph::new("publish_version");
+        let bb = graph.startblock;
+        let obj = graph
+            .push_op_var(
+                bb,
+                OpKind::Input {
+                    name: "strategy".to_string(),
+                    ty: ValueType::Ref(None),
+                    class_root: None,
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        let watcher = graph
+            .push_op_var(
+                bb,
+                OpKind::Input {
+                    name: "watcher".to_string(),
+                    ty: ValueType::Ref(None),
+                    class_root: None,
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        graph.push_op_var(
+            bb,
+            OpKind::FieldWrite {
+                base: obj,
+                field: crate::model::FieldDescriptor::new(
+                    "mutate_version",
+                    Some("ModuleDictStrategy".into()),
+                ),
+                value: LinkArg::from(watcher),
+                ty: ValueType::Ref(None),
+            },
+            false,
+        );
+        graph.set_return(bb, None);
+        let result = Transformer::new(&GraphTransformConfig::default())
+            .with_callcontrol(&mut cc)
+            .transform(&graph);
+        assert!(
+            result.graph.blocks.iter().any(|block| {
+                block.operations.iter().any(|op| {
+                    matches!(
+                        &op.kind,
+                        OpKind::FieldWrite { field, .. } if field.name == "mutate_version"
+                    )
+                })
+            }),
+            "non-null mutate_version store must remain"
         );
     }
 

@@ -6082,6 +6082,22 @@ impl StructFieldLayout {
     }
 }
 
+/// `rclass.py InstanceRepr._setup_repr`: `mutate_<q>` (and the lock word
+/// after it) exists for each quasi-immutable `<q>` of the same STRUCT.
+pub(crate) fn is_mutate_word(
+    rank_of: impl Fn(&str) -> Option<crate::model::ImmutableRank>,
+    field_name: &str,
+) -> bool {
+    let Some(rest) = field_name.strip_prefix("mutate_") else {
+        return false;
+    };
+    if rank_of(rest).is_some_and(|r| r.is_quasi_immutable()) {
+        return true;
+    }
+    rest.strip_suffix("_lock")
+        .is_some_and(|plain| rank_of(plain).is_some_and(|r| r.is_quasi_immutable()))
+}
+
 /// RPython `isinstance(FIELD, lltype.Struct)` parity for the textual type
 /// carrier used by the Rust front end.  A spelling can occur in the global
 /// declaration census as well as in a field row, but pointer wrappers remain
@@ -6433,6 +6449,20 @@ impl StructLayout {
         }
     }
 
+    /// `rclass.py InstanceRepr._setup_repr`: `mutate_<q>` exists when this
+    /// STRUCT ranks `<q>` quasi-immutable. The rank lives on field `<q>`.
+    pub fn field_is_mutate_word(&self, name: &str) -> bool {
+        is_mutate_word(
+            |q| {
+                self.fields
+                    .iter()
+                    .find(|field| field.name == q)
+                    .and_then(|field| field.rank)
+            },
+            name,
+        )
+    }
+
     /// Build a StructLayout from type-string heuristic.
     /// Used at pipeline init to populate struct_layouts from struct_fields.
     /// The runtime can later override with actual layout via set_struct_layout().
@@ -6522,6 +6552,18 @@ impl StructLayout {
                 known_struct_sizes,
                 raw_alloc_flavor_structs,
             );
+            // `rclass.py InstanceRepr._setup_repr` types the hidden word
+            // `OBJECTPTR`; `get_type_flag` of the host `AtomicPtr` does not.
+            let (flag, field_type, field_size) =
+                if is_mutate_word(|q| immutable_field_ranks.get(q).copied(), name) {
+                    (
+                        majit_ir::descr::ArrayFlag::Pointer,
+                        majit_ir::value::Type::Ref,
+                        crate::layout::target_word_size(),
+                    )
+                } else {
+                    (flag, field_type, field_size)
+                };
             let rank = immutable_field_ranks.get(name).copied();
             if field_type == majit_ir::value::Type::Void || field_size == 0 {
                 // `lltype.Void` still occupies a `_names` slot
@@ -6688,6 +6730,18 @@ impl StructLayout {
                 known_struct_sizes,
                 raw_alloc_flavor_structs,
             );
+            // `rclass.py InstanceRepr._setup_repr` types the hidden word
+            // `OBJECTPTR`; `get_type_flag` of the host `AtomicPtr` does not.
+            let (flag, field_type, field_size) =
+                if is_mutate_word(|q| immutable_field_ranks.get(q).copied(), name) {
+                    (
+                        majit_ir::descr::ArrayFlag::Pointer,
+                        majit_ir::value::Type::Ref,
+                        crate::layout::target_word_size(),
+                    )
+                } else {
+                    (flag, field_type, field_size)
+                };
             let rank = immutable_field_ranks.get(name).copied();
             let size = if field_type == majit_ir::value::Type::Void || field_size == 0 {
                 0
@@ -7200,6 +7254,15 @@ impl CallControl {
             return self.rank_for_owner_spelling(stripped.as_ref(), field_name);
         }
         None
+    }
+
+    /// True when `field_name` is a rtyper-owned mutate word of `owner`.
+    /// `STRUCT._immutable_field` is the owner's layout rank of `<q>`.
+    pub fn field_is_mutate_word(&self, owner_root: Option<&str>, field_name: &str) -> bool {
+        owner_root.is_some_and(|owner| {
+            self.struct_layout_for(owner)
+                .is_some_and(|layout| layout.field_is_mutate_word(field_name))
+        })
     }
 
     fn rank_for_owner_spelling(
@@ -21214,6 +21277,185 @@ mod tests {
             cc.field_immutability(Some("other::CodeObject<ConstantData>"), "varnames"),
             None
         );
+    }
+
+    /// `rclass.py InstanceRepr._setup_repr` names `mutate_<q>` only when
+    /// `<q>` carries the quasi-immutable rank on the owning STRUCT.
+    #[test]
+    fn is_mutate_word_requires_quasi_rank_on_owner() {
+        use crate::model::ImmutableRank;
+
+        let rank_of = |q: &str| match q {
+            "fget" | "x_lock" => Some(ImmutableRank::QuasiImmutable),
+            "caches" => Some(ImmutableRank::Immutable),
+            _ => None,
+        };
+        assert!(is_mutate_word(rank_of, "mutate_fget"));
+        assert!(is_mutate_word(rank_of, "mutate_fget_lock"));
+        assert!(is_mutate_word(rank_of, "mutate_x_lock"));
+        assert!(is_mutate_word(rank_of, "mutate_x_lock_lock"));
+        assert!(!is_mutate_word(rank_of, "fget"));
+        assert!(!is_mutate_word(rank_of, "mutate_foo"));
+        assert!(!is_mutate_word(rank_of, "mutate_caches"));
+        assert!(!is_mutate_word(rank_of, "mutate_caches_lock"));
+        assert!(!is_mutate_word(rank_of, "base.mutate_fget"));
+        assert!(!is_mutate_word(|_| None, "mutate_fget"));
+    }
+
+    /// After the layout exists, the owner's fields carry the rank.
+    #[test]
+    fn field_is_mutate_word_uses_owner_layout_ranks() {
+        use crate::model::ImmutableRank;
+
+        let mut ranks = HashMap::new();
+        ranks.insert("fget".to_string(), ImmutableRank::QuasiImmutable);
+        ranks.insert("caches".to_string(), ImmutableRank::Immutable);
+        let raw: HashSet<String> = ["QuasiImmut", "QuasiImmutLock"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let layout = StructLayout::from_type_strings(
+            &[
+                ("fget".into(), "*mut ()".into()),
+                ("mutate_fget".into(), "AtomicPtr<QuasiImmut>".into()),
+                (
+                    "mutate_fget_lock".into(),
+                    "AtomicPtr<QuasiImmutLock>".into(),
+                ),
+                ("caches".into(), "*mut ()".into()),
+                ("mutate_caches".into(), "AtomicPtr<QuasiImmut>".into()),
+            ],
+            &HashSet::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &ranks,
+            &raw,
+            &HashMap::new(),
+        );
+        assert!(layout.field_is_mutate_word("mutate_fget"));
+        assert!(layout.field_is_mutate_word("mutate_fget_lock"));
+        assert!(!layout.field_is_mutate_word("mutate_caches"));
+        assert!(!layout.field_is_mutate_word("fget"));
+        assert!(!layout.field_is_mutate_word("base.mutate_fget"));
+
+        let mut cc = CallControl::new();
+        cc.set_struct_layout(
+            majit_ir::descr::StructId::from_canonical("W_Property"),
+            layout,
+        );
+        assert!(cc.field_is_mutate_word(Some("W_Property"), "mutate_fget"));
+        assert!(cc.field_is_mutate_word(Some("W_Property"), "mutate_fget_lock"));
+        assert!(!cc.field_is_mutate_word(Some("W_Property"), "mutate_caches"));
+        assert!(!cc.field_is_mutate_word(Some("W_PropertyUser"), "mutate_fget"));
+        assert!(!cc.field_is_mutate_word(None, "mutate_fget"));
+    }
+
+    /// Host `AtomicPtr` of a raw pointee is Unsigned/Int; a mutate word
+    /// of a `?` field is `OBJECTPTR` (`InstanceRepr._setup_repr`).
+    #[test]
+    fn from_type_strings_retypes_mutate_word_as_objectptr() {
+        use crate::model::ImmutableRank;
+        use majit_ir::descr::ArrayFlag;
+        use majit_ir::value::Type;
+
+        let word = crate::layout::target_word_size();
+        let raw: HashSet<String> = ["QuasiImmut", "QuasiImmutLock"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let mut ranks = HashMap::new();
+        ranks.insert("version".to_string(), ImmutableRank::QuasiImmutable);
+        ranks.insert("caches".to_string(), ImmutableRank::Immutable);
+        let layout = StructLayout::from_type_strings(
+            &[
+                ("mutate_version".into(), "AtomicPtr<QuasiImmut>".into()),
+                (
+                    "mutate_version_lock".into(),
+                    "AtomicPtr<QuasiImmutLock>".into(),
+                ),
+                ("mutate_caches".into(), "AtomicPtr<QuasiImmut>".into()),
+                ("mutate_foo".into(), "AtomicPtr<QuasiImmut>".into()),
+            ],
+            &HashSet::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+            &ranks,
+            &raw,
+            &HashMap::new(),
+        );
+        let version = layout
+            .fields
+            .iter()
+            .find(|field| field.name == "mutate_version")
+            .expect("mutate_version");
+        assert_eq!(version.flag, ArrayFlag::Pointer);
+        assert_eq!(version.field_type, Type::Ref);
+        assert_eq!(version.size, word);
+        assert_eq!(version.rank, None);
+        let lock = layout
+            .fields
+            .iter()
+            .find(|field| field.name == "mutate_version_lock")
+            .expect("mutate_version_lock");
+        assert_eq!(lock.flag, ArrayFlag::Pointer);
+        assert_eq!(lock.field_type, Type::Ref);
+        assert_eq!(lock.size, word);
+        let caches = layout
+            .fields
+            .iter()
+            .find(|field| field.name == "mutate_caches")
+            .expect("mutate_caches");
+        assert_eq!(caches.flag, ArrayFlag::Unsigned);
+        assert_eq!(caches.field_type, Type::Int);
+        let foo = layout
+            .fields
+            .iter()
+            .find(|field| field.name == "mutate_foo")
+            .expect("mutate_foo");
+        assert_eq!(foo.flag, ArrayFlag::Unsigned);
+        assert_eq!(foo.field_type, Type::Int);
+        assert!(layout.holds_gc_pointer());
+    }
+
+    /// Exact-layout synthesis of a missing mutate row uses the same
+    /// `OBJECTPTR` triple.
+    #[test]
+    fn apply_exact_layout_retypes_synthesised_mutate_word() {
+        use crate::model::ImmutableRank;
+        use majit_ir::descr::ArrayFlag;
+        use majit_ir::value::Type;
+
+        let word = crate::layout::target_word_size();
+        let mut layout = StructLayout {
+            size: 0,
+            align: 8,
+            gckind: crate::translator::rtyper::lltypesystem::lltype::GcKind::Raw,
+            repr_transparent: false,
+            fields: Vec::new(),
+            host: None,
+            ll_struct: std::cell::RefCell::new(None),
+            ll_struct_by_args: std::cell::RefCell::new(std::collections::HashMap::new()),
+        };
+        let raw: HashSet<String> = ["QuasiImmut"].into_iter().map(str::to_string).collect();
+        let mut ranks = HashMap::new();
+        ranks.insert("version".to_string(), ImmutableRank::QuasiImmutable);
+        layout.apply_exact_layout(
+            &[("mutate_version".into(), "AtomicPtr<QuasiImmut>".into())],
+            &crate::front::semantic::ExactFieldMap::from_offsets(std::collections::HashMap::from(
+                [("mutate_version".to_string(), 0u64)],
+            )),
+            Some(word as u64),
+            &HashSet::new(),
+            &HashMap::new(),
+            &ranks,
+            &raw,
+        );
+        assert_eq!(layout.fields.len(), 1);
+        assert_eq!(layout.fields[0].name, "mutate_version");
+        assert_eq!(layout.fields[0].flag, ArrayFlag::Pointer);
+        assert_eq!(layout.fields[0].field_type, Type::Ref);
+        assert_eq!(layout.fields[0].size, word);
+        assert_eq!(layout.fields[0].rank, None);
     }
     use crate::model::{
         BlockId, CallTarget, ExitSwitch, FunctionGraph, Link, LinkArg, ValueType,

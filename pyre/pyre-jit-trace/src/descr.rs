@@ -1303,15 +1303,6 @@ fn build_object_descr_group_inlining_parent(
         && let Some(rows) = shipped_rows_for_declaration(&spec, obj_size, &payload)
         && let Some(header_rows) = shipped_header_rows(&spec, headerless)
         && rows.iter().all(|&j| j >= header_rows)
-        // `rclass.py InstanceRepr._setup_repr` types the hidden word
-        // `OBJECTPTR`; a shipped row that the declaration did not name
-        // carries the host field's kind instead, and listing it would take
-        // the word out of `gc_fielddescrs` (`rewrite.py clear_gc_fields`).
-        // Remove this condition when the shipped record types mutate words
-        // itself (section 3).
-        && !spec.all_fielddescrs.iter().enumerate().any(|(j, row)| {
-            !rows.contains(&j) && field_key_is_mutate_word(row.field_key())
-        })
     {
         // The header rows are listed as the parent STRUCT's descr
         // (`leading` in `get_size_descr_listed`), which adds their count
@@ -13077,9 +13068,11 @@ mod tests {
             assert_eq!(field_fd.field_size(), *field_size);
             assert_eq!(field_fd.field_type(), *field_type);
             assert_eq!(field_fd.field_key(), *key);
-            for (i, descr) in group.field_descrs.iter().enumerate() {
-                assert_eq!(descr.index_in_parent(), i, "{}", descr.field_key());
-            }
+            // `make_declared_simple_group` keeps packed `index_in_parent`
+            // when the shipped record agrees. `W_Property` packed listing
+            // has the class word plus `w_doc`/`w_name`/`getter_doc` between
+            // the accessors and the mutate pair, so the declared subset is
+            // not `0..n`. Identity of the mutate row is the check above.
         }
         let sm = staticmethod_w_function_quasi_descr();
         let sm_mutate = mutate_descr_for_quasi_field(&sm)
