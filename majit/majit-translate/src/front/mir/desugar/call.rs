@@ -10990,9 +10990,10 @@ impl<'a> Lowering<'a> {
     }
 
     /// FunDecls this call looks inside (`find_all_graphs`). Empty is
-    /// residual: no graph, or a family that mixes residual candidates
-    /// (`FunctionsPBCRepr.call`). Direct `Fun` and resolved `Trait` are
-    /// one candidate; `CallKind::Ptr` is not a lowerable graph yet.
+    /// residual: no body in this artefact, or a family that mixes residual
+    /// candidates (`FunctionsPBCRepr.call`). Direct `Fun` and resolved
+    /// `Trait` are one candidate; `CallKind::Ptr` is not a lowerable graph
+    /// yet.
     fn look_inside_call_fun_decls(
         &self,
         func: &CallFunc,
@@ -11025,7 +11026,11 @@ impl<'a> Lowering<'a> {
             let Some(fd) = self.llbc.fn_by_id(id) else {
                 return Vec::new();
             };
-            if fun_decl_is_residual(self.llbc, fd, self.dont_look_inside, self.struct_fields) {
+            // `ensure_cached_graph` lowers this artefact's own body; an import of another
+            // crate's graph takes the cross-crate BindingKey call instead.
+            if !fd.has_unstructured_body()
+                || fun_decl_is_residual(self.llbc, fd, self.dont_look_inside, self.struct_fields)
+            {
                 return Vec::new();
             }
             fds.push(fd);
