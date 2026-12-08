@@ -4587,10 +4587,6 @@ fn register_shared_pyobject_w_class_in(
     // `descr.py get_size_descr` one `cache[STRUCT]` entry; the STRUCT key
     // is the crate-stripped def path (`path_hash_stripped_crate`,
     // `getuniqueclassdef_for_struct_root("pyobject::PyObject")`).
-    // The two other spellings still have readers (`make_descr_from_bh`
-    // owners `"PyObject"` / `"pyre_object::pyobject::PyObject"`, and
-    // `_cache_field` lookups in `w_class_descr_registers_without_replacing_a_cached_row`);
-    // they share this Arc rather than minting a second SizeDescr.
     let size = std::mem::size_of::<pyre_object::pyobject::PyObject>();
     let key = LLType::Struct(path_hash("pyobject::PyObject"));
     let parent = gc.get_size_descr_fieldless(
@@ -4620,15 +4616,6 @@ fn register_shared_pyobject_w_class_in(
         .or_default()
         .entry("w_class".to_string())
         .or_insert_with(|| fd.clone());
-    for name in ["PyObject", "pyre_object::pyobject::PyObject"] {
-        let alias_key = LLType::Struct(path_hash(name));
-        gc.register_keyed_size(alias_key.clone(), parent.clone());
-        gc._cache_field
-            .entry(alias_key)
-            .or_default()
-            .entry("w_class".to_string())
-            .or_insert_with(|| fd.clone());
-    }
 }
 
 fn register_shared_pyobject_w_class(fd: &Arc<majit_ir::descr::SimpleFieldDescr>) {
@@ -14891,7 +14878,7 @@ mod tests {
     }
 
     /// A `PyObject.w_class` `BhDescr` describing the same access as the
-    /// canonical header descr, for both owner spellings the codewriter emits.
+    /// canonical header descr (`fielddescrof` / `canonical_field_owner`).
     fn w_class_bh(owner: &str, field_size: usize) -> majit_jitcode::jitcode::BhDescr {
         use majit_ir::descr::ArrayFlag;
         use majit_jitcode::jitcode::BhDescr;
@@ -14935,20 +14922,14 @@ mod tests {
         use majit_ir::descr::{LLType, gc_cache, path_hash};
         let _ = w_class_descr();
         let gc = gc_cache().lock();
-        for name in [
-            "PyObject",
-            "pyobject::PyObject",
-            "pyre_object::pyobject::PyObject",
-        ] {
-            let key = LLType::Struct(path_hash(name));
-            assert!(
-                gc._cache_field
-                    .get(&key)
-                    .and_then(|inner| inner.get("w_class"))
-                    .is_some(),
-                "{name} must have a w_class cache row"
-            );
-        }
+        let key = LLType::Struct(path_hash("pyobject::PyObject"));
+        assert!(
+            gc._cache_field
+                .get(&key)
+                .and_then(|inner| inner.get("w_class"))
+                .is_some(),
+            "pyobject::PyObject must have a w_class cache row"
+        );
     }
 
     #[test]
@@ -15172,14 +15153,12 @@ mod tests {
     fn make_descr_from_bh_bridges_pyobject_w_class_to_the_walker_descr() {
         let canonical = w_class_descr();
         let width = W_CLASS_FIELD_DESCR.field_size();
-
-        for owner in ["PyObject", "pyre_object::pyobject::PyObject"] {
-            let descr = make_descr_from_bh(&w_class_bh(owner, width));
-            assert!(
-                std::sync::Arc::ptr_eq(&descr, &canonical),
-                "{owner}.w_class must bridge to the walker's w_class descr Arc",
-            );
-        }
+        let owner = "pyobject::PyObject";
+        let descr = make_descr_from_bh(&w_class_bh(owner, width));
+        assert!(
+            std::sync::Arc::ptr_eq(&descr, &canonical),
+            "{owner}.w_class must bridge to the walker's w_class descr Arc",
+        );
     }
 
     /// `descr.py` `get_field_descr` is first-wins: a later request for
@@ -15195,17 +15174,16 @@ mod tests {
             .expect("w_class descr")
             .field_size();
 
-        for owner in ["PyObject", "pyre_object::pyobject::PyObject"] {
-            let descr = make_descr_from_bh(&w_class_bh(owner, narrower));
-            assert!(
-                std::sync::Arc::ptr_eq(&descr, &canonical),
-                "{owner}.w_class must keep the interned descr on a width mismatch",
-            );
-            assert_eq!(
-                descr.as_field_descr().map(|f| f.field_size()),
-                Some(cached_width),
-            );
-        }
+        let owner = "pyobject::PyObject";
+        let descr = make_descr_from_bh(&w_class_bh(owner, narrower));
+        assert!(
+            std::sync::Arc::ptr_eq(&descr, &canonical),
+            "{owner}.w_class must keep the interned descr on a width mismatch",
+        );
+        assert_eq!(
+            descr.as_field_descr().map(|f| f.field_size()),
+            Some(cached_width),
+        );
     }
 
     #[test]
@@ -17921,9 +17899,7 @@ fn census_hash_reproduces(spelling: &str, want: u64) -> Option<&'static str> {
 /// `pyframe::FrameDebugData.gc`. `PYTRACEBACK_DESCR_GROUP` keys
 /// `cache_key_name` `"PyTraceback"` (`struct_key_from_owner_or_name`).
 const CENSUS_EXTRA_SPELLINGS: &[&str] = &[
-    "PyObject",
     "pyobject::PyObject",
-    "pyre_object::pyobject::PyObject",
     "stringbuilder",
     "stringpiece",
     "rlist.LIST",
