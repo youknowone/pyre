@@ -5903,6 +5903,7 @@ fn bh_field_spec_from_parts(
     crate::jitcode::BhFieldSpec {
         index,
         field_key: field_name.to_string(),
+        declaring_struct_key: 0,
         name: bh_field_name(owner, field_name),
         offset,
         field_size,

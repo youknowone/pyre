@@ -6969,6 +6969,7 @@ mod tests {
         let spec = majit_jitcode::jitcode::BhFieldSpec {
             index: 0,
             field_key: "acq".to_string(),
+            declaring_struct_key: 0,
             name: "acq".to_string(),
             offset: 0,
             field_size: 8,
@@ -7012,6 +7013,7 @@ mod tests {
         let spec = majit_jitcode::jitcode::BhFieldSpec {
             index: 0,
             field_key: field.to_string(),
+            declaring_struct_key: 0,
             name: field.to_string(),
             offset: 0,
             field_size: 8,
@@ -7156,6 +7158,7 @@ mod tests {
         let field = majit_jitcode::jitcode::BhFieldSpec {
             index: 0,
             field_key: "imm".to_string(),
+            declaring_struct_key: 0,
             name: "imm".to_string(),
             offset: 0,
             field_size: 8,
@@ -7198,6 +7201,7 @@ mod tests {
         let field = majit_jitcode::jitcode::BhFieldSpec {
             index: 0,
             field_key: "imm".to_string(),
+            declaring_struct_key: 0,
             name: "imm".to_string(),
             offset: 0,
             field_size: 8,
@@ -7362,6 +7366,7 @@ mod tests {
         let spec = majit_jitcode::jitcode::BhFieldSpec {
             index: 0,
             field_key: "slot".to_string(),
+            declaring_struct_key: 0,
             name: "slot".to_string(),
             offset: 0,
             field_size: 8,
@@ -7440,6 +7445,7 @@ mod tests {
         let spec = |field: &str, offset: usize, index: u32| majit_jitcode::jitcode::BhFieldSpec {
             index,
             field_key: field.to_string(),
+            declaring_struct_key: 0,
             name: field.to_string(),
             offset,
             field_size: 8,
@@ -7482,6 +7488,7 @@ mod tests {
         let spec = |field: &str| majit_jitcode::jitcode::BhFieldSpec {
             index: 0,
             field_key: field.to_string(),
+            declaring_struct_key: 0,
             name: field.to_string(),
             offset: 0,
             field_size: 8,

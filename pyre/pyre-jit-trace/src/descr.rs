@@ -11467,6 +11467,7 @@ mod tests {
         let class_word = BhFieldSpec {
             index: 0,
             field_key: "w_class".into(),
+            declaring_struct_key: 0,
             name: "PyObject.w_class".into(),
             offset: W_CLASS_OFFSET,
             field_size: WORD,
@@ -11483,6 +11484,7 @@ mod tests {
         let intval = BhFieldSpec {
             index: 1,
             field_key: "intval".into(),
+            declaring_struct_key: 0,
             name: "W_IntObject.intval".into(),
             offset: 16,
             field_size: 8,
@@ -13370,6 +13372,7 @@ mod tests {
                 BhFieldSpec {
                     index: 0,
                     field_key: "next".into(),
+                    declaring_struct_key: 0,
                     name: "Cell.next".into(),
                     offset: 8,
                     field_size: 8,
@@ -13386,6 +13389,7 @@ mod tests {
                 BhFieldSpec {
                     index: 1,
                     field_key: "value".into(),
+                    declaring_struct_key: 0,
                     name: "Cell.value".into(),
                     offset: 16,
                     field_size: 8,
@@ -13470,6 +13474,7 @@ mod tests {
             all_fielddescrs: vec![BhFieldSpec {
                 index: 0,
                 field_key: "payload".into(),
+                declaring_struct_key: 0,
                 name: "Shell.payload".into(),
                 offset: 0,
                 field_size: 8,
@@ -13534,6 +13539,7 @@ mod tests {
             all_fielddescrs: vec![BhFieldSpec {
                 index: 0,
                 field_key: "__discriminant".into(),
+                declaring_struct_key: 0,
                 name: "Result.__discriminant".into(),
                 offset: 0,
                 field_size: 8,
@@ -13577,6 +13583,7 @@ mod tests {
             all_fielddescrs: vec![BhFieldSpec {
                 index: 0,
                 field_key: "localspluskinds".into(),
+                declaring_struct_key: 0,
                 name: "CodeObject.localspluskinds".into(),
                 offset: 216,
                 field_size,
@@ -13687,6 +13694,7 @@ mod tests {
             all_fielddescrs: vec![BhFieldSpec {
                 index: 0,
                 field_key: "buffer".into(),
+                declaring_struct_key: 0,
                 name: "Owner.buffer".into(),
                 offset: 16,
                 field_size: 8,
@@ -13727,6 +13735,7 @@ mod tests {
             all_fielddescrs: vec![BhFieldSpec {
                 index: 1,
                 field_key: "imp".into(),
+                declaring_struct_key: 0,
                 name: "DictStrategyRef.imp".into(),
                 offset: 8,
                 field_size: 8,
@@ -13848,6 +13857,7 @@ mod tests {
             all_fielddescrs: vec![BhFieldSpec {
                 index: 1,
                 field_key: "imp".into(),
+                declaring_struct_key: 0,
                 name: "DictStrategyRef.imp".into(),
                 offset: 8,
                 field_size: 8,
@@ -14200,6 +14210,7 @@ mod tests {
                 BhFieldSpec {
                     index: index_in_parent as u32,
                     field_key: field_key.into(),
+                    declaring_struct_key: 0,
                     name: format!("T{owner_id}.{field_key}"),
                     offset,
                     field_size: 8,
@@ -14371,6 +14382,7 @@ mod tests {
         let dotted = BhFieldSpec {
             index: 0,
             field_key: "key.__pos_0".into(),
+            declaring_struct_key: 0,
             name: "Entry.key.__pos_0".into(),
             offset: 0,
             field_size: 8,
@@ -14387,6 +14399,7 @@ mod tests {
         let hash = BhFieldSpec {
             index: 1,
             field_key: "f_hash".into(),
+            declaring_struct_key: 0,
             name: "Entry.f_hash".into(),
             offset: 8,
             field_size: 8,
@@ -14465,6 +14478,7 @@ mod tests {
         let capacity = BhFieldSpec {
             index: 0,
             field_key: "capacity".into(),
+            declaring_struct_key: 0,
             name: "ItemsBlock.capacity".into(),
             offset: 0,
             field_size: std::mem::size_of::<usize>(),
@@ -14948,6 +14962,7 @@ mod tests {
                 all_fielddescrs: vec![majit_jitcode::jitcode::BhFieldSpec {
                     index: 0,
                     field_key: "intval".into(),
+                    declaring_struct_key: 0,
                     name: "W_IntObject.intval".into(),
                     offset: 16,
                     field_size: 8,
@@ -14981,6 +14996,7 @@ mod tests {
                 all_fielddescrs: vec![BhFieldSpec {
                     index: 0,
                     field_key: "probe".into(),
+                    declaring_struct_key: 0,
                     name: "NotARealStruct.probe".into(),
                     offset: 8,
                     field_size: 8,
@@ -15088,6 +15104,7 @@ mod tests {
                 BhFieldSpec {
                     index: 0,
                     field_key: "listed".into(),
+                    declaring_struct_key: 0,
                     name: "SubsetStruct.listed".into(),
                     offset: 0,
                     field_size: 8,
@@ -15104,6 +15121,7 @@ mod tests {
                 BhFieldSpec {
                     index: 1,
                     field_key: "leftover".into(),
+                    declaring_struct_key: 0,
                     name: "SubsetStruct.leftover".into(),
                     offset: 8,
                     field_size: 8,
@@ -16843,6 +16861,7 @@ mod tests {
             BhFieldSpec {
                 index: 0,
                 field_key: "x".into(),
+                declaring_struct_key: 0,
                 name: "Point.x".into(),
                 offset: 0,
                 field_size: 8,
@@ -16859,6 +16878,7 @@ mod tests {
             BhFieldSpec {
                 index: 1,
                 field_key: "y".into(),
+                declaring_struct_key: 0,
                 name: "Point.y".into(),
                 offset: 8,
                 field_size: 8,
@@ -19893,6 +19913,7 @@ pub fn make_descr_from_bh(bh: &majit_jitcode::jitcode::BhDescr) -> DescrRef {
                     *is_field_signed,
                 ),
                 field_key: field_key.to_string(),
+                declaring_struct_key: 0,
                 name: full_name,
                 offset: *offset,
                 field_size: *field_size,
