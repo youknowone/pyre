@@ -9895,6 +9895,33 @@ impl<'a> Lowering<'a> {
         {
             self.checked_arith_call_results.push(result_var.clone());
         }
+        // Capture list-family `Vec::pop()` results (`Option<T>`-typed) for
+        // the vec-pop rewiring pass (`front::vec_pop`), which rewrites each
+        // into the raising `[__vec_pop]` marker + IndexError edge
+        // (`rlist.py` `rtype_method_pop` / `ll_pop_default`). Recognition
+        // is the same std-`Vec` owner `rust_vec_std_leaf` uses, plus the
+        // one-word vs list-family split `rust_vec_std_call` /
+        // `list_family_vec_call_is_lowered` already make: a one-word
+        // `Vec<T>` (`tyref_rust_vec_item_kind` is `Some`) stays unrecorded
+        // (`RustVecRepr` rejects pop). The rewrite itself validates the
+        // surrounding Option diamond and declines on any other shape.
+        if let OpKind::Call {
+            target: CallTarget::FunctionPath { segments, .. },
+            args,
+            ..
+        } = &op_kind
+            && rust_vec_std_leaf(segments) == Some("pop")
+            && args.len() == 1
+            && crate::front::result_exc::tyref_is_option(&call.dest.ty, self.llbc)
+            && first_arg_ty.as_ref().is_some_and(|ty| {
+                let peeled = self.tyref_peel_ref_to_pointee(ty);
+                let vec_ty = peeled.as_ref().unwrap_or(ty);
+                tyref_is_vec_value(vec_ty, self.llbc)
+                    && tyref_rust_vec_item_kind(ty, self.llbc).is_none()
+            })
+        {
+            self.vec_pop_call_results.push(result_var.clone());
+        }
         // Capture `Option::ok_or_else(opt, closure)` as a possible immediate
         // continuation of signed checked arithmetic.  The post-pass still
         // validates the producer/consumer CFG adjacency; this site only keeps
