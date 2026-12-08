@@ -241,7 +241,8 @@ why the original failed:
 
 - **Pluggable object spaces** (thunk/taint/logic/proxy spaces). The objspace
   *interface* stays; runtime-swappable semantics died — JIT-hostile,
-  dispatch-costly. Security = rsandbox at the translation layer instead.
+  dispatch-costly. Security = `pyre-sandbox` + `host_seam::sys` + Linux
+  `seccomp` (§1, §3.9) instead.
 - **Multimethod dispatch + table slicing** in the object space.
 - **Two-modules-per-type** layout; EU-era std-objspace shapes generally.
 - **High-level backends / ootype** (JVM/CLI/JS). pyre-wasm is not this: it
@@ -377,11 +378,13 @@ portal green separating profiled and unprofiled cells, and
 opaque residuals delivering `c_call`/`c_return` without aborting compilation.
 Call-free profiled hot loops pay zero overhead. What remains open is
 per-event cost on profiled **call-bearing** loops (~1.1 µs/event vs PyPy's
-0.4 ns): `inline_call.rs` declines inlining when `ec_hook_installed()`, sending
-Python callees through a slow residual (`call_user_function_with_ctx`) instead
-of tracing `call_valuestack` / `funccall_valuestack` — a direct symptom of the
-opaque objspace (§3.8). That is a hypothesis, not a measurement: the two
-figures are from 2026-08-26 and say only that compiling beats not compiling.
+0.4 ns, measured 2026-08-26): `inline_call.rs` declines inlining when
+`ec_hook_installed()`, sending Python callees through a slow residual
+(`call_user_function_with_ctx`) instead of tracing `call_valuestack` /
+`funccall_valuestack` — a direct symptom of the opaque objspace (§3.8). That
+attribution is a hypothesis, not a measurement: the 2026-08-26 control
+measurement only established that compiling with the recorder beats aborting
+compilation.
 
 *Do not retry:* narrowing the old profiled-call decline to upstream's
 `is_builtin_code(w_func)` line alone, without the recorder. It was tried on
@@ -485,11 +488,12 @@ reach, not test headers. One uncensused recognition site remains outside
 Two lessons from those retirements constrain the next ones. A gateway fast
 arm pins its domain *before* the C call and then calls one unboxed leaf; it
 may not test the C result and fall back to the slow path, because the slow
-path has no executable address once that call has run. And `load_deref`
-never fires for a circular reason, not because it is dead: every decline
-reports `OpRef::is_constant` first, so its cell always arrives red —
-closure-callee inlining needs the fold, the fold needs constant cells, and
-constant cells need the inlining.
+path has no executable address once that call has run. And in `load_deref`,
+the **red-cell arm** (`try_walker_read_deref_cell`) now fires actively across
+the synth corpus, while the **constant-cell arm** still never fires for a
+circular reason: cells read out of the frame's cells region arrive red
+(`!OpRef::is_constant`), so constant-cell folding waits on closure-callee
+inlining while inlining waits on constant cells.
 
 **Falsification.** A retirement counts against this entry only if `MAJIT_LOG=1`'s
 `--- trace (before opt) ---` shows the residual replaced by ordinary recorded
@@ -632,10 +636,11 @@ as an aspect-layer property (§3.3), never as interpreter-source complexity.
 
 **Phase D — Platform axes.** The validated axes of l×o×p, modernized:
 **wasm** as the p-axis (browser/edge/embedded — D11.1's reopened questions:
-size budgets, reduced builds, sandbox-by-substrate), **rsandbox** as the
-o-axis security aspect, cross-platform backend maturity (dynasm/AArch64/x86
-via cranelift). Each platform combination enters the supported matrix
-explicitly (§3.6) with its own CI, or stays experimental.
+size budgets, reduced builds, sandbox-by-substrate), **`pyre-sandbox`** (plus
+`host_seam::sys` and Linux `seccomp`) as the o-axis security layer,
+cross-platform backend maturity (dynasm/AArch64/x86 via cranelift). Each
+platform combination enters the supported matrix explicitly (§3.6) with its
+own CI, or stays experimental.
 
 **Phase E — majit as a public framework.** The l-axis: majit as *the* way to
 give a Rust interpreter a tracing JIT — the role RPython proved with

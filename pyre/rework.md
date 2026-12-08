@@ -9,8 +9,8 @@ is the live risk. Keep this document small enough that it is worth re-reading.
 
 Original audit: branch `pc-map`, 2026-07-05, against the charter's axioms A1–A7
 and norms N1–N7. Re-measured 2026-08-08 on `ec-wiring`. Design re-audit
-2026-09-21 on `gate` (F5–F21). Re-verified and pruned 2026-12-07 on `perf-exc`
-(`5f84df8b836`).
+2026-09-21 on `gate` (F5–F21). Re-verified and pruned 2026-12-08 on `perf-exc`
+(base `8e6ff074ba5`).
 
 The verdict has not changed shape: **the skeleton is right, the JIT spine and
 hot-path execution overhead are where the violations live.** The layer map of
@@ -71,11 +71,11 @@ only `gcreftracer` stays GC-internal). **Metric / exit:** shrink
 `EXTRA_ROOT_WALKERS` and `RESCAN_ROOT_WALKERS` to zero embedder callbacks and
 delete the oldgen-nonmoving concession (F18, gated on F17).
 
-### F5–F21 — design audit (2026-09-21, re-measured 2026-12-07)
+### F5–F21 — design audit (2026-09-21, re-measured 2026-12-08)
 
 Six-axis read-only audit against `rpython/jit`, `rpython/translator` and
-`rpython/memory` (originally at `gate` `3ad44d126e9`, re-verified 2026-12-07 at
-`5f84df8b836`). Charter §3.7 (the runtime codewriter), §3.8 (the fold layer)
+`rpython/memory` (originally at `gate` `3ad44d126e9`, re-verified 2026-12-08 at
+`8e6ff074ba5`). Charter §3.7 (the runtime codewriter), §3.8 (the fold layer)
 and §3.3 (threading) already own their areas and are not repeated here. **[v]**
 = every symbol and number in the item was re-derived from the tree on the
 re-verification date; an item without it is audit-reported. F16 closed and
@@ -88,7 +88,7 @@ moved to *Settled*.
   annotator and rtyper run on a `flowspace_adapter` copy and
   `dual_gate_publish_concretetypes` copies back only `getkind(concretetype)`.
   The lowered ops and ll helper graphs are discarded; a Skip
-  (`rtyper-skip-subjects.darwin.txt`: **1,811 lines / 1,806 subjects**,
+  (`rtyper-skip-subjects.darwin.txt`: **1,800 lines / 1,795 subjects**,
   `linux.txt`: **1,785 / 1,780**, down from 1,916 on 09-23) falls to
   `legacy_annotator` / `legacy_resolve`. Violates A1, N2. Raising the Match
   rate never changes which ops `jtransform` consumes. *Exit:* the front end
@@ -172,9 +172,10 @@ moved to *Settled*.
 #### GC (extends F3)
 
 - **F17 — native rooting and write barriers are hand-written. [v]**
-  In `pyre/`: `push_roots(` ×**~3.7k**, `pin_roots(` ×**~1.5k**, `pin!(` /
-  `with_roots!(` ×**~2.5k**, **382** `try_gc_write_barrier*(` calls (**685**
-  `*write_barrier*(`), with no native auto-inserter. Progress on the baseline gate
+  In `pyre/`: `push_roots(` ×**~3.7k**, `pin_root(` ×**~5.2k**,
+  `pin_roots(` ×**~1.5k**, `pin!(` / `with_roots!(` ×**~2.5k**, **382**
+  `try_gc_write_barrier*(` calls (**685** `*write_barrier*(`), with no native
+  auto-inserter. Progress on the baseline gate
   (`majit/gc-root-brackets.baseline.json`): `unbracketed_calls` is now **0** on
   darwin & linux (down from 2,044), leaving **1,032** darwin / **1,050** linux
   `unresolved_collecting_calls` and **2,380** / **2,392**
@@ -325,11 +326,12 @@ impeding PyPy-class performance across native (`dynasm`, `cranelift`) and
     upstream ints/floats carry zero GC pointers). *Hypothesis, not a ruling:*
     the field can go, with the class derived from `ob_type` (builtins) /
     `mapdict` `Terminator.w_cls` (user instances/subclasses) as in PyPy's
-    16 B header. Nothing in the tree records why the field exists or a
-    measurement without it, and the JIT reads it today (`PyObject.w_class`
-    field descrs in `pyre-jit-trace/src/descr.rs`, ~170 `.w_class` reads
-    across `pyre-jit*` / `majit*`), so the first step is that census plus a
-    3.15t observability check, not the removal.
+    16 B header. `pyre-object/src/pyobject.rs` documents why it was added
+    (`__class__ =` mutability and `classmethod_retag_descriptor`), but nothing
+    in the tree measures it against PyPy's header layout, and the JIT reads it
+    today (`PyObject.w_class` field descrs in `pyre-jit-trace/src/descr.rs`,
+    ~170 `.w_class` hits across `pyre-jit*` / `majit*`), so the first step is
+    that census plus a 3.15t observability and benchmark check before removal.
   - `W_ListObject` (`pyre-object/src/listobject.rs`): **112 B vs PyPy 32 B**
     (**3.5×**; `W_ListObjectUser` 128 B) because the strategy tag, `items` and
     four typed arrays are embedded inline instead of PyPy's single erased `lstorage` pointer.
@@ -505,7 +507,7 @@ Close every item via N4/N5/N7, **then delete its section here.**
 ## Settled — do not re-litigate
 
 **Closed findings (one-line verdicts):**
-- *`pc_map` / duplicate Python-PC resume coordinates:* deleted; `SnapshotFrame.pc` is JitCode byte offset everywhere. `recorder.rs::SnapshotFrame` has no `py_pc` field (Python PC is derived); `resume.rs::SnapshotFrame` still carries one, because the resume decoder holds no jitcode metadata to derive it from.
+- *Runtime `metadata.pc_map` / duplicate Python-PC resume coordinates:* deleted (the compile-time exit-recovery `pc_map` in `codewriter.rs` remains, see Smaller open items); `SnapshotFrame.pc` is JitCode byte offset everywhere. `recorder.rs::SnapshotFrame` has no `py_pc` field (Python PC is derived); `resume.rs::SnapshotFrame` still carries one, because the resume decoder holds no jitcode metadata to derive it from.
 - *Three trace-time executors:* `is_full_body_walk`, `PYRE_FULL_BODY_WALK`, and the `OpcodeHandler`-on-`MIFrame` twin are deleted.
 - *Undocumented env gates:* `pyre/pyrex/tests/gate_triage_complete.rs` enforces bi-directional parity across `pyre/gate-triage.md` (107 `PYRE_*`) and `majit/gate-triage.md` (92 `MAJIT_*`; 199 total).
 - *F16 — const identity slabs:* `WIDE_CHUNKS` deleted (replaced by refcounted deallocating `const_cell.rs`); `NEXT_SMALL_INT_ID` falls back to arena `ConstRc` without panicking.
