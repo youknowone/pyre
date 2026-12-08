@@ -59,7 +59,9 @@
 //!   and selects `dum_nocheck` (`ll_assert(length > 0, "pop from empty
 //!   list")`), matching a bare `x = l.pop()` with no IndexError handler.
 //! * **Discarded Option** (`let _ = v.pop()` / `v.pop();`).  A's goto
-//!   does not carry `opt` and the successor does not read it.  `ll_pop_default`
+//!   does not carry `opt`, or carries it only into a dead inputarg (the
+//!   erased drop of an owning payload leaves that thread), and no reachable
+//!   block reads it.  `ll_pop_default`
 //!   still raises on empty; both `LastException` arms target the original
 //!   continuation (`except IndexError: pass`).
 //!
@@ -244,22 +246,26 @@ fn rewire_one_vec_pop_site(graph: &mut FunctionGraph, opt: &Variable) -> Result<
 
     // A's single exit.  A used Option is forwarded into the discriminant
     // switch (the empty-or-item diamond).  A discarded Option
-    // (`let _ = v.pop()` / `v.pop();`) is not on that link and is not
-    // read from the successor — rewrite it to `[__vec_pop]` whose
+    // (`let _ = v.pop()` / `v.pop();`) is either not on that link, or is
+    // forwarded only as a dead phi thread no reachable block reads (the
+    // Rust drop of an owning payload leaves the slot threaded after the
+    // drop itself is erased) — rewrite it to `[__vec_pop]` whose
     // IndexError handler is the same continuation (`ll_pop_default`
     // still raises; the handler is `except IndexError: pass`).
-    let carries_opt = {
+    let (carries_opt, forwarded_dead) = {
         let [link] = graph.blocks[a].exits.as_slice() else {
             return Err(format!(
                 "{name}: Vec::pop call block exit: block {a} has {} exits, expected 1",
                 graph.blocks[a].exits.len()
             ));
         };
-        link.args
+        let carries_opt = link
+            .args
             .iter()
-            .any(|arg| matches!(arg, LinkArg::Value(v) if v == opt))
+            .any(|arg| matches!(arg, LinkArg::Value(v) if v == opt));
+        (carries_opt, link_forwards_only_dead(graph, link, opt))
     };
-    if !carries_opt {
+    if !carries_opt || forwarded_dead {
         return rewire_discarded_vec_pop(graph, a, call_idx, receiver, result_ty, opt, &name);
     }
     let (c, opt_c) = follow_single_exit(graph, a, opt)
@@ -553,8 +559,82 @@ fn block_is_panic_or_abort_sink(graph: &FunctionGraph, target: crate::model::Blo
             .all(|op| crate::inline::can_remove_op(&op.kind))
 }
 
-/// `v.pop();` / `let _ = v.pop()` — the Option is not forwarded and is
-/// not read from the successor.  `ll_pop_default` still raises on empty;
+/// True when every slot of `link` that carries `var` lands on a target
+/// inputarg that is never read: no op operand or exitswitch reads it in a
+/// block reachable from the target, and every link that forwards it on
+/// lands on an equally dead inputarg.  A forward into the return or except
+/// block is a read (the value escapes the graph).
+fn link_forwards_only_dead(graph: &FunctionGraph, link: &Link, var: &Variable) -> bool {
+    let mut pending: Vec<(usize, Variable)> = Vec::new();
+    if !push_forwarded_slots(graph, link, var, &mut pending) {
+        return false;
+    }
+    let mut checked: Vec<(usize, Variable)> = Vec::new();
+    while let Some((start, slot)) = pending.pop() {
+        if checked.contains(&(start, slot.clone())) {
+            continue;
+        }
+        checked.push((start, slot.clone()));
+        let mut visited = vec![false; graph.blocks.len()];
+        let mut stack = vec![start];
+        while let Some(bi) = stack.pop() {
+            if bi >= graph.blocks.len() || visited[bi] {
+                continue;
+            }
+            visited[bi] = true;
+            let block = &graph.blocks[bi];
+            if block
+                .operations
+                .iter()
+                .any(|op| crate::front::result_exc::op_operand_vars(&op.kind).contains(&slot))
+            {
+                return false;
+            }
+            if matches!(&block.exitswitch, Some(ExitSwitch::Value(v)) if *v == slot) {
+                return false;
+            }
+            for exit in &block.exits {
+                if !push_forwarded_slots(graph, exit, &slot, &mut pending) {
+                    return false;
+                }
+                stack.push(exit.target.0);
+            }
+        }
+    }
+    true
+}
+
+/// Queue the target inputarg of every slot of `link` that carries `var`.
+/// `false` when such a slot escapes into the return / except block or has
+/// no matching inputarg.
+fn push_forwarded_slots(
+    graph: &FunctionGraph,
+    link: &Link,
+    var: &Variable,
+    pending: &mut Vec<(usize, Variable)>,
+) -> bool {
+    for (pos, arg) in link.args.iter().enumerate() {
+        if !matches!(arg, LinkArg::Value(v) if v == var) {
+            continue;
+        }
+        if link.target == graph.returnblock || link.target == graph.exceptblock {
+            return false;
+        }
+        let Some(slot) = graph
+            .blocks
+            .get(link.target.0)
+            .and_then(|b| b.inputargs.get(pos))
+        else {
+            return false;
+        };
+        pending.push((link.target.0, slot.clone()));
+    }
+    true
+}
+
+/// `v.pop();` / `let _ = v.pop()` — the Option is not read from the
+/// successor; at most it is threaded on A's link into a dead inputarg
+/// ([`link_forwards_only_dead`]).  `ll_pop_default` still raises on empty;
 /// the IndexError handler is the original continuation.
 fn rewire_discarded_vec_pop(
     graph: &mut FunctionGraph,
@@ -591,8 +671,20 @@ fn rewire_discarded_vec_pop(
         ));
     }
 
+    // The IndexError link is the op's `c_last_exception` edge and must not
+    // carry the raising op's result `opt` (checkgraph: "raising operation
+    // result cannot flow into exception link").  A dead slot threading
+    // `opt` takes `receiver`, a live operand defined before the op — the
+    // same substitution the empty-or-item diamond's None arm makes.
+    let index_args: Vec<LinkArg> = original_args
+        .iter()
+        .map(|arg| match arg {
+            LinkArg::Value(v) if v == opt => LinkArg::Value(receiver.clone()),
+            other => other.clone(),
+        })
+        .collect();
     replace_residual_pop_with_marker(graph, a, call_idx, receiver, result_ty);
-    let index_link = indexerror_handler_link(graph, original_args.clone(), original_target);
+    let index_link = indexerror_handler_link(graph, index_args, original_target);
     let block_a = &mut graph.blocks[a];
     block_a.exitswitch = Some(ExitSwitch::LastException);
     block_a.exits = vec![
@@ -1839,6 +1931,70 @@ mod tests {
         assert!(
             match_lowered >= 1,
             "lazy source lift: expected at least one _match body"
+        );
+    }
+
+    /// The real `engine::<Impl>::pop_discard` graph (`Marks::pop_discard`:
+    /// `self.marks_stack.pop();`) via the lazy `FunctionDesc.cachedgraph`
+    /// source lift.  The discarded Option owns a `Vec` payload; its drop is
+    /// erased, but the lowered graph still threads the Option on the pop
+    /// block's goto into a successor inputarg nothing reads.
+    #[test]
+    fn rewrite_lifts_lazy_source_lift_sre_engine_marks_pop_discard() {
+        let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
+        if !std::path::Path::new(path).is_file() {
+            panic!("{path} is missing; run python3 scripts/extract-llbc.py");
+        }
+        let llbc = majit_charon_reader::Llbc::load(path)
+            .unwrap_or_else(|err| panic!("load {path}: {err}"));
+
+        let mut provider = crate::front::graph_body::GraphBodyProvider::new(
+            crate::HostStaticAddrs::default(),
+            &[],
+            std::collections::HashMap::new(),
+            crate::codewriter::call::FuncObjDeclarations::default(),
+            Default::default(),
+        );
+        let program = provider.lower_named_for_test(llbc, &["pop_discard"]);
+
+        let name_path = "rustpython_sre_engine::engine::<Impl>::pop_discard";
+        let src = provider.source_for_name_path(name_path).unwrap_or_else(|| {
+            let names: Vec<_> = program
+                .functions
+                .iter()
+                .map(|f| format!("{}::{}", f.module_path, f.name))
+                .collect();
+            panic!("no unique GraphBodySource for {name_path}; declared={names:?}")
+        });
+        let function = program
+            .functions
+            .iter()
+            .find(|f| f.fun_decl_id == Some(src.def_id))
+            .unwrap_or_else(|| panic!("{name_path}: declared funcobj missing def_id"));
+        let graph = function
+            .lazy_graph()
+            .get()
+            .unwrap_or_else(|| panic!("{name_path}: deferred source lift produced no graph"));
+
+        let markers = graph
+            .blocks
+            .iter()
+            .flat_map(|b| b.operations.iter())
+            .filter(|op| is_vec_pop_marker_call(&op.kind))
+            .count();
+        let residual: Vec<_> = graph
+            .blocks
+            .iter()
+            .flat_map(|b| b.operations.iter())
+            .filter(|op| is_residual_vec_pop_call(&op.kind))
+            .map(|op| op.result.as_ref().map(|v| v.id()))
+            .collect();
+        assert!(
+            markers == 1 && residual.is_empty(),
+            "{}: lazy source lift expected 1 [__vec_pop] and no residual vec::Vec::pop; \
+             markers={markers} residual={residual:?}\n{}",
+            graph.name,
+            dump_pop_neighborhood(graph)
         );
     }
 }
