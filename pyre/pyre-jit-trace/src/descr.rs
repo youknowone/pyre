@@ -1114,8 +1114,11 @@ fn shipped_header_rows(
 }
 
 /// Rows of `spec` for the declared `payload`, in declared order, when
-/// every declared field names a shipped row of the same geometry and
-/// purity. `None` keeps the declaration as the STRUCT's producer.
+/// every declared field names a key-0 shipped row of the same geometry
+/// and purity. A parent-owned row (`declaring_struct_key != 0`) is the
+/// parent STRUCT's FieldDescr (`descr.py get_field_descr`) and is never
+/// matched by offset or name. `None` keeps the declaration as the
+/// STRUCT's producer.
 fn shipped_rows_for_declaration(
     spec: &majit_jitcode::jitcode::BhSizeSpec,
     obj_size: usize,
@@ -1127,7 +1130,8 @@ fn shipped_rows_for_declaration(
     let mut rows = Vec::with_capacity(payload.len());
     for &(field_key, offset, field_size, field_type, signed, immutable, quasi) in payload {
         let j = spec.all_fielddescrs.iter().position(|row| {
-            packed_field_intern_key(row) == field_key || row.field_key() == field_key
+            row.declaring_struct_key == 0
+                && (packed_field_intern_key(row) == field_key || row.field_key() == field_key)
         })?;
         if rows.contains(&j) {
             return None;
@@ -1145,6 +1149,72 @@ fn shipped_rows_for_declaration(
         rows.push(j);
     }
     Some(rows)
+}
+
+fn field_owner_cache_key(fd: &majit_ir::descr::SimpleFieldDescr) -> u64 {
+    fd.get_parent_descr()
+        .and_then(|parent| parent.as_size_descr())
+        .map(|size| size.cache_key())
+        .unwrap_or(0)
+}
+
+/// Packed parent-owned slots in walker order (`heaptracker.py
+/// all_fielddescrs`). A non-first nested STRUCT can sit between
+/// first-chain leaves, so this is not a prefix of the record.
+fn packed_parent_row_indices(
+    spec: &majit_jitcode::jitcode::BhSizeSpec,
+    header_rows: usize,
+) -> Vec<usize> {
+    spec.all_fielddescrs
+        .iter()
+        .enumerate()
+        .filter(|(j, row)| *j >= header_rows && row.declaring_struct_key != 0)
+        .map(|(j, _)| j)
+        .collect()
+}
+
+fn intern_packed_parent_arcs(
+    spec: &majit_jitcode::jitcode::BhSizeSpec,
+    parent_idxs: &[usize],
+) -> Vec<Arc<majit_ir::descr::SimpleFieldDescr>> {
+    let mut gc = majit_ir::descr::gc_cache().lock();
+    parent_idxs
+        .iter()
+        .map(|&j| intern_packed_row_declaring(&mut gc, spec, &spec.all_fielddescrs[j]))
+        .collect()
+}
+
+fn intern_packed_listed_after_header(
+    spec: &majit_jitcode::jitcode::BhSizeSpec,
+    header_rows: usize,
+) -> Vec<Arc<majit_ir::descr::SimpleFieldDescr>> {
+    let mut gc = majit_ir::descr::gc_cache().lock();
+    spec.all_fielddescrs[header_rows..]
+        .iter()
+        .map(|row| intern_packed_row_declaring(&mut gc, spec, row))
+        .collect()
+}
+
+/// Explicit `inlined_parent` versus packed parent-owned Arcs, in packed
+/// record order: Arc identity, cache key, field key, geometry, purity.
+fn inlined_parent_agrees_with_packed(
+    explicit: &[Arc<majit_ir::descr::SimpleFieldDescr>],
+    packed_arcs: &[Arc<majit_ir::descr::SimpleFieldDescr>],
+) -> bool {
+    if explicit.len() != packed_arcs.len() {
+        return false;
+    }
+    explicit.iter().zip(packed_arcs).all(|(exp, packed)| {
+        std::sync::Arc::ptr_eq(exp, packed)
+            && field_owner_cache_key(exp) == field_owner_cache_key(packed)
+            && exp.field_key() == packed.field_key()
+            && exp.offset() == packed.offset()
+            && exp.field_size() == packed.field_size()
+            && exp.field_type() == packed.field_type()
+            && exp.field_flag() == packed.field_flag()
+            && exp.is_immutable() == packed.is_immutable()
+            && exp.is_quasi_immutable() == packed.is_quasi_immutable()
+    })
 }
 
 /// `make_simple_descr_group_keyed_with_headerless` whose list is the
@@ -1280,73 +1350,84 @@ fn build_object_descr_group_inlining_parent(
         .copied()
         .filter(|&(_, offset, ..)| headerless || offset != pyre_object::pyobject::W_CLASS_OFFSET)
         .collect();
-    if inlined_parent.is_empty()
-        && majit_ir::descr::struct_layout_absent(cache_key)
+    if majit_ir::descr::struct_layout_absent(cache_key)
         && let Some(spec) = crate::jitcode_runtime::packed_parent_layout_for(cache_key)
         && let Some(rows) = shipped_rows_for_declaration(&spec, obj_size, &payload)
         && let Some(header_rows) = shipped_header_rows(&spec, headerless)
         && rows.iter().all(|&j| j >= header_rows)
     {
-        // The header rows are listed as the parent STRUCT's descr
-        // (`leading` in `get_size_descr_listed`), which adds their count
-        // back onto every `index_in_parent` below.
-        let mut specs: Vec<majit_ir::descr::SimpleFieldDescrSpec> = spec.all_fielddescrs
-            [header_rows..]
-            .iter()
-            .map(simple_field_spec_from_bh)
-            .collect();
-        for s in &mut specs {
-            s.index_in_parent -= header_rows;
-        }
-        for (d, &j) in rows.iter().enumerate() {
-            let s = &mut specs[j - header_rows];
-            s.index = field_indices.get(d).copied().unwrap_or(u32::MAX);
-            s.is_class_word = Some(false);
-        }
-        let mut gc_edges: Vec<Arc<dyn FieldDescr>> = Vec::new();
-        if header_rows != 0 {
-            gc_edges.push(inherited_w_class_gc_edge());
-        }
-        gc_edges.extend(extra_gc_edges.iter().cloned());
-        // Owned-spec arm passes `false`; stage-0 census did not print
-        // `BhSizeSpec.is_immutable`, and no flipped STRUCT was named as
-        // an immutable SizeDescr. Pass `false` as today.
-        let group = majit_ir::descr::make_simple_descr_group_keyed_with_inlined_parent(
-            SIZE_DESCR_TAG | (obj_size as u32 & 0x0FFF_FFFF),
-            obj_size,
-            type_id,
-            cache_key,
-            vtable,
-            true,
-            headerless,
-            false,
-            &specs,
-            &gc_edges,
-            &[],
-        );
-        let field_descrs = rows
-            .iter()
-            .map(|&j| group.field_descrs[j - header_rows].clone())
-            .collect();
-        let size_descr = group.size_descr;
-        if !simple_name.is_empty() && (def_path.is_empty() || def_path == simple_name) {
-            let key = majit_ir::descr::LLType::Struct(majit_ir::descr::path_hash(simple_name));
-            majit_ir::descr_registry::register_keyed_size(
-                key,
-                size_descr.clone() as majit_ir::DescrRef,
+        // Three-part comparison in packed walker order (`heaptracker.py
+        // all_fielddescrs`): leading class word, parent-owned rows
+        // (`declaring_struct_key != 0`), key-0 own rows. Parent-owned
+        // leaves interleave with non-first nested STRUCTs, so they are
+        // not a prefix. Explicit `inlined_parent` is the fallback when
+        // no packed record exists and, when both exist, the assertion
+        // oracle (Arc identity, cache key, field key, geometry, purity,
+        // order). A mismatch declines this arm rather than loosening.
+        let parent_idxs = packed_parent_row_indices(&spec, header_rows);
+        let packed_parent = intern_packed_parent_arcs(&spec, &parent_idxs);
+        if inlined_parent.is_empty()
+            || inlined_parent_agrees_with_packed(inlined_parent, &packed_parent)
+        {
+            let listed = intern_packed_listed_after_header(&spec, header_rows);
+            let mut gc_edges: Vec<Arc<dyn FieldDescr>> = Vec::new();
+            if header_rows != 0 {
+                gc_edges.push(inherited_w_class_gc_edge());
+            }
+            gc_edges.extend(extra_gc_edges.iter().cloned());
+            // Owned-spec arm passes `false`; stage-0 census did not print
+            // `BhSizeSpec.is_immutable`, and no flipped STRUCT was named as
+            // an immutable SizeDescr. Pass `false` as today.
+            let group = majit_ir::descr::make_simple_descr_group_keyed_with_inlined_parent(
+                SIZE_DESCR_TAG | (obj_size as u32 & 0x0FFF_FFFF),
+                obj_size,
+                type_id,
+                cache_key,
+                vtable,
+                true,
+                headerless,
+                false,
+                &[],
+                &gc_edges,
+                &listed,
             );
+            let own: Vec<Arc<majit_ir::descr::SimpleFieldDescr>> = spec.all_fielddescrs
+                [header_rows..]
+                .iter()
+                .zip(listed.iter())
+                .filter(|(row, _)| row.declaring_struct_key == 0)
+                .map(|(_, fd)| fd.clone())
+                .collect();
+            bind_own_fields_to_size(&group.size_descr, &own);
+            for (d, &j) in rows.iter().enumerate() {
+                let fd = &listed[j - header_rows];
+                fd.set_index(field_indices.get(d).copied().unwrap_or(u32::MAX));
+                fd.declare_class_word(false);
+            }
+            let field_descrs = rows
+                .iter()
+                .map(|&j| listed[j - header_rows].clone())
+                .collect();
+            let size_descr = group.size_descr;
+            if !simple_name.is_empty() && (def_path.is_empty() || def_path == simple_name) {
+                let key = majit_ir::descr::LLType::Struct(majit_ir::descr::path_hash(simple_name));
+                majit_ir::descr_registry::register_keyed_size(
+                    key,
+                    size_descr.clone() as majit_ir::DescrRef,
+                );
+            }
+            if !def_path.is_empty() && def_path != simple_name {
+                let key = majit_ir::descr::LLType::Struct(majit_ir::descr::path_hash(def_path));
+                majit_ir::descr_registry::register_keyed_size(
+                    key,
+                    size_descr.clone() as majit_ir::DescrRef,
+                );
+            }
+            return PyreObjectDescrGroup {
+                size_descr,
+                field_descrs,
+            };
         }
-        if !def_path.is_empty() && def_path != simple_name {
-            let key = majit_ir::descr::LLType::Struct(majit_ir::descr::path_hash(def_path));
-            majit_ir::descr_registry::register_keyed_size(
-                key,
-                size_descr.clone() as majit_ir::DescrRef,
-            );
-        }
-        return PyreObjectDescrGroup {
-            size_descr,
-            field_descrs,
-        };
     }
     // descr.py `get_field_descr` fills `cache[STRUCT][fieldname]` when the
     // name is requested. An absent STRUCT publishes the static field key
@@ -6700,6 +6781,24 @@ fn build_native_user_mapdict_group_with_parent(
     }
 }
 
+/// Listed `heaptracker.py all_fielddescrs` payload without the inherited
+/// class-word leaf. Parent-owned rows keep the parent STRUCT's FieldDescr
+/// (`descr.py get_field_descr`); this helper does not mint.
+fn listed_payload_rows(
+    size: &majit_ir::descr::SimpleSizeDescr,
+) -> Vec<Arc<majit_ir::descr::SimpleFieldDescr>> {
+    size.all_fielddescrs()
+        .iter()
+        .filter(|fd| !fd.is_w_class() && !fd.is_typeptr())
+        .map(|fd| {
+            majit_ir::descr::try_downcast_arc::<majit_ir::descr::SimpleFieldDescr>(
+                fd.clone() as DescrRef
+            )
+            .unwrap_or_else(|_| panic!("listed payload row is a SimpleFieldDescr"))
+        })
+        .collect()
+}
+
 /// The parent STRUCT's `heaptracker.all_fielddescrs` list without its
 /// class word: what an inlining child's list starts with.
 ///
@@ -7110,7 +7209,7 @@ static W_SUPER_USER_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(
 });
 
 static W_PROPERTY_USER_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
-    build_native_user_mapdict_group(
+    build_native_user_mapdict_group_inlining(
         std::mem::size_of::<pyre_object::descriptor::W_PropertyUser>(),
         pyre_object::descriptor::W_PROPERTY_USER_GC_TYPE_ID_CELL.get(),
         &pyre_object::descriptor::PROPERTY_USER_TYPE as *const _ as usize,
@@ -7119,6 +7218,7 @@ static W_PROPERTY_USER_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::n
         "W_PropertyUser",
         "descriptor::W_PropertyUser",
         NATIVE_MAPDICT_DESCR_TAG | 0x110,
+        &listed_payload_rows(&W_PROPERTY_DESCR_GROUP.size_descr),
     )
 });
 
@@ -7425,9 +7525,13 @@ static W_STRUCT_USER_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new
 });
 
 static W_GENERIC_ALIAS_USER_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
-    use pyre_object::_pypy_generic_alias::GenericAlias;
-    let ptr = |key, offset| (key, offset, WORD, Type::Ref, false, false, false);
-    build_native_user_mapdict_group_with_parent(
+    let cache_key = majit_ir::descr::path_hash("_pypy_generic_alias::GenericAliasUser");
+    let spec = crate::jitcode_runtime::packed_parent_layout_for(cache_key)
+        .expect("GenericAliasUser packed record");
+    let header_rows = shipped_header_rows(&spec, false).expect("GenericAliasUser packed header");
+    let parent_idxs = packed_parent_row_indices(&spec, header_rows);
+    let inlined_parent = intern_packed_parent_arcs(&spec, &parent_idxs);
+    build_native_user_mapdict_group_inlining(
         std::mem::size_of::<pyre_object::_pypy_generic_alias::GenericAliasUser>(),
         pyre_object::_pypy_generic_alias::W_GENERIC_ALIAS_USER_GC_TYPE_ID_CELL.get(),
         &pyre_object::_pypy_generic_alias::GENERIC_ALIAS_USER_TYPE as *const _ as usize,
@@ -7436,21 +7540,7 @@ static W_GENERIC_ALIAS_USER_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLo
         "GenericAliasUser",
         "_pypy_generic_alias::GenericAliasUser",
         NATIVE_MAPDICT_DESCR_TAG | 0xF20,
-        &[
-            ptr("origin", std::mem::offset_of!(GenericAlias, origin)),
-            ptr("args", std::mem::offset_of!(GenericAlias, args)),
-            ptr("parameters", std::mem::offset_of!(GenericAlias, parameters)),
-            (
-                "unpacked",
-                std::mem::offset_of!(GenericAlias, unpacked),
-                std::mem::size_of::<bool>(),
-                Type::Int,
-                false,
-                false,
-                false,
-            ),
-            ptr("lifeline", std::mem::offset_of!(GenericAlias, lifeline)),
-        ],
+        &inlined_parent,
     )
 });
 
@@ -9603,17 +9693,15 @@ fn finish_exception_descr_group(
     group
 }
 
-/// A group's positional rows without the trailing class-word row: what a
+/// A group's listed payload without the inherited class-word leaf: what a
 /// struct embedding it as its first field inherits.
+///
+/// `field_descrs` is the declaration's accessor selection; the packed
+/// listed walk is the oracle (`heaptracker.py all_fielddescrs`).
 fn exception_payload_rows(
     group: &PyreObjectDescrGroup,
 ) -> Vec<Arc<majit_ir::descr::SimpleFieldDescr>> {
-    group
-        .field_descrs
-        .iter()
-        .filter(|fd| fd.offset() != W_CLASS_OFFSET)
-        .cloned()
-        .collect()
+    listed_payload_rows(&group.size_descr)
 }
 
 static W_BASE_EXCEPTION_DESCR_CACHE: LazyLock<Vec<std::sync::OnceLock<PyreObjectDescrGroup>>> =
@@ -11222,6 +11310,184 @@ mod tests {
         );
     }
 
+    fn g9s4_cached(
+        key: u64,
+        name: &str,
+    ) -> Option<std::sync::Arc<majit_ir::descr::SimpleFieldDescr>> {
+        majit_ir::descr::gc_cache()
+            .lock()
+            ._cache_field
+            .get(&majit_ir::descr::LLType::Struct(key))
+            .and_then(|fields| fields.get(name).cloned())
+    }
+
+    fn g9s4_listed_named(
+        group: &PyreObjectDescrGroup,
+        field_key: &str,
+    ) -> std::sync::Arc<dyn FieldDescr> {
+        group
+            .size_descr
+            .all_fielddescrs()
+            .iter()
+            .find(|fd| fd.field_key() == field_key)
+            .unwrap_or_else(|| panic!("listed field {field_key}"))
+            .clone()
+    }
+
+    /// Inherited leaf is `get_field_descr(gccache, PARENT, name)`: the
+    /// parent cache holds it, the child cache does not, and the child's
+    /// listed walk keeps that Arc.
+    fn g9s4_assert_parent_owned_row(
+        parent_path: &str,
+        child_path: &str,
+        child: &PyreObjectDescrGroup,
+        field_key: &str,
+    ) {
+        let parent_key = majit_ir::descr::path_hash(parent_path);
+        let child_key = majit_ir::descr::path_hash(child_path);
+        let parent_fd = g9s4_cached(parent_key, field_key)
+            .unwrap_or_else(|| panic!("{parent_path}.{field_key} interned"));
+        let listed = g9s4_listed_named(child, field_key);
+        let parent_ref: std::sync::Arc<dyn FieldDescr> = parent_fd;
+        assert!(
+            std::sync::Arc::ptr_eq(&listed, &parent_ref),
+            "{child_path} listed {field_key} must be the parent Arc"
+        );
+        assert!(
+            g9s4_cached(child_key, field_key).is_none(),
+            "{child_path} cache must not hold {field_key}"
+        );
+        assert!(
+            g9s4_cached(child_key, &format!("base.{field_key}")).is_none(),
+            "{child_path} cache must not hold the dotted spelling"
+        );
+    }
+
+    fn g9s4_assert_shipped_payload(child_path: &str, child: &PyreObjectDescrGroup) {
+        let child_key = majit_ir::descr::path_hash(child_path);
+        let spec = crate::jitcode_runtime::packed_parent_layout_for(child_key)
+            .unwrap_or_else(|| panic!("packed record for {child_path}"));
+        let listed = child.size_descr.all_fielddescrs();
+        for fd in listed
+            .iter()
+            .filter(|fd| !fd.is_w_class() && !fd.is_typeptr())
+        {
+            let field_key = fd.field_key();
+            let packed = spec
+                .all_fielddescrs
+                .iter()
+                .find(|row| {
+                    packed_field_intern_key(row) == field_key || row.field_key() == field_key
+                })
+                .unwrap_or_else(|| panic!("{child_path} packed row {field_key}"));
+            assert_eq!(
+                packed.offset,
+                fd.offset(),
+                "{child_path}.{field_key} offset"
+            );
+            assert_eq!(
+                packed.field_size,
+                fd.field_size(),
+                "{child_path}.{field_key} size"
+            );
+            assert_eq!(
+                packed.field_type,
+                fd.field_type(),
+                "{child_path}.{field_key} type"
+            );
+            assert_eq!(
+                packed.field_flag,
+                fd.field_flag(),
+                "{child_path}.{field_key} flag"
+            );
+            assert_eq!(
+                packed.is_immutable,
+                fd.is_immutable(),
+                "{child_path}.{field_key} immutable"
+            );
+            assert_eq!(
+                packed.is_quasi_immutable,
+                fd.is_quasi_immutable(),
+                "{child_path}.{field_key} quasi"
+            );
+        }
+    }
+
+    #[test]
+    fn g9s4_int_user_shipped_parent_owned_intval() {
+        g9s4_assert_shipped_payload("intobject::W_IntObjectUser", &W_INT_USER_DESCR_GROUP);
+        g9s4_assert_parent_owned_row(
+            "intobject::W_IntObject",
+            "intobject::W_IntObjectUser",
+            &W_INT_USER_DESCR_GROUP,
+            "intval",
+        );
+    }
+
+    #[test]
+    fn g9s4_list_user_shipped_parent_owned_length() {
+        g9s4_assert_shipped_payload("listobject::W_ListObjectUser", &W_LIST_USER_DESCR_GROUP);
+        g9s4_assert_parent_owned_row(
+            "listobject::W_ListObject",
+            "listobject::W_ListObjectUser",
+            &W_LIST_USER_DESCR_GROUP,
+            "length",
+        );
+        g9s4_assert_parent_owned_row(
+            "listobject::W_ListObject",
+            "listobject::W_ListObjectUser",
+            &W_LIST_USER_DESCR_GROUP,
+            "items",
+        );
+    }
+
+    #[test]
+    fn g9s4_tuple_user_shipped_parent_owned_wrappeditems() {
+        g9s4_assert_shipped_payload("tupleobject::W_TupleObjectUser", &W_TUPLE_USER_DESCR_GROUP);
+        g9s4_assert_parent_owned_row(
+            "tupleobject::W_TupleObject",
+            "tupleobject::W_TupleObjectUser",
+            &W_TUPLE_USER_DESCR_GROUP,
+            "wrappeditems",
+        );
+    }
+
+    #[test]
+    fn g9s4_super_user_shipped_parent_owned_from_empty_inlined_parent() {
+        g9s4_assert_shipped_payload("descriptor::W_SuperUser", &W_SUPER_USER_DESCR_GROUP);
+        g9s4_assert_parent_owned_row(
+            "descriptor::W_Super",
+            "descriptor::W_SuperUser",
+            &W_SUPER_USER_DESCR_GROUP,
+            "super_type",
+        );
+    }
+
+    #[test]
+    fn g9s4_property_user_shipped_parent_owned_fget() {
+        g9s4_assert_shipped_payload("descriptor::W_PropertyUser", &W_PROPERTY_USER_DESCR_GROUP);
+        g9s4_assert_parent_owned_row(
+            "descriptor::W_Property",
+            "descriptor::W_PropertyUser",
+            &W_PROPERTY_USER_DESCR_GROUP,
+            "fget",
+        );
+    }
+
+    #[test]
+    fn g9s4_generic_alias_user_shipped_parent_owned_origin() {
+        g9s4_assert_shipped_payload(
+            "_pypy_generic_alias::GenericAliasUser",
+            &W_GENERIC_ALIAS_USER_DESCR_GROUP,
+        );
+        g9s4_assert_parent_owned_row(
+            "_pypy_generic_alias::GenericAlias",
+            "_pypy_generic_alias::GenericAliasUser",
+            &W_GENERIC_ALIAS_USER_DESCR_GROUP,
+            "origin",
+        );
+    }
+
     #[test]
     fn str_len_descr_keeps_its_unicode_parent_alive() {
         let descr = str_len_descr();
@@ -12234,9 +12500,16 @@ mod tests {
         assert!(user_fields[0].is_w_class());
         assert_eq!(user_fields[8].offset(), EXC_USER_MAP_OFFSET);
         // Display name is `STRUCT._name + '.' + fieldname` (`get_field_descr`).
-        assert_eq!(user_fields[8].field_name(), "W_BaseExceptionUser.map");
+        // The packed record's STRUCT._name is the owner path.
+        assert_eq!(
+            user_fields[8].field_name(),
+            "interp_exceptions::W_BaseExceptionUser.map"
+        );
         assert_eq!(user_fields[9].offset(), EXC_USER_STORAGE_OFFSET);
-        assert_eq!(user_fields[9].field_name(), "W_BaseExceptionUser.storage");
+        assert_eq!(
+            user_fields[9].field_name(),
+            "interp_exceptions::W_BaseExceptionUser.storage"
+        );
         assert_ne!(user_fields[8].index(), user_fields[9].index());
         let user_last = user_fields.last().expect("user group is non-empty");
         assert_eq!(user_last.offset(), EXC_USER_STORAGE_OFFSET);
@@ -12316,6 +12589,45 @@ mod tests {
                 .index(),
             base[2].index(),
         );
+    }
+
+    #[test]
+    fn g9s4_slim_exception_user_shipped_parent_owned_args_w() {
+        with_w_exception_group_for(ExcKind::ValueError, true, |user| {
+            g9s4_assert_shipped_payload("interp_exceptions::W_BaseExceptionUser", user);
+            g9s4_assert_parent_owned_row(
+                "interp_exceptions::W_BaseException",
+                "interp_exceptions::W_BaseExceptionUser",
+                user,
+                "args_w",
+            );
+        });
+    }
+
+    #[test]
+    fn g9s4_extended_exception_shipped_parent_owned_args_w() {
+        with_w_exception_group_for(ExcKind::OSError, false, |ext| {
+            g9s4_assert_shipped_payload("interp_exceptions::W_ExceptionExtended", ext);
+            g9s4_assert_parent_owned_row(
+                "interp_exceptions::W_BaseException",
+                "interp_exceptions::W_ExceptionExtended",
+                ext,
+                "args_w",
+            );
+        });
+    }
+
+    #[test]
+    fn g9s4_extended_exception_user_shipped_parent_owned_args_w() {
+        with_w_exception_group_for(ExcKind::FileNotFoundError, true, |user| {
+            g9s4_assert_shipped_payload("interp_exceptions::W_ExceptionExtendedUser", user);
+            g9s4_assert_parent_owned_row(
+                "interp_exceptions::W_ExceptionExtended",
+                "interp_exceptions::W_ExceptionExtendedUser",
+                user,
+                "w_object",
+            );
+        });
     }
 
     #[test]
