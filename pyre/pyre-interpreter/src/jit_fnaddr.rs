@@ -3121,6 +3121,12 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         "pyre_interpreter::setattr_str",
         crate::opcode_ops::jit_baseobjspace_setattr_str,
     );
+    cpa3!(
+        &mut entries,
+        "pyre_interpreter::baseobjspace::object_setattr",
+        "pyre_interpreter::object_setattr",
+        crate::opcode_ops::jit_baseobjspace_object_setattr,
+    );
     cp3!(
         &mut entries,
         "pyre_interpreter::objspace::descroperation::rshift_impl",
@@ -9330,6 +9336,18 @@ mod tests {
         assert_ne!(
             obj_or_memory, raw_obj_or_memory,
             "must not publish the raw Result item"
+        );
+
+        let object_setattr =
+            crate::opcode_ops::jit_baseobjspace_object_setattr as *const () as usize as i64;
+        assert_eq!(
+            bindings["pyre_interpreter::baseobjspace::object_setattr"],
+            object_setattr
+        );
+        let raw_object_setattr = crate::baseobjspace::object_setattr as *const () as usize as i64;
+        assert_ne!(
+            object_setattr, raw_object_setattr,
+            "must not publish the raw object_setattr address"
         );
     }
 
