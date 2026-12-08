@@ -7644,6 +7644,19 @@ static W_MODULE_USER_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new
     )
 });
 
+/// Crate-stripped `PyreClassDescriptor.struct_path`.
+///
+/// Charon drops the crate boundary (`front/mir.rs` `strip_crate_prefix`);
+/// `descr.py get_size_descr` keys `cache[STRUCT]` on that path.
+fn crate_stripped_class_struct_path(
+    descr: &'static pyre_object::lltype::PyreClassDescriptor,
+) -> &'static str {
+    match descr.struct_path.split_once("::") {
+        Some((_, rest)) => rest,
+        None => descr.struct_path,
+    }
+}
+
 static W_LOCAL_USER_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
     build_native_user_mapdict_group(
         std::mem::size_of::<pyre_interpreter::module::thread::W_LocalUser>(),
@@ -7652,7 +7665,9 @@ static W_LOCAL_USER_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(
         std::mem::offset_of!(pyre_interpreter::module::thread::W_LocalUser, map),
         std::mem::offset_of!(pyre_interpreter::module::thread::W_LocalUser, storage),
         "W_LocalUser",
-        "module::thread::W_LocalUser",
+        crate_stripped_class_struct_path(
+            &pyre_interpreter::module::thread::W_LOCAL_USER_PYRE_CLASS_DESCRIPTOR,
+        ),
         NATIVE_MAPDICT_DESCR_TAG | 0xF70,
     )
 });
@@ -7665,7 +7680,9 @@ static W_BYTESIO_USER_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::ne
         std::mem::offset_of!(pyre_interpreter::module::_io::W_BytesIOUser, map),
         std::mem::offset_of!(pyre_interpreter::module::_io::W_BytesIOUser, storage),
         "W_BytesIOUser",
-        "module::_io::W_BytesIOUser",
+        crate_stripped_class_struct_path(
+            &pyre_interpreter::module::_io::W_BYTESIO_USER_PYRE_CLASS_DESCRIPTOR,
+        ),
         NATIVE_MAPDICT_DESCR_TAG | 0xF80,
     )
 });
@@ -7678,7 +7695,9 @@ static W_STRINGIO_USER_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::n
         std::mem::offset_of!(pyre_interpreter::module::_io::W_StringIOUser, map),
         std::mem::offset_of!(pyre_interpreter::module::_io::W_StringIOUser, storage),
         "W_StringIOUser",
-        "module::_io::W_StringIOUser",
+        crate_stripped_class_struct_path(
+            &pyre_interpreter::module::_io::W_STRINGIO_USER_PYRE_CLASS_DESCRIPTOR,
+        ),
         NATIVE_MAPDICT_DESCR_TAG | 0xF90,
     )
 });
@@ -7691,7 +7710,9 @@ static W_BUFFEREDREADER_USER_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyL
         std::mem::offset_of!(pyre_interpreter::module::_io::W_BufferedReaderUser, map),
         std::mem::offset_of!(pyre_interpreter::module::_io::W_BufferedReaderUser, storage),
         "W_BufferedReaderUser",
-        "module::_io::W_BufferedReaderUser",
+        crate_stripped_class_struct_path(
+            &pyre_interpreter::module::_io::W_BUFFEREDREADER_USER_PYRE_CLASS_DESCRIPTOR,
+        ),
         NATIVE_MAPDICT_DESCR_TAG | 0xFA0,
     )
 });
@@ -7704,7 +7725,9 @@ static W_BUFFEREDWRITER_USER_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyL
         std::mem::offset_of!(pyre_interpreter::module::_io::W_BufferedWriterUser, map),
         std::mem::offset_of!(pyre_interpreter::module::_io::W_BufferedWriterUser, storage),
         "W_BufferedWriterUser",
-        "module::_io::W_BufferedWriterUser",
+        crate_stripped_class_struct_path(
+            &pyre_interpreter::module::_io::W_BUFFEREDWRITER_USER_PYRE_CLASS_DESCRIPTOR,
+        ),
         NATIVE_MAPDICT_DESCR_TAG | 0xFB0,
     )
 });
@@ -7717,7 +7740,9 @@ static W_BUFFEREDRWPAIR_USER_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyL
         std::mem::offset_of!(pyre_interpreter::module::_io::W_BufferedRWPairUser, map),
         std::mem::offset_of!(pyre_interpreter::module::_io::W_BufferedRWPairUser, storage),
         "W_BufferedRWPairUser",
-        "module::_io::W_BufferedRWPairUser",
+        crate_stripped_class_struct_path(
+            &pyre_interpreter::module::_io::W_BUFFEREDRWPAIR_USER_PYRE_CLASS_DESCRIPTOR,
+        ),
         NATIVE_MAPDICT_DESCR_TAG | 0xFC0,
     )
 });
@@ -7730,7 +7755,9 @@ static W_BUFFEREDRANDOM_USER_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyL
         std::mem::offset_of!(pyre_interpreter::module::_io::W_BufferedRandomUser, map),
         std::mem::offset_of!(pyre_interpreter::module::_io::W_BufferedRandomUser, storage),
         "W_BufferedRandomUser",
-        "module::_io::W_BufferedRandomUser",
+        crate_stripped_class_struct_path(
+            &pyre_interpreter::module::_io::W_BUFFEREDRANDOM_USER_PYRE_CLASS_DESCRIPTOR,
+        ),
         NATIVE_MAPDICT_DESCR_TAG | 0xFD0,
     )
 });
@@ -7743,7 +7770,9 @@ static W_FILEIO_USER_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new
         std::mem::offset_of!(pyre_interpreter::module::_io::W_FileIOUser, map),
         std::mem::offset_of!(pyre_interpreter::module::_io::W_FileIOUser, storage),
         "W_FileIOUser",
-        "module::_io::W_FileIOUser",
+        crate_stripped_class_struct_path(
+            &pyre_interpreter::module::_io::W_FILEIO_USER_PYRE_CLASS_DESCRIPTOR,
+        ),
         NATIVE_MAPDICT_DESCR_TAG | 0x1000,
     )
 });
@@ -7756,7 +7785,9 @@ static W_TEXTIOWRAPPER_USER_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLo
         std::mem::offset_of!(pyre_interpreter::module::_io::W_TextIOWrapperUser, map),
         std::mem::offset_of!(pyre_interpreter::module::_io::W_TextIOWrapperUser, storage),
         "W_TextIOWrapperUser",
-        "module::_io::W_TextIOWrapperUser",
+        crate_stripped_class_struct_path(
+            &pyre_interpreter::module::_io::W_TEXTIOWRAPPER_USER_PYRE_CLASS_DESCRIPTOR,
+        ),
         NATIVE_MAPDICT_DESCR_TAG | 0xFE0,
     )
 });
@@ -7789,7 +7820,9 @@ static W_WINCONSOLEIO_USER_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLoc
         std::mem::offset_of!(pyre_interpreter::module::_io::W_WinConsoleIOUser, map),
         std::mem::offset_of!(pyre_interpreter::module::_io::W_WinConsoleIOUser, storage),
         "W_WinConsoleIOUser",
-        "module::_io::W_WinConsoleIOUser",
+        crate_stripped_class_struct_path(
+            &pyre_interpreter::module::_io::W_WINCONSOLEIO_USER_PYRE_CLASS_DESCRIPTOR,
+        ),
         NATIVE_MAPDICT_DESCR_TAG | 0xFF0,
     )
 });
@@ -10336,7 +10369,7 @@ static EC_DESCR_GROUP: LazyLock<majit_ir::descr::SimpleDescrGroup> = LazyLock::n
     } else {
         published
     };
-    let group = make_declared_simple_group(
+    make_declared_simple_group(
         u32::MAX,
         pyre_interpreter::EC_SIZE,
         type_id,
@@ -10349,12 +10382,7 @@ static EC_DESCR_GROUP: LazyLock<majit_ir::descr::SimpleDescrGroup> = LazyLock::n
         false,
         &specs,
         &[],
-    );
-    majit_ir::descr_registry::register_keyed_size(
-        majit_ir::descr::LLType::Struct(majit_ir::descr::path_hash("ExecutionContext")),
-        group.size_descr.clone() as majit_ir::DescrRef,
-    );
-    group
+    )
 });
 
 /// Force + return the `ExecutionContext` size descriptor.
@@ -18144,37 +18172,43 @@ static DECLARED_GROUPS: &[(&str, fn())] = &[
     ("module::ModuleUser", || {
         LazyLock::force(&W_MODULE_USER_DESCR_GROUP);
     }),
-    ("module::thread::W_LocalUser", || {
+    ("module::thread::local_class::W_LocalUser", || {
         LazyLock::force(&W_LOCAL_USER_DESCR_GROUP);
     }),
-    ("module::_io::W_BytesIOUser", || {
+    ("module::_io::interp_bytesio::W_BytesIOUser", || {
         LazyLock::force(&W_BYTESIO_USER_DESCR_GROUP);
     }),
-    ("module::_io::W_StringIOUser", || {
+    ("module::_io::interp_stringio::W_StringIOUser", || {
         LazyLock::force(&W_STRINGIO_USER_DESCR_GROUP);
     }),
-    ("module::_io::W_BufferedReaderUser", || {
-        LazyLock::force(&W_BUFFEREDREADER_USER_DESCR_GROUP);
-    }),
-    ("module::_io::W_BufferedWriterUser", || {
+    (
+        "module::_io::interp_bufferedio::W_BufferedReaderUser",
+        || {
+            LazyLock::force(&W_BUFFEREDREADER_USER_DESCR_GROUP);
+        },
+    ),
+    ("module::_io::buffered_writer::W_BufferedWriterUser", || {
         LazyLock::force(&W_BUFFEREDWRITER_USER_DESCR_GROUP);
     }),
-    ("module::_io::W_BufferedRWPairUser", || {
+    ("module::_io::buffered_rwpair::W_BufferedRWPairUser", || {
         LazyLock::force(&W_BUFFEREDRWPAIR_USER_DESCR_GROUP);
     }),
-    ("module::_io::W_BufferedRandomUser", || {
+    ("module::_io::buffered_random::W_BufferedRandomUser", || {
         LazyLock::force(&W_BUFFEREDRANDOM_USER_DESCR_GROUP);
     }),
-    ("module::_io::W_TextIOWrapperUser", || {
+    ("module::_io::interp_textio::W_TextIOWrapperUser", || {
         LazyLock::force(&W_TEXTIOWRAPPER_USER_DESCR_GROUP);
     }),
-    ("module::_io::W_FileIOUser", || {
+    ("module::_io::interp_fileio::W_FileIOUser", || {
         LazyLock::force(&W_FILEIO_USER_DESCR_GROUP);
     }),
     #[cfg(all(windows, not(feature = "sandbox")))]
-    ("module::_io::W_WinConsoleIOUser", || {
-        LazyLock::force(&W_WINCONSOLEIO_USER_DESCR_GROUP);
-    }),
+    (
+        "module::_io::interp_win32consoleio::W_WinConsoleIOUser",
+        || {
+            LazyLock::force(&W_WINCONSOLEIO_USER_DESCR_GROUP);
+        },
+    ),
     ("tupleobject::W_TupleObject", || {
         LazyLock::force(&W_TUPLE_DESCR_GROUP);
     }),
@@ -18240,9 +18274,6 @@ static DECLARED_GROUPS: &[(&str, fn())] = &[
         let _ = w_exception_descrs_for(ExcKind::FileNotFoundError, true);
     }),
     ("executioncontext::ExecutionContext", || {
-        LazyLock::force(&EC_DESCR_GROUP);
-    }),
-    ("ExecutionContext", || {
         LazyLock::force(&EC_DESCR_GROUP);
     }),
     ("gil_ready::GilReadyState", || {
