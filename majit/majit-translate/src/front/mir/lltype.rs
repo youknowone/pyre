@@ -16977,6 +16977,23 @@ pub(in crate::front::mir) fn tyref_to_field_layout_string_with(
     if let Some(spelling) = one_word_handle_field_spelling(ty, llbc, no_tombstoned_leaves()) {
         return spelling;
     }
+    // `Cell<T>` stores its payload inline with no header, so the field's
+    // lltype is the payload's (`Signed`, `Bool`, `Ptr(..)`). Spell the
+    // instantiated generic argument, not the TypeDecl's unbound template
+    // field. `UnsafeCell` keeps its wrapper spelling, which
+    // `field_row_struct_identity` reads.
+    if tyref_is_std_cell(ty, llbc) {
+        if let Some(inner) = tyref_adt_generics_type_arg(ty, 0, llbc) {
+            return tyref_to_field_layout_string_with(
+                &inner,
+                llbc,
+                gc_struct_ids,
+                raw_alloc_flavor_structs,
+                ambiguous_leaves,
+                struct_fields,
+            );
+        }
+    }
     // An atomic wrapper is layout-transparent over its inner scalar, and the
     // typed side already models a field of one as that inner value
     // (`tyref_atomic_inner_value_type`).  Spell the field with the scalar so

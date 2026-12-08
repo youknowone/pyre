@@ -15600,6 +15600,65 @@ fn cached_root_raw_has_no_cast_ptr_to_int() {
         hits.is_empty(),
         "cached_root_raw leftover cast_ptr_to_int: {hits:#?}"
     );
+    let gc = super::harvest_declared_gc_facts(interpreter).gc_struct_ids();
+    let raw = std::collections::HashSet::<String>::new();
+    let slot_ty = harvested_named_field_ty(
+        interpreter,
+        "pyre_interpreter::executioncontext::ExecutionContext",
+        "root_stack_slot",
+    );
+    let slot_layout = super::tyref_to_field_layout_string(
+        &slot_ty,
+        interpreter,
+        &gc,
+        &raw,
+        Some(&program.struct_fields),
+    );
+    assert_eq!(
+        slot_layout, "usize",
+        "root_stack_slot field layout is the usize payload, got {slot_layout}"
+    );
+}
+
+fn harvested_named_field_ty(llbc: &Llbc, owner_path: &str, field_name: &str) -> TyRef {
+    let td = llbc
+        .iter_type_decls()
+        .find(|td| td.item_meta.name_path_str() == owner_path)
+        .unwrap_or_else(|| panic!("{owner_path} TypeDecl"));
+    let fields = super::type_decl_struct_fields(td, llbc)
+        .unwrap_or_else(|| panic!("{owner_path} struct fields"));
+    fields
+        .iter()
+        .find(|field| field.name.as_deref() == Some(field_name))
+        .unwrap_or_else(|| panic!("{owner_path}.{field_name}"))
+        .ty
+        .clone()
+}
+
+/// `Cell<bool>` and `Cell<*mut …>` fields spell as the payload: `bool`
+/// and the pointer word (`Signed`/`Bool`/`Ptr`), not the `Cell` wrapper.
+#[test]
+fn cell_payload_field_layout_is_the_inner_type() {
+    let object = crate::test_support::load_ullbc(crate::runtime_names::artifacts::OBJECT_ULLBC);
+    let gc = super::harvest_declared_gc_facts(object).gc_struct_ids();
+    let raw = std::collections::HashSet::<String>::new();
+    let bool_ty = harvested_named_field_ty(
+        object,
+        "pyre_object::nestedscope::CellFamily",
+        "ever_mutated",
+    );
+    let bool_layout = super::tyref_to_field_layout_string(&bool_ty, object, &gc, &raw, None);
+    assert_eq!(
+        bool_layout, "bool",
+        "CellFamily.ever_mutated field layout is the bool payload, got {bool_layout}"
+    );
+    let ptr_ty = harvested_named_field_ty(object, "pyre_object::gc_roots::RootStack", "base");
+    let ptr_layout = super::tyref_to_field_layout_string(&ptr_ty, object, &gc, &raw, None);
+    assert!(
+        (ptr_layout.starts_with("*mut ") || ptr_layout.starts_with("*const "))
+            && !ptr_layout.contains("Cell"),
+        "RootStack.base field layout is the pointer payload, got {ptr_layout}"
+    );
 }
 
 /// Unique look-inside of LOAD_GLOBAL walks `_getdictvalue_no_unwrapping_pure`
