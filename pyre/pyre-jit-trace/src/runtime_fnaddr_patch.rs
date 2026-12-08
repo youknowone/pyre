@@ -2860,8 +2860,13 @@ mod tests {
     }
 
     /// Test-only oracle: HEAD's `patch_static_addr_constants`. Disarm first,
-    /// then rewrite every remaining word in both pools by
-    /// `STATIC_ADDR_CORRESPONDENCE`.
+    /// then rewrite remaining words by `STATIC_ADDR_CORRESPONDENCE`.
+    ///
+    /// FnAddr / Vtable reloc slots are left to the fnaddr oracle: a patched
+    /// function address can equal some other static's build address, and a
+    /// value scan would then replace `getfunctionptr(graph)` with that
+    /// static (`EXC_REFERENCE_ERROR_TYPE` colliding with
+    /// `argument::Arguments::freeze_gc_arrays`).
     fn old_value_based_patch_static_addr_constants(jitcodes: &mut [Arc<JitCode>]) {
         let correspondence = &*STATIC_ADDR_CORRESPONDENCE;
         old_value_based_disarm_unpaired_build_addrs(jitcodes);
@@ -2872,11 +2877,26 @@ mod tests {
             let jc = Arc::get_mut(arc).expect("old-value oracle: Arc already shared");
             if jc.try_body().is_some() {
                 let body = jc.body_mut();
-                for c in body
-                    .constants_i
-                    .iter_mut()
-                    .chain(body.constants_r.iter_mut().map(|slot| slot.get_mut()))
-                {
+                let skip_i: std::collections::HashSet<usize> = body
+                    .reloc_consts_i
+                    .iter()
+                    .filter(|desc| {
+                        matches!(
+                            desc.kind,
+                            ConstIRelocKind::FnAddr { .. } | ConstIRelocKind::Vtable { .. }
+                        )
+                    })
+                    .map(|desc| desc.constants_i_index)
+                    .collect();
+                for (index, c) in body.constants_i.iter_mut().enumerate() {
+                    if skip_i.contains(&index) {
+                        continue;
+                    }
+                    if let Some(&runtime) = correspondence.get(c) {
+                        *c = runtime;
+                    }
+                }
+                for c in body.constants_r.iter_mut().map(|slot| slot.get_mut()) {
                     if let Some(&runtime) = correspondence.get(c) {
                         *c = runtime;
                     }
