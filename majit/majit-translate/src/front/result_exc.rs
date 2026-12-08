@@ -6954,12 +6954,15 @@ pub(crate) fn inspect_unwrap_or_block(
     })
 }
 
+/// Combinator ident, seeing through a `FunctionDesc.cachedgraph` spec
+/// copy (`spec_leaf` `{leaf}__spec_{readable}_{hash}`).
 fn combinator_leaf_name(target: &CallTarget) -> Option<&str> {
-    match target {
-        CallTarget::Method { name, .. } => Some(name.as_str()),
-        CallTarget::FunctionPath { segments, .. } => segments.last().map(String::as_str),
-        _ => None,
-    }
+    let raw = match target {
+        CallTarget::Method { name, .. } => name.as_str(),
+        CallTarget::FunctionPath { segments, .. } => segments.last().map(String::as_str)?,
+        _ => return None,
+    };
+    Some(crate::front::clause_spec::unspecialized_leaf(raw))
 }
 
 /// Receiver (and `unwrap_or` default) of a recorded carrier combinator.

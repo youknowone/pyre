@@ -1102,6 +1102,94 @@ mod tests {
         );
     }
 
+    /// Crate lowering names `Option::unwrap` as a `cachedgraph` spec copy
+    /// (`unwrap__spec_{readable}_{hash}`). The combinator matcher must see
+    /// through that leaf the same way it sees a template `unwrap`.
+    #[test]
+    fn rewrite_lifts_spec_unwrap_consumed_vec_pop_to_nocheck_marker() {
+        let mut g = FunctionGraph::new("test_vec_pop_spec_unwrap");
+        let a = g.startblock;
+        let recv = g
+            .push_op_var(
+                a,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath {
+                        segments: vec!["vec".into(), "Vec".into(), "new".into()],
+                        resolved_path: None,
+                        fun_decl_id: None,
+                        specialization: crate::parse::GraphSpecialization::Regular,
+                    },
+                    args: Vec::new(),
+                    result_ty: ValueType::Ref(Some("alloc::vec::Vec".into())),
+                },
+                true,
+            )
+            .unwrap();
+        let opt = g
+            .push_op_var(
+                a,
+                OpKind::Call {
+                    target: pop_target(),
+                    args: crate::model::call_args(vec![recv.clone()]),
+                    result_ty: ValueType::Ref(Some("core::option::Option".into())),
+                },
+                true,
+            )
+            .unwrap();
+        let (c, c_args) = g.create_block_with_arg_vars(1);
+        let opt_c = c_args[0].clone();
+        let unwrapped = g
+            .push_op_var(
+                c,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath {
+                        segments: vec![
+                            "option".into(),
+                            "Option".into(),
+                            "unwrap__spec_Global__isize__5bd3fc2ab18c1a49".into(),
+                        ],
+                        resolved_path: None,
+                        fun_decl_id: None,
+                        specialization: crate::parse::GraphSpecialization::Regular,
+                    },
+                    args: crate::model::call_args(vec![opt_c.clone()]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        let payload = g
+            .push_op_var(
+                c,
+                crate::model::cast_instance_call("Tuple", unwrapped.clone()),
+                true,
+            )
+            .unwrap();
+        g.set_return(c, Some(payload));
+        g.set_goto(a, c, vec![opt.clone()]);
+
+        let rewritten = rewire_vec_pop_call_sites(&mut g, std::slice::from_ref(&opt));
+        assert_eq!(
+            rewritten, 1,
+            "a spec-copy unwrap-consumed Vec::pop must be rewritten"
+        );
+        let last = g.blocks[a.0].operations.last().unwrap();
+        assert!(is_vec_pop_marker_call(&last.kind));
+        assert!(
+            g.blocks
+                .iter()
+                .flat_map(|b| b.operations.iter())
+                .all(|op| !is_residual_vec_pop_call(&op.kind)),
+            "residual [vec, Vec, pop] must be gone"
+        );
+        assert!(g.blocks[a.0].exitswitch.is_none());
+        assert_eq!(g.blocks[a.0].exits.len(), 1);
+        assert!(
+            g.blocks[a.0].exits[0].exitcase != Some(indexerror_exitcase()),
+            "spec-copy unwrap must not grow an IndexError link"
+        );
+    }
+
     /// Residual unwrap whose successor still threads the Option as a dead
     /// phi (`Marks::pop` framestate) — nocheck, no IndexError.
     #[test]
@@ -1620,6 +1708,137 @@ mod tests {
         assert!(
             lowered >= 1,
             "expected at least one engine::<Impl>::pop body to lower"
+        );
+    }
+
+    /// Production `FunctionDesc.cachedgraph` demand: `GraphBodyProvider`
+    /// declares the funcobj with `LazyGraph::deferred`, and the first
+    /// `lazy_graph().get()` runs `CrateLowering::build_decl_body` — the
+    /// FunDecl lower `source_template` / `StoredBody::graph` use. The
+    /// stand-alone `lower_fun_decl_id_with_static_addrs` path is a
+    /// different entry (`LowerContext`).
+    #[test]
+    fn rewrite_lifts_lazy_source_lift_sre_engine_marks_pop_and_match() {
+        let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
+        if !std::path::Path::new(path).is_file() {
+            panic!("{path} is missing; run python3 scripts/extract-llbc.py");
+        }
+        let llbc = majit_charon_reader::Llbc::load(path)
+            .unwrap_or_else(|err| panic!("load {path}: {err}"));
+        let mut match_ids: Vec<u64> = llbc
+            .iter_fun_decls()
+            .filter(|fd| {
+                fd.has_unstructured_body()
+                    && fd.item_meta.name_path_str() == "rustpython_sre_engine::engine::_match"
+            })
+            .map(|fd| fd.def_id)
+            .collect();
+        match_ids.sort_unstable();
+        assert!(
+            !match_ids.is_empty(),
+            "no rustpython_sre_engine::engine::_match body"
+        );
+
+        let mut provider = crate::front::graph_body::GraphBodyProvider::new(
+            crate::HostStaticAddrs::default(),
+            &[],
+            std::collections::HashMap::new(),
+            crate::codewriter::call::FuncObjDeclarations::default(),
+            Default::default(),
+        );
+        let program = provider.lower_named_for_test(llbc, &["pop", "_match"]);
+
+        let demand = |name_path: &str| -> &crate::model::FunctionGraph {
+            let src = provider.source_for_name_path(name_path).unwrap_or_else(|| {
+                let names: Vec<_> = program
+                    .functions
+                    .iter()
+                    .map(|f| format!("{}::{}", f.module_path, f.name))
+                    .collect();
+                panic!("no unique GraphBodySource for {name_path}; declared={names:?}")
+            });
+            let function = program
+                .functions
+                .iter()
+                .find(|f| f.fun_decl_id == Some(src.def_id))
+                .unwrap_or_else(|| panic!("{name_path}: declared funcobj missing def_id"));
+            function
+                .lazy_graph()
+                .get()
+                .unwrap_or_else(|| panic!("{name_path}: deferred source lift produced no graph"))
+        };
+
+        let pop_graph = demand("rustpython_sre_engine::engine::<Impl>::pop");
+        let pop_markers = pop_graph
+            .blocks
+            .iter()
+            .flat_map(|b| b.operations.iter())
+            .filter(|op| is_vec_pop_marker_call(&op.kind))
+            .count();
+        let pop_residual: Vec<_> = pop_graph
+            .blocks
+            .iter()
+            .flat_map(|b| b.operations.iter())
+            .filter(|op| is_residual_vec_pop_call(&op.kind))
+            .map(|op| op.result.as_ref().map(|v| v.id()))
+            .collect();
+        let pop_indexerror = pop_graph.blocks.iter().any(|b| {
+            b.operations
+                .iter()
+                .any(|op| is_vec_pop_marker_call(&op.kind))
+                && b.exits
+                    .iter()
+                    .any(|link| link.exitcase == Some(indexerror_exitcase()))
+        });
+        assert!(
+            pop_markers == 1 && pop_residual.is_empty() && !pop_indexerror,
+            "{}: lazy source lift expected 1 [__vec_pop], no residual vec::Vec::pop, no IndexError; \
+             markers={pop_markers} residual={pop_residual:?} indexerror={pop_indexerror}\n{}",
+            pop_graph.name,
+            dump_pop_neighborhood(pop_graph)
+        );
+
+        // Generic `_match` is skipped by `admit_decl` (foreign template);
+        // `GraphBodyProvider::build` still runs `build_decl_body`, the
+        // FunDecl lower `lazy_graph().get` uses for a declared funcobj.
+        let mut match_lowered = 0usize;
+        for def_id in match_ids {
+            let function = provider
+                .build(crate::front::graph_body::GraphBodySource {
+                    llbc_index: 0,
+                    def_id,
+                })
+                .unwrap_or_else(|err| panic!("_match def_id={def_id}: {err}"));
+            let graph = function
+                .lazy_graph()
+                .get()
+                .unwrap_or_else(|| panic!("_match def_id={def_id}: build produced no graph"));
+            let markers = graph
+                .blocks
+                .iter()
+                .flat_map(|b| b.operations.iter())
+                .filter(|op| is_vec_pop_marker_call(&op.kind))
+                .count();
+            let residual_read = residual_pop_whose_result_is_read(graph);
+            let residual_any: Vec<_> = graph
+                .blocks
+                .iter()
+                .flat_map(|b| b.operations.iter())
+                .filter(|op| is_residual_vec_pop_call(&op.kind))
+                .map(|op| op.result.as_ref().map(|v| v.id()))
+                .collect();
+            assert!(
+                markers >= 1 && residual_read.is_empty() && residual_any.is_empty(),
+                "{}: lazy source lift expected >=1 [__vec_pop] and no residual vec::Vec::pop; \
+                 markers={markers} residual_read={residual_read:?} residual_any={residual_any:?}\n{}",
+                graph.name,
+                dump_pop_neighborhood(graph)
+            );
+            match_lowered += 1;
+        }
+        assert!(
+            match_lowered >= 1,
+            "lazy source lift: expected at least one _match body"
         );
     }
 }
