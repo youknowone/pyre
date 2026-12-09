@@ -11523,6 +11523,7 @@ pub(crate) fn walk_translated_builtin_wrapper<Sym: WalkSym>(
                 // The helper body's own `walk()` catch already emitted the
                 // context call (`resolve_exception_context`); a second call would duplicate it.
                 ctx.set_last_exc_value(exc, exc_concrete);
+                residual_call::discard_residual_pc_advanced(ctx);
                 Ok(Some(super::continue_after_no_driver_finishframe(
                     ctx, target, op.pc,
                 )?))
@@ -11909,6 +11910,7 @@ fn try_walker_inline_type_call_builtin_init<Sym: WalkSym>(
                 // The helper body's own `walk()` catch already emitted the
                 // context call (`resolve_exception_context`); a second call would duplicate it.
                 ctx.set_last_exc_value(exc, exc_concrete);
+                residual_call::discard_residual_pc_advanced(ctx);
                 Ok(Some(super::continue_after_no_driver_finishframe(
                     ctx, target, op.pc,
                 )?))
@@ -13402,6 +13404,7 @@ fn finish_resolved_user_call_after_walk<'sess, Sym: WalkSym>(
                     latch_caught_handler_pc(ctx, target);
                     record_inline_exception_context(ctx.trace_ctx, exc, exc_concrete);
                     ctx.set_last_exc_value(exc, exc_concrete);
+                    residual_call::discard_residual_pc_advanced(ctx);
                     Ok(Some((DispatchOutcome::Continue, target)))
                 }
             } else {
@@ -27202,6 +27205,7 @@ impl<'a, Sym: WalkSym> SubWalkFrame<'a, Sym> {
             if let Some(target) = try_catch_exception_at(self.body.code, self.pc) {
                 latch_caught_handler_pc(&mut walk_ctx, target);
                 walk_ctx.set_last_exc_value(pending.exc, pending.exc_concrete);
+                super::residual_call::discard_residual_pc_advanced(&walk_ctx);
                 self.pc = target;
                 finishframe_error_pc = Some(pending.error_pc);
             } else {
@@ -32923,6 +32927,7 @@ pub(crate) fn dispatch_inline_call_dr_kind<Sym: WalkSym>(
                 // downstream `raise/r` / `reraise/` in the caller's handler
                 // keeps the class-known pin the callee's leg established.
                 ctx.set_last_exc_value(exc, exc_concrete);
+                residual_call::discard_residual_pc_advanced(ctx);
                 helper_blackhole_after_inline_finishframe(ctx, target, op.pc, finishframe)?;
                 Ok((DispatchOutcome::Continue, target))
             } else {
@@ -33410,6 +33415,7 @@ pub(crate) fn dispatch_inline_call_dir_kind<Sym: WalkSym>(
                 // downstream `raise/r` / `reraise/` in the caller's handler
                 // keeps the class-known pin the callee's leg established.
                 ctx.set_last_exc_value(exc, exc_concrete);
+                residual_call::discard_residual_pc_advanced(ctx);
                 helper_blackhole_after_inline_finishframe(ctx, target, op.pc, finishframe)?;
                 Ok((DispatchOutcome::Continue, target))
             } else {
@@ -33636,6 +33642,7 @@ pub(crate) fn dispatch_inline_call_dirf_kind<Sym: WalkSym>(
                 // downstream `raise/r` / `reraise/` in the caller's handler
                 // keeps the class-known pin the callee's leg established.
                 ctx.set_last_exc_value(exc, exc_concrete);
+                residual_call::discard_residual_pc_advanced(ctx);
                 helper_blackhole_after_inline_finishframe(ctx, target, op.pc, finishframe)?;
                 Ok((DispatchOutcome::Continue, target))
             } else {

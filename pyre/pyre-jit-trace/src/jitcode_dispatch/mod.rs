@@ -6765,6 +6765,7 @@ pub fn walk<Sym: WalkSym>(
                         exc_concrete = ConcreteValue::Ref(pin.get().0 as pyre_object::PyObjectRef);
                     }
                     ctx.set_last_exc_value(exc, exc_concrete);
+                    residual_call::discard_residual_pc_advanced(ctx);
                     // pyjitpl.py `finishframe_exception` only
                     // unwinds frames and selects the handler.  The shared
                     // MetaInterp exception-class state was established by
@@ -18426,6 +18427,7 @@ fn handle<Sym: WalkSym>(
             // registration so it's ready when an except-handler arm
             // (e.g. `BC_LAST_EXC_VALUE` consumer in CPython 3.14
             // `LOAD_SPECIAL`/`CHECK_EXC_MATCH` lowering) lands.
+            residual_call::discard_residual_pc_advanced(ctx);
             let exc = ctx
                 .last_exc_value()
                 .ok_or(DispatchError::LastExcValueWithoutActiveException { pc: op.pc })?;
