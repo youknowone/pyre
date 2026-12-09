@@ -10728,20 +10728,28 @@ impl<'a> Lowering<'a> {
     /// not `Ptr(STR)`: `Repr.rtype_str` copies it (`UnaryOp str` →
     /// `jit_ll_str_from_rust_string`) so a later residual `&str` trampoline
     /// (`codepoints_in_utf8`) rebuilds via `rstr_payload` from the same
-    /// lltype. Gate on the SSA interpolant, not the TyRef: a marked
-    /// exception-class `String` field is already `Ptr(STR)` even though its
-    /// LLBC type is `alloc::string::String`.
+    /// lltype. Prefer the SSA interpolant. A loop-carried borrow may not have
+    /// an emitted incoming link yet; there the `String` TyRef is sufficient
+    /// only while the value is not already `Ptr(STR)`. A marked exception
+    /// field has that concrete type and remains identity.
     pub(in crate::front::mir) fn bind_str_view_of_receiver(
         &mut self,
         dest_local: usize,
         arg: Variable,
+        arg_ty: Option<&TyRef>,
         arg_locals: &[Option<usize>],
         dest_ty: &TyRef,
         bb_id: crate::model::BlockId,
     ) {
         let dest_is_str =
             tyref_strips_to_str(dest_ty, self.llbc) || tyref_is_string_value(dest_ty, self.llbc);
-        if dest_is_str && crate::front::mir::interpolant_is_rust_heap_string(&self.graph, &arg) {
+        let typed_heap_string = arg_ty.is_some_and(|ty| tyref_is_rust_heap_string(ty, self.llbc))
+            && arg.concretetype().as_ref()
+                != Some(&*crate::translator::rtyper::lltypesystem::rstr::STRPTR);
+        if dest_is_str
+            && (typed_heap_string
+                || crate::front::mir::interpolant_is_rust_heap_string(&self.graph, &arg))
+        {
             let res = self
                 .graph
                 .alloc_value_var_with_type(crate::model::ConcreteType::GcRef);
