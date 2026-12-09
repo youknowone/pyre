@@ -357,6 +357,14 @@ impl Flavor {
         }
     }
 
+    /// `STRUCT_BY_FLAVOR[LLFLAVOR[flavor]]` (`rclass.py` `InstanceRepr._setup_repr`).
+    pub fn gckind(self) -> GcKind {
+        match self {
+            Flavor::Gc => GcKind::Gc,
+            Flavor::Raw => GcKind::Raw,
+        }
+    }
+
     fn from_alloc_flavor(value: &str) -> Result<Self, TyperError> {
         match value {
             "gc" => Ok(Flavor::Gc),
@@ -4174,11 +4182,8 @@ impl RecordRepr {
                 "RecordRepr requires a declaration-backed Struct",
             ));
         };
-        let mut declared_body = *declared_body;
-        declared_body._gckind = match gcflavor {
-            Flavor::Gc => GcKind::Gc,
-            Flavor::Raw => GcKind::Raw,
-        };
+        let declared_body = *declared_body;
+        debug_assert_eq!(declared_body._gckind, gcflavor.gckind());
         for row in &declaration.rows {
             let declared_type = declared_body._flds.get(&row.name).ok_or_else(|| {
                 TyperError::message(format!(
@@ -6208,6 +6213,7 @@ pub(crate) fn getrecordrepr(
     if let Some(existing) = rtyper.record_reprs.borrow().get(&key) {
         return Ok(existing.clone());
     }
+    let flavor = getgcflavor(classdef)?;
     let declaration = {
         let classdef_ref = classdef.borrow();
         let has_live_subdefs = classdef_ref
@@ -6217,14 +6223,11 @@ pub(crate) fn getrecordrepr(
         (classdef_ref.layout_kind() == LayoutKind::Record
             && classdef_ref.basedef.is_none()
             && !has_live_subdefs)
-            .then(|| classdef_ref.record_declaration())
+            .then(|| classdef_ref.record_declaration(flavor.gckind()))
             .flatten()
     };
     let result = match declaration {
-        Some(declaration) => {
-            let flavor = getgcflavor(classdef)?;
-            RecordRepr::new(rtyper, classdef, declaration, flavor)?.map(Arc::new)
-        }
+        Some(declaration) => RecordRepr::new(rtyper, classdef, declaration, flavor)?.map(Arc::new),
         None => None,
     };
     rtyper.record_reprs.borrow_mut().insert(key, result.clone());
@@ -10089,7 +10092,15 @@ pub(crate) mod tests {
             ));
             let repr = rtyper.getrepr(&annotation).expect("selected repr");
             match expected {
-                LayoutKind::Record if classdef.borrow().record_declaration().is_some() => {
+                LayoutKind::Record
+                    if {
+                        let flavor = getgcflavor(&classdef).expect("flavor");
+                        classdef
+                            .borrow()
+                            .record_declaration(flavor.gckind())
+                            .is_some()
+                    } =>
+                {
                     assert_eq!(repr.repr_class_id(), ReprClassId::RecordRepr, "{name}");
                 }
                 LayoutKind::ObjectHeaded | LayoutKind::Enum | LayoutKind::Record => {
@@ -11458,8 +11469,12 @@ pub(crate) mod tests {
         // The fixture's `getrepr` already cached a decision for this
         // ClassDef; drop it so the gate reads the mutated ClassDef.
         rtyper.record_reprs.borrow_mut().clear();
-        let declaration = classdef.borrow().record_declaration().unwrap();
-        let candidate = RecordRepr::new(&rtyper, &classdef, declaration, Flavor::Gc).unwrap();
+        let flavor = getgcflavor(&classdef).unwrap();
+        let declaration = classdef
+            .borrow()
+            .record_declaration(flavor.gckind())
+            .unwrap();
+        let candidate = RecordRepr::new(&rtyper, &classdef, declaration, flavor).unwrap();
         assert!(candidate.is_none());
         let annotation =
             SomeValue::Instance(SomeInstance::new(Some(classdef), false, BTreeMap::new()));
