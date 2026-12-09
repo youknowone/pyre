@@ -1650,7 +1650,8 @@ impl<'a> Lowering<'a> {
                 self.pair_callee_decl(mir_bb, &reg, &name, &pair_lens, callee_output_is_pair)?;
                 // The `?`-site capture below keys the callee's scope on it.
                 callee_name_path = Some(name);
-                let target = self.pair_call_target(mir_bb, &reg, &args, &pair_lens)?;
+                let target =
+                    self.pair_call_target(mir_bb, &reg, &args, &pair_lens, &spec_bindings)?;
                 // Stamp before splice so FunDecl input indices still match.
                 let args = self.coerce_ccharp_call_args(mir_bb, &reg, args, &call_arg_tys);
                 let args = splice_call_arg_words(args, pair_lens, tagged_discs.clone());
@@ -8177,7 +8178,13 @@ impl<'a> Lowering<'a> {
                                 callee_output_is_pair,
                             )?;
                             callee_name_path = Some(name);
-                            let target = self.pair_call_target(mir_bb, &reg, &args, &pair_lens)?;
+                            let target = self.pair_call_target(
+                                mir_bb,
+                                &reg,
+                                &args,
+                                &pair_lens,
+                                &spec_bindings,
+                            )?;
                             let args = splice_call_arg_words(args, pair_lens, tagged_discs.clone());
                             OpKind::Call {
                                 target,
