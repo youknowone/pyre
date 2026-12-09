@@ -1349,7 +1349,14 @@ fn real_main() {
     let determinism_check = DeterminismCheck::from_env();
     let emit_jit_metadata = std::env::var_os(EMIT_JIT_METADATA_ENV)
         .is_some_and(|value| value != "0" && !value.is_empty());
-    if cache_bypass_reason(majit_ir::descr::field_mint_trace_enabled()).is_none()
+    let fnaddr_bootstrap =
+        std::env::var_os("MAJIT_FNADDR_BOOTSTRAP").is_some_and(|value| !value.is_empty());
+    // Bootstrap publication needs `pipeline.symbolic_fnaddr_targets` from this
+    // run. A cache restore would replay OUT_DIR adapters without that vector.
+    // Extraction sets `MAJIT_FNADDR_BOOTSTRAP` only when the keyed directory
+    // is missing, so this is one prepass per combined key.
+    if !fnaddr_bootstrap
+        && cache_bypass_reason(majit_ir::descr::field_mint_trace_enabled()).is_none()
         && restore_codegen_cache(&cache_dir, &out_dir)
     {
         eprintln!(
@@ -1359,6 +1366,12 @@ fn real_main() {
         touch_codegen_cache_entry(&cache_dir);
         prune_codegen_cache(&repo_root, &cache_dir);
         return;
+    }
+    if fnaddr_bootstrap {
+        eprintln!(
+            "[pyre-jit-trace build.rs] MAJIT_FNADDR_BOOTSTRAP: running the prepass so \
+             publication sees pipeline.symbolic_fnaddr_targets"
+        );
     }
 
     // One whole generation, writing every [`CODEGEN_OUTPUTS`] entry into the
@@ -2066,6 +2079,7 @@ fn real_main() {
         fnaddr_adapters::write_generated_fnaddr_adapters(
             out_dir,
             &pipeline.symbolic_fnaddr_targets,
+            &canonical_layouts,
         );
 
         // Same ASLR hazard for the static-data addresses the codewriter baked

@@ -18791,6 +18791,17 @@ impl<'a> Transformer<'a> {
             CallFuncPtr::Target(target.clone())
         } else {
             let (var, funcptr_op) = self.direct_funcptr_value(graph, target);
+            if let (
+                Some(cc),
+                OpKind::ConstFnAddr {
+                    path,
+                    symbolic: true,
+                    ..
+                },
+            ) = (self.callcontrol.as_deref(), &funcptr_op.kind)
+            {
+                cc.record_residual_fnaddr_signature(path, &descriptor, target);
+            }
             ops.push(funcptr_op);
             CallFuncPtr::Value(var)
         };

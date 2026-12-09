@@ -5532,7 +5532,7 @@ impl<'l> CrateLowering<'l> {
         spec_name.push_str(&crate::front::repr_binding::binding_leaf_postfix(
             &req.bindings,
         ));
-        let header = SemanticFunctionHeader::new(
+        let mut header = SemanticFunctionHeader::new(
             llbc,
             fd,
             spec_name,
@@ -5548,6 +5548,16 @@ impl<'l> CrateLowering<'l> {
             &self.state.tombstoned_leaves,
             &policy_fn_path,
             Some(&self.state.struct_fields),
+        );
+        header.identity = graph_identity_of_fun_decl_with_instance_args(
+            llbc,
+            fd,
+            crate::front::clause_spec::instance_arg_spellings(
+                &req.types,
+                &req.const_generics,
+                llbc,
+            ),
+            req.types.len(),
         );
         let segments = spec_segments(llbc, fd, &header.name);
         Some(DeclaredSpec {
@@ -6194,6 +6204,7 @@ pub(crate) struct SemanticFunctionHeader {
     harvest_segments: Vec<String>,
     module: Option<String>,
     is_closure_body: bool,
+    identity: crate::model::GraphIdentity,
 }
 
 impl SemanticFunctionHeader {
@@ -6489,6 +6500,7 @@ impl SemanticFunctionHeader {
             harvest_segments,
             module: fundecl_module(fd),
             is_closure_body: fun_decl_is_closure_body(llbc, fd),
+            identity: graph_identity_of_fun_decl(llbc, fd),
         }
     }
 
@@ -6538,6 +6550,7 @@ impl SemanticFunctionHeader {
                 )))
             },
             fun_decl_id: self.fun_decl_id,
+            identity: self.identity.clone(),
             module: self.module.clone(),
             hints: self.hints.clone(),
             return_type: self.return_type.clone(),
@@ -6631,6 +6644,7 @@ pub(crate) struct GraphStamp {
     funcobj_identity: String,
     func_identity_path: Option<std::rc::Rc<crate::parse::CallPath>>,
     fun_decl_id: u64,
+    identity: crate::model::GraphIdentity,
     module: Option<String>,
     hints: Vec<String>,
     /// `funcptr._obj.TO.RESULT` from the LLBC signature. `GraphTransform`
@@ -6662,6 +6676,7 @@ impl GraphStamp {
             funcobj_identity: graph.funcobj_identity.clone().unwrap_or_default(),
             func_identity_path: graph.func_identity_path.clone(),
             fun_decl_id: graph.fun_decl_id.unwrap_or(0),
+            identity: graph.identity.clone(),
             module: graph.func.module.clone(),
             hints: graph.hints.clone(),
             return_type: graph.return_type.clone(),
@@ -6689,6 +6704,7 @@ impl GraphStamp {
         let mut graph = graph
             .with_source_identity(self.source_identity.clone())
             .with_funcobj_identity(self.funcobj_identity.clone())
+            .with_graph_identity(self.identity.clone())
             .with_fun_decl_id(self.fun_decl_id);
         if let Some(path) = self.func_identity_path.clone() {
             graph.func_identity_path = Some(path);
@@ -11824,7 +11840,8 @@ pub(in crate::front::mir) fn lower_fun_decl_for_bindings(
 fn finish_lowered_fun_decl_graph(graph: FunctionGraph, fd: &FunDecl, llbc: &Llbc) -> FunctionGraph {
     let mut graph = graph
         .with_funcobj_identity(scope_owner_identity(llbc, fd))
-        .with_fun_decl_id(fd.def_id);
+        .with_fun_decl_id(fd.def_id)
+        .with_graph_identity(graph_identity_of_fun_decl(llbc, fd));
     if graph.func_identity_path.is_none() {
         graph = graph.with_func_identity_path(registered_path_for_fun_decl(llbc, fd));
     }
@@ -12219,9 +12236,10 @@ pub(crate) use self::lltype::{
     items_block_accessor_returns_its_block, llbc_exception_class_hints, nonzero_option_zero,
     output_type_is_objectptr, push_unichr, raw_ptr_pointee_is_non_adt_spelling,
     refcount_header_struct_ptr_annotation, same_nominal_adt, seed_program_exception_class_hints,
-    stamp_fn_ptr_spelling, strip_crate_prefix, struct_item_flexible_gcarray_block_annotation,
-    type_arg_is_concrete, type_decl_ref_adt_id, type_decl_ref_builtin, type_decl_ref_generics,
-    tyref_is_fat_dyn, unichr_call,
+    stamp_fn_ptr_spelling, strip_crate_prefix, strip_ty_indirections,
+    struct_item_flexible_gcarray_block_annotation, transparent_nonzst_field, type_arg_is_concrete,
+    type_decl_is_fieldless_enum, type_decl_ref_adt_id, type_decl_ref_builtin,
+    type_decl_ref_generics, tyref_is_fat_dyn, tyref_node, unichr_call, unsized_pointee_field_memo,
 };
 #[cfg(any(test, feature = "mir-frontend"))]
 pub(crate) use self::lltype::{
@@ -12365,6 +12383,83 @@ fn graph_name_for_bindings(
     let mut name = graph_name_of(llbc, fd);
     name.push_str(&crate::front::repr_binding::binding_leaf_postfix(bindings));
     name
+}
+
+/// Artefact + FunDecl + Charon instance args this declaration names
+/// (`FunctionDesc.cachedgraph`). `instance_args` come from the Instantiated
+/// segment when present; a clause-spec copy overrides them from the
+/// specialize key.
+pub(crate) fn graph_identity_of_fun_decl(llbc: &Llbc, fd: &FunDecl) -> crate::model::GraphIdentity {
+    let (instance_args, instance_type_argc) = instance_args_of_fun_decl(llbc, fd);
+    graph_identity_of_fun_decl_with_instance_args(llbc, fd, instance_args, instance_type_argc)
+}
+
+pub(crate) fn graph_identity_of_fun_decl_with_instance_args(
+    llbc: &Llbc,
+    fd: &FunDecl,
+    instance_args: Vec<String>,
+    instance_type_argc: usize,
+) -> crate::model::GraphIdentity {
+    let owner_module_path: Option<Vec<String>> = fundecl_module(fd).map(|module| {
+        module
+            .split("::")
+            .filter(|seg| !seg.is_empty())
+            .map(str::to_string)
+            .collect()
+    });
+    let owner_source_file = source_file_of_span(llbc, &fd.item_meta.span).or_else(|| {
+        owner_module_path
+            .as_deref()
+            .and_then(|module| source_file_of_module_item(llbc, module))
+    });
+    crate::model::GraphIdentity {
+        owner_artifact: llbc.crate_name().to_string(),
+        decl: Some(fd.def_id),
+        synthetic: None,
+        instance_args,
+        instance_type_argc,
+        owner_source_file,
+        owner_module_path,
+    }
+}
+
+fn source_file_of_span(llbc: &Llbc, span: &majit_charon_reader::ullbc::SpanRef) -> Option<String> {
+    llbc.span_data(span)
+        .and_then(|span| llbc.file_path(span.file_id))
+        .map(str::to_string)
+}
+
+/// File from a TypeDecl or GlobalDecl whose `item_meta.name_path` is the
+/// FunDecl's defining module (`fundecl_module`). Charon does not always
+/// emit a module item; a miss leaves `owner_source_file` empty.
+fn source_file_of_module_item(llbc: &Llbc, module: &[String]) -> Option<String> {
+    let module_path = module.join("::");
+    for td in llbc.iter_type_decls() {
+        if td.item_meta.name_path_str() == module_path {
+            if let Some(path) = source_file_of_span(llbc, &td.item_meta.span) {
+                return Some(path);
+            }
+        }
+    }
+    for gd in llbc.iter_global_decls() {
+        if gd.item_meta.name_path_str() == module_path {
+            if let Some(path) = source_file_of_span(llbc, &gd.item_meta.span) {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+fn instance_args_of_fun_decl(llbc: &Llbc, fd: &FunDecl) -> (Vec<String>, usize) {
+    let Some(inst) = fd.item_meta.instantiation() else {
+        return (Vec::new(), 0);
+    };
+    let generics = instantiation_generic_args(inst, llbc).unwrap_or(inst);
+    let (types, consts) = crate::front::clause_spec::generic_args_lists(generics);
+    let type_argc = types.len();
+    let args = crate::front::clause_spec::instance_arg_spellings(&types, &consts, llbc);
+    (args, type_argc)
 }
 
 /// The leaf a Charon-monomorphized copy registers and is called under:

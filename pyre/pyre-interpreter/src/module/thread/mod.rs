@@ -1146,6 +1146,14 @@ mod lock_class {
             self.lock.reinit();
         }
     }
+
+    #[cfg(majit_fnaddr_fragments)]
+    pub(crate) mod __majit_fnaddr {
+        include!(concat!(
+            env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+            "/pyre_interpreter__module__thread__lock_class.rs"
+        ));
+    }
 }
 pub use lock_class::W_Lock;
 
@@ -1367,6 +1375,14 @@ mod rlock_class {
             self.lock.acquire_timed(-1, false)
         }
     }
+
+    #[cfg(majit_fnaddr_fragments)]
+    pub(crate) mod __majit_fnaddr {
+        include!(concat!(
+            env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+            "/pyre_interpreter__module__thread__rlock_class.rs"
+        ));
+    }
 }
 pub use rlock_class::W_RLock;
 
@@ -1501,6 +1517,14 @@ mod handle_class {
             self.done.notify_all();
             Ok(())
         }
+    }
+
+    #[cfg(majit_fnaddr_fragments)]
+    pub(crate) mod __majit_fnaddr {
+        include!(concat!(
+            env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+            "/pyre_interpreter__module__thread__handle_class.rs"
+        ));
     }
 }
 pub use handle_class::W_ThreadHandle;
@@ -1914,6 +1938,14 @@ mod local_class {
         fn __dict__(&self) -> Result<PyObjectRef, crate::PyError> {
             self.current_dict()
         }
+    }
+
+    #[cfg(majit_fnaddr_fragments)]
+    pub(crate) mod __majit_fnaddr {
+        include!(concat!(
+            env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+            "/pyre_interpreter__module__thread__local_class.rs"
+        ));
     }
 }
 pub use local_class::{
@@ -3209,4 +3241,12 @@ mod fallback_ec_registry_tests {
         );
         EXECUTION_CONTEXTS.lock().shift_remove(&ident);
     }
+}
+
+#[cfg(majit_fnaddr_fragments)]
+pub(crate) mod __majit_fnaddr {
+    include!(concat!(
+        env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+        "/pyre_interpreter__module__thread.rs"
+    ));
 }

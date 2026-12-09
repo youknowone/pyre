@@ -751,6 +751,7 @@ pub(crate) fn rewrite_eval_override_graph(
     let mut stub = FunctionGraph::new(dest.name.clone());
     stub.source_identity = dest.source_identity.clone();
     stub.fun_decl_id = dest.fun_decl_id;
+    stub.identity = dest.identity.clone();
     stub.owner_root = dest.owner_root.clone();
     stub.notes = dest.notes.clone();
     stub.return_type = dest.return_type.clone();

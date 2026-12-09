@@ -28970,3 +28970,11 @@ mod tests {
 
 // py_str and py_repr are defined in display.rs (with __str__/__repr__ dispatch).
 // Re-exported via crate::display::*.
+
+#[cfg(majit_fnaddr_fragments)]
+pub(crate) mod __majit_fnaddr {
+    include!(concat!(
+        env!("MAJIT_FNADDR_PUBLICATION_DIR"),
+        "/pyre_interpreter__baseobjspace.rs"
+    ));
+}
