@@ -18466,9 +18466,9 @@ fn generator_unpack_into(
                 }
             }
         }
-        results.extend(
-            (0..produced).map(|i| pyre_object::gc_roots::shadow_stack_get(results_base + i)),
-        );
+        for i in 0..produced {
+            results.push(pyre_object::gc_roots::shadow_stack_get(results_base + i));
+        }
         Ok(())
     }
 }
