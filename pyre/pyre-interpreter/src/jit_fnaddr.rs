@@ -5018,8 +5018,8 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         "pyre_interpreter::module::sys::state::recursion_limit",
         crate::module::sys::state::recursion_limit,
     );
-    // The dispatch-loop safepoint entry itself paces the poll inline and
-    // dispatches to the threshold and collection hooks.
+    // The dispatch-loop safepoint entry itself: `EB_GC` collects, the
+    // periodic slot does not poll `threshold_reached(0)`.
     pa0!(
         &mut entries,
         "pyre_object::gc_interp::safepoint",

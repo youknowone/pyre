@@ -4735,13 +4735,6 @@ pub fn display_through_traceback_module(
     if exc_value.is_null() || !unsafe { pyre_object::is_exception(exc_value) } {
         return false;
     }
-    // A bounded heap has already raised its one MemoryError. Reaching the
-    // stdlib renderer imports `traceback`, whose module body is a nested
-    // dispatch loop over a heap already at its limit. Decline so the built-in
-    // renderer below reaches stderr without running a module body.
-    if majit_gc::gc_max_heap_already_raised() {
-        return false;
-    }
     let _roots = pyre_object::gc_roots::push_roots();
     let exc_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(exc_value);
@@ -6319,14 +6312,6 @@ fn report_through_default_excepthook(failure: &mut PyError) {
 /// original both go through the default hook, which is `display_exception`'s
 /// `originalexcepthook`, so this answers `true` and the caller prints nothing.
 pub fn print_exception_via_excepthook(err: &mut PyError) -> bool {
-    // `gc_max_heap_already_raised`: setting `sys.last_exc` plus calling the
-    // hook is a nested dispatch over a heap already at its limit. Decline so
-    // the caller prints through `eprint_exception`, which writes the report
-    // without running the hook. Same question
-    // `display_through_traceback_module` already asks.
-    if majit_gc::gc_max_heap_already_raised() {
-        return false;
-    }
     let Some(sys) = crate::importing::get_interpreter_sys_module() else {
         return false;
     };
