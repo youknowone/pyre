@@ -17,8 +17,10 @@ use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 
 use crate::front::repr_binding::{
-    BindingCacheKey, BindingKey, FieldInteriorDictKey, ParamBinding, SpecIdentity,
+    BindingCacheKey, BindingGraphCache, BindingKey, FieldInteriorDictKey, ParamBinding,
+    SpecIdentity,
 };
+use crate::model::GraphReturnBinding;
 use majit_charon_reader::ullbc::{Signature, TyRef, TypeDecl, TypeDeclKind, duplicate_return};
 use majit_charon_reader::{FunDecl, Llbc, Unstructured};
 use serde::Deserialize;
@@ -96,6 +98,8 @@ impl SpecQueue {
 pub(crate) struct CrateView<'a> {
     pub llbc: &'a Llbc,
     pub spec: &'a RefCell<SpecQueue>,
+    /// `FunctionDesc.cachedgraph` of this artefact (`CrateLoweringState.binding_graphs`).
+    pub binding_graphs: &'a RefCell<BindingGraphCache>,
 }
 
 /// The loaded artefacts of one program. `GraphBodyProvider` implements
@@ -176,6 +180,22 @@ pub(crate) fn remap_binding_key_to_llbc(
         });
     }
     Ok(BindingKey::from_params(params))
+}
+
+/// Remap `binding(getreturnvar())` type ids from `from` into `to`
+/// (`InteriorPtrRepr` parent). Address-word bindings have no ids.
+pub(crate) fn remap_return_binding_to_llbc(
+    from: &Llbc,
+    to: &Llbc,
+    crates: &[CrateView<'_>],
+    binding: GraphReturnBinding,
+) -> Result<GraphReturnBinding, &'static str> {
+    match binding {
+        GraphReturnBinding::FieldInterior(key) => Ok(GraphReturnBinding::FieldInterior(
+            remap_field_interior_key(from, to, crates, &key)?,
+        )),
+        other => Ok(other),
+    }
 }
 
 fn remap_field_interior_key(
@@ -3576,14 +3596,17 @@ mod tests {
         let from = llbc("caller", 1);
         let to = llbc("defn", 0);
         let spec = RefCell::new(SpecQueue::new());
+        let binding_graphs = RefCell::new(BindingGraphCache::new());
         let crates = [
             CrateView {
                 llbc: &from,
                 spec: &spec,
+                binding_graphs: &binding_graphs,
             },
             CrateView {
                 llbc: &to,
                 spec: &spec,
+                binding_graphs: &binding_graphs,
             },
         ];
         let string_ty = json!({"Adt": {"id": 1, "generics": {"regions": [], "types": [], "const_generics": [], "trait_refs": []}}});
@@ -3630,14 +3653,17 @@ mod tests {
         let from = llbc("caller", 1);
         let to = llbc("defn", 0);
         let spec = RefCell::new(SpecQueue::new());
+        let binding_graphs = RefCell::new(BindingGraphCache::new());
         let crates = [
             CrateView {
                 llbc: &from,
                 spec: &spec,
+                binding_graphs: &binding_graphs,
             },
             CrateView {
                 llbc: &to,
                 spec: &spec,
+                binding_graphs: &binding_graphs,
             },
         ];
         let owner_generics = json!({
@@ -3744,14 +3770,17 @@ mod tests {
         let from = Llbc::from_slice(from_file.to_string().as_bytes()).expect("from");
         let to = Llbc::from_slice(to_file.to_string().as_bytes()).expect("to");
         let spec = RefCell::new(SpecQueue::new());
+        let binding_graphs = RefCell::new(BindingGraphCache::new());
         let crates = [
             CrateView {
                 llbc: &from,
                 spec: &spec,
+                binding_graphs: &binding_graphs,
             },
             CrateView {
                 llbc: &to,
                 spec: &spec,
+                binding_graphs: &binding_graphs,
             },
         ];
         let local_ty = json!({"Adt": {"id": 3, "generics": {"regions": [], "types": [], "const_generics": [], "trait_refs": []}}});

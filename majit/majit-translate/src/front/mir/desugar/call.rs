@@ -738,11 +738,9 @@ impl<'a> Lowering<'a> {
             },
             _ => None,
         };
-        let callee_return_binding = if look_inside_fds.is_empty() {
-            None
-        } else {
-            let need_callee_graph = !call_bindings.is_all_one()
-                || !tyref_return_is_one_by_type(&call.dest.ty, self.llbc);
+        let need_callee_graph =
+            !call_bindings.is_all_one() || !tyref_return_is_one_by_type(&call.dest.ty, self.llbc);
+        let callee_return_binding = if !look_inside_fds.is_empty() {
             if need_callee_graph {
                 self.union_look_inside_return_bindings(
                     &look_inside_fds,
@@ -752,6 +750,18 @@ impl<'a> Lowering<'a> {
             } else {
                 Some(crate::model::GraphReturnBinding::One)
             }
+        } else if self.call_names_defining_crate_body(&call.func) {
+            if need_callee_graph {
+                self.defining_crate_return_binding(
+                    &call.func,
+                    &call_bindings,
+                    specialize_generics.as_ref(),
+                )?
+            } else {
+                Some(crate::model::GraphReturnBinding::One)
+            }
+        } else {
+            None
         };
         // One graph decision (`find_all_graphs` / `callparse`): BindingKey
         // graph vs residual. Address preservation and the Call postfix
@@ -11290,10 +11300,10 @@ impl<'a> Lowering<'a> {
     }
 
     /// BindingKey of the graph this call names (`find_all_graphs` /
-    /// `callparse`). Look-inside with a return binding, or an Opaque
-    /// import whose defining crate has the body (`bookkeeper.py`
-    /// `getdesc`), selects `call_bindings`. Failed look-inside and
-    /// residual stay all-One: no address word, no postfix.
+    /// `callparse`). Look-inside or an Opaque import whose defining
+    /// crate has the body (`bookkeeper.py` `getdesc`) selects
+    /// `call_bindings` when `recursivecall` returned a binding. Failed
+    /// analysis and residual stay all-One: no address word, no postfix.
     fn binding_graph_key_of_call(
         &self,
         func: &CallFunc,
@@ -11301,14 +11311,11 @@ impl<'a> Lowering<'a> {
         callee_return_binding: Option<&crate::model::GraphReturnBinding>,
         call_bindings: &crate::front::repr_binding::BindingKey,
     ) -> crate::front::repr_binding::BindingKey {
-        if !look_inside_fds.is_empty() {
+        if !look_inside_fds.is_empty() || self.call_names_defining_crate_body(func) {
             if callee_return_binding.is_some() {
                 return call_bindings.clone();
             }
             return crate::front::repr_binding::BindingKey::all_one();
-        }
-        if self.call_names_defining_crate_body(func) {
-            return call_bindings.clone();
         }
         crate::front::repr_binding::BindingKey::all_one()
     }
@@ -11407,6 +11414,139 @@ impl<'a> Lowering<'a> {
             })?;
         }
         Ok(Some(acc))
+    }
+
+    /// `RPythonAnnotator.recursivecall` of the defining crate's graph
+    /// (`FunctionReprBase.call` / `getrresult`). Opaque import: the body
+    /// is `unique_local_unstructured` on that crate's
+    /// `FunctionDesc.cachedgraph`. Failed analysis is residual (`None`).
+    fn defining_crate_return_binding(
+        &self,
+        func: &CallFunc,
+        call_bindings: &crate::front::repr_binding::BindingKey,
+        generics: Option<&serde_json::Value>,
+    ) -> Result<Option<crate::model::GraphReturnBinding>, LowerError> {
+        let Some(cross) = self.cross_crate else {
+            return Ok(None);
+        };
+        let CallFunc::Regular(RegularCall {
+            kind: CallKind::Fun(FunId::Regular { id }),
+            ..
+        }) = func
+        else {
+            return Ok(None);
+        };
+        let Some(fd) = self.llbc.fn_by_id(*id) else {
+            return Ok(None);
+        };
+        let path = fd.item_meta.name_path();
+        let caller = crate::front::repr_binding::BindingCacheKey {
+            fn_id: self.fn_id,
+            leaf: self.cache_leaf.clone(),
+            bindings: self.input_bindings.clone(),
+        };
+        let mut result: Result<Option<crate::model::GraphReturnBinding>, LowerError> = Ok(None);
+        cross.with_crates(&mut |crates| {
+            let Some((def_idx, def_fd)) =
+                crate::front::clause_spec::unique_local_unstructured(crates, &path)
+            else {
+                return;
+            };
+            let def_llbc = crates[def_idx].llbc;
+            let empty = serde_json::json!({
+                "regions": [],
+                "types": [],
+                "const_generics": [],
+                "trait_refs": []
+            });
+            let g = generics.unwrap_or(&empty);
+            let Some(trait_refs) =
+                crate::front::clause_spec::concrete_trait_refs_or_empty(g, self.llbc)
+            else {
+                return;
+            };
+            let Some((types, const_generics)) =
+                crate::front::clause_spec::concrete_type_args(g, self.llbc)
+            else {
+                return;
+            };
+            let Ok((trait_refs, types, const_generics)) =
+                crate::front::clause_spec::remap_generics_to_llbc(
+                    self.llbc,
+                    def_llbc,
+                    crates,
+                    &trait_refs,
+                    &types,
+                    &const_generics,
+                )
+            else {
+                return;
+            };
+            let Ok(remapped_bindings) = crate::front::clause_spec::remap_binding_key_to_llbc(
+                self.llbc,
+                def_llbc,
+                crates,
+                call_bindings,
+            ) else {
+                return;
+            };
+            let mut generics = serde_json::Map::new();
+            generics.insert("types".into(), serde_json::Value::Array(types));
+            generics.insert(
+                "const_generics".into(),
+                serde_json::Value::Array(const_generics),
+            );
+            generics.insert("trait_refs".into(), serde_json::Value::Array(trait_refs));
+            let remapped_generics = serde_json::Value::Object(generics);
+            let (key, spec) = crate::front::clause_spec::binding_cache_identity(
+                def_fd,
+                def_llbc,
+                remapped_bindings,
+                Some(&remapped_generics),
+            );
+            let notify = crates
+                .iter()
+                .position(|krate| std::ptr::eq(krate.llbc, self.llbc))
+                .map(|i| {
+                    if i == def_idx {
+                        crate::front::repr_binding::NotifySite::Local(caller.clone())
+                    } else {
+                        crate::front::repr_binding::NotifySite::Foreign {
+                            krate: i,
+                            key: caller.clone(),
+                        }
+                    }
+                });
+            let mut cache = crates[def_idx].binding_graphs.borrow_mut();
+            if cache.get(&key).is_some_and(|entry| entry.failed) {
+                if let Some(site) = notify {
+                    cache.register_notify(&key, site);
+                }
+                result = Ok(None);
+                return;
+            }
+            if cache.get(&key).is_none() {
+                cache.insert_in_progress(key.clone(), spec);
+                cache.enqueue_pending(key.clone());
+            }
+            if let Some(site) = notify {
+                cache.register_notify(&key, site);
+            }
+            let return_binding = cache
+                .get(&key)
+                .map(|entry| entry.return_binding.clone())
+                .unwrap_or(crate::model::GraphReturnBinding::Impossible);
+            result = match crate::front::clause_spec::remap_return_binding_to_llbc(
+                def_llbc,
+                self.llbc,
+                crates,
+                return_binding,
+            ) {
+                Ok(binding) => Ok(Some(binding)),
+                Err(_) => Ok(None),
+            };
+        });
+        result
     }
 
     /// Specialized path for a direct call whose type args are concrete,

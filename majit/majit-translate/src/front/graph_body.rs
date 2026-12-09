@@ -103,6 +103,10 @@ impl CrossCrateSpec {
 }
 
 impl CrossCrateLookup for CrossCrateSpec {
+    // Slice order is registration order (`register` only `push`es).
+    // `GraphBodyProvider` holds every `Rc<ProvidedCrate>` for the
+    // translation, so `Weak::upgrade` does not drop a live crate and
+    // `NotifySite::Foreign.krate` stays valid until `complete_pending`.
     fn with_crates(&self, f: &mut dyn FnMut(&[CrateView<'_>])) {
         let strong: Vec<Rc<ProvidedCrate>> = self
             .crates
@@ -115,6 +119,7 @@ impl CrossCrateLookup for CrossCrateSpec {
             .map(|krate| CrateView {
                 llbc: &krate.llbc,
                 spec: krate.state.spec_queue(),
+                binding_graphs: krate.state.binding_graphs(),
             })
             .collect();
         f(&views);
@@ -573,7 +578,8 @@ impl ProviderTables {
 
     /// Specs and the binding worklist drain in one fixed point
     /// (`complete_pending_blocks` / `pycall`). A rebuilt caller can
-    /// enqueue a new spec.
+    /// enqueue a new spec. Foreign `NotifySite`s are `addpendingblock`
+    /// on the owner crate (`reflowfromposition`).
     fn complete_pending(self: &Rc<Self>) {
         loop {
             self.declare_all_queued();
@@ -584,19 +590,34 @@ impl ProviderTables {
                 .iter()
                 .filter_map(Weak::upgrade)
                 .collect();
-            let mut pending = false;
+            let mut progress = false;
             for krate in &crates {
                 krate.lowering(self, |lowering| {
                     if lowering.has_pending_bindings() {
-                        pending = true;
+                        progress = true;
                         let _ = lowering.drain_binding_graphs();
                     }
                 });
             }
+            let mut outbound = Vec::new();
+            for krate in &crates {
+                krate.lowering(self, |lowering| {
+                    outbound.extend(lowering.take_foreign_pending());
+                });
+            }
+            for (idx, key) in outbound {
+                let Some(target) = crates.get(idx) else {
+                    continue;
+                };
+                target.lowering(self, |lowering| {
+                    lowering.enqueue_binding_pending(key);
+                });
+                progress = true;
+            }
             let specs_left = crates
                 .iter()
                 .any(|krate| !krate.state.spec_queue().borrow().is_empty());
-            if !specs_left && !pending {
+            if !progress && !specs_left {
                 break;
             }
         }
@@ -617,21 +638,28 @@ impl ProvidedCrate {
             let declared = Rc::new(lowering.spec_header_graph(&spec));
             let (krate, tables, body) = (self.clone(), tables.clone(), spec.body.clone());
             let graph = LazyGraph::deferred(declared.clone(), move || {
-                let graph = krate.lowering(&tables, |lowering| {
+                let spec_key = crate::front::repr_binding::BindingCacheKey {
+                    fn_id: body.fn_id,
+                    leaf: body.spec.leaf.clone(),
+                    bindings: body.bindings.clone(),
+                };
+                let first = krate.lowering(&tables, |lowering| {
                     let graph = lowering.build_spec_body(&body)?;
                     let _ = lowering.drain_binding_graphs();
-                    let key = crate::front::repr_binding::BindingCacheKey {
-                        fn_id: body.fn_id,
-                        leaf: body.spec.leaf.clone(),
-                        bindings: body.bindings.clone(),
-                    };
-                    if lowering.binding_graph_is_failed(&key) {
+                    if lowering.binding_graph_is_failed(&spec_key) {
                         None
                     } else {
-                        lowering.finished_binding_graph(&key).or(Some(graph))
+                        Some(graph)
                     }
                 })?;
                 tables.complete_pending();
+                let graph = krate.lowering(&tables, |lowering| {
+                    if lowering.binding_graph_is_failed(&spec_key) {
+                        None
+                    } else {
+                        lowering.finished_binding_graph(&spec_key).or(Some(first))
+                    }
+                })?;
                 let mut graph = stamp_declared(&stamp, graph, &declared);
                 // A spec that folded the const has no sentinel and stays
                 // look-inside. One that still passes it is the template.
@@ -659,30 +687,24 @@ impl ProvidedCrate {
     /// lower.
     fn build_decl_graph(
         &self,
-        tables: &ProviderTables,
+        tables: &Rc<ProviderTables>,
         def_id: u64,
         stamp: &GraphStamp,
         declared: &FunctionGraph,
     ) -> Option<FunctionGraph> {
         let fd = self.llbc.fn_by_id(def_id)?;
+        let key = crate::front::repr_binding::BindingCacheKey::harvest(
+            def_id,
+            crate::front::repr_binding::BindingKey::all_one(),
+        );
         let built = self.lowering(tables, |lowering| match lowering.build_decl_body(fd) {
             Ok(graph) => {
                 let _ = lowering.drain_binding_graphs();
-                let key = crate::front::repr_binding::BindingCacheKey::harvest(
-                    def_id,
-                    crate::front::repr_binding::BindingKey::all_one(),
-                );
                 if lowering.binding_graph_is_failed(&key) {
-                    return None;
+                    None
+                } else {
+                    Some(graph)
                 }
-                let graph = lowering.finished_binding_graph(&key).unwrap_or(graph);
-                // The header stamp was taken before this body existed, so
-                // it cannot see an unresolved `TraitConst`. Same residual
-                // as `residualize_unresolved_trait_const`: `policy.py`
-                // `look_inside_graph` reads the hint off the built graph.
-                let mut graph = stamp_declared(stamp, graph, declared);
-                mir::stamp_unresolved_trait_const_residual(&mut graph);
-                Some(graph)
             }
             Err(error) => {
                 lowering.record_decl_failure(fd, error);
@@ -690,7 +712,21 @@ impl ProvidedCrate {
             }
         });
         fd.release_unstructured_shared();
-        built
+        let first = built?;
+        tables.complete_pending();
+        self.lowering(tables, |lowering| {
+            if lowering.binding_graph_is_failed(&key) {
+                return None;
+            }
+            let graph = lowering.finished_binding_graph(&key).unwrap_or(first);
+            // The header stamp was taken before this body existed, so
+            // it cannot see an unresolved `TraitConst`. Same residual
+            // as `residualize_unresolved_trait_const`: `policy.py`
+            // `look_inside_graph` reads the hint off the built graph.
+            let mut graph = stamp_declared(stamp, graph, declared);
+            mir::stamp_unresolved_trait_const_residual(&mut graph);
+            Some(graph)
+        })
     }
 }
 
@@ -835,7 +871,9 @@ mod tests {
 
     use super::*;
     use crate::flowspace::model::Variable;
-    use crate::model::{BlockId, CallTarget, FunctionGraph, OpKind, SpaceOperation, ValueType};
+    use crate::model::{
+        BlockId, CallTarget, FunctionGraph, GraphReturnBinding, OpKind, SpaceOperation, ValueType,
+    };
 
     const CORPUS: &str = crate::runtime_names::artifacts::CHARON_CORPUS_ULLBC;
 
@@ -1535,6 +1573,122 @@ mod tests {
         );
     }
 
+    /// Cross-crate Opaque `id(&*p)` of `&f64` where the callee returns
+    /// its argument (`fn id(x: &f64) -> &f64 { x }`). Dest is
+    /// `binding(getreturnvar())` of the selected graph (`recursivecall` /
+    /// `FunctionReprBase.call`), the address word.
+    #[test]
+    fn cross_crate_opaque_f64_identity_dest_is_the_address_word() {
+        let mut provider = GraphBodyProvider::new(
+            crate::HostStaticAddrs::default(),
+            &[],
+            HashMap::new(),
+            FuncObjDeclarations::default(),
+            Default::default(),
+        );
+        provider.lower_named_for_test(defining_id_identity_f64_llbc(), &["id"]);
+        let caller = provider.lower_named_for_test(caller_id_identity_f64_llbc(), &["use_id"]);
+        assert_eq!(caller.functions.len(), 1, "caller funcobjs");
+        let graph = caller.functions[0].graph();
+        let mut binding_calls: Vec<(
+            &str,
+            &CallTarget,
+            &ValueType,
+            Option<&crate::flowspace::model::Variable>,
+        )> = Vec::new();
+        for op in graph.blocks.iter().flat_map(|block| &block.operations) {
+            let OpKind::Call {
+                target, result_ty, ..
+            } = &op.kind
+            else {
+                continue;
+            };
+            let Some(leaf) = call_leaf_name(target) else {
+                continue;
+            };
+            if leaf.contains("__p0_sa_") {
+                binding_calls.push((leaf, target, result_ty, op.result.as_ref()));
+            }
+        }
+        assert_eq!(
+            binding_calls.len(),
+            1,
+            "one cross-crate BindingKey Call; ops={:?} declared={:?}",
+            graph
+                .blocks
+                .iter()
+                .flat_map(|block| &block.operations)
+                .filter_map(|op| match &op.kind {
+                    OpKind::Call { target, .. } => call_leaf_name(target).map(str::to_string),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            provider
+                .declared_funcobjs()
+                .iter()
+                .map(|decl| decl.path.segments.join("::"))
+                .collect::<Vec<_>>()
+        );
+        let (leaf, target, result_ty, result) = binding_calls[0];
+        assert_eq!(
+            leaf.match_indices("__p0_sa_").count(),
+            1,
+            "cross-crate BindingKey Call leaf carries the postfix once; {leaf}"
+        );
+        if let CallTarget::FunctionPath {
+            segments,
+            resolved_path,
+            ..
+        } = target
+        {
+            if let Some(path) = resolved_path {
+                assert_eq!(
+                    path.segments.last().map(String::as_str),
+                    Some(leaf),
+                    "resolved_path and segments name one graph; segments={segments:?} resolved={path:?}"
+                );
+            }
+        }
+        assert_eq!(
+            *result_ty,
+            ValueType::Int,
+            "Call dest is the address word; result_ty={result_ty:?} target={target:?}"
+        );
+        let result = result.unwrap_or_else(|| panic!("Call result Variable; leaf={leaf}"));
+        assert_eq!(
+            FunctionGraph::concretetype_of(result),
+            crate::model::ConcreteType::Signed,
+            "Call dest concretetype is the address word; result={result:?}"
+        );
+        let declared = provider.declared_funcobjs();
+        let spec = declared
+            .iter()
+            .find(|decl| decl.path.segments.last().is_some_and(|name| name == leaf))
+            .unwrap_or_else(|| {
+                panic!(
+                    "declared BindingKey graph; leaf={leaf} declared={:?}",
+                    declared
+                        .iter()
+                        .map(|decl| decl.path.segments.join("::"))
+                        .collect::<Vec<_>>()
+                )
+            });
+        let spec_graph = spec
+            .graph
+            .get()
+            .unwrap_or_else(|| panic!("{} did not build", spec.path.segments.join("::")));
+        assert_eq!(
+            spec_graph.return_binding,
+            GraphReturnBinding::ScalarAddressRaw,
+            "callee spec return_binding is the address; {}",
+            spec.path.segments.join("::")
+        );
+        assert_eq!(
+            graph.return_binding, spec_graph.return_binding,
+            "caller dest Repr matches the callee spec graph return_binding"
+        );
+    }
+
     fn graph_return_kind(graph: &FunctionGraph) -> &'static str {
         use crate::model::ValueType;
         let mut saw_int = false;
@@ -1604,6 +1758,16 @@ mod tests {
 
     fn caller_id_f64_llbc() -> Llbc {
         Llbc::from_slice(id_caller_json_for(id_f64_ty()).as_bytes()).expect("caller id f64 llbc")
+    }
+
+    fn defining_id_identity_f64_llbc() -> Llbc {
+        Llbc::from_slice(id_identity_defining_json_for(id_f64_ty()).as_bytes())
+            .expect("defining id identity f64 llbc")
+    }
+
+    fn caller_id_identity_f64_llbc() -> Llbc {
+        Llbc::from_slice(id_identity_caller_json_for(id_f64_ty()).as_bytes())
+            .expect("caller id identity f64 llbc")
     }
 
     fn id_i64_ty() -> serde_json::Value {
@@ -1753,6 +1917,157 @@ mod tests {
                                             "args": [{"Read": place(2, &shared)}]
                                         },
                                         "dest": place(0, &scalar_ty),
+                                        "target": 2,
+                                        "on_unwind": 1
+                                    }}}
+                                },
+                                {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "UnwindResume"}},
+                                {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "Return"}}
+                            ]
+                        }}
+                    }
+                ],
+                "global_decls": [],
+                "type_decls": [],
+                "trait_decls": [],
+                "trait_impls": [],
+                "files": []
+            }
+        });
+        file.to_string()
+    }
+
+    /// `fn id(x: &T) -> &T { x }` on the defining crate.
+    fn id_identity_defining_json_for(scalar_ty: serde_json::Value) -> String {
+        use serde_json::json;
+        let span = json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
+        let meta = |path: &[&str], local: bool| {
+            json!({
+                "name": path.iter().map(|seg| json!({"Ident": [seg, 0]})).collect::<Vec<_>>(),
+                "span": span,
+                "source_text": null,
+                "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
+                "is_local": local
+            })
+        };
+        let shared = json!({"Ref": [null, scalar_ty.clone(), "Shared"]});
+        let place = |id: u64, ty: &serde_json::Value| json!({"kind": {"Local": id}, "ty": ty});
+        let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| json!({"index": index, "name": name, "span": span, "ty": ty});
+        let file = json!({
+            "charon_version": "0.1.201",
+            "has_errors": false,
+            "translated": {
+                "crate_name": "defn",
+                "fun_decls": [{
+                    "def_id": 0,
+                    "item_meta": meta(&["defn", "id"], true),
+                    "signature": {"is_unsafe": true, "inputs": [shared.clone()], "output": shared.clone()},
+                    "body": {"Unstructured": {
+                        "span": span,
+                        "locals": {
+                            "arg_count": 1,
+                            "locals": [local(0, None, &shared), local(1, Some("x"), &shared)]
+                        },
+                        "body": [{
+                            "statements": [{
+                                "span": span,
+                                "kind": {"Assign": [
+                                    place(0, &shared),
+                                    {"Use": [{"Read": place(1, &shared)}, "No"]}
+                                ]}
+                            }],
+                            "kind": "Regular",
+                            "terminator": {"span": span, "kind": "Return"}
+                        }]
+                    }}
+                }],
+                "global_decls": [],
+                "type_decls": [],
+                "trait_decls": [],
+                "trait_impls": [],
+                "files": []
+            }
+        });
+        file.to_string()
+    }
+
+    /// `fn use_id(p: *mut T) -> &T { id(&*p) }` calling an Opaque import of
+    /// `id`. Same `p` / `&*p` scaffolding as [`id_caller_json_for`]; dest
+    /// and the callee result are `&T`.
+    fn id_identity_caller_json_for(scalar_ty: serde_json::Value) -> String {
+        use serde_json::json;
+        let span = json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
+        let meta = |path: &[&str], local: bool| {
+            json!({
+                "name": path.iter().map(|seg| json!({"Ident": [seg, 0]})).collect::<Vec<_>>(),
+                "span": span,
+                "source_text": null,
+                "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
+                "is_local": local
+            })
+        };
+        let shared = json!({"Ref": [null, scalar_ty.clone(), "Shared"]});
+        let ptr_ty = json!({"RawPtr": [scalar_ty.clone(), "Mut"]});
+        let place = |id: u64, ty: &serde_json::Value| json!({"kind": {"Local": id}, "ty": ty});
+        let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| json!({"index": index, "name": name, "span": span, "ty": ty});
+        let deref_p = json!({
+            "kind": {"Projection": [place(1, &ptr_ty), "Deref"]},
+            "ty": scalar_ty.clone()
+        });
+        let file = json!({
+            "charon_version": "0.1.201",
+            "has_errors": false,
+            "translated": {
+                "crate_name": "caller",
+                "fun_decls": [
+                    {
+                        "def_id": 0,
+                        "item_meta": meta(&["defn", "id"], false),
+                        "signature": {"is_unsafe": true, "inputs": [shared.clone()], "output": shared.clone()},
+                        "body": "Opaque"
+                    },
+                    {
+                        "def_id": 1,
+                        "item_meta": meta(&["caller", "use_id"], true),
+                        "signature": {"is_unsafe": true, "inputs": [ptr_ty.clone()], "output": shared.clone()},
+                        "body": {"Unstructured": {
+                            "span": span,
+                            "locals": {
+                                "arg_count": 1,
+                                "locals": [
+                                    local(0, None, &shared),
+                                    local(1, Some("p"), &ptr_ty),
+                                    local(2, Some("q"), &shared)
+                                ]
+                            },
+                            "body": [
+                                {
+                                    "statements": [{
+                                        "span": span,
+                                        "kind": {"Assign": [
+                                            place(2, &shared),
+                                            {"Ref": {
+                                                "place": deref_p,
+                                                "kind": "Shared",
+                                                "ptr_metadata": null
+                                            }}
+                                        ]}
+                                    }],
+                                    "kind": "Regular",
+                                    "terminator": {"span": span, "kind": {"Call": {
+                                        "call": {
+                                            "func": {"Regular": {
+                                                "kind": {"Fun": 0},
+                                                "generics": {
+                                                    "regions": [],
+                                                    "types": [],
+                                                    "const_generics": [],
+                                                    "trait_refs": []
+                                                }
+                                            }},
+                                            "args": [{"Read": place(2, &shared)}]
+                                        },
+                                        "dest": place(0, &shared),
                                         "target": 2,
                                         "on_unwind": 1
                                     }}}
