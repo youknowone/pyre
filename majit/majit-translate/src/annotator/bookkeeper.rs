@@ -1201,11 +1201,33 @@ pub(crate) fn intern_nongc_raw_ptr_result_is_int_bank(
 }
 
 /// Container lltype of `name`: a finished `Struct`, or the `ForwardReference`
-/// already being built for a pointer back to it.
+/// already being built for a pointer back to it. Uses the registered
+/// layout gckind and its `ll_struct` / `ll_struct_by_args` cache.
 fn owner_ll_container(
     registry: &crate::front::StructFieldRegistry,
     layouts: &crate::codewriter::call::StructLayoutTable,
     name: &str,
+    building: &mut HashMap<
+        String,
+        crate::translator::rtyper::lltypesystem::lltype::ForwardReference,
+    >,
+) -> Option<crate::translator::rtyper::lltypesystem::lltype::LowLevelType> {
+    let lookup = generic_owner_lookup(name);
+    let (_sid, layout) = layout_for_owner(layouts, lookup)?;
+    owner_ll_container_with_gckind(registry, layouts, name, layout.gckind, building)
+}
+
+/// Container lltype of `name` built with `gckind` as the struct `_gckind`
+/// and as `parent_gckind` for its own fields (`rclass.py`
+/// `InstanceRepr._setup_repr`). Nested owners reached from fields keep
+/// their registered layout gckind. The layout `ll_struct` /
+/// `ll_struct_by_args` cache is used only when `gckind` equals the
+/// registered layout gckind.
+fn owner_ll_container_with_gckind(
+    registry: &crate::front::StructFieldRegistry,
+    layouts: &crate::codewriter::call::StructLayoutTable,
+    name: &str,
+    gckind: crate::translator::rtyper::lltypesystem::lltype::GcKind,
     building: &mut HashMap<
         String,
         crate::translator::rtyper::lltypesystem::lltype::ForwardReference,
@@ -1220,12 +1242,15 @@ fn owner_ll_container(
     let lookup = generic_owner_lookup(name);
     let generic = name.contains('<');
     let (_sid, layout) = layout_for_owner(layouts, lookup)?;
-    if generic {
-        if let Some(st) = layout.ll_struct_by_args.borrow().get(name).cloned() {
+    let cache = gckind == layout.gckind;
+    if cache {
+        if generic {
+            if let Some(st) = layout.ll_struct_by_args.borrow().get(name).cloned() {
+                return Some(LowLevelType::Struct(Box::new(st)));
+            }
+        } else if let Some(st) = layout.ll_struct.borrow().clone() {
             return Some(LowLevelType::Struct(Box::new(st)));
         }
-    } else if let Some(st) = layout.ll_struct.borrow().clone() {
-        return Some(LowLevelType::Struct(Box::new(st)));
     }
     if let Some(fwd) = building.get(name) {
         return Some(LowLevelType::ForwardReference(Box::new(fwd.clone())));
@@ -1234,7 +1259,6 @@ fn owner_ll_container(
     if rows.is_empty() {
         return None;
     }
-    let gckind = layout.gckind;
     let fwd = if gckind == GcKind::Gc {
         ForwardReference::gc()
     } else {
@@ -1267,13 +1291,15 @@ fn owner_ll_container(
     );
     fwd.r#become(LowLevelType::Struct(Box::new(st.clone())))
         .expect("registry struct gckind matches its ForwardReference");
-    if generic {
-        layout
-            .ll_struct_by_args
-            .borrow_mut()
-            .insert(name.to_string(), st.clone());
-    } else {
-        *layout.ll_struct.borrow_mut() = Some(st.clone());
+    if cache {
+        if generic {
+            layout
+                .ll_struct_by_args
+                .borrow_mut()
+                .insert(name.to_string(), st.clone());
+        } else {
+            *layout.ll_struct.borrow_mut() = Some(st.clone());
+        }
     }
     building.remove(name);
     Some(LowLevelType::Struct(Box::new(st)))
@@ -3814,7 +3840,7 @@ impl Bookkeeper {
     /// `SomeInstance` `robjmodel_instantiate` writes for that class.
     pub fn by_value_payload_annotation(self: &Rc<Self>, ty: &str) -> SomeValue {
         let pointee = Self::pointee_spelling(ty);
-        if self.record_declaration(pointee).is_some()
+        if self.record_declaration_exists(pointee)
             && let Some(classdef) = self.classdef_for_known_struct_root(pointee)
         {
             return SomeValue::Instance(super::model::SomeInstance::new(
@@ -10205,7 +10231,14 @@ impl Bookkeeper {
         struct_root_declaration_identity(registry, root).map(|identity| identity.layout_kind)
     }
 
-    pub(crate) fn record_declaration(&self, root: &str) -> Option<RecordDeclaration> {
+    /// Declaration-backed struct for a record, built with `flavor` as the
+    /// struct `_gckind` and as `parent_gckind` for its own fields
+    /// (`rclass.py` `InstanceRepr._setup_repr`, `rmodel.py` `getgcflavor`).
+    pub(crate) fn record_declaration(
+        &self,
+        root: &str,
+        flavor: crate::translator::rtyper::lltypesystem::lltype::GcKind,
+    ) -> Option<RecordDeclaration> {
         use crate::translator::rtyper::lltypesystem::lltype::{LowLevelType, Struct};
 
         let registry_guard = self.struct_fields.borrow();
@@ -10219,21 +10252,55 @@ impl Bookkeeper {
         let rows = registry.intern_field_rows(&identity.spelling)?.to_vec();
         let layouts_guard = self.struct_layouts.borrow();
         let layouts = layouts_guard.as_ref()?;
-        let layout = layouts.borrow().get(&identity.id)?.clone();
+        layouts.borrow().get(&identity.id)?;
         let object_type = if rows.is_empty() {
             LowLevelType::Struct(Box::new(Struct::registry_fields(
                 &identity.spelling,
                 Vec::new(),
-                layout.gckind,
+                flavor,
             )))
         } else {
             let mut building = Default::default();
-            owner_ll_container(registry, layouts, &identity.spelling, &mut building)?
+            owner_ll_container_with_gckind(
+                registry,
+                layouts,
+                &identity.spelling,
+                flavor,
+                &mut building,
+            )?
         };
         if !matches!(object_type, LowLevelType::Struct(_)) {
             return None;
         }
         Some(RecordDeclaration { rows, object_type })
+    }
+
+    /// Whether a record declaration exists. Existence does not depend on
+    /// flavor; the registered layout gckind completes the same struct
+    /// build `record_declaration` performs.
+    fn record_declaration_exists(&self, root: &str) -> bool {
+        let gckind = {
+            let registry_guard = self.struct_fields.borrow();
+            let registry = match registry_guard.as_ref() {
+                Some(registry) => registry,
+                None => return false,
+            };
+            let Some(identity) = struct_root_declaration_identity(registry, root) else {
+                return false;
+            };
+            if identity.layout_kind != crate::front::semantic::LayoutKind::Record {
+                return false;
+            }
+            let layouts_guard = self.struct_layouts.borrow();
+            let Some(layouts) = layouts_guard.as_ref() else {
+                return false;
+            };
+            match layouts.borrow().get(&identity.id) {
+                Some(layout) => layout.gckind,
+                None => return false,
+            }
+        };
+        self.record_declaration(root, gckind).is_some()
     }
 }
 
@@ -21555,6 +21622,145 @@ mod tests {
             LowLevelType::Ptr(Box::new(p.ll_ptrtype.clone())),
             *CCHARP,
             "GC-owner data attr is SomePtr(CCHARP)"
+        );
+    }
+
+    #[test]
+    fn record_declaration_uses_record_flavor_for_field_carriers() {
+        use crate::front::StructFieldRegistry;
+        use crate::front::semantic::{ClassIdentity, LayoutKind};
+        use crate::translator::rtyper::lltypesystem::lltype::{GcKind, LowLevelType};
+        use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
+
+        let owner = "fixture::DecodeBuffer";
+        let owner_id = majit_ir::descr::StructId::from_canonical(owner);
+        let _ids =
+            crate::test_support::register_struct_ids_serialized(std::collections::HashMap::from([
+                (owner.to_string(), Some(owner_id)),
+            ]));
+
+        let bk = bk();
+        let mut reg = StructFieldRegistry::default();
+        reg.fields.insert(
+            owner.to_string(),
+            vec![
+                ("text".to_string(), "Option<String>".to_string()),
+                ("len".to_string(), "usize".to_string()),
+            ],
+        );
+        reg.class_identity.insert(
+            owner.to_string(),
+            Some(ClassIdentity::new(owner_id, owner, LayoutKind::Record)),
+        );
+        reg.exact_layout_ids.push(owner_id);
+        bk.set_struct_fields(Rc::new(reg));
+
+        let mut cc = crate::call::CallControl::new();
+        cc.set_struct_layout(
+            owner_id,
+            crate::call::StructLayout {
+                size: 16,
+                align: 8,
+                gckind: GcKind::Raw,
+                repr_transparent: false,
+                fields: vec![
+                    crate::call::StructFieldLayout {
+                        name: "text".into(),
+                        offset: 0,
+                        size: 8,
+                        flag: majit_ir::descr::ArrayFlag::Unsigned,
+                        field_type: majit_ir::value::Type::Int,
+                        rank: None,
+                    },
+                    crate::call::StructFieldLayout {
+                        name: "len".into(),
+                        offset: 8,
+                        size: 8,
+                        flag: majit_ir::descr::ArrayFlag::Unsigned,
+                        field_type: majit_ir::value::Type::Int,
+                        rank: None,
+                    },
+                ],
+                host: None,
+                ll_struct: std::cell::RefCell::new(None),
+                ll_struct_by_args: std::cell::RefCell::new(std::collections::HashMap::new()),
+            },
+        );
+        let layouts = cc.struct_layouts_handle();
+        bk.set_struct_layouts(layouts.clone());
+
+        let gc_decl = bk
+            .record_declaration(owner, GcKind::Gc)
+            .expect("gc declaration");
+        let LowLevelType::Struct(gc_body) = gc_decl.object_type else {
+            panic!("gc declaration is a Struct, got {:?}", gc_decl.object_type);
+        };
+        assert_eq!(gc_body._gckind, GcKind::Gc);
+        assert_eq!(
+            gc_body.getattr_field_type("text").as_ref(),
+            Some(&*STRPTR),
+            "Gc flavor Option<String> is STRPTR"
+        );
+        assert_eq!(
+            gc_body.getattr_field_type("len"),
+            Some(LowLevelType::Unsigned)
+        );
+        let cached_after_gc = layouts
+            .borrow()
+            .get(&owner_id)
+            .expect("layout")
+            .ll_struct
+            .borrow()
+            .clone();
+        assert!(
+            cached_after_gc.is_none(),
+            "Gc flavor must not write layout.ll_struct"
+        );
+
+        let raw_decl = bk
+            .record_declaration(owner, GcKind::Raw)
+            .expect("raw declaration");
+        let LowLevelType::Struct(raw_body) = raw_decl.object_type else {
+            panic!(
+                "raw declaration is a Struct, got {:?}",
+                raw_decl.object_type
+            );
+        };
+        assert_eq!(raw_body._gckind, GcKind::Raw);
+        assert_ne!(
+            raw_body.getattr_field_type("text").as_ref(),
+            Some(&*STRPTR),
+            "Raw flavor keeps the raw Option<String> carrier"
+        );
+        assert_eq!(
+            raw_body.getattr_field_type("len"),
+            Some(LowLevelType::Unsigned)
+        );
+        let cached_after_raw = layouts
+            .borrow()
+            .get(&owner_id)
+            .expect("layout")
+            .ll_struct
+            .borrow()
+            .clone()
+            .expect("Raw flavor caches ll_struct");
+        assert_eq!(cached_after_raw._gckind, GcKind::Raw);
+
+        let _ = bk
+            .record_declaration(owner, GcKind::Gc)
+            .expect("gc declaration after cache");
+        let cached_after_second_gc = layouts
+            .borrow()
+            .get(&owner_id)
+            .expect("layout")
+            .ll_struct
+            .borrow()
+            .clone()
+            .expect("cached Raw struct remains");
+        assert_eq!(
+            cached_after_second_gc._gckind,
+            GcKind::Raw,
+            "Gc flavor must not replace the cached ll_struct"
         );
     }
 
