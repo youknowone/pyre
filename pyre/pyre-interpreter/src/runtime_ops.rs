@@ -1041,7 +1041,8 @@ pub fn build_map_from_refs(items: &[PyObjectRef]) -> Result<PyObjectRef, crate::
     let dict_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(w_dict_new());
     let dict = || pyre_object::gc_roots::shadow_stack_get(dict_slot);
-    for index in (0..items.len() - items.len() % 2).step_by(2) {
+    for pair in 0..items.len() / 2 {
+        let index = pair * 2;
         let key = pyre_object::gc_roots::shadow_stack_get(items_base + index);
         let value = pyre_object::gc_roots::shadow_stack_get(items_base + index + 1);
         unsafe {
