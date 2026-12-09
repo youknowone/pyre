@@ -1401,11 +1401,15 @@ impl CodeWriter {
                 callcontrol.mark_oopspec_argnames(path, argnames);
             }
         }
-        let (mut lowered, belongs_bk) = {
+        let (mut lowered, belongs_bk, excmatch) = {
             let registry = self.dual_gate_registry(callcontrol);
             let tp = registry.two_phase();
             let carrier = registry.bookkeeper().exception_carrier_class();
             let belongs_bk = registry.bookkeeper().clone();
+            let excmatch = registry
+                .session_if_started()
+                .and_then(|(_, rt)| rt.exceptiondata().ok())
+                .and_then(|ed| ed.fn_exception_match.borrow().clone());
             let lowered = crate::codewriter::jtransform_opname::lower_graph_with_callees(
                 flow_graph,
                 &|g| {
@@ -1413,10 +1417,57 @@ impl CodeWriter {
                         .get(&crate::flowspace::model::GraphKey::of(g))
                         .cloned()
                 },
+                &|id| {
+                    tp.subject_paths
+                        .get(&crate::flowspace::model::GraphKey::from_usize(id))
+                        .cloned()
+                },
+                true,
                 carrier.as_ref(),
             );
-            (lowered, belongs_bk)
+            (lowered, belongs_bk, excmatch)
         };
+        // Spine B `direct_call` fallback uses `_func._name` when a callee is
+        // not a `TwoPhaseSubject` (e.g. a graphless `@dont_look_inside`
+        // residual registered in `CallControl` without its local crate prefix).
+        // Normalize crate-prefixed `CallTarget::FunctionPath` onto the
+        // crate-stripped path when `CallControl` owns that spelling, so
+        // `fnaddr_binding_for_target` binds the real fnaddr instead of a
+        // symbolic hash.
+        for block in &mut lowered.blocks {
+            for op in &mut block.operations {
+                if let crate::model::OpKind::Call {
+                    target:
+                        crate::model::CallTarget::FunctionPath {
+                            segments,
+                            resolved_path,
+                            ..
+                        },
+                    ..
+                } = &mut op.kind
+                    && resolved_path.is_none()
+                {
+                    let raw = crate::parse::CallPath::from_segments(segments.iter().cloned());
+                    let raw_target = crate::model::CallTarget::from_call_path(&raw);
+                    if !callcontrol.has_function_graph(&raw)
+                        && callcontrol.lookup_function_fnaddr(&raw).is_none()
+                        && callcontrol.get_oopspec(&raw_target).is_none()
+                        && let Some(stripped) =
+                            crate::local_crates::strip_alias_crate_prefix(segments)
+                    {
+                        let stripped_path = crate::parse::CallPath::from_segments(stripped.clone());
+                        let stripped_target =
+                            crate::model::CallTarget::from_call_path(&stripped_path);
+                        if callcontrol.has_function_graph(&stripped_path)
+                            || callcontrol.lookup_function_fnaddr(&stripped_path).is_some()
+                            || callcontrol.get_oopspec(&stripped_target).is_some()
+                        {
+                            *segments = stripped;
+                        }
+                    }
+                }
+            }
+        }
         // Spine A (`transform_graph_to_jitcode`) rewrites `except <carrier>`
         // into a catch-all landing on `from_exc_object(last_exc_value)`
         // before jtransform. Same arguments, after `lower_graph`.
@@ -1425,12 +1476,27 @@ impl CodeWriter {
             &callcontrol.error_carrier().clone(),
             &|name| belongs_bk.exception_class_name_belongs(name),
         );
+        crate::translator::rtyper::box_str_const_fold::fold_box_str_constants(&mut lowered);
+        let dead_registry = self.real_rtyper_registry.borrow().clone();
+        crate::model::transform_dead_op_vars(
+            &mut lowered,
+            &DeadCallLookup {
+                callcontrol,
+                registry: dead_registry.as_deref(),
+            },
+        );
+        let portal_jd_index = callcontrol
+            .jitdriver_sd_from_portal_graph(path)
+            .map(|jd| jd.index);
         // `lower_graph` leaves `direct_call` as `OpKind::Call`. Assembler
         // encodes a leftover Call as `direct_call_*`; there is no such
         // opcode in a jitcode (`jtransform.py rewrite_op_direct_call`).
         let mut rewritten = {
-            let mut transformer =
-                crate::jtransform::Transformer::new(config).with_callcontrol(callcontrol);
+            let mut transformer = crate::jtransform::Transformer::new(config)
+                .with_callcontrol(callcontrol)
+                .with_portal_jd(portal_jd_index)
+                .with_excmatch(excmatch.as_ref())
+                .with_rtyped_hooks_emitted(true);
             transformer.transform_owned(lowered)
         };
         let post_result_types = crate::codewriter::type_state::authoritative_result_types(
@@ -1577,6 +1643,9 @@ impl CodeWriter {
         // RPython's enum_pending_graphs() pops from unfinished_graphs (LIFO).
         // During transform, new graphs may be discovered and added via
         // get_jitcode(). We pop one at a time to match RPython's yield semantics.
+        let mut spine_b_general_routed = 0usize;
+        let mut spine_b_deferred: std::collections::BTreeMap<&'static str, usize> =
+            std::collections::BTreeMap::new();
         loop {
             let Some((path, jitcode)) = callcontrol.enum_pending_graphs() else {
                 break;
@@ -1585,8 +1654,6 @@ impl CodeWriter {
             // graphs are registered as opname `SpaceOperation`s and have no
             // rich-`OpKind` twin in `function_graphs`, so they are routed here
             // before the lookup below (which they intentionally miss).
-            // `take_opname_graph` is empty for the rich-`OpKind` corpus, so
-            // this branch is never taken for a Spine-A graph.
             if let Some(flow_graph) = callcontrol.take_opname_graph(&path) {
                 // RPython `codewriter.py:80` index = len(all_jitcodes).
                 let index = callcontrol.finished_jitcodes_len();
@@ -1600,8 +1667,69 @@ impl CodeWriter {
                     index,
                 );
                 callcontrol.finish_jitcode(jitcode.clone());
-                // Helper graphs are never portal graphs, so no
-                // `jitdriver_sd` wiring is needed (Spine A handles that).
+                for jd in callcontrol.jitdrivers_sd() {
+                    if jd.portal_graph == path {
+                        jitcode.set_jitdriver_sd(jd.index);
+                    }
+                }
+                continue;
+            }
+            // Spine B widening onto Match'd general `TwoPhaseSubject` graphs
+            // (`codewriter.py CodeWriter.make_jitcodes` consumes the rtyper's
+            // lowered flowspace graphs directly rather than discarding them
+            // for Spine A's pre-rtyping `OpKind` graph). Only the small,
+            // explicitly enumerated set of still-unported shapes defers to
+            // Spine A (`opname_spine_defer_reason`).
+            let two_phase_flow_graph =
+                self.real_rtyper_registry
+                    .borrow()
+                    .as_ref()
+                    .and_then(|registry| {
+                        let tp = registry.two_phase();
+                        let subject = tp.subjects.get(&path)?;
+                        if tp.rtype_skipped.contains(&subject.graph_key)
+                            || tp.annotate_skipped.contains_key(&path)
+                        {
+                            return None;
+                        }
+                        let rtyper = registry.session_if_started().map(|(_, rt)| rt);
+                        let fg = subject.graph.borrow();
+                        if let Some(reason) = opname_spine_defer_reason(
+                            &fg,
+                            &path,
+                            callcontrol,
+                            config,
+                            rtyper.as_deref(),
+                            &tp.subject_paths,
+                        ) {
+                            *spine_b_deferred.entry(reason).or_default() += 1;
+                            return None;
+                        }
+                        Some(crate::flowspace::model::copygraph(
+                            &fg,
+                            false,
+                            &std::collections::HashMap::new(),
+                            false,
+                        ))
+                    });
+            if let Some(flow_graph) = two_phase_flow_graph {
+                let index = callcontrol.finished_jitcodes_len();
+                self.transform_opname_graph_to_jitcode(
+                    &flow_graph,
+                    &path,
+                    callcontrol,
+                    config,
+                    &jitcode,
+                    /* verbose = */ false,
+                    index,
+                );
+                callcontrol.finish_jitcode(jitcode.clone());
+                for jd in callcontrol.jitdrivers_sd() {
+                    if jd.portal_graph == path {
+                        jitcode.set_jitdriver_sd(jd.index);
+                    }
+                }
+                spine_b_general_routed += 1;
                 continue;
             }
             let Some(graph) = callcontrol
@@ -1658,6 +1786,13 @@ impl CodeWriter {
         if let Some(registry) = self.real_rtyper_registry.borrow().as_ref() {
             crate::translator::rtyper::cutover::emit_graphstore_tdc_cut_summary(registry);
         }
+        if std::env::var_os("MAJIT_RTYPER_VERBOSE").is_some_and(|v| v == "1") {
+            let total_deferred: usize = spine_b_deferred.values().sum();
+            eprintln!(
+                "[SPINE_B] general_routed={spine_b_general_routed} \
+                 general_deferred={total_deferred} reasons={spine_b_deferred:?}"
+            );
+        }
     }
 
     /// Process all pending graphs and finalize.
@@ -1674,6 +1809,492 @@ impl CodeWriter {
         let by_path = callcontrol.jitcodes().clone();
         AllJitCodes { by_path, in_order }
     }
+}
+
+/// Explicit structural deferral gate for widening Spine B onto Match'd
+/// general `TwoPhaseSubject` graphs. Returns `None` when the rtyped flowspace
+/// graph can assemble directly through `transform_opname_graph_to_jitcode`,
+/// or `Some(reason)` naming the specific unported Spine B shape.
+fn opname_spine_defer_reason(
+    flow_graph: &crate::flowspace::model::FunctionGraph,
+    path: &crate::parse::CallPath,
+    callcontrol: &CallControl,
+    config: &GraphTransformConfig,
+    rtyper: Option<&crate::translator::rtyper::rtyper::RPythonTyper>,
+    subject_paths: &indexmap::IndexMap<crate::flowspace::model::GraphKey, crate::parse::CallPath>,
+) -> Option<&'static str> {
+    // 1. Graphs mutated in `callcontrol.function_graphs_mut()` AFTER
+    // `run_two_phase_prepass` (`support.rs rewrite_jit_merge_points` /
+    // `rewrite_eval_override_graphs`).
+    if callcontrol
+        .jitdrivers_sd()
+        .iter()
+        .any(|jd| jd.portal_graph == *path || jd.jit_merge_point_in == *path)
+        || callcontrol.eval_override_graphs().contains(path)
+    {
+        return Some("post-prepass-mutated");
+    }
+
+    // 2. Shapes that `flowspace_adapter::function_graph_to_flowspace` rewrote
+    // into synthetic RPython containers for the kind-oracle prepass whose
+    // runtime memory layout does not yet match Rust's inline ABI, plus
+    // over-specialized constant inputargs / Void ABI drift between a partial
+    // annotated caller set and Spine A / skipped callers.
+    if let Some(legacy_graph) = callcontrol.function_graphs().get(path) {
+        if let Some(reason) = legacy_adapter_layout_defer_reason(&legacy_graph) {
+            return Some(reason);
+        }
+        if let Some(reason) = subject_abi_or_const_input_defer_reason(flow_graph, &legacy_graph) {
+            return Some(reason);
+        }
+    }
+
+    let mut seen_helpers = std::collections::HashSet::new();
+    opname_spine_defer_reason_in_graph(
+        flow_graph,
+        callcontrol,
+        config,
+        rtyper,
+        subject_paths,
+        &mut seen_helpers,
+    )
+}
+
+/// Defer a `TwoPhaseSubject` when the hybrid prepass specialized its shared
+/// `None`-key graph to a subset of callers (constant-folding an inputarg into
+/// the body, e.g. `oefmt_noargs(ZeroDivisionError, "division by zero")`, or
+/// erasing an inputarg / return slot to `Void` while Spine A / annotate-skipped
+/// callers still pass or expect the declared Rust ABI).
+fn subject_abi_or_const_input_defer_reason(
+    flow_graph: &crate::flowspace::model::FunctionGraph,
+    legacy_graph: &FunctionGraph,
+) -> Option<&'static str> {
+    use crate::annotator::model::SomeObjectTrait;
+    use crate::flowspace::model::Hlvalue;
+    use crate::model::ConcreteType;
+    use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+
+    let flow_start = flow_graph.startblock.borrow();
+    for arg in &flow_start.inputargs {
+        if let Hlvalue::Variable(v) = arg
+            && v.annotation
+                .borrow()
+                .as_ref()
+                .is_some_and(|s| s.is_constant())
+        {
+            return Some("constant_inputarg_folded");
+        }
+    }
+    let flow_non_void_inputs = flow_start
+        .inputargs
+        .iter()
+        .filter(|arg| match arg {
+            Hlvalue::Variable(v) => !matches!(v.concretetype(), Some(LowLevelType::Void)),
+            Hlvalue::Constant(c) => !matches!(c.concretetype, Some(LowLevelType::Void)),
+        })
+        .count();
+    let legacy_non_void_inputs = legacy_graph
+        .block(legacy_graph.startblock)
+        .inputargs
+        .iter()
+        .filter(|v| FunctionGraph::concretetype_of(v) != ConcreteType::Void)
+        .count();
+    if flow_non_void_inputs != legacy_non_void_inputs {
+        return Some("input_or_return_abi_mismatch");
+    }
+    let flow_ret_non_void = flow_graph
+        .returnblock
+        .borrow()
+        .inputargs
+        .first()
+        .is_some_and(|arg| match arg {
+            Hlvalue::Variable(v) => !matches!(v.concretetype(), Some(LowLevelType::Void)),
+            Hlvalue::Constant(c) => !matches!(c.concretetype, Some(LowLevelType::Void)),
+        });
+    let legacy_ret_non_void = legacy_graph
+        .block(legacy_graph.returnblock)
+        .inputargs
+        .first()
+        .is_some_and(|v| FunctionGraph::concretetype_of(v) != ConcreteType::Void);
+    if flow_ret_non_void != legacy_ret_non_void {
+        return Some("input_or_return_abi_mismatch");
+    }
+    None
+}
+
+fn legacy_adapter_layout_defer_reason(graph: &FunctionGraph) -> Option<&'static str> {
+    use crate::model::OpKind;
+    for block in &graph.blocks {
+        for op in &block.operations {
+            match &op.kind {
+                OpKind::FieldRead { field, .. } | OpKind::FieldWrite { field, .. } => {
+                    if field.vec_part.is_some() || field.inline_vec {
+                        return Some("adapter_erased_vec_part");
+                    }
+                    if field.is_vtable_method_slot() {
+                        return Some("adapter_erased_indirect_call");
+                    }
+                    if field
+                        .owner_root
+                        .as_deref()
+                        .is_some_and(majit_ir::descr::is_shaped_tuple_name)
+                    {
+                        return Some("adapter_erased_shaped_tuple");
+                    }
+                }
+                OpKind::IndirectCall { .. } => {
+                    return Some("adapter_erased_indirect_call");
+                }
+                OpKind::Call {
+                    target:
+                        crate::model::CallTarget::SyntheticTransparentCtor {
+                            name, owner_path, ..
+                        },
+                    ..
+                } if owner_path.is_empty() && majit_ir::descr::is_shaped_tuple_name(name) => {
+                    return Some("adapter_erased_shaped_tuple");
+                }
+                OpKind::ConstFnAddr { .. }
+                | OpKind::ConstSymbolic { .. }
+                | OpKind::GuardTrue { .. }
+                | OpKind::GuardFalse { .. }
+                | OpKind::GuardValue { .. }
+                | OpKind::VableForce { .. } => {
+                    return Some("adapter_erased_legacy_op");
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn opname_spine_defer_reason_in_graph(
+    flow_graph: &crate::flowspace::model::FunctionGraph,
+    callcontrol: &CallControl,
+    config: &GraphTransformConfig,
+    rtyper: Option<&crate::translator::rtyper::rtyper::RPythonTyper>,
+    subject_paths: &indexmap::IndexMap<crate::flowspace::model::GraphKey, crate::parse::CallPath>,
+    seen_helpers: &mut std::collections::HashSet<usize>,
+) -> Option<&'static str> {
+    use crate::flowspace::model::{ConstValue, Hlvalue};
+    use crate::translator::rtyper::lltypesystem::lltype::{GcKind, LowLevelType};
+
+    let hlv_lltype = |hlv: &Hlvalue| -> Option<LowLevelType> {
+        match hlv {
+            Hlvalue::Variable(v) => v.concretetype(),
+            Hlvalue::Constant(c) => c.concretetype.clone(),
+        }
+    };
+    let hlv_is_void =
+        |hlv: &Hlvalue| -> bool { matches!(hlv_lltype(hlv), Some(LowLevelType::Void)) };
+    let has_unsupported_prebuilt_llptr = |hlv: &Hlvalue| -> bool {
+        let Hlvalue::Constant(c) = hlv else {
+            return false;
+        };
+        crate::codewriter::assembler::is_unsupported_const_for_emit(
+            &c.value,
+            c.concretetype.as_ref(),
+        )
+    };
+
+    let mut has_vable_array_setfield = false;
+
+    for block_rc in flow_graph.iterblocks() {
+        let block = block_rc.borrow();
+        for op in &block.operations {
+            match op.opname.as_str() {
+                "raw_memcopy" => return Some("raw_memcopy"),
+                "raw_store" => {
+                    if let Some(val) = op.args.get(2)
+                        && matches!(hlv_lltype(val), Some(LowLevelType::Ptr(p)) if p._gckind() == GcKind::Gc)
+                    {
+                        return Some("raw_store_r");
+                    }
+                }
+                "getfield" | "setfield" => {
+                    let is_void = if op.opname == "getfield" {
+                        hlv_is_void(&op.result)
+                    } else {
+                        op.args.get(2).is_some_and(&hlv_is_void)
+                    };
+                    if !is_void
+                        && !crate::codewriter::jtransform_opname::is_typeptr_getset(op)
+                        && let (Some(base), Some(fname_hlv)) = (op.args.first(), op.args.get(1))
+                    {
+                        let ll_fname =
+                            crate::codewriter::jtransform_opname::field_name_of(fname_hlv);
+                        let field =
+                            crate::codewriter::jtransform_opname::field_descriptor_of_hlvalue(
+                                base, &ll_fname, &op.opname,
+                            );
+                        let is_str_hash = field.name == "hash"
+                            && matches!(
+                                field.owner_root.as_deref(),
+                                Some("rpy_string" | "rpy_unicode")
+                            );
+                        let is_typeptr =
+                            crate::codewriter::heaptracker::is_typeptr_field(callcontrol, &field);
+                        if !is_str_hash
+                            && !is_typeptr
+                            && !crate::codewriter::assembler::has_resolved_field_layout(
+                                callcontrol,
+                                &field,
+                            )
+                        {
+                            if field
+                                .owner_root
+                                .as_deref()
+                                .is_some_and(|o| o.ends_with("_vtable"))
+                            {
+                                return Some("synthesized_vtable_field");
+                            }
+                            return Some("unmapped_struct_field");
+                        }
+                        if op.opname == "setfield"
+                            && config.vable_arrays.iter().any(|va| {
+                                va.name == field.name
+                                    && va.owner_root.as_deref().is_some_and(|o| {
+                                        field.owner_root.as_deref().is_some_and(|fo| {
+                                            majit_ir::descr::canonical_struct_name(o)
+                                                == majit_ir::descr::canonical_struct_name(fo)
+                                        })
+                                    })
+                            })
+                        {
+                            has_vable_array_setfield = true;
+                        }
+                    }
+                }
+                "malloc" => {
+                    if let Some(Hlvalue::Constant(c)) = op.args.first()
+                        && let ConstValue::LowLevelType(ty) = &c.value
+                        && let LowLevelType::Struct(st) = ty.as_ref()
+                        && st._gckind == GcKind::Gc
+                    {
+                        let owner = st._name.as_str();
+                        let owner_id = majit_ir::descr::struct_id_for_name(owner);
+                        if crate::codewriter::assembler::bh_size_spec_for(
+                            callcontrol,
+                            owner,
+                            owner_id,
+                        )
+                        .is_none()
+                            && crate::translator::rtyper::rtuple::tuple_struct_items(st).is_none()
+                        {
+                            return Some("unmapped_struct_malloc");
+                        }
+                    }
+                }
+                "direct_call" => {
+                    if let Some(Hlvalue::Constant(c)) = op.args.first()
+                        && let ConstValue::LLPtr(ptr) = &c.value
+                        && let Ok(Some(
+                            crate::translator::rtyper::lltypesystem::lltype::_ptr_obj::Func(func),
+                        )) = ptr._obj0_value()
+                    {
+                        if is_unbound_residual_helper_name(&func._name) {
+                            return Some("residual_helper_no_fnaddr");
+                        }
+                        if func._name.ends_with("make_pyerror_from_exc_object") && op.args.len() > 5
+                        {
+                            return Some("make_pyerror_from_exc_object_arity");
+                        }
+                        if let Some(callee_rc) = func.graph_ref()
+                            && let Some(callee_path) = subject_paths
+                                .get(&crate::flowspace::model::GraphKey::of(&callee_rc))
+                            && let Some(legacy_callee) =
+                                callcontrol.function_graphs().get(callee_path)
+                        {
+                            let actual_non_void = op
+                                .args
+                                .get(1..)
+                                .unwrap_or(&[])
+                                .iter()
+                                .filter(|a| !hlv_is_void(a))
+                                .count();
+                            let legacy_expected_non_void = legacy_callee
+                                .block(legacy_callee.startblock)
+                                .inputargs
+                                .iter()
+                                .filter(|v| {
+                                    FunctionGraph::concretetype_of(v)
+                                        != crate::model::ConcreteType::Void
+                                })
+                                .count();
+                            if actual_non_void != legacy_expected_non_void {
+                                return Some("callee_void_arg_mismatch");
+                            }
+                        }
+                        let resolved_callee_rc = func.graph_ref().or_else(|| {
+                            rtyper.and_then(|rt| {
+                                func.graph.and_then(|id| {
+                                    crate::translator::rtyper::lltypesystem::rstr::graph_ref_for_funcptr_id(rt, id)
+                                })
+                            })
+                        });
+                        // Synthesized oopspec helpers that lower to a residual
+                        // `CallResidual` (`stroruni.concat`, `stroruni.slice`,
+                        // `stroruni.equal`, `stroruni.cmp`, `int.py_div`,
+                        // `list.delslice_*`, `*dict.lookup`, ...) need a bound
+                        // native `fnaddr` in `CallControl`; otherwise
+                        // `fnaddr_binding_for_target` mints a symbolic
+                        // `0x7add...` address that faults if called at runtime.
+                        if let Some(callee_rc) = resolved_callee_rc.as_ref()
+                            && !subject_paths
+                                .contains_key(&crate::flowspace::model::GraphKey::of(callee_rc))
+                        {
+                            let callee_graph = callee_rc.borrow();
+                            if let Some(spec) = callee_graph
+                                .func
+                                .as_ref()
+                                .and_then(|f| f.oopspec.as_deref())
+                                && !is_inline_expanded_oopspec(spec)
+                                && !has_bound_native_fnaddr(&func._name, callcontrol)
+                            {
+                                return Some("oopspec_residual_no_fnaddr");
+                            }
+                        }
+                        // Transitive lowlevel helper callees registered by
+                        // `strfind::register_lowlevel_helper_callees` will also
+                        // assemble through Spine B during drain.
+                        if let Some(rt) = rtyper
+                            && let Some(callee_id) = func.graph
+                            && rt.is_lowlevel_helper_graph(callee_id)
+                        {
+                            if seen_helpers.insert(callee_id)
+                                && let Some(callee_rc) = resolved_callee_rc.as_ref()
+                            {
+                                let callee_graph = callee_rc.borrow();
+                                let is_oopspec = callee_graph
+                                    .func
+                                    .as_ref()
+                                    .is_some_and(|f| f.oopspec.is_some());
+                                if !is_oopspec
+                                    && let Some(reason) = opname_spine_defer_reason_in_graph(
+                                        &callee_graph,
+                                        callcontrol,
+                                        config,
+                                        rtyper,
+                                        subject_paths,
+                                        seen_helpers,
+                                    )
+                                {
+                                    return Some(reason);
+                                }
+                            }
+                        } else if crate::codewriter::strfind::host_env_jit_builtin_path(&func)
+                            .is_none()
+                            && let Some(callee_rc) = func.graph_ref()
+                            && !subject_paths
+                                .contains_key(&crate::flowspace::model::GraphKey::of(&callee_rc))
+                        {
+                            let callee_graph = callee_rc.borrow();
+                            let is_oopspec = callee_graph
+                                .func
+                                .as_ref()
+                                .is_some_and(|f| f.oopspec.is_some());
+                            if !is_oopspec {
+                                let p =
+                                    crate::codewriter::jtransform_opname::callpath_from_func_name(
+                                        &func._name,
+                                    );
+                                let p_target = crate::model::CallTarget::from_call_path(&p);
+                                let stripped_known =
+                                    crate::local_crates::strip_alias_crate_prefix(&p.segments)
+                                        .map(crate::parse::CallPath::from_segments)
+                                        .is_some_and(|sp| {
+                                            let st = crate::model::CallTarget::from_call_path(&sp);
+                                            callcontrol.has_function_graph(&sp)
+                                                || callcontrol.lookup_function_fnaddr(&sp).is_some()
+                                                || callcontrol.get_oopspec(&st).is_some()
+                                        });
+                                if !callcontrol.has_function_graph(&p)
+                                    && callcontrol.lookup_function_fnaddr(&p).is_none()
+                                    && callcontrol.get_oopspec(&p_target).is_none()
+                                    && !stripped_known
+                                {
+                                    return Some("unmapped_cachedgraph_callee");
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let arg_slice = match op.opname.as_str() {
+                // `direct_call` / `indirect_call` args[0] is a Func ptr (not pooled via emit_const_r);
+                // `getfield(const, 'typeptr')` folds to a constant class ptr.
+                "direct_call" | "indirect_call" => op.args.get(1..).unwrap_or(&[]),
+                "getfield" if crate::codewriter::jtransform_opname::is_typeptr_getset(op) => &[],
+                _ => op.args.as_slice(),
+            };
+            if arg_slice.iter().any(&has_unsupported_prebuilt_llptr) {
+                return Some("prebuilt_llptr_const");
+            }
+        }
+        for link in &block.exits {
+            if link
+                .borrow()
+                .args
+                .iter()
+                .flatten()
+                .any(&has_unsupported_prebuilt_llptr)
+            {
+                return Some("prebuilt_llptr_const");
+            }
+        }
+    }
+
+    if has_vable_array_setfield {
+        return Some("local_vable_array_write");
+    }
+
+    None
+}
+
+fn is_unbound_residual_helper_name(name: &str) -> bool {
+    matches!(
+        crate::codewriter::strfind::unspecialized_helper_name(name),
+        "_hash_string"
+            | "_ll_fixed_alloc_and_set_nonnull_trampoline"
+            | "ll_dict_rehash_after_translation"
+            | "ll_fold_pieces"
+            | "ll_int2hex"
+    )
+}
+
+/// Whether `jtransform.rs::handle_builtin_call` expands this oopspec inline
+/// into blackhole/JIT instructions without emitting a residual `Call` to the
+/// callee's `fnaddr`. Any other oopspec lowers to a residual call and therefore
+/// requires a bound native `fnaddr` in `CallControl`.
+fn is_inline_expanded_oopspec(spec: &str) -> bool {
+    let base = spec.split('(').next().unwrap_or(spec);
+    base.starts_with("virtual_ref")
+        || base.starts_with("jit.")
+        || matches!(
+            base,
+            "list.len"
+                | "list.len_foldable"
+                | "list.getitem"
+                | "list.getitem_foldable"
+                | "list.setitem"
+                | "newlist"
+                | "newlist_hint"
+                | "newlist_clear"
+                | "stroruni.copy_contents"
+                | "raw_ptradd"
+        )
+}
+
+fn has_bound_native_fnaddr(func_name: &str, callcontrol: &CallControl) -> bool {
+    let p = crate::codewriter::jtransform_opname::callpath_from_func_name(func_name);
+    if callcontrol.lookup_function_fnaddr(&p).is_some() {
+        return true;
+    }
+    crate::local_crates::strip_alias_crate_prefix(&p.segments)
+        .map(crate::parse::CallPath::from_segments)
+        .is_some_and(|sp| callcontrol.lookup_function_fnaddr(&sp).is_some())
 }
 
 impl Default for CodeWriter {
@@ -2859,7 +3480,7 @@ mod opname_spine_prejit_tests {
         let concat_funcs = direct_call_funcobjs(&concat_caller);
         assert_eq!(concat_funcs.len(), 1);
         let published = callpath_from_func_name(&concat_funcs[0]._name);
-        let lowered = lower_graph_with_callees(&concat_caller, &|_| None, None);
+        let lowered = lower_graph_with_callees(&concat_caller, &|_| None, &|_| None, true, None);
         let call_targets: Vec<_> = lowered
             .blocks
             .iter()
@@ -3200,7 +3821,8 @@ mod opname_spine_prejit_tests {
             exc.into_ref(),
         ]);
 
-        let mut lowered = lower_graph_with_callees(&graph, &|_| None, Some(&carrier));
+        let mut lowered =
+            lower_graph_with_callees(&graph, &|_| None, &|_| None, true, Some(&carrier));
         crate::codewriter::error_carrier_edges::lower_error_carrier_edges(
             &mut lowered,
             &callcontrol.error_carrier().clone(),
@@ -3231,6 +3853,67 @@ mod opname_spine_prejit_tests {
             segments.join("::"),
             "error::PyError::from_exc_object",
             "except carrier lands on from_exc_object(last_exc_value)"
+        );
+    }
+
+    #[test]
+    fn inline_expanded_oopspec_classification_distinguishes_residual_oopspecs() {
+        use super::is_inline_expanded_oopspec;
+        assert!(is_inline_expanded_oopspec("list.len(l)"));
+        assert!(is_inline_expanded_oopspec(
+            "list.getitem_foldable(l, index)"
+        ));
+        assert!(is_inline_expanded_oopspec(
+            "stroruni.copy_contents(src, dst, a, b, n)"
+        ));
+        assert!(is_inline_expanded_oopspec("jit.isconstant(x)"));
+        assert!(is_inline_expanded_oopspec("virtual_ref(x)"));
+        assert!(!is_inline_expanded_oopspec("stroruni.concat(s1, s2)"));
+        assert!(!is_inline_expanded_oopspec(
+            "stroruni.slice(s1, start, stop)"
+        ));
+        assert!(!is_inline_expanded_oopspec("stroruni.equal(s1, s2)"));
+        assert!(!is_inline_expanded_oopspec("int.py_div(x, y)"));
+        assert!(!is_inline_expanded_oopspec(
+            "list.delslice_startonly(l, start)"
+        ));
+    }
+
+    #[test]
+    fn bh_descr_get_vtable_resolves_zero_vtable_from_gc_cache() {
+        use majit_ir::descr::{SimpleSizeDescr, gc_cache, path_hash};
+
+        let key = path_hash("codewriter_test::BhDescrZeroVtableFixture");
+        let vtable = 0x1234_5678usize;
+        {
+            let mut gc = gc_cache().lock();
+            let sd = std::sync::Arc::new(SimpleSizeDescr::with_vtable(u32::MAX, 24, 99, vtable))
+                as majit_ir::DescrRef;
+            gc._cache_size
+                .insert(majit_ir::descr::LLType::Struct(key), sd);
+        }
+        let descr = crate::jitcode::BhDescr::Size {
+            size: 24,
+            type_id: key,
+            vtable: 0,
+            owner: String::new(),
+            all_fielddescrs: Vec::new(),
+            is_gc_managed: true,
+        };
+        assert_eq!(descr.get_vtable(), vtable);
+
+        let wrong_size = crate::jitcode::BhDescr::Size {
+            size: 32,
+            type_id: key,
+            vtable: 0,
+            owner: String::new(),
+            all_fielddescrs: Vec::new(),
+            is_gc_managed: true,
+        };
+        assert_eq!(
+            wrong_size.get_vtable(),
+            0,
+            "mismatched size must not adopt a cached SizeDescr's vtable"
         );
     }
 }
