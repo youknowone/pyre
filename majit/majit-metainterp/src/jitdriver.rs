@@ -7554,12 +7554,13 @@ impl<S: JitState> JitDriver<S> {
             // `maybe_compile_and_run_decision` already confirmed passes
             // `confirmed`, so the hook runs once.
             let jd_no = self.index().unwrap_or(0);
-            let needs_confirm = self
-                .meta
-                .warm_state_ref_for_driver(jd_no)
-                .is_some_and(|warm| warm.has_confirm_enter_jit());
             let mut direct_live_values = direct_live_values;
-            if needs_confirm && !confirmed {
+            if !confirmed
+                && self
+                    .meta
+                    .warm_state_ref_for_driver(jd_no)
+                    .is_some_and(|warm| warm.has_confirm_enter_jit())
+            {
                 let _direct_confirm_roots = direct_live_values
                     .as_mut()
                     .map(|values| crate::warmstate::root_confirm_ref_values(values));
@@ -8647,12 +8648,11 @@ impl<S: JitState> JitDriver<S> {
             }
         };
         if self.state_field_layout.total_live_values() == 0 {
-            self.state_field_layout = state.state_field_layout();
-            self.meta
-                .staticdata
-                .blackholeinterpbuilder
-                .borrow_mut()
-                .state_field_layout = self.state_field_layout.clone();
+            Self::seed_state_field_layout_slow(
+                &mut self.state_field_layout,
+                &self.meta.staticdata.blackholeinterpbuilder,
+                state,
+            );
         }
         let vinfo = self.meta.virtualizable_info();
         let seed_vinfo_ptr = seed_deopt_vinfo_ptr(vinfo);
@@ -8665,7 +8665,7 @@ impl<S: JitState> JitDriver<S> {
             let mut bh_builder = self.meta.staticdata.blackholeinterpbuilder.borrow_mut();
             bh_builder.debug_assert_cpu(cpu);
             if !std::sync::Arc::ptr_eq(&bh_builder.jitdrivers_sd, jitdrivers_sd) {
-                bh_builder.setup_jitdrivers_sd(std::sync::Arc::clone(jitdrivers_sd));
+                Self::sync_bh_builder_jitdrivers_sd(&mut bh_builder, jitdrivers_sd);
             }
             crate::resume::blackhole_from_resumedata(
                 &mut bh_builder,
@@ -8683,15 +8683,8 @@ impl<S: JitState> JitDriver<S> {
                 rd_numb,
             )
         };
-        {
-            if !seed_vinfo_ptr.is_null() {
-                let mut current = Some(&mut *bh);
-                while let Some(frame) = current {
-                    frame.virtualizable_info = seed_vinfo_ptr;
-                    frame.virtualizable_ptr = vable_ptr;
-                    current = frame.nextblackholeinterp.as_deref_mut();
-                }
-            }
+        if !seed_vinfo_ptr.is_null() {
+            Self::seed_vable_on_bh_chain(&mut bh, seed_vinfo_ptr, vable_ptr);
         }
         let exception = {
             let mut pool = crate::pyjitpl::SharedBlackholeInterpPool::new(
@@ -8707,12 +8700,53 @@ impl<S: JitState> JitDriver<S> {
             )
         };
         if crate::majit_log_enabled() {
-            eprintln!("[bh] back_edge_internal: chain resume → {:?}", exception);
+            Self::log_bh_chain_resume(&exception);
         }
         Some(PortalControl::JitException {
             exception,
             terminal: self.meta.blackhole_terminal_scratch.is_some(),
         })
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn seed_state_field_layout_slow(
+        layout_slot: &mut crate::blackhole::StateFieldLayout,
+        bh_builder_cell: &crate::pyjitpl::SharedBlackholeInterpBuilder,
+        state: &S,
+    ) {
+        *layout_slot = state.state_field_layout();
+        bh_builder_cell.borrow_mut().state_field_layout = layout_slot.clone();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn sync_bh_builder_jitdrivers_sd(
+        bh_builder: &mut crate::blackhole::BlackholeInterpBuilder,
+        jitdrivers_sd: &std::sync::Arc<[crate::blackhole::BhJitDriverSd]>,
+    ) {
+        bh_builder.setup_jitdrivers_sd(std::sync::Arc::clone(jitdrivers_sd));
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn seed_vable_on_bh_chain(
+        bh: &mut crate::blackhole::BlackholeInterpreter,
+        seed_vinfo_ptr: *const crate::virtualizable::VirtualizableInfo,
+        vable_ptr: i64,
+    ) {
+        let mut current = Some(bh);
+        while let Some(frame) = current {
+            frame.virtualizable_info = seed_vinfo_ptr;
+            frame.virtualizable_ptr = vable_ptr;
+            current = frame.nextblackholeinterp.as_deref_mut();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn log_bh_chain_resume(exception: &crate::jitexc::JitException) {
+        eprintln!("[bh] back_edge_internal: chain resume → {:?}", exception);
     }
 
     pub fn recycle_merge_point_args(&mut self, args: Box<ContinueRunningNormallyArgs>) {
@@ -8723,6 +8757,8 @@ impl<S: JitState> JitDriver<S> {
             .recycle_merge_point_args(args);
     }
 
+    #[cold]
+    #[inline(never)]
     pub fn note_compiled_guard_crn(&self, target_pc: usize, args: &ContinueRunningNormallyArgs) {
         let green_pc = args
             .green_int
@@ -8793,9 +8829,9 @@ impl<S: JitState> JitDriver<S> {
         state: &S,
         compiled_meta: &S::Meta,
         target_pc: usize,
-        layout: &crate::blackhole::StateFieldLayout,
         args: &ContinueRunningNormallyArgs,
     ) {
+        let layout = state.state_field_layout();
         eprintln!(
             "[callee-rca][crn-pre] target_pc={} layout={:?} red_int={:?} red_ref={:?} red_float={:?}",
             target_pc, layout, args.red_int, args.red_ref, args.red_float,
@@ -8831,6 +8867,7 @@ impl<S: JitState> JitDriver<S> {
     /// continues after this returns, so roots cover restore/recover only when
     /// those can collect or the non-identity overlay runs
     /// (`restore_crn_from_terminal`).
+    #[inline(always)]
     pub fn apply_portal_crn(
         &mut self,
         state: &mut S,
@@ -8841,66 +8878,83 @@ impl<S: JitState> JitDriver<S> {
     ) {
         let layout = state.state_field_layout();
         let identity = layout.has_no_scalar_identity() || layout.crn_reds_are_identity(args);
-        let needs_roots = S::CRN_RESTORE_CAN_COLLECT || !identity;
-        let terminal_root_depth = if needs_roots {
-            majit_gc::shadow_stack::resume_ref_roots_depth()
-        } else {
-            0
-        };
-        if needs_roots
-            && published
-            && let Some(image) = self.meta.blackhole_terminal_scratch.as_mut()
-        {
+        if !S::CRN_RESTORE_CAN_COLLECT && identity {
+            if portal_rca_enabled() || crate::has_portal_crn_hooks() {
+                self.note_compiled_guard_crn(target_pc, args);
+            }
+            #[cfg(debug_assertions)]
+            let counts_before = if majit_gc::gc_sync::is_initialized() {
+                Some(majit_gc::gc_sync::gc_query_reentrant(|gc| {
+                    gc.collection_counts()
+                }))
+            } else {
+                None
+            };
+            let callee_rca = crate::callee_rca_enabled();
+            if callee_rca {
+                Self::log_crn_callee_rca_pre(state, compiled_meta, target_pc, args);
+            }
+            state.restore_banked3(compiled_meta, &args.red_int, &args.red_ref, &args.red_float);
+            state.recover_after_compiled_run();
+            if callee_rca {
+                Self::log_crn_callee_rca_post(state, compiled_meta);
+            }
+            #[cfg(debug_assertions)]
+            if let Some(before) = counts_before {
+                debug_assert_eq!(
+                    majit_gc::gc_sync::gc_query_reentrant(|gc| gc.collection_counts()),
+                    before,
+                    "restore_banked3 / recover_after_compiled_run collected without roots",
+                );
+            }
+            return;
+        }
+        self.apply_portal_crn_rooted(state, compiled_meta, args, published, target_pc, identity);
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn apply_portal_crn_rooted(
+        &mut self,
+        state: &mut S,
+        compiled_meta: &S::Meta,
+        args: &mut ContinueRunningNormallyArgs,
+        published: bool,
+        target_pc: usize,
+        identity: bool,
+    ) {
+        let terminal_root_depth = majit_gc::shadow_stack::resume_ref_roots_depth();
+        if published && let Some(image) = self.meta.blackhole_terminal_scratch.as_mut() {
             unsafe {
                 majit_gc::shadow_stack::push_resume_ref_roots(image.registers_r.as_mut_slice());
             }
         }
-        self.note_compiled_guard_crn(target_pc, args);
-        let args_root_depth = if needs_roots {
-            majit_gc::shadow_stack::resume_ref_roots_depth()
-        } else {
-            0
-        };
-        if needs_roots {
-            unsafe {
-                majit_gc::shadow_stack::push_resume_ref_roots_pair(
-                    args.green_ref.as_mut_slice(),
-                    args.red_ref.as_mut_slice(),
-                );
-            }
+        if portal_rca_enabled() || crate::has_portal_crn_hooks() {
+            self.note_compiled_guard_crn(target_pc, args);
         }
-        #[cfg(debug_assertions)]
-        let counts_before = if !needs_roots && majit_gc::gc_sync::is_initialized() {
-            Some(majit_gc::gc_sync::gc_query_reentrant(|gc| {
-                gc.collection_counts()
-            }))
-        } else {
-            None
-        };
+        let args_root_depth = majit_gc::shadow_stack::resume_ref_roots_depth();
+        unsafe {
+            majit_gc::shadow_stack::push_resume_ref_roots_pair(
+                args.green_ref.as_mut_slice(),
+                args.red_ref.as_mut_slice(),
+            );
+        }
+        let callee_rca = crate::callee_rca_enabled();
         if identity {
-            if crate::callee_rca_enabled() {
-                Self::log_crn_callee_rca_pre(state, compiled_meta, target_pc, &layout, args);
+            if callee_rca {
+                Self::log_crn_callee_rca_pre(state, compiled_meta, target_pc, args);
             }
             state.restore_banked3(compiled_meta, &args.red_int, &args.red_ref, &args.red_float);
         } else if published {
             self.restore_crn_from_terminal(state, compiled_meta);
         }
         state.recover_after_compiled_run();
-        if crate::callee_rca_enabled() {
+        if callee_rca {
             Self::log_crn_callee_rca_post(state, compiled_meta);
         }
-        #[cfg(debug_assertions)]
-        if let Some(before) = counts_before {
-            debug_assert_eq!(
-                majit_gc::gc_sync::gc_query_reentrant(|gc| gc.collection_counts()),
-                before,
-                "restore_banked3 / recover_after_compiled_run collected without roots",
-            );
-        }
-        if needs_roots {
-            majit_gc::shadow_stack::pop_resume_ref_roots_to(args_root_depth);
-            majit_gc::shadow_stack::pop_resume_ref_roots_to(terminal_root_depth);
-        }
+        majit_gc::shadow_stack::pop_resume_ref_roots_to(args_root_depth);
+        majit_gc::shadow_stack::pop_resume_ref_roots_to(terminal_root_depth);
     }
 
     pub fn consume_terminal_portal_control(
@@ -9733,8 +9787,18 @@ impl<S: JitState> JitDriver<S> {
     /// `func_execute_token` reads that buffer. Only `raw` is cleared. A caller
     /// that fills `live_values`, `types`, `vable_boxes` or `vable_lengths`
     /// clears those first via [`EntryScratch::clear_typed`].
+    #[cold]
+    #[inline(never)]
+    fn alloc_entry_scratch() -> Box<EntryScratch> {
+        Box::default()
+    }
+
+    #[inline(always)]
     fn take_entry_scratch_raw(&mut self) -> Box<EntryScratch> {
-        let mut scratch = self.entry_scratch.take().unwrap_or_default();
+        let mut scratch = self
+            .entry_scratch
+            .take()
+            .unwrap_or_else(Self::alloc_entry_scratch);
         scratch.raw.clear();
         scratch
     }
