@@ -1591,7 +1591,7 @@ pub unsafe fn pyerror_normalize_exception(
 /// # Safety
 /// `err` must be a live `PyErrorObject` (the [`PyError`] handle word).
 #[majit_macros::dont_look_inside]
-pub unsafe fn pyerror_slow_to_exc_object(err: *mut PyError) -> *mut pyre_object::PyObject {
+pub unsafe fn pyerror_slow_to_exc_object(err: *mut PyErrorObject) -> *mut pyre_object::PyObject {
     unsafe { pyerror_to_exc_object(err) }
 }
 
@@ -1620,7 +1620,7 @@ pub unsafe fn operation_error_normalize_exception(
                 return w_value;
             }
         }
-        pyerror_slow_to_exc_object(err as *mut PyError)
+        pyerror_slow_to_exc_object(err)
     }
 }
 
