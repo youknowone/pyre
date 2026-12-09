@@ -7314,6 +7314,14 @@ pub(in crate::front::mir) fn tyref_to_attr_value_type_for_struct_field(
         return ValueType::Unknown;
     }
     if type_decl_is_closure_env(owner) {
+        // A borrowed or raw-pointer Vec capture is one pointer to a list
+        // instance (`model.py` `SomeList`); `history.py` `getkind` banks a
+        // raw pointer as int only after rtyping.
+        if tyref_rust_vec_item_kind(ty, llbc).is_some()
+            && tyref_inline_rust_vec_item_kind(ty, llbc).is_none()
+        {
+            return ValueType::Ref(None);
+        }
         if let Some(peeled) =
             tyref_shared_borrow_primitive_value(ty, llbc, struct_fields).or_else(|| {
                 tyref_is_borrowed_transparent_scalar(

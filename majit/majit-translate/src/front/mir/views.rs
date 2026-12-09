@@ -6642,6 +6642,20 @@ pub(in crate::front::mir) fn tyref_rust_vec_item_kind(
     majit_ir::rvec::rust_vec_item_kind_for_spelling(&ast, crate::layout::target_word_size())
 }
 
+/// [`tyref_rust_vec_item_kind`] for a `Vec` held by value, whose three
+/// header words live inline in the owner. A borrowed or raw-pointer `Vec`
+/// is one pointer word.
+pub(in crate::front::mir) fn tyref_inline_rust_vec_item_kind(
+    ty: &TyRef,
+    llbc: &Llbc,
+) -> Option<majit_ir::rvec::VecItemKind> {
+    let obj = tyref_node(ty, llbc)?.as_object()?;
+    if obj.contains_key("Ref") || obj.contains_key("RawPtr") {
+        return None;
+    }
+    tyref_rust_vec_item_kind(ty, llbc)
+}
+
 /// Item spelling of [`tyref_rust_vec_item_kind`]'s `Vec` (`usize`, `i64`, …).
 pub(in crate::front::mir) fn tyref_rust_vec_item_spelling(
     ty: &TyRef,

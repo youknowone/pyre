@@ -3566,7 +3566,7 @@ impl<'a> Lowering<'a> {
             let Some(decl) = self.named_field_decl(dest_ty, &field.name) else {
                 continue;
             };
-            if tyref_rust_vec_item_kind(&decl.ty, self.llbc).is_none()
+            if tyref_inline_rust_vec_item_kind(&decl.ty, self.llbc).is_none()
                 && !tyref_is_option_of_inline_vec(&decl.ty, self.llbc)
             {
                 continue;

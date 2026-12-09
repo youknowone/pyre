@@ -12955,7 +12955,7 @@ impl<'a> Lowering<'a> {
 
         if field.owner_declared_gc == Some(true)
             && let LinkArg::Value(src) = &value
-            && (tyref_rust_vec_item_kind(dest_ty, self.llbc).is_some()
+            && (tyref_inline_rust_vec_item_kind(dest_ty, self.llbc).is_some()
                 || tyref_is_option_of_inline_vec(dest_ty, self.llbc))
         {
             field.inline_vec = true;
