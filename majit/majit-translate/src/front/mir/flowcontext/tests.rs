@@ -15376,7 +15376,9 @@ fn gc_mut_ref_tuple_option_some_payload_joins_the_cell_set() {
         "Use": [{"Read": some_field}, "No"]
     }))
     .unwrap();
-    let _ = lowering.lower_assign(0, err_dest, payload_rv);
+    lowering
+        .lower_assign(0, err_dest, payload_rv)
+        .expect("Some payload of tuple-item Option<&mut GC-handle> must lower");
     assert!(
         lowering.gc_mut_ref_params.contains(&2),
         "Some payload of a tuple-item Option<&mut GC-handle> must join gc_mut_ref_params"
@@ -15388,7 +15390,9 @@ fn gc_mut_ref_tuple_option_some_payload_joins_the_cell_set() {
         "Use": [{"Read": tuple_item}, "No"]
     }))
     .unwrap();
-    let _ = lowering.lower_assign(0, opt_dest, item_rv);
+    lowering
+        .lower_assign(0, opt_dest, item_rv)
+        .expect("tuple-item Option<&mut GC-handle> copy must lower");
     assert!(
         lowering.gc_mut_ref_option_params.contains(&3),
         "tuple-item Option<&mut GC-handle> copied to a local must join gc_mut_ref_option_params"
