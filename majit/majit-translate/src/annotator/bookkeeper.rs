@@ -2044,14 +2044,15 @@ fn string_field_class_root(spelling: &str) -> &str {
     spelling
 }
 
-/// GC-owner string-family field, including `Option<S>` whose null niche
-/// is the STRPTR null (`rstr.py` `StringRepr.lowleveltype`).
+/// GC-owner string-family field, including one `Option<S>` whose null
+/// niche is the STRPTR null (`rstr.py` `StringRepr.lowleveltype`).
+/// Nested `Option<Option<S>>` keeps the rest of `field_spelling_lltype`.
 fn string_family_gc_field_declares_strptr(spelling: &str) -> bool {
     if is_string_field_spelling(spelling) {
         return true;
     }
     if let Some(inner) = crate::fat_ptr_layout::wrapper_inner(spelling, &["Option"]) {
-        return string_family_gc_field_declares_strptr(inner);
+        return is_string_field_spelling(inner);
     }
     false
 }
@@ -26269,6 +26270,31 @@ mod tests {
             double_ptr, *STRPTR,
             "*mut *mut String is a slot, not STRPTR"
         );
+    }
+
+    #[test]
+    fn gc_record_nested_option_string_is_not_strptr() {
+        use crate::translator::rtyper::lltypesystem::lltype::GcKind;
+        use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
+
+        let (reg, layouts, mut building) = empty_field_spelling_ctx();
+        let nested = field_spelling_lltype(
+            &reg,
+            &layouts,
+            "Option<Option<String>>",
+            GcKind::Gc,
+            0,
+            &mut building,
+        );
+        assert_ne!(nested, *STRPTR, "Option<Option<String>> is not STRPTR");
+        for spelling in ["Option<String>", "Option<&str>"] {
+            let field_t =
+                field_spelling_lltype(&reg, &layouts, spelling, GcKind::Gc, 0, &mut building);
+            assert_eq!(
+                field_t, *STRPTR,
+                "{spelling}: GC string-family Option is STRPTR (`rstr.py` StringRepr.lowleveltype)"
+            );
+        }
     }
 
     #[test]
