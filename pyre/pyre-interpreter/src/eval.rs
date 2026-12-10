@@ -95,7 +95,7 @@ impl Drop for CurrentFrameGuard {
             None => std::ptr::null_mut(),
         };
         majit_gc::shadow_stack::pop_to(self.save_point);
-        CURRENT_FRAME.with(|current| current.set(previous.0 as *mut PyFrame));
+        swap_current_frame(previous.0 as *mut PyFrame);
         if !self.ec.is_null() {
             unsafe {
                 (*self.ec).set_topframeref(previous_ec_top);
