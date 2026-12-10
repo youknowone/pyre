@@ -5882,7 +5882,7 @@ impl<'l> CrateLowering<'l> {
         };
         clear_unreachable_blocks(llbc, &mut body);
         elaborate_explicit_root_closes(llbc, &mut body, &|reg| regular_call_name_path(reg, llbc));
-        elaborate_vec_drops(llbc, &mut body);
+        elaborate_moved_out_drops(llbc, &mut body);
         let signature = crate::front::clause_spec::substituted_signature(
             &fd.signature,
             llbc,
@@ -6385,7 +6385,7 @@ fn prepare_fun_decl_unstructured(
     };
     clear_unreachable_blocks(llbc, &mut body);
     elaborate_explicit_root_closes(llbc, &mut body, &|reg| regular_call_name_path(reg, llbc));
-    elaborate_vec_drops(llbc, &mut body);
+    elaborate_moved_out_drops(llbc, &mut body);
     Ok(shadow_stack_erase::erase_or_keep(fd, body, llbc, &|cfd| {
         crate::front::llbc_hints::fun_decl_has_harvested_hint(llbc, cfd, always_inline)
     }))
@@ -12030,7 +12030,7 @@ pub(in crate::front::mir) fn lower_fun_decl_for_bindings(
         })?,
     };
     elaborate_explicit_root_closes(llbc, &mut u, &|reg| regular_call_name_path(reg, llbc));
-    elaborate_vec_drops(llbc, &mut u);
+    elaborate_moved_out_drops(llbc, &mut u);
     let always_inline = always_inline_from_hints(func_hints);
     let u = shadow_stack_erase::erase_or_keep(fd, u, llbc, &|cfd| {
         crate::front::llbc_hints::fun_decl_has_harvested_hint(llbc, cfd, &always_inline)
@@ -12215,7 +12215,7 @@ fn lower_fun_decl_with_static_addrs_attrs_and_jitdriver_roots(
         ))
     })?;
     elaborate_explicit_root_closes(llbc, &mut u, &|reg| regular_call_name_path(reg, llbc));
-    elaborate_vec_drops(llbc, &mut u);
+    elaborate_moved_out_drops(llbc, &mut u);
     let always_inline = always_inline_from_hints(func_hints);
     let u = shadow_stack_erase::erase_or_keep(fd, u, llbc, &|cfd| {
         crate::front::llbc_hints::fun_decl_has_harvested_hint(llbc, cfd, &always_inline)

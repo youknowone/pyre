@@ -1905,7 +1905,7 @@ pub(in crate::front::mir) fn glue_call_drop_blocks(
         }
     }
     // A definitely-initialised `Drop _v` of a `Vec<T>` local is a use:
-    // the destructor reads the header. `elaborate_vec_drops` has already
+    // the destructor reads the header. `elaborate_moved_out_drops` has already
     // rewritten a definitely-moved-out Drop to `Goto`, so those never
     // ask liveness for `_v`. A maybe-initialised Drop is left unmarked.
     out.union_with(&definitely_init_vec_drop_blocks(body, llbc));
@@ -2318,7 +2318,7 @@ impl<'a> RootStackAnalyzer<'a> {
                         elaborate_explicit_root_closes(self.llbc, &mut body, &|reg| {
                             regular_call_name_path(reg, self.llbc)
                         });
-                        elaborate_vec_drops(self.llbc, &mut body);
+                        elaborate_moved_out_drops(self.llbc, &mut body);
                         self.analyze_body(&body, seen)
                     }
                     None => {
@@ -2335,7 +2335,7 @@ impl<'a> RootStackAnalyzer<'a> {
                     elaborate_explicit_root_closes(self.llbc, &mut body, &|reg| {
                         regular_call_name_path(reg, self.llbc)
                     });
-                    elaborate_vec_drops(self.llbc, &mut body);
+                    elaborate_moved_out_drops(self.llbc, &mut body);
                     self.analyze_body(&body, seen)
                 }
                 // A tagged but unreadable drop body used to take the body-less
@@ -8218,7 +8218,7 @@ pub(in crate::front::mir) fn gc_root_scope_base_path(name: &str) -> bool {
 /// CFG successors the lowering keeps: `Goto` / `Call` / `Assert` / `Drop`
 /// / `Switch` targets, leaving out `on_unwind`.
 ///
-/// [`elaborate_explicit_root_closes`] and [`elaborate_vec_drops`] share
+/// [`elaborate_explicit_root_closes`] and [`elaborate_moved_out_drops`] share
 /// this edge set so a drop-elaboration fact is the same one the flow
 /// graph will see.
 pub(in crate::front::mir) fn model_successors(
@@ -8487,19 +8487,25 @@ pub(in crate::front::mir) fn vec_init_at_drop(
     vec_init_from_bits(bits)
 }
 
-/// Charon keeps the scope-end `Drop _v` that rustc's drop elaboration
-/// (`elaborate_drops`) removes for a local moved out on every path to it.
-/// The same rule [`elaborate_explicit_root_closes`] applies to a root
-/// guard: a `Vec<T>` local definitely moved out at its `Drop` becomes a
-/// `Goto`, a definitely-initialised `Drop` stays (it USES `_v` and
-/// lowers to `ll_vec_free_*`), and a mixed (maybe-initialised) `Drop`
+/// Charon keeps the scope-end `Drop` that rustc's drop elaboration
+/// (`rustc_mir_transform::elaborate_drops`) removes for a local moved out
+/// on every path to it: open drops of a definitely-uninitialised place
+/// become `Goto`. The same rule [`elaborate_explicit_root_closes`] applies
+/// to a root guard: a `Vec<T>` local definitely moved out at its `Drop`
+/// becomes a `Goto`, a definitely-initialised `Drop` stays (it USES `_v`
+/// and lowers to `ll_vec_free_*`), and a mixed (maybe-initialised) `Drop`
 /// is left for the lowering to decline rather than invent a drop flag.
-pub(in crate::front::mir) fn elaborate_vec_drops(llbc: &Llbc, body: &mut Unstructured) {
+/// Locals whose type has user drop glue (`tyref_has_local_user_drop`)
+/// use the same Uninit → `Goto` rewrite; Init and Maybe keep the
+/// terminator so lowering can emit the glue call.
+pub(in crate::front::mir) fn elaborate_moved_out_drops(llbc: &Llbc, body: &mut Unstructured) {
     let vec_locals: Vec<usize> = body
         .locals
         .locals
         .iter()
-        .filter(|local| tyref_is_owned_vec(&local.ty, llbc))
+        .filter(|local| {
+            tyref_is_owned_vec(&local.ty, llbc) || tyref_has_local_user_drop(&local.ty, llbc)
+        })
         .map(|local| local.index as usize)
         .collect();
     if vec_locals.is_empty() {

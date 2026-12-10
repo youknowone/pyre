@@ -18145,6 +18145,67 @@ fn struct_ptr_write_copies_inlined_struct_field_leaves() {
     });
 }
 
+/// Charon keeps a scope-end `Drop` of a by-value frame local after the
+/// return-place `Move`. `rustc_mir_transform::elaborate_drops` removes
+/// open drops of a definitely-uninitialised place; elaboration turns
+/// those terminators into `Goto` so lowering does not emit the
+/// destructor on the Ok path.
+#[test]
+fn finish_for_call_moved_out_frame_drop_is_elided() {
+    use crate::model::{CallTarget, OpKind};
+    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
+    let llbc = crate::test_support::load_ullbc(path);
+    let fd = llbc
+        .iter_local_fns()
+        .find(|fd| {
+            fd.item_meta
+                .name_path()
+                .ends_with("finish_for_call_with_globals_obj")
+        })
+        .expect("finish_for_call_with_globals_obj");
+    crate::test_support::with_lowering(llbc, |context| {
+        let graph =
+            super::lower_fun_decl(context, fd).expect("lower finish_for_call_with_globals_obj");
+        let frame_drops: Vec<_> = graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .filter_map(|op| match &op.kind {
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } => {
+                    let leaf = segments.last().map(String::as_str);
+                    let is_drop = leaf == Some("drop") || leaf == Some("drop_in_place");
+                    (is_drop && segments.iter().any(|segment| segment == "PyFrame"))
+                        .then(|| segments.join("::"))
+                }
+                OpKind::Call {
+                    target:
+                        CallTarget::Method {
+                            name,
+                            receiver_root,
+                            ..
+                        },
+                    ..
+                } => {
+                    let is_drop = name == "drop" || name == "drop_in_place";
+                    (is_drop
+                        && receiver_root
+                            .as_deref()
+                            .is_some_and(|root| root.ends_with("PyFrame")))
+                    .then(|| format!("{receiver_root:?}::{name}"))
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            frame_drops.is_empty(),
+            "moved-out frame Drop on the Ok path must not emit destructor glue, got {frame_drops:?}"
+        );
+    });
+}
+
 #[test]
 fn traceback_struct_ptr_write_copies_inlined_struct_field_leaves() {
     use crate::model::{CallTarget, OpKind};
