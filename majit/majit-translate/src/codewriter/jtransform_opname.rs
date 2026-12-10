@@ -3315,13 +3315,31 @@ fn emit_raw_malloc_usage(
     let Hlvalue::Constant(c) = arg else {
         unreachable!("Variable handled above");
     };
-    let n = match &c.value {
-        ConstValue::Int(n) => *n,
-        other => panic!("jtransform_opname::lower_graph: raw_malloc_usage constant is {other:?}"),
-    };
     let result = expect_var(&op.result);
     result.set_concretetype(Some(LowLevelType::Signed));
-    out.push_op_with_result_var(block, OpKind::ConstInt(n), result);
+    match &c.value {
+        ConstValue::Int(n) => {
+            out.push_op_with_result_var(block, OpKind::ConstInt(*n), result);
+        }
+        ConstValue::AddressOffset(offset) => {
+            let sym = Constant::with_concretetype(
+                ConstValue::AddressOffset(offset.clone()),
+                LowLevelType::Signed,
+            );
+            let copy_op =
+                crate::codewriter::jtransform::materialize_const_result_copy(result, &sym);
+            out.block_mut(block).operations.push(copy_op);
+        }
+        other => match crate::codewriter::assembler::signed_int_from_number_const(
+            other,
+            c.concretetype.as_ref(),
+        ) {
+            Some((n, _)) => out.push_op_with_result_var(block, OpKind::ConstInt(n), result),
+            None => {
+                panic!("jtransform_opname::lower_graph: raw_malloc_usage constant is {other:?}")
+            }
+        },
+    }
 }
 
 fn const_i64(hlv: &Hlvalue) -> Option<i64> {
@@ -9269,12 +9287,117 @@ mod tests {
         close_return(&start, &graph, out.clone());
         let model = lower_graph(&graph);
         let ops = &model.block(model.startblock).operations;
+        let rhs_var = ops
+            .iter()
+            .find_map(|op| match &op.kind {
+                OpKind::BinOp {
+                    op: name, lhs, rhs, ..
+                } if name == "int_add" && lhs == &base => Some(rhs.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| {
+                panic!("raw getsubstruct must lower to int_add(ptr, offsetof): {ops:?}")
+            });
+        assert!(
+            ops.iter().any(|op| {
+                op.result.as_ref() == Some(&rhs_var)
+                    && matches!(
+                        &op.kind,
+                        OpKind::LoweredBlackholeOp { args, .. }
+                            if args.iter().any(|a| matches!(
+                                a,
+                                LinkArg::Const(c)
+                                    if matches!(
+                                        &c.value,
+                                        ConstValue::AddressOffset(
+                                            crate::translator::rtyper::lltypesystem::llmemory::AddressOffset::FieldOffset(fo)
+                                        ) if fo.fldname == "b"
+                                    )
+                            ))
+                    )
+            }),
+            "raw getsubstruct int_add rhs must carry FieldOffset for field 'b': {ops:?}"
+        );
+    }
+
+    #[test]
+    fn lower_graph_gc_load_indexed_u8_preserves_one_byte_unsigned_descr() {
+        let base = variable_with_lltype(
+            "base",
+            crate::translator::rtyper::lltypesystem::lltype::GCREF.clone(),
+        );
+        let idx = variable_with_lltype("idx", LowLevelType::Signed);
+        let out = variable_with_lltype(
+            "b",
+            (*crate::translator::rtyper::lltypesystem::rffi::UCHAR).clone(),
+        );
+        let start = Block::shared(vec![
+            Hlvalue::Variable(base.clone()),
+            Hlvalue::Variable(idx.clone()),
+        ]);
+        let graph =
+            FlowGraph::with_return_var("gc_load_u8", start.clone(), Hlvalue::Variable(out.clone()));
+        start.borrow_mut().operations.push(SpaceOperation::new(
+            "gc_load_indexed",
+            vec![
+                Hlvalue::Variable(base.clone()),
+                Hlvalue::Variable(idx.clone()),
+                constant_with_lltype(ConstValue::Int(1), LowLevelType::Signed),
+                constant_with_lltype(ConstValue::Int(24), LowLevelType::Signed),
+            ],
+            Hlvalue::Variable(out.clone()),
+        ));
+        close_return(&start, &graph, out);
+        let model = lower_graph(&graph);
+        let ops = &model.block(model.startblock).operations;
         assert!(
             ops.iter().any(|op| matches!(
                 &op.kind,
-                OpKind::BinOp { op: name, lhs, .. } if name == "int_add" && lhs == &base
+                OpKind::GcLoadIndexed {
+                    scale: 1,
+                    base_ofs: 24,
+                    itemsize: 1,
+                    is_item_signed: false,
+                    ..
+                }
             )),
-            "raw getsubstruct must lower to int_add(ptr, offsetof): {ops:?}"
+            "u8 gc_load_indexed must emit itemsize=1 unsigned: {ops:?}"
+        );
+    }
+
+    #[test]
+    fn lower_graph_raw_malloc_usage_untranslated_address_offset() {
+        let sz =
+            crate::translator::rtyper::lltypesystem::llmemory::sizeof(&LowLevelType::Signed, None)
+                .expect("sizeof(Signed)");
+        let out = variable_with_lltype("u", LowLevelType::Signed);
+        let start = Block::shared(Vec::new());
+        let graph = FlowGraph::with_return_var(
+            "raw_malloc_usage_sym",
+            start.clone(),
+            Hlvalue::Variable(out.clone()),
+        );
+        start.borrow_mut().operations.push(SpaceOperation::new(
+            "raw_malloc_usage",
+            vec![constant_with_lltype(sz, LowLevelType::Signed)],
+            Hlvalue::Variable(out.clone()),
+        ));
+        close_return(&start, &graph, out.clone());
+        let model = lower_graph_with_callees(&graph, &|_| None, &|_| None, false, None);
+        let ops = &model.block(model.startblock).operations;
+        assert!(
+            ops.iter().any(|op| {
+                op.result.as_ref() == Some(&out)
+                    && matches!(
+                        &op.kind,
+                        OpKind::LoweredBlackholeOp { args, .. }
+                            if args.iter().any(|a| matches!(
+                                a,
+                                LinkArg::Const(c) if matches!(c.value, ConstValue::AddressOffset(_))
+                            ))
+                    )
+            }),
+            "untranslated raw_malloc_usage(AddressOffset) must materialize symbolic constant: {ops:?}"
         );
     }
 

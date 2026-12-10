@@ -3185,17 +3185,16 @@ fn jit_hint_fresh_virtualizable(
 }
 
 /// `rlib/jit.py` `Entry(_about_=hint).compute_result_annotation` for
-/// promote / force_virtualizable spellings: annotation identity (`return s_x`).
+/// promote / force_virtualizable spellings: `return annmodel.not_const(s_x)`.
 fn jit_hint_identity(
     _bk: &Rc<Bookkeeper>,
     args_s: &[Option<SomeValue>],
     _kwds: &HashMap<String, Option<SomeValue>>,
 ) -> Result<SomeValue, AnnotatorError> {
-    Ok(args_s
-        .first()
-        .cloned()
-        .flatten()
-        .unwrap_or_else(s_impossible_value))
+    let Some(Some(s_x)) = args_s.first() else {
+        return Ok(s_impossible_value());
+    };
+    Ok(super::model::not_const(s_x))
 }
 
 /// Identity of the reloaded root (`gctransform` insert after annotate).

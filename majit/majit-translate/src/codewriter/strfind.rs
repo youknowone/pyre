@@ -938,6 +938,54 @@ fn copy_residual_native_fnaddr_row(name: &str, args: &[LowLevelType]) -> Option<
     Some(CallPath::from_segments(["lltypesystem", "rvec", leaf]))
 }
 
+/// Classification of how [`register_callee_graph`] will register a lowlevel
+/// helper during Spine B drain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LowlevelHelperRegistration {
+    /// Policy admits this helper as a look-inside candidate (assembled through Spine B).
+    LookInside,
+    /// Policy leaves this helper residual and a native `HELPER_FNADDRS` binding exists.
+    BoundResidual,
+    /// Policy leaves this helper residual and no native binding exists
+    /// (`bind_residual_native_fnaddr` would panic).
+    UnboundResidual,
+}
+
+/// Read-only mirror of [`register_callee_graph`] + [`bind_residual_native_fnaddr`].
+pub(crate) fn classify_lowlevel_helper_registration(
+    cc: &CallControl,
+    func: &crate::translator::rtyper::lltypesystem::lltype::_func,
+    callee: &crate::flowspace::model::FunctionGraph,
+) -> LowlevelHelperRegistration {
+    let path = callee_path(func, callee);
+    if cc.is_candidate(&path) {
+        return LowlevelHelperRegistration::LookInside;
+    }
+    let effect = effect_graph_from_search_helper(callee);
+    let mut probe = DefaultJitPolicy::new();
+    if probe.look_inside_graph(&effect) && cc.policy_would_look_inside_graph(&effect) {
+        return LowlevelHelperRegistration::LookInside;
+    }
+    let args = graph_arg_lltypes(callee);
+    if residual_native_fnaddr_row(&path, &args).is_some()
+        || cc.lookup_function_fnaddr(&path).is_some()
+        || path.last_segment().is_some_and(|leaf| {
+            is_ll_list_resize_hint_really_family_leaf(leaf)
+                && args.first().and_then(list_item_lltype_of_ptr).is_some()
+                && (cc
+                    .lookup_function_fnaddr(&ll_list_resize_hint_really_fnaddr_key())
+                    .is_some()
+                    || cc
+                        .lookup_function_fnaddr(&ll_list_resize_hint_really_f_fnaddr_key())
+                        .is_some())
+        })
+    {
+        LowlevelHelperRegistration::BoundResidual
+    } else {
+        LowlevelHelperRegistration::UnboundResidual
+    }
+}
+
 fn bind_residual_native_fnaddr(cc: &mut CallControl, dest: &CallPath, args: &[LowLevelType]) {
     if dest.last_segment().is_some_and(|leaf| {
         unspecialized_helper_name(leaf)
@@ -3688,6 +3736,28 @@ mod tests {
         assert_eq!(
             funcs[0]._name, "_ll_stringslice",
             "oopspec callee must keep its unspecialized name so bound native fnaddr resolves"
+        );
+    }
+
+    #[test]
+    fn classify_lowlevel_helper_registration_flags_unbound_residual_ll_rfind_char() {
+        let arg = STRPTR.clone();
+        let callee = residual_named_helper("ll_rfind_char", arg.clone());
+        let ft = FuncType {
+            args: vec![arg],
+            result: LowLevelType::Signed,
+        };
+        let func = crate::translator::rtyper::lltypesystem::lltype::_func::new(
+            ft,
+            "ll_rfind_char".to_string(),
+            None,
+            None::<String>,
+            Default::default(),
+        );
+        let cc = CallControl::new();
+        assert_eq!(
+            classify_lowlevel_helper_registration(&cc, &func, &callee),
+            LowlevelHelperRegistration::UnboundResidual,
         );
     }
 }
