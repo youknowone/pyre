@@ -35,7 +35,8 @@ pub use crate::model::ConcreteType;
 /// `FunctionGraph::concretetype_of(&v)` reads route through the
 /// rtyper's `Variable.concretetype` directly. A `SomeInteriorPtr`
 /// annotation is copied too, so `rewrite_store_through_ptr` keeps its
-/// `offsets`; every other annotation stays the legacy walker's own.
+/// `offsets`. A Void single FrozenPBC annotation is copied too; every
+/// other annotation stays the legacy walker's own.
 ///
 /// `value_to_var` is keyed by the legacy graph Variable's object
 /// identity (`legacy_var -> typed_var`).  Each legacy Variable's
@@ -96,7 +97,34 @@ pub fn apply_from_flowspace_variables(
             },
             "typed input ARRAY must equal the front stamp"
         );
+        if matches!(
+            &ct,
+            crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Void
+        ) && legacy_var.annotation.borrow().is_none()
+            && typed_var
+                .annotation
+                .borrow()
+                .as_deref()
+                .is_some_and(is_single_frozen_pbc)
+        {
+            // rpbc.py convert_from_to / convert_desc reads this desc off the same Variable as Void.
+            *legacy_var.annotation.borrow_mut() = typed_var.annotation.borrow().clone();
+        }
         legacy_var.set_concretetype(Some(ct));
+    }
+}
+
+fn is_single_frozen_pbc(s: &crate::annotator::model::SomeValue) -> bool {
+    match s {
+        crate::annotator::model::SomeValue::PBC(pbc) => {
+            !pbc.can_be_none
+                && pbc.descriptions.len() == 1
+                && matches!(
+                    pbc.descriptions.values().next(),
+                    Some(crate::annotator::description::DescEntry::Frozen(_))
+                )
+        }
+        _ => false,
     }
 }
 
@@ -1523,6 +1551,44 @@ mod tests {
         assert!(
             legacy.annotation.borrow().is_none(),
             "only a SomeInteriorPtr annotation is copied onto the legacy Variable"
+        );
+    }
+
+    fn single_frozen_pbc() -> std::rc::Rc<crate::annotator::model::SomeValue> {
+        use crate::annotator::bookkeeper::Bookkeeper;
+        use std::collections::HashMap;
+        use std::rc::Rc;
+        let bk = Rc::new(Bookkeeper::new());
+        let class = bk.intern_class_by_qualname("FrozenVoidCopy");
+        bk.set_freeze_classes(HashMap::from([("FrozenVoidCopy".into(), true)]));
+        let cd = bk.getuniqueclassdef(&class).unwrap();
+        Rc::new(bk.intern_prebuilt_instance(0x1000, &cd).unwrap())
+    }
+
+    #[test]
+    fn apply_from_flowspace_variables_copies_void_single_frozen_pbc_annotation() {
+        use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+        let frozen = single_frozen_pbc();
+        let legacy = crate::flowspace::model::Variable::new();
+        let typed = crate::flowspace::model::Variable::new();
+        typed.set_concretetype(Some(LowLevelType::Void));
+        *typed.annotation.borrow_mut() = Some(frozen.clone());
+        let mut map = crate::translator::rtyper::flowspace_adapter::LegacyToTyped::new();
+        map.insert(legacy.clone(), typed);
+        apply_from_flowspace_variables(&map);
+        assert_eq!(legacy.concretetype().as_ref(), Some(&LowLevelType::Void));
+        assert_eq!(legacy.annotation.borrow().as_ref(), Some(&frozen));
+
+        let legacy_signed = crate::flowspace::model::Variable::new();
+        let typed_signed = crate::flowspace::model::Variable::new();
+        typed_signed.set_concretetype(Some(LowLevelType::Signed));
+        *typed_signed.annotation.borrow_mut() = Some(frozen);
+        let mut signed_map = crate::translator::rtyper::flowspace_adapter::LegacyToTyped::new();
+        signed_map.insert(legacy_signed.clone(), typed_signed);
+        apply_from_flowspace_variables(&signed_map);
+        assert!(
+            legacy_signed.annotation.borrow().is_none(),
+            "a non-Void FrozenPBC annotation is not copied onto the legacy Variable"
         );
     }
 
