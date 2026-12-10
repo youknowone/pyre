@@ -90,15 +90,15 @@ impl Drop for CurrentFrameGuard {
         let previous = majit_gc::shadow_stack::get(self.save_point);
         // A direct call: `shadow_stack::get` is an external declaration
         // with no graph, so it cannot travel as a function value.
-        let previous_ec_top = match self.ec_top_root_index {
-            Some(index) => majit_gc::shadow_stack::get(index),
-            None => majit_ir::GcRef::NULL,
+        let previous_ec_top: *mut PyFrame = match self.ec_top_root_index {
+            Some(index) => majit_gc::shadow_stack::get(index).0 as *mut PyFrame,
+            None => std::ptr::null_mut(),
         };
         majit_gc::shadow_stack::pop_to(self.save_point);
         CURRENT_FRAME.with(|current| current.set(previous.0 as *mut PyFrame));
         if !self.ec.is_null() {
             unsafe {
-                (*self.ec).set_topframeref(previous_ec_top.0 as *mut PyFrame);
+                (*self.ec).set_topframeref(previous_ec_top);
             }
         }
     }
