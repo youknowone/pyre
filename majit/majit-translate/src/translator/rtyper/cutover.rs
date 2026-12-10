@@ -6536,6 +6536,7 @@ const NO_EFFECT_EXTERNALS: &[(&[&str], &[&str], LowLevelType)] = &[
 /// sees an opaque stub so the caller graph can finish, and the codewriter
 /// residualizes the real call. `set_gc_interp` arms a breaker bit;
 /// `load` reads the breaker word; `take_memory_error` drains this thread's owed memory-error bit;
+/// `gil_disabled` reads the process GIL-off flag;
 /// `slot_from_cached` is the shadow-stack slot handle.
 const RUNTIME_RESIDUAL_EXTERNALS: &[(&[&str], &[&str], Option<&[LowLevelType]>, LowLevelType)] = &[
     (
@@ -6561,6 +6562,12 @@ const RUNTIME_RESIDUAL_EXTERNALS: &[(&[&str], &[&str], Option<&[LowLevelType]>, 
     ),
     (
         &["majit_ir", "eval_breaker_word", "take_memory_error"],
+        &[],
+        Some(&[]),
+        LowLevelType::Bool,
+    ),
+    (
+        &["majit_gc", "rgil", "gil_disabled"],
         &[],
         Some(&[]),
         LowLevelType::Bool,
@@ -28376,6 +28383,7 @@ mod tests {
             ["majit_ir", "eval_breaker_word", "set_gc_interp"].as_slice(),
             ["majit_ir", "eval_breaker_word", "load"].as_slice(),
             ["majit_ir", "eval_breaker_word", "take_memory_error"].as_slice(),
+            ["majit_gc", "rgil", "gil_disabled"].as_slice(),
             ["majit_gc", "gc_sync", "safepoint_poll"].as_slice(),
             ["majit_gc", "shadow_stack", "slot_from_cached"].as_slice(),
             ["majit_gc", "shadow_stack", "cache_root_stack_slot"].as_slice(),
