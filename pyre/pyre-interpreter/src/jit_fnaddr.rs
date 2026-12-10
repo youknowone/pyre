@@ -9473,6 +9473,10 @@ pub fn jit_static_int_values() -> Vec<(&'static str, i64)> {
             crate::function::FUNCTION_OBJECT_SIZE as i64,
         ),
         (
+            "pyframe::GC_HEADER_SIZE",
+            crate::pyframe::GC_HEADER_SIZE as i64,
+        ),
+        (
             "dictmultiobject::W_DICT_OBJECT_SIZE",
             pyre_object::dictmultiobject::W_DICT_OBJECT_SIZE as i64,
         ),
