@@ -7337,11 +7337,26 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
     // `dont_look_inside`; inlining `execute_frame` into `sortkey` reaches
     // this residual. Unbound, the codewriter leaves a
     // `symbolic_fnaddr_for_path` hash and the tracer aborts.
+    // The portal exception arm residualizes two more `dont_look_inside`
+    // helpers on that same inlined path:
+    // `handle_bytecode_record_context` and `handle_operation_error_unwind`.
     pa4!(
         &mut entries,
         "eval::handle_exception_with_context",
         "pyre_interpreter::eval::handle_exception_with_context",
         crate::eval::handle_exception_with_context,
+    );
+    pa2!(
+        &mut entries,
+        "eval::handle_bytecode_record_context",
+        "pyre_interpreter::eval::handle_bytecode_record_context",
+        crate::eval::handle_bytecode_record_context,
+    );
+    pa3!(
+        &mut entries,
+        "eval::handle_operation_error_unwind",
+        "pyre_interpreter::eval::handle_operation_error_unwind",
+        crate::eval::handle_operation_error_unwind,
     );
 
     // `w_type` / `w_object` — the `type` / `object` typeobject accessors
@@ -11335,6 +11350,32 @@ mod tests {
         for path in [
             "eval::handle_exception_with_context",
             "pyre_interpreter::eval::handle_exception_with_context",
+        ] {
+            assert_occupied_binding(&bindings, path, handle);
+        }
+    }
+
+    #[test]
+    fn handle_bytecode_record_context_residual_is_the_native_function() {
+        let bindings: std::collections::HashMap<&'static str, i64> =
+            jit_trace_fnaddrs().into_iter().collect();
+        let handle = crate::eval::handle_bytecode_record_context as *const () as usize as i64;
+        for path in [
+            "eval::handle_bytecode_record_context",
+            "pyre_interpreter::eval::handle_bytecode_record_context",
+        ] {
+            assert_occupied_binding(&bindings, path, handle);
+        }
+    }
+
+    #[test]
+    fn handle_operation_error_unwind_residual_is_the_native_function() {
+        let bindings: std::collections::HashMap<&'static str, i64> =
+            jit_trace_fnaddrs().into_iter().collect();
+        let handle = crate::eval::handle_operation_error_unwind as *const () as usize as i64;
+        for path in [
+            "eval::handle_operation_error_unwind",
+            "pyre_interpreter::eval::handle_operation_error_unwind",
         ] {
             assert_occupied_binding(&bindings, path, handle);
         }
