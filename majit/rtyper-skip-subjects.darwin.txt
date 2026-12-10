@@ -360,7 +360,6 @@ two-phase-annotate-skipped	pyre_interpreter::call::funcrun
 two-phase-annotate-skipped	pyre_interpreter::call::funcrun_obj
 two-phase-annotate-skipped	pyre_interpreter::call::function_call_args
 two-phase-annotate-skipped	pyre_interpreter::call::make_user_call_frame
-two-phase-annotate-skipped	pyre_interpreter::call::parse_into_fresh_frame
 two-phase-annotate-skipped	pyre_interpreter::call::prepare_user_call
 two-phase-annotate-skipped	pyre_interpreter::call::type_descr_call_impl
 two-phase-annotate-skipped	pyre_interpreter::call::unpack_portal_runner
