@@ -3662,39 +3662,19 @@ impl InstanceRepr {
         self: &Arc<Self>,
         host_obj: &HostObject,
     ) -> Result<Constant, TyperError> {
-        // Live refs-registered immortal (`bookkeeper.py
-        // Bookkeeper.immutablevalue`). RPython `convert_const_exact`
-        // returns `create_instance()` whose type is `self.lowleveltype`
-        // (the instance struct ptr). Skip the translation-time malloc
-        // copy and emit an `_ptr` `IntCast` of the live address with
-        // that same type (`lltype.py` `_ptr._cast_to` of an `int` obj
-        // rebuilds `_ptr(PTRTYPE, n, solid=True)`). A GCREF-typed
-        // IntCast here makes `rtype_getattr` of a constant payload
-        // (`hop.r_result` is this InstanceRepr) fail the rtyper.py
-        // type-consistency check. `Ptr(GcStruct)` is still `'ref'`
-        // (`history.py getkind`), so `opkind_from_rtyper_constant`
-        // folds the IntCast to `ConstRefAddr`.
-        if let Some(addr) = host_obj.live_ref_addr() {
-            if let Some(cached) = self.iprebuiltinstances.borrow().get(host_obj).cloned() {
-                return Ok(Constant::with_concretetype(
-                    ConstValue::LLPtr(Box::new(cached)),
-                    self.lowleveltype.clone(),
-                ));
-            }
-            Repr::setup(self.as_ref() as &dyn Repr)?;
-            let LowLevelType::Ptr(ptr_t) = self.lowleveltype.clone() else {
-                return Err(TyperError::message(
-                    "InstanceRepr.convert_const_exact: live_addr repr is not a Ptr",
-                ));
-            };
-            let p = _ptr::new_with_solid(*ptr_t, Ok(Some(lltype::_ptr_obj::IntCast(addr))), true);
-            self.iprebuiltinstances
-                .borrow_mut()
-                .insert(host_obj.clone(), p.clone());
-            return Ok(Constant::with_concretetype(
-                ConstValue::LLPtr(Box::new(p)),
-                self.lowleveltype.clone(),
-            ));
+        let cached = self.iprebuiltinstances.borrow().get(host_obj).cloned();
+        if let Some(constant) = convert_const_exact_live_addr(
+            &self.lowleveltype,
+            cached,
+            host_obj,
+            || Repr::setup(self.as_ref() as &dyn Repr),
+            |p| {
+                self.iprebuiltinstances
+                    .borrow_mut()
+                    .insert(host_obj.clone(), p);
+            },
+        )? {
+            return Ok(constant);
         }
         // upstream `try: return self.iprebuiltinstances[value]`.
         if let Some(cached) = self.iprebuiltinstances.borrow().get(host_obj).cloned() {
@@ -4165,6 +4145,48 @@ fn report_record_decline(
     }
 }
 
+/// Live refs-registered immortal (`bookkeeper.py
+/// Bookkeeper.immutablevalue`). RPython `convert_const_exact`
+/// returns `create_instance()` whose type is `self.lowleveltype`
+/// (the instance struct ptr). Skip the translation-time malloc
+/// copy and emit an `_ptr` `IntCast` of the live address with
+/// that same type (`lltype.py` `_ptr._cast_to` of an `int` obj
+/// rebuilds `_ptr(PTRTYPE, n, solid=True)`). A GCREF-typed
+/// IntCast here makes `rtype_getattr` of a constant payload
+/// (`hop.r_result` is this InstanceRepr) fail the rtyper.py
+/// type-consistency check. `Ptr(GcStruct)` is still `'ref'`
+/// (`history.py getkind`), so `opkind_from_rtyper_constant`
+/// folds the IntCast to `ConstRefAddr`.
+fn convert_const_exact_live_addr(
+    lowleveltype: &LowLevelType,
+    cached: Option<_ptr>,
+    host_obj: &HostObject,
+    setup: impl FnOnce() -> Result<(), TyperError>,
+    insert: impl FnOnce(_ptr),
+) -> Result<Option<Constant>, TyperError> {
+    let Some(addr) = host_obj.live_ref_addr() else {
+        return Ok(None);
+    };
+    if let Some(cached) = cached {
+        return Ok(Some(Constant::with_concretetype(
+            ConstValue::LLPtr(Box::new(cached)),
+            lowleveltype.clone(),
+        )));
+    }
+    setup()?;
+    let LowLevelType::Ptr(ptr_t) = lowleveltype.clone() else {
+        return Err(TyperError::message(
+            "convert_const_exact: live_addr repr is not a Ptr",
+        ));
+    };
+    let p = _ptr::new_with_solid(*ptr_t, Ok(Some(lltype::_ptr_obj::IntCast(addr))), true);
+    insert(p.clone());
+    Ok(Some(Constant::with_concretetype(
+        ConstValue::LLPtr(Box::new(p)),
+        lowleveltype.clone(),
+    )))
+}
+
 impl RecordRepr {
     pub fn new(
         rtyper: &Rc<RPythonTyper>,
@@ -4377,6 +4399,18 @@ impl RecordRepr {
     }
 
     fn convert_const_exact(&self, host: &HostObject) -> Result<Constant, TyperError> {
+        let cached = self.iprebuiltinstances.borrow().get(host).cloned();
+        if let Some(constant) = convert_const_exact_live_addr(
+            &self.lowleveltype,
+            cached,
+            host,
+            || Repr::setup(self as &dyn Repr),
+            |p| {
+                self.iprebuiltinstances.borrow_mut().insert(host.clone(), p);
+            },
+        )? {
+            return Ok(constant);
+        }
         if let Some(value) = self.iprebuiltinstances.borrow().get(host).cloned() {
             return Ok(Constant::with_concretetype(
                 ConstValue::LLPtr(Box::new(value)),
@@ -11356,6 +11390,68 @@ pub(crate) mod tests {
             crate::model::getkind(repr.lowleveltype()),
             crate::model::ConcreteType::GcRef
         );
+    }
+
+    #[test]
+    fn record_convert_const_exact_live_addr_is_intcast_not_struct() {
+        // `rclass.py InstanceRepr.convert_const_exact` of a live
+        // refs-registered immortal is an `_ptr` IntCast of that address
+        // whose type is `self.lowleveltype` (the instance struct ptr
+        // `create_instance` would return), never a translation-time
+        // malloc copy. RecordRepr shares that live-address arm.
+        use crate::flowspace::model::{HostGetAttrError, HostObject, NativeInstanceDict};
+        use crate::front::mir::tests::interior_i64;
+        struct LiveRef {
+            addr: i64,
+        }
+        impl NativeInstanceDict for LiveRef {
+            fn get(&self, _name: &str) -> Result<ConstValue, HostGetAttrError> {
+                Err(HostGetAttrError::Missing)
+            }
+            fn keys(&self) -> Result<Vec<String>, HostGetAttrError> {
+                Ok(Vec::new())
+            }
+            fn live_addr(&self) -> Option<i64> {
+                Some(self.addr)
+            }
+        }
+
+        let (_ann, _rtyper, classdef, repr, _layout, _registry) = record_repr_fixture(
+            "fixture::LiveRecord",
+            vec![("value", interior_i64())],
+            vec![],
+            Flavor::Gc,
+        );
+        let record = as_record(&repr);
+        let addr = 0x1234_5678i64;
+        let prebuilt = HostObject::new_native_instance(
+            classdef.borrow().classdesc.borrow().pyobj.clone(),
+            Arc::new(LiveRef { addr }),
+        );
+        let value = ConstValue::HostObject(prebuilt.clone());
+        let c1 = repr.convert_const(&value).expect("convert_const(live)#1");
+        let c2 = repr.convert_const(&value).expect("convert_const(live)#2");
+        assert_eq!(c1.concretetype.as_ref(), Some(record.lowleveltype()));
+        let (ConstValue::LLPtr(p1), ConstValue::LLPtr(p2)) = (&c1.value, &c2.value) else {
+            panic!(
+                "convert_const must produce LLPtr, got {:?} / {:?}",
+                c1.value, c2.value
+            );
+        };
+        assert_eq!(
+            p1._obj0_value().expect("obj0"),
+            Some(lltype::_ptr_obj::IntCast(addr))
+        );
+        assert_eq!(
+            p1._hashable_identity(),
+            p2._hashable_identity(),
+            "iprebuiltinstances cache must return the same live ptr"
+        );
+        assert!(
+            !matches!(p1._obj0_value(), Ok(Some(lltype::_ptr_obj::Struct(_)))),
+            "live convert_const must not malloc a Struct copy"
+        );
+        assert_eq!(record.iprebuiltinstances.borrow().len(), 1);
     }
 
     #[test]
