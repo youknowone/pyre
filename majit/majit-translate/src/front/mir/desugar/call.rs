@@ -731,9 +731,11 @@ impl<'a> Lowering<'a> {
         // Call.generics the fixture (and Charon) often leaves behind.
         let specialize_generics = match &call.func {
             CallFunc::Regular(reg) => match &reg.kind {
-                CallKind::Trait(v) => crate::front::clause_spec::trait_impl_method(v, self.llbc)
-                    .map(|(_, impl_g)| merge_impl_and_method_generics(&impl_g, &reg.generics))
-                    .or_else(|| Some((*reg.generics).clone())),
+                CallKind::Trait(v) => {
+                    crate::front::clause_spec::trait_impl_method(v, None, self.llbc)
+                        .map(|(_, impl_g)| merge_impl_and_method_generics(&impl_g, &reg.generics))
+                        .or_else(|| Some((*reg.generics).clone()))
+                }
                 _ => Some((*reg.generics).clone()),
             },
             _ => None,
@@ -3368,9 +3370,9 @@ impl<'a> Lowering<'a> {
                     && (workspace_index || array_type_id.is_some() || element_is_addressable)
                 {
                     let mut array_type_id = array_type_id;
-                    // `Box<[u8]>[i]` addresses the data word. The `[u8]`
-                    // identity is length-prefixed; the fat box is not.
-                    // A list view of a W2 owner stays the list
+                    // `Box<[u8]>[i]` addresses the data word (`rffi.CArray`,
+                    // `cpu.arraydescrof`). `[u8]` is length-prefixed; the fat
+                    // box is not. A list view of a W2 owner stays the list
                     // (`rlist.py` `ll_getitem_nonneg`).
                     let fat_data = if first_arg_is_list_view {
                         None
@@ -4019,7 +4021,8 @@ impl<'a> Lowering<'a> {
                 }
                 // Source-level write-barrier helpers guard the `setfield` the
                 // caller performs next (`type_write_barrier`,
-                // `list_write_barrier` before `l.items = newitems`).
+                // `list_write_barrier`, `gc_store_write_barrier` before
+                // `l.items = newitems`).
                 // Jitcode is produced before the GC transform, so it carries
                 // no barrier: the backend rewrite inserts `COND_CALL_GC_WB`
                 // in front of that `setfield_gc` (`handle_write_barrier_setfield`).
@@ -4450,6 +4453,25 @@ impl<'a> Lowering<'a> {
                     // `ann_direct_arrayitems` is still deferred.
                     let dest_kind = self.value_type_of(&call.dest.ty);
                     let dest_is_ref = matches!(dest_kind, ValueType::Ref(_));
+                    // history.py getkind: Ptr with TO._gckind == 'raw' is
+                    // 'int'. A RawPtr of a non-GC ADT (GcArray ITEM) is
+                    // that Ptr, so dest_is_ref is false. Skipping
+                    // direct_arrayitems aliases the FieldRead (the array
+                    // value, Ref) onto dest and FUNC.RESULT=i disagrees
+                    // with CFG r. instance_narrow stays dest_is_ref:
+                    // a recast onto SomeInstance is a Ref dest.
+                    let dest_is_nongc_raw_int = matches!(dest_kind, ValueType::Int)
+                        && raw_ptr_nongc_adt_is_int_bank(
+                            &call.dest.ty,
+                            self.llbc,
+                            &self.raw_alloc_flavor_structs,
+                            self.struct_fields,
+                        );
+                    let array_tail = if dest_is_ref || dest_is_nongc_raw_int {
+                        self.taken_array_field_address(bb_id, &args[0], Some(&call.dest.ty))?
+                    } else {
+                        None
+                    };
                     // Dest rstr `STR` (`is_rstr_str_layout_declaration`).
                     // Aliasing keeps the source annotation (GCREF or the
                     // CCHARP `Ptr(Array)` `alloc_varsize_with_gc_header_immortal`
@@ -4496,9 +4518,7 @@ impl<'a> Lowering<'a> {
                             dest_root.as_deref(),
                         );
                         self.local_var[dest_local] = Some(LocalValue::One(raw));
-                    } else if dest_is_ref
-                        && let Some((base, offset)) =
-                            self.taken_array_field_address(bb_id, &args[0], Some(&call.dest.ty))?
+                    } else if let Some((base, offset)) = array_tail
                         && (self.ty_is_item_pointer(&call.dest.ty)
                             || tyref_class_root_with(
                                 &call.dest.ty,
@@ -5833,7 +5853,8 @@ impl<'a> Lowering<'a> {
                 // spelling follows intern of the pointer.
                 //
                 // SomePtr (word-storage ADT, flavor-raw, Address, GCREF,
-                // scalar): `eq(bool(p), Constant(False))` (`llannotation.py`
+                // scalar, GcArray wrapper / `TypedItemsBlock`):
+                // `eq(bool(p), Constant(False))` (`llannotation.py`
                 // `SomePtr.bool`, `rptr.py` `PtrRepr.rtype_bool` →
                 // `ptr_nonzero`, `raddress.py` `AddressRepr.rtype_bool` →
                 // `adr_ne`). `SomePtr.can_be_none` is False, so `is_`
@@ -6977,6 +6998,18 @@ impl<'a> Lowering<'a> {
                 )? {
                     return Ok(());
                 }
+                if self.try_lower_rbigint_div_scalar(
+                    mir_bb,
+                    &segments,
+                    &args,
+                    first_arg_ty.as_ref(),
+                    second_arg_ty.as_ref(),
+                    dest_local,
+                    &call.dest.ty,
+                    target,
+                )? {
+                    return Ok(());
+                }
                 if self.try_lower_usize_try_from(
                     mir_bb,
                     &reg.kind,
@@ -7901,6 +7934,15 @@ impl<'a> Lowering<'a> {
                                         resolved_path: None,
                                         specialization: crate::parse::GraphSpecialization::Regular,
                                     };
+                                    // Method stamps whenever `fun_decl_id` is
+                                    // present so `target_to_path` reads
+                                    // `funcobj.graph`. FunctionPath must too:
+                                    // `enqueue_spec` rewrites the leaf to
+                                    // `leaf__spec_<hash>`, and an unstamped
+                                    // Call then misses the specialized graph
+                                    // (`graphanalyze.py` `analyze_direct_call`).
+                                    // `same_callee` keeps that stamp off a
+                                    // rewritten helper (`list`, `ll_vec_*`).
                                     if same_callee
                                         && let Some(id) = self.call_target_fun_decl_id(&reg)
                                     {
@@ -8049,22 +8091,22 @@ impl<'a> Lowering<'a> {
                 let passes_pairs = !pair_lens.is_empty();
                 let mut args = splice_pair_lens(args, pair_lens);
                 if let Some((trait_root, method_name)) = indirect {
-                    // `SetStrategy::{add,remove,has_key}` take
+                    // `SetStrategy::remove` and `has_key` take
                     // `(&self, w_set, ObjectKey, hash)`. The flow graph drops
                     // the ZST `&self`. `ObjectKey` is one pointer
                     // (`rordereddict.py get_ll_dict` DICTKEY = OBJECTPTR);
                     // the digest is the third residual word (`ll_hash_from_cache`).
-                    // The residual words are `(w_set, ObjectKey, hash)`. The
-                    // vtable slot is the rustc method, which would read those
-                    // words as `self` and `w_set`. Call the word trampoline
-                    // that matches the residual instead. Do not recast the
-                    // receiver before this trampoline. Inside the trampoline
-                    // the vtable call is the operation itself, so it stays
-                    // an `indirect_call` for the effect analysis (the
-                    // trampoline is `dont_look_inside`; its body is
-                    // analyzed, never run as jitcode).
+                    // The vtable slot is the rustc method, which would read those
+                    // words as `self` and `w_set`, so call the word trampoline
+                    // that matches the residual instead; do not recast the
+                    // receiver; inside the trampoline the vtable call stays an
+                    // `indirect_call` (the trampoline is `dont_look_inside`).
+                    //
+                    // `SetStrategy::add` takes `(w_set, w_key)` wrapped
+                    // objects (`setobject.py SetStrategy.add`) and uses
+                    // the vtable `indirect_call` below, matching
+                    // `rpython/jit/codewriter/jtransform.py::handle_regular_indirect_call`.
                     let leaf = match method_name.as_str() {
-                        "add" => "set_strategy_add_key_ptr",
                         "remove" => "set_strategy_remove_key_ptr",
                         _ => "set_strategy_has_key_ptr",
                     };
@@ -8075,7 +8117,7 @@ impl<'a> Lowering<'a> {
                         .as_deref()
                         .unwrap_or(self.graph.name.as_str());
                     if trait_root == "SetStrategy"
-                        && matches!(method_name.as_str(), "add" | "remove" | "has_key")
+                        && matches!(method_name.as_str(), "remove" | "has_key")
                         && (args.len() == 3 || args.len() == 4)
                         && current_fn != trampoline_path
                     {
@@ -8618,12 +8660,9 @@ impl<'a> Lowering<'a> {
             op_kind
         };
 
-        // Zero-checked long/int leaves (`bigint_int_floordiv_nonzero`,
-        // `bigint_int_modulo_int_result_nonzero`, `bigint_rshift`) are elidable
-        // and either return `BigInt` by value or have no published address.
-        // Retarget each to the `jit_bigint_*` wrapper that already exists.
-        // The remainder wrapper returns the machine word; the other two return
-        // the GC reference.
+        // Direct-RBigInt dest of `bigint_rshift` retargets to `jit_bigint_shr`.
+        // A Result dest of `int_floordiv` / `int_mod_int_result` takes
+        // `emit_fallible_rbigint_residual` instead.
         let nonzero_int_ty = second_arg_ty.as_ref().or(second_const_arg_ty.as_ref());
         let op_kind = if let OpKind::Call {
             target: CallTarget::FunctionPath { segments, .. },
@@ -8958,39 +8997,6 @@ impl<'a> Lowering<'a> {
                 }
             } else {
                 op_kind
-            }
-        } else {
-            op_kind
-        };
-
-        // The interpreter has already rejected a zero divisor before these
-        // quotient/remainder projections. Retarget their direct RBigInt
-        // results to the two pointer-ABI halves of upstream `divmod`.
-        let op_kind = if let OpKind::Call {
-            target: CallTarget::FunctionPath { segments, .. },
-            args,
-            ..
-        } = &op_kind
-            && args.len() == 2
-            && tyref_is_rbigint(&call.dest.ty, self.llbc)
-            && first_arg_ty
-                .as_ref()
-                .is_some_and(|ty| tyref_is_rbigint(ty, self.llbc))
-            && second_arg_ty
-                .as_ref()
-                .is_some_and(|ty| tyref_is_rbigint(ty, self.llbc))
-            && let Some(residual) =
-                crate::front::rbigint_call::divmod_projection_residual_path(segments)
-        {
-            OpKind::Call {
-                target: CallTarget::FunctionPath {
-                    segments: residual,
-                    resolved_path: None,
-                    fun_decl_id: None,
-                    specialization: crate::parse::GraphSpecialization::Regular,
-                },
-                args: args.clone(),
-                result_ty: ValueType::Ref(None),
             }
         } else {
             op_kind
@@ -10415,7 +10421,7 @@ impl<'a> Lowering<'a> {
                 &result_var,
                 crate::front::result_exc::CarrierCatchKind::JoinDefault,
             ) {
-                self.toint_combinator_sites.push(site);
+                self.rbigint_combinator_sites.push(site);
             }
         }
         // Capture carrier `Result<T, PyError>::unwrap(res)` for
@@ -11129,7 +11135,8 @@ impl<'a> Lowering<'a> {
                 kind: CallKind::Trait(v),
                 ..
             }) => {
-                if let Some((fn_id, _)) = crate::front::clause_spec::trait_impl_method(v, self.llbc)
+                if let Some((fn_id, _)) =
+                    crate::front::clause_spec::trait_impl_method(v, None, self.llbc)
                 {
                     vec![fn_id]
                 } else if let Some((fn_id, _, _)) =
@@ -11299,7 +11306,12 @@ impl<'a> Lowering<'a> {
         if class_root.is_none()
             && container_root.is_none()
             && !token.as_deref().is_some_and(|t| {
-                t.starts_with("raw:") || t == crate::translator::rtyper::cutover::GCREF_RETURN_TYPE
+                // `FunctionDesc.cachedgraph` / `GraphAnalyzer.analyze`
+                // specialize the inputs even when FUNC.RESULT is Void:
+                // a mutating residual still needs its concrete write set.
+                t == "()"
+                    || t.starts_with("raw:")
+                    || t == crate::translator::rtyper::cutover::GCREF_RETURN_TYPE
             })
         {
             return;
@@ -11335,10 +11347,20 @@ impl<'a> Lowering<'a> {
         method_generics: &serde_json::Value,
         bindings: &crate::front::repr_binding::BindingKey,
     ) -> Option<(Vec<String>, Option<(String, String, Option<String>)>)> {
-        let (fn_id, impl_generics) =
-            crate::front::clause_spec::trait_impl_method(payload, self.llbc)?;
-        let generics = merge_impl_and_method_generics(&impl_generics, method_generics);
+        let (fn_id, impl_generics) = crate::front::clause_spec::trait_impl_method(
+            payload,
+            Some(method_generics),
+            self.llbc,
+        )?;
         let fd = self.llbc.fn_by_id(fn_id)?;
+        // TraitDefault already splices call generics
+        // (`provided_trait_default_generics` / `import_from_mixin`).
+        // Other impl methods merge them here (`FunctionDesc.cachedgraph`).
+        let generics = if fd.is_trait_default() {
+            impl_generics
+        } else {
+            merge_impl_and_method_generics(&impl_generics, method_generics)
+        };
         // Blanket `Into` is `U::from(self)` (`blanket_into_devirt`).
         // Naming that graph residualizes the unspecialized Into path;
         // Identity / Target run at `lower_call` / `call_target_segments`.
@@ -11460,16 +11482,18 @@ impl<'a> Lowering<'a> {
         // its own graph, including a look-inside generic whose body
         // names no `Clause`. The inner residual then sees the type
         // arguments. A still-open `Clause` ref refuses (`None`).
+        let mut generics_norm = generics.clone();
+        crate::front::clause_spec::normalize_trait_impl_projections(&mut generics_norm, self.llbc);
         let trait_refs =
-            crate::front::clause_spec::concrete_trait_refs_or_empty(generics, self.llbc)?;
+            crate::front::clause_spec::concrete_trait_refs_or_empty(&generics_norm, self.llbc)?;
         let (types, const_generics) =
-            crate::front::clause_spec::concrete_type_args(generics, self.llbc)?;
+            crate::front::clause_spec::concrete_type_args(&generics_norm, self.llbc)?;
         let harvest = path.rsplit("::").next().unwrap_or("fn").to_string();
         // Non-generic BindingKey copies keep the harvest leaf
         // (`specialize_argtype` analog). `spec_leaf` still suffixes
         // `__spec_{hash}` with empty type args.
         let leaf = if crate::front::clause_spec::decl_is_generic(fd) {
-            crate::front::clause_spec::spec_leaf(&harvest, fd.def_id, generics, self.llbc)
+            crate::front::clause_spec::spec_leaf(&harvest, fd.def_id, &generics_norm, self.llbc)
         } else {
             harvest
         };
@@ -11496,10 +11520,12 @@ impl<'a> Lowering<'a> {
         bindings: crate::front::repr_binding::BindingKey,
     ) -> Option<Vec<String>> {
         let cross = self.cross_crate?;
+        let mut generics_norm = generics.clone();
+        crate::front::clause_spec::normalize_trait_impl_projections(&mut generics_norm, self.llbc);
         let trait_refs =
-            crate::front::clause_spec::concrete_trait_refs_or_empty(generics, self.llbc)?;
+            crate::front::clause_spec::concrete_trait_refs_or_empty(&generics_norm, self.llbc)?;
         let (types, const_generics) =
-            crate::front::clause_spec::concrete_type_args(generics, self.llbc)?;
+            crate::front::clause_spec::concrete_type_args(&generics_norm, self.llbc)?;
         let mut result = None;
         let mut decline: Option<&'static str> = None;
         cross.with_crates(&mut |crates| {

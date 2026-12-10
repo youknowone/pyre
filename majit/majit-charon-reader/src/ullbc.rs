@@ -171,6 +171,15 @@ pub struct FunGenerics {
     pub has_types: bool,
     pub has_const_generics: bool,
     pub trait_clauses: Vec<TraitClauseBound>,
+    /// Length of `FunDecl.generics.types` (`GenericParams` type slots).
+    pub n_types: usize,
+}
+
+impl FunGenerics {
+    /// Number of type parameters on this declaration.
+    pub fn type_param_count(&self) -> usize {
+        self.n_types
+    }
 }
 
 /// One `trait_clauses[]` bound: the trait id and its type arguments.
@@ -195,8 +204,8 @@ pub enum FunSrc {
 /// A `FunDecl.generics` object reduced to the paths the translator reads.
 #[derive(Deserialize)]
 struct FunGenericsRow {
-    #[serde(default, deserialize_with = "nonempty_json_array")]
-    types: bool,
+    #[serde(default, deserialize_with = "json_array_count")]
+    types: usize,
     #[serde(default, deserialize_with = "nonempty_json_array")]
     const_generics: bool,
     #[serde(default, deserialize_with = "crate::schema::present_nullable")]
@@ -213,11 +222,68 @@ impl FunGenericsRow {
             _ => Vec::new(),
         };
         FunGenerics {
-            has_types: self.types,
+            has_types: self.types > 0,
             has_const_generics: self.const_generics,
             trait_clauses,
+            n_types: self.types,
         }
     }
+}
+
+fn json_array_count<'de, D: serde::Deserializer<'de>>(d: D) -> Result<usize, D::Error> {
+    struct ArrayCount;
+    impl<'de> serde::de::Visitor<'de> for ArrayCount {
+        type Value = usize;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an array")
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<usize, A::Error> {
+            let mut n = 0;
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                n += 1;
+            }
+            Ok(n)
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> Result<usize, E> {
+            Ok(0)
+        }
+
+        fn visit_none<E: serde::de::Error>(self) -> Result<usize, E> {
+            Ok(0)
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<usize, A::Error> {
+            while map
+                .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                .is_some()
+            {}
+            Ok(0)
+        }
+
+        fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<usize, E> {
+            Ok(0)
+        }
+
+        fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<usize, E> {
+            Ok(0)
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<usize, E> {
+            Ok(0)
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<usize, E> {
+            Ok(0)
+        }
+
+        fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<usize, E> {
+            Ok(0)
+        }
+    }
+    d.deserialize_any(ArrayCount)
 }
 
 fn nonempty_json_array<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
@@ -5980,6 +6046,7 @@ mod tests {
         }));
         let g = fd.generics.as_ref().expect("generics");
         assert!(g.has_types);
+        assert_eq!(g.type_param_count(), 1);
         assert!(g.has_const_generics);
         assert_eq!(g.trait_clauses.len(), 1);
         assert_eq!(g.trait_clauses[0].trait_id, Some(7));

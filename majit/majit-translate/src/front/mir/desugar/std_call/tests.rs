@@ -218,6 +218,7 @@ fn tuple_pos_field(name: &str) -> super::super::AggregateField {
         cell_address: false,
         peeled_shared_primitive: false,
         by_value_struct: None,
+        declared_vt: None,
     }
 }
 

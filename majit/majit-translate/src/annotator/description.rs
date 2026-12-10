@@ -1095,6 +1095,16 @@ impl FuncobjKey {
         &self.segments.segments[self.skip..]
     }
 
+    /// CallPath of this recorded spelling (`bookkeeper.py
+    /// Bookkeeper.getdesc` / `description.py FunctionDesc`).
+    pub(crate) fn call_path(&self) -> crate::parse::CallPath {
+        if self.skip == 0 {
+            crate::parse::CallPath::clone(&self.segments)
+        } else {
+            self.segments.with_segments(self.as_slice().iter().cloned())
+        }
+    }
+
     /// Crate of this recorded FunDecl spelling (`bookkeeper.py
     /// Bookkeeper.getdesc`). `skip == 1` is the crate-prefixed identity
     /// `record_funcobj_key` stored; `skip == 0` carries a crate only

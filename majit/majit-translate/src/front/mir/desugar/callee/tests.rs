@@ -547,6 +547,195 @@ fn fnptr_field_family_unpublished_when_a_store_is_not_a_fndef() {
     );
 }
 
+fn fnptr_field_place(
+    local: u64,
+    ptr_ty: &serde_json::Value,
+    struct_ty: serde_json::Value,
+) -> serde_json::Value {
+    serde_json::json!({
+        "kind": {"Projection": [
+            {"kind": {"Projection": [
+                {"kind": {"Local": local}, "ty": ptr_ty.clone()},
+                "Deref"
+            ]}, "ty": struct_ty},
+            {"Field": [null, 0]}
+        ]},
+        "ty": fnptr_ty()
+    })
+}
+
+/// Assigning another struct's FnPtr field is that field's FunDecl set
+/// (`FunctionReprBase.call` unions `s_pbc.descriptions`), not an unknown
+/// store.
+#[test]
+fn fnptr_field_family_unions_copy_of_another_struct_fnptr_field() {
+    let src = adt_ty(0);
+    let dest = adt_ty(1);
+    let src_ptr = serde_json::json!({"RawPtr": [src.clone(), "Const"]});
+    let dest_ptr = serde_json::json!({"RawPtr": [dest.clone(), "Mut"]});
+    let copy = serde_json::json!({
+        "def_id": 21,
+        "item_meta": item_meta_json(&["c", "mod", "copy_slot"], "", true),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [src_ptr.clone(), dest_ptr.clone()],
+            "output": unit_ty()
+        },
+        "src": "Normal",
+        "body": {"Unstructured": {
+            "span": span_json(),
+            "locals": {"arg_count": 2, "locals": [
+                local_ty(0, &unit_ty()),
+                local_ty(1, &src_ptr),
+                local_ty(2, &dest_ptr)
+            ]},
+            "body": [{
+                "statements": [serde_json::json!({
+                    "span": span_json(),
+                    "kind": {"Assign": [
+                        fnptr_field_place(2, &dest_ptr, dest),
+                        serde_json::json!({"Use": [
+                            {"Read": fnptr_field_place(1, &src_ptr, src)},
+                            "No"
+                        ]})
+                    ]}
+                })],
+                "kind": "Regular",
+                "terminator": {"span": span_json(), "kind": "Return"}
+            }]
+        }}
+    });
+    let llbc = fnptr_family_llbc(
+        vec![
+            table_type(0, &["c", "mod", "Src"], &["slot"]),
+            table_type(1, &["c", "mod", "Dest"], &["slot"]),
+        ],
+        vec![
+            unit_fun(1, &["c", "mod", "f"]),
+            table_initializer(
+                20,
+                &["c", "mod", "SRC"],
+                10,
+                0,
+                vec![fn_def_to_fn_ptr(fn_def_const(1))],
+            ),
+            copy,
+        ],
+        vec![table_static(10, &["c", "mod", "SRC"], 0, 20)],
+    );
+    let rows = discover_fnptr_field_families(&llbc);
+    assert_eq!(
+        family_members(&rows, "mod::Src", "slot"),
+        ["c::mod::f"],
+        "source family stays the stored FunDecl: {rows:?}"
+    );
+    assert_eq!(
+        family_members(&rows, "mod::Dest", "slot"),
+        ["c::mod::f"],
+        "dest family unions the source field's FunDecls: {rows:?}"
+    );
+}
+
+/// A copy of a field that itself has an unknown store is unknown
+/// (`graphanalyze.py` `graphs is None`).
+#[test]
+fn fnptr_field_family_unpublished_when_copied_source_is_unknown() {
+    let src = adt_ty(0);
+    let dest = adt_ty(1);
+    let src_ptr = serde_json::json!({"RawPtr": [src.clone(), "Mut"]});
+    let dest_ptr = serde_json::json!({"RawPtr": [dest.clone(), "Mut"]});
+    let fn_ty = fnptr_ty();
+    let poison = serde_json::json!({
+        "def_id": 21,
+        "item_meta": item_meta_json(&["c", "mod", "install"], "", true),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [src_ptr.clone(), fn_ty.clone()],
+            "output": unit_ty()
+        },
+        "src": "Normal",
+        "body": {"Unstructured": {
+            "span": span_json(),
+            "locals": {"arg_count": 2, "locals": [
+                local_ty(0, &unit_ty()),
+                local_ty(1, &src_ptr),
+                local_ty(2, &fn_ty)
+            ]},
+            "body": [{
+                "statements": [serde_json::json!({
+                    "span": span_json(),
+                    "kind": {"Assign": [
+                        fnptr_field_place(1, &src_ptr, src.clone()),
+                        serde_json::json!({"Use": [move_local(2, &fn_ty), "No"]})
+                    ]}
+                })],
+                "kind": "Regular",
+                "terminator": {"span": span_json(), "kind": "Return"}
+            }]
+        }}
+    });
+    let copy = serde_json::json!({
+        "def_id": 22,
+        "item_meta": item_meta_json(&["c", "mod", "copy_slot"], "", true),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [src_ptr.clone(), dest_ptr.clone()],
+            "output": unit_ty()
+        },
+        "src": "Normal",
+        "body": {"Unstructured": {
+            "span": span_json(),
+            "locals": {"arg_count": 2, "locals": [
+                local_ty(0, &unit_ty()),
+                local_ty(1, &src_ptr),
+                local_ty(2, &dest_ptr)
+            ]},
+            "body": [{
+                "statements": [serde_json::json!({
+                    "span": span_json(),
+                    "kind": {"Assign": [
+                        fnptr_field_place(2, &dest_ptr, dest),
+                        serde_json::json!({"Use": [
+                            {"Read": fnptr_field_place(1, &src_ptr, src)},
+                            "No"
+                        ]})
+                    ]}
+                })],
+                "kind": "Regular",
+                "terminator": {"span": span_json(), "kind": "Return"}
+            }]
+        }}
+    });
+    let llbc = fnptr_family_llbc(
+        vec![
+            table_type(0, &["c", "mod", "Src"], &["slot"]),
+            table_type(1, &["c", "mod", "Dest"], &["slot"]),
+        ],
+        vec![
+            unit_fun(1, &["c", "mod", "f"]),
+            table_initializer(
+                20,
+                &["c", "mod", "SRC"],
+                10,
+                0,
+                vec![fn_def_to_fn_ptr(fn_def_const(1))],
+            ),
+            poison,
+            copy,
+        ],
+        vec![table_static(10, &["c", "mod", "SRC"], 0, 20)],
+    );
+    let rows = discover_fnptr_field_families(&llbc);
+    assert!(
+        family_members(&rows, "mod::Src", "slot").is_empty(),
+        "unknown parameter store unpublishes the source: {rows:?}"
+    );
+    assert!(
+        family_members(&rows, "mod::Dest", "slot").is_empty(),
+        "copy of an unknown source unpublishes the dest: {rows:?}"
+    );
+}
+
 /// A diamond that assigns `f` / `g` to one local then Aggregates that
 /// local publishes the union. Last-write-wins in physical block order
 /// would keep only `g`.

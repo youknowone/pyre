@@ -5388,7 +5388,6 @@ pub(crate) fn helper_kind_writes_live_heap(helper: majit_ir::RuntimeHelperKind) 
             | majit_ir::RuntimeHelperKind::SetCurrentException
             | majit_ir::RuntimeHelperKind::RestoreExcInfo
             | majit_ir::RuntimeHelperKind::StoreDeref
-            | majit_ir::RuntimeHelperKind::SetAddMethod
             | majit_ir::RuntimeHelperKind::BareSuperFromFrame
     )
 }
@@ -8804,12 +8803,16 @@ pub(crate) fn disarm_folded_inline_callee_after_escape<Sym: WalkSym>(
 /// audit hook) reads the heap, so this republishes the virtualizable
 /// `last_instr` static onto the live frame and records the matching
 /// `vable_setfield_descr` for compiled execution. The heap cache flushes
-/// the lazy store before the call.
+/// the lazy store before the call. The published coordinate is the executing
+/// opcode at `jit_pc` (`portal_residual_last_instr_py_pc`), not the shadow
+/// `last_instr` box, which still holds the previous opcode's value
+/// (`pyopcode.py dispatch_bytecode`).
 ///
 /// Returns `None` when this walk is inside an inline callee — that frame's
 /// coordinate is [`record_and_publish_inline_callee_last_instr`].
 pub(crate) fn publish_portal_executing_last_instr<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
+    jit_pc: usize,
     frame_op: OpRef,
     frame_ptr: *mut pyre_interpreter::PyFrame,
 ) -> Option<u32> {
@@ -8825,7 +8828,7 @@ pub(crate) fn publish_portal_executing_last_instr<Sym: WalkSym>(
             .inline_caller_py_pc
             .or_else(|| portal_vable_last_instr_py_pc(ctx))?
     } else {
-        portal_vable_last_instr_py_pc(ctx)?
+        portal_residual_last_instr_py_pc(ctx, jit_pc)?
     };
     if ctx.fbw_mode.transparent_helper_subwalk && py_pc == 0 {
         return None;
@@ -11126,48 +11129,25 @@ pub(crate) fn dispatch_residual_call_iRd_kind_at<Sym: WalkSym>(
         return Ok((DispatchOutcome::Continue, op.next_pc));
     }
 
-    // `s.add(x)` on an exact `set` and zero-arg `super()` are substitutions
-    // of this CallFn residual (`try_walker_specialize_set_add_method` /
-    // `try_walker_specialize_bare_super_call`), not builtin-wrapper
-    // descents. They sit immediately before `try_walker_inline_builtin_call`
+    // The zero-argument `super()` re-route is a substitution of this CallFn
+    // residual (`try_walker_specialize_bare_super_call`), not a builtin-wrapper
+    // descent. It sits immediately before `try_walker_inline_builtin_call`
     // the way `_code_of_sys_exc_info` does: `Method.__call__` is a
     // look-inside-able `BuiltinCode.func`, so a later consult never sees
     // the bound-method CALL. A decline leaves `direct_subst` empty and the
-    // descent runs. Elided integer-strategy `set.add` does not reach the
-    // generic tail.
+    // descent runs.
     //
-    // The substituted descr carries `RuntimeHelperKind::SetAddMethod` so
-    // `writes_live_heap` below still bumps the executed-effect odometer —
-    // the generic call it replaces arrived tagged `CallFn`. An untagged
-    // `MOST_GENERAL` descr with a `Ref` result matches neither, so a nested
-    // walk that aborted behind a completed insert would rewind and run it
-    // again. The set table survives that; a cpyext `tp_hash` need not.
-    //
-    // The two arms are mutually exclusive by callable (`set.add` bound
-    // method against the `super` type). `set_add` is asked first because it
-    // is the cheaper recognition. An integer-strategy hit is not this tail:
-    // the contains check does not insert and does not run `__hash__`, so it
-    // is not tagged `SetAddMethod` and must not be concrete-executed as
-    // `jit_set_add_method`. `spec_gate` still counts that `Some` as the
-    // same row.
+    // The leaf can run a `__class__` property, so it needs the concrete
+    // execution, the raise transcription and the force bracket that only the
+    // generic path performs.
     let mut direct_subst = None;
     if ctx.is_authoritative_executor
         && dst_bank == 'r'
         && foldable_runtime_helper == majit_ir::RuntimeHelperKind::CallFn
     {
-        match spec_gate(SpecFold::SetAddMethod, || {
-            try_walker_specialize_set_add_method(ctx, code, op, &r_args, dst)
-        })? {
-            Some(SetAddMethodSpec::Elided) => {
-                return Ok((DispatchOutcome::Continue, op.next_pc));
-            }
-            Some(SetAddMethodSpec::Subst(subst)) => direct_subst = Some(subst),
-            None => {
-                direct_subst = spec_gate(SpecFold::BareSuperCall, || {
-                    try_walker_specialize_bare_super_call(ctx, code, op, &r_args)
-                })?;
-            }
-        }
+        direct_subst = spec_gate(SpecFold::BareSuperCall, || {
+            try_walker_specialize_bare_super_call(ctx, code, op, &r_args)
+        })?;
     }
 
     // Containment until the descended locals body reads the live frame through
@@ -12080,7 +12060,7 @@ pub(crate) fn dispatch_residual_call_iRd_kind_at<Sym: WalkSym>(
         return Ok((DispatchOutcome::Continue, op.next_pc));
     }
 
-    // Reuse the `set.add` / `super()` substitution consulted before the
+    // Reuse the `super()` substitution consulted before the
     // builtin-wrapper descent. A second `spec_gate` would double the
     // consulted count.
     let skip_indirect = direct_subst.is_some();

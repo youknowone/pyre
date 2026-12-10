@@ -11,7 +11,7 @@
 //! and `ObjectSetStrategy` otherwise. `ObjectSetStrategy` stores `ObjectKey`
 //! in an [`rordereddict`] and reuses the dict object strategy's hashing and
 //! equality. `IdentitySetStrategy` stores the object itself
-//! ([`IdentitySetKey`]), plus the `hash_w` digest from insertion.
+//! ([`IdentitySetKey`]); its digest is `typedef.py default_identity_hash`.
 
 #![allow(unsafe_op_in_unsafe_fn)]
 
@@ -196,6 +196,52 @@ pub enum SetUpdateError {
     /// Collector allocation failed during `ll_dict_setitem` growth or
     /// `ll_dict_copy`. The pending exception is still in the shared channel.
     Memory,
+    /// Failure hashing the incoming wrapped element during ordinary add.
+    /// Probe/equality failure and hashing a previously stored key during a
+    /// strategy switch stay [`Self::Key`].
+    Hash(crate::dictmultiobject::DictKeyError),
+}
+
+/// Word status of [`SetStrategy::add`] / [`w_set_add_checked`].
+///
+/// `setobject.py SetStrategy.add` returns `None`; a raise is
+/// `exceptiontransform.py` `exc_data`. rustc `Result<(), SetUpdateError>` is
+/// a 1-byte enum, so a residual CALL of the vtable slot cannot return the
+/// interned Result shell jitcode GETFIELDs. These Signed codes are that
+/// return word instead. After descent the Integer path is constant
+/// [`SET_ADD_OK`].
+pub const SET_ADD_OK: i64 = 0;
+pub const SET_ADD_KEY: i64 = -1;
+pub const SET_ADD_CHANGED_SIZE: i64 = -2;
+pub const SET_ADD_MEMORY: i64 = -3;
+pub const SET_ADD_HASH: i64 = -4;
+
+fn set_update_status(err: SetUpdateError) -> i64 {
+    match err {
+        SetUpdateError::Key(_) => SET_ADD_KEY,
+        SetUpdateError::ChangedSize => SET_ADD_CHANGED_SIZE,
+        SetUpdateError::Memory => SET_ADD_MEMORY,
+        SetUpdateError::Hash(_) => SET_ADD_HASH,
+    }
+}
+
+fn set_add_status(result: Result<(), SetUpdateError>) -> i64 {
+    match result {
+        Ok(()) => SET_ADD_OK,
+        Err(err) => set_update_status(err),
+    }
+}
+
+/// Reconstruct the status word. `0` is success.
+pub fn set_update_error_from_status(status: i64) -> Option<SetUpdateError> {
+    match status {
+        SET_ADD_OK => None,
+        SET_ADD_KEY => Some(SetUpdateError::Key(crate::dictmultiobject::DictKeyError)),
+        SET_ADD_CHANGED_SIZE => Some(SetUpdateError::ChangedSize),
+        SET_ADD_MEMORY => Some(SetUpdateError::Memory),
+        SET_ADD_HASH => Some(SetUpdateError::Hash(crate::dictmultiobject::DictKeyError)),
+        _ => Some(SetUpdateError::Key(crate::dictmultiobject::DictKeyError)),
+    }
 }
 
 /// `setobject.py SetStrategy`. `EmptySetStrategy`, `BytesSetStrategy`,
@@ -218,16 +264,14 @@ pub trait SetStrategy {
     /// `w_set` must point at a valid `W_SetObject`.
     unsafe fn length(&self, w_set: PyObjectRef) -> usize;
 
-    /// `SetStrategy.add`. `key` already carries `space.hash_w`.
+    /// `SetStrategy.add`. `w_key` is the wrapped element
+    /// (`setobject.py SetStrategy.add` / `W_BaseSetObject.add`).
+    /// Returns [`SET_ADD_OK`] or a negative [`SetUpdateError`] code: the
+    /// Signed word a residual CALL of this slot can return.
     ///
     /// # Safety
     /// `w_set` must point at a valid `W_SetObject`. Caller holds `w_set_lock`.
-    unsafe fn add(
-        &self,
-        w_set: PyObjectRef,
-        key: crate::dictmultiobject::ObjectKey,
-        hash: i64,
-    ) -> Result<(), SetUpdateError>;
+    unsafe fn add(&self, w_set: PyObjectRef, w_key: PyObjectRef) -> i64;
 
     /// `SetStrategy.remove`. A removal that empties the live set calls
     /// `W_BaseSetObject.switch_to_empty_strategy` (`W_SetObject._discard_from_set`).
@@ -608,10 +652,9 @@ define_prebuilt_set_strategy_ref!(
 
 /// Python set object.
 ///
-/// Layout: `[ob_header | sstorage | strategy | len | hash | set_id | content_gen | lifeline]`,
+/// Layout: `[ob_header | sstorage | strategy | len | hash | lifeline]`,
 /// the `W_BaseSetObject` slots `sstorage` and `strategy` (`setobject.py`) plus
-/// the atomic count, the frozenset hash cache, and the two words the integer
-/// `add` hit guard reads. `sstorage` is the erased box;
+/// the atomic count and the frozenset hash cache. `sstorage` is the erased box;
 /// [`SetItemsStorage`] (`ObjectSetStrategy.unerase`), [`IntSetStorage`]
 /// (`IntegerSetStrategy.unerase`), [`BytesSetStorage`]
 /// (`BytesSetStrategy.unerase`), [`AsciiSetStorage`]
@@ -646,14 +689,6 @@ pub struct W_SetObject {
     pub len: AtomicUsize,
     /// setobject.py `W_FrozensetObject.hash = DEFAULT_HASH`.
     pub hash: i64,
-    /// Identity assigned once by [`fresh_set_id`]. A nursery collection
-    /// moves the object address; this word does not.
-    pub set_id: usize,
-    /// Bumped by [`W_SetObject::set_len_relaxed`] and [`set_write_barrier`]
-    /// when membership or storage changes. A plain-int `add` that finds the
-    /// key already stored does not reach either, so the word stays put.
-    /// Relaxed, same as `len`.
-    pub content_gen: AtomicUsize,
     /// `setobject.py W_BaseSetObject` `_lifeline_` methods. Exact `set` and
     /// `frozenset` instances store the lifeline here; a `_getusercls` subclass
     /// keeps this null and uses `MapdictWeakrefSupport`.
@@ -667,29 +702,10 @@ impl W_SetObject {
         self.len.load(Ordering::Relaxed)
     }
 
-    /// `FT_ATOMIC_STORE_SSIZE_RELAXED(so->used, n)`. Also bumps
-    /// [`Self::content_gen`]: every length publish is a membership change.
+    /// `FT_ATOMIC_STORE_SSIZE_RELAXED(so->used, n)`.
     #[inline]
     pub fn set_len_relaxed(&self, n: usize) {
         self.len.store(n, Ordering::Relaxed);
-        self.bump_content_gen();
-    }
-
-    /// Relaxed load of [`Self::content_gen`].
-    #[inline]
-    pub fn content_gen_relaxed(&self) -> usize {
-        self.content_gen.load(Ordering::Relaxed)
-    }
-
-    /// Advance [`Self::content_gen`] by one. Load then store, not
-    /// `fetch_add`: `len` already rtypes those two atomics. Under the stripe
-    /// lock the pair is race-free for this set. Two racers that both store
-    /// the same successor still move the word off the value a hit guard
-    /// traced, so the guard fails closed.
-    #[inline]
-    fn bump_content_gen(&self) {
-        let n = self.content_gen.load(Ordering::Relaxed);
-        self.content_gen.store(n.wrapping_add(1), Ordering::Relaxed);
     }
 }
 
@@ -842,28 +858,33 @@ impl crate::rordereddict::GcEntriesType for (crate::celldict::StrKey, ()) {
     }
 }
 
-/// Identity-set key. Equality and the table hash are the object pointer,
-/// the same contract as [`crate::identitydict::IdentityKey`]. `hash` is the
-/// `hash_w` digest captured at insertion, the word [`crate::dictmultiobject::ObjectKey`]
-/// already keeps, so [`SetStrategy::stored_hashes`] does not call `hash_w` again.
-#[repr(C)]
+/// Identity-set key: the object itself (`IdentitySetStrategy.get_empty_dict`
+/// `{}`). Equality and the table hash are the object pointer, the same
+/// contract as [`crate::identitydict::IdentityKey`]. The insertion digest is
+/// `typedef.py default_identity_hash` of the object, recomputed by
+/// [`identity_set_digest`], not stored.
+#[repr(transparent)]
 #[derive(Clone, Copy)]
-pub struct IdentitySetKey {
-    pub obj: PyObjectRef,
-    pub hash: i64,
+pub struct IdentitySetKey(pub PyObjectRef);
+
+/// `typedef.py` `default_identity_hash`: `compute_identity_hash`, which `gc_identityhash` already
+/// mangles (MiniMark `identityhash`).
+#[inline]
+pub(crate) fn identity_set_digest(obj: PyObjectRef) -> i64 {
+    crate::gc_hook::gc_identityhash(obj as usize) as i64
 }
 
 impl std::hash::Hash for IdentitySetKey {
     #[inline]
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        crate::gc_hook::gc_identityhash(self.obj as usize).hash(state);
+        crate::gc_hook::gc_identityhash(self.0 as usize).hash(state);
     }
 }
 
 impl PartialEq for IdentitySetKey {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        std::ptr::eq(self.obj, other.obj)
+        std::ptr::eq(self.0, other.0)
     }
 }
 
@@ -871,22 +892,27 @@ impl Eq for IdentitySetKey {}
 
 impl crate::rordereddict::EntryDummy for IdentitySetKey {
     fn dummy() -> Self {
-        Self {
-            obj: std::ptr::null_mut(),
-            hash: 0,
-        }
+        Self(std::ptr::null_mut())
     }
 }
 
 impl crate::rordereddict::DirectCompare for IdentitySetKey {
     #[inline]
     fn direct_compare(&self, key: &Self) -> bool {
-        std::ptr::eq(self.obj, key.obj)
+        std::ptr::eq(self.0, key.0)
     }
 }
 
 impl crate::rordereddict::GcRefOffsets for IdentitySetKey {
-    const GC_REF_OFFSETS: &'static [usize] = &[std::mem::offset_of!(IdentitySetKey, obj)];
+    const GC_REF_OFFSETS: &'static [usize] = &[0];
+
+    fn gc_word(self) -> crate::pyobject::PyObjectRef {
+        self.0
+    }
+
+    fn with_gc_word(self, word: crate::pyobject::PyObjectRef) -> Self {
+        IdentitySetKey(word)
+    }
 }
 
 /// `setobject.py IdentitySetStrategy.get_empty_dict` — `{}` keyed by
@@ -903,7 +929,7 @@ pub static IDENTITY_SET_ENTRIES_GC_TYPE_ID_CELL: crate::lltype::TypeIdCell =
 
 /// Runtime-assigned GC type id for the [`IdentitySetStorage`] entries array.
 /// The registration traces the object pointer on [`IdentitySetKey`]
-/// (`IdentitySetKey::GC_REF_OFFSETS`). The insertion digest is not a pointer.
+/// (`IdentitySetKey::GC_REF_OFFSETS`).
 static IDENTITY_SET_ENTRIES_GC_TYPE_ID: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(0);
 
@@ -999,14 +1025,13 @@ pub trait AbstractUnwrappedSetStrategy: Sized {
     unsafe fn is_correct_type(&self, w_key: PyObjectRef) -> bool;
     /// `unwrap`.
     unsafe fn unwrap(&self, w_key: PyObjectRef) -> Self::Key;
-    /// `unwrap`, keeping `hash` when the key stores an insertion digest.
-    /// Int, bytes, and ascii ignore `hash`.
-    unsafe fn unwrap_with_hash(&self, w_key: PyObjectRef, hash: i64) -> Self::Key {
-        let _ = hash;
+    /// Ordinary add's unwrap. Defaults to [`Self::unwrap`].
+    unsafe fn unwrap_for_add(&self, w_key: PyObjectRef) -> Self::Key {
         unsafe { self.unwrap(w_key) }
     }
-    /// The key stores the `hash_w` digest from insertion.
-    /// Int, bytes, and ascii recompute; their digest is a function of the key.
+    /// True when [`Self::insertion_hash`] is the stored-hashes / iterkeys digest.
+    /// Identity uses `default_identity_hash`; int, bytes, and ascii recompute
+    /// via `hash_w`.
     fn stores_insertion_hash(&self) -> bool {
         false
     }
@@ -1014,11 +1039,6 @@ pub trait AbstractUnwrappedSetStrategy: Sized {
     fn insertion_hash(&self, key: &Self::Key) -> i64 {
         let _ = key;
         0
-    }
-    /// Put `hash` back on a key rebuilt from a pinned object.
-    fn key_with_insertion_hash(&self, key: Self::Key, hash: i64) -> Self::Key {
-        let _ = hash;
-        key
     }
     /// `wrap` (`newint` / `newbytes` / `newutf8`, or `IdentitySetStrategy.wrap`).
     unsafe fn wrap(&self, key: Self::Key) -> PyObjectRef;
@@ -1157,9 +1177,6 @@ struct KeySnap<K> {
     pins: Vec<usize>,
     /// Live `i64` keys, in slot order. Empty when [`key_is_gc_ref`] is set.
     plain: Vec<K>,
-    /// Insertion digests parallel to the live keys.
-    /// Empty unless [`AbstractUnwrappedSetStrategy::stores_insertion_hash`].
-    hashes: Vec<i64>,
     /// `RDict` probe-table length at the snapshot. Not a pointer.
     index_len: usize,
     nlive: usize,
@@ -1192,16 +1209,12 @@ unsafe fn snap_entries<S: AbstractUnwrappedSetStrategy>(
     let mut live = vec![false; n];
     let mut pins = Vec::new();
     let mut plain = Vec::new();
-    let mut hashes = Vec::new();
     for slot in 0..n {
         let set = unsafe { &*(crate::gc_roots::shadow_stack_get(set_slot) as *const W_SetObject) };
         let Some(key) = key_at_slot(strategy, set, slot) else {
             continue;
         };
         live[slot] = true;
-        if strategy.stores_insertion_hash() {
-            hashes.push(strategy.insertion_hash(&key));
-        }
         if strategy.key_is_gc_ref() {
             let idx = crate::gc_roots::shadow_stack_len();
             let _ = strategy.pin_key(key);
@@ -1219,7 +1232,6 @@ unsafe fn snap_entries<S: AbstractUnwrappedSetStrategy>(
         live,
         pins,
         plain,
-        hashes,
         index_len,
         nlive,
     }
@@ -1230,15 +1242,10 @@ unsafe fn snap_key<S: AbstractUnwrappedSetStrategy>(
     snap: &KeySnap<S::Key>,
     live_index: usize,
 ) -> S::Key {
-    let key = if strategy.key_is_gc_ref() {
+    if strategy.key_is_gc_ref() {
         strategy.key_from_pinned(crate::gc_roots::shadow_stack_get(snap.pins[live_index]))
     } else {
         snap.plain[live_index]
-    };
-    if strategy.stores_insertion_hash() {
-        strategy.key_with_insertion_hash(key, snap.hashes[live_index])
-    } else {
-        key
     }
 }
 
@@ -1293,6 +1300,8 @@ where
 }
 
 /// `W_BaseSetObject.switch_to_object_strategy` for an unwrapped set.
+/// The set is pinned in this function's own bracket, so the caller passes
+/// the object, not a slot index.
 ///
 /// `getdict_w` wraps each live key and `result[wrap(key)] = None` runs
 /// `hash_w` before `switch_to_object_strategy` assigns the object
@@ -1307,12 +1316,15 @@ where
 /// change, so the frozenset hash cache is left alone.
 unsafe fn unwrapped_switch_to_object<S>(
     strategy: &S,
-    set_slot: usize,
+    w_set: PyObjectRef,
 ) -> Result<(), crate::dictmultiobject::DictKeyError>
 where
     S: AbstractUnwrappedSetStrategy,
     (S::Key, ()): crate::rordereddict::GcEntriesType,
 {
+    let roots = crate::gc_roots::push_roots();
+    let set_slot = roots.base();
+    let _ = roots.pin_root(w_set);
     let snap = snap_entries(strategy, set_slot);
     let n = snap.live.len();
     let index_len = snap.index_len;
@@ -1372,35 +1384,63 @@ where
     Ok(())
 }
 
+/// `W_BaseSetObject.switch_to_object_strategy`. Dispatches on the set's
+/// current unwrapped strategy (`self.strategy.getdict_w(self)`) and installs
+/// the object strategy. Returns `0` on success and `1` when a key's
+/// `hash_w` raised (`DictKeyError`); the set then keeps its strategy.
+#[majit_macros::dont_look_inside]
+pub fn w_set_switch_to_object_strategy(w_set: PyObjectRef) -> i64 {
+    let kind = unsafe { (*(w_set as *const W_SetObject)).strategy.kind };
+    match on_unwrapped!(kind, strategy => unsafe {
+        unwrapped_switch_to_object(strategy, w_set)
+    }) {
+        Ok(()) => 0,
+        Err(_) => 1,
+    }
+}
+
+/// `space`-level call of [`w_set_switch_to_object_strategy`] as a `Result`.
+fn switch_to_object_strategy(
+    w_set: PyObjectRef,
+) -> Result<(), crate::dictmultiobject::DictKeyError> {
+    if w_set_switch_to_object_strategy(w_set) == 0 {
+        Ok(())
+    } else {
+        Err(crate::dictmultiobject::DictKeyError)
+    }
+}
+
 /// `AbstractUnwrappedSetStrategy.add`'s correct-type arm,
-/// `d[self.unwrap(w_key)] = None`, on the set pinned at `obj_slot`. The table
-/// insert may allocate (`ll_dict_setitem`), so the set is read back from its
-/// slot. A collector failure leaves the length unpublished.
+/// `d[self.unwrap(w_key)] = None`, on `w_set`, pinned in this function's own
+/// bracket. The table insert may allocate (`ll_dict_setitem`), so the set is
+/// read back from that bracket. A collector failure leaves the length unpublished;
+/// otherwise the length is republished from the table (PyPy's `W_SetObject.length` reads the table).
 unsafe fn unwrapped_store<S>(
     strategy: &S,
-    obj_slot: usize,
+    w_set: PyObjectRef,
     unwrapped: S::Key,
 ) -> Result<(), SetUpdateError>
 where
     S: AbstractUnwrappedSetStrategy,
     (S::Key, ()): crate::rordereddict::GcEntriesType,
 {
-    let inserted = {
-        let set =
-            unsafe { &mut *(crate::gc_roots::shadow_stack_get(obj_slot) as *mut W_SetObject) };
-        unsafe { (*strategy.storage_ptr(set)).insert(unwrapped, ()).is_none() }
-    };
+    let roots = crate::gc_roots::push_roots();
+    let base = roots.base();
+    let _ = roots.pin_root(w_set);
+    {
+        let set = unsafe { &mut *(roots.get(base) as *mut W_SetObject) };
+        let _ = unsafe { (*strategy.storage_ptr(set)).insert(unwrapped, ()) };
+    }
     if crate::gc_hook::gc_alloc_failed_pending() {
         return Err(SetUpdateError::Memory);
     }
-    if inserted {
-        publish_unwrapped_len(strategy, crate::gc_roots::shadow_stack_get(obj_slot));
-    }
+    publish_unwrapped_len(strategy, roots.get(base));
     Ok(())
 }
 
-/// `AbstractUnwrappedSetStrategy.add`.
-unsafe fn unwrapped_add<S>(
+/// Digest-owning `AbstractUnwrappedSetStrategy.add`. Caller already holds
+/// the set lock and the `space.hash_w` digest.
+unsafe fn unwrapped_add_hashed<S>(
     strategy: &S,
     w_set: PyObjectRef,
     key: crate::dictmultiobject::ObjectKey,
@@ -1417,16 +1457,56 @@ where
     let _ = crate::gc_roots::pin_root(key.0);
     let key_obj = crate::gc_roots::shadow_stack_get(key_slot);
     if unsafe { strategy.is_correct_type(key_obj) } {
-        let unwrapped = unsafe { strategy.unwrap_with_hash(key_obj, hash) };
-        unsafe { unwrapped_store(strategy, obj_slot, unwrapped)? };
+        let unwrapped = unsafe { strategy.unwrap(key_obj) };
+        unsafe {
+            unwrapped_store(
+                strategy,
+                crate::gc_roots::shadow_stack_get(obj_slot),
+                unwrapped,
+            )?
+        };
         return Ok(());
     }
-    // Wrong type: `switch_to_object_strategy`, then `w_set.add`.
+    // Wrong type: `switch_to_object_strategy`, then digest insertion.
     // `getdict_w` raises before the strategy word is published.
-    unwrapped_switch_to_object(strategy, obj_slot).map_err(SetUpdateError::Key)?;
-    let obj = crate::gc_roots::shadow_stack_get(obj_slot);
-    let key = crate::dictmultiobject::ObjectKey(crate::gc_roots::shadow_stack_get(key_slot));
-    unsafe { (*(obj as *const W_SetObject)).strategy.add(obj, key, hash) }
+    switch_to_object_strategy(crate::gc_roots::shadow_stack_get(obj_slot))
+        .map_err(SetUpdateError::Key)?;
+    set_insert_key_with_hash_unlocked(
+        crate::gc_roots::shadow_stack_get(obj_slot),
+        crate::dictmultiobject::ObjectKey(crate::gc_roots::shadow_stack_get(key_slot)),
+        hash,
+    )
+}
+
+/// `AbstractUnwrappedSetStrategy.add`. Correct-type unwrap/store before
+/// any generic hash (`setobject.py AbstractUnwrappedSetStrategy.add`).
+unsafe fn unwrapped_add<S>(
+    strategy: &S,
+    w_set: PyObjectRef,
+    w_key: PyObjectRef,
+) -> Result<(), SetUpdateError>
+where
+    S: AbstractUnwrappedSetStrategy,
+    (S::Key, ()): crate::rordereddict::GcEntriesType,
+{
+    let roots = crate::gc_roots::push_roots();
+    let base = roots.base();
+    let _ = roots.pin_root(w_set);
+    let _ = roots.pin_root(w_key);
+    if strategy.is_correct_type(roots.get(base + 1)) {
+        let key = strategy.unwrap_for_add(roots.get(base + 1));
+        unwrapped_store(strategy, roots.get(base), key)?;
+        return Ok(());
+    }
+    switch_to_object_strategy(roots.get(base)).map_err(SetUpdateError::Key)?;
+    let w_set = roots.get(base);
+    let status = (*(w_set as *const W_SetObject))
+        .strategy
+        .add(w_set, roots.get(base + 1));
+    match set_update_error_from_status(status) {
+        None => Ok(()),
+        Some(err) => Err(err),
+    }
 }
 
 /// `AbstractUnwrappedSetStrategy.has_key`.
@@ -1451,7 +1531,7 @@ where
         let set = unsafe { &*(crate::gc_roots::shadow_stack_get(obj_slot) as *const W_SetObject) };
         return Ok(unsafe { (*strategy.storage_ptr(set)).contains_key(&unwrapped) });
     }
-    unwrapped_switch_to_object(strategy, obj_slot)?;
+    switch_to_object_strategy(crate::gc_roots::shadow_stack_get(obj_slot))?;
     let obj = crate::gc_roots::shadow_stack_get(obj_slot);
     let key = crate::dictmultiobject::ObjectKey(crate::gc_roots::shadow_stack_get(key_slot));
     unsafe {
@@ -1513,7 +1593,7 @@ where
             true,
         ));
     }
-    unwrapped_switch_to_object(strategy, obj_slot)?;
+    switch_to_object_strategy(crate::gc_roots::shadow_stack_get(obj_slot))?;
     let obj = crate::gc_roots::shadow_stack_get(obj_slot);
     let key = crate::dictmultiobject::ObjectKey(crate::gc_roots::shadow_stack_get(key_slot));
     unsafe {
@@ -1544,7 +1624,7 @@ where
             (*strategy.storage_ptr(set)).contains_key(&unwrapped)
         }))
     } else {
-        unwrapped_switch_to_object(strategy, set_slot)?;
+        switch_to_object_strategy(crate::gc_roots::shadow_stack_get(set_slot))?;
         Ok(None)
     }
 }
@@ -1564,7 +1644,7 @@ where
         unwrapped_delete(strategy, obj, key.0, false);
         Ok(Some(()))
     } else {
-        unwrapped_switch_to_object(strategy, set_slot)?;
+        switch_to_object_strategy(crate::gc_roots::shadow_stack_get(set_slot))?;
         Ok(None)
     }
 }
@@ -1648,7 +1728,7 @@ where
 /// One `iterkeys_with_hash` step.
 ///
 /// Int, bytes, and ascii take the digest from `hash_w` of `wrap(key)`.
-/// An identity key already stores that digest, so this does not call `hash_w`.
+/// Identity uses [`identity_set_digest`], so this does not call `hash_w`.
 unsafe fn unwrapped_key_object<S>(
     strategy: &S,
     w_set: PyObjectRef,
@@ -1723,26 +1803,22 @@ where
         }
         keys
     };
-    let (grew, failed) = {
+    let failed = {
         let dst = crate::gc_roots::shadow_stack_get(dst_slot);
         let storage = unsafe { &mut *strategy.storage_ptr(&*(dst as *mut W_SetObject)) };
-        let mut grew = false;
         let mut failed = false;
         for key in keys {
-            let fresh = storage.insert(key, ()).is_none();
+            storage.insert(key, ());
             if crate::gc_hook::gc_alloc_failed_pending() {
                 failed = true;
                 break;
             }
-            if fresh {
-                grew = true;
-            }
         }
-        (grew, failed)
+        failed
     };
-    if grew {
-        publish_unwrapped_len(strategy, crate::gc_roots::shadow_stack_get(dst_slot));
-    }
+    // `AbstractUnwrappedSetStrategy.length` reads the storage, so insertions
+    // made before an allocation failure stay counted.
+    publish_unwrapped_len(strategy, crate::gc_roots::shadow_stack_get(dst_slot));
     if failed {
         return Err(SetUpdateError::Memory);
     }
@@ -1895,7 +1971,8 @@ where
     }
     // A different strategy switches to object and retries. The kind is read
     // again because `switch_to_object_strategy` can run user code.
-    unwrapped_switch_to_object(strategy, dst_slot).map_err(SetUpdateError::Key)?;
+    switch_to_object_strategy(crate::gc_roots::shadow_stack_get(dst_slot))
+        .map_err(SetUpdateError::Key)?;
     update_object_from_other(dst_slot, src_slot)
 }
 
@@ -2218,31 +2295,21 @@ impl AbstractUnwrappedSetStrategy for IdentitySetStrategy {
     unsafe fn is_correct_type(&self, w_key: PyObjectRef) -> bool {
         crate::dictmultiobject::key_compares_by_identity(w_key)
     }
-    /// `IdentitySetStrategy.unwrap` — the object itself. Lookup keys do not
-    /// carry a digest; [`Self::unwrap_with_hash`] is what `add` stores.
+    /// `IdentitySetStrategy.unwrap` — the object itself
+    /// (`IdentitySetStrategy.get_empty_dict` `{}`).
     unsafe fn unwrap(&self, w_key: PyObjectRef) -> Self::Key {
-        IdentitySetKey {
-            obj: w_key,
-            hash: 0,
-        }
-    }
-    unsafe fn unwrap_with_hash(&self, w_key: PyObjectRef, hash: i64) -> Self::Key {
-        IdentitySetKey { obj: w_key, hash }
+        IdentitySetKey(w_key)
     }
     fn stores_insertion_hash(&self) -> bool {
         true
     }
-    fn insertion_hash(&self, key: &Self::Key) -> i64 {
-        key.hash
-    }
-    fn key_with_insertion_hash(&self, mut key: Self::Key, hash: i64) -> Self::Key {
-        key.hash = hash;
-        key
+    fn insertion_hash(&self, ident: &Self::Key) -> i64 {
+        identity_set_digest(ident.0)
     }
     /// `IdentitySetStrategy.wrap`. `IdentityIteratorImplementation.next_entry`
     /// returns `w_key`.
-    unsafe fn wrap(&self, key: Self::Key) -> PyObjectRef {
-        key.obj
+    unsafe fn wrap(&self, ident: Self::Key) -> PyObjectRef {
+        ident.0
     }
     fn may_contain_equal_elements(&self, other: SetStrategyKind) -> bool {
         // `IdentitySetStrategy.may_contain_equal_elements`.
@@ -2257,21 +2324,15 @@ impl AbstractUnwrappedSetStrategy for IdentitySetStrategy {
     fn key_is_gc_ref(&self) -> bool {
         true
     }
-    fn pin_key(&self, key: Self::Key) -> Self::Key {
-        IdentitySetKey {
-            obj: crate::gc_roots::pin_root(key.obj),
-            hash: key.hash,
-        }
+    fn pin_key(&self, ident: Self::Key) -> Self::Key {
+        IdentitySetKey(crate::gc_roots::pin_root(ident.0))
     }
     fn key_from_pinned(&self, pinned: PyObjectRef) -> Self::Key {
-        IdentitySetKey {
-            obj: pinned,
-            hash: 0,
-        }
+        IdentitySetKey(pinned)
     }
     unsafe fn trace_key(&self, key: &Self::Key, visitor: &mut dyn FnMut(*mut PyObjectRef)) {
         let key_ptr = key as *const Self::Key as *mut Self::Key;
-        visitor(std::ptr::addr_of_mut!((*key_ptr).obj));
+        visitor(std::ptr::addr_of_mut!((*key_ptr).0));
     }
 }
 
@@ -2283,122 +2344,130 @@ crate::register_dyn_impl_vtable!(
     IdentitySetStrategy,
     SetStrategy
 );
-impl<S> SetStrategy for S
-where
-    S: AbstractUnwrappedSetStrategy,
-    (S::Key, ()): crate::rordereddict::GcEntriesType,
-{
-    fn strategy_kind(&self) -> SetStrategyKind {
-        self.kind()
-    }
+// `setobject.py` gives each concrete `AbstractUnwrappedSetStrategy` class
+// its own inherited method copies. Expand the shared body into one concrete
+// `SetStrategy` impl per strategy so each method is a distinct PBC family
+// member (`rpbc.py MethodsPBCRepr`).
+macro_rules! impl_unwrapped_set_strategy {
+    ($strategy:ty) => {
+        impl SetStrategy for $strategy {
+            fn strategy_kind(&self) -> SetStrategyKind {
+                self.kind()
+            }
 
-    fn get_empty_storage(&self) -> GCREF {
-        AbstractUnwrappedSetStrategy::get_empty_storage(self)
-    }
+            fn get_empty_storage(&self) -> GCREF {
+                AbstractUnwrappedSetStrategy::get_empty_storage(self)
+            }
 
-    unsafe fn length(&self, w_set: PyObjectRef) -> usize {
-        unsafe { (*(w_set as *const W_SetObject)).len_relaxed() }
-    }
+            unsafe fn length(&self, w_set: PyObjectRef) -> usize {
+                unsafe { (*(w_set as *const W_SetObject)).len_relaxed() }
+            }
 
-    unsafe fn add(
-        &self,
-        w_set: PyObjectRef,
-        key: crate::dictmultiobject::ObjectKey,
-        hash: i64,
-    ) -> Result<(), SetUpdateError> {
-        unwrapped_add(self, w_set, key, hash)
-    }
+            unsafe fn add(&self, w_set: PyObjectRef, w_key: PyObjectRef) -> i64 {
+                set_add_status(unwrapped_add(self, w_set, w_key))
+            }
 
-    unsafe fn remove(
-        &self,
-        w_set: PyObjectRef,
-        key: crate::dictmultiobject::ObjectKey,
-        hash: i64,
-    ) -> Result<bool, crate::dictmultiobject::DictKeyError> {
-        unwrapped_remove(self, w_set, key, hash)
-    }
+            unsafe fn remove(
+                &self,
+                w_set: PyObjectRef,
+                key: crate::dictmultiobject::ObjectKey,
+                hash: i64,
+            ) -> Result<bool, crate::dictmultiobject::DictKeyError> {
+                unwrapped_remove(self, w_set, key, hash)
+            }
 
-    unsafe fn has_key(
-        &self,
-        w_set: PyObjectRef,
-        key: crate::dictmultiobject::ObjectKey,
-        hash: i64,
-    ) -> Result<bool, crate::dictmultiobject::DictKeyError> {
-        unwrapped_has_key(self, w_set, key, hash)
-    }
+            unsafe fn has_key(
+                &self,
+                w_set: PyObjectRef,
+                key: crate::dictmultiobject::ObjectKey,
+                hash: i64,
+            ) -> Result<bool, crate::dictmultiobject::DictKeyError> {
+                unwrapped_has_key(self, w_set, key, hash)
+            }
 
-    unsafe fn clear(&self, w_set: PyObjectRef) {
-        // `AbstractUnwrappedSetStrategy.clear` → `switch_to_empty_strategy`.
-        unsafe { switch_to_empty_strategy(w_set) };
-    }
+            unsafe fn clear(&self, w_set: PyObjectRef) {
+                // `AbstractUnwrappedSetStrategy.clear` → `switch_to_empty_strategy`.
+                unsafe { switch_to_empty_strategy(w_set) };
+            }
 
-    unsafe fn popitem(&self, w_set: PyObjectRef) -> Option<PyObjectRef> {
-        unwrapped_popitem(self, w_set)
-    }
+            unsafe fn popitem(&self, w_set: PyObjectRef) -> Option<PyObjectRef> {
+                unwrapped_popitem(self, w_set)
+            }
 
-    unsafe fn get_storage_copy(&self, src: PyObjectRef, dst: PyObjectRef) {
-        unwrapped_copy_storage(self, src, dst);
-    }
+            unsafe fn get_storage_copy(&self, src: PyObjectRef, dst: PyObjectRef) {
+                unwrapped_copy_storage(self, src, dst);
+            }
 
-    unsafe fn getkeys(&self, w_set: PyObjectRef) -> Vec<PyObjectRef> {
-        unwrapped_getkeys(self, w_set)
-    }
+            unsafe fn getkeys(&self, w_set: PyObjectRef) -> Vec<PyObjectRef> {
+                unwrapped_getkeys(self, w_set)
+            }
 
-    unsafe fn next_slot(&self, w_set: PyObjectRef, from: usize) -> isize {
-        let set = unsafe { &*(w_set as *const W_SetObject) };
-        unsafe { self.storage_next_slot(set, from) }
-    }
+            unsafe fn next_slot(&self, w_set: PyObjectRef, from: usize) -> isize {
+                let set = unsafe { &*(w_set as *const W_SetObject) };
+                unsafe { self.storage_next_slot(set, from) }
+            }
 
-    unsafe fn key_at(&self, w_set: PyObjectRef, slot: usize) -> PyObjectRef {
-        match unwrapped_key_object(self, w_set, slot) {
-            Some((key, _)) => key.0,
-            None => PY_NULL,
+            unsafe fn key_at(&self, w_set: PyObjectRef, slot: usize) -> PyObjectRef {
+                match unwrapped_key_object(self, w_set, slot) {
+                    Some((key, _)) => key.0,
+                    None => PY_NULL,
+                }
+            }
+
+            unsafe fn num_ever_used_items(&self, w_set: PyObjectRef) -> usize {
+                let set = unsafe { &*(w_set as *const W_SetObject) };
+                unsafe { (*self.storage_ptr(set)).entry_slots() }
+            }
+
+            unsafe fn iterkey_at(&self, w_set: PyObjectRef, index: usize) -> *mut PyObject {
+                match unwrapped_key_object(self, w_set, index) {
+                    Some((key, _)) => key.0,
+                    None => std::ptr::null_mut(),
+                }
+            }
+
+            unsafe fn iterkey_hash_at(&self, w_set: PyObjectRef, index: usize) -> i64 {
+                match unwrapped_key_object(self, w_set, index) {
+                    Some((_, hash)) => hash,
+                    None => 0,
+                }
+            }
+
+            unsafe fn stored_hashes(&self, w_set: PyObjectRef) -> Vec<i64> {
+                unwrapped_stored_hashes(self, w_set)
+            }
+
+            unsafe fn update(
+                &self,
+                w_set: PyObjectRef,
+                w_other: PyObjectRef,
+            ) -> Result<(), SetUpdateError> {
+                unwrapped_update(self, w_set, w_other)
+            }
+
+            unsafe fn difference_update(
+                &self,
+                w_set: PyObjectRef,
+                w_other: PyObjectRef,
+            ) -> Result<(), SetUpdateError> {
+                unwrapped_difference_update(self, w_set, w_other)
+            }
+
+            unsafe fn walk_gc_refs(
+                &self,
+                w_set: PyObjectRef,
+                visitor: &mut dyn FnMut(*mut PyObjectRef),
+            ) {
+                unwrapped_walk_gc_refs(self, w_set, visitor);
+            }
         }
-    }
-
-    unsafe fn num_ever_used_items(&self, w_set: PyObjectRef) -> usize {
-        let set = unsafe { &*(w_set as *const W_SetObject) };
-        unsafe { self.storage_entry_slots(set) }
-    }
-
-    unsafe fn iterkey_at(&self, w_set: PyObjectRef, index: usize) -> *mut PyObject {
-        match unwrapped_key_object(self, w_set, index) {
-            Some((key, _)) => key.0,
-            None => std::ptr::null_mut(),
-        }
-    }
-
-    unsafe fn iterkey_hash_at(&self, w_set: PyObjectRef, index: usize) -> i64 {
-        match unwrapped_key_object(self, w_set, index) {
-            Some((_, hash)) => hash,
-            None => 0,
-        }
-    }
-
-    unsafe fn stored_hashes(&self, w_set: PyObjectRef) -> Vec<i64> {
-        unwrapped_stored_hashes(self, w_set)
-    }
-
-    unsafe fn update(
-        &self,
-        w_set: PyObjectRef,
-        w_other: PyObjectRef,
-    ) -> Result<(), SetUpdateError> {
-        unwrapped_update(self, w_set, w_other)
-    }
-
-    unsafe fn difference_update(
-        &self,
-        w_set: PyObjectRef,
-        w_other: PyObjectRef,
-    ) -> Result<(), SetUpdateError> {
-        unwrapped_difference_update(self, w_set, w_other)
-    }
-
-    unsafe fn walk_gc_refs(&self, w_set: PyObjectRef, visitor: &mut dyn FnMut(*mut PyObjectRef)) {
-        unwrapped_walk_gc_refs(self, w_set, visitor);
-    }
+    };
 }
+
+impl_unwrapped_set_strategy!(IntegerSetStrategy);
+impl_unwrapped_set_strategy!(BytesSetStrategy);
+impl_unwrapped_set_strategy!(AsciiSetStrategy);
+impl_unwrapped_set_strategy!(IdentitySetStrategy);
 
 /// Remove the entry occupying `slot` in O(1).
 ///
@@ -2440,12 +2509,22 @@ static SET_LOCKS: crate::objlock::LockFamily = crate::objlock::LockFamily::new()
 
 type SetGuard = crate::objlock::ObjectLockGuard;
 
-/// Acquire a set's stripe without letting a contending mutator prevent a GC
-/// stop-the-world. Only the acquire is opaque; the guarded set operation stays
-/// visible to source translation, matching listobject/dictmultiobject.
-#[majit_macros::dont_look_inside]
+/// PyPy runs every set operation under the GIL and has no per-set lock
+/// (`pypy/objspace/std/setobject.py`). `gil.py` `GILThreadLocals.gil_ready`
+/// (`_immutable_fields_ = ['gil_ready?']`) stays 0 until `setup_threads`, so
+/// while the process has no other thread the guard holds the zero word and
+/// its release does nothing: a traced body records no lock call. Publication
+/// fails the guard on the folded zero; the retrace calls
+/// [`w_set_lock_acquire`], whose stripe restores the indivisible operation
+/// boundary the GIL supplies. Same shape as `listobject::w_list_lock`.
 unsafe fn w_set_lock(obj: PyObjectRef) -> SetGuard {
-    crate::objlock::ObjectLockGuard::from_word(w_set_lock_acquire(obj))
+    let ready = crate::gil_ready::gil_ready_word();
+    let lock = if ready != 0 {
+        w_set_lock_acquire(obj)
+    } else {
+        0
+    };
+    crate::objlock::ObjectLockGuard::from_word(lock)
 }
 
 /// [`w_set_lock`] for the residual-call ABI: the guard's lock word.
@@ -2512,37 +2591,6 @@ fn try_w_set_lock(obj: PyObjectRef) -> Option<SetGuard> {
         .map(|lock| unsafe { crate::objlock::ObjectLockGuard::from_word(lock) })
 }
 
-/// Whether `value` is a plain int [`IntegerSetStrategy`] already stores.
-///
-/// [`AbstractUnwrappedSetStrategy::add`] inserts when the key is the wrong
-/// type or absent. This answers the other half: `is_plain_int1` holds and
-/// `contains_key` finds the unwrapped int. It does not hash, pin, allocate,
-/// or wait on the stripe. A contended lock, a non-int, or any other strategy
-/// answers false so the caller runs the real add.
-#[majit_macros::dont_look_inside]
-pub fn plain_int_already_in_int_set(set: PyObjectRef, value: PyObjectRef) -> bool {
-    if set.is_null() || value.is_null() {
-        return false;
-    }
-    unsafe {
-        if !is_set(set) || !crate::listobject::is_plain_int1(value) {
-            return false;
-        }
-        let n = crate::listobject::plain_int_w(value);
-        let Some(_guard) = try_w_set_lock(set) else {
-            return false;
-        };
-        let (kind, storage) = {
-            let set_obj = &*(set as *const W_SetObject);
-            (set_obj.strategy.kind, set_obj.sstorage)
-        };
-        if kind != SetStrategyKind::Int || storage.is_null() {
-            return false;
-        }
-        (*(storage as *const IntSetStorage)).contains_key(&n)
-    }
-}
-
 /// `IntegerSetStrategy.has_key` for a key that `is_correct_type`:
 /// `self.unwrap(w_key) in self.unerase(w_set.sstorage)`. The int-keyed lookup
 /// runs no `__hash__` or `__eq__`, so this cannot raise or force.
@@ -2564,52 +2612,6 @@ pub extern "C" fn jit_int_set_has_key(set: PyObjectRef, key: i64) -> i64 {
             return -1;
         }
         i64::from((*(set_obj.sstorage as *const IntSetStorage)).contains_key(&key))
-    }
-}
-
-/// `ll_dict_setitem` allocation failure from [`jit_int_set_add`]. `0` stores
-/// the key (including a duplicate); `-1` falls back to `strategy.add`.
-pub const JIT_INT_SET_ADD_MEMORY: i64 = -3;
-
-/// `IntegerSetStrategy.add` for a key that `is_correct_type`:
-/// `self.unerase(w_set.sstorage)[self.unwrap(w_key)] = None`. On an empty set
-/// this is `EmptySetStrategy.add`'s `is_plain_int1` arm first: the set
-/// switches to `IntegerSetStrategy` with its empty storage, then `w_set.add`
-/// takes the same store. The int-keyed store runs no `__hash__` or `__eq__`.
-///
-/// Answers `0` once the key is stored. `-1` means the set holds neither
-/// `EmptySetStrategy` nor `IntegerSetStrategy`, or its stripe is contended;
-/// the caller then takes `strategy.add` with the wrapped key.
-/// [`JIT_INT_SET_ADD_MEMORY`] is table allocation failure.
-#[majit_macros::dont_look_inside]
-pub extern "C" fn jit_int_set_add(set: PyObjectRef, key: i64) -> i64 {
-    unsafe {
-        let Some(_guard) = try_w_set_lock(set) else {
-            return -1;
-        };
-        let (kind, storage) = {
-            let set_obj = &*(set as *const W_SetObject);
-            (set_obj.strategy.kind, set_obj.sstorage)
-        };
-        match kind {
-            SetStrategyKind::Empty => {}
-            SetStrategyKind::Int if !storage.is_null() => {}
-            _ => return -1,
-        }
-        let _roots = crate::gc_roots::push_roots();
-        let obj_slot = crate::gc_roots::shadow_stack_len();
-        let _ = crate::gc_roots::pin_root(set);
-        if kind == SetStrategyKind::Empty {
-            switch_empty_to(
-                &INTEGER_SET_STRATEGY,
-                crate::gc_roots::shadow_stack_get(obj_slot),
-            );
-        }
-        match unwrapped_store(&INTEGER_SET_STRATEGY, obj_slot, key) {
-            Ok(()) => 0,
-            Err(SetUpdateError::Memory) => JIT_INT_SET_ADD_MEMORY,
-            Err(_) => -1,
-        }
     }
 }
 
@@ -2816,9 +2818,6 @@ fn set_write_barrier(obj: PyObjectRef) {
         return;
     }
     let set = unsafe { &*(obj as *const W_SetObject) };
-    // Storage replacement is a membership change for every strategy,
-    // including an integer set whose kind returns below.
-    set.bump_content_gen();
     // `EmptySetStrategy.get_empty_storage` is null. Kind and storage are
     // read together; an empty set has nothing to remember.
     if set.strategy.kind != SetStrategyKind::Object {
@@ -2848,12 +2847,49 @@ unsafe fn switch_to_empty_strategy(obj: PyObjectRef) {
     set_write_barrier(obj);
 }
 
-/// `setobject.py EmptySetStrategy.add` — install `ObjectSetStrategy` and
-/// its empty storage, then the caller performs the add. A plain int,
-/// an exact `bytes`, an exact ASCII `str`, and a key whose type
+/// `setobject.py EmptySetStrategy.add` — select storage/strategy for `w_key`.
+/// A plain int, an exact `bytes`, an exact ASCII `str`, and a key whose type
 /// `W_TypeObject.compares_by_identity` holds take [`switch_empty_to`]
 /// with `IntegerSetStrategy`, `BytesSetStrategy`, `AsciiSetStrategy`, or
-/// `IdentitySetStrategy`.
+/// `IdentitySetStrategy`; else [`switch_empty_to_object_strategy`].
+///
+/// # Safety
+/// `w_set` must point at a valid `W_SetObject` whose strategy is
+/// `EmptySetStrategy`. Caller holds `w_set_lock`.
+unsafe fn switch_empty_for_key(w_set: PyObjectRef, w_key: PyObjectRef) {
+    let _roots = crate::gc_roots::push_roots();
+    let obj_slot = crate::gc_roots::shadow_stack_len();
+    let _ = crate::gc_roots::pin_root(w_set);
+    let key_slot = crate::gc_roots::shadow_stack_len();
+    let _ = crate::gc_roots::pin_root(w_key);
+    let key_obj = crate::gc_roots::shadow_stack_get(key_slot);
+    if crate::listobject::is_plain_int1(key_obj) {
+        switch_empty_to(
+            &INTEGER_SET_STRATEGY,
+            crate::gc_roots::shadow_stack_get(obj_slot),
+        );
+    } else if is_exact_bytes_object(key_obj) {
+        switch_empty_to(
+            &BYTES_SET_STRATEGY,
+            crate::gc_roots::shadow_stack_get(obj_slot),
+        );
+    } else if is_exact_ascii_str(key_obj) {
+        switch_empty_to(
+            &ASCII_SET_STRATEGY,
+            crate::gc_roots::shadow_stack_get(obj_slot),
+        );
+    } else if IDENTITY_SET_STRATEGY.is_correct_type(key_obj) {
+        switch_empty_to(
+            &IDENTITY_SET_STRATEGY,
+            crate::gc_roots::shadow_stack_get(obj_slot),
+        );
+    } else {
+        switch_empty_to_object_strategy(crate::gc_roots::shadow_stack_get(obj_slot));
+    }
+}
+
+/// `setobject.py EmptySetStrategy.add` — install `ObjectSetStrategy` and
+/// its empty storage, then the caller performs the add.
 ///
 /// Storage is published before the kind, so the word is never
 /// `ObjectSetStrategy` over null. `try_gc_alloc_stable_raw` does not collect;
@@ -2938,16 +2974,6 @@ fn set_items_write_barrier(items: *mut SetItemsStorage) {
     unsafe { (*items).barrier_entries() };
 }
 
-/// Process-wide source of [`W_SetObject::set_id`].
-///
-/// A `static` atomic has no llop, so the bump stays residual and the id is
-/// not a traced constant.
-#[majit_macros::dont_look_inside]
-pub fn fresh_set_id() -> usize {
-    static NEXT_SET_ID: AtomicUsize = AtomicUsize::new(1);
-    NEXT_SET_ID.fetch_add(1, Ordering::Relaxed)
-}
-
 /// Allocate an empty `set`: `objspace.py newset` →
 /// `W_SetObject(space, None)` → `set_strategy_and_setdata(space, w_set,
 /// None)`, the [`crate::dictmultiobject::newdict_empty`] twin.
@@ -2969,8 +2995,6 @@ pub fn w_set_new() -> PyObjectRef {
         strategy: empty_set_strategy_ref(),
         len: crate::object_array::length_cell(0),
         hash: -1,
-        set_id: fresh_set_id(),
-        content_gen: crate::object_array::length_cell(0),
         lifeline: PY_NULL,
     }) as PyObjectRef
 }
@@ -3005,8 +3029,6 @@ fn alloc_set_object(set_type: &'static PyType) -> PyObjectRef {
         strategy: empty_set_strategy_ref(),
         len: crate::object_array::length_cell(0),
         hash: -1,
-        set_id: fresh_set_id(),
-        content_gen: crate::object_array::length_cell(0),
         lifeline: PY_NULL,
     };
     if !raw.is_null() {
@@ -3053,8 +3075,6 @@ pub fn w_set_user_new_empty(w_class: PyObjectRef, frozen: bool) -> PyObjectRef {
             strategy: empty_set_strategy_ref(),
             len: crate::object_array::length_cell(0),
             hash: -1,
-            set_id: fresh_set_id(),
-            content_gen: crate::object_array::length_cell(0),
             lifeline: PY_NULL,
         },
         map: std::ptr::null(),
@@ -3078,8 +3098,8 @@ pub fn w_set_user_new_empty(w_class: PyObjectRef, frozen: bool) -> PyObjectRef {
 /// Allocate a populated set-like from a slice of elements (deduped).
 ///
 /// A `&[PyObjectRef]` is not a root area, so the caller's words go stale at
-/// the first insert: `w_set_add` hashes with `space.hash_w`, a collection
-/// point that may run a user `__hash__`, and the set's own table can grow.
+/// the first insert: ordinary add may hash an object-strategy element, switch
+/// storage, or grow the table.
 /// The whole slice is therefore published as one livevar set before the
 /// constructor allocates, and both the set and each element are read back
 /// out of their slots per insert.
@@ -3107,15 +3127,34 @@ pub fn w_frozenset_from_items(items: &[PyObjectRef]) -> PyObjectRef {
 
 /// Insert an element. No-op when already present.
 ///
+/// Legacy infallible API: errors from hashing or equality are ignored.
+/// Python-exposed checked add paths call [`w_set_add_checked`].
+///
 /// # Safety
 /// `obj` must point to a valid `W_SetObject`.
 pub unsafe fn w_set_add(obj: PyObjectRef, item: PyObjectRef) {
-    let _roots = crate::gc_roots::push_roots();
-    let obj_slot = crate::gc_roots::pin_roots(&[obj, item]);
-    let item_slot = obj_slot + 1;
-    let (key, hash) =
-        crate::dictmultiobject::object_key_for(crate::gc_roots::shadow_stack_get(item_slot));
-    let _ = w_set_insert_key_checked(crate::gc_roots::shadow_stack_get(obj_slot), key, hash);
+    let _ = w_set_add_checked(obj, item);
+}
+
+/// Ordinary checked add: `W_BaseSetObject.add` → `self.strategy.add(self, w_key)`.
+///
+/// Roots before [`w_set_lock`]: contended acquisition parks at a GC safepoint.
+/// The strategy is read only after acquire and reload. Caller-visible hash
+/// of the incoming element happens only inside `ObjectSetStrategy.add`.
+/// Returns [`SET_ADD_OK`] or a negative [`SetUpdateError`] code.
+///
+/// # Safety
+/// `obj` must point to a valid `W_SetObject`.
+pub unsafe fn w_set_add_checked(obj: PyObjectRef, item: PyObjectRef) -> i64 {
+    let roots = crate::gc_roots::push_roots();
+    let base = roots.base();
+    let _ = roots.pin_root(obj);
+    let _ = roots.pin_root(item);
+    let _set_guard = w_set_lock(roots.get(base));
+    let obj = roots.get(base);
+    (*(obj as *const W_SetObject))
+        .strategy
+        .add(obj, roots.get(base + 1))
 }
 
 /// Insert an element keyed on a `space.hash_w` digest the caller already
@@ -3258,19 +3297,55 @@ pub unsafe fn w_set_insert_key_checked(
     hash: i64,
 ) -> Result<(), SetUpdateError> {
     let mut key_obj = key.0;
-    // `W_BaseSetObject.add` → `self.strategy.add(self, w_key)`.
-    crate::with_objlock!(w_set_lock_acquire; obj, key_obj => (*(obj as *const W_SetObject))
-        .strategy
-        .add(obj, crate::dictmultiobject::ObjectKey(key_obj), hash))
+    crate::with_objlock!(w_set_lock_acquire; obj, key_obj => set_insert_key_with_hash_unlocked(
+        obj,
+        crate::dictmultiobject::ObjectKey(key_obj),
+        hash,
+    ))
+}
+
+/// Storage insert for a caller that already owns the digest. Caller holds
+/// the set lock.
+unsafe fn set_insert_key_with_hash_unlocked(
+    obj: PyObjectRef,
+    key: crate::dictmultiobject::ObjectKey,
+    hash: i64,
+) -> Result<(), SetUpdateError> {
+    let roots = crate::gc_roots::push_roots();
+    let base = roots.base();
+    let _ = roots.pin_root(obj);
+    let _ = roots.pin_root(key.0);
+    let obj = roots.get(base);
+    let kind = (*(obj as *const W_SetObject)).strategy.kind;
+    match kind {
+        SetStrategyKind::Empty => {
+            switch_empty_for_key(roots.get(base), roots.get(base + 1));
+            set_insert_key_with_hash_unlocked(
+                roots.get(base),
+                crate::dictmultiobject::ObjectKey(roots.get(base + 1)),
+                hash,
+            )
+        }
+        SetStrategyKind::Object => w_set_insert_key_reentrant(
+            roots.get(base),
+            crate::dictmultiobject::ObjectKey(roots.get(base + 1)),
+            hash,
+        ),
+        _ => on_unwrapped!(kind, strategy => unwrapped_add_hashed(
+            strategy,
+            roots.get(base),
+            crate::dictmultiobject::ObjectKey(roots.get(base + 1)),
+            hash,
+        )),
+    }
 }
 
 /// Explicit `Result` shell the trace field-reads. `__discriminant` is an
 /// `i64` at byte 0 (`0` = `Ok`, `1` = `Err`) and `__pos_0` is one word at
 /// byte 8.
 ///
-/// `Ok(())` and `Ok(false)` share the zero payload. `Ok(true)` stores 1.
-/// `Err(DictKeyError)` stores the address of one static unit. `SetUpdateError`
-/// is its `u8` tag (`Key` = 0, `ChangedSize` = 1, `Memory` = 2).
+/// `Ok(false)` stores a zero payload. `Ok(true)` stores 1.
+/// `Err(DictKeyError)` stores the address of one static unit.
 #[repr(C)]
 struct StrategyResultShell {
     discriminant: i64,
@@ -3308,31 +3383,9 @@ static STRATEGY_RESULT_ERR_DICT_KEY: DictKeyResultShell = DictKeyResultShell {
     discriminant: 1,
     payload: &DICT_KEY_ERROR_UNIT,
 };
-static STRATEGY_RESULT_ERR_KEY: StrategyResultShell = StrategyResultShell {
-    discriminant: 1,
-    payload: 0,
-};
-static STRATEGY_RESULT_ERR_CHANGED_SIZE: StrategyResultShell = StrategyResultShell {
-    discriminant: 1,
-    payload: 1,
-};
-static STRATEGY_RESULT_ERR_MEMORY: StrategyResultShell = StrategyResultShell {
-    discriminant: 1,
-    payload: 2,
-};
 
 fn strategy_result_ptr<T>(shell: &'static T) -> crate::gc_hook::GCREF {
     std::ptr::from_ref(shell) as crate::gc_hook::GCREF
-}
-
-fn set_strategy_add_shell(result: Result<(), SetUpdateError>) -> crate::gc_hook::GCREF {
-    let shell = match result {
-        Ok(()) => &STRATEGY_RESULT_OK_ZERO,
-        Err(SetUpdateError::Key(_)) => &STRATEGY_RESULT_ERR_KEY,
-        Err(SetUpdateError::ChangedSize) => &STRATEGY_RESULT_ERR_CHANGED_SIZE,
-        Err(SetUpdateError::Memory) => &STRATEGY_RESULT_ERR_MEMORY,
-    };
-    strategy_result_ptr(shell)
 }
 
 fn set_strategy_bool_shell(
@@ -3345,41 +3398,10 @@ fn set_strategy_bool_shell(
     }
 }
 
-/// Residual word ABI for `SetStrategy::add`.
-///
-/// The traced call passes `(w_set, ObjectKey, hash)`. `&self` on the ZST
-/// strategy is void in the flow graph. `ObjectKey` is one pointer
-/// (`rordereddict.py get_ll_dict` DICTKEY = OBJECTPTR); the digest lives in
-/// `Entry.f_hash` (`ll_hash_from_cache`) and is the third residual word.
-///
-/// The method returns a `Result` ADT (`setobject.py SetStrategy.add`); the
-/// interned shell is that residual word, `llmemory.GCREF`.
-///
-/// `ptr::read` copies `ObjectKey.obj` off the residual argument. `add` may
-/// collect (`EmptySetStrategy.add` switches storage; `ll_dict_grow` reallocates
-/// entries), so both words are published before that call — the same livevars
-/// `EmptySetStrategy.add` / `AbstractUnwrappedSetStrategy.add` pin.
-#[majit_macros::dont_look_inside]
-pub extern "C" fn set_strategy_add_key_ptr(
-    w_set: PyObjectRef,
-    key: crate::dictmultiobject::ObjectKey,
-    hash: i64,
-) -> crate::gc_hook::GCREF {
-    let _roots = crate::gc_roots::push_roots();
-    let obj_slot = crate::gc_roots::pin_roots(&[w_set, key.0]);
-    let key_slot = obj_slot + 1;
-    let w_set = crate::gc_roots::shadow_stack_get(obj_slot);
-    let key = crate::dictmultiobject::ObjectKey(crate::gc_roots::shadow_stack_get(key_slot));
-    let result = unsafe {
-        (*(w_set as *const W_SetObject))
-            .strategy
-            .add(w_set, key, hash)
-    };
-    set_strategy_add_shell(result)
-}
-
-/// Residual word ABI for `SetStrategy::remove`. Same argument words as
-/// [`set_strategy_add_key_ptr`].
+/// Residual word ABI for `SetStrategy::remove`. The traced call passes
+/// `(w_set, ObjectKey, hash)` (one-pointer `ObjectKey`,
+/// `rordereddict.py get_ll_dict` DICTKEY = OBJECTPTR; digest = third residual
+/// word).
 #[majit_macros::dont_look_inside]
 pub extern "C" fn set_strategy_remove_key_ptr(
     w_set: PyObjectRef,
@@ -3394,8 +3416,10 @@ pub extern "C" fn set_strategy_remove_key_ptr(
     set_strategy_bool_shell(result)
 }
 
-/// Residual word ABI for `SetStrategy::has_key`. Same argument words as
-/// [`set_strategy_add_key_ptr`].
+/// Residual word ABI for `SetStrategy::has_key`. The traced call passes
+/// `(w_set, ObjectKey, hash)` (one-pointer `ObjectKey`,
+/// `rordereddict.py get_ll_dict` DICTKEY = OBJECTPTR; digest = third residual
+/// word).
 #[majit_macros::dont_look_inside]
 pub extern "C" fn set_strategy_has_key_ptr(
     w_set: PyObjectRef,
@@ -4322,6 +4346,7 @@ pub unsafe fn w_set_setitem_with_hash(obj: *mut PyObject, key: *mut PyObject, ha
         Err(SetUpdateError::Key(_)) => -1,
         Err(SetUpdateError::ChangedSize) => -2,
         Err(SetUpdateError::Memory) => -3,
+        Err(SetUpdateError::Hash(_)) => -1,
     }
 }
 
@@ -4385,49 +4410,17 @@ impl SetStrategy for EmptySetStrategy {
         0
     }
 
-    unsafe fn add(
-        &self,
-        w_set: PyObjectRef,
-        key: crate::dictmultiobject::ObjectKey,
-        hash: i64,
-    ) -> Result<(), SetUpdateError> {
-        // `EmptySetStrategy.add`: `is_plain_int1` → `IntegerSetStrategy`;
-        // `type is W_BytesObject` → `BytesSetStrategy`; exact `W_UnicodeObject`
-        // and `is_ascii` → `AsciiSetStrategy`;
-        // `W_TypeObject.compares_by_identity` → `IdentitySetStrategy`;
-        // else `ObjectSetStrategy`. Then `w_set.add`.
-        let _roots = crate::gc_roots::push_roots();
-        let obj_slot = crate::gc_roots::shadow_stack_len();
-        let _ = crate::gc_roots::pin_root(w_set);
-        let key_slot = crate::gc_roots::shadow_stack_len();
-        let _ = crate::gc_roots::pin_root(key.0);
-        let key_obj = crate::gc_roots::shadow_stack_get(key_slot);
-        if crate::listobject::is_plain_int1(key_obj) {
-            switch_empty_to(
-                &INTEGER_SET_STRATEGY,
-                crate::gc_roots::shadow_stack_get(obj_slot),
-            );
-        } else if is_exact_bytes_object(key_obj) {
-            switch_empty_to(
-                &BYTES_SET_STRATEGY,
-                crate::gc_roots::shadow_stack_get(obj_slot),
-            );
-        } else if is_exact_ascii_str(key_obj) {
-            switch_empty_to(
-                &ASCII_SET_STRATEGY,
-                crate::gc_roots::shadow_stack_get(obj_slot),
-            );
-        } else if IDENTITY_SET_STRATEGY.is_correct_type(key_obj) {
-            switch_empty_to(
-                &IDENTITY_SET_STRATEGY,
-                crate::gc_roots::shadow_stack_get(obj_slot),
-            );
-        } else {
-            switch_empty_to_object_strategy(crate::gc_roots::shadow_stack_get(obj_slot));
-        }
-        let obj = crate::gc_roots::shadow_stack_get(obj_slot);
-        let key = crate::dictmultiobject::ObjectKey(crate::gc_roots::shadow_stack_get(key_slot));
-        (*(obj as *const W_SetObject)).strategy.add(obj, key, hash)
+    unsafe fn add(&self, w_set: PyObjectRef, w_key: PyObjectRef) -> i64 {
+        // `EmptySetStrategy.add`: select storage, then `w_set.add`.
+        let roots = crate::gc_roots::push_roots();
+        let base = roots.base();
+        let _ = roots.pin_root(w_set);
+        let _ = roots.pin_root(w_key);
+        switch_empty_for_key(roots.get(base), roots.get(base + 1));
+        let w_set = roots.get(base);
+        (*(w_set as *const W_SetObject))
+            .strategy
+            .add(w_set, roots.get(base + 1))
     }
 
     /// `EmptySetStrategy.remove` returns False. The caller already hashed.
@@ -4540,15 +4533,23 @@ impl SetStrategy for ObjectSetStrategy {
         (*(w_set as *const W_SetObject)).len_relaxed()
     }
 
-    unsafe fn add(
-        &self,
-        w_set: PyObjectRef,
-        key: crate::dictmultiobject::ObjectKey,
-        hash: i64,
-    ) -> Result<(), SetUpdateError> {
-        // `ObjectSetStrategy` `is_correct_type` is always true, so `add`
-        // stores into the captured box (`AbstractUnwrappedSetStrategy.add`).
-        w_set_insert_key_reentrant(w_set, key, hash)
+    unsafe fn add(&self, w_set: PyObjectRef, w_key: PyObjectRef) -> i64 {
+        // `setobject.py AbstractUnwrappedSetStrategy.add` captures `d` before
+        // hashing; measured 3.15.0t hash-clears-set add retains the incoming
+        // element, so retry the live strategy with the already computed digest.
+        let roots = crate::gc_roots::push_roots();
+        let base = roots.base();
+        let _ = roots.pin_root(w_set);
+        let _ = roots.pin_root(w_key);
+        let result = match crate::dictmultiobject::object_key_for_checked(roots.get(base + 1)) {
+            Ok((_, hash)) => set_insert_key_with_hash_unlocked(
+                roots.get(base),
+                crate::dictmultiobject::ObjectKey(roots.get(base + 1)),
+                hash,
+            ),
+            Err(err) => Err(SetUpdateError::Hash(err)),
+        };
+        set_add_status(result)
     }
 
     unsafe fn remove(
@@ -5326,28 +5327,15 @@ mod tests {
 
     #[test]
     fn set_strategy_result_shells_keep_payload_words() {
-        let ok_unit = super::set_strategy_add_shell(Ok(()));
         let ok_false = super::set_strategy_bool_shell(Ok(false));
         let ok_true = super::set_strategy_bool_shell(Ok(true));
-        let err_key = super::set_strategy_add_shell(Err(SetUpdateError::Key(DictKeyError)));
-        let err_size = super::set_strategy_add_shell(Err(SetUpdateError::ChangedSize));
-        let err_memory = super::set_strategy_add_shell(Err(SetUpdateError::Memory));
         let err_dict = super::set_strategy_bool_shell(Err(DictKeyError));
 
-        assert_eq!(ok_unit, ok_false);
         assert_ne!(ok_true, ok_false);
-        assert_ne!(err_key, ok_unit);
-        assert_ne!(err_size, err_key);
-        assert_ne!(err_memory, err_key);
-        assert_ne!(err_memory, err_size);
-        assert_ne!(err_dict, err_key);
         assert_ne!(err_dict, ok_true);
 
-        assert_eq!(shell_words(ok_unit), (0, 0));
+        assert_eq!(shell_words(ok_false), (0, 0));
         assert_eq!(shell_words(ok_true), (0, 1));
-        assert_eq!(shell_words(err_key), (1, 0));
-        assert_eq!(shell_words(err_size), (1, 1));
-        assert_eq!(shell_words(err_memory), (1, 2));
         let (discriminant, payload) = shell_words(err_dict);
         assert_eq!(discriminant, 1);
         assert_eq!(
@@ -5397,21 +5385,34 @@ mod tests {
 
     #[test]
     fn add_dedupes() {
-        install_test_hash_hook();
+        crate::interp_exceptions::install_test_rpyexc();
+        unsafe fn always_raise_hash(obj: PyObjectRef) -> i64 {
+            crate::interp_exceptions::rpyexc_raise(obj);
+            0
+        }
+        unsafe fn hash_str(_ptr: *const u8, _len: usize) -> i64 {
+            0
+        }
+        crate::dict_eq_hook::register_hash_w_hook(always_raise_hash);
+        crate::dict_eq_hook::register_hash_str_hook(hash_str);
         let s = w_set_new();
         unsafe {
             assert_eq!(
                 (*(s as *const W_SetObject)).strategy.kind,
                 SetStrategyKind::Empty
             );
-            w_set_add(s, w_int_new(1));
-            w_set_add(s, w_int_new(1));
-            w_set_add(s, w_int_new(2));
+            assert_eq!(w_set_add_checked(s, w_int_new(1)), SET_ADD_OK);
+            assert_eq!(w_set_add_checked(s, w_int_new(1)), SET_ADD_OK);
+            assert_eq!(w_set_add_checked(s, w_int_new(2)), SET_ADD_OK);
             assert_eq!(
                 (*(s as *const W_SetObject)).strategy.kind,
                 SetStrategyKind::Int
             );
             assert_eq!(w_set_len(s), 2);
+            assert!(!crate::interp_exceptions::rpyexc_occurred());
+        }
+        install_test_hash_hook();
+        unsafe {
             assert!(w_set_contains(s, w_int_new(1)));
             assert!(w_set_contains(s, w_int_new(2)));
             assert!(!w_set_contains(s, w_int_new(3)));
@@ -5423,23 +5424,21 @@ mod tests {
         install_test_hash_hook();
         let s = w_set_new();
         let one = w_int_new(1);
-        assert!(!plain_int_already_in_int_set(std::ptr::null_mut(), one));
-        assert!(!plain_int_already_in_int_set(s, std::ptr::null_mut()));
-        assert!(!plain_int_already_in_int_set(s, one));
         assert_eq!(jit_int_set_has_key(s, 1), -1);
-        assert_eq!(jit_int_set_add(s, 1), 0);
+        unsafe {
+            assert_eq!(w_set_add_checked(s, one), SET_ADD_OK);
+        }
         assert_eq!(
             unsafe { (*(s as *const W_SetObject)).strategy.kind },
             SetStrategyKind::Int
         );
-        assert!(plain_int_already_in_int_set(s, one));
-        assert!(!plain_int_already_in_int_set(s, w_int_new(2)));
-        assert!(!plain_int_already_in_int_set(s, crate::w_bool_from(true)));
         assert_eq!(jit_int_set_has_key(s, 1), 1);
         assert_eq!(jit_int_set_has_key(s, 2), 0);
         assert_eq!(unsafe { w_set_len(s) }, 1);
-        assert_eq!(jit_int_set_add(s, 2), 0);
-        assert_eq!(jit_int_set_add(s, 2), 0);
+        unsafe {
+            assert_eq!(w_set_add_checked(s, w_int_new(2)), SET_ADD_OK);
+            assert_eq!(w_set_add_checked(s, w_int_new(2)), SET_ADD_OK);
+        }
         assert_eq!(jit_int_set_has_key(s, 2), 1);
         assert_eq!(unsafe { w_set_len(s) }, 2);
         unsafe { w_set_add(s, crate::w_bool_from(true)) };
@@ -5447,59 +5446,111 @@ mod tests {
             unsafe { (*(s as *const W_SetObject)).strategy.kind },
             SetStrategyKind::Object
         );
-        assert!(!plain_int_already_in_int_set(s, one));
         assert_eq!(jit_int_set_has_key(s, 1), -1);
-        assert_eq!(jit_int_set_add(s, 3), -1);
         assert_eq!(unsafe { w_set_len(s) }, 2);
     }
 
     #[test]
-    fn content_gen_is_stable_across_a_hit_add() {
-        install_test_hash_hook();
-        let a = w_set_new();
-        let b = w_set_new();
-        unsafe {
-            let a_obj = &*(a as *const W_SetObject);
-            let b_obj = &*(b as *const W_SetObject);
-            assert_ne!(a_obj.set_id, 0);
-            assert_ne!(a_obj.set_id, b_obj.set_id);
-            let id = a_obj.set_id;
-            let gen_empty = a_obj.content_gen_relaxed();
-
-            w_set_add(a, w_int_new(1));
-            let gen_inserted = (*(a as *const W_SetObject)).content_gen_relaxed();
-            assert_ne!(gen_inserted, gen_empty);
-            assert_eq!((*(a as *const W_SetObject)).set_id, id);
-
-            w_set_add(a, w_int_new(1));
-            assert_eq!(
-                (*(a as *const W_SetObject)).content_gen_relaxed(),
-                gen_inserted
-            );
-            assert!(plain_int_already_in_int_set(a, w_int_new(1)));
-
-            w_set_discard(a, w_int_new(1));
-            let gen_removed = (*(a as *const W_SetObject)).content_gen_relaxed();
-            assert_ne!(gen_removed, gen_inserted);
-
-            w_set_add(a, w_int_new(2));
-            let gen_readded = (*(a as *const W_SetObject)).content_gen_relaxed();
-            w_set_clear(a);
-            assert_ne!(
-                (*(a as *const W_SetObject)).content_gen_relaxed(),
-                gen_readded
-            );
-            assert_eq!((*(a as *const W_SetObject)).set_id, id);
-
-            w_set_add(a, crate::w_str_new("a"));
-            let gen_str = (*(a as *const W_SetObject)).content_gen_relaxed();
-            w_set_add(a, crate::w_str_new("a"));
-            assert_eq!((*(a as *const W_SetObject)).content_gen_relaxed(), gen_str);
-            assert_eq!(
-                (*(a as *const W_SetObject)).strategy.kind,
-                SetStrategyKind::Ascii
-            );
+    fn ordinary_add_tags_hash_and_eq_failures() {
+        crate::interp_exceptions::install_test_rpyexc();
+        let _ident = install_compares_by_identity_hook();
+        let w_type = new_ident_type(Some(crate::COMPARES_BY_IDENTITY_NO));
+        unsafe fn raising_hash(obj: PyObjectRef) -> i64 {
+            crate::interp_exceptions::rpyexc_raise(obj);
+            0
         }
+        unsafe fn hash_str(_ptr: *const u8, _len: usize) -> i64 {
+            0
+        }
+        crate::dict_eq_hook::register_hash_w_hook(raising_hash);
+        crate::dict_eq_hook::register_hash_str_hook(hash_str);
+        unsafe {
+            let inst = crate::w_instance_new(w_type);
+            let s = w_set_new();
+            let err = w_set_add_checked(s, inst);
+            assert_eq!(err, SET_ADD_HASH);
+            assert!(crate::interp_exceptions::rpyexc_occurred());
+            let _ = crate::interp_exceptions::rpyexc_fetch();
+            assert!(!crate::interp_exceptions::rpyexc_occurred());
+            assert_eq!(w_set_len(s), 0);
+        }
+
+        unsafe fn constant_hash(_obj: PyObjectRef) -> i64 {
+            42
+        }
+        unsafe fn raising_eq(a: PyObjectRef, _b: PyObjectRef) -> bool {
+            crate::interp_exceptions::rpyexc_raise(a);
+            false
+        }
+        crate::dict_eq_hook::register_hash_w_hook(constant_hash);
+        crate::dict_eq_hook::register_eq_w_hook(raising_eq);
+        unsafe {
+            let a = crate::w_instance_new(w_type);
+            let b = crate::w_instance_new(w_type);
+            let s = w_set_new();
+            assert_eq!(w_set_add_checked(s, a), SET_ADD_OK);
+            assert_eq!(w_set_len(s), 1);
+            let err = w_set_add_checked(s, b);
+            assert_eq!(err, SET_ADD_KEY);
+            assert!(crate::interp_exceptions::rpyexc_occurred());
+            let _ = crate::interp_exceptions::rpyexc_fetch();
+            assert!(!crate::interp_exceptions::rpyexc_occurred());
+            assert_eq!(w_set_len(s), 1);
+        }
+        crate::dict_eq_hook::clear_eq_w_hook();
+        install_test_hash_hook();
+    }
+
+    #[test]
+    fn digest_insert_does_not_call_hash_hook() {
+        crate::interp_exceptions::install_test_rpyexc();
+        unsafe fn always_raise(obj: PyObjectRef) -> i64 {
+            crate::interp_exceptions::rpyexc_raise(obj);
+            0
+        }
+        unsafe fn hash_str(_ptr: *const u8, _len: usize) -> i64 {
+            0
+        }
+        crate::dict_eq_hook::register_hash_w_hook(always_raise);
+        crate::dict_eq_hook::register_hash_str_hook(hash_str);
+        unsafe {
+            let s = w_set_new();
+            assert!(w_set_add_hashed_checked(s, w_int_new(1), 1).is_ok());
+            assert_eq!(
+                (*(s as *const W_SetObject)).strategy.kind,
+                SetStrategyKind::Int
+            );
+            assert_eq!(w_set_len(s), 1);
+            assert!(!crate::interp_exceptions::rpyexc_occurred());
+        }
+
+        let _ident = install_compares_by_identity_hook();
+        let w_type = new_ident_type(Some(crate::COMPARES_BY_IDENTITY_NO));
+        unsafe fn raise_non_int(obj: PyObjectRef) -> i64 {
+            if crate::is_bool(obj) {
+                crate::interp_exceptions::rpyexc_raise(obj);
+                return 0;
+            }
+            if crate::py_type_check(obj, &crate::INT_TYPE) {
+                return crate::w_int_get_value(obj);
+            }
+            crate::interp_exceptions::rpyexc_raise(obj);
+            0
+        }
+        crate::dict_eq_hook::register_hash_w_hook(raise_non_int);
+        unsafe {
+            let s = w_set_new();
+            assert!(w_set_add_hashed_checked(s, w_int_new(1), 1).is_ok());
+            let inst = crate::w_instance_new(w_type);
+            assert!(w_set_add_hashed_checked(s, inst, 99).is_ok());
+            assert_eq!(
+                (*(s as *const W_SetObject)).strategy.kind,
+                SetStrategyKind::Object
+            );
+            assert_eq!(w_set_len(s), 2);
+            assert!(!crate::interp_exceptions::rpyexc_occurred());
+        }
+        install_test_hash_hook();
     }
 
     #[test]
@@ -5733,6 +5784,48 @@ mod tests {
                 SetStrategyKind::Empty
             );
             assert!((*(other as *const W_SetObject)).sstorage.is_null());
+        }
+    }
+
+    #[test]
+    fn same_strategy_update_republishes_length_without_insert_result() {
+        install_test_hash_hook();
+        unsafe {
+            let dst = w_set_new();
+            w_set_add(dst, w_int_new(1));
+            w_set_add(dst, w_int_new(2));
+            assert_eq!(
+                (*(dst as *const W_SetObject)).strategy.kind,
+                SetStrategyKind::Int
+            );
+            assert_eq!(w_set_len(dst), 2);
+
+            let src = w_set_new();
+            w_set_add(src, w_int_new(2));
+            w_set_add(src, w_int_new(3));
+            assert_eq!(
+                (*(src as *const W_SetObject)).strategy.kind,
+                SetStrategyKind::Int
+            );
+            assert!(w_set_update_from_set(dst, src).is_ok());
+            assert_eq!(w_set_len(dst), 3);
+            assert!(w_set_contains(dst, w_int_new(1)));
+            assert!(w_set_contains(dst, w_int_new(2)));
+            assert!(w_set_contains(dst, w_int_new(3)));
+
+            let dups = w_set_new();
+            w_set_add(dups, w_int_new(1));
+            w_set_add(dups, w_int_new(2));
+            w_set_add(dups, w_int_new(3));
+            assert_eq!(
+                (*(dups as *const W_SetObject)).strategy.kind,
+                SetStrategyKind::Int
+            );
+            assert!(w_set_update_from_set(dst, dups).is_ok());
+            assert_eq!(w_set_len(dst), 3);
+            assert!(w_set_contains(dst, w_int_new(1)));
+            assert!(w_set_contains(dst, w_int_new(2)));
+            assert!(w_set_contains(dst, w_int_new(3)));
         }
     }
 
@@ -6008,6 +6101,22 @@ mod tests {
     }
 
     #[test]
+    fn switch_to_object_strategy_installs_object_strategy() {
+        install_test_hash_hook();
+        unsafe {
+            let s = w_set_new();
+            assert_eq!(w_set_add_checked(s, w_int_new(1)), SET_ADD_OK);
+            assert_eq!(w_set_add_checked(s, w_int_new(2)), SET_ADD_OK);
+            assert_eq!(strategy_kind(s), SetStrategyKind::Int);
+            assert_eq!(w_set_switch_to_object_strategy(s), 0);
+            assert_eq!(strategy_kind(s), SetStrategyKind::Object);
+            assert_eq!(w_set_len(s), 2);
+            assert!(w_set_contains(s, w_int_new(1)));
+            assert!(w_set_contains(s, w_int_new(2)));
+        }
+    }
+
+    #[test]
     fn w_set_gc_type_id_matches_descr() {
         assert_eq!(W_SET_GC_TYPE_ID, 30);
         assert_eq!(
@@ -6269,6 +6378,10 @@ mod tests {
         crate::dict_eq_hook::register_hash_str_hook(identity_test_hash_str);
     }
 
+    fn identity_insertion_hash(obj: PyObjectRef) -> i64 {
+        identity_set_digest(obj)
+    }
+
     #[test]
     fn identity_set_keeps_insertion_hash_after_hook_changes() {
         install_identity_hash_hook();
@@ -6276,33 +6389,35 @@ mod tests {
         let w_type = new_ident_type(Some(crate::COMPARES_BY_IDENTITY_YES));
         let inst = crate::w_instance_new(w_type);
         let extra = crate::w_instance_new(w_type);
+        let inst_hash = identity_insertion_hash(inst);
+        let extra_hash = identity_insertion_hash(extra);
         unsafe {
             let s = w_set_new();
             w_set_add(s, inst);
             assert_eq!(strategy_kind(s), SetStrategyKind::Identity);
             let slot = w_set_next_slot(s, 0).unwrap();
-            assert_eq!(w_set_iterkey_hash_at(s, slot), 11);
-            assert_eq!(w_set_stored_hashes(s), vec![11]);
+            assert_eq!(w_set_iterkey_hash_at(s, slot), inst_hash);
+            assert_eq!(w_set_stored_hashes(s), vec![inst_hash]);
 
             INSTANCE_HASH.with(|cell| cell.set(99));
-            assert_eq!(w_set_stored_hashes(s), vec![11]);
-            assert_eq!(w_set_iterkey_hash_at(s, slot), 11);
-            assert_eq!(w_set_iterkey_hash_at(s, slot), 11);
+            assert_eq!(w_set_stored_hashes(s), vec![inst_hash]);
+            assert_eq!(w_set_iterkey_hash_at(s, slot), inst_hash);
+            assert_eq!(w_set_iterkey_hash_at(s, slot), inst_hash);
             assert!(w_set_contains(s, inst));
 
             let copied = w_set_new();
             w_set_copy_storage_from(copied, s);
             assert_eq!(strategy_kind(copied), SetStrategyKind::Identity);
-            assert_eq!(w_set_stored_hashes(copied), vec![11]);
+            assert_eq!(w_set_stored_hashes(copied), vec![inst_hash]);
 
             let right = w_set_new();
             w_set_add(right, extra);
-            assert_eq!(w_set_stored_hashes(right), vec![99]);
+            assert_eq!(w_set_stored_hashes(right), vec![extra_hash]);
             assert!(w_set_update_from_set(s, right).is_ok());
             assert_eq!(strategy_kind(s), SetStrategyKind::Identity);
             assert_eq!(w_set_len(s), 2);
             let hashes = w_set_stored_hashes(s);
-            assert_eq!(hashes, vec![11, 99]);
+            assert_eq!(hashes, vec![inst_hash, extra_hash]);
 
             let other = w_set_new();
             w_set_add(other, w_int_new(1));
@@ -6311,13 +6426,24 @@ mod tests {
             INSTANCE_HASH.with(|cell| cell.set(11));
             let kept = w_set_new();
             w_set_add(kept, inst);
-            assert_eq!(w_set_stored_hashes(kept), vec![11]);
+            assert_eq!(w_set_stored_hashes(kept), vec![inst_hash]);
             INSTANCE_HASH.with(|cell| cell.set(99));
             assert!(w_set_difference_update_from_set(kept, other).is_ok());
             assert_eq!(strategy_kind(kept), SetStrategyKind::Identity);
             assert_eq!(w_set_len(kept), 1);
-            assert_eq!(w_set_stored_hashes(kept), vec![11]);
+            assert_eq!(w_set_stored_hashes(kept), vec![inst_hash]);
             assert!(w_set_contains(kept, inst));
+
+            let hashed_inst = crate::w_instance_new(w_type);
+            let prehashed = w_set_new();
+            const SENTINEL: i64 = 0x1234_5678;
+            assert!(w_set_add_hashed_checked(prehashed, hashed_inst, SENTINEL).is_ok());
+            assert_eq!(strategy_kind(prehashed), SetStrategyKind::Identity);
+            // IdentitySetStrategy.get_empty_dict keys the object itself.
+            assert_eq!(
+                w_set_stored_hashes(prehashed),
+                vec![identity_insertion_hash(hashed_inst)]
+            );
         }
     }
 
@@ -6401,6 +6527,7 @@ mod tests {
             w_set_add(s, inst);
             assert_eq!(strategy_kind(s), SetStrategyKind::Identity);
             assert_eq!(w_set_len(s), 1);
+            let initial = identity_insertion_hash(inst);
             let item = w_int_new(1);
             let hash = identity_test_hash(item);
             RAISE_INSTANCE_HASH.with(|cell| cell.set(true));
@@ -6408,7 +6535,7 @@ mod tests {
             assert!(err.is_err());
             assert_eq!(strategy_kind(s), SetStrategyKind::Identity);
             assert_eq!(w_set_len(s), 1);
-            assert_eq!(w_set_stored_hashes(s), vec![11]);
+            assert_eq!(w_set_stored_hashes(s), vec![initial]);
             assert!(w_set_contains(s, inst));
         }
     }
@@ -6791,5 +6918,16 @@ mod tests {
             object_set_strategy_ref(),
             object_set_strategy_ref()
         ));
+    }
+
+    #[test]
+    fn set_lock_takes_stripe_after_thread_publication() {
+        crate::gil_ready::publish_gil_ready_for_test();
+        let obj = w_set_new();
+        unsafe {
+            let guard = w_set_lock(obj);
+            assert_ne!(guard.word(), 0);
+            drop(guard);
+        }
     }
 }

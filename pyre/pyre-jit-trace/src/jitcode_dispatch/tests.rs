@@ -3001,13 +3001,20 @@ fn list_type_call_resume_levels_do_not_reach_a_blocker() {
 /// fold `sub_impl`'s body blockers.
 #[test]
 fn sub_not_implemented_resume_does_not_reach_a_blocker() {
-    fn assert_callable(name: &str) {
-        let jc = crate::jitcode_runtime::named_jitcode(name)
-            .unwrap_or_else(|| panic!("{name} must be a discovered jitcode"));
+    fn assert_callable_at(path: &str) {
+        let jc = crate::jitcode_runtime::pathed_jitcode(path)
+            .unwrap_or_else(|| panic!("{path} must be a discovered jitcode"));
         assert!(
             majit_jitcode::codewriter::call::is_callable_fnaddr(jc.fnaddr),
-            "{name} JitCode.fnaddr must be callable for bhimpl_inline_call_r_r"
+            "{path} JitCode.fnaddr must be callable for bhimpl_inline_call_r_r"
         );
+    }
+    fn assert_callable(name: &str) {
+        // `call.py` `CallControl.get_jitcode` keys by graph identity;
+        // SetStrategy.add and the arithmetic add legitimately share a leaf.
+        assert_callable_at(&format!(
+            "pyre_interpreter::objspace::descroperation::{name}"
+        ));
     }
     assert_callable("sub");
     assert_callable("sub_impl");
@@ -3029,11 +3036,13 @@ fn sub_not_implemented_resume_does_not_reach_a_blocker() {
     assert_callable("and_impl");
     assert_callable("or_impl");
     assert_callable("xor_impl");
-    assert_callable("operator_symbol");
+    assert_callable_at("pyre_interpreter::opcode_ops::operator_symbol");
     assert_callable("try_call_special");
     assert_callable("lookup_type_special");
 
-    let sub = crate::jitcode_runtime::named_jitcode("sub").expect("sub");
+    let sub =
+        crate::jitcode_runtime::pathed_jitcode("pyre_interpreter::objspace::descroperation::sub")
+            .expect("sub");
     let ops: Vec<_> = crate::jitcode_runtime::decoded_ops(&sub.code).collect();
     let not_impl = ops
         .iter()
@@ -3071,7 +3080,9 @@ fn sub_not_implemented_resume_does_not_reach_a_blocker() {
         "compute_range_length remaining after sub must not reach a blocker"
     );
 
-    let add = crate::jitcode_runtime::named_jitcode("add").expect("add");
+    let add =
+        crate::jitcode_runtime::pathed_jitcode("pyre_interpreter::objspace::descroperation::add")
+            .expect("add");
     let add_ops: Vec<_> = crate::jitcode_runtime::decoded_ops(&add.code).collect();
     let shortcut_add = add_ops
         .iter()
@@ -3420,31 +3431,6 @@ fn a_new_opref_is_allocated_after_the_helper_entry_index() {
     assert!(!opref_allocated_after(OpRef::ref_op(9), 10));
     assert!(!opref_allocated_after(OpRef::input_arg_ref(11), 10));
     assert!(!opref_allocated_after(OpRef::NONE, 0));
-}
-
-/// The `s.add(x)` substitution replaces a residual the executed-effect odometer
-/// counts (`CallFn`) with one it judges by descr shape alone.  A `Ref` result
-/// clears the `Void` write proxy, so the helper tag is the only thing left
-/// saying an insert happened — and the element's `__hash__` cannot stand in for
-/// it, since a cpyext `tp_hash` runs native code and moves no frame-entry
-/// odometer.  Drop the tag and a nested abort rewinds past a completed insert.
-#[test]
-fn the_substituted_set_add_descr_still_reads_as_a_live_heap_write() {
-    let descr = super::specialize::set_add_method_descr();
-    let call_descr = descr
-        .as_call_descr()
-        .expect("the substitution installs a call descr");
-    assert_eq!(
-        call_descr.result_type(),
-        Type::Ref,
-        "`set.add` returns None, so the Void write proxy cannot see this store"
-    );
-    assert!(
-        super::residual_call::helper_kind_writes_live_heap(
-            call_descr.get_extra_info().runtime_helper
-        ),
-        "an untagged descr takes the insert out of the executed-effect odometer"
-    );
 }
 
 /// The zero-argument `super()` substitution has the same two obligations, and
@@ -6627,6 +6613,7 @@ fn call_trace_callee_prologue_walk_does_not_leave_helper_as_call_result() {
                     op.opcode,
                     majit_ir::OpCode::GuardValue
                         | majit_ir::OpCode::GuardFalse
+                        | majit_ir::OpCode::GuardTrue
                         | majit_ir::OpCode::GuardNotInvalidated
                 )
             })

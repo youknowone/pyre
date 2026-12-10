@@ -1815,3 +1815,61 @@ fn format_obj_name_and_then_join_is_a_result() {
         "{name}: text_wtf8_w catch link must reach the \"?\" path"
     );
 }
+
+/// `Result<Wtf8Buf, E>::Ok.__pos_0` has no tuple intern. The write's
+/// type is the declared field kind (`InstanceRepr.rtype_setattr` /
+/// `Struct._flds`), not `Ref(None)`.
+#[test]
+fn result_exc_ok_payload_write_uses_declared_str() {
+    let mut graph = FunctionGraph::new("ok_wtf8buf");
+    let block = graph.startblock;
+    let payload = graph
+        .push_op_var(block, OpKind::ConstStr(Vec::new()), true)
+        .expect("payload");
+    let ctor = super::AggregateCtor {
+        target: CallTarget::synthetic_transparent_enum_variant_ctor(
+            vec![
+                "core".into(),
+                "result".into(),
+                "Result<Wtf8Buf,PyError>".into(),
+            ],
+            "Ok".to_string(),
+            0,
+        ),
+        result_owner: "core::result::Result<Wtf8Buf,PyError>::Ok".into(),
+        owner_id: None,
+        owner_path: vec![
+            "core".into(),
+            "result".into(),
+            "Result<Wtf8Buf,PyError>".into(),
+        ],
+        ctor_name: "Ok".into(),
+        fields: vec![super::AggregateField {
+            name: "__pos_0".into(),
+            void: false,
+            harvested_llptr: None,
+            narrow_root: None,
+            window: false,
+            dyn_fat: false,
+            raw_u8: false,
+            str_value: false,
+            list_of_str: false,
+            raw_owned_root: None,
+            owner_root: None,
+            cell_address: false,
+            peeled_shared_primitive: false,
+            by_value_struct: None,
+            declared_vt: Some(ValueType::Str),
+        }],
+    };
+    super::emit_aggregate_ctor(&mut graph, block, &ctor, &[payload]).expect("ctor");
+    let ty = graph
+        .blocks
+        .iter()
+        .flat_map(|b| &b.operations)
+        .find_map(|op| match &op.kind {
+            OpKind::FieldWrite { field, ty, .. } if field.name == "__pos_0" => Some(ty.clone()),
+            _ => None,
+        });
+    assert_eq!(ty.as_ref(), Some(&ValueType::Str));
+}

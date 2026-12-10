@@ -404,12 +404,37 @@ fn objectkey_unit_entries_item_ptr_is_interior_ptr() {
             spec.name,
             op_kinds(spec.graph())
         );
-        assert!(
-            !graph_calls_leaf(spec.graph(), "cast_int_to_ptr"),
-            "{} must not box the item address, ops {:?}",
-            spec.name,
-            op_kinds(spec.graph())
-        );
+        let return_ty = spec.graph().block(spec.graph().returnblock).inputargs[0]
+            .concretetype()
+            .expect("Interior return TYPE");
+        for op in spec
+            .graph()
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+        {
+            let OpKind::Call { target, args, .. } = &op.kind else {
+                continue;
+            };
+            if !target
+                .path_segments()
+                .is_some_and(|segments| segments.last().copied() == Some("cast_int_to_ptr"))
+            {
+                continue;
+            }
+            assert!(
+                matches!(args.get(1), Some(majit_translate::model::LinkArg::Const(c))
+                    if c.value == majit_translate::flowspace::model::ConstValue::Int(0)),
+                "{} may cast nullptr, never an item address: {op:?}",
+                spec.name
+            );
+            assert_eq!(
+                op.result.as_ref().and_then(|v| v.concretetype()),
+                Some(return_ty.clone()),
+                "{} null and non-null returns have the same Interior TYPE",
+                spec.name
+            );
+        }
         let has_items_field =
             spec.graph().blocks.iter().flat_map(|b| &b.operations).any(
                 |op| matches!(&op.kind, OpKind::FieldRead { field, .. } if field.name == "items"),
@@ -544,16 +569,22 @@ fn identitykey_entry_at_does_not_recast_monomorph_entry() {
             op_kinds(spec.graph())
         );
         if spec.name.contains("entries_item_ptr__spec_IdentityKey") {
+            use majit_translate::translator::rtyper::lltypesystem::lltype::{
+                LowLevelType, PtrTarget,
+            };
             assert!(
-                spec.return_class_root.as_deref().is_some_and(|root| {
-                    !root.contains('<')
-                        && !root.contains("*mut")
-                        && !root.contains("*const")
-                        && !root.contains("FixedSizeArray")
-                }),
-                "{} return_class_root is the unsuffixed DICTENTRY ITEM, got {:?}",
-                spec.name,
-                spec.return_class_root
+                spec.return_class_root.is_none(),
+                "{} Interior uses its parent ARRAY, not an ITEM class key",
+                spec.name
+            );
+            let ret = &spec.graph().block(spec.graph().returnblock).inputargs[0];
+            assert_eq!(FunctionGraph::concretetype_of(ret), ConcreteType::GcRef);
+            assert!(
+                matches!(ret.concretetype(), Some(LowLevelType::Ptr(ptr))
+                if matches!(&ptr.TO, PtrTarget::Struct(st)
+                    if st._hints.get("interior_ptr_type") == Some(&majit_translate::flowspace::model::ConstValue::Bool(true)))),
+                "{} must retain InteriorPtrRepr.lowleveltype",
+                spec.name
             );
         }
     }
@@ -773,6 +804,39 @@ fn rdict_hash_of_spec_copy_is_dont_look_inside() {
             f.hints
         );
     }
+}
+
+/// `FunctionDesc.cachedgraph` keeps the argument specialization of a
+/// Void residual. `GraphAnalyzer.analyze` must see its concrete fields,
+/// including the set table's `num_live_items` after an insertion.
+#[test]
+fn setitem_void_residual_has_a_concrete_graph() {
+    let llbc = load_llbc(OBJECT_LLBC);
+    let program = build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
+        std::slice::from_ref(llbc),
+        HostStaticAddrs::default(),
+        &["setobject", "rordereddict", "rordereddict_entries"],
+        &["add"],
+    )
+    .expect("lower set strategy add");
+    let residuals: Vec<_> = program
+        .functions
+        .iter()
+        .filter(|f| {
+            f.name
+                .contains("ll_dict_setitem_lookup_done_trampoline__inst_")
+        })
+        .collect();
+    assert!(
+        residuals.iter().any(|f| f.name.contains("i64")),
+        "integer-set insertion needs its concrete residual graph: {:?}",
+        residuals.iter().map(|f| &f.name).collect::<Vec<_>>()
+    );
+    assert!(
+        residuals
+            .iter()
+            .all(|f| f.return_type.as_deref() == Some("()"))
+    );
 }
 
 /// `ll_dict_setitem_lookup_done_orig` for `ObjectKey` must rtype.

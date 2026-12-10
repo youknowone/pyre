@@ -549,14 +549,16 @@ fn push_unique_spelling(out: &mut Vec<String>, spelling: String) {
 /// (`FunctionReprBase.call` `descs = list(s_pbc.descriptions)` then
 /// `row_of_graphs`). The family is the union of every store: a static
 /// Aggregate, a runtime constructor, a field assignment through a place,
-/// a `from_access`-style copy of the same `(struct, field)`, and a
-/// constructor parameter whose call sites pass FunDecl constants
+/// a `from_access`-style copy of the same `(struct, field)`, a copy of
+/// another struct's FnPtr field (`FunctionReprBase.call` unions
+/// `s_pbc.descriptions` of that source field), and a constructor
+/// parameter whose call sites pass FunDecl constants
 /// (`description.py FunctionDesc.pycall` unions arguments over call
 /// sites; `bookkeeper.py Bookkeeper.consider_call_site` sees a direct
 /// call and a call through a `SomePBC` of the storing function). A store
 /// that is not a recoverable FunDecl (a parameter with no such call site,
-/// a call result, a field of another type) marks the slot unknown; that
-/// field publishes no row (`FnPtrFamily::Unknown` / `graphs_from` None).
+/// a call result, a non-FnPtr place) marks the slot unknown; that field
+/// publishes no row (`FnPtrFamily::Unknown` / `graphs_from` None).
 pub fn discover_fnptr_field_families(llbc: &Llbc) -> Vec<(String, String, String)> {
     llbc_derived(llbc)
         .fnptr_field_families
@@ -627,6 +629,15 @@ enum FieldStore {
         fn_path: String,
         arg_pos: usize,
     },
+    /// Dest field is assigned another struct's FnPtr field. Resolve unions
+    /// the source field's FunDecls (`s_pbc.descriptions`); an unknown
+    /// source still opens the dest.
+    CopyFrom {
+        struct_path: String,
+        field: String,
+        src_struct_path: String,
+        src_field: String,
+    },
     Unknown {
         struct_path: String,
         field: String,
@@ -664,6 +675,7 @@ pub(crate) fn resolve_fnptr_field_families(
     let values = resolve_path_arg_fixpoint(inputs);
     let mut out = Vec::new();
     let mut unknown: Vec<(String, String)> = Vec::new();
+    let mut copies: Vec<(String, String, String, String)> = Vec::new();
     for store in &inputs.stores {
         match store {
             FieldStore::Unknown { struct_path, field } => {
@@ -674,6 +686,22 @@ pub(crate) fn resolve_fnptr_field_families(
                 field,
                 fun_path,
             } => push_family_row(&mut out, struct_path, field, fun_path),
+            FieldStore::CopyFrom {
+                struct_path,
+                field,
+                src_struct_path,
+                src_field,
+            } => {
+                let edge = (
+                    struct_path.clone(),
+                    field.clone(),
+                    src_struct_path.clone(),
+                    src_field.clone(),
+                );
+                if !copies.contains(&edge) {
+                    copies.push(edge);
+                }
+            }
             FieldStore::Param {
                 struct_path,
                 field,
@@ -697,6 +725,42 @@ pub(crate) fn resolve_fnptr_field_families(
                     }
                 }
             },
+        }
+    }
+    // Copying another struct's FnPtr field is that field's family
+    // (`FunctionReprBase.call` / `s_pbc.descriptions`), not an unknown
+    // store. Walk the copy edges until they add no FunDecl and open no
+    // dest. A genuinely unknown source still opens the dest
+    // (`graphanalyze.py` `graphs is None`).
+    let mut growing = true;
+    while growing {
+        growing = false;
+        for (dest_path, dest_field, src_path, src_field) in &copies {
+            if unknown
+                .iter()
+                .any(|(path, field)| path == dest_path && field == dest_field)
+            {
+                continue;
+            }
+            if unknown
+                .iter()
+                .any(|(path, field)| path == src_path && field == src_field)
+            {
+                let before = unknown.len();
+                push_unknown(&mut unknown, dest_path, dest_field);
+                growing |= unknown.len() > before;
+                continue;
+            }
+            let src_funs: Vec<String> = out
+                .iter()
+                .filter(|(path, field, _)| path == src_path && field == src_field)
+                .map(|(_, _, fun_path)| fun_path.clone())
+                .collect();
+            for fun_path in src_funs {
+                let before = out.len();
+                push_family_row(&mut out, dest_path, dest_field, &fun_path);
+                growing |= out.len() > before;
+            }
         }
     }
     out.retain(|(path, field, _)| {
@@ -877,7 +941,7 @@ fn operand_is_fnptr(llbc: &Llbc, operand: &Operand) -> bool {
 
 fn path_arg_from(llbc: &Llbc, source: StoreSource) -> PathArg {
     match source {
-        StoreSource::Unknown => PathArg::Unknown,
+        StoreSource::Unknown | StoreSource::Copies(_) => PathArg::Unknown,
         StoreSource::ClosedCopy => PathArg::ClosedCopy,
         StoreSource::Funs(funs) => match funs_to_paths(llbc, funs) {
             None => PathArg::Unknown,
@@ -1215,6 +1279,7 @@ fn record_fnptr_store(
             struct_path: struct_path.to_string(),
             field: field.to_string(),
         }),
+        StoreSource::Copies(copies) => record_copy_stores(llbc, struct_path, field, copies, stores),
         StoreSource::Funs(funs) => record_fun_stores(llbc, struct_path, field, funs, stores),
         StoreSource::Params(params) => {
             record_param_stores(llbc, struct_path, field, params, stores)
@@ -1222,6 +1287,29 @@ fn record_fnptr_store(
         StoreSource::Mixed { funs, params } => {
             record_fun_stores(llbc, struct_path, field, funs, stores);
             record_param_stores(llbc, struct_path, field, params, stores);
+        }
+    }
+}
+
+fn record_copy_stores(
+    llbc: &Llbc,
+    struct_path: &str,
+    field: &str,
+    copies: std::collections::BTreeSet<(u64, String)>,
+    stores: &mut Vec<FieldStore>,
+) {
+    for (src_id, src_field) in copies {
+        match llbc.type_by_id(src_id) {
+            Some(td) => stores.push(FieldStore::CopyFrom {
+                struct_path: struct_path.to_string(),
+                field: field.to_string(),
+                src_struct_path: fnptr_field_family_struct_key(td),
+                src_field,
+            }),
+            None => stores.push(FieldStore::Unknown {
+                struct_path: struct_path.to_string(),
+                field: field.to_string(),
+            }),
         }
     }
 }
@@ -1279,12 +1367,13 @@ fn record_param_stores(
 ///
 /// `ClosedCopy` is a read of the same `(struct, field)` (`from_access`-style
 /// `x.f` stored into `y.f` of the same type): it adds no new target.
+/// `Copies` is a read of another struct's FnPtr field: resolve unions
+/// that field's FunDecls (`FunctionReprBase.call` / `s_pbc.descriptions`).
 /// `Params` is a constructor argument; `resolve_fnptr_field_families`
 /// unions call sites of that FunDecl path (`FunctionDesc.pycall`).
 /// `Unknown` is any other non-FunDecl (a parameter whose call sites do
-/// not close, a call, a different field). `FunctionReprBase.call` unions
-/// `s_pbc.descriptions`; an unknown store means the annotated set is
-/// not closed.
+/// not close, a call, a non-FnPtr place). An unknown store means the
+/// annotated set is not closed (`graphanalyze.py` `graphs is None`).
 enum StoreSource {
     Funs(std::collections::BTreeSet<u64>),
     Params(std::collections::BTreeSet<(u64, usize)>),
@@ -1292,6 +1381,7 @@ enum StoreSource {
         funs: std::collections::BTreeSet<u64>,
         params: std::collections::BTreeSet<(u64, usize)>,
     },
+    Copies(std::collections::BTreeSet<(u64, String)>),
     ClosedCopy,
     Unknown,
 }
@@ -1300,6 +1390,11 @@ fn merge_store_source(left: StoreSource, right: StoreSource) -> StoreSource {
     match (left, right) {
         (StoreSource::Unknown, _) | (_, StoreSource::Unknown) => StoreSource::Unknown,
         (StoreSource::ClosedCopy, other) | (other, StoreSource::ClosedCopy) => other,
+        (StoreSource::Copies(mut left), StoreSource::Copies(right)) => {
+            left.extend(right);
+            StoreSource::Copies(left)
+        }
+        (StoreSource::Copies(_), _) | (_, StoreSource::Copies(_)) => StoreSource::Unknown,
         (left, right) => {
             let (mut funs, mut params) = store_source_parts(left);
             let (f2, p2) = store_source_parts(right);
@@ -1326,7 +1421,7 @@ fn store_source_parts(
         StoreSource::Funs(funs) => (funs, std::collections::BTreeSet::new()),
         StoreSource::Params(params) => (std::collections::BTreeSet::new(), params),
         StoreSource::Mixed { funs, params } => (funs, params),
-        StoreSource::ClosedCopy | StoreSource::Unknown => (
+        StoreSource::Copies(_) | StoreSource::ClosedCopy | StoreSource::Unknown => (
             std::collections::BTreeSet::new(),
             std::collections::BTreeSet::new(),
         ),
@@ -1383,7 +1478,11 @@ impl<'a> FnPtrStoreCx<'a> {
             if struct_id == self.dest_struct && field == self.dest_field {
                 return StoreSource::ClosedCopy;
             }
-            return StoreSource::Unknown;
+            // Another struct's FnPtr field is that field's FunDecl set
+            // (`FunctionReprBase.call` / `s_pbc.descriptions`), not an
+            // unknown value. Resolve unions the source family; a
+            // genuinely unknown source still opens the dest.
+            return StoreSource::Copies(std::collections::BTreeSet::from([(struct_id, field)]));
         }
         let PlaceKind::Local(index) = place.kind else {
             return StoreSource::Unknown;
@@ -5029,18 +5128,6 @@ pub(in crate::front::mir) fn call_is_result_try_branch(func: &CallFunc, llbc: &L
     })
 }
 
-/// `Result::expect` on a whole local. `unwrap` is a different leaf: it
-/// still observes the `Result`.
-pub(in crate::front::mir) fn call_is_result_expect(func: &CallFunc, llbc: &Llbc) -> bool {
-    let CallFunc::Regular(reg) = func else {
-        return false;
-    };
-    let Some(path) = regular_call_name_path(reg, llbc) else {
-        return false;
-    };
-    path_leaf_is(&path, "expect") && path.split("::").any(|seg| seg == "result")
-}
-
 pub(in crate::front::mir) fn rvalue_copied_local(rvalue: &Rvalue) -> Option<usize> {
     let Rvalue::Use(op, _) = rvalue else {
         return None;
@@ -5048,15 +5135,16 @@ pub(in crate::front::mir) fn rvalue_copied_local(rvalue: &Rvalue) -> Option<usiz
     operand_local(Some(op))
 }
 
-/// The `divmod` `Result` is still a `Result` for its consumer.
+/// The `divmod` `Result` escapes as a `Result` when it reaches the return
+/// place or `?`; a local match/expect consumes it and the pair residual
+/// with an except link applies.
 ///
-/// Local 0 is the function return place (`return this.int_divmod(...)`).
-/// `core::result::<Impl>::branch` is `?` (`RBigInt::floordiv`). A whole-local
-/// `Rvalue::Use` copy extends the alias set and is not itself a consumer.
-/// `Result::expect` on that alias is the always-`Ok` pair residual. An
-/// aggregate, another helper, a discriminant read, or a projected place
-/// still observes the `Result`, so tuple lowering declines.
-pub(in crate::front::mir) fn divmod_result_observed_as_result(
+/// Local 0 is the function return place. Whole-local copies extend the
+/// alias set. `core::result::<Impl>::branch` / `Try::branch` is `?`
+/// (`RBigInt::floordiv`'s `self.divmod(other)?`). A local `match` whose
+/// Err arm raises ZeroDivisionError (`long_int_divmod`) keeps the raising
+/// pair residual (`rbigint.py` `divmod`).
+pub(in crate::front::mir) fn divmod_result_escapes_as_result(
     body: &Unstructured,
     llbc: &Llbc,
     dest_local: usize,
@@ -5093,96 +5181,17 @@ pub(in crate::front::mir) fn divmod_result_observed_as_result(
     }
     body.body().iter().enumerate().any(|(bb_idx, bb)| {
         forward_blocks[bb_idx]
-            && (bb
-                .statements
-                .iter()
-                .any(|stmt| stmt_observes_divmod_result(stmt, &alias))
-                || bb
-                    .term_ref(llbc)
-                    .is_ok_and(|term| term_observes_divmod_result(term, llbc, &alias)))
+            && bb.term_ref(llbc).is_ok_and(|term| match term {
+                TermKind::Call { call, .. } => {
+                    call_is_result_try_branch(&call.func, llbc)
+                        && call
+                            .args
+                            .iter()
+                            .any(|arg| operand_mentions_alias(arg, &alias))
+                }
+                _ => false,
+            })
     })
-}
-
-pub(in crate::front::mir) fn stmt_observes_divmod_result(
-    stmt: &majit_charon_reader::ullbc::Statement,
-    alias: &[usize],
-) -> bool {
-    let Ok(kind) = stmt.stmt_kind_ref() else {
-        return false;
-    };
-    match kind {
-        StmtKind::Assign(place, rvalue) => {
-            if rvalue_is_alias_copy(rvalue, alias) && matches!(place.kind, PlaceKind::Local(_)) {
-                return false;
-            }
-            rvalue_mentions_alias(rvalue, alias)
-                || (place_root_in_alias(place, alias) && !matches!(place.kind, PlaceKind::Local(_)))
-        }
-        StmtKind::Assert(assert) => operand_mentions_alias(&assert.cond, alias),
-        StmtKind::StorageLive(_)
-        | StmtKind::StorageDead(_)
-        | StmtKind::Borrowck(_)
-        | StmtKind::PlaceMention(_)
-        | StmtKind::Unknown => false,
-    }
-}
-
-pub(in crate::front::mir) fn term_observes_divmod_result(
-    term: &TermKind,
-    llbc: &Llbc,
-    alias: &[usize],
-) -> bool {
-    match term {
-        TermKind::Switch { discr, .. } => operand_mentions_alias(discr, alias),
-        TermKind::Assert { assert, .. } => operand_mentions_alias(&assert.cond, alias),
-        TermKind::Call { call, .. } => call_observes_divmod_result(call, llbc, alias),
-        TermKind::Return
-        | TermKind::UnwindResume
-        | TermKind::UnwindTerminate
-        | TermKind::Abort(_)
-        | TermKind::Panic { .. }
-        | TermKind::UndefinedBehavior
-        | TermKind::Goto { .. }
-        | TermKind::Drop { .. }
-        | TermKind::Unknown => false,
-    }
-}
-
-/// A call observes the `Result` when an alias is an operand and the callee
-/// is not `Result::expect` on that whole local. `Result::branch` (`?`) is
-/// an observation. The call that defines the destination does not mention it.
-pub(in crate::front::mir) fn call_observes_divmod_result(
-    call: &CallPayload,
-    llbc: &Llbc,
-    alias: &[usize],
-) -> bool {
-    let mut receiver_only = false;
-    for (index, arg) in call.args.iter().enumerate() {
-        if !operand_mentions_alias(arg, alias) {
-            continue;
-        }
-        let whole_receiver =
-            index == 0 && operand_local(Some(arg)).is_some_and(|local| alias.contains(&local));
-        if !whole_receiver {
-            return true;
-        }
-        receiver_only = true;
-    }
-    if let CallFunc::Dynamic(op, _) = &call.func
-        && operand_mentions_alias(op, alias)
-    {
-        return true;
-    }
-    receiver_only
-        && (call_is_result_try_branch(&call.func, llbc) || !call_is_result_expect(&call.func, llbc))
-}
-
-pub(in crate::front::mir) fn place_root_local(place: &Place) -> Option<usize> {
-    match &place.kind {
-        PlaceKind::Local(id) => Some(*id as usize),
-        PlaceKind::Projection(inner, _) => place_root_local(inner),
-        PlaceKind::Global { .. } | PlaceKind::Unknown => None,
-    }
 }
 
 /// Roots of projected stores: `Assign` of a projection (`a[i] = ..`) and a
@@ -5249,6 +5258,14 @@ pub(in crate::front::mir) fn rvalue_mentions_alias(rvalue: &Rvalue, alias: &[usi
         Rvalue::Discriminant(place) | Rvalue::Len(place) => place_root_in_alias(place, alias),
         Rvalue::Repeat { operand: op, .. } => operand_mentions_alias(op, alias),
         Rvalue::NullaryOp(_, _) | Rvalue::Unknown => false,
+    }
+}
+
+pub(in crate::front::mir) fn place_root_local(place: &Place) -> Option<usize> {
+    match &place.kind {
+        PlaceKind::Local(id) => Some(*id as usize),
+        PlaceKind::Projection(inner, _) => place_root_local(inner),
+        PlaceKind::Global { .. } | PlaceKind::Unknown => None,
     }
 }
 

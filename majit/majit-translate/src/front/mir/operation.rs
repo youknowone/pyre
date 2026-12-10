@@ -2558,8 +2558,14 @@ impl<'a> Lowering<'a> {
             // not fire. Keep the Const so
             // `emit_harvested_llptr_store_operand` can accept `None`
             // and decline any other constant
-            // (`CastObjectToPtrEntry.specialize_call`).
-            (_, decoded) if self.harvested_objectptr_field_projection(inner, elem, dest_ty)? => {
+            // (`CastObjectToPtrEntry.specialize_call`). A harvested
+            // STRPTR dest is `ValueType::Str`; keep the Const so
+            // the same helper can accept `None`
+            // (`LLStrEntry.specialize_call`).
+            (_, decoded)
+                if self.harvested_objectptr_field_projection(inner, elem, dest_ty)?
+                    || self.harvested_strptr_field_projection(inner, elem, dest_ty)? =>
+            {
                 match decoded {
                     DecodedConst::Int(n) => Some(ConstValue::Int(n)),
                     DecodedConst::UInt(n) => Some(ConstValue::UInt(n)),
@@ -4364,6 +4370,24 @@ impl<'a> Lowering<'a> {
         Ok(self.harvested_objectptr_field(&owner_root, dest_ty))
     }
 
+    fn harvested_strptr_field_projection(
+        &self,
+        inner: &Place,
+        elem: &ProjectionElem,
+        dest_ty: &TyRef,
+    ) -> Result<bool, LowerError> {
+        let ProjectionElem::Tagged(v) = elem else {
+            return Ok(false);
+        };
+        let Some(payload) = v.get("Field") else {
+            return Ok(false);
+        };
+        let Some((owner_root, _, _, _, _)) = self.resolve_adt_field(&inner.ty, payload)? else {
+            return Ok(false);
+        };
+        Ok(self.harvested_strptr_field(&owner_root, dest_ty))
+    }
+
     /// Mix-level load of a harvested `STRPTR` field onto a high-level
     /// string dest (`annlowlevel.py` `hlstr` / `HLStrEntry`).
     /// `SomePtr.getattr` (`lltype.py`) of the field stays `SomePtr`;
@@ -5072,14 +5096,20 @@ impl<'a> Lowering<'a> {
         )
     }
 
-    /// `PyError(ptr)` is one pointer word. The class is the handle's
-    /// own leaf (`error::PyError`), a subclass of `Deref::Target`.
+    /// `PyError(ptr)` is one pointer word. `ctor_ccharp_field_store` /
+    /// `LowLevelOpList.convertvar` converts once, to the carrier's inner
+    /// class (`Deref::Target` / `PyErrorObject`). Residual callees take
+    /// that payload. Fall back to the handle leaf when the wrapper has
+    /// no Deref target.
     pub(in crate::front::mir) fn retag_error_carrier(
         &mut self,
         wrapper_ty: &TyRef,
         value: Variable,
     ) -> (Option<OpKind>, Variable) {
-        let Some(root) = self.error_carrier_class_root(wrapper_ty) else {
+        let Some(root) = self
+            .error_carrier_inner_class_root(wrapper_ty)
+            .or_else(|| self.error_carrier_class_root(wrapper_ty))
+        else {
             return (None, value);
         };
         let res = self
@@ -14191,9 +14221,11 @@ impl<'a> Lowering<'a> {
                     if element_is_pointer_word {
                         self.pointer_word_vars.insert(res.clone());
                     }
-                    // `Box<[T]>`'s data word has no length header. `[u8]` is
-                    // the length-prefixed byte block, so only this base is
-                    // remapped onto `Vec<T>`.
+                    // `Box<[T]>`'s data word is `rffi.CArray(T)`
+                    // (`cpu.arraydescrof`): no length header, `'raw'`.
+                    // `[u8]` is the length-prefixed byte block, so only
+                    // this base remaps onto the headerless `[T]` / `[T; N]`
+                    // identity (`fat_box_scalar_array_id`).
                     let fat_data = if string_byte_view || list_view {
                         None
                     } else {
@@ -15674,17 +15706,30 @@ impl<'a> Lowering<'a> {
                 transparent: true,
             });
         }
-        // The error carrier is one pointer word (`retag_error_carrier`).
-        // `tyref_transparent_inner_value_type` returns None so the handle
-        // keeps the wrapper class (`PyError.0` stays a field of that
-        // class); construction is still the operand, not a named-struct
-        // malloc of `__pos_0`. A residual that takes the object pointer
-        // then receives that word.
-        if n_operands == 1 && self.ty_is_error_carrier(dest_ty) {
-            return Ok(AggregateShape::Operand {
-                index: 0,
-                transparent: true,
-            });
+        // `PyError(ptr)` is one pointer word (`retag_error_carrier`).
+        // `tyref_transparent_inner_value_type` leaves the wrapper so the
+        // handle class is not interned as the payload (`PyObjectRef`).
+        // Construction is still that word: a named-struct `New` of
+        // `__pos_0` is a second object, and residual callees
+        // (`wrap_set_element_hash_error_raw`, `pyerror_to_exc_object`)
+        // take the payload (`*mut PyErrorObject`).
+        if self.ty_is_error_carrier(dest_ty) {
+            if let Some((index, _)) = tyref_transparent_nonzst_field(dest_ty, self.llbc) {
+                if index >= n_operands {
+                    return Err(LowerError::Unsupported(format!(
+                        "error-carrier aggregate missing field {index}"
+                    )));
+                }
+                return Ok(AggregateShape::Operand {
+                    index,
+                    transparent: true,
+                });
+            } else if n_operands == 1 {
+                return Ok(AggregateShape::Operand {
+                    index: 0,
+                    transparent: true,
+                });
+            }
         }
         // Resolve the user-defined owner + field names and types from the
         // Adt kind's `type_id` when possible.  Charon encodes
@@ -15846,6 +15891,22 @@ impl<'a> Lowering<'a> {
                     declared_ty.and_then(|ty| self.harvested_llptr_kind(field_owner, ty));
                 let list_store_root =
                     self.list_row_typed_items_store_root(field_owner, &name, declared_ty);
+                // `InstanceRepr.rtype_setattr` / `Struct._flds[name]`:
+                // FIELDTYPE is the instantiated field, not the stored
+                // value. `tyref_to_value_type` of the TyRef, then the
+                // spelling (`tuple_field_value_type`) when that is
+                // still an untyped `Ref`.
+                let from_ty = declared_ty.map(|ty| self.value_type_of(ty));
+                let declared_vt = match &from_ty {
+                    Some(ValueType::Unknown) | Some(ValueType::Ref(None)) | None => {
+                        if field_ty.is_empty() {
+                            from_ty
+                        } else {
+                            Some(tuple_field_value_type(&field_ty))
+                        }
+                    }
+                    _ => from_ty,
+                };
                 AggregateField {
                     name,
                     void,
@@ -15923,6 +15984,7 @@ impl<'a> Lowering<'a> {
                         )
                         .map(|nested| struct_copy_owner_keys(nested, self.tombstoned_leaves).0)
                     }),
+                    declared_vt,
                 }
             })
             .collect();
