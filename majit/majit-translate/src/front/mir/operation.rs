@@ -7176,7 +7176,29 @@ impl<'a> Lowering<'a> {
                             .into_iter()
                             .nth(index)
                             .expect("aggregate_shape checked the operand index");
-                        let value = self.resolve_operand(mir_bb, operand)?;
+                        let op_ty = operand_tyref(&operand).map(clone_tyref);
+                        let mut value = self.resolve_operand(mir_bb, operand)?;
+                        // Niche `Option<&K>` of a classed instance is that
+                        // instance (`option_payload_instance_class_root`,
+                        // `null_instance`). `InteriorPtrRepr.rtype_getattr`
+                        // of a non-container field is `getinteriorfield`;
+                        // the interior word stays only for a `ContainerType`
+                        // (`_interior_ptr._expose`). Binding that word as the
+                        // Some-arm unions `SomeInstance` with `SomeInteriorPtr`
+                        // (`llannotation.py` `SomeInteriorPtr`,
+                        // `annotator/model.py` `unionof`). The by-value read
+                        // is `materialize_shared_interior_borrow`. An int-bank
+                        // niche (`option_niche_is_int_bank`) stays the
+                        // pointer word.
+                        let niche_instance = self.tyref_is_niche_option_ptr(dest_ty)
+                            && self.option_payload_instance_class_root(dest_ty).is_some();
+                        if niche_instance
+                            && let Some(ty) = op_ty.as_ref()
+                            && let Some(copied) =
+                                self.materialize_shared_interior_borrow(mir_bb, &value, ty)?
+                        {
+                            value = copied;
+                        }
                         // `GcRef(p as usize)`: the operand is the address integer
                         // from `cast_ptr_to_int` + `r_uint`, but the list item
                         // kind is the `GcRef::NULL` `ConstRefNull`
@@ -11204,6 +11226,31 @@ impl<'a> Lowering<'a> {
         interior_annotation_has_field(var) && self.is_shared_by_value_struct_ty(shared_ty)
     }
 
+    /// ITEM Struct named by this word's parent ARRAY
+    /// (`InteriorPtr.PARENTTYPE`, `Array.OF`).
+    ///
+    /// `recast_key` / `recast_value` (`rdict.py`) cast a pointer leaf of
+    /// that ITEM (`struct_root_template_is_gcarray_item`). The by-value
+    /// field struct is not the array element, so its name is not an
+    /// owner. `None` leaves the caller's owner in place.
+    fn interior_gcarray_item_owner(&self, var: &Variable) -> Option<String> {
+        use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+        let interior = annotated_interior(var)?;
+        let LowLevelType::Array(array) = interior.ll_ptrtype.PARENTTYPE.as_ref() else {
+            return None;
+        };
+        let LowLevelType::Struct(item) = &array.OF else {
+            return None;
+        };
+        let name = item._name.as_str();
+        if name.is_empty() {
+            return None;
+        }
+        let reg = self.struct_fields?;
+        crate::annotator::bookkeeper::struct_root_template_is_gcarray_item(reg, name)
+            .then(|| name.to_string())
+    }
+
     /// Leaf copy of a shared `&K` whose binding is a field-annotated
     /// interior word (`emit_inlined_struct_value_read`).
     ///
@@ -11235,13 +11282,17 @@ impl<'a> Lowering<'a> {
         ) else {
             return Ok(None);
         };
-        let owner = nested.item_meta.name_path_str();
         // `InteriorPtr.offsets` already names the field
-        // (`bind_extended_interior_word`). This descriptor only carries
-        // the owner for `recast_key` / `recast_value`. No further field
-        // is peeled between that word and the struct being copied.
-        let container_field =
-            FieldDescriptor::new("", Some(owner.to_string())).with_base_is_deref(true);
+        // (`bind_extended_interior_word`). The owner is the GcArray ITEM
+        // (`interior_gcarray_item_owner`): `recast_key` / `recast_value`
+        // key the cast on that template. The by-value struct's own name
+        // is not an ITEM, so a pointer leaf would stay the
+        // `getinteriorfield` word (`Ptr`) and `setattr` of the instance
+        // field would `unionof` it with `SomeInstance`.
+        let owner = self
+            .interior_gcarray_item_owner(var)
+            .unwrap_or_else(|| nested.item_meta.name_path_str().to_string());
+        let container_field = FieldDescriptor::new("", Some(owner)).with_base_is_deref(true);
         let container_path = interior_field_offset_names(var).unwrap_or_default();
         let copied = self.emit_inlined_struct_value_read(
             mir_bb,

@@ -87859,6 +87859,201 @@ fn nested_noncontainer_field_borrow_is_not_prefix_interior_word() {
     );
 }
 
+/// `Option<&Key>` built from `&(*item).key`. `Key` is a by-value struct
+/// with a GC-instance field; `Key` itself is not a `GcType`.
+///
+/// `InteriorPtrRepr.rtype_getattr` of that container field keeps the
+/// interior word (`_interior_ptr._expose`). A niche `Option<&Key>` of a
+/// classed instance is that instance (`option_payload_instance_class_root`,
+/// `null_instance`). The `Some` arm must be the by-value struct:
+/// `unionof` of `SomeInstance` and `SomeInteriorPtr` raises `UnionError`
+/// (`llannotation.py` `SomeInteriorPtr`, `annotator/model.py` `unionof`).
+/// An int-bank niche stays the pointer word (`option_niche_is_int_bank`).
+///
+/// The pointer leaf of that copy is `cast_gcref_to_instance` or
+/// `cast_base_ptr_to_instance` (`annlowlevel.py`), keyed on the GcArray
+/// ITEM (`rdict.py` `recast_key` / `recast_value`).
+#[test]
+fn gcarray_item_instance_key_option_return_is_not_interior_word() {
+    fn chain_is_interior(graph: &FunctionGraph, var: &Variable) -> bool {
+        let mut current = var;
+        for _ in 0..8 {
+            if super::operation::annotated_interior(current).is_some() {
+                return true;
+            }
+            match op_producer(graph, current) {
+                Some(OpKind::UnaryOp { op, operand, .. }) if op == "same_as" => current = operand,
+                _ => return false,
+            }
+        }
+        super::operation::annotated_interior(current).is_some()
+    }
+
+    let i64_ty = interior_i64();
+    let usize_ty = interior_usize();
+    let bool_ty = interior_bool();
+    let obj = interior_adt(0);
+    let obj_ptr = interior_raw_mut(obj.clone());
+    let key = interior_adt(1);
+    let key_shared = interior_shared(key.clone());
+    let item = interior_adt(2);
+    let item_ptr = interior_raw_mut(item.clone());
+    let option_id = 4u64;
+    let option_ty = option_adt_node(option_id, key_shared.clone());
+    let types = vec![
+        interior_struct(
+            0,
+            &["fixture", "Obj"],
+            &[("n", i64_ty.clone())],
+            8,
+            &[0],
+            false,
+        ),
+        interior_struct(
+            1,
+            &["fixture", "Key"],
+            &[("obj", obj_ptr), ("hash", i64_ty)],
+            16,
+            &[0, 8],
+            false,
+        ),
+        interior_struct(
+            2,
+            &["fixture", "Item"],
+            &[("key", key.clone())],
+            16,
+            &[0],
+            false,
+        ),
+        interior_struct(
+            3,
+            &["fixture", "Wrap"],
+            &[
+                ("length", usize_ty),
+                ("items", interior_array_zero(item.clone())),
+            ],
+            16,
+            &[0, 8],
+            false,
+        ),
+        option_enum(option_id),
+    ];
+    let option_head = option_ty
+        .get("Adt")
+        .cloned()
+        .expect("Option type is an Adt");
+    let some_agg = serde_json::json!({
+        "Aggregate": [
+            {"Adt": [option_head.clone(), 1, null]},
+            [{"Move": interior_place(3, &key_shared)}]
+        ]
+    });
+    let none_agg = serde_json::json!({
+        "Aggregate": [
+            {"Adt": [option_head, 0, null]},
+            []
+        ]
+    });
+    let caller = interior_caller(
+        "option_of_item_key",
+        2,
+        vec![item_ptr.clone(), bool_ty.clone()],
+        option_ty.clone(),
+        vec![
+            interior_local(0, None, &option_ty),
+            interior_local(1, Some("item"), &item_ptr),
+            interior_local(2, Some("flag"), &bool_ty),
+            interior_local(3, Some("r"), &key_shared),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_switch_if(interior_copy(interior_place(2, &bool_ty)), 2, 3),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![
+                    interior_assign(
+                        interior_place(3, &key_shared),
+                        interior_shared_ref_rvalue(interior_field(1, &item_ptr, &item, &key, 0)),
+                    ),
+                    interior_assign(interior_place(0, &option_ty), some_agg),
+                ],
+                interior_goto(4),
+            ),
+            interior_bb(
+                vec![interior_assign(interior_place(0, &option_ty), none_agg)],
+                interior_goto(4),
+            ),
+            interior_trailing_return(),
+        ],
+    );
+    let llbc = llbc_with_declared_gc("fixture", types, vec![caller], &[0, 3]);
+    let graph = lower_interior(&llbc, "option_of_item_key");
+    let mut returned = Vec::new();
+    for block in &graph.blocks {
+        for link in &block.exits {
+            if link.target != graph.returnblock {
+                continue;
+            }
+            let Some(var) = link.args.first().and_then(LinkArg::as_variable) else {
+                continue;
+            };
+            returned.push(var);
+        }
+    }
+    assert!(
+        !returned.is_empty(),
+        "both arms return Option<&Key>; graph={}",
+        graph.dump()
+    );
+    assert!(
+        returned.iter().all(|var| !chain_is_interior(&graph, var)),
+        "Option<&Key> return joins an interior word; graph={}",
+        graph.dump()
+    );
+    let copied = graph_ops(&graph).iter().any(|op| {
+        matches!(
+            &op.kind,
+            OpKind::New { owner, .. } if owner == "fixture::Key" || owner.ends_with("::Key")
+        )
+    });
+    assert!(
+        copied,
+        "Some arm copies Key by value; graph={}",
+        graph.dump()
+    );
+    let key_word = graph_ops(&graph).iter().any(|op| {
+        op.result.as_ref().is_some_and(|var| {
+            super::operation::interior_field_offset_names(var)
+                .is_some_and(|names| names.last().map(String::as_str) == Some("key"))
+        })
+    });
+    assert!(
+        key_word,
+        "the borrow of key stays an interior word; graph={}",
+        graph.dump()
+    );
+    let ops: Vec<SpaceOperation> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| block.operations.iter().cloned())
+        .collect();
+    let obj_read = gcarray_item_field_result(&ops, "key.obj");
+    let stored_obj = gcarray_item_stored_var(&ops, "obj");
+    let stored_kind = gcarray_item_producing(&ops, stored_obj);
+    let cast_root = crate::model::cast_instance_of(stored_kind, obj_read).unwrap_or_else(|| {
+        panic!(
+            "obj leaf is cast_instance of the getinteriorfield, not the raw pointer; got {stored_kind:?}\nops={ops:?}"
+        )
+    });
+    assert_eq!(
+        gcarray_item_class_leaf(cast_root),
+        "Obj",
+        "cast_gcref_to_instance names the GC class; ops={ops:?}"
+    );
+}
+
 /// `{hash, length, chars:[u8;0]}` — a GcStruct with `_arrayfld`, not
 /// the two-field GcArray wrapper. Offset 0 is a prefix field.
 fn hashed_chars_block() -> serde_json::Value {
