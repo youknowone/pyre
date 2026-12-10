@@ -19495,13 +19495,14 @@ pub(in crate::front::mir) fn tyref_tuple_suffix(ty: &TyRef, llbc: &Llbc) -> Stri
     let Some(inputs) = llbc_derived(llbc).value_type_inputs.get() else {
         return plain;
     };
-    let arity = tyref_tuple_arity(ty, llbc);
+    let stripped_ty = TyRef::Other(node.clone().into());
+    let arity = tyref_tuple_arity(&stripped_ty, llbc);
     let mut args = render_adt_type_args(adt, llbc, 0, no_tombstoned_leaves());
     if args.len() != arity {
         return plain;
     }
     for (index, arg) in args.iter_mut().enumerate() {
-        let Some(element) = tyref_tuple_element(ty, index, llbc) else {
+        let Some(element) = tyref_tuple_element(&stripped_ty, index, llbc) else {
             return plain;
         };
         if let Some(root) = tyref_gc_mut_ref_cell_root(
