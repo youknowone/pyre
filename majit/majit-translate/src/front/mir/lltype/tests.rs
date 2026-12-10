@@ -33030,3 +33030,19 @@ fn nested_mut_ref_keeps_a_distinct_outer_write_level() {
     assert!(super::tyref_is_nested_mut_ref(&nested, &llbc));
     assert!(!super::tyref_is_nested_mut_ref(&shared_outer, &llbc));
 }
+
+#[test]
+fn spelling_type_args_keep_return_arrow() {
+    assert_eq!(
+        super::spelling_type_args("Foo<fn() -> u8>"),
+        vec!["fn() -> u8"]
+    );
+}
+
+#[test]
+fn cow_class_root_payload_keeps_return_arrow() {
+    assert_eq!(
+        super::cow_class_root_payload("Cow<'a, Foo<fn() -> u8, i32>>"),
+        Some("Foo<fn() -> u8, i32>")
+    );
+}
