@@ -10415,8 +10415,8 @@ pub extern "C" fn bh_load_from_dict_or_deref_fn(
     let frame = unsafe { &mut *frame_ptr };
     let code_ptr = unsafe { pyre_interpreter::w_code_get_ptr(frame.getcode_w()) };
     let name = unsafe { pyre_interpreter::pyframe::deref_name_and_kind(&*code_ptr, idx_usize).0 };
-    let slot_override = (has_slot != 0).then_some(slot);
-    match frame.load_from_dict_or_deref_value(mapping, slot_override, idx_usize, name) {
+    let has_slot_override = has_slot != 0;
+    match frame.load_from_dict_or_deref_value(mapping, has_slot_override, slot, idx_usize, name) {
         Ok(val) => val,
         Err(err) => {
             publish_residual_call_error(err);

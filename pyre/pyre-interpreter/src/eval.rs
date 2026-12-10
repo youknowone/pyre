@@ -4178,7 +4178,7 @@ impl PyFrame {
                 let roots = pyre_object::gc_roots::push_roots();
                 let fn_slot = roots.base();
                 let _ = roots.pin_root(arg1);
-                self.set_function_typeparams(arg1, arg2)?;
+                self.set_function_typeparams(roots.get(fn_slot), arg2)?;
                 Ok(roots.get(fn_slot))
             }
             IntrinsicFunction2::TypeVarWithBound => self.call_module_helper_value(
@@ -4264,13 +4264,14 @@ impl PyFrame {
 
     /// Value-level `LOAD_FROM_DICT_OR_DEREF` body shared by
     /// `PyFrame::load_from_dict_or_deref` and `bh_load_from_dict_or_deref_fn`.
-    /// When `slot_override` is `Some(slot)` (passed by the JIT from a
+    /// When `has_slot_override` is true (passed by the JIT from a
     /// virtualizable `getarrayitem_vable_r` read), the deref fallback reads
-    /// that live slot rather than `self.locals_w`.
+    /// the pinned `slot_override` rather than `self.locals_w`.
     pub fn load_from_dict_or_deref_value(
         &mut self,
         mapping: PyObjectRef,
-        slot_override: Option<PyObjectRef>,
+        has_slot_override: bool,
+        slot_override: PyObjectRef,
         idx: usize,
         name: &str,
     ) -> Result<PyObjectRef, PyError> {
@@ -4283,7 +4284,7 @@ impl PyFrame {
         let mapping_slot = roots.base();
         let _ = roots.pin_root(mapping);
         let override_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = roots.pin_root(slot_override.unwrap_or(pyre_object::PY_NULL));
+        let _ = roots.pin_root(slot_override);
         let anchor = FrameAnchor::new(self);
         let key = pyre_object::unicodeobject::intern_str_value(name);
         match crate::baseobjspace::getitem(roots.get(mapping_slot), key) {
@@ -4340,7 +4341,7 @@ impl PyFrame {
             idx
         };
         let self_ = unsafe { &mut *anchor.live() };
-        let slot = if slot_override.is_some() {
+        let slot = if has_slot_override {
             roots.get(override_slot)
         } else {
             locals_w!(self_)[deref_idx]
@@ -6066,7 +6067,7 @@ impl OpcodeStepExecutor for PyFrame {
     fn load_from_dict_or_deref(&mut self, idx: usize, name: &str) -> Result<(), PyError> {
         let mapping = self.pop();
         let anchor = FrameAnchor::new(self);
-        let value = self.load_from_dict_or_deref_value(mapping, None, idx, name)?;
+        let value = self.load_from_dict_or_deref_value(mapping, false, PY_NULL, idx, name)?;
         Self::push_anchored(&anchor, value)
     }
 
