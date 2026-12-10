@@ -88,10 +88,12 @@ impl Drop for CurrentFrameGuard {
         // Read forwarded values from the shadow stack before pop_to so we
         // observe any in-place updates the GC may have made.
         let previous = majit_gc::shadow_stack::get(self.save_point);
-        let previous_ec_top = self
-            .ec_top_root_index
-            .map(majit_gc::shadow_stack::get)
-            .unwrap_or(majit_ir::GcRef::NULL);
+        // A direct call: `shadow_stack::get` is an external declaration
+        // with no graph, so it cannot travel as a function value.
+        let previous_ec_top = match self.ec_top_root_index {
+            Some(index) => majit_gc::shadow_stack::get(index),
+            None => majit_ir::GcRef::NULL,
+        };
         majit_gc::shadow_stack::pop_to(self.save_point);
         CURRENT_FRAME.with(|current| current.set(previous.0 as *mut PyFrame));
         if !self.ec.is_null() {
