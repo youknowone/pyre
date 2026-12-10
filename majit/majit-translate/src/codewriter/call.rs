@@ -13301,10 +13301,12 @@ impl CallControl {
     /// `FUNC.ARGS` type is Void or when the actual's `concretetype` is
     /// Void (`jtransform.py add_in_correct_list` returns on
     /// `kind == 'void'`; `call.py getcalldescr` filters
-    /// `x.concretetype is not Void`). Charon can leave a zero-sized
-    /// closure receiver as `Ref` at its construction site even though
-    /// the callee's declared parameter is `Void`; the declared-Void
-    /// half of the drop still uses `FUNC.ARGS`.
+    /// `x.concretetype is not Void`), except a single FrozenPBC actual
+    /// whose formal is Ref, which `rpbc.py` `convert_from_to` /
+    /// `convert_desc` reifies as a GCREF constant. Charon can leave a
+    /// zero-sized closure receiver as `Ref` at its construction site
+    /// even though the callee's declared parameter is `Void`; the
+    /// declared-Void half of the drop still uses `FUNC.ARGS`.
     pub(crate) fn non_void_actual_args_for_target(
         &self,
         target: &CallTarget,
@@ -13770,8 +13772,87 @@ fn actual_is_void(arg: &crate::flowspace::model::Variable) -> bool {
     crate::model::FunctionGraph::concretetype_of(arg) == crate::model::ConcreteType::Void
 }
 
-/// Drop a slot when declared `FUNC.ARGS` or the actual `concretetype`
-/// is Void. `None` when arity does not match the declared list.
+/// Address of a single non-None FrozenPBC constant
+/// (`rpbc.py` `convert_desc` / `HostObject.live_ref_addr`).
+pub(crate) fn single_frozen_pbc_gcref_addr(arg: &crate::flowspace::model::Variable) -> Option<i64> {
+    use crate::annotator::description::DescEntry;
+    use crate::annotator::model::SomeValue;
+    use crate::translator::rtyper::lltypesystem::lltype::_ptr_obj;
+
+    let annotation = arg.annotation.borrow();
+    let SomeValue::PBC(pbc) = annotation.as_deref()? else {
+        return None;
+    };
+    if pbc.can_be_none || pbc.descriptions.len() != 1 {
+        return None;
+    }
+    let desc = pbc.descriptions.values().next()?;
+    if !matches!(desc, DescEntry::Frozen(_)) {
+        return None;
+    }
+    match desc.pyobj_const()? {
+        ConstValue::HostObject(host) => host.live_ref_addr().filter(|&addr| addr != 0),
+        ConstValue::LLPtr(ptr) => match ptr._obj0_value() {
+            Ok(Some(_ptr_obj::IntCast(n))) if n != 0 => Some(n),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `rpbc.py` `pairtype(SingleFrozenPBCRepr, MultipleFrozenPBCRepr).convert_from_to`
+/// / `convert_desc`: a Void single FrozenPBC actual whose formal is Ref
+/// becomes a GCREF Variable of that prebuilt. Missing live address stays
+/// dropped. Do not mutate `arg` (`Variable` is `Rc` identity).
+fn convert_void_frozen_pbc_actual(
+    arg: &crate::flowspace::model::Variable,
+    declared: &crate::model::ValueType,
+) -> Option<crate::flowspace::model::Variable> {
+    if !matches!(declared, crate::model::ValueType::Ref(_)) {
+        return None;
+    }
+    if single_frozen_pbc_gcref_addr(arg).is_none() {
+        return None;
+    }
+    let converted = crate::flowspace::model::Variable::new();
+    converted.set_concretetype(Some(
+        crate::translator::rtyper::lltypesystem::lltype::GCREF.clone(),
+    ));
+    *converted.annotation.borrow_mut() = arg.annotation.borrow().clone();
+    Some(converted)
+}
+
+/// `ConstRefAddr` for identities `drop_void_declared_or_actual` minted
+/// (`convert_desc` Constant as a GCREF Variable). Original args that
+/// already have a defining op are skipped.
+pub(crate) fn frozen_pbc_gcref_const_ops_for_converted(
+    original: &[crate::flowspace::model::Variable],
+    converted: &[crate::flowspace::model::Variable],
+) -> Vec<SpaceOperation> {
+    let mut ops = Vec::new();
+    for arg in converted {
+        if original.iter().any(|o| o == arg) {
+            continue;
+        }
+        let Some(addr) = single_frozen_pbc_gcref_addr(arg) else {
+            continue;
+        };
+        ops.push(SpaceOperation {
+            result: Some(arg.clone()),
+            kind: OpKind::ConstRefAddr(addr),
+        });
+    }
+    ops
+}
+
+/// Drop a slot when declared `FUNC.ARGS` is Void, or when the actual
+/// `concretetype` is Void and it is not a FrozenPBC converted to a
+/// declared Ref. `None` when arity does not match the declared list.
+///
+/// `call.py getcalldescr` asserts
+/// `NON_VOID_ARGS == [T for T in ARGS if T is not lltype.Void]`.
+/// `rpbc.py` `convert_from_to` / `convert_desc` turns a single FrozenPBC
+/// into `Constant(Ptr)` at the call hop, so the actual list agrees.
 fn drop_void_declared_or_actual(
     args: &[crate::flowspace::model::Variable],
     declared: &[crate::model::ValueType],
@@ -13783,8 +13864,10 @@ fn drop_void_declared_or_actual(
         args.iter()
             .zip(declared)
             .filter_map(|(arg, ty)| {
-                if *ty == crate::model::ValueType::Void || actual_is_void(arg) {
+                if *ty == crate::model::ValueType::Void {
                     None
+                } else if actual_is_void(arg) {
+                    convert_void_frozen_pbc_actual(arg, ty)
                 } else {
                     Some(arg.clone())
                 }
@@ -33240,6 +33323,184 @@ mod tests {
             filtered.is_empty(),
             "Void actual is omitted from NON_VOID_ARGS"
         );
+    }
+
+    /// `rpbc.py` `convert_from_to` / `convert_desc`: a Void single
+    /// FrozenPBC actual whose callee `FUNC.ARGS` slot is Ref becomes a
+    /// GCREF of that prebuilt. `call.py getcalldescr` NON_VOID_ARGS
+    /// then matches the callee `'r'` count.
+    #[test]
+    fn void_frozen_pbc_actual_converts_to_declared_ref() {
+        use crate::annotator::bookkeeper::Bookkeeper;
+        use std::rc::Rc;
+
+        let bk = Rc::new(Bookkeeper::new());
+        let class = bk.intern_class_by_qualname("FrozenSpace");
+        bk.set_freeze_classes(HashMap::from([("FrozenSpace".into(), true)]));
+        let cd = bk.getuniqueclassdef(&class).unwrap();
+        let single = bk.intern_prebuilt_instance(0x1000, &cd).unwrap();
+
+        let mut cc = CallControl::new();
+        let path = CallPath::from_segments(["takes_space"]);
+        let mut callee = FunctionGraph::new("takes_space");
+        let formal = callee.alloc_value_var();
+        callee.push_inputarg_var(callee.startblock, formal.clone());
+        callee.push_op_with_result_var(
+            callee.startblock,
+            OpKind::Input {
+                name: "self".to_string(),
+                ty: ValueType::Ref(None),
+                class_root: None,
+                param: None,
+            },
+            formal,
+        );
+        cc.register_function_graph(path, callee);
+
+        let actual = crate::flowspace::model::Variable::new();
+        actual.set_concretetype(crate::model::concrete_to_canonical_lltype(
+            crate::model::ConcreteType::Void,
+        ));
+        *actual.annotation.borrow_mut() = Some(Rc::new(single));
+        let filtered = cc.non_void_actual_args_for_target(
+            &CallTarget::function_path(["takes_space"]),
+            &[actual.clone()],
+        );
+        assert_eq!(filtered.len(), 1);
+        assert_ne!(filtered[0], actual);
+        assert_eq!(
+            FunctionGraph::concretetype_of(&filtered[0]),
+            crate::model::ConcreteType::GcRef
+        );
+        assert_eq!(single_frozen_pbc_gcref_addr(&filtered[0]), Some(0x1000));
+        let ops = frozen_pbc_gcref_const_ops_for_converted(&[actual], &filtered);
+        assert!(matches!(
+            ops.as_slice(),
+            [SpaceOperation {
+                result: Some(dest),
+                kind: OpKind::ConstRefAddr(0x1000),
+            }] if dest == &filtered[0]
+        ));
+    }
+
+    /// FrozenPBC conversion is only for a declared Ref formal. Void vs
+    /// Int stays dropped (`add_in_correct_list` `kind == 'void'`).
+    #[test]
+    fn residual_void_frozen_pbc_actual_is_dropped_when_func_args_is_int() {
+        use crate::annotator::bookkeeper::Bookkeeper;
+        use std::rc::Rc;
+
+        let bk = Rc::new(Bookkeeper::new());
+        let class = bk.intern_class_by_qualname("FrozenIntArg");
+        bk.set_freeze_classes(HashMap::from([("FrozenIntArg".into(), true)]));
+        let cd = bk.getuniqueclassdef(&class).unwrap();
+        let single = bk.intern_prebuilt_instance(0x1000, &cd).unwrap();
+
+        let mut cc = CallControl::new();
+        let path = CallPath::from_segments(["takes_int"]);
+        let mut callee = FunctionGraph::new("takes_int");
+        let formal = callee.alloc_value_var();
+        callee.push_inputarg_var(callee.startblock, formal.clone());
+        callee.push_op_with_result_var(
+            callee.startblock,
+            OpKind::Input {
+                name: "n".to_string(),
+                ty: ValueType::Int,
+                class_root: None,
+                param: None,
+            },
+            formal,
+        );
+        cc.register_function_graph(path, callee);
+
+        let actual = crate::flowspace::model::Variable::new();
+        actual.set_concretetype(crate::model::concrete_to_canonical_lltype(
+            crate::model::ConcreteType::Void,
+        ));
+        *actual.annotation.borrow_mut() = Some(Rc::new(single));
+        let filtered = cc
+            .non_void_actual_args_for_target(&CallTarget::function_path(["takes_int"]), &[actual]);
+        assert!(
+            filtered.is_empty(),
+            "Void FrozenPBC actual is omitted when FUNC.ARGS is Int"
+        );
+    }
+
+    /// Regular `inline_call` R-list length equals the callee `'r'`
+    /// count; the converted actual is a `ConstRefAddr` of the prebuilt.
+    #[test]
+    fn inline_call_r_list_keeps_converted_frozen_pbc_gcref_receiver() {
+        use crate::annotator::bookkeeper::Bookkeeper;
+        use std::rc::Rc;
+
+        let bk = Rc::new(Bookkeeper::new());
+        let class = bk.intern_class_by_qualname("FrozenSpace");
+        bk.set_freeze_classes(HashMap::from([("FrozenSpace".into(), true)]));
+        let cd = bk.getuniqueclassdef(&class).unwrap();
+        let single = bk.intern_prebuilt_instance(0x1000, &cd).unwrap();
+
+        let mut cc = CallControl::new();
+        let path = CallPath::from_segments(["takes_space"]);
+        let mut callee = FunctionGraph::new("takes_space");
+        let formal = callee.alloc_value_var();
+        callee.push_inputarg_var(callee.startblock, formal.clone());
+        callee.push_op_with_result_var(
+            callee.startblock,
+            OpKind::Input {
+                name: "self".to_string(),
+                ty: ValueType::Ref(None),
+                class_root: None,
+                param: None,
+            },
+            formal.clone(),
+        );
+        callee.set_return(callee.startblock, Some(formal));
+        cc.register_function_graph(path.clone(), callee);
+        cc.add_candidate_graph(path);
+
+        let mut caller = FunctionGraph::new("cached_space");
+        let actual = caller.alloc_value_var();
+        actual.set_concretetype(crate::model::concrete_to_canonical_lltype(
+            crate::model::ConcreteType::Void,
+        ));
+        *actual.annotation.borrow_mut() = Some(Rc::new(single));
+        let result = caller
+            .push_op_var(
+                caller.startblock,
+                OpKind::Call {
+                    target: CallTarget::function_path(["takes_space"]),
+                    args: crate::model::call_args(vec![actual]),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .unwrap();
+        caller.set_return(caller.startblock, Some(result));
+        let config = crate::jtransform::GraphTransformConfig::default();
+        let transformed = crate::jtransform::Transformer::new(&config)
+            .with_callcontrol(&mut cc)
+            .transform(&caller);
+        let ops: Vec<&SpaceOperation> = transformed
+            .graph
+            .blocks
+            .iter()
+            .flat_map(|b| &b.operations)
+            .collect();
+        let const_dest = ops.iter().find_map(|op| match &op.kind {
+            OpKind::ConstRefAddr(0x1000) => op.result.clone(),
+            _ => None,
+        });
+        assert!(
+            const_dest.is_some(),
+            "converted FrozenPBC must be ConstRefAddr of the prebuilt"
+        );
+        let inline = ops.iter().find_map(|op| match &op.kind {
+            OpKind::InlineCall { args_r, .. } => Some(args_r.as_slice()),
+            _ => None,
+        });
+        let args_r = inline.expect("Regular call must emit inline_call");
+        assert_eq!(args_r.len(), 1);
+        assert_eq!(Some(args_r[0].clone()), const_dest);
     }
 
     /// Residual `code_instructions_len(code: &CodeObject)`: front Input is

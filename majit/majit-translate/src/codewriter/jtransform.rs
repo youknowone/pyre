@@ -14168,13 +14168,21 @@ impl<'a> Transformer<'a> {
                         .as_deref()
                         .unwrap()
                         .non_void_actual_args_for_target(target, args);
-                    self.handle_regular_call(
-                        op,
-                        target,
-                        &non_void_args,
-                        &effective_result_ty,
-                        graph_name,
-                        graph,
+                    // `call.py getcalldescr` NON_VOID_ARGS; `rpbc.py`
+                    // `convert_from_to` / `convert_desc` Constant(Ptr)
+                    // for a Void FrozenPBC actual whose formal is Ref.
+                    let mut const_prefix =
+                        crate::call::frozen_pbc_gcref_const_ops_for_converted(args, &non_void_args);
+                    prepend_const_prefix(
+                        &mut const_prefix,
+                        self.handle_regular_call(
+                            op,
+                            target,
+                            &non_void_args,
+                            &effective_result_ty,
+                            graph_name,
+                            graph,
+                        ),
                     )
                 }
                 crate::call::CallKind::Residual => {
@@ -14212,11 +14220,15 @@ impl<'a> Transformer<'a> {
                         .as_deref()
                         .unwrap()
                         .non_void_actual_args_for_target(target, args);
+                    // `call.py getcalldescr` NON_VOID_ARGS; `rpbc.py`
+                    // `convert_from_to` / `convert_desc` Constant(Ptr)
+                    // for a Void FrozenPBC actual whose formal is Ref.
+                    let mut ptr_retypes =
+                        crate::call::frozen_pbc_gcref_const_ops_for_converted(args, &call_args);
                     // A `Result` payload read of a ref-banked aggregate
                     // (`FrameBox::new`'s `PyFrame`, `pyerror_to_exc_object`'s
                     // `PyError`) is the raw address (`int`). The parameter
                     // stays a ref. Retype that word before the signature check.
-                    let mut ptr_retypes = Vec::new();
                     if let Some(classes) = self
                         .callcontrol
                         .as_deref()
@@ -18502,6 +18514,11 @@ impl<'a> Transformer<'a> {
             .as_deref()
             .map(|cc| cc.non_void_actual_args_for_graphs(graphs, args))
             .unwrap_or_else(|| args.to_vec());
+        // `call.py getcalldescr` NON_VOID_ARGS; `rpbc.py`
+        // `convert_from_to` / `convert_desc` Constant(Ptr) for a Void
+        // FrozenPBC actual whose formal is Ref.
+        let mut const_prefix =
+            crate::call::frozen_pbc_gcref_const_ops_for_converted(args, &filtered_args);
         let args = filtered_args.as_slice();
         let (args_i, args_r, args_f, _) =
             self.rewrite_call_three_lists(args, graph_name, "call argument (indirect)");
@@ -18537,7 +18554,7 @@ impl<'a> Transformer<'a> {
             &mut self.analysis_cache,
             None,
         );
-        match cc_mut.guess_call_kind(op) {
+        let rewritten = match cc_mut.guess_call_kind(op) {
             crate::call::CallKind::Regular => {
                 let candidates = cc_mut
                     .graphs_from(op)
@@ -18640,7 +18657,8 @@ impl<'a> Transformer<'a> {
                 // family is `regular` or `residual` (`rewrite_op_indirect_call`).
                 unreachable!("indirect calls cannot classify as builtin/recursive")
             }
-        }
+        };
+        prepend_const_prefix(&mut const_prefix, rewritten)
     }
 
     /// Owner string `OpKind::New` can allocate for a niladic struct ctor.
