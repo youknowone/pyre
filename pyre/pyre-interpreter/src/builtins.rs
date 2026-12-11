@@ -22420,14 +22420,17 @@ pub fn try_hash_value(obj: PyObjectRef) -> Result<i64, crate::PyError> {
     // Exact class is int's typedef; LONG_TYPE instances share that class,
     // so the int layout (`is_int`, including tagged immediates) is required.
     unsafe {
+        // str keys are the common case (identifiers, dict/set keys): test them first.
+        if is_exact_type(obj, &pyre_object::STR_TYPE) {
+            return Ok(hash_value(obj));
+        }
         if is_exact_type(obj, &pyre_object::INT_TYPE) && pyre_object::is_int(obj) {
             return Ok(_hash_int(w_int_get_value(obj)));
         }
         if is_exact_type(obj, &pyre_object::BOOL_TYPE) {
             return Ok(_hash_int(pyre_object::w_bool_get_value(obj) as i64));
         }
-        if is_exact_type(obj, &pyre_object::STR_TYPE)
-            || is_exact_type(obj, &pyre_object::LONG_TYPE)
+        if is_exact_type(obj, &pyre_object::LONG_TYPE)
             || is_exact_type(obj, &pyre_object::FLOAT_TYPE)
             || is_exact_type(obj, &pyre_object::bytesobject::BYTES_TYPE)
         {
