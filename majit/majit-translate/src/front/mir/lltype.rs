@@ -11766,15 +11766,15 @@ pub(in crate::front::mir) fn adt_node_class_root_identity(
     let is_core = matches!(crate_root, "core" | "std" | "alloc");
     let is_enum = matches!(td.kind, TypeDeclKind::Enum(_));
     if has_type_args {
-        // A parameterised workspace ADT (e.g. `CodeObject<C>` used at
-        // its one `ConstantData` instantiation) registers in
-        // `struct_fields` under its ungeneric name like any other
-        // decl, so it resolves to that flat classdef — the same
-        // generics collapse `derive_program_metadata` applies.  The
-        // core/std/alloc container family (`Vec<T>`, `Box<T>`, …)
-        // stays excluded: those map to dedicated annotator models
-        // (lists, wrappers), never to a classdef.  Same crate-root
-        // convention as the trait-bound resolver above.
+        // Layout rows stay on the ungeneric template
+        // (`derive_program_metadata`). The ClassDef key does not:
+        // `objectmodel.specialize` and a class factory (`rstrategies`)
+        // mint one class object per monomorph, and `bookkeeper.py`
+        // `getuniqueclassdef` never unions attribute annotations across
+        // them (`classdesc.py` `generalize_attr`). The suffix is
+        // `struct_instantiation_suffix`. The core/std/alloc container
+        // family (`Vec<T>`, `Box<T>`) stays lltype (lists, wrappers),
+        // never a ClassDef.
         //
         // Split-eligible core enums (`Option<i64>`, `Result<i32, E>`,
         // `ControlFlow<i32, E>`) take the instantiation suffix below so a
@@ -11827,11 +11827,11 @@ pub(in crate::front::mir) fn adt_node_class_root_identity(
             });
             // A generic struct in a harvested foreign-body crate is one
             // class per instantiation (`bookkeeper.py` `getuniqueclassdef`).
-            // Local-crate structs stay unsuffixed (closures). Exclusive
-            // `Range` / `RangeInclusive` are named during type harvest so
-            // the class does not wait on FunDecl crate-root notes. The
-            // container family above stays excluded; Opaque TypeDecls
-            // are not `Struct` and do not match.
+            // Exclusive `Range` / `RangeInclusive` are named during type
+            // harvest so the class does not wait on FunDecl crate-root
+            // notes. The container family above stays excluded; Opaque
+            // TypeDecls are not `Struct` and do not match. A closure env
+            // is not this class (`TypeDeclSrc::Closure`).
             let classed_struct = range_struct_instantiation_suffix(&name, adt, llbc, tombstoned)
                 .is_some()
                 || range_inclusive_struct_instantiation_suffix(&name, adt, llbc, tombstoned)
@@ -11988,8 +11988,10 @@ pub(in crate::front::mir) fn llbc_harvested_foreign_body_crate_root(
 /// other harvested crate is one class per instantiation:
 /// `bookkeeper.py` `getuniqueclassdef` is one ClassDef per class object,
 /// and PyPy `_sre` copies matchers onto distinct context classes
-/// (`rsre_core.specializectx`). Local-crate structs are not split
-/// (prepass4: seeding every suffixed root added closure failures).
+/// (`rsre_core.specializectx`). A local-crate struct splits in
+/// `local_generic_struct_instantiation_suffix`, not here. Suffixed
+/// roots stay unseeded (`struct_root_rows_known`): seeding every
+/// suffixed root union-fails `call_once`.
 ///
 /// Harvested crate roots used to live in TLS (`is_foreign_body_crate_root`);
 /// they now live on `StructFieldRegistry`, and this site reconstructs
@@ -12291,6 +12293,39 @@ fn adt_node_is_entry_family_of_typevar(node: &serde_json::Value, llbc: &Llbc) ->
         .any(|arg| super::json_mentions_typevar(arg, llbc, 0))
 }
 
+/// `<…>` for a generic struct in a local crate.
+///
+/// RPython classes are not generic. `objectmodel.specialize` and a
+/// class factory (`rstrategies`) mint one class object per monomorph;
+/// `bookkeeper.py` `getuniqueclassdef` / `classdesc.py` `ClassDesc`
+/// therefore never union attribute annotations across instantiations
+/// (`ClassDef.generalize_attr`). A closure env is not that class
+/// (`TypeDeclSrc::Closure`). `core` / `std` / `alloc` containers stay
+/// lltype. An unsubstituted argument is not an instantiation
+/// (`type_arg_splits_per_instantiation`). Suffixed roots are not seeded
+/// (`struct_root_rows_known`): seeding every suffixed root union-fails
+/// `call_once`.
+fn local_generic_struct_instantiation_suffix(
+    name_path: &str,
+    adt: &serde_json::Map<String, serde_json::Value>,
+    llbc: &Llbc,
+    tombstoned: &std::collections::HashSet<String>,
+) -> Option<String> {
+    let crate_root = name_path.split("::").next().unwrap_or(name_path);
+    if matches!(crate_root, "core" | "std" | "alloc") {
+        return None;
+    }
+    if !crate::local_crates::is_local_crate_root(crate_root) {
+        return None;
+    }
+    let def_id = type_decl_ref_adt_id(adt)?;
+    let td = llbc.type_by_id(def_id)?;
+    if type_decl_is_closure_env(td) || !matches!(td.kind, TypeDeclKind::Struct(_)) {
+        return None;
+    }
+    split_struct_instantiation_suffix(adt, llbc, tombstoned)
+}
+
 pub(in crate::front::mir) fn struct_instantiation_suffix(
     name_path: &str,
     adt: &serde_json::Map<String, serde_json::Value>,
@@ -12315,6 +12350,7 @@ pub(in crate::front::mir) fn struct_instantiation_suffix(
         .or_else(|| {
             entry_family_holder_struct_instantiation_suffix(name_path, adt, llbc, tombstoned)
         })
+        .or_else(|| local_generic_struct_instantiation_suffix(name_path, adt, llbc, tombstoned))
 }
 
 pub(in crate::front::mir) fn split_struct_instantiation_suffix(

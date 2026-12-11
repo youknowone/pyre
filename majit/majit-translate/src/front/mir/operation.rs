@@ -16508,11 +16508,10 @@ impl<'a> Lowering<'a> {
                     &name_path,
                     self.tombstoned_leaves,
                 ));
-                // A generic struct in a harvested foreign-body crate is
-                // one class per instantiation (`bookkeeper.py`
-                // `getuniqueclassdef`); `Entry<K, V>` is the local-crate
-                // split. An unsuffixed template unions scalar fields
-                // across instantiations.
+                // One class per instantiation (`bookkeeper.py`
+                // `getuniqueclassdef`, `objectmodel.specialize`). An
+                // unsuffixed template unions field annotations across
+                // monomorphs (`classdesc.py` `generalize_attr`).
                 //
                 // The aggregate head is often a bare type_id (same as the
                 // enum arm below). Prefer the destination place's
