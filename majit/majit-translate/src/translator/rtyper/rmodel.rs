@@ -5043,6 +5043,79 @@ mod tests {
     }
 
     #[test]
+    fn interiorptr_rtype_setattr_of_inlined_noncontainer_leaf_emits_setinteriorfield() {
+        use crate::translator::rtyper::lltypesystem::lltype::{
+            Array, InteriorOffset, InteriorPtr, Ptr, PtrTarget, Struct,
+        };
+
+        // Same item as the getattr leaf: `Key { obj, hash }` inlined in
+        // `Item.key`. `InteriorPtrRepr.rtype_setattr` of `key.hash` is
+        // `setinteriorfield` (`rptr.py`; `jtransform.py`
+        // `rewrite_op_setinteriorfield`). `struct_field_type_at_path`
+        // walks the dot; the leaf is not a container.
+        let obj = LowLevelType::Ptr(Box::new(Ptr {
+            TO: PtrTarget::Struct(Struct::new("Obj", vec![("n".into(), LowLevelType::Signed)])),
+        }));
+        let key = LowLevelType::Struct(Box::new(Struct::new(
+            "Key",
+            vec![("obj".into(), obj), ("hash".into(), LowLevelType::Signed)],
+        )));
+        let item = Struct::new("Item", vec![("key".into(), key)]);
+        let array_type = LowLevelType::Array(Box::new(Array::gc(LowLevelType::Struct(Box::new(
+            item.clone(),
+        )))));
+        let iptr = InteriorPtr {
+            PARENTTYPE: Box::new(array_type),
+            TO: Box::new(LowLevelType::Struct(Box::new(item))),
+            offsets: vec![InteriorOffset::Index(0)],
+        };
+        let r_iptr = Arc::new(InteriorPtrRepr::new(iptr.clone()));
+        let r_iptr_dyn: Arc<dyn Repr> = r_iptr.clone();
+        let r_signed: Arc<dyn Repr> = Arc::new(TestRepr::new(LowLevelType::Signed, "SignedRepr"));
+        let (_ann, rtyper) = live_rtyper_for_hop();
+        let hop = empty_hop(&rtyper, "setattr");
+        let v_self = Variable::new();
+        v_self.set_concretetype(Some(r_iptr.lowleveltype().clone()));
+        hop.args_v.borrow_mut().extend([
+            Hlvalue::Variable(v_self),
+            void_field_const("key.hash"),
+            Hlvalue::Constant(Constant::with_concretetype(
+                ConstValue::Int(3),
+                LowLevelType::Signed,
+            )),
+        ]);
+        hop.args_s.borrow_mut().extend([
+            SomeValue::InteriorPtr(SomeInteriorPtr::new(iptr)),
+            const_string_annotation("key.hash"),
+            SomeValue::Integer(SomeInteger::new(false, false)),
+        ]);
+        hop.args_r.borrow_mut().extend([
+            Some(r_iptr_dyn),
+            Some(impossible_repr() as Arc<dyn Repr>),
+            Some(r_signed),
+        ]);
+
+        assert!(r_iptr.rtype_setattr(&hop).unwrap().is_none());
+        let ops = hop.llops.borrow();
+        let set = ops
+            .ops
+            .iter()
+            .find(|op| op.opname == "setinteriorfield")
+            .expect("non-container leaf is setinteriorfield");
+        let field = set
+            .args
+            .iter()
+            .find(|arg| {
+                matches!(
+                    arg,
+                    Hlvalue::Constant(c) if c.value == ConstValue::byte_str("key.hash")
+                )
+            })
+            .expect("field name is key.hash");
+        let _ = field;
+    }
+
+    #[test]
     #[should_panic]
     fn interior_ptr_repr_rejects_multiple_item_offsets_like_rptr_init() {
         use crate::translator::rtyper::lltypesystem::lltype::{Array, InteriorOffset, InteriorPtr};

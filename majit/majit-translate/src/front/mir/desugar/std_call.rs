@@ -4068,6 +4068,7 @@ impl<'a> Lowering<'a> {
                         elem,
                         LinkArg::Value(value),
                         &place.ty,
+                        None,
                     ),
                     _ => Err(LowerError::Unsupported(format!(
                         "bb{mir_bb}: mem place is not a local or a projection"
@@ -4085,6 +4086,7 @@ impl<'a> Lowering<'a> {
                     ProjectionElem::Atom("Deref".to_string()),
                     LinkArg::Value(value),
                     &unit_tyref(),
+                    None,
                 )
             }
             MemSlot::FieldInterior(local) => {

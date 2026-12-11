@@ -5196,6 +5196,7 @@ impl<'a> Lowering<'a> {
                                     elem,
                                     value.into(),
                                     &field_ty,
+                                    None,
                                 )
                             },
                         )?;

@@ -1,6 +1,6 @@
 //! Statement / rvalue / place → SpaceOperation (`rpython/flowspace/operation.py`).
 
-use super::desugar::std_call::ItemInteriorWords;
+use super::desugar::std_call::{ItemInteriorWords, tyrefs_equal};
 use super::*;
 
 /// Low-level word of one `GcArray` ITEM field (`rordereddict.py`
@@ -611,6 +611,34 @@ pub(in crate::front::mir) fn clear_impossible_annotation(var: &Variable) {
     );
     if clear {
         *var.annotation.borrow_mut() = None;
+    }
+}
+
+/// Type `tyref_by_value_struct_decl` classifies for `e.field = v`.
+///
+/// A concrete place type is already that struct. A trait projection is
+/// the struct its impl binds (`resolve_trait_assoc_type_value`) only when
+/// `v` has the place's type (`tyrefs_equal`); the returned binding is what
+/// `heaptracker.py` `all_fielddescrs` flattens. Any other projection stays
+/// the place type, so the store is one field (`lltype.py` `_interior_ptr`
+/// stores one primitive or pointer).
+fn inlined_struct_store_ty<'a>(
+    dest_ty: &'a TyRef,
+    value_ty: Option<&TyRef>,
+    llbc: &Llbc,
+) -> std::borrow::Cow<'a, TyRef> {
+    let Some(node) = tyref_node(dest_ty, llbc).and_then(|n| strip_ty_indirections(n, llbc)) else {
+        return std::borrow::Cow::Borrowed(dest_ty);
+    };
+    if trait_type_projection_args(node).is_none() {
+        return std::borrow::Cow::Borrowed(dest_ty);
+    }
+    if !value_ty.is_some_and(|value_ty| tyrefs_equal(dest_ty, value_ty)) {
+        return std::borrow::Cow::Borrowed(dest_ty);
+    }
+    match trait_assoc_projection_target(node, llbc) {
+        Some(bound) => std::borrow::Cow::Owned(bound),
+        None => std::borrow::Cow::Borrowed(dest_ty),
     }
 }
 
@@ -2894,6 +2922,7 @@ impl<'a> Lowering<'a> {
         elem: ProjectionElem,
         mut value: LinkArg,
         dest_ty: &TyRef,
+        value_ty: Option<&TyRef>,
     ) -> Result<(), LowerError> {
         // `rewrite_op_setfield` drops a void store (`getkind == 'v'`).
         // `RDict.hash_builder` is `BuildHasherDefault<H>` (`rordereddict.py`
@@ -2968,10 +2997,10 @@ impl<'a> Lowering<'a> {
                     ProjectionElem::Atom("Deref".to_string()),
                     value,
                     dest_ty,
+                    value_ty,
                 ),
-                PlaceKind::Projection(parent, projection) => {
-                    self.emit_projection_write(mir_bb, *parent, projection, value, dest_ty)
-                }
+                PlaceKind::Projection(parent, projection) => self
+                    .emit_projection_write(mir_bb, *parent, projection, value, dest_ty, value_ty),
                 other => Err(LowerError::Unsupported(format!(
                     "bb{mir_bb}: integer-newtype field write through {other:?}"
                 ))),
@@ -3374,6 +3403,7 @@ impl<'a> Lowering<'a> {
                                     elem,
                                     value,
                                     &ty,
+                                    None,
                                 );
                             }
                         }
@@ -3479,6 +3509,11 @@ impl<'a> Lowering<'a> {
                     // returns None when `variant_idx.is_some()`; that is
                     // "not an inlined struct field", not a nonzero inlined
                     // offset for `nest_inline_leaf`.
+                    // `e.field = v` copies those leaves only when `v` has
+                    // the place's type (`inlined_struct_store_ty`).
+                    // `lltype.py` `_interior_ptr` stores one primitive or
+                    // pointer otherwise.
+                    let struct_ty = inlined_struct_store_ty(dest_ty, value_ty, self.llbc);
                     if !store_rstr_attr
                         && !store_list_of_str
                         && !store_raw_owned
@@ -3486,7 +3521,7 @@ impl<'a> Lowering<'a> {
                         && indexed_field_parts(field_payload)
                             .is_none_or(|(variant_idx, _)| variant_idx.is_none())
                         && let Some(nested) = tyref_by_value_struct_decl(
-                            dest_ty,
+                            struct_ty.as_ref(),
                             self.llbc,
                             self.tombstoned_leaves,
                             self.gc_struct_ids,
@@ -3548,7 +3583,7 @@ impl<'a> Lowering<'a> {
                                     &words,
                                     &src,
                                     nested,
-                                    dest_ty,
+                                    struct_ty.as_ref(),
                                     container_field.owner_root.as_deref(),
                                     &path,
                                 );
@@ -3573,7 +3608,7 @@ impl<'a> Lowering<'a> {
                                     &words,
                                     &src,
                                     nested,
-                                    dest_ty,
+                                    struct_ty.as_ref(),
                                     container_field.owner_root.as_deref(),
                                     &path,
                                 );
@@ -3585,7 +3620,7 @@ impl<'a> Lowering<'a> {
                             &base,
                             &src,
                             nested,
-                            dest_ty,
+                            struct_ty.as_ref(),
                             &container_field,
                             is_first_struct,
                             field_offset.is_some(),

@@ -75272,6 +75272,281 @@ fn dictentry_entry_at_by_value_key_copies_indexed_item() {
     );
 }
 
+fn slot_key_trait_decl() -> serde_json::Value {
+    serde_json::json!({
+        "def_id": 1,
+        "item_meta": item_meta_json(&["fixture", "SlotKey"], "", false)
+    })
+}
+
+/// `types[0]` binds associated item 0. Two rows of trait 1 keep the
+/// projection off the unique-impl path (`resolve_trait_assoc_type_value`).
+fn slot_key_impl_row(bound: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "impl_trait": {"id": 1, "generics": {"types": []}},
+        "types": [{
+            "kind": {"TraitType": [0, 0]},
+            "skip_binder": {"value": bound}
+        }],
+        "implied_trait_refs": []
+    })
+}
+
+fn trait_impl_ref(impl_id: u64, trait_id: u64) -> serde_json::Value {
+    serde_json::json!({
+        "kind": {
+            "TraitImpl": {
+                "id": impl_id,
+                "generics": {
+                    "regions": [],
+                    "types": [],
+                    "const_generics": [],
+                    "trait_refs": []
+                }
+            }
+        },
+        "trait_decl_ref": {"skip_binder": {"id": trait_id}}
+    })
+}
+
+fn trait_type_projection(traitref: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "TraitType": [
+            traitref,
+            0,
+            {"regions": [], "types": [], "const_generics": [], "trait_refs": []}
+        ]
+    })
+}
+
+/// `(*entry_at_mut(slot)).key = move key` through a declared-GC item.
+///
+/// `field_ty` is the place type. `value_ty` is the moved local. The
+/// item is `InteriorPtrRepr` (`rptr.py`); a by-value struct key is one
+/// `setinteriorfield` per leaf (`heaptracker.py` `all_fielddescrs`,
+/// `jtransform.py` `rewrite_op_setinteriorfield`).
+fn lower_gc_entry_key_store(
+    field_ty: serde_json::Value,
+    value_ty: serde_json::Value,
+) -> FunctionGraph {
+    let i64_ty = interior_i64();
+    let usize_ty = interior_usize();
+    let raw_u8 = interior_raw_mut(interior_u8());
+    let key = interior_c_struct(
+        0,
+        &["fixture", "TwoFieldKey"],
+        &[("hash", i64_ty.clone()), ("obj", raw_u8)],
+        16,
+        &[0, 8],
+        false,
+    );
+    let key_ty = interior_adt(0);
+    let entry = interior_c_struct(
+        1,
+        &["fixture", "Entry"],
+        &[("key", field_ty.clone()), ("value", i64_ty.clone())],
+        24,
+        &[0, 16],
+        false,
+    );
+    let entry_ty = interior_adt(1);
+    let items_ty = interior_array_zero(entry_ty.clone());
+    let header = interior_c_struct(
+        2,
+        &["fixture", "GcEntries"],
+        &[("length", usize_ty.clone()), ("items", items_ty)],
+        8,
+        &[0, 8],
+        false,
+    );
+    let header_ty = interior_adt(2);
+    let header_ptr = interior_raw_mut(header_ty);
+    let dict = interior_c_struct(
+        3,
+        &["fixture", "Dict"],
+        &[("entries", header_ptr)],
+        8,
+        &[0],
+        false,
+    );
+    let dict_ty = interior_adt(3);
+    let dict_ref = interior_shared(dict_ty);
+    let entry_mut = interior_mut_ref(entry_ty.clone());
+    let unit = interior_unit_ty();
+    let caller = interior_caller(
+        "store_entry_key",
+        3,
+        vec![dict_ref.clone(), usize_ty.clone(), value_ty.clone()],
+        unit.clone(),
+        vec![
+            interior_local(0, None, &unit),
+            interior_local(1, Some("d"), &dict_ref),
+            interior_local(2, Some("i"), &usize_ty),
+            interior_local(3, Some("key"), &value_ty),
+            interior_local(4, Some("e"), &entry_mut),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call(
+                    1,
+                    vec![
+                        interior_copy(interior_place(1, &dict_ref)),
+                        interior_copy(interior_place(2, &usize_ty)),
+                    ],
+                    interior_place(4, &entry_mut),
+                    2,
+                    1,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![
+                    interior_assign(
+                        interior_field(4, &entry_mut, &entry_ty, &field_ty, 0),
+                        serde_json::json!({
+                            "Use": [{"Move": interior_place(3, &value_ty)}, "No"]
+                        }),
+                    ),
+                    interior_assign(
+                        interior_place(0, &unit),
+                        serde_json::json!({"Aggregate": ["Tuple", []]}),
+                    ),
+                ],
+                interior_return(),
+            ),
+        ],
+    );
+    let entry_at = interior_opaque(
+        1,
+        &["pyre_object", "rordereddict", "<Impl>", "entry_at_mut"],
+        vec![dict_ref, usize_ty],
+        entry_mut,
+    );
+    let llbc = llbc_with_types_traits(
+        "fixture",
+        vec![key, entry, header, dict],
+        vec![caller, entry_at],
+        vec![gctype_trait_decl(), slot_key_trait_decl()],
+        vec![
+            gctype_impl_row(2),
+            slot_key_impl_row(&i64_ty),
+            slot_key_impl_row(&key_ty),
+        ],
+    );
+    lower_interior(&llbc, "store_entry_key")
+}
+
+fn interior_key_write_names(graph: &FunctionGraph) -> Vec<String> {
+    graph_ops(graph)
+        .into_iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::InteriorFieldWrite { field, .. } => Some(field.name.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn field_key_write_names(graph: &FunctionGraph) -> Vec<String> {
+    graph_ops(graph)
+        .into_iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::FieldWrite { field, .. } => Some(field.name.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Concrete `TwoFieldKey` through declared-GC `entry_at_mut` is the
+/// same leaf copy as the read (`all_interiorfielddescrs`).
+#[test]
+fn dictentry_interior_entry_at_mut_concrete_key_writes_leaves() {
+    let key_ty = interior_adt(0);
+    let graph = lower_gc_entry_key_store(key_ty.clone(), key_ty);
+    let names = interior_key_write_names(&graph);
+    assert!(
+        names.iter().any(|name| name == "key.hash"),
+        "interior={names:?} ops={:?}",
+        graph_ops(&graph)
+    );
+    assert!(
+        names.iter().any(|name| name == "key.obj"),
+        "interior={names:?} ops={:?}",
+        graph_ops(&graph)
+    );
+    assert!(
+        !names.iter().any(|name| name == "key"),
+        "the struct is not one setinteriorfield of key; interior={names:?}"
+    );
+}
+
+/// Place type and value type are the same associated type, and the
+/// selected impl binds it to the two-field struct. `all_fielddescrs`
+/// stores `key.hash` and `key.obj`.
+#[test]
+fn dictentry_interior_entry_at_mut_assoc_key_writes_leaves() {
+    let proj = trait_type_projection(trait_impl_ref(2, 1));
+    let graph = lower_gc_entry_key_store(proj.clone(), proj);
+    let names = interior_key_write_names(&graph);
+    assert!(
+        names.iter().any(|name| name == "key.hash"),
+        "interior={names:?} field={:?} ops={:?}",
+        field_key_write_names(&graph),
+        graph_ops(&graph)
+    );
+    assert!(
+        names.iter().any(|name| name == "key.obj"),
+        "interior={names:?} ops={:?}",
+        graph_ops(&graph)
+    );
+    assert!(
+        !names.iter().any(|name| name == "key"),
+        "the struct is not one setinteriorfield of key; interior={names:?}"
+    );
+}
+
+/// A different value type is not that struct's leaves.
+#[test]
+fn dictentry_interior_entry_at_mut_other_type_stays_one_key() {
+    let proj = trait_type_projection(trait_impl_ref(2, 1));
+    let graph = lower_gc_entry_key_store(proj, interior_i64());
+    let interior = interior_key_write_names(&graph);
+    let field = field_key_write_names(&graph);
+    assert!(
+        !interior.iter().any(|name| name.contains('.'))
+            && !field.iter().any(|name| name.contains('.')),
+        "interior={interior:?} field={field:?}"
+    );
+    assert!(
+        interior.iter().any(|name| name == "key") || field.iter().any(|name| name == "key"),
+        "interior={interior:?} field={field:?} ops={:?}",
+        graph_ops(&graph)
+    );
+}
+
+/// A clause projection with two impls is not a unique binding
+/// (`resolve_trait_assoc_type_value`). The store stays one field.
+#[test]
+fn dictentry_interior_entry_at_mut_unresolved_assoc_stays_one_key() {
+    let proj = trait_type_projection(serde_json::json!({
+        "kind": {"Clause": {"Bound": [0, 0]}},
+        "trait_decl_ref": {"skip_binder": {"id": 1}}
+    }));
+    let graph = lower_gc_entry_key_store(proj.clone(), proj);
+    let interior = interior_key_write_names(&graph);
+    let field = field_key_write_names(&graph);
+    assert!(
+        !interior.iter().any(|name| name.contains('.'))
+            && !field.iter().any(|name| name.contains('.')),
+        "interior={interior:?} field={field:?}"
+    );
+    assert!(
+        interior.iter().any(|name| name == "key") || field.iter().any(|name| name == "key"),
+        "interior={interior:?} field={field:?} ops={:?}",
+        graph_ops(&graph)
+    );
+}
+
 /// `entry_at_mut(slot).value = v` stays a call. The store is `setfield`
 /// (`PtrRepr.rtype_setattr`). `gct_setfield` is the gc write.
 #[test]
