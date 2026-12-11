@@ -19696,6 +19696,184 @@ fn wrapping_neg_of_usize_is_bare_neg() {
     );
 }
 
+fn is_power_of_two_binops(ops: &[&SpaceOperation]) -> Vec<(String, ValueType)> {
+    ops.iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::BinOp { op, result_ty, .. } => Some((op.clone(), result_ty.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn assert_lowered_is_power_of_two(graph: &FunctionGraph, mask: Option<u64>) {
+    let ops = graph_ops(graph);
+    let mut expect = Vec::new();
+    if mask.is_some() {
+        expect.push(("and".to_string(), ValueType::Unsigned));
+    }
+    expect.extend([
+        ("ne".to_string(), ValueType::Int),
+        ("sub".to_string(), ValueType::Unsigned),
+        ("and".to_string(), ValueType::Unsigned),
+        ("eq".to_string(), ValueType::Int),
+        ("and".to_string(), ValueType::Int),
+    ]);
+    assert_eq!(is_power_of_two_binops(&ops), expect, "ops={ops:?}");
+    if let Some(mask) = mask {
+        assert!(has_and_const_uint(&ops, mask), "ops={ops:?}");
+    }
+    assert!(
+        ops.iter().any(|op| matches!(op.kind, OpKind::ConstUInt(0))),
+        "ops={ops:?}"
+    );
+    assert!(
+        ops.iter().any(|op| matches!(op.kind, OpKind::ConstUInt(1))),
+        "ops={ops:?}"
+    );
+    assert!(
+        !ops.iter().any(|op| matches!(op.kind, OpKind::ConstInt(_))),
+        "ops={ops:?}"
+    );
+    assert!(
+        call_leafs(&ops).is_empty(),
+        "is_power_of_two must not residualize; ops={ops:?}"
+    );
+    let prod = graph
+        .blocks
+        .iter()
+        .find(|block| {
+            block
+                .operations
+                .iter()
+                .any(|op| matches!(&op.kind, OpKind::BinOp { op, .. } if op == "ne"))
+        })
+        .expect("ne block");
+    assert_eq!(prod.exits.len(), 1);
+    assert!(prod.exitswitch.is_none());
+}
+
+fn lower_is_power_of_two(
+    caller: &str,
+    callee: &[&str],
+    arg_ty: serde_json::Value,
+) -> FunctionGraph {
+    let bool_ty = serde_json::json!({"Scalar": "Bool"});
+    let llbc = std_extern_call_fixture(caller, callee, &[arg_ty], bool_ty);
+    crate::test_support::lower_function(&llbc, caller).expect("lower is_power_of_two")
+}
+
+#[test]
+fn is_power_of_two_of_usize_is_straight_line_uint_ops() {
+    let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
+    let graph = lower_is_power_of_two(
+        "is_power_of_two_usize",
+        &["core", "num", "<Impl>", "is_power_of_two"],
+        usize_ty,
+    );
+    let mask = if crate::layout::target_word_size() == 8 {
+        None
+    } else {
+        Some(0xFFFF_FFFF)
+    };
+    assert_lowered_is_power_of_two(&graph, mask);
+}
+
+#[test]
+fn is_power_of_two_of_usize_primitive_self_path() {
+    let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
+    let graph = lower_is_power_of_two(
+        "is_power_of_two_usize_self",
+        &["core", "num", "usize", "is_power_of_two"],
+        usize_ty,
+    );
+    let mask = if crate::layout::target_word_size() == 8 {
+        None
+    } else {
+        Some(0xFFFF_FFFF)
+    };
+    assert_lowered_is_power_of_two(&graph, mask);
+}
+
+#[test]
+fn is_power_of_two_of_u64_has_no_mask() {
+    let u64_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U64"}}});
+    let graph = lower_is_power_of_two(
+        "is_power_of_two_u64",
+        &["core", "num", "<Impl>", "is_power_of_two"],
+        u64_ty,
+    );
+    assert_lowered_is_power_of_two(&graph, None);
+}
+
+#[test]
+fn is_power_of_two_of_u32_masks_then_tests() {
+    let u32_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
+    let graph = lower_is_power_of_two(
+        "is_power_of_two_u32",
+        &["core", "num", "<Impl>", "is_power_of_two"],
+        u32_ty,
+    );
+    assert_lowered_is_power_of_two(&graph, Some(0xFFFF_FFFF));
+}
+
+#[test]
+fn is_power_of_two_of_u16_masks_then_tests() {
+    let u16_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U16"}}});
+    let graph = lower_is_power_of_two(
+        "is_power_of_two_u16",
+        &["core", "num", "<Impl>", "is_power_of_two"],
+        u16_ty,
+    );
+    assert_lowered_is_power_of_two(&graph, Some(0xFFFF));
+}
+
+#[test]
+fn is_power_of_two_of_u8_masks_then_tests() {
+    let u8_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U8"}}});
+    let graph = lower_is_power_of_two(
+        "is_power_of_two_u8",
+        &["core", "num", "<Impl>", "is_power_of_two"],
+        u8_ty,
+    );
+    assert_lowered_is_power_of_two(&graph, Some(0xFF));
+}
+
+#[test]
+fn is_power_of_two_of_i64_stays_a_call() {
+    let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
+    let graph = lower_is_power_of_two(
+        "is_power_of_two_i64",
+        &["core", "num", "<Impl>", "is_power_of_two"],
+        i64_ty,
+    );
+    let ops = graph_ops(&graph);
+    assert!(
+        call_leafs(&ops)
+            .iter()
+            .any(|leaf| leaf == "is_power_of_two"),
+        "i64::is_power_of_two must stay a call; ops={ops:?}"
+    );
+    assert!(!has_binop(&ops, "ne"), "ops={ops:?}");
+}
+
+#[test]
+fn is_power_of_two_of_u128_stays_a_call() {
+    let u128_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U128"}}});
+    let graph = lower_is_power_of_two(
+        "is_power_of_two_u128",
+        &["core", "num", "<Impl>", "is_power_of_two"],
+        u128_ty,
+    );
+    let ops = graph_ops(&graph);
+    assert!(
+        call_leafs(&ops)
+            .iter()
+            .any(|leaf| leaf == "is_power_of_two"),
+        "u128::is_power_of_two must stay a call; ops={ops:?}"
+    );
+    assert!(!has_binop(&ops, "ne"), "ops={ops:?}");
+}
+
 fn is_lltype_direct_ptradd(op: &SpaceOperation) -> bool {
     matches!(
         &op.kind,
