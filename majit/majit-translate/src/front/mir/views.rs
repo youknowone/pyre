@@ -1857,12 +1857,28 @@ impl<'a> Lowering<'a> {
         dest_local: usize,
         header: Variable,
     ) -> Result<Variable, LowerError> {
+        // `InteriorPtrRepr` keeps a GC field view as its parent plus path.
+        // The native residual ABI needs a raw Vec header, so spill its words
+        // into a temporary raw cell; never expose an address into the GC owner.
+        // This is the same native-ABI spill as `address.rs` raw scalar borrows.
+        let spill = inline_vec_field_producer(&self.graph, &header, false)
+            .filter(|(_, field, _)| {
+                field.owner_declared_gc == Some(true) && !field_owner_is_option_some(field)
+            })
+            .map(|(base, field, _)| {
+                let bb = self.emit_bb(mir_bb);
+                spill_gc_header(&mut self.graph, bb, &base, &field)
+            });
         let view = self.emit_path_call(
             mir_bb,
             "pyre_object::gc_roots::gcarray_from_pyobject_vec",
-            vec![header],
+            vec![spill.clone().unwrap_or(header)],
             ValueType::Ref(None),
         );
+        if let Some(raw) = spill {
+            let bb = self.emit_bb(mir_bb);
+            super::address::emit_raw_cell_free(&mut self.graph, bb, raw);
+        }
         // The residual copies the vec into a length-prefixed object
         // GcArray (`ll_fixed_items`). A list that is never resized is
         // `FixedSizeListRepr`; its annotation is the position ListDef
@@ -1890,6 +1906,175 @@ impl<'a> Lowering<'a> {
             .as_variable()
             .expect("cast_instance of a Variable stays a Variable")
             .clone())
+    }
+
+    /// Close field-only interior views once all SSI edges exist. Tuple
+    /// construction and phi inputs preserve the field's Repr (`rtuple.py`,
+    /// `rptr.py InteriorPtrRepr`); they must not turn a native header into a
+    /// standalone tagged Option or expose a GC interior address.
+    pub(in crate::front::mir) fn finish_gc_header_views(&mut self) -> Result<(), LowerError> {
+        enum Fix {
+            Tag {
+                base: Variable,
+                field: FieldDescriptor,
+                none: u64,
+            },
+            Part {
+                base: Variable,
+                field: FieldDescriptor,
+                part: crate::model::VecFieldPart,
+            },
+            Copy {
+                base: Variable,
+                field: FieldDescriptor,
+            },
+        }
+        let mut fixes = Vec::new();
+        for block in &self.graph.blocks {
+            for (index, op) in block.operations.iter().enumerate() {
+                let (operand, kind) = match &op.kind {
+                    OpKind::FieldRead { base, field, .. } if field.name == "__discriminant" => {
+                        let Some((_, ty)) = self
+                            .native_header_tag_sites
+                            .iter()
+                            .find(|(result, _)| op.result.as_ref() == Some(result))
+                        else {
+                            continue;
+                        };
+                        let Some(tag) = self.raw_enum_host_tag(ty)? else {
+                            continue;
+                        };
+                        let Some(none) =
+                            crate::front::host_layout::host_tag_value_for_variant(&tag, 0)
+                        else {
+                            continue;
+                        };
+                        (base, Some(none as u64))
+                    }
+                    OpKind::FieldRead { base, field, .. }
+                        if field_owner_is_option_some(field) && field.vec_part.is_some() =>
+                    {
+                        (base, None)
+                    }
+                    OpKind::Call { target, args, .. } => {
+                        let Some(parts) = target.path_segments() else {
+                            continue;
+                        };
+                        let path = parts.join("::");
+                        let is_copy = path == "pyre_object::gc_roots::gcarray_from_pyobject_vec";
+                        let is_len = majit_ir::rvec::vec_helper_for_path(&path)
+                            .is_some_and(|(op, _)| op == majit_ir::rvec::VecOp::Length);
+                        if !is_copy && !is_len {
+                            continue;
+                        }
+                        let Some(operand) = args.first().and_then(LinkArg::as_variable) else {
+                            continue;
+                        };
+                        let Some(header) = gc_parent_inline_vec_field_var(&self.graph, operand)
+                        else {
+                            continue;
+                        };
+                        let Some((base, field, _)) = field_read_parts(&self.graph, &header) else {
+                            continue;
+                        };
+                        fixes.push((
+                            block.id,
+                            index,
+                            if is_copy {
+                                Fix::Copy { base, field }
+                            } else {
+                                Fix::Part {
+                                    base,
+                                    field,
+                                    part: crate::model::VecFieldPart::Len,
+                                }
+                            },
+                        ));
+                        continue;
+                    }
+                    _ => continue,
+                };
+                let Some(header) = gc_parent_inline_vec_field_var(&self.graph, operand) else {
+                    continue;
+                };
+                let Some((base, field, _)) = field_read_parts(&self.graph, &header) else {
+                    continue;
+                };
+                let fix = if let Some(none) = kind {
+                    Fix::Tag { base, field, none }
+                } else {
+                    let OpKind::FieldRead { field: old, .. } = &op.kind else {
+                        unreachable!()
+                    };
+                    Fix::Part {
+                        base,
+                        field,
+                        part: old.vec_part.expect("header part"),
+                    }
+                };
+                fixes.push((block.id, index, fix));
+            }
+        }
+        // Splice from the end so each recorded operation index remains valid.
+        for (bb, index, fix) in fixes.into_iter().rev() {
+            let original_len = self.graph.block(bb).operations.len();
+            let mut op = self.graph.block(bb).operations[index].clone();
+            let mut free = None;
+            match fix {
+                Fix::Tag { base, field, none } => {
+                    let cap = emit_gc_header_word(
+                        &mut self.graph,
+                        bb,
+                        &base,
+                        &field,
+                        crate::model::VecFieldPart::Cap,
+                    );
+                    let niche = self
+                        .graph
+                        .push_op_var(bb, OpKind::ConstUInt(none), true)
+                        .expect("None niche");
+                    op.kind = OpKind::BinOp {
+                        op: "ne".into(),
+                        lhs: cap,
+                        rhs: niche,
+                        result_ty: ValueType::Int,
+                    };
+                }
+                Fix::Part { base, field, part } => {
+                    let mut field = field.with_taken_by_address(false).with_vec_part(part);
+                    if part == crate::model::VecFieldPart::Cap {
+                        field.inline_vec = false;
+                    }
+                    op.kind = OpKind::FieldRead {
+                        base,
+                        field,
+                        ty: ValueType::Int,
+                        pure: false,
+                    };
+                }
+                Fix::Copy { base, field } => {
+                    let raw = spill_gc_header(&mut self.graph, bb, &base, &field);
+                    let OpKind::Call { args, .. } = &mut op.kind else {
+                        unreachable!()
+                    };
+                    args[0] = LinkArg::Value(raw.clone());
+                    free = Some(raw);
+                }
+            }
+            let mut replacement = self.graph.block_mut(bb).operations.split_off(original_len);
+            replacement.push(op);
+            if let Some(ptr) = free {
+                replacement.push(SpaceOperation {
+                    result: None,
+                    kind: OpKind::RawFree { ptr },
+                });
+            }
+            self.graph
+                .block_mut(bb)
+                .operations
+                .splice(index..=index, replacement);
+        }
+        Ok(())
     }
 
     /// `&vec`, `&mut vec`, `&vec[..]`, `&mut vec[..]` of a `Vec<PyObjectRef>`
@@ -5506,16 +5691,263 @@ pub(in crate::front::mir) fn fat_field_producer_of(
     None
 }
 
+fn emit_gc_header_word(
+    graph: &mut FunctionGraph,
+    bb: BlockId,
+    base: &Variable,
+    field: &FieldDescriptor,
+    part: crate::model::VecFieldPart,
+) -> Variable {
+    let mut field = field
+        .clone()
+        .with_taken_by_address(false)
+        .with_vec_part(part);
+    if part == crate::model::VecFieldPart::Cap {
+        field.inline_vec = false;
+    }
+    graph
+        .push_op_var(
+            bb,
+            OpKind::FieldRead {
+                base: base.clone(),
+                field,
+                ty: ValueType::Int,
+                pure: false,
+            },
+            true,
+        )
+        .expect("GC header word")
+}
+
+fn spill_gc_header(
+    graph: &mut FunctionGraph,
+    bb: BlockId,
+    base: &Variable,
+    field: &FieldDescriptor,
+) -> Variable {
+    let layout = crate::vec_layout::probe();
+    let word = crate::layout::target_word_size();
+    let mut words = Vec::new();
+    for (part, offset) in [
+        (crate::model::VecFieldPart::Cap, layout.cap_offset),
+        (crate::model::VecFieldPart::Buf, layout.ptr_offset),
+        (crate::model::VecFieldPart::Len, layout.len_offset),
+    ] {
+        let value = emit_gc_header_word(graph, bb, base, field, part);
+        words.push((value, offset));
+    }
+    let raw = super::address::emit_raw_cell_malloc(graph, bb, 3 * word);
+    for (value, offset) in words {
+        let offset = graph
+            .push_op_var(bb, OpKind::ConstUInt(offset as u64), true)
+            .expect("header offset");
+        graph.block_mut(bb).operations.push(SpaceOperation {
+            result: None,
+            kind: OpKind::RawStore {
+                base: raw.clone(),
+                offset,
+                value,
+                item_ty: ValueType::Unsigned,
+                itemsize: word,
+                is_item_signed: false,
+            },
+        });
+    }
+    raw
+}
+
+fn producer_op<'a>(graph: &'a FunctionGraph, var: &Variable) -> Option<&'a SpaceOperation> {
+    graph.blocks.iter().find_map(|block| {
+        block
+            .operations
+            .iter()
+            .find(|op| op.result.as_ref() == Some(var))
+    })
+}
+
+fn call_forwards_one_operand(target: &CallTarget) -> bool {
+    let CallTarget::FunctionPath { segments, .. } = target else {
+        return false;
+    };
+    matches!(
+        segments.last().map(|s| s.as_str()),
+        Some("__cast_instance_intrinsic" | "cast_int_to_ptr" | "same_as" | "cast_pointer")
+    )
+}
+
+fn field_owner_is_option_some(field: &FieldDescriptor) -> bool {
+    field.owner_root.as_deref().is_some_and(|owner| {
+        owner.rsplit("::").next() == Some("Some")
+            && (owner.contains("option::Option")
+                || owner.contains("::Option")
+                || owner.contains("Option<"))
+    })
+}
+
+// Tuple construction transports an interior view unchanged. Recover the
+// unique stored value, as `rtuple.py` transports its field's Repr; this is
+// not a read of an arbitrary mutable object's field.
+fn tuple_field_source(
+    graph: &FunctionGraph,
+    base: &Variable,
+    field: &FieldDescriptor,
+) -> Option<Variable> {
+    if !field
+        .owner_root
+        .as_deref()
+        .is_some_and(|root| root.starts_with("Tuple<"))
+    {
+        return None;
+    }
+    // During construction the tuple's allocation op may not be emitted yet;
+    // stores and reads still share the same value. Follow a completed SSI
+    // edge when available, and otherwise inspect that value directly.
+    let allocation = super::resolve_to_producer_op(graph, base)
+        .and_then(|(bb, index)| graph.block(bb).operations[index].result.as_ref())
+        .unwrap_or(base);
+    let mut source: Option<Variable> = None;
+    for op in graph.blocks.iter().flat_map(|block| &block.operations) {
+        if let OpKind::FieldWrite {
+            base: written,
+            field: slot,
+            value,
+            ..
+        } = &op.kind
+            && written == allocation
+            && slot.name == field.name
+        {
+            let value = value.as_variable()?;
+            if source.as_ref().is_some_and(|seen| seen != value) {
+                return None;
+            }
+            source = Some(value.clone());
+        }
+    }
+    source
+}
+
+fn is_gc_parent_inline_vec_field(field: &FieldDescriptor) -> bool {
+    // `Option::Some.__pos_0` can be `inline_vec` + `owner_declared_gc`
+    // after `__cast_instance_intrinsic`; that payload is not the parent
+    // GC field (`InteriorPtrRepr` `parentptrtype` is Arguments, not the
+    // niched variant).
+    field.vec_part.is_none()
+        && field.owner_declared_gc == Some(true)
+        && field.inline_vec
+        && !field_owner_is_option_some(field)
+}
+
+/// Result of a GC `Vec` / `Option<Vec>` parent-field FieldRead, walking
+/// `__cast_instance_intrinsic`, `same_as` / `cast_pointer`,
+/// `Option::Some.__pos_0`, and `Block.inputargs` phis.
+///
+/// `InteriorPtrRepr` field-only (`rptr.py` `numitemoffsets == 0`):
+/// the payload is the parent field, not a getfield of the niched cap
+/// word as a GCREF (`rewrite_op_getsubstruct` is raw-only).
+/// `match &self.keyword_names_w { Some(names) => names.len() }` passes
+/// the FieldRead through a successor phi (`flowcontext.py` `mergeblock`);
+/// `rptr.py` `InteriorPtrRepr.rtype_getattr` of a non-container field
+/// is still `getinteriorfield` of that parent path.
+pub(in crate::front::mir) fn gc_parent_inline_vec_field_var(
+    graph: &FunctionGraph,
+    start: &Variable,
+) -> Option<Variable> {
+    gc_parent_inline_vec_field_var_walk(graph, start, 16)
+}
+
+fn gc_parent_inline_vec_field_var_walk(
+    graph: &FunctionGraph,
+    start: &Variable,
+    depth: u32,
+) -> Option<Variable> {
+    if depth == 0 {
+        return None;
+    }
+    if let Some(op) = producer_op(graph, start) {
+        return match &op.kind {
+            OpKind::FieldRead { field, .. } if is_gc_parent_inline_vec_field(field) => {
+                Some(start.clone())
+            }
+            OpKind::FieldRead { base, field, .. }
+                if field.name == "__pos_0" && field_owner_is_option_some(field) =>
+            {
+                gc_parent_inline_vec_field_var_walk(graph, base, depth - 1)
+            }
+            OpKind::FieldRead { base, field, .. } => {
+                let source = tuple_field_source(graph, base, field)?;
+                gc_parent_inline_vec_field_var_walk(graph, &source, depth - 1)
+            }
+            OpKind::Call { target, args, .. } if call_forwards_one_operand(target) => {
+                let arg = args.first().and_then(LinkArg::as_variable)?;
+                gc_parent_inline_vec_field_var_walk(graph, arg, depth - 1)
+            }
+            // `IDENTITY_OPS` (`same_as`, `cast_pointer`). Negation / not
+            // are not parent-pointer casts.
+            OpKind::UnaryOp { op, operand, .. } if op == "same_as" || op == "cast_pointer" => {
+                gc_parent_inline_vec_field_var_walk(graph, operand, depth - 1)
+            }
+            _ => None,
+        };
+    }
+    // `Block.inputargs` phi: every predecessor must agree
+    // (`malloc.py` `compute_lifetimes` unions link args / inputargs).
+    let (target_id, slot) = graph.blocks.iter().find_map(|block| {
+        block
+            .inputargs
+            .iter()
+            .position(|arg| arg == start)
+            .map(|slot| (block.id, slot))
+    })?;
+    let mut found: Option<Variable> = None;
+    let mut saw_pred = false;
+    for block in &graph.blocks {
+        for link in &block.exits {
+            if link.target != target_id {
+                continue;
+            }
+            saw_pred = true;
+            let arg = link.args.get(slot).and_then(LinkArg::as_variable)?;
+            let header = gc_parent_inline_vec_field_var_walk(graph, arg, depth - 1)?;
+            match &found {
+                None => found = Some(header),
+                Some(seen) if seen == &header => {}
+                Some(_) => return None,
+            }
+        }
+    }
+    if saw_pred { found } else { None }
+}
+
+fn field_read_parts(
+    graph: &FunctionGraph,
+    var: &Variable,
+) -> Option<(Variable, FieldDescriptor, bool)> {
+    let op = producer_op(graph, var)?;
+    match &op.kind {
+        OpKind::FieldRead {
+            base, field, pure, ..
+        } => Some((base.clone(), field.clone(), *pure)),
+        _ => None,
+    }
+}
+
 /// `(base, field, pure)` of an inline `Vec` field read that produced `vec_var`.
 ///
 /// `admit_plain_int_len` is the look-inside-length arm: a one-word Int
 /// field that is not stamped `inline_vec` is still the header `len`
-/// (`rlist.py` `ll_length`).
+/// (`rlist.py` `ll_length`). A GC `Option<Vec>` Some payload peels to
+/// the parent field (`InteriorPtrRepr` `parentptrtype`) so `.len()` is
+/// `{field}.len`, not a getfield of the niched cap word.
 pub(in crate::front::mir) fn inline_vec_field_producer(
     graph: &FunctionGraph,
     vec_var: &Variable,
     admit_plain_int_len: bool,
 ) -> Option<(Variable, FieldDescriptor, bool)> {
+    if let Some(header) = gc_parent_inline_vec_field_var(graph, vec_var)
+        && let Some(parts) = field_read_parts(graph, &header)
+    {
+        return Some(parts);
+    }
     graph.blocks.iter().find_map(|block| {
         block.operations.iter().find_map(|op| {
             if op.result.as_ref() != Some(vec_var) {
@@ -5586,18 +6018,17 @@ pub(in crate::front::mir) fn inline_vec_field_part(
     // already suffixes `.len`. Keep the original flag so wide-item
     // fields still take getattr+len and one-word fields take the
     // Signed `{name}.len` getattr.
-    // `try_ensure` mints a `Variable.copy()` and `Block.renamevariables`
-    // rewrites existing uses (`ssa.py` `SSA_to_SSI`). The new component
-    // read has to name that local; binding the producer would leave a
-    // base with no definition in this block.
-    let base = graph
-        .try_ensure_variable_at_block_local(bb_id, &base)
-        .unwrap_or(base);
+    // A GC Option/Vec Some-arm peels the parent field across a phi
+    // (`gc_parent_inline_vec_field_var`). Minting an inputarg here,
+    // while later predecessors still `set_goto`, disagrees with
+    // `Link.args` (`encode_code_points`). `thread_undefined_field_bases`
+    // after the CFG closes is `ssa.py` `SSA_to_SSI`.
     let ty = match part {
         crate::model::VecFieldPart::Buf => buf_ty,
         crate::model::VecFieldPart::FatData => fat_part_value_type(part, field.owner_declared_gc),
         crate::model::VecFieldPart::FatVtable => ValueType::Ref(None),
-        crate::model::VecFieldPart::Len
+        crate::model::VecFieldPart::Cap
+        | crate::model::VecFieldPart::Len
         | crate::model::VecFieldPart::FatLen
         | crate::model::VecFieldPart::FatMeta
         | crate::model::VecFieldPart::HostNicheWord => ValueType::Int,
@@ -5624,11 +6055,12 @@ pub(in crate::front::mir) fn retarget_vec_operand(
     if reaches_declared_vable_array(graph, vec_var) {
         return vec_var.clone();
     }
-    let buf_ty = ValueType::Ref(None);
+    let buf_ty = ValueType::Int;
     if let Some(res) = inline_vec_field_part(graph, bb_id, vec_var, part, buf_ty) {
         return res;
     }
     let name = match part {
+        crate::model::VecFieldPart::Cap => "cap",
         crate::model::VecFieldPart::Buf => "buf",
         crate::model::VecFieldPart::Len => "len",
         // A fat box is not a `Vec`. Loading `len` off the already-loaded
@@ -5642,10 +6074,12 @@ pub(in crate::front::mir) fn retarget_vec_operand(
         }
     };
     let ty = match part {
+        crate::model::VecFieldPart::FatData | crate::model::VecFieldPart::FatVtable => {
+            ValueType::Ref(None)
+        }
         crate::model::VecFieldPart::Buf
-        | crate::model::VecFieldPart::FatData
-        | crate::model::VecFieldPart::FatVtable => ValueType::Ref(None),
-        crate::model::VecFieldPart::Len
+        | crate::model::VecFieldPart::Cap
+        | crate::model::VecFieldPart::Len
         | crate::model::VecFieldPart::FatLen
         | crate::model::VecFieldPart::FatMeta
         | crate::model::VecFieldPart::HostNicheWord => ValueType::Int,
@@ -5662,6 +6096,48 @@ pub(in crate::front::mir) fn retarget_vec_operand(
         },
     });
     res
+}
+
+/// Length-word FieldRead of a `VecFieldPart::Buf` producer.
+///
+/// `rlist.ll_length` of that owner. `jtransform.py` `rewrite_op_getarraysize`
+/// is the GcArray rewrite; a native buffer pointer is never that op.
+pub(in crate::front::mir) fn vec_buf_length_field(
+    graph: &FunctionGraph,
+    data: &Variable,
+) -> Option<(Variable, FieldDescriptor)> {
+    let mut current = data.clone();
+    let mut visited: Vec<u64> = Vec::new();
+    for _ in 0..8 {
+        if visited.contains(&current.id()) {
+            return None;
+        }
+        visited.push(current.id());
+        let (block_id, idx) = resolve_to_producer_op(graph, &current)?;
+        let op = graph
+            .blocks
+            .iter()
+            .find(|block| block.id == block_id)
+            .and_then(|block| block.operations.get(idx))?;
+        match &op.kind {
+            OpKind::UnaryOp {
+                op: name, operand, ..
+            } if name == "same_as" => {
+                current = operand.clone();
+            }
+            OpKind::FieldRead { base, field, .. }
+                if field.vec_part == Some(crate::model::VecFieldPart::Buf) =>
+            {
+                let mut len_field = field.clone().with_vec_part(crate::model::VecFieldPart::Len);
+                if len_field.name == "buf" {
+                    len_field.name = "len".to_string();
+                }
+                return Some((base.clone(), len_field));
+            }
+            _ => return None,
+        }
+    }
+    None
 }
 
 /// Field read of an inline fat pointer (`Box<[T]>`), if `var` is that
@@ -5757,10 +6233,12 @@ pub(crate) fn fat_part_value_type(
 ) -> ValueType {
     match part {
         crate::model::VecFieldPart::FatData if owner_declared_gc == Some(false) => ValueType::Int,
+        crate::model::VecFieldPart::FatData | crate::model::VecFieldPart::FatVtable => {
+            ValueType::Ref(None)
+        }
         crate::model::VecFieldPart::Buf
-        | crate::model::VecFieldPart::FatData
-        | crate::model::VecFieldPart::FatVtable => ValueType::Ref(None),
-        crate::model::VecFieldPart::Len
+        | crate::model::VecFieldPart::Cap
+        | crate::model::VecFieldPart::Len
         | crate::model::VecFieldPart::FatLen
         | crate::model::VecFieldPart::FatMeta
         | crate::model::VecFieldPart::HostNicheWord => ValueType::Int,
@@ -6132,6 +6610,26 @@ pub(in crate::front::mir) fn tyref_one_word_vec_ast(ty: &TyRef, llbc: &Llbc) -> 
     Some(ast)
 }
 
+/// `Option<Cow<str-family>>` or `Option<Vec<one-word>>`: native residual
+/// ABI is the payload's 24-byte header with a scalar niche in word 0
+/// (`host_tag.rs` / `vec_header_layout` cap niche; `GcRef::NO_CONCRETE`
+/// for Cow). JIT-local `Option<Vec<one-word>>` stays a tagged enum
+/// (`tyref_is_niche_option` is false). Discriminant of a GC field peels
+/// to the parent first word as Int (`signature.py` `has_kwarg`).
+pub(in crate::front::mir) fn tyref_is_option_of_header_niche(ty: &TyRef, llbc: &Llbc) -> bool {
+    crate::front::result_exc::tyref_option_payload(ty, llbc).is_some_and(|payload| {
+        tyref_is_cow_str(&payload, llbc) || tyref_rust_vec_item_kind(&payload, llbc).is_some()
+    })
+}
+
+/// `Option<Vec<T>>` of a one-word item. Native layout is the Vec header
+/// itself (`field_layout_is_inline_vec` of the payload); the Option tag
+/// is the cap niche, not a separate `__discriminant` word.
+pub(in crate::front::mir) fn tyref_is_option_of_inline_vec(ty: &TyRef, llbc: &Llbc) -> bool {
+    crate::front::result_exc::tyref_option_payload(ty, llbc)
+        .is_some_and(|payload| tyref_rust_vec_item_kind(&payload, llbc).is_some())
+}
+
 /// Item kind of an `alloc::vec::Vec<T>` whose items are one word — by value,
 /// behind a borrow, or behind a raw pointer, all of which the translator
 /// represents as the address of the raw `{ptr, len, cap}` header
@@ -6142,6 +6640,20 @@ pub(in crate::front::mir) fn tyref_rust_vec_item_kind(
 ) -> Option<majit_ir::rvec::VecItemKind> {
     let ast = tyref_one_word_vec_ast(ty, llbc)?;
     majit_ir::rvec::rust_vec_item_kind_for_spelling(&ast, crate::layout::target_word_size())
+}
+
+/// [`tyref_rust_vec_item_kind`] for a `Vec` held by value, whose three
+/// header words live inline in the owner. A borrowed or raw-pointer `Vec`
+/// is one pointer word.
+pub(in crate::front::mir) fn tyref_inline_rust_vec_item_kind(
+    ty: &TyRef,
+    llbc: &Llbc,
+) -> Option<majit_ir::rvec::VecItemKind> {
+    let obj = tyref_node(ty, llbc)?.as_object()?;
+    if obj.contains_key("Ref") || obj.contains_key("RawPtr") {
+        return None;
+    }
+    tyref_rust_vec_item_kind(ty, llbc)
 }
 
 /// Item spelling of [`tyref_rust_vec_item_kind`]'s `Vec` (`usize`, `i64`, …).

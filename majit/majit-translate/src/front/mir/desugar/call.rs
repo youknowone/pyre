@@ -2100,6 +2100,7 @@ impl<'a> Lowering<'a> {
                             self.bind_str_view_of_receiver(
                                 dest_local,
                                 arg,
+                                first_arg_ty.as_ref(),
                                 &arg_locals,
                                 &call.dest.ty,
                                 bb_id,
@@ -2310,6 +2311,7 @@ impl<'a> Lowering<'a> {
                     self.bind_str_view_of_receiver(
                         dest_local,
                         arg,
+                        first_arg_ty.as_ref(),
                         &arg_locals,
                         &call.dest.ty,
                         bb_id,
@@ -2329,6 +2331,7 @@ impl<'a> Lowering<'a> {
                     self.bind_str_view_of_receiver(
                         dest_local,
                         arg,
+                        first_arg_ty.as_ref(),
                         &arg_locals,
                         &call.dest.ty,
                         bb_id,
@@ -2346,6 +2349,7 @@ impl<'a> Lowering<'a> {
                     self.bind_str_view_of_receiver(
                         dest_local,
                         args[0].clone(),
+                        first_arg_ty.as_ref(),
                         &arg_locals,
                         &call.dest.ty,
                         bb_id,
@@ -5922,45 +5926,13 @@ impl<'a> Lowering<'a> {
                     } else if let Some(len_var) = fat_len {
                         len_var
                     } else {
-                        let len = self
-                            .graph
-                            .alloc_value_var_with_type(crate::model::ConcreteType::Signed);
-                        let len_kind = if str_family_len {
-                            OpKind::Call {
-                                target: CallTarget::FunctionPath {
-                                    segments: vec!["__strlen".to_string()],
-                                    resolved_path: None,
-                                    fun_decl_id: None,
-                                    specialization: crate::parse::GraphSpecialization::Regular,
-                                },
-                                args: crate::model::call_args(vec![args[0].clone()]),
-                                result_ty: ValueType::Int,
-                            }
-                        } else if first_arg_is_list_view {
-                            OpKind::Call {
-                                target: CallTarget::FunctionPath {
-                                    segments: vec!["__len".to_string()],
-                                    resolved_path: None,
-                                    fun_decl_id: None,
-                                    specialization: crate::parse::GraphSpecialization::Regular,
-                                },
-                                args: crate::model::call_args(vec![args[0].clone()]),
-                                result_ty: ValueType::Int,
-                            }
-                        } else {
-                            OpKind::ArrayLen {
-                                base: self.object_slice_arraylen_base(bb_id, &reg, args[0].clone()),
-                                array_type_id: self.slice_object_array_type_id(&reg),
-                                array: None,
-                                nolength: false,
-                                gckind: crate::model::ArrayGcKind::Gc,
-                            }
-                        };
-                        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
-                            result: Some(len.clone()),
-                            kind: len_kind,
-                        });
-                        len
+                        self.emit_slice_len(
+                            bb_id,
+                            &args[0],
+                            str_family_len,
+                            first_arg_is_list_view,
+                            self.slice_object_array_type_id(&reg),
+                        )
                     };
                     self.emit_int_eq_zero(bb_id, dest_local, len);
                     let target_bb = self.block_id[target];
@@ -6452,7 +6424,77 @@ impl<'a> Lowering<'a> {
                         return Ok(());
                     }
                     // No containing field place: the call stays
-                    // (`jtransform.py rewrite_op_getfield` has no field to read).
+                    // (`jtransform.py rewrite_op_getfield` has no field to
+                    // read), except a GCREF `FieldRead` without
+                    // `taken_by_address` is still that field's value.
+                    if tyref_is_copy_scalar_or_thin_ptr(&call.dest.ty, self.llbc)
+                        && !first_arg_ty.as_ref().is_some_and(|ty| {
+                            tyref_is_borrowed_transparent_scalar(
+                                ty,
+                                self.llbc,
+                                self.tombstoned_leaves,
+                                self.gc_struct_ids,
+                                &self.raw_alloc_flavor_structs,
+                                self.struct_fields,
+                            )
+                        })
+                    {
+                        let dest_ty = tyref_to_value_type_with(
+                            &call.dest.ty,
+                            self.llbc,
+                            self.tombstoned_leaves,
+                            self.gc_struct_ids,
+                            &self.raw_alloc_flavor_structs,
+                            self.struct_fields,
+                        );
+                        let field_kind = {
+                            let mut found = None;
+                            for block in &self.graph.blocks {
+                                for op in block.operations.iter().rev() {
+                                    let OpKind::FieldRead { field, .. } = &op.kind else {
+                                        continue;
+                                    };
+                                    if op.result.as_ref() == Some(&args[0])
+                                        && field.vec_part.is_none()
+                                        && !field.inline_vec
+                                    {
+                                        found = Some(op.kind.clone());
+                                        break;
+                                    }
+                                }
+                                if found.is_some() {
+                                    break;
+                                }
+                            }
+                            found
+                        };
+                        if let Some(OpKind::FieldRead {
+                            base,
+                            mut field,
+                            pure,
+                            ..
+                        }) = field_kind
+                        {
+                            field.taken_by_address = false;
+                            let res = self
+                                .graph
+                                .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+                            self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                                result: Some(res.clone()),
+                                kind: OpKind::FieldRead {
+                                    base,
+                                    field,
+                                    ty: dest_ty,
+                                    pure,
+                                },
+                            });
+                            self.local_var[dest_local] = Some(LocalValue::One(res));
+                            let target_bb = self.block_id[target];
+                            let link_args = self.edge_args(mir_bb, target)?;
+                            self.graph.set_goto(bb_id, target_bb, link_args);
+                            return Ok(());
+                        }
+                    }
                 }
                 // `Cell::set(&self, v)` is the containing field's own
                 // `setfield` (`jtransform.py rewrite_op_setfield`).
@@ -6833,13 +6875,20 @@ impl<'a> Lowering<'a> {
                 // `v.reverse()` reaches `<[T]>::reverse` through
                 // `Vec::deref_mut`, which aliases the slice to the `Vec`
                 // header; that is `ll_reverse` on the list.
+                // A whole-list view already lowered to an object-Vec header
+                // has no Rust-typed deref provenance; it is the Ref instance
+                // of the same `ll_reverse`.
                 let (segments, method_hint) = match arg_locals
                     .first()
                     .copied()
                     .flatten()
                     .filter(|_| args.len() == 1 && is_core_slice_reverse(&original_segments))
-                    .and_then(|local| local_is_rust_vec_deref(self.body, self.llbc, local))
-                {
+                    .and_then(|local| {
+                        local_is_rust_vec_deref(self.body, self.llbc, local).or_else(|| {
+                            self.local_is_object_vec_header(local)
+                                .then_some(majit_ir::rvec::VecItemKind::Ref)
+                        })
+                    }) {
                     Some(kind) => (
                         rust_vec_helper_segments(majit_ir::rvec::VecOp::Reverse, kind),
                         None,
@@ -6983,6 +7032,16 @@ impl<'a> Lowering<'a> {
                     &segments,
                     &args,
                     first_arg_ty.as_ref(),
+                    dest_local,
+                    &call.dest.ty,
+                    target,
+                )? {
+                    return Ok(());
+                }
+                if self.try_lower_oparg_try_from(
+                    mir_bb,
+                    &segments,
+                    &args,
                     dest_local,
                     &call.dest.ty,
                     target,
@@ -8003,7 +8062,12 @@ impl<'a> Lowering<'a> {
                 // non-pointer operand, such as a `dyn` fat pointer the vtable
                 // arm could not resolve, keeps the synthetic `__dyn_call`
                 // path with the receiver threaded into `args[0]`.
-                let fn_ptr_family = operand_fn_ptr_family(&dyn_operand, self.llbc);
+                let fn_ptr_family =
+                    if operand_reads_family_field(self.llbc, self.body, &dyn_operand) {
+                        Some(FnPtrFamily::BuiltinFastFunc2)
+                    } else {
+                        operand_fn_ptr_family(&dyn_operand, self.llbc)
+                    };
                 let eval_hook_graphs =
                     eval_hook_graphs_for_call(self.llbc, self.body, &dyn_operand);
                 let profilefunc_graphs = profilefunc_graphs_for_call(self.llbc, &dyn_operand);
@@ -8152,15 +8216,23 @@ impl<'a> Lowering<'a> {
                     }
                 } else if let Some(family) = fn_ptr_family {
                     let funcptr = self.resolve_operand(mir_bb, dyn_operand)?;
-                    let graphs = match family {
-                        FnPtrFamily::BuiltinWrapper => Some(Vec::new()),
-                        FnPtrFamily::Unknown => None,
+                    let (graphs, family_key) = match family {
+                        FnPtrFamily::BuiltinWrapper => (Some(Vec::new()), None),
+                        // rpbc.py FunctionReprBase.call — the family is the slot's value set.
+                        FnPtrFamily::BuiltinFastFunc2 => (
+                            Some(Vec::new()),
+                            Some(crate::model::IndirectFamilyKey::fnptr_field(
+                                crate::runtime_names::shims::FASTFUNC_2_STRUCT_PATH,
+                                crate::runtime_names::shims::FASTFUNC_2_FIELD,
+                            )),
+                        ),
+                        FnPtrFamily::Unknown => (None, None),
                     };
                     OpKind::IndirectCall {
                         funcptr,
                         args,
                         graphs,
-                        family_key: None,
+                        family_key,
                         result_ty,
                     }
                 } else if passes_pairs {
@@ -9112,6 +9184,10 @@ impl<'a> Lowering<'a> {
         } else {
             op_kind
         };
+        let stamp_result_ty = match &op_kind {
+            OpKind::Call { result_ty, .. } => Some(result_ty.clone()),
+            _ => None,
+        };
 
         // Allocate the result Variable now. Bind it to the destination
         // local after copy-in so `p = f(&mut p)` still reads the previous
@@ -9230,6 +9306,34 @@ impl<'a> Lowering<'a> {
                 && !self.string_byte_view_locals.contains(&dest_local)
             {
                 self.string_byte_view_locals.push(dest_local);
+            }
+        }
+        // Leftover dests must be banked before `FrameState.copy`.
+        // Minting Unknown leaves the cell unset; copies then stay
+        // Unknown. `get_value_kind_var` banks Unknown as GCREF, so an
+        // integer dest such as `enter_recursive_frame`
+        // (`RecursionDepthGuard` peels to Unsigned) would put
+        // `stack.len()` in the jitframe gcmap. A GCREF dest such as
+        // `recursion_accounted_activation` would keep the same bank
+        // but lose the kind on every phi, so leftover
+        // `restore_recursive_frame` would take the claim as Unknown.
+        // Stamp after rust-vec / CCHARP / fn-ptr overlays — those
+        // arms are gated on `concretetype().is_none()`.
+        if result_var.concretetype().is_none()
+            && let Some(ty) = stamp_result_ty.as_ref()
+        {
+            let concrete = crate::codewriter::type_state::valuetype_to_concrete_for_legacy(
+                ty,
+                &self.raw_alloc_flavor_structs,
+            );
+            if matches!(
+                concrete,
+                crate::model::ConcreteType::Signed
+                    | crate::model::ConcreteType::Float
+                    | crate::model::ConcreteType::Void
+                    | crate::model::ConcreteType::GcRef
+            ) {
+                crate::model::FunctionGraph::set_concretetype_of_inline(&result_var, concrete);
             }
         }
         // Carrier `Result::expect` via FunDecl / FunctionPath spelling.
@@ -11335,9 +11439,31 @@ impl<'a> Lowering<'a> {
         method_generics: &serde_json::Value,
         bindings: &crate::front::repr_binding::BindingKey,
     ) -> Option<(Vec<String>, Option<(String, String, Option<String>)>)> {
-        let (fn_id, impl_generics) =
-            crate::front::clause_spec::trait_impl_method(payload, self.llbc)?;
-        let generics = merge_impl_and_method_generics(&impl_generics, method_generics);
+        let (fn_id, generics) =
+            match crate::front::clause_spec::trait_impl_method(payload, self.llbc) {
+                Some((fn_id, impl_generics)) => {
+                    let generics = merge_impl_and_method_generics(&impl_generics, method_generics);
+                    (fn_id, generics)
+                }
+                None => {
+                    let (fn_id, generics) = crate::front::clause_spec::trait_default_method(
+                        payload,
+                        method_generics,
+                        self.llbc,
+                    )?;
+                    let fd = self.llbc.fn_by_id(fn_id)?;
+                    if self.spec_body
+                        && let Some(spec) = self.enqueue_spec(
+                            fd,
+                            &generics,
+                            crate::front::repr_binding::BindingKey::all_one(),
+                        )
+                    {
+                        return Some((spec, None));
+                    }
+                    return None;
+                }
+            };
         let fd = self.llbc.fn_by_id(fn_id)?;
         // Blanket `Into` is `U::from(self)` (`blanket_into_devirt`).
         // Naming that graph residualizes the unspecialized Into path;

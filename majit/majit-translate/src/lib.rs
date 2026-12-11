@@ -79,6 +79,7 @@ pub mod hints;
 pub mod inline;
 pub mod layout;
 mod local_crates;
+pub use local_crates::register_local_crate_roots;
 pub mod memory;
 pub mod model;
 pub mod model_ssa;
@@ -4456,9 +4457,18 @@ fn analyze_pipeline_from_module_paths(
     // body did not lower) and still be the target of a residual call.
     // Decorator attrs live on the funcobj either way (`call.py`
     // `guess_call_kind` / `getcalldescr`).
+    drop(trait_method_overrides);
+    drop(trait_concrete_impl_types);
     apply_harvested_funcobj_hints(&mut call_control, &program.harvested_hints);
     let function_count = program.functions.len();
     drop(std::mem::take(&mut program.functions));
+    // `find_all_graphs` is the RSS high-water. Every `SemanticProgram` table
+    // the BFS still needs was already cloned onto `call_control`. Keep only
+    // `inherited_trait_defaults` for the pipeline snapshot after
+    // `make_jitcodes`; drop the rest so the BFS does not sit on a second copy
+    // of `struct_fields` / layouts / ids.
+    let inherited_trait_defaults = std::mem::take(&mut program.inherited_trait_defaults);
+    drop(program);
 
     // RPython: setup_jitdriver(jitdriver_sd) — register every explicit
     // portal and its green/red layout. Portal binding and graph discovery
@@ -4834,6 +4844,7 @@ fn analyze_pipeline_from_module_paths(
             // optional and a driver may leave them empty.
             green_args_spec: driver.green_args_spec.clone(),
             red_args_types: driver.red_args_types.clone(),
+            red_marker_positions: driver.red_marker_positions.clone(),
             virtualizables: driver.virtualizables.clone(),
         })
         .collect();
@@ -4870,7 +4881,7 @@ fn analyze_pipeline_from_module_paths(
         }
         pipeline.jitcode_alias_paths = alias_groups;
     }
-    pipeline.inherited_trait_defaults = program.inherited_trait_defaults.clone();
+    pipeline.inherited_trait_defaults = inherited_trait_defaults;
     pipeline.insns = insns;
     pipeline.descrs = descrs;
     // Snapshotted in `make_jitcodes` from the assembler's shared `all_liveness`
@@ -4949,6 +4960,7 @@ fn register_configured_jitdrivers(
         // into `return portal_runner(*greens, *reds)` with that `jd.numreds`.
         let mut numreds = spec.reds.len();
         let mut extra_declared: Vec<crate::model::ValueType> = Vec::new();
+        let mut autored_positions: Option<Option<Vec<u32>>> = None;
         let portal_path = if !spec.split_portal {
             spec.portal.clone()
         } else {
@@ -4991,6 +5003,28 @@ fn register_configured_jitdrivers(
                         &greens,
                         driver_roots,
                     );
+                    // The marker's explicit red operands are this port's
+                    // declaration of which live variable is which. Record
+                    // `red_marker_positions` against that payload before
+                    // truncating it to the autodetected list
+                    // (`jtransform.py` `autodetect_jit_markers_redvars`,
+                    // `warmspot.py` `make_args_specification`).
+                    let explicit_reds =
+                        match &original.block(marker_block).operations[marker_index].kind {
+                            crate::model::OpKind::Call { args, .. } => args
+                                .iter()
+                                .skip(1 + spec.greens.len())
+                                .filter_map(|a| a.as_variable().cloned())
+                                .collect::<Vec<_>>(),
+                            _ => panic!("jit_merge_point must be a call"),
+                        };
+                    autored_positions =
+                        Some(crate::codewriter::jtransform::red_marker_positions_for(
+                            &spec.portal.canonical_key(),
+                            &reds,
+                            &explicit_reds,
+                            None,
+                        ));
                     // `support.py autodetect_jit_markers_redvars` does
                     // `op.args.extend(reds_v)` on a marker that carries greens
                     // only (`reds='auto'` drivers never pass reds). pyre's
@@ -5137,6 +5171,12 @@ fn register_configured_jitdrivers(
             spec.red_types.clone(),
             spec.portal.clone(),
         );
+        if let Some(positions) = autored_positions {
+            call_control
+                .jitdriver_sd_from_jitdriver_mut(index)
+                .expect("setup_jitdriver just pushed this driver")
+                .red_marker_positions = positions;
+        }
         call_control.set_jitdriver_portal_runner(index, spec.portal_runner.clone());
         // `jitdriver.numreds` after `autodetect_jit_markers_redvars`
         // (`jitdriver_sd_from_jitdriver_mut`). `rewrite_jit_merge_points`
@@ -5311,6 +5351,20 @@ fn make_jitcodes(
         .assembler
         .indirectcalltargets
         .extend(builtin_wrapper_targets);
+
+    let builtin_fastfunc_2_targets: Vec<jitcode::JitCodeHandle> = call_control
+        .builtin_fastfunc_2_indirect_graphs()
+        .iter()
+        .filter_map(|path| {
+            let path = call_control.function_graphs().canonical_path(path);
+            call_control.jitcodes().get(&path).cloned()
+        })
+        .map(jitcode::JitCodeHandle::from)
+        .collect();
+    codewriter
+        .assembler
+        .indirectcalltargets
+        .extend(builtin_fastfunc_2_targets);
 
     // RPython codewriter.py:85: self.assembler.finished(callinfocollection).
     codewriter
@@ -7619,7 +7673,12 @@ mod portal_driver_tests {
                         "jit_merge_point",
                         Some("UnpackIterableJitDriver".into()),
                     ),
-                    args: crate::model::call_args(vec![receiver, green.clone()]),
+                    args: crate::model::call_args(vec![
+                        receiver,
+                        green.clone(),
+                        w_iterator.clone(),
+                        items.clone(),
+                    ]),
                     result_ty: ValueType::Void,
                 },
             });
@@ -7670,9 +7729,10 @@ mod portal_driver_tests {
         let w_iterator = Variable::named("w_iterator");
         let items = Variable::named("items");
         let extra = Variable::named("hook_payload");
-        for variable in [&receiver, &green, &w_iterator, &items, &extra] {
+        for variable in [&receiver, &green, &w_iterator, &items] {
             FunctionGraph::set_concretetype_of_inline(variable, ConcreteType::GcRef);
         }
+        FunctionGraph::set_concretetype_of_inline(&extra, ConcreteType::Void);
         graph.block_mut(graph.startblock).inputargs =
             vec![green.clone(), w_iterator.clone(), items.clone()];
         graph
@@ -7692,7 +7752,13 @@ mod portal_driver_tests {
                         "jit_merge_point",
                         Some("UnpackIterableJitDriver".into()),
                     ),
-                    args: crate::model::call_args(vec![receiver, green.clone(), extra.clone()]),
+                    args: crate::model::call_args(vec![
+                        receiver,
+                        green.clone(),
+                        w_iterator.clone(),
+                        items.clone(),
+                        extra.clone(),
+                    ]),
                     result_ty: ValueType::Void,
                 },
             });
@@ -7841,7 +7907,14 @@ mod portal_driver_tests {
             result: None,
             kind: OpKind::Call {
                 target: CallTarget::method("jit_merge_point", Some("TupleHashJitDriver".into())),
-                args: crate::model::call_args(vec![receiver, w_type_phi.clone()]),
+                args: crate::model::call_args(vec![
+                    receiver,
+                    w_type_phi.clone(),
+                    obj_phi.clone(),
+                    len_phi.clone(),
+                    acc_phi.clone(),
+                    i_phi.clone(),
+                ]),
                 result_ty: ValueType::Void,
             },
         });

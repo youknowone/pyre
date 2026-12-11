@@ -15,6 +15,7 @@ const RESULT_PATH: &str = "core::result::Result";
 const OPTION_PATH: &str = "core::option::Option";
 const NONNULL_PATH: &str = "core::ptr::non_null::NonNull";
 const PYERROR_PATH: &str = "pyre_interpreter::error::PyError";
+const ROOT_SCOPE_PATH: &str = "pyre_object::gc_roots::RootScope";
 
 // pyre-jit-trace has no runtime dependency on pyre-module, so its graphs are not adapted here.
 const ALLOWED_CRATES: &[&str] = &["pyre_object", "pyre_interpreter", "majit_rlib"];
@@ -31,6 +32,7 @@ const SKIP_REASONS: &[&str] = &[
     "arg-shape",
     "ret-shape",
     "path",
+    "root-scope-mut-ref",
 ];
 
 /// Strict and reserved keywords (Rust 2024). A path segment that matches
@@ -182,6 +184,17 @@ fn handle_ref_plan(ty: &TyShape, cell: bool) -> Option<HandleRefPlan> {
     }
 }
 
+/// `&RootScope` whose pointee the jitcode carries as its `save_point` word.
+fn is_root_scope_ref(ty: &TyShape) -> bool {
+    matches!(ty, TyShape::Ref { mutable: false, pointee, .. }
+        if matches!(&**pointee, TyShape::Adt { path, .. } if path == ROOT_SCOPE_PATH))
+}
+
+fn is_root_scope_mut_ref(ty: &TyShape) -> bool {
+    matches!(ty, TyShape::Ref { mutable: true, pointee, .. }
+        if matches!(&**pointee, TyShape::Adt { path, .. } if path == ROOT_SCOPE_PATH))
+}
+
 fn shape_fits_word(ty: &TyShape) -> bool {
     match ty {
         TyShape::Bool | TyShape::Char => true,
@@ -256,6 +269,7 @@ struct SelectedAdapter<'a> {
     arg_abi: &'a str,
     result_abi: char,
     handle_refs: Vec<Option<HandleRefPlan>>,
+    word_borrows: Vec<bool>,
 }
 
 fn select_target<'a>(
@@ -301,6 +315,9 @@ fn select_target<'a>(
     let Some(rust_path) = rust_path_from_canonical(rust_decl_path) else {
         return Err("path");
     };
+    if decl.inputs.iter().any(is_root_scope_mut_ref) {
+        return Err("root-scope-mut-ref");
+    }
     let cell_args = if target.cell_args.is_empty() {
         vec![false; decl.inputs.len()]
     } else if target.cell_args.len() == decl.inputs.len() {
@@ -328,6 +345,7 @@ fn select_target<'a>(
         arg_abi,
         result_abi,
         handle_refs,
+        word_borrows: decl.inputs.iter().map(is_root_scope_ref).collect(),
     })
 }
 
@@ -407,6 +425,14 @@ fn emit_adapter(out: &mut String, adapter: &SelectedAdapter<'_>) {
     } else {
         out.push('\n');
         for i in 0..adapter.arg_abi.len() {
+            // A `&PyError` parameter borrows a handle rebuilt from the word (`JitWordArg for PyError`).
+            // A `&RootScope` parameter borrows the save_point word (`RootScope::borrow_word`).
+            if adapter.word_borrows.get(i) == Some(&true) {
+                out.push_str(&format!(
+                    "            ::pyre_object::gc_roots::RootScope::borrow_word(&(a{i} as usize)),\n"
+                ));
+                continue;
+            }
             match adapter.handle_refs.get(i).and_then(Option::as_ref) {
                 Some(plan) if plan.mutable => {
                     let _ = write!(out, "            &mut a{i}_h,\n");
