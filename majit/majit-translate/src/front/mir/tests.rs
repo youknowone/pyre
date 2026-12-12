@@ -59312,6 +59312,7 @@ pub(in crate::front::mir) fn disc_site(
         result_tag0_vsid: None,
         result_tag1_vsid: None,
         result_none_vsid: None,
+        stored_scoped_result: None,
     }
 }
 
