@@ -2024,15 +2024,26 @@ fn is_string_field_leaf_name(spelling: &str) -> bool {
 /// Class root of a string-family field spelling: peel at most one
 /// `&T` / `&mut T` / `&'a T` / `*const T` / `*mut T` / `Box<T>`, then
 /// leftover `'a T`. A pointer that remains after that peel is not a
-/// string (`*mut *mut String` is a slot). An `AtomicPtr` is a nullable
-/// raw pointer and keeps the `AtomicPtr` arm (`wrapper_inner` matches
-/// the last path component, including `std::sync::atomic::AtomicPtr`).
+/// string (`*mut *mut String` is a slot). `NonNull` / `Arc` / `Rc` /
+/// `AtomicPtr` are not peeled: an `Arc`/`Rc` points at its refcount
+/// header and an `AtomicPtr` is a nullable raw pointer; they keep their
+/// own arms.
 fn string_field_class_root(spelling: &str) -> &str {
     let spelling = spelling.trim();
-    if crate::fat_ptr_layout::wrapper_inner(spelling, &["AtomicPtr"]).is_some() {
-        return spelling;
-    }
-    let spelling = crate::fat_ptr_layout::pointer_pointee(spelling).unwrap_or(spelling);
+    let spelling = if let Some(rest) = spelling
+        .strip_prefix("*const ")
+        .or_else(|| spelling.strip_prefix("*mut "))
+    {
+        rest.trim()
+    } else if let Some(rest) = spelling.strip_prefix("&mut ") {
+        rest.trim()
+    } else if let Some(rest) = spelling.strip_prefix('&') {
+        rest.trim()
+    } else if let Some(inner) = crate::fat_ptr_layout::wrapper_inner(spelling, &["Box"]) {
+        inner
+    } else {
+        spelling
+    };
     if let Some(after_life) = spelling.strip_prefix('\'')
         && let Some((_, rest)) = after_life.split_once(char::is_whitespace)
     {
@@ -26619,6 +26630,45 @@ mod tests {
             !is_string_field_spelling("*mut *mut String"),
             "*mut *mut String peels one pointer and the remaining pointer is not a string"
         );
+    }
+
+    #[test]
+    fn string_field_spelling_does_not_peel_refcounted_handles() {
+        for spelling in [
+            "Arc<Utf8Str>",
+            "alloc::sync::Arc<Utf8Str>",
+            "Rc<String>",
+            "alloc::rc::Rc<String>",
+            "AtomicPtr<Utf8Str>",
+            "NonNull<Utf8Str>",
+        ] {
+            assert!(
+                !is_string_field_spelling(spelling),
+                "{spelling}: Arc/Rc/AtomicPtr/NonNull keep their own arms"
+            );
+        }
+        assert!(
+            !struct_root_is_string_family("Arc<Utf8Str>"),
+            "Arc<Utf8Str> is the refcount header, not STR"
+        );
+        assert!(
+            !struct_root_is_string_family("alloc::rc::Rc<String>"),
+            "Rc<String> is the refcount header, not STR"
+        );
+        for spelling in [
+            "&str",
+            "&'static str",
+            "*mut Utf8Str",
+            "Box<str>",
+            "alloc::boxed::Box<str>",
+            "String",
+            "Utf8Str",
+        ] {
+            assert!(
+                is_string_field_spelling(spelling),
+                "{spelling}: one pointer peel or string leaf"
+            );
+        }
     }
 
     #[test]
