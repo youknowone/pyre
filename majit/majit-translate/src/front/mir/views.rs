@@ -1603,6 +1603,14 @@ impl<'a> Lowering<'a> {
         if operand_tyref(op).is_some_and(|ty| tyref_is_fat_dyn(ty, self.llbc)) {
             return Ok(None);
         }
+        // `&&[T]` / `&mut &[T]` is one pointer word at a one-word dest
+        // (`rclass.py` `InstanceRepr.getfield` / `setfield`). Pair
+        // shadowing of a body local does not change that dest.
+        if operand_tyref(op)
+            .is_some_and(|ty| tyref_ref_to_pair_slice_item_kind(ty, self.llbc).is_some())
+        {
+            return Ok(None);
+        }
         if let Some((ptr, len, _)) = self.pair_operand(mir_bb, op)? {
             return Ok(Some((ptr, len)));
         }
@@ -1654,6 +1662,33 @@ impl<'a> Lowering<'a> {
             None => Err(LowerError::Unsupported(format!(
                 "bb{mir_bb}: pair slice read through a projection"
             ))),
+        }
+    }
+
+    /// A body-local `&&[T]` whose Variable holds the inner slice
+    /// `{data, len}` (`bind_pair_local`), not the address of a `&[T]`
+    /// cell. `pair_len_shadows_of` peels via
+    /// [`tyref_ref_to_pair_slice_item_kind`].
+    pub(in crate::front::mir) fn operand_is_pair_shadowed_nested_slice_ref(
+        &self,
+        op: &Operand,
+    ) -> bool {
+        let place = match op {
+            Operand::Copy(place) | Operand::Move(place) => place,
+            Operand::Const(_) => return false,
+        };
+        match &place.kind {
+            PlaceKind::Local(local)
+                if self
+                    .len_shadow
+                    .get(*local as usize)
+                    .copied()
+                    .flatten()
+                    .is_some() =>
+            {
+                tyref_ref_to_pair_slice_item_kind(&place.ty, self.llbc).is_some()
+            }
+            _ => false,
         }
     }
 
@@ -6681,7 +6716,7 @@ pub(in crate::front::mir) fn tyref_pair_field_kind(
 /// One extra `Ref` whose referent is a pair slice (`&&[T]`, `&mut &[T]`).
 /// Field storage of that type is one pointer word ([`tyref_pair_field_kind`]);
 /// a Deref of the local aliases the pair (`pair_place_parts`).
-fn tyref_ref_to_pair_slice_item_kind(
+pub(in crate::front::mir) fn tyref_ref_to_pair_slice_item_kind(
     ty: &TyRef,
     llbc: &Llbc,
 ) -> Option<majit_ir::rvec::VecItemKind> {

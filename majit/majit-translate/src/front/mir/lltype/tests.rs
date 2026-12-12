@@ -7163,6 +7163,46 @@ fn foreign_instantiation_nested_slice_ref_has_no_len_row() {
     );
 }
 
+/// Layout spelling keeps every `Ref` of a `&&[u64]` field. `descr.py`
+/// `get_type_flag` of that TYPE is the thin `&u64` word, while `&[u64]`
+/// stays the two-word fat struct.
+#[test]
+fn nested_slice_ref_layout_spelling_keeps_both_refs() {
+    use majit_ir::descr::ArrayFlag;
+    use majit_ir::value::Type;
+    let llbc = empty_llbc();
+    let u64_node = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U64"}}});
+    let slice = serde_json::json!({"Slice": [u64_node.clone(), null]});
+    let one = serde_json::json!({"Ref": ["Erased", slice, "Shared"]});
+    let two = serde_json::json!({"Ref": ["Erased", one.clone(), "Shared"]});
+    let thin = serde_json::json!({"Ref": ["Erased", u64_node, "Shared"]});
+    let tomb = super::no_tombstoned_leaves();
+    let spelling = |node: serde_json::Value| {
+        super::tyref_reference_layout_string_with(&TyRef::Other(node.into()), &llbc, tomb)
+    };
+    assert_eq!(spelling(two.clone()).as_deref(), Some("&&[u64]"));
+    assert_eq!(spelling(one.clone()).as_deref(), Some("&[u64]"));
+    assert_eq!(spelling(thin.clone()).as_deref(), Some("&u64"));
+    let gc = std::collections::HashSet::<majit_ir::descr::StructId>::new();
+    let raw = std::collections::HashSet::<String>::new();
+    assert_eq!(
+        super::tyref_to_field_layout_string(&TyRef::Other(two.into()), &llbc, &gc, &raw, None),
+        "&&[u64]"
+    );
+    let word = crate::layout::target_word_size();
+    let empty = std::collections::HashSet::new();
+    let thin_flag = crate::codewriter::call::get_type_flag_known("&u64", &empty);
+    assert_eq!(thin_flag, Some((ArrayFlag::Pointer, Type::Ref, word)));
+    assert_eq!(
+        crate::codewriter::call::get_type_flag_known("&&[u64]", &empty),
+        thin_flag
+    );
+    assert_eq!(
+        crate::codewriter::call::get_type_flag_known("&[u64]", &empty),
+        Some((ArrayFlag::Struct, Type::Int, 2 * word))
+    );
+}
+
 /// A unique fill whose template rows are TypeVar still registers
 /// (`bookkeeper.py` `getuniqueclassdef`; `lltype.py` `Struct`).
 #[test]
