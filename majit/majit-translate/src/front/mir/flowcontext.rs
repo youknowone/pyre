@@ -500,6 +500,7 @@ pub(in crate::front::mir) struct Lowering<'a> {
     /// are not `&mut T`, so [`Lowering::gc_mut_ref_param_root`] keeps
     /// naming only `&mut T`.
     pub(in crate::front::mir) gc_mut_ref_option_params: std::collections::HashSet<usize>,
+    pub(in crate::front::mir) closure_args_tuple_param: Option<usize>,
     /// Function-local primitive scalars whose address is a raw scalar
     /// pointer argument. `local_var` holds the Char-varsize cell pointer;
     /// reads `raw_load`, writes `raw_store`.
@@ -1102,7 +1103,17 @@ pub(in crate::front::mir) fn pygraph_initial_block(
         // one `PyObjectRef` and `pin_roots` takes the slice; the
         // `RootScope` method form puts `&self` first, so stamping index 1
         // there annotates the receiver and leaves the GC pointer untouched.
-        let class_root = if let Some((_, class_root)) = &cell_stamp {
+        let closure_args_root = (closure_args_tuple_param_local(locals, llbc, trait_impl_id)
+            == Some(i))
+        .then(|| tyref_closure_args_tuple_suffix(param_ty, llbc))
+        .filter(|suffix| !suffix.is_empty())
+        .map(|suffix| format!("Tuple{suffix}"));
+        if let Some(root) = &closure_args_root {
+            ty = ValueType::Ref(Some(root.clone()));
+        }
+        let class_root = if let Some(root) = closure_args_root {
+            Some(root)
+        } else if let Some((_, class_root)) = &cell_stamp {
             Some(class_root.clone())
         } else if i == arg_count && gc_root_pin_path(&graph.name) {
             Some("GCREF".to_string())
@@ -1894,23 +1905,27 @@ impl<'a> Lowering<'a> {
     ) -> Result<Self, LowerError> {
         let copied_from_base = crate::flowspace::model::next_var_id();
         let gc_mut_ref_params = gc_mut_ref_param_locals(
-            &body.locals,
+            body,
             llbc,
             tombstoned_leaves,
             gc_struct_ids,
             self_dont_look_inside,
             raw_alloc_flavor_structs,
             struct_fields,
+            trait_impl_id,
         );
         let gc_mut_ref_option_params = gc_mut_ref_option_param_locals(
-            &body.locals,
+            body,
             llbc,
             tombstoned_leaves,
             gc_struct_ids,
             self_dont_look_inside,
             raw_alloc_flavor_structs,
             struct_fields,
+            trait_impl_id,
         );
+        let closure_args_tuple_param =
+            closure_args_tuple_param_local(&body.locals, llbc, trait_impl_id);
         let n_locals = body.locals.locals.len();
         let (len_shadow, str_view_locals, list_view_locals, list_view_fixed, block_u8) =
             pair_len_shadows(body, llbc, &name, accum, static_addrs.error_carrier);
@@ -2109,7 +2124,16 @@ impl<'a> Lowering<'a> {
                 raw_alloc_flavor_structs,
                 struct_fields,
             );
-            let class_root = if let Some((_, class_root)) = &cell_stamp {
+            let closure_args_root = (closure_args_tuple_param == Some(i))
+                .then(|| tyref_closure_args_tuple_suffix(param_ty, llbc))
+                .filter(|suffix| !suffix.is_empty())
+                .map(|suffix| format!("Tuple{suffix}"));
+            if let Some(root) = &closure_args_root {
+                ty = ValueType::Ref(Some(root.clone()));
+            }
+            let class_root = if let Some(root) = closure_args_root {
+                Some(root)
+            } else if let Some((_, class_root)) = &cell_stamp {
                 Some(class_root.clone())
             } else if i == arg_count && gc_root_pin_path(&graph.name) {
                 Some("GCREF".to_string())
@@ -2764,6 +2788,7 @@ impl<'a> Lowering<'a> {
             atomic_ref_place: std::collections::HashMap::new(),
             gc_mut_ref_params,
             gc_mut_ref_option_params,
+            closure_args_tuple_param,
 
             cell_locals: cell_plan.locals,
             cell_descr: cell_plan.descr,
@@ -4438,7 +4463,12 @@ impl<'a> Lowering<'a> {
                             .contains(&(*opt_local as usize)),
                         PlaceKind::Projection(inner, ProjectionElem::Tagged(field))
                             if field.get("Field").is_some()
-                                && tyref_is_tuple(&inner.ty, self.llbc) =>
+                                && tyref_is_tuple(&inner.ty, self.llbc)
+                                && matches!(
+                                    inner.kind,
+                                    PlaceKind::Local(local)
+                                        if Some(local as usize) == self.closure_args_tuple_param
+                                ) =>
                         {
                             tyref_option_gc_mut_ref_cell_root(
                                 &opt_base.ty,
@@ -4456,13 +4486,16 @@ impl<'a> Lowering<'a> {
                         self.gc_mut_ref_params.insert(dest_local);
                     }
                 }
-                // `rtuple.py` `TupleRepr.getitem_internal`: a tuple item
-                // whose repr is a GC-reference cell yields that cell, not
-                // the tuple or the pointee. Preserve it across a local copy
-                // and the subsequent exclusive reborrow.
+                // Only a generated Fn-family body's `tupled_args` parameter
+                // contains caller-installed cells. A data tuple stores values.
                 if let PlaceKind::Projection(inner, ProjectionElem::Tagged(field)) = &src.kind
                     && field.get("Field").is_some()
                     && tyref_is_tuple(&inner.ty, self.llbc)
+                    && matches!(
+                        inner.kind,
+                        PlaceKind::Local(local)
+                            if Some(local as usize) == self.closure_args_tuple_param
+                    )
                 {
                     if tyref_gc_mut_ref_cell_root(
                         &src.ty,
