@@ -3754,8 +3754,7 @@ fn transparent_inner_field_layout_spelling(
 /// Storage width is the field's own type: a fat pointer
 /// ([`tyref_is_fat_pointer_storage`]) is two words and publishes
 /// pointer+length offsets (`descr.py` `get_field_descr`); `&&[T]` is one
-/// pointer word and one offset (`views.rs` `tyref_pair_field_kind` still
-/// peels the extra `Ref` for pair *rows*).
+/// pointer word (`symbolic.py` `get_size`) and one offset.
 fn declaration_order_instantiation_layout(
     llbc: &Llbc,
     td: &TypeDecl,

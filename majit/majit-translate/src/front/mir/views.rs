@@ -1643,6 +1643,7 @@ impl<'a> Lowering<'a> {
             }
         };
         if tyref_pair_field_kind(&place.ty, self.llbc).is_none()
+            && tyref_ref_to_pair_slice_item_kind(&place.ty, self.llbc).is_none()
             && !tyref_is_fat_dyn(&place.ty, self.llbc)
         {
             return Ok(None);
@@ -1729,10 +1730,14 @@ impl<'a> Lowering<'a> {
                 self.pair_place_parts(mir_bb, inner)
             }
             // `*r` for a reference `r` to a pair is the pair `r` aliases.
+            // The projection is Deref, so `place.ty` is the referent
+            // (`&[T]`). Field storage of `&&[T]` is one pointer word
+            // (`symbolic.py` `get_size`); [`tyref_pair_field_kind`] does
+            // not peel that extra `Ref`.
             PlaceKind::Projection(inner, ProjectionElem::Atom(atom))
                 if atom == "Deref"
                     && self.pair_slice_kind(&inner.ty).is_none()
-                    && tyref_pair_field_kind(&inner.ty, self.llbc).is_some() =>
+                    && self.pair_slice_kind(&place.ty).is_some() =>
             {
                 self.pair_place_parts(mir_bb, inner)
             }
@@ -6658,22 +6663,32 @@ pub(in crate::front::mir) fn tagged_formals_from_call_target_trampoline_leaf(
 }
 
 /// The enabled item kind of an aggregate field of type `ty` that holds a
-/// pair slice: `&[T]` itself, or a reference to one, which aliases its
-/// referent.
+/// pair slice: one `Ref` / `RawPtr` over `[T]`
+/// ([`tyref_pair_slice_item_kind`]). `&&[T]` storage is one pointer word
+/// (`symbolic.py` `get_size` of the field TYPE; `descr.py`
+/// `get_field_descr`).
 pub(in crate::front::mir) fn tyref_pair_field_kind(
     ty: &TyRef,
     llbc: &Llbc,
 ) -> Option<majit_ir::rvec::VecItemKind> {
     tyref_pair_slice_item_kind(ty, llbc)
-        .or_else(|| {
-            let node = strip_ty_indirections(tyref_node(ty, llbc)?, llbc)?;
-            let referent = node.get("Ref")?.as_array()?.get(1)?;
-            tyref_pair_slice_item_kind(&TyRef::Other(referent.clone().into()), llbc)
-        })
         .filter(|kind| PAIR_SLICE_ITEM_KINDS.contains(kind))
         // A struct field of `&mut [PyObjectRef]` stays the one-word object
         // array. Body locals of that type are the `{ptr, len}` view.
         .filter(|_| !tyref_is_object_pointer_mut_slice_or_iter(ty, llbc))
+}
+
+/// One extra `Ref` whose referent is a pair slice (`&&[T]`, `&mut &[T]`).
+/// Field storage of that type is one pointer word ([`tyref_pair_field_kind`]);
+/// a Deref of the local aliases the pair (`pair_place_parts`).
+fn tyref_ref_to_pair_slice_item_kind(
+    ty: &TyRef,
+    llbc: &Llbc,
+) -> Option<majit_ir::rvec::VecItemKind> {
+    let node = strip_ty_indirections(tyref_node(ty, llbc)?, llbc)?;
+    let referent = node.get("Ref")?.as_array()?.get(1)?;
+    tyref_pair_slice_item_kind(&TyRef::Other(referent.clone().into()), llbc)
+        .filter(|kind| PAIR_SLICE_ITEM_KINDS.contains(kind))
 }
 
 /// [`tyref_pair_field_kind`] over a rendered field spelling, where a
@@ -6684,16 +6699,10 @@ pub(in crate::front::mir) fn spelling_pair_field_kind(
 ) -> Option<majit_ir::rvec::VecItemKind> {
     let spelling = spelling.trim();
     // Same shapes as [`tyref_pair_field_kind`]: one `Ref` / `RawPtr` over
-    // a slice ([`tyref_pair_slice_item_kind`]), or one extra `Ref` after
-    // [`strip_ty_indirections`]. `*const &[T]` is one pointer word.
-    spelling_bare_slice_pair_kind(spelling)
-        .or_else(|| spelling_one_level_pair_slice(spelling))
-        .or_else(|| {
-            let inner = spelling
-                .strip_prefix("&mut ")
-                .or_else(|| spelling.strip_prefix('&'))?;
-            spelling_one_level_pair_slice(inner.trim())
-        })
+    // a slice ([`tyref_pair_slice_item_kind`]). `&&[T]` / `&mut &[T]` is
+    // one pointer word (`symbolic.py` `get_size`). `*const &[T]` is one
+    // pointer word.
+    spelling_bare_slice_pair_kind(spelling).or_else(|| spelling_one_level_pair_slice(spelling))
 }
 
 /// One `&` / `&mut` / `*const` / `*mut` over a pair slice, the spelling
@@ -9666,6 +9675,7 @@ pub(in crate::front::mir) fn pair_len_shadows_of(
             } else {
                 tyref_pair_field_kind(&local.ty, llbc)
                     .or_else(|| tyref_pair_slice_item_kind(&local.ty, llbc))
+                    .or_else(|| tyref_ref_to_pair_slice_item_kind(&local.ty, llbc))
             }
             .or_else(|| tyref_pair_slice_iter_item_kind(&local.ty, llbc))
             .or_else(|| tyref_option_pair_slice_item_kind(&local.ty, llbc))

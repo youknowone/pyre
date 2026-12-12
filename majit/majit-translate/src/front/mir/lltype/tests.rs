@@ -7117,6 +7117,52 @@ fn foreign_instantiation_pair_slice_publishes_len_row() {
     );
 }
 
+/// `struct S<T> { view: &&[T], next: usize }` instantiated with `u64`
+/// publishes `view` and `next` only (`symbolic.py` `get_size`; `views.rs`
+/// `tyref_pair_field_kind`).
+#[test]
+fn foreign_instantiation_nested_slice_ref_has_no_len_row() {
+    let tvar = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
+    let nested = serde_json::json!({
+        "Ref": ["Erased", {"Ref": ["Erased", {"Slice": [tvar, null]}, "Shared"]}, "Shared"]
+    });
+    let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
+    let s = serde_json::json!({
+        "def_id": 0,
+        "item_meta": item_meta_json(&["engine", "pair", "S"], "", false),
+        "kind": {"Struct": [
+            {"name": "view", "ty": nested, "attr_info": null},
+            {"name": "next", "ty": usize_ty, "attr_info": null}
+        ]}
+    });
+    let u64_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U64"}}});
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![s],
+        vec![harvested_foreign_body_using(
+            0,
+            &["engine", "pair", "use_s"],
+            &[generic_struct_adt(serde_json::json!(0), u64_ty)],
+        )],
+    );
+    let (_, fields, _) = register_foreign_holder_instantiations(&llbc);
+    let key = "engine::pair::S<u64>";
+    let rows = fields.fields.get(key).unwrap_or_else(|| {
+        panic!(
+            "S<u64> rows, keys {:?}",
+            fields.fields.keys().collect::<Vec<_>>()
+        )
+    });
+    let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+    let len_name = super::pair_len_field_name("view");
+    assert!(names.contains(&"view"), "pointer word row, got {names:?}");
+    assert!(names.contains(&"next"), "next row, got {names:?}");
+    assert!(
+        !names.contains(&len_name.as_str()),
+        "&&[u64] is one pointer word; no {len_name} row, got {names:?}"
+    );
+}
+
 /// A unique fill whose template rows are TypeVar still registers
 /// (`bookkeeper.py` `getuniqueclassdef`; `lltype.py` `Struct`).
 #[test]

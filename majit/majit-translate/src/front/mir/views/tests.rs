@@ -755,10 +755,7 @@ fn pair_slice_item_kind_is_one_borrow_over_a_one_word_slice() {
         super::spelling_pair_field_kind("&[usize]"),
         Some(VecItemKind::Int)
     );
-    assert_eq!(
-        super::spelling_pair_field_kind("&&[usize]"),
-        Some(VecItemKind::Int)
-    );
+    assert_eq!(super::spelling_pair_field_kind("&&[usize]"), None);
     assert_eq!(super::spelling_pair_field_kind("&[u8]"), None);
     assert_eq!(super::spelling_pair_field_kind("[u8]"), None);
     assert_eq!(
@@ -777,22 +774,46 @@ fn pair_slice_item_kind_is_one_borrow_over_a_one_word_slice() {
     );
 }
 
-/// `tyref_pair_field_kind` peels one extra `Ref`, so `&&[usize]` is a
-/// pair. `*const &[T]` is one pointer word and is not a pair.
+/// `&&[T]` / `&mut &[T]` field storage is one pointer word
+/// (`symbolic.py` `get_size`). `*const &[T]` is already one pointer.
 #[test]
-fn spelling_pair_field_kind_peels_nested_ref_prefixes() {
-    use majit_ir::rvec::VecItemKind;
-    assert_eq!(
-        super::spelling_pair_field_kind("&&[usize]"),
-        Some(VecItemKind::Int)
-    );
-    assert_eq!(
-        super::spelling_pair_field_kind("&mut &[usize]"),
-        Some(VecItemKind::Int)
-    );
+fn spelling_pair_field_kind_nested_ref_is_one_pointer_word() {
+    assert_eq!(super::spelling_pair_field_kind("&&[usize]"), None);
+    assert_eq!(super::spelling_pair_field_kind("&mut &[usize]"), None);
     assert_eq!(super::spelling_pair_field_kind("*const &[usize]"), None);
     assert_eq!(super::spelling_pair_field_kind("*mut &mut [usize]"), None);
     assert_eq!(super::spelling_pair_field_kind("&&[u8]"), None);
+}
+
+/// [`tyref_pair_field_kind`] of `&&[u64]` is `None`; `&[u64]` is `Int`.
+#[test]
+fn tyref_pair_field_kind_nested_ref_is_not_a_pair() {
+    use majit_ir::rvec::VecItemKind;
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [],
+            "fun_decls": [], "global_decls": [],
+            "trait_decls": [], "trait_impls": [],
+        }
+    });
+    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
+    let u64_ty = serde_json::json!({ "Scalar": { "Integer": { "Unsigned": "U64" } } });
+    let slice = serde_json::json!({ "Slice": [u64_ty, null] });
+    let field_kind =
+        |node: serde_json::Value| super::tyref_pair_field_kind(&TyRef::Other(node.into()), &llbc);
+    assert_eq!(
+        field_kind(serde_json::json!({ "Ref": ["'_", slice.clone(), "Shared"] })),
+        Some(VecItemKind::Int)
+    );
+    assert_eq!(
+        field_kind(serde_json::json!({
+            "Ref": ["'_", { "Ref": ["'_", slice, "Shared"] }, "Shared"]
+        })),
+        None
+    );
 }
 
 #[test]
@@ -850,15 +871,12 @@ fn spelling_pair_field_kind_matches_tyref_pair_shapes() {
         Some(VecItemKind::Int)
     );
 
-    assert_eq!(
-        super::spelling_pair_field_kind("&&[usize]"),
-        Some(VecItemKind::Int)
-    );
+    assert_eq!(super::spelling_pair_field_kind("&&[usize]"), None);
     assert_eq!(
         field_kind(serde_json::json!({
             "Ref": ["'_", { "Ref": ["'_", slice.clone(), "Shared"] }, "Shared"]
         })),
-        Some(VecItemKind::Int)
+        None
     );
 
     assert_eq!(super::spelling_pair_field_kind("*const &[usize]"), None);
