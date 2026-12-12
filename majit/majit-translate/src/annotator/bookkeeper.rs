@@ -1079,7 +1079,6 @@ pub(crate) fn gc_struct_ptr_lltype_from_layout(
         registry,
         layouts,
         owner,
-        GcKind::Gc,
         &mut building,
     ))
 }
@@ -1748,15 +1747,14 @@ fn field_spelling_lltype(
     use crate::translator::rtyper::lltypesystem::lltype::{GcKind, LowLevelType};
 
     let spelling = spelling.trim();
-    // A string-family field of a GC owner is the one-word STRPTR
-    // carrier (`rstr.py` `StringRepr.lowleveltype`). Physical offsets
-    // stay the registered `StructLayout`
-    // (`StructLayout::apply_exact_layout`, `fielddescrof_concrete`).
-    // Check before `fat_box_field_lltype` / `fat_dyn_pointer_field_lltype`
-    // so `&str` / `Box<str>` do not become the two-word fat struct.
-    // A raw-flavored owner is native memory the GC does not trace, so
-    // its string fields keep their native carrier.
-    if parent_gckind == GcKind::Gc && string_family_gc_field_declares_strptr(spelling) {
+    // One thin pointer word to an rstr `STR` layout pointee is the
+    // one-word STRPTR carrier (`rstr.py` `StringRepr.lowleveltype`) for
+    // any owner flavor. Physical offsets stay the registered
+    // `StructLayout` (`StructLayout::apply_exact_layout`,
+    // `fielddescrof_concrete`). Native `String` / `str` / `&str` /
+    // `Box<str>` / `Cow<str>` / by-value `Utf8Str` storage keeps its
+    // native carrier. Both flavors use this predicate.
+    if string_family_gc_field_declares_strptr(spelling) {
         return crate::translator::rtyper::lltypesystem::rstr::STRPTR.clone();
     }
     // `Box<[T]>` / `Box<str>` / `Box<dyn Trait>` is two words. Peeling it
@@ -1782,7 +1780,7 @@ fn field_spelling_lltype(
         if pointee == "i8" && (spelling.starts_with("*const ") || parent_gckind == GcKind::Raw) {
             return LowLevelType::Address;
         }
-        return pointer_field_lltype(registry, layouts, &pointee, parent_gckind, building);
+        return pointer_field_lltype(registry, layouts, &pointee, building);
     }
     if let Some(scalar) = scalar_lltype(spelling) {
         return scalar;
@@ -1791,9 +1789,6 @@ fn field_spelling_lltype(
     if let Some(niche) = niche_word_lltype(spelling) {
         return niche;
     }
-    if is_string_leaf_field_spelling(spelling) {
-        return crate::translator::rtyper::lltypesystem::rstr::STRPTR.clone();
-    }
     // `Option<T>` of a harvested raw-word owner is the nullable interior
     // `Ptr(T)` (`lltype.py` interior pointer / `_interior_ptr`). By-value
     // `T` is inline storage or its own raw-malloc intern; `&T` is that
@@ -1801,7 +1796,7 @@ fn field_spelling_lltype(
     // `Option<&T>` (`peel_one_pointer` of the latter already returns `T`).
     // A fieldless enum intern is the integer tag, not `Ptr`.
     if let Some(pointee) = option_raw_word_payload_pointee(registry, spelling) {
-        return pointer_field_lltype(registry, layouts, &pointee, parent_gckind, building);
+        return pointer_field_lltype(registry, layouts, &pointee, building);
     }
     // Nested payload-enum field: Ptr of the same intern instantiate /
     // `by_value_payload_annotation` mint (`lltype.malloc` flavor='raw').
@@ -1861,7 +1856,6 @@ fn pointer_field_lltype(
     registry: &crate::front::StructFieldRegistry,
     layouts: &crate::codewriter::call::StructLayoutTable,
     pointee: &str,
-    parent_gckind: crate::translator::rtyper::lltypesystem::lltype::GcKind,
     building: &mut HashMap<
         (
             String,
@@ -1870,14 +1864,15 @@ fn pointer_field_lltype(
         crate::translator::rtyper::lltypesystem::lltype::ForwardReference,
     >,
 ) -> crate::translator::rtyper::lltypesystem::lltype::LowLevelType {
-    use crate::translator::rtyper::lltypesystem::lltype::{GcKind, LowLevelType, Ptr, PtrTarget};
+    use crate::translator::rtyper::lltypesystem::lltype::{LowLevelType, Ptr, PtrTarget};
 
     let pointee = pointee.trim();
     // `pointee` is already one pointer peel of the field spelling.
     // A remaining pointer (`*mut String` from `*mut *mut String`) is a slot.
-    if (parent_gckind == GcKind::Gc && string_field_root_is_strptr(pointee))
-        || (parent_gckind == GcKind::Raw && is_string_leaf_field_spelling(pointee))
-    {
+    // One thin pointer word to an rstr `STR` layout pointee is STRPTR
+    // for any owner flavor (`is_rstr_str_layout_declaration`). Any other
+    // pointee keeps the rest of this function.
+    if is_str_layout_pointee(pointee) {
         return crate::translator::rtyper::lltypesystem::rstr::STRPTR.clone();
     }
     // `*mut i8` in a managed owner stays the Ref erasure. `*mut u8` is
@@ -2023,13 +2018,6 @@ fn is_string_field_leaf_name(spelling: &str) -> bool {
     )
 }
 
-/// By-value `str` / `String` / `Utf8Str` leaf, including a module-qualified
-/// `Utf8Str`. A raw-flavored owner is native memory the GC does not
-/// trace, so its string fields keep their native carrier.
-fn is_string_leaf_field_spelling(spelling: &str) -> bool {
-    is_string_field_leaf_name(spelling) || spelling.ends_with("::Utf8Str")
-}
-
 /// Class root of a string-family field spelling: peel at most one
 /// `&T` / `&mut T` / `&'a T` / `*const T` / `*mut T` / `Box<T>`, then
 /// leftover `'a T`. A pointer that remains after that peel is not a
@@ -2045,26 +2033,24 @@ fn string_field_class_root(spelling: &str) -> &str {
     spelling
 }
 
-/// GC-owner string-family field, including one `Option<S>` whose null
-/// niche is the STRPTR null (`rstr.py` `StringRepr.lowleveltype`).
-/// Nested `Option<Option<S>>` keeps the rest of `field_spelling_lltype`.
-/// A fat raw pointer (`*const str`, `*mut str`, `Option<*const str>`)
-/// is the two-word struct (`descr.py` `get_field_descr`).
+/// Pointee with the rstr `STR` layout (`[hash, length, chars]`,
+/// `is_rstr_str_layout_declaration`).
+fn is_str_layout_pointee(pointee: &str) -> bool {
+    let pointee = pointee.trim();
+    crate::front::mir::is_rstr_str_layout_declaration(pointee)
+        || crate::front::mir::is_rstr_str_layout_declaration(
+            &majit_ir::descr::canonical_struct_name(pointee),
+        )
+}
+
+/// True when the slot holds exactly the `Ptr(STR)` word: one thin
+/// pointer to a STR-layout pointee (`is_rstr_str_layout_declaration`),
+/// including `Option` of one (null niche). Native `String` / `str` /
+/// `&str` / `Box<str>` / `Cow<str>` / by-value `Utf8Str` storage is not
+/// a `Ptr(STR)` word and keeps its native carrier (the record stays
+/// declined).
 fn string_family_gc_field_declares_strptr(spelling: &str) -> bool {
-    let spelling = spelling.trim();
-    let raw = crate::fat_ptr_layout::wrapper_inner(spelling, &["Option"]).unwrap_or(spelling);
-    if (raw.starts_with("*const ") || raw.starts_with("*mut "))
-        && crate::fat_ptr_layout::spelling_is_fat_ptr(spelling)
-    {
-        return false;
-    }
-    if is_string_field_spelling(spelling) {
-        return true;
-    }
-    if let Some(inner) = crate::fat_ptr_layout::wrapper_inner(spelling, &["Option"]) {
-        return is_string_field_spelling(inner);
-    }
-    false
+    peel_one_pointer(spelling).is_some_and(|pointee| is_str_layout_pointee(&pointee))
 }
 
 /// One pointer word: `&T` / `&mut T` / `*const T` / `*mut T` / `Box<T>` /
@@ -21675,7 +21661,7 @@ mod tests {
         reg.fields.insert(
             owner.to_string(),
             vec![
-                ("text".to_string(), "Option<String>".to_string()),
+                ("text".to_string(), "*mut Utf8Str".to_string()),
                 ("len".to_string(), "usize".to_string()),
             ],
         );
@@ -21730,7 +21716,7 @@ mod tests {
         assert_eq!(
             gc_body.getattr_field_type("text").as_ref(),
             Some(&*STRPTR),
-            "Gc flavor Option<String> is STRPTR"
+            "Gc flavor *mut Utf8Str is STRPTR"
         );
         assert_eq!(
             gc_body.getattr_field_type("len"),
@@ -21758,10 +21744,10 @@ mod tests {
             );
         };
         assert_eq!(raw_body._gckind, GcKind::Raw);
-        assert_ne!(
+        assert_eq!(
             raw_body.getattr_field_type("text").as_ref(),
             Some(&*STRPTR),
-            "Raw flavor keeps the raw Option<String> carrier"
+            "Raw flavor *mut Utf8Str is STRPTR"
         );
         assert_eq!(
             raw_body.getattr_field_type("len"),
@@ -26246,26 +26232,25 @@ mod tests {
     }
 
     #[test]
-    fn gc_record_string_family_fields_declare_strptr() {
+    fn gc_record_str_layout_pointer_fields_declare_strptr() {
         use crate::translator::rtyper::lltypesystem::lltype::GcKind;
         use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
 
         let (reg, layouts, mut building) = empty_field_spelling_ctx();
-        let option_spellings = [
-            "Option<&str>",
-            "Option<&'a str>",
-            "Option<*mut String>",
-            "Option<Box<str>>",
-        ];
-        for spelling in GC_STRING_FAMILY_FIELD_SPELLINGS
-            .iter()
-            .chain(option_spellings.iter())
-        {
+        for spelling in [
+            "*mut Utf8Str",
+            "*const Utf8Str",
+            "&Utf8Str",
+            "&'static Utf8Str",
+            "*mut BytesBlock",
+            "Option<*mut Utf8Str>",
+            "Box<Utf8Str>",
+        ] {
             let field_t =
                 field_spelling_lltype(&reg, &layouts, spelling, GcKind::Gc, 0, &mut building);
             assert_eq!(
                 field_t, *STRPTR,
-                "{spelling}: GC string-family field is STRPTR (`rstr.py` StringRepr.lowleveltype)"
+                "{spelling}: GC STR-layout pointer field is STRPTR (`rstr.py` StringRepr.lowleveltype)"
             );
         }
         let double_ptr = field_spelling_lltype(
@@ -26280,6 +26265,35 @@ mod tests {
             double_ptr, *STRPTR,
             "*mut *mut String is a slot, not STRPTR"
         );
+    }
+
+    #[test]
+    fn gc_record_native_string_storage_is_not_strptr() {
+        use crate::translator::rtyper::lltypesystem::lltype::GcKind;
+        use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
+
+        let (reg, layouts, mut building) = empty_field_spelling_ctx();
+        for spelling in [
+            "String",
+            "str",
+            "&str",
+            "&'static str",
+            "Box<str>",
+            "Option<String>",
+            "Option<&str>",
+            "Cow<'static, str>",
+            "*mut String",
+            "Utf8Str",
+            "*const str",
+            "*mut str",
+        ] {
+            let field_t =
+                field_spelling_lltype(&reg, &layouts, spelling, GcKind::Gc, 0, &mut building);
+            assert_ne!(
+                field_t, *STRPTR,
+                "{spelling}: native string storage is not STRPTR"
+            );
+        }
     }
 
     #[test]
@@ -26300,9 +26314,9 @@ mod tests {
         for spelling in ["Option<String>", "Option<&str>"] {
             let field_t =
                 field_spelling_lltype(&reg, &layouts, spelling, GcKind::Gc, 0, &mut building);
-            assert_eq!(
+            assert_ne!(
                 field_t, *STRPTR,
-                "{spelling}: GC string-family Option is STRPTR (`rstr.py` StringRepr.lowleveltype)"
+                "{spelling}: native string Option is not STRPTR"
             );
         }
     }
@@ -26328,9 +26342,17 @@ mod tests {
         for spelling in ["*mut String", "&str", "Box<str>"] {
             let field_t =
                 field_spelling_lltype(&reg, &layouts, spelling, GcKind::Gc, 0, &mut building);
-            assert_eq!(
+            assert_ne!(
                 field_t, *STRPTR,
-                "{spelling}: GC string-family field is STRPTR (`rstr.py` StringRepr.lowleveltype)"
+                "{spelling}: native string storage is not STRPTR"
+            );
+        }
+        for spelling in ["&str", "Box<str>"] {
+            let field_t =
+                field_spelling_lltype(&reg, &layouts, spelling, GcKind::Gc, 0, &mut building);
+            assert!(
+                matches!(field_t, LowLevelType::Struct(_)),
+                "{spelling}: fat native string field is the two-word struct, got {field_t:?}"
             );
         }
     }
@@ -26353,6 +26375,26 @@ mod tests {
                 "{spelling}: raw fat string field is the two-word struct, got {field_t:?}"
             );
         }
+        for spelling in ["String", "Utf8Str", "*mut String"] {
+            let field_t =
+                field_spelling_lltype(&reg, &layouts, spelling, GcKind::Raw, 0, &mut building);
+            assert_ne!(
+                field_t, *STRPTR,
+                "{spelling}: raw owner keeps native string storage"
+            );
+        }
+        let utf8_ptr = field_spelling_lltype(
+            &reg,
+            &layouts,
+            "*mut Utf8Str",
+            GcKind::Raw,
+            0,
+            &mut building,
+        );
+        assert_eq!(
+            utf8_ptr, *STRPTR,
+            "*mut Utf8Str: raw owner thin STR-layout pointer is STRPTR"
+        );
     }
 
     #[test]
@@ -26369,6 +26411,41 @@ mod tests {
             assert!(
                 predicate,
                 "{spelling}: is_string_field_spelling agrees with SomeString"
+            );
+        }
+        for spelling in [
+            "*mut Utf8Str",
+            "*const Utf8Str",
+            "&Utf8Str",
+            "&'static Utf8Str",
+            "*mut BytesBlock",
+            "Option<*mut Utf8Str>",
+            "Box<Utf8Str>",
+        ] {
+            assert!(
+                string_family_gc_field_declares_strptr(spelling),
+                "{spelling}: declared side accepts a thin STR-layout pointer"
+            );
+            let annotation_side = is_string_field_spelling(spelling)
+                || crate::fat_ptr_layout::wrapper_inner(spelling, &["Option"])
+                    .is_some_and(is_string_field_spelling);
+            assert!(
+                annotation_side,
+                "{spelling}: declared STRPTR spelling is a subset of is_string_field_spelling"
+            );
+        }
+        for spelling in ["String", "&str", "Box<str>"] {
+            assert!(
+                matches!(bk.project_struct_field_type(spelling), SomeValue::String(_)),
+                "{spelling}: annotation is SomeString"
+            );
+            assert!(
+                is_string_field_spelling(spelling),
+                "{spelling}: annotation-side string field"
+            );
+            assert!(
+                !string_family_gc_field_declares_strptr(spelling),
+                "{spelling}: native string storage is annotation-only"
             );
         }
         assert!(
