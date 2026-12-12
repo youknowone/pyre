@@ -2801,29 +2801,46 @@ pub(crate) fn eval_frame_plain_with_resume(
     // an inner FnOnce would residualize it as `call_once` and hide the
     // rewritten stub from looked-inside sites.
     let mut got_exception = true;
-    let mut w_exitvalue = pyre_object::w_none();
-    // The operation error unwinding through both `finally` clauses; a
-    // `finally` hook that raises replaces it.
-    let mut operr: Option<PyError> = None;
+    // The exit value and the operation error unwinding through both
+    // `finally` clauses (a `finally` hook that raises replaces it). Both are
+    // first assigned after `call_trace` and the dispatch return, so neither
+    // GC local is live across those calls.
+    let mut w_exitvalue;
+    let mut operr: Option<PyError>;
     // `execute_frame` calls `call_trace` before `resume_execute_frame`.
     // `w_arg_or_err` is a GC local there. The caller's `ResumeArgPins`
     // already roots it from `stack_check` through this hook and the resume.
     let trace = execution_context.call_trace(frame_anchor.live());
     crate::reload_resume_args!(pins, resume);
     match trace {
-        Err(err) => operr = Some(err),
+        Err(err) => {
+            w_exitvalue = pyre_object::w_none();
+            operr = Some(err);
+        }
         Ok(()) => {
             {
                 let frame = unsafe { &mut *frame_anchor.live() };
                 crate::reload_resume_args!(pins, resume);
                 match prepare_frame_resume_for_dispatch(frame, resume) {
-                    Err(err) => operr = Some(err),
-                    Ok(Some(value)) => w_exitvalue = value,
+                    Err(err) => {
+                        w_exitvalue = pyre_object::w_none();
+                        operr = Some(err);
+                    }
+                    Ok(Some(value)) => {
+                        w_exitvalue = value;
+                        operr = None;
+                    }
                     Ok(None) => {
                         let frame = unsafe { &mut *frame_anchor.live() };
                         match dispatch_frame(frame) {
-                            Err(err) => operr = Some(err),
-                            Ok(value) => w_exitvalue = value,
+                            Err(err) => {
+                                w_exitvalue = pyre_object::w_none();
+                                operr = Some(err);
+                            }
+                            Ok(value) => {
+                                w_exitvalue = value;
+                                operr = None;
+                            }
                         }
                     }
                 }
