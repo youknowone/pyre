@@ -1754,7 +1754,8 @@ fn field_spelling_lltype(
     // (`StructLayout::apply_exact_layout`, `fielddescrof_concrete`).
     // Check before `fat_box_field_lltype` / `fat_dyn_pointer_field_lltype`
     // so `&str` / `Box<str>` do not become the two-word fat struct.
-    // A raw owner cannot hold a GC pointer (`rmodel.py` `getgcflavor`).
+    // A raw-flavored owner is native memory the GC does not trace, so
+    // its string fields keep their native carrier.
     if parent_gckind == GcKind::Gc && string_family_gc_field_declares_strptr(spelling) {
         return crate::translator::rtyper::lltypesystem::rstr::STRPTR.clone();
     }
@@ -2023,8 +2024,8 @@ fn is_string_field_leaf_name(spelling: &str) -> bool {
 }
 
 /// By-value `str` / `String` / `Utf8Str` leaf, including a module-qualified
-/// `Utf8Str`. A raw owner keeps this set so a GC pointer is not introduced
-/// into a raw struct (`rmodel.py` `getgcflavor`).
+/// `Utf8Str`. A raw-flavored owner is native memory the GC does not
+/// trace, so its string fields keep their native carrier.
 fn is_string_leaf_field_spelling(spelling: &str) -> bool {
     is_string_field_leaf_name(spelling) || spelling.ends_with("::Utf8Str")
 }
@@ -2047,7 +2048,16 @@ fn string_field_class_root(spelling: &str) -> &str {
 /// GC-owner string-family field, including one `Option<S>` whose null
 /// niche is the STRPTR null (`rstr.py` `StringRepr.lowleveltype`).
 /// Nested `Option<Option<S>>` keeps the rest of `field_spelling_lltype`.
+/// A fat raw pointer (`*const str`, `*mut str`, `Option<*const str>`)
+/// is the two-word struct (`descr.py` `get_field_descr`).
 fn string_family_gc_field_declares_strptr(spelling: &str) -> bool {
+    let spelling = spelling.trim();
+    let raw = crate::fat_ptr_layout::wrapper_inner(spelling, &["Option"]).unwrap_or(spelling);
+    if (raw.starts_with("*const ") || raw.starts_with("*mut "))
+        && crate::fat_ptr_layout::spelling_is_fat_ptr(spelling)
+    {
+        return false;
+    }
     if is_string_field_spelling(spelling) {
         return true;
     }
@@ -2139,9 +2149,9 @@ fn fat_box_field_lltype(
 /// in `fat_ptr_layout::probe()` order. The data word is a raw nolength
 /// `Ptr(Array(ITEM))` (`rlist.rs` `rust_vec_items_array_ptr_lltype`), which
 /// `history.getkind` reads as `'int'`; the length word is a non-negative
-/// Signed, as `len()` of a list is. A raw struct holds no GC array
-/// (`rclass.py` `getgcflavor`), so the `SomeList` → `GcArray` projection
-/// of a GC owner's field does not apply. `None` for an item with no
+/// Signed, as `len()` of a list is. A raw-flavored owner is native
+/// memory the GC does not trace, so the `SomeList` → `GcArray`
+/// projection of a GC owner's field does not apply. `None` for an item with no
 /// scalar lltype: a raw `Ptr(Array(STRPTR))` item would annotate as
 /// `SomePtr`, not the `SomeString` its readers union with, and no
 /// `annlowlevel.hlstr` conversion is ported, so a `String` item keeps
@@ -26298,6 +26308,34 @@ mod tests {
     }
 
     #[test]
+    fn gc_record_fat_raw_string_pointer_keeps_two_word_carrier() {
+        use crate::translator::rtyper::lltypesystem::lltype::{GcKind, LowLevelType};
+        use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
+
+        let (reg, layouts, mut building) = empty_field_spelling_ctx();
+        for spelling in ["*const str", "*mut str", "Option<*const str>"] {
+            let field_t =
+                field_spelling_lltype(&reg, &layouts, spelling, GcKind::Gc, 0, &mut building);
+            assert_ne!(
+                field_t, *STRPTR,
+                "{spelling}: fat raw string pointer is not STRPTR"
+            );
+            assert!(
+                matches!(field_t, LowLevelType::Struct(_)),
+                "{spelling}: fat raw string pointer is the two-word struct, got {field_t:?}"
+            );
+        }
+        for spelling in ["*mut String", "&str", "Box<str>"] {
+            let field_t =
+                field_spelling_lltype(&reg, &layouts, spelling, GcKind::Gc, 0, &mut building);
+            assert_eq!(
+                field_t, *STRPTR,
+                "{spelling}: GC string-family field is STRPTR (`rstr.py` StringRepr.lowleveltype)"
+            );
+        }
+    }
+
+    #[test]
     fn raw_record_string_fields_keep_physical_carrier() {
         use crate::translator::rtyper::lltypesystem::lltype::{GcKind, LowLevelType};
         use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
@@ -26308,7 +26346,7 @@ mod tests {
                 field_spelling_lltype(&reg, &layouts, spelling, GcKind::Raw, 0, &mut building);
             assert_ne!(
                 field_t, *STRPTR,
-                "{spelling}: raw owner keeps the fat physical carrier (`rmodel.py` getgcflavor)"
+                "{spelling}: raw owner keeps the fat physical carrier"
             );
             assert!(
                 matches!(field_t, LowLevelType::Struct(_)),
