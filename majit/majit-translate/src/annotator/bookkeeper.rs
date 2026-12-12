@@ -1769,7 +1769,10 @@ fn field_spelling_lltype(
     if let Some(fat) = fat_dyn_pointer_field_lltype(spelling) {
         return fat;
     }
-    if let Some(pointee) = peel_one_pointer(spelling) {
+    // Tagged Option is not one pointer word; peel stays for annotation.
+    if !option_keeps_tag(spelling)
+        && let Some(pointee) = peel_one_pointer(spelling)
+    {
         // `rffi.py` `CCHARP`: a raw `*u8` field is `Ptr(Array(Char,
         // nolength))` in any owner. A GC struct may hold a raw `char *`.
         // Size stays one word. `*mut i8` inside a Raw owner stays Address
@@ -2021,9 +2024,14 @@ fn is_string_field_leaf_name(spelling: &str) -> bool {
 /// Class root of a string-family field spelling: peel at most one
 /// `&T` / `&mut T` / `&'a T` / `*const T` / `*mut T` / `Box<T>`, then
 /// leftover `'a T`. A pointer that remains after that peel is not a
-/// string (`*mut *mut String` is a slot).
+/// string (`*mut *mut String` is a slot). An `AtomicPtr` is a nullable
+/// raw pointer and keeps the `AtomicPtr` arm (`wrapper_inner` matches
+/// the last path component, including `std::sync::atomic::AtomicPtr`).
 fn string_field_class_root(spelling: &str) -> &str {
     let spelling = spelling.trim();
+    if crate::fat_ptr_layout::wrapper_inner(spelling, &["AtomicPtr"]).is_some() {
+        return spelling;
+    }
     let spelling = crate::fat_ptr_layout::pointer_pointee(spelling).unwrap_or(spelling);
     if let Some(after_life) = spelling.strip_prefix('\'')
         && let Some((_, rest)) = after_life.split_once(char::is_whitespace)
@@ -2043,14 +2051,38 @@ fn is_str_layout_pointee(pointee: &str) -> bool {
         )
 }
 
+/// `Option<P>` whose payload is a raw pointer (`*const T` / `*mut T`) or
+/// another `Option`: Rust keeps a separate tag (`None` ≠ `Some(null)`),
+/// so the slot is not one nullable pointer word (`lltype.py`
+/// `Ptr._defl` has one null state).
+fn option_keeps_tag(spelling: &str) -> bool {
+    let Some(payload) = crate::fat_ptr_layout::wrapper_inner(spelling.trim(), &["Option"]) else {
+        return false;
+    };
+    let payload = payload.trim();
+    payload.starts_with("*const ")
+        || payload.starts_with("*mut ")
+        || crate::fat_ptr_layout::wrapper_inner(payload, &["Option"]).is_some()
+}
+
 /// True when the slot holds exactly the `Ptr(STR)` word: one thin
-/// pointer to a STR-layout pointee (`is_rstr_str_layout_declaration`),
-/// including `Option` of one (null niche). Native `String` / `str` /
-/// `&str` / `Box<str>` / `Cow<str>` / by-value `Utf8Str` storage is not
-/// a `Ptr(STR)` word and keeps its native carrier (the record stays
-/// declined).
+/// pointer to a STR-layout pointee (`is_rstr_str_layout_declaration`).
+/// `Option` counts only over a non-nullable pointer (`&T`, `Box<T>`,
+/// `NonNull<T>`): that is the one-word null niche. A raw-pointer
+/// `Option` (`Option<*mut T>`) or nested `Option` (`Option<Option<P>>`)
+/// keeps its tag and its native carrier (`lltype.py` `Ptr._defl` is one
+/// null state). Native `String` / `str` / `&str` / `Box<str>` /
+/// `Cow<str>` / by-value `Utf8Str` storage is not a `Ptr(STR)` word and
+/// keeps its native carrier (the record stays declined).
 fn string_family_gc_field_declares_strptr(spelling: &str) -> bool {
-    peel_one_pointer(spelling).is_some_and(|pointee| is_str_layout_pointee(&pointee))
+    let spelling = spelling.trim();
+    if option_keeps_tag(spelling) {
+        return false;
+    }
+    let slot = crate::fat_ptr_layout::wrapper_inner(spelling, &["Option"])
+        .map(str::trim)
+        .unwrap_or(spelling);
+    peel_one_pointer(slot).is_some_and(|pointee| is_str_layout_pointee(&pointee))
 }
 
 /// One pointer word: `&T` / `&mut T` / `*const T` / `*mut T` / `Box<T>` /
@@ -12935,6 +12967,29 @@ mod tests {
                 SomeValue::Integer(_)
             ),
             "qualified AtomicPtr<f64> is *mut f64"
+        );
+    }
+
+    #[test]
+    fn atomic_ptr_string_field_stays_nullable() {
+        let bk = bk();
+        let SomeValue::String(utf8) = bk.project_struct_field_type("AtomicPtr<Utf8Str>") else {
+            panic!("AtomicPtr<Utf8Str> must project to SomeString");
+        };
+        assert!(
+            utf8.inner.can_be_none,
+            "AtomicPtr<Utf8Str> is a nullable raw pointer"
+        );
+        let SomeValue::String(owned) = bk.project_struct_field_type("AtomicPtr<String>") else {
+            panic!("AtomicPtr<String> must project to SomeString");
+        };
+        assert!(
+            owned.inner.can_be_none,
+            "AtomicPtr<String> is a nullable raw pointer"
+        );
+        assert!(
+            !is_string_field_spelling("AtomicPtr<Utf8Str>"),
+            "AtomicPtr keeps the AtomicPtr arm"
         );
     }
 
@@ -26232,6 +26287,47 @@ mod tests {
     }
 
     #[test]
+    fn option_keeps_tag_for_raw_and_nested_payloads() {
+        for spelling in ["Option<*mut T>", "Option<*const u8>", "Option<Option<&T>>"] {
+            assert!(
+                option_keeps_tag(spelling),
+                "{spelling}: raw-pointer or nested Option keeps a tag"
+            );
+        }
+        for spelling in [
+            "Option<&T>",
+            "Option<Box<T>>",
+            "Option<NonNull<T>>",
+            "*mut T",
+            "T",
+        ] {
+            assert!(
+                !option_keeps_tag(spelling),
+                "{spelling}: not a tagged Option payload"
+            );
+        }
+    }
+
+    #[test]
+    fn option_raw_struct_ptr_field_is_not_one_word_ptr() {
+        use crate::translator::rtyper::lltypesystem::lltype::{GcKind, LowLevelType};
+
+        let (reg, layouts, mut building) = empty_field_spelling_ctx();
+        let field_t = field_spelling_lltype(
+            &reg,
+            &layouts,
+            "Option<*mut SomeStruct>",
+            GcKind::Gc,
+            0,
+            &mut building,
+        );
+        assert!(
+            !matches!(field_t, LowLevelType::Ptr(_)),
+            "Option<*mut SomeStruct> is not one-word Ptr, got {field_t:?}"
+        );
+    }
+
+    #[test]
     fn gc_record_str_layout_pointer_fields_declare_strptr() {
         use crate::translator::rtyper::lltypesystem::lltype::GcKind;
         use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
@@ -26243,7 +26339,9 @@ mod tests {
             "&Utf8Str",
             "&'static Utf8Str",
             "*mut BytesBlock",
-            "Option<*mut Utf8Str>",
+            "Option<&Utf8Str>",
+            "Option<Box<Utf8Str>>",
+            "Option<NonNull<Utf8Str>>",
             "Box<Utf8Str>",
         ] {
             let field_t =
@@ -26286,6 +26384,10 @@ mod tests {
             "Utf8Str",
             "*const str",
             "*mut str",
+            "Option<*mut Utf8Str>",
+            "Option<*const BytesBlock>",
+            "Option<Option<&Utf8Str>>",
+            "Option<Option<Box<Utf8Str>>>",
         ] {
             let field_t =
                 field_spelling_lltype(&reg, &layouts, spelling, GcKind::Gc, 0, &mut building);
@@ -26419,7 +26521,7 @@ mod tests {
             "&Utf8Str",
             "&'static Utf8Str",
             "*mut BytesBlock",
-            "Option<*mut Utf8Str>",
+            "Option<&Utf8Str>",
             "Box<Utf8Str>",
         ] {
             assert!(
