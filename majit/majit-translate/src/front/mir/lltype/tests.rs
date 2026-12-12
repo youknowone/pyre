@@ -7514,8 +7514,8 @@ fn foreign_instantiation_unique_fill_with_exact_layout_registers_rows() {
 }
 
 /// `??` template rows on an interned unique fill are replaced by the
-/// resolved field list when names and order match (`rclass.py`
-/// `InstanceRepr._setup_repr`). The interned exact layout stays.
+/// resolved field list (`rclass.py` `InstanceRepr._setup_repr`). The
+/// interned exact layout stays.
 #[test]
 fn foreign_instantiation_unique_ptr_holder_replaces_unresolved_template_rows() {
     let intern = "holder::Holder<u64>";
@@ -7568,24 +7568,73 @@ fn foreign_instantiation_unique_ptr_holder_keeps_resolved_rows() {
     }
 }
 
-/// A differing field set stays, including unresolved template rows
-/// (`rclass.py` `InstanceRepr._setup_repr`: one field list per class).
+/// A `??`-containing intern list with a different field set is replaced
+/// by the resolved rows (`rclass.py` `InstanceRepr._setup_repr`). A
+/// template field may resolve to a pair slice (`{field}` +
+/// `{field}.len`); the interned exact layout stays. The key is a known
+/// STRUCT.
 #[test]
-fn foreign_instantiation_unique_ptr_holder_keeps_differing_field_set() {
+fn foreign_instantiation_unique_ptr_holder_replaces_unresolved_differing_field_set() {
     let intern = "holder::Holder<u64>";
     let full = "engine::holder::Holder<u64>";
-    let differing = vec![
+    let unresolved_differing = vec![
         crate::front::semantic::FieldRow::named("p", "*const ??TypeVar#0"),
         crate::front::semantic::FieldRow::named("extra", "u64"),
     ];
     let (known, fields, struct_ids, exact, sid) =
-        register_unique_ptr_holder_with_interned_layout(Some(differing.clone()));
+        register_unique_ptr_holder_with_interned_layout(Some(unresolved_differing));
     assert_unique_ptr_holder_intern_and_layout(&known, &fields, &struct_ids, &exact, sid);
     for key in [intern, full] {
-        assert_eq!(
-            fields.fields.get(key),
-            Some(&differing),
-            "{key} differing field set stays"
+        let rows = fields.fields.get(key).unwrap_or_else(|| {
+            panic!(
+                "{key} rows, keys {:?}",
+                fields.fields.keys().collect::<Vec<_>>()
+            )
+        });
+        assert!(
+            rows.iter()
+                .any(|r| r.name == "p" && r.ty == "*const u64" && !r.ty.contains("??")),
+            "{key} ?? template rows replaced, got {:?}",
+            rows.iter().map(|r| (&r.name, &r.ty)).collect::<Vec<_>>()
+        );
+        assert!(
+            rows.iter()
+                .all(|r| r.name != "extra" && !r.ty.contains("??")),
+            "{key} unresolved differing field set must not remain, got {:?}",
+            rows.iter().map(|r| (&r.name, &r.ty)).collect::<Vec<_>>()
+        );
+        assert!(
+            known.contains(key),
+            "{key} is a known STRUCT after resolved replacement, got {known:?}"
+        );
+    }
+}
+
+/// When resolved intern rows stay, known-STRUCT membership matches
+/// those stored rows (`rclass.py` `InstanceRepr._setup_repr`): the
+/// kept list has no `??` spelling.
+#[test]
+fn foreign_instantiation_unique_ptr_holder_known_struct_matches_kept_resolved_rows() {
+    let intern = "holder::Holder<u64>";
+    let full = "engine::holder::Holder<u64>";
+    let resolved = vec![crate::front::semantic::FieldRow::named("p", "*const i64")];
+    let (known, fields, struct_ids, exact, sid) =
+        register_unique_ptr_holder_with_interned_layout(Some(resolved.clone()));
+    assert_unique_ptr_holder_intern_and_layout(&known, &fields, &struct_ids, &exact, sid);
+    for key in [intern, full] {
+        let rows = fields
+            .fields
+            .get(key)
+            .unwrap_or_else(|| panic!("{key} kept resolved rows"));
+        assert_eq!(rows, &resolved, "{key} resolved rows stay");
+        assert!(
+            rows.iter().all(|r| !r.ty.contains("??")),
+            "{key} kept resolved rows have no unresolved spelling, got {:?}",
+            rows.iter().map(|r| (&r.name, &r.ty)).collect::<Vec<_>>()
+        );
+        assert!(
+            known.contains(key),
+            "{key} known-STRUCT membership matches kept resolved rows, got {known:?}"
         );
     }
 }

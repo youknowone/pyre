@@ -3803,32 +3803,13 @@ fn declaration_order_instantiation_layout(
     })
 }
 
-/// Whether resolved `rows` may replace `existing` for one interned class
-/// (`rclass.py` `InstanceRepr._setup_repr`: one field list per class).
-/// `rows` has no `??` spelling (the caller skips those). Replace only
-/// when every existing row that differs is an unresolved `??` template
-/// and every replacement row has the same field name at the same
-/// position. Resolved rows stay; a differing field set stays.
-fn replace_unresolved_template_field_rows(
-    existing: &[crate::front::semantic::FieldRow],
-    rows: &[crate::front::semantic::FieldRow],
-) -> bool {
-    if existing.len() != rows.len() {
-        return false;
-    }
-    let mut replace = false;
-    for (old, new) in existing.iter().zip(rows.iter()) {
-        if old.name != new.name {
-            return false;
-        }
-        if old != new {
-            if !old.ty.contains("??") {
-                return false;
-            }
-            replace = true;
-        }
-    }
-    replace
+/// An existing field list is an unresolved TypeVar template when any
+/// row still has a `??` spelling. `rclass.py`
+/// `InstanceRepr._setup_repr` builds one field list per class from
+/// resolved attribute reprs; an unresolved list is not that field
+/// list (`heaptracker.py` `all_fielddescrs`).
+fn field_rows_are_unresolved_template(rows: &[crate::front::semantic::FieldRow]) -> bool {
+    rows.iter().any(|row| row.ty.contains("??"))
 }
 
 /// Per-instantiation STRUCT rows for a harvested-foreign generic struct
@@ -3849,11 +3830,14 @@ fn replace_unresolved_template_field_rows(
 /// publishes its rows and known-STRUCT name so `heaptracker.py`
 /// `all_fielddescrs` can flatten a known-STRUCT field.
 ///
-/// When the key already has rows, keep them unless every existing row
-/// that differs is an unresolved `??` template spelling and every
-/// replacement row has the same field name at the same position
-/// (`rclass.py` `InstanceRepr._setup_repr`: one field list per class).
-/// Resolved rows stay; a differing field set stays.
+/// When the key already has rows, keep them unless they contain an
+/// unresolved `??` template spelling. Resolved incoming `rows` (the
+/// caller skips a list that still contains `??`) replace that template
+/// list regardless of row count or field names: a template field may
+/// resolve to a pair slice and emit `{field}` plus `{field}.len`
+/// (`rclass.py` `InstanceRepr._setup_repr` builds one field list per
+/// class from resolved attribute reprs). The first resolved list
+/// stays. Known-STRUCT membership follows the stored rows.
 pub(in crate::front::mir) fn register_foreign_generic_struct_instantiation_rows(
     llbc: &Llbc,
     known_struct_names: &mut std::collections::HashSet<String>,
@@ -3900,7 +3884,7 @@ pub(in crate::front::mir) fn register_foreign_generic_struct_instantiation_rows(
             raw_alloc_flavor_structs,
             tombstoned,
         );
-        if rows.is_empty() || rows.iter().any(|r| r.ty.contains("??")) {
+        if rows.is_empty() || field_rows_are_unresolved_template(&rows) {
             continue;
         }
         let canonical = strip_crate_prefix(&path);
@@ -3969,14 +3953,19 @@ pub(in crate::front::mir) fn register_foreign_generic_struct_instantiation_rows(
             if struct_fields
                 .fields
                 .get(&key)
-                .is_none_or(|existing| replace_unresolved_template_field_rows(existing, &rows))
+                .is_none_or(|existing| field_rows_are_unresolved_template(existing))
             {
                 struct_fields.fields.insert(key.clone(), rows.clone());
             }
             if let Some(inner) = transparent_inner.as_ref() {
                 struct_fields.note_transparent_inner(key.clone(), inner.clone());
             }
-            if known_struct {
+            if known_struct
+                && struct_fields
+                    .fields
+                    .get(&key)
+                    .is_some_and(|stored| !field_rows_are_unresolved_template(stored))
+            {
                 known_struct_names.insert(key.clone());
             }
             record_struct_id(
