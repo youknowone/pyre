@@ -1119,6 +1119,41 @@ impl<'a> Lowering<'a> {
         Some(opt)
     }
 
+    /// Whether `place` projects an item out of a `Repeat` GC-array
+    /// `Enumerate::next` tuple (`(usize, &mut *mut T)`), directly off the
+    /// `Option` payload or through copied tuple temporaries. Item 1 of that
+    /// tuple is an `InteriorPtr` into the GC array (`EnumerateIteratorRepr`),
+    /// not a `MutRef` cell parameter.
+    pub(in crate::front::mir) fn place_is_repeat_enumerate_payload(&self, place: &Place) -> bool {
+        if self.repeat_enumerate_payload_opt(place).is_some() {
+            return true;
+        }
+        let PlaceKind::Projection(inner, ProjectionElem::Tagged(field)) = &place.kind else {
+            return false;
+        };
+        if field.get("Field").is_none() || !tyref_is_tuple(&inner.ty, self.llbc) {
+            return false;
+        }
+        let PlaceKind::Local(mut cur_local) = inner.kind else {
+            return false;
+        };
+        for _ in 0..8 {
+            let Some(Rvalue::Use(Operand::Copy(src) | Operand::Move(src), _)) =
+                defining_assign(self.llbc, self.body, cur_local as usize)
+            else {
+                return false;
+            };
+            if self.repeat_enumerate_payload_opt(&src).is_some() {
+                return true;
+            }
+            match src.kind {
+                PlaceKind::Local(next) if next != cur_local => cur_local = next,
+                _ => return false,
+            }
+        }
+        false
+    }
+
     fn emit_repeat_enumerate_tuple_for_opt(
         &mut self,
         mir_bb: usize,

@@ -4446,10 +4446,13 @@ impl<'a> Lowering<'a> {
                 // `rtuple.py` `TupleRepr.getitem_internal`: a tuple item
                 // whose repr is a GC-reference cell yields that cell, not
                 // the tuple or the pointee. Preserve it across a local copy
-                // and the subsequent exclusive reborrow.
+                // and the subsequent exclusive reborrow, except for a Repeat
+                // `Enumerate::next` payload whose item 1 is an `InteriorPtr`
+                // into the GC array (`EnumerateIteratorRepr`).
                 if let PlaceKind::Projection(inner, ProjectionElem::Tagged(field)) = &src.kind
                     && field.get("Field").is_some()
                     && tyref_is_tuple(&inner.ty, self.llbc)
+                    && !self.place_is_repeat_enumerate_payload(src)
                 {
                     if tyref_gc_mut_ref_cell_root(
                         &src.ty,
