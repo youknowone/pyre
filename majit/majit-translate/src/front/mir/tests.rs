@@ -58033,6 +58033,10 @@ fn interior_u8() -> serde_json::Value {
     serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U8"}}})
 }
 
+fn interior_u16() -> serde_json::Value {
+    serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U16"}}})
+}
+
 pub(crate) fn interior_adt(id: u64) -> serde_json::Value {
     interior_adt_with(id, vec![])
 }
@@ -58375,6 +58379,10 @@ fn interior_const_f64(text: &str, ty: &serde_json::Value) -> serde_json::Value {
 
 fn interior_const_usize(text: &str, ty: &serde_json::Value) -> serde_json::Value {
     serde_json::json!({"Const": [{"Integer": {"Unsigned": ["Usize", text]}}, ty]})
+}
+
+fn interior_const_u16(text: &str, ty: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"Const": [{"Integer": {"Unsigned": ["U16", text]}}, ty]})
 }
 
 fn interior_call(
@@ -89272,6 +89280,768 @@ fn interpreter_fixed_array_scalar_indexes_are_array_ops() {
         "{name} must lower fixed-array scalar indexing to array ops; residual={residual:?}\n{}",
         graph.dump()
     );
+    assert!(
+        ops.iter().any(|op| matches!(
+            op.kind,
+            OpKind::ArrayRead { .. } | OpKind::ArrayWrite { .. }
+        )),
+        "{name} must emit ArrayRead/ArrayWrite; graph={}",
+        graph.dump()
+    );
+}
+
+fn interior_u16_array4() -> serde_json::Value {
+    let u16_ty = interior_u16();
+    let len = serde_json::json!([
+        {"Integer": {"Unsigned": ["Usize", "4"]}},
+        interior_usize()
+    ]);
+    serde_json::json!({"Array": [u16_ty, len, null]})
+}
+
+fn interior_core_array_index_opaque(
+    def_id: u64,
+    leaf: &str,
+    array_ty: &serde_json::Value,
+    array_ref: &serde_json::Value,
+    usize_ty: &serde_json::Value,
+    elem_ref: &serde_json::Value,
+) -> serde_json::Value {
+    let impl_seg = serde_json::json!({"Impl": {"Ty": {
+        "skip_binder": {"Value": [0, array_ty]},
+        "kind": "InherentImplBlock"
+    }}});
+    serde_json::json!({
+        "def_id": def_id,
+        "item_meta": {
+            "name": [
+                {"Ident": ["core", 0]},
+                {"Ident": ["array", 0]},
+                impl_seg,
+                {"Ident": [leaf, 0]}
+            ],
+            "span": interior_span(),
+            "source_text": null,
+            "attr_info": {
+                "attributes": [],
+                "inline": null,
+                "rename": null,
+                "public": true
+            },
+            "is_local": false
+        },
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [array_ref, usize_ty],
+            "output": elem_ref
+        },
+        "body": "Opaque"
+    })
+}
+
+fn interior_use_const(value: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"Use": [value, "No"]})
+}
+
+fn residual_core_array_index_segments(ops: &[&SpaceOperation]) -> Vec<Vec<String>> {
+    ops.iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments.starts_with(&["core".to_string(), "array".to_string()])
+                && segments
+                    .last()
+                    .is_some_and(|leaf| leaf == "index" || leaf == "index_mut") =>
+            {
+                Some(segments.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn array_write_ops<'a>(ops: &[&'a SpaceOperation]) -> Vec<&'a SpaceOperation> {
+    ops.iter()
+        .copied()
+        .filter(|op| matches!(op.kind, OpKind::ArrayWrite { .. }))
+        .collect()
+}
+
+fn array_read_ops<'a>(ops: &[&'a SpaceOperation]) -> Vec<&'a SpaceOperation> {
+    ops.iter()
+        .copied()
+        .filter(|op| matches!(op.kind, OpKind::ArrayRead { .. }))
+        .collect()
+}
+
+fn incoming_link_vars(
+    graph: &FunctionGraph,
+    block: crate::model::BlockId,
+    slot: usize,
+) -> Vec<(crate::model::BlockId, Variable)> {
+    let mut out = Vec::new();
+    for (pi, pred) in graph.blocks.iter().enumerate() {
+        for link in &pred.exits {
+            if link.target == block {
+                if let Some(var) = link.args.get(slot).and_then(LinkArg::as_variable) {
+                    out.push((crate::model::BlockId(pi), var.clone()));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn ssa_const_uint(
+    graph: &FunctionGraph,
+    start: crate::model::BlockId,
+    start_var: &Variable,
+) -> Option<u64> {
+    let mut stack = vec![(start, start_var.clone())];
+    let mut seen = std::collections::HashSet::new();
+    let mut found = None;
+    while let Some((block, var)) = stack.pop() {
+        if !seen.insert((block.0, var.id())) {
+            continue;
+        }
+        let b = graph.block(block);
+        if let Some(op) = b
+            .operations
+            .iter()
+            .find(|op| op.result.as_ref() == Some(&var))
+        {
+            match &op.kind {
+                OpKind::ConstUInt(n) => {
+                    if let Some(prev) = found {
+                        if prev != *n {
+                            return None;
+                        }
+                    } else {
+                        found = Some(*n);
+                    }
+                    continue;
+                }
+                OpKind::ConstInt(n) => {
+                    let n = *n as u64;
+                    if let Some(prev) = found {
+                        if prev != n {
+                            return None;
+                        }
+                    } else {
+                        found = Some(n);
+                    }
+                    continue;
+                }
+                OpKind::Input { .. } => {}
+                _ => return None,
+            }
+        }
+        let Some(slot) = b.inputargs.iter().position(|v| v == &var) else {
+            return None;
+        };
+        let incoming = incoming_link_vars(graph, block, slot);
+        if incoming.is_empty() {
+            return None;
+        }
+        stack.extend(incoming);
+    }
+    found
+}
+
+fn ssa_traces_to(
+    graph: &FunctionGraph,
+    start: crate::model::BlockId,
+    start_var: &Variable,
+    target: &Variable,
+) -> bool {
+    let mut stack = vec![(start, start_var.clone())];
+    let mut seen = std::collections::HashSet::new();
+    while let Some((block, var)) = stack.pop() {
+        if var.id() == target.id() {
+            return true;
+        }
+        if !seen.insert((block.0, var.id())) {
+            continue;
+        }
+        let b = graph.block(block);
+        let Some(slot) = b.inputargs.iter().position(|v| v == &var) else {
+            continue;
+        };
+        let incoming = incoming_link_vars(graph, block, slot);
+        if incoming.is_empty() {
+            continue;
+        }
+        stack.extend(incoming);
+    }
+    false
+}
+
+fn assert_array_write_operands_defined(graph: &FunctionGraph) {
+    for (bi, block) in graph.blocks.iter().enumerate() {
+        let bid = crate::model::BlockId(bi);
+        for op in &block.operations {
+            let OpKind::ArrayWrite {
+                base, index, value, ..
+            } = &op.kind
+            else {
+                continue;
+            };
+            assert!(
+                graph.variable_defined_in_block(bid, base),
+                "ArrayWrite base undefined in b{bi}; graph={}",
+                graph.dump()
+            );
+            assert!(
+                graph.variable_defined_in_block(bid, index),
+                "ArrayWrite index undefined in b{bi}; graph={}",
+                graph.dump()
+            );
+            if let Some(v) = value.as_variable() {
+                assert!(
+                    graph.variable_defined_in_block(bid, v),
+                    "ArrayWrite value undefined in b{bi}; graph={}",
+                    graph.dump()
+                );
+            }
+        }
+    }
+}
+
+fn find_array_write<'a>(graph: &'a FunctionGraph) -> (crate::model::BlockId, &'a SpaceOperation) {
+    for (bi, block) in graph.blocks.iter().enumerate() {
+        if let Some(op) = block
+            .operations
+            .iter()
+            .find(|op| matches!(op.kind, OpKind::ArrayWrite { .. }))
+        {
+            return (crate::model::BlockId(bi), op);
+        }
+    }
+    panic!("missing ArrayWrite; graph={}", graph.dump());
+}
+
+fn assert_u16_array4_write(op: &SpaceOperation, graph: &FunctionGraph) {
+    let OpKind::ArrayWrite {
+        item_ty,
+        array_type_id,
+        ..
+    } = &op.kind
+    else {
+        panic!("expected ArrayWrite; graph={}", graph.dump());
+    };
+    assert_eq!(item_ty, &ValueType::Unsigned, "graph={}", graph.dump());
+    assert_eq!(
+        array_type_id.as_deref(),
+        Some("[u16;4]"),
+        "graph={}",
+        graph.dump()
+    );
+}
+
+pub(in crate::front::mir) fn builtin_array_index_mut_stable_llbc() -> Llbc {
+    let u16_ty = interior_u16();
+    let usize_ty = interior_usize();
+    let array_ty = interior_u16_array4();
+    let array_mut = interior_mut_ref(array_ty.clone());
+    let elem_ref = interior_mut_ref(u16_ty.clone());
+    let caller = interior_caller(
+        "array_index_mut_stable",
+        2,
+        vec![array_ty.clone(), usize_ty.clone()],
+        array_ty.clone(),
+        vec![
+            interior_local(0, None, &array_ty),
+            interior_local(1, Some("a"), &array_ty),
+            interior_local(2, Some("i"), &usize_ty),
+            interior_local(3, Some("r"), &array_mut),
+            interior_local(4, Some("p"), &elem_ref),
+        ],
+        vec![
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(3, &array_mut),
+                    interior_mut_ref_rvalue(interior_place(1, &array_ty)),
+                )],
+                interior_call_with_types(
+                    1,
+                    vec![
+                        interior_copy(interior_place(3, &array_mut)),
+                        interior_copy(interior_place(2, &usize_ty)),
+                    ],
+                    interior_place(4, &elem_ref),
+                    2,
+                    1,
+                    vec![array_ty.clone(), usize_ty.clone()],
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![
+                    interior_assign(
+                        interior_deref(4, &elem_ref, &u16_ty),
+                        interior_use_const(interior_const_u16("7", &u16_ty)),
+                    ),
+                    interior_assign(
+                        interior_place(0, &array_ty),
+                        interior_use(interior_place(1, &array_ty)),
+                    ),
+                ],
+                interior_goto(3),
+            ),
+            interior_trailing_return(),
+        ],
+    );
+    let index_mut = interior_core_array_index_opaque(
+        1,
+        "index_mut",
+        &array_ty,
+        &array_mut,
+        &usize_ty,
+        &elem_ref,
+    );
+    llbc_with_types("fixture", vec![], vec![caller, index_mut])
+}
+
+pub(in crate::front::mir) fn builtin_array_index_mut_reassigned_index_llbc() -> Llbc {
+    let u16_ty = interior_u16();
+    let usize_ty = interior_usize();
+    let array_ty = interior_u16_array4();
+    let array_mut = interior_mut_ref(array_ty.clone());
+    let elem_ref = interior_mut_ref(u16_ty.clone());
+    let caller = interior_caller(
+        "array_index_mut_reassign_index",
+        1,
+        vec![array_ty.clone()],
+        array_ty.clone(),
+        vec![
+            interior_local(0, None, &array_ty),
+            interior_local(1, Some("a"), &array_ty),
+            interior_local(2, Some("i"), &usize_ty),
+            interior_local(3, Some("r"), &array_mut),
+            interior_local(4, Some("p"), &elem_ref),
+        ],
+        vec![
+            interior_bb(
+                vec![
+                    interior_assign(
+                        interior_place(2, &usize_ty),
+                        interior_use_const(interior_const_usize("0", &usize_ty)),
+                    ),
+                    interior_assign(
+                        interior_place(3, &array_mut),
+                        interior_mut_ref_rvalue(interior_place(1, &array_ty)),
+                    ),
+                ],
+                interior_call_with_types(
+                    1,
+                    vec![
+                        interior_copy(interior_place(3, &array_mut)),
+                        interior_copy(interior_place(2, &usize_ty)),
+                    ],
+                    interior_place(4, &elem_ref),
+                    2,
+                    1,
+                    vec![array_ty.clone(), usize_ty.clone()],
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![
+                    interior_assign(
+                        interior_place(2, &usize_ty),
+                        interior_use_const(interior_const_usize("1", &usize_ty)),
+                    ),
+                    interior_assign(
+                        interior_deref(4, &elem_ref, &u16_ty),
+                        interior_use_const(interior_const_u16("7", &u16_ty)),
+                    ),
+                    interior_assign(
+                        interior_place(0, &array_ty),
+                        interior_use(interior_place(1, &array_ty)),
+                    ),
+                ],
+                interior_goto(3),
+            ),
+            interior_trailing_return(),
+        ],
+    );
+    let index_mut = interior_core_array_index_opaque(
+        1,
+        "index_mut",
+        &array_ty,
+        &array_mut,
+        &usize_ty,
+        &elem_ref,
+    );
+    llbc_with_types("fixture", vec![], vec![caller, index_mut])
+}
+
+fn builtin_array_index_mut_reassigned_base_llbc() -> Llbc {
+    let u16_ty = interior_u16();
+    let usize_ty = interior_usize();
+    let array_ty = interior_u16_array4();
+    let array_mut = interior_mut_ref(array_ty.clone());
+    let elem_ref = interior_mut_ref(u16_ty.clone());
+    let caller = interior_caller(
+        "array_index_mut_reassign_base",
+        3,
+        vec![array_mut.clone(), array_mut.clone(), usize_ty.clone()],
+        usize_ty.clone(),
+        vec![
+            interior_local(0, None, &usize_ty),
+            interior_local(1, Some("a"), &array_mut),
+            interior_local(2, Some("other"), &array_mut),
+            interior_local(3, Some("i"), &usize_ty),
+            interior_local(4, Some("p"), &elem_ref),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call_with_types(
+                    1,
+                    vec![
+                        interior_copy(interior_place(1, &array_mut)),
+                        interior_copy(interior_place(3, &usize_ty)),
+                    ],
+                    interior_place(4, &elem_ref),
+                    2,
+                    1,
+                    vec![array_ty.clone(), usize_ty.clone()],
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![
+                    interior_assign(
+                        interior_place(1, &array_mut),
+                        interior_use(interior_place(2, &array_mut)),
+                    ),
+                    interior_assign(
+                        interior_deref(4, &elem_ref, &u16_ty),
+                        interior_use_const(interior_const_u16("7", &u16_ty)),
+                    ),
+                    interior_assign(
+                        interior_place(0, &usize_ty),
+                        interior_use(interior_place(3, &usize_ty)),
+                    ),
+                ],
+                interior_goto(3),
+            ),
+            interior_trailing_return(),
+        ],
+    );
+    let index_mut = interior_core_array_index_opaque(
+        1,
+        "index_mut",
+        &array_ty,
+        &array_mut,
+        &usize_ty,
+        &elem_ref,
+    );
+    llbc_with_types("fixture", vec![], vec![caller, index_mut])
+}
+
+fn builtin_array_index_mut_join_llbc() -> Llbc {
+    let u16_ty = interior_u16();
+    let usize_ty = interior_usize();
+    let bool_ty = interior_bool();
+    let array_ty = interior_u16_array4();
+    let array_mut = interior_mut_ref(array_ty.clone());
+    let elem_ref = interior_mut_ref(u16_ty.clone());
+    let caller = interior_caller(
+        "array_index_mut_join",
+        2,
+        vec![array_ty.clone(), bool_ty.clone()],
+        array_ty.clone(),
+        vec![
+            interior_local(0, None, &array_ty),
+            interior_local(1, Some("a"), &array_ty),
+            interior_local(2, Some("cond"), &bool_ty),
+            interior_local(3, Some("i"), &usize_ty),
+            interior_local(4, Some("r"), &array_mut),
+            interior_local(5, Some("p"), &elem_ref),
+        ],
+        vec![
+            interior_bb(
+                vec![
+                    interior_assign(
+                        interior_place(3, &usize_ty),
+                        interior_use_const(interior_const_usize("0", &usize_ty)),
+                    ),
+                    interior_assign(
+                        interior_place(4, &array_mut),
+                        interior_mut_ref_rvalue(interior_place(1, &array_ty)),
+                    ),
+                ],
+                interior_call_with_types(
+                    1,
+                    vec![
+                        interior_copy(interior_place(4, &array_mut)),
+                        interior_copy(interior_place(3, &usize_ty)),
+                    ],
+                    interior_place(5, &elem_ref),
+                    2,
+                    1,
+                    vec![array_ty.clone(), usize_ty.clone()],
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![],
+                interior_switch_if(interior_copy(interior_place(2, &bool_ty)), 3, 4),
+            ),
+            interior_bb(
+                vec![],
+                interior_call(2, vec![], interior_place(3, &usize_ty), 5, 1),
+            ),
+            interior_bb(vec![], interior_goto(5)),
+            interior_bb(
+                vec![
+                    interior_assign(
+                        interior_deref(5, &elem_ref, &u16_ty),
+                        interior_use_const(interior_const_u16("7", &u16_ty)),
+                    ),
+                    interior_assign(
+                        interior_place(0, &array_ty),
+                        interior_use(interior_place(1, &array_ty)),
+                    ),
+                ],
+                interior_goto(6),
+            ),
+            interior_trailing_return(),
+        ],
+    );
+    let index_mut = interior_core_array_index_opaque(
+        1,
+        "index_mut",
+        &array_ty,
+        &array_mut,
+        &usize_ty,
+        &elem_ref,
+    );
+    let next_index = interior_opaque(2, &["fixture", "next_index"], vec![], usize_ty);
+    llbc_with_types("fixture", vec![], vec![caller, index_mut, next_index])
+}
+
+fn builtin_array_index_scalar_read_llbc() -> Llbc {
+    let u16_ty = interior_u16();
+    let usize_ty = interior_usize();
+    let array_ty = interior_u16_array4();
+    let array_ref = interior_shared(array_ty.clone());
+    let elem_ref = interior_shared(u16_ty.clone());
+    let caller = interior_caller(
+        "array_index_scalar_read",
+        2,
+        vec![array_ty.clone(), usize_ty.clone()],
+        u16_ty.clone(),
+        vec![
+            interior_local(0, None, &u16_ty),
+            interior_local(1, Some("a"), &array_ty),
+            interior_local(2, Some("i"), &usize_ty),
+            interior_local(3, Some("r"), &array_ref),
+            interior_local(4, Some("p"), &elem_ref),
+        ],
+        vec![
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(3, &array_ref),
+                    interior_shared_ref_rvalue(interior_place(1, &array_ty)),
+                )],
+                interior_call_with_types(
+                    1,
+                    vec![
+                        interior_copy(interior_place(3, &array_ref)),
+                        interior_copy(interior_place(2, &usize_ty)),
+                    ],
+                    interior_place(4, &elem_ref),
+                    2,
+                    1,
+                    vec![array_ty.clone(), usize_ty.clone()],
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(0, &u16_ty),
+                    interior_use(interior_deref(4, &elem_ref, &u16_ty)),
+                )],
+                interior_goto(3),
+            ),
+            interior_trailing_return(),
+        ],
+    );
+    let index =
+        interior_core_array_index_opaque(1, "index", &array_ty, &array_ref, &usize_ty, &elem_ref);
+    llbc_with_types("fixture", vec![], vec![caller, index])
+}
+
+#[test]
+fn builtin_array_index_mut_store_uses_stable_operands() {
+    let llbc = builtin_array_index_mut_stable_llbc();
+    let graph = lower_interior(&llbc, "array_index_mut_stable");
+    let ops = graph_ops(&graph);
+    assert!(
+        residual_core_array_index_segments(&ops).is_empty(),
+        "no residual index_mut; residual={:?}\n{}",
+        residual_core_array_index_segments(&ops),
+        graph.dump()
+    );
+    let writes = array_write_ops(&ops);
+    assert_eq!(writes.len(), 1, "one ArrayWrite; graph={}", graph.dump());
+    assert_array_write_operands_defined(&graph);
+    let (store_block, store) = find_array_write(&graph);
+    assert_u16_array4_write(store, &graph);
+    let OpKind::ArrayWrite { base, index, .. } = &store.kind else {
+        unreachable!("filtered ArrayWrite");
+    };
+    let store_bb = graph.block(store_block);
+    assert!(
+        store_bb.inputargs.iter().any(|v| v.id() == base.id())
+            || graph.variable_defined_in_block(store_block, base),
+        "store base must be linked; graph={}",
+        graph.dump()
+    );
+    assert!(
+        store_bb.inputargs.iter().any(|v| v.id() == index.id())
+            || graph.variable_defined_in_block(store_block, index),
+        "store index must be linked; graph={}",
+        graph.dump()
+    );
+}
+
+#[test]
+fn builtin_array_index_scalar_read_is_array_read() {
+    let llbc = builtin_array_index_scalar_read_llbc();
+    let graph = lower_interior(&llbc, "array_index_scalar_read");
+    let ops = graph_ops(&graph);
+    assert!(
+        residual_core_array_index_segments(&ops).is_empty(),
+        "no trait-shim call; residual={:?}\n{}",
+        residual_core_array_index_segments(&ops),
+        graph.dump()
+    );
+    let reads = array_read_ops(&ops);
+    assert_eq!(reads.len(), 1, "one ArrayRead; graph={}", graph.dump());
+    let OpKind::ArrayRead {
+        item_ty,
+        array_type_id,
+        ..
+    } = &reads[0].kind
+    else {
+        unreachable!("filtered ArrayRead");
+    };
+    assert_eq!(item_ty, &ValueType::Unsigned, "graph={}", graph.dump());
+    assert_eq!(
+        array_type_id.as_deref(),
+        Some("[u16;4]"),
+        "graph={}",
+        graph.dump()
+    );
+}
+
+#[test]
+fn builtin_array_index_mut_reassigned_index_keeps_capture() {
+    let llbc = builtin_array_index_mut_reassigned_index_llbc();
+    let graph = lower_interior(&llbc, "array_index_mut_reassign_index");
+    let ops = graph_ops(&graph);
+    assert!(
+        residual_core_array_index_segments(&ops).is_empty(),
+        "admitted lowering; residual={:?}\n{}",
+        residual_core_array_index_segments(&ops),
+        graph.dump()
+    );
+    assert_array_write_operands_defined(&graph);
+    let (store_block, store) = find_array_write(&graph);
+    assert_u16_array4_write(store, &graph);
+    let OpKind::ArrayWrite { index, .. } = &store.kind else {
+        unreachable!("filtered ArrayWrite");
+    };
+    assert_eq!(
+        ssa_const_uint(&graph, store_block, index),
+        Some(0),
+        "store index origin is i=0, not the later i=1; graph={}",
+        graph.dump()
+    );
+}
+
+#[test]
+fn builtin_array_index_mut_reassigned_base_keeps_capture() {
+    let llbc = builtin_array_index_mut_reassigned_base_llbc();
+    let graph = lower_interior(&llbc, "array_index_mut_reassign_base");
+    let ops = graph_ops(&graph);
+    assert!(
+        residual_core_array_index_segments(&ops).is_empty(),
+        "admitted lowering; residual={:?}\n{}",
+        residual_core_array_index_segments(&ops),
+        graph.dump()
+    );
+    assert_array_write_operands_defined(&graph);
+    let (store_block, store) = find_array_write(&graph);
+    assert_u16_array4_write(store, &graph);
+    let OpKind::ArrayWrite { base, .. } = &store.kind else {
+        unreachable!("filtered ArrayWrite");
+    };
+    let start = graph.block(graph.startblock);
+    assert!(
+        start.inputargs.len() >= 2,
+        "a and other are start inputargs; inputargs={:?} graph={}",
+        start.inputargs,
+        graph.dump()
+    );
+    let original_a = &start.inputargs[0];
+    let other = &start.inputargs[1];
+    assert!(
+        ssa_traces_to(&graph, store_block, base, original_a),
+        "store base traces to the call-time base; graph={}",
+        graph.dump()
+    );
+    assert!(
+        !ssa_traces_to(&graph, store_block, base, other),
+        "store base must not follow the rebound reference; graph={}",
+        graph.dump()
+    );
+}
+
+#[test]
+fn builtin_array_index_mut_join_reassignment_keeps_capture() {
+    let llbc = builtin_array_index_mut_join_llbc();
+    let graph = lower_interior(&llbc, "array_index_mut_join");
+    let ops = graph_ops(&graph);
+    assert!(
+        residual_core_array_index_segments(&ops).is_empty(),
+        "admitted lowering; residual={:?}\n{}",
+        residual_core_array_index_segments(&ops),
+        graph.dump()
+    );
+    assert_array_write_operands_defined(&graph);
+    let (store_block, store) = find_array_write(&graph);
+    assert_u16_array4_write(store, &graph);
+    let OpKind::ArrayWrite { index, .. } = &store.kind else {
+        unreachable!("filtered ArrayWrite");
+    };
+    let store_bb = graph.block(store_block);
+    let slot = store_bb
+        .inputargs
+        .iter()
+        .position(|v| v.id() == index.id())
+        .expect("captured index is an inputarg after SSA_to_SSI");
+    let incoming = incoming_link_vars(&graph, store_block, slot);
+    assert_eq!(
+        incoming.len(),
+        2,
+        "join has two incomings; incoming={incoming:?} graph={}",
+        graph.dump()
+    );
+    for (pred, var) in &incoming {
+        assert_eq!(
+            ssa_const_uint(&graph, *pred, var),
+            Some(0),
+            "both join incomings carry i=0; pred={} graph={}",
+            pred.0,
+            graph.dump()
+        );
+    }
 }
 
 /// A value-used `w_none` function item is the function PBC passed by the caller.

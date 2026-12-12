@@ -29,18 +29,27 @@ pub(in crate::front::mir) struct AtomicShadow {
 pub(crate) const KEEPALIVE_UNTIL_HERE_PATH: &str =
     "rpython::rlib::objectmodel::keepalive_until_here";
 
-/// The `(base, index)` operands of a devirtualized workspace index call,
-/// recorded for the paired `*p = v` write.  Each operand keeps the
-/// resolving-block Variable plus its source MIR local (`None` for a
-/// constant operand) so the write site can re-resolve through
-/// `local_var` after the operand is rebound across the call's block
-/// split.  See [`Lowering::index_elem_alias`].
+/// The `(base, index)` operands of a devirtualized index call, recorded
+/// for the paired `*p = v` write.
+///
+/// Workspace / Vec / items-pointer consumers keep the resolving-block
+/// Variable plus its source MIR local (`None` for a constant operand)
+/// so the write site can re-resolve through `local_var` after the
+/// operand is rebound across the call's block split. Fixed-array
+/// `IndexMut` sets [`Self::captured_operands`] and consumes those
+/// Variables directly; `finish` threads them with `ssa.py`
+/// `SSA_to_SSI` (`thread_undefined_op_operands`), so a later binding
+/// of the MIR local cannot redirect the store.
+/// See [`Lowering::index_elem_alias`].
 #[derive(Clone)]
 pub(in crate::front::mir) struct IndexElemAlias {
     pub(in crate::front::mir) base_local: Option<usize>,
     pub(in crate::front::mir) base_var: Variable,
     pub(in crate::front::mir) index_local: Option<usize>,
     pub(in crate::front::mir) index_var: Variable,
+    /// Consume the call-time SSA operands. Finish threads them into
+    /// block-local inputargs (ssa.py SSA_to_SSI).
+    pub(in crate::front::mir) captured_operands: bool,
     /// External item bank the source-level list exposes.  This can differ
     /// from the Rust pointee spelling: `[str]` is physically `GcArray(GCREF)`
     /// but its get/set boundary is `StringRepr`.
@@ -434,13 +443,17 @@ pub(in crate::front::mir) struct Lowering<'a> {
     /// getarrayitem instead and the paired `*p = v` write
     /// ([`Lowering::emit_projection_write`] `Deref` arm) consults
     /// this map to emit `ArrayWrite` rather than the opaque
-    /// `__deref_write` marker.  The base/index are kept as both the
-    /// resolving-block Variable and their source MIR local: the write
-    /// usually lands in a later block (the index call terminates its
-    /// own block), where the operands have been rebound to fresh
-    /// inputarg Variables, so the consumer re-resolves through
-    /// `local_var` by local and only falls back to the recorded
-    /// Variable for a base/index without a backing local (a constant).
+    /// `__deref_write` marker.  Workspace / Vec / items-pointer
+    /// consumers keep the base/index as both the resolving-block
+    /// Variable and their source MIR local: the write usually lands
+    /// in a later block (the index call terminates its own block),
+    /// where the operands have been rebound to fresh inputarg
+    /// Variables, so the consumer re-resolves through `local_var` by
+    /// local and only falls back to the recorded Variable for a
+    /// base/index without a backing local (a constant). Fixed-array
+    /// `IndexMut` records [`IndexElemAlias::captured_operands`] and
+    /// consumes the call-time Variables; `finish` threads them
+    /// (`ssa.py` `SSA_to_SSI`) instead of re-reading the MIR locals.
     pub(in crate::front::mir) index_elem_alias: std::collections::HashMap<usize, IndexElemAlias>,
     /// MIR locals bound by `ptr::add` or `Vec::index_mut` whose result is
     /// used only as `(*dest).field` / `(*dest).field[i]` on a struct

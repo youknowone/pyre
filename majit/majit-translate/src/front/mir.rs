@@ -12432,6 +12432,15 @@ fn lower_unstructured_body(
         result_exc_callee && crate::front::result_exc::tyref_result_ok_is_unit(output, llbc);
     let finish = |lo: &mut Lowering<'_>| -> Result<(), LowerError> {
         lo.emit_pending_vec_frees();
+        // SSA_to_SSI: the array store consumes the operands captured
+        // by IndexMut, even if their MIR locals were reassigned.
+        if lo
+            .index_elem_alias
+            .values()
+            .any(|alias| alias.captured_operands)
+        {
+            crate::model::thread_undefined_op_operands(&mut lo.graph);
+        }
         lo.graph.return_class_root = dont_look_inside_return_class_root(
             output,
             llbc,

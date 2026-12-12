@@ -1403,6 +1403,7 @@ impl<'a> Lowering<'a> {
                 base_var: args[0].clone(),
                 index_local: arg_locals.get(1).copied().flatten(),
                 index_var: args[1].clone(),
+                captured_operands: false,
                 item_ty: ValueType::Int,
                 array_type_id: None,
                 rust_vec: None,
@@ -3174,17 +3175,27 @@ impl<'a> Lowering<'a> {
                     .cloned()
                 {
                     // `*p = val` where `p` was bound by a
-                    // devirtualized workspace `index_mut` call is the
-                    // write half of `arr[i] = val` — emit the array
-                    // write directly (setarrayitem).  The index call
-                    // terminates its own block, so the base/index
-                    // operands are typically rebound to fresh inputarg
-                    // Variables here; re-resolve them through
-                    // `local_var` by their source local and fall back
-                    // to the recorded Variable for a constant operand.
+                    // devirtualized `index_mut` call is the write half
+                    // of `arr[i] = val` — emit the array write
+                    // directly (setarrayitem). Workspace / Vec
+                    // consumers re-resolve through `local_var` because
+                    // the index call terminates its own block and
+                    // those locals may be rebound to fresh inputarg
+                    // Variables here. Fixed-array `IndexMut` captured
+                    // the call-time Variables (`rlist.py`
+                    // `rtype_setitem` / `ll_setitem_fast`); `ssa.py`
+                    // `SSA_to_SSI` threads them into this block, so a
+                    // later binding of the MIR local cannot redirect
+                    // the store.
                     let base_var = alias.base_var.clone();
-                    let mut arr = self.realias_operand(alias.base_local, alias.base_var);
-                    let idx = self.realias_operand(alias.index_local, alias.index_var);
+                    let (mut arr, idx) = if alias.captured_operands {
+                        (alias.base_var, alias.index_var)
+                    } else {
+                        (
+                            self.realias_operand(alias.base_local, alias.base_var),
+                            self.realias_operand(alias.index_local, alias.index_var),
+                        )
+                    };
                     // The read already used `ll_items` (`block`). Preferring
                     // the wrapper local here would cast `BytesArray` to
                     // `[str]` without that field (`ll_setitem_fast`).
