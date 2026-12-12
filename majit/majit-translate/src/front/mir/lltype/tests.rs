@@ -7206,7 +7206,8 @@ fn foreign_instantiation_unique_typevar_holder_is_registered() {
 /// instantiation onto `template_sid` (with unresolved `??TypeVar` template
 /// rows and no published `exact_layouts`), `register_foreign_generic_struct_instantiation_rows`
 /// reuses that `StructId` (`bookkeeper.py` `Bookkeeper.getuniqueclassdef`)
-/// and keeps the intern row set (`entry.or_insert`).
+/// and replaces the intern `??` rows with the resolved field list
+/// (`rclass.py` `InstanceRepr._setup_repr`).
 #[test]
 fn foreign_instantiation_unique_typevar_holder_reuses_derived_struct_id() {
     let u64_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U64"}}});
@@ -7222,7 +7223,21 @@ fn foreign_instantiation_unique_typevar_holder_reuses_derived_struct_id() {
         Some(template_sid),
         "derive_program_metadata interns the unique fill onto template_sid"
     );
-    let intern_rows = fields.fields.get(key).cloned();
+    let intern_rows = fields
+        .fields
+        .get(key)
+        .cloned()
+        .expect("derive interned template rows");
+    assert!(
+        intern_rows
+            .iter()
+            .any(|r| r.name == "value" && r.ty.contains("??")),
+        "derive publishes TypeVar template rows, got {:?}",
+        intern_rows
+            .iter()
+            .map(|r| (&r.name, &r.ty))
+            .collect::<Vec<_>>()
+    );
     super::super::register_foreign_generic_struct_instantiation_rows(
         &llbc,
         &mut known,
@@ -7247,10 +7262,16 @@ fn foreign_instantiation_unique_typevar_holder_reuses_derived_struct_id() {
         Some(template_sid),
         "must reuse template_sid without poisoning class_identity to None"
     );
-    assert_eq!(
-        fields.fields.get(key),
-        intern_rows.as_ref(),
-        "intern rows stay"
+    let rows = fields.fields.get(key).unwrap_or_else(|| {
+        panic!(
+            "{key} rows, keys {:?}",
+            fields.fields.keys().collect::<Vec<_>>()
+        )
+    });
+    assert!(
+        rows.iter().any(|r| r.name == "value" && r.ty == "u64"),
+        "?? template rows replaced by resolved rows, got {:?}",
+        rows.iter().map(|r| (&r.name, &r.ty)).collect::<Vec<_>>()
     );
 }
 
@@ -7347,13 +7368,7 @@ fn layout_sidecar_and_exception_carrier_skip_transparent_inner() {
     );
 }
 
-/// A unique foreign `Holder<T> { p: *const T }` whose suffixed intern
-/// already has a StructId, a published exact layout, and `??` template
-/// rows keeps that StructId, layout, and intern rows (`descr.py`
-/// `get_field_descr`; `symbolic.py` `get_field_token` / `get_size` of
-/// one STRUCT). Instantiated rows do not replace the intern set.
-#[test]
-fn foreign_instantiation_unique_ptr_holder_keeps_layout_and_intern_rows() {
+fn unique_ptr_holder_llbc() -> Llbc {
     let u64_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U64"}}});
     let tvar = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
     let ptr = serde_json::json!({"RawPtr": [tvar, "Const"]});
@@ -7364,7 +7379,7 @@ fn foreign_instantiation_unique_ptr_holder_keeps_layout_and_intern_rows() {
             {"name": "p", "ty": ptr, "attr_info": null}
         ]}
     });
-    let llbc = llbc_with_types(
+    llbc_with_types(
         "fixture",
         vec![holder],
         vec![harvested_foreign_body_using(
@@ -7372,7 +7387,19 @@ fn foreign_instantiation_unique_ptr_holder_keeps_layout_and_intern_rows() {
             &["engine", "holder", "use_holder"],
             &[generic_struct_adt(serde_json::json!(0), u64_ty)],
         )],
-    );
+    )
+}
+
+fn register_unique_ptr_holder_with_interned_layout(
+    existing_rows: Option<Vec<crate::front::semantic::FieldRow>>,
+) -> (
+    std::collections::HashSet<String>,
+    crate::front::semantic::StructFieldRegistry,
+    std::collections::HashMap<String, Option<majit_ir::descr::StructId>>,
+    std::collections::HashMap<majit_ir::descr::StructId, crate::front::semantic::ExactLayout>,
+    majit_ir::descr::StructId,
+) {
+    let llbc = unique_ptr_holder_llbc();
     let mut known = std::collections::HashSet::new();
     let mut fields = crate::front::semantic::StructFieldRegistry::default();
     let mut struct_ids = std::collections::HashMap::new();
@@ -7389,14 +7416,12 @@ fn foreign_instantiation_unique_ptr_holder_keeps_layout_and_intern_rows() {
         field_offsets: published_offsets,
         host: None,
     };
-    let unresolved = vec![crate::front::semantic::FieldRow::named(
-        "p",
-        "*const ??TypeVar#0",
-    )];
     for key in [intern, full] {
         struct_ids.insert(key.to_string(), Some(sid));
         exact.insert(sid, published.clone());
-        fields.fields.insert(key.to_string(), unresolved.clone());
+        if let Some(rows) = existing_rows.as_ref() {
+            fields.fields.insert(key.to_string(), rows.clone());
+        }
         fields.class_identity.insert(
             key.to_string(),
             Some(crate::front::semantic::ClassIdentity::new(
@@ -7416,6 +7441,21 @@ fn foreign_instantiation_unique_ptr_holder_keeps_layout_and_intern_rows() {
         super::no_raw_alloc_flavor(),
         super::no_tombstoned_leaves(),
     );
+    (known, fields, struct_ids, exact, sid)
+}
+
+fn assert_unique_ptr_holder_intern_and_layout(
+    known: &std::collections::HashSet<String>,
+    fields: &crate::front::semantic::StructFieldRegistry,
+    struct_ids: &std::collections::HashMap<String, Option<majit_ir::descr::StructId>>,
+    exact: &std::collections::HashMap<
+        majit_ir::descr::StructId,
+        crate::front::semantic::ExactLayout,
+    >,
+    sid: majit_ir::descr::StructId,
+) {
+    let intern = "holder::Holder<u64>";
+    let full = "engine::holder::Holder<u64>";
     for key in [intern, full] {
         assert_eq!(
             struct_ids.get(key).copied().flatten(),
@@ -7431,17 +7471,9 @@ fn foreign_instantiation_unique_ptr_holder_keeps_layout_and_intern_rows() {
             Some((sid, crate::front::semantic::LayoutKind::Record)),
             "{key} class identity must stay"
         );
-        let rows = fields.fields.get(key).unwrap_or_else(|| {
-            panic!(
-                "{key} rows, keys {:?}",
-                fields.fields.keys().collect::<Vec<_>>()
-            )
-        });
         assert!(
-            rows.iter()
-                .any(|r| r.name == "p" && r.ty == "*const ??TypeVar#0"),
-            "{key} intern rows stay, got {:?}",
-            rows.iter().map(|r| (&r.name, &r.ty)).collect::<Vec<_>>()
+            known.contains(key),
+            "{key} is a known STRUCT, got {known:?}"
         );
     }
     let kept = exact.get(&sid).expect("interned layout stays");
@@ -7451,6 +7483,111 @@ fn foreign_instantiation_unique_ptr_holder_keeps_layout_and_intern_rows() {
         Some(0),
         "published field offset stays"
     );
+}
+
+/// A unique fill whose interned sid already has an exact layout still
+/// publishes rows and known-STRUCT membership (`descr.py`
+/// `get_field_descr`; `heaptracker.py` `all_fielddescrs`). The published
+/// layout is unchanged (`symbolic.py` `get_field_token` / `get_size`;
+/// `bookkeeper.py` `getuniqueclassdef`).
+#[test]
+fn foreign_instantiation_unique_fill_with_exact_layout_registers_rows() {
+    let intern = "holder::Holder<u64>";
+    let full = "engine::holder::Holder<u64>";
+    let (known, fields, struct_ids, exact, sid) =
+        register_unique_ptr_holder_with_interned_layout(None);
+    assert_unique_ptr_holder_intern_and_layout(&known, &fields, &struct_ids, &exact, sid);
+    for key in [intern, full] {
+        let rows = fields.fields.get(key).unwrap_or_else(|| {
+            panic!(
+                "{key} rows, keys {:?}",
+                fields.fields.keys().collect::<Vec<_>>()
+            )
+        });
+        assert!(
+            rows.iter()
+                .any(|r| r.name == "p" && r.ty == "*const u64" && !r.ty.contains("??")),
+            "{key} resolved rows, got {:?}",
+            rows.iter().map(|r| (&r.name, &r.ty)).collect::<Vec<_>>()
+        );
+    }
+}
+
+/// `??` template rows on an interned unique fill are replaced by the
+/// resolved field list when names and order match (`rclass.py`
+/// `InstanceRepr._setup_repr`). The interned exact layout stays.
+#[test]
+fn foreign_instantiation_unique_ptr_holder_replaces_unresolved_template_rows() {
+    let intern = "holder::Holder<u64>";
+    let full = "engine::holder::Holder<u64>";
+    let unresolved = vec![crate::front::semantic::FieldRow::named(
+        "p",
+        "*const ??TypeVar#0",
+    )];
+    let (known, fields, struct_ids, exact, sid) =
+        register_unique_ptr_holder_with_interned_layout(Some(unresolved));
+    assert_unique_ptr_holder_intern_and_layout(&known, &fields, &struct_ids, &exact, sid);
+    for key in [intern, full] {
+        let rows = fields.fields.get(key).unwrap_or_else(|| {
+            panic!(
+                "{key} rows, keys {:?}",
+                fields.fields.keys().collect::<Vec<_>>()
+            )
+        });
+        assert!(
+            rows.iter()
+                .any(|r| r.name == "p" && r.ty == "*const u64" && !r.ty.contains("??")),
+            "{key} ?? template rows replaced, got {:?}",
+            rows.iter().map(|r| (&r.name, &r.ty)).collect::<Vec<_>>()
+        );
+        assert!(
+            rows.iter()
+                .all(|r| r.name != "p" || r.ty != "*const ??TypeVar#0"),
+            "{key} unresolved spelling must not remain, got {:?}",
+            rows.iter().map(|r| (&r.name, &r.ty)).collect::<Vec<_>>()
+        );
+    }
+}
+
+/// Resolved intern rows stay even when the substituted spelling differs
+/// (`rclass.py` `InstanceRepr._setup_repr`: one field list per class).
+#[test]
+fn foreign_instantiation_unique_ptr_holder_keeps_resolved_rows() {
+    let intern = "holder::Holder<u64>";
+    let full = "engine::holder::Holder<u64>";
+    let resolved = vec![crate::front::semantic::FieldRow::named("p", "*const i64")];
+    let (known, fields, struct_ids, exact, sid) =
+        register_unique_ptr_holder_with_interned_layout(Some(resolved.clone()));
+    assert_unique_ptr_holder_intern_and_layout(&known, &fields, &struct_ids, &exact, sid);
+    for key in [intern, full] {
+        assert_eq!(
+            fields.fields.get(key),
+            Some(&resolved),
+            "{key} resolved rows stay"
+        );
+    }
+}
+
+/// A differing field set stays, including unresolved template rows
+/// (`rclass.py` `InstanceRepr._setup_repr`: one field list per class).
+#[test]
+fn foreign_instantiation_unique_ptr_holder_keeps_differing_field_set() {
+    let intern = "holder::Holder<u64>";
+    let full = "engine::holder::Holder<u64>";
+    let differing = vec![
+        crate::front::semantic::FieldRow::named("p", "*const ??TypeVar#0"),
+        crate::front::semantic::FieldRow::named("extra", "u64"),
+    ];
+    let (known, fields, struct_ids, exact, sid) =
+        register_unique_ptr_holder_with_interned_layout(Some(differing.clone()));
+    assert_unique_ptr_holder_intern_and_layout(&known, &fields, &struct_ids, &exact, sid);
+    for key in [intern, full] {
+        assert_eq!(
+            fields.fields.get(key),
+            Some(&differing),
+            "{key} differing field set stays"
+        );
+    }
 }
 
 /// `enum E<T> { V(&'a [T]) }` instantiated with `u64` splits the payload

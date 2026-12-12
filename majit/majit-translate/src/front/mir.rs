@@ -3803,6 +3803,34 @@ fn declaration_order_instantiation_layout(
     })
 }
 
+/// Whether resolved `rows` may replace `existing` for one interned class
+/// (`rclass.py` `InstanceRepr._setup_repr`: one field list per class).
+/// `rows` has no `??` spelling (the caller skips those). Replace only
+/// when every existing row that differs is an unresolved `??` template
+/// and every replacement row has the same field name at the same
+/// position. Resolved rows stay; a differing field set stays.
+fn replace_unresolved_template_field_rows(
+    existing: &[crate::front::semantic::FieldRow],
+    rows: &[crate::front::semantic::FieldRow],
+) -> bool {
+    if existing.len() != rows.len() {
+        return false;
+    }
+    let mut replace = false;
+    for (old, new) in existing.iter().zip(rows.iter()) {
+        if old.name != new.name {
+            return false;
+        }
+        if old != new {
+            if !old.ty.contains("??") {
+                return false;
+            }
+            replace = true;
+        }
+    }
+    replace
+}
+
 /// Per-instantiation STRUCT rows for a harvested-foreign generic struct
 /// (`engine::Request<Utf8Drive>`). Derive published the TypeVar template;
 /// `adt_node_class_root_identity` paints a suffixed ClassDef
@@ -3813,18 +3841,19 @@ fn declaration_order_instantiation_layout(
 /// `intern_enqueue_generic_calls`): `Request<Utf8Drive>` is not on
 /// TypeDecl fields, signatures, or template locals.
 ///
-/// Skip re-registration when a key already maps to a StructId whose
-/// layout is published: that interned STRUCT is the unique Instantiated
-/// fill (`bytecode::CodeObject<ConstantData>`;
-/// `codeobject_layout::exact_layout_for` / Charon; `symbolic.py`
-/// `get_field_token` / `get_size`). A second sid sequential-layouts from
-/// the substituted spellings and `record_layout_struct_id` collapses the
-/// intern. Publishing its rows and known-STRUCT name here is not yet
-/// possible: `Constants<ConstantData>` would join the known STRUCTs and
-/// its `Box<[ConstantData]>` unique field would flatten as one pointer
-/// word instead of the two-word fat pointer (`descr.py`
-/// `get_field_descr`; `heaptracker.py` `all_fielddescrs`). An
-/// interned key without a layout reuses that StructId.
+/// Reuse the interned sid when a key already maps to one
+/// (`bookkeeper.py` `getuniqueclassdef`). Never replace a published
+/// exact layout (`exact_layouts.entry(sid).or_insert`; `symbolic.py`
+/// `get_field_token` / `get_size`). A unique Instantiated fill
+/// (`bytecode::CodeObject<ConstantData>`) keeps that layout and still
+/// publishes its rows and known-STRUCT name so `heaptracker.py`
+/// `all_fielddescrs` can flatten a known-STRUCT field.
+///
+/// When the key already has rows, keep them unless every existing row
+/// that differs is an unresolved `??` template spelling and every
+/// replacement row has the same field name at the same position
+/// (`rclass.py` `InstanceRepr._setup_repr`: one field list per class).
+/// Resolved rows stay; a differing field set stays.
 pub(in crate::front::mir) fn register_foreign_generic_struct_instantiation_rows(
     llbc: &Llbc,
     known_struct_names: &mut std::collections::HashSet<String>,
@@ -3862,9 +3891,6 @@ pub(in crate::front::mir) fn register_foreign_generic_struct_instantiation_rows(
                 .then(|| struct_ids.get(key).copied().flatten())
                 .flatten()
         });
-        if existing_sid.is_some_and(|sid| exact_layouts.contains_key(&sid)) {
-            continue;
-        }
         let rows = alias_instance_field_rows(
             fields,
             &inst.args,
@@ -3940,10 +3966,13 @@ pub(in crate::front::mir) fn register_foreign_generic_struct_instantiation_rows(
             if !key.contains("::") {
                 continue;
             }
-            struct_fields
+            if struct_fields
                 .fields
-                .entry(key.clone())
-                .or_insert_with(|| rows.clone());
+                .get(&key)
+                .is_none_or(|existing| replace_unresolved_template_field_rows(existing, &rows))
+            {
+                struct_fields.fields.insert(key.clone(), rows.clone());
+            }
             if let Some(inner) = transparent_inner.as_ref() {
                 struct_fields.note_transparent_inner(key.clone(), inner.clone());
             }
