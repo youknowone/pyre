@@ -4463,12 +4463,7 @@ impl<'a> Lowering<'a> {
                             .contains(&(*opt_local as usize)),
                         PlaceKind::Projection(inner, ProjectionElem::Tagged(field))
                             if field.get("Field").is_some()
-                                && tyref_is_tuple(&inner.ty, self.llbc)
-                                && matches!(
-                                    inner.kind,
-                                    PlaceKind::Local(local)
-                                        if Some(local as usize) == self.closure_args_tuple_param
-                                ) =>
+                                && tyref_is_tuple(&inner.ty, self.llbc) =>
                         {
                             tyref_option_gc_mut_ref_cell_root(
                                 &opt_base.ty,
@@ -4486,26 +4481,31 @@ impl<'a> Lowering<'a> {
                         self.gc_mut_ref_params.insert(dest_local);
                     }
                 }
-                // Only a generated Fn-family body's `tupled_args` parameter
-                // contains caller-installed cells. A data tuple stores values.
+                // `rtuple.py` `TupleRepr.items_r` / `getitem_internal`:
+                // each item keeps its own repr through any tuple
+                // projection. A bare `&mut GC` item is a cell only on
+                // the closure Args tuple (`closure_args_tuple_param`);
+                // an `Option<&mut GC>` item is already the nullable
+                // cell and stays one on a data tuple too.
                 if let PlaceKind::Projection(inner, ProjectionElem::Tagged(field)) = &src.kind
                     && field.get("Field").is_some()
                     && tyref_is_tuple(&inner.ty, self.llbc)
-                    && matches!(
+                {
+                    let closure_args_item = matches!(
                         inner.kind,
                         PlaceKind::Local(local)
                             if Some(local as usize) == self.closure_args_tuple_param
-                    )
-                {
-                    if tyref_gc_mut_ref_cell_root(
-                        &src.ty,
-                        self.llbc,
-                        self.tombstoned_leaves,
-                        self.gc_struct_ids,
-                        &self.raw_alloc_flavor_structs,
-                        self.struct_fields,
-                    )
-                    .is_some()
+                    );
+                    if closure_args_item
+                        && tyref_gc_mut_ref_cell_root(
+                            &src.ty,
+                            self.llbc,
+                            self.tombstoned_leaves,
+                            self.gc_struct_ids,
+                            &self.raw_alloc_flavor_structs,
+                            self.struct_fields,
+                        )
+                        .is_some()
                     {
                         self.gc_mut_ref_params.insert(dest_local);
                     } else if tyref_option_gc_mut_ref_cell_root(

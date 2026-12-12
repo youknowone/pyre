@@ -15310,7 +15310,7 @@ fn gc_mut_ref_option_param_payload_and_reborrow_join_the_cell_set() {
 /// already holds the `MutRef<T>` cell and joins `gc_mut_ref_params` so
 /// passing `err` to a `&mut T` callee does not wrap it in a second cell.
 #[test]
-fn data_tuple_option_some_payload_does_not_join_the_cell_set() {
+fn data_tuple_option_some_payload_joins_the_item_cell_repr() {
     use majit_charon_reader::ullbc::{Place, Rvalue};
 
     let handle = struct_decl(
@@ -15411,8 +15411,8 @@ fn data_tuple_option_some_payload_does_not_join_the_cell_set() {
         .lower_assign(0, err_dest, payload_rv)
         .expect("Some payload of tuple-item Option<&mut GC-handle> must lower");
     assert!(
-        !lowering.gc_mut_ref_params.contains(&2),
-        "a data tuple does not manufacture cell provenance for its Option<&mut GC-handle> payload"
+        lowering.gc_mut_ref_params.contains(&2),
+        "Some payload of a tuple-item Option<&mut GC-handle> must join gc_mut_ref_params"
     );
 
     let opt_dest: Place =
@@ -15425,8 +15425,8 @@ fn data_tuple_option_some_payload_does_not_join_the_cell_set() {
         .lower_assign(0, opt_dest, item_rv)
         .expect("tuple-item Option<&mut GC-handle> copy must lower");
     assert!(
-        !lowering.gc_mut_ref_option_params.contains(&3),
-        "a data tuple does not manufacture Option-cell provenance for a copied item"
+        lowering.gc_mut_ref_option_params.contains(&3),
+        "tuple-item Option<&mut GC-handle> copied to a local must join gc_mut_ref_option_params"
     );
 }
 

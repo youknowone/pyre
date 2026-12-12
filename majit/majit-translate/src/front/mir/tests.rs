@@ -18647,6 +18647,312 @@ fn data_tuple_gc_mut_ref_error_carrier_is_unsupported() {
     );
 }
 
+/// `if let (Some(e), Some(s)) = (opt.as_mut(), slot) { consume(e, s) }`.
+/// `opt.as_mut()` is already the nullable `MutRef<PyError>` cell; the data
+/// tuple stores that item repr (`TupleRepr.items_r`) and `consume(&mut PyError, usize)`
+/// must receive the existing cell.
+fn data_tuple_option_as_mut_payload_fixture() -> Llbc {
+    let span = fixture_span();
+    let generics = empty_generics();
+    let pyerror = struct_decl(
+        1,
+        ident_path(&["error", "PyError"]),
+        serde_json::json!([{
+            "name": null,
+            "ty": {"RawPtr": [{"Adt": {"id": 2}}, "Mut"]},
+            "attr_info": null
+        }]),
+        true,
+    );
+    let payload = struct_decl(
+        2,
+        ident_path(&["fixture", "Payload"]),
+        serde_json::json!([]),
+        false,
+    );
+    let pyerror_ty = adt_node(1);
+    let mut_ref = serde_json::json!({"Ref": ["Erased", pyerror_ty.clone(), "Mut"]});
+    let option_ty = option_adt_node(0, mut_ref.clone());
+    let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
+    let tuple_ty = serde_json::json!({
+        "Adt": {
+            "builtin": "Tuple",
+            "generics": {
+                "regions": [],
+                "types": [option_ty.clone(), usize_ty.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let unit = serde_json::json!({"Adt": {
+        "builtin": "Tuple",
+        "generics": generics.clone()
+    }});
+    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
+        serde_json::json!({
+            "index": index,
+            "name": name,
+            "span": span,
+            "ty": ty
+        })
+    };
+    let place = |kind: serde_json::Value, ty: &serde_json::Value| serde_json::json!({"kind": kind, "ty": ty});
+    let opt_place = place(serde_json::json!({"Local": 1}), &option_ty);
+    let slot_place = place(serde_json::json!({"Local": 2}), &usize_ty);
+    let pair_place = place(serde_json::json!({"Local": 3}), &tuple_ty);
+    let err_place = place(serde_json::json!({"Local": 4}), &mut_ref);
+    let dest_place = place(serde_json::json!({"Local": 0}), &unit);
+    let tuple_item = serde_json::json!({
+        "kind": {"Projection": [pair_place.clone(), {"Field": [null, 0]}]},
+        "ty": option_ty
+    });
+    let some_field = serde_json::json!({
+        "kind": {"Projection": [tuple_item, {"Field": [1, 0]}]},
+        "ty": mut_ref
+    });
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": fixture_item_meta(ident_path(&["fixture", "data_tuple_option_as_mut"])),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [option_ty.clone(), usize_ty.clone()],
+            "output": unit.clone()
+        },
+        "body": {
+            "Unstructured": {
+                "span": span,
+                "locals": {
+                    "arg_count": 2,
+                    "locals": [
+                        local(0, None, &unit),
+                        local(1, Some("opt"), &option_ty),
+                        local(2, Some("slot"), &usize_ty),
+                        local(3, Some("pair"), &tuple_ty),
+                        local(4, Some("e"), &mut_ref)
+                    ]
+                },
+                "body": [
+                    {
+                        "statements": [
+                            {
+                                "span": span,
+                                "kind": {"Assign": [
+                                    pair_place,
+                                    {"Aggregate": ["Tuple", [
+                                        {"Read": opt_place},
+                                        {"Read": slot_place.clone()}
+                                    ]]}
+                                ]}
+                            },
+                            {
+                                "span": span,
+                                "kind": {"Assign": [
+                                    err_place.clone(),
+                                    {"Use": [{"Read": some_field}, "No"]}
+                                ]}
+                            }
+                        ],
+                        "kind": "Regular",
+                        "terminator": {
+                            "span": span,
+                            "kind": {
+                                "Call": {
+                                    "call": {
+                                        "func": {
+                                            "Regular": {
+                                                "kind": {"Fun": 1},
+                                                "generics": generics.clone()
+                                            }
+                                        },
+                                        "args": [
+                                            {"Read": err_place},
+                                            {"Read": slot_place}
+                                        ]
+                                    },
+                                    "dest": dest_place,
+                                    "target": 2,
+                                    "on_unwind": 1
+                                }
+                            }
+                        }
+                    },
+                    {
+                        "statements": [],
+                        "kind": "Regular",
+                        "terminator": {"span": span, "kind": "UnwindResume"}
+                    },
+                    {
+                        "statements": [],
+                        "kind": "Regular",
+                        "terminator": {"span": span, "kind": "Return"}
+                    }
+                ]
+            }
+        }
+    });
+    let consume = serde_json::json!({
+        "def_id": 1,
+        "item_meta": fixture_item_meta(ident_path(&["fixture", "consume"])),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [mut_ref.clone(), usize_ty.clone()],
+            "output": unit.clone()
+        },
+        "body": {
+            "Unstructured": {
+                "span": span,
+                "locals": {
+                    "arg_count": 2,
+                    "locals": [
+                        local(0, None, &unit),
+                        local(1, Some("e"), &mut_ref),
+                        local(2, Some("s"), &usize_ty)
+                    ]
+                },
+                "body": [{
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": span, "kind": "Return"}
+                }]
+            }
+        }
+    });
+    llbc_with_types_traits(
+        "fixture",
+        vec![option_enum(0), pyerror, payload],
+        vec![caller, consume],
+        vec![fixture_gctype_trait_decl()],
+        vec![fixture_gctype_impl_for(1)],
+    )
+}
+
+fn is_consume_call(target: &CallTarget) -> bool {
+    match target {
+        CallTarget::Method { name, .. } => name == "consume",
+        CallTarget::FunctionPath { segments, .. } => {
+            segments.last().map(String::as_str) == Some("consume")
+        }
+        _ => false,
+    }
+}
+
+fn is_mut_ref_pyerror_ctor(name: &str) -> bool {
+    name.starts_with("MutRef<") && name.contains("PyError")
+}
+
+/// `fn f(opt: Option<&mut PyError>, slot: usize)` is the `opt.as_mut()`
+/// result already in the data tuple. `consume(&mut PyError, usize)` must
+/// see that cell, not a second `MutRef<PyError>` wrapper.
+#[test]
+fn data_tuple_option_as_mut_payload_reaches_the_call_as_the_existing_cell() {
+    let llbc = data_tuple_option_as_mut_payload_fixture();
+    assert_eq!(
+        llbc.type_by_id(1).unwrap().item_meta.name_path_str(),
+        "error::PyError"
+    );
+    let graph = crate::test_support::lower_function(&llbc, "data_tuple_option_as_mut")
+        .expect("lower data-tuple Option<&mut PyError> Some payload to consume");
+    let ops = graph_ops(&graph);
+
+    let tuple_item_read = ops.iter().position(|op| {
+        matches!(
+            &op.kind,
+            OpKind::FieldRead { field, .. }
+                if field.name == "__pos_0"
+                    && field
+                        .owner_root
+                        .as_deref()
+                        .is_some_and(|root| majit_ir::descr::is_shaped_tuple_name(root))
+        )
+    });
+    let tuple_item_read = tuple_item_read.expect(&format!(
+        "tuple __pos_0 FieldRead of the Option<&mut PyError> item; ops={ops:?}"
+    ));
+    let tuple_item_var = ops[tuple_item_read]
+        .result
+        .as_ref()
+        .expect("tuple item FieldRead result");
+
+    let consume_idx = ops
+        .iter()
+        .position(|op| matches!(&op.kind, OpKind::Call { target, .. } if is_consume_call(target)));
+    let consume_idx = consume_idx.expect(&format!("consume Call; ops={ops:?}"));
+    assert!(
+        consume_idx > tuple_item_read,
+        "tuple item read precedes consume; ops={ops:?}"
+    );
+
+    let between = &ops[tuple_item_read + 1..consume_idx];
+    assert!(
+        !between.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::SyntheticTransparentCtor { name, .. },
+                ..
+            } if is_mut_ref_pyerror_ctor(name)
+        )),
+        "no SyntheticTransparentCtor MutRef between tuple __pos_0 FieldRead and consume; ops={ops:?}"
+    );
+
+    let bad_cell_into_value = ops.iter().any(|op| match &op.kind {
+        OpKind::FieldWrite { field, value, .. }
+            if field.name == "value"
+                && field
+                    .owner_root
+                    .as_deref()
+                    .is_some_and(is_mut_ref_pyerror_ctor) =>
+        {
+            value.as_variable().is_some_and(|written| {
+                ops.iter().any(|producer| {
+                    producer.result.as_ref() == Some(written)
+                        && matches!(
+                            &producer.kind,
+                            OpKind::Call {
+                                target: CallTarget::SyntheticTransparentCtor { name, .. },
+                                ..
+                            } if name.starts_with("MutRef<")
+                        )
+                })
+            })
+        }
+        _ => false,
+    });
+    assert!(
+        !bad_cell_into_value,
+        "MutRef<PyError>.value must not be written a MutRef cell; ops={ops:?}"
+    );
+
+    let OpKind::Call {
+        args: consume_args, ..
+    } = &ops[consume_idx].kind
+    else {
+        panic!("consume op");
+    };
+    let consume_err = consume_args
+        .first()
+        .and_then(LinkArg::as_variable)
+        .expect("consume receives &mut PyError");
+    assert_eq!(
+        consume_err.id(),
+        tuple_item_var.id(),
+        "consume's first argument is the tuple item cell, not a new ctor; ops={ops:?}"
+    );
+    assert!(
+        !ops.iter().any(|op| {
+            op.result.as_ref() == Some(consume_err)
+                && matches!(
+                    &op.kind,
+                    OpKind::Call {
+                        target: CallTarget::SyntheticTransparentCtor { name, .. },
+                        ..
+                    } if is_mut_ref_pyerror_ctor(name)
+                )
+        }),
+        "consume's first argument must not be a new MutRef ctor; ops={ops:?}"
+    );
+}
+
 #[test]
 fn get_slot_mut_entry_at_style_data_tuple_does_not_mint_mut_ref() {
     use majit_charon_reader::ullbc::{Place, Rvalue};
