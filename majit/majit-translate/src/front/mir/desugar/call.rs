@@ -2785,9 +2785,9 @@ impl<'a> Lowering<'a> {
                 }
                 // Trait `Clone::clone` of `Vec<T>` whose T-clone is
                 // identity (`rlist.py` `ll_copy` / `ll_arraycopy`), or a
-                // tuple of Copy and such `Vec` fields, specialized on the
-                // receiver before the call becomes residual
-                // `["Clone","clone"]`.
+                // tuple of those fields (a nested tuple included),
+                // specialized on the receiver before the call becomes
+                // residual `["Clone","clone"]`.
                 if args.len() == 1
                     && self.try_lower_trait_clone(
                         mir_bb,

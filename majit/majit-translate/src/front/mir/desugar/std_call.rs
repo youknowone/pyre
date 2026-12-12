@@ -7970,11 +7970,12 @@ impl<'a> Lowering<'a> {
 
     /// Trait `Clone::clone` of `Vec<T>` is `rlist.py` `ll_copy` (the `list`
     /// builtin `<[T]>::to_vec` retargets to) when T's clone is the identity
-    /// copy — `ll_arraycopy` never calls `T::clone`.  A tuple of Copy/ZST
-    /// and such `Vec` fields is field-wise clone plus the tuple Aggregate
-    /// ctor — `KwargsDictStrategy.copy`
-    /// `self.erase((keys_w[:], values_w[:]))` (`kwargsdict.py`).  Anything
-    /// else stays residual.
+    /// copy — `ll_arraycopy` never calls `T::clone`.  A tuple whose fields
+    /// lower the same way — Copy/ZST identity, such a `Vec`, or a nested
+    /// tuple — is field-wise clone plus the tuple Aggregate ctor.
+    /// `KwargsDictStrategy.copy` builds that with
+    /// `self.erase((keys_w[:], values_w[:]))` (`kwargsdict.py`), `space.newtuple`
+    /// of the copied lists.  Anything else stays residual.
     pub(in crate::front::mir) fn try_lower_trait_clone(
         &mut self,
         mir_bb: usize,
@@ -8010,7 +8011,7 @@ impl<'a> Lowering<'a> {
             self.emit_vec_list_clone(mir_bb, dest_local, recv, dest_ty, target)?;
             return Ok(true);
         }
-        if tyref_is_tuple(&self_ty, self.llbc) && self.tuple_fields_are_copy_or_vec(&self_ty) {
+        if tyref_is_tuple(&self_ty, self.llbc) && self.tuple_clone_is_ready(&self_ty, 0) {
             let tuple_ty = if tyref_is_tuple(dest_ty, self.llbc) {
                 dest_ty
             } else {
@@ -8021,26 +8022,73 @@ impl<'a> Lowering<'a> {
         Ok(false)
     }
 
-    pub(in crate::front::mir) fn tuple_fields_are_copy_or_vec(&self, ty: &TyRef) -> bool {
+    /// Every field of `ty` clones by the same rules as [`Self::try_lower_trait_clone`]:
+    /// `ll_copy` for a `Vec` whose element clone is identity, `space.newtuple`
+    /// for a nested tuple, the value itself for a Copy scalar or scalar wrapper.
+    fn tuple_fields_clone(&self, ty: &TyRef, depth: u8) -> bool {
+        if depth > 8 {
+            return false;
+        }
         let mut idx = 0;
         loop {
             let Some(elem_ty) = tyref_tuple_element(ty, idx, self.llbc) else {
                 return idx > 0;
             };
-            if !self.ty_is_copy_or_vec_clone(&elem_ty) {
+            if !self.ty_clone_is_lowerable(&elem_ty, depth + 1) {
                 return false;
             }
             idx += 1;
         }
     }
 
-    pub(in crate::front::mir) fn ty_is_copy_or_vec_clone(&self, ty: &TyRef) -> bool {
+    fn ty_clone_is_lowerable(&self, ty: &TyRef, depth: u8) -> bool {
+        if depth > 8 {
+            return false;
+        }
         if tyref_vec_clone_is_ll_copy(ty, self.llbc) {
             return true;
+        }
+        if tyref_is_tuple(ty, self.llbc) {
+            return self.tuple_fields_clone(ty, depth);
         }
         tyref_node(ty, self.llbc)
             .and_then(|node| strip_ty_indirections(node, self.llbc))
             .is_some_and(|node| json_ty_is_copy_or_zst_clone_identity(node, self.llbc))
+    }
+
+    /// Shape gate for [`Self::emit_tuple_clone`]: every nested tuple has a
+    /// positional root and a ctor (`space.newtuple`) before any op is emitted.
+    fn tuple_clone_is_ready(&self, ty: &TyRef, depth: u8) -> bool {
+        if depth > 8 || !self.tuple_fields_clone(ty, depth) {
+            return false;
+        }
+        if tyref_positional_aggregate_root(ty, self.llbc).is_none() {
+            return false;
+        }
+        let mut n = 0usize;
+        let mut nested = Vec::new();
+        loop {
+            let Some(elem_ty) = tyref_tuple_element(ty, n, self.llbc) else {
+                break;
+            };
+            if tyref_is_tuple(&elem_ty, self.llbc) {
+                nested.push(elem_ty);
+            }
+            n += 1;
+        }
+        if n == 0 {
+            return false;
+        }
+        let kind = serde_json::json!({ "Tuple": serde_json::Value::Null });
+        let Ok(shape) = self.aggregate_shape(&kind, ty, n) else {
+            return false;
+        };
+        if !matches!(shape, AggregateShape::Ctor(_)) {
+            return false;
+        }
+        nested
+            .iter()
+            .all(|elem| self.tuple_clone_is_ready(elem, depth + 1))
     }
 
     pub(in crate::front::mir) fn emit_vec_list_clone(
@@ -8114,43 +8162,66 @@ impl<'a> Lowering<'a> {
         tuple_ty: &TyRef,
         target: usize,
     ) -> Result<bool, LowerError> {
-        if tyref_positional_aggregate_root(tuple_ty, self.llbc).is_none() {
+        let Some(tuple) = self.emit_tuple_clone_value(mir_bb, recv, tuple_ty)? else {
             return Ok(false);
+        };
+        self.local_var[dest_local] = Some(LocalValue::One(tuple));
+        let bb_id = self.emit_bb(mir_bb);
+        let target_bb = self.block_id[target];
+        let link_args = self.edge_args(mir_bb, target)?;
+        self.graph.set_goto(bb_id, target_bb, link_args);
+        Ok(true)
+    }
+
+    /// `space.newtuple` of one clone per field. A `Vec` field is `ll_copy`.
+    /// A tuple field is this same ctor. A Copy scalar or scalar wrapper is
+    /// the field value. The shape gate runs before any op is emitted.
+    fn emit_tuple_clone_value(
+        &mut self,
+        mir_bb: usize,
+        recv: Variable,
+        tuple_ty: &TyRef,
+    ) -> Result<Option<Variable>, LowerError> {
+        if !self.tuple_clone_is_ready(tuple_ty, 0) {
+            return Ok(None);
         }
-        let mut cloned = Vec::new();
         let mut elem_tys = Vec::new();
         let mut idx = 0;
         loop {
             let Some(elem_ty) = tyref_tuple_element(tuple_ty, idx, self.llbc) else {
                 break;
             };
-            let field = self.emit_tuple_field_read(mir_bb, recv.clone(), tuple_ty, idx, &elem_ty);
-            let value = if tyref_is_vec_value(&elem_ty, self.llbc) {
-                self.emit_list_copy(mir_bb, field, &elem_ty)
+            elem_tys.push(elem_ty);
+            idx += 1;
+        }
+        let kind = serde_json::json!({ "Tuple": serde_json::Value::Null });
+        let Ok(shape) = self.aggregate_shape(&kind, tuple_ty, elem_tys.len()) else {
+            return Ok(None);
+        };
+        let AggregateShape::Ctor(ctor) = shape else {
+            return Ok(None);
+        };
+        let mut cloned = Vec::with_capacity(elem_tys.len());
+        for (idx, elem_ty) in elem_tys.iter().enumerate() {
+            let field = self.emit_tuple_field_read(mir_bb, recv.clone(), tuple_ty, idx, elem_ty);
+            let value = if tyref_vec_clone_is_ll_copy(elem_ty, self.llbc) {
+                self.emit_list_copy(mir_bb, field, elem_ty)
+            } else if tyref_is_tuple(elem_ty, self.llbc) {
+                let Some(inner) = self.emit_tuple_clone_value(mir_bb, field, elem_ty)? else {
+                    return Err(LowerError::Unsupported(
+                        "tuple clone field did not lower after the shape gate".to_string(),
+                    ));
+                };
+                inner
             } else {
                 field
             };
             cloned.push(value);
-            elem_tys.push(elem_ty);
-            idx += 1;
         }
-        if cloned.is_empty() {
-            return Ok(false);
-        }
-        let kind = serde_json::json!({ "Tuple": serde_json::Value::Null });
-        let Ok(shape) = self.aggregate_shape(&kind, tuple_ty, cloned.len()) else {
-            return Ok(false);
-        };
-        let AggregateShape::Ctor(ctor) = shape else {
-            return Ok(false);
-        };
         let bb_id = self.emit_bb(mir_bb);
-        let tuple = self.emit_tuple_ctor_with_typed_fields(bb_id, &ctor, &cloned, &elem_tys);
-        self.local_var[dest_local] = Some(LocalValue::One(tuple));
-        let target_bb = self.block_id[target];
-        let link_args = self.edge_args(mir_bb, target)?;
-        self.graph.set_goto(bb_id, target_bb, link_args);
-        Ok(true)
+        Ok(Some(self.emit_tuple_ctor_with_typed_fields(
+            bb_id, &ctor, &cloned, &elem_tys,
+        )))
     }
 
     /// `core::default::<Impl>::default` / `core::ptr::mut_ptr::<Impl>::default`

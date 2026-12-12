@@ -15324,12 +15324,108 @@ pub(in crate::front::mir) fn json_ty_is_copy_scalar_or_thin_ptr(
 /// Copy-scalar / thin-pointer clone identity, plus a zero-sized Copy
 /// type (`BuildHasherDefault<_>`, `PhantomData<_>`). `ll_dict_copy`
 /// (`rordereddict.py`) has no hasher object, so that clone is the value.
+///
+/// A `core::marker::Copy` wrapper whose single payload substitutes to a
+/// Copy scalar is that same value: one field of a struct, or the only
+/// field of a two-variant enum whose other variant is empty. `ll_copy`
+/// (`rlist.py`) copies those words and never calls `T::clone`. A named
+/// struct with no Copy impl stays residual. A tuple is not this
+/// identity; its clone is `space.newtuple` of the cloned fields
+/// (`KwargsDictStrategy.copy`).
 pub(in crate::front::mir) fn json_ty_is_copy_or_zst_clone_identity(
     node: &serde_json::Value,
     llbc: &Llbc,
 ) -> bool {
     json_ty_is_copy_scalar_or_thin_ptr(node, llbc)
         || tyref_is_void_zst(&TyRef::Other(node.clone().into()), llbc)
+        || json_ty_is_copy_scalar_wrapper(node, llbc)
+}
+
+/// One-payload `Copy` wrapper of a Copy scalar. The payload is not
+/// itself a wrapper: a pointer newtype and a nested wrapper stay
+/// residual, matching `ll_copy` only when the element word is the
+/// scalar (`ll_arraycopy` does not call `T::clone`).
+fn json_ty_is_copy_scalar_wrapper(node: &serde_json::Value, llbc: &Llbc) -> bool {
+    let Some(node) = strip_ty_indirections(node, llbc) else {
+        return false;
+    };
+    let Some(node) = type_node_peel_aliases(node, llbc) else {
+        return false;
+    };
+    let Some(id) = adt_node_def_id(node) else {
+        return false;
+    };
+    let Some(td) = llbc.type_by_id(id) else {
+        return false;
+    };
+    if adt_path_is_interior_mutable(td.item_meta.name_path_str()) {
+        return false;
+    }
+    let Some(field_ty) = copy_wrapper_payload_field(td) else {
+        return false;
+    };
+    if !adt_has_positive_copy_impl(llbc, id) {
+        return false;
+    }
+    let field_json = super::consteval::tyref_json(field_ty);
+    let subst = adt_node_type_subst(node, llbc);
+    let substituted = super::consteval::subst_type_args(llbc, &field_json, &subst);
+    json_ty_is_copy_scalar(&substituted, llbc)
+}
+
+/// The one copied word of a scalar wrapper, or `None` when the decl
+/// is not that shape. A struct must have exactly one field. An enum
+/// must have exactly two variants, one empty and one with one field.
+/// Any other shape stays residual.
+fn copy_wrapper_payload_field(td: &TypeDecl) -> Option<&TyRef> {
+    match &td.kind {
+        TypeDeclKind::Struct(fields) if fields.len() == 1 => fields.first().map(|field| &field.ty),
+        TypeDeclKind::Enum(variants) if variants.len() == 2 => {
+            let empty = &variants[0].fields;
+            let full = &variants[1].fields;
+            if empty.is_empty() && full.len() == 1 {
+                full.first().map(|field| &field.ty)
+            } else if full.is_empty() && empty.len() == 1 {
+                empty.first().map(|field| &field.ty)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Whether a positive `impl Copy for Self` names this ADT.
+/// `impl<T: Copy> Copy for Wrapper<T>` is that row (`ll_copy` then
+/// treats the wrapper as the scalar word). A negative impl wins. Zero
+/// rows — a `Clone` struct that is not `Copy` — stay residual.
+fn adt_has_positive_copy_impl(llbc: &Llbc, adt_id: u64) -> bool {
+    let Some(copy_id) = unique_trait_decl_id(llbc, "core::marker::Copy") else {
+        return false;
+    };
+    let mut found = false;
+    for row in llbc.trait_impls_of(copy_id) {
+        let Some(self_ty) = row
+            .get("impl_trait")
+            .and_then(|impl_trait| impl_trait.get("generics"))
+            .and_then(|generics| generics.get("types"))
+            .and_then(serde_json::Value::as_array)
+            .and_then(|types| types.first())
+        else {
+            continue;
+        };
+        let Some(self_id) = json_ty_adt_def_id(llbc, self_ty) else {
+            continue;
+        };
+        if self_id != adt_id && !same_nominal_adt(llbc, self_id, adt_id) {
+            continue;
+        }
+        if row.get("is_negative").and_then(serde_json::Value::as_bool) == Some(true) {
+            return false;
+        }
+        found = true;
+    }
+    found
 }
 
 pub(in crate::front::mir) fn tyref_peel_one_ref_node<'l>(

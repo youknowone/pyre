@@ -15549,6 +15549,19 @@ pub(in crate::front::mir) fn trait_clone_call_fixture(
     self_ty: serde_json::Value,
     type_decls: Vec<serde_json::Value>,
 ) -> Llbc {
+    trait_clone_call_fixture_ext(caller_name, self_ty, type_decls, Vec::new(), Vec::new())
+}
+
+/// [`trait_clone_call_fixture`] plus extra trait decls (indexed by `def_id`)
+/// and `trait_impls` rows. A `Copy` impl is what makes a scalar wrapper's
+/// clone the value.
+pub(in crate::front::mir) fn trait_clone_call_fixture_ext(
+    caller_name: &str,
+    self_ty: serde_json::Value,
+    type_decls: Vec<serde_json::Value>,
+    extra_trait_decls: Vec<serde_json::Value>,
+    trait_impls: Vec<serde_json::Value>,
+) -> Llbc {
     let span = || {
         serde_json::json!({
             "data": {
@@ -15668,6 +15681,17 @@ pub(in crate::front::mir) fn trait_clone_call_fixture(
         "item_meta": item_meta(&["core", "clone", "Clone"], false),
         "methods": [{"skip_binder": {"name": "clone"}}]
     });
+    let mut trait_decls = vec![clone_trait];
+    for decl in extra_trait_decls {
+        let Some(id) = decl.get("def_id").and_then(serde_json::Value::as_u64) else {
+            continue;
+        };
+        let id = usize::try_from(id).unwrap_or(0);
+        if trait_decls.len() <= id {
+            trait_decls.resize(id + 1, serde_json::Value::Null);
+        }
+        trait_decls[id] = decl;
+    }
     let file = serde_json::json!({
         "charon_version": "0.1.201",
         "has_errors": false,
@@ -15676,9 +15700,9 @@ pub(in crate::front::mir) fn trait_clone_call_fixture(
             "type_decls": type_decls,
             "fun_decls": [caller],
             "global_decls": [],
-            "trait_decls": [clone_trait],
+            "trait_decls": trait_decls,
             "assoc_item_names": [{"types": [], "methods": ["clone"], "consts": []}],
-            "trait_impls": []
+            "trait_impls": trait_impls
         }
     });
     Llbc::from_slice(file.to_string().as_bytes()).expect("trait clone fixture Llbc parses")
@@ -16119,6 +16143,349 @@ fn trait_clone_of_vec_pair_is_two_list_copies_and_tuple() {
             }
         )),
         "(Vec, Vec) clone must construct a tuple; ops={ops:?}"
+    );
+}
+
+fn marker_copy_trait_decl() -> serde_json::Value {
+    let span = serde_json::json!({
+        "data": {
+            "file_id": 0,
+            "beg": {"line": 1, "col": 0},
+            "end": {"line": 1, "col": 1}
+        }
+    });
+    serde_json::json!({
+        "def_id": 1,
+        "item_meta": {
+            "name": [
+                {"Ident": ["core", 0]},
+                {"Ident": ["marker", 0]},
+                {"Ident": ["Copy", 0]}
+            ],
+            "span": span,
+            "source_text": null,
+            "attr_info": {
+                "attributes": [],
+                "inline": null,
+                "rename": null,
+                "public": true
+            },
+            "is_local": false
+        },
+        "methods": []
+    })
+}
+
+fn copy_impl_json(self_ty: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "def_id": 2,
+        "impl_trait": {
+            "id": 1,
+            "generics": {"types": [self_ty]}
+        }
+    })
+}
+
+fn typevar_field_ty() -> serde_json::Value {
+    serde_json::json!({"Value": [0, {"TypeVar": {"Bound": [0, 0]}}]})
+}
+
+fn isize_ty() -> serde_json::Value {
+    serde_json::json!({"Scalar": {"Integer": {"Signed": "Isize"}}})
+}
+
+fn type_decl_enum(id: u64, path: &[&str], variants: Vec<serde_json::Value>) -> serde_json::Value {
+    let mut decl = type_decl_struct(id, path, Vec::new());
+    decl["kind"] = serde_json::json!({"Enum": variants});
+    decl
+}
+
+fn scalar_option_variants(payload: serde_json::Value) -> Vec<serde_json::Value> {
+    vec![
+        serde_json::json!({"name": "Empty", "fields": []}),
+        serde_json::json!({
+            "name": "Full",
+            "fields": [struct_field_json("value", payload)]
+        }),
+    ]
+}
+
+fn lower_trait_clone_ext(
+    caller: &str,
+    self_ty: serde_json::Value,
+    decls: Vec<serde_json::Value>,
+    impl_self: Option<serde_json::Value>,
+) -> (Llbc, crate::model::FunctionGraph) {
+    let (traits, impls) = if let Some(impl_self) = impl_self {
+        (
+            vec![marker_copy_trait_decl()],
+            vec![copy_impl_json(impl_self)],
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let llbc = trait_clone_call_fixture_ext(caller, self_ty, decls, traits, impls);
+    let graph = crate::test_support::lower_function(&llbc, caller).expect("lower trait clone");
+    (llbc, graph)
+}
+
+fn assert_no_clone_leaf(ops: &[&SpaceOperation], what: &str) {
+    assert!(
+        !call_leafs(ops).iter().any(|leaf| *leaf == "clone"),
+        "{what} must not residualize Clone::clone; ops={ops:?}"
+    );
+}
+
+fn assert_list_copies(ops: &[&SpaceOperation], n: usize, what: &str) {
+    let list_calls = call_leafs(ops)
+        .iter()
+        .filter(|leaf| *leaf == "list")
+        .count();
+    assert_eq!(list_calls, n, "{what} list copies; ops={ops:?}");
+}
+
+fn assert_tuple_ctor(ops: &[&SpaceOperation], what: &str) {
+    assert!(
+        ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::SyntheticTransparentCtor { .. },
+                ..
+            }
+        )),
+        "{what} must construct a tuple; ops={ops:?}"
+    );
+}
+
+/// `(Vec<Wrap<usize>>, isize)` where `Wrap<T>` is a one-field `Copy` struct
+/// and the field is the type parameter. The vec is `ll_copy`; the scalar is
+/// the value; the pair is `space.newtuple`.
+#[test]
+fn trait_clone_of_copy_scalar_wrap_vec_pair_is_one_list_copy() {
+    let wrap = named_adt(1, vec![usize_ty()]);
+    let vec_ty = vec_of(wrap.clone());
+    let tuple = tuple_ty(vec![vec_ty.clone(), isize_ty()]);
+    let decls = vec![
+        type_decl_struct(0, &["alloc", "vec", "Vec"], vec![]),
+        type_decl_struct(
+            1,
+            &["fixture", "ScalarWrap"],
+            vec![struct_field_json("value", typevar_field_ty())],
+        ),
+    ];
+    let (llbc, graph) = lower_trait_clone_ext(
+        "clone_wrap_vec_pair",
+        tuple,
+        decls,
+        Some(named_adt(1, vec![])),
+    );
+    let ops = graph_ops(&graph);
+    assert!(
+        super::specialized_trait_clone_list_target(&trait_clone_kind_payload(vec_ty), &llbc)
+            .is_some(),
+        "Vec of a Copy scalar wrapper must retarget to list"
+    );
+    assert_list_copies(&ops, 1, "(Vec<Wrap<usize>>, isize)");
+    assert_no_clone_leaf(&ops, "(Vec<Wrap<usize>>, isize)");
+    assert!(
+        ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::FieldRead { field, .. } if field.name == "__pos_0"
+        )),
+        "wrap vec pair must read field 0; ops={ops:?}"
+    );
+    assert!(
+        ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::FieldRead { field, .. } if field.name == "__pos_1"
+        )),
+        "wrap vec pair must read field 1; ops={ops:?}"
+    );
+    assert_tuple_ctor(&ops, "(Vec<Wrap<usize>>, isize)");
+}
+
+/// The same pair with no `Copy` impl stays the residual `Clone::clone`.
+#[test]
+fn trait_clone_of_scalar_wrap_vec_pair_without_copy_stays_residual() {
+    let wrap = named_adt(1, vec![usize_ty()]);
+    let tuple = tuple_ty(vec![vec_of(wrap), isize_ty()]);
+    let decls = vec![
+        type_decl_struct(0, &["alloc", "vec", "Vec"], vec![]),
+        type_decl_struct(
+            1,
+            &["fixture", "ScalarWrap"],
+            vec![struct_field_json("value", typevar_field_ty())],
+        ),
+    ];
+    let (_llbc, graph) = lower_trait_clone_ext("clone_wrap_vec_pair_nocopy", tuple, decls, None);
+    let ops = graph_ops(&graph);
+    assert!(
+        call_leafs(&ops).iter().any(|leaf| *leaf == "clone"),
+        "a non-Copy scalar wrapper vec pair must stay residual; ops={ops:?}"
+    );
+    assert_list_copies(&ops, 0, "non-Copy scalar wrapper vec pair");
+}
+
+/// Direct `Clone` of the one-field `Copy` wrapper is the value.
+#[test]
+fn trait_clone_of_copy_scalar_wrap_is_identity() {
+    let wrap = named_adt(0, vec![usize_ty()]);
+    let decls = vec![type_decl_struct(
+        0,
+        &["fixture", "ScalarWrap"],
+        vec![struct_field_json("value", typevar_field_ty())],
+    )];
+    let (_llbc, graph) =
+        lower_trait_clone_ext("clone_scalar_wrap", wrap, decls, Some(named_adt(0, vec![])));
+    let ops = graph_ops(&graph);
+    assert_no_clone_leaf(&ops, "Copy scalar wrapper");
+    assert_list_copies(&ops, 0, "Copy scalar wrapper");
+}
+
+/// Two-variant enum, one empty and one scalar field, with a `Copy` impl:
+/// the clone is the value, and a `Vec` of it is `ll_copy`.
+#[test]
+fn trait_clone_of_copy_option_scalar_is_by_value() {
+    let opt = named_adt(0, vec![i64_ty()]);
+    let decls = vec![type_decl_enum(
+        0,
+        &["fixture", "ScalarOpt"],
+        scalar_option_variants(typevar_field_ty()),
+    )];
+    let copy_self = Some(named_adt(0, vec![]));
+    let (_llbc, graph) = lower_trait_clone_ext(
+        "clone_scalar_opt",
+        opt.clone(),
+        decls.clone(),
+        copy_self.clone(),
+    );
+    let ops = graph_ops(&graph);
+    assert_no_clone_leaf(&ops, "Copy scalar option");
+    assert_list_copies(&ops, 0, "Copy scalar option");
+    let tuple = tuple_ty(vec![opt, isize_ty()]);
+    let (_llbc, graph) = lower_trait_clone_ext("clone_scalar_opt_pair", tuple, decls, copy_self);
+    let ops = graph_ops(&graph);
+    assert_no_clone_leaf(&ops, "(ScalarOpt<i64>, isize)");
+    assert_list_copies(&ops, 0, "(ScalarOpt<i64>, isize)");
+    assert_tuple_ctor(&ops, "(ScalarOpt<i64>, isize)");
+}
+
+#[test]
+fn trait_clone_of_vec_of_copy_option_scalar_is_list() {
+    let opt = named_adt(1, vec![i64_ty()]);
+    let vec_ty = vec_of(opt);
+    let decls = vec![
+        type_decl_struct(0, &["alloc", "vec", "Vec"], vec![]),
+        type_decl_enum(
+            1,
+            &["fixture", "ScalarOpt"],
+            scalar_option_variants(typevar_field_ty()),
+        ),
+    ];
+    let (llbc, graph) = lower_trait_clone_ext(
+        "clone_vec_scalar_opt",
+        vec_ty.clone(),
+        decls,
+        Some(named_adt(1, vec![])),
+    );
+    let ops = graph_ops(&graph);
+    assert!(
+        super::specialized_trait_clone_list_target(&trait_clone_kind_payload(vec_ty), &llbc)
+            .is_some(),
+        "Vec of a Copy scalar option must retarget to list"
+    );
+    assert_list_copies(&ops, 1, "Vec<ScalarOpt<i64>>");
+    assert_no_clone_leaf(&ops, "Vec<ScalarOpt<i64>>");
+}
+
+#[test]
+fn trait_clone_of_option_scalar_without_copy_stays_residual() {
+    let opt = named_adt(0, vec![i64_ty()]);
+    let decls = vec![type_decl_enum(
+        0,
+        &["fixture", "ScalarOpt"],
+        scalar_option_variants(typevar_field_ty()),
+    )];
+    let (_llbc, graph) = lower_trait_clone_ext("clone_scalar_opt_nocopy", opt, decls, None);
+    let ops = graph_ops(&graph);
+    assert!(
+        call_leafs(&ops).iter().any(|leaf| *leaf == "clone"),
+        "a scalar option without Copy must stay residual; ops={ops:?}"
+    );
+    assert_list_copies(&ops, 0, "scalar option without Copy");
+}
+
+/// A `Copy` struct of two scalars is not a one-word wrapper.
+#[test]
+fn trait_clone_of_two_field_copy_struct_stays_residual() {
+    let wrap = named_adt(0, vec![]);
+    let decls = vec![type_decl_struct(
+        0,
+        &["fixture", "PairWrap"],
+        vec![
+            struct_field_json("a", i64_ty()),
+            struct_field_json("b", i64_ty()),
+        ],
+    )];
+    let (_llbc, graph) =
+        lower_trait_clone_ext("clone_pair_wrap", wrap, decls, Some(named_adt(0, vec![])));
+    let ops = graph_ops(&graph);
+    assert!(
+        call_leafs(&ops).iter().any(|leaf| *leaf == "clone"),
+        "a two-field Copy struct must stay residual; ops={ops:?}"
+    );
+    assert_list_copies(&ops, 0, "two-field Copy struct");
+}
+
+/// A one-field `Copy` pointer newtype is not a scalar word.
+#[test]
+fn trait_clone_of_copy_ptr_wrap_stays_residual() {
+    let ptr = serde_json::json!({
+        "RawPtr": [{"Scalar": {"Integer": {"Unsigned": "U8"}}}, "Mut"]
+    });
+    let wrap = named_adt(0, vec![]);
+    let decls = vec![type_decl_struct(
+        0,
+        &["fixture", "PtrWrap"],
+        vec![struct_field_json("value", ptr)],
+    )];
+    let (_llbc, graph) =
+        lower_trait_clone_ext("clone_ptr_wrap", wrap, decls, Some(named_adt(0, vec![])));
+    let ops = graph_ops(&graph);
+    assert!(
+        call_leafs(&ops).iter().any(|leaf| *leaf == "clone"),
+        "a Copy pointer wrapper must stay residual; ops={ops:?}"
+    );
+    assert_list_copies(&ops, 0, "Copy pointer wrapper");
+}
+
+/// `((Vec<i64>,), isize)` clones by the same field rules: one `ll_copy`
+/// and `space.newtuple` for each tuple.
+#[test]
+fn trait_clone_of_nested_tuple_of_vec_is_list_and_ctors() {
+    let inner = tuple_ty(vec![vec_of(i64_ty())]);
+    let outer = tuple_ty(vec![inner, isize_ty()]);
+    let llbc = trait_clone_call_fixture("clone_nested_tuple_vec", outer, vec_type_decls());
+    let graph = crate::test_support::lower_function(&llbc, "clone_nested_tuple_vec")
+        .expect("lower nested tuple clone");
+    let ops = graph_ops(&graph);
+    assert_list_copies(&ops, 1, "((Vec<i64>,), isize)");
+    assert_no_clone_leaf(&ops, "((Vec<i64>,), isize)");
+    let ctors = ops
+        .iter()
+        .filter(|op| {
+            matches!(
+                &op.kind,
+                OpKind::Call {
+                    target: CallTarget::SyntheticTransparentCtor { .. },
+                    ..
+                }
+            )
+        })
+        .count();
+    assert!(
+        ctors >= 2,
+        "nested tuple clone must construct both tuples; ops={ops:?}"
     );
 }
 
