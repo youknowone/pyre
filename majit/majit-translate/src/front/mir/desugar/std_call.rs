@@ -12581,23 +12581,61 @@ impl<'a> Lowering<'a> {
     /// Returns `None` (caller keeps the blanket-into path) when the
     /// obligation is unresolved (`kind` is a clause/builtin rather
     /// than `TraitImpl`) or any table lookup misses.
+    ///
+    /// The same decision forwards the blanket
+    /// `impl<T, U: TryFrom<T>> TryInto<U> for T`: `try_into` is
+    /// `U::try_from(self)` (`ClassDesc.lookup`). Equal type args are
+    /// not identity there — `TryFrom<T> for T` returns
+    /// `Result<T, Infallible>`.
     pub(in crate::front::mir) fn blanket_into_devirt(
         &self,
         reg: &RegularCall,
     ) -> Option<IntoDevirt> {
         match &reg.kind {
             CallKind::Fun(_) => {
-                if !self.callee_is_blanket_into(reg) {
-                    return None;
+                let refs = reg.generics.get("trait_refs")?.as_array()?;
+                if self.callee_is_blanket_into(reg) {
+                    return self.from_obligation_devirt(refs);
                 }
-                self.from_obligation_devirt(reg.generics.get("trait_refs")?.as_array()?)
+                if self.callee_is_blanket_try_into(reg) {
+                    return self.try_from_obligation_devirt(refs);
+                }
+                None
             }
             // Blanket `TryFrom` / `impl Into<T>` copies `value.into()` as
             // `CallKind::Trait`. Same `U::from(self)` decision as the Fun
-            // arm (`description.py` `ClassDesc.lookup`).
-            CallKind::Trait(payload) => self.into_devirt_from_trait_payload(payload),
+            // arm (`description.py` `ClassDesc.lookup`). A `TryInto`
+            // trait ref is `U::try_from(self)` the same way.
+            CallKind::Trait(payload) => self
+                .into_devirt_from_trait_payload(payload)
+                .or_else(|| self.try_into_devirt_from_trait_payload(payload)),
             _ => None,
         }
+    }
+
+    /// The method of trait impl `impl_id` that implements a method of
+    /// trait `decl_id` (`ClassDesc.lookup` on the selected impl).
+    fn impl_method_of_trait(&self, impl_id: u64, decl_id: u64) -> Option<u64> {
+        self.llbc
+            .trait_impl_methods(impl_id as usize)
+            .iter()
+            .find_map(|method| {
+                let method = method.as_ref()?;
+                if method.trait_id != Some(decl_id) {
+                    return None;
+                }
+                method.fn_id
+            })
+    }
+
+    /// The callee FunDecl is the blanket `TryInto` in `core::convert`.
+    fn callee_is_blanket_try_into(&self, reg: &RegularCall) -> bool {
+        let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
+            return false;
+        };
+        self.llbc
+            .fn_by_id(*id)
+            .is_some_and(|fd| fun_decl_is_blanket_try_into(self.llbc, fd))
     }
 
     /// `Into<U> for T` whose type args are equal is identity; otherwise
@@ -12655,22 +12693,77 @@ impl<'a> Lowering<'a> {
                 return Some(IntoDevirt::Identity);
             }
             let impl_id = traitref_impl_id(tref, self.llbc, 0)?;
-            let fn_id = self
-                .llbc
-                .trait_impl_methods(impl_id as usize)
-                .iter()
-                .find_map(|m| {
-                    let m = m.as_ref()?;
-                    if m.trait_id != Some(decl_id) {
-                        return None;
-                    }
-                    m.fn_id
-                })?;
+            let fn_id = self.impl_method_of_trait(impl_id, decl_id)?;
             let fd = self.llbc.fn_by_id(fn_id)?;
             let path = fd.item_meta.name_path_str();
             let leaf = path.rsplit("::").next().unwrap_or("from");
             return Some(IntoDevirt::Target {
                 segments: spec_segments(self.llbc, fd, leaf),
+                fn_id,
+            });
+        }
+        None
+    }
+
+    /// `TryInto<U> for T` whose nested obligation is a selected
+    /// `TryFrom` impl. Equal type args stay a call: the reflexive
+    /// `TryFrom` returns `Result`, not `T` (`ClassDesc.lookup`).
+    pub(in crate::front::mir) fn try_into_devirt_from_trait_payload(
+        &self,
+        payload: &serde_json::Value,
+    ) -> Option<IntoDevirt> {
+        let tref = payload.as_array()?.first()?;
+        let decl_id = traitref_decl_id(tref, self.llbc, 0)?;
+        if !trait_decl_is_convert_try_into(self.llbc, decl_id) {
+            return None;
+        }
+        let unwrapped = traitref_unwrap(tref, self.llbc, 0)?;
+        let impl_id = traitref_impl_id(unwrapped, self.llbc, 0)?;
+        let method_id = self.impl_method_of_trait(impl_id, decl_id)?;
+        let method = self.llbc.fn_by_id(method_id)?;
+        if !fun_decl_is_blanket_try_into(self.llbc, method) {
+            return None;
+        }
+        let refs = unwrapped
+            .pointer("/kind/TraitImpl/generics/trait_refs")
+            .and_then(serde_json::Value::as_array)?;
+        self.try_from_obligation_devirt(refs)
+    }
+
+    /// Walk `U: TryFrom<T>` trait refs. A selected impl is
+    /// [`IntoDevirt::Target`] of that `try_from`.
+    ///
+    /// Segments are [`identity_segments`]: the path `lib.rs` registers
+    /// for the FunDecl (`Bookkeeper.getdesc`), which still carries the
+    /// `<Impl>` token `num_impl_method_leaf` reads. Integer
+    /// `try_from` then lowers as `rarithmetic.py` `intmask` / `r_uint`.
+    /// Equal type args are not [`IntoDevirt::Identity`].
+    pub(in crate::front::mir) fn try_from_obligation_devirt(
+        &self,
+        trait_refs: &[serde_json::Value],
+    ) -> Option<IntoDevirt> {
+        for tref in trait_refs {
+            let Some(tref) = traitref_unwrap(tref, self.llbc, 0) else {
+                continue;
+            };
+            let Some(decl) = crate::front::clause_spec::trait_decl_pred(tref) else {
+                continue;
+            };
+            let Some(decl_id) = decl.get("id").and_then(serde_json::Value::as_u64) else {
+                continue;
+            };
+            if !trait_decl_is_convert_try_from(self.llbc, decl_id) {
+                continue;
+            }
+            let Some(impl_id) = traitref_impl_id(tref, self.llbc, 0) else {
+                continue;
+            };
+            let fn_id = self.impl_method_of_trait(impl_id, decl_id)?;
+            let fd = self.llbc.fn_by_id(fn_id)?;
+            let path = fd.item_meta.name_path_str();
+            let leaf = path.rsplit("::").next().unwrap_or("try_from");
+            return Some(IntoDevirt::Target {
+                segments: identity_segments(self.llbc, fd, leaf),
                 fn_id,
             });
         }

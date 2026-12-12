@@ -18231,6 +18231,65 @@ pub(in crate::front::mir) fn fun_decl_is_convert_into_impl(llbc: &Llbc, fd: &Fun
         .is_some_and(|trait_id| trait_decl_is_convert_into(llbc, trait_id))
 }
 
+/// `core::convert::TryFrom` — the obligation the blanket
+/// `TryInto::try_into` forwards to (`blanket_into_devirt`).
+pub(in crate::front::mir) fn trait_decl_is_convert_try_from(llbc: &Llbc, trait_id: u64) -> bool {
+    llbc.trait_by_id(trait_id)
+        .is_some_and(|td| td.item_meta.name_path_str() == "core::convert::TryFrom")
+}
+
+/// `core::convert::TryInto` — the trait the blanket
+/// `core::convert::<Impl>::try_into` implements.
+pub(in crate::front::mir) fn trait_decl_is_convert_try_into(llbc: &Llbc, trait_id: u64) -> bool {
+    llbc.trait_by_id(trait_id)
+        .is_some_and(|td| td.item_meta.name_path_str() == "core::convert::TryInto")
+}
+
+/// Method of `impl<T, U: TryFrom<T>> TryInto<U> for T` in `core::convert`.
+///
+/// The impl's trait is `TryInto` and the method where-clause is
+/// `TryFrom`. That is `U::try_from(self)` (`description.py`
+/// `ClassDesc.lookup`). A `try_into` leaf on any other impl is not
+/// this blanket.
+pub(in crate::front::mir) fn fun_decl_is_blanket_try_into(llbc: &Llbc, fd: &FunDecl) -> bool {
+    if !fundecl_is_core_convert_direct_impl(fd) {
+        return false;
+    }
+    let Some(impl_id) = trait_impl_id_for_fundecl(fd) else {
+        return false;
+    };
+    let Some(trait_id) = trait_impl_decl_id(llbc, impl_id) else {
+        return false;
+    };
+    if !trait_decl_is_convert_try_into(llbc, trait_id) {
+        return false;
+    }
+    fd.generics.as_ref().is_some_and(|generics| {
+        generics.trait_clauses.iter().any(|clause| {
+            clause
+                .trait_id
+                .is_some_and(|id| trait_decl_is_convert_try_from(llbc, id))
+        })
+    })
+}
+
+/// `core::convert::<Impl>::{method}` — an impl directly in
+/// `core::convert`, not `core::convert::num`. The leaf is not compared.
+fn fundecl_is_core_convert_direct_impl(fd: &FunDecl) -> bool {
+    let segs: Vec<&NameSeg> = fd.item_meta.template_name().collect();
+    matches!(
+        segs.as_slice(),
+        [
+            NameSeg::Ident {
+                ident: (crate_name, _),
+            },
+            NameSeg::Ident { ident: (module, _) },
+            NameSeg::Impl { .. },
+            NameSeg::Ident { .. },
+        ] if crate_name == "core" && module == "convert"
+    )
+}
+
 /// FunDecl of the reflexive `impl<T> From<T> for T`. Direct calls alias
 /// (`is_reflexive_from`); a fn-item value is
 /// `FunctionDesc.getuniquegraph` of that instantiation
@@ -18985,7 +19044,7 @@ fn to_string_input_is_rstr_ll_str(llbc: &Llbc, ty: &TyRef) -> bool {
 }
 
 /// Outcome of devirtualizing a blanket `core::convert::<Impl>::into`
-/// callsite — see `Lowering::blanket_into_devirt`.
+/// or `try_into` callsite — see `Lowering::blanket_into_devirt`.
 pub(in crate::front::mir) enum IntoDevirt {
     /// The reflexive `impl<T> From<T> for T` was selected — the call
     /// is a `T -> T` identity conversion.

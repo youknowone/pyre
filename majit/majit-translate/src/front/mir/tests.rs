@@ -31262,6 +31262,496 @@ fn trait_into_targets_selected_from() {
     );
 }
 
+/// `core::convert::<Impl>::try_into` whose impl is
+/// `impl<T, U: TryFrom<T>> TryInto<U> for T`. `try_into` is
+/// `U::try_from(self)` (`description.py` `ClassDesc.lookup`).
+struct BlanketTryIntoCall {
+    caller: &'static str,
+    try_from_path: &'static [&'static str],
+    try_into_path: &'static [&'static str],
+    src: serde_json::Value,
+    success: serde_json::Value,
+    /// Blanket signature input is `TypeVar` T. The operand type is the
+    /// call-site local (`try_lower_usize_try_from` falls back to it).
+    blanket_input_is_type_var: bool,
+    /// FunDecl where-clause is `TryFrom`. Without it the impl is not
+    /// the blanket, even when the trait is `TryInto`.
+    try_from_clause: bool,
+    /// `CallKind::Trait` of the blanket impl. Otherwise `CallKind::Fun`.
+    trait_call: bool,
+    /// Obligation is `PolyTraitRef`: `regions` + `skip_binder.Value`.
+    poly_obligation: bool,
+    /// Obligation `kind` is still a `Clause`, not a selected `TraitImpl`.
+    unresolved_clause: bool,
+    pointer_size: Option<u8>,
+}
+
+fn blanket_try_into_item_meta(path: &[&str], impl_id: u64, is_local: bool) -> serde_json::Value {
+    serde_json::json!({
+        "name": path.iter().map(|segment| {
+            if *segment == "<Impl>" {
+                serde_json::json!({"Impl": {"Trait": impl_id}})
+            } else {
+                serde_json::json!({"Ident": [*segment, 0]})
+            }
+        }).collect::<Vec<_>>(),
+        "span": interior_span(),
+        "source_text": null,
+        "attr_info": {
+            "attributes": [],
+            "inline": null,
+            "rename": null,
+            "public": true
+        },
+        "is_local": is_local
+    })
+}
+
+fn try_from_obligation_ref(spec: &BlanketTryIntoCall) -> serde_json::Value {
+    let types = vec![spec.success.clone(), spec.src.clone()];
+    let generics = serde_json::json!({
+        "regions": [],
+        "types": types,
+        "const_generics": [],
+        "trait_refs": []
+    });
+    let flat = if spec.unresolved_clause {
+        serde_json::json!({
+            "kind": {"Clause": {"Bound": [0, 0]}},
+            "trait_decl_ref": {"id": 0, "generics": generics}
+        })
+    } else {
+        serde_json::json!({
+            "kind": {"TraitImpl": {
+                "id": 0,
+                "generics": {
+                    "regions": [],
+                    "types": [],
+                    "const_generics": [],
+                    "trait_refs": []
+                }
+            }},
+            "trait_decl_ref": {"id": 0, "generics": generics}
+        })
+    };
+    if !spec.poly_obligation {
+        return flat;
+    }
+    serde_json::json!({
+        "regions": [],
+        "outlives": [],
+        "skip_binder": {"Value": [0, flat]}
+    })
+}
+
+fn try_into_trait_payload(
+    spec: &BlanketTryIntoCall,
+    obligation: serde_json::Value,
+) -> serde_json::Value {
+    let types = vec![spec.success.clone(), spec.src.clone()];
+    serde_json::json!({
+        "kind": {"TraitImpl": {
+            "id": 1,
+            "generics": {
+                "regions": [],
+                "types": types.clone(),
+                "const_generics": [],
+                "trait_refs": [obligation]
+            }
+        }},
+        "trait_decl_ref": {
+            "id": 1,
+            "generics": {
+                "regions": [],
+                "types": types,
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    })
+}
+
+fn blanket_try_into_generics(with_clause: bool) -> serde_json::Value {
+    let clauses = if with_clause {
+        serde_json::json!([{
+            "clause_id": 0,
+            "origin": "WhereClauseOnImpl",
+            "trait_": {
+                "regions": [],
+                "regions_outlive": [],
+                "types_outlive": [],
+                "skip_binder": {
+                    "id": 0,
+                    "generics": {
+                        "regions": [],
+                        "types": [
+                            {"TypeVar": {"Bound": [0, 1]}},
+                            {"TypeVar": {"Bound": [0, 0]}}
+                        ],
+                        "const_generics": [],
+                        "trait_refs": []
+                    }
+                }
+            }
+        }])
+    } else {
+        serde_json::json!([])
+    };
+    serde_json::json!({
+        "regions": [],
+        "types": [{"index": 0, "name": "T"}, {"index": 1, "name": "U"}],
+        "const_generics": [],
+        "trait_clauses": clauses
+    })
+}
+
+fn blanket_try_into_call_term(
+    spec: &BlanketTryIntoCall,
+    result_ty: &serde_json::Value,
+) -> serde_json::Value {
+    let obligation = try_from_obligation_ref(spec);
+    let args = vec![interior_copy(interior_place(1, &spec.src))];
+    let dest = interior_place(0, result_ty);
+    if spec.trait_call {
+        return interior_trait_call(try_into_trait_payload(spec, obligation), args, dest, 2, 1);
+    }
+    serde_json::json!({
+        "span": interior_span(),
+        "kind": {
+            "Call": {
+                "call": {
+                    "func": {
+                        "Regular": {
+                            "kind": {"Fun": 2},
+                            "generics": {
+                                "regions": [],
+                                "types": [],
+                                "const_generics": [],
+                                "trait_refs": [obligation]
+                            }
+                        }
+                    },
+                    "args": args
+                },
+                "dest": dest,
+                "target": 2,
+                "on_unwind": 1
+            }
+        }
+    })
+}
+
+fn lower_blanket_try_into(spec: BlanketTryIntoCall) -> FunctionGraph {
+    let err = adt_node(1);
+    let result_ty = result_adt_node(0, spec.success.clone(), err);
+    let blanket_input = if spec.blanket_input_is_type_var {
+        serde_json::json!({"TypeVar": {"Bound": [0, 0]}})
+    } else {
+        spec.src.clone()
+    };
+    let caller = interior_caller(
+        spec.caller,
+        1,
+        vec![spec.src.clone()],
+        result_ty.clone(),
+        vec![
+            interior_local(0, None, &result_ty),
+            interior_local(1, Some("x"), &spec.src),
+        ],
+        vec![
+            interior_bb(vec![], blanket_try_into_call_term(&spec, &result_ty)),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(vec![], interior_return()),
+        ],
+    );
+    let try_from = serde_json::json!({
+        "def_id": 1,
+        "item_meta": blanket_try_into_item_meta(spec.try_from_path, 0, false),
+        "signature": {
+            "is_unsafe": true,
+            "inputs": [spec.src.clone()],
+            "output": result_ty.clone()
+        },
+        "body": "Opaque"
+    });
+    let try_into = serde_json::json!({
+        "def_id": 2,
+        "item_meta": blanket_try_into_item_meta(spec.try_into_path, 1, false),
+        "generics": blanket_try_into_generics(spec.try_from_clause),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [blanket_input],
+            "output": result_ty
+        },
+        "body": "Opaque"
+    });
+    let try_from_impl = serde_json::json!({
+        "def_id": 0,
+        "impl_trait": {
+            "id": 0,
+            "generics": {"types": [spec.success.clone(), spec.src.clone()]}
+        },
+        "methods": [{
+            "kind": {"TraitMethod": [0, 0]},
+            "skip_binder": {"id": 1, "generics": {}}
+        }]
+    });
+    let try_into_impl = serde_json::json!({
+        "def_id": 1,
+        "impl_trait": {
+            "id": 1,
+            "generics": {"types": [spec.success.clone(), spec.src.clone()]}
+        },
+        "methods": [{
+            "kind": {"TraitMethod": [1, 0]},
+            "skip_binder": {"id": 2, "generics": {}}
+        }]
+    });
+    let mut translated = serde_json::json!({
+        "crate_name": "fixture",
+        "type_decls": [
+            result_enum(0),
+            opaque_type_decl(1, &["core", "num", "error", "TryFromIntError"])
+        ],
+        "fun_decls": [caller, try_from, try_into],
+        "global_decls": [],
+        "trait_decls": [
+            convert_trait_decl(0, "TryFrom"),
+            convert_trait_decl(1, "TryInto")
+        ],
+        "trait_impls": [try_from_impl, try_into_impl]
+    });
+    if let Some(pointer_size) = spec.pointer_size {
+        translated["target_information"] = serde_json::json!([{
+            "key": "fixture-target",
+            "value": {
+                "target_pointer_size": pointer_size,
+                "is_little_endian": true
+            }
+        }]);
+    }
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": translated
+    });
+    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("try_into fixture Llbc parses");
+    lower_interior(&llbc, spec.caller)
+}
+
+fn assert_selected_try_from(graph: &FunctionGraph, module_seg: &str) {
+    let paths = call_path_leaves(graph);
+    assert!(
+        paths.iter().any(|segs| {
+            segs.last().map(String::as_str) == Some("try_from")
+                && segs.iter().any(|seg| seg == module_seg)
+                && segs.iter().any(|seg| seg.starts_with("<impl "))
+        }),
+        "blanket try_into must name the selected try_from (`ClassDesc.lookup`); \
+         ops={:?} paths={paths:?}",
+        graph_ops(graph)
+    );
+    assert!(
+        paths
+            .iter()
+            .all(|segs| segs.last().map(String::as_str) != Some("try_into")),
+        "blanket try_into must not remain residual; paths={paths:?}"
+    );
+}
+
+fn assert_residual_try_into(graph: &FunctionGraph) {
+    let paths = call_path_leaves(graph);
+    assert!(
+        paths
+            .iter()
+            .any(|segs| segs.last().map(String::as_str) == Some("try_into")),
+        "this try_into is not the blanket forward; ops={:?} paths={paths:?}",
+        graph_ops(graph)
+    );
+    assert!(
+        paths
+            .iter()
+            .all(|segs| segs.last().map(String::as_str) != Some("try_from")),
+        "non-blanket try_into must not retarget; paths={paths:?}"
+    );
+}
+
+/// `u32.try_into::<SreOpcode>()` is `SreOpcode::try_from` via the
+/// blanket `TryInto` in `core::convert`. The obligation is the
+/// production `PolyTraitRef` (`regions` + `skip_binder.Value`).
+/// Segments are the FunDecl identity `Bookkeeper.getdesc` registers.
+#[test]
+fn blanket_try_into_fun_targets_selected_try_from() {
+    let src = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
+    let success = interior_i64();
+    let graph = lower_blanket_try_into(BlanketTryIntoCall {
+        caller: "peek_as_opcode",
+        try_from_path: &["fixture", "constants", "<Impl>", "try_from"],
+        try_into_path: &["core", "convert", "<Impl>", "try_into"],
+        src,
+        success,
+        blanket_input_is_type_var: true,
+        try_from_clause: true,
+        trait_call: false,
+        poly_obligation: true,
+        unresolved_clause: false,
+        pointer_size: None,
+    });
+    assert_selected_try_from(&graph, "constants");
+}
+
+/// Equal `TryFrom` type args are still a call. Reflexive
+/// `TryFrom<T> for T` returns `Result<T, Infallible>`, not `T`
+/// (`ClassDesc.lookup`). `Into` would alias here.
+#[test]
+fn blanket_try_into_equal_types_stays_try_from_call() {
+    let word = interior_i64();
+    let graph = lower_blanket_try_into(BlanketTryIntoCall {
+        caller: "try_into_same_word",
+        try_from_path: &["fixture", "constants", "<Impl>", "try_from"],
+        try_into_path: &["core", "convert", "<Impl>", "try_into"],
+        src: word.clone(),
+        success: word,
+        blanket_input_is_type_var: true,
+        try_from_clause: true,
+        trait_call: false,
+        poly_obligation: true,
+        unresolved_clause: false,
+        pointer_size: None,
+    });
+    assert_selected_try_from(&graph, "constants");
+}
+
+/// `CallKind::Trait` of the same blanket is `U::try_from(self)`.
+#[test]
+fn blanket_try_into_trait_targets_selected_try_from() {
+    let src = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
+    let success = interior_i64();
+    let graph = lower_blanket_try_into(BlanketTryIntoCall {
+        caller: "trait_try_into_opcode",
+        try_from_path: &["fixture", "constants", "<Impl>", "try_from"],
+        try_into_path: &["core", "convert", "<Impl>", "try_into"],
+        src,
+        success,
+        blanket_input_is_type_var: true,
+        try_from_clause: true,
+        trait_call: true,
+        poly_obligation: false,
+        unresolved_clause: false,
+        pointer_size: None,
+    });
+    assert_selected_try_from(&graph, "constants");
+}
+
+/// `usize::try_from(u64)` reached through the blanket, on an eight-byte
+/// word, is always `Ok` (`rarithmetic.py` `widen`). The blanket
+/// signature input is `TypeVar`; the operand carries `U64`. Identity
+/// segments still match `num_impl_method_leaf`.
+#[test]
+fn blanket_try_into_u64_to_usize_lowers_ok() {
+    let src = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U64"}}});
+    let success = interior_usize();
+    let graph = lower_blanket_try_into(BlanketTryIntoCall {
+        caller: "try_into_usize",
+        try_from_path: &["core", "convert", "num", "<Impl>", "try_from"],
+        try_into_path: &["core", "convert", "<Impl>", "try_into"],
+        src,
+        success,
+        blanket_input_is_type_var: true,
+        try_from_clause: true,
+        trait_call: false,
+        poly_obligation: true,
+        unresolved_clause: false,
+        pointer_size: Some(8),
+    });
+    let paths = call_path_leaves(&graph);
+    let ops = graph_ops(&graph);
+    assert!(
+        try_from_residual_paths(&graph).is_empty()
+            && paths.iter().all(|segs| {
+                segs.last()
+                    .map(String::as_str)
+                    .is_none_or(|leaf| leaf != "try_into" && !leaf.starts_with("try_from"))
+            }),
+        "blanket u64 try_into::<usize> must lower as the integer try_from; \
+         paths={paths:?} ops={ops:?}"
+    );
+    assert!(
+        ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::FieldWrite { field, .. } if field.name == "__discriminant"
+        )),
+        "always-Ok Result must write __discriminant; ops={ops:?}"
+    );
+    assert!(
+        ops.iter().any(|op| matches!(&op.kind, OpKind::ConstInt(0))),
+        "always-Ok Result discriminant is ConstInt(0); ops={ops:?}"
+    );
+}
+
+/// A `try_into` outside `core::convert` stays residual even when it
+/// carries a `TryFrom` clause and a resolved `TryFrom` obligation.
+#[test]
+fn fixture_try_into_with_try_from_clause_stays_try_into() {
+    let src = interior_i64();
+    let graph = lower_blanket_try_into(BlanketTryIntoCall {
+        caller: "foreign_try_into",
+        try_from_path: &["fixture", "constants", "<Impl>", "try_from"],
+        try_into_path: &["fixture", "other", "<Impl>", "try_into"],
+        src: src.clone(),
+        success: src,
+        blanket_input_is_type_var: false,
+        try_from_clause: true,
+        trait_call: false,
+        poly_obligation: true,
+        unresolved_clause: false,
+        pointer_size: None,
+    });
+    assert_residual_try_into(&graph);
+}
+
+/// `core::convert::<Impl>::try_into` whose impl trait is `TryInto` but
+/// whose where-clause is not `TryFrom` is not the blanket.
+#[test]
+fn core_convert_try_into_without_try_from_clause_stays_try_into() {
+    let src = interior_i64();
+    let graph = lower_blanket_try_into(BlanketTryIntoCall {
+        caller: "try_into_no_clause",
+        try_from_path: &["fixture", "constants", "<Impl>", "try_from"],
+        try_into_path: &["core", "convert", "<Impl>", "try_into"],
+        src: src.clone(),
+        success: src,
+        blanket_input_is_type_var: false,
+        try_from_clause: false,
+        trait_call: false,
+        poly_obligation: true,
+        unresolved_clause: false,
+        pointer_size: None,
+    });
+    assert_residual_try_into(&graph);
+}
+
+/// An unresolved `Clause` obligation keeps the blanket call. There is
+/// no selected `try_from` to name (`ClassDesc.lookup`).
+#[test]
+fn blanket_try_into_unresolved_clause_stays_try_into() {
+    let src = interior_i64();
+    let graph = lower_blanket_try_into(BlanketTryIntoCall {
+        caller: "try_into_clause",
+        try_from_path: &["fixture", "constants", "<Impl>", "try_from"],
+        try_into_path: &["core", "convert", "<Impl>", "try_into"],
+        src: src.clone(),
+        success: src,
+        blanket_input_is_type_var: true,
+        try_from_clause: true,
+        trait_call: false,
+        poly_obligation: false,
+        unresolved_clause: true,
+        pointer_size: None,
+    });
+    assert_residual_try_into(&graph);
+}
+
 /// `i64::from(u8)` (`core::convert::num::<Impl>::from`) is
 /// `rarithmetic.intmask` with `result_ty: Int`. Same marker
 /// `Rvalue::Cast` uses for unsigned→signed (`rarithmetic.py` `intmask`;
