@@ -2041,14 +2041,33 @@ fn string_field_class_root(spelling: &str) -> &str {
     spelling
 }
 
-/// Pointee with the rstr `STR` layout (`[hash, length, chars]`,
-/// `is_rstr_str_layout_declaration`).
+/// Physical rstr `STR` blocks: `Utf8Str` is `#[repr(C)] { hash: isize,
+/// length: usize, chars: [u8; 0] }`; `BytesBlock` and
+/// `UnicodeValueStorage` are aliases of that layout;
+/// `LowlevelStringHeader` is the `{hash, length}` overlay.
+const PHYSICAL_STR_BLOCK_PATHS: &[&str] = &[
+    "Utf8Str",
+    "BytesBlock",
+    "UnicodeValueStorage",
+    "LowlevelStringHeader",
+    "unicodeobject::Utf8Str",
+    "bytesobject::BytesBlock",
+    "unicodeobject::UnicodeValueStorage",
+    "lowlevel_string::LowlevelStringHeader",
+    "pyre_object::unicodeobject::Utf8Str",
+    "pyre_object::bytesobject::BytesBlock",
+    "pyre_object::unicodeobject::UnicodeValueStorage",
+    "pyre_object::lowlevel_string::LowlevelStringHeader",
+];
+
+/// Pointee with the physical rstr `STR` `[hash, length, chars]` block.
+/// WTF-8 types (`Wtf8` / `Wtf8Buf`) are native and keep their carrier.
 fn is_str_layout_pointee(pointee: &str) -> bool {
     let pointee = pointee.trim();
-    crate::front::mir::is_rstr_str_layout_declaration(pointee)
-        || crate::front::mir::is_rstr_str_layout_declaration(
-            &majit_ir::descr::canonical_struct_name(pointee),
-        )
+    let pointee = pointee.strip_prefix("crate::").unwrap_or(pointee);
+    PHYSICAL_STR_BLOCK_PATHS.contains(&pointee)
+        || PHYSICAL_STR_BLOCK_PATHS
+            .contains(&majit_ir::descr::canonical_struct_name(pointee).as_str())
 }
 
 /// `Option<P>` whose payload is a raw pointer (`*const T` / `*mut T`) or
@@ -26343,6 +26362,13 @@ mod tests {
             "Option<Box<Utf8Str>>",
             "Option<NonNull<Utf8Str>>",
             "Box<Utf8Str>",
+            "*mut unicodeobject::Utf8Str",
+            "*mut pyre_object::unicodeobject::Utf8Str",
+            "*const crate::unicodeobject::Utf8Str",
+            "&pyre_object::bytesobject::BytesBlock",
+            "*const UnicodeValueStorage",
+            "*const LowlevelStringHeader",
+            "Option<&unicodeobject::Utf8Str>",
         ] {
             let field_t =
                 field_spelling_lltype(&reg, &layouts, spelling, GcKind::Gc, 0, &mut building);
@@ -26388,6 +26414,13 @@ mod tests {
             "Option<*const BytesBlock>",
             "Option<Option<&Utf8Str>>",
             "Option<Option<Box<Utf8Str>>>",
+            "*mut Wtf8Buf",
+            "&Wtf8Buf",
+            "*const rustpython_wtf8::Wtf8Buf",
+            "&Wtf8",
+            "*const Wtf8",
+            "*mut other::Utf8Str",
+            "*mut celldict::StrKey",
         ] {
             let field_t =
                 field_spelling_lltype(&reg, &layouts, spelling, GcKind::Gc, 0, &mut building);
@@ -26523,6 +26556,13 @@ mod tests {
             "*mut BytesBlock",
             "Option<&Utf8Str>",
             "Box<Utf8Str>",
+            "*mut unicodeobject::Utf8Str",
+            "*mut pyre_object::unicodeobject::Utf8Str",
+            "*const crate::unicodeobject::Utf8Str",
+            "&pyre_object::bytesobject::BytesBlock",
+            "*const UnicodeValueStorage",
+            "*const LowlevelStringHeader",
+            "Option<&unicodeobject::Utf8Str>",
         ] {
             assert!(
                 string_family_gc_field_declares_strptr(spelling),
