@@ -8642,6 +8642,85 @@ impl GcCache {
                 .cloned()
                 .map(|field_descr| field_descr as Arc<dyn FieldDescr>),
         );
+        let size_descr = self.publish_size_with_field_list(
+            index,
+            size,
+            type_id,
+            cache_key,
+            vtable,
+            is_gc_managed,
+            headerless,
+            is_immutable,
+            all_fielddescrs,
+            &gc_only,
+            &own_field_descrs,
+        );
+        SimpleDescrGroup {
+            size_descr,
+            field_descrs,
+        }
+    }
+
+    /// Publish an already flattened allocation list without renumbering its leaves.
+    /// `heaptracker.py all_fielddescrs` lists fields in traversal order, but a
+    /// nested leaf keeps the identity and positional index of its declaring STRUCT.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "matches the recorded SizeDescr layout"
+    )]
+    pub fn get_size_descr_from_packed_fields(
+        &mut self,
+        index: u32,
+        size: usize,
+        type_id: u32,
+        cache_key: u64,
+        vtable: usize,
+        is_gc_managed: bool,
+        headerless: bool,
+        is_immutable: bool,
+        listed: Vec<Arc<SimpleFieldDescr>>,
+        own: &[Arc<SimpleFieldDescr>],
+    ) -> Arc<SimpleSizeDescr> {
+        debug_assert_ne!(cache_key, 0, "packed size descriptor requires a STRUCT key");
+        let (vtable, type_id) = self.object_shape_for_struct(cache_key, vtable, type_id);
+        let all = listed
+            .into_iter()
+            .map(|fd| fd as Arc<dyn FieldDescr>)
+            .collect();
+        self.publish_size_with_field_list(
+            index,
+            size,
+            type_id,
+            cache_key,
+            vtable,
+            is_gc_managed,
+            headerless,
+            is_immutable,
+            all,
+            &[],
+            own,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "matches the recorded SizeDescr layout"
+    )]
+    fn publish_size_with_field_list(
+        &mut self,
+        index: u32,
+        size: usize,
+        type_id: u32,
+        cache_key: u64,
+        vtable: usize,
+        is_gc_managed: bool,
+        headerless: bool,
+        is_immutable: bool,
+        all_fielddescrs: Vec<Arc<dyn FieldDescr>>,
+        gc_only: &[Arc<dyn FieldDescr>],
+        own_field_descrs: &[Arc<SimpleFieldDescr>],
+    ) -> Arc<SimpleSizeDescr> {
+        let struct_key = LLType::struct_key(cache_key);
         let mut sd = SimpleSizeDescr::with_vtable(index, size, type_id, vtable);
         sd.set_cache_key(cache_key);
         sd.set_gc_managed(is_gc_managed);
@@ -8649,7 +8728,7 @@ impl GcCache {
         // descr.py get_size_descr: SizeDescr(size, vtable, is_immutable) in one mint.
         sd.is_immutable = is_immutable;
         let mut sd = sd.with_all_fielddescrs(all_fielddescrs);
-        for fd in &gc_only {
+        for fd in gc_only {
             sd = sd.with_extra_gc_fielddescr(fd.clone());
         }
         let size_descr = Arc::new(sd);
@@ -8665,7 +8744,7 @@ impl GcCache {
             .cloned()
             .unwrap_or_else(|| size_descr.clone() as DescrRef);
         // descr.py — each shared field reports the current cached SizeDescr.
-        for fd in &own_field_descrs {
+        for fd in own_field_descrs {
             fd.set_parent_descr(&parent);
         }
         // The cache keeps one SizeDescr per struct key. Several classes share
@@ -8692,7 +8771,7 @@ impl GcCache {
             .iter()
             .map(|field| field.offset())
             .collect();
-        let size_descr = match try_downcast_arc::<SimpleSizeDescr>(parent) {
+        match try_downcast_arc::<SimpleSizeDescr>(parent) {
             Ok(cached)
                 if vtable != 0
                     && cached.vtable() != vtable
@@ -8734,10 +8813,6 @@ impl GcCache {
                 built
             }
             Err(_) => built,
-        };
-        SimpleDescrGroup {
-            size_descr,
-            field_descrs,
         }
     }
 }
