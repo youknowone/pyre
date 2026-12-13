@@ -1974,7 +1974,7 @@ fn opname_spine_defer_reason(
     // over-specialized constant inputargs / Void ABI drift between a partial
     // annotated caller set and Spine A / skipped callers.
     if let Some(legacy_graph) = callcontrol.function_graphs().get(path) {
-        if let Some(reason) = legacy_adapter_layout_defer_reason(&legacy_graph) {
+        if let Some(reason) = legacy_adapter_layout_defer_reason(&legacy_graph, callcontrol) {
             return Some(reason);
         }
         if let Some(reason) =
@@ -2066,7 +2066,10 @@ fn subject_abi_or_const_input_defer_reason(
     None
 }
 
-fn legacy_adapter_layout_defer_reason(graph: &FunctionGraph) -> Option<&'static str> {
+fn legacy_adapter_layout_defer_reason(
+    graph: &FunctionGraph,
+    callcontrol: &CallControl,
+) -> Option<&'static str> {
     use crate::model::OpKind;
     for block in &graph.blocks {
         for op in &block.operations {
@@ -2074,6 +2077,17 @@ fn legacy_adapter_layout_defer_reason(graph: &FunctionGraph) -> Option<&'static 
                 OpKind::FieldRead { field, .. } | OpKind::FieldWrite { field, .. } => {
                     if field.vec_part.is_some() || field.inline_vec {
                         return Some("adapter_erased_vec_part");
+                    }
+                    // jtransform.py Transformer.rewrite_op_getsubstruct takes
+                    // the field address on raw owners and refuses GC interiors.
+                    // The adapter's getattr loses the borrow on inline structs.
+                    // Keep the original projection: getfield_gc_r would pass
+                    // the first word of the struct as the method receiver.
+                    if field.taken_by_address
+                        && crate::assembler::inline_substruct_field_layout(callcontrol, field)
+                            .is_some()
+                    {
+                        return Some("adapter_erased_substruct_borrow");
                     }
                     if field.is_vtable_method_slot() {
                         return Some("adapter_erased_indirect_call");
@@ -4474,6 +4488,59 @@ mod opname_spine_prejit_tests {
     }
 
     #[test]
+    fn legacy_adapter_keeps_an_inline_array_borrow_distinct_from_a_load() {
+        use crate::call::{StructFieldLayout, StructLayout};
+        use crate::model::{ConcreteType, FieldDescriptor, FunctionGraph, OpKind, ValueType};
+        use crate::translator::rtyper::lltypesystem::lltype::GcKind;
+
+        // listobject::strategy_capacity borrows an embedded array. Its
+        // first word is a block pointer, not the receiver of heap_capacity.
+        let owner = "test::ListWithArray";
+        let id = majit_ir::descr::StructId::from_canonical(owner);
+        let word = crate::layout::target_word_size();
+        let mut cc = CallControl::new();
+        cc.set_struct_layout(
+            id,
+            StructLayout {
+                size: 3 * word,
+                align: word,
+                gckind: GcKind::Gc,
+                repr_transparent: false,
+                fields: vec![StructFieldLayout {
+                    name: "items".into(),
+                    offset: word,
+                    size: 2 * word,
+                    flag: majit_ir::descr::ArrayFlag::Struct,
+                    field_type: majit_ir::value::Type::Ref,
+                    rank: None,
+                }],
+                host: None,
+                ll_struct: Default::default(),
+                ll_struct_by_args: Default::default(),
+            },
+        );
+        let check = |borrow| {
+            let mut graph = FunctionGraph::new("capacity");
+            let base = graph.alloc_value_var_with_type(ConcreteType::GcRef);
+            graph.push_op_var(
+                graph.startblock,
+                OpKind::FieldRead {
+                    base,
+                    field: FieldDescriptor::new("items", Some(owner.into()))
+                        .with_owner_id(Some(id))
+                        .with_taken_by_address(borrow),
+                    ty: ValueType::Ref(None),
+                    pure: false,
+                },
+                true,
+            );
+            super::legacy_adapter_layout_defer_reason(&graph, &cc)
+        };
+        assert_eq!(check(false), None);
+        assert_eq!(check(true), Some("adapter_erased_substruct_borrow"));
+    }
+
+    #[test]
     fn legacy_adapter_defers_narrow_gc_load_indexed_width() {
         use crate::model::{OpKind, ValueType};
 
@@ -4495,7 +4562,7 @@ mod opname_spine_prejit_tests {
             res,
         );
         assert_eq!(
-            super::legacy_adapter_layout_defer_reason(&g),
+            super::legacy_adapter_layout_defer_reason(&g, &CallControl::new()),
             Some("adapter_erased_narrow_item_width"),
         );
     }
