@@ -2024,12 +2024,22 @@ fn subject_abi_or_const_input_defer_reason(
     // by getkind, and flatten.py make_return uses the same register bank.
     // An opaque GC pointer and a raw address both occupy one slot, but
     // cannot share an ABI (e.g. a raw array base cast to OBJECTPTR).
-    let flow_inputs = flow_start
+    use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+    let mut flow_inputs = flow_start
         .inputargs
         .iter()
-        .map(hlv_ir_type)
-        .filter(|kind| *kind != majit_ir::value::Type::Void);
-    if !flow_inputs.eq(callcontrol.expected_non_void_arg_types(legacy_graph)) {
+        .filter(|arg| hlv_ir_type(arg) != majit_ir::value::Type::Void);
+    for (kind, requires_bool) in callcontrol.expected_non_void_arg_types(legacy_graph) {
+        let Some(arg) = flow_inputs.next() else {
+            return Some("input_or_return_abi_mismatch");
+        };
+        if hlv_ir_type(arg) != kind
+            || (requires_bool && hlv_lltype(arg) != Some(LowLevelType::Bool))
+        {
+            return Some("input_or_return_abi_mismatch");
+        }
+    }
+    if flow_inputs.next().is_some() {
         return Some("input_or_return_abi_mismatch");
     }
     let flow_result = flow_graph

@@ -14178,8 +14178,17 @@ impl CallControl {
     /// `call.py CallControl.getcalldescr` expected non-void `FUNC.ARGS` for a
     /// registered `FunctionGraph`, recovering inputs from startblock
     /// `OpKind::Input` when `block.inputargs` is unpopulated.
-    pub(crate) fn expected_non_void_arg_types(&self, graph: &FunctionGraph) -> Vec<Type> {
-        graph_non_void_arg_types(graph, &self.raw_alloc_flavor_structs)
+    /// Keep the declared Bool constraint alongside the register kind.
+    /// rbool.py BoolRepr.rtype_bool is identity, while Signed uses
+    /// IntegerRepr.rtype_bool even though both occupy an integer register.
+    pub(crate) fn expected_non_void_arg_types(
+        &self,
+        graph: &FunctionGraph,
+    ) -> impl Iterator<Item = (Type, bool)> + '_ {
+        graph_arg_types(graph).into_iter().filter_map(|ty| {
+            let kind = calldescr_type_of_value_type(&ty, &self.raw_alloc_flavor_structs)?;
+            Some((kind, ty == crate::model::ValueType::Bool))
+        })
     }
 
     /// `call.py CallControl.getcalldescr` direct-call signature predicate:

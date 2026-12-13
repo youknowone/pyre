@@ -17637,6 +17637,12 @@ fn unary_neg_leaves_are_the_pypy_leaf() {
             || *op == "new_with_vtable"),
         "{newbool} must read its singletons as constants; ops={ops:?}"
     );
+    // rbool.py BoolRepr.rtype_bool returns the argument itself. Re-testing
+    // it records IntIsTrue after every comparison in tree_sum.
+    assert!(
+        !ops.iter().any(|op| op.ends_with("int_is_true")),
+        "{newbool} must branch directly on its Bool argument; ops={ops:?}"
+    );
     eprintln!("{newbool} {} ops: {ops:?}", ops.len());
 }
 
