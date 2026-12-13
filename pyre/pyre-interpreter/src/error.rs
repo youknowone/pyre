@@ -1324,8 +1324,8 @@ impl PyError {
         self.raw()
     }
 
-    /// Rebuild a handle from a `pin_root` word.
-    pub(crate) fn from_raw(raw: pyre_object::PyObjectRef) -> Self {
+    /// Rebuild a handle from a `pin_root` word or an exception-cell Ref.
+    pub fn from_raw(raw: pyre_object::PyObjectRef) -> Self {
         PyError(unsafe { std::ptr::NonNull::new_unchecked(raw) })
     }
 
@@ -1642,15 +1642,16 @@ pub unsafe fn operation_error_normalize_exception(
 /// one pointer in, one pointer out.
 ///
 /// `error_carrier_edges` `land_from_exc_object` rebuilds the carrier from
-/// `last_exc_value` the way `exceptiontransform.py` rewrites
-/// `except OperationError as e`. Looked inside: `w_exception_get_kind` is
-/// a getfield, `exception_getclass` is `error.py
-/// OperationError._exception_getclass` / `baseobjspace.py
-/// exception_getclass` (`StdObjSpace.type`: `jit.promote(w_obj.__class__)`
-/// then `getclass`), and `alloc_pyerror_object` is `malloc_typed_managed`,
-/// so a same-trace raise→catch reads the virtual exception back
-/// (`optimizeopt/virtualize`). A raw `instance_getclass` skips that
-/// promote; the looked-inside body then `Call`s `mapdict_access.getclass`
+/// `last_exc_value`. `pyopcode.py handle_bytecode` `except OperationError`
+/// wrap; `except MemoryError` is [`pyerror_from_rpyexc_value_cell`]. `pyopcode.py
+/// FOR_ITER` `e.match` inlines this body and must not inherit
+/// `take_owed_memory_error`. Looked inside: `w_exception_get_kind` is a
+/// getfield, `exception_getclass` is `error.py OperationError._exception_getclass`
+/// / `baseobjspace.py exception_getclass` (`StdObjSpace.type`:
+/// `jit.promote(w_obj.__class__)` then `getclass`), and `alloc_pyerror_object`
+/// is `malloc_typed_managed`, so a same-trace raise→catch reads the virtual
+/// exception back (`optimizeopt/virtualize`). A raw `instance_getclass` skips
+/// that promote; the looked-inside body then `Call`s `mapdict_access.getclass`
 /// through a red field word (FOR_ITER `__next__` AttributeError jumped
 /// to `0x149`). The display string is derived lazily from `exc_object`
 /// (`message_text`), never here.
@@ -1712,6 +1713,27 @@ pub unsafe fn pyerror_from_exc_object(mut obj: *mut pyre_object::PyObject) -> *m
     }
 }
 
+/// `pyopcode.py handle_bytecode` `except MemoryError` then
+/// `handle_asynchronous_error(ec, space.w_MemoryError)`, else the
+/// `except OperationError` wrap ([`pyerror_from_exc_object`]).
+///
+/// Word form of [`crate::runtime_ops::pyerror_from_rpyexc_value`]. The
+/// portal except landing inlines this (`error_carrier_edges` catch of
+/// `last_exc_value`); `FOR_ITER` `e.match` inlines [`pyerror_from_exc_object`]
+/// and must not take the owed breaker.
+///
+/// # Safety
+/// `obj` must point to a live `PyErrorObject` or `W_BaseException`, or be
+/// the low-level MemoryError cell (`compile.py memory_error`).
+pub unsafe fn pyerror_from_rpyexc_value_cell(
+    obj: *mut pyre_object::PyObject,
+) -> *mut PyErrorObject {
+    if crate::runtime_ops::rpyexc_fetched_is_memory_error_singleton(obj) {
+        return crate::runtime_ops::asynchronous_memory_error().raw();
+    }
+    unsafe { pyerror_from_exc_object(obj) }
+}
+
 /// Word-ABI trampoline for [`pyerror_from_exc_object`]. Twin of
 /// [`__majit_call_target_pyerror_to_exc_object`] (emitted by
 /// `#[majit_macros::getfunctionptr]` on [`pyerror_to_exc_object`];
@@ -1725,6 +1747,13 @@ pub unsafe fn pyerror_from_exc_object(mut obj: *mut pyre_object::PyObject) -> *m
 pub extern "C" fn __majit_call_target_pyerror_from_exc_object(__majit_arg_0: i64) -> i64 {
     majit_ir::icf_identity!("error::__majit_call_target_pyerror_from_exc_object");
     unsafe { pyerror_from_exc_object(__majit_arg_0 as *mut pyre_object::PyObject) as i64 }
+}
+
+/// Word-ABI trampoline for [`pyerror_from_rpyexc_value_cell`].
+#[doc(hidden)]
+pub extern "C" fn __majit_call_target_pyerror_from_rpyexc_value_cell(__majit_arg_0: i64) -> i64 {
+    majit_ir::icf_identity!("error::__majit_call_target_pyerror_from_rpyexc_value_cell");
+    unsafe { pyerror_from_rpyexc_value_cell(__majit_arg_0 as *mut pyre_object::PyObject) as i64 }
 }
 
 /// [`PyError::type_error`] and [`PyError::to_exc_object`] fused into one

@@ -37,11 +37,12 @@ fn walker_chain_exception_context<Sym: WalkSym>(
         &[ec],
         crate::descr::ec_sys_exc_value_descr(),
     );
-    ctx.trace_ctx.record_op_with_descr(
-        OpCode::SetfieldGc,
-        &[raised, active],
-        crate::descr::w_exception_context_descr_for(kind, user),
-    );
+    let context_descr = crate::descr::w_exception_context_descr_for(kind, user);
+    let context_idx = context_descr.index();
+    ctx.trace_ctx
+        .record_op_with_descr(OpCode::SetfieldGc, &[raised, active], context_descr);
+    ctx.trace_ctx
+        .heapcache_setfield_cached(raised, context_idx, active);
     fbw_context_chained_insert(raised);
     let exc = exc_pin
         .as_ref()
@@ -15271,9 +15272,8 @@ fn walker_emit_canonical_message_raise<Sym: WalkSym>(
         .set_opref_concrete(new_op, majit_ir::Value::Ref(majit_ir::GcRef(exc as usize)));
     walker_chain_exception_context(ctx, ec, new_op, exc, kind, user);
 
-    // Inline-built marker: the downstream raise routing records the frame
-    // node via the virtual `record_fresh_application_traceback` instead of
-    // the forcing runtime hook (mirrors `try_walker_trace_raise_bare_class`).
+    // Inline-built marker: the downstream RaiseVarargs residual takes
+    // the instance fast path (`try_walker_trace_raise_builtin`).
     fbw_built_exc_insert(new_op);
     // Residual-executor Err-arm state minus the call itself: seed the
     // standing exception for `SubRaise` (`execute_raised` analogue) and
@@ -19209,13 +19209,9 @@ pub(crate) fn try_walker_trace_raise_bare_class<Sym: WalkSym>(
         .set_opref_concrete(new_op, majit_ir::Value::Ref(majit_ir::GcRef(exc as usize)));
     walker_chain_exception_context(ctx, ec, new_op, exc, kind, user);
 
-    // Mark the inline-built instance FBW-built so the following `raise/r`
-    // records its frame node via the virtual `record_fresh_application_
-    // traceback` (an inline PyTraceback `NewWithVtable` + SETFIELDs on the
-    // exception) rather than `record_top_level_application_traceback`, whose
-    // runtime hook passes the exception to a `CallN` and forces it to
-    // materialize — defeating the save/restore DCE that virtualizes a
-    // locally-caught raise.  Mirrors `try_walker_trace_raise_builtin`.
+    // Mark the inline-built instance FBW-built so the following
+    // `RaiseVarargs` residual takes the instance fast path
+    // (`try_walker_trace_raise_builtin`) instead of residualizing.
     fbw_built_exc_insert(new_op);
     write_residual_call_result_to_dst(ctx, op.pc, dst, 'r', new_op)?;
     Ok(Some(()))
