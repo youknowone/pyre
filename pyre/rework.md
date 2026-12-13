@@ -340,9 +340,11 @@ impeding PyPy-class performance across native (`dynasm`, `cranelift`) and
   frame), and the post-alloc `pin_roots` + `frame_root.get` reload is
   the `push_roots`/`pop_roots` around a moving malloc (`shadowstack.py`);
   removing them crashed `stop_iteration_mro_consumers.py` (nursery poison
-  in `PyFrame.w_class`). `POLL_TICKER` stays the one process-global
-  counter (`executioncontext.py` `ActionFlag._ticker`); a per-thread
-  `Cell<i32>` measured 1.000x instructions.
+  in `PyFrame.w_class`). `POLL_TICKER` stays one counter shared by every
+  thread, as the object space's single `space.actionflag` ticker is
+  (`executioncontext.py` `ActionFlag`, created in `baseobjspace.py`
+  `ObjSpace.__init__`); a per-thread `Cell<i32>` measured 1.000x
+  instructions.
   *Remaining:*
   - `FrameBox::new_placed` (`pyre-interpreter/src/pyframe.rs`): still pays
     the 104 B zero-fill and `pin_roots` (load-bearing), plus `push_roots`,
