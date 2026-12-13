@@ -437,10 +437,11 @@ fn transduce_op(
             } else {
                 let string_var = resolve_string(chars_alias, &op.args[0]);
                 let result = expect_var(&op.result);
+                let op_family = chars_family(&op.args[0], family);
                 out.push_op_with_result_var(
                     block,
                     OpKind::LoweredBlackholeOp {
-                        opname: family.len.to_string(),
+                        opname: op_family.len.to_string(),
                         args: vec![string_var.into()],
                     },
                     result,
@@ -1424,12 +1425,23 @@ fn transduce_op(
         }
         // `rewrite_op_cast_ptr_to_int` keeps a GC pointer as the llop
         // and returns None (identity) otherwise. `cast_int_to_ptr` has
-        // no rewrite (`bhimpl_cast_int_to_ptr` / `_add_default_ops`).
+        // no rewrite (`bhimpl_cast_int_to_ptr` / `_add_default_ops`),
+        // except `lltype.py cast_int_to_ptr` defines `oddint == 0` as
+        // `nullptr(PTRTYPE.TO)` — `bhimpl_cast_int_to_ptr` asserts odd,
+        // so a constant 0 cast to a GC pointer must residualize as
+        // `ConstRefNull`, matching Spine A `jtransform.rs`.
         // `rewrite_op_cast_ptr_to_adr` raises on GC and is identity on
         // raw; emit the UnaryOp the shared Transformer already accepts.
         name @ ("cast_ptr_to_int" | "cast_int_to_ptr" | "cast_ptr_to_adr") => {
-            let operand = materialize(out, block, &op.args[0]);
             let result = expect_var(&op.result);
+            if name == "cast_int_to_ptr"
+                && lltype_is_gc_ptr(&result)
+                && is_const_zero_int(&op.args[0])
+            {
+                out.push_op_with_result_var(block, OpKind::ConstRefNull, result);
+                return;
+            }
+            let operand = materialize(out, block, &op.args[0]);
             let opname = if name == "cast_ptr_to_int" && !lltype_is_gc_ptr(&operand) {
                 "same_as"
             } else {
@@ -1949,10 +1961,11 @@ fn emit_getarrayitem(
         let string_var = resolve_string(chars_alias, &op.args[0]);
         let index = materialize(out, block, &op.args[1]);
         let result = expect_var(&op.result);
+        let op_family = chars_family(&op.args[0], family);
         out.push_op_with_result_var(
             block,
             OpKind::LoweredBlackholeOp {
-                opname: family.getitem.to_string(),
+                opname: op_family.getitem.to_string(),
                 args: vec![string_var.into(), index.into()],
             },
             result,
@@ -2021,10 +2034,11 @@ fn emit_setarrayitem(
         let string_var = resolve_string(chars_alias, &op.args[0]);
         let index = materialize(out, block, &op.args[1]);
         let value = materialize(out, block, &op.args[2]);
+        let op_family = chars_family(&op.args[0], family);
         out.push_op_var(
             block,
             OpKind::LoweredBlackholeOp {
-                opname: family.setitem.to_string(),
+                opname: op_family.setitem.to_string(),
                 args: vec![string_var.into(), index.into(), value.into()],
             },
             false,
@@ -3359,6 +3373,30 @@ fn const_i64(hlv: &Hlvalue) -> Option<i64> {
         )
         .map(|(n, _)| n),
     }
+}
+
+fn is_const_zero_int(hlv: &Hlvalue) -> bool {
+    if const_i64(hlv) == Some(0) {
+        return true;
+    }
+    matches!(
+        hlv,
+        Hlvalue::Constant(c) if matches!(c.value, ConstValue::UInt(0))
+    )
+}
+
+fn chars_family(arr: &Hlvalue, fallback: &StrFamily) -> StrFamily {
+    if let Hlvalue::Variable(v) = arr
+        && let Some(LowLevelType::Ptr(ptr)) = v.concretetype()
+        && let PtrTarget::Array(arr_ty) = &ptr.TO
+    {
+        match arr_ty.OF {
+            LowLevelType::Char => return StrFamily::STR,
+            LowLevelType::UniChar => return StrFamily::UNICODE,
+            _ => {}
+        }
+    }
+    *fallback
 }
 
 /// `jtransform.py Transformer.rewrite_op_gc_load_indexed`.
@@ -9581,5 +9619,45 @@ mod tests {
                 "raw {opname}(p, NULL) must lower to {expected}: {ops:?}"
             );
         }
+    }
+
+    /// `lltype.py cast_int_to_ptr`: `oddint == 0` is `nullptr(PTRTYPE.TO)`.
+    /// A GC pointer dest must residualize `ConstRefNull`, never unary
+    /// `cast_int_to_ptr` of 0 (`blackhole.py bhimpl_cast_int_to_ptr` asserts
+    /// odd). A non-zero odd integer still emits `UnaryOp("cast_int_to_ptr")`.
+    #[test]
+    fn lower_graph_cast_int_to_ptr_zero_gc_becomes_const_ref_null() {
+        let start = Block::shared(vec![]);
+        let zero_ptr = variable_with_lltype("zero_ptr", STRPTR.clone());
+        let odd_ptr = variable_with_lltype("odd_ptr", STRPTR.clone());
+        let graph = FlowGraph::with_return_var(
+            "cast_int_to_ptr_zero_gc",
+            start.clone(),
+            Hlvalue::Variable(zero_ptr.clone()),
+        );
+        start.borrow_mut().operations.push(SpaceOperation::new(
+            "cast_int_to_ptr",
+            vec![signed_const(0)],
+            Hlvalue::Variable(zero_ptr.clone()),
+        ));
+        start.borrow_mut().operations.push(SpaceOperation::new(
+            "cast_int_to_ptr",
+            vec![signed_const(3)],
+            Hlvalue::Variable(odd_ptr.clone()),
+        ));
+        close_return(&start, &graph, zero_ptr.clone());
+
+        let model = lower_graph(&graph);
+        let ops = &model.block(model.startblock).operations;
+        assert!(
+            ops.iter().any(|op| op.result.as_ref() == Some(&zero_ptr)
+                && matches!(op.kind, OpKind::ConstRefNull)),
+            "cast_int_to_ptr(0) to GC ptr must become ConstRefNull: {ops:?}"
+        );
+        assert!(
+            ops.iter().any(|op| op.result.as_ref() == Some(&odd_ptr)
+                && matches!(&op.kind, OpKind::UnaryOp { op: name, .. } if name == "cast_int_to_ptr")),
+            "cast_int_to_ptr(3) to GC ptr must keep cast_int_to_ptr: {ops:?}"
+        );
     }
 }

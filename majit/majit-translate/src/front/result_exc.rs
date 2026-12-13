@@ -18378,20 +18378,22 @@ fn fused_kind_ctor(op: &OpKind) -> Option<(&'static str, Variable)> {
     Some((helper, v_msg.clone()))
 }
 
-/// The operand of a transparent `__cast_instance_intrinsic`, when `op` is one.
+/// The operand of a transparent instance cast (`__cast_instance_intrinsic` on
+/// Spine A, or `same_as` / `cast_pointer` after rtyper upcast on Spine B).
 fn instance_cast_source(op: &OpKind) -> Option<Variable> {
-    let OpKind::Call {
-        target: CallTarget::FunctionPath { segments, .. },
-        args,
-        ..
-    } = op
-    else {
-        return None;
-    };
-    if segments.last().map(String::as_str) != Some("__cast_instance_intrinsic") {
-        return None;
+    match op {
+        OpKind::UnaryOp { op, operand, .. } if op == "same_as" || op == "cast_pointer" => {
+            Some(operand.clone())
+        }
+        OpKind::Call {
+            target: CallTarget::FunctionPath { segments, .. },
+            args,
+            ..
+        } if segments.last().map(String::as_str) == Some("__cast_instance_intrinsic") => {
+            args.first().and_then(LinkArg::as_variable).cloned()
+        }
+        _ => None,
     }
-    args.first().and_then(LinkArg::as_variable).cloned()
 }
 
 /// Fuse `PyError::<kind>(msg)` and the `pyerror_to_exc_object` that consumes

@@ -146,6 +146,126 @@ fn prejit_remove_obvious_noops(
     crate::translator::backendopt::removenoops::remove_duplicate_casts(graph, translator);
 }
 
+/// `config.translation.backendopt.inline_threshold` default
+/// (`translationoption.py DEFL_INLINE_THRESHOLD`).
+const DEFL_INLINE_THRESHOLD: f64 = 32.4;
+
+/// The `inline` step of `warmspot.py prejit_optimizations` /
+/// `all.py backend_optimizations`, restricted to rtyper low-level leaf
+/// helpers (`ll_strlen`, `ll_length`, `ll_stritem_nonneg`, ...).
+///
+/// PyPy inlines these before the codewriter runs, so
+/// `StringRepr.rtype_len`'s `gendirectcall(ll_strlen)` reaches
+/// `jtransform.py` as `getsubstruct` + `getarraysize` and assembles as
+/// `strlen`, not as `inline_call` of a helper jitcode. A candidate has no
+/// oopspec (`call.py guess_call_kind` would make it `'builtin'`), is one
+/// block that returns without calling anything, and passes
+/// `inline.py inlining_heuristic` under the default threshold. A site the
+/// inliner refuses (`CannotInline`) stays a call.
+fn prejit_inline_lowlevel_leaf_helpers(
+    graph: &crate::flowspace::model::FunctionGraph,
+    translator: &crate::translator::translator::TranslationContext,
+    rtyper: &crate::translator::rtyper::rtyper::RPythonTyper,
+) {
+    use crate::flowspace::model::{GraphKey, Hlvalue};
+    let mut candidates: Vec<crate::flowspace::model::GraphRef> = Vec::new();
+    for block in graph.iterblocks() {
+        for op in &block.borrow().operations {
+            if op.opname != "direct_call" {
+                continue;
+            }
+            let Some(Hlvalue::Constant(_)) = op.args.first() else {
+                continue;
+            };
+            let func = crate::codewriter::jtransform_opname::callee_func_from_funcptr(&op.args[0]);
+            let Some(graph_id) = func.graph else {
+                continue;
+            };
+            if !rtyper.is_lowlevel_helper_graph(graph_id) {
+                continue;
+            }
+            let Some(callee) =
+                crate::translator::rtyper::lltypesystem::rstr::graph_ref_for_funcptr_id(
+                    rtyper, graph_id,
+                )
+            else {
+                continue;
+            };
+            if candidates
+                .iter()
+                .any(|c| GraphKey::of(c) == GraphKey::of(&callee))
+            {
+                continue;
+            }
+            if !is_inlinable_leaf_helper(&callee) {
+                continue;
+            }
+            candidates.push(callee);
+        }
+    }
+    if candidates.is_empty() {
+        return;
+    }
+    // `inline.py Inliner` mutates `graph` through its blocks; the caller
+    // owns this graph, so a handle sharing the same blocks is the graph.
+    let handle = std::rc::Rc::new(std::cell::RefCell::new(
+        crate::flowspace::model::FunctionGraph {
+            name: graph.name.clone(),
+            startblock: graph.startblock.clone(),
+            returnblock: graph.returnblock.clone(),
+            exceptblock: graph.exceptblock.clone(),
+            tag: graph.tag.clone(),
+            func: graph.func.clone(),
+            _source: graph._source.clone(),
+            _seen_by_the_backend: std::cell::Cell::new(false),
+        },
+    ));
+    for callee in candidates {
+        let _ = crate::translator::backendopt::inline::inline_function(
+            translator,
+            crate::translator::backendopt::inline::InlineFuncTarget::Graph(callee),
+            handle.clone(),
+            (),
+            crate::translator::backendopt::canraise::RaiseAnalyzer::new(translator),
+            None,
+            true,
+        );
+    }
+    debug_assert!(std::rc::Rc::ptr_eq(
+        &handle.borrow().startblock,
+        &graph.startblock
+    ));
+}
+
+fn is_inlinable_leaf_helper(callee: &crate::flowspace::model::GraphRef) -> bool {
+    {
+        let g = callee.borrow();
+        if g.func.as_ref().is_some_and(|f| f.oopspec.is_some()) {
+            return false;
+        }
+        let start = g.startblock.borrow();
+        if start.exitswitch.is_some() || start.exits.len() != 1 {
+            return false;
+        }
+        let exit = start.exits[0].borrow();
+        if !exit
+            .target
+            .as_ref()
+            .is_some_and(|t| std::rc::Rc::ptr_eq(t, &g.returnblock))
+        {
+            return false;
+        }
+        if start
+            .operations
+            .iter()
+            .any(|op| matches!(op.opname.as_str(), "direct_call" | "indirect_call"))
+        {
+            return false;
+        }
+    }
+    crate::translator::backendopt::inline::inlining_heuristic(callee).0 < DEFL_INLINE_THRESHOLD
+}
+
 /// Skip-arm type publish: `rtyper.py specialize` runs
 /// `annotator.simplify` (`transform.py transform_dead_code`) before
 /// specializing blocks (`legacy_resolve::resolve_types`).
@@ -1316,6 +1436,18 @@ impl CodeWriter {
                 .map(|(ann, _rt)| std::rc::Rc::clone(&ann.translator));
             if let Some(translator) = translator {
                 prejit_remove_obvious_noops(flow_graph, &translator);
+            }
+        }
+        // `prejit_optimizations` → `backend_optimizations` inline step:
+        // low-level leaf helpers are inlined before the callee walk below,
+        // so an inlined helper never becomes a jitcode candidate.
+        {
+            let session = self
+                .dual_gate_registry(callcontrol)
+                .session_if_started()
+                .map(|(ann, rt)| (std::rc::Rc::clone(&ann.translator), std::rc::Rc::clone(&rt)));
+            if let Some((translator, rt)) = session {
+                prejit_inline_lowlevel_leaf_helpers(flow_graph, &translator, &rt);
             }
         }
         // `call.py CallControl.find_all_graphs` walks regular `direct_call`

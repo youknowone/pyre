@@ -15690,9 +15690,9 @@ fn newutf8_and_int_descr_str_jitcodes_are_the_pypy_leaf() {
     );
     let strlen_at = descr_str_ops
         .iter()
-        .position(|op| *op == "getfield_gc_i")
+        .position(|op| *op == "getfield_gc_i" || *op == "strlen")
         .unwrap_or_else(|| {
-            panic!("descr_str must read the STR length field; ops={descr_str_ops:?}")
+            panic!("descr_str must read the STR length (strlen / field); ops={descr_str_ops:?}")
         });
     let int2dec_at = descr_str_ops
         .iter()
@@ -15752,8 +15752,9 @@ fn format_int_decimal_jitcode_is_the_fill_number_leaf() {
     );
     assert_eq!(jc.calldescr().result_type, 'r', "ops={ops:?}");
     assert!(
-        ops.iter().any(|op| *op == "getfield_gc_i"),
-        "the STR length is a field read; ops={ops:?}"
+        ops.iter()
+            .any(|op| *op == "getfield_gc_i" || *op == "strlen"),
+        "the STR length is `ll_strlen` inlined (strlen) or a field read; ops={ops:?}"
     );
     assert!(
         ops.iter()
