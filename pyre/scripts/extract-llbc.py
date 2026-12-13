@@ -75,26 +75,16 @@ CHARON_CORE_INCLUDE = [
     "--include",
     "core::str::pattern::_::is_suffix_of",
     # What those reach: the `&str` pattern compares bytes through
-    # `[u8]::starts_with` / `ends_with`, the `char` pattern encodes itself
-    # with `char::encode_utf8` (`encode_utf8_raw`), and the `&String`
-    # pattern impl lives in `alloc::string`.
+    # `[u8]::starts_with` / `ends_with`; the `&String` pattern impl lives
+    # in `alloc::string`.
     "--include",
     "core::slice::_::starts_with",
     "--include",
     "core::slice::_::ends_with",
     "--include",
-    "core::char::methods::_::encode_utf8",
-    "--include",
-    "core::char::methods::encode_utf8_raw",
-    "--include",
-    "core::char::methods::encode_utf8_raw_unchecked",
-    "--include",
     "alloc::string::_::is_prefix_of",
     "--include",
     "alloc::string::_::is_suffix_of",
-    # `char::encode_utf8` views its buffer through `from_utf8_unchecked_mut`.
-    "--include",
-    "core::str::converts::from_utf8_unchecked_mut",
     "--include",
     "core::num::_::is_utf8_char_boundary",
     "--include",
