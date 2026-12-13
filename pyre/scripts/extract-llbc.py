@@ -92,6 +92,9 @@ CHARON_CORE_INCLUDE = [
     "alloc::string::_::is_prefix_of",
     "--include",
     "alloc::string::_::is_suffix_of",
+    # `char::encode_utf8` views its buffer through `from_utf8_unchecked_mut`.
+    "--include",
+    "core::str::converts::from_utf8_unchecked_mut",
     "--include",
     "core::num::_::is_utf8_char_boundary",
     "--include",
