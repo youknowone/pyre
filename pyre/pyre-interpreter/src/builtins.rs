@@ -18706,8 +18706,9 @@ fn compile_err_to_syntax_error_maybe_incomplete(
             ParseErrorType::InvalidStarredExpressionUsage => "invalid syntax".to_owned(),
             // `return yield 42`: the grammar has no expression alternative
             // there, so the diagnostic is the generic one pointing at `yield`.
-            // Match the variant; ruff's Display for it changed case.
-            ParseErrorType::InvalidYieldExpressionUsage => "invalid syntax".to_owned(),
+            // Match `UnparenthesizedYieldExpression`; ruff's Display for it
+            // names the yield expression rather than the generic syntax error.
+            ParseErrorType::UnparenthesizedYieldExpression => "invalid syntax".to_owned(),
             // `tok_get_normal_mode` says what it found rather than what it
             // wanted: a backslash is a continuation only when the newline is
             // the next character, and anything else after it -- a space, a
@@ -18969,7 +18970,7 @@ fn compile_err_to_syntax_error_maybe_incomplete(
         crate::compile::CompileError::Parse(parse_error)
             if matches!(
                 parse_error.error,
-                ParseErrorType::InvalidYieldExpressionUsage
+                ParseErrorType::UnparenthesizedYieldExpression
             ) =>
         {
             let start = parse_error.raw_location.start().to_usize();
