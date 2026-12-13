@@ -13240,7 +13240,7 @@ impl CallControl {
     /// still holds the FUNC.RESULT token; fall back the same way
     /// [`Self::declared_result_argclass`] does so a Void-stamped dest
     /// (`rpbc.py SingleFrozenPBCRepr`) still sees the native Ref RESULT.
-    fn declared_graph_result_type(&self, graph: &FunctionGraph) -> Option<Type> {
+    pub(crate) fn declared_graph_result_type(&self, graph: &FunctionGraph) -> Option<Type> {
         let declared = graph
             .return_type
             .as_ref()

@@ -2008,7 +2008,6 @@ fn subject_abi_or_const_input_defer_reason(
     use crate::annotator::model::SomeObjectTrait;
     use crate::flowspace::model::Hlvalue;
     use crate::model::ConcreteType;
-    use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
 
     let flow_start = flow_graph.startblock.borrow();
     for arg in &flow_start.inputargs {
@@ -2021,27 +2020,31 @@ fn subject_abi_or_const_input_defer_reason(
             return Some("constant_inputarg_folded");
         }
     }
-    let flow_non_void_inputs = flow_start
+    // jtransform.py Transformer.rewrite_call splits the caller's operands
+    // by getkind, and flatten.py make_return uses the same register bank.
+    // An opaque GC pointer and a raw address both occupy one slot, but
+    // cannot share an ABI (e.g. a raw array base cast to OBJECTPTR).
+    let flow_inputs = flow_start
         .inputargs
         .iter()
-        .filter(|arg| match arg {
-            Hlvalue::Variable(v) => !matches!(v.concretetype(), Some(LowLevelType::Void)),
-            Hlvalue::Constant(c) => !matches!(c.concretetype, Some(LowLevelType::Void)),
-        })
-        .count();
-    let legacy_non_void_inputs = callcontrol.expected_non_void_arg_types(legacy_graph).len();
-    if flow_non_void_inputs != legacy_non_void_inputs {
+        .map(hlv_ir_type)
+        .filter(|kind| *kind != majit_ir::value::Type::Void);
+    if !flow_inputs.eq(callcontrol.expected_non_void_arg_types(legacy_graph)) {
         return Some("input_or_return_abi_mismatch");
     }
-    let flow_ret_non_void = flow_graph
+    let flow_result = flow_graph
         .returnblock
         .borrow()
         .inputargs
         .first()
-        .is_some_and(|arg| match arg {
-            Hlvalue::Variable(v) => !matches!(v.concretetype(), Some(LowLevelType::Void)),
-            Hlvalue::Constant(c) => !matches!(c.concretetype, Some(LowLevelType::Void)),
-        });
+        .map(hlv_ir_type)
+        .unwrap_or(majit_ir::value::Type::Void);
+    if let Some(expected) = callcontrol.declared_graph_result_type(legacy_graph)
+        && flow_result != expected
+    {
+        return Some("input_or_return_abi_mismatch");
+    }
+    let flow_ret_non_void = flow_result != majit_ir::value::Type::Void;
     let legacy_ret_non_void = legacy_graph
         .block(legacy_graph.returnblock)
         .inputargs
@@ -2125,6 +2128,26 @@ fn legacy_adapter_layout_defer_reason(graph: &FunctionGraph) -> Option<&'static 
     None
 }
 
+fn hlv_lltype(
+    hlv: &crate::flowspace::model::Hlvalue,
+) -> Option<crate::translator::rtyper::lltypesystem::lltype::LowLevelType> {
+    use crate::flowspace::model::Hlvalue;
+    match hlv {
+        Hlvalue::Variable(v) => v.concretetype(),
+        Hlvalue::Constant(c) => c.concretetype.clone(),
+    }
+}
+
+fn hlv_ir_type(hlv: &crate::flowspace::model::Hlvalue) -> majit_ir::value::Type {
+    match hlv_lltype(hlv).as_ref().map(crate::model::getkind) {
+        Some(crate::model::ConcreteType::Signed) => majit_ir::value::Type::Int,
+        Some(crate::model::ConcreteType::GcRef) => majit_ir::value::Type::Ref,
+        Some(crate::model::ConcreteType::Float) => majit_ir::value::Type::Float,
+        Some(crate::model::ConcreteType::Void) => majit_ir::value::Type::Void,
+        Some(crate::model::ConcreteType::Unknown) | None => majit_ir::value::Type::Ref,
+    }
+}
+
 fn opname_spine_defer_reason_in_graph(
     flow_graph: &crate::flowspace::model::FunctionGraph,
     callcontrol: &CallControl,
@@ -2136,23 +2159,8 @@ fn opname_spine_defer_reason_in_graph(
     use crate::flowspace::model::{ConstValue, Hlvalue};
     use crate::translator::rtyper::lltypesystem::lltype::{GcKind, LowLevelType};
 
-    let hlv_lltype = |hlv: &Hlvalue| -> Option<LowLevelType> {
-        match hlv {
-            Hlvalue::Variable(v) => v.concretetype(),
-            Hlvalue::Constant(c) => c.concretetype.clone(),
-        }
-    };
     let hlv_is_void =
         |hlv: &Hlvalue| -> bool { matches!(hlv_lltype(hlv), Some(LowLevelType::Void)) };
-    let hlv_ir_type = |hlv: &Hlvalue| -> majit_ir::value::Type {
-        match hlv_lltype(hlv).as_ref().map(crate::model::getkind) {
-            Some(crate::model::ConcreteType::Signed) => majit_ir::value::Type::Int,
-            Some(crate::model::ConcreteType::GcRef) => majit_ir::value::Type::Ref,
-            Some(crate::model::ConcreteType::Float) => majit_ir::value::Type::Float,
-            Some(crate::model::ConcreteType::Void) => majit_ir::value::Type::Void,
-            Some(crate::model::ConcreteType::Unknown) | None => majit_ir::value::Type::Ref,
-        }
-    };
     let has_unsupported_prebuilt_llptr = |hlv: &Hlvalue| -> bool {
         let Hlvalue::Constant(c) = hlv else {
             return false;
@@ -4258,6 +4266,44 @@ mod opname_spine_prejit_tests {
             0,
             "mismatched size must not adopt a cached SizeDescr's vtable"
         );
+    }
+
+    #[test]
+    fn opname_spine_checks_register_kinds_even_when_slot_counts_match() {
+        use crate::flowspace::model::{Block, FunctionGraph as FlowGraph, Hlvalue, Variable};
+        use crate::model::{ConcreteType, OpKind, ValueType};
+        use crate::translator::rtyper::lltypesystem::lltype::{GCREF, LowLevelType};
+
+        let cc = CallControl::new();
+        let mut legacy = crate::model::FunctionGraph::new("base");
+        legacy.return_type = Some("usize".into());
+        let arg = legacy.alloc_value_var_with_type(ConcreteType::GcRef);
+        legacy.push_op_with_result_var(
+            legacy.startblock,
+            OpKind::Input {
+                name: "array".into(),
+                ty: ValueType::Ref(None),
+                class_root: None,
+                param: None,
+            },
+            arg,
+        );
+        let ret = legacy.alloc_value_var_with_type(ConcreteType::Signed);
+        legacy.block_mut(legacy.returnblock).inputargs = vec![ret];
+
+        let check = |input, output| {
+            let arg = Variable::named("array");
+            arg.set_concretetype(Some(input));
+            let ret = Variable::named("base");
+            ret.set_concretetype(Some(output));
+            let start = Block::shared(vec![Hlvalue::Variable(arg)]);
+            let fg = FlowGraph::with_return_var("base", start, Hlvalue::Variable(ret));
+            super::subject_abi_or_const_input_defer_reason(&fg, &legacy, &cc)
+        };
+        let mismatch = Some("input_or_return_abi_mismatch");
+        assert_eq!(check(GCREF.clone(), LowLevelType::Signed), None);
+        assert_eq!(check(GCREF.clone(), GCREF.clone()), mismatch);
+        assert_eq!(check(LowLevelType::Signed, LowLevelType::Signed), mismatch);
     }
 
     #[test]
