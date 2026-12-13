@@ -63,6 +63,17 @@ CHARON_BODY_SHAPE_ARGS = ["--reconstruct-panic-calls", "--inline-anon-consts"]
 CHARON_CORE_INCLUDE = [
     "--include",
     "core::str::_::floor_char_boundary",
+    # `str::starts_with` / `ends_with` and the `Pattern` methods they call
+    # (`is_prefix_of` / `is_suffix_of`): looked-inside interpreter graphs
+    # call them (`importing.rs` `name.starts_with('_')`).
+    "--include",
+    "core::str::_::starts_with",
+    "--include",
+    "core::str::_::ends_with",
+    "--include",
+    "core::str::pattern::_::is_prefix_of",
+    "--include",
+    "core::str::pattern::_::is_suffix_of",
     "--include",
     "core::num::_::is_utf8_char_boundary",
     "--include",
