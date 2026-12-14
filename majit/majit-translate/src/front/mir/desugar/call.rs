@@ -10859,6 +10859,7 @@ impl<'a> Lowering<'a> {
                 first_arg_ty.as_ref(),
                 second_arg_ty.as_ref(),
                 second_arg_fn_decl,
+                second_arg_fn_item.as_deref(),
                 &call.dest.ty,
                 &result_var,
             )?

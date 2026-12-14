@@ -1670,6 +1670,7 @@ impl<'a> Lowering<'a> {
         recv_ty: Option<&TyRef>,
         env_ty: Option<&TyRef>,
         fn_item_decl: Option<&FunDecl>,
+        fn_item_segments: Option<&[String]>,
         dest_ty: &TyRef,
         result_var: &Variable,
     ) -> Result<Option<DiscCombinatorSite>, LowerError> {
@@ -1824,8 +1825,20 @@ impl<'a> Lowering<'a> {
                                 closure_env_call_once_owner(self.llbc.type_by_id(env_def_id)?);
                         }
                         None => {
+                            // A constructor is built, not called
+                            // (`fn_item_ctor`), so it keeps the harvest name;
+                            // any other item is named by the decoded
+                            // instantiation (`fn_item_segments_from_instantiation`,
+                            // `description.py` `FunctionDesc.cachedgraph` for a
+                            // generic item), as `recognize_result_map_err_site`
+                            // does. A miss declines rather than the
+                            // unspecialized harvest.
                             let fd = fn_item_decl?;
-                            let segments = fundecl_fn_item_segments(self.llbc, fd);
+                            let segments = if fd.is_adt_constructor() {
+                                fundecl_fn_item_segments(self.llbc, fd)
+                            } else {
+                                fn_item_segments?.to_vec()
+                            };
                             if segments.is_empty() {
                                 return None;
                             }

@@ -32101,6 +32101,327 @@ fn option_map_fn_item_lowers_to_discriminant_and_direct_call() {
     assert_eq!(called, 0, "Some is not a residual constructor call");
 }
 
+/// `opt.map(str::to_string)`: the Some arm names
+/// `FunctionDesc.cachedgraph` of the blanket ToString instantiation
+/// (`description.py` `specialize` / `getuniquegraph`), not the
+/// unregistered generic template `to_string`.
+fn option_map_to_string_fn_item_llbc() -> Llbc {
+    let str_ty = builtin_str_ty();
+    let str_ref = serde_json::json!({"Ref": ["Erased", str_ty.clone(), "Shared"]});
+    let string_ty = serde_json::json!({
+        "Adt": {
+            "id": 1,
+            "builtin": null,
+            "generics": {
+                "regions": [],
+                "types": [],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let opt_ty = option_adt_node(0, str_ref);
+    let dest_opt_ty = option_adt_node(0, string_ty.clone());
+    let type_var = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
+    let fn_def_generics = serde_json::json!({
+        "regions": [],
+        "types": [str_ty],
+        "const_generics": [],
+        "trait_refs": []
+    });
+    let fn_ty = serde_json::json!({
+        "FnDef": {
+            "kind": {"Fun": 2},
+            "generics": fn_def_generics.clone()
+        }
+    });
+    let to_string = serde_json::json!({
+        "def_id": 2,
+        "item_meta": {
+            "name": [
+                {"Ident": ["alloc", 0]},
+                {"Ident": ["string", 0]},
+                {"Impl": {"Trait": 0}},
+                {"Ident": ["to_string", 0]}
+            ],
+            "span": interior_span(),
+            "source_text": null,
+            "attr_info": {
+                "attributes": [],
+                "inline": null,
+                "rename": null,
+                "public": true
+            },
+            "is_local": false
+        },
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [{"Ref": ["Erased", type_var.clone(), "Shared"]}],
+            "output": string_ty
+        },
+        "generics": {
+            "types": [{"index": 0}],
+            "const_generics": [],
+            "trait_clauses": []
+        },
+        "body": "Opaque"
+    });
+    let string_decl = serde_json::json!({
+        "def_id": 1,
+        "item_meta": {
+            "name": [
+                {"Ident": ["alloc", 0]},
+                {"Ident": ["string", 0]},
+                {"Ident": ["String", 0]}
+            ],
+            "span": interior_span(),
+            "source_text": null,
+            "attr_info": {
+                "attributes": [],
+                "inline": null,
+                "rename": null,
+                "public": true
+            },
+            "is_local": false
+        },
+        "kind": {"Struct": []}
+    });
+    let trait_decl = serde_json::json!({
+        "def_id": 0,
+        "item_meta": {
+            "name": [
+                {"Ident": ["alloc", 0]},
+                {"Ident": ["string", 0]},
+                {"Ident": ["ToString", 0]}
+            ],
+            "span": interior_span(),
+            "source_text": null,
+            "attr_info": {
+                "attributes": [],
+                "inline": null,
+                "rename": null,
+                "public": true
+            },
+            "is_local": false
+        },
+        "methods": [{"skip_binder": {"name": "to_string"}}]
+    });
+    let trait_impl = serde_json::json!({
+        "def_id": 0,
+        "impl_trait": {
+            "id": 0,
+            "generics": {
+                "types": [type_var]
+            }
+        },
+        "methods": []
+    });
+    let map_decl = serde_json::json!({
+        "def_id": 1,
+        "item_meta": interior_meta(&["core", "option", "<Impl>", "map"], false),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [opt_ty.clone(), fn_ty.clone()],
+            "output": dest_opt_ty.clone()
+        },
+        "body": "Missing"
+    });
+    let caller = interior_caller(
+        "map_fn_item",
+        1,
+        vec![opt_ty.clone()],
+        dest_opt_ty.clone(),
+        vec![
+            interior_local(0, None, &dest_opt_ty),
+            interior_local(1, Some("opt"), &opt_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call(
+                    1,
+                    vec![
+                        interior_copy(interior_place(1, &opt_ty)),
+                        serde_json::json!({"Const": [{
+                            "FnDef": {
+                                "kind": {"Fun": 2},
+                                "generics": fn_def_generics
+                            }
+                        }, fn_ty]}),
+                    ],
+                    interior_place(0, &dest_opt_ty),
+                    2,
+                    1,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(vec![], interior_return()),
+        ],
+    );
+    llbc_with_types_traits(
+        "fixture",
+        vec![option_enum(0), string_decl],
+        vec![caller, map_decl, to_string],
+        vec![trait_decl],
+        vec![trait_impl],
+    )
+}
+
+#[test]
+fn option_map_generic_fn_item_calls_the_specialized_graph() {
+    let llbc = option_map_to_string_fn_item_llbc();
+    let to_string = llbc.fn_by_id(2).expect("ToString::to_string FunDecl");
+    let fn_def_generics = serde_json::json!({
+        "regions": [],
+        "types": [builtin_str_ty()],
+        "const_generics": [],
+        "trait_refs": []
+    });
+    assert!(
+        super::fun_decl_is_to_string(&llbc, to_string),
+        "impl_trait selects alloc::string::ToString"
+    );
+    assert!(
+        super::fun_decl_to_string_is_string_str(&llbc, to_string, &fn_def_generics),
+        "T = str is string-family; spec computes str(arg0)"
+    );
+    let program = crate::test_support::build_semantic_program_from_llbc(&llbc)
+        .expect("build semantic program for Option::map of string-family ToString");
+    let names: Vec<&str> = program.functions.iter().map(|f| f.name.as_str()).collect();
+    let spec = program
+        .functions
+        .iter()
+        .find(|f| f.name.starts_with("to_string__spec_"))
+        .unwrap_or_else(|| panic!("expected to_string__spec_ graph, functions={names:?}"));
+    let caller = program
+        .functions
+        .iter()
+        .find(|f| f.name == "map_fn_item")
+        .unwrap_or_else(|| panic!("expected map_fn_item, functions={names:?}"));
+    let ops = graph_ops(caller.graph());
+    let residual_template = ops.iter().any(|op| {
+        matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments.iter().any(|s| s.contains("<impl alloc::string::ToString"))
+                && segments.last().map(String::as_str) == Some("to_string")
+        )
+    });
+    assert!(
+        !residual_template,
+        "Some arm must not call the unspecialized to_string template; ops={ops:?}"
+    );
+    let spec_calls: Vec<_> = ops
+        .iter()
+        .filter(|op| {
+            matches!(
+                &op.kind,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } if segments
+                    .last()
+                    .is_some_and(|leaf| leaf.starts_with("to_string__spec_"))
+            )
+        })
+        .collect();
+    assert_eq!(
+        spec_calls.len(),
+        1,
+        "the Some arm calls to_string__spec_; ops={ops:?}"
+    );
+    let OpKind::Call {
+        target: CallTarget::FunctionPath { segments, .. },
+        args,
+        ..
+    } = &spec_calls[0].kind
+    else {
+        panic!("to_string__spec_ call");
+    };
+    assert_eq!(
+        segments.last().map(String::as_str),
+        Some(spec.name.as_str()),
+        "Some arm leaf is the registered spec function; segs={segments:?}"
+    );
+    assert_eq!(args.len(), 1, "the Some arm calls f(payload)");
+}
+
+/// `opt.map(Some)`: the function item is an ADT constructor
+/// (`src: "AdtConstructor"` → `constructor_fn_item_shape` →
+/// `emit_aggregate_value`). Combinator rewrite builds the variant;
+/// no residual `map` and no FunctionPath / fn-const names `Option::Some`.
+#[test]
+fn option_map_constructor_fn_item_builds_the_variant() {
+    let opt_ty = option_i64_ty();
+    let dest_opt_ty = option_adt_node(0, opt_ty.clone());
+    let type_var = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
+    let some_ctor = serde_json::json!({
+        "def_id": 2,
+        "item_meta": interior_meta(&["core", "option", "Option", "Some"], false),
+        "src": "AdtConstructor",
+        "generics": {
+            "types": [{"index": 0, "name": "T"}],
+            "trait_clauses": [],
+            "const_generics": []
+        },
+        "signature": {
+            "is_unsafe": true,
+            "inputs": [type_var.clone()],
+            "output": option_adt_node(0, type_var)
+        },
+        "body": "Opaque"
+    });
+    let llbc = option_map_typed_fn_item_llbc(opt_ty, dest_opt_ty, vec![option_enum(0)], some_ctor);
+    assert!(
+        llbc.fn_by_id(2).expect("Some FunDecl").is_adt_constructor(),
+        "Some is the ADT constructor function item"
+    );
+    let caller = lower_interior(&llbc, "map_fn_item");
+    let ops = graph_ops(&caller);
+    assert!(
+        !ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::Method { name, .. },
+                ..
+            } if name == "map"
+        ) || matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments.last().map(String::as_str) == Some("map")
+        )),
+        "caller must not keep a residual map call; ops={ops:?}"
+    );
+    let leftover_some = ops.iter().any(|op| match &op.kind {
+        OpKind::Call { target, .. } => {
+            let segs = crate::model::fn_const_segments(target).or(match target {
+                CallTarget::FunctionPath { segments, .. } => Some(segments.as_slice()),
+                _ => None,
+            });
+            segs.is_some_and(|segs| {
+                segs.last().map(String::as_str) == Some("Some")
+                    && segs.iter().any(|s| s == "Option")
+            })
+        }
+        _ => false,
+    });
+    assert!(
+        !leftover_some,
+        "Some arm must not name Option::Some as a FunctionPath or fn-const; ops={ops:?}"
+    );
+    let (built, called) = some_ctor_ops(&caller);
+    assert!(
+        built >= 1,
+        "Some arm builds the variant; built={built} dump={}",
+        caller.dump()
+    );
+    assert_eq!(called, 0, "Some is not a residual constructor call");
+}
+
 fn map_or_null_targets(graph: &FunctionGraph) -> Vec<String> {
     graph
         .blocks
