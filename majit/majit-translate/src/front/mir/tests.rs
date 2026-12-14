@@ -20962,6 +20962,79 @@ fn one_word_item_vec_std_calls_retarget_to_the_vec_helpers() {
 }
 
 #[test]
+fn vec_remove_lowers_as_pop_nonneg() {
+    use majit_ir::rvec::{VecItemKind, VecOp, vec_helper_path};
+    let generics = |types: Vec<serde_json::Value>| {
+        serde_json::json!({
+            "regions": [], "types": types, "const_generics": [], "trait_refs": []
+        })
+    };
+    let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
+    let obj_adt = serde_json::json!({"Adt": {"id": 1, "generics": generics(vec![])}});
+    let objptr = serde_json::json!({"RawPtr": [obj_adt, "Mut"]});
+    let vec_ty = serde_json::json!({
+        "Adt": {"id": 0, "generics": generics(vec![objptr.clone()])}
+    });
+    let named = |path: &[&str], def_id: u64| {
+        let name: Vec<serde_json::Value> = path
+            .iter()
+            .map(|s| serde_json::json!({"Ident": [s, 0]}))
+            .collect();
+        serde_json::json!({
+            "def_id": def_id,
+            "item_meta": {
+                "name": name,
+                "span": {"data": {
+                    "file_id": 0,
+                    "beg": {"line": 1, "col": 0},
+                    "end": {"line": 1, "col": 1}
+                }},
+                "source_text": null,
+                "attr_info": {
+                    "attributes": [], "inline": null, "rename": null, "public": true
+                },
+                "is_local": false
+            },
+            "kind": {"Struct": []}
+        })
+    };
+    let llbc = std_extern_call_fixture_with_types(
+        "vec_remove",
+        &["alloc", "vec", "<Impl>", "remove"],
+        &[vec_ty, usize_ty],
+        objptr,
+        vec![named(&["alloc", "vec", "Vec"], 0), named(&["Object"], 1)],
+    );
+    let graph =
+        crate::test_support::lower_function(&llbc, "vec_remove").expect("lower Vec::remove");
+    let expected: Vec<String> = vec_helper_path(VecOp::PopNonneg, VecItemKind::Ref)
+        .split("::")
+        .map(str::to_string)
+        .collect();
+    let ops = graph_ops(&graph);
+    assert!(
+        ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if *segments == expected
+        ) && op.result.is_some()),
+        "Vec::remove must call {expected:?} and bind the dest; ops={ops:?}"
+    );
+    assert!(
+        !ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments.last().map(String::as_str) == Some("remove")
+        )),
+        "Vec::remove must not remain as a residual; ops={ops:?}"
+    );
+}
+
+#[test]
 fn one_word_item_vec_set_len_writes_the_len_word() {
     let generics = |types: Vec<serde_json::Value>| {
         serde_json::json!({
