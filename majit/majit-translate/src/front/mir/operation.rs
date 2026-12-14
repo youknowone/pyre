@@ -7610,10 +7610,24 @@ impl<'a> Lowering<'a> {
                             // `setfield`). `&&[T]` is one pointer word
                             // (`symbolic.py` `get_size`); a body-local pair
                             // shadow does not change the dest.
-                            let dest_is_pair_field = ctor
+                            let dest_is_pair_field = ctor.fields.get(i).is_some_and(|field| {
+                                field.pair_slice || field.fat_struct || field.dyn_fat
+                            });
+                            // A zero word into F1 / window / pair-slice
+                            // storage is both words zero
+                            // (`emit_resolved_adt_field_write`
+                            // `link_arg_is_zero_word`). `owner_to_window`
+                            // of that integer is not an owner.
+                            if ctor
                                 .fields
                                 .get(i)
-                                .is_some_and(|field| field.pair_slice || field.dyn_fat);
+                                .is_some_and(AggregateField::stores_ptr_len_pair)
+                                && const_operand_is_zero(&op, self.llbc)
+                            {
+                                arg_vars.push(self.resolve_operand(mir_bb, op)?);
+                                pair_lens.push(None);
+                                continue;
+                            }
                             let src_is_nested_slice_ref = operand_tyref(&op).is_some_and(|ty| {
                                 tyref_ref_to_pair_slice_item_kind(ty, self.llbc).is_some()
                             });
@@ -12898,6 +12912,14 @@ impl<'a> Lowering<'a> {
         if dyn_vtable {
             field = field.with_vec_part(crate::model::VecFieldPart::FatVtable);
         }
+        let f1_field = field.vec_part.is_none()
+            && (tyref_is_f1_fat_field(&field_ty, self.llbc)
+                || tyref_is_f1_fat_field(&place_ty, self.llbc));
+        if f1_field {
+            // `rtuple.py` `TupleRepr.getitem_internal`: the data word of
+            // `two_word_fat_struct`, never the STRUCT as one value.
+            field = field.with_vec_part(crate::model::VecFieldPart::FatData);
+        }
         let field_base = base.clone();
         let field_name_for_ann = field.name.clone();
         self.graph.block_mut(bb_id).operations.push(SpaceOperation {
@@ -12935,7 +12957,8 @@ impl<'a> Lowering<'a> {
         );
         stamp_cell_pointer(&res, &place_ty, self.llbc);
         stamp_cell_pointer(&res, &field_ty, self.llbc);
-        if tyref_is_inline_fat_ptr(&field_ty, self.llbc)
+        if f1_field
+            || tyref_is_inline_fat_ptr(&field_ty, self.llbc)
             || tyref_is_inline_fat_ptr(&place_ty, self.llbc)
             || tyref_is_u8_window(&field_ty, self.llbc)
             || tyref_is_u8_window(&place_ty, self.llbc)
@@ -13384,6 +13407,40 @@ impl<'a> Lowering<'a> {
         } else {
             (value, ty)
         };
+        if field.vec_part.is_none()
+            && tyref_is_f1_fat_field(dest_ty, self.llbc)
+            && !tyref_is_option_of_w1_str(dest_ty, self.llbc)
+        {
+            let mut field = field;
+            let data_ty = if tyref_is_u8_window_field(dest_ty, self.llbc) {
+                field = field.with_owner_declared_gc(Some(false));
+                ValueType::Unsigned
+            } else {
+                fat_part_value_type(crate::model::VecFieldPart::FatData, field.owner_declared_gc)
+            };
+            let len = match &value {
+                LinkArg::Value(var) => self
+                    .fat_component(bb_id, var, crate::model::VecFieldPart::FatLen)
+                    .map(LinkArg::Value)
+                    .unwrap_or_else(zero_len_link_arg),
+                _ => zero_len_link_arg(),
+            };
+            let len = if link_arg_is_zero_word(&value) {
+                zero_len_link_arg()
+            } else {
+                len
+            };
+            emit_fat_data_len_field_writes(
+                &mut self.graph,
+                bb_id,
+                base,
+                field,
+                value,
+                len,
+                data_ty,
+            );
+            return Ok(());
+        }
         self.graph.block_mut(bb_id).operations.push(SpaceOperation {
             result: None,
             kind: OpKind::FieldWrite {
@@ -16527,6 +16584,15 @@ impl<'a> Lowering<'a> {
                     .map(|(name, field_ty, _)| (name.clone(), field_ty.clone()))
                     .unwrap_or_else(|| (format!("__pos_{i}"), String::new()));
                 let declared_ty = field_rows.get(i).and_then(|(_, _, ty)| ty.as_ref());
+                // `FieldDecl.ty` may still be a TypeVar (`Result<T>::Ok`
+                // `__pos_0: T`). Window / pair_slice / F1 classify the
+                // substituted dest place. A Tuple builtin has no field
+                // TyRef; `tyref_tuple_element` is that place. Other flags
+                // (`tagged_raw_option`) keep the unresolved row so a
+                // Tuple of `Option<*mut T>` stays one word.
+                let field_place_ty = declared_ty
+                    .map(|ty| tyref_subst_bound_typevar(ty, dest_ty, self.llbc))
+                    .or_else(|| tyref_tuple_element(dest_ty, i, self.llbc));
                 // `_names_without_voids()` (`lltype.py`) /
                 // `heaptracker.py get_fielddescr_index_in`: a
                 // zero-sized field occupies no storage and gets no slot,
@@ -16569,6 +16635,45 @@ impl<'a> Lowering<'a> {
                     declared_ty.and_then(|ty| self.harvested_llptr_kind(field_owner, ty));
                 let list_store_root =
                     self.list_row_typed_items_store_root(field_owner, &name, declared_ty);
+                // `tyref_to_ast_string` peels every `Ref` (`&&[T]` →
+                // `[T]`). Spelling of that referent is the F1/window
+                // field only when the TyRef itself is not already a
+                // pointer wrapper (`symbolic.py` `get_size`).
+                let spelling_of_peeled_referent = !field_place_ty
+                    .as_ref()
+                    .is_some_and(|ty| tyref_is_ref_or_raw_ptr(ty, self.llbc));
+                let window = field_place_ty
+                    .as_ref()
+                    .is_some_and(|ty| tyref_is_u8_window_field(ty, self.llbc))
+                    || (spelling_of_peeled_referent
+                        && (majit_ir::descr::is_shared_u8_slice_spelling(&field_ty)
+                            || majit_ir::descr::is_option_of_u8_window_spelling(&field_ty)
+                            || crate::fat_ptr_layout::spelling_is_peeled_u8_window(&field_ty)));
+                // Harvested pair-slice is two one-word rows (`{field}`
+                // and `{field}.len`). F1 `two_word_fat_struct` is
+                // `FatData` / `FatLen` of the same name (`rtuple.py`
+                // `TupleRepr.getitem_internal`). `Option<&str>` interned
+                // as `Ptr(STR)` is one word (`tyref_is_option_of_w1_str`).
+                let option_of_w1_str = field_place_ty
+                    .as_ref()
+                    .is_some_and(|ty| tyref_is_option_of_w1_str(ty, self.llbc));
+                let pair_slice = !window
+                    && !option_of_w1_str
+                    && (field_place_ty
+                        .as_ref()
+                        .is_some_and(|ty| tyref_pair_field_kind(ty, self.llbc).is_some())
+                        || (spelling_of_peeled_referent
+                            && spelling_pair_field_kind(&field_ty).is_some()
+                            && !peeled_slice_item_is_object_pointer(&field_ty)));
+                let fat_struct = !window
+                    && !option_of_w1_str
+                    && !pair_slice
+                    && (field_place_ty
+                        .as_ref()
+                        .is_some_and(|ty| tyref_is_f1_fat_field(ty, self.llbc))
+                        || (spelling_of_peeled_referent
+                            && crate::fat_ptr_layout::spelling_is_f1_item_ops(&field_ty)
+                            && !peeled_slice_item_is_object_pointer(&field_ty)));
                 AggregateField {
                     name,
                     void,
@@ -16581,13 +16686,11 @@ impl<'a> Lowering<'a> {
                             .or_else(|| self.error_carrier_inner_class_root(dest_ty))
                             .or_else(|| self.typed_ref_field_narrow_root(declared_ty))
                     },
-                    window: declared_ty.is_some_and(|ty| tyref_is_u8_window(ty, self.llbc))
-                        || majit_ir::descr::is_shared_u8_slice_spelling(&field_ty)
-                        || majit_ir::descr::is_option_of_u8_window_spelling(&field_ty),
+                    window,
                     dyn_fat: declared_ty.is_some_and(|ty| tyref_is_fat_dyn(ty, self.llbc))
                         || crate::fat_ptr_layout::spelling_is_dyn_fat_ptr(&field_ty),
-                    pair_slice: declared_ty
-                        .is_some_and(|ty| tyref_pair_field_kind(ty, self.llbc).is_some()),
+                    pair_slice,
+                    fat_struct,
                     tagged_raw_option: declared_ty
                         .is_some_and(|ty| tyref_is_charon_tagged_option_of_raw_ptr(ty, self.llbc)),
                     raw_u8: declared_ty.is_some_and(|ty| tyref_is_raw_u8_ptr(ty, self.llbc))
@@ -16966,9 +17069,10 @@ impl<'a> Lowering<'a> {
                 // Instantiated field type (`collect_by_value_struct_leaves`
                 // `substitute_spill_typevars`): `_names_without_voids` sees
                 // a user ZST via `tyref_is_void_zst`, not the type-var `T`.
-                let owner_node = dest_ty
-                    .and_then(|ty| tyref_node(ty, self.llbc))
-                    .and_then(|n| strip_ty_wrappers(n, self.llbc));
+                // Same dest/head owner as the Struct arm: `inst_adt`
+                // wrapped as `{Adt: …}` so a TypeVar field sees the
+                // concrete args even when `dest_ty`'s node is a bare id.
+                let subst_owner = inst_adt.map(|h| serde_json::json!({ "Adt": h.clone() }));
                 let field_rows: Vec<(String, String, Option<TyRef>)> = v
                     .fields
                     .iter()
@@ -16987,7 +17091,8 @@ impl<'a> Lowering<'a> {
                                 self.tombstoned_leaves,
                             )
                         };
-                        let declared_ty = owner_node
+                        let declared_ty = subst_owner
+                            .as_ref()
                             .and_then(|owner| substitute_spill_typevars(&f.ty, owner, self.llbc))
                             .unwrap_or_else(|| clone_tyref(&f.ty));
                         (

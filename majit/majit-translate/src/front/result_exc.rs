@@ -113,10 +113,11 @@ use majit_charon_reader::Llbc;
 use majit_charon_reader::ullbc::TyRef;
 
 use crate::flowspace::model::{ConstValue, Constant, HostObject, Variable};
+use crate::front::mir::link_arg_is_zero_word;
 use crate::front::option_variant::emit_narrow;
 use crate::model::{
     BlockId, CallFuncPtr, CallTarget, ConcreteType, ExitCase, ExitSwitch, FieldDescriptor,
-    FunctionGraph, Link, LinkArg, OpKind, SpaceOperation, ValueType,
+    FunctionGraph, Link, LinkArg, OpKind, SpaceOperation, ValueType, VecFieldPart,
 };
 
 /// Resolve the JSON body behind a generics slot — `{"Deduplicated":
@@ -3738,8 +3739,12 @@ fn lower_result_exc_returns_inner(
         };
         // Payload FieldWrite (__pos_0).  Required except for the `Ok`
         // shell of a `Result<(), E>` callee, whose Void payload has no
-        // field and so no write.
+        // field and so no write. An F1 payload is `FatData` then
+        // `FatLen` of the same field (`rtuple.py` `rtype_getitem` of
+        // `two_word_fat_struct`); those two writes are one payload.
         let mut fieldwrite_idx: Option<(usize, Variable)> = None;
+        let mut payload_zero = false;
+        let mut payload_write_indices: Vec<usize> = Vec::new();
         let mut discriminant_write_idx: Option<usize> = None;
         for (i, op) in graph.blocks[bi]
             .operations
@@ -3771,7 +3776,19 @@ fn lower_result_exc_returns_inner(
                     discriminant_write_idx = Some(i);
                     continue;
                 }
-                if field.name != "__pos_0" || fieldwrite_idx.is_some() {
+                if field.name != "__pos_0" {
+                    return Err(format!(
+                        "{}: block {bi} Result ctor with unexpected FieldWrite \
+                         {} — only __discriminant and a __pos_0 payload \
+                         are supported",
+                        graph.name, field.name
+                    ));
+                }
+                payload_write_indices.push(i);
+                if field.vec_part == Some(VecFieldPart::FatLen) {
+                    continue;
+                }
+                if fieldwrite_idx.is_some() || payload_zero {
                     return Err(format!(
                         "{}: block {bi} Result ctor with unexpected FieldWrite \
                          {} — only __discriminant and a single __pos_0 payload \
@@ -3782,20 +3799,28 @@ fn lower_result_exc_returns_inner(
                 // The `__pos_0` payload flows on to the raise /
                 // forwarding exit as an SSA operand, so an
                 // exception-carrying Result writes the ref-kind evalue
-                // `Variable`.  Since the int-kind `FieldWrite` widening
-                // (`LinkArg::Value`→`LinkArg::Const`) a payload write may
-                // instead carry an inline constant; that is never the
+                // `Variable`.  An F1 empty-slice Ok stores Const 0 in
+                // both words (`link_arg_is_zero_word`); that is still
+                // one payload. A non-zero inline constant is never the
                 // exception-bridge shape (a const evalue cannot reach
                 // `to_exc_object`), so skip the rewrite rather than panic.
-                let Some(payload_var) = value.as_variable() else {
-                    return Err(format!(
-                        "{}: block {bi} Result __pos_0 payload write stores an \
-                         inline constant, not the evalue Variable threaded to \
-                         to_exc_object — not an exception-carrying Result shape",
-                        graph.name
-                    ));
-                };
-                fieldwrite_idx = Some((i, payload_var.clone()));
+                match value.as_variable() {
+                    Some(payload_var) => {
+                        fieldwrite_idx = Some((i, payload_var.clone()));
+                    }
+                    None if link_arg_is_zero_word(value) => {
+                        payload_zero = true;
+                        fieldwrite_idx = None;
+                    }
+                    None => {
+                        return Err(format!(
+                            "{}: block {bi} Result __pos_0 payload write stores an \
+                             inline constant, not the evalue Variable threaded to \
+                             to_exc_object — not an exception-carrying Result shape",
+                            graph.name
+                        ));
+                    }
+                }
             }
         }
         let (fw_idx, payload) = match fieldwrite_idx {
@@ -3820,6 +3845,12 @@ fn lower_result_exc_returns_inner(
                 None,
                 graph.alloc_value_var_with_type(crate::model::ConcreteType::Void),
             ),
+            None if payload_zero && !is_err => {
+                let payload = graph
+                    .push_op_var(crate::model::BlockId(bi), OpKind::ConstInt(0), true)
+                    .expect("empty-slice Ok ConstInt");
+                (payload_write_indices.first().copied(), payload)
+            }
             None if !is_err => {
                 return Err(format!(
                     "{}: block {bi} payload-bearing Result Ok ctor `{ctor_target}` \
@@ -3848,7 +3879,7 @@ fn lower_result_exc_returns_inner(
         // → `set_goto`), so multiple forwarding slots lower soundly.
         let consumers = count_var_uses(graph, &ctor_var);
         let expected_op_uses =
-            usize::from(fw_idx.is_some()) + usize::from(discriminant_write_idx.is_some());
+            payload_write_indices.len() + usize::from(discriminant_write_idx.is_some());
         let well_formed_return = consumers.op_uses == expected_op_uses && consumers.link_uses >= 1;
         // The shell must flow out through this block's single
         // unconditional exit.  A conditional exit is acceptable only when
@@ -4036,6 +4067,7 @@ fn lower_result_exc_returns_inner(
         // built in this block, then delete it before the Result shell.
         let mut ctor_idx = ctor_idx;
         let mut fw_idx = fw_idx;
+        let mut payload_write_indices = payload_write_indices;
         let mut discriminant_write_idx = discriminant_write_idx;
         let mut raised = payload.clone();
         let mut raised_class = None;
@@ -4048,6 +4080,9 @@ fn lower_result_exc_returns_inner(
                 let deleted = loc.indices.clone();
                 ctor_idx = shift_index_after_deletes(ctor_idx, &deleted);
                 fw_idx = fw_idx.map(|idx| shift_index_after_deletes(idx, &deleted));
+                for idx in &mut payload_write_indices {
+                    *idx = shift_index_after_deletes(*idx, &deleted);
+                }
                 discriminant_write_idx =
                     discriminant_write_idx.map(|idx| shift_index_after_deletes(idx, &deleted));
             }
@@ -4065,7 +4100,12 @@ fn lower_result_exc_returns_inner(
             match fw_idx {
                 Some(fw_idx) => {
                     debug_assert!(fw_idx > ctor_idx);
-                    remove.extend([ctor_idx, fw_idx]);
+                    remove.push(ctor_idx);
+                    if payload_write_indices.is_empty() {
+                        remove.push(fw_idx);
+                    } else {
+                        remove.extend(payload_write_indices.iter().copied());
+                    }
                 }
                 None => {
                     ops[ctor_idx] = SpaceOperation {
@@ -17035,10 +17075,25 @@ fn push_shell_ctor(
         .expect("Result ctor must produce a value")
 }
 
+/// `T` of `Result<T,E>::Ok` or `E` of `Result<T,E>::Err` from the
+/// instantiation suffix `catch_and_rewrap` keys (`<&[u8],PyError>`).
+fn result_suffix_payload_spelling<'a>(suffix: &'a str, variant: &str) -> Option<&'a str> {
+    let inner = suffix.trim().strip_prefix('<')?.strip_suffix('>')?;
+    let args = crate::front::mir::split_top_level_type_args(inner);
+    match variant {
+        "Ok" => args.first().copied(),
+        "Err" => args.get(1).copied(),
+        _ => None,
+    }
+}
+
 /// Emit `shell = Result::<variant>(); shell.__pos_0 = payload` into
 /// `block`, mirroring the front lowering's Aggregate shape
 /// (`front/mir.rs` `Rvalue::Aggregate`: niladic transparent ctor + one
-/// FieldWrite per operand, `result: None` on the write).
+/// FieldWrite per operand, `result: None` on the write). An F1 payload
+/// is `FatData` then `FatLen` of `__pos_0` (`rtuple.py` `rtype_getitem`
+/// of `two_word_fat_struct`). The one-word call result is the data
+/// word; length is 0 until the callee returns the pair.
 pub(crate) fn build_shell(
     graph: &mut FunctionGraph,
     block: crate::model::BlockId,
@@ -17051,31 +17106,62 @@ pub(crate) fn build_shell(
     use crate::model::FieldDescriptor;
     let owner = format!("core::result::Result{suffix}::{variant}");
     let shell = push_shell_ctor(graph, block, variant, suffix);
-    graph.blocks[block.0]
-        .operations
-        .push(crate::model::SpaceOperation {
-            result: None,
-            kind: OpKind::FieldWrite {
-                base: shell.clone(),
-                field: FieldDescriptor {
-                    name: "__pos_0".to_string(),
-                    owner_root: Some(owner.clone()),
-                    owner_id: variant_id.or_else(|| {
-                        crate::front::option_variant::struct_id_from_enum_owner_spelling(&owner)
-                    }),
-                    base_is_deref: None,
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
+    let field = FieldDescriptor {
+        name: "__pos_0".to_string(),
+        owner_root: Some(owner.clone()),
+        owner_id: variant_id
+            .or_else(|| crate::front::option_variant::struct_id_from_enum_owner_spelling(&owner)),
+        base_is_deref: None,
+        taken_by_address: false,
+        inline_vec: false,
+        vec_part: None,
+        owner_declared_gc: None,
+        owner_typeptr_hint: false,
+        host_index: None,
+        scalar_word: None,
+    };
+    let f1 = result_suffix_payload_spelling(suffix, variant)
+        .is_some_and(crate::fat_ptr_layout::spelling_is_f1_item_ops);
+    if f1 {
+        graph.blocks[block.0]
+            .operations
+            .push(crate::model::SpaceOperation {
+                result: None,
+                kind: OpKind::FieldWrite {
+                    base: shell.clone(),
+                    field: field
+                        .clone()
+                        .with_vec_part(crate::model::VecFieldPart::FatData),
+                    value: crate::model::LinkArg::Value(payload),
+                    ty: payload_ty,
                 },
-                value: crate::model::LinkArg::Value(payload),
-                ty: payload_ty,
-            },
-        });
+            });
+        graph.blocks[block.0]
+            .operations
+            .push(crate::model::SpaceOperation {
+                result: None,
+                kind: OpKind::FieldWrite {
+                    base: shell.clone(),
+                    field: field.with_vec_part(crate::model::VecFieldPart::FatLen),
+                    value: crate::model::LinkArg::Const(crate::flowspace::model::Constant::new(
+                        crate::flowspace::model::ConstValue::Int(0),
+                    )),
+                    ty: ValueType::Int,
+                },
+            });
+    } else {
+        graph.blocks[block.0]
+            .operations
+            .push(crate::model::SpaceOperation {
+                result: None,
+                kind: OpKind::FieldWrite {
+                    base: shell.clone(),
+                    field,
+                    value: crate::model::LinkArg::Value(payload),
+                    ty: payload_ty,
+                },
+            });
+    }
     shell
 }
 
@@ -24865,6 +24951,149 @@ mod rebuilt_shell_collapse_tests {
         assert!(
             shell_ctors(&graph) >= 1,
             "a non-match consumer keeps the rebuilt shells"
+        );
+    }
+
+    /// `Result<&[u8], PyError>::Ok` rebuilt after a result_exc call
+    /// (`__length_hint__` `match readbuf(...)`) stores FatData then
+    /// FatLen of `__pos_0`, not one two-word FLAG_STRUCT write
+    /// (`rtuple.py` `rtype_getitem` of `two_word_fat_struct`).
+    #[test]
+    fn catch_and_rewrap_f1_ok_payload_is_fat_data_and_len() {
+        let mut graph = FunctionGraph::new("rewrap_f1_ok");
+        let a = graph.startblock;
+        let r = graph
+            .push_op_var(
+                a,
+                OpKind::Call {
+                    target: CallTarget::function_path(["callee"]),
+                    args: Vec::new(),
+                    result_ty: ValueType::Int,
+                },
+                true,
+            )
+            .expect("call");
+        let (tail, _) = graph.create_block_with_arg_vars(1);
+        graph.set_return(tail, None);
+        graph.set_goto(a, tail, vec![r.clone()]);
+        catch_and_rewrap(
+            &mut graph,
+            a.0,
+            &r,
+            "<&[u8],PyError>",
+            &ValueType::Int,
+            None,
+            None,
+        )
+        .expect("rewrap");
+        let ok_parts: Vec<_> = graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .filter_map(|op| match &op.kind {
+                OpKind::FieldWrite { field, .. }
+                    if field.name == "__pos_0"
+                        && field
+                            .owner_root
+                            .as_deref()
+                            .is_some_and(|owner| owner.ends_with("::Ok")) =>
+                {
+                    Some(field.vec_part)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            ok_parts.as_slice(),
+            [
+                Some(crate::model::VecFieldPart::FatData),
+                Some(crate::model::VecFieldPart::FatLen)
+            ],
+            "Ok F1 payload is FatData then FatLen; graph={}",
+            graph.dump()
+        );
+        let err_whole = graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .any(|op| {
+                matches!(&op.kind, OpKind::FieldWrite { field, .. } if field.name == "__pos_0"
+                && field.vec_part.is_none()
+                && field.owner_root.as_deref().is_some_and(|owner| owner.ends_with("::Ok")))
+            });
+        assert!(
+            !err_whole,
+            "Ok F1 payload is not one two-word FieldWrite; graph={}",
+            graph.dump()
+        );
+    }
+
+    /// `Result<i64, PyError>::Ok` stays one `__pos_0` word.
+    #[test]
+    fn build_shell_i64_ok_is_one_word() {
+        let mut graph = FunctionGraph::new("build_shell_i64");
+        let a = graph.startblock;
+        let payload = graph
+            .push_op_var(a, OpKind::ConstInt(0), true)
+            .expect("payload");
+        let _shell = build_shell(
+            &mut graph,
+            a,
+            "Ok",
+            payload,
+            ValueType::Int,
+            "<i64,PyError>",
+            None,
+        );
+        let parts: Vec<_> = graph.blocks[a.0]
+            .operations
+            .iter()
+            .filter_map(|op| match &op.kind {
+                OpKind::FieldWrite { field, .. } if field.name == "__pos_0" => Some(field.vec_part),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            parts.as_slice(),
+            [None],
+            "i64 Ok payload is one FieldWrite; graph={}",
+            graph.dump()
+        );
+    }
+
+    /// Direct `build_shell` of `Result<&[u8], PyError>::Ok`.
+    #[test]
+    fn build_shell_f1_ok_is_fat_data_and_len() {
+        let mut graph = FunctionGraph::new("build_shell_f1");
+        let a = graph.startblock;
+        let payload = graph
+            .push_op_var(a, OpKind::ConstInt(0), true)
+            .expect("payload");
+        let _shell = build_shell(
+            &mut graph,
+            a,
+            "Ok",
+            payload,
+            ValueType::Int,
+            "<&[u8],PyError>",
+            None,
+        );
+        let parts: Vec<_> = graph.blocks[a.0]
+            .operations
+            .iter()
+            .filter_map(|op| match &op.kind {
+                OpKind::FieldWrite { field, .. } if field.name == "__pos_0" => Some(field.vec_part),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            parts.as_slice(),
+            [
+                Some(crate::model::VecFieldPart::FatData),
+                Some(crate::model::VecFieldPart::FatLen)
+            ],
+            "F1 Ok payload is FatData then FatLen; graph={}",
+            graph.dump()
         );
     }
 

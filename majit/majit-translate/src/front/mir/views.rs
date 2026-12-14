@@ -1,6 +1,7 @@
 //! Low-level list/str views (pair/window/str-view/list-view; `rlist.py` / `rstr.py` reprs).
 
 use super::*;
+use crate::fat_ptr_layout::{f1_slice_item, object_pointer_item_spelling};
 
 /// Transfer of a whole-owner fact for one `&mut [u8]` slot local.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1732,12 +1733,19 @@ impl<'a> Lowering<'a> {
             && tyref_ref_to_pair_slice_item_kind(&place.ty, self.llbc).is_none()
             && !tyref_is_fat_dyn(&place.ty, self.llbc)
             && tyref_u8_array_slice_n(&place.ty, self.llbc).is_none()
+            && !(tyref_is_f1_fat_field(&place.ty, self.llbc)
+                && !tyref_is_u8_window(&place.ty, self.llbc)
+                && !tyref_is_mut_u8_slice(&place.ty, self.llbc))
         {
             return Ok(None);
         }
         match self.pair_place_parts(mir_bb, place)? {
             Some(parts) => Ok(Some(parts)),
-            None if tyref_is_fat_dyn(&place.ty, self.llbc) => Ok(None),
+            None if tyref_is_fat_dyn(&place.ty, self.llbc)
+                || tyref_is_f1_fat_field(&place.ty, self.llbc) =>
+            {
+                Ok(None)
+            }
             None => Err(LowerError::Unsupported(format!(
                 "bb{mir_bb}: pair slice read through a projection"
             ))),
@@ -1773,8 +1781,8 @@ impl<'a> Lowering<'a> {
 
     /// `(ptr, len)` of a place holding a pair slice: a pair local, a
     /// dereference of a reference to one, or an aggregate field that stores
-    /// the two words (its pointer under the field's name, its length under
-    /// [`pair_len_field_name`]).  `None` for any other place.
+    /// the two words (`FatData` / `FatLen` of the same field). `None` for
+    /// any other place.
     pub(in crate::front::mir) fn pair_place_parts(
         &mut self,
         mir_bb: usize,
@@ -1908,6 +1916,17 @@ impl<'a> Lowering<'a> {
             {
                 self.dyn_fat_field_parts(mir_bb, place)
             }
+            // F1 fat field that is not a pair-slice / window / dyn place:
+            // `Box<[T]>`, `Option<&str>`. `{data, len}` of the same field
+            // (`rtuple.py` `TupleRepr.getitem_internal`).
+            PlaceKind::Projection(_, ProjectionElem::Tagged(v))
+                if v.get("Field").is_some()
+                    && tyref_is_f1_fat_field(&place.ty, self.llbc)
+                    && !tyref_is_u8_window(&place.ty, self.llbc)
+                    && !tyref_is_mut_u8_slice(&place.ty, self.llbc) =>
+            {
+                self.f1_fat_field_parts(mir_bb, place)
+            }
             _ if (tyref_is_u8_window(&place.ty, self.llbc)
                 || tyref_is_mut_u8_slice(&place.ty, self.llbc))
                 && !matches!(place.kind, PlaceKind::Local(_)) =>
@@ -1920,52 +1939,108 @@ impl<'a> Lowering<'a> {
     }
 
     /// The two words of the pair slice aggregate field `place`: the field
-    /// read the projection lowers to, retyped to the pointer word, and the
-    /// same read of the length word.
+    /// read the projection lowers to becomes `FatData`, and the length is
+    /// the harvested `{field}.len` row (`pair_len_field_name`).
+    /// `rtuple.py` `TupleRepr.getitem_internal` / `rtype_getitem` emits
+    /// one `getfield` per item of `two_word_fat_struct`.
     pub(in crate::front::mir) fn pair_field_parts(
         &mut self,
         mir_bb: usize,
         place: &Place,
     ) -> Result<Option<(Variable, Variable)>, LowerError> {
+        self.split_f1_field_read(mir_bb, place, ValueType::Unsigned)
+    }
+
+    /// `{data, len}` of an F1 fat field (`Box<[T]>`, `Option<&str>`, …).
+    /// Data uses the fat-part bank (`fat_part_value_type`); length is Int.
+    pub(in crate::front::mir) fn f1_fat_field_parts(
+        &mut self,
+        mir_bb: usize,
+        place: &Place,
+    ) -> Result<Option<(Variable, Variable)>, LowerError> {
+        self.split_f1_field_read(mir_bb, place, ValueType::Int)
+    }
+
+    fn split_f1_field_read(
+        &mut self,
+        mir_bb: usize,
+        place: &Place,
+        pair_data_ty: ValueType,
+    ) -> Result<Option<(Variable, Variable)>, LowerError> {
         let bb_id = self.emit_bb(mir_bb);
-        let ptr = self.resolve_place_as(mir_bb, place.clone(), true, true, true)?;
-        let block = self.graph.block_mut(bb_id);
-        let Some(SpaceOperation {
-            result: Some(result),
-            kind: OpKind::FieldRead {
-                base, field, pure, ..
-            },
-        }) = block.operations.last_mut()
-        else {
-            return Ok(None);
+        let data = self.resolve_place_as(mir_bb, place.clone(), true, true, true)?;
+        let (base, mut field, pure) = {
+            let block = self.graph.block_mut(bb_id);
+            let Some(SpaceOperation {
+                result: Some(result),
+                kind:
+                    OpKind::FieldRead {
+                        base, field, pure, ..
+                    },
+            }) = block.operations.last_mut()
+            else {
+                return Ok(None);
+            };
+            if *result != data {
+                return Ok(None);
+            }
+            (base.clone(), field.clone(), *pure)
         };
-        if *result != ptr {
-            return Ok(None);
-        }
-        let len_read = OpKind::FieldRead {
-            base: base.clone(),
-            field: FieldDescriptor {
-                name: pair_len_field_name(&field.name),
-                ..field.clone()
-            },
-            ty: ValueType::Unsigned,
-            pure: *pure,
+        field = field.with_vec_part(crate::model::VecFieldPart::FatData);
+        field.inline_vec = false;
+        let data_ty = if matches!(pair_data_ty, ValueType::Unsigned) {
+            ValueType::Unsigned
+        } else {
+            fat_part_value_type(crate::model::VecFieldPart::FatData, field.owner_declared_gc)
         };
+        FunctionGraph::set_concretetype_of_inline(&data, fat_part_concretetype(&data_ty));
         if let Some(SpaceOperation {
-            kind: OpKind::FieldRead { ty, .. },
+            kind:
+                OpKind::FieldRead {
+                    field: last_field,
+                    ty,
+                    ..
+                },
             ..
-        }) = block.operations.last_mut()
+        }) = self.graph.block_mut(bb_id).operations.last_mut()
         {
-            *ty = ValueType::Unsigned;
+            *last_field = field.clone();
+            *ty = data_ty;
         }
+        // Pair-slice harvest is two one-word rows (`register_ref_enum_instantiation_rows`):
+        // `{field}` and `{field}.len`. `FatLen` of `{field}` would add
+        // `two_word_fat_struct` len_offset onto the pointer word.
+        // Window / Box / Option<&str> keep `FatLen` of the same name
+        // (`fielddescrof` suffixes `.len` inside the two-word field).
+        let (len_field, len_ty) = if matches!(pair_data_ty, ValueType::Unsigned) {
+            let mut len_field = field.clone();
+            len_field.name = pair_len_field_name(&field.name);
+            len_field.vec_part = None;
+            len_field.inline_vec = false;
+            (len_field, ValueType::Int)
+        } else {
+            let mut len_field = field.with_vec_part(crate::model::VecFieldPart::FatLen);
+            len_field.inline_vec = false;
+            let len_ty = fat_part_value_type(
+                crate::model::VecFieldPart::FatLen,
+                len_field.owner_declared_gc,
+            );
+            (len_field, len_ty)
+        };
         let len = self
             .graph
-            .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+            .alloc_value_var_with_type(fat_part_concretetype(&len_ty));
+        FunctionGraph::set_concretetype_of_inline(&len, fat_part_concretetype(&len_ty));
         self.graph.block_mut(bb_id).operations.push(SpaceOperation {
             result: Some(len.clone()),
-            kind: len_read,
+            kind: OpKind::FieldRead {
+                base,
+                field: len_field,
+                ty: len_ty,
+                pure,
+            },
         });
-        Ok(Some((ptr, len)))
+        Ok(Some((data, len)))
     }
 
     /// `(ptr, len)` of tuple item `idx`: the item is a nested 2-tuple,
@@ -3496,6 +3571,9 @@ impl<'a> Lowering<'a> {
                 {
                     self.pair_place_parts(mir_bb, inner)?
                 }
+                _ if tyref_is_f1_fat_field(&place.ty, self.llbc) => {
+                    self.pair_place_parts(mir_bb, place)?
+                }
                 _ => None,
             },
             Rvalue::UnaryOp(cast, Operand::Copy(src) | Operand::Move(src))
@@ -4052,6 +4130,44 @@ impl<'a> Lowering<'a> {
                 }
                 _ if tyref_is_fat_dyn(&place.ty, self.llbc) => self.pair_place_parts(mir_bb, place),
                 _ => Ok(None),
+            },
+            _ => Ok(None),
+        }
+    }
+
+    /// `(ptr, len)` of an F1 fat value stored into a field. Window dests
+    /// already take [`Self::emit_window_field_write`]; this covers `Box<[T]>`,
+    /// `Option<&str>`, and a pair slice that is not a u8 window.
+    pub(in crate::front::mir) fn f1_rvalue_parts(
+        &mut self,
+        mir_bb: usize,
+        rvalue: &Rvalue,
+        dest_ty: &TyRef,
+    ) -> Result<Option<(Variable, Variable)>, LowerError> {
+        if !tyref_is_f1_fat_field(dest_ty, self.llbc) {
+            return Ok(None);
+        }
+        match rvalue {
+            Rvalue::Use(op, _) => self.pair_value_operand(mir_bb, op),
+            Rvalue::Ref { place, .. } | Rvalue::RawPtr { place, .. } => {
+                self.pair_place_parts(mir_bb, place)
+            }
+            Rvalue::UnaryOp(cast, Operand::Copy(src) | Operand::Move(src))
+                if cast_kind_is_unsize(cast) =>
+            {
+                match self.pair_unsize_source(mir_bb, src) {
+                    Some((ptr, len, _)) => Ok(Some((ptr, len))),
+                    None => self.pair_place_parts(mir_bb, src),
+                }
+            }
+            Rvalue::Cast(cast, op, _) => match op {
+                Operand::Copy(src) | Operand::Move(src) if cast_kind_is_unsize(cast) => {
+                    match self.pair_unsize_source(mir_bb, src) {
+                        Some((ptr, len, _)) => Ok(Some((ptr, len))),
+                        None => self.pair_place_parts(mir_bb, src),
+                    }
+                }
+                _ => self.pair_value_operand(mir_bb, op),
             },
             _ => Ok(None),
         }
@@ -6331,7 +6447,9 @@ pub(in crate::front::mir) fn direct_fat_field_read(
                 // read like any fat field's.
                 && matches!(
                     field.vec_part,
-                    None | Some(crate::model::VecFieldPart::FatVtable)
+                    None
+                        | Some(crate::model::VecFieldPart::FatData)
+                        | Some(crate::model::VecFieldPart::FatVtable)
                 )
                 && !field.inline_vec
             {
@@ -7033,21 +7151,9 @@ fn spelling_bare_slice_pair_kind(spelling: &str) -> Option<majit_ir::rvec::VecIt
         .filter(|kind| PAIR_SLICE_ITEM_KINDS.contains(kind))
 }
 
-/// `PyObjectRef` / `*mut PyObject` / `*const PyObject`: the item of the
-/// length-prefixed object array, not of a `(ptr, len)` pair.
-pub(in crate::front::mir) fn object_pointer_item_spelling(item: &str) -> bool {
-    let item = item.trim();
-    if item == "PyObjectRef" || item.ends_with("::PyObjectRef") {
-        return true;
-    }
-    let Some(pointee) = item
-        .strip_prefix("*mut ")
-        .or_else(|| item.strip_prefix("*const "))
-    else {
-        return false;
-    };
-    let pointee = pointee.trim();
-    pointee == "PyObject" || pointee.ends_with("::PyObject")
+/// Peeled `[PyObjectRef]` / `Slice<*mut PyObject>`: one GcArray word.
+pub(in crate::front::mir) fn peeled_slice_item_is_object_pointer(spelling: &str) -> bool {
+    f1_slice_item(spelling).is_some_and(object_pointer_item_spelling)
 }
 
 /// `GCREF` / `majit_gc::GCREF`: a GC box, not a host pointer. A `[GCREF; N]`
@@ -7229,7 +7335,7 @@ fn slice_item_node_is_object_pointer(item: &serde_json::Value, llbc: &Llbc) -> b
 /// The item kind of a one-word slice item type node.  A reference item `&T`
 /// is an address in the slice but the referent's value everywhere else in
 /// the value model, so it is never an item of the pair.  An object pointer
-/// is the length-prefixed object array ([`object_pointer_item_spelling`]).
+/// is the length-prefixed object array ([`crate::fat_ptr_layout::object_pointer_item_spelling`]).
 pub(in crate::front::mir) fn pair_item_kind_of_node(
     item: &serde_json::Value,
     llbc: &Llbc,

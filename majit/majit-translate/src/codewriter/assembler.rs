@@ -7606,6 +7606,17 @@ pub(crate) fn fielddescrof(
     callcontrol: Option<&CallControl>,
     is_gc: bool,
 ) -> crate::jitcode::BhDescr {
+    // `history.py` `getkind` raises `NotImplementedError` for a Struct
+    // RESULT, so `jtransform.py` `rewrite_op_getfield` never emits a
+    // whole-value getfield of `two_word_fat_struct`. An F1 field with
+    // `vec_part == None` would mint FLAG_STRUCT of two words.
+    if field.vec_part.is_none() && callcontrol.is_some_and(|cc| cc.field_is_f1_fat_storage(field)) {
+        panic!(
+            "getkind: type Struct not supported as concretetype (history.py:70); \
+             two-word fat field '{}' is FatData/FatLen, not one value",
+            field.name
+        );
+    }
     if let (Some(cc), Some(owner), Some(part)) =
         (callcontrol, field.owner_root.as_deref(), field.vec_part)
         && let Some(native) = cc.native_vec_field_layout(owner, &field.name)
@@ -10211,6 +10222,50 @@ mod tests {
             Some(&cc),
             true,
         );
+    }
+
+    /// `history.py` `getkind` has no kind for a Struct RESULT, so a
+    /// whole-value F1 field (`vec_part == None`) is not a jitcode op.
+    #[test]
+    #[should_panic(expected = "getkind")]
+    fn fielddescrof_rejects_whole_value_f1_fat_field() {
+        use crate::call::{CallControl, StructFieldLayout, StructLayout};
+        use crate::model::FieldDescriptor;
+
+        let owner = "f1_getkind::Holder";
+        let owner_id = majit_ir::descr::StructId::from_canonical(owner);
+        let _registry =
+            register_struct_ids_serialized(HashMap::from([(owner.to_string(), Some(owner_id))]));
+        let word = crate::layout::target_word_size();
+        let mut cc = CallControl::new();
+        let mut struct_fields = crate::front::StructFieldRegistry::default();
+        struct_fields.fields.insert(
+            owner.to_string(),
+            vec![("key".to_string(), "&[u8]".to_string())],
+        );
+        cc.set_struct_fields(struct_fields);
+        cc.set_struct_layout(
+            owner_id,
+            StructLayout {
+                size: 2 * word,
+                align: word,
+                gckind: crate::translator::rtyper::lltypesystem::lltype::GcKind::Gc,
+                repr_transparent: false,
+                fields: vec![StructFieldLayout {
+                    name: "key".into(),
+                    offset: 0,
+                    size: 2 * word,
+                    flag: majit_ir::descr::ArrayFlag::Struct,
+                    field_type: majit_ir::value::Type::Int,
+                    rank: None,
+                }],
+                host: None,
+                ll_struct: std::cell::RefCell::new(None),
+                ll_struct_by_args: std::cell::RefCell::new(std::collections::HashMap::new()),
+            },
+        );
+        let field = FieldDescriptor::new("key", Some(owner.into())).with_owner_id(Some(owner_id));
+        let _ = fielddescrof(&field, &crate::model::ValueType::Int, Some(&cc), true);
     }
 
     /// `get_field_descr` raises when `getattr(STRUCT, fieldname)` misses.
