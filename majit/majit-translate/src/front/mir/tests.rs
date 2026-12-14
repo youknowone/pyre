@@ -93310,3 +93310,220 @@ fn opaque_import_with_a_loaded_graph_is_not_residual() {
         ));
     });
 }
+
+/// A `format!("a{}b{}c", x, y)` chain whose first interpolant is a
+/// `Call` typed `Ref("str")` (a `&str` cast) collapses; a `Ref("Wtf8Buf")`
+/// producer is not admitted.
+#[test]
+fn fmt_collapse_admits_a_str_ref_interpolant() {
+    use super::{collapse_fmt_chains_multi, fmt_path_ends_with, fmt_value_renders_via_rstr};
+    use crate::flowspace::model::Variable;
+    use crate::model::{
+        CallTarget, FieldDescriptor, FunctionGraph, Link, LinkArg, OpKind, SpaceOperation,
+        ValueType,
+    };
+
+    let mut graph = FunctionGraph::new("fmt_collapse_str_ref");
+    let b0 = graph.create_block();
+    let b1 = graph.create_block();
+    let bp = graph.create_block();
+    let bf = graph.create_block();
+    let bret = graph.create_block();
+
+    let fpath = |segs: &[&str]| CallTarget::FunctionPath {
+        segments: segs.iter().map(|s| s.to_string()).collect(),
+        resolved_path: None,
+        fun_decl_id: None,
+        specialization: crate::parse::GraphSpecialization::Regular,
+    };
+
+    let x = Variable::new();
+    let y = Variable::new();
+    graph.block_mut(b0).inputargs = vec![x.clone(), y.clone()];
+    let fname = Variable::new();
+    graph.block_mut(b0).operations.push(SpaceOperation {
+        result: Some(fname.clone()),
+        kind: OpKind::Call {
+            target: fpath(&["__cast_instance_intrinsic"]),
+            args: crate::model::call_args(vec![x.clone()]),
+            result_ty: ValueType::Ref(Some("str".into())),
+        },
+    });
+    let wtf8 = Variable::new();
+    graph.block_mut(b0).operations.push(SpaceOperation {
+        result: Some(wtf8.clone()),
+        kind: OpKind::Call {
+            target: fpath(&["Wtf8Buf", "new"]),
+            args: crate::model::call_args(vec![]),
+            result_ty: ValueType::Ref(Some("Wtf8Buf".into())),
+        },
+    });
+    assert!(
+        fmt_value_renders_via_rstr(&graph, &fname),
+        "Ref(\"str\") interpolant must render via rstr"
+    );
+    assert!(
+        !fmt_value_renders_via_rstr(&graph, &wtf8),
+        "Ref(\"Wtf8Buf\") must not render via rstr"
+    );
+
+    let tuple = Variable::new();
+    graph.block_mut(b0).operations.push(SpaceOperation {
+        result: Some(tuple.clone()),
+        kind: OpKind::Call {
+            target: CallTarget::synthetic_transparent_ctor("Tuple"),
+            args: crate::model::call_args(vec![]),
+            result_ty: ValueType::Ref(Some("Tuple".to_string())),
+        },
+    });
+    for (i, v) in [&fname, &y].iter().enumerate() {
+        graph.block_mut(b0).operations.push(SpaceOperation {
+            result: None,
+            kind: OpKind::FieldWrite {
+                base: tuple.clone(),
+                field: FieldDescriptor::new(format!("__pos_{i}"), Some("Tuple".to_string())),
+                value: LinkArg::Value((*v).clone()),
+                ty: ValueType::Ref(None),
+            },
+        });
+    }
+    let ar0 = Variable::new();
+    graph.block_mut(b0).operations.push(SpaceOperation {
+        result: Some(ar0.clone()),
+        kind: OpKind::FieldRead {
+            base: tuple.clone(),
+            field: FieldDescriptor::new("__pos_0", Some("Tuple".to_string())),
+            ty: ValueType::Ref(None),
+            pure: false,
+        },
+    });
+    let nd0 = Variable::new();
+    graph.block_mut(b0).operations.push(SpaceOperation {
+        result: Some(nd0.clone()),
+        kind: OpKind::Call {
+            target: fpath(&["fmt", "rt", "Argument", "new_display"]),
+            args: crate::model::call_args(vec![ar0.clone()]),
+            result_ty: ValueType::Ref(None),
+        },
+    });
+    let tuple_in = Variable::new();
+    let nd0_in = Variable::new();
+    graph.block_mut(b1).inputargs = vec![tuple_in.clone(), nd0_in.clone()];
+    graph.block_mut(b0).exits =
+        vec![Link::from_variables(&graph, vec![tuple.clone(), nd0], b1, None).with_prevblock(b0)];
+
+    let ar1 = Variable::new();
+    graph.block_mut(b1).operations.push(SpaceOperation {
+        result: Some(ar1.clone()),
+        kind: OpKind::FieldRead {
+            base: tuple_in.clone(),
+            field: FieldDescriptor::new("__pos_1", Some("Tuple".to_string())),
+            ty: ValueType::Ref(None),
+            pure: false,
+        },
+    });
+    let nd1 = Variable::new();
+    graph.block_mut(b1).operations.push(SpaceOperation {
+        result: Some(nd1.clone()),
+        kind: OpKind::Call {
+            target: fpath(&["fmt", "rt", "Argument", "new_display"]),
+            args: crate::model::call_args(vec![ar1.clone()]),
+            result_ty: ValueType::Ref(None),
+        },
+    });
+    let nd0_p = Variable::new();
+    let nd1_p = Variable::new();
+    graph.block_mut(bp).inputargs = vec![nd0_p.clone(), nd1_p.clone()];
+    graph.block_mut(b1).exits =
+        vec![Link::from_variables(&graph, vec![nd0_in, nd1], bp, None).with_prevblock(b1)];
+
+    let args_arr = Variable::new();
+    graph.block_mut(bp).operations.push(SpaceOperation {
+        result: Some(args_arr.clone()),
+        kind: OpKind::Call {
+            target: CallTarget::synthetic_transparent_ctor("Array"),
+            args: crate::model::call_args(vec![]),
+            result_ty: ValueType::Ref(Some("Array".to_string())),
+        },
+    });
+    for (i, v) in [&nd0_p, &nd1_p].iter().enumerate() {
+        graph.block_mut(bp).operations.push(SpaceOperation {
+            result: None,
+            kind: OpKind::FieldWrite {
+                base: args_arr.clone(),
+                field: FieldDescriptor::new(format!("__pos_{i}"), Some("Array".to_string())),
+                value: LinkArg::Value((*v).clone()),
+                ty: ValueType::Ref(None),
+            },
+        });
+    }
+    let pieces_arr = Variable::new();
+    graph.block_mut(bp).operations.push(SpaceOperation {
+        result: Some(pieces_arr.clone()),
+        kind: OpKind::Call {
+            target: CallTarget::synthetic_transparent_ctor("Array"),
+            args: crate::model::call_args(vec![]),
+            result_ty: ValueType::Ref(Some("Array".to_string())),
+        },
+    });
+    for (i, byte) in [1i64, 97, 0xC0, 1, 98, 0xC0, 1, 99, 0].iter().enumerate() {
+        let v = Variable::new();
+        graph.block_mut(bp).operations.push(SpaceOperation {
+            result: Some(v.clone()),
+            kind: OpKind::ConstInt(*byte),
+        });
+        graph.block_mut(bp).operations.push(SpaceOperation {
+            result: None,
+            kind: OpKind::FieldWrite {
+                base: pieces_arr.clone(),
+                field: FieldDescriptor::new(format!("__pos_{i}"), Some("Array".to_string())),
+                value: LinkArg::Value(v),
+                ty: ValueType::Int,
+            },
+        });
+    }
+    let fmt_args = Variable::new();
+    graph.block_mut(bp).operations.push(SpaceOperation {
+        result: Some(fmt_args.clone()),
+        kind: OpKind::Call {
+            target: fpath(&["fmt", "Arguments", "new"]),
+            args: crate::model::call_args(vec![pieces_arr, args_arr]),
+            result_ty: ValueType::Ref(None),
+        },
+    });
+    let fmt_args_in = Variable::new();
+    graph.block_mut(bf).inputargs = vec![fmt_args_in.clone()];
+    graph.block_mut(bp).exits =
+        vec![Link::from_variables(&graph, vec![fmt_args.clone()], bf, None).with_prevblock(bp)];
+
+    let formatted = Variable::new();
+    graph.block_mut(bf).operations.push(SpaceOperation {
+        result: Some(formatted.clone()),
+        kind: OpKind::Call {
+            target: fpath(&["alloc", "fmt", "format"]),
+            args: crate::model::call_args(vec![fmt_args_in.clone()]),
+            result_ty: ValueType::Ref(None),
+        },
+    });
+    let ret = Variable::new();
+    graph.block_mut(bret).inputargs = vec![ret];
+    graph.block_mut(bf).exits =
+        vec![Link::from_variables(&graph, vec![formatted.clone()], bret, None).with_prevblock(bf)];
+
+    collapse_fmt_chains_multi(&mut graph);
+
+    for b in &graph.blocks {
+        for op in &b.operations {
+            if let OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } = &op.kind
+            {
+                assert!(
+                    !fmt_path_ends_with(segments, &["fmt", "format"]),
+                    "residual alloc::fmt::format survived: {segments:?}"
+                );
+            }
+        }
+    }
+}
