@@ -1689,6 +1689,7 @@ impl<'a> Lowering<'a> {
                     window: false,
                     dyn_fat: false,
                     pair_slice: false,
+                    fat_struct: false,
                     tagged_raw_option: false,
                     tagged_int_option: None,
                     raw_u8: false,

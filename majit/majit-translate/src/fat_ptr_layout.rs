@@ -100,6 +100,144 @@ pub fn spelling_is_fat_ptr(s: &str) -> bool {
     unsized_pointee(s).is_some()
 }
 
+/// Payload of a `Cell<T>` / `UnsafeCell<T>` field. Both are
+/// `repr(transparent)` over `T`; lltype has no cell. A pointer or
+/// reference to a cell is the pointer field, not the payload.
+pub fn peel_transparent_cell_spelling(s: &str) -> &str {
+    let mut s = s.trim();
+    if s.starts_with('*') || s.starts_with('&') {
+        return s;
+    }
+    for _ in 0..4 {
+        match wrapper_inner(s, &["Cell", "UnsafeCell"]) {
+            Some(inner) => s = inner,
+            None => break,
+        }
+    }
+    s
+}
+
+/// Exclusive `&mut [T]` / `&mut str` (and `Option` of those). Those are
+/// two-word fat values in Rust; the translator models them as a list
+/// header (`tyref_is_u8_list` / `rlist.py`), not the F1 pair ABI.
+fn spelling_is_mut_unsized_ref(s: &str) -> bool {
+    let inner = wrapper_inner(s, &["Option"]).unwrap_or(s.trim());
+    let Some(rest) = inner.strip_prefix("&mut ") else {
+        return false;
+    };
+    is_unsized_pointee(rest.trim())
+}
+
+/// Bare `&str` / `&'a str` is one `Ptr(STR)` word (`rstr.py` `STR`).
+/// `Option<&str>` / `Box<str>` / `*const str` stay two-word F1 storage.
+fn spelling_is_w1_str_ref(s: &str) -> bool {
+    let s = s.trim();
+    if wrapper_inner(s, &["Option", "Box", "Arc", "Rc"]).is_some() {
+        return false;
+    }
+    if s.starts_with("*const ") || s.starts_with("*mut ") || s.starts_with("&mut ") {
+        return false;
+    }
+    pointer_pointee(s).is_some_and(|p| p.trim() == "str")
+}
+
+/// F1 fat-pointer field storage: a two-word slice/str fat (`&[T]`,
+/// `*const [T]`, `*mut [T]`, `Box<[T]>`, `Box<str>`, `Option<&str>` /
+/// `Option<&[T]>`), including a transparent `Cell` / `UnsafeCell`
+/// wrapper. Bare `&str` is W1 STR. Dyn fat (`&dyn`, `Box<dyn>`,
+/// `*const dyn`) is F2 and is not this predicate.
+/// `rtuple.py` `TupleRepr.getitem_internal` / `rtype_getitem` reads
+/// `two_word_fat_struct` one item at a time.
+pub fn spelling_is_f1_fat_field(s: &str) -> bool {
+    let s = peel_transparent_cell_spelling(s);
+    spelling_is_fat_ptr(s)
+        && !spelling_is_dyn_fat_field(s)
+        && !spelling_is_mut_unsized_ref(s)
+        && !spelling_is_w1_str_ref(s)
+}
+
+/// Charon field spelling of a shared `&[u8]` after `Ref` is peeled to
+/// the referent (`charon_type_value_to_ast_string`). No field holds an
+/// unsized slice by value (`spelling_pair_field_kind`).
+pub fn spelling_is_peeled_u8_window(s: &str) -> bool {
+    let s = peel_transparent_cell_spelling(s).trim();
+    s == "[u8]" || s == "Slice<u8>"
+}
+
+/// Charon field spelling of `&[T]` after `Ref` is peeled (`[T]` /
+/// `Slice<T>`). Not `str` (W1 `Ptr(STR)`) and not `dyn` (F2).
+/// `[u8]` is the window referent [`spelling_is_peeled_u8_window`].
+pub fn spelling_is_peeled_f1_slice(s: &str) -> bool {
+    let s = peel_transparent_cell_spelling(s).trim();
+    if spelling_is_peeled_u8_window(s) || s == "str" || s.ends_with("::str") || is_dyn_pointee(s) {
+        return false;
+    }
+    if s.starts_with("Slice<") && s.ends_with('>') {
+        return true;
+    }
+    is_unsized_pointee(s) && s.starts_with('[')
+}
+
+/// Field spelling whose jitcode ops are `FatData` then `FatLen` of
+/// `two_word_fat_struct` (`rtuple.py` `TupleRepr.getitem_internal` /
+/// `rtype_getitem`). F1 storage, Charon-peeled `[T]` / `Slice<T>` (and
+/// `Option` of those), including the `&[u8]` window. A `[PyObjectRef]`
+/// / `Slice<*mut PyObject>` field is one GcArray word.
+pub fn spelling_is_f1_item_ops(s: &str) -> bool {
+    let s = peel_transparent_cell_spelling(s).trim();
+    if f1_slice_item(s).is_some_and(object_pointer_item_spelling) {
+        return false;
+    }
+    if spelling_is_f1_fat_field(s)
+        || spelling_is_peeled_u8_window(s)
+        || spelling_is_peeled_f1_slice(s)
+    {
+        return true;
+    }
+    wrapper_inner(s, &["Option"]).is_some_and(|inner| {
+        spelling_is_peeled_u8_window(inner) || spelling_is_peeled_f1_slice(inner)
+    })
+}
+
+/// `PyObjectRef` / `*mut PyObject` / `*const PyObject`: the item of the
+/// length-prefixed object array, not of a `(ptr, len)` pair.
+pub(crate) fn object_pointer_item_spelling(item: &str) -> bool {
+    let item = item.trim();
+    if item == "PyObjectRef" || item.ends_with("::PyObjectRef") {
+        return true;
+    }
+    let Some(pointee) = item
+        .strip_prefix("*mut ")
+        .or_else(|| item.strip_prefix("*const "))
+    else {
+        return false;
+    };
+    let pointee = pointee.trim();
+    pointee == "PyObject" || pointee.ends_with("::PyObject")
+}
+
+/// Item of `&[T]` / `Box<[T]>` / `[T]` / `Slice<T>` (and `Option` of
+/// those). `[T; N]` is not a slice.
+pub(crate) fn f1_slice_item(s: &str) -> Option<&str> {
+    let s = peel_transparent_cell_spelling(s).trim();
+    let s = wrapper_inner(s, &["Option"]).unwrap_or(s);
+    let s = pointer_pointee(s).unwrap_or(s).trim();
+    if let Some(body) = s
+        .strip_prefix("Slice<")
+        .and_then(|rest| rest.strip_suffix('>'))
+    {
+        return Some(body.trim());
+    }
+    if s.starts_with('[') && s.ends_with(']') {
+        let body = s[1..s.len() - 1].trim();
+        if body.contains(';') {
+            return None;
+        }
+        return Some(body);
+    }
+    None
+}
+
 fn unsized_pointee(s: &str) -> Option<&str> {
     let s = s.trim();
     let inner = wrapper_inner(s, &["Option"]).unwrap_or(s);
@@ -316,6 +454,49 @@ mod tests {
         ));
         assert!(!super::spelling_is_dyn_fat_field("&[i64]"));
         assert!(!super::spelling_is_dyn_fat_field("*mut Holder"));
+    }
+
+    #[test]
+    fn f1_fat_field_spellings() {
+        assert!(super::spelling_is_f1_fat_field("&[u8]"));
+        assert!(!super::spelling_is_f1_fat_field("&'static str"));
+        assert!(super::spelling_is_f1_fat_field("Option<&'static str>"));
+        assert!(super::spelling_is_f1_fat_field(
+            "core::option::Option<&[u8]>"
+        ));
+        assert!(super::spelling_is_f1_fat_field("*const [u8]"));
+        assert!(super::spelling_is_f1_fat_field("Box<[u64]>"));
+        assert!(super::spelling_is_f1_fat_field(
+            "core::cell::UnsafeCell<Box<[CodeUnit]>>"
+        ));
+        assert!(!super::spelling_is_f1_fat_field("&&[u8]"));
+        assert!(!super::spelling_is_f1_fat_field("&mut [u8]"));
+        assert!(!super::spelling_is_f1_fat_field("&dyn Storage"));
+        assert!(!super::spelling_is_f1_fat_field("Box<dyn Trait>"));
+        assert!(!super::spelling_is_f1_fat_field("*const dyn Trait"));
+        assert!(!super::spelling_is_f1_fat_field("Option<usize>"));
+        assert!(!super::spelling_is_f1_fat_field("Option<fn()>"));
+        assert!(!super::spelling_is_f1_fat_field("[u8]"));
+        assert!(super::spelling_is_peeled_u8_window("[u8]"));
+        assert!(super::spelling_is_peeled_u8_window("Slice<u8>"));
+        assert!(!super::spelling_is_peeled_u8_window("&[u8]"));
+        assert!(super::spelling_is_peeled_f1_slice("[u64]"));
+        assert!(super::spelling_is_peeled_f1_slice("Slice<u64>"));
+        assert!(!super::spelling_is_peeled_f1_slice("[u8]"));
+        assert!(!super::spelling_is_peeled_f1_slice("str"));
+        assert!(!super::spelling_is_peeled_f1_slice("dyn Trait"));
+        assert!(super::spelling_is_f1_item_ops("&[u8]"));
+        assert!(super::spelling_is_f1_item_ops("[u8]"));
+        assert!(super::spelling_is_f1_item_ops("Option<[u8]>"));
+        assert!(super::spelling_is_f1_item_ops("Box<[u64]>"));
+        assert!(super::spelling_is_f1_item_ops("Option<&'static str>"));
+        assert!(super::spelling_is_f1_item_ops("[u64]"));
+        assert!(!super::spelling_is_f1_item_ops("&&[u8]"));
+        assert!(!super::spelling_is_f1_item_ops("i64"));
+        assert!(!super::spelling_is_f1_item_ops("PyError"));
+        assert!(!super::spelling_is_f1_item_ops("&[PyObjectRef]"));
+        assert!(!super::spelling_is_f1_item_ops("Slice<*mut PyObject>"));
+        assert!(!super::spelling_is_f1_item_ops("&dyn Storage"));
     }
 
     #[test]

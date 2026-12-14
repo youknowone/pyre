@@ -6237,6 +6237,12 @@ impl<'a> Lowering<'a> {
                         }
                     };
                 }
+                if tyref_is_f1_fat_field(&dest_ty, self.llbc)
+                    && !tyref_is_option_of_w1_str(&dest_ty, self.llbc)
+                    && let Some((ptr, len)) = self.f1_rvalue_parts(mir_bb, &rvalue, &dest_ty)?
+                {
+                    return self.emit_f1_field_write(mir_bb, *inner, elem, ptr, len, &dest_ty);
+                }
                 let stored_ty = projection_assign_value_ty(&rvalue, &dest_ty, self.llbc);
                 let value = match self.field_write_inline_const(&inner, &elem, &rvalue, &dest_ty)? {
                     // An int / bool / float field write keeps its constant

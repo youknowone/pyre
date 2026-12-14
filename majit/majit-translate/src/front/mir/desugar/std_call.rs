@@ -7431,6 +7431,39 @@ impl<'a> Lowering<'a> {
         )
     }
 
+    /// Two `FieldWrite`s of an F1 fat pair into `{data, len}` of the same
+    /// field (`rtuple.py` `TupleRepr` items of `two_word_fat_struct`).
+    pub(in crate::front::mir) fn emit_f1_field_write(
+        &mut self,
+        mir_bb: usize,
+        inner: Place,
+        elem: ProjectionElem,
+        ptr: Variable,
+        len: Variable,
+        dest_ty: &TyRef,
+    ) -> Result<(), LowerError> {
+        let (data_ty, owner_gc) = if tyref_is_u8_window(dest_ty, self.llbc) {
+            (ValueType::Unsigned, Some(false))
+        } else {
+            (
+                fat_part_value_type(crate::model::VecFieldPart::FatData, None),
+                None,
+            )
+        };
+        self.emit_fat_pair_field_write(
+            mir_bb,
+            inner,
+            elem,
+            ptr,
+            len,
+            crate::model::VecFieldPart::FatData,
+            crate::model::VecFieldPart::FatLen,
+            data_ty,
+            ValueType::Int,
+            owner_gc,
+        )
+    }
+
     /// Two `FieldWrite`s of a fat `&dyn Trait` pair into `{data, vtable}`.
     /// `rclass.py` `OBJECT.typeptr`; the dest type of an `Unsize` to `dyn`
     /// decides this shape (`tyref_is_fat_dyn`).

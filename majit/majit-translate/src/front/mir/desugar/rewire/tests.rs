@@ -2526,6 +2526,7 @@ fn scalar_aggregate_field(name: &str) -> super::AggregateField {
         window: false,
         dyn_fat: false,
         pair_slice: false,
+        fat_struct: false,
         tagged_raw_option: false,
         tagged_int_option: None,
         raw_u8: false,
@@ -3309,6 +3310,7 @@ fn named_struct_ctor_field(name: &str, ty: ValueType) -> super::AggregateField {
         peeled_shared_primitive: false,
         by_value_struct: None,
         option_of_rust_vec: false,
+        fat_struct: false,
         declared_value_type: Some(ty),
     }
 }

@@ -12828,7 +12828,7 @@ pub(crate) use self::desugar::callee::{
 pub use self::desugar::callee::{harvest_path_for_fun_decl, registered_path_for_fun_decl};
 pub(crate) use self::desugar::rewire::{
     AggregateCtor, AggregateShape, emit_aggregate_value, is_core_clone_impls_clone_path,
-    is_core_default_path,
+    is_core_default_path, link_arg_is_zero_word,
 };
 #[cfg(test)]
 pub(crate) use self::frame_box::{ErasedTyRef, erased_tyref_lowering};

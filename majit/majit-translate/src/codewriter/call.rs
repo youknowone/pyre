@@ -8464,7 +8464,8 @@ impl CallControl {
     /// inline nested STRUCT. `jtransform` `inline_aggregate_offset` and
     /// `assembler` `inline_substruct_field_layout` both consult this so
     /// a whole-value read of that shape stays `getfield`, the path a
-    /// shared-slice field already takes.
+    /// shared-slice field already takes. A `Cell` / `UnsafeCell` wrapper
+    /// is `repr(transparent)` over that payload.
     pub(crate) fn field_is_two_word_fat_storage(
         &self,
         field: &crate::model::FieldDescriptor,
@@ -8472,8 +8473,24 @@ impl CallControl {
         let Some(owner) = field.owner_root.as_deref() else {
             return false;
         };
+        self.field_type(owner, &field.name).is_some_and(|ty| {
+            crate::fat_ptr_layout::spelling_is_fat_ptr(
+                crate::fat_ptr_layout::peel_transparent_cell_spelling(ty),
+            )
+        })
+    }
+
+    /// F1 fat-pointer field (`spelling_is_f1_fat_field`): a two-word
+    /// slice/str value whose jitcode ops are `FatData` / `FatLen`.
+    /// `history.py` `getkind` has no kind for a Struct RESULT, so
+    /// `jtransform.py` `rewrite_op_getfield` never reads that STRUCT as
+    /// one value.
+    pub(crate) fn field_is_f1_fat_storage(&self, field: &crate::model::FieldDescriptor) -> bool {
+        let Some(owner) = field.owner_root.as_deref() else {
+            return false;
+        };
         self.field_type(owner, &field.name)
-            .is_some_and(crate::fat_ptr_layout::spelling_is_fat_ptr)
+            .is_some_and(crate::fat_ptr_layout::spelling_is_f1_fat_field)
     }
 
     /// Native storage reserved for a by-value RustVec header. The source

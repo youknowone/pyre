@@ -24689,10 +24689,9 @@ mod tests {
         );
     }
 
-    /// Box deref of a FLAG_STRUCT 16 fat `Box<[T]>` field (`Rvalue::Ref`
-    /// → `taken_by_address`) is a two-word value load, the same path a
-    /// shared `&[T]` field already takes (`getfield_gc_r` of 16/Struct).
-    /// It is not a GC interior address of an inline nested STRUCT, so
+    /// Box deref of a fat `Box<[T]>` field (`Rvalue::Ref` →
+    /// `taken_by_address`) is `FatData` of `two_word_fat_struct`, not a
+    /// GC interior address of an inline nested STRUCT, so
     /// `rewrite_op_getfield` must not `Abort` `RawAddr`.
     #[test]
     fn rewrite_op_getfield_gc_fat_box_reborrow_is_not_abort() {
@@ -24735,7 +24734,9 @@ mod tests {
         );
         cc.set_struct_fields(struct_fields);
 
-        let field = FieldDescriptor::new("__pos_0", Some(owner.into())).with_taken_by_address(true);
+        let field = FieldDescriptor::new("__pos_0", Some(owner.into()))
+            .with_taken_by_address(true)
+            .with_vec_part(crate::model::VecFieldPart::FatData);
         assert_eq!(
             wide_inline_borrow_offset(&field, Some(&cc)),
             None,
@@ -24793,9 +24794,11 @@ mod tests {
         assert!(
             ops.iter().any(|op| matches!(
                 &op.kind,
-                OpKind::FieldRead { field, .. } if field.name == "__pos_0"
+                OpKind::FieldRead { field, .. }
+                    if field.name == "__pos_0"
+                        && field.vec_part == Some(crate::model::VecFieldPart::FatData)
             )),
-            "the whole-value fat Box read stays FieldRead; ops={ops:?}"
+            "the fat Box reborrow is FatData FieldRead; ops={ops:?}"
         );
     }
 
