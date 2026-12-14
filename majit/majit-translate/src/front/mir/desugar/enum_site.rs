@@ -322,6 +322,19 @@ impl<'a> Lowering<'a> {
         }
     }
 
+    /// The `Option`'s payload type `T` (its first `generics.types` entry).
+    /// `None` when the type is not an ADT head carrying a first type argument.
+    pub(in crate::front::mir) fn tyref_option_payload_tyref(&self, ty: &TyRef) -> Option<TyRef> {
+        let body = match ty {
+            TyRef::Inline { value: (_, v) } | TyRef::Other(v) => v,
+            TyRef::Dedup { id } => self.llbc.dedup_body(*id)?,
+        };
+        let inner = type_decl_ref_generics(body.get("Adt")?.as_object()?, self.llbc)?
+            .get("types")?
+            .get(0)?;
+        Some(TyRef::Other(inner.clone().into()))
+    }
+
     /// The `Option`'s payload type `T` (its first `generics.types` entry)
     /// projected to a [`ValueType`] — the `Some::__pos_0` field kind a tagged
     /// Option construction writes.  `None`
@@ -330,14 +343,7 @@ impl<'a> Lowering<'a> {
         &self,
         ty: &TyRef,
     ) -> Option<ValueType> {
-        let body = match ty {
-            TyRef::Inline { value: (_, v) } | TyRef::Other(v) => v,
-            TyRef::Dedup { id } => self.llbc.dedup_body(*id)?,
-        };
-        let inner = type_decl_ref_generics(body.get("Adt")?.as_object()?, self.llbc)?
-            .get("types")?
-            .get(0)?;
-        let inner_ty = TyRef::Other(inner.clone().into());
+        let inner_ty = self.tyref_option_payload_tyref(ty)?;
         if tyref_is_shared_u8_slice(&inner_ty, self.llbc)
             || tyref_is_bare_u8_slice(&inner_ty, self.llbc)
         {

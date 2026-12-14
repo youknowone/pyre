@@ -6044,6 +6044,29 @@ impl<'a> Lowering<'a> {
                 )? {
                     return Ok(());
                 }
+                // `core::str::<Impl>::split_once(s, pat)` /
+                // `rsplit_once(s, pat)` is `Some((s[:i], s[i+len(pat):]))`
+                // when `i = s.find(pat)` / `s.rfind(pat)` satisfies
+                // `i >= 0`, else `None` (`rstr.py` `rtype_method_find` /
+                // `ll_stringslice_startstop` / `ll_stringslice_startonly`).
+                // `ge` against 0 is `binaryop.py` `_compare_helper`'s
+                // `nonneg=True` on the true branch, so `s[:i]` has a
+                // proven non-negative stop. A `char` Pattern is
+                // `unichr_as_utf8` then the String+String find pair;
+                // `&str` / `&String` stay the string.
+                if self.try_lower_str_split_once(
+                    mir_bb,
+                    &reg,
+                    &args,
+                    arg_operands.get(1),
+                    second_arg_ty.as_ref(),
+                    second_const_arg_ty.as_ref(),
+                    dest_local,
+                    &call.dest.ty,
+                    target,
+                )? {
+                    return Ok(());
+                }
                 // `core::ptr::{const_ptr,mut_ptr}::<Impl>::is_null(p)`
                 // spelling follows intern of the pointer.
                 //

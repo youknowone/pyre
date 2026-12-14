@@ -55405,6 +55405,120 @@ fn str_strip_prefix_lowers_to_startswith_and_getslice() {
     }
 }
 
+/// `core::str::<Impl>::rsplit_once` with a returned dest, so the
+/// rfind / getslice diamond survives `prune_dead_phis`. A `char`
+/// Pattern is `unichr_as_utf8` then `rfind` + slices (`rstr.py`
+/// `rtype_method_find` / `ll_rfind_char` / `ll_stringslice_startstop` /
+/// `ll_stringslice_startonly`; `rutf8.py unichr_as_utf8`).
+#[test]
+fn str_rsplit_once_char_lowers_to_rfind_and_slices() {
+    let str_ty = str_ref_ty();
+    let char_ty = serde_json::json!({"Scalar": "Char"});
+    let tuple_ty = serde_json::json!({
+        "Adt": {
+            "builtin": "Tuple",
+            "generics": {
+                "regions": [],
+                "types": [str_ty.clone(), str_ty.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let dest_ty = option_adt_node(0, tuple_ty);
+    let graph = crate::test_support::lower_function(
+        &std_extern_call_fixture_with_types(
+            "str_rsplit_once_char",
+            &["core", "str", "<Impl>", "rsplit_once"],
+            &[str_ty, char_ty],
+            dest_ty,
+            vec![option_enum(0)],
+        ),
+        "str_rsplit_once_char",
+    )
+    .expect("lower str::rsplit_once(char)");
+    assert_split_once_diamond(&graph, "rsplit_once", "rfind");
+}
+
+/// `core::str::<Impl>::split_once` with a returned dest. An `&str`
+/// Pattern stays a string needle (`rstr.py` `rtype_method_find` /
+/// `ll_find` / `ll_stringslice_startstop` / `ll_stringslice_startonly`).
+#[test]
+fn str_split_once_str_lowers_to_find_and_slices() {
+    let str_ty = str_ref_ty();
+    let tuple_ty = serde_json::json!({
+        "Adt": {
+            "builtin": "Tuple",
+            "generics": {
+                "regions": [],
+                "types": [str_ty.clone(), str_ty.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let dest_ty = option_adt_node(0, tuple_ty);
+    let graph = crate::test_support::lower_function(
+        &std_extern_call_fixture_with_types(
+            "str_split_once_str",
+            &["core", "str", "<Impl>", "split_once"],
+            &[str_ty.clone(), str_ty],
+            dest_ty,
+            vec![option_enum(0)],
+        ),
+        "str_split_once_str",
+    )
+    .expect("lower str::split_once(&str)");
+    assert_split_once_diamond(&graph, "split_once", "find");
+}
+
+fn assert_split_once_diamond(graph: &crate::model::FunctionGraph, residual: &str, method: &str) {
+    let paths = oefmt_call_paths(graph);
+    assert!(
+        !paths
+            .iter()
+            .any(|segments| segments.last().map(String::as_str) == Some(residual)),
+        "str::{residual} must not remain residual: {paths:#?}"
+    );
+    let has_method = graph.blocks.iter().flat_map(|b| &b.operations).any(|op| {
+        matches!(
+            &op.kind,
+            crate::model::OpKind::Call {
+                target: crate::model::CallTarget::Method { name, .. },
+                ..
+            } if name == method
+        )
+    });
+    assert!(
+        has_method,
+        "str::{residual} must become Method {method}; paths={paths:#?} graph={}",
+        graph.dump()
+    );
+    assert!(
+        paths
+            .iter()
+            .any(|segments| segments == &["__getslice_rangeto".to_string()]),
+        "matched arm must slice head via __getslice_rangeto: {paths:#?}"
+    );
+    assert!(
+        paths
+            .iter()
+            .any(|segments| segments == &["__getslice_rangefrom".to_string()]),
+        "matched arm must slice tail via __getslice_rangefrom: {paths:#?}"
+    );
+    let has_ge = graph.blocks.iter().flat_map(|b| &b.operations).any(|op| {
+        matches!(
+            &op.kind,
+            crate::model::OpKind::BinOp { op, .. } if op == "ge"
+        )
+    });
+    assert!(
+        has_ge,
+        "found test must be ge(idx, 0); graph={}",
+        graph.dump()
+    );
+}
+
 /// Lowered `str::strip_prefix` annotates and rtypes: `startswith` →
 /// `ll_startswith`, `__getslice_rangefrom` → `ll_stringslice_startonly`.
 /// A `char` literal folds to a UTF-8 string constant
