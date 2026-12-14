@@ -27937,6 +27937,17 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
         }
     }
 
+    /// [`Self::unwind_all_frames`] once the completed child is already
+    /// popped. A `PortalCall` child carries no `portal_jd_no`, so its
+    /// canonical portal (`note_inline_subwalk_start`) is still the innermost
+    /// open frame; `popframe` closes it before the frames still on the stack.
+    fn unwind_all_frames_after_child(&mut self, dest_kind: ResidualDestWrite) {
+        if dest_kind == ResidualDestWrite::PortalCall && !abort_blackhole_latched() {
+            super::close_nested_recursive_portal(true);
+        }
+        self.unwind_all_frames(true);
+    }
+
     /// `SwitchToBlackhole` never reaches `ExecutionContext.leave`. Restore
     /// the concrete chain the inliner's `TraceTooLong` arm restores through
     /// [`abandon_entered_frame`].
@@ -28916,7 +28927,7 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                             close_dest_write_portal_if_open(portal_jd_no, dest_kind);
                             continue;
                         }
-                        self.unwind_all_frames(true);
+                        self.unwind_all_frames_after_child(dest_kind);
                         return result.map(|outcome| (outcome, class_state));
                     }
                     // `pyjitpl.py MIFrame.do_residual_or_indirect_call`
@@ -28988,7 +28999,7 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                         }
                     }
                     if unwind_dest_write {
-                        self.unwind_all_frames(true);
+                        self.unwind_all_frames_after_child(dest_kind);
                         return match result {
                             Ok(_) => Err(DispatchError::UnexpectedVoidSubReturn { pc: caller_pc }),
                             Err(error) => Err(error),
@@ -29016,7 +29027,7 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                         }
                         let _ = return_pin;
                         if let Some(symbolic) = abort_perform_call {
-                            self.unwind_all_frames(true);
+                            self.unwind_all_frames_after_child(dest_kind);
                             return Err(DispatchError::OrthodoxSubWalkTraceUnsupported {
                                 pc: caller_pc,
                                 symbolic,
@@ -29037,7 +29048,7 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                                      applied an effect with no latched image caller_pc={caller_pc}"
                                 );
                             }
-                            self.unwind_all_frames(true);
+                            self.unwind_all_frames_after_child(dest_kind);
                             return result.map(|outcome| (outcome, class_state));
                         }
                         parent.pc = caller_pc;
@@ -29098,7 +29109,7 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                                  an effect with no latched image caller_pc={caller_pc}"
                             );
                         }
-                        self.unwind_all_frames(true);
+                        self.unwind_all_frames_after_child(dest_kind);
                         return result.map(|outcome| (outcome, class_state));
                     }
                     SUBWALK_CALL_REPLAY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
