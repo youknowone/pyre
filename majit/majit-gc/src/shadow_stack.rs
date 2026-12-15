@@ -343,7 +343,7 @@ thread_local! {
     /// are GC objects: `registers_r`, `tmpreg_r`, `exception_last_value` and
     /// `virtualizable_ptr` are traced fields for the object's whole life, not
     /// only while `run()` is on the stack.
-    static BH_INTERP_ROOTS: RefCell<Vec<BhInterpEntry>> = const { RefCell::new(Vec::new()) };
+    static BH_INTERP_ROOTS: BhInterpRoots = const { BhInterpRoots::new() };
 
     /// Thread-local stack of ref slices live only during blackhole resume
     /// construction (`resume.py blackhole_from_resumedata`).  The
@@ -377,7 +377,7 @@ struct MutatorEntry {
     owner_roots: *const OwnerRootsCell,
     jf_root_stack: *const RefCell<JitFrameShadowStack>,
     bh_regs_stack: *const RefCell<Vec<BhRegsEntry>>,
-    bh_interp_roots: *const RefCell<Vec<BhInterpEntry>>,
+    bh_interp_roots: *const BhInterpRoots,
     resume_ref_roots_stack: *const ResumeRefRootStack,
     extra_areas: Vec<Option<MutatorExtraArea>>,
     pruners: Vec<MutatorPruner>,
@@ -909,6 +909,31 @@ pub fn unregister_mutator() {
             *entry.nursery_ptrs = crate::nursery::NurseryPtrs::empty();
         }
     }
+    // STW walks no longer see this thread's `BH_INTERP_ROOTS`. Null every
+    // homed interpreter now so "home non-null" means "traced by a
+    // registered mutator".
+    retire_bh_interp_roots();
+}
+
+/// Drain this thread's pooled blackhole-interpreter root list and null each
+/// owner's `roots_home`. Called from [`unregister_mutator`] after the
+/// registry entry is gone; [`BhInterpRoots::drop`] is the backstop for a
+/// thread that never registered as a mutator.
+fn retire_bh_interp_roots() {
+    let _ = BH_INTERP_ROOTS.try_with(|roots| {
+        let entries = roots.take();
+        for entry in entries {
+            if !entry.home_slot.is_null() {
+                // SAFETY: `home_slot` is the owner's `roots_home` field.
+                // The Box is still alive in the pool; this thread is leaving
+                // the mutator registry, so a later collection will not
+                // forward these slots.
+                unsafe {
+                    *entry.home_slot = std::ptr::null();
+                }
+            }
+        }
+    });
 }
 
 /// Discard root areas owned by threads which disappeared across `fork()`.
@@ -2194,6 +2219,48 @@ struct BhInterpEntry {
     vable_ptr: *mut i64,
     pending_exc_ptr: *mut i64,
     live_ctx: *const (),
+    /// Owner's `roots_home` field, or null when this entry has no owner
+    /// (legacy `register_bh_interp_with_live` / tests). Points at the
+    /// interpreter field, never the list entry (`swap_remove` moves
+    /// entries). [`unregister_mutator`] writes null through it so a later
+    /// acquire sees a retired home; [`BhInterpRoots::drop`] is the backstop
+    /// for threads that never registered as a mutator.
+    home_slot: *mut *const (),
+}
+
+/// This thread's `BH_INTERP_ROOTS` list. The collector walks the inner
+/// `RefCell` through `MutatorEntry.bh_interp_roots`. [`unregister_mutator`]
+/// drains it; `Drop` is the backstop that nulls any leftover `home_slot`.
+struct BhInterpRoots(RefCell<Vec<BhInterpEntry>>);
+
+impl BhInterpRoots {
+    const fn new() -> Self {
+        Self(RefCell::new(Vec::new()))
+    }
+}
+
+impl std::ops::Deref for BhInterpRoots {
+    type Target = RefCell<Vec<BhInterpEntry>>;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for BhInterpRoots {
+    fn drop(&mut self) {
+        for entry in self.0.get_mut().iter() {
+            if !entry.home_slot.is_null() {
+                // SAFETY: `home_slot` is the owner's `roots_home` field.
+                // Backstop for threads that never registered as a mutator:
+                // [`unregister_mutator`] already drained and nulled every
+                // entry for a registered thread, so this list is empty then.
+                unsafe {
+                    *entry.home_slot = std::ptr::null();
+                }
+            }
+        }
+    }
 }
 
 /// Zeroes Ref registers the frame's last `-live-` marker does not name.
@@ -2266,30 +2333,71 @@ pub unsafe fn push_bh_regs_with_live(
     })
 }
 
-/// Register a pooled blackhole interpreter's traced fields as GC roots for
-/// its whole life; the counterpart of the interpreter being a GC object
-/// upstream. Paired with [`unregister_bh_interp`] from the interpreter's
-/// `Drop`.
+/// This thread's `BH_INTERP_ROOTS` list, as the token a pooled
+/// interpreter keeps to know which thread's list holds its entry.
+#[inline]
+pub fn bh_interp_roots_home() -> *const () {
+    BH_INTERP_ROOTS.with(|roots| roots as *const BhInterpRoots as *const ())
+}
+
+/// Register a pooled blackhole interpreter's traced fields into `home`.
 ///
 /// # Safety
-/// Every pointer must stay valid, at a fixed address, until
-/// `unregister_bh_interp(regs)` runs on this thread.
-pub unsafe fn register_bh_interp(
+/// `home` is a live [`bh_interp_roots_home`] value whose thread is still a
+/// registered mutator; every pointer stays valid at a fixed address until
+/// [`unregister_bh_interp_in`]. `home_slot` is the owner's `roots_home`
+/// field (never a list entry: `swap_remove` moves entries).
+pub unsafe fn register_bh_interp_in(
+    home: *const (),
     regs: *mut Vec<i64>,
     tmpreg: *mut i64,
     exc: *mut i64,
     vable: *mut i64,
     pending_exc: *mut i64,
+    live_ctx: *const (),
+    home_slot: *mut *const (),
 ) {
-    unsafe { register_bh_interp_with_live(regs, tmpreg, exc, vable, pending_exc, std::ptr::null()) }
+    let roots = unsafe { &*(home as *const BhInterpRoots) };
+    roots.borrow_mut().push(BhInterpEntry {
+        regs,
+        tmpreg_ptr: tmpreg,
+        exc_ptr: exc,
+        vable_ptr: vable,
+        pending_exc_ptr: pending_exc,
+        live_ctx,
+        home_slot,
+    });
+    if !home_slot.is_null() {
+        unsafe { *home_slot = home };
+    }
 }
 
-/// [`register_bh_interp`] plus the interpreter pointer for collection-time
-/// Ref liveness. `live_ctx` stays valid until `unregister_bh_interp`.
+/// Drop the registration made by [`register_bh_interp_in`] for `regs`.
+///
+/// # Safety
+/// `home` names a list `regs` was registered in.
+pub unsafe fn unregister_bh_interp_in(home: *const (), regs: *const Vec<i64>) {
+    let roots = unsafe { &*(home as *const BhInterpRoots) };
+    let mut roots = roots.borrow_mut();
+    let entry = if roots.last().is_some_and(|e| std::ptr::eq(e.regs, regs)) {
+        roots.pop()
+    } else if let Some(pos) = roots.iter().rposition(|e| std::ptr::eq(e.regs, regs)) {
+        Some(roots.swap_remove(pos))
+    } else {
+        None
+    };
+    if let Some(entry) = entry
+        && !entry.home_slot.is_null()
+    {
+        unsafe { *entry.home_slot = std::ptr::null() };
+    }
+}
+
+/// [`register_bh_interp_in`] on this thread with a null `home_slot`.
 ///
 /// # Safety
 /// Every pointer must stay valid, at a fixed address, until
-/// `unregister_bh_interp(regs)` runs on this thread. `live_ctx` may be null.
+/// [`unregister_bh_interp`] runs on this thread. `live_ctx` may be null.
 pub unsafe fn register_bh_interp_with_live(
     regs: *mut Vec<i64>,
     tmpreg: *mut i64,
@@ -2298,34 +2406,31 @@ pub unsafe fn register_bh_interp_with_live(
     pending_exc: *mut i64,
     live_ctx: *const (),
 ) {
-    BH_INTERP_ROOTS.with(|roots| {
-        roots.borrow_mut().push(BhInterpEntry {
+    unsafe {
+        register_bh_interp_in(
+            bh_interp_roots_home(),
             regs,
-            tmpreg_ptr: tmpreg,
-            exc_ptr: exc,
-            vable_ptr: vable,
-            pending_exc_ptr: pending_exc,
+            tmpreg,
+            exc,
+            vable,
+            pending_exc,
             live_ctx,
-        });
-    });
+            std::ptr::null_mut(),
+        )
+    }
 }
 
-/// Drop the registration made by [`register_bh_interp`] for `regs`.
+/// Drop the registration made by [`register_bh_interp_with_live`] for `regs`.
 pub fn unregister_bh_interp(regs: *const Vec<i64>) {
-    let _ = BH_INTERP_ROOTS.try_with(|roots| {
-        let mut roots = roots.borrow_mut();
-        if roots.last().is_some_and(|e| std::ptr::eq(e.regs, regs)) {
-            roots.pop();
-        } else if let Some(pos) = roots.iter().rposition(|e| std::ptr::eq(e.regs, regs)) {
-            roots.swap_remove(pos);
-        }
+    let _ = BH_INTERP_ROOTS.try_with(|roots| unsafe {
+        unregister_bh_interp_in(roots as *const BhInterpRoots as *const (), regs);
     });
 }
 
 /// Visit one pooled interpreter's traced fields.
 ///
 /// # Safety
-/// `entry` must have been registered by `register_bh_interp` and not yet
+/// `entry` must have been registered by `register_bh_interp_in` and not yet
 /// unregistered.
 unsafe fn visit_bh_interp_entry(entry: &BhInterpEntry, visitor: &mut dyn FnMut(&mut GcRef)) {
     let regs = unsafe { &mut *entry.regs };
@@ -3266,6 +3371,102 @@ mod tests {
         });
         assert_eq!(regs[63], 0x3000);
         unregister_bh_interp(&regs);
+    }
+
+    #[test]
+    fn bh_interp_home_slot_nulled_when_the_owning_thread_exits() {
+        let _lock = TEST_MUTEX.lock();
+        let slot = std::sync::atomic::AtomicPtr::<()>::new(std::ptr::null_mut());
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let mut regs = vec![0i64; 2];
+                let mut tmpreg = 0i64;
+                let mut exc = 0i64;
+                let mut vable = 0i64;
+                let mut pending = 0i64;
+                let home = bh_interp_roots_home();
+                unsafe {
+                    register_bh_interp_in(
+                        home,
+                        &mut regs,
+                        &mut tmpreg,
+                        &mut exc,
+                        &mut vable,
+                        &mut pending,
+                        std::ptr::null(),
+                        slot.as_ptr() as *mut *const (),
+                    );
+                }
+                assert!(!slot.load(std::sync::atomic::Ordering::SeqCst).is_null());
+            });
+        });
+        assert!(
+            slot.load(std::sync::atomic::Ordering::SeqCst).is_null(),
+            "BhInterpRoots Drop nulls home_slot when the thread exits"
+        );
+        let mut regs = vec![0i64; 2];
+        let mut tmpreg = 0i64;
+        let mut exc = 0i64;
+        let mut vable = 0i64;
+        let mut pending = 0i64;
+        let mut home_slot: *const () = std::ptr::null();
+        let home = bh_interp_roots_home();
+        unsafe {
+            register_bh_interp_in(
+                home,
+                &mut regs,
+                &mut tmpreg,
+                &mut exc,
+                &mut vable,
+                &mut pending,
+                std::ptr::null(),
+                &mut home_slot,
+            );
+        }
+        assert_eq!(home_slot, home);
+        unsafe {
+            unregister_bh_interp_in(home, &regs);
+        }
+        assert!(home_slot.is_null());
+    }
+
+    /// [`unregister_mutator`] itself nulls each homed interpreter's
+    /// `home_slot` before this thread's `BH_INTERP_ROOTS` TLS destructor
+    /// runs. After that, "home non-null" means "traced by a registered
+    /// mutator".
+    #[test]
+    fn unregister_mutator_nulls_bh_interp_home_slot_before_tls_drop() {
+        let _lock = TEST_MUTEX.lock();
+        let slot = std::sync::atomic::AtomicPtr::<()>::new(std::ptr::null_mut());
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                register_mutator();
+                let mut regs = vec![0x1000_i64; 2];
+                let mut tmpreg = 0i64;
+                let mut exc = 0i64;
+                let mut vable = 0i64;
+                let mut pending = 0i64;
+                let home = bh_interp_roots_home();
+                unsafe {
+                    register_bh_interp_in(
+                        home,
+                        &mut regs,
+                        &mut tmpreg,
+                        &mut exc,
+                        &mut vable,
+                        &mut pending,
+                        std::ptr::null(),
+                        slot.as_ptr() as *mut *const (),
+                    );
+                }
+                assert!(!slot.load(std::sync::atomic::Ordering::SeqCst).is_null());
+                unregister_mutator();
+                assert!(
+                    slot.load(std::sync::atomic::Ordering::SeqCst).is_null(),
+                    "unregister_mutator nulls home_slot before the TLS destructor"
+                );
+            });
+        });
     }
 
     fn jf_root_stack_base_for_test() -> usize {

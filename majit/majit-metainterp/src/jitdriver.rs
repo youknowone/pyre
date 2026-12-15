@@ -406,10 +406,10 @@ pub fn drive_single_frame_blackhole(
     bh.virtualizable_stack_base = virtualizable_stack_base;
 
     // `acquire_interp` registered the live Vec
-    // (`register_bh_interp_with_live`). Do not also capture
+    // (`register_bh_interp_in`). Do not also capture
     // `registers_r.as_mut_slice()`: `setposition` may grow the bank and
     // the captured data pointer would dangle.
-    debug_assert!(bh.rooted);
+    debug_assert!(bh.rooted());
     let current_exc = if raising_exception {
         last_exc_value
     } else {
