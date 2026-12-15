@@ -22754,7 +22754,12 @@ pub struct MetaInterpStaticData {
     /// `metainterp_sd` and every consumer (optimizer,
     /// resume rebuild, tracing-side `vrefinfo.tracing_*_residual_call`)
     /// reads it from there.
-    pub virtualref_info: GilCell<crate::virtualref::VirtualRefInfo>,
+    ///
+    /// Set at most once by `pyjitpl.py` `MetaInterpStaticData.finish_setup`
+    /// (`self.virtualref_info = codewriter.callcontrol.virtualref_info`).
+    /// Empty until that assignment or the first getter, which fills
+    /// `VirtualRefInfo::default`.
+    pub virtualref_info: GilCell<std::cell::OnceCell<crate::virtualref::VirtualRefInfo>>,
     /// `compile.py` `make_and_attach_done_descrs(targets)`
     /// attaches these five singletons to every target.  RPython calls
     /// `make_and_attach_done_descrs([self, cpu])` at
@@ -23092,17 +23097,29 @@ impl MetaInterpStaticData {
     }
     /// GilCell borrow ends before return; the caller must not run Python, release the GIL, or re-enter the JIT while using the copy.
     pub fn virtualref_info(&self) -> crate::virtualref::VirtualRefInfo {
-        let info = unsafe { &*self.virtualref_info.get() };
-        info.clone()
+        self.virtualref_info_ref().clone()
     }
-    /// `metainterp_sd.virtualref_info` read in place. `set_virtualref_info`
-    /// runs only during setup, never while a resume holds this borrow.
+    /// `metainterp_sd.virtualref_info` read in place. The OnceCell is
+    /// published at `pyjitpl.py` `MetaInterpStaticData.finish_setup` or
+    /// filled with `VirtualRefInfo::default` on the first read.
     pub fn virtualref_info_ref(&self) -> &crate::virtualref::VirtualRefInfo {
+        // SAFETY: `GilCell::get` is the GIL contract used by the other
+        // `MetaInterpStaticData` accessors. `OnceCell` never invalidates a
+        // published `&VirtualRefInfo`.
         unsafe { &*self.virtualref_info.get() }
+            .get_or_init(crate::virtualref::VirtualRefInfo::default)
     }
-    /// GilCell borrow ends before return; the caller must not run Python, release the GIL, or re-enter the JIT while using the copy.
+    /// `pyjitpl.py` `MetaInterpStaticData.finish_setup`
+    /// `self.virtualref_info = codewriter.callcontrol.virtualref_info`.
+    /// Panics on a second set; tests that need another value build a
+    /// fresh `MetaInterpStaticData`.
     pub fn set_virtualref_info(&self, info: crate::virtualref::VirtualRefInfo) {
-        unsafe { *self.virtualref_info.get() = info }
+        let cell = unsafe { &*self.virtualref_info.get() };
+        if cell.set(info).is_err() {
+            panic!(
+                "set_virtualref_info: already set (pyjitpl.py MetaInterpStaticData.finish_setup)"
+            );
+        }
     }
     /// GilCell borrow ends before return; the caller must not run Python, release the GIL, or re-enter the JIT while using the copy.
     pub fn propagate_exception_descr(&self) -> Option<majit_ir::DescrRef> {
@@ -23436,7 +23453,7 @@ impl MetaInterpStaticData {
             jitdrivers_sd: GilCell::new(Vec::new()),
             bh_jitdrivers_sd: GilCell::new(None),
             blackholeinterpbuilder: SharedBlackholeInterpBuilder::default(),
-            virtualref_info: GilCell::new(crate::virtualref::VirtualRefInfo::default()),
+            virtualref_info: GilCell::new(std::cell::OnceCell::new()),
             done_with_this_frame_descr_void: None,
             done_with_this_frame_descr_int: None,
             done_with_this_frame_descr_ref: None,

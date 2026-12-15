@@ -9318,8 +9318,6 @@ impl<S: JitState> JitDriver<S> {
         let (mut bh, vable_ptr) = {
             let attempt = unsafe { &mut *attempt };
             let cpu = attempt.meta.blackhole_cpu();
-            let vrefinfo: *const crate::virtualref::VirtualRefInfo =
-                attempt.meta.staticdata.virtualref_info_ref();
             let liveness_info = attempt.meta.staticdata.liveness_info();
             let all_liveness = attempt.liveness_cache.slice(&liveness_info);
             let builder_cell = &attempt.meta.staticdata.blackholeinterpbuilder
@@ -9338,6 +9336,7 @@ impl<S: JitState> JitDriver<S> {
                         Self::sync_bh_builder_jitdrivers_sd(&mut bh_builder, jitdrivers_sd);
                     }
                 });
+            let vrefinfo = attempt.meta.staticdata.virtualref_info_ref();
             crate::resume::blackhole_from_resumedata(
                 &mut bh_builder,
                 &jitcodes,
@@ -9346,8 +9345,7 @@ impl<S: JitState> JitDriver<S> {
                 fail_args,
                 rd_virtuals_slice,
                 Some(rd_pendingfields),
-                // SAFETY: `set_virtualref_info` runs only during setup.
-                Some(unsafe { &*vrefinfo } as &dyn crate::resume::VRefInfo),
+                Some(vrefinfo as &dyn crate::resume::VRefInfo),
                 vinfo
                     .as_ref()
                     .map(|a| a.as_ref() as &dyn crate::resume::VirtualizableInfo),
