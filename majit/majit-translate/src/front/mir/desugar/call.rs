@@ -10735,16 +10735,11 @@ impl<'a> Lowering<'a> {
         }
         // Capture carrier `Result<T, PyError>::unwrap_or(res, default)` for
         // `front::result_exc` LastException fusion (`except OperationError`).
-        // Plain Option / Result stay residual Method calls whose core bodies
-        // CHARON_CORE_INCLUDE translates. A non-carrier miss leaves that call.
-        if let OpKind::Call {
-            target: CallTarget::Method { name, .. },
-            args,
-            ..
-        } = &op_kind
-            && args.len() == 2
-            && name == "unwrap_or"
-        {
+        // Also takes the static `result::Result::unwrap_or` FunctionPath
+        // spelling (specialized leaf). Plain Option / Result stay residual
+        // Method calls whose core bodies CHARON_CORE_INCLUDE translates.
+        // A non-carrier miss leaves that call.
+        if is_result_unwrap_or_call(&op_kind) {
             if let Some(site) = self.recognize_carrier_combinator_site(
                 first_arg_ty.as_ref(),
                 &result_var,
@@ -13244,6 +13239,33 @@ fn fun_decl_name_segments(fd: &FunDecl) -> Vec<String> {
             _ => None,
         })
         .collect()
+}
+
+/// `Result::unwrap_or` as a Method or as the static `result::Result::unwrap_or`
+/// FunctionPath (including a specialized leaf). Two arguments: the Result and
+/// the default.
+pub(in crate::front::mir) fn is_result_unwrap_or_call(op_kind: &OpKind) -> bool {
+    let OpKind::Call { target, args, .. } = op_kind else {
+        return false;
+    };
+    if args.len() != 2 {
+        return false;
+    }
+    match target {
+        CallTarget::Method { name, .. } => name == "unwrap_or",
+        CallTarget::FunctionPath { segments, .. } => {
+            let segs: Vec<&str> = segments.iter().map(String::as_str).collect();
+            let Some((leaf, owner)) = segs.split_last() else {
+                return false;
+            };
+            crate::front::clause_spec::unspecialized_leaf(leaf) == "unwrap_or"
+                && matches!(
+                    owner,
+                    ["core" | "std", "result", "<Impl>" | "Result"] | ["result", "Result"]
+                )
+        }
+        _ => false,
+    }
 }
 
 /// Exclusive `Range { start, end }` bounds for a dropped `Vec::drain`.

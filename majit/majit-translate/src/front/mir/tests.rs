@@ -93527,3 +93527,50 @@ fn fmt_collapse_admits_a_str_ref_interpolant() {
         }
     }
 }
+
+fn result_unwrap_or_call_kind(target: CallTarget, n_args: usize) -> OpKind {
+    let args: Vec<Variable> = (0..n_args).map(|_| Variable::new()).collect();
+    OpKind::Call {
+        target,
+        args: crate::model::call_args(args),
+        result_ty: ValueType::Int,
+    }
+}
+
+#[test]
+fn result_unwrap_or_predicate_accepts_the_specialized_function_path() {
+    use super::desugar::call::is_result_unwrap_or_call;
+    assert!(is_result_unwrap_or_call(&result_unwrap_or_call_kind(
+        CallTarget::function_path([
+            "result",
+            "Result",
+            "unwrap_or__spec_i64_RBigIntError_288b4e3a3c93b06c",
+        ]),
+        2,
+    )));
+    assert!(is_result_unwrap_or_call(&result_unwrap_or_call_kind(
+        CallTarget::function_path(["core", "result", "Result", "unwrap_or"]),
+        2,
+    )));
+    assert!(is_result_unwrap_or_call(&result_unwrap_or_call_kind(
+        CallTarget::method("unwrap_or", Some("core::result::Result".into())),
+        2,
+    )));
+}
+
+#[test]
+fn result_unwrap_or_predicate_rejects_other_owners_and_leaves() {
+    use super::desugar::call::is_result_unwrap_or_call;
+    assert!(!is_result_unwrap_or_call(&result_unwrap_or_call_kind(
+        CallTarget::function_path(["option", "Option", "unwrap_or__spec_x"]),
+        2,
+    )));
+    assert!(!is_result_unwrap_or_call(&result_unwrap_or_call_kind(
+        CallTarget::function_path(["result", "Result", "unwrap_or_else__spec_x"]),
+        2,
+    )));
+    assert!(!is_result_unwrap_or_call(&result_unwrap_or_call_kind(
+        CallTarget::function_path(["result", "Result", "unwrap_or"]),
+        1,
+    )));
+}
