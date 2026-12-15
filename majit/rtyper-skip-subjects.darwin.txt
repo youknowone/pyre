@@ -2,11 +2,10 @@
 # Ratcheted by scripts/check-rtyper-skip-subjects.py: a name may
 # leave this list, and may not join it.  Empty is the epic's
 # done-when.
-# corpus=92f75c348dcbd528 platform=darwin
+# corpus=86f6ce96dddabcad platform=darwin
 two-phase-annotate-skipped	baseobjspace::fixedview_impl__spec_c684d1c2f14dd62d
 two-phase-annotate-skipped	bool::<Impl>::then__spec_PyError_closure_1_87bfa570c7a93d51
 two-phase-annotate-skipped	builtins::os_error_family_new__spec_exc_os_error_____4bdc9cd5fef31fb7
-two-phase-annotate-skipped	display::with_repr_ec__spec____closure_c76357c5bb421fdd
 two-phase-annotate-skipped	engine::State::py_match__spec_Utf8Drive_5bc098016ffff0ff
 two-phase-annotate-skipped	engine::State::py_match__spec___u8__a20f927eab4970b3
 two-phase-annotate-skipped	error::write_exception_from_parts__spec_Global__d6f1eb33c3bf8ff4
@@ -380,8 +379,6 @@ two-phase-annotate-skipped	pyre_interpreter::codec_engine::encode_raw_unicode_es
 two-phase-annotate-skipped	pyre_interpreter::codec_engine::encode_utf16
 two-phase-annotate-skipped	pyre_interpreter::codec_engine::encode_utf32
 two-phase-annotate-skipped	pyre_interpreter::codec_engine::encode_utf8
-two-phase-annotate-skipped	pyre_interpreter::display::<Impl>::drop
-two-phase-annotate-skipped	pyre_interpreter::display::ReprGuard::<Impl>::drop_in_place
 two-phase-annotate-skipped	pyre_interpreter::display::base_exception_str_wtf8
 two-phase-annotate-skipped	pyre_interpreter::display::builtin_subclass_dunder_obj
 two-phase-annotate-skipped	pyre_interpreter::display::exc_user_dunder_obj
@@ -390,8 +387,6 @@ two-phase-annotate-skipped	pyre_interpreter::display::exception_kind_str_wtf8
 two-phase-annotate-skipped	pyre_interpreter::display::module_user_dunder_obj
 two-phase-annotate-skipped	pyre_interpreter::display::py_str_display
 two-phase-annotate-skipped	pyre_interpreter::display::py_str_wtf8
-two-phase-annotate-skipped	pyre_interpreter::display::repr_leave_at
-two-phase-annotate-skipped	pyre_interpreter::display::repr_leave_at::<Impl>::call_once
 two-phase-annotate-skipped	pyre_interpreter::display::try_call_dunder_obj
 two-phase-annotate-skipped	pyre_interpreter::display::try_call_dunder_obj_above_object
 two-phase-annotate-skipped	pyre_interpreter::display::try_call_dunder_wtf8
@@ -517,7 +512,6 @@ two-phase-annotate-skipped	pyre_interpreter::executioncontext::<Impl>::exception
 two-phase-annotate-skipped	pyre_interpreter::executioncontext::<Impl>::exception_trace__AccessDirect_None
 two-phase-annotate-skipped	pyre_interpreter::executioncontext::<Impl>::leave
 two-phase-annotate-skipped	pyre_interpreter::executioncontext::<Impl>::leaveframe_trace
-two-phase-annotate-skipped	pyre_interpreter::executioncontext::<Impl>::repr_active_leave_at
 two-phase-annotate-skipped	pyre_interpreter::executioncontext::<Impl>::return_trace
 two-phase-annotate-skipped	pyre_interpreter::executioncontext::<Impl>::run_trace_func
 two-phase-annotate-skipped	pyre_interpreter::executioncontext::<Impl>::run_trace_func__AccessDirect_None
