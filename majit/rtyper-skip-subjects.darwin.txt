@@ -2,7 +2,7 @@
 # Ratcheted by scripts/check-rtyper-skip-subjects.py: a name may
 # leave this list, and may not join it.  Empty is the epic's
 # done-when.
-# corpus=918571561f7bffbe platform=darwin
+# corpus=9d5d6197a6e9702e platform=darwin
 two-phase-annotate-skipped	baseobjspace::fixedview_impl__spec_c684d1c2f14dd62d
 two-phase-annotate-skipped	bool::<Impl>::then__spec_PyError_closure_1_87bfa570c7a93d51
 two-phase-annotate-skipped	builtins::os_error_family_new__spec_exc_os_error_____4bdc9cd5fef31fb7
@@ -152,7 +152,6 @@ two-phase-annotate-skipped	pyre_interpreter::baseobjspace::_unpackiterable_unkno
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::abstract_isclass_w
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::accumulate_next_w
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::add_internal_exception_note
-two-phase-annotate-skipped	pyre_interpreter::baseobjspace::async_gen_asend_do_send
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::base_exception_add_note
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::buffer_bytes
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::builtin_iter_override

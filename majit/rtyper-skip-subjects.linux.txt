@@ -2,7 +2,7 @@
 # Ratcheted by scripts/check-rtyper-skip-subjects.py: a name may
 # leave this list, and may not join it.  Empty is the epic's
 # done-when.
-# corpus=d4110df18c92dc7a platform=linux
+# corpus=5b5d20f4c97691c5 platform=linux
 two-phase-annotate-skipped	baseobjspace::fixedview_impl__spec_c684d1c2f14dd62d
 two-phase-annotate-skipped	bool::<Impl>::then__spec_PyError_closure_1_87bfa570c7a93d51
 two-phase-annotate-skipped	builtins::os_error_family_new__spec_exc_os_error_____4bdc9cd5fef31fb7
@@ -12,7 +12,6 @@ two-phase-annotate-skipped	error::write_exception_from_parts__spec_Global__d6f1e
 two-phase-annotate-skipped	eval_loop_jit_portal
 two-phase-annotate-skipped	filter_jitdriver_portal_portal
 two-phase-annotate-skipped	list_extend_portal_portal
-two-phase-annotate-skipped	module::_cffi_backend::ffi_obj::ffi_error__spec_String_50f799566915b726
 two-phase-annotate-skipped	module::_io::buffered_random::W_BufferedRandom::with_lock__spec_PyObject_closure_432f9a978308aeed
 two-phase-annotate-skipped	module::_io::buffered_random::W_BufferedRandom::with_lock__spec_PyObject_closure_c12c3907b919d7d6
 two-phase-annotate-skipped	module::_io::buffered_random::W_BufferedRandom::with_lock__spec_PyObject_closure_c63d01475cadc446
@@ -1372,8 +1371,8 @@ two-phase-annotate-skipped	pyre_interpreter::warn::warn_category_w_source
 two-phase-annotate-skipped	pyre_interpreter::warn::warn_deprecation
 two-phase-annotate-skipped	pyre_jit::eval::eval_loop_jit
 two-phase-annotate-skipped	pyre_module::module::_cffi_backend::cdataobj::__majit_wrap_cdata_call
-two-phase-annotate-skipped	pyre_module::module::_cffi_backend::cglob::fetch_global_var_addr
 two-phase-annotate-skipped	pyre_module::module::_cffi_backend::cglob::read_global_var
+two-phase-annotate-skipped	pyre_module::module::_cffi_backend::cglob::write_global_var
 two-phase-annotate-skipped	pyre_module::module::_cffi_backend::ctypefunc::call
 two-phase-annotate-skipped	pyre_module::module::_cffi_backend::ctypefunc::do_call
 two-phase-annotate-skipped	pyre_module::module::_cffi_backend::ctypeobj::<Impl>::as_object
@@ -1387,7 +1386,6 @@ two-phase-annotate-skipped	pyre_module::module::_cffi_backend::ctypeprim::conver
 two-phase-annotate-skipped	pyre_module::module::_cffi_backend::ctypeprim::convert_from_object_longdouble
 two-phase-annotate-skipped	pyre_module::module::_cffi_backend::ctypeprim::convert_from_object_longlong
 two-phase-annotate-skipped	pyre_module::module::_cffi_backend::ctypeprim::convert_from_object_ulonglong
-two-phase-annotate-skipped	pyre_module::module::_cffi_backend::ctypeprim::overflow
 two-phase-annotate-skipped	pyre_module::module::_cffi_backend::ctypeprim::unpack_complex
 two-phase-annotate-skipped	pyre_module::module::_cffi_backend::ctypeptr::accept_movable_str
 two-phase-annotate-skipped	pyre_module::module::_cffi_backend::ctypeptr::array_convert_from_object
@@ -1405,12 +1403,14 @@ two-phase-annotate-skipped	pyre_module::module::_cffi_backend::ctypestruct::conv
 two-phase-annotate-skipped	pyre_module::module::_cffi_backend::ctypestruct::copy_and_convert_to_object
 two-phase-annotate-skipped	pyre_module::module::_cffi_backend::ctypestruct::copy_from_same
 two-phase-annotate-skipped	pyre_module::module::_cffi_backend::lib_obj::__majit_wrap_lib_getattribute
+two-phase-annotate-skipped	pyre_module::module::_cffi_backend::lib_obj::__majit_wrap_lib_setattr
 two-phase-annotate-skipped	pyre_module::module::_cffi_backend::lib_obj::get_attr
 two-phase-annotate-skipped	pyre_module::module::_cffi_backend::misc::as_long
+two-phase-annotate-skipped	pyre_module::module::_cffi_backend::misc::as_long_from_err
 two-phase-annotate-skipped	pyre_module::module::_cffi_backend::misc::as_long_long
 two-phase-annotate-skipped	pyre_module::module::_cffi_backend::misc::as_unsigned_long
 two-phase-annotate-skipped	pyre_module::module::_cffi_backend::misc::as_unsigned_long_long
-two-phase-annotate-skipped	pyre_module::module::_cffi_backend::newtype::ffi_error
+two-phase-annotate-skipped	pyre_module::module::_cffi_backend::misc::as_unsigned_long_long_from_err
 two-phase-annotate-skipped	pyre_module::module::_csv::<Impl>::__new__
 two-phase-annotate-skipped	pyre_module::module::_csv::<Impl>::allocate_instance
 two-phase-annotate-skipped	pyre_module::module::_csv::__majit_wrap___new__
