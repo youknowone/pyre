@@ -122,13 +122,15 @@ fn bh_jitdrivers_sd(
 impl crate::pyjitpl::MetaInterpStaticData {
     /// `metainterp_sd.jitdrivers_sd` in the blackhole's row type, indexed by
     /// `jdindex` like the static data it is cast from.
-    /// GilCell borrow ends before return; the caller must not run Python, release the GIL, or re-enter the JIT while using the copy.
-    pub fn bh_jitdrivers_sd(&self) -> std::sync::Arc<[crate::blackhole::BhJitDriverSd]> {
-        let existing = {
-            let cell = unsafe { &*self.bh_jitdrivers_sd.get() };
-            cell.clone()
-        };
-        if let Some(table) = existing {
+    /// GilCell borrow ends before return; `f` must not run Python, release the GIL, or re-enter the JIT.
+    pub fn with_bh_jitdrivers_sd<R>(
+        &self,
+        f: impl FnOnce(&std::sync::Arc<[crate::blackhole::BhJitDriverSd]>) -> R,
+    ) -> R {
+        let table_ptr = unsafe { (*self.bh_jitdrivers_sd.get()).as_ref() }
+            .map(|table| table as *const std::sync::Arc<[crate::blackhole::BhJitDriverSd]>);
+        if let Some(table_ptr) = table_ptr {
+            let table = unsafe { &*table_ptr };
             debug_assert!(
                 self.with_jitdrivers_sd(|jds| {
                     table.len() == jds.len()
@@ -141,13 +143,18 @@ impl crate::pyjitpl::MetaInterpStaticData {
                 "bh_jitdrivers_sd outlived a `jitdrivers_sd` write that did not run \
                  `finish_setup_descrs_for_jitdrivers`"
             );
-            return table;
+            return f(table);
         }
         let built = build_bh_jitdrivers_sd(self);
         unsafe {
             *self.bh_jitdrivers_sd.get() = Some(std::sync::Arc::clone(&built));
         }
-        built
+        f(&built)
+    }
+
+    /// GilCell borrow ends before return; the caller must not run Python, release the GIL, or re-enter the JIT while using the copy.
+    pub fn bh_jitdrivers_sd(&self) -> std::sync::Arc<[crate::blackhole::BhJitDriverSd]> {
+        self.with_bh_jitdrivers_sd(std::sync::Arc::clone)
     }
 }
 
@@ -8641,11 +8648,23 @@ impl<S: JitState> JitDriver<S> {
         portal_rca: bool,
         saved_vable_ptr: &SavedVablePtr,
     ) -> Option<PortalControl> {
+        // `warmstate.py` keeps `MetaInterp` as a C stack local of
+        // `execute_assembler` / `handle_fail`. Resolve the thread word once.
+        let attempt: *mut TraceAttempt<S> = self.ensure_attempt();
+        // SAFETY: `ensure_attempt` returns this thread's live attempt, owned by
+        // the driver's live list, and nothing between here and the return
+        // unlinks it (`park_nested_trace` / `restore_nested_trace` /
+        // `drop_idle_base_attempt` / `set_current_trace_attempt` are not
+        // reached from `handle_fail`, `resume_in_blackhole_control`, or
+        // `trace_and_compile_from_bridge`).
         // `compile.py handle_fail(self, deadframe, ...)` is a method on
         // the descr reached through `jf_descr`. Borrow it off the
         // deadframe; `get_latest_descr_arc` / `ExitDescr::to_arc` is
         // the non-plain path that still needs a shared hold.
-        let fd = self.attempt().meta.backend().get_latest_descr(&frame);
+        let fd = unsafe { &mut *attempt }
+            .meta
+            .backend()
+            .get_latest_descr(&frame);
         if let Some(rgd) = crate::compile::plain_resume_guard(fd) {
             // `compile.py ResumeGuardDescr.handle_fail` has one body. A
             // driver whose virtualizable carries no `vable_token` (a
@@ -8656,8 +8675,7 @@ impl<S: JitState> JitDriver<S> {
             // driver's slot. `MetaInterp::virtualizable_info` scans for an
             // elected sibling; `handle_fail` is a method on this portal.
             let jitdriver_sd = self.index().unwrap_or(0);
-            let restore = match self
-                .attempt()
+            let restore = match unsafe { &mut *attempt }
                 .meta
                 .staticdata
                 .with_jitdriver_sd(jitdriver_sd, |jd| {
@@ -8676,6 +8694,7 @@ impl<S: JitState> JitDriver<S> {
                     self.restore_trace_vable_ptr(saved_vable_ptr);
                 }
                 return self.handle_fail(
+                    attempt,
                     &frame,
                     green_key,
                     target_pc,
@@ -8687,8 +8706,7 @@ impl<S: JitState> JitDriver<S> {
                 );
             }
         }
-        let mut result = self
-            .attempt_mut()
+        let mut result = unsafe { &mut *attempt }
             .meta
             .consume_executed_frame(green_key, frame);
         self.consume_compiled_entry_result(
@@ -8778,6 +8796,7 @@ impl<S: JitState> JitDriver<S> {
     /// (none, or one without a `vable_token`).
     fn handle_fail(
         &mut self,
+        attempt: *mut TraceAttempt<S>,
         deadframe: &majit_backend::DeadFrame,
         green_key: u64,
         target_pc: usize,
@@ -8789,7 +8808,9 @@ impl<S: JitState> JitDriver<S> {
     ) -> Option<PortalControl> {
         crate::io_buffer::io_buffer_commit();
         let fd: &dyn majit_ir::FailDescr = rgd;
-        self.attempt_mut().meta.record_guard_failure_event(
+        // SAFETY: same live attempt `dispatch_handle_fail_control` resolved;
+        // this path does not unlink it.
+        unsafe { &mut *attempt }.meta.record_guard_failure_event(
             green_key,
             fd,
             rgd.back_edge_poll
@@ -8814,7 +8835,7 @@ impl<S: JitState> JitDriver<S> {
         // `cpu.get_value_direct`. Pass the deadframe so that
         // arm can load the operand; a plain guard does no
         // `get_value_direct` / `descr_owning_clt` work.
-        let (must_compile, _) = self.attempt_mut().meta.must_compile_resume_guard(
+        let (must_compile, _) = unsafe { &mut *attempt }.meta.must_compile_resume_guard(
             rgd,
             &[],
             None,
@@ -8848,8 +8869,17 @@ impl<S: JitState> JitDriver<S> {
             return Some(PortalControl::Legacy(resume));
         }
         Some(
-            self.resume_in_blackhole_control(fd, Some(rgd), Some(deadframe), None, 0, state, env)
-                .unwrap_or_else(|| self.fail_blackhole_resume(green_key, state)),
+            self.resume_in_blackhole_control(
+                attempt,
+                fd,
+                Some(rgd),
+                Some(deadframe),
+                None,
+                0,
+                state,
+                env,
+            )
+            .unwrap_or_else(|| self.fail_blackhole_resume(green_key, state)),
         )
     }
 
@@ -9217,6 +9247,7 @@ impl<S: JitState> JitDriver<S> {
     /// image to the generated portal (`warmspot.py handle_jitexception`).
     fn resume_in_blackhole_control(
         &mut self,
+        attempt: *mut TraceAttempt<S>,
         fd: &dyn majit_ir::FailDescr,
         rgd: Option<&crate::compile::ResumeGuardDescr>,
         deadframe: Option<&majit_backend::DeadFrame>,
@@ -9245,14 +9276,25 @@ impl<S: JitState> JitDriver<S> {
         };
         let rd_virtuals_slice = guard_virtuals.as_ref().map(|infos| infos.as_slice());
         let _ = env;
-        let jitcodes = self.attempt().meta.jitcodes_snapshot();
+        // SAFETY: `attempt` is this thread's live attempt the caller resolved;
+        // nothing in this function parks or unlinks it (`blackhole.py`
+        // `resume_in_blackhole` reads `metainterp_sd` as a field of the
+        // `MetaInterp` stack local). The allocator borrow is of a different
+        // field (`blackhole_allocator`) and does not alias the attempt.
+        let jitcodes = unsafe { &mut *attempt }.meta.jitcodes_snapshot();
         if self.state_field_layout.total_live_values() == 0 {
             self.state_field_layout = Self::seed_state_field_layout_slow(
-                &self.attempt().meta.staticdata.blackholeinterpbuilder,
+                &unsafe { &mut *attempt }
+                    .meta
+                    .staticdata
+                    .blackholeinterpbuilder,
                 state,
             );
         }
-        let (attempt, allocator_opt) = self.attempt_and_blackhole_allocator();
+        let allocator_opt = self
+            .blackhole_allocator
+            .as_deref()
+            .map(|allocator| allocator as &dyn crate::resume::BlackholeAllocator);
         let fallback_alloc = crate::resume::NullAllocator;
         let allocator: &dyn crate::resume::BlackholeAllocator =
             allocator_opt.unwrap_or(&fallback_alloc);
@@ -9264,24 +9306,38 @@ impl<S: JitState> JitDriver<S> {
             Some(src) => src,
             None => {
                 if let Some(frame) = deadframe {
-                    fallback_raw = attempt.meta.raw_exit_slots_from_deadframe(frame, fd);
+                    fallback_raw = unsafe { &mut *attempt }
+                        .meta
+                        .raw_exit_slots_from_deadframe(frame, fd);
                 }
                 majit_backend::FailArgSource::Slice(&fallback_raw)
             }
         };
-        let vinfo = attempt.meta.virtualizable_info();
+        let vinfo = unsafe { &mut *attempt }.meta.virtualizable_info();
         let seed_vinfo_ptr = seed_deopt_vinfo_ptr(vinfo.as_ref());
-        let jitdrivers_sd = bh_jitdrivers_sd(&attempt.meta.staticdata);
-        let vrefinfo = attempt.meta.staticdata.virtualref_info_ref();
         let (mut bh, vable_ptr) = {
+            let attempt = unsafe { &mut *attempt };
             let cpu = attempt.meta.blackhole_cpu();
+            let vrefinfo: *const crate::virtualref::VirtualRefInfo =
+                attempt.meta.staticdata.virtualref_info_ref();
             let liveness_info = attempt.meta.staticdata.liveness_info();
             let all_liveness = attempt.liveness_cache.slice(&liveness_info);
-            let mut bh_builder = attempt.meta.staticdata.blackholeinterpbuilder.borrow_mut();
+            let builder_cell = &attempt.meta.staticdata.blackholeinterpbuilder
+                as *const crate::pyjitpl::SharedBlackholeInterpBuilder;
+            // SAFETY: `blackholeinterpbuilder` is a disjoint field from the
+            // `bh_jitdrivers_sd` GilCell `with_bh_jitdrivers_sd` borrows.
+            // `blackhole.py` `resume_in_blackhole` reads both as fields of
+            // `metainterp_sd`.
+            let mut bh_builder = unsafe { &*builder_cell }.borrow_mut();
             bh_builder.debug_assert_cpu(cpu);
-            if !std::sync::Arc::ptr_eq(&bh_builder.jitdrivers_sd, &jitdrivers_sd) {
-                Self::sync_bh_builder_jitdrivers_sd(&mut bh_builder, &jitdrivers_sd);
-            }
+            attempt
+                .meta
+                .staticdata
+                .with_bh_jitdrivers_sd(|jitdrivers_sd| {
+                    if !std::sync::Arc::ptr_eq(&bh_builder.jitdrivers_sd, jitdrivers_sd) {
+                        Self::sync_bh_builder_jitdrivers_sd(&mut bh_builder, jitdrivers_sd);
+                    }
+                });
             crate::resume::blackhole_from_resumedata(
                 &mut bh_builder,
                 &jitcodes,
@@ -9290,7 +9346,8 @@ impl<S: JitState> JitDriver<S> {
                 fail_args,
                 rd_virtuals_slice,
                 Some(rd_pendingfields),
-                Some(vrefinfo as &dyn crate::resume::VRefInfo),
+                // SAFETY: `set_virtualref_info` runs only during setup.
+                Some(unsafe { &*vrefinfo } as &dyn crate::resume::VRefInfo),
                 vinfo
                     .as_ref()
                     .map(|a| a.as_ref() as &dyn crate::resume::VirtualizableInfo),
@@ -9304,6 +9361,7 @@ impl<S: JitState> JitDriver<S> {
             Self::seed_vable_on_bh_chain(&mut bh, seed_vinfo_ptr, vable_ptr);
         }
         let exception = {
+            let attempt = unsafe { &mut *attempt };
             let mut pool = crate::pyjitpl::SharedBlackholeInterpPool::new(
                 &attempt.meta.staticdata.blackholeinterpbuilder,
             );
@@ -9321,7 +9379,10 @@ impl<S: JitState> JitDriver<S> {
         }
         Some(PortalControl::JitException {
             exception,
-            terminal: attempt.meta.blackhole_terminal_scratch.is_some(),
+            terminal: unsafe { &mut *attempt }
+                .meta
+                .blackhole_terminal_scratch
+                .is_some(),
         })
     }
 
@@ -9763,7 +9824,16 @@ impl<S: JitState> JitDriver<S> {
         compiled_meta: &S::Meta,
     ) -> Option<PortalResume> {
         let control = self
-            .resume_in_blackhole_control(fd, rgd, deadframe, all_virtuals, guard_exc, state, env)
+            .resume_in_blackhole_control(
+                self.ensure_attempt(),
+                fd,
+                rgd,
+                deadframe,
+                all_virtuals,
+                guard_exc,
+                state,
+                env,
+            )
             .unwrap_or_else(|| self.fail_blackhole_resume(green_key, state));
         self.finish_portal_control(control, state, compiled_meta, target_pc, green_key)
     }
