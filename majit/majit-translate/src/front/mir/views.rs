@@ -6750,7 +6750,7 @@ pub(in crate::front::mir) fn is_slice_from_ref_name(name: &str) -> bool {
 }
 
 pub(in crate::front::mir) fn is_vec_extend_segments(segments: &[String]) -> bool {
-    segments == ["vec", "Vec", "extend"]
+    rust_vec_std_leaf(segments) == Some("extend")
 }
 
 /// Whether a call operand is a concrete `Vec<T>` value (possibly borrowed).
@@ -11265,6 +11265,7 @@ pub(in crate::front::mir) fn rust_vec_std_leaf(segments: &[String]) -> Option<&s
     // `call_target_segments` names a Charon instance `leaf__spec_<hash>`
     // (`spec_leaf` / `FunctionDesc.cachedgraph`). The std item is the
     // template leaf (`unspecialized_leaf`).
+
     matches
         .then(|| crate::front::clause_spec::template_callable_leaf(segments[idx[n - 1]].as_str()))
 }
@@ -11396,7 +11397,13 @@ pub(in crate::front::mir) fn path_segments_respecting_angles(path: &str) -> Vec<
 
 /// `alloc::vec::from_elem`, the call `vec![item; count]` lowers to.
 pub(in crate::front::mir) fn is_alloc_vec_from_elem(segments: &[String]) -> bool {
-    matches!(segments, [a, b, c] if a == "alloc" && b == "vec" && c == "from_elem")
+    matches!(
+        segments,
+        [a, b, c]
+            if a == "alloc"
+                && b == "vec"
+                && crate::front::clause_spec::template_callable_leaf(c) == "from_elem"
+    )
 }
 
 /// The `Vec` operation and item kind of a `Vec::new()` /
@@ -11455,7 +11462,14 @@ pub(in crate::front::mir) fn rust_vec_std_call(
 
 /// `core::slice::<Impl>::reverse`.
 pub(in crate::front::mir) fn is_core_slice_reverse(segments: &[String]) -> bool {
-    matches!(segments, [a, b, c, d] if a == "core" && b == "slice" && c == "<Impl>" && d == "reverse")
+    matches!(
+        segments,
+        [a, b, c, d]
+            if a == "core"
+                && b == "slice"
+                && c == "<Impl>"
+                && crate::front::clause_spec::template_callable_leaf(d) == "reverse"
+    )
 }
 
 /// Item kind of the `Vec` of one-word items whose `deref` / `deref_mut`

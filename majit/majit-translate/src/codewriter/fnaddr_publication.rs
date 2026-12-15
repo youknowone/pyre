@@ -20,6 +20,8 @@ use crate::pipeline::{SymbolicFnaddrTarget, SymbolicTargetDecl, TyShape};
 const RESULT_PATH: &str = "core::result::Result";
 const OPTION_PATH: &str = "core::option::Option";
 const NONNULL_PATH: &str = "core::ptr::non_null::NonNull";
+const LAYOUT_PATH: &str = "core::alloc::layout::Layout";
+const ALLOC_LAYOUT_PATH: &str = "alloc::layout::Layout";
 const PYERROR_PATH: &str = "pyre_interpreter::error::PyError";
 
 /// Element of a reconstructed slice, GcArray, or `Vec`.
@@ -258,6 +260,14 @@ fn is_nonnull_adt(ty: &TyShape) -> bool {
                 && !matches!(args.first(), Some(TyShape::Other)))
 }
 
+/// Charon names `Layout` at `core::alloc::layout::Layout`. rustc re-exports
+/// `core::alloc::Layout` with private fields, so a Record adapter cannot
+/// project `value.0` / `value.1`. Same class as [`is_nonnull_adt`]: a std
+/// ADT that is not a GC `RecordRepr`.
+fn is_layout_adt(ty: &TyShape) -> bool {
+    matches!(ty, TyShape::Adt { path, .. } if path == LAYOUT_PATH || path == ALLOC_LAYOUT_PATH)
+}
+
 fn is_option_nonnull(ty: &TyShape) -> bool {
     match ty {
         TyShape::Adt { path, args, .. } if path == OPTION_PATH && args.len() == 1 => {
@@ -468,7 +478,8 @@ fn is_record_adt(ty: &TyShape) -> bool {
                 && vec_elem(ty).is_none()
                 && !is_gc_object_adt(ty)
                 && !is_owned_heap_adt(ty)
-                && !is_closure_adt(ty) =>
+                && !is_closure_adt(ty)
+                && !is_layout_adt(ty) =>
         {
             true
         }
@@ -3125,10 +3136,24 @@ fn split_top_level_args(inner: &str) -> Vec<&str> {
     args
 }
 
+/// Charon names `Layout` at `core::alloc::layout::Layout`. The `layout`
+/// module is private; rustc re-exports `Layout` / `LayoutError` from
+/// `core::alloc` (`pub use self::layout::{Layout, LayoutError}`).
+fn collapse_private_alloc_layout_module(segs: &mut Vec<String>) {
+    if segs.len() >= 3 {
+        let parent = segs.len() - 2;
+        if segs[parent] == "layout" && segs[parent - 1] == "alloc" {
+            segs.remove(parent);
+        }
+    }
+}
+
 fn rewrite_path_segs(segs: &[String], owner_crate: &str) -> Result<String, GenericSkip> {
     if segs.is_empty() {
         return Err(GenericSkip::Unspellable);
     }
+    let mut segs = segs.to_vec();
+    collapse_private_alloc_layout_module(&mut segs);
     if segs[0] == owner_crate {
         let mut out = String::from("crate");
         for seg in &segs[1..] {
@@ -4357,6 +4382,22 @@ mod tests {
     }
 
     #[test]
+    fn spell_rtyped_copy_ty_collapses_private_alloc_layout_module() {
+        assert_eq!(
+            spell_rtyped_copy_ty("core::alloc::layout::Layout", "pyre_object", None).unwrap(),
+            "core::alloc::Layout"
+        );
+        assert_eq!(
+            spell_instance_arg("core::alloc::layout::LayoutError", "pyre_object").unwrap(),
+            "core::alloc::LayoutError"
+        );
+        assert_eq!(
+            spell_instance_arg("alloc::layout::Layout", "pyre_object").unwrap(),
+            "alloc::Layout"
+        );
+    }
+
+    #[test]
     fn spell_rtyped_copy_ty_rejects_untyped_ptr() {
         assert_eq!(
             spell_rtyped_copy_ty("*mut _", "pyre_object", None),
@@ -4417,6 +4458,48 @@ mod tests {
             ),
             "arg-enum-by-value",
         );
+    }
+
+    #[test]
+    fn layout_arg_is_arg_adt() {
+        assert_arg_shape(
+            arg_shape_target_copy(
+                "w>w",
+                adt_leaf_ty(LAYOUT_PATH),
+                SourceParamSlot::Word { class: 'r' },
+                'r',
+                'i',
+            ),
+            "arg-adt",
+        );
+        assert_arg_shape(
+            arg_shape_target_copy(
+                "w>w",
+                adt_leaf_ty(ALLOC_LAYOUT_PATH),
+                SourceParamSlot::Word { class: 'r' },
+                'r',
+                'i',
+            ),
+            "arg-adt",
+        );
+    }
+
+    #[test]
+    fn layout_result_is_ret_shape() {
+        let output = adt_leaf_ty(LAYOUT_PATH);
+        let err = plan_adapter(&target(
+            "w>w",
+            decl(vec![int64()], output.clone(), false),
+            LoweredSignature {
+                args: vec!['i'],
+                result: 'i',
+                exception_transformed: false,
+                source_params: Some(vec![SourceParamSlot::Word { class: 'i' }]),
+            },
+            false,
+        ))
+        .expect_err("Layout fields are private");
+        assert_eq!(err, "ret-shape");
     }
 
     #[test]

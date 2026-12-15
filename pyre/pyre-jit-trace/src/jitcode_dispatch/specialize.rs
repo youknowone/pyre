@@ -6890,14 +6890,16 @@ pub(crate) fn try_walker_specialize_subscr<Sym: WalkSym>(
         )? {
             Some(DispatchOutcome::SubReturn {
                 result: Some(boxed),
+                result_concrete,
             }) => {
-                write_no_driver_finishframe_dest(
+                write_no_driver_finishframe_dest_with_concrete(
                     ctx,
                     op_pc,
                     no_driver_finishframe_latch(ctx, op_pc),
                     dst,
                     dst_bank,
                     boxed,
+                    result_concrete,
                 )?;
                 return Ok(Some(DispatchOutcome::Continue));
             }
@@ -8461,9 +8463,12 @@ fn try_walker_orthodox_dict_getitem<Sym: WalkSym>(
         }
         Ok((walk_outcome, _)) => {
             match in_place_helper_finish(ctx, walk_outcome, op_pc, exc_before)? {
-                InPlaceHelperFinish::Returned(boxed) => Ok(Some(DispatchOutcome::SubReturn {
-                    result: Some(boxed),
-                })),
+                InPlaceHelperFinish::Returned(boxed, result_concrete) => {
+                    Ok(Some(DispatchOutcome::SubReturn {
+                        result: Some(boxed),
+                        result_concrete,
+                    }))
+                }
                 InPlaceHelperFinish::Raised(raised) => Ok(Some(raised)),
                 InPlaceHelperFinish::Other => {
                     ctx.trace_ctx.cut_trace_with_snapshots(pre_fold_pos);

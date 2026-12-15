@@ -10228,9 +10228,9 @@ impl<'a> Lowering<'a> {
         ) else {
             return false;
         };
-        crate::front::iter_adapter::is_iterator_find_or_position_target(&CallTarget::function_path(
-            emitted,
-        )) == Some(crate::front::iter_adapter::IteratorFindKind::Position)
+        crate::front::iter_adapter::is_iterator_find_or_position_target(
+            &call_target_with_template_leaf(&CallTarget::function_path(emitted)),
+        ) == Some(crate::front::iter_adapter::IteratorFindKind::Position)
     }
 
     /// Haystack STR of a `["core","slice","iter"]` iterator that was
@@ -10589,11 +10589,9 @@ impl<'a> Lowering<'a> {
         dest_ty: &TyRef,
         target: usize,
     ) -> Result<bool, LowerError> {
-        let is_then_some =
-            crate::front::mir::fmt_path_ends_with(segments, &["bool", "<Impl>", "then_some"])
-                || (segments.last().is_some_and(|leaf| {
-                    crate::front::clause_spec::unspecialized_leaf(leaf) == "then_some"
-                }) && segments.iter().any(|s| s == "bool"));
+        let is_then_some = call_path_ends_with(segments, &["bool", "<Impl>", "then_some"])
+            || (call_template_leaf(segments) == Some("then_some")
+                && segments.iter().any(|s| s == "bool"));
         if !is_then_some {
             return Ok(false);
         }
@@ -14719,7 +14717,7 @@ impl<'a> Lowering<'a> {
         args: &[Variable],
         dest_ty: &TyRef,
     ) -> Option<Variable> {
-        if segments.last().map(String::as_str) != Some("get") {
+        if call_template_leaf(segments) != Some("get") {
             return None;
         }
         let CallKind::Fun(FunId::Regular { id }) = kind else {
@@ -14776,7 +14774,10 @@ impl<'a> Lowering<'a> {
         if first.as_str() != "rustpython_compiler_core"
             || module.as_str() != "oparg"
             || impl_seg.as_str() != "<Impl>"
-            || !matches!(leaf.as_str(), "as_u32" | "as_usize" | "from_u32" | "from")
+            || !matches!(
+                crate::front::clause_spec::template_callable_leaf(leaf),
+                "as_u32" | "as_usize" | "from_u32" | "from"
+            )
         {
             return None;
         }
@@ -14814,8 +14815,8 @@ impl<'a> Lowering<'a> {
         // constructor emitted for a no-placeholder `format_args!` in a
         // non-`const` body (the C-module `#[new]`/setter gateways), so it
         // aliases the same way.
-        if fmt_path_ends_with(segments, &["Arguments", "from_str"])
-            || fmt_path_ends_with(segments, &["Arguments", "from_str_nonconst"])
+        if call_path_ends_with(segments, &["Arguments", "from_str"])
+            || call_path_ends_with(segments, &["Arguments", "from_str_nonconst"])
         {
             return Some(arg.clone());
         }
@@ -14825,15 +14826,15 @@ impl<'a> Lowering<'a> {
         // registered in `annotator/builtin.rs`; this is the other half, and
         // without it the marker would sit as a residual call on the caller's
         // path instead of vanishing the way it does upstream.
-        if fmt_path_ends_with(segments, &["debug", "check_not_access_directly"]) {
+        if call_path_ends_with(segments, &["debug", "check_not_access_directly"]) {
             return Some(arg.clone());
         }
-        let [a, b, c] = segments else {
-            return None;
-        };
-        let is_identity = a == "core"
-            && ((b == "hint" && c == "must_use") || (b == "convert" && c == "identity"));
-        is_identity.then(|| arg.clone())
+        if call_path_ends_with(segments, &["core", "hint", "must_use"])
+            || call_path_ends_with(segments, &["core", "convert", "identity"])
+        {
+            return Some(arg.clone());
+        }
+        None
     }
 
     /// The `NonNull<T>` niche identities.  A `NonNull<T>` modelling an object
@@ -14861,13 +14862,13 @@ impl<'a> Lowering<'a> {
         let [arg] = args else {
             return None;
         };
-        if fmt_path_ends_with(segments, &["non_null", "NonNull", "new"])
+        if call_path_ends_with(segments, &["non_null", "NonNull", "new"])
             && self.tyref_is_niche_option_ptr(dest_ty)
         {
             return Some(arg.clone());
         }
-        if fmt_path_ends_with(segments, &["non_null", "NonNull", "new_unchecked"])
-            || fmt_path_ends_with(segments, &["non_null", "NonNull", "as_ptr"])
+        if call_path_ends_with(segments, &["non_null", "NonNull", "new_unchecked"])
+            || call_path_ends_with(segments, &["non_null", "NonNull", "as_ptr"])
         {
             return Some(arg.clone());
         }

@@ -32236,6 +32236,51 @@ mod tests {
         );
     }
 
+    /// Opaque generic `core::ptr::eq::<T>` keeps the template `segments`;
+    /// the instance lives on `GraphIdentity.residual_inst_names`
+    /// (`FunctionDesc.cachedgraph` / `getfunctionptr`). The matcher still
+    /// rewrites the call to `ptr_eq`.
+    #[test]
+    fn core_ptr_eq_with_call_instance_identity_is_ptr_eq() {
+        use crate::model::GraphIdentity;
+        let mut graph = str_compare_graph("eq");
+        let block = graph.startblock;
+        let compare = graph
+            .block_mut(block)
+            .operations
+            .iter_mut()
+            .find(|op| matches!(op.kind, OpKind::BinOp { .. }))
+            .expect("the compare op");
+        let OpKind::BinOp { lhs, rhs, .. } = compare.kind.clone() else {
+            unreachable!()
+        };
+        compare.kind = OpKind::Call {
+            target: CallTarget::function_path(["core", "ptr", "eq"]).with_graph_identity(
+                GraphIdentity {
+                    decl: Some(1),
+                    instance_args: vec!["str".into()],
+                    instance_type_argc: 1,
+                    residual_inst_names: vec!["str".into()],
+                    ..GraphIdentity::default()
+                },
+            ),
+            args: crate::model::call_args(vec![lhs, rhs]),
+            result_ty: ValueType::Int,
+        };
+        let transformed = Transformer::new(&GraphTransformConfig::default()).transform(&graph);
+        let ops = &transformed.graph.block(block).operations;
+        assert!(
+            ops.iter()
+                .any(|op| matches!(&op.kind, OpKind::BinOp { op: name, .. } if name == "ptr_eq")),
+            "identity-carrying core::ptr::eq over two STR values is ptr_eq: {ops:?}",
+        );
+        assert!(
+            !ops.iter()
+                .any(|op| matches!(op.kind, OpKind::CallResidual { .. })),
+            "identity never calls ll_streq: {ops:?}",
+        );
+    }
+
     #[test]
     fn transform_graph_tags_vable_fields() {
         let mut graph = FunctionGraph::new("test");

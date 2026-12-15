@@ -2177,6 +2177,16 @@ macro_rules! cpa2_inst {
         );
     };
 }
+macro_rules! cpa3_inst {
+    ($e:expr, $template:expr, $alias:expr, $f:path, $types:expr $(,)?) => {
+        cpa3!(
+            $e,
+            interned_residual_inst_path($template, $types),
+            interned_residual_inst_path($alias, $types),
+            $f,
+        );
+    };
+}
 
 /// Publish an address whose signature the residual-call ABI **cannot**
 /// express.
@@ -6452,13 +6462,15 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         "majit_rlib::ll_raw_free",
         majit_rlib::rffi::ll_raw_free,
     );
-    // `alloc_entries` GC success path residualizes `core::ptr::write_bytes`
-    // (generic; HELPER_FNADDRS skips it). Word ABI matches residual_call.
-    cpa3!(
+    // `alloc_entries` GC success path residualizes `core::ptr::write_bytes`.
+    // The trampoline is `write_bytes::<u8>` only; bind the instance path
+    // (`getfunctionptr` / `residual_inst_suffix`) so other T cannot share it.
+    cpa3_inst!(
         &mut entries,
         "core::ptr::write_bytes",
         "ptr::write_bytes",
         write_bytes_word_jit_abi,
+        &["u8"],
     );
     // Fallback `alloc_zeroed` OOM path. After the Layout ctor rewrite the
     // argument is a pointer to `{size, align}` words.
@@ -13063,8 +13075,14 @@ mod tests {
         let sb_append = majit_stringbuilder_append_jit_abi as *const () as usize as i64;
         assert_eq!(bindings["__majit_stringbuilder_append"], sb_append);
         let write_bytes = write_bytes_word_jit_abi as *const () as usize as i64;
-        assert_eq!(bindings["core::ptr::write_bytes"], write_bytes);
-        assert_eq!(bindings["ptr::write_bytes"], write_bytes);
+        let write_bytes_u8 = interned_residual_inst_path("core::ptr::write_bytes", &["u8"]);
+        let write_bytes_u8_alias = interned_residual_inst_path("ptr::write_bytes", &["u8"]);
+        assert_eq!(write_bytes_u8, "core::ptr::write_bytes__inst_u8");
+        assert_eq!(write_bytes_u8_alias, "ptr::write_bytes__inst_u8");
+        assert_eq!(bindings[write_bytes_u8], write_bytes);
+        assert_eq!(bindings[write_bytes_u8_alias], write_bytes);
+        assert!(!bindings.contains_key("core::ptr::write_bytes"));
+        assert!(!bindings.contains_key("ptr::write_bytes"));
         let handle_alloc = handle_alloc_error_word_jit_abi as *const () as usize as i64;
         assert_eq!(bindings["alloc::alloc::handle_alloc_error"], handle_alloc);
         assert_eq!(bindings["handle_alloc_error"], handle_alloc);

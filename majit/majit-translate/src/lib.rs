@@ -1231,8 +1231,18 @@ mod target_fnaddr_manifest_tests {
             "generic instance identity args: {:?}",
             generic_row.identity.instance_args
         );
-        assert_eq!(residual_row.identity.decl, Some(2));
-        assert!(!residual_row.identity.owner_artifact.is_empty());
+        assert_eq!(
+            (
+                residual_row.identity.owner_artifact.as_str(),
+                residual_row.identity.decl,
+                residual_row.identity.instance_args.as_slice(),
+            ),
+            (
+                residual_identity.owner_artifact.as_str(),
+                residual_identity.decl,
+                residual_identity.instance_args.as_slice(),
+            )
+        );
         assert!(method_row.decl.is_some(), "method decl by identity");
         assert!(
             generic_row.decl.is_some(),
@@ -6527,6 +6537,30 @@ fn analyze_pipeline_from_module_paths(
         }
     }
     prof.mark("  trait-impl + unique + canonical aliases");
+    // Residual `__inst_` DISPLAY is the FunDecl identity spelling
+    // (`FunctionDesc.cachedgraph` / `getfunctionptr(graph)`), never the
+    // bare-leaf alias `free_function_alias_paths` bound first.
+    for func in &program.functions {
+        let Some(identity) = unique_call_path(func) else {
+            continue;
+        };
+        if !identity
+            .segments
+            .last()
+            .is_some_and(|leaf| leaf.contains("__inst_"))
+        {
+            continue;
+        }
+        let graphs = call_control.function_graphs_mut();
+        if graphs.key_for(&identity).is_none() {
+            if let Some(harvest) = harvest_registration_path(func) {
+                graphs.share_path(identity.clone(), &harvest);
+            } else {
+                continue;
+            }
+        }
+        graphs.mark_residual_inst_canonical_path(&identity);
+    }
     // Residual FunDecls collected as signature-only stubs. Each
     // producer has the FunDecl: bind identity onto its own harvest
     // when harvest is free. A harvest occupant is another funcobj

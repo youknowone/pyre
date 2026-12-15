@@ -480,10 +480,16 @@ fn is_core_num_primitive_self(seg: &str) -> bool {
 /// colliding primitive method keeps the leaf its matcher reads.
 pub(crate) fn num_impl_method_leaf(segments: &[String]) -> Option<&str> {
     match path_without_impl_identity(segments).as_slice() {
-        ["core", .., "num", "<Impl>", leaf] => Some(*leaf),
-        ["num", "<Impl>", leaf] => Some(*leaf),
-        ["core", "num", prim, leaf] if is_core_num_primitive_self(prim) => Some(*leaf),
-        ["num", prim, leaf] if is_core_num_primitive_self(prim) => Some(*leaf),
+        ["core", .., "num", "<Impl>", leaf] => {
+            Some(crate::front::clause_spec::template_callable_leaf(leaf))
+        }
+        ["num", "<Impl>", leaf] => Some(crate::front::clause_spec::template_callable_leaf(leaf)),
+        ["core", "num", prim, leaf] if is_core_num_primitive_self(prim) => {
+            Some(crate::front::clause_spec::template_callable_leaf(leaf))
+        }
+        ["num", prim, leaf] if is_core_num_primitive_self(prim) => {
+            Some(crate::front::clause_spec::template_callable_leaf(leaf))
+        }
         _ => None,
     }
 }
@@ -492,17 +498,15 @@ pub(crate) fn num_impl_method_leaf(segments: &[String]) -> Option<&str> {
 /// twin). `[u8; N]` / `&[u8]` `!=` is `AbstractStringRepr.rtype_ne` /
 /// `ll_streq`, not a residual PartialEq callee.
 pub(crate) fn is_core_array_equality_segments(segments: &[String]) -> Option<&str> {
-    match path_without_impl_identity(segments).as_slice() {
-        [
-            "core" | "std",
-            "array",
-            "equality",
-            "<Impl>",
-            leaf @ ("eq" | "ne"),
-        ] => Some(*leaf),
-        ["array", "equality", "<Impl>", leaf @ ("eq" | "ne")] => Some(*leaf),
-        _ => None,
-    }
+    let segs = path_without_impl_identity(segments);
+    let leaf = match segs.as_slice() {
+        ["core" | "std", "array", "equality", "<Impl>", leaf]
+        | ["array", "equality", "<Impl>", leaf] => {
+            crate::front::clause_spec::template_callable_leaf(leaf)
+        }
+        _ => return None,
+    };
+    matches!(leaf, "eq" | "ne").then_some(leaf)
 }
 
 pub(crate) fn absorb_semantic_program(
@@ -1598,7 +1602,7 @@ fn intern_call_trait_refs(generics: &Value) -> Vec<Value> {
 /// `FunctionDesc.cachedgraph`). HOST_ENV Instantiated residuals stay
 /// unsubstituted (`rlib/jit.py` `ConditionalCallEntry`).
 fn instantiated_unstructured(llbc: &Llbc, fd: &FunDecl) -> Option<Unstructured> {
-    if fun_decl_name_path_is_host_env(fd) {
+    if fun_decl_name_path_is_host_env(fd) || fun_decl_is_host_env_jit(fd) {
         return None;
     }
     let inst = fd.item_meta.instantiation()?;
@@ -6069,21 +6073,40 @@ fn decl_module_path_and_name(fd: &FunDecl) -> (String, String) {
     }
 }
 
-/// `rlib/jit.py` `ConditionalCallEntry` named by the FunDecl's real
-/// path (`majit_rlib::jit::<leaf>`), or the local-crate-stripped
-/// `jit::<leaf>` when `majit_rlib` is a seeded local crate.
-fn fun_decl_is_jit_conditional_call(fd: &FunDecl) -> bool {
-    let segs: Vec<String> = fd
-        .item_meta
+/// FunDecl `name_path` segments, including the crate root.
+/// `name_path_stripped` / `spec_segments` drop that root, so a two-segment
+/// `jit::leaf` harvest is a bare leaf and misses [`is_host_env_jit_path`].
+fn fun_decl_name_path_segs(fd: &FunDecl) -> Vec<String> {
+    fd.item_meta
         .name_path_str()
         .split("::")
         .filter(|s| !s.is_empty())
         .map(str::to_string)
-        .collect();
-    crate::flowspace::model::is_jit_conditional_call_path(&segs)
+        .collect()
+}
+
+fn fun_decl_matches_jit_path(fd: &FunDecl, pred: fn(&[String]) -> bool) -> bool {
+    let segs = fun_decl_name_path_segs(fd);
+    pred(&segs)
         || crate::local_crates::strip_alias_crate_prefix(&segs)
             .as_deref()
-            .is_some_and(crate::flowspace::model::is_jit_conditional_call_path)
+            .is_some_and(pred)
+}
+
+/// `rlib/jit.py` `ConditionalCallEntry` named by the FunDecl's real
+/// path (`majit_rlib::jit::<leaf>`), or the local-crate-stripped
+/// `jit::<leaf>` when `majit_rlib` is a seeded local crate.
+fn fun_decl_is_jit_conditional_call(fd: &FunDecl) -> bool {
+    fun_decl_matches_jit_path(fd, crate::flowspace::model::is_jit_conditional_call_path)
+}
+
+/// `rlib/jit.py` oopspec / hint / marker FunDecl (`isconstant`,
+/// `isvirtual`, `we_are_jitted`, `hint`, `promote`, …). `jtransform.py`
+/// `rewrite_op_direct_call` names these before `guess_call_kind` mints
+/// a residual fnaddr. `Vec::new` / `Box::new` are HOST_ENV too, but
+/// they are not this module.
+fn fun_decl_is_host_env_jit(fd: &FunDecl) -> bool {
+    fun_decl_matches_jit_path(fd, crate::flowspace::model::is_host_env_jit_path)
 }
 
 /// Harvest the crate root of a FunDecl whose body is present so
@@ -12394,6 +12417,39 @@ pub(crate) fn graph_identity_of_fun_decl(llbc: &Llbc, fd: &FunDecl) -> crate::mo
     graph_identity_of_fun_decl_with_instance_args(llbc, fd, instance_args, instance_type_argc)
 }
 
+/// Exact `FunctionDesc.cachedgraph` identity of a direct call.  A concrete
+/// call-site instantiation overrides any declaration-level instantiation;
+/// an open call keeps the declaration identity.
+pub(crate) fn graph_identity_of_fun_decl_for_call(
+    llbc: &Llbc,
+    fd: &FunDecl,
+    generics: &serde_json::Value,
+) -> crate::model::GraphIdentity {
+    let Some((types, const_generics)) =
+        crate::front::clause_spec::concrete_type_args(generics, llbc)
+    else {
+        return graph_identity_of_fun_decl(llbc, fd);
+    };
+    let instance_args =
+        crate::front::clause_spec::instance_arg_spellings(&types, &const_generics, llbc);
+    let mut identity =
+        graph_identity_of_fun_decl_with_instance_args(llbc, fd, instance_args, types.len());
+    // Opaque generic: the function object is unchanged by specialization
+    // (`FunctionDesc.cachedgraph`); the instance travels on this identity
+    // so `getfunctionptr(graph)` can mint `leaf__inst_<types>` later.
+    // HOST_ENV oopspecs keep template `segments` for matchers; residual
+    // minting still needs the names. `rlib/jit.py` hints stay unsuffixed.
+    if crate::front::clause_spec::decl_is_generic(fd)
+        && (!crate::front::clause_spec::decl_has_unstructured_body(fd)
+            || fun_decl_name_path_is_host_env(fd))
+        && !fun_decl_is_host_env_jit(fd)
+        && let Some(names) = crate::front::clause_spec::residual_inst_type_names(generics, llbc)
+    {
+        identity.residual_inst_names = names;
+    }
+    identity
+}
+
 pub(crate) fn graph_identity_of_fun_decl_with_instance_args(
     llbc: &Llbc,
     fd: &FunDecl,
@@ -12420,6 +12476,7 @@ pub(crate) fn graph_identity_of_fun_decl_with_instance_args(
         instance_type_argc,
         owner_source_file,
         owner_module_path,
+        residual_inst_names: Vec::new(),
     }
 }
 
@@ -12478,7 +12535,9 @@ fn instance_leaf(llbc: &Llbc, fd: &FunDecl) -> Option<String> {
     // ExtRegistry object. Spec-suffixing a Charon instance makes
     // Layer-1 miss the declined template and Layer-3b miss the builtin
     // leaf, so `FunctionDesc.pycall` walks the unique template graph.
-    if fun_decl_name_path_is_host_env(fd) {
+    // `isconstant` crate-strips to `["jit", leaf]`; HOST_ENV keys
+    // `majit_rlib.jit` and would miss that spelling.
+    if fun_decl_name_path_is_host_env(fd) || fun_decl_is_host_env_jit(fd) {
         return None;
     }
     let name = fd.item_meta.name_path_str();

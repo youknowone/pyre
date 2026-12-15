@@ -281,6 +281,19 @@ pub struct ResultBranchPayloads {
     pub err_vsid: Option<majit_ir::descr::StructId>,
 }
 
+/// Transient identity of the exact graph instance named by a direct call.
+///
+/// This is `#[serde(skip)]` through the containing `CallTarget` field: it is
+/// lowering/codewriter state, like `resolved_path`, and must never become a
+/// serialized operation-format dependency.  The id remains convenient to
+/// callers, while `identity` preserves the caller LLBC owner and concrete
+/// `FunctionDesc.cachedgraph` instance arguments.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CallTargetDecl {
+    pub id: u64,
+    pub identity: GraphIdentity,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CallTarget {
     Method {
@@ -297,13 +310,12 @@ pub enum CallTarget {
         /// (`#[serde(skip)]`) — never reaches codegen / serde.
         #[serde(skip, default)]
         resolved_path: Option<crate::parse::CallPath>,
-        /// Caller's LLBC-local `FunDecl.def_id`. Unique only inside that
-        /// artefact; `graphs_from` / `target_to_path` resolve by
-        /// [`resolved_path`] / the FunctionPath segments the decl's
-        /// `name_path` maps to, never by this number. Transient
-        /// (`#[serde(skip)]`).
+        /// Exact direct-callee graph instance. `id` is the caller LLBC-local
+        /// `FunDecl.def_id`; `identity` also carries that LLBC's crate name and
+        /// the call's concrete generic arguments, matching
+        /// `FunctionDesc.cachedgraph`. Transient (`#[serde(skip)]`).
         #[serde(skip, default)]
-        fun_decl_id: Option<u64>,
+        fun_decl_id: Option<CallTargetDecl>,
         /// Set only on `Result::branch`. Resolved from the two type decls.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         branch_payloads: Option<ResultBranchPayloads>,
@@ -317,9 +329,9 @@ pub enum CallTarget {
         /// Transient (`#[serde(skip)]`) — never reaches codegen / serde.
         #[serde(skip, default)]
         resolved_path: Option<crate::parse::CallPath>,
-        /// Caller's LLBC-local `FunDecl.def_id`. See [`Self::Method`].
+        /// Exact direct-callee graph instance. See [`Self::Method`].
         #[serde(skip, default)]
-        fun_decl_id: Option<u64>,
+        fun_decl_id: Option<CallTargetDecl>,
         /// `specialize.py default_specialize` cache key this call names.
         /// `AccessDirect` is `(AccessDirect, None)`; `Regular` is every
         /// other graph. Copied onto [`crate::parse::CallPath`] when the
@@ -459,7 +471,7 @@ pub fn fn_const_named_function(target: &CallTarget) -> Option<CallTarget> {
         } => Some(CallTarget::FunctionPath {
             segments,
             resolved_path: resolved_path.clone(),
-            fun_decl_id: *fun_decl_id,
+            fun_decl_id: fun_decl_id.clone(),
             specialization: *specialization,
             is_closure_body: *is_closure_body,
         }),
@@ -534,17 +546,23 @@ impl CallTarget {
     pub fn fun_decl_id(&self) -> Option<u64> {
         match self {
             CallTarget::Method { fun_decl_id, .. }
-            | CallTarget::FunctionPath { fun_decl_id, .. } => *fun_decl_id,
+            | CallTarget::FunctionPath { fun_decl_id, .. } => {
+                fun_decl_id.as_ref().map(|decl| decl.id)
+            }
             _ => None,
         }
     }
 
     /// Stamp the Charon `FunDecl.def_id` that names this callee.
     pub fn with_fun_decl_id(mut self, id: u64) -> Self {
+        let identity = GraphIdentity {
+            decl: Some(id),
+            ..GraphIdentity::default()
+        };
         match &mut self {
             CallTarget::Method { fun_decl_id, .. }
             | CallTarget::FunctionPath { fun_decl_id, .. } => {
-                *fun_decl_id = Some(id);
+                *fun_decl_id = Some(CallTargetDecl { id, identity });
             }
             _ => {}
         }
@@ -555,18 +573,29 @@ impl CallTarget {
     /// [`GraphIdentity`] lives on the callee [`FunctionGraph`]; residual
     /// FunDecl callees carry at least `decl`.
     pub fn graph_identity(&self) -> GraphIdentity {
-        GraphIdentity {
-            decl: self.fun_decl_id(),
-            ..GraphIdentity::default()
+        match self {
+            CallTarget::Method { fun_decl_id, .. }
+            | CallTarget::FunctionPath { fun_decl_id, .. } => fun_decl_id
+                .as_ref()
+                .map(|decl| decl.identity.clone())
+                .unwrap_or_default(),
+            _ => GraphIdentity::default(),
         }
     }
 
     /// Stamp `identity.decl` onto this callee (`FunctionDesc.cachedgraph`).
-    pub fn with_graph_identity(self, identity: GraphIdentity) -> Self {
-        match identity.decl {
-            Some(id) => self.with_fun_decl_id(id),
-            None => self,
+    pub fn with_graph_identity(mut self, identity: GraphIdentity) -> Self {
+        let Some(id) = identity.decl else {
+            return self;
+        };
+        match &mut self {
+            CallTarget::Method { fun_decl_id, .. }
+            | CallTarget::FunctionPath { fun_decl_id, .. } => {
+                *fun_decl_id = Some(CallTargetDecl { id, identity });
+            }
+            _ => {}
         }
+        self
     }
 
     /// Stamp the registered graph path for a Method or FunctionPath callee.
@@ -10768,7 +10797,7 @@ fn usize_is_zero(n: &usize) -> bool {
 /// (`call.py CallControl.get_jitcode` / `get_jitcode_calldescr`).
 /// FunDecl.def_id is unique only inside one LLBC artefact, so the
 /// owner artefact is part of the key. Display path is a diagnostic alias.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct GraphIdentity {
     /// LLBC artefact / Charon `crate_name` this graph was lowered from.
     #[serde(default)]
@@ -10795,6 +10824,13 @@ pub struct GraphIdentity {
     /// Crate-qualified defining module segments (`fundecl_module`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_module_path: Option<Vec<String>>,
+    /// Residual `leaf__inst_<types>` names for an opaque generic.
+    /// The function object and call `segments` stay the template
+    /// (`description.py` `FunctionDesc.cachedgraph`); `getfunctionptr`
+    /// mints this suffix on the published residual fnaddr only.
+    /// Not part of the cachedgraph key.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub residual_inst_names: Vec<String>,
 }
 
 impl GraphIdentity {
@@ -10823,6 +10859,9 @@ impl GraphIdentity {
         }
         if self.owner_module_path.is_none() {
             self.owner_module_path = other.owner_module_path.clone();
+        }
+        if self.residual_inst_names.is_empty() && !other.residual_inst_names.is_empty() {
+            self.residual_inst_names = other.residual_inst_names.clone();
         }
     }
 }
@@ -29657,13 +29696,21 @@ mod tests {
     fn call_target_method_resolved_path_is_skipped_by_serde() {
         use crate::parse::CallPath;
         let path = CallPath::for_impl_method("PyFrame", "foo");
+        let identity = GraphIdentity {
+            owner_artifact: "pyre_interpreter".into(),
+            decl: Some(7),
+            instance_args: vec!["i64".into()],
+            instance_type_argc: 1,
+            ..GraphIdentity::default()
+        };
         let t = CallTarget::Method {
             name: "foo".into(),
             receiver_root: Some("Bar".into()),
             resolved_path: Some(path),
             fun_decl_id: None,
             branch_payloads: None,
-        };
+        }
+        .with_graph_identity(identity);
         let json = serde_json::to_string(&t).expect("encode");
         assert!(
             !json.contains("resolved_path"),
@@ -29671,19 +29718,29 @@ mod tests {
         );
         let round_trip: CallTarget = serde_json::from_str(&json).expect("decode");
         assert_eq!(round_trip.resolved_path(), None);
+        assert_eq!(round_trip.fun_decl_id(), None);
+        assert!(round_trip.graph_identity().is_missing());
     }
 
     #[test]
     fn call_target_function_path_resolved_path_is_skipped_by_serde() {
         use crate::parse::CallPath;
         let path = CallPath::from_segments(["fixture", "celldict", "Owner", "setitem"]);
+        let identity = GraphIdentity {
+            owner_artifact: "fixture".into(),
+            decl: Some(11),
+            instance_args: vec!["u64".into()],
+            instance_type_argc: 1,
+            ..GraphIdentity::default()
+        };
         let t = CallTarget::FunctionPath {
             segments: vec!["celldict".into(), "Owner".into(), "setitem".into()],
             resolved_path: Some(path),
             fun_decl_id: None,
             specialization: crate::parse::GraphSpecialization::Regular,
             is_closure_body: false,
-        };
+        }
+        .with_graph_identity(identity);
         let json = serde_json::to_string(&t).expect("encode");
         assert!(
             !json.contains("resolved_path"),
@@ -29691,6 +29748,8 @@ mod tests {
         );
         let round_trip: CallTarget = serde_json::from_str(&json).expect("decode");
         assert_eq!(round_trip.resolved_path(), None);
+        assert_eq!(round_trip.fun_decl_id(), None);
+        assert!(round_trip.graph_identity().is_missing());
     }
 
     #[test]

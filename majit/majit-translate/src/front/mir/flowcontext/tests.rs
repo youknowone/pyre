@@ -9275,10 +9275,12 @@ fn mallocfn_from_raw_parts_dest_is_interned_as_list() {
                 return None;
             }
             let is_from_raw_parts = match target {
-                CallTarget::FunctionPath { segments, .. } => {
-                    segments.last().map(String::as_str) == Some("from_raw_parts")
+                CallTarget::FunctionPath { segments, .. } => segments.last().is_some_and(|leaf| {
+                    crate::front::clause_spec::template_callable_leaf(leaf) == "from_raw_parts"
+                }),
+                CallTarget::Method { name, .. } => {
+                    crate::front::clause_spec::template_callable_leaf(name) == "from_raw_parts"
                 }
-                CallTarget::Method { name, .. } => name == "from_raw_parts",
                 _ => false,
             };
             is_from_raw_parts.then(|| op.result.clone()).flatten()
@@ -9337,7 +9339,7 @@ fn w_module_dict_setitem_str_internal_calls_inherent_setitem_str() {
                         fun_decl_id,
                         ..
                     } if name == "setitem_str" => bindings.push((
-                        *fun_decl_id,
+                        fun_decl_id.as_ref().map(|decl| decl.id),
                         resolved_path
                             .as_ref()
                             .map(|p| p.segments.clone())
@@ -9350,7 +9352,7 @@ fn w_module_dict_setitem_str_internal_calls_inherent_setitem_str() {
                         ..
                     } if segments.last().map(String::as_str) == Some("setitem_str") => bindings
                         .push((
-                            *fun_decl_id,
+                            fun_decl_id.as_ref().map(|decl| decl.id),
                             resolved_path
                                 .as_ref()
                                 .map(|p| p.segments.clone())
@@ -9378,7 +9380,7 @@ fn w_module_dict_setitem_str_internal_calls_inherent_setitem_str() {
                 } if segments.last().map(String::as_str)
                     == Some("w_module_dict_setitem_str_module_strategy") =>
                 {
-                    *fun_decl_id
+                    fun_decl_id.as_ref().map(|decl| decl.id)
                 }
                 _ => None,
             });

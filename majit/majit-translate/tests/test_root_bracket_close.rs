@@ -2596,12 +2596,7 @@ fn frame_locals_root_new_ids(llbc: &Llbc) -> Vec<u64> {
 }
 
 fn call_fun_decl_id(target: &CallTarget) -> Option<u64> {
-    match target {
-        CallTarget::FunctionPath { fun_decl_id, .. } | CallTarget::Method { fun_decl_id, .. } => {
-            *fun_decl_id
-        }
-        _ => None,
-    }
+    target.fun_decl_id()
 }
 
 fn calls_to_frame_locals_root_new(graph: &FunctionGraph, ids: &[u64]) -> usize {
