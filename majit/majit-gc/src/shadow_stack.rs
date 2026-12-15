@@ -3426,6 +3426,7 @@ mod tests {
         let _lock = TEST_MUTEX.lock();
         let slot = std::sync::atomic::AtomicPtr::<()>::new(std::ptr::null_mut());
         std::thread::scope(|s| {
+            // Only a native join waits for TLS destructors.
             s.spawn(|| {
                 let mut regs = vec![0i64; 2];
                 let mut tmpreg = 0i64;
@@ -3446,7 +3447,9 @@ mod tests {
                     );
                 }
                 assert!(!slot.load(std::sync::atomic::Ordering::SeqCst).is_null());
-            });
+            })
+            .join()
+            .unwrap();
         });
         assert!(
             slot.load(std::sync::atomic::Ordering::SeqCst).is_null(),
