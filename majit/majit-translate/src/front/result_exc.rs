@@ -7755,6 +7755,7 @@ pub(crate) fn rewire_result_exc_call_sites(
     // in this loop would rewrite the break arm before a later `branch()`
     // diamond reads it.
     let mut deferred_from_residual: Vec<Variable> = Vec::new();
+    let mut rebuilt_shells: Vec<RebuiltShellSite> = Vec::new();
     for call in &calls {
         let r = &call.result;
         let suffix = call.suffix.as_deref();
@@ -7805,6 +7806,7 @@ pub(crate) fn rewire_result_exc_call_sites(
             true,
             &calls,
             spec,
+            &mut rebuilt_shells,
         );
         let site = match site {
             Ok(site) => site,
@@ -7828,6 +7830,15 @@ pub(crate) fn rewire_result_exc_call_sites(
             SiteOutcome::Rewrapped => outcome.rewrapped += 1,
             SiteOutcome::Fused => outcome.fused += 1,
         }
+    }
+    if let Err(msg) = collapse_rebuilt_shell_match_groups(graph, &rebuilt_shells) {
+        crate::decline::record_reason(
+            RESULT_EXC_CALLER_GATE,
+            "call-site-declined-to-residual",
+            &msg,
+            &graph.name,
+        );
+        return Err(msg);
     }
     for r in &deferred_from_residual {
         let sum = calls
@@ -7983,6 +7994,7 @@ fn rewire_one_option_ok_or_else_try_site(
         false,
         &recorded,
         crate::ErrorCarrierSpec::default(),
+        &mut Vec::new(),
     )?;
     if !matches!(result_shape, SiteOutcome::Diamond) {
         return Err(format!(
@@ -10707,6 +10719,7 @@ fn rewire_one_call_site(
     allow_fallback: bool,
     results: &impl ResultExcCalls,
     spec: crate::ErrorCarrierSpec<'_>,
+    rebuilt: &mut Vec<RebuiltShellSite>,
 ) -> Result<SiteOutcome, String> {
     let calls = results.calls();
     let name = graph.name.clone();
@@ -10896,7 +10909,11 @@ fn rewire_one_call_site(
                 );
             }
         }
-        catch_and_rewrap(graph, a, r, suffix, payload_ty, ok_vsid, err_vsid)?;
+        if let Some(site) =
+            catch_and_rewrap_deferred(graph, a, r, suffix, payload_ty, ok_vsid, err_vsid)?
+        {
+            rebuilt.push(site);
+        }
         return Ok(SiteOutcome::Rewrapped);
     };
     // The rewrite bypasses B and C on this call edge, so that chain has to
@@ -11353,18 +11370,15 @@ fn raise_link_through_closes(
 /// hand-written `match` (eval.rs `eval_loop` dispatches `StepResult` +
 /// the error handler) — possibly behind a multi-predecessor merge
 /// shared with sibling shells (`eval_loop_jit`'s `match step_result`
-/// merges 7 predecessors).  Rewiring that destructuring in place would
-/// need per-predecessor jump threading, so instead the rewrite stays
-/// local to the call edge: the call block gets `LastException` exits
-/// whose two arms REBUILD the value-encoded `Result` the untouched
-/// downstream keeps consuming — the normal arm wraps the raw return in
-/// an `Ok` shell, the exception arm catches the carrier class
-/// (`except OperationError as e`) and wraps the caught carrier in an
-/// `Err` shell.  The codewriter converts the caught runtime exception
-/// value back into the carrier (`codewriter::error_carrier_edges`).  The
-/// rebuilt shells sit in the CALLER's graph next to the sibling shells
-/// the caller already builds for its own returns, so no new shell
-/// exposure is introduced on walked paths.
+/// merges 7 predecessors).  The call block gets `LastException` exits
+/// whose two arms rebuild the value-encoded `Result` — the normal arm
+/// wraps the raw return in an `Ok` shell, the exception arm catches the
+/// carrier class (`except OperationError as e`) and wraps the caught
+/// carrier in an `Err` shell. [`collapse_rebuilt_shell_match_groups`]
+/// then jump-threads every pair that shares that match onto the Ok/Err
+/// arms, the join `flowcontext.py` `BlockRecorder.guessexception`
+/// records.  The codewriter converts the caught runtime exception
+/// value back into the carrier (`codewriter::error_carrier_edges`).
 /// The `Err` payload of the match `exit` reaches is never read.
 fn err_payload_is_dead(graph: &FunctionGraph, exit: &Link, r: &Variable) -> bool {
     let Some(pos) = exit
@@ -11443,12 +11457,42 @@ fn variable_is_used(graph: &FunctionGraph, var: &Variable) -> bool {
     })
 }
 
+/// One rebuilt `Ok`/`Err` shell pair from [`catch_and_rewrap_with`], held
+/// until [`collapse_rebuilt_shell_match_groups`] jump-threads every pair
+/// that shares a match. `flowcontext.py` `BlockRecorder.guessexception`
+/// joins the raw normal value with exception links; no Result container
+/// survives.
+#[derive(Clone)]
+struct RebuiltShellSite {
+    normal: usize,
+    handler: usize,
+    ok_shell: Variable,
+    err_shell: Variable,
+    ok_payload: Variable,
+    err_payload: Variable,
+    match_block: Option<usize>,
+    orig_target: usize,
+    orig_args: Vec<LinkArg>,
+    result_var: Variable,
+    payload_ty: ValueType,
+    suffix: String,
+    ok_vsid: Option<majit_ir::descr::StructId>,
+}
+
 #[derive(Clone, Copy)]
 enum CatchRewrapKind {
     /// `except OperationError as e`; live `Err` payload is `last_exc_value`.
     ErrorCarrier,
     /// `except OverflowError`; live `Err` payload is `RBigIntError::Overflow`.
     OverflowError,
+}
+
+#[derive(Clone, Copy)]
+enum CatchRewrapCollapse {
+    /// Collapse this pair now ([`catch_and_rewrap`] and overflow).
+    Immediate,
+    /// Return the pair for [`collapse_rebuilt_shell_match_groups`].
+    Defer,
 }
 
 /// `jit_bigint_toint` catch-and-rewrap: OverflowError exitcase, never
@@ -11471,7 +11515,9 @@ pub(crate) fn catch_overflow_and_rewrap(
         ok_vsid,
         err_vsid,
         CatchRewrapKind::OverflowError,
+        CatchRewrapCollapse::Immediate,
     )
+    .map(|_| ())
 }
 
 pub(crate) fn catch_and_rewrap(
@@ -11492,6 +11538,30 @@ pub(crate) fn catch_and_rewrap(
         ok_vsid,
         err_vsid,
         CatchRewrapKind::ErrorCarrier,
+        CatchRewrapCollapse::Immediate,
+    )
+    .map(|_| ())
+}
+
+fn catch_and_rewrap_deferred(
+    graph: &mut FunctionGraph,
+    a: usize,
+    r: &Variable,
+    suffix: &str,
+    payload_ty: &ValueType,
+    ok_vsid: Option<majit_ir::descr::StructId>,
+    err_vsid: Option<majit_ir::descr::StructId>,
+) -> Result<Option<RebuiltShellSite>, String> {
+    catch_and_rewrap_with(
+        graph,
+        a,
+        r,
+        suffix,
+        payload_ty,
+        ok_vsid,
+        err_vsid,
+        CatchRewrapKind::ErrorCarrier,
+        CatchRewrapCollapse::Defer,
     )
 }
 
@@ -11521,7 +11591,7 @@ fn emit_rbigint_overflow_const(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "kind plus the per-instantiation Ok/Err STRUCT ids the shells stamp"
+    reason = "kind plus collapse mode plus the per-instantiation Ok/Err STRUCT ids the shells stamp"
 )]
 fn catch_and_rewrap_with(
     graph: &mut FunctionGraph,
@@ -11532,7 +11602,8 @@ fn catch_and_rewrap_with(
     ok_vsid: Option<majit_ir::descr::StructId>,
     err_vsid: Option<majit_ir::descr::StructId>,
     kind: CatchRewrapKind,
-) -> Result<(), String> {
+    collapse: CatchRewrapCollapse,
+) -> Result<Option<RebuiltShellSite>, String> {
     use crate::model::BlockId;
     let name = graph.name.clone();
     if graph.blocks[a].exitswitch.is_some() {
@@ -11766,40 +11837,66 @@ fn catch_and_rewrap_with(
     // Feed the payload straight into the arms (`getindex_w`'s
     // `try/except OperationError`, and `Err(e) if e.kind == …`). A shape
     // that still inspects the shell itself keeps the rebuild.
-    if let (Some(ok_shell), Some(err_shell), Some(ok_payload), Some(err_payload)) =
-        (n_shell, e_shell, ok_payload, err_payload)
-        && let Err(msg) = collapse_rebuilt_shell_match(
-            graph,
-            n_id.0,
-            e_id.0,
-            &ok_shell,
-            &err_shell,
-            &ok_payload,
-            &err_payload,
-        )
-    {
-        // The rewrap above is the fail-safe. A collapse refusal must
-        // stay visible to the census the same way a drain-fusion
-        // refusal does; dropping the `Err` here used to hide it.
-        crate::decline::record_reason(
-            RESULT_EXC_CALLER_GATE,
-            "rebuilt-shell-collapse-declined",
-            &msg,
-            &graph.name,
-        );
-        // Collapse could not project `T` into the match. rustc still
-        // niches `Result<NonNull, E>` so `Ok(x)` is the shell pointer;
-        // `transform_completely` keeps `T` off that shell. Rewrite the
-        // leftover identity uses onto `Ok.__pos_0`.
-        rewrite_rebuilt_shell_niche_as_payload(
-            graph,
-            orig.target.0,
-            &orig.args,
-            r,
-            payload_ty,
-            suffix,
-            ok_vsid,
-        );
+    let site = match (n_shell, e_shell, ok_payload, err_payload) {
+        (Some(ok_shell), Some(err_shell), Some(ok_payload), Some(err_payload)) => {
+            let match_block =
+                rebuilt_shell_match_block(graph, n_id.0, e_id.0, &ok_shell, &err_shell);
+            Some(RebuiltShellSite {
+                normal: n_id.0,
+                handler: e_id.0,
+                ok_shell,
+                err_shell,
+                ok_payload,
+                err_payload,
+                match_block,
+                orig_target: orig.target.0,
+                orig_args: orig.args.clone(),
+                result_var: r.clone(),
+                payload_ty: payload_ty.clone(),
+                suffix: suffix.to_string(),
+                ok_vsid,
+            })
+        }
+        _ => None,
+    };
+    match collapse {
+        CatchRewrapCollapse::Immediate => {
+            if let Some(site) = &site
+                && let Err(msg) = collapse_rebuilt_shell_match(
+                    graph,
+                    site.normal,
+                    site.handler,
+                    &site.ok_shell,
+                    &site.err_shell,
+                    &site.ok_payload,
+                    &site.err_payload,
+                )
+            {
+                // The rewrap above is the fail-safe. A collapse refusal must
+                // stay visible to the census the same way a drain-fusion
+                // refusal does; dropping the `Err` here used to hide it.
+                crate::decline::record_reason(
+                    RESULT_EXC_CALLER_GATE,
+                    "rebuilt-shell-collapse-declined",
+                    &msg,
+                    &graph.name,
+                );
+                // Collapse could not project `T` into the match. rustc still
+                // niches `Result<NonNull, E>` so `Ok(x)` is the shell pointer;
+                // `transform_completely` keeps `T` off that shell. Rewrite the
+                // leftover identity uses onto `Ok.__pos_0`.
+                rewrite_rebuilt_shell_niche_as_payload(
+                    graph,
+                    orig.target.0,
+                    &orig.args,
+                    r,
+                    payload_ty,
+                    suffix,
+                    ok_vsid,
+                );
+            }
+        }
+        CatchRewrapCollapse::Defer => {}
     }
     // `guessexception` makes the raising op last; a MutRef.value
     // FieldRead `lower_call` left after the call is a pop_roots
@@ -11807,7 +11904,24 @@ fn catch_and_rewrap_with(
     if let Some(idx) = producer_op_index(graph, a, &raising_result) {
         split_ops_after_raising(graph, a, idx);
     }
-    Ok(())
+    Ok(match collapse {
+        CatchRewrapCollapse::Defer => site,
+        CatchRewrapCollapse::Immediate => None,
+    })
+}
+
+fn rebuilt_shell_match_block(
+    graph: &FunctionGraph,
+    normal: usize,
+    handler: usize,
+    ok_shell: &Variable,
+    err_shell: &Variable,
+) -> Option<usize> {
+    let n_exit = single_exit(graph, normal).ok()?;
+    let e_exit = single_exit(graph, handler).ok()?;
+    let n_path = follow_hops_to_result_match(graph, &n_exit, ok_shell).ok()?;
+    let e_path = follow_hops_to_result_match(graph, &e_exit, err_shell).ok()?;
+    (n_path.into_match.target == e_path.into_match.target).then_some(n_path.into_match.target.0)
 }
 
 /// Recast / non-Result store of a leftover rebuilt shell is rustc's niche
@@ -12824,6 +12938,7 @@ fn fuse_one_toint_map_err(
         false,
         &recorded,
         crate::ErrorCarrierSpec::default(),
+        &mut Vec::new(),
     ) {
         Ok(outcome) => outcome,
         Err(err) => {
@@ -13049,51 +13164,180 @@ fn collapse_rebuilt_shell_match(
     ok_payload: &Variable,
     err_payload: &Variable,
 ) -> Result<(), String> {
-    let n_exit = single_exit(graph, normal)?;
-    let e_exit = single_exit(graph, handler)?;
-    let n_path = follow_hops_to_result_match(graph, &n_exit, ok_shell)?;
-    let e_path = follow_hops_to_result_match(graph, &e_exit, err_shell)?;
-    if n_path.into_match.target != e_path.into_match.target {
-        return Err("rebuilt shells do not meet at one match".to_string());
+    let site = RebuiltShellSite {
+        normal,
+        handler,
+        ok_shell: ok_shell.clone(),
+        err_shell: err_shell.clone(),
+        ok_payload: ok_payload.clone(),
+        err_payload: err_payload.clone(),
+        match_block: None,
+        orig_target: 0,
+        orig_args: Vec::new(),
+        result_var: ok_shell.clone(),
+        payload_ty: ValueType::Void,
+        suffix: String::new(),
+        ok_vsid: None,
+    };
+    let plan = plan_rebuilt_shell_match_group(graph, std::slice::from_ref(&site))?;
+    apply_rebuilt_shell_match_group(graph, std::slice::from_ref(&site), plan)
+}
+
+struct RebuiltShellPairPlan {
+    shared_hops: bool,
+    ok_build: Vec<usize>,
+    err_build: Vec<usize>,
+}
+
+struct RebuiltShellGroupPlan {
+    match_block: usize,
+    merge: IdenticalInputargMerge,
+    pair_plans: Vec<RebuiltShellPairPlan>,
+    collapses: Vec<Pos0Collapse>,
+}
+
+fn group_rebuilt_shell_sites(records: &[RebuiltShellSite]) -> Vec<Vec<usize>> {
+    let mut groups: Vec<(Option<usize>, Vec<usize>)> = Vec::new();
+    for (index, site) in records.iter().enumerate() {
+        if let Some(m) = site.match_block
+            && let Some((_, members)) = groups.iter_mut().find(|(key, _)| *key == Some(m))
+        {
+            members.push(index);
+            continue;
+        }
+        groups.push((site.match_block, vec![index]));
     }
-    let m = n_path.into_match.target.0;
+    groups.into_iter().map(|(_, members)| members).collect()
+}
+
+/// Collapse rebuilt shells that share a match, once per group.
+/// `flowcontext.py` `BlockRecorder.guessexception` joins raw values;
+/// a group whose predecessor set is exactly the union of the pairs'
+/// shell tails is private to those shells.
+fn collapse_rebuilt_shell_match_groups(
+    graph: &mut FunctionGraph,
+    records: &[RebuiltShellSite],
+) -> Result<(), String> {
+    let groups = group_rebuilt_shell_sites(records);
+    for members in groups {
+        let sites: Vec<RebuiltShellSite> = members.iter().map(|&i| records[i].clone()).collect();
+        match plan_rebuilt_shell_match_group(graph, &sites) {
+            Ok(plan) => apply_rebuilt_shell_match_group(graph, &sites, plan)?,
+            Err(msg) => {
+                crate::decline::record_reason(
+                    RESULT_EXC_CALLER_GATE,
+                    "rebuilt-shell-collapse-declined",
+                    &msg,
+                    &graph.name,
+                );
+                for site in &sites {
+                    rewrite_rebuilt_shell_niche_as_payload(
+                        graph,
+                        site.orig_target,
+                        &site.orig_args,
+                        &site.result_var,
+                        &site.payload_ty,
+                        &site.suffix,
+                        site.ok_vsid,
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn plan_rebuilt_shell_match_group(
+    graph: &FunctionGraph,
+    sites: &[RebuiltShellSite],
+) -> Result<RebuiltShellGroupPlan, String> {
+    if sites.is_empty() {
+        return Err("no rebuilt shells to collapse".to_string());
+    }
+    let mut n_paths = Vec::new();
+    let mut e_paths = Vec::new();
+    let mut meet: Option<usize> = None;
+    for site in sites {
+        let n_exit = single_exit(graph, site.normal)?;
+        let e_exit = single_exit(graph, site.handler)?;
+        let n_path = follow_hops_to_result_match(graph, &n_exit, &site.ok_shell)?;
+        let e_path = follow_hops_to_result_match(graph, &e_exit, &site.err_shell)?;
+        if n_path.into_match.target != e_path.into_match.target {
+            return Err("rebuilt shells do not meet at one match".to_string());
+        }
+        let m = n_path.into_match.target.0;
+        match meet {
+            None => meet = Some(m),
+            Some(want) if want != m => {
+                return Err("rebuilt shells do not meet at one match".to_string());
+            }
+            Some(_) => {}
+        }
+        n_paths.push(n_path);
+        e_paths.push(e_path);
+    }
+    let m = meet.expect("non-empty rebuilt shell group");
     let merge = plan_remove_identical_inputargs(graph, m);
-    let n_args = drop_indices(&n_path.into_match.args, &merge.kills);
-    let e_args = drop_indices(&e_path.into_match.args, &merge.kills);
-    let n_occ = value_occurrences(&n_args, &n_path.shell_at_match);
-    let e_occ = value_occurrences(&e_args, &e_path.shell_at_match);
-    if n_occ != 1 || e_occ != 1 {
-        return Err(format!(
-            "rebuilt shell is threaded into more than one exit slot (n={n_occ} e={e_occ})"
-        ));
+    let mut n_args_all = Vec::new();
+    let mut e_args_all = Vec::new();
+    let mut n_lasts = Vec::new();
+    let mut e_lasts = Vec::new();
+    let mut shared_flags = Vec::new();
+    let mut owned_tails: Vec<usize> = Vec::new();
+    for (i, site) in sites.iter().enumerate() {
+        let n_args = drop_indices(&n_paths[i].into_match.args, &merge.kills);
+        let e_args = drop_indices(&e_paths[i].into_match.args, &merge.kills);
+        let n_occ = value_occurrences(&n_args, &n_paths[i].shell_at_match);
+        let e_occ = value_occurrences(&e_args, &e_paths[i].shell_at_match);
+        if n_occ != 1 || e_occ != 1 {
+            return Err(format!(
+                "rebuilt shell is threaded into more than one exit slot (n={n_occ} e={e_occ})"
+            ));
+        }
+        let merged_len = graph.blocks[m].inputargs.len() - merge.kills.len();
+        if n_args.len() != merged_len || e_args.len() != merged_len {
+            return Err(format!(
+                "link to match block {m} arity does not match inputargs"
+            ));
+        }
+        let n_last = n_paths[i].hops.last().copied().unwrap_or(site.normal);
+        let e_last = e_paths[i].hops.last().copied().unwrap_or(site.handler);
+        let shared_hops = !n_paths[i].hops.is_empty() && n_paths[i].hops == e_paths[i].hops;
+        let tails: Vec<usize> = if shared_hops {
+            vec![n_last]
+        } else {
+            vec![n_last, e_last]
+        };
+        for t in tails {
+            if owned_tails.contains(&t) {
+                return Err(format!(
+                    "match block {m} is not private to the rebuilt shells"
+                ));
+            }
+            owned_tails.push(t);
+        }
+        n_args_all.push(n_args);
+        e_args_all.push(e_args);
+        n_lasts.push(n_last);
+        e_lasts.push(e_last);
+        shared_flags.push(shared_hops);
     }
-    let merged_len = graph.blocks[m].inputargs.len() - merge.kills.len();
-    if n_args.len() != merged_len || e_args.len() != merged_len {
-        return Err(format!(
-            "link to match block {m} arity does not match inputargs"
-        ));
-    }
-    let n_last = n_path.hops.last().copied().unwrap_or(normal);
-    let e_last = e_path.hops.last().copied().unwrap_or(handler);
-    let shared_hops = !n_path.hops.is_empty() && n_path.hops == e_path.hops;
-    let preds: Vec<usize> = graph
+    let mut preds: Vec<usize> = graph
         .blocks
         .iter()
         .enumerate()
         .filter(|(_, block)| block.exits.iter().any(|link| link.target.0 == m))
         .map(|(i, _)| i)
         .collect();
-    if shared_hops {
-        if preds.len() != 1 || preds[0] != n_last {
-            return Err(format!(
-                "match block {m} is not private to the rebuilt shells"
-            ));
-        }
-    } else if preds.len() != 2 || !preds.contains(&n_last) || !preds.contains(&e_last) {
+    preds.sort_unstable();
+    let mut owned = owned_tails;
+    owned.sort_unstable();
+    if preds != owned {
         return Err(format!(
             "match block {m} is not private to the rebuilt shells"
         ));
     }
+    let n_path = &n_paths[0];
     let bound_shell = forward_alias(graph, &n_path.shell_at_match, &n_path.into_match)
         .ok_or_else(|| format!("match block {m} drops the Result shell"))?;
     let bound_disc = n_path
@@ -13125,8 +13369,10 @@ fn collapse_rebuilt_shell_match(
     match_block_extra_ops_ok(graph, m, &plumbing)?;
     match_restore_ops_are_copyable(graph, m, &plumbing)?;
     let restore_indices = restore_op_indices_besides(graph, m, &plumbing);
-    restore_const_inputs_projectable(graph, m, &restore_indices, &n_path.into_match.args)?;
-    restore_const_inputs_projectable(graph, m, &restore_indices, &e_path.into_match.args)?;
+    for i in 0..sites.len() {
+        restore_const_inputs_projectable(graph, m, &restore_indices, &n_paths[i].into_match.args)?;
+        restore_const_inputs_projectable(graph, m, &restore_indices, &e_paths[i].into_match.args)?;
+    }
     let (ok_link, err_link) =
         split_result_match_exits(&graph.blocks[m].exits, found.flag_true_is_err)?;
     let ok_arm = ok_link.target.0;
@@ -13207,32 +13453,6 @@ fn collapse_rebuilt_shell_match(
             read_result,
         });
     }
-    let ok_payload_is_void = ok_payload.concretetype()
-        == Some(crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Void);
-    let ok_build = shell_build_ops(graph, normal, ok_shell, ok_payload_is_void)?;
-    // `Err(_)` / `except OverflowError:` does not bind the caught word, so
-    // the rebuilt Err shell is the discriminant ctor alone (`push_shell_ctor`).
-    // `shell_build_ops` already deletes that shape as a Void payload.
-    let err_shell_is_unit = !graph.blocks[handler].operations.iter().any(|op| {
-        matches!(
-            &op.kind,
-            OpKind::FieldWrite { base, field, .. }
-                if base == err_shell && field.name == "__pos_0"
-        )
-    });
-    let err_build = shell_build_ops(graph, handler, err_shell, err_shell_is_unit)?;
-    // Last hops are rewritten onto the arms. An earlier hop keeps its
-    // exit, so stripping discriminant plumbing there would leave a use of
-    // a deleted variable (`model.py` `checkgraph` `usevar`).
-    for (hops, last) in [(&n_path.hops[..], n_last), (&e_path.hops[..], e_last)] {
-        for &hop in hops {
-            if stripped_disc_still_used(graph, hop, hop != last) {
-                return Err(format!(
-                    "block {hop} is not this shape: a stripped discriminant is still used"
-                ));
-            }
-        }
-    }
     let merged_inputs: Vec<Variable> = graph.blocks[m]
         .inputargs
         .iter()
@@ -13240,16 +13460,6 @@ fn collapse_rebuilt_shell_match(
         .filter(|(i, _)| !merge.kills.contains(i))
         .map(|(_, arg)| rename_through(arg, &merge.renaming))
         .collect();
-    let n_check_payload = if n_path.hops.is_empty() {
-        ok_payload.clone()
-    } else {
-        n_path.shell_at_match.clone()
-    };
-    let e_check_payload = if e_path.hops.is_empty() {
-        err_payload.clone()
-    } else {
-        e_path.shell_at_match.clone()
-    };
     let derived_ok = disc_derived_arm_consts(&found, &graph.blocks[m].operations, 0);
     let derived_err = disc_derived_arm_consts(&found, &graph.blocks[m].operations, 1);
     let restore_identity: Vec<(Variable, Variable)> = restore_indices
@@ -13264,36 +13474,131 @@ fn collapse_rebuilt_shell_match(
     let shell_proj = rename_through(&found.shell, &merge.renaming);
     let disc_proj = rename_through(&found.disc, &merge.renaming);
     let switch_proj = rename_through(&found.switch_var, &merge.renaming);
-    project_arm_args(
-        &n_args,
-        &merged_inputs,
-        &ok_args_renamed,
-        &shell_proj,
-        &n_check_payload,
-        &disc_proj,
-        &switch_proj,
-        0,
-        found.bool_switch,
-        found.flag_true_is_err,
-        &restore_identity,
-        &derived_ok,
-    )?;
-    project_arm_args(
-        &e_args,
-        &merged_inputs,
-        &err_args_renamed,
-        &shell_proj,
-        &e_check_payload,
-        &disc_proj,
-        &switch_proj,
-        1,
-        found.bool_switch,
-        found.flag_true_is_err,
-        &restore_identity,
-        &derived_err,
-    )?;
-    // Every check has run. The edits below do not fail.
-    apply_remove_identical_inputargs(graph, m, &merge);
+    let mut pair_plans = Vec::new();
+    for (i, site) in sites.iter().enumerate() {
+        let ok_payload_is_void = site.ok_payload.concretetype()
+            == Some(crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Void);
+        let ok_build = shell_build_ops(graph, site.normal, &site.ok_shell, ok_payload_is_void)?;
+        // `Err(_)` / `except OverflowError:` does not bind the caught word, so
+        // the rebuilt Err shell is the discriminant ctor alone (`push_shell_ctor`).
+        // `shell_build_ops` already deletes that shape as a Void payload.
+        let err_shell_is_unit = !graph.blocks[site.handler].operations.iter().any(|op| {
+            matches!(
+                &op.kind,
+                OpKind::FieldWrite { base, field, .. }
+                    if base == &site.err_shell && field.name == "__pos_0"
+            )
+        });
+        let err_build = shell_build_ops(graph, site.handler, &site.err_shell, err_shell_is_unit)?;
+        let n_last = n_lasts[i];
+        let e_last = e_lasts[i];
+        // Last hops are rewritten onto the arms. An earlier hop keeps its
+        // exit, so stripping discriminant plumbing there would leave a use of
+        // a deleted variable (`model.py` `checkgraph` `usevar`).
+        for (hops, last) in [
+            (&n_paths[i].hops[..], n_last),
+            (&e_paths[i].hops[..], e_last),
+        ] {
+            for &hop in hops {
+                if stripped_disc_still_used(graph, hop, hop != last) {
+                    return Err(format!(
+                        "block {hop} is not this shape: a stripped discriminant is still used"
+                    ));
+                }
+            }
+        }
+        let n_check_payload = if n_paths[i].hops.is_empty() {
+            site.ok_payload.clone()
+        } else {
+            n_paths[i].shell_at_match.clone()
+        };
+        let e_check_payload = if e_paths[i].hops.is_empty() {
+            site.err_payload.clone()
+        } else {
+            e_paths[i].shell_at_match.clone()
+        };
+        project_arm_args(
+            &n_args_all[i],
+            &merged_inputs,
+            &ok_args_renamed,
+            &shell_proj,
+            &n_check_payload,
+            &disc_proj,
+            &switch_proj,
+            0,
+            found.bool_switch,
+            found.flag_true_is_err,
+            &restore_identity,
+            &derived_ok,
+        )?;
+        project_arm_args(
+            &e_args_all[i],
+            &merged_inputs,
+            &err_args_renamed,
+            &shell_proj,
+            &e_check_payload,
+            &disc_proj,
+            &switch_proj,
+            1,
+            found.bool_switch,
+            found.flag_true_is_err,
+            &restore_identity,
+            &derived_err,
+        )?;
+        pair_plans.push(RebuiltShellPairPlan {
+            shared_hops: shared_flags[i],
+            ok_build,
+            err_build,
+        });
+    }
+    Ok(RebuiltShellGroupPlan {
+        match_block: m,
+        merge,
+        pair_plans,
+        collapses,
+    })
+}
+
+fn apply_rebuilt_shell_match_group(
+    graph: &mut FunctionGraph,
+    sites: &[RebuiltShellSite],
+    plan: RebuiltShellGroupPlan,
+) -> Result<(), String> {
+    apply_remove_identical_inputargs(graph, plan.match_block, &plan.merge);
+    for (site, pair) in sites.iter().zip(plan.pair_plans.into_iter()) {
+        apply_rebuilt_shell_pair_redirect(
+            graph,
+            plan.match_block,
+            site,
+            pair.shared_hops,
+            pair.ok_build,
+            pair.err_build,
+        );
+    }
+    for collapse in plan.collapses {
+        apply_pos0_collapse(graph, &collapse);
+    }
+    for site in sites {
+        separate_payload_from_shell(graph, site.normal, &site.ok_payload, &[], false)?;
+        separate_payload_from_shell(graph, site.handler, &site.err_payload, &[], false)?;
+    }
+    Ok(())
+}
+
+fn apply_rebuilt_shell_pair_redirect(
+    graph: &mut FunctionGraph,
+    m: usize,
+    site: &RebuiltShellSite,
+    shared_hops: bool,
+    ok_build: Vec<usize>,
+    err_build: Vec<usize>,
+) {
+    let normal = site.normal;
+    let handler = site.handler;
+    let ok_shell = &site.ok_shell;
+    let err_shell = &site.err_shell;
+    let ok_payload = &site.ok_payload;
+    let err_payload = &site.err_payload;
     let n_exit = single_exit(graph, normal).expect("normal still has one exit");
     let e_exit = single_exit(graph, handler).expect("handler still has one exit");
     let n_path = follow_hops_to_result_match(graph, &n_exit, ok_shell)
@@ -13420,14 +13725,6 @@ fn collapse_rebuilt_shell_match(
     for &hop in n_path.hops.iter().chain(e_path.hops.iter()) {
         strip_result_disc_plumbing(graph, hop);
     }
-    for plan in collapses {
-        apply_pos0_collapse(graph, &plan);
-    }
-    // Each arm's phi was the shell. The link now carries that arm's
-    // payload, which is not the shell's kind when `T` is a scalar.
-    separate_payload_from_shell(graph, normal, ok_payload, &[], false)?;
-    separate_payload_from_shell(graph, handler, err_payload, &[], false)?;
-    Ok(())
 }
 
 fn value_occurrences(args: &[LinkArg], var: &Variable) -> usize {
@@ -21448,6 +21745,7 @@ mod tail_forward_close_tests {
             true,
             &[ResultExcCall::new(r.clone(), None, ValueType::Int)],
             crate::ErrorCarrierSpec::default(),
+            &mut Vec::new(),
         )
         .expect("tail forward");
         assert!(matches!(outcome, SiteOutcome::TailForward));
@@ -21516,6 +21814,7 @@ mod tail_forward_close_tests {
             true,
             &[ResultExcCall::new(r.clone(), None, ValueType::Int)],
             crate::ErrorCarrierSpec::default(),
+            &mut Vec::new(),
         )
         .expect("tail forward");
         assert!(matches!(outcome, SiteOutcome::TailForward));
@@ -21568,6 +21867,7 @@ mod tail_forward_close_tests {
             true,
             &[ResultExcCall::new(r.clone(), None, ValueType::Int)],
             crate::ErrorCarrierSpec::default(),
+            &mut Vec::new(),
         )
         .expect("tail forward");
         assert!(matches!(outcome, SiteOutcome::TailForward));
@@ -21623,6 +21923,7 @@ mod tail_forward_close_tests {
             true,
             &[ResultExcCall::new(r.clone(), None, ValueType::Int)],
             crate::ErrorCarrierSpec::default(),
+            &mut Vec::new(),
         )
         .expect("recast tail-forward rewires");
         assert!(matches!(outcome, SiteOutcome::TailForward));
@@ -23555,6 +23856,270 @@ mod rebuilt_shell_collapse_tests {
         );
     }
 
+    fn follow_empty_goto(graph: &FunctionGraph, start: usize) -> usize {
+        let body = &graph.blocks[start];
+        if body.operations.is_empty() && body.exits.len() == 1 {
+            body.exits[0].target.0
+        } else {
+            start
+        }
+    }
+
+    fn shell_pos0_writes(graph: &FunctionGraph) -> usize {
+        graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .filter(|op| {
+                matches!(
+                    &op.kind,
+                    OpKind::FieldWrite { field, .. }
+                        if field.name == "__pos_0"
+                            && field.owner_root.as_deref().is_some_and(|owner| {
+                                owner.ends_with("::Ok") || owner.ends_with("::Err")
+                            })
+                )
+            })
+            .count()
+    }
+
+    /// `n` Result-returning calls join one hand-written discriminant match.
+    fn custom_match_call_predecessors(
+        name: &str,
+        n: usize,
+    ) -> (FunctionGraph, Vec<ResultExcCall>, usize, usize) {
+        let mut graph = FunctionGraph::new(name);
+        let (m, m_args) = graph.create_block_with_arg_vars(1);
+        let shell_in = m_args[0].clone();
+        let disc = graph
+            .push_op_var(
+                m,
+                OpKind::FieldRead {
+                    base: shell_in.clone(),
+                    field: FieldDescriptor::new(
+                        "__discriminant",
+                        Some("core::result::Result<i64,PyError>".into()),
+                    ),
+                    ty: ValueType::Int,
+                    pure: true,
+                },
+                true,
+            )
+            .expect("disc");
+        let (ok_arm, ok_args) = graph.create_block_with_arg_vars(1);
+        let v = graph
+            .push_op_var(
+                ok_arm,
+                OpKind::FieldRead {
+                    base: ok_args[0].clone(),
+                    field: FieldDescriptor::new(
+                        "__pos_0",
+                        Some("core::result::Result<i64,PyError>::Ok".into()),
+                    ),
+                    ty: ValueType::Int,
+                    pure: true,
+                },
+                true,
+            )
+            .expect("ok read");
+        graph.set_return(ok_arm, Some(v));
+        let (err_arm, err_args) = graph.create_block_with_arg_vars(1);
+        let e = graph
+            .push_op_var(
+                err_arm,
+                OpKind::FieldRead {
+                    base: err_args[0].clone(),
+                    field: FieldDescriptor::new(
+                        "__pos_0",
+                        Some("core::result::Result<i64,PyError>::Err".into()),
+                    ),
+                    ty: ValueType::Ref(None),
+                    pure: true,
+                },
+                true,
+            )
+            .expect("err read");
+        graph.set_goto(err_arm, graph.returnblock, vec![e]);
+        graph.block_mut(m).exitswitch = Some(ExitSwitch::Value(disc));
+        graph.block_mut(m).exits = vec![
+            Link::new_mixed(
+                vec![LinkArg::Value(shell_in.clone())],
+                ok_arm,
+                Some(ExitCase::Const(ConstValue::Int(0))),
+            ),
+            Link::new_mixed(
+                vec![LinkArg::Value(shell_in)],
+                err_arm,
+                Some(ExitCase::Const(ConstValue::Int(1))),
+            ),
+        ];
+        let mut calls = Vec::new();
+        let mut call_blocks = Vec::new();
+        for i in 0..n {
+            let (call, _) = graph.create_block_with_arg_vars(0);
+            let r = graph
+                .push_op_var(
+                    call,
+                    OpKind::Call {
+                        target: CallTarget::function_path([format!("callee{i}")]),
+                        args: Vec::new(),
+                        result_ty: ValueType::Ref(None),
+                    },
+                    true,
+                )
+                .expect("call");
+            graph.set_goto(call, m, vec![r.clone()]);
+            calls.push(ResultExcCall::new(
+                r,
+                Some("<i64,PyError>".into()),
+                ValueType::Int,
+            ));
+            call_blocks.push(call.0);
+        }
+        let start = graph.startblock;
+        let cond = graph
+            .push_op_var(start, OpKind::ConstInt(0), true)
+            .expect("cond");
+        graph.block_mut(start).exitswitch = Some(ExitSwitch::Value(cond));
+        graph.block_mut(start).exits = call_blocks
+            .iter()
+            .enumerate()
+            .map(|(i, &block)| {
+                Link::new_mixed(
+                    Vec::new(),
+                    BlockId(block),
+                    Some(ExitCase::Const(ConstValue::Int(i as i64))),
+                )
+            })
+            .collect();
+        (graph, calls, ok_arm.0, err_arm.0)
+    }
+
+    /// A group of size 1 through [`rewire_result_exc_call_sites`] matches
+    /// the immediate [`catch_and_rewrap`] collapse.
+    #[test]
+    fn rewire_result_exc_call_sites_collapses_a_single_custom_match() {
+        let (mut graph, calls, ok_arm, err_arm) =
+            custom_match_call_predecessors("single_custom_match", 1);
+        let call = producer_block_index(&graph, &calls[0].result).expect("call");
+        rewire_result_exc_call_sites(&mut graph, &calls, true, crate::ErrorCarrierSpec::default())
+            .expect("rewire");
+        assert!(
+            matches!(
+                graph.blocks[call].exitswitch,
+                Some(ExitSwitch::LastException)
+            ),
+            "the call is LastException"
+        );
+        assert_eq!(shell_ctors(&graph), 0, "the rebuilt shells collapse");
+        assert_eq!(shell_pos0_writes(&graph), 0, "no Ok/Err __pos_0 setattr");
+        let [n, e] = graph.blocks[call].exits.as_slice() else {
+            panic!("normal and exception exits");
+        };
+        assert_eq!(
+            follow_empty_goto(&graph, n.target.0),
+            ok_arm,
+            "normal edge reaches the Ok arm"
+        );
+        assert_eq!(
+            follow_empty_goto(&graph, e.target.0),
+            err_arm,
+            "exception edge reaches the Err arm"
+        );
+        assert!(
+            matches!(n.args.as_slice(), [LinkArg::Value(_)]),
+            "the Ok arm receives the payload: {:?}",
+            n.args
+        );
+        assert!(
+            e.last_exception.is_some() && e.last_exc_value.is_some(),
+            "exception edge carries the caught carrier"
+        );
+        if crate::decline::enabled() {
+            assert!(
+                !crate::decline::subjects_of(
+                    RESULT_EXC_CALLER_GATE,
+                    "rebuilt-shell-collapse-declined"
+                )
+                .contains(&graph.name),
+            );
+        }
+    }
+
+    #[test]
+    fn shared_custom_match_with_four_result_calls_collapses_every_shell() {
+        let (mut graph, calls, ok_arm, err_arm) =
+            custom_match_call_predecessors("shared_custom_match_four", 4);
+        let producers: Vec<usize> = calls
+            .iter()
+            .map(|call| producer_block_index(&graph, &call.result).expect("call"))
+            .collect();
+        rewire_result_exc_call_sites(&mut graph, &calls, true, crate::ErrorCarrierSpec::default())
+            .expect("rewire");
+        assert_eq!(shell_ctors(&graph), 0, "every rebuilt shell collapses");
+        assert_eq!(
+            shell_pos0_writes(&graph),
+            0,
+            "no synthetic Ok/Err __pos_0 setattr remains"
+        );
+        let mut payloads = Vec::new();
+        for &call in &producers {
+            assert!(
+                matches!(
+                    graph.blocks[call].exitswitch,
+                    Some(ExitSwitch::LastException)
+                ),
+                "call {call} is LastException"
+            );
+            let [n, e] = graph.blocks[call].exits.as_slice() else {
+                panic!("call {call}: normal and exception exits");
+            };
+            assert_eq!(
+                follow_empty_goto(&graph, n.target.0),
+                ok_arm,
+                "call {call} normal edge reaches the Ok arm"
+            );
+            assert_eq!(
+                follow_empty_goto(&graph, e.target.0),
+                err_arm,
+                "call {call} exception edge reaches the Err arm"
+            );
+            let [LinkArg::Value(payload)] = n.args.as_slice() else {
+                panic!("call {call} normal edge carries the payload: {:?}", n.args);
+            };
+            payloads.push(payload.clone());
+            assert!(
+                e.last_exception.is_some() && e.last_exc_value.is_some(),
+                "call {call} exception edge carries the caught carrier"
+            );
+            assert!(
+                graph.blocks[e.target.0].exits[0]
+                    .args
+                    .iter()
+                    .any(|arg| matches!(arg, LinkArg::Value(_))),
+                "call {call} Err arm receives the caught carrier: {:?}",
+                graph.blocks[e.target.0].exits[0].args
+            );
+        }
+        for i in 0..payloads.len() {
+            for j in (i + 1)..payloads.len() {
+                assert_ne!(
+                    payloads[i], payloads[j],
+                    "each normal edge carries its own payload"
+                );
+            }
+        }
+        if crate::decline::enabled() {
+            assert!(
+                !crate::decline::subjects_of(
+                    RESULT_EXC_CALLER_GATE,
+                    "rebuilt-shell-collapse-declined"
+                )
+                .contains(&graph.name),
+            );
+        }
+    }
+
     /// A MutRef.value FieldRead after a raising call is a `pop_roots`
     /// restore (`shadowstack.py`). `guessexception` ends the block at
     /// the call; each outgoing path reloads before the original
@@ -24104,25 +24669,19 @@ mod drain_fuse_guarded_err_tests {
         let (mut graph, r, reraise, new_raise) = guarded_err_fixture();
         let a = graph.startblock.0;
         let payload_ty = ValueType::Void;
-        let outcome = rewire_one_call_site(
+        let outcome = rewire_result_exc_call_sites(
             &mut graph,
-            &r,
-            "<(),PyError>",
-            &payload_ty,
-            None,
-            None,
-            true,
-            true,
             &[ResultExcCall::new(
                 r.clone(),
                 Some("<(),PyError>".into()),
-                payload_ty.clone(),
+                payload_ty,
             )],
+            true,
             spec(),
         )
         .expect("guarded Err rewraps");
-        assert!(
-            matches!(outcome, SiteOutcome::Rewrapped),
+        assert_eq!(
+            outcome.rewrapped, 1,
             "the caller rewraps a guarded Err that is not a drain"
         );
         assert!(
@@ -24191,25 +24750,19 @@ mod drain_fuse_guarded_err_tests {
         let (mut graph, r, reraise, new_raise) = discarded_ok_guarded_err_fixture();
         let a = graph.startblock.0;
         let payload_ty = ValueType::Ref(None);
-        let outcome = rewire_one_call_site(
+        let outcome = rewire_result_exc_call_sites(
             &mut graph,
-            &r,
-            "<*mut PyObject,PyError>",
-            &payload_ty,
-            None,
-            None,
-            true,
-            true,
             &[ResultExcCall::new(
                 r.clone(),
                 Some("<*mut PyObject,PyError>".into()),
-                payload_ty.clone(),
+                payload_ty,
             )],
+            true,
             spec(),
         )
         .expect("discarded Ok(_) with guarded Err rewraps");
-        assert!(
-            matches!(outcome, SiteOutcome::Rewrapped),
+        assert_eq!(
+            outcome.rewrapped, 1,
             "the caller rewraps a discarded Ok(_) with guarded Err that is not a drain"
         );
         assert!(
