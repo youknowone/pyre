@@ -938,8 +938,13 @@ impl FixedSignedList {
     /// [`Self::alloc_with_roots`] with an already-resolved
     /// `threadlocalref_addr` base. The GIL-off bump uses
     /// `nursery_ptrs_from_tl_base` (`incminimark.py` `malloc_varsize`).
+    ///
+    /// # Safety
+    ///
+    /// `tl_base` must be the current thread's
+    /// [`majit_gc::threadlocal::threadlocalref_addr()`].
     #[inline(always)]
-    pub fn alloc_with_roots_tl(
+    pub unsafe fn alloc_with_roots_tl(
         tl_base: *const i64,
         len: usize,
         gc_ptrs: bool,

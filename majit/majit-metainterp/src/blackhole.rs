@@ -600,7 +600,7 @@ impl Default for BlackholeInterpreter {
     /// `clone_context_from(parent)` copies them from a parent
     /// interpreter.
     fn default() -> Self {
-        let mut this = Self {
+        Self {
             cpu: None,
             // blackhole.py `EMPTY_LIST_I = [] # shared`.
             descrs: EMPTY_DESCR_TABLE,
@@ -647,13 +647,11 @@ impl Default for BlackholeInterpreter {
             native_inline_args_f_scratch: Vec::new(),
             merge_point_args_scratch: None,
             state_field_layout: StateFieldLayout::default(),
-            last_exc_cell: std::ptr::null(),
-            tl_base: std::ptr::null_mut(),
-            shadow_slot: majit_gc::shadow_stack::ShadowStackSlot::unbound(),
+            last_exc_cell: BH_LAST_EXC_VALUE.with(|c| c as *const std::cell::Cell<i64>),
+            tl_base: majit_gc::threadlocal::threadlocalref_addr(),
+            shadow_slot: majit_gc::shadow_stack::shadow_stack_slot(),
             bound_gen: 0,
-        };
-        this.bind_thread_handles();
-        this
+        }
     }
 }
 
@@ -3403,6 +3401,9 @@ impl BlackholeInterpBuilder {
             // `record_frame_traceback` calls this hook; `resume_in_blackhole`
             // does not install one (the None arm is the process-global hook).
             head.record_caught_exception = None;
+            // Roots live in a per-thread `BH_INTERP_ROOTS` stack rather than
+            // a process-global extra-root walker: extra-root walkers are not
+            // regrayed mid-major, but each mutator's stack is.
             // `blackhole.py` `BlackholeInterpBuilder.acquire_interp` returns
             // the same traced object the free list held. The root list is
             // per-thread (`BH_INTERP_ROOTS`) while the pool is shared under
@@ -11851,7 +11852,12 @@ fn read_list_from(
     // SAFETY: an `'I'`/`'R'`/`'F'` argcode length byte names that many
     // following register-index bytes (`blackhole.py` `_get_method`).
     let count = unsafe { *code.get_unchecked(pos) } as usize;
-    let (mut values, needs) = BhArgList::alloc_with_roots_tl(tl_base, count, gc_ptrs, live);
+    // SAFETY: `tl_base` is the running interpreter's `tl_base`.
+    // `acquire_interp` rebinds it whenever the interpreter's home thread
+    // changes; `clone_context_from` copies it from a parent on the same
+    // thread.
+    let (mut values, needs) =
+        unsafe { BhArgList::alloc_with_roots_tl(tl_base, count, gc_ptrs, live) };
     values.fill_from_code(regs, code, pos + 1);
     // incminimark.py `write_barrier` is the `TRACK_YOUNG_PTRS` test; a
     // nursery-born list cannot have the flag, so only an old-gen birth

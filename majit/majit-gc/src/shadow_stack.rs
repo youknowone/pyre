@@ -1700,12 +1700,6 @@ impl ShadowStackSlot {
         unsafe { &*self.0 }.push(gcref)
     }
 
-    /// Placeholder until [`shadow_stack_slot`] fills the handle.
-    #[inline(always)]
-    pub const fn unbound() -> Self {
-        ShadowStackSlot(std::ptr::null())
-    }
-
     /// `get` through this resolved handle.
     #[inline]
     pub fn get(&self, index: usize) -> GcRef {
