@@ -1583,6 +1583,11 @@ impl ShadowRoot {
         self.slot.get(self.index)
     }
 
+    #[inline(always)]
+    fn drop_lifo(&self) {
+        self.slot.try_pop_to(self.index)
+    }
+
     #[cold]
     #[inline(never)]
     fn drop_not_lifo(&self, depth: usize) {
@@ -1611,7 +1616,7 @@ impl Drop for ShadowRoot {
         let depth = self.slot.depth();
         if depth == self.index + 1 {
             // `shadowstack.py` `pop_stack`: `decr_stack(1)`.
-            self.slot.try_pop_to(self.index)
+            self.drop_lifo()
         } else {
             self.drop_not_lifo(depth)
         }
@@ -1660,6 +1665,12 @@ impl ShadowStackSlot {
         unsafe { &*self.0 }.push(gcref)
     }
 
+    /// Placeholder until [`shadow_stack_slot`] fills the handle.
+    #[inline(always)]
+    pub const fn unbound() -> Self {
+        ShadowStackSlot(std::ptr::null())
+    }
+
     /// `get` through this resolved handle.
     #[inline]
     pub fn get(&self, index: usize) -> GcRef {
@@ -1675,7 +1686,7 @@ impl ShadowStackSlot {
     }
 
     /// `depth` through this resolved handle.
-    #[inline]
+    #[inline(always)]
     pub fn depth(&self) -> usize {
         // SAFETY: same cell lifetime as [`Self::push`].
         unsafe { &*self.0 }.len()
@@ -1695,7 +1706,7 @@ impl ShadowStackSlot {
     }
 
     /// [`try_pop_to`]: saturate, no balance assert.
-    #[inline]
+    #[inline(always)]
     pub fn try_pop_to(&self, depth: usize) {
         // SAFETY: same cell lifetime as [`Self::push`].
         unsafe { &*self.0 }.truncate(depth)

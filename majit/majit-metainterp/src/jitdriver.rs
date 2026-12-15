@@ -8209,13 +8209,17 @@ impl<S: JitState> JitDriver<S> {
                     if let Some(f) = pre_run.take() {
                         f();
                     }
-                    let polled = if self.attempt().meta.result_type == Type::Ref {
-                        self.attempt_mut()
+                    // SAFETY: this thread's live attempt. `enter_execute` /
+                    // `leave_execute` only push and pop the executing-token
+                    // stack; nothing here parks or unlinks the attempt.
+                    let attempt = self.ensure_attempt();
+                    let polled = if unsafe { &*attempt }.meta.result_type == Type::Ref {
+                        unsafe { &mut *attempt }
                             .meta
                             .poll_raw_ref_finish_raw(&procedure_token, green_key, &scratch.raw)
                             .map(|addr| addr as i64)
                     } else {
-                        self.attempt_mut().meta.poll_raw_int_finish_raw(
+                        unsafe { &mut *attempt }.meta.poll_raw_int_finish_raw(
                             &procedure_token,
                             green_key,
                             &scratch.raw,
@@ -8224,14 +8228,15 @@ impl<S: JitState> JitDriver<S> {
                     self.entry_scratch_out(scratch);
                     return match polled {
                         Ok(value) => {
-                            self.attempt_mut().meta.back_edge_finish = None;
-                            self.attempt_mut().meta.back_edge_finish_word = Some(value);
-                            self.attempt_mut().meta.single_pass_finish = true;
+                            unsafe { &mut *attempt }.meta.back_edge_finish = None;
+                            unsafe { &mut *attempt }.meta.back_edge_finish_word = Some(value);
+                            unsafe { &mut *attempt }.meta.single_pass_finish = true;
                             Some(PortalControl::Legacy(PortalResume::DoneWithThisFrame(None)))
                         }
                         Err(frame) => {
                             let live_meta = state.build_meta(target_pc, env);
                             let control = self.dispatch_handle_fail_control(
+                                attempt,
                                 green_key,
                                 target_pc,
                                 state,
@@ -8468,13 +8473,17 @@ impl<S: JitState> JitDriver<S> {
             // and returns `DoneWithThisFrameDescrInt` / `DoneWithThisFrameDescrRef`
             // `get_result`. Host entry is dispatch key 0. Int (and every
             // non-ref kind) stays on `poll_raw_int_finish`.
-            let polled = if self.attempt().meta.result_type == Type::Ref {
-                self.attempt_mut()
+            // SAFETY: this thread's live attempt. `enter_execute` /
+            // `leave_execute` only push and pop the executing-token stack;
+            // nothing here parks or unlinks the attempt.
+            let attempt = self.ensure_attempt();
+            let polled = if unsafe { &*attempt }.meta.result_type == Type::Ref {
+                unsafe { &mut *attempt }
                     .meta
                     .poll_raw_ref_finish(&procedure_token, green_key, live_values)
                     .map(|addr| addr as i64)
             } else {
-                self.attempt_mut().meta.poll_raw_int_finish(
+                unsafe { &mut *attempt }.meta.poll_raw_int_finish(
                     &procedure_token,
                     green_key,
                     live_values,
@@ -8483,13 +8492,13 @@ impl<S: JitState> JitDriver<S> {
             match polled {
                 Ok(value) => {
                     self.entry_scratch_out(scratch);
-                    self.attempt_mut().meta.back_edge_finish = None;
-                    self.attempt_mut().meta.back_edge_finish_word = Some(value);
+                    unsafe { &mut *attempt }.meta.back_edge_finish = None;
+                    unsafe { &mut *attempt }.meta.back_edge_finish_word = Some(value);
                     self.restore_trace_vable_ptr(saved_vable_ptr);
                     if vable.is_some() {
                         self.sync_after(state, compiled_meta, vable, saved_vable_ptr);
                     }
-                    self.attempt_mut().meta.single_pass_finish = true;
+                    unsafe { &mut *attempt }.meta.single_pass_finish = true;
                     // `warmstate.py execute_assembler` `DoneWithThisFrameDescr*`
                     // returns the word. `handle_jitexception` does not read
                     // green banks on that path.
@@ -8498,6 +8507,7 @@ impl<S: JitState> JitDriver<S> {
                 Err(frame) => {
                     self.entry_scratch_out(scratch);
                     let control = self.dispatch_handle_fail_control(
+                        attempt,
                         green_key,
                         target_pc,
                         state,
@@ -8637,6 +8647,7 @@ impl<S: JitState> JitDriver<S> {
     /// [`Self::consume_compiled_entry_result`].
     fn dispatch_handle_fail_control(
         &mut self,
+        attempt: *mut TraceAttempt<S>,
         green_key: u64,
         target_pc: usize,
         state: &mut S,
@@ -8648,15 +8659,18 @@ impl<S: JitState> JitDriver<S> {
         portal_rca: bool,
         saved_vable_ptr: &SavedVablePtr,
     ) -> Option<PortalControl> {
-        // `warmstate.py` keeps `MetaInterp` as a C stack local of
-        // `execute_assembler` / `handle_fail`. Resolve the thread word once.
-        let attempt: *mut TraceAttempt<S> = self.ensure_attempt();
-        // SAFETY: `ensure_attempt` returns this thread's live attempt, owned by
-        // the driver's live list, and nothing between here and the return
-        // unlinks it (`park_nested_trace` / `restore_nested_trace` /
+        // SAFETY: `attempt` is the caller's `ensure_attempt` on this thread
+        // (`warmstate.py` keeps `MetaInterp` as a C stack local of
+        // `execute_assembler` / `handle_fail`). Nothing between that resolve
+        // and this call pushes or pops an attempt: `enter_execute` /
+        // `leave_execute` only push and pop the executing-token stack
+        // (`pyjitpl.py` `execute_assembler` `loop_token`), and
+        // `park_nested_trace` / `restore_nested_trace` /
         // `drop_idle_base_attempt` / `set_current_trace_attempt` are not
-        // reached from `handle_fail`, `resume_in_blackhole_control`, or
-        // `trace_and_compile_from_bridge`).
+        // reached from `poll_raw_*_finish`, `handle_fail`,
+        // `resume_in_blackhole_control`, or `trace_and_compile_from_bridge`.
+        // The pointer stays owned by the driver's live list until this
+        // function returns.
         // `compile.py handle_fail(self, deadframe, ...)` is a method on
         // the descr reached through `jf_descr`. Borrow it off the
         // deadframe; `get_latest_descr_arc` / `ExitDescr::to_arc` is
@@ -8726,6 +8740,7 @@ impl<S: JitState> JitDriver<S> {
 
     fn dispatch_handle_fail(
         &mut self,
+        attempt: *mut TraceAttempt<S>,
         green_key: u64,
         target_pc: usize,
         state: &mut S,
@@ -8738,6 +8753,7 @@ impl<S: JitState> JitDriver<S> {
         saved_vable_ptr: &SavedVablePtr,
     ) -> Option<PortalResume> {
         self.dispatch_handle_fail_control(
+            attempt,
             green_key,
             target_pc,
             state,
@@ -12630,8 +12646,10 @@ impl<S: JitState> JitDriver<S> {
         // local. Absent, not a present null — restore clears lengths
         // only in that case.
         let saved_vable = SavedVablePtr::absent();
+        let attempt = self.ensure_attempt();
         SteadyCompiledEntry::Done(
             self.dispatch_handle_fail(
+                attempt,
                 cell_key,
                 target_pc,
                 state,
