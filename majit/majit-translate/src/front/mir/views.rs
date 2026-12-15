@@ -5871,6 +5871,82 @@ impl<'a> Lowering<'a> {
         (ptr, len)
     }
 
+    /// Header word of a native `{cap, ptr, len}` `Vec`: `cast_ptr_to_int`
+    /// then `r_uint` (`pair_rustvec_integer_convert_from_to` / `gen_cast`).
+    pub(in crate::front::mir) fn native_vec_header_word(
+        &mut self,
+        mir_bb: usize,
+        vec: Variable,
+    ) -> Variable {
+        let bb_id = self.emit_bb(mir_bb);
+        let signed = push_cast_ptr_to_int(&mut self.graph, bb_id, vec);
+        push_r_uint(&mut self.graph, bb_id, signed)
+    }
+
+    /// `(ll_vec_as_ptr, ll_vec_as_len)` of a kind-None native Vec
+    /// (`rlist.py` `ll_items` / `ll_length`, `rrustvec.rs`
+    /// `RustVecRepr::rtype_len` `kind.is_none()`). Byte windows wrap the
+    /// items word as `CCHARP` (`rlist.py` `ll_items`, `rgc.py`
+    /// `ll_nonmovable_raw_ptr_for_resizable_list`).
+    pub(in crate::front::mir) fn pair_of_native_vec(
+        &mut self,
+        mir_bb: usize,
+        vec: Variable,
+        wrap_ccharp: bool,
+    ) -> (Variable, Variable) {
+        let header = self.native_vec_header_word(mir_bb, vec);
+        let ptr = self.emit_path_call(
+            mir_bb,
+            &rust_vec_as_ptr_helper_segments().join("::"),
+            vec![header.clone()],
+            ValueType::Unsigned,
+        );
+        let ptr = if wrap_ccharp {
+            let bb_id = self.emit_bb(mir_bb);
+            emit_cast_int_to_ccharp(&mut self.graph, bb_id, ptr)
+        } else {
+            ptr
+        };
+        let len = self.emit_native_vec_as_len_of_header(mir_bb, header);
+        let len = self.retype_word(mir_bb, len, &ValueType::Int, &ValueType::Unsigned);
+        (ptr, len)
+    }
+
+    /// `ll_vec_as_len` of a kind-None native Vec (`rvec.rs` `VEC_AS_LEN`,
+    /// `rlist.py` `ll_length`).
+    pub(in crate::front::mir) fn emit_native_vec_as_len(
+        &mut self,
+        mir_bb: usize,
+        vec: Variable,
+    ) -> Variable {
+        let header = self.native_vec_header_word(mir_bb, vec);
+        self.emit_native_vec_as_len_of_header(mir_bb, header)
+    }
+
+    /// Kind-None native Vec owner: the TyRef, or the Input `class_root`
+    /// when the operand type is missing (`rlist.py` `ll_length`).
+    pub(in crate::front::mir) fn var_or_ty_is_native_kind_none_vec(
+        &self,
+        var: &Variable,
+        src_ty: Option<&TyRef>,
+    ) -> bool {
+        if src_ty.is_some_and(|ty| tyref_is_native_kind_none_vec(ty, self.llbc)) {
+            return true;
+        }
+        self.source_named_instance_root(var)
+            .as_deref()
+            .is_some_and(native_kind_none_vec_spelling)
+    }
+
+    fn emit_native_vec_as_len_of_header(&mut self, mir_bb: usize, header: Variable) -> Variable {
+        self.emit_path_call(
+            mir_bb,
+            &rust_vec_as_len_helper_segments().join("::"),
+            vec![header],
+            ValueType::Int,
+        )
+    }
+
     /// FunDecl slots that take the two-word pair/window ABI.
     ///
     /// A generic translation subject (`hash_of<Q>` with `Q = [u8]`)
@@ -6995,6 +7071,46 @@ pub(in crate::front::mir) fn tyref_rust_vec_item_kind(
     llbc: &Llbc,
 ) -> Option<majit_ir::rvec::VecItemKind> {
     tyref_rust_vec_projection(ty, llbc).map(|proj| proj.kind)
+}
+
+/// Native `{cap, ptr, len}` `Vec` whose item is not one word, and not
+/// by-value `Vec<String>` (`RPY_LIST_OF_STR`). By value, behind a
+/// borrow, or behind a raw pointer (`tyref_alloc_vec_adt_node`).
+/// Length is `ll_vec_as_len` / `getfield "len"` (`rlist.py` `ll_length`,
+/// `rrustvec.rs` `RustVecRepr::rtype_len`), never `getarraysize`.
+pub(in crate::front::mir) fn tyref_is_native_kind_none_vec(ty: &TyRef, llbc: &Llbc) -> bool {
+    if tyref_is_by_value_vec_string(ty, llbc) {
+        return false;
+    }
+    if tyref_rust_vec_item_kind(ty, llbc).is_some() {
+        return false;
+    }
+    if tyref_alloc_vec_adt_node(ty, llbc).is_some() {
+        return true;
+    }
+    if native_kind_none_vec_spelling(&tyref_to_ast_string(ty, llbc)) {
+        return true;
+    }
+    tyref_input_class_root(ty, llbc, no_tombstoned_leaves(), None)
+        .as_deref()
+        .is_some_and(native_kind_none_vec_spelling)
+}
+
+/// `vec_item_spelling` of a kind-None native Vec (`Vec<u8>`,
+/// `*mut Vec<u8>`). One-word items and by-value `String` / `Wtf8Buf`
+/// (`RPY_LIST_OF_STR`) stay off this path.
+pub(in crate::front::mir) fn native_kind_none_vec_spelling(spelling: &str) -> bool {
+    let Some(item) = majit_ir::rvec::vec_item_spelling(spelling) else {
+        return false;
+    };
+    if majit_ir::rvec::rust_vec_item_kind_for_spelling(spelling, crate::layout::target_word_size())
+        .is_some()
+    {
+        return false;
+    }
+    !matches!(item, "String" | "Wtf8Buf")
+        && !item.ends_with("::String")
+        && !item.ends_with("::Wtf8Buf")
 }
 
 /// `Vec<&str>` and the other one-word STR-view items: the item is a `Ref`
@@ -12660,6 +12776,19 @@ pub(in crate::front::mir) fn rust_vec_as_ptr_helper_segments() -> Vec<String> {
     majit_ir::rvec::RVEC_MODULE
         .split("::")
         .chain(std::iter::once("ll_vec_as_ptr"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Kind-independent `ll_length`: the header's length word, for a
+/// `Vec<T>` whose item is not one word (`ll_vec_as_len`). Twin of
+/// [`rust_vec_as_ptr_helper_segments`]. `RustVecRepr::rtype_len`
+/// `kind.is_none()` is `getfield "len"` (`rrustvec.rs`); this helper
+/// reads `VEC_LEN_WORD` (`rlist.py` `ll_length`).
+pub(in crate::front::mir) fn rust_vec_as_len_helper_segments() -> Vec<String> {
+    majit_ir::rvec::RVEC_MODULE
+        .split("::")
+        .chain(std::iter::once("ll_vec_as_len"))
         .map(str::to_string)
         .collect()
 }

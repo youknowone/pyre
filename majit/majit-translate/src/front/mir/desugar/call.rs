@@ -2437,6 +2437,31 @@ impl<'a> Lowering<'a> {
                         .as_ref()
                         .is_none_or(|ty| tyref_rust_vec_item_kind(ty, self.llbc).is_none())
                 {
+                    // A length slot is the `{ptr, len}` window. Kind-None
+                    // native Vec must not alias the slice to the header:
+                    // a later `len` would rtype as `FixedSizeListRepr`
+                    // `ll_fixed_length` / `getarraysize` on `VEC_CAP_WORD`.
+                    if self.len_shadow[dest_local].is_some()
+                        && self.var_or_ty_is_native_kind_none_vec(&args[0], first_arg_ty.as_ref())
+                    {
+                        let wrap = self.body.locals.locals.get(dest_local).is_some_and(|loc| {
+                            tyref_is_u8_window(&loc.ty, self.llbc)
+                                || tyref_is_mut_u8_slice(&loc.ty, self.llbc)
+                        });
+                        let (ptr, len) = self.pair_of_native_vec(mir_bb, args[0].clone(), wrap);
+                        self.bind_pair_local(
+                            mir_bb,
+                            dest_local,
+                            ptr,
+                            len,
+                            Some(args[0].clone()),
+                            None,
+                        );
+                        let target_bb = self.block_id[target];
+                        let link_args = self.edge_args(mir_bb, target)?;
+                        self.graph.set_goto(bb_id, target_bb, link_args);
+                        return Ok(());
+                    }
                     self.alias_dest_to_arg0_inherit(dest_local, args[0].clone(), &arg_locals);
                     let target_bb = self.block_id[target];
                     let link_args = self.edge_args(mir_bb, target)?;
@@ -6651,6 +6676,32 @@ impl<'a> Lowering<'a> {
                             if is_container_is_empty {
                                 self.emit_int_eq_zero(bb_id, dest_local, len);
                             } else {
+                                self.local_var[dest_local] = Some(LocalValue::One(len));
+                            }
+                            let target_bb = self.block_id[target];
+                            let link_args = self.edge_args(mir_bb, target)?;
+                            self.graph.set_goto(bb_id, target_bb, link_args);
+                            return Ok(());
+                        }
+                        // Kind-None native Vec (`Vec<u8>`, `*mut Vec<u8>`):
+                        // `ll_vec_as_len` reads `VEC_LEN_WORD` (`rlist.py`
+                        // `ll_length`, `rrustvec.rs` `RustVecRepr::rtype_len`).
+                        // Residual `__len` rtypes as `FixedSizeListRepr`
+                        // `ll_fixed_length` / `getarraysize` on `VEC_CAP_WORD`.
+                        if self.var_or_ty_is_native_kind_none_vec(&args[0], first_arg_ty.as_ref()) {
+                            let len = self.emit_native_vec_as_len(mir_bb, args[0].clone());
+                            let bb_id = self.emit_bb(mir_bb);
+                            if is_container_is_empty {
+                                self.emit_int_eq_zero(bb_id, dest_local, len);
+                            } else {
+                                // `ll_vec_as_len` is Int (`emit_native_vec_as_len_of_header`);
+                                // a `usize` dest is Unsigned (`pair_of_native_vec`).
+                                let len = self.retype_word(
+                                    mir_bb,
+                                    len,
+                                    &ValueType::Int,
+                                    &ValueType::Unsigned,
+                                );
                                 self.local_var[dest_local] = Some(LocalValue::One(len));
                             }
                             let target_bb = self.block_id[target];

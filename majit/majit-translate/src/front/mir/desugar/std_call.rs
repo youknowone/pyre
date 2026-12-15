@@ -5704,9 +5704,11 @@ impl<'a> Lowering<'a> {
         self.ensure_window_ccharp(mir_bb, data)
     }
 
-    /// `{items address, length}` of a `Vec<u8>` / `&mut [u8]` list. Owner →
-    /// window is a borrow (`rgc.nonmoving_raw_ptr_for_resizable_list`).
-    /// A fixed-size list (`Box<[u8]>` / `[u8; N]`) has no raw pointer:
+    /// `{items address, length}` of a `Vec<u8>` / `&mut [u8]` list.
+    /// A native kind-None `Vec` is `(ll_vec_as_ptr, ll_vec_as_len)`
+    /// (`rlist.py` `ll_items` / `ll_length`). Other owners are a borrow
+    /// (`rgc.nonmoving_raw_ptr_for_resizable_list`). A fixed-size list
+    /// (`Box<[u8]>` / `[u8; N]`) has no raw pointer:
     /// `rgc._check_resizable_list_of_chars` forces `listdef.resize()`.
     pub(in crate::front::mir) fn emit_list_to_window(
         &mut self,
@@ -5716,6 +5718,18 @@ impl<'a> Lowering<'a> {
     ) -> Result<(Variable, Variable), LowerError> {
         if let Some(len) = self.window_len_companion(&list) {
             return Ok((self.ensure_window_ccharp(mir_bb, list), len));
+        }
+        // Native kind-None `Vec` (`Vec<u8>`): `{cap, ptr, len}`. The
+        // window is `(ll_vec_as_ptr, ll_vec_as_len)` (`rlist.py`
+        // `ll_items` / `ll_length`). `__len` / `ArrayLen` on that
+        // header is `ll_fixed_length` / `getarraysize`
+        // (`jtransform.py` `rewrite_op_getarraysize`) and reads
+        // `VEC_CAP_WORD`.
+        if self.var_or_ty_is_native_kind_none_vec(&list, src_ty) {
+            let owner = list.clone();
+            let (ptr, len) = self.pair_of_native_vec(mir_bb, list, true);
+            self.capture_window_owner_of_var(&owner, Some(owner.clone()));
+            return Ok((ptr, len));
         }
         let bb_id = self.emit_bb(mir_bb);
         if let Some(data) =

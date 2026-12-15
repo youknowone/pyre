@@ -4547,8 +4547,9 @@ fn window_f3_mut_slice_reborrow_is_list_to_window() {
     );
 }
 
-/// B1: `Vec<u8>` reborrowed into a `&[u8]` window dest is LIST→WINDOW
-/// via `rgc.nonmoving_raw_ptr_for_resizable_list`, never `FieldRead "buf"`.
+/// B1: `Vec<u8>` reborrowed into a `&[u8]` window dest is
+/// `(ll_vec_as_ptr, ll_vec_as_len)` (`rlist.py` `ll_items` / `ll_length`),
+/// never `FieldRead "buf"` and never `arraylen_gc` on the Vec header.
 #[test]
 fn window_vec_u8_as_slice_is_list_to_window() {
     use crate::model::OpKind;
@@ -4601,14 +4602,46 @@ fn window_vec_u8_as_slice_is_list_to_window() {
         }}
     });
     let llbc = window_llbc(vec![vec_decl], vec![caller, as_slice]);
+    let recv: TyRef = serde_json::from_value(vec_ref.clone()).expect("vec_ref");
+    assert!(
+        super::tyref_is_native_kind_none_vec(&recv, &llbc),
+        "as_slice recv ast={} type0={:?} u8_list={} kind={:?} string={} class={:?}",
+        super::tyref_to_ast_string(&recv, &llbc),
+        llbc.type_by_id(0)
+            .map(|td| td.item_meta.name_path_str().to_string()),
+        super::tyref_is_u8_list(&recv, &llbc),
+        super::tyref_rust_vec_item_kind(&recv, &llbc),
+        super::tyref_is_by_value_vec_string(&recv, &llbc),
+        super::tyref_input_class_root(&recv, &llbc, super::no_tombstoned_leaves(), None),
+    );
     let graph = crate::test_support::lower_function(&llbc, "window_vec_u8_as_slice")
         .expect("lower Vec<u8> as_slice");
     let leafs = window_call_leafs(&graph);
     assert!(
-        leafs.iter().any(|leaf| {
-            leaf == crate::runtime_names::shims::NONMOVING_RAW_PTR_FOR_RESIZABLE_LIST
+        leafs.iter().any(|leaf| leaf == "ll_vec_as_ptr"),
+        "Vec<u8> as_slice pointer is ll_vec_as_ptr; leafs={leafs:?} graph={}",
+        graph.dump()
+    );
+    assert!(
+        leafs.iter().any(|leaf| leaf == "ll_vec_as_len"),
+        "Vec<u8> as_slice length is ll_vec_as_len; leafs={leafs:?} graph={}",
+        graph.dump()
+    );
+    assert!(
+        !leafs.iter().any(|leaf| {
+            matches!(leaf.as_str(), "__len" | "getarraysize" | "ll_fixed_length")
+                || leaf.as_str()
+                    == crate::runtime_names::shims::NONMOVING_RAW_PTR_FOR_RESIZABLE_LIST
         }),
-        "Vec<u8> as_slice is nonmoving_raw_ptr_for_resizable_list; leafs={leafs:?} graph={}",
+        "Vec<u8> as_slice must not use CHAR-list __len / getarraysize; leafs={leafs:?} graph={}",
+        graph.dump()
+    );
+    let array_len = window_graph_ops(&graph)
+        .iter()
+        .any(|op| matches!(&op.kind, OpKind::ArrayLen { .. }));
+    assert!(
+        !array_len,
+        "Vec<u8> as_slice must not ArrayLen the header; graph={}",
         graph.dump()
     );
     let buf_field = window_graph_ops(&graph).iter().any(|op| {
@@ -4630,6 +4663,92 @@ fn window_vec_u8_as_slice_is_list_to_window() {
     assert!(
         !leafs.iter().any(|leaf| leaf == "as_slice"),
         "Vec<u8> as_slice is identity, not a residual call; leafs={leafs:?} graph={}",
+        graph.dump()
+    );
+}
+
+/// `&*v` of `v: *mut Vec<u8>` into a `&[u8]` dest reads `VEC_LEN_WORD`
+/// (`ll_vec_as_len`), never `arraylen_gc` / `getarraysize`.
+#[test]
+fn window_mut_vec_u8_deref_reads_header_len() {
+    use crate::model::OpKind;
+
+    let u8_ty = window_u8();
+    let vec_generics = serde_json::json!({
+        "regions": [], "types": [u8_ty], "const_generics": [], "trait_refs": []
+    });
+    let vec_ty = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": vec_generics}
+    });
+    let vec_ptr = serde_json::json!({"RawPtr": [vec_ty.clone(), "Mut"]});
+    let shared = window_shared_slice();
+    let vec_decl = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["alloc", "vec", "Vec"], false),
+        "kind": {"Struct": []}
+    });
+    let deref = window_place(
+        serde_json::json!({"Projection": [
+            window_place(serde_json::json!({"Local": 1}), &vec_ptr),
+            "Deref"
+        ]}),
+        &vec_ty,
+    );
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "window_mut_vec_u8_deref"], true),
+        "signature": {"is_unsafe": true, "inputs": [vec_ptr], "output": shared},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 1, "locals": [
+                window_local(0, &shared),
+                window_local(1, &vec_ptr)
+            ]},
+            "body": [{
+                "statements": [{
+                    "span": window_span(),
+                    "kind": {"Assign": [
+                        window_place(serde_json::json!({"Local": 0}), &shared),
+                        {"Ref": {"place": deref, "kind": "Shared", "ptr_metadata": null}}
+                    ]}
+                }],
+                "kind": "Regular",
+                "terminator": {"span": window_span(), "kind": "Return"}
+            }]
+        }}
+    });
+    let llbc = window_llbc(vec![vec_decl], vec![caller]);
+    let graph = crate::test_support::lower_function(&llbc, "window_mut_vec_u8_deref")
+        .expect("lower &* *mut Vec<u8>");
+    let leafs = window_call_leafs(&graph);
+    assert!(
+        leafs.iter().any(|leaf| leaf == "ll_vec_as_ptr"),
+        "*mut Vec<u8> deref pointer is ll_vec_as_ptr; leafs={leafs:?} graph={}",
+        graph.dump()
+    );
+    assert!(
+        leafs.iter().any(|leaf| leaf == "ll_vec_as_len"),
+        "*mut Vec<u8> deref length is ll_vec_as_len; leafs={leafs:?} graph={}",
+        graph.dump()
+    );
+    assert!(
+        !leafs
+            .iter()
+            .any(|leaf| { matches!(leaf.as_str(), "__len" | "getarraysize" | "ll_fixed_length") }),
+        "*mut Vec<u8> deref must not use getarraysize / __len; leafs={leafs:?} graph={}",
+        graph.dump()
+    );
+    let array_len = window_graph_ops(&graph)
+        .iter()
+        .any(|op| matches!(&op.kind, OpKind::ArrayLen { .. }));
+    assert!(
+        !array_len,
+        "*mut Vec<u8> deref must not ArrayLen the header; graph={}",
+        graph.dump()
+    );
+    assert!(
+        !window_has_join_chars(&graph),
+        "*mut Vec<u8> deref is a list-to-window borrow; graph={}",
         graph.dump()
     );
 }
@@ -26452,6 +26571,112 @@ fn vec_is_empty_is_container_len_eq_zero() {
         assert!(
             !call_leafs(&ops).iter().any(|leaf| *leaf == "is_empty"),
             "Vec::is_empty must not residualize; ops={ops:?}"
+        );
+    }
+}
+
+/// `fn f(v: *mut Vec<u8>) -> usize { unsafe { (&*v).len() } }`: length is
+/// `ll_vec_as_len` (`rlist.py` `ll_length` / `VEC_LEN_WORD`), never
+/// `arraylen_gc` / `getarraysize` on the Vec header. The stored dest is
+/// `r_uint` of that Int word (`rarithmetic.py`), matching `pair_of_native_vec`.
+#[test]
+fn kind_none_vec_len_reads_header_len_word() {
+    let u8_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U8"}}});
+    let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
+    let vec_ty = vec_of(u8_ty);
+    let vec_ptr = serde_json::json!({"RawPtr": [vec_ty.clone(), "Mut"]});
+    let expected: Vec<String> = majit_ir::rvec::VEC_AS_LEN
+        .split("::")
+        .map(str::to_string)
+        .collect();
+    for (caller, recv) in [("vec_u8_len", vec_ty), ("mut_vec_u8_len", vec_ptr)] {
+        let llbc = std_extern_call_fixture_with_types(
+            caller,
+            &["alloc", "vec", "<Impl>", "len"],
+            &[recv],
+            usize_ty.clone(),
+            vec_type_decls(),
+        );
+        let graph = crate::test_support::lower_function(&llbc, caller).expect("lower Vec<u8>::len");
+        let ops = graph_ops(&graph);
+        let len_op = ops
+            .iter()
+            .find(|op| {
+                matches!(
+                    &op.kind,
+                    OpKind::Call {
+                        target: CallTarget::FunctionPath { segments, .. },
+                        ..
+                    } if *segments == expected
+                )
+            })
+            .unwrap_or_else(|| panic!("Vec<u8>::len must call ll_vec_as_len; ops={ops:?}"));
+        let (len_var, len_ty) = match &len_op.kind {
+            OpKind::Call { result_ty, .. } => (
+                len_op.result.as_ref().expect("ll_vec_as_len result"),
+                result_ty,
+            ),
+            _ => unreachable!(),
+        };
+        assert_eq!(*len_ty, ValueType::Int, "ll_vec_as_len is Int; ops={ops:?}");
+        let retyped = ops.iter().find_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                args,
+                result_ty,
+            } if segments.last().map(String::as_str) == Some("r_uint")
+                && args.first().and_then(LinkArg::as_variable) == Some(len_var) =>
+            {
+                assert_eq!(
+                    *result_ty,
+                    ValueType::Unsigned,
+                    "usize dest retypes ll_vec_as_len through r_uint; ops={ops:?}"
+                );
+                op.result.clone()
+            }
+            _ => None,
+        });
+        let retyped = retyped.unwrap_or_else(|| {
+            panic!("Vec<u8>::len must r_uint ll_vec_as_len to Unsigned; ops={ops:?}")
+        });
+        let stored: Vec<&Variable> = graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.exits)
+            .flat_map(|link| &link.args)
+            .filter_map(LinkArg::as_variable)
+            .collect();
+        assert!(
+            stored.iter().any(|v| *v == &retyped),
+            "stored usize dest is the Unsigned r_uint word; stored={stored:?} retyped={retyped:?} graph={}",
+            graph.dump()
+        );
+        assert!(
+            stored.iter().all(|v| *v != len_var),
+            "stored usize dest must not be the Int ll_vec_as_len word; stored={stored:?} len={len_var:?} graph={}",
+            graph.dump()
+        );
+        assert!(
+            !ops.iter()
+                .any(|op| matches!(&op.kind, OpKind::ArrayLen { .. })),
+            "Vec<u8>::len must not ArrayLen the header; ops={ops:?}"
+        );
+        assert!(
+            !ops.iter().any(|op| matches!(
+                &op.kind,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } if matches!(
+                    segments.last().map(String::as_str),
+                    Some("__len" | "getarraysize" | "ll_fixed_length")
+                )
+            )),
+            "Vec<u8>::len must not use getarraysize / __len; ops={ops:?}"
+        );
+        assert!(
+            !call_leafs(&ops).iter().any(|leaf| *leaf == "len"),
+            "Vec<u8>::len must not residualize; ops={ops:?}"
         );
     }
 }
