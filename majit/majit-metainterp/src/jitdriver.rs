@@ -8232,14 +8232,15 @@ impl<S: JitState> JitDriver<S> {
                         )
                     };
                     self.entry_scratch_out(scratch);
-                    // SAFETY: the pointer is resolved after the compiled code
-                    // returned, because a nested portal's `NestedTraceGuard`
-                    // drop can free the attempt that was current before
-                    // execution (`drop_idle_base_attempt`). Nothing between
-                    // this resolve and its uses runs compiled code or Python.
-                    let attempt = self.ensure_attempt();
                     return match polled {
                         Ok(value) => {
+                            // SAFETY: a pointer from `ensure_attempt` is valid
+                            // only until the next compiled-code, Python,
+                            // `JitState` (`state.*` / `S::*`), or hook call.
+                            // A nested portal's `NestedTraceGuard` drop can
+                            // then free it (`drop_idle_base_attempt`).
+                            // `poll_raw_*_finish_raw` is compiled code.
+                            let attempt = self.ensure_attempt();
                             unsafe { &mut *attempt }.meta.back_edge_finish = None;
                             unsafe { &mut *attempt }.meta.back_edge_finish_word = Some(value);
                             unsafe { &mut *attempt }.meta.single_pass_finish = true;
@@ -8247,6 +8248,11 @@ impl<S: JitState> JitDriver<S> {
                         }
                         Err(frame) => {
                             let live_meta = state.build_meta(target_pc, env);
+                            // SAFETY: a pointer from `ensure_attempt` is valid
+                            // only until the next compiled-code, Python,
+                            // `JitState` (`state.*` / `S::*`), or hook call.
+                            // `build_meta` is a `JitState` callback.
+                            let attempt = self.ensure_attempt();
                             let control = self.dispatch_handle_fail_control(
                                 attempt,
                                 green_key,
@@ -8497,14 +8503,15 @@ impl<S: JitState> JitDriver<S> {
                     live_values,
                 )
             };
-            // SAFETY: the pointer is resolved after the compiled code
-            // returned, because a nested portal's `NestedTraceGuard` drop
-            // can free the attempt that was current before execution
-            // (`drop_idle_base_attempt`). Nothing between this resolve and
-            // its uses runs compiled code or Python.
-            let attempt = self.ensure_attempt();
             match polled {
                 Ok(value) => {
+                    // SAFETY: a pointer from `ensure_attempt` is valid only
+                    // until the next compiled-code, Python, `JitState`
+                    // (`state.*` / `S::*`), or hook call. A nested portal's
+                    // `NestedTraceGuard` drop can then free it
+                    // (`drop_idle_base_attempt`). `poll_raw_*_finish` is
+                    // compiled code.
+                    let attempt = self.ensure_attempt();
                     self.entry_scratch_out(scratch);
                     unsafe { &mut *attempt }.meta.back_edge_finish = None;
                     unsafe { &mut *attempt }.meta.back_edge_finish_word = Some(value);
@@ -8512,7 +8519,8 @@ impl<S: JitState> JitDriver<S> {
                     if vable.is_some() {
                         self.sync_after(state, compiled_meta, vable, saved_vable_ptr);
                     }
-                    unsafe { &mut *attempt }.meta.single_pass_finish = true;
+                    // `sync_after` calls `state.sync_named_virtualizable_after_jit`.
+                    self.attempt_mut().meta.single_pass_finish = true;
                     // `warmstate.py execute_assembler` `DoneWithThisFrameDescr*`
                     // returns the word. `handle_jitexception` does not read
                     // green banks on that path.
@@ -8520,6 +8528,11 @@ impl<S: JitState> JitDriver<S> {
                 }
                 Err(frame) => {
                     self.entry_scratch_out(scratch);
+                    // SAFETY: a pointer from `ensure_attempt` is valid only
+                    // until the next compiled-code, Python, `JitState`
+                    // (`state.*` / `S::*`), or hook call. Nothing between
+                    // the compiled return and this resolve is such a call.
+                    let attempt = self.ensure_attempt();
                     let control = self.dispatch_handle_fail_control(
                         attempt,
                         green_key,
@@ -8673,17 +8686,16 @@ impl<S: JitState> JitDriver<S> {
         portal_rca: bool,
         saved_vable_ptr: &SavedVablePtr,
     ) -> Option<PortalControl> {
-        // SAFETY: `attempt` is the caller's `ensure_attempt` after compiled
-        // code returned. A nested portal's `NestedTraceGuard` drop can free
-        // the attempt that was current before execution
-        // (`drop_idle_base_attempt`), so a pointer resolved before
-        // `poll_raw_*_finish` must not be used here. Uses in this function
+        // SAFETY: a pointer from `ensure_attempt` is valid only until the
+        // next compiled-code, Python, `JitState` (`state.*` / `S::*`), or
+        // hook call. A nested portal's `NestedTraceGuard` drop can then
+        // free it (`drop_idle_base_attempt`). The caller resolved after
+        // compiled code and after any `build_meta`. Uses here
         // (`get_latest_descr`, `with_jitdriver_sd`, `consume_executed_frame`)
-        // run before Python, compiled code, or JIT re-entry.
-        // `handle_fail` keeps this pointer only until
-        // `trace_and_compile_from_bridge` / `resume_in_blackhole`; after
-        // those it re-resolves. Nothing between this function's entry and
-        // those calls runs compiled code or Python.
+        // run before those. `handle_fail` keeps this pointer only until a
+        // `JitState` callback (`debug_state_fields` via `log_guard_fail_diag`)
+        // or `trace_and_compile_from_bridge` / `resume_in_blackhole`; after
+        // those it re-resolves.
         // `compile.py handle_fail(self, deadframe, ...)` is a method on
         // the descr reached through `jf_descr`. Borrow it off the
         // deadframe; `get_latest_descr_arc` / `ExitDescr::to_arc` is
@@ -8837,21 +8849,28 @@ impl<S: JitState> JitDriver<S> {
     ) -> Option<PortalControl> {
         crate::io_buffer::io_buffer_commit();
         let fd: &dyn majit_ir::FailDescr = rgd;
-        // SAFETY: `attempt` is the post-execution pointer
-        // `dispatch_handle_fail_control` passed. Uses before
-        // `trace_and_compile_from_bridge` / `resume_in_blackhole` may keep
-        // it; those calls can run Python, compiled code, or re-enter the
-        // JIT, so the blackhole path re-resolves afterwards. Nothing
-        // between this function's entry and those calls unlinks it.
+        // SAFETY: a pointer from `ensure_attempt` is valid only until the
+        // next compiled-code, Python, `JitState` (`state.*` / `S::*`), or
+        // hook call. `attempt` is the post-execution pointer
+        // `dispatch_handle_fail_control` passed. This use is before
+        // `log_guard_fail_diag` (`state.debug_state_fields`) and before
+        // `trace_and_compile_from_bridge` / `resume_in_blackhole`.
         unsafe { &mut *attempt }.meta.record_guard_failure_event(
             green_key,
             fd,
             rgd.back_edge_poll
                 .load(std::sync::atomic::Ordering::Relaxed),
         );
-        if crate::majit_log_enabled() || crate::callee_rca_enabled() {
+        let attempt = if crate::majit_log_enabled() || crate::callee_rca_enabled() {
             self.log_guard_fail_diag(fd, Some(deadframe), state, compiled_meta);
-        }
+            // SAFETY: a pointer from `ensure_attempt` is valid only until
+            // the next compiled-code, Python, `JitState` (`state.*` /
+            // `S::*`), or hook call. `log_guard_fail_diag` may call
+            // `state.debug_state_fields`.
+            self.ensure_attempt()
+        } else {
+            attempt
+        };
         // `warmstate.py execute_assembler` / `warmspot.py
         // assembler_call_helper` call `handle_fail(deadframe,
         // metainterp_sd, jitdriver_sd)` with this driver's `jitdriver_sd`.
@@ -8901,9 +8920,9 @@ impl<S: JitState> JitDriver<S> {
         {
             return Some(PortalControl::Legacy(resume));
         }
-        // Bridge tracing can run compiled code and Python. Re-resolve
-        // before the blackhole path; when `should_bridge` is false this is
-        // the same pointer the caller passed.
+        // SAFETY: a pointer from `ensure_attempt` is valid only until the
+        // next compiled-code, Python, `JitState` (`state.*` / `S::*`), or
+        // hook call. `trace_and_compile_from_bridge` can run those.
         let attempt = self.ensure_attempt();
         Some(
             self.resume_in_blackhole_control(
@@ -9284,7 +9303,7 @@ impl<S: JitState> JitDriver<S> {
     /// image to the generated portal (`warmspot.py handle_jitexception`).
     fn resume_in_blackhole_control(
         &mut self,
-        attempt: *mut TraceAttempt<S>,
+        mut attempt: *mut TraceAttempt<S>,
         fd: &dyn majit_ir::FailDescr,
         rgd: Option<&crate::compile::ResumeGuardDescr>,
         deadframe: Option<&majit_backend::DeadFrame>,
@@ -9313,13 +9332,13 @@ impl<S: JitState> JitDriver<S> {
         };
         let rd_virtuals_slice = guard_virtuals.as_ref().map(|infos| infos.as_slice());
         let _ = env;
-        // SAFETY: `attempt` is the caller's post-execution pointer. Uses
-        // before `blackhole_from_resumedata` / `resume_in_blackhole` may
-        // keep it (`jitcodes_snapshot`, liveness, builder, fail-arg slots,
-        // `virtualizable_info`). Those calls run frames, Python, or
-        // compiled code, so later reads re-resolve with `ensure_attempt` /
-        // `attempt()`. The allocator borrow is of a different field
-        // (`blackhole_allocator`) and does not alias the attempt.
+        // SAFETY: a pointer from `ensure_attempt` is valid only until the
+        // next compiled-code, Python, `JitState` (`state.*` / `S::*`), or
+        // hook call. Uses before `seed_state_field_layout_slow`
+        // (`state.state_field_layout`), `blackhole_from_resumedata`, and
+        // `resume_in_blackhole` may keep it (`jitcodes_snapshot`). Those
+        // later calls re-resolve. The allocator borrow is of a different
+        // field (`blackhole_allocator`) and does not alias the attempt.
         let jitcodes = unsafe { &mut *attempt }.meta.jitcodes_snapshot();
         if self.state_field_layout.total_live_values() == 0 {
             self.state_field_layout = Self::seed_state_field_layout_slow(
@@ -9329,6 +9348,11 @@ impl<S: JitState> JitDriver<S> {
                     .blackholeinterpbuilder,
                 state,
             );
+            // SAFETY: a pointer from `ensure_attempt` is valid only until
+            // the next compiled-code, Python, `JitState` (`state.*` /
+            // `S::*`), or hook call. `seed_state_field_layout_slow` calls
+            // `state.state_field_layout`.
+            attempt = self.ensure_attempt();
         }
         let allocator_opt = self
             .blackhole_allocator
@@ -9408,8 +9432,10 @@ impl<S: JitState> JitDriver<S> {
             Self::seed_vable_on_bh_chain(&mut bh, seed_vinfo_ptr, vable_ptr);
         }
         let exception = {
-            // `blackhole_from_resumedata` can allocate and run reconstructed
-            // frames. Re-resolve before `_run_forever`.
+            // SAFETY: a pointer from `ensure_attempt` is valid only until
+            // the next compiled-code, Python, `JitState` (`state.*` /
+            // `S::*`), or hook call. `blackhole_from_resumedata` can
+            // allocate and run reconstructed frames.
             let attempt = unsafe { &mut *self.ensure_attempt() };
             let mut pool = crate::pyjitpl::SharedBlackholeInterpPool::new(
                 &attempt.meta.staticdata.blackholeinterpbuilder,
@@ -9428,8 +9454,9 @@ impl<S: JitState> JitDriver<S> {
         }
         Some(PortalControl::JitException {
             exception,
-            // `resume_in_blackhole` / `_run_forever` can run Python and
-            // compiled code. The terminal slot is on the live attempt.
+            // `resume_in_blackhole` / `_run_forever` can run compiled code,
+            // Python, `JitState` callbacks, and hooks. The terminal slot is
+            // on the live attempt (`self.attempt()`).
             terminal: self.attempt().meta.blackhole_terminal_scratch.is_some(),
         })
     }
@@ -9871,6 +9898,10 @@ impl<S: JitState> JitDriver<S> {
         env: &S::Env,
         compiled_meta: &S::Meta,
     ) -> Option<PortalResume> {
+        // SAFETY: a pointer from `ensure_attempt` is valid only until the
+        // next compiled-code, Python, `JitState` (`state.*` / `S::*`), or
+        // hook call. Resolve at this call; `resume_in_blackhole_control`
+        // re-resolves after its own callbacks.
         let control = self
             .resume_in_blackhole_control(
                 self.ensure_attempt(),
@@ -12680,11 +12711,11 @@ impl<S: JitState> JitDriver<S> {
         // local. Absent, not a present null — restore clears lengths
         // only in that case.
         let saved_vable = SavedVablePtr::absent();
-        // SAFETY: the pointer is resolved after the compiled code returned,
-        // because a nested portal's `NestedTraceGuard` drop can free the
-        // attempt that was current before execution
-        // (`drop_idle_base_attempt`). Nothing between this resolve and
-        // `dispatch_handle_fail` runs compiled code or Python.
+        // SAFETY: a pointer from `ensure_attempt` is valid only until the
+        // next compiled-code, Python, `JitState` (`state.*` / `S::*`), or
+        // hook call. A nested portal's `NestedTraceGuard` drop can then
+        // free it (`drop_idle_base_attempt`). `build_meta` is a `JitState`
+        // callback; resolve after it.
         let attempt = self.ensure_attempt();
         SteadyCompiledEntry::Done(
             self.dispatch_handle_fail(
