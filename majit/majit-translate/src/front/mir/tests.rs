@@ -93961,6 +93961,49 @@ fn fmt_collapse_admits_a_str_ref_interpolant() {
     }
 }
 
+/// A field-read interpolant typed `Ref("Wtf8Buf")` is not admitted;
+/// `Ref("String")` is, matching the other typed producers.
+#[test]
+fn fmt_collapse_rejects_a_wtf8_field_read_interpolant() {
+    use super::fmt_value_renders_via_rstr;
+    use crate::flowspace::model::Variable;
+    use crate::model::{FieldDescriptor, FunctionGraph, OpKind, SpaceOperation, ValueType};
+
+    let mut graph = FunctionGraph::new("fmt_collapse_wtf8_field_read");
+    let b0 = graph.create_block();
+
+    let base = Variable::new();
+    graph.block_mut(b0).inputargs = vec![base.clone()];
+    let wtf8 = Variable::new();
+    graph.block_mut(b0).operations.push(SpaceOperation {
+        result: Some(wtf8.clone()),
+        kind: OpKind::FieldRead {
+            base: base.clone(),
+            field: FieldDescriptor::new("wtf8", Some("Owner".to_string())),
+            ty: ValueType::Ref(Some("Wtf8Buf".into())),
+            pure: false,
+        },
+    });
+    let string = Variable::new();
+    graph.block_mut(b0).operations.push(SpaceOperation {
+        result: Some(string.clone()),
+        kind: OpKind::FieldRead {
+            base: base.clone(),
+            field: FieldDescriptor::new("s", Some("Owner".to_string())),
+            ty: ValueType::Ref(Some("String".into())),
+            pure: false,
+        },
+    });
+    assert!(
+        !fmt_value_renders_via_rstr(&graph, &wtf8),
+        "Ref(\"Wtf8Buf\") field read must not render via rstr"
+    );
+    assert!(
+        fmt_value_renders_via_rstr(&graph, &string),
+        "Ref(\"String\") field read must render via rstr"
+    );
+}
+
 fn result_unwrap_or_call_kind(target: CallTarget, n_args: usize) -> OpKind {
     let args: Vec<Variable> = (0..n_args).map(|_| Variable::new()).collect();
     OpKind::Call {
