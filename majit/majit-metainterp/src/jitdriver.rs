@@ -8572,7 +8572,7 @@ impl<S: JitState> JitDriver<S> {
     /// `warmstate.py execute_assembler` after `func_execute_token` returns a
     /// deadframe: `fail_descr.handle_fail(deadframe, ...)`.
     ///
-    /// One class dispatch (`FailDescr::handle_fail_is_plain_resume_guard`),
+    /// One class dispatch (`FailDescr::plain_resume_guard_storage`),
     /// matching the virtual `handle_fail`. Plain `ResumeGuardDescr` /
     /// `ResumeAtPositionDescr` with no heap virtualizable (none, or one
     /// without a `vable_token`) take the straight-line function; Forced /
@@ -8596,7 +8596,7 @@ impl<S: JitState> JitDriver<S> {
         // deadframe; `get_latest_descr_arc` / `ExitDescr::to_arc` is
         // the non-plain path that still needs a shared hold.
         let fd = self.attempt().meta.backend().get_latest_descr(&frame);
-        if fd.handle_fail_is_plain_resume_guard() {
+        if let Some(rgd) = crate::compile::plain_resume_guard(fd) {
             // `compile.py ResumeGuardDescr.handle_fail` has one body. A
             // driver whose virtualizable carries no `vable_token` (a
             // state-field machine) has no heap virtualizable to force, so it
@@ -8625,8 +8625,6 @@ impl<S: JitState> JitDriver<S> {
                 if restore {
                     self.restore_trace_vable_ptr(saved_vable_ptr);
                 }
-                let rgd = crate::compile::resume_guard_from_fail(fd)
-                    .expect("plain handle_fail is ResumeGuardDescr");
                 return self.handle_fail(
                     &frame,
                     green_key,
