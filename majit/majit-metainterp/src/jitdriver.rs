@@ -9352,7 +9352,9 @@ impl<S: JitState> JitDriver<S> {
                         Self::sync_bh_builder_jitdrivers_sd(&mut bh_builder, jitdrivers_sd);
                     }
                 });
-            let vrefinfo = attempt.meta.staticdata.virtualref_info_ref();
+            // SAFETY: `finish_setup` runs before any compiled code exists, so
+            // no guard failure can be resumed while it runs.
+            let vrefinfo = unsafe { attempt.meta.staticdata.virtualref_info_ref() };
             crate::resume::blackhole_from_resumedata(
                 &mut bh_builder,
                 &jitcodes,

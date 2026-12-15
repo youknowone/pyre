@@ -944,6 +944,12 @@ fn retire_bh_interp_roots() {
 /// `gcdata.thread_stacks = None` and resets `main_tid`/`active_tid` — no
 /// lock.  Do not lock here either: the inherited mutex may still name a
 /// vanished parent's waiter (`RPyThreadAfterFork` / `ForkMutex::reinit_after_fork`).
+///
+/// Vanished threads' TLS destructors never run in the child, so pooled
+/// blackhole interpreters that still name those lists would keep an
+/// untraced bank. Null each `home_slot` and empty the list; the
+/// interpreter stays reachable through the GC graph, and the next acquire
+/// re-registers on this thread.
 pub fn after_fork_child() {
     let thread_id = std::thread::current().id();
     // SAFETY: the child has one thread, so no live `MutexGuard` into the
@@ -951,9 +957,38 @@ pub fn after_fork_child() {
     // parent thread may still "hold" it (`rgil::init_mutexes`).
     unsafe {
         let mutex = &mut *MUTATOR_REGISTRY.0.get();
-        let mut entries = std::mem::take(mutex.get_mut().unwrap_or_else(PoisonError::into_inner));
-        entries.retain(|entry| entry.thread_id == thread_id);
-        std::ptr::write(mutex, Mutex::new(entries));
+        let entries = std::mem::take(mutex.get_mut().unwrap_or_else(PoisonError::into_inner));
+        let (kept, dropped): (Vec<_>, Vec<_>) = entries
+            .into_iter()
+            .partition(|entry| entry.thread_id == thread_id);
+        retire_vanished_thread_bh_interp_roots(&dropped);
+        std::ptr::write(mutex, Mutex::new(kept));
+    }
+}
+
+/// Null pooled interpreters' `roots_home` on vanished threads and empty
+/// those `BH_INTERP_ROOTS` lists. `shadowstack.py` `thread_after_fork`
+/// drops the other threads' stacks; the interpreter itself stays live.
+fn retire_vanished_thread_bh_interp_roots(dropped: &[MutatorEntry]) {
+    for entry in dropped {
+        if entry.bh_interp_roots.is_null() {
+            continue;
+        }
+        // SAFETY: the child has one thread (`shadowstack.py`
+        // `thread_after_fork`). The vanished thread's TLS is still mapped
+        // and its destructor never runs. That thread may have held a
+        // `RefCell` borrow at fork, so `get_mut` / `borrow_mut` would see
+        // the live borrow flag; `as_ptr()` does not consult it. The
+        // `RefCell` itself is not dropped.
+        unsafe {
+            let vec_ptr = (*entry.bh_interp_roots).as_ptr();
+            let entries = std::ptr::replace(vec_ptr, Vec::new());
+            for bh_entry in entries {
+                if !bh_entry.home_slot.is_null() {
+                    *bh_entry.home_slot = std::ptr::null();
+                }
+            }
+        }
     }
 }
 
@@ -2233,15 +2268,17 @@ struct BhInterpEntry {
     /// Owner's `roots_home` field, or null when this entry has no owner
     /// (legacy `register_bh_interp_with_live` / tests). Points at the
     /// interpreter field, never the list entry (`swap_remove` moves
-    /// entries). [`unregister_mutator`] writes null through it so a later
-    /// acquire sees a retired home; [`BhInterpRoots::drop`] is the backstop
-    /// for threads that never registered as a mutator.
+    /// entries). [`unregister_mutator`] and [`after_fork_child`] write null
+    /// through it so a later acquire sees a retired home;
+    /// [`BhInterpRoots::drop`] is the backstop for threads that never
+    /// registered as a mutator.
     home_slot: *mut *const (),
 }
 
 /// This thread's `BH_INTERP_ROOTS` list. The collector walks the inner
 /// `RefCell` through `MutatorEntry.bh_interp_roots`. [`unregister_mutator`]
-/// drains it; `Drop` is the backstop that nulls any leftover `home_slot`.
+/// drains it; [`after_fork_child`] empties vanished threads' lists;
+/// `Drop` is the backstop that nulls any leftover `home_slot`.
 struct BhInterpRoots(RefCell<Vec<BhInterpEntry>>);
 
 impl BhInterpRoots {
@@ -3478,6 +3515,86 @@ mod tests {
                 );
             });
         });
+    }
+
+    fn dummy_mutator_entry(bh_interp_roots: *const BhInterpRoots) -> MutatorEntry {
+        MutatorEntry {
+            thread_id: std::thread::current().id(),
+            generation: 0,
+            nursery_ptrs: std::ptr::null_mut(),
+            shadow_stack: std::ptr::null(),
+            owner_roots: std::ptr::null(),
+            jf_root_stack: std::ptr::null(),
+            bh_regs_stack: std::ptr::null(),
+            bh_interp_roots,
+            resume_ref_roots_stack: std::ptr::null(),
+            extra_areas: Vec::new(),
+            pruners: Vec::new(),
+            young_reconcilers: Vec::new(),
+        }
+    }
+
+    /// `after_fork_child` splits vanished threads out of the registry and
+    /// hands them to [`retire_vanished_thread_bh_interp_roots`]. Fork is
+    /// not required: the helper is the observable.
+    #[test]
+    fn retire_vanished_thread_bh_interp_roots_nulls_home_and_clears_the_list() {
+        let _lock = TEST_MUTEX.lock();
+        let roots = BhInterpRoots::new();
+        let mut regs = vec![0i64; 2];
+        let mut tmpreg = 0i64;
+        let mut exc = 0i64;
+        let mut vable = 0i64;
+        let mut pending = 0i64;
+        let mut home_slot: *const () = std::ptr::null();
+        let home = &roots as *const BhInterpRoots as *const ();
+        unsafe {
+            register_bh_interp_in(
+                home,
+                &mut regs,
+                &mut tmpreg,
+                &mut exc,
+                &mut vable,
+                &mut pending,
+                std::ptr::null(),
+                &mut home_slot,
+            );
+        }
+        assert_eq!(home_slot, home);
+        assert_eq!(roots.borrow().len(), 1);
+
+        let dropped = [
+            dummy_mutator_entry(std::ptr::null()),
+            dummy_mutator_entry(&roots),
+        ];
+        retire_vanished_thread_bh_interp_roots(&dropped);
+        assert!(
+            home_slot.is_null(),
+            "vanished-thread retire nulls the owner's roots_home"
+        );
+        assert!(
+            roots.borrow().is_empty(),
+            "vanished-thread retire empties the list without dropping the RefCell"
+        );
+
+        let mut home_slot: *const () = std::ptr::null();
+        unsafe {
+            register_bh_interp_in(
+                home,
+                &mut regs,
+                &mut tmpreg,
+                &mut exc,
+                &mut vable,
+                &mut pending,
+                std::ptr::null(),
+                &mut home_slot,
+            );
+        }
+        assert_eq!(home_slot, home);
+        unsafe {
+            unregister_bh_interp_in(home, &regs);
+        }
+        assert!(home_slot.is_null());
     }
 
     fn jf_root_stack_base_for_test() -> usize {
