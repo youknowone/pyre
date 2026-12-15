@@ -1487,7 +1487,8 @@ pub unsafe fn pyerror_to_exc_object(err: *mut PyErrorObject) -> *mut pyre_object
             let err_slot = pyre_object::gc_roots::shadow_stack_len();
             let err = roots.pin_root(err as pyre_object::PyObjectRef) as *mut PyErrorObject;
             match pyerror_normalize_exception(err, pyre_object::PY_NULL) {
-                Ok(w_value) => return w_value,
+                // `error.py OperationError.normalize_exception` leaves a wrapped `_w_value`.
+                Ok(w_value) => return majit_rlib::debug::ll_assert_not_none(w_value),
                 Err(error) => {
                     // `shadowcolor.py _gc_save_root`: overwrite the existing
                     // slot with the constructor's exception, then the HEAD
@@ -1508,7 +1509,10 @@ pub unsafe fn pyerror_to_exc_object(err: *mut PyErrorObject) -> *mut pyre_object
 /// un-normalized raise without this body's `w_exception_new_empty` residual.
 #[inline(never)]
 fn pyerror_to_exc_object_materialize(err: *mut PyErrorObject) -> *mut pyre_object::PyObject {
-    PyError::from_raw(err as PyObjectRef).to_exc_object_materialize()
+    // `error.py OperationError.get_w_value` returns a wrapped object.
+    majit_rlib::debug::ll_assert_not_none(
+        PyError::from_raw(err as PyObjectRef).to_exc_object_materialize(),
+    )
 }
 
 /// `error.py OperationError.normalize_exception` at the residual ABI:
