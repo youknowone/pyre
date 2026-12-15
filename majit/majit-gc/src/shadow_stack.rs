@@ -2314,7 +2314,9 @@ pub unsafe fn register_bh_interp_with_live(
 pub fn unregister_bh_interp(regs: *const Vec<i64>) {
     let _ = BH_INTERP_ROOTS.try_with(|roots| {
         let mut roots = roots.borrow_mut();
-        if let Some(pos) = roots.iter().position(|e| std::ptr::eq(e.regs, regs)) {
+        if roots.last().is_some_and(|e| std::ptr::eq(e.regs, regs)) {
+            roots.pop();
+        } else if let Some(pos) = roots.iter().rposition(|e| std::ptr::eq(e.regs, regs)) {
             roots.swap_remove(pos);
         }
     });
