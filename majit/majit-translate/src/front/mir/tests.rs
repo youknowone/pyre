@@ -55900,6 +55900,58 @@ fn assert_split_once_diamond(graph: &crate::model::FunctionGraph, residual: &str
     );
 }
 
+/// A user module named `str` is not `core::str`; `split_once` stays a
+/// residual call (`specialcase.py` `register_flow_sc` keys special cases
+/// by callable identity).
+#[test]
+fn user_str_module_split_once_stays_a_call() {
+    let str_ty = str_ref_ty();
+    let tuple_ty = serde_json::json!({
+        "Adt": {
+            "builtin": "Tuple",
+            "generics": {
+                "regions": [],
+                "types": [str_ty.clone(), str_ty.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let dest_ty = option_adt_node(0, tuple_ty);
+    let graph = crate::test_support::lower_function(
+        &std_extern_call_fixture_with_types(
+            "str_split_once_str",
+            &["mycrate", "str", "split_once"],
+            &[str_ty.clone(), str_ty],
+            dest_ty,
+            vec![option_enum(0)],
+        ),
+        "str_split_once_str",
+    )
+    .expect("lower mycrate::str::split_once(&str)");
+    let paths = oefmt_call_paths(&graph);
+    assert!(
+        paths
+            .iter()
+            .any(|segments| segments.last().map(String::as_str) == Some("split_once")),
+        "user str::split_once must remain residual: {paths:#?}"
+    );
+    let has_find = graph.blocks.iter().flat_map(|b| &b.operations).any(|op| {
+        matches!(
+            &op.kind,
+            crate::model::OpKind::Call {
+                target: crate::model::CallTarget::Method { name, .. },
+                ..
+            } if name == "find"
+        )
+    });
+    assert!(
+        !has_find,
+        "user str::split_once must not become Method find; paths={paths:#?} graph={}",
+        graph.dump()
+    );
+}
+
 /// Lowered `str::strip_prefix` annotates and rtypes: `startswith` →
 /// `ll_startswith`, `__getslice_rangefrom` → `ll_stringslice_startonly`.
 /// A `char` literal folds to a UTF-8 string constant
