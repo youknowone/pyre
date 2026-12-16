@@ -36,10 +36,16 @@
 //!   value `BH_LAST_EXC_VALUE` carries
 //!   (`codewriter::error_carrier_edges`).
 //!   A shell the callee did not build — `__pos_0` of
-//!   `Option<Result<T, carrier>>::Some`, forwarded straight to
-//!   `returnblock` — is split the same way: tag 0 links `T`, tag 1
-//!   raises. `exceptiontransform` carries `T` on the normal edge and
-//!   the error in `last_exc_value`.
+//!   `Option<Result<T, carrier>>::Some` (or another container variant
+//!   whose payload is that Result) — is split on the incoming edge when
+//!   that slot is a pure forward to the function return and the target
+//!   join already mixes it with a non-shell (an `Ok`/`Err` ctor or a
+//!   raw payload), including a cleanup/epilogue hop such as
+//!   `root_scope_close_word`. A uniform join of those shells is left for
+//!   the post-constructor scan, which splits the joined value once.
+//!   Tag 0 links `T` to the original target; tag 1 raises.
+//!   `exceptiontransform` carries `T` on the normal edge and the error
+//!   in `last_exc_value`.
 //!
 //! - **Returned-shell rule** ([`unwrap_returned_scalar_result_shells`]):
 //!   the same callee can `return` an `Option<Result<T, PyError>>::Some`
@@ -3638,11 +3644,19 @@ fn lower_result_exc_returns_inner(
     spec: crate::ErrorCarrierSpec<'_>,
     sum: Option<&ExceptionSum>,
 ) -> Result<usize, String> {
-    let nblocks = graph.blocks.len();
     let mut rewritten = 0usize;
     // `Ok` payloads extracted below are already `T`. A later forward of
     // one of them must not be unwrapped a second time.
     let mut ok_payloads: std::collections::HashSet<Variable> = std::collections::HashSet::new();
+    // Split a container-extracted carrier Result before an `Ok` ctor on a
+    // sibling predecessor is rewritten to `T`, and only when that sibling
+    // is not itself a forwarded container shell. Otherwise the shared
+    // cleanup/epilogue phi mixes the shell with the payload and
+    // `forwarded_shell_base` refuses it (`exceptiontransform.py`
+    // `transform_completely` splits the return of the shell). A uniform
+    // join of those shells is split once after the constructor loop.
+    rewritten += split_forwarded_carrier_edges(graph, spec)?;
+    let nblocks = graph.blocks.len();
     // This pass runs only for a `Result<T, E>` callee whose `E` is the
     // consumer's error carrier. The codewriter converts the raised carrier
     // (`error_carrier_edges`), so the splitter names that carrier and does
@@ -4058,9 +4072,10 @@ fn lower_result_exc_returns_inner(
         }
         rewritten += 1;
     }
-    // `return existing_result` where the value is `Option<Result<T, E>>::Some`'s
-    // payload still carries the shell. Split that edge the way a ctor return
-    // is split: tag 0 links `T`, tag 1 raises (`exceptiontransform`).
+    // Direct `returnblock` edges that still carry a container-extracted or
+    // materialised-ctor shell after the constructor loop. The pre-constructor
+    // edge split covers the shared-epilogue case; this scan is the
+    // remaining return-edge fixed point (`exceptiontransform`).
     rewritten += unwrap_forwarded_carrier_returns(graph, spec, &ok_payloads)?;
     if rewritten == 0 && tail_forwarded_returns == 0 {
         // A scoped callee whose body is `return f(...)?` where the
@@ -4307,39 +4322,42 @@ fn producer_is_some_shell(graph: &FunctionGraph, var: &Variable, result_owner: &
             .is_some_and(|owner| option_some_payload_is_result(owner, result_owner))
 }
 
+/// Declared `Ok` payload of an instantiated `Result<{args}>`: unit is
+/// Void, `f64` is Float (`call.py` `FUNC.RESULT` kind `f`), other
+/// machine scalars are Int, everything else is Ref.
+fn result_ok_payload_value_type(result_base: &str) -> ValueType {
+    if result_spelling_ok_is_unit(result_base) == Some(true) {
+        ValueType::Void
+    } else {
+        result_spelling_ok_scalar_value_type(result_base).unwrap_or(ValueType::Ref(None))
+    }
+}
+
 /// `Result<i64, …>` / `Result<bool, …>` / `Result<f64, …>`: the `Ok`
 /// payload is a machine scalar. A `Vec` of one-word items is the same
 /// bank (`RustVecRepr`, kind `int`): the header address, not a GC
 /// aggregate. Other spellings stay shells.
 fn result_spelling_ok_is_scalar(spelling: &str) -> bool {
-    let Some(args) = generic_args_body(spelling) else {
-        return false;
-    };
-    let Some(ok) = split_top_level_args(args).into_iter().next() else {
-        return false;
-    };
+    result_spelling_ok_scalar_value_type(spelling).is_some()
+}
+
+/// Scalar `Ok` colour. `f64` is `Float` so `graph_result_kind` projects
+/// `f`; collapsing it to `Int` makes `FUNC.RESULT=f` disagree with CFG
+/// `i` (`call.py` `get_jitcode_calldescr`).
+fn result_spelling_ok_scalar_value_type(spelling: &str) -> Option<ValueType> {
+    let args = generic_args_body(spelling)?;
+    let ok = split_top_level_args(args).into_iter().next()?;
     if majit_ir::rvec::rust_vec_item_kind_for_spelling(ok, crate::layout::target_word_size())
         .is_some()
     {
-        return true;
+        return Some(ValueType::Int);
     }
-    matches!(
-        type_leaf(ok),
-        "i8" | "i16"
-            | "i32"
-            | "i64"
-            | "i128"
-            | "isize"
-            | "u8"
-            | "u16"
-            | "u32"
-            | "u64"
-            | "u128"
-            | "usize"
-            | "bool"
-            | "f32"
-            | "f64"
-    )
+    Some(match type_leaf(ok) {
+        "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "u8" | "u16" | "u32" | "u64" | "u128"
+        | "usize" | "bool" | "f32" => ValueType::Int,
+        "f64" => ValueType::Float,
+        _ => return None,
+    })
 }
 
 fn scalar_result_kind(ty: &ValueType) -> Option<char> {
@@ -4684,6 +4702,396 @@ fn split_result_shell_return(
     Ok(())
 }
 
+/// Split incoming edges that carry a container-extracted carrier Result
+/// whose slot is a pure forward to the function return *and* whose
+/// target join already mixes that shell with a non-shell. Direct
+/// `returnblock` edges are left for the post-constructor scan.
+///
+/// `exceptiontransform.py` `transform_completely` splits the return of
+/// the shell. The ctor loop rewrites `Ok` to `T` first, so a sibling
+/// predecessor that already carries the payload would mix with this
+/// shell at a cleanup/epilogue join; this pass runs before that rewrite
+/// and keeps the original target. When every incoming link in the slot
+/// is itself a forwarded container shell, the edges stay so the
+/// post-constructor scan splits the joined value once. A consumed
+/// internal `Option<Result<…>>` stays materialised.
+fn split_forwarded_carrier_edges(
+    graph: &mut FunctionGraph,
+    spec: crate::ErrorCarrierSpec<'_>,
+) -> Result<usize, String> {
+    if spec.carrier_path.is_empty() {
+        return Ok(0);
+    }
+    let nblocks = graph.blocks.len();
+    let mut sites: Vec<(usize, usize, Vec<usize>, String)> = Vec::new();
+    for bi in 0..nblocks {
+        for (ei, link) in graph.blocks[bi].exits.iter().enumerate() {
+            // Direct `returnblock` edges stay for the post-constructor scan
+            // and `unwrap_returned_scalar_result_shells` coalesce. This pass
+            // only splits a mixed cleanup/epilogue phi.
+            if link.target == graph.exceptblock || link.target == graph.returnblock {
+                continue;
+            }
+            let mut base: Option<String> = None;
+            let mut shell: Option<Variable> = None;
+            let mut positions = Vec::new();
+            for (pos, arg) in link.args.iter().enumerate() {
+                let LinkArg::Value(var) = arg else {
+                    continue;
+                };
+                let mut seen = Vec::new();
+                let Some(found) = local_container_shell_base(graph, bi, var, spec, &mut seen)
+                else {
+                    continue;
+                };
+                if !slot_forwards_purely_to_return(graph, link.target, pos) {
+                    continue;
+                }
+                if !join_slot_mixes_non_shell(graph, link.target, pos, spec) {
+                    continue;
+                }
+                if let Some(prev) = &base
+                    && prev != &found
+                {
+                    return Err(format!(
+                        "{}: block {bi} exit {ei} forwards two carrier Result shells",
+                        graph.name
+                    ));
+                }
+                if let Some(prev) = &shell
+                    && prev != var
+                {
+                    return Err(format!(
+                        "{}: block {bi} exit {ei} forwards two carrier Result values",
+                        graph.name
+                    ));
+                }
+                base = Some(found);
+                shell = Some(var.clone());
+                positions.push(pos);
+            }
+            if !positions.is_empty() {
+                let Some(result_base) = base else {
+                    return Err(format!(
+                        "{}: block {bi} exit {ei} forwards a carrier Result without a spelling",
+                        graph.name
+                    ));
+                };
+                sites.push((bi, ei, positions, result_base));
+            }
+        }
+    }
+    let split = sites.len();
+    for (bi, ei, positions, result_base) in sites {
+        split_forwarded_return(graph, bi, ei, &positions, &result_base)?;
+    }
+    Ok(split)
+}
+
+/// `getattr(<container variant>, "__pos_0")` produced in `block`,
+/// including a `same_as` of that read. Inputargs are not followed: a
+/// later forwarding hop is not a second shell to split.
+fn local_container_shell_base(
+    graph: &FunctionGraph,
+    block: usize,
+    var: &Variable,
+    spec: crate::ErrorCarrierSpec<'_>,
+    seen: &mut Vec<Variable>,
+) -> Option<String> {
+    if seen.iter().any(|seen_var| seen_var == var) {
+        return None;
+    }
+    seen.push(var.clone());
+    let op = graph.blocks[block]
+        .operations
+        .iter()
+        .rev()
+        .find(|op| op.result.as_ref() == Some(var))?;
+    match &op.kind {
+        OpKind::FieldRead { field, .. } if field.name == "__pos_0" => field
+            .owner_root
+            .as_deref()
+            .and_then(|owner| container_payload_result_base(owner, spec)),
+        OpKind::UnaryOp { op, operand, .. } if op == "same_as" => {
+            local_container_shell_base(graph, block, operand, spec, seen)
+        }
+        _ => None,
+    }
+}
+
+/// True when `target`'s slot `pos` already mixes a forwarded container
+/// shell with a value that stays on the normal edge after the ctor
+/// loop (`Ok` ctor or a raw payload). `Err` ctors become raises and do
+/// not mix the return phi, so a uniform join of those shells plus an
+/// `Err` is left for the post-constructor scan.
+fn join_slot_mixes_non_shell(
+    graph: &FunctionGraph,
+    target: crate::model::BlockId,
+    pos: usize,
+    spec: crate::ErrorCarrierSpec<'_>,
+) -> bool {
+    let mut saw_shell = false;
+    let mut saw_other = false;
+    for pred in graph.predecessors(target) {
+        for link in &graph.blocks[pred.0].exits {
+            if link.target != target {
+                continue;
+            }
+            match classify_join_incoming(graph, pred.0, link.args.get(pos), spec) {
+                JoinIncoming::ContainerShell => saw_shell = true,
+                JoinIncoming::ErrCtor => {}
+                JoinIncoming::Other => saw_other = true,
+            }
+        }
+    }
+    saw_shell && saw_other
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JoinIncoming {
+    ContainerShell,
+    ErrCtor,
+    Other,
+}
+
+fn classify_join_incoming(
+    graph: &FunctionGraph,
+    block: usize,
+    arg: Option<&LinkArg>,
+    spec: crate::ErrorCarrierSpec<'_>,
+) -> JoinIncoming {
+    let Some(LinkArg::Value(var)) = arg else {
+        return JoinIncoming::Other;
+    };
+    let mut seen = Vec::new();
+    classify_join_incoming_var(graph, block, var, spec, &mut seen)
+}
+
+/// Walk `same_as` and a phi of identical kinds. Result `Ok` constructors
+/// and raw payloads are `Other`; `Err` constructors raise later.
+fn classify_join_incoming_var(
+    graph: &FunctionGraph,
+    block: usize,
+    var: &Variable,
+    spec: crate::ErrorCarrierSpec<'_>,
+    seen: &mut Vec<(usize, Variable, Option<JoinIncoming>)>,
+) -> JoinIncoming {
+    if let Some((_, _, kind)) = seen.iter().find(|(bi, v, _)| *bi == block && v == var) {
+        return kind.unwrap_or(JoinIncoming::Other);
+    }
+    let slot = seen.len();
+    seen.push((block, var.clone(), None));
+    let kind = (|| {
+        if let Some(op) = graph.blocks[block]
+            .operations
+            .iter()
+            .rev()
+            .find(|op| op.result.as_ref() == Some(var))
+        {
+            return match &op.kind {
+                OpKind::FieldRead { field, .. } if field.name == "__pos_0" => {
+                    if field
+                        .owner_root
+                        .as_deref()
+                        .and_then(|owner| container_payload_result_base(owner, spec))
+                        .is_some()
+                    {
+                        JoinIncoming::ContainerShell
+                    } else {
+                        JoinIncoming::Other
+                    }
+                }
+                OpKind::UnaryOp { op, operand, .. } if op == "same_as" => {
+                    classify_join_incoming_var(graph, block, operand, spec, seen)
+                }
+                OpKind::Call { target, .. } if result_ctor_kind(target) == Some(true) => {
+                    JoinIncoming::ErrCtor
+                }
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    args,
+                    ..
+                } if segments.last().map(String::as_str) == Some("__cast_instance_intrinsic") => {
+                    match args.first().and_then(LinkArg::as_variable) {
+                        Some(src) => classify_join_incoming_var(graph, block, src, spec, seen),
+                        None => JoinIncoming::Other,
+                    }
+                }
+                kind if is_recast_narrow(kind) || is_gc_erasure_root_identity(kind) => {
+                    match op_operand_vars(kind).into_iter().next() {
+                        Some(src) => classify_join_incoming_var(graph, block, &src, spec, seen),
+                        None => JoinIncoming::Other,
+                    }
+                }
+                _ => JoinIncoming::Other,
+            };
+        }
+        let arg_slot = match graph.blocks[block]
+            .inputargs
+            .iter()
+            .position(|arg| arg == var)
+        {
+            Some(slot) => slot,
+            None => return JoinIncoming::Other,
+        };
+        let preds = graph.predecessors(BlockId(block));
+        if preds.is_empty() {
+            return JoinIncoming::Other;
+        }
+        let mut kind: Option<JoinIncoming> = None;
+        for pred in preds {
+            let mut found_link = false;
+            for link in graph.blocks[pred.0]
+                .exits
+                .iter()
+                .filter(|link| link.target == BlockId(block))
+            {
+                let incoming = match link.args.get(arg_slot) {
+                    Some(LinkArg::Value(var)) => {
+                        classify_join_incoming_var(graph, pred.0, var, spec, seen)
+                    }
+                    _ => JoinIncoming::Other,
+                };
+                match kind {
+                    None => kind = Some(incoming),
+                    Some(prev) if prev == incoming => {}
+                    Some(_) => return JoinIncoming::Other,
+                }
+                found_link = true;
+            }
+            if !found_link {
+                return JoinIncoming::Other;
+            }
+        }
+        kind.unwrap_or(JoinIncoming::Other)
+    })();
+    seen[slot].2 = Some(kind);
+    kind
+}
+
+/// Whether `target.inputargs[pos]` is forwarded to the function return
+/// through blocks that do not consume that slot (`exceptiontransform`
+/// carries `T` on the normal edge). `returnblock` itself is a return.
+fn slot_forwards_purely_to_return(
+    graph: &FunctionGraph,
+    target: crate::model::BlockId,
+    pos: usize,
+) -> bool {
+    if target == graph.exceptblock {
+        return false;
+    }
+    if target == graph.returnblock {
+        return true;
+    }
+    let Some(start) = graph.blocks[target.0].inputargs.get(pos).cloned() else {
+        return false;
+    };
+    let mut seen: Vec<(usize, Variable)> = Vec::new();
+    let mut work = vec![(target.0, start)];
+    let mut reached_return = false;
+    while let Some((bi, var)) = work.pop() {
+        if seen
+            .iter()
+            .any(|(seen_bi, seen_var)| *seen_bi == bi && *seen_var == var)
+        {
+            continue;
+        }
+        seen.push((bi, var.clone()));
+        let block = &graph.blocks[bi];
+        let mut aliases = vec![var.clone()];
+        for op in &block.operations {
+            let uses = op_operand_vars(&op.kind);
+            let used = uses
+                .iter()
+                .any(|operand| aliases.iter().any(|alias| alias == operand));
+            if !used {
+                continue;
+            }
+            match classify_slot_forward(op, &aliases) {
+                SlotForward::Ignore => {}
+                SlotForward::Forward(alias) => aliases.push(alias),
+                SlotForward::Consume => return false,
+            }
+        }
+        if let Some(ExitSwitch::Value(sw)) = &block.exitswitch
+            && aliases.iter().any(|alias| alias == sw)
+        {
+            return false;
+        }
+        let mut carried = false;
+        for link in &block.exits {
+            if link.target == graph.exceptblock {
+                continue;
+            }
+            let next_positions: Vec<usize> = link
+                .args
+                .iter()
+                .enumerate()
+                .filter_map(|(index, arg)| match arg {
+                    LinkArg::Value(value) if aliases.iter().any(|alias| alias == value) => {
+                        Some(index)
+                    }
+                    _ => None,
+                })
+                .collect();
+            if next_positions.is_empty() {
+                continue;
+            }
+            carried = true;
+            if link.target == graph.returnblock {
+                reached_return = true;
+                continue;
+            }
+            let dest = &graph.blocks[link.target.0];
+            for next_pos in next_positions {
+                let Some(next) = dest.inputargs.get(next_pos) else {
+                    return false;
+                };
+                work.push((link.target.0, next.clone()));
+            }
+        }
+        if !carried {
+            return false;
+        }
+    }
+    reached_return
+}
+
+enum SlotForward {
+    Ignore,
+    Forward(Variable),
+    Consume,
+}
+
+/// `same_as`, `__cast_instance_intrinsic`, and GC-erasure identities
+/// forward the slot; `keepalive_until_here` does not consume it.
+fn classify_slot_forward(op: &SpaceOperation, aliases: &[Variable]) -> SlotForward {
+    if op_is_keepalive_until_here(&op.kind) {
+        return SlotForward::Ignore;
+    }
+    if let OpKind::UnaryOp {
+        op: name, operand, ..
+    } = &op.kind
+        && name == "same_as"
+        && aliases.iter().any(|alias| alias == operand)
+        && let Some(result) = &op.result
+    {
+        return SlotForward::Forward(result.clone());
+    }
+    if (is_recast_narrow(&op.kind) || is_gc_erasure_root_identity(&op.kind))
+        && let Some(result) = &op.result
+    {
+        let operands = op_operand_vars(&op.kind);
+        if operands
+            .first()
+            .is_some_and(|operand| aliases.iter().any(|alias| alias == operand))
+        {
+            return SlotForward::Forward(result.clone());
+        }
+    }
+    SlotForward::Consume
+}
+
 /// Split `return` edges that forward a carrier `Result` the block did
 /// not construct.
 ///
@@ -4876,20 +5284,18 @@ fn forwarded_shell_base(
     Some(base)
 }
 
-/// `Option<Result<…, carrier>>::Some` → the bare `Result<…>` spelling.
+/// Container variant whose `__pos_0` is a carrier `Result` — typically
+/// `Option<Result<…, carrier>>::Some`, and any other non-`Result`
+/// variant whose first type argument is that Result.
 ///
-/// `Ok` / `Err` payload reads are not the shell. The head's leaf must be
-/// `Option`; the first type argument must be a `Result` whose error type,
-/// after the spec's wrappers, is the carrier. The returned spelling drops
-/// the `Result` module prefix and keeps the original arguments.
+/// `Ok` / `Err` payload reads are not the shell. The first type
+/// argument must be a `Result` whose error type, after the spec's
+/// wrappers, is the carrier. The returned spelling drops the `Result`
+/// module prefix and keeps the original arguments.
 fn container_payload_result_base(owner: &str, spec: crate::ErrorCarrierSpec<'_>) -> Option<String> {
     let (head, variant) = split_owner_variant(owner)?;
-    // `Ok` / `Err` `__pos_0` is the payload. Only `Option::Some` carries
-    // the `Result` shell itself.
-    if variant != "Some" {
-        return None;
-    }
-    if type_leaf(head) != "Option" {
+    // `Ok` / `Err` `__pos_0` is the payload of the Result itself.
+    if variant == "Ok" || variant == "Err" || type_leaf(head) == "Result" {
         return None;
     }
     let args = generic_args_body(head)?;
@@ -5053,9 +5459,11 @@ fn type_leaf(ty: &str) -> &str {
     base.rsplit("::").next().unwrap_or(base).trim()
 }
 
-/// Split one forwarded-shell return. `result_base` is the instantiated
+/// Split one forwarded-shell edge. `result_base` is the instantiated
 /// `Result<{args}>` `carrier_result_spelling` recovered; payload reads
-/// key `{result_base}::Ok` / `{result_base}::Err`.
+/// key `{result_base}::Ok` / `{result_base}::Err`. Tag 0 substitutes
+/// `T` and jumps to the original target; tag 1 raises
+/// (`exc_from_raise::set_raise_from_instance`).
 fn split_forwarded_return(
     graph: &mut FunctionGraph,
     block: usize,
@@ -5066,10 +5474,11 @@ fn split_forwarded_return(
     let arity = graph.blocks[block].exits[exit_index].args.len();
     if positions.is_empty() || positions.iter().any(|pos| *pos >= arity) {
         return Err(format!(
-            "{}: block {block} forwarded shell position is outside the return link",
+            "{}: block {block} forwarded shell position is outside the link",
             graph.name
         ));
     }
+    let original_target = graph.blocks[block].exits[exit_index].target;
     let (split_bb, split_inputs) = graph.create_block_with_arg_vars(arity);
     let (ok_bb, ok_inputs) = graph.create_block_with_arg_vars(arity);
     let (err_bb, err_inputs) = graph.create_block_with_arg_vars(arity);
@@ -5108,20 +5517,28 @@ fn split_forwarded_return(
         vec![ok_link, err_link],
     );
 
-    let payload = push_field_read(
-        graph,
-        ok_bb,
-        ok_inputs[positions[0]].clone(),
-        "__pos_0",
-        &format!("{result_base}::Ok"),
-        ValueType::Ref(None),
-    );
+    let payload_ty = result_ok_payload_value_type(result_base);
+    let payload = if matches!(payload_ty, ValueType::Void) {
+        // `Struct._names_without_voids`: a unit `Ok` has no `__pos_0`.
+        // `rnone.py` `NoneRepr` is the unit the ctor rewrite forwards.
+        let unit = graph.alloc_value_var_with_type(crate::model::ConcreteType::Void);
+        graph.push_op_with_result_var(ok_bb, OpKind::ConstNone, unit.clone());
+        unit
+    } else {
+        push_field_read(
+            graph,
+            ok_bb,
+            ok_inputs[positions[0]].clone(),
+            "__pos_0",
+            &format!("{result_base}::Ok"),
+            payload_ty,
+        )
+    };
     let mut ok_args = ok_inputs;
     for &pos in positions {
         ok_args[pos] = payload.clone();
     }
-    let returnblock = graph.returnblock;
-    graph.set_goto(ok_bb, returnblock, ok_args);
+    graph.set_goto(ok_bb, original_target, ok_args);
 
     let err_payload = push_field_read(
         graph,
@@ -20336,6 +20753,22 @@ mod static_result_shell_tests {
         assert!(!result_spelling_ok_is_scalar(
             "Result<PyObjectRef, PyError>"
         ));
+        assert_eq!(
+            result_ok_payload_value_type("Result<f64,PyError>"),
+            ValueType::Float
+        );
+        assert_eq!(
+            result_ok_payload_value_type("Result<i64,PyError>"),
+            ValueType::Int
+        );
+        assert_eq!(
+            result_ok_payload_value_type("Result<(),PyError>"),
+            ValueType::Void
+        );
+        assert!(matches!(
+            result_ok_payload_value_type("Result<*mut T,PyError>"),
+            ValueType::Ref(_)
+        ));
     }
 
     fn ok_shell_with_tag(tag: i64) -> (FunctionGraph, Variable, Variable) {
@@ -20750,22 +21183,34 @@ mod static_result_shell_tests {
     }
 
     fn push_ok_ctor(graph: &mut FunctionGraph, block: BlockId, payload: Variable) -> Variable {
+        push_ok_ctor_for(graph, block, "*mut PyObject,PyError", Some(payload))
+    }
+
+    fn push_ok_ctor_for(
+        graph: &mut FunctionGraph,
+        block: BlockId,
+        result_args: &str,
+        payload: Option<Variable>,
+    ) -> Variable {
+        let owner = format!("core::result::Result<{result_args}>");
+        let mut target = CallTarget::synthetic_transparent_ctor_with_owner(
+            vec![
+                "core".into(),
+                "result".into(),
+                format!("Result<{result_args}>"),
+            ],
+            "Ok",
+        );
+        if payload.is_none() {
+            target = target.with_payload_void();
+        }
         let shell = graph
             .push_op_var(
                 block,
                 OpKind::Call {
-                    target: CallTarget::synthetic_transparent_ctor_with_owner(
-                        vec![
-                            "core".into(),
-                            "result".into(),
-                            "Result<*mut PyObject,PyError>".into(),
-                        ],
-                        "Ok",
-                    ),
+                    target,
                     args: Vec::new(),
-                    result_ty: ValueType::Ref(Some(
-                        "core::result::Result<*mut PyObject,PyError>::Ok".into(),
-                    )),
+                    result_ty: ValueType::Ref(Some(format!("{owner}::Ok"))),
                 },
                 true,
             )
@@ -20773,24 +21218,25 @@ mod static_result_shell_tests {
         let disc = graph
             .push_op_var(block, OpKind::ConstInt(0), true)
             .expect("tag");
-        for (name, owner, value) in [
-            (
-                "__discriminant",
-                "core::result::Result<*mut PyObject,PyError>",
-                disc,
-            ),
-            (
-                "__pos_0",
-                "core::result::Result<*mut PyObject,PyError>::Ok",
-                payload,
-            ),
-        ] {
+        graph.block_mut(block).operations.push(SpaceOperation {
+            result: None,
+            kind: OpKind::FieldWrite {
+                base: shell.clone(),
+                field: crate::model::FieldDescriptor::new("__discriminant", Some(owner.clone())),
+                value: LinkArg::Value(disc),
+                ty: ValueType::Int,
+            },
+        });
+        if let Some(payload) = payload {
             graph.block_mut(block).operations.push(SpaceOperation {
                 result: None,
                 kind: OpKind::FieldWrite {
                     base: shell.clone(),
-                    field: crate::model::FieldDescriptor::new(name, Some(owner.into())),
-                    value: LinkArg::Value(value),
+                    field: crate::model::FieldDescriptor::new(
+                        "__pos_0",
+                        Some(format!("{owner}::Ok")),
+                    ),
+                    value: LinkArg::Value(payload),
                     ty: ValueType::Int,
                 },
             });
@@ -20856,6 +21302,145 @@ mod static_result_shell_tests {
             .collect()
     }
 
+    #[derive(Clone, Copy)]
+    enum EpiPayload {
+        Ref,
+        Int,
+        Float,
+        Void,
+    }
+
+    fn shared_root_scope_epilogue_graph(kind: EpiPayload) -> (FunctionGraph, BlockId) {
+        let result_args = match kind {
+            EpiPayload::Ref => "*mut PyObject,PyError",
+            EpiPayload::Int => "i64,PyError",
+            EpiPayload::Float => "f64,PyError",
+            EpiPayload::Void => "(),PyError",
+        };
+        let option_owner = format!("Option<Result<{result_args}>>::Some");
+        let mut graph = FunctionGraph::new("shared_root_scope_epilogue");
+        let entry = graph.startblock;
+        let (ok_arm, ok_in) = graph.create_block_with_arg_vars(1);
+        let (fwd_arm, fwd_in) = graph.create_block_with_arg_vars(1);
+        let (epilogue, epi_in) = graph.create_block_with_arg_vars(2);
+        let cond = graph
+            .push_op_var(entry, OpKind::ConstInt(1), true)
+            .expect("cond");
+        let root = graph
+            .push_op_var(entry, OpKind::ConstInt(0), true)
+            .expect("root");
+        graph.set_branch(entry, cond, ok_arm, vec![root.clone()], fwd_arm, vec![root]);
+        let ctor = match kind {
+            EpiPayload::Void => push_ok_ctor_for(&mut graph, ok_arm, result_args, None),
+            EpiPayload::Int => {
+                let payload = graph
+                    .push_op_var(ok_arm, OpKind::ConstInt(7), true)
+                    .expect("payload");
+                push_ok_ctor_for(&mut graph, ok_arm, result_args, Some(payload))
+            }
+            EpiPayload::Float => {
+                let payload = graph
+                    .push_op_var(ok_arm, OpKind::ConstFloat(1.0f64.to_bits()), true)
+                    .expect("payload");
+                push_ok_ctor_for(&mut graph, ok_arm, result_args, Some(payload))
+            }
+            EpiPayload::Ref => {
+                let payload = graph.alloc_value_var();
+                push_ok_ctor_for(&mut graph, ok_arm, result_args, Some(payload))
+            }
+        };
+        graph.set_goto(ok_arm, epilogue, vec![ctor, ok_in[0].clone()]);
+        let forwarded = push_forwarded_shell(&mut graph, fwd_arm, &option_owner);
+        graph.set_goto(fwd_arm, epilogue, vec![forwarded, fwd_in[0].clone()]);
+        graph.push_op_var(
+            epilogue,
+            OpKind::Call {
+                target: CallTarget::function_path(["root_scope_close_word"]),
+                args: crate::model::call_args(vec![epi_in[1].clone()]),
+                result_ty: ValueType::Void,
+            },
+            false,
+        );
+        graph.set_return(epilogue, Some(epi_in[0].clone()));
+        (graph, epilogue)
+    }
+
+    fn incoming_slot0(graph: &FunctionGraph, target: BlockId) -> Vec<Variable> {
+        graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.exits)
+            .filter(|link| link.target == target)
+            .filter_map(|link| match link.args.first() {
+                Some(LinkArg::Value(var)) => Some(var.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn var_is_result_shell(graph: &FunctionGraph, var: &Variable) -> bool {
+        graph.blocks.iter().any(|block| {
+            block.operations.iter().any(|op| {
+                if op.result.as_ref() != Some(var) {
+                    return false;
+                }
+                match &op.kind {
+                    OpKind::FieldRead { field, .. } if field.name == "__pos_0" => {
+                        field.owner_root.as_deref().is_some_and(|owner| {
+                            container_payload_result_base(owner, pyerror_spec()).is_some()
+                        })
+                    }
+                    OpKind::Call { target, .. } => result_ctor_kind(target).is_some(),
+                    _ => false,
+                }
+            })
+        })
+    }
+
+    fn assert_epilogue_payload_join(
+        graph: &FunctionGraph,
+        epilogue: BlockId,
+        inst: &str,
+        expect_ok_pos0: bool,
+    ) {
+        let incoming = incoming_slot0(graph, epilogue);
+        assert!(
+            incoming.len() >= 2,
+            "epilogue should keep two normal predecessors, got {}",
+            incoming.len()
+        );
+        for var in &incoming {
+            assert!(
+                !var_is_result_shell(graph, var),
+                "Result shell reached the epilogue join"
+            );
+        }
+        assert!(field_read_owners(graph, "__discriminant").contains(&inst.to_string()));
+        if expect_ok_pos0 {
+            assert!(field_read_owners(graph, "__pos_0").contains(&format!("{inst}::Ok")));
+        }
+        assert!(field_read_owners(graph, "__pos_0").contains(&format!("{inst}::Err")));
+        assert!(graph.blocks.iter().any(|block| {
+            block
+                .exits
+                .iter()
+                .any(|link| link.target == graph.exceptblock)
+        }));
+        assert!(
+            graph.blocks[epilogue.0]
+                .operations
+                .first()
+                .is_some_and(|op| matches!(
+                    &op.kind,
+                    OpKind::Call {
+                        target: CallTarget::FunctionPath { segments, .. },
+                        ..
+                    } if segments.last().map(String::as_str) == Some("root_scope_close_word")
+                )),
+            "epilogue still starts with root_scope_close_word"
+        );
+    }
+
     #[test]
     fn forwarded_option_some_splits_beside_an_ok_ctor() {
         let (mut graph, payload, ctor, forwarded) =
@@ -20878,6 +21463,220 @@ mod static_result_shell_tests {
                 .iter()
                 .any(|link| link.target == graph.exceptblock)
         }));
+    }
+
+    #[test]
+    fn forwarded_option_some_and_ok_ctor_share_root_scope_epilogue() {
+        let (mut graph, epilogue) = shared_root_scope_epilogue_graph(EpiPayload::Ref);
+        assert_eq!(
+            lower_result_exc_returns_for_sum(&mut graph, 0, pyerror_spec(), None)
+                .expect("shared epilogue lowers"),
+            2
+        );
+        let inst = "Result<*mut PyObject,PyError>";
+        assert_epilogue_payload_join(&graph, epilogue, inst, true);
+        let ok_ty = graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .find_map(|op| match &op.kind {
+                OpKind::FieldRead { field, ty, .. }
+                    if field.name == "__pos_0"
+                        && field.owner_root.as_deref()
+                            == Some("Result<*mut PyObject,PyError>::Ok") =>
+                {
+                    Some(ty.clone())
+                }
+                _ => None,
+            });
+        assert!(
+            matches!(ok_ty, Some(ValueType::Ref(_))),
+            "Ref payload FieldRead, got {ok_ty:?}"
+        );
+    }
+
+    #[test]
+    fn forwarded_option_some_and_ok_ctor_share_root_scope_epilogue_int() {
+        let (mut graph, epilogue) = shared_root_scope_epilogue_graph(EpiPayload::Int);
+        assert_eq!(
+            lower_result_exc_returns_for_sum(&mut graph, 0, pyerror_spec(), None)
+                .expect("shared int epilogue lowers"),
+            2
+        );
+        let inst = "Result<i64,PyError>";
+        assert_epilogue_payload_join(&graph, epilogue, inst, true);
+        let ok_ty = graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .find_map(|op| match &op.kind {
+                OpKind::FieldRead { field, ty, .. }
+                    if field.name == "__pos_0"
+                        && field.owner_root.as_deref() == Some("Result<i64,PyError>::Ok") =>
+                {
+                    Some(ty.clone())
+                }
+                _ => None,
+            });
+        assert_eq!(ok_ty, Some(ValueType::Int));
+    }
+
+    #[test]
+    fn forwarded_option_some_and_ok_ctor_share_root_scope_epilogue_float() {
+        let (mut graph, epilogue) = shared_root_scope_epilogue_graph(EpiPayload::Float);
+        assert_eq!(
+            lower_result_exc_returns_for_sum(&mut graph, 0, pyerror_spec(), None)
+                .expect("shared float epilogue lowers"),
+            2
+        );
+        let inst = "Result<f64,PyError>";
+        assert_epilogue_payload_join(&graph, epilogue, inst, true);
+        let ok_ty = graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .find_map(|op| match &op.kind {
+                OpKind::FieldRead { field, ty, .. }
+                    if field.name == "__pos_0"
+                        && field.owner_root.as_deref() == Some("Result<f64,PyError>::Ok") =>
+                {
+                    Some(ty.clone())
+                }
+                _ => None,
+            });
+        assert_eq!(ok_ty, Some(ValueType::Float));
+    }
+
+    #[test]
+    fn forwarded_option_some_and_ok_ctor_share_root_scope_epilogue_void() {
+        let (mut graph, epilogue) = shared_root_scope_epilogue_graph(EpiPayload::Void);
+        assert_eq!(
+            lower_result_exc_returns_for_sum(&mut graph, 0, pyerror_spec(), None)
+                .expect("shared unit epilogue lowers"),
+            2
+        );
+        let inst = "Result<(),PyError>";
+        assert_epilogue_payload_join(&graph, epilogue, inst, false);
+        let incoming = incoming_slot0(&graph, epilogue);
+        assert!(
+            incoming.iter().any(|var| graph.blocks.iter().any(|block| {
+                block.operations.iter().any(|op| {
+                    op.result.as_ref() == Some(var) && matches!(op.kind, OpKind::ConstNone)
+                })
+            })),
+            "unit payload is ConstNone at the epilogue join"
+        );
+    }
+
+    #[test]
+    fn consumed_internal_option_result_is_not_split() {
+        let mut graph = FunctionGraph::new("consumed_internal_option_result");
+        let entry = graph.startblock;
+        let (left, _) = graph.create_block_with_arg_vars(0);
+        let (right, _) = graph.create_block_with_arg_vars(0);
+        let cond = graph
+            .push_op_var(entry, OpKind::ConstInt(1), true)
+            .expect("cond");
+        graph.set_branch(entry, cond, left, vec![], right, vec![]);
+        let owner = "Option<Result<*mut PyObject,PyError>>::Some";
+        let left_shell = push_forwarded_shell(&mut graph, left, owner);
+        let right_shell = push_forwarded_shell(&mut graph, right, owner);
+        let (join, join_in) = graph.create_block_with_arg_vars(1);
+        graph.set_goto(left, join, vec![left_shell.clone()]);
+        graph.set_goto(right, join, vec![right_shell.clone()]);
+        graph.push_op_var(
+            join,
+            OpKind::Call {
+                target: CallTarget::function_path(["host", "consume"]),
+                args: crate::model::call_args(vec![join_in[0].clone()]),
+                result_ty: ValueType::Void,
+            },
+            false,
+        );
+        let payload = graph
+            .push_op_var(join, OpKind::ConstInt(7), true)
+            .expect("payload");
+        let ctor = push_ok_ctor(&mut graph, join, payload.clone());
+        graph.set_goto(join, graph.returnblock, vec![ctor]);
+        assert_eq!(
+            lower_result_exc_returns_for_sum(&mut graph, 0, pyerror_spec(), None)
+                .expect("consumed internal lowers"),
+            1
+        );
+        assert!(field_read_owners(&graph, "__pos_0").contains(&owner.to_string()));
+        assert!(
+            !field_read_owners(&graph, "__discriminant")
+                .iter()
+                .any(|disc| disc.starts_with("Result<"))
+        );
+        assert_eq!(graph.blocks[left.0].exits[0].target, join);
+        assert_eq!(graph.blocks[right.0].exits[0].target, join);
+        assert!(
+            graph
+                .blocks
+                .iter()
+                .flat_map(|block| &block.operations)
+                .any(|op| {
+                    matches!(
+                        &op.kind,
+                        OpKind::Call {
+                            target: CallTarget::FunctionPath { segments, .. },
+                            ..
+                        } if segments.last().map(String::as_str) == Some("consume")
+                    )
+                })
+        );
+        assert!(return_link_values(&graph).contains(&payload));
+    }
+
+    #[test]
+    fn uniform_forwarded_shell_join_is_split_once() {
+        let mut graph = FunctionGraph::new("uniform_forwarded_shell_join");
+        let entry = graph.startblock;
+        let (left, _) = graph.create_block_with_arg_vars(0);
+        let (right, _) = graph.create_block_with_arg_vars(0);
+        let (join, join_in) = graph.create_block_with_arg_vars(1);
+        let cond = graph
+            .push_op_var(entry, OpKind::ConstInt(1), true)
+            .expect("cond");
+        graph.set_branch(entry, cond, left, vec![], right, vec![]);
+        let owner = "Option<Result<*mut PyObject,PyError>>::Some";
+        let left_shell = push_forwarded_shell(&mut graph, left, owner);
+        let right_shell = push_forwarded_shell(&mut graph, right, owner);
+        graph.set_goto(left, join, vec![left_shell]);
+        graph.set_goto(right, join, vec![right_shell]);
+        graph.set_return(join, Some(join_in[0].clone()));
+        assert_eq!(
+            lower_result_exc_returns_for_sum(&mut graph, 0, pyerror_spec(), None)
+                .expect("uniform join lowers"),
+            1
+        );
+        let inst = "Result<*mut PyObject,PyError>";
+        let discs: Vec<String> = field_read_owners(&graph, "__discriminant")
+            .into_iter()
+            .filter(|disc| disc.starts_with("Result<"))
+            .collect();
+        assert_eq!(discs, vec![inst.to_string()]);
+        let returned = return_link_values(&graph);
+        assert_eq!(returned.len(), 1, "one Ok payload reaches returnblock");
+        match producing_op(&graph, &returned[0]) {
+            Some(OpKind::FieldRead { field, .. }) => {
+                assert_eq!(field.name, "__pos_0");
+                assert_eq!(
+                    field.owner_root.as_deref(),
+                    Some("Result<*mut PyObject,PyError>::Ok")
+                );
+            }
+            other => panic!("return is not Ok.__pos_0, got {other:?}"),
+        }
+        assert!(graph.blocks.iter().any(|block| {
+            block
+                .exits
+                .iter()
+                .any(|link| link.target == graph.exceptblock)
+        }));
+        assert_eq!(graph.blocks[left.0].exits[0].target, join);
+        assert_eq!(graph.blocks[right.0].exits[0].target, join);
     }
 
     /// `unwrap_forwarded_carrier_returns` already recovered
@@ -20987,6 +21786,10 @@ mod static_result_shell_tests {
             )
             .as_deref(),
             Some("Result<Tuple<i64,i64>,PyError>")
+        );
+        assert_eq!(
+            container_payload_result_base("Wrapper<Result<i64,PyError>>::Carry", spec).as_deref(),
+            Some("Result<i64,PyError>")
         );
         assert_eq!(
             container_payload_result_base("Result<*mut PyObject,PyError>::Ok", spec),
