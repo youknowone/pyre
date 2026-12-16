@@ -7933,6 +7933,36 @@ pub(crate) fn option_of_thin_raw_ptr_spelling(ty: &str) -> bool {
     )
 }
 
+/// Host `Option` of a word-sized integer (`usize` / `isize`, and the
+/// matching fixed-width word). rustc stores a tag plus the payload;
+/// `None` is disc 0 and payload 0, and `Some(0)` is a live value, so the
+/// tag cannot be recovered from the payload. `descr.py get_type_flag` of
+/// that STRUCT is `FLAG_STRUCT` two words; `heaptracker.all_fielddescrs`
+/// walks the leaves.
+pub(crate) fn option_of_word_integer_spelling(ty: &str) -> bool {
+    option_of_word_integer_payload_ty(ty).is_some()
+}
+
+/// Payload leaf of a tagged word-int Option spelling. `descr.py
+/// get_type_flag` follows the storage TYPE: `isize` / `i64` / `i32` is
+/// `ValueType::Int`, `usize` / `u64` / `u32` is `ValueType::Unsigned`.
+/// `None` when the spelling is not that two-word Option.
+pub(crate) fn option_of_word_integer_payload_ty(ty: &str) -> Option<ValueType> {
+    let payload = option_spelling_payload(ty)?;
+    let payload = payload.trim();
+    let leaf = payload.rsplit("::").next().unwrap_or(payload);
+    let word = crate::layout::target_word_size();
+    match leaf {
+        "usize" => Some(ValueType::Unsigned),
+        "isize" => Some(ValueType::Int),
+        "u64" if word == 8 => Some(ValueType::Unsigned),
+        "i64" if word == 8 => Some(ValueType::Int),
+        "u32" if word == 4 => Some(ValueType::Unsigned),
+        "i32" if word == 4 => Some(ValueType::Int),
+        _ => None,
+    }
+}
+
 /// Leaf equality after a path prefix, with identical generic arguments.
 pub(crate) fn same_type_spelling(a: &str, b: &str) -> bool {
     if a == b {
@@ -8074,6 +8104,54 @@ mod uninhabited_atom_tests {
             "String",
         ] {
             assert!(!option_of_thin_raw_ptr_spelling(ty), "{ty}");
+        }
+    }
+
+    #[test]
+    fn option_of_word_integer_spelling_matches_tagged_word_payload() {
+        use super::option_of_word_integer_spelling;
+        let word = crate::layout::target_word_size();
+        for ty in [
+            "Option<usize>",
+            "core::option::Option<usize>",
+            "std::option::Option<isize>",
+            "option::Option<usize>",
+        ] {
+            assert!(option_of_word_integer_spelling(ty), "{ty}");
+        }
+        if word == 8 {
+            assert!(option_of_word_integer_spelling("Option<u64>"));
+            assert!(option_of_word_integer_spelling("core::option::Option<i64>"));
+        }
+        for ty in [
+            "Option<u8>",
+            "Option<bool>",
+            "Option<*mut PyObject>",
+            "Option<&PyObject>",
+            "Option<Vec<u8>>",
+            "String",
+        ] {
+            assert!(!option_of_word_integer_spelling(ty), "{ty}");
+        }
+    }
+
+    #[test]
+    fn option_of_word_integer_payload_ty_follows_signedness() {
+        use super::option_of_word_integer_payload_ty;
+        use crate::model::ValueType;
+        assert_eq!(
+            option_of_word_integer_payload_ty("Option<isize>"),
+            Some(ValueType::Int)
+        );
+        assert_eq!(
+            option_of_word_integer_payload_ty("Option<usize>"),
+            Some(ValueType::Unsigned)
+        );
+        if crate::layout::target_word_size() == 8 {
+            assert_eq!(
+                option_of_word_integer_payload_ty("core::option::Option<i64>"),
+                Some(ValueType::Int)
+            );
         }
     }
 }
