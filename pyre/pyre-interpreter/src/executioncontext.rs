@@ -3663,6 +3663,28 @@ pub extern "C" fn leave_jit_abi(
     }
 }
 
+/// One-word C-ABI entry for [`ExecutionContext::leaveframe_trace`].
+///
+/// Looking inside [`ExecutionContext::leave`] residualizes its profile arm
+/// (`executioncontext.py leave` `_trace(frame, 'leaveframe', w_exitvalue)`)
+/// as `rrr` (ec, frame, exitvalue). Same Ref projection as
+/// [`leave_jit_abi`].
+#[inline(never)]
+pub extern "C" fn leaveframe_trace_jit_abi(
+    ec: *mut ExecutionContext,
+    frame: *mut PyFrame,
+    w_exitvalue: PyObjectRef,
+) -> i64 {
+    majit_ir::icf_identity!("executioncontext::leaveframe_trace_jit_abi");
+    // SAFETY: the residual's first slot is the execution context the walked
+    // graph read it from; it outlives the call.
+    let ec = unsafe { &mut *ec };
+    match ExecutionContext::leaveframe_trace(ec, frame, w_exitvalue) {
+        Ok(value) => value as i64,
+        Err(err) => crate::runtime_ops::jit_publish_residual_error_ref(err) as i64,
+    }
+}
+
 /// One-word C-ABI entry for [`ExecutionContext::run_trace_func`].
 ///
 /// Same void-result pairing as [`call_trace_jit_abi`].

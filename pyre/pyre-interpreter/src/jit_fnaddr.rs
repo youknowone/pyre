@@ -7339,6 +7339,17 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_interpreter::ExecutionContext::leave",
         crate::executioncontext::leave_jit_abi,
     );
+    cpa3!(
+        &mut entries,
+        "executioncontext::ExecutionContext::leaveframe_trace",
+        "pyre_interpreter::executioncontext::ExecutionContext::leaveframe_trace",
+        crate::executioncontext::leaveframe_trace_jit_abi,
+    );
+    cp3!(
+        &mut entries,
+        "pyre_interpreter::ExecutionContext::leaveframe_trace",
+        crate::executioncontext::leaveframe_trace_jit_abi,
+    );
     pa1!(
         &mut entries,
         "pyre_interpreter::executioncontext::execution_context_cache_root_stack_slot",
@@ -8563,6 +8574,26 @@ fn merge_macro_helper_fnaddrs(
                     .entry(format!("{crate_seg}::{leaf}"))
                     .or_default()
                     .insert(*path);
+            }
+        }
+    }
+    // Manual `entries` for generic `__inst_*` monomorphs share the
+    // `{crate}::{leaf}` namespace: a macro helper must not squat on
+    // `{crate}::{leaf}` when manual entries publish another module's helper
+    // under the same template leaf (e.g. `rweakkeydict` vs `rordereddict`
+    // `ll_dict_lookup_trampoline`). Limit to `__inst_` rows because
+    // non-generic `entries` already come from `rows` under another re-export.
+    for (path, _) in entries.iter() {
+        if let Some((crate_seg, rest)) = path.split_once("::") {
+            let leaf = rest.rsplit("::").next().unwrap_or(rest);
+            if rest != leaf
+                && let Some((base_leaf, _)) = leaf.split_once("__inst_")
+            {
+                let owner = path.split("__inst_").next().unwrap_or(*path);
+                short_alias_owners
+                    .entry(format!("{crate_seg}::{base_leaf}"))
+                    .or_default()
+                    .insert(owner);
             }
         }
     }
@@ -10712,6 +10743,14 @@ mod tests {
             !bindings.contains_key("pyre_interpreter::call::register_frame_locals_slot"),
             "call::register_frame_locals_slot was folded into pyframe::FrameLocalsRoot"
         );
+        assert!(
+            bindings.contains_key("pyre_object::rweakkeydict::ll_dict_lookup_trampoline"),
+            "rweakkeydict::ll_dict_lookup_trampoline must be registered under its full module path"
+        );
+        assert!(
+            !bindings.contains_key("pyre_object::ll_dict_lookup_trampoline"),
+            "rweakkeydict must not squat on pyre_object::ll_dict_lookup_trampoline across rordereddict __inst_ entries"
+        );
     }
 
     #[test]
@@ -11673,6 +11712,8 @@ mod tests {
         let run_trace_func_shim =
             crate::executioncontext::run_trace_func_jit_abi as *const () as usize as i64;
         let leave_shim = crate::executioncontext::leave_jit_abi as *const () as usize as i64;
+        let leaveframe_trace_shim =
+            crate::executioncontext::leaveframe_trace_jit_abi as *const () as usize as i64;
         let bytecode_only_trace_raw: fn(
             &mut crate::executioncontext::ExecutionContext,
             *mut crate::PyFrame,
@@ -11693,10 +11734,17 @@ mod tests {
             bool,
         ) -> Result<pyre_object::PyObjectRef, crate::PyError> =
             crate::executioncontext::ExecutionContext::leave;
+        let leaveframe_trace_raw: fn(
+            &mut crate::executioncontext::ExecutionContext,
+            *mut crate::PyFrame,
+            pyre_object::PyObjectRef,
+        ) -> Result<pyre_object::PyObjectRef, crate::PyError> =
+            crate::executioncontext::ExecutionContext::leaveframe_trace;
         let bytecode_only_trace_raw = bytecode_only_trace_raw as *const () as usize as i64;
         let call_trace_raw = call_trace_raw as *const () as usize as i64;
         let run_trace_func_raw = run_trace_func_raw as *const () as usize as i64;
         let leave_raw = leave_raw as *const () as usize as i64;
+        let leaveframe_trace_raw = leaveframe_trace_raw as *const () as usize as i64;
         for (path, expected, raw) in [
             (
                 "executioncontext::ExecutionContext::bytecode_only_trace",
@@ -11757,6 +11805,21 @@ mod tests {
                 "pyre_interpreter::ExecutionContext::leave",
                 leave_shim,
                 leave_raw,
+            ),
+            (
+                "executioncontext::ExecutionContext::leaveframe_trace",
+                leaveframe_trace_shim,
+                leaveframe_trace_raw,
+            ),
+            (
+                "pyre_interpreter::executioncontext::ExecutionContext::leaveframe_trace",
+                leaveframe_trace_shim,
+                leaveframe_trace_raw,
+            ),
+            (
+                "pyre_interpreter::ExecutionContext::leaveframe_trace",
+                leaveframe_trace_shim,
+                leaveframe_trace_raw,
             ),
         ] {
             assert_eq!(bindings.get(path), Some(&expected), "missing {path}");
