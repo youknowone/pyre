@@ -8497,6 +8497,26 @@ fn merge_macro_helper_fnaddrs(
             }
         }
     }
+    // Manual `entries` for generic `__inst_*` monomorphs share the
+    // `{crate}::{leaf}` namespace: a macro helper must not squat on
+    // `{crate}::{leaf}` when manual entries publish another module's helper
+    // under the same template leaf (e.g. `rweakkeydict` vs `rordereddict`
+    // `ll_dict_lookup_trampoline`). Limit to `__inst_` rows because
+    // non-generic `entries` already come from `rows` under another re-export.
+    for (path, _) in entries.iter() {
+        if let Some((crate_seg, rest)) = path.split_once("::") {
+            let leaf = rest.rsplit("::").next().unwrap_or(rest);
+            if rest != leaf
+                && let Some((base_leaf, _)) = leaf.split_once("__inst_")
+            {
+                let owner = path.split("__inst_").next().unwrap_or(*path);
+                short_alias_owners
+                    .entry(format!("{crate_seg}::{base_leaf}"))
+                    .or_default()
+                    .insert(owner);
+            }
+        }
+    }
     let unique_short_aliases: HashSet<String> = short_alias_owners
         .into_iter()
         .filter(|(_, owners)| owners.len() == 1)
@@ -10546,6 +10566,14 @@ mod tests {
         assert!(
             !bindings.contains_key("pyre_interpreter::call::register_frame_locals_slot"),
             "call::register_frame_locals_slot was folded into pyframe::FrameLocalsRoot"
+        );
+        assert!(
+            bindings.contains_key("pyre_object::rweakkeydict::ll_dict_lookup_trampoline"),
+            "rweakkeydict::ll_dict_lookup_trampoline must be registered under its full module path"
+        );
+        assert!(
+            !bindings.contains_key("pyre_object::ll_dict_lookup_trampoline"),
+            "rweakkeydict must not squat on pyre_object::ll_dict_lookup_trampoline across rordereddict __inst_ entries"
         );
     }
 

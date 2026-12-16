@@ -12832,6 +12832,10 @@ fn drive_list_extend_trace(
     }
     let meta = driver.meta_interp_mut();
     let greenkey_raw = roots.get(base);
+    // Tracing/blackhole `Finish` or `cancel_drain_tracing` closes `list_extend_portal`'s
+    // enclosing `RootScope` (`portal_root_base`); drop this nested bracket before entering
+    // `trace_from_merge_point` (`gc_roots::root_scope_close_word`).
+    drop(roots);
     {
         use majit_metainterp::JitState;
         let trace_meta = pyre_jit_trace::extend_state::ExtendJitState {
@@ -13120,6 +13124,10 @@ fn drive_filter_trace(
     let _plain = pyre_interpreter::call::force_plain_eval();
     let callable_greenkey = roots.get(base);
     let greenkey_raw = roots.get(base + 1);
+    // Tracing/blackhole `Finish` or `cancel_drain_tracing` closes `filter_jitdriver_portal`'s
+    // enclosing `RootScope` (`portal_root_base`); drop this nested bracket before entering
+    // `trace_from_merge_point` (`gc_roots::root_scope_close_word`).
+    drop(roots);
     let meta = driver.meta_interp_mut();
     {
         use majit_metainterp::JitState;
@@ -13210,18 +13218,6 @@ fn drive_filter_trace(
         Some(TraceAction::CloseLoopWithArgs { jump_args, .. }) => Some(jump_args.clone()),
         _ => None,
     };
-    // `shadowstack.py` `push_roots`/`pop_roots` around the collecting
-    // `pyjitpl.py` `compile_done_with_this_frame`. Nested inside `roots`.
-    let produced_roots = pyre_object::gc_roots::push_roots();
-    let mut produced_slot = match &mut produced {
-        Some(Ok(ptr)) => {
-            let slot = pyre_object::gc_roots::shadow_stack_len();
-            *ptr = produced_roots.pin_root(*ptr);
-            Some(slot)
-        }
-        Some(Err(err)) => Some(err.pin(&produced_roots)),
-        None => None,
-    };
     if let Some(jump_args) = jump_args {
         // `pyjitpl.py reached_loop_header` `get_procedure_token(greenboxes)`:
         // jump into an already compiled merge point, else compile_loop.
@@ -13258,6 +13254,20 @@ fn drive_filter_trace(
         exc_value: _,
     }) = drove
     {
+        // `shadowstack.py` `push_roots`/`pop_roots` around the collecting
+        // `pyjitpl.py` `compile_done_with_this_frame`. Opened after
+        // `trace_from_merge_point` so it stays disjoint from `filter_jitdriver_portal`'s
+        // `_roots`.
+        let produced_roots = pyre_object::gc_roots::push_roots();
+        let produced_slot = match &mut produced {
+            Some(Ok(ptr)) => {
+                let slot = pyre_object::gc_roots::shadow_stack_len();
+                *ptr = produced_roots.pin_root(*ptr);
+                Some(slot)
+            }
+            Some(Err(err)) => Some(err.pin(&produced_roots)),
+            None => None,
+        };
         if exit_with_exception {
             crate::call_jit::drain_backend_jit_exc();
         }
@@ -13273,6 +13283,13 @@ fn drive_filter_trace(
             }
             Err(stb) => {
                 meta.aborted_tracing(stb.reason);
+            }
+        }
+        if let Some(slot) = produced_slot {
+            match &mut produced {
+                Some(Ok(ptr)) => *ptr = produced_roots.get(slot),
+                Some(Err(err)) => err.reload(&produced_roots, slot),
+                None => {}
             }
         }
     } else if let Some(outcome) = cancel_drain_tracing(meta, &drove) {
@@ -13323,26 +13340,8 @@ fn drive_filter_trace(
                 bail_residual.as_deref().unwrap_or("unknown"),
             ),
         }
-        if produced_slot.is_none() {
-            produced_slot = match &mut produced {
-                Some(Ok(ptr)) => {
-                    let slot = pyre_object::gc_roots::shadow_stack_len();
-                    *ptr = produced_roots.pin_root(*ptr);
-                    Some(slot)
-                }
-                Some(Err(err)) => Some(err.pin(&produced_roots)),
-                None => None,
-            };
-        }
     } else {
         meta.abort_trace(false);
-    }
-    if let Some(slot) = produced_slot {
-        match &mut produced {
-            Some(Ok(ptr)) => *ptr = produced_roots.get(slot),
-            Some(Err(err)) => err.reload(&produced_roots, slot),
-            None => {}
-        }
     }
     produced
 }
@@ -13832,6 +13831,10 @@ fn drive_unpack_into_trace(
     }
     let meta = driver.meta_interp_mut();
     let pycode = roots.get(base);
+    // Tracing/blackhole `Finish` or `cancel_drain_tracing` closes `unpack_into_portal`'s
+    // enclosing `RootScope` (`portal_root_base`); drop this nested bracket before entering
+    // `trace_from_merge_point` (`gc_roots::root_scope_close_word`).
+    drop(roots);
     {
         use majit_metainterp::JitState;
         let trace_meta = pyre_jit_trace::unpack_into_state::UnpackIntoJitState { pycode }

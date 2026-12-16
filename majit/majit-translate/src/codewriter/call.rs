@@ -77,26 +77,6 @@ pub(crate) fn is_access_directly_path(path: &CallPath) -> bool {
     path.specialization == GraphSpecialization::AccessDirect
 }
 
-/// Template spelling of a specialized residual CallPath.
-///
-/// `FunctionDesc.cachedgraph` names a copy `leaf__spec_<hash>`;
-/// `residual_generic_fun_segments` uses `leaf__inst_<types>`; Charon may
-/// leave `leaf::<A>` on the ident. The host `pa*!` row binds the generic
-/// ident to the trampoline that *is* that monomorph (`getfunctionptr` of
-/// the instance the pointer names). Residual lookup of the specialized
-/// ident must resolve to the same address; `template_callable_leaf` is
-/// that ident.
-fn template_fnaddr_path(path: &CallPath) -> Option<CallPath> {
-    let leaf = path.last_segment()?;
-    let template = crate::front::clause_spec::template_callable_leaf(leaf);
-    if template == leaf {
-        return None;
-    }
-    let mut segments = path.segments.clone();
-    *segments.last_mut()? = template.to_string();
-    Some(path.with_segments(segments))
-}
-
 /// The Regular origin of an AccessDirect path, or `None` when `path` is
 /// not an AccessDirect copy (`description.py FunctionDesc.cachedgraph`).
 /// The name is display-only; identity is `path.specialization`.
@@ -15442,7 +15422,12 @@ impl CallControl {
     /// and result class only.
     fn concrete_fnaddr_binding(&self, path: &CallPath) -> Option<(CallPath, i64)> {
         let (resolved, bound) = self.resolved_bound_fnaddr(path)?;
-        let addr = self.concrete_fnaddr_if_abi_ok(&resolved, bound.addr, bound.abi)?;
+        let abi_path = if self.calldescr_abi_for_path(path).is_some() {
+            path
+        } else {
+            &resolved
+        };
+        let addr = self.concrete_fnaddr_if_abi_ok(abi_path, bound.addr, bound.abi)?;
         Some((resolved, addr))
     }
 
@@ -34677,7 +34662,8 @@ mod tests {
     /// A leftover residual of `opcode_build_tuple__spec_PyFrame_<hash>` is
     /// the same monomorph the generic `pa2!` trampoline names
     /// (`opcode_build_tuple::<PyFrame>`). Lookup strips `spec_leaf` and
-    /// hits the template row; a different leaf does not.
+    /// hits the template row; an `__inst_` monomorph or a different leaf
+    /// does not fall back to the unqualified template.
     #[test]
     fn spec_leaf_fnaddr_resolves_template_binding() {
         let mut cc = CallControl::new();
@@ -34690,7 +34676,7 @@ mod tests {
         let inst = CallPath::from_segments(["shared_opcode", "opcode_build_tuple__inst_PyFrame"]);
         assert_eq!(cc.lookup_function_fnaddr(&generic), Some(0x1111));
         assert_eq!(cc.lookup_function_fnaddr(&spec), Some(0x1111));
-        assert_eq!(cc.lookup_function_fnaddr(&inst), Some(0x1111));
+        assert_eq!(cc.lookup_function_fnaddr(&inst), None);
         let other = CallPath::from_segments([
             "shared_opcode",
             "opcode_build_map__spec_PyFrame_f627d2bdde33f696",
@@ -34703,6 +34689,45 @@ mod tests {
         assert!(!binding.symbolic);
         assert_eq!(binding.addr, 0x1111);
         assert_eq!(binding.path, generic.canonical_key());
+    }
+
+    /// An unregistered `rordereddict::ll_dict_lookup_trampoline__inst_*`
+    /// must stay symbolic rather than stripping `__inst_` and walking an
+    /// alias to `rweakkeydict`'s bare-leaf `ll_dict_lookup_trampoline`.
+    #[test]
+    fn inst_fnaddr_miss_does_not_hit_other_modules_bare_leaf_alias() {
+        let mut cc = CallControl::new();
+        cc.register_macro_helper_trace_fnaddr(
+            "pyre_object::rweakkeydict::ll_dict_lookup_trampoline",
+            0x9999,
+        );
+        cc.register_macro_helper_trace_fnaddr("pyre_object::ll_dict_lookup_trampoline", 0x9999);
+        let rordered_tpl = CallPath::from_segments(["rordereddict", "ll_dict_lookup_trampoline"]);
+        let bare_leaf = CallPath::from_segments(["ll_dict_lookup_trampoline"]);
+        let mut graph = FunctionGraph::new("ll_dict_lookup_trampoline");
+        graph.set_return(graph.startblock, None);
+        cc.register_function_graph(rordered_tpl.clone(), graph.clone());
+        cc.register_function_graph(bare_leaf, graph);
+
+        let rordered_inst = CallPath::from_segments([
+            "rordereddict",
+            "ll_dict_lookup_trampoline__inst_i64_IntKeyHasher",
+        ]);
+        assert_eq!(cc.lookup_function_fnaddr(&rordered_inst), None);
+        let binding = cc.fnaddr_binding_for_target(&CallTarget::FunctionPath {
+            segments: rordered_inst.segments.clone(),
+            resolved_path: Some(rordered_inst),
+            fun_decl_id: None,
+            specialization: GraphSpecialization::Regular,
+        });
+        assert!(binding.symbolic);
+        assert_ne!(binding.addr, 0x9999);
+
+        // Even for a `__spec_` copy of `rordereddict::ll_dict_lookup_trampoline`,
+        // template lookup must not cross modules through the bare leaf alias.
+        let rordered_spec =
+            CallPath::from_segments(["rordereddict", "ll_dict_lookup_trampoline__spec_deadbeef"]);
+        assert_eq!(cc.lookup_function_fnaddr(&rordered_spec), None);
     }
 
     /// Two aliases of one graph with distinct `function_fnaddrs` entries:
