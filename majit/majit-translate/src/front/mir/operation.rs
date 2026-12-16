@@ -14277,19 +14277,15 @@ impl<'a> Lowering<'a> {
                     // it to the `SomeRustVec` header so `VecOp::Items` can
                     // read `items`.
                     if field_name == "__pos_0"
-                        && let Some(kind) = tyref_option_of_rust_vec_item_kind(&inner.ty, self.llbc)
+                        && let Some(proj) =
+                            tyref_option_of_rust_vec_projection(&inner.ty, self.llbc)
                     {
-                        let option_ty = clone_tyref(&inner.ty);
                         let base = self.resolve_place(mir_bb, *inner)?;
-                        let payload =
-                            crate::front::result_exc::tyref_option_payload(&option_ty, self.llbc)
-                                .expect("recognized Option<Vec> payload");
-                        let item = tyref_rust_vec_item_spelling(&payload, self.llbc);
-                        let ptr_ty = rust_vec_header_lltype(kind, item.as_deref());
+                        let ptr_ty = rust_vec_header_lltype(proj.kind, Some(&proj.annotation_item));
                         let bb_id = self.emit_bb(mir_bb);
                         let ptr =
                             emit_dest_typed_cast_int_to_ptr(&mut self.graph, bb_id, base, ptr_ty);
-                        let root = tyref_to_ast_string(&payload, self.llbc);
+                        let root = format!("Vec<{}>", proj.annotation_item);
                         return Ok(self.cast_ref_word(mir_bb, ptr, &root));
                     }
                     if field_name == "__pos_0" && self.tyref_is_niche_option_ptr(&inner.ty) {

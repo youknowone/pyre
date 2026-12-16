@@ -4353,8 +4353,10 @@ fn result_spelling_ok_scalar_value_type(spelling: &str) -> Option<ValueType> {
         return Some(ValueType::Int);
     }
     Some(match type_leaf(ok) {
-        "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "u8" | "u16" | "u32" | "u64" | "u128"
-        | "usize" | "bool" | "f32" => ValueType::Int,
+        "i128" => ValueType::Int128,
+        "u128" => ValueType::UInt128,
+        "i8" | "i16" | "i32" | "i64" | "isize" | "u8" | "u16" | "u32" | "u64" | "usize"
+        | "bool" | "f32" => ValueType::Int,
         "f64" => ValueType::Float,
         _ => return None,
     })
@@ -4723,6 +4725,12 @@ fn split_forwarded_carrier_edges(
         return Ok(0);
     }
     let nblocks = graph.blocks.len();
+    let incoming = join_incoming_index(graph);
+    let mut join_slot_cache: Vec<Vec<Option<bool>>> = graph
+        .blocks
+        .iter()
+        .map(|block| vec![None; block.inputargs.len()])
+        .collect();
     let mut sites: Vec<(usize, usize, Vec<usize>, String)> = Vec::new();
     for bi in 0..nblocks {
         for (ei, link) in graph.blocks[bi].exits.iter().enumerate() {
@@ -4747,7 +4755,14 @@ fn split_forwarded_carrier_edges(
                 if !slot_forwards_purely_to_return(graph, link.target, pos) {
                     continue;
                 }
-                if !join_slot_mixes_non_shell(graph, link.target, pos, spec) {
+                if !join_slot_mixes_non_shell(
+                    graph,
+                    link.target,
+                    pos,
+                    spec,
+                    &incoming,
+                    &mut join_slot_cache,
+                ) {
                     continue;
                 }
                 if let Some(prev) = &base
@@ -4819,6 +4834,21 @@ fn local_container_shell_base(
     }
 }
 
+/// `(pred_block, exit_index)` for every incoming link, indexed by target
+/// block. One pass over blocks/exits so a planning scan does not rebuild
+/// `FunctionGraph::predecessors` per slot.
+fn join_incoming_index(graph: &FunctionGraph) -> Vec<Vec<(usize, usize)>> {
+    let mut incoming = vec![Vec::new(); graph.blocks.len()];
+    for (bi, block) in graph.blocks.iter().enumerate() {
+        for (ei, link) in block.exits.iter().enumerate() {
+            if let Some(row) = incoming.get_mut(link.target.0) {
+                row.push((bi, ei));
+            }
+        }
+    }
+    incoming
+}
+
 /// True when `target`'s slot `pos` already mixes a forwarded container
 /// shell with a value that stays on the normal edge after the ctor
 /// loop (`Ok` ctor or a raw payload). `Err` ctors become raises and do
@@ -4829,22 +4859,36 @@ fn join_slot_mixes_non_shell(
     target: crate::model::BlockId,
     pos: usize,
     spec: crate::ErrorCarrierSpec<'_>,
+    incoming: &[Vec<(usize, usize)>],
+    join_slot_cache: &mut [Vec<Option<bool>>],
 ) -> bool {
+    if let Some(cached) = join_slot_cache
+        .get(target.0)
+        .and_then(|row| row.get(pos))
+        .copied()
+        .flatten()
+    {
+        return cached;
+    }
     let mut saw_shell = false;
     let mut saw_other = false;
-    for pred in graph.predecessors(target) {
-        for link in &graph.blocks[pred.0].exits {
-            if link.target != target {
-                continue;
-            }
-            match classify_join_incoming(graph, pred.0, link.args.get(pos), spec) {
-                JoinIncoming::ContainerShell => saw_shell = true,
-                JoinIncoming::ErrCtor => {}
-                JoinIncoming::Other => saw_other = true,
-            }
+    let links = incoming.get(target.0).map(Vec::as_slice).unwrap_or(&[]);
+    for &(pred, ei) in links {
+        let link = &graph.blocks[pred].exits[ei];
+        match classify_join_incoming(graph, pred, link.args.get(pos), spec, incoming) {
+            JoinIncoming::ContainerShell => saw_shell = true,
+            JoinIncoming::ErrCtor => {}
+            JoinIncoming::Other => saw_other = true,
         }
     }
-    saw_shell && saw_other
+    let mixes = saw_shell && saw_other;
+    if let Some(slot) = join_slot_cache
+        .get_mut(target.0)
+        .and_then(|row| row.get_mut(pos))
+    {
+        *slot = Some(mixes);
+    }
+    mixes
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4859,12 +4903,13 @@ fn classify_join_incoming(
     block: usize,
     arg: Option<&LinkArg>,
     spec: crate::ErrorCarrierSpec<'_>,
+    incoming: &[Vec<(usize, usize)>],
 ) -> JoinIncoming {
     let Some(LinkArg::Value(var)) = arg else {
         return JoinIncoming::Other;
     };
     let mut seen = Vec::new();
-    classify_join_incoming_var(graph, block, var, spec, &mut seen)
+    classify_join_incoming_var(graph, block, var, spec, &mut seen, incoming)
 }
 
 /// Walk `same_as` and a phi of identical kinds. Result `Ok` constructors
@@ -4875,6 +4920,7 @@ fn classify_join_incoming_var(
     var: &Variable,
     spec: crate::ErrorCarrierSpec<'_>,
     seen: &mut Vec<(usize, Variable, Option<JoinIncoming>)>,
+    incoming: &[Vec<(usize, usize)>],
 ) -> JoinIncoming {
     if let Some((_, _, kind)) = seen.iter().find(|(bi, v, _)| *bi == block && v == var) {
         return kind.unwrap_or(JoinIncoming::Other);
@@ -4902,7 +4948,7 @@ fn classify_join_incoming_var(
                     }
                 }
                 OpKind::UnaryOp { op, operand, .. } if op == "same_as" => {
-                    classify_join_incoming_var(graph, block, operand, spec, seen)
+                    classify_join_incoming_var(graph, block, operand, spec, seen, incoming)
                 }
                 OpKind::Call { target, .. } if result_ctor_kind(target) == Some(true) => {
                     JoinIncoming::ErrCtor
@@ -4913,13 +4959,17 @@ fn classify_join_incoming_var(
                     ..
                 } if segments.last().map(String::as_str) == Some("__cast_instance_intrinsic") => {
                     match args.first().and_then(LinkArg::as_variable) {
-                        Some(src) => classify_join_incoming_var(graph, block, src, spec, seen),
+                        Some(src) => {
+                            classify_join_incoming_var(graph, block, src, spec, seen, incoming)
+                        }
                         None => JoinIncoming::Other,
                     }
                 }
                 kind if is_recast_narrow(kind) || is_gc_erasure_root_identity(kind) => {
                     match op_operand_vars(kind).into_iter().next() {
-                        Some(src) => classify_join_incoming_var(graph, block, &src, spec, seen),
+                        Some(src) => {
+                            classify_join_incoming_var(graph, block, &src, spec, seen, incoming)
+                        }
                         None => JoinIncoming::Other,
                     }
                 }
@@ -4934,33 +4984,23 @@ fn classify_join_incoming_var(
             Some(slot) => slot,
             None => return JoinIncoming::Other,
         };
-        let preds = graph.predecessors(BlockId(block));
-        if preds.is_empty() {
+        let links = incoming.get(block).map(Vec::as_slice).unwrap_or(&[]);
+        if links.is_empty() {
             return JoinIncoming::Other;
         }
         let mut kind: Option<JoinIncoming> = None;
-        for pred in preds {
-            let mut found_link = false;
-            for link in graph.blocks[pred.0]
-                .exits
-                .iter()
-                .filter(|link| link.target == BlockId(block))
-            {
-                let incoming = match link.args.get(arg_slot) {
-                    Some(LinkArg::Value(var)) => {
-                        classify_join_incoming_var(graph, pred.0, var, spec, seen)
-                    }
-                    _ => JoinIncoming::Other,
-                };
-                match kind {
-                    None => kind = Some(incoming),
-                    Some(prev) if prev == incoming => {}
-                    Some(_) => return JoinIncoming::Other,
+        for &(pred, ei) in links {
+            let link = &graph.blocks[pred].exits[ei];
+            let incoming_kind = match link.args.get(arg_slot) {
+                Some(LinkArg::Value(var)) => {
+                    classify_join_incoming_var(graph, pred, var, spec, seen, incoming)
                 }
-                found_link = true;
-            }
-            if !found_link {
-                return JoinIncoming::Other;
+                _ => JoinIncoming::Other,
+            };
+            match kind {
+                None => kind = Some(incoming_kind),
+                Some(prev) if prev == incoming_kind => {}
+                Some(_) => return JoinIncoming::Other,
             }
         }
         kind.unwrap_or(JoinIncoming::Other)
@@ -13786,6 +13826,11 @@ fn plan_rebuilt_shell_match_group(
     match_block_extra_ops_ok(graph, m, &plumbing)?;
     match_restore_ops_are_copyable(graph, m, &plumbing)?;
     let restore_indices = restore_op_indices_besides(graph, m, &plumbing);
+    if match_restore_depends_on_shell(graph, m, &restore_indices, &shell_in, &merge.renaming) {
+        return Err(format!(
+            "match block {m} restore depends on the Result shell"
+        ));
+    }
     for i in 0..sites.len() {
         restore_const_inputs_projectable(graph, m, &restore_indices, &n_paths[i].into_match.args)?;
         restore_const_inputs_projectable(graph, m, &restore_indices, &e_paths[i].into_match.args)?;
@@ -14648,6 +14693,37 @@ fn match_restore_ops_are_copyable(
         }
     }
     Ok(())
+}
+
+/// True when a copied restore reads the Result shell, or a value derived
+/// from an op that reads that shell. Collapse deletes the shell build, so
+/// those operands would be undefined after the rewrite.
+fn match_restore_depends_on_shell(
+    graph: &FunctionGraph,
+    m: usize,
+    restore_indices: &[usize],
+    shell_in: &Variable,
+    renaming: &[(Variable, Variable)],
+) -> bool {
+    let shell = rename_through(shell_in, renaming);
+    let mut from_shell = vec![shell];
+    for op in &graph.blocks[m].operations {
+        let depends = op_operand_vars(&op.kind).into_iter().any(|operand| {
+            let renamed = rename_through(&operand, renaming);
+            from_shell.iter().any(|var| var == &renamed)
+        });
+        if depends && let Some(result) = &op.result {
+            from_shell.push(rename_through(result, renaming));
+        }
+    }
+    restore_indices.iter().any(|&idx| {
+        op_operand_vars(&graph.blocks[m].operations[idx].kind)
+            .into_iter()
+            .any(|operand| {
+                let renamed = rename_through(&operand, renaming);
+                from_shell.iter().any(|var| var == &renamed)
+            })
+    })
 }
 
 fn restore_op_indices_besides(
@@ -20769,6 +20845,14 @@ mod static_result_shell_tests {
             result_ok_payload_value_type("Result<*mut T,PyError>"),
             ValueType::Ref(_)
         ));
+        assert_eq!(
+            result_ok_payload_value_type("Result<i128,PyError>"),
+            ValueType::Int128
+        );
+        assert_eq!(
+            result_ok_payload_value_type("Result<u128,PyError>"),
+            ValueType::UInt128
+        );
     }
 
     fn ok_shell_with_tag(tag: i64) -> (FunctionGraph, Variable, Variable) {
@@ -21306,6 +21390,8 @@ mod static_result_shell_tests {
     enum EpiPayload {
         Ref,
         Int,
+        Int128,
+        UInt128,
         Float,
         Void,
     }
@@ -21314,6 +21400,8 @@ mod static_result_shell_tests {
         let result_args = match kind {
             EpiPayload::Ref => "*mut PyObject,PyError",
             EpiPayload::Int => "i64,PyError",
+            EpiPayload::Int128 => "i128,PyError",
+            EpiPayload::UInt128 => "u128,PyError",
             EpiPayload::Float => "f64,PyError",
             EpiPayload::Void => "(),PyError",
         };
@@ -21335,6 +21423,18 @@ mod static_result_shell_tests {
             EpiPayload::Int => {
                 let payload = graph
                     .push_op_var(ok_arm, OpKind::ConstInt(7), true)
+                    .expect("payload");
+                push_ok_ctor_for(&mut graph, ok_arm, result_args, Some(payload))
+            }
+            EpiPayload::Int128 => {
+                let payload = graph
+                    .push_op_var(ok_arm, OpKind::ConstInt128(7), true)
+                    .expect("payload");
+                push_ok_ctor_for(&mut graph, ok_arm, result_args, Some(payload))
+            }
+            EpiPayload::UInt128 => {
+                let payload = graph
+                    .push_op_var(ok_arm, OpKind::ConstUInt128(7), true)
                     .expect("payload");
                 push_ok_ctor_for(&mut graph, ok_arm, result_args, Some(payload))
             }
@@ -21519,6 +21619,59 @@ mod static_result_shell_tests {
                 _ => None,
             });
         assert_eq!(ok_ty, Some(ValueType::Int));
+    }
+
+    fn assert_forwarded_wide_ok_payload(kind: EpiPayload, inst: &str, expect: ValueType) {
+        let (mut graph, epilogue) = shared_root_scope_epilogue_graph(kind);
+        assert_eq!(
+            lower_result_exc_returns_for_sum(&mut graph, 0, pyerror_spec(), None)
+                .expect("shared wide epilogue lowers"),
+            2
+        );
+        assert_epilogue_payload_join(&graph, epilogue, inst, true);
+        let ok_owner = format!("{inst}::Ok");
+        let ok_ty = graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .find_map(|op| match &op.kind {
+                OpKind::FieldRead { field, ty, .. }
+                    if field.name == "__pos_0"
+                        && field.owner_root.as_deref() == Some(&ok_owner) =>
+                {
+                    Some(ty.clone())
+                }
+                _ => None,
+            });
+        assert_eq!(ok_ty, Some(expect.clone()), "inserted Ok.__pos_0 FieldRead");
+        let panicked = std::panic::catch_unwind(|| {
+            crate::codewriter::call::calldescr_type_of_value_type(
+                &expect,
+                &std::collections::HashSet::new(),
+            )
+        });
+        assert!(
+            panicked.is_err(),
+            "history.getkind rejects the 128-bit payload kind {expect:?}"
+        );
+    }
+
+    #[test]
+    fn forwarded_option_some_and_ok_ctor_share_root_scope_epilogue_i128() {
+        assert_forwarded_wide_ok_payload(
+            EpiPayload::Int128,
+            "Result<i128,PyError>",
+            ValueType::Int128,
+        );
+    }
+
+    #[test]
+    fn forwarded_option_some_and_ok_ctor_share_root_scope_epilogue_u128() {
+        assert_forwarded_wide_ok_payload(
+            EpiPayload::UInt128,
+            "Result<u128,PyError>",
+            ValueType::UInt128,
+        );
     }
 
     #[test]
@@ -24668,6 +24821,25 @@ mod rebuilt_shell_collapse_tests {
         }
     }
 
+    /// One hop of [`follow_empty_goto`], also stepping over a tail whose
+    /// only ops are copied match restores (`keepalive_until_here`).
+    fn follow_restore_goto(graph: &FunctionGraph, start: usize) -> usize {
+        let body = &graph.blocks[start];
+        if body.exits.len() != 1 {
+            return start;
+        }
+        let only_restore = !body.operations.is_empty()
+            && body
+                .operations
+                .iter()
+                .all(|op| is_match_restore_op(&op.kind));
+        if body.operations.is_empty() || only_restore {
+            body.exits[0].target.0
+        } else {
+            start
+        }
+    }
+
     fn shell_pos0_writes(graph: &FunctionGraph) -> usize {
         graph
             .blocks
@@ -24921,6 +25093,176 @@ mod rebuilt_shell_collapse_tests {
                 .contains(&graph.name),
             );
         }
+    }
+
+    fn match_block_of(graph: &FunctionGraph, call: &ResultExcCall) -> usize {
+        let producer = producer_block_index(graph, &call.result).expect("call");
+        graph.blocks[producer].exits[0].target.0
+    }
+
+    fn insert_match_keepalive(graph: &mut FunctionGraph, match_block: usize, operand: Variable) {
+        graph.push_op_var(
+            BlockId(match_block),
+            OpKind::Call {
+                target: CallTarget::function_path(
+                    crate::front::mir::KEEPALIVE_UNTIL_HERE_PATH.split("::"),
+                ),
+                args: crate::model::call_args(vec![operand]),
+                result_ty: ValueType::Void,
+            },
+            false,
+        );
+    }
+
+    fn keepalive_blocks(graph: &FunctionGraph) -> Vec<usize> {
+        graph
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, block)| {
+                block
+                    .operations
+                    .iter()
+                    .any(|op| op_is_keepalive_until_here(&op.kind))
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    fn assert_block_local_ssa(graph: &FunctionGraph) {
+        for (block_idx, block) in graph.blocks.iter().enumerate() {
+            let mut defined = block.inputargs.clone();
+            for (op_index, op) in block.operations.iter().enumerate() {
+                for var in op_operand_vars(&op.kind) {
+                    assert!(
+                        defined.iter().any(|seen| seen == &var),
+                        "variable used before definition (graph {:?}, block {block_idx}, op_index {op_index})",
+                        graph.name,
+                    );
+                }
+                if let Some(result) = &op.result {
+                    defined.push(result.clone());
+                }
+            }
+            if let Some(ExitSwitch::Value(var)) = &block.exitswitch {
+                assert!(
+                    defined.iter().any(|seen| seen == var),
+                    "variable used before definition (graph {:?}, block {block_idx}, exitswitch)",
+                    graph.name,
+                );
+            }
+            for (link_idx, link) in block.exits.iter().enumerate() {
+                let extras: Vec<&Variable> =
+                    [link.last_exception.as_ref(), link.last_exc_value.as_ref()]
+                        .into_iter()
+                        .flatten()
+                        .filter_map(LinkArg::as_variable)
+                        .collect();
+                for (arg_idx, arg) in link.args.iter().enumerate() {
+                    let LinkArg::Value(var) = arg else {
+                        continue;
+                    };
+                    if extras.iter().any(|extra| *extra == var) {
+                        continue;
+                    }
+                    assert!(
+                        defined.iter().any(|seen| seen == var),
+                        "variable used before definition (graph {:?}, block {block_idx}, link[{link_idx}].args[{arg_idx}])",
+                        graph.name,
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shared_custom_match_keepalive_of_shell_is_declined() {
+        let (mut graph, calls, _, _) =
+            custom_match_call_predecessors("shared_custom_match_shell_keepalive", 2);
+        let m = match_block_of(&graph, &calls[0]);
+        let shell_in = graph.blocks[m].inputargs[0].clone();
+        insert_match_keepalive(&mut graph, m, shell_in);
+        rewire_result_exc_call_sites(&mut graph, &calls, true, crate::ErrorCarrierSpec::default())
+            .expect("rewire");
+        assert!(shell_ctors(&graph) > 0, "decline leaves the rebuilt shells");
+        assert_eq!(
+            keepalive_blocks(&graph),
+            vec![m],
+            "keepalive of the shell is not copied into a predecessor"
+        );
+        if crate::decline::enabled() {
+            assert!(
+                crate::decline::subjects_of(
+                    RESULT_EXC_CALLER_GATE,
+                    "rebuilt-shell-collapse-declined"
+                )
+                .contains(&graph.name),
+            );
+        }
+        assert_block_local_ssa(&graph);
+    }
+
+    #[test]
+    fn shared_custom_match_keepalive_of_independent_input_still_collapses() {
+        let (mut graph, calls, ok_arm, err_arm) =
+            custom_match_call_predecessors("shared_custom_match_indep_keepalive", 2);
+        let producers: Vec<usize> = calls
+            .iter()
+            .map(|call| producer_block_index(&graph, &call.result).expect("call"))
+            .collect();
+        let m = match_block_of(&graph, &calls[0]);
+        let indep = graph.alloc_value_var();
+        graph.blocks[m].inputargs.push(indep.clone());
+        for &p in &producers {
+            graph.blocks[p].exits[0]
+                .args
+                .push(LinkArg::Const(Constant::new(ConstValue::Int(0))));
+        }
+        insert_match_keepalive(&mut graph, m, indep);
+        rewire_result_exc_call_sites(&mut graph, &calls, true, crate::ErrorCarrierSpec::default())
+            .expect("rewire");
+        assert_eq!(
+            shell_ctors(&graph),
+            0,
+            "independent restore still collapses"
+        );
+        let keep_blocks = keepalive_blocks(&graph);
+        assert!(
+            keep_blocks.iter().any(|&bi| bi != m),
+            "keepalive of an independent input is copied off the match; blocks={keep_blocks:?}"
+        );
+        for &call in &producers {
+            assert!(
+                matches!(
+                    graph.blocks[call].exitswitch,
+                    Some(ExitSwitch::LastException)
+                ),
+                "call {call} is LastException"
+            );
+            let [n, e] = graph.blocks[call].exits.as_slice() else {
+                panic!("call {call}: normal and exception exits");
+            };
+            assert_eq!(
+                follow_restore_goto(&graph, n.target.0),
+                ok_arm,
+                "call {call} normal edge reaches the Ok arm"
+            );
+            assert_eq!(
+                follow_restore_goto(&graph, e.target.0),
+                err_arm,
+                "call {call} exception edge reaches the Err arm"
+            );
+        }
+        if crate::decline::enabled() {
+            assert!(
+                !crate::decline::subjects_of(
+                    RESULT_EXC_CALLER_GATE,
+                    "rebuilt-shell-collapse-declined"
+                )
+                .contains(&graph.name),
+            );
+        }
+        assert_block_local_ssa(&graph);
     }
 
     /// A MutRef.value FieldRead after a raising call is a `pop_roots`
