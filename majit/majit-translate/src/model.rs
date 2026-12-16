@@ -10784,6 +10784,14 @@ impl LazyGraph {
     pub fn ptr_eq(&self, other: &Self) -> bool {
         std::rc::Rc::ptr_eq(&self.0, &other.0)
     }
+
+    /// Drop an unbuilt deferred builder closure while keeping the declared
+    /// header (and any already-built graph). Used once no new body will be
+    /// built so frontend state (`ProvidedCrate` / `Llbc`) captured by unbuilt
+    /// closures can be freed.
+    pub fn release_builder(&self) {
+        self.0.build.take();
+    }
 }
 
 impl fmt::Debug for LazyGraph {
@@ -30206,5 +30214,27 @@ mod tests {
         let lazy = LazyGraph::deferred(FunctionGraph::new("header"), || None);
         assert!(lazy.build_for_sole_handle().is_none());
         assert!(lazy.is_graphless());
+    }
+
+    #[test]
+    fn lazy_graph_release_builder_drops_unbuilt_capture_and_keeps_header_or_built() {
+        let state = std::rc::Rc::new(42usize);
+        let captured = state.clone();
+        let unbuilt = LazyGraph::deferred(FunctionGraph::new("header_unbuilt"), move || {
+            let _ = &captured;
+            Some(FunctionGraph::new("never_built"))
+        });
+        assert_eq!(std::rc::Rc::strong_count(&state), 2);
+        unbuilt.release_builder();
+        assert_eq!(std::rc::Rc::strong_count(&state), 1);
+        assert_eq!(unbuilt.header().name, "header_unbuilt");
+        assert!(unbuilt.get().is_none());
+
+        let built = LazyGraph::deferred(FunctionGraph::new("header_built"), || {
+            Some(FunctionGraph::new("already_built"))
+        });
+        assert_eq!(built.get().expect("built").name, "already_built");
+        built.release_builder();
+        assert_eq!(built.get().expect("still built").name, "already_built");
     }
 }

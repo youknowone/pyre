@@ -13,6 +13,20 @@
 //! (flowspace/operation.py ↔ annotator, annotator/annrpython.py ↔
 //! rtyper/normalizecalls.py) that Cargo's DAG crate boundary cannot model.
 
+/// Ask glibc `ptmalloc2` to return free heap arenas/pages to the OS between
+/// large LLBC translation phases so transient allocations do not inflate Linux RSS.
+pub(crate) fn trim_host_allocator() {
+    #[cfg(target_env = "gnu")]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+        unsafe {
+            malloc_trim(0);
+        }
+    }
+}
+
 #[cfg_attr(
     test,
     expect(
@@ -416,6 +430,8 @@ fn build_semantic_program_via_active_frontend(
                 }
                 fnptr_family_inputs.merge(front::mir::collect_fnptr_family_inputs(&llbc));
                 inherited_trait_defaults.extend(front::mir::inherited_dyn_impl_methods(&llbc));
+                drop(llbc);
+                trim_host_allocator();
                 prof.mark(&format!("    harvest {p}"));
             }
             inherited_trait_defaults.sort();
@@ -7444,6 +7460,7 @@ fn analyze_pipeline_from_module_paths(
     drop(concrete_impl_counts);
     drop(repr_transparent);
     drop(rewritten_origportals);
+    trim_host_allocator();
     prof.mark("  decorator + harvested hints");
 
     // RPython: setup_jitdriver(jitdriver_sd) — register every explicit
@@ -7718,6 +7735,8 @@ fn analyze_pipeline_from_module_paths(
         .state()
         .dump_unsafe_loops_to_udir()
         .expect("dump_unsafe_loops");
+    call_control.release_clean_mmap_pages();
+    trim_host_allocator();
     prof.mark("  find_all_graphs");
     prof.note(|| {
         // Two different populations are each legitimately "the universe" the
@@ -7834,6 +7853,8 @@ fn analyze_pipeline_from_module_paths(
         &symbolic_target_decl_index,
     );
     drop(symbolic_target_decl_index);
+    call_control.release_unbuilt_graph_builders();
+    trim_host_allocator();
     pipeline.indirectcalltarget_indices = indirectcalltarget_indices;
     // Mirror of `CallControl::jitcodes` (RPython `call.py self.jitcodes`)
     // captured before `call_control` is dropped. Needed because consumers
@@ -8293,6 +8314,8 @@ fn make_jitcodes(
     // before the drain publishes any covered graph, so a shared callee (e.g.
     // `type_error`) is unioned across all its callers before being rtyped.
     codewriter.run_two_phase_prepass(call_control);
+    call_control.release_clean_mmap_pages();
+    trim_host_allocator();
     prof.mark("  run_two_phase_prepass");
     // `warmspot.py WarmRunnerDesc.rewrite_jit_merge_points` after rtyping
     // and before `codewriter.make_jitcodes`. The injected
@@ -8309,6 +8332,8 @@ fn make_jitcodes(
     call_control.lower_registered_indirect_calls();
     prof.mark("  lower_registered_indirect_calls");
     codewriter.drain_pending_graphs(call_control, &pipeline_config.transform);
+    codewriter.release_real_rtyper_registry();
+    trim_host_allocator();
     prof.mark("  drain_pending_graphs");
     if std::env::var_os("MAJIT_FNADDR_ABI_DEBUG").is_some_and(|v| v == "1") {
         call_control.dump_fnaddr_abi_mismatches();
