@@ -74796,6 +74796,72 @@ fn assert_scoped_raw_cell(graph: &FunctionGraph) -> &Variable {
     ptr
 }
 
+/// Post-call reload of a thin raw pointer word: 2-arg `cast_int_to_ptr`
+/// of that `RawLoad` (`lltype.py` `ann_cast_int_to_ptr`).
+fn typed_cast_int_to_ptr_of_reload(
+    ops: &[&SpaceOperation],
+    loaded: &Variable,
+    dump: &str,
+) -> Variable {
+    use crate::flowspace::model::ConstValue;
+    use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+    for op in ops {
+        let OpKind::Call {
+            target: CallTarget::FunctionPath { segments, .. },
+            args,
+            ..
+        } = &op.kind
+        else {
+            continue;
+        };
+        if segments.last().map(String::as_str) != Some("cast_int_to_ptr") || args.len() != 2 {
+            continue;
+        }
+        let Some(addr) = args.get(1).and_then(LinkArg::as_variable) else {
+            continue;
+        };
+        if addr != loaded {
+            continue;
+        }
+        let crate::model::LinkArg::Const(c) = &args[0] else {
+            panic!("cast_int_to_ptr PtrT is a Constant; ops=\n{dump}");
+        };
+        let ConstValue::LowLevelType(ptr_ty) = &c.value else {
+            panic!("cast_int_to_ptr PtrT is a LowLevelType; ops=\n{dump}");
+        };
+        assert!(
+            matches!(ptr_ty.as_ref(), LowLevelType::Ptr(_)),
+            "write-back recast is typed Ptr, got {ptr_ty:?}; ops=\n{dump}"
+        );
+        return op
+            .result
+            .clone()
+            .unwrap_or_else(|| panic!("cast_int_to_ptr result; ops=\n{dump}"));
+    }
+    panic!("typed cast_int_to_ptr of the reloaded word; ops=\n{dump}")
+}
+
+fn post_call_raw_pointer_word_load<'a>(
+    ops: &'a [&SpaceOperation],
+    call_at: usize,
+    graph: &FunctionGraph,
+    cell: &Variable,
+    dump: &str,
+) -> &'a Variable {
+    ops[call_at + 1..]
+        .iter()
+        .find_map(|op| match &op.kind {
+            OpKind::RawLoad {
+                base,
+                item_ty: ValueType::Int,
+                itemsize: 8,
+                ..
+            } if aliases_scoped_raw_cell(graph, base, cell) => op.result.as_ref(),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("copy-out RawLoad of the pointer word; ops=\n{dump}"))
+}
+
 /// Specialized `f(&mut *const u8)`: ScalarAddress(Raw) input, pointer-word
 /// RawLoad before the byte RawLoad, RawStore of the advanced pointer.
 #[test]
@@ -74945,6 +75011,26 @@ fn mut_raw_pointer_local_borrow_is_copied_in_and_out() {
         )),
         "copy-out RawLoad of the pointer word after the call; ops=\n{dump}"
     );
+    let loaded = post_call_raw_pointer_word_load(&ops, call_at, &graph, cell, &dump);
+    let casted = typed_cast_int_to_ptr_of_reload(&ops[call_at + 1..], loaded, &dump);
+    assert!(
+        ops.iter().any(|op| match &op.kind {
+            OpKind::Call { args, .. } if op.result.as_ref() != Some(&casted) => {
+                args.iter().any(|arg| arg.as_variable() == Some(&casted))
+            }
+            OpKind::RawStore { value, .. } => value == &casted,
+            OpKind::FieldWrite { value, .. } => value.as_variable() == Some(&casted),
+            _ => false,
+        }) || graph.blocks.iter().any(|block| {
+            block.inputargs.iter().any(|var| var == &casted)
+                || block.exits.iter().any(|link| {
+                    link.args
+                        .iter()
+                        .any(|arg| arg.as_variable() == Some(&casted))
+                })
+        }),
+        "p after the call is the typed cast_int_to_ptr of the reloaded word; ops=\n{dump}"
+    );
     assert!(
         ops.iter()
             .any(|op| matches!(&op.kind, OpKind::RawFree { .. })),
@@ -75012,6 +75098,115 @@ fn mut_raw_pointer_field_borrow_writes_back_the_field() {
             OpKind::FieldWrite { field, .. } if field.name == "p"
         )),
         "copy-out writes cursor.p; ops=\n{dump}"
+    );
+    let loaded = post_call_raw_pointer_word_load(&ops, call_at, &graph, cell, &dump);
+    let casted = typed_cast_int_to_ptr_of_reload(&ops[call_at + 1..], loaded, &dump);
+    let write = ops[call_at + 1..]
+        .iter()
+        .find(|op| matches!(&op.kind, OpKind::FieldWrite { field, .. } if field.name == "p"))
+        .unwrap_or_else(|| panic!("copy-out FieldWrite of p; ops=\n{dump}"));
+    let OpKind::FieldWrite { value, .. } = &write.kind else {
+        unreachable!("filtered to FieldWrite");
+    };
+    assert_eq!(
+        value.as_variable(),
+        Some(&casted),
+        "cursor.p write-back is the typed cast_int_to_ptr of the reloaded word; ops=\n{dump}"
+    );
+}
+
+/// Caller of `f(&mut cursor.p)` annotates: write-back of the reloaded
+/// word is `SomePtr` (`lltype.py` `ann_cast_int_to_ptr`).
+#[test]
+fn mut_raw_pointer_field_borrow_writeback_annotates_someptr() {
+    use crate::annotator::annrpython::RPythonAnnotator;
+    use crate::annotator::model::SomeValue;
+    use crate::flowspace::argument::Signature;
+    use crate::flowspace::model::{ConstValue, Hlvalue};
+    use crate::translator::rtyper::call_registry::{CallRegistry, FunctionPathKey};
+    use crate::translator::rtyper::cutover::lift_callee_to_pygraph;
+    use crate::translator::rtyper::flowspace_adapter::{
+        derive_subject_inputcells, function_graph_to_flowspace,
+    };
+    use std::rc::Rc;
+
+    let elem_ty = interior_u8();
+    let ptr_ty = interior_raw_const(elem_ty.clone());
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![cursor_p_decl(ptr_ty.clone())],
+        vec![
+            mut_raw_pointer_field_caller(ptr_ty.clone(), elem_ty.clone()),
+            mut_raw_pointer_advance_fun(ptr_ty.clone(), elem_ty, true),
+            ptr_add_opaque(2, true, ptr_ty),
+        ],
+    );
+    let (graph, cache) = super::lower_function_with_binding_cache(&llbc, "call_f_field")
+        .expect("lower f(&mut cursor.p)");
+    let context = super::LowerContext::new(&llbc);
+    let ann = RPythonAnnotator::new(None, None, None, false);
+    ann.bookkeeper
+        .set_struct_fields(Rc::new(context.struct_field_registry()));
+    let registry = CallRegistry::new(ann.bookkeeper.clone());
+    let dump = dump_graph_ops(&graph);
+    let call_segments = graph_ops(&graph)
+        .iter()
+        .find_map(|op| match &op.kind {
+            OpKind::Call { target, .. } if call_target_leaf_starts_with(target, "f") => {
+                match target {
+                    CallTarget::FunctionPath { segments, .. } => Some(segments.clone()),
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("look-inside f Call; ops=\n{dump}"));
+    let callees = cache.graphs_for_fn(1);
+    let callee = callees.first().copied().expect("specialized f graph");
+    let callee_sig = Signature::new(vec!["p".into()], None, None);
+    let callee_py = lift_callee_to_pygraph(callee, callee_sig.clone(), &registry)
+        .unwrap_or_else(|e| panic!("lift specialized f: {e}"));
+    registry.register_callee(
+        FunctionPathKey::from_segments(call_segments),
+        callee_sig,
+        callee_py,
+    );
+    let lifted =
+        function_graph_to_flowspace(&graph, &registry).expect("lift f(&mut cursor.p) caller");
+    crate::translator::simplify::simplify_graph(&lifted.graph.borrow(), None);
+    let cells =
+        derive_subject_inputcells(&graph, Some(&ann.bookkeeper)).expect("seed cursor input");
+    let start = lifted.graph.borrow().startblock.clone();
+    let pending: Vec<Option<SomeValue>> = cells.into_iter().map(Some).collect();
+    ann.addpendingblock(&lifted.graph, &start, &pending);
+    ann.complete_pending_blocks()
+        .expect("field-borrow caller must annotate");
+    let s_written = lifted.graph.borrow().iterblocks().iter().find_map(|block| {
+        block.borrow().operations.iter().find_map(|op| {
+            if op.opname != "setattr" {
+                return None;
+            }
+            let is_p = match op.args.get(1) {
+                Some(Hlvalue::Constant(c)) => match &c.value {
+                    ConstValue::ByteStr(bytes) => bytes.as_slice() == b"p",
+                    ConstValue::UniStr(s) => s == "p",
+                    _ => false,
+                },
+                _ => false,
+            };
+            if !is_p {
+                return None;
+            }
+            op.args.get(2).map(|value| ann.binding(value))
+        })
+    });
+    let s_written = s_written.unwrap_or_else(|| {
+        let ret = lifted.graph.borrow().getreturnvar();
+        ann.binding(&ret)
+    });
+    assert!(
+        matches!(s_written, SomeValue::Ptr(_)),
+        "written-back cursor.p is SomePtr, got {s_written:?}"
     );
 }
 

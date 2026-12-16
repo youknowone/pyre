@@ -1610,6 +1610,94 @@ impl<'a> Lowering<'a> {
         }
     }
 
+    /// PTRTYPE of a thin `*const T` / `*mut T` whose bits live in a
+    /// Char-varsize word cell (`rffi.py` `CCHARPP` item). Same lltype
+    /// the existing raw-pointer lowering of that place stamps
+    /// (`stamp_raw_u8_ccharp`, `dest_overlay_ptr_lltype`,
+    /// `lltype_for_direct_ptradd_pointer`).
+    fn thin_raw_pointer_place_lltype(
+        &self,
+        ty: &TyRef,
+    ) -> Option<crate::translator::rtyper::lltypesystem::lltype::LowLevelType> {
+        use crate::translator::rtyper::lltypesystem::lltype::GcKind;
+        use crate::translator::rtyper::lltypesystem::rffi::{CCHARP, VOIDP, VOIDPP};
+        if raw_pointer_word_cell_descr(ty, self.llbc, self.gc_struct_ids).is_none() {
+            return None;
+        }
+        if tyref_is_raw_u8_ptr(ty, self.llbc) {
+            return Some((*CCHARP).clone());
+        }
+        if tyref_is_raw_c_void_pp(ty, self.llbc) {
+            return Some((*VOIDPP).clone());
+        }
+        if tyref_is_raw_c_void_ptr(ty, self.llbc) {
+            return Some((*VOIDP).clone());
+        }
+        if let Some(t) = tyref_cell_pointer_lltype(ty, self.llbc) {
+            return Some(t);
+        }
+        if let Some(t) = self.dest_overlay_ptr_lltype(ty, GcKind::Raw) {
+            return Some(t);
+        }
+        let pointee = tyref_peel_one_raw_ptr_through_aliases(ty, self.llbc)
+            .or_else(|| tyref_peel_one_raw_ptr_node(ty, self.llbc))?;
+        let size = json_ty_byte_size(pointee, self.llbc)?;
+        if size <= 0 {
+            return None;
+        }
+        Some(lltype_for_direct_ptradd_pointer(
+            None,
+            &super::item_lltype_for_size(size),
+        ))
+    }
+
+    /// Copy-in of a thin raw pointer into a word cell: `cast_ptr_to_int`
+    /// (`option_rust_vec_store_operand` / `rbuiltin.py`
+    /// `rtype_cast_ptr_to_int`) so the cell holds a Signed word.
+    fn raw_pointer_word_store_operand(
+        &mut self,
+        bb: BlockId,
+        value: Variable,
+        place_ty: &TyRef,
+    ) -> Variable {
+        if self.thin_raw_pointer_place_lltype(place_ty).is_none() {
+            return value;
+        }
+        super::option_rust_vec_store_operand(&mut self.graph, bb, &value)
+    }
+
+    /// Copy-out of a thin raw pointer word: typed `cast_int_to_ptr`
+    /// onto the place's pointer lltype (`lltype.py` `ann_cast_int_to_ptr`,
+    /// the `Some.__pos_0` recast). Other scalar cells keep the loaded word.
+    fn recast_raw_pointer_word_to_place(
+        &mut self,
+        bb: BlockId,
+        loaded: Variable,
+        place_ty: &TyRef,
+    ) -> Variable {
+        let Some(ptr_ty) = self.thin_raw_pointer_place_lltype(place_ty) else {
+            return loaded;
+        };
+        super::emit_dest_typed_cast_int_to_ptr(&mut self.graph, bb, loaded, ptr_ty)
+    }
+
+    fn raw_cell_copy_in_word(
+        &mut self,
+        bb: BlockId,
+        word: Variable,
+        place: Option<&Place>,
+    ) -> Variable {
+        if let Some(place) = place {
+            if self.thin_raw_pointer_place_lltype(&place.ty).is_some() {
+                return self.raw_pointer_word_store_operand(bb, word, &place.ty);
+            }
+            if self.place_is_ref_banked(place) {
+                return self.cast_gc_ref_word_to_int(bb, word);
+            }
+        }
+        word
+    }
+
     pub(in crate::front::mir) fn cell_descr(
         &self,
         local: usize,
@@ -1848,8 +1936,13 @@ impl<'a> Lowering<'a> {
             )));
         };
         let ptr = self.defined_local(mir_bb, local)?;
+        let place_ty = self.mir_local_ty(local);
         let bb = self.emit_bb(mir_bb);
-        let value = if self.local_is_ref_banked(local) {
+        let value = if let Some(ty) = place_ty.as_ref()
+            && self.thin_raw_pointer_place_lltype(ty).is_some()
+        {
+            self.raw_pointer_word_store_operand(bb, value, ty)
+        } else if self.local_is_ref_banked(local) {
             self.cast_gc_ref_word_to_int(bb, value)
         } else {
             value
@@ -1877,10 +1970,15 @@ impl<'a> Lowering<'a> {
             )));
         };
         let ptr = self.defined_local(mir_bb, local)?;
+        let place_ty = self.mir_local_ty(local);
         let bb = self.emit_bb(mir_bb);
         let loaded =
             emit_raw_cell_load(&mut self.graph, bb, ptr, item_ty, itemsize, is_item_signed);
-        if self.local_is_ref_banked(local) {
+        if let Some(ty) = place_ty.as_ref()
+            && self.thin_raw_pointer_place_lltype(ty).is_some()
+        {
+            Ok(self.recast_raw_pointer_word_to_place(bb, loaded, ty))
+        } else if self.local_is_ref_banked(local) {
             Ok(push_cast_int_to_ptr(&mut self.graph, bb, loaded))
         } else {
             Ok(loaded)
@@ -3179,15 +3277,7 @@ impl<'a> Lowering<'a> {
                         "bb{mir_bb}: function-scope raw cell is unbound"
                     )));
                 };
-                let word = if group
-                    .place
-                    .as_ref()
-                    .is_some_and(|place| self.place_is_ref_banked(place))
-                {
-                    self.cast_gc_ref_word_to_int(bb_id, group.word)
-                } else {
-                    group.word
-                };
+                let word = self.raw_cell_copy_in_word(bb_id, group.word, group.place.as_ref());
                 emit_raw_cell_store(
                     &mut self.graph,
                     bb_id,
@@ -3229,15 +3319,7 @@ impl<'a> Lowering<'a> {
                 result: Some(offset.clone()),
                 kind: OpKind::ConstInt(0),
             });
-            let word = if group
-                .place
-                .as_ref()
-                .is_some_and(|place| self.place_is_ref_banked(place))
-            {
-                self.cast_gc_ref_word_to_int(bb_id, group.word)
-            } else {
-                group.word
-            };
+            let word = self.raw_cell_copy_in_word(bb_id, group.word, group.place.as_ref());
             self.graph.block_mut(bb_id).operations.push(SpaceOperation {
                 result: None,
                 kind: OpKind::RawStore {
@@ -4312,19 +4394,27 @@ impl<'a> Lowering<'a> {
                         // A cell local's register is the cell address
                         // (`scoped_alloc`). Writing the payload back into
                         // that register would mix the GC handle with the
-                        // raw pointer.
+                        // raw pointer. The cell holds the word; `emit_cell_load`
+                        // recasts a thin raw pointer on use.
                         if self.is_cell_local(index) {
                             self.emit_cell_store(mir_bb, index, loaded)?;
-                        } else if self.local_is_ref_banked(index) {
-                            let bb_id = self.emit_bb(mir_bb);
-                            let loaded = push_cast_int_to_ptr(&mut self.graph, bb_id, loaded);
-                            self.local_var[index] = Some(LocalValue::One(loaded));
                         } else {
+                            let bb_id = self.emit_bb(mir_bb);
+                            let loaded = self.recast_raw_pointer_word_to_place(bb_id, loaded, &ty);
+                            let loaded = if self.thin_raw_pointer_place_lltype(&ty).is_none()
+                                && self.local_is_ref_banked(index)
+                            {
+                                push_cast_int_to_ptr(&mut self.graph, bb_id, loaded)
+                            } else {
+                                loaded
+                            };
                             self.local_var[index] = Some(LocalValue::One(loaded));
                         }
                     }
                     PlaceKind::Projection(inner, elem) => {
                         let loaded = self.emit_raw_scalar_word_load(mir_bb, reload);
+                        let bb_id = self.emit_bb(mir_bb);
+                        let loaded = self.recast_raw_pointer_word_to_place(bb_id, loaded, &ty);
                         self.emit_projection_write(
                             mir_bb,
                             *inner,
