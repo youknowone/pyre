@@ -15,6 +15,22 @@ pub(in crate::front::mir) const RAW_SCALAR_SPILL_BYTES: usize = 8;
 /// `make_virtual_raw_memory` deletes it in traces. The same TYPE as
 /// `ll_slice_len_slot_new`.
 pub(in crate::front::mir) const RAW_SCALAR_CELL_OWNER: &str = "Array(Char)";
+/// SSA name prefix stamped on a spill-cell pointer and on copy-out
+/// results (`reload_raw_scalar_addresses`). `split_ops_after_raising`
+/// recognizes that trailing bundle as `finally` cleanup
+/// (`rdtoa.strtod` / `FinallyBlock.handle`).
+const RAW_SCALAR_SPILL_VAR: &str = "raw_scalar_spill";
+const RAW_SCALAR_CLEANUP_VAR: &str = "raw_scalar_cleanup";
+
+fn mark_raw_scalar_spill_var(var: &Variable) {
+    let mut tagged = var.clone();
+    tagged.rename(RAW_SCALAR_SPILL_VAR);
+}
+
+fn mark_raw_scalar_cleanup_var(var: &Variable) {
+    let mut tagged = var.clone();
+    tagged.rename(RAW_SCALAR_CLEANUP_VAR);
+}
 
 pub(in crate::front::mir) struct RawScalarBorrowSpill {
     pub(in crate::front::mir) fun_id: u64,
@@ -98,6 +114,7 @@ pub(in crate::front::mir) fn emit_raw_cell_malloc(
             Some(length),
         ),
     });
+    mark_raw_scalar_spill_var(&ptr);
     ptr
 }
 
@@ -3311,6 +3328,7 @@ impl<'a> Lowering<'a> {
                 result: Some(ptr.clone()),
                 kind: OpKind::raw_malloc(RAW_SCALAR_SPILL_OWNER, false, None),
             });
+            mark_raw_scalar_spill_var(&ptr);
             let offset = self
                 .graph
                 .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
@@ -4343,6 +4361,7 @@ impl<'a> Lowering<'a> {
             result: Some(offset.clone()),
             kind: OpKind::ConstInt(0),
         });
+        mark_raw_scalar_cleanup_var(&offset);
         let loaded = self
             .graph
             .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
@@ -4356,6 +4375,7 @@ impl<'a> Lowering<'a> {
                 is_item_signed: reload.is_item_signed,
             },
         });
+        mark_raw_scalar_cleanup_var(&loaded);
         loaded
     }
 
@@ -4363,8 +4383,11 @@ impl<'a> Lowering<'a> {
     /// then free the spill. A field or element projection is written
     /// with `emit_projection_write`. A borrow temporary with more than
     /// one referent is not written back. A shared borrow or a `*const`
-    /// parameter is not written back. Python exceptions ride the success
-    /// edge, which is this block; the unwind edge is dropped.
+    /// parameter is not written back.
+    ///
+    /// Copy-out / free is a `finally` bundle (`rdtoa.strtod`,
+    /// `FinallyBlock.handle`): `split_ops_after_raising` clones the
+    /// tagged trailing ops onto every LastException successor.
     pub(in crate::front::mir) fn reload_raw_scalar_addresses(
         &mut self,
         mir_bb: usize,
@@ -4400,10 +4423,13 @@ impl<'a> Lowering<'a> {
                         } else {
                             let bb_id = self.emit_bb(mir_bb);
                             let loaded = self.recast_raw_pointer_word_to_place(bb_id, loaded, &ty);
+                            mark_raw_scalar_cleanup_var(&loaded);
                             let loaded = if self.thin_raw_pointer_place_lltype(&ty).is_none()
                                 && self.local_is_ref_banked(index)
                             {
-                                push_cast_int_to_ptr(&mut self.graph, bb_id, loaded)
+                                let recast = push_cast_int_to_ptr(&mut self.graph, bb_id, loaded);
+                                mark_raw_scalar_cleanup_var(&recast);
+                                recast
                             } else {
                                 loaded
                             };
@@ -4414,6 +4440,7 @@ impl<'a> Lowering<'a> {
                         let loaded = self.emit_raw_scalar_word_load(mir_bb, reload);
                         let bb_id = self.emit_bb(mir_bb);
                         let loaded = self.recast_raw_pointer_word_to_place(bb_id, loaded, &ty);
+                        mark_raw_scalar_cleanup_var(&loaded);
                         self.emit_projection_write(
                             mir_bb,
                             *inner,

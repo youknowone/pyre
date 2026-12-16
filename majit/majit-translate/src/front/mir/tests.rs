@@ -75429,6 +75429,113 @@ fn mut_raw_pointer_field_borrow_writes_back_the_field() {
     );
 }
 
+/// `f(&mut cursor.p)` then catch: copy-out FieldWrite of `p` and the
+/// cell RawLoad run on both LastException successors (`rdtoa.strtod`
+/// `finally` / `FinallyBlock.handle`).
+#[test]
+fn mut_raw_pointer_field_borrow_cleanup_runs_on_the_exception_edge() {
+    let elem_ty = interior_u8();
+    let ptr_ty = interior_raw_const(elem_ty.clone());
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![cursor_p_decl(ptr_ty.clone())],
+        vec![
+            mut_raw_pointer_field_caller(ptr_ty.clone(), elem_ty.clone()),
+            mut_raw_pointer_advance_fun(ptr_ty.clone(), elem_ty, true),
+            ptr_add_opaque(2, true, ptr_ty),
+        ],
+    );
+    let (mut graph, _) = super::lower_function_with_binding_cache(&llbc, "call_f_field")
+        .expect("lower f(&mut cursor.p)");
+    let dump = dump_graph_ops(&graph);
+    let (call_block, r) = graph
+        .blocks
+        .iter()
+        .enumerate()
+        .find_map(|(bi, block)| {
+            block.operations.iter().find_map(|op| match &op.kind {
+                OpKind::Call { target, .. } if call_target_leaf_starts_with(target, "f") => {
+                    op.result.clone().map(|r| (bi, r))
+                }
+                _ => None,
+            })
+        })
+        .unwrap_or_else(|| panic!("look-inside f Call; ops=\n{dump}"));
+    crate::front::result_exc::catch_and_rewrap(
+        &mut graph,
+        call_block,
+        &r,
+        "<u8,PyError>",
+        &ValueType::Int,
+        None,
+        None,
+    )
+    .unwrap_or_else(|e| panic!("catch-and-rewrap: {e}\n{dump}"));
+    let call = &graph.blocks[call_block];
+    assert!(
+        matches!(
+            call.exitswitch,
+            Some(crate::model::ExitSwitch::LastException)
+        ),
+        "the call is LastException"
+    );
+    let last = call.operations.last().expect("raising call");
+    assert!(
+        matches!(
+            &last.kind,
+            OpKind::Call { target, .. } if call_target_leaf_starts_with(target, "f")
+        ),
+        "the raising call is last: {:?}",
+        last.kind
+    );
+    let last_res = last.result.as_ref().expect("call result");
+    let [normal, exc] = call.exits.as_slice() else {
+        panic!("normal and exception exits");
+    };
+    assert!(
+        exc.last_exception.is_some() && exc.last_exc_value.is_some(),
+        "exception metadata is preserved: {exc:?}"
+    );
+    assert!(
+        !exc.args
+            .iter()
+            .any(|arg| matches!(arg, LinkArg::Value(v) if v == last_res)),
+        "raising result cannot flow into the exception link: {:?}",
+        exc.args
+    );
+    for (label, succ) in [
+        ("normal", &graph.blocks[normal.target.0]),
+        ("exception", &graph.blocks[exc.target.0]),
+    ] {
+        assert!(
+            succ.operations.iter().any(|op| matches!(
+                &op.kind,
+                OpKind::RawLoad {
+                    item_ty: ValueType::Int,
+                    itemsize: 8,
+                    ..
+                }
+            )),
+            "{label} successor reloads the pointer-word cell; ops={:?}",
+            succ.operations
+                .iter()
+                .map(|op| format!("{:?}", op.kind))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            succ.operations.iter().any(|op| matches!(
+                &op.kind,
+                OpKind::FieldWrite { field, .. } if field.name == "p"
+            )),
+            "{label} successor writes cursor.p; ops={:?}",
+            succ.operations
+                .iter()
+                .map(|op| format!("{:?}", op.kind))
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
 /// Caller of `f(&mut cursor.p)` annotates: write-back of the reloaded
 /// word is `SomePtr` (`lltype.py` `ann_cast_int_to_ptr`).
 #[test]

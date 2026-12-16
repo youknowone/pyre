@@ -11282,7 +11282,10 @@ impl<'a> Lowering<'a> {
         }
         self.copy_out_gc_mut_ref(mir_bb, &gc_mut_ref_copies)?;
         // Reload before `edge_args` so the successor sees the word the
-        // callee wrote through the raw out-parameter.
+        // callee wrote through the raw out-parameter. The trailing
+        // copy-out / free is a `finally` bundle: `split_ops_after_raising`
+        // clones it onto every LastException successor (`rdtoa.strtod`,
+        // `FinallyBlock.handle`).
         self.reload_raw_scalar_addresses(mir_bb, &raw_scalar_reloads)?;
         // Narrow a call result whose declared pointee differs from the
         // target class (`recast_result_root`), and `null_mut` / `null`
