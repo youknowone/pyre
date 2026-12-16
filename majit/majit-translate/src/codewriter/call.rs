@@ -3068,6 +3068,16 @@ impl GraphStore {
         StoreCore::canonical_path(self, path)
     }
 
+    /// Re-advise clean `.ullbc` mmap pages via the front-end declaration hook.
+    pub(crate) fn release_clean_mmap_pages(&self) {
+        self.0.release_clean_mmap_pages();
+    }
+
+    /// Drop unbuilt deferred graph builders on all stored slots and declared funcobjs.
+    pub(crate) fn release_unbuilt_builders(&self) {
+        self.0.release_unbuilt_builders();
+    }
+
     /// Stamp `path` as this GraphKey's DISPLAY/harvest representative when
     /// it is a stored spelling (`harvest_registration_path`).
     pub(crate) fn mark_canonical_path(&self, path: &CallPath) {
@@ -3157,8 +3167,13 @@ pub(crate) struct DeclaredFuncObj {
 
 /// The funcobjs the front end has declared, in order. Shared by every copy
 /// of the store, each registering the ones it has not seen yet.
+/// Also holds an optional weak-backed hook to re-advise clean `.ullbc` mmap pages
+/// across major phases.
 #[derive(Clone, Default)]
-pub(crate) struct FuncObjDeclarations(std::rc::Rc<std::cell::RefCell<Vec<DeclaredFuncObj>>>);
+pub(crate) struct FuncObjDeclarations(
+    std::rc::Rc<std::cell::RefCell<Vec<DeclaredFuncObj>>>,
+    std::rc::Rc<std::cell::RefCell<Option<Box<dyn Fn()>>>>,
+);
 
 impl FuncObjDeclarations {
     #[cfg(any(test, feature = "mir-frontend"))]
@@ -3168,6 +3183,24 @@ impl FuncObjDeclarations {
 
     pub(crate) fn get(&self, index: usize) -> Option<DeclaredFuncObj> {
         self.0.borrow().get(index).cloned()
+    }
+
+    #[cfg(any(test, feature = "mir-frontend"))]
+    pub(crate) fn set_release_mmap_hook(&self, hook: impl Fn() + 'static) {
+        *self.1.borrow_mut() = Some(Box::new(hook));
+    }
+
+    pub(crate) fn release_clean_mmap_pages(&self) {
+        if let Some(hook) = self.1.borrow().as_ref() {
+            hook();
+        }
+    }
+
+    pub(crate) fn clear(&self) {
+        for decl in self.0.borrow_mut().drain(..) {
+            decl.graph.release_builder();
+        }
+        *self.1.borrow_mut() = None;
     }
 
     #[cfg(test)]
@@ -3706,6 +3739,20 @@ impl StoreCore {
             "the store switches declarations with some unregistered"
         );
         self.declarations = declarations;
+        self.declared_upto.set(0);
+    }
+
+    pub(crate) fn release_clean_mmap_pages(&self) {
+        self.declarations.release_clean_mmap_pages();
+    }
+
+    pub(crate) fn release_unbuilt_builders(&self) {
+        for slot in self.graphs.borrow().values() {
+            if let Some(source) = &slot.source {
+                source.graph.release_builder();
+            }
+        }
+        self.declarations.clear();
         self.declared_upto.set(0);
     }
 
@@ -10421,6 +10468,18 @@ impl CallControl {
         self.function_graphs.use_declarations(declarations);
     }
 
+    /// Re-advise clean `.ullbc` mmap pages (`MADV_DONTNEED`) between pipeline phases.
+    pub fn release_clean_mmap_pages(&self) {
+        self.function_graphs.release_clean_mmap_pages();
+        crate::trim_host_allocator();
+    }
+
+    /// Drop unbuilt deferred graph builders so frontend crate/LLBC state can be freed
+    /// once all needed bodies have been built.
+    pub fn release_unbuilt_graph_builders(&self) {
+        self.function_graphs.release_unbuilt_builders();
+    }
+
     pub fn register_function_graph(&mut self, path: CallPath, graph: impl Into<GraphSource>) {
         self.insert_function_graph_indexed(path.clone(), graph.into());
         // The deferred `Some([])` marker is resolvable as soon as its
@@ -12524,7 +12583,12 @@ impl CallControl {
             .map(|path| self.function_graphs.canonical_path(path))
             .collect();
         let mut entered: HashSet<CallPath> = todo.iter().cloned().collect();
+        let mut visited = 0usize;
         while let Some(path) = todo.pop() {
+            visited += 1;
+            if visited.is_multiple_of(256) {
+                self.release_clean_mmap_pages();
+            }
             let Some(graph) = self.function_graphs.get(&path) else {
                 continue;
             };
@@ -13025,6 +13089,7 @@ impl CallControl {
                 }
             }
         }
+        self.release_clean_mmap_pages();
     }
 
     fn find_all_graphs_bfs(&mut self, policy: &mut dyn JitPolicy, helper_roots: &[CallPath]) {
@@ -13208,7 +13273,12 @@ impl CallControl {
         // `direct_call` targets as two paths.
         self.annotate_access_directly(&todo);
         prof.mark("    find_all_graphs: annotate_access_directly");
+        let mut popped = 0usize;
         while let Some(path) = todo.pop() {
+            popped += 1;
+            if popped.is_multiple_of(256) {
+                self.release_clean_mmap_pages();
+            }
             // Seeded helper / wrapper spelling of a `specialize:memo`
             // funcobj: drop it from the candidate set rather than
             // `get()`-lifting the original body (`MemoDesc.pycall`).
@@ -13268,6 +13338,16 @@ impl CallControl {
                             crate::decline::record(
                                 BFS_GATE,
                                 "callee-specialize-memo",
+                                format_args!("{callee_path} in {path}"),
+                            );
+                            continue;
+                        }
+                        if let Some(header) = self.function_graphs.funcobj_attrs(&callee_path)
+                            && !policy.look_inside_header(&header)
+                        {
+                            crate::decline::record(
+                                BFS_GATE,
+                                "callee-policy-declined",
                                 format_args!("{callee_path} in {path}"),
                             );
                             continue;
@@ -34719,6 +34799,7 @@ mod tests {
             resolved_path: Some(rordered_inst),
             fun_decl_id: None,
             specialization: GraphSpecialization::Regular,
+            is_closure_body: false,
         });
         assert!(binding.symbolic);
         assert_ne!(binding.addr, 0x9999);
@@ -48433,5 +48514,46 @@ mod tests {
             type_string_generic_args("Foo<fn() -> u8>"),
             vec!["fn() -> u8"]
         );
+    }
+
+    #[test]
+    fn find_all_graphs_declines_dont_look_inside_lazy_callee() {
+        use std::rc::Rc;
+
+        let mut caller = FunctionGraph::new("portal_fn");
+        let block = caller.startblock;
+        caller.push_op_var(
+            block,
+            OpKind::Call {
+                target: CallTarget::function_path(["m", "dont_build"]),
+                args: crate::model::call_args(Vec::new()),
+                result_ty: ValueType::Void,
+            },
+            false,
+        );
+
+        let mut header = FunctionGraph::new("dont_build");
+        header.push_hint("dont_look_inside");
+        let mut policy = crate::policy::DefaultJitPolicy::new();
+        assert!(!policy.look_inside_header(&header));
+
+        let body = header.clone();
+        let lazy = crate::model::LazyGraph::deferred(Rc::new(header), move || Some(body));
+        assert!(!lazy.is_built());
+
+        let mut cc = CallControl::new();
+        let portal = CallPath::from_segments(["m", "portal_fn"]);
+        cc.register_function_graph(portal.clone(), caller);
+        cc.register_function_graph(
+            CallPath::from_segments(["m", "dont_build"]),
+            GraphSource::Lazy {
+                graph: lazy,
+                transform: GraphTransform::default(),
+            },
+        );
+        cc.mark_portal(portal);
+        cc.find_all_graphs(&mut policy);
+
+        assert!(!cc.is_candidate(&CallPath::from_segments(["m", "dont_build"])));
     }
 }

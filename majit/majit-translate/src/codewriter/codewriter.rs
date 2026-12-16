@@ -704,6 +704,12 @@ impl CodeWriter {
         callcontrol.setup_vrefinfo(vrefinfo);
     }
 
+    /// Drop the two-phase annotator/rtyper session once every pending graph
+    /// has been drained into JitCodes.
+    pub fn release_real_rtyper_registry(&self) {
+        *self.real_rtyper_registry.borrow_mut() = None;
+    }
+
     /// Get-or-build the program-wide `CallRegistry` for the
     /// MAJIT_RTYPER dual-gate.  Builds once per CodeWriter run and
     /// caches; subsequent calls reuse the same `Rc`.  The registry
@@ -2254,6 +2260,10 @@ impl CodeWriter {
                     }
                 }
                 spine_b_general_routed += 1;
+                if let Some(registry) = self.real_rtyper_registry.borrow().as_ref() {
+                    let canonical = callcontrol.function_graphs().canonical_path(&path);
+                    registry.two_phase().subjects.remove(&canonical);
+                }
                 continue;
             }
             let Some(graph) = callcontrol
@@ -2305,6 +2315,10 @@ impl CodeWriter {
                 if jd.portal_graph == path {
                     jitcode.set_jitdriver_sd(jd.index);
                 }
+            }
+            if let Some(registry) = self.real_rtyper_registry.borrow().as_ref() {
+                let canonical = callcontrol.function_graphs().canonical_path(&path);
+                registry.two_phase().subjects.remove(&canonical);
             }
         }
         if let Some(registry) = self.real_rtyper_registry.borrow().as_ref() {
