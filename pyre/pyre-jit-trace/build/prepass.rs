@@ -1385,7 +1385,7 @@ fn real_main() {
         majit_ir::descr::reset_field_mint_census();
         // `targetpypystandalone.py jitpolicy`: `return PyPyJitPolicy(pypy_hooks)`.
         let mut jitpolicy = pypyjit_policy::PyPyJitPolicy::new();
-        let pipeline = majit_translate::analyze_multiple_pipeline_from_llbc_with_modules(
+        let mut pipeline = majit_translate::analyze_multiple_pipeline_from_llbc_with_modules(
             &llbc_path_refs,
             &module_path_refs,
             &analyze_config,
@@ -1402,9 +1402,11 @@ fn real_main() {
 
         // Generate tracing code from the canonical graph-first analysis result.
         let code = majit_translate::generate_trace_code_from_pipeline(&pipeline);
+        let code_len = code.len();
         eprintln!("[pyre-jit-trace build.rs] generate_trace_code done");
 
         std::fs::write(format!("{out_dir}/jit_trace_gen.rs"), &code).unwrap();
+        drop(code);
         // Intern keys only. An empty harvest (no interpreter marker today)
         // is an empty table, so every build compiles. Not host-addressed:
         // the `PyType` statics are compiled into the runtime binary.
@@ -1412,28 +1414,55 @@ fn real_main() {
             &pipeline.minted_exception_classes,
         );
         std::fs::write(format!("{out_dir}/minted_exception_classes.rs"), minted_rs).unwrap();
+        let function_count = pipeline.functions.len();
+        if !emit_jit_metadata {
+            drop(std::mem::take(&mut pipeline.functions));
+        }
 
         // RPython runs effectinfo.compute_bitstrings during translation and
         // puts both outputs directly into the translated image: compact
         // bitstrings on each EffectInfo and `ei_index` on each descriptor.
         // Pyre's analyzer is a build-script process, so freeze that same
         // object graph into the serialized image before crossing the process
-        // boundary. Keep the live pipeline untouched: trace-code generation
-        // above consumes its Arc identities, while these clones are solely the
-        // translated constants written below.
+        // boundary. Move owned storage out when `emit_jit_metadata` is off so
+        // peak prepass RSS stays bounded without cloning the whole pipeline.
         eprintln!("[pyre-jit-trace build.rs] freeze clone start");
-        let mut frozen_descrs = pipeline.descrs.clone();
-        let mut frozen_jitcodes: Vec<std::sync::Arc<majit_translate::jitcode::JitCode>> = pipeline
-            .jitcodes
-            .iter()
-            .map(|jitcode| std::sync::Arc::new((**jitcode).clone()))
-            .collect();
+        let mut frozen_paths = vec![None; pipeline.jitcodes.len()];
+        let (mut frozen_descrs, mut frozen_jitcodes, mut frozen_mints) = if emit_jit_metadata {
+            for (path, jitcode) in &pipeline.jitcodes_by_path {
+                frozen_paths[jitcode.index()] = Some(path.clone());
+            }
+            (
+                pipeline.descrs.clone(),
+                pipeline
+                    .jitcodes
+                    .iter()
+                    .map(|jitcode| std::sync::Arc::new((**jitcode).clone()))
+                    .collect::<Vec<_>>(),
+                pipeline.ei_descr_mints.clone(),
+            )
+        } else {
+            for (path, jitcode) in std::mem::take(&mut pipeline.jitcodes_by_path) {
+                frozen_paths[jitcode.index()] = Some(path);
+            }
+            (
+                std::mem::take(&mut pipeline.descrs),
+                std::mem::take(&mut pipeline.jitcodes)
+                    .into_iter()
+                    .map(|jitcode| match std::sync::Arc::try_unwrap(jitcode) {
+                        Ok(owned) => std::sync::Arc::new(owned),
+                        Err(shared) => std::sync::Arc::new((*shared).clone()),
+                    })
+                    .collect::<Vec<_>>(),
+                std::mem::take(&mut pipeline.ei_descr_mints),
+            )
+        };
+        let frozen_jitcode_count = frozen_jitcodes.len();
         eprintln!(
             "[pyre-jit-trace build.rs] freeze clone done: {} descrs {} jitcodes",
             frozen_descrs.len(),
             frozen_jitcodes.len()
         );
-        let mut frozen_mints = pipeline.ei_descr_mints.clone();
         let mut call_descrs: Vec<&mut majit_translate::jitcode::BhCallDescr> = Vec::new();
         for descr in &mut frozen_descrs {
             match descr {
@@ -1497,6 +1526,7 @@ fn real_main() {
             );
             majit_ir::effectinfo::compute_frozen_bitstrings(&mut effect_infos)
         };
+        drop(cached_effect_infos);
         eprintln!("[pyre-jit-trace build.rs] compute_frozen_bitstrings done");
         let serialized_effect_info_ids: Vec<u32> = frozen_layout
             .effect_info_ids
@@ -1667,12 +1697,8 @@ fn real_main() {
         // MetaInterpStaticData jitcodes store — same single-store model as
         // RPython warmspot.py `WarmRunnerDesc.__init__` `self.metainterp_sd.jitcodes =
         // codewriter.make_jitcodes()`.
-        let mut paths = vec![None; frozen_jitcodes.len()];
-        for (path, jitcode) in &pipeline.jitcodes_by_path {
-            paths[jitcode.index()] = Some(path.clone());
-        }
         let alias_groups = if pipeline.jitcode_alias_paths.len() == frozen_jitcodes.len() {
-            pipeline.jitcode_alias_paths.clone()
+            std::mem::take(&mut pipeline.jitcode_alias_paths)
         } else {
             Vec::new()
         };
@@ -1682,15 +1708,20 @@ fn real_main() {
         );
         let (index, jitcodes_bin) = majit_translate::artifacts::JitCodeIndex::encode(
             &frozen_jitcodes,
-            paths,
+            frozen_paths,
             alias_groups,
             reachable,
-            pipeline.inherited_trait_defaults.clone(),
+            std::mem::take(&mut pipeline.inherited_trait_defaults),
         )
         .expect("encode JitCode archive");
+        let jitcodes_bin_len = jitcodes_bin.len();
         let jitcodes_index_bin = bincode::serialize(&index).unwrap();
+        let jitcodes_index_bin_len = jitcodes_index_bin.len();
         std::fs::write(format!("{out_dir}/jitcodes.bin"), &jitcodes_bin).unwrap();
         std::fs::write(format!("{out_dir}/jitcodes_index.bin"), &jitcodes_index_bin).unwrap();
+        drop(jitcodes_bin);
+        drop(jitcodes_index_bin);
+        drop(index);
         // Keep the shell fnaddr beside each dense index.  A translated PyPy
         // binary already owns these JitCode shells as AOT objects; pyre must
         // not deserialize every body merely to build
@@ -1698,8 +1729,9 @@ fn real_main() {
         let indirectcalltargets: Vec<(usize, i64)> = pipeline
             .indirectcalltarget_indices
             .iter()
-            .map(|&index| (index, pipeline.jitcodes[index].fnaddr))
+            .map(|&index| (index, frozen_jitcodes[index].fnaddr))
             .collect();
+        drop(frozen_jitcodes);
         let indirectcalltargets_bin = bincode::serialize(&indirectcalltargets).unwrap();
         std::fs::write(
             format!("{out_dir}/indirectcalltargets.bin"),
@@ -1890,6 +1922,9 @@ fn real_main() {
         .unwrap();
         std::fs::write(format!("{out_dir}/descrs.bin"), &descrs_bin).unwrap();
         std::fs::write(format!("{out_dir}/descrs_index.bin"), &descrs_index_bin).unwrap();
+        drop(descrs_bin);
+        drop(descrs_index_bin);
+        drop(frozen_descrs);
 
         let mut descr_layouts_bin = Vec::new();
         let mut descr_layout_offsets = Vec::with_capacity(canonical_layouts.len() + 1);
@@ -1937,6 +1972,10 @@ fn real_main() {
             &effect_infos_index_bin,
         )
         .unwrap();
+        drop(effect_infos_bin);
+        drop(effect_infos_index_bin);
+        drop(frozen_effect_infos);
+        drop(frozen_slots);
 
         // `MAJIT_MINT_INDEX_CENSUS=1`: how many `fielddescrof` mints resolved a
         // slot for `index_in_parent`, and how many carried out the `0` they were
@@ -2016,6 +2055,14 @@ fn real_main() {
             &ei_descr_lookups_bin,
         )
         .unwrap();
+        drop(ei_descr_mints_bin);
+        drop(ei_descr_mints_index_bin);
+        drop(ei_descr_stamps_bin);
+        drop(ei_descr_stamps_index_bin);
+        drop(ei_descr_lookups_bin);
+        drop(frozen_mints);
+        drop(frozen_stamps);
+        drop(frozen_lookups);
 
         // Analyzer-side descriptor producers run in this build-script process,
         // while the runtime formats the field-position report. Persist the
@@ -2126,13 +2173,13 @@ fn real_main() {
         eprintln!(
             "[pyre-jit-trace build.rs] canonical analysis: {} JIT drivers, {} functions, {} blocks, {} flat ops, {} all_jitcodes ({} bytes bodies + {} bytes index), generated {} bytes",
             pipeline.jit_drivers.len(),
-            pipeline.functions.len(),
+            function_count,
             pipeline.total_blocks,
             pipeline.total_ops,
-            pipeline.jitcodes.len(),
-            jitcodes_bin.len(),
-            jitcodes_index_bin.len(),
-            code.len(),
+            frozen_jitcode_count,
+            jitcodes_bin_len,
+            jitcodes_index_bin_len,
+            code_len,
         );
     };
 

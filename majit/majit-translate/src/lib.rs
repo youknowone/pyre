@@ -590,12 +590,11 @@ fn build_semantic_program_via_active_frontend(
                 eval_override_graphs,
                 repr_transparent,
                 field0_parents,
-                SymbolicTargetDeclIndexes {
-                    by_id: unique_symbolic_target_decls_by_id(&symbolic_decl_rows),
-                    by_path: unique_symbolic_target_decls(symbolic_decl_rows),
+                SymbolicTargetDeclIndexes::from_rows(
+                    symbolic_decl_rows,
                     identity_borrow_adt_paths,
                     fat_layout_adt_paths,
-                },
+                ),
             );
         }
     }
@@ -630,9 +629,12 @@ struct CollectedSymbolicDecl {
 }
 
 struct SymbolicTargetDeclIndexes {
-    /// `(owner_artifact, FunDecl.def_id, decl, FunDecl path)`.
-    by_id: Vec<(String, u64, pipeline::SymbolicTargetDecl, String)>,
-    by_path: Vec<(String, pipeline::SymbolicTargetDecl)>,
+    artifacts: Vec<String>,
+    entries: Vec<(String, pipeline::SymbolicTargetDecl)>,
+    /// `(artifact_idx, FunDecl.def_id, entry_idx)` sorted by `(artifacts[artifact_idx], def_id)`.
+    by_id: Vec<(u16, u64, u32)>,
+    /// `entry_idx` sorted by `entries[entry_idx].0`, keeping unique paths (or unique local).
+    by_path: Vec<u32>,
     /// `name_path()` of every ADT whose `&T` the front end lowers as
     /// identity on T's payload word. Used to rewrite a generic `&TypeVar`
     /// after joining the monomorph's `instance_args`.
@@ -643,20 +645,140 @@ struct SymbolicTargetDeclIndexes {
     fat_layout_adt_paths: std::collections::BTreeSet<String>,
 }
 
-fn lookup_decl_by_id(
-    by_id: &[(String, u64, pipeline::SymbolicTargetDecl, String)],
-    artifact: &str,
-    def_id: u64,
-) -> Option<(String, pipeline::SymbolicTargetDecl)> {
-    by_id
-        .binary_search_by(|(existing_artifact, existing_id, _, _)| {
-            existing_artifact
+impl SymbolicTargetDeclIndexes {
+    #[cfg(test)]
+    fn empty() -> Self {
+        Self {
+            artifacts: Vec::new(),
+            entries: Vec::new(),
+            by_id: Vec::new(),
+            by_path: Vec::new(),
+            identity_borrow_adt_paths: std::collections::BTreeSet::new(),
+            fat_layout_adt_paths: std::collections::BTreeSet::new(),
+        }
+    }
+
+    fn from_rows(
+        mut rows: Vec<CollectedSymbolicDecl>,
+        identity_borrow_adt_paths: std::collections::BTreeSet<String>,
+        fat_layout_adt_paths: std::collections::BTreeSet<String>,
+    ) -> Self {
+        rows.sort_by(|a, b| {
+            a.artifact
+                .cmp(&b.artifact)
+                .then(a.def_id.cmp(&b.def_id))
+                .then(a.path.cmp(&b.path))
+        });
+        rows.dedup_by(|a, b| a.artifact == b.artifact && a.def_id == b.def_id);
+        let mut artifacts: Vec<String> = Vec::new();
+        let mut entries: Vec<(String, pipeline::SymbolicTargetDecl)> =
+            Vec::with_capacity(rows.len());
+        let mut by_id: Vec<(u16, u64, u32)> = Vec::with_capacity(rows.len());
+        let mut path_rows: Vec<(u32, bool)> = Vec::with_capacity(rows.len());
+        for row in rows {
+            let artifact_idx = artifacts
+                .iter()
+                .position(|existing| existing == &row.artifact)
+                .unwrap_or_else(|| {
+                    artifacts.push(row.artifact);
+                    artifacts.len() - 1
+                });
+            let entry_idx = u32::try_from(entries.len()).expect("too many symbolic target decls");
+            entries.push((row.path, row.decl));
+            by_id.push((
+                u16::try_from(artifact_idx).expect("too many LLBC artifacts"),
+                row.def_id,
+                entry_idx,
+            ));
+            path_rows.push((entry_idx, row.is_local));
+        }
+        by_id.sort_by(|a, b| {
+            artifacts[a.0 as usize]
                 .as_str()
-                .cmp(artifact)
-                .then(existing_id.cmp(&def_id))
-        })
-        .ok()
-        .map(|i| (by_id[i].3.clone(), by_id[i].2.clone()))
+                .cmp(artifacts[b.0 as usize].as_str())
+                .then(a.1.cmp(&b.1))
+        });
+        path_rows.sort_by(|a, b| entries[a.0 as usize].0.cmp(&entries[b.0 as usize].0));
+        let mut by_path = Vec::with_capacity(path_rows.len());
+        let mut rest = path_rows.into_iter().peekable();
+        while let Some((idx, is_local)) = rest.next() {
+            let path = entries[idx as usize].0.as_str();
+            let mut group = vec![(idx, is_local)];
+            while rest
+                .peek()
+                .is_some_and(|&(next_idx, _)| entries[next_idx as usize].0.as_str() == path)
+            {
+                group.push(rest.next().expect("peeked"));
+            }
+            if group.len() == 1 {
+                by_path.push(group[0].0);
+                continue;
+            }
+            let mut locals = group.into_iter().filter(|(_, local)| *local);
+            if let Some((local_idx, _)) = locals.next()
+                && locals.next().is_none()
+            {
+                by_path.push(local_idx);
+            }
+        }
+        Self {
+            artifacts,
+            entries,
+            by_id,
+            by_path,
+            identity_borrow_adt_paths,
+            fat_layout_adt_paths,
+        }
+    }
+
+    fn lookup_by_id(
+        &self,
+        artifact: &str,
+        def_id: u64,
+    ) -> Option<(&str, &pipeline::SymbolicTargetDecl)> {
+        self.by_id
+            .binary_search_by(|&(artifact_idx, existing_id, _)| {
+                self.artifacts[artifact_idx as usize]
+                    .as_str()
+                    .cmp(artifact)
+                    .then(existing_id.cmp(&def_id))
+            })
+            .ok()
+            .map(|i| {
+                let entry = &self.entries[self.by_id[i].2 as usize];
+                (entry.0.as_str(), &entry.1)
+            })
+    }
+
+    fn lookup_by_path(&self, path: &str) -> Option<(&str, &pipeline::SymbolicTargetDecl)> {
+        let found: Vec<usize> = match self
+            .by_path
+            .binary_search_by(|&idx| self.entries[idx as usize].0.as_str().cmp(path))
+        {
+            Ok(i) => vec![i],
+            Err(_) => crate::local_crates::local_crate_roots()
+                .iter()
+                .filter_map(|root| {
+                    let candidate = format!("{root}::{path}");
+                    self.by_path
+                        .binary_search_by(|&idx| {
+                            self.entries[idx as usize]
+                                .0
+                                .as_str()
+                                .cmp(candidate.as_str())
+                        })
+                        .ok()
+                })
+                .collect(),
+        };
+        match found.as_slice() {
+            [i] => {
+                let entry = &self.entries[self.by_path[*i] as usize];
+                (entry.0.as_str(), &entry.1).into()
+            }
+            _ => None,
+        }
+    }
 }
 
 fn copy_path_fallback_decl_identity(
@@ -668,28 +790,6 @@ fn copy_path_fallback_decl_identity(
     }
     if identity.owner_module_path.is_none() {
         identity.owner_module_path = decl.owner_module_path.clone();
-    }
-}
-
-fn lookup_decl_by_path(
-    decls: &[(String, pipeline::SymbolicTargetDecl)],
-    path: &str,
-) -> Option<(String, pipeline::SymbolicTargetDecl)> {
-    let found: Vec<usize> = match decls.binary_search_by(|(p, _)| p.as_str().cmp(path)) {
-        Ok(i) => vec![i],
-        Err(_) => crate::local_crates::local_crate_roots()
-            .iter()
-            .filter_map(|root| {
-                let candidate = format!("{root}::{path}");
-                decls
-                    .binary_search_by(|(p, _)| p.as_str().cmp(candidate.as_str()))
-                    .ok()
-            })
-            .collect(),
-    };
-    match found.as_slice() {
-        [i] => Some((decls[*i].0.clone(), decls[*i].1.clone())),
-        _ => None,
     }
 }
 
@@ -741,9 +841,9 @@ fn symbolic_fnaddr_targets_from(
                 .decl
                 .filter(|_| !identity.owner_artifact.is_empty())
             {
-                match lookup_decl_by_id(&decls.by_id, &identity.owner_artifact, def_id) {
+                match decls.lookup_by_id(&identity.owner_artifact, def_id) {
                     Some(hit) => (Some(hit.0), Some(hit.1)),
-                    None => match lookup_decl_by_path(&decls.by_path, path) {
+                    None => match decls.lookup_by_path(path) {
                         Some(hit) => {
                             decl_by_path_fallback = true;
                             (Some(hit.0), Some(hit.1))
@@ -752,7 +852,7 @@ fn symbolic_fnaddr_targets_from(
                     },
                 }
             } else {
-                match lookup_decl_by_path(&decls.by_path, path) {
+                match decls.lookup_by_path(path) {
                     Some(hit) => {
                         decl_by_path_fallback = true;
                         (Some(hit.0), Some(hit.1))
@@ -770,9 +870,9 @@ fn symbolic_fnaddr_targets_from(
             let (decl_path, decl) = match (decl_path, decl) {
                 (Some(decl_path), Some(decl))
                     if !front::mir::graph_is_items_block_base_accessor(path)
-                        && !front::mir::graph_is_items_block_base_accessor(&decl_path) =>
+                        && !front::mir::graph_is_items_block_base_accessor(decl_path) =>
                 {
-                    (Some(decl_path), Some(decl))
+                    (Some(decl_path.to_string()), Some(decl))
                 }
                 _ => {
                     decl_by_path_fallback = false;
@@ -782,13 +882,14 @@ fn symbolic_fnaddr_targets_from(
             // The joined FunDecl is the same graph. Path-fallback must
             // still carry its source file / module (`CallControl.get_jitcode`
             // / `lltype.getfunctionptr`).
-            if decl_by_path_fallback && let Some(decl) = decl.as_ref() {
+            if decl_by_path_fallback && let Some(decl) = decl {
                 copy_path_fallback_decl_identity(&mut identity, decl);
             }
             // FunDecl inputs stay generic (`&Q`). Bound[0, i] indexes the
             // Instantiated `generics.types` list that `instance_args` spells
             // (`substituted_signature` / `instance_args_of_fun_decl`).
-            let decl = decl.map(|mut d| {
+            let decl = decl.map(|orig| {
+                let mut d = orig.clone();
                 specialize_identity_borrow_typevars(
                     &mut d,
                     &identity.instance_args,
@@ -1209,12 +1310,11 @@ mod target_fnaddr_manifest_tests {
 
         let mut collected = Vec::new();
         collect_symbolic_target_decls(&llbc, &mut collected, false);
-        let decls = SymbolicTargetDeclIndexes {
-            by_id: unique_symbolic_target_decls_by_id(&collected),
-            by_path: unique_symbolic_target_decls(collected),
-            identity_borrow_adt_paths: std::collections::BTreeSet::new(),
-            fat_layout_adt_paths: std::collections::BTreeSet::new(),
-        };
+        let decls = SymbolicTargetDeclIndexes::from_rows(
+            collected,
+            std::collections::BTreeSet::new(),
+            std::collections::BTreeSet::new(),
+        );
         let snapshot = call::symbolic_fnaddr_paths_snapshot();
         let wanted = [
             method_path.canonical_key(),
@@ -1330,12 +1430,11 @@ mod target_fnaddr_manifest_tests {
 
         let mut collected = Vec::new();
         collect_symbolic_target_decls(&llbc, &mut collected, false);
-        let decls = SymbolicTargetDeclIndexes {
-            by_id: unique_symbolic_target_decls_by_id(&collected),
-            by_path: unique_symbolic_target_decls(collected),
-            identity_borrow_adt_paths: std::collections::BTreeSet::new(),
-            fat_layout_adt_paths: std::collections::BTreeSet::new(),
-        };
+        let decls = SymbolicTargetDeclIndexes::from_rows(
+            collected,
+            std::collections::BTreeSet::new(),
+            std::collections::BTreeSet::new(),
+        );
         let snapshot = call::symbolic_fnaddr_paths_snapshot();
         let want = "example_runtime::buffer::has_external_buffer_layout";
         let paths: Vec<(i64, String)> = snapshot
@@ -1483,12 +1582,7 @@ mod target_fnaddr_manifest_tests {
                     .any(|want| path == want || path.ends_with(want))
             })
             .collect();
-        let decls = SymbolicTargetDeclIndexes {
-            by_id: Vec::new(),
-            by_path: Vec::new(),
-            identity_borrow_adt_paths: std::collections::BTreeSet::new(),
-            fat_layout_adt_paths: std::collections::BTreeSet::new(),
-        };
+        let decls = SymbolicTargetDeclIndexes::empty();
         let targets = symbolic_fnaddr_targets_from(&paths, &cc, &decls);
         let helper_row = targets
             .iter()
@@ -1573,27 +1667,7 @@ fn inherent_method_decl_path(
     Some(format!("{root}::{owner}::{leaf}"))
 }
 
-#[cfg(feature = "mir-frontend")]
-fn unique_symbolic_target_decls_by_id(
-    rows: &[CollectedSymbolicDecl],
-) -> Vec<(String, u64, pipeline::SymbolicTargetDecl, String)> {
-    let mut keyed: Vec<(String, u64, pipeline::SymbolicTargetDecl, String)> = rows
-        .iter()
-        .map(|row| {
-            (
-                row.artifact.clone(),
-                row.def_id,
-                row.decl.clone(),
-                row.path.clone(),
-            )
-        })
-        .collect();
-    keyed.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.3.cmp(&b.3)));
-    keyed.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
-    keyed
-}
-
-#[cfg(feature = "mir-frontend")]
+#[cfg(all(test, feature = "mir-frontend"))]
 fn unique_symbolic_target_decls(
     rows: Vec<CollectedSymbolicDecl>,
 ) -> Vec<(String, pipeline::SymbolicTargetDecl)> {
@@ -6897,7 +6971,20 @@ fn analyze_pipeline_from_module_paths(
     // `guess_call_kind` / `getcalldescr`).
     apply_harvested_funcobj_hints(&mut call_control, &program.harvested_hints);
     let function_count = program.functions.len();
-    drop(std::mem::take(&mut program.functions));
+    let inherited_trait_defaults = std::mem::take(&mut program.inherited_trait_defaults);
+    drop(trait_concrete_impl_types);
+    drop(trait_method_overrides);
+    drop(leaf_identities);
+    drop(program);
+    drop(canonical_function_alias_source);
+    drop(inherent_method_keys);
+    drop(unique_paths);
+    drop(unique_by_graph_key);
+    drop(struct_layout_variants);
+    drop(default_trait_methods);
+    drop(concrete_impl_counts);
+    drop(repr_transparent);
+    drop(rewritten_origportals);
     prof.mark("  decorator + harvested hints");
 
     // RPython: setup_jitdriver(jitdriver_sd) — register every explicit
@@ -7286,6 +7373,7 @@ fn analyze_pipeline_from_module_paths(
         &call_control,
         &symbolic_target_decl_index,
     );
+    drop(symbolic_target_decl_index);
     pipeline.indirectcalltarget_indices = indirectcalltarget_indices;
     // Mirror of `CallControl::jitcodes` (RPython `call.py self.jitcodes`)
     // captured before `call_control` is dropped. Needed because consumers
@@ -7312,7 +7400,7 @@ fn analyze_pipeline_from_module_paths(
         }
         pipeline.jitcode_alias_paths = alias_groups;
     }
-    pipeline.inherited_trait_defaults = program.inherited_trait_defaults.clone();
+    pipeline.inherited_trait_defaults = inherited_trait_defaults;
     pipeline.insns = insns;
     pipeline.descrs = descrs;
     // Snapshotted in `make_jitcodes` from the assembler's shared `all_liveness`

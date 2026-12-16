@@ -315,7 +315,7 @@ pub enum CallTarget {
         /// the call's concrete generic arguments, matching
         /// `FunctionDesc.cachedgraph`. Transient (`#[serde(skip)]`).
         #[serde(skip, default)]
-        fun_decl_id: Option<CallTargetDecl>,
+        fun_decl_id: Option<std::sync::Arc<CallTargetDecl>>,
         /// Set only on `Result::branch`. Resolved from the two type decls.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         branch_payloads: Option<ResultBranchPayloads>,
@@ -331,7 +331,7 @@ pub enum CallTarget {
         resolved_path: Option<crate::parse::CallPath>,
         /// Exact direct-callee graph instance. See [`Self::Method`].
         #[serde(skip, default)]
-        fun_decl_id: Option<CallTargetDecl>,
+        fun_decl_id: Option<std::sync::Arc<CallTargetDecl>>,
         /// `specialize.py default_specialize` cache key this call names.
         /// `AccessDirect` is `(AccessDirect, None)`; `Regular` is every
         /// other graph. Copied onto [`crate::parse::CallPath`] when the
@@ -562,7 +562,7 @@ impl CallTarget {
         match &mut self {
             CallTarget::Method { fun_decl_id, .. }
             | CallTarget::FunctionPath { fun_decl_id, .. } => {
-                *fun_decl_id = Some(CallTargetDecl { id, identity });
+                *fun_decl_id = Some(std::sync::Arc::new(CallTargetDecl { id, identity }));
             }
             _ => {}
         }
@@ -591,7 +591,7 @@ impl CallTarget {
         match &mut self {
             CallTarget::Method { fun_decl_id, .. }
             | CallTarget::FunctionPath { fun_decl_id, .. } => {
-                *fun_decl_id = Some(CallTargetDecl { id, identity });
+                *fun_decl_id = Some(std::sync::Arc::new(CallTargetDecl { id, identity }));
             }
             _ => {}
         }
