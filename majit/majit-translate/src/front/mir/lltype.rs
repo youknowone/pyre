@@ -743,23 +743,34 @@ pub(in crate::front::mir) fn reconstructed_impl_generics(
     lens: Option<&majit_charon_reader::ImplGenericsLens>,
     llbc: &Llbc,
 ) -> Option<serde_json::Value> {
-    reconstructed_impl_generics_at(subst, const_subst, lens, llbc, 0)
+    let mut stack = Vec::new();
+    reconstructed_impl_generics_at(subst, const_subst, lens, llbc, &mut stack)
+}
+
+/// One predicate already on the resolution stack: trait id and the
+/// substituted type and const arguments (`unify_receiver_ty`).
+struct OpenObligation {
+    trait_id: u64,
+    types: Vec<serde_json::Value>,
+    consts: Vec<serde_json::Value>,
 }
 
 /// `FunctionDesc.specialize` / `cachedgraph`: the copied graph is for
 /// these argument types, so each impl `trait_clauses` entry is a concrete
 /// trait ref in clause order. A missing clause key keeps `trait_refs`.
 /// An unresolved clause is `None` — a `Clause` ref would stay in the copy.
+///
+/// `stack` is the chain of predicates currently being resolved, not a
+/// cache. The same predicate again is a cycle and stays unresolved.
+/// `FunctionDesc.cachedgraph` has no numeric depth cutoff; a concrete
+/// obligation tree is finite, so only a repeated predicate stops the walk.
 fn reconstructed_impl_generics_at(
     subst: &[Option<serde_json::Value>],
     const_subst: &[Option<serde_json::Value>],
     lens: Option<&majit_charon_reader::ImplGenericsLens>,
     llbc: &Llbc,
-    depth: usize,
+    stack: &mut Vec<OpenObligation>,
 ) -> Option<serde_json::Value> {
-    if depth > 8 {
-        return None;
-    }
     let type_n = lens
         .and_then(|lens| lens.types_len)
         .map(|n| n as usize)
@@ -771,7 +782,7 @@ fn reconstructed_impl_generics_at(
     let types = filled_subst(subst, type_n)?;
     let const_generics = filled_subst(const_subst, const_n)?;
     let trait_refs = if let Some(clauses) = lens.and_then(|lens| lens.trait_clauses.as_ref()) {
-        let refs = concrete_clause_refs(clauses, &types, &const_generics, llbc, depth)?;
+        let refs = concrete_clause_refs(clauses, &types, &const_generics, llbc, stack)?;
         if refs.len() != clauses.len() {
             return None;
         }
@@ -798,17 +809,12 @@ fn concrete_clause_refs(
     types: &[serde_json::Value],
     const_generics: &[serde_json::Value],
     llbc: &Llbc,
-    depth: usize,
+    stack: &mut Vec<OpenObligation>,
 ) -> Option<Vec<serde_json::Value>> {
     let mut refs = Vec::with_capacity(clauses.len());
     for clause in clauses {
-        refs.push(concrete_clause_ref(
-            clause,
-            types,
-            const_generics,
-            llbc,
-            depth,
-        )?);
+        let next = concrete_clause_ref(clause, types, const_generics, &refs, llbc, stack)?;
+        refs.push(next);
     }
     Some(refs)
 }
@@ -817,14 +823,17 @@ fn concrete_clause_ref(
     clause: &majit_charon_reader::schema::ImplTraitClause,
     types: &[serde_json::Value],
     const_generics: &[serde_json::Value],
+    earlier: &[serde_json::Value],
     llbc: &Llbc,
-    depth: usize,
+    stack: &mut Vec<OpenObligation>,
 ) -> Option<serde_json::Value> {
-    if clause.has_trait_refs {
-        return None;
-    }
     let trait_id = clause.trait_id?;
     let (arg_types, arg_consts) = substituted_clause_args(clause, types, const_generics, llbc)?;
+    if obligation_on_stack(stack, trait_id, &arg_types, &arg_consts, llbc) {
+        return None;
+    }
+    let nested = substituted_clause_trait_refs(clause, types, const_generics, earlier, llbc)?;
+    let decl_ref = clause_trait_decl_ref(trait_id, &arg_types, &arg_consts, &nested);
     match unique_impl_for_predicate(trait_id, &arg_types, &arg_consts, llbc) {
         ClausePredicateImpls::Several => None,
         ClausePredicateImpls::One {
@@ -832,13 +841,20 @@ fn concrete_clause_ref(
             subst,
             const_subst,
         } => {
+            stack.push(OpenObligation {
+                trait_id,
+                types: arg_types,
+                consts: arg_consts,
+            });
             let impl_generics = reconstructed_impl_generics_at(
                 &subst,
                 &const_subst,
                 llbc.trait_impl_generics(row_index),
                 llbc,
-                depth + 1,
-            )?;
+                stack,
+            );
+            stack.pop();
+            let impl_generics = impl_generics?;
             Some(serde_json::json!({
                 "kind": {
                     "TraitImpl": {
@@ -846,12 +862,10 @@ fn concrete_clause_ref(
                         "generics": impl_generics,
                     }
                 },
-                "trait_decl_ref": clause_trait_decl_ref(trait_id, &arg_types, &arg_consts),
+                "trait_decl_ref": decl_ref,
             }))
         }
-        ClausePredicateImpls::Zero => {
-            builtin_or_auto_clause_ref(trait_id, &arg_types, &arg_consts, llbc)
-        }
+        ClausePredicateImpls::Zero => builtin_or_auto_clause_ref(trait_id, decl_ref, llbc),
     }
 }
 
@@ -859,6 +873,7 @@ fn clause_trait_decl_ref(
     trait_id: u64,
     types: &[serde_json::Value],
     const_generics: &[serde_json::Value],
+    trait_refs: &[serde_json::Value],
 ) -> serde_json::Value {
     serde_json::json!({
         "skip_binder": {
@@ -867,7 +882,7 @@ fn clause_trait_decl_ref(
                 "regions": [],
                 "types": types,
                 "const_generics": const_generics,
-                "trait_refs": []
+                "trait_refs": trait_refs,
             }
         }
     })
@@ -881,8 +896,7 @@ fn clause_trait_decl_ref(
 /// item-less decl has nothing to dispatch.
 fn builtin_or_auto_clause_ref(
     trait_id: u64,
-    arg_types: &[serde_json::Value],
-    arg_consts: &[serde_json::Value],
+    decl_ref: serde_json::Value,
     llbc: &Llbc,
 ) -> Option<serde_json::Value> {
     let decl = llbc.trait_by_id(trait_id)?;
@@ -898,8 +912,32 @@ fn builtin_or_auto_clause_ref(
                 "types": []
             }
         },
-        "trait_decl_ref": clause_trait_decl_ref(trait_id, arg_types, arg_consts),
+        "trait_decl_ref": decl_ref,
     }))
+}
+
+/// `stack` already holds this predicate. Compared by `unify_receiver_ty`
+/// after substitution, the same relation as `types_equal_after_subst`.
+fn obligation_on_stack(
+    stack: &[OpenObligation],
+    trait_id: u64,
+    types: &[serde_json::Value],
+    consts: &[serde_json::Value],
+    llbc: &Llbc,
+) -> bool {
+    let types = types.to_vec();
+    let consts = consts.to_vec();
+    stack.iter().any(|frame| {
+        frame.trait_id == trait_id
+            && unify_generic_type_lists(
+                Some(&frame.types),
+                Some(&types),
+                &mut Vec::new(),
+                &mut Vec::new(),
+                llbc,
+            )
+            && unify_const_generic_lists(Some(&frame.consts), Some(&consts), &mut Vec::new())
+    })
 }
 
 /// Clause arguments with the impl's type and const parameters replaced.
@@ -925,6 +963,37 @@ fn substituted_clause_args(
     crate::front::clause_spec::substitute_type_vars(&mut pred, llbc, types, const_generics);
     let generics = pred.pointer("/skip_binder/generics")?;
     crate::front::clause_spec::concrete_type_args(generics, llbc)
+}
+
+/// Nested `GenericArgs.trait_refs` of a clause, substituted with the
+/// impl's type and const parameters. They live under the same
+/// `skip_binder` as the clause types (`move_under_binder`). A `Clause`
+/// naming an earlier clause of this impl becomes that clause's concrete
+/// ref (`TraitParam::identity_tref_at_depth`: `Bound(2, id)` under the
+/// clause binder plus the nested `PolyTraitRef`). `None` when a nested
+/// ref is still a `Clause` (`concrete_trait_refs_or_empty`).
+fn substituted_clause_trait_refs(
+    clause: &majit_charon_reader::schema::ImplTraitClause,
+    types: &[serde_json::Value],
+    const_generics: &[serde_json::Value],
+    earlier: &[serde_json::Value],
+    llbc: &Llbc,
+) -> Option<Vec<serde_json::Value>> {
+    if clause.trait_refs.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut pred = serde_json::json!({
+        "regions": [],
+        "skip_binder": {
+            "generics": {
+                "trait_refs": clause.trait_refs,
+            }
+        }
+    });
+    crate::front::clause_spec::substitute_type_vars(&mut pred, llbc, types, const_generics);
+    crate::front::clause_spec::substitute_clauses_under(&mut pred, llbc, earlier, 0);
+    let generics = pred.pointer("/skip_binder/generics")?;
+    crate::front::clause_spec::concrete_trait_refs_or_empty(generics, llbc)
 }
 
 /// How many `trait_impls` rows prove one clause predicate.
