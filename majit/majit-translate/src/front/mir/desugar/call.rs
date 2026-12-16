@@ -1166,13 +1166,12 @@ impl<'a> Lowering<'a> {
         // (`raw_scalar_borrow_spills`).
         let spliced_arg_positions = spliced_param_positions(arg_locals.len(), &pair_lens);
         let mut raw_scalar_spills = Vec::new();
-        let pointer_slot_formals = regular_call_substituted_inputs(&call.func, self.llbc);
+        // An all-One specialization keeps every residual cell spill.
+        // Otherwise a local actual keeps its spill only as `One`; a
+        // ScalarAddress / FieldInterior actual already supplies storage
+        // (`rewrite_look_inside_binding_args`).
         for spill in self.raw_scalar_borrow_spills(&call.func, &call_arg_tys, &arg_locals) {
             let keep = if spec_bindings.is_all_one() {
-                true
-            } else if pointer_slot_formals.get(spill.index).is_some_and(|ty| {
-                tyref_mut_raw_pointer_slot_descr(ty, self.llbc, self.gc_struct_ids).is_some()
-            }) {
                 true
             } else if let Some(local) = arg_locals.get(spill.index).copied().flatten() {
                 matches!(

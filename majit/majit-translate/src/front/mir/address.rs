@@ -1597,8 +1597,7 @@ impl<'a> Lowering<'a> {
 
     fn local_decl_is_thin_raw_pointer(&self, local: usize) -> bool {
         self.body.locals.locals.get(local).is_some_and(|decl| {
-            tyref_peel_one_raw_ptr_node(&decl.ty, self.llbc)
-                .is_some_and(|pointee| json_ty_is_statically_sized(pointee, self.llbc))
+            raw_pointer_word_cell_descr(&decl.ty, self.llbc, self.gc_struct_ids).is_some()
         })
     }
 
