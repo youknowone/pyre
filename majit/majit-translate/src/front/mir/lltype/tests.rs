@@ -10231,6 +10231,8 @@ fn production_rdict_alias_instances_keep_distinct_num_live_items() {
     };
     let ident_adt = super::alias_target_adt(ident_body, &llbc).expect("identity Adt");
     let int_adt = super::alias_target_adt(int_body, &llbc).expect("int Adt");
+    let ident_adt = ident_adt.as_ref();
+    let int_adt = int_adt.as_ref();
     let rdict = llbc
         .iter_type_decls()
         .find(|td| td.item_meta.name_path().ends_with("::rordereddict::RDict"))
