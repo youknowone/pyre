@@ -151,7 +151,6 @@ two-phase-annotate-skipped	pyre_interpreter::baseobjspace::_unpackiterable_unkno
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::abstract_isclass_w
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::accumulate_next_w
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::add_internal_exception_note
-two-phase-annotate-skipped	pyre_interpreter::baseobjspace::async_gen_asend_do_send
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::base_exception_add_note
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::buffer_bytes
 two-phase-annotate-skipped	pyre_interpreter::baseobjspace::builtin_iter_override
