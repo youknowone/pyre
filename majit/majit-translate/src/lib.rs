@@ -454,6 +454,7 @@ fn build_semantic_program_via_active_frontend(
             let mut seen_trait_names = std::collections::HashSet::new();
             let mut symbolic_decl_rows: Vec<CollectedSymbolicDecl> = Vec::new();
             let mut identity_borrow_adt_paths = std::collections::BTreeSet::new();
+            let mut fat_layout_adt_paths = std::collections::BTreeSet::new();
             let mut saw_target_declarations = false;
             let gc_struct_ids = declared_gc.gc_struct_ids();
             let field0_parents = declared_gc.field0_parent_ids().clone();
@@ -509,12 +510,14 @@ fn build_semantic_program_via_active_frontend(
                     );
                     saw_target_declarations |= present;
                 }
-                collect_symbolic_target_decls(
+                collect_symbolic_target_decls_with_gc(
                     &llbc,
                     &mut symbolic_decl_rows,
                     use_target_declarations,
+                    &gc_struct_ids,
                 );
                 collect_identity_borrow_adt_paths(&llbc, &mut identity_borrow_adt_paths);
+                collect_fat_layout_adt_paths(&llbc, &gc_struct_ids, &mut fat_layout_adt_paths);
                 // Stub FUNC.RESULT is computed after intern-row harvest
                 // inside `lower_prelinked_crate` so the classifier reads
                 // the same registry ordinary lowering uses.
@@ -591,6 +594,7 @@ fn build_semantic_program_via_active_frontend(
                     by_id: unique_symbolic_target_decls_by_id(&symbolic_decl_rows),
                     by_path: unique_symbolic_target_decls(symbolic_decl_rows),
                     identity_borrow_adt_paths,
+                    fat_layout_adt_paths,
                 },
             );
         }
@@ -633,6 +637,10 @@ struct SymbolicTargetDeclIndexes {
     /// identity on T's payload word. Used to rewrite a generic `&TypeVar`
     /// after joining the monomorph's `instance_args`.
     identity_borrow_adt_paths: std::collections::BTreeSet<String>,
+    /// `name_path()` of every non-GC ADT carrying a fat pointer (`&Wtf8`,
+    /// `&[T]`, `*const dyn Trait`, etc.) so generic `TypeVar` / `&TypeVar`
+    /// formals instantiated with one are rejected as `arg-fat-layout`.
+    fat_layout_adt_paths: std::collections::BTreeSet<String>,
 }
 
 fn lookup_decl_by_id(
@@ -786,6 +794,7 @@ fn symbolic_fnaddr_targets_from(
                     &identity.instance_args,
                     identity.instance_type_argc,
                     &decls.identity_borrow_adt_paths,
+                    &decls.fat_layout_adt_paths,
                 );
                 d
             });
@@ -863,11 +872,22 @@ fn attach_own_layout_sidecar(llbc: &mut majit_charon_reader::Llbc, path: &str) {
     llbc.attach_layout_sidecar(sidecar);
 }
 
-#[cfg(feature = "mir-frontend")]
+#[cfg(all(test, feature = "mir-frontend"))]
 fn collect_symbolic_target_decls(
     llbc: &majit_charon_reader::Llbc,
     out: &mut Vec<CollectedSymbolicDecl>,
     use_target_declarations: bool,
+) {
+    let empty = std::collections::HashSet::new();
+    collect_symbolic_target_decls_with_gc(llbc, out, use_target_declarations, &empty);
+}
+
+#[cfg(feature = "mir-frontend")]
+fn collect_symbolic_target_decls_with_gc(
+    llbc: &majit_charon_reader::Llbc,
+    out: &mut Vec<CollectedSymbolicDecl>,
+    use_target_declarations: bool,
+    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
 ) {
     // rtyper RPythonTyper.getcallable / lltype.getfunctionptr and codewriter
     // CallControl.get_jitcode_calldescr bind the graph's actual callable.
@@ -896,7 +916,7 @@ fn collect_symbolic_target_decls(
             path,
             artifact: llbc.crate_name().to_string(),
             def_id: fd.def_id,
-            decl: symbolic_target_decl_from(fd, llbc, &copy_owners),
+            decl: symbolic_target_decl_from(fd, llbc, &copy_owners, gc_struct_ids),
             is_local: fd.item_meta.is_local,
         });
     }
@@ -1193,6 +1213,7 @@ mod target_fnaddr_manifest_tests {
             by_id: unique_symbolic_target_decls_by_id(&collected),
             by_path: unique_symbolic_target_decls(collected),
             identity_borrow_adt_paths: std::collections::BTreeSet::new(),
+            fat_layout_adt_paths: std::collections::BTreeSet::new(),
         };
         let snapshot = call::symbolic_fnaddr_paths_snapshot();
         let wanted = [
@@ -1313,6 +1334,7 @@ mod target_fnaddr_manifest_tests {
             by_id: unique_symbolic_target_decls_by_id(&collected),
             by_path: unique_symbolic_target_decls(collected),
             identity_borrow_adt_paths: std::collections::BTreeSet::new(),
+            fat_layout_adt_paths: std::collections::BTreeSet::new(),
         };
         let snapshot = call::symbolic_fnaddr_paths_snapshot();
         let want = "example_runtime::buffer::has_external_buffer_layout";
@@ -1465,6 +1487,7 @@ mod target_fnaddr_manifest_tests {
             by_id: Vec::new(),
             by_path: Vec::new(),
             identity_borrow_adt_paths: std::collections::BTreeSet::new(),
+            fat_layout_adt_paths: std::collections::BTreeSet::new(),
         };
         let targets = symbolic_fnaddr_targets_from(&paths, &cc, &decls);
         let helper_row = targets
@@ -1607,6 +1630,7 @@ fn symbolic_target_decl_from(
     fd: &majit_charon_reader::FunDecl,
     llbc: &majit_charon_reader::Llbc,
     copy_owners: &std::collections::BTreeSet<u64>,
+    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
 ) -> pipeline::SymbolicTargetDecl {
     let mut name_rev = fd.item_meta.template_name().rev();
     let _leaf = name_rev.next();
@@ -1621,7 +1645,7 @@ fn symbolic_target_decl_from(
         .iter()
         .enumerate()
         .map(|(i, ty)| {
-            let shape = ty_shape_of(ty, llbc);
+            let shape = ty_shape_of(ty, llbc, gc_struct_ids);
             if tagged.get(i).copied().unwrap_or(false) {
                 wrap_collapsed_raw_ptr_as_tagged_option(shape)
             } else {
@@ -1643,7 +1667,7 @@ fn symbolic_target_decl_from(
         is_unsafe: fd.signature.is_unsafe,
         inputs,
         inputs_copy,
-        output: ty_shape_of(&fd.signature.output, llbc),
+        output: ty_shape_of(&fd.signature.output, llbc, gc_struct_ids),
         impl_self_ty: impl_meta.impl_self_ty,
         impl_trait: impl_meta.impl_trait,
         impl_type_argc: impl_meta.impl_type_argc,
@@ -1863,8 +1887,9 @@ fn wrap_collapsed_raw_ptr_as_tagged_option(shape: pipeline::TyShape) -> pipeline
 fn ty_shape_of(
     ty: &majit_charon_reader::ullbc::TyRef,
     llbc: &majit_charon_reader::Llbc,
+    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
 ) -> pipeline::TyShape {
-    ty_shape_from_json(tyref_json(ty, llbc), llbc, 0)
+    ty_shape_from_json_with_gc(tyref_json(ty, llbc), llbc, 0, gc_struct_ids)
 }
 
 #[cfg(feature = "mir-frontend")]
@@ -1885,6 +1910,17 @@ fn ty_shape_from_json(
     llbc: &majit_charon_reader::Llbc,
     depth: usize,
 ) -> pipeline::TyShape {
+    let empty = std::collections::HashSet::new();
+    ty_shape_from_json_with_gc(value, llbc, depth, &empty)
+}
+
+#[cfg(feature = "mir-frontend")]
+fn ty_shape_from_json_with_gc(
+    value: Option<&serde_json::Value>,
+    llbc: &majit_charon_reader::Llbc,
+    depth: usize,
+    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
+) -> pipeline::TyShape {
     let Some(value) = value else {
         return pipeline::TyShape::Other;
     };
@@ -1898,7 +1934,7 @@ fn ty_shape_from_json(
         return pipeline::TyShape::Other;
     };
     if let Some(id) = obj.get("Deduplicated").and_then(serde_json::Value::as_u64) {
-        return ty_shape_from_json(llbc.dedup_body(id), llbc, depth + 1);
+        return ty_shape_from_json_with_gc(llbc.dedup_body(id), llbc, depth + 1, gc_struct_ids);
     }
     if let Some(arr) = obj
         .get("Value")
@@ -1906,16 +1942,16 @@ fn ty_shape_from_json(
         .and_then(serde_json::Value::as_array)
         && arr.len() == 2
     {
-        return ty_shape_from_json(Some(&arr[1]), llbc, depth + 1);
+        return ty_shape_from_json_with_gc(Some(&arr[1]), llbc, depth + 1, gc_struct_ids);
     }
     if let Some(scalar) = obj.get("Scalar").or_else(|| obj.get("Literal")) {
         return ty_shape_from_scalar(scalar, llbc);
     }
     if let Some(r) = obj.get("Ref") {
-        return ty_shape_from_ref(r, llbc, depth);
+        return ty_shape_from_ref(r, llbc, depth, gc_struct_ids);
     }
     if let Some(rp) = obj.get("RawPtr") {
-        return ty_shape_from_raw_ptr(rp, llbc, depth);
+        return ty_shape_from_raw_ptr(rp, llbc, depth, gc_struct_ids);
     }
     if let Some(items) = obj.get("Tuple").and_then(serde_json::Value::as_array) {
         return if items.is_empty() {
@@ -1924,7 +1960,9 @@ fn ty_shape_from_json(
             pipeline::TyShape::Tuple {
                 elems: items
                     .iter()
-                    .map(|item| ty_shape_from_json(Some(item), llbc, depth + 1))
+                    .map(|item| {
+                        ty_shape_from_json_with_gc(Some(item), llbc, depth + 1, gc_struct_ids)
+                    })
                     .collect(),
             }
         };
@@ -1932,7 +1970,7 @@ fn ty_shape_from_json(
     if let Some(items) = obj.get("Slice").and_then(serde_json::Value::as_array) {
         let elem = items
             .first()
-            .map(|item| ty_shape_from_json(Some(item), llbc, depth + 1))
+            .map(|item| ty_shape_from_json_with_gc(Some(item), llbc, depth + 1, gc_struct_ids))
             .unwrap_or(pipeline::TyShape::Other);
         return pipeline::TyShape::Slice {
             elem: Box::new(elem),
@@ -1941,7 +1979,7 @@ fn ty_shape_from_json(
     if let Some(items) = obj.get("Array").and_then(serde_json::Value::as_array) {
         let elem = items
             .first()
-            .map(|item| ty_shape_from_json(Some(item), llbc, depth + 1))
+            .map(|item| ty_shape_from_json_with_gc(Some(item), llbc, depth + 1, gc_struct_ids))
             .unwrap_or(pipeline::TyShape::Other);
         return pipeline::TyShape::Array {
             elem: Box::new(elem),
@@ -1957,7 +1995,7 @@ fn ty_shape_from_json(
         return ty_shape_from_typevar(var);
     }
     if let Some(adt) = obj.get("Adt").and_then(serde_json::Value::as_object) {
-        return ty_shape_from_adt(adt, llbc, depth);
+        return ty_shape_from_adt(adt, llbc, depth, gc_struct_ids);
     }
     pipeline::TyShape::Other
 }
@@ -2047,6 +2085,7 @@ fn ty_shape_from_ref(
     r: &serde_json::Value,
     llbc: &majit_charon_reader::Llbc,
     depth: usize,
+    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
 ) -> pipeline::TyShape {
     let Some(arr) = r.as_array() else {
         return pipeline::TyShape::Other;
@@ -2061,7 +2100,7 @@ fn ty_shape_from_ref(
     let sized = !json_ty_is_unsized(inner, llbc, depth + 1);
     if sized {
         // One `Ref` peel: `*const T` stays an address (`ty_shape_from_raw_ptr`).
-        let inner_shape = ty_shape_from_json(Some(inner), llbc, depth + 1);
+        let inner_shape = ty_shape_from_json_with_gc(Some(inner), llbc, depth + 1, gc_struct_ids);
         if let Some(path) = identity_borrow_pointee_adt_path(inner, &inner_shape, llbc) {
             return pipeline::TyShape::BorrowedScalarAdt { mutable, path };
         }
@@ -2076,7 +2115,12 @@ fn ty_shape_from_ref(
     pipeline::TyShape::Ref {
         mutable,
         sized: false,
-        pointee: Box::new(ty_shape_from_json(Some(inner), llbc, depth + 1)),
+        pointee: Box::new(ty_shape_from_json_with_gc(
+            Some(inner),
+            llbc,
+            depth + 1,
+            gc_struct_ids,
+        )),
     }
 }
 
@@ -2106,41 +2150,85 @@ fn ty_shape_from_typevar(var: &serde_json::Value) -> pipeline::TyShape {
     pipeline::TyShape::Other
 }
 
+fn is_identity_borrow_primitive_scalar(arg: &str) -> bool {
+    matches!(
+        arg,
+        "i8" | "i16"
+            | "i32"
+            | "i64"
+            | "isize"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "usize"
+            | "bool"
+            | "char"
+    )
+}
+
 /// Rewrite a sized `&TypeVar` / `&mut TypeVar` to [`TyShape::BorrowedScalarAdt`]
-/// when `instance_args[i]` is an identity-lowered ADT. Bound[0, i] is the
-/// Instantiated `generics.types` index (`substituted_signature`).
+/// when `instance_args[i]` is an identity-lowered ADT or primitive scalar,
+/// and mark `TypeVar` / `&TypeVar` formals instantiated with a fat-layout ADT
+/// as `unsized_pointee_field: true` so `ty_has_fat_native_layout` rejects them.
+/// Bound[0, i] is the Instantiated `generics.types` index (`substituted_signature`).
 fn specialize_identity_borrow_typevars(
     decl: &mut pipeline::SymbolicTargetDecl,
     instance_args: &[String],
     instance_type_argc: usize,
     identity_paths: &std::collections::BTreeSet<String>,
+    fat_layout_paths: &std::collections::BTreeSet<String>,
 ) {
-    if identity_paths.is_empty() || instance_type_argc == 0 {
+    if instance_type_argc == 0 {
         return;
     }
     let type_args = &instance_args[..instance_type_argc.min(instance_args.len())];
     for input in &mut decl.inputs {
-        let pipeline::TyShape::Ref {
-            sized: true,
-            mutable,
-            pointee,
-        } = input
-        else {
-            continue;
-        };
-        let pipeline::TyShape::TypeVar { index } = pointee.as_ref() else {
-            continue;
-        };
-        let Some(arg) = type_args.get(*index) else {
-            continue;
-        };
-        let Some(path) = identity_borrow_instance_arg_path(arg, identity_paths) else {
-            continue;
-        };
-        *input = pipeline::TyShape::BorrowedScalarAdt {
-            mutable: *mutable,
-            path,
-        };
+        match input {
+            pipeline::TyShape::Ref {
+                sized: true,
+                mutable,
+                pointee,
+            } => {
+                let pipeline::TyShape::TypeVar { index } = pointee.as_ref() else {
+                    continue;
+                };
+                let Some(arg) = type_args.get(*index) else {
+                    continue;
+                };
+                let path = if is_identity_borrow_primitive_scalar(arg) {
+                    Some(arg.clone())
+                } else {
+                    identity_borrow_instance_arg_path(arg, identity_paths)
+                };
+                if let Some(path) = path {
+                    *input = pipeline::TyShape::BorrowedScalarAdt {
+                        mutable: *mutable,
+                        path,
+                    };
+                } else if let Some(path) = identity_borrow_instance_arg_path(arg, fat_layout_paths)
+                {
+                    **pointee = pipeline::TyShape::Adt {
+                        path,
+                        args: Vec::new(),
+                        unsized_pointee_field: true,
+                    };
+                }
+            }
+            pipeline::TyShape::TypeVar { index } => {
+                let Some(arg) = type_args.get(*index) else {
+                    continue;
+                };
+                if let Some(path) = identity_borrow_instance_arg_path(arg, fat_layout_paths) {
+                    *input = pipeline::TyShape::Adt {
+                        path,
+                        args: Vec::new(),
+                        unsized_pointee_field: true,
+                    };
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -2168,6 +2256,23 @@ fn collect_identity_borrow_adt_paths(
 ) {
     for td in llbc.iter_type_decls() {
         if let Some(path) = identity_borrow_adt_decl_path(td, llbc) {
+            out.insert(path);
+        }
+    }
+}
+
+#[cfg(feature = "mir-frontend")]
+fn collect_fat_layout_adt_paths(
+    llbc: &majit_charon_reader::Llbc,
+    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
+    out: &mut std::collections::BTreeSet<String>,
+) {
+    for td in llbc.iter_type_decls() {
+        let path = td.item_meta.name_path();
+        if front::mir::spelling_path_is_declared_gc(gc_struct_ids, &path) {
+            continue;
+        }
+        if decl_has_unsized_pointee_field(td, llbc, &[]) {
             out.insert(path);
         }
     }
@@ -2267,6 +2372,7 @@ fn ty_shape_from_raw_ptr(
     rp: &serde_json::Value,
     llbc: &majit_charon_reader::Llbc,
     depth: usize,
+    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
 ) -> pipeline::TyShape {
     let Some(arr) = rp.as_array() else {
         return pipeline::TyShape::Other;
@@ -2279,7 +2385,12 @@ fn ty_shape_from_raw_ptr(
         .and_then(serde_json::Value::as_str)
         .is_some_and(|kind| kind.eq_ignore_ascii_case("Mut"));
     let sized = !json_ty_is_unsized(inner, llbc, depth + 1);
-    let pointee = Box::new(ty_shape_from_json(Some(inner), llbc, depth + 1));
+    let pointee = Box::new(ty_shape_from_json_with_gc(
+        Some(inner),
+        llbc,
+        depth + 1,
+        gc_struct_ids,
+    ));
     pipeline::TyShape::RawPtr {
         mutable,
         sized,
@@ -2349,8 +2460,9 @@ fn ty_shape_from_adt(
     adt: &serde_json::Map<String, serde_json::Value>,
     llbc: &majit_charon_reader::Llbc,
     depth: usize,
+    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
 ) -> pipeline::TyShape {
-    let args = adt_type_args(adt, llbc, depth);
+    let args = adt_type_args(adt, llbc, depth, gc_struct_ids);
     match adt.get("builtin").and_then(serde_json::Value::as_str) {
         Some("Tuple") => {
             return if args.is_empty() {
@@ -2383,7 +2495,7 @@ fn ty_shape_from_adt(
         if let Some(td) = llbc.type_by_id(def_id) {
             if let majit_charon_reader::ullbc::TypeDeclKind::Alias(aliased) = &td.kind {
                 let inner = aliased.get("aliased_ty").unwrap_or(aliased);
-                return ty_shape_from_json(Some(inner), llbc, depth + 1);
+                return ty_shape_from_json_with_gc(Some(inner), llbc, depth + 1, gc_struct_ids);
             }
             Some(td.item_meta.name_path())
         } else {
@@ -2398,14 +2510,23 @@ fn ty_shape_from_adt(
     } else {
         None
     };
-    let unsized_pointee_field = match adt.get("id").and_then(serde_json::Value::as_u64) {
-        Some(id) => llbc
-            .type_by_id(id)
-            .is_some_and(|decl| decl_has_unsized_pointee_field(decl, llbc, &args)),
-        None => false,
+    let is_declared_gc = path
+        .as_deref()
+        .is_some_and(|p| front::mir::spelling_path_is_declared_gc(gc_struct_ids, p));
+    let decl_unsized = if is_declared_gc {
+        // Declared `GcType` structs (`malloc_typed` / `malloc_typed_stable`,
+        // e.g. `ExecutionContext`) live in their exact native Rust layout,
+        // never as a 1-word synthetic rtyped GC box.
+        false
+    } else {
+        match adt.get("id").and_then(serde_json::Value::as_u64) {
+            Some(id) => llbc
+                .type_by_id(id)
+                .is_some_and(|decl| decl_has_unsized_pointee_field(decl, llbc, &args)),
+            None => false,
+        }
     };
-    let unsized_pointee_field =
-        unsized_pointee_field || args.iter().any(ty_shape_is_unsized_or_fat_ptr);
+    let unsized_pointee_field = decl_unsized || args.iter().any(ty_shape_is_unsized_or_fat_ptr);
     match path {
         Some(path) => pipeline::TyShape::Adt {
             path,
@@ -2522,7 +2643,8 @@ fn json_value_is_fat_ptr(
     if !adt_is_pointer_wrapper(adt, llbc) {
         return false;
     }
-    adt_type_args(adt, llbc, depth)
+    let empty = std::collections::HashSet::new();
+    adt_type_args(adt, llbc, depth, &empty)
         .iter()
         .any(ty_shape_is_unsized_or_fat_ptr)
 }
@@ -2648,14 +2770,16 @@ fn json_field_carries_fat_layout(
         return false;
     };
     if adt_is_pointer_wrapper(adt, llbc) {
-        return adt_type_args(adt, llbc, depth)
+        let empty = std::collections::HashSet::new();
+        return adt_type_args(adt, llbc, depth, &empty)
             .iter()
             .any(ty_shape_is_unsized_or_fat_ptr);
     }
     if let Some(id) = adt.get("id").and_then(serde_json::Value::as_u64)
         && let Some(nested) = llbc.type_by_id(id)
     {
-        let nested_args = adt_type_args(adt, llbc, depth);
+        let empty = std::collections::HashSet::new();
+        let nested_args = adt_type_args(adt, llbc, depth, &empty);
         if nested_args.iter().any(ty_shape_carries_fat_by_value)
             || nested_args.iter().any(ty_shape_is_unsized_or_fat_ptr)
         {
@@ -2671,11 +2795,12 @@ fn adt_type_args(
     adt: &serde_json::Map<String, serde_json::Value>,
     llbc: &majit_charon_reader::Llbc,
     depth: usize,
+    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
 ) -> Vec<pipeline::TyShape> {
     let map_types = |types: &[serde_json::Value]| {
         types
             .iter()
-            .map(|ty| ty_shape_from_json(Some(ty), llbc, depth + 1))
+            .map(|ty| ty_shape_from_json_with_gc(Some(ty), llbc, depth + 1, gc_struct_ids))
             .collect()
     };
     if let Some(types) = adt
@@ -3311,6 +3436,46 @@ mod ty_shape_tests {
     }
 
     #[test]
+    fn ty_shape_declared_gc_struct_is_exempt_from_unsized_pointee_field() {
+        let llbc = llbc_from_json(json!({
+            "charon_version": "t",
+            "has_errors": false,
+            "translated": {
+                "crate_name": "fixture",
+                "fun_decls": [],
+                "type_decls": [
+                    named_struct_decl(0, &["fixture", "HolderDyn"], vec![
+                        struct_field(json!({"RawPtr": [{"DynTrait": {}}, "Mut"]}))
+                    ], json!("None"))
+                ]
+            }
+        }));
+        let ty_node = json!({"Adt": {"id": 0}});
+        let plain_bit = match ty_shape_from_json(Some(&ty_node), &llbc, 0) {
+            TyShape::Adt {
+                unsized_pointee_field,
+                ..
+            } => unsized_pointee_field,
+            other => panic!("expected Adt, got {other:?}"),
+        };
+        assert!(plain_bit, "non-GC ADT with *mut dyn Trait field is fat");
+
+        let mut gc_struct_ids = std::collections::HashSet::new();
+        gc_struct_ids.insert(majit_ir::descr::StructId::from_canonical(
+            "fixture::HolderDyn",
+        ));
+        let gc_bit =
+            match super::ty_shape_from_json_with_gc(Some(&ty_node), &llbc, 0, &gc_struct_ids) {
+                TyShape::Adt {
+                    unsized_pointee_field,
+                    ..
+                } => unsized_pointee_field,
+                other => panic!("expected Adt, got {other:?}"),
+            };
+        assert!(!gc_bit, "declared GcType ADT lives in native layout");
+    }
+
+    #[test]
     fn ty_shape_from_json_records_typevar_index() {
         assert!(matches!(
             shape_of(json!({"TypeVar": {"Bound": [0, 3]}})),
@@ -3379,8 +3544,15 @@ mod ty_shape_tests {
             "fixture::ObjectKey",
         ]
         .map(str::to_string);
+        let empty_fat = std::collections::BTreeSet::new();
         let mut decl = decl_with_q();
-        super::specialize_identity_borrow_typevars(&mut decl, &instance_args, 4, &paths);
+        super::specialize_identity_borrow_typevars(
+            &mut decl,
+            &instance_args,
+            4,
+            &paths,
+            &empty_fat,
+        );
         assert!(
             matches!(
                 &decl.inputs[0],
@@ -3399,7 +3571,7 @@ mod ty_shape_tests {
         ]
         .map(str::to_string);
         let mut decl = decl_with_q();
-        super::specialize_identity_borrow_typevars(&mut decl, &str_args, 4, &paths);
+        super::specialize_identity_borrow_typevars(&mut decl, &str_args, 4, &paths, &empty_fat);
         assert!(
             matches!(
                 &decl.inputs[0],
@@ -3411,6 +3583,74 @@ mod ty_shape_tests {
             ),
             "Q is not identity-lowered: {:?}",
             decl.inputs[0]
+        );
+
+        let prim_args = [
+            "i64",
+            "*mut pyre_object::pyobject::PyObject",
+            "core::hash::BuildHasherDefault<pyre_object::dictmultiobject::IntKeyHasher>",
+            "i64",
+        ]
+        .map(str::to_string);
+        let empty_paths = std::collections::BTreeSet::new();
+        let mut prim_decl = decl_with_q();
+        super::specialize_identity_borrow_typevars(
+            &mut prim_decl,
+            &prim_args,
+            4,
+            &empty_paths,
+            &empty_fat,
+        );
+        assert!(
+            matches!(
+                &prim_decl.inputs[0],
+                TyShape::BorrowedScalarAdt { mutable: false, path }
+                    if path == "i64"
+            ),
+            "primitive scalar &TypeVar must specialize: {:?}",
+            prim_decl.inputs[0]
+        );
+
+        let mut fat_paths = std::collections::BTreeSet::new();
+        fat_paths.insert("pyre_object::celldict::Wtf8Chars".into());
+        let wtf8_args = [
+            "pyre_object::celldict::StrKey",
+            "*mut pyre_object::pyobject::PyObject",
+            "core::hash::BuildHasherDefault<pyre_object::dictmultiobject::StrKeyHasher>",
+            "pyre_object::celldict::Wtf8Chars",
+        ]
+        .map(str::to_string);
+        let mut fat_ref_decl = decl_with_q();
+        super::specialize_identity_borrow_typevars(
+            &mut fat_ref_decl,
+            &wtf8_args,
+            4,
+            &empty_paths,
+            &fat_paths,
+        );
+        assert!(
+            matches!(
+                &fat_ref_decl.inputs[0],
+                TyShape::Ref {
+                    sized: true,
+                    pointee,
+                    ..
+                } if matches!(
+                    pointee.as_ref(),
+                    TyShape::Adt {
+                        path,
+                        unsized_pointee_field: true,
+                        ..
+                    } if path == "pyre_object::celldict::Wtf8Chars"
+                )
+            ),
+            "fat-layout &TypeVar must specialize to unsized_pointee_field=true: {:?}",
+            fat_ref_decl.inputs[0]
+        );
+        assert!(
+            crate::codewriter::fnaddr_publication::ty_has_fat_native_layout(
+                &fat_ref_decl.inputs[0]
+            )
         );
     }
 

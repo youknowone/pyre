@@ -13703,12 +13703,34 @@ mod tests {
                 args,
                 result,
             } => {
-                assert_eq!(opname, "residual_call_r_r");
-                assert!(
-                    matches!(args[0], Operand::ConstInt(97)),
-                    "binary_slice_fn pool index, got {:?}",
-                    args[0]
-                );
+                pyre_jit_trace::state::ensure_finish_setup();
+                let body_is_bound = pyre_jit_trace::jitcode_runtime::pathed_runtime_jitcode_cached(
+                    super::inline_call_targets::BINARY_SLICE_VALUES,
+                )
+                .is_some_and(|jitcode| {
+                    jitcode.startpoints.is_some()
+                        && jitcode.reachable_symbolic_residuals().targets.is_empty()
+                        && jitcode.fnaddr != 0
+                        && !majit_jitcode::codewriter::call::is_symbolic_fnaddr(jitcode.fnaddr)
+                });
+                if body_is_bound {
+                    assert_eq!(opname, "inline_call_r_r");
+                    assert!(
+                        matches!(
+                            args[0],
+                            Operand::Descr(ref descr) if matches!(&**descr, DescrOperand::JitCode(_))
+                        ),
+                        "binary_slice inline target, got {:?}",
+                        args[0]
+                    );
+                } else {
+                    assert_eq!(opname, "residual_call_r_r");
+                    assert!(
+                        matches!(args[0], Operand::ConstInt(97)),
+                        "binary_slice_fn pool index, got {:?}",
+                        args[0]
+                    );
+                }
                 match &args[1] {
                     Operand::ListOfKind(list) => {
                         assert_eq!(list.kind, Kind::Ref);

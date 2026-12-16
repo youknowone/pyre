@@ -28,6 +28,7 @@ fn session_roots_cover_nested_attempts_and_vec_frame_retirement() {
     let parent = |word: usize| InlineParentFrame {
         jitcode_index: 0,
         call_jitcode_pc: None,
+        helper_entry_call_pc: None,
         resume_pc: None,
         call_stack_overrides: vec![(0, word as pyre_object::PyObjectRef)],
         blackhole: Some(InlineParentBlackhole {
@@ -134,6 +135,7 @@ fn operator_tail_caller_is_read_from_the_rooted_session_after_return() {
     let parent = |word: usize| InlineParentFrame {
         jitcode_index: 0,
         call_jitcode_pc: None,
+        helper_entry_call_pc: None,
         resume_pc: None,
         call_stack_overrides: vec![(0, word as pyre_object::PyObjectRef)],
         blackhole: Some(InlineParentBlackhole {
@@ -860,6 +862,7 @@ fn dummy_foriter_caller_parent() -> InlineParentFrame {
     InlineParentFrame {
         jitcode_index: 0xF0_11_E5,
         call_jitcode_pc: Some(4),
+        helper_entry_call_pc: None,
         resume_pc: Some(8),
         call_stack_overrides: Vec::new(),
         blackhole: None,
@@ -1093,6 +1096,7 @@ fn dummy_operator_tail_caller() -> InlineParentFrame {
     InlineParentFrame {
         jitcode_index: 0,
         call_jitcode_pc: None,
+        helper_entry_call_pc: None,
         resume_pc: None,
         call_stack_overrides: Vec::new(),
         blackhole: None,
@@ -1118,6 +1122,7 @@ fn constructor_assembler_caller_frame(jitcode_index: u32) -> InlineParentFrame {
     InlineParentFrame {
         jitcode_index,
         call_jitcode_pc: None,
+        helper_entry_call_pc: None,
         resume_pc: None,
         call_stack_overrides: Vec::new(),
         blackhole: None,
@@ -1263,6 +1268,7 @@ fn operator_tail_exception_snapshot_keeps_the_residual_answer() {
     use crate::operator_continuation::{OperatorTail, after_call_pc, jitcode_index};
     use majit_metainterp::recorder::SnapshotTagged;
 
+    let _test_gil = crate::TestGilGuard::acquire();
     let caller_index = test_outer_resume_jitcode_index();
     for (tail, ty) in [
         (OperatorTail::Len, Type::Ref),
@@ -3345,31 +3351,20 @@ fn helper_resume_skips_blockers_of_a_natively_called_inline_callee() {
     ));
 }
 
-/// A callable `inline_call_*` wrapper is native in the blackhole
-/// (`bhimpl_inline_call_*`) and still entered by the walker
-/// (`pyjitpl.py` `MIFrame.setup`). An unpublished callee behind that
-/// wrapper that reaches `abort` is a walk blocker, not a resume blocker
-/// of the wrapper's own body.
+/// A callable `inline_call_*` callee is executed natively by the
+/// blackhole (`bhimpl_inline_call_*`), so blockers inside that callee's
+/// body do not block blackhole completion of the caller section. The
+/// walker preserves this invariant dynamically in `run_inline_call_subwalk`
+/// via [`numbered_helper_callee_must_residualize`], so up-front
+/// may-force admission still admits a helper section whose remaining body
+/// calls such a callable callee.
 #[test]
-fn walk_reaches_unpublished_blocker_behind_a_callable_inline_callee() {
-    fn install_inline_helper(name: &str, descr: u16) -> usize {
-        let mut code = inline_call_with_descr(descr);
-        code.extend(void_return());
-        let runtime_jc = majit_metainterp::jitcode::JitCode::new(name);
-        runtime_jc.set_body(majit_jitcode::jitcode::JitCodeBody {
-            code,
-            startpoints: Some([0_usize, 4].into_iter().collect()),
-            ..Default::default()
-        });
-        let payload = std::sync::Arc::new(crate::PyJitCode::from_core_degenerate(
-            std::sync::Arc::new(runtime_jc),
-            std::ptr::null(),
-            false,
-        ));
-        crate::state::install_codeless_jitcode(payload) as usize
-    }
+fn residual_call_refused_up_front_admits_may_force_when_callable_inline_callee_reaches_blocker() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    let _ = test_outer_resume_jitcode_index();
+    let python_index = install_python_resume_jitcode();
 
-    fn first_callable_wrapper_descr() -> Option<u16> {
+    fn first_callable_blocker_descr() -> Option<u16> {
         let descrs = crate::jitcode_runtime::descr_ref_table();
         for slot in 0..descrs.len().min(u16::MAX as usize + 1) {
             let Some(index) = descrs
@@ -3381,76 +3376,134 @@ fn walk_reaches_unpublished_blocker_behind_a_callable_inline_callee() {
             let Some(jc) = crate::jitcode_runtime::get_jitcode_ref_by_index(index) else {
                 continue;
             };
-            if !majit_jitcode::codewriter::call::is_callable_fnaddr(jc.fnaddr) {
-                continue;
-            }
-            if super::inline_call::helper_walk_reaches_unpublished_blocker(
-                index,
-                0,
-                &mut Vec::new(),
-            ) {
+            if majit_jitcode::codewriter::call::is_callable_fnaddr(jc.fnaddr)
+                && super::inline_call::helper_resume_reaches_blocker(index, 0, None)
+            {
                 return Some(slot as u16);
             }
         }
         None
     }
 
-    let native = first_callable_wrapper_descr()
-        .expect("a JitCode descr whose callable callee reaches an unpublished inline blocker");
-    let wrapper = install_inline_helper(
-        "walk_reaches_unpublished_blocker_behind_a_callable_inline_callee",
-        native,
+    let native_blocker_descr = first_callable_blocker_descr()
+        .expect("a callable JitCode descr whose own body reaches a resume blocker");
+    let live_off = crate::state::intern_liveness(&[], &[], &[]).expect("live window");
+    let live = crate::state::op_live();
+    let mut code = vec![live, (live_off & 0xff) as u8, (live_off >> 8) as u8];
+    let inline_pc = code.len();
+    code.extend(inline_call_with_descr(native_blocker_descr));
+    let ret_pc = code.len();
+    code.extend(void_return());
+    let runtime_jc = majit_metainterp::jitcode::JitCode::new(
+        "admits_may_force_when_callable_inline_callee_reaches_blocker",
     );
+    runtime_jc.set_body(majit_jitcode::jitcode::JitCodeBody {
+        code,
+        startpoints: Some([0_usize, inline_pc, ret_pc].into_iter().collect()),
+        ..Default::default()
+    });
+    let payload = std::sync::Arc::new(crate::PyJitCode::from_core_degenerate(
+        std::sync::Arc::new(runtime_jc),
+        std::ptr::null(),
+        false,
+    ));
+    let wrapper_index = crate::state::install_codeless_jitcode(payload) as u32;
     assert!(
-        !super::inline_call::helper_resume_reaches_blocker(wrapper, 0, None),
-        "a natively called inline callee contributes no body blockers"
+        !super::inline_call::helper_resume_reaches_blocker(wrapper_index as usize, 0, None),
+        "a natively called inline callee contributes no body blockers to its caller section"
     );
-    assert!(
-        super::inline_call::helper_walk_reaches_unpublished_blocker(wrapper, 0, &mut Vec::new()),
-        "the walker still enters the callable callee and reaches the unpublished blocker"
+
+    let session = std::cell::RefCell::new(WalkSession::default());
+    session
+        .borrow_mut()
+        .framestack
+        .push(numbered_helper_level(vec![numbered_helper_parent(
+            python_index,
+            0,
+        )]));
+    let admitted =
+        residual_call_refused_up_front_numbered_may_force(&session, wrapper_index, 0, None, &[]);
+    assert_eq!(
+        admitted, None,
+        "may-force admission must not refuse a section merely because a callable callee has body blockers: {admitted:?}"
     );
 }
 
-/// A scan of a JitCode that started at a later resume pc does not cover
-/// the prefix before that pc, so a re-entry at pc 0 must be scanned.
+/// [`numbered_helper_callee_must_residualize`] triggers only when the
+/// numbered helper chain already has an unrewindable effect and the callee
+/// has a callable `fnaddr` whose own body reaches a resume blocker. Clean
+/// callable callees keep inlining even after an effect.
 #[test]
-fn walk_rescans_a_jitcode_reentered_at_a_lower_pc() {
-    fn first_callable_wrapper_index() -> Option<usize> {
-        let descrs = crate::jitcode_runtime::descr_ref_table();
-        for slot in 0..descrs.len().min(u16::MAX as usize + 1) {
-            let Some(index) = descrs
-                .at(slot)
-                .and_then(|descr| descr.as_jitcode_descr().map(|jc| jc.jitcode_index()))
-            else {
-                continue;
-            };
-            let Some(jc) = crate::jitcode_runtime::get_jitcode_ref_by_index(index) else {
-                continue;
-            };
-            if !majit_jitcode::codewriter::call::is_callable_fnaddr(jc.fnaddr) {
-                continue;
-            }
-            if super::inline_call::helper_walk_reaches_unpublished_blocker(
-                index,
-                0,
-                &mut Vec::new(),
-            ) {
-                return Some(index);
-            }
-        }
-        None
-    }
+fn numbered_helper_callee_must_residualize_gates_on_chain_effect_and_blocker() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    fbw_store_journal_reset();
+    let python_index = install_python_resume_jitcode();
 
-    let index = first_callable_wrapper_index()
-        .expect("a JitCode descr whose callable callee reaches an unpublished inline blocker");
+    let mut callable_blocker = None;
+    let mut callable_clean = None;
+    let mut unpublished_blocker = None;
+    let descrs = crate::jitcode_runtime::descr_ref_table();
+    for slot in 0..descrs.len().min(u16::MAX as usize + 1) {
+        let Some(index) = descrs
+            .at(slot)
+            .and_then(|descr| descr.as_jitcode_descr().map(|jc| jc.jitcode_index()))
+        else {
+            continue;
+        };
+        if crate::jitcode_runtime::operation_error_attach_tb_access_directly_jitcode_index()
+            == Some(index)
+        {
+            continue;
+        }
+        let Some(jc) = crate::jitcode_runtime::get_jitcode_ref_by_index(index) else {
+            continue;
+        };
+        let is_callable = majit_jitcode::codewriter::call::is_callable_fnaddr(jc.fnaddr);
+        let reaches_blocker = super::inline_call::helper_resume_reaches_blocker(index, 0, None);
+        if is_callable && reaches_blocker && callable_blocker.is_none() {
+            callable_blocker = Some(index);
+        } else if is_callable && !reaches_blocker && callable_clean.is_none() {
+            callable_clean = Some(index);
+        } else if !is_callable && reaches_blocker && unpublished_blocker.is_none() {
+            unpublished_blocker = Some(index);
+        }
+        if callable_blocker.is_some() && callable_clean.is_some() && unpublished_blocker.is_some() {
+            break;
+        }
+    }
+    let callable_blocker = callable_blocker.expect("callable blocker callee");
+    let callable_clean = callable_clean.expect("callable clean callee");
+    let unpublished_blocker = unpublished_blocker.expect("unpublished blocker callee");
+
+    let mut session = WalkSession::default();
     assert!(
-        super::inline_call::helper_walk_reaches_unpublished_blocker(
-            index,
-            0,
-            &mut vec![(index, 1)]
-        ),
-        "an earlier scan of the same JitCode from a later pc does not cover pc 0"
+        !super::inline_call::numbered_helper_callee_must_residualize(&session, callable_blocker),
+        "must not residualize outside a numbered helper chain"
     );
+
+    let mut level = numbered_helper_level(vec![numbered_helper_parent(python_index, 0)]);
+    level.entry_heap_writing_effects = fbw_heap_writing_effect_count();
+    session.framestack.push(level);
+    assert_eq!(session.helper_chain(), HelperChain::Numbered);
+    assert!(
+        !super::inline_call::numbered_helper_callee_must_residualize(&session, callable_blocker),
+        "must not residualize before any unrewindable effect executes"
+    );
+
+    fbw_bump_heap_writing_effect("test");
+    assert!(
+        super::inline_call::numbered_helper_callee_must_residualize(&session, callable_blocker),
+        "must residualize a callable blocker callee once the numbered chain has an effect"
+    );
+    assert!(
+        !super::inline_call::numbered_helper_callee_must_residualize(&session, callable_clean),
+        "clean callable callees keep inlining even after an effect"
+    );
+    assert!(
+        !super::inline_call::numbered_helper_callee_must_residualize(&session, unpublished_blocker),
+        "unpublished callees have no native fnaddr to residualize"
+    );
+    fbw_store_journal_reset();
 }
 
 /// Helper levels numbered for `list(iterable)`'s type call.
@@ -5641,6 +5694,7 @@ fn async_force_result_slot_skips_only_guard_not_forced_ref_residual() {
 
 #[test]
 fn after_residual_guard_uses_adjacent_trailing_live() {
+    let _test_gil = crate::TestGilGuard::acquire();
     let int_add = *insns_opname_to_byte()
         .get("int_add/ii>i")
         .expect("int_add/ii>i must be in the insns table");
@@ -5931,6 +5985,7 @@ fn snapshot_keeps_live_inputarg_when_its_color_reuses_a_local_slot() {
     use crate::state::PyreSym;
     use majit_ir::Value;
 
+    let _test_gil = crate::TestGilGuard::acquire();
     let live = crate::state::op_live();
     let offset = crate::state::intern_liveness(&[], &[0], &[]).unwrap();
     let mut code = vec![live];
@@ -6521,6 +6576,7 @@ fn portal_may_force_records_the_callee_execution_context() {
         vec![InlineParentFrame {
             jitcode_index: jitcode_index as u32,
             call_jitcode_pc: None,
+            helper_entry_call_pc: None,
             resume_pc: None,
             call_stack_overrides: Vec::new(),
             blackhole: None,
@@ -6846,6 +6902,7 @@ fn loop_callee_portal_call_assembler_guard_not_forced_snapshot_carries_send_ex_t
         vec![InlineParentFrame {
             jitcode_index: jitcode_index as u32,
             call_jitcode_pc: None,
+            helper_entry_call_pc: None,
             resume_pc: None,
             call_stack_overrides: Vec::new(),
             blackhole: None,
@@ -7405,6 +7462,7 @@ fn enter_inline_converted_call_trace_caller<'a>(
         vec![InlineParentFrame {
             jitcode_index,
             call_jitcode_pc: None,
+            helper_entry_call_pc: None,
             resume_pc: Some(0),
             call_stack_overrides: Vec::new(),
             blackhole: None,
@@ -7842,6 +7900,55 @@ fn callee_prologue_trace_too_long_aborts_at_call_entry() {
             );
             assert_eq!(innermost.1, 0, "innermost pc is the CALL entry: {frames:?}");
         }
+        reset_single_frame_blackhole();
+        fbw_store_journal_reset();
+    });
+}
+
+/// When `call_trace` runs with already-applied effects in the trace, it takes
+/// `KeepExecuting` into nested `inline_call gettrace` under `trace_limit=0`.
+/// Preserving `HelperReturn::CalleePrologue` into nested helper descents
+/// prevents `gettrace` or `call_trace` from latching as a blackhole frame.
+#[test]
+fn callee_prologue_nested_gettrace_with_effects_does_not_latch() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    let (call_trace_idx, _arg_classes, _result_type, _generated) = call_trace_generated_layout();
+    let call_trace_name = crate::jitcode_runtime::get_jitcode_by_index(call_trace_idx)
+        .expect("call_trace jitcode must load")
+        .name
+        .clone();
+    with_unarmed_call_trace_walk(|wc, callee_ec, callee_frame, ec, frame_ptr, session| {
+        let (_caller_index, _inline) = enter_inline_converted_call_trace_caller(session, frame_ptr);
+        wc.fbw_mode.inline_subwalk = true;
+        wc.trace_ctx.clear_merge_points();
+        wc.trace_ctx.set_trace_limit(0);
+        fbw_store_journal_reset();
+        reset_single_frame_blackhole();
+        fbw_bump_executed_effect("callee-prologue-nested-gettrace-test");
+        assert!(fbw_executed_effect_count() > 0);
+        let result = super::inline_call::walker_inline_execute_frame_call_trace(
+            wc,
+            0,
+            callee_ec,
+            callee_frame,
+            ec,
+            frame_ptr,
+        );
+        assert!(
+            result.is_ok(),
+            "effectful KeepExecuting walk of unarmed call_trace + gettrace completes, got {result:?}"
+        );
+        assert!(
+            !abort_blackhole_latched(),
+            "CalleePrologue and nested gettrace must not latch as innermost"
+        );
+        assert!(
+            !latched_multi_frame_names()
+                .iter()
+                .any(|name| name == &call_trace_name || name == "gettrace"),
+            "call_trace / gettrace must not be adopted: {:?}",
+            latched_multi_frame_names()
+        );
         reset_single_frame_blackhole();
         fbw_store_journal_reset();
     });
@@ -11610,6 +11717,7 @@ fn portal_helper_call_result_does_not_number_a_call_entry_section() {
                 parents: vec![InlineParentFrame {
                     jitcode_index,
                     call_jitcode_pc: None,
+                    helper_entry_call_pc: None,
                     resume_pc: Some(0),
                     call_stack_overrides: Vec::new(),
                     blackhole: None,
@@ -25792,6 +25900,7 @@ fn release_gil_forcing_stores_precede_call() {
     let parent = InlineParentFrame {
         jitcode_index: 0,
         call_jitcode_pc: None,
+        helper_entry_call_pc: None,
         resume_pc: None,
         call_stack_overrides: Vec::new(),
         blackhole: None,
@@ -27351,6 +27460,7 @@ fn residual_call_refused_up_front_may_force_inside_numbered_helper_records() {
         parents: vec![InlineParentFrame {
             jitcode_index: 1,
             call_jitcode_pc: Some(0),
+            helper_entry_call_pc: None,
             resume_pc: Some(0),
             call_stack_overrides: Vec::new(),
             blackhole: None,
@@ -27755,6 +27865,7 @@ fn residual_call_r_i_raising_writes_dst_before_guard_exception() {
 
 #[test]
 fn int_mul_overflow_writes_dst_before_guard_no_exception() {
+    let _test_gil = crate::TestGilGuard::acquire();
     // `emit_int_ovf_to_long` records `CallR` then `GUARD_NO_EXCEPTION`.
     // `make_result_of_lastop` (`pyjitpl.py execute_varargs`) must write the
     // boxed product into dst before that guard's snapshot, so a later
@@ -34557,6 +34668,7 @@ fn numbered_helper_parent(jitcode_index: u32, resume_pc: usize) -> InlineParentF
     InlineParentFrame {
         jitcode_index,
         call_jitcode_pc: Some(resume_pc),
+        helper_entry_call_pc: None,
         resume_pc: Some(resume_pc),
         call_stack_overrides: Vec::new(),
         blackhole: None,
@@ -35394,6 +35506,7 @@ fn paused_helper_parent_for_activation(
     InlineParentFrame {
         jitcode_index,
         call_jitcode_pc: Some(call_pc),
+        helper_entry_call_pc: None,
         resume_pc: Some(call_pc + 1),
         call_stack_overrides: Vec::new(),
         blackhole: None,
@@ -43255,6 +43368,7 @@ fn residual_call_guard_snapshot_keeps_setfield_vable_vsd_and_last_instr() {
     let parent = InlineParentFrame {
         jitcode_index,
         call_jitcode_pc: Some(CALL_JIT_PC),
+        helper_entry_call_pc: None,
         resume_pc: Some(LIVE_PC),
         call_stack_overrides: Vec::new(),
         blackhole: None,
@@ -45597,6 +45711,7 @@ fn replace_box_rewrites_parked_send_ex_caller_on_session() {
         parents: vec![InlineParentFrame {
             jitcode_index: 0,
             call_jitcode_pc: Some(0),
+            helper_entry_call_pc: None,
             resume_pc: None,
             call_stack_overrides: Vec::new(),
             blackhole: None,
@@ -46329,4 +46444,219 @@ fn load_common_constant_handler_has_no_residual_call() {
         found,
         "load_common_constant handler jitcode missing from the portal closure"
     );
+}
+
+#[test]
+fn parent_frame_at_call_return_advances_call_entry_parent_and_rejects_unadvanced() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    use crate::state::PyreSym;
+    use majit_ir::Value;
+    use pyre_interpreter::{compile_exec, w_code_get_ptr, w_code_new};
+
+    const PRE_LIVE_PC: usize = 0;
+    const CALL_JIT_PC: usize = 3;
+    const POST_LIVE_PC: usize = 9;
+    const CALL_PY_PC: i64 = 29;
+    const FALLTHROUGH_PY_PC: u32 = 31;
+
+    let _ = test_outer_resume_jitcode_index();
+    let live_off = crate::state::intern_liveness(&[], &[], &[]).expect("empty live window");
+    let call_byte = *insns_opname_to_byte()
+        .get("inline_call_r_r/dR>r")
+        .expect("`inline_call_r_r/dR>r` must be in insns table");
+    let live = crate::state::op_live();
+    let runtime_jc = majit_metainterp::jitcode::JitCode::new("call_entry_parent_advance_test");
+    runtime_jc.set_body(majit_jitcode::jitcode::JitCodeBody {
+        code: vec![
+            live,
+            (live_off & 0xff) as u8,
+            (live_off >> 8) as u8,
+            call_byte,
+            0,
+            1,
+            1,
+            0,
+            1,
+            live,
+            (live_off & 0xff) as u8,
+            (live_off >> 8) as u8,
+        ],
+        startpoints: Some(
+            [PRE_LIVE_PC, CALL_JIT_PC, POST_LIVE_PC]
+                .into_iter()
+                .collect(),
+        ),
+        ..Default::default()
+    });
+
+    let code = compile_exec("None").expect("test code should compile");
+    let w_code = w_code_new(Box::into_raw(Box::new(code)) as *const ()).unwrap() as *const ();
+    let raw_code = unsafe {
+        w_code_get_ptr(w_code as pyre_object::PyObjectRef) as *const pyre_interpreter::CodeObject
+    };
+    let mut pyjit = crate::PyJitCode::skeleton(raw_code);
+    pyjit.jitcode = std::sync::Arc::new(runtime_jc);
+    pyjit.metadata.is_drained = true;
+    pyjit.metadata.n_py_instrs = 40;
+    pyjit.metadata.forward_py_pc_marker_by_jit_pc = vec![
+        (PRE_LIVE_PC, CALL_PY_PC as u32),
+        (CALL_JIT_PC, CALL_PY_PC as u32),
+        (POST_LIVE_PC, CALL_PY_PC as u32),
+    ];
+    pyjit.metadata.forward_py_pc_pred_by_jit_pc = vec![
+        (PRE_LIVE_PC, CALL_PY_PC as u32),
+        (CALL_JIT_PC, CALL_PY_PC as u32),
+        (POST_LIVE_PC, CALL_PY_PC as u32),
+    ];
+    pyjit.metadata.after_residual_marker_marker_by_jit_pc = vec![(CALL_JIT_PC, Some(POST_LIVE_PC))];
+    pyjit.metadata.after_residual_call_resume_marker_by_jit_pc =
+        vec![(CALL_JIT_PC, Some(POST_LIVE_PC))];
+    pyjit.metadata.depth_after_residual_marker_by_jit_pc = vec![(CALL_JIT_PC, Some(1))];
+    pyjit
+        .metadata
+        .after_residual_fallthrough_py_pc_marker_by_jit_pc = vec![(CALL_JIT_PC, FALLTHROUGH_PY_PC)];
+    pyjit.metadata.depth_trivia_marker_by_jit_pc =
+        vec![(PRE_LIVE_PC, Some(2)), (POST_LIVE_PC, Some(1))];
+    let installed = crate::state::install_jitcode_for(w_code, std::sync::Arc::new(pyjit))
+        as *const crate::state::JitCode;
+    let jitcode_index = unsafe { (*installed).index as u32 };
+
+    let info = crate::frame_layout::build_pyframe_virtualizable_info();
+    let mut frame = Box::new(std::mem::MaybeUninit::<pyre_interpreter::PyFrame>::zeroed());
+    let mut array_block =
+        Box::new(std::mem::MaybeUninit::<pyre_object::FixedObjectArray>::zeroed());
+    let frame_ptr = frame.as_mut_ptr() as *mut u8;
+    let array_ptr = array_block.as_mut_ptr() as *mut u8;
+    unsafe {
+        let len_ptr = array_ptr.add(pyre_object::FIXED_OBJECT_ARRAY_TOKEN.len_offset) as *mut usize;
+        *len_ptr = 0;
+        let slot =
+            frame_ptr.add(crate::frame_layout::PYFRAME_LOCALS_CELLS_STACK_OFFSET) as *mut *mut u8;
+        *slot = array_ptr;
+    }
+
+    let mut tc = TraceCtx::for_test_types(&[Type::Ref]);
+    let vable = tc.const_ref(frame_ptr as i64);
+    let last_instr_box = tc.const_int(CALL_PY_PC);
+    let pycode_box = tc.const_null();
+    let vsd_box = tc.const_int(1);
+    let debug_box = tc.const_null();
+    let initial_boxes = vec![last_instr_box, pycode_box, vsd_box, debug_box];
+    let initial_values = vec![
+        Value::Int(CALL_PY_PC),
+        Value::Ref(majit_ir::GcRef::NULL),
+        Value::Int(1),
+        Value::Ref(majit_ir::GcRef::NULL),
+    ];
+    tc.install_virtualizable_info(info.clone());
+    tc.init_virtualizable_boxes(
+        &info,
+        vable,
+        Value::Ref(majit_ir::GcRef(frame_ptr as usize)),
+        &initial_boxes,
+        &initial_values,
+        &[0],
+    );
+    tc.set_virtualizable_heap_ptr(frame_ptr);
+
+    let mut snapshot_sym = PyreSym::new_uninit(vable);
+    snapshot_sym.jitcode = installed;
+    snapshot_sym.nlocals = 0;
+    snapshot_sym.valuestackdepth = 1;
+    snapshot_sym.become_active_vable_owner();
+    let mut mode = test_fbw_mode();
+    mode.snapshot_sym = &snapshot_sym;
+    mode.inline_subwalk = true;
+
+    let r0 = tc.const_ref(1);
+    let i0 = tc.const_int(0);
+    let f0 = tc.const_float(0);
+    let regs_r = RegisterBank::new([r0, r0, r0, r0]);
+    let regs_i = RegisterBank::new([i0, i0, i0, i0]);
+    let regs_f = RegisterBank::new([f0, f0, f0, f0]);
+    let mut concrete_i = Vec::new();
+    let session = std::cell::RefCell::new(WalkSession::default());
+    let mut wc = WalkContext {
+        frame_state: WalkFrameState::new(WalkFrameStateData::default()),
+        inline_callee_consts: None,
+        fbw_mode: mode,
+        session: &session,
+        registers_r: &regs_r,
+        registers_i: &regs_i,
+        registers_f: &regs_f,
+        concrete_registers_i: &mut concrete_i,
+        descr_refs: &[],
+        raw_descrs: RawDescrPool::Global,
+        is_authoritative_executor: false,
+        trace_ctx: &mut tc,
+        is_top_level: false,
+        sub_jitcode_lookup: &no_sub_jitcodes,
+        entry_py_pc: EntryPyPc::Jit(CALL_JIT_PC),
+        outer_resume_marker_jit_pc: Some(PRE_LIVE_PC),
+        outer_jitcode_index: jitcode_index,
+        pending_guard_snapshot_error: None,
+        live_before_jit_pc: PRE_LIVE_PC,
+        live_after_jit_pc: POST_LIVE_PC,
+    };
+
+    let call_entry_parent = InlineParentFrame {
+        jitcode_index,
+        call_jitcode_pc: None,
+        helper_entry_call_pc: Some(CALL_JIT_PC),
+        resume_pc: Some(PRE_LIVE_PC),
+        call_stack_overrides: Vec::new(),
+        blackhole: None,
+        resume_coord: ParentResumeCoord::Backxlat(PRE_LIVE_PC),
+        resume_marker_jit_pc: Some(PRE_LIVE_PC),
+        boxes: Vec::new(),
+        registers_r: Some(regs_r.clone()),
+        registers_i: Some(regs_i.clone()),
+        registers_f: Some(regs_f.clone()),
+        frame_state: None,
+        caller_py_pc: Some(CALL_PY_PC as u32),
+        result_slot: CallResultSlot::Unknown,
+    };
+    let advanced =
+        super::resume_snapshot::parent_frame_at_call_return(&mut wc, call_entry_parent, None, true)
+            .expect("CallEntry parent must advance to post-call marker");
+    assert_eq!(advanced.call_jitcode_pc, Some(CALL_JIT_PC));
+    assert_eq!(advanced.helper_entry_call_pc, None);
+    assert_eq!(advanced.resume_pc, Some(POST_LIVE_PC));
+    assert_eq!(advanced.resume_marker_jit_pc, Some(POST_LIVE_PC));
+    assert!(matches!(
+        advanced.resume_coord,
+        ParentResumeCoord::CallFallthrough(CALL_JIT_PC)
+    ));
+    assert!(
+        !matches!(advanced.result_slot, CallResultSlot::Unknown),
+        "advanced parent must resolve post-call result_slot"
+    );
+
+    let unadvancable = InlineParentFrame {
+        jitcode_index: u32::MAX,
+        call_jitcode_pc: None,
+        helper_entry_call_pc: Some(CALL_JIT_PC),
+        resume_pc: Some(PRE_LIVE_PC),
+        call_stack_overrides: Vec::new(),
+        blackhole: None,
+        resume_coord: ParentResumeCoord::Backxlat(PRE_LIVE_PC),
+        resume_marker_jit_pc: Some(PRE_LIVE_PC),
+        boxes: Vec::new(),
+        registers_r: None,
+        registers_i: None,
+        registers_f: None,
+        frame_state: None,
+        caller_py_pc: None,
+        result_slot: CallResultSlot::Unknown,
+    };
+    let err =
+        super::resume_snapshot::parent_frame_at_call_return(&mut wc, unadvancable, None, true)
+            .err()
+            .expect(
+                "CallEntry parent without post-call pyjitcode must not silently stay at pre-call",
+            );
+    assert!(matches!(
+        err,
+        DispatchError::GuardResumeCoordinateUnavailable { pc: CALL_JIT_PC }
+    ));
 }

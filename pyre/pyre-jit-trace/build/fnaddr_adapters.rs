@@ -179,7 +179,16 @@ fn rust_ident(seg: &str) -> Option<String> {
     }
 }
 
+fn normalize_source_path(source: &str) -> std::borrow::Cow<'_, str> {
+    if source.contains('\\') {
+        std::borrow::Cow::Owned(source.replace('\\', "/"))
+    } else {
+        std::borrow::Cow::Borrowed(source)
+    }
+}
+
 fn file_module_path(source: &str) -> Option<(&'static str, Vec<String>)> {
+    let source = normalize_source_path(source);
     for &(cargo, rust_name, prefix) in CRATE_SRC {
         let Some(rest) = source.strip_prefix(prefix) else {
             continue;
@@ -209,7 +218,8 @@ fn has_inline_mod(text: &str, name: &str) -> bool {
 }
 
 fn is_real_owner_module(repo: &Path, source: &str, module: &[String]) -> bool {
-    let Some((_, file_mod)) = file_module_path(source) else {
+    let source = normalize_source_path(source);
+    let Some((_, file_mod)) = file_module_path(source.as_ref()) else {
         return false;
     };
     if module == file_mod.as_slice() {
@@ -218,7 +228,7 @@ fn is_real_owner_module(repo: &Path, source: &str, module: &[String]) -> bool {
     if module.len() <= file_mod.len() || module[..file_mod.len()] != file_mod {
         return false;
     }
-    let Ok(text) = std::fs::read_to_string(repo.join(source)) else {
+    let Ok(text) = std::fs::read_to_string(repo.join(source.as_ref())) else {
         return false;
     };
     module[file_mod.len()..]
@@ -342,7 +352,37 @@ fn strip_mod_visibility(trimmed: &str) -> &str {
     trimmed
 }
 
+fn line_is_pyre_module_init_decl(trimmed: &str, name: &str) -> bool {
+    let Some(idx) = trimmed.find("pyre_module_init!") else {
+        return false;
+    };
+    let prefix = trimmed[..idx].trim();
+    if !prefix.is_empty() && !prefix.ends_with("::") {
+        return false;
+    }
+    let after_macro = trimmed[idx + "pyre_module_init!".len()..].trim_start();
+    let Some(after_paren) = after_macro.strip_prefix('(') else {
+        return false;
+    };
+    let ident = after_paren.trim_start();
+    let Some(after_name) = ident.strip_prefix(name) else {
+        return false;
+    };
+    if after_name
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return false;
+    }
+    let after_close = after_name.trim_start().strip_prefix(')');
+    after_close.is_some_and(|rest| rest.trim_start().starts_with(';'))
+}
+
 fn line_is_mod_decl(trimmed: &str, name: &str, form: ModForm) -> bool {
+    if form == ModForm::File && line_is_pyre_module_init_decl(trimmed, name) {
+        return true;
+    }
     let Some(after_kw) = strip_mod_visibility(trimmed).strip_prefix("mod ") else {
         return false;
     };
@@ -605,7 +645,7 @@ struct SelectedAdapter<'a> {
     plan: AdapterPlan,
     crate_head: &'a str,
     cargo_dir: &'static str,
-    owner_source_file: &'a str,
+    owner_source_file: std::borrow::Cow<'a, str>,
     owner_module: &'a [String],
     file_module: Vec<String>,
     instance_args: &'a [String],
@@ -715,7 +755,10 @@ fn select_target<'a>(
         {
             return Err(Skip::from("ret-shape"));
         }
-        if plan.args.iter().any(|arg| arg.pyerror_ref.is_some()) {
+        if plan.args.iter().any(|arg| {
+            arg.pyerror_ref.is_some()
+                || matches!(arg.conversion, ArgConversion::OptionPyErrorRef { .. })
+        }) {
             return Err(skip_detailed("arg-shape", "arg-pyerror-ref"));
         }
         if decl.inputs.iter().any(|ty| is_pyerror_adt(ty)) {
@@ -758,13 +801,14 @@ fn select_target<'a>(
     let Some(source) = target.identity.owner_source_file.as_deref() else {
         return Err(path_identity_skip(target));
     };
+    let source = normalize_source_path(source);
     let Some(module) = target.identity.owner_module_path.as_deref() else {
         return Err(path_identity_skip(target));
     };
-    let Some((cargo_dir, file_module)) = file_module_path(source) else {
+    let Some((cargo_dir, file_module)) = file_module_path(source.as_ref()) else {
         return Err(Skip::from("path"));
     };
-    if !is_real_owner_module(repo, source, module) {
+    if !is_real_owner_module(repo, source.as_ref(), module) {
         return Err(Skip::from("path"));
     }
     let rust_path = adapter_call_path(
@@ -953,9 +997,16 @@ fn arg_formal_slots(conversion: &ArgConversion) -> usize {
     }
 }
 
-/// Graph-cell arguments are `MutRef<T>`: a sized `&mut ADT` FunDecl input
-/// whose residual word is the GC cell, not the handle (`getfunctionptr`).
+/// Graph-cell arguments are `MutRef<T>`: a sized `&mut ADT` (or
+/// `Option<&mut ADT>`) FunDecl input whose residual word is the GC cell, not
+/// the handle (`getfunctionptr`).
 fn is_handle_ref_cell_ty(ty: &TyShape) -> bool {
+    let ty = match ty {
+        TyShape::Adt { path, args, .. } if path == "core::option::Option" && args.len() == 1 => {
+            &args[0]
+        }
+        _ => ty,
+    };
     matches!(
         ty,
         TyShape::Ref {
@@ -1003,6 +1054,9 @@ fn frame_anchor_binding(conversion: &ArgConversion) -> Option<(bool, &str)> {
 }
 
 fn arg_pass_mut(arg: &PlannedArg, is_cell: bool) -> Option<bool> {
+    if matches!(arg.conversion, ArgConversion::OptionPyErrorRef { .. }) {
+        return None;
+    }
     if let Some(mutable) = arg.pyerror_ref {
         return Some(mutable);
     }
@@ -1021,24 +1075,26 @@ fn arg_pass_mut(arg: &PlannedArg, is_cell: bool) -> Option<bool> {
     })
 }
 
-fn adapter_pin_slots(adapter: &SelectedAdapter<'_>) -> Vec<(usize, bool)> {
-    let mut slots = Vec::new();
+fn adapter_pin_slots(adapter: &SelectedAdapter<'_>) -> Vec<(usize, bool, bool)> {
+    let mut slots: Vec<(usize, bool, bool)> = Vec::new();
     let mut abi = 0usize;
     for (i, arg) in adapter.plan.args.iter().enumerate() {
         let n = arg_formal_slots(&arg.conversion);
         if n > 0 {
             let is_cell = arg_is_cell(adapter, i);
             if is_cell || adapter.plan.roots.slots.contains(&abi) {
-                if !slots.iter().any(|(slot, _)| *slot == abi) {
-                    slots.push((abi, is_cell));
+                let nullable =
+                    is_cell && matches!(arg.conversion, ArgConversion::OptionPyErrorRef { .. });
+                if !slots.iter().any(|(slot, _, _)| *slot == abi) {
+                    slots.push((abi, is_cell, nullable));
                 }
             }
         }
         abi += n;
     }
     for &slot in &adapter.plan.roots.slots {
-        if !slots.iter().any(|(s, _)| *s == slot) {
-            slots.push((slot, false));
+        if !slots.iter().any(|(s, _, _)| *s == slot) {
+            slots.push((slot, false, false));
         }
     }
     slots
@@ -1049,7 +1105,13 @@ fn adapter_mutable_cell_slots(adapter: &SelectedAdapter<'_>) -> Vec<usize> {
     let mut abi = 0usize;
     for (i, arg) in adapter.plan.args.iter().enumerate() {
         let n = arg_formal_slots(&arg.conversion);
-        if arg_is_cell(adapter, i) && arg_pass_mut(arg, true) == Some(true) {
+        if arg_is_cell(adapter, i)
+            && (arg_pass_mut(arg, true) == Some(true)
+                || matches!(
+                    arg.conversion,
+                    ArgConversion::OptionPyErrorRef { mutable: true }
+                ))
+        {
             slots.push(abi);
         }
         abi += n;
@@ -1143,9 +1205,28 @@ fn emit_frame_anchor_bindings(out: &mut String, adapter: &SelectedAdapter<'_>) {
     }
 }
 
-/// Rebuild a payload-word ADT from the register. `ManuallyDrop` keeps
+fn is_borrowed_primitive_scalar(path: &str) -> bool {
+    matches!(
+        path,
+        "i8" | "i16"
+            | "i32"
+            | "i64"
+            | "isize"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "usize"
+            | "bool"
+            | "char"
+    )
+}
+
+/// Rebuild a payload-word scalar or ADT from the register. `ManuallyDrop` keeps
 /// `Drop` from running on a reconstructed word that is not an owned value.
-/// Payload may be smaller than a word (`u8` fieldless enum); all supported
+/// Primitive scalars cast directly from the register word (portable across
+/// 64-bit native and 32-bit wasm, where `i64` is wider than `usize`). ADT
+/// payloads may be smaller than a word (`u8` fieldless enum); all supported
 /// targets are little-endian, so `transmute_copy` from the word is the
 /// native layout. Bind after `pin_roots` so a class-`r` slot reads the
 /// reloaded `aN`.
@@ -1157,30 +1238,34 @@ fn emit_borrowed_scalar_binding(
     crate_head: &str,
     mutable: bool,
 ) {
-    let ty = spell_borrowed_scalar_ty(path, crate_head);
-    let _ = writeln!(
-        out,
-        "    const _: () = assert!(::core::mem::size_of::<{ty}>() <= ::core::mem::size_of::<usize>());"
-    );
-    let _ = writeln!(out, "    let __w = a{slot} as usize;");
     out.push_str("    let ");
     if mutable {
         out.push_str("mut ");
     }
+    if is_borrowed_primitive_scalar(path) {
+        let expr = match path {
+            "bool" => format!("a{slot} != 0"),
+            "char" => format!("unsafe {{ ::core::char::from_u32_unchecked(a{slot} as u32) }}"),
+            _ => format!("a{slot} as {path}"),
+        };
+        let _ = writeln!(out, "{name} = ::core::mem::ManuallyDrop::new({expr});");
+        return;
+    }
+    let ty = spell_borrowed_scalar_ty(path, crate_head);
     let _ = writeln!(
         out,
-        "{name} = ::core::mem::ManuallyDrop::new(unsafe {{ ::core::mem::transmute_copy::<usize, {ty}>(&__w) }});"
+        "{name} = {{\n        const _: () = assert!(::core::mem::size_of::<{ty}>() <= ::core::mem::size_of::<usize>());\n        let __w = a{slot} as usize;\n        ::core::mem::ManuallyDrop::new(unsafe {{ ::core::mem::transmute_copy::<usize, {ty}>(&__w) }})\n    }};"
     );
 }
 
 fn emit_borrowed_scalar_bindings(out: &mut String, adapter: &SelectedAdapter<'_>) {
-    let mut any = false;
+    let mut any_adt = false;
     let mut bind_slot = 0usize;
     for (i, arg) in adapter.plan.args.iter().enumerate() {
         if let Some((mutable, path)) = borrowed_scalar_binding(&arg.conversion) {
-            if !any {
+            if !is_borrowed_primitive_scalar(path) && !any_adt {
                 out.push_str("    const _: () = assert!(cfg!(target_endian = \"little\"));\n");
-                any = true;
+                any_adt = true;
             }
             let name = arg_local_name(arg, bind_slot, arg_is_cell(adapter, i))
                 .expect("BorrowedScalarAdt binds a local");
@@ -1335,6 +1420,12 @@ fn emit_conversion_value(
             ArgConversion::GcArraySlice { .. } => {
                 let _ = write!(out, "unsafe {{ &*({name}.as_slice() as *const _) }}");
             }
+            ArgConversion::OptionPyErrorRef { mutable: true } => {
+                let _ = write!(out, "{name}.as_mut()");
+            }
+            ArgConversion::OptionPyErrorRef { mutable: false } => {
+                let _ = write!(out, "{name}.as_ref()");
+            }
             _ => out.push_str(name),
         }
         return;
@@ -1396,6 +1487,7 @@ fn conversion_local_name(conversion: &ArgConversion, slot: usize) -> Option<Stri
         } => Some(format!("__fnaddr_a{slot}")),
         ArgConversion::BorrowedScalarAdt { .. } => Some(format!("__scalar_{slot}")),
         ArgConversion::FrameAnchorWord { .. } => Some(format!("__anchor_{slot}")),
+        ArgConversion::OptionPyErrorRef { .. } => Some(format!("__fnaddr_a{slot}")),
         ArgConversion::Receiver { inner, .. } => conversion_local_name(inner, slot),
         _ => None,
     }
@@ -2006,6 +2098,9 @@ fn emit_alloc_shell(
         out,
         "            let __obj = pyre_object::rtyped_alloc({key:#x});\n"
     );
+    // Zero is inside `rtyped_alloc` (`gct_zero_gc_pointers_inside` /
+    // `malloc_fixedsize_clear`). Pin after that so a collection during
+    // `pin_roots` traces a null payload (`FrameBox::new_placed`).
     if pin && crate_can_pin(crate_head) {
         out.push_str("            let _result_roots = pyre_object::gc_roots::push_roots();\n");
         out.push_str(
@@ -2354,6 +2449,8 @@ fn emit_rtyped_record(out: &mut String, intern_owner: &str, layouts: &[Arc<BhSiz
         out,
         "            let __obj = pyre_object::rtyped_alloc({key:#x});\n"
     );
+    // Zero is inside `rtyped_alloc` (`gct_zero_gc_pointers_inside` /
+    // `malloc_fixedsize_clear`). Field stores run on a null payload.
     emit_record_fields(out, "__obj", "value", spec, layouts, 0);
     out.push_str("            __obj as usize as i64\n");
     out.push_str("        }");
@@ -2467,6 +2564,9 @@ fn emit_rtyped_instance(
                 out,
                 "            let __obj = pyre_object::rtyped_alloc({key:#x});\n"
             );
+            // Zero is inside `rtyped_alloc` (`gct_zero_gc_pointers_inside` /
+            // `malloc_fixedsize_clear`). Pin after that so a collection during
+            // `pin_roots` traces a null payload (`FrameBox::new_placed`).
             if pin && crate_can_pin(crate_head) {
                 out.push_str(
                     "            let _result_roots = pyre_object::gc_roots::push_roots();\n",
@@ -2612,7 +2712,7 @@ fn icf_identity_key(adapter: &SelectedAdapter<'_>) -> String {
     }
 }
 
-fn emit_shadow_stack_get(out: &mut String, slot: usize, index: usize, cell: bool) {
+fn emit_shadow_stack_get(out: &mut String, slot: usize, index: usize, cell: bool, nullable: bool) {
     let index_expr = if index == 0 {
         "base".to_string()
     } else {
@@ -2623,10 +2723,17 @@ fn emit_shadow_stack_get(out: &mut String, slot: usize, index: usize, cell: bool
             out,
             "    let a{slot}_cell = pyre_object::gc_roots::shadow_stack_get({index_expr});\n"
         );
-        let _ = write!(
-            out,
-            "    let a{slot} = unsafe {{ *(a{slot}_cell as *const i64) }};\n"
-        );
+        if nullable {
+            let _ = write!(
+                out,
+                "    let a{slot} = if a{slot}_cell.is_null() {{ 0i64 }} else {{ unsafe {{ *(a{slot}_cell as *const usize) as i64 }} }};\n"
+            );
+        } else {
+            let _ = write!(
+                out,
+                "    let a{slot} = unsafe {{ *(a{slot}_cell as *const usize) as i64 }};\n"
+            );
+        }
     } else {
         let _ = write!(
             out,
@@ -2639,15 +2746,25 @@ fn emit_cell_writebacks(out: &mut String, adapter: &SelectedAdapter<'_>, prefix:
     let mut abi = 0usize;
     for (i, arg) in adapter.plan.args.iter().enumerate() {
         let n = arg_formal_slots(&arg.conversion);
-        if arg_is_cell(adapter, i) && arg_pass_mut(arg, true) == Some(true) {
-            let _ = writeln!(
-                out,
-                "    let _ = pyre_object::gc_hook::try_gc_write_barrier(a{abi}_cell as pyre_object::GCREF);"
-            );
-            let _ = writeln!(
-                out,
-                "    unsafe {{ *(a{abi}_cell as *mut i64) = {prefix}JitWordHandle::handle_word(&__fnaddr_a{abi}); }}"
-            );
+        if arg_is_cell(adapter, i) {
+            if matches!(
+                arg.conversion,
+                ArgConversion::OptionPyErrorRef { mutable: true }
+            ) {
+                let _ = writeln!(
+                    out,
+                    "    if let Some(ref __err) = __fnaddr_a{abi} {{\n        if !a{abi}_cell.is_null() {{\n            let _ = pyre_object::gc_hook::try_gc_write_barrier(a{abi}_cell as pyre_object::GCREF);\n            unsafe {{ *(a{abi}_cell as *mut usize) = {prefix}JitWordHandle::handle_word(__err) as usize; }}\n        }}\n    }}"
+                );
+            } else if arg_pass_mut(arg, true) == Some(true) {
+                let _ = writeln!(
+                    out,
+                    "    let _ = pyre_object::gc_hook::try_gc_write_barrier(a{abi}_cell as pyre_object::GCREF);"
+                );
+                let _ = writeln!(
+                    out,
+                    "    unsafe {{ *(a{abi}_cell as *mut usize) = {prefix}JitWordHandle::handle_word(&__fnaddr_a{abi}) as usize; }}"
+                );
+            }
         }
         abi += n;
     }
@@ -2719,9 +2836,36 @@ fn emit_adapter_result(
     }
 }
 
+fn arg_bakes_host_layout(conv: &ArgConversion) -> bool {
+    match conv {
+        ArgConversion::RtypedInstance { .. } => true,
+        ArgConversion::Receiver { inner, .. } => arg_bakes_host_layout(inner),
+        _ => false,
+    }
+}
+
+fn result_bakes_host_layout(conv: &ResultConversion) -> bool {
+    match conv {
+        ResultConversion::RtypedInstance { .. } => true,
+        ResultConversion::OptionScalar { some, .. } => result_bakes_host_layout(some),
+        ResultConversion::ExceptionTransformed { ok, .. } => result_bakes_host_layout(ok),
+        _ => false,
+    }
+}
+
+fn adapter_bakes_host_layout(plan: &AdapterPlan) -> bool {
+    plan.args
+        .iter()
+        .any(|arg| arg_bakes_host_layout(&arg.conversion))
+        || result_bakes_host_layout(&plan.result)
+}
+
 fn emit_adapter(out: &mut String, adapter: &SelectedAdapter<'_>) {
     let prefix = word_prefix(adapter.crate_head);
     let plan = &adapter.plan;
+    if adapter_bakes_host_layout(plan) {
+        out.push_str("#[cfg(target_pointer_width = \"64\")]\n");
+    }
     out.push_str("#[inline(never)]\n");
     out.push_str("#[allow(unused_unsafe, clippy::all)]\n");
     out.push_str("pub extern \"C\" fn __gen_fnaddr_adapter_");
@@ -2753,6 +2897,7 @@ fn emit_adapter(out: &mut String, adapter: &SelectedAdapter<'_>) {
         if !is_cell
             && frame_anchor_binding(&arg.conversion).is_none()
             && borrowed_scalar_binding(&arg.conversion).is_none()
+            && !matches!(arg.conversion, ArgConversion::OptionPyErrorRef { .. })
         {
             if let Some(name) = arg_local_name(arg, bind_slot, false) {
                 emit_conversion_binding(
@@ -2781,47 +2926,63 @@ fn emit_adapter(out: &mut String, adapter: &SelectedAdapter<'_>) {
         if bracketed {
             out.push_str("    let _roots = pyre_object::gc_roots::push_roots();\n");
             out.push_str("    let base = pyre_object::gc_roots::pin_roots(&[\n");
-            for (slot, _) in &pin_slots {
+            for (slot, _, _) in &pin_slots {
                 let _ = write!(
                     out,
                     "        a{slot} as usize as pyre_object::PyObjectRef,\n"
                 );
             }
             out.push_str("    ]);\n");
-            for (k, (slot, cell)) in pin_slots.iter().enumerate() {
-                emit_shadow_stack_get(out, *slot, k, *cell);
+            for (k, (slot, cell, nullable)) in pin_slots.iter().enumerate() {
+                emit_shadow_stack_get(out, *slot, k, *cell, *nullable);
             }
         } else {
-            for &(slot, cell) in &pin_slots {
+            for &(slot, cell, nullable) in &pin_slots {
                 if cell {
                     let _ = write!(
                         out,
                         "    let a{slot}_cell = a{slot} as usize as pyre_object::PyObjectRef;\n"
                     );
-                    let _ = write!(
-                        out,
-                        "    let a{slot} = unsafe {{ *(a{slot}_cell as *const i64) }};\n"
-                    );
+                    if nullable {
+                        let _ = write!(
+                            out,
+                            "    let a{slot} = if a{slot}_cell.is_null() {{ 0i64 }} else {{ unsafe {{ *(a{slot}_cell as *const usize) as i64 }} }};\n"
+                        );
+                    } else {
+                        let _ = write!(
+                            out,
+                            "    let a{slot} = unsafe {{ *(a{slot}_cell as *const usize) as i64 }};\n"
+                        );
+                    }
                 }
             }
         }
     }
     bind_slot = 0;
     for (i, arg) in plan.args.iter().enumerate() {
-        if arg_is_cell(adapter, i)
+        let is_option_pyerror = matches!(arg.conversion, ArgConversion::OptionPyErrorRef { .. });
+        if (arg_is_cell(adapter, i) || is_option_pyerror)
             && frame_anchor_binding(&arg.conversion).is_none()
             && borrowed_scalar_binding(&arg.conversion).is_none()
         {
             let name = format!("__fnaddr_a{bind_slot}");
-            emit_conversion_binding(
-                out,
-                &arg.conversion,
-                bind_slot,
-                adapter.crate_head,
-                &name,
-                prefix,
-                arg_pass_mut(arg, true) == Some(true),
-            );
+            if let ArgConversion::OptionPyErrorRef { mutable } = arg.conversion {
+                let mut_kw = if mutable { "mut " } else { "" };
+                let _ = writeln!(
+                    out,
+                    "    let {mut_kw}{name}: Option<crate::error::PyError> = if a{bind_slot} == 0 {{ None }} else {{ Some(unsafe {{ {prefix}JitWordArg::from_reg(a{bind_slot}) }}) }};"
+                );
+            } else {
+                emit_conversion_binding(
+                    out,
+                    &arg.conversion,
+                    bind_slot,
+                    adapter.crate_head,
+                    &name,
+                    prefix,
+                    arg_pass_mut(arg, true) == Some(true),
+                );
+            }
         }
         bind_slot += arg_formal_slots(&arg.conversion);
     }
@@ -2854,6 +3015,9 @@ fn emit_rows_static(out: &mut String, adapters: &[&SelectedAdapter<'_>]) {
     emit_fnaddr_newtype(out);
     out.push_str("pub(crate) static ROWS: &[(&str, FnAddr)] = &[\n");
     for adapter in adapters {
+        if adapter_bakes_host_layout(&adapter.plan) {
+            out.push_str("    #[cfg(target_pointer_width = \"64\")]\n");
+        }
         out.push_str("    (\"");
         out.push_str(&escape_rust_string(adapter.path));
         let _ = write!(
@@ -3276,7 +3440,8 @@ impl<'a> FnaddrPublicationWriter<'a> {
             for seg in extra {
                 let parent_key = (adapter.cargo_dir.to_string(), module_key(&parent));
                 if let Some(ident) = rust_ident(seg) {
-                    let cfgs = inline_child_cfgs(&self.repo, adapter.owner_source_file, seg);
+                    let cfgs =
+                        inline_child_cfgs(&self.repo, adapter.owner_source_file.as_ref(), seg);
                     push_nested_child(&mut nested_children, parent_key, ident, cfgs);
                 }
                 parent.push(seg.clone());
@@ -3566,7 +3731,7 @@ pub fn emit_adapter_source(
         plan,
         crate_head,
         cargo_dir: "pyre-object",
-        owner_source_file: "pyre/pyre-object/src/bytesobject.rs",
+        owner_source_file: std::borrow::Cow::Borrowed("pyre/pyre-object/src/bytesobject.rs"),
         owner_module,
         file_module: Vec::new(),
         instance_args,
@@ -3844,10 +4009,10 @@ mod tests {
             &[],
         );
         let pin = src.find("pin_roots(&[").expect(&src);
-        let unpack = src.find("*(a0_cell as *const i64)").expect(&src);
+        let unpack = src.find("*(a0_cell as *const usize) as i64").expect(&src);
         let from_reg = src.find("JitWordArg::from_reg(a0)").expect(&src);
         let write_back = src
-            .find("JitWordHandle::handle_word(&__fnaddr_a0)")
+            .find("*(a0_cell as *mut usize) = crate::jit_word_adapter::JitWordHandle::handle_word(&__fnaddr_a0) as usize")
             .expect(&src);
         assert!(pin < unpack, "{src}");
         assert!(unpack < from_reg, "{src}");
@@ -5176,6 +5341,70 @@ mod tests {
     }
 
     #[test]
+    fn option_pyerror_ref_cell_and_value_handle_null_safely() {
+        let opt_err_ref = |mutable| TyShape::Adt {
+            path: "core::option::Option".to_string(),
+            args: vec![TyShape::Ref {
+                mutable,
+                sized: true,
+                pointee: Box::new(adt_ty("pyre_interpreter::error::PyError")),
+            }],
+            unsized_pointee_field: false,
+        };
+        let mut cell_target = public_target(
+            "pyre_interpreter::executioncontext::ExecutionContext::_trace",
+            "w>v",
+            vec![opt_err_ref(true)],
+            TyShape::Unit,
+        );
+        cell_target.cell_args = vec![true];
+        cell_target.lowered = Some(LoweredSignature {
+            args: vec!['r'],
+            result: 'v',
+            exception_transformed: false,
+            source_params: Some(vec![SourceParamSlot::Word { class: 'r' }]),
+        });
+        let cell_src = emit_plan(
+            &cell_target,
+            "::pyre_interpreter::executioncontext::ExecutionContext::_trace",
+            "pyre_interpreter",
+            &[],
+        );
+        assert!(
+            cell_src.contains("if a0_cell.is_null() { 0i64 }"),
+            "{cell_src}"
+        );
+        assert!(
+            cell_src.contains("let mut __fnaddr_a0: Option<crate::error::PyError> = if a0 == 0"),
+            "{cell_src}"
+        );
+        assert!(cell_src.contains("__fnaddr_a0.as_mut(),"), "{cell_src}");
+        assert!(
+            cell_src.contains("if let Some(ref __err) = __fnaddr_a0"),
+            "{cell_src}"
+        );
+
+        let val_target = public_target(
+            "pyre_interpreter::takes_opt_err",
+            "w>v",
+            vec![opt_err_ref(false)],
+            TyShape::Unit,
+        );
+        let val_src = emit_plan(
+            &val_target,
+            "::pyre_interpreter::takes_opt_err",
+            "pyre_interpreter",
+            &[],
+        );
+        assert!(
+            val_src.contains("let __fnaddr_a0: Option<crate::error::PyError> = if a0 == 0"),
+            "{val_src}"
+        );
+        assert!(val_src.contains("__fnaddr_a0.as_ref(),"), "{val_src}");
+        assert!(!val_src.contains("handle_word"), "{val_src}");
+    }
+
+    #[test]
     fn borrowed_scalar_adt_reconstructs_from_the_payload_word() {
         let shared = public_target(
             "pyre_object::gc_roots::RootScope::base",
@@ -5290,6 +5519,55 @@ mod tests {
     }
 
     #[test]
+    fn borrowed_primitive_scalar_rebuilds_directly_from_reg() {
+        let mut target = public_target(
+            "pyre_object::rordereddict::RDict::lookup_for_store",
+            "ww>w",
+            vec![
+                TyShape::BorrowedScalarAdt {
+                    mutable: false,
+                    path: "i64".to_string(),
+                },
+                TyShape::BorrowedScalarAdt {
+                    mutable: true,
+                    path: "bool".to_string(),
+                },
+            ],
+            TyShape::Int {
+                signed: false,
+                bits: 64,
+            },
+        );
+        target.lowered = Some(LoweredSignature {
+            args: vec!['i', 'i'],
+            result: 'i',
+            exception_transformed: false,
+            source_params: Some(vec![
+                SourceParamSlot::Word { class: 'i' },
+                SourceParamSlot::Word { class: 'i' },
+            ]),
+        });
+        let src = emit_plan(
+            &target,
+            "::pyre_object::rordereddict::RDict::lookup_for_store::<i64>",
+            "pyre_object",
+            &[],
+        );
+        assert!(
+            src.contains("::core::mem::ManuallyDrop::new(a0 as i64)"),
+            "{src}"
+        );
+        assert!(src.contains("&__scalar_0"), "{src}");
+        assert!(
+            src.contains("let mut __scalar_1 = ::core::mem::ManuallyDrop::new(a1 != 0);"),
+            "{src}"
+        );
+        assert!(src.contains("&mut __scalar_1"), "{src}");
+        assert!(!src.contains("JitWordArg::from_reg(a0)"), "{src}");
+        assert!(!src.contains("transmute_copy::<usize, i64>"), "{src}");
+    }
+
+    #[test]
     fn frame_anchor_ref_reconstructs_from_the_frame_word() {
         let recv = TyShape::Ref {
             mutable: false,
@@ -5383,5 +5661,131 @@ mod tests {
             },
         );
         assert_eq!(plan_adapter(&target), Err("ret-shape"));
+    }
+
+    #[test]
+    fn cfg_before_mod_reads_pyre_module_init_macro() {
+        let src = r#"
+#[cfg(not(target_arch = "wasm32"))]
+crate::pyre_module_init!(interp_posix);
+
+#[cfg(all(target_arch = "wasm32", feature = "host_env"))]
+crate::pyre_module_init!(interp_posix_wasm);
+"#;
+        assert_eq!(
+            cfg_before_mod(src, "interp_posix", ModForm::File),
+            vec!["not(target_arch = \"wasm32\")".to_string()]
+        );
+        assert_eq!(
+            cfg_before_mod(src, "interp_posix_wasm", ModForm::File),
+            vec!["all(target_arch = \"wasm32\", feature = \"host_env\")".to_string()]
+        );
+    }
+
+    #[test]
+    fn rtyped_instance_adapter_and_row_are_gated_to_64bit() {
+        let layouts = object_key_layouts();
+        let rtyped = object_key_arg_target();
+        let plain = public_target(
+            "pyre_object::intobject::is_int",
+            "w>w",
+            vec![word_ptr()],
+            TyShape::Int {
+                signed: true,
+                bits: 64,
+            },
+        );
+        let rtyped_plan = plan_adapter(&rtyped).expect("rtyped plan");
+        let plain_plan = plan_adapter(&plain).expect("plain plan");
+        let empty: &[String] = &[];
+        let cells_r = vec![false; rtyped_plan.args.len()];
+        let cells_p = vec![false; plain_plan.args.len()];
+        let rtyped_selected = SelectedAdapter {
+            index: 1,
+            path: &rtyped.path,
+            rust_path: "super::insert_key".to_string(),
+            plan: rtyped_plan,
+            crate_head: "pyre_object",
+            cargo_dir: "pyre-object",
+            owner_source_file: std::borrow::Cow::Borrowed(
+                "pyre/pyre-object/src/dictmultiobject.rs",
+            ),
+            owner_module: empty,
+            file_module: Vec::new(),
+            instance_args: empty,
+            layouts: &layouts,
+            cells: cells_r,
+        };
+        let plain_selected = SelectedAdapter {
+            index: 2,
+            path: &plain.path,
+            rust_path: "super::is_int".to_string(),
+            plan: plain_plan,
+            crate_head: "pyre_object",
+            cargo_dir: "pyre-object",
+            owner_source_file: std::borrow::Cow::Borrowed("pyre/pyre-object/src/intobject.rs"),
+            owner_module: empty,
+            file_module: Vec::new(),
+            instance_args: empty,
+            layouts: &layouts,
+            cells: cells_p,
+        };
+        let mut out = String::new();
+        emit_adapter(&mut out, &rtyped_selected);
+        emit_adapter(&mut out, &plain_selected);
+        emit_rows_static(&mut out, &[&rtyped_selected, &plain_selected]);
+        assert!(out.contains(
+            "#[cfg(target_pointer_width = \"64\")]\n#[inline(never)]\n#[allow(unused_unsafe, clippy::all)]\npub extern \"C\" fn __gen_fnaddr_adapter_1"
+        ));
+        assert!(!out.contains(
+            "#[cfg(target_pointer_width = \"64\")]\n#[inline(never)]\n#[allow(unused_unsafe, clippy::all)]\npub extern \"C\" fn __gen_fnaddr_adapter_2"
+        ));
+        assert!(out.contains(&format!(
+            "    #[cfg(target_pointer_width = \"64\")]\n    (\"{}\"",
+            rtyped.path
+        )));
+        assert!(!out.contains(
+            "    #[cfg(target_pointer_width = \"64\")]\n    (\"pyre_object::intobject::is_int\""
+        ));
+    }
+
+    #[test]
+    fn windows_backslash_owner_source_file_selects_and_emits_adapter() {
+        assert_eq!(
+            file_module_path("pyre\\pyre-interpreter\\src\\opcode_ops.rs"),
+            Some((
+                "pyre-interpreter",
+                vec!["pyre_interpreter".to_string(), "opcode_ops".to_string()],
+            ))
+        );
+        let mut target = public_target(
+            "pyre_object::lltype::typeid_win_path",
+            "w>w",
+            vec![TyShape::Int {
+                signed: false,
+                bits: 64,
+            }],
+            TyShape::Int {
+                signed: false,
+                bits: 64,
+            },
+        );
+        target.identity.owner_source_file = Some("pyre\\pyre-object\\src\\lltype.rs".to_string());
+        target.identity.owner_module_path =
+            Some(vec!["pyre_object".to_string(), "lltype".to_string()]);
+        let manifest_dir = env!("CARGO_MANIFEST_DIR");
+        let repo = PathBuf::from(format!("{manifest_dir}/../.."));
+        let selected = match select_target(0, &target, &repo, &BTreeSet::new(), &[]) {
+            Ok(selected) => selected,
+            Err(skip) => panic!(
+                "Windows backslash owner_source_file should select, skipped: {} ({:?})",
+                skip.reason, skip.detail
+            ),
+        };
+        assert_eq!(
+            selected.owner_source_file.as_ref(),
+            "pyre/pyre-object/src/lltype.rs"
+        );
+        assert_eq!(selected.file_module, ["pyre_object", "lltype"]);
     }
 }

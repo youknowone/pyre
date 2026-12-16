@@ -259,6 +259,13 @@ pub fn try_gc_alloc(type_id: u32, payload_size: usize) -> Option<GCREF> {
 ///
 /// `GcCache::resolve_struct_layout` yields the dense collector tid and
 /// payload size; [`try_gc_alloc`] is the same entry `bh_new` uses.
+/// After that malloc succeeds, [`zero_allocated_payload`] clears the
+/// block — `framework.py` `gct_zero_gc_pointers_inside` /
+/// `minimark.py` `malloc_fixedsize_clear` — the same as
+/// [`try_gc_alloc_nursery_raw`] / [`try_gc_alloc_collecting_raw`].
+/// MiniMark nursery is not zero-filled; a `@dont_look_inside` residual
+/// that returns an uncleared payload leaves stale GCREF words for the
+/// next collecting call to trace.
 #[majit_macros::dont_look_inside]
 pub fn rtyped_alloc(cache_key: u64) -> GCREF {
     let (tid, size) = {
@@ -267,9 +274,12 @@ pub fn rtyped_alloc(cache_key: u64) -> GCREF {
             panic!("rtyped_alloc: SizeDescr not published for cache_key={cache_key:#x}")
         })
     };
-    try_gc_alloc(tid, size)
+    let obj = try_gc_alloc(tid, size)
         .filter(|ptr| !ptr.is_null())
-        .unwrap_or_else(|| panic!("rtyped_alloc: try_gc_alloc failed for cache_key={cache_key:#x}"))
+        .unwrap_or_else(|| {
+            panic!("rtyped_alloc: try_gc_alloc failed for cache_key={cache_key:#x}")
+        });
+    zero_allocated_payload(obj, size)
 }
 
 /// Copy `descr_size` bytes of a named native field into a rtyped GC shell.

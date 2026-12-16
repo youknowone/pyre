@@ -4265,6 +4265,7 @@ pub(crate) fn compute_inline_caller_frame<Sym: WalkSym>(
     Ok(InlineParentFrame {
         jitcode_index,
         call_jitcode_pc: Some(call_jit_pc),
+        helper_entry_call_pc: None,
         resume_pc: resume_marker_jit_pc,
         call_stack_overrides,
         blackhole: capture_inline_parent_blackhole(ctx, jitcode_index, call_jit_pc),
@@ -4537,6 +4538,7 @@ pub(crate) fn compute_nested_inline_caller_frame<Sym: WalkSym>(
     Ok(InlineParentFrame {
         jitcode_index,
         call_jitcode_pc: Some(call_jit_pc),
+        helper_entry_call_pc: None,
         resume_pc: resume_marker_jit_pc,
         call_stack_overrides: Vec::new(),
         blackhole: capture_inline_parent_blackhole(ctx, jitcode_index, call_jit_pc),
@@ -4612,6 +4614,7 @@ pub(crate) fn paused_helper_caller_frame_from_banks(
         InlineParentFrame {
             jitcode_index: jitcode_index as u32,
             call_jitcode_pc: Some(call_jit_pc),
+            helper_entry_call_pc: None,
             resume_pc: Some(resume_marker_jit_pc),
             call_stack_overrides: Vec::new(),
             blackhole: None,
@@ -4670,6 +4673,7 @@ fn compute_paused_helper_call_entry_frame<Sym: WalkSym>(
     Ok(InlineParentFrame {
         jitcode_index: jitcode_index as u32,
         call_jitcode_pc: Some(call_jit_pc),
+        helper_entry_call_pc: None,
         resume_pc: Some(resume_marker_jit_pc),
         call_stack_overrides: Vec::new(),
         blackhole: None,
@@ -4960,6 +4964,7 @@ fn compute_inline_helper_call_entry_frame_with<Sym: WalkSym>(
     Ok(InlineParentFrame {
         jitcode_index,
         call_jitcode_pc: None,
+        helper_entry_call_pc: Some(call_jit_pc),
         resume_pc: Some(resume_marker_jit_pc),
         call_stack_overrides: Vec::new(),
         blackhole: capture_inline_parent_blackhole(ctx, jitcode_index, call_jit_pc),
@@ -5468,22 +5473,32 @@ fn python_resume_frame(frame: &InlineParentFrame) -> bool {
 /// banks. Holes stay holes: filling them from `CalleeLocalsShadow` mixes
 /// the inlined callee onto the caller. A box-count miss refuses the
 /// snapshot rather than keeping a different pc.
-fn parent_frame_at_call_return<Sym: WalkSym>(
+pub(super) fn parent_frame_at_call_return<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     mut frame: InlineParentFrame,
     paused: Option<&LiveFrameRegs>,
     use_outer: bool,
 ) -> Result<InlineParentFrame, DispatchError> {
-    let Some(call_pc) = frame.call_jitcode_pc else {
+    let from_call_entry = frame.call_jitcode_pc.is_none() && frame.helper_entry_call_pc.is_some();
+    let Some(call_pc) = frame.call_jitcode_pc.or(frame.helper_entry_call_pc) else {
         return Ok(frame);
     };
     let Some(pjc) = crate::state::pyjitcode_for_jitcode_index(frame.jitcode_index as i32) else {
+        if from_call_entry {
+            return Err(DispatchError::GuardResumeCoordinateUnavailable { pc: call_pc });
+        }
         return Ok(frame);
     };
     if pjc.code_ptr.is_null() {
+        if from_call_entry {
+            return Err(DispatchError::GuardResumeCoordinateUnavailable { pc: call_pc });
+        }
         return Ok(frame);
     }
     let Some(marker) = inline_call_return_marker(&pjc, call_pc) else {
+        if from_call_entry {
+            return Err(DispatchError::GuardResumeCoordinateUnavailable { pc: call_pc });
+        }
         return Ok(frame);
     };
     if frame.resume_marker_jit_pc == Some(marker) {
@@ -5544,10 +5559,17 @@ fn parent_frame_at_call_return<Sym: WalkSym>(
     if boxes.len() != expected {
         return Err(DispatchError::GuardResumeCoordinateUnavailable { pc: call_pc });
     }
+    frame.call_jitcode_pc = Some(call_pc);
+    frame.helper_entry_call_pc = None;
+    frame.resume_coord = ParentResumeCoord::CallFallthrough(call_pc);
     frame.resume_marker_jit_pc = Some(marker);
     frame.resume_pc = Some(marker);
     frame.boxes = boxes;
-    Ok(with_call_result_slot(frame))
+    let frame = with_call_result_slot(frame);
+    if from_call_entry && frame.result_slot == CallResultSlot::Unknown {
+        return Err(DispatchError::GuardResumeCoordinateUnavailable { pc: call_pc });
+    }
+    Ok(frame)
 }
 
 /// Innermost Python leftover after a CALL (`get_list_of_active_boxes`
@@ -5945,48 +5967,35 @@ fn numbered_helper_sections_blocker_free<Sym: WalkSym>(
     (sections_have_markers, any_blocker, trailing_blocker)
 }
 
-/// True when a helper section [`numbered_helper_sections_blocker_free`]
-/// would scan has a remaining body whose walk, entering every reachable
-/// `inline_call_*` (`pyjitpl.py` `MIFrame.setup`), reaches an unpublished
-/// callee the blackhole would not interpret (`bhimpl_inline_call_*`).
-fn numbered_helper_sections_walk_unpublished_blocker<Sym: WalkSym>(
-    ctx: &WalkContext<'_, '_, Sym>,
-    parent_frames: &[InlineParentFrame],
-) -> bool {
-    let session = ctx.session.borrow();
-    let helper_level_count = session
+/// True when the active numbered helper chain has already executed an
+/// unrewindable effect (heap-writing residual, journaled heap write, or
+/// helper unjournaled effect) since its outermost helper level was
+/// entered, so CALL-entry collapse is forbidden.
+pub(crate) fn numbered_helper_chain_has_effect(session: &WalkSession) -> bool {
+    let helper_levels = session
         .framestack
         .iter()
         .rev()
         .take_while(|frame| frame.is_helper_level())
         .count();
-    let split = parent_frames.len().saturating_sub(helper_level_count);
-    for frame in &parent_frames[..split] {
-        if !crate::state::jitcode_is_transparent_helper(frame.jitcode_index as i32) {
-            continue;
-        }
-        if let Some(pc) = frame.resume_marker_jit_pc {
-            if helper_walk_reaches_unpublished_blocker(
-                frame.jitcode_index as usize,
-                pc,
-                &mut Vec::new(),
-            ) {
-                return true;
-            }
-        }
-    }
-    for frame in &parent_frames[split..] {
-        if let Some(pc) = frame.resume_marker_jit_pc {
-            if helper_walk_reaches_unpublished_blocker(
-                frame.jitcode_index as usize,
-                pc,
-                &mut Vec::new(),
-            ) {
-                return true;
-            }
-        }
-    }
-    false
+    let outer_index = session.framestack.len() - helper_levels;
+    let Some(outer) = session.framestack.get(outer_index) else {
+        return false;
+    };
+    let heap_moved = fbw_heap_writing_effect_count() != outer.entry_heap_writing_effects;
+    let journal_delta = fbw_journaled_effect_delta_since(outer.entry_journal_mark);
+    // `store_attr_direct` (`self.n += 1` in `__index__`) bumps the
+    // executed odometer and not the list/cell journals
+    // (`capture_converted_driver_helper_guard`). The portal `outer`
+    // mark also contains that body's own stores (`stop.value = i % 7`);
+    // the outermost helper's mark is taken at the `range(...)` CALL,
+    // after those, so a pure-load `__index__` still CALL-collapses
+    // (`functional.py` `compute_range_length` emptiness). A store
+    // inside the helper-reached callee is past that CALL
+    // (`pyjitpl.py` `capture_resumedata`; `blackhole.py`
+    // `convert_and_run_from_pyjitpl` copies `MIFrame.pc`).
+    let helper_effect_past_call = helper_unjournaled_effect_since(outer.entry_journal_mark);
+    heap_moved || journal_delta != 0 || helper_effect_past_call
 }
 
 /// Resume of a guard at `op_pc` inside a numbered helper chain:
@@ -6026,7 +6035,7 @@ pub(crate) fn numbered_helper_guard_resume<Sym: WalkSym>(
         pc: op_pc,
         symbolic: 0,
     };
-    let (heap_moved, journal_delta, outer_index, helper_effect_past_call) = {
+    let (chain_has_effect, outer_index) = {
         let session = ctx.session.borrow();
         let helper_levels = session
             .framestack
@@ -6035,34 +6044,10 @@ pub(crate) fn numbered_helper_guard_resume<Sym: WalkSym>(
             .take_while(|frame| frame.is_helper_level())
             .count();
         let outer_index = session.framestack.len() - helper_levels;
-        let Some(outer) = session.framestack.get(outer_index) else {
+        if session.framestack.get(outer_index).is_none() {
             return Err(refused);
-        };
-        let heap_moved = fbw_heap_writing_effect_count() != outer.entry_heap_writing_effects;
-        let journal_delta = fbw_journaled_effect_delta_since(outer.entry_journal_mark);
-        // `store_attr_direct` (`self.n += 1` in `__index__`) bumps the
-        // executed odometer and not the list/cell journals
-        // (`capture_converted_driver_helper_guard`). The portal `outer`
-        // mark also contains that body's own stores (`stop.value = i % 7`);
-        // the outermost helper's mark is taken at the `range(...)` CALL,
-        // after those, so a pure-load `__index__` still CALL-collapses
-        // (`functional.py` `compute_range_length` emptiness). A store
-        // inside the helper-reached callee is past that CALL
-        // (`pyjitpl.py` `capture_resumedata`; `blackhole.py`
-        // `convert_and_run_from_pyjitpl` copies `MIFrame.pc`).
-        let helper_effect_past_call = session
-            .framestack
-            .iter()
-            .rev()
-            .take_while(|frame| frame.is_helper_level())
-            .last()
-            .is_some_and(|frame| helper_unjournaled_effect_since(frame.entry_journal_mark));
-        (
-            heap_moved,
-            journal_delta,
-            outer_index,
-            helper_effect_past_call,
-        )
+        }
+        (numbered_helper_chain_has_effect(&session), outer_index)
     };
     if runnable {
         if fbw_debug_abort_enabled() {
@@ -6070,7 +6055,7 @@ pub(crate) fn numbered_helper_guard_resume<Sym: WalkSym>(
         }
         return Ok(NumberedHelperGuard::Frames(parent_frames));
     }
-    if heap_moved || journal_delta != 0 || helper_effect_past_call {
+    if chain_has_effect {
         // The residual already ran. CALL-entry collapse would re-enter
         // the Python CALL and run the callback twice (`blackhole.py`
         // `convert_and_run_from_pyjitpl` copies `MIFrame.pc`). Forward
@@ -6140,10 +6125,12 @@ pub(crate) fn numbered_helper_guard_resume<Sym: WalkSym>(
 /// [`helper_resume_reaches_blocker`] consults, cover every helper the
 /// remaining body can still enter.
 ///
-/// Admission predicts the walk, which enters callable inline callees
-/// (`pyjitpl.py` `MIFrame.setup`), while the blackhole calls them natively
-/// (`bhimpl_inline_call_*`); an unpublished blocker behind a callable callee
-/// is reached by the walk after the callback has run.
+/// Note: callable `inline_call_*` callees run natively in the blackhole
+/// (`bhimpl_inline_call_*`), so `numbered_helper_sections_blocker_free`
+/// counts only their possible effect. The walker preserves that invariant
+/// dynamically in `run_inline_call_subwalk` by residualizing any published
+/// callee whose own body reaches a resume blocker once the numbered chain
+/// has executed an unrewindable effect.
 ///
 /// `post_call_pc` is the residual's next jitcode pc — the same value
 /// the later `ctx.live_after_jit_pc = op.next_pc` assigns before those
@@ -6197,10 +6184,7 @@ pub(crate) fn helper_may_force_resumes_in_frame<Sym: WalkSym>(
         Ok((frames, runnable, _)) => {
             let (sections_have_markers, any_blocker, _) =
                 numbered_helper_sections_blocker_free(ctx, &frames);
-            runnable
-                && sections_have_markers
-                && !any_blocker
-                && !numbered_helper_sections_walk_unpublished_blocker(ctx, &frames)
+            runnable && sections_have_markers && !any_blocker
         }
         Err(_) => false,
     }
@@ -6339,6 +6323,7 @@ fn helper_innermost_resume_frame<Sym: WalkSym>(
     Ok(InlineParentFrame {
         jitcode_index: jitcode_index as u32,
         call_jitcode_pc: None,
+        helper_entry_call_pc: None,
         resume_pc: Some(helper_jitcode_pc),
         call_stack_overrides: Vec::new(),
         blackhole: None,

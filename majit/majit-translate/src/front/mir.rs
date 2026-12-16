@@ -12483,7 +12483,7 @@ pub(crate) fn graph_identity_of_fun_decl_with_instance_args(
 fn source_file_of_span(llbc: &Llbc, span: &majit_charon_reader::ullbc::SpanRef) -> Option<String> {
     llbc.span_data(span)
         .and_then(|span| llbc.file_path(span.file_id))
-        .map(str::to_string)
+        .map(|path| path.replace('\\', "/"))
 }
 
 /// File from a TypeDecl or GlobalDecl whose `item_meta.name_path` is the

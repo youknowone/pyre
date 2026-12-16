@@ -594,14 +594,6 @@ mod imp {
         _exchange_buffer: usize,
     ) {
     }
-
-    #[cfg(majit_fnaddr_fragments)]
-    pub(crate) mod __majit_fnaddr {
-        include!(concat!(
-            env!("MAJIT_FNADDR_PUBLICATION_DIR"),
-            "/majit_rlib__jit_libffi__imp.rs"
-        ));
-    }
 }
 
 pub use imp::*;

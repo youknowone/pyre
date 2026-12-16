@@ -2386,149 +2386,31 @@ fn helper_resume_blocker_summary(
     )
 }
 
-/// CFG successors of `d` for a remaining-body walk from a resume pc.
-///
-/// Both arms of every branch, the same `goto` / `goto_if_*` / `switch`
-/// decode [`summarize_body_blockers_from`] uses, without folding on a
-/// known discriminant. A `switch` whose table is missing widens to every
-/// instruction start.
-fn helper_walk_successors(
-    code: &[u8],
-    d: &crate::jitcode_runtime::DecodedOp,
-    payload_descrs: Option<&[DescrRef]>,
-    all_starts: &[usize],
-) -> Vec<usize> {
-    let label = label_operand_offset(d.argcodes).map(|off| read_label(code, d, off));
-    match d.opname {
-        "ref_return" | "int_return" | "float_return" | "void_return" | "abort" | "unreachable" => {
-            Vec::new()
-        }
-        "goto" => label.into_iter().collect(),
-        "raise" | "reraise" => crate::jitcode_dispatch::try_catch_exception_at(code, d.next_pc)
-            .into_iter()
-            .collect(),
-        "switch" => match descr_operand_index(code, d)
-            .and_then(|index| switch_descr_targets_in(payload_descrs, index))
-        {
-            Some(mut targets) => {
-                targets.push(d.next_pc);
-                targets
-            }
-            None => all_starts.to_vec(),
-        },
-        _ => {
-            let mut succs = Vec::new();
-            if let Some(target) = label {
-                succs.push(target);
-            }
-            succs.push(d.next_pc);
-            succs
-        }
-    }
-}
-
-/// `inline_call_*` descr indices reachable in `code` from `from_pc` onward.
-///
-/// Starts at `from_pc` and follows [`helper_walk_successors`]. `callee_summary`
-/// in [`summarize_body_blockers_from`] also runs for points before the resume
-/// pc (`!resumed`), so that hook cannot collect the remaining body alone.
-fn helper_walk_reachable_inline_call_descrs(
-    code: &[u8],
-    from_pc: usize,
-    payload_descrs: Option<&[DescrRef]>,
-) -> Option<Vec<usize>> {
-    let mut starts = Vec::new();
-    let mut pc = 0usize;
-    while let Some(d) = crate::jitcode_runtime::decode_op_at(code, pc) {
-        starts.push(pc);
-        pc = d.next_pc;
-        if pc >= code.len() {
-            break;
-        }
-    }
-    if pc < code.len() || starts.binary_search(&from_pc).is_err() {
-        return None;
-    }
-    let mut visited = vec![false; code.len().max(1)];
-    let mut work = vec![from_pc];
-    let mut descrs = Vec::new();
-    while let Some(pc) = work.pop() {
-        if visited.get(pc).copied().unwrap_or(true) {
-            continue;
-        }
-        visited[pc] = true;
-        let Some(d) = crate::jitcode_runtime::decode_op_at(code, pc) else {
-            return None;
-        };
-        if d.opname.starts_with("inline_call") {
-            // Same `d` operand `summarize_body_blockers_from` names, via the
-            // payload-descr-aware index helper (`descr_operand_index`).
-            if let Some(descr_index) = descr_operand_index(code, &d) {
-                descrs.push(descr_index);
-            }
-        }
-        for succ in helper_walk_successors(code, &d, payload_descrs, &starts) {
-            if starts.binary_search(&succ).is_ok() {
-                work.push(succ);
-            }
-        }
-    }
-    Some(descrs)
-}
-
-/// The walker, continuing this helper body from `pc`, enters every
-/// reachable `inline_call_*` callee (`pyjitpl.py` `MIFrame.setup`).
-/// The walk recurses through every reachable inline callee, published
-/// or not. Returns true when such a callee reaches an unpublished
-/// (`!is_callable_fnaddr`) callee for which
-/// [`helper_resume_reaches_blocker`]`(callee, 0, None)` is true.
-///
-/// The blackhole calls a callable `fnaddr` natively (`bhimpl_inline_call_*`);
-/// the walker still enters it (`run_inline_call_subwalk`). An unpublished
-/// blocker behind a published wrapper is therefore reached by the walk
-/// after a may-force callback has already run.
-/// A JitCode is revisited when it is re-entered at a different pc, because a
-/// scan from a resume pc does not cover the body before it.
-pub(crate) fn helper_walk_reaches_unpublished_blocker(
-    jitcode_index: usize,
-    pc: usize,
-    seen: &mut Vec<(usize, usize)>,
+/// True when entering `callee_index` as an inline subwalk after a numbered
+/// helper chain has already executed an unrewindable effect would push a
+/// helper section the blackhole cannot finish (`helper_resume_reaches_blocker`),
+/// while the callee itself has a callable `fnaddr` (`bhimpl_inline_call_*`)
+/// so `run_inline_call_subwalk` can residualize it natively before executing
+/// any op of its body.
+pub(crate) fn numbered_helper_callee_must_residualize(
+    session: &WalkSession,
+    callee_index: usize,
 ) -> bool {
-    if seen.contains(&(jitcode_index, pc)) {
+    if session.helper_chain() != HelperChain::Numbered
+        || !super::resume_snapshot::numbered_helper_chain_has_effect(session)
+    {
         return false;
     }
-    seen.push((jitcode_index, pc));
-    let Some(pjc) = crate::state::pyjitcode_for_jitcode_index(jitcode_index as i32) else {
-        return true;
-    };
-    let payload = std::sync::Arc::clone(&pjc);
-    let payload_descrs = helper_resume_codeless_descrs(&payload);
-    let Some(descrs) = helper_walk_reachable_inline_call_descrs(
-        payload.jitcode.code.as_slice(),
-        pc,
-        payload_descrs,
-    ) else {
-        return true;
-    };
-    for descr_index in descrs {
-        let Some(callee) = helper_resume_descr_at(payload_descrs, descr_index)
-            .and_then(|descr| descr.as_jitcode_descr().map(|jc| jc.jitcode_index()))
-        else {
-            continue;
-        };
-        let calls_native = jitcode_fnaddr_for_descr_in(payload_descrs, descr_index)
-            .is_some_and(|fnaddr| !blackhole_interprets_inline_callee(fnaddr));
-        if !calls_native && helper_resume_reaches_blocker(callee, 0, None) {
-            return true;
-        }
-        // Recurse through every reachable inline callee, published or not:
-        // an unpublished callee's blackhole summary can be clear while a
-        // callable callee behind it still reaches an unpublished blocker.
-        if helper_walk_reaches_unpublished_blocker(callee, 0, seen) {
-            return true;
-        }
+    if crate::jitcode_runtime::operation_error_attach_tb_access_directly_jitcode_index()
+        == Some(callee_index)
+    {
+        return false;
     }
-    false
+    let Some(jc) = crate::jitcode_runtime::get_jitcode_ref_by_index(callee_index) else {
+        return false;
+    };
+    !blackhole_interprets_inline_callee(jc.fnaddr)
+        && helper_resume_reaches_blocker(callee_index, 0, None)
 }
 
 /// Why a descent into a body is refused.
@@ -7375,6 +7257,7 @@ pub(crate) fn portal_parent_from_helper_outer<Sym: WalkSym>(
         InlineParentFrame {
             jitcode_index,
             call_jitcode_pc: Some(call_jit_pc),
+            helper_entry_call_pc: None,
             resume_pc: Some(marker),
             call_stack_overrides: Vec::new(),
             blackhole: None,
@@ -11625,7 +11508,13 @@ fn walker_inline_builtin_call<Sym: WalkSym>(
     // `OperatorTail::TypeCallNew` (`operator_continuation_parent_frame`),
     // which is a real `descr_call` continuation, so the wrapper itself is
     // `HelperReturn::CallResult`.
-    let helper_return = HelperReturn::CallResult;
+    let helper_return = if ctx.fbw_mode.transparent_helper_subwalk
+        && ctx.fbw_mode.helper_return == HelperReturn::CalleePrologue
+    {
+        HelperReturn::CalleePrologue
+    } else {
+        HelperReturn::CallResult
+    };
     let Some(mut site) = capture_builtin_wrapper_call_site(
         ctx,
         op,
@@ -13099,7 +12988,13 @@ fn try_walker_inline_type_call_builtin_init<Sym: WalkSym>(
     ctx.fbw_mode.subwalk_floor = Some(rewind.pre_fold_pos);
     ctx.fbw_mode.inline_caller_py_pc = Some(call_site_py_pc);
     ctx.fbw_mode.transparent_helper_jitcode_index = Some(jitcode.index());
-    ctx.fbw_mode.helper_return = HelperReturn::CallResult;
+    ctx.fbw_mode.helper_return = if saved_fbw_mode.transparent_helper_subwalk
+        && saved_fbw_mode.helper_return == HelperReturn::CalleePrologue
+    {
+        HelperReturn::CalleePrologue
+    } else {
+        HelperReturn::CallResult
+    };
     if !saved_fbw_mode.transparent_helper_subwalk {
         super::vable_ops::bind_paused_caller_regs(
             ctx.session,
@@ -19511,31 +19406,41 @@ pub(crate) fn try_walker_inline_super_property_get<Sym: WalkSym>(
         return Ok(None);
     }
 
-    let arg_concretes = vec![
-        ConcreteValue::Ref(fget),
-        ConcreteValue::Null,
-        ConcreteValue::Ref(concrete_self),
-    ];
     let fget_const = ctx.trace_ctx.const_ref(fget as i64);
+    let super_const = ctx.trace_ctx.const_ref(concrete_super as i64);
+    let w_descr_const = ctx.trace_ctx.const_ref(w_descr as i64);
+    let interned_apparent =
+        apparent.map(|a| (a, super::specialize::intern_apparent_super_class(ctx, a)));
+    let objtype_const = interned_apparent
+        .as_ref()
+        .map(|(_, (o, _, _))| *o)
+        .unwrap_or_else(|| ctx.trace_ctx.const_ref(objtype as i64));
+    let cls_const = ctx.trace_ctx.const_ref(concrete_cls as i64);
+    let self_const = ctx.trace_ctx.const_ref(concrete_self as i64);
     let pre_fold_pos = ctx.trace_ctx.get_trace_position();
 
     // LOAD_SUPER_ATTR names the global callable explicitly.  Pin it before
     // baking the builtin implementation, just as the non-Python result fold
     // does; the rewind below removes this guard if the callee walk declines.
     if !global_super.is_constant() {
-        let expected = ctx.trace_ctx.const_ref(concrete_super as i64);
         walker_emit_fold_guard_with_snapshot(
             ctx,
             op.pc,
             OpCode::GuardValue,
-            &[global_super, expected],
+            &[global_super, super_const],
         )?;
         ctx.trace_ctx
             .heap_cache_mut()
-            .replace_box(global_super, expected);
+            .replace_box(global_super, super_const);
     }
-    if let Some(apparent) = apparent {
-        let cls_const = ctx.trace_ctx.const_ref(concrete_cls as i64);
+    let concrete_self = super::specialize::live_box_ref(ctx, self_const, concrete_self);
+    let concrete_cls = super::specialize::live_box_ref(ctx, cls_const, concrete_cls);
+    let objtype = super::specialize::live_box_ref(ctx, objtype_const, objtype);
+    let w_descr = super::specialize::live_box_ref(ctx, w_descr_const, w_descr);
+    let fget = super::specialize::live_box_ref(ctx, fget_const, fget);
+    if let Some((apparent, (objtype_const, receiver_type_const, receiver_map_const))) =
+        interned_apparent
+    {
         if !cls.is_constant() {
             walker_emit_fold_guard_with_snapshot(
                 ctx,
@@ -19545,6 +19450,13 @@ pub(crate) fn try_walker_inline_super_property_get<Sym: WalkSym>(
             )?;
             ctx.trace_ctx.heap_cache_mut().replace_box(cls, cls_const);
         }
+        let apparent = super::specialize::live_apparent_super_class(
+            ctx,
+            apparent,
+            objtype_const,
+            receiver_type_const,
+            receiver_map_const,
+        );
         super::specialize::walker_guard_apparent_super_class(
             ctx,
             op.pc,
@@ -19564,7 +19476,15 @@ pub(crate) fn try_walker_inline_super_property_get<Sym: WalkSym>(
             class_mode,
         )?;
     }
+    let concrete_self = super::specialize::live_box_ref(ctx, self_const, concrete_self);
+    let w_descr = super::specialize::live_box_ref(ctx, w_descr_const, w_descr);
+    let fget = super::specialize::live_box_ref(ctx, fget_const, fget);
     walker_pin_descriptor_slot(ctx, op.pc, w_descr, crate::descr::property_fget_descr())?;
+    let arg_concretes = vec![
+        ConcreteValue::Ref(fget),
+        ConcreteValue::Null,
+        ConcreteValue::Ref(concrete_self),
+    ];
 
     let inlined = try_walker_inline_resolved_user_call(
         ctx,
@@ -19654,12 +19574,11 @@ pub(crate) fn try_walker_inline_super_proxy_property_get<Sym: WalkSym>(
         return Ok(None);
     }
 
-    let arg_concretes = vec![
-        ConcreteValue::Ref(fget),
-        ConcreteValue::Null,
-        ConcreteValue::Ref(concrete_self),
-    ];
     let fget_const = ctx.trace_ctx.const_ref(fget as i64);
+    let objtype_const = ctx.trace_ctx.const_ref(objtype as i64);
+    let w_descr_const = ctx.trace_ctx.const_ref(w_descr as i64);
+    let cls_const = ctx.trace_ctx.const_ref(concrete_cls as i64);
+    let self_const = ctx.trace_ctx.const_ref(concrete_self as i64);
     let pre_fold_pos = ctx.trace_ctx.get_trace_position();
     let (self_op, cls_op) = super::specialize::walker_guard_and_read_super_proxy(
         ctx,
@@ -19670,6 +19589,11 @@ pub(crate) fn try_walker_inline_super_proxy_property_get<Sym: WalkSym>(
         concrete_cls,
         objtype,
     )?;
+    let concrete_self = super::specialize::live_box_ref(ctx, self_const, concrete_self);
+    let concrete_cls = super::specialize::live_box_ref(ctx, cls_const, concrete_cls);
+    let objtype = super::specialize::live_box_ref(ctx, objtype_const, objtype);
+    let w_descr = super::specialize::live_box_ref(ctx, w_descr_const, w_descr);
+    let fget = super::specialize::live_box_ref(ctx, fget_const, fget);
     super::specialize::walker_emit_super_attr_lookup_guards(
         ctx,
         op.pc,
@@ -19680,7 +19604,15 @@ pub(crate) fn try_walker_inline_super_proxy_property_get<Sym: WalkSym>(
         objtype,
         false,
     )?;
+    let concrete_self = super::specialize::live_box_ref(ctx, self_const, concrete_self);
+    let w_descr = super::specialize::live_box_ref(ctx, w_descr_const, w_descr);
+    let fget = super::specialize::live_box_ref(ctx, fget_const, fget);
     walker_pin_descriptor_slot(ctx, op.pc, w_descr, crate::descr::property_fget_descr())?;
+    let arg_concretes = vec![
+        ConcreteValue::Ref(fget),
+        ConcreteValue::Null,
+        ConcreteValue::Ref(concrete_self),
+    ];
 
     let inlined = try_walker_inline_resolved_user_call(
         ctx,
@@ -23564,6 +23496,7 @@ pub(crate) fn send_ex_continuation_parent_frame(generator: OpRef) -> Option<Inli
     Some(InlineParentFrame {
         jitcode_index: jitcode_index as u32,
         call_jitcode_pc: None,
+        helper_entry_call_pc: None,
         resume_pc: Some(resume_pc),
         call_stack_overrides: Vec::new(),
         blackhole: None,
@@ -23594,6 +23527,7 @@ pub(crate) fn send_ex_finished_after_teardown_parent_frame(
     Some(InlineParentFrame {
         jitcode_index: jitcode_index as u32,
         call_jitcode_pc: None,
+        helper_entry_call_pc: None,
         resume_pc: Some(after_teardown),
         call_stack_overrides: Vec::new(),
         blackhole: None,
@@ -27544,7 +27478,13 @@ fn run_inline_call_subwalk<Sym: WalkSym>(
     // replaying it (`ResidualDestWrite::ResidualFallback`). A parked
     // `operator_residual_pc` is that residualize: skip the body walk.
     let operator_residual_decline = take_operator_residual_decline::<Sym>(pc);
-    if !operator_residual_decline {
+    let blocker_residual_decline = uses_global_descr_pool
+        && numbered_helper_callee_must_residualize(
+            &ctx.session.borrow(),
+            sub_body.jitcode_index.unwrap_or(sub_index),
+        );
+    let pre_walk_residual_decline = operator_residual_decline || blocker_residual_decline;
+    if !pre_walk_residual_decline {
         keep_residual_recordings_across_suspend::<Sym>();
         resume_residual_caller_by_dest_write::<Sym>();
     }
@@ -27557,7 +27497,7 @@ fn run_inline_call_subwalk<Sym: WalkSym>(
     );
     let saved_subwalk_floor = ctx.fbw_mode.subwalk_floor;
     ctx.fbw_mode.subwalk_floor = Some(pre_fold_pos);
-    let walk = if operator_residual_decline {
+    let walk = if pre_walk_residual_decline {
         Err(DispatchError::OrthodoxSubWalkTraceUnsupported { pc, symbolic: 0 })
     } else if !uses_global_descr_pool {
         run_sub_jitcode_walk(

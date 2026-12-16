@@ -1354,7 +1354,37 @@ impl PyJitCode {
     /// (`pyjitpl.py`) reads the liveness of the `-live-` that governs
     /// the resume pc, so the popped rows apply only while the after-pop
     /// marker is the last `-live-` at or before `jit_pc`.
+    fn is_inline_call_continuation_pc(&self, jit_pc: usize) -> bool {
+        let conts = &self.metadata.inline_call_continuations;
+        if conts.is_empty() {
+            return false;
+        }
+        let end = conts.partition_point(|&(pc, _)| pc <= jit_pc);
+        let Some(&(call_pc, _)) = end.checked_sub(1).map(|idx| &conts[idx]) else {
+            return false;
+        };
+        if jit_pc == call_pc {
+            return true;
+        }
+        let code = self.jitcode.code.as_slice();
+        let Some(call) = crate::jitcode_runtime::decode_op_at(code, call_pc) else {
+            return false;
+        };
+        let marker = call.next_pc;
+        let range_end = crate::jitcode_runtime::decode_op_at(code, marker)
+            .filter(|op| op.opname == "live")
+            .map_or(marker, |live| live.next_pc);
+        jit_pc < range_end
+    }
+
     fn after_pops_rows_for_jitcode_pc(&self, jit_pc: usize) -> Option<Vec<(u8, u16, u16)>> {
+        // Synthetic inline-call landings carry their own paused-stack rows over
+        // `[call_pc, live.next_pc)` in `pcdep_by_jit_pc` /
+        // `pcdep_trivia_marker_by_jit_pc`, independent of the preceding opcode's
+        // `py_exact_by_jit_pc`.
+        if self.is_inline_call_continuation_pc(jit_pc) {
+            return None;
+        }
         let after = &self.metadata.pcdep_after_pops_by_jit_pc;
         if after.is_empty() {
             return None;

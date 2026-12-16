@@ -2442,7 +2442,11 @@ impl<'a> Lowering<'a> {
                     // a later `len` would rtype as `FixedSizeListRepr`
                     // `ll_fixed_length` / `getarraysize` on `VEC_CAP_WORD`.
                     if self.len_shadow[dest_local].is_some()
-                        && self.var_or_ty_is_native_kind_none_vec(&args[0], first_arg_ty.as_ref())
+                        && self.var_or_ty_is_native_kind_none_vec_with_local(
+                            &args[0],
+                            first_arg_ty.as_ref(),
+                            arg_locals.first().copied().flatten(),
+                        )
                     {
                         let wrap = self.body.locals.locals.get(dest_local).is_some_and(|loc| {
                             tyref_is_u8_window(&loc.ty, self.llbc)
@@ -6683,12 +6687,17 @@ impl<'a> Lowering<'a> {
                             self.graph.set_goto(bb_id, target_bb, link_args);
                             return Ok(());
                         }
-                        // Kind-None native Vec (`Vec<u8>`, `*mut Vec<u8>`):
+                        // Kind-None native Vec header (`*mut Vec<u8>`, `&*ptr`,
+                        // `&Vec<u8>`/`&mut Vec<u8>` param or return):
                         // `ll_vec_as_len` reads `VEC_LEN_WORD` (`rlist.py`
                         // `ll_length`, `rrustvec.rs` `RustVecRepr::rtype_len`).
                         // Residual `__len` rtypes as `FixedSizeListRepr`
                         // `ll_fixed_length` / `getarraysize` on `VEC_CAP_WORD`.
-                        if self.var_or_ty_is_native_kind_none_vec(&args[0], first_arg_ty.as_ref()) {
+                        if self.var_or_ty_is_native_kind_none_vec_with_local(
+                            &args[0],
+                            first_arg_ty.as_ref(),
+                            arg_locals.first().copied().flatten(),
+                        ) {
                             let len = self.emit_native_vec_as_len(mir_bb, args[0].clone());
                             let bb_id = self.emit_bb(mir_bb);
                             if is_container_is_empty {
@@ -7233,6 +7242,11 @@ impl<'a> Lowering<'a> {
                         || first_arg_ty
                             .as_ref()
                             .is_some_and(|ty| tyref_is_u8_list(ty, self.llbc)))
+                    && !self.var_or_ty_is_native_kind_none_vec_with_local(
+                        &args[0],
+                        first_arg_ty.as_ref(),
+                        arg_locals.first().copied().flatten(),
+                    )
                 {
                     let ptr = self.emit_list_items_ccharp(mir_bb, args[0].clone());
                     self.local_var[dest_local] = Some(LocalValue::One(ptr));

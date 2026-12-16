@@ -5923,21 +5923,6 @@ impl<'a> Lowering<'a> {
         self.emit_native_vec_as_len_of_header(mir_bb, header)
     }
 
-    /// Kind-None native Vec owner: the TyRef, or the Input `class_root`
-    /// when the operand type is missing (`rlist.py` `ll_length`).
-    pub(in crate::front::mir) fn var_or_ty_is_native_kind_none_vec(
-        &self,
-        var: &Variable,
-        src_ty: Option<&TyRef>,
-    ) -> bool {
-        if src_ty.is_some_and(|ty| tyref_is_native_kind_none_vec(ty, self.llbc)) {
-            return true;
-        }
-        self.source_named_instance_root(var)
-            .as_deref()
-            .is_some_and(native_kind_none_vec_spelling)
-    }
-
     fn emit_native_vec_as_len_of_header(&mut self, mir_bb: usize, header: Variable) -> Variable {
         self.emit_path_call(
             mir_bb,
@@ -5945,6 +5930,69 @@ impl<'a> Lowering<'a> {
             vec![header],
             ValueType::Int,
         )
+    }
+
+    pub(in crate::front::mir) fn var_is_native_vec_header_local(&self, var: &Variable) -> bool {
+        self.native_vec_header_locals
+            .iter()
+            .enumerate()
+            .any(|(local, marked)| {
+                *marked
+                    && self
+                        .local_var
+                        .get(local)
+                        .and_then(Option::as_ref)
+                        .and_then(|value| value.one().ok())
+                        .is_some_and(|current| current == *var)
+            })
+    }
+
+    /// Kind-None native `{cap, ptr, len}` `Vec` header (`*mut Vec<u8>`,
+    /// `&*ptr` deref/reborrow, `&Vec<u8>`/`&mut Vec<u8>` parameter or call
+    /// return, or propagated `list_view_native_vec`). Owned by-value
+    /// `Vec<u8>` locals (and borrows `&owned_local`) lower as GC `ListRepr`
+    /// and return `false` (`rgc.nonmoving_raw_ptr_for_resizable_list` + `__len`).
+    pub(in crate::front::mir) fn var_or_ty_is_native_kind_none_vec_with_local(
+        &self,
+        var: &Variable,
+        src_ty: Option<&TyRef>,
+        arg_local: Option<usize>,
+    ) -> bool {
+        if src_ty.is_some_and(|ty| tyref_is_raw_ptr_native_kind_none_vec(ty, self.llbc)) {
+            return true;
+        }
+        if let Some(local) = arg_local
+            && (self
+                .native_vec_header_locals
+                .get(local)
+                .copied()
+                .unwrap_or(false)
+                || self
+                    .list_view_native_vec
+                    .get(local)
+                    .copied()
+                    .unwrap_or(false))
+        {
+            return true;
+        }
+        if self.var_is_native_vec_header_local(var) {
+            return true;
+        }
+        self.list_view_local_of_var(var).is_some_and(|local| {
+            self.list_view_native_vec
+                .get(local)
+                .copied()
+                .unwrap_or(false)
+        })
+    }
+
+    /// Kind-None native Vec header check without a known MIR operand local.
+    pub(in crate::front::mir) fn var_or_ty_is_native_kind_none_vec(
+        &self,
+        var: &Variable,
+        src_ty: Option<&TyRef>,
+    ) -> bool {
+        self.var_or_ty_is_native_kind_none_vec_with_local(var, src_ty, None)
     }
 
     /// FunDecl slots that take the two-word pair/window ABI.
@@ -7094,6 +7142,114 @@ pub(in crate::front::mir) fn tyref_is_native_kind_none_vec(ty: &TyRef, llbc: &Ll
     tyref_input_class_root(ty, llbc, no_tombstoned_leaves(), None)
         .as_deref()
         .is_some_and(native_kind_none_vec_spelling)
+}
+
+/// `*mut Vec<T>` / `*const Vec<T>` (and `&*mut Vec<T>`) of a kind-None
+/// native `Vec`. Bare `Vec<T>` and `&Vec<T>` return `false`.
+pub(in crate::front::mir) fn tyref_is_raw_ptr_native_kind_none_vec(
+    ty: &TyRef,
+    llbc: &Llbc,
+) -> bool {
+    tyref_is_native_kind_none_vec(ty, llbc)
+        && tyref_node(ty, llbc)
+            .and_then(|n| strip_ty_wrappers(n, llbc))
+            .is_some_and(|n| n.get("RawPtr").is_some())
+}
+
+/// `&Vec<T>` / `&mut Vec<T>` of a kind-None native `Vec` (never bare
+/// `Vec<T>` or `*mut Vec<T>`).
+pub(in crate::front::mir) fn tyref_is_ref_native_kind_none_vec(ty: &TyRef, llbc: &Llbc) -> bool {
+    tyref_is_native_kind_none_vec(ty, llbc)
+        && tyref_node(ty, llbc)
+            .and_then(|n| strip_ty_indirections(n, llbc))
+            .is_some_and(|n| {
+                n.get("Ref").is_some()
+                    && strip_ty_wrappers(n, llbc).is_some_and(|inner| inner.get("RawPtr").is_none())
+            })
+}
+
+fn place_is_native_vec_header(place: &Place, mark: &[bool], llbc: &Llbc) -> bool {
+    if tyref_is_raw_ptr_native_kind_none_vec(&place.ty, llbc) {
+        return true;
+    }
+    match &place.kind {
+        PlaceKind::Local(i) => mark.get(*i as usize).copied().unwrap_or(false),
+        PlaceKind::Projection(inner, _) => place_is_native_vec_header(inner, mark, llbc),
+        PlaceKind::Global { .. } | PlaceKind::Unknown => false,
+    }
+}
+
+/// Locals that hold a 24-byte native `{cap, ptr, len}` kind-None `Vec<T>`
+/// header rather than a 16-byte GC `ListRepr` `Vec<T>` local: `*mut Vec<T>` /
+/// `*const Vec<T>`, `&Vec<T>` / `&mut Vec<T>` parameters or call results
+/// (`w_bytearray_vec_mut`, `w_array_vec_mut`), and aliases/reborrows derived
+/// from them (`&*ba.data`). Owned `Adt(Vec<T>)` locals and `&owned_local`
+/// borrows stay `false`.
+pub(in crate::front::mir) fn native_vec_header_locals(
+    body: &Unstructured,
+    llbc: &Llbc,
+) -> Vec<bool> {
+    let n = body.locals.locals.len();
+    let arg_count = body.locals.arg_count as usize;
+    let mut native = vec![false; n];
+    for (i, local) in body.locals.locals.iter().enumerate() {
+        if tyref_is_raw_ptr_native_kind_none_vec(&local.ty, llbc)
+            || (i >= 1 && i <= arg_count && tyref_is_ref_native_kind_none_vec(&local.ty, llbc))
+        {
+            native[i] = true;
+        }
+    }
+    for bb in body.body() {
+        if let Ok(TermKind::Call { call, .. }) = bb.term_ref(llbc)
+            && let PlaceKind::Local(dest) = call.dest.kind
+        {
+            let dest = dest as usize;
+            if dest < n
+                && (tyref_is_raw_ptr_native_kind_none_vec(&call.dest.ty, llbc)
+                    || tyref_is_ref_native_kind_none_vec(&call.dest.ty, llbc))
+            {
+                native[dest] = true;
+            }
+        }
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for bb in body.body() {
+            for st in &bb.statements {
+                let Ok(StmtKind::Assign(place, rvalue)) = st.stmt_kind_ref() else {
+                    continue;
+                };
+                let PlaceKind::Local(dest) = place.kind else {
+                    continue;
+                };
+                let dest = dest as usize;
+                if dest >= n || native[dest] {
+                    continue;
+                }
+                if !(tyref_is_raw_ptr_native_kind_none_vec(&place.ty, llbc)
+                    || tyref_is_ref_native_kind_none_vec(&place.ty, llbc))
+                {
+                    continue;
+                }
+                let src_is_native = match rvalue {
+                    Rvalue::Use(Operand::Copy(p) | Operand::Move(p), _)
+                    | Rvalue::Cast(_, Operand::Copy(p) | Operand::Move(p), _) => {
+                        place_is_native_vec_header(p, &native, llbc)
+                    }
+                    Rvalue::Ref { place: p, .. } | Rvalue::RawPtr { place: p, .. } => {
+                        place_is_native_vec_header(p, &native, llbc)
+                    }
+                    _ => false,
+                };
+                if src_is_native {
+                    native[dest] = true;
+                    changed = true;
+                }
+            }
+        }
+    }
+    native
 }
 
 /// `vec_item_spelling` of a kind-None native Vec (`Vec<u8>`,
@@ -8275,10 +8431,13 @@ pub(in crate::front::mir) fn pair_len_shadows(
     Vec<bool>,
     Vec<bool>,
     Vec<bool>,
+    Vec<bool>,
+    Vec<bool>,
 ) {
     let views = objectptr_pair_view_locals(body, llbc);
-    let (mut str_views, mut list_views, list_view_fixed) =
-        body_owner_view_locals(body, llbc, accum);
+    let native_headers = native_vec_header_locals(body, llbc);
+    let (mut str_views, mut list_views, list_view_fixed, list_view_native_vec) =
+        body_owner_view_locals(body, llbc, accum, &native_headers);
     // `RDict` / `HashMap` key parameters are `space.bytes_w` / `str`
     // (`BytesDictStrategy.unwrap`), one `Ptr(STR)` word. A window ABI on
     // those formals splices the key and harvests `equivalent` (`PartialEq::eq`).
@@ -8331,7 +8490,15 @@ pub(in crate::front::mir) fn pair_len_shadows(
         spec,
     );
     assign_u8_window_iter_dest_shadows(body, llbc, &mut len_shadow);
-    (len_shadow, str_views, list_views, list_view_fixed, block_u8)
+    (
+        len_shadow,
+        str_views,
+        list_views,
+        list_view_fixed,
+        list_view_native_vec,
+        native_headers,
+        block_u8,
+    )
 }
 
 /// Length slots for body-local `Iter<u8>` / `Iter<[u8; N]>` / enumerate
@@ -8654,6 +8821,59 @@ pub(in crate::front::mir) fn rvalue_list_view_is_fixed(rvalue: &Rvalue, llbc: &L
     }
 }
 
+pub(in crate::front::mir) fn place_is_native_vec_or_marked(
+    place: &Place,
+    native_headers: &[bool],
+    mark: &[bool],
+    llbc: &Llbc,
+) -> bool {
+    if tyref_is_raw_ptr_native_kind_none_vec(&place.ty, llbc) {
+        return true;
+    }
+    match &place.kind {
+        PlaceKind::Local(i) => {
+            let idx = *i as usize;
+            native_headers.get(idx).copied().unwrap_or(false)
+                || mark.get(idx).copied().unwrap_or(false)
+        }
+        PlaceKind::Projection(inner, _) => {
+            place_is_native_vec_or_marked(inner, native_headers, mark, llbc)
+        }
+        PlaceKind::Global { .. } | PlaceKind::Unknown => false,
+    }
+}
+
+pub(in crate::front::mir) fn operand_is_native_vec_or_marked(
+    op: &Operand,
+    native_headers: &[bool],
+    mark: &[bool],
+    llbc: &Llbc,
+) -> bool {
+    match op {
+        Operand::Copy(place) | Operand::Move(place) => {
+            place_is_native_vec_or_marked(place, native_headers, mark, llbc)
+        }
+        Operand::Const(_) => false,
+    }
+}
+
+pub(in crate::front::mir) fn rvalue_is_native_vec_or_marked(
+    rvalue: &Rvalue,
+    native_headers: &[bool],
+    mark: &[bool],
+    llbc: &Llbc,
+) -> bool {
+    match rvalue {
+        Rvalue::Use(op, _) | Rvalue::Cast(_, op, _) => {
+            operand_is_native_vec_or_marked(op, native_headers, mark, llbc)
+        }
+        Rvalue::Ref { place, .. } | Rvalue::RawPtr { place, .. } => {
+            place_is_native_vec_or_marked(place, native_headers, mark, llbc)
+        }
+        _ => false,
+    }
+}
+
 /// A 1-arg call whose dest is a shared `&[u8]` and whose first argument
 /// is a W2 list owner (`Vec<u8>` / `&mut [u8]` / `Box<[u8]>`).
 pub(in crate::front::mir) fn call_dest_is_w2_list_source(call: &CallPayload, llbc: &Llbc) -> bool {
@@ -8789,12 +9009,14 @@ pub(in crate::front::mir) fn body_owner_view_locals(
     body: &Unstructured,
     llbc: &Llbc,
     accum: &AccumulatorFacts,
-) -> (Vec<bool>, Vec<bool>, Vec<bool>) {
+    native_headers: &[bool],
+) -> (Vec<bool>, Vec<bool>, Vec<bool>, Vec<bool>) {
     let n = body.locals.locals.len();
     let arg_count = body.locals.arg_count as usize;
     let mut str_view = vec![false; n];
     let mut list_view = vec![false; n];
     let mut list_view_fixed = vec![false; n];
+    let mut list_view_native_vec = vec![false; n];
     let mut window_def = vec![false; n];
     let mut pending_window = vec![false; n];
     let mut w1_call_def = vec![false; n];
@@ -8822,6 +9044,16 @@ pub(in crate::front::mir) fn body_owner_view_locals(
                         .is_some_and(|ty| tyref_is_fixed_u8_list(ty, llbc))
                     {
                         list_view_fixed[dest] = true;
+                    }
+                    if call.args.first().is_some_and(|op| {
+                        operand_is_native_vec_or_marked(
+                            op,
+                            native_headers,
+                            &list_view_native_vec,
+                            llbc,
+                        )
+                    }) {
+                        list_view_native_vec[dest] = true;
                     }
                 } else {
                     pending_window[dest] = true;
@@ -8881,6 +9113,29 @@ pub(in crate::front::mir) fn body_owner_view_locals(
                         {
                             list_view_fixed[dest] = true;
                         }
+                        if call.args.first().is_some_and(|op| {
+                            operand_is_native_vec_or_marked(
+                                op,
+                                native_headers,
+                                &list_view_native_vec,
+                                llbc,
+                            )
+                        }) {
+                            list_view_native_vec[dest] = true;
+                        }
+                        changed = true;
+                    } else if list_view[dest]
+                        && !list_view_native_vec[dest]
+                        && call.args.first().is_some_and(|op| {
+                            operand_is_native_vec_or_marked(
+                                op,
+                                native_headers,
+                                &list_view_native_vec,
+                                llbc,
+                            )
+                        })
+                    {
+                        list_view_native_vec[dest] = true;
                         changed = true;
                     }
                 }
@@ -8905,6 +9160,25 @@ pub(in crate::front::mir) fn body_owner_view_locals(
                     if rvalue_list_view_is_fixed(rvalue, llbc) {
                         list_view_fixed[dest] = true;
                     }
+                    if rvalue_is_native_vec_or_marked(
+                        rvalue,
+                        native_headers,
+                        &list_view_native_vec,
+                        llbc,
+                    ) {
+                        list_view_native_vec[dest] = true;
+                    }
+                    changed = true;
+                } else if list_view[dest]
+                    && !list_view_native_vec[dest]
+                    && rvalue_is_native_vec_or_marked(
+                        rvalue,
+                        native_headers,
+                        &list_view_native_vec,
+                        llbc,
+                    )
+                {
+                    list_view_native_vec[dest] = true;
                     changed = true;
                 }
             }
@@ -8933,9 +9207,10 @@ pub(in crate::front::mir) fn body_owner_view_locals(
         if list_view[i] && window_def[i] {
             list_view[i] = false;
             list_view_fixed[i] = false;
+            list_view_native_vec[i] = false;
         }
     }
-    (str_view, list_view, list_view_fixed)
+    (str_view, list_view, list_view_fixed, list_view_native_vec)
 }
 
 /// Trailing length-slot parameter of a body that returns a pair or a

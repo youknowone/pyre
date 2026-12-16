@@ -13501,8 +13501,8 @@ mod tests {
             majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|cell| cell.get()),
             0
         );
-        let got = unsafe { pyre_object::w_str_get_wtf8(some as usize as pyre_object::PyObjectRef) };
-        assert_eq!(got.as_bytes(), direct_buf.as_bytes());
+        let got = unsafe { pyre_object::unicodeobject::rstr_payload_word(some) };
+        assert_eq!(got, direct_buf.as_bytes());
 
         // Tagged `option::Option<usize>` is a rtyped instance; the
         // round-trip lives in `generated_rtyped_instance_adapters_round_trip`.

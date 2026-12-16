@@ -94,6 +94,12 @@ pub enum ArgConversion {
         gc: bool,
         path: String,
     },
+    /// Nullable `Option<&PyError>` / `Option<&mut PyError>` encoded as a single
+    /// handle word (`0` = `None`). Reconstructs a local `Option<PyError>` and
+    /// passes `.as_ref()` / `.as_mut()`.
+    OptionPyErrorRef {
+        mutable: bool,
+    },
     /// Frame word of `eval::FrameAnchor` (`is_anchor_path`). The register is
     /// the frame pointer, not an address of the host `{depth}` layout. The
     /// adapter rebuilds a native anchor with `from_raw` and passes `&` /
@@ -1529,6 +1535,7 @@ fn conversion_abi(conversion: &ArgConversion) -> &'static str {
         | ArgConversion::OwnedStr { .. }
         | ArgConversion::OwnedVec { .. }
         | ArgConversion::EnumFromInt
+        | ArgConversion::OptionPyErrorRef { .. }
         | ArgConversion::RtypedInstance { .. } => "w",
     }
 }
@@ -1809,6 +1816,12 @@ fn classify_shape(
                 ArgConversion::OptionNonNull
             }
         }
+        t if option_inner(t).and_then(pyerror_ref_mutability).is_some() => {
+            let mutable = option_inner(t)
+                .and_then(pyerror_ref_mutability)
+                .expect("checked pyerror_ref_mutability");
+            ArgConversion::OptionPyErrorRef { mutable }
+        }
         _ => classify_aggregate_arg(ty, class, is_copy)?,
     };
     if let Some(class) = class
@@ -1867,7 +1880,8 @@ fn gcref_rooted(conversion: &ArgConversion) -> bool {
     match conversion {
         ArgConversion::GcRef { rooted: true }
         | ArgConversion::RtypedInstance { .. }
-        | ArgConversion::BorrowedScalarAdt { gc: true, .. } => true,
+        | ArgConversion::BorrowedScalarAdt { gc: true, .. }
+        | ArgConversion::OptionPyErrorRef { .. } => true,
         ArgConversion::Receiver { inner, .. } => gcref_rooted(inner),
         _ => false,
     }
@@ -4709,6 +4723,32 @@ mod tests {
         ))
         .expect("Option<PyError> uses the NonNull niche");
         assert_eq!(plan.result, ResultConversion::OptionNiche);
+    }
+
+    #[test]
+    fn option_pyerror_ref_arg_is_option_pyerror_ref() {
+        let opt_mut_err = option_of(TyShape::Ref {
+            mutable: true,
+            sized: true,
+            pointee: Box::new(pyerror()),
+        });
+        let plan = plan_adapter(&target(
+            "w>v",
+            decl(vec![opt_mut_err], TyShape::Unit, false),
+            LoweredSignature {
+                args: vec!['r'],
+                result: 'v',
+                exception_transformed: false,
+                source_params: Some(vec![SourceParamSlot::Word { class: 'r' }]),
+            },
+            false,
+        ))
+        .expect("Option<&mut PyError> plans as OptionPyErrorRef");
+        assert_eq!(
+            plan.args[0].conversion,
+            ArgConversion::OptionPyErrorRef { mutable: true }
+        );
+        assert_eq!(plan.roots.slots, vec![0]);
     }
 
     #[test]

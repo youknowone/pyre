@@ -8920,6 +8920,7 @@ mod tests {
 
     #[test]
     fn inject_root_call_result_inline_call_writes_only_the_register() {
+        let _test_gil = crate::TestGilGuard::acquire();
         let dest = 3_u8;
         let byte = *crate::jitcode_runtime::insns_opname_to_byte()
             .get("inline_call_r_i/dR>i")

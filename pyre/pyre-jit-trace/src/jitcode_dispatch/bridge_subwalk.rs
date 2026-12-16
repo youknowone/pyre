@@ -952,6 +952,7 @@ pub(crate) fn compute_bridge_root_parent_frame<Sym: WalkSym>(
     Some(InlineParentFrame {
         jitcode_index,
         call_jitcode_pc: None,
+        helper_entry_call_pc: None,
         resume_pc: root_word,
         call_stack_overrides,
         blackhole,
@@ -1180,6 +1181,7 @@ pub(crate) fn recipe_parent_frame_from_recipe(
     Some(InlineParentFrame {
         jitcode_index: recipe.jitcode_index as u32,
         call_jitcode_pc: None,
+        helper_entry_call_pc: None,
         resume_pc: Some(entry),
         call_stack_overrides: Vec::new(),
         blackhole,
@@ -1882,6 +1884,7 @@ pub(crate) fn drive_bridge_frame_subwalk<Sym: WalkSym>(
             pending_tails.push(InlineParentFrame {
                 jitcode_index: parent_recipe.jitcode_index as u32,
                 call_jitcode_pc: None,
+                helper_entry_call_pc: None,
                 resume_pc: Some(resume_pc),
                 call_stack_overrides: Vec::new(),
                 blackhole: None,

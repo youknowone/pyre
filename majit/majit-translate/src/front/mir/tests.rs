@@ -4628,11 +4628,9 @@ fn window_vec_u8_as_slice_is_list_to_window() {
         graph.dump()
     );
     assert!(
-        !leafs.iter().any(|leaf| {
-            matches!(leaf.as_str(), "__len" | "getarraysize" | "ll_fixed_length")
-                || leaf.as_str()
-                    == crate::runtime_names::shims::NONMOVING_RAW_PTR_FOR_RESIZABLE_LIST
-        }),
+        !leafs
+            .iter()
+            .any(|leaf| { matches!(leaf.as_str(), "__len" | "getarraysize" | "ll_fixed_length") }),
         "Vec<u8> as_slice must not use CHAR-list __len / getarraysize; leafs={leafs:?} graph={}",
         graph.dump()
     );
@@ -4749,6 +4747,269 @@ fn window_mut_vec_u8_deref_reads_header_len() {
     assert!(
         !window_has_join_chars(&graph),
         "*mut Vec<u8> deref is a list-to-window borrow; graph={}",
+        graph.dump()
+    );
+}
+
+/// `w_array_bytes` shape: `(*a).data` (`*mut Vec<u8>`), `Vec::as_slice` /
+/// `deref` (`&[u8]` local 5), `&*Local 5` (`Local 0 = &[u8]`), `Return`.
+/// Both `Local 5` and `Local 0` propagate `list_view_native_vec` so return
+/// window conversion reads `(ll_vec_as_ptr, ll_vec_as_len)`, never `getarraysize`.
+#[test]
+fn window_field_mut_vec_u8_deref_call_reads_header_len() {
+    use crate::model::OpKind;
+
+    let u8_ty = window_u8();
+    let vec_generics = serde_json::json!({
+        "regions": [], "types": [u8_ty], "const_generics": [], "trait_refs": []
+    });
+    let vec_ty = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": vec_generics}
+    });
+    let vec_ptr = serde_json::json!({"RawPtr": [vec_ty.clone(), "Mut"]});
+    let vec_ref_shared = serde_json::json!({"Ref": ["Erased", vec_ty.clone(), "Shared"]});
+    let array_ty = serde_json::json!({
+        "Adt": {"id": 1, "builtin": null, "generics": window_empty_generics()}
+    });
+    let array_ref = serde_json::json!({"Ref": ["Erased", array_ty.clone(), "Shared"]});
+    let shared = window_shared_slice();
+    let vec_decl = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["alloc", "vec", "Vec"], false),
+        "kind": {"Struct": []}
+    });
+    let array_decl = serde_json::json!({
+        "def_id": 1,
+        "item_meta": window_meta(&["fixture", "Array"], false),
+        "kind": {"Struct": [{
+            "span": window_span(),
+            "name": "data",
+            "ty": vec_ptr.clone()
+        }]}
+    });
+    let (unwind, _ret) = window_unwind_and_return_blocks();
+    let as_slice = window_opaque_fun(
+        1,
+        &["alloc", "vec", "<Impl>", "as_slice"],
+        vec![vec_ref_shared.clone()],
+        shared.clone(),
+    );
+    let field_data = window_place(
+        serde_json::json!({"Projection": [
+            window_place(
+                serde_json::json!({"Projection": [
+                    window_place(serde_json::json!({"Local": 1}), &array_ref),
+                    "Deref"
+                ]}),
+                &array_ty,
+            ),
+            {"Field": [{"Adt": {"id": 1, "builtin": null, "generics": window_empty_generics()}}, 0]}
+        ]}),
+        &vec_ptr,
+    );
+    let deref_data = window_place(
+        serde_json::json!({"Projection": [field_data, "Deref"]}),
+        &vec_ty,
+    );
+    let reborrow_ret = window_place(
+        serde_json::json!({"Projection": [
+            window_place(serde_json::json!({"Local": 2}), &shared),
+            "Deref"
+        ]}),
+        &serde_json::json!({"Slice": window_u8()}),
+    );
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "window_field_mut_vec_u8_deref_call"], true),
+        "signature": {"is_unsafe": true, "inputs": [array_ref], "output": shared},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 1, "locals": [
+                window_local(0, &shared),
+                window_local(1, &array_ref),
+                window_local(2, &shared),
+                window_local(3, &vec_ref_shared),
+            ]},
+            "body": [
+                {
+                    "statements": [{
+                        "span": window_span(),
+                        "kind": {"Assign": [
+                            window_place(serde_json::json!({"Local": 3}), &vec_ref_shared),
+                            {"Ref": {"place": deref_data, "kind": "Shared", "ptr_metadata": null}}
+                        ]}
+                    }],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 1},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": [{"Move": window_place(serde_json::json!({"Local": 3}), &vec_ref_shared)}]
+                    }, "dest": window_place(serde_json::json!({"Local": 2}), &shared), "target": 2, "on_unwind": 1}}}
+                },
+                unwind,
+                {
+                    "statements": [{
+                        "span": window_span(),
+                        "kind": {"Assign": [
+                            window_place(serde_json::json!({"Local": 0}), &shared),
+                            {"Ref": {"place": reborrow_ret, "kind": "Shared", "ptr_metadata": null}}
+                        ]}
+                    }],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": "Return"}
+                }
+            ]
+        }}
+    });
+    let llbc = window_llbc(vec![vec_decl, array_decl], vec![caller, as_slice]);
+    let graph = crate::test_support::lower_function(&llbc, "window_field_mut_vec_u8_deref_call")
+        .expect("lower &* deref((*a).data)");
+    let leafs = window_call_leafs(&graph);
+    assert!(
+        leafs.iter().any(|leaf| leaf == "ll_vec_as_ptr"),
+        "w_array_bytes shape pointer is ll_vec_as_ptr; leafs={leafs:?} graph={}",
+        graph.dump()
+    );
+    assert!(
+        leafs.iter().any(|leaf| leaf == "ll_vec_as_len"),
+        "w_array_bytes shape length is ll_vec_as_len; leafs={leafs:?} graph={}",
+        graph.dump()
+    );
+    assert!(
+        !leafs
+            .iter()
+            .any(|leaf| { matches!(leaf.as_str(), "__len" | "getarraysize" | "ll_fixed_length") }),
+        "w_array_bytes shape must not use __len / getarraysize; leafs={leafs:?} graph={}",
+        graph.dump()
+    );
+    let array_len = window_graph_ops(&graph)
+        .iter()
+        .any(|op| matches!(&op.kind, OpKind::ArrayLen { .. }));
+    assert!(
+        !array_len,
+        "w_array_bytes shape must not ArrayLen the header; graph={}",
+        graph.dump()
+    );
+}
+
+/// Owned by-value `Vec<u8>` local borrowed into `&[u8]` (`BytesIO::read`
+/// passing `&this.read_bytes(size)`) is a 16-byte GC `ListRepr`:
+/// `(__majit_nonmoving_raw_ptr_for_resizable_list, __len)`, never
+/// `ll_vec_as_ptr` or `ll_vec_as_len`.
+#[test]
+fn window_by_value_vec_u8_borrow_uses_gc_list_repr() {
+    let u8_ty = window_u8();
+    let vec_generics = serde_json::json!({
+        "regions": [], "types": [u8_ty], "const_generics": [], "trait_refs": []
+    });
+    let vec_ty = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": vec_generics}
+    });
+    let vec_ref_shared = serde_json::json!({"Ref": ["Erased", vec_ty.clone(), "Shared"]});
+    let shared = window_shared_slice();
+    let vec_decl = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["alloc", "vec", "Vec"], false),
+        "kind": {"Struct": []}
+    });
+    let (unwind, _ret) = window_unwind_and_return_blocks();
+    let make_vec = window_opaque_fun(1, &["fixture", "make_vec_u8"], vec![], vec_ty.clone());
+    let as_slice = window_opaque_fun(
+        2,
+        &["alloc", "vec", "<Impl>", "as_slice"],
+        vec![vec_ref_shared.clone()],
+        shared.clone(),
+    );
+    let reborrow_ret = window_place(
+        serde_json::json!({"Projection": [
+            window_place(serde_json::json!({"Local": 3}), &shared),
+            "Deref"
+        ]}),
+        &serde_json::json!({"Slice": window_u8()}),
+    );
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "window_by_value_vec_u8_borrow"], true),
+        "signature": {"is_unsafe": false, "inputs": [], "output": shared},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 0, "locals": [
+                window_local(0, &shared),
+                window_local(1, &vec_ty),
+                window_local(2, &vec_ref_shared),
+                window_local(3, &shared),
+            ]},
+            "body": [
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 1},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": []
+                    }, "dest": window_place(serde_json::json!({"Local": 1}), &vec_ty), "target": 2, "on_unwind": 1}}}
+                },
+                unwind,
+                {
+                    "statements": [{
+                        "span": window_span(),
+                        "kind": {"Assign": [
+                            window_place(serde_json::json!({"Local": 2}), &vec_ref_shared),
+                            {"Ref": {
+                                "place": window_place(serde_json::json!({"Local": 1}), &vec_ty),
+                                "kind": "Shared",
+                                "ptr_metadata": null
+                            }}
+                        ]}
+                    }],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 2},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": [{"Move": window_place(serde_json::json!({"Local": 2}), &vec_ref_shared)}]
+                    }, "dest": window_place(serde_json::json!({"Local": 3}), &shared), "target": 3, "on_unwind": 1}}}
+                },
+                {
+                    "statements": [{
+                        "span": window_span(),
+                        "kind": {"Assign": [
+                            window_place(serde_json::json!({"Local": 0}), &shared),
+                            {"Ref": {"place": reborrow_ret, "kind": "Shared", "ptr_metadata": null}}
+                        ]}
+                    }],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": "Return"}
+                }
+            ]
+        }}
+    });
+    let llbc = window_llbc(vec![vec_decl], vec![caller, make_vec, as_slice]);
+    let graph = crate::test_support::lower_function(&llbc, "window_by_value_vec_u8_borrow")
+        .expect("lower borrow of by-value Vec<u8>");
+    let leafs = window_call_leafs(&graph);
+    assert!(
+        leafs
+            .iter()
+            .any(|leaf| leaf == crate::runtime_names::shims::NONMOVING_RAW_PTR_FOR_RESIZABLE_LIST),
+        "by-value Vec<u8> borrow pointer is __majit_nonmoving_raw_ptr_for_resizable_list; leafs={leafs:?} graph={}",
+        graph.dump()
+    );
+    assert!(
+        leafs.iter().any(|leaf| leaf == "__len"),
+        "by-value Vec<u8> borrow length is __len; leafs={leafs:?} graph={}",
+        graph.dump()
+    );
+    assert!(
+        !leafs
+            .iter()
+            .any(|leaf| matches!(leaf.as_str(), "ll_vec_as_ptr" | "ll_vec_as_len")),
+        "by-value Vec<u8> borrow must never call ll_vec_as_ptr / ll_vec_as_len; leafs={leafs:?} graph={}",
         graph.dump()
     );
 }
@@ -26575,21 +26836,19 @@ fn vec_is_empty_is_container_len_eq_zero() {
     }
 }
 
-/// `fn f(v: *mut Vec<u8>) -> usize { unsafe { (&*v).len() } }`: length is
-/// `ll_vec_as_len` (`rlist.py` `ll_length` / `VEC_LEN_WORD`), never
-/// `arraylen_gc` / `getarraysize` on the Vec header. The stored dest is
-/// `r_uint` of that Int word (`rarithmetic.py`), matching `pair_of_native_vec`.
+/// `fn f(v: *mut Vec<u8> | &mut Vec<u8>) -> usize { (&*v).len() }` is
+/// `ll_vec_as_len` (`rlist.py` `ll_length` / `VEC_LEN_WORD`) retyped via
+/// `r_uint`; owned by-value `Vec<u8>` is GC `ListRepr` `__len`, never
+/// `ll_vec_as_len`.
 #[test]
 fn kind_none_vec_len_reads_header_len_word() {
     let u8_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U8"}}});
     let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
     let vec_ty = vec_of(u8_ty);
     let vec_ptr = serde_json::json!({"RawPtr": [vec_ty.clone(), "Mut"]});
-    let expected: Vec<String> = majit_ir::rvec::VEC_AS_LEN
-        .split("::")
-        .map(str::to_string)
-        .collect();
-    for (caller, recv) in [("vec_u8_len", vec_ty), ("mut_vec_u8_len", vec_ptr)] {
+    let vec_ref = serde_json::json!({"Ref": ["Erased", vec_ty.clone(), "Mut"]});
+    let expected = super::rust_vec_as_len_helper_segments();
+    for (caller, recv) in [("mut_vec_u8_len", vec_ptr), ("ref_mut_vec_u8_len", vec_ref)] {
         let llbc = std_extern_call_fixture_with_types(
             caller,
             &["alloc", "vec", "<Impl>", "len"],
@@ -26679,6 +26938,26 @@ fn kind_none_vec_len_reads_header_len_word() {
             "Vec<u8>::len must not residualize; ops={ops:?}"
         );
     }
+
+    let llbc = std_extern_call_fixture_with_types(
+        "vec_u8_len",
+        &["alloc", "vec", "<Impl>", "len"],
+        &[vec_ty],
+        usize_ty,
+        vec_type_decls(),
+    );
+    let graph = crate::test_support::lower_function(&llbc, "vec_u8_len")
+        .expect("lower by-value Vec<u8>::len");
+    let ops = graph_ops(&graph);
+    let leafs = call_leafs(&ops);
+    assert!(
+        leafs.iter().any(|leaf| *leaf == "__len"),
+        "by-value Vec<u8>::len is __len; leafs={leafs:?} ops={ops:?}"
+    );
+    assert!(
+        !leafs.iter().any(|leaf| *leaf == "ll_vec_as_len"),
+        "by-value Vec<u8>::len must not read native ll_vec_as_len; leafs={leafs:?} ops={ops:?}"
+    );
 }
 
 #[test]

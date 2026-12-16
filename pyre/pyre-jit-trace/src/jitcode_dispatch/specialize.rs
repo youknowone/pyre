@@ -1619,6 +1619,39 @@ pub(crate) fn walker_apparent_super_class(
     })
 }
 
+/// Intern the three GCREFs of an apparent-class answer before any collecting
+/// guard (`history.py` `ConstPtr`; `rewrite.py` `_gcref_index`). `const_ref`
+/// only interns; a copy taken after a minor is poison.
+pub(crate) fn intern_apparent_super_class<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    apparent: ApparentSuperClass,
+) -> (OpRef, OpRef, OpRef) {
+    (
+        ctx.trace_ctx.const_ref(apparent.objtype as i64),
+        ctx.trace_ctx.const_ref(apparent.receiver_type as i64),
+        ctx.trace_ctx.const_ref(apparent.receiver_map as i64),
+    )
+}
+
+/// Host copies of [`intern_apparent_super_class`] after a collecting record.
+pub(crate) fn live_apparent_super_class<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    apparent: ApparentSuperClass,
+    objtype_const: OpRef,
+    receiver_type_const: OpRef,
+    receiver_map_const: OpRef,
+) -> ApparentSuperClass {
+    ApparentSuperClass {
+        objtype: live_box_ref(ctx, objtype_const, apparent.objtype),
+        receiver_type: live_box_ref(ctx, receiver_type_const, apparent.receiver_type),
+        receiver_map: live_box_ref(
+            ctx,
+            receiver_map_const,
+            apparent.receiver_map as pyre_object::PyObjectRef,
+        ) as pyre_interpreter::objspace::std::mapdict::MapRef,
+    }
+}
+
 /// Emit the proof corresponding to an ordinary traced
 /// `obj.__class__` class-attribute read and return the promoted apparent type.
 pub(crate) fn walker_guard_apparent_super_class<Sym: WalkSym>(
@@ -1630,7 +1663,9 @@ pub(crate) fn walker_guard_apparent_super_class<Sym: WalkSym>(
 ) -> Result<OpRef, DispatchError> {
     // Intern the apparent class before the shape guard: that guard's
     // version-tag pin / map promote append to `Trace._ops` and can
-    // minor-collect (`history.py` `ConstPtr`).
+    // minor-collect (`history.py` `ConstPtr`). Callers that already
+    // interned these words before a collecting `GUARD_VALUE` pass the
+    // forwarded copies (`live_apparent_super_class`).
     let objtype_const = ctx.trace_ctx.const_ref(apparent.objtype as i64);
     // The caller's `cls` GUARD_VALUE can minor-collect. `concrete_obj` is a copy.
     let concrete_obj = live_box_ref(ctx, obj_op, concrete_obj);
@@ -3883,10 +3918,55 @@ pub(crate) fn try_walker_specialize_load_super_attr<Sym: WalkSym>(
         return Ok(None);
     };
 
+    // Intern before the collecting global-super GUARD_VALUE (`history.py`
+    // `ConstPtr`; `rewrite.py` `_gcref_index`). `const_ref` only interns.
+    let super_const = ctx.trace_ctx.const_ref(concrete_super as i64);
+    let interned_apparent = apparent.map(|a| (a, intern_apparent_super_class(ctx, a)));
+    let objtype_const = interned_apparent
+        .as_ref()
+        .map(|(_, (o, _, _))| *o)
+        .unwrap_or_else(|| ctx.trace_ctx.const_ref(objtype as i64));
+    let w_descr_const = ctx.trace_ctx.const_ref(w_descr as i64);
+    let binding_value_const = match &binding {
+        SuperAttrBinding::Constant { value, .. } => ctx.trace_ctx.const_ref(*value as i64),
+        SuperAttrBinding::Method { w_function, .. } => ctx.trace_ctx.const_ref(*w_function as i64),
+    };
+    let binding_header_const = match &binding {
+        SuperAttrBinding::Method { header, .. } => Some(ctx.trace_ctx.const_ref(header.1 as i64)),
+        SuperAttrBinding::Constant { .. } => None,
+    };
+    let cls_const = ctx.trace_ctx.const_ref(concrete_cls as i64);
+    let self_const = ctx.trace_ctx.const_ref(concrete_self as i64);
     // Which callable `super` names and which class the walk starts after are
     // both baked into the emitted body, so both are pinned.
+    let concrete_super = live_box_ref(ctx, super_const, concrete_super);
     walker_guard_stamped_ref_unless_const(ctx, op_pc, global_super, concrete_super)?;
-    let value_op = if let Some(apparent) = apparent {
+    let concrete_cls = live_box_ref(ctx, cls_const, concrete_cls);
+    let concrete_self = live_box_ref(ctx, self_const, concrete_self);
+    let objtype = live_box_ref(ctx, objtype_const, objtype);
+    let w_descr = live_box_ref(ctx, w_descr_const, w_descr);
+    let binding = match binding {
+        SuperAttrBinding::Constant { slot_pin, value } => SuperAttrBinding::Constant {
+            value: live_box_ref(ctx, binding_value_const, value),
+            slot_pin,
+        },
+        SuperAttrBinding::Method {
+            w_function,
+            header,
+            bind_to_class,
+            slot_pin,
+        } => SuperAttrBinding::Method {
+            w_function: live_box_ref(ctx, binding_value_const, w_function),
+            header: (
+                header.0,
+                live_box_ref(ctx, binding_header_const.expect("method header"), header.1),
+            ),
+            bind_to_class,
+            slot_pin,
+        },
+    };
+    let value_op = if let Some((apparent, (o, t, m))) = interned_apparent {
+        let apparent = live_apparent_super_class(ctx, apparent, o, t, m);
         walker_emit_apparent_super_attr_result(
             ctx,
             op_pc,
@@ -4071,6 +4151,21 @@ fn walker_emit_super_attr_result<Sym: WalkSym>(
     class_mode: bool,
     binding: SuperAttrBinding,
 ) -> Result<OpRef, DispatchError> {
+    let objtype_const = ctx.trace_ctx.const_ref(objtype as i64);
+    let cls_const = ctx.trace_ctx.const_ref(concrete_cls as i64);
+    let self_const = ctx.trace_ctx.const_ref(concrete_self as i64);
+    let w_descr_const = ctx.trace_ctx.const_ref(w_descr as i64);
+    let binding_value_const = match &binding {
+        SuperAttrBinding::Constant { value, .. } => ctx.trace_ctx.const_ref(*value as i64),
+        SuperAttrBinding::Method { w_function, .. } => ctx.trace_ctx.const_ref(*w_function as i64),
+    };
+    let binding_header_const = match &binding {
+        SuperAttrBinding::Method { header, .. } => Some(ctx.trace_ctx.const_ref(header.1 as i64)),
+        SuperAttrBinding::Constant { .. } => None,
+    };
+    let objtype = live_box_ref(ctx, objtype_const, objtype);
+    let concrete_cls = live_box_ref(ctx, cls_const, concrete_cls);
+    let concrete_self = live_box_ref(ctx, self_const, concrete_self);
     let objtype_const = walker_emit_super_attr_lookup_guards(
         ctx,
         op_pc,
@@ -4081,6 +4176,28 @@ fn walker_emit_super_attr_result<Sym: WalkSym>(
         objtype,
         class_mode,
     )?;
+    let objtype = live_box_ref(ctx, objtype_const, objtype);
+    let w_descr = live_box_ref(ctx, w_descr_const, w_descr);
+    let binding = match binding {
+        SuperAttrBinding::Constant { slot_pin, value } => SuperAttrBinding::Constant {
+            value: live_box_ref(ctx, binding_value_const, value),
+            slot_pin,
+        },
+        SuperAttrBinding::Method {
+            w_function,
+            header,
+            bind_to_class,
+            slot_pin,
+        } => SuperAttrBinding::Method {
+            w_function: live_box_ref(ctx, binding_value_const, w_function),
+            header: (
+                header.0,
+                live_box_ref(ctx, binding_header_const.expect("method header"), header.1),
+            ),
+            bind_to_class,
+            slot_pin,
+        },
+    };
 
     walker_emit_super_attr_binding(
         ctx,
@@ -4219,9 +4336,52 @@ fn walker_emit_apparent_super_attr_result<Sym: WalkSym>(
     w_descr: pyre_object::PyObjectRef,
     binding: SuperAttrBinding,
 ) -> Result<OpRef, DispatchError> {
+    let (objtype_const, receiver_type_const, receiver_map_const) =
+        intern_apparent_super_class(ctx, apparent);
+    let cls_const = ctx.trace_ctx.const_ref(concrete_cls as i64);
+    let self_const = ctx.trace_ctx.const_ref(concrete_self as i64);
+    let w_descr_const = ctx.trace_ctx.const_ref(w_descr as i64);
+    let binding_value_const = match &binding {
+        SuperAttrBinding::Constant { value, .. } => ctx.trace_ctx.const_ref(*value as i64),
+        SuperAttrBinding::Method { w_function, .. } => ctx.trace_ctx.const_ref(*w_function as i64),
+    };
+    let binding_header_const = match &binding {
+        SuperAttrBinding::Method { header, .. } => Some(ctx.trace_ctx.const_ref(header.1 as i64)),
+        SuperAttrBinding::Constant { .. } => None,
+    };
+    let concrete_cls = live_box_ref(ctx, cls_const, concrete_cls);
     walker_guard_stamped_ref_unless_is(ctx, op_pc, cls, concrete_cls)?;
+    let concrete_self = live_box_ref(ctx, self_const, concrete_self);
+    let apparent = live_apparent_super_class(
+        ctx,
+        apparent,
+        objtype_const,
+        receiver_type_const,
+        receiver_map_const,
+    );
     let objtype_const =
         walker_guard_apparent_super_class(ctx, op_pc, self_obj, concrete_self, apparent)?;
+    let w_descr = live_box_ref(ctx, w_descr_const, w_descr);
+    let binding = match binding {
+        SuperAttrBinding::Constant { slot_pin, value } => SuperAttrBinding::Constant {
+            value: live_box_ref(ctx, binding_value_const, value),
+            slot_pin,
+        },
+        SuperAttrBinding::Method {
+            w_function,
+            header,
+            bind_to_class,
+            slot_pin,
+        } => SuperAttrBinding::Method {
+            w_function: live_box_ref(ctx, binding_value_const, w_function),
+            header: (
+                header.0,
+                live_box_ref(ctx, binding_header_const.expect("method header"), header.1),
+            ),
+            bind_to_class,
+            slot_pin,
+        },
+    };
     walker_emit_super_attr_binding(
         ctx,
         op_pc,
@@ -4248,16 +4408,23 @@ pub(crate) fn walker_emit_super_attr_lookup_guards<Sym: WalkSym>(
     objtype: pyre_object::PyObjectRef,
     class_mode: bool,
 ) -> Result<OpRef, DispatchError> {
+    // Intern before the first collecting GUARD_VALUE (`history.py`
+    // `ConstPtr`; `rewrite.py` `_gcref_index`). `const_ref` only interns;
+    // a copy taken after a minor is poison (`gc_current_object_address`
+    // is a forwarding query, not post-recycle recovery).
+    let objtype_const = ctx.trace_ctx.const_ref(objtype as i64);
+    let cls_const = ctx.trace_ctx.const_ref(concrete_cls as i64);
+    let concrete_cls = live_box_ref(ctx, cls_const, concrete_cls);
     // The class the walk starts after is baked into the emitted body.
     // A virtual proxy's `super_type` field is already that constant; a
     // second GUARD_VALUE of the GETFIELD box is a tautology.
     walker_guard_stamped_ref_unless_is(ctx, op_pc, cls, concrete_cls)?;
 
-    let objtype_const = ctx.trace_ctx.const_ref(objtype as i64);
     if class_mode {
         // `_super_check`'s first arm: the receiver is the class whose MRO is
         // walked.  Pin that class object itself; its `w_class` is a metaclass
         // and is not the namespace anchor this lookup uses.
+        let objtype = live_box_ref(ctx, objtype_const, objtype);
         walker_guard_stamped_ref_unless_const(ctx, op_pc, self_obj, objtype)?;
     } else {
         // The `cls` GUARD_VALUE above can minor-collect. `concrete_self` is a copy.
@@ -4294,6 +4461,10 @@ pub(crate) fn walker_emit_super_attr_lookup_guards<Sym: WalkSym>(
     // walk reads is an ancestor of `objtype` and `mutated()` recurses into
     // subclasses, so this one tag covers a dict store or a `__bases__`
     // reassignment anywhere in that suffix.
+    // The interned ConstPtr is the box `record_quasiimmut_field` reads
+    // (`history.py` `ConstPtr.value`); re-read the host copy after the
+    // collecting guards above.
+    let _objtype = live_box_ref(ctx, objtype_const, objtype);
     walker_pin_type_version_tag(ctx, op_pc, objtype_const)?;
     Ok(objtype_const)
 }
@@ -4362,6 +4533,18 @@ pub(crate) fn try_walker_specialize_load_attr_on_super<Sym: WalkSym>(
         return Ok(None);
     };
 
+    // Intern before the collecting proxy GuardClass (`history.py`
+    // `ConstPtr`; `rewrite.py` `_gcref_index`). `const_ref` only interns.
+    let objtype_const = ctx.trace_ctx.const_ref(objtype as i64);
+    let w_descr_const = ctx.trace_ctx.const_ref(w_descr as i64);
+    let binding_value_const = match &binding {
+        SuperAttrBinding::Constant { value, .. } => ctx.trace_ctx.const_ref(*value as i64),
+        SuperAttrBinding::Method { w_function, .. } => ctx.trace_ctx.const_ref(*w_function as i64),
+    };
+    let binding_header_const = match &binding {
+        SuperAttrBinding::Method { header, .. } => Some(ctx.trace_ctx.const_ref(header.1 as i64)),
+        SuperAttrBinding::Constant { .. } => None,
+    };
     let (self_op, cls_op) = walker_guard_and_read_super_proxy(
         ctx,
         op_pc,
@@ -4371,6 +4554,28 @@ pub(crate) fn try_walker_specialize_load_attr_on_super<Sym: WalkSym>(
         concrete_cls,
         objtype,
     )?;
+    let objtype = live_box_ref(ctx, objtype_const, objtype);
+    let w_descr = live_box_ref(ctx, w_descr_const, w_descr);
+    let binding = match binding {
+        SuperAttrBinding::Constant { slot_pin, value } => SuperAttrBinding::Constant {
+            value: live_box_ref(ctx, binding_value_const, value),
+            slot_pin,
+        },
+        SuperAttrBinding::Method {
+            w_function,
+            header,
+            bind_to_class,
+            slot_pin,
+        } => SuperAttrBinding::Method {
+            w_function: live_box_ref(ctx, binding_value_const, w_function),
+            header: (
+                header.0,
+                live_box_ref(ctx, binding_header_const.expect("method header"), header.1),
+            ),
+            bind_to_class,
+            slot_pin,
+        },
+    };
     let value_op = walker_emit_super_attr_result(
         ctx,
         op_pc,
@@ -4407,9 +4612,19 @@ pub(crate) fn walker_guard_and_read_super_proxy<Sym: WalkSym>(
     concrete_cls: pyre_object::PyObjectRef,
     concrete_objtype: pyre_object::PyObjectRef,
 ) -> Result<(OpRef, OpRef), DispatchError> {
+    // Intern before the collecting GuardClass (`history.py` `ConstPtr`;
+    // `rewrite.py` `_gcref_index`). `const_ref` only interns.
+    let objtype_const = ctx.trace_ctx.const_ref(concrete_objtype as i64);
+    let cls_const = ctx.trace_ctx.const_ref(concrete_cls as i64);
+    let self_const = ctx.trace_ctx.const_ref(concrete_self as i64);
+    let w_class_const = ctx.trace_ctx.const_ref(proxy_w_class as i64);
     let super_type_addr = &pyre_object::descriptor::SUPER_TYPE as *const _ as i64;
     walker_guard_stamped_class(ctx, op_pc, obj, super_type_addr)?;
+    let proxy_w_class = live_box_ref(ctx, w_class_const, proxy_w_class);
     walker_guard_exact_w_class(ctx, op_pc, obj, proxy_w_class)?;
+    let concrete_cls = live_box_ref(ctx, cls_const, concrete_cls);
+    let concrete_self = live_box_ref(ctx, self_const, concrete_self);
+    let concrete_objtype = live_box_ref(ctx, objtype_const, concrete_objtype);
     let cls_op = walker_read_super_field(
         ctx,
         obj,
@@ -4594,13 +4809,18 @@ fn walker_emit_super_proxy<Sym: WalkSym>(
     objtype: pyre_object::PyObjectRef,
     class_mode: bool,
 ) -> Result<OpRef, DispatchError> {
-    let cls_const = walker_guard_stamped_ref_unless_is(ctx, op_pc, cls_op, concrete_cls)?;
+    // Intern before the first collecting GUARD_VALUE (`history.py`
+    // `ConstPtr`; `rewrite.py` `_gcref_index`). `const_ref` only interns.
     let objtype_const = ctx.trace_ctx.const_ref(objtype as i64);
+    let cls_expected = ctx.trace_ctx.const_ref(concrete_cls as i64);
+    let concrete_cls = live_box_ref(ctx, cls_expected, concrete_cls);
+    let cls_const = walker_guard_stamped_ref_unless_is(ctx, op_pc, cls_op, concrete_cls)?;
     if class_mode {
         // descriptor.py `_super_check`'s first arm returns `w_obj_or_type`
         // itself.  Pin that class object: guarding its physical TYPE_TYPE
         // layout would admit every class and reading `w_class` would produce
         // the metaclass, neither of which protects the baked MRO root.
+        let objtype = live_box_ref(ctx, objtype_const, objtype);
         walker_guard_stamped_ref_unless_const(ctx, op_pc, obj_op, objtype)?;
     } else {
         // The `cls` GUARD_VALUE above can minor-collect. `concrete_obj` is a copy.
@@ -4615,10 +4835,12 @@ fn walker_emit_super_proxy<Sym: WalkSym>(
         // Cached: the following `load_attr_on_super` lookup re-reads this
         // slot, and an uncached GETFIELD made that a second per-iteration
         // GUARD_VALUE of the same word.
+        let objtype = live_box_ref(ctx, objtype_const, objtype);
         walker_pin_instance_w_class(ctx, op_pc, obj_op, objtype)?;
     }
     // A `__bases__` reassignment anywhere in the selected class's ancestry
     // bumps this tag and can make `issubtype_w(objtype, cls)` stop holding.
+    let objtype = live_box_ref(ctx, objtype_const, objtype);
     walker_pin_type_version_tag(ctx, op_pc, objtype_const)?;
     walker_emit_super_proxy_storage(
         ctx,
@@ -4645,7 +4867,18 @@ fn walker_emit_apparent_super_proxy<Sym: WalkSym>(
     concrete_obj: pyre_object::PyObjectRef,
     apparent: ApparentSuperClass,
 ) -> Result<OpRef, DispatchError> {
+    let (objtype_const, receiver_type_const, receiver_map_const) =
+        intern_apparent_super_class(ctx, apparent);
+    let cls_expected = ctx.trace_ctx.const_ref(concrete_cls as i64);
+    let concrete_cls = live_box_ref(ctx, cls_expected, concrete_cls);
     let cls_const = walker_guard_stamped_ref_unless_is(ctx, op_pc, cls_op, concrete_cls)?;
+    let apparent = live_apparent_super_class(
+        ctx,
+        apparent,
+        objtype_const,
+        receiver_type_const,
+        receiver_map_const,
+    );
     let objtype_const =
         walker_guard_apparent_super_class(ctx, op_pc, obj_op, concrete_obj, apparent)?;
     walker_emit_super_proxy_storage(
@@ -6040,6 +6273,12 @@ pub(crate) fn try_walker_fold_check_exc_match<Sym: WalkSym>(
     // classes. Inlined here.
     let matched = pyre_interpreter::eval::check_exc_match_against(exc, match_type);
 
+    // Intern before the first collecting guard (`history.py` `ConstPtr`;
+    // `rewrite.py` `_gcref_index`). `const_ref` only interns; a copy taken
+    // after `GUARD_VALUE` / GuardClass is poison.
+    let match_type_const = ctx.trace_ctx.const_ref(match_type as i64);
+    let exc_class_const = ctx.trace_ctx.const_ref(exc_class as i64);
+
     // commit to the fold: emit IR (no further declines)
     // Pin `match_type` so a runtime divergence (a reassigned handler global)
     // side-exits rather than running the wrong handler.
@@ -6059,9 +6298,9 @@ pub(crate) fn try_walker_fold_check_exc_match<Sym: WalkSym>(
         && !walker_guard_exc_match_tuple_items(ctx, op_pc, match_op, match_type)?
     {
         walker_guard_fold_callable(ctx, op_pc, match_op, match_type)?;
+        let match_type = live_box_ref(ctx, match_type_const, match_type);
         if unsafe { pyre_object::is_type(match_type) } {
-            let expected = ctx.trace_ctx.const_ref(match_type as i64);
-            walker_pin_type_version_tag(ctx, op_pc, expected)?;
+            walker_pin_type_version_tag(ctx, op_pc, match_type_const)?;
         }
     }
     // Pin the exception's Python-level class, the value the match walked the
@@ -6105,15 +6344,16 @@ pub(crate) fn try_walker_fold_check_exc_match<Sym: WalkSym>(
         exc_class
     };
     // Intern before `walker_guard_exact_w_class` / map promote: those
-    // record and can collect. The ConstPtr is what `push_roots` /
-    // `pop_roots` (`shadowstack.py`) forwards. Re-read the pin from the
+    // record and can collect. `exc_class` was interned before the first
+    // collecting guard. When the expected class is the live `w_class`
+    // slot (`pin_kind_instead_of_w_class`), intern that word now — it
+    // was read from the forwarded instance. Re-read the pin from the
     // box; the copy taken before intern is stale after `const_ref`.
     let same_class = std::ptr::eq(exc_class, expected_class);
-    let expected_class_const = ctx.trace_ctx.const_ref(expected_class as i64);
-    let exc_class_const = if same_class {
-        expected_class_const
+    let expected_class_const = if same_class {
+        exc_class_const
     } else {
-        ctx.trace_ctx.const_ref(exc_class as i64)
+        ctx.trace_ctx.const_ref(expected_class as i64)
     };
     let expected_class = walker_const_ref_object(ctx, expected_class_const);
     walker_guard_exact_w_class(ctx, op_pc, exc_op, expected_class)?;
@@ -15152,6 +15392,9 @@ fn walker_guard_bound_method<Sym: WalkSym>(
     callable_op: OpRef,
     inner_func: pyre_object::PyObjectRef,
 ) -> Result<OpRef, DispatchError> {
+    // Intern before the collecting GuardClass (`history.py` `ConstPtr`;
+    // `rewrite.py` `_gcref_index`). `const_ref` only interns.
+    let expected = ctx.trace_ctx.const_ref(inner_func as i64);
     let method_type_addr = &pyre_object::function::METHOD_TYPE as *const _ as i64;
     walker_guard_fold_class(ctx, pc, callable_op, method_type_addr)?;
     let func_ref = crate::state::opimpl_getfield_gc_r(
@@ -15159,7 +15402,6 @@ fn walker_guard_bound_method<Sym: WalkSym>(
         callable_op,
         crate::descr::method_w_function_descr(),
     );
-    let expected = ctx.trace_ctx.const_ref(inner_func as i64);
     ctx.trace_ctx
         .record_guard(OpCode::GuardValue, &[func_ref, expected]);
     walker_capture_snapshot_for_last_guard(ctx, pc)?;
@@ -17013,6 +17255,13 @@ pub(crate) fn orthodox_helper_nested_entry<Sym: WalkSym>(
     ret: HelperReturn,
 ) -> Result<HelperEntry, InlineCallerFrameDecline> {
     let nested = ctx.fbw_mode.inline_subwalk;
+    let ret = if ctx.fbw_mode.transparent_helper_subwalk
+        && ctx.fbw_mode.helper_return == HelperReturn::CalleePrologue
+    {
+        HelperReturn::CalleePrologue
+    } else {
+        ret
+    };
     let level = helper_subwalk_level(ctx, op_pc, ret)?;
     debug_assert!(
         nested || ret != HelperReturn::CallResult || level.is_some(),
@@ -18332,13 +18581,15 @@ pub(crate) fn try_walker_trace_exception_new<Sym: WalkSym>(
     let exc_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(exc);
     let callable_op = r_args[0];
+    // Intern before the collecting `GUARD_VALUE` (`history.py` `ConstPtr`).
+    let class_const = ctx.trace_ctx.const_ref(concrete_callable as i64);
+    let concrete_w_class_const = ctx.trace_ctx.const_ref(concrete_w_class as i64);
     walker_guard_fold_callable(ctx, op.pc, callable_op, concrete_callable)?;
     if subclass_version_tag.is_some() {
         // Pin the promoted class version that made both MRO descriptor
         // identities constant.  `W_TypeObject.mutated` recursively changes
         // subclass tags (`typeobject.py`), so mutating this class or a
         // base revokes the loop before the folded constructor is reused.
-        let class_const = ctx.trace_ctx.const_ref(concrete_callable as i64);
         walker_pin_type_version_tag(ctx, op.pc, class_const)?;
     }
 
@@ -18368,7 +18619,7 @@ pub(crate) fn try_walker_trace_exception_new<Sym: WalkSym>(
     // class a valid constant; dedicated classes and subclasses keep the called
     // class operand as in the ordinary constructor emit.
     let emitted_w_class = if fills_os_error_slots && exact_os_error {
-        ctx.trace_ctx.const_ref(concrete_w_class as i64)
+        concrete_w_class_const
     } else {
         callable_op
     };

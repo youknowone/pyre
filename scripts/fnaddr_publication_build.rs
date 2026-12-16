@@ -53,9 +53,6 @@ pub fn emit(crate_dir_name: &str) {
     if extraction_on() || env_nonempty("MAJIT_FNADDR_BOOTSTRAP") {
         return;
     }
-    if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("wasm32") {
-        return;
-    }
     let pub_root = llbc_dir().join("fnaddr-publication");
     let current_path = pub_root.join("current");
     println!("cargo::rerun-if-changed={}", current_path.display());

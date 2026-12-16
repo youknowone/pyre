@@ -514,6 +514,7 @@ mod tests {
 
     #[test]
     fn residual_guard_liveness_keeps_the_returned_answer() {
+        let _test_gil = crate::TestGilGuard::acquire();
         for tail in OperatorTail::ALL {
             let (index, _, after_call_pc) = level(tail).expect("tail jitcode");
             let banks = crate::state::frame_liveness_reg_indices_by_bank_from_pc(

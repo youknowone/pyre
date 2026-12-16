@@ -9178,10 +9178,16 @@ const FBW_REC_CA_MAX_PARAMS: usize = 8;
 struct InlineParentFrame {
     /// The caller's jitcode index (`(*JitCode).index`).
     jitcode_index: u32,
-    /// The caller CALL opcode's JitCode pc. A nested inline-capture abort
-    /// carries this native coordinate to the interpreter-flush boundary.
-    /// `Some` re-executes that call. A bridge root leaves this unset.
+    /// Caller CALL opcode's JitCode pc. `Some` when the parent is paused in
+    /// that call (`CallFallthrough`); `None` on a bridge root or a
+    /// `CallEntry` helper parent whose non-exception resume restarts at CALL.
     call_jitcode_pc: Option<usize>,
+    /// CALL JitCode pc recorded for a `HelperResume::CallEntry` parent
+    /// (`compute_inline_helper_call_entry_frame_with`), where
+    /// `call_jitcode_pc` stays `None` for non-exception CALL-entry collapse.
+    /// `parent_frame_at_call_return` consumes it to advance the parent to the
+    /// post-call `-live-` before stacking `live_helpers` on top.
+    helper_entry_call_pc: Option<usize>,
     /// Post-call resume pc. `MIFrame.pc` while the callee runs, and the pc
     /// half of `AbstractResumeDataReader.read_jitcode_pos_pc` restored by
     /// `MIFrame.setup_resume_at_op`. Includes a trailing `-live-`.
@@ -9460,6 +9466,7 @@ pub(crate) fn ctor_continuation_parent_frame(instance: OpRef) -> Option<InlinePa
     Some(InlineParentFrame {
         jitcode_index: jitcode_index as u32,
         call_jitcode_pc: None,
+        helper_entry_call_pc: None,
         resume_pc: Some(resume_pc),
         call_stack_overrides: Vec::new(),
         blackhole: None,
@@ -9496,6 +9503,7 @@ pub(crate) fn ctor_continuation_assembler_parent_frame(
     Some(InlineParentFrame {
         jitcode_index: jitcode_index as u32,
         call_jitcode_pc: None,
+        helper_entry_call_pc: None,
         resume_pc: Some(resume_pc),
         call_stack_overrides: Vec::new(),
         blackhole: None,
@@ -9545,6 +9553,7 @@ pub(crate) fn operator_continuation_parent_frame(
     Some(InlineParentFrame {
         jitcode_index: jitcode_index as u32,
         call_jitcode_pc: None,
+        helper_entry_call_pc: None,
         resume_pc: Some(resume_pc),
         call_stack_overrides: Vec::new(),
         blackhole: None,
@@ -14835,6 +14844,15 @@ fn reached_loop_header<Sym: WalkSym>(
                     .set_virtualizable_box_at(i - red_len, live_args[i]);
             }
         }
+    }
+    // A bridge's leftover `virtual_ref` pair is not a JUMP argument
+    // (`restore_virtualref_boxes` on resume). Suffix snapshots must not
+    // name it (`TraceIterator._get`). `reached_loop_header` asserts the
+    // list is empty; retain only pairs already among `live_arg_boxes`.
+    if crate::driver::try_driver_pair()
+        .is_some_and(|(driver, _)| driver.meta_interp().bridge_info().is_some())
+    {
+        vable_ops::retain_merge_live_virtualref_pairs(ctx, &live_args);
     }
     // pyjitpl.py `reached_loop_header`: one `GUARD_FUTURE_CONDITION` before
     // `get_procedure_token` / `compile_trace` and before the merge-point scan,
