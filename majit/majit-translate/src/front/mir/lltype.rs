@@ -16547,6 +16547,43 @@ fn place_direct_root_local(place: &Place) -> Option<usize> {
     }
 }
 
+// Writes through `(*args.0).f` mutate the pointed-to target and keep the
+// containing tuple valid, whereas bare `*args.0 = v` or `Call { dest: *args.0 }`
+// overwrites the captured slot itself and must invalidate `args`.
+fn place_invalidates_args_tuple(place: &Place) -> Option<usize> {
+    if let Some(local) = place_direct_root_local(place) {
+        return Some(local);
+    }
+    if let PlaceKind::Projection(inner, ProjectionElem::Atom(atom)) = &place.kind
+        && atom == "Deref"
+    {
+        return place_direct_root_local(inner);
+    }
+    None
+}
+
+pub(in crate::front::mir) fn local_has_direct_write(
+    body: &Unstructured,
+    llbc: &Llbc,
+    target_local: usize,
+) -> bool {
+    for block in body.body() {
+        for stmt in &block.statements {
+            if let Ok(StmtKind::Assign(place, _)) = stmt.stmt_kind_ref()
+                && place_direct_root_local(&place) == Some(target_local)
+            {
+                return true;
+            }
+        }
+        if let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc)
+            && place_direct_root_local(&call.dest) == Some(target_local)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Dense, per-local copy of the operands used to build a tuple that is passed
 /// as argument 1 of `FnOnce::call_once`, `FnMut::call_mut`, or `Fn::call`.
 /// A non-Args local is `None`. Multiple assignments, projected field writes,
@@ -16578,7 +16615,7 @@ pub(in crate::front::mir) fn fn_family_args_tuple_operands(
             let Ok(StmtKind::Assign(place, rvalue)) = stmt.stmt_kind_ref() else {
                 continue;
             };
-            let Some(local) = place_direct_root_local(&place) else {
+            let Some(local) = place_invalidates_args_tuple(&place) else {
                 continue;
             };
             if !args_locals.contains(&local) {
@@ -16608,7 +16645,7 @@ pub(in crate::front::mir) fn fn_family_args_tuple_operands(
             }
         }
         if let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc)
-            && let Some(local) = place_direct_root_local(&call.dest)
+            && let Some(local) = place_invalidates_args_tuple(&call.dest)
             && args_locals.contains(&local)
         {
             conflicted[local] = true;

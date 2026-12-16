@@ -11000,7 +11000,7 @@ impl<'a> Lowering<'a> {
             if is_fn_family && i == 1 {
                 continue;
             }
-            if !self.operand_tuple_cell_fields(op).is_empty() {
+            if !self.operand_or_borrow_tuple_cell_fields(op).is_empty() {
                 return Err(LowerError::Unsupported(format!(
                     "bb{mir_bb}: passing a tuple with GC MutRef cell fields to a non-Fn-family call at arg {i} is unsupported"
                 )));
