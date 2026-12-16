@@ -14282,13 +14282,14 @@ impl CallControl {
     }
 
     /// Parameter types of `target`'s graph, the `FUNC.ARGS` that `rpbc.py`
-    /// call rtyping converts every argument into (`hop.inputargs`).
+    /// call rtyping converts every argument into (`hop.inputargs`), together
+    /// with that graph so a caller can inspect the same startblock formals.
     pub(crate) fn callee_arg_types(
         &self,
         target: &CallTarget,
-    ) -> Option<Vec<crate::model::ValueType>> {
+    ) -> Option<(Vec<crate::model::ValueType>, std::rc::Rc<FunctionGraph>)> {
         let (_, graph) = self.target_to_path_and_graph(target)?;
-        Some(graph_arg_types(&graph))
+        Some((graph_arg_types(&graph), graph))
     }
 
     /// Parameter types shared by an indirect-call family (`rpbc.py`
