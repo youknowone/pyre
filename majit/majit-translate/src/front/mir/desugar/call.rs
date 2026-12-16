@@ -680,7 +680,7 @@ impl<'a> Lowering<'a> {
                 Operand::Const(_) => None,
             })
             .collect();
-        let call_bindings = self.binding_key_of_call_args(&arg_locals)?;
+        let call_bindings = self.binding_key_of_call_args(&call.func, &arg_locals)?;
         self.refuse_residual_interior_scalar_ptr(mir_bb, &call.func, &arg_locals)?;
         // Kept beside `arg_locals`. A projection (`pair.0`) and a literal
         // have no bare local; `spill_address_source` reads the operand.
@@ -1166,8 +1166,13 @@ impl<'a> Lowering<'a> {
         // (`raw_scalar_borrow_spills`).
         let spliced_arg_positions = spliced_param_positions(arg_locals.len(), &pair_lens);
         let mut raw_scalar_spills = Vec::new();
+        let pointer_slot_formals = regular_call_substituted_inputs(&call.func, self.llbc);
         for spill in self.raw_scalar_borrow_spills(&call.func, &call_arg_tys, &arg_locals) {
             let keep = if spec_bindings.is_all_one() {
+                true
+            } else if pointer_slot_formals.get(spill.index).is_some_and(|ty| {
+                tyref_mut_raw_pointer_slot_descr(ty, self.llbc, self.gc_struct_ids).is_some()
+            }) {
                 true
             } else if let Some(local) = arg_locals.get(spill.index).copied().flatten() {
                 matches!(

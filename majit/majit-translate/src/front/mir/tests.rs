@@ -74446,6 +74446,504 @@ fn take_pair_and_word_fun() -> serde_json::Value {
     )
 }
 
+fn mut_raw_pointer_slot(ptr_ty: &serde_json::Value) -> serde_json::Value {
+    mut_ref(ptr_ty)
+}
+
+fn ptr_add_opaque(def_id: u64, const_ptr: bool, ptr_ty: serde_json::Value) -> serde_json::Value {
+    let usize_ty = interior_usize();
+    let path = if const_ptr {
+        ["core", "ptr", "const_ptr", "<Impl>", "add"]
+    } else {
+        ["core", "ptr", "mut_ptr", "<Impl>", "add"]
+    };
+    interior_opaque(def_id, &path, vec![ptr_ty.clone(), usize_ty], ptr_ty)
+}
+
+/// `unsafe fn f(p: &mut *T) -> E { let x = **p; *p = p.add(1); x }`
+fn mut_raw_pointer_advance_fun(
+    ptr_ty: serde_json::Value,
+    elem_ty: serde_json::Value,
+    _const_ptr: bool,
+) -> serde_json::Value {
+    let slot_ty = mut_raw_pointer_slot(&ptr_ty);
+    let usize_ty = interior_usize();
+    interior_fun(
+        1,
+        "f",
+        1,
+        vec![slot_ty.clone()],
+        elem_ty.clone(),
+        vec![
+            interior_local(0, None, &elem_ty),
+            interior_local(1, Some("p"), &slot_ty),
+            interior_local(2, Some("p0"), &ptr_ty),
+            interior_local(3, Some("x"), &elem_ty),
+            interior_local(4, Some("p1"), &ptr_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![
+                    interior_assign(
+                        interior_place(2, &ptr_ty),
+                        interior_use(interior_deref(1, &slot_ty, &ptr_ty)),
+                    ),
+                    interior_assign(
+                        interior_place(3, &elem_ty),
+                        interior_use(interior_deref(2, &ptr_ty, &elem_ty)),
+                    ),
+                ],
+                interior_call(
+                    2,
+                    vec![
+                        interior_copy(interior_deref(1, &slot_ty, &ptr_ty)),
+                        interior_const_usize("1", &usize_ty),
+                    ],
+                    interior_place(4, &ptr_ty),
+                    1,
+                    2,
+                ),
+            ),
+            interior_bb(
+                vec![
+                    interior_assign(
+                        interior_deref(1, &slot_ty, &ptr_ty),
+                        interior_use(interior_place(4, &ptr_ty)),
+                    ),
+                    interior_assign(
+                        interior_place(0, &elem_ty),
+                        interior_use(interior_place(3, &elem_ty)),
+                    ),
+                ],
+                interior_return(),
+            ),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    )
+}
+
+fn mut_raw_pointer_local_caller(
+    ptr_ty: serde_json::Value,
+    elem_ty: serde_json::Value,
+) -> serde_json::Value {
+    let slot_ty = mut_raw_pointer_slot(&ptr_ty);
+    interior_caller(
+        "call_f",
+        1,
+        vec![ptr_ty.clone()],
+        ptr_ty.clone(),
+        vec![
+            interior_local(0, None, &ptr_ty),
+            interior_local(1, Some("src"), &ptr_ty),
+            interior_local(2, Some("p"), &ptr_ty),
+            interior_local(3, Some("q"), &slot_ty),
+            interior_local(4, Some("x"), &elem_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![
+                    interior_assign(
+                        interior_place(2, &ptr_ty),
+                        interior_use(interior_place(1, &ptr_ty)),
+                    ),
+                    assign_mut_field_borrow(
+                        interior_place(3, &slot_ty),
+                        interior_place(2, &ptr_ty),
+                    ),
+                ],
+                interior_call(
+                    1,
+                    vec![interior_copy(interior_place(3, &slot_ty))],
+                    interior_place(4, &elem_ty),
+                    1,
+                    2,
+                ),
+            ),
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(0, &ptr_ty),
+                    interior_use(interior_place(2, &ptr_ty)),
+                )],
+                interior_return(),
+            ),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    )
+}
+
+fn mut_raw_pointer_field_caller(
+    ptr_ty: serde_json::Value,
+    elem_ty: serde_json::Value,
+) -> serde_json::Value {
+    let slot_ty = mut_raw_pointer_slot(&ptr_ty);
+    let cursor_ty = interior_adt(0);
+    interior_caller(
+        "call_f_field",
+        1,
+        vec![cursor_ty.clone()],
+        ptr_ty.clone(),
+        vec![
+            interior_local(0, None, &ptr_ty),
+            interior_local(1, Some("cursor"), &cursor_ty),
+            interior_local(2, Some("q"), &slot_ty),
+            interior_local(3, Some("x"), &elem_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![assign_mut_field_borrow(
+                    interior_place(2, &slot_ty),
+                    interior_local_field(1, &cursor_ty, &ptr_ty, 0),
+                )],
+                interior_call(
+                    1,
+                    vec![interior_copy(interior_place(2, &slot_ty))],
+                    interior_place(3, &elem_ty),
+                    1,
+                    2,
+                ),
+            ),
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(0, &ptr_ty),
+                    interior_use(interior_local_field(1, &cursor_ty, &ptr_ty, 0)),
+                )],
+                interior_return(),
+            ),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    )
+}
+
+fn cursor_p_decl(ptr_ty: serde_json::Value) -> serde_json::Value {
+    interior_struct(0, &["fixture", "Cursor"], &[("p", ptr_ty)], 8, &[0], false)
+}
+
+fn dump_graph_ops(graph: &FunctionGraph) -> String {
+    graph_ops(graph)
+        .iter()
+        .map(|op| format!("{:?}", op.kind))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn assert_no_store_through_ptr(ops: &[&SpaceOperation], dump: &str) {
+    assert!(
+        ops.iter()
+            .all(|op| !matches!(op.kind, OpKind::StoreThroughPtr { .. })),
+        "StoreThroughPtr must not fire for a raw pointer cell; ops=\n{dump}"
+    );
+}
+
+fn assert_scoped_raw_cell(graph: &FunctionGraph) -> &Variable {
+    let ops = graph_ops(graph);
+    let dump = dump_graph_ops(graph);
+    let mallocs: Vec<_> = ops
+        .iter()
+        .filter(|op| matches!(&op.kind, OpKind::RawMalloc { .. }))
+        .copied()
+        .collect();
+    assert_eq!(mallocs.len(), 1, "one scoped raw cell; ops=\n{dump}");
+    let ptr = mallocs[0].result.as_ref().expect("RawMalloc result");
+    match &mallocs[0].kind {
+        OpKind::RawMalloc {
+            owner,
+            zero: false,
+            length: Some(_),
+            ..
+        } if owner == super::address::RAW_SCALAR_CELL_OWNER => {}
+        other => panic!("cell is Array(Char) scoped_alloc, got {other:?}\n{dump}"),
+    }
+    ptr
+}
+
+/// Specialized `f(&mut *const u8)`: ScalarAddress(Raw) input, pointer-word
+/// RawLoad before the byte RawLoad, RawStore of the advanced pointer.
+#[test]
+fn mut_raw_pointer_param_reads_and_advances_through_its_cell() {
+    let elem_ty = interior_u8();
+    let ptr_ty = interior_raw_const(elem_ty.clone());
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![],
+        vec![
+            mut_raw_pointer_local_caller(ptr_ty.clone(), elem_ty.clone()),
+            mut_raw_pointer_advance_fun(ptr_ty.clone(), elem_ty, true),
+            ptr_add_opaque(2, true, ptr_ty),
+        ],
+    );
+    let (_caller, cache) =
+        super::lower_function_with_binding_cache(&llbc, "call_f").expect("lower call_f(&mut p)");
+    let callees = cache.graphs_for_fn(1);
+    assert_eq!(
+        callees.len(),
+        1,
+        "one BindingKey copy of f; names={:?}",
+        callees.iter().map(|g| g.name.as_str()).collect::<Vec<_>>()
+    );
+    let callee = callees[0];
+    assert!(
+        callee.name.contains("__p0_sa_raw"),
+        "input is ScalarAddress(Raw); {}",
+        callee.name
+    );
+    let ops = graph_ops(callee);
+    let dump = dump_graph_ops(callee);
+    let inputs: Vec<_> = callee
+        .block(callee.startblock)
+        .operations
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::Input {
+                ty,
+                param: Some(crate::model::InputParam::Whole(1)),
+                ..
+            } => Some(ty.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        inputs.iter().any(|ty| matches!(ty, ValueType::Int)),
+        "ScalarAddress formal is the address word; inputs={inputs:?}\n{dump}"
+    );
+    let raw_loads: Vec<_> = ops
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::RawLoad {
+                item_ty, itemsize, ..
+            } => Some((item_ty.clone(), *itemsize)),
+            _ => None,
+        })
+        .collect();
+    let ptr_load = raw_loads
+        .iter()
+        .position(|(ty, size)| matches!(ty, ValueType::Int) && *size == 8);
+    let byte_load = raw_loads
+        .iter()
+        .position(|(ty, size)| matches!(ty, ValueType::Unsigned | ValueType::Int) && *size == 1);
+    assert!(
+        ptr_load.is_some(),
+        "pointer-word RawLoad from the cell; loads={raw_loads:?}\n{dump}"
+    );
+    assert!(
+        byte_load.is_some(),
+        "byte RawLoad through the loaded pointer; loads={raw_loads:?}\n{dump}"
+    );
+    assert!(
+        ptr_load < byte_load,
+        "pointer-word RawLoad before the byte RawLoad; loads={raw_loads:?}\n{dump}"
+    );
+    assert!(
+        ops.iter().any(|op| is_lltype_direct_ptradd(op)),
+        "add consumes the loaded pointer; ops=\n{dump}"
+    );
+    assert!(
+        ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::RawStore {
+                item_ty: ValueType::Int,
+                itemsize: 8,
+                ..
+            }
+        )),
+        "RawStore writes the advanced pointer word; ops=\n{dump}"
+    );
+    assert_no_store_through_ptr(&ops, &dump);
+}
+
+/// `let mut p = src; let x = f(&mut p); use(p)`: one scoped raw cell,
+/// copy-in, cell address passed, copy-out, free.
+#[test]
+fn mut_raw_pointer_local_borrow_is_copied_in_and_out() {
+    let elem_ty = interior_u8();
+    let ptr_ty = interior_raw_const(elem_ty.clone());
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![],
+        vec![
+            mut_raw_pointer_local_caller(ptr_ty.clone(), elem_ty.clone()),
+            mut_raw_pointer_advance_fun(ptr_ty.clone(), elem_ty, true),
+            ptr_add_opaque(2, true, ptr_ty),
+        ],
+    );
+    let (graph, _) =
+        super::lower_function_with_binding_cache(&llbc, "call_f").expect("lower call_f(&mut p)");
+    let ops = graph_ops(&graph);
+    let dump = dump_graph_ops(&graph);
+    let cell = assert_scoped_raw_cell(&graph);
+    let call = ops
+        .iter()
+        .find(|op| match &op.kind {
+            OpKind::Call { target, .. } => call_target_leaf_starts_with(target, "f"),
+            _ => false,
+        })
+        .unwrap_or_else(|| panic!("look-inside f Call; ops=\n{dump}"));
+    let OpKind::Call { args, .. } = &call.kind else {
+        unreachable!("filtered to Call");
+    };
+    let call_arg = args
+        .first()
+        .and_then(LinkArg::as_variable)
+        .unwrap_or_else(|| panic!("f arg is a Variable; {call:?}"));
+    assert_eq!(call_arg, cell, "cell address is passed; ops=\n{dump}");
+    let call_at = ops
+        .iter()
+        .position(|op| std::ptr::eq(*op, *call))
+        .expect("call index");
+    assert!(
+        ops[..call_at].iter().any(|op| matches!(
+            &op.kind,
+            OpKind::RawStore { base, item_ty: ValueType::Int, itemsize: 8, .. }
+                if base == cell
+        )),
+        "copy-in RawStore of the pointer word before the call; ops=\n{dump}"
+    );
+    assert!(
+        ops[call_at + 1..].iter().any(|op| matches!(
+            &op.kind,
+            OpKind::RawLoad { base, item_ty: ValueType::Int, itemsize: 8, .. }
+                if aliases_scoped_raw_cell(&graph, base, cell)
+        )),
+        "copy-out RawLoad of the pointer word after the call; ops=\n{dump}"
+    );
+    assert!(
+        ops.iter()
+            .any(|op| matches!(&op.kind, OpKind::RawFree { .. })),
+        "the cell is freed; ops=\n{dump}"
+    );
+}
+
+/// `f(&mut cursor.p)` then read `cursor.p`: copy-in from the field,
+/// write-back to it.
+#[test]
+fn mut_raw_pointer_field_borrow_writes_back_the_field() {
+    let elem_ty = interior_u8();
+    let ptr_ty = interior_raw_const(elem_ty.clone());
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![cursor_p_decl(ptr_ty.clone())],
+        vec![
+            mut_raw_pointer_field_caller(ptr_ty.clone(), elem_ty.clone()),
+            mut_raw_pointer_advance_fun(ptr_ty.clone(), elem_ty, true),
+            ptr_add_opaque(2, true, ptr_ty),
+        ],
+    );
+    let (graph, _) = super::lower_function_with_binding_cache(&llbc, "call_f_field")
+        .expect("lower f(&mut cursor.p)");
+    let ops = graph_ops(&graph);
+    let dump = dump_graph_ops(&graph);
+    let cell = assert_scoped_raw_cell(&graph);
+    let call = ops
+        .iter()
+        .find(|op| match &op.kind {
+            OpKind::Call { target, .. } => call_target_leaf_starts_with(target, "f"),
+            _ => false,
+        })
+        .unwrap_or_else(|| panic!("look-inside f Call; ops=\n{dump}"));
+    let OpKind::Call { args, .. } = &call.kind else {
+        unreachable!("filtered to Call");
+    };
+    let call_arg = args
+        .first()
+        .and_then(LinkArg::as_variable)
+        .unwrap_or_else(|| panic!("f arg is a Variable; {call:?}"));
+    assert_eq!(call_arg, cell, "cell address is passed; ops=\n{dump}");
+    let call_at = ops
+        .iter()
+        .position(|op| std::ptr::eq(*op, *call))
+        .expect("call index");
+    assert!(
+        ops[..call_at].iter().any(|op| matches!(
+            &op.kind,
+            OpKind::FieldRead { field, .. } if field.name == "p"
+        )),
+        "copy-in reads cursor.p; ops=\n{dump}"
+    );
+    assert!(
+        ops[..call_at].iter().any(|op| matches!(
+            &op.kind,
+            OpKind::RawStore { base, item_ty: ValueType::Int, itemsize: 8, .. }
+                if base == cell
+        )),
+        "copy-in RawStore of the field pointer; ops=\n{dump}"
+    );
+    assert!(
+        ops[call_at + 1..].iter().any(|op| matches!(
+            &op.kind,
+            OpKind::FieldWrite { field, .. } if field.name == "p"
+        )),
+        "copy-out writes cursor.p; ops=\n{dump}"
+    );
+}
+
+/// `&mut *mut u64` uses the same cell shape (type-shape, not constness or u8).
+#[test]
+fn mut_raw_mut_pointer_param_uses_the_same_cell_shape() {
+    let elem_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U64"}}});
+    let ptr_ty = interior_raw_mut(elem_ty.clone());
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![],
+        vec![
+            mut_raw_pointer_local_caller(ptr_ty.clone(), elem_ty.clone()),
+            mut_raw_pointer_advance_fun(ptr_ty.clone(), elem_ty, false),
+            ptr_add_opaque(2, false, ptr_ty),
+        ],
+    );
+    let (graph, cache) = super::lower_function_with_binding_cache(&llbc, "call_f")
+        .expect("lower call_f(&mut *mut u64)");
+    let callees = cache.graphs_for_fn(1);
+    assert_eq!(callees.len(), 1, "one BindingKey copy of f");
+    let callee = callees[0];
+    assert!(
+        callee.name.contains("__p0_sa_raw"),
+        "input is ScalarAddress(Raw); {}",
+        callee.name
+    );
+    let callee_ops = graph_ops(callee);
+    let callee_dump = dump_graph_ops(callee);
+    assert!(
+        callee_ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::RawLoad {
+                item_ty: ValueType::Int,
+                itemsize: 8,
+                ..
+            }
+        )),
+        "pointer-word RawLoad from the cell; ops=\n{callee_dump}"
+    );
+    assert!(
+        callee_ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::RawStore {
+                item_ty: ValueType::Int,
+                itemsize: 8,
+                ..
+            }
+        )),
+        "RawStore of the advanced pointer; ops=\n{callee_dump}"
+    );
+    assert_no_store_through_ptr(&callee_ops, &callee_dump);
+    let caller_ops = graph_ops(&graph);
+    let caller_dump = dump_graph_ops(&graph);
+    let cell = assert_scoped_raw_cell(&graph);
+    let call = caller_ops
+        .iter()
+        .find(|op| match &op.kind {
+            OpKind::Call { target, .. } => call_target_leaf_starts_with(target, "f"),
+            _ => false,
+        })
+        .unwrap_or_else(|| panic!("look-inside f Call; ops=\n{caller_dump}"));
+    let OpKind::Call { args, .. } = &call.kind else {
+        unreachable!("filtered to Call");
+    };
+    assert_eq!(
+        args.first().and_then(LinkArg::as_variable),
+        Some(cell),
+        "cell address is passed; ops=\n{caller_dump}"
+    );
+}
+
 /// `p = &obj.field; holder.reference = p`. Projection assignment uses
 /// `build_rvalue(..., None)`; `p` is not deref-only. A non-deref-only
 /// local keeps main's existing value representation. Preserving the

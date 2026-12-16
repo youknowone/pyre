@@ -344,6 +344,25 @@ pub(in crate::front::mir) fn call_substituted_inputs(
     )
 }
 
+/// Substituted formals of a direct `FunId::Regular` call. Empty for a
+/// trait or function-pointer call, which keep the actual's existing
+/// binding (`FieldInterior` / `ScalarAddress` / `One`).
+pub(in crate::front::mir) fn regular_call_substituted_inputs(
+    func: &CallFunc,
+    llbc: &Llbc,
+) -> Vec<TyRef> {
+    let CallFunc::Regular(reg) = func else {
+        return Vec::new();
+    };
+    let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
+        return Vec::new();
+    };
+    let Some(fd) = llbc.fn_by_id(*id) else {
+        return Vec::new();
+    };
+    call_substituted_inputs(fd, &reg.generics, llbc).unwrap_or_else(|| fd.signature.inputs.clone())
+}
+
 /// Declared `&T` / `&mut T` of a residual copy word, or `&TypeVar` that
 /// a residual generic still spells. A raw pointer is the other path.
 fn declared_residual_scalar_ref(
@@ -500,6 +519,36 @@ fn residual_arg_store_descr(
         .or_else(|| residual_scalar_word_descr(ty, llbc, gc_struct_ids))
 }
 
+/// `&mut *const T` / `&mut *mut T` word that fits the existing Char-varsize
+/// cell (`rffi.py` `CCHARPP` / `lltype.malloc(flavor='raw')`).
+fn mut_raw_pointer_slot_spill_descr(
+    ty: &TyRef,
+    llbc: &Llbc,
+    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
+) -> Option<(ValueType, usize, bool)> {
+    let descr = tyref_mut_raw_pointer_slot_descr(ty, llbc, gc_struct_ids)?;
+    (descr.1 > 0 && descr.1 <= RAW_SCALAR_SPILL_BYTES).then_some(descr)
+}
+
+/// Thin raw-pointer local whose bits live in a Char-varsize cell
+/// (`rffi.py` `CCHARPP` item).
+fn raw_pointer_word_cell_descr(
+    ty: &TyRef,
+    llbc: &Llbc,
+    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
+) -> Option<(ValueType, usize, bool)> {
+    let node = strip_ty_indirections(tyref_node(ty, llbc)?, llbc)?;
+    let node = type_node_peel_aliases(node, llbc).unwrap_or(node);
+    if !node
+        .as_object()
+        .is_some_and(|obj| obj.contains_key("RawPtr"))
+    {
+        return None;
+    }
+    json_ty_raw_store_descr(node, llbc, gc_struct_ids)
+        .filter(|(_, size, _)| *size > 0 && *size <= RAW_SCALAR_SPILL_BYTES)
+}
+
 /// Residual rustc `&T` of a copy word. An oopspec callee is rewritten
 /// by `jtransform.py` `handle_builtin_call` and keeps the word.
 fn residual_scalar_ref_callee(
@@ -550,6 +599,35 @@ pub(in crate::front::mir) fn collect_cell_scalar_locals(
         let residual_ref_callee =
             residual_scalar_ref_callee(llbc, fd, dont_look_inside, oopspec_fns, struct_fields);
         for (index, declared) in inputs.iter().enumerate() {
+            if mut_raw_pointer_slot_spill_descr(declared, llbc, gc_struct_ids).is_some() {
+                let Some(arg) = call.args.get(index) else {
+                    continue;
+                };
+                let Some(passed) = operand_tyref(arg) else {
+                    continue;
+                };
+                if mut_raw_pointer_slot_spill_descr(passed, llbc, gc_struct_ids).is_none() {
+                    continue;
+                }
+                let Some(place) =
+                    body_resolved_borrow_place(body, forward, operand_local(Some(arg)), llbc)
+                else {
+                    continue;
+                };
+                let PlaceKind::Local(id) = place.kind else {
+                    continue;
+                };
+                bind_function_local_raw_pointer_cell(
+                    &mut locals,
+                    &mut descr,
+                    body,
+                    arg_count,
+                    id as usize,
+                    llbc,
+                    gc_struct_ids,
+                );
+                continue;
+            }
             let residual_ref =
                 residual_ref_callee && declared_residual_scalar_ref(declared, llbc, gc_struct_ids);
             if raw_scalar_address_value_type(declared, llbc).is_none() && !residual_ref {
@@ -791,6 +869,31 @@ fn bind_function_local_primitive_cell(
     );
 }
 
+/// Function-local `*const T` / `*mut T` whose address is taken as
+/// `&mut *const T` (`rffi.py` `CCHARPP` cell of one pointer word).
+fn bind_function_local_raw_pointer_cell(
+    locals: &mut bit_set::BitSet,
+    descr: &mut [Option<(ValueType, usize, bool)>],
+    body: &Unstructured,
+    arg_count: usize,
+    id: usize,
+    llbc: &Llbc,
+    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
+) {
+    if id <= arg_count {
+        return;
+    }
+    bind_cell_scalar_local(
+        locals,
+        descr,
+        body,
+        id,
+        llbc,
+        gc_struct_ids,
+        raw_pointer_word_cell_descr,
+    );
+}
+
 /// Exclusive capture of a by-value primitive, or of a `repr(transparent)`
 /// wrapper of one, including a function argument (`rdtoa.py` `strtod`
 /// `end_ptr`). Local 0 is the return slot.
@@ -906,6 +1009,39 @@ pub(in crate::front::mir) fn collect_function_scope_spill_cells(
         let residual_ref_callee =
             residual_scalar_ref_callee(llbc, fd, dont_look_inside, oopspec_fns, struct_fields);
         for (index, declared) in inputs.iter().enumerate() {
+            if let Some((_, itemsize, _)) =
+                mut_raw_pointer_slot_spill_descr(declared, llbc, gc_struct_ids)
+            {
+                let Some(arg) = call.args.get(index) else {
+                    continue;
+                };
+                let Some(passed) = operand_tyref(arg) else {
+                    continue;
+                };
+                if mut_raw_pointer_slot_spill_descr(passed, llbc, gc_struct_ids).is_none() {
+                    continue;
+                }
+                let Some(place) = body_spill_source_place(
+                    body,
+                    forward,
+                    operand_local(Some(arg)),
+                    arg_count,
+                    llbc,
+                ) else {
+                    continue;
+                };
+                if place_is_planned_cell(&place, cell_locals) {
+                    continue;
+                }
+                if out
+                    .iter()
+                    .any(|cell: &FunctionScopeCellPlan| places_alias(&cell.place, &place))
+                {
+                    continue;
+                }
+                out.push(FunctionScopeCellPlan { place, itemsize });
+                continue;
+            }
             let residual_ref =
                 residual_ref_callee && declared_residual_scalar_ref(declared, llbc, gc_struct_ids);
             if raw_scalar_address_value_type(declared, llbc).is_none() && !residual_ref {
@@ -1456,6 +1592,13 @@ impl<'a> Lowering<'a> {
     fn local_decl_is_residual_scalar_word(&self, local: usize) -> bool {
         self.body.locals.locals.get(local).is_some_and(|decl| {
             tyref_is_residual_scalar_word(&decl.ty, self.llbc, self.gc_struct_ids)
+        })
+    }
+
+    fn local_decl_is_thin_raw_pointer(&self, local: usize) -> bool {
+        self.body.locals.locals.get(local).is_some_and(|decl| {
+            tyref_peel_one_raw_ptr_node(&decl.ty, self.llbc)
+                .is_some_and(|pointee| json_ty_is_statically_sized(pointee, self.llbc))
         })
     }
 
@@ -2575,8 +2718,11 @@ impl<'a> Lowering<'a> {
     /// alone; [`attach_aliasing_raw_arguments`] still passes the
     /// spill address when that pointer names a place spilled by
     /// another argument. An `&mut i64` parameter of a look-inside
-    /// callee is the word on both sides and is left alone. A residual
-    /// callee's `&T` of a copy word is a pointer in the residual
+    /// callee is the word on both sides and is left alone. A look-inside
+    /// `&mut *const T` / `&mut *mut T` is a `CCHARPP` raw cell
+    /// (`rffi.py` `CCHARPP`, `lltype.malloc(flavor='raw')`): the
+    /// pointer word is copied in and the cell address is passed.
+    /// A residual callee's `&T` of a copy word is a pointer in the residual
     /// ABI (`ResidualSlot` for `&T`), so the aliased word is stored
     /// in the same cell and the address is passed, except a shared
     /// `&K` of a primitive integer on a `_word` trampoline:
@@ -2612,6 +2758,33 @@ impl<'a> Lowering<'a> {
         );
         let mut spills = Vec::new();
         for (index, declared) in inputs.iter().enumerate() {
+            if let Some((item_ty, itemsize, is_item_signed)) =
+                mut_raw_pointer_slot_spill_descr(declared, self.llbc, self.gc_struct_ids)
+            {
+                let Some(passed) = arg_tys.get(index).and_then(Option::as_ref) else {
+                    continue;
+                };
+                let Some((arg_ty, arg_size, _)) =
+                    mut_raw_pointer_slot_spill_descr(passed, self.llbc, self.gc_struct_ids)
+                else {
+                    continue;
+                };
+                if arg_size != itemsize || arg_ty != item_ty {
+                    continue;
+                }
+                let copy_out =
+                    ref_kind_is_mut(declared, self.llbc) && ref_kind_is_mut(passed, self.llbc);
+                spills.push(RawScalarBorrowSpill {
+                    fun_id: *id,
+                    index,
+                    copy_out,
+                    call_scoped: true,
+                    item_ty,
+                    itemsize,
+                    is_item_signed,
+                });
+                continue;
+            }
             let residual_ref = residual_ref_callee
                 && declared_residual_scalar_ref(declared, self.llbc, self.gc_struct_ids);
             if raw_scalar_address_value_type(declared, self.llbc).is_none() && !residual_ref {
@@ -4128,7 +4301,8 @@ impl<'a> Lowering<'a> {
                         // Both are the residual copy-word the spill cell holds.
                         let writable = index < self.local_var.len()
                             && (self.local_decl_is_primitive(index)
-                                || self.local_decl_is_residual_scalar_word(index));
+                                || self.local_decl_is_residual_scalar_word(index)
+                                || self.local_decl_is_thin_raw_pointer(index));
                         if !writable {
                             return Err(LowerError::Unsupported(format!(
                                 "bb{mir_bb}: raw scalar out-parameter write-back is not a primitive local"

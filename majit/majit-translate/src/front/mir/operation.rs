@@ -13129,6 +13129,9 @@ impl<'a> Lowering<'a> {
         {
             return Some(descr);
         }
+        if let Some(descr) = tyref_mut_raw_pointer_slot_descr(&ty, self.llbc, self.gc_struct_ids) {
+            return Some(descr);
+        }
         // Dest of a raw reborrow is `*mut T` / `*const T`.
         let pointee = tyref_peel_one_ref_node(&ty, self.llbc)
             .or_else(|| tyref_peel_one_raw_ptr_node(&ty, self.llbc))?;
@@ -13137,6 +13140,11 @@ impl<'a> Lowering<'a> {
             self.llbc,
             self.gc_struct_ids,
         )
+        .or_else(|| {
+            json_ty_is_thin_pointer_element(pointee, self.llbc)
+                .then(|| json_ty_raw_store_descr(pointee, self.llbc, self.gc_struct_ids))
+                .flatten()
+        })
     }
 
     /// Load the pointee of a scalar-address binding. Kind is the one
