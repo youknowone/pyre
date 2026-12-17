@@ -4494,6 +4494,13 @@ impl<M: Clone> MetaInterp<M> {
         io_buffer::io_buffer_commit();
     }
 
+    /// Whether `record_guard_failure_event` reaches its cold `_diag` arm
+    /// (which calls the `on_guard_failure` hook).
+    #[inline(always)]
+    pub(crate) fn guard_failure_diag_enabled(&self) -> bool {
+        self.guard_failure_diag_enabled
+    }
+
     /// `back_edge_poll` splits the total: a failing eval-breaker poll left
     /// machine code because the collector asked for a safepoint, not because
     /// the compiled code assumed something that turned out false. Only the
