@@ -6905,15 +6905,25 @@ impl<'a> Lowering<'a> {
                     self.call_target_segments(mir_bb, &reg, first_arg_ty.as_ref(), &spec_bindings)?;
                 let original_segments = segments.clone();
                 let original_method_hint = method_hint.clone();
+                // FunDecl identity is the std `Vec` impl
+                // (`FlowContext.call_function` keeps `w_function`). A
+                // specialized instance leaf is `leaf__spec_<hash>` on
+                // `original_segments`; `name_path` is still the template
+                // (`alloc::vec::<Impl>::resize` / `clone_from` / `clear`).
+                let name_path_segments = regular_call_name_path(&reg, self.llbc)
+                    .map(|p| path_segments_respecting_angles(&p));
+                let rust_vec_leaf = rust_vec_std_leaf(&original_segments).or_else(|| {
+                    name_path_segments
+                        .as_ref()
+                        .and_then(|segs| rust_vec_std_leaf(segs))
+                });
                 // `extend_from_slice` of a `STR` onto `Vec<u8>` is the same
                 // copy: convert the source first, then the existing
                 // `list.extend` rewrite sees unsigned items.
-                // FunDecl identity is the std `Vec` impl
-                // (`FlowContext.call_function` keeps `w_function`).
                 let std_extend_from_slice = is_std_vec_extend_from_slice(&segments)
-                    || regular_call_name_path(&reg, self.llbc)
-                        .as_deref()
-                        .is_some_and(is_std_vec_extend_from_slice_name);
+                    || name_path_segments
+                        .as_ref()
+                        .is_some_and(|segs| is_std_vec_extend_from_slice(segs));
                 if args.len() == 2 && second_arg_is_string_byte_view && std_extend_from_slice {
                     args[1] = self.emit_ll_str_to_u8_list(bb_id, args[1].clone());
                 }
@@ -7013,7 +7023,7 @@ impl<'a> Lowering<'a> {
                 // (`get_field_descr`). The codewriter stores the word
                 // (`vec_set_header_word`).
                 if args.len() == 1
-                    && rust_vec_std_leaf(&original_segments) == Some("clear")
+                    && rust_vec_leaf == Some("clear")
                     && first_arg_ty
                         .as_ref()
                         .and_then(|ty| tyref_rust_vec_item_kind(ty, self.llbc))
@@ -7034,7 +7044,7 @@ impl<'a> Lowering<'a> {
                     return Ok(());
                 }
                 if args.len() == 2
-                    && rust_vec_std_leaf(&original_segments) == Some("set_len")
+                    && rust_vec_leaf == Some("set_len")
                     && first_arg_ty
                         .as_ref()
                         .and_then(|ty| tyref_rust_vec_item_kind(ty, self.llbc))
@@ -7065,7 +7075,7 @@ impl<'a> Lowering<'a> {
                 // is `drain(self, Range)` (two args). A used Drain, or a
                 // 2-arg call whose range is not that aggregate, stays
                 // residual — the leaf name alone is not a rewrite.
-                if rust_vec_std_leaf(&original_segments) == Some("drain")
+                if rust_vec_leaf == Some("drain")
                     && self.mir_successor_is_immediate_drop_of_local(target, dest_local)
                 {
                     let bounds =
@@ -7155,10 +7165,7 @@ impl<'a> Lowering<'a> {
                 // (CCHARP). Any other `Vec<T>` still reads the header pointer
                 // word (`rlist.py` `ll_items` / `ll_vec_as_ptr`).
                 if args.len() == 1
-                    && matches!(
-                        rust_vec_std_leaf(&original_segments),
-                        Some("as_ptr" | "as_mut_ptr")
-                    )
+                    && matches!(rust_vec_leaf, Some("as_ptr" | "as_mut_ptr"))
                     && (first_arg_is_list_view
                         || first_arg_ty
                             .as_ref()
@@ -7171,13 +7178,25 @@ impl<'a> Lowering<'a> {
                     self.graph.set_goto(bb_id, target_bb, link_args);
                     return Ok(());
                 }
-                let (segments, method_hint) = match rust_vec_std_call(
+                let rust_vec_op = rust_vec_std_call(
                     &original_segments,
                     args.len(),
                     &call.dest.ty,
                     first_arg_ty.as_ref(),
                     self.llbc,
-                ) {
+                )
+                .or_else(|| {
+                    name_path_segments.as_ref().and_then(|segs| {
+                        rust_vec_std_call(
+                            segs,
+                            args.len(),
+                            &call.dest.ty,
+                            first_arg_ty.as_ref(),
+                            self.llbc,
+                        )
+                    })
+                });
+                let (segments, method_hint) = match rust_vec_op {
                     Some((op, kind)) => {
                         // `alloc::vec::from_elem(elem, n)` — the helper is
                         // `ll_alloc_and_set(count, item)`.
@@ -7250,10 +7269,7 @@ impl<'a> Lowering<'a> {
                         (rust_vec_helper_segments(op, kind), None)
                     }
                     None if args.len() == 1
-                        && matches!(
-                            rust_vec_std_leaf(&original_segments),
-                            Some("as_ptr" | "as_mut_ptr")
-                        ) =>
+                        && matches!(rust_vec_leaf, Some("as_ptr" | "as_mut_ptr")) =>
                     {
                         // `ll_vec_as_ptr(header: usize)` reads `VEC_PTR_WORD`
                         // (`rvec.rs`). One-word `as_ptr` is `ll_vec_items_*`

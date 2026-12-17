@@ -68893,6 +68893,314 @@ fn one_word_struct_vec_clear_truncates() {
     );
 }
 
+fn sre_engine_impl_funs<'a>(llbc: &'a Llbc, leaf: &str) -> Vec<&'a majit_charon_reader::FunDecl> {
+    let path = format!("rustpython_sre_engine::engine::<Impl>::{leaf}");
+    let mut fds: Vec<_> = llbc
+        .iter_fun_decls()
+        .filter(|fd| fd.has_unstructured_body() && fd.item_meta.name_path_str() == path)
+        .collect();
+    fds.sort_by_key(|fd| fd.def_id);
+    fds
+}
+
+fn describe_place(place: &majit_charon_reader::ullbc::Place) -> String {
+    use majit_charon_reader::ullbc::PlaceKind;
+    match &place.kind {
+        PlaceKind::Local(i) => format!("_{i}"),
+        PlaceKind::Projection(inner, elem) => {
+            format!("{}[{}]", describe_place(inner), elem.label())
+        }
+        PlaceKind::Global { id, .. } => format!("global{id}"),
+        PlaceKind::Unknown => "_?".into(),
+    }
+}
+
+fn place_has_field(place: &majit_charon_reader::ullbc::Place) -> bool {
+    use majit_charon_reader::ullbc::PlaceKind;
+    match &place.kind {
+        PlaceKind::Projection(inner, elem) => {
+            elem.field_payload().is_some() || place_has_field(inner)
+        }
+        _ => false,
+    }
+}
+
+fn describe_sre_marks_call_sites(llbc: &Llbc, fd: &majit_charon_reader::FunDecl) -> String {
+    use majit_charon_reader::ullbc::{CallFunc, CallKind, FunId, Operand, TermKind};
+    let Some(body) = fd.unstructured() else {
+        return "no body".into();
+    };
+    let mut lines = Vec::new();
+    for (bb_idx, bb) in body.body().iter().enumerate() {
+        let Ok(TermKind::Call { call, .. }) = bb.term_ref(llbc) else {
+            continue;
+        };
+        let nargs = call.args.len();
+        let first = call.args.first();
+        let (place_s, ty_s, kind_s, field_place) = match first {
+            Some(Operand::Copy(p) | Operand::Move(p)) => (
+                describe_place(p),
+                super::tyref_to_ast_string(&p.ty, llbc),
+                format!("{:?}", super::tyref_rust_vec_item_kind(&p.ty, llbc)),
+                place_has_field(p),
+            ),
+            Some(Operand::Const(_)) => ("const".into(), "-".into(), "-".into(), false),
+            None => ("-".into(), "-".into(), "-".into(), false),
+        };
+        let dest_ty = &call.dest.ty;
+        let first_ty = first.and_then(super::operand_tyref);
+        let callee = match &call.func {
+            CallFunc::Regular(reg) => match &reg.kind {
+                CallKind::Fun(FunId::Regular { id }) => {
+                    let Some(callee) = llbc.fn_by_id(*id) else {
+                        lines.push(format!(
+                            "bb{bb_idx}: nargs={nargs} recv={place_s} field={field_place} ty={ty_s} kind={kind_s} callee=Fun(id={id} missing)"
+                        ));
+                        continue;
+                    };
+                    let path = callee.item_meta.name_path_str().to_string();
+                    let segs = super::path_segments_respecting_angles(&path);
+                    let template_leaf = path.rsplit("::").next().unwrap_or("fn");
+                    let spec = super::spec_segments(llbc, callee, template_leaf);
+                    let inst = callee.item_meta.instantiation().is_some();
+                    let classified =
+                        super::rust_vec_std_call(&segs, nargs, dest_ty, first_ty, llbc);
+                    let spec_classified =
+                        super::rust_vec_std_call(&spec, nargs, dest_ty, first_ty, llbc);
+                    format!(
+                        "Fun id={id} path={path} inst={inst} std_leaf={:?} spec={} spec_leaf={:?} call={classified:?} spec_call={spec_classified:?}",
+                        super::rust_vec_std_leaf(&segs),
+                        spec.join("::"),
+                        super::rust_vec_std_leaf(&spec),
+                    )
+                }
+                CallKind::Trait(v) => {
+                    let tm = super::trait_payload_path_and_method(v, llbc);
+                    let resolved = super::trait_method_on_known_receiver(first_ty, v, llbc)
+                        .map(|(id, segs, _)| format!("id={id} {}", segs.join("::")));
+                    let segs = tm
+                        .as_ref()
+                        .map(|(trait_path, leaf)| {
+                            let mut s = super::path_segments_respecting_angles(trait_path);
+                            s.push(leaf.clone());
+                            s
+                        })
+                        .unwrap_or_default();
+                    let classified =
+                        super::rust_vec_std_call(&segs, nargs, dest_ty, first_ty, llbc);
+                    format!(
+                        "Trait {tm:?} resolved={resolved:?} std_leaf={:?} call={classified:?}",
+                        super::rust_vec_std_leaf(&segs),
+                    )
+                }
+                other => format!("{other:?}"),
+            },
+            CallFunc::Dynamic(..) => "Dynamic".into(),
+            CallFunc::Unknown => "Unknown".into(),
+        };
+        lines.push(format!(
+            "bb{bb_idx}: nargs={nargs} recv={place_s} field={field_place} ty={ty_s} kind={kind_s} callee={callee}"
+        ));
+    }
+    if lines.is_empty() {
+        "no Call terminators".into()
+    } else {
+        lines.join("\n")
+    }
+}
+
+fn describe_lowered_calls(ops: &[&SpaceOperation]) -> String {
+    ops.iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } => Some(format!("path {}", segments.join("::"))),
+            OpKind::Call {
+                target:
+                    CallTarget::Method {
+                        name,
+                        receiver_root,
+                        ..
+                    },
+                ..
+            } => Some(format!("getattr({receiver_root:?}, {name})")),
+            OpKind::FieldRead { field, ty, .. } => Some(format!("FieldRead {} {ty:?}", field.name)),
+            OpKind::FieldWrite { field, ty, .. } => {
+                Some(format!("FieldWrite {} {ty:?}", field.name))
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn lower_sre_engine_impl_funs(
+    llbc: &Llbc,
+    leaf: &str,
+) -> Vec<(String, crate::model::FunctionGraph, String)> {
+    let fds = sre_engine_impl_funs(llbc, leaf);
+    assert!(
+        !fds.is_empty(),
+        "no rustpython_sre_engine::engine::<Impl>::{leaf} body"
+    );
+    fds.into_iter()
+        .map(|fd| {
+            let name = crate::front::mir::graph_name_of(llbc, fd);
+            let dump = describe_sre_marks_call_sites(llbc, fd);
+            let graph = crate::test_support::lower_fun_decl_id_with_static_addrs(
+                llbc,
+                fd.def_id,
+                crate::HostStaticAddrs::default(),
+            )
+            .unwrap_or_else(|err| panic!("lower {name} def_id={}: {err}\n{dump}", fd.def_id));
+            (name, graph, dump)
+        })
+        .collect()
+}
+
+fn graph_has_helper_path(ops: &[&SpaceOperation], path: &str) -> bool {
+    let want: Vec<String> = path.split("::").map(str::to_string).collect();
+    ops.iter().any(|op| {
+        matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments == &want
+        )
+    })
+}
+
+fn graph_method_names(ops: &[&SpaceOperation]) -> Vec<String> {
+    ops.iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::Method { name, .. },
+                ..
+            } => Some(name.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Real `Marks::pop_keep`: `self.marks.clone_from(marks)` of
+/// `Vec<Optioned<usize>>` is the Int `CloneFrom` helper.
+#[test]
+fn sre_engine_marks_pop_keep_lowers_int_clone_from() {
+    let Some(llbc) = crate::test_support::load_ullbc_if_present(
+        crate::runtime_names::artifacts::INTERPRETER_ULLBC,
+    ) else {
+        return;
+    };
+    let clone_from = majit_ir::rvec::vec_helper_path(
+        majit_ir::rvec::VecOp::CloneFrom,
+        majit_ir::rvec::VecItemKind::Int,
+    );
+    for (name, graph, dump) in lower_sre_engine_impl_funs(llbc, "pop_keep") {
+        let ops = graph_ops(&graph);
+        let lowered = describe_lowered_calls(&ops);
+        assert!(
+            graph_has_helper_path(&ops, clone_from),
+            "{name}: must call {clone_from}\n{dump}\n{lowered}\nops={ops:?}"
+        );
+        assert!(
+            !graph_method_names(&ops).iter().any(|n| *n == "clone_from"),
+            "{name}: clone_from must not getattr\n{dump}\n{lowered}\nops={ops:?}"
+        );
+        assert!(
+            !ops.iter().any(|op| matches!(
+                &op.kind,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } if segments.last().map(String::as_str) == Some("clone_from")
+            )),
+            "{name}: clone_from must not residualize Clone::clone_from\n{dump}\n{lowered}\nops={ops:?}"
+        );
+    }
+}
+
+/// Real `Marks::set`: `marks.resize(n, Optioned::none())` then
+/// `marks[mark_nr] = Optioned::some(position)`.
+#[test]
+fn sre_engine_marks_set_lowers_int_resize_and_setitem() {
+    let Some(llbc) = crate::test_support::load_ullbc_if_present(
+        crate::runtime_names::artifacts::INTERPRETER_ULLBC,
+    ) else {
+        return;
+    };
+    let resize = majit_ir::rvec::vec_helper_path(
+        majit_ir::rvec::VecOp::Resize,
+        majit_ir::rvec::VecItemKind::Int,
+    );
+    for (name, graph, dump) in lower_sre_engine_impl_funs(llbc, "set") {
+        let ops = graph_ops(&graph);
+        let lowered = describe_lowered_calls(&ops);
+        assert!(
+            graph_has_helper_path(&ops, resize),
+            "{name}: must call {resize}\n{dump}\n{lowered}\nops={ops:?}"
+        );
+        assert!(
+            ops.iter().any(|op| matches!(
+                &op.kind,
+                OpKind::FieldRead { field, ty: ValueType::Unsigned | ValueType::Int, .. }
+                    if field.name == "value"
+            )),
+            "{name}: resize fill is the unwrapped field word\n{dump}\n{lowered}\nops={ops:?}"
+        );
+        assert!(
+            !helper_leaf_calls(&ops, "ll_vec_setitem_fast_i").is_empty(),
+            "{name}: must Int setitem marks[mark_nr]\n{dump}\n{lowered}\nops={ops:?}"
+        );
+        assert!(
+            !ops.iter().any(|op| matches!(
+                &op.kind,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } if segments.last().map(String::as_str) == Some("resize")
+            )),
+            "{name}: resize must not remain residual\n{dump}\n{lowered}\nops={ops:?}"
+        );
+    }
+}
+
+/// Real `Marks::clear`: `marks.clear()` is Int truncate-to-zero;
+/// `marks_stack.clear()` must not getattr `clear`.
+#[test]
+fn sre_engine_marks_clear_truncates_int_marks() {
+    let Some(llbc) = crate::test_support::load_ullbc_if_present(
+        crate::runtime_names::artifacts::INTERPRETER_ULLBC,
+    ) else {
+        return;
+    };
+    for (name, graph, dump) in lower_sre_engine_impl_funs(llbc, "clear") {
+        let ops = graph_ops(&graph);
+        let lowered = describe_lowered_calls(&ops);
+        assert!(
+            ops.iter().any(|op| matches!(
+                &op.kind,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } if segments.as_slice()
+                    == ["vec".to_string(), "Vec".to_string(), "truncate".to_string()].as_slice()
+            )),
+            "{name}: marks.clear must rewrite to vec::Vec::truncate\n{dump}\n{lowered}\nops={ops:?}"
+        );
+        assert!(
+            ops.iter()
+                .any(|op| matches!(&op.kind, OpKind::ConstUInt(0))),
+            "{name}: marks.clear must truncate to 0\n{dump}\n{lowered}\nops={ops:?}"
+        );
+        assert!(
+            !graph_method_names(&ops).iter().any(|n| *n == "clear"),
+            "{name}: clear must not getattr\n{dump}\n{lowered}\nops={ops:?}"
+        );
+    }
+}
+
 /// `S { v: Vec<Item>, st: Vec<(Vec<Item>, isize)> }` with
 /// `let (v, _) = self.st.pop().unwrap(); self.v = v` annotates `v` as
 /// the Int RustVec from both the field and the tuple item

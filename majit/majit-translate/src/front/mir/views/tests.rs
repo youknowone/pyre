@@ -150,6 +150,23 @@ fn rust_vec_std_leaf_accepts_both_callee_spellings() {
         assert_eq!(super::rust_vec_std_leaf(&p), Some("new"), "{p:?}");
     }
     assert_eq!(
+        super::rust_vec_std_leaf(&path(&[
+            "alloc",
+            "vec",
+            "<Impl>",
+            "clone_from__spec_deadbeef",
+        ])),
+        Some("clone_from")
+    );
+    assert_eq!(
+        super::rust_vec_std_leaf(&path(&["alloc", "vec", "<Impl>", "resize__spec_1"])),
+        Some("resize")
+    );
+    assert_eq!(
+        super::rust_vec_std_leaf(&path(&["vec", "Vec", "clear__spec_2"])),
+        Some("clear")
+    );
+    assert_eq!(
         super::rust_vec_std_leaf(&path(&["vec", "Vec", "try_reserve_exact"])),
         Some("try_reserve_exact")
     );
@@ -297,6 +314,7 @@ fn rust_vec_clone_from_path_accepts_inherent_and_trait_impl_spellings() {
         "vec::Vec::clone_from",
         "vec::Vec::<impl core::clone::Clone<alloc::vec::Vec<v0,v1>>>::clone_from",
         "alloc::vec::Vec::<impl core::clone::Clone<alloc::vec::Vec<v0,v1>>>::clone_from",
+        "alloc::vec::<Impl>::clone_from__spec_deadbeef",
     ] {
         assert!(super::rust_vec_clone_from_path(path), "{path}");
     }

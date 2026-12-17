@@ -11243,7 +11243,11 @@ pub(in crate::front::mir) fn rust_vec_std_leaf(segments: &[String]) -> Option<&s
         3 => seg(0) == "vec" && seg(1) == "Vec",
         _ => false,
     };
-    matches.then(|| segments[idx[n - 1]].as_str())
+    // `call_target_segments` names a Charon instance `leaf__spec_<hash>`
+    // (`spec_leaf` / `FunctionDesc.cachedgraph`). The std item is the
+    // template leaf (`unspecialized_leaf`).
+    matches
+        .then(|| crate::front::clause_spec::template_callable_leaf(segments[idx[n - 1]].as_str()))
 }
 
 /// Std `Vec::extend_from_slice` FunDecl identity (`alloc::vec::Vec` impl).
