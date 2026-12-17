@@ -76432,6 +76432,59 @@ fn graph_whole_input<'a>(graph: &'a FunctionGraph, n: usize, dump: &str) -> &'a 
         .unwrap_or_else(|| panic!("Input Whole({n}); ops=\n{dump}"))
 }
 
+fn graph_normal_return_value<'a>(graph: &'a FunctionGraph, dump: &str) -> &'a Variable {
+    graph
+        .blocks
+        .iter()
+        .find_map(|block| {
+            block.exits.iter().find_map(|exit| {
+                (exit.target == graph.returnblock)
+                    .then(|| exit.args.first().and_then(LinkArg::as_variable))
+                    .flatten()
+            })
+        })
+        .unwrap_or_else(|| panic!("normal return value; ops=\n{dump}"))
+}
+
+/// `offset` is defined by `ConstInt(0)` (`emit_raw_cell_store`).
+fn raw_store_offset_is_zero(graph: &FunctionGraph, offset: &Variable) -> bool {
+    fn const_int_defining(
+        graph: &FunctionGraph,
+        var: &Variable,
+        seen: &mut std::collections::HashSet<u64>,
+    ) -> Option<i64> {
+        if !seen.insert(var.id()) {
+            return None;
+        }
+        if let Some(op) = graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .find(|op| op.result.as_ref() == Some(var))
+        {
+            return match &op.kind {
+                OpKind::ConstInt(n) => Some(*n),
+                OpKind::UnaryOp { op, operand, .. } if op == "same_as" => {
+                    const_int_defining(graph, operand, seen)
+                }
+                _ => None,
+            };
+        }
+        graph.blocks.iter().find_map(|block| {
+            let slot = block.inputargs.iter().position(|arg| arg == var)?;
+            graph.blocks.iter().find_map(|pred| {
+                pred.exits.iter().find_map(|link| {
+                    (link.target == block.id)
+                        .then(|| link.args.get(slot).and_then(LinkArg::as_variable))
+                        .flatten()
+                        .and_then(|src| const_int_defining(graph, src, seen))
+                })
+            })
+        })
+    }
+    const_int_defining(graph, offset, &mut std::collections::HashSet::new()) == Some(0)
+}
+
 /// Identity / SSI inputarg walk from `var` back to `root`. A raising
 /// `direct_ptradd` puts the slot and the add result on the successor
 /// as inputargs (`ssa.py` `SSA_to_SSI`).
@@ -76494,9 +76547,9 @@ fn var_traces_to_identity(graph: &FunctionGraph, var: &Variable, root: &Variable
     visit(graph, var, root, &mut std::collections::HashSet::new())
 }
 
-/// One pointer-width `RawStore` whose base is the slot-address input
-/// and whose value is the `direct_ptradd` result, or `cast_ptr_to_int`
-/// of that result.
+/// One pointer-width `RawStore` whose base is the slot-address input,
+/// whose offset is `ConstInt(0)`, and whose value is the `direct_ptradd`
+/// result, or `cast_ptr_to_int` of that result.
 fn assert_raw_store_of_ptradd_through_slot(graph: &FunctionGraph) {
     let ops = graph_ops(graph);
     let dump = dump_graph_ops(graph);
@@ -76520,17 +76573,153 @@ fn assert_raw_store_of_ptradd_through_slot(graph: &FunctionGraph) {
     let found = ops.iter().any(|op| match &op.kind {
         OpKind::RawStore {
             base,
+            offset,
             value,
             item_ty: ValueType::Int,
             itemsize: 8,
             ..
-        } if var_traces_to_identity(graph, base, slot) => value_from_ptradd(value),
+        } if var_traces_to_identity(graph, base, slot)
+            && raw_store_offset_is_zero(graph, offset) =>
+        {
+            value_from_ptradd(value)
+        }
         _ => false,
     });
     assert!(
         found,
-        "one pointer-width RawStore of the ptradd result through the slot input; ops=\n{dump}"
+        "one pointer-width RawStore of the ptradd result through the slot input at offset 0; ops=\n{dump}"
     );
+}
+
+fn assert_successor_pointer_word_field_cleanup(
+    graph: &FunctionGraph,
+    succ_id: usize,
+    cell: &Variable,
+    field: &str,
+    label: &str,
+) {
+    let ops: Vec<_> = graph.blocks[succ_id].operations.iter().collect();
+    let dump = ops
+        .iter()
+        .map(|op| format!("{:?}", op.kind))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let load_at = ops
+        .iter()
+        .position(|op| match &op.kind {
+            OpKind::RawLoad {
+                base,
+                item_ty: ValueType::Int,
+                itemsize: 8,
+                ..
+            } if aliases_scoped_raw_cell(graph, base, cell) => true,
+            _ => false,
+        })
+        .unwrap_or_else(|| panic!("{label} successor reloads the pointer-word cell; ops=\n{dump}"));
+    let loaded = ops[load_at]
+        .result
+        .as_ref()
+        .unwrap_or_else(|| panic!("{label} successor RawLoad result; ops=\n{dump}"));
+    let casted = typed_cast_int_to_ptr_of_reload(&ops, loaded, &dump);
+    let write = ops
+        .iter()
+        .find(|op| matches!(&op.kind, OpKind::FieldWrite { field: f, .. } if f.name == field))
+        .unwrap_or_else(|| panic!("{label} successor writes {field}; ops=\n{dump}"));
+    let OpKind::FieldWrite { value, .. } = &write.kind else {
+        unreachable!("filtered to FieldWrite");
+    };
+    let written = value
+        .as_variable()
+        .unwrap_or_else(|| panic!("{label} successor FieldWrite value; ops=\n{dump}"));
+    assert!(
+        var_traces_to_identity(graph, written, &casted),
+        "{label} successor writes the typed cast of that successor's reload to {field}; ops=\n{dump}"
+    );
+}
+
+fn block_raw_frees_cell(graph: &FunctionGraph, block_id: usize, cell: &Variable) -> bool {
+    graph.blocks[block_id]
+        .operations
+        .iter()
+        .any(|op| match &op.kind {
+            OpKind::RawFree { ptr } => aliases_scoped_raw_cell(graph, ptr, cell),
+            _ => false,
+        })
+}
+
+/// Every path from `start` to `exit` contains a `RawFree` of `cell`
+/// (through link renamings). The `exit` block itself is included.
+fn assert_cell_freed_on_every_path_to_exit(
+    graph: &FunctionGraph,
+    start: usize,
+    exit: crate::model::BlockId,
+    cell: &Variable,
+    label: &str,
+) {
+    let mut reached = false;
+    fn cell_on_link(graph: &FunctionGraph, link: &crate::model::Link, cell: &Variable) -> Variable {
+        for (i, arg) in link.args.iter().enumerate() {
+            let Some(v) = arg.as_variable() else {
+                continue;
+            };
+            if v != cell {
+                continue;
+            }
+            if let Some(renamed) = graph.blocks[link.target.0].inputargs.get(i) {
+                return renamed.clone();
+            }
+        }
+        cell.clone()
+    }
+    fn walk(
+        graph: &FunctionGraph,
+        block: usize,
+        exit: crate::model::BlockId,
+        cell: &Variable,
+        seen_free: bool,
+        stack: &mut Vec<usize>,
+        reached: &mut bool,
+        label: &str,
+    ) {
+        if stack.contains(&block) {
+            return;
+        }
+        let seen_free = seen_free || block_raw_frees_cell(graph, block, cell);
+        if graph.blocks[block].id == exit {
+            *reached = true;
+            assert!(
+                seen_free,
+                "{label} path reaches {exit:?} without RawFree of the function-scope cell"
+            );
+            return;
+        }
+        stack.push(block);
+        for link in &graph.blocks[block].exits {
+            let next_cell = cell_on_link(graph, link, cell);
+            walk(
+                graph,
+                link.target.0,
+                exit,
+                &next_cell,
+                seen_free,
+                stack,
+                reached,
+                label,
+            );
+        }
+        stack.pop();
+    }
+    walk(
+        graph,
+        start,
+        exit,
+        cell,
+        false,
+        &mut Vec::new(),
+        &mut reached,
+        label,
+    );
+    assert!(reached, "{label} successor does not reach {exit:?}");
 }
 
 /// Specialized `f(&mut *const u8)`: ScalarAddress(Raw) input, pointer-word
@@ -76657,14 +76846,17 @@ fn mut_raw_pointer_local_borrow_is_copied_in_and_out() {
         ops[..call_at].iter().any(|op| match &op.kind {
             OpKind::RawStore {
                 base,
+                offset,
                 value,
                 item_ty: ValueType::Int,
                 itemsize: 8,
                 ..
-            } if base == cell => raw_word_from_pointer(&ops, value, src),
+            } if base == cell && raw_store_offset_is_zero(&graph, offset) => {
+                raw_word_from_pointer(&ops, value, src)
+            }
             _ => false,
         }),
-        "copy-in RawStore of src (or cast_ptr_to_int of src) before the call; ops=\n{dump}"
+        "copy-in RawStore of src (or cast_ptr_to_int of src) at offset 0 before the call; ops=\n{dump}"
     );
     assert!(
         ops[call_at + 1..].iter().any(|op| matches!(
@@ -76751,14 +76943,17 @@ fn mut_raw_pointer_field_borrow_writes_back_the_field() {
         ops[..call_at].iter().any(|op| match &op.kind {
             OpKind::RawStore {
                 base,
+                offset,
                 value,
                 item_ty: ValueType::Int,
                 itemsize: 8,
                 ..
-            } if base == cell => raw_word_from_pointer(&ops, value, field_p),
+            } if base == cell && raw_store_offset_is_zero(&graph, offset) => {
+                raw_word_from_pointer(&ops, value, field_p)
+            }
             _ => false,
         }),
-        "copy-in RawStore of the FieldRead of p (or cast_ptr_to_int of it); ops=\n{dump}"
+        "copy-in RawStore of the FieldRead of p (or cast_ptr_to_int of it) at offset 0; ops=\n{dump}"
     );
     assert!(
         ops[call_at + 1..].iter().any(|op| matches!(
@@ -76783,11 +76978,7 @@ fn mut_raw_pointer_field_borrow_writes_back_the_field() {
     );
 }
 
-/// `f(&mut cursor.p)` then catch: copy-out FieldWrite of `p` and the
-/// cell RawLoad run on both LastException successors (`rdtoa.strtod`
-/// `finally` / `FinallyBlock.handle`).
-#[test]
-fn mut_raw_pointer_field_borrow_cleanup_runs_on_the_exception_edge() {
+fn lower_mut_raw_pointer_field_borrow_caller() -> (FunctionGraph, Variable) {
     let elem_ty = interior_u8();
     let ptr_ty = interior_raw_const(elem_ty.clone());
     let llbc = llbc_with_types(
@@ -76799,10 +76990,15 @@ fn mut_raw_pointer_field_borrow_cleanup_runs_on_the_exception_edge() {
             ptr_add_opaque(2, true, ptr_ty),
         ],
     );
-    let (mut graph, _) = super::lower_function_with_binding_cache(&llbc, "call_f_field")
+    let (graph, _) = super::lower_function_with_binding_cache(&llbc, "call_f_field")
         .expect("lower f(&mut cursor.p)");
-    let dump = dump_graph_ops(&graph);
-    let (call_block, r) = graph
+    let cell = assert_scoped_raw_cell(&graph).clone();
+    (graph, cell)
+}
+
+fn field_borrow_call_block(graph: &FunctionGraph) -> (usize, Variable) {
+    let dump = dump_graph_ops(graph);
+    graph
         .blocks
         .iter()
         .enumerate()
@@ -76814,7 +77010,34 @@ fn mut_raw_pointer_field_borrow_cleanup_runs_on_the_exception_edge() {
                 _ => None,
             })
         })
-        .unwrap_or_else(|| panic!("look-inside f Call; ops=\n{dump}"));
+        .unwrap_or_else(|| panic!("look-inside f Call; ops=\n{dump}"))
+}
+
+fn assert_function_scope_field_cleanup_on_call_successors(
+    graph: &FunctionGraph,
+    cell: &Variable,
+    normal_id: usize,
+    exc_id: usize,
+) {
+    for (label, succ_id) in [("normal", normal_id), ("exception", exc_id)] {
+        assert_successor_pointer_word_field_cleanup(graph, succ_id, cell, "p", label);
+        assert!(
+            !block_raw_frees_cell(graph, succ_id, cell),
+            "{label} successor must not RawFree a function-scope cell"
+        );
+    }
+}
+
+/// `f(&mut cursor.p)` then catch: copy-out FieldWrite of `p` and the
+/// cell RawLoad run on both LastException successors (`rdtoa.strtod`
+/// `finally` / `FinallyBlock.handle`). The function-scope cell is not
+/// freed per call; it is freed on the normal return path. The
+/// exceptional exit is not covered.
+#[test]
+fn mut_raw_pointer_field_borrow_cleanup_runs_on_the_exception_edge() {
+    let (mut graph, cell) = lower_mut_raw_pointer_field_borrow_caller();
+    let dump = dump_graph_ops(&graph);
+    let (call_block, r) = field_borrow_call_block(&graph);
     crate::front::result_exc::catch_and_rewrap(
         &mut graph,
         call_block,
@@ -76846,6 +77069,8 @@ fn mut_raw_pointer_field_borrow_cleanup_runs_on_the_exception_edge() {
     let [normal, exc] = call.exits.as_slice() else {
         panic!("normal and exception exits");
     };
+    let normal_id = normal.target.0;
+    let exc_id = exc.target.0;
     assert!(
         exc.last_exception.is_some() && exc.last_exc_value.is_some(),
         "exception metadata is preserved: {exc:?}"
@@ -76857,37 +77082,8 @@ fn mut_raw_pointer_field_borrow_cleanup_runs_on_the_exception_edge() {
         "raising result cannot flow into the exception link: {:?}",
         exc.args
     );
-    for (label, succ) in [
-        ("normal", &graph.blocks[normal.target.0]),
-        ("exception", &graph.blocks[exc.target.0]),
-    ] {
-        assert!(
-            succ.operations.iter().any(|op| matches!(
-                &op.kind,
-                OpKind::RawLoad {
-                    item_ty: ValueType::Int,
-                    itemsize: 8,
-                    ..
-                }
-            )),
-            "{label} successor reloads the pointer-word cell; ops={:?}",
-            succ.operations
-                .iter()
-                .map(|op| format!("{:?}", op.kind))
-                .collect::<Vec<_>>()
-        );
-        assert!(
-            succ.operations.iter().any(|op| matches!(
-                &op.kind,
-                OpKind::FieldWrite { field, .. } if field.name == "p"
-            )),
-            "{label} successor writes cursor.p; ops={:?}",
-            succ.operations
-                .iter()
-                .map(|op| format!("{:?}", op.kind))
-                .collect::<Vec<_>>()
-        );
-    }
+    assert_function_scope_field_cleanup_on_call_successors(&graph, &cell, normal_id, exc_id);
+    assert_cell_freed_on_every_path_to_exit(&graph, normal_id, graph.returnblock, &cell, "normal");
 }
 
 /// Caller of `f(&mut cursor.p)` annotates: write-back of the reloaded
@@ -77095,34 +77291,24 @@ fn mut_raw_pointer_alias_param_writeback_uses_function_scope_cell() {
         ops[..call_at].iter().any(|op| match &op.kind {
             OpKind::RawStore {
                 base,
+                offset,
                 value,
                 item_ty: ValueType::Int,
                 itemsize: 8,
                 ..
-            } if base == cell => raw_word_from_pointer(&ops, value, src),
+            } if base == cell && raw_store_offset_is_zero(&graph, offset) => {
+                raw_word_from_pointer(&ops, value, src)
+            }
             _ => false,
         }),
-        "input pointer initializes the cell; ops=\n{dump}"
+        "input pointer initializes the cell at offset 0; ops=\n{dump}"
     );
     let loaded = post_call_raw_pointer_word_load(&ops, call_at, &graph, cell, &dump);
     let casted = typed_cast_int_to_ptr_of_reload(&ops[call_at + 1..], loaded, &dump);
+    let returned = graph_normal_return_value(&graph, &dump);
     assert!(
-        ops.iter().any(|op| match &op.kind {
-            OpKind::Call { args, .. } if op.result.as_ref() != Some(&casted) => {
-                args.iter().any(|arg| arg.as_variable() == Some(&casted))
-            }
-            OpKind::RawStore { value, .. } => value == &casted,
-            OpKind::FieldWrite { value, .. } => value.as_variable() == Some(&casted),
-            _ => false,
-        }) || graph.blocks.iter().any(|block| {
-            block.inputargs.iter().any(|var| var == &casted)
-                || block.exits.iter().any(|link| {
-                    link.args
-                        .iter()
-                        .any(|arg| arg.as_variable() == Some(&casted))
-                })
-        }),
-        "p after the call is the typed cast_int_to_ptr of the reloaded word; ops=\n{dump}"
+        var_traces_to_identity(&graph, returned, loaded),
+        "the normal return traces to the post-call cell reload (through {casted:?}); returned={returned:?}; ops=\n{dump}"
     );
 }
 
@@ -77234,16 +77420,19 @@ fn mut_raw_pointer_nested_forward_reborrow_keeps_outer_address() {
         setter_ops.iter().any(|op| match &op.kind {
             OpKind::RawStore {
                 base,
+                offset,
                 value,
                 item_ty: ValueType::Int,
                 itemsize: 8,
                 ..
-            } if aliases_scoped_raw_cell(setter_graph, base, setter_slot) => {
+            } if aliases_scoped_raw_cell(setter_graph, base, setter_slot)
+                && raw_store_offset_is_zero(setter_graph, offset) =>
+            {
                 raw_word_from_pointer(&setter_ops, value, setter_q_in)
             }
             _ => false,
         }),
-        "setter stores Q through the outer address; ops=\n{setter_dump}"
+        "setter stores Q through the outer address at offset 0; ops=\n{setter_dump}"
     );
     let caller_ops = graph_ops(&caller);
     let caller_dump = dump_graph_ops(&caller);
@@ -77269,6 +77458,19 @@ fn mut_raw_pointer_nested_forward_reborrow_keeps_outer_address() {
             .and_then(LinkArg::as_variable)
             .is_some_and(|arg| arg == caller_q || raw_word_from_pointer(&caller_ops, arg, caller_q)),
         "caller passes Q through to forward; ops=\n{caller_dump}"
+    );
+    let forward_at = caller_ops
+        .iter()
+        .position(|op| std::ptr::eq(*op, *forward_call))
+        .expect("forward call index");
+    let loaded =
+        post_call_raw_pointer_word_load(&caller_ops, forward_at, &caller, cell, &caller_dump);
+    let casted =
+        typed_cast_int_to_ptr_of_reload(&caller_ops[forward_at + 1..], loaded, &caller_dump);
+    let returned = graph_normal_return_value(&caller, &caller_dump);
+    assert!(
+        var_traces_to_identity(&caller, returned, loaded),
+        "the normal return traces to the post-call cell reload (through {casted:?}); returned={returned:?}; ops=\n{caller_dump}"
     );
 }
 
