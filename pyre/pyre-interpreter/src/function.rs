@@ -4294,53 +4294,69 @@ pub fn funccall_result(
         && nargs <= 4
         && unsafe { crate::gateway::is_builtin_code(code as PyObjectRef) }
     {
-        // One-shot `pin_roots`: `gc_push_roots` publishes the whole live set.
-        // Sequential `pin_root(code)` then per-arg is a safepoint window.
+        // Copy slice elements into locals before the first pin, then one
+        // 6-slot `pin_roots` of `[code, func, a0, a1, a2, a3]` (absent args
+        // are `PY_NULL`, matching `funccall_flat_from_args`). A per-arity
+        // `pin_roots` or capturing closure merges different pin depths /
+        // borrows `_roots` and prevents `shadow_stack_erase` from erasing the
+        // bracket.
         // `fastcall_N` pins `[code, w_func, w1..wN]`; include `func` here so
         // that first publish cannot leave `w_func` from-space.
-        let _roots = pyre_object::gc_roots::push_roots();
-        let root_base = match nargs {
-            0 => _roots.pin_roots(&[code as PyObjectRef, func]),
-            1 => _roots.pin_roots(&[code as PyObjectRef, func, args[0]]),
-            2 => _roots.pin_roots(&[code as PyObjectRef, func, args[0], args[1]]),
-            3 => _roots.pin_roots(&[code as PyObjectRef, func, args[0], args[1], args[2]]),
-            4 => _roots.pin_roots(&[
-                code as PyObjectRef,
-                func,
-                args[0],
-                args[1],
-                args[2],
-                args[3],
-            ]),
-            _ => unreachable!(),
+        let a0 = if nargs > 0 {
+            args[0]
+        } else {
+            pyre_object::PY_NULL
         };
+        let a1 = if nargs > 1 {
+            args[1]
+        } else {
+            pyre_object::PY_NULL
+        };
+        let a2 = if nargs > 2 {
+            args[2]
+        } else {
+            pyre_object::PY_NULL
+        };
+        let a3 = if nargs > 3 {
+            args[3]
+        } else {
+            pyre_object::PY_NULL
+        };
+        let _roots = pyre_object::gc_roots::push_roots();
+        let root_base = _roots.pin_roots(&[code as PyObjectRef, func, a0, a1, a2, a3]);
         let code = _roots.get(root_base);
         let func = _roots.get(root_base + 1);
-        let rooted_arg = |index| _roots.get(root_base + 2 + index);
         // `function.py Function.funccall`: `code.fastcall_N(space, self, ...)`.
         return match nargs {
             0 => unsafe { crate::gateway::builtin_code_fastcall_0(code, func) },
-            1 => unsafe { crate::gateway::builtin_code_fastcall_1(code, func, rooted_arg(0)) },
+            1 => unsafe {
+                crate::gateway::builtin_code_fastcall_1(code, func, _roots.get(root_base + 2))
+            },
             2 => unsafe {
-                crate::gateway::builtin_code_fastcall_2(code, func, rooted_arg(0), rooted_arg(1))
+                crate::gateway::builtin_code_fastcall_2(
+                    code,
+                    func,
+                    _roots.get(root_base + 2),
+                    _roots.get(root_base + 3),
+                )
             },
             3 => unsafe {
                 crate::gateway::builtin_code_fastcall_3(
                     code,
                     func,
-                    rooted_arg(0),
-                    rooted_arg(1),
-                    rooted_arg(2),
+                    _roots.get(root_base + 2),
+                    _roots.get(root_base + 3),
+                    _roots.get(root_base + 4),
                 )
             },
             4 => unsafe {
                 crate::gateway::builtin_code_fastcall_4(
                     code,
                     func,
-                    rooted_arg(0),
-                    rooted_arg(1),
-                    rooted_arg(2),
-                    rooted_arg(3),
+                    _roots.get(root_base + 2),
+                    _roots.get(root_base + 3),
+                    _roots.get(root_base + 4),
+                    _roots.get(root_base + 5),
                 )
             },
             _ => unreachable!(),
@@ -4370,13 +4386,7 @@ pub fn funccall_result(
     // flat slice, so the call is `[args[0], ...args[1:]]`.
     if nargs >= 1 && fast_natural_arity == crate::BuiltinCodeFlags::PASSTHROUGHARGS1.bits() as usize
     {
-        let _roots = pyre_object::gc_roots::push_roots();
-        let mut live = Vec::with_capacity(1 + nargs);
-        live.push(code as PyObjectRef);
-        live.extend_from_slice(args);
-        let root_base = _roots.pin_roots(&live);
-        let args_w: Vec<PyObjectRef> = (0..nargs).map(|i| _roots.get(root_base + 1 + i)).collect();
-        return unsafe { crate::builtin_code_call(_roots.get(root_base), &args_w) };
+        return passthrough_args1_funcrun_obj(code as PyObjectRef, args);
     }
     crate::call::call_function_impl_result(func, args)
 }
@@ -4550,6 +4560,7 @@ fn funccall_passthrough_2(
 ///
 /// `Function.funccall` PASSTHROUGHARGS1 is the call
 /// `code.funcrun_obj(self, args_w[0], Arguments(self.space, list(args_w[1:])))`.
+#[majit_macros::dont_look_inside]
 fn passthrough_args1_funcrun_obj(
     code: PyObjectRef,
     args: &[PyObjectRef],

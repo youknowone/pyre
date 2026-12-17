@@ -15744,6 +15744,26 @@ fn eval_getattr_erases_push_roots() {
     assert_baseobjspace_fn_erases_push_roots("getattr");
 }
 
+/// Unique look-inside of `Function.funccall` (`funccall_result`) must
+/// erase the `push_roots` bracket on its builtin `fastcall_N` arm so
+/// tracing past `TraceTooLong` cannot unwind outer `RootScope`s below a
+/// live bracket (`function.py Function.funccall`).
+#[test]
+fn eval_funccall_result_erases_push_roots() {
+    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
+    let llbc = crate::test_support::load_ullbc(path);
+    let helper_path = "pyre_interpreter::function::funccall_result";
+    let caller =
+        crate::test_support::lower_function(llbc, helper_path).expect("lower funccall_result");
+    let leftovers = leftover_push_roots_paths(&caller);
+    let status = crate::front::mir::shadow_stack_erase::erase_status(llbc, helper_path);
+    assert!(
+        leftovers.is_empty(),
+        "funccall_result leftover push_roots={leftovers:?} erase_status={status} calls={:?}",
+        leftover_call_summaries(&caller)
+    );
+}
+
 fn function_path_leaves(graph: &crate::model::FunctionGraph) -> Vec<String> {
     leftover_call_summaries(graph)
         .iter()
