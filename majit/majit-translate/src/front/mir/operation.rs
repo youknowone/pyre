@@ -13479,10 +13479,8 @@ impl<'a> Lowering<'a> {
             // `Box<[String]>` (`rlist.py` `FixedSizeListRepr`) keeps
             // that interned list Ref on the same data word.
             field = field.with_vec_part(crate::model::VecFieldPart::FatData);
-            if !list_ref {
-                ty = f1_stored_data_value_type();
-                FunctionGraph::set_concretetype_of_inline(&res, concretetype_for_field(&ty));
-            }
+            ty = f1_field_fat_data_value_type(list_ref);
+            FunctionGraph::set_concretetype_of_inline(&res, concretetype_for_field(&ty));
         }
         let field_base = base.clone();
         let field_name_for_ann = field.name.clone();
@@ -13995,49 +13993,50 @@ impl<'a> Lowering<'a> {
             (value, ty)
         };
         if field.vec_part.is_none() && tyref_is_f1_two_word_field(dest_ty, self.llbc) {
-            if tyref_f1_fat_data_keeps_list_ref(dest_ty, self.llbc) {
+            let list_ref = tyref_f1_fat_data_keeps_list_ref(dest_ty, self.llbc);
+            if tyref_is_u8_window_field(dest_ty, self.llbc) {
+                field = field.with_owner_declared_gc(Some(false));
+            }
+            let data_ty = f1_field_fat_data_value_type(list_ref);
+            if list_ref {
                 // List-interned `Box<[String]>` (`rlist.py`
                 // `FixedSizeListRepr`): store the list on the data word.
                 // Length lives on that list; do not demand FatLen.
                 field = field.with_vec_part(crate::model::VecFieldPart::FatData);
-            } else {
-                if tyref_is_u8_window_field(dest_ty, self.llbc) {
-                    field = field.with_owner_declared_gc(Some(false));
-                }
-                let data_ty = if tyref_leftover_f1_address_data(dest_ty, self.llbc) {
-                    f1_stored_data_value_type()
-                } else if tyref_is_u8_window_field(dest_ty, self.llbc) {
-                    ValueType::Unsigned
-                } else {
-                    fat_part_value_type(
-                        crate::model::VecFieldPart::FatData,
-                        field.owner_declared_gc,
-                    )
-                };
-                let supplied = match &value {
-                    LinkArg::Value(var) => self
-                        .fat_component(bb_id, var, crate::model::VecFieldPart::FatLen)
-                        .map(LinkArg::Value),
-                    _ => None,
-                };
-                let len = f1_len_or_null(&self.graph, &value, supplied).map_err(|err| {
-                    LowerError::Unsupported(format!(
-                        "{err}; field={} ty={}",
-                        field.name,
-                        tyref_to_ast_string(dest_ty, self.llbc)
-                    ))
-                })?;
-                emit_fat_data_len_field_writes(
-                    &mut self.graph,
-                    bb_id,
-                    base,
-                    field,
-                    value,
-                    len,
-                    data_ty,
-                );
+                self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                    result: None,
+                    kind: OpKind::FieldWrite {
+                        base,
+                        field,
+                        value,
+                        ty: data_ty,
+                    },
+                });
                 return Ok(());
             }
+            let supplied = match &value {
+                LinkArg::Value(var) => self
+                    .fat_component(bb_id, var, crate::model::VecFieldPart::FatLen)
+                    .map(LinkArg::Value),
+                _ => None,
+            };
+            let len = f1_len_or_null(&self.graph, &value, supplied).map_err(|err| {
+                LowerError::Unsupported(format!(
+                    "{err}; field={} ty={}",
+                    field.name,
+                    tyref_to_ast_string(dest_ty, self.llbc)
+                ))
+            })?;
+            emit_fat_data_len_field_writes(
+                &mut self.graph,
+                bb_id,
+                base,
+                field,
+                value,
+                len,
+                data_ty,
+            );
+            return Ok(());
         }
         self.graph.block_mut(bb_id).operations.push(SpaceOperation {
             result: None,

@@ -7525,13 +7525,8 @@ impl<'a> Lowering<'a> {
         } else {
             None
         };
-        let data_ty = if tyref_leftover_f1_address_data(dest_ty, self.llbc) {
-            f1_stored_data_value_type()
-        } else if tyref_is_u8_window(dest_ty, self.llbc) {
-            ValueType::Unsigned
-        } else {
-            fat_part_value_type(crate::model::VecFieldPart::FatData, owner_gc)
-        };
+        let data_ty =
+            f1_field_fat_data_value_type(tyref_f1_fat_data_keeps_list_ref(dest_ty, self.llbc));
         self.emit_fat_pair_field_write(
             mir_bb,
             inner,
