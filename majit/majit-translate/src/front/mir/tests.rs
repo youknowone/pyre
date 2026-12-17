@@ -17306,6 +17306,130 @@ fn alias_subst_peel_substitutes_use_site_arguments() {
     );
 }
 
+/// `type P<T> = *mut T` at `P<i64>` denotes `i64` (`lltype.Ptr`'s `TO`).
+/// `NonNull<T>` does too. A non-generic alias and a plain pointer borrow
+/// the child that was already in the node. A bad argument count is `None`.
+#[test]
+fn alias_subst_one_level_pointer_pointee() {
+    use std::borrow::Cow;
+
+    let concrete = i64_ty();
+    let alias = type_decl_generic_alias(
+        0,
+        &["fixture", "P"],
+        &["T"],
+        0,
+        alias_raw_mut(holder_type_var()),
+    );
+    let llbc = llbc_with_types("fixture", vec![alias], vec![]);
+    let use_site = named_adt(0, vec![concrete.clone()]);
+    let pointee = super::one_level_pointer_pointee(&use_site, &llbc).expect("P<i64>");
+    assert!(matches!(pointee, Cow::Owned(_)), "generic alias owns TO");
+    assert_eq!(pointee.as_ref(), &concrete);
+
+    let nonnull = type_decl_struct(0, &["core", "ptr", "non_null", "NonNull"], vec![]);
+    let nonnull_alias = type_decl_generic_alias(
+        1,
+        &["fixture", "P"],
+        &["T"],
+        0,
+        named_adt(0, vec![holder_type_var()]),
+    );
+    let nonnull_llbc = llbc_with_types("fixture", vec![nonnull, nonnull_alias], vec![]);
+    let nonnull_use = named_adt(1, vec![concrete.clone()]);
+    let pointee =
+        super::one_level_pointer_pointee(&nonnull_use, &nonnull_llbc).expect("P = NonNull<T>");
+    assert!(matches!(pointee, Cow::Owned(_)), "NonNull alias owns TO");
+    assert_eq!(pointee.as_ref(), &concrete);
+
+    let plain = llbc_with_types("fixture", vec![], vec![]);
+    let raw = alias_raw_mut(concrete.clone());
+    let pointee = super::one_level_pointer_pointee(&raw, &plain).expect("*mut i64");
+    assert!(matches!(pointee, Cow::Borrowed(_)));
+    assert!(std::ptr::eq(
+        pointee.as_ref(),
+        raw.pointer("/RawPtr/0").expect("raw child")
+    ));
+    let shared = alias_shared_ref(concrete.clone());
+    let pointee = super::one_level_pointer_pointee(&shared, &plain).expect("&i64");
+    assert!(matches!(pointee, Cow::Borrowed(_)));
+    assert!(std::ptr::eq(
+        pointee.as_ref(),
+        shared.pointer("/Ref/1").expect("ref child")
+    ));
+
+    let body = alias_raw_mut(concrete.clone());
+    let nongeneric = type_decl_alias(0, &["fixture", "P"], body);
+    let nongeneric_llbc = llbc_with_types("fixture", vec![nongeneric], vec![]);
+    let nongeneric_use = named_adt(0, vec![]);
+    let pointee = super::one_level_pointer_pointee(&nongeneric_use, &nongeneric_llbc)
+        .expect("type P = *mut i64");
+    assert!(matches!(pointee, Cow::Borrowed(_)));
+    let peeled =
+        super::type_node_peel_aliases(&nongeneric_use, &nongeneric_llbc).expect("old peel");
+    assert!(std::ptr::eq(
+        pointee.as_ref(),
+        peeled.pointer("/RawPtr/0").expect("alias body child")
+    ));
+
+    assert!(super::one_level_pointer_pointee(&named_adt(0, vec![]), &llbc).is_none());
+    assert!(
+        super::one_level_pointer_pointee(&named_adt(0, vec![concrete.clone(), concrete]), &llbc)
+            .is_none()
+    );
+}
+
+/// The shape test and the pointee come from the same substituted peel.
+/// `type Id<T> = T` at `Id<&[i64]>` is a fat borrow, not one pointer word.
+/// `type Owned<T> = Box<T>` at `Owned<&i64>` is an owning thin Box, which
+/// `gc_ref_pointer` keeps off the GC-reference arm like a direct `Box`.
+#[test]
+fn alias_subst_pointer_shape_matches_pointee() {
+    let identity = type_decl_generic_alias(0, &["fixture", "Id"], &["T"], 0, holder_type_var());
+    let llbc = llbc_with_types("fixture", vec![identity], vec![]);
+    let slice_ref = alias_shared_ref(serde_json::json!({"Slice": [i64_ty(), null]}));
+    assert!(super::one_word_pointer_pointee(&slice_ref, &llbc).is_none());
+    let aliased = named_adt(0, vec![slice_ref]);
+    assert!(
+        super::one_word_pointer_pointee(&aliased, &llbc).is_none(),
+        "Id<&[i64]> is a fat borrow"
+    );
+
+    let boxed = |pointee: serde_json::Value| {
+        serde_json::json!({
+            "Adt": {
+                "builtin": "Box",
+                "generics": {
+                    "regions": [],
+                    "types": [pointee],
+                    "const_generics": [],
+                    "trait_refs": []
+                }
+            }
+        })
+    };
+    let owned = type_decl_generic_alias(
+        0,
+        &["fixture", "Owned"],
+        &["T"],
+        0,
+        boxed(holder_type_var()),
+    );
+    let box_llbc = llbc_with_types("fixture", vec![owned], vec![]);
+    let pointee = alias_shared_ref(i64_ty());
+    let empty = std::collections::HashSet::new();
+    let gc_ref = |node: serde_json::Value| {
+        let ty: TyRef = serde_json::from_value(node).expect("tyref");
+        super::gc_ref_pointer(&ty, &box_llbc, &empty, &Default::default(), 0, &empty, None)
+    };
+    let direct = gc_ref(boxed(pointee.clone()));
+    assert_eq!(
+        gc_ref(named_adt(0, vec![pointee])),
+        direct,
+        "Owned<&i64> classifies as Box<&i64>"
+    );
+}
+
 fn tuple_alias_llbc() -> Llbc {
     llbc_with_types(
         "fixture",

@@ -1681,7 +1681,7 @@ impl<'a> Lowering<'a> {
         }
         let node = type_node_peel_aliases(tyref_node(ty, self.llbc)?, self.llbc)?;
         let pointee = one_level_pointer_pointee(node, self.llbc)?;
-        let pointee = strip_ty_indirections(pointee, self.llbc)?;
+        let pointee = strip_ty_indirections(pointee.as_ref(), self.llbc)?;
         let pointee = type_node_peel_aliases(pointee, self.llbc).unwrap_or(pointee);
         adt_node_def_id(pointee)
     }
@@ -13204,7 +13204,7 @@ impl<'a> Lowering<'a> {
         let Some(pointee) = one_level_pointer_pointee(node, self.llbc) else {
             return false;
         };
-        let Some(pointee) = strip_ty_wrappers(pointee, self.llbc) else {
+        let Some(pointee) = strip_ty_wrappers(pointee.as_ref(), self.llbc) else {
             return false;
         };
         if let Some(root) = adt_node_class_root_with(pointee, self.llbc, self.tombstoned_leaves)

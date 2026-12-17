@@ -3513,19 +3513,36 @@ pub(in crate::front::mir) fn scalar_value_type(scalar: &serde_json::Value) -> Op
 
 /// Pointee of exactly one pointer word: `Ref`, `RawPtr`, a thin `Box`, or
 /// `core::ptr::non_null::NonNull`. A further pointer stays inside the pointee.
+///
+/// [`type_node_peel_aliases_subst`] substitutes a generic alias's use-site
+/// arguments into the alias body. The pointee is that use site's concrete
+/// `TO` (`lltype.Ptr`). [`std::borrow::Cow::Borrowed`] when no hop
+/// substituted; [`std::borrow::Cow::Owned`] when one did. An arity mismatch
+/// is `None`.
 pub(in crate::front::mir) fn one_level_pointer_pointee<'a>(
     node: &'a serde_json::Value,
     llbc: &'a Llbc,
-) -> Option<&'a serde_json::Value> {
+) -> Option<std::borrow::Cow<'a, serde_json::Value>> {
+    use std::borrow::Cow;
     // `type T = *mut U` is its own `TypeDecl` (`kind: Alias`). Charon
     // names the alias at use sites (`PyObjectRef`), so a transparent
     // handle field is an `Adt` of the alias until this peel. Then the
     // pointee's `gc_struct_ids` entry decides `history.getkind`.
-    // The child is borrowed from that peeled node. A generic alias's
-    // substituted tree does not live in `llbc`, so this stays on
-    // [`type_node_peel_aliases`] and reads the pointer shape (or, for
-    // `NonNull`, the type argument already stored on the peeled `Adt`).
-    let node = type_node_peel_aliases(node, llbc)?;
+    // A generic alias substitutes the use site into the body. The child
+    // of that denoted pointer is `TO` (`lltype.Ptr`).
+    let peeled = type_node_peel_aliases_subst(node, llbc)?;
+    match peeled {
+        Cow::Borrowed(peeled) => one_level_pointer_child(peeled, llbc).map(Cow::Borrowed),
+        Cow::Owned(peeled) => {
+            one_level_pointer_child(&peeled, llbc).map(|child| Cow::Owned(child.clone()))
+        }
+    }
+}
+
+fn one_level_pointer_child<'a>(
+    node: &'a serde_json::Value,
+    llbc: &'a Llbc,
+) -> Option<&'a serde_json::Value> {
     let obj = node.as_object()?;
     if let Some(arr) = obj.get("Ref").and_then(serde_json::Value::as_array) {
         return arr.get(1);
@@ -3569,7 +3586,7 @@ pub(in crate::front::mir) fn type_node_is_thin_gcref_word(
         return true;
     }
     if let Some(pointee) = one_level_pointer_pointee(node, llbc) {
-        return json_ty_is_statically_sized(pointee, llbc);
+        return json_ty_is_statically_sized(pointee.as_ref(), llbc);
     }
     let Some(def_id) = adt_node_def_id(node) else {
         return false;
@@ -3772,13 +3789,17 @@ pub(in crate::front::mir) fn flavor_raw_adt_node(
 pub(in crate::front::mir) fn one_word_pointer_pointee<'l>(
     node: &'l serde_json::Value,
     llbc: &'l Llbc,
-) -> Option<&'l serde_json::Value> {
+) -> Option<std::borrow::Cow<'l, serde_json::Value>> {
+    use std::borrow::Cow;
     if let Some(pointee) = one_level_pointer_pointee(node, llbc) {
-        let peeled = type_node_peel_aliases(node, llbc).unwrap_or(node);
+        // The same substituted peel `one_level_pointer_pointee` read the
+        // pointee from: `type Id<T> = T` at `Id<&[i64]>` is a borrow.
+        let peeled = type_node_peel_aliases_subst(node, llbc);
         let is_borrow = peeled
-            .as_object()
+            .as_deref()
+            .and_then(serde_json::Value::as_object)
             .is_some_and(|obj| obj.contains_key("Ref"));
-        if is_borrow && !json_ty_is_statically_sized(pointee, llbc) {
+        if is_borrow && !json_ty_is_statically_sized(pointee.as_ref(), llbc) {
             return None;
         }
         return Some(pointee);
@@ -3805,9 +3826,13 @@ pub(in crate::front::mir) fn one_word_pointer_pointee<'l>(
                 .first()?;
             let arg = strip_ty_indirections(arg, llbc).unwrap_or(arg);
             if leaf == "AtomicPtr" {
-                return json_ty_is_statically_sized(arg, llbc).then_some(arg);
+                return json_ty_is_statically_sized(arg, llbc).then_some(Cow::Borrowed(arg));
             }
-            arg.as_object()?.get("RawPtr")?.as_array()?.first()
+            arg.as_object()?
+                .get("RawPtr")?
+                .as_array()?
+                .first()
+                .map(Cow::Borrowed)
         }
         _ => None,
     }
@@ -3820,11 +3845,11 @@ pub(in crate::front::mir) fn one_word_pointer_pointee<'l>(
 pub(in crate::front::mir) fn one_word_pointer_bank_pointee<'l>(
     node: &'l serde_json::Value,
     llbc: &'l Llbc,
-) -> Option<&'l serde_json::Value> {
+) -> Option<std::borrow::Cow<'l, serde_json::Value>> {
     if let Some(pointee) = one_word_pointer_pointee(node, llbc) {
         return Some(pointee);
     }
-    type_node_thin_arc_or_rc_pointee(node, llbc)
+    type_node_thin_arc_or_rc_pointee(node, llbc).map(std::borrow::Cow::Borrowed)
 }
 
 /// Declared gckind of the struct or enum `ty` names, after one pointer peel.
@@ -3846,7 +3871,9 @@ pub(in crate::front::mir) fn container_declared_gc(
     raw_alloc_flavor_structs: &std::collections::HashSet<String>,
 ) -> Option<bool> {
     let node = tyref_node(ty, llbc).and_then(|node| strip_ty_indirections(node, llbc))?;
-    let pointee = one_level_pointer_pointee(node, llbc)
+    let pointee_cow = one_level_pointer_pointee(node, llbc);
+    let pointee = pointee_cow
+        .as_deref()
         .and_then(|pointee| strip_ty_indirections(pointee, llbc))
         .unwrap_or(node);
     declared_adt_struct_id(pointee, llbc)?;
@@ -4322,7 +4349,7 @@ pub(in crate::front::mir) fn field_ty_is_raw_word(
             // `annotation_to_lltype` of that instance
             // (`llannotation.py` `annotation_to_lltype`).
             return atomic_ptr_pointee_is_storage_raw(
-                pointee,
+                pointee.as_ref(),
                 llbc,
                 gc_struct_ids,
                 immutable_fields,
@@ -4333,7 +4360,7 @@ pub(in crate::front::mir) fn field_ty_is_raw_word(
     }
     if let Some(pointee) = one_level_pointer_pointee(node, llbc) {
         return pointee_is_raw_word(
-            pointee,
+            pointee.as_ref(),
             llbc,
             gc_struct_ids,
             immutable_fields,
@@ -4412,7 +4439,7 @@ fn atomic_ptr_pointee_is_storage_raw(
     }
     if let Some(inner) = one_level_pointer_pointee(node, llbc) {
         return atomic_ptr_pointee_is_storage_raw(
-            inner,
+            inner.as_ref(),
             llbc,
             gc_struct_ids,
             immutable_fields,
@@ -4456,7 +4483,7 @@ pub(in crate::front::mir) fn field_ty_is_gc_pointer(
         return false;
     };
     !pointee_is_raw_word(
-        pointee,
+        pointee.as_ref(),
         llbc,
         gc_struct_ids,
         immutable_fields,
@@ -4488,7 +4515,7 @@ pub(in crate::front::mir) fn pointee_is_raw_word(
     // do not walk the pointee struct's fields (comment above).
     if let Some(inner) = one_level_pointer_pointee(node, llbc) {
         return pointee_is_raw_word(
-            inner,
+            inner.as_ref(),
             llbc,
             gc_struct_ids,
             immutable_fields,
@@ -4645,7 +4672,7 @@ pub(in crate::front::mir) fn ty_is_raw_address(
         // raw struct stays `Ref`.
         if !is_borrow
             && declared_raw_adt_node(
-                pointee,
+                pointee.as_ref(),
                 llbc,
                 gc_struct_ids,
                 no_immutable_fields(),
@@ -4663,7 +4690,12 @@ pub(in crate::front::mir) fn ty_is_raw_address(
         // `Rvalue::Ref` is the identity on that word, so the borrow is not
         // an address (`rclass.py` has no `cast_pointer` of an int).
         if is_borrow
-            && borrowed_pointee_is_raw_enum(pointee, llbc, gc_struct_ids, raw_alloc_flavor_structs)
+            && borrowed_pointee_is_raw_enum(
+                pointee.as_ref(),
+                llbc,
+                gc_struct_ids,
+                raw_alloc_flavor_structs,
+            )
         {
             return true;
         }
@@ -4672,8 +4704,9 @@ pub(in crate::front::mir) fn ty_is_raw_address(
         // (`deref_cast_root`). Identity pointee stays None; bank peels
         // to T. Box / NonNull / `&T` keep identity and stay off this arm.
         if !is_borrow && one_word_pointer_pointee(node, llbc).is_none() {
-            let pointee = strip_ty_indirections(pointee, llbc).unwrap_or(pointee);
-            if flavor_raw_adt_node(pointee, llbc, raw_alloc_flavor_structs) {
+            let stripped =
+                strip_ty_indirections(pointee.as_ref(), llbc).unwrap_or(pointee.as_ref());
+            if flavor_raw_adt_node(stripped, llbc, raw_alloc_flavor_structs) {
                 return true;
             }
         }
@@ -4737,8 +4770,8 @@ pub(in crate::front::mir) fn raw_address_owner_root(
     raw_alloc_flavor_structs: &std::collections::HashSet<String>,
 ) -> Option<String> {
     let node = tyref_node(ty, llbc).and_then(|node| strip_ty_indirections(node, llbc))?;
-    let pointee = one_word_pointer_pointee(node, llbc)?;
-    let pointee = strip_ty_indirections(pointee, llbc).unwrap_or(pointee);
+    let pointee_cow = one_word_pointer_pointee(node, llbc)?;
+    let pointee = strip_ty_indirections(pointee_cow.as_ref(), llbc).unwrap_or(pointee_cow.as_ref());
     let pointee = if declared_raw_adt_node(
         pointee,
         llbc,
@@ -4793,8 +4826,8 @@ pub(in crate::front::mir) fn flavor_raw_pointer_class_root(
     // Identity pointee: `&T` / `*T` / `Box` / `NonNull` / `AtomicPtr`.
     // Arc / Rc stay off this root (`deref_cast_root`); their bank is
     // [`ty_is_raw_address`] / [`one_word_pointer_bank_pointee`].
-    let pointee = one_word_pointer_pointee(node, llbc)?;
-    let pointee = strip_ty_indirections(pointee, llbc).unwrap_or(pointee);
+    let pointee_cow = one_word_pointer_pointee(node, llbc)?;
+    let pointee = strip_ty_indirections(pointee_cow.as_ref(), llbc).unwrap_or(pointee_cow.as_ref());
     if !flavor_raw_adt_node(pointee, llbc, raw_alloc_flavor_structs) {
         return None;
     }
@@ -7621,7 +7654,7 @@ fn nongc_raw_ptr_return_class_root(
         return None;
     }
     let pointee = one_level_pointer_pointee(node, llbc)?;
-    let pointee = strip_ty_wrappers(pointee, llbc)?;
+    let pointee = strip_ty_wrappers(pointee.as_ref(), llbc)?;
     let root = adt_node_class_root_with(pointee, llbc, no_tombstoned_leaves())?;
     if crate::annotator::bookkeeper::is_gcref_type_spelling(&root)
         || is_str_family_class_root(&root)
@@ -7649,7 +7682,7 @@ pub(in crate::front::mir) fn gcarray_item_ptr_return_class_root(
     let node = strip_ty_indirections(tyref_node(ty, llbc)?, llbc)?;
     let node = type_node_peel_aliases(node, llbc)?;
     let pointee = one_level_pointer_pointee(node, llbc)?;
-    let pointee = strip_ty_wrappers(pointee, llbc)?;
+    let pointee = strip_ty_wrappers(pointee.as_ref(), llbc)?;
     let pointee = type_node_peel_aliases(pointee, llbc)?;
     let def_id = adt_node_def_id(pointee)?;
     let td = llbc.type_by_id(def_id)?;
@@ -7756,7 +7789,7 @@ fn raw_ptr_pointee_is_nonempty_gcarray_item(
     let Some(pointee) = one_level_pointer_pointee(node, llbc) else {
         return false;
     };
-    let Some(pointee) = strip_ty_indirections(pointee, llbc) else {
+    let Some(pointee) = strip_ty_indirections(pointee.as_ref(), llbc) else {
         return false;
     };
     let pointee = type_node_peel_aliases(pointee, llbc).unwrap_or(pointee);
@@ -7800,7 +7833,7 @@ pub(in crate::front::mir) fn ty_is_gcarray_item_pointer(
     let Some(pointee) = one_level_pointer_pointee(node, llbc) else {
         return false;
     };
-    let Some(pointee) = strip_ty_indirections(pointee, llbc) else {
+    let Some(pointee) = strip_ty_indirections(pointee.as_ref(), llbc) else {
         return false;
     };
     let pointee = type_node_peel_aliases(pointee, llbc).unwrap_or(pointee);
@@ -8870,7 +8903,7 @@ pub(in crate::front::mir) fn tyref_raw_ptr_to_classed_instance_spelling(
         return None;
     }
     let pointee = one_level_pointer_pointee(node, llbc)?;
-    let pointee = strip_ty_wrappers(pointee, llbc)?;
+    let pointee = strip_ty_wrappers(pointee.as_ref(), llbc)?;
     if !type_node_is_declared_classed_adt(pointee, llbc) {
         return None;
     }
@@ -8977,7 +9010,7 @@ pub(in crate::front::mir) fn tyref_niche_option_gc_payload_spelling(
         tyref_node(&payload, llbc).and_then(|n| type_node_peel_aliases(n, llbc))
         && let Some(pointee) = one_level_pointer_pointee(payload_node, llbc)
     {
-        let pointee = strip_ty_indirections(pointee, llbc).unwrap_or(pointee);
+        let pointee = strip_ty_indirections(pointee.as_ref(), llbc).unwrap_or(pointee.as_ref());
         if borrowed_pointee_is_raw_enum(pointee, llbc, gc_struct_ids, raw_alloc_flavor_structs) {
             return None;
         }
@@ -10475,7 +10508,9 @@ pub(in crate::front::mir) fn tyref_is_raw_alloc_flavor(
     if flavor_raw_adt_node(node, llbc, raw_alloc_flavor_structs) {
         return true;
     }
-    one_level_pointer_pointee(node, llbc)
+    let pointee_cow = one_level_pointer_pointee(node, llbc);
+    pointee_cow
+        .as_deref()
         .and_then(|p| strip_ty_indirections(p, llbc))
         .is_some_and(|p| flavor_raw_adt_node(p, llbc, raw_alloc_flavor_structs))
 }
@@ -12457,18 +12492,47 @@ pub(crate) fn same_nominal_adt(llbc: &Llbc, a: u64, b: u64) -> bool {
         && x.item_meta.name_path_str() == y.item_meta.name_path_str()
 }
 
+/// One pointer hop of [`adt_node_type_subst_names_an_adt`], after
+/// [`strip_ty_indirections`]. [`std::borrow::Cow::Borrowed`] keeps the
+/// child that already lives in `llbc`. [`std::borrow::Cow::Owned`] is
+/// that child cloned out of a substituted alias body.
+fn pointer_subst_hop<'a>(
+    node: &'a serde_json::Value,
+    llbc: &'a Llbc,
+) -> Option<std::borrow::Cow<'a, serde_json::Value>> {
+    use std::borrow::Cow;
+    Some(match one_level_pointer_pointee(node, llbc)? {
+        Cow::Borrowed(pointee) => {
+            Cow::Borrowed(strip_ty_indirections(pointee, llbc).unwrap_or(pointee))
+        }
+        Cow::Owned(pointee) => {
+            let child = strip_ty_indirections(&pointee, llbc).unwrap_or(&pointee);
+            Cow::Owned(child.clone())
+        }
+    })
+}
+
 /// A type argument, after peeling `&` / `*mut` / aliases, names an ADT.
 /// Scalar-only instantiations (`Option<usize>`) stay on the TypeDecl
 /// template so intern remains the tagged Instance.
 fn adt_node_type_subst_names_an_adt(node: &serde_json::Value, llbc: &Llbc) -> bool {
     adt_node_type_subst(node, llbc).iter().any(|arg| {
-        let Some(mut inner) = strip_ty_indirections(arg, llbc) else {
+        let Some(inner) = strip_ty_indirections(arg, llbc) else {
             return false;
         };
-        while let Some(pointee) = one_level_pointer_pointee(inner, llbc) {
-            inner = strip_ty_indirections(pointee, llbc).unwrap_or(pointee);
+        let mut inner = std::borrow::Cow::Borrowed(inner);
+        loop {
+            let next = match &inner {
+                std::borrow::Cow::Borrowed(node) => pointer_subst_hop(*node, llbc),
+                std::borrow::Cow::Owned(node) => pointer_subst_hop(node, llbc)
+                    .map(|next| std::borrow::Cow::Owned(next.into_owned())),
+            };
+            match next {
+                Some(next) => inner = next,
+                None => break,
+            }
         }
-        adt_node_def_id(inner).is_some()
+        adt_node_def_id(&inner).is_some()
     })
 }
 
@@ -13174,9 +13238,10 @@ fn field_ty_names_entry_family_node(
     }
     // `one_level_pointer_pointee` peels a thin `Box` only. A `Box`
     // whose pointee has no recorded layout is still `Box<T>`.
-    if let Some(pointee) =
-        one_level_pointer_pointee(&peeled, llbc).or_else(|| type_node_box_pointee(&peeled, llbc))
-    {
+    if let Some(pointee) = one_level_pointer_pointee(&peeled, llbc) {
+        return field_ty_names_entry_family_node(pointee.as_ref(), llbc, visited, steps - 1);
+    }
+    if let Some(pointee) = type_node_box_pointee(&peeled, llbc) {
         return field_ty_names_entry_family_node(pointee, llbc, visited, steps - 1);
     }
     adt_node_is_entry_family_holder(&peeled, llbc, visited)
@@ -13380,7 +13445,7 @@ pub(in crate::front::mir) fn registered_gc_ptr_class_root_with(
         return Some(root);
     }
     let pointee = one_level_pointer_pointee(node, llbc)?;
-    let pointee = strip_ty_wrappers(pointee, llbc)?;
+    let pointee = strip_ty_wrappers(pointee.as_ref(), llbc)?;
     let sid = declared_adt_struct_id(pointee, llbc)?;
     let name = adt_node_def_id(pointee)
         .and_then(|id| llbc.type_by_id(id))
@@ -13411,7 +13476,7 @@ pub(in crate::front::mir) fn tyref_is_gcref_spelling(ty: &TyRef, llbc: &Llbc) ->
     let Some(pointee) = one_level_pointer_pointee(node, llbc) else {
         return false;
     };
-    let Some(pointee) = type_node_peel_aliases(pointee, llbc) else {
+    let Some(pointee) = type_node_peel_aliases(pointee.as_ref(), llbc) else {
         return false;
     };
     if one_level_pointer_pointee(pointee, llbc).is_some() {
@@ -13734,7 +13799,7 @@ fn fn_ptr_raw_ptr_lowers_as_strptr(ty: &TyRef, llbc: &Llbc) -> bool {
     let Some(pointee) = one_level_pointer_pointee(node, llbc) else {
         return false;
     };
-    let pointee = type_node_peel_aliases(pointee, llbc).unwrap_or(pointee);
+    let pointee = type_node_peel_aliases(pointee.as_ref(), llbc).unwrap_or(pointee.as_ref());
     node_is_string_value(pointee, llbc)
 }
 
@@ -13802,7 +13867,7 @@ pub(in crate::front::mir) fn fn_ptr_tyref_to_lltype(
         && let Some(node) = tyref_node(ty, llbc).and_then(|n| type_node_peel_aliases(n, llbc))
         && let Some(pointee) = one_level_pointer_pointee(node, llbc)
     {
-        let pointee = type_node_peel_aliases(pointee, llbc).unwrap_or(pointee);
+        let pointee = type_node_peel_aliases(pointee.as_ref(), llbc).unwrap_or(pointee.as_ref());
         if let Some(root) = adt_node_class_root_with(pointee, llbc, no_tombstoned_leaves()) {
             if !crate::annotator::bookkeeper::is_gcref_type_spelling(&root) {
                 return OBJECTPTR.clone();
@@ -14174,8 +14239,8 @@ pub(in crate::front::mir) fn niche_option_storage_raw_struct_root(
         return None;
     }
     let payload_node = tyref_node(&payload, llbc).and_then(|n| type_node_peel_aliases(n, llbc))?;
-    let pointee = one_level_pointer_pointee(payload_node, llbc)?;
-    let pointee = strip_ty_indirections(pointee, llbc).unwrap_or(pointee);
+    let pointee_cow = one_level_pointer_pointee(payload_node, llbc)?;
+    let pointee = strip_ty_indirections(pointee_cow.as_ref(), llbc).unwrap_or(pointee_cow.as_ref());
     if owner_root_guard::type_node_is_guard(pointee, llbc)
         || frame_anchor::type_node_is_anchor(pointee, llbc)
         || rbigint_gc_root::type_node_is_root(pointee, llbc)
@@ -15590,7 +15655,8 @@ pub(crate) fn tyref_is_fat_dyn(ty: &TyRef, llbc: &Llbc) -> bool {
     let Some(node) = strip_ty_indirections(node, llbc) else {
         return false;
     };
-    one_level_pointer_pointee(node, llbc).is_some_and(|inner| node_is_dyn_trait(inner, llbc))
+    one_level_pointer_pointee(node, llbc)
+        .is_some_and(|inner| node_is_dyn_trait(inner.as_ref(), llbc))
 }
 
 pub(in crate::front::mir) fn node_is_dyn_trait(node: &serde_json::Value, llbc: &Llbc) -> bool {
@@ -15605,6 +15671,7 @@ pub(in crate::front::mir) fn node_is_dyn_trait(node: &serde_json::Value, llbc: &
 /// (`rclass.py` `getvtable`).
 pub(in crate::front::mir) fn tyref_dyn_trait_decl_id(ty: &TyRef, llbc: &Llbc) -> Option<u64> {
     let node = tyref_node(ty, llbc)?;
+    let pointee_cow;
     let inner = if let Some(pointee) = type_node_box_pointee(node, llbc) {
         if type_node_is_thin_box(node, llbc) {
             return None;
@@ -15612,7 +15679,8 @@ pub(in crate::front::mir) fn tyref_dyn_trait_decl_id(ty: &TyRef, llbc: &Llbc) ->
         pointee
     } else {
         let node = strip_ty_indirections(node, llbc)?;
-        one_level_pointer_pointee(node, llbc)?
+        pointee_cow = one_level_pointer_pointee(node, llbc)?;
+        pointee_cow.as_ref()
     };
     // Charon wraps the `DynTrait` predicate in `Value` / `Deduplicated`.
     // `node_is_dyn_trait` peels those; the principal trait lives on the
@@ -17284,10 +17352,15 @@ pub(in crate::front::mir) fn gc_ref_pointer(
     // (`rclass.py` `InstanceRepr`, `history.py` `getkind`). An owning Box
     // is the raw allocation pointer, not `Ptr(GcStruct)` merely because its
     // payload has ref kind (`lltype.py` `Struct`, `history.py` `getkind`).
-    if let Some(target) = (!type_node_is_thin_box(node, llbc))
+    // The thin-Box test reads the same substituted peel as
+    // `one_level_pointer_pointee`: `type Owned<T> = Box<T>` at a sized
+    // `T` is an owning Box too.
+    let thin_box = type_node_peel_aliases_subst(node, llbc)
+        .is_some_and(|peeled| type_node_is_thin_box(peeled.as_ref(), llbc));
+    if let Some(target) = (!thin_box)
         .then(|| one_level_pointer_pointee(node, llbc))
         .flatten()
-        .cloned()
+        .map(std::borrow::Cow::into_owned)
     {
         let Ok(target_ty) = serde_json::from_value::<TyRef>(target) else {
             return false;
@@ -17452,12 +17525,12 @@ pub(in crate::front::mir) fn tyref_gcref_slot_cell_root(ty: &TyRef, llbc: &Llbc)
     }
     let node = tyref_node(ty, llbc)?;
     let pointee = one_level_pointer_pointee(node, llbc)?;
-    if !fn_ptr_pointee_is_gcref(pointee, llbc) {
+    if !fn_ptr_pointee_is_gcref(pointee.as_ref(), llbc) {
         return None;
     }
     Some(format!(
         "MutRef<{}>",
-        tyref_to_ast_string(&TyRef::Other(pointee.clone().into()), llbc)
+        tyref_to_ast_string(&TyRef::Other(pointee.into_owned().into()), llbc)
     ))
 }
 
@@ -18150,7 +18223,9 @@ pub(in crate::front::mir) fn json_ty_thin_ptr_pointee_is_declared_gc(
     llbc: &Llbc,
     gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
 ) -> bool {
-    let Some(pointee) = one_level_pointer_pointee(node, llbc)
+    let pointee_cow = one_level_pointer_pointee(node, llbc);
+    let Some(pointee) = pointee_cow
+        .as_deref()
         .and_then(|p| type_node_peel_aliases(p, llbc))
         .and_then(|p| strip_ty_indirections(p, llbc))
     else {
@@ -21518,7 +21593,9 @@ fn intern_niche_option_payload_spelling(
         return Some(root);
     }
     let node = tyref_node(&payload, llbc)?;
-    let pointee = one_level_pointer_pointee(node, llbc)
+    let pointee_cow = one_level_pointer_pointee(node, llbc);
+    let pointee = pointee_cow
+        .as_deref()
         .or_else(|| type_node_thin_arc_or_rc_pointee(node, llbc))
         .unwrap_or(node);
     let inner = intern_type_arg_payload_spelling(
@@ -22874,7 +22951,7 @@ pub(in crate::front::mir) fn instantiated_struct_item_spelling(
     let node = strip_ty_wrappers(node, llbc)?;
     let node_peeled = type_node_peel_aliases_subst(node, llbc)?;
     if let Some(pointee) = one_level_pointer_pointee(node_peeled.as_ref(), llbc) {
-        let pointee = strip_ty_wrappers(pointee, llbc)?;
+        let pointee = strip_ty_wrappers(pointee.as_ref(), llbc)?;
         let struct_peeled = type_node_peel_aliases_subst(pointee, llbc)?;
         return instantiated_struct_item_spelling_of(struct_peeled.as_ref(), llbc, tombstoned);
     }
@@ -23275,7 +23352,8 @@ fn tyref_is_refcount_header_or_thin_handle(ty: &TyRef, llbc: &Llbc) -> bool {
     let Some(node) = type_node_peel_aliases(node, llbc) else {
         return false;
     };
-    let node = match one_level_pointer_pointee(node, llbc) {
+    let pointee_cow = one_level_pointer_pointee(node, llbc);
+    let node = match pointee_cow.as_deref() {
         Some(pointee) => match strip_ty_wrappers(pointee, llbc)
             .and_then(|pointee| type_node_peel_aliases(pointee, llbc))
         {
@@ -23298,7 +23376,8 @@ pub(in crate::front::mir) fn refcount_header_ptr_return_class_root(
 ) -> Option<String> {
     let node = strip_ty_indirections(tyref_node(ty, llbc)?, llbc)?;
     let node = type_node_peel_aliases(node, llbc)?;
-    let node = match one_level_pointer_pointee(node, llbc) {
+    let pointee_cow = one_level_pointer_pointee(node, llbc);
+    let node = match pointee_cow.as_deref() {
         Some(pointee) => type_node_peel_aliases(strip_ty_wrappers(pointee, llbc)?, llbc)?,
         None => node,
     };
