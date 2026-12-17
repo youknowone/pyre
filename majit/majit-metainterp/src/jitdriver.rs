@@ -8279,7 +8279,9 @@ impl<S: JitState> JitDriver<S> {
                 if state.fill_entry_raw_reds(&mut scratch.raw)
                     && procedure_token.inputarg_types().len() <= scratch.raw.len()
                 {
-                    debug_assert!(enter.is_none());
+                    // The caller passes an empty slot; the write below skips dropping the old
+                    // value, so a non-empty slot would leak its procedure token. Checked in release.
+                    assert!(enter.is_none());
                     std::mem::forget(std::mem::replace(
                         enter,
                         Some(EnterJitAssembler {
@@ -8448,7 +8450,7 @@ impl<S: JitState> JitDriver<S> {
                     return None;
                 }
             }
-            debug_assert!(enter.is_none());
+            assert!(enter.is_none());
             std::mem::forget(std::mem::replace(
                 enter,
                 Some(EnterJitAssembler {
