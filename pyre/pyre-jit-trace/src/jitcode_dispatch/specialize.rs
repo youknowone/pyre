@@ -1632,6 +1632,8 @@ pub(crate) fn walker_guard_apparent_super_class<Sym: WalkSym>(
     // version-tag pin / map promote append to `Trace._ops` and can
     // minor-collect (`history.py` `ConstPtr`).
     let objtype_const = ctx.trace_ctx.const_ref(apparent.objtype as i64);
+    // The caller's `cls` GUARD_VALUE can minor-collect. `concrete_obj` is a copy.
+    let concrete_obj = live_box_ref(ctx, obj_op, concrete_obj);
     let _shape = walker_guard_mapdict_instance_shape(
         ctx,
         op_pc,
@@ -4258,6 +4260,8 @@ pub(crate) fn walker_emit_super_attr_lookup_guards<Sym: WalkSym>(
         // and is not the namespace anchor this lookup uses.
         walker_guard_stamped_ref_unless_const(ctx, op_pc, self_obj, objtype)?;
     } else {
+        // The `cls` GUARD_VALUE above can minor-collect. `concrete_self` is a copy.
+        let concrete_self = live_box_ref(ctx, self_obj, concrete_self);
         // guard_class(self, ob_type): the physical layout the `w_class` read
         // below needs.
         let phys_type = unsafe { (*concrete_self).ob_type } as i64;
@@ -4599,6 +4603,8 @@ fn walker_emit_super_proxy<Sym: WalkSym>(
         // the metaclass, neither of which protects the baked MRO root.
         walker_guard_stamped_ref_unless_const(ctx, op_pc, obj_op, objtype)?;
     } else {
+        // The `cls` GUARD_VALUE above can minor-collect. `concrete_obj` is a copy.
+        let concrete_obj = live_box_ref(ctx, obj_op, concrete_obj);
         // guard_class(obj, ob_type): the physical layout the `w_class` read
         // below needs.
         let phys_type = unsafe { (*concrete_obj).ob_type } as i64;
