@@ -12902,7 +12902,7 @@ pub(crate) use self::operation::{
 pub(crate) use self::removeassert::bind_array_view_len_in_block;
 pub(crate) use self::strformat::{
     interpolant_is_rust_heap_string, interpolant_is_rust_heap_vec_string, stamp_as_rstr_str,
-    stamp_rust_heap_string_dest_annotation,
+    stamp_rust_heap_string_dest_annotation, var_lltype_is_rust_heap_string,
 };
 #[cfg(feature = "mir-frontend")]
 pub(crate) use self::views::tagged_formals_from_dont_look_inside_trampoline;

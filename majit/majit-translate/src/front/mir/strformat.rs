@@ -1062,6 +1062,9 @@ fn value_type_is_rust_heap_vec_string(ty: &crate::model::ValueType) -> bool {
 /// declared return. `valuetype_to_someshell` of a rust-heap `String`
 /// `Ref` is `SomeString` (`str_family_ref_shell`;
 /// `annotator/model.py` `SomeString`), not `SomeInstance`.
+/// Stamp `Ptr(Struct("String"))` so residual matching peels `_name`
+/// (`is_rust_heap_string_root`); a naked `Struct` is not a register
+/// kind (`history.py` `getkind`). `SomeString` alone is `Ptr(STR)`.
 pub(crate) fn stamp_rust_heap_string_dest_annotation(
     dest: &crate::flowspace::model::Variable,
     result_ty: &crate::model::ValueType,
@@ -1072,19 +1075,51 @@ pub(crate) fn stamp_rust_heap_string_dest_annotation(
     if residual_result_is_rust_heap_string(dest) {
         return;
     }
-    let Some(shell) = crate::codewriter::annotation_state::valuetype_to_someshell(result_ty) else {
-        return;
-    };
-    *dest.annotation.borrow_mut() = Some(std::rc::Rc::new(shell));
+    if let Some(shell) = crate::codewriter::annotation_state::valuetype_to_someshell(result_ty) {
+        *dest.annotation.borrow_mut() = Some(std::rc::Rc::new(shell));
+    }
+    dest.set_concretetype(Some(rust_heap_string_ptr_lltype()));
+}
+
+fn rust_heap_string_ptr_lltype() -> crate::translator::rtyper::lltypesystem::lltype::LowLevelType {
+    use crate::translator::rtyper::lltypesystem::lltype::{LowLevelType, Ptr, PtrTarget, Struct};
+    LowLevelType::Ptr(Box::new(Ptr {
+        TO: PtrTarget::Struct(Struct::gc("String", vec![])),
+    }))
+}
+
+/// Rust-heap `{cap, ptr, len}` `String` from the lowleveltype STRUCT
+/// `_name` (`StringRepr.lowleveltype` is `Ptr(STR)`, not this struct).
+pub(crate) fn var_lltype_is_rust_heap_string(var: &crate::flowspace::model::Variable) -> bool {
+    lltype_is_rust_heap_string(var.concretetype().as_ref())
+}
+
+fn lltype_is_rust_heap_string(
+    ll: Option<&crate::translator::rtyper::lltypesystem::lltype::LowLevelType>,
+) -> bool {
+    use crate::translator::rtyper::lltypesystem::lltype::{LowLevelType, PtrTarget};
+    match ll {
+        Some(LowLevelType::Ptr(p)) => match &p.TO {
+            PtrTarget::Struct(st) => is_rust_heap_string_root(&st._name),
+            PtrTarget::ForwardReference(fwd) => fwd.resolved().is_some_and(|resolved| {
+                matches!(resolved, LowLevelType::Struct(st) if is_rust_heap_string_root(&st._name))
+            }),
+            _ => false,
+        },
+        Some(LowLevelType::Struct(st)) => is_rust_heap_string_root(&st._name),
+        _ => false,
+    }
 }
 
 fn residual_result_is_rust_heap_string(result: &crate::flowspace::model::Variable) -> bool {
+    if lltype_is_rust_heap_string(result.concretetype().as_ref()) {
+        return true;
+    }
     result
         .annotation
         .borrow()
         .as_ref()
         .is_some_and(|ann| match &**ann {
-            crate::annotator::model::SomeValue::String(_) => true,
             crate::annotator::model::SomeValue::Instance(inst) => inst
                 .classdef
                 .as_ref()

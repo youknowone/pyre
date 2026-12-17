@@ -4210,6 +4210,10 @@ impl<'a> Transformer<'a> {
         // this spine keeps them to the codewriter, where each is a
         // symbolic residual no host symbol backs.
         crate::codewriter::iter_lower::lower_iterators(&mut rewritten);
+        // `rstr.py` `AbstractStringRepr.ll_str`: `if s: return s` else
+        // the constant `"None"`. Split a nullable `Ptr(STR)` `str()`
+        // before the block snapshot so join/false are rewritten too.
+        lower_nullable_rstr_ll_str(&mut rewritten);
 
         // Before `r_uint` is folded to identity. Later blocks still name
         // the pre-alias result; `remap_op` would otherwise show the signed
@@ -7467,11 +7471,10 @@ impl<'a> Transformer<'a> {
             } if unop_name == "bool" && variable_has_bool_repr(graph, operand) => {
                 RewriteResult::Identity(operand.clone())
             }
-            // `ll_str` on an rstr `STR` is identity (`rstr.py` `ll_str`
-            // returns the string unchanged). The front-end's `format!` /
-            // `to_string` expansion emits `str(x)` for a string-typed value;
-            // over a `Ptr(STR)` operand it folds to a no-op alias so it does
-            // not fall through to the unwired `int_str/r>r` default. A Ref
+            // `ll_str` on an rstr `STR` (`rstr.py` `AbstractStringRepr.ll_str`):
+            // the string when non-null, else the constant `"None"`. A proven
+            // null is that constant; a proven non-null (and a nullable that
+            // `lower_nullable_rstr_ll_str` already split) is identity. A Ref
             // that is not `Ptr(STR)` (a Rust-heap `String`, an instance) is
             // not this rewrite: identity would hand that header to
             // `ll_strconcat`. A `str` over an Int operand keeps the integer
@@ -7481,7 +7484,23 @@ impl<'a> Transformer<'a> {
                 operand,
                 ..
             } if unop_name == "str" && operand_is_rstr_str(graph, operand) => {
-                RewriteResult::Identity(operand.clone())
+                if crate::front::mir::operand_is_null_word(
+                    graph,
+                    &crate::model::LinkArg::Value(operand.clone()),
+                ) {
+                    // `typeOf(ByteStr)` is Char (`len(val) == 1`). The
+                    // `"None"` arm is `ConstStr`, same as
+                    // `split_nullable_rstr_ll_str_in_block`.
+                    if let Some(result) = &op.result {
+                        crate::front::mir::stamp_as_rstr_str(result);
+                    }
+                    RewriteResult::Replace(vec![SpaceOperation {
+                        result: op.result.clone(),
+                        kind: OpKind::ConstStr(b"None".to_vec()),
+                    }])
+                } else {
+                    RewriteResult::Identity(operand.clone())
+                }
             }
             // `str` over an unboxed integer renders the decimal string.
             // `rint.py IntegerRepr.ll_str` / `rtype_str` is `ll_int2dec`
@@ -22826,6 +22845,169 @@ fn operand_is_unsigned_integer(
     }
 }
 
+/// `AbstractStringRepr.ll_str`: non-null `s` is `s`, else `"None"`.
+/// Split a nullable `Ptr(STR)` `str()` through `unsimplify.py split_block`
+/// into `ptr_nonzero` then a join; proven non-null stays identity, proven
+/// null stays the constant rewrite.
+fn lower_nullable_rstr_ll_str(graph: &mut crate::model::FunctionGraph) {
+    let mut i = 0;
+    while i < graph.blocks.len() {
+        let bid = graph.blocks[i].id;
+        if bid != graph.returnblock && bid != graph.exceptblock {
+            split_nullable_rstr_ll_str_in_block(graph, bid);
+        }
+        i += 1;
+    }
+}
+
+fn rstr_str_is_proven_nonnull(
+    graph: &crate::model::FunctionGraph,
+    var: &crate::flowspace::model::Variable,
+) -> bool {
+    if var.annotation.borrow().as_ref().is_some_and(|ann| {
+        matches!(
+            &**ann,
+            crate::annotator::model::SomeValue::String(s) if !s.inner.can_be_none
+        )
+    }) {
+        return true;
+    }
+    let Some((bid, idx)) = crate::front::mir::resolve_to_producer_op(graph, var) else {
+        return false;
+    };
+    graph
+        .blocks
+        .iter()
+        .find(|b| b.id == bid)
+        .and_then(|block| block.operations.get(idx))
+        .is_some_and(|op| matches!(&op.kind, OpKind::ConstStr(_) | OpKind::ConstInternedStr(_)))
+}
+
+fn split_nullable_rstr_ll_str_in_block(graph: &mut crate::model::FunctionGraph, bid: BlockId) {
+    let candidates: Vec<(
+        usize,
+        crate::flowspace::model::Variable,
+        crate::flowspace::model::Variable,
+    )> = graph
+        .block(bid)
+        .operations
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, op)| {
+            let OpKind::UnaryOp {
+                op: unop_name,
+                operand: opnd,
+                ..
+            } = &op.kind
+            else {
+                return None;
+            };
+            if unop_name != "str" {
+                return None;
+            }
+            Some((idx, opnd.clone(), op.result.clone()?))
+        })
+        .collect();
+    let mut chosen = None;
+    for (idx, opnd, res) in candidates {
+        if !operand_is_rstr_str(graph, &opnd) {
+            continue;
+        }
+        if rstr_str_is_proven_nonnull(graph, &opnd) {
+            continue;
+        }
+        if crate::front::mir::operand_is_null_word(
+            graph,
+            &crate::model::LinkArg::Value(opnd.clone()),
+        ) {
+            continue;
+        }
+        chosen = Some((idx, opnd, res));
+        break;
+    }
+    let Some((str_idx, operand, result)) = chosen else {
+        return;
+    };
+    // Drop the `str` op so `unsimplify.py split_block` sees its result as a
+    // value the suffix / exits still read, and therefore as a join inputarg
+    // (`varmap` / `linkargs = varmap.keys()`). Every other live variable of
+    // the prefix is discovered and forwarded the same way; `checkgraph`
+    // (`flowspace/model.py`) rejects free variables.
+    graph.block_mut(bid).operations.remove(str_idx);
+    let join = crate::unsimplify::split_block(graph, bid, str_idx, None);
+    let mut forwarded: Vec<crate::flowspace::model::Variable> = graph
+        .block(bid)
+        .exits
+        .first()
+        .expect("split_block leaves a synthetic link")
+        .args
+        .iter()
+        .map(|arg| {
+            arg.as_variable()
+                .cloned()
+                .expect("split_block synthetic link args are Variables")
+        })
+        .collect();
+    let result_slot = match forwarded.iter().position(|v| v.id() == result.id()) {
+        Some(slot) => slot,
+        None => {
+            graph.block_mut(join).inputargs.push(result.copy());
+            forwarded.push(result.clone());
+            forwarded.len() - 1
+        }
+    };
+
+    // False arm: `AbstractStringRepr.ll_str` else-branch is
+    // `self.ll.ll_constant('None')`. The join's other forwarded vars stay
+    // live, so this block takes copies of them as its own inputargs.
+    let false_pairs: Vec<(
+        crate::flowspace::model::Variable,
+        crate::flowspace::model::Variable,
+    )> = forwarded
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != result_slot)
+        .map(|(_, var)| (var.clone(), var.copy()))
+        .collect();
+    let false_args: Vec<_> = false_pairs.iter().map(|(orig, _)| orig.clone()).collect();
+    let false_inputs: Vec<_> = false_pairs.iter().map(|(_, copy)| copy.clone()).collect();
+    let false_block = graph.create_block();
+    graph.block_mut(false_block).inputargs = false_inputs.clone();
+    let none_var = graph
+        .push_op_var(false_block, OpKind::ConstStr(b"None".to_vec()), true)
+        .expect("ll_str None");
+    crate::front::mir::stamp_as_rstr_str(&none_var);
+    let mut false_input_iter = false_inputs.into_iter();
+    let join_from_false: Vec<_> = (0..forwarded.len())
+        .map(|i| {
+            if i == result_slot {
+                none_var.clone()
+            } else {
+                false_input_iter
+                    .next()
+                    .expect("false_block inputarg for a forwarded var")
+            }
+        })
+        .collect();
+    graph.set_goto(false_block, join, join_from_false);
+
+    let mut true_args = forwarded;
+    true_args[result_slot] = operand.clone();
+    let nz = graph
+        .push_op_var(
+            bid,
+            OpKind::UnaryOp {
+                op: "ptr_nonzero".into(),
+                operand: operand.clone(),
+                result_ty: ValueType::Bool,
+            },
+            true,
+        )
+        .expect("ptr_nonzero");
+    FunctionGraph::set_concretetype_of_inline(&nz, crate::model::ConcreteType::Signed);
+    graph.set_branch(bid, nz, join, true_args, false_block, false_args);
+}
+
 /// Whether `var` is rstr `STR` (`Ptr(STR)` / `rpy_string` / `Utf8Str`).
 ///
 /// `stroruni_first_arg_kind` reads the lltype. Collapse-emitted
@@ -22846,6 +23028,20 @@ fn operand_is_rstr_str_visited(
     visited: &mut Vec<u64>,
 ) -> bool {
     if matches!(stroruni_first_arg_kind(var), StrOrUniKind::Str) {
+        return true;
+    }
+    // STRUCT `_name` is the rust-heap header (`is_rust_heap_string_root`).
+    // `SomeString` without that struct is ordinary `Ptr(STR)`
+    // (`rstr.py` `StringRepr.lowleveltype`).
+    if crate::front::mir::var_lltype_is_rust_heap_string(var) {
+        return false;
+    }
+    if var
+        .annotation
+        .borrow()
+        .as_ref()
+        .is_some_and(|ann| matches!(&**ann, crate::annotator::model::SomeValue::String(_)))
+    {
         return true;
     }
     if visited.contains(&var.id()) {
@@ -31657,12 +31853,12 @@ mod tests {
         assert!(matches!(ops[3].kind, OpKind::Live { .. }));
     }
 
-    /// Residual dest of a rust-heap `String` return is `SomeString`
-    /// (`valuetype_to_someshell` / `str_family_ref_shell`), not
-    /// `SomeInstance`. `CallResidual` has no `result_ty`; interpolant
-    /// reads that annotation (`rmodel.py` `Repr.rtype_str`).
+    /// Residual dest of an ordinary `Ptr(STR)` may carry `SomeString`
+    /// (`annotator/model.py` `SomeString`). That annotation is not the
+    /// rust-heap `{cap, ptr, len}` header (`rstr.py` `StringRepr.lowleveltype`).
+    /// `str()` is identity when `can_be_none` is false (`ll_str`).
     #[test]
-    fn transform_graph_lowers_somestring_residual_str_to_copy_residual() {
+    fn transform_graph_lowers_somestring_residual_str_to_identity() {
         use crate::annotator::model::{SomeString, SomeValue};
         use crate::call::CallDescriptor;
         use majit_ir::effectinfo::EffectInfo;
@@ -31707,23 +31903,28 @@ mod tests {
         FunctionGraph::set_concretetype_of_inline(&result_var, ConcreteType::GcRef);
 
         assert!(
-            crate::front::mir::interpolant_is_rust_heap_string(&graph, &dest),
-            "SomeString residual dest is the rust-heap String interpolant"
+            !crate::front::mir::interpolant_is_rust_heap_string(&graph, &dest),
+            "SomeString alone is Ptr(STR), not the rust-heap String interpolant"
         );
 
         let config = GraphTransformConfig::default();
         let transformed = Transformer::new(&config).transform(&graph);
         let ops = &transformed.graph.block(graph.startblock).operations;
-        let expected_fnaddr =
+        let rust_string_helper =
             crate::call::symbolic_fnaddr_for_target(&CallTarget::function_path([
                 "jit_ll_str_from_rust_string",
             ]));
         assert!(
-            ops.iter().any(|op| matches!(
+            !ops.iter().any(|op| matches!(
                 &op.kind,
-                OpKind::ConstFnAddr { value, .. } if *value == expected_fnaddr
+                OpKind::ConstFnAddr { value, .. } if *value == rust_string_helper
             )),
-            "SomeString residual dest copies into STR; ops={ops:?}"
+            "Ptr(STR) ll_str is identity; ops={ops:?}"
+        );
+        assert!(
+            !ops.iter()
+                .any(|op| matches!(&op.kind, OpKind::UnaryOp { op: name, .. } if name == "str")),
+            "UnaryOp str of proven-nonnull SomeString is rewritten away: {ops:?}",
         );
         assert!(
             !ops.iter()
@@ -32015,6 +32216,386 @@ mod tests {
             !ops.iter()
                 .any(|op| matches!(op.kind, OpKind::CallResidual { .. })),
             "Ptr(STR) ll_str is identity; ops={ops:?}"
+        );
+    }
+
+    /// Unannotated `Ptr(STR)` `str()` emits `ptr_nonzero` and the `"None"`
+    /// constant (`rstr.py` `AbstractStringRepr.ll_str`).
+    #[test]
+    fn transform_graph_str_of_nullable_rstr_emits_ll_str_null_check() {
+        let mut graph = FunctionGraph::new("nullable_rstr_ll_str");
+        let s_var = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::Input {
+                    name: "s".into(),
+                    ty: ValueType::Str,
+                    class_root: None,
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        let result_var = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::UnaryOp {
+                    op: "str".into(),
+                    operand: s_var.clone(),
+                    result_ty: ValueType::Str,
+                },
+                true,
+            )
+            .unwrap();
+        graph.set_return(graph.startblock, Some(result_var.clone()));
+        crate::front::mir::stamp_as_rstr_str(&s_var);
+        crate::front::mir::stamp_as_rstr_str(&result_var);
+        let transformed = Transformer::new(&GraphTransformConfig::default()).transform(&graph);
+        let ops: Vec<_> = transformed
+            .graph
+            .blocks
+            .iter()
+            .flat_map(|b| &b.operations)
+            .collect();
+        let has_null_check_op = ops.iter().any(|op| {
+            matches!(
+                &op.kind,
+                OpKind::UnaryOp { op: name, .. } if name == "ptr_nonzero" || name == "int_is_true"
+            )
+        });
+        let has_fused_null_check = transformed.graph.blocks.iter().any(|b| {
+            matches!(
+                &b.exitswitch,
+                Some(crate::model::ExitSwitch::Fused { opname, .. })
+                    if opname == "ptr_nonzero" || opname == "int_is_true"
+            )
+        });
+        assert!(
+            has_null_check_op || has_fused_null_check,
+            "nullable Ptr(STR) ll_str emits a null check; ops={ops:?} exitswitches={:?}",
+            transformed
+                .graph
+                .blocks
+                .iter()
+                .map(|b| &b.exitswitch)
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            ops.iter()
+                .any(|op| matches!(&op.kind, OpKind::ConstStr(bytes) if bytes == b"None")),
+            "null arm is the constant None; ops={ops:?}"
+        );
+        assert!(
+            !ops.iter()
+                .any(|op| matches!(&op.kind, OpKind::Abort { .. })),
+            "nullable ll_str must not abort; ops={ops:?}"
+        );
+    }
+
+    /// A variable is local to `block` when it is an inputarg or the result
+    /// of an earlier operation. `flowspace/model.py checkgraph` rejects any
+    /// other read (`useundefinedvar` / free variables).
+    fn assert_no_free_variables(graph: &FunctionGraph) {
+        for block in &graph.blocks {
+            let mut defined: Vec<u64> = block.inputargs.iter().map(|v| v.id()).collect();
+            for op in &block.operations {
+                for var in crate::inline::op_variable_refs(&op.kind) {
+                    assert!(
+                        defined.contains(&var.id()),
+                        "block {} op reads free variable id={}; inputargs={:?} defined={defined:?} op={op:?}",
+                        block.id.0,
+                        var.id(),
+                        block.inputargs.iter().map(|v| v.id()).collect::<Vec<_>>(),
+                    );
+                }
+                if let Some(result) = &op.result {
+                    defined.push(result.id());
+                }
+            }
+            match &block.exitswitch {
+                Some(crate::model::ExitSwitch::Value(var)) => {
+                    assert!(
+                        defined.contains(&var.id()),
+                        "block {} exitswitch reads free variable id={}",
+                        block.id.0,
+                        var.id(),
+                    );
+                }
+                Some(crate::model::ExitSwitch::Fused { args, .. }) => {
+                    for var in args {
+                        assert!(
+                            defined.contains(&var.id()),
+                            "block {} fused exitswitch reads free variable id={}",
+                            block.id.0,
+                            var.id(),
+                        );
+                    }
+                }
+                Some(crate::model::ExitSwitch::LastException) | None => {}
+            }
+            for link in &block.exits {
+                for arg in &link.args {
+                    if Some(arg) == link.last_exception.as_ref()
+                        || Some(arg) == link.last_exc_value.as_ref()
+                    {
+                        continue;
+                    }
+                    let Some(var) = arg.as_variable() else {
+                        continue;
+                    };
+                    assert!(
+                        defined.contains(&var.id()),
+                        "block {} exit to {} reads free variable id={}",
+                        block.id.0,
+                        link.target.0,
+                        var.id(),
+                    );
+                }
+            }
+        }
+    }
+
+    /// `unsimplify.py split_block` must forward a prefix inputarg and an
+    /// earlier op result that the suffix op and the exit link both read.
+    /// Hand-moving ops onto a join whose only inputarg is the `str` result
+    /// leaves those variables free (`flowspace/model.py checkgraph`).
+    #[test]
+    fn nullable_rstr_ll_str_split_forwards_live_vars_without_free_vars() {
+        let mut graph = FunctionGraph::new("nullable_rstr_ll_str_live");
+        let live_in = graph.alloc_value_var_with_type(ConcreteType::Signed);
+        graph.push_inputarg_var(graph.startblock, live_in.clone());
+        let s_var = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::Input {
+                    name: "s".into(),
+                    ty: ValueType::Str,
+                    class_root: None,
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        let earlier = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::UnaryOp {
+                    op: "int_neg".into(),
+                    operand: live_in.clone(),
+                    result_ty: ValueType::Int,
+                },
+                true,
+            )
+            .unwrap();
+        let result_var = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::UnaryOp {
+                    op: "str".into(),
+                    operand: s_var.clone(),
+                    result_ty: ValueType::Str,
+                },
+                true,
+            )
+            .unwrap();
+        let later = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::BinOp {
+                    op: "int_add".into(),
+                    lhs: earlier.clone(),
+                    rhs: live_in.clone(),
+                    result_ty: ValueType::Int,
+                },
+                true,
+            )
+            .unwrap();
+        let (tail, tail_args) = graph.create_block_with_arg_vars(3);
+        graph.set_goto(
+            graph.startblock,
+            tail,
+            vec![result_var.clone(), earlier.clone(), live_in.clone()],
+        );
+        graph.set_return(tail, Some(tail_args[0].clone()));
+        crate::front::mir::stamp_as_rstr_str(&s_var);
+        crate::front::mir::stamp_as_rstr_str(&result_var);
+        FunctionGraph::set_concretetype_of_inline(&earlier, ConcreteType::Signed);
+        FunctionGraph::set_concretetype_of_inline(&later, ConcreteType::Signed);
+
+        let mut lowered = graph.clone();
+        super::lower_nullable_rstr_ll_str(&mut lowered);
+        assert_no_free_variables(&lowered);
+        assert!(
+            lowered.blocks.iter().any(|b| {
+                b.operations.iter().any(
+                    |op| matches!(&op.kind, OpKind::BinOp { op: name, .. } if name == "int_add"),
+                ) && b.inputargs.len() > 1
+            }),
+            "join must receive the forwarded prefix vars, not only the str result; blocks={:?}",
+            lowered
+                .blocks
+                .iter()
+                .map(|b| (b.id.0, b.inputargs.len(), b.operations.len()))
+                .collect::<Vec<_>>(),
+        );
+
+        let transformed = Transformer::new(&GraphTransformConfig::default()).transform(&graph);
+        assert_no_free_variables(&transformed.graph);
+        let ops: Vec<_> = transformed
+            .graph
+            .blocks
+            .iter()
+            .flat_map(|b| &b.operations)
+            .collect();
+        let has_null_check_op = ops.iter().any(|op| {
+            matches!(
+                &op.kind,
+                OpKind::UnaryOp { op: name, .. } if name == "ptr_nonzero" || name == "int_is_true"
+            )
+        });
+        let has_fused_null_check = transformed.graph.blocks.iter().any(|b| {
+            matches!(
+                &b.exitswitch,
+                Some(crate::model::ExitSwitch::Fused { opname, .. })
+                    if opname == "ptr_nonzero" || opname == "int_is_true"
+            )
+        });
+        assert!(
+            has_null_check_op || has_fused_null_check,
+            "nullable Ptr(STR) ll_str emits a null check; ops={ops:?}"
+        );
+        assert!(
+            ops.iter()
+                .any(|op| matches!(&op.kind, OpKind::ConstStr(bytes) if bytes == b"None")),
+            "null arm is the constant None; ops={ops:?}"
+        );
+    }
+
+    /// Proven-null `Ptr(STR)` `str()` is the constant `"None"`
+    /// (`AbstractStringRepr.ll_str`).
+    #[test]
+    fn transform_graph_str_of_null_rstr_is_none_literal() {
+        let mut graph = FunctionGraph::new("null_rstr_ll_str");
+        let s_var = graph
+            .push_op_var(graph.startblock, OpKind::ConstRefNull, true)
+            .unwrap();
+        crate::front::mir::stamp_as_rstr_str(&s_var);
+        let result_var = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::UnaryOp {
+                    op: "str".into(),
+                    operand: s_var.clone(),
+                    result_ty: ValueType::Str,
+                },
+                true,
+            )
+            .unwrap();
+        graph.set_return(graph.startblock, Some(result_var.clone()));
+        FunctionGraph::set_concretetype_of_inline(&result_var, ConcreteType::GcRef);
+        let transformed = Transformer::new(&GraphTransformConfig::default()).transform(&graph);
+        let ops: Vec<_> = transformed
+            .graph
+            .blocks
+            .iter()
+            .flat_map(|b| &b.operations)
+            .collect();
+        assert!(
+            ops.iter()
+                .any(|op| matches!(&op.kind, OpKind::ConstStr(bytes) if bytes == b"None")),
+            "null Ptr(STR) ll_str is the constant None; ops={ops:?}"
+        );
+        assert!(
+            !ops.iter().any(
+                |op| matches!(&op.kind, OpKind::UnaryOp { op: name, .. } if name == "ptr_nonzero")
+            ),
+            "proven-null skips the diamond; ops={ops:?}"
+        );
+    }
+
+    /// `str + str` of two annotated `Ptr(STR)` values uses `ll_strconcat`
+    /// (`rstr.py` `rtype_add`). `SomeString` is not the rust-heap header.
+    #[test]
+    fn transform_graph_concat_of_somestring_uses_str_concat_helper() {
+        use crate::annotator::model::{SomeString, SomeValue};
+        use crate::call::CallDescriptor;
+        use majit_ir::effectinfo::EffectInfo;
+        use majit_ir::value::Type;
+
+        let mut graph = FunctionGraph::new("somestring_add");
+        let mk = |graph: &mut FunctionGraph, name: &str| {
+            let dest = graph
+                .push_op_var(
+                    graph.startblock,
+                    OpKind::CallResidual {
+                        funcptr: CallFuncPtr::Target(CallTarget::function_path([name])),
+                        descriptor: CallDescriptor::from_signature(
+                            &[],
+                            Type::Ref,
+                            EffectInfo::default(),
+                        ),
+                        args_i: vec![],
+                        args_r: vec![],
+                        args_f: vec![],
+                        result_kind: 'r',
+                        indirect_targets: None,
+                    },
+                    true,
+                )
+                .unwrap();
+            *dest.annotation.borrow_mut() = Some(std::rc::Rc::new(SomeValue::String(
+                SomeString::new(false, false),
+            )));
+            FunctionGraph::set_concretetype_of_inline(&dest, ConcreteType::GcRef);
+            dest
+        };
+        let lhs = mk(&mut graph, "s1");
+        let rhs = mk(&mut graph, "s2");
+        let result_var = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::BinOp {
+                    op: "add".into(),
+                    lhs: lhs.clone(),
+                    rhs: rhs.clone(),
+                    result_ty: ValueType::Str,
+                },
+                true,
+            )
+            .unwrap();
+        graph.set_return(graph.startblock, Some(result_var.clone()));
+        FunctionGraph::set_concretetype_of_inline(&result_var, ConcreteType::GcRef);
+        assert!(
+            !crate::front::mir::interpolant_is_rust_heap_string(&graph, &lhs)
+                && !crate::front::mir::interpolant_is_rust_heap_string(&graph, &rhs)
+        );
+        let transformed = Transformer::new(&GraphTransformConfig::default()).transform(&graph);
+        let ops = &transformed.graph.block(graph.startblock).operations;
+        let rust_string_helper =
+            crate::call::symbolic_fnaddr_for_target(&CallTarget::function_path([
+                "jit_ll_str_from_rust_string",
+            ]));
+        let concat_helper = crate::call::symbolic_fnaddr_for_target(&CallTarget::function_path([
+            GraphTransformConfig::default().str_concat_helper.as_str(),
+        ]));
+        assert!(
+            !ops.iter().any(|op| matches!(
+                &op.kind,
+                OpKind::ConstFnAddr { value, .. } if *value == rust_string_helper
+            )),
+            "Ptr(STR) concat does not copy a rust-heap header; ops={ops:?}"
+        );
+        assert!(
+            ops.iter().any(|op| matches!(
+                &op.kind,
+                OpKind::ConstFnAddr { value, .. } if *value == concat_helper
+            )),
+            "two Ptr(STR) operands concat; ops={ops:?}"
+        );
+        assert!(
+            !ops.iter()
+                .any(|op| matches!(&op.kind, OpKind::Abort { .. })),
+            "SomeString + SomeString must not abort; ops={ops:?}"
         );
     }
 

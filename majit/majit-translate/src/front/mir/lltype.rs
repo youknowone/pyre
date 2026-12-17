@@ -16215,13 +16215,20 @@ pub(in crate::front::mir) fn type_node_is_thin_box(node: &serde_json::Value, llb
     if json_ty_literal_byte_size(peeled).is_some() {
         return true;
     }
-    adt_node_def_id(peeled)
+    if adt_node_def_id(peeled)
         .and_then(|def_id| llbc.type_by_id(def_id))
         .and_then(|td| {
             harvest_layout_for_target(td, llbc, &std::env::var("TARGET").unwrap_or_default())
         })
         .and_then(|layout| layout.size)
         .is_some()
+    {
+        return true;
+    }
+    // A box of a sized structural type is one word (`lltype.py`
+    // `FixedSizeArray`). `json_ty_literal_byte_size` is scalar-only and
+    // harvest needs a named ADT; `Box<[u32; 4]>` is an Array node.
+    json_ty_is_statically_sized(peeled, llbc)
 }
 
 /// `&dyn Trait` / `*const dyn Trait`: the pointee is unsized, so the

@@ -11327,6 +11327,60 @@ mod tests {
         let _ = asm.assemble_with_callcontrol(flat, &regallocs, Some(&cc));
     }
 
+    /// List-interned `Box<[String]>` (`rlist.py` `FixedSizeListRepr`)
+    /// reads FatData of `two_word_fat_struct`. That is one pointer
+    /// word, so `getkind` of STRUCT does not fire.
+    #[test]
+    fn assembler_list_ref_fat_data_field_op_assembles() {
+        use crate::flatten::flatten_graph;
+        use crate::jtransform::{GraphTransformConfig, Transformer};
+        use crate::model::{FieldDescriptor, FunctionGraph, OpKind, ValueType, VecFieldPart};
+
+        let owner = "f1_getkind::ListRefHolder";
+        let owner_id = majit_ir::descr::StructId::from_canonical(owner);
+        let _registry =
+            register_struct_ids_serialized(HashMap::from([(owner.to_string(), Some(owner_id))]));
+        let mut cc = two_word_fat_struct_callcontrol(owner, owner_id, "varnames");
+        let mut struct_fields = crate::front::StructFieldRegistry::default();
+        struct_fields.fields.insert(
+            owner.to_string(),
+            vec![("varnames".to_string(), "Box<[String]>".to_string())],
+        );
+        cc.set_struct_fields(struct_fields);
+        let mut graph = FunctionGraph::new("read_list_ref_fat");
+        let base_var = push_input_var(&mut graph, "holder", ValueType::Ref(None));
+        let field = FieldDescriptor::new("varnames", Some(owner.into()))
+            .with_owner_id(Some(owner_id))
+            .with_vec_part(VecFieldPart::FatData);
+        let result_var = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::FieldRead {
+                    base: base_var.clone(),
+                    field,
+                    ty: ValueType::Ref(None),
+                    pure: false,
+                },
+                true,
+            )
+            .unwrap();
+        graph.set_return(graph.startblock, Some(result_var.clone()));
+
+        let config = GraphTransformConfig::default();
+        let rewritten = {
+            let mut transformer = Transformer::new(&config).with_callcontrol(&mut cc);
+            transformer.transform(&graph).graph
+        };
+        FunctionGraph::set_concretetype_of_inline(&base_var, crate::model::ConcreteType::GcRef);
+        FunctionGraph::set_concretetype_of_inline(&result_var, crate::model::ConcreteType::GcRef);
+        let mut rewritten = rewritten;
+        regalloc::augment_canonical_exceptblock_on_graph(&mut rewritten);
+        let mut regallocs = regalloc::perform_all_register_allocations(&rewritten);
+        let flat = flatten_graph(&rewritten, &mut regallocs);
+        let mut asm = Assembler::new();
+        let _ = asm.assemble_with_callcontrol(flat, &regallocs, Some(&cc));
+    }
+
     fn fielddescrof_one_word_owner(owner: &str, field_name: &str, field_ty: &str) {
         use crate::call::{CallControl, StructFieldLayout, StructLayout};
         use crate::model::FieldDescriptor;

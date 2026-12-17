@@ -3643,6 +3643,49 @@ fn plan_sum_residual_raise(
     }
 }
 
+/// Typed zero of a FieldWrite payload (`rtuple.py` `TupleRepr.newtuple`).
+/// `link_arg_is_zero_word` accepts integer 0, unsigned 0, `false`, and
+/// `None`; the rewrite keeps the FieldWrite's type (null Ref stays a
+/// null Ref, bool stays bool).
+fn zero_payload_opkind(ty: &ValueType, value: &LinkArg) -> OpKind {
+    if let LinkArg::Const(constant) = value {
+        match &constant.value {
+            ConstValue::Int(0) => return OpKind::ConstInt(0),
+            ConstValue::UInt(0) => return OpKind::ConstUInt(0),
+            ConstValue::Bool(false) => return OpKind::ConstBool(false),
+            ConstValue::None => {}
+            _ => {}
+        }
+    }
+    match ty {
+        ValueType::Int | ValueType::Unknown | ValueType::State => OpKind::ConstInt(0),
+        ValueType::Unsigned => OpKind::ConstUInt(0),
+        ValueType::Bool => OpKind::ConstBool(false),
+        ValueType::Float => OpKind::ConstFloat(0.0f64.to_bits()),
+        ValueType::SingleFloat => OpKind::ConstSingleFloat(0),
+        ValueType::Int128 => OpKind::ConstInt128(0),
+        ValueType::UInt128 => OpKind::ConstUInt128(0),
+        ValueType::Ref(_) | ValueType::Str | ValueType::StringBuilder => OpKind::ConstRefNull,
+        ValueType::Void => OpKind::ConstNone,
+    }
+}
+
+fn concretetype_for_zero_payload(ty: &ValueType) -> ConcreteType {
+    match ty {
+        ValueType::Float => ConcreteType::Float,
+        ValueType::Void => ConcreteType::Void,
+        ValueType::Ref(_) | ValueType::Str | ValueType::StringBuilder => ConcreteType::GcRef,
+        ValueType::Int
+        | ValueType::Unsigned
+        | ValueType::Bool
+        | ValueType::SingleFloat
+        | ValueType::Int128
+        | ValueType::UInt128
+        | ValueType::State
+        | ValueType::Unknown => ConcreteType::Signed,
+    }
+}
+
 /// Callee rule.  Rewrites every `Result::Ok` / `Result::Err` shell
 /// construction that flows into `returnblock` into a plain value
 /// return / a raise link.  Returns the number of rewritten returns.
@@ -3793,6 +3836,8 @@ fn lower_result_exc_returns_inner(
         // `two_word_fat_struct`); those two writes are one payload.
         let mut fieldwrite_idx: Option<(usize, Variable)> = None;
         let mut payload_zero = false;
+        let mut payload_zero_ty: Option<ValueType> = None;
+        let mut payload_zero_value: Option<crate::model::LinkArg> = None;
         let mut payload_write_indices: Vec<usize> = Vec::new();
         let mut discriminant_write_idx: Option<usize> = None;
         let mut fat_len: Option<crate::model::LinkArg> = None;
@@ -3803,7 +3848,10 @@ fn lower_result_exc_returns_inner(
             .skip(ctor_idx + 1)
         {
             if let OpKind::FieldWrite {
-                base, field, value, ..
+                base,
+                field,
+                value,
+                ty,
             } = &op.kind
                 && *base == ctor_var
             {
@@ -3864,6 +3912,8 @@ fn lower_result_exc_returns_inner(
                     }
                     None if link_arg_is_zero_word(value) => {
                         payload_zero = true;
+                        payload_zero_ty = Some(ty.clone());
+                        payload_zero_value = Some(value.clone());
                         fieldwrite_idx = None;
                     }
                     None => {
@@ -3900,9 +3950,18 @@ fn lower_result_exc_returns_inner(
                 graph.alloc_value_var_with_type(crate::model::ConcreteType::Void),
             ),
             None if payload_zero && !is_err => {
+                let ty = payload_zero_ty.unwrap_or(ValueType::Int);
+                let kind = zero_payload_opkind(
+                    &ty,
+                    payload_zero_value.as_ref().expect("zero payload LinkArg"),
+                );
                 let payload = graph
-                    .push_op_var(crate::model::BlockId(bi), OpKind::ConstInt(0), true)
-                    .expect("empty-slice Ok ConstInt");
+                    .push_op_var(crate::model::BlockId(bi), kind, true)
+                    .expect("empty-slice Ok typed zero");
+                FunctionGraph::set_concretetype_of_inline(
+                    &payload,
+                    concretetype_for_zero_payload(&ty),
+                );
                 (payload_write_indices.first().copied(), payload)
             }
             None if !is_err => {
@@ -22710,6 +22769,133 @@ mod static_result_shell_tests {
         let returnblock = graph.returnblock;
         graph.set_goto(entry, returnblock, vec![shell.clone()]);
         (graph, shell, payload)
+    }
+
+    fn ok_shell_with_const_payload(
+        ty: ValueType,
+        value: crate::flowspace::model::ConstValue,
+    ) -> FunctionGraph {
+        let mut graph = FunctionGraph::new("static_result_zero_payload");
+        let entry = graph.startblock;
+        let shell = graph
+            .push_op_var(
+                entry,
+                OpKind::Call {
+                    target: CallTarget::synthetic_transparent_ctor_with_owner(
+                        vec!["core".into(), "result".into(), "Result<T,E>".into()],
+                        "Ok",
+                    ),
+                    args: Vec::new(),
+                    result_ty: ValueType::Ref(Some("core::result::Result<T,E>::Ok".into())),
+                },
+                true,
+            )
+            .expect("shell");
+        let disc = graph
+            .push_op_var(entry, OpKind::ConstInt(0), true)
+            .expect("tag");
+        graph.block_mut(entry).operations.push(SpaceOperation {
+            result: None,
+            kind: OpKind::FieldWrite {
+                base: shell.clone(),
+                field: crate::model::FieldDescriptor {
+                    name: "__discriminant".into(),
+                    owner_root: Some("core::result::Result<T,E>".into()),
+                    owner_id: crate::front::option_variant::struct_id_from_enum_owner_spelling(
+                        "core::result::Result<T,E>",
+                    ),
+                    base_is_deref: None,
+                    taken_by_address: false,
+                    inline_vec: false,
+                    vec_part: None,
+                    owner_declared_gc: None,
+                    owner_typeptr_hint: false,
+                    host_index: None,
+                    scalar_word: None,
+                },
+                value: LinkArg::Value(disc),
+                ty: ValueType::Int,
+            },
+        });
+        graph.block_mut(entry).operations.push(SpaceOperation {
+            result: None,
+            kind: OpKind::FieldWrite {
+                base: shell.clone(),
+                field: crate::model::FieldDescriptor {
+                    name: "__pos_0".into(),
+                    owner_root: Some("core::result::Result<T,E>::Ok".into()),
+                    owner_id: crate::front::option_variant::struct_id_from_enum_owner_spelling(
+                        "core::result::Result<T,E>::Ok",
+                    ),
+                    base_is_deref: None,
+                    taken_by_address: false,
+                    inline_vec: false,
+                    vec_part: None,
+                    owner_declared_gc: None,
+                    owner_typeptr_hint: false,
+                    host_index: None,
+                    scalar_word: None,
+                },
+                value: LinkArg::Const(crate::flowspace::model::Constant::new(value)),
+                ty,
+            },
+        });
+        graph.set_goto(entry, graph.returnblock, vec![shell]);
+        graph
+    }
+
+    fn rewritten_zero_payload_kind(graph: &FunctionGraph) -> Option<&OpKind> {
+        graph.blocks[graph.startblock.0].exits[0]
+            .args
+            .first()
+            .and_then(LinkArg::as_variable)
+            .and_then(|payload| {
+                graph.blocks[graph.startblock.0]
+                    .operations
+                    .iter()
+                    .find(|op| op.result.as_ref() == Some(payload))
+                    .map(|op| &op.kind)
+            })
+    }
+
+    /// Zero-payload Ok keeps the FieldWrite type (`rtuple.py` `newtuple`).
+    #[test]
+    fn zero_payload_ok_preserves_null_ref_and_bool() {
+        let mut ref_graph = ok_shell_with_const_payload(
+            ValueType::Ref(None),
+            crate::flowspace::model::ConstValue::None,
+        );
+        assert_eq!(
+            lower_result_exc_returns_for_sum(&mut ref_graph, 0, pyerror_spec(), None)
+                .expect("null Ref Ok lowers"),
+            1
+        );
+        assert!(
+            matches!(
+                rewritten_zero_payload_kind(&ref_graph),
+                Some(OpKind::ConstRefNull)
+            ),
+            "null Ref stays ConstRefNull; ops={:?}",
+            ref_graph.blocks[ref_graph.startblock.0].operations
+        );
+
+        let mut bool_graph = ok_shell_with_const_payload(
+            ValueType::Bool,
+            crate::flowspace::model::ConstValue::Bool(false),
+        );
+        assert_eq!(
+            lower_result_exc_returns_for_sum(&mut bool_graph, 0, pyerror_spec(), None)
+                .expect("false Ok lowers"),
+            1
+        );
+        assert!(
+            matches!(
+                rewritten_zero_payload_kind(&bool_graph),
+                Some(OpKind::ConstBool(false))
+            ),
+            "bool stays ConstBool; ops={:?}",
+            bool_graph.blocks[bool_graph.startblock.0].operations
+        );
     }
 
     #[test]

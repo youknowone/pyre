@@ -600,6 +600,11 @@ pub(in crate::front::mir) struct AggregateField {
     /// (`Box<[T]>`, `UnsafeCell<Box<[T]>>`, FLAG_STRUCT `Option<&str>`).
     /// Length is `FatLen` of the same name (`rtuple.py` `rtype_getitem`).
     pub(in crate::front::mir) fat_struct: bool,
+    /// Fat field whose representation is the retained list reference
+    /// (`Box<[String]>`, `tyref_f1_fat_data_keeps_list_ref`). Length
+    /// lives on that list (`rlist.py` `FixedSizeListRepr`); ctor and
+    /// store write the list word and must not demand a separate length.
+    pub(in crate::front::mir) list_ref: bool,
     /// Host-tagged `Option<*mut T>` field: store `{disc, payload}` as
     /// `{field}.__discriminant` at +0 and `{field}` at +word.
     pub(in crate::front::mir) tagged_raw_option: bool,
@@ -663,9 +668,10 @@ pub(in crate::front::mir) struct AggregateField {
 
 impl AggregateField {
     /// Dest stores `{ptr, len}` as two words: a u8 window, a harvested
-    /// pair-slice, or an F1 `two_word_fat_struct` field.
+    /// pair-slice, or an F1 `two_word_fat_struct` that is not the
+    /// retained list (`rlist.py` `FixedSizeListRepr`).
     pub(in crate::front::mir) fn stores_ptr_len_pair(&self) -> bool {
-        self.window || self.pair_slice || self.fat_struct
+        self.window || self.pair_slice || (self.fat_struct && !self.list_ref)
     }
 }
 
@@ -684,6 +690,33 @@ fn ctor_field_write_owner(
         Some(owner) if owner != ctor.result_owner.as_str() => (owner.to_string(), None),
         Some(owner) => (owner.to_string(), ctor.owner_id),
         None => (ctor.result_owner.clone(), ctor.owner_id),
+    }
+}
+
+/// One-word ctor store: scalars, and the list word of a list-interned
+/// `fat_struct` (`Box<[String]>`, `rlist.py` `FixedSizeListRepr`).
+/// That list lives on FatData of `two_word_fat_struct`; a whole-value
+/// STRUCT store is not a jitcode op (`history.py` `getkind`).
+fn ctor_plain_field_desc(
+    ctor: &AggregateCtor,
+    field: &AggregateField,
+) -> crate::model::FieldDescriptor {
+    let (field_owner, field_owner_id) = ctor_field_write_owner(ctor, field);
+    crate::model::FieldDescriptor {
+        name: field.name.clone(),
+        owner_root: Some(field_owner),
+        owner_id: field_owner_id,
+        // Built by value: the store is not a dereference of a
+        // live container (`base_is_local_aggregate`).
+        base_is_deref: Some(false),
+        taken_by_address: false,
+        inline_vec: false,
+        vec_part: (field.fat_struct && field.list_ref)
+            .then_some(crate::model::VecFieldPart::FatData),
+        owner_declared_gc: None,
+        owner_typeptr_hint: false,
+        host_index: None,
+        scalar_word: None,
     }
 }
 
@@ -843,22 +876,7 @@ pub(in crate::front::mir) fn emit_aggregate_ctor_with_pairs(
             continue;
         }
         let (value, ty) = ctor_ccharp_field_store(graph, block, ctor, field, value)?;
-        let (field_owner, field_owner_id) = ctor_field_write_owner(ctor, field);
-        let field_desc = crate::model::FieldDescriptor {
-            name: field.name.clone(),
-            owner_root: Some(field_owner),
-            owner_id: field_owner_id,
-            // Built by value: the store is not a dereference of a
-            // live container (`base_is_local_aggregate`).
-            base_is_deref: Some(false),
-            taken_by_address: false,
-            inline_vec: false,
-            vec_part: None,
-            owner_declared_gc: None,
-            owner_typeptr_hint: false,
-            host_index: None,
-            scalar_word: None,
-        };
+        let field_desc = ctor_plain_field_desc(ctor, field);
         if field.tagged_raw_option {
             emit_tagged_raw_option_field_writes(
                 graph,
@@ -912,6 +930,7 @@ fn emit_two_word_tuple(
         dyn_fat: false,
         pair_slice: false,
         fat_struct: false,
+        list_ref: false,
         tagged_raw_option: false,
         tagged_int_option: None,
         raw_u8: false,
@@ -967,22 +986,7 @@ pub(in crate::front::mir) fn emit_aggregate_ctor(
             continue;
         }
         let (value, ty) = ctor_ccharp_field_store(graph, block, ctor, field, value)?;
-        let (field_owner, field_owner_id) = ctor_field_write_owner(ctor, field);
-        let field_desc = crate::model::FieldDescriptor {
-            name: field.name.clone(),
-            owner_root: Some(field_owner),
-            owner_id: field_owner_id,
-            // Built by value: the store is not a dereference of a
-            // live container (`base_is_local_aggregate`).
-            base_is_deref: Some(false),
-            taken_by_address: false,
-            inline_vec: false,
-            vec_part: None,
-            owner_declared_gc: None,
-            owner_typeptr_hint: false,
-            host_index: None,
-            scalar_word: None,
-        };
+        let field_desc = ctor_plain_field_desc(ctor, field);
         if field.tagged_raw_option {
             emit_tagged_raw_option_field_writes(
                 graph,
@@ -1124,6 +1128,7 @@ pub(crate) fn var_is_zero_word(graph: &FunctionGraph, var: &Variable) -> bool {
                         | OpKind::ConstUInt(0)
                         | OpKind::ConstNone
                         | OpKind::ConstBool(false)
+                        | OpKind::ConstRefNull
                 )
         })
 }
