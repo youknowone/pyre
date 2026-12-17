@@ -11999,7 +11999,10 @@ pub(in crate::front::mir) fn tyref_is_primitive_word(
 /// `unique_nonzst_field`: that helper refuses published copies that are
 /// not `repr(transparent)`, which would miss `StrKeyHasher(u64)` when
 /// another crate's copy is the decl `finish(&self)` classifies.
-fn unique_positional_nonzst_field_index(fields: &[FieldDecl], llbc: &Llbc) -> Option<usize> {
+pub(in crate::front::mir) fn unique_positional_nonzst_field_index(
+    fields: &[FieldDecl],
+    llbc: &Llbc,
+) -> Option<usize> {
     let mut found = None;
     for (index, field) in fields.iter().enumerate() {
         if field_is_zst(&field.ty, llbc) {
@@ -12016,7 +12019,7 @@ fn unique_positional_nonzst_field_index(fields: &[FieldDecl], llbc: &Llbc) -> Op
     found
 }
 
-fn integer_newtype_inner_field_structural<'a>(
+pub(in crate::front::mir) fn integer_newtype_inner_field_structural<'a>(
     decl: &TypeDecl,
     fields: &'a [FieldDecl],
     llbc: &Llbc,
@@ -16328,7 +16331,7 @@ fn tyref_is_copy_pod_value(ty: &TyRef, llbc: &Llbc, depth: usize) -> bool {
     tyref_node(ty, llbc).is_some_and(|node| json_ty_is_copy_pod_value(node, llbc, depth))
 }
 
-fn adt_path_is_interior_mutable(path: &str) -> bool {
+pub(in crate::front::mir) fn adt_path_is_interior_mutable(path: &str) -> bool {
     path.contains("::sync::atomic::")
         || matches!(
             path.rsplit("::")

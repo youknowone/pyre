@@ -15950,7 +15950,18 @@ impl<'a> Lowering<'a> {
                     .or_else(|| co_fast_flags_const(&segments))
                     .or_else(|| encoding_name_const(&segments))
                     .or_else(|| gc_ref_null_const(&segments))
-                    .or_else(|| bitflags_trait_empty_const(&segments));
+                    .or_else(|| bitflags_trait_empty_const(&segments))
+                    .or_else(|| {
+                        self.eval_named_const_prebuilt_global(id).map(|value| {
+                            OpKind::ConstPrebuilt {
+                                key: PrebuiltGlobalKey {
+                                    crate_name: self.llbc.crate_name().to_string(),
+                                    def_id: id,
+                                },
+                                value,
+                            }
+                        })
+                    });
                 // No lane produced a value for this static.  The synthetic
                 // nullary call below targets the static's own path, which is
                 // not a function, so the failure only becomes visible two
