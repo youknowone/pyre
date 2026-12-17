@@ -8580,7 +8580,7 @@ impl<S: JitState> JitDriver<S> {
         self.entry_scratch_out(scratch);
         match polled {
             Ok(value) => {
-                // SAFETY: see `dispatch_handle_fail_control`.
+                // SAFETY: see `resume_in_blackhole_control`.
                 // `poll_raw_*_finish(_raw)` is compiled code.
                 let attempt = self.ensure_attempt();
                 unsafe { &mut *attempt }.meta.back_edge_finish = None;
@@ -8602,11 +8602,7 @@ impl<S: JitState> JitDriver<S> {
                 if let Some(t) = e.typed.as_ref() {
                     let vable = unsafe { t.descriptor.map(|p| &*p) }
                         .and_then(JitDriverStaticData::virtualizable);
-                    // SAFETY: see `dispatch_handle_fail_control`.
-                    // Typed has nothing between the compiled return and this resolve.
-                    let attempt = self.ensure_attempt();
                     let control = self.dispatch_handle_fail_control(
-                        attempt,
                         green_key,
                         target_pc,
                         state,
@@ -8625,11 +8621,7 @@ impl<S: JitState> JitDriver<S> {
                 } else {
                     let live_meta = state.build_meta(target_pc, env);
                     let saved_absent = SavedVablePtr::absent();
-                    // SAFETY: see `dispatch_handle_fail_control`.
-                    // Raw `build_meta` is a `JitState` callback.
-                    let attempt = self.ensure_attempt();
                     let control = self.dispatch_handle_fail_control(
-                        attempt,
                         green_key,
                         target_pc,
                         state,
@@ -8838,7 +8830,6 @@ impl<S: JitState> JitDriver<S> {
     /// [`Self::consume_compiled_entry_result`].
     fn dispatch_handle_fail_control(
         &mut self,
-        attempt: *mut TraceAttempt<S>,
         green_key: u64,
         target_pc: usize,
         state: &mut S,
@@ -8850,26 +8841,14 @@ impl<S: JitState> JitDriver<S> {
         portal_rca: bool,
         saved_vable_ptr: &SavedVablePtr,
     ) -> Option<PortalControl> {
-        // SAFETY: a pointer from `ensure_attempt` is valid only until the
-        // next compiled-code, Python, `JitState` (`state.*` / `S::*`), or
-        // hook call (`on_guard_failure`, `on_compiled_entry`,
-        // `confirm_enter_jit`, `record_*_event` that reaches a hook,
-        // `log_*` that calls a hook). A nested portal's `NestedTraceGuard`
-        // drop can then free it (`drop_idle_base_attempt`). After any such
-        // call, the next use must re-resolve with `ensure_attempt`. Other
-        // `ensure_attempt` SAFETY comments in this file refer here.
-        // The caller resolved after compiled code and after any
-        // `build_meta`. Uses here (`get_latest_descr`, `with_jitdriver_sd`,
-        // `restore_trace_vable_ptr_at`, `consume_executed_frame`) do not keep
-        // this pointer for a later use after such a call of their own.
-        // `compile.py handle_fail(self, deadframe, ...)` is a method on
-        // the descr reached through `jf_descr`. Borrow it off the
-        // deadframe; `get_latest_descr_arc` / `ExitDescr::to_arc` is
-        // the non-plain path that still needs a shared hold.
-        let fd = unsafe { &mut *attempt }
-            .meta
-            .backend()
-            .get_latest_descr(&frame);
+        // These functions hold no `*mut TraceAttempt`.
+        // `compile.py AbstractResumeGuardDescr.handle_fail(self, deadframe,
+        // metainterp_sd, jitdriver_sd)` is a method on the descr reached
+        // through `jf_descr`. sd-level state is `self.meta_shared`.
+        // Borrow the descr off the deadframe; `get_latest_descr_arc` /
+        // `ExitDescr::to_arc` is the non-plain path that still needs a
+        // shared hold.
+        let fd = self.meta_shared.backend().get_latest_descr(&frame);
         if let Some(rgd) = crate::compile::plain_resume_guard(fd) {
             // `compile.py ResumeGuardDescr.handle_fail` has one body for
             // every driver, with or without a virtualizable or `vable_token`.
@@ -8880,19 +8859,15 @@ impl<S: JitState> JitDriver<S> {
             // driver's slot. `MetaInterp::virtualizable_info` scans for an
             // elected sibling; `handle_fail` is a method on this portal.
             let jitdriver_sd = self.index().unwrap_or(0);
-            let has_vable = unsafe { &mut *attempt }
-                .meta
+            let has_vable = self
+                .meta_shared
                 .staticdata
                 .with_jitdriver_sd(jitdriver_sd, |jd| jd.virtualizable_info.is_some())
                 .unwrap_or(false);
             if has_vable {
-                Self::restore_trace_vable_ptr_at(
-                    Self::recording_attempt_of(attempt),
-                    saved_vable_ptr,
-                );
+                Self::restore_trace_vable_ptr_at(self.recording_attempt_ptr(), saved_vable_ptr);
             }
             return self.handle_fail(
-                attempt,
                 &frame,
                 green_key,
                 target_pc,
@@ -8904,7 +8879,6 @@ impl<S: JitState> JitDriver<S> {
             );
         }
         self.dispatch_handle_fail_control_fallback(
-            attempt,
             green_key,
             target_pc,
             state,
@@ -8923,7 +8897,6 @@ impl<S: JitState> JitDriver<S> {
     #[allow(clippy::too_many_arguments)]
     fn dispatch_handle_fail_control_fallback(
         &mut self,
-        attempt: *mut TraceAttempt<S>,
         green_key: u64,
         target_pc: usize,
         state: &mut S,
@@ -8935,9 +8908,7 @@ impl<S: JitState> JitDriver<S> {
         portal_rca: bool,
         saved_vable_ptr: &SavedVablePtr,
     ) -> Option<PortalControl> {
-        let mut result = unsafe { &mut *attempt }
-            .meta
-            .consume_executed_frame(green_key, frame);
+        let mut result = self.meta_shared.consume_executed_frame(green_key, frame);
         self.consume_compiled_entry_result(
             green_key,
             target_pc,
@@ -8955,7 +8926,6 @@ impl<S: JitState> JitDriver<S> {
 
     fn dispatch_handle_fail(
         &mut self,
-        attempt: *mut TraceAttempt<S>,
         green_key: u64,
         target_pc: usize,
         state: &mut S,
@@ -8968,7 +8938,6 @@ impl<S: JitState> JitDriver<S> {
         saved_vable_ptr: &SavedVablePtr,
     ) -> Option<PortalResume> {
         self.dispatch_handle_fail_control(
-            attempt,
             green_key,
             target_pc,
             state,
@@ -9026,7 +8995,6 @@ impl<S: JitState> JitDriver<S> {
     /// `ResumeGuardDescr` / `ResumeAtPositionDescr` portal.
     fn handle_fail(
         &mut self,
-        attempt: *mut TraceAttempt<S>,
         deadframe: &majit_backend::DeadFrame,
         green_key: u64,
         target_pc: usize,
@@ -9038,11 +9006,7 @@ impl<S: JitState> JitDriver<S> {
     ) -> Option<PortalControl> {
         crate::io_buffer::io_buffer_commit();
         let fd: &dyn majit_ir::FailDescr = rgd;
-        // SAFETY: see `dispatch_handle_fail_control`. `attempt` is the
-        // pointer that function passed. Snapshot before
-        // `record_guard_failure_event`, which may dangle `attempt`.
-        let diag = unsafe { (*attempt).meta.guard_failure_diag_enabled() };
-        unsafe { &mut *attempt }.meta.record_guard_failure_event(
+        self.meta_shared.record_guard_failure_event(
             green_key,
             fd,
             rgd.back_edge_poll
@@ -9052,15 +9016,6 @@ impl<S: JitState> JitDriver<S> {
         if log_rca {
             self.log_guard_fail_diag(fd, Some(deadframe), state, compiled_meta);
         }
-        // SAFETY: see `dispatch_handle_fail_control`.
-        // The only may-re-enter calls are `on_guard_failure` inside the
-        // cold `record_guard_failure_event_diag` (reached iff
-        // `guard_failure_diag_enabled`) and `log_guard_fail_diag`.
-        let attempt = if diag || log_rca {
-            self.ensure_attempt()
-        } else {
-            attempt
-        };
         // `warmstate.py execute_assembler` / `warmspot.py
         // assembler_call_helper` call `handle_fail(deadframe,
         // metainterp_sd, jitdriver_sd)` with this driver's `jitdriver_sd`.
@@ -9077,7 +9032,7 @@ impl<S: JitState> JitDriver<S> {
         // `cpu.get_value_direct`. Pass the deadframe so that
         // arm can load the operand; a plain guard does no
         // `get_value_direct` / `descr_owning_clt` work.
-        let (must_compile, _) = unsafe { &mut *attempt }.meta.must_compile_resume_guard(
+        let (must_compile, _) = self.meta_shared.must_compile_resume_guard(
             rgd,
             &[],
             None,
@@ -9110,22 +9065,9 @@ impl<S: JitState> JitDriver<S> {
         {
             return Some(PortalControl::Legacy(resume));
         }
-        // SAFETY: see `dispatch_handle_fail_control`.
-        // `trace_and_compile_from_bridge` can run compiled code, Python,
-        // `JitState` callbacks, and hooks.
-        let attempt = self.ensure_attempt();
         Some(
-            self.resume_in_blackhole_control(
-                attempt,
-                fd,
-                Some(rgd),
-                Some(deadframe),
-                None,
-                0,
-                state,
-                env,
-            )
-            .unwrap_or_else(|| self.fail_blackhole_resume(green_key, state)),
+            self.resume_in_blackhole_control(fd, Some(rgd), Some(deadframe), None, 0, state, env)
+                .unwrap_or_else(|| self.fail_blackhole_resume(green_key, state)),
         )
     }
 
@@ -9494,7 +9436,6 @@ impl<S: JitState> JitDriver<S> {
     /// image to the generated portal (`warmspot.py handle_jitexception`).
     fn resume_in_blackhole_control(
         &mut self,
-        mut attempt: *mut TraceAttempt<S>,
         fd: &dyn majit_ir::FailDescr,
         rgd: Option<&crate::compile::ResumeGuardDescr>,
         deadframe: Option<&majit_backend::DeadFrame>,
@@ -9503,6 +9444,13 @@ impl<S: JitState> JitDriver<S> {
         state: &mut S,
         env: &S::Env,
     ) -> Option<PortalControl> {
+        // SAFETY: a pointer from `ensure_attempt` is valid only until the
+        // next compiled-code, Python, `JitState` callback, or hook call.
+        // A nested portal's `NestedTraceGuard` drop can then free it
+        // (`drop_idle_base_attempt`). After any such call, the next use
+        // must re-resolve with `ensure_attempt`. Other `ensure_attempt`
+        // SAFETY comments in this file refer here.
+        let mut attempt = self.ensure_attempt();
         // `handle_fail` already holds `&ResumeGuardDescr`. Forced / Exc
         // wrappers unwrap through `resume_guard_from_fail`; Copied descrs
         // keep the `FailDescr` chase (`compile.py get_resumestorage`).
@@ -9521,7 +9469,7 @@ impl<S: JitState> JitDriver<S> {
         };
         let rd_virtuals_slice = guard_virtuals.as_ref().map(|infos| infos.as_slice());
         let _ = env;
-        // SAFETY: see `dispatch_handle_fail_control`. Uses before
+        // SAFETY: see `resume_in_blackhole_control`. Uses before
         // `seed_state_field_layout_slow` (`state.state_field_layout`),
         // `blackhole_from_resumedata`, and `resume_in_blackhole` may keep
         // it (`jitcodes_snapshot`). Those later calls re-resolve. The
@@ -9536,7 +9484,7 @@ impl<S: JitState> JitDriver<S> {
                     .blackholeinterpbuilder,
                 state,
             );
-            // SAFETY: see `dispatch_handle_fail_control`.
+            // SAFETY: see `resume_in_blackhole_control`.
             // `seed_state_field_layout_slow` calls `state.state_field_layout`.
             attempt = self.ensure_attempt();
         }
@@ -9618,7 +9566,7 @@ impl<S: JitState> JitDriver<S> {
             Self::seed_vable_on_bh_chain(&mut bh, seed_vinfo_ptr, vable_ptr);
         }
         let exception = {
-            // SAFETY: see `dispatch_handle_fail_control`.
+            // SAFETY: see `resume_in_blackhole_control`.
             // `blackhole_from_resumedata` can allocate and run reconstructed
             // frames.
             let attempt = unsafe { &mut *self.ensure_attempt() };
@@ -10128,20 +10076,8 @@ impl<S: JitState> JitDriver<S> {
         env: &S::Env,
         compiled_meta: &S::Meta,
     ) -> Option<PortalResume> {
-        // SAFETY: see `dispatch_handle_fail_control`. Resolve at this
-        // call; `resume_in_blackhole_control` re-resolves after its own
-        // callbacks.
         let control = self
-            .resume_in_blackhole_control(
-                self.ensure_attempt(),
-                fd,
-                rgd,
-                deadframe,
-                all_virtuals,
-                guard_exc,
-                state,
-                env,
-            )
+            .resume_in_blackhole_control(fd, rgd, deadframe, all_virtuals, guard_exc, state, env)
             .unwrap_or_else(|| self.fail_blackhole_resume(green_key, state));
         self.finish_portal_control(control, state, compiled_meta, target_pc, green_key)
     }
@@ -12999,12 +12935,8 @@ impl<S: JitState> JitDriver<S> {
         // local. Absent, not a present null — restore clears lengths
         // only in that case.
         let saved_vable = SavedVablePtr::absent();
-        // SAFETY: see `dispatch_handle_fail_control`. `build_meta` is a
-        // `JitState` callback; resolve after it.
-        let attempt = self.ensure_attempt();
         SteadyCompiledEntry::Done(
             self.dispatch_handle_fail(
-                attempt,
                 cell_key,
                 target_pc,
                 state,
@@ -23493,9 +23425,7 @@ mod tests {
             live_values: live.to_vec(),
         };
         let saved_vable_ptr = SavedVablePtr::from_optional(Some(p_outer));
-        let attempt = driver.ensure_attempt();
         let control = driver.dispatch_handle_fail_control(
-            attempt,
             compiled_key.get_uhash(),
             0,
             &mut state,
