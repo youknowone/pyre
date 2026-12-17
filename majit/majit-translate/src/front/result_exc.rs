@@ -114,7 +114,8 @@ use majit_charon_reader::ullbc::TyRef;
 
 use crate::flowspace::model::{ConstValue, Constant, HostObject, Variable};
 use crate::front::mir::{
-    f1_len_or_null, f1_stored_data_value_type, link_arg_is_zero_word, operand_is_null_word,
+    f1_field_fat_data_value_type, f1_len_or_null, link_arg_is_zero_word, operand_is_null_word,
+    spelling_f1_fat_data_keeps_list_ref,
 };
 use crate::front::option_variant::emit_narrow;
 use crate::model::{
@@ -17252,7 +17253,9 @@ fn result_suffix_payload_spelling<'a>(suffix: &'a str, variant: &str) -> Option<
 /// (`front/mir.rs` `Rvalue::Aggregate`: niladic transparent ctor + one
 /// FieldWrite per operand, `result: None` on the write). An F1 payload
 /// is `FatData` then `FatLen` of `__pos_0` (`rtuple.py` `rtype_getitem`
-/// of `two_word_fat_struct`). Length is the word the caller already
+/// of `two_word_fat_struct`). A list-interned payload
+/// (`Box<[String]>`, `rlist.py` `FixedSizeListRepr`) is the one
+/// FatData list word. Length is the word the caller already
 /// holds (`rtuple.py` `TupleRepr.newtuple`; `exceptiontransform.py`
 /// `gen_exc_check`). Null/empty data with no length is 0. Otherwise
 /// this fails rather than inventing `FatLen = 0`.
@@ -17287,11 +17290,25 @@ pub(crate) fn build_shell(
         host_index: None,
         scalar_word: None,
     };
-    let f1 = result_suffix_payload_spelling(suffix, variant).is_some_and(|spelling| {
+    let payload_spelling = result_suffix_payload_spelling(suffix, variant);
+    let f1 = payload_spelling.is_some_and(|spelling| {
         crate::fat_ptr_layout::spelling_is_f1_item_ops(spelling)
             && !crate::fat_ptr_layout::spelling_is_option_of_shared_str_ref(spelling)
     });
-    if f1 {
+    let list_ref = payload_spelling.is_some_and(spelling_f1_fat_data_keeps_list_ref);
+    if f1 && list_ref {
+        graph.blocks[block.0]
+            .operations
+            .push(crate::model::SpaceOperation {
+                result: None,
+                kind: OpKind::FieldWrite {
+                    base: shell.clone(),
+                    field: field.with_vec_part(crate::model::VecFieldPart::FatData),
+                    value: crate::model::LinkArg::Value(payload),
+                    ty: f1_field_fat_data_value_type(true),
+                },
+            });
+    } else if f1 {
         let data = crate::model::LinkArg::Value(payload.clone());
         let len = f1_len_or_null(graph, &data, payload_len).map_err(|err| err.to_string())?;
         graph.blocks[block.0]
@@ -17304,7 +17321,7 @@ pub(crate) fn build_shell(
                         .clone()
                         .with_vec_part(crate::model::VecFieldPart::FatData),
                     value: data,
-                    ty: f1_stored_data_value_type(),
+                    ty: f1_field_fat_data_value_type(false),
                 },
             });
         graph.blocks[block.0]
@@ -25403,6 +25420,47 @@ mod rebuilt_shell_collapse_tests {
                 Some(crate::model::VecFieldPart::FatLen)
             ],
             "F1 Ok payload is FatData then FatLen; graph={}",
+            graph.dump()
+        );
+    }
+
+    /// `Result<Box<[String]>, PyError>::Ok` is the interned list word
+    /// (`rlist.py` `FixedSizeListRepr`): FatData only, no FatLen.
+    #[test]
+    fn build_shell_list_ref_ok_is_one_fat_data() {
+        let mut graph = FunctionGraph::new("build_shell_list_ref");
+        let a = graph.startblock;
+        let payload = graph
+            .push_op_var(a, OpKind::ConstInt(1), true)
+            .expect("payload");
+        let _shell = build_shell(
+            &mut graph,
+            a,
+            "Ok",
+            payload,
+            ValueType::Ref(None),
+            "<Box<[String]>,PyError>",
+            None,
+            None,
+        )
+        .expect("list-ref Ok shell");
+        let writes: Vec<_> = graph.blocks[a.0]
+            .operations
+            .iter()
+            .filter_map(|op| match &op.kind {
+                OpKind::FieldWrite { field, ty, .. } if field.name == "__pos_0" => {
+                    Some((field.vec_part, ty.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            writes.as_slice(),
+            [(
+                Some(crate::model::VecFieldPart::FatData),
+                ValueType::Ref(None)
+            )],
+            "list-ref Ok payload is one FatData list word; graph={}",
             graph.dump()
         );
     }

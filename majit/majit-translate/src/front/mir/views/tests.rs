@@ -1609,3 +1609,20 @@ fn f1_stored_data_value_type_is_unsigned() {
 
     assert_eq!(super::f1_stored_data_value_type(), ValueType::Unsigned);
 }
+
+/// One FatData value type per declared F1 field (`descr.py`
+/// `get_field_descr`). List-interned data is the list Ref; every other
+/// F1 field is Address.
+#[test]
+fn f1_field_fat_data_value_type_list_ref_is_ref_else_unsigned() {
+    use crate::model::{ValueType, VecFieldPart};
+
+    assert_eq!(
+        super::f1_field_fat_data_value_type(false),
+        ValueType::Unsigned
+    );
+    assert_eq!(
+        super::f1_field_fat_data_value_type(true),
+        super::fat_part_value_type(VecFieldPart::FatData, None)
+    );
+}

@@ -1093,7 +1093,7 @@ fn ctor_emit_fat_pair_field(
     if field.window {
         field_desc = field_desc.with_owner_declared_gc(Some(false));
     }
-    let data_ty = f1_stored_data_value_type();
+    let data_ty = f1_field_fat_data_value_type(field.list_ref);
     // Window and F1 `two_word_fat_struct` length live inside the same
     // field (`FatLen`; `rtuple.py` `rtype_getitem` of item1). Harvested
     // pair-slice length is the sibling `{field}.len` row.
@@ -1271,6 +1271,10 @@ fn ctor_ccharp_field_store(
     }
     if field.str_value {
         return Ok((value.clone(), ValueType::Str));
+    }
+    if field.fat_struct && field.list_ref {
+        // Interned list word (`rlist.py` `FixedSizeListRepr`).
+        return Ok((value.clone(), f1_field_fat_data_value_type(true)));
     }
     if field.raw_owned_root.is_some() {
         // The operand stays the moved by-value struct. `jtransform`

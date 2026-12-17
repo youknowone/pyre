@@ -96,15 +96,51 @@ pub(in crate::front::mir) fn tyref_leftover_f1_address_data(ty: &TyRef, llbc: &L
 /// whose item kind is Int (`PAIR_SLICE_ITEM_KINDS`). Classifier, ctor,
 /// assignment and read share this predicate with
 /// [`spelling_f1_fat_data_keeps_list_ref`].
+///
+/// Peels the same wrappers [`tyref_is_f1_fat_field_from_node`] peels
+/// (`Option` payload, `Cell` / `UnsafeCell`, `Box`) so a boxed
+/// object-pointer slice and `Option<Box<[String]>>` keep the interned
+/// list, matching [`spelling_f1_fat_data_keeps_list_ref`].
 pub(in crate::front::mir) fn tyref_f1_fat_data_keeps_list_ref(ty: &TyRef, llbc: &Llbc) -> bool {
-    tyref_f1_slice_item_is_str_repr(ty, llbc) || tyref_is_object_pointer_slice_storage(ty, llbc)
+    tyref_f1_fat_data_keeps_list_ref_from(ty, llbc, 0)
+}
+
+fn tyref_f1_fat_data_keeps_list_ref_from(ty: &TyRef, llbc: &Llbc, depth: usize) -> bool {
+    if depth > 4 {
+        return false;
+    }
+    // Same Cell / UnsafeCell peel as `tyref_is_f1_fat_field_from_node`.
+    let cell = adt_path_of_tyref(ty, llbc).is_some_and(|p| {
+        let leaf = p.rsplit("::").next().unwrap_or(p.as_str());
+        leaf == "Cell" || leaf == "UnsafeCell"
+    });
+    if cell && let Some(inner) = tyref_adt_generics_type_arg(ty, 0, llbc) {
+        return tyref_f1_fat_data_keeps_list_ref_from(&inner, llbc, depth + 1);
+    }
+    if let Some(payload) = crate::front::result_exc::tyref_option_payload(ty, llbc) {
+        return tyref_f1_fat_data_keeps_list_ref_from(&payload, llbc, depth + 1);
+    }
+    if tyref_f1_slice_item_is_str_repr(ty, llbc) || tyref_is_object_pointer_slice_storage(ty, llbc)
+    {
+        return true;
+    }
+    // `Box<[PyObjectRef]>` is F1 (`fat_box_field_lltype`);
+    // `tyref_is_object_pointer_slice_storage` excludes Box.
+    let Some(node) = tyref_node(ty, llbc) else {
+        return false;
+    };
+    let Some(pointee) = type_node_box_pointee(node, llbc) else {
+        return false;
+    };
+    let peeled = strip_ty_indirections(pointee, llbc).unwrap_or(pointee);
+    tyref_f1_fat_data_keeps_list_ref_from(&TyRef::Other(peeled.clone().into()), llbc, depth + 1)
 }
 
 /// Spelling of a list-interned F1 field (`Box<[String]>`,
 /// `Box<[PyObjectRef]>`). The length lives on that list
 /// (`rlist.py` `FixedSizeListRepr`); ctor / store must not demand a
 /// separate `FatLen`.
-pub(in crate::front::mir) fn spelling_f1_fat_data_keeps_list_ref(s: &str) -> bool {
+pub(crate) fn spelling_f1_fat_data_keeps_list_ref(s: &str) -> bool {
     f1_slice_item(s)
         .is_some_and(|item| is_str_family_class_root(item) || object_pointer_item_spelling(item))
 }
@@ -1933,7 +1969,8 @@ impl<'a> Lowering<'a> {
             && tyref_u8_array_slice_n(&place.ty, self.llbc).is_none()
             && !(tyref_is_f1_two_word_field(&place.ty, self.llbc)
                 && !tyref_is_u8_window(&place.ty, self.llbc)
-                && !tyref_is_mut_u8_slice(&place.ty, self.llbc))
+                && !tyref_is_mut_u8_slice(&place.ty, self.llbc)
+                && !tyref_f1_fat_data_keeps_list_ref(&place.ty, self.llbc))
         {
             return Ok(None);
         }
@@ -2176,12 +2213,14 @@ impl<'a> Lowering<'a> {
             // F1 fat field that is not a pair-slice / window / dyn place
             // and not a one-word `Option<&str>` (`tyref_is_f1_two_word_field`).
             // `{data, len}` of the same field (`rtuple.py`
-            // `TupleRepr.getitem_internal`).
+            // `TupleRepr.getitem_internal`). A list-interned field is one
+            // FatData word (`rlist.py` `FixedSizeListRepr`).
             PlaceKind::Projection(_, ProjectionElem::Tagged(v))
                 if v.get("Field").is_some()
                     && tyref_is_f1_two_word_field(&place.ty, self.llbc)
                     && !tyref_is_u8_window(&place.ty, self.llbc)
-                    && !tyref_is_mut_u8_slice(&place.ty, self.llbc) =>
+                    && !tyref_is_mut_u8_slice(&place.ty, self.llbc)
+                    && !tyref_f1_fat_data_keeps_list_ref(&place.ty, self.llbc) =>
             {
                 self.f1_fat_field_parts(mir_bb, place)
             }
@@ -2210,7 +2249,7 @@ impl<'a> Lowering<'a> {
     }
 
     /// `{data, len}` of an F1 `two_word_fat_struct` field (`Box<[T]>`).
-    /// Data uses [`f1_stored_data_value_type`]; length is Int.
+    /// Data uses [`f1_field_fat_data_value_type`]; length is Int.
     pub(in crate::front::mir) fn f1_fat_field_parts(
         &mut self,
         mir_bb: usize,
@@ -2262,7 +2301,7 @@ impl<'a> Lowering<'a> {
         };
         let base = self.resolve_place(mir_bb, clone_place(owner))?;
         let bb_id = self.emit_bb(mir_bb);
-        let data_ty = f1_stored_data_value_type();
+        let data_ty = f1_field_fat_data_value_type(false);
         let data = self
             .graph
             .alloc_value_var_with_type(fat_part_concretetype(&data_ty));
@@ -2375,7 +2414,7 @@ impl<'a> Lowering<'a> {
         _ty: &TyRef,
     ) -> (Variable, Variable) {
         let bb_id = self.emit_bb(mir_bb);
-        let data_ty = f1_stored_data_value_type();
+        let data_ty = f1_field_fat_data_value_type(false);
         let data = self
             .graph
             .alloc_value_var_with_type(fat_part_concretetype(&data_ty));
@@ -2437,9 +2476,9 @@ impl<'a> Lowering<'a> {
         // Harvested-pair `&[usize]` is still `two_word_fat_struct` Address
         // data (`rtuple.py` `TupleRepr.getitem_internal`). A list of str
         // items keeps the interned Ref (`rlist.py`).
-        let address_data = !tyref_f1_fat_data_keeps_list_ref(&place.ty, self.llbc);
-        if address_data {
-            let data_ty = f1_stored_data_value_type();
+        let list_ref = tyref_f1_fat_data_keeps_list_ref(&place.ty, self.llbc);
+        if !list_ref {
+            let data_ty = f1_field_fat_data_value_type(false);
             FunctionGraph::set_concretetype_of_inline(&data, fat_part_concretetype(&data_ty));
             if let Some(SpaceOperation {
                 kind:
@@ -7077,6 +7116,19 @@ pub(in crate::front::mir) fn retarget_window_fat_operand(
 /// `two_word_fat_struct`); `history.py` `getkind` maps Address to `'int'`.
 pub(crate) fn f1_stored_data_value_type() -> ValueType {
     ValueType::Unsigned
+}
+
+/// FatData of one F1 field (`descr.py` `get_field_descr`). A list of
+/// str / object-pointer items is the interned list (`rlist.py`
+/// `FixedSizeListRepr`). Every other F1 field's data word is Address
+/// (`annotator/bookkeeper.rs` `two_word_fat_struct` item 0;
+/// `history.py` `getkind` → `'int'` / `FLAG_UNSIGNED`).
+pub(crate) fn f1_field_fat_data_value_type(list_ref: bool) -> ValueType {
+    if list_ref {
+        fat_part_value_type(crate::model::VecFieldPart::FatData, None)
+    } else {
+        f1_stored_data_value_type()
+    }
 }
 
 /// A raw owner's fat data word is an address (`Int`). A GC owner's
