@@ -129,11 +129,13 @@ fn spelling_is_mut_unsized_ref(s: &str) -> bool {
     is_unsized_pointee(rest.trim())
 }
 
-/// Bare `&str` / `&'a str` is one `Ptr(STR)` word (`rstr.py` `STR`).
-/// `Box<str>` / `*const str` stay two-word F1 storage.
+/// Bare `&str` / `&'a str` is one `Ptr(STR)` word (`rstr.py` `STR` /
+/// `StringRepr`). `Box<str>` / `NonNull<str>` / `*const str` keep two
+/// words: `pointer_pointee` peels `NonNull`, so the wrapper list must
+/// refuse it here.
 pub fn spelling_is_w1_str_ref(s: &str) -> bool {
     let s = s.trim();
-    if wrapper_inner(s, &["Option", "Box", "Arc", "Rc"]).is_some() {
+    if wrapper_inner(s, &["Option", "Box", "Arc", "Rc", "NonNull"]).is_some() {
         return false;
     }
     if s.starts_with("*const ") || s.starts_with("*mut ") || s.starts_with("&mut ") {
@@ -144,14 +146,14 @@ pub fn spelling_is_w1_str_ref(s: &str) -> bool {
 
 /// `Option<&str>` / `Option<&'a str>` / Charon-peeled `Option<str>` is
 /// one `Ptr(STR)` word (`tyref_is_option_of_w1_str`). Does not peel
-/// `Box` / `Arc` / `Rc` and does not suffix-match `::str`, so
-/// `Option<Box<str>>` stays two-word F1.
+/// `Box` / `Arc` / `Rc` / `NonNull` and does not suffix-match `::str`,
+/// so `Option<Box<str>>` / `Option<NonNull<str>>` stay two-word F1.
 pub fn spelling_is_option_of_shared_str_ref(s: &str) -> bool {
     let Some(inner) = wrapper_inner(s, &["Option"]) else {
         return false;
     };
     let inner = inner.trim();
-    if wrapper_inner(inner, &["Box", "Arc", "Rc"]).is_some() {
+    if wrapper_inner(inner, &["Box", "Arc", "Rc", "NonNull"]).is_some() {
         return false;
     }
     inner == "str" || spelling_is_w1_str_ref(inner)
@@ -567,6 +569,14 @@ mod tests {
         assert!(super::spelling_is_option_of_shared_str_ref("Option<str>"));
         assert!(!super::spelling_is_option_of_shared_str_ref(
             "Option<Box<str>>"
+        ));
+        assert!(super::spelling_is_fat_ptr("NonNull<str>"));
+        assert!(super::spelling_is_fat_ptr("Option<NonNull<str>>"));
+        assert!(super::spelling_is_fat_ptr("*const str"));
+        assert!(!super::spelling_is_w1_str_ref("NonNull<str>"));
+        assert!(!super::spelling_is_w1_str_ref("*const str"));
+        assert!(!super::spelling_is_option_of_shared_str_ref(
+            "Option<NonNull<str>>"
         ));
         assert!(super::spelling_is_fat_ptr("&dyn"));
         assert!(!super::spelling_is_fat_ptr("*mut u8"));

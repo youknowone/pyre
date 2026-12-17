@@ -5145,6 +5145,36 @@ fn f1_box_u32_is_leftover_f1_fat_box() {
     );
 }
 
+/// A box of a sized array is one word (`lltype.py` `FixedSizeArray`).
+#[test]
+fn box_fixed_array_is_thin_box() {
+    let item = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
+    let array_ty = serde_json::json!({
+        "Array": [item, [{"Integer": {"Unsigned": ["Usize", "4"]}}, {"Scalar": {"Integer": {"Unsigned": "Usize"}}}], null]
+    });
+    let box_adt = serde_json::json!({
+        "Adt": {
+            "builtin": "Box",
+            "generics": {
+                "regions": [],
+                "types": [array_ty],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let llbc = window_llbc(vec![], vec![]);
+    assert!(
+        super::type_node_is_thin_box(&box_adt, &llbc),
+        "Box<[u32; 4]> is a thin box"
+    );
+    let owned = majit_charon_reader::ullbc::TyRef::Other(box_adt.into());
+    assert!(
+        !super::tyref_is_inline_fat_box(&owned, &llbc),
+        "Box<[u32; 4]> is not an inline fat box"
+    );
+}
+
 /// Sized `Box<[T; N]>` is not leftover-F1 pair storage. `Box::new_uninit`
 /// of an array stays a one-word dest (`callparse.py` `getrresult`).
 #[test]
@@ -66993,6 +67023,7 @@ pub(in crate::front::mir) fn some_ctor_shape() -> super::AggregateShape {
             dyn_fat: false,
             pair_slice: false,
             fat_struct: false,
+            list_ref: false,
             tagged_raw_option: false,
             raw_u8: false,
             str_value: false,
@@ -67054,6 +67085,7 @@ pub(in crate::front::mir) fn ok_ctor_shape() -> super::AggregateShape {
             dyn_fat: false,
             pair_slice: false,
             fat_struct: false,
+            list_ref: false,
             tagged_raw_option: false,
             raw_u8: false,
             str_value: false,
@@ -80187,6 +80219,7 @@ fn mut_raw_pointer_field_borrow_cleanup_runs_on_the_exception_edge() {
         &r,
         "<u8,PyError>",
         &ValueType::Int,
+        None,
         None,
         None,
     )

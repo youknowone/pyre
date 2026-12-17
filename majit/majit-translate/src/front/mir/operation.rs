@@ -12983,17 +12983,17 @@ impl<'a> Lowering<'a> {
                 || tyref_is_f1_two_word_field(&place_ty, self.llbc));
         let leftover_f1_data = tyref_leftover_f1_address_data(&field_ty, self.llbc)
             || tyref_leftover_f1_address_data(&place_ty, self.llbc);
+        let list_ref = tyref_f1_fat_data_keeps_list_ref(&field_ty, self.llbc)
+            || tyref_f1_fat_data_keeps_list_ref(&place_ty, self.llbc);
         if f1_field {
             // `rtuple.py` `TupleRepr.getitem_internal`: the data word of
-            // `two_word_fat_struct`, never the STRUCT as one value.
-            // Item 0 is Address (`history.py` `getkind` → `'int'`),
-            // including a harvested pair `&[usize]`. A `Box<[String]>`
-            // interned as `SomeList` of `Ptr(STR)` (`rlist.py`) keeps
-            // that Ref.
+            // `two_word_fat_struct`, never the STRUCT as one value
+            // (`history.py` `getkind`). Item 0 of leftover F1 / a
+            // harvested pair `&[usize]` is Address. A list-interned
+            // `Box<[String]>` (`rlist.py` `FixedSizeListRepr`) keeps
+            // that interned list Ref on the same data word.
             field = field.with_vec_part(crate::model::VecFieldPart::FatData);
-            if !tyref_f1_fat_data_keeps_list_ref(&field_ty, self.llbc)
-                && !tyref_f1_fat_data_keeps_list_ref(&place_ty, self.llbc)
-            {
+            if !list_ref {
                 ty = f1_stored_data_value_type();
                 FunctionGraph::set_concretetype_of_inline(&res, concretetype_for_field(&ty));
             }
@@ -13489,12 +13489,25 @@ impl<'a> Lowering<'a> {
             (value, ty)
         };
         if field.vec_part.is_none() && tyref_is_f1_two_word_field(dest_ty, self.llbc) {
-            let mut field = field;
-            if tyref_is_u8_window_field(dest_ty, self.llbc) {
-                field = field.with_owner_declared_gc(Some(false));
-            }
-            if tyref_leftover_f1_address_data(dest_ty, self.llbc) {
-                let data_ty = f1_stored_data_value_type();
+            if tyref_f1_fat_data_keeps_list_ref(dest_ty, self.llbc) {
+                // List-interned `Box<[String]>` (`rlist.py`
+                // `FixedSizeListRepr`): store the list on the data word.
+                // Length lives on that list; do not demand FatLen.
+                field = field.with_vec_part(crate::model::VecFieldPart::FatData);
+            } else {
+                if tyref_is_u8_window_field(dest_ty, self.llbc) {
+                    field = field.with_owner_declared_gc(Some(false));
+                }
+                let data_ty = if tyref_leftover_f1_address_data(dest_ty, self.llbc) {
+                    f1_stored_data_value_type()
+                } else if tyref_is_u8_window_field(dest_ty, self.llbc) {
+                    ValueType::Unsigned
+                } else {
+                    fat_part_value_type(
+                        crate::model::VecFieldPart::FatData,
+                        field.owner_declared_gc,
+                    )
+                };
                 let supplied = match &value {
                     LinkArg::Value(var) => self
                         .fat_component(bb_id, var, crate::model::VecFieldPart::FatLen)
@@ -13519,33 +13532,6 @@ impl<'a> Lowering<'a> {
                 );
                 return Ok(());
             }
-            let data_ty = if tyref_is_u8_window_field(dest_ty, self.llbc) {
-                ValueType::Unsigned
-            } else {
-                fat_part_value_type(crate::model::VecFieldPart::FatData, field.owner_declared_gc)
-            };
-            let len = match &value {
-                LinkArg::Value(var) => self
-                    .fat_component(bb_id, var, crate::model::VecFieldPart::FatLen)
-                    .map(LinkArg::Value)
-                    .unwrap_or_else(zero_len_link_arg),
-                _ => zero_len_link_arg(),
-            };
-            let len = if link_arg_is_zero_word(&value) {
-                zero_len_link_arg()
-            } else {
-                len
-            };
-            emit_fat_data_len_field_writes(
-                &mut self.graph,
-                bb_id,
-                base,
-                field,
-                value,
-                len,
-                data_ty,
-            );
-            return Ok(());
         }
         self.graph.block_mut(bb_id).operations.push(SpaceOperation {
             result: None,
@@ -16813,6 +16799,11 @@ impl<'a> Lowering<'a> {
                         || crate::fat_ptr_layout::spelling_is_dyn_fat_ptr(&field_ty),
                     pair_slice,
                     fat_struct,
+                    list_ref: field_place_ty
+                        .as_ref()
+                        .is_some_and(|ty| tyref_f1_fat_data_keeps_list_ref(ty, self.llbc))
+                        || (spelling_of_peeled_referent
+                            && spelling_f1_fat_data_keeps_list_ref(&field_ty)),
                     tagged_raw_option: declared_ty
                         .is_some_and(|ty| tyref_is_charon_tagged_option_of_raw_ptr(ty, self.llbc)),
                     raw_u8: declared_ty.is_some_and(|ty| tyref_is_raw_u8_ptr(ty, self.llbc))

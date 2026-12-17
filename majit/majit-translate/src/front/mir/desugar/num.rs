@@ -1684,6 +1684,7 @@ impl<'a> Lowering<'a> {
                     dyn_fat: false,
                     pair_slice: false,
                     fat_struct: false,
+                    list_ref: false,
                     tagged_raw_option: false,
                     raw_u8: false,
                     str_value: false,

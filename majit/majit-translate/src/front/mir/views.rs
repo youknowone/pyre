@@ -90,12 +90,23 @@ pub(in crate::front::mir) fn tyref_leftover_f1_address_data(ty: &TyRef, llbc: &L
 }
 
 /// A list of str / object-pointer items interned as `SomeList` /
-/// GcArray (`rlist.py`). FatData of every other `two_word_fat_struct`
-/// field is Address (`annotator/bookkeeper.rs` `two_word_fat_struct`
-/// item 0), including a harvested pair `&[usize]` whose item kind is
-/// Int (`PAIR_SLICE_ITEM_KINDS`).
+/// GcArray (`rlist.py` `FixedSizeListRepr`). FatData of every other
+/// `two_word_fat_struct` field is Address (`annotator/bookkeeper.rs`
+/// `two_word_fat_struct` item 0), including a harvested pair `&[usize]`
+/// whose item kind is Int (`PAIR_SLICE_ITEM_KINDS`). Classifier, ctor,
+/// assignment and read share this predicate with
+/// [`spelling_f1_fat_data_keeps_list_ref`].
 pub(in crate::front::mir) fn tyref_f1_fat_data_keeps_list_ref(ty: &TyRef, llbc: &Llbc) -> bool {
     tyref_f1_slice_item_is_str_repr(ty, llbc) || tyref_is_object_pointer_slice_storage(ty, llbc)
+}
+
+/// Spelling of a list-interned F1 field (`Box<[String]>`,
+/// `Box<[PyObjectRef]>`). The length lives on that list
+/// (`rlist.py` `FixedSizeListRepr`); ctor / store must not demand a
+/// separate `FatLen`.
+pub(in crate::front::mir) fn spelling_f1_fat_data_keeps_list_ref(s: &str) -> bool {
+    f1_slice_item(s)
+        .is_some_and(|item| is_str_family_class_root(item) || object_pointer_item_spelling(item))
 }
 
 /// `Option<&[T]>` / Charon `Option<[T]>` whose payload is leftover F1.

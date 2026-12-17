@@ -2460,6 +2460,7 @@ fn scalar_aggregate_field(name: &str) -> super::AggregateField {
         dyn_fat: false,
         pair_slice: false,
         fat_struct: false,
+        list_ref: false,
         tagged_raw_option: false,
         raw_u8: false,
         str_value: false,
@@ -2545,6 +2546,12 @@ fn pair_slice_aggregate_field(name: &str) -> super::AggregateField {
 fn fat_struct_aggregate_field(name: &str) -> super::AggregateField {
     let mut field = scalar_aggregate_field(name);
     field.fat_struct = true;
+    field
+}
+
+fn list_ref_fat_struct_aggregate_field(name: &str) -> super::AggregateField {
+    let mut field = fat_struct_aggregate_field(name);
+    field.list_ref = true;
     field
 }
 
@@ -2647,6 +2654,58 @@ fn emit_aggregate_ctor_pair_slice_data_is_unsigned() {
     assert_eq!(writes.as_slice(), [ValueType::Unsigned]);
 }
 
+/// List-interned fat_struct (`Box<[String]>`, `rlist.py`
+/// `FixedSizeListRepr`) writes the list word and does not demand a
+/// separate length.
+#[test]
+fn emit_aggregate_ctor_list_ref_fat_struct_writes_one_field() {
+    use crate::model::{OpKind, VecFieldPart};
+
+    let mut graph = FunctionGraph::new("list_ref_f1_ctor");
+    let block = graph.startblock;
+    let data = graph
+        .push_op_var(block, OpKind::ConstInt(1), true)
+        .expect("data");
+    let ctor = ctor_with_fields(vec![list_ref_fat_struct_aggregate_field("items")]);
+    super::emit_aggregate_ctor(&mut graph, block, &ctor, &[data]).expect("list-ref ctor");
+    let writes: Vec<_> = graph.blocks[block.0]
+        .operations
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::FieldWrite { field, .. } => Some(field.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        writes.len(),
+        1,
+        "one list-word write; graph={}",
+        graph.dump()
+    );
+    assert_eq!(writes[0].name, "items");
+    assert_eq!(
+        writes[0].vec_part,
+        Some(VecFieldPart::FatData),
+        "list word is FatData of two_word_fat_struct; graph={}",
+        graph.dump()
+    );
+    assert!(
+        writes
+            .iter()
+            .all(|f| f.vec_part != Some(VecFieldPart::FatLen)),
+        "list-ref has no FatLen; graph={}",
+        graph.dump()
+    );
+}
+
+#[test]
+fn list_ref_fat_struct_does_not_store_ptr_len_pair() {
+    let mut field = fat_struct_aggregate_field("items");
+    assert!(field.stores_ptr_len_pair());
+    field.list_ref = true;
+    assert!(!field.stores_ptr_len_pair());
+}
+
 /// A nonempty F1 operand without a length fails rather than inventing
 /// `FatLen = 0` (`rtuple.py` `TupleRepr.newtuple`).
 #[test]
@@ -2722,6 +2781,22 @@ fn f1_len_or_null_nonempty_without_supplied_errors() {
         super::f1_len_or_null(&graph, &LinkArg::Value(data), None).is_err(),
         "nonempty data without length"
     );
+}
+
+/// Field-store of a nonempty F1 pair never invents FatLen 0
+/// (`operation.rs` uses `f1_len_or_null`; `rtuple.py` `TupleRepr.newtuple`).
+#[test]
+fn f1_field_store_nonempty_without_supplied_length_errors() {
+    use crate::model::{LinkArg, OpKind};
+
+    let mut graph = FunctionGraph::new("f1_field_store_nonempty");
+    let block = graph.startblock;
+    let data = graph
+        .push_op_var(block, OpKind::ConstInt(1), true)
+        .expect("data");
+    let err = super::f1_len_or_null(&graph, &LinkArg::Value(data), None)
+        .expect_err("nonempty field store without length");
+    assert!(err.to_string().contains("missing length"), "error={err}");
 }
 
 /// `Option<Vec<T>>` of a one-word item is the nullable `RustVec` header
@@ -2839,6 +2914,7 @@ fn named_struct_ctor_field(name: &str, ty: ValueType) -> super::AggregateField {
         option_of_rust_vec: false,
         pair_slice: false,
         fat_struct: false,
+        list_ref: false,
         declared_value_type: Some(ty),
     }
 }
