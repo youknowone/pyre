@@ -9032,13 +9032,12 @@ impl<S: JitState> JitDriver<S> {
         // `cpu.get_value_direct`. Pass the deadframe so that
         // arm can load the operand; a plain guard does no
         // `get_value_direct` / `descr_owning_clt` work.
-        let (must_compile, _) = self.meta_shared.must_compile_resume_guard(
+        let must_compile = crate::compile::must_compile(
             rgd,
-            &[],
-            None,
-            green_key,
-            jitdriver_sd,
             Some(deadframe),
+            &self.meta_shared.staticdata,
+            &self.meta_shared.backend,
+            jitdriver_sd,
         );
         // compile.py: must_compile() and not stack_almost_full().
         // MAJIT_NO_BRIDGE (diagnostic): suppress bridge recording so every
