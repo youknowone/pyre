@@ -8612,7 +8612,7 @@ impl<S: JitState> JitDriver<S> {
                         vable,
                         0,
                         portal_rca,
-                        &t.saved_vable,
+                        Some(&t.saved_vable),
                     );
                     if let Some(slot) = compiled_meta_out.as_mut() {
                         **slot = Some(t.live_meta.clone());
@@ -8620,18 +8620,9 @@ impl<S: JitState> JitDriver<S> {
                     control
                 } else {
                     let live_meta = state.build_meta(target_pc, env);
-                    let saved_absent = SavedVablePtr::absent();
                     let control = self.dispatch_handle_fail_control(
-                        green_key,
-                        target_pc,
-                        state,
-                        env,
-                        frame,
-                        &live_meta,
+                        green_key, target_pc, state, env, frame, &live_meta, None, 0, portal_rca,
                         None,
-                        0,
-                        portal_rca,
-                        &saved_absent,
                     );
                     if let Some(slot) = compiled_meta_out.as_mut() {
                         **slot = Some(live_meta);
@@ -8828,6 +8819,7 @@ impl<S: JitState> JitDriver<S> {
     /// whether the driver carries a heap virtualizable (`vable_token`); Forced /
     /// Exc / Copied / Finish / Propagate keep `consume_executed_frame` +
     /// [`Self::consume_compiled_entry_result`].
+    #[inline(always)]
     fn dispatch_handle_fail_control(
         &mut self,
         green_key: u64,
@@ -8839,7 +8831,7 @@ impl<S: JitState> JitDriver<S> {
         vable: Option<&JitDriverVar>,
         selected_dispatch_key: u32,
         portal_rca: bool,
-        saved_vable_ptr: &SavedVablePtr,
+        saved_vable_ptr: Option<&SavedVablePtr>,
     ) -> Option<PortalControl> {
         // These functions hold no `*mut TraceAttempt`.
         // `compile.py AbstractResumeGuardDescr.handle_fail(self, deadframe,
@@ -8865,7 +8857,15 @@ impl<S: JitState> JitDriver<S> {
                 .with_jitdriver_sd(jitdriver_sd, |jd| jd.virtualizable_info.is_some())
                 .unwrap_or(false);
             if has_vable {
-                Self::restore_trace_vable_ptr_at(self.recording_attempt_ptr(), saved_vable_ptr);
+                let saved_absent;
+                let saved = match saved_vable_ptr {
+                    Some(saved) => saved,
+                    None => {
+                        saved_absent = SavedVablePtr::absent();
+                        &saved_absent
+                    }
+                };
+                Self::restore_trace_vable_ptr_at(self.recording_attempt_ptr(), saved);
             }
             return self.handle_fail(
                 &frame,
@@ -8906,9 +8906,17 @@ impl<S: JitState> JitDriver<S> {
         vable: Option<&JitDriverVar>,
         selected_dispatch_key: u32,
         portal_rca: bool,
-        saved_vable_ptr: &SavedVablePtr,
+        saved_vable_ptr: Option<&SavedVablePtr>,
     ) -> Option<PortalControl> {
         let mut result = self.meta_shared.consume_executed_frame(green_key, frame);
+        let saved_absent;
+        let saved = match saved_vable_ptr {
+            Some(saved) => saved,
+            None => {
+                saved_absent = SavedVablePtr::absent();
+                &saved_absent
+            }
+        };
         self.consume_compiled_entry_result(
             green_key,
             target_pc,
@@ -8919,7 +8927,7 @@ impl<S: JitState> JitDriver<S> {
             vable,
             selected_dispatch_key,
             portal_rca,
-            saved_vable_ptr,
+            saved,
         )
         .map(PortalControl::Legacy)
     }
@@ -8935,7 +8943,7 @@ impl<S: JitState> JitDriver<S> {
         vable: Option<&JitDriverVar>,
         selected_dispatch_key: u32,
         portal_rca: bool,
-        saved_vable_ptr: &SavedVablePtr,
+        saved_vable_ptr: Option<&SavedVablePtr>,
     ) -> Option<PortalResume> {
         self.dispatch_handle_fail_control(
             green_key,
@@ -8993,6 +9001,7 @@ impl<S: JitState> JitDriver<S> {
 
     /// `compile.py` `AbstractResumeGuardDescr.handle_fail` for every plain
     /// `ResumeGuardDescr` / `ResumeAtPositionDescr` portal.
+    #[inline(never)]
     fn handle_fail(
         &mut self,
         deadframe: &majit_backend::DeadFrame,
@@ -12933,7 +12942,6 @@ impl<S: JitState> JitDriver<S> {
         // compiled call already returned, and the caller had no saved
         // local. Absent, not a present null — restore clears lengths
         // only in that case.
-        let saved_vable = SavedVablePtr::absent();
         SteadyCompiledEntry::Done(
             self.dispatch_handle_fail(
                 cell_key,
@@ -12945,7 +12953,7 @@ impl<S: JitState> JitDriver<S> {
                 None,
                 0,
                 portal_rca_enabled(),
-                &saved_vable,
+                None,
             )
             .and_then(|resume| self.resume_pc_recycling(resume)),
         )
@@ -23434,7 +23442,7 @@ mod tests {
             None,
             0,
             false,
-            &saved_vable_ptr,
+            Some(&saved_vable_ptr),
         );
         assert!(
             matches!(control, Some(PortalControl::JitException { .. })),
