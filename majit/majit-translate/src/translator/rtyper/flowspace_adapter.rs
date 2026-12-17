@@ -142,8 +142,9 @@ fn rust_vec_helper_ops(
         | VecOp::AllocAndSet
         | VecOp::Extend
         | VecOp::Prepend
-        | VecOp::PopNonneg => 2,
-        VecOp::SetItem | VecOp::ExtendFromSlice | VecOp::InsertNonneg => 3,
+        | VecOp::PopNonneg
+        | VecOp::CloneFrom => 2,
+        VecOp::SetItem | VecOp::ExtendFromSlice | VecOp::InsertNonneg | VecOp::Resize => 3,
     };
     if arg_hls.len() != arity {
         return Err(TyperError::message(format!(
@@ -177,6 +178,8 @@ fn rust_vec_helper_ops(
         VecOp::Extend => ("simple_call", Some("extend")),
         VecOp::InsertNonneg | VecOp::Prepend => ("simple_call", Some("insert")),
         VecOp::PopZero | VecOp::PopNonneg => ("simple_call", Some("pop")),
+        VecOp::Resize => ("simple_call", Some("resize")),
+        VecOp::CloneFrom => ("simple_call", Some("clone_from")),
     };
     let Some(method) = method else {
         return Ok(vec![FlowspaceOp::new(opname, arg_hls, result)]);
@@ -2081,6 +2084,19 @@ fn is_vec_truncate_segments(segments: &[String]) -> bool {
     }
 }
 
+/// `Vec::clear(l)` is `Vec::truncate(l, 0)` (`ll_listdelslice_startonly`).
+fn is_vec_clear_segments(segments: &[String]) -> bool {
+    match segments {
+        [a, b, c, leaf]
+            if a == "alloc" && b == "vec" && (c == "<Impl>" || c == "Vec") && leaf == "clear" =>
+        {
+            true
+        }
+        [a, b, leaf] if a == "vec" && b == "Vec" && leaf == "clear" => true,
+        _ => false,
+    }
+}
+
 /// Synthetic marker the MIR drain rewrite plants for a dropped
 /// `Vec::drain(v, a..b)` (`__delslice_range`, same channel as `__getslice_range`).
 fn is_delslice_range_marker(segments: &[String]) -> bool {
@@ -2275,7 +2291,12 @@ pub(crate) fn op_canraise(kind: &OpKind) -> bool {
         OpKind::Call {
             target: crate::model::CallTarget::FunctionPath { segments, .. },
             ..
-        } if is_vec_truncate_segments(segments) || is_delslice_range_marker(segments) => false,
+        } if is_vec_truncate_segments(segments)
+            || is_vec_clear_segments(segments)
+            || is_delslice_range_marker(segments) =>
+        {
+            false
+        }
         // `Vec::index` / residual `Vec::index_mut` lower (in `translate_op`)
         // to `getitem`, whose `canraise` is `[IndexError, KeyError, Exception]`
         // (`operation.py`). `RustVecRepr.rtype_getitem` then
@@ -3117,6 +3138,7 @@ enum FunctionPathHighLevel<'a> {
     VecPop,
     VecSetLen,
     VecTruncate,
+    VecClear,
     DelsliceRange,
     VecIndex,
     VecExtendFromSlice,
@@ -3348,6 +3370,9 @@ fn function_path_high_level_kind<'a>(
     }
     if is_vec_truncate_segments(segments) && nargs == 2 {
         return Some(FunctionPathHighLevel::VecTruncate);
+    }
+    if is_vec_clear_segments(segments) && nargs == 1 {
+        return Some(FunctionPathHighLevel::VecClear);
     }
     if is_delslice_range_marker(segments) && nargs == 3 {
         return Some(FunctionPathHighLevel::DelsliceRange);
@@ -3828,6 +3853,22 @@ fn emit_function_path_high_level_op(
                 TyperError::message("Vec::truncate requires a new_len arg".to_string())
             })?;
             vec_truncate_delslice(receiver, new_len, result)
+        }
+        FunctionPathHighLevel::VecClear => {
+            if arg_hls.len() != 1 {
+                return Err(TyperError::message(format!(
+                    "Vec::clear requires exactly one arg (receiver), got {}",
+                    arg_hls.len()
+                )));
+            }
+            let receiver = arg_hls.into_iter().next().ok_or_else(|| {
+                TyperError::message("Vec::clear requires a receiver arg".to_string())
+            })?;
+            vec_truncate_delslice(
+                receiver,
+                Hlvalue::Constant(Constant::new(ConstValue::Int(0))),
+                result,
+            )
         }
         FunctionPathHighLevel::DelsliceRange => {
             if arg_hls.len() != 3 {
@@ -16361,8 +16402,12 @@ mod tests {
                     | VecOp::AllocAndSet
                     | VecOp::Extend
                     | VecOp::Prepend
-                    | VecOp::PopNonneg => 2,
-                    VecOp::SetItem | VecOp::ExtendFromSlice | VecOp::InsertNonneg => 3,
+                    | VecOp::PopNonneg
+                    | VecOp::CloneFrom => 2,
+                    VecOp::SetItem
+                    | VecOp::ExtendFromSlice
+                    | VecOp::InsertNonneg
+                    | VecOp::Resize => 3,
                 };
                 let mut value_map: HashMap<Variable, Hlvalue> = HashMap::new();
                 let mut graph = LegacyGraph::new("translate_op_fixture");
@@ -16448,7 +16493,9 @@ mod tests {
                     | VecOp::InsertNonneg
                     | VecOp::Prepend
                     | VecOp::PopZero
-                    | VecOp::PopNonneg => {
+                    | VecOp::PopNonneg
+                    | VecOp::Resize
+                    | VecOp::CloneFrom => {
                         let method = match op {
                             VecOp::Append => "append",
                             VecOp::Reverse => "reverse",
@@ -16457,6 +16504,8 @@ mod tests {
                             VecOp::Extend => "extend",
                             VecOp::InsertNonneg | VecOp::Prepend => "insert",
                             VecOp::PopZero | VecOp::PopNonneg => "pop",
+                            VecOp::Resize => "resize",
+                            VecOp::CloneFrom => "clone_from",
                             _ => "free",
                         };
                         assert_eq!(translated.len(), 2);

@@ -68746,6 +68746,153 @@ fn one_word_struct_vec_remove_builds_fresh_instance() {
     assert_one_word_getitem_wraps_fresh_instance(&ops, "ll_vec_pop_nonneg_i", "value");
 }
 
+/// `v.resize(n, x)` stores `x.value` through the Int resize helper.
+#[test]
+fn one_word_struct_vec_resize_writes_fill_word() {
+    let adt = copy_struct_ty();
+    let vec_ty = vec_of(adt.clone());
+    let (traits, impls) = copy_struct_copy_impls();
+    let llbc = std_extern_call_fixture_with_types_and_traits(
+        "resize_copy_struct",
+        &["alloc", "vec", "<Impl>", "resize"],
+        &[vec_ty, usize_ty(), adt],
+        copy_struct_unit_ty(),
+        copy_struct_decls(),
+        traits,
+        impls,
+    );
+    let graph = crate::test_support::lower_function(&llbc, "resize_copy_struct")
+        .expect("lower Vec::resize of a one-word Copy struct");
+    let ops = graph_ops(&graph);
+    assert_one_word_store_unwraps_field_word(&ops, "ll_vec_resize_i", "value");
+    assert!(
+        !ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments.last().map(String::as_str) == Some("resize")
+        )),
+        "Vec::resize must not remain residual; ops={ops:?}"
+    );
+    assert!(
+        !ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::SyntheticTransparentCtor { .. },
+                ..
+            }
+        )),
+        "resize fill is the field word, not an instance; ops={ops:?}"
+    );
+}
+
+/// `dst.clone_from(&src)` copies Int words; no residual clone_from, no
+/// per-item FieldRead/FieldWrite.
+#[test]
+fn one_word_struct_vec_clone_from_copies_words() {
+    let vec_ty = vec_of(copy_struct_ty());
+    let (traits, impls) = copy_struct_copy_impls();
+    let llbc = std_extern_call_fixture_with_types_and_traits(
+        "clone_from_copy_struct",
+        &["alloc", "vec", "<Impl>", "clone_from"],
+        &[vec_ty.clone(), vec_ty],
+        copy_struct_unit_ty(),
+        copy_struct_decls(),
+        traits,
+        impls,
+    );
+    let graph = crate::test_support::lower_function(&llbc, "clone_from_copy_struct")
+        .expect("lower Vec::clone_from of a one-word Copy struct");
+    let ops = graph_ops(&graph);
+    assert!(
+        !helper_leaf_calls(&ops, "ll_vec_clone_from_i").is_empty(),
+        "must call ll_vec_clone_from_i; ops={ops:?}"
+    );
+    assert!(
+        !call_leafs(&ops)
+            .iter()
+            .any(|leaf| *leaf == "clone_from" || *leaf == "clone"),
+        "clone_from must not residualize Clone; ops={ops:?}"
+    );
+    let item_fields: Vec<&str> = ops
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::FieldRead { field, .. } | OpKind::FieldWrite { field, .. }
+                if field.name == "value" =>
+            {
+                Some(field.name.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        item_fields.is_empty(),
+        "clone_from must not convert items; field ops={item_fields:?} ops={ops:?}"
+    );
+}
+
+/// `v.clear()` is the Int truncate-to-zero path.
+#[test]
+fn one_word_struct_vec_clear_truncates() {
+    let vec_ty = vec_of(copy_struct_ty());
+    let (traits, impls) = copy_struct_copy_impls();
+    let llbc = std_extern_call_fixture_with_types_and_traits(
+        "clear_copy_struct",
+        &["alloc", "vec", "<Impl>", "clear"],
+        &[vec_ty],
+        copy_struct_unit_ty(),
+        copy_struct_decls(),
+        traits,
+        impls,
+    );
+    let graph = crate::test_support::lower_function(&llbc, "clear_copy_struct")
+        .expect("lower Vec::clear of a one-word Copy struct");
+    let ops = graph_ops(&graph);
+    assert!(
+        ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments.as_slice()
+                == ["vec".to_string(), "Vec".to_string(), "truncate".to_string()]
+                    .as_slice()
+        )),
+        "Vec::clear must rewrite to vec::Vec::truncate; ops={ops:?}"
+    );
+    assert!(
+        ops.iter()
+            .any(|op| matches!(&op.kind, OpKind::ConstUInt(0))),
+        "Vec::clear must truncate to 0; ops={ops:?}"
+    );
+    assert!(
+        !ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } if segments.last().map(String::as_str) == Some("clear")
+        )),
+        "Vec::clear must not remain residual; ops={ops:?}"
+    );
+    let item_fields: Vec<&str> = ops
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::FieldRead { field, .. } | OpKind::FieldWrite { field, .. }
+                if field.name == "value" =>
+            {
+                Some(field.name.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        item_fields.is_empty(),
+        "clear must not convert items; field ops={item_fields:?} ops={ops:?}"
+    );
+}
+
 fn interior_u8_array16() -> serde_json::Value {
     let u8_ty = interior_u8();
     let len = serde_json::json!([

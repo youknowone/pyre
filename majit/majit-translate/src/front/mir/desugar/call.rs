@@ -7012,6 +7012,27 @@ impl<'a> Lowering<'a> {
                 // would mint `len.len` with no parent SizeDescr
                 // (`get_field_descr`). The codewriter stores the word
                 // (`vec_set_header_word`).
+                if args.len() == 1
+                    && rust_vec_std_leaf(&original_segments) == Some("clear")
+                    && first_arg_ty
+                        .as_ref()
+                        .and_then(|ty| tyref_rust_vec_item_kind(ty, self.llbc))
+                        .is_some()
+                {
+                    // `Vec::clear` is `Vec::truncate(0)` (`ll_listdelslice_startonly`).
+                    let zero = self.emit_const_uint(mir_bb, 0);
+                    let _ = self.emit_path_call(
+                        mir_bb,
+                        "vec::Vec::truncate",
+                        vec![args[0].clone(), zero],
+                        ValueType::Void,
+                    );
+                    self.local_var[dest_local] = Some(LocalValue::One(self.emit_unit(bb_id)));
+                    let target_bb = self.block_id[target];
+                    let link_args = self.edge_args(mir_bb, target)?;
+                    self.graph.set_goto(bb_id, target_bb, link_args);
+                    return Ok(());
+                }
                 if args.len() == 2
                     && rust_vec_std_leaf(&original_segments) == Some("set_len")
                     && first_arg_ty
@@ -7194,6 +7215,13 @@ impl<'a> Lowering<'a> {
                                     args[1] = self.unwrap_one_word_struct_item(
                                         mir_bb,
                                         args[1].clone(),
+                                        &item,
+                                    );
+                                }
+                                majit_ir::rvec::VecOp::Resize if args.len() >= 3 => {
+                                    args[2] = self.unwrap_one_word_struct_item(
+                                        mir_bb,
+                                        args[2].clone(),
                                         &item,
                                     );
                                 }
