@@ -6527,9 +6527,9 @@ pub(in crate::front::mir) fn tyref_is_vec_value(ty: &TyRef, llbc: &Llbc) -> bool
 /// `Vec<T>` whose `Clone` is `rlist.py` `ll_copy` (`ll_arraycopy`).
 /// `<[T]>::to_vec` specialises `T: Copy` to `copy_nonoverlapping` and
 /// never calls `T::clone`. That is this lowering only when the list
-/// item word is the value ([`json_ty_is_copy_element_bitwise_to_vec`]).
-/// A pointer to a `GcStruct` instance is not (`externalvsinternal`,
-/// `InstanceRepr.new_instance`). Nested `Vec` and `String` stay residual.
+/// item word is the value ([`json_ty_is_copy_element_bitwise_to_vec`],
+/// including a one-word `Copy` struct as its physical integer).
+/// Nested `Vec` and `String` stay residual.
 pub(in crate::front::mir) fn tyref_vec_clone_is_ll_copy(ty: &TyRef, llbc: &Llbc) -> bool {
     if !tyref_is_vec_value(ty, llbc) {
         return false;
@@ -6567,6 +6567,8 @@ pub(in crate::front::mir) fn tyref_ptr_pointee_is_vec(ty: &TyRef, llbc: &Llbc) -
 /// An integer item's lltype follows the Rust spelling: `usize` / `u64` are
 /// `Unsigned` (`rint.py` `unsigned_repr`), `isize` / `i64` stay `Signed`.
 /// The register kind stays `Int` either way. No spelling keeps `Signed`.
+/// A one-word `Copy` struct item ([`one_word_copy_struct_item`]) records
+/// the physical spelling, so `usize` selects `Unsigned` here.
 pub(crate) fn rust_vec_header_lltype(
     kind: majit_ir::rvec::VecItemKind,
     item_spelling: Option<&str>,
@@ -6627,9 +6629,22 @@ fn tyref_alloc_vec_adt_node<'l>(ty: &'l TyRef, llbc: &'l Llbc) -> Option<&'l ser
     Some(node)
 }
 
+/// Physical item spelling of a `Vec` whose item is a one-word `Copy`
+/// struct ([`one_word_copy_struct_item`]). The spelling tables in
+/// `majit_ir::rvec` see this word, not the ADT name.
+fn rust_vec_one_word_copy_struct_physical(ty: &TyRef, llbc: &Llbc) -> Option<String> {
+    let node = tyref_alloc_vec_adt_node(ty, llbc)?;
+    let item = adt_node_type_subst(node, llbc).into_iter().next()?;
+    Some(one_word_copy_struct_item(&item, llbc)?.physical)
+}
+
 /// AST spelling of a one-word `alloc::vec::Vec<T>`, by value, behind a
 /// borrow, or behind a raw pointer. `None` when the items are not one word.
+/// A one-word `Copy` struct item is recorded as `Vec<{physical}>`.
 pub(in crate::front::mir) fn tyref_one_word_vec_ast(ty: &TyRef, llbc: &Llbc) -> Option<String> {
+    if let Some(physical) = rust_vec_one_word_copy_struct_physical(ty, llbc) {
+        return Some(format!("Vec<{physical}>"));
+    }
     let node = tyref_alloc_vec_adt_node(ty, llbc)?;
     let ast = charon_type_value_to_ast_string(node, llbc, 0);
     majit_ir::rvec::rust_vec_item_kind_for_spelling(&ast, crate::layout::target_word_size())?;
@@ -6674,6 +6689,12 @@ pub(in crate::front::mir) fn tyref_rust_vec_projection(
     ty: &TyRef,
     llbc: &Llbc,
 ) -> Option<RustVecProjection> {
+    if let Some(physical) = rust_vec_one_word_copy_struct_physical(ty, llbc) {
+        return Some(RustVecProjection {
+            kind: majit_ir::rvec::VecItemKind::Int,
+            annotation_item: physical,
+        });
+    }
     if let Some(ast) = tyref_one_word_vec_ast(ty, llbc) {
         let kind = majit_ir::rvec::rust_vec_item_kind_for_spelling(
             &ast,
@@ -7239,6 +7260,9 @@ pub(in crate::front::mir) fn pair_item_kind_of_node(
     }
     if json_ty_is_objectptr(item, llbc) {
         return None;
+    }
+    if one_word_copy_struct_item(item, llbc).is_some() {
+        return Some(majit_ir::rvec::VecItemKind::Int);
     }
     let spelling = charon_type_value_to_ast_string(item, llbc, 0);
     if object_pointer_item_spelling(&spelling) {

@@ -16261,7 +16261,7 @@ fn lower_trait_clone_ext(
     (llbc, graph)
 }
 
-fn field_write_fun_decl(
+pub(in crate::front::mir) fn field_write_fun_decl(
     fn_id: u64,
     adt_ty: serde_json::Value,
     field_ty: serde_json::Value,
@@ -16337,7 +16337,7 @@ fn call_opaque_mut_fun_decl(
 }
 
 /// Opaque `&mut T` callee with no unstructured body, plus a caller that
-/// passes that borrow. Harvest treats `T` as field-written.
+/// passes that borrow.
 pub(in crate::front::mir) fn opaque_mut_take_fun_decls(
     adt_ty: serde_json::Value,
 ) -> Vec<serde_json::Value> {
@@ -16348,8 +16348,7 @@ pub(in crate::front::mir) fn opaque_mut_take_fun_decls(
     ]
 }
 
-/// `core::ptr::from_mut(&mut T) -> *mut T`: a known non-mutating
-/// intrinsic, so `T` stays immutable for `ll_copy`.
+/// `core::ptr::from_mut(&mut T) -> *mut T`.
 pub(in crate::front::mir) fn opaque_from_mut_fun_decls(
     adt_ty: serde_json::Value,
 ) -> Vec<serde_json::Value> {
@@ -16466,11 +16465,10 @@ fn assert_tuple_ctor(ops: &[&SpaceOperation], what: &str) {
 }
 
 /// `(Vec<Wrap<usize>>, isize)` where `Wrap<T>` is a named one-field `Copy`
-/// struct. A body assigns through `Wrap.value`, so the instance is
-/// mutated in place (`classdesc.py` `_immutable_fields_`). `ll_copy`
-/// would alias those writes and the tuple stays the residual `Clone::clone`.
+/// struct. The Vec item is the physical `usize` word, so clone is `ll_copy`
+/// plus a tuple constructor. A field write of `Wrap.value` is not a proof.
 #[test]
-fn trait_clone_of_copy_scalar_wrap_vec_pair_stays_residual() {
+fn trait_clone_of_one_word_copy_struct_vec_pair_is_list_and_tuple() {
     let wrap = named_adt(1, vec![usize_ty()]);
     let vec_ty = vec_of(wrap.clone());
     let tuple = tuple_ty(vec![vec_ty.clone(), isize_ty()]);
@@ -16493,30 +16491,19 @@ fn trait_clone_of_copy_scalar_wrap_vec_pair_stays_residual() {
     let graph = crate::test_support::lower_function(&llbc, "clone_wrap_vec_pair")
         .expect("lower trait clone");
     let ops = graph_ops(&graph);
-    assert!(
+    assert_eq!(
         super::specialized_trait_clone_list_target(&trait_clone_kind_payload(vec_ty), &llbc)
-            .is_none(),
-        "Vec of a field-written Copy wrapper is an instance pointer, not ll_copy"
+            .map(|(path, _)| path),
+        Some(vec!["list".to_string()]),
+        "Vec of a named one-word Copy struct is ll_copy"
     );
-    assert!(
-        call_leafs(&ops).iter().any(|leaf| *leaf == "clone"),
-        "named Copy wrapper vec pair must stay residual; ops={ops:?}"
-    );
-    assert_list_copies(&ops, 0, "(Vec<Wrap<usize>>, isize)");
-    assert!(
-        !ops.iter().any(|op| matches!(
-            &op.kind,
-            OpKind::Call {
-                target: CallTarget::SyntheticTransparentCtor { .. },
-                ..
-            }
-        )),
-        "named Copy wrapper vec pair must not build a tuple; ops={ops:?}"
-    );
+    assert_list_copies(&ops, 1, "(Vec<Wrap<usize>>, isize)");
+    assert_no_clone_leaf(&ops, "(Vec<Wrap<usize>>, isize)");
+    assert_tuple_ctor(&ops, "(Vec<Wrap<usize>>, isize)");
 }
 
-/// `Vec<CopyStruct { value: usize }>` whose instance fields are never
-/// written. `rlist.py` `ll_copy` copies the pointers.
+/// `Vec<CopyStruct { value: usize }>` clones as the Int RustVec copy
+/// (`rlist.py` `ll_copy` / `rgc.ll_arraycopy` `copy_struct_item`).
 #[test]
 fn trait_clone_of_copy_struct_vec_is_list_builtin() {
     let vec_ty = vec_of(copy_struct_ty());
@@ -16531,7 +16518,7 @@ fn trait_clone_of_copy_struct_vec_is_list_builtin() {
         super::specialized_trait_clone_list_target(&trait_clone_kind_payload(vec_ty), &llbc)
             .map(|(path, _)| path),
         Some(vec!["list".to_string()]),
-        "Vec of an immutable Copy instance is ll_copy"
+        "Vec of a named one-word Copy struct is ll_copy"
     );
     assert_list_copies(&ops, 1, "Vec<CopyStruct>");
     assert_no_clone_leaf(&ops, "Vec<CopyStruct>");
@@ -16555,9 +16542,9 @@ fn trait_clone_of_copy_struct_vec_pair_is_list_and_tuple() {
     assert_tuple_ctor(&ops, "(Vec<CopyStruct>, isize)");
 }
 
-/// The same `CopyStruct` with a field write in some body stays residual.
+/// A field write of the item ADT does not block the Int Vec copy.
 #[test]
-fn trait_clone_of_field_written_copy_struct_vec_stays_residual() {
+fn trait_clone_of_field_written_one_word_copy_struct_vec_is_list_builtin() {
     let vec_ty = vec_of(copy_struct_ty());
     let llbc = trait_clone_call_fixture_full(
         "clone_written_copy_struct_vec",
@@ -16570,22 +16557,19 @@ fn trait_clone_of_field_written_copy_struct_vec_stays_residual() {
     let graph = crate::test_support::lower_function(&llbc, "clone_written_copy_struct_vec")
         .expect("lower trait clone");
     let ops = graph_ops(&graph);
-    assert!(
+    assert_eq!(
         super::specialized_trait_clone_list_target(&trait_clone_kind_payload(vec_ty), &llbc)
-            .is_none(),
-        "Vec of a field-written Copy instance is not ll_copy"
+            .map(|(path, _)| path),
+        Some(vec!["list".to_string()]),
+        "field write of a one-word Copy struct is not a clone proof"
     );
-    assert!(
-        call_leafs(&ops).iter().any(|leaf| *leaf == "clone"),
-        "field-written CopyStruct vec must stay residual; ops={ops:?}"
-    );
-    assert_list_copies(&ops, 0, "field-written CopyStruct vec");
+    assert_list_copies(&ops, 1, "field-written CopyStruct vec");
+    assert_no_clone_leaf(&ops, "field-written CopyStruct vec");
 }
 
-/// An Opaque `&mut CopyStruct` callee with no body may write fields
-/// (`mem::replace` inside `take`). `ll_copy` would alias those writes.
+/// An opaque `fn(&mut CopyStruct)` elsewhere is not a clone proof.
 #[test]
-fn trait_clone_of_copy_struct_vec_stays_residual_when_opaque_mut_callee() {
+fn trait_clone_of_one_word_copy_struct_vec_is_list_builtin_with_opaque_mut_callee() {
     let vec_ty = vec_of(copy_struct_ty());
     let llbc = trait_clone_call_fixture_full(
         "clone_opaque_mut_copy_struct_vec",
@@ -16598,16 +16582,14 @@ fn trait_clone_of_copy_struct_vec_stays_residual_when_opaque_mut_callee() {
     let graph = crate::test_support::lower_function(&llbc, "clone_opaque_mut_copy_struct_vec")
         .expect("lower trait clone");
     let ops = graph_ops(&graph);
-    assert!(
+    assert_eq!(
         super::specialized_trait_clone_list_target(&trait_clone_kind_payload(vec_ty), &llbc)
-            .is_none(),
-        "Vec of a Copy instance passed as &mut to an Opaque callee is not ll_copy"
+            .map(|(path, _)| path),
+        Some(vec!["list".to_string()]),
+        "opaque &mut callee is not a clone proof"
     );
-    assert!(
-        call_leafs(&ops).iter().any(|leaf| *leaf == "clone"),
-        "opaque-mut CopyStruct vec must stay residual; ops={ops:?}"
-    );
-    assert_list_copies(&ops, 0, "opaque-mut CopyStruct vec");
+    assert_list_copies(&ops, 1, "opaque-mut CopyStruct vec");
+    assert_no_clone_leaf(&ops, "opaque-mut CopyStruct vec");
 }
 
 /// `from_mut` takes `&mut T` and only converts the pointer.
@@ -16629,7 +16611,7 @@ fn trait_clone_of_copy_struct_vec_is_list_builtin_with_from_mut() {
         super::specialized_trait_clone_list_target(&trait_clone_kind_payload(vec_ty), &llbc)
             .map(|(path, _)| path),
         Some(vec!["list".to_string()]),
-        "Vec of a Copy instance only borrowed by from_mut is ll_copy"
+        "Vec of a one-word Copy struct is ll_copy with from_mut in the artefact"
     );
     assert_list_copies(&ops, 1, "from_mut CopyStruct vec");
     assert_no_clone_leaf(&ops, "from_mut CopyStruct vec");
@@ -68240,9 +68222,11 @@ fn index_mut_slot_write_is_item_store(ops: &[&SpaceOperation]) -> bool {
     })
 }
 
-/// `(*p) = v` after `index_mut` is a slot store (`ll_setitem_fast`) when
-/// the element is addressable. A Copy instance item that is not yet
-/// addressable declines rather than field-writing the old instance.
+/// `(*p) = v` after `index_mut` is a slot store (`ll_setitem_fast` /
+/// Int `ll_vec_setitem_fast_i`) when the element is addressable. A
+/// Copy instance item that is not yet addressable declines rather than
+/// field-writing the old instance. Step 2 wrap/unwrap is not required
+/// for this pin: decline and an Int slot store are both accepted.
 fn assert_index_mut_slot_write_is_item_store(
     result: Result<FunctionGraph, super::LowerError>,
     what: &str,
@@ -68253,7 +68237,7 @@ fn assert_index_mut_slot_write_is_item_store(
             let ops = graph_ops(&graph);
             assert!(
                 index_mut_slot_write_is_item_store(&ops),
-                "{what}: IndexMut slot write must store the item pointer; ops={ops:?}"
+                "{what}: IndexMut slot write must store the item word or pointer; ops={ops:?}"
             );
             if forbid_field_writes {
                 let field_writes: Vec<&str> = ops
@@ -68285,16 +68269,16 @@ fn assert_index_mut_slot_write_is_item_store(
         Err(super::LowerError::Unsupported(msg)) => {
             assert!(
                 msg.contains("deref store is not a field, array element, or raw word"),
-                "{what}: IndexMut slot write must store the item pointer or decline; {msg}"
+                "{what}: IndexMut slot write must store the Int/item word or decline; {msg}"
             );
         }
         Err(err) => panic!("{what}: {err:?}"),
     }
 }
 
-/// `storage[i] = v` through `Vec::index_mut` stores a new item pointer
-/// (`rlist.py` `ll_setitem_fast` / `ll_vec_setitem_fast`). It does not
-/// field-write the instance the old slot pointed at.
+/// `storage[i] = v` through `Vec::index_mut` stores a new item
+/// (`rlist.py` `ll_setitem_fast` / Int `ll_vec_setitem_fast_i`) or
+/// declines. It does not field-write the instance the old slot pointed at.
 #[test]
 fn vec_index_mut_slot_write_of_copy_struct_is_item_store() {
     let (llbc, _adt, _vec_ty) = copy_struct_index_mut_slot_write_fixture();
@@ -68306,8 +68290,9 @@ fn vec_index_mut_slot_write_of_copy_struct_is_item_store() {
 }
 
 /// `engine::<Impl>::set` is `marks[i] = Optioned::some(x)`: IndexMut then
-/// `*p = v`. The front stores a new item (`rlist.py` `ll_setitem_fast`)
-/// or declines; it does not field-write the instance.
+/// `*p = v`. The front stores a new item (`rlist.py` `ll_setitem_fast` /
+/// Int `ll_vec_setitem_fast_i`) or declines; it does not field-write the
+/// instance. Element wrap/unwrap is step 2.
 #[test]
 fn engine_set_index_mut_slot_write_is_item_store() {
     let Some(llbc) = crate::test_support::load_ullbc_if_present(
