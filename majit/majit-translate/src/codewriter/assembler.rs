@@ -2330,7 +2330,14 @@ impl AssemblerEncode for Assembler {
                 let is_gc = kc == 'r';
                 state.code.push(reg);
                 argcodes.push(kc);
-                let descr_idx = self.emit_ready_descr(fielddescrof(field, ty, callcontrol, is_gc));
+                let descr = fielddescrof(field, ty, callcontrol, is_gc);
+                panic_if_whole_value_struct_field_op(
+                    field,
+                    &descr,
+                    callcontrol,
+                    self.current_graph_name.as_deref(),
+                );
+                let descr_idx = self.emit_ready_descr(descr);
                 state.code.push((descr_idx & 0xFF) as u8);
                 state.code.push((descr_idx >> 8) as u8);
                 argcodes.push('d');
@@ -2868,7 +2875,14 @@ impl AssemblerEncode for Assembler {
                 }
                 let mut owned_field = None;
                 let field = field_noted_for_interior(field, base, callcontrol, &mut owned_field);
-                let descr_idx = self.emit_ready_descr(fielddescrof(field, ty, callcontrol, is_gc));
+                let descr = fielddescrof(field, ty, callcontrol, is_gc);
+                panic_if_whole_value_struct_field_op(
+                    field,
+                    &descr,
+                    callcontrol,
+                    self.current_graph_name.as_deref(),
+                );
+                let descr_idx = self.emit_ready_descr(descr);
                 state.code.push((descr_idx & 0xFF) as u8);
                 state.code.push((descr_idx >> 8) as u8);
                 argcodes.push('d');
@@ -7600,23 +7614,48 @@ fn field_noted_for_interior<'a>(
     }
 }
 
+/// `history.py` `getkind` has no Struct result, so a whole-value
+/// getfield/setfield of `two_word_fat_struct` is not a jitcode op.
+/// Descriptor construction itself succeeds (`descr.py` `get_field_descr`).
+/// A nested two-word STRUCT that is not fat-pointer storage
+/// (`StringCursor`) is not this backstop.
+fn panic_if_whole_value_struct_field_op(
+    field: &crate::model::FieldDescriptor,
+    descr: &crate::jitcode::BhDescr,
+    callcontrol: Option<&CallControl>,
+    graph_name: Option<&str>,
+) {
+    if field.vec_part.is_some() {
+        return;
+    }
+    if !callcontrol.is_some_and(|cc| cc.field_is_two_word_fat_storage(field)) {
+        return;
+    }
+    let crate::jitcode::BhDescr::Field {
+        field_size,
+        field_flag,
+        ..
+    } = descr
+    else {
+        return;
+    };
+    if *field_flag == majit_ir::descr::ArrayFlag::Struct
+        && *field_size == 2 * crate::layout::target_word_size()
+    {
+        panic!(
+            "getkind: type Struct not supported as concretetype (history.py:70); \
+             two-word fat field '{}' is FatData/FatLen, not one value — graph {:?}",
+            field.name, graph_name
+        );
+    }
+}
+
 pub(crate) fn fielddescrof(
     field: &crate::model::FieldDescriptor,
     ty: &crate::model::ValueType,
     callcontrol: Option<&CallControl>,
     is_gc: bool,
 ) -> crate::jitcode::BhDescr {
-    // `history.py` `getkind` raises `NotImplementedError` for a Struct
-    // RESULT, so `jtransform.py` `rewrite_op_getfield` never emits a
-    // whole-value getfield of `two_word_fat_struct`. An F1 field with
-    // `vec_part == None` would mint FLAG_STRUCT of two words.
-    if field.vec_part.is_none() && callcontrol.is_some_and(|cc| cc.field_is_f1_fat_storage(field)) {
-        panic!(
-            "getkind: type Struct not supported as concretetype (history.py:70); \
-             two-word fat field '{}' is FatData/FatLen, not one value",
-            field.name
-        );
-    }
     if let (Some(cc), Some(owner), Some(part)) =
         (callcontrol, field.owner_root.as_deref(), field.vec_part)
         && let Some(native) = cc.native_vec_field_layout(owner, &field.name)
@@ -7872,6 +7911,11 @@ pub(crate) fn fielddescrof(
             &mut is_field_signed,
         );
     }
+
+    // Two-word FLAG_STRUCT descriptors are valid (`descr.py`
+    // `get_field_descr` / `get_type_flag`). A whole-value getfield /
+    // setfield of that descr is refused at op emission
+    // (`history.py` `getkind` has no Struct result).
 
     // Outside every `parent` check above, deliberately. This is the only census
     // that fires when the mint never had a usable parent at all — the case where
@@ -10224,24 +10268,19 @@ mod tests {
         );
     }
 
-    /// `history.py` `getkind` has no kind for a Struct RESULT, so a
-    /// whole-value F1 field (`vec_part == None`) is not a jitcode op.
-    #[test]
-    #[should_panic(expected = "getkind")]
-    fn fielddescrof_rejects_whole_value_f1_fat_field() {
+    fn two_word_fat_struct_callcontrol(
+        owner: &str,
+        owner_id: majit_ir::descr::StructId,
+        field_name: &str,
+    ) -> crate::call::CallControl {
         use crate::call::{CallControl, StructFieldLayout, StructLayout};
-        use crate::model::FieldDescriptor;
 
-        let owner = "f1_getkind::Holder";
-        let owner_id = majit_ir::descr::StructId::from_canonical(owner);
-        let _registry =
-            register_struct_ids_serialized(HashMap::from([(owner.to_string(), Some(owner_id))]));
         let word = crate::layout::target_word_size();
         let mut cc = CallControl::new();
         let mut struct_fields = crate::front::StructFieldRegistry::default();
         struct_fields.fields.insert(
             owner.to_string(),
-            vec![("key".to_string(), "&[u8]".to_string())],
+            vec![(field_name.to_string(), "&[u8]".to_string())],
         );
         cc.set_struct_fields(struct_fields);
         cc.set_struct_layout(
@@ -10252,7 +10291,7 @@ mod tests {
                 gckind: crate::translator::rtyper::lltypesystem::lltype::GcKind::Gc,
                 repr_transparent: false,
                 fields: vec![StructFieldLayout {
-                    name: "key".into(),
+                    name: field_name.into(),
                     offset: 0,
                     size: 2 * word,
                     flag: majit_ir::descr::ArrayFlag::Struct,
@@ -10264,8 +10303,137 @@ mod tests {
                 ll_struct_by_args: std::cell::RefCell::new(std::collections::HashMap::new()),
             },
         );
+        cc
+    }
+
+    /// `descr.py` `get_field_descr` accepts a two-word FLAG_STRUCT field.
+    #[test]
+    fn fielddescrof_accepts_two_word_fat_struct_descriptor() {
+        use crate::model::FieldDescriptor;
+
+        let owner = "f1_getkind::Holder";
+        let owner_id = majit_ir::descr::StructId::from_canonical(owner);
+        let _registry =
+            register_struct_ids_serialized(HashMap::from([(owner.to_string(), Some(owner_id))]));
+        let cc = two_word_fat_struct_callcontrol(owner, owner_id, "key");
         let field = FieldDescriptor::new("key", Some(owner.into())).with_owner_id(Some(owner_id));
-        let _ = fielddescrof(&field, &crate::model::ValueType::Int, Some(&cc), true);
+        let descr = fielddescrof(&field, &crate::model::ValueType::Int, Some(&cc), true);
+        match descr {
+            crate::jitcode::BhDescr::Field {
+                field_size,
+                field_flag,
+                ..
+            } => {
+                assert_eq!(field_flag, majit_ir::descr::ArrayFlag::Struct);
+                assert_eq!(field_size, 2 * crate::layout::target_word_size());
+            }
+            other => panic!("expected Field descr, got {other:?}"),
+        }
+    }
+
+    /// A whole-value getfield of that descr is not a jitcode op
+    /// (`history.py` `getkind`).
+    #[test]
+    #[should_panic(expected = "getkind")]
+    fn assembler_whole_value_two_word_fat_struct_field_op_panics() {
+        use crate::flatten::flatten_graph;
+        use crate::jtransform::{GraphTransformConfig, Transformer};
+        use crate::model::{FieldDescriptor, FunctionGraph, OpKind, ValueType};
+
+        let owner = "f1_getkind::Holder";
+        let owner_id = majit_ir::descr::StructId::from_canonical(owner);
+        let _registry =
+            register_struct_ids_serialized(HashMap::from([(owner.to_string(), Some(owner_id))]));
+        let mut cc = two_word_fat_struct_callcontrol(owner, owner_id, "key");
+        let mut graph = FunctionGraph::new("read_fat");
+        let base_var = push_input_var(&mut graph, "holder", ValueType::Ref(None));
+        let field = FieldDescriptor::new("key", Some(owner.into())).with_owner_id(Some(owner_id));
+        let result_var = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::FieldRead {
+                    base: base_var.clone(),
+                    field,
+                    ty: ValueType::Int,
+                    pure: false,
+                },
+                true,
+            )
+            .unwrap();
+        graph.set_return(graph.startblock, Some(result_var.clone()));
+
+        let config = GraphTransformConfig::default();
+        let rewritten = {
+            let mut transformer = Transformer::new(&config).with_callcontrol(&mut cc);
+            transformer.transform(&graph).graph
+        };
+        FunctionGraph::set_concretetype_of_inline(&base_var, crate::model::ConcreteType::GcRef);
+        FunctionGraph::set_concretetype_of_inline(&result_var, crate::model::ConcreteType::Signed);
+        let mut rewritten = rewritten;
+        regalloc::augment_canonical_exceptblock_on_graph(&mut rewritten);
+        let mut regallocs = regalloc::perform_all_register_allocations(&rewritten);
+        let flat = flatten_graph(&rewritten, &mut regallocs);
+        let mut asm = Assembler::new();
+        let _ = asm.assemble_with_callcontrol(flat, &regallocs, Some(&cc));
+    }
+
+    fn fielddescrof_one_word_owner(owner: &str, field_name: &str, field_ty: &str) {
+        use crate::call::{CallControl, StructFieldLayout, StructLayout};
+        use crate::model::FieldDescriptor;
+        use crate::test_support::register_struct_ids_serialized;
+
+        let owner_id = majit_ir::descr::StructId::from_canonical(owner);
+        let _registry =
+            register_struct_ids_serialized(HashMap::from([(owner.to_string(), Some(owner_id))]));
+        let word = crate::layout::target_word_size();
+        let mut cc = CallControl::new();
+        let mut struct_fields = crate::front::StructFieldRegistry::default();
+        struct_fields.fields.insert(
+            owner.to_string(),
+            vec![(field_name.to_string(), field_ty.to_string())],
+        );
+        cc.set_struct_fields(struct_fields);
+        cc.set_struct_layout(
+            owner_id,
+            StructLayout {
+                size: word,
+                align: word,
+                gckind: crate::translator::rtyper::lltypesystem::lltype::GcKind::Gc,
+                repr_transparent: false,
+                fields: vec![StructFieldLayout {
+                    name: field_name.into(),
+                    offset: 0,
+                    size: word,
+                    flag: majit_ir::descr::ArrayFlag::Pointer,
+                    field_type: majit_ir::value::Type::Ref,
+                    rank: None,
+                }],
+                host: None,
+                ll_struct: std::cell::RefCell::new(None),
+                ll_struct_by_args: std::cell::RefCell::new(std::collections::HashMap::new()),
+            },
+        );
+        let field =
+            FieldDescriptor::new(field_name, Some(owner.into())).with_owner_id(Some(owner_id));
+        let _ = fielddescrof(&field, &crate::model::ValueType::Ref(None), Some(&cc), true);
+    }
+
+    /// Unqualified `Option<&str>` is one `Ptr(STR)` word. The resolved
+    /// descr is FLAG_POINTER of one word, so a whole-value op is valid.
+    #[test]
+    fn fielddescrof_accepts_whole_value_option_str_field() {
+        fielddescrof_one_word_owner("f1_getkind::OptionStr", "docstring", "Option<&str>");
+        fielddescrof_one_word_owner(
+            "f1_getkind::OptionStrQualified",
+            "docstring",
+            "core::option::Option<&'static str>",
+        );
+    }
+
+    /// An object-slice GcArray field is one pointer word.
+    #[test]
+    fn fielddescrof_accepts_whole_value_object_slice_field() {
+        fielddescrof_one_word_owner("f1_getkind::ObjSlice", "items", "&[PyObjectRef]");
     }
 
     /// `get_field_descr` raises when `getattr(STRUCT, fieldname)` misses.

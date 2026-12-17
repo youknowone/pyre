@@ -752,6 +752,12 @@ pub(in crate::front::mir) fn emit_aggregate_ctor_with_pairs(
                 continue;
             }
             if field.stores_ptr_len_pair() {
+                let data = crate::model::LinkArg::Value(value.clone());
+                let len = f1_len_or_null(
+                    graph,
+                    &data,
+                    Some(crate::model::LinkArg::Value(len.clone())),
+                )?;
                 ctor_emit_fat_pair_field(
                     graph,
                     block,
@@ -759,7 +765,7 @@ pub(in crate::front::mir) fn emit_aggregate_ctor_with_pairs(
                     field,
                     res.clone(),
                     value.clone(),
-                    crate::model::LinkArg::Value(len.clone()),
+                    len,
                 );
                 continue;
             }
@@ -781,15 +787,14 @@ pub(in crate::front::mir) fn emit_aggregate_ctor_with_pairs(
             continue;
         }
         if field.stores_ptr_len_pair() {
-            ctor_emit_fat_pair_field(
-                graph,
-                block,
-                ctor,
-                field,
-                res.clone(),
-                value.clone(),
-                zero_len_link_arg(),
-            );
+            let data = crate::model::LinkArg::Value(value.clone());
+            let len = f1_len_or_null(graph, &data, None).map_err(|err| {
+                LowerError::Unsupported(format!(
+                    "{err}; ctor {} field={} window={} pair_slice={} fat_struct={}",
+                    ctor.result_owner, field.name, field.window, field.pair_slice, field.fat_struct
+                ))
+            })?;
+            ctor_emit_fat_pair_field(graph, block, ctor, field, res.clone(), value.clone(), len);
             continue;
         }
         let (value, ty) = ctor_ccharp_field_store(graph, block, ctor, field, value)?;
@@ -893,15 +898,14 @@ pub(in crate::front::mir) fn emit_aggregate_ctor(
             continue;
         }
         if field.stores_ptr_len_pair() {
-            ctor_emit_fat_pair_field(
-                graph,
-                block,
-                ctor,
-                field,
-                res.clone(),
-                value.clone(),
-                zero_len_link_arg(),
-            );
+            let data = crate::model::LinkArg::Value(value.clone());
+            let len = f1_len_or_null(graph, &data, None).map_err(|err| {
+                LowerError::Unsupported(format!(
+                    "{err}; ctor {} field={} window={} pair_slice={} fat_struct={}",
+                    ctor.result_owner, field.name, field.window, field.pair_slice, field.fat_struct
+                ))
+            })?;
+            ctor_emit_fat_pair_field(graph, block, ctor, field, res.clone(), value.clone(), len);
             continue;
         }
         let (value, ty) = ctor_ccharp_field_store(graph, block, ctor, field, value)?;
@@ -984,6 +988,35 @@ pub(in crate::front::mir) fn zero_len_link_arg() -> crate::model::LinkArg {
     ))
 }
 
+/// Length of an F1 field write. Use `supplied` when the producer carried
+/// both words (`rtuple.py` `TupleRepr.newtuple` / `rclass.py`
+/// `InstanceRepr.setfield`). Zero only when the data operand is the
+/// null/empty value. Otherwise fail rather than invent a length.
+pub(crate) fn f1_len_or_null(
+    graph: &FunctionGraph,
+    data: &crate::model::LinkArg,
+    supplied: Option<crate::model::LinkArg>,
+) -> Result<crate::model::LinkArg, LowerError> {
+    if let Some(len) = supplied {
+        return Ok(len);
+    }
+    if operand_is_null_word(graph, data) {
+        return Ok(zero_len_link_arg());
+    }
+    Err(LowerError::Unsupported(
+        "F1 field write missing length of a nonempty fat pointer \
+         (rtuple.py TupleRepr.newtuple / rclass.py InstanceRepr.setfield)"
+            .to_string(),
+    ))
+}
+
+pub(crate) fn operand_is_null_word(graph: &FunctionGraph, value: &crate::model::LinkArg) -> bool {
+    match value {
+        crate::model::LinkArg::Const(_) => link_arg_is_zero_word(value),
+        crate::model::LinkArg::Value(var) => var_is_zero_word(graph, var),
+    }
+}
+
 /// FatData of a Ref-kind F1 field (`Option<&str>`) is a pointer. A
 /// ConstInt 0 operand is the null word (`ConstNone`), not an int-bank
 /// store the optimizer would forward onto `GetfieldGcR`.
@@ -1008,7 +1041,7 @@ fn fat_data_store_arg(
     }
 }
 
-fn var_is_zero_word(graph: &FunctionGraph, var: &Variable) -> bool {
+pub(crate) fn var_is_zero_word(graph: &FunctionGraph, var: &Variable) -> bool {
     let var = peel_copy_var(graph, var);
     graph
         .blocks
@@ -1055,14 +1088,7 @@ fn ctor_emit_fat_pair_field(
     if field.window {
         field_desc = field_desc.with_owner_declared_gc(Some(false));
     }
-    let data_ty = if field.window {
-        ValueType::Unsigned
-    } else {
-        fat_part_value_type(
-            crate::model::VecFieldPart::FatData,
-            field_desc.owner_declared_gc,
-        )
-    };
+    let data_ty = f1_stored_data_value_type();
     // Window and F1 `two_word_fat_struct` length live inside the same
     // field (`FatLen`; `rtuple.py` `rtype_getitem` of item1). Harvested
     // pair-slice length is the sibling `{field}.len` row.
@@ -2061,6 +2087,7 @@ fn close_disc_arm(
             &site.result_payload0_ty,
             site.result_tag0_vsid,
             site.result_tag1_vsid,
+            None,
         )?;
     }
     Ok(())
@@ -2164,6 +2191,7 @@ fn anchor_stored_scoped_result(
         &info.payload_ty,
         info.ok_vsid,
         info.err_vsid,
+        None,
     )?;
     Ok(())
 }
