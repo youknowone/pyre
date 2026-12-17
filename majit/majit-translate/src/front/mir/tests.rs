@@ -16178,7 +16178,7 @@ fn trait_clone_of_vec_pair_is_two_list_copies_and_tuple() {
     );
 }
 
-fn marker_copy_trait_decl() -> serde_json::Value {
+pub(in crate::front::mir) fn marker_copy_trait_decl() -> serde_json::Value {
     let span = serde_json::json!({
         "data": {
             "file_id": 0,
@@ -16208,7 +16208,7 @@ fn marker_copy_trait_decl() -> serde_json::Value {
     })
 }
 
-fn copy_impl_json(self_ty: serde_json::Value) -> serde_json::Value {
+pub(in crate::front::mir) fn copy_impl_json(self_ty: serde_json::Value) -> serde_json::Value {
     serde_json::json!({
         "def_id": 2,
         "impl_trait": {
@@ -16261,6 +16261,182 @@ fn lower_trait_clone_ext(
     (llbc, graph)
 }
 
+fn field_write_fun_decl(
+    fn_id: u64,
+    adt_ty: serde_json::Value,
+    field_ty: serde_json::Value,
+) -> serde_json::Value {
+    let unit = unit_ty();
+    interior_fun(
+        fn_id,
+        "write_field",
+        2,
+        vec![adt_ty.clone(), field_ty.clone()],
+        unit.clone(),
+        vec![
+            interior_local(0, None, &unit),
+            interior_local(1, Some("obj"), &adt_ty),
+            interior_local(2, Some("value"), &field_ty),
+        ],
+        vec![interior_bb(
+            vec![interior_assign(
+                interior_local_field(1, &adt_ty, &field_ty, 0),
+                interior_use(interior_place(2, &field_ty)),
+            )],
+            interior_return(),
+        )],
+    )
+}
+
+fn opaque_mut_callee(
+    fn_id: u64,
+    path: &[&str],
+    adt_ty: serde_json::Value,
+    output: serde_json::Value,
+) -> serde_json::Value {
+    let mut_ref = serde_json::json!({"Ref": [null, adt_ty, "Mut"]});
+    interior_opaque(fn_id, path, vec![mut_ref], output)
+}
+
+fn call_opaque_mut_fun_decl(
+    fn_id: u64,
+    callee_id: u64,
+    adt_ty: serde_json::Value,
+    output: serde_json::Value,
+) -> serde_json::Value {
+    let mut_ref = serde_json::json!({"Ref": [null, adt_ty.clone(), "Mut"]});
+    interior_fun(
+        fn_id,
+        "call_opaque_mut",
+        1,
+        vec![adt_ty.clone()],
+        output.clone(),
+        vec![
+            interior_local(0, None, &output),
+            interior_local(1, Some("obj"), &adt_ty),
+            interior_local(2, Some("slot"), &mut_ref),
+        ],
+        vec![
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(2, &mut_ref),
+                    interior_mut_ref_rvalue(interior_place(1, &adt_ty)),
+                )],
+                interior_call(
+                    callee_id,
+                    vec![interior_copy(interior_place(2, &mut_ref))],
+                    interior_place(0, &output),
+                    2,
+                    1,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(vec![], interior_return()),
+        ],
+    )
+}
+
+/// Opaque `&mut T` callee with no unstructured body, plus a caller that
+/// passes that borrow. Harvest treats `T` as field-written.
+pub(in crate::front::mir) fn opaque_mut_take_fun_decls(
+    adt_ty: serde_json::Value,
+) -> Vec<serde_json::Value> {
+    let unit = unit_ty();
+    vec![
+        call_opaque_mut_fun_decl(1, 2, adt_ty.clone(), unit.clone()),
+        opaque_mut_callee(2, &["fixture", "take"], adt_ty, unit),
+    ]
+}
+
+/// `core::ptr::from_mut(&mut T) -> *mut T`: a known non-mutating
+/// intrinsic, so `T` stays immutable for `ll_copy`.
+pub(in crate::front::mir) fn opaque_from_mut_fun_decls(
+    adt_ty: serde_json::Value,
+) -> Vec<serde_json::Value> {
+    let raw_mut = serde_json::json!({"RawPtr": [adt_ty.clone(), "Mut"]});
+    vec![
+        call_opaque_mut_fun_decl(1, 2, adt_ty.clone(), raw_mut.clone()),
+        opaque_mut_callee(2, &["core", "ptr", "from_mut"], adt_ty, raw_mut),
+    ]
+}
+
+fn copy_struct_ty() -> serde_json::Value {
+    named_adt(1, vec![usize_ty()])
+}
+
+fn copy_struct_decls() -> Vec<serde_json::Value> {
+    vec![
+        type_decl_struct(0, &["alloc", "vec", "Vec"], vec![]),
+        type_decl_struct(
+            1,
+            &["fixture", "CopyStruct"],
+            vec![struct_field_json("value", usize_ty())],
+        ),
+    ]
+}
+
+/// `storage[i] = v` through `Vec::index_mut` then `*slot = value`.
+pub(in crate::front::mir) fn copy_struct_index_mut_slot_write_fixture()
+-> (Llbc, serde_json::Value, serde_json::Value) {
+    let usize_ty = usize_ty();
+    let adt = copy_struct_ty();
+    let vec_ty = vec_of(adt.clone());
+    let vec_ref = serde_json::json!({"Ref": [null, vec_ty.clone(), "Mut"]});
+    let elem_ref = serde_json::json!({"Ref": [null, adt.clone(), "Mut"]});
+    let caller = interior_caller(
+        "write_copy_struct_slot",
+        3,
+        vec![vec_ref.clone(), usize_ty.clone(), adt.clone()],
+        adt.clone(),
+        vec![
+            interior_local(0, None, &adt),
+            interior_local(1, Some("storage"), &vec_ref),
+            interior_local(2, Some("i"), &usize_ty),
+            interior_local(3, Some("value"), &adt),
+            interior_local(4, Some("slot"), &elem_ref),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call_with_types(
+                    1,
+                    vec![
+                        interior_copy(interior_place(1, &vec_ref)),
+                        interior_copy(interior_place(2, &usize_ty)),
+                    ],
+                    interior_place(4, &elem_ref),
+                    2,
+                    1,
+                    vec![adt.clone(), usize_ty.clone()],
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![
+                    interior_assign(
+                        interior_deref(4, &elem_ref, &adt),
+                        interior_use(interior_place(3, &adt)),
+                    ),
+                    interior_assign(
+                        interior_place(0, &adt),
+                        interior_use(interior_place(3, &adt)),
+                    ),
+                ],
+                interior_return(),
+            ),
+        ],
+    );
+    let index_mut = interior_index_mut_opaque(1, &vec_ty, &vec_ref, &usize_ty, &elem_ref);
+    let llbc = llbc_with_types_traits(
+        "fixture",
+        copy_struct_decls(),
+        vec![caller, index_mut],
+        vec![marker_copy_trait_decl()],
+        vec![copy_impl_json(named_adt(1, vec![]))],
+    );
+    (llbc, adt, vec_ty)
+}
+
 fn assert_no_clone_leaf(ops: &[&SpaceOperation], what: &str) {
     assert!(
         !call_leafs(ops).iter().any(|leaf| *leaf == "clone"),
@@ -16290,9 +16466,9 @@ fn assert_tuple_ctor(ops: &[&SpaceOperation], what: &str) {
 }
 
 /// `(Vec<Wrap<usize>>, isize)` where `Wrap<T>` is a named one-field `Copy`
-/// struct. The element is a `GcStruct` pointer (`getinstancerepr` /
-/// `externalvsinternal`), so `ll_copy` would alias and the tuple stays
-/// the residual `Clone::clone`.
+/// struct. A body assigns through `Wrap.value`, so the instance is
+/// mutated in place (`classdesc.py` `_immutable_fields_`). `ll_copy`
+/// would alias those writes and the tuple stays the residual `Clone::clone`.
 #[test]
 fn trait_clone_of_copy_scalar_wrap_vec_pair_stays_residual() {
     let wrap = named_adt(1, vec![usize_ty()]);
@@ -16306,17 +16482,21 @@ fn trait_clone_of_copy_scalar_wrap_vec_pair_stays_residual() {
             vec![struct_field_json("value", typevar_field_ty())],
         ),
     ];
-    let (llbc, graph) = lower_trait_clone_ext(
+    let llbc = trait_clone_call_fixture_full(
         "clone_wrap_vec_pair",
         tuple,
         decls,
-        Some(named_adt(1, vec![])),
+        vec![marker_copy_trait_decl()],
+        vec![copy_impl_json(named_adt(1, vec![]))],
+        vec![field_write_fun_decl(1, wrap, usize_ty())],
     );
+    let graph = crate::test_support::lower_function(&llbc, "clone_wrap_vec_pair")
+        .expect("lower trait clone");
     let ops = graph_ops(&graph);
     assert!(
         super::specialized_trait_clone_list_target(&trait_clone_kind_payload(vec_ty), &llbc)
             .is_none(),
-        "Vec of a named Copy wrapper is an instance pointer, not ll_copy"
+        "Vec of a field-written Copy wrapper is an instance pointer, not ll_copy"
     );
     assert!(
         call_leafs(&ops).iter().any(|leaf| *leaf == "clone"),
@@ -16333,6 +16513,126 @@ fn trait_clone_of_copy_scalar_wrap_vec_pair_stays_residual() {
         )),
         "named Copy wrapper vec pair must not build a tuple; ops={ops:?}"
     );
+}
+
+/// `Vec<CopyStruct { value: usize }>` whose instance fields are never
+/// written. `rlist.py` `ll_copy` copies the pointers.
+#[test]
+fn trait_clone_of_copy_struct_vec_is_list_builtin() {
+    let vec_ty = vec_of(copy_struct_ty());
+    let (llbc, graph) = lower_trait_clone_ext(
+        "clone_copy_struct_vec",
+        vec_ty.clone(),
+        copy_struct_decls(),
+        Some(named_adt(1, vec![])),
+    );
+    let ops = graph_ops(&graph);
+    assert_eq!(
+        super::specialized_trait_clone_list_target(&trait_clone_kind_payload(vec_ty), &llbc)
+            .map(|(path, _)| path),
+        Some(vec!["list".to_string()]),
+        "Vec of an immutable Copy instance is ll_copy"
+    );
+    assert_list_copies(&ops, 1, "Vec<CopyStruct>");
+    assert_no_clone_leaf(&ops, "Vec<CopyStruct>");
+}
+
+/// `(Vec<CopyStruct>, isize)` BuiltinOrAuto clone: one list copy and a
+/// tuple constructor, no residual `Clone::clone`.
+#[test]
+fn trait_clone_of_copy_struct_vec_pair_is_list_and_tuple() {
+    let vec_ty = vec_of(copy_struct_ty());
+    let tuple = tuple_ty(vec![vec_ty, isize_ty()]);
+    let (_llbc, graph) = lower_trait_clone_ext(
+        "clone_copy_struct_vec_pair",
+        tuple,
+        copy_struct_decls(),
+        Some(named_adt(1, vec![])),
+    );
+    let ops = graph_ops(&graph);
+    assert_list_copies(&ops, 1, "(Vec<CopyStruct>, isize)");
+    assert_no_clone_leaf(&ops, "(Vec<CopyStruct>, isize)");
+    assert_tuple_ctor(&ops, "(Vec<CopyStruct>, isize)");
+}
+
+/// The same `CopyStruct` with a field write in some body stays residual.
+#[test]
+fn trait_clone_of_field_written_copy_struct_vec_stays_residual() {
+    let vec_ty = vec_of(copy_struct_ty());
+    let llbc = trait_clone_call_fixture_full(
+        "clone_written_copy_struct_vec",
+        vec_ty.clone(),
+        copy_struct_decls(),
+        vec![marker_copy_trait_decl()],
+        vec![copy_impl_json(named_adt(1, vec![]))],
+        vec![field_write_fun_decl(1, copy_struct_ty(), usize_ty())],
+    );
+    let graph = crate::test_support::lower_function(&llbc, "clone_written_copy_struct_vec")
+        .expect("lower trait clone");
+    let ops = graph_ops(&graph);
+    assert!(
+        super::specialized_trait_clone_list_target(&trait_clone_kind_payload(vec_ty), &llbc)
+            .is_none(),
+        "Vec of a field-written Copy instance is not ll_copy"
+    );
+    assert!(
+        call_leafs(&ops).iter().any(|leaf| *leaf == "clone"),
+        "field-written CopyStruct vec must stay residual; ops={ops:?}"
+    );
+    assert_list_copies(&ops, 0, "field-written CopyStruct vec");
+}
+
+/// An Opaque `&mut CopyStruct` callee with no body may write fields
+/// (`mem::replace` inside `take`). `ll_copy` would alias those writes.
+#[test]
+fn trait_clone_of_copy_struct_vec_stays_residual_when_opaque_mut_callee() {
+    let vec_ty = vec_of(copy_struct_ty());
+    let llbc = trait_clone_call_fixture_full(
+        "clone_opaque_mut_copy_struct_vec",
+        vec_ty.clone(),
+        copy_struct_decls(),
+        vec![marker_copy_trait_decl()],
+        vec![copy_impl_json(named_adt(1, vec![]))],
+        opaque_mut_take_fun_decls(copy_struct_ty()),
+    );
+    let graph = crate::test_support::lower_function(&llbc, "clone_opaque_mut_copy_struct_vec")
+        .expect("lower trait clone");
+    let ops = graph_ops(&graph);
+    assert!(
+        super::specialized_trait_clone_list_target(&trait_clone_kind_payload(vec_ty), &llbc)
+            .is_none(),
+        "Vec of a Copy instance passed as &mut to an Opaque callee is not ll_copy"
+    );
+    assert!(
+        call_leafs(&ops).iter().any(|leaf| *leaf == "clone"),
+        "opaque-mut CopyStruct vec must stay residual; ops={ops:?}"
+    );
+    assert_list_copies(&ops, 0, "opaque-mut CopyStruct vec");
+}
+
+/// `from_mut` takes `&mut T` and only converts the pointer.
+#[test]
+fn trait_clone_of_copy_struct_vec_is_list_builtin_with_from_mut() {
+    let vec_ty = vec_of(copy_struct_ty());
+    let llbc = trait_clone_call_fixture_full(
+        "clone_from_mut_copy_struct_vec",
+        vec_ty.clone(),
+        copy_struct_decls(),
+        vec![marker_copy_trait_decl()],
+        vec![copy_impl_json(named_adt(1, vec![]))],
+        opaque_from_mut_fun_decls(copy_struct_ty()),
+    );
+    let graph = crate::test_support::lower_function(&llbc, "clone_from_mut_copy_struct_vec")
+        .expect("lower trait clone");
+    let ops = graph_ops(&graph);
+    assert_eq!(
+        super::specialized_trait_clone_list_target(&trait_clone_kind_payload(vec_ty), &llbc)
+            .map(|(path, _)| path),
+        Some(vec!["list".to_string()]),
+        "Vec of a Copy instance only borrowed by from_mut is ll_copy"
+    );
+    assert_list_copies(&ops, 1, "from_mut CopyStruct vec");
+    assert_no_clone_leaf(&ops, "from_mut CopyStruct vec");
 }
 
 /// The same pair with no `Copy` impl stays the residual `Clone::clone`.
@@ -18061,7 +18361,10 @@ fn pointer_default_is_a_null_constant() {
     );
 }
 
-fn struct_field_json(name: &str, ty: serde_json::Value) -> serde_json::Value {
+pub(in crate::front::mir) fn struct_field_json(
+    name: &str,
+    ty: serde_json::Value,
+) -> serde_json::Value {
     serde_json::json!({
         "name": name,
         "ty": ty,
@@ -67924,6 +68227,135 @@ fn interior_field_write_of_vec_index_mut() {
         !call_leafs(&ops).iter().any(|leaf| leaf == "index_mut"),
         "ops={ops:?}"
     );
+}
+
+fn index_mut_slot_write_is_item_store(ops: &[&SpaceOperation]) -> bool {
+    ops.iter().any(|op| match &op.kind {
+        OpKind::ArrayWrite { .. } => true,
+        OpKind::Call {
+            target: CallTarget::FunctionPath { segments, .. },
+            ..
+        } => segments.iter().any(|seg| seg.contains("setitem")),
+        _ => false,
+    })
+}
+
+/// `(*p) = v` after `index_mut` is a slot store (`ll_setitem_fast`) when
+/// the element is addressable. A Copy instance item that is not yet
+/// addressable declines rather than field-writing the old instance.
+fn assert_index_mut_slot_write_is_item_store(
+    result: Result<FunctionGraph, super::LowerError>,
+    what: &str,
+    forbid_field_writes: bool,
+) {
+    match result {
+        Ok(graph) => {
+            let ops = graph_ops(&graph);
+            assert!(
+                index_mut_slot_write_is_item_store(&ops),
+                "{what}: IndexMut slot write must store the item pointer; ops={ops:?}"
+            );
+            if forbid_field_writes {
+                let field_writes: Vec<&str> = ops
+                    .iter()
+                    .filter_map(|op| match &op.kind {
+                        OpKind::FieldWrite { field, .. } => Some(field.name.as_str()),
+                        OpKind::InteriorFieldWrite { field, .. } => Some(field.name.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                assert!(
+                    field_writes.is_empty(),
+                    "{what}: IndexMut slot write must not field-write the instance; field_writes={field_writes:?} ops={ops:?}"
+                );
+            } else {
+                assert!(
+                    !ops.iter()
+                        .any(|op| matches!(op.kind, OpKind::InteriorFieldWrite { .. })),
+                    "{what}: slot write must not field-write the instance; ops={ops:?}"
+                );
+            }
+            assert!(
+                !call_leafs(&ops)
+                    .iter()
+                    .any(|leaf| *leaf == "index_mut" || *leaf == "__deref_write"),
+                "{what}: ops={ops:?}"
+            );
+        }
+        Err(super::LowerError::Unsupported(msg)) => {
+            assert!(
+                msg.contains("deref store is not a field, array element, or raw word"),
+                "{what}: IndexMut slot write must store the item pointer or decline; {msg}"
+            );
+        }
+        Err(err) => panic!("{what}: {err:?}"),
+    }
+}
+
+/// `storage[i] = v` through `Vec::index_mut` stores a new item pointer
+/// (`rlist.py` `ll_setitem_fast` / `ll_vec_setitem_fast`). It does not
+/// field-write the instance the old slot pointed at.
+#[test]
+fn vec_index_mut_slot_write_of_copy_struct_is_item_store() {
+    let (llbc, _adt, _vec_ty) = copy_struct_index_mut_slot_write_fixture();
+    assert_index_mut_slot_write_is_item_store(
+        crate::test_support::lower_function(&llbc, "write_copy_struct_slot"),
+        "write_copy_struct_slot",
+        true,
+    );
+}
+
+/// `engine::<Impl>::set` is `marks[i] = Optioned::some(x)`: IndexMut then
+/// `*p = v`. The front stores a new item (`rlist.py` `ll_setitem_fast`)
+/// or declines; it does not field-write the instance.
+#[test]
+fn engine_set_index_mut_slot_write_is_item_store() {
+    let Some(llbc) = crate::test_support::load_ullbc_if_present(
+        crate::runtime_names::artifacts::INTERPRETER_ULLBC,
+    ) else {
+        panic!("pyre-interpreter.ullbc is missing; run python3 scripts/extract-llbc.py");
+    };
+    let mut candidates: Vec<_> = llbc
+        .iter_fun_decls()
+        .filter(|fd| {
+            fd.has_unstructured_body()
+                && fd.item_meta.name_path_str() == "rustpython_sre_engine::engine::<Impl>::set"
+        })
+        .collect();
+    if candidates.is_empty() {
+        let nearby: Vec<_> = llbc
+            .iter_fun_decls()
+            .filter(|fd| {
+                let p = fd.item_meta.name_path_str();
+                p.contains("sre_engine") && p.ends_with("::set")
+            })
+            .map(|fd| {
+                format!(
+                    "id={} body={} path={}",
+                    fd.def_id,
+                    fd.has_unstructured_body(),
+                    fd.item_meta.name_path_str()
+                )
+            })
+            .collect();
+        panic!("no rustpython_sre_engine::engine::<Impl>::set body; nearby={nearby:?}");
+    }
+    candidates.sort_by_key(|fd| fd.def_id);
+    let mut seen = 0usize;
+    for fd in &candidates {
+        let name = crate::front::mir::graph_name_of(llbc, fd);
+        assert_index_mut_slot_write_is_item_store(
+            crate::test_support::lower_fun_decl_id_with_static_addrs(
+                llbc,
+                fd.def_id,
+                crate::HostStaticAddrs::default(),
+            ),
+            &format!("{name} def_id={}", fd.def_id),
+            false,
+        );
+        seen += 1;
+    }
+    assert!(seen > 0, "no engine::<Impl>::set body");
 }
 
 fn interior_u8_array16() -> serde_json::Value {
