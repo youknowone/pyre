@@ -4495,6 +4495,11 @@ fn build_jit_trace_fnaddrs() -> (Vec<(&'static str, i64)>, Vec<i64>, Vec<i64>) {
         "pyre_object::try_gc_alloc_young_nonmoving_no_collect_raw",
         pyre_object::gc_hook::try_gc_alloc_young_nonmoving_no_collect_raw,
     );
+    p2!(
+        &mut entries,
+        "pyre_object::gc_storage::malloc_raw_zeroed_unless_gc_failed_bytes",
+        pyre_object::gc_storage::malloc_raw_zeroed_unless_gc_failed_bytes,
+    );
     pa2!(
         &mut entries,
         "pyre_object::gc_hook::try_gc_alloc_collecting_raw",
@@ -9714,6 +9719,26 @@ pub fn jit_static_int_values() -> Vec<(&'static str, i64)> {
         (
             "celldict::MODULE_DICT_STORAGE_SIZE",
             pyre_object::celldict::MODULE_DICT_STORAGE_SIZE as i64,
+        ),
+        (
+            "dictmultiobject::OBJECT_DICT_STORAGE_ALIGN",
+            pyre_object::dictmultiobject::OBJECT_DICT_STORAGE_ALIGN as i64,
+        ),
+        (
+            "dictmultiobject::INT_DICT_STORAGE_ALIGN",
+            pyre_object::dictmultiobject::INT_DICT_STORAGE_ALIGN as i64,
+        ),
+        (
+            "dictmultiobject::BYTES_DICT_STORAGE_ALIGN",
+            pyre_object::dictmultiobject::BYTES_DICT_STORAGE_ALIGN as i64,
+        ),
+        (
+            "identitydict::IDENTITY_DICT_STORAGE_ALIGN",
+            pyre_object::identitydict::IDENTITY_DICT_STORAGE_ALIGN as i64,
+        ),
+        (
+            "celldict::MODULE_DICT_STORAGE_ALIGN",
+            pyre_object::celldict::MODULE_DICT_STORAGE_ALIGN as i64,
         ),
         (
             "specialisedtupleobject::SPECIALISED_TUPLE_II_OBJECT_SIZE",

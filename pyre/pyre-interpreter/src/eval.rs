@@ -2769,201 +2769,6 @@ macro_rules! reload_resume_args_opt {
     }};
 }
 
-/// Body of [`eval_frame_plain_with_resume`] after the recursion-depth charge.
-///
-/// Expanded in that function so `dispatch_frame` stays an InlineCall of
-/// `eval_frame_plain_with_resume` (`interp_jit.py PyFrame.dispatch` after
-/// `ec.enter`). A helper function is its own graph and hides the rewritten
-/// stub. `'body` lets the jitted arm `restore_recursive_frame` after every
-/// exit, including the raise edge `finally_cleanups_to_returnblock` replays.
-/// The block is unit: it writes `w_exitvalue` / `err`, and the function
-/// builds `Ok`/`Err` after restore (`execute_frame` returns `w_exitvalue`).
-macro_rules! eval_frame_plain_body {
-    ($frame_anchor:expr, $resume:expr, $pins:expr, $w_exitvalue:ident, $err:ident) => {{
-        let frame_anchor = $frame_anchor;
-        let resume = $resume;
-        let pins = $pins;
-        'body: {
-            let frame = unsafe { &mut *frame_anchor.live() };
-            frame.fix_array_ptrs();
-            crate::reload_resume_args!(pins, resume);
-            let ec = crate::call::getexecutioncontext() as *mut crate::PyExecutionContext;
-            if ec.is_null() {
-                crate::reload_resume_args!(pins, resume);
-                let frame = unsafe { &mut *frame_anchor.live() };
-                match prepare_frame_resume_for_dispatch(frame, resume) {
-                    Ok(Some(value)) => {
-                        $w_exitvalue = value;
-                        $err = None;
-                        break 'body;
-                    }
-                    Ok(None) => {}
-                    Err(e) => {
-                        $err = Some(e);
-                        $w_exitvalue = pyre_object::PY_NULL;
-                        break 'body;
-                    }
-                }
-                let frame = unsafe { &mut *frame_anchor.live() };
-                match eval_loop(frame, ec, /* relink */ true) {
-                    Ok(v) => {
-                        $w_exitvalue = v;
-                        $err = None;
-                        break 'body;
-                    }
-                    Err(e) => {
-                        $err = Some(e);
-                        $w_exitvalue = pyre_object::PY_NULL;
-                        break 'body;
-                    }
-                }
-            }
-            let execution_context = unsafe { &mut *ec };
-            // executioncontext.py / threadlocals.py: the current
-            // ExecutionContext is owned by the OS-thread locals and is installed by
-            // thread bootstrap.  Entering an (including inlined) frame must not
-            // replace that thread-owned slot from a frame field; doing so lets a
-            // collapsed/stale translated frame identity poison every subsequent
-            // `space.getexecutioncontext()` lookup.
-            execution_context.enter(frame_anchor.live());
-            crate::reload_resume_args!(pins, resume);
-            let mut got_exception = true;
-            // pyframe.py PyFrame.execute_frame:
-            //   w_exitvalue = space.w_None
-            //   try:
-            //     ec.call_trace(self)
-            //     try:
-            //       w_exitvalue = self.dispatch(...)
-            //     finally:
-            //       ec.return_trace(self, w_exitvalue)
-            //     got_exception = False
-            //   finally:
-            //     ec.leave(self, w_exitvalue, got_exception)
-            //   return w_exitvalue
-            //
-            // call_trace lives in the outer try only — if it raises, neither the
-            // eval body nor return_trace runs, but leave still does (because
-            // enter() already executed). A finally that raises replaces the
-            // prior exception (return_trace overrides dispatch, leave overrides
-            // both).
-            //
-            // The call sits in this graph, not in a residual try-closure:
-            // `find_all_graphs` follows it from `execute_frame` and mints the
-            // Regular `call_trace` jitcode. `dispatch` is a direct call on this
-            // path too (`execute_frame` `w_exitvalue = self.dispatch(...)`);
-            // an inner FnOnce would residualize it as `call_once` and hide the
-            // rewritten stub from looked-inside sites.
-            //
-            // The exit value and the operation error unwinding through both
-            // `finally` clauses (a `finally` hook that raises replaces it). Both
-            // are first assigned after `call_trace` and the dispatch return, so
-            // neither GC local is live across those calls.
-            // `return_trace` / `leave` pin the values that then exist
-            // (`shadowstack.py` `push_roots` / `expand_pop_roots`).
-            // `execute_frame` calls `call_trace` before `resume_execute_frame`.
-            // `w_arg_or_err` is a GC local there. The caller's `ResumeArgPins`
-            // already roots it from `stack_check` through this hook and the resume.
-            let trace = execution_context.call_trace(frame_anchor.live());
-            crate::reload_resume_args!(pins, resume);
-            match trace {
-                Err(e) => {
-                    $w_exitvalue = pyre_object::w_none();
-                    $err = Some(e);
-                }
-                Ok(()) => {
-                    {
-                        let frame = unsafe { &mut *frame_anchor.live() };
-                        crate::reload_resume_args!(pins, resume);
-                        match prepare_frame_resume_for_dispatch(frame, resume) {
-                            Err(e) => {
-                                $w_exitvalue = pyre_object::w_none();
-                                $err = Some(e);
-                            }
-                            Ok(Some(value)) => {
-                                $w_exitvalue = value;
-                                $err = None;
-                            }
-                            Ok(None) => {
-                                let frame = unsafe { &mut *frame_anchor.live() };
-                                match dispatch_frame(frame) {
-                                    Err(e) => {
-                                        $w_exitvalue = pyre_object::w_none();
-                                        $err = Some(e);
-                                    }
-                                    Ok(value) => {
-                                        $w_exitvalue = value;
-                                        $err = None;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    // `return_trace` runs application Python while the exit value
-                    // and the pending error are still owed to `leave`. The hook
-                    // hands the exit value back at its live address.
-                    let roots = pyre_object::gc_roots::push_roots();
-                    let exit_slot = roots.base();
-                    let exit = roots.pin_root($w_exitvalue);
-                    match &mut $err {
-                        Some(err) => {
-                            let err_slot = err.pin(&roots);
-                            let result = execution_context.return_trace(frame_anchor.live(), exit);
-                            $w_exitvalue = roots.get(exit_slot);
-                            err.reload(&roots, err_slot);
-                            match result {
-                                Err(rt_err) => $err = Some(rt_err),
-                                Ok(live) => $w_exitvalue = live,
-                            }
-                        }
-                        None => match execution_context.return_trace(frame_anchor.live(), exit) {
-                            Err(rt_err) => {
-                                $w_exitvalue = roots.get(exit_slot);
-                                $err = Some(rt_err);
-                            }
-                            Ok(live) => $w_exitvalue = live,
-                        },
-                    }
-                    drop(roots);
-                    if $err.is_none() {
-                        got_exception = false;
-                    }
-                }
-            }
-            // `leave` `_trace`s `w_exitvalue` (`executioncontext.py leave`), so
-            // the exit word is pinned on both arms. The pending error is a GC
-            // local re-read by value (`shadowstack.py expand_pop_roots`).
-            // `execute_frame` returns after `leave`. `Ok(live)` writes the
-            // payload only when no error is pending.
-            {
-                let roots = pyre_object::gc_roots::push_roots();
-                let exit_slot = roots.base();
-                let exit = roots.pin_root($w_exitvalue);
-                match &mut $err {
-                    Some(err) => {
-                        let err_slot = err.pin(&roots);
-                        let result =
-                            execution_context.leave(frame_anchor.live(), exit, got_exception);
-                        $w_exitvalue = roots.get(exit_slot);
-                        err.reload(&roots, err_slot);
-                        if let Err(leave_err) = result {
-                            $err = Some(leave_err);
-                        }
-                    }
-                    None => match execution_context.leave(frame_anchor.live(), exit, got_exception)
-                    {
-                        Err(leave_err) => {
-                            $w_exitvalue = roots.get(exit_slot);
-                            $err = Some(leave_err);
-                        }
-                        Ok(live) => $w_exitvalue = live,
-                    },
-                }
-            }
-            break 'body;
-        }
-    }};
-}
-
 pub(crate) fn eval_frame_plain_with_resume(
     frame: &mut PyFrame,
     resume: &mut crate::call::FrameResumeArgs,
@@ -2981,34 +2786,201 @@ pub(crate) fn eval_frame_plain_with_resume(
     // `FrameRoot`, and this interpreter entry does the same with `FrameAnchor`
     // (`shadowstack.py` `push_roots` / `pop_roots`).
     let frame_anchor = FrameAnchor::new(frame);
-    // `we_are_jitted()` folds to `ConstBool(true)` on the lifted graph
-    // (`load_global_value` / `load_attr_cached`), so the native arm is dead
-    // in the JitCode. Native rustc keeps the RAII guard: a raw `*mut PyFrame`
-    // local is not rooted, while a JIT r-register is.
+    // `executioncontext.py ExecutionContext.enter` / `leave` keep the
+    // previous value in a frame-local; no restore record, no stack index.
+    // `FrameAnchor` is identity in the jitcode (`front/frame_anchor.rs`) and
+    // a shadow-stack slot in native rustc, so one body serves both jitted and
+    // native runs without duplicating `return_trace` / `leave` root brackets.
+    let saved_depth = crate::call::recursion_saved_depth();
+    let accounted = crate::call::recursion_accounted_activation();
+    let accounted_anchor = unsafe { FrameAnchor::from_raw(accounted) };
+    crate::call::charge_recursive_frame(frame_anchor.live(), saved_depth, accounted_anchor.live());
     let mut w_exitvalue: PyObjectRef;
     let mut err: Option<crate::PyError>;
-    if majit_metainterp::jit::we_are_jitted() {
-        // `executioncontext.py ExecutionContext.enter` / `leave` keep the
-        // previous value in a frame-local; no restore record, no stack index.
-        let saved_depth = crate::call::recursion_saved_depth();
-        let accounted = crate::call::recursion_accounted_activation();
-        // `we_are_jitted` is also true while blackholing, so this arm
-        // runs as rustc there. A JIT r-register is already a root; a
-        // native `*mut PyFrame` local is not. `FrameAnchor` is identity
-        // in the jitcode (`front/frame_anchor.rs`) and a shadow-stack
-        // slot in rustc, matching `executioncontext.py enter`.
-        let accounted_anchor = unsafe { FrameAnchor::from_raw(accounted) };
-        crate::call::charge_recursive_frame(
-            frame_anchor.live(),
-            saved_depth,
-            accounted_anchor.live(),
-        );
-        eval_frame_plain_body!(&frame_anchor, resume, pins, w_exitvalue, err);
-        crate::call::restore_recursive_frame(saved_depth, accounted_anchor.live());
-    } else {
-        let _recursion_depth = crate::call::enter_recursive_frame(frame_anchor.live());
-        eval_frame_plain_body!(&frame_anchor, resume, pins, w_exitvalue, err);
+    // `'body` ensures `restore_recursive_frame` runs after every exit,
+    // including the raise edge `finally_cleanups_to_returnblock` replays.
+    // `dispatch_frame` stays a direct call here so it remains an InlineCall of
+    // `eval_frame_plain_with_resume` (`interp_jit.py PyFrame.dispatch`).
+    'body: {
+        let frame = unsafe { &mut *frame_anchor.live() };
+        frame.fix_array_ptrs();
+        crate::reload_resume_args!(pins, resume);
+        let ec = crate::call::getexecutioncontext() as *mut crate::PyExecutionContext;
+        if ec.is_null() {
+            crate::reload_resume_args!(pins, resume);
+            let frame = unsafe { &mut *frame_anchor.live() };
+            match prepare_frame_resume_for_dispatch(frame, resume) {
+                Ok(Some(value)) => {
+                    w_exitvalue = value;
+                    err = None;
+                    break 'body;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    err = Some(e);
+                    w_exitvalue = pyre_object::PY_NULL;
+                    break 'body;
+                }
+            }
+            let frame = unsafe { &mut *frame_anchor.live() };
+            match eval_loop(frame, ec, /* relink */ true) {
+                Ok(v) => {
+                    w_exitvalue = v;
+                    err = None;
+                    break 'body;
+                }
+                Err(e) => {
+                    err = Some(e);
+                    w_exitvalue = pyre_object::PY_NULL;
+                    break 'body;
+                }
+            }
+        }
+        let execution_context = unsafe { &mut *ec };
+        // executioncontext.py / threadlocals.py: the current
+        // ExecutionContext is owned by the OS-thread locals and is installed by
+        // thread bootstrap.  Entering an (including inlined) frame must not
+        // replace that thread-owned slot from a frame field; doing so lets a
+        // collapsed/stale translated frame identity poison every subsequent
+        // `space.getexecutioncontext()` lookup.
+        execution_context.enter(frame_anchor.live());
+        crate::reload_resume_args!(pins, resume);
+        let mut got_exception = true;
+        // pyframe.py PyFrame.execute_frame:
+        //   w_exitvalue = space.w_None
+        //   try:
+        //     ec.call_trace(self)
+        //     try:
+        //       w_exitvalue = self.dispatch(...)
+        //     finally:
+        //       ec.return_trace(self, w_exitvalue)
+        //     got_exception = False
+        //   finally:
+        //     ec.leave(self, w_exitvalue, got_exception)
+        //   return w_exitvalue
+        //
+        // call_trace lives in the outer try only — if it raises, neither the
+        // eval body nor return_trace runs, but leave still does (because
+        // enter() already executed). A finally that raises replaces the
+        // prior exception (return_trace overrides dispatch, leave overrides
+        // both).
+        //
+        // The call sits in this graph, not in a residual try-closure:
+        // `find_all_graphs` follows it from `execute_frame` and mints the
+        // Regular `call_trace` jitcode. `dispatch` is a direct call on this
+        // path too (`execute_frame` `w_exitvalue = self.dispatch(...)`);
+        // an inner FnOnce would residualize it as `call_once` and hide the
+        // rewritten stub from looked-inside sites.
+        //
+        // The exit value and the operation error unwinding through both
+        // `finally` clauses (a `finally` hook that raises replaces it). Both
+        // are first assigned after `call_trace` and the dispatch return, so
+        // neither GC local is live across those calls.
+        // `return_trace` / `leave` pin the values that then exist
+        // (`shadowstack.py` `push_roots` / `expand_pop_roots`).
+        // `execute_frame` calls `call_trace` before `resume_execute_frame`.
+        // `w_arg_or_err` is a GC local there. The caller's `ResumeArgPins`
+        // already roots it from `stack_check` through this hook and the resume.
+        let trace = execution_context.call_trace(frame_anchor.live());
+        crate::reload_resume_args!(pins, resume);
+        match trace {
+            Err(e) => {
+                w_exitvalue = pyre_object::w_none();
+                err = Some(e);
+            }
+            Ok(()) => {
+                {
+                    let frame = unsafe { &mut *frame_anchor.live() };
+                    crate::reload_resume_args!(pins, resume);
+                    match prepare_frame_resume_for_dispatch(frame, resume) {
+                        Err(e) => {
+                            w_exitvalue = pyre_object::w_none();
+                            err = Some(e);
+                        }
+                        Ok(Some(value)) => {
+                            w_exitvalue = value;
+                            err = None;
+                        }
+                        Ok(None) => {
+                            let frame = unsafe { &mut *frame_anchor.live() };
+                            match dispatch_frame(frame) {
+                                Err(e) => {
+                                    w_exitvalue = pyre_object::w_none();
+                                    err = Some(e);
+                                }
+                                Ok(value) => {
+                                    w_exitvalue = value;
+                                    err = None;
+                                }
+                            }
+                        }
+                    }
+                }
+                // `return_trace` runs application Python while the exit value
+                // and the pending error are still owed to `leave`. The hook
+                // hands the exit value back at its live address. Lexical
+                // block scope emits `TermKind::Drop` so `gctransform` sees
+                // `roots` close before the `leave` join edge.
+                {
+                    let roots = pyre_object::gc_roots::push_roots();
+                    let exit_slot = roots.base();
+                    let exit = roots.pin_root(w_exitvalue);
+                    match &mut err {
+                        Some(pending) => {
+                            let err_slot = pending.pin(&roots);
+                            let result = execution_context.return_trace(frame_anchor.live(), exit);
+                            w_exitvalue = roots.get(exit_slot);
+                            pending.reload(&roots, err_slot);
+                            match result {
+                                Err(rt_err) => err = Some(rt_err),
+                                Ok(live) => w_exitvalue = live,
+                            }
+                        }
+                        None => match execution_context.return_trace(frame_anchor.live(), exit) {
+                            Err(rt_err) => {
+                                w_exitvalue = roots.get(exit_slot);
+                                err = Some(rt_err);
+                            }
+                            Ok(live) => w_exitvalue = live,
+                        },
+                    }
+                }
+                if err.is_none() {
+                    got_exception = false;
+                }
+            }
+        }
+        // `leave` `_trace`s `w_exitvalue` (`executioncontext.py leave`), so
+        // the exit word is pinned on both arms. The pending error is a GC
+        // local re-read by value (`shadowstack.py expand_pop_roots`).
+        // `execute_frame` returns after `leave`. `Ok(live)` writes the
+        // payload only when no error is pending.
+        {
+            let roots = pyre_object::gc_roots::push_roots();
+            let exit_slot = roots.base();
+            let exit = roots.pin_root(w_exitvalue);
+            match &mut err {
+                Some(pending) => {
+                    let err_slot = pending.pin(&roots);
+                    let result = execution_context.leave(frame_anchor.live(), exit, got_exception);
+                    w_exitvalue = roots.get(exit_slot);
+                    pending.reload(&roots, err_slot);
+                    if let Err(leave_err) = result {
+                        err = Some(leave_err);
+                    }
+                }
+                None => match execution_context.leave(frame_anchor.live(), exit, got_exception) {
+                    Err(leave_err) => {
+                        w_exitvalue = roots.get(exit_slot);
+                        err = Some(leave_err);
+                    }
+                    Ok(live) => w_exitvalue = live,
+                },
+            }
+        }
+        break 'body;
     }
+    crate::call::restore_recursive_frame(saved_depth, accounted_anchor.live());
     match err {
         Some(e) => Err(e),
         None => Ok(w_exitvalue),
