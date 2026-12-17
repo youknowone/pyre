@@ -32292,69 +32292,6 @@ mod tests {
         );
     }
 
-    /// A variable is local to `block` when it is an inputarg or the result
-    /// of an earlier operation. `flowspace/model.py checkgraph` rejects any
-    /// other read (`useundefinedvar` / free variables).
-    fn assert_no_free_variables(graph: &FunctionGraph) {
-        for block in &graph.blocks {
-            let mut defined: Vec<u64> = block.inputargs.iter().map(|v| v.id()).collect();
-            for op in &block.operations {
-                for var in crate::inline::op_variable_refs(&op.kind) {
-                    assert!(
-                        defined.contains(&var.id()),
-                        "block {} op reads free variable id={}; inputargs={:?} defined={defined:?} op={op:?}",
-                        block.id.0,
-                        var.id(),
-                        block.inputargs.iter().map(|v| v.id()).collect::<Vec<_>>(),
-                    );
-                }
-                if let Some(result) = &op.result {
-                    defined.push(result.id());
-                }
-            }
-            match &block.exitswitch {
-                Some(crate::model::ExitSwitch::Value(var)) => {
-                    assert!(
-                        defined.contains(&var.id()),
-                        "block {} exitswitch reads free variable id={}",
-                        block.id.0,
-                        var.id(),
-                    );
-                }
-                Some(crate::model::ExitSwitch::Fused { args, .. }) => {
-                    for var in args {
-                        assert!(
-                            defined.contains(&var.id()),
-                            "block {} fused exitswitch reads free variable id={}",
-                            block.id.0,
-                            var.id(),
-                        );
-                    }
-                }
-                Some(crate::model::ExitSwitch::LastException) | None => {}
-            }
-            for link in &block.exits {
-                for arg in &link.args {
-                    if Some(arg) == link.last_exception.as_ref()
-                        || Some(arg) == link.last_exc_value.as_ref()
-                    {
-                        continue;
-                    }
-                    let Some(var) = arg.as_variable() else {
-                        continue;
-                    };
-                    assert!(
-                        defined.contains(&var.id()),
-                        "block {} exit to {} reads free variable id={}",
-                        block.id.0,
-                        link.target.0,
-                        var.id(),
-                    );
-                }
-            }
-        }
-    }
-
     /// `unsimplify.py split_block` must forward a prefix inputarg and an
     /// earlier op result that the suffix op and the exit link both read.
     /// Hand-moving ops onto a join whose only inputarg is the `str` result
@@ -32424,7 +32361,7 @@ mod tests {
 
         let mut lowered = graph.clone();
         super::lower_nullable_rstr_ll_str(&mut lowered);
-        assert_no_free_variables(&lowered);
+        crate::model::assert_no_free_variables(&lowered);
         assert!(
             lowered.blocks.iter().any(|b| {
                 b.operations.iter().any(
@@ -32440,7 +32377,7 @@ mod tests {
         );
 
         let transformed = Transformer::new(&GraphTransformConfig::default()).transform(&graph);
-        assert_no_free_variables(&transformed.graph);
+        crate::model::assert_no_free_variables(&transformed.graph);
         let ops: Vec<_> = transformed
             .graph
             .blocks

@@ -3781,6 +3781,7 @@ fn lower_result_exc_returns_inner(
     sum: Option<&ExceptionSum>,
 ) -> Result<usize, String> {
     let mut rewritten = 0usize;
+    let mut stored_ok_fat_len = false;
     // `Ok` payloads extracted below are already `T`. A later forward of
     // one of them must not be unwrapped a second time.
     let mut ok_payloads: std::collections::HashSet<Variable> = std::collections::HashSet::new();
@@ -4266,10 +4267,17 @@ fn lower_result_exc_returns_inner(
             separate_payload_from_shell(graph, bi, &payload, &[], false)?;
             if let Some(len) = fat_len {
                 store_ok_fat_len_on_ret_slot(graph, bi, &len)?;
+                stored_ok_fat_len = true;
             }
             ok_payloads.insert(payload.clone());
         }
         rewritten += 1;
+    }
+    if stored_ok_fat_len {
+        // `ssa.py` `SSA_to_SSI`: the ReturnLen Input is created on its
+        // own block; a store in another block reads that block's
+        // inputarg after the slot is forwarded on every incoming link.
+        crate::model_ssa::ssa_to_ssi(graph);
     }
     // Direct `returnblock` edges that still carry a container-extracted or
     // materialised-ctor shell after the constructor loop. The pre-constructor
@@ -13375,12 +13383,22 @@ fn catch_and_rewrap_with(
     let unit_ok = matches!(payload_ty, ValueType::Void);
 
     // Normal arm N: receive every Value arg, rebuild `Ok(r)`.
-    let value_args: Vec<LinkArg> = orig
+    // `ExceptionTransformer.gen_exc_check` / `unsimplify.split_block`:
+    // a Value the successor reads is that block's inputarg, forwarded
+    // on the incoming link — never the predecessor's variable.
+    let mut value_args: Vec<LinkArg> = orig
         .args
         .iter()
         .filter(|a| matches!(a, LinkArg::Value(_)) && !(unit_ok && is_r(a)))
         .cloned()
         .collect();
+    if let Some(LinkArg::Value(v)) = &payload_len
+        && !value_args
+            .iter()
+            .any(|a| matches!(a, LinkArg::Value(x) if x == v))
+    {
+        value_args.push(LinkArg::Value(v.clone()));
+    }
     let (n_id, n_inputs) = graph.create_block_with_arg_vars(value_args.len());
     for (input, arg) in n_inputs.iter().zip(value_args.iter()) {
         if let LinkArg::Value(v) = arg {
@@ -13403,6 +13421,16 @@ fn catch_and_rewrap_with(
             .position(&is_r)
             .expect("has_r implies a Value position");
         let payload = n_inputs[r_value_idx].clone();
+        let n_payload_len = match &payload_len {
+            Some(LinkArg::Value(v)) => {
+                let idx = value_args
+                    .iter()
+                    .position(|a| matches!(a, LinkArg::Value(x) if x == v))
+                    .expect("Value length is on the normal-arm link");
+                Some(LinkArg::Value(n_inputs[idx].clone()))
+            }
+            other => other.clone(),
+        };
         let shell = build_shell(
             graph,
             n_id,
@@ -13411,7 +13439,7 @@ fn catch_and_rewrap_with(
             payload_ty.clone(),
             suffix,
             ok_vsid,
-            payload_len,
+            n_payload_len,
         )?;
         (Some(shell), Some(payload))
     } else {
@@ -13557,7 +13585,6 @@ fn catch_and_rewrap_with(
     // `inline_call_*_r` and the returned value has no destination in the int
     // bank — and the `Ok` shell built here would be handed the register the
     // caller never wrote.
-    let mut value_args = value_args;
     let raising_result = if has_r {
         let payload = remint_call_as_payload(graph, a, r, payload_ty.clone());
         for arg in &mut value_args {
@@ -27500,6 +27527,44 @@ mod rebuilt_shell_collapse_tests {
         assert!(err.contains("missing length"), "error={err}");
     }
 
+    /// A Value F1 length is the normal arm's inputarg
+    /// (`ExceptionTransformer.gen_exc_check`), not the call block's
+    /// variable (`flowspace/model.py` `checkgraph` `usevar`).
+    #[test]
+    fn catch_and_rewrap_f1_ok_value_len_has_no_free_variables() {
+        let mut graph = FunctionGraph::new("rewrap_f1_ok_value_len");
+        let a = graph.startblock;
+        let r = graph
+            .push_op_var(
+                a,
+                OpKind::Call {
+                    target: CallTarget::function_path(["callee"]),
+                    args: Vec::new(),
+                    result_ty: ValueType::Int,
+                },
+                true,
+            )
+            .expect("call");
+        let len = graph
+            .push_op_var(a, OpKind::ConstInt(4), true)
+            .expect("len");
+        let (tail, _) = graph.create_block_with_arg_vars(1);
+        graph.set_return(tail, None);
+        graph.set_goto(a, tail, vec![r.clone()]);
+        catch_and_rewrap(
+            &mut graph,
+            a.0,
+            &r,
+            "<&[u8],PyError>",
+            &ValueType::Int,
+            None,
+            None,
+            Some(LinkArg::Value(len)),
+        )
+        .expect("rewrap F1 Ok with Value length");
+        crate::model::assert_no_free_variables(&graph);
+    }
+
     /// `Result<i64, PyError>::Ok` stays one `__pos_0` word.
     #[test]
     fn build_shell_i64_ok_is_one_word() {
@@ -27850,6 +27915,141 @@ mod rebuilt_shell_collapse_tests {
             "FatLen is stored on ret_len_slot; graph={}",
             graph.dump()
         );
+    }
+
+    /// `Ok(slice)` after a branch stores FatLen on the startblock
+    /// ReturnLen Input. `SSA_to_SSI` forwards that slot onto the ctor
+    /// block (`flowspace/model.py` `checkgraph` `usevar`).
+    #[test]
+    fn result_exc_f1_ok_after_branch_has_no_free_variables() {
+        let mut graph = FunctionGraph::new("result_exc_f1_ok_branch");
+        let entry = graph.startblock;
+        let _slot = graph
+            .push_op_var(
+                entry,
+                OpKind::Input {
+                    name: "ret_len_slot".into(),
+                    ty: ValueType::Unsigned,
+                    class_root: None,
+                    param: Some(crate::model::InputParam::ReturnLen),
+                },
+                true,
+            )
+            .expect("ret_len_slot");
+        let cond = graph
+            .push_op_var(entry, OpKind::ConstInt(0), true)
+            .expect("cond");
+        let then_b = graph.create_block();
+        let else_b = graph.create_block();
+        graph.set_control_flow_metadata(
+            entry,
+            Some(ExitSwitch::Value(cond)),
+            vec![
+                Link::new_mixed(
+                    Vec::new(),
+                    then_b,
+                    Some(ExitCase::Const(ConstValue::Int(0))),
+                ),
+                Link::new_mixed(
+                    Vec::new(),
+                    else_b,
+                    Some(ExitCase::Const(ConstValue::Int(1))),
+                ),
+            ],
+        );
+        graph.set_return(else_b, None);
+        let payload = graph
+            .push_op_var(then_b, OpKind::ConstInt(1), true)
+            .expect("payload");
+        let len = graph
+            .push_op_var(then_b, OpKind::ConstInt(4), true)
+            .expect("len");
+        let shell = graph
+            .push_op_var(
+                then_b,
+                OpKind::Call {
+                    target: CallTarget::synthetic_transparent_ctor_with_owner(
+                        vec![
+                            "core".into(),
+                            "result".into(),
+                            "Result<&[u8],PyError>".into(),
+                        ],
+                        "Ok",
+                    ),
+                    args: Vec::new(),
+                    result_ty: ValueType::Ref(Some(
+                        "core::result::Result<&[u8],PyError>::Ok".into(),
+                    )),
+                },
+                true,
+            )
+            .expect("shell");
+        let disc = graph
+            .push_op_var(then_b, OpKind::ConstInt(0), true)
+            .expect("tag");
+        let owner = "core::result::Result<&[u8],PyError>::Ok";
+        graph.block_mut(then_b).operations.push(SpaceOperation {
+            result: None,
+            kind: OpKind::FieldWrite {
+                base: shell.clone(),
+                field: crate::model::FieldDescriptor {
+                    name: "__discriminant".into(),
+                    owner_root: Some("core::result::Result<&[u8],PyError>".into()),
+                    owner_id: None,
+                    base_is_deref: None,
+                    taken_by_address: false,
+                    inline_vec: false,
+                    vec_part: None,
+                    owner_declared_gc: None,
+                    owner_typeptr_hint: false,
+                    host_index: None,
+                    scalar_word: None,
+                },
+                value: LinkArg::Value(disc),
+                ty: ValueType::Int,
+            },
+        });
+        for (part, value, ty) in [
+            (
+                crate::model::VecFieldPart::FatData,
+                payload,
+                ValueType::Unsigned,
+            ),
+            (crate::model::VecFieldPart::FatLen, len, ValueType::Int),
+        ] {
+            graph.block_mut(then_b).operations.push(SpaceOperation {
+                result: None,
+                kind: OpKind::FieldWrite {
+                    base: shell.clone(),
+                    field: crate::model::FieldDescriptor {
+                        name: "__pos_0".into(),
+                        owner_root: Some(owner.into()),
+                        owner_id: None,
+                        base_is_deref: None,
+                        taken_by_address: false,
+                        inline_vec: false,
+                        vec_part: Some(part),
+                        owner_declared_gc: None,
+                        owner_typeptr_hint: false,
+                        host_index: None,
+                        scalar_word: None,
+                    },
+                    value: LinkArg::Value(value),
+                    ty,
+                },
+            });
+        }
+        graph.set_goto(then_b, graph.returnblock, vec![shell]);
+        let spec = crate::ErrorCarrierSpec {
+            carrier_path: "pyre_interpreter::error::PyError",
+            carrier_class: "",
+            carrier_wrappers: &[],
+            to_exc_object: None,
+            from_exc_object: None,
+        };
+        lower_result_exc_returns_for_sum(&mut graph, 0, spec, None)
+            .expect("F1 Ok after a branch lowers");
+        crate::model::assert_no_free_variables(&graph);
     }
 
     /// `let _ = f();` discards the `Result` unread, so the caught word is
