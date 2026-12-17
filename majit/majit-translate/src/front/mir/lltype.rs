@@ -15891,7 +15891,10 @@ pub(in crate::front::mir) fn type_node_peel_aliases<'l>(
 /// [`type_decl_ref_generics`]: that helper fills an empty use site from
 /// [`ItemMeta::instantiation`], which would invent arguments or
 /// substitute twice.
-fn adt_use_site_arg_slice<'a>(node: &'a serde_json::Value, key: &str) -> &'a [serde_json::Value] {
+pub(in crate::front::mir) fn adt_use_site_arg_slice<'a>(
+    node: &'a serde_json::Value,
+    key: &str,
+) -> &'a [serde_json::Value] {
     node.as_object()
         .and_then(|obj| obj.get("Adt"))
         .and_then(serde_json::Value::as_object)

@@ -7,7 +7,10 @@ use crate::flowspace::model::ConstValue;
 
 use crate::model::{CallTarget, OpKind, PrebuiltConst, PrebuiltGlobalKey};
 
-use majit_charon_reader::{Llbc, ullbc::NameSeg};
+use majit_charon_reader::{
+    Llbc,
+    ullbc::{CallFunc, CallKind, FunId, NameSeg, TermKind},
+};
 
 use crate::front::mir::tests::{
     const_artifact, empty_generics, empty_llbc, fixture_llbc, init_fun, interior_adt,
@@ -7374,5 +7377,137 @@ fn named_const_calling_bodiless_fn_is_not_prebuilt() {
     assert!(
         !prebuilt,
         "bodiless constructor must not emit ConstPrebuilt: {graph:?}"
+    );
+}
+
+fn sre_info_flags_global(llbc: &Llbc) -> Option<&majit_charon_reader::ullbc::GlobalDecl> {
+    llbc.iter_global_decls().find(|gd| {
+        static_key_segments(&gd.item_meta.name)
+            .join("::")
+            .ends_with("constants::_#1::<Impl>::FLAGS")
+    })
+}
+
+fn sre_info_all_fun(llbc: &Llbc) -> Option<&majit_charon_reader::FunDecl> {
+    llbc.iter_fun_decls().find(|fd| {
+        static_key_segments(&fd.item_meta.name)
+            .join("::")
+            .ends_with("constants::_#1::<Impl>::all")
+    })
+}
+
+fn count_flag_new_calls(llbc: &Llbc, init_id: u64) -> usize {
+    let Some(body) = llbc.fn_by_id(init_id).and_then(|fd| fd.unstructured()) else {
+        return 0;
+    };
+    let mut n = 0usize;
+    for block in body.body() {
+        if let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc)
+            && let CallFunc::Regular(reg) = &call.func
+            && let CallKind::Fun(FunId::Regular { id }) = &reg.kind
+            && let Some(fd) = llbc.fn_by_id(*id)
+            && fd.item_meta.name_path_str().ends_with("::new")
+        {
+            n += 1;
+        }
+    }
+    n
+}
+
+fn graph_has_function_path_leaf(graph: &crate::model::FunctionGraph, leaf: &str) -> bool {
+    graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .any(|op| {
+            matches!(
+                &op.kind,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } if segments.last().map(String::as_str) == Some(leaf)
+            )
+        })
+}
+
+/// `Flag<B>` associated const `FLAGS: &[Flag<SreInfo>]`. The TypeDecl
+/// stores `value: B` as `TypeVar`; the use-site Adt supplies `SreInfo`.
+#[test]
+fn sre_flags_named_const_evaluates_to_prebuilt_list() {
+    let Some(llbc) = crate::test_support::load_ullbc_if_present(
+        crate::runtime_names::artifacts::INTERPRETER_ULLBC,
+    ) else {
+        return;
+    };
+    let Some(gd) = sre_info_flags_global(llbc) else {
+        panic!("no constants::_#1::<Impl>::FLAGS global in interpreter artefact");
+    };
+    let value = super::eval_named_const_prebuilt_on_llbc(llbc, gd.def_id).unwrap_or_else(|| {
+        panic!(
+            "eval_named_const_prebuilt_on_llbc returned None for {}",
+            static_key_segments(&gd.item_meta.name).join("::")
+        )
+    });
+    let PrebuiltConst::List(items) = value.as_ref() else {
+        panic!("expected List, got {value:?}");
+    };
+    let expected = gd
+        .init_fun_id()
+        .map(|id| count_flag_new_calls(llbc, id))
+        .unwrap_or(0);
+    assert!(
+        expected > 0,
+        "FLAGS initializer must call Flag::new: {items:?}"
+    );
+    assert_eq!(
+        items.len(),
+        expected,
+        "one list item per Flag::new: {items:?}"
+    );
+    for item in items {
+        let PrebuiltConst::Struct { fields, .. } = item else {
+            panic!("expected Struct, got {item:?}");
+        };
+        let has_name = fields
+            .iter()
+            .any(|(name, value)| name == "name" && matches!(value, PrebuiltConst::ByteStr(_)));
+        let has_int = fields.iter().any(|(name, value)| {
+            name == "value" && matches!(value, PrebuiltConst::Int(_) | PrebuiltConst::UInt(_))
+        });
+        assert!(
+            has_name && has_int,
+            "Flag fields name:ByteStr and an integer value, got {fields:?}"
+        );
+    }
+}
+
+/// `constants::_::<Impl>::all` reads FLAGS as `Place::Global`; the
+/// prebuilt list must be a `ConstPrebuilt` define, not a residual
+/// FunctionPath on that associated const.
+#[test]
+fn sre_info_all_lowers_flags_named_const_to_const_prebuilt() {
+    let Some(llbc) = crate::test_support::load_ullbc_if_present(
+        crate::runtime_names::artifacts::INTERPRETER_ULLBC,
+    ) else {
+        return;
+    };
+    let Some(fd) = sre_info_all_fun(llbc) else {
+        panic!("no constants::_#1::<Impl>::all in interpreter artefact");
+    };
+    let graph = crate::test_support::lower_fun_decl_id_with_static_addrs(
+        llbc,
+        fd.def_id,
+        crate::HostStaticAddrs::default(),
+    )
+    .unwrap_or_else(|err| panic!("lower constants::_::<Impl>::all: {err}"));
+    let prebuilt = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .any(|op| matches!(op.kind, OpKind::ConstPrebuilt { .. }));
+    assert!(prebuilt, "all must emit ConstPrebuilt for FLAGS: {graph:?}");
+    assert!(
+        !graph_has_function_path_leaf(&graph, "FLAGS"),
+        "all must not residualize FLAGS as FunctionPath: {graph:?}"
     );
 }

@@ -1317,16 +1317,19 @@ fn json_ty_is_known_immutable_const(node: &serde_json::Value, llbc: &Llbc, depth
     if adt_path_is_interior_mutable(td.item_meta.name_path_str()) {
         return false;
     }
+    // A generic TypeDecl stores field types as TypeVar. The use-site
+    // `Adt.generics.types` is the concrete argument.
+    let use_types = adt_use_site_arg_slice(node, "types");
+    let use_consts = adt_use_site_arg_slice(node, "const_generics");
+    let field_ok = |ty: &TyRef| {
+        let substituted = crate::front::clause_spec::subst_tyref(ty, llbc, use_types, use_consts);
+        tyref_is_known_immutable_const(&substituted, llbc, depth + 1)
+    };
     match &td.kind {
-        TypeDeclKind::Struct(fields) => fields
+        TypeDeclKind::Struct(fields) => fields.iter().all(|field| field_ok(&field.ty)),
+        TypeDeclKind::Enum(variants) => variants
             .iter()
-            .all(|field| tyref_is_known_immutable_const(&field.ty, llbc, depth + 1)),
-        TypeDeclKind::Enum(variants) => variants.iter().all(|variant| {
-            variant
-                .fields
-                .iter()
-                .all(|field| tyref_is_known_immutable_const(&field.ty, llbc, depth + 1))
-        }),
+            .all(|variant| variant.fields.iter().all(|field| field_ok(&field.ty))),
         TypeDeclKind::Alias(_) | TypeDeclKind::Opaque | TypeDeclKind::Union(_) => false,
         TypeDeclKind::Unknown => false,
     }
