@@ -16431,12 +16431,6 @@ fn tyref_is_f1_fat_field_from_node(ty: &TyRef, llbc: &Llbc, depth: usize) -> boo
         return true;
     }
     if let Some(payload) = crate::front::result_exc::tyref_option_payload(ty, llbc) {
-        // `Option<fn(...)>` is one thin word (`lltype.FuncType`).
-        // `json_ty_is_statically_sized` is false for FnPtr, which is
-        // not unsized slice/str storage.
-        if tyref_option_payload_is_fn_ptr(ty, llbc) {
-            return false;
-        }
         // Exclusive `&mut [T]` / `&mut str` is the list header
         // (`rlist.py` `ll_length`). Wrapping that pointer in Option
         // does not add an adjacent length field. Reject before the
@@ -17138,12 +17132,14 @@ pub(in crate::front::mir) fn json_ty_is_statically_sized(
     let Some(obj) = strip_ty_indirections(node, llbc).and_then(serde_json::Value::as_object) else {
         return false;
     };
-    // A scalar, a fixed-length array, and any pointer (thin or fat) are all
+    // A scalar, a fixed-length array, any pointer (thin or fat), and a
+    // function pointer (`lltype.Ptr(FuncType)`, one address word) are all
     // sized values.
     if obj.contains_key("Scalar")
         || obj.contains_key("Array")
         || obj.contains_key("Ref")
         || obj.contains_key("RawPtr")
+        || obj.contains_key("FnPtr")
     {
         return true;
     }
