@@ -10673,6 +10673,9 @@ pub(in crate::front::mir) fn tyref_ref_param_class_root(
     if let Some(root) = tyref_fn_def_input_class_root(ty, llbc) {
         return Some(root);
     }
+    if let Some(root) = tyref_rust_vec_class_root(ty, llbc) {
+        return Some(root);
+    }
     let spelling = tyref_to_ast_string(ty, llbc);
     if majit_ir::descr::is_list_container_spelling(&spelling) {
         return Some(spelling);
@@ -22087,6 +22090,9 @@ pub(in crate::front::mir) fn charon_type_value_to_enum_arg(
     let Some(adt) = obj.get("Adt").and_then(|a| a.as_object()) else {
         return charon_type_value_to_ast_string(v, llbc, depth);
     };
+    if let Some(ast) = adt_one_word_copy_struct_vec_ast(adt, llbc) {
+        return ast;
+    }
     if adt.get("builtin").filter(|b| !b.is_null()).is_some() {
         return charon_type_value_to_ast_string(v, llbc, depth);
     }
@@ -22204,6 +22210,21 @@ fn adt_ast_head(
     }
 }
 
+/// `Vec<{physical}>` when `adt` is `alloc::vec::Vec` of a one-word Copy
+/// struct (`one_word_copy_struct_item`). Shared by the field printer and
+/// the CAST intern suffix so a tuple item, a nested type argument, and
+/// `project_rust_vec` spell one Int RustVec.
+fn adt_one_word_copy_struct_vec_ast(
+    adt: &serde_json::Map<String, serde_json::Value>,
+    llbc: &Llbc,
+) -> Option<String> {
+    rust_vec_one_word_copy_struct_item(
+        &TyRef::Other(serde_json::json!({ "Adt": adt }).into()),
+        llbc,
+    )
+    .map(|item| format!("Vec<{}>", item.physical))
+}
+
 /// Format a Charon `Adt` type body (`{"id": …, "generics": {"types": […]}}`).
 pub(in crate::front::mir) fn charon_adt_to_ast_string(
     adt: &serde_json::Map<String, serde_json::Value>,
@@ -22211,6 +22232,9 @@ pub(in crate::front::mir) fn charon_adt_to_ast_string(
     depth: usize,
     tombstoned: &std::collections::HashSet<String>,
 ) -> String {
+    if let Some(ast) = adt_one_word_copy_struct_vec_ast(adt, llbc) {
+        return ast;
+    }
     let id = adt.get("id");
     let type_args: Vec<String> = render_adt_type_args(adt, llbc, depth, tombstoned);
     // `id` is a `TypeDecl` id. `builtin` names a compiler ADT (`Tuple`,

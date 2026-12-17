@@ -6889,6 +6889,14 @@ pub(in crate::front::mir) fn pair_slice_item_tyref(ty: &TyRef, llbc: &Llbc) -> O
     Some(TyRef::Other(item.clone().into()))
 }
 
+/// `OpKind::Input.class_root` of a one-word-item `Vec`. A one-word
+/// Copy struct item is `Vec<{physical}>` (`one_word_copy_struct_item`);
+/// every other one-word item keeps [`tyref_to_ast_string`].
+pub(in crate::front::mir) fn tyref_rust_vec_class_root(ty: &TyRef, llbc: &Llbc) -> Option<String> {
+    tyref_one_word_vec_ast(ty, llbc)
+        .or_else(|| tyref_rust_vec_item_kind(ty, llbc).map(|_| tyref_to_ast_string(ty, llbc)))
+}
+
 /// AST spelling of a one-word `alloc::vec::Vec<T>`, by value, behind a
 /// borrow, or behind a raw pointer. `None` when the items are not one word.
 /// A one-word `Copy` struct item is recorded as `Vec<{physical}>`.

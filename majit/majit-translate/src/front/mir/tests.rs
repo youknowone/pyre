@@ -68893,6 +68893,111 @@ fn one_word_struct_vec_clear_truncates() {
     );
 }
 
+/// `S { v: Vec<Item>, st: Vec<(Vec<Item>, isize)> }` with
+/// `let (v, _) = self.st.pop().unwrap(); self.v = v` annotates `v` as
+/// the Int RustVec from both the field and the tuple item
+/// (`classdesc.py` `ClassDef.generalize_attr`).
+#[test]
+fn one_word_struct_vec_in_tuple_field_is_rust_vec() {
+    use crate::annotator::classdesc::{ClassDef, ClassDesc};
+    use crate::annotator::model::SomeValue;
+    use crate::flowspace::model::HostObject;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let item = copy_struct_ty();
+    let vec_ty = vec_of(item.clone());
+    let pair = tuple_ty(vec![vec_ty.clone(), isize_ty()]);
+    let stack = vec_of(pair.clone());
+    let mut decls = copy_struct_decls();
+    decls.push(type_decl_struct(
+        2,
+        &["fixture", "S"],
+        vec![
+            struct_field_json("v", vec_ty.clone()),
+            struct_field_json("st", stack),
+        ],
+    ));
+    let (traits, impls) = copy_struct_copy_impls();
+    let llbc = llbc_with_types_traits("fixture", decls, vec![], traits, impls);
+
+    let vec_ref = serde_json::from_value::<TyRef>(vec_ty.clone()).expect("Vec TyRef");
+    let pair_ref = serde_json::from_value::<TyRef>(pair).expect("tuple TyRef");
+    let mut_vec = serde_json::from_value::<TyRef>(serde_json::json!({
+        "Ref": [null, vec_ty, "Mut"]
+    }))
+    .expect("&mut Vec TyRef");
+
+    assert_eq!(
+        super::tyref_one_word_vec_ast(&vec_ref, &llbc).as_deref(),
+        Some("Vec<usize>")
+    );
+    assert_eq!(
+        super::tyref_to_ast_string(&vec_ref, &llbc),
+        "Vec<usize>",
+        "printer of Vec of a one-word Copy struct is the physical item"
+    );
+    assert_eq!(
+        super::tyref_shaped_tuple_root(&pair_ref, &llbc).as_deref(),
+        Some("Tuple<Vec<usize>,isize>")
+    );
+    assert_eq!(
+        super::annotation_struct_field_type(
+            &vec_ref,
+            &llbc,
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            super::no_tombstoned_leaves(),
+            None,
+        ),
+        "*mut Vec<usize>"
+    );
+    assert_eq!(
+        super::tyref_ref_param_class_root(
+            &mut_vec,
+            &llbc,
+            super::no_tombstoned_leaves(),
+            None,
+            None,
+        )
+        .as_deref(),
+        Some("Vec<usize>")
+    );
+
+    let bk = Rc::new(crate::annotator::bookkeeper::Bookkeeper::new());
+    let s_field = bk.project_struct_field_type("*mut Vec<usize>");
+    assert!(
+        matches!(s_field, SomeValue::RustVec(_)),
+        "field v is SomeRustVec, got {s_field:?}"
+    );
+    let s_from_printer = bk.project_struct_field_type(&super::tyref_to_ast_string(&vec_ref, &llbc));
+    assert!(
+        matches!(s_from_printer, SomeValue::RustVec(_)),
+        "printed Vec of a one-word Copy struct is SomeRustVec, got {s_from_printer:?}"
+    );
+    let tuple_root = super::tyref_shaped_tuple_root(&pair_ref, &llbc)
+        .expect("shaped tuple of (Vec<Item>, isize)");
+    let s_tuple = bk.project_shaped_tuple(&tuple_root);
+    let SomeValue::Tuple(t) = &s_tuple else {
+        panic!("tuple field is SomeTuple, got {s_tuple:?}");
+    };
+    assert!(
+        matches!(t.items.first(), Some(SomeValue::RustVec(_))),
+        "tuple Vec item is SomeRustVec, got {:?}",
+        t.items.first()
+    );
+
+    let desc = Rc::new(RefCell::new(ClassDesc::new_shell(
+        &bk,
+        HostObject::new_class("S", vec![]),
+        "S".into(),
+    )));
+    let cd = ClassDef::new(&bk, &desc);
+    ClassDef::generalize_attr(&cd, "v", Some(s_field)).expect("setattr of harvested RustVec");
+    ClassDef::generalize_attr(&cd, "v", Some(t.items[0].clone()))
+        .expect("tuple-field Vec of a one-word Copy struct must not List ∪ RustVec");
+}
+
 fn interior_u8_array16() -> serde_json::Value {
     let u8_ty = interior_u8();
     let len = serde_json::json!([
