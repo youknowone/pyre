@@ -8261,21 +8261,35 @@ impl<S: JitState> JitDriver<S> {
             // declines, an unpatched token, LABEL-ordered values, a
             // virtualizable driver or a live recording context take the
             // typed path below.
+            // Tracing: `recording_attempt_ptr` is null-tolerant (no
+            // `ensure_attempt` allocation). vinfo stays
+            // `MetaInterp::virtualizable_info` — when `tracing` is None the
+            // idle attempt has `active_jitdriver_sd` cleared, so
+            // `resolve_active_jitdriver_sd_with_vinfo` scans for the first
+            // slot with vinfo. `jitdriver_sd(self.index())` is this portal
+            // only (`dispatch_handle_fail_control`). A novable driver with a
+            // vable sibling (`unpackiterable_driver`) then disagrees, so the
+            // gate keeps the scan. Upstream `maybe_compile_and_run` closes
+            // over `jitdriver_sd.virtualizable_info`.
             if direct_live_values.is_none()
-                && self.attempt().meta.tracing.is_none()
+                && self.recording_attempt_ptr().is_null()
                 && self.attempt().meta.virtualizable_info().is_none()
             {
                 let mut scratch = self.take_entry_scratch_raw();
                 if state.fill_entry_raw_reds(&mut scratch.raw)
                     && procedure_token.inputarg_types().len() <= scratch.raw.len()
                 {
-                    *enter = Some(EnterJitAssembler {
-                        procedure_token,
-                        green_key,
-                        target_pc,
-                        scratch: Some(scratch),
-                        typed: None,
-                    });
+                    debug_assert!(enter.is_none());
+                    std::mem::forget(std::mem::replace(
+                        enter,
+                        Some(EnterJitAssembler {
+                            procedure_token,
+                            green_key,
+                            target_pc,
+                            scratch: Some(scratch),
+                            typed: None,
+                        }),
+                    ));
                     return Some(MaybeCompileAndRun::Enter);
                 }
                 self.entry_scratch_out(scratch);
@@ -8434,17 +8448,21 @@ impl<S: JitState> JitDriver<S> {
                     return None;
                 }
             }
-            *enter = Some(EnterJitAssembler {
-                procedure_token,
-                green_key,
-                target_pc,
-                scratch: Some(scratch),
-                typed: Some(TypedExecuteArgs {
-                    descriptor: descriptor_ptr,
-                    saved_vable: saved_vable_root,
-                    live_meta,
+            debug_assert!(enter.is_none());
+            std::mem::forget(std::mem::replace(
+                enter,
+                Some(EnterJitAssembler {
+                    procedure_token,
+                    green_key,
+                    target_pc,
+                    scratch: Some(scratch),
+                    typed: Some(TypedExecuteArgs {
+                        descriptor: descriptor_ptr,
+                        saved_vable: saved_vable_root,
+                        live_meta,
+                    }),
                 }),
-            });
+            ));
             return Some(MaybeCompileAndRun::Enter);
         }
 
@@ -8532,23 +8550,26 @@ impl<S: JitState> JitDriver<S> {
         // `warmspot.py split_graph_and_record_jitdriver` sets `jd.result_type`; `execute_assembler` reads it.
         let result_is_ref = self.meta_shared.result_type == Type::Ref;
         let is_typed = e.typed.is_some();
+        // `warmstate.py execute_assembler` closes over `metainterp_sd` /
+        // `cpu`, not a per-attempt MetaInterp. Each `poll_raw_*_finish(_raw)`
+        // only touches `staticdata` (`push_executing_token`,
+        // `remove_executing_token`, `memory_manager.keep_loop_alive`) and
+        // `backend` — the Arcs `new_for_attempt` clones onto every attempt.
         let polled = match (is_typed, result_is_ref) {
             (false, true) => self
-                .attempt_mut()
-                .meta
+                .meta_shared
                 .poll_raw_ref_finish_raw(&e.procedure_token, green_key, &scratch.raw)
                 .map(|addr| addr as i64),
-            (false, false) => self.attempt_mut().meta.poll_raw_int_finish_raw(
+            (false, false) => self.meta_shared.poll_raw_int_finish_raw(
                 &e.procedure_token,
                 green_key,
                 &scratch.raw,
             ),
             (true, true) => self
-                .attempt_mut()
-                .meta
+                .meta_shared
                 .poll_raw_ref_finish(&e.procedure_token, green_key, &scratch.live_values)
                 .map(|addr| addr as i64),
-            (true, false) => self.attempt_mut().meta.poll_raw_int_finish(
+            (true, false) => self.meta_shared.poll_raw_int_finish(
                 &e.procedure_token,
                 green_key,
                 &scratch.live_values,
