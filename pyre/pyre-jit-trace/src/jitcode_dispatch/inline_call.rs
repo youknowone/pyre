@@ -12848,6 +12848,10 @@ fn record_inline_attribute_error_context<Sym: WalkSym>(
     if kind != pyre_object::interp_exceptions::ExcKind::AttributeError {
         return Ok(());
     }
+    // Recording below can minor-collect; re-read these through the pins.
+    let exc_pin = residual_call::owner_root_if_gc(exc_ptr as usize);
+    let name_pin = residual_call::owner_root_if_gc(attr.name_concrete as usize);
+    let obj_pin = residual_call::owner_root_if_gc(attr.obj_concrete as usize);
     let user = unsafe { pyre_object::interp_exceptions::exc_obj_is_user_layout(exc_ptr) };
     let current_name = unsafe { pyre_object::interp_exceptions::w_exception_get_name(exc_ptr) };
     let current_obj = unsafe { pyre_object::interp_exceptions::w_exception_get_attr_obj(exc_ptr) };
@@ -12869,18 +12873,24 @@ fn record_inline_attribute_error_context<Sym: WalkSym>(
             exc,
             crate::descr::w_exception_attr_slot_descr_for(kind, Slot::Name, user),
         );
+        let live_exc = pinned_obj(&exc_pin, exc_ptr);
         ctx.trace_ctx.set_opref_concrete(
             read_name,
-            majit_ir::Value::Ref(majit_ir::GcRef(current_name as usize)),
+            majit_ir::Value::Ref(majit_ir::GcRef(unsafe {
+                pyre_object::interp_exceptions::w_exception_get_name(live_exc)
+            } as usize)),
         );
         let read_obj = crate::state::opimpl_getfield_gc_r(
             ctx.trace_ctx,
             exc,
             crate::descr::w_exception_attr_slot_descr_for(kind, Slot::AttrObj, user),
         );
+        let live_exc = pinned_obj(&exc_pin, exc_ptr);
         ctx.trace_ctx.set_opref_concrete(
             read_obj,
-            majit_ir::Value::Ref(majit_ir::GcRef(current_obj as usize)),
+            majit_ir::Value::Ref(majit_ir::GcRef(unsafe {
+                pyre_object::interp_exceptions::w_exception_get_attr_obj(live_exc)
+            } as usize)),
         );
         for (read, is_null) in [
             (read_name, current_name.is_null()),
@@ -12908,9 +12918,12 @@ fn record_inline_attribute_error_context<Sym: WalkSym>(
         // The setters carry the host-side remembered-set barrier themselves;
         // compiled `SetfieldGc` reference stores get `CondCallGcWb` from
         // majit-gc's rewrite pass.
+        let exc_ptr = pinned_obj(&exc_pin, exc_ptr);
+        let name = pinned_obj(&name_pin, attr.name_concrete);
+        let obj = pinned_obj(&obj_pin, attr.obj_concrete);
         unsafe {
-            pyre_object::interp_exceptions::w_exception_set_name(exc_ptr, attr.name_concrete);
-            pyre_object::interp_exceptions::w_exception_set_attr_obj(exc_ptr, attr.obj_concrete);
+            pyre_object::interp_exceptions::w_exception_set_name(exc_ptr, name);
+            pyre_object::interp_exceptions::w_exception_set_attr_obj(exc_ptr, obj);
         }
     }
     Ok(())
