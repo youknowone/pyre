@@ -2462,6 +2462,105 @@ impl<'a> Lowering<'a> {
         result
     }
 
+    /// Class root of a one-word Copy struct item. Locals stay instances.
+    fn one_word_struct_class_root(
+        &self,
+        item: &OneWordStructItem,
+        item_ty: Option<&TyRef>,
+    ) -> Option<String> {
+        if let Some(ty) = item_ty
+            && let Some(root) = tyref_class_root_with(ty, self.llbc, self.tombstoned_leaves)
+        {
+            return Some(root);
+        }
+        self.llbc
+            .type_by_id(item.adt_id)
+            .map(|td| class_identity_spelling(td.item_meta.name_path_str(), self.tombstoned_leaves))
+    }
+
+    /// Word → fresh instance after an element load (`objectmodel.instantiate`
+    /// then `FieldWrite`, the `Aggregate(Adt)` constructor chain).
+    pub(in crate::front::mir) fn wrap_one_word_struct_item(
+        &mut self,
+        mir_bb: usize,
+        word_var: Variable,
+        item: &OneWordStructItem,
+        item_ty: &TyRef,
+    ) -> Result<Variable, LowerError> {
+        let owner = self
+            .one_word_struct_class_root(item, Some(item_ty))
+            .ok_or_else(|| {
+                LowerError::Unsupported("one-word Copy struct item has no class root".to_string())
+            })?;
+        let (owner_path, ctor_name) = match owner.rsplit_once("::") {
+            Some((path, leaf)) => (
+                path.split("::").map(str::to_string).collect::<Vec<_>>(),
+                leaf.to_string(),
+            ),
+            None => (Vec::new(), owner.clone()),
+        };
+        let target = if owner_path.is_empty() {
+            CallTarget::synthetic_transparent_ctor(ctor_name.clone())
+        } else {
+            CallTarget::synthetic_transparent_struct_ctor(owner_path.clone(), ctor_name.clone())
+        };
+        let ctor = AggregateCtor {
+            target,
+            result_owner: owner.clone(),
+            owner_id: None,
+            owner_path,
+            ctor_name,
+            fields: vec![AggregateField {
+                name: item.field_name.clone(),
+                void: false,
+                harvested_llptr: None,
+                narrow_root: None,
+                window: false,
+                dyn_fat: false,
+                pair_slice: false,
+                tagged_raw_option: false,
+                raw_u8: false,
+                str_value: false,
+                list_of_str: false,
+                raw_owned_root: None,
+                owner_root: Some(owner),
+                cell_address: false,
+                peeled_shared_primitive: false,
+                by_value_struct: None,
+                option_of_rust_vec: false,
+                declared_value_type: Some(item.word_value_type()),
+            }],
+        };
+        let bb_id = self.emit_bb(mir_bb);
+        emit_aggregate_ctor(&mut self.graph, bb_id, &ctor, &[word_var])
+    }
+
+    /// Instance → field word before an element store (`FieldRead` of the
+    /// unique non-ZST field).
+    pub(in crate::front::mir) fn unwrap_one_word_struct_item(
+        &mut self,
+        mir_bb: usize,
+        instance_var: Variable,
+        item: &OneWordStructItem,
+    ) -> Variable {
+        let owner = self.one_word_struct_class_root(item, None);
+        let bb_id = self.emit_bb(mir_bb);
+        let result = self
+            .graph
+            .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: Some(result.clone()),
+            kind: OpKind::FieldRead {
+                base: instance_var,
+                field: FieldDescriptor::new(item.field_name.clone(), owner)
+                    .with_base_is_deref(true),
+                ty: item.word_value_type(),
+                pure: false,
+            },
+        });
+        result
+    }
+
     /// Re-type a word between `Signed` and `Unsigned`: `intmask` one way,
     /// `r_uint` the other, the identity on the machine word. A `Ref` to
     /// Unsigned is `lltype.cast_ptr_to_int` then `r_uint`
@@ -2657,6 +2756,24 @@ impl<'a> Lowering<'a> {
             majit_ir::rvec::VecItemKind::Int => ValueType::Unsigned,
             majit_ir::rvec::VecItemKind::Ref => ValueType::Ref(None),
             majit_ir::rvec::VecItemKind::Float => ValueType::Float,
+        }
+    }
+
+    /// One-word Copy struct item of `seq`, plus the logical item `TyRef`.
+    fn seq_one_word_copy_struct_item(&self, seq: ItemSeq) -> Option<(OneWordStructItem, TyRef)> {
+        match seq {
+            ItemSeq::Pair(local) => {
+                let ty = &self.body.locals.locals.get(local)?.ty;
+                let item = pair_slice_one_word_copy_struct_item(ty, self.llbc)?;
+                let item_ty = pair_slice_item_tyref(ty, self.llbc)?;
+                Some((item, item_ty))
+            }
+            ItemSeq::RawArray(local) => {
+                let ty = &self.body.locals.locals.get(local)?.ty;
+                let (item_node, _) = tyref_raw_array_parts(ty, self.llbc)?;
+                let item = one_word_copy_struct_item(item_node, self.llbc)?;
+                Some((item, TyRef::Other(item_node.clone().into())))
+            }
         }
     }
 
@@ -3164,6 +3281,9 @@ impl<'a> Lowering<'a> {
             vec![ptr, index],
             helper_ty.clone(),
         );
+        if let Some((one_word, item_tyref)) = self.seq_one_word_copy_struct_item(seq) {
+            return self.wrap_one_word_struct_item(mir_bb, item, &one_word, &item_tyref);
+        }
         Ok(self.retype_word(mir_bb, item, &helper_ty, item_ty))
     }
 
@@ -3277,6 +3397,11 @@ impl<'a> Lowering<'a> {
             vec![ptr, index],
             helper_ty.clone(),
         );
+        if let Some(pointee) = ref_pointee_ty(payload_ty, self.llbc)
+            && let Some(one_word) = tyref_one_word_copy_struct_item(&pointee, self.llbc)
+        {
+            return self.wrap_one_word_struct_item(mir_bb, item, &one_word, &pointee);
+        }
         Ok(self.retype_word(mir_bb, item, &helper_ty, &item_ty))
     }
 
@@ -3298,7 +3423,13 @@ impl<'a> Lowering<'a> {
             self.emit_repeat_array_write(mir_bb, ptr, index, value, value_ty);
             return Ok(());
         }
-        self.emit_slice_setitem(mir_bb, ptr, index, kind, value, value_ty);
+        if let Some((one_word, _)) = self.seq_one_word_copy_struct_item(seq) {
+            let store_ty = one_word.word_value_type();
+            let value = self.unwrap_one_word_struct_item(mir_bb, value, &one_word);
+            self.emit_slice_setitem(mir_bb, ptr, index, kind, value, &store_ty);
+        } else {
+            self.emit_slice_setitem(mir_bb, ptr, index, kind, value, value_ty);
+        }
         Ok(())
     }
 
@@ -3340,6 +3471,7 @@ impl<'a> Lowering<'a> {
             .as_ref()
             .and_then(|value| value.one().ok())
             .expect("a raw array buffer is bound in every block");
+        let one_word = self.seq_one_word_copy_struct_item(ItemSeq::RawArray(storage));
         match rvalue {
             Rvalue::Aggregate(_, ops) => {
                 let values = ops
@@ -3348,13 +3480,23 @@ impl<'a> Lowering<'a> {
                     .collect::<Result<Vec<_>, _>>()?;
                 for (at, value) in values.into_iter().enumerate() {
                     let index = self.emit_const_uint(mir_bb, at as u64);
-                    self.emit_slice_setitem(mir_bb, ptr.clone(), index, kind, value, &item_ty);
+                    if let Some((ref one_word, _)) = one_word {
+                        let store_ty = one_word.word_value_type();
+                        let value = self.unwrap_one_word_struct_item(mir_bb, value, one_word);
+                        self.emit_slice_setitem(mir_bb, ptr.clone(), index, kind, value, &store_ty);
+                    } else {
+                        self.emit_slice_setitem(mir_bb, ptr.clone(), index, kind, value, &item_ty);
+                    }
                 }
             }
             Rvalue::Repeat { operand: op, .. } => {
                 let value = self.resolve_operand(mir_bb, op)?;
                 let helper_ty = Self::pair_helper_item_ty(kind);
-                let value = self.retype_word(mir_bb, value, &item_ty, &helper_ty);
+                let value = if let Some((ref one_word, _)) = one_word {
+                    self.unwrap_one_word_struct_item(mir_bb, value, one_word)
+                } else {
+                    self.retype_word(mir_bb, value, &item_ty, &helper_ty)
+                };
                 let length = self.emit_const_uint(mir_bb, len);
                 self.emit_path_call(
                     mir_bb,
@@ -3595,7 +3737,9 @@ impl<'a> Lowering<'a> {
         let spelling = tyref_to_ast_string(&item, self.llbc);
         // Host `&[u8]` items are `Int`; `rust_slice_item_kind_for_spelling("[u8]")`
         // does not name `u8` because `Vec<u8>` is not a word-item list.
-        let kind = if tyref_is_u8_scalar(&item, self.llbc) {
+        let kind = if tyref_is_u8_scalar(&item, self.llbc)
+            || tyref_one_word_copy_struct_item(&item, self.llbc).is_some()
+        {
             majit_ir::rvec::VecItemKind::Int
         } else {
             majit_ir::rvec::rust_slice_item_kind_for_spelling(
@@ -3621,7 +3765,9 @@ impl<'a> Lowering<'a> {
         }
         let pointee = ref_pointee_ty(ty, self.llbc)?;
         let spelling = tyref_to_ast_string(&pointee, self.llbc);
-        let kind = if tyref_is_u8_scalar(&pointee, self.llbc) {
+        let kind = if tyref_is_u8_scalar(&pointee, self.llbc)
+            || tyref_one_word_copy_struct_item(&pointee, self.llbc).is_some()
+        {
             majit_ir::rvec::VecItemKind::Int
         } else {
             majit_ir::rvec::rust_slice_item_kind_for_spelling(
@@ -4289,7 +4435,13 @@ impl<'a> Lowering<'a> {
                 "core::slice::index::<Impl>::index"
                 | "core::slice::index::<Impl>::index_mut"
                 | "core::ops::index::<Impl>::index"
-                | "core::ops::index::<Impl>::index_mut" => window_recv || mut_u8_recv,
+                | "core::ops::index::<Impl>::index_mut" => {
+                    window_recv
+                        || mut_u8_recv
+                        || recv_ty.is_some_and(|ty| {
+                            pair_slice_one_word_copy_struct_item(ty, self.llbc).is_some()
+                        })
+                }
                 // `copy_from_slice` of a body-local `&mut [u8]` is
                 // `ll_slice_arraycopy_u8` (`rlist.py` `ll_listsetslice`).
                 // Word-item reverse/rotate stay `ll_slice_*` and do not
@@ -5141,11 +5293,50 @@ impl<'a> Lowering<'a> {
                 | "core::ops::index::<Impl>::index_mut"
                     if args.len() == 2 =>
                 {
-                    // Scalar `s[i]` of a window is `&u8` at `data + i`
-                    // after `index < len` (`ll_getitem_nonneg`).
-                    let (ptr, index) =
-                        self.guard_item_index(mir_bb, len, args[0].clone(), args[1].clone())?;
-                    self.window_ptr_add(mir_bb, ptr, index)
+                    let recv_ty = arg_tys[0].as_ref().expect("pair receiver");
+                    if let Some(one_word) = pair_slice_one_word_copy_struct_item(recv_ty, self.llbc)
+                    {
+                        let item_tyref = pair_slice_item_tyref(recv_ty, self.llbc)
+                            .expect("one-word pair slice has an item TyRef");
+                        let kind = self.pair_slice_kind(recv_ty).expect("pair receiver");
+                        if name.ends_with("index_mut") {
+                            let addr = self.emit_path_call(
+                                mir_bb,
+                                majit_ir::rvec::slice_helper_path(
+                                    majit_ir::rvec::SliceOp::GetAddr,
+                                    kind,
+                                ),
+                                vec![args[0].clone(), len, args[1].clone()],
+                                ValueType::Unsigned,
+                            );
+                            self.local_var[dest_local] = Some(LocalValue::ItemAddr(addr.clone()));
+                            addr
+                        } else {
+                            let (ptr, index) = self.guard_item_index(
+                                mir_bb,
+                                len,
+                                args[0].clone(),
+                                args[1].clone(),
+                            )?;
+                            let helper_ty = Self::pair_helper_item_ty(kind);
+                            let word = self.emit_path_call(
+                                mir_bb,
+                                majit_ir::rvec::slice_helper_path(
+                                    majit_ir::rvec::SliceOp::GetItem,
+                                    kind,
+                                ),
+                                vec![ptr, index],
+                                helper_ty,
+                            );
+                            self.wrap_one_word_struct_item(mir_bb, word, &one_word, &item_tyref)?
+                        }
+                    } else {
+                        // Scalar `s[i]` of a window is `&u8` at `data + i`
+                        // after `index < len` (`ll_getitem_nonneg`).
+                        let (ptr, index) =
+                            self.guard_item_index(mir_bb, len, args[0].clone(), args[1].clone())?;
+                        self.window_ptr_add(mir_bb, ptr, index)
+                    }
                 }
                 "core::slice::<Impl>::contains" => {
                     let kind = self.pair_slice_kind(arg_tys[0].as_ref().expect("pair receiver"));
@@ -5168,7 +5359,14 @@ impl<'a> Lowering<'a> {
                             ))
                         })?;
                     let helper_ty = Self::pair_helper_item_ty(kind);
-                    let item = self.retype_word(mir_bb, args[1].clone(), &item_ty, &helper_ty);
+                    let item = if let Some(one_word) = arg_tys[0]
+                        .as_ref()
+                        .and_then(|ty| pair_slice_one_word_copy_struct_item(ty, self.llbc))
+                    {
+                        self.unwrap_one_word_struct_item(mir_bb, args[1].clone(), &one_word)
+                    } else {
+                        self.retype_word(mir_bb, args[1].clone(), &item_ty, &helper_ty)
+                    };
                     self.emit_path_call(
                         mir_bb,
                         majit_ir::rvec::slice_helper_path(majit_ir::rvec::SliceOp::Contains, kind),
@@ -5277,6 +5475,27 @@ impl<'a> Lowering<'a> {
                         return Err(LowerError::Schema(format!(
                             "bb{mir_bb}: {name} is not a pair slice method"
                         )));
+                    } else if let Some(one_word) = arg_tys[0]
+                        .as_ref()
+                        .and_then(|ty| pair_slice_one_word_copy_struct_item(ty, self.llbc))
+                    {
+                        let recv_ty = arg_tys[0].as_ref().expect("pair receiver");
+                        let item_tyref = pair_slice_item_tyref(recv_ty, self.llbc)
+                            .expect("one-word pair slice has an item TyRef");
+                        let kind = self.pair_slice_kind(recv_ty).expect("pair receiver");
+                        let (ptr, index) =
+                            self.guard_item_index(mir_bb, len, args[0].clone(), index)?;
+                        let helper_ty = Self::pair_helper_item_ty(kind);
+                        let word = self.emit_path_call(
+                            mir_bb,
+                            majit_ir::rvec::slice_helper_path(
+                                majit_ir::rvec::SliceOp::GetItem,
+                                kind,
+                            ),
+                            vec![ptr, index],
+                            helper_ty,
+                        );
+                        self.wrap_one_word_struct_item(mir_bb, word, &one_word, &item_tyref)?
                     } else {
                         let kind =
                             self.pair_slice_kind(arg_tys[0].as_ref().expect("pair receiver"));
@@ -6629,13 +6848,45 @@ fn tyref_alloc_vec_adt_node<'l>(ty: &'l TyRef, llbc: &'l Llbc) -> Option<&'l ser
     Some(node)
 }
 
+/// Logical item of a `Vec` whose item is a one-word `Copy` struct
+/// ([`one_word_copy_struct_item`]). Locals stay instances; the buffer
+/// stores [`OneWordStructItem::physical`].
+pub(in crate::front::mir) fn rust_vec_one_word_copy_struct_item(
+    ty: &TyRef,
+    llbc: &Llbc,
+) -> Option<OneWordStructItem> {
+    let node = tyref_alloc_vec_adt_node(ty, llbc)?;
+    let item = adt_node_type_subst(node, llbc).into_iter().next()?;
+    one_word_copy_struct_item(&item, llbc)
+}
+
+/// Item `TyRef` of an `alloc::vec::Vec<T>` by value or behind a pointer.
+pub(in crate::front::mir) fn rust_vec_item_tyref(ty: &TyRef, llbc: &Llbc) -> Option<TyRef> {
+    let node = tyref_alloc_vec_adt_node(ty, llbc)?;
+    let item = adt_node_type_subst(node, llbc).into_iter().next()?;
+    Some(TyRef::Other(item.into()))
+}
+
 /// Physical item spelling of a `Vec` whose item is a one-word `Copy`
 /// struct ([`one_word_copy_struct_item`]). The spelling tables in
 /// `majit_ir::rvec` see this word, not the ADT name.
 fn rust_vec_one_word_copy_struct_physical(ty: &TyRef, llbc: &Llbc) -> Option<String> {
-    let node = tyref_alloc_vec_adt_node(ty, llbc)?;
-    let item = adt_node_type_subst(node, llbc).into_iter().next()?;
-    Some(one_word_copy_struct_item(&item, llbc)?.physical)
+    Some(rust_vec_one_word_copy_struct_item(ty, llbc)?.physical)
+}
+
+/// Logical item of a `&[T]` / `&mut [T]` whose item is a one-word `Copy`
+/// struct ([`one_word_copy_struct_item`]).
+pub(in crate::front::mir) fn pair_slice_one_word_copy_struct_item(
+    ty: &TyRef,
+    llbc: &Llbc,
+) -> Option<OneWordStructItem> {
+    one_word_copy_struct_item(tyref_slice_elem(ty, llbc)?, llbc)
+}
+
+/// Element `TyRef` of a `&[T]` / `&mut [T]` / `*const [T]` / `*mut [T]`.
+pub(in crate::front::mir) fn pair_slice_item_tyref(ty: &TyRef, llbc: &Llbc) -> Option<TyRef> {
+    let item = tyref_slice_elem(ty, llbc)?;
+    Some(TyRef::Other(item.clone().into()))
 }
 
 /// AST spelling of a one-word `alloc::vec::Vec<T>`, by value, behind a

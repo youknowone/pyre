@@ -12160,6 +12160,25 @@ pub(crate) fn one_word_copy_struct_item(
     })
 }
 
+/// Physical word register of [`OneWordStructItem`].
+impl OneWordStructItem {
+    pub(in crate::front::mir) fn word_value_type(&self) -> ValueType {
+        if self.signed {
+            ValueType::Int
+        } else {
+            ValueType::Unsigned
+        }
+    }
+}
+
+/// [`one_word_copy_struct_item`] of a `TyRef` node.
+pub(in crate::front::mir) fn tyref_one_word_copy_struct_item(
+    ty: &TyRef,
+    llbc: &Llbc,
+) -> Option<OneWordStructItem> {
+    one_word_copy_struct_item(tyref_node(ty, llbc)?, llbc)
+}
+
 pub(in crate::front::mir) fn value_type_is_transparent_scalar_word(ty: &ValueType) -> bool {
     matches!(
         ty,

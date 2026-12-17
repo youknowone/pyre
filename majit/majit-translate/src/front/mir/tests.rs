@@ -16436,6 +16436,150 @@ pub(in crate::front::mir) fn copy_struct_index_mut_slot_write_fixture()
     (llbc, adt, vec_ty)
 }
 
+fn copy_struct_copy_impls() -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
+    (
+        vec![marker_copy_trait_decl()],
+        vec![copy_impl_json(named_adt(1, vec![]))],
+    )
+}
+
+fn copy_struct_unit_ty() -> serde_json::Value {
+    serde_json::json!({
+        "Adt": {
+            "id": 2,
+            "builtin": "Tuple",
+            "generics": {
+                "regions": [],
+                "types": [],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    })
+}
+
+/// `fn f(v: &Vec<Item>, i: usize) -> Item { v[i] }`
+fn copy_struct_index_read_fixture() -> Llbc {
+    let usize_ty = usize_ty();
+    let adt = copy_struct_ty();
+    let vec_ty = vec_of(adt.clone());
+    let vec_ref = interior_shared(vec_ty.clone());
+    let elem_ref = interior_shared(adt.clone());
+    let caller = interior_caller(
+        "read_copy_struct_index",
+        2,
+        vec![vec_ref.clone(), usize_ty.clone()],
+        adt.clone(),
+        vec![
+            interior_local(0, None, &adt),
+            interior_local(1, Some("v"), &vec_ref),
+            interior_local(2, Some("i"), &usize_ty),
+            interior_local(3, Some("slot"), &elem_ref),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call_with_types(
+                    1,
+                    vec![
+                        interior_copy(interior_place(1, &vec_ref)),
+                        interior_copy(interior_place(2, &usize_ty)),
+                    ],
+                    interior_place(3, &elem_ref),
+                    2,
+                    1,
+                    vec![adt.clone(), usize_ty.clone()],
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(0, &adt),
+                    interior_use(interior_deref(3, &elem_ref, &adt)),
+                )],
+                interior_return(),
+            ),
+        ],
+    );
+    let index = interior_index_opaque(1, &vec_ty, &vec_ref, &usize_ty, &elem_ref);
+    let (traits, impls) = copy_struct_copy_impls();
+    llbc_with_types_traits(
+        "fixture",
+        copy_struct_decls(),
+        vec![caller, index],
+        traits,
+        impls,
+    )
+}
+
+fn helper_leaf_calls<'a>(ops: &'a [&SpaceOperation], leaf: &str) -> Vec<&'a SpaceOperation> {
+    ops.iter()
+        .copied()
+        .filter(|op| match &op.kind {
+            OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                ..
+            } => segments.last().map(String::as_str) == Some(leaf),
+            _ => false,
+        })
+        .collect()
+}
+
+fn assert_one_word_getitem_wraps_fresh_instance(
+    ops: &[&SpaceOperation],
+    getitem_leaf: &str,
+    field: &str,
+) {
+    let gets = helper_leaf_calls(ops, getitem_leaf);
+    assert!(!gets.is_empty(), "must call {getitem_leaf}; ops={ops:?}");
+    for op in &gets {
+        let OpKind::Call { result_ty, .. } = &op.kind else {
+            unreachable!()
+        };
+        assert!(
+            matches!(result_ty, ValueType::Unsigned | ValueType::Int),
+            "{getitem_leaf} must return the field word, not an instance; result_ty={result_ty:?} ops={ops:?}"
+        );
+    }
+    assert!(
+        ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::Call {
+                target: CallTarget::SyntheticTransparentCtor { .. },
+                ..
+            }
+        )),
+        "must construct a fresh instance; ops={ops:?}"
+    );
+    assert!(
+        ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::FieldWrite { field: f, ty: ValueType::Unsigned | ValueType::Int, .. }
+                if f.name == field
+        )),
+        "must FieldWrite the loaded word into {field}; ops={ops:?}"
+    );
+}
+
+fn assert_one_word_store_unwraps_field_word(
+    ops: &[&SpaceOperation],
+    store_leaf: &str,
+    field: &str,
+) {
+    assert!(
+        ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::FieldRead { field: f, ty: ValueType::Unsigned | ValueType::Int, .. }
+                if f.name == field
+        )),
+        "must FieldRead {field} before the Int store; ops={ops:?}"
+    );
+    assert!(
+        !helper_leaf_calls(ops, store_leaf).is_empty(),
+        "must call {store_leaf}; ops={ops:?}"
+    );
+}
+
 fn assert_no_clone_leaf(ops: &[&SpaceOperation], what: &str) {
     assert!(
         !call_leafs(ops).iter().any(|leaf| *leaf == "clone"),
@@ -64719,12 +64863,33 @@ fn interior_vec_of(elem: &serde_json::Value) -> serde_json::Value {
     })
 }
 
+fn interior_index_opaque(
+    def_id: u64,
+    vec_ty: &serde_json::Value,
+    vec_ref: &serde_json::Value,
+    usize_ty: &serde_json::Value,
+    elem_ref: &serde_json::Value,
+) -> serde_json::Value {
+    interior_vec_index_opaque(def_id, vec_ty, vec_ref, usize_ty, elem_ref, "index")
+}
+
 fn interior_index_mut_opaque(
     def_id: u64,
     vec_ty: &serde_json::Value,
     vec_ref: &serde_json::Value,
     usize_ty: &serde_json::Value,
     elem_ref: &serde_json::Value,
+) -> serde_json::Value {
+    interior_vec_index_opaque(def_id, vec_ty, vec_ref, usize_ty, elem_ref, "index_mut")
+}
+
+fn interior_vec_index_opaque(
+    def_id: u64,
+    vec_ty: &serde_json::Value,
+    vec_ref: &serde_json::Value,
+    usize_ty: &serde_json::Value,
+    elem_ref: &serde_json::Value,
+    leaf: &str,
 ) -> serde_json::Value {
     let impl_seg = serde_json::json!({"Impl": {"Ty": {
         "skip_binder": {"Value": [1, vec_ty]},
@@ -64738,7 +64903,7 @@ fn interior_index_mut_opaque(
                 {"Ident": ["vec", 0]},
                 {"Ident": ["Vec", 0]},
                 impl_seg,
-                {"Ident": ["index_mut", 0]}
+                {"Ident": [leaf, 0]}
             ],
             "span": interior_span(),
             "source_text": null,
@@ -68211,74 +68376,61 @@ fn interior_field_write_of_vec_index_mut() {
     );
 }
 
-fn index_mut_slot_write_is_item_store(ops: &[&SpaceOperation]) -> bool {
-    ops.iter().any(|op| match &op.kind {
-        OpKind::ArrayWrite { .. } => true,
-        OpKind::Call {
-            target: CallTarget::FunctionPath { segments, .. },
-            ..
-        } => segments.iter().any(|seg| seg.contains("setitem")),
-        _ => false,
-    })
-}
-
-/// `(*p) = v` after `index_mut` is a slot store (`ll_setitem_fast` /
-/// Int `ll_vec_setitem_fast_i`) when the element is addressable. A
-/// Copy instance item that is not yet addressable declines rather than
-/// field-writing the old instance. Step 2 wrap/unwrap is not required
-/// for this pin: decline and an Int slot store are both accepted.
+/// `(*p) = v` after `index_mut` is an Int slot store of the field word
+/// (`ll_vec_setitem_fast_i`) after a `FieldRead` of that word.
 fn assert_index_mut_slot_write_is_item_store(
     result: Result<FunctionGraph, super::LowerError>,
     what: &str,
     forbid_field_writes: bool,
 ) {
-    match result {
-        Ok(graph) => {
-            let ops = graph_ops(&graph);
-            assert!(
-                index_mut_slot_write_is_item_store(&ops),
-                "{what}: IndexMut slot write must store the item word or pointer; ops={ops:?}"
-            );
-            if forbid_field_writes {
-                let field_writes: Vec<&str> = ops
-                    .iter()
-                    .filter_map(|op| match &op.kind {
-                        OpKind::FieldWrite { field, .. } => Some(field.name.as_str()),
-                        OpKind::InteriorFieldWrite { field, .. } => Some(field.name.as_str()),
-                        _ => None,
-                    })
-                    .collect();
-                assert!(
-                    field_writes.is_empty(),
-                    "{what}: IndexMut slot write must not field-write the instance; field_writes={field_writes:?} ops={ops:?}"
-                );
-            } else {
-                assert!(
-                    !ops.iter()
-                        .any(|op| matches!(op.kind, OpKind::InteriorFieldWrite { .. })),
-                    "{what}: slot write must not field-write the instance; ops={ops:?}"
-                );
+    let graph = result.unwrap_or_else(|err| {
+        panic!("{what}: IndexMut slot write must store the Int field word; {err:?}")
+    });
+    let ops = graph_ops(&graph);
+    assert!(
+        !helper_leaf_calls(&ops, "ll_vec_setitem_fast_i").is_empty(),
+        "{what}: IndexMut slot write must call ll_vec_setitem_fast_i; ops={ops:?}"
+    );
+    assert!(
+        ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::FieldRead {
+                ty: ValueType::Unsigned | ValueType::Int,
+                ..
             }
-            assert!(
-                !call_leafs(&ops)
-                    .iter()
-                    .any(|leaf| *leaf == "index_mut" || *leaf == "__deref_write"),
-                "{what}: ops={ops:?}"
-            );
-        }
-        Err(super::LowerError::Unsupported(msg)) => {
-            assert!(
-                msg.contains("deref store is not a field, array element, or raw word"),
-                "{what}: IndexMut slot write must store the Int/item word or decline; {msg}"
-            );
-        }
-        Err(err) => panic!("{what}: {err:?}"),
+        )),
+        "{what}: IndexMut slot write must FieldRead the field word; ops={ops:?}"
+    );
+    if forbid_field_writes {
+        let field_writes: Vec<&str> = ops
+            .iter()
+            .filter_map(|op| match &op.kind {
+                OpKind::FieldWrite { field, .. } => Some(field.name.as_str()),
+                OpKind::InteriorFieldWrite { field, .. } => Some(field.name.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            field_writes.is_empty(),
+            "{what}: IndexMut slot write must not field-write the instance; field_writes={field_writes:?} ops={ops:?}"
+        );
+    } else {
+        assert!(
+            !ops.iter()
+                .any(|op| matches!(op.kind, OpKind::InteriorFieldWrite { .. })),
+            "{what}: slot write must not field-write the instance; ops={ops:?}"
+        );
     }
+    assert!(
+        !call_leafs(&ops)
+            .iter()
+            .any(|leaf| *leaf == "index_mut" || *leaf == "__deref_write"),
+        "{what}: ops={ops:?}"
+    );
 }
 
-/// `storage[i] = v` through `Vec::index_mut` stores a new item
-/// (`rlist.py` `ll_setitem_fast` / Int `ll_vec_setitem_fast_i`) or
-/// declines. It does not field-write the instance the old slot pointed at.
+/// `storage[i] = v` through `Vec::index_mut` stores `v.value` through
+/// Int `ll_vec_setitem_fast_i`.
 #[test]
 fn vec_index_mut_slot_write_of_copy_struct_is_item_store() {
     let (llbc, _adt, _vec_ty) = copy_struct_index_mut_slot_write_fixture();
@@ -68290,9 +68442,8 @@ fn vec_index_mut_slot_write_of_copy_struct_is_item_store() {
 }
 
 /// `engine::<Impl>::set` is `marks[i] = Optioned::some(x)`: IndexMut then
-/// `*p = v`. The front stores a new item (`rlist.py` `ll_setitem_fast` /
-/// Int `ll_vec_setitem_fast_i`) or declines; it does not field-write the
-/// instance. Element wrap/unwrap is step 2.
+/// `*p = v`. The front stores the field word through Int
+/// `ll_vec_setitem_fast_i`.
 #[test]
 fn engine_set_index_mut_slot_write_is_item_store() {
     let Some(llbc) = crate::test_support::load_ullbc_if_present(
@@ -68341,6 +68492,258 @@ fn engine_set_index_mut_slot_write_is_item_store() {
         seen += 1;
     }
     assert!(seen > 0, "no engine::<Impl>::set body");
+}
+
+/// `fn f(v: &Vec<Item>, i: usize) -> Item { v[i] }` loads the Int word
+/// then constructs a fresh instance.
+#[test]
+fn one_word_struct_vec_index_read_builds_fresh_instance() {
+    let llbc = copy_struct_index_read_fixture();
+    let graph = crate::test_support::lower_function(&llbc, "read_copy_struct_index")
+        .expect("lower Vec index of a one-word Copy struct");
+    let ops = graph_ops(&graph);
+    assert_one_word_getitem_wraps_fresh_instance(&ops, "ll_vec_getitem_fast_i", "value");
+}
+
+/// `v[i] = x` stores `x.value` through Int `ll_vec_setitem_fast_i`.
+#[test]
+fn one_word_struct_vec_index_mut_store_writes_field_word() {
+    let (llbc, _adt, _vec_ty) = copy_struct_index_mut_slot_write_fixture();
+    let graph = crate::test_support::lower_function(&llbc, "write_copy_struct_slot")
+        .expect("lower Vec index_mut store of a one-word Copy struct");
+    let ops = graph_ops(&graph);
+    assert_one_word_store_unwraps_field_word(&ops, "ll_vec_setitem_fast_i", "value");
+}
+
+/// `v.push(x)` appends `x.value`.
+#[test]
+fn one_word_struct_vec_push_writes_field_word() {
+    let adt = copy_struct_ty();
+    let vec_ty = vec_of(adt.clone());
+    let (traits, impls) = copy_struct_copy_impls();
+    let llbc = std_extern_call_fixture_with_types_and_traits(
+        "push_copy_struct",
+        &["alloc", "vec", "<Impl>", "push"],
+        &[vec_ty, adt],
+        copy_struct_unit_ty(),
+        copy_struct_decls(),
+        traits,
+        impls,
+    );
+    let graph = crate::test_support::lower_function(&llbc, "push_copy_struct")
+        .expect("lower Vec::push of a one-word Copy struct");
+    let ops = graph_ops(&graph);
+    assert_one_word_store_unwraps_field_word(&ops, "ll_vec_append_i", "value");
+}
+
+/// `s.get(i)` on `&[Item]` loads the Int word then constructs a fresh instance.
+#[test]
+fn one_word_struct_slice_get_builds_fresh_instance() {
+    let usize_ty = usize_ty();
+    let adt = copy_struct_ty();
+    let slice_ty = interior_slice_shared(adt.clone());
+    let caller = interior_caller(
+        "get_copy_struct_slice",
+        2,
+        vec![slice_ty.clone(), usize_ty.clone()],
+        adt.clone(),
+        vec![
+            interior_local(0, None, &adt),
+            interior_local(1, Some("s"), &slice_ty),
+            interior_local(2, Some("i"), &usize_ty),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                slice_get_call(
+                    1,
+                    vec![
+                        interior_copy(interior_place(1, &slice_ty)),
+                        interior_copy(interior_place(2, &usize_ty)),
+                    ],
+                    interior_place(0, &adt),
+                    2,
+                    1,
+                    &adt,
+                    &usize_ty,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(vec![], interior_return()),
+        ],
+    );
+    let get = interior_opaque(
+        1,
+        &["core", "slice", "<Impl>", "get"],
+        vec![slice_ty, usize_ty],
+        adt,
+    );
+    let (traits, impls) = copy_struct_copy_impls();
+    let llbc = llbc_with_types_traits(
+        "fixture",
+        copy_struct_decls(),
+        vec![caller, get],
+        traits,
+        impls,
+    );
+    let graph = crate::test_support::lower_function(&llbc, "get_copy_struct_slice")
+        .expect("lower slice get of a one-word Copy struct");
+    let ops = graph_ops(&graph);
+    assert_one_word_getitem_wraps_fresh_instance(&ops, "ll_slice_getitem_fast_i", "value");
+}
+
+/// Clone of `Vec<Item>` is the Int copy with no per-item FieldRead/FieldWrite.
+#[test]
+fn one_word_struct_vec_clone_has_no_per_item_conversion() {
+    let vec_ty = vec_of(copy_struct_ty());
+    let (llbc, graph) = lower_trait_clone_ext(
+        "clone_copy_struct_vec_no_item_conv",
+        vec_ty.clone(),
+        copy_struct_decls(),
+        Some(named_adt(1, vec![])),
+    );
+    let ops = graph_ops(&graph);
+    assert_eq!(
+        super::specialized_trait_clone_list_target(&trait_clone_kind_payload(vec_ty), &llbc)
+            .map(|(path, _)| path),
+        Some(vec!["list".to_string()]),
+        "Vec of a named one-word Copy struct is ll_copy"
+    );
+    assert_list_copies(&ops, 1, "Vec<CopyStruct>");
+    assert_no_clone_leaf(&ops, "Vec<CopyStruct>");
+    let item_fields: Vec<&str> = ops
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::FieldRead { field, .. } | OpKind::FieldWrite { field, .. }
+                if field.name == "value" =>
+            {
+                Some(field.name.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        item_fields.is_empty(),
+        "clone must not convert items; field ops={item_fields:?} ops={ops:?}"
+    );
+}
+
+/// `for x in s.iter()` over `&[Item]` wraps each loaded word.
+#[test]
+fn one_word_struct_slice_iter_builds_fresh_instance() {
+    let adt = copy_struct_ty();
+    let slice_ty = interior_slice_shared(adt.clone());
+    let iter_ty = named_adt(2, vec![adt.clone()]);
+    let elem_ref = interior_shared(adt.clone());
+    let opt_ty = named_adt(3, vec![elem_ref.clone()]);
+    let iter_mut = serde_json::json!({"Ref": [null, iter_ty.clone(), "Mut"]});
+    let payload_field = serde_json::json!({
+        "kind": {"Projection": [interior_place(3, &opt_ty), {"Field": [1, 0]}]},
+        "ty": elem_ref
+    });
+    let caller = interior_caller(
+        "iter_copy_struct_slice",
+        1,
+        vec![slice_ty.clone()],
+        adt.clone(),
+        vec![
+            interior_local(0, None, &adt),
+            interior_local(1, Some("s"), &slice_ty),
+            interior_local(2, Some("iter"), &iter_ty),
+            interior_local(3, Some("opt"), &opt_ty),
+            interior_local(4, Some("iter_ref"), &iter_mut),
+            interior_local(5, Some("slot"), &elem_ref),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call(
+                    1,
+                    vec![interior_copy(interior_place(1, &slice_ty))],
+                    interior_place(2, &iter_ty),
+                    2,
+                    1,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(4, &iter_mut),
+                    interior_mut_ref_rvalue(interior_place(2, &iter_ty)),
+                )],
+                interior_call(
+                    2,
+                    vec![interior_copy(interior_place(4, &iter_mut))],
+                    interior_place(3, &opt_ty),
+                    4,
+                    3,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(
+                vec![
+                    interior_assign(interior_place(5, &elem_ref), interior_use(payload_field)),
+                    interior_assign(
+                        interior_place(0, &adt),
+                        interior_use(interior_deref(5, &elem_ref, &adt)),
+                    ),
+                ],
+                interior_return(),
+            ),
+        ],
+    );
+    let slice_iter = interior_opaque(
+        1,
+        &["core", "slice", "<Impl>", "iter"],
+        vec![slice_ty],
+        iter_ty,
+    );
+    let next = interior_opaque(
+        2,
+        &["core", "slice", "iter", "<Impl>", "next"],
+        vec![iter_mut],
+        opt_ty,
+    );
+    let mut decls = copy_struct_decls();
+    decls.push(type_decl_struct(
+        2,
+        &["core", "slice", "iter", "Iter"],
+        vec![],
+    ));
+    decls.push(option_enum(3));
+    let (traits, impls) = copy_struct_copy_impls();
+    let llbc = llbc_with_types_traits(
+        "fixture",
+        decls,
+        vec![caller, slice_iter, next],
+        traits,
+        impls,
+    );
+    let graph = crate::test_support::lower_function(&llbc, "iter_copy_struct_slice")
+        .expect("lower slice iter of a one-word Copy struct");
+    let ops = graph_ops(&graph);
+    assert_one_word_getitem_wraps_fresh_instance(&ops, "ll_slice_getitem_fast_i", "value");
+}
+
+/// `v.remove(i)` wraps the popped Int word as a fresh instance.
+#[test]
+fn one_word_struct_vec_remove_builds_fresh_instance() {
+    let adt = copy_struct_ty();
+    let vec_ty = vec_of(adt.clone());
+    let (traits, impls) = copy_struct_copy_impls();
+    let llbc = std_extern_call_fixture_with_types_and_traits(
+        "remove_copy_struct",
+        &["alloc", "vec", "<Impl>", "remove"],
+        &[vec_ty, usize_ty()],
+        adt,
+        copy_struct_decls(),
+        traits,
+        impls,
+    );
+    let graph = crate::test_support::lower_function(&llbc, "remove_copy_struct")
+        .expect("lower Vec::remove of a one-word Copy struct");
+    let ops = graph_ops(&graph);
+    assert_one_word_getitem_wraps_fresh_instance(&ops, "ll_vec_pop_nonneg_i", "value");
 }
 
 fn interior_u8_array16() -> serde_json::Value {
