@@ -1156,6 +1156,12 @@ impl<'a> Lowering<'a> {
         let Some((_, _, field_ty, _, _)) = self.resolve_adt_field(&pointee, &field_payload)? else {
             return Ok(false);
         };
+        // Dest type decides the pair (`rmodel.py` `Repr`). The field
+        // `Box<[T]>` is the producer; a dest that is not leftover F1
+        // stays one word (`copy_struct` fixture `&[T]` without a
+        // length slot).
+        let dest_leftover = tyref_is_leftover_f1_slice_value(dest_ty, self.llbc)
+            || tyref_is_leftover_f1_fat_box(dest_ty, self.llbc);
         let place = Place {
             kind: PlaceKind::Projection(
                 Box::new(Place {
@@ -1172,8 +1178,25 @@ impl<'a> Lowering<'a> {
             ),
             ty: field_ty,
         };
-        let res = self.resolve_place(mir_bb, place)?;
-        self.local_var[dest_local] = Some(LocalValue::One(res));
+        if dest_leftover {
+            let Some((ptr, len)) = self.f1_fat_field_parts(mir_bb, &place)? else {
+                return Err(LowerError::Unsupported(format!(
+                    "bb{mir_bb}: leftover F1 UnsafeCell Deref without a length word"
+                )));
+            };
+            if self.len_shadow.get(dest_local).copied().flatten().is_none() {
+                return Err(LowerError::Unsupported(format!(
+                    "bb{mir_bb}: leftover F1 UnsafeCell Deref dest has no length slot"
+                )));
+            }
+            self.bind_pair_local(mir_bb, dest_local, ptr, len, None, None);
+        } else if self.len_shadow.get(dest_local).copied().flatten().is_some() {
+            // Window / harvested-pair dest keeps `is_pair_call`.
+            return Ok(false);
+        } else {
+            let res = self.resolve_place(mir_bb, place)?;
+            self.local_var[dest_local] = Some(LocalValue::One(res));
+        }
         let bb_id = self.emit_bb(mir_bb);
         let target_bb = self.block_id[target];
         let link_args = self.edge_args(mir_bb, target)?;
@@ -7474,6 +7497,9 @@ impl<'a> Lowering<'a> {
                 {
                     return Ok((None, len));
                 }
+                if let Some(len) = self.leftover_f1_len_word(mir_bb, &place)? {
+                    return Ok((None, len));
+                }
                 if let Some(seq) = self.item_seq_of_place(&place) {
                     return Ok((None, self.item_seq_len(mir_bb, seq)?));
                 }
@@ -8006,6 +8032,12 @@ impl<'a> Lowering<'a> {
                                 continue;
                             }
                             let op_ty = operand_tyref(&op).map(clone_tyref);
+                            let place_len = match &op {
+                                Operand::Copy(place) | Operand::Move(place) => {
+                                    self.array_view_logical_len_for_place(place)
+                                }
+                                Operand::Const(_) => None,
+                            };
                             let mut var = self.resolve_operand(mir_bb, op)?;
                             // Field of an aggregate. Same `UnionError`
                             // adaptation as [`Self::emit_projection_write`].
@@ -8014,6 +8046,32 @@ impl<'a> Lowering<'a> {
                                     self.materialize_shared_interior_borrow(mir_bb, &var, ty)?
                             {
                                 var = copied;
+                            }
+                            // Dest is F1 `two_word_fat_struct`. Recover the
+                            // length the producer already holds (`rtuple.py`
+                            // `TupleRepr.newtuple`): a FatLen sibling of a
+                            // marked field read, or a numeric-array view
+                            // length recorded with the data word.
+                            if ctor
+                                .fields
+                                .get(i)
+                                .is_some_and(AggregateField::stores_ptr_len_pair)
+                            {
+                                let bb_id = self.emit_bb(mir_bb);
+                                let len = place_len
+                                    .or_else(|| self.array_view_logical_len_for_var(&var))
+                                    .or_else(|| {
+                                        self.fat_component(
+                                            bb_id,
+                                            &var,
+                                            crate::model::VecFieldPart::FatLen,
+                                        )
+                                    });
+                                if let Some(len) = len {
+                                    arg_vars.push(var);
+                                    pair_lens.push(Some(len));
+                                    continue;
+                                }
                             }
                             arg_vars.push(var);
                             pair_lens.push(None);
@@ -8249,7 +8307,12 @@ impl<'a> Lowering<'a> {
                         .copied()
                         .flatten()
                         .is_some()
-                    && self.result_pair_slice_kind(&place.ty).is_some()
+                    && (self.result_pair_slice_kind(&place.ty).is_some()
+                        || tyref_result_ok_is_leftover_f1(
+                            &place.ty,
+                            self.llbc,
+                            self.static_addrs.error_carrier,
+                        ))
                 {
                     let res = self
                         .graph
@@ -8291,7 +8354,8 @@ impl<'a> Lowering<'a> {
                 // niche-pointer Discriminant arm emits (`push_niche_is_some`).
                 // `Constant(None)` is Void (`pairtype(Repr, VoidRepr)`);
                 // integer 0 is not a pointer null (`lltype.nullptr`).
-                if tyref_is_u8_window(&place.ty, self.llbc)
+                if (tyref_is_u8_window(&place.ty, self.llbc)
+                    || tyref_option_payload_is_leftover_f1(&place.ty, self.llbc))
                     && let Some((data, _)) = self.pair_place_parts(mir_bb, &place)?
                 {
                     let res = self
@@ -11530,7 +11594,9 @@ impl<'a> Lowering<'a> {
         var: &Variable,
     ) -> Option<InputCcharpKind> {
         match self.input_param_origin(var)? {
-            crate::model::InputParam::Length(_) => Some(InputCcharpKind::CastIntToPtr),
+            crate::model::InputParam::Length(_) | crate::model::InputParam::ReturnLen => {
+                Some(InputCcharpKind::CastIntToPtr)
+            }
             crate::model::InputParam::TaggedOptionDisc(_) => None,
             crate::model::InputParam::Data(local) => {
                 let ty = clone_tyref(&self.body.locals.locals.get(local)?.ty);
@@ -13399,12 +13465,24 @@ impl<'a> Lowering<'a> {
             field = field.with_vec_part(crate::model::VecFieldPart::FatVtable);
         }
         let f1_field = field.vec_part.is_none()
-            && (tyref_is_f1_fat_field(&field_ty, self.llbc)
-                || tyref_is_f1_fat_field(&place_ty, self.llbc));
+            && (tyref_is_f1_two_word_field(&field_ty, self.llbc)
+                || tyref_is_f1_two_word_field(&place_ty, self.llbc));
+        let leftover_f1_data = tyref_leftover_f1_address_data(&field_ty, self.llbc)
+            || tyref_leftover_f1_address_data(&place_ty, self.llbc);
         if f1_field {
             // `rtuple.py` `TupleRepr.getitem_internal`: the data word of
             // `two_word_fat_struct`, never the STRUCT as one value.
+            // Item 0 is Address (`history.py` `getkind` → `'int'`),
+            // including a harvested pair `&[usize]`. A `Box<[String]>`
+            // interned as `SomeList` of `Ptr(STR)` (`rlist.py`) keeps
+            // that Ref.
             field = field.with_vec_part(crate::model::VecFieldPart::FatData);
+            if !tyref_f1_fat_data_keeps_list_ref(&field_ty, self.llbc)
+                && !tyref_f1_fat_data_keeps_list_ref(&place_ty, self.llbc)
+            {
+                ty = f1_stored_data_value_type();
+                FunctionGraph::set_concretetype_of_inline(&res, concretetype_for_field(&ty));
+            }
         }
         let field_base = base.clone();
         let field_name_for_ann = field.name.clone();
@@ -13453,6 +13531,9 @@ impl<'a> Lowering<'a> {
             || peel_unsafecell_box_to_slice_spelling(&place_ty, self.llbc).is_some()
         {
             self.fat_box_vars.push(res.clone());
+        }
+        if f1_field && leftover_f1_data {
+            return Ok(res);
         }
         // The option (or the guard itself) is the reference
         // `OwnerRootGuard::new` stored. A later `.0 as *mut T`
@@ -13913,13 +13994,38 @@ impl<'a> Lowering<'a> {
         } else {
             (value, ty)
         };
-        if field.vec_part.is_none()
-            && tyref_is_f1_fat_field(dest_ty, self.llbc)
-            && !tyref_is_option_of_w1_str(dest_ty, self.llbc)
-        {
+        if field.vec_part.is_none() && tyref_is_f1_two_word_field(dest_ty, self.llbc) {
             let mut field = field;
-            let data_ty = if tyref_is_u8_window_field(dest_ty, self.llbc) {
+            if tyref_is_u8_window_field(dest_ty, self.llbc) {
                 field = field.with_owner_declared_gc(Some(false));
+            }
+            if tyref_leftover_f1_address_data(dest_ty, self.llbc) {
+                let data_ty = f1_stored_data_value_type();
+                let supplied = match &value {
+                    LinkArg::Value(var) => self
+                        .fat_component(bb_id, var, crate::model::VecFieldPart::FatLen)
+                        .map(LinkArg::Value),
+                    _ => None,
+                };
+                let len = f1_len_or_null(&self.graph, &value, supplied).map_err(|err| {
+                    LowerError::Unsupported(format!(
+                        "{err}; field={} ty={}",
+                        field.name,
+                        tyref_to_ast_string(dest_ty, self.llbc)
+                    ))
+                })?;
+                emit_fat_data_len_field_writes(
+                    &mut self.graph,
+                    bb_id,
+                    base,
+                    field,
+                    value,
+                    len,
+                    data_ty,
+                );
+                return Ok(());
+            }
+            let data_ty = if tyref_is_u8_window_field(dest_ty, self.llbc) {
                 ValueType::Unsigned
             } else {
                 fat_part_value_type(crate::model::VecFieldPart::FatData, field.owner_declared_gc)
@@ -14519,13 +14625,16 @@ impl<'a> Lowering<'a> {
             copy_inlined_struct && self.place_is_gcarray_item_inlined_struct(&place);
         // A pair slice's `PtrMetadata` is its length word. A window's is
         // the same length word (`FatLen`). A fat `&dyn Trait` pair's is
-        // the vtable word (`FatMeta`).
+        // the vtable word (`FatMeta`). Leftover F1 `&[T]` is `FatLen`
+        // of `two_word_fat_struct` (`rtuple.py` `TupleRepr`).
         if let PlaceKind::Projection(inner, ProjectionElem::Atom(atom)) = &place.kind
             && atom == "PtrMetadata"
             && (self.pair_slice_kind(&inner.ty).is_some()
                 || tyref_is_u8_window(&inner.ty, self.llbc)
                 || tyref_is_mut_u8_slice(&inner.ty, self.llbc)
-                || tyref_is_fat_dyn(&inner.ty, self.llbc))
+                || tyref_is_fat_dyn(&inner.ty, self.llbc)
+                || (tyref_is_f1_shared_fat_slice(&inner.ty, self.llbc)
+                    && self.pair_slice_kind(&inner.ty).is_none()))
             && let Some((_, len)) = self.pair_place_parts(mir_bb, inner)?
         {
             return Ok(len);
@@ -14681,6 +14790,13 @@ impl<'a> Lowering<'a> {
                     tyref_is_u8_window(&loc.ty, self.llbc)
                         || tyref_is_fat_dyn(&loc.ty, self.llbc)
                         || self.result_pair_slice_kind(&loc.ty).is_some()
+                        || tyref_is_leftover_f1_slice_value(&loc.ty, self.llbc)
+                        || tyref_option_payload_is_leftover_f1(&loc.ty, self.llbc)
+                        || tyref_result_ok_is_leftover_f1(
+                            &loc.ty,
+                            self.llbc,
+                            self.static_addrs.error_carrier,
+                        )
                 }) {
                     Ok(self.local_var[local]
                         .as_ref()
@@ -16068,6 +16184,12 @@ impl<'a> Lowering<'a> {
                         })
                     });
                     let is_slice = slice_elem.is_some();
+                    if !is_string_byte_view
+                        && !is_list_view
+                        && let Some(len) = self.leftover_f1_len_word(mir_bb, inner.as_ref())?
+                    {
+                        return Ok(len);
+                    }
                     let base = self.resolve_place(mir_bb, *inner)?;
                     let bb_id = self.emit_bb(mir_bb);
                     if let Some(meta) =
@@ -16076,13 +16198,13 @@ impl<'a> Lowering<'a> {
                         return Ok(meta);
                     }
                     if is_slice {
-                        return Ok(self.emit_slice_len(
+                        return self.emit_slice_len(
                             bb_id,
                             &base,
                             is_string_byte_view,
                             is_list_view,
                             array_type_id,
-                        ));
+                        );
                     }
                     return Ok(base);
                 }
@@ -17237,7 +17359,7 @@ impl<'a> Lowering<'a> {
                     && !pair_slice
                     && (field_place_ty
                         .as_ref()
-                        .is_some_and(|ty| tyref_is_f1_fat_field(ty, self.llbc))
+                        .is_some_and(|ty| tyref_is_f1_two_word_field(ty, self.llbc))
                         || (spelling_of_peeled_referent
                             && crate::fat_ptr_layout::spelling_is_f1_item_ops(&field_ty)
                             && !peeled_slice_item_is_object_pointer(&field_ty)));

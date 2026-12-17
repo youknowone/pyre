@@ -1352,6 +1352,7 @@ impl<'a> Lowering<'a> {
                 sum: None,
                 ok_vsid: self.stamp_variant_vsid(dest_ty, "Ok")?,
                 err_vsid: self.stamp_variant_vsid(dest_ty, "Err")?,
+                ok_len: None,
             });
         let target_bb = self.block_id[target];
         let link_args = self.edge_args(mir_bb, target)?;

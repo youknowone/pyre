@@ -95,9 +95,10 @@ pub fn spelling_is_dyn_fat_field(s: &str) -> bool {
 
 /// A pointer to an unsized pointee (`dyn Trait`, `[T]`, `str`) is two
 /// words: data then metadata (`lltype` models that as a struct).
-/// `Option` of such a pointer keeps the same two-word value.
+/// `Option` of a leftover-F1 / window slice keeps that two-word value.
+/// `Option<&str>` is one `Ptr(STR)` word (`rstr.py` `STR`).
 pub fn spelling_is_fat_ptr(s: &str) -> bool {
-    unsized_pointee(s).is_some()
+    !spelling_is_option_of_shared_str_ref(s) && unsized_pointee(s).is_some()
 }
 
 /// Payload of a `Cell<T>` / `UnsafeCell<T>` field. Both are
@@ -129,8 +130,8 @@ fn spelling_is_mut_unsized_ref(s: &str) -> bool {
 }
 
 /// Bare `&str` / `&'a str` is one `Ptr(STR)` word (`rstr.py` `STR`).
-/// `Option<&str>` / `Box<str>` / `*const str` stay two-word F1 storage.
-fn spelling_is_w1_str_ref(s: &str) -> bool {
+/// `Box<str>` / `*const str` stay two-word F1 storage.
+pub fn spelling_is_w1_str_ref(s: &str) -> bool {
     let s = s.trim();
     if wrapper_inner(s, &["Option", "Box", "Arc", "Rc"]).is_some() {
         return false;
@@ -141,10 +142,25 @@ fn spelling_is_w1_str_ref(s: &str) -> bool {
     pointer_pointee(s).is_some_and(|p| p.trim() == "str")
 }
 
+/// `Option<&str>` / `Option<&'a str>` / Charon-peeled `Option<str>` is
+/// one `Ptr(STR)` word (`tyref_is_option_of_w1_str`). Does not peel
+/// `Box` / `Arc` / `Rc` and does not suffix-match `::str`, so
+/// `Option<Box<str>>` stays two-word F1.
+pub fn spelling_is_option_of_shared_str_ref(s: &str) -> bool {
+    let Some(inner) = wrapper_inner(s, &["Option"]) else {
+        return false;
+    };
+    let inner = inner.trim();
+    if wrapper_inner(inner, &["Box", "Arc", "Rc"]).is_some() {
+        return false;
+    }
+    inner == "str" || spelling_is_w1_str_ref(inner)
+}
+
 /// F1 fat-pointer field storage: a two-word slice/str fat (`&[T]`,
-/// `*const [T]`, `*mut [T]`, `Box<[T]>`, `Box<str>`, `Option<&str>` /
-/// `Option<&[T]>`), including a transparent `Cell` / `UnsafeCell`
-/// wrapper. Bare `&str` is W1 STR. Dyn fat (`&dyn`, `Box<dyn>`,
+/// `*const [T]`, `*mut [T]`, `Box<[T]>`, `Box<str>`, `Option<&[T]>`),
+/// including a transparent `Cell` / `UnsafeCell` wrapper. Bare `&str`
+/// and `Option<&str>` are W1 STR. Dyn fat (`&dyn`, `Box<dyn>`,
 /// `*const dyn`) is F2 and is not this predicate.
 /// `rtuple.py` `TupleRepr.getitem_internal` / `rtype_getitem` reads
 /// `two_word_fat_struct` one item at a time.
@@ -154,6 +170,7 @@ pub fn spelling_is_f1_fat_field(s: &str) -> bool {
         && !spelling_is_dyn_fat_field(s)
         && !spelling_is_mut_unsized_ref(s)
         && !spelling_is_w1_str_ref(s)
+        && !spelling_is_option_of_shared_str_ref(s)
 }
 
 /// Charon field spelling of a shared `&[u8]` after `Ref` is peeled to
@@ -185,8 +202,14 @@ pub fn spelling_is_peeled_f1_slice(s: &str) -> bool {
 /// / `Slice<*mut PyObject>` field is one GcArray word.
 pub fn spelling_is_f1_item_ops(s: &str) -> bool {
     let s = peel_transparent_cell_spelling(s).trim();
+    // A slice of object pointers is one GcArray word. An owned
+    // `Box<[PyObjectRef]>` / `Arc` / `Rc` of that slice is
+    // `two_word_fat_struct` (`fat_box_field_lltype`).
     if f1_slice_item(s).is_some_and(object_pointer_item_spelling) {
-        return false;
+        let inner = wrapper_inner(s, &["Option"]).unwrap_or(s);
+        if wrapper_inner(inner, &["Box", "Arc", "Rc"]).is_none() {
+            return false;
+        }
     }
     if spelling_is_f1_fat_field(s)
         || spelling_is_peeled_u8_window(s)
@@ -460,7 +483,13 @@ mod tests {
     fn f1_fat_field_spellings() {
         assert!(super::spelling_is_f1_fat_field("&[u8]"));
         assert!(!super::spelling_is_f1_fat_field("&'static str"));
-        assert!(super::spelling_is_f1_fat_field("Option<&'static str>"));
+        assert!(!super::spelling_is_f1_fat_field("Option<&'static str>"));
+        assert!(!super::spelling_is_f1_fat_field(
+            "core::option::Option<&'static str>"
+        ));
+        assert!(!super::spelling_is_f1_fat_field("Option<str>"));
+        assert!(super::spelling_is_f1_fat_field("Option<&[u32]>"));
+        assert!(super::spelling_is_f1_fat_field("Option<Box<str>>"));
         assert!(super::spelling_is_f1_fat_field(
             "core::option::Option<&[u8]>"
         ));
@@ -489,12 +518,18 @@ mod tests {
         assert!(super::spelling_is_f1_item_ops("[u8]"));
         assert!(super::spelling_is_f1_item_ops("Option<[u8]>"));
         assert!(super::spelling_is_f1_item_ops("Box<[u64]>"));
-        assert!(super::spelling_is_f1_item_ops("Option<&'static str>"));
+        assert!(!super::spelling_is_f1_item_ops("Option<&'static str>"));
+        assert!(!super::spelling_is_f1_item_ops(
+            "core::option::Option<&'static str>"
+        ));
+        assert!(super::spelling_is_f1_item_ops("Option<&[u32]>"));
         assert!(super::spelling_is_f1_item_ops("[u64]"));
         assert!(!super::spelling_is_f1_item_ops("&&[u8]"));
         assert!(!super::spelling_is_f1_item_ops("i64"));
         assert!(!super::spelling_is_f1_item_ops("PyError"));
         assert!(!super::spelling_is_f1_item_ops("&[PyObjectRef]"));
+        assert!(super::spelling_is_f1_item_ops("Box<[PyObjectRef]>"));
+        assert!(super::spelling_is_f1_item_ops("Option<Box<str>>"));
         assert!(!super::spelling_is_f1_item_ops("Slice<*mut PyObject>"));
         assert!(!super::spelling_is_f1_item_ops("&dyn Storage"));
     }
@@ -519,6 +554,20 @@ mod tests {
             "Option<*mut dyn AsyncActionOps>"
         ));
         assert!(super::spelling_is_fat_ptr("Option<&dyn Storage>"));
+        assert!(super::spelling_is_fat_ptr("Option<&[u32]>"));
+        assert!(super::spelling_is_fat_ptr("Option<Box<str>>"));
+        assert!(!super::spelling_is_fat_ptr("Option<&'static str>"));
+        assert!(!super::spelling_is_fat_ptr(
+            "core::option::Option<&'static str>"
+        ));
+        assert!(!super::spelling_is_fat_ptr("Option<str>"));
+        assert!(super::spelling_is_option_of_shared_str_ref(
+            "Option<&'static str>"
+        ));
+        assert!(super::spelling_is_option_of_shared_str_ref("Option<str>"));
+        assert!(!super::spelling_is_option_of_shared_str_ref(
+            "Option<Box<str>>"
+        ));
         assert!(super::spelling_is_fat_ptr("&dyn"));
         assert!(!super::spelling_is_fat_ptr("*mut u8"));
         assert!(!super::spelling_is_fat_ptr("Option<*mut u8>"));

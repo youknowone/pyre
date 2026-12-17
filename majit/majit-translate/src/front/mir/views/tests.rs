@@ -1875,3 +1875,12 @@ fn path_segments_split_keeps_return_arrow() {
         vec!["Foo".to_string(), "<fn() -> bar::Baz>".to_string()]
     );
 }
+
+/// F1 data is `LowLevelType::Address` (`two_word_fat_struct`);
+/// `history.py` `getkind` maps Address to `'int'`.
+#[test]
+fn f1_stored_data_value_type_is_unsigned() {
+    use crate::model::ValueType;
+
+    assert_eq!(super::f1_stored_data_value_type(), ValueType::Unsigned);
+}

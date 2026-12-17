@@ -817,7 +817,8 @@ fn rewire_checked_arith_ok_or_else(
             site.ok_payload_ty.clone(),
             &site.result_suffix,
             site.ok_vsid,
-        )
+            None,
+        )?
     };
     let normal_exit_args = saved_c_exit
         .args
@@ -860,7 +861,8 @@ fn rewire_checked_arith_ok_or_else(
             site.err_payload_ty,
             &site.result_suffix,
             site.err_vsid,
-        );
+            None,
+        )?;
         let overflow_exit_args = saved_c_exit
             .args
             .iter()

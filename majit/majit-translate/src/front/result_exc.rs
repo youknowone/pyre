@@ -117,7 +117,9 @@ use majit_charon_reader::Llbc;
 use majit_charon_reader::ullbc::TyRef;
 
 use crate::flowspace::model::{ConstValue, Constant, HostObject, Variable};
-use crate::front::mir::link_arg_is_zero_word;
+use crate::front::mir::{
+    f1_len_or_null, f1_stored_data_value_type, link_arg_is_zero_word, operand_is_null_word,
+};
 use crate::front::option_variant::emit_narrow;
 use crate::model::{
     BlockId, CallFuncPtr, CallTarget, ConcreteType, ExitCase, ExitSwitch, FieldDescriptor,
@@ -963,6 +965,8 @@ fn raise_merged_err_ctor(
 /// `ok_vsid` / `err_vsid` are the instance STRUCTs
 /// `ensure_enum_variant_instance_layout` registered; `None` keeps the
 /// spelling fallback on a template body or a unit-test record.
+/// `ok_len` is the leftover-F1 / window length the call lowering already
+/// produced (`SLICE_LEN_SLOT_TAKE`; `rtuple.py` `TupleRepr.newtuple`).
 #[derive(Clone)]
 pub(crate) struct ResultExcCall {
     pub result: Variable,
@@ -971,6 +975,7 @@ pub(crate) struct ResultExcCall {
     pub sum: Option<ExceptionSum>,
     pub ok_vsid: Option<majit_ir::descr::StructId>,
     pub err_vsid: Option<majit_ir::descr::StructId>,
+    pub ok_len: Option<Variable>,
 }
 
 impl ResultExcCall {
@@ -982,8 +987,25 @@ impl ResultExcCall {
             sum: None,
             ok_vsid: None,
             err_vsid: None,
+            ok_len: None,
         }
     }
+
+    pub(crate) fn with_ok_len(mut self, len: Variable) -> Self {
+        self.ok_len = Some(len);
+        self
+    }
+
+    pub(crate) fn ok_len_arg(&self) -> Option<crate::model::LinkArg> {
+        self.ok_len.clone().map(crate::model::LinkArg::Value)
+    }
+}
+
+fn ok_len_of(calls: &[ResultExcCall], r: &Variable) -> Option<crate::model::LinkArg> {
+    calls
+        .iter()
+        .find(|c| &c.result == r)
+        .and_then(ResultExcCall::ok_len_arg)
 }
 
 pub(crate) trait ResultExcCalls {
@@ -3773,6 +3795,7 @@ fn lower_result_exc_returns_inner(
         let mut payload_zero = false;
         let mut payload_write_indices: Vec<usize> = Vec::new();
         let mut discriminant_write_idx: Option<usize> = None;
+        let mut fat_len: Option<crate::model::LinkArg> = None;
         for (i, op) in graph.blocks[bi]
             .operations
             .iter()
@@ -3813,6 +3836,10 @@ fn lower_result_exc_returns_inner(
                 }
                 payload_write_indices.push(i);
                 if field.vec_part == Some(VecFieldPart::FatLen) {
+                    // Length of the two-word Ok payload
+                    // (`exceptiontransform.py` `gen_exc_check` keeps
+                    // the whole result). Store it on `ret_len_slot`.
+                    fat_len = Some(value.clone());
                     continue;
                 }
                 if fieldwrite_idx.is_some() || payload_zero {
@@ -4177,6 +4204,9 @@ fn lower_result_exc_returns_inner(
             // fresh variable so the payload's kind is not copied into the
             // shell's ref (`exceptiontransform`'s normal edge).
             separate_payload_from_shell(graph, bi, &payload, &[], false)?;
+            if let Some(len) = fat_len {
+                store_ok_fat_len_on_ret_slot(graph, bi, &len)?;
+            }
             ok_payloads.insert(payload.clone());
         }
         rewritten += 1;
@@ -9527,6 +9557,7 @@ fn rewire_one_option_ok_or_else_try_site(
         sum: None,
         ok_vsid: site.ok_vsid,
         err_vsid: site.err_vsid,
+        ok_len: None,
     }];
     let result_shape = rewire_one_call_site(
         graph,
@@ -12071,6 +12102,7 @@ fn rewire_question_site(
     site: QuestionSite,
 ) -> Result<SiteOutcome, String> {
     let name = graph.name.clone();
+    let payload_len = ok_len_of(results, r);
     let rewrap = |graph: &mut FunctionGraph, reason: String| -> Result<SiteOutcome, String> {
         if !allow_fallback {
             return Err(reason);
@@ -12078,7 +12110,16 @@ fn rewire_question_site(
         if let Some(sum) = call_sum(results, r) {
             return Err(sum_used_as_value(sum));
         }
-        catch_and_rewrap(graph, a, r, suffix, payload_ty, ok_vsid, err_vsid)?;
+        catch_and_rewrap(
+            graph,
+            a,
+            r,
+            suffix,
+            payload_ty,
+            ok_vsid,
+            err_vsid,
+            payload_len.clone(),
+        )?;
         Ok(SiteOutcome::Rewrapped)
     };
     if assert_single_pred(graph, site.branch_block, &name).is_err() {
@@ -12309,6 +12350,7 @@ fn rewire_one_call_site(
     rebuilt: &mut Vec<RebuiltShellSite>,
 ) -> Result<SiteOutcome, String> {
     let calls = results.calls();
+    let payload_len = ok_len_of(&calls, r);
     let name = graph.name.clone();
     // Block A: contains the call producing `r`; closed by lower_call
     // with a single forwarding exit.
@@ -12436,7 +12478,16 @@ fn rewire_one_call_site(
         if let Some(sum) = call_sum(&calls, r) {
             return Err(sum_used_as_value(sum));
         }
-        catch_and_rewrap(graph, a, r, suffix, payload_ty, ok_vsid, err_vsid)?;
+        catch_and_rewrap(
+            graph,
+            a,
+            r,
+            suffix,
+            payload_ty,
+            ok_vsid,
+            err_vsid,
+            payload_len.clone(),
+        )?;
         return Ok(SiteOutcome::Rewrapped);
     }
     let (r_forwarded, _recast_a) = peel_recast_chain_from(graph, a, r);
@@ -12503,9 +12554,16 @@ fn rewire_one_call_site(
                 );
             }
         }
-        if let Some(site) =
-            catch_and_rewrap_deferred(graph, a, r, suffix, payload_ty, ok_vsid, err_vsid)?
-        {
+        if let Some(site) = catch_and_rewrap_deferred(
+            graph,
+            a,
+            r,
+            suffix,
+            payload_ty,
+            ok_vsid,
+            err_vsid,
+            payload_len.clone(),
+        )? {
             rebuilt.push(site);
         }
         return Ok(SiteOutcome::Rewrapped);
@@ -12563,7 +12621,16 @@ fn rewire_one_call_site(
         if let Some(sum) = call_sum(&calls, r) {
             return Err(sum_used_as_value(sum));
         }
-        catch_and_rewrap(graph, a, r, suffix, payload_ty, ok_vsid, err_vsid)?;
+        catch_and_rewrap(
+            graph,
+            a,
+            r,
+            suffix,
+            payload_ty,
+            ok_vsid,
+            err_vsid,
+            payload_len.clone(),
+        )?;
         return Ok(SiteOutcome::Rewrapped);
     }
     // `branch` and the discriminant switch share this block. The split
@@ -12613,7 +12680,16 @@ fn rewire_one_call_site(
         if let Some(sum) = call_sum(&calls, r) {
             return Err(sum_used_as_value(sum));
         }
-        catch_and_rewrap(graph, a, r, suffix, payload_ty, ok_vsid, err_vsid)?;
+        catch_and_rewrap(
+            graph,
+            a,
+            r,
+            suffix,
+            payload_ty,
+            ok_vsid,
+            err_vsid,
+            payload_len.clone(),
+        )?;
         return Ok(SiteOutcome::Rewrapped);
     }
     let chain = diamond_forward_chain(a, &question.path);
@@ -13085,6 +13161,10 @@ enum CatchRewrapCollapse {
 
 /// `jit_bigint_toint` catch-and-rewrap: OverflowError exitcase, never
 /// stuffing the Python exception instance into `RBigIntError`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "payload_len is the Ok length the caller already holds (rtuple.py TupleRepr.newtuple)"
+)]
 pub(crate) fn catch_overflow_and_rewrap(
     graph: &mut FunctionGraph,
     a: usize,
@@ -13093,6 +13173,7 @@ pub(crate) fn catch_overflow_and_rewrap(
     payload_ty: &ValueType,
     ok_vsid: Option<majit_ir::descr::StructId>,
     err_vsid: Option<majit_ir::descr::StructId>,
+    payload_len: Option<crate::model::LinkArg>,
 ) -> Result<(), String> {
     catch_and_rewrap_with(
         graph,
@@ -13102,12 +13183,17 @@ pub(crate) fn catch_overflow_and_rewrap(
         payload_ty,
         ok_vsid,
         err_vsid,
+        payload_len,
         CatchRewrapKind::OverflowError,
         CatchRewrapCollapse::Immediate,
     )
     .map(|_| ())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "payload_len is the Ok length the caller already holds (rtuple.py TupleRepr.newtuple)"
+)]
 pub(crate) fn catch_and_rewrap(
     graph: &mut FunctionGraph,
     a: usize,
@@ -13116,6 +13202,7 @@ pub(crate) fn catch_and_rewrap(
     payload_ty: &ValueType,
     ok_vsid: Option<majit_ir::descr::StructId>,
     err_vsid: Option<majit_ir::descr::StructId>,
+    payload_len: Option<crate::model::LinkArg>,
 ) -> Result<(), String> {
     catch_and_rewrap_with(
         graph,
@@ -13125,12 +13212,17 @@ pub(crate) fn catch_and_rewrap(
         payload_ty,
         ok_vsid,
         err_vsid,
+        payload_len,
         CatchRewrapKind::ErrorCarrier,
         CatchRewrapCollapse::Immediate,
     )
     .map(|_| ())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "payload_len is the Ok length the caller already holds (rtuple.py TupleRepr.newtuple)"
+)]
 fn catch_and_rewrap_deferred(
     graph: &mut FunctionGraph,
     a: usize,
@@ -13139,6 +13231,7 @@ fn catch_and_rewrap_deferred(
     payload_ty: &ValueType,
     ok_vsid: Option<majit_ir::descr::StructId>,
     err_vsid: Option<majit_ir::descr::StructId>,
+    payload_len: Option<crate::model::LinkArg>,
 ) -> Result<Option<RebuiltShellSite>, String> {
     catch_and_rewrap_with(
         graph,
@@ -13148,6 +13241,7 @@ fn catch_and_rewrap_deferred(
         payload_ty,
         ok_vsid,
         err_vsid,
+        payload_len,
         CatchRewrapKind::ErrorCarrier,
         CatchRewrapCollapse::Defer,
     )
@@ -13179,7 +13273,7 @@ fn emit_rbigint_overflow_const(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "kind plus collapse mode plus the per-instantiation Ok/Err STRUCT ids the shells stamp"
+    reason = "kind plus collapse mode plus payload_len plus the per-instantiation Ok/Err STRUCT ids the shells stamp"
 )]
 fn catch_and_rewrap_with(
     graph: &mut FunctionGraph,
@@ -13189,6 +13283,7 @@ fn catch_and_rewrap_with(
     payload_ty: &ValueType,
     ok_vsid: Option<majit_ir::descr::StructId>,
     err_vsid: Option<majit_ir::descr::StructId>,
+    payload_len: Option<crate::model::LinkArg>,
     kind: CatchRewrapKind,
     collapse: CatchRewrapCollapse,
 ) -> Result<Option<RebuiltShellSite>, String> {
@@ -13256,7 +13351,8 @@ fn catch_and_rewrap_with(
             payload_ty.clone(),
             suffix,
             ok_vsid,
-        );
+            payload_len,
+        )?;
         (Some(shell), Some(payload))
     } else {
         (None, None)
@@ -13330,7 +13426,8 @@ fn catch_and_rewrap_with(
                         ValueType::Ref(None),
                         suffix,
                         err_vsid,
-                    );
+                        None,
+                    )?;
                     (Some(shell), Some(v_err))
                 }
                 CatchRewrapKind::OverflowError => {
@@ -13346,7 +13443,8 @@ fn catch_and_rewrap_with(
                         ValueType::Ref(Some("majit_rlib::rbigint::RBigIntError".to_string())),
                         suffix,
                         err_vsid,
-                    );
+                        None,
+                    )?;
                     (Some(shell), Some(v_err))
                 }
             }
@@ -13716,6 +13814,7 @@ pub(crate) fn rewire_toint_call_sites(
             &rec.payload_ty,
             rec.ok_vsid,
             rec.err_vsid,
+            rec.ok_len_arg(),
         )?;
         rewritten += 1;
     }
@@ -13748,6 +13847,7 @@ fn bind_toint_results(graph: &FunctionGraph, results: &[ResultExcCall]) -> Vec<R
                 sum: rec.sum.clone(),
                 ok_vsid: rec.ok_vsid,
                 err_vsid: rec.err_vsid,
+                ok_len: rec.ok_len.clone(),
             })
             .collect()
     } else {
@@ -14532,6 +14632,7 @@ fn fuse_one_toint_map_err(
         sum: toint_rec.and_then(|rec| rec.sum.clone()),
         ok_vsid,
         err_vsid,
+        ok_len: toint_rec.and_then(|rec| rec.ok_len.clone()),
     }];
     let outcome = match rewire_one_call_site(
         graph,
@@ -17929,8 +18030,14 @@ fn result_suffix_payload_spelling<'a>(suffix: &'a str, variant: &str) -> Option<
 /// (`front/mir.rs` `Rvalue::Aggregate`: niladic transparent ctor + one
 /// FieldWrite per operand, `result: None` on the write). An F1 payload
 /// is `FatData` then `FatLen` of `__pos_0` (`rtuple.py` `rtype_getitem`
-/// of `two_word_fat_struct`). The one-word call result is the data
-/// word; length is 0 until the callee returns the pair.
+/// of `two_word_fat_struct`). Length is the word the caller already
+/// holds (`rtuple.py` `TupleRepr.newtuple`; `exceptiontransform.py`
+/// `gen_exc_check`). Null/empty data with no length is 0. Otherwise
+/// this fails rather than inventing `FatLen = 0`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "payload_len is the F1 length the caller already holds (rtuple.py TupleRepr.newtuple)"
+)]
 pub(crate) fn build_shell(
     graph: &mut FunctionGraph,
     block: crate::model::BlockId,
@@ -17939,7 +18046,8 @@ pub(crate) fn build_shell(
     payload_ty: ValueType,
     suffix: &str,
     variant_id: Option<majit_ir::descr::StructId>,
-) -> Variable {
+    payload_len: Option<crate::model::LinkArg>,
+) -> Result<Variable, String> {
     use crate::model::FieldDescriptor;
     let owner = format!("core::result::Result{suffix}::{variant}");
     let shell = push_shell_ctor(graph, block, variant, suffix);
@@ -17957,9 +18065,13 @@ pub(crate) fn build_shell(
         host_index: None,
         scalar_word: None,
     };
-    let f1 = result_suffix_payload_spelling(suffix, variant)
-        .is_some_and(crate::fat_ptr_layout::spelling_is_f1_item_ops);
+    let f1 = result_suffix_payload_spelling(suffix, variant).is_some_and(|spelling| {
+        crate::fat_ptr_layout::spelling_is_f1_item_ops(spelling)
+            && !crate::fat_ptr_layout::spelling_is_option_of_shared_str_ref(spelling)
+    });
     if f1 {
+        let data = crate::model::LinkArg::Value(payload.clone());
+        let len = f1_len_or_null(graph, &data, payload_len).map_err(|err| err.to_string())?;
         graph.blocks[block.0]
             .operations
             .push(crate::model::SpaceOperation {
@@ -17969,8 +18081,8 @@ pub(crate) fn build_shell(
                     field: field
                         .clone()
                         .with_vec_part(crate::model::VecFieldPart::FatData),
-                    value: crate::model::LinkArg::Value(payload),
-                    ty: payload_ty,
+                    value: data,
+                    ty: f1_stored_data_value_type(),
                 },
             });
         graph.blocks[block.0]
@@ -17980,9 +18092,7 @@ pub(crate) fn build_shell(
                 kind: OpKind::FieldWrite {
                     base: shell.clone(),
                     field: field.with_vec_part(crate::model::VecFieldPart::FatLen),
-                    value: crate::model::LinkArg::Const(crate::flowspace::model::Constant::new(
-                        crate::flowspace::model::ConstValue::Int(0),
-                    )),
+                    value: len,
                     ty: ValueType::Int,
                 },
             });
@@ -17999,7 +18109,55 @@ pub(crate) fn build_shell(
                 },
             });
     }
-    shell
+    Ok(shell)
+}
+
+fn ret_len_slot_input(graph: &FunctionGraph) -> Option<Variable> {
+    for block in &graph.blocks {
+        for op in &block.operations {
+            if let OpKind::Input {
+                param: Some(crate::model::InputParam::ReturnLen),
+                ..
+            } = &op.kind
+            {
+                return op.result.clone();
+            }
+        }
+    }
+    None
+}
+
+/// Store the Ok payload's length on the callee's `ret_len_slot` Input
+/// (`rtuple.py` `TupleRepr`; `exceptiontransform.py` `gen_exc_check`).
+/// A nonempty length with no slot is a missing convention: fail loud.
+fn store_ok_fat_len_on_ret_slot(
+    graph: &mut FunctionGraph,
+    bi: usize,
+    len: &crate::model::LinkArg,
+) -> Result<(), String> {
+    match ret_len_slot_input(graph) {
+        Some(slot) => {
+            graph.blocks[bi]
+                .operations
+                .push(crate::model::SpaceOperation {
+                    result: None,
+                    kind: OpKind::Call {
+                        target: CallTarget::function_path(
+                            majit_ir::rvec::SLICE_LEN_SLOT_STORE.split("::"),
+                        ),
+                        args: vec![crate::model::LinkArg::Value(slot), len.clone()],
+                        result_ty: ValueType::Void,
+                    },
+                });
+            Ok(())
+        }
+        None if operand_is_null_word(graph, len) => Ok(()),
+        None => Err(format!(
+            "{}: block {bi} Result F1 Ok has a nonempty FatLen and no \
+             ret_len_slot Input (callparse.py getrresult)",
+            graph.name
+        )),
+    }
 }
 
 /// RootScope closes are Calls (they produce a result). A call-scoped
@@ -27088,6 +27246,7 @@ mod rebuilt_shell_collapse_tests {
             &ValueType::Int,
             None,
             None,
+            None,
         )
         .expect("rewrap");
         assert!(
@@ -27103,12 +27262,11 @@ mod rebuilt_shell_collapse_tests {
         );
     }
 
-    /// `Result<&[u8], PyError>::Ok` rebuilt after a result_exc call
-    /// (`__length_hint__` `match readbuf(...)`) stores FatData then
-    /// FatLen of `__pos_0`, not one two-word FLAG_STRUCT write
-    /// (`rtuple.py` `rtype_getitem` of `two_word_fat_struct`).
+    /// `Result<&[u8], PyError>::Ok` rebuilt from a nonempty call result
+    /// has no length word to thread. Decline rather than invent
+    /// `FatLen = 0` (`rtuple.py` `TupleRepr.newtuple`).
     #[test]
-    fn catch_and_rewrap_f1_ok_payload_is_fat_data_and_len() {
+    fn catch_and_rewrap_f1_ok_nonempty_without_len_declines() {
         let mut graph = FunctionGraph::new("rewrap_f1_ok");
         let a = graph.startblock;
         let r = graph
@@ -27125,7 +27283,7 @@ mod rebuilt_shell_collapse_tests {
         let (tail, _) = graph.create_block_with_arg_vars(1);
         graph.set_return(tail, None);
         graph.set_goto(a, tail, vec![r.clone()]);
-        catch_and_rewrap(
+        let err = catch_and_rewrap(
             &mut graph,
             a.0,
             &r,
@@ -27133,48 +27291,10 @@ mod rebuilt_shell_collapse_tests {
             &ValueType::Int,
             None,
             None,
+            None,
         )
-        .expect("rewrap");
-        let ok_parts: Vec<_> = graph
-            .blocks
-            .iter()
-            .flat_map(|block| &block.operations)
-            .filter_map(|op| match &op.kind {
-                OpKind::FieldWrite { field, .. }
-                    if field.name == "__pos_0"
-                        && field
-                            .owner_root
-                            .as_deref()
-                            .is_some_and(|owner| owner.ends_with("::Ok")) =>
-                {
-                    Some(field.vec_part)
-                }
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            ok_parts.as_slice(),
-            [
-                Some(crate::model::VecFieldPart::FatData),
-                Some(crate::model::VecFieldPart::FatLen)
-            ],
-            "Ok F1 payload is FatData then FatLen; graph={}",
-            graph.dump()
-        );
-        let err_whole = graph
-            .blocks
-            .iter()
-            .flat_map(|block| &block.operations)
-            .any(|op| {
-                matches!(&op.kind, OpKind::FieldWrite { field, .. } if field.name == "__pos_0"
-                && field.vec_part.is_none()
-                && field.owner_root.as_deref().is_some_and(|owner| owner.ends_with("::Ok")))
-            });
-        assert!(
-            !err_whole,
-            "Ok F1 payload is not one two-word FieldWrite; graph={}",
-            graph.dump()
-        );
+        .expect_err("nonempty F1 Ok without length");
+        assert!(err.contains("missing length"), "error={err}");
     }
 
     /// `Result<i64, PyError>::Ok` stays one `__pos_0` word.
@@ -27193,7 +27313,9 @@ mod rebuilt_shell_collapse_tests {
             ValueType::Int,
             "<i64,PyError>",
             None,
-        );
+            None,
+        )
+        .expect("i64 Ok shell");
         let parts: Vec<_> = graph.blocks[a.0]
             .operations
             .iter()
@@ -27226,7 +27348,9 @@ mod rebuilt_shell_collapse_tests {
             ValueType::Int,
             "<&[u8],PyError>",
             None,
-        );
+            None,
+        )
+        .expect("empty F1 Ok shell");
         let parts: Vec<_> = graph.blocks[a.0]
             .operations
             .iter()
@@ -27242,6 +27366,244 @@ mod rebuilt_shell_collapse_tests {
                 Some(crate::model::VecFieldPart::FatLen)
             ],
             "F1 Ok payload is FatData then FatLen; graph={}",
+            graph.dump()
+        );
+    }
+
+    /// A nonempty F1 payload without a length fails rather than inventing
+    /// `FatLen = 0` (`rtuple.py` `TupleRepr.newtuple`).
+    #[test]
+    fn build_shell_f1_ok_nonempty_without_len_errors() {
+        let mut graph = FunctionGraph::new("build_shell_f1_nonempty");
+        let a = graph.startblock;
+        let payload = graph
+            .push_op_var(a, OpKind::ConstInt(1), true)
+            .expect("payload");
+        let err = build_shell(
+            &mut graph,
+            a,
+            "Ok",
+            payload,
+            ValueType::Int,
+            "<&[u8],PyError>",
+            None,
+            None,
+        )
+        .expect_err("nonempty F1 without length");
+        assert!(err.contains("missing length"), "error={err}");
+    }
+
+    /// `Option<&str>` stays one `Ptr(STR)` word (`rstr.py` `STR`).
+    #[test]
+    fn build_shell_option_str_ok_is_one_word() {
+        let mut graph = FunctionGraph::new("build_shell_option_str");
+        let a = graph.startblock;
+        let payload = graph
+            .push_op_var(a, OpKind::ConstNone, true)
+            .expect("payload");
+        let _shell = build_shell(
+            &mut graph,
+            a,
+            "Ok",
+            payload,
+            ValueType::Ref(None),
+            "<Option<&str>,PyError>",
+            None,
+            None,
+        )
+        .expect("Option<&str> Ok shell");
+        let parts: Vec<_> = graph.blocks[a.0]
+            .operations
+            .iter()
+            .filter_map(|op| match &op.kind {
+                OpKind::FieldWrite { field, .. } if field.name == "__pos_0" => Some(field.vec_part),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            parts.as_slice(),
+            [None],
+            "Option<&str> Ok payload is one FieldWrite; graph={}",
+            graph.dump()
+        );
+    }
+
+    /// `Option<Box<str>>` is two-word F1 (`tyref_is_option_of_w1_str`
+    /// does not peel `Box`).
+    #[test]
+    fn build_shell_option_box_str_ok_is_data_and_len() {
+        let mut graph = FunctionGraph::new("build_shell_option_box_str");
+        let a = graph.startblock;
+        let payload = graph
+            .push_op_var(a, OpKind::ConstInt(0), true)
+            .expect("payload");
+        let _shell = build_shell(
+            &mut graph,
+            a,
+            "Ok",
+            payload,
+            ValueType::Ref(None),
+            "<Option<Box<str>>,PyError>",
+            None,
+            None,
+        )
+        .expect("Option<Box<str>> Ok shell");
+        let parts: Vec<_> = graph.blocks[a.0]
+            .operations
+            .iter()
+            .filter_map(|op| match &op.kind {
+                OpKind::FieldWrite { field, .. } if field.name == "__pos_0" => Some(field.vec_part),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            parts.as_slice(),
+            [
+                Some(crate::model::VecFieldPart::FatData),
+                Some(crate::model::VecFieldPart::FatLen)
+            ],
+            "Option<Box<str>> Ok payload is FatData then FatLen; graph={}",
+            graph.dump()
+        );
+    }
+
+    /// Two-word `Ok(slice)` keeps both words on the normal edge
+    /// (`exceptiontransform.py` `gen_exc_check`).
+    #[test]
+    fn result_exc_nonempty_f1_ok_keeps_both_words() {
+        let mut graph = FunctionGraph::new("result_exc_f1_ok");
+        let entry = graph.startblock;
+        let _slot = graph
+            .push_op_var(
+                entry,
+                OpKind::Input {
+                    name: "ret_len_slot".into(),
+                    ty: ValueType::Unsigned,
+                    class_root: None,
+                    param: Some(crate::model::InputParam::ReturnLen),
+                },
+                true,
+            )
+            .expect("ret_len_slot");
+        let payload = graph
+            .push_op_var(entry, OpKind::ConstInt(1), true)
+            .expect("payload");
+        let len = graph
+            .push_op_var(entry, OpKind::ConstInt(4), true)
+            .expect("len");
+        let shell = graph
+            .push_op_var(
+                entry,
+                OpKind::Call {
+                    target: CallTarget::synthetic_transparent_ctor_with_owner(
+                        vec![
+                            "core".into(),
+                            "result".into(),
+                            "Result<&[u8],PyError>".into(),
+                        ],
+                        "Ok",
+                    ),
+                    args: Vec::new(),
+                    result_ty: ValueType::Ref(Some(
+                        "core::result::Result<&[u8],PyError>::Ok".into(),
+                    )),
+                },
+                true,
+            )
+            .expect("shell");
+        let disc = graph
+            .push_op_var(entry, OpKind::ConstInt(0), true)
+            .expect("tag");
+        let owner = "core::result::Result<&[u8],PyError>::Ok";
+        graph.block_mut(entry).operations.push(SpaceOperation {
+            result: None,
+            kind: OpKind::FieldWrite {
+                base: shell.clone(),
+                field: crate::model::FieldDescriptor {
+                    name: "__discriminant".into(),
+                    owner_root: Some("core::result::Result<&[u8],PyError>".into()),
+                    owner_id: None,
+                    base_is_deref: None,
+                    taken_by_address: false,
+                    inline_vec: false,
+                    vec_part: None,
+                    owner_declared_gc: None,
+                    owner_typeptr_hint: false,
+                    host_index: None,
+                    scalar_word: None,
+                },
+                value: LinkArg::Value(disc),
+                ty: ValueType::Int,
+            },
+        });
+        for (part, value, ty) in [
+            (
+                crate::model::VecFieldPart::FatData,
+                payload.clone(),
+                ValueType::Unsigned,
+            ),
+            (
+                crate::model::VecFieldPart::FatLen,
+                len.clone(),
+                ValueType::Int,
+            ),
+        ] {
+            graph.block_mut(entry).operations.push(SpaceOperation {
+                result: None,
+                kind: OpKind::FieldWrite {
+                    base: shell.clone(),
+                    field: crate::model::FieldDescriptor {
+                        name: "__pos_0".into(),
+                        owner_root: Some(owner.into()),
+                        owner_id: None,
+                        base_is_deref: None,
+                        taken_by_address: false,
+                        inline_vec: false,
+                        vec_part: Some(part),
+                        owner_declared_gc: None,
+                        owner_typeptr_hint: false,
+                        host_index: None,
+                        scalar_word: None,
+                    },
+                    value: LinkArg::Value(value),
+                    ty,
+                },
+            });
+        }
+        graph.set_goto(entry, graph.returnblock, vec![shell]);
+        let spec = crate::ErrorCarrierSpec {
+            carrier_path: "pyre_interpreter::error::PyError",
+            carrier_class: "",
+            carrier_wrappers: &[],
+            to_exc_object: None,
+            from_exc_object: None,
+        };
+        lower_result_exc_returns_for_sum(&mut graph, 0, spec, None)
+            .expect("two-word F1 Ok keeps both words");
+        let ret = graph.blocks[entry.0]
+            .exits
+            .iter()
+            .find(|link| link.target == graph.returnblock)
+            .expect("return edge");
+        assert!(
+            matches!(&ret.args[..], [LinkArg::Value(v)] if *v == payload),
+            "normal edge carries FatData; graph={}",
+            graph.dump()
+        );
+        let stored = graph.blocks[entry.0].operations.iter().any(|op| {
+            matches!(
+                &op.kind,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    args,
+                    ..
+                } if segments.last().map(String::as_str) == Some("ll_slice_len_slot_store")
+                    && args.get(1).is_some_and(|a| matches!(a, LinkArg::Value(v) if *v == len))
+            )
+        });
+        assert!(
+            stored,
+            "FatLen is stored on ret_len_slot; graph={}",
             graph.dump()
         );
     }
@@ -27273,6 +27635,7 @@ mod rebuilt_shell_collapse_tests {
             &r,
             "<(),PyError>",
             &ValueType::Void,
+            None,
             None,
             None,
         )
@@ -27352,6 +27715,7 @@ mod rebuilt_shell_collapse_tests {
             &r,
             "<(),PyError>",
             &ValueType::Void,
+            None,
             None,
             None,
         )
@@ -27474,6 +27838,7 @@ mod rebuilt_shell_collapse_tests {
             &r,
             "<(),PyError>",
             &ValueType::Void,
+            None,
             None,
             None,
         )
@@ -27608,6 +27973,7 @@ mod rebuilt_shell_collapse_tests {
             &ValueType::Int,
             None,
             None,
+            None,
         )
         .expect("rewrap");
         assert!(
@@ -27737,6 +28103,7 @@ mod rebuilt_shell_collapse_tests {
             &r,
             "<i64,PyError>",
             &ValueType::Int,
+            None,
             None,
             None,
         )
@@ -28288,6 +28655,7 @@ mod rebuilt_shell_collapse_tests {
             &r,
             "<i64,PyError>",
             &ValueType::Int,
+            None,
             None,
             None,
         )
@@ -28871,6 +29239,7 @@ mod rebuilt_shell_collapse_tests {
             &ValueType::Int,
             None,
             None,
+            None,
         )
         .expect("rewrap");
         let call_block = &graph.blocks[a.0];
@@ -29031,6 +29400,7 @@ mod rebuilt_shell_collapse_tests {
             &ValueType::Int,
             None,
             None,
+            None,
         )
         .expect("rewrap");
         let call_block = &graph.blocks[a.0];
@@ -29176,6 +29546,7 @@ mod rebuilt_shell_collapse_tests {
             &r,
             "<*mut PyObject,PyError>",
             &ValueType::Ref(Some("pyobject::PyObject".into())),
+            None,
             None,
             None,
         )
@@ -37245,6 +37616,7 @@ mod exception_sum_match_installer_tests {
             sum: Some(sum.clone()),
             ok_vsid: None,
             err_vsid: None,
+            ok_len: None,
         }];
         let call_block = open.graph.startblock.0;
         install_exception_sum_match(

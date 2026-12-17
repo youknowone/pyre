@@ -1458,6 +1458,9 @@ pub enum InputParam {
     TaggedOptionDisc(usize),
     /// Payload word of that formal. The MIR local binds this overlay pointer.
     TaggedOptionPayload(usize),
+    /// Trailing return-length slot of a pair / window / leftover-F1
+    /// return (`ret_len_slot_index`; `callparse.py` `getrresult`).
+    ReturnLen,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1480,8 +1483,8 @@ pub enum OpKind {
         class_root: Option<String>,
         /// Parameter local and expanded part, set when the front end
         /// builds startblock Inputs (`pygraph_initial_block` /
-        /// `Lowering::new`). `None` for a phi, `ret_len_slot`, or a
-        /// hand-built graph.
+        /// `Lowering::new`). `None` for a phi or a hand-built graph.
+        /// The trailing return-length slot is [`InputParam::ReturnLen`].
         param: Option<InputParam>,
     },
     ConstInt(i64),
