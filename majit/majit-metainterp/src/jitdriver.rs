@@ -3998,8 +3998,10 @@ impl<S: JitState> JitDriver<S> {
     }
 
     /// Function-entry maps `PortalResume` to a pc and would otherwise drop
-    /// the Vec capacities. Recycle first (`blackhole.py`
-    /// `recycle_merge_point_args`).
+    /// the Vec capacities. Recycle first: majit-only capacity reuse standing
+    /// in for `bhimpl_jit_merge_point` allocating fresh lists on
+    /// `ContinueRunningNormally`; the GC reclaims them after
+    /// `handle_jitexception` unpacks them.
     fn resume_pc_recycling(&mut self, mut resume: PortalResume) -> Option<usize> {
         let pc = resume.resume_pc();
         self.recycle_portal_resume(&mut resume);
@@ -8707,7 +8709,7 @@ impl<S: JitState> JitDriver<S> {
         // `ensure_attempt` SAFETY comments in this file refer here.
         // The caller resolved after compiled code and after any
         // `build_meta`. Uses here (`get_latest_descr`, `with_jitdriver_sd`,
-        // `restore_trace_vable_ptr`, `consume_executed_frame`) do not keep
+        // `restore_trace_vable_ptr_at`, `consume_executed_frame`) do not keep
         // this pointer for a later use after such a call of their own.
         // `compile.py handle_fail(self, deadframe, ...)` is a method on
         // the descr reached through `jf_descr`. Borrow it off the
@@ -8733,7 +8735,10 @@ impl<S: JitState> JitDriver<S> {
                 .with_jitdriver_sd(jitdriver_sd, |jd| jd.virtualizable_info.is_some())
                 .unwrap_or(false);
             if has_vable {
-                self.restore_trace_vable_ptr(saved_vable_ptr);
+                Self::restore_trace_vable_ptr_at(
+                    Self::recording_attempt_of(attempt),
+                    saved_vable_ptr,
+                );
             }
             return self.handle_fail(
                 attempt,
@@ -9564,9 +9569,11 @@ impl<S: JitState> JitDriver<S> {
         eprintln!("[bh] back_edge_internal: chain resume → {:?}", exception);
     }
 
+    /// `warmspot.py handle_jitexception` reaches `metainterp_sd` as a constant of
+    /// the portal runner, not through a MetaInterp; the builder is sd-level state.
+    #[inline(always)]
     pub fn recycle_merge_point_args(&mut self, args: Box<ContinueRunningNormallyArgs>) {
-        self.attempt()
-            .meta
+        self.meta_shared
             .staticdata
             .blackholeinterpbuilder
             .borrow_mut()
@@ -10939,11 +10946,17 @@ impl<S: JitState> JitDriver<S> {
     /// (`tracing` is None) is the common post-warmup case.
     #[inline(always)]
     fn recording_attempt_ptr(&self) -> *mut TraceAttempt<S> {
-        let ptr = self.current_attempt_ptr_or_null();
-        if ptr.is_null() || unsafe { (*ptr).meta.tracing.is_none() } {
+        Self::recording_attempt_of(self.current_attempt_ptr_or_null())
+    }
+
+    /// `recording_attempt_ptr` for a caller that already holds the current
+    /// attempt: non-null only while that attempt is mid-trace.
+    #[inline(always)]
+    fn recording_attempt_of(attempt: *mut TraceAttempt<S>) -> *mut TraceAttempt<S> {
+        if attempt.is_null() || unsafe { (*attempt).meta.tracing.is_none() } {
             return std::ptr::null_mut();
         }
-        ptr
+        attempt
     }
 
     fn sync_before(
