@@ -5072,12 +5072,18 @@ impl<'a> Lowering<'a> {
     fn item_pointer_word(&self, ty: &TyRef) -> Option<ItemFieldWord> {
         let peeled = transparent_rawptr_field_ty(ty, self.llbc);
         let ty = peeled.as_ref().unwrap_or(ty);
-        let node = tyref_node(ty, self.llbc).and_then(|n| type_node_peel_aliases(n, self.llbc))?;
-        let pointee_cow = one_level_pointer_pointee(node, self.llbc);
-        let Some(pointee) = pointee_cow
-            .as_deref()
-            .and_then(|pointee| type_node_peel_aliases(pointee, self.llbc))
-        else {
+        let node_cow =
+            tyref_node(ty, self.llbc).and_then(|n| type_node_peel_aliases_subst(n, self.llbc))?;
+        let node = node_cow.as_ref();
+        let pointee_level = one_level_pointer_pointee(node, self.llbc);
+        let peeled_pointee;
+        let pointee = if let Some(level) = pointee_level.as_deref() {
+            peeled_pointee = type_node_peel_aliases_subst(level, self.llbc);
+            peeled_pointee.as_deref()
+        } else {
+            None
+        };
+        let Some(pointee) = pointee else {
             return self
                 .ty_node_is_str_layout(node)
                 .then_some(ItemFieldWord::Str);
@@ -9572,8 +9578,7 @@ impl<'a> Lowering<'a> {
 
     fn payload_storage_raw_pointee_decl(&self, option_ty: &TyRef) -> Option<&TypeDecl> {
         let payload = self.payload_storage_raw_payload(option_ty)?;
-        let payload_node =
-            tyref_node(&payload, self.llbc).and_then(|n| type_node_peel_aliases(n, self.llbc))?;
+        let payload_node = tyref_node(&payload, self.llbc)?;
         let pointee_cow = one_level_pointer_pointee(payload_node, self.llbc)?;
         let pointee =
             strip_ty_indirections(pointee_cow.as_ref(), self.llbc).unwrap_or(pointee_cow.as_ref());
