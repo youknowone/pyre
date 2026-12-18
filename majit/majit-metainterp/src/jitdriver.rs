@@ -9562,11 +9562,9 @@ impl<S: JitState> JitDriver<S> {
         let _ = env;
         // SAFETY: see `resume_in_blackhole_control`. Uses before
         // `seed_state_field_layout_slow` (`state.state_field_layout`),
-        // `blackhole_from_resumedata`, and `resume_in_blackhole` may keep
-        // it (`jitcodes_snapshot`). Those later calls re-resolve. The
-        // allocator borrow is of a different field (`blackhole_allocator`)
-        // and does not alias the attempt.
-        let jitcodes = unsafe { &mut *attempt }.meta.jitcodes_snapshot();
+        // `blackhole_from_resumedata`, and `resume_in_blackhole` re-resolve
+        // after those calls. The allocator borrow is of a different field
+        // (`blackhole_allocator`) and does not alias the attempt.
         if self.state_field_layout.total_live_values() == 0 {
             self.state_field_layout = Self::seed_state_field_layout_slow(
                 &unsafe { &mut *attempt }
@@ -9612,8 +9610,10 @@ impl<S: JitState> JitDriver<S> {
             let attempt = unsafe { &mut *attempt };
             #[cfg(debug_assertions)]
             let cpu = attempt.meta.blackhole_cpu();
-            let liveness_info = attempt.meta.staticdata.liveness_info();
-            let all_liveness = attempt.liveness_cache.slice(&liveness_info);
+            let all_liveness = attempt
+                .meta
+                .staticdata
+                .with_liveness_info(|shared| attempt.liveness_cache.slice(shared));
             let builder_cell = &attempt.meta.staticdata.blackholeinterpbuilder
                 as *const crate::pyjitpl::SharedBlackholeInterpBuilder;
             // SAFETY: `blackholeinterpbuilder` is a disjoint field from the
@@ -9642,25 +9642,30 @@ impl<S: JitState> JitDriver<S> {
             // SAFETY: `finish_setup` runs before any compiled code exists, so
             // no guard failure can be resumed while it runs.
             let vrefinfo = unsafe { attempt.meta.staticdata.virtualref_info_ref() };
-            crate::resume::blackhole_from_resumedata(
-                &mut bh_builder,
-                &jitcodes,
-                rd_consts_slice,
-                all_liveness,
-                fail_args,
-                rd_virtuals_slice,
-                Some(rd_pendingfields),
-                Some(vrefinfo as &dyn crate::resume::VRefInfo),
-                // SAFETY: `seed_vinfo_ptr` is the driver's
-                // `JitDriverStaticData.virtualizable_info` payload; it
-                // outlives every guard failure.
-                unsafe { seed_vinfo_ptr.as_ref() }
-                    .map(|v| v as &dyn crate::resume::VirtualizableInfo),
-                None,
-                all_virtuals,
-                allocator,
-                rd_numb,
-            )
+            // `resume.py blackhole_from_resumedata` decodes and allocates
+            // virtuals only: no Python, no `push_jitcode`, no liveness
+            // publication.
+            attempt.meta.staticdata.with_jitcodes(|jitcodes| {
+                crate::resume::blackhole_from_resumedata(
+                    &mut bh_builder,
+                    jitcodes,
+                    rd_consts_slice,
+                    all_liveness,
+                    fail_args,
+                    rd_virtuals_slice,
+                    Some(rd_pendingfields),
+                    Some(vrefinfo as &dyn crate::resume::VRefInfo),
+                    // SAFETY: `seed_vinfo_ptr` is the driver's
+                    // `JitDriverStaticData.virtualizable_info` payload; it
+                    // outlives every guard failure.
+                    unsafe { seed_vinfo_ptr.as_ref() }
+                        .map(|v| v as &dyn crate::resume::VirtualizableInfo),
+                    None,
+                    all_virtuals,
+                    allocator,
+                    rd_numb,
+                )
+            })
         };
         if !seed_vinfo_ptr.is_null() {
             Self::seed_vable_on_bh_chain(&mut bh, seed_vinfo_ptr, vable_ptr);
