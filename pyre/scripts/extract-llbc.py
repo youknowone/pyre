@@ -372,6 +372,9 @@ CHARON_ARGS = [
     "rustpython_wtf8::core_char::len_utf8",
     "--include",
     "rustpython_wtf8::core_char::encode_utf8_raw",
+    # `rustpython_sre_engine::string::is_space` calls this free function.
+    "--include",
+    "rustpython_wtf8::is_py_ascii_whitespace",
     # Primitive `Bits` associated consts (`EMPTY`) that `Flags::{intersects,
     # is_empty}` compare against. The impl lives outside the extraction set,
     # so the NamedConst initializer stays Opaque unless included; the
