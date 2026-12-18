@@ -615,7 +615,10 @@ pub fn drive_multi_frame_blackhole<P: crate::blackhole::BlackholeInterpPool>(
         Some(&mut terminal),
     );
     majit_gc::shadow_stack::pop_resume_ref_roots_to(root_depth);
-    MultiFrameBlackholeResult { outcome, terminal }
+    MultiFrameBlackholeResult {
+        outcome,
+        terminal: terminal.map(|image| *image),
+    }
 }
 
 fn restore_banked3_from_terminal<S: crate::JitState>(
@@ -9566,13 +9569,16 @@ impl<S: JitState> JitDriver<S> {
         if !seed_vinfo_ptr.is_null() {
             Self::seed_vable_on_bh_chain(&mut bh, seed_vinfo_ptr, vable_ptr);
         }
+        // The terminal image lives in a local across the run: `resume_in_blackhole`
+        // can run Python, and a nested portal's guard drop can free this attempt
+        // (`drop_idle_base_attempt`).
+        let mut terminal = unsafe { &mut *self.ensure_attempt() }
+            .meta
+            .blackhole_terminal_scratch
+            .take();
         let exception = {
-            // SAFETY: see `resume_in_blackhole_control`.
-            // `blackhole_from_resumedata` can allocate and run reconstructed
-            // frames.
-            let attempt = unsafe { &mut *self.ensure_attempt() };
             let mut pool = crate::pyjitpl::SharedBlackholeInterpPool::new(
-                &attempt.meta.staticdata.blackholeinterpbuilder,
+                &self.meta_shared.staticdata.blackholeinterpbuilder,
             );
             crate::blackhole::resume_in_blackhole(
                 &mut pool,
@@ -9580,18 +9586,20 @@ impl<S: JitState> JitDriver<S> {
                 guard_exc,
                 None,
                 None,
-                Some(&mut attempt.meta.blackhole_terminal_scratch),
+                Some(&mut terminal),
             )
         };
+        let published = terminal.is_some();
+        // SAFETY: see `resume_in_blackhole_control`; re-resolve after the run.
+        unsafe { &mut *self.ensure_attempt() }
+            .meta
+            .blackhole_terminal_scratch = terminal;
         if crate::majit_log_enabled() {
             Self::log_bh_chain_resume(&exception);
         }
         Some(PortalControl::JitException {
             exception,
-            // `resume_in_blackhole` / `_run_forever` can run compiled code,
-            // Python, `JitState` callbacks, and hooks. The terminal slot is
-            // on the live attempt (`self.attempt()`).
-            terminal: self.attempt().meta.blackhole_terminal_scratch.is_some(),
+            terminal: published,
         })
     }
 

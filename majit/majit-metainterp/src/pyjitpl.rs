@@ -2451,7 +2451,7 @@ pub struct MetaInterp<M: Clone> {
     pub(crate) portal_resume_scratch: crate::jitexc::ContinueRunningNormallyArgs,
     /// Recycled terminal blackhole banks for guard-failure resume.
     /// Capacity reuse for the terminal banks, same role as the CRN scratch.
-    pub(crate) blackhole_terminal_scratch: Option<crate::blackhole::BlackholeTerminalImage>,
+    pub(crate) blackhole_terminal_scratch: Option<Box<crate::blackhole::BlackholeTerminalImage>>,
     pub(crate) tracing: Option<Box<TraceCtx>>,
     /// Taken recorder parked for the compile window. `walk_active_trace_refs`
     /// still forwards its ConstPtrs until intern / drop; `tracing.take()`
