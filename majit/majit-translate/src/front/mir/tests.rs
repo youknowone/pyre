@@ -70269,10 +70269,8 @@ fn sre_try_from_primitive_err_payload_keeps_specialized_error_class() {
 #[test]
 fn try_from_primitive_error_instantiation_resolves_primitive_field() {
     use crate::annotator::annrpython::RPythonAnnotator;
-    use crate::translator::rtyper::call_registry::CallRegistry;
-    use crate::translator::rtyper::flowspace_adapter::{
-        derive_subject_inputcells, function_graph_to_flowspace,
-    };
+    use crate::annotator::classdesc::ClassDef;
+    use crate::annotator::model::SomeValue;
     use std::rc::Rc;
 
     let Some(llbc) = crate::test_support::load_ullbc_if_present(
@@ -70311,74 +70309,39 @@ fn try_from_primitive_error_instantiation_resolves_primitive_field() {
         number.ty
     );
 
-    let Some(function) = program.functions.iter().find(|function| {
-        let path = if function.harvest_segments.is_empty() {
-            function.name.clone()
-        } else {
-            function.harvest_segments.join("::")
-        };
-        path.contains("TryFromPrimitiveError") && path.contains("new__spec_SreOpcode")
-    }) else {
-        return;
-    };
-    let Some(graph) = function.lazy_graph().get().cloned() else {
-        return;
-    };
-    let name = if function.harvest_segments.is_empty() {
-        function.name.clone()
-    } else {
-        function.harvest_segments.join("::")
-    };
+    let interned = program
+        .struct_fields
+        .intern_field_rows("TryFromPrimitiveError<SreOpcode>")
+        .expect("intern_field_rows(TryFromPrimitiveError<SreOpcode>)");
+    let interned_number = interned
+        .iter()
+        .find(|row| row.name == "number")
+        .expect("interned number field");
+    assert_eq!(
+        interned_number.ty, "u32",
+        "intern_field_rows(TryFromPrimitiveError<SreOpcode>): number is the bound Primitive, got {}",
+        interned_number.ty
+    );
+
     let fields = Rc::new(program.struct_fields.clone());
     let enums = Rc::new(program.enum_variant_by_discriminant.clone());
     let ann = RPythonAnnotator::new(None, None, None, false);
-    ann.bookkeeper.set_struct_fields(fields.clone());
-    ann.bookkeeper
-        .set_enum_variant_by_discriminant(enums.clone());
-    let registry = std::rc::Rc::new(CallRegistry::new(ann.bookkeeper.clone()));
-    registry.set_struct_fields(fields.clone());
-    registry.set_enum_variant_by_discriminant(enums.clone());
-    let mut graphs = crate::codewriter::call::GraphStore::default();
-    for function in &program.functions {
-        let mut paths = Vec::new();
-        if !function.harvest_segments.is_empty() {
-            paths.push(crate::parse::CallPath::from_segments(
-                function.harvest_segments.clone(),
-            ));
+    ann.bookkeeper.set_struct_fields(fields);
+    ann.bookkeeper.set_enum_variant_by_discriminant(enums);
+    let cd = ann
+        .bookkeeper
+        .getuniqueclassdef_for_struct_root("TryFromPrimitiveError<SreOpcode>")
+        .expect("ClassDef for TryFromPrimitiveError<SreOpcode>");
+    match ClassDef::about_attribute(&cd, "number") {
+        Some(SomeValue::Integer(i)) => {
+            assert!(
+                i.unsigned,
+                "number is unsigned Primitive, unsigned={}",
+                i.unsigned
+            );
         }
-        if !function.call_segments.is_empty() {
-            paths.push(crate::parse::CallPath::from_segments(
-                function.call_segments.clone(),
-            ));
-        }
-        for alias in &function.harvest_aliases {
-            paths.push(crate::parse::CallPath::from_segments(alias.clone()));
-        }
-        for path in paths {
-            graphs.insert(path, function.graph().clone());
-        }
+        other => panic!("number attribute is Integer unsigned, got {other:?}"),
     }
-    crate::translator::rtyper::cutover::populate_call_registry_from_call_graphs(
-        &graphs,
-        &[],
-        &[],
-        &[],
-        &[],
-        &registry,
-    )
-    .unwrap_or_else(|err| panic!("populate CallRegistry: {err}"));
-    let lifted = function_graph_to_flowspace(&graph, &registry)
-        .unwrap_or_else(|err| panic!("lift {name}: {err}"));
-    crate::translator::simplify::simplify_graph(&lifted.graph.borrow(), None);
-    let cells = derive_subject_inputcells(&graph, Some(&ann.bookkeeper))
-        .unwrap_or_else(|err| panic!("inputcells {name}: {err}"));
-    let start = lifted.graph.borrow().startblock.clone();
-    let pending: Vec<Option<crate::annotator::model::SomeValue>> =
-        cells.into_iter().map(Some).collect();
-    ann.addpendingblock(&lifted.graph, &start, &pending);
-    ann.complete_pending_blocks().unwrap_or_else(|err| {
-        panic!("{name}: annotates without unresolved Primitive union: {err}")
-    });
 }
 
 /// `S { v: Vec<Item>, st: Vec<(Vec<Item>, isize)> }` with
