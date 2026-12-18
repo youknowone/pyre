@@ -3978,6 +3978,10 @@ pub(in crate::front::mir) fn primitive_size_align(
     Some(if want_align { align } else { size })
 }
 
+/// Decode a `ConstantExpr` literal into a [`ConstLit`].
+///
+/// A `char` literal decodes to its code point (`bookkeeper.py`
+/// `immutablevalue` of an integer after `ord`).
 pub(in crate::front::mir) fn decode_const_lit(
     llbc: &Llbc,
     value: &serde_json::Value,
@@ -4012,6 +4016,12 @@ pub(in crate::front::mir) fn decode_const_lit(
                 ConstLit::Float(value.to_bits())
             },
         );
+    }
+    if literal.get("Char").is_some() {
+        return match decode_literal(&literal) {
+            Ok(decoded @ DecodedConst::UniChar(_)) => const_lit_from_decoded(decoded),
+            _ => None,
+        };
     }
     if let Some(s) = literal.get("Str").and_then(serde_json::Value::as_str) {
         return Some(ConstLit::Str(s.to_string()));

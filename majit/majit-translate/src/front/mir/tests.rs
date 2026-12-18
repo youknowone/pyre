@@ -70425,6 +70425,25 @@ fn rustpython_wtf8_is_py_ascii_whitespace_has_body() {
     );
 }
 
+/// `rustpython_sre_engine::string::UNDERSCORE` is `'_' as u32`. Harvest
+/// folds the Char cast to the code point so lifting `is_word` does not
+/// residualize an unregistered nullary call.
+#[test]
+fn sre_string_underscore_named_const_harvests_to_95() {
+    let Some(llbc) = crate::test_support::load_ullbc_if_present(
+        crate::runtime_names::artifacts::INTERPRETER_ULLBC,
+    ) else {
+        return;
+    };
+    let harvested = crate::front::mir::consteval::harvest_named_const_folds(&llbc);
+    let got = harvested.get("rustpython_sre_engine::string::UNDERSCORE");
+    assert_eq!(
+        got,
+        Some(&crate::model::OpKind::ConstUInt(95)),
+        "UNDERSCORE must harvest as u32 95, got {got:?}"
+    );
+}
+
 /// `TryFromPrimitiveError<SreOpcode>` field `number` is `Enum::Primitive`
 /// (`u32`); use-site trait refs substitute the clause-bound projection
 /// before the instance row is published (`instantiated_field_size_align`).
