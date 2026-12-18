@@ -70333,6 +70333,39 @@ fn core_convert_num_try_from_u32_for_u8_has_body() {
     );
 }
 
+/// `impl TryFrom<u32> for char` lives in `core::char::convert`; the body
+/// calls `char_try_from_u32` so lifting Utf8Drive can register it.
+#[test]
+fn core_char_try_from_u32_has_body() {
+    let Some(llbc) = crate::test_support::load_ullbc_if_present(
+        crate::runtime_names::artifacts::INTERPRETER_ULLBC,
+    ) else {
+        return;
+    };
+    let matching: Vec<_> = llbc
+        .iter_fun_decls()
+        .filter(|fd| {
+            let name = fd.item_meta.name_path_str();
+            name.contains("char::convert") && name.ends_with("try_from")
+        })
+        .map(|fd| {
+            (
+                fd.item_meta.name_path_str(),
+                super::tyref_to_ast_string(&fd.signature.output, llbc),
+                fd.has_unstructured_body(),
+            )
+        })
+        .collect();
+    assert!(
+        matching
+            .iter()
+            .any(|(name, output, has_body)| name.ends_with("try_from")
+                && output.contains("char")
+                && *has_body),
+        "no unstructured char::convert try_from body; matching={matching:?}"
+    );
+}
+
 /// `TryFromPrimitiveError<SreOpcode>` field `number` is `Enum::Primitive`
 /// (`u32`); use-site trait refs substitute the clause-bound projection
 /// before the instance row is published (`instantiated_field_size_align`).

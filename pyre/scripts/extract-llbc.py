@@ -108,6 +108,12 @@ CHARON_CORE_INCLUDE = [
     "--include",
     "core::char::convert::char_try_from_u32",
     "--include",
+    "core::char::convert::_::try_from",
+    # `CharTryFromError` itself, so the `try_from` bodies' error aggregate
+    # names a struct with its field rather than an opaque ADT.
+    "--include",
+    "core::char::convert::CharTryFromError",
+    "--include",
     "core::char::methods::len_utf8",
     "--include",
     "core::ops::range::_::contains",
