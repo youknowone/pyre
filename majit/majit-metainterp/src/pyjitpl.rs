@@ -2443,12 +2443,12 @@ pub struct MetaInterp<M: Clone> {
     /// `Arc<BackendImpl>` onto every attempt. `BlackholeInterpBuilder.cpu`
     /// stores that address (`blackhole.py` `self.cpu = codewriter.cpu`).
     pub(crate) backend: std::sync::Arc<BackendImpl>,
-    /// Recycled `ContinueRunningNormally` banks for compiled-entry FINISH
-    /// and CRN handoff. majit-only capacity reuse standing in for
-    /// `bhimpl_jit_merge_point` allocating fresh lists (the GC reclaims them
-    /// after `handle_jitexception` unpacks them). Exits that skip blackhole
-    /// reuse this buffer the same way.
-    pub(crate) portal_resume_scratch: crate::jitexc::ContinueRunningNormallyArgs,
+    /// Recycled `ContinueRunningNormally` Box for compiled-entry FINISH
+    /// and CRN handoff. The scratch *is* the Box `PortalResume` carries;
+    /// `take_portal_resume_scratch` returns it and recycle puts it back so
+    /// `banks_from_published_terminal` never `Box::new`. `None` while that
+    /// Box is in a `PortalResume`.
+    pub(crate) portal_resume_scratch: Option<Box<crate::jitexc::ContinueRunningNormallyArgs>>,
     /// Recycled terminal blackhole banks for guard-failure resume.
     /// Capacity reuse for the terminal banks, same role as the CRN scratch.
     pub(crate) blackhole_terminal_scratch: Option<Box<crate::blackhole::BlackholeTerminalImage>>,
@@ -2463,12 +2463,12 @@ pub struct MetaInterp<M: Clone> {
     /// BEFORE `compile_loop` drains the ctx, so the merge-point hook can
     /// read it after the trace closes. The banks are
     /// `TraceCtx::portal_resume_args` (`close_greens` / live header
-    /// registers). `take`n by the `__merge` wrapper. `None` when the walk
-    /// did not populate the reds.
+    /// registers), filled into the recycled portal-resume Box. `take`n by
+    /// the `__merge` wrapper. `None` when the walk did not populate the reds.
     pub(crate) single_pass_outcome: Option<(
         usize,
         Vec<Value>,
-        crate::jitexc::ContinueRunningNormallyArgs,
+        Box<crate::jitexc::ContinueRunningNormallyArgs>,
     )>,
     /// Single-pass tracing: set alongside `single_pass_outcome` when the outcome
     /// came from a terminal dispatch return (`TraceAction::Finish`) rather than a
@@ -4589,7 +4589,9 @@ impl<M: Clone> MetaInterp<M> {
     ) -> Self {
         MetaInterp {
             backend,
-            portal_resume_scratch: crate::jitexc::ContinueRunningNormallyArgs::default(),
+            portal_resume_scratch: Some(Box::new(
+                crate::jitexc::ContinueRunningNormallyArgs::default(),
+            )),
             blackhole_terminal_scratch: None,
             tracing: None,
             compile_tracing: None,
@@ -14067,13 +14069,37 @@ impl<M: Clone> MetaInterp<M> {
             .and_then(|(_, v)| usize::try_from(*v).ok())
     }
 
-    /// Take the recycled `ContinueRunningNormally` buffer. Capacity stays
-    /// on the returned value; the field is left empty until
-    /// `JitDriver::recycle_portal_resume` swaps a cleared payload back.
+    /// Take the recycled `ContinueRunningNormally` Box. Capacity stays
+    /// on the returned value; the field is `None` until
+    /// `JitDriver::recycle_portal_resume` / `put_portal_resume_scratch`
+    /// puts that Box back.
     pub(crate) fn take_portal_resume_scratch(
         &mut self,
-    ) -> crate::jitexc::ContinueRunningNormallyArgs {
-        std::mem::take(&mut self.portal_resume_scratch)
+    ) -> Box<crate::jitexc::ContinueRunningNormallyArgs> {
+        self.portal_resume_scratch
+            .take()
+            .unwrap_or_else(|| Box::new(crate::jitexc::ContinueRunningNormallyArgs::default()))
+    }
+
+    /// Put a consumed CRN Box back. Values are cleared; Vec capacities stay.
+    /// Returns `Some(args)` when the scratch is already occupied so the
+    /// caller can hand that Box to the merge-point pool.
+    pub(crate) fn put_portal_resume_scratch(
+        &mut self,
+        mut args: Box<crate::jitexc::ContinueRunningNormallyArgs>,
+    ) -> Option<Box<crate::jitexc::ContinueRunningNormallyArgs>> {
+        args.green_int.clear();
+        args.green_ref.clear();
+        args.green_float.clear();
+        args.red_int.clear();
+        args.red_ref.clear();
+        args.red_float.clear();
+        if self.portal_resume_scratch.is_none() {
+            self.portal_resume_scratch = Some(args);
+            None
+        } else {
+            Some(args)
+        }
     }
 
     /// pyjitpl.py `ptoken = self.get_procedure_token(greenboxes)` /
