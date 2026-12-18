@@ -70291,6 +70291,48 @@ fn optional_noned_get_none_usize_has_body() {
     );
 }
 
+/// Integer `TryFrom` impls live in `core::convert::num`; `impl TryFrom<u32>
+/// for u8` is extracted with a body so lifting `lower_ascii` can register it.
+#[test]
+fn core_convert_num_try_from_u32_for_u8_has_body() {
+    let Some(llbc) = crate::test_support::load_ullbc_if_present(
+        crate::runtime_names::artifacts::INTERPRETER_ULLBC,
+    ) else {
+        return;
+    };
+    let matching: Vec<_> = llbc
+        .iter_fun_decls()
+        .filter(|fd| {
+            let name = fd.item_meta.name_path_str();
+            name.contains("convert::num") && name.ends_with("try_from")
+        })
+        .map(|fd| {
+            let input = fd
+                .signature
+                .inputs
+                .first()
+                .map(|ty| super::tyref_to_ast_string(ty, llbc))
+                .unwrap_or_default();
+            (
+                fd.item_meta.name_path_str(),
+                input,
+                super::tyref_to_ast_string(&fd.signature.output, llbc),
+                fd.has_unstructured_body(),
+            )
+        })
+        .collect();
+    assert!(
+        matching.iter().any(|(name, input, output, has_body)| {
+            name.ends_with("try_from")
+                && input == "u32"
+                && output.contains("u8")
+                && output.contains("Result")
+                && *has_body
+        }),
+        "no unstructured convert::num try_from body for Result<u8,...>; matching={matching:?}"
+    );
+}
+
 /// `TryFromPrimitiveError<SreOpcode>` field `number` is `Enum::Primitive`
 /// (`u32`); use-site trait refs substitute the clause-bound projection
 /// before the instance row is published (`instantiated_field_size_align`).
