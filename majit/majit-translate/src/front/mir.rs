@@ -475,12 +475,15 @@ fn is_core_num_primitive_self(seg: &str) -> bool {
 
 /// Leaf of a `core::num::<Impl>::{leaf}` call, including the
 /// crate-stripped `num::<Impl>::{leaf}` spelling `spec_segments`
-/// emits and the FunDecl-identity primitive Self
-/// `core::num::usize::{leaf}`. Identity segments are skipped, so a
+/// emits, the FunDecl-identity primitive Self
+/// `core::num::usize::{leaf}`, and crate-stripped
+/// `convert::num::<Impl>::{leaf}` (`core::convert::num` integer
+/// `TryFrom` / `From`). Identity segments are skipped, so a
 /// colliding primitive method keeps the leaf its matcher reads.
 pub(crate) fn num_impl_method_leaf(segments: &[String]) -> Option<&str> {
     match path_without_impl_identity(segments).as_slice() {
         ["core", .., "num", "<Impl>", leaf] => Some(*leaf),
+        ["convert", "num", "<Impl>", leaf] => Some(*leaf),
         ["num", "<Impl>", leaf] => Some(*leaf),
         ["core", "num", prim, leaf] if is_core_num_primitive_self(prim) => Some(*leaf),
         ["num", prim, leaf] if is_core_num_primitive_self(prim) => Some(*leaf),
