@@ -19,6 +19,9 @@ pub enum PortalControl {
     Legacy(PortalResume),
 }
 
+// Guard-failure `handle_fail` / `execute_assembler` (`warmstate.py execute_assembler`) must not sret-copy a 152-byte CRN payload.
+const _: () = assert!(std::mem::size_of::<PortalControl>() <= 32);
+
 impl PortalControl {
     pub fn resume_pc(&self) -> Option<usize> {
         match self {
@@ -4005,7 +4008,7 @@ impl<S: JitState> JitDriver<S> {
     #[inline]
     pub fn take_single_pass_outcome(
         &mut self,
-    ) -> Option<(usize, Vec<crate::Value>, ContinueRunningNormallyArgs)> {
+    ) -> Option<(usize, Vec<crate::Value>, Box<ContinueRunningNormallyArgs>)> {
         let ptr = self.current_attempt_ptr_or_null();
         if ptr.is_null() {
             return None;
@@ -4018,35 +4021,41 @@ impl<S: JitState> JitDriver<S> {
     ///
     /// `warmspot.py ll_portal_runner` rebuilds every portal green from
     /// `jitexc.py ContinueRunningNormally`. The banks are the live
-    /// merge-point or header registers (`TraceCtx::portal_resume_args`).
+    /// merge-point or header registers (`TraceCtx::portal_resume_args`),
+    /// filled into the recycled portal-resume Box.
     fn publish_single_pass_outcome(&mut self, pc: usize) {
-        let args = self
-            .attempt_mut()
-            .meta
-            .trace_ctx()
-            .map(|ctx| ctx.portal_resume_args())
-            .expect(
+        if let Some((_, _, prev)) = self.attempt_mut().meta.single_pass_outcome.take() {
+            self.put_portal_resume_scratch(prev);
+        }
+        let mut args = self.attempt_mut().meta.take_portal_resume_scratch();
+        {
+            let ctx = self.attempt_mut().meta.trace_ctx().expect(
                 "single-pass outcome needs ContinueRunningNormally banks \
                  (warmspot.py handle_jitexception getattr(e, attrname)[count])",
             );
+            ctx.fill_portal_resume_args(args.as_mut());
+        }
         self.attempt_mut().meta.single_pass_outcome = Some((pc, Vec::new(), args));
+    }
+
+    /// Return a consumed CRN Box to `portal_resume_scratch`. Occupied
+    /// scratch means this Box belongs to the merge-point pool.
+    pub fn put_portal_resume_scratch(&mut self, args: Box<ContinueRunningNormallyArgs>) {
+        if let Some(overflow) = self.attempt_mut().meta.put_portal_resume_scratch(args) {
+            self.recycle_merge_point_args(overflow);
+        }
     }
 
     /// Return `ContinueRunningNormally` banks to `portal_resume_scratch`.
     ///
     /// The `#[jit_interp]` expansion calls this after assigning greens so
-    /// the next compiled entry reuses the Vec capacities. `ResumeAt` has
-    /// no banks (`jtransform.py` `promote_greens` already passed).
-    pub fn recycle_portal_resume(&mut self, resume: &mut PortalResume) {
-        if let Some(args) = resume.args_mut() {
-            args.green_int.clear();
-            args.green_ref.clear();
-            args.green_float.clear();
-            args.red_int.clear();
-            args.red_ref.clear();
-            args.red_float.clear();
-            std::mem::swap(args, &mut self.attempt_mut().meta.portal_resume_scratch);
-        }
+    /// the next compiled entry reuses the Box and Vec capacities. `ResumeAt`
+    /// has no banks (`jtransform.py` `promote_greens` already passed).
+    pub fn recycle_portal_resume(&mut self, resume: PortalResume) {
+        let Some(args) = resume.into_args() else {
+            return;
+        };
+        self.put_portal_resume_scratch(args);
     }
 
     /// Function-entry maps `PortalResume` to a pc and would otherwise drop
@@ -4054,9 +4063,9 @@ impl<S: JitState> JitDriver<S> {
     /// in for `bhimpl_jit_merge_point` allocating fresh lists on
     /// `ContinueRunningNormally`; the GC reclaims them after
     /// `handle_jitexception` unpacks them.
-    fn resume_pc_recycling(&mut self, mut resume: PortalResume) -> Option<usize> {
+    fn resume_pc_recycling(&mut self, resume: PortalResume) -> Option<usize> {
         let pc = resume.resume_pc();
-        self.recycle_portal_resume(&mut resume);
+        self.recycle_portal_resume(resume);
         pc
     }
 
@@ -4353,7 +4362,6 @@ impl<S: JitState> JitDriver<S> {
             // (`blackhole.py:1068-1069`): resume the interpreter at the green
             // pc it reported.  Every `greens` declaration puts `pc` first.
             crate::jitexc::JitException::ContinueRunningNormally(args) => {
-                let args = *args;
                 // `bhimpl_jit_merge_point` already built the six lists.
                 // `warmspot.py handle_jitexception` reads them in place.
                 let Some(&resume_pc) = args.green_int.first() else {
@@ -4443,7 +4451,7 @@ impl<S: JitState> JitDriver<S> {
                 self.attempt_mut().meta.single_pass_finish = true;
                 let portal = self.dispatch_jitcode();
                 Some(PortalResume::DoneWithThisFrame(Some(
-                    greens_from_blackhole_registers(portal.as_deref(), terminal.as_ref()),
+                    self.take_greens_from_blackhole_registers(portal.as_deref(), terminal.as_ref()),
                 )))
             }
             // `blackhole.py _exit_frame_with_exception` → the exception
@@ -4487,15 +4495,14 @@ impl<S: JitState> JitDriver<S> {
                 self.attempt_mut().meta.single_pass_finish = true;
                 let portal = self.dispatch_jitcode();
                 Some(PortalResume::BailToInterpreter(Some(
-                    greens_from_blackhole_registers(portal.as_deref(), terminal.as_ref()),
+                    self.take_greens_from_blackhole_registers(portal.as_deref(), terminal.as_ref()),
                 )))
             }
             crate::jitexc::JitException::ExitFrameWithExceptionRef(exc) => {
                 let portal = self.dispatch_jitcode();
-                let args = Some(greens_from_blackhole_registers(
-                    portal.as_deref(),
-                    terminal.as_ref(),
-                ));
+                let args = Some(
+                    self.take_greens_from_blackhole_registers(portal.as_deref(), terminal.as_ref()),
+                );
                 let Some(resume_pc) = state.deliver_blackhole_exception(exc) else {
                     // `convert_and_run_from_pyjitpl` raises
                     // `ExitFrameWithExceptionRef`; PortalResume does not
@@ -7974,12 +7981,11 @@ impl<S: JitState> JitDriver<S> {
         // `ResumeAt` would skip the loop-carried greens
         // `warmspot.py handle_jitexception` assigns.
         crate::mc_diag_bump(79); // guard_resume_bridge_no_handoff
-        if let Some(args) = self
-            .attempt_mut()
-            .meta
-            .trace_ctx()
-            .map(|ctx| ctx.portal_resume_args())
-        {
+        if self.attempt_mut().meta.trace_ctx().is_some() {
+            let mut args = self.attempt_mut().meta.take_portal_resume_scratch();
+            if let Some(ctx) = self.attempt_mut().meta.trace_ctx() {
+                ctx.fill_portal_resume_args(args.as_mut());
+            }
             state.recover_after_compiled_run();
             return Some(continue_with_args(args));
         }
@@ -10160,10 +10166,7 @@ impl<S: JitState> JitDriver<S> {
                 terminal: published,
             } => {
                 self.apply_portal_crn(state, compiled_meta, args.as_mut(), published, target_pc);
-                let mut dest = self.attempt_mut().meta.take_portal_resume_scratch();
-                std::mem::swap(&mut dest, args.as_mut());
-                self.recycle_merge_point_args(args);
-                Some(continue_with_args(dest))
+                Some(continue_with_args(args))
             }
             other => self.consume_terminal_portal_control(other, state, compiled_meta, green_key),
         }
@@ -10196,7 +10199,10 @@ impl<S: JitState> JitDriver<S> {
     /// `jitdriver_sd is None` walk (`_handle_jitexception`) publishes
     /// nothing; the old loop kept that raising frame live, so the mapping
     /// still returns with empty green banks.
-    fn banks_from_published_terminal(&mut self, published: bool) -> ContinueRunningNormallyArgs {
+    fn banks_from_published_terminal(
+        &mut self,
+        published: bool,
+    ) -> Box<ContinueRunningNormallyArgs> {
         if !published {
             let mut args = self.attempt_mut().meta.take_portal_resume_scratch();
             args.copy_green_banks_from(&[], &[], &[]);
@@ -10243,6 +10249,16 @@ impl<S: JitState> JitDriver<S> {
             ),
             _ => args.copy_green_banks_from(&[], &[], &[]),
         }
+        args
+    }
+
+    fn take_greens_from_blackhole_registers(
+        &mut self,
+        portal_jitcode: Option<&crate::jitcode::JitCode>,
+        terminal: Option<&crate::blackhole::BlackholeTerminalImage>,
+    ) -> Box<ContinueRunningNormallyArgs> {
+        let mut args = self.attempt_mut().meta.take_portal_resume_scratch();
+        fill_greens_from_blackhole_registers(args.as_mut(), portal_jitcode, terminal);
         args
     }
 
@@ -14598,10 +14614,11 @@ fn greens_from_named_registers(
     args
 }
 
-fn greens_from_blackhole_registers(
+fn fill_greens_from_blackhole_registers(
+    args: &mut ContinueRunningNormallyArgs,
     portal_jitcode: Option<&crate::jitcode::JitCode>,
     terminal: Option<&crate::blackhole::BlackholeTerminalImage>,
-) -> ContinueRunningNormallyArgs {
+) {
     let jitcode = portal_jitcode.expect(
         "ContinueRunningNormally banks need the portal JitCode \
          (blackhole.py bhimpl_jit_merge_point)",
@@ -14610,9 +14627,9 @@ fn greens_from_blackhole_registers(
         "ContinueRunningNormally banks need the terminal register file \
          (blackhole.py bhimpl_jit_merge_point)",
     );
-    let mut args = ContinueRunningNormallyArgs::default();
     let Some((gi, gr, gf)) = jitcode.merge_point_green_regs() else {
-        return args;
+        args.copy_green_banks_from(&[], &[], &[]);
+        return;
     };
     args.fill_greens_from_named_registers(
         gi,
@@ -14622,7 +14639,6 @@ fn greens_from_blackhole_registers(
         &terminal.registers_r,
         &terminal.registers_f,
     );
-    args
 }
 
 fn continue_at_pc(pc: usize) -> PortalResume {
@@ -14648,7 +14664,7 @@ mod green_bank_mapping_tests {
     }
 }
 
-fn continue_with_args(args: ContinueRunningNormallyArgs) -> PortalResume {
+fn continue_with_args(args: Box<ContinueRunningNormallyArgs>) -> PortalResume {
     PortalResume::ContinueRunningNormally(args)
 }
 
@@ -14704,6 +14720,17 @@ mod tests {
     use super::*;
     use crate::test_greens::{gk, gk_with_uhash};
     use majit_ir::operand::Operand;
+
+    #[test]
+    fn portal_control_fits_in_32_bytes() {
+        let n = std::mem::size_of::<PortalControl>();
+        assert!(n <= 32, "PortalControl is {n} bytes");
+        eprintln!(
+            "size_of PortalControl={n} PortalResume={} Option<PortalControl>={}",
+            std::mem::size_of::<PortalResume>(),
+            std::mem::size_of::<Option<PortalControl>>(),
+        );
+    }
 
     fn jump_boxes_from_recorder(meta: &mut MetaInterp<()>, oprefs: &[OpRef]) -> Vec<Operand> {
         let rec = &mut meta.trace_ctx().expect("compile_loop test seed").recorder;
@@ -18730,9 +18757,9 @@ mod tests {
         let outcome = driver.back_edge_resolved(hash, token, None, 19, &mut state, &(), || {});
         assert_eq!(
             outcome,
-            Some(PortalResume::DoneWithThisFrame(Some(
+            Some(PortalResume::DoneWithThisFrame(Some(Box::new(
                 ContinueRunningNormallyArgs::default()
-            ))),
+            )))),
             "the fixture token's GuardFalse fail is the compiled finish"
         );
         assert_eq!(
@@ -22019,7 +22046,7 @@ mod tests {
         };
         // `void_return` alone raises `DoneWithThisFrameVoid` with no
         // terminal image; `drive_pending_abort_blackhole` then panics in
-        // `greens_from_blackhole_registers`. A merge point with a green pc
+        // `fill_greens_from_blackhole_registers`. A merge point with a green pc
         // is `bhimpl_jit_merge_point` → `ContinueRunningNormally`.
         let foreign = {
             let mut b = crate::jitcode::JitCodeBuilder::new();
