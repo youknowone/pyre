@@ -3053,6 +3053,10 @@ impl<S: JitState> JitDriver<S> {
         if let Some(info) = S::__build_virtualizable_info() {
             meta.set_virtualizable_info(info);
         }
+        // `warmstate.py make_entry_point` captures `confirm_enter_jit` off
+        // `jitdriver_sd.warmstate`. `MetaInterp::new` already ran
+        // `ensure_default_driver_sd`, so slot 0 is this unregistered driver.
+        let confirm_enter_jit_ptr = Self::capture_confirm_enter_jit_ptr(&meta, 0);
         JitDriver {
             meta_shared: Box::new(meta),
             live_attempts: Box::new(majit_gc::rgil::GilCell::new(std::ptr::null_mut())),
@@ -3070,7 +3074,7 @@ impl<S: JitState> JitDriver<S> {
             state_field_fvc: None,
             state_field_layout: crate::blackhole::StateFieldLayout::default(),
             portal_entry: PortalEntryCaptures {
-                confirm_enter_jit_ptr: std::rc::Rc::new(std::cell::Cell::new(None)),
+                confirm_enter_jit_ptr,
                 jd_index: 0,
             },
             entry_scratch: Some(Box::default()),
@@ -3650,6 +3654,17 @@ impl<S: JitState> JitDriver<S> {
         let _ = self.register_descriptor_with_index(jd, preinstalled_index);
     }
 
+    /// `warmstate.py make_entry_point` captures `confirm_enter_jit` off
+    /// `jitdriver_sd.warmstate`. Empty when that slot has no WarmEnterState.
+    fn capture_confirm_enter_jit_ptr(
+        meta: &MetaInterp<S::Meta>,
+        jd_no: usize,
+    ) -> std::rc::Rc<std::cell::Cell<Option<fn(&[Value]) -> bool>>> {
+        meta.warm_state_ref_for_driver(jd_no)
+            .map(|warm| warm.confirm_enter_jit_handle())
+            .unwrap_or_else(|| std::rc::Rc::new(std::cell::Cell::new(None)))
+    }
+
     /// Register `jd` with the embedded `MetaInterpStaticData` and stamp the
     /// returned index onto `self.descriptor`. Mirrors RPython's
     /// `CallControl.__init__` (`call.py`) where `jd.index = idx` is
@@ -3696,14 +3711,8 @@ impl<S: JitState> JitDriver<S> {
         // exists from registration on.
         self.attempt_mut().meta.make_enter_function(idx);
         // `make_entry_point` captures `confirm_enter_jit` off that state.
-        if let Some(confirm) = self
-            .attempt()
-            .meta
-            .warm_state_ref_for_driver(idx)
-            .map(|warm| warm.confirm_enter_jit_handle())
-        {
-            self.portal_entry.confirm_enter_jit_ptr = confirm;
-        }
+        self.portal_entry.confirm_enter_jit_ptr =
+            Self::capture_confirm_enter_jit_ptr(&self.attempt().meta, idx);
         self.portal_entry.jd_index = idx;
         idx
     }
@@ -8221,14 +8230,9 @@ impl<S: JitState> JitDriver<S> {
             // extra-area before the Vec is consumed. A caller whose
             // `maybe_compile_and_run_decision` already confirmed passes
             // `confirmed`, so the hook runs once.
-            let jd_no = self.index().unwrap_or(0);
+            // warmstate.py make_entry_point captures `confirm_enter_jit`.
             let mut direct_live_values = direct_live_values;
-            if !confirmed
-                && self
-                    .meta_shared
-                    .warm_state_ref_for_driver(jd_no)
-                    .is_some_and(|warm| warm.has_confirm_enter_jit())
-            {
+            if !confirmed && self.portal_entry.confirm_enter_jit_ptr.get().is_some() {
                 if !self.confirm_enter_jit_arm(
                     green_key,
                     target_pc,
@@ -16150,6 +16154,26 @@ mod tests {
         GreenKey,
         TypedRestoreState,
     ) {
+        compiled_structured_back_edge_loop(true)
+    }
+
+    fn compiled_unregistered_structured_back_edge_fixture() -> (
+        JitDriver<TypedRestoreState>,
+        u64,
+        GreenKey,
+        TypedRestoreState,
+    ) {
+        compiled_structured_back_edge_loop(false)
+    }
+
+    fn compiled_structured_back_edge_loop(
+        register: bool,
+    ) -> (
+        JitDriver<TypedRestoreState>,
+        u64,
+        GreenKey,
+        TypedRestoreState,
+    ) {
         let code = 0x7100usize;
         let pc = 19usize;
         let key = GreenKey::with_types(
@@ -16161,7 +16185,9 @@ mod tests {
             vec![("pc", Type::Int), ("zero", Type::Int), ("code", Type::Ref)],
             vec![("y", Type::Int)],
         );
-        driver.ensure_descriptor_registered();
+        if register {
+            driver.ensure_descriptor_registered();
+        }
         // A real frontend constructs its JitDriver before hashing any Ref
         // greens: WarmEnterState::new installs the GC-owned identity-hash
         // resolver.  Keep the fixture in that order too, otherwise `hash`
@@ -16275,6 +16301,58 @@ mod tests {
             compiled_entries.load(std::sync::atomic::Ordering::Relaxed),
             0,
             "the rejected structured back edge must not enter compiled code",
+        );
+    }
+
+    /// An unregistered driver still captures slot 0's `confirm_enter_jit`
+    /// (`warmstate.py make_entry_point`); a hook on that WarmEnterState
+    /// vetoes compiled entry through `maybe_compile_and_run`.
+    #[test]
+    fn a_confirm_enter_jit_veto_on_an_unregistered_driver_stops_compiled_entry() {
+        let _test_gil = crate::test_gil();
+        static CONFIRMS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        fn refuse(_args: &[Value]) -> bool {
+            CONFIRMS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            false
+        }
+
+        CONFIRMS.store(0, std::sync::atomic::Ordering::Relaxed);
+        let (mut driver, hash, key, mut state) =
+            compiled_unregistered_structured_back_edge_fixture();
+        assert!(
+            driver.index().is_none(),
+            "the fixture must not register a descriptor"
+        );
+        let compiled_entries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted_entries = Arc::clone(&compiled_entries);
+        driver.set_on_compiled_entry(move |_, _| {
+            counted_entries.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        });
+        driver
+            .attempt_mut()
+            .meta
+            .warm_state_for_driver(0)
+            .set_confirm_enter_jit(Some(refuse));
+        let mut pre_ran = false;
+
+        let outcome = driver.back_edge_structured(
+            hash,
+            &key.values,
+            (GreenSlotInt, GreenSlotInt, GreenSlotRef),
+            19,
+            &mut state,
+            &(),
+            || pre_ran = true,
+            None,
+        );
+
+        assert_eq!(outcome, None);
+        assert_eq!(CONFIRMS.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert!(!pre_ran, "a veto returns before the compiled-entry pre-run");
+        assert_eq!(
+            compiled_entries.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "the rejected unregistered back edge must not enter compiled code",
         );
     }
 
