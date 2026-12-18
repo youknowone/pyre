@@ -264,6 +264,14 @@ CHARON_CORE_INCLUDE = [
     "core::convert::_::into",
     "--include",
     "core::convert::_::from",
+    # The integer conversions `impl TryFrom<u32> for u8` and the other
+    # `core::convert::num` impls (`lower_ascii` in the sre engine).
+    "--include",
+    "core::convert::num::_::try_from",
+    # `TryFromIntError` itself, so the `try_from` bodies' aggregate
+    # names a struct with its field rather than an opaque ADT.
+    "--include",
+    "core::num::error::TryFromIntError",
 ]
 CHARON_ARGS = [
     "--hide-marker-traits",
