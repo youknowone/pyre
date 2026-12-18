@@ -72143,7 +72143,7 @@ fn sre_string_underscore_named_const_harvests_to_95() {
     let got = harvested.get("rustpython_sre_engine::string::UNDERSCORE");
     assert_eq!(
         got,
-        Some(&crate::model::OpKind::ConstUInt(95)),
+        Some(&Some(crate::model::OpKind::ConstUInt(95))),
         "UNDERSCORE must harvest as u32 95, got {got:?}"
     );
 }
