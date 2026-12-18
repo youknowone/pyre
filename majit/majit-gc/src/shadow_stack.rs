@@ -900,6 +900,7 @@ pub fn unregister_mutator() {
         "unregistering a mutator with live scoped root areas: {live_scoped:?}"
     );
     let entry = registry.swap_remove(index);
+    crate::threadlocal::clear_shadow_stack_slot();
     // GIL-off: a thread chunk must not outlive the registry entry
     // `_minor_collection` walks. `incminimark.py` `_minor_collection`
     // resets `self.nursery_free` unconditionally; emptying the pair here
@@ -1163,6 +1164,7 @@ impl Drop for ShadowStackOwner {
             // the cells that named it have just been cleared.
             unsafe { std::alloc::dealloc(base as *mut u8, layout) };
         });
+        crate::threadlocal::clear_shadow_stack_slot();
     }
 }
 
@@ -1682,6 +1684,39 @@ pub fn shadow_stack_slot() -> ShadowStackSlot {
     ShadowStackSlot(SHADOW_STACK.with(|ss| ss as *const _))
 }
 
+/// Host `SHADOW_STACK` cell from a `threadlocalref_addr` already in hand.
+///
+/// `llmodel.py` `AbstractLLCPU.make_execute_token` issues one
+/// `threadlocalref_addr` and reaches per-thread GC state from that
+/// `pypy_threadlocal_s`. A zero word has not been published yet and falls
+/// back to [`shadow_stack_slot`].
+#[inline(always)]
+pub fn shadow_stack_slot_from_tl(tl_base: *const i64) -> ShadowStackSlot {
+    let raw = unsafe {
+        *tl_base
+            .byte_add(crate::threadlocal::TLFIELD_SHADOW_STACK_SLOT_OFS)
+            .cast::<usize>()
+    };
+    if raw == 0 {
+        shadow_stack_slot_from_tl_cold(tl_base)
+    } else {
+        ShadowStackSlot(raw as *const ShadowStack)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn shadow_stack_slot_from_tl_cold(tl_base: *const i64) -> ShadowStackSlot {
+    let slot = shadow_stack_slot();
+    unsafe {
+        *tl_base
+            .cast_mut()
+            .byte_add(crate::threadlocal::TLFIELD_SHADOW_STACK_SLOT_OFS)
+            .cast::<usize>() = slot.as_raw();
+    }
+    slot
+}
+
 impl ShadowStackSlot {
     /// The cached word [`cache_root_stack_slot`] stores and
     /// [`slot_from_cached`] reconstructs.
@@ -1695,8 +1730,8 @@ impl ShadowStackSlot {
     #[inline]
     pub fn push(&self, gcref: GcRef) -> usize {
         // SAFETY: `self.0` is this thread's `SHADOW_STACK` cell. The
-        // constructors are [`shadow_stack_slot`] and [`top`], the key has no
-        // destructor, and the handle is `!Send`.
+        // constructors are [`shadow_stack_slot`], [`shadow_stack_slot_from_tl`],
+        // and [`top`], the key has no destructor, and the handle is `!Send`.
         unsafe { &*self.0 }.push(gcref)
     }
 
@@ -3334,6 +3369,33 @@ mod tests {
         assert_eq!(unsafe { slot_top_ref(slot) }, top_ref());
         assert_eq!(unsafe { slot_top_ref(slot) }.0, 0x1111);
         pop_to(depth);
+    }
+
+    #[test]
+    fn shadow_stack_slot_from_tl_matches_resolved_slot() {
+        let _lock = TEST_MUTEX.lock();
+        let base = crate::threadlocal::threadlocalref_addr();
+        let from_tl = shadow_stack_slot_from_tl(base);
+        let slot = shadow_stack_slot();
+        assert_eq!(from_tl.as_raw(), slot.as_raw());
+        assert_ne!(from_tl.as_raw(), 0);
+    }
+
+    #[test]
+    fn shadow_stack_slot_from_tl_zero_word_falls_back() {
+        let _lock = TEST_MUTEX.lock();
+        let base = crate::threadlocal::threadlocalref_addr();
+        let saved = unsafe { *base.byte_add(crate::threadlocal::TLFIELD_SHADOW_STACK_SLOT_OFS) };
+        unsafe {
+            *base.byte_add(crate::threadlocal::TLFIELD_SHADOW_STACK_SLOT_OFS) = 0;
+        }
+        let from_tl = shadow_stack_slot_from_tl(base);
+        assert_eq!(from_tl.as_raw(), shadow_stack_slot().as_raw());
+        let restored = unsafe { *base.byte_add(crate::threadlocal::TLFIELD_SHADOW_STACK_SLOT_OFS) };
+        assert_eq!(restored as usize, from_tl.as_raw());
+        unsafe {
+            *base.byte_add(crate::threadlocal::TLFIELD_SHADOW_STACK_SLOT_OFS) = saved;
+        }
     }
 
     #[test]

@@ -26,7 +26,7 @@ use majit_backend::{AsmInfo, Backend, BackendError, DeadFrame, JitCellToken};
 // `gc_sync` hands out the concrete collector; the trait must be in scope for
 // its methods to resolve on that type.
 use majit_gc::GcAllocator;
-use majit_gc::shadow_stack::ShadowRoot;
+use majit_gc::shadow_stack::{ShadowRoot, shadow_stack_slot_from_tl};
 use majit_ir::{CompileArena, FailDescr, GcRef, InputArgRc, OpRc, OpRef, Type, Value};
 
 #[cfg(target_arch = "aarch64")]
@@ -3410,15 +3410,22 @@ impl DynasmBackend {
     }
 
     /// Raw finish entry. Allocate, store `args`, call the token, and return
-    /// the unrooted `func` pointer.
+    /// the unrooted `func` pointer together with the `threadlocal_addr` the
+    /// call used.
     ///
-    /// `llmodel.py` `AbstractLLCPU.make_execute_token`. Both raw finish
-    /// paths load `jf_descr` and slot 0 off `returned` with no root on
-    /// the success path. Allocation and the slot stores are shared
+    /// `llmodel.py` `AbstractLLCPU.make_execute_token` issues one
+    /// `threadlocalref_addr` and calls `func(ll_frame, ll_threadlocal_addr)`.
+    /// Returning that base next to the frame keeps it live across `func` so
+    /// the fail arm can re-root through `shadow_stack_slot_from_tl` instead
+    /// of a second TLS lookup. Allocation and the slot stores are shared
     /// (`prepare_done_raw_entry_frame`); the call is this backend's
     /// `(jitframe, threadlocal_addr)` convention.
     #[inline(always)]
-    fn run_done_raw_entry_unrooted(&self, token: &JitCellToken, args: &[i64]) -> DoneRawEntry {
+    fn run_done_raw_entry_unrooted(
+        &self,
+        token: &JitCellToken,
+        args: &[i64],
+    ) -> (DoneRawEntry, *const i64) {
         let entry = token.ll_function_addr() as *const u8;
         let clt = unsafe { &*token.compiled_loop_token_ptr() };
         let fi_ptr = clt.frame_info.data_ptr() as *const majit_backend::JitFrameInfo;
@@ -3439,11 +3446,14 @@ impl DynasmBackend {
         let func: unsafe extern "C" fn(*mut JitFrame, *const i64) -> *mut JitFrame =
             unsafe { std::mem::transmute(entry) };
         let returned = unsafe { func(jf_ptr, tl_base) };
-        DoneRawEntry {
-            head: jf_ptr,
-            returned,
-            gc_object: facts.is_gc_object,
-        }
+        (
+            DoneRawEntry {
+                head: jf_ptr,
+                returned,
+                gc_object: facts.is_gc_object,
+            },
+            tl_base,
+        )
     }
 
     /// Cell address published by `set_done_with_this_frame_descr_int`.
@@ -4149,7 +4159,7 @@ impl Backend for DynasmBackend {
         if raw_done_entry_use_general(exec_diag_enabled()) {
             return self.execute_token_done_int_raw_general(token, args);
         }
-        let raw = self.run_done_raw_entry_unrooted(token, args);
+        let (raw, tl_base) = self.run_done_raw_entry_unrooted(token, args);
         let descr = unsafe { crate::llmodel::get_latest_descr(raw.returned) };
         if self.finish_is_done_int(descr) {
             // Host frames walk `jf_forward` (`jitframe.py` `jitframe_resolve`).
@@ -4163,7 +4173,11 @@ impl Backend for DynasmBackend {
             return Ok(value);
         }
         if raw.gc_object {
-            let root = ShadowRoot::new(GcRef(raw.returned as usize));
+            // One `threadlocalref_addr` (`llmodel.py` `AbstractLLCPU.make_execute_token`).
+            let root = ShadowRoot::new_in(
+                shadow_stack_slot_from_tl(tl_base),
+                GcRef(raw.returned as usize),
+            );
             debug_assert_eq!(root.get().0, raw.returned as usize);
             Err(self.raw_entry_deadframe_from_root_with_descr(root, descr))
         } else {
@@ -4195,7 +4209,7 @@ impl Backend for DynasmBackend {
         if raw_done_entry_use_general(exec_diag_enabled()) {
             return self.execute_token_done_ref_raw_general(token, args);
         }
-        let raw = self.run_done_raw_entry_unrooted(token, args);
+        let (raw, tl_base) = self.run_done_raw_entry_unrooted(token, args);
         let descr = unsafe { crate::llmodel::get_latest_descr(raw.returned) };
         if self.finish_is_done_ref(descr) {
             // Host frames walk `jf_forward` (`jitframe.py` `jitframe_resolve`).
@@ -4209,7 +4223,11 @@ impl Backend for DynasmBackend {
             return Ok(value);
         }
         if raw.gc_object {
-            let root = ShadowRoot::new(GcRef(raw.returned as usize));
+            // One `threadlocalref_addr` (`llmodel.py` `AbstractLLCPU.make_execute_token`).
+            let root = ShadowRoot::new_in(
+                shadow_stack_slot_from_tl(tl_base),
+                GcRef(raw.returned as usize),
+            );
             debug_assert_eq!(root.get().0, raw.returned as usize);
             Err(self.raw_entry_deadframe_from_root_with_descr(root, descr))
         } else {

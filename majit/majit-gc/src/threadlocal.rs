@@ -41,7 +41,7 @@ use crate::nursery::NurseryPtrs;
 pub const WORD: usize = 8;
 
 /// Words in the container.
-pub const THREADLOCAL_WORDS: usize = 36;
+pub const THREADLOCAL_WORDS: usize = 37;
 
 /// First word the fixed fields own; the words below it are
 /// `ThreadLocalReference` slots.
@@ -83,10 +83,17 @@ pub const TLFIELD_JF_ROOT_STACK_LIMIT_OFS: usize = 34 * WORD;
 /// `bound_reached`, `compile.py` `_trace_and_compile_from_bridge`); this word
 /// is the handle to it.
 pub const TLFIELD_CURRENT_TRACE_ATTEMPT_OFS: usize = 35 * WORD;
+/// Host GCREF word-stack cell (`ShadowStackRootWalker.push_stack`).
+///
+/// `llmodel.py` `AbstractLLCPU.make_execute_token` issues one
+/// `threadlocalref_addr`; the fail arm of `execute_token` re-roots the
+/// returned jitframe through this word of that container.
+pub const TLFIELD_SHADOW_STACK_SLOT_OFS: usize = 36 * WORD;
 
 const _: () = assert!(TLFIELD_NURSERY_TOP_OFS == TLFIELD_NURSERY_FREE_OFS + WORD);
 const _: () = assert!(TLFIELD_CURRENT_TRACE_ATTEMPT_OFS == TLFIELD_JF_ROOT_STACK_LIMIT_OFS + WORD);
-const _: () = assert!(TLFIELD_CURRENT_TRACE_ATTEMPT_OFS + WORD == THREADLOCAL_WORDS * WORD);
+const _: () = assert!(TLFIELD_SHADOW_STACK_SLOT_OFS == TLFIELD_CURRENT_TRACE_ATTEMPT_OFS + WORD);
+const _: () = assert!(TLFIELD_SHADOW_STACK_SLOT_OFS + WORD == THREADLOCAL_WORDS * WORD);
 const _: () = assert!(std::mem::size_of::<NurseryPtrs>() == 2 * WORD);
 
 #[repr(C, align(16))]
@@ -154,6 +161,15 @@ unsafe fn init_threadlocal_fields(base: *mut i64) {
     let ident = unsafe { base.byte_add(TLFIELD_THREAD_IDENT_OFS) };
     if unsafe { *ident } == 0 {
         unsafe { *ident = fetch_thread_ident() };
+    }
+    let slot_word = unsafe { base.byte_add(TLFIELD_SHADOW_STACK_SLOT_OFS) };
+    if unsafe { *slot_word } == 0 {
+        // `AbstractLLCPU.make_execute_token` keeps one `threadlocalref_addr`
+        // and reaches host roots from that container. `p_errno` is already
+        // set, so `shadow_stack_slot` cannot re-enter this init.
+        unsafe {
+            *slot_word = crate::shadow_stack::shadow_stack_slot().as_raw() as i64;
+        };
     }
 }
 
@@ -247,6 +263,17 @@ pub fn clear_current_trace_attempt() {
         *t.0.get()
             .cast::<i64>()
             .byte_add(TLFIELD_CURRENT_TRACE_ATTEMPT_OFS)
+            .cast::<usize>() = 0;
+    });
+}
+
+/// Clear the host `SHADOW_STACK` cell word without recreating the container.
+#[inline]
+pub fn clear_shadow_stack_slot() {
+    let _ = THREADLOCALS.try_with(|t| unsafe {
+        *t.0.get()
+            .cast::<i64>()
+            .byte_add(TLFIELD_SHADOW_STACK_SLOT_OFS)
             .cast::<usize>() = 0;
     });
 }
@@ -430,6 +457,21 @@ mod tests {
         assert_eq!(
             unsafe { std::ptr::addr_of!((*ptrs).top) as usize },
             unsafe { threadlocalref_addr().byte_add(TLFIELD_NURSERY_TOP_OFS) as usize }
+        );
+    }
+
+    #[test]
+    fn shadow_stack_slot_word_is_last_and_filled_on_init() {
+        assert_eq!(
+            TLFIELD_SHADOW_STACK_SLOT_OFS + WORD,
+            THREADLOCAL_WORDS * WORD
+        );
+        let base = threadlocalref_addr();
+        let word = unsafe { *base.byte_add(TLFIELD_SHADOW_STACK_SLOT_OFS) };
+        assert_ne!(word, 0);
+        assert_eq!(
+            word as usize,
+            crate::shadow_stack::shadow_stack_slot().as_raw()
         );
     }
 
