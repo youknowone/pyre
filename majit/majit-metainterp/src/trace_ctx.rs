@@ -775,6 +775,13 @@ pub struct TraceCtx {
     /// The abort publisher consumes this flag; [`crate::symbolic_residual_trace_aborts`]
     /// is the embedder-facing signal.
     pub symbolic_residual_abort: bool,
+    /// Set with [`Self::symbolic_residual_abort`] by a residual-call
+    /// refusal that fires after the walk decoded the call but before it
+    /// made it. The publisher resumes a committed walk at that call
+    /// (`last_opcode_position`), the way `refuse_unexecuted_recursive_call`
+    /// rewinds a recursive call: the decoded continuation would read a
+    /// result register the call never wrote.
+    pub residual_refused_before_call: bool,
     /// A bridge walk aborted on a walk-local residual that will fail the
     /// same way every time. `handle_fail` must not `must_compile` this
     /// guard again (`compile.py` blackhole `else` arm).
@@ -2747,6 +2754,7 @@ impl TraceCtx {
             last_mp_green_pc: None,
             abort_after_panic: false,
             symbolic_residual_abort: false,
+            residual_refused_before_call: false,
             deterministic_bridge_abort: false,
             aborted_framestack: None,
             aborted_walk: None,

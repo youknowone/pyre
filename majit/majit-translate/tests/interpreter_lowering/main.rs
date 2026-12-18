@@ -31,6 +31,7 @@ mod root_bracket_foreign_effects;
 mod shared_opcode_pop_n;
 mod textio_pending_bytes_as_mut;
 mod textio_pending_bytes_is_none;
+mod trace_operr_as_mut;
 mod trait_assoc_type_bank;
 mod trait_const_mir;
 mod unicode_error_codewriter;

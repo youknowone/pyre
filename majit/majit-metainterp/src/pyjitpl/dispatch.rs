@@ -1617,6 +1617,7 @@ fn report_symbolic_residual_call_target(
     arg_classes: Option<&str>,
 ) -> TraceAction {
     ctx.symbolic_residual_abort = true;
+    ctx.residual_refused_before_call = true;
     SYMBOLIC_RESIDUAL_TRACE_ABORTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     report_symbolic_residual_call_target_once(func, arg_classes);
     TraceAction::Abort
@@ -1633,6 +1634,7 @@ fn refuse_null_residual_call_target(ctx: &mut TraceCtx, arg_classes: &str) -> Tr
         eprintln!("residual call target is null (arg classes {arg_classes:?}); refusing the trace");
     }
     ctx.symbolic_residual_abort = true;
+    ctx.residual_refused_before_call = true;
     SYMBOLIC_RESIDUAL_TRACE_ABORTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     TraceAction::Abort
 }
@@ -5871,6 +5873,7 @@ fn publish_walk_abort_handoff_from_frames(
         // framestack instead. Keep i0 and the framestack when the host
         // marked a committed residual or this walk is already a
         // guard-resume bridge.
+        let refused_before_call = std::mem::replace(&mut ctx.residual_refused_before_call, false);
         if std::mem::replace(&mut ctx.symbolic_residual_abort, false)
             && !crate::take_residual_committed()
             && !crate::is_bridge_walking()
@@ -5968,7 +5971,21 @@ fn publish_walk_abort_handoff_from_frames(
         let abort_after_panic = std::mem::replace(&mut ctx.abort_after_panic, false);
         if !abort_after_panic && stub_resume_pc.is_none() {
             if let Some(top) = frames.frames.last_mut() {
-                top.pc = snap_pc_to_instruction_start(top);
+                // A residual call refused before it ran left its result
+                // register unwritten, so the decoded continuation is not a
+                // resume position: `blackhole.py setposition` there reads
+                // the stale register. Resume at the call itself, as
+                // `refuse_unexecuted_recursive_call` does; the blackhole's
+                // `reject_unresolved_call` then declines the same target.
+                if refused_before_call {
+                    // `run_blackhole_interp_to_cancel_tracing` resumes at `code_cursor`;
+                    // both must name the call that never ran, as in
+                    // `refuse_unexecuted_recursive_call`.
+                    top.pc = top.last_opcode_position;
+                    top.code_cursor = top.last_opcode_position;
+                } else {
+                    top.pc = snap_pc_to_instruction_start(top);
+                }
             }
             ctx.aborted_framestack = Some(std::mem::take(frames));
         }
@@ -11859,7 +11876,9 @@ mod tests {
         let _counter_guard = SYMBOLIC_RESIDUAL_COUNTER_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _test_gil = crate::test_gil();
         let before = RESIDUAL_PREFIX_CALLS.load(std::sync::atomic::Ordering::Relaxed);
+        let mut asm = majit_jitcode::codewriter::assembler::Assembler::new();
         let mut builder = JitCodeBuilder::new();
         let symbolic = majit_jitcode::codewriter::call::symbolic_fnaddr_for_segments([
             "symbolic_residual_after_committed_residual",
@@ -11871,6 +11890,7 @@ mod tests {
             &[],
             residual_effect(majit_ir::descr::ExtraEffect::CanRaise),
         );
+        builder.live(&mut asm, &[], &[], &[]);
         let symbolic_idx = builder.add_fn_ptr(symbolic as usize as *const ());
         builder.residual_call_void_canonical_via_target_with_effect_info(
             symbolic_idx,
@@ -11896,7 +11916,7 @@ mod tests {
             .expect("the second residual call is the symbolic target");
         jitcode.body_mut().code[symbolic_pc + 1] = 0;
 
-        let mut ctx = TraceCtx::for_test_types(&[Type::Int]);
+        let mut ctx = context_with_liveness(&[Type::Int], &asm);
         ctx.last_mp_green_pc = Some(41);
         let mut sym = DummySym;
         let action = trace_jitcode_with_args(
@@ -11919,6 +11939,26 @@ mod tests {
                 .as_ref()
                 .is_some_and(|stack| !stack.is_empty()),
             "a committed residual then symbolic refusal must publish the live framestack",
+        );
+        assert_eq!(
+            ctx.aborted_framestack
+                .as_ref()
+                .and_then(|stack| stack.frames.last())
+                .map(|top| top.pc),
+            Some(symbolic_pc),
+            "the blackhole must resume at the refused call, not past its unwritten result",
+        );
+        assert_eq!(
+            ctx.aborted_framestack
+                .as_ref()
+                .and_then(|stack| stack.frames.last())
+                .map(|top| top.code_cursor),
+            Some(symbolic_pc),
+            "run_blackhole_interp_to_cancel_tracing copies code_cursor onto pc",
+        );
+        assert!(
+            !ctx.residual_refused_before_call,
+            "the publisher consumes the before-call refusal flag",
         );
         assert!(
             !ctx.symbolic_residual_abort,
