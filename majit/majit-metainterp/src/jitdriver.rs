@@ -2459,32 +2459,34 @@ impl SavedVablePtr {
     }
 }
 
-/// `warmstate.py EnterJitAssembler`: the procedure token and the
-/// unspecialized reds. Lives in the caller's frame (`handle_jitexception`
-/// arm); upstream's `execute_args` are GCREF fields of the exception object,
-/// here the values stay rooted by the caller's live `state` across both
-/// halves. Never carries a `*mut TraceAttempt`.
-struct EnterJitAssembler<S: JitState> {
+/// `warmstate.py EnterJitAssembler`: procedure token and unspecialized reds.
+/// Consumed by `execute_assembler`, matching `warmspot.py handle_jitexception`
+/// calling `e.execute()` on the raised exception. Never carries a
+/// `*mut TraceAttempt`.
+struct EnterJitAssembler {
     procedure_token: std::sync::Arc<majit_backend::JitCellToken>,
+    scratch: Box<EntryScratch>,
     green_key: u64,
     target_pc: usize,
-    scratch: Option<Box<EntryScratch>>,
-    typed: Option<TypedExecuteArgs<S>>,
+    is_typed: bool,
 }
 
-/// Typed extras of `warmstate.py EnterJitAssembler`. `None` on the raw arm.
+/// Typed extras of `warmstate.py EnterJitAssembler`.
+///
+/// SAFETY: `typed` is initialised if and only if `maybe_compile_and_run`
+/// returned `Enter(e)` with `e.is_typed`. `execute_assembler` is the only
+/// reader and drops it once. A panic between write and drop leaks it; it
+/// never double-drops.
 struct TypedExecuteArgs<S: JitState> {
     descriptor: Option<*const JitDriverStaticData>,
     saved_vable: SavedVablePtr,
     live_meta: S::Meta,
 }
 
-/// Fieldless tag: `raise EnterJitAssembler` vs `bound_reached`. The payload
-/// lives in the caller's `enter` slot, not on this enum.
+/// `raise EnterJitAssembler` vs `bound_reached`.
 enum MaybeCompileAndRun {
     /// `raise EnterJitAssembler(procedure_token, *execute_args)`.
-    /// The exception payload was written into the caller's `enter` slot.
-    Enter,
+    Enter(EnterJitAssembler),
     /// `maybe_start_tracing` armed. Majit return of `bound_reached`:
     /// upstream traces inside `bound_reached`; here the caller continues
     /// at `target_pc` with tracing live.
@@ -8063,7 +8065,7 @@ impl<S: JitState> JitDriver<S> {
         pin_live: Option<(&crate::warmstate::GreenRefPin, &mut majit_ir::GreenKey)>,
     ) -> Option<PortalControl> {
         // `warmspot.py handle_jitexception`: `if isinstance(e, EnterJitAssembler): return e.execute()`
-        let mut enter = None;
+        let mut typed = std::mem::MaybeUninit::uninit();
         match self.maybe_compile_and_run(
             green_key_hash,
             greenargs,
@@ -8075,15 +8077,11 @@ impl<S: JitState> JitDriver<S> {
             env,
             direct_live_values,
             pin_live,
-            &mut enter,
+            &mut typed,
         )? {
             MaybeCompileAndRun::StartedTracing => Some(PortalControl::ResumeAt(target_pc)),
-            MaybeCompileAndRun::Enter => {
-                // SAFETY/invariant: Enter implies `enter` is Some.
-                let e = enter
-                    .as_mut()
-                    .expect("maybe_compile_and_run returned Enter without a payload");
-                self.execute_assembler(e, state, env, pre_run, None)
+            MaybeCompileAndRun::Enter(e) => {
+                self.execute_assembler(e, &mut typed, state, env, pre_run, None)
             }
         }
     }
@@ -8108,7 +8106,7 @@ impl<S: JitState> JitDriver<S> {
         env: &S::Env,
         direct_live_values: Option<Vec<Value>>,
         pin_live: Option<(&crate::warmstate::GreenRefPin, &mut majit_ir::GreenKey)>,
-        enter: &mut Option<EnterJitAssembler<S>>,
+        typed: &mut std::mem::MaybeUninit<TypedExecuteArgs<S>>,
     ) -> Option<MaybeCompileAndRun> {
         // **Resolve once, then carry.** The parameter is a raw bucket hash;
         // from here down `green_key` names ONE cell, not a celltable bucket —
@@ -8279,20 +8277,13 @@ impl<S: JitState> JitDriver<S> {
                 if state.fill_entry_raw_reds(&mut scratch.raw)
                     && procedure_token.inputarg_types().len() <= scratch.raw.len()
                 {
-                    // The caller passes an empty slot; the write below skips dropping the old
-                    // value, so a non-empty slot would leak its procedure token. Checked in release.
-                    assert!(enter.is_none());
-                    std::mem::forget(std::mem::replace(
-                        enter,
-                        Some(EnterJitAssembler {
-                            procedure_token,
-                            green_key,
-                            target_pc,
-                            scratch: Some(scratch),
-                            typed: None,
-                        }),
-                    ));
-                    return Some(MaybeCompileAndRun::Enter);
+                    return Some(MaybeCompileAndRun::Enter(EnterJitAssembler {
+                        procedure_token,
+                        scratch,
+                        green_key,
+                        target_pc,
+                        is_typed: false,
+                    }));
                 }
                 self.entry_scratch_out(scratch);
             }
@@ -8450,22 +8441,18 @@ impl<S: JitState> JitDriver<S> {
                     return None;
                 }
             }
-            assert!(enter.is_none());
-            std::mem::forget(std::mem::replace(
-                enter,
-                Some(EnterJitAssembler {
-                    procedure_token,
-                    green_key,
-                    target_pc,
-                    scratch: Some(scratch),
-                    typed: Some(TypedExecuteArgs {
-                        descriptor: descriptor_ptr,
-                        saved_vable: saved_vable_root,
-                        live_meta,
-                    }),
-                }),
-            ));
-            return Some(MaybeCompileAndRun::Enter);
+            typed.write(TypedExecuteArgs {
+                descriptor: descriptor_ptr,
+                saved_vable: saved_vable_root,
+                live_meta,
+            });
+            return Some(MaybeCompileAndRun::Enter(EnterJitAssembler {
+                procedure_token,
+                scratch,
+                green_key,
+                target_pc,
+                is_typed: true,
+            }));
         }
 
         // Re-enter the dispatch loop at `target_pc` so the trace HEADS where its
@@ -8510,7 +8497,8 @@ impl<S: JitState> JitDriver<S> {
     #[inline(never)]
     fn execute_assembler(
         &mut self,
-        e: &mut EnterJitAssembler<S>,
+        e: EnterJitAssembler,
+        typed: &mut std::mem::MaybeUninit<TypedExecuteArgs<S>>,
         state: &mut S,
         env: &S::Env,
         pre_run: impl FnOnce(),
@@ -8518,11 +8506,10 @@ impl<S: JitState> JitDriver<S> {
     ) -> Option<PortalControl> {
         let green_key = e.green_key;
         let target_pc = e.target_pc;
-        let scratch = e
-            .scratch
-            .take()
-            .expect("maybe_compile_and_run writes Enter before execute_assembler");
-        if let Some(t) = e.typed.as_ref() {
+        let scratch = e.scratch;
+        if e.is_typed {
+            // SAFETY: `e.is_typed` iff `maybe_compile_and_run` initialised `typed`.
+            let t = unsafe { typed.assume_init_ref() };
             if crate::callee_rca_enabled() {
                 self.log_callee_rca_compiled_entry(
                     green_key,
@@ -8535,7 +8522,9 @@ impl<S: JitState> JitDriver<S> {
         }
         pre_run();
         let portal_rca = portal_rca_enabled();
-        if let Some(t) = e.typed.as_ref() {
+        if e.is_typed {
+            // SAFETY: `e.is_typed` iff `maybe_compile_and_run` initialised `typed`.
+            let t = unsafe { typed.assume_init_ref() };
             if portal_rca {
                 self.log_portal_rca_compiled_entry(
                     green_key,
@@ -8551,7 +8540,7 @@ impl<S: JitState> JitDriver<S> {
         }
         // `warmspot.py split_graph_and_record_jitdriver` sets `jd.result_type`; `execute_assembler` reads it.
         let result_is_ref = self.meta_shared.result_type == Type::Ref;
-        let is_typed = e.typed.is_some();
+        let is_typed = e.is_typed;
         // `warmstate.py execute_assembler` closes over `metainterp_sd` /
         // `cpu`, not a per-attempt MetaInterp. Each `poll_raw_*_finish(_raw)`
         // only touches `staticdata` (`push_executing_token`,
@@ -8578,14 +8567,16 @@ impl<S: JitState> JitDriver<S> {
             ),
         };
         self.entry_scratch_out(scratch);
-        match polled {
+        let result = match polled {
             Ok(value) => {
                 // SAFETY: see `resume_in_blackhole_control`.
                 // `poll_raw_*_finish(_raw)` is compiled code.
                 let attempt = self.ensure_attempt();
                 unsafe { &mut *attempt }.meta.back_edge_finish = None;
                 unsafe { &mut *attempt }.meta.back_edge_finish_word = Some(value);
-                if let Some(t) = e.typed.as_ref() {
+                if e.is_typed {
+                    // SAFETY: `e.is_typed` iff `maybe_compile_and_run` initialised `typed`.
+                    let t = unsafe { typed.assume_init_ref() };
                     self.restore_trace_vable_ptr(&t.saved_vable);
                     let vable = unsafe { t.descriptor.map(|p| &*p) }
                         .and_then(JitDriverStaticData::virtualizable);
@@ -8599,7 +8590,9 @@ impl<S: JitState> JitDriver<S> {
                 Some(PortalControl::Legacy(PortalResume::DoneWithThisFrame(None)))
             }
             Err(frame) => {
-                if let Some(t) = e.typed.as_ref() {
+                if e.is_typed {
+                    // SAFETY: `e.is_typed` iff `maybe_compile_and_run` initialised `typed`.
+                    let t = unsafe { typed.assume_init_ref() };
                     let vable = unsafe { t.descriptor.map(|p| &*p) }
                         .and_then(JitDriverStaticData::virtualizable);
                     let control = self.dispatch_handle_fail_control(
@@ -8630,7 +8623,12 @@ impl<S: JitState> JitDriver<S> {
                     control
                 }
             }
+        };
+        if e.is_typed {
+            // SAFETY: last use of `typed`; initialised iff `e.is_typed`.
+            unsafe { typed.assume_init_drop() };
         }
+        result
     }
 
     #[cold]
@@ -8752,7 +8750,7 @@ impl<S: JitState> JitDriver<S> {
             ),
         };
         let mut compiled_meta_holder = None;
-        let mut enter = None;
+        let mut typed = std::mem::MaybeUninit::uninit();
         let mut control = match self.maybe_compile_and_run(
             green_key_hash,
             greenargs,
@@ -8764,16 +8762,17 @@ impl<S: JitState> JitDriver<S> {
             env,
             direct_live_values,
             pin_live,
-            &mut enter,
+            &mut typed,
         )? {
             MaybeCompileAndRun::StartedTracing => return Some(continue_at_pc(target_pc)),
-            MaybeCompileAndRun::Enter => {
-                // SAFETY/invariant: Enter implies `enter` is Some.
-                let e = enter
-                    .as_mut()
-                    .expect("maybe_compile_and_run returned Enter without a payload");
-                self.execute_assembler(e, state, env, pre_run, Some(&mut compiled_meta_holder))?
-            }
+            MaybeCompileAndRun::Enter(e) => self.execute_assembler(
+                e,
+                &mut typed,
+                state,
+                env,
+                pre_run,
+                Some(&mut compiled_meta_holder),
+            )?,
         };
         // `warmspot.py handle_jitexception` keeps the exception and its
         // lists traced while rebuilding portal arguments. A handwritten
