@@ -768,9 +768,12 @@ pub fn jit_exc_class_raw() -> i64 {
     JIT_EXC_TYPE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// RPython cpu.grab_exc_value parity: read exception value from TLS.
+/// `_store_and_reset_exception` (x86/assembler.py) parity: read
+/// `pos_exc_value` and zero `pos_exception` together with `pos_exc_value`.
 pub fn jit_exc_value_raw() -> i64 {
-    JIT_EXC_VALUE.load(std::sync::atomic::Ordering::Relaxed)
+    let value = JIT_EXC_VALUE.swap(0, std::sync::atomic::Ordering::Relaxed);
+    JIT_EXC_TYPE.store(0, std::sync::atomic::Ordering::Relaxed);
+    value
 }
 
 // ── Thread-local reference access shims ──
@@ -6858,6 +6861,23 @@ fn spill_guard_fail_args(
     }
 }
 
+// `FrameManager.bind`: one box per frame location.
+fn unbind_slot_aliases(
+    synced_ref_vars: &mut IndexSet<u32>,
+    ref_root_slots: &[(u32, usize)],
+    var_idx: u32,
+) {
+    let Some((_, slot)) = ref_root_slots.iter().find(|(idx, _)| *idx == var_idx) else {
+        return;
+    };
+    let slot = *slot;
+    for &(other, other_slot) in ref_root_slots {
+        if other != var_idx && other_slot == slot {
+            synced_ref_vars.swap_remove(&other);
+        }
+    }
+}
+
 /// assembler.py _push_all_regs_to_frame:
 /// Save all defined GC ref variables to jf_frame slots before a call
 /// that may trigger GC. The per-call gcmap (from get_gcmap) tells the
@@ -6868,13 +6888,17 @@ fn spill_ref_roots(
     jf_ptr: CValue,
     ref_root_slots: &[(u32, usize)],
     defined_ref_vars: &IndexSet<u32>,
+    synced_ref_vars: &mut IndexSet<u32>,
     stale_ref_vars: &IndexSet<u32>,
     demoted_failarg_slots: &IndexMap<u32, i32>,
     ref_root_base_ofs: i32,
 ) {
     let mut pairs = Vec::new();
     for &(var_idx, slot) in ref_root_slots {
-        if !defined_ref_vars.contains(&var_idx) || stale_ref_vars.contains(&var_idx) {
+        if !defined_ref_vars.contains(&var_idx)
+            || synced_ref_vars.contains(&var_idx)
+            || stale_ref_vars.contains(&var_idx)
+        {
             continue;
         }
         // A demoted (frame-resident) loop-invariant ref has no loop-body SSA
@@ -6888,6 +6912,7 @@ fn spill_ref_roots(
         let offset = ref_root_base_ofs + (slot as i32) * 8;
         let val = builder.use_var(var(opref_vars, var_idx));
         pairs.push((offset, val));
+        unbind_slot_aliases(synced_ref_vars, ref_root_slots, var_idx);
     }
     emit_sorted_frame_stores(builder, jf_ptr, pairs);
 }
@@ -6903,6 +6928,7 @@ fn reload_ref_roots(
     defined_ref_vars: &IndexSet<u32>,
     demoted_failarg_slots: &IndexMap<u32, i32>,
     ref_root_base_ofs: i32,
+    synced_ref_vars: &mut IndexSet<u32>,
 ) {
     let mut var_offsets = Vec::new();
     for &(var_idx, slot) in ref_root_slots {
@@ -6925,6 +6951,11 @@ fn reload_ref_roots(
     let vals = load_frame_slot_run(builder, jf_ptr, &offsets);
     for (&(var_idx, _), val) in var_offsets.iter().zip(vals) {
         builder.def_var(var(opref_vars, var_idx), val);
+        // `FrameManager.bind` / `RegisterManager.loc`: after the GC has
+        // updated a root slot, this reloaded SSA value and its frame home are
+        // the same value.  A following call need not spill it again unless a
+        // later definition invalidates the binding.
+        synced_ref_vars.insert(var_idx);
     }
 }
 
@@ -6944,6 +6975,7 @@ fn sync_ref_root_var(
         builder
             .ins()
             .store(MemFlagsData::new(), value, jf_ptr, offset);
+        unbind_slot_aliases(synced_ref_vars, ref_root_slots, var_idx);
         synced_ref_vars.insert(var_idx);
     }
 }
@@ -7469,6 +7501,7 @@ fn emit_collecting_gc_call(
     jf_ptr: CValue,
     ref_root_slots: &[(u32, usize)],
     defined_ref_vars: &IndexSet<u32>,
+    synced_ref_vars: &mut IndexSet<u32>,
     stale_ref_vars: &IndexSet<u32>,
     demoted_failarg_slots: &IndexMap<u32, i32>,
     ref_root_base_ofs: i32,
@@ -7476,13 +7509,14 @@ fn emit_collecting_gc_call(
     func_ptr: usize,
     extra_args: &[CValue],
     return_type: Option<cranelift_codegen::ir::Type>,
-) -> Option<CValue> {
+) -> (Option<CValue>, CValue) {
     spill_ref_roots(
         builder,
         opref_vars,
         jf_ptr,
         ref_root_slots,
         defined_ref_vars,
+        synced_ref_vars,
         stale_ref_vars,
         demoted_failarg_slots,
         ref_root_base_ofs,
@@ -7510,8 +7544,9 @@ fn emit_collecting_gc_call(
         defined_ref_vars,
         demoted_failarg_slots,
         ref_root_base_ofs,
+        synced_ref_vars,
     );
-    result
+    (result, new_jf_ptr)
 }
 
 fn push_described_call_results(sig: &mut Signature, result_type: Type) {
@@ -7572,12 +7607,13 @@ fn emit_call_with_gc_roots<R>(
     jf_ptr: CValue,
     ref_root_slots: &[(u32, usize)],
     defined_ref_vars: &IndexSet<u32>,
+    synced_ref_vars: &mut IndexSet<u32>,
     stale_ref_vars: &IndexSet<u32>,
     demoted_failarg_slots: &IndexMap<u32, i32>,
     ref_root_base_ofs: i32,
     per_call_gcmap: i64,
     emit_call: impl FnOnce(&mut JITModule, &mut FunctionBuilder) -> R,
-) -> R {
+) -> (R, Option<CValue>) {
     if can_collect {
         spill_ref_roots(
             builder,
@@ -7585,6 +7621,7 @@ fn emit_call_with_gc_roots<R>(
             jf_ptr,
             ref_root_slots,
             defined_ref_vars,
+            synced_ref_vars,
             stale_ref_vars,
             demoted_failarg_slots,
             ref_root_base_ofs,
@@ -7592,7 +7629,7 @@ fn emit_call_with_gc_roots<R>(
         emit_push_gcmap(builder, jf_ptr, per_call_gcmap);
     }
     let result = emit_call(module, builder);
-    if can_collect {
+    let new_jf_ptr = if can_collect {
         let new_jf_ptr = emit_reload_frame_if_necessary(module, builder, ptr_type, call_conv);
         emit_pop_gcmap(builder, new_jf_ptr, per_call_gcmap);
         reload_ref_roots(
@@ -7603,9 +7640,13 @@ fn emit_call_with_gc_roots<R>(
             defined_ref_vars,
             demoted_failarg_slots,
             ref_root_base_ofs,
+            synced_ref_vars,
         );
-    }
-    result
+        Some(new_jf_ptr)
+    } else {
+        None
+    };
+    (result, new_jf_ptr)
 }
 
 fn emit_indirect_call_from_parts(
@@ -7621,11 +7662,12 @@ fn emit_indirect_call_from_parts(
     jf_ptr: CValue,
     ref_root_slots: &[(u32, usize)],
     defined_ref_vars: &IndexSet<u32>,
+    synced_ref_vars: &mut IndexSet<u32>,
     stale_ref_vars: &IndexSet<u32>,
     demoted_failarg_slots: &IndexMap<u32, i32>,
     ref_root_base_ofs: i32,
     per_call_gcmap: i64,
-) -> Option<CValue> {
+) -> (Option<CValue>, Option<CValue>) {
     let mut sig = Signature::new(call_conv);
     let arg_types = call_descr.arg_types();
     for at in arg_types {
@@ -7651,7 +7693,7 @@ fn emit_indirect_call_from_parts(
     // `call_descr.get_extra_info().check_can_collect()`; COND_CALL
     // always passes true (`regalloc.py` `consider_cond_call` takes
     // `get_gcmap` unconditionally).
-    let call = emit_call_with_gc_roots(
+    let (call, new_jf_ptr) = emit_call_with_gc_roots(
         module,
         builder,
         opref_vars,
@@ -7661,6 +7703,7 @@ fn emit_indirect_call_from_parts(
         jf_ptr,
         ref_root_slots,
         defined_ref_vars,
+        synced_ref_vars,
         stale_ref_vars,
         demoted_failarg_slots,
         ref_root_base_ofs,
@@ -7690,7 +7733,7 @@ fn emit_indirect_call_from_parts(
     );
 
     let result = ref_result_from_call(builder, call, result_type);
-    if result_type == Type::Int {
+    let result = if result_type == Type::Int {
         result.map(|value| {
             extend_call_int_result(
                 builder,
@@ -7701,7 +7744,8 @@ fn emit_indirect_call_from_parts(
         })
     } else {
         result
-    }
+    };
+    (result, new_jf_ptr)
 }
 
 /// x86/regalloc.py `consider_cond_call`: `assert 2 <= len(args) <= 4 + 2`
@@ -7752,6 +7796,7 @@ fn emit_cond_call_slowpath_call(
     jf_ptr: CValue,
     ref_root_slots: &[(u32, usize)],
     defined_ref_vars: &IndexSet<u32>,
+    synced_ref_vars: &mut IndexSet<u32>,
     stale_ref_vars: &IndexSet<u32>,
     demoted_failarg_slots: &IndexMap<u32, i32>,
     ref_root_base_ofs: i32,
@@ -7783,6 +7828,7 @@ fn emit_cond_call_slowpath_call(
         jf_ptr,
         ref_root_slots,
         defined_ref_vars,
+        synced_ref_vars,
         stale_ref_vars,
         demoted_failarg_slots,
         ref_root_base_ofs,
@@ -7811,6 +7857,7 @@ fn emit_cond_call_slowpath_call(
         defined_ref_vars,
         demoted_failarg_slots,
         ref_root_base_ofs,
+        synced_ref_vars,
     );
     new_jf
 }
@@ -14006,6 +14053,10 @@ impl CraneliftMut {
                     builder.switch_to_block(block);
                     builder.seal_block(block);
                 }
+                // A guard/bridge entry is a control-flow join.  Unlike a
+                // straight-line `FrameManager.bind`, no single predecessor's
+                // frame-home currency is proven here.
+                synced_ref_vars.clear();
             }
             // Carry the trace's op index through codegen as a source location.
             // Cranelift closes a srcloc region when the next one opens, so
@@ -14025,6 +14076,9 @@ impl CraneliftMut {
                 .find(|(label_idx, _)| *label_idx == op_idx)
             {
                 guard_exit_shares.close_region();
+                // `prepare_op_label` starts a new register-allocation block;
+                // rebuild only the homes explicitly seeded below.
+                synced_ref_vars.clear();
                 // The first LABEL is already the current block only when
                 // trace entry jumped there above. Bridge/retrace fragments can
                 // have real ops before their first LABEL; those ops must run
@@ -14066,6 +14120,7 @@ impl CraneliftMut {
                                     let v = resolve_opref(&mut builder, &opref_var_map, opref);
                                     let v = coerce_ty(&mut builder, v, cl_types::I64);
                                     builder.ins().store(MemFlagsData::new(), v, cur_jf, ofs);
+                                    unbind_slot_aliases(&mut synced_ref_vars, &ref_root_slots, raw);
                                 }
                                 synced_ref_vars.insert(raw);
                                 demoted_failarg_slots.insert(raw, ofs);
@@ -14327,6 +14382,12 @@ impl CraneliftMut {
                 }
             }
             let vi = op_var_index(op, op_idx, num_inputs) as u32;
+            if op.result_type() == Type::Ref && !force_tokens.contains(&vi) {
+                // A new SSA definition invalidates the old frame-home value.
+                // CallR and the allocation paths reinsert it after storing the
+                // new value into that root slot.
+                synced_ref_vars.swap_remove(&vi);
+            }
 
             let needs_jf_ptr = matches!(
                 op.opcode,
@@ -15946,7 +16007,7 @@ impl CraneliftMut {
                         continue;
                     }
 
-                    let call_result = emit_indirect_call_from_parts(
+                    let (call_result, reloaded_jf) = emit_indirect_call_from_parts(
                         module,
                         &mut builder,
                         &opref_var_map,
@@ -15962,6 +16023,7 @@ impl CraneliftMut {
                         jf_ptr,
                         &live_ref_root_raw,
                         &defined_ref_vars,
+                        &mut synced_ref_vars,
                         &stale_ref_vars,
                         &demoted_failarg_slots,
                         ref_root_base_ofs,
@@ -15970,15 +16032,15 @@ impl CraneliftMut {
                     if let Some(result) = call_result {
                         builder.def_var(var(&opref_var_map, vi), result);
                     }
-                    // `_reload_frame_if_necessary`: load the live jitframe
-                    // (the call may have moved it), store the CallR result
-                    // into its ref-root home slot on that frame, then
-                    // re-apply the frame write barrier. The barrier does not
-                    // collect (`remember_young_pointer` only records the
-                    // frame), so the order only keeps the home-slot store on
-                    // the reloaded frame.
-                    jf_ptr = emit_load_frame_from_shadow_stack(&mut builder, ptr_type);
-                    builder.ins().set_pinned_reg(jf_ptr);
+                    // `AbstractCallBuilder.emit` finishes a collecting call
+                    // with one `pop_gcmap`; its architecture hook performs
+                    // `_reload_frame_if_necessary` once.  Reuse that frame for
+                    // the CallR home instead of emitting a second reload and
+                    // barrier here.
+                    if let Some(new_jf) = reloaded_jf {
+                        jf_ptr = new_jf;
+                        builder.ins().set_pinned_reg(jf_ptr);
+                    }
                     if let Some(result) = call_result {
                         if op.result_type() == Type::Ref {
                             let mut cached_jf = Some(jf_ptr);
@@ -15994,14 +16056,6 @@ impl CraneliftMut {
                             );
                         }
                     }
-                    emit_jitframe_write_barrier(
-                        module,
-                        &mut builder,
-                        ptr_type,
-                        call_conv,
-                        jf_ptr,
-                        jitframe_write_barrier_flag(),
-                    );
                 }
 
                 OpCode::CallAssemblerI
@@ -16200,6 +16254,7 @@ impl CraneliftMut {
                             jf_ptr,
                             &live_ref_root_raw,
                             &defined_ref_vars,
+                            &mut synced_ref_vars,
                             &stale_ref_vars,
                             &demoted_failarg_slots,
                             ref_root_base_ofs,
@@ -16273,6 +16328,7 @@ impl CraneliftMut {
                             &defined_ref_vars,
                             &demoted_failarg_slots,
                             ref_root_base_ofs,
+                            &mut synced_ref_vars,
                         );
                         mark_ref_roots_fresh(&mut stale_ref_vars, &live_ref_root_raw);
                         // _call_assembler_check_descr (assembler.py):
@@ -16341,6 +16397,7 @@ impl CraneliftMut {
                             jf_ptr,
                             &live_ref_root_raw,
                             &defined_ref_vars,
+                            &mut synced_ref_vars,
                             &stale_ref_vars,
                             &demoted_failarg_slots,
                             ref_root_base_ofs,
@@ -16405,6 +16462,7 @@ impl CraneliftMut {
                             &defined_ref_vars,
                             &demoted_failarg_slots,
                             ref_root_base_ofs,
+                            &mut synced_ref_vars,
                         );
                         mark_ref_roots_fresh(&mut stale_ref_vars, &live_ref_root_raw);
                         builder
@@ -16437,6 +16495,7 @@ impl CraneliftMut {
                             jf_ptr,
                             &live_ref_root_raw,
                             &defined_ref_vars,
+                            &mut synced_ref_vars,
                             &stale_ref_vars,
                             &demoted_failarg_slots,
                             ref_root_base_ofs,
@@ -16475,6 +16534,7 @@ impl CraneliftMut {
                             &defined_ref_vars,
                             &demoted_failarg_slots,
                             ref_root_base_ofs,
+                            &mut synced_ref_vars,
                         );
                         mark_ref_roots_fresh(&mut stale_ref_vars, &live_ref_root_raw);
 
@@ -16581,7 +16641,7 @@ impl CraneliftMut {
                         .as_call_descr()
                         .expect("call op descriptor must be a CallDescr");
 
-                    let call_result = emit_indirect_call_from_parts(
+                    let (call_result, reloaded_jf) = emit_indirect_call_from_parts(
                         module,
                         &mut builder,
                         &opref_var_map,
@@ -16597,6 +16657,7 @@ impl CraneliftMut {
                         call_jf,
                         &live_ref_root_raw,
                         &defined_ref_vars,
+                        &mut synced_ref_vars,
                         &stale_ref_vars,
                         &demoted_failarg_slots,
                         ref_root_base_ofs,
@@ -16605,8 +16666,10 @@ impl CraneliftMut {
                     if let Some(result) = call_result {
                         builder.def_var(var(&opref_var_map, vi), result);
                     }
-                    jf_ptr = emit_load_frame_from_shadow_stack(&mut builder, ptr_type);
-                    builder.ins().set_pinned_reg(jf_ptr);
+                    if let Some(new_jf) = reloaded_jf {
+                        jf_ptr = new_jf;
+                        builder.ins().set_pinned_reg(jf_ptr);
+                    }
                     if let Some(result) = call_result {
                         if op.result_type() == Type::Ref {
                             let mut cached_jf = Some(jf_ptr);
@@ -16622,14 +16685,6 @@ impl CraneliftMut {
                             );
                         }
                     }
-                    emit_jitframe_write_barrier(
-                        module,
-                        &mut builder,
-                        ptr_type,
-                        call_conv,
-                        jf_ptr,
-                        jitframe_write_barrier_flag(),
-                    );
                 }
 
                 OpCode::CallReleaseGilI | OpCode::CallReleaseGilF | OpCode::CallReleaseGilN => {
@@ -16681,6 +16736,7 @@ impl CraneliftMut {
                         call_jf,
                         &live_ref_root_raw,
                         &defined_ref_vars,
+                        &mut synced_ref_vars,
                         &stale_ref_vars,
                         &demoted_failarg_slots,
                         ref_root_base_ofs,
@@ -16813,6 +16869,7 @@ impl CraneliftMut {
                         &defined_ref_vars,
                         &demoted_failarg_slots,
                         ref_root_base_ofs,
+                        &mut synced_ref_vars,
                     );
 
                     if let Some(result) = result {
@@ -16871,6 +16928,7 @@ impl CraneliftMut {
                                 call_jf,
                                 &live_ref_root_raw,
                                 &defined_ref_vars,
+                                &mut synced_ref_vars,
                                 &stale_ref_vars,
                                 &demoted_failarg_slots,
                                 ref_root_base_ofs,
@@ -16880,7 +16938,7 @@ impl CraneliftMut {
                         } else {
                             // `consider_cond_call` publishes `get_gcmap()` on
                             // the taken path regardless of EffectInfo.
-                            let _ = emit_indirect_call_from_parts(
+                            let (_, reloaded_jf) = emit_indirect_call_from_parts(
                                 module,
                                 &mut builder,
                                 &opref_var_map,
@@ -16893,17 +16951,13 @@ impl CraneliftMut {
                                 call_jf,
                                 &live_ref_root_raw,
                                 &defined_ref_vars,
+                                &mut synced_ref_vars,
                                 &stale_ref_vars,
                                 &demoted_failarg_slots,
                                 ref_root_base_ofs,
                                 per_call_gcmap,
                             );
-                            jf_ptr = emit_reload_frame_if_necessary(
-                                module,
-                                &mut builder,
-                                ptr_type,
-                                call_conv,
-                            );
+                            jf_ptr = reloaded_jf.expect("cond_call is collecting");
                             builder.ins().set_pinned_reg(jf_ptr);
                         }
                     }
@@ -16935,6 +16989,8 @@ impl CraneliftMut {
                     builder.ins().jump(cont_block, &[]);
                     builder.switch_to_block(cont_block);
                     builder.seal_block(cont_block);
+                    // Only the taken edge published root homes.
+                    synced_ref_vars.clear();
                 }
 
                 // ── Conditional call with value result ──
@@ -16981,7 +17037,7 @@ impl CraneliftMut {
                         // with the helper word. `defined_ref_vars` does not
                         // contain this op's result until after the match, so
                         // `live_ref_root_raw` / `reload_ref_roots` skip it.
-                        if let Some(result) = emit_indirect_call_from_parts(
+                        let (result, reloaded_jf) = emit_indirect_call_from_parts(
                             module,
                             &mut builder,
                             &opref_var_map,
@@ -16997,19 +17053,16 @@ impl CraneliftMut {
                             call_jf,
                             &live_ref_root_raw,
                             &defined_ref_vars,
+                            &mut synced_ref_vars,
                             &stale_ref_vars,
                             &demoted_failarg_slots,
                             ref_root_base_ofs,
                             per_call_gcmap,
-                        ) {
+                        );
+                        if let Some(result) = result {
                             call_result = result;
                         }
-                        jf_ptr = emit_reload_frame_if_necessary(
-                            module,
-                            &mut builder,
-                            ptr_type,
-                            call_conv,
-                        );
+                        jf_ptr = reloaded_jf.expect("cond_call_value is collecting");
                         builder.ins().set_pinned_reg(jf_ptr);
                     }
 
@@ -17048,6 +17101,8 @@ impl CraneliftMut {
 
                     let phi = builder.block_params(cont_block)[0];
                     builder.def_var(var(&opref_var_map, vi), phi);
+                    // Only the call edge published root homes.
+                    synced_ref_vars.clear();
                 }
 
                 // ── GC allocation calls ──
@@ -17135,6 +17190,7 @@ impl CraneliftMut {
                             jf_ptr,
                             &live_ref_root_raw,
                             &defined_ref_vars,
+                            &mut synced_ref_vars,
                             &stale_ref_vars,
                             &demoted_failarg_slots,
                             ref_root_base_ofs,
@@ -17165,6 +17221,7 @@ impl CraneliftMut {
                             &defined_ref_vars,
                             &demoted_failarg_slots,
                             ref_root_base_ofs,
+                            &mut synced_ref_vars,
                         );
                         let mut slow_args: Vec<BlockArg> =
                             vec![BlockArg::from(slow_r), BlockArg::from(jf_ptr_slow)];
@@ -17177,6 +17234,9 @@ impl CraneliftMut {
 
                         builder.switch_to_block(merge_block);
                         builder.seal_block(merge_block);
+                        // Only the collecting slow edge published/reloaded
+                        // root homes; the nursery-bump edge did neither.
+                        synced_ref_vars.clear();
                         let params = builder.block_params(merge_block).to_vec();
                         let result = params[0];
                         jf_ptr = params[1];
@@ -17199,7 +17259,7 @@ impl CraneliftMut {
                             preamble_phase,
                         );
                     } else {
-                        let result = emit_collecting_gc_call(
+                        let (result, new_jf) = emit_collecting_gc_call(
                             module,
                             &mut builder,
                             &opref_var_map,
@@ -17208,6 +17268,7 @@ impl CraneliftMut {
                             jf_ptr,
                             &live_ref_root_raw,
                             &defined_ref_vars,
+                            &mut synced_ref_vars,
                             &stale_ref_vars,
                             &demoted_failarg_slots,
                             ref_root_base_ofs,
@@ -17215,14 +17276,10 @@ impl CraneliftMut {
                             gc_alloc_nursery_headerless_shim as *const () as usize,
                             &[size],
                             Some(cl_types::I64),
-                        )
-                        .expect("headerless nursery allocation helper must return a value");
-                        jf_ptr = emit_reload_frame_if_necessary(
-                            module,
-                            &mut builder,
-                            ptr_type,
-                            call_conv,
                         );
+                        let result = result
+                            .expect("headerless nursery allocation helper must return a value");
+                        jf_ptr = new_jf;
                         builder.ins().set_pinned_reg(jf_ptr);
                         builder.def_var(var(&opref_var_map, vi), result);
                         emit_memory_error_check(
@@ -17341,6 +17398,7 @@ impl CraneliftMut {
                             jf_ptr,
                             &live_ref_root_raw,
                             &defined_ref_vars,
+                            &mut synced_ref_vars,
                             &stale_ref_vars,
                             &demoted_failarg_slots,
                             ref_root_base_ofs,
@@ -17375,6 +17433,7 @@ impl CraneliftMut {
                             &defined_ref_vars,
                             &demoted_failarg_slots,
                             ref_root_base_ofs,
+                            &mut synced_ref_vars,
                         );
                         // Pass GC-updated values through block params
                         let mut slow_args: Vec<BlockArg> =
@@ -17389,6 +17448,7 @@ impl CraneliftMut {
                         // merge: receive values from block params
                         builder.switch_to_block(merge_block);
                         builder.seal_block(merge_block);
+                        synced_ref_vars.clear();
                         let params = builder.block_params(merge_block).to_vec();
                         let result = params[0];
                         jf_ptr = params[1];
@@ -17532,6 +17592,7 @@ impl CraneliftMut {
                         jf_ptr,
                         &live_ref_root_raw,
                         &defined_ref_vars,
+                        &mut synced_ref_vars,
                         &stale_ref_vars,
                         &demoted_failarg_slots,
                         ref_root_base_ofs,
@@ -17558,6 +17619,7 @@ impl CraneliftMut {
                         &defined_ref_vars,
                         &demoted_failarg_slots,
                         ref_root_base_ofs,
+                        &mut synced_ref_vars,
                     );
                     let mut slow_args: Vec<BlockArg> =
                         vec![BlockArg::from(slow_result), BlockArg::from(jf_ptr_slow)];
@@ -17570,6 +17632,7 @@ impl CraneliftMut {
 
                     builder.switch_to_block(merge_block);
                     builder.seal_block(merge_block);
+                    synced_ref_vars.clear();
                     let params = builder.block_params(merge_block).to_vec();
                     let result = params[0];
                     jf_ptr = params[1];
@@ -17666,6 +17729,7 @@ impl CraneliftMut {
                         jf_ptr,
                         &live_ref_root_raw,
                         &defined_ref_vars,
+                        &mut synced_ref_vars,
                         &stale_ref_vars,
                         &demoted_failarg_slots,
                         ref_root_base_ofs,
@@ -17695,6 +17759,7 @@ impl CraneliftMut {
                         &defined_ref_vars,
                         &demoted_failarg_slots,
                         ref_root_base_ofs,
+                        &mut synced_ref_vars,
                     );
                     let mut slow_args: Vec<BlockArg> =
                         vec![BlockArg::from(slow_result), BlockArg::from(jf_ptr_slow)];
@@ -17707,6 +17772,7 @@ impl CraneliftMut {
 
                     builder.switch_to_block(merge_block);
                     builder.seal_block(merge_block);
+                    synced_ref_vars.clear();
                     let params = builder.block_params(merge_block).to_vec();
                     let result = params[0];
                     jf_ptr = params[1];
@@ -18741,7 +18807,7 @@ impl CraneliftMut {
                         // (`jump.py remap_frame_layout` moves every arg whose
                         // source and target locations differ).
                         if let Some(label_idx) = target_label_idx {
-                            let unseeded: Vec<(usize, i32)> = demoted_ref_positions_by_label
+                            let unseeded: Vec<(u32, usize, i32)> = demoted_ref_positions_by_label
                                 .get(&label_idx)
                                 .into_iter()
                                 .flatten()
@@ -18754,13 +18820,13 @@ impl CraneliftMut {
                                 .filter(|&&(_, raw, _)| {
                                     !is_demoted_failarg(&demoted_failarg_slots, raw)
                                 })
-                                .map(|&(i, _, ofs)| (i, ofs))
+                                .map(|&(i, raw, ofs)| (raw, i, ofs))
                                 .collect();
                             if !unseeded.is_empty() {
                                 let cur_jf = builder.ins().get_pinned_reg(ptr_type);
-                                let seeds: Vec<(CValue, i32)> = unseeded
+                                let seeds: Vec<(u32, CValue, i32)> = unseeded
                                     .iter()
-                                    .map(|&(i, ofs)| {
+                                    .map(|&(raw, i, ofs)| {
                                         let v = resolve_failarg_opref(
                                             &mut builder,
                                             &opref_var_map,
@@ -18771,11 +18837,12 @@ impl CraneliftMut {
                                             ref_root_base_ofs,
                                             op.arg(i).to_opref(),
                                         );
-                                        (coerce_ty(&mut builder, v, cl_types::I64), ofs)
+                                        (raw, coerce_ty(&mut builder, v, cl_types::I64), ofs)
                                     })
                                     .collect();
-                                for (v, ofs) in seeds {
+                                for (raw, v, ofs) in seeds {
                                     builder.ins().store(MemFlagsData::new(), v, cur_jf, ofs);
+                                    unbind_slot_aliases(&mut synced_ref_vars, &ref_root_slots, raw);
                                 }
                             }
                         }
@@ -19663,6 +19730,7 @@ impl CraneliftMut {
                                 jf_ptr,
                                 &live_ref_root_raw,
                                 &defined_ref_vars,
+                                &mut synced_ref_vars,
                                 &stale_ref_vars,
                                 &demoted_failarg_slots,
                                 ref_root_base_ofs,
@@ -19693,6 +19761,7 @@ impl CraneliftMut {
                                 &defined_ref_vars,
                                 &demoted_failarg_slots,
                                 ref_root_base_ofs,
+                                &mut synced_ref_vars,
                             );
                             let mut slow_args: Vec<BlockArg> =
                                 vec![BlockArg::from(slow_obj), BlockArg::from(jf_ptr_slow)];
@@ -19705,6 +19774,7 @@ impl CraneliftMut {
 
                             builder.switch_to_block(merge_block);
                             builder.seal_block(merge_block);
+                            synced_ref_vars.clear();
                             let params = builder.block_params(merge_block).to_vec();
                             let result = params[0];
                             jf_ptr = params[1];
@@ -19798,7 +19868,7 @@ impl CraneliftMut {
                     let base_size = builder.ins().iconst(cl_types::I64, ad.base_size() as i64);
                     let item_size = builder.ins().iconst(cl_types::I64, ad.item_size() as i64);
                     let type_id = builder.ins().iconst(cl_types::I64, ad.type_id() as i64);
-                    let result = emit_collecting_gc_call(
+                    let (result, new_jf) = emit_collecting_gc_call(
                         module,
                         &mut builder,
                         &opref_var_map,
@@ -19807,6 +19877,7 @@ impl CraneliftMut {
                         jf_ptr,
                         &live_ref_root_raw,
                         &defined_ref_vars,
+                        &mut synced_ref_vars,
                         &stale_ref_vars,
                         &demoted_failarg_slots,
                         ref_root_base_ofs,
@@ -19814,10 +19885,9 @@ impl CraneliftMut {
                         gc_alloc_varsize_shim as *const () as usize,
                         &[base_size, item_size, length, type_id],
                         Some(cl_types::I64),
-                    )
-                    .expect("GC varsize allocation helper must return a value");
-                    jf_ptr =
-                        emit_reload_frame_if_necessary(module, &mut builder, ptr_type, call_conv);
+                    );
+                    let result = result.expect("GC varsize allocation helper must return a value");
+                    jf_ptr = new_jf;
                     builder.ins().set_pinned_reg(jf_ptr);
                     builder.def_var(var(&opref_var_map, vi), result);
                 }
@@ -19956,7 +20026,7 @@ impl CraneliftMut {
                     let base_size = builder.ins().iconst(cl_types::I64, ad.base_size() as i64);
                     let item_size = builder.ins().iconst(cl_types::I64, ad.item_size() as i64);
                     let type_id = builder.ins().iconst(cl_types::I64, ad.type_id() as i64);
-                    let result = emit_collecting_gc_call(
+                    let (result, new_jf) = emit_collecting_gc_call(
                         module,
                         &mut builder,
                         &opref_var_map,
@@ -19965,6 +20035,7 @@ impl CraneliftMut {
                         jf_ptr,
                         &live_ref_root_raw,
                         &defined_ref_vars,
+                        &mut synced_ref_vars,
                         &stale_ref_vars,
                         &demoted_failarg_slots,
                         ref_root_base_ofs,
@@ -19972,10 +20043,9 @@ impl CraneliftMut {
                         gc_alloc_lowlevel_string_shim as *const () as usize,
                         &[type_id, base_size, item_size, len],
                         Some(cl_types::I64),
-                    )
-                    .expect("GC varsize allocation helper must return a value");
-                    jf_ptr =
-                        emit_reload_frame_if_necessary(module, &mut builder, ptr_type, call_conv);
+                    );
+                    let result = result.expect("GC varsize allocation helper must return a value");
+                    jf_ptr = new_jf;
                     builder.ins().set_pinned_reg(jf_ptr);
                     builder.def_var(var(&opref_var_map, vi), result);
                 }
@@ -37722,6 +37792,92 @@ mod tests {
         assert_ne!(moved_root, root);
         assert_eq!(unsafe { *(moved_root.0 as *const u64) }, 0xABCDEF01);
         assert_eq!(call_result, 123);
+    }
+
+    /// `AbstractCallBuilder.emit` has one `pop_gcmap`, whose architecture
+    /// hook performs `_reload_frame_if_necessary` once.  A surviving Ref is
+    /// then bound to its `FrameManager` home, so the next collecting call does
+    /// not spill the unchanged value again (`RegisterManager.loc`).
+    #[test]
+    fn adjacent_collecting_calls_reload_once_and_reuse_ref_home() {
+        let _test_gil = crate::test_gil();
+        let arena = CompileArena::new();
+        let _const_ptr_guard = const_ptr_gc_test_guard();
+
+        let compile = |calls: usize, token_id: i64| {
+            let mut gc = MiniMarkGC::with_config(GcConfig {
+                nursery_size: 160,
+                large_object_threshold: 1024,
+                ..GcConfig::default()
+            });
+            gc.register_type(TypeInfo::simple(16));
+            let backend = backend_with_gc(gc);
+            let descr = make_call_descr(vec![Type::Int], Type::Int);
+            let inputargs = vec![InputArg::new_ref_rc(0)];
+            let mut ops = vec![mk_op(
+                OpCode::Label,
+                &[OpRef::input_arg_ref(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            )];
+            for i in 0..calls {
+                ops.push(mk_op_with_descr(
+                    OpCode::CallI,
+                    &[
+                        OpRef::const_int(collect_nursery_via_runtime as *const () as usize as i64),
+                        OpRef::const_int(0),
+                    ],
+                    (i + 1) as u32,
+                    descr.clone(),
+                    &arena,
+                ));
+            }
+            ops.push(mk_op(
+                OpCode::Finish,
+                &[OpRef::input_arg_ref(0)],
+                OpRef::NONE.raw(),
+                &arena,
+            ));
+            let token = JitCellToken::new(token_id);
+            backend.compile_loop(&inputargs, &ops, &token).unwrap();
+            backend.last_body_clif()
+        };
+
+        let zero = compile(0, 15_120);
+        let one = compile(1, 15_121);
+        let two = compile(2, 15_122);
+        let frame_reloads = |clif: &str| {
+            clif.lines()
+                .filter(|line| line.contains("load.i64") && line.contains("-8"))
+                .count()
+        };
+        let frame_barriers = |clif: &str| {
+            clif.lines()
+                .filter(|line| line.contains("load.i8") && line.contains("-4"))
+                .count()
+        };
+        let non_gcmap_frame_stores = |clif: &str| {
+            clif.lines()
+                .filter(|line| {
+                    let line = line.trim();
+                    line.starts_with("store") && line.contains('+') && !line.contains("+24")
+                })
+                .count()
+        };
+
+        assert_eq!(frame_reloads(&one), frame_reloads(&zero) + 1, "{one}");
+        assert_eq!(frame_reloads(&two), frame_reloads(&zero) + 2, "{two}");
+        assert_eq!(frame_barriers(&one), frame_barriers(&zero) + 1, "{one}");
+        assert_eq!(frame_barriers(&two), frame_barriers(&zero) + 2, "{two}");
+        assert!(
+            non_gcmap_frame_stores(&one) > non_gcmap_frame_stores(&zero),
+            "the first call must publish the live Ref home:\n{one}"
+        );
+        assert_eq!(
+            non_gcmap_frame_stores(&two),
+            non_gcmap_frame_stores(&one),
+            "the unchanged Ref must not be stored again before call two:\n{two}"
+        );
     }
 
     /// Raw `DONE_REF` after a residual that forces a minor collection.
