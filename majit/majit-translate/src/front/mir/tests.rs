@@ -70398,6 +70398,33 @@ fn core_legacy_usize_max_has_initializer() {
     );
 }
 
+/// `rustpython_sre_engine::string::is_space` calls the crate-root
+/// `rustpython_wtf8::is_py_ascii_whitespace`; the FunDecl must be
+/// unstructured so lifting `is_space` can register it.
+#[test]
+fn rustpython_wtf8_is_py_ascii_whitespace_has_body() {
+    let Some(llbc) = crate::test_support::load_ullbc_if_present(
+        crate::runtime_names::artifacts::INTERPRETER_ULLBC,
+    ) else {
+        return;
+    };
+    let matching: Vec<_> = llbc
+        .iter_fun_decls()
+        .filter(|fd| {
+            fd.item_meta
+                .name_path_str()
+                .contains("is_py_ascii_whitespace")
+        })
+        .map(|fd| (fd.item_meta.name_path_str(), fd.has_unstructured_body()))
+        .collect();
+    assert!(
+        matching
+            .iter()
+            .any(|(name, has_body)| name.ends_with("is_py_ascii_whitespace") && *has_body),
+        "no unstructured is_py_ascii_whitespace body; matching={matching:?}"
+    );
+}
+
 /// `TryFromPrimitiveError<SreOpcode>` field `number` is `Enum::Primitive`
 /// (`u32`); use-site trait refs substitute the clause-bound projection
 /// before the instance row is published (`instantiated_field_size_align`).
