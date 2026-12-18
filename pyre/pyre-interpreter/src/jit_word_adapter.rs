@@ -293,6 +293,8 @@ impl JitWordHandle for crate::PyError {
     }
 }
 
+impl majit_ir::helper_fnaddr::ResidualHandleWord for crate::PyError {}
+
 /// The calldescr marks the call can-raise; `GUARD_NO_EXCEPTION` tells a
 /// published error from a zero result — same contract as
 /// `is_true_lookup_jit_abi`.

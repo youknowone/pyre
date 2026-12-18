@@ -211,6 +211,37 @@ pub fn register_impl_method(
         .push(row);
 }
 
+/// A one-word GC handle whose residual register is the instance word.
+///
+/// `call.py getcalldescr` takes `self` as FUNC.ARGS[0]. `getfunctionptr(graph)`
+/// rebuilds the handle from that word and borrows the local. The helper
+/// trampoline's `&*((word) as *const T)` is a pointer to a handle slot.
+/// Shared `&self` trampolines of these types stay off the address table so
+/// the generated adapter is the residual.
+pub trait ResidualHandleWord: Sized {}
+
+/// Autoref probe for [`PublishSharedImplHelper`]. The `.publish()` call must
+/// sit at the impl-method crate so method resolution sees that crate's
+/// [`ResidualHandleWord`] impl; a generic helper in this crate would resolve
+/// once against an unbound `T` and always take the `&` arm.
+pub struct SharedImplHelperDispatch<T>(pub core::marker::PhantomData<T>);
+
+pub trait PublishSharedImplHelper {
+    fn publish(self) -> bool;
+}
+
+impl<T: ResidualHandleWord> PublishSharedImplHelper for SharedImplHelperDispatch<T> {
+    fn publish(self) -> bool {
+        false
+    }
+}
+
+impl<T> PublishSharedImplHelper for &SharedImplHelperDispatch<T> {
+    fn publish(self) -> bool {
+        true
+    }
+}
+
 /// Error a residual trampoline can report out of band.
 ///
 /// RPython residual calls return the value and store the exception in
@@ -1061,7 +1092,7 @@ mod residual_inst_suffix_tests {
 
 #[cfg(test)]
 mod impl_fnaddr_binding_tests {
-    use super::HelperFnAddr;
+    use super::{HelperFnAddr, ResidualHandleWord};
 
     #[test]
     fn impl_binding_strips_module_path_from_type_name() {
@@ -1150,6 +1181,17 @@ mod impl_fnaddr_binding_tests {
             desc.impl_method_fnaddr_paths(),
             vec!["host_object::other::a::Foo::bar"]
         );
+    }
+
+    struct HandleWord;
+    impl ResidualHandleWord for HandleWord {}
+    struct PointerWord;
+
+    #[test]
+    fn publish_shared_impl_helper_skips_handle_words() {
+        use super::{PublishSharedImplHelper, SharedImplHelperDispatch};
+        assert!(!SharedImplHelperDispatch::<HandleWord>(core::marker::PhantomData).publish());
+        assert!(SharedImplHelperDispatch::<PointerWord>(core::marker::PhantomData).publish());
     }
 }
 

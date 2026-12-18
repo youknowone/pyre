@@ -2508,6 +2508,7 @@ mod tests {
         // of the NULL result takes the mismatch re-raise and the original
         // ValueError escapes the outer `except TypeError`.
         majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|cell| cell.set(0));
+        install_hash_hook();
         let exc = crate::PyError::value_error("x").to_exc_object();
         let result =
             jit_compare_value_from_tag(exc, w_int_new(5), crate::runtime_ops::ISINSTANCE_OP_TAG);

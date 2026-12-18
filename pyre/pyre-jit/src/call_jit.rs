@@ -775,17 +775,11 @@ extern "C" fn jit_call_user_function_from_frame(
     }
 }
 
-/// llmodel.py _store_exception: publish a materialised exception
-/// object into the active backend's `_store_exception` cells so the
+/// llmodel.py _store_exception: publish a `PyErrorObject` or legacy
+/// `W_BaseException` into the active backend's `_store_exception` cells so the
 /// GuardNoException after the call detects it. One arm per backend; the wasm
 /// backend keeps the pending exception in shared linear memory.
 pub(crate) fn store_jit_exception(value: i64) {
-    let obj = value as PyObjectRef;
-    debug_assert!(
-        !pyre_interpreter::error::is_pyerror_object(obj)
-            || !unsafe { (*(obj as *mut pyre_interpreter::error::PyErrorObject)).exc_object }
-                .is_null()
-    );
     #[cfg(feature = "cranelift")]
     majit_backend_cranelift::jit_exc_raise(value);
     #[cfg(feature = "dynasm")]
@@ -856,35 +850,14 @@ pub(crate) fn publish_residual_call_exception(obj: PyObjectRef) {
     {
         reject_non_exception_channel_value(obj, "publish_residual_call_exception", String::new);
     }
-    debug_assert!(
-        !pyre_interpreter::error::is_pyerror_object(obj)
-            || !unsafe { (*(obj as *mut pyre_interpreter::error::PyErrorObject)).exc_object }
-                .is_null()
-    );
     majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|c| c.set(obj as i64));
     store_jit_exception(obj as i64);
 }
 
-/// Memoise `OperationError.get_w_value` and return the carrier word used by
+/// Return the raw carrier word used by
 /// `blackhole.py _exit_frame_with_exception`.
-fn memoise_error_carrier(error: &mut pyre_interpreter::PyError) -> PyObjectRef {
-    let roots = pyre_object::gc_roots::push_roots();
-    let slot = error.pin(&roots);
-    let w_value = error.to_exc_object();
-    error.reload(&roots, slot);
-    // The materialisation raised MemoryError and published it. The caller
-    // propagates the returned carrier, so the published cell is consumed.
-    if w_value.is_null() {
-        let carrier = pyre_interpreter::runtime_ops::rpyexc_fetch_exception();
-        *error = pyre_interpreter::PyError::from_raw(carrier);
-        return carrier;
-    }
-    debug_assert!(!unsafe { (*error.as_raw()).exc_object }.is_null());
+pub(crate) fn error_carrier_for_publication(error: pyre_interpreter::PyError) -> PyObjectRef {
     error.as_raw() as PyObjectRef
-}
-
-pub(crate) fn error_carrier_for_publication(mut error: pyre_interpreter::PyError) -> PyObjectRef {
-    memoise_error_carrier(&mut error)
 }
 
 /// Publish an `OperationError` carrier through the residual exception pair.
@@ -3895,9 +3868,9 @@ pub fn blackhole_resume_via_rd_numb<'df>(
                 release_bh_rd(bh);
                 bh = caller_bh;
             }
-            Err(mut err) => {
+            Err(err) => {
                 let exc_slot = pyre_object::gc_roots::shadow_stack_len();
-                let _ = roots.pin_root(memoise_error_carrier(&mut err));
+                let _ = roots.pin_root(error_carrier_for_publication(err.clone()));
                 let exc_value = roots.get(exc_slot) as i64;
                 release_bh_rd(bh);
                 let Some(mut caller_bh) = caller else {

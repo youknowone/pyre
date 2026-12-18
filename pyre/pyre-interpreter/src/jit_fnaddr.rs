@@ -1128,26 +1128,13 @@ override_enum_arg!(
     MulPair,
     IMul
 );
+#[cfg(target_arch = "wasm32")]
 override_enum_arg!(
     context_source_arg,
     crate::eval::ContextSource,
     GeneratorChain,
     ResumedFrameOnly
 );
-
-/// Residual ABI for `eval::handle_bytecode_record_context`.
-/// `dont_look_inside`, and the plain interpreter's half of `pyopcode.py
-/// PyFrame.handle_bytecode` (`handle_exception_with_context`); the portal runs
-/// `handle_bytecode_except_operation_error`. A lowered caller passes the `PyError` GC
-/// handle word directly (`address.rs` `unwrap_residual_gc_mut_ref`), not a
-/// stack-slot pointer; `ContextSource` is a fieldless enum word and the
-/// result is `bool` widened to `i64` (`descr.py CallDescr.create_call_stub`).
-extern "C" fn eval_handle_bytecode_record_context_word(err: i64, context_source: i64) -> i64 {
-    majit_ir::icf_identity!("jit_fnaddr::eval_handle_bytecode_record_context_word");
-    let mut err_h = crate::PyError::from_raw(err as usize as pyre_object::PyObjectRef);
-    crate::eval::handle_bytecode_record_context(&mut err_h, context_source_arg(context_source))
-        as i64
-}
 
 macro_rules! override_call_stub {
     ($stub:ident, $helper:ident, $($arg:ident => $value:expr),+ $(,)?) => {
@@ -5536,27 +5523,6 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_interpreter::set_in_flight_exception",
         crate::eval::set_in_flight_exception,
     );
-    cpa2!(
-        &mut entries,
-        "eval::handle_bytecode_record_context",
-        "pyre_interpreter::eval::handle_bytecode_record_context",
-        eval_handle_bytecode_record_context_word,
-    );
-    // `dont_look_inside` residuals of `pyopcode.py handle_operation_error`.
-    // Every argument and the result are already one word
-    // (`descr.py CallDescr.create_call_stub`).
-    pa3!(
-        &mut entries,
-        "eval::handle_operation_error_unwind",
-        "pyre_interpreter::eval::handle_operation_error_unwind",
-        crate::eval::handle_operation_error_unwind,
-    );
-    pa3!(
-        &mut entries,
-        "eval::handle_exception_with_context",
-        "pyre_interpreter::eval::handle_exception_with_context",
-        crate::eval::handle_exception_with_context,
-    );
     // `mmap_type` / `cdata_bytes_object` residuals live on the optional-module
     // hook after those modules moved.
     pa0!(
@@ -7251,15 +7217,21 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
     );
     cpa1!(
         &mut entries,
-        "pyre_interpreter::error::pyerror_slow_to_exc_object",
-        "pyre_interpreter::pyerror_slow_to_exc_object",
-        crate::error::__majit_call_target_pyerror_slow_to_exc_object,
-    );
-    cpa1!(
-        &mut entries,
         "pyre_interpreter::error::operation_error_normalize_exception",
         "pyre_interpreter::operation_error_normalize_exception",
         crate::error::__majit_call_target_operation_error_normalize_exception,
+    );
+    cpa2!(
+        &mut entries,
+        "error::operation_error_record_context",
+        "pyre_interpreter::error::operation_error_record_context",
+        crate::error::__majit_call_target_operation_error_record_context,
+    );
+    cpa1!(
+        &mut entries,
+        "error::sys_exc_info_from_generator_chain",
+        "pyre_interpreter::error::sys_exc_info_from_generator_chain",
+        crate::error::__majit_call_target_sys_exc_info_from_generator_chain,
     );
     // `error_carrier_edges` `land_from_exc_object` / `PyError::from_exc_object`.
     // The blackhole's `bhimpl_inline_call_*` calls `cpu.bh_call_*(jitcode.fnaddr)`
@@ -13031,11 +13003,10 @@ mod tests {
         }
     }
 
-    /// Each residual callee binds under its crate-relative and its full
-    /// path: the native function, or the word adapter where its signature
-    /// is not word-shaped.
+    /// Each residual callee binds the native function under its
+    /// crate-relative and its full path.
     #[test]
-    fn frame_residuals_bind_the_native_function_or_its_word_adapter() {
+    fn frame_residuals_bind_the_native_function() {
         use crate::call::{
             charge_recursive_frame, enter_native_dispatch, enter_recursive_frame,
             recursion_accounted_activation, recursion_saved_depth, release_recursive_frame,
@@ -13072,18 +13043,6 @@ mod tests {
             (
                 "call::restore_recursive_frame",
                 restore_recursive_frame as *const (),
-            ),
-            (
-                "eval::handle_exception_with_context",
-                crate::eval::handle_exception_with_context as *const (),
-            ),
-            (
-                "eval::handle_bytecode_record_context",
-                eval_handle_bytecode_record_context_word as *const (),
-            ),
-            (
-                "eval::handle_operation_error_unwind",
-                crate::eval::handle_operation_error_unwind as *const (),
             ),
         ] {
             let target = target as usize as i64;

@@ -18000,7 +18000,7 @@ pub(crate) fn try_walker_trace_readonly_descr_attr_raise<Sym: WalkSym>(
 /// cannot be recovered or the operand shape does not match (SAFE).
 ///
 /// "No intervening read" is a precondition this lowering cannot check.
-/// Walked `record_context_on_exception` GETFIELDs intern through
+/// Walked `operation_error_record_context` GETFIELDs intern through
 /// `flatten_descr_by_ptr`'s `ExecutionContext` bridge onto
 /// [`ec_sys_exc_value_descr`], the same Arc PUSH/POP stores use, so heap
 /// DSE / field CSE see one identity (`descr.py get_field_descr`).

@@ -1790,17 +1790,13 @@ impl CodeWriter {
             );
         }
         let real_value_to_var = published.map(|(value_to_var, _)| value_to_var);
-        // The error carrier's `raise e` / `except OperationError as e`
-        // edges, annotated as such, move to the runtime exception value
-        // before jtransform reads them. Hierarchies are minted when the
-        // registry is built, so the raise guard can ask whether the
-        // raised value's class is one of them.
+        // The error carrier's `except OperationError as e` edges become
+        // catch-all landings on `from_exc_object(last_exc_value)` before
+        // jtransform reads them. A raise stays in the carrier domain.
         let registry = self.dual_gate_registry(callcontrol);
-        let belongs_bk = registry.bookkeeper().clone();
         crate::codewriter::error_carrier_edges::lower_error_carrier_edges(
             &mut graph_owned,
             &callcontrol.error_carrier().clone(),
-            &|name| belongs_bk.exception_class_name_belongs(name),
         );
         crate::translator::rtyper::rpbc::lower_indirect_calls(&mut graph_owned, callcontrol);
         // Pre-jtransform rtyper fold of unit-variant ctors to singleton
@@ -2109,11 +2105,10 @@ impl CodeWriter {
         }
         // Spine A (`transform_graph_to_jitcode`) rewrites `except <carrier>`
         // into a catch-all landing on `from_exc_object(last_exc_value)`
-        // before jtransform. Same arguments, after `lower_graph`.
+        // before jtransform. After `lower_graph`.
         crate::codewriter::error_carrier_edges::lower_error_carrier_edges(
             &mut lowered,
             &callcontrol.error_carrier().clone(),
-            &|name| belongs_bk.exception_class_name_belongs(name),
         );
         crate::translator::rtyper::box_str_const_fold::fold_box_str_constants(&mut lowered);
         let dead_registry = self.real_rtyper_registry.borrow().clone();
@@ -5900,8 +5895,6 @@ mod opname_spine_prejit_tests {
             .bookkeeper()
             .exception_carrier_class()
             .expect("carrier class");
-        let belongs_bk = registry.bookkeeper().clone();
-
         let etype = variable_with_lltype("etype", CLASSTYPE.clone());
         let evalue = variable_with_lltype("evalue", OBJECTPTR.clone());
         let out = variable_with_lltype("out", OBJECTPTR.clone());
@@ -5959,7 +5952,6 @@ mod opname_spine_prejit_tests {
         crate::codewriter::error_carrier_edges::lower_error_carrier_edges(
             &mut lowered,
             &callcontrol.error_carrier().clone(),
-            &|name| belongs_bk.exception_class_name_belongs(name),
         );
 
         let start = lowered.block(lowered.startblock);
