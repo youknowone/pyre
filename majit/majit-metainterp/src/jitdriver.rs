@@ -9020,16 +9020,16 @@ impl<S: JitState> JitDriver<S> {
             // Forced / Exc / Copied / Finish / Propagate are the only descrs
             // that need `consume_executed_frame` +
             // `consume_compiled_entry_result`.
-            // `pyjitpl.py` `self.jitdriver_sd.virtualizable_info` — this
-            // driver's slot. `MetaInterp::virtualizable_info` scans for an
-            // elected sibling; `handle_fail` is a method on this portal.
+            // `warmstate.py make_entry_point` captures
+            // `vinfo = jitdriver_sd.virtualizable_info`; the raw-entry
+            // gate already reads `portal_entry.vinfo`. `handle_fail` is a
+            // method on this portal (`self.index()`, jd 0 when unregistered).
             let jitdriver_sd = self.index().unwrap_or(0);
-            let has_vable = self
-                .meta_shared
-                .staticdata
-                .with_jitdriver_sd(jitdriver_sd, |jd| jd.virtualizable_info.is_some())
-                .unwrap_or(false);
-            if has_vable {
+            debug_assert_eq!(
+                self.portal_entry.vinfo,
+                self.this_driver_virtualizable_info_ptr(),
+            );
+            if !self.portal_entry.vinfo.is_null() {
                 let saved_absent;
                 let saved = match saved_vable_ptr {
                     Some(saved) => saved,
