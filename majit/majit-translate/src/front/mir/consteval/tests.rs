@@ -686,6 +686,30 @@ fn literal_init_body(value: &str) -> serde_json::Value {
     }})
 }
 
+fn char_as_u32_init_body(ch: &str) -> serde_json::Value {
+    let ty = u32_ty();
+    serde_json::json!({"Unstructured": {
+        "span": span_json(),
+        "locals": {"arg_count": 0, "locals": [
+            {"index": 0, "name": null, "span": span_json(), "ty": ty}
+        ]},
+        "body": [{
+            "statements": [{
+                "span": span_json(),
+                "kind": {"Assign": [
+                    {"kind": {"Local": 0}, "ty": ty},
+                    {"UnaryOp": [
+                        {"Cast": {"Scalar": {"Integer": {"Unsigned": "U32"}}}},
+                        {"Const": [{"Char": ch}, {"Scalar": "Char"}]}
+                    ]}
+                ]}
+            }],
+            "kind": "Regular",
+            "terminator": {"span": span_json(), "kind": "Return"}
+        }]
+    }})
+}
+
 fn add_init_body(lhs: &str, rhs: &str) -> serde_json::Value {
     let ty = u32_ty();
     serde_json::json!({"Unstructured": {
@@ -6944,6 +6968,28 @@ fn const_eval_init_body_folds_bitflags_from_bits_retain_newtype() {
         nullary_calls_ending(&graph, "PREFIX"),
         0,
         "PREFIX must not residualize: {graph:?}"
+    );
+}
+
+/// `const UNDERSCORE: u32 = '_' as u32` is `_0 = UnaryOp(Cast(Scalar(U32)),
+/// Const(Char('_'))); Return`. The Char operand folds to its code point
+/// before the dest-only cast + destination narrowing.
+#[test]
+fn const_eval_init_body_folds_char_underscore_as_u32() {
+    let path = ["fixture", "UNDERSCORE"];
+    let llbc = const_artifact(
+        "fixture",
+        serde_json::json!([null, init_fun(1, &path, char_as_u32_init_body("_"))]),
+        serde_json::json!([null]),
+    );
+    let init = llbc
+        .fn_by_id(1)
+        .and_then(|fd| fd.unstructured())
+        .expect("init body");
+    let op = super::const_eval_init_body(&llbc, &init).expect("'_' as u32 folds");
+    assert!(
+        matches!(op, OpKind::ConstUInt(95)),
+        "'_' as u32 is 95, got {op:?}"
     );
 }
 
