@@ -2544,7 +2544,7 @@ impl<'a> Lowering<'a> {
         let arg_address = |this: &Self, index: usize| -> Option<Variable> {
             let local = arg_locals.get(index).copied().flatten()?;
             match this.local_var.get(local)? {
-                Some(LocalValue::One(var)) => Some(var.clone()),
+                Some(LocalValue::One(var) | LocalValue::Impossible(var)) => Some(var.clone()),
                 _ => None,
             }
         };
@@ -4434,7 +4434,9 @@ impl<'a> Lowering<'a> {
     /// unbound default, nor a `FrameState.copy` of one.
     pub(in crate::front::mir) fn atomic_captured_slot(&self, slot: usize) -> Option<Variable> {
         match self.local_var.get(slot).and_then(|value| value.as_ref()) {
-            Some(LocalValue::One(value)) if !self.is_atomic_unbound_default(value) => {
+            Some(LocalValue::One(value) | LocalValue::Impossible(value))
+                if !self.is_atomic_unbound_default(value) =>
+            {
                 Some(value.clone())
             }
             _ => None,
@@ -5881,7 +5883,7 @@ impl<'a> Lowering<'a> {
             };
             match value {
                 LocalValue::Pair(ptr, len, _, _) if ptr == var => return Some(len.clone()),
-                LocalValue::One(ptr) if ptr == var => {
+                LocalValue::One(ptr) | LocalValue::Impossible(ptr) if ptr == var => {
                     let shadow = self.len_shadow.get(local).copied().flatten()?;
                     if let Some(LocalValue::One(len)) =
                         self.local_var.get(shadow).and_then(|slot| slot.as_ref())
@@ -7486,7 +7488,9 @@ impl<'a> Lowering<'a> {
         }
         self.remap_forwarded_provenance(&remap);
         if mark_string {
-            if let Some(LocalValue::One(var)) = &self.local_var[dest_local] {
+            if let Some(LocalValue::One(var) | LocalValue::Impossible(var)) =
+                &self.local_var[dest_local]
+            {
                 stamp_as_rstr_str(var);
             }
             self.stamp_successor_local_as_rstr_str(target, dest_local);
@@ -8869,6 +8873,7 @@ impl<'a> Lowering<'a> {
             match slot {
                 Some(
                     LocalValue::One(v)
+                    | LocalValue::Impossible(v)
                     | LocalValue::FieldInterior(v, _)
                     | LocalValue::ScalarAddress(v, _),
                 ) if v == from => {
@@ -8891,6 +8896,7 @@ impl<'a> Lowering<'a> {
         let from = match self.local_var.get(local).and_then(Option::as_ref) {
             Some(
                 LocalValue::One(v)
+                | LocalValue::Impossible(v)
                 | LocalValue::FieldInterior(v, _)
                 | LocalValue::ScalarAddress(v, _),
             ) => Some(v.clone()),
@@ -9154,6 +9160,7 @@ impl<'a> Lowering<'a> {
         let local = self.current_mut_integer_newtype_inout_local()?;
         match self.local_var.get(local)?.as_ref()? {
             LocalValue::One(v)
+            | LocalValue::Impossible(v)
             | LocalValue::FieldInterior(v, _)
             | LocalValue::ScalarAddress(v, _) => Some(v.clone()),
             _ => None,
