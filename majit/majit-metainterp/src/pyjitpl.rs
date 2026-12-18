@@ -6129,8 +6129,7 @@ impl<M: Clone> MetaInterp<M> {
     pub fn decay_counters(&mut self) {
         // Short shared-handle mutation only: `decay_all_counters` borrows the
         // JitCounter RefCell and cannot execute Python or release the GIL.
-        let mut jitcounter = self.staticdata.jitcounter.clone();
-        jitcounter.decay_all_counters();
+        self.staticdata.jitcounter.decay_all_counters();
     }
 
     /// Lazily ensure a default `JitDriverStaticData` slot exists.
@@ -25707,7 +25706,7 @@ mod metainterp_static_data_tests {
         assert_eq!(idx1, 1);
         meta.finish_setup_descrs_for_jitdrivers();
         {
-            let mut extra = meta.warm_state_for_driver(idx1);
+            let extra = meta.warm_state_for_driver(idx1);
             extra.set_param_decay(77);
             extra.counter.tick(0xabc, 0.5);
         }
