@@ -1382,8 +1382,7 @@ fn resolve_trait_ref(v: &Value, llbc: &Llbc, path: &mut Vec<TraitRefHop>) -> Opt
         return None;
     }
     let implied = llbc
-        .trait_impls_raw()
-        .get(impl_id as usize)?
+        .trait_impl_by_id(impl_id)?
         .get("implied_trait_refs")?
         .as_array()?;
     let implied =
@@ -1475,7 +1474,7 @@ fn parent_args_match_impl(
     n_consts: usize,
     n_traits: usize,
 ) -> bool {
-    let Some(lens) = llbc.trait_impl_generics(impl_id as usize) else {
+    let Some(lens) = llbc.trait_impl_generics_of_def(impl_id) else {
         return n_types == 0 && n_consts == 0 && n_traits == 0;
     };
     let declared_types = lens.types_len.unwrap_or(0) as usize;
@@ -4866,6 +4865,10 @@ mod tests {
         trait_impls.push(row(Value::Array(dedup_pairs)));
         // Row 16: `implied_trait_refs[0]` is the shared builtin body by id.
         trait_impls.push(row(json!([{"Deduplicated": 7}])));
+        // Charon numbers `trait_impls` by `def_id`; impls are found by it.
+        for (def_id, row) in trait_impls.iter_mut().enumerate() {
+            row["def_id"] = json!(def_id);
+        }
         let file = json!({
             "charon_version": "t",
             "has_errors": false,
@@ -5312,6 +5315,12 @@ mod tests {
     /// plus the clause's own binder; the type and const variables are
     /// `Bound(1, _)` under the implied binder alone.
     fn parent_clause_instantiation_llbc() -> Llbc {
+        parent_clause_instantiation_llbc_with_ids(0, 1)
+    }
+
+    /// The same two impls stored at rows 0 and 1 under `def_id`s
+    /// `generic_id` and `bare_id`.
+    fn parent_clause_instantiation_llbc_with_ids(generic_id: u64, bare_id: u64) -> Llbc {
         let empty = empty_generic_args();
         let poly_clause = json!({
             "regions": [],
@@ -5375,7 +5384,7 @@ mod tests {
             "trait_decl_ref": {"id": 1, "generics": empty}
         });
         let generic_row = json!({
-            "def_id": 0,
+            "def_id": generic_id,
             "generics": {
                 "regions": [],
                 "types": [{"index": 0, "name": "T"}],
@@ -5405,7 +5414,7 @@ mod tests {
             ]
         });
         let bare_row = json!({
-            "def_id": 1,
+            "def_id": bare_id,
             "generics": {
                 "regions": [],
                 "types": [],
@@ -5574,6 +5583,22 @@ mod tests {
         )
         .expect("bind_trait_ref resolves a concrete ParentClause");
         assert_instantiated(&bound, "bind_trait_ref");
+
+        // Impls are looked up by `def_id`, not by row: the generic impl is
+        // `def_id` 7 at row 0, and its parameter lens is read from that row.
+        let shifted = parent_clause_instantiation_llbc_with_ids(7, 8);
+        let concrete_shifted = parent_clause(7, 0, Some(concrete_args.clone()));
+        let resolved_shifted = resolve_trait_ref(&concrete_shifted, &shifted, &mut Vec::new())
+            .expect("an impl whose def_id is not its row resolves");
+        assert_instantiated(&resolved_shifted, "shifted");
+        let bound_shifted = crate::memory::gctransform::instantiate::bind_trait_ref(
+            &shifted,
+            &concrete_shifted,
+            std::slice::from_ref(&caller_binding),
+            0,
+        )
+        .expect("bind_trait_ref resolves an impl whose def_id is not its row");
+        assert_instantiated(&bound_shifted, "shifted bind_trait_ref");
 
         let bare = parent_clause(1, 0, Some(empty_generic_args()));
         assert!(
