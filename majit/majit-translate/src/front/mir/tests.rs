@@ -70263,6 +70263,34 @@ fn sre_try_from_primitive_err_payload_keeps_specialized_error_class() {
     }
 }
 
+/// `Optioned::none` calls `Noned::get_none`; the `usize` impl is extracted
+/// with a body so lifting `Optioned::none__spec_usize_*` can register it.
+#[test]
+fn optional_noned_get_none_usize_has_body() {
+    let Some(llbc) = crate::test_support::load_ullbc_if_present(
+        crate::runtime_names::artifacts::INTERPRETER_ULLBC,
+    ) else {
+        return;
+    };
+    let matching: Vec<_> = llbc
+        .iter_fun_decls()
+        .filter(|fd| fd.item_meta.name_path_str().contains("get_none"))
+        .map(|fd| {
+            (
+                fd.item_meta.name_path_str(),
+                super::tyref_to_ast_string(&fd.signature.output, llbc),
+                fd.has_unstructured_body(),
+            )
+        })
+        .collect();
+    assert!(
+        matching.iter().any(|(name, output, has_body)| {
+            name.ends_with("get_none") && *output == "usize" && *has_body
+        }),
+        "no unstructured get_none body for usize; matching={matching:?}"
+    );
+}
+
 /// `TryFromPrimitiveError<SreOpcode>` field `number` is `Enum::Primitive`
 /// (`u32`); use-site trait refs substitute the clause-bound projection
 /// before the instance row is published (`instantiated_field_size_align`).

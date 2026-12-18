@@ -292,9 +292,10 @@ CHARON_ARGS = [
     "--include",
     "rustpython_sre_engine::_",
     # `rustpython_sre_engine` keeps its marks as `optional::Optioned<usize>`;
-    # its methods (`some`, `none`, `unpack`, `is_none`, ...) and the `Noned`
-    # impls stay `opacity: Foreign` / `body: "Opaque"` unless included, so
-    # `_match` cannot lift `Optioned::unpack`.
+    # its methods (`some`, `none`, `unpack`, `is_none`, `get_none`, ...) and
+    # the `Noned` impls stay `opacity: Foreign` / `body: "Opaque"` unless
+    # included, so `_match` cannot lift `Optioned::unpack`. `Optioned::none`
+    # calls `Noned::get_none`.
     "--include",
     "optional::Optioned",
     "--include",
@@ -305,6 +306,8 @@ CHARON_ARGS = [
     "optional::_::none",
     "--include",
     "optional::_::is_none",
+    "--include",
+    "optional::_::get_none",
     "--include",
     "optional::_::is_some",
     "--include",
