@@ -134,7 +134,7 @@ fn named_const_harvest_scopes_defining_crate_folds() {
     let mut folds = std::collections::HashMap::new();
     folds.insert(
         "pyre_object::intobject::W_INT_USER_GC_TYPE_ID".to_string(),
-        OpKind::ConstUInt(185),
+        Some(OpKind::ConstUInt(185)),
     );
     let _guard = super::push_named_const_folds(folds);
     assert!(matches!(
@@ -153,7 +153,7 @@ fn named_const_merge_restarts_when_a_crate_repeats() {
     use super::OpKind;
     let one = |path: &str, v: u64| {
         let mut m = std::collections::HashMap::new();
-        m.insert(path.to_string(), OpKind::ConstUInt(v));
+        m.insert(path.to_string(), Some(OpKind::ConstUInt(v)));
         m
     };
     // A fresh table for this test, restored when the guard drops.
@@ -190,7 +190,7 @@ fn harvest_named_const_folds_included_foreign_literal() {
     let harvested = super::harvest_named_const_folds(&llbc);
     assert_eq!(
         harvested.get("foreign::THREADLOCAL_WORDS"),
-        Some(&OpKind::ConstUInt(33)),
+        Some(&Some(OpKind::ConstUInt(33))),
         "an --include'd foreign NamedConst with a translated literal init must harvest: {harvested:?}"
     );
 }
@@ -212,10 +212,89 @@ fn harvest_named_const_folds_drops_ambiguous_normalized_path() {
         ]),
     );
     let harvested = super::harvest_named_const_folds(&llbc);
+    assert_eq!(
+        harvested.get("fixture::shared::CONST"),
+        Some(&None),
+        "distinct values under one name_path must harvest as ambiguous: {harvested:?}"
+    );
+}
+
+#[test]
+fn harvest_named_const_folds_poisons_mixed_opacity_path() {
+    let path = ["fixture", "shared", "CONST"];
+    let llbc = const_artifact(
+        "fixture",
+        serde_json::json!([null, init_fun(1, &path, literal_init_body("1"))]),
+        serde_json::json!([
+            null,
+            named_const_global(1, &path, "pub const CONST: u32 = 1;", true, "NamedConst", 1),
+            {
+                "def_id": 2,
+                "item_meta": item_meta_json(&path, "pub const CONST: u32;", true),
+                "global_kind": "NamedConst",
+                "ty": u32_ty(),
+                "value": "Opaque"
+            }
+        ]),
+    );
+    let harvested = super::harvest_named_const_folds(&llbc);
+    assert_eq!(
+        harvested.get("fixture::shared::CONST"),
+        Some(&None),
+        "mixed foldable and opaque decls at one name_path must poison: {harvested:?}"
+    );
+}
+
+#[test]
+fn harvest_named_const_folds_keeps_single_opaque_decl_absent() {
+    let path = ["fixture", "shared", "CONST"];
+    let llbc = const_artifact(
+        "fixture",
+        serde_json::json!([null]),
+        serde_json::json!([
+            null,
+            {
+                "def_id": 1,
+                "item_meta": item_meta_json(&path, "pub const CONST: u32;", true),
+                "global_kind": "NamedConst",
+                "ty": u32_ty(),
+                "value": "Opaque"
+            }
+        ]),
+    );
+    let harvested = super::harvest_named_const_folds(&llbc);
     assert!(
         !harvested.contains_key("fixture::shared::CONST"),
-        "distinct values under one name_path must not harvest: {harvested:?}"
+        "a single opaque decl must not harvest: {harvested:?}"
     );
+}
+
+#[test]
+fn merge_named_const_folds_poisons_cross_artefact_ambiguity() {
+    use super::OpKind;
+    let some = |path: &str, v: u64| {
+        let mut m = std::collections::HashMap::new();
+        m.insert(path.to_string(), Some(OpKind::ConstUInt(v)));
+        m
+    };
+    let none = |path: &str| {
+        let mut m = std::collections::HashMap::new();
+        m.insert(path.to_string(), None);
+        m
+    };
+    let _guard = super::push_named_const_folds(std::collections::HashMap::new());
+    super::merge_named_const_folds("crate_a", some("shared::P", 1));
+    super::merge_named_const_folds("crate_b", none("shared::P"));
+    assert!(super::named_const_fold_for_path("shared::P").is_none());
+    super::merge_named_const_folds("crate_c", some("shared::Q", 1));
+    super::merge_named_const_folds("crate_d", some("shared::Q", 2));
+    assert!(super::named_const_fold_for_path("shared::Q").is_none());
+    super::merge_named_const_folds("crate_e", some("shared::R", 1));
+    super::merge_named_const_folds("crate_f", some("shared::R", 1));
+    assert!(matches!(
+        super::named_const_fold_for_path("shared::R"),
+        Some(OpKind::ConstUInt(1))
+    ));
 }
 
 #[test]
@@ -335,7 +414,7 @@ fn harvest_named_const_folds_included_foreign_overflow_init() {
     let harvested = super::harvest_named_const_folds(&llbc);
     assert_eq!(
         harvested.get("foreign::TLFIELD_OFS"),
-        Some(&OpKind::ConstUInt(200)),
+        Some(&Some(OpKind::ConstUInt(200))),
         "an --include'd foreign NamedConst whose init is mul_with_overflow must harvest: {harvested:?}"
     );
 }
@@ -6943,7 +7022,7 @@ fn const_eval_init_body_folds_bitflags_from_bits_retain_newtype() {
     let harvested = super::harvest_named_const_folds(&llbc);
     assert_eq!(
         harvested.get("fixture::flags::<Impl>::PREFIX"),
-        Some(&OpKind::ConstUInt(1)),
+        Some(&Some(OpKind::ConstUInt(1))),
         "harvest must see the folded PREFIX: {harvested:?}"
     );
     let graph = super::lower_function(&llbc, "read_prefix").expect("PREFIX global read lowers");

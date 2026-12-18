@@ -719,7 +719,9 @@ fn build_semantic_program_from_llbcs_with_static_addrs_filtered<L: std::borrow::
     let _named_const_folds = if llbcs.len() > 1 {
         let mut folds = std::collections::HashMap::new();
         for llbc in llbcs {
-            folds.extend(harvest_named_const_folds(llbc));
+            for (key, value) in harvest_named_const_folds(llbc) {
+                merge_named_const_fold_entry(&mut folds, key, value);
+            }
         }
         Some(push_named_const_folds(folds))
     } else {
