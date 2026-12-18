@@ -1395,7 +1395,7 @@ fn resolve_trait_ref(v: &Value, llbc: &Llbc, path: &mut Vec<TraitRefHop>) -> Opt
 /// match against an impl with no parameters. Argument counts that differ
 /// from the impl's `types`, `const_generics` and `trait_clauses` stay
 /// unresolved rather than half-substituted.
-fn instantiate_implied_trait_ref(
+pub(crate) fn instantiate_implied_trait_ref(
     implied: &Value,
     parent_ref: &Value,
     impl_id: u64,
@@ -2044,7 +2044,7 @@ fn substitute_clauses_at(
         *v = replacement.clone();
         return;
     }
-    if let Some(mut plain) = indirect_body_with_clause(v, llbc, space) {
+    if let Some(mut plain) = indirect_body_with_clause(v, llbc, space, binder_depth) {
         substitute_clauses_at(
             &mut plain,
             llbc,
@@ -2097,10 +2097,18 @@ fn substitute_clauses_at(
 }
 
 /// Resolved body of a dedup wrapper when that body mentions a depth-0
-/// `Clause`. `None` when `v` is not a wrapper or the body has no such clause.
-fn indirect_body_with_clause(v: &Value, llbc: &Llbc, space: Space) -> Option<Value> {
+/// `Clause`. `binder_depth` is the wrapper's own depth: the body sits
+/// where the wrapper does, so a clause under the binders already entered
+/// is counted from there. `None` when `v` is not a wrapper or the body has
+/// no such clause.
+fn indirect_body_with_clause(
+    v: &Value,
+    llbc: &Llbc,
+    space: Space,
+    binder_depth: u64,
+) -> Option<Value> {
     let body = indirect_body(v, llbc, space)?;
-    if mentions_own_clause(&body, llbc, space) {
+    if mentions_own_clause_at(&body, llbc, space, None, 0, binder_depth) {
         Some(body)
     } else {
         None
@@ -5165,6 +5173,28 @@ mod tests {
             "regions": [],
             "skip_binder": {"Deduplicated": 40}
         });
+        // A `Deduplicated` wrapper under the implied binder whose body is a
+        // composite that mentions the impl clause and no type variable, so
+        // only the clause pass can expand it. The clause inside is counted
+        // from the wrapper's depth, not from zero. Entry 4 declares id 41.
+        let wrapped_body = json!({
+            "kind": {
+                "TraitImpl": {
+                    "id": 5,
+                    "generics": {
+                        "regions": [],
+                        "types": [],
+                        "const_generics": [],
+                        "trait_refs": [poly_clause.clone()]
+                    }
+                }
+            },
+            "trait_decl_ref": {"id": 2, "generics": empty.clone()}
+        });
+        let implied_wrapped_clause = json!({
+            "regions": [],
+            "skip_binder": {"Deduplicated": 41}
+        });
         let builtin = json!({
             "kind": {
                 "BuiltinOrAuto": {
@@ -5200,7 +5230,9 @@ mod tests {
             "implied_trait_refs": [
                 implied_inline,
                 implied_dedup,
-                {"Value": [40, implied_body]}
+                {"Value": [40, implied_body]},
+                implied_wrapped_clause,
+                {"Value": [41, wrapped_body]}
             ]
         });
         let bare_row = json!({
@@ -5298,7 +5330,7 @@ mod tests {
             "concrete parent arguments close the implied ref"
         );
 
-        let dedup = parent_clause(0, 1, Some(concrete_args));
+        let dedup = parent_clause(0, 1, Some(concrete_args.clone()));
         let resolved_dedup = resolve_trait_ref(&dedup, &llbc, &mut Vec::new())
             .expect("deduped implied ref resolves");
         assert_instantiated(&resolved_dedup, "dedup");
@@ -5349,6 +5381,30 @@ mod tests {
             "argument counts that differ from the impl stay unresolved"
         );
         assert!(!trait_ref_is_closed(&mismatched, &llbc));
+
+        let wrapped = parent_clause(0, 3, Some(concrete_args.clone()));
+        let resolved_wrapped =
+            resolve_trait_ref(&wrapped, &llbc, &mut Vec::new()).expect("wrapped clause resolves");
+        assert_eq!(
+            resolved_generics(&resolved_wrapped).pointer("/trait_refs/0"),
+            Some(&evidence),
+            "a clause behind a wrapper under the implied binder is substituted"
+        );
+
+        // `instantiate.rs bind_trait_ref` resolves the same entry: the impl
+        // clause is the parent's argument, not the caller's binding.
+        let caller_binding = json!({
+            "kind": {"TraitImpl": {"id": 9, "generics": empty_generic_args()}},
+            "trait_decl_ref": {"id": 3, "generics": empty_generic_args()}
+        });
+        let bound = crate::memory::gctransform::instantiate::bind_trait_ref(
+            &llbc,
+            &concrete,
+            std::slice::from_ref(&caller_binding),
+            0,
+        )
+        .expect("bind_trait_ref resolves a concrete ParentClause");
+        assert_instantiated(&bound, "bind_trait_ref");
 
         let bare = parent_clause(1, 0, Some(empty_generic_args()));
         assert!(
