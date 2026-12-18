@@ -3158,12 +3158,12 @@ impl<'a> Lowering<'a> {
                     self.graph.set_goto(bb_id, target_bb, link_args);
                     return Ok(());
                 }
-                // `Option::as_ref` / `Option::<&T>::copied` /
+                // `Option::as_ref` / `Option::as_mut` / `Option::<&T>::copied` /
                 // `Option::<T>::cloned` on an `Option` receiver are identities
-                // in the lifted value model: `T` and `&T` are the same value
-                // word and the Option tag is unchanged.  Alias the destination
-                // instead of emitting a method call the rtyper cannot route on
-                // the foreign Option receiver.
+                // in the lifted value model: `T` and `&T` / `&mut T` are the
+                // same value word and the Option tag is unchanged.  Alias the
+                // destination instead of emitting a method call the rtyper
+                // cannot route on the foreign Option receiver.
                 if args.len() == 1
                     && self.is_option_value_identity(&reg, first_arg_ty.as_ref(), &call.dest.ty)
                 {

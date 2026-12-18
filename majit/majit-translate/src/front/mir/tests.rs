@@ -19732,6 +19732,114 @@ fn tagged_option_as_ref_of_raw_struct_is_disc_payload_diamond() {
     );
 }
 
+/// Pointer-niche `Option<&mut T>::as_mut` is identity in the lifted
+/// value model: `&mut T` and `T` are one word and the Option tag is
+/// unchanged. Residual `option::Option::as_mut` has no graph.
+#[test]
+fn niche_option_as_mut_of_mut_ref_is_identity() {
+    use crate::model::OpKind;
+
+    let raw_adt = serde_json::json!({
+        "Adt": {
+            "id": 1,
+            "builtin": null,
+            "generics": window_empty_generics()
+        }
+    });
+    let mut raw = struct_decl(
+        1,
+        ident_path(&["fixture", "RawPins"]),
+        serde_json::json!([
+            {
+                "name": "save_point",
+                "ty": {"Scalar": {"Integer": {"Unsigned": "Usize"}}},
+                "attr_info": null
+            },
+            {
+                "name": "arg_slot",
+                "ty": {"Scalar": {"Integer": {"Unsigned": "Usize"}}},
+                "attr_info": null
+            }
+        ]),
+        false,
+    );
+    raw["layout"] = serde_json::json!([{
+        "key": "fixture-target",
+        "value": {
+            "size": 16,
+            "align": 8,
+            "variant_layouts": [{"field_offsets": [0, 8]}],
+            "repr": {"repr_algo": "C", "transparent": false}
+        }
+    }]);
+    let mut_raw = serde_json::json!({"Ref": ["Erased", raw_adt.clone(), "Mut"]});
+    let option_ty = option_adt_node(0, mut_raw.clone());
+    let option_mut_ref = serde_json::json!({"Ref": ["Erased", option_ty.clone(), "Mut"]});
+    let dest_ty = option_adt_node(
+        0,
+        serde_json::json!({"Ref": ["Erased", mut_raw.clone(), "Mut"]}),
+    );
+    let (unwind, ret) = window_unwind_and_return_blocks();
+    let as_mut = window_opaque_fun(
+        1,
+        &["core", "option", "<Impl>", "as_mut"],
+        vec![option_mut_ref.clone()],
+        dest_ty.clone(),
+    );
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "niche_option_as_mut"], true),
+        "signature": {"is_unsafe": false, "inputs": [option_mut_ref.clone()], "output": dest_ty.clone()},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 1, "locals": [
+                window_local(0, &dest_ty),
+                window_local(1, &option_mut_ref)
+            ]},
+            "body": [
+                {
+                    "statements": [],
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 1},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": [{"Read": window_place(serde_json::json!({"Local": 1}), &option_mut_ref)}]}, "dest": window_place(serde_json::json!({"Local": 0}), &dest_ty), "target": 2, "on_unwind": 1}}}
+                },
+                unwind,
+                ret
+            ]
+        }}
+    });
+    let llbc = window_llbc(vec![option_enum(0), raw], vec![caller, as_mut]);
+    let graph = crate::test_support::lower_function(&llbc, "niche_option_as_mut")
+        .expect("lower niche Option::as_mut");
+    let as_mut_calls: Vec<String> = window_graph_ops(&graph)
+        .into_iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::Call { target, .. } => {
+                let segs = target.path_segments()?;
+                let path = segs.join("::");
+                if path.ends_with("Option::as_mut")
+                    || path.ends_with("option::Option::as_mut")
+                    || path.ends_with("::as_mut")
+                    || path == "as_mut"
+                {
+                    Some(path)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(
+        as_mut_calls.is_empty(),
+        "niche Option::as_mut is identity; leftover={as_mut_calls:?} graph={}",
+        graph.dump()
+    );
+}
+
 #[test]
 fn trait_default_of_build_hasher_default_is_unit() {
     let hasher = named_adt(0, vec![named_adt(1, vec![])]);
