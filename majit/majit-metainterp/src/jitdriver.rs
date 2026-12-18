@@ -6942,36 +6942,61 @@ impl<S: JitState> JitDriver<S> {
     ) -> Option<PortalControl> {
         let _ = green_spec;
         let pin = door_ref_pin(state, green_values, G::TYPES, caller_pin_save);
-        let mut live = majit_ir::GreenKey::from_greenargs(green_values, G::TYPES);
-        pin.reload(&mut live);
         let greenargs = Some((green_values, G::TYPES));
-        let (key, carried) = match self.try_empty_chain_tick(
-            green_key_hash,
-            greenargs,
-            Some((&pin, &mut live)),
-            target_pc,
-            state,
-            env,
-        ) {
-            DoorLookup::Handled(handled) => {
-                return handled.map(PortalControl::ResumeAt);
+        // `warmstate.py maybe_compile_and_run`: `cell.comparekey(*greenargs)` on
+        // the caller's arrays; `JitCell(*greenargs)` only where a cell is installed.
+        let door = self.door_lookup(green_key_hash, greenargs);
+        match door {
+            DoorCell::Enter { cell_key, token } => {
+                let result = self.back_edge_internal_control(
+                    cell_key,
+                    greenargs,
+                    false,
+                    true,
+                    Some(token),
+                    target_pc,
+                    state,
+                    env,
+                    None,
+                    pre_run,
+                    None,
+                );
+                drop(pin);
+                result
             }
-            DoorLookup::Enter { cell_key, token } => (cell_key, Some(token)),
-            DoorLookup::Occupied => (green_key_hash, None),
-        };
-        self.back_edge_internal_control(
-            key,
-            greenargs,
-            false,
-            carried.is_some(),
-            carried,
-            target_pc,
-            state,
-            env,
-            None,
-            pre_run,
-            Some((&pin, &mut live)),
-        )
+            door => {
+                let mut live = majit_ir::GreenKey::from_greenargs(green_values, G::TYPES);
+                pin.reload(&mut live);
+                let (key, carried) = match self.empty_chain_tick_after_door(
+                    door,
+                    green_key_hash,
+                    greenargs,
+                    Some((&pin, &mut live)),
+                    target_pc,
+                    state,
+                    env,
+                ) {
+                    DoorLookup::Handled(handled) => {
+                        return handled.map(PortalControl::ResumeAt);
+                    }
+                    DoorLookup::Enter { cell_key, token } => (cell_key, Some(token)),
+                    DoorLookup::Occupied => (green_key_hash, None),
+                };
+                self.back_edge_internal_control(
+                    key,
+                    greenargs,
+                    false,
+                    carried.is_some(),
+                    carried,
+                    target_pc,
+                    state,
+                    env,
+                    None,
+                    pre_run,
+                    Some((&pin, &mut live)),
+                )
+            }
+        }
     }
 
     #[inline]
@@ -7962,18 +7987,34 @@ impl<S: JitState> JitDriver<S> {
         None
     }
 
-    /// `warmstate.py` `maybe_compile_and_run`, not-found arm: hash already
-    /// in hand, `lookup_chain` once, and if this hash owns no enterable
-    /// procedure token, `jitcounter.tick` and return. A compiled token, a
-    /// chained bucket, or a `JC_DONT_TRACE_HERE` cell this hash owns
-    /// continues into `back_edge_internal`.
-    ///
-    /// `Handled(resume)` means this IS that cold case — including
-    /// `Handled(None)` when the tick did not overflow. `Enter` carries the
-    /// token as `maybe_compile_and_run` carries `procedure_token`.
+    /// Table-slot load `warmstate.py maybe_compile_and_run` keeps, without
+    /// cloning the `WarmEnterState` `Rc`.
     #[inline(always)]
-    fn try_empty_chain_tick(
+    fn door_lookup(
+        &self,
+        green_key_hash: u64,
+        greenargs: Option<(&[i64], &[GreenType])>,
+    ) -> DoorCell {
+        let jd_no = self.index().unwrap_or(0);
+        self.meta_shared
+            .staticdata
+            .with_jitdriver_sd(jd_no, |jd| {
+                jd.warmstate
+                    .as_ref()
+                    .map(|w| w.borrow().door_cell(green_key_hash, greenargs))
+            })
+            .flatten()
+            .unwrap_or(DoorCell::Empty)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The parameter order mirrors the corresponding RPython metainterpreter routine; grouping arguments into a Rust-only context object would obscure line-by-line parity and frame ownership"
+    )]
+    #[inline(always)]
+    fn empty_chain_tick_after_door(
         &mut self,
+        door: DoorCell,
         green_key_hash: u64,
         greenargs: Option<(&[i64], &[GreenType])>,
         pin_live: Option<(&crate::warmstate::GreenRefPin, &mut majit_ir::GreenKey)>,
@@ -7981,17 +8022,6 @@ impl<S: JitState> JitDriver<S> {
         state: &mut S,
         env: &S::Env,
     ) -> DoorLookup {
-        // `warmstate.py maybe_compile_and_run` skips only a cell whose
-        // `JC_TRACING` is set (`cell_is_tracing`); an outer parked attempt
-        // does not occupy this door. Entry is the cell's procedure token.
-        let jd_no = self.index().unwrap_or(0);
-        let door = match self.meta_shared.warm_state_ref_for_driver(jd_no) {
-            Some(warm) => warm.door_cell(
-                green_key_hash,
-                live_or_passed_greenargs(pin_live.as_ref().map(|(_, live)| &**live), greenargs),
-            ),
-            None => DoorCell::Empty,
-        };
         match door {
             DoorCell::Tracing => return DoorLookup::Handled(None),
             DoorCell::Occupied => return DoorLookup::Occupied,
@@ -8003,6 +8033,7 @@ impl<S: JitState> JitDriver<S> {
         if !state.can_trace() {
             return DoorLookup::Handled(None);
         }
+        let jd_no = self.index().unwrap_or(0);
         if self
             .meta_shared
             .warm_state_for_driver(jd_no)
@@ -8031,6 +8062,43 @@ impl<S: JitState> JitDriver<S> {
             return DoorLookup::Handled(Some(target_pc));
         }
         DoorLookup::Handled(None)
+    }
+
+    /// `warmstate.py` `maybe_compile_and_run`, not-found arm: hash already
+    /// in hand, `lookup_chain` once, and if this hash owns no enterable
+    /// procedure token, `jitcounter.tick` and return. A compiled token, a
+    /// chained bucket, or a `JC_DONT_TRACE_HERE` cell this hash owns
+    /// continues into `back_edge_internal`.
+    ///
+    /// `Handled(resume)` means this IS that cold case — including
+    /// `Handled(None)` when the tick did not overflow. `Enter` carries the
+    /// token as `maybe_compile_and_run` carries `procedure_token`.
+    #[inline(always)]
+    fn try_empty_chain_tick(
+        &mut self,
+        green_key_hash: u64,
+        greenargs: Option<(&[i64], &[GreenType])>,
+        pin_live: Option<(&crate::warmstate::GreenRefPin, &mut majit_ir::GreenKey)>,
+        target_pc: usize,
+        state: &mut S,
+        env: &S::Env,
+    ) -> DoorLookup {
+        // `warmstate.py maybe_compile_and_run` skips only a cell whose
+        // `JC_TRACING` is set (`cell_is_tracing`); an outer parked attempt
+        // does not occupy this door. Entry is the cell's procedure token.
+        let door = self.door_lookup(
+            green_key_hash,
+            live_or_passed_greenargs(pin_live.as_ref().map(|(_, live)| &**live), greenargs),
+        );
+        self.empty_chain_tick_after_door(
+            door,
+            green_key_hash,
+            greenargs,
+            pin_live,
+            target_pc,
+            state,
+            env,
+        )
     }
 
     /// RPython warmstate.py:482-501 / compile.py:711 parity.
@@ -8140,9 +8208,12 @@ impl<S: JitState> JitDriver<S> {
         // into it, so the amplified gate can take the same one.
         #[cfg(feature = "__back-edge-stage-probe")]
         let carried_token = carried_procedure_token.is_some();
-        let green_key = match &carried_procedure_token {
-            Some(_) => green_key_hash,
-            None => self.resolved_entry_cell_key(
+        // `warmstate.py maybe_compile_and_run`: `cell = get_jitcell(*greenargs)`
+        // then `cell.get_procedure_token()`. A comparekey miss is not the
+        // occupant's cell; the raw hash must not stand in as that cell key.
+        let (green_key, resolved_token) = match &carried_procedure_token {
+            Some(_) => (green_key_hash, None),
+            None => self.resolved_entry_procedure_token(
                 green_key_hash,
                 live_or_passed_greenargs(pin_live.as_ref().map(|(_, live)| &**live), greenargs),
             ),
@@ -8161,12 +8232,10 @@ impl<S: JitState> JitDriver<S> {
         }
         // `EnterJitAssembler.procedure_token` is a live reference for the
         // run (`maybe_compile_and_run`). Carry the upgraded Arc the same way.
-        // The not-carried arm reads that token off the cell `green_key`
-        // already names (`cell.get_procedure_token()` after `get_jitcell`);
-        // it does not resolve the greens again.
+        // The not-carried arm already bound the token from `get_jitcell`.
         let entry_procedure_token = match carried_procedure_token {
             Some(token) => Some(token),
-            None => self.entry_procedure_token_for_cell_key(green_key),
+            None => resolved_token,
         };
         if !state.can_trace() {
             return None;
@@ -16408,9 +16477,18 @@ mod tests {
     fn confirm_enter_jit_hook_compiled_loop(
         x: i64,
     ) -> (JitDriver<TypedRestoreState>, u64, GreenKey) {
-        let key = GreenKey::with_types(vec![x], vec![Type::Int]);
+        compiled_loop_for_int_greens(
+            GreenKey::with_types(vec![x], vec![Type::Int]),
+            vec![("x", Type::Int)],
+        )
+    }
+
+    fn compiled_loop_for_int_greens(
+        key: GreenKey,
+        green_schema: Vec<(&str, Type)>,
+    ) -> (JitDriver<TypedRestoreState>, u64, GreenKey) {
         let mut driver = JitDriver::<TypedRestoreState>::new(1);
-        driver.declare_schema(vec![("x", Type::Int)], vec![("y", Type::Int)]);
+        driver.declare_schema(green_schema, vec![("y", Type::Int)]);
         driver.ensure_descriptor_registered();
         let hash = key.get_uhash();
         let mut resume_asm = majit_jitcode::codewriter::assembler::Assembler::new();
@@ -18637,6 +18715,75 @@ mod tests {
             state.extract_live_values_into_calls.get(),
             0,
             "raw red path must not call extract_live_values_into"
+        );
+    }
+
+    /// A unique occupant with a compiled token is still entered only after
+    /// `comparekey`. `door_cell_tracing_comparekey_miss_is_occupied` is the
+    /// same hash-collision fixture at `door_cell`; this one is the generated
+    /// portal (`back_edge_portal_control`) so a hash hit cannot skip greens.
+    #[test]
+    fn back_edge_portal_control_comparekey_miss_does_not_enter_compiled() {
+        let _test_gil = crate::test_gil();
+        let key_hit = GreenKey::new(vec![1, 0]);
+        let key_miss = GreenKey::new(vec![2, 13080698639]);
+        let hash = key_hit.get_uhash();
+        assert_eq!(
+            hash,
+            key_miss.get_uhash(),
+            "fixture is a full-hash collision"
+        );
+        let (mut driver, compiled_hash, _key) =
+            compiled_loop_for_int_greens(key_hit.clone(), vec![("a", Type::Int), ("b", Type::Int)]);
+        assert_eq!(compiled_hash, hash);
+        let miss = (key_miss.values.as_slice(), key_miss.types.as_slice());
+        assert!(
+            matches!(
+                driver
+                    .attempt()
+                    .meta
+                    .warm_state_ref_for_driver(0)
+                    .expect("portal warmstate")
+                    .door_cell(hash, Some(miss)),
+                DoorCell::Occupied
+            ),
+            "comparekey miss with the same hash is Occupied, not Enter"
+        );
+        let compiled_entries = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted_entries = std::sync::Arc::clone(&compiled_entries);
+        driver.set_on_compiled_entry(move |_, _| {
+            counted_entries.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        });
+        let mut state = TypedRestoreState {
+            live_values: vec![4],
+            ..Default::default()
+        };
+        let mut pre_ran = false;
+        let outcome = driver.back_edge_portal_control(
+            hash,
+            &key_miss.values,
+            (GreenSlotInt, GreenSlotInt),
+            19,
+            &mut state,
+            &(),
+            || pre_ran = true,
+            None,
+        );
+        assert!(
+            !pre_ran,
+            "a comparekey miss must not reach compiled-entry pre_run"
+        );
+        assert_eq!(
+            compiled_entries.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "a comparekey miss must not enter compiled code"
+        );
+        assert!(
+            !matches!(
+                outcome,
+                Some(PortalControl::Legacy(PortalResume::DoneWithThisFrame(_)))
+            ),
+            "a comparekey miss must not finish through compiled code"
         );
     }
 
