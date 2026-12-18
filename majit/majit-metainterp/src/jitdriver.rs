@@ -8252,9 +8252,9 @@ impl<S: JitState> JitDriver<S> {
             // virtualizable driver or a live recording context take the
             // typed path below.
             // Tracing: `recording_attempt_ptr` is null-tolerant (no
-            // `ensure_attempt` allocation). vinfo stays
-            // `MetaInterp::virtualizable_info` — when `tracing` is None the
-            // idle attempt has `active_jitdriver_sd` cleared, so
+            // `ensure_attempt` allocation). The idle attempt and `meta_shared`
+            // resolve the same slot (both have no elected driver), so ask
+            // `meta_shared` without resolving the attempt.
             // `resolve_active_jitdriver_sd_with_vinfo` scans for the first
             // slot with vinfo. `jitdriver_sd(self.index())` is this portal
             // only (`dispatch_handle_fail_control`). A novable driver with a
@@ -8263,7 +8263,7 @@ impl<S: JitState> JitDriver<S> {
             // over `jitdriver_sd.virtualizable_info`.
             if direct_live_values.is_none()
                 && self.recording_attempt_ptr().is_null()
-                && self.attempt().meta.virtualizable_info().is_none()
+                && self.meta_shared.virtualizable_info_ptr().is_null()
             {
                 let mut scratch = self.take_entry_scratch_raw();
                 if state.fill_entry_raw_reds(&mut scratch.raw)
