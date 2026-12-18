@@ -23113,6 +23113,10 @@ impl MetaInterpStaticData {
     pub fn jitdriver_sd(&self, idx: usize) -> Option<crate::jitdriver::JitDriverStaticData> {
         self.with_jitdriver_sd(idx, |jd| jd.clone())
     }
+    /// GilCell borrow ends before return; `f` must not run Python, release the GIL, or re-enter the JIT.
+    pub fn with_liveness_info<R>(&self, f: impl FnOnce(&SharedLiveness) -> R) -> R {
+        f(unsafe { &*self.liveness_info.get() })
+    }
     /// GilCell borrow ends before return; the caller must not run Python, release the GIL, or re-enter the JIT while using the copy.
     pub fn liveness_info(&self) -> SharedLiveness {
         let published = unsafe { &*self.liveness_info.get() };
