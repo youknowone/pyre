@@ -23097,6 +23097,24 @@ impl MetaInterpStaticData {
     /// GilCell borrow ends before return; this method must not run Python, release the GIL, or re-enter the JIT.
     pub fn remove_executing_token(&self, token: &Arc<JitCellToken>) {
         let tokens = unsafe { &mut *self.executing_tokens.get() };
+        // `warmstate.py execute_assembler`: `loop_token` is a stack local, so
+        // removal is stack-ordered; the innermost entry is the last one.
+        if tokens
+            .last()
+            .is_some_and(|t| std::ptr::eq(*t, Arc::as_ptr(token)))
+        {
+            tokens.pop();
+            return;
+        }
+        Self::remove_executing_token_slow(tokens, token);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn remove_executing_token_slow(
+        tokens: &mut Vec<*const JitCellToken>,
+        token: &Arc<JitCellToken>,
+    ) {
         let pos = tokens
             .iter()
             .rposition(|t| std::ptr::eq(*t, Arc::as_ptr(token)))
