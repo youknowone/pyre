@@ -1805,6 +1805,18 @@ fn adt_map_type_args(
         .unwrap_or_default()
 }
 
+/// `generics.trait_refs` of an `Adt` map (`type_decl_ref_generics`).
+fn adt_map_trait_refs(
+    adt: &serde_json::Map<String, serde_json::Value>,
+    llbc: &Llbc,
+) -> Vec<serde_json::Value> {
+    type_decl_ref_generics(adt, llbc)
+        .and_then(|g| g.get("trait_refs"))
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+}
+
 /// Whether a rendered payload type is an unboxed scalar rather than a
 /// one-GC-word heap reference.  The textual descr path resolves a scalar's
 /// bank/width from the row type string via `type_flag_from_str`
@@ -3508,6 +3520,7 @@ struct ForeignStructInst {
     suffix: String,
     args: Vec<String>,
     subst: Vec<serde_json::Value>,
+    trait_refs: Vec<serde_json::Value>,
 }
 
 fn foreign_generic_adt_node(
@@ -3550,7 +3563,10 @@ fn consider_foreign_struct_adt(
     adt: &(u64, serde_json::Map<String, serde_json::Value>),
     llbc: &Llbc,
     tombstoned: &std::collections::HashSet<String>,
-    found: &mut std::collections::BTreeMap<(u64, String, Vec<String>), Vec<serde_json::Value>>,
+    found: &mut std::collections::BTreeMap<
+        (u64, String, Vec<String>),
+        (Vec<serde_json::Value>, Vec<serde_json::Value>),
+    >,
 ) {
     let (def_id, adt) = adt;
     let Some(td) = llbc.type_by_id(*def_id) else {
@@ -3570,7 +3586,9 @@ fn consider_foreign_struct_adt(
         return;
     }
     let subst = adt_map_type_args(adt, llbc);
-    found.entry((*def_id, suffix, args)).or_insert(subst);
+    found
+        .entry((*def_id, suffix, args))
+        .or_insert((subst, adt_map_trait_refs(adt, llbc)));
 }
 
 fn collect_foreign_generic_adt_nodes_compute(
@@ -3665,12 +3683,15 @@ fn collect_foreign_generic_struct_instantiations(
     }
     found
         .into_iter()
-        .map(|((def_id, suffix, args), subst)| ForeignStructInst {
-            def_id,
-            suffix,
-            args,
-            subst,
-        })
+        .map(
+            |((def_id, suffix, args), (subst, trait_refs))| ForeignStructInst {
+                def_id,
+                suffix,
+                args,
+                subst,
+                trait_refs,
+            },
+        )
         .collect()
 }
 
@@ -3886,6 +3907,7 @@ pub(in crate::front::mir) fn register_foreign_generic_struct_instantiation_rows(
             fields,
             &inst.args,
             &inst.subst,
+            &inst.trait_refs,
             llbc,
             gc_struct_ids,
             raw_alloc_flavor_structs,
@@ -7752,6 +7774,7 @@ fn register_alias_instantiation_layouts(
             fields,
             &args,
             &subst,
+            &adt_map_trait_refs(adt, llbc),
             llbc,
             gc_struct_ids,
             raw_alloc_flavor_structs,
@@ -7873,7 +7896,9 @@ fn publish_alias_spelling_keys(
 
 /// Field rows of one alias monomorphization: template field names with
 /// this instance's type arguments substituted into type-variable
-/// positions (`substitute_field_type`). Pair-slice fields split into
+/// positions (`substitute_field_type`). Use-site trait refs are
+/// substituted into clause-bound projections first, as
+/// `instantiated_field_size_align` does. Pair-slice fields split into
 /// pointer and length words the same way the defining TypeDecl does.
 /// A declared `&[T]` is tested after substitution (`views.rs`
 /// `pair_field_parts` / `tyref_pair_field_kind`): `T = u64` is a word
@@ -7882,6 +7907,7 @@ fn alias_instance_field_rows(
     fields: &[majit_charon_reader::ullbc::FieldDecl],
     args: &[String],
     subst: &[serde_json::Value],
+    trait_refs: &[serde_json::Value],
     llbc: &Llbc,
     gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
     raw_alloc_flavor_structs: &std::collections::HashSet<String>,
@@ -7903,11 +7929,16 @@ fn alias_instance_field_rows(
             if let Some(rows) = tagged_raw_option_field_rows(i, f, &fname, &f.ty, llbc) {
                 return rows;
             }
+            let ty = if trait_refs.is_empty() {
+                f.ty.clone()
+            } else {
+                crate::front::clause_spec::subst_tyref_clauses(&f.ty, llbc, trait_refs)
+            };
             vec![field_row_from_decl(
                 i,
                 f,
                 substitute_field_type(
-                    &f.ty,
+                    &ty,
                     args,
                     subst,
                     llbc,
