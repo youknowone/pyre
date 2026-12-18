@@ -196,6 +196,29 @@ fn harvest_named_const_folds_included_foreign_literal() {
 }
 
 #[test]
+fn harvest_named_const_folds_drops_ambiguous_normalized_path() {
+    let path = ["fixture", "shared", "CONST"];
+    let llbc = const_artifact(
+        "fixture",
+        serde_json::json!([
+            null,
+            init_fun(1, &path, literal_init_body("1")),
+            init_fun(2, &path, literal_init_body("2")),
+        ]),
+        serde_json::json!([
+            null,
+            named_const_global(1, &path, "pub const CONST: u32 = 1;", true, "NamedConst", 1),
+            named_const_global(2, &path, "pub const CONST: u32 = 2;", true, "NamedConst", 2),
+        ]),
+    );
+    let harvested = super::harvest_named_const_folds(&llbc);
+    assert!(
+        !harvested.contains_key("fixture::shared::CONST"),
+        "distinct values under one name_path must not harvest: {harvested:?}"
+    );
+}
+
+#[test]
 fn const_eval_overflow_intrinsic_folds_mul_with_overflow() {
     let llbc = const_artifact(
         "core",
