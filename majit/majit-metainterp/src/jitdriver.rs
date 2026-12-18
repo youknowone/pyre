@@ -2056,6 +2056,9 @@ struct PortalEntryCaptures {
     /// `confirm_enter_jit`; a hook installed after `register_descriptor`
     /// stays visible because this is another handle to the WarmEnterState cell.
     confirm_enter_jit_ptr: std::rc::Rc<std::cell::Cell<Option<fn(&[Value]) -> bool>>>,
+    /// `jitdriver_sd.virtualizable_info` captured by `make_entry_point`.
+    /// Owned by the driver slot or descriptor `Arc`; null when none.
+    vinfo: *const VirtualizableInfo,
     /// `jitdriver_sd.index` — `isinstance(cell, JitCell)` operand.
     jd_index: usize,
 }
@@ -3057,7 +3060,7 @@ impl<S: JitState> JitDriver<S> {
         // `jitdriver_sd.warmstate`. `MetaInterp::new` already ran
         // `ensure_default_driver_sd`, so slot 0 is this unregistered driver.
         let confirm_enter_jit_ptr = Self::capture_confirm_enter_jit_ptr(&meta, 0);
-        JitDriver {
+        let mut driver = JitDriver {
             meta_shared: Box::new(meta),
             live_attempts: Box::new(majit_gc::rgil::GilCell::new(std::ptr::null_mut())),
             descriptor: None,
@@ -3075,6 +3078,7 @@ impl<S: JitState> JitDriver<S> {
             state_field_layout: crate::blackhole::StateFieldLayout::default(),
             portal_entry: PortalEntryCaptures {
                 confirm_enter_jit_ptr,
+                vinfo: std::ptr::null(),
                 jd_index: 0,
             },
             entry_scratch: Some(Box::default()),
@@ -3086,7 +3090,9 @@ impl<S: JitState> JitDriver<S> {
             shared_asm: std::sync::Arc::new(parking_lot::Mutex::new(
                 majit_jitcode::codewriter::assembler::Assembler::new(),
             )),
-        }
+        };
+        driver.recapture_portal_vinfo();
+        driver
     }
 
     /// Borrow the driver-shared `Assembler` mutex
@@ -3442,6 +3448,7 @@ impl<S: JitState> JitDriver<S> {
         }
         self.descriptor = Some(JitDriverStaticData::new(greens, reds));
         self.descriptor_cache = None;
+        self.recapture_portal_vinfo();
     }
 
     /// [`Self::declare_schema`] variant whose green list carries the
@@ -3462,6 +3469,7 @@ impl<S: JitState> JitDriver<S> {
         }
         self.descriptor = Some(JitDriverStaticData::with_green_types(greens, reds));
         self.descriptor_cache = None;
+        self.recapture_portal_vinfo();
     }
 
     /// Identity reds the lowerer lists on `jit_merge_point` after the
@@ -3520,6 +3528,7 @@ impl<S: JitState> JitDriver<S> {
                 registered.index_of_virtualizable = contract.index_of_virtualizable as i32;
             });
         }
+        self.recapture_portal_vinfo();
     }
 
     /// Declare `contract` if — and only if — this driver's virtualizable is one
@@ -3599,6 +3608,7 @@ impl<S: JitState> JitDriver<S> {
         // descr.  Later macro-emitted `ensure_descriptor_registered`
         // calls are idempotent because the descriptor now has an index.
         driver.ensure_descriptor_registered();
+        driver.recapture_portal_vinfo();
         driver
     }
 
@@ -3665,6 +3675,16 @@ impl<S: JitState> JitDriver<S> {
             .unwrap_or_else(|| std::rc::Rc::new(std::cell::Cell::new(None)))
     }
 
+    /// `warmstate.py make_entry_point` captures `vinfo = jitdriver_sd.virtualizable_info`.
+    fn recapture_portal_vinfo(&mut self) {
+        self.portal_entry.vinfo = self.this_driver_virtualizable_info_ptr();
+    }
+
+    fn this_driver_virtualizable_info_ptr(&self) -> *const VirtualizableInfo {
+        self.this_driver_virtualizable_info()
+            .map_or(std::ptr::null(), |v| v as *const _)
+    }
+
     /// Register `jd` with the embedded `MetaInterpStaticData` and stamp the
     /// returned index onto `self.descriptor`. Mirrors RPython's
     /// `CallControl.__init__` (`call.py`) where `jd.index = idx` is
@@ -3714,6 +3734,7 @@ impl<S: JitState> JitDriver<S> {
         self.portal_entry.confirm_enter_jit_ptr =
             Self::capture_confirm_enter_jit_ptr(&self.attempt().meta, idx);
         self.portal_entry.jd_index = idx;
+        self.recapture_portal_vinfo();
         idx
     }
 
@@ -3834,6 +3855,7 @@ impl<S: JitState> JitDriver<S> {
             self.meta_shared
                 .jitdriver_sd_mut(idx, |d| d.stack_resident_reds = value);
         }
+        self.recapture_portal_vinfo();
     }
 
     /// Whether this driver opted in to stack-resident reds.
@@ -8320,19 +8342,20 @@ impl<S: JitState> JitDriver<S> {
             // declines, an unpatched token, LABEL-ordered values, a
             // virtualizable driver or a live recording context take the
             // typed path below.
-            // Tracing: `recording_attempt_ptr` is null-tolerant (no
-            // `ensure_attempt` allocation). The idle attempt and `meta_shared`
-            // resolve the same slot (both have no elected driver), so ask
-            // `meta_shared` without resolving the attempt.
-            // `resolve_active_jitdriver_sd_with_vinfo` scans for the first
-            // slot with vinfo. `jitdriver_sd(self.index())` is this portal
-            // only (`dispatch_handle_fail_control`). A novable driver with a
-            // vable sibling (`unpackiterable_driver`) then disagrees, so the
-            // gate keeps the scan. Upstream `maybe_compile_and_run` closes
-            // over `jitdriver_sd.virtualizable_info`.
+            // Tracing: `recording_attempt_ptr` is null-tolerant (no `ensure_attempt`).
+            // `portal_entry.vinfo` is `jitdriver_sd.virtualizable_info` captured by
+            // `warmstate.py make_entry_point`. Typed arm, novable D, no recording at
+            // the gate: save is `SavedVablePtr::absent()`; `sync_before` is a no-write
+            // true; extend appends nothing vable-related; Ok restore of absent no-ops
+            // unless a trace began in the run; then it would wipe a recording root that
+            // `sync_before` never retargeted, so the raw arm is the correct one.
+            debug_assert_eq!(
+                self.portal_entry.vinfo,
+                self.this_driver_virtualizable_info_ptr(),
+            );
             if direct_live_values.is_none()
                 && self.recording_attempt_ptr().is_null()
-                && self.meta_shared.virtualizable_info_ptr().is_null()
+                && self.portal_entry.vinfo.is_null()
             {
                 let mut scratch = self.take_entry_scratch_raw();
                 if state.fill_entry_raw_reds(&mut scratch.raw)
@@ -11341,6 +11364,7 @@ impl<S: JitState> JitDriver<S> {
         // template has none elected and assigns every slot.
         self.meta_current_or_shared_mut()
             .set_virtualizable_info(info);
+        self.recapture_portal_vinfo();
     }
 
     /// Set the compilation threshold.
@@ -19541,10 +19565,7 @@ mod tests {
             8,
             majit_ir::descr::make_array_descr(8, 8, Type::Int),
         );
-        driver
-            .attempt_mut()
-            .meta
-            .set_virtualizable_info(info.finalize_arc(majit_ir::descr::make_size_descr(16)));
+        driver.set_virtualizable_info(info.finalize_arc(majit_ir::descr::make_size_descr(16)));
         driver
     }
 
