@@ -1938,7 +1938,7 @@ impl BlackholeInterpreter {
     ///
     /// Pooled interpreters are registered for the Box lifetime
     /// (`BlackholeInterpBuilder.acquire_interp`).
-    /// `seed_deopt_vinfo_ptr` still stamps a no-token state-field
+    /// Guard-failure deopt still stamps a no-token state-field
     /// `VirtualizableInfo` on every regex frame, and the vable register
     /// scan below then walks the whole chain on every `run()` — O(frames²)
     /// `gc_owns_object` probes per character, against a vtype that is
@@ -1952,8 +1952,8 @@ impl BlackholeInterpreter {
             }
             if !f.virtualizable_info.is_null() {
                 // SAFETY: `virtualizable_info` is the process-owned
-                // `VirtualizableInfo` `seed_deopt_vinfo_ptr` / the
-                // portal stamped; it outlives the drive.
+                // `VirtualizableInfo` stamped at guard-failure deopt or
+                // by the portal; it outlives the drive.
                 let vinfo = unsafe { &*f.virtualizable_info };
                 if vinfo.has_vable_token() {
                     return true;

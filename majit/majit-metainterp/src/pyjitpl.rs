@@ -6216,6 +6216,23 @@ impl<M: Clone> MetaInterp<M> {
             })
     }
 
+    /// [`Self::virtualizable_info`] without the `Arc` clone: the
+    /// `VirtualizableInfo` stays owned by the driver's
+    /// `JitDriverStaticData.virtualizable_info` in `staticdata`.
+    /// Null when the resolved driver has none.
+    #[inline]
+    pub(crate) fn virtualizable_info_ptr(&self) -> *const VirtualizableInfo {
+        self.resolve_active_jitdriver_sd_with_vinfo()
+            .and_then(|idx| {
+                self.staticdata
+                    .with_jitdriver_sd(idx, |jd| {
+                        jd.virtualizable_info.as_ref().map(std::sync::Arc::as_ptr)
+                    })
+                    .flatten()
+            })
+            .unwrap_or(std::ptr::null())
+    }
+
     /// pyjitpl.py `self.jitdriver_sd = jitdriver_sd` parity —
     /// pick the slot inside `staticdata.jitdrivers_sd` that owns the
     /// next trace.

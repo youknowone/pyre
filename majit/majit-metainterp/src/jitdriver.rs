@@ -214,22 +214,6 @@ fn build_bh_jitdrivers_sd(
     })
 }
 
-/// Pick the `bh.virtualizable_info` pointer to seed at a guard-failure deopt, or
-/// null to leave it unset. A non-null vinfo lets the blackhole run a mid-body
-/// vable op (`getfield_vable_*`, or the `int_*_jump_if_ovf` overflow guard on
-/// a `[int; virt]` state field). `blackhole.py` `clear_vable_token` is a no-op
-/// while the token word is zero, and forces the frame when a compiled loop
-/// left one, which is what a deopt of that loop has to do before it reads
-/// the fields.
-fn seed_deopt_vinfo_ptr(
-    vinfo: Option<&std::sync::Arc<crate::virtualizable::VirtualizableInfo>>,
-) -> *const crate::virtualizable::VirtualizableInfo {
-    match vinfo {
-        Some(info) => std::sync::Arc::as_ptr(info),
-        None => std::ptr::null(),
-    }
-}
-
 /// Resume-stream virtualizable identity (`resume.py consume_vable_info`
 /// `virtualizable = self.next_ref()`), before `VrefVableBoxes` exists.
 ///
@@ -4078,7 +4062,7 @@ impl<S: JitState> JitDriver<S> {
     /// live on the trace-ctx shadow during the walk, and the chain's
     /// `getarrayitem_vable_*` read the real object), and the virtualizable
     /// identity seeded into its own slot plus handed to the chain alongside the
-    /// vinfo pointer `seed_deopt_vinfo_ptr` allows.
+    /// vinfo pointer a guard-failure deopt seeds.
     ///
     /// A generated plain `[int]` is ptr then len identity slots. The abort
     /// conversion seeds those from `extract_live` (the same prefix the
@@ -4187,11 +4171,12 @@ impl<S: JitState> JitDriver<S> {
             state.writeback_virt_array_state_fields_from_values(&bits);
             self.attempt_mut().meta.single_pass_virt_array_values = None;
         }
-        // Guard-failure resume still uses `seed_deopt_vinfo_ptr` (null for a
-        // heap virtualizable). This drive re-executes the aborted opcode,
-        // including vable ops inside an inlined callee. Upstream reads that
-        // handle from `fielddescr.get_vinfo()` (`blackhole.py`
-        // `bhimpl_getfield_vable_*`), which every interpreter can see.
+        // Guard-failure resume still seeds `bh.virtualizable_info` from the
+        // driver's vinfo (null when the driver has none). This drive
+        // re-executes the aborted opcode, including vable ops inside an
+        // inlined callee. Upstream reads that handle from
+        // `fielddescr.get_vinfo()` (`blackhole.py` `bhimpl_getfield_vable_*`),
+        // which every interpreter can see.
         // pyre keeps it on the interpreter, so the chain — and any child
         // `interpret_unresolved_inline_call` clones from it — must carry the
         // driver's `virtualizable_info` rather than the null resume seed.
@@ -9515,8 +9500,15 @@ impl<S: JitState> JitDriver<S> {
         let fallback_alloc = crate::resume::NullAllocator;
         let allocator: &dyn crate::resume::BlackholeAllocator =
             allocator_opt.unwrap_or(&fallback_alloc);
-        let vinfo = unsafe { &mut *attempt }.meta.virtualizable_info();
-        let seed_vinfo_ptr = seed_deopt_vinfo_ptr(vinfo.as_ref());
+        // Seed `bh.virtualizable_info` at a guard-failure deopt from the
+        // driver's `JitDriverStaticData.virtualizable_info` (null when the
+        // resolved driver has none). A non-null vinfo lets the blackhole run
+        // a mid-body vable op (`getfield_vable_*`, or the `int_*_jump_if_ovf`
+        // overflow guard on a `[int; virt]` state field). `blackhole.py`
+        // `clear_vable_token` is a no-op while the token word is zero, and
+        // forces the frame when a compiled loop left one, which is what a
+        // deopt of that loop has to do before it reads the fields.
+        let seed_vinfo_ptr = unsafe { &*attempt }.meta.virtualizable_info_ptr();
         let (mut bh, vable_ptr) = {
             let attempt = unsafe { &mut *attempt };
             #[cfg(debug_assertions)]
@@ -9560,9 +9552,11 @@ impl<S: JitState> JitDriver<S> {
                 rd_virtuals_slice,
                 Some(rd_pendingfields),
                 Some(vrefinfo as &dyn crate::resume::VRefInfo),
-                vinfo
-                    .as_ref()
-                    .map(|a| a.as_ref() as &dyn crate::resume::VirtualizableInfo),
+                // SAFETY: `seed_vinfo_ptr` is the driver's
+                // `JitDriverStaticData.virtualizable_info` payload; it
+                // outlives every guard failure.
+                unsafe { seed_vinfo_ptr.as_ref() }
+                    .map(|v| v as &dyn crate::resume::VirtualizableInfo),
                 None,
                 all_virtuals,
                 allocator,
@@ -14675,39 +14669,6 @@ mod tests {
             ),
             "typed force_start_tracing must start tracing at key={:#x}",
             key.get_uhash()
-        );
-    }
-
-    // `seed_deopt_vinfo_ptr` decides which guard-failure deopts hand the blackhole
-    // a non-null `bh.virtualizable_info`. A state-field machine (no `vable_token`)
-    // must be seeded so a mid-body vable-array op — the `int_*_jump_if_ovf` overflow
-    // guard on a `[int; virt]` field — resolves its vinfo during resume instead of
-    // panicking. A real heap virtualizable (e.g. PyFrame) keeps the prior
-    // seeded too, so a later `getfield_vable_*` in that resume can run.
-    #[test]
-    fn seed_deopt_vinfo_ptr_seeds_state_field_and_skips_heap_virtualizable() {
-        let _test_gil = crate::test_gil();
-        use crate::virtualizable::VirtualizableInfo;
-
-        // no vable_token → seed the reconstructed vinfo pointer (always, since
-        // its `bh_clear_vable_token` is inert and cannot corrupt the state struct).
-        let state_field = std::sync::Arc::new(VirtualizableInfo::without_vable_token());
-        assert_eq!(
-            seed_deopt_vinfo_ptr(Some(&state_field)),
-            std::sync::Arc::as_ptr(&state_field),
-            "a state-field machine with no vable_token must seed a non-null vinfo",
-        );
-
-        // No vinfo available → null.
-        assert!(seed_deopt_vinfo_ptr(None).is_null());
-
-        // A heap virtualizable is seeded too: a guard that fails before a
-        // later `getfield_vable_*` otherwise resumes with a null vinfo.
-        let heap_vable = std::sync::Arc::new(VirtualizableInfo::new(8));
-        assert_eq!(
-            seed_deopt_vinfo_ptr(Some(&heap_vable)),
-            std::sync::Arc::as_ptr(&heap_vable),
-            "a heap virtualizable deopt must seed vinfo so getfield_vable can run",
         );
     }
 
