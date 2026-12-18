@@ -17856,6 +17856,16 @@ fn num_impl_method_leaf_skips_inherent_identity() {
         ])),
         Some("from_le_bytes")
     );
+    assert_eq!(
+        crate::front::mir::num_impl_method_leaf(&owned(&[
+            "convert",
+            "num",
+            "<Impl>",
+            "<impl core::convert::TryFrom<isize,usize>>",
+            "try_from"
+        ])),
+        Some("try_from")
+    );
 }
 
 #[test]

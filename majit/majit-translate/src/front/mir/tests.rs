@@ -70263,6 +70263,187 @@ fn sre_try_from_primitive_err_payload_keeps_specialized_error_class() {
     }
 }
 
+/// `Optioned::none` calls `Noned::get_none`; the `usize` impl is extracted
+/// with a body so lifting `Optioned::none__spec_usize_*` can register it.
+#[test]
+fn optional_noned_get_none_usize_has_body() {
+    let Some(llbc) = crate::test_support::load_ullbc_if_present(
+        crate::runtime_names::artifacts::INTERPRETER_ULLBC,
+    ) else {
+        return;
+    };
+    let matching: Vec<_> = llbc
+        .iter_fun_decls()
+        .filter(|fd| fd.item_meta.name_path_str().contains("get_none"))
+        .map(|fd| {
+            (
+                fd.item_meta.name_path_str(),
+                super::tyref_to_ast_string(&fd.signature.output, llbc),
+                fd.has_unstructured_body(),
+            )
+        })
+        .collect();
+    assert!(
+        matching.iter().any(|(name, output, has_body)| {
+            name.ends_with("get_none") && *output == "usize" && *has_body
+        }),
+        "no unstructured get_none body for usize; matching={matching:?}"
+    );
+}
+
+/// Integer `TryFrom` impls live in `core::convert::num`; `impl TryFrom<u32>
+/// for u8` is extracted with a body so lifting `lower_ascii` can register it.
+#[test]
+fn core_convert_num_try_from_u32_for_u8_has_body() {
+    let Some(llbc) = crate::test_support::load_ullbc_if_present(
+        crate::runtime_names::artifacts::INTERPRETER_ULLBC,
+    ) else {
+        return;
+    };
+    let matching: Vec<_> = llbc
+        .iter_fun_decls()
+        .filter(|fd| {
+            let name = fd.item_meta.name_path_str();
+            name.contains("convert::num") && name.ends_with("try_from")
+        })
+        .map(|fd| {
+            let input = fd
+                .signature
+                .inputs
+                .first()
+                .map(|ty| super::tyref_to_ast_string(ty, llbc))
+                .unwrap_or_default();
+            (
+                fd.item_meta.name_path_str(),
+                input,
+                super::tyref_to_ast_string(&fd.signature.output, llbc),
+                fd.has_unstructured_body(),
+            )
+        })
+        .collect();
+    assert!(
+        matching.iter().any(|(name, input, output, has_body)| {
+            name.ends_with("try_from")
+                && input == "u32"
+                && output.contains("u8")
+                && output.contains("Result")
+                && *has_body
+        }),
+        "no unstructured convert::num try_from body for Result<u8,...>; matching={matching:?}"
+    );
+}
+
+/// `impl TryFrom<u32> for char` lives in `core::char::convert`; the body
+/// calls `char_try_from_u32` so lifting Utf8Drive can register it.
+#[test]
+fn core_char_try_from_u32_has_body() {
+    let Some(llbc) = crate::test_support::load_ullbc_if_present(
+        crate::runtime_names::artifacts::INTERPRETER_ULLBC,
+    ) else {
+        return;
+    };
+    let matching: Vec<_> = llbc
+        .iter_fun_decls()
+        .filter(|fd| {
+            let name = fd.item_meta.name_path_str();
+            name.contains("char::convert") && name.ends_with("try_from")
+        })
+        .map(|fd| {
+            (
+                fd.item_meta.name_path_str(),
+                super::tyref_to_ast_string(&fd.signature.output, llbc),
+                fd.has_unstructured_body(),
+            )
+        })
+        .collect();
+    assert!(
+        matching
+            .iter()
+            .any(|(name, output, has_body)| name.ends_with("try_from")
+                && output.contains("char")
+                && *has_body),
+        "no unstructured char::convert try_from body; matching={matching:?}"
+    );
+}
+
+/// `core::usize::MAX` is the deprecated module constant
+/// `core::legacy_int_modules::usize::MAX`; `optional` `Noned::get_none`
+/// for usize returns it, so the initializer FunDecl must be unstructured.
+#[test]
+fn core_legacy_usize_max_has_initializer() {
+    let Some(llbc) = crate::test_support::load_ullbc_if_present(
+        crate::runtime_names::artifacts::INTERPRETER_ULLBC,
+    ) else {
+        return;
+    };
+    let matching: Vec<_> = llbc
+        .iter_global_decls()
+        .filter(|gd| gd.item_meta.name_path_str() == "core::legacy_int_modules::usize::MAX")
+        .map(|gd| {
+            let has_body = crate::front::llbc_hints::marker_init_fun_id(gd)
+                .and_then(|id| llbc.fn_by_id(id))
+                .is_some_and(|fd| fd.has_unstructured_body());
+            (
+                gd.item_meta.name_path_str(),
+                gd.global_kind_str().unwrap_or("").to_string(),
+                has_body,
+            )
+        })
+        .collect();
+    assert!(
+        matching
+            .iter()
+            .any(|(_, kind, has_body)| kind == "NamedConst" && *has_body),
+        "no unstructured initializer for core::legacy_int_modules::usize::MAX; matching={matching:?}"
+    );
+}
+
+/// `rustpython_sre_engine::string::is_space` calls the crate-root
+/// `rustpython_wtf8::is_py_ascii_whitespace`; the FunDecl must be
+/// unstructured so lifting `is_space` can register it.
+#[test]
+fn rustpython_wtf8_is_py_ascii_whitespace_has_body() {
+    let Some(llbc) = crate::test_support::load_ullbc_if_present(
+        crate::runtime_names::artifacts::INTERPRETER_ULLBC,
+    ) else {
+        return;
+    };
+    let matching: Vec<_> = llbc
+        .iter_fun_decls()
+        .filter(|fd| {
+            fd.item_meta
+                .name_path_str()
+                .contains("is_py_ascii_whitespace")
+        })
+        .map(|fd| (fd.item_meta.name_path_str(), fd.has_unstructured_body()))
+        .collect();
+    assert!(
+        matching
+            .iter()
+            .any(|(name, has_body)| name.ends_with("is_py_ascii_whitespace") && *has_body),
+        "no unstructured is_py_ascii_whitespace body; matching={matching:?}"
+    );
+}
+
+/// `rustpython_sre_engine::string::UNDERSCORE` is `'_' as u32`. Harvest
+/// folds the Char cast to the code point so lifting `is_word` does not
+/// residualize an unregistered nullary call.
+#[test]
+fn sre_string_underscore_named_const_harvests_to_95() {
+    let Some(llbc) = crate::test_support::load_ullbc_if_present(
+        crate::runtime_names::artifacts::INTERPRETER_ULLBC,
+    ) else {
+        return;
+    };
+    let harvested = crate::front::mir::consteval::harvest_named_const_folds(&llbc);
+    let got = harvested.get("rustpython_sre_engine::string::UNDERSCORE");
+    assert_eq!(
+        got,
+        Some(&Some(crate::model::OpKind::ConstUInt(95))),
+        "UNDERSCORE must harvest as u32 95, got {got:?}"
+    );
+}
+
 /// `TryFromPrimitiveError<SreOpcode>` field `number` is `Enum::Primitive`
 /// (`u32`); use-site trait refs substitute the clause-bound projection
 /// before the instance row is published (`instantiated_field_size_align`).

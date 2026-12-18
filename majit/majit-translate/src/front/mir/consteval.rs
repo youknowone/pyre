@@ -2223,7 +2223,7 @@ pub(in crate::front::mir) enum ConstLit {
 
 thread_local! {
     static NAMED_CONST_FOLDS: std::cell::RefCell<
-        std::collections::HashMap<String, OpKind>,
+        std::collections::HashMap<String, Option<OpKind>>,
     > = std::cell::RefCell::new(std::collections::HashMap::new());
     /// Crates whose folds the table already holds, so a repeat can be
     /// told from the next crate of the same invocation.
@@ -2233,12 +2233,14 @@ thread_local! {
 }
 
 pub(in crate::front::mir) struct NamedConstFoldsGuard {
-    pub(in crate::front::mir) previous: std::collections::HashMap<String, OpKind>,
+    pub(in crate::front::mir) previous: std::collections::HashMap<String, Option<OpKind>>,
     pub(in crate::front::mir) previous_crates: std::collections::HashSet<String>,
 }
 
 impl NamedConstFoldsGuard {
-    pub(in crate::front::mir) fn push(folds: std::collections::HashMap<String, OpKind>) -> Self {
+    pub(in crate::front::mir) fn push(
+        folds: std::collections::HashMap<String, Option<OpKind>>,
+    ) -> Self {
         let previous =
             NAMED_CONST_FOLDS.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), folds));
         let previous_crates =
@@ -2271,13 +2273,33 @@ impl Drop for NamedConstFoldsGuard {
 /// pipeline invocation the same way [`crate::local_crates`] is: thread-
 /// local because one translate run stays on one thread.
 pub(crate) fn push_named_const_folds(
-    folds: std::collections::HashMap<String, OpKind>,
+    folds: std::collections::HashMap<String, Option<OpKind>>,
 ) -> impl Drop {
     NamedConstFoldsGuard::push(folds)
 }
 
 pub(in crate::front::mir) fn named_const_fold_for_path(path: &str) -> Option<OpKind> {
-    NAMED_CONST_FOLDS.with(|slot| slot.borrow().get(path).cloned())
+    NAMED_CONST_FOLDS.with(|slot| slot.borrow().get(path).cloned().flatten())
+}
+
+/// Merge one harvested named-const entry into `table`.
+///
+/// An absent key is inserted as-is.  A present key becomes `None` when
+/// either side is already `None` or the two `Some` values differ.
+pub(in crate::front::mir) fn merge_named_const_fold_entry(
+    table: &mut std::collections::HashMap<String, Option<OpKind>>,
+    key: String,
+    value: Option<OpKind>,
+) {
+    match table.get(&key) {
+        None => {
+            table.insert(key, value);
+        }
+        Some(existing) if existing.is_none() || value.is_none() || *existing != value => {
+            table.insert(key, None);
+        }
+        Some(_) => {}
+    }
 }
 
 /// Add one crate's folds to the table, restarting it when `crate_name`
@@ -2290,7 +2312,7 @@ pub(in crate::front::mir) fn named_const_fold_for_path(path: &str) -> Option<OpK
 /// value harvested from unrelated input.
 pub(in crate::front::mir) fn merge_named_const_folds(
     crate_name: &str,
-    folds: std::collections::HashMap<String, OpKind>,
+    folds: std::collections::HashMap<String, Option<OpKind>>,
 ) {
     let restart = NAMED_CONST_CRATES.with(|slot| {
         let mut seen = slot.borrow_mut();
@@ -2306,7 +2328,9 @@ pub(in crate::front::mir) fn merge_named_const_folds(
         if restart {
             table.clear();
         }
-        table.extend(folds);
+        for (key, value) in folds {
+            merge_named_const_fold_entry(&mut table, key, value);
+        }
     });
 }
 
@@ -2318,22 +2342,51 @@ pub(in crate::front::mir) fn merge_named_const_folds(
 /// defining crate need not be extracted.  Values are the extraction
 /// host's, as the use-site fold in the same artifact already reads them
 /// (`libc::unix::bsd::apple::EAGAIN` is 35 on a darwin extraction).
-pub(crate) fn harvest_named_const_folds(llbc: &Llbc) -> std::collections::HashMap<String, OpKind> {
-    let mut out = std::collections::HashMap::new();
+/// A single declaration at a path is `Some(op)` when it folds and is
+/// omitted when it does not, so a lone opaque foreign decl cannot poison
+/// a value the defining crate's artefact may still supply.
+/// Distinct declarations sharing a normalized path (inherent `<Impl>`
+/// associated consts) keep `Some(op)` only when every decl folds to the
+/// same value, otherwise the key is `None`, as
+/// `harden_duplicate_leaf_metadata` withdraws a non-injective leaf; the
+/// use site then evaluates the exact declaration.
+/// A `None` entry poisons that path across artefacts so a later merge
+/// cannot keep another crate's folded value for an ambiguous name.
+pub(crate) fn harvest_named_const_folds(
+    llbc: &Llbc,
+) -> std::collections::HashMap<String, Option<OpKind>> {
+    let mut by_path: std::collections::HashMap<String, Vec<Option<OpKind>>> =
+        std::collections::HashMap::new();
     for gd in llbc.iter_global_decls() {
         if gd.global_kind_str() != Some("NamedConst") {
             continue;
         }
-        let Some(op) = fold_named_const_on_llbc(llbc, gd.def_id)
+        let op = fold_named_const_on_llbc(llbc, gd.def_id)
             .or_else(|| {
                 let init_id = crate::front::llbc_hints::marker_init_fun_id(gd)?;
                 const_eval_init_body(llbc, &llbc.fn_by_id(init_id)?.unstructured()?)
             })
-            .or_else(|| const_fn_int_array_op(llbc, gd.def_id))
-        else {
+            .or_else(|| const_fn_int_array_op(llbc, gd.def_id));
+        by_path
+            .entry(gd.item_meta.name_path())
+            .or_default()
+            .push(op);
+    }
+    let mut out = std::collections::HashMap::new();
+    for (key, folds) in by_path {
+        if folds.len() == 1 {
+            if let Some(op) = folds.into_iter().next().flatten() {
+                out.insert(key, Some(op));
+            }
             continue;
-        };
-        out.insert(gd.item_meta.name_path(), op);
+        }
+        let all_equal_folds =
+            folds.iter().all(Option::is_some) && folds.windows(2).all(|pair| pair[0] == pair[1]);
+        if all_equal_folds {
+            out.insert(key, folds.into_iter().next().flatten());
+        } else {
+            out.insert(key, None);
+        }
     }
     out
 }
@@ -3960,6 +4013,10 @@ pub(in crate::front::mir) fn primitive_size_align(
     Some(if want_align { align } else { size })
 }
 
+/// Decode a `ConstantExpr` literal into a [`ConstLit`].
+///
+/// A `char` literal decodes to its code point (`bookkeeper.py`
+/// `immutablevalue` of an integer after `ord`).
 pub(in crate::front::mir) fn decode_const_lit(
     llbc: &Llbc,
     value: &serde_json::Value,
@@ -3994,6 +4051,12 @@ pub(in crate::front::mir) fn decode_const_lit(
                 ConstLit::Float(value.to_bits())
             },
         );
+    }
+    if literal.get("Char").is_some() {
+        return match decode_literal(&literal) {
+            Ok(decoded @ DecodedConst::UniChar(_)) => const_lit_from_decoded(decoded),
+            _ => None,
+        };
     }
     if let Some(s) = literal.get("Str").and_then(serde_json::Value::as_str) {
         return Some(ConstLit::Str(s.to_string()));
