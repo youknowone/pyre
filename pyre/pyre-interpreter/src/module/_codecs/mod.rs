@@ -680,7 +680,10 @@ fn surrogateescape_errors(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::Py
 // phase and calls this function after registering `_codecs`.
 #[majit_macros::not_rpython]
 pub(crate) fn register_builtin_error_handlers() {
-    let _ = codec_state();
+    // `state = space.fromcache(CodecState)` once, ahead of the loop. The
+    // registry slot is re-read after each handler allocation: a plain load,
+    // so nothing collects between the read and the store.
+    let state = codec_state();
     let handlers: [(
         &str,
         fn(&[PyObjectRef]) -> Result<PyObjectRef, crate::PyError>,
@@ -698,7 +701,7 @@ pub(crate) fn register_builtin_error_handlers() {
         let w_handler = crate::make_builtin_function_with_arity(name, handler, 1);
         unsafe {
             pyre_object::dictmultiobject::w_dict_setitem_str(
-                codec_error_registry(),
+                state.codec_error_registry.load(Ordering::Acquire),
                 name,
                 w_handler,
             );
