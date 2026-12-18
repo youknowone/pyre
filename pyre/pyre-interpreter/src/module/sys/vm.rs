@@ -4629,13 +4629,7 @@ fn sys_addaudithook(args: &[pyre_object::PyObjectRef]) -> crate::PyResult {
     let hook_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(w_hook);
     if let Err(err) = audit("sys.addaudithook", &[]) {
-        // `error_is_exception` runs `isinstance` when the carrier holds an
-        // object. The handle returned to the caller is the slot word.
-        let mut err = err;
-        let err_slot = err.pin(&_roots);
-        let is_exception = error_is_exception(&err);
-        err.reload(&_roots, err_slot);
-        if !is_exception {
+        if !error_is_exception(&err) {
             return Err(err);
         }
         return Ok(w_none());
@@ -4663,8 +4657,9 @@ fn sys_addaudithook(args: &[pyre_object::PyObjectRef]) -> crate::PyResult {
     Ok(w_none())
 }
 
-/// `e.match(space, space.w_Exception)` for a `PyError` that may carry either an
-/// interpreter-level kind or a materialised exception object.
+/// `e.match(space, space.w_Exception)` (`error.py OperationError.match`): the
+/// class word answers, so an error that was not normalized to an instance yet
+/// still matches by its class.
 ///
 /// The C-level `PySys_AddAuditHook` reads a refusal as `RuntimeError`, but the
 /// `sys.addaudithook` a Python caller reaches widens it to `Exception`
@@ -4673,24 +4668,13 @@ fn sys_addaudithook(args: &[pyre_object::PyObjectRef]) -> crate::PyResult {
 /// `BaseException` outside `Exception` — `KeyboardInterrupt`, bare
 /// `BaseException` — comes back out.
 fn error_is_exception(err: &crate::PyError) -> bool {
-    // A hook raises a real exception object, so the class test is the live one;
-    // the interpreter-level kind is the fallback for an error that never
-    // materialised an object.
+    let w_type = err.resolved_w_type();
     let w_exception = pyre_object::interp_exceptions::lookup_exc_class_for_kind(
         pyre_object::interp_exceptions::ExcKind::Exception,
     );
-    if !err.exc_object.is_null() && !w_exception.is_null() {
-        let _roots = pyre_object::gc_roots::push_roots();
-        let exc_object = pyre_object::gc_roots::pin_root(err.exc_object);
-        let w_exception = pyre_object::gc_roots::pin_root(w_exception);
-        return crate::baseobjspace::isinstance(exc_object, w_exception).unwrap_or(false);
-    }
-    // `exc_kind_matches(kind, "Exception")` spelled over `PyErrorKind`: every
-    // variant descends from `Exception` except the two `BaseException` ones.
-    !matches!(
-        err.kind,
-        crate::PyErrorKind::GeneratorExit | crate::PyErrorKind::SystemExit
-    )
+    !w_type.is_null()
+        && !w_exception.is_null()
+        && unsafe { crate::baseobjspace::exception_issubclass_w(w_type, w_exception) }
 }
 
 /// `sysmodule.c sys._clear_type_descriptors`: remove the instance-dict and weakref
