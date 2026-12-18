@@ -70366,6 +70366,38 @@ fn core_char_try_from_u32_has_body() {
     );
 }
 
+/// `core::usize::MAX` is the deprecated module constant
+/// `core::legacy_int_modules::usize::MAX`; `optional` `Noned::get_none`
+/// for usize returns it, so the initializer FunDecl must be unstructured.
+#[test]
+fn core_legacy_usize_max_has_initializer() {
+    let Some(llbc) = crate::test_support::load_ullbc_if_present(
+        crate::runtime_names::artifacts::INTERPRETER_ULLBC,
+    ) else {
+        return;
+    };
+    let matching: Vec<_> = llbc
+        .iter_global_decls()
+        .filter(|gd| gd.item_meta.name_path_str() == "core::legacy_int_modules::usize::MAX")
+        .map(|gd| {
+            let has_body = crate::front::llbc_hints::marker_init_fun_id(gd)
+                .and_then(|id| llbc.fn_by_id(id))
+                .is_some_and(|fd| fd.has_unstructured_body());
+            (
+                gd.item_meta.name_path_str(),
+                gd.global_kind_str().unwrap_or("").to_string(),
+                has_body,
+            )
+        })
+        .collect();
+    assert!(
+        matching
+            .iter()
+            .any(|(_, kind, has_body)| kind == "NamedConst" && *has_body),
+        "no unstructured initializer for core::legacy_int_modules::usize::MAX; matching={matching:?}"
+    );
+}
+
 /// `TryFromPrimitiveError<SreOpcode>` field `number` is `Enum::Primitive`
 /// (`u32`); use-site trait refs substitute the clause-bound projection
 /// before the instance row is published (`instantiated_field_size_align`).

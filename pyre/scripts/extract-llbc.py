@@ -278,6 +278,12 @@ CHARON_CORE_INCLUDE = [
     # names a struct with its field rather than an opaque ADT.
     "--include",
     "core::num::error::TryFromIntError",
+    # Legacy integer module constants (`core::usize::MAX`); the `optional`
+    # crate's `Noned::get_none` for usize returns `std::usize::MAX`. The
+    # initializer reads the inherent `<int>::MAX`, which stays opaque and
+    # folds by the global's declared type (`const_eval_core_num_associated_const`).
+    "--include",
+    "core::legacy_int_modules::_::MAX",
 ]
 CHARON_ARGS = [
     "--hide-marker-traits",

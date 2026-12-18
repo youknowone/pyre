@@ -2318,8 +2318,13 @@ pub(in crate::front::mir) fn merge_named_const_folds(
 /// defining crate need not be extracted.  Values are the extraction
 /// host's, as the use-site fold in the same artifact already reads them
 /// (`libc::unix::bsd::apple::EAGAIN` is 35 on a darwin extraction).
+/// Distinct declarations sharing a normalized path (inherent `<Impl>`
+/// associated consts) are dropped, as `harden_duplicate_leaf_metadata`
+/// withdraws a non-injective leaf; the use site then evaluates the exact
+/// declaration.
 pub(crate) fn harvest_named_const_folds(llbc: &Llbc) -> std::collections::HashMap<String, OpKind> {
     let mut out = std::collections::HashMap::new();
+    let mut ambiguous = std::collections::HashSet::<String>::new();
     for gd in llbc.iter_global_decls() {
         if gd.global_kind_str() != Some("NamedConst") {
             continue;
@@ -2333,7 +2338,20 @@ pub(crate) fn harvest_named_const_folds(llbc: &Llbc) -> std::collections::HashMa
         else {
             continue;
         };
-        out.insert(gd.item_meta.name_path(), op);
+        let key = gd.item_meta.name_path();
+        if ambiguous.contains(&key) {
+            continue;
+        }
+        match out.get(&key) {
+            Some(existing) if existing != &op => {
+                out.remove(&key);
+                ambiguous.insert(key);
+            }
+            Some(_) => {}
+            None => {
+                out.insert(key, op);
+            }
+        }
     }
     out
 }
