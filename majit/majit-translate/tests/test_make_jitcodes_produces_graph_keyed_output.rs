@@ -29,7 +29,7 @@
 //! with no variant-keyed map or synthetic dispatch root.
 
 use majit_translate::{
-    CallPath, HostStaticAddrs,
+    CallPath, ErrorCarrierSpec, HostStaticAddrs,
     codewriter::call::access_directly_origin_path,
     flowspace::model::ConstValue,
     front::{
@@ -42,6 +42,15 @@ use majit_translate::{
 };
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
+
+/// Same values as `PYRE_ERROR_CARRIER` in `pyre/pyre-jit-trace/build/prepass.rs`.
+const ERROR_CARRIER: ErrorCarrierSpec<'static> = ErrorCarrierSpec {
+    carrier_path: "pyre_interpreter::error::PyError",
+    carrier_class: "error::PyErrorObject",
+    carrier_wrappers: &[],
+    to_exc_object: Some(&["pyre_interpreter", "error", "pyerror_to_exc_object"]),
+    from_exc_object: Some(("PyError", "from_exc_object")),
+};
 
 #[test]
 fn test_make_jitcodes_produces_graph_keyed_output() {
@@ -276,7 +285,7 @@ fn slow_generated_jitcodes_preserve_complete_dispatcher_graph() {
         "lowered MIR dispatcher groups differ from the source match",
     );
 
-    with_all_jitcodes(|reg| {
+    with_all_jitcodes(ERROR_CARRIER, |reg| {
         assert_registry_is_graph_keyed(reg);
 
         // Lower floor is intentional: the upper bound grows as more ordinary

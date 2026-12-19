@@ -7397,7 +7397,7 @@ pub fn getdict(mut obj: PyObjectRef) -> PyResult {
         return Ok(unsafe { pyre_object::interp_exceptions::w_exception_getdict(obj) });
     }
     // interp_iobase.py W_IOBase.getdict
-    if crate::module::_io::iobase_read_dict(obj).is_some() {
+    if crate::module::_io::is_iobase(obj) {
         return Ok(unsafe { crate::module::_io::iobase_getdict(obj) });
     }
     let w_type = match crate::typedef::r#type(obj) {
@@ -7553,7 +7553,7 @@ pub fn setdict(obj: PyObjectRef, w_dict: PyObjectRef) -> Result<(), PyError> {
     }
     // W_Root.setdict — typed IO payloads have no setdict override
     // (interp_iobase.py W_IOBase uses descr_set_dict → this method).
-    if crate::module::_io::iobase_read_dict(obj).is_some() {
+    if crate::module::_io::is_iobase(obj) {
         return Err(PyError::type_error(format!(
             "attribute '__dict__' of {} objects is not writable",
             object_functionstr_type_name(obj),
@@ -7714,7 +7714,7 @@ pub(crate) fn getdictvalue(obj: PyObjectRef, name: &str) -> Result<Option<PyObje
     // interp_iobase.py W_IOBase.getdictvalue — a typed IO payload owns
     // `w_dict` (`typedef.hasdict`), so `_getusercls` does not mix in
     // `MapdictDictSupport`. A null `w_dict` is a miss and does not allocate.
-    if crate::module::_io::iobase_read_dict(obj).is_some() {
+    if crate::module::_io::is_iobase(obj) {
         return unsafe { crate::module::_io::iobase_getdictvalue(obj, name) };
     }
     // mapdict.py `MapdictDictSupport.getdictvalue` overrides the
@@ -7742,17 +7742,9 @@ pub(crate) fn getdictvalue(obj: PyObjectRef, name: &str) -> Result<Option<PyObje
     getdictvalue_via_dict(obj, name)
 }
 
-/// `interp_iobase.py W_IOBase.w_dict` without allocating it.
-/// `Some(PY_NULL)` is a typed IO payload whose dictionary has not been
-/// created; `None` is every other layout.
-fn iobase_peek_dict(obj: PyObjectRef) -> Option<PyObjectRef> {
-    crate::module::_io::iobase_read_dict(obj)
-}
-
-/// `W_BaseException.w_dict` without allocating it.
+/// `W_BaseException.w_dict` of an exception, without allocating it.
 ///
-/// `Some(PY_NULL)` is an exception whose dictionary has not been created;
-/// `None` is every other layout. A set dict goes through
+/// Null while the dictionary has not been created. A set dict goes through
 /// [`resolve_dict_backing`](crate::type_methods::resolve_dict_backing), so a
 /// dict subclass stored in the slot still answers attribute reads.
 ///
@@ -7765,25 +7757,25 @@ fn iobase_peek_dict(obj: PyObjectRef) -> Option<PyObjectRef> {
 /// so both still report a 2-tuple. `getdict` and `getdictvalue` have no `@jit`
 /// hint. The only `@jit.unroll_safe` in `interp_exceptions.py` is
 /// `W_ImportError.descr_init`.
-fn exception_peek_dict_backing(obj: PyObjectRef) -> Option<PyObjectRef> {
-    if unsafe { !pyre_object::is_exception(obj) } {
-        return None;
-    }
+fn exception_peek_dict_backing(obj: PyObjectRef) -> PyObjectRef {
     let raw = unsafe { pyre_object::interp_exceptions::w_exception_peek_dict(obj) };
     if raw.is_null() {
-        return Some(PY_NULL);
+        return PY_NULL;
     }
-    Some(crate::type_methods::resolve_dict_backing(raw))
+    crate::type_methods::resolve_dict_backing(raw)
 }
 
 /// Instance dict for a probe that must leave an unset dictionary unset.
-/// `Some` covers `W_IOBase` and `W_BaseException` (the word may still be
-/// null). `None` means the caller resolves [`getdict`].
-fn peek_existing_dict(obj: PyObjectRef) -> Option<PyObjectRef> {
-    if let Some(w_dict) = iobase_peek_dict(obj) {
-        return Some(w_dict);
+/// `W_IOBase` and `W_BaseException` answer their `w_dict` field, which may
+/// still be null. Every other layout resolves [`getdict_backing`].
+fn peek_dict_backing(obj: PyObjectRef) -> Result<PyObjectRef, PyError> {
+    if crate::module::_io::is_iobase(obj) {
+        return Ok(crate::module::_io::iobase_read_dict(obj));
     }
-    exception_peek_dict_backing(obj)
+    if unsafe { pyre_object::is_exception(obj) } {
+        return Ok(exception_peek_dict_backing(obj));
+    }
+    getdict_backing(obj)
 }
 
 /// Non-mapdict arm of [`getdictvalue`]: materialise the instance dict
@@ -7797,7 +7789,8 @@ pub(crate) fn getdictvalue_via_dict(
     mut obj: PyObjectRef,
     name: &str,
 ) -> Result<Option<PyObjectRef>, PyError> {
-    if let Some(w_dict) = pyre_object::with_roots!(obj => exception_peek_dict_backing(obj)) {
+    if unsafe { pyre_object::is_exception(obj) } {
+        let w_dict = exception_peek_dict_backing(obj);
         if w_dict.is_null() {
             return Ok(None);
         }
@@ -9158,11 +9151,7 @@ pub(crate) unsafe fn object_getattribute_surrogate(
         // allocating it. A surrogate name still probes that dict when
         // one already exists. `W_BaseException.getdict` would allocate
         // on the same miss; [`exception_peek_dict_backing`] does not.
-        let w_dict = match pyre_object::with_roots!(obj, w_name, w_type => peek_existing_dict(obj))
-        {
-            Some(w_dict) => w_dict,
-            None => pyre_object::with_roots!(obj, w_name, w_type => getdict_backing(obj))?,
-        };
+        let w_dict = pyre_object::with_roots!(obj, w_name, w_type => peek_dict_backing(obj))?;
         if !w_dict.is_null()
             && let Some(v) = pyre_object::with_roots!(obj, w_type => finditem(w_dict, w_name))?
             && !v.is_null()
@@ -11399,10 +11388,7 @@ pub(crate) fn object_getattr_miss(
     // `W_BaseException.getdict` does the same, and a dict created on this
     // miss is what `BaseException___reduce___impl` then packs.
     obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
-    let w_dict = match peek_existing_dict(obj) {
-        Some(w_dict) => w_dict,
-        None => getdict_backing(obj)?,
-    };
+    let w_dict = peek_dict_backing(obj)?;
     obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
     if !w_dict.is_null() {
         // `w_dict` may use MapDictStrategy, whose storage is the backing
@@ -14730,7 +14716,7 @@ pub unsafe fn bound_method_attr_fast_path_wtf8(
         unsafe {
             instance_dict_does_not_shadow_wtf8(pyre_object::gc_roots::shadow_stack_get(base), name)?
         };
-    } else if iobase_peek_dict(pyre_object::gc_roots::shadow_stack_get(base)).is_some() {
+    } else if crate::module::_io::is_iobase(pyre_object::gc_roots::shadow_stack_get(base)) {
         // interp_iobase.py W_IOBase.getdictvalue leaves a null w_dict
         // untouched. No tracer guard covers the slot, so the fold declines.
         return None;

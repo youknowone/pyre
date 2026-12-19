@@ -6532,14 +6532,17 @@ pub(in crate::front::mir) fn raw_field_address_value_type(
 /// Prefers the place's post-projection type (generic substitution is
 /// already applied there).  A shell variant peels a shared borrow of a
 /// primitive the way [`tyref_enum_payload_value_type`] does.  A closure-env
-/// field whose declared type is a borrow of a primitive, or a borrow of a
-/// `repr(transparent)` scalar wrapper, is the integer too: the body
-/// reads the capture through the borrow as a scalar
-/// (`Rvalue::Ref` aliases the referent, `resolve_place` collapses `Deref`,
-/// and `Ptr(Signed)` does not exist), so a captured `&usize` / `&mut i64`
-/// is the integer.  Without the peel the field stays `Ref` and a later
-/// `int_add` assembles as `int_add/ri>i`.  An ordinary struct's `&P` field
-/// is a pointer the program stores and compares, so it keeps the Ref bank.
+/// field whose declared type is a borrow of a primitive, a borrow of a
+/// `repr(transparent)` scalar wrapper, or a borrow of a function pointer
+/// (`FunctionsPBCRepr.lowleveltype`; `history.getkind` of `Ptr(FuncType)`
+/// is `'int'`), is the integer too: the body reads the capture through the
+/// borrow as that word (`Rvalue::Ref` aliases the referent,
+/// `resolve_place` collapses `Deref`, and `Ptr(Signed)` does not exist), so
+/// a captured `&usize` / `&mut i64` is the integer and a captured `&fn(…)`
+/// is the fn address.  Without the peel the field stays `Ref` and a later
+/// `int_add` / `int_guard_value` assembles as `/ri>i` /
+/// `int_guard_value/r`.  An ordinary struct's `&P` field is a pointer the
+/// program stores and compares, so it keeps the Ref bank.
 ///
 /// A raw `*u8` field is CCHARP in any owner; a raw `*mut i8` field is
 /// an address: `history.py` `getkind` of a raw `Ptr` is `'int'`. [`fat_part_value_type`]
@@ -6920,18 +6923,20 @@ pub(in crate::front::mir) fn closure_env_field_is_cell_address(
 }
 
 /// Layout spelling of a closure-env field that is a shared borrow of a
-/// primitive (`&usize`, `&u8`, `&bool`).
+/// primitive (`&usize`, `&u8`, `&bool`) or of a function pointer
+/// (`&fn(…)`, including a `type T = fn(…)` alias).
 ///
-/// [`adt_field_read_value_type`] already peels that borrow to the scalar:
-/// `lltype.py` `Ptr.__new__` refuses `Ptr(Signed)`, `Rvalue::Ref` aliases
+/// [`adt_field_read_value_type`] already peels that borrow to the scalar
+/// or to the fn address: `lltype.py` `Ptr.__new__` refuses `Ptr(Signed)`,
+/// `history.getkind` of `Ptr(FuncType)` is `'int'`, `Rvalue::Ref` aliases
 /// the referent, and the body reads it with `getfield_gc_i`. The layout
-/// row has to be that same scalar. `descr.py` `get_type_flag` of the
-/// `&usize` spelling is FLAG_POINTER, so `do_setfield_gc` sees a pointer
-/// field and refuses the int store; the zeroed `new` is what the later
-/// `getfield_gc_i` reads after the heapcache drops. `heaptracker.py`
-/// `all_fielddescrs` then keeps the word in the pointer map (`only_gc`).
-/// An ordinary struct's `&P` is a pointer the program stores, so this
-/// returns `None` and the reference row stays.
+/// row has to be that same word. `descr.py` `get_type_flag` of the
+/// `&usize` / `&FnPtr` spelling is FLAG_POINTER, so `do_setfield_gc` sees
+/// a pointer field and refuses the int store; the zeroed `new` is what
+/// the later `getfield_gc_i` reads after the heapcache drops.
+/// `heaptracker.py` `all_fielddescrs` then keeps the word in the pointer
+/// map (`only_gc`). An ordinary struct's `&P` is a pointer the program
+/// stores, so this returns `None` and the reference row stays.
 pub(in crate::front::mir) fn closure_env_shared_primitive_layout_spelling(
     owner_is_closure_env: bool,
     field_ty: &TyRef,
@@ -6970,7 +6975,7 @@ pub(in crate::front::mir) fn closure_env_shared_primitive_layout_spelling(
 /// a pointer that IS the value, and a second peel would put it in the
 /// integer bank.  A `&&i64` reaching here peels to nothing for the same
 /// reason [`tyref_shared_borrow_primitive_pointee`] declines it: its
-/// pointee is another reference, not a primitive.
+/// pointee is another reference, not a primitive or a function pointer.
 pub(in crate::front::mir) fn tyref_enum_payload_value_type(
     ty: &TyRef,
     llbc: &Llbc,
@@ -7478,7 +7483,11 @@ pub(in crate::front::mir) fn tyref_borrowed_fieldless_enum_def<'l>(
 ///
 /// Charon writes a reference as `{"Ref": [region, pointee, kind]}` with `kind`
 /// one of `"Shared"` / `"Mut"`, and a primitive as `{"Scalar": ...}`.  Both
-/// are required.
+/// are required. A function pointer (`FnPtr`, or a `type T = fn(…)` alias
+/// [`type_node_is_fn_ptr`] peels) is the same one-word capture: rustc stores
+/// a Copy fn pointer in the closure env as Shared `&FnPtr`, while
+/// `FunctionsPBCRepr.lowleveltype` holds the PBC itself and
+/// `history.getkind` of `Ptr(FuncType)` is `'int'`.
 ///
 /// SHARED ONLY, and not by conservatism.  `&mut P` must stay a reference
 /// because a write through it is a real operation on a real pointer
@@ -7486,12 +7495,15 @@ pub(in crate::front::mir) fn tyref_borrowed_fieldless_enum_def<'l>(
 /// integer would corrupt the store.  `*const P` / `*mut P` stay references
 /// for the reason [`tyref_is_borrowed_fieldless_enum_free`] already gives —
 /// a raw pointer is a value other code may compare, offset or null-check.  A
-/// shared borrow of a primitive is none of those: it cannot be written
-/// through, and a primitive has no interior mutability to hide behind one.
+/// shared borrow of a primitive or of a fn pointer is none of those: it
+/// cannot be written through, and neither has interior mutability to hide
+/// behind one. The load is the pointee value (the scalar, or the fn
+/// address), not the address of the env slot.
 ///
-/// Peels one level and the pointee must itself be the primitive, so `&&u8`
-/// is DECLINED rather than peeled twice.  That is what makes the answer
-/// independent of how many levels the caller already unwrapped.
+/// Peels one level and the pointee must itself be the primitive or a fn
+/// pointer, so `&&u8` / `&&fn()` is DECLINED rather than peeled twice.
+/// That is what makes the answer independent of how many levels the caller
+/// already unwrapped.
 ///
 /// Deliberately NOT written in terms of [`strip_ty_wrappers`], which also
 /// peels owning wrappers (`Box`, `Rc`, …).  Those are real heap references
@@ -7528,7 +7540,15 @@ pub(in crate::front::mir) fn tyref_ref_primitive_pointee(
     allow_mut: bool,
 ) -> Option<serde_json::Value> {
     let pointee = tyref_ref_pointee_node(ty, llbc, allow_mut)?;
-    tyref_primitive_node(pointee, llbc).cloned()
+    if let Some(prim) = tyref_primitive_node(pointee, llbc) {
+        return Some(prim.clone());
+    }
+    if type_node_is_fn_ptr(pointee, llbc) {
+        return type_node_peel_aliases(pointee, llbc)
+            .cloned()
+            .or_else(|| Some(pointee.clone()));
+    }
+    None
 }
 
 /// One-level `&T` / `&mut T` pointee. Does not peel Box/Rc.
@@ -9627,10 +9647,11 @@ pub(in crate::front::mir) fn tyref_is_type_parameter(ty: &TyRef, llbc: &Llbc) ->
 
 /// Register-class of a struct field, matching [`tyref_to_attr_value_type`]
 /// except for a closure-env capture whose declared type is a borrow of a
-/// primitive or of a `repr(transparent)` scalar wrapper: seed that attr as
-/// the scalar so FORCE does not install a Ref class field against an
-/// Int-banked getfield.  Ordinary struct fields of reference type stay
-/// `Ref`; a type-parameter field is `Unknown` ([`tyref_is_type_parameter`]).
+/// primitive, of a `repr(transparent)` scalar wrapper, or of a function
+/// pointer: seed that attr as the scalar / fn address so FORCE does not
+/// install a Ref class field against an Int-banked getfield.  Ordinary
+/// struct fields of reference type stay `Ref`; a type-parameter field is
+/// `Unknown` ([`tyref_is_type_parameter`]).
 pub(in crate::front::mir) fn tyref_to_attr_value_type_for_struct_field(
     ty: &TyRef,
     owner: &TypeDecl,
@@ -17999,6 +18020,73 @@ pub(in crate::front::mir) fn tyref_is_borrowed_fn_ptr(ty: &TyRef, llbc: &Llbc) -
     type_node_is_fn_ptr(pointee, llbc)
 }
 
+/// The `type T = fn(…)` aliases (`TypeDeclKind::Alias` whose peeled body is a
+/// `FnPtr`) and every type path of the absorbed artefacts. Whether a short
+/// spelling names one type is a program-wide question, so it is answered in
+/// [`Self::spellings`], after the last artefact.
+#[derive(Default)]
+pub(crate) struct FnPtrAliasDecls {
+    aliases: Vec<String>,
+    type_paths: Vec<String>,
+}
+
+impl FnPtrAliasDecls {
+    pub(crate) fn absorb(&mut self, llbc: &Llbc) {
+        for td in llbc.iter_type_decls() {
+            let path = td.item_meta.name_path();
+            if path.is_empty() {
+                continue;
+            }
+            if let TypeDeclKind::Alias(body) = &td.kind
+                && type_node_is_fn_ptr(body.get("aliased_ty").unwrap_or(body), llbc)
+            {
+                self.aliases.push(path.clone());
+            }
+            self.type_paths.push(path);
+        }
+    }
+
+    /// Spellings that name one of the aliases. `descr.py get_type_flag` of a
+    /// `Ptr(FuncType)` is FLAG_UNSIGNED; intern that peels the alias already
+    /// spells `fn(…)`, and this table lets a leftover alias spelling resolve
+    /// through the same TypeDecl harvest (`STRUCT_ID_BY_NAME` is the struct
+    /// analog). The full path is always one; the crate-stripped path and the
+    /// leaf only when they are no spelling of another type declaration.
+    pub(crate) fn spellings(mut self) -> std::collections::HashSet<String> {
+        // The same declaration appears in every artefact that refers to it.
+        self.type_paths.sort();
+        self.type_paths.dedup();
+        let spellings_of = |path: &str| {
+            let leaf = path.rsplit("::").next().unwrap_or(path).to_string();
+            let mut spellings = vec![path.to_string(), strip_crate_prefix(path), leaf];
+            spellings.sort();
+            spellings.dedup();
+            spellings
+        };
+        // One entry per declaration that has the spelling.
+        let mut all: Vec<String> = self
+            .type_paths
+            .iter()
+            .flat_map(|path| spellings_of(path))
+            .collect();
+        all.sort();
+        let is_shared = |spelling: &str| {
+            let first = all.partition_point(|have| have.as_str() < spelling);
+            all.get(first + 1).is_some_and(|next| next == spelling)
+        };
+        let mut out = std::collections::HashSet::new();
+        for path in self.aliases {
+            out.extend(
+                spellings_of(&path)
+                    .into_iter()
+                    .filter(|spelling| !spelling.is_empty() && !is_shared(spelling)),
+            );
+            out.insert(path);
+        }
+        out
+    }
+}
+
 /// The `FnDef` payload of a function-item type, after following
 /// serialization indirections.  `None` for a function pointer (`FnPtr`), a
 /// closure ADT, or any other shape.  Does not peel `Ref` / `RawPtr`: a
@@ -21707,6 +21795,21 @@ pub(in crate::front::mir) fn tyref_to_field_layout_string_with(
     if let Some(spelling) = fieldless_enum_field_layout_spelling(ty, llbc) {
         return spelling;
     }
+    // `descr.py get_type_flag`: a Ptr whose TO is a FuncType is
+    // FLAG_UNSIGNED (`history.getkind` of `Ptr(FuncType)` is int). Spell
+    // the peeled `fn(…)` / `Option<fn(…)>` so an alias
+    // (`type T = fn(…)`) does not intern as a nominal ADT whose
+    // `Option<` arm would mint a Ref descr beside FieldRead Int.
+    if tyref_option_payload_is_fn_ptr(ty, llbc)
+        && let Some(inner) = tyref_fn_ptr_spelling(ty, llbc)
+    {
+        return format!("Option<{inner}>");
+    }
+    if tyref_node(ty, llbc).is_some_and(|node| type_node_is_fn_ptr(node, llbc))
+        && let Some(spelling) = tyref_fn_ptr_spelling(ty, llbc)
+    {
+        return spelling;
+    }
     // A borrow of a one-integer tuple struct is that integer
     // (`tyref_to_value_type` / `tyref_is_borrowed_integer_newtype`).
     // Spell it as the inner scalar before the reference arm, which would
@@ -24413,6 +24516,13 @@ fn intern_type_arg_payload_spelling(
         return None;
     }
     let ty = TyRef::Other(t.clone().into());
+    if type_node_is_fn_ptr(t, llbc) {
+        let peeled = type_node_peel_aliases(t, llbc).unwrap_or(t);
+        let spelling = charon_fn_ptr_to_ast_string(peeled, llbc, depth);
+        if !spelling.is_empty() && !spelling.starts_with("??") {
+            return Some(spelling);
+        }
+    }
     if let Some(td) = tyref_fieldless_enum_pointee(&ty, llbc)
         && let Some(int_ty) = fieldless_enum_payload_int_ty(td, llbc)
     {
@@ -24545,6 +24655,11 @@ fn intern_adt_type_decl_identity(
     }
     let def_id = type_decl_ref_adt_id(adt)?;
     let td = llbc.type_by_id(def_id)?;
+    if matches!(&td.kind, TypeDeclKind::Alias(_))
+        && tyref_node(ty, llbc).is_some_and(|node| type_node_is_fn_ptr(node, llbc))
+    {
+        return None;
+    }
     let name = td.item_meta.name_path();
     if name.is_empty() {
         return None;
@@ -25604,6 +25719,11 @@ pub(in crate::front::mir) fn charon_type_value_to_enum_arg(
     let Some(obj) = v.as_object() else {
         return charon_type_value_to_ast_string(v, llbc, depth);
     };
+    if type_node_is_fn_ptr(v, llbc) {
+        let peeled_owned = type_node_peel_aliases_subst(v, llbc);
+        let peeled = peeled_owned.as_deref().unwrap_or(v);
+        return charon_fn_ptr_to_ast_string(peeled, llbc, depth);
+    }
     if let Some(id) = obj.get("Deduplicated").and_then(serde_json::Value::as_u64) {
         return match llbc.dedup_body(id) {
             Some(body) => charon_type_value_to_enum_arg(body, llbc, depth + 1, tombstoned),

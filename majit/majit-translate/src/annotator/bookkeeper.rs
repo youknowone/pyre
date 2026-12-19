@@ -7472,6 +7472,25 @@ impl Bookkeeper {
                 .contains(&IndirectFamilyKey::fnptr_field(intern, field))
     }
 
+    /// Harvested family member by HostObject identity (`fnptr_family_functions`).
+    pub(crate) fn is_fnptr_family_member(&self, host: &HostObject) -> bool {
+        self.fnptr_family_functions.borrow().contains(host)
+    }
+
+    /// Call through a harvested fn-pointer VALUE (the field PBC), not a
+    /// direct call of one function constant. A family-field PBC of two or
+    /// more members has no unique `const_box`; a direct Function / LLPtr
+    /// constant is a singleton with `const_box`.
+    fn is_fnptr_value_family_pbc(&self, pbc: &SomePBC) -> bool {
+        let any_member = pbc.descriptions.values().any(|entry| {
+            entry
+                .pyobj()
+                .as_ref()
+                .is_some_and(|host| self.is_fnptr_family_member(host))
+        });
+        any_member && (pbc.base.const_box.is_none() || pbc.descriptions.len() > 1)
+    }
+
     /// `Bookkeeper.getdesc` of a FunDecl constant that is a harvested
     /// family member (`bookkeeper.py immutablevalue` callable arm).
     fn fnptr_family_member_host(
@@ -9092,6 +9111,7 @@ impl Bookkeeper {
 
         // upstream: `for desc in pbc.descriptions:
         //             results.append(desc.pycall(whence, args, s_previous_result, op))`.
+        let family_path = self.is_fnptr_value_family_pbc(pbc);
         let mut results: Vec<SomeValue> = Vec::with_capacity(pbc.descriptions.len());
         for entry in pbc.descriptions.values() {
             let r = match entry {
@@ -9100,7 +9120,15 @@ impl Bookkeeper {
                 // the dispatch graph's return var); a plain function runs
                 // `FunctionDesc.pycall`.
                 super::description::DescEntry::Func(fe) => {
-                    if let Some(md) = fe.as_memo() {
+                    if family_path {
+                        self.fnptr_family_member_pycall(
+                            fe,
+                            whence.clone(),
+                            args,
+                            &s_previous_result,
+                            op_key.clone(),
+                        )?
+                    } else if let Some(md) = fe.as_memo() {
                         md.borrow().pycall(
                             whence.clone(),
                             args,
@@ -9140,6 +9168,109 @@ impl Bookkeeper {
         // upstream: `s_result = unionof(*results)`.
         super::model::unionof(results.iter())
             .map_err(|e| AnnotatorError::new(format!("pbc_call unionof: {}", e)))
+    }
+
+    /// Per-member call through a harvested fn-pointer VALUE.
+    ///
+    /// `rtyper/extfunc.py` `ExtFuncEntry` / `register_external` types a
+    /// call to a function the annotator cannot see from its declared
+    /// signature; a member pyre failed to annotate is treated the same
+    /// way. Consistent with `normalizecalls` + lltype `indirect_call` on
+    /// `Ptr(FuncType)` yielding `FuncType.RESULT`. Direct calls to a
+    /// failed callee still raise (`FunctionDesc.pycall` / `cachedgraph`).
+    ///
+    /// A member another subject annotated after its substitution is called
+    /// again; its mark goes away when that call succeeds.
+    fn fnptr_family_member_pycall(
+        self: &Rc<Self>,
+        fe: &super::description::FuncDescEntry,
+        whence: Option<(
+            crate::flowspace::model::GraphRef,
+            crate::flowspace::model::BlockRef,
+            usize,
+        )>,
+        args: &super::argument::ArgumentsForTranslation,
+        s_previous_result: &SomeValue,
+        op_key: Option<PositionKey>,
+    ) -> Result<SomeValue, AnnotatorError> {
+        let fd = fe.func();
+        {
+            let fd_borrow = fd.borrow();
+            let failed = fd_borrow.fnptr_member_substituted() && !fd_borrow.has_annotated_graph();
+            if failed || fd_borrow.lift_error_message().is_some() {
+                return Ok(self.substitute_failed_fnptr_member(&fd_borrow, s_previous_result)?);
+            }
+        }
+        let annotator = self.annotator();
+        // `flowin` holds `at_position(Some)` on the caller. A nested
+        // drain of the member would `enter()` again (`don't call
+        // enter() nestedly`). Release that position for the isolate
+        // and restore it so the caller's `PositionGuard` still
+        // `leave()`s on drop.
+        let restore_position = self.position_entered.get();
+        let saved_pk = if restore_position {
+            let pk = self.current_position_key();
+            self.leave();
+            pk
+        } else {
+            None
+        };
+        let guard = annotator.enter_subject_scope();
+        let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let result = if let Some(md) = fe.as_memo() {
+                md.borrow()
+                    .pycall(whence.clone(), args, s_previous_result, op_key.clone())?
+            } else {
+                fd.borrow()
+                    .pycall(whence.clone(), args, s_previous_result, op_key.clone())?
+            };
+            annotator.complete_pending_blocks_and_specializations()?;
+            annotator.raise_if_subject_blocked()?;
+            Ok::<SomeValue, AnnotatorError>(result)
+        }));
+        // Restored before the substitution, whose own error leaves through `?`
+        // (`Bookkeeper.at_position` restores in a `finally`).
+        if restore_position {
+            self.enter(saved_pk);
+        }
+        match attempt {
+            Ok(Ok(result)) => {
+                guard.commit();
+                if fd.borrow().fnptr_member_substituted() {
+                    if let Some(journal) = annotator.calltable_journal.borrow_mut().as_mut() {
+                        journal.note_cleared_mark(&fd);
+                    }
+                    fd.borrow().clear_fnptr_member_substituted();
+                }
+                Ok(result)
+            }
+            Ok(Err(_)) | Err(_) => {
+                self.substitute_failed_fnptr_member(&fd.borrow(), s_previous_result)
+            }
+        }
+    }
+
+    fn substitute_failed_fnptr_member(
+        &self,
+        fd: &FunctionDesc,
+        s_previous_result: &SomeValue,
+    ) -> Result<SomeValue, AnnotatorError> {
+        let first = !fd.fnptr_member_substituted();
+        fd.mark_fnptr_member_substituted();
+        if first {
+            crate::decline::record_named(
+                crate::decline::gate::FNPTR_MEMBER_ANNOTATE,
+                "fnptr-member-annotate-failed",
+                &fd.name,
+            );
+        }
+        let s_sig = fd.fnptr_signature_result();
+        super::model::unionof([&s_sig, s_previous_result]).map_err(|e| {
+            AnnotatorError::new(format!(
+                "{}.fnptr-member-annotate-failed unionof: {}",
+                fd.name, e
+            ))
+        })
     }
 
     /// rlib/jit.py:903-914 — fold `kwds_s` into
@@ -25048,6 +25179,319 @@ mod tests {
                 > 0,
             "consider_call_site grows total_calltable_size"
         );
+    }
+
+    #[test]
+    fn fnptr_family_failed_member_typed_from_signature_and_family_is_open() {
+        use crate::annotator::argument::ArgumentsForTranslation;
+        use crate::annotator::description::GraphCacheKey;
+        use crate::annotator::model::{SomeInteger, SomePBC};
+        use crate::flowspace::model::{ConstValue, Constant};
+
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let bk = ann.bookkeeper.clone();
+        let sig = Signature::new(vec!["x".to_string()], None, None);
+        let host_ok = HostObject::new_user_function(GraphFunc::new(
+            "ok_member",
+            Constant::new(ConstValue::Dict(Default::default())),
+        ));
+        let host_bad = HostObject::new_user_function(GraphFunc::new(
+            "bad_member",
+            Constant::new(ConstValue::Dict(Default::default())),
+        ));
+        let fd_ok = Rc::new(RefCell::new(FunctionDesc::new(
+            bk.clone(),
+            Some(host_ok.clone()),
+            "ok_member",
+            sig.clone(),
+            None,
+            None,
+        )));
+        let fd_bad = Rc::new(RefCell::new(FunctionDesc::new(
+            bk.clone(),
+            Some(host_bad.clone()),
+            "bad_member",
+            sig,
+            None,
+            None,
+        )));
+        let s_int = SomeValue::Integer(SomeInteger::default());
+        fd_ok.borrow().set_fnptr_type_result(s_int.clone());
+        fd_bad.borrow().set_fnptr_type_result(s_int.clone());
+        fd_ok.borrow().cache.borrow_mut().insert(
+            GraphCacheKey::None,
+            crate::translator::rtyper::rpbc::tests::make_pygraph("ok_member_graph"),
+        );
+        fd_bad
+            .borrow()
+            .record_lift_error("member lift failed".to_string());
+        bk.descs
+            .borrow_mut()
+            .insert(host_ok.clone(), DescEntry::function(fd_ok.clone()));
+        bk.descs
+            .borrow_mut()
+            .insert(host_bad.clone(), DescEntry::function(fd_bad.clone()));
+        bk.register_fnptr_family_field(
+            "FamilyOwner",
+            "slot",
+            vec![host_ok.clone(), host_bad.clone()],
+        );
+
+        let args = ArgumentsForTranslation::new(vec![Some(s_int.clone())], None, None);
+        let family = SomePBC::new(
+            vec![
+                DescEntry::function(fd_ok.clone()),
+                DescEntry::function(fd_bad.clone()),
+            ],
+            false,
+        );
+        assert!(family.base.const_box.is_none());
+        let result = bk
+            .pbc_call(&family, &args, PbcCallEmulated::True)
+            .expect("family-path pbc_call types a failed member from the pointer signature");
+        assert!(
+            matches!(result, SomeValue::Integer(_)),
+            "call result is the signature annotation (or its union with the good member), got {result:?}"
+        );
+        assert!(
+            fd_bad.borrow().fnptr_member_substituted(),
+            "failed member is substituted"
+        );
+        assert!(
+            !fd_ok.borrow().fnptr_member_substituted(),
+            "succeeded member is not substituted"
+        );
+
+        FunctionDesc::consider_call_site(&[fd_ok.clone(), fd_bad.clone()], &args, &s_int, None)
+            .expect("consider_call_site skips an open family");
+        let cf = fd_ok
+            .borrow()
+            .base
+            .getcallfamily()
+            .expect("call family materializes");
+        assert_eq!(
+            cf.borrow().total_calltable_size,
+            0,
+            "substituted family adds no calltable row"
+        );
+
+        let direct = SomePBC::new(vec![DescEntry::function(fd_bad.clone())], false);
+        assert!(direct.base.const_box.is_some());
+        bk.pbc_call(&direct, &args, PbcCallEmulated::True)
+            .expect_err("direct call to a failed callee still raises");
+    }
+
+    /// A member annotated since its substitution is called again through the
+    /// pointer value, and the call-table row then names it.
+    #[test]
+    fn fnptr_family_member_annotated_since_its_substitution_is_called_again() {
+        use crate::annotator::argument::ArgumentsForTranslation;
+        use crate::annotator::description::GraphCacheKey;
+        use crate::annotator::model::{SomeInteger, SomePBC};
+        use crate::flowspace::model::{BlockKey, ConstValue, Constant};
+
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let bk = ann.bookkeeper.clone();
+        let s_int = SomeValue::Integer(SomeInteger::default());
+        let members = ["first_member", "second_member"].map(|name| {
+            let host = HostObject::new_user_function(GraphFunc::new(
+                name,
+                Constant::new(ConstValue::Dict(Default::default())),
+            ));
+            let fd = Rc::new(RefCell::new(FunctionDesc::new(
+                bk.clone(),
+                Some(host.clone()),
+                name,
+                Signature::new(vec!["x".to_string()], None, None),
+                None,
+                None,
+            )));
+            fd.borrow().set_fnptr_type_result(s_int.clone());
+            fd.borrow().cache.borrow_mut().insert(
+                GraphCacheKey::None,
+                crate::translator::rtyper::rpbc::tests::make_pygraph(name),
+            );
+            fd.borrow().mark_fnptr_member_substituted();
+            bk.descs
+                .borrow_mut()
+                .insert(host.clone(), DescEntry::function(fd.clone()));
+            (host, fd)
+        });
+        bk.register_fnptr_family_field(
+            "FamilyOwner",
+            "slot",
+            members.iter().map(|(host, _)| host.clone()).collect(),
+        );
+        let [first, second] = members.map(|(_, fd)| fd);
+        let graph = first.borrow().cache.borrow()[&GraphCacheKey::None]
+            .graph
+            .clone();
+        let start = BlockKey::of(&graph.borrow().startblock);
+        ann.annotated.borrow_mut().insert(start, Some(graph));
+
+        let args = ArgumentsForTranslation::new(vec![Some(s_int)], None, None);
+        let family = SomePBC::new(
+            vec![
+                DescEntry::function(first.clone()),
+                DescEntry::function(second.clone()),
+            ],
+            false,
+        );
+        let call = || {
+            bk.pbc_call(&family, &args, PbcCallEmulated::True)
+                .expect("family call")
+        };
+        for nested in [false, true] {
+            let failed = ann.enter_subject_scope();
+            if nested {
+                let member = ann.enter_subject_scope();
+                call();
+                member.commit();
+            } else {
+                call();
+            }
+            assert!(!first.borrow().fnptr_member_substituted());
+            drop(failed);
+            assert!(
+                first.borrow().fnptr_member_substituted(),
+                "the failed subject takes the annotation of the member back"
+            );
+        }
+        call();
+        assert!(!first.borrow().fnptr_member_substituted());
+        assert!(
+            second.borrow().fnptr_member_substituted(),
+            "no subject annotated it"
+        );
+    }
+
+    #[test]
+    fn method_call_site_with_substituted_member_adds_no_row() {
+        use crate::annotator::argument::ArgumentsForTranslation;
+        use crate::annotator::description::FuncDescEntry;
+        use crate::annotator::model::{SomeInteger, SomeValue};
+        use crate::flowspace::model::{ConstValue, Constant};
+
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let bk = ann.bookkeeper.clone();
+        let sig = Signature::new(vec!["self".to_string()], None, None);
+        let host = HostObject::new_user_function(GraphFunc::new(
+            "substituted_method",
+            Constant::new(ConstValue::Dict(Default::default())),
+        ));
+        let fd = Rc::new(RefCell::new(FunctionDesc::new(
+            bk.clone(),
+            Some(host.clone()),
+            "substituted_method",
+            sig,
+            None,
+            None,
+        )));
+        fd.borrow().mark_fnptr_member_substituted();
+        bk.descs
+            .borrow_mut()
+            .insert(host, DescEntry::function(fd.clone()));
+        let classdef = ClassDef::new_standalone("pkg.C", None);
+        bk.register_classdef(classdef.clone());
+        let md = bk.getmethoddesc(
+            &FuncDescEntry::plain(fd.clone()),
+            ClassDefKey::from_classdef(&classdef),
+            Some(ClassDefKey::from_classdef(&classdef)),
+            "substituted_method",
+            std::collections::BTreeMap::new(),
+        );
+        let args = ArgumentsForTranslation::new(vec![], None, None);
+        let s_int = SomeValue::Integer(SomeInteger::default());
+        MethodDesc::consider_call_site(&[md], &args, &s_int, None)
+            .expect("consider_call_site skips a substituted method member");
+        let cf = fd
+            .borrow()
+            .base
+            .getcallfamily()
+            .expect("call family materializes");
+        assert_eq!(
+            cf.borrow().total_calltable_size,
+            0,
+            "substituted method site adds no calltable row"
+        );
+    }
+
+    #[test]
+    fn fnptr_family_member_pycall_releases_caller_position() {
+        use crate::annotator::argument::ArgumentsForTranslation;
+        use crate::annotator::description::GraphCacheKey;
+        use crate::annotator::model::{SomeInteger, SomePBC};
+        use crate::flowspace::model::{ConstValue, Constant};
+
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let bk = ann.bookkeeper.clone();
+        let sig = Signature::new(vec!["x".to_string()], None, None);
+        let host_ok = HostObject::new_user_function(GraphFunc::new(
+            "ok_member",
+            Constant::new(ConstValue::Dict(Default::default())),
+        ));
+        let host_bad = HostObject::new_user_function(GraphFunc::new(
+            "bad_member",
+            Constant::new(ConstValue::Dict(Default::default())),
+        ));
+        let fd_ok = Rc::new(RefCell::new(FunctionDesc::new(
+            bk.clone(),
+            Some(host_ok.clone()),
+            "ok_member",
+            sig.clone(),
+            None,
+            None,
+        )));
+        let fd_bad = Rc::new(RefCell::new(FunctionDesc::new(
+            bk.clone(),
+            Some(host_bad.clone()),
+            "bad_member",
+            sig,
+            None,
+            None,
+        )));
+        let s_int = SomeValue::Integer(SomeInteger::default());
+        fd_ok.borrow().set_fnptr_type_result(s_int.clone());
+        fd_bad.borrow().set_fnptr_type_result(s_int.clone());
+        fd_ok.borrow().cache.borrow_mut().insert(
+            GraphCacheKey::None,
+            crate::translator::rtyper::rpbc::tests::make_pygraph("ok_member_graph"),
+        );
+        fd_bad
+            .borrow()
+            .record_lift_error("member lift failed".to_string());
+        bk.descs
+            .borrow_mut()
+            .insert(host_ok.clone(), DescEntry::function(fd_ok.clone()));
+        bk.descs
+            .borrow_mut()
+            .insert(host_bad.clone(), DescEntry::function(fd_bad.clone()));
+        bk.register_fnptr_family_field(
+            "FamilyOwner",
+            "slot",
+            vec![host_ok.clone(), host_bad.clone()],
+        );
+        let args = ArgumentsForTranslation::new(vec![Some(s_int.clone())], None, None);
+        let family = SomePBC::new(
+            vec![
+                DescEntry::function(fd_ok.clone()),
+                DescEntry::function(fd_bad.clone()),
+            ],
+            false,
+        );
+        bk.enter(Some(PositionKey::new(1, 1, 0)));
+        let result = bk
+            .pbc_call(&family, &args, PbcCallEmulated::True)
+            .expect("family-path pbc_call from inside flowin at_position");
+        assert!(
+            matches!(result, SomeValue::Integer(_)),
+            "call result is the signature annotation, got {result:?}"
+        );
+        assert!(
+            bk.position_entered.get(),
+            "caller at_position is restored after the member isolate"
+        );
+        bk.leave();
     }
 
     #[test]

@@ -3401,7 +3401,7 @@ fn sre_scanner_match(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError
     )
 }
 
-fn sre_scanner_match_args(
+pub fn sre_scanner_match_args(
     w_self: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
@@ -3426,7 +3426,7 @@ fn sre_scanner_search(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyErro
     )
 }
 
-fn sre_scanner_search_args(
+pub fn sre_scanner_search_args(
     w_self: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {

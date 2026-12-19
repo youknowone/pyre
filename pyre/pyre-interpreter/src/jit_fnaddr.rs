@@ -7139,9 +7139,16 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         // A generated row fills a path the hand-written publication left open;
         // the first row for a path wins. Sorted lookups keep this linear in the
         // row count instead of rescanning `entries` per row.
+        // Reloc key already holding the real wrapper (`push_abi_unsound_fnaddr`)
+        // is replaced with the word-ABI adapter (`getfunctionptr`); the real
+        // address stays in the unsound-residual set.
         let rows = rows();
-        let mut published: Vec<&'static str> = entries.iter().map(|&(path, _)| path).collect();
-        published.sort_unstable();
+        let mut published: Vec<(&'static str, usize)> = entries
+            .iter()
+            .enumerate()
+            .map(|(i, &(path, _))| (path, i))
+            .collect();
+        published.sort_unstable_by_key(|&(path, _)| path);
         let mut order: Vec<usize> = (0..rows.len()).collect();
         order.sort_by_key(|&i| rows[i].0);
         let mut keep = vec![false; rows.len()];
@@ -7152,7 +7159,19 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
                 continue;
             }
             previous = Some(path);
-            keep[i] = published.binary_search(&path).is_err();
+            match published.binary_search_by_key(&path, |&(p, _)| p) {
+                Ok(pub_i) => {
+                    let existing_addr = entries[published[pub_i].1].1;
+                    if abi_unsound_results.contains(&existing_addr)
+                        || abi_unsound_arguments.contains(&existing_addr)
+                    {
+                        entries[published[pub_i].1].1 = rows[i].1;
+                    }
+                }
+                Err(_) => {
+                    keep[i] = true;
+                }
+            }
         }
         entries.extend(
             rows.into_iter()

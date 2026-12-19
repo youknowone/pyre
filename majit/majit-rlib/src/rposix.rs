@@ -5341,4 +5341,8 @@ pub(crate) mod __majit_fnaddr {
     pub(crate) fn collected_rows() -> Vec<(&'static str, i64)> {
         Vec::new()
     }
+
+    pub(crate) fn collected_adapter_rows() -> Vec<(&'static str, i64, i64)> {
+        Vec::new()
+    }
 }

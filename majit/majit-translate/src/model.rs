@@ -438,6 +438,22 @@ pub fn is_unknown_indirect_call_target(target: &CallTarget) -> bool {
     }
 }
 
+/// `FUNC.ARGS` type of a parameter declared `ty` with `class_root`.
+///
+/// A parameter of a function-item type accepts exactly one function, so
+/// its repr is `rpbc.py` `FunctionRepr`, whose `lowleveltype` is `Void`.
+/// The `Input` op keeps `Ref(None)` with the `"fn"` root
+/// (`tyref_fn_def_input_class_root`) because the annotator reads the
+/// `SomePBC` there. A function *pointer* parameter is `Int` with a
+/// signature root and keeps its word (`FunctionsPBCRepr`).
+pub fn input_func_arg_type(ty: &ValueType, class_root: Option<&str>) -> ValueType {
+    if matches!(ty, ValueType::Ref(None)) && class_root == Some("fn") {
+        ValueType::Void
+    } else {
+        ty.clone()
+    }
+}
+
 pub fn fn_const_segments(target: &CallTarget) -> Option<&[String]> {
     match target {
         CallTarget::FunctionPath { segments, .. }

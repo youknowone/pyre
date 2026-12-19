@@ -1414,7 +1414,7 @@ fn descr__new__weakref_typecall(args: &[PyObjectRef]) -> Result<PyObjectRef, PyE
     descr__new__weakref(args[0], &args[1..])
 }
 
-fn descr__new__weakref_typecall_args(
+pub fn descr__new__weakref_typecall_args(
     w_type: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, PyError> {

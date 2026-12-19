@@ -2976,8 +2976,8 @@ pub(crate) fn funcrun_obj(
 ///
 /// User `PyCode` goes through [`funcrun_obj`]. `BuiltinCodePassThroughArguments1`
 /// is `gateway.py BuiltinCodePassThroughArguments1.funcrun_obj` →
-/// `func__args__(space, w_obj, args)` ([`call_passthrough1`]); this is an
-/// interpreter-level forward and carries no C-profile arm (see
+/// `func__args__(space, w_obj, args)` ([`crate::gateway::builtin_code_funcrun_obj`]);
+/// this is an interpreter-level forward and carries no C-profile arm (see
 /// [`call_args_in_frame`]). Other builtin code prepends `w_obj` and uses
 /// the residual `call_args` tail.
 pub(crate) fn call_obj_args_arguments(
@@ -2988,14 +2988,15 @@ pub(crate) fn call_obj_args_arguments(
     if is_user_pycode_function(func) {
         return funcrun_obj(func, w_obj, args);
     }
-    let code = if func.is_null() {
-        PY_NULL
-    } else {
-        unsafe { crate::getcode(func) }
-    };
-    if !code.is_null() && unsafe { crate::gateway::is_builtin_code(code) } {
-        if let Some(func_args) = unsafe { crate::gateway::builtin_code_passthrough1(code) } {
-            return call_passthrough1(func_args, w_obj, args);
+    // `baseobjspace.py call_obj_args`: `isinstance(w_callable, Function)`.
+    // `__new__` and `__init__` may be any object.
+    if !func.is_null() && unsafe { crate::is_function_carrier(func) } {
+        let code = unsafe { crate::getcode(func) };
+        if !code.is_null()
+            && unsafe { crate::gateway::is_builtin_code(code) }
+            && unsafe { crate::gateway::builtin_code_passthrough1(code) }.is_some()
+        {
+            return unsafe { crate::gateway::builtin_code_funcrun_obj(code, w_obj, args) };
         }
     }
     // `prepend` → `replace_arguments` allocates a new positional array.
@@ -4117,23 +4118,6 @@ fn first_unexpected_keyword_name(
     None
 }
 
-/// `BuiltinCodePassThroughArguments0.funcrun` (`gateway.py`).
-fn call_passthrough0(
-    func_args: crate::gateway::BuiltinCodePassThroughFn0,
-    arguments: &crate::argument::Arguments,
-) -> PyResult {
-    func_args(arguments)
-}
-
-/// `BuiltinCodePassThroughArguments1.funcrun_obj` (`gateway.py`).
-fn call_passthrough1(
-    func_args: crate::gateway::BuiltinCodePassThroughFn1,
-    w_obj: PyObjectRef,
-    arguments: &crate::argument::Arguments,
-) -> PyResult {
-    func_args(w_obj, arguments)
-}
-
 /// `W_PyCWrapperObject.descr_call(..., w_self, __args__)`
 /// (`cpyext/methodobject.py`).
 fn call_passthrough_wrapper(
@@ -4533,7 +4517,7 @@ pub fn call_with_kwargs_in_ctx_impl(
                         let values_now = rooted_values();
                         crate::argument::Arguments::with_kw(&pos_now, &names_now, &values_now)
                     },
-                    |arguments| call_passthrough0(func_args, arguments),
+                    |arguments| func_args(arguments),
                 );
             }
             if let Some(func_args) = unsafe { crate::gateway::builtin_code_passthrough1(code_obj) }
@@ -4547,7 +4531,7 @@ pub fn call_with_kwargs_in_ctx_impl(
                         let values_now = rooted_values();
                         crate::argument::Arguments::with_kw(&rest, &names_now, &values_now)
                     },
-                    |arguments| call_passthrough1(func_args, current_pos_arg(0), arguments),
+                    |arguments| func_args(current_pos_arg(0), arguments),
                 );
             }
             // Signature-bearing builtins bind keywords into positional

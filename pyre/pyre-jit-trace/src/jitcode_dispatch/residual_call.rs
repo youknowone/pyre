@@ -11990,7 +11990,7 @@ pub(crate) fn dispatch_residual_call_iRd_kind_at<Sym: WalkSym>(
     // Clear at the arm entry so declined/folded paths uphold the same
     // invariant as the concrete-execution success arm.
     ctx.clear_last_exc_value();
-    let funcptr = read_int_reg(code, op, 0, ctx)?;
+    let funcptr = read_call_target(code, op, 0, ctx)?;
     let (mut r_args, arg_width) = read_ref_var_list(code, op, 1, ctx)?;
     let descr_offset = 1 + arg_width;
     let descr_index = decode_descr_index(code, op, descr_offset);
@@ -13317,7 +13317,7 @@ pub(crate) fn dispatch_residual_call_iIRd_kind<Sym: WalkSym>(
     if !preserve_last_exc_for_handler {
         clear_walk_exception(ctx);
     }
-    let funcptr = read_int_reg(code, op, 0, ctx)?;
+    let funcptr = read_call_target(code, op, 0, ctx)?;
     let (i_args, i_width) = read_int_var_list(code, op, 1, ctx)?;
     let (mut r_args, r_width) = read_ref_var_list(code, op, 1 + i_width, ctx)?;
     let descr_offset = 1 + i_width + r_width;
@@ -14736,7 +14736,7 @@ pub(crate) fn dispatch_residual_call_iIRFd_kind<Sym: WalkSym>(
     // execute_varargs (pyjitpl.py) clear_exception at every
     // residual-call entry; see dispatch_residual_call_iRd_kind.
     ctx.clear_last_exc_value();
-    let funcptr = read_int_reg(code, op, 0, ctx)?;
+    let funcptr = read_call_target(code, op, 0, ctx)?;
     let (i_args, i_width) = read_int_var_list(code, op, 1, ctx)?;
     let (r_args, r_width) = read_ref_var_list(code, op, 1 + i_width, ctx)?;
     let (f_args, f_width) = read_float_var_list(code, op, 1 + i_width + r_width, ctx)?;
@@ -15076,7 +15076,7 @@ pub(crate) fn dispatch_conditional_call_ir_v<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
 ) -> Result<(DispatchOutcome, usize), DispatchError> {
     let cond = read_int_reg(code, op, 0, ctx)?;
-    let funcptr = read_int_reg(code, op, 1, ctx)?;
+    let funcptr = read_call_target(code, op, 1, ctx)?;
     let (argboxes, argbox_types, descr, descr_offset) = read_cond_record_ir_tail(code, op, ctx)?;
     let call_descr = cond_record_call_descr(&descr, code, op, descr_offset)?;
     // pyjitpl.py `opimpl_conditional_call_ir_v`: ConstInt(0) returns without recording.
@@ -15195,7 +15195,7 @@ fn dispatch_conditional_call_value_ir<Sym: WalkSym>(
     opcode: OpCode,
     dst_bank: char,
 ) -> Result<(DispatchOutcome, usize), DispatchError> {
-    let funcptr = read_int_reg(code, op, 1, ctx)?;
+    let funcptr = read_call_target(code, op, 1, ctx)?;
     let (argboxes, argbox_types, descr, descr_offset) = read_cond_record_ir_tail(code, op, ctx)?;
     let call_descr = cond_record_call_descr(&descr, code, op, descr_offset)?;
     let dst = code[op.pc + 1 + descr_offset + 2] as usize;
@@ -15381,7 +15381,7 @@ fn dispatch_record_known_result_ir<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     first: OpRef,
 ) -> Result<(DispatchOutcome, usize), DispatchError> {
-    let funcptr = read_int_reg(code, op, 1, ctx)?;
+    let funcptr = read_call_target(code, op, 1, ctx)?;
     let (argboxes, argbox_types, descr, descr_offset) = read_cond_record_ir_tail(code, op, ctx)?;
     let call_descr = cond_record_call_descr(&descr, code, op, descr_offset)?;
     let allboxes = build_allboxes(

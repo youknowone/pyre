@@ -1081,13 +1081,21 @@ pub struct WrapperCall {
 /// `self.docstring = doc or func.__doc__`). It is consulted by
 /// `BuiltinCode::getdocstring`, which is the lazy fallback used by
 /// `Function.fget_func_doc` (function.py).
+///
+/// `gateway.py BuiltinCode._immutable_ = True`: the registration that builds
+/// the code object, its type or its module writes every field before the code
+/// object is reachable from a program.
 #[repr(C)]
 #[majit_macros::jit_immutable_fields(
     "name",
     "func",
     "func_args0",
     "func_args1",
+    "fastfunc_0",
+    "fastfunc_1",
     "fastfunc_2",
+    "fastfunc_3",
+    "fastfunc_4",
     "docstring",
     "fast_natural_arity",
     "sig",
@@ -1509,7 +1517,10 @@ pub unsafe fn builtin_code_fastcall_0(
     let bc = code as *const BuiltinCode;
     // pyre-only fallback: PyPy `BuiltinCode0` always has `fastfunc_0`.
     match unsafe { ((*bc).fastfunc_0, (*bc).wrapper.is_null()) } {
-        (Some(fastfunc), true) => crate::host_seam::catch_sandbox_stub(fastfunc),
+        // The closure calls the slot's value; passing the pointer itself
+        // leaves the call inside the generic helper, away from the slot.
+        #[allow(clippy::redundant_closure)]
+        (Some(fastfunc), true) => crate::host_seam::catch_sandbox_stub(|| fastfunc()),
         _ => unsafe { builtin_code_call(code, &[]) },
     }
 }
@@ -1742,10 +1753,17 @@ pub(crate) unsafe fn builtin_code_check_receiver(
     // and let a receiverless call past an owner carrying no layout test.
     let receiver = positional.first().copied().filter(|r| !r.is_null());
     let owner = unsafe { &*owner };
-    let accepted = matches!(receiver, Some(receiver)
-        if owner.is_instance.is_none_or(|is_instance| is_instance(receiver)));
-    if accepted {
-        return Ok(());
+    if let Some(receiver) = receiver {
+        // The call reads its function from the `is_instance` field, so the
+        // call family is that field's value set (`rpbc.py
+        // FunctionReprBase.call`).
+        let accepted = match owner.is_instance {
+            Some(is_instance) => is_instance(receiver),
+            None => true,
+        };
+        if accepted {
+            return Ok(());
+        }
     }
     receiver_mismatch(owner.type_name, unsafe { (*code).name }, receiver)?;
     Ok(())
@@ -2300,6 +2318,25 @@ pub unsafe fn builtin_code_passthrough0(obj: PyObjectRef) -> Option<BuiltinCodeP
 #[inline]
 pub unsafe fn builtin_code_passthrough1(obj: PyObjectRef) -> Option<BuiltinCodePassThroughFn1> {
     unsafe { (*(obj as *const BuiltinCode)).func_args1 }
+}
+
+/// `gateway.py BuiltinCodePassThroughArguments1.funcrun_obj`:
+/// `self.func__args__(space, w_obj, args)`. The receiver is checked here, as
+/// the `except DescrMismatch` arm does upstream: a body reads the layout of
+/// `w_obj` without testing it.
+///
+/// # Safety
+/// `code` must point to a valid `BuiltinCode` whose `func_args1` is set.
+pub unsafe fn builtin_code_funcrun_obj(
+    code: PyObjectRef,
+    w_obj: PyObjectRef,
+    args: &crate::argument::Arguments,
+) -> Result<PyObjectRef, crate::PyError> {
+    unsafe { builtin_code_check_receiver(code as *const BuiltinCode, &[w_obj]) }?;
+    match unsafe { (*(code as *const BuiltinCode)).func_args1 } {
+        Some(func_args) => func_args(w_obj, args),
+        None => unreachable!("builtin_code_funcrun_obj on a non-passthrough BuiltinCode"),
+    }
 }
 
 /// `W_PyCWrapperObject.func` plus `descr_call(..., __args__)`, when this

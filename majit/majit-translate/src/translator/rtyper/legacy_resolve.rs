@@ -965,7 +965,10 @@ fn infer_concrete_from_op(
         // integer-op backward-constraint pass (`resolve_types`) can
         // upgrade operands of pure integer ops to `Signed` before
         // leftover Unknown fails `setconcretetype`.
-        OpKind::Input { ty, .. } => valuetype_to_concrete_for_legacy(ty, raw_alloc_flavor_structs),
+        OpKind::Input { ty, class_root, .. } => valuetype_to_concrete_for_legacy(
+            &crate::model::input_func_arg_type(ty, class_root.as_deref()),
+            raw_alloc_flavor_structs,
+        ),
         // Field / array reads whose declared `ty` is pyre-only Unknown
         // default to `ConcreteType::GcRef` so the value reaches
         // regalloc. RPython's rtyper resolves the field / element type

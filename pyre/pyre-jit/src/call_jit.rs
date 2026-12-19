@@ -2331,6 +2331,7 @@ pub fn publish_pyre_host_hooks() {
         symbolic_fnaddr_path_resolver: Some(
             pyre_jit_trace::runtime_fnaddr_patch::symbolic_fnaddr_path,
         ),
+        call_entry_resolver: Some(pyre_jit_trace::runtime_fnaddr_patch::call_entry_address),
         assertion_error_typeptr: Some(assertion_error_typeptr_adapter),
         make_quasi_immut_descr: Some(make_portal_quasi_immut_descr),
         jitcode_pc_raise_keeps_existing_traceback: Some(

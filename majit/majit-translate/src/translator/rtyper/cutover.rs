@@ -10616,26 +10616,29 @@ fn rtype_skip_wrapper_subjects(
     }
 }
 
-/// Record one PBC `CallFamily` row for the generated builtin wrappers.
+/// Annotate the one call site of the generated builtin wrappers.
 ///
-/// Upstream `gateway.py` `BuiltinCode1.fastcall_1` calls
-/// `self.fastfunc_1(...)`; `bookkeeper.py` `consider_call_site` then
-/// `description.py` `FunctionDesc.consider_call_site` records that
-/// `SomePBC` as one row. Two-phase subjects skip `FunctionDesc.pycall`,
-/// and `builtin_code_call` is `dont_look_inside`. Install each
-/// annotated subject on `FunctionDesc.cache` (`GraphCacheKey::None`)
-/// and consider the generated `simple_call(func, slice)` shape once.
-/// The family is normalized by `normalizecalls.py`
-/// `perform_normalizations` → `normalize_call_familes` (called from
-/// `run_phase_b_rtype_isolated` after this function).
-fn consider_builtin_wrapper_call_site(
+/// `gateway.py` `BuiltinCode1.fastcall_1` calls `self.fastfunc_1(...)`,
+/// a `SomePBC` of every wrapper. `builtin_code_call` is
+/// `dont_look_inside`, so no annotated graph holds that call:
+/// `bookkeeper.py` `emulate_pbc_call` stands for it. Its `pbc_call` runs
+/// each wrapper with the same argument cell and `unionof`s the results,
+/// and the readers of a widened list reflow here, before `simplify`.
+/// `compute_at_fixpoint` then records the row of
+/// `emulated_pbc_calls`, and `normalize_call_familes` finds lists that
+/// are already `same_as`.
+///
+/// Two-phase subjects skip `FunctionDesc.pycall`; install each annotated
+/// subject on `FunctionDesc.cache` (`GraphCacheKey::None`) for
+/// `cachedgraph` to return.
+fn emulate_builtin_wrapper_call_site(
     call_registry: &CallRegistry,
     annotator: &crate::annotator::annrpython::RPythonAnnotator,
     builtin_wrapper_graphs: &[crate::parse::CallPath],
 ) -> Result<(), crate::annotator::model::AnnotatorError> {
-    use crate::annotator::argument::simple_args;
-    use crate::annotator::description::{FunctionDesc, GraphCacheKey};
-    use crate::annotator::model::{AnnotatorError, SomeValue};
+    use crate::annotator::bookkeeper::EmulatedPbcCallKey;
+    use crate::annotator::description::{DescEntry, GraphCacheKey};
+    use crate::annotator::model::{AnnotatorError, SomePBC, SomeValue};
 
     let annotated: Vec<(&crate::parse::CallPath, crate::flowspace::model::GraphRef)> = {
         let tp = call_registry.two_phase();
@@ -10648,19 +10651,12 @@ fn consider_builtin_wrapper_call_site(
             })
             .collect()
     };
-    let mut descs: Vec<Rc<RefCell<FunctionDesc>>> = Vec::new();
+    let mut descs: Vec<DescEntry> = Vec::new();
     let mut s_arg: Option<SomeValue> = None;
-    let mut s_result: Option<SomeValue> = None;
     for (path, graph) in &annotated {
         let args = graph.borrow().getargs();
         if s_arg.is_none() {
-            s_arg = Some(
-                args.first()
-                    .and_then(|a| annotator.annotation(a))
-                    .unwrap_or(SomeValue::Impossible),
-            );
-            let ret = graph.borrow().getreturnvar();
-            s_result = Some(annotator.annotation(&ret).unwrap_or(SomeValue::Impossible));
+            s_arg = args.first().and_then(|a| annotator.annotation(a));
         }
         let Some(entry) = call_registry.lookup(&FunctionPathKey::from(*path)) else {
             return Err(AnnotatorError::new(format!(
@@ -10696,14 +10692,19 @@ fn consider_builtin_wrapper_call_site(
                 cache.insert(GraphCacheKey::None, pg);
             }
         }
-        descs.push(desc_rc);
+        descs.push(DescEntry::function(desc_rc));
     }
-    if descs.is_empty() {
+    let Some(s_arg) = s_arg else {
         return Ok(());
-    }
-    let args = simple_args(vec![s_arg.unwrap_or(SomeValue::Impossible)]);
-    let s_result = s_result.unwrap_or(SomeValue::Impossible);
-    FunctionDesc::consider_call_site(&descs, &args, &s_result, None)
+    };
+    annotator.bookkeeper.emulate_pbc_call(
+        EmulatedPbcCallKey::Text("builtin wrappers".to_string()),
+        &SomeValue::PBC(SomePBC::new(descs, false)),
+        &[s_arg],
+        &[],
+        None,
+    )?;
+    annotator.complete_pending_blocks_and_specializations()
 }
 
 /// Drive every blocked subject once more; the ones left are still blocked.
@@ -11184,6 +11185,23 @@ fn run_two_phase_prepass_inner(
             return;
         }
     };
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        emulate_builtin_wrapper_call_site(call_registry, &annotator, builtin_wrapper_graphs)
+    })) {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            rtype_skip_wrapper_subjects(call_registry, builtin_wrapper_graphs, &format!("{err}"));
+        }
+        Err(payload) => {
+            let msg = crate::annotator::model::panic_payload_text(&*payload)
+                .unwrap_or_else(|| "<unrecognised panic payload>".to_string());
+            rtype_skip_wrapper_subjects(
+                call_registry,
+                builtin_wrapper_graphs,
+                &format!("panicked: {msg}"),
+            );
+        }
+    }
     annotator.seed_all_annotated_return_vars();
 
     // ── Phase B — rtype-all with per-graph isolation ─────────────────
@@ -11191,13 +11209,7 @@ fn run_two_phase_prepass_inner(
     // progress survives even if this call is cut short.
     // `normalizecalls.py` `perform_normalizations` runs at the tail of
     // the isolated simplify inside `run_phase_b_rtype_isolated`.
-    run_phase_b_rtype_isolated(
-        call_registry,
-        determinism_trace,
-        &paths,
-        function_graphs,
-        builtin_wrapper_graphs,
-    );
+    run_phase_b_rtype_isolated(call_registry, determinism_trace, &paths, function_graphs);
 
     // rtype-skipped subjects are never published; their adapter tables
     // have no later reader. Drop them here so they do not sit under
@@ -11239,7 +11251,6 @@ fn run_phase_b_rtype_isolated(
     determinism_trace: bool,
     paths: &[&crate::parse::CallPath],
     function_graphs: &crate::codewriter::call::GraphStore,
-    builtin_wrapper_graphs: &[crate::parse::CallPath],
 ) {
     use crate::flowspace::model::{BlockRef, GraphKey, GraphRef};
     let Ok((annotator, rtyper)) = call_registry.ensure_session() else {
@@ -11277,26 +11288,6 @@ fn run_phase_b_rtype_isolated(
     record_tdc_cuts_for_subjects(&annotator, call_registry, function_graphs);
     let callsite_callees = snapshot_callsite_callees(&annotator, call_registry);
     run_annotator_simplify_isolated(&annotator, call_registry, determinism_trace);
-    // Keep `consider_builtin_wrapper_call_site` here: two-phase subjects
-    // skip `FunctionDesc.pycall`, so the generated wrappers need their
-    // PBC call-family row before the whole-program driver.
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        consider_builtin_wrapper_call_site(call_registry, &annotator, builtin_wrapper_graphs)
-    })) {
-        Ok(Ok(())) => {}
-        Ok(Err(err)) => {
-            rtype_skip_wrapper_subjects(call_registry, builtin_wrapper_graphs, &format!("{err}"));
-        }
-        Err(payload) => {
-            let msg = crate::annotator::model::panic_payload_text(&*payload)
-                .unwrap_or_else(|| "<unrecognised panic payload>".to_string());
-            rtype_skip_wrapper_subjects(
-                call_registry,
-                builtin_wrapper_graphs,
-                &format!("panicked: {msg}"),
-            );
-        }
-    }
     // Upstream `annrpython.py` `RPythonAnnotator.simplify` runs
     // `normalizecalls.py` `perform_normalizations` after
     // `compute_at_fixpoint` when `block_subset is None`. Isolated
@@ -34901,6 +34892,69 @@ mod tests {
         );
     }
 
+    /// The emulated call unions two wrappers' separate argument lists
+    /// while blocks can still reflow, so the row it leaves has nothing to
+    /// union once the annotator is frozen.
+    #[test]
+    fn builtin_wrapper_call_site_unions_argument_lists_before_the_freeze() {
+        use crate::annotator::listdef::ListDef;
+        use crate::annotator::model::{SomeList, SomeValue, s_bool, s_int};
+        use crate::translator::rtyper::normalizecalls::perform_normalizations;
+
+        let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
+        let registry = CallRegistry::new(ann.bookkeeper.clone());
+        let mut wrappers = Vec::new();
+        for (name, item) in [("__majit_wrap_a", s_bool()), ("__majit_wrap_b", s_int())] {
+            let path = crate::parse::CallPath::from_segments(["owner", name]);
+            let graph = builtin_wrapper_test_graph(name, &["args"]);
+            let list = SomeValue::List(SomeList::new(ListDef::new(
+                Some(ann.bookkeeper.clone()),
+                item,
+                false,
+                false,
+            )));
+            bind_builtin_wrapper_test_graph(&ann, &graph, &[list.clone()], list.clone());
+            // A reader of the item, as `args[0]` leaves one.
+            let SomeValue::List(l) = &list else {
+                unreachable!("built as a list")
+            };
+            let start = graph.borrow().startblock.clone();
+            let _ =
+                l.listdef
+                    .read_item(Some(crate::annotator::bookkeeper::PositionKey::from_refs(
+                        &graph, &start, 0,
+                    )));
+            registry.get_or_register(
+                FunctionPathKey::from(&path),
+                Signature::new(vec!["args".to_string()], None, None),
+            );
+            insert_builtin_wrapper_test_subject(&registry, &path, &graph);
+            wrappers.push((path, graph));
+        }
+        let paths: Vec<_> = wrappers.iter().map(|(path, _)| path.clone()).collect();
+
+        emulate_builtin_wrapper_call_site(&registry, &ann, &paths)
+            .expect("emulate_builtin_wrapper_call_site");
+
+        let lists: Vec<_> = wrappers
+            .iter()
+            .map(
+                |(_, graph)| match ann.binding(&graph.borrow().getargs()[0]) {
+                    SomeValue::List(l) => l.listdef,
+                    other => panic!("argument is a list, got {other:?}"),
+                },
+            )
+            .collect();
+        assert!(lists[0].same_as(&lists[1]), "one list for the whole family");
+        assert!(matches!(lists[0].s_value(), SomeValue::Integer(_)));
+
+        ann.bookkeeper
+            .compute_at_fixpoint()
+            .expect("compute_at_fixpoint");
+        *ann.frozen.borrow_mut() = true;
+        perform_normalizations(&ann).expect("nothing left to union");
+    }
+
     /// Two annotated wrappers, one always-raising, share one CallFamily
     /// row; `perform_normalizations` → `normalize_call_familes` unions
     /// their arg and return annotations.
@@ -34916,6 +34970,25 @@ mod tests {
             crate::parse::CallPath::from_segments(["owner", "__majit_wrap_always_raise"]);
         let graph_ok = builtin_wrapper_test_graph("__majit_wrap_ok", &["args"]);
         let graph_raise = builtin_wrapper_test_graph("__majit_wrap_always_raise", &["args"]);
+        {
+            let exc_class = crate::flowspace::model::HOST_ENV
+                .lookup_builtin("ValueError")
+                .expect("ValueError");
+            let start = graph_raise.borrow().startblock.clone();
+            let exceptblock = graph_raise.borrow().exceptblock.clone();
+            let raise = crate::flowspace::model::Link::new(
+                vec![
+                    Hlvalue::Constant(Constant::new(ConstValue::HostObject(exc_class.clone()))),
+                    Hlvalue::Constant(Constant::new(ConstValue::HostObject(
+                        HostObject::new_instance(exc_class, Vec::new()),
+                    ))),
+                ],
+                Some(exceptblock),
+                None,
+            )
+            .into_ref();
+            start.recloseblock(vec![raise]);
+        }
         bind_builtin_wrapper_test_graph(&ann, &graph_ok, &[s_int()], s_int());
         bind_builtin_wrapper_test_graph(&ann, &graph_raise, &[s_bool()], SomeValue::Impossible);
         registry.get_or_register(
@@ -34929,8 +35002,11 @@ mod tests {
         insert_builtin_wrapper_test_subject(&registry, &path_ok, &graph_ok);
         insert_builtin_wrapper_test_subject(&registry, &path_raise, &graph_raise);
 
-        consider_builtin_wrapper_call_site(&registry, &ann, &[path_ok.clone(), path_raise.clone()])
-            .expect("consider_builtin_wrapper_call_site");
+        emulate_builtin_wrapper_call_site(&registry, &ann, &[path_ok.clone(), path_raise.clone()])
+            .expect("emulate_builtin_wrapper_call_site");
+        ann.bookkeeper
+            .compute_at_fixpoint()
+            .expect("compute_at_fixpoint");
 
         let desc_ok = registry
             .lookup(&FunctionPathKey::from(&path_ok))
@@ -34995,7 +35071,7 @@ mod tests {
         );
         insert_builtin_wrapper_test_subject(&registry, &path, &graph);
 
-        let err = consider_builtin_wrapper_call_site(&registry, &ann, &[path.clone()])
+        let err = emulate_builtin_wrapper_call_site(&registry, &ann, &[path.clone()])
             .expect_err("two-inputarg wrapper");
         let msg = err.to_string();
         assert!(

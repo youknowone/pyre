@@ -239,7 +239,7 @@ fn sys_namespace_init(args: &[PyObjectRef]) -> crate::PyResult {
     namespace_apply_kwargs(self_obj, None)
 }
 
-fn sys_namespace_init_args(
+pub fn sys_namespace_init_args(
     self_obj: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> crate::PyResult {
@@ -385,7 +385,7 @@ fn simple_namespace_new(args: &[PyObjectRef]) -> crate::PyResult {
 
 /// `namespace_new` ignores constructor arguments after the subtype; they
 /// belong to `namespace_init`. Keywords stay on `Arguments`.
-fn simple_namespace_new_args(
+pub fn simple_namespace_new_args(
     w_type: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> crate::PyResult {
@@ -444,7 +444,7 @@ fn simple_namespace_init(args: &[PyObjectRef]) -> crate::PyResult {
     namespace_apply_kwargs(pyre_object::gc_roots::shadow_stack_get(operands_sp), None)
 }
 
-fn simple_namespace_init_args(
+pub fn simple_namespace_init_args(
     self_obj: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> crate::PyResult {
@@ -908,7 +908,7 @@ fn simple_namespace_reduce(args: &[PyObjectRef]) -> crate::PyResult {
 /// CPython 3.14 `namespace_replace`: construct `type(self)()` first, require
 /// that its actual type remains a SimpleNamespace subtype, copy the source
 /// dict, then overlay keyword changes.
-fn simple_namespace_replace_args(
+pub fn simple_namespace_replace_args(
     self_obj: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> crate::PyResult {

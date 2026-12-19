@@ -246,13 +246,23 @@ pub fn stable_symbolic_fnaddr<T: std::hash::Hash>(value: &T) -> i64 {
 
 static SYMBOLIC_FNADDR_PATHS: OnceLock<Mutex<HashMap<i64, String>>> = OnceLock::new();
 
+/// True when `candidate` is `existing` with a crate (or module) prefix,
+/// so the reloc key `CallControl::fnaddr_binding_for_target` stores
+/// wins over `CallPath::canonical_key`.
+fn is_more_qualified_fnaddr_path(candidate: &str, existing: &str) -> bool {
+    candidate.len() > existing.len() && candidate.ends_with(&format!("::{existing}"))
+}
+
 pub fn record_symbolic_fnaddr(value: i64, description: String) {
     let registry = SYMBOLIC_FNADDR_PATHS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut paths = registry.lock();
     paths
         .entry(value)
         .and_modify(|existing| {
-            if description < *existing {
+            if is_more_qualified_fnaddr_path(&description, existing)
+                || (!is_more_qualified_fnaddr_path(existing, &description)
+                    && description < *existing)
+            {
                 existing.clone_from(&description);
             }
         })
@@ -291,6 +301,26 @@ pub fn symbolic_fnaddr_for_segments<'a>(segments: impl IntoIterator<Item = &'a s
 mod tests {
     use super::int_register_constant_sources;
     use crate::codewriter::insns::{BC_INT_POP, BC_INT_PUSH, BC_MOVE_I, BC_RESIDUAL_CALL_R_R};
+
+    #[test]
+    fn record_symbolic_fnaddr_prefers_crate_qualified_spelling() {
+        let hash = super::stable_symbolic_fnaddr(&"more-qualified-fnaddr-path-test");
+        super::record_symbolic_fnaddr(hash, "mod::f".into());
+        super::record_symbolic_fnaddr(hash, "crate::mod::f".into());
+        let snap = super::symbolic_fnaddr_paths_snapshot();
+        assert!(
+            snap.iter()
+                .any(|(value, path)| *value == hash && path == "crate::mod::f"),
+            "{snap:?}"
+        );
+        super::record_symbolic_fnaddr(hash, "mod::f".into());
+        let snap = super::symbolic_fnaddr_paths_snapshot();
+        assert!(
+            snap.iter()
+                .any(|(value, path)| *value == hash && path == "crate::mod::f"),
+            "{snap:?}"
+        );
+    }
 
     /// Two working registers, constants at bytes 2.. : a direct copy, a copy
     /// chain, and a push/pop pair each reach the register; an operand byte

@@ -104,9 +104,16 @@ pub(crate) mod __majit_fnaddr {
 }
 
 #[cfg(majit_fnaddr_fragments)]
+pub use __majit_fnaddr::generated_fnaddr_adapter_rows;
+#[cfg(majit_fnaddr_fragments)]
 pub use __majit_fnaddr::generated_fnaddr_rows;
 
 #[cfg(not(majit_fnaddr_fragments))]
 pub fn generated_fnaddr_rows() -> Vec<(&'static str, i64)> {
+    Vec::new()
+}
+
+#[cfg(not(majit_fnaddr_fragments))]
+pub fn generated_fnaddr_adapter_rows() -> Vec<(&'static str, i64, i64)> {
     Vec::new()
 }

@@ -810,6 +810,16 @@ impl CodeWriter {
         *self.real_rtyper_registry.borrow_mut() = None;
     }
 
+    /// Leftover fn-pointer families whose failed members were typed from
+    /// the pointer signature. Empty when this CodeWriter has no registry.
+    pub(crate) fn open_fnptr_field_families(&self) -> std::collections::HashSet<(String, String)> {
+        self.real_rtyper_registry
+            .borrow()
+            .as_ref()
+            .map(|registry| registry.open_fnptr_field_families())
+            .unwrap_or_default()
+    }
+
     /// Get-or-build the program-wide `CallRegistry` for the
     /// MAJIT_RTYPER dual-gate.  Builds once per CodeWriter run and
     /// caches; subsequent calls reuse the same `Rc`.  The registry
@@ -2254,7 +2264,7 @@ impl CodeWriter {
         // `warmspot.py WarmRunnerDesc.rewrite_jit_merge_points` after rtyping
         // and before the drain. Same seam as `lib.rs` `make_jitcodes`.
         super::support::rewrite_jit_merge_points(callcontrol, &config.jitdriver_receiver_roots);
-        callcontrol.lower_registered_indirect_calls();
+        callcontrol.lower_registered_indirect_calls(self.open_fnptr_field_families());
         self.make_jitcodes_pending(callcontrol, config)
     }
 

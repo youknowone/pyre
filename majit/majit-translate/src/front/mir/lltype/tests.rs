@@ -24793,6 +24793,153 @@ fn adt_field_read_peels_shared_borrow_of_usize_to_unsigned() {
     );
 }
 
+/// rustc captures a Copy fn pointer as Shared `&FnPtr` (`type T = fn(…)`
+/// aliases included). `history.getkind` of `Ptr(FuncType)` is `'int'`;
+/// the env load is that address, not the address of the env slot.
+fn llbc_with_fn_ptr_closure_env() -> Llbc {
+    let alias_adt = serde_json::json!({
+        "Adt": {
+            "id": 0,
+            "generics": {"regions": [], "types": [], "const_generics": [], "trait_refs": []}
+        }
+    });
+    let shared_fn = serde_json::json!({
+        "Ref": [{"Erased": null}, alias_adt, "Shared"]
+    });
+    let field = serde_json::json!({
+        "name": "_0",
+        "ty": shared_fn,
+        "attr_info": {"attributes": [], "inline": null, "rename": null, "public": false}
+    });
+    let mut ordinary = type_decl_struct(1, &["fixture", "BorrowedFn"], vec![field.clone()]);
+    ordinary["src"] = serde_json::json!("Normal");
+    let mut env = type_decl_struct(2, &["fixture", "Env"], vec![field]);
+    env["src"] = serde_json::json!({"Closure": {"info": {"kind": "FnOnce"}}});
+    llbc_with_types(
+        "fixture",
+        vec![
+            type_decl_alias(0, &["fixture", "HookFn"], unit_fn_ptr()),
+            ordinary,
+            env,
+            option_enum(3),
+        ],
+        vec![],
+    )
+}
+
+fn shared_borrow_of_fn_ptr_alias() -> TyRef {
+    fixture_ty(serde_json::json!({
+        "Ref": [
+            {"Erased": null},
+            {"Adt": {
+                "id": 0,
+                "generics": {"regions": [], "types": [], "const_generics": [], "trait_refs": []}
+            }},
+            "Shared"
+        ]
+    }))
+}
+
+#[test]
+fn adt_field_read_peels_shared_borrow_of_fn_ptr_to_int() {
+    let llbc = llbc_with_fn_ptr_closure_env();
+    let ref_fn = shared_borrow_of_fn_ptr_alias();
+    let empty = std::collections::HashSet::<String>::new();
+    let gc = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
+    assert_eq!(
+        tyref_to_value_type(&ref_fn, &llbc),
+        ValueType::Int,
+        "a borrow of a fn pointer is the function's address"
+    );
+    assert_eq!(
+        adt_field_read_value_type(
+            &ref_fn,
+            &ref_fn,
+            false,
+            false,
+            &llbc,
+            no_tombstoned_leaves(),
+            &gc,
+            &empty,
+            None
+        ),
+        ValueType::Int,
+        "an ordinary struct's &fn field is the function's address"
+    );
+    assert_eq!(
+        adt_field_read_value_type(
+            &ref_fn,
+            &ref_fn,
+            false,
+            true,
+            &llbc,
+            no_tombstoned_leaves(),
+            &gc,
+            &empty,
+            None
+        ),
+        ValueType::Int,
+        "a closure-env &fn capture is the fn address"
+    );
+    let ordinary = llbc.type_by_id(1).expect("ordinary struct");
+    let env = llbc.type_by_id(2).expect("closure env");
+    assert_eq!(
+        tyref_to_attr_value_type_for_struct_field(&ref_fn, ordinary, &llbc, &gc, &empty, None),
+        ValueType::Int,
+        "FORCE-attr rows match the Int-banked getfield"
+    );
+    assert_eq!(
+        tyref_to_attr_value_type_for_struct_field(&ref_fn, env, &llbc, &gc, &empty, None),
+        ValueType::Int,
+        "FORCE-attr rows for a closure-env fn capture match the Int-banked getfield"
+    );
+    let spelling = super::closure_env_shared_primitive_layout_spelling(true, &ref_fn, &llbc)
+        .expect("closure-env &fn intern spelling");
+    assert!(
+        spelling.starts_with("fn(") || spelling.starts_with("fn "),
+        "intern of the capture is the fn address spelling, got {spelling}"
+    );
+}
+
+#[test]
+fn intern_of_option_of_fn_ptr_alias_is_option_of_fn() {
+    let llbc = llbc_with_fn_ptr_closure_env();
+    let option_ty = fixture_ty(option_adt_node(
+        3,
+        serde_json::json!({
+            "Adt": {
+                "id": 0,
+                "generics": {"regions": [], "types": [], "const_generics": [], "trait_refs": []}
+            }
+        }),
+    ));
+    let empty = std::collections::HashSet::<String>::new();
+    let gc = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
+    let spelling = super::tyref_to_field_layout_string_with(
+        &option_ty,
+        &llbc,
+        &gc,
+        &empty,
+        no_tombstoned_leaves(),
+        None,
+    );
+    assert!(
+        spelling.contains("fn(") || spelling.contains("fn "),
+        "Option of a fn-ptr alias interns as Option<fn(…)>, got {spelling}"
+    );
+    assert!(
+        !spelling.contains("HookFn"),
+        "intern must peel the alias, got {spelling}"
+    );
+    let mut aliases = super::FnPtrAliasDecls::default();
+    aliases.absorb(&llbc);
+    let harvested = aliases.spellings();
+    assert!(
+        harvested.contains("HookFn") && harvested.contains("fixture::HookFn"),
+        "harvest records the alias spellings, got {harvested:?}"
+    );
+}
+
 /// `#[repr(transparent)] struct ScalarWrapper { depth: usize, _not_send: PhantomData }`
 /// plus a rustc closure env that captures `&ScalarWrapper`.
 fn llbc_with_transparent_scalar_closure_env() -> (Llbc, TyRef, TyRef) {

@@ -107,8 +107,11 @@ impl JitCallTarget {
 
     /// Pair both pointers with the full funcaddr word. The pointer
     /// narrowing drops bits above `usize` on wasm32; `fnaddr_word`
-    /// keeps the symbolic-hash tag for `is_symbolic_fnaddr`.
+    /// keeps the symbolic-hash tag for `is_symbolic_fnaddr`. A word read
+    /// from a function-pointer field names its call entry here
+    /// ([`crate::CallEntryResolver`]).
     pub fn from_fnaddr(funcptr: i64) -> Self {
+        let funcptr = crate::pyjitpl::call_entry_address(funcptr);
         let ptr = funcptr as *const ();
         Self {
             trace_ptr: ptr,

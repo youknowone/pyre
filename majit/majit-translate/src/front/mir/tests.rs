@@ -24124,6 +24124,75 @@ fn alias_subst_fn_ptr_lowers_substituted_argument() {
     assert_eq!(ft.result, LowLevelType::Signed);
 }
 
+/// A leaf that two type declarations share names neither, so only the
+/// alias's own paths are harvested.
+#[test]
+fn fn_ptr_alias_harvest_skips_a_leaf_another_type_shares() {
+    let decl = |id: u64, module: &str, body: serde_json::Value| {
+        type_decl_generic_alias(id, &["fixture", module, "HookFn"], &[], 0, body)
+    };
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![
+            decl(0, "a", alias_fn_ptr(i64_ty(), i64_ty())),
+            decl(1, "b", i64_ty()),
+        ],
+        vec![],
+    );
+    let mut aliases = super::FnPtrAliasDecls::default();
+    aliases.absorb(&llbc);
+    let harvested = aliases.spellings();
+    assert!(harvested.contains("fixture::a::HookFn"), "{harvested:?}");
+    assert!(harvested.contains("a::HookFn"), "{harvested:?}");
+    assert!(!harvested.contains("HookFn"), "{harvested:?}");
+    assert!(!harvested.contains("b::HookFn"), "{harvested:?}");
+}
+
+/// Another artefact's type decides too, in either order.
+#[test]
+fn fn_ptr_alias_spelling_shared_across_artefacts_is_dropped() {
+    let one = |krate: &str, body: serde_json::Value| {
+        let path = [krate, "m", "HookFn"];
+        llbc_with_types(
+            krate,
+            vec![type_decl_generic_alias(0, &path, &[], 0, body)],
+            vec![],
+        )
+    };
+    let alias = one("a", alias_fn_ptr(i64_ty(), i64_ty()));
+    let other = one("b", i64_ty());
+    for artefacts in [[&alias, &other], [&other, &alias]] {
+        let mut aliases = super::FnPtrAliasDecls::default();
+        for llbc in artefacts {
+            aliases.absorb(llbc);
+        }
+        let harvested = aliases.spellings();
+        assert!(harvested.contains("a::m::HookFn"), "{harvested:?}");
+        assert_eq!(harvested.len(), 1, "{harvested:?}");
+    }
+}
+
+/// A short spelling of the alias can be the full path of another type.
+#[test]
+fn fn_ptr_alias_spelling_that_is_another_types_full_path_is_dropped() {
+    let one = |path: &[&str], body: serde_json::Value| {
+        llbc_with_types(
+            path[0],
+            vec![type_decl_generic_alias(0, path, &[], 0, body)],
+            vec![],
+        )
+    };
+    let mut aliases = super::FnPtrAliasDecls::default();
+    aliases.absorb(&one(
+        &["a", "b", "HookFn"],
+        alias_fn_ptr(i64_ty(), i64_ty()),
+    ));
+    aliases.absorb(&one(&["b", "HookFn"], i64_ty()));
+    let harvested = aliases.spellings();
+    assert!(harvested.contains("a::b::HookFn"), "{harvested:?}");
+    assert_eq!(harvested.len(), 1, "{harvested:?}");
+}
+
 /// Both fn-pointer renders of `type Alias<T> = fn(T) -> T` spell `i64`
 /// (`charon_type_value_to_ast_string_with`).
 #[test]
@@ -108541,6 +108610,30 @@ fn real_unwrap_or_else_fn_item_input_starts_at_bottom() {
         matches!(cells.get(1), Some(SomeValue::Impossible)),
         "slot 1 (`f`) must start at bottom for the caller's function PBC; cells={cells:?}\n{}",
         graph.dump()
+    );
+
+    // `rpbc.py` `FunctionRepr.lowleveltype` is `Void`: `call.py` drops the
+    // slot from NON_VOID_ARGS and `regalloc.py` gives it no register.
+    let mut cc = crate::call::CallControl::new();
+    let path = crate::parse::CallPath::from_segments(["unwrap_or_else_w_none"]);
+    cc.register_function_graph(path.clone(), graph.clone());
+    assert_eq!(
+        cc.declared_non_void_arg_classes(&path).as_deref(),
+        Some("r")
+    );
+    crate::translator::rtyper::legacy_annotator::annotate(graph);
+    crate::translator::rtyper::legacy_resolve::resolve_types(graph, &Default::default());
+    let inputs = &graph.block(graph.startblock).inputargs;
+    let kinds: Vec<_> = inputs
+        .iter()
+        .map(crate::model::FunctionGraph::concretetype_of)
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            crate::model::ConcreteType::GcRef,
+            crate::model::ConcreteType::Void
+        ]
     );
 }
 

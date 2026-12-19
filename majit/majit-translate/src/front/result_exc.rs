@@ -4337,12 +4337,16 @@ fn lower_result_exc_returns_inner(
     finish_sum_returns(graph, sum, rewritten)
 }
 
-/// True when some block's `Call` result flows straight to `returnblock`
-/// through pure positional forwarding — the `return f(...)?` tail-forward
-/// shape.  Used by [`lower_result_exc_returns_for_sum`] to accept scoped callees
-/// that forward an unscoped callee's `Result` directly (the caller-rule
-/// capture only records scoped callees, so such sites never reach
+/// True when some block's direct or indirect call result flows straight to
+/// `returnblock` through pure positional forwarding — the `return f(...)?`
+/// tail-forward shape.  Used by [`lower_result_exc_returns_for_sum`] to accept
+/// scoped callees that forward an unscoped callee's `Result` directly (the
+/// caller-rule capture only records scoped callees, so such sites never reach
 /// `rewire_result_exc_call_sites`).
+///
+/// `exceptiontransform.py` `ExceptionTransformer.transform_block` /
+/// `gen_exc_check` treat `direct_call` and `indirect_call` the same
+/// (`raise_analyzer.can_raise(op)`).
 fn has_tail_forwarded_call_result(graph: &FunctionGraph) -> bool {
     for bi in 0..graph.blocks.len() {
         for op in &graph.blocks[bi].operations {
@@ -26326,6 +26330,47 @@ mod static_result_shell_tests {
         assert!(err.contains("no rewritable returns"));
         assert_eq!(graph.blocks[entry.0].exits[0].target, graph.returnblock);
         assert!(return_link_values(&graph).contains(&forwarded));
+    }
+
+    /// `return (*fnptr)(...)` with no Ok/Err ctor: the IndirectCall result
+    /// forwards to returnblock, the same tail-forward shape as a DirectCall.
+    /// `has_tail_forwarded_call_result` accepts it so the callee is published
+    /// (`exceptiontransform.py` `ExceptionTransformer.transform_block`).
+    #[test]
+    fn a_tail_forwarded_indirect_call_result_is_accepted() {
+        let mut graph = FunctionGraph::new("tail_indirect");
+        let start = graph.startblock;
+        let funcptr = graph.alloc_value_var();
+        let arg = graph.alloc_value_var();
+        graph.blocks[start.0].inputargs = vec![funcptr.clone(), arg.clone()];
+        let r = graph
+            .push_op_var(
+                start,
+                OpKind::IndirectCall {
+                    funcptr,
+                    args: vec![arg],
+                    graphs: None,
+                    family_key: Some(crate::model::IndirectFamilyKey::fnptr_field(
+                        "BuiltinCode",
+                        "func_args1",
+                    )),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .expect("indirect call result");
+        graph.set_goto(start, graph.returnblock, vec![r.clone()]);
+
+        assert_eq!(
+            lower_result_exc_returns_for_sum(&mut graph, 0, pyerror_spec(), None)
+                .expect("tail-forwarded IndirectCall is accepted"),
+            0
+        );
+        assert!(graph.blocks[start.0].operations.iter().any(|op| {
+            matches!(op.kind, OpKind::IndirectCall { .. }) && op.result.as_ref() == Some(&r)
+        }));
+        assert_eq!(graph.blocks[start.0].exits[0].target, graph.returnblock);
+        assert!(return_link_values(&graph).contains(&r));
     }
 
     #[test]

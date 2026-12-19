@@ -8613,7 +8613,7 @@ crate::builtin_wrapper_descriptor!(
     __majit_wrap_exc_value_error_descr_new
 );
 
-fn __majit_wrap_exc_value_error_descr_new_args(
+pub fn __majit_wrap_exc_value_error_descr_new_args(
     w_type: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
@@ -8709,35 +8709,35 @@ fn exc_init_passthrough_no_keywords(
     init(&flat)
 }
 
-fn exc_base_exception_init_args(
+pub fn exc_base_exception_init_args(
     w_self: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
     exc_init_passthrough_no_keywords(w_self, args, "BaseException", exc_base_exception_init)
 }
 
-fn exc_stop_iteration_init_args(
+pub fn exc_stop_iteration_init_args(
     w_self: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
     exc_init_passthrough_no_keywords(w_self, args, "StopIteration", exc_stop_iteration_init)
 }
 
-fn exc_system_exit_init_args(
+pub fn exc_system_exit_init_args(
     w_self: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
     exc_init_passthrough_no_keywords(w_self, args, "SystemExit", exc_system_exit_init)
 }
 
-fn exc_syntax_error_init_args(
+pub fn exc_syntax_error_init_args(
     w_self: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
     exc_init_passthrough_no_keywords(w_self, args, "SyntaxError", exc_syntax_error_init)
 }
 
-fn exc_unicode_translate_error_init_args(
+pub fn exc_unicode_translate_error_init_args(
     w_self: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
@@ -8749,7 +8749,7 @@ fn exc_unicode_translate_error_init_args(
     )
 }
 
-fn exc_unicode_decode_error_init_args(
+pub fn exc_unicode_decode_error_init_args(
     w_self: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
@@ -8761,7 +8761,7 @@ fn exc_unicode_decode_error_init_args(
     )
 }
 
-fn exc_unicode_encode_error_init_args(
+pub fn exc_unicode_encode_error_init_args(
     w_self: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
@@ -8773,7 +8773,7 @@ fn exc_unicode_encode_error_init_args(
     )
 }
 
-fn exception_group_init_args(
+pub fn exception_group_init_args(
     w_self: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
@@ -9777,7 +9777,7 @@ fn exc_os_error_init(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError
     Ok(pyre_object::w_none())
 }
 
-fn exc_os_error_init_args(
+pub fn exc_os_error_init_args(
     w_self: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
@@ -10189,7 +10189,7 @@ fn exc_import_error_init(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyE
     exc_import_error_init_from(w_self, &args[1..], None)
 }
 
-fn exc_import_error_init_args(
+pub fn exc_import_error_init_args(
     w_self: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
@@ -10281,7 +10281,7 @@ fn exc_name_error_init(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyErr
     exc_name_error_init_from(w_self, &args[1..], None)
 }
 
-fn exc_name_error_init_args(
+pub fn exc_name_error_init_args(
     w_self: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
@@ -10347,7 +10347,7 @@ fn exc_attribute_error_init(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::
     exc_attribute_error_init_from(w_self, &args[1..], None)
 }
 
-fn exc_attribute_error_init_args(
+pub fn exc_attribute_error_init_args(
     w_self: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
@@ -10576,7 +10576,7 @@ pub fn exc_os_error_new(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyEr
     os_error_family_new(args, exc_os_error)
 }
 
-fn exc_os_error_new_args(
+pub fn exc_os_error_new_args(
     w_type: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
@@ -10589,7 +10589,7 @@ pub(crate) fn exc_file_not_found_error_new(
     os_error_family_new(args, exc_file_not_found_error)
 }
 
-fn exc_file_not_found_error_new_args(
+pub fn exc_file_not_found_error_new_args(
     w_type: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
@@ -11143,7 +11143,7 @@ unicode_error_descr_new_gateway!(
     items = [1 => a1, 2 => a2, 3 => a3, 4 => a4]
 );
 
-fn __majit_wrap_exc_unicode_encode_error_descr_new_args(
+pub fn __majit_wrap_exc_unicode_encode_error_descr_new_args(
     w_type: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
@@ -11154,7 +11154,7 @@ fn __majit_wrap_exc_unicode_encode_error_descr_new_args(
     )
 }
 
-fn __majit_wrap_exc_unicode_decode_error_descr_new_args(
+pub fn __majit_wrap_exc_unicode_decode_error_descr_new_args(
     w_type: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
@@ -11165,7 +11165,7 @@ fn __majit_wrap_exc_unicode_decode_error_descr_new_args(
     )
 }
 
-fn __majit_wrap_exc_unicode_translate_error_descr_new_args(
+pub fn __majit_wrap_exc_unicode_translate_error_descr_new_args(
     w_type: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
@@ -11483,7 +11483,7 @@ macro_rules! exc_new_wrapper {
         }
 
         paste::paste! {
-            fn [<$wrapper _args>](
+            pub fn [<$wrapper _args>](
                 w_type: PyObjectRef,
                 args: &crate::argument::Arguments,
             ) -> Result<PyObjectRef, crate::PyError> {
@@ -12842,7 +12842,7 @@ pub(crate) fn exception_group_fields(
 
 /// Keywords stay on `Arguments`; wrap counts only the positional slice
 /// (`descr_new(space, w_subtype, w_message, w_exceptions)`).
-fn exception_group_new_args(
+pub fn exception_group_new_args(
     w_type: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
