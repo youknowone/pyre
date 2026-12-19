@@ -2964,6 +2964,46 @@ pub(crate) fn funcrun_obj(
     }
 }
 
+/// `function.py Function.call_obj_args` — `code.funcrun_obj(self, w_obj, args)`.
+///
+/// User `PyCode` goes through [`funcrun_obj`]. `BuiltinCodePassThroughArguments1`
+/// is `gateway.py BuiltinCodePassThroughArguments1.funcrun_obj` →
+/// `func__args__(space, w_obj, args)` ([`call_passthrough1`]); this is an
+/// interpreter-level forward and carries no C-profile arm (see
+/// [`call_args_in_frame`]). Other builtin code prepends `w_obj` and uses
+/// the residual `call_args` tail.
+pub(crate) fn call_obj_args_arguments(
+    func: PyObjectRef,
+    w_obj: PyObjectRef,
+    args: &crate::argument::Arguments,
+) -> PyResult {
+    if is_user_pycode_function(func) {
+        return funcrun_obj(func, w_obj, args);
+    }
+    let code = if func.is_null() {
+        PY_NULL
+    } else {
+        unsafe { crate::getcode(func) }
+    };
+    if !code.is_null() && unsafe { crate::gateway::is_builtin_code(code) } {
+        if let Some(func_args) = unsafe { crate::gateway::builtin_code_passthrough1(code) } {
+            return call_passthrough1(func_args, w_obj, args);
+        }
+    }
+    // `prepend` → `replace_arguments` allocates a new positional array.
+    // `func` is read after that malloc; pin it (the Method arm of
+    // `baseobjspace::call_args` does the same).
+    let _roots = pyre_object::gc_roots::push_roots();
+    let func_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(func);
+    let receiver = pyre_object::gc_roots::pin_root(w_obj);
+    let prepended = args.prepend(receiver)?;
+    crate::baseobjspace::call_args_residual(
+        pyre_object::gc_roots::shadow_stack_get(func_slot),
+        &prepended,
+    )
+}
+
 /// [`call_kw_in_ctx`] reached from a frame — `pyopcode.py CALL_FUNCTION_KW`.
 /// Packs the 3.14 names-tuple layout into `Arguments`, then
 /// `call_args_and_c_profile` for a profiled builtin or `space.call_args`.
@@ -3059,13 +3099,15 @@ fn metaclass_is_type(callable: PyObjectRef) -> bool {
         .is_some_and(|m| std::ptr::eq(m.as_ptr(), crate::typedef::w_type()))
 }
 
-/// `typeobject.c type_call` is the metaclass's `tp_call`; calling a class
-/// dispatches through `type(cls).__call__`.  The base `type` has no
-/// `__call__` dict entry — the implicit `__new__`/`__init__` path below is
-/// its `tp_call` — so any `__call__` resolved on a *non-`type`* metaclass
-/// is a genuine override (enum.EnumType, custom metaclasses with
-/// `__call__`).  Returns the override bound to `callable`, `None` when
-/// the default class-instantiation path should run, or the error raised while binding it.
+/// Calling a class dispatches through `type(cls).__call__`.  `type`'s
+/// typedef installs `__call__` as a passthrough gateway
+/// (`make_builtin_function_passthrough1("__call__", ...)`); this override
+/// check skips `type.__call__` by defining class, so a metaclass that
+/// merely inherits it keeps the default instantiation path.  A `__call__`
+/// resolved on a *non-`type`* defining class is a genuine override
+/// (enum.EnumType, custom metaclasses with `__call__`).  Returns the
+/// override bound to `callable`, `None` when the default
+/// class-instantiation path should run, or the error raised while binding it.
 ///
 /// A class whose metaclass is `type` itself has no override to look up, and
 /// that test is looked inside; [`metaclass_call_override_lookup`] is the rest.
@@ -5400,8 +5442,8 @@ pub fn call_function_impl_result(
 /// graph.
 ///
 /// Speedhack arms match `call_function` at `nargs < 5`: `_Method` then
-/// `Function.funccall`. Everything else falls through to the residual
-/// unspecialised dispatcher.
+/// `Function.funccall`. Everything else builds `Arguments` and
+/// `space.call_args` (`baseobjspace.py ObjSpace.call_function`).
 ///
 /// `unroll_safe`: RPython's specialised graph stores the two incoming
 /// refs as unrolled `gc_push_roots` writes. rustc may inline
@@ -5413,8 +5455,8 @@ pub fn call_function_1(w_func: PyObjectRef, w_arg: PyObjectRef) -> PyResult {
     let _roots = pyre_object::gc_roots::push_roots();
     let root_base = _roots.pin_roots(&[w_func, w_arg]);
     crate::stack_check::drain_jit_pending_exception()?;
-    let w_func = _roots.get(root_base);
-    let w_arg = _roots.get(root_base + 1);
+    let mut w_func = _roots.get(root_base);
+    let mut w_arg = _roots.get(root_base + 1);
     unsafe {
         if pyre_object::is_method(w_func) {
             let func = pyre_object::w_method_get_func(w_func);
@@ -5435,7 +5477,13 @@ pub fn call_function_1(w_func: PyObjectRef, w_arg: PyObjectRef) -> PyResult {
             return crate::function::funccall_result(w_func, &[w_arg]);
         }
     }
-    call_function_impl_result(w_func, &[w_arg])
+    // baseobjspace.py ObjSpace.call_function after the Function/Method
+    // speedhacks: `args = Arguments(self, list(args_w)); return
+    // self.call_args(w_func, args)`.
+    let args = pyre_object::with_roots!(w_func, w_arg =>
+        crate::argument::Arguments::positional_only(std::slice::from_ref(&w_arg))
+    )?;
+    crate::baseobjspace::call_args(w_func, &args)
 }
 
 /// CPython: typeobject.c calculate_metaclass

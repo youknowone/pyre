@@ -18056,10 +18056,15 @@ pub fn call(
 /// PyPy `descroperation.py call_args` — dispatch one structured
 /// `Arguments` instance without flattening its keyword half.
 ///
-/// `Function.call_args` → `PyCode.funcrun` → `Arguments.parse_into_scope`.
-/// `_Method.call_args` prepends the instance and recurses. Everything else
-/// forwards the original `keyword_names_w` objects through
-/// `call_with_kwargs_in_ctx_impl` (builtins, types, `__call__`).
+/// `Function.call_args` → `PyCode.funcrun` → `Arguments.parse_into_scope`
+/// for user bytecode. Builtin Function carriers stay on the residual tail
+/// (`Function.call_args` body not ported yet). `_Method.call_args` prepends
+/// the instance and recurses. Everything else looks up `__call__` on the
+/// callable's type (method cache) and, when the descriptor is a Function
+/// carrier, `get_and_call_args` first arm: `descr.call_obj_args(w_obj, args)`.
+/// A missing or non-Function descriptor falls to the residual tail
+/// (`space.get` + recursive `call_args` not ported yet). The `nkw` split
+/// lives only inside that residual tail.
 pub fn call_args(
     callable: PyObjectRef,
     args: &crate::argument::Arguments,
@@ -18086,6 +18091,35 @@ pub fn call_args(
             &prepended,
         );
     }
+    // descroperation.py call_args: `isinstance(w_obj, Function): return
+    // w_obj.call_args(args)`. The builtin-code body is not ported yet
+    // and stays residual.
+    if unsafe { crate::is_function_carrier(callable) } {
+        return call_args_residual(callable, args);
+    }
+    // descroperation.py call_args: `w_descr = space.lookup(w_obj, '__call__')`.
+    // `lookup` → `lookup_in_type` → `lookup_in_type_where_wtf8` is the
+    // method-cache path (`promote` + `version_tag`).
+    let w_descr = unsafe { lookup(callable, "__call__") };
+    if let Some(w_descr) = w_descr {
+        if unsafe { crate::is_function_carrier(w_descr) } {
+            // descroperation.py get_and_call_args first arm:
+            // `descr.call_obj_args(w_obj, args)`.
+            return crate::call::call_obj_args_arguments(w_descr, callable, args);
+        }
+    }
+    // space.get + recursive call_args arm not ported yet.
+    call_args_residual(callable, args)
+}
+
+/// Residual tail of `descroperation.py call_args`: keyword pairs vs
+/// positional `call_callable_in_ctx`. Shared by builtin Function
+/// carriers, the non-Function `__call__` fallback, and
+/// `Function.call_obj_args` for non-passthrough builtin code.
+pub(crate) fn call_args_residual(
+    callable: PyObjectRef,
+    args: &crate::argument::Arguments,
+) -> Result<PyObjectRef, PyError> {
     let nkw = crate::argument::arguments_keyword_count(args);
     if nkw != 0 {
         return call_args_keyword_pairs(callable, args);

@@ -7845,13 +7845,12 @@ fn set_descr_init_bind(
     let names_base = pyre_object::gc_roots::publish_roots(names_w);
     let values_base = pyre_object::gc_roots::publish_roots(values_w);
     let pos_base = pyre_object::gc_roots::publish_roots(args.args_slice());
-    pyre_object::gc_roots::normalize_roots(
-        set_obj_slot,
-        1 + names_w.len() + values_w.len() + args.args_slice().len(),
-    );
+    // The lists themselves are not published, so their lengths are read
+    // before the first safepoint.
     let n_names = names_w.len();
     let n_values = values_w.len();
     let n_pos = args.args_slice().len();
+    pyre_object::gc_roots::normalize_roots(set_obj_slot, 1 + n_names + n_values + n_pos);
     let signature = crate::gateway::Signature::new(vec!["self", "iterable"], None, None, 0, 2);
     let defaults = [pyre_object::PY_NULL];
     let scope_w = crate::argument::alloc_scope_array(signature.scope_length())?;
@@ -36905,13 +36904,12 @@ fn itertools_constructor_scope_from_args_kwonly(
     let names_base = pyre_object::gc_roots::publish_roots(names_w);
     let values_base = pyre_object::gc_roots::publish_roots(values_w);
     let pos_base = pyre_object::gc_roots::publish_roots(args.args_slice());
-    pyre_object::gc_roots::normalize_roots(
-        cls_slot,
-        1 + n_defaults + names_w.len() + values_w.len() + args.args_slice().len(),
-    );
+    // The lists themselves are not published, so their lengths are read
+    // before the first safepoint.
     let n_names = names_w.len();
     let n_values = values_w.len();
     let n_pos = args.args_slice().len();
+    pyre_object::gc_roots::normalize_roots(cls_slot, 1 + n_defaults + n_names + n_values + n_pos);
     let kw_defs_slot = if kwonlyargcount == 0 {
         None
     } else {

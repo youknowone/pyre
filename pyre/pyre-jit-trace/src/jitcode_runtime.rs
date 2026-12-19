@@ -6196,39 +6196,32 @@ mod tests {
         );
     }
 
-    /// `Arguments::new` tuple of boxed `Option<Vec>` items is `setfield_gc_r`
-    /// (`rtuple.py` `TUPLE_TYPE`), not `abort/` from a raw-owner Ref store.
+    /// `Arguments::from_lists` allocates the struct and stores its three
+    /// lists with `setfield_gc_r` (`argument.py` `Arguments.__init__`);
+    /// `Arguments::new` calls it. Neither holds an `abort/`.
     #[test]
     fn arguments_new_built_jitcode_has_no_abort_instruction() {
-        let mut found = 0;
-        for (i, path) in jitcode_index().paths.iter().enumerate() {
-            let Some(path) = path.as_ref().map(|path| path.canonical_key()) else {
-                continue;
-            };
-            if !path.ends_with("argument::Arguments::new")
-                && !path.contains("argument::<Impl>::new")
-                && !path.ends_with("::argument::new")
-            {
-                continue;
-            }
-            found += 1;
-            let jc = get_jitcode_by_index(i).expect("index resolves");
+        for (name, builds) in [("new", false), ("from_lists", true)] {
+            let index = compute_pathed_jitcode_index(&format!("argument::Arguments::{name}"))
+                .unwrap_or_else(|| panic!("expected JitCode for argument::Arguments::{name}"));
+            let jc = get_jitcode_by_index(index).expect("index resolves");
             let ops: Vec<_> = decoded_ops(&jc.code).collect();
             let keys: Vec<&str> = ops.iter().map(|op| op.key).collect();
             let starts = jc.startpoints.as_ref().expect("assembled JitCode");
-            assert_eq!(ops.len(), starts.len(), "{path} decodes to its end");
-            // A tagged two-word `Option<*mut T>` ahead of the items is two
-            // `setfield_gc_i`, so look for the boxed pair anywhere.
+            assert_eq!(ops.len(), starts.len(), "{name} decodes to its end");
             assert!(
-                ops.iter().all(|op| op.opname != "abort")
-                    && ops.iter().any(|op| op.key.starts_with("new/d>r"))
-                    && ops
-                        .windows(2)
-                        .any(|w| w.iter().all(|op| op.opname == "setfield_gc_r")),
-                "{path} ops={keys:?}"
+                ops.iter().all(|op| op.opname != "abort"),
+                "{name} ops={keys:?}"
             );
+            if builds {
+                assert!(
+                    ops.iter().any(|op| op.key.starts_with("new/d>r")),
+                    "{name} ops={keys:?}"
+                );
+                let ref_stores = ops.iter().filter(|op| op.opname == "setfield_gc_r").count();
+                assert_eq!(ref_stores, 3, "{name} ops={keys:?}");
+            }
         }
-        assert!(found > 0, "expected JitCode for argument::Arguments::new");
     }
 
     /// Binder `setarrayitem` of `scope_w` must rehydrate to the portal

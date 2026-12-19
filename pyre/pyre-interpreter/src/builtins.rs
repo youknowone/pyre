@@ -10492,10 +10492,11 @@ fn os_error_family_new_args(
     let _roots = pyre_object::gc_roots::push_roots();
     let type_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(w_type);
-    let (positional, kwds_w) = args.unpack()?;
-    let has_keywords = !kwds_w.is_empty();
+    let (arr, kwds_w) = args.unpack()?;
+    let has_keywords = unsafe { (*kwds_w).len() != 0 };
+    let positional = unsafe { (*arr).as_slice() };
     let pn = positional.len();
-    let pos_base = pyre_object::gc_roots::pin_roots(&positional);
+    let pos_base = pyre_object::gc_roots::pin_roots(positional);
     let mut flat = Vec::with_capacity(1 + pn);
     flat.push(pyre_object::gc_roots::shadow_stack_get(type_slot));
     for i in 0..pn {
@@ -10556,9 +10557,9 @@ fn os_error_family_construct(
     // errno/strerror/filename slots and `args_w` stay unset for `__init__` to
     // fill.  Otherwise `__new__` parses them itself.
     // `ctor` is `allocate_instance` plus `exc.args_w = args_w` (`descr_new`);
-    // both readers below consult the arguments again afterwards.  `unpack`
-    // cloned `args_w`; a minor rewrites shadow slots rather than that Vec,
-    // so the operands are taken off the root stack once the Python is done.
+    // both readers below consult the arguments again afterwards.  A minor
+    // rewrites shadow slots rather than that Vec, so the operands are taken
+    // off the root stack once the Python is done.
     // `exc` joins them because `os_error_fill_slots` runs `int_w`, which is
     // Python of its own.
     let positional_len = positional.len();
@@ -11456,9 +11457,10 @@ fn exc_descr_new_ignore_kwds(
     let _roots = pyre_object::gc_roots::push_roots();
     let type_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(w_type);
-    let (positional, _kwds_w) = args.unpack()?;
+    let (arr, _kwds_w) = args.unpack()?;
+    let positional = unsafe { (*arr).as_slice() };
     let pn = positional.len();
-    let pos_base = pyre_object::gc_roots::pin_roots(&positional);
+    let pos_base = pyre_object::gc_roots::pin_roots(positional);
     let mut flat = Vec::with_capacity(1 + pn);
     flat.push(pyre_object::gc_roots::shadow_stack_get(type_slot));
     for i in 0..pn {
