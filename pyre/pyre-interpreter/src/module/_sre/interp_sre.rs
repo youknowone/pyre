@@ -3407,7 +3407,7 @@ fn sre_scanner_match_args(
 ) -> Result<PyObjectRef, crate::PyError> {
     sre_scanner_clinic(
         sre_scanner_self_obj(w_self, "match")?,
-        args.arguments_w.len(),
+        args.arguments_w().len(),
         crate::builtins::arguments_has_keywords(args),
         "prefixmatch",
         true,
@@ -3432,7 +3432,7 @@ fn sre_scanner_search_args(
 ) -> Result<PyObjectRef, crate::PyError> {
     sre_scanner_clinic(
         sre_scanner_self_obj(w_self, "search")?,
-        args.arguments_w.len(),
+        args.arguments_w().len(),
         crate::builtins::arguments_has_keywords(args),
         "search",
         false,

@@ -1508,9 +1508,9 @@ fn callable_proxy_descr__call_args(
 ) -> Result<PyObjectRef, PyError> {
     let _roots = pyre_object::gc_roots::push_roots();
     let self_base = _roots.pin_roots(&[self_]);
-    let pos = &args.arguments_w;
-    let names = args.keyword_names_w.as_deref().unwrap_or(&[]);
-    let values = args.keywords_w.as_deref().unwrap_or(&[]);
+    let pos = args.arguments_w();
+    let names = args.keyword_names_w().unwrap_or(&[]);
+    let values = args.keywords_w().unwrap_or(&[]);
     let pos_base = _roots.pin_roots(pos);
     let names_base = _roots.pin_roots(names);
     let values_base = _roots.pin_roots(values);

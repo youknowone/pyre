@@ -121,8 +121,11 @@ fn field(name: Option<&str>, ty: serde_json::Value) -> serde_json::Value {
     })
 }
 
+/// `argument.py` `Arguments.keyword_names_w` is a nullable
+/// `*mut FixedObjectArray` (`None` is null). It is not an
+/// `Option<Vec>` overlay word.
 #[test]
-fn option_rust_vec_shared_receiver_uses_overlay_word_kind() {
+fn arguments_keyword_names_w_is_gcarray_pointer() {
     let llbc = crate::test_support::load_ullbc(crate::runtime_names::artifacts::INTERPRETER_ULLBC);
     let decl = llbc
         .iter_type_decls()
@@ -140,9 +143,17 @@ fn option_rust_vec_shared_receiver_uses_overlay_word_kind() {
         .ty;
     assert_eq!(
         super::option_nonzero_word_kind(ty, llbc),
-        Some(crate::model::ValueType::Int)
+        None,
+        "keyword_names_w is *mut FixedObjectArray, not Option<Vec>"
     );
-    assert_eq!(tyref_to_value_type(ty, llbc), crate::model::ValueType::Int);
+    assert!(
+        matches!(
+            tyref_to_value_type(ty, llbc),
+            crate::model::ValueType::Ref(_)
+        ),
+        "GC array pointer is a GCREF, got {:?}",
+        tyref_to_value_type(ty, llbc)
+    );
     let shared = majit_charon_reader::ullbc::TyRef::Other(
         serde_json::json!({
             "Ref": [null, crate::front::mir::tyref_node(ty, llbc).unwrap(), "Shared"]
@@ -150,12 +161,9 @@ fn option_rust_vec_shared_receiver_uses_overlay_word_kind() {
         .into(),
     );
     assert_eq!(
-        tyref_to_value_type(&shared, llbc),
-        crate::model::ValueType::Int
-    );
-    assert_eq!(
         super::option_nonzero_word_kind_deref_receiver(&shared, llbc),
-        Some(crate::model::ValueType::Int)
+        None,
+        "shared *mut FixedObjectArray is not an Option<Vec> overlay"
     );
 }
 use crate::front::mir::tests::assert_graph_operands_defined;

@@ -222,9 +222,9 @@ fn struct_descr_new_args(
 ) -> Result<PyObjectRef, crate::PyError> {
     struct_new_impl(
         w_type,
-        &args.arguments_w,
-        args.keyword_names_w.as_deref().unwrap_or(&[]),
-        args.keywords_w.as_deref().unwrap_or(&[]),
+        args.arguments_w(),
+        args.keyword_names_w().unwrap_or(&[]),
+        args.keywords_w().unwrap_or(&[]),
     )
 }
 
@@ -242,9 +242,9 @@ fn struct_descr_init_args(
 ) -> Result<PyObjectRef, crate::PyError> {
     struct_s_init(
         w_self,
-        &args.arguments_w,
-        args.keyword_names_w.as_deref().unwrap_or(&[]),
-        args.keywords_w.as_deref().unwrap_or(&[]),
+        args.arguments_w(),
+        args.keyword_names_w().unwrap_or(&[]),
+        args.keywords_w().unwrap_or(&[]),
     )?;
     Ok(w_none())
 }

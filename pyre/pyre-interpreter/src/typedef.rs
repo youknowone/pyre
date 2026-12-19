@@ -4179,7 +4179,7 @@ fn float_descr_new_args(
 ) -> Result<PyObjectRef, crate::PyError> {
     float_descr_new_from(
         w_type,
-        &args.arguments_w,
+        args.arguments_w(),
         crate::builtins::arguments_has_keywords(args),
     )
 }
@@ -6024,7 +6024,7 @@ fn list_descr_new_args(
         "list",
         list_type,
         w_type,
-        args.arguments_w.len().saturating_sub(1),
+        args.arguments_w().len().saturating_sub(1),
         crate::builtins::arguments_has_keywords(args),
     )?;
     if !std::ptr::eq(w_type, list_type) {
@@ -6234,7 +6234,7 @@ fn tuple_descr_new_args(
 ) -> Result<PyObjectRef, crate::PyError> {
     tuple_descr_new_from(
         w_type,
-        &args.arguments_w,
+        args.arguments_w(),
         crate::builtins::arguments_has_keywords(args),
     )
 }
@@ -6383,7 +6383,7 @@ fn filter_descr_new_args(
 ) -> Result<PyObjectRef, crate::PyError> {
     filter_descr_new_from(
         w_type,
-        &args.arguments_w,
+        args.arguments_w(),
         crate::builtins::arguments_has_keywords(args),
     )
 }
@@ -7369,7 +7369,7 @@ fn frozenset_descr_new_args(
 ) -> Result<PyObjectRef, crate::PyError> {
     frozenset_descr_new_from(
         w_type,
-        &args.arguments_w,
+        args.arguments_w(),
         crate::builtins::arguments_has_keywords(args),
     )
 }
@@ -7762,27 +7762,23 @@ fn set_descr_init_bind(
     set_obj: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
-    if args
-        .keyword_names_w
-        .as_deref()
-        .is_none_or(|names| names.is_empty())
-    {
-        return set_descr_init_from_peel(set_obj, &args.arguments_w, None);
+    if args.keyword_names_w().is_none_or(|names| names.is_empty()) {
+        return set_descr_init_from_peel(set_obj, args.arguments_w(), None);
     }
     let _roots = pyre_object::gc_roots::push_roots();
     let set_obj_slot = pyre_object::gc_roots::publish_roots(&[set_obj]);
-    let names_w = args.keyword_names_w.as_deref().unwrap_or(&[]);
-    let values_w = args.keywords_w.as_deref().unwrap_or(&[]);
+    let names_w = args.keyword_names_w().unwrap_or(&[]);
+    let values_w = args.keywords_w().unwrap_or(&[]);
     let names_base = pyre_object::gc_roots::publish_roots(names_w);
     let values_base = pyre_object::gc_roots::publish_roots(values_w);
-    let pos_base = pyre_object::gc_roots::publish_roots(&args.arguments_w);
+    let pos_base = pyre_object::gc_roots::publish_roots(args.arguments_w());
     pyre_object::gc_roots::normalize_roots(
         set_obj_slot,
-        1 + names_w.len() + values_w.len() + args.arguments_w.len(),
+        1 + names_w.len() + values_w.len() + args.arguments_w().len(),
     );
     let n_names = names_w.len();
     let n_values = values_w.len();
-    let n_pos = args.arguments_w.len();
+    let n_pos = args.arguments_w().len();
     let signature = crate::gateway::Signature::new(vec!["self", "iterable"], None, None, 0, 2);
     let defaults = [pyre_object::PY_NULL];
     let scope_w = crate::argument::alloc_scope_array(signature.scope_length())?;
@@ -13573,7 +13569,7 @@ fn slice_descr_new_args(
 ) -> Result<PyObjectRef, crate::PyError> {
     slice_descr_new_from(
         w_type,
-        &args.arguments_w,
+        args.arguments_w(),
         crate::builtins::arguments_has_keywords(args),
     )
 }
@@ -15671,7 +15667,7 @@ fn type_descr_init(args: &[PyObjectRef]) -> crate::PyResult {
 }
 
 fn type_descr_init_args(_self: PyObjectRef, args: &crate::argument::Arguments) -> crate::PyResult {
-    let behind_receiver = args.arguments_w.len();
+    let behind_receiver = args.arguments_w().len();
     if behind_receiver != 1 && behind_receiver != 3 {
         return Err(crate::PyError::type_error(
             "type.__init__() takes 1 or 3 arguments",
@@ -17823,7 +17819,7 @@ fn slot_wrapper_descr_call_args(
     args: &crate::argument::Arguments,
 ) -> crate::PyResult {
     let descr = slot_wrapper_receiver(descr, "__call__")?;
-    if let Some(&obj) = args.arguments_w.first() {
+    if let Some(&obj) = args.arguments_w().first() {
         slot_wrapper_check_instance(descr, obj)?;
     }
     crate::call::call_args(descr, args)
@@ -17861,7 +17857,7 @@ fn method_descriptor_descr_call_args(
     args: &crate::argument::Arguments,
 ) -> crate::PyResult {
     let descr = method_descriptor_receiver(descr, "__call__")?;
-    if let Some(&obj) = args.arguments_w.first() {
+    if let Some(&obj) = args.arguments_w().first() {
         method_descriptor_check_instance(descr, obj)?;
     }
     crate::call::call_args(descr, args)
@@ -17890,7 +17886,7 @@ fn classmethod_descriptor_descr_call_args(
     args: &crate::argument::Arguments,
 ) -> crate::PyResult {
     let function = classmethod_descriptor_function(descr, "__call__")?;
-    let Some(&cls) = args.arguments_w.first() else {
+    let Some(&cls) = args.arguments_w().first() else {
         let name = unsafe { crate::function::function_get_name(function) }.to_string();
         let owner_name =
             unsafe { pyre_object::w_type_get_name(crate::function::fget_func_objclass(function)?) };
@@ -36845,18 +36841,18 @@ fn itertools_constructor_scope_from_args_kwonly(
     let positional_default_count = n_defaults.saturating_sub(kwonlyargcount);
     let cls_slot = pyre_object::gc_roots::publish_roots(&[cls]);
     let defaults_base = pyre_object::gc_roots::publish_roots(defaults);
-    let names_w = args.keyword_names_w.as_deref().unwrap_or(&[]);
-    let values_w = args.keywords_w.as_deref().unwrap_or(&[]);
+    let names_w = args.keyword_names_w().unwrap_or(&[]);
+    let values_w = args.keywords_w().unwrap_or(&[]);
     let names_base = pyre_object::gc_roots::publish_roots(names_w);
     let values_base = pyre_object::gc_roots::publish_roots(values_w);
-    let pos_base = pyre_object::gc_roots::publish_roots(&args.arguments_w);
+    let pos_base = pyre_object::gc_roots::publish_roots(args.arguments_w());
     pyre_object::gc_roots::normalize_roots(
         cls_slot,
-        1 + n_defaults + names_w.len() + values_w.len() + args.arguments_w.len(),
+        1 + n_defaults + names_w.len() + values_w.len() + args.arguments_w().len(),
     );
     let n_names = names_w.len();
     let n_values = values_w.len();
-    let n_pos = args.arguments_w.len();
+    let n_pos = args.arguments_w().len();
     let kw_defs_slot = if kwonlyargcount == 0 {
         None
     } else {
@@ -37441,7 +37437,7 @@ fn itertools_twoarg_new_args(
 ) -> Result<(PyObjectRef, PyObjectRef, PyObjectRef), crate::PyError> {
     itertools_twoarg_new_from(
         w_type,
-        &args.arguments_w,
+        args.arguments_w(),
         crate::builtins::arguments_has_keywords(args),
         exact_type,
         name,
@@ -39451,7 +39447,7 @@ fn itertools_posonly_iter_new_args(
 ) -> Result<PyObjectRef, crate::PyError> {
     itertools_posonly_iter_new_from(
         w_type,
-        &args.arguments_w,
+        args.arguments_w(),
         crate::builtins::arguments_has_keywords(args),
         name,
         exact,
@@ -39645,7 +39641,7 @@ fn chain_descr_new_args(
 ) -> Result<PyObjectRef, crate::PyError> {
     chain_descr_new_from(
         w_type,
-        &args.arguments_w,
+        args.arguments_w(),
         crate::builtins::arguments_has_keywords(args),
     )
 }

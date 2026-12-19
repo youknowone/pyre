@@ -250,9 +250,9 @@ fn partial_call_args(
 ) -> Result<PyObjectRef, pyre_interpreter::PyError> {
     partial_call_impl(
         w_self,
-        &args.arguments_w,
-        args.keyword_names_w.as_deref().unwrap_or(&[]),
-        args.keywords_w.as_deref().unwrap_or(&[]),
+        args.arguments_w(),
+        args.keyword_names_w().unwrap_or(&[]),
+        args.keywords_w().unwrap_or(&[]),
     )
 }
 

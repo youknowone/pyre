@@ -303,9 +303,9 @@ pub fn call_published(which: usize, args: &[PyObjectRef]) -> PyResult {
 
 fn call_published_args(which: usize, args: &crate::argument::Arguments) -> PyResult {
     let roots = pyre_object::gc_roots::push_roots();
-    let pos = &args.arguments_w;
-    let names = args.keyword_names_w.as_deref().unwrap_or(&[]);
-    let values = args.keywords_w.as_deref().unwrap_or(&[]);
+    let pos = args.arguments_w();
+    let names = args.keyword_names_w().unwrap_or(&[]);
+    let values = args.keywords_w().unwrap_or(&[]);
     let pos_base = roots.pin_roots(pos);
     let names_base = roots.pin_roots(names);
     let values_base = roots.pin_roots(values);

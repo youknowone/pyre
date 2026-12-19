@@ -187,15 +187,15 @@ fn op_call(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
 
 /// Keyword path: names stay on `Arguments` (`gateway.py` `func__args__`).
 fn op_call_args(args: &crate::argument::Arguments) -> Result<PyObjectRef, crate::PyError> {
-    let Some((&callable, rest)) = args.arguments_w.split_first() else {
+    let Some((&callable, rest)) = args.arguments_w().split_first() else {
         return Err(crate::PyError::type_error(
             "call expected at least 1 argument, got 0",
         ));
     };
     // `Arguments::with_kw` copies the lists; pin the callable and the
     // slices first so `call_args` never sees a pre-collection pointer.
-    let names = args.keyword_names_w.as_deref().unwrap_or(&[]);
-    let values = args.keywords_w.as_deref().unwrap_or(&[]);
+    let names = args.keyword_names_w().unwrap_or(&[]);
+    let values = args.keywords_w().unwrap_or(&[]);
     let nrest = rest.len();
     let nnames = names.len();
     let _roots = pyre_object::gc_roots::push_roots();

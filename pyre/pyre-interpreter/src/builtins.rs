@@ -6321,8 +6321,8 @@ crate::builtin_wrapper_descriptor!(__majit_wrap_builtin_abs_target, __majit_wrap
 pub fn arguments_as_kwargs_dict(
     args: &crate::argument::Arguments,
 ) -> Result<Option<PyObjectRef>, crate::PyError> {
-    let names = args.keyword_names_w.as_deref().unwrap_or(&[]);
-    let values = args.keywords_w.as_deref().unwrap_or(&[]);
+    let names = args.keyword_names_w().unwrap_or(&[]);
+    let values = args.keywords_w().unwrap_or(&[]);
     let _roots = pyre_object::gc_roots::push_roots();
     fill_kwargs_dict(names, values)
 }
@@ -6335,11 +6335,11 @@ pub fn arguments_as_kwargs_dict(
 pub fn arguments_pos_and_kwargs(
     args: &crate::argument::Arguments,
 ) -> Result<(Vec<PyObjectRef>, Option<PyObjectRef>), crate::PyError> {
-    let names = args.keyword_names_w.as_deref().unwrap_or(&[]);
-    let values = args.keywords_w.as_deref().unwrap_or(&[]);
-    let npos = args.arguments_w.len();
+    let names = args.keyword_names_w().unwrap_or(&[]);
+    let values = args.keywords_w().unwrap_or(&[]);
+    let npos = args.arguments_w().len();
     let _roots = pyre_object::gc_roots::push_roots();
-    let pos_base = pyre_object::gc_roots::pin_roots(&args.arguments_w);
+    let pos_base = pyre_object::gc_roots::pin_roots(args.arguments_w());
     let kwargs = fill_kwargs_dict(names, values)?;
     let mut pos = vec![pyre_object::PY_NULL; npos];
     pyre_object::gc_roots::shadow_stack_copy_range(pos_base, &mut pos);
@@ -6349,8 +6349,7 @@ pub fn arguments_pos_and_kwargs(
 /// True when `Arguments` carries at least one keyword name
 /// (`keyword_names_w`).
 pub fn arguments_has_keywords(args: &crate::argument::Arguments) -> bool {
-    args.keyword_names_w
-        .as_ref()
+    args.keyword_names_w()
         .map(|s| !s.is_empty())
         .unwrap_or(false)
 }
@@ -6361,9 +6360,9 @@ pub fn passthrough1_positional_slice(
     w_obj: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Vec<PyObjectRef> {
-    let mut slice = Vec::with_capacity(1 + args.arguments_w.len());
+    let mut slice = Vec::with_capacity(1 + args.arguments_w().len());
     slice.push(w_obj);
-    slice.extend_from_slice(&args.arguments_w);
+    slice.extend_from_slice(args.arguments_w());
     slice
 }
 
@@ -9759,15 +9758,17 @@ fn exc_os_error_init(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError
             .map(|i| pyre_object::gc_roots::shadow_stack_get(base + i))
             .collect()
     };
-    let (positional, kwds_w) = arguments_from_builtin_rest(&rest)?.unpack()?;
+    let (arr, kwds_w) = arguments_from_builtin_rest(&rest)?.unpack()?;
+    let has_keywords = unsafe { (*kwds_w).len() != 0 };
+    let positional = unsafe { (*arr).as_slice() };
+    let pn = positional.len();
+    let pos_base = pyre_object::gc_roots::pin_roots(positional);
     let w_self = pyre_object::gc_roots::shadow_stack_get(base);
-    if !kwds_w.is_empty() {
+    if has_keywords {
         return Err(os_error_no_keywords_error(
             crate::typedef::r#type(w_self).map(|p| p.as_ptr()),
         ));
     }
-    let pn = positional.len();
-    let pos_base = pyre_object::gc_roots::pin_roots(&positional);
     let w_self = pyre_object::gc_roots::shadow_stack_get(base);
     let positional: Vec<PyObjectRef> = (0..pn)
         .map(|i| pyre_object::gc_roots::shadow_stack_get(pos_base + i))
@@ -9791,8 +9792,8 @@ fn exc_os_error_init_args(
     let _roots = pyre_object::gc_roots::push_roots();
     let self_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(w_self);
-    let n = args.arguments_w.len();
-    let pos_base = pyre_object::gc_roots::pin_roots(&args.arguments_w);
+    let n = args.arguments_w().len();
+    let pos_base = pyre_object::gc_roots::pin_roots(args.arguments_w());
     let mut positional = vec![pyre_object::PY_NULL; n];
     pyre_object::gc_roots::shadow_stack_copy_range(pos_base, &mut positional);
     os_error_fill_slots(
@@ -10460,10 +10461,11 @@ fn os_error_family_new_args(
     let _roots = pyre_object::gc_roots::push_roots();
     let type_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(w_type);
-    let (positional, kwds_w) = args.unpack()?;
-    let has_keywords = !kwds_w.is_empty();
+    let (arr, kwds_w) = args.unpack()?;
+    let has_keywords = unsafe { (*kwds_w).len() != 0 };
+    let positional = unsafe { (*arr).as_slice() };
     let pn = positional.len();
-    let pos_base = pyre_object::gc_roots::pin_roots(&positional);
+    let pos_base = pyre_object::gc_roots::pin_roots(positional);
     let mut flat = Vec::with_capacity(1 + pn);
     flat.push(pyre_object::gc_roots::shadow_stack_get(type_slot));
     for i in 0..pn {
@@ -10524,9 +10526,9 @@ fn os_error_family_construct(
     // errno/strerror/filename slots and `args_w` stay unset for `__init__` to
     // fill.  Otherwise `__new__` parses them itself.
     // `ctor` is `allocate_instance` plus `exc.args_w = args_w` (`descr_new`);
-    // both readers below consult the arguments again afterwards.  `unpack`
-    // cloned `args_w`; a minor rewrites shadow slots rather than that Vec,
-    // so the operands are taken off the root stack once the Python is done.
+    // both readers below consult the arguments again afterwards.  A minor
+    // rewrites shadow slots rather than that Vec, so the operands are taken
+    // off the root stack once the Python is done.
     // `exc` joins them because `os_error_fill_slots` runs `int_w`, which is
     // Python of its own.
     let positional_len = positional.len();
@@ -11430,9 +11432,10 @@ fn exc_descr_new_ignore_kwds(
     let _roots = pyre_object::gc_roots::push_roots();
     let type_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(w_type);
-    let (positional, _kwds_w) = args.unpack()?;
+    let (arr, _kwds_w) = args.unpack()?;
+    let positional = unsafe { (*arr).as_slice() };
     let pn = positional.len();
-    let pos_base = pyre_object::gc_roots::pin_roots(&positional);
+    let pos_base = pyre_object::gc_roots::pin_roots(positional);
     let mut flat = Vec::with_capacity(1 + pn);
     flat.push(pyre_object::gc_roots::shadow_stack_get(type_slot));
     for i in 0..pn {
@@ -11461,9 +11464,10 @@ macro_rules! exc_new_wrapper {
                     .map(|i| pyre_object::gc_roots::shadow_stack_get(base + i))
                     .collect()
             };
-            let (positional, _kwds_w) = arguments_from_builtin_rest(&rest)?.unpack()?;
+            let (arr, _kwds_w) = arguments_from_builtin_rest(&rest)?.unpack()?;
+            let positional = unsafe { (*arr).as_slice() };
             let pn = positional.len();
-            let pos_base = pyre_object::gc_roots::pin_roots(&positional);
+            let pos_base = pyre_object::gc_roots::pin_roots(positional);
             let cls = if n == 0 {
                 None
             } else {
@@ -30493,9 +30497,9 @@ fn builtin_breakpoint_args(
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
     let roots = pyre_object::gc_roots::push_roots();
-    let pos = &args.arguments_w;
-    let names = args.keyword_names_w.as_deref().unwrap_or(&[]);
-    let values = args.keywords_w.as_deref().unwrap_or(&[]);
+    let pos = args.arguments_w();
+    let names = args.keyword_names_w().unwrap_or(&[]);
+    let values = args.keywords_w().unwrap_or(&[]);
     let pos_base = roots.pin_roots(pos);
     let names_base = roots.pin_roots(names);
     let values_base = roots.pin_roots(values);

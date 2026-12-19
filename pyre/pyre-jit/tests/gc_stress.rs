@@ -3202,12 +3202,12 @@ assert add(1, 2) == 3
     );
 }
 
-/// `call_args_and_c_profile_args` pins `arguments_w` / `keywords_w` across
-/// `c_call_trace` / `c_return_trace`, then `refresh_arguments_from_roots`
-/// copies them back before `freeze_gc_arrays`. `keyword_names_w` is the
-/// third list `argument.py Arguments.__init__` keeps in GC storage; a
-/// profile callback that collects must not leave those name objects as
-/// stale native Vec words (`MAJIT_GC_NURSERY_POISON`).
+/// `call_args_and_c_profile_args` pins `arguments_w` / `keyword_names_w` /
+/// `keywords_w` across `c_call_trace` / `c_return_trace`, then
+/// `refresh_arguments_from_roots` reloads the array pointers.
+/// `argument.py Arguments.__init__` keeps all three lists in GC storage;
+/// a profile callback that collects must not leave stale array pointers
+/// (`MAJIT_GC_NURSERY_POISON`).
 #[test]
 fn profiled_builtin_keyword_names_reload_after_hooks() {
     run_with_env(

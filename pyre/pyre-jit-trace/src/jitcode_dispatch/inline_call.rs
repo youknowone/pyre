@@ -8270,13 +8270,13 @@ fn seed_match_signature_argument_fields<Sym: WalkSym>(
             {
                 let name = fd.field_name();
                 let key = fd.field_key();
-                let live = if name.contains("keyword_names_w_gc")
-                    || key.contains("keyword_names_w_gc")
-                {
+                let name_leaf = name.rsplit_once('.').map(|(_, leaf)| leaf).unwrap_or(name);
+                let key_leaf = key.rsplit_once('.').map(|(_, leaf)| leaf).unwrap_or(key);
+                let live = if name_leaf == "keyword_names_w" || key_leaf == "keyword_names_w" {
                     Some(names_array)
-                } else if name.contains("keywords_w_gc") || key.contains("keywords_w_gc") {
+                } else if name_leaf == "keywords_w" || key_leaf == "keywords_w" {
                     Some(kw_array)
-                } else if name.contains("arguments_w_gc") || key.contains("arguments_w_gc") {
+                } else if name_leaf == "arguments_w" || key_leaf == "arguments_w" {
                     Some(pos_array)
                 } else if name.contains("jit_few_keywords") || key.contains("jit_few_keywords") {
                     Some(few_kw_op)
@@ -8302,7 +8302,7 @@ fn seed_match_signature_argument_fields<Sym: WalkSym>(
 /// `Rc<Arguments>` ConstPtr) as an operand or fail-arg.
 ///
 /// `seed_match_signature_argument_fields` serves `_match_signature`
-/// GETFIELDs of `arguments_w_gc` / `keyword_names_w_gc` / `keywords_w_gc`
+/// GETFIELDs of `arguments_w` / `keyword_names_w` / `keywords_w`
 /// from the heapcache, so a successful descent should leave no GETFIELD
 /// of that native box in the trace. Upstream `argument.py Arguments` is
 /// GC-managed; this native box is dropped after the walk when that holds.
@@ -8729,11 +8729,9 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
         keywords_w.push(value);
     }
     let mut keyword_name_objs = keyword_names_w.clone();
-    // `from_owned_vecs` runs `freeze_gc_arrays`, which allocates three GC
-    // arrays. `shadowstack.py` `push_roots` before that collecting call;
-    // `pop_roots` reloads the native copies after it. One `pin_roots` for
-    // this group; a second `push_roots` scope must not close before the
-    // reloaded values are used.
+    // `list_from_slice` / `Arguments::new` allocate the three lists.
+    // Host birth does not collect; pin the source words anyway so a
+    // later collecting call in this scope still sees them.
     let _bind_roots = pyre_object::gc_roots::push_roots();
     let recv_in_args = usize::from(receiver_obj.is_some());
     let mut early =
@@ -8777,12 +8775,29 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
     early.extend_from_slice(&keyword_name_objs);
     let early_base = _bind_roots.pin_roots(&early);
 
-    let parsed = match pyre_interpreter::argument::Arguments::from_owned_vecs(
-        arguments_w,
-        Some(keyword_names_w),
-        Some(keywords_w),
-        true,
-        false,
+    let args_w = match pyre_interpreter::argument::list_from_slice(&arguments_w) {
+        Ok(arr) => arr,
+        Err(err) => {
+            crate::trace::set_walk_end_propagated_exception(err);
+            return Err(DispatchError::ConcreteShadowAllocationFailed { pc: op.pc });
+        }
+    };
+    let names_w = match pyre_interpreter::argument::list_from_slice(&keyword_names_w) {
+        Ok(arr) => arr,
+        Err(err) => {
+            crate::trace::set_walk_end_propagated_exception(err);
+            return Err(DispatchError::ConcreteShadowAllocationFailed { pc: op.pc });
+        }
+    };
+    let values_w = match pyre_interpreter::argument::list_from_slice(&keywords_w) {
+        Ok(arr) => arr,
+        Err(err) => {
+            crate::trace::set_walk_end_propagated_exception(err);
+            return Err(DispatchError::ConcreteShadowAllocationFailed { pc: op.pc });
+        }
+    };
+    let parsed = match pyre_interpreter::argument::Arguments::new(
+        args_w, names_w, values_w, None, None, false, None,
     ) {
         Ok(parsed) => parsed,
         Err(err) => {
@@ -8790,15 +8805,15 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
             return Err(DispatchError::ConcreteShadowAllocationFailed { pc: op.pc });
         }
     };
-    let args_box = std::rc::Rc::new(parsed);
+    let mut args_box = std::rc::Rc::new(parsed);
     let args_ptr = std::rc::Rc::as_ptr(&args_box) as usize;
     // One `pin_roots` for the three `make_sure_not_resized` twins
     // (`framework.py push_roots`); sequential `pin_root` would query
     // after the first write and leave later twins invisible.
     let twins_base = _bind_roots.pin_roots(&[
-        args_box.arguments_w_gc as pyre_object::PyObjectRef,
-        args_box.keyword_names_w_gc as pyre_object::PyObjectRef,
-        args_box.keywords_w_gc as pyre_object::PyObjectRef,
+        args_box.arguments_w as pyre_object::PyObjectRef,
+        args_box.keyword_names_w as pyre_object::PyObjectRef,
+        args_box.keywords_w as pyre_object::PyObjectRef,
     ]);
 
     let resolved_callable = pyre_object::gc_roots::shadow_stack_get(early_base + 1);
@@ -8929,7 +8944,7 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
     pre.extend_from_slice(&keyword_name_objs);
     let args_w_off = pre.len();
     pre.extend_from_slice(&live_arguments_w);
-    pre.extend_from_slice(args_box.keyword_names_w.as_deref().unwrap_or(&[]));
+    pre.extend_from_slice(args_box.keyword_names_w().unwrap_or(&[]));
     let keywords_w_off = pre.len();
     pre.extend_from_slice(&live_keywords_w);
     let pre_base = _bind_roots.pin_roots(&pre);
@@ -9293,7 +9308,7 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
     let ref_concrete_pins = residual_call::owner_roots_for_concretes(&ref_concretes);
     let mut pos_ops = Vec::new();
     if receiver_obj.is_some() {
-        // The recorded array is the matcher's `arguments_w_gc`; it must
+        // The recorded array is the matcher's `arguments_w`; it must
         // carry the same receiver `arguments_w` already prepended
         // (`Method.call_args` / `descroperation.py call_args` /
         // `arguments_from_call_kw`). Decline rather than seed a null
@@ -9355,9 +9370,18 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
         })
         .collect();
     let names_array = record_live_object_array(ctx, &name_ops, &array_descr);
-    let few_kw_op = ctx
+    // argument.py Arguments.__init__ `_jit_few_keywords` is
+    // `keyword_names_w is None or jit.isconstant(len(keyword_names_w))`.
+    // Names are present; pyjitpl.py `_opimpl_isconstant` / heapcache.py `HeapCache.arraylen`.
+    let few = ctx
         .trace_ctx
-        .const_int(i64::from(args_box.jit_few_keywords));
+        .heap_cache()
+        .arraylen(names_array)
+        .is_some_and(|len| len.is_constant());
+    std::rc::Rc::get_mut(&mut args_box)
+        .expect("the arguments have one owner before the callee walk")
+        .jit_few_keywords = few;
+    let few_kw_op = ctx.trace_ctx.const_int(i64::from(few));
     let methodcall_op = ctx.trace_ctx.const_int(i64::from(args_box.methodcall));
     seed_match_signature_argument_fields(
         ctx,

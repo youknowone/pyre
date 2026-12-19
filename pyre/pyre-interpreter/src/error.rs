@@ -190,7 +190,7 @@ impl ExceptionNormalization {
                         // error.py:217 if space.isinstance_w(w_value, space.w_tuple):
                         let w_tuple_cls =
                             crate::typedef::gettypeobject(&pyre_object::pyobject::TUPLE_TYPE);
-                        let mut w_inst = if !w_tuple_cls.is_null()
+                        let called = if !w_tuple_cls.is_null()
                             && crate::baseobjspace::isinstance_w(w_value, w_tuple_cls)
                         {
                             // error.py:218-220 (Class, tuple): Class(*tuple)
@@ -206,22 +206,33 @@ impl ExceptionNormalization {
                             let items: Vec<pyre_object::PyObjectRef> = (0..items.len())
                                 .map(|i| item_roots.get(item_base + i))
                                 .collect();
-                            pyre_object::with_roots!(w_type, w_value, w_traceback =>
+                            let w_obj = pyre_object::with_roots!(w_type, w_value, w_traceback =>
                                 crate::baseobjspace::call_function(w_type, &items)
-                            )
+                            );
+                            if w_obj.is_null() {
+                                Err(crate::call::take_call_error()
+                                    .unwrap_or_else(|| PyError::type_error("constructor failed")))
+                            } else {
+                                Ok(w_obj)
+                            }
                         } else {
-                            // error.py:221-223 (Class, x): Class(x)
+                            // error.py OperationError.normalize_exception
+                            // (Class, x): `space.call_function(w_type, w_value)`.
+                            // `call::call_function_1` is baseobjspace.py
+                            // `ObjSpace.call_function` at one argument.
                             pyre_object::with_roots!(w_type, w_value, w_traceback =>
-                                crate::baseobjspace::call_function(w_type, &[w_value])
+                                crate::call::call_function_1(w_type, w_value)
                             )
                         };
-                        let w_insttype = if w_inst.is_null() {
-                            Err(crate::call::take_call_error()
-                                .unwrap_or_else(|| PyError::type_error("constructor failed")))
-                        } else {
-                            pyre_object::with_roots!(w_type, w_value, w_inst, w_traceback =>
-                                self._exception_getclass_from_call(w_type, w_inst)
-                            )
+                        let mut w_inst = pyre_object::PY_NULL;
+                        let w_insttype = match called {
+                            Ok(w_obj) => {
+                                w_inst = w_obj;
+                                pyre_object::with_roots!(w_type, w_value, w_inst, w_traceback =>
+                                    self._exception_getclass_from_call(w_type, w_inst)
+                                )
+                            }
+                            Err(err) => Err(err),
                         };
                         match w_insttype {
                             Ok(w_insttype) => {

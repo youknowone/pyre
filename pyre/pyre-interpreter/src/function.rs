@@ -5154,22 +5154,21 @@ pub fn funccall_valuestack(
         let code = _entry_roots.get(pair_base);
         let w_obj = _entry_roots.get(pair_base + 1);
         unsafe { &mut *caller.live() }.dropvalues(dropvalues);
-        return crate::gateway::BuiltinCodePassThroughArguments1::funcrun_obj(
-            code,
-            w_obj,
-            args.arguments_w,
-        );
+        return crate::gateway::BuiltinCodePassThroughArguments1::funcrun_obj(code, w_obj, &args);
     }
 
     // function.py:201-203 — fallback: build Arguments via make_arguments
     // (carries methodcall + w_function for diagnostics) and dispatch through
     // Function.call_args (`getcode().funcrun`).
-    // HOPELESS builtins (`make_builtin_function`, arity 0x400) always land
-    // here because `nargs == 0x400` never matches `fastcall_N`.
+    //
+    // Pin the `arguments_w` array pointer across `dropvalues`
+    // (`shadowstack.py` `push_roots` / `pop_roots`). HOPELESS builtins
+    // (`make_builtin_function`, arity 0x400) always land here because
+    // `nargs == 0x400` never matches `fastcall_N`.
     let _roots = pyre_object::gc_roots::push_roots();
     let root_base = _roots.base();
     let _ = _roots.pin_root(func);
-    let args =
+    let mut args =
         match unsafe { &*caller.live() }.make_arguments(nargs, methodcall, _roots.get(root_base)) {
             Ok(args) => args,
             Err(e) => {
@@ -5177,7 +5176,10 @@ pub fn funccall_valuestack(
                 return pyre_object::PY_NULL;
             }
         };
+    let args_slot = pyre_object::gc_roots::pin_roots(&[args.arguments_w as PyObjectRef]);
     unsafe { &mut *caller.live() }.dropvalues(dropvalues);
+    args.arguments_w =
+        pyre_object::gc_roots::shadow_stack_get(args_slot) as *mut pyre_object::FixedObjectArray;
     match crate::call::function_call_args(_roots.get(root_base), &args) {
         Ok(v) => v,
         Err(e) => {
