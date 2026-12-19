@@ -1602,8 +1602,8 @@ fn walker_bare_super_frame_slots<Sym: WalkSym>(
 #[derive(Clone, Copy)]
 pub(crate) struct ApparentSuperClass {
     pub(crate) objtype: pyre_object::PyObjectRef,
-    receiver_type: pyre_object::PyObjectRef,
-    receiver_map: pyre_interpreter::objspace::std::mapdict::MapRef,
+    pub(crate) receiver_type: pyre_object::PyObjectRef,
+    pub(crate) receiver_map: pyre_interpreter::objspace::std::mapdict::MapRef,
 }
 
 pub(crate) fn walker_apparent_super_class(
@@ -3883,9 +3883,59 @@ pub(crate) fn try_walker_specialize_load_super_attr<Sym: WalkSym>(
         return Ok(None);
     };
 
+    // Intern before the first collecting guard (`pyjitpl.py
+    // opimpl_record_quasiimmut_field` `box.getref_base()`).
+    let objtype_const = ctx.trace_ctx.const_ref(objtype as i64);
+    let concrete_cls_const = ctx.trace_ctx.const_ref(concrete_cls as i64);
+    let w_descr_const = ctx.trace_ctx.const_ref(w_descr as i64);
+    let receiver_type_const = apparent.map(|a| ctx.trace_ctx.const_ref(a.receiver_type as i64));
+    let receiver_map_const =
+        apparent.map(|a| ctx.trace_ctx.const_ref(a.receiver_map as usize as i64));
+    let (binding_fn_const, binding_header_const) = match &binding {
+        SuperAttrBinding::Constant { value, .. } => (ctx.trace_ctx.const_ref(*value as i64), None),
+        SuperAttrBinding::Method {
+            w_function, header, ..
+        } => (
+            ctx.trace_ctx.const_ref(*w_function as i64),
+            Some(ctx.trace_ctx.const_ref(header.1 as i64)),
+        ),
+    };
+
     // Which callable `super` names and which class the walk starts after are
     // both baked into the emitted body, so both are pinned.
     walker_guard_stamped_ref_unless_const(ctx, op_pc, global_super, concrete_super)?;
+    let objtype = live_box_ref(ctx, objtype_const, objtype);
+    let concrete_cls = live_box_ref(ctx, concrete_cls_const, concrete_cls);
+    let w_descr = live_box_ref(ctx, w_descr_const, w_descr);
+    let binding = match binding {
+        SuperAttrBinding::Constant { value, slot_pin } => SuperAttrBinding::Constant {
+            value: live_box_ref(ctx, binding_fn_const, value),
+            slot_pin,
+        },
+        SuperAttrBinding::Method {
+            w_function,
+            header,
+            bind_to_class,
+            slot_pin,
+        } => SuperAttrBinding::Method {
+            w_function: live_box_ref(ctx, binding_fn_const, w_function),
+            header: (
+                header.0,
+                live_box_ref(ctx, binding_header_const.unwrap(), header.1),
+            ),
+            bind_to_class,
+            slot_pin,
+        },
+    };
+    let apparent = match (apparent, receiver_type_const, receiver_map_const) {
+        (Some(a), Some(rt), Some(rm)) => Some(ApparentSuperClass {
+            objtype,
+            receiver_type: live_box_ref(ctx, rt, a.receiver_type),
+            receiver_map: live_box_ref(ctx, rm, a.receiver_map as pyre_object::PyObjectRef)
+                as pyre_interpreter::objspace::std::mapdict::MapRef,
+        }),
+        _ => None,
+    };
     let value_op = if let Some(apparent) = apparent {
         walker_emit_apparent_super_attr_result(
             ctx,
@@ -3907,6 +3957,7 @@ pub(crate) fn try_walker_specialize_load_super_attr<Sym: WalkSym>(
             concrete_self,
             concrete_cls,
             objtype,
+            objtype_const,
             w_descr,
             class_mode,
             binding,
@@ -4067,6 +4118,7 @@ fn walker_emit_super_attr_result<Sym: WalkSym>(
     concrete_self: pyre_object::PyObjectRef,
     concrete_cls: pyre_object::PyObjectRef,
     objtype: pyre_object::PyObjectRef,
+    objtype_const: OpRef,
     w_descr: pyre_object::PyObjectRef,
     class_mode: bool,
     binding: SuperAttrBinding,
@@ -4079,6 +4131,7 @@ fn walker_emit_super_attr_result<Sym: WalkSym>(
         concrete_self,
         concrete_cls,
         objtype,
+        objtype_const,
         class_mode,
     )?;
 
@@ -4219,7 +4272,23 @@ fn walker_emit_apparent_super_attr_result<Sym: WalkSym>(
     w_descr: pyre_object::PyObjectRef,
     binding: SuperAttrBinding,
 ) -> Result<OpRef, DispatchError> {
+    // Intern before this collecting guard (`pyjitpl.py
+    // opimpl_record_quasiimmut_field` `box.getref_base()`).
+    let objtype_const = ctx.trace_ctx.const_ref(apparent.objtype as i64);
+    let receiver_type_const = ctx.trace_ctx.const_ref(apparent.receiver_type as i64);
+    let receiver_map_const = ctx
+        .trace_ctx
+        .const_ref(apparent.receiver_map as usize as i64);
     walker_guard_stamped_ref_unless_is(ctx, op_pc, cls, concrete_cls)?;
+    let apparent = ApparentSuperClass {
+        objtype: live_box_ref(ctx, objtype_const, apparent.objtype),
+        receiver_type: live_box_ref(ctx, receiver_type_const, apparent.receiver_type),
+        receiver_map: live_box_ref(
+            ctx,
+            receiver_map_const,
+            apparent.receiver_map as pyre_object::PyObjectRef,
+        ) as pyre_interpreter::objspace::std::mapdict::MapRef,
+    };
     let objtype_const =
         walker_guard_apparent_super_class(ctx, op_pc, self_obj, concrete_self, apparent)?;
     walker_emit_super_attr_binding(
@@ -4246,14 +4315,13 @@ pub(crate) fn walker_emit_super_attr_lookup_guards<Sym: WalkSym>(
     concrete_self: pyre_object::PyObjectRef,
     concrete_cls: pyre_object::PyObjectRef,
     objtype: pyre_object::PyObjectRef,
+    objtype_const: OpRef,
     class_mode: bool,
 ) -> Result<OpRef, DispatchError> {
-    // The class the walk starts after is baked into the emitted body.
-    // A virtual proxy's `super_type` field is already that constant; a
-    // second GUARD_VALUE of the GETFIELD box is a tautology.
+    // Interned before this collecting guard (`pyjitpl.py
+    // opimpl_record_quasiimmut_field` `box.getref_base()`).
     walker_guard_stamped_ref_unless_is(ctx, op_pc, cls, concrete_cls)?;
-
-    let objtype_const = ctx.trace_ctx.const_ref(objtype as i64);
+    let objtype = live_box_ref(ctx, objtype_const, objtype);
     if class_mode {
         // `_super_check`'s first arm: the receiver is the class whose MRO is
         // walked.  Pin that class object itself; its `w_class` is a metaclass
@@ -4362,7 +4430,19 @@ pub(crate) fn try_walker_specialize_load_attr_on_super<Sym: WalkSym>(
         return Ok(None);
     };
 
-    let (self_op, cls_op) = walker_guard_and_read_super_proxy(
+    // Intern before the proxy guards (`pyjitpl.py
+    // opimpl_record_quasiimmut_field` `box.getref_base()`).
+    let w_descr_const = ctx.trace_ctx.const_ref(w_descr as i64);
+    let (binding_fn_const, binding_header_const) = match &binding {
+        SuperAttrBinding::Constant { value, .. } => (ctx.trace_ctx.const_ref(*value as i64), None),
+        SuperAttrBinding::Method {
+            w_function, header, ..
+        } => (
+            ctx.trace_ctx.const_ref(*w_function as i64),
+            Some(ctx.trace_ctx.const_ref(header.1 as i64)),
+        ),
+    };
+    let (self_op, cls_op, objtype_op) = walker_guard_and_read_super_proxy(
         ctx,
         op_pc,
         obj,
@@ -4371,6 +4451,30 @@ pub(crate) fn try_walker_specialize_load_attr_on_super<Sym: WalkSym>(
         concrete_cls,
         objtype,
     )?;
+    let objtype = live_box_ref(ctx, objtype_op, objtype);
+    let concrete_cls = live_box_ref(ctx, cls_op, concrete_cls);
+    let concrete_self = live_box_ref(ctx, self_op, concrete_self);
+    let w_descr = live_box_ref(ctx, w_descr_const, w_descr);
+    let binding = match binding {
+        SuperAttrBinding::Constant { value, slot_pin } => SuperAttrBinding::Constant {
+            value: live_box_ref(ctx, binding_fn_const, value),
+            slot_pin,
+        },
+        SuperAttrBinding::Method {
+            w_function,
+            header,
+            bind_to_class,
+            slot_pin,
+        } => SuperAttrBinding::Method {
+            w_function: live_box_ref(ctx, binding_fn_const, w_function),
+            header: (
+                header.0,
+                live_box_ref(ctx, binding_header_const.unwrap(), header.1),
+            ),
+            bind_to_class,
+            slot_pin,
+        },
+    };
     let value_op = walker_emit_super_attr_result(
         ctx,
         op_pc,
@@ -4379,6 +4483,7 @@ pub(crate) fn try_walker_specialize_load_attr_on_super<Sym: WalkSym>(
         concrete_self,
         concrete_cls,
         objtype,
+        objtype_op,
         w_descr,
         class_mode,
         binding,
@@ -4395,9 +4500,10 @@ pub(crate) fn try_walker_specialize_load_attr_on_super<Sym: WalkSym>(
 /// decline after these guards merely because the selected descriptor needs a
 /// different binding path.
 ///
-/// `w_objtype` is guarded here and the two returned operands are not, because
-/// the callers pin those through
-/// [`walker_emit_super_attr_lookup_guards`], which the opcode spelling shares.
+/// `w_objtype` is guarded here and returned so the caller can pass that
+/// live box into [`walker_emit_super_attr_lookup_guards`] rather than
+/// intern a leftover copy. The other two operands are pinned there,
+/// which the opcode spelling shares.
 pub(crate) fn walker_guard_and_read_super_proxy<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
     op_pc: usize,
@@ -4406,10 +4512,20 @@ pub(crate) fn walker_guard_and_read_super_proxy<Sym: WalkSym>(
     concrete_self: pyre_object::PyObjectRef,
     concrete_cls: pyre_object::PyObjectRef,
     concrete_objtype: pyre_object::PyObjectRef,
-) -> Result<(OpRef, OpRef), DispatchError> {
+) -> Result<(OpRef, OpRef, OpRef), DispatchError> {
+    // Intern before these collecting guards (`pyjitpl.py
+    // opimpl_record_quasiimmut_field` `box.getref_base()`).
+    let objtype_const = ctx.trace_ctx.const_ref(concrete_objtype as i64);
+    let cls_const = ctx.trace_ctx.const_ref(concrete_cls as i64);
+    let self_const = ctx.trace_ctx.const_ref(concrete_self as i64);
+    let class_const = ctx.trace_ctx.const_ref(proxy_w_class as i64);
     let super_type_addr = &pyre_object::descriptor::SUPER_TYPE as *const _ as i64;
     walker_guard_stamped_class(ctx, op_pc, obj, super_type_addr)?;
+    let proxy_w_class = live_box_ref(ctx, class_const, proxy_w_class);
     walker_guard_exact_w_class(ctx, op_pc, obj, proxy_w_class)?;
+    let concrete_cls = live_box_ref(ctx, cls_const, concrete_cls);
+    let concrete_self = live_box_ref(ctx, self_const, concrete_self);
+    let concrete_objtype = live_box_ref(ctx, objtype_const, concrete_objtype);
     let cls_op = walker_read_super_field(
         ctx,
         obj,
@@ -4432,8 +4548,8 @@ pub(crate) fn walker_guard_and_read_super_proxy<Sym: WalkSym>(
     // the constant `emit_super_proxy` stored.  A second GUARD_VALUE of that
     // word is a tautology; `walker_ref_box_is` sees the forwarded constant
     // even when the opref itself is still the GETFIELD box.
-    walker_guard_stamped_ref_unless_is(ctx, op_pc, objtype_op, concrete_objtype)?;
-    Ok((self_op, cls_op))
+    let objtype_op = walker_guard_stamped_ref_unless_is(ctx, op_pc, objtype_op, concrete_objtype)?;
+    Ok((self_op, cls_op, objtype_op))
 }
 
 /// One `W_Super` field read, with the recording-time value attached when the
@@ -21195,9 +21311,17 @@ pub(crate) fn try_walker_load_global_cell_fold<Sym: WalkSym>(
     if code_deletes_name_cached(w_code_ptr, ctx.outer_jitcode_index, &name) {
         return Ok(false);
     }
+    // `emit_module_dict_cell_fold` records version guards (`opencoder.py
+    // Trace._ops`) and can minor-collect. Pin the live frame and the
+    // namespace dict so later uses re-read forwarded objects
+    // (`pyframe.py get_w_globals`; `shadowstack.py push_roots` / `pop_roots`).
+    let frame_pin = residual_call::owner_root_if_gc(frame_ptr);
+    let ns_pin = residual_call::owner_root_if_gc(w_globals as usize);
+    w_globals = pinned_obj(&ns_pin, w_globals);
     if emit_module_dict_cell_fold(ctx, op_pc, dst, dst_bank, w_globals, &name)? {
         return Ok(true);
     }
+    w_globals = pinned_obj(&ns_pin, w_globals);
 
     // Builtins fallback: the name is absent from the
     // `ns_ptr` module dict.  Mirror `bh_load_global_fn`'s second leg —
@@ -21222,6 +21346,7 @@ pub(crate) fn try_walker_load_global_cell_fold<Sym: WalkSym>(
     // so a later `__builtins__` rebind fails the loop exactly as a
     // shadowing-name insert would.
     let w_builtin = if frame_ptr != 0 {
+        let frame_ptr = pinned_obj(&frame_pin, frame_ptr as pyre_object::PyObjectRef) as usize;
         let frame = unsafe { &*(frame_ptr as *const pyre_interpreter::PyFrame) };
         let live_globals = if frame.pycode as usize == w_code_ptr {
             frame.get_w_globals()
@@ -21241,6 +21366,7 @@ pub(crate) fn try_walker_load_global_cell_fold<Sym: WalkSym>(
         if live_globals.is_null() || live_globals as usize != w_globals as usize {
             return Ok(false);
         }
+        w_globals = live_globals;
         frame.get_builtin()
     } else {
         unsafe { pyre_object::w_dict_getitem_str(w_globals, "__builtins__") }
@@ -21523,11 +21649,17 @@ pub(crate) fn try_walker_import_frame_read_fold<Sym: WalkSym>(
             return Ok(false);
         }
 
+        // Guards below record into `opencoder.py Trace._ops` and can minor.
+        // Pin the builtin field / dict / cell (`shadowstack.py push_roots`).
+        let field_pin = residual_call::owner_root_if_gc(field as usize);
+        let dict_pin = residual_call::owner_root_if_gc(w_dict as usize);
+        let stored_pin = residual_call::owner_root_if_gc(stored as usize);
         let live = crate::state::opimpl_getfield_gc_r(
             ctx.trace_ctx,
             frame_op,
             crate::descr::pyframe_w_builtin_descr(),
         );
+        let field = pinned_obj(&field_pin, field);
         if field.is_null() {
             if !live.is_constant() {
                 walker_guard_stamped_isnull(ctx, op_pc, live)?;
@@ -21541,7 +21673,15 @@ pub(crate) fn try_walker_import_frame_read_fold<Sym: WalkSym>(
             }
         }
         return emit_namespace_cell_fold(
-            ctx, op_pc, dst, dst_bank, w_dict, slot, stored, false, true,
+            ctx,
+            op_pc,
+            dst,
+            dst_bank,
+            pinned_obj(&dict_pin, w_dict),
+            slot,
+            pinned_obj(&stored_pin, stored),
+            false,
+            true,
         );
     }
 
@@ -21690,6 +21830,13 @@ fn emit_builtins_cell_fold<Sym: WalkSym>(
     w_builtin: pyre_object::PyObjectRef,
     name: &str,
 ) -> Result<bool, DispatchError> {
+    // Guard/version recording below appends to `opencoder.py Trace._ops` and
+    // can minor-collect. Pin the namespace and builtin module
+    // (`shadowstack.py push_roots`) and re-read after each collecting call.
+    let ns_pin = residual_call::owner_root_if_gc(w_globals as usize);
+    let builtin_pin = residual_call::owner_root_if_gc(w_builtin as usize);
+    let w_globals = pinned_obj(&ns_pin, w_globals);
+    let w_builtin = pinned_obj(&builtin_pin, w_builtin);
     // `emit_module_dict_cell_fold` returns `false` for BOTH an absent name and
     // a present-but-unfoldable one (`IntMutableCell` / strategy switched).
     // Only an ABSENT name may fall through to the builtins fold — a
@@ -21705,6 +21852,7 @@ fn emit_builtins_cell_fold<Sym: WalkSym>(
     if w_builtin_dict.is_null() {
         return Ok(false);
     }
+    let dict_pin = residual_call::owner_root_if_gc(w_builtin_dict as usize);
     let Some(b_slot) = crate::state::module_dict_cell_slot_direct(w_builtin_dict, name) else {
         return Ok(false);
     };
@@ -21714,6 +21862,7 @@ fn emit_builtins_cell_fold<Sym: WalkSym>(
     if b_stored.is_null() || unsafe { pyre_object::celldict::is_int_mutable_cell(b_stored) } {
         return Ok(false);
     }
+    let stored_pin = residual_call::owner_root_if_gc(b_stored as usize);
     // Guard (a): the name must stay ABSENT from the module dict so the lookup
     // keeps falling through to builtins.  `celldict.py getdictvalue_no_unwrapping`
     // reads `version?` on every lookup.  A new-key insert (`_setitem_str_cell_known`)
@@ -21721,10 +21870,10 @@ fn emit_builtins_cell_fold<Sym: WalkSym>(
     // already installed makes `pyjitpl.py opimpl_jit_force_quasi_immutable`
     // abort the trace.  The same field a present-name fold on this namespace
     // pins, so the two share one marker.
-    if !guard_current_frame_globals_identity(ctx, op_pc, w_globals)? {
+    if !guard_current_frame_globals_identity(ctx, op_pc, pinned_obj(&ns_pin, w_globals))? {
         return Ok(false);
     }
-    if !walker_pin_namespace_version(ctx, op_pc, w_globals)? {
+    if !walker_pin_namespace_version(ctx, op_pc, pinned_obj(&ns_pin, w_globals))? {
         return Ok(false);
     }
     // Guard (b): the builtins value for `name` must be unchanged.  The
@@ -21738,9 +21887,9 @@ fn emit_builtins_cell_fold<Sym: WalkSym>(
         op_pc,
         dst,
         dst_bank,
-        w_builtin_dict,
+        pinned_obj(&dict_pin, w_builtin_dict),
         b_slot,
-        b_stored,
+        pinned_obj(&stored_pin, b_stored),
         false,
         true,
     )? {
@@ -21874,6 +22023,14 @@ pub(crate) fn try_walker_load_name_cell_fold<Sym: WalkSym>(
     if frame_ptr == 0 {
         return Ok(false);
     }
+    // `record_load_name_locals_is_globals`, `blackhole_if_trace_too_long`,
+    // and `emit_module_dict_cell_fold` all record ops (`opencoder.py
+    // Trace._ops`) and can minor-collect. Pin the frame and reload it
+    // after those calls so `get_w_globals` / `get_builtin` are not leftover
+    // nursery words (`pyframe.py get_w_globals`; `shadowstack.py push_roots`
+    // / `pop_roots`).
+    let frame_pin = residual_call::owner_root_if_gc(frame_ptr);
+    let frame_ptr = pinned_obj(&frame_pin, frame_ptr as pyre_object::PyObjectRef) as usize;
     let frame = unsafe { &*(frame_ptr as *const pyre_interpreter::pyframe::PyFrame) };
     let w_globals = frame.get_w_globals();
     if w_globals.is_null() {
@@ -21899,6 +22056,7 @@ pub(crate) fn try_walker_load_name_cell_fold<Sym: WalkSym>(
     if frame_code_deletes_name(frame, ctx.outer_jitcode_index, name) {
         return Ok(false);
     }
+    let name = name.to_string();
     if ctx.inline_callee_consts.is_none() && !record_load_name_locals_is_globals(ctx, op_pc)? {
         return Ok(false);
     }
@@ -21906,9 +22064,18 @@ pub(crate) fn try_walker_load_name_cell_fold<Sym: WalkSym>(
     // `pyopcode.py LOAD_NAME`, before entering `LOAD_GLOBAL_cached`. Do not
     // append globals/version guards or execute the load after that cut.
     blackhole_if_trace_too_long(ctx, op_pc, "load-name-locals-test")?;
-    if emit_module_dict_cell_fold(ctx, op_pc, dst, dst_bank, w_globals, name)? {
+    let frame_ptr = pinned_obj(&frame_pin, frame_ptr as pyre_object::PyObjectRef) as usize;
+    let frame = unsafe { &*(frame_ptr as *const pyre_interpreter::pyframe::PyFrame) };
+    let w_globals = frame.get_w_globals();
+    if w_globals.is_null() {
+        return Ok(false);
+    }
+    if emit_module_dict_cell_fold(ctx, op_pc, dst, dst_bank, w_globals, &name)? {
         return Ok(true);
     }
+    let frame_ptr = pinned_obj(&frame_pin, frame_ptr as pyre_object::PyObjectRef) as usize;
+    let frame = unsafe { &*(frame_ptr as *const pyre_interpreter::pyframe::PyFrame) };
+    let w_globals = frame.get_w_globals();
     emit_builtins_cell_fold(
         ctx,
         op_pc,
@@ -21916,7 +22083,7 @@ pub(crate) fn try_walker_load_name_cell_fold<Sym: WalkSym>(
         dst_bank,
         w_globals,
         frame.get_builtin(),
-        name,
+        &name,
     )
 }
 
@@ -21934,6 +22101,12 @@ pub(crate) fn try_walker_store_name_cell_fold<Sym: WalkSym>(
     if frame_ptr == 0 {
         return Ok(false);
     }
+    // `try_walker_orthodox_write_cell` records version guards (`opencoder.py
+    // Trace._ops`) and can minor-collect. Pin the frame and reload
+    // `get_w_globals` after those calls (`pyframe.py get_w_globals`;
+    // `shadowstack.py push_roots` / `pop_roots`).
+    let frame_pin = residual_call::owner_root_if_gc(frame_ptr);
+    let frame_ptr = pinned_obj(&frame_pin, frame_ptr as pyre_object::PyObjectRef) as usize;
     let frame = unsafe { &*(frame_ptr as *const pyre_interpreter::pyframe::PyFrame) };
     let w_globals = frame.get_w_globals();
     if w_globals.is_null() {
@@ -21984,5 +22157,8 @@ pub(crate) fn try_walker_store_name_cell_fold<Sym: WalkSym>(
     if !in_place {
         return Ok(false);
     }
+    let frame_ptr = pinned_obj(&frame_pin, frame_ptr as pyre_object::PyObjectRef) as usize;
+    let frame = unsafe { &*(frame_ptr as *const pyre_interpreter::pyframe::PyFrame) };
+    let w_globals = frame.get_w_globals();
     try_walker_orthodox_write_cell(ctx, op_pc, w_globals, slot, stored, value_opref, new_value)
 }
