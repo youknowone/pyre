@@ -942,6 +942,15 @@ impl AssemblerExt for Assembler {
             if let FlatOp::Op(space_op) = op
                 && let Some(result) = &space_op.result
             {
+                // `op_kind_to_opname` panics on this op too, but has no
+                // graph name to report.
+                assert!(
+                    !matches!(space_op.kind, crate::model::OpKind::IsInstance { .. }),
+                    "OpKind::IsInstance reached the JitCode assembler in graph {:?}; the \
+                     rtyper must lower isinstance to ll_isinstance* direct_call before \
+                     codewriter emission (InstanceRepr::rtype_isinstance)",
+                    self.current_graph_name,
+                );
                 state
                     .var_producers
                     .insert(result.clone(), describe_space_op_producer(space_op));

@@ -1087,7 +1087,7 @@ fn acquire_timed(lock: &ThreadLock, mut microseconds: i64) -> Result<i64, crate:
     }
 }
 
-mod lock_class {
+pub mod lock_class {
     use super::*;
 
     // CPython 3.14 Modules/_threadmodule.c builds lock_type_spec as an
@@ -1173,7 +1173,7 @@ mod lock_class {
 }
 pub use lock_class::W_Lock;
 
-mod rlock_class {
+pub mod rlock_class {
     use super::*;
 
     /// `rlock_new`: the exact type, or a subtype that inherits RLock's
@@ -1216,7 +1216,7 @@ mod rlock_class {
         rlock_new(cls, args.len() > 1, false)
     }
 
-    fn rlock_descr_new_args(
+    pub fn rlock_descr_new_args(
         w_type: PyObjectRef,
         args: &crate::argument::Arguments,
     ) -> Result<PyObjectRef, crate::PyError> {
@@ -1402,7 +1402,7 @@ mod rlock_class {
 }
 pub use rlock_class::W_RLock;
 
-mod handle_class {
+pub mod handle_class {
     use super::*;
     // Same OS-backed pair as `W_Lock` / `GcSync`.  parking_lot's
     // process-global waiter queue deadlocks in a fork child (`gc_sync`

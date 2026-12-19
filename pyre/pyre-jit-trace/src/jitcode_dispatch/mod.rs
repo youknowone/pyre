@@ -6547,31 +6547,6 @@ fn read_int_reg<Sym: WalkSym>(
         })
 }
 
-/// The funcbox operand of a call. `jtransform.py handle_regular_indirect_call`
-/// promotes a function pointer read from interpreter data with
-/// `int_guard_value`, so it arrives as a Const holding the stored address;
-/// the recorded call names that function's word entry
-/// ([`crate::runtime_fnaddr_patch::call_entry_address`]).
-fn read_call_target<Sym: WalkSym>(
-    code: &[u8],
-    op: &DecodedOp,
-    operand_offset: usize,
-    ctx: &mut WalkContext<'_, '_, Sym>,
-) -> Result<OpRef, DispatchError> {
-    let funcptr = read_int_reg(code, op, operand_offset, ctx)?;
-    if !funcptr.is_constant() {
-        return Ok(funcptr);
-    }
-    let Some(majit_ir::Value::Int(stored)) = ctx.trace_ctx.box_value(funcptr) else {
-        return Ok(funcptr);
-    };
-    let entry = crate::runtime_fnaddr_patch::call_entry_address(stored);
-    if entry == stored {
-        return Ok(funcptr);
-    }
-    Ok(ctx.trace_ctx.const_int(entry))
-}
-
 /// Read a Float-bank register operand byte at `pc + offset` and resolve
 /// to its symbolic [`OpRef`]. RPython
 /// `pyjitpl.py:registers_f[code[pc+1]]` for an `f`-coded operand.

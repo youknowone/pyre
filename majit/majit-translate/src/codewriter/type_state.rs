@@ -247,10 +247,12 @@ pub(crate) fn authoritative_result_type_from_op(
         OpKind::ConstStr(_) | OpKind::ConstInternedStr(_) | OpKind::ConstRefNull => {
             Some(ConcreteType::GcRef)
         }
-        OpKind::Input { ty, .. } => concrete_if_known(valuetype_to_concrete_for_legacy(
-            ty,
-            raw_alloc_flavor_structs,
-        )),
+        OpKind::Input { ty, class_root, .. } => {
+            concrete_if_known(valuetype_to_concrete_for_legacy(
+                &crate::model::input_func_arg_type(ty, class_root.as_deref()),
+                raw_alloc_flavor_structs,
+            ))
+        }
         OpKind::FieldRead { ty, .. }
         | OpKind::VableFieldRead { ty, .. }
         | OpKind::InteriorPtrExpose { ty, .. } => {

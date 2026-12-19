@@ -38,9 +38,12 @@ static NATIVE_ENTRIES: std::sync::OnceLock<Vec<(i64, i64)>> = std::sync::OnceLoc
 
 /// Pair every published [`NATIVE_ENTRY_SUFFIX`] row with the row of its base
 /// path. A row whose base is unpublished has no word-ABI entry.
+/// `generated` holds `(function, entry)` of the generated adapters: interpreter
+/// data stores a function whose constant no graph names.
 pub fn native_entry_pairs(
     rows: &[(&'static str, i64)],
     by_path: impl Fn(&str) -> Option<i64>,
+    generated: Vec<(i64, i64)>,
 ) -> Vec<(i64, i64)> {
     let mut pairs: Vec<(i64, i64)> = rows
         .iter()
@@ -49,6 +52,11 @@ pub fn native_entry_pairs(
             (word != native).then_some((native, word))
         })
         .collect();
+    pairs.extend(
+        generated
+            .into_iter()
+            .filter(|&(native, word)| word != native),
+    );
     pairs.sort_unstable();
     // Two functions the linker folded onto one address behave alike, so
     // either adapter serves both.
@@ -1358,6 +1366,30 @@ mod native_entry_tests {
                 .find(|(name, _)| *name == path)
                 .map(|(_, addr)| *addr)
         };
-        assert_eq!(native_entry_pairs(&rows, by_path), [(20, 2), (30, 3)]);
+        assert_eq!(
+            native_entry_pairs(&rows, by_path, Vec::new()),
+            [(20, 2), (30, 3)]
+        );
+    }
+
+    #[test]
+    fn generated_pairs_join_the_published_ones() {
+        let rows = [
+            ("m::f$native", 30),
+            ("m::f", 3),
+            ("m::unpublished_word$native", 40),
+            ("m::plain", 5),
+            ("m::g$native", 20),
+            ("m::g", 2),
+        ];
+        let by_path = |path: &str| {
+            rows.iter()
+                .find(|(name, _)| *name == path)
+                .map(|(_, addr)| *addr)
+        };
+        assert_eq!(
+            native_entry_pairs(&rows, by_path, vec![(40, 4), (50, 50)]),
+            [(20, 2), (30, 3), (40, 4)]
+        );
     }
 }

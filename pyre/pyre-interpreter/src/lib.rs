@@ -1259,7 +1259,7 @@ pub use gateway::{
     BuiltinCodePassThroughFn1, BuiltinFastFn0, BuiltinFastFn1, BuiltinFastFn2, BuiltinFastFn3,
     BuiltinFastFn4, MethodOwner, Signature, SignatureBuilder, builtin_code_call,
     builtin_code_fastcall_0, builtin_code_fastcall_1, builtin_code_fastcall_2,
-    builtin_code_fastcall_3, builtin_code_fastcall_4, builtin_code_get,
+    builtin_code_fastcall_3, builtin_code_fastcall_4, builtin_code_funcrun_obj, builtin_code_get,
     builtin_code_get_fast_natural_arity, builtin_code_get_signature, builtin_code_name,
     builtin_code_new, builtin_code_new_passthrough_args1, builtin_code_new_passthrough0,
     builtin_code_new_passthrough1, builtin_code_new_with_arity, builtin_code_new_with_signature,
@@ -2072,6 +2072,6 @@ pub(crate) mod __majit_fnaddr {
 pub use __majit_fnaddr::generated_fnaddr_rows;
 
 #[cfg(not(majit_fnaddr_fragments))]
-pub fn generated_fnaddr_rows() -> Vec<(&'static str, i64)> {
+pub fn generated_fnaddr_rows() -> Vec<(&'static str, i64, i64)> {
     Vec::new()
 }

@@ -3000,7 +3000,8 @@ pub fn is_abi_unsound_argument_residual(addr: usize) -> bool {
 /// (`getfunctionptr(graph)` for a graph whose function had no published
 /// address). Installed once, before the first `jit_trace_fnaddrs` call.
 /// `OnceLock` mirrors `OPTIONAL_MODULE_HOOKS` (`importing.rs`).
-static GENERATED_FNADDR_ROWS: std::sync::OnceLock<fn() -> Vec<(&'static str, i64)>> =
+/// Each row is `(path, word-ABI entry, function)`.
+static GENERATED_FNADDR_ROWS: std::sync::OnceLock<fn() -> Vec<(&'static str, i64, i64)>> =
     std::sync::OnceLock::new();
 
 /// True for an address published through [`push_abi_unsound_fnaddr`]: a helper
@@ -3036,7 +3037,7 @@ type FnaddrPathIndex = std::collections::HashMap<&'static str, i64, rustc_hash::
 static JIT_TRACE_FNADDR_TABLES: std::sync::OnceLock<JitTraceFnaddrTables> =
     std::sync::OnceLock::new();
 
-pub fn set_generated_fnaddr_rows(rows: fn() -> Vec<(&'static str, i64)>) {
+pub fn set_generated_fnaddr_rows(rows: fn() -> Vec<(&'static str, i64, i64)>) {
     assert!(
         JIT_TRACE_FNADDR_TABLES.get().is_none(),
         "set_generated_fnaddr_rows: jit_trace_fnaddrs already built; a late install would leave every predicate blind to the rows",
@@ -7555,13 +7556,22 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
     if let Some(hooks) = crate::importing::optional_module_hooks() {
         (hooks.publish_fnaddrs)(&mut entries);
     }
+    let mut generated_entries: Vec<(i64, i64)> = Vec::new();
     if let Some(rows) = GENERATED_FNADDR_ROWS.get() {
         // A generated row fills a path the hand-written publication left open;
         // the first row for a path wins. Sorted lookups keep this linear in the
         // row count instead of rescanning `entries` per row.
+        // Reloc key already holding the real wrapper (`push_abi_unsound_fnaddr`)
+        // is replaced with the word-ABI adapter (`getfunctionptr`); the real
+        // address stays in the unsound-residual set.
         let rows = rows();
-        let mut published: Vec<&'static str> = entries.iter().map(|&(path, _)| path).collect();
-        published.sort_unstable();
+        generated_entries.extend(rows.iter().map(|&(_, entry, function)| (function, entry)));
+        let mut published: Vec<(&'static str, usize)> = entries
+            .iter()
+            .enumerate()
+            .map(|(i, &(path, _))| (path, i))
+            .collect();
+        published.sort_unstable_by_key(|&(path, _)| path);
         let mut order: Vec<usize> = (0..rows.len()).collect();
         order.sort_by_key(|&i| rows[i].0);
         let mut keep = vec![false; rows.len()];
@@ -7572,12 +7582,24 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
                 continue;
             }
             previous = Some(path);
-            keep[i] = published.binary_search(&path).is_err();
+            match published.binary_search_by_key(&path, |&(p, _)| p) {
+                Ok(pub_i) => {
+                    let existing_addr = entries[published[pub_i].1].1;
+                    if abi_unsound_results.contains(&existing_addr)
+                        || abi_unsound_arguments.contains(&existing_addr)
+                    {
+                        entries[published[pub_i].1].1 = rows[i].1;
+                    }
+                }
+                Err(_) => {
+                    keep[i] = true;
+                }
+            }
         }
         entries.extend(
             rows.into_iter()
                 .zip(keep)
-                .filter_map(|(row, kept)| kept.then_some(row)),
+                .filter_map(|(row, kept)| kept.then_some((row.0, row.1))),
         );
     }
     // `dont_look_inside` residual append targets for the StringBuilder value:
@@ -9373,6 +9395,7 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
     majit_ir::helper_fnaddr::set_native_entries(majit_ir::helper_fnaddr::native_entry_pairs(
         &entries,
         |path| by_path.get(path).copied(),
+        generated_entries,
     ));
     JitTraceFnaddrTables {
         rows: entries,
@@ -15470,7 +15493,7 @@ mod tests {
         use super::*;
         use pyre_object::PyObjectRef;
 
-        fn rows() -> Vec<(&'static str, i64)> {
+        fn rows() -> Vec<(&'static str, i64, i64)> {
             let mut rows = crate::generated_fnaddr_rows();
             rows.extend(pyre_object::generated_fnaddr_rows());
             rows
@@ -15479,7 +15502,7 @@ mod tests {
         fn published(target: &str) -> usize {
             rows()
                 .into_iter()
-                .find(|(path, _)| *path == target)
+                .find(|(path, _, _)| *path == target)
                 .unwrap_or_else(|| panic!("{target} is not published"))
                 .1 as usize
         }
@@ -15538,7 +15561,8 @@ mod tests {
         fn generic_instances_have_distinct_adapters() {
             let instances: std::collections::BTreeMap<&str, i64> = rows()
                 .into_iter()
-                .filter(|(path, _)| path.contains("_io::from_pinned_slot__spec_W_"))
+                .filter(|(path, _, _)| path.contains("_io::from_pinned_slot__spec_W_"))
+                .map(|(path, entry, _)| (path, entry))
                 .collect();
             let addresses: std::collections::BTreeSet<i64> = instances.values().copied().collect();
             assert!(instances.len() > 1, "{instances:?}");
@@ -15633,7 +15657,7 @@ mod tests {
             ] {
                 assert!(
                     rows.iter()
-                        .all(|(path, _)| *path != target && !path.ends_with(target)),
+                        .all(|(path, _, _)| *path != target && !path.ends_with(target)),
                     "{target}"
                 );
             }

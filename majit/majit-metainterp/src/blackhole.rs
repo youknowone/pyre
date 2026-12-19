@@ -12301,7 +12301,8 @@ fn handler_residual_call_irf_i(
     code: &[u8],
     position: usize,
 ) -> Result<usize, DispatchError> {
-    let func = require_callable_fnaddr(bh, bh.registers_i[code[position] as usize])?;
+    let func = bh.registers_i[code[position] as usize];
+    let func = require_callable_fnaddr(bh, func)?;
     let mut lists = read_irf(bh, code, position + 1);
     let (calldescr_handle, p) = read_calldescr(bh, code, lists.pos);
     let calldescr = calldescr_handle.get();
@@ -12321,7 +12322,8 @@ fn handler_residual_call_irf_r(
     code: &[u8],
     position: usize,
 ) -> Result<usize, DispatchError> {
-    let func = require_callable_fnaddr(bh, bh.registers_i[code[position] as usize])?;
+    let func = bh.registers_i[code[position] as usize];
+    let func = require_callable_fnaddr(bh, func)?;
     let mut lists = read_irf(bh, code, position + 1);
     let (calldescr_handle, p) = read_calldescr(bh, code, lists.pos);
     let calldescr = calldescr_handle.get();
@@ -12341,7 +12343,8 @@ fn handler_residual_call_irf_f(
     code: &[u8],
     position: usize,
 ) -> Result<usize, DispatchError> {
-    let func = require_callable_fnaddr(bh, bh.registers_i[code[position] as usize])?;
+    let func = bh.registers_i[code[position] as usize];
+    let func = require_callable_fnaddr(bh, func)?;
     let mut lists = read_irf(bh, code, position + 1);
     let (calldescr_handle, p) = read_calldescr(bh, code, lists.pos);
     let calldescr = calldescr_handle.get();
@@ -12361,7 +12364,8 @@ fn handler_residual_call_irf_v(
     code: &[u8],
     position: usize,
 ) -> Result<usize, DispatchError> {
-    let func = require_callable_fnaddr(bh, bh.registers_i[code[position] as usize])?;
+    let func = bh.registers_i[code[position] as usize];
+    let func = require_callable_fnaddr(bh, func)?;
     let mut lists = read_irf(bh, code, position + 1);
     let (calldescr_handle, p) = read_calldescr(bh, code, lists.pos);
     let calldescr = calldescr_handle.get();
@@ -12381,7 +12385,8 @@ fn handler_residual_call_ir_i(
     code: &[u8],
     position: usize,
 ) -> Result<usize, DispatchError> {
-    let func = require_callable_fnaddr(bh, bh.registers_i[code[position] as usize])?;
+    let func = bh.registers_i[code[position] as usize];
+    let func = require_callable_fnaddr(bh, func)?;
     let mut lists = read_ir(bh, code, position + 1);
     let (calldescr_handle, p) = read_calldescr(bh, code, lists.pos);
     let calldescr = calldescr_handle.get();
@@ -12401,7 +12406,8 @@ fn handler_residual_call_ir_r(
     code: &[u8],
     position: usize,
 ) -> Result<usize, DispatchError> {
-    let func = require_callable_fnaddr(bh, bh.registers_i[code[position] as usize])?;
+    let func = bh.registers_i[code[position] as usize];
+    let func = require_callable_fnaddr(bh, func)?;
     let mut lists = read_ir(bh, code, position + 1);
     let (calldescr_handle, p) = read_calldescr(bh, code, lists.pos);
     let calldescr = calldescr_handle.get();
@@ -12421,7 +12427,8 @@ fn handler_residual_call_ir_v(
     code: &[u8],
     position: usize,
 ) -> Result<usize, DispatchError> {
-    let func = require_callable_fnaddr(bh, bh.registers_i[code[position] as usize])?;
+    let func = bh.registers_i[code[position] as usize];
+    let func = require_callable_fnaddr(bh, func)?;
     let mut lists = read_ir(bh, code, position + 1);
     let (calldescr_handle, p) = read_calldescr(bh, code, lists.pos);
     let calldescr = calldescr_handle.get();
@@ -12440,7 +12447,8 @@ fn handler_residual_call_r_i(
     code: &[u8],
     position: usize,
 ) -> Result<usize, DispatchError> {
-    let func = require_callable_fnaddr(bh, bh.registers_i[code[position] as usize])?;
+    let func = bh.registers_i[code[position] as usize];
+    let func = require_callable_fnaddr(bh, func)?;
     let mut lists = read_r(bh, code, position + 1);
     let (calldescr_handle, p) = read_calldescr(bh, code, lists.pos);
     let calldescr = calldescr_handle.get();
@@ -12460,7 +12468,8 @@ fn handler_residual_call_r_r(
     code: &[u8],
     position: usize,
 ) -> Result<usize, DispatchError> {
-    let func = require_callable_fnaddr(bh, bh.registers_i[code[position] as usize])?;
+    let func = bh.registers_i[code[position] as usize];
+    let func = require_callable_fnaddr(bh, func)?;
     let mut lists = read_r(bh, code, position + 1);
     let (calldescr_handle, p) = read_calldescr(bh, code, lists.pos);
     let calldescr = calldescr_handle.get();
@@ -12480,7 +12489,8 @@ fn handler_residual_call_r_v(
     code: &[u8],
     position: usize,
 ) -> Result<usize, DispatchError> {
-    let func = require_callable_fnaddr(bh, bh.registers_i[code[position] as usize])?;
+    let func = bh.registers_i[code[position] as usize];
+    let func = require_callable_fnaddr(bh, func)?;
     let mut lists = read_r(bh, code, position + 1);
     let (calldescr_handle, p) = read_calldescr(bh, code, lists.pos);
     let calldescr = calldescr_handle.get();

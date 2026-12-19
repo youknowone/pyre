@@ -5456,7 +5456,7 @@ fn residual_fnaddr_is_not_executable(addr: usize) -> bool {
         || pyre_interpreter::is_abi_unsound_result_residual(addr)
 }
 
-/// Funcbox operand of a `residual_call_*`.
+/// Word-ABI funcbox of a `residual_call_*` or a conditional call.
 ///
 /// A pointer loaded from a field is the function's own entry; the residual
 /// call needs the word-ABI one (`majit_ir::helper_fnaddr::word_entry`).
@@ -15202,6 +15202,7 @@ pub(crate) fn dispatch_conditional_call_ir_v<Sym: WalkSym>(
     let cond = read_int_reg(code, op, 0, ctx)?;
     let funcptr = read_int_reg(code, op, 1, ctx)?;
     let (argboxes, argbox_types, descr, descr_offset) = read_cond_record_ir_tail(code, op, ctx)?;
+    let funcptr = word_funcptr(ctx, decode_descr_index(code, op, descr_offset), funcptr);
     let call_descr = cond_record_call_descr(&descr, code, op, descr_offset)?;
     // pyjitpl.py `opimpl_conditional_call_ir_v`: ConstInt(0) returns without recording.
     if cond.is_constant() {
@@ -15321,6 +15322,7 @@ fn dispatch_conditional_call_value_ir<Sym: WalkSym>(
 ) -> Result<(DispatchOutcome, usize), DispatchError> {
     let funcptr = read_int_reg(code, op, 1, ctx)?;
     let (argboxes, argbox_types, descr, descr_offset) = read_cond_record_ir_tail(code, op, ctx)?;
+    let funcptr = word_funcptr(ctx, decode_descr_index(code, op, descr_offset), funcptr);
     let call_descr = cond_record_call_descr(&descr, code, op, descr_offset)?;
     let dst = code[op.pc + 1 + descr_offset + 2] as usize;
     // `_opimpl_conditional_call_value`: Const nonnull returns the value
@@ -15507,6 +15509,7 @@ fn dispatch_record_known_result_ir<Sym: WalkSym>(
 ) -> Result<(DispatchOutcome, usize), DispatchError> {
     let funcptr = read_int_reg(code, op, 1, ctx)?;
     let (argboxes, argbox_types, descr, descr_offset) = read_cond_record_ir_tail(code, op, ctx)?;
+    let funcptr = word_funcptr(ctx, decode_descr_index(code, op, descr_offset), funcptr);
     let call_descr = cond_record_call_descr(&descr, code, op, descr_offset)?;
     let allboxes = build_allboxes(
         funcptr,

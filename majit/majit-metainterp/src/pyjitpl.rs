@@ -3181,6 +3181,7 @@ pub type RecordDiscardedLevelTraceback = extern "C" fn(i64, i64, i64);
 /// table.  The returned string is static because diagnostics may be emitted
 /// from any tracing thread after the hook is installed.
 pub type SymbolicFnaddrPathResolver = fn(i64) -> Option<&'static str>;
+
 /// Host AssertionError typeptr as `ptr2int(llexception.typeptr)`.
 ///
 /// `pyjitpl.py _create_segmented_trace_and_blackhole` records
