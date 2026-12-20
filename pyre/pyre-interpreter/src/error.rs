@@ -193,28 +193,10 @@ impl ExceptionNormalization {
                         let called = if !w_tuple_cls.is_null()
                             && crate::baseobjspace::isinstance_w(w_value, w_tuple_cls)
                         {
-                            // error.py:218-220 (Class, tuple): Class(*tuple)
-                            let items = pyre_object::w_tuple_items_copy_as_vec(w_value);
-                            // The snapshot is a plain `Vec` and roots nothing:
-                            // on a specialised tuple its elements are freshly
-                            // re-boxed, and `call_function` runs application
-                            // code.  Publish them and read the live words back
-                            // at the call.
-                            let item_roots = pyre_object::gc_roots::push_roots();
-                            let item_base = item_roots.publish(&items);
-                            item_roots.normalize(item_base, items.len());
-                            let items: Vec<pyre_object::PyObjectRef> = (0..items.len())
-                                .map(|i| item_roots.get(item_base + i))
-                                .collect();
-                            let w_obj = pyre_object::with_roots!(w_type, w_value, w_traceback =>
-                                crate::baseobjspace::call_function(w_type, &items)
-                            );
-                            if w_obj.is_null() {
-                                Err(crate::call::take_call_error()
-                                    .unwrap_or_else(|| PyError::type_error("constructor failed")))
-                            } else {
-                                Ok(w_obj)
-                            }
+                            // (Class, tuple): `space.call(w_type, w_value)`.
+                            pyre_object::with_roots!(w_type, w_value, w_traceback =>
+                                call_with_tuple(w_type, w_value)
+                            )
                         } else {
                             // error.py OperationError.normalize_exception
                             // (Class, x): `space.call_function(w_type, w_value)`.
@@ -349,6 +331,23 @@ fn add_normalization_failure_note(err: &mut PyError, w_type: PyObjectRef, w_valu
     let _ = crate::baseobjspace::base_exception_add_note(roots.get(exc_slot), w_note);
     err.reload(&roots, err_slot);
     err.set_exc_object(roots.get(exc_slot));
+}
+
+/// `space.call(w_type, w_value)` for the `(Class, tuple)` arm of
+/// `error.py OperationError.normalize_exception`.
+///
+/// The arguments are the tuple's own items. `argument.py
+/// Arguments._combine_starargs_wrapped` would `space.fixedview` the value and
+/// so run a tuple subclass's `__iter__`; `_PyErr_CreateException` hands the
+/// tuple to `PyObject_Call`, which does not.
+fn call_with_tuple(w_type: PyObjectRef, w_tuple: PyObjectRef) -> Result<PyObjectRef, PyError> {
+    let mut w_type = w_type;
+    let mut w_tuple = w_tuple;
+    let items = pyre_object::with_roots!(w_type, w_tuple => unsafe {
+        pyre_object::w_tuple_items_copy_as_vec(w_tuple)
+    });
+    let args = crate::argument::Arguments::positional_only(&items)?;
+    crate::baseobjspace::call_args(w_type, &args)
 }
 
 /// The TypeError raised when instantiating a raised exception class yields
@@ -1647,38 +1646,35 @@ pub unsafe fn pyerror_normalize_exception(
         this.copy_application_traceback_to_w()?;
         return Ok(this.exc_object);
     }
-    let _roots = pyre_object::gc_roots::push_roots();
-    let handle_slot = this.pin(&_roots);
+    let mut err = err as PyObjectRef;
+    let mut space = space;
     let mut w_type = this.resolved_w_type();
     if w_type.is_null() {
         // Bootstrap: exception classes are not registered yet, so
         // `w_type` stays null and `kind` names the class. The instance
         // is built by [`PyError::to_exc_object`]'s kind path.
-        this.reload(&_roots, handle_slot);
         return Err(PyError::type_error("exception class not initialised"));
     }
-    let type_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(w_type);
-    let space_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(space);
-    this.reload(&_roots, handle_slot);
-    let w_value = this.get_w_value(pyre_object::gc_roots::shadow_stack_get(space_slot))?;
-    w_type = pyre_object::gc_roots::shadow_stack_get(type_slot);
+    let mut w_value = pyre_object::with_roots!(err, w_type, space =>
+        PyError::from_raw(err).get_w_value(space)
+    )?;
     // The traceback is attached once, after the constructor ran, by
     // `copy_application_traceback_to_w` below: it reads the carrier's
     // field, which the GC relocates, rather than a copy taken before
     // the constructor could collect.
-    let mut norm = ExceptionNormalization::new(w_type, w_value);
-    let w_value = pyre_object::with_roots!(w_type => {
-        norm.normalize_exception(pyre_object::gc_roots::shadow_stack_get(space_slot))
-    })?;
-    let value_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(w_value);
-    this.reload(&_roots, handle_slot);
-    let w_value = pyre_object::gc_roots::shadow_stack_get(value_slot);
+    let mut norm;
+    let normalized = pyre_object::with_roots!(err, w_type, w_value, space => {
+        norm = ExceptionNormalization::new(w_type, w_value);
+        norm.normalize_exception(space)
+    });
+    w_value = normalized?;
+    this = PyError::from_raw(err);
     this.set_w_type(norm.w_type);
     this.set_exc_object(w_value);
-    this.copy_application_traceback_to_w()?;
+    pyre_object::with_roots!(err, w_value =>
+        PyError::from_raw(err).copy_application_traceback_to_w()
+    )?;
+    let this = PyError::from_raw(err);
     if !this.w_name_context.is_null() {
         unsafe {
             pyre_object::interp_exceptions::w_exception_set_name(w_value, this.w_name_context)
@@ -2811,9 +2807,12 @@ impl PyError {
             pyre_object::interp_exceptions::ExcKind::KeyError,
         ));
         let args_list = pyre_object::interp_exceptions::w_exception_args_new(vec![fields.get(0)]);
-        fields.push(args_list);
+        fields.push(args_list as PyObjectRef);
         unsafe {
-            pyre_object::interp_exceptions::w_exception_set_args(fields.get(1), fields.get(2));
+            pyre_object::interp_exceptions::w_exception_set_args(
+                fields.get(1),
+                fields.get(2) as *mut pyre_object::FixedObjectArray,
+            );
             Self::from_exc_object(fields.get(1))
         }
     }
@@ -3418,10 +3417,11 @@ impl PyError {
         // `pin_root` is a safepoint (`shadowstack.py expand_pop_roots`);
         // reload the handle so the GCREF word the body reads is the
         // forwarded carrier.
-        let roots = pyre_object::gc_roots::push_roots();
-        let slot = self.pin(&roots);
-        let result = unsafe { pyerror_to_exc_object(self.raw()) };
-        self.reload(&roots, slot);
+        let mut err = self.0.as_ptr();
+        let result = pyre_object::with_roots!(err =>
+            unsafe { pyerror_to_exc_object(err as *mut PyErrorObject) }
+        );
+        self.0 = unsafe { std::ptr::NonNull::new_unchecked(err) };
         result
     }
 
@@ -3596,7 +3596,7 @@ impl PyError {
             return pyre_object::PY_NULL;
         }
         let args = pyre_object::interp_exceptions::w_exception_args_new1(roots.get(msg_slot));
-        let args_slot = roots.pin_roots(&[args]);
+        let args_slot = roots.pin_roots(&[args as PyObjectRef]);
         self.reload(&roots, handle_slot);
         if pyre_object::gc_hook::gc_alloc_failed_pending() {
             return pyre_object::PY_NULL;
@@ -3604,7 +3604,7 @@ impl PyError {
         unsafe {
             pyre_object::interp_exceptions::w_exception_set_args(
                 roots.get(exc_slot),
-                roots.get(args_slot),
+                roots.get(args_slot) as *mut pyre_object::FixedObjectArray,
             );
             pyre_object::interp_exceptions::w_exception_set_name(
                 roots.get(exc_slot),
@@ -3625,11 +3625,11 @@ impl PyError {
         // reference after the call, so this wrapper pins the caller's
         // `self` around it and reloads the forwarded word
         // (`shadowstack.py expand_pop_roots`).
-        let roots = pyre_object::gc_roots::push_roots();
-        let slot = self.pin(&roots);
-        let result =
-            unsafe { pyerror_normalize_exception(self.raw() as *mut PyErrorObject, space) };
-        self.reload(&roots, slot);
+        let mut err = self.0.as_ptr();
+        let result = pyre_object::with_roots!(err =>
+            unsafe { pyerror_normalize_exception(err as *mut PyErrorObject, space) }
+        );
+        self.0 = unsafe { std::ptr::NonNull::new_unchecked(err) };
         result
     }
 

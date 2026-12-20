@@ -2206,7 +2206,7 @@ pub extern "C" fn bh_exception_args_new(items: i64) -> PyObjectRef {
     let items_vec = unsafe { (items as *const Vec<PyObjectRef>).read() };
     let result = pyre_object::interp_exceptions::w_exception_args_new(items_vec);
     majit_rlib::rffi::ll_raw_free(items);
-    result
+    result as PyObjectRef
 }
 
 /// C-ABI residual bridge for `exc_kind_discriminant`: the caught exception

@@ -11196,7 +11196,7 @@ fn walker_inline_builtin_call<Sym: WalkSym>(
     }
     // `try_walker_trace_exception_new` turns `Exc(args)` into a virtual
     // instance the raise fold can chain.  Descending `type.__call__` instead
-    // records `value_error_one_arg` and `exc_init_one_positional`
+    // records `value_error_one_arg`
     // (`dont_look_inside`), so the instance stays concrete and a caught
     // traceback cannot leave the bridge.  A keyword call is not that CallFn
     // shape and keeps the descent.  `try_walker_inline_exception_type_call`

@@ -6003,7 +6003,6 @@ fn transparent_helper_recordable_leaf(path: &str) -> bool {
         matches!(
             leaf,
             "tuple_from_exact_list"
-                | "exc_init_one_positional"
                 | "value_error_one_arg"
                 | "extend_from_frame_locals_proxy"
                 | "proxy_list_new"

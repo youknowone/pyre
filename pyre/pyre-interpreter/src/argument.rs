@@ -139,6 +139,13 @@ pub fn raise_type_error(
     }
 }
 
+/// `space.w_TypeError`, null before `export_builtin_exceptions`.
+fn w_type_error() -> PyObjectRef {
+    crate::baseobjspace::cached_type_error()
+        .or_else(|| crate::builtins::lookup_exc_class("TypeError"))
+        .unwrap_or(pyre_object::PY_NULL)
+}
+
 /// [`type_error_oefmt`] for a format literal with one `%T`: the deferred
 /// `OpErrFmt`, called through `majit_macros::split_valuefmt!`.
 pub(crate) fn type_error_oefmt_single_t(
@@ -147,8 +154,7 @@ pub(crate) fn type_error_oefmt_single_t(
     xstring0: &'static str,
     xstring1: &'static str,
 ) -> crate::PyError {
-    let w_type =
-        crate::typedef::gettypeobject(&pyre_object::interp_exceptions::EXC_TYPE_ERROR_TYPE);
+    let w_type = w_type_error();
     let mut err = crate::error::oefmt_single_t(
         w_type,
         w_obj as pyre_object::gc_hook::GCREF,
@@ -158,18 +164,23 @@ pub(crate) fn type_error_oefmt_single_t(
     );
     if w_type.is_null() {
         err.set_kind(crate::PyErrorKind::TypeError);
+        // As in `type_error_oefmt`.
+        err.set_w_type(pyre_object::PY_NULL);
     }
     err
 }
 
-/// `oefmt` of the TypeError class. Before `init_typeobjects` the class is
-/// null and `oefmt` reports `RuntimeError`; the carrier stays `TypeError`.
+/// `argument.py raise_type_error`: `oefmt(space.w_TypeError, ...)`.
+/// Before `export_builtin_exceptions` the class is null and `oefmt`
+/// reports `RuntimeError`; the carrier stays `TypeError`.
 fn type_error_oefmt(valuefmt: &'static str, args: &[FmtArg<'_>]) -> crate::PyError {
-    let w_type =
-        crate::typedef::gettypeobject(&pyre_object::interp_exceptions::EXC_TYPE_ERROR_TYPE);
+    let w_type = w_type_error();
     let mut err = crate::error::oefmt(w_type, valuefmt, args);
     if w_type.is_null() {
         err.set_kind(crate::PyErrorKind::TypeError);
+        // Null-class `oefmt` stores the RuntimeError class; drop it so
+        // `to_exc_object` follows the TypeError kind path.
+        err.set_w_type(pyre_object::PY_NULL);
     }
     err
 }
@@ -3273,6 +3284,40 @@ mod tests {
         let err = raise_type_error!(func, "needs an iterable", &[]);
         assert_eq!(err.kind, crate::PyErrorKind::TypeError);
         assert_eq!(err.message_text(), "7 needs an iterable");
+    }
+
+    /// `raise_type_error` / `_dict_merge_loop` non-mapping `**`: the
+    /// carrier is TypeError and `to_exc_object` instantiates that class
+    /// (`error.py OperationError.normalize_exception` `w_type(w_value)`).
+    #[test]
+    fn type_error_oefmt_percent_t_materializes_a_typeerror() {
+        crate::typedef::init_typeobjects();
+        crate::test_hooks::install_hash_hook();
+        let _ = crate::builtins::new_builtin_module_dict();
+        let w_list = pyre_object::w_list_new(vec![pyre_object::w_int_new(1)]);
+        let roots = pyre_object::gc_roots::push_roots();
+        let list_slot = roots.pin_roots(&[w_list]);
+        let mut err = type_error_oefmt(
+            "Value after ** must be a mapping, not %T",
+            &[crate::error::FmtArg::Obj(roots.get(list_slot))],
+        );
+        let err_slot = err.pin(&roots);
+        err.reload(&roots, err_slot);
+        assert_eq!(err.kind, crate::PyErrorKind::TypeError);
+        assert_eq!(
+            err.message_text(),
+            "Value after ** must be a mapping, not list"
+        );
+        let want = crate::builtins::lookup_exc_class("TypeError").expect("TypeError");
+        let type_slot = roots.pin_roots(&[want]);
+        err.reload(&roots, err_slot);
+        let exc = err.to_exc_object();
+        let exc_slot = roots.pin_roots(&[exc]);
+        err.reload(&roots, err_slot);
+        assert_eq!(
+            crate::baseobjspace::exception_getclass(roots.get(exc_slot)),
+            roots.get(type_slot)
+        );
     }
 
     /// `argument.py ArgErr.getmsg` branches: missing, multiple, unknown,

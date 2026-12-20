@@ -17401,7 +17401,7 @@ pub unsafe fn exception_attr_slot_fold(
     let stored = unsafe {
         match slot {
             ExceptionAttrSlot::Args => {
-                pyre_object::interp_exceptions::w_exception_get_args_storage(obj)
+                pyre_object::interp_exceptions::w_exception_get_args_storage(obj) as PyObjectRef
             }
             ExceptionAttrSlot::Context => {
                 pyre_object::interp_exceptions::w_exception_get_context(obj)
@@ -17468,7 +17468,9 @@ pub unsafe fn exception_attr_slot_fold(
 /// `wrappeditems` itself, so that array is stored with no second copy.
 /// Arity-2 `Cls_*` `tolist` allocates a new list, and every other
 /// iterable goes through `fixedview` into `ll_fixed_newlist`.
-unsafe fn coerce_to_list_for_args(value: PyObjectRef) -> Result<PyObjectRef, PyError> {
+unsafe fn coerce_to_list_for_args(
+    value: PyObjectRef,
+) -> Result<*mut pyre_object::FixedObjectArray, PyError> {
     if value.is_null() {
         return Ok(pyre_object::interp_exceptions::w_exception_args_new(vec![]));
     }
@@ -17483,7 +17485,7 @@ unsafe fn coerce_to_list_for_args(value: PyObjectRef) -> Result<PyObjectRef, PyE
         && builtin_iter_replacement(current(), &pyre_object::TUPLE_TYPE).is_none()
         && let Some(block) = unsafe { pyre_object::tupleobject::w_tuple_wrappeditems(current()) }
     {
-        return Ok(block as PyObjectRef);
+        return Ok(block as *mut pyre_object::FixedObjectArray);
     }
     let items = fixedview(current(), -1)?;
     Ok(pyre_object::interp_exceptions::w_exception_args_new(items))
@@ -29360,7 +29362,10 @@ mod tests {
         set_args(roots.get(tup_slot));
         let block = unsafe { pyre_object::tupleobject::w_tuple_wrappeditems(roots.get(tup_slot)) }
             .expect("array-backed tuple");
-        assert!(std::ptr::eq(stored(), block as PyObjectRef));
+        assert!(std::ptr::eq(
+            stored(),
+            block as *mut pyre_object::FixedObjectArray
+        ));
         let view =
             unsafe { pyre_object::interp_exceptions::w_exception_get_args(roots.get(exc_slot)) };
         assert!(!std::ptr::eq(view, roots.get(tup_slot)));
@@ -29374,7 +29379,10 @@ mod tests {
         let empty_block =
             unsafe { pyre_object::tupleobject::w_tuple_wrappeditems(roots.get(empty_slot)) }
                 .expect("empty tuple still has an items block");
-        assert!(std::ptr::eq(stored(), empty_block as PyObjectRef));
+        assert!(std::ptr::eq(
+            stored(),
+            empty_block as *mut pyre_object::FixedObjectArray
+        ));
 
         let pair = pyre_object::w_tuple_new(vec![w_int_new(4), w_int_new(5)]);
         assert!(unsafe { pyre_object::tupleobject::w_tuple_wrappeditems(pair) }.is_none());
@@ -29407,14 +29415,20 @@ mod tests {
         let sub_block =
             unsafe { pyre_object::tupleobject::w_tuple_wrappeditems(roots.get(sub_slot)) }
                 .expect("subclass stays array-backed, including length 2");
-        assert!(std::ptr::eq(stored(), sub_block as PyObjectRef));
+        assert!(std::ptr::eq(
+            stored(),
+            sub_block as *mut pyre_object::FixedObjectArray
+        ));
 
         let inner = pyre_object::w_tuple_new(vec![w_int_new(9)]);
         let inner_slot = roots.pin_roots(&[inner]);
         let lst = w_list_new(vec![roots.get(inner_slot)]);
         let list_slot = roots.pin_roots(&[lst]);
         set_args(roots.get(list_slot));
-        assert!(!std::ptr::eq(stored(), roots.get(list_slot)));
+        assert!(!std::ptr::eq(
+            stored(),
+            roots.get(list_slot) as *mut pyre_object::FixedObjectArray
+        ));
         assert!(std::ptr::eq(
             unsafe { pyre_object::interp_exceptions::rlist_getitem(stored(), 0) },
             roots.get(inner_slot)
