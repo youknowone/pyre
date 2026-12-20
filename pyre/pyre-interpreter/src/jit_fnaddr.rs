@@ -5488,6 +5488,39 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_interpreter::unsupported_operation_type",
         crate::module::_io::unsupported_operation_type,
     );
+    // Abstract `_io` type accessors (`io_base_type` and the sibling
+    // `*_iobase_type` / `fileio_type` cells) are the same OnceLock shape
+    // and carry `dont_look_inside` for the same reason.
+    pa0!(
+        &mut entries,
+        "module::_io::io_base_type",
+        "pyre_interpreter::module::_io::io_base_type",
+        crate::module::_io::io_base_type,
+    );
+    pa0!(
+        &mut entries,
+        "module::_io::raw_iobase_type",
+        "pyre_interpreter::module::_io::raw_iobase_type",
+        crate::module::_io::raw_iobase_type,
+    );
+    pa0!(
+        &mut entries,
+        "module::_io::fileio_type",
+        "pyre_interpreter::module::_io::fileio_type",
+        crate::module::_io::fileio_type,
+    );
+    pa0!(
+        &mut entries,
+        "module::_io::buffered_iobase_type",
+        "pyre_interpreter::module::_io::buffered_iobase_type",
+        crate::module::_io::buffered_iobase_type,
+    );
+    pa0!(
+        &mut entries,
+        "module::_io::text_iobase_type",
+        "pyre_interpreter::module::_io::text_iobase_type",
+        crate::module::_io::text_iobase_type,
+    );
     pa0!(
         &mut entries,
         "pyre_interpreter::eval::current_frame",
@@ -10299,7 +10332,7 @@ pub fn jit_static_pytype_addrs() -> Vec<(&'static str, i64)> {
         // crate-local statics, so capture their addresses directly.  The
         // keys match the front-end `["pyre_interpreter", module, NAME]`
         // global-read segments via the `static_key_matches` `::`-suffix
-        // rule, so the `module::NAME` form suffices.  All five are
+        // rule, so the `module::NAME` form suffices.  Each is a
         // compile-time `static … : PyType = new_pytype(…)` so the captured
         // address is the stable runtime identity.
         (
@@ -10321,6 +10354,10 @@ pub fn jit_static_pytype_addrs() -> Vec<(&'static str, i64)> {
         (
             "function::METHOD_WRAPPER_TYPE",
             &crate::function::METHOD_WRAPPER_TYPE as *const _ as i64,
+        ),
+        (
+            "function::CLASSMETHOD_DESCRIPTOR_TYPE",
+            &crate::function::CLASSMETHOD_DESCRIPTOR_TYPE as *const _ as i64,
         ),
         (
             "function::METHOD_DESCRIPTOR_TYPE",
@@ -13753,6 +13790,10 @@ mod tests {
         assert_eq!(
             bindings["function::METHOD_WRAPPER_TYPE"],
             &crate::function::METHOD_WRAPPER_TYPE as *const _ as i64
+        );
+        assert_eq!(
+            bindings["function::CLASSMETHOD_DESCRIPTOR_TYPE"],
+            &crate::function::CLASSMETHOD_DESCRIPTOR_TYPE as *const _ as i64
         );
     }
 
