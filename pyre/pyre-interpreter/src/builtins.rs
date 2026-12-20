@@ -8617,7 +8617,26 @@ pub fn __majit_wrap_exc_value_error_descr_new_args(
     w_type: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
-    exc_descr_new_ignore_kwds(w_type, args, __majit_wrap_exc_value_error_descr_new)
+    // `descr_new_base_exception`: `args_w, kwds_w = __args__.unpack()`
+    // (`# ignore kwds`), then `allocate_instance(cls, w_subtype)`.
+    let _roots = pyre_object::gc_roots::push_roots();
+    let type_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(w_type);
+    let (arr, _kwds_w) = args.unpack()?;
+    let positional = unsafe { (*arr).as_slice() };
+    // The positional wrap's one-arg arm uses `w_exception_new_empty_for_class`
+    // so a heap subclass whose best base is wider than ValueError (VS =
+    // ValueError+StopIteration) keeps that layout's tag.
+    if positional.len() == 1 {
+        return Ok(value_error_one_arg(
+            pyre_object::gc_roots::shadow_stack_get(type_slot),
+            positional[0],
+        ));
+    }
+    exc_value_error(
+        Some(pyre_object::gc_roots::shadow_stack_get(type_slot)),
+        positional,
+    )
 }
 
 fn exc_base_exception_init(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
@@ -11147,10 +11166,16 @@ pub fn __majit_wrap_exc_unicode_encode_error_descr_new_args(
     w_type: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
-    exc_descr_new_ignore_kwds(
-        w_type,
-        args,
-        __majit_wrap_exc_unicode_encode_error_descr_new,
+    // `descr_new_base_exception`: `args_w, kwds_w = __args__.unpack()`
+    // (`# ignore kwds`), then `allocate_instance(cls, w_subtype)`.
+    let _roots = pyre_object::gc_roots::push_roots();
+    let type_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(w_type);
+    let (arr, _kwds_w) = args.unpack()?;
+    let positional = unsafe { (*arr).as_slice() };
+    exc_unicode_encode_error(
+        Some(pyre_object::gc_roots::shadow_stack_get(type_slot)),
+        positional,
     )
 }
 
@@ -11158,10 +11183,16 @@ pub fn __majit_wrap_exc_unicode_decode_error_descr_new_args(
     w_type: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
-    exc_descr_new_ignore_kwds(
-        w_type,
-        args,
-        __majit_wrap_exc_unicode_decode_error_descr_new,
+    // `descr_new_base_exception`: `args_w, kwds_w = __args__.unpack()`
+    // (`# ignore kwds`), then `allocate_instance(cls, w_subtype)`.
+    let _roots = pyre_object::gc_roots::push_roots();
+    let type_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(w_type);
+    let (arr, _kwds_w) = args.unpack()?;
+    let positional = unsafe { (*arr).as_slice() };
+    exc_unicode_decode_error(
+        Some(pyre_object::gc_roots::shadow_stack_get(type_slot)),
+        positional,
     )
 }
 
@@ -11169,10 +11200,16 @@ pub fn __majit_wrap_exc_unicode_translate_error_descr_new_args(
     w_type: PyObjectRef,
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
-    exc_descr_new_ignore_kwds(
-        w_type,
-        args,
-        __majit_wrap_exc_unicode_translate_error_descr_new,
+    // `descr_new_base_exception`: `args_w, kwds_w = __args__.unpack()`
+    // (`# ignore kwds`), then `allocate_instance(cls, w_subtype)`.
+    let _roots = pyre_object::gc_roots::push_roots();
+    let type_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(w_type);
+    let (arr, _kwds_w) = args.unpack()?;
+    let positional = unsafe { (*arr).as_slice() };
+    exc_unicode_translate_error(
+        Some(pyre_object::gc_roots::shadow_stack_get(type_slot)),
+        positional,
     )
 }
 
@@ -11422,33 +11459,12 @@ pub unsafe fn unicode_translate_error_descr_init(
     );
 }
 
-/// `descr_new_base_exception(space, w_subtype, __args__)`: unpack then
-/// `# ignore kwds`. Rebuild the wrap's positional slice from `arguments_w`.
-fn exc_descr_new_ignore_kwds(
-    w_type: PyObjectRef,
-    args: &crate::argument::Arguments,
-    wrap: crate::gateway::BuiltinCodeFn,
-) -> Result<PyObjectRef, crate::PyError> {
-    let _roots = pyre_object::gc_roots::push_roots();
-    let type_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(w_type);
-    let (arr, _kwds_w) = args.unpack()?;
-    let positional = unsafe { (*arr).as_slice() };
-    let pn = positional.len();
-    let pos_base = pyre_object::gc_roots::pin_roots(positional);
-    let mut flat = Vec::with_capacity(1 + pn);
-    flat.push(pyre_object::gc_roots::shadow_stack_get(type_slot));
-    for i in 0..pn {
-        flat.push(pyre_object::gc_roots::shadow_stack_get(pos_base + i));
-    }
-    wrap(&flat)
-}
-
 /// `cls.__new__` wrapper that strips `cls` and calls an exception constructor.
 /// `descr_new_base_exception` does `args_w, kwds_w = __args__.unpack()`
 /// (`# ignore kwds`) then `allocate_instance`. Wrap is positional, so
 /// rebuild `Arguments` from that slice and unpack; `kwds_w` is empty.
-/// The `*_args` companion is `BuiltinCodePassThroughArguments1.func__args__`.
+/// The `*_args` companion is `BuiltinCodePassThroughArguments1.func__args__`
+/// and calls `$ctor` with the unpacked positionals.
 macro_rules! exc_new_wrapper {
     ($wrapper:ident, $ctor:ident) => {
         pub fn $wrapper(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
@@ -11487,7 +11503,14 @@ macro_rules! exc_new_wrapper {
                 w_type: PyObjectRef,
                 args: &crate::argument::Arguments,
             ) -> Result<PyObjectRef, crate::PyError> {
-                exc_descr_new_ignore_kwds(w_type, args, $wrapper)
+                // `descr_new_base_exception`: `args_w, kwds_w = __args__.unpack()`
+                // (`# ignore kwds`), then `allocate_instance(cls, w_subtype)`.
+                let _roots = pyre_object::gc_roots::push_roots();
+                let type_slot = pyre_object::gc_roots::shadow_stack_len();
+                let _ = pyre_object::gc_roots::pin_root(w_type);
+                let (arr, _kwds_w) = args.unpack()?;
+                let positional = unsafe { (*arr).as_slice() };
+                $ctor(Some(pyre_object::gc_roots::shadow_stack_get(type_slot)), positional)
             }
         }
     };

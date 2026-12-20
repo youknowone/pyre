@@ -535,6 +535,7 @@ fn publish_optional_static_ref_addrs(entries: &mut Vec<(&'static str, i64)>) {
     if addr != 0 {
         entries.push(("module::gc::hook::HOOKS_OBJECT", addr));
     }
+    entries.extend(module::zlib::type_cell_addrs());
 }
 
 /// Residual-call targets that only this crate's modules provide.

@@ -802,7 +802,7 @@ pub(crate) fn list_from_shadow(
     Ok(arr)
 }
 
-fn vec_from_array(arr: *mut pyre_object::FixedObjectArray) -> Vec<PyObjectRef> {
+pub(crate) fn vec_from_array(arr: *mut pyre_object::FixedObjectArray) -> Vec<PyObjectRef> {
     if arr.is_null() {
         Vec::new()
     } else {
@@ -872,6 +872,7 @@ macro_rules! reload_gc_twins {
         )
     };
 }
+pub(crate) use reload_gc_twins;
 
 /// `setarrayitem` into the `_parse` / `parse_into_scope` `scope_w` array.
 /// Reload from the root after every collecting call (`framework.py` `pop_roots`).
@@ -1325,15 +1326,16 @@ impl Arguments {
                         (*d).insert(key, w_value);
                     }
                 } else {
-                    // argument.py `unpack` — `space.text_w(...)`. PyPy's
-                    // `_typed_unwrap_error` (baseobjspace.py)
-                    // raises `TypeError("expected str, got %T object")`.
-                    let tp = type_name_of(w_name);
-                    return Err(crate::PyError::type_error(crate::display::wtf8_format!(
-                        "expected str, got ",
-                        tp,
-                        " object",
-                    )));
+                    // argument.py `unpack` — `space.text_w(...)` raises
+                    // `_typed_unwrap_error` (baseobjspace.py).
+                    let w_type_error = pyre_object::interp_exceptions::lookup_exc_class_for_kind(
+                        pyre_object::interp_exceptions::ExcKind::TypeError,
+                    );
+                    return Err(majit_macros::split_valuefmt!(
+                        crate::error::oefmt_one(crate::error::PyErrorKind::TypeError, w_type_error),
+                        "expected str, got %T object",
+                        w_name as pyre_object::gc_hook::GCREF,
+                    ));
                 }
             }
             return Ok((

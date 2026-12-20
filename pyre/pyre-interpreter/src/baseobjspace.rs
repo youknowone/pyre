@@ -890,9 +890,13 @@ impl SpaceCallable<SpaceHandle> for SpaceCacheClass {
     }
 }
 
-/// One space-owned `W_Root` slot: written at initialization or when a space
-/// cache first publishes it, then rewritten only by the collector through
-/// [`ObjSpace::walk_cache_roots`].
+/// One `space.w_*` attribute: written while the space initializes, then
+/// rewritten only by the collector through [`ObjSpace::walk_cache_roots`].
+///
+/// `W_Root` attributes of the prebuilt space are constants upstream
+/// (`FrozenDesc`), so the slot is immutable to the JIT. A slot a space cache
+/// fills on demand is a [`CacheAttr`].
+#[majit_macros::jit_immutable_fields("__pos_0")]
 pub struct SpaceAttr(std::cell::UnsafeCell<PyObjectRef>);
 
 // Written once during space initialization, then only by the collector.
@@ -928,6 +932,40 @@ impl SpaceAttr {
 impl Default for SpaceAttr {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// One `W_Root` slot of a `space.fromcache` instance, null until the cache
+/// first computes it. The collector rewrites it through
+/// [`ObjSpace::walk_cache_roots`].
+pub struct CacheAttr(std::cell::UnsafeCell<PyObjectRef>);
+
+unsafe impl Sync for CacheAttr {}
+unsafe impl Send for CacheAttr {}
+
+impl CacheAttr {
+    pub const fn null() -> Self {
+        Self(std::cell::UnsafeCell::new(std::ptr::null_mut()))
+    }
+
+    /// The attribute, or null before the cache computed it.
+    #[inline]
+    pub fn get(&self) -> PyObjectRef {
+        unsafe { *self.0.get() }
+    }
+
+    /// The cache is prebuilt, so the store is a prebuilt-family store
+    /// (`remember_young_pointer`).
+    pub(crate) fn set(&self, w_obj: PyObjectRef) {
+        unsafe { *self.0.get() = w_obj };
+        pyre_object::gc_roots::mark_prebuilt_roots_dirty();
+    }
+
+    pub(crate) fn walk(&self, forward: &mut dyn FnMut(&mut PyObjectRef)) {
+        let slot = unsafe { &mut *self.0.get() };
+        if !slot.is_null() {
+            forward(slot);
+        }
     }
 }
 

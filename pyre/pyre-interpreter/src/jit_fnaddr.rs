@@ -8102,14 +8102,9 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         crate::eval::set_current_exception,
     );
 
-    // `w_type` / `w_object` — the `type` / `object` typeobject accessors
-    // read the space's `w_type` / `w_object` attributes set once at
-    // startup.  Both carry `#[dont_look_inside]` (the attribute read has
-    // no registry-resolvable accessor graph), so
-    // the codewriter classifies the calls `Residual` and needs these
-    // bindings to bake real funcptrs instead of `symbolic_fnaddr_for_path`
-    // hashes.  Callers spell them `crate::typedef::w_type()`, the sole
-    // path form, with no crate-root re-export.
+    // `w_type` / `w_object` — the `type` / `object` typeobject accessors.
+    // Callers spell them `crate::typedef::w_type()`, the sole path form, with
+    // no crate-root re-export.
     p0!(
         &mut entries,
         "pyre_interpreter::typedef::w_type",
@@ -8121,8 +8116,7 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         crate::typedef::w_object,
     );
     // `_ast` keeps CPython 3.14's process-wide `Load_singleton` in a rooted
-    // `OnceLock` slot.  Its accessor is opaque for the same reason as the
-    // builtin type accessors above and remains a residual runtime read.
+    // `OnceLock` slot.  Its accessor is `#[dont_look_inside]` and remains a residual runtime read.
     p0!(
         &mut entries,
         "pyre_interpreter::module::_ast::moduledef::load_singleton",
@@ -10327,6 +10321,7 @@ pub fn jit_static_ref_addrs() -> Vec<(&'static str, i64)> {
         }
     });
     v.extend(pyre_class_typeidcell_addrs());
+    v.extend(crate::module::_weakref::interp__weakref::type_cell_addrs());
     if let Some(hooks) = crate::importing::optional_module_hooks() {
         (hooks.publish_static_ref_addrs)(&mut v);
     }
@@ -10347,7 +10342,15 @@ pub enum MemoArg {
 /// Refs keys whose row value is the object's own address (Identity).
 /// Every other `jit_static_ref_addrs` row is Payload.
 pub fn jit_static_identity_ref_keys() -> &'static [&'static str] {
-    &["builtins::DEFAULT_ENCODING"]
+    &[
+        "builtins::DEFAULT_ENCODING",
+        "module::_weakref::interp__weakref::WEAKREF_TYPE",
+        "module::_weakref::interp__weakref::PROXY_TYPE",
+        "module::_weakref::interp__weakref::CALLABLE_PROXY_TYPE",
+        "module::zlib::COMPRESS_RUNTIME_TYPE",
+        "module::zlib::DECOMPRESS_RUNTIME_TYPE",
+        "module::zlib::ZDECOMPRESS_RUNTIME_TYPE",
+    ]
 }
 
 /// Harvested `specialize:memo` hint key of [`crate::warn::PrebuiltText::get`].

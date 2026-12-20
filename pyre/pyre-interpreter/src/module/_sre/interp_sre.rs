@@ -2534,22 +2534,22 @@ fn sre_template(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
 /// `interp_sre.py AppReCache` — `space.fromcache(AppReCache)`.
 pub struct AppReCache {
     space: crate::baseobjspace::SpaceHandle,
-    w_re: crate::baseobjspace::SpaceAttr,
+    w_re: crate::baseobjspace::CacheAttr,
     // [3.15-spec] v3.15.0 Modules/_sre/sre.c `compile_template` reads
     // `re._compile_template` once into `module_state->compile_template` and
     // raises RuntimeError for a result whose type is not `Template_Type`
     // ↔ PyPy interp_sre.py `W_SRE_Pattern.subx` calls
     // `space.call_method(w_re, '_subx', ...)` on every call, calls a callable
     // result, and appends anything else.
-    w_compile_template: crate::baseobjspace::SpaceAttr,
+    w_compile_template: crate::baseobjspace::CacheAttr,
 }
 
 impl AppReCache {
     pub fn new(space: crate::baseobjspace::SpaceHandle) -> Self {
         Self {
             space,
-            w_re: crate::baseobjspace::SpaceAttr::new(),
-            w_compile_template: crate::baseobjspace::SpaceAttr::new(),
+            w_re: crate::baseobjspace::CacheAttr::null(),
+            w_compile_template: crate::baseobjspace::CacheAttr::null(),
         }
     }
 
@@ -2609,7 +2609,7 @@ impl AppReCache {
         std::ptr::from_ref(&*space) as i64
     }
 
-    /// `w_re` SpaceAttr slot intern lists for
+    /// `w_re` CacheAttr slot intern lists for
     /// `InstanceSource.all_instance_attributes`.
     pub fn w_re_slot_addr(&self) -> i64 {
         std::ptr::from_ref(&self.w_re) as i64
