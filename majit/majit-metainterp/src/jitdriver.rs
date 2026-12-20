@@ -381,7 +381,8 @@ pub fn drive_single_frame_blackhole(
     }
 
     let mut bh = {
-        let mut builder = metainterp_sd.blackholeinterpbuilder.borrow_mut();
+        // SAFETY: GIL held; the guard is dropped before any Python/JIT re-entry and no other builder guard is live.
+        let mut builder = unsafe { metainterp_sd.blackholeinterpbuilder.borrow_mut() };
         builder.debug_assert_cpu(cpu);
         for ((index, value), forwarded) in ref_roots.iter_mut().zip(&packed_ref_roots) {
             *value = *forwarded;
@@ -447,10 +448,8 @@ pub fn drive_single_frame_blackhole(
         virtualizable_ptr,
         abort_permanent_bail: bh.abort_permanent_bail,
     };
-    metainterp_sd
-        .blackholeinterpbuilder
-        .borrow_mut()
-        .release_interp(bh);
+    // SAFETY: GIL held; the guard is a statement temporary used only to recycle the interpreter and no other builder guard is live.
+    unsafe { metainterp_sd.blackholeinterpbuilder.borrow_mut() }.release_interp(bh);
     result
 }
 
@@ -4294,12 +4293,15 @@ impl<S: JitState> JitDriver<S> {
         }
 
         let cpu = self.attempt().meta.blackhole_cpu();
-        self.attempt()
-            .meta
-            .staticdata
-            .blackholeinterpbuilder
-            .borrow_mut()
-            .debug_assert_cpu(cpu);
+        // SAFETY: GIL held; the guard is a statement temporary for debug_assert_cpu and no other builder guard is live.
+        unsafe {
+            self.attempt()
+                .meta
+                .staticdata
+                .blackholeinterpbuilder
+                .borrow_mut()
+        }
+        .debug_assert_cpu(cpu);
         let outcome = {
             let mut pool = crate::pyjitpl::SharedBlackholeInterpPool::new(
                 &self.attempt().meta.staticdata.blackholeinterpbuilder,
@@ -9714,11 +9716,8 @@ impl<S: JitState> JitDriver<S> {
                 .with_liveness_info(|shared| attempt.liveness_cache.slice(shared));
             let builder_cell = &attempt.meta.staticdata.blackholeinterpbuilder
                 as *const crate::pyjitpl::SharedBlackholeInterpBuilder;
-            // SAFETY: `blackholeinterpbuilder` is a disjoint field from the
-            // `bh_jitdrivers_sd` GilCell `with_bh_jitdrivers_sd` borrows.
-            // `blackhole.py` `resume_in_blackhole` reads both as fields of
-            // `metainterp_sd`.
-            let mut bh_builder = unsafe { &*builder_cell }.borrow_mut();
+            // SAFETY: GIL held; builder_cell is disjoint from the bh_jitdrivers_sd GilCell; the guard is dropped before resume_in_blackhole and no other builder guard is live.
+            let mut bh_builder = unsafe { (*builder_cell).borrow_mut() };
             #[cfg(debug_assertions)]
             bh_builder.debug_assert_cpu(cpu);
             // SAFETY: the closure only compares Arc identity of the
@@ -9850,7 +9849,8 @@ impl<S: JitState> JitDriver<S> {
         state: &S,
     ) -> crate::blackhole::StateFieldLayout {
         let layout = state.state_field_layout();
-        bh_builder_cell.borrow_mut().state_field_layout = layout.clone();
+        // SAFETY: GIL held; the guard is a statement temporary that writes state_field_layout and no other builder guard is live.
+        unsafe { bh_builder_cell.borrow_mut() }.state_field_layout = layout.clone();
         layout
     }
 
@@ -9888,11 +9888,14 @@ impl<S: JitState> JitDriver<S> {
     /// the portal runner, not through a MetaInterp; the builder is sd-level state.
     #[inline(always)]
     pub fn recycle_merge_point_args(&mut self, args: Box<ContinueRunningNormallyArgs>) {
-        self.meta_shared
-            .staticdata
-            .blackholeinterpbuilder
-            .borrow_mut()
-            .recycle_merge_point_args(args);
+        // SAFETY: GIL held; the guard is a statement temporary for recycle_merge_point_args and no other builder guard is live.
+        unsafe {
+            self.meta_shared
+                .staticdata
+                .blackholeinterpbuilder
+                .borrow_mut()
+        }
+        .recycle_merge_point_args(args);
     }
 
     #[cold]
