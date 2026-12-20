@@ -22556,25 +22556,64 @@ fn default_blackhole_builder() -> crate::blackhole::BlackholeInterpBuilder {
 /// `finish_setup` assigns `BlackholeInterpBuilder(codewriter, self)` once.
 /// `blackhole.py` `resume_in_blackhole` / `blackhole_from_resumedata` take
 /// that one builder. `acquire_interp` mutates `blackholeinterps` under the
-/// GIL; `RefCell` is that unique-owner serialisation. Each `borrow_mut`
-/// covers only builder operations (`acquire_interp`, `release_interp`,
-/// `setup_jitdrivers_sd`, `blackhole_from_resumedata` chain construction).
-/// `set_cpu` and `setup_cached_control_opcodes` run once at `MetaInterp::new`
-/// / `finish_setup`, matching `BlackholeInterpBuilder.__init__`. The borrow
-/// is not held across `resume_mainloop` / `run` / a residual call, so a
-/// nested resume on the same thread pops another interpreter off this same
+/// GIL (`blackhole.py` `BlackholeInterpBuilder.acquire_interp` /
+/// `release_interp`). Each `borrow_mut` covers only builder operations
+/// (`acquire_interp`, `release_interp`, `setup_jitdrivers_sd`,
+/// `blackhole_from_resumedata` chain construction). The caller must not run
+/// Python, release the GIL, or re-enter the JIT while the guard is live;
+/// nested borrows are checked in debug builds. `set_cpu` and
+/// `setup_cached_control_opcodes` run once at `MetaInterp::new` /
+/// `finish_setup`, matching `BlackholeInterpBuilder.__init__`. Drop the
+/// guard before `resume_mainloop` / `run` / a residual call so a nested
+/// resume on the same thread pops another interpreter off this same
 /// builder (`blackhole.py` `BlackholeInterpBuilder.acquire_interp`).
 pub struct SharedBlackholeInterpBuilder {
-    inner: std::cell::RefCell<crate::blackhole::BlackholeInterpBuilder>,
+    inner: GilCell<crate::blackhole::BlackholeInterpBuilder>,
+    #[cfg(debug_assertions)]
+    borrowed: std::cell::Cell<bool>,
     /// `BlackholeInterpBuilder(codewriter, self)`. `install_wired` uses this
     /// constructor; `pyjitpl.py MetaInterpStaticData.finish_setup` assigns it.
     wire: std::cell::Cell<fn() -> crate::blackhole::BlackholeInterpBuilder>,
 }
 
+/// Guard from [`SharedBlackholeInterpBuilder::borrow_mut`].
+///
+/// GilCell borrow: do not run Python, release the GIL, or re-enter the JIT
+/// while this is live. Debug builds panic if a nested acquire is attempted
+/// before drop (`blackhole.py` `BlackholeInterpBuilder.acquire_interp`).
+pub struct BlackholeInterpBuilderMut<'a> {
+    inner: &'a mut crate::blackhole::BlackholeInterpBuilder,
+    #[cfg(debug_assertions)]
+    flag: &'a std::cell::Cell<bool>,
+}
+
+impl std::ops::Deref for BlackholeInterpBuilderMut<'_> {
+    type Target = crate::blackhole::BlackholeInterpBuilder;
+
+    fn deref(&self) -> &Self::Target {
+        self.inner
+    }
+}
+
+impl std::ops::DerefMut for BlackholeInterpBuilderMut<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.inner
+    }
+}
+
+#[cfg(debug_assertions)]
+impl Drop for BlackholeInterpBuilderMut<'_> {
+    fn drop(&mut self) {
+        self.flag.set(false);
+    }
+}
+
 impl Default for SharedBlackholeInterpBuilder {
     fn default() -> Self {
         Self {
-            inner: std::cell::RefCell::new(crate::blackhole::BlackholeInterpBuilder::new()),
+            inner: GilCell::new(default_blackhole_builder()),
+            #[cfg(debug_assertions)]
+            borrowed: std::cell::Cell::new(false),
             wire: std::cell::Cell::new(default_blackhole_builder),
         }
     }
@@ -22598,7 +22637,8 @@ impl SharedBlackholeInterpBuilder {
     /// `install_blackhole_builder_constructor` call
     /// `bind_blackhole_builder_shared_fields`).
     fn install_wired(&self) {
-        *self.inner.borrow_mut() = (self.wire.get())();
+        let built = (self.wire.get())();
+        *self.borrow_mut() = built;
     }
 
     /// Install `wire` as the one `BlackholeInterpBuilder` constructor.
@@ -22612,13 +22652,28 @@ impl SharedBlackholeInterpBuilder {
     /// `resume_in_blackhole` reads `metainterp_sd.blackholeinterpbuilder`
     /// as a field (`blackhole.py` `resume_in_blackhole`).
     ///
-    /// Drop the `RefMut` before `resume_mainloop` / `run` / any residual call:
+    /// The caller must not run Python, release the GIL, or re-enter the JIT
+    /// while using the guard. Nested borrows are checked in debug builds.
+    /// Drop the guard before `resume_mainloop` / `run` / any residual call:
     /// `BlackholeInterpreter.__init__` already copied cpu/descrs/dispatch
-    /// off the builder, and holding the borrow across those panics a nested
-    /// `borrow_mut` on this thread. Nested resume uses a second
-    /// `acquire_interp` after that drop (`blackhole.py` `acquire_interp`).
-    pub fn borrow_mut(&self) -> std::cell::RefMut<'_, crate::blackhole::BlackholeInterpBuilder> {
-        self.inner.borrow_mut()
+    /// off the builder. Nested resume uses a second `acquire_interp` after
+    /// that drop (`blackhole.py` `BlackholeInterpBuilder.acquire_interp`).
+    pub fn borrow_mut(&self) -> BlackholeInterpBuilderMut<'_> {
+        #[cfg(debug_assertions)]
+        {
+            assert!(
+                !self.borrowed.get(),
+                "blackholeinterpbuilder borrow is held across a nested acquire"
+            );
+        }
+        let inner = unsafe { &mut *self.inner.get() };
+        #[cfg(debug_assertions)]
+        self.borrowed.set(true);
+        BlackholeInterpBuilderMut {
+            inner,
+            #[cfg(debug_assertions)]
+            flag: &self.borrowed,
+        }
     }
 
     /// `pyjitpl.py` `MetaInterpStaticData.finish_setup` assigns
@@ -22633,7 +22688,7 @@ impl SharedBlackholeInterpBuilder {
 }
 
 /// [`BlackholeInterpPool`](crate::blackhole::BlackholeInterpPool) adapter.
-/// Each `acquire_interp` / `release_interp` is a short `RefCell::borrow_mut`
+/// Each `acquire_interp` / `release_interp` is a short `borrow_mut`
 /// on [`SharedBlackholeInterpBuilder`] (`blackhole.py`
 /// `BlackholeInterpBuilder.acquire_interp` / `release_interp` under the GIL).
 /// The borrow is not held across `resume_mainloop`, so a nested resume on
@@ -23552,9 +23607,10 @@ impl MetaInterpStaticData {
         };
         // `pyjitpl.py` `finish_setup`:
         // `self.blackholeinterpbuilder = BlackholeInterpBuilder(codewriter, self)`.
-        // State-field JIT never calls `finish_setup`; construct here so
-        // `resume_in_blackhole` always has the one builder.
-        sd.blackholeinterpbuilder.install_wired();
+        // State-field JIT never calls `finish_setup`;
+        // `SharedBlackholeInterpBuilder::default` already installs that
+        // constructor through `wire`, so `resume_in_blackhole` has the one
+        // builder without a GilCell write at construction.
         crate::compile::make_and_attach_done_descrs(&mut [&mut sd]);
         sd
     }
