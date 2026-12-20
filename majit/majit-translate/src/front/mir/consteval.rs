@@ -2231,6 +2231,12 @@ pub(in crate::front::mir) enum ConstLit {
     /// `__str_const` [`fold_named_const_on_llbc`] uses for a named
     /// `const NAME: &str = "..."`.
     Str(String),
+    /// A `char` code point. A scalar `as` cast reads it as integer bits;
+    /// [`const_lit_to_op`] emits it as `ConstInt`, which
+    /// `emit_const_op_for_place` turns back into a UniChar for a `char`
+    /// place. An aggregate field never carries it (the aggregate's place
+    /// type is not `char`).
+    Char(u32),
 }
 
 thread_local! {
@@ -3708,7 +3714,12 @@ pub(in crate::front::mir) fn const_eval_init_body_with_locals(
                                 let index = const_transparent_aggregate_field(llbc, kind).or_else(
                                     || const_single_field_adt_aggregate_index(llbc, kind),
                                 )?;
-                                eval_operand(&locals, operands.get(index)?)?
+                                let field = eval_operand(&locals, operands.get(index)?)?;
+                                // The aggregate's place is not `char`, so a char field cannot be emitted as its UniChar.
+                                if matches!(field, ConstLit::Char(_)) {
+                                    return None;
+                                }
+                                field
                             }
                         }
                         // Shared borrow of the flag word while `.bits()`
@@ -4184,6 +4195,7 @@ pub(in crate::front::mir) fn const_lit_to_op(value: ConstLit) -> Option<OpKind> 
         ConstLit::SingleFloat(bits) => Some(OpKind::ConstSingleFloat(bits)),
         ConstLit::EnumDisc(n) => i64::try_from(n).ok().map(OpKind::ConstInt),
         ConstLit::Str(s) => Some(str_const_op(s)),
+        ConstLit::Char(c) => Some(OpKind::ConstInt(i64::from(c))),
         ConstLit::Checked(..) | ConstLit::CheckedUInt(..) | ConstLit::BitflagBits(_) => None,
     }
 }
@@ -4235,7 +4247,7 @@ pub(in crate::front::mir) fn const_lit_from_decoded(value: DecodedConst) -> Opti
         DecodedConst::Bool(b) => Some(ConstLit::Bool(b)),
         DecodedConst::Float(bits) => Some(ConstLit::Float(bits)),
         DecodedConst::SingleFloat(bits) => Some(ConstLit::SingleFloat(bits)),
-        DecodedConst::UniChar(code) => Some(ConstLit::Int(i64::from(code))),
+        DecodedConst::UniChar(code) => Some(ConstLit::Char(code)),
         DecodedConst::Str(s) => Some(ConstLit::Str(s)),
         _ => None,
     }
@@ -4253,6 +4265,7 @@ pub(in crate::front::mir) fn const_eval_unop(
     let cast_bits = match v {
         ConstLit::Int(n) => Some(n),
         ConstLit::UInt(n) => Some(n as i64),
+        ConstLit::Char(c) => Some(i64::from(c)),
         _ => None,
     };
     if let ("Cast", Some(bits)) = (name, cast_bits) {

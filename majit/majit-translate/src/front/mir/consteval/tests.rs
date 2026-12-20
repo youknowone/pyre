@@ -7073,6 +7073,50 @@ fn const_eval_init_body_folds_char_underscore_as_u32() {
 }
 
 #[test]
+fn const_eval_init_body_refuses_char_field_aggregate() {
+    let char_ty = serde_json::json!({"Scalar": "Char"});
+    let holder_ty = bitflags_adt(0);
+    let holder = bitflags_struct(0, &["fixture", "Holder"], char_ty.clone(), false);
+    let init_fun = serde_json::json!({
+        "def_id": 1,
+        "item_meta": item_meta_json(&["fixture", "H"], "", true),
+        "signature": {"is_unsafe": false, "inputs": [], "output": holder_ty},
+        "src": {"GlobalInitializer": {"id": 1}},
+        "body": {"Unstructured": {
+            "span": span_json(),
+            "locals": {"arg_count": 0, "locals": [
+                {"index": 0, "name": null, "span": span_json(), "ty": holder_ty}
+            ]},
+            "body": [{
+                "statements": [{
+                    "span": span_json(),
+                    "kind": {"Assign": [
+                        {"kind": {"Local": 0}, "ty": holder_ty},
+                        {"Aggregate": [
+                            {"Adt": [0, null, null]},
+                            [{"Const": [{"Char": "_"}, char_ty]}]
+                        ]}
+                    ]}
+                }],
+                "kind": "Regular",
+                "terminator": {"span": span_json(), "kind": "Return"}
+            }]
+        }}
+    });
+    let llbc = llbc_with_types_funs_globals(
+        "fixture",
+        vec![holder],
+        vec![serde_json::Value::Null, init_fun],
+        vec![],
+    );
+    let init = llbc
+        .fn_by_id(1)
+        .and_then(|fd| fd.unstructured())
+        .expect("init body");
+    assert!(super::const_eval_init_body(&llbc, &init).is_none());
+}
+
+#[test]
 fn decode_const_lit_str() {
     let llbc = empty_llbc();
     let str_expr = serde_json::json!([{"Str": "utf-8"}, str_ref_ty()]);
