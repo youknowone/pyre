@@ -17861,6 +17861,28 @@ fn num_impl_method_leaf_skips_inherent_identity() {
         ])),
         Some("try_from")
     );
+    assert_eq!(
+        crate::front::mir::num_impl_method_leaf(&owned(&["convert", "num", "<Impl>", "from"])),
+        None
+    );
+    assert_eq!(
+        crate::front::mir::num_impl_method_leaf(&owned(&[
+            "convert",
+            "num",
+            "<Impl>",
+            "try_from__spec_abc"
+        ])),
+        Some("try_from")
+    );
+    assert_eq!(
+        crate::front::mir::num_impl_method_leaf(&owned(&[
+            "convert",
+            "num",
+            "<Impl>",
+            "from__spec_abc"
+        ])),
+        None
+    );
 }
 
 #[test]
