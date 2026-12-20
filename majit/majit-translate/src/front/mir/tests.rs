@@ -34356,6 +34356,26 @@ fn char_named_const_global(
     })
 }
 
+fn char_static_global(
+    def_id: u64,
+    path: &[&str],
+    source_text: &str,
+    init: u64,
+) -> serde_json::Value {
+    let ty = char_scalar_ty();
+    serde_json::json!({
+        "def_id": def_id,
+        "item_meta": item_meta_json(path, source_text, true),
+        "global_kind": {"Static": {
+            "is_mut": false,
+            "is_safe": true,
+            "is_thread_local": false
+        }},
+        "ty": ty,
+        "value": {"Value": [0, [{"Call": [{"kind": {"Fun": init}, "generics": {"regions": [], "types": [], "const_generics": [], "trait_refs": []}}, []]}, ty]]}
+    })
+}
+
 fn char_reader_fun(path: &[&str], global_id: u64) -> serde_json::Value {
     let ty = char_scalar_ty();
     serde_json::json!({
@@ -34469,6 +34489,37 @@ fn named_char_const_and_char_literal_emit_unichr() {
         "named char const is code point 0x3e: {named:#?}"
     );
     assert!(has_code(&lit), "char literal is code point 0x3e: {lit:#?}");
+}
+
+#[test]
+fn static_char_global_read_emits_unichr() {
+    let path = ["fixture", "C"];
+    let llbc = const_artifact(
+        "fixture",
+        serde_json::json!([
+            char_reader_fun(&["fixture", "read_static"], 1),
+            char_init_fun(1, &path, char_init_body("_")),
+        ]),
+        serde_json::json!([
+            null,
+            char_static_global(1, &path, "static C: char = '_';", 1)
+        ]),
+    );
+    let graph =
+        crate::test_support::lower_function(&llbc, "read_static").expect("lower static char");
+    assert_eq!(
+        unichr_ops(&graph).len(),
+        1,
+        "static char emits __majit_unichr, not a bare ConstInt: {graph:#?}"
+    );
+    assert!(
+        graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .any(|op| matches!(op.kind, OpKind::ConstInt(95))),
+        "static char is UniChar code point 95: {graph:#?}"
+    );
 }
 
 fn char_as_int_cast_fixture(name: &str, dest_ty: serde_json::Value) -> Llbc {

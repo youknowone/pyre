@@ -123,20 +123,32 @@ impl<'a> Lowering<'a> {
             return Some(self.emit_decoded_const(bb_id, decoded));
         }
         let const_op = const_op?;
+        Some(self.emit_const_op_for_place(bb_id, place_ty, const_op))
+    }
+
+    /// Emit a folded `OpKind` as a place value. A `char` place with
+    /// `ConstInt` is the same UniChar pair a char literal uses
+    /// (`bookkeeper.py` `immutablevalue` `SomeUnicodeCodePoint`).
+    pub(in crate::front::mir) fn emit_const_op_for_place(
+        &mut self,
+        bb_id: crate::model::BlockId,
+        place_ty: &TyRef,
+        op: OpKind,
+    ) -> Variable {
         if tyref_is_char(place_ty, self.llbc)
-            && let OpKind::ConstInt(code) = const_op
+            && let OpKind::ConstInt(code) = op
             && let Ok(code) = u32::try_from(code)
         {
-            return Some(self.emit_decoded_const(bb_id, DecodedConst::UniChar(code)));
+            return self.emit_decoded_const(bb_id, DecodedConst::UniChar(code));
         }
         let res = self
             .graph
             .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
         self.graph.block_mut(bb_id).operations.push(SpaceOperation {
             result: Some(res.clone()),
-            kind: const_op,
+            kind: op,
         });
-        Some(res)
+        res
     }
 
     /// Pointer type of a `NamedConst` whose initializer is `null_mut()` /
