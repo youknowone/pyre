@@ -1710,6 +1710,14 @@ fn init_text_iobase_type(ns: PyObjectRef) {
 /// Process-global abstract IO type objects.  PyPy owns these as the module's
 /// `TypeDef` instances; they are shared by every import and are the actual
 /// bases used by the typed concrete stream payloads below.
+///
+/// Each accessor holds the wrapped type in a `RootedOnceRef`.  That pointer
+/// is not a build-time constant, so the JIT residualises the read instead of
+/// tracing into it (`@dont_look_inside`), the same way
+/// [`unsupported_operation_type`] does.  A function-local `TYPE` static has
+/// no CallRegistry row; looking inside poisons every `__new__` that names
+/// the accessor (`generic_new_descr`).
+#[majit_macros::dont_look_inside]
 pub fn io_base_type() -> PyObjectRef {
     static TYPE: pyre_object::gc_roots::RootedOnceRef = pyre_object::gc_roots::RootedOnceRef::new();
     TYPE.get_or_init(new_io_base_type)
@@ -1732,7 +1740,8 @@ fn new_io_base_type() -> PyObjectRef {
     tp
 }
 
-pub(super) fn raw_iobase_type() -> PyObjectRef {
+#[majit_macros::dont_look_inside]
+pub(crate) fn raw_iobase_type() -> PyObjectRef {
     static TYPE: pyre_object::gc_roots::RootedOnceRef = pyre_object::gc_roots::RootedOnceRef::new();
     TYPE.get_or_init(|| {
         let base = io_base_type();
@@ -1761,6 +1770,7 @@ pub(super) fn raw_iobase_type() -> PyObjectRef {
 ///
 /// `open()` needs the same type object exported by `_io`, rather than a
 /// second wrapper-shaped allocation path.
+#[majit_macros::dont_look_inside]
 pub(crate) fn fileio_type() -> PyObjectRef {
     static TYPE: pyre_object::gc_roots::RootedOnceRef = pyre_object::gc_roots::RootedOnceRef::new();
     TYPE.get_or_init(|| {
@@ -1815,7 +1825,8 @@ pub(crate) fn buffered_random_type() -> PyObjectRef {
     buffered_random::type_object()
 }
 
-pub(super) fn buffered_iobase_type() -> PyObjectRef {
+#[majit_macros::dont_look_inside]
+pub(crate) fn buffered_iobase_type() -> PyObjectRef {
     static TYPE: pyre_object::gc_roots::RootedOnceRef = pyre_object::gc_roots::RootedOnceRef::new();
     TYPE.get_or_init(|| {
         let tp = crate::typedef::make_builtin_type_with_base(
@@ -1834,7 +1845,8 @@ pub(super) fn buffered_iobase_type() -> PyObjectRef {
     })
 }
 
-fn text_iobase_type() -> PyObjectRef {
+#[majit_macros::dont_look_inside]
+pub(crate) fn text_iobase_type() -> PyObjectRef {
     static TYPE: pyre_object::gc_roots::RootedOnceRef = pyre_object::gc_roots::RootedOnceRef::new();
     TYPE.get_or_init(|| {
         let tp = crate::typedef::make_builtin_type_with_base(

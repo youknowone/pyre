@@ -9201,12 +9201,26 @@ fn os_error_fill_slots(exc: PyObjectRef, args: &[PyObjectRef]) -> Result<(), cra
     }
     // Assembled from the root stack, after the last `__index__`: the caller's
     // slice is a pre-move view of the operands by then.
+    // A `for` rather than `Iterator::once` / `Range::map`: Charon emits
+    // `core::iter::sources::once::once`, which is not in CallRegistry
+    // (`cutover.rs`).
     let args_w: Vec<PyObjectRef> = match (errno(), trimmed) {
         (Some(w_errno), true) => vec![w_errno, arg(1)],
-        (Some(w_errno), false) => std::iter::once(w_errno)
-            .chain((1..nargs).map(&arg))
-            .collect(),
-        (None, _) => (0..nargs).map(&arg).collect(),
+        (Some(w_errno), false) => {
+            let mut items = Vec::with_capacity(nargs.max(1));
+            items.push(w_errno);
+            for index in 1..nargs {
+                items.push(arg(index));
+            }
+            items
+        }
+        (None, _) => {
+            let mut items = Vec::with_capacity(nargs);
+            for index in 0..nargs {
+                items.push(arg(index));
+            }
+            items
+        }
     };
     let args_list = interp_exceptions::w_exception_args_new(args_w);
     unsafe { interp_exceptions::w_exception_set_args(exc(), args_list) };
@@ -13034,13 +13048,20 @@ pub fn exception_group_new(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::P
     let base_group_now = || pyre_object::gc_roots::shadow_stack_get(live_base + 3);
     // Each `isinstance` collects, so re-read `items + index` immediately
     // before the call instead of walking a copied Vec of pre-move words.
-    let all_exceptions = (0..exception_count).all(|index| {
-        crate::baseobjspace::isinstance(
+    // A `for` rather than `Iterator::all`: Charon emits `Range::all`, which
+    // is not in CallRegistry (`cutover.rs`).
+    let mut all_exceptions = true;
+    for index in 0..exception_count {
+        if !crate::baseobjspace::isinstance(
             pyre_object::gc_roots::shadow_stack_get(items + index),
             exception_now(),
         )
         .unwrap_or(false)
-    });
+        {
+            all_exceptions = false;
+            break;
+        }
+    }
     if std::ptr::eq(cls_now(), base_group_now()) && all_exceptions {
         pyre_object::gc_roots::shadow_stack_set(live_base, group_now());
     }
@@ -13093,11 +13114,11 @@ pub fn exception_group_new(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::P
         let tuple = if pyre_object::is_exact_tuple(source) {
             source
         } else {
-            pyre_object::w_tuple_new(
-                (0..exception_count)
-                    .map(|i| pyre_object::gc_roots::shadow_stack_get(items + i))
-                    .collect(),
-            )
+            let mut tuple_items = Vec::with_capacity(exception_count);
+            for i in 0..exception_count {
+                tuple_items.push(pyre_object::gc_roots::shadow_stack_get(items + i));
+            }
+            pyre_object::w_tuple_new(tuple_items)
         };
         let _ = pyre_object::gc_roots::pin_root(tuple);
         let tuple_slot = pyre_object::gc_roots::shadow_stack_len() - 1;

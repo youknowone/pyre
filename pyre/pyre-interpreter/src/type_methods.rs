@@ -7757,6 +7757,18 @@ pub fn dict_init_or_update(
     )
 }
 
+/// Bare `funcname.split('.')[-1]` for the `init_or_update` arity error.
+/// `str.rsplit` is not a registered host call, so this stays out of
+/// [`dict_init_or_update_args`].
+#[inline(never)]
+#[majit_macros::dont_look_inside]
+fn dict_init_or_update_arity_error(name: &str, nargs: usize) -> crate::PyError {
+    let shortname = name.rsplit('.').next().unwrap_or(name);
+    crate::PyError::type_error(format!(
+        "{shortname} expected at most 1 argument, got {nargs}"
+    ))
+}
+
 /// Keyword path: names stay on `Arguments` (`func__args__`).
 ///
 /// `dictmultiobject.py init_or_update`:
@@ -7772,11 +7784,7 @@ pub fn dict_init_or_update_args(
     let _ = pyre_object::gc_roots::pin_root(self_);
     let nargs = args.arguments_w().len();
     if nargs > 1 {
-        // `init_or_update`: `shortname = funcname.split('.')[-1]`
-        let shortname = name.rsplit('.').next().unwrap_or(name);
-        return Err(crate::PyError::type_error(format!(
-            "{shortname} expected at most 1 argument, got {nargs}"
-        )));
+        return Err(dict_init_or_update_arity_error(name, nargs));
     }
     let signature = dict_init_signature();
     let defaults_w = [pyre_object::PY_NULL];
