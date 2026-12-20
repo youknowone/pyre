@@ -3379,6 +3379,22 @@ pub(crate) fn criticalcode_stop_hook() -> Option<fn()> {
     (!p.is_null()).then(|| unsafe { std::mem::transmute::<*mut (), fn()>(p) })
 }
 
+/// `HOST_HOOKS` is one process-global slot. Run `f` with `hooks` installed and
+/// put the previous table back, one test at a time.
+#[cfg(test)]
+pub(crate) fn with_host_hooks<T>(hooks: HostHooks, f: impl FnOnce() -> T) -> T {
+    static LOCK: parking_lot::Mutex<()> = parking_lot::const_mutex(());
+    let _guard = LOCK.lock();
+    let saved = host_hooks();
+    publish_host_hooks(hooks);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    publish_host_hooks(saved);
+    match result {
+        Ok(v) => v,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
 pub fn resolve_symbolic_fnaddr_path(fnaddr: i64) -> Option<&'static str> {
     host_hooks()
         .symbolic_fnaddr_path_resolver

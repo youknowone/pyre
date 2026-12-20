@@ -2484,6 +2484,7 @@ pub(crate) fn prepare_force_quasi_immutable_abort<Sym: WalkSym>(
 pub(crate) fn level_may_stop_blackhole(
     frame: &majit_metainterp::MIFrame,
     in_flight_callee_may_raise: bool,
+    banks: Option<&majit_metainterp::BlackholeAbortBanks>,
 ) -> bool {
     // `BlackholeInterpreter.run` (`blackhole.py` `_run_forever` /
     // `_resume_mainloop`) dispatches CFG successors from the resume pc,
@@ -2491,6 +2492,9 @@ pub(crate) fn level_may_stop_blackhole(
     // executed CALL, `blackhole_scan_root_pcs` starts at `pc` so that
     // CALL is not re-dispatched; `catch_predecessor_is_reachable` then
     // skips only that call's landing catch.
+    if remaining_param_fed_residual_uncallable(frame, in_flight_callee_may_raise, banks) {
+        return true;
+    }
     codeless_level_may_stop_cfg(frame, in_flight_callee_may_raise)
 }
 
@@ -2511,7 +2515,7 @@ pub(crate) fn spliced_helpers_may_stop_blackhole(helpers: &[AbortHandoffFrame]) 
             .unwrap_or(true)
     });
     for helper in helpers.iter().rev() {
-        if level_may_stop_blackhole(&helper.miframe, deeper_may_raise) {
+        if level_may_stop_blackhole(&helper.miframe, deeper_may_raise, Some(&helper.banks)) {
             return true;
         }
         deeper_may_raise = level_may_raise(&helper.miframe, deeper_may_raise);
@@ -2537,6 +2541,88 @@ fn codeless_level_may_stop_cfg(
     } else {
         may_stop
     }
+}
+
+/// Remaining `residual_call_*` whose funcptr is a working register the
+/// jitcode never writes: read the live word from this level's
+/// `MIFrame.int_regs` (`pyjitpl.py` `registers_i`) and refuse convert
+/// when it is not `is_callable_fnaddr`.
+///
+/// A register with static constant sources, or one that is a dest in the
+/// body (`int_register_is_written`, including getfield / call results),
+/// keeps the cached scan. Parameter-fed registers have neither.
+fn remaining_param_fed_residual_uncallable(
+    frame: &majit_metainterp::MIFrame,
+    in_flight_callee_may_raise: bool,
+    banks: Option<&majit_metainterp::BlackholeAbortBanks>,
+) -> bool {
+    use majit_jitcode::codewriter::call::{
+        int_register_constant_sources, int_register_is_written, is_callable_fnaddr,
+    };
+    let jitcode = frame.jitcode.as_ref();
+    let Some(all_starts) = jitcode.startpoints.as_ref() else {
+        return false;
+    };
+    let num_regs_i = jitcode.num_regs_i();
+    let written = int_register_is_written(&jitcode.code, all_starts.iter().copied(), num_regs_i);
+    let register_sources = int_register_constant_sources(
+        &jitcode.code,
+        all_starts.iter().copied(),
+        num_regs_i,
+        &jitcode.constants_i,
+    );
+    let remaining = match blackhole_level_starts(frame, in_flight_callee_may_raise) {
+        Some(starts) => starts,
+        None => all_starts.iter().copied().collect(),
+    };
+    for &pc in &remaining {
+        let Some(op) = decode_op_at(&jitcode.code, pc) else {
+            continue;
+        };
+        if !op.opname.starts_with("residual_call") {
+            continue;
+        }
+        let Some(&funcptr_reg) = jitcode.code.get(pc + 1) else {
+            continue;
+        };
+        let funcptr_reg = funcptr_reg as usize;
+        if funcptr_reg >= num_regs_i {
+            continue;
+        }
+        if !register_sources[funcptr_reg].is_empty() {
+            continue;
+        }
+        if written[funcptr_reg] {
+            continue;
+        }
+        let Some(value) = live_int_reg_value(frame, banks, funcptr_reg) else {
+            return true;
+        };
+        if !is_callable_fnaddr(value) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Live int word for a working register at convert preflight.
+///
+/// `MIFrame::int_value_for_blackhole` is `history.py` `AbstractValue.getint`
+/// / `blackhole.py` `_copy_data_from_miframe` `box.getint()`: a `ConstInt` in
+/// `int_regs[reg]` (`pyjitpl.py` `registers_i`). A non-Const box has no
+/// inline word yet; the latch's `BlackholeAbortBanks.registers_i[reg]` holds
+/// the concrete captured for that color.
+fn live_int_reg_value(
+    frame: &majit_metainterp::MIFrame,
+    banks: Option<&majit_metainterp::BlackholeAbortBanks>,
+    reg: usize,
+) -> Option<i64> {
+    if let Some(op) = frame.int_regs.get(reg).copied().flatten()
+        && let Some(value) = op.inline_const_to_value()
+    {
+        return Some(value.as_raw_i64());
+    }
+    banks.and_then(|banks| banks.registers_i.get(reg).copied().flatten())
 }
 
 fn blackhole_scan_root_pcs(frame: &majit_metainterp::MIFrame) -> Vec<usize> {
@@ -2836,7 +2922,7 @@ fn multi_frame_blackhole_preflight<Sym: WalkSym>(
                     raising.is_some(),
                 );
             }
-            if level_may_stop_blackhole(frame, in_flight) {
+            if level_may_stop_blackhole(frame, in_flight, banks.get(index)) {
                 if frame_reg == u16::MAX {
                     latchdbg!(
                         "origin={origin} pf-codeless-symbolic-residual index={index} jitcode={} raising={:?}",

@@ -3500,14 +3500,13 @@ pub fn blackhole_resume_via_rd_numb<'df>(
     // frame-local state: a `print`, a heap store or a user frame the blackhole
     // already executed has no undo, so rewinding re-applied every one of them
     // (`x = [1,2]; <hot loop>; x.append(3); class C: pass` left `[1,2,3,3]`).
-    // The only abort that can reach the blackhole at runtime sits on a Python
-    // opcode boundary — `abort` is gated out of blackhole dispatch by
-    // `PyJitCode::has_abort_opcode`, leaving `abort_permanent` (a whole
-    // unsupported opcode) and the two declined-call rejections (whose call
-    // never ran) — so the frame the blackhole leaves behind is a valid resume
-    // point and the interpreter continues from it.  This is
-    // `convert_and_run_from_pyjitpl`'s shape (`blackhole.py`): each
-    // frame resumes at its own current pc, never rewound.
+    // The only resumable abort is `abort_permanent` (a whole unsupported
+    // opcode that stamps a Python opcode boundary).  `abort` is gated out of
+    // blackhole dispatch by `PyJitCode::has_abort_opcode`.  The two
+    // declined-call rejections stop inside an instruction and are fatal
+    // here: they have no upstream counterpart, because every residual has
+    // `getfunctionptr(graph)` upstream.  Adopting one would replay every
+    // effect applied between the stamped boundary and the reject.
 
     // blackhole.py resume_in_blackhole:
     //   current_exc = _prepare_resume_from_failure(guard_opnum, deadframe)
@@ -3659,10 +3658,15 @@ pub fn blackhole_resume_via_rd_numb<'df>(
             }
             let position = bh.position;
             let last_opcode_position = bh.last_opcode_position;
+            let bail_residual = bh.bail_residual.clone();
+            let jitcode_name = bh.jitcode.name().to_string();
             release_bh_rd(bh);
             panic!(
                 "blackhole_resume_via_rd_numb: canonical blackhole aborted at \
-                 position {position} (last opcode {last_opcode_position})"
+                 position {position} (last opcode {last_opcode_position}) \
+                 residual={bail_residual:?} jitcode={jitcode_name}; \
+                 an unresolved call reached guard-failure resume; the guard's \
+                 remaining body names an fnaddr with no callable address"
             );
         }
         if bh.got_exception {
