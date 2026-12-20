@@ -23,6 +23,26 @@ static PROXY_TYPE: pyre_object::gc_roots::RootedOnceRef =
 static CALLABLE_PROXY_TYPE: pyre_object::gc_roots::RootedOnceRef =
     pyre_object::gc_roots::RootedOnceRef::new();
 
+/// Host identity of the root cells caching this module's types. A
+/// translated read of the static is this prebuilt address
+/// (`bookkeeper.py` `immutablevalue`), not a nullary Call on its path.
+pub(crate) fn type_cell_addrs() -> [(&'static str, i64); 3] {
+    [
+        (
+            "module::_weakref::interp__weakref::WEAKREF_TYPE",
+            &WEAKREF_TYPE as *const _ as i64,
+        ),
+        (
+            "module::_weakref::interp__weakref::PROXY_TYPE",
+            &PROXY_TYPE as *const _ as i64,
+        ),
+        (
+            "module::_weakref::interp__weakref::CALLABLE_PROXY_TYPE",
+            &CALLABLE_PROXY_TYPE as *const _ as i64,
+        ),
+    ]
+}
+
 // ── Instance attribute names ──────────────────────────────────────────
 //
 // W_Weakref / W_AbstractProxy still carry these fields as private instance

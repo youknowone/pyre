@@ -2307,11 +2307,8 @@ fn patch_typeobject_descriptor_names(reg: &HashMap<usize, usize>) {
 
 /// `space.w_type`, the wrapped `type` typeobject.
 ///
-/// The attribute is set once at startup, so a trace reads it as the constant
-/// a prebuilt `space.w_type` is. The address exists only at run time: the
-/// elidable call supplies it, and folds because it takes no argument
-/// (`jit_trace_fnaddrs` registers its fnaddr).
-#[majit_macros::elidable_cannot_raise]
+/// The space is prebuilt and the attribute is immutable once set, so a trace
+/// reads the typeobject as a constant.
 pub fn w_type() -> PyObjectRef {
     crate::baseobjspace::object_space().w_type()
 }
@@ -2327,10 +2324,8 @@ pub fn gettypeobject(tp: &PyType) -> PyObjectRef {
     }
 }
 
-/// `space.w_object`, the wrapped `object` typeobject.
-///
-/// Elidable for the same reason as [`w_type`].
-#[majit_macros::elidable_cannot_raise]
+/// `space.w_object`, the wrapped `object` typeobject. A constant to a trace,
+/// as [`w_type`] is.
 pub fn w_object() -> PyObjectRef {
     crate::baseobjspace::object_space().w_object()
 }
