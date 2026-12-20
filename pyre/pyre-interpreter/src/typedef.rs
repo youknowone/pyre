@@ -30254,8 +30254,11 @@ pub fn unicode_decode_error(
             fields.get(3),
             fields.get(4),
         ]);
-        fields.push(args_list);
-        pyre_object::interp_exceptions::w_exception_set_args(fields.get(5), fields.get(6));
+        fields.push(args_list as PyObjectRef);
+        pyre_object::interp_exceptions::w_exception_set_args(
+            fields.get(5),
+            fields.get(6) as *mut pyre_object::FixedObjectArray,
+        );
         crate::PyError::from_exc_object(fields.get(5))
     }
 }
@@ -30327,8 +30330,11 @@ pub fn unicode_encode_error(
             fields.get(3),
             fields.get(4),
         ]);
-        fields.push(args_list);
-        pyre_object::interp_exceptions::w_exception_set_args(fields.get(5), fields.get(6));
+        fields.push(args_list as PyObjectRef);
+        pyre_object::interp_exceptions::w_exception_set_args(
+            fields.get(5),
+            fields.get(6) as *mut pyre_object::FixedObjectArray,
+        );
         crate::PyError::from_exc_object(fields.get(5))
     }
 }
