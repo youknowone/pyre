@@ -35533,16 +35533,16 @@ fn foreign_is_decimal_fun() -> serde_json::Value {
     })
 }
 
-fn foreign_is_decimal_llbc(with_elidable_marker: bool) -> Llbc {
+fn foreign_is_decimal_llbc(funcptr_marker: Option<&str>) -> Llbc {
     let fun = foreign_is_decimal_fun();
-    if !with_elidable_marker {
+    let Some(funcptr_marker) = funcptr_marker else {
         return crate::front::mir::tests::llbc_with_types_funs_globals(
             "fixture",
             vec![],
             vec![fun],
             vec![],
         );
-    }
+    };
     let fn_ty = serde_json::json!({
         "FnDef": {
             "kind": {"Fun": 0},
@@ -35579,7 +35579,7 @@ fn foreign_is_decimal_llbc(with_elidable_marker: bool) -> Llbc {
     });
     let global = serde_json::json!({
         "def_id": 0,
-        "item_meta": interior_meta(&["fixture", "_callable_elidable_function_x"], true),
+        "item_meta": interior_meta(&["fixture", funcptr_marker], true),
         "global_kind": "NamedConst",
         "ty": unit_ptr.clone(),
         "value": {"Value": [0, [{"Call": [
@@ -35606,7 +35606,7 @@ fn stub_keys_contain(
 
 #[test]
 fn policy_stub_admits_marked_foreign_bodyless_fn() {
-    let llbc = foreign_is_decimal_llbc(true);
+    let llbc = foreign_is_decimal_llbc(Some("_callable_elidable_function_x"));
     let specs = super::collect_policy_opaque_fn_stubs_from_llbc(
         &llbc,
         &std::collections::HashSet::new(),
@@ -35621,8 +35621,24 @@ fn policy_stub_admits_marked_foreign_bodyless_fn() {
 }
 
 #[test]
+fn policy_stub_admits_register_external_foreign_bodyless_fn() {
+    let llbc = foreign_is_decimal_llbc(Some("_register_external_function_x"));
+    let specs = super::collect_policy_opaque_fn_stubs_from_llbc(
+        &llbc,
+        &std::collections::HashSet::new(),
+        crate::ErrorCarrierSpec::default(),
+        &std::collections::HashSet::new(),
+        None,
+    );
+    assert!(
+        stub_keys_contain(&specs, "rustpython_unicode::classify::is_decimal"),
+        "register_external foreign bodyless FunDecl must be a policy stub, got {specs:?}"
+    );
+}
+
+#[test]
 fn policy_stub_skips_unmarked_foreign_bodyless_fn() {
-    let llbc = foreign_is_decimal_llbc(false);
+    let llbc = foreign_is_decimal_llbc(None);
     let specs = super::collect_policy_opaque_fn_stubs_from_llbc(
         &llbc,
         &std::collections::HashSet::new(),

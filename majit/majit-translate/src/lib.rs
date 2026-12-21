@@ -1030,10 +1030,10 @@ fn collect_symbolic_target_decls_with_gc(
     type_public.sort_by(|a, b| a.0.cmp(&b.0));
     let copy_owners = explicit_copy_owners(llbc);
     // `extfunc.py` `register_external` / `lltype.functionptr`: a harvested
-    // funcptr marker names a foreign residual whose adapter is published
-    // by this artefact.
+    // `_register_external_function_` marker names a foreign residual whose
+    // adapter is published by this artefact.
     #[cfg(any(test, feature = "mir-frontend"))]
-    let opaque_fns = crate::front::mir::policy_opaque_fn_set_of(llbc);
+    let registered_external = crate::front::mir::registered_external_fn_set_of(llbc);
     let artifact = llbc.crate_name().to_string();
     for fd in declarations {
         let path = inherent_method_decl_path(llbc, fd, &type_public)
@@ -1042,7 +1042,11 @@ fn collect_symbolic_target_decls_with_gc(
         #[cfg(any(test, feature = "mir-frontend"))]
         {
             decl.registered_external = !fd.item_meta.is_local
-                && crate::front::llbc_hints::fun_decl_has_harvested_hint(llbc, fd, &opaque_fns);
+                && crate::front::llbc_hints::fun_decl_has_harvested_hint(
+                    llbc,
+                    fd,
+                    &registered_external,
+                );
             if decl.registered_external {
                 decl.registered_external_owner = Some(artifact.clone());
             }
@@ -1670,7 +1674,7 @@ mod target_fnaddr_manifest_tests {
         let _ = llbc.target_fun_decls();
     }
 
-    fn foreign_is_decimal_llbc(with_elidable_marker: bool) -> majit_charon_reader::Llbc {
+    fn foreign_is_decimal_llbc(funcptr_marker: Option<&str>) -> majit_charon_reader::Llbc {
         fn meta(path: &[&str], is_local: bool) -> serde_json::Value {
             serde_json::json!({
                 "name": path.iter().map(|segment| serde_json::json!({"Ident": [segment, 0]})).collect::<Vec<_>>(),
@@ -1702,7 +1706,7 @@ mod target_fnaddr_manifest_tests {
             },
             "body": "Opaque"
         });
-        if !with_elidable_marker {
+        let Some(funcptr_marker) = funcptr_marker else {
             let bytes = serde_json::to_vec(&serde_json::json!({
                 "charon_version": "0.1.201",
                 "has_errors": false,
@@ -1717,7 +1721,7 @@ mod target_fnaddr_manifest_tests {
             }))
             .unwrap();
             return majit_charon_reader::Llbc::from_slice(&bytes).unwrap();
-        }
+        };
         let fn_ty = serde_json::json!({
             "FnDef": {
                 "kind": {"Fun": 0},
@@ -1762,7 +1766,7 @@ mod target_fnaddr_manifest_tests {
         });
         let global = serde_json::json!({
             "def_id": 0,
-            "item_meta": meta(&["fixture", "_callable_elidable_function_x"], true),
+            "item_meta": meta(&["fixture", funcptr_marker], true),
             "global_kind": "NamedConst",
             "ty": unit_ptr.clone(),
             "value": {"Value": [0, [{"Call": [
@@ -1787,7 +1791,7 @@ mod target_fnaddr_manifest_tests {
     }
 
     fn registered_row(path: &str) -> Option<(String, pipeline::SymbolicTargetDecl)> {
-        let llbc = foreign_is_decimal_llbc(true);
+        let llbc = foreign_is_decimal_llbc(Some("_register_external_function_x"));
         let mut rows = Vec::new();
         collect_symbolic_target_decls(&llbc, &mut rows, false);
         unique_symbolic_target_decls(rows)
@@ -1807,7 +1811,22 @@ mod target_fnaddr_manifest_tests {
 
     #[test]
     fn unmarked_foreign_fun_decl_is_not_registered_external() {
-        let llbc = foreign_is_decimal_llbc(false);
+        let llbc = foreign_is_decimal_llbc(None);
+        let mut rows = Vec::new();
+        collect_symbolic_target_decls(&llbc, &mut rows, false);
+        let decl = unique_symbolic_target_decls(rows)
+            .into_iter()
+            .find(|(path, _)| path == "rustpython_unicode::classify::is_decimal")
+            .expect("foreign FunDecl row")
+            .1;
+        assert!(!decl.is_local);
+        assert!(!decl.registered_external);
+        assert_eq!(decl.registered_external_owner, None);
+    }
+
+    #[test]
+    fn elidable_only_foreign_fun_decl_is_not_registered_external() {
+        let llbc = foreign_is_decimal_llbc(Some("_callable_elidable_function_x"));
         let mut rows = Vec::new();
         collect_symbolic_target_decls(&llbc, &mut rows, false);
         let decl = unique_symbolic_target_decls(rows)

@@ -565,6 +565,15 @@ fn canraise_false_funcptr_marker_tokens(
     funcptr_marker_const(vis, marker, leaf)
 }
 
+fn register_external_funcptr_marker_tokens(
+    vis: &Visibility,
+    name: &Ident,
+    leaf: TokenStream,
+) -> TokenStream {
+    let marker = format_ident!("_register_external_function_{}", name);
+    funcptr_marker_const(vis, marker, leaf)
+}
+
 impl Parse for RegisterExternalInput {
     fn parse(input: ParseStream) -> syn::Result<Self> {
         let path: Path = input.parse()?;
@@ -576,7 +585,9 @@ impl Parse for RegisterExternalInput {
                 ));
             }
         }
-        input.parse::<Token![,]>()?;
+        if !input.is_empty() {
+            input.parse::<Token![,]>()?;
+        }
         let mut elidable = false;
         let mut canraise_false = false;
         while !input.is_empty() {
@@ -615,12 +626,6 @@ impl Parse for RegisterExternalInput {
                 return Err(input.error("expected `,` between register_external flags"));
             }
         }
-        if !elidable && !canraise_false {
-            return Err(syn::Error::new(
-                Span::call_site(),
-                "register_external needs at least one of `elidable`, `canraise = false`",
-            ));
-        }
         Ok(RegisterExternalInput {
             path,
             elidable,
@@ -642,7 +647,7 @@ impl RegisterExternalInput {
         let vis = Visibility::Inherited;
         let path = &self.path;
         let leaf = quote! { #path };
-        let mut out = TokenStream::new();
+        let mut out = register_external_funcptr_marker_tokens(&vis, &name, leaf.clone());
         if self.elidable {
             out.extend(elidable_funcptr_marker_tokens(&vis, &name, leaf.clone()));
         }

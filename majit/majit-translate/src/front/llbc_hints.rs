@@ -7,6 +7,7 @@
 //! `_random_effects_on_gcobjs_<NAME>`,
 //! `_callable_elidable_function_<NAME>`,
 //! `_funcptr_canraise_false_<NAME>`,
+//! `_register_external_function_<NAME>`,
 //! `_jit_llop_<NAME>`,
 //! `_MAJIT_MAY_FORCE_<NAME>`,
 //! `_annspecialcase_ll_<NAME>`).
@@ -270,6 +271,23 @@ pub fn harvest_hints_from_llbcs<L: Borrow<Llbc>>(llbcs: &[L]) -> HashMap<String,
                     &mut out,
                     funcptr_marker_call_path_key(fd),
                     "funcptr_canraise_false",
+                );
+                continue;
+            }
+            // `extfunc.py` `register_external`: the registered function is a graphless
+            // external funcptr (`ExternalFunctionRepr.get_funcptr`).
+            if leaf.starts_with("_register_external_function_") {
+                let fd = decode_funcptr_marker_fun_decl(llbc, gd).unwrap_or_else(|| {
+                    panic!(
+                        "_register_external_function_ marker `{path}` has an \
+                         undecodable initializer; the macro emits a funcptr, \
+                         so this signals a Charon encoding change"
+                    )
+                });
+                push_hint(
+                    &mut out,
+                    funcptr_marker_call_path_key(fd),
+                    "register_external",
                 );
                 continue;
             }
