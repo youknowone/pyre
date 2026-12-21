@@ -2572,10 +2572,7 @@ pub fn force_token_to_dead_frame(force_token: GcRef) -> DeadFrame {
     } else {
         let tip = jf_ptr as *mut JitFrame;
         let num_slots = unsafe { JitFrame::frame_length(tip) } as usize;
-        let fail_descr = unsafe { ExitDescr::from_cell(jf_force_descr as usize) };
-        DeadFrame::LibcJitFrame(unsafe {
-            LibcJitFrameDeadFrame::borrowing(tip, num_slots, fail_descr)
-        })
+        DeadFrame::LibcJitFrame(unsafe { LibcJitFrameDeadFrame::borrowing(tip, num_slots) })
     }
 }
 
@@ -2592,9 +2589,8 @@ fn deadframe_from_jitframe(jf_gcref: GcRef, heap_owner: Option<FrameHeapOwner>) 
                 descr_word, 0,
                 "deadframe_from_jitframe: jf_descr was not written; refusing to recover a null FailDescrCell"
             );
-            let fail_descr = unsafe { ExitDescr::from_cell(descr_word) };
             DeadFrame::LibcJitFrame(unsafe {
-                LibcJitFrameDeadFrame::owning(owner.into_raw(), tip, num_slots, fail_descr)
+                LibcJitFrameDeadFrame::owning(owner.into_raw(), tip, num_slots)
             })
         }
     }
@@ -2787,7 +2783,7 @@ pub fn get_latest_descr_from_deadframe(frame: &DeadFrame) -> Result<&dyn FailDes
     // read jf_descr, show() → AbstractFailDescr.
     match frame {
         DeadFrame::JitFrame(jf) => Ok(jf.latest_fail_descr()),
-        DeadFrame::LibcJitFrame(jf) => Ok(jf.fail_descr.as_fail_descr()),
+        DeadFrame::LibcJitFrame(jf) => Ok(jf.latest_fail_descr()),
         DeadFrame::Boxed(_) => Err(expected_jitframe_deadframe()),
     }
 }
@@ -2805,7 +2801,7 @@ pub fn get_latest_descr_arc_from_deadframe(
 ) -> Result<Arc<dyn majit_ir::Descr>, BackendError> {
     match frame {
         DeadFrame::JitFrame(jf) => Ok(jf.latest_fail_descr_arc()),
-        DeadFrame::LibcJitFrame(jf) => Ok(jf.fail_descr.to_arc()),
+        DeadFrame::LibcJitFrame(jf) => Ok(jf.latest_fail_descr_arc()),
         DeadFrame::Boxed(_) => Err(expected_jitframe_deadframe()),
     }
 }

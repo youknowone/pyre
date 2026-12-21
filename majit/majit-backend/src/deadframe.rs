@@ -572,6 +572,24 @@ impl std::fmt::Debug for ExitDescr {
     }
 }
 
+/// `llmodel.py get_latest_descr` then `AbstractDescr.show`.
+///
+/// `FailDescrCell::from_thin_ptr`. Shared by [`JitFrameDeadFrame`] and
+/// [`crate::libc_deadframe::LibcJitFrameDeadFrame`].
+#[inline]
+pub(crate) fn fail_descr_from_jf_descr_word(word: usize) -> &'static dyn crate::FailDescr {
+    let cell: &majit_ir::FailDescrCell = unsafe { majit_ir::FailDescrCell::from_thin_ptr(word) };
+    cell.descr
+        .as_fail_descr()
+        .expect("a compiled exit's descr always implements FailDescr")
+}
+
+/// `recover_fail_descr_cell` of the same `jf_descr` word.
+#[inline]
+pub(crate) fn fail_descr_arc_from_jf_descr_word(word: usize) -> DescrRef {
+    unsafe { majit_ir::recover_fail_descr_cell(word) }
+}
+
 /// The deadframe of a backend whose frames are jitframes.
 ///
 /// `llmodel.py execute_token` returns the jitframe GCREF; `llmodel.py
@@ -617,22 +635,18 @@ impl JitFrameDeadFrame {
 
     /// Borrowed FailDescr from the immortal `FailDescrCell` `jf_descr` names.
     ///
-    /// `ExitDescr::from_cell` / `FailDescrCell::from_thin_ptr`. The cell is
-    /// immortal (`GC_IMMORTAL_LEAF_HEADER`) or kept by the loop's
+    /// `llmodel.py get_latest_descr` / `FailDescrCell::from_thin_ptr`. The
+    /// cell is immortal (`GC_IMMORTAL_LEAF_HEADER`) or kept by the loop's
     /// `asmmemmgr_gcreftracers`; the borrow is tied to `&self`.
     #[inline]
     pub fn latest_fail_descr(&self) -> &dyn crate::FailDescr {
-        let cell: &majit_ir::FailDescrCell =
-            unsafe { majit_ir::FailDescrCell::from_thin_ptr(self.latest_descr_word()) };
-        cell.descr
-            .as_fail_descr()
-            .expect("a compiled exit's descr always implements FailDescr")
+        fail_descr_from_jf_descr_word(self.latest_descr_word())
     }
 
     /// The `DescrRef` sitting in that cell (`recover_fail_descr_cell`).
     #[inline]
     pub fn latest_fail_descr_arc(&self) -> DescrRef {
-        unsafe { majit_ir::recover_fail_descr_cell(self.latest_descr_word()) }
+        fail_descr_arc_from_jf_descr_word(self.latest_descr_word())
     }
 
     /// The frame's CURRENT address, re-read through the root slot.

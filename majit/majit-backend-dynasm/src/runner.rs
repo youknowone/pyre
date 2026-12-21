@@ -3233,9 +3233,9 @@ impl DynasmBackend {
             DeadFrame::JitFrame(JitFrameDeadFrame::from_shadow_root(root))
         } else {
             debug_assert!(_ll_frame.is_none());
-            let jf_descr_raw = unsafe { crate::llmodel::get_latest_descr(tip) };
-            let descr = self.find_descr_by_ptr(jf_descr_raw);
             if crate::majit_log_enabled() {
+                let jf_descr_raw = unsafe { crate::llmodel::get_latest_descr(tip) };
+                let descr = self.find_descr_by_ptr(jf_descr_raw);
                 let descr_fd = descr.as_fail_descr();
                 eprintln!(
                     "[dynasm] descr: descr=0x{:x} finish={} types={} rd_locs={:?}",
@@ -3249,9 +3249,7 @@ impl DynasmBackend {
             // `_check_frame_depth` may have reallocated a deeper tip than the
             // `num_slots` the entry frame was built with.
             let num_slots = unsafe { JitFrame::frame_length(tip) } as usize;
-            DeadFrame::LibcJitFrame(unsafe {
-                LibcJitFrameDeadFrame::owning(head, tip, num_slots, descr)
-            })
+            DeadFrame::LibcJitFrame(unsafe { LibcJitFrameDeadFrame::owning(head, tip, num_slots) })
         }
     }
 
@@ -4355,7 +4353,7 @@ impl Backend for DynasmBackend {
     fn get_latest_descr<'a>(&self, frame: &'a DeadFrame) -> &'a dyn FailDescr {
         match frame {
             DeadFrame::JitFrame(data) => data.latest_fail_descr(),
-            DeadFrame::LibcJitFrame(data) => data.fail_descr.as_fail_descr(),
+            DeadFrame::LibcJitFrame(data) => data.latest_fail_descr(),
             DeadFrame::Boxed(_) => panic!("dynasm deadframe is a jitframe"),
         }
     }
@@ -4379,18 +4377,11 @@ impl Backend for DynasmBackend {
                 frame as usize,
             ))))
         } else {
-            let descr = self.fail_descr_arc_from_addr(force_descr);
-            let num_slots = descr
-                .as_fail_descr()
-                .expect("force descriptor must implement FailDescr")
-                .fail_arg_types()
-                .len();
+            // `jf_descr = jf_force_descr` is already written above;
+            // `llmodel.py get_latest_descr` loads it at read time.
+            let num_slots = unsafe { JitFrame::frame_length(frame) } as usize;
             Some(DeadFrame::LibcJitFrame(unsafe {
-                LibcJitFrameDeadFrame::borrowing(
-                    frame,
-                    num_slots,
-                    majit_backend::deadframe::ExitDescr::owned(descr),
-                )
+                LibcJitFrameDeadFrame::borrowing(frame, num_slots)
             }))
         }
     }
@@ -4406,7 +4397,7 @@ impl Backend for DynasmBackend {
     fn get_latest_descr_arc(&self, frame: &DeadFrame) -> Arc<dyn majit_ir::Descr> {
         match frame {
             DeadFrame::JitFrame(data) => data.latest_fail_descr_arc(),
-            DeadFrame::LibcJitFrame(data) => data.fail_descr.to_arc(),
+            DeadFrame::LibcJitFrame(data) => data.latest_fail_descr_arc(),
             DeadFrame::Boxed(_) => panic!("dynasm deadframe is a jitframe"),
         }
     }
