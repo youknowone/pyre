@@ -12000,7 +12000,7 @@ pub(crate) fn hints_reject_body(hints: &[String]) -> bool {
 /// of the JitCode closure, keyed the same way [`dont_look_inside_set_of`]
 /// keys its narrower question.
 #[cfg(any(test, feature = "mir-frontend"))]
-fn policy_opaque_fn_set_of(llbc: &Llbc) -> std::collections::HashSet<String> {
+pub(crate) fn policy_opaque_fn_set_of(llbc: &Llbc) -> std::collections::HashSet<String> {
     crate::front::llbc_hints::harvest_hints_from_llbcs(std::slice::from_ref(llbc))
         .into_iter()
         .filter(|(_, hints)| hints_reject_body(hints))
