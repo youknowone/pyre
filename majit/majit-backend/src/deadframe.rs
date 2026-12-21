@@ -17,10 +17,10 @@ use crate::jitframe::{FIRST_ITEM_OFFSET, JF_GUARD_EXC_OFS, JF_SAVEDATA_OFS, JitF
 /// The host-heap frame a deadframe owns, and its release.
 ///
 /// A descr with no `JITFRAME` type id builds its frames on the host heap
-/// (`jitframe::malloc_jitframe`), one per compiled entry. The frame is not
-/// read through this handle — the frame pointer the compiled code was handed
-/// points into it — so all this type does is decide the lifetime, which is
-/// why it is `_heap_owner` on the deadframe and never read there either.
+/// (`jitframe::malloc_jitframe`), one per compiled entry. This type owns
+/// that block until a [`crate::libc_deadframe::LibcJitFrameDeadFrame`]
+/// takes it over. The frame is not read through this handle — the frame
+/// pointer the compiled code was handed points into it.
 ///
 /// Where the block goes on release is the free list's decision
 /// ([`jitframe_pool_enabled`]): `jitframe_allocate` builds the frame out of
@@ -39,18 +39,26 @@ impl FrameHeapOwner {
     pub fn of(frame: *mut JitFrame) -> Self {
         FrameHeapOwner { frame }
     }
+
+    /// Hand the block to [`crate::libc_deadframe::LibcJitFrameDeadFrame::owning`].
+    /// Drop does not run.
+    pub fn into_raw(self) -> *mut JitFrame {
+        let this = std::mem::ManuallyDrop::new(self);
+        this.frame
+    }
 }
 
 impl Drop for FrameHeapOwner {
     /// Release the frame, which for the pooled arm means parking its block.
     ///
-    /// This runs when the deadframe holding it drops, and the deadframe is the
-    /// last thing that reads the frame: the compiled run finished before the
-    /// deadframe was built, and every accessor on it goes through
-    /// `jf_gcref()`. So the interior pointer compiled code was handed is dead
-    /// by the time the block is offered to the next entry. The pool hands a
-    /// block out by REMOVING it from the free list, so two live frames can
-    /// never be looking at one.
+    /// This runs when the owner is dropped without a
+    /// [`crate::libc_deadframe::LibcJitFrameDeadFrame`] taking over, and the
+    /// deadframe is the last thing that reads the frame: the compiled run
+    /// finished before the deadframe was built, and every accessor on it goes
+    /// through `jf_gcref()`. So the interior pointer compiled code was handed
+    /// is dead by the time the block is offered to the next entry. The pool
+    /// hands a block out by REMOVING it from the free list, so two live frames
+    /// can never be looking at one.
     fn drop(&mut self) {
         unsafe { crate::jitframe::free_host_jitframe(self.frame) };
     }
@@ -448,45 +456,6 @@ pub fn frame_build_passes() -> u64 {
     FRAME_BUILD_PASSES.load(Ordering::Relaxed)
 }
 
-/// Where a held deadframe keeps its jitframe pointer.
-///
-/// The frame is an ordinary GC object (`jitframe.py` makes JITFRAME a
-/// GcStruct and `llmodel.py malloc_jitframe` allocates it like any other),
-/// so a collection during the window the deadframe is held promotes it to a
-/// different address while every accessor is still reading through the old
-/// one. The pointer therefore has to live somewhere the collector rewrites.
-///
-/// A root slot is that place. `shadowstack.py` (`push_stack` /
-/// `pop_stack`) names a root by its POSITION on a per-thread stack rather than
-/// by the address of the variable holding it, and `walk_stack_root`
-/// (`shadowstack.py`) reads each live slot and stores the forwarded
-/// address back into the slot it walked. Addressing by position is what makes
-/// the holder's own address irrelevant, so this frame can be returned by value
-/// instead of being pinned behind a per-exit heap allocation.
-enum JitFrameRoot {
-    /// The frame as a GCREF local: `llmodel.py` `return ll_frame` roots the
-    /// deadframe on the function's shadow stack (`push_stack` / `pop_stack`).
-    /// [`ShadowRoot`] is that slot. A non-LIFO drop nulls the hole
-    /// (`walk_stack_root` `if content:`) instead of shrinking past a nested
-    /// push.
-    Slot(ShadowRoot),
-    /// The frame is not a GC object — it was allocated out of the Rust heap
-    /// because no type registry was available to allocate it under — so it
-    /// cannot move and taking a slot would hand the collector an address
-    /// outside both generations.
-    Unrooted(GcRef),
-}
-
-impl JitFrameRoot {
-    #[inline]
-    fn get(&self) -> GcRef {
-        match self {
-            JitFrameRoot::Slot(guard) => guard.get(),
-            JitFrameRoot::Unrooted(gcref) => *gcref,
-        }
-    }
-}
-
 /// The descr a compiled exit names: `jf_descr` as an object.
 ///
 /// Owned for a guard exit, whose descr lives in the trace's `FailDescrCell`
@@ -607,42 +576,22 @@ impl std::fmt::Debug for ExitDescr {
 ///
 /// `llmodel.py execute_token` returns the jitframe GCREF; `llmodel.py
 /// get_latest_descr` loads `deadframe.jf_descr`. The wrapper holds the
-/// root (and an off-GC owner) only — not a copy of that descr.
+/// root only — not a copy of that descr.
 pub struct JitFrameDeadFrame {
     /// The JitFrame this deadframe reads through.
-    jf_root: JitFrameRoot,
-    /// Keeps the frame memory alive for non-GC allocations, and decides where
-    /// it goes when this deadframe dies. See [`FrameHeapOwner`].
-    _heap_owner: Option<FrameHeapOwner>,
+    ///
+    /// `llmodel.py` `return ll_frame` roots the deadframe on the function's
+    /// shadow stack (`push_stack` / `pop_stack`). [`ShadowRoot`] is that
+    /// slot. A non-LIFO drop nulls the hole (`walk_stack_root` `if content:`)
+    /// instead of shrinking past a nested push.
+    jf_root: ShadowRoot,
 }
 
 impl JitFrameDeadFrame {
-    /// Take a root slot for `jf_gcref` and hold it for the deadframe's life.
-    ///
-    /// `heap_owner` decides whether the frame is rooted at all, because it is
-    /// the same condition: a frame handed an owner was built on the host heap
-    /// precisely because the descr had no `JITFRAME` type id to allocate it
-    /// from the nursery under, and a frame allocated from the nursery is
-    /// always handed `None`.
-    pub fn new(jf_gcref: GcRef, heap_owner: Option<FrameHeapOwner>) -> Self {
-        let jf_root = if heap_owner.is_some() {
-            JitFrameRoot::Unrooted(jf_gcref)
-        } else {
-            JitFrameRoot::Slot(ShadowRoot::new(jf_gcref))
-        };
-        JitFrameDeadFrame {
-            jf_root,
-            _heap_owner: heap_owner,
-        }
-    }
-
     /// Take over an already-live translated local for the returned jitframe.
     /// The caller must not retain another root owner for the same local.
     pub fn from_shadow_root(jf_root: ShadowRoot) -> Self {
-        JitFrameDeadFrame {
-            jf_root: JitFrameRoot::Slot(jf_root),
-            _heap_owner: None,
-        }
+        JitFrameDeadFrame { jf_root }
     }
 
     /// Present a frame allocated by the GC as a rooted deadframe.
@@ -652,8 +601,7 @@ impl JitFrameDeadFrame {
     /// executing or has returned through GUARD_NOT_FORCED_2 / FINISH.
     pub fn borrowing(jf_gcref: GcRef) -> Self {
         JitFrameDeadFrame {
-            jf_root: JitFrameRoot::Slot(ShadowRoot::new(jf_gcref)),
-            _heap_owner: None,
+            jf_root: ShadowRoot::new(jf_gcref),
         }
     }
 
@@ -702,13 +650,10 @@ impl JitFrameDeadFrame {
     /// `ResumeGuardDescr.handle_fail` keeps that object alive for
     /// `blackhole_from_resumedata`. TAGBOX loads re-read this slot
     /// (`cpu.get_int_value(self.deadframe, num)`); they do not acquire a
-    /// second one.
+    /// second one. Every `JitFrameDeadFrame` has this slot.
     #[inline]
-    pub fn shadow_root(&self) -> Option<&ShadowRoot> {
-        match &self.jf_root {
-            JitFrameRoot::Slot(root) => Some(root),
-            JitFrameRoot::Unrooted(_) => None,
-        }
+    pub fn shadow_root(&self) -> &ShadowRoot {
+        &self.jf_root
     }
 
     /// `llmodel.py _decode_pos` — translate a logical fail-argument index
@@ -816,7 +761,7 @@ mod tests {
         );
 
         unsafe { (*frame).jf_gcmap = sentinel };
-        drop(JitFrameDeadFrame::new(GcRef(frame as usize), None));
+        drop(JitFrameDeadFrame::borrowing(GcRef(frame as usize)));
         assert_eq!(
             unsafe { (*frame).jf_gcmap },
             sentinel,
@@ -842,7 +787,7 @@ mod tests {
         unsafe {
             crate::llmodel::set_latest_descr(frame, majit_ir::descr_instance_ptr(&descr_ref));
         }
-        let deadframe = JitFrameDeadFrame::new(GcRef(frame as usize), None);
+        let deadframe = JitFrameDeadFrame::borrowing(GcRef(frame as usize));
 
         assert_eq!(deadframe.get_int(0), 240);
         assert_eq!(deadframe.get_int(1), 22);

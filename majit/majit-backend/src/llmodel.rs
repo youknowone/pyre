@@ -358,15 +358,12 @@ pub fn fail_arg_source_from_frame_with_locs<'a>(
     n: usize,
 ) -> Option<FailArgSource<'a>> {
     if let Some(jf) = frame.as_jitframe() {
-        if let Some(root) = jf.shadow_root() {
-            Some(FailArgSource::from_held_root_locs(root, descr, rd_locs, n))
-        } else {
-            Some(FailArgSource::from_libc_jitframe_locs(
-                jf.jf_gcref().0 as *const JitFrame,
-                rd_locs,
-                n,
-            ))
-        }
+        Some(FailArgSource::from_held_root_locs(
+            jf.shadow_root(),
+            descr,
+            rd_locs,
+            n,
+        ))
     } else {
         frame.as_libc_jitframe().map(|libc| {
             FailArgSource::from_libc_jitframe_locs(libc.frame_addr() as *const JitFrame, rd_locs, n)

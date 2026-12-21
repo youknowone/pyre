@@ -29,6 +29,7 @@ use majit_backend::{
 };
 use majit_gc::header::{GcHeader, TYPE_ID_BITS, TYPE_ID_MASK};
 use majit_gc::rewrite::GcRewriterImpl;
+use majit_gc::shadow_stack::ShadowRoot;
 use majit_gc::{GcAllocator, GcRewriter};
 #[cfg(test)]
 use majit_ir::InputArg;
@@ -160,6 +161,7 @@ use majit_backend::jitframe::{
     jitframe_write_barrier, malloc_entry_jitframe, malloc_jitframe_no_collect,
     publish_standalone_jitframe_facts, realloc_frame,
 };
+use majit_backend::libc_deadframe::LibcJitFrameDeadFrame;
 use majit_backend::llmodel::{
     done_ref_slot0, park_or_free_done_entry_frame, prepare_done_raw_entry_frame,
     raw_done_entry_use_general,
@@ -2499,10 +2501,9 @@ fn call_assembler_finish_or_blackhole_deadframe(frame: DeadFrame) -> Option<i64>
     // `jf_descr` already holds that `FailDescrCell` thin pointer
     // (`llmodel.py get_latest_descr`).
     let (is_finish, descr_addr, frame_ptr) = {
-        let jf = frame.as_jitframe()?;
-        let frame_ptr = jf.jf_gcref().0 as *mut majit_backend::jitframe::JitFrame;
+        let frame_ptr = deadframe_frame_ptr(&frame)?;
         let descr_addr = unsafe { majit_backend::llmodel::get_latest_descr(frame_ptr) };
-        let is_finish = jf.latest_fail_descr().is_finish();
+        let is_finish = get_latest_descr_from_deadframe(&frame).ok()?.is_finish();
         (is_finish, descr_addr, frame_ptr)
     };
     if is_finish {
@@ -2566,11 +2567,51 @@ pub fn force_token_to_dead_frame(force_token: GcRef) -> DeadFrame {
     // call and clears it with `pop_gcmap` on return, and releasing it
     // here would leave the frame's spilled `Ref` slots untraced for the
     // rest of the call.
-    DeadFrame::JitFrame(JitFrameDeadFrame::borrowing(jf_gcref))
+    if with_gc_ll_descr(|gc| jitframe_is_gc_object(gc)) {
+        DeadFrame::JitFrame(JitFrameDeadFrame::borrowing(jf_gcref))
+    } else {
+        let tip = jf_ptr as *mut JitFrame;
+        let num_slots = unsafe { JitFrame::frame_length(tip) } as usize;
+        let fail_descr = unsafe { ExitDescr::from_cell(jf_force_descr as usize) };
+        DeadFrame::LibcJitFrame(unsafe {
+            LibcJitFrameDeadFrame::borrowing(tip, num_slots, fail_descr)
+        })
+    }
 }
 
 fn deadframe_from_jitframe(jf_gcref: GcRef, heap_owner: Option<FrameHeapOwner>) -> DeadFrame {
-    DeadFrame::JitFrame(JitFrameDeadFrame::new(jf_gcref, heap_owner))
+    match heap_owner {
+        None => DeadFrame::JitFrame(JitFrameDeadFrame::from_shadow_root(ShadowRoot::new(
+            jf_gcref,
+        ))),
+        Some(owner) => {
+            let tip = jf_gcref.0 as *mut JitFrame;
+            let num_slots = unsafe { JitFrame::frame_length(tip) } as usize;
+            let descr_word = unsafe { majit_backend::llmodel::get_latest_descr(tip) };
+            assert_ne!(
+                descr_word, 0,
+                "deadframe_from_jitframe: jf_descr was not written; refusing to recover a null FailDescrCell"
+            );
+            let fail_descr = unsafe { ExitDescr::from_cell(descr_word) };
+            DeadFrame::LibcJitFrame(unsafe {
+                LibcJitFrameDeadFrame::owning(owner.into_raw(), tip, num_slots, fail_descr)
+            })
+        }
+    }
+}
+
+fn deadframe_frame_ptr(frame: &DeadFrame) -> Option<*mut JitFrame> {
+    if let Some(jf) = frame.as_jitframe() {
+        Some(jf.jf_gcref().0 as *mut JitFrame)
+    } else {
+        frame
+            .as_libc_jitframe()
+            .map(|jf| jf.frame_addr() as *mut JitFrame)
+    }
+}
+
+fn expected_jitframe_deadframe() -> BackendError {
+    BackendError::Unsupported("expected a jitframe deadframe".to_string())
 }
 
 /// `compile.py DoneWithThisFrameDescrRef`, and not
@@ -2609,8 +2650,9 @@ fn ref_finish_word(
 /// `warmstate.py execute_assembler` for a ref portal.
 ///
 /// The result word is loaded, then the frame is released: a nursery frame's
-/// `heap_owner` is `None` (the collector's object; `JitFrameDeadFrame::new`
-/// is what would have rooted it), a host frame drops `FrameHeapOwner`. The
+/// `heap_owner` is `None` (the collector's object;
+/// `JitFrameDeadFrame::from_shadow_root` is what would have rooted it), a
+/// host frame drops `FrameHeapOwner`. The
 /// compiled return, `jitframe_resolve`, the descr match, and this load do
 /// not allocate and do not hit a safepoint, and that release does not enter
 /// the collector, so the address is not rooted. Every other descr builds
@@ -2717,30 +2759,37 @@ pub fn set_savedata_ref_on_deadframe(
     frame: &mut DeadFrame,
     data: GcRef,
 ) -> Result<(), BackendError> {
-    let jf = frame
-        .as_jitframe_mut()
-        .ok_or_else(|| BackendError::Unsupported("expected JitFrameDeadFrame".to_string()))?;
-    // llmodel.py set_savedata_ref is a GCREF store. Root `data` across
-    // the barrier so a moving collection forwards AllVirtuals before
-    // the field write.
-    let mut data_slot = data.0 as i64;
-    let depth = majit_gc::shadow_stack::resume_ref_roots_depth();
-    unsafe {
-        majit_gc::shadow_stack::push_resume_ref_roots(std::slice::from_mut(&mut data_slot));
+    match frame {
+        DeadFrame::JitFrame(jf) => {
+            // llmodel.py set_savedata_ref is a GCREF store. Root `data` across
+            // the barrier so a moving collection forwards AllVirtuals before
+            // the field write.
+            let mut data_slot = data.0 as i64;
+            let depth = majit_gc::shadow_stack::resume_ref_roots_depth();
+            unsafe {
+                majit_gc::shadow_stack::push_resume_ref_roots(std::slice::from_mut(&mut data_slot));
+            }
+            majit_gc::gc_write_barrier(jf.jf_gcref());
+            majit_gc::shadow_stack::pop_resume_ref_roots_to(depth);
+            jf.set_savedata_ref(GcRef(data_slot as usize));
+            Ok(())
+        }
+        DeadFrame::LibcJitFrame(jf) => {
+            jf.set_savedata_ref(data);
+            Ok(())
+        }
+        DeadFrame::Boxed(_) => Err(expected_jitframe_deadframe()),
     }
-    majit_gc::gc_write_barrier(jf.jf_gcref());
-    majit_gc::shadow_stack::pop_resume_ref_roots_to(depth);
-    jf.set_savedata_ref(GcRef(data_slot as usize));
-    Ok(())
 }
 
 pub fn get_latest_descr_from_deadframe(frame: &DeadFrame) -> Result<&dyn FailDescr, BackendError> {
     // llmodel.py get_latest_descr: cast deadframe → JITFRAMEPTR,
     // read jf_descr, show() → AbstractFailDescr.
-    let jf = frame
-        .as_jitframe()
-        .ok_or_else(|| BackendError::Unsupported("expected JitFrameDeadFrame".to_string()))?;
-    Ok(jf.latest_fail_descr())
+    match frame {
+        DeadFrame::JitFrame(jf) => Ok(jf.latest_fail_descr()),
+        DeadFrame::LibcJitFrame(jf) => Ok(jf.fail_descr.as_fail_descr()),
+        DeadFrame::Boxed(_) => Err(expected_jitframe_deadframe()),
+    }
 }
 
 /// Owned-Arc counterpart of [`get_latest_descr_from_deadframe`].
@@ -2752,45 +2801,50 @@ pub fn get_latest_descr_from_deadframe(frame: &DeadFrame) -> Result<&dyn FailDes
 pub fn get_latest_descr_arc_from_deadframe(
     frame: &DeadFrame,
 ) -> Result<Arc<dyn majit_ir::Descr>, BackendError> {
-    let jf = frame
-        .as_jitframe()
-        .ok_or_else(|| BackendError::Unsupported("expected JitFrameDeadFrame".to_string()))?;
-    Ok(jf.latest_fail_descr_arc())
+    match frame {
+        DeadFrame::JitFrame(jf) => Ok(jf.latest_fail_descr_arc()),
+        DeadFrame::LibcJitFrame(jf) => Ok(jf.fail_descr.to_arc()),
+        DeadFrame::Boxed(_) => Err(expected_jitframe_deadframe()),
+    }
 }
 
 pub fn get_int_from_deadframe(frame: &DeadFrame, index: usize) -> Result<i64, BackendError> {
-    let jf = frame
-        .as_jitframe()
-        .ok_or_else(|| BackendError::Unsupported("expected JitFrameDeadFrame".to_string()))?;
-    Ok(jf.get_int(index))
+    match frame {
+        DeadFrame::JitFrame(jf) => Ok(jf.get_int(index)),
+        DeadFrame::LibcJitFrame(jf) => Ok(jf.get_int(index)),
+        DeadFrame::Boxed(_) => Err(expected_jitframe_deadframe()),
+    }
 }
 
 pub fn get_float_from_deadframe(frame: &DeadFrame, index: usize) -> Result<f64, BackendError> {
-    let jf = frame
-        .as_jitframe()
-        .ok_or_else(|| BackendError::Unsupported("expected JitFrameDeadFrame".to_string()))?;
-    Ok(jf.get_float(index))
+    match frame {
+        DeadFrame::JitFrame(jf) => Ok(jf.get_float(index)),
+        DeadFrame::LibcJitFrame(jf) => Ok(jf.get_float(index)),
+        DeadFrame::Boxed(_) => Err(expected_jitframe_deadframe()),
+    }
 }
 
 pub fn get_ref_from_deadframe(frame: &DeadFrame, index: usize) -> Result<GcRef, BackendError> {
-    let jf = frame
-        .as_jitframe()
-        .ok_or_else(|| BackendError::Unsupported("expected JitFrameDeadFrame".to_string()))?;
-    Ok(jf.get_ref(index))
+    match frame {
+        DeadFrame::JitFrame(jf) => Ok(jf.get_ref(index)),
+        DeadFrame::LibcJitFrame(jf) => Ok(jf.get_ref(index)),
+        DeadFrame::Boxed(_) => Err(expected_jitframe_deadframe()),
+    }
 }
 
 pub fn get_savedata_ref_from_deadframe(frame: &DeadFrame) -> Result<GcRef, BackendError> {
-    let jf = frame
-        .as_jitframe()
-        .ok_or_else(|| BackendError::Unsupported("expected JitFrameDeadFrame".to_string()))?;
-    Ok(jf.get_savedata_ref())
+    match frame {
+        DeadFrame::JitFrame(jf) => Ok(jf.get_savedata_ref()),
+        DeadFrame::LibcJitFrame(jf) => Ok(jf.get_savedata_ref()),
+        DeadFrame::Boxed(_) => Err(expected_jitframe_deadframe()),
+    }
 }
 
 pub fn grab_exc_value_from_deadframe(frame: &DeadFrame) -> Result<GcRef, BackendError> {
-    let jf = frame
-        .as_jitframe()
-        .ok_or_else(|| BackendError::Unsupported("expected JitFrameDeadFrame".to_string()))?;
-    Ok(jf.grab_exc_value())
+    match frame {
+        DeadFrame::JitFrame(_) | DeadFrame::LibcJitFrame(_) => Ok(frame.grab_exc_value()),
+        DeadFrame::Boxed(_) => Err(expected_jitframe_deadframe()),
+    }
 }
 
 fn execute_registered_loop_target(target: &RegisteredLoopTarget, inputs: &[i64]) -> DeadFrame {
@@ -3822,10 +3876,7 @@ fn call_assembler_shim_inner(
         // which requires a `FailDescrCell` thin pointer. Prefer the
         // callee `jf_descr` word (`llmodel.py get_latest_descr`); wrap
         // the Arc when that word is unset so the cell outlives `bh_fn`.
-        let frame_ptr = frame
-            .as_jitframe()
-            .map(|jf| jf.jf_gcref().0 as *mut majit_backend::jitframe::JitFrame)
-            .unwrap_or(std::ptr::null_mut());
+        let frame_ptr = deadframe_frame_ptr(&frame).unwrap_or(std::ptr::null_mut());
         let raw_descr = if frame_ptr.is_null() {
             0
         } else {
@@ -26947,10 +26998,9 @@ mod tests {
 
         let cell = majit_ir::FailDescrCell::wrap(descr_arc.clone());
         let frame_ptr = frame
-            .as_jitframe()
-            .expect("cranelift deadframe is a jitframe")
-            .jf_gcref()
-            .0 as i64;
+            .as_libc_jitframe()
+            .expect("cranelift host deadframe is a libc jitframe")
+            .frame_addr() as i64;
         let _ = call_assembler_guard_failure_inner(
             std::ptr::null(),
             token.identity_key(),

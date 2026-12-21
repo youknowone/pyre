@@ -3035,7 +3035,8 @@ pub trait Backend: Send {
     /// the deadframe.
     ///
     /// This default goes through [`Backend::execute_token`], so a nursery
-    /// frame has already taken the owner-root slot in `JitFrameDeadFrame::new`.
+    /// frame has already taken the owner-root slot in
+    /// [`deadframe::JitFrameDeadFrame::from_shadow_root`].
     /// Dropping that slot runs `release_owner_root`, which can allocate, so
     /// the result stays rooted across `drop(frame)`. A backend that can read
     /// `jf_descr` and the result word before building that deadframe overrides

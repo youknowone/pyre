@@ -9423,8 +9423,7 @@ mod deadframe_owner_tests {
             let root = deadframe
                 .as_jitframe()
                 .expect("JitFrame deadframe")
-                .shadow_root()
-                .expect("owner slot");
+                .shadow_root();
             let source = FailArgSource::from_held_root(root, &descr, 1);
             let alloc = NoAlloc;
             let mut reader = ResumeDataDirectReader::new(&[0, 0], &[], &[], source, None, &alloc);
