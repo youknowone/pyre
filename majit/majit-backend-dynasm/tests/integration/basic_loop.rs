@@ -1584,6 +1584,9 @@ fn finish_plain_final_descr_without_attached_singletons() {
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
     let backend = DynasmBackend::new();
+    // finish_setup installs propagate_exception_descr before setup_once; the done-with-this-frame singletons stay unattached on purpose.
+    let propagate: majit_ir::DescrRef = Arc::new(majit_backend::PropagateExceptionDescr::new());
+    <DynasmBackend as Backend>::set_propagate_exception_descr(&backend, propagate);
     let descr = majit_ir::descr::make_finish_descr(0, vec![Type::Int]);
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let i0 = inputargs[0].opref();
