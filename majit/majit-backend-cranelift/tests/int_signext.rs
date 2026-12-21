@@ -36,6 +36,7 @@ fn compiled_signext(backend: &CraneliftBackend, token_id: u64, numbytes: i64, va
 fn int_signext_matches_support() {
     let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
     let backend = CraneliftBackend::new();
+    backend.attach_default_test_descrs();
     let values = [
         0x80,
         0x7f,
