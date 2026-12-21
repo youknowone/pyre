@@ -11508,7 +11508,7 @@ fn new_with_vtable_refused_allocation_aborts_before_recording() {
         &descr_pool,
     )
     .expect_err("a refused allocation must abort before recording");
-    assert_eq!(err, DispatchError::NewAllocationFailed { pc: 0 });
+    assert_eq!(err, DispatchError::ConcreteShadowAllocationFailed { pc: 0 });
     assert!(
         tc.ops().iter().all(|op| op.opcode != OpCode::NewWithVtable),
         "a refused allocation must not record NEW_WITH_VTABLE"

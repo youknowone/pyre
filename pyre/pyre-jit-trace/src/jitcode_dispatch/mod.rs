@@ -3334,15 +3334,6 @@ pub enum DispatchError {
     /// invalid header. This error deliberately keeps legacy entry replay;
     /// blackhole resume at this opcode would use the same descriptor fallback.
     UnregisteredNewGcType { pc: usize, type_id: u64 },
-    /// A `new` / `new_with_vtable` backend allocation returned a null
-    /// pointer: the collector refused the allocation. Upstream
-    /// (`pyjitpl.py` `execute_and_record`, `transform.py`
-    /// `_ll_malloc_fixedsize`) raises before `_record_helper` and before
-    /// `heapcache.new`. The walker must stop before recording a fresh
-    /// object with no real allocation behind it. Same blackhole posture
-    /// as [`Self::UnregisteredNewGcType`]: this error keeps legacy entry
-    /// replay.
-    NewAllocationFailed { pc: usize },
     /// The LIST_APPEND opcode's void `jit_list_append` residual
     /// (`ListAppendValue`) reached the authoritative full-body walker but the
     /// orthodox `w_list_append` fold declined (the list needs a resize, or the
@@ -3477,7 +3468,9 @@ pub enum DispatchError {
     /// sites which mirror `MetaInterp.execute_and_record` raise this before
     /// appending their allocation op; later shadow allocations may use it after a
     /// specialization prologue.  In either case the walk aborts rather than
-    /// recording or residualizing an execution which failed.
+    /// recording or residualizing an execution which failed.  The `new` /
+    /// `new_with_vtable` arms raise it when `TraceCtx::execute_new_allocation`
+    /// reports `NewAllocationFailed` (the backend `bh_new*` returned null).
     ConcreteShadowAllocationFailed { pc: usize },
     /// `abort_permanent/` (BC_ABORT_PERMANENT) reached. pyre's codegen
     /// emits this for fail-paths that must always terminate the frame
@@ -3687,7 +3680,6 @@ impl DispatchError {
             Self::FieldDescrMissingParentDescr { .. } => "FieldDescrMissingParentDescr",
             Self::OrthodoxSubWalkTraceUnsupported { .. } => "OrthodoxSubWalkTraceUnsupported",
             Self::UnregisteredNewGcType { .. } => "UnregisteredNewGcType",
-            Self::NewAllocationFailed { .. } => "NewAllocationFailed",
             Self::UnfoldableListAppendResidualUnsupported { .. } => {
                 "UnfoldableListAppendResidualUnsupported"
             }
@@ -3757,7 +3749,6 @@ impl DispatchError {
             | Self::FieldDescrMissingParentDescr { pc, .. }
             | Self::OrthodoxSubWalkTraceUnsupported { pc, .. }
             | Self::UnregisteredNewGcType { pc, .. }
-            | Self::NewAllocationFailed { pc, .. }
             | Self::UnfoldableListAppendResidualUnsupported { pc, .. }
             | Self::InplaceContainerMutationUnsupported { pc, .. }
             | Self::ExcEdgeNoInFrameCatch { pc, .. }
@@ -17186,7 +17177,7 @@ fn handle<Sym: WalkSym>(
             let concrete = match ctx.trace_ctx.execute_new_allocation(&descr, false) {
                 Ok(v) => v,
                 Err(NewAllocationFailed) => {
-                    return Err(DispatchError::NewAllocationFailed { pc: op.pc });
+                    return Err(DispatchError::ConcreteShadowAllocationFailed { pc: op.pc });
                 }
             };
             // pyjitpl.py `execute_new` → `execute_and_record(rop.NEW, typedescr)`.
@@ -17230,7 +17221,7 @@ fn handle<Sym: WalkSym>(
             let concrete = match ctx.trace_ctx.execute_new_allocation(&descr, true) {
                 Ok(v) => v,
                 Err(NewAllocationFailed) => {
-                    return Err(DispatchError::NewAllocationFailed { pc: op.pc });
+                    return Err(DispatchError::ConcreteShadowAllocationFailed { pc: op.pc });
                 }
             };
             let alloc_pin = match concrete {
