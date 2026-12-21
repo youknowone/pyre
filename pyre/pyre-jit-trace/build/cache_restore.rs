@@ -30,7 +30,7 @@ use walkdir::WalkDir;
 /// Bump whenever the bytes of a cached output change shape. `bincode` is not
 /// self-describing, so a record written by an older generation is not detected
 /// as stale -- it decodes, into the wrong fields.
-pub(super) const CODEGEN_CACHE_VERSION: &str = "pyre-jit-trace-codegen-cache-v32";
+pub(super) const CODEGEN_CACHE_VERSION: &str = "pyre-jit-trace-codegen-cache-v33";
 /// Retained cache entries, per version. Without the opt-in `jit_metadata.json`
 /// debug dump (~57 MB), an entry measures ~14 MB, so eight covers the
 /// configurations one checkout switches between (native/wasm × with/without

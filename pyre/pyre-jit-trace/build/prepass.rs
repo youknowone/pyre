@@ -2531,6 +2531,25 @@ fn emit_pathed_jitcode_index_rs(out_dir: &str, index: &majit_translate::artifact
          /// [`PATHED_JITCODE_REGULAR`].\n",
     );
     write_pathed_static(&mut src, "PATHED_JITCODE_ACCESS_DIRECT", &access_direct);
+
+    let mut name_index = BTreeMap::new();
+    for (jitcode_index, name) in index.names.iter().enumerate() {
+        let jitcode_index = u32::try_from(jitcode_index).expect("jitcode index exceeds u32");
+        name_index
+            .entry(name.clone())
+            .and_modify(|existing| *existing = u32::MAX)
+            .or_insert(jitcode_index);
+    }
+    src.push_str(
+        "/// Leaf-name reverse map of `JitCodeIndex.names`.\n\
+         ///\n\
+         /// `codewriter.py make_jitcodes` records each JitCode's name as the\n\
+         /// graph's last path segment; `warmspot.py` keeps that list as a\n\
+         /// prebuilt constant. One row per distinct name, sorted in byte\n\
+         /// order so `binary_search_by` is the lookup. A name that labels\n\
+         /// more than one jitcode stores `u32::MAX` (ambiguous).\n",
+    );
+    write_pathed_static(&mut src, "JITCODE_NAME_INDEX", &name_index);
     src.push_str(
         "/// `JitCodeIndex.offsets`: body slice bounds in `jitcodes.bin`.\n\
          /// First JIT entry loads a body through this table without decoding\n\
@@ -2558,6 +2577,46 @@ fn emit_pathed_jitcode_index_rs(out_dir: &str, index: &majit_translate::artifact
         "u32",
         &index.reachable_symbolic_visited,
     );
+    src.push_str(
+        "/// `JitCodeIndex.paths` DISPLAY names, allocation order.\n\
+         /// Empty string when the jitcode has no graph key.\n\
+         /// `codewriter.py setup_indirectcalltargets` and\n\
+         /// `pyjitpl.py bytecode_for_address` bind ICT from this column\n\
+         /// without decoding `CallPath`.\n",
+    );
+    let path_names: Vec<String> = index
+        .paths
+        .iter()
+        .map(|path| path.as_ref().map(|p| p.display_name()).unwrap_or_default())
+        .collect();
+    write_str_static(&mut src, "JITCODE_PATH_DISPLAY_NAMES", &path_names);
+    src.push_str(
+        "/// `JitCodeIndex.inherited_trait_defaults`:\n\
+         /// `(impl_key, trait_leaf, method)` for trait-default ICT binding.\n",
+    );
+    write_str_triple_static(
+        &mut src,
+        "JITCODE_INHERITED_TRAIT_DEFAULTS",
+        &index.inherited_trait_defaults,
+    );
+    src.push_str(
+        "/// `JitCodeIndex.alias_groups` DISPLAY names, flattened.\n\
+         /// Entry `i` is `JITCODE_ALIAS_DISPLAY_NAMES\n\
+         /// [JITCODE_ALIAS_OFFSETS[i]..JITCODE_ALIAS_OFFSETS[i + 1]]`.\n",
+    );
+    let mut alias_names = Vec::new();
+    let mut alias_offsets = vec![0u32];
+    for i in 0..index.names.len() {
+        if let Some(aliases) = index.alias_groups.get(i) {
+            for alias in aliases {
+                alias_names.push(alias.display_name());
+            }
+        }
+        alias_offsets
+            .push(u32::try_from(alias_names.len()).expect("alias display names exceed u32"));
+    }
+    write_str_static(&mut src, "JITCODE_ALIAS_DISPLAY_NAMES", &alias_names);
+    write_int_static(&mut src, "JITCODE_ALIAS_OFFSETS", "u32", &alias_offsets);
     std::fs::write(format!("{out_dir}/pathed_jitcode_index.rs"), src).unwrap();
 }
 
@@ -2599,6 +2658,24 @@ fn write_pathed_static(
     writeln!(src, "static {name}: &[(&str, u32)] = &[").unwrap();
     for (key, index) in map {
         writeln!(src, "    ({key:?}, {index}),").unwrap();
+    }
+    src.push_str("];\n\n");
+}
+
+fn write_str_static(src: &mut String, name: &str, values: &[String]) {
+    use std::fmt::Write as _;
+    writeln!(src, "static {name}: &[&str] = &[").unwrap();
+    for value in values {
+        writeln!(src, "    {value:?},").unwrap();
+    }
+    src.push_str("];\n\n");
+}
+
+fn write_str_triple_static(src: &mut String, name: &str, values: &[(String, String, String)]) {
+    use std::fmt::Write as _;
+    writeln!(src, "static {name}: &[(&str, &str, &str)] = &[").unwrap();
+    for (a, b, c) in values {
+        writeln!(src, "    ({a:?}, {b:?}, {c:?}),").unwrap();
     }
     src.push_str("];\n\n");
 }
