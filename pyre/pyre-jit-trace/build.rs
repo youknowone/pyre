@@ -99,6 +99,16 @@ fn emit_llbc_extraction_placeholders() {
     )
     .unwrap();
     std::fs::write(
+        format!("{out_dir}/pathed_jitcode_index.rs"),
+        "static PATHED_JITCODE_REGULAR: &[(&str, u32)] = &[];\n\
+         static PATHED_JITCODE_ACCESS_DIRECT: &[(&str, u32)] = &[];\n\
+         static JITCODE_ARCHIVE_OFFSETS: &[u32] = &[0];\n\
+         static JITCODE_REACHABLE_SYMBOLIC_RESIDUALS: &[i64] = &[];\n\
+         static JITCODE_REACHABLE_SYMBOLIC_OFFSETS: &[u32] = &[0];\n\
+         static JITCODE_REACHABLE_SYMBOLIC_VISITED: &[u32] = &[];\n",
+    )
+    .unwrap();
+    std::fs::write(
         format!("{out_dir}/indirectcalltargets.bin"),
         bincode::serialize(&Vec::<(usize, i64)>::new()).unwrap(),
     )

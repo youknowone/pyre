@@ -27,7 +27,7 @@ use majit_jitcode::artifacts::CompiledJitDriver;
 use majit_jitcode::jitcode::{BhDescr, DescrTable, JitCode};
 
 use majit_jitcode::artifacts::JitCodeIndex;
-use majit_jitcode::parse::{CallPath, GraphSpecialization};
+use majit_jitcode::parse::GraphSpecialization;
 
 /// Runtime-frozen canonical JitCode.
 ///
@@ -65,7 +65,14 @@ static JITCODE_CELLS: LazyLock<Vec<OnceLock<FrozenJitCode>>> =
 static ASSEMBLY_CONST_INTERN: LazyLock<Mutex<crate::runtime_fnaddr_patch::AssemblyConstIntern>> =
     LazyLock::new(|| Mutex::new(crate::runtime_fnaddr_patch::AssemblyConstIntern::new()));
 
-/// Decoded names and byte offsets; loading this never decodes a body.
+include!(concat!(env!("OUT_DIR"), "/pathed_jitcode_index.rs"));
+
+/// Decoded names, harvest paths, and alias groups. The first JIT entry does
+/// not force this: `compute_pathed_jitcode_index` binary-searches the
+/// translation-time tables, and body load / reachable-symbolic seeding read
+/// the static offset columns. `call.py CallControl.get_jitcode` readers that
+/// still need a `CallPath` (ICT aliases, `inherited_trait_defaults`, by-name
+/// lookup) decode here.
 static JITCODE_INDEX: LazyLock<JitCodeIndex> = LazyLock::new(load_jitcode_index);
 
 /// Compatibility accessor storage for callers requesting the complete table.
@@ -97,14 +104,28 @@ fn jitcode_index() -> &'static JitCodeIndex {
 }
 
 pub fn jitcode_count() -> usize {
-    jitcode_index().offsets.len() - 1
+    JITCODE_ARCHIVE_OFFSETS.len() - 1
 }
 
 fn load_jitcode(index: usize) -> Arc<JitCode> {
     const BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/jitcodes.bin"));
-    let mut jitcode = jitcode_index().load(BYTES, index).unwrap_or_else(|e| {
-        panic!("pyre-jit-trace: failed to deserialize jitcodes.bin entry {index}: {e}")
-    });
+    let start = JITCODE_ARCHIVE_OFFSETS.get(index).copied();
+    let end = index
+        .checked_add(1)
+        .and_then(|i| JITCODE_ARCHIVE_OFFSETS.get(i))
+        .copied();
+    let bytes = start
+        .zip(end)
+        .and_then(|(s, e)| BYTES.get(s as usize..e as usize));
+    let mut jitcode: Arc<JitCode> = match bytes {
+        Some(bytes) => bincode::deserialize(bytes).unwrap_or_else(|e| {
+            panic!("pyre-jit-trace: failed to deserialize jitcodes.bin entry {index}: {e}")
+        }),
+        None => panic!(
+            "pyre-jit-trace: failed to deserialize jitcodes.bin entry {index}: \
+             JitCode index out of bounds"
+        ),
+    };
     // RPython's translator AOT-compiles every helper into the same binary so
     // `JitCode.fnaddr` / `constants_i` funcptrs are linker-resolved.  Pyre's
     // codewriter ran in `build.rs` (a separate process) and captured stale
@@ -230,12 +251,26 @@ fn runtime_jitcode_cells() -> &'static [std::sync::OnceLock<Arc<majit_metainterp
     })
 }
 
+fn reachable_symbolic_residuals_at(index: usize) -> (&'static [i64], u32) {
+    let start = JITCODE_REACHABLE_SYMBOLIC_OFFSETS.get(index).copied();
+    let end = index
+        .checked_add(1)
+        .and_then(|i| JITCODE_REACHABLE_SYMBOLIC_OFFSETS.get(i))
+        .copied();
+    let values = start
+        .zip(end)
+        .and_then(|(s, e)| JITCODE_REACHABLE_SYMBOLIC_RESIDUALS.get(s as usize..e as usize));
+    let visited = JITCODE_REACHABLE_SYMBOLIC_VISITED.get(index).copied();
+    match (values, visited) {
+        (Some(values), Some(visited)) => (values, visited),
+        _ => panic!("jitcode {index} has no reachable symbolic residual row"),
+    }
+}
+
 fn seeded_reachable_symbolic_residuals(
     index: usize,
 ) -> majit_metainterp::jitcode::ReachableSymbolicResiduals {
-    let (values, visited) = jitcode_index()
-        .reachable_symbolic_residuals_at(index)
-        .unwrap_or_else(|| panic!("jitcode {index} has no reachable symbolic residual row"));
+    let (values, visited) = reachable_symbolic_residuals_at(index);
     // Constants this process rewrote are no longer symbolic in the patched
     // body. The table still names the build-time hashes.
     let targets = values
@@ -862,86 +897,29 @@ fn compute_named_jitcode_index(name: &str) -> Option<usize> {
 ///
 /// `None` when the pipeline holds no such graph, so a caller can decline
 /// rather than assume the helper was compiled.
+fn pathed_jitcode_table(spec: GraphSpecialization) -> &'static [(&'static str, u32)] {
+    match spec {
+        GraphSpecialization::Regular => PATHED_JITCODE_REGULAR,
+        GraphSpecialization::AccessDirect => PATHED_JITCODE_ACCESS_DIRECT,
+    }
+}
+
+fn lookup_pathed_jitcode_index(table: &[(&str, u32)], canonical_path: &str) -> Option<usize> {
+    table
+        .binary_search_by(|&(key, _)| key.cmp(canonical_path))
+        .ok()
+        .map(|i| table[i].1 as usize)
+}
+
 pub(crate) fn compute_pathed_jitcode_index(canonical_path: &str) -> Option<usize> {
     if canonical_path.is_empty() {
         return None;
     }
-    PATHED_JITCODE_INDEX.regular.get(canonical_path).copied()
+    lookup_pathed_jitcode_index(
+        pathed_jitcode_table(GraphSpecialization::Regular),
+        canonical_path,
+    )
 }
-
-/// Reverse map of frozen `JitCodeIndex.paths` plus `alias_groups`, one
-/// `IndexMap` per `GraphSpecialization`. Keys are `CallPath::canonical_key()`.
-struct PathedJitcodeIndex {
-    regular: indexmap::IndexMap<String, usize>,
-    /// Split from `regular` the way `FunctionDesc._cache[key]` splits
-    /// `(AccessDirect, None)` from every other key. Production `pathed_*`
-    /// lookups read `regular`; this map keeps the AccessDirect copy of
-    /// `owner::f` from colliding with a Regular last segment of the same
-    /// spelling.
-    access_directly: indexmap::IndexMap<String, usize>,
-}
-
-fn insert_pathed_path(index: &mut PathedJitcodeIndex, path: &CallPath, jitcode_index: usize) {
-    let map = match path.specialization {
-        GraphSpecialization::Regular => &mut index.regular,
-        GraphSpecialization::AccessDirect => &mut index.access_directly,
-    };
-    match map.entry(path.canonical_key()) {
-        indexmap::map::Entry::Vacant(slot) => {
-            slot.insert(jitcode_index);
-        }
-        indexmap::map::Entry::Occupied(existing) => {
-            // Same graph, another GraphStore spelling (`get_jitcode` keys
-            // by graph object). A second JitCode under one path is the
-            // broken `CallControl.jitcodes` invariant.
-            if *existing.get() != jitcode_index {
-                panic!(
-                    "pyre-jit-trace: build-time pipeline has more than one jitcode \
-                     under path `{}`; CallControl.jitcodes keys each graph once",
-                    path.display_name()
-                );
-            }
-        }
-    }
-}
-
-fn build_pathed_jitcode_index(
-    paths: &[Option<CallPath>],
-    alias_groups: &[Vec<CallPath>],
-) -> PathedJitcodeIndex {
-    let mut index = PathedJitcodeIndex {
-        regular: indexmap::IndexMap::with_capacity(paths.len()),
-        access_directly: indexmap::IndexMap::with_capacity(paths.len()),
-    };
-    for (jitcode_index, path) in paths.iter().enumerate() {
-        if let Some(path) = path {
-            insert_pathed_path(&mut index, path, jitcode_index);
-        }
-        if let Some(aliases) = alias_groups.get(jitcode_index) {
-            for alias in aliases {
-                insert_pathed_path(&mut index, alias, jitcode_index);
-            }
-        }
-    }
-    index
-}
-
-/// Process-wide reverse lookup of `CallControl.jitcodes`.
-///
-/// RPython keeps one dict on `CallControl` (`call.py get_jitcode`);
-/// `description.py FunctionDesc.cachedgraph` splits the same segments under
-/// different specialization keys. Frozen `jitcode_index().paths` is the
-/// canonical harvest DISPLAY key, allocation-aligned with `ALL_JITCODES`.
-/// `alias_groups` are the other GraphStore spellings of that same graph so
-/// a host-published identity path still finds the one JitCode. This map is
-/// the reverse lookup, built once, shared by every thread. `None` paths are
-/// omitted: those jitcodes were minted without a graph key. Two different
-/// jitcodes under one path in one specialization map is a broken `IndexMap`
-/// invariant.
-static PATHED_JITCODE_INDEX: LazyLock<PathedJitcodeIndex> = LazyLock::new(|| {
-    let index = jitcode_index();
-    build_pathed_jitcode_index(&index.paths, &index.alias_groups)
-});
 
 /// The JitCode allocated under `canonical_path`, or `None` when the build-time
 /// pipeline does not contain that graph. See [`compute_pathed_jitcode_index`].
@@ -951,7 +929,7 @@ pub(crate) fn pathed_jitcode(canonical_path: &str) -> Option<Arc<JitCode>> {
 
 /// [`pathed_jitcode`] for a descent's fixed target.  The descents this
 /// serves are rows of a table (`specialize.rs UnaryDescent`); the path
-/// is a literal and [`PATHED_JITCODE_INDEX`] is the process-wide dict.
+/// is a literal and `PATHED_JITCODE_REGULAR` is the process-wide dict.
 pub(crate) fn pathed_jitcode_cached(canonical_path: &str) -> Option<Arc<JitCode>> {
     pathed_jitcode(canonical_path)
 }
@@ -5739,20 +5717,72 @@ mod tests {
     }
 
     #[test]
+    fn pathed_tables_match_frozen_paths_and_aliases() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        let index = jitcode_index();
+        assert_eq!(JITCODE_ARCHIVE_OFFSETS, index.offsets.as_slice());
+        assert_eq!(
+            JITCODE_REACHABLE_SYMBOLIC_RESIDUALS,
+            index.reachable_symbolic_residuals.as_slice()
+        );
+        assert_eq!(
+            JITCODE_REACHABLE_SYMBOLIC_OFFSETS,
+            index.reachable_symbolic_offsets.as_slice()
+        );
+        assert_eq!(
+            JITCODE_REACHABLE_SYMBOLIC_VISITED,
+            index.reachable_symbolic_visited.as_slice()
+        );
+        for (i, path) in index.paths.iter().enumerate() {
+            if let Some(path) = path {
+                assert_eq!(
+                    lookup_pathed_jitcode_index(
+                        pathed_jitcode_table(path.specialization),
+                        &path.canonical_key()
+                    ),
+                    Some(i),
+                    "{}",
+                    path.display_name()
+                );
+            }
+            if let Some(aliases) = index.alias_groups.get(i) {
+                for alias in aliases {
+                    assert_eq!(
+                        lookup_pathed_jitcode_index(
+                            pathed_jitcode_table(alias.specialization),
+                            &alias.canonical_key()
+                        ),
+                        Some(i),
+                        "{}",
+                        alias.display_name()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn pathed_index_resolves_graphstore_aliases_to_one_jitcode() {
         let _test_gil = crate::TestGilGuard::acquire();
-        let harvest = CallPath::from_segments(["mod", "f"]);
-        let identity = CallPath::from_segments(["crate", "mod", "f"]);
-        let index = build_pathed_jitcode_index(&[Some(harvest.clone())], &[vec![identity.clone()]]);
-        assert_eq!(
-            index.regular.get(&harvest.canonical_key()).copied(),
-            Some(0)
-        );
-        assert_eq!(
-            index.regular.get(&identity.canonical_key()).copied(),
-            Some(0)
-        );
-        assert_eq!(index.regular.len(), 2);
+        let index = jitcode_index();
+        let (i, harvest, alias) = index
+            .paths
+            .iter()
+            .enumerate()
+            .find_map(|(i, path)| {
+                let harvest = path.as_ref()?;
+                if harvest.specialization != GraphSpecialization::Regular {
+                    return None;
+                }
+                let alias = index.alias_groups.get(i)?.iter().find(|alias| {
+                    alias.specialization == GraphSpecialization::Regular
+                        && alias.canonical_key() != harvest.canonical_key()
+                })?;
+                Some((i, harvest.canonical_key(), alias.canonical_key()))
+            })
+            .expect("at least one Regular graph with a distinct GraphStore alias");
+        assert_eq!(compute_pathed_jitcode_index(&harvest), Some(i));
+        assert_eq!(compute_pathed_jitcode_index(&alias), Some(i));
     }
 
     #[test]
@@ -6088,32 +6118,28 @@ mod tests {
     }
 
     #[test]
-    fn pathed_index_keeps_a_regular_access_direct_suffix_name_apart_from_the_access_direct_copy() {
-        let _test_gil = crate::TestGilGuard::acquire();
-        let regular_suffix = CallPath::from_segments(["owner", "f__AccessDirect_None"]);
-        let mut access_direct = CallPath::from_segments(["owner", "f"]);
-        access_direct.specialization = GraphSpecialization::AccessDirect;
-        let regular = CallPath::from_segments(["owner", "f"]);
-        let index = build_pathed_jitcode_index(
-            &[
-                Some(regular_suffix),
-                Some(access_direct),
-                None,
-                Some(regular),
-            ],
-            &[],
-        );
-        assert_eq!(index.regular.get("owner::f__AccessDirect_None"), Some(&0));
-        assert_eq!(index.regular.get("owner::f"), Some(&3));
-        assert_eq!(index.access_directly.get("owner::f"), Some(&1));
+    fn pathed_tables_are_sorted_with_unique_keys() {
+        for table in [PATHED_JITCODE_REGULAR, PATHED_JITCODE_ACCESS_DIRECT] {
+            for pair in table.windows(2) {
+                assert!(pair[0].0 < pair[1].0, "{} vs {}", pair[0].0, pair[1].0);
+            }
+        }
     }
 
     #[test]
-    #[should_panic(expected = "more than one jitcode")]
-    fn pathed_index_panics_on_duplicate_regular_path() {
+    fn pathed_index_keeps_a_regular_access_direct_suffix_name_apart_from_the_access_direct_copy() {
         let _test_gil = crate::TestGilGuard::acquire();
-        let path = CallPath::from_segments(["owner", "f"]);
-        let _ = build_pathed_jitcode_index(&[Some(path.clone()), Some(path)], &[]);
+        assert!(!PATHED_JITCODE_ACCESS_DIRECT.is_empty());
+        for &(key, access_i) in PATHED_JITCODE_ACCESS_DIRECT {
+            if let Some(regular_i) = lookup_pathed_jitcode_index(PATHED_JITCODE_REGULAR, key) {
+                assert_ne!(regular_i, access_i as usize, "{key}");
+                assert_eq!(compute_pathed_jitcode_index(key), Some(regular_i));
+            }
+            let suffix = format!("{key}{}", majit_jitcode::parse::ACCESS_DIRECT_ALT_SUFFIX);
+            if let Some(suffix_i) = lookup_pathed_jitcode_index(PATHED_JITCODE_REGULAR, &suffix) {
+                assert_ne!(suffix_i, access_i as usize, "{suffix}");
+            }
+        }
     }
 
     #[test]
