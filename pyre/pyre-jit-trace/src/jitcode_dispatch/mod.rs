@@ -12834,21 +12834,6 @@ fn walker_flush_guard_not_invalidated<Sym: WalkSym>(
     })
 }
 
-/// Record `int_eq(raw, const k)` and stamp its already-known concrete
-/// truth.  Used to build the div/mod precondition guards walker-native.
-fn walker_int_eq_const<Sym: WalkSym>(
-    ctx: &mut WalkContext<'_, '_, Sym>,
-    raw: OpRef,
-    k: i64,
-    concrete_truth: i64,
-) -> OpRef {
-    let k_const = ctx.trace_ctx.const_int(k);
-    let r = ctx.trace_ctx.record_op(OpCode::IntEq, &[raw, k_const]);
-    ctx.trace_ctx
-        .set_opref_concrete(r, majit_ir::Value::Int(concrete_truth));
-    r
-}
-
 /// Record a float comparison with its already-known concrete truth, then
 /// pin the observed direction with `GuardTrue`/`GuardFalse` (walker
 /// snapshot at `op_pc`).
