@@ -1698,6 +1698,23 @@ impl DeadFrame {
             DeadFrame::JitFrame(_) | DeadFrame::LibcJitFrame(_) => None,
         }
     }
+
+    /// Consume this deadframe. The `JitFrame` arm is the owner-root pop
+    /// (`shadowstack.py pop_stack`) and is meant to inline at
+    /// `warmstate.py execute_assembler`; `LibcJitFrame` and `Boxed` are cold.
+    #[inline(always)]
+    pub fn drop_inlined(self) {
+        match self {
+            DeadFrame::JitFrame(_jf) => {}
+            other => drop_deadframe_cold(other),
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn drop_deadframe_cold(frame: DeadFrame) {
+    drop(frame);
 }
 
 /// `compile.py` `make_and_attach_done_descrs` + `pyjitpl.py`
