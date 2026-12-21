@@ -10502,9 +10502,8 @@ pub(crate) fn try_walker_orthodox_binary_op<Sym: WalkSym>(
     {
         return Ok(None);
     }
-    // A binop-rewind inline refuses `w_int_gc_alloc`. Exact int `+` in that
-    // region descends `_int_add` (`malloc_typed_managed`) instead of
-    // `binary_value_from_tag`.
+    // Exact int `+` under binop-rewind descends `_int_add`
+    // (`malloc_typed_managed`) instead of `binary_value_from_tag`.
     if all_int && matches!(plain, B::Add) && ctx.session.borrow().binop_rewind_depth > 0 {
         return try_walker_rewind_int_add(ctx, op_pc, &operands, dst, dst_bank);
     }

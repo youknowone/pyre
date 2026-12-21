@@ -16195,6 +16195,52 @@ fn int_truediv_and_newfloat_jitcodes_are_the_pypy_leaf() {
 }
 
 #[test]
+fn int_and_float_constructors_lower_to_new_with_vtable() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    // `intobject.py wrapint` / `floatobject.py newfloat`: both heap arms
+    // are `malloc_typed*` clusters `fuse_boxing_alloc` rewrites to
+    // `new_with_vtable` + payload `setfield_gc`.
+    for (path, payload) in [
+        ("pyre_object::intobject::w_int_new", "setfield_gc_i"),
+        ("pyre_object::floatobject::w_float_new", "setfield_gc_f"),
+    ] {
+        let jc = crate::jitcode_runtime::pathed_jitcode(path)
+            .or_else(|| crate::jitcode_runtime::named_jitcode(path.rsplit("::").next().unwrap()))
+            .unwrap_or_else(|| panic!("{path} must be a discovered jitcode"));
+        let ops: Vec<&str> = crate::jitcode_runtime::decoded_ops(&jc.code)
+            .map(|op| op.opname)
+            .collect();
+        eprintln!("{path} {} ops: {ops:?}", ops.len());
+        assert!(
+            ops.iter().any(|op| *op == "new_with_vtable"),
+            "{path} must lower to new_with_vtable; ops={ops:?}"
+        );
+        assert!(
+            ops.iter().any(|op| *op == payload),
+            "{path} must store the payload via {payload}; ops={ops:?}"
+        );
+        let relocs = jitcode_fnaddr_paths(&jc);
+        let calls = jitcode_named_calls(&jc.code);
+        eprintln!("{path} residual fnaddrs: {relocs:?}");
+        eprintln!("{path} named calls: {calls:?}");
+        let forbidden = ["w_int_gc_alloc", "w_float_gc_alloc", "malloc_typed_managed"];
+        assert!(
+            !relocs
+                .iter()
+                .any(|p| forbidden.iter().any(|name| p.contains(name))),
+            "{path} must not residualise the allocator; relocs={relocs:?}"
+        );
+        assert!(
+            !calls.iter().any(|(op, name)| {
+                (op.contains("residual") || op.contains("call"))
+                    && forbidden.iter().any(|f| name.contains(f) || op.contains(f))
+            }),
+            "{path} must not residualise the allocator; calls={calls:?}"
+        );
+    }
+}
+
+#[test]
 fn newdict_is_the_pypy_empty_dict_leaf() {
     // `dictmultiobject.py allocate_and_init_instance` empty-dict arm /
     // `pyopcode.py BUILD_MAP` itemcount 0 is `space.newdict()`.  Own graph
