@@ -11479,6 +11479,42 @@ fn new_with_vtable_stamps_its_allocation_onto_the_recorded_op() {
     alloc_result_is_stamped_onto_its_recorded_op("new_with_vtable/d>r", OpCode::NewWithVtable);
 }
 
+/// `bh_new_with_vtable` returning 0 is a refused allocation. Upstream
+/// `pyjitpl.py execute_and_record` is interrupted by MemoryError from
+/// `transform.py _ll_malloc_fixedsize` before `_record_helper`, so the
+/// walker must abort before recording `NEW_WITH_VTABLE`.
+#[test]
+fn new_with_vtable_refused_allocation_aborts_before_recording() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    let nwv_byte = *insns_opname_to_byte()
+        .get("new_with_vtable/d>r")
+        .expect("`new_with_vtable/d>r` must be in the runtime instruction table");
+    let live_byte = *insns_opname_to_byte()
+        .get("live/")
+        .expect("live must be in the runtime instruction table");
+    let code = [nwv_byte, 0, 0, 0, live_byte, 0, 0];
+    let descr_pool = vec![crate::descr::w_int_size_descr()];
+    let cpu = AllocTestCpu { block: 0 };
+    let mut tc = TraceCtx::for_test_types(&[]);
+    tc.set_cpu(Some(&cpu));
+    let mut regs_r = [OpRef::NONE];
+    let mut concrete_r = [ConcreteValue::Null];
+    let err = run_hint_step_with_descrs(
+        &code,
+        &mut tc,
+        &mut regs_r,
+        &mut concrete_r,
+        &mut [],
+        &descr_pool,
+    )
+    .expect_err("a refused allocation must abort before recording");
+    assert_eq!(err, DispatchError::NewAllocationFailed { pc: 0 });
+    assert!(
+        tc.ops().iter().all(|op| op.opcode != OpCode::NewWithVtable),
+        "a refused allocation must not record NEW_WITH_VTABLE"
+    );
+}
+
 /// Step one record-only opcode (the heapcache hints, the raw-memory pair)
 /// over caller-supplied banks.
 fn run_hint_step(
@@ -16223,7 +16259,7 @@ fn int_and_float_constructors_lower_to_new_with_vtable() {
         let calls = jitcode_named_calls(&jc.code);
         eprintln!("{path} residual fnaddrs: {relocs:?}");
         eprintln!("{path} named calls: {calls:?}");
-        let forbidden = ["w_int_gc_alloc", "w_float_gc_alloc", "malloc_typed_managed"];
+        let forbidden = ["w_int_gc_alloc", "w_float_gc_alloc", "malloc_typed"];
         assert!(
             !relocs
                 .iter()

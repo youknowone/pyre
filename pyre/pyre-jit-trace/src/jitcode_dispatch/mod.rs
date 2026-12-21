@@ -222,7 +222,7 @@ impl<T: AsRef<[DescrRef]> + ?Sized> DescrRefTable for T {
         self.as_ref().len()
     }
 }
-use majit_metainterp::{TraceCtx, VableArrayStore, default_effect_info};
+use majit_metainterp::{NewAllocationFailed, TraceCtx, VableArrayStore, default_effect_info};
 
 // jitcode_dispatch submodules (extracted from this file). Their `pub`
 // items are re-exported so `crate::jitcode_dispatch::` paths stay stable.
@@ -3334,6 +3334,15 @@ pub enum DispatchError {
     /// invalid header. This error deliberately keeps legacy entry replay;
     /// blackhole resume at this opcode would use the same descriptor fallback.
     UnregisteredNewGcType { pc: usize, type_id: u64 },
+    /// A `new` / `new_with_vtable` backend allocation returned a null
+    /// pointer: the collector refused the allocation. Upstream
+    /// (`pyjitpl.py` `execute_and_record`, `transform.py`
+    /// `_ll_malloc_fixedsize`) raises before `_record_helper` and before
+    /// `heapcache.new`. The walker must stop before recording a fresh
+    /// object with no real allocation behind it. Same blackhole posture
+    /// as [`Self::UnregisteredNewGcType`]: this error keeps legacy entry
+    /// replay.
+    NewAllocationFailed { pc: usize },
     /// The LIST_APPEND opcode's void `jit_list_append` residual
     /// (`ListAppendValue`) reached the authoritative full-body walker but the
     /// orthodox `w_list_append` fold declined (the list needs a resize, or the
@@ -3678,6 +3687,7 @@ impl DispatchError {
             Self::FieldDescrMissingParentDescr { .. } => "FieldDescrMissingParentDescr",
             Self::OrthodoxSubWalkTraceUnsupported { .. } => "OrthodoxSubWalkTraceUnsupported",
             Self::UnregisteredNewGcType { .. } => "UnregisteredNewGcType",
+            Self::NewAllocationFailed { .. } => "NewAllocationFailed",
             Self::UnfoldableListAppendResidualUnsupported { .. } => {
                 "UnfoldableListAppendResidualUnsupported"
             }
@@ -3747,6 +3757,7 @@ impl DispatchError {
             | Self::FieldDescrMissingParentDescr { pc, .. }
             | Self::OrthodoxSubWalkTraceUnsupported { pc, .. }
             | Self::UnregisteredNewGcType { pc, .. }
+            | Self::NewAllocationFailed { pc, .. }
             | Self::UnfoldableListAppendResidualUnsupported { pc, .. }
             | Self::InplaceContainerMutationUnsupported { pc, .. }
             | Self::ExcEdgeNoInFrameCatch { pc, .. }
@@ -17172,7 +17183,12 @@ fn handle<Sym: WalkSym>(
                         .map_or(0, |size| size.type_id() as u64),
                 });
             }
-            let concrete = ctx.trace_ctx.execute_new_allocation(&descr, false);
+            let concrete = match ctx.trace_ctx.execute_new_allocation(&descr, false) {
+                Ok(v) => v,
+                Err(NewAllocationFailed) => {
+                    return Err(DispatchError::NewAllocationFailed { pc: op.pc });
+                }
+            };
             // pyjitpl.py `execute_new` → `execute_and_record(rop.NEW, typedescr)`.
             // `_record_helper` pins the allocation across the Trace-pool
             // append (`opencoder.py Trace._ops`) and stamps the forwarded
@@ -17211,7 +17227,12 @@ fn handle<Sym: WalkSym>(
                         .map_or(0, |size| size.type_id() as u64),
                 });
             }
-            let concrete = ctx.trace_ctx.execute_new_allocation(&descr, true);
+            let concrete = match ctx.trace_ctx.execute_new_allocation(&descr, true) {
+                Ok(v) => v,
+                Err(NewAllocationFailed) => {
+                    return Err(DispatchError::NewAllocationFailed { pc: op.pc });
+                }
+            };
             let alloc_pin = match concrete {
                 Some(Value::Ref(r)) if r.0 != 0 && majit_gc::gc_owns_object(r.0) => {
                     Some(majit_gc::shadow_stack::OwnerRootGuard::new(r))
