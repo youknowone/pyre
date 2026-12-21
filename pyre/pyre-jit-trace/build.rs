@@ -196,6 +196,11 @@ fn emit_llbc_extraction_placeholders() {
         .unwrap();
     }
     std::fs::write(
+        format!("{out_dir}/fnaddr_bindings.rs"),
+        "static BUILD_TIME_FNADDR_BINDINGS: &[(&str, i64)] = &[];\n",
+    )
+    .unwrap();
+    std::fs::write(
         format!("{out_dir}/symbolic_fnaddr_paths.bin"),
         bincode::serialize(&Vec::<(i64, String)>::new()).unwrap(),
     )
