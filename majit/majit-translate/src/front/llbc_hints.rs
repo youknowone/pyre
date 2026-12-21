@@ -1590,7 +1590,8 @@ fn pick_hint_key_decl<'a>(a: &'a FunDecl, b: &'a FunDecl) -> &'a FunDecl {
 /// Whether `fd` carries a harvested hint in `set`.
 ///
 /// Membership is the owner-qualified key and, when that `name_path` is
-/// unique in its LLBC, the `name_path` itself.
+/// unique in its LLBC, the `name_path` itself. A non-local declaration also
+/// matches its crate-qualified path (`funcptr_marker_call_path_key`).
 pub(crate) fn fun_decl_has_harvested_hint(
     llbc: &Llbc,
     fd: &FunDecl,
@@ -1605,6 +1606,7 @@ pub(crate) fn fun_decl_has_harvested_hint(
         }
     }
     set.contains(fd.item_meta.name_path_stripped())
+        || (!fd.item_meta.is_local && set.contains(fd.item_meta.name_path_str()))
 }
 
 fn harvest_marker_fn_keys(
