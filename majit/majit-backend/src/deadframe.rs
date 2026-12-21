@@ -604,17 +604,13 @@ impl std::fmt::Debug for ExitDescr {
 }
 
 /// The deadframe of a backend whose frames are jitframes.
+///
+/// `llmodel.py execute_token` returns the jitframe GCREF; `llmodel.py
+/// get_latest_descr` loads `deadframe.jf_descr`. The wrapper holds the
+/// root (and an off-GC owner) only — not a copy of that descr.
 pub struct JitFrameDeadFrame {
     /// The JitFrame this deadframe reads through.
     jf_root: JitFrameRoot,
-    /// The fail descriptor for this exit.  Stored as `DescrRef`
-    /// (`Arc<dyn Descr>`) so the deadframe carries the same Arc identity
-    /// the metainterp stamps onto `op.descr` — matching `frame.jf_descr =
-    /// descr` (llmodel.py force) line-by-line.
-    pub fail_descr: ExitDescr,
-    /// Original attached `jf_descr` identity for finish exits emitted by
-    /// the metainterp (`DoneWithThisFrame*` / `ExitFrameWithExceptionDescrRef`).
-    pub latest_descr: Option<DescrRef>,
     /// Keeps the frame memory alive for non-GC allocations, and decides where
     /// it goes when this deadframe dies. See [`FrameHeapOwner`].
     _heap_owner: Option<FrameHeapOwner>,
@@ -628,12 +624,7 @@ impl JitFrameDeadFrame {
     /// precisely because the descr had no `JITFRAME` type id to allocate it
     /// from the nursery under, and a frame allocated from the nursery is
     /// always handed `None`.
-    pub fn new(
-        jf_gcref: GcRef,
-        fail_descr: ExitDescr,
-        latest_descr: Option<DescrRef>,
-        heap_owner: Option<FrameHeapOwner>,
-    ) -> Self {
+    pub fn new(jf_gcref: GcRef, heap_owner: Option<FrameHeapOwner>) -> Self {
         let jf_root = if heap_owner.is_some() {
             JitFrameRoot::Unrooted(jf_gcref)
         } else {
@@ -641,23 +632,15 @@ impl JitFrameDeadFrame {
         };
         JitFrameDeadFrame {
             jf_root,
-            fail_descr,
-            latest_descr,
             _heap_owner: heap_owner,
         }
     }
 
     /// Take over an already-live translated local for the returned jitframe.
     /// The caller must not retain another root owner for the same local.
-    pub fn from_shadow_root(
-        jf_root: ShadowRoot,
-        fail_descr: ExitDescr,
-        latest_descr: Option<DescrRef>,
-    ) -> Self {
+    pub fn from_shadow_root(jf_root: ShadowRoot) -> Self {
         JitFrameDeadFrame {
             jf_root: JitFrameRoot::Slot(jf_root),
-            fail_descr,
-            latest_descr,
             _heap_owner: None,
         }
     }
@@ -667,17 +650,41 @@ impl JitFrameDeadFrame {
     /// `llmodel.py force` casts the resolved frame to a GCREF and
     /// returns it: the forced frame IS the deadframe, whether it is still
     /// executing or has returned through GUARD_NOT_FORCED_2 / FINISH.
-    pub fn borrowing(
-        jf_gcref: GcRef,
-        fail_descr: ExitDescr,
-        latest_descr: Option<DescrRef>,
-    ) -> Self {
+    pub fn borrowing(jf_gcref: GcRef) -> Self {
         JitFrameDeadFrame {
             jf_root: JitFrameRoot::Slot(ShadowRoot::new(jf_gcref)),
-            fail_descr,
-            latest_descr,
             _heap_owner: None,
         }
+    }
+
+    /// `jf_descr` of the current jitframe address.
+    ///
+    /// Re-read [`Self::jf_gcref`] first so a GC move between exit and this
+    /// load is visible (`llmodel.py get_latest_descr`).
+    #[inline]
+    fn latest_descr_word(&self) -> usize {
+        let ptr = self.jf_gcref().0 as *const JitFrame;
+        unsafe { crate::llmodel::get_latest_descr(ptr) }
+    }
+
+    /// Borrowed FailDescr from the immortal `FailDescrCell` `jf_descr` names.
+    ///
+    /// `ExitDescr::from_cell` / `FailDescrCell::from_thin_ptr`. The cell is
+    /// immortal (`GC_IMMORTAL_LEAF_HEADER`) or kept by the loop's
+    /// `asmmemmgr_gcreftracers`; the borrow is tied to `&self`.
+    #[inline]
+    pub fn latest_fail_descr(&self) -> &dyn crate::FailDescr {
+        let cell: &majit_ir::FailDescrCell =
+            unsafe { majit_ir::FailDescrCell::from_thin_ptr(self.latest_descr_word()) };
+        cell.descr
+            .as_fail_descr()
+            .expect("a compiled exit's descr always implements FailDescr")
+    }
+
+    /// The `DescrRef` sitting in that cell (`recover_fail_descr_cell`).
+    #[inline]
+    pub fn latest_fail_descr_arc(&self) -> DescrRef {
+        unsafe { majit_ir::recover_fail_descr_cell(self.latest_descr_word()) }
     }
 
     /// The frame's CURRENT address, re-read through the root slot.
@@ -715,7 +722,7 @@ impl JitFrameDeadFrame {
     /// [`crate::libc_deadframe::LibcJitFrameDeadFrame`].
     #[inline]
     fn slot_of(&self, index: usize) -> Option<usize> {
-        let descr = self.fail_descr.as_fail_descr();
+        let descr = self.latest_fail_descr();
         let locs = descr.rd_locs();
         if let Some(&pos) = locs.get(index) {
             (pos != 0xFFFF).then_some(pos as usize)
@@ -791,10 +798,6 @@ mod tests {
     use majit_ir::Type;
     use std::sync::Arc;
 
-    fn a_descr() -> DescrRef {
-        Arc::new(majit_ir::descr::SimpleSizeDescr::new(0, 8, 0))
-    }
-
     /// `llmodel.py` returns the JITFRAME itself as the deadframe. Dropping the
     /// host wrapper must not mutate its gcmap: a virtualizable token can keep
     /// that same frame alive and force it later, after the wrapper is gone.
@@ -805,11 +808,7 @@ mod tests {
         let sentinel = 0x1234usize as *const u8;
 
         unsafe { (*frame).jf_gcmap = sentinel };
-        drop(JitFrameDeadFrame::borrowing(
-            GcRef(frame as usize),
-            ExitDescr::owned(a_descr()),
-            None,
-        ));
+        drop(JitFrameDeadFrame::borrowing(GcRef(frame as usize)));
         assert_eq!(
             unsafe { (*frame).jf_gcmap },
             sentinel,
@@ -817,12 +816,7 @@ mod tests {
         );
 
         unsafe { (*frame).jf_gcmap = sentinel };
-        drop(JitFrameDeadFrame::new(
-            GcRef(frame as usize),
-            ExitDescr::owned(a_descr()),
-            None,
-            None,
-        ));
+        drop(JitFrameDeadFrame::new(GcRef(frame as usize), None));
         assert_eq!(
             unsafe { (*frame).jf_gcmap },
             sentinel,
@@ -845,12 +839,10 @@ mod tests {
         let descr = Arc::new(DoneWithThisFrameDescrMulti::new(vec![Type::Int, Type::Int]));
         descr.set_rd_locs(vec![24, 2].into());
         let descr_ref: DescrRef = descr;
-        let deadframe = JitFrameDeadFrame::new(
-            GcRef(frame as usize),
-            ExitDescr::owned(descr_ref),
-            None,
-            None,
-        );
+        unsafe {
+            crate::llmodel::set_latest_descr(frame, majit_ir::descr_instance_ptr(&descr_ref));
+        }
+        let deadframe = JitFrameDeadFrame::new(GcRef(frame as usize), None);
 
         assert_eq!(deadframe.get_int(0), 240);
         assert_eq!(deadframe.get_int(1), 22);
@@ -875,11 +867,7 @@ mod tests {
         let depth0 = majit_gc::shadow_stack::depth();
         let baseline = walked_root_count();
 
-        let deadframe = JitFrameDeadFrame::from_shadow_root(
-            ShadowRoot::new(sentinel),
-            ExitDescr::owned(a_descr()),
-            None,
-        );
+        let deadframe = JitFrameDeadFrame::from_shadow_root(ShadowRoot::new(sentinel));
         assert_eq!(deadframe.jf_gcref(), sentinel);
         assert_eq!(majit_gc::shadow_stack::depth(), depth0 + 1);
         assert_eq!(walked_root_count(), baseline + 1);

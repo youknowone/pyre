@@ -2495,30 +2495,22 @@ fn call_assembler_finish_or_blackhole_deadframe(frame: DeadFrame) -> Option<i64>
     // `frame.pycode`), trace_id, and fail_index from the descr Arc.
     //
     // The blackhole hook recovers its descr via
-    // `Backend::fail_descr_arc_from_addr` → `recover_fail_descr_cell`,
-    // which requires `descr_addr` to be a `FailDescrCell` thin pointer.
-    // The deadframe carries only `DescrRef`, so wrap it in a fresh cell
-    // and bake that cell's address.  The recovery inside the BH call
-    // bumps the strong refcount before returning, so the local cell can
-    // safely drop after BH completes.
-    let (is_finish, fail_descr_arc, frame_ptr) = {
+    // `Backend::fail_descr_arc_from_addr` → `recover_fail_descr_cell`.
+    // `jf_descr` already holds that `FailDescrCell` thin pointer
+    // (`llmodel.py get_latest_descr`).
+    let (is_finish, descr_addr, frame_ptr) = {
         let jf = frame.as_jitframe()?;
-        let fail_descr = jf.fail_descr.to_arc();
-        let fd = as_fd(&fail_descr);
-        let is_finish = fd.is_finish();
         let frame_ptr = jf.jf_gcref().0 as *mut majit_backend::jitframe::JitFrame;
-        (is_finish, fail_descr, frame_ptr)
+        let descr_addr = unsafe { majit_backend::llmodel::get_latest_descr(frame_ptr) };
+        let is_finish = jf.latest_fail_descr().is_finish();
+        (is_finish, descr_addr, frame_ptr)
     };
     if is_finish {
         return finish_result_from_deadframe(&frame).ok();
     }
 
     let blackhole = CALL_ASSEMBLER_BLACKHOLE_FN.get()?;
-    let cell = majit_ir::FailDescrCell::wrap(fail_descr_arc);
-    let descr_addr = majit_ir::FailDescrCell::thin_ptr(&cell);
-    let result = blackhole(descr_addr, frame_ptr);
-    drop(cell);
-    result
+    blackhole(descr_addr, frame_ptr)
 }
 
 fn take_call_assembler_deadframe_from_outputs(outputs: &[i64]) -> DeadFrame {
@@ -2564,35 +2556,21 @@ pub fn force_token_to_dead_frame(force_token: GcRef) -> DeadFrame {
         jf_force_descr != 0,
         "force_token_to_dead_frame: jf_force_descr is null"
     );
-    // `history.py` `AbstractDescr.show(cpu, descr_gcref)`
-    // parity.  `jf_force_descr` carries the per-emission
-    // `FailDescrCell` thin pointer baked at codegen
-    // (`collect_guards`).  Recovery is a pure
-    // `Arc::from_raw` against the cell, with the strong refcount
-    // held by the owning `CompiledLoop::fail_descr_cells` for the
-    // life of the executing JIT code.
-    let fail_descr = unsafe { majit_ir::recover_fail_descr_cell(jf_force_descr as usize) };
-    // `llmodel.py force` returns the resolved frame itself.  The frame
-    // is the one the compiled run is executing in — still on the JF shadow
-    // stack, inside the residual call that armed `jf_force_descr` — so this
-    // deadframe borrows it: the call site pushed `jf_gcmap` before the call and
-    // clears it with `pop_gcmap` on return, and releasing it here would leave
-    // the frame's spilled `Ref` slots untraced for the rest of the call.
-    DeadFrame::JitFrame(JitFrameDeadFrame::borrowing(
-        jf_gcref,
-        ExitDescr::owned(fail_descr),
-        None,
-    ))
+    // `llmodel.py force` writes `jf_descr = jf_force_descr` and returns
+    // the resolved frame itself. The word is the per-emission
+    // `FailDescrCell` thin pointer baked at codegen (`collect_guards`);
+    // readers load it at `get_latest_descr` time. The frame is the one
+    // the compiled run is executing in — still on the JF shadow stack,
+    // inside the residual call that armed `jf_force_descr` — so this
+    // deadframe borrows it: the call site pushed `jf_gcmap` before the
+    // call and clears it with `pop_gcmap` on return, and releasing it
+    // here would leave the frame's spilled `Ref` slots untraced for the
+    // rest of the call.
+    DeadFrame::JitFrame(JitFrameDeadFrame::borrowing(jf_gcref))
 }
 
-fn deadframe_from_jitframe(
-    jf_gcref: GcRef,
-    fail_descr: ExitDescr,
-    heap_owner: Option<FrameHeapOwner>,
-) -> DeadFrame {
-    DeadFrame::JitFrame(JitFrameDeadFrame::new(
-        jf_gcref, fail_descr, None, heap_owner,
-    ))
+fn deadframe_from_jitframe(jf_gcref: GcRef, heap_owner: Option<FrameHeapOwner>) -> DeadFrame {
+    DeadFrame::JitFrame(JitFrameDeadFrame::new(jf_gcref, heap_owner))
 }
 
 /// `compile.py DoneWithThisFrameDescrRef`, and not
@@ -2657,11 +2635,7 @@ fn release_ref_finish_or_deadframe(
             return Ok(word);
         }
     }
-    Err(deadframe_from_jitframe(
-        exec.jf_gcref,
-        fail_descr,
-        exec.heap_owner,
-    ))
+    Err(deadframe_from_jitframe(exec.jf_gcref, exec.heap_owner))
 }
 
 fn expect_deadframe(result: Result<usize, DeadFrame>) -> DeadFrame {
@@ -2736,11 +2710,7 @@ fn handle_compiled_exit(
     // llgraph/runner.py fail_guard → ExecutionFinished (LLDeadFrame).
     // Attached bridges dispatch in-code (`patch_jump_for_descr`);
     // reaching here means the descr has no bridge.
-    CompiledExit::Done(Err(deadframe_from_jitframe(
-        exec.jf_gcref,
-        fail_descr,
-        exec.heap_owner,
-    )))
+    CompiledExit::Done(Err(deadframe_from_jitframe(exec.jf_gcref, exec.heap_owner)))
 }
 
 pub fn set_savedata_ref_on_deadframe(
@@ -2770,23 +2740,22 @@ pub fn get_latest_descr_from_deadframe(frame: &DeadFrame) -> Result<&dyn FailDes
     let jf = frame
         .as_jitframe()
         .ok_or_else(|| BackendError::Unsupported("expected JitFrameDeadFrame".to_string()))?;
-    Ok(jf.fail_descr.as_fail_descr())
+    Ok(jf.latest_fail_descr())
 }
 
 /// Owned-Arc counterpart of [`get_latest_descr_from_deadframe`].
 ///
-/// `cpu.get_latest_descr(deadframe)` (`history.py:125`) returns the
-/// metainterp `AbstractFailDescr` Arc the optimizer stamped onto
-/// `op.descr` (or the cpu-attached singleton for FINISH exits).
-/// `JitFrameDeadFrame.fail_descr` IS that Arc — no wrapper indirection
-/// (no wrapper indirection).
+/// `cpu.get_latest_descr(deadframe)` returns the metainterp
+/// `AbstractFailDescr` Arc the optimizer stamped onto `op.descr` (or
+/// the cpu-attached singleton for FINISH exits). Recovered from
+/// `jf_descr` via `recover_fail_descr_cell`.
 pub fn get_latest_descr_arc_from_deadframe(
     frame: &DeadFrame,
 ) -> Result<Arc<dyn majit_ir::Descr>, BackendError> {
     let jf = frame
         .as_jitframe()
         .ok_or_else(|| BackendError::Unsupported("expected JitFrameDeadFrame".to_string()))?;
-    Ok(jf.fail_descr.to_arc())
+    Ok(jf.latest_fail_descr_arc())
 }
 
 pub fn get_int_from_deadframe(frame: &DeadFrame, index: usize) -> Result<i64, BackendError> {
@@ -2957,7 +2926,7 @@ fn execute_registered_loop_target(target: &RegisteredLoopTarget, inputs: &[i64])
         // jf_guard_exc already written by emit_guard_exit
         // (_build_failure_recovery parity).
 
-        return deadframe_from_jitframe(exec.jf_gcref, fail_descr.clone(), exec.heap_owner);
+        return deadframe_from_jitframe(exec.jf_gcref, exec.heap_owner);
     } // end loop
 }
 
@@ -12047,7 +12016,7 @@ impl CraneliftMut {
             || fail_descr_fd.handle_fail_class() == HandleFailClass::Propagate
         {
             // jf_guard_exc already written by emit_guard_exit.
-            return deadframe_from_jitframe(exec.jf_gcref, fail_descr.clone(), exec.heap_owner);
+            return deadframe_from_jitframe(exec.jf_gcref, exec.heap_owner);
         }
 
         if let Some(next_bridge) = fail_descr_bridge_ref(fail_descr_fd) {
@@ -12065,7 +12034,7 @@ impl CraneliftMut {
         }
 
         // jf_guard_exc already written by emit_guard_exit.
-        deadframe_from_jitframe(exec.jf_gcref, fail_descr.clone(), exec.heap_owner)
+        deadframe_from_jitframe(exec.jf_gcref, exec.heap_owner)
     }
 
     /// `x86/assembler.py _build_failure_recovery(exc)`: one shared Tail
@@ -22684,10 +22653,9 @@ impl majit_backend::Backend for CraneliftBackend {
         if force_token.0 == 0 {
             return None;
         }
-        // `force_token_to_dead_frame` resolves `jf_force_descr` via
-        // `recover_fail_descr_cell` (`history.py:109-114
-        // AbstractDescr.show` = pure cast against the per-emission
-        // `FailDescrCell` baked at codegen).
+        // `llmodel.py force`: write `jf_descr = jf_force_descr` (the
+        // per-emission `FailDescrCell` thin pointer) and return the
+        // frame. Readers load that word at `get_latest_descr` time.
         Some(force_token_to_dead_frame(force_token))
     }
 

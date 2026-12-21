@@ -7276,7 +7276,6 @@ impl majit_backend::Backend for WasmBackend {
                     majit_backend::deadframe::ExitDescr::owned(
                         fail_descr.clone() as majit_ir::DescrRef
                     ),
-                    None,
                 )
             };
             DeadFrame::Boxed(WasmFrameData::from_live_frame(

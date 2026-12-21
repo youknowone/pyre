@@ -13,7 +13,6 @@
 use parking_lot::RwLock;
 use std::sync::OnceLock;
 
-use majit_ir::DescrRef;
 use majit_ir::GcRef;
 
 use crate::deadframe::ExitDescr;
@@ -51,9 +50,6 @@ pub struct LibcJitFrameDeadFrame {
     /// `jf_descr` cast back through [`ExitDescr::from_cell`] /
     /// [`ExitDescr::owned`].
     pub fail_descr: ExitDescr,
-    /// Original `jf_descr` object identity when the exit used an attached
-    /// metainterp descr (`DoneWithThisFrame*` / `ExitFrameWithExceptionDescrRef`).
-    pub latest_descr: Option<DescrRef>,
 }
 
 impl std::fmt::Debug for LibcJitFrameDeadFrame {
@@ -62,10 +58,6 @@ impl std::fmt::Debug for LibcJitFrameDeadFrame {
             .field("num_values", &self.num_slots)
             .field("owns_frame", &self.owned_head.is_some())
             .field("fail_descr", &self.fail_descr.get().repr())
-            .field(
-                "latest_descr",
-                &self.latest_descr.as_ref().map(|descr| descr.repr()),
-            )
             .finish()
     }
 }
@@ -85,7 +77,6 @@ impl LibcJitFrameDeadFrame {
         tip: *mut JitFrame,
         num_slots: usize,
         fail_descr: ExitDescr,
-        latest_descr: Option<DescrRef>,
     ) -> Self {
         // Interior refs are only roots while a collector can run. With none
         // installed, publishing the address is a set nothing walks.
@@ -97,7 +88,6 @@ impl LibcJitFrameDeadFrame {
             owned_head: Some(head),
             num_slots,
             fail_descr,
-            latest_descr,
         }
     }
 
@@ -105,18 +95,12 @@ impl LibcJitFrameDeadFrame {
     ///
     /// # Safety
     /// `frame` must outlive the returned value.
-    pub unsafe fn borrowing(
-        frame: *mut JitFrame,
-        num_slots: usize,
-        fail_descr: ExitDescr,
-        latest_descr: Option<DescrRef>,
-    ) -> Self {
+    pub unsafe fn borrowing(frame: *mut JitFrame, num_slots: usize, fail_descr: ExitDescr) -> Self {
         LibcJitFrameDeadFrame {
             tip: frame,
             owned_head: None,
             num_slots,
             fail_descr,
-            latest_descr,
         }
     }
 
@@ -313,12 +297,7 @@ mod tests {
         // logical-to-physical ordering. The borrowed null owner is therefore
         // safe for the lifetime of the deadframe.
         let frame = unsafe {
-            LibcJitFrameDeadFrame::borrowing(
-                std::ptr::null_mut(),
-                36,
-                ExitDescr::owned(descr),
-                None,
-            )
+            LibcJitFrameDeadFrame::borrowing(std::ptr::null_mut(), 36, ExitDescr::owned(descr))
         };
 
         assert_eq!(frame.slot_of(40), Some(15));
