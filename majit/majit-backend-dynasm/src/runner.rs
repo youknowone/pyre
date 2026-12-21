@@ -2496,6 +2496,13 @@ impl DynasmBackend {
         self.assembler_debug.loop_run_counters_len()
     }
 
+    /// The attached `DoneWithThisFrame*` Arc for `tp`, if present.
+    /// CALL_ASSEMBLER tests stamp this onto the callee FINISH so
+    /// `_call_assembler_check_descr` CMP matches `descr_instance_ptr`.
+    pub fn attached_done_with_this_frame_descr(&self, tp: Type) -> Option<majit_ir::DescrRef> {
+        self.descr_attachments.read().done_with_this_frame_descr(tp)
+    }
+
     /// Test helper: attach synthetic per-cpu `DoneWithThisFrame*` +
     /// `ExitFrameWithExceptionDescrRef` descrs, mirroring the state
     /// `MetaInterpStaticData.attach_descrs_to_cpu(cpu)` leaves the
@@ -2970,7 +2977,10 @@ impl DynasmBackend {
 
     /// `llmodel.py get_latest_descr`: cast `jf_descr` through
     /// `AbstractDescr.show`. The word is a [`majit_ir::FailDescrCell`]
-    /// address for both guard cells and the cpu-attached singletons,
+    /// address (`get_gcref_from_faildescr` / `AbstractDescr.hide`):
+    /// per-emission guard cells, and `descr_instance_ptr` of the FINISH
+    /// op's own descr. Production FINISH descrs are the cpu-attached
+    /// singletons; a non-attached final descr recovers the same way.
     /// `propagate_exception_descr` included: its `handle_fail` reads
     /// `grab_exc_value` off the deadframe (`compile.py`
     /// `PropagateExceptionDescr`).
@@ -5296,6 +5306,15 @@ mod tests {
             .collect();
         let op = Op::new(opcode, &bx);
         op.pos().set(OpRef::op_typed(pos, opcode.result_type()));
+        if opcode == OpCode::Finish {
+            let types: Vec<Type> = args
+                .iter()
+                .filter_map(|a| a.ty())
+                .filter(|t| *t != Type::Void)
+                .collect();
+            op.set_fail_arg_types(types.clone());
+            op.setdescr(majit_ir::descr::make_finish_descr(0, types));
+        }
         OpRc::new(op)
     }
 
@@ -5504,11 +5523,6 @@ mod tests {
     fn compile_loop_records_token_inputarg_types() {
         let arena = CompileArena::new();
         let backend = DynasmBackend::new();
-        // `compile.py make_and_attach_done_descrs` parity:
-        // FINISH emission stamps the cpu-attached singleton Arc into
-        // `compiled.fail_descrs`; without attachment the backend has
-        // nothing to push.  Production reaches this state through
-        // `MetaInterp::new`; backend-only tests must invoke this helper.
         backend.attach_default_test_descrs();
         let inputargs = vec![InputArg::new_ref_rc(0), InputArg::new_int_rc(1)];
         // Match the typed `InputArg{Ref,Int}` boxes registered by the
@@ -7036,6 +7050,11 @@ mod tests {
                 &arena,
             ),
         ];
+        ops.last().unwrap().setdescr(
+            backend
+                .attached_done_with_this_frame_descr(Type::Ref)
+                .expect("raw done-ref uses attached DoneWithThisFrameDescrRef"),
+        );
         let token = JitCellToken::new(1618);
         rebind_trace_arg_boxes(&inputargs, &ops);
         backend.compile_loop(&inputargs, &ops, &token).unwrap();

@@ -1821,6 +1821,20 @@ impl CpuDescrAttachments {
         self.cached_ptrs
     }
 
+    /// The attached `DoneWithThisFrame*` Arc for `tp`, if
+    /// `compile.py make_and_attach_done_descrs` has published it.
+    /// CALL_ASSEMBLER callees stamp this onto FINISH so
+    /// `_call_assembler_check_descr` CMP matches `descr_instance_ptr`
+    /// (`AbstractDescr.hide` / `get_gcref_from_faildescr`).
+    pub fn done_with_this_frame_descr(&self, tp: Type) -> Option<majit_ir::DescrRef> {
+        match tp {
+            Type::Void => self.done_with_this_frame_descr_void.clone(),
+            Type::Int => self.done_with_this_frame_descr_int.clone(),
+            Type::Ref => self.done_with_this_frame_descr_ref.clone(),
+            Type::Float => self.done_with_this_frame_descr_float.clone(),
+        }
+    }
+
     /// Rebuild [`Self::cached_ptrs`] after a slot assignment.
     pub fn recompute_cached_ptrs(&mut self) {
         fn ptr(slot: &Option<majit_ir::DescrRef>) -> usize {

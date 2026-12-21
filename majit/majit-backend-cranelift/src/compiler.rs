@@ -2795,9 +2795,11 @@ pub fn get_latest_descr_from_deadframe(frame: &DeadFrame) -> Result<&dyn FailDes
 /// Owned-Arc counterpart of [`get_latest_descr_from_deadframe`].
 ///
 /// `cpu.get_latest_descr(deadframe)` returns the metainterp
-/// `AbstractFailDescr` Arc the optimizer stamped onto `op.descr` (or
-/// the cpu-attached singleton for FINISH exits). Recovered from
-/// `jf_descr` via `recover_fail_descr_cell`.
+/// `AbstractFailDescr` Arc the optimizer stamped onto `op.descr`.
+/// FINISH bakes `descr_instance_ptr` of that same op descr
+/// (`x86/assembler.py genop_finish` / `get_gcref_from_faildescr` /
+/// `AbstractDescr.hide`). Recovered from `jf_descr` via
+/// `recover_fail_descr_cell`.
 pub fn get_latest_descr_arc_from_deadframe(
     frame: &DeadFrame,
 ) -> Result<Arc<dyn majit_ir::Descr>, BackendError> {
@@ -4835,6 +4837,17 @@ mod longevity_last_usage_tests {
     fn mk_rc(opcode: OpCode, args: &[Operand], pos: u32) -> OpRc {
         let o = Op::new(opcode, args);
         o.pos().set(OpRef::op_typed(pos, opcode.result_type()));
+        if opcode == OpCode::Finish && o.getdescr().is_none() {
+            let types: Vec<Type> = args
+                .iter()
+                .map(|a| a.type_())
+                .filter(|t| *t != Type::Void)
+                .collect();
+            o.setdescr(majit_ir::descr::make_finish_descr(0, types.clone()));
+            if o.get_fail_arg_types().is_none() {
+                o.set_fail_arg_types(types);
+            }
+        }
         OpRc::new(o)
     }
 
@@ -10453,13 +10466,14 @@ fn find_fail_descr_by_identity(
 /// `DescrRef` (`history.py AbstractDescr.show`).
 ///
 /// Guard and FINISH emissions bake a `FailDescrCell` thin pointer.
-/// FINISH uses the cpu-attached singleton cell (`descr_instance_ptr`);
-/// guards use the per-emission cell `collect_guards` wraps. Recovery
-/// is `recover_fail_descr_cell`; the strong count lives on
-/// `CompiledLoop::fail_descr_cells` for guards and on the immortal
-/// cell `descr_instance_ptr` leaked for attached finish descrs.
-/// Attached finish descrs are classified first by
-/// `match_metainterp_finish_descr` in `resolve_exit_descr`.
+/// FINISH uses `descr_instance_ptr` of the op's own descr
+/// (`x86/assembler.py genop_finish` / `get_gcref_from_faildescr` /
+/// `AbstractDescr.hide`); production ops carry the cpu-attached
+/// `DoneWithThisFrame*` / `ExitFrameWithExceptionDescrRef` singletons.
+/// Guards use the per-emission cell `collect_guards` wraps. Recovery
+/// is `recover_fail_descr_cell`. Attached finish descrs are classified
+/// first by `match_metainterp_finish_descr` in `resolve_exit_descr`;
+/// a non-attached final descr falls through to this recovery.
 fn find_fail_descr_by_ptr(descr_ptr: usize) -> Option<DescrRef> {
     if descr_ptr == 0 {
         return None;
@@ -11240,13 +11254,23 @@ impl CraneliftBackend {
         backend
     }
 
+    /// The attached `DoneWithThisFrame*` Arc for `tp`, if present.
+    /// CALL_ASSEMBLER tests stamp this onto the callee FINISH so
+    /// `_call_assembler_check_descr` CMP matches `descr_instance_ptr`.
+    pub fn attached_done_with_this_frame_descr(&self, tp: Type) -> Option<DescrRef> {
+        // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+        unsafe { &*self.inner.get() }
+            .descr_attachments
+            .read()
+            .done_with_this_frame_descr(tp)
+    }
+
     /// Test helper: attach synthetic per-cpu `DoneWithThisFrame*` +
     /// `ExitFrameWithExceptionDescrRef` descrs, mirroring the state
     /// `MetaInterpStaticData.attach_descrs_to_cpu(cpu)` leaves the
-    /// backend in at `finish_setup` (pyjitpl.py).  Production
-    /// code reaches this state through `MetaInterp::new`; backend-
-    /// only unit/integration tests that skip the metainterp call
-    /// this to get a populated cpu before running `compile_loop`.
+    /// backend in at `finish_setup` (pyjitpl.py). Production reaches
+    /// this through `MetaInterp::new`; backend-only tests that skip
+    /// the metainterp call this before `compile_loop`.
     pub fn attach_default_test_descrs(&self) {
         // `compile.py make_and_attach_done_descrs` +
         // `pyjitpl.py` `self.cpu.propagate_exception_descr = exc_descr`
@@ -21027,12 +21051,11 @@ fn collect_guards(
     fail_descr_cells: &mut Vec<Box<majit_ir::FailDescrCell>>,
     guard_infos: &mut Vec<GuardInfo>,
     max_output_slots: &mut usize,
-    attachments: &CpuDescrAttachments,
+    _attachments: &CpuDescrAttachments,
     preserve_descrs: bool,
     homes: &FailArgHomes<'_>,
     finish_arity: usize,
 ) -> Result<(), BackendError> {
-    let attached_descrs = attachments.descr_ptrs();
     let type_index = OpTypeIndex::new(inputargs, ops);
     let (type_overrides, op_def_positions) = build_type_overrides(ops, &type_index);
 
@@ -21262,42 +21285,25 @@ fn collect_guards(
         } else {
             Vec::new()
         };
-        // Descr is now `DescrRef` directly — the metainterp
-        // `Arc<DoneWithThisFrameDescr*>` /
-        // `Arc<ExitFrameWithExceptionDescrRef>` for FINISH, or the
-        // metainterp `Arc<ResumeGuardDescr>` (op.descr or synthesized)
-        // for guards.  No CraneliftFailDescr wrapper between codegen
-        // and the runtime descr identity.  Matches PyPy's single-descr
-        // identity (`history.py:121`: one ResumeGuardDescr per guard,
-        // shared between metainterp and backend).
+        // Descr is now `DescrRef` directly — FINISH uses the op's own
+        // descr (`x86/assembler.py genop_finish` /
+        // `get_gcref_from_faildescr`), production-stamped as the
+        // metainterp `Arc<DoneWithThisFrameDescr*>` /
+        // `Arc<ExitFrameWithExceptionDescrRef>`, or the metainterp
+        // `Arc<ResumeGuardDescr>` (op.descr or synthesized) for guards.
+        // No CraneliftFailDescr wrapper between codegen and the runtime
+        // descr identity. Matches PyPy's single-descr identity
+        // (`history.py AbstractFailDescr`: one ResumeGuardDescr per
+        // guard, shared between metainterp and backend).
         let descr: DescrRef = if is_finish {
-            // FINISH push of the cpu-attached singleton
-            // (`compile.py make_and_attach_done_descrs`). Every FINISH
-            // exit of a given result type resolves to the SAME
-            // `Arc::ptr_eq` identity the metainterp attached.
-            //
-            // `is_exit_frame_with_exception` vs DoneWithThisFrame
-            // routing matches `genop_finish`.
-            let is_exit_exc = descr_arc
-                .as_ref()
-                .and_then(|d| d.as_fail_descr())
-                .map(FailDescr::is_exit_frame_with_exception)
-                .unwrap_or(false);
-            if is_exit_exc {
-                attachments.exit_frame_with_exception_descr_ref.clone()
-            } else {
-                let result_type = fail_arg_types.first().copied().unwrap_or(Type::Void);
-                match result_type {
-                    Type::Void => attachments.done_with_this_frame_descr_void.clone(),
-                    Type::Int => attachments.done_with_this_frame_descr_int.clone(),
-                    Type::Ref => attachments.done_with_this_frame_descr_ref.clone(),
-                    Type::Float => attachments.done_with_this_frame_descr_float.clone(),
-                }
-            }
-            .expect(
-                "FINISH emission requires cpu-attached singleton — \
-                 call `attach_default_test_descrs` or use `MetaInterp::new`",
-            )
+            // x86/assembler.py `genop_finish`: `get_gcref_from_faildescr`
+            // (`AbstractDescr.hide`) of this FINISH op's own descr. The
+            // attached `DoneWithThisFrame*` / `ExitFrameWithExceptionDescrRef`
+            // singletons are the production descrs `pyjitpl.py` stamps onto
+            // the op; a test FINISH may carry a plain final descr.
+            descr_arc
+                .clone()
+                .expect("genop_finish: FINISH always carries a descr (`op.getdescr`)")
         } else {
             // Resolve the metainterp `AbstractFailDescr` Arc directly:
             // PyPy stamps `op.descr` via `store_final_boxes_in_guard`
@@ -21367,33 +21373,18 @@ fn collect_guards(
         //
         // `make_a_counter_per_value` is stamped in `resolve_fail_locs_and_stamp`
         // once `fail_locs` are absolute (`regalloc.py consider_guard_value`).
-        // assembler.py get_gcref_from_faildescr parity: store the
-        // FailDescr Arc data pointer in jf_descr.
-        // FINISH and non-FINISH alike bake a thin pointer identity;
-        // FINISH still routes through `attached_descrs` so multiple
-        // traces share the same pointer for
-        // `_call_assembler_check_descr` (assembler.py) identity.
-        // Non-FINISH guards bake the per-emission `FailDescrCell` thin
-        // ptr: `Arc<dyn Descr>` is fat and
-        // can't round-trip through a `usize` JIT bake, while
+        // x86/assembler.py `get_gcref_from_faildescr` / `AbstractDescr.hide`:
+        // FINISH bakes `descr_instance_ptr` of this op's descr into `jf_descr`.
+        // Guards bake the per-emission `FailDescrCell` thin ptr: `Arc<dyn Descr>`
+        // is fat and can't round-trip through a `usize` JIT bake, while
         // `Arc<FailDescrCell>` is concrete-typed and `Arc::from_raw`
         // recovers identity without a process-global Weak registry.
         let cell = majit_ir::FailDescrCell::wrap(descr.clone());
         let fail_descr_ptr = if is_finish {
-            let ptr = if FailDescr::is_exit_frame_with_exception(as_fd(&descr)) {
-                attached_descrs.exit_frame_with_exception_descr_ref
-            } else {
-                let result_type = as_fd(&descr)
-                    .fail_arg_types()
-                    .first()
-                    .copied()
-                    .unwrap_or(Type::Void);
-                attached_descrs.done_with_this_frame_descr_ptr_for_type(result_type)
-            };
+            let ptr = majit_ir::descr_instance_ptr(&descr);
             assert!(
                 ptr != 0,
-                "FINISH emission requires cpu-attached singleton — \
-                 call `attach_default_test_descrs` or use `MetaInterp::new`"
+                "genop_finish: AbstractDescr.hide produced a null jf_descr word"
             );
             ptr as i64
         } else {
@@ -23534,7 +23525,49 @@ mod tests {
         if opcode.is_guard() && o.getfailargs().is_none() {
             o.setfailargs(vec![].into());
         }
+        stamp_missing_finish_descr(&o);
         OpRc::new(o)
+    }
+
+    /// Backend-only traces that skip the metainterp must still carry
+    /// `op.getdescr` (`x86/assembler.py genop_finish` /
+    /// `get_gcref_from_faildescr`). A missing descr gets a plain
+    /// `SimpleFailDescr::finish` (`runner_test.py` `BasicFinalDescr`).
+    fn stamp_missing_finish_descr(op: &Op) {
+        if op.opcode != OpCode::Finish || op.getdescr().is_some() {
+            return;
+        }
+        let mut types = op.get_fail_arg_types_copy();
+        if types.is_empty() {
+            types = op
+                .args_slice()
+                .iter()
+                .map(|a| a.type_())
+                .filter(|t| *t != Type::Void)
+                .collect();
+        }
+        if op.get_fail_arg_types().is_none() {
+            op.set_fail_arg_types(types.clone());
+        }
+        op.setdescr(majit_ir::descr::make_finish_descr(0, types));
+    }
+
+    /// CALL_ASSEMBLER callee FINISH: the attached
+    /// `DoneWithThisFrameDescrInt` so `_call_assembler_check_descr` CMP
+    /// matches `descr_instance_ptr` (`AbstractDescr.hide`).
+    fn finish_attached_int(
+        backend: &CraneliftBackend,
+        args: &[OpRef],
+        pos: u32,
+        arena: &CompileArena,
+    ) -> majit_ir::OpRc {
+        let op = mk_op(OpCode::Finish, args, pos, arena);
+        op.setdescr(
+            backend
+                .attached_done_with_this_frame_descr(Type::Int)
+                .expect("CALL_ASSEMBLER callee FINISH uses attached DoneWithThisFrameDescrInt"),
+        );
+        op
     }
 
     /// `rewrite.py` `gen_initialize_tid`: `GcStore` of the constant tid at
@@ -23578,6 +23611,7 @@ mod tests {
         finish.pos().set(OpRef::void_op(3));
         finish.set_fail_arg_types(vec![]);
         finish.setfailargs(vec![].into());
+        finish.setdescr(majit_ir::descr::make_finish_descr(0, vec![]));
         let ops = [word, armed, OpRc::new(guard), OpRc::new(finish)];
         let token = JitCellToken::new(trace_id as i64);
         backend
@@ -34959,12 +34993,7 @@ mod tests {
                 1,
                 &arena,
             ),
-            mk_op(
-                OpCode::Finish,
-                &[OpRef::int_op(1)],
-                OpRef::NONE.raw(),
-                &arena,
-            ),
+            finish_attached_int(&backend, &[OpRef::int_op(1)], OpRef::NONE.raw(), &arena),
         ];
 
         let callee_token = Arc::new(JitCellToken::new(1_500_200));
@@ -35024,12 +35053,7 @@ mod tests {
                     1,
                     &arena,
                 ),
-                mk_op(
-                    OpCode::Finish,
-                    &[OpRef::int_op(1)],
-                    OpRef::NONE.raw(),
-                    &arena,
-                ),
+                finish_attached_int(&backend, &[OpRef::int_op(1)], OpRef::NONE.raw(), &arena),
             ]
         };
         let callee_inputargs = vec![InputArg::new_int_rc(0)];
@@ -35119,12 +35143,7 @@ mod tests {
                 1,
                 &arena,
             ),
-            mk_op(
-                OpCode::Finish,
-                &[OpRef::int_op(1)],
-                OpRef::NONE.raw(),
-                &arena,
-            ),
+            finish_attached_int(backend, &[OpRef::int_op(1)], OpRef::NONE.raw(), arena),
         ];
         token.record_target_token(label.clone());
         backend.compile_loop(&inputargs, &ops, token).unwrap();
@@ -37525,7 +37544,9 @@ mod tests {
         let str0 = OpRef::ref_op(0);
         let op = |oc, args: &[OpRef]| {
             let bx: Vec<Operand> = args.iter().map(|a| rb(*a)).collect();
-            OpRc::new(Op::new(oc, &bx))
+            let o = Op::new(oc, &bx);
+            stamp_missing_finish_descr(&o);
+            OpRc::new(o)
         };
         let ops = vec![
             op(OpCode::Newstr, &[OpRef::const_int(3)]),
@@ -37571,7 +37592,9 @@ mod tests {
         let dst = OpRef::ref_op(3);
         let op = |oc, args: &[OpRef]| {
             let bx: Vec<Operand> = args.iter().map(|a| rb(*a)).collect();
-            OpRc::new(Op::new(oc, &bx))
+            let o = Op::new(oc, &bx);
+            stamp_missing_finish_descr(&o);
+            OpRc::new(o)
         };
         let ops = vec![
             op(OpCode::Newstr, &[OpRef::const_int(2)]),
@@ -37621,7 +37644,9 @@ mod tests {
         let buf = OpRef::ref_op(0);
         let op = |oc, args: &[OpRef]| {
             let bx: Vec<Operand> = args.iter().map(|a| rb(*a)).collect();
-            OpRc::new(Op::new(oc, &bx))
+            let o = Op::new(oc, &bx);
+            stamp_missing_finish_descr(&o);
+            OpRc::new(o)
         };
         let ops = vec![
             op(OpCode::Newunicode, &[OpRef::const_int(1)]),
@@ -37653,7 +37678,9 @@ mod tests {
         let inputargs = vec![InputArg::new_ref_rc(0)];
         let op = |oc, args: &[OpRef]| {
             let bx: Vec<Operand> = args.iter().map(|a| rb(*a)).collect();
-            OpRc::new(Op::new(oc, &bx))
+            let o = Op::new(oc, &bx);
+            stamp_missing_finish_descr(&o);
+            OpRc::new(o)
         };
         let ops = vec![
             op(OpCode::Label, &[OpRef::input_arg_ref(0)]),
@@ -37699,7 +37726,9 @@ mod tests {
         let inputargs = vec![InputArg::new_ref_rc(0)];
         let op = |oc, args: &[OpRef]| {
             let bx: Vec<Operand> = args.iter().map(|a| rb(*a)).collect();
-            OpRc::new(Op::new(oc, &bx))
+            let o = Op::new(oc, &bx);
+            stamp_missing_finish_descr(&o);
+            OpRc::new(o)
         };
         let ops = vec![
             op(OpCode::Label, &[OpRef::input_arg_ref(0)]),

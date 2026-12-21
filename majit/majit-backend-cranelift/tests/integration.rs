@@ -58,6 +58,12 @@ fn make_descr(_index: u32) -> DescrRef {
     majit_backend::make_resume_guard_descr_typed(Vec::new())
 }
 
+/// Plain final descr (`SimpleFailDescr::finish`). `x86/assembler.py
+/// genop_finish` bakes `get_gcref_from_faildescr` of this op descr.
+fn make_finish() -> DescrRef {
+    majit_ir::descr::make_finish_descr(0, Vec::new())
+}
+
 fn latest_matches(
     backend: &CraneliftBackend,
     frame: &majit_backend::DeadFrame,
@@ -151,12 +157,11 @@ fn test_simple_arithmetic() {
 
     let const_one = OpRef::const_int(1);
     let result = rec.record_op(OpCode::IntAdd, &[i0, const_one]);
-    rec.finish(&[result], make_descr(0));
+    rec.finish(&[result], make_finish());
     let trace = rec.get_trace();
 
     // Compile directly without optimizer (RPython test_compile_linear_loop parity)
     let backend = CraneliftBackend::new();
-    backend.attach_default_test_descrs();
 
     let token = JitCellToken::new(0);
     backend
@@ -196,7 +201,6 @@ fn test_sum_loop() {
 
     // Compile
     let backend = CraneliftBackend::new();
-    backend.attach_default_test_descrs();
 
     let token = JitCellToken::new(1);
     backend
@@ -260,7 +264,7 @@ fn test_guard_failure_path() {
     let guard_descr = make_descr(0);
     let guard = rec.record_guard(OpCode::GuardTrue, &[cmp], Some(Arc::clone(&guard_descr)));
     let result = rec.record_op(OpCode::IntMul, &[x, const_two]);
-    rec.finish(&[result], make_descr(1));
+    rec.finish(&[result], make_finish());
     let trace = rec.get_trace();
     set_guard_failargs(&trace, guard, &[x]);
 
@@ -268,7 +272,6 @@ fn test_guard_failure_path() {
 
     // Compile
     let backend = CraneliftBackend::new();
-    backend.attach_default_test_descrs();
 
     let token = JitCellToken::new(3);
     backend
@@ -325,7 +328,6 @@ fn test_bridge_end_to_end() {
 
     // Compile main loop
     let backend = CraneliftBackend::new();
-    backend.attach_default_test_descrs();
 
     let token = JitCellToken::new(10);
     backend
@@ -356,7 +358,7 @@ fn test_bridge_end_to_end() {
 
     let bridge_const_two = OpRef::const_int(2);
     let result = bridge_rec.record_op(OpCode::IntMul, &[bsum, bridge_const_two]);
-    bridge_rec.finish(&[result], make_descr(1));
+    bridge_rec.finish(&[result], make_finish());
     let bridge_trace = bridge_rec.get_trace();
 
     // `assemble_bridge(faildescr)` / `do_compile_bridge`: attach to the
@@ -432,11 +434,10 @@ fn build_magic_div_trace(m: i64, token_id: u64) -> (CraneliftBackend, JitCellTok
     let sh = rec.record_op(OpCode::UintRshift, &[mul, const_i]);
     // result = sh ^ t
     let result = rec.record_op(OpCode::IntXor, &[sh, t]);
-    rec.finish(&[result], make_descr(0));
+    rec.finish(&[result], make_finish());
     let trace = rec.get_trace();
 
     let backend = CraneliftBackend::new();
-    backend.attach_default_test_descrs();
 
     let token = JitCellToken::new(token_id as i64);
     backend
@@ -467,11 +468,10 @@ fn build_magic_mod_trace(m: i64, token_id: u64) -> (CraneliftBackend, JitCellTok
     // Modulo: x - div * m
     let product = rec.record_op(OpCode::IntMul, &[div, const_m]);
     let remainder = rec.record_op(OpCode::IntSub, &[x, product]);
-    rec.finish(&[remainder], make_descr(0));
+    rec.finish(&[remainder], make_finish());
     let trace = rec.get_trace();
 
     let backend = CraneliftBackend::new();
-    backend.attach_default_test_descrs();
 
     let token = JitCellToken::new(token_id as i64);
     backend
@@ -502,11 +502,10 @@ fn build_power_of_two_div_trace(divisor: i64, token_id: u64) -> (CraneliftBacken
     let correction = rec.record_op(OpCode::IntAnd, &[sign, const_mask]);
     let adjusted = rec.record_op(OpCode::IntAdd, &[x, correction]);
     let result = rec.record_op(OpCode::IntRshift, &[adjusted, const_shift]);
-    rec.finish(&[result], make_descr(0));
+    rec.finish(&[result], make_finish());
     let trace = rec.get_trace();
 
     let backend = CraneliftBackend::new();
-    backend.attach_default_test_descrs();
 
     let token = JitCellToken::new(token_id as i64);
     backend
@@ -688,11 +687,10 @@ fn test_vec_int_add_simd() {
     let vec6 = rec.record_op(OpCode::VecIntAdd, &[vec2, vec5]);
     let r0 = rec.record_op(OpCode::VecUnpackI, &[vec6, const_0, const_2]);
     let r1 = rec.record_op(OpCode::VecUnpackI, &[vec6, const_1, const_2]);
-    rec.finish(&[r0, r1], make_descr(0));
+    rec.finish(&[r0, r1], make_finish());
     let trace = rec.get_trace();
 
     let backend = CraneliftBackend::new();
-    backend.attach_default_test_descrs();
 
     let token = JitCellToken::new(300);
     backend
@@ -745,11 +743,10 @@ fn test_vec_int_sub_simd() {
     let vec6 = rec.record_op(OpCode::VecIntSub, &[vec2, vec5]);
     let r0 = rec.record_op(OpCode::VecUnpackI, &[vec6, const_0, const_2]);
     let r1 = rec.record_op(OpCode::VecUnpackI, &[vec6, const_1, const_2]);
-    rec.finish(&[r0, r1], make_descr(0));
+    rec.finish(&[r0, r1], make_finish());
     let trace = rec.get_trace();
 
     let backend = CraneliftBackend::new();
-    backend.attach_default_test_descrs();
 
     let token = JitCellToken::new(301);
     backend
@@ -789,11 +786,10 @@ fn test_vec_int_mul_simd() {
     let vec6 = rec.record_op(OpCode::VecIntMul, &[vec2, vec5]);
     let r0 = rec.record_op(OpCode::VecUnpackI, &[vec6, const_0, const_2]);
     let r1 = rec.record_op(OpCode::VecUnpackI, &[vec6, const_1, const_2]);
-    rec.finish(&[r0, r1], make_descr(0));
+    rec.finish(&[r0, r1], make_finish());
     let trace = rec.get_trace();
 
     let backend = CraneliftBackend::new();
-    backend.attach_default_test_descrs();
 
     let token = JitCellToken::new(302);
     backend
@@ -837,11 +833,10 @@ fn test_vec_expand_add_simd() {
     let vec_r = rec.record_op(OpCode::VecIntAdd, &[vec2, vec_s]);
     let r0 = rec.record_op(OpCode::VecUnpackI, &[vec_r, const_0, const_2]);
     let r1 = rec.record_op(OpCode::VecUnpackI, &[vec_r, const_1, const_2]);
-    rec.finish(&[r0, r1], make_descr(0));
+    rec.finish(&[r0, r1], make_finish());
     let trace = rec.get_trace();
 
     let backend = CraneliftBackend::new();
-    backend.attach_default_test_descrs();
 
     let token = JitCellToken::new(303);
     backend
@@ -893,11 +888,10 @@ fn test_vec_float_add_simd() {
     // Unpack using VecUnpackI to get scalar i64 (containing f64 bits)
     let r0 = rec.record_op(OpCode::VecUnpackI, &[vec6, const_0, const_2]);
     let r1 = rec.record_op(OpCode::VecUnpackI, &[vec6, const_1, const_2]);
-    rec.finish(&[r0, r1], make_descr(0));
+    rec.finish(&[r0, r1], make_finish());
     let trace = rec.get_trace();
 
     let backend = CraneliftBackend::new();
-    backend.attach_default_test_descrs();
 
     let token = JitCellToken::new(304);
     backend
@@ -967,11 +961,10 @@ fn test_vec_chained_add_mul_simd() {
     let vec_result = rec.record_op(OpCode::VecIntMul, &[vec_sum, vec_ef]);
     let r0 = rec.record_op(OpCode::VecUnpackI, &[vec_result, const_0, const_2]);
     let r1 = rec.record_op(OpCode::VecUnpackI, &[vec_result, const_1, const_2]);
-    rec.finish(&[r0, r1], make_descr(0));
+    rec.finish(&[r0, r1], make_finish());
     let trace = rec.get_trace();
 
     let backend = CraneliftBackend::new();
-    backend.attach_default_test_descrs();
 
     let token = JitCellToken::new(305);
     backend
@@ -1200,11 +1193,10 @@ fn test_threadlocalref_get_basic() {
 
     let const_offset = OpRef::const_int(0); // offset = 0 bytes
     let result = rec.record_op(OpCode::ThreadlocalrefGet, &[const_offset]);
-    rec.finish(&[result], make_descr(0));
+    rec.finish(&[result], make_finish());
     let trace = rec.get_trace();
 
     let backend = CraneliftBackend::new();
-    backend.attach_default_test_descrs();
 
     let token = JitCellToken::new(500);
     backend
@@ -1249,11 +1241,10 @@ fn test_threadlocalref_get_multiple_slots() {
     let r0 = rec.record_op(OpCode::ThreadlocalrefGet, &[const_off0]);
     let r1 = rec.record_op(OpCode::ThreadlocalrefGet, &[const_off8]);
     let result = rec.record_op(OpCode::IntAdd, &[r0, r1]);
-    rec.finish(&[result], make_descr(0));
+    rec.finish(&[result], make_finish());
     let trace = rec.get_trace();
 
     let backend = CraneliftBackend::new();
-    backend.attach_default_test_descrs();
 
     let token = JitCellToken::new(501);
     backend
@@ -1285,11 +1276,10 @@ fn test_threadlocalref_set_and_read_roundtrip() {
 
     let const_offset = OpRef::const_int(16); // offset 16 -> slot index 2
     let result = rec.record_op(OpCode::ThreadlocalrefGet, &[const_offset]);
-    rec.finish(&[result], make_descr(0));
+    rec.finish(&[result], make_finish());
     let trace = rec.get_trace();
 
     let backend = CraneliftBackend::new();
-    backend.attach_default_test_descrs();
 
     let token = JitCellToken::new(502);
     backend
@@ -1412,12 +1402,11 @@ fn test_call_release_gil_i_compiles_and_executes() {
 
     let result = rec.record_op_with_descr(OpCode::CallReleaseGilI, &[saveerr, fn_ptr, a, b], cd);
     let guard = rec.record_guard(OpCode::GuardNotForced, &[], Some(make_descr(0)));
-    rec.finish(&[result], make_descr(1));
+    rec.finish(&[result], make_finish());
     let trace = rec.get_trace();
     set_guard_failargs(&trace, guard, &[a, b, result]);
 
     let backend = CraneliftBackend::new();
-    backend.attach_default_test_descrs();
 
     let token = JitCellToken::new(600);
     backend
@@ -1455,12 +1444,11 @@ fn test_call_release_gil_i_no_args() {
 
     let result = rec.record_op_with_descr(OpCode::CallReleaseGilI, &[saveerr, fn_ptr], cd);
     let guard = rec.record_guard(OpCode::GuardNotForced, &[], Some(make_descr(0)));
-    rec.finish(&[result], make_descr(1));
+    rec.finish(&[result], make_finish());
     let trace = rec.get_trace();
     set_guard_failargs(&trace, guard, &[dummy, result]);
 
     let backend = CraneliftBackend::new();
-    backend.attach_default_test_descrs();
 
     let token = JitCellToken::new(601);
     backend
@@ -1496,12 +1484,11 @@ fn test_call_release_gil_n_void_return() {
 
     rec.record_op_with_descr(OpCode::CallReleaseGilN, &[saveerr, fn_ptr, input], cd);
     let guard = rec.record_guard(OpCode::GuardNotForced, &[], Some(make_descr(0)));
-    rec.finish(&[input], make_descr(1));
+    rec.finish(&[input], make_finish());
     let trace = rec.get_trace();
     set_guard_failargs(&trace, guard, &[input]);
 
     let backend = CraneliftBackend::new();
-    backend.attach_default_test_descrs();
 
     let token = JitCellToken::new(602);
     backend
@@ -1537,12 +1524,11 @@ fn test_call_release_gil_result_flows_through_trace() {
         rec.record_op_with_descr(OpCode::CallReleaseGilI, &[saveerr, fn_ptr, x, const_10], cd);
     let guard = rec.record_guard(OpCode::GuardNotForced, &[], Some(make_descr(0)));
     let result = rec.record_op(OpCode::IntAdd, &[tmp, const_5]);
-    rec.finish(&[result], make_descr(1));
+    rec.finish(&[result], make_finish());
     let trace = rec.get_trace();
     set_guard_failargs(&trace, guard, &[x, tmp]);
 
     let backend = CraneliftBackend::new();
-    backend.attach_default_test_descrs();
 
     let token = JitCellToken::new(603);
     backend
@@ -1647,11 +1633,10 @@ fn test_raw_store_load_int_roundtrip() {
 
     rec.record_op_with_descr(OpCode::RawStore, &[r0, const_offset, i0], ad.clone());
     let loaded = rec.record_op_with_descr(OpCode::RawLoadI, &[r0, const_offset], ad.clone());
-    rec.finish(&[loaded], make_descr(0));
+    rec.finish(&[loaded], make_finish());
     let trace = rec.get_trace();
 
     let backend = CraneliftBackend::new();
-    backend.attach_default_test_descrs();
 
     let token = JitCellToken::new(600);
     backend
@@ -1686,11 +1671,10 @@ fn test_raw_store_load_float_roundtrip() {
 
     rec.record_op_with_descr(OpCode::RawStore, &[r0, const_offset, f0], ad.clone());
     let loaded = rec.record_op_with_descr(OpCode::RawLoadF, &[r0, const_offset], ad.clone());
-    rec.finish(&[loaded], make_descr(0));
+    rec.finish(&[loaded], make_finish());
     let trace = rec.get_trace();
 
     let backend = CraneliftBackend::new();
-    backend.attach_default_test_descrs();
 
     let token = JitCellToken::new(601);
     backend
@@ -1724,11 +1708,10 @@ fn test_raw_store_load_int_odd_offset() {
 
     rec.record_op_with_descr(OpCode::RawStore, &[r0, const_offset, i0], ad.clone());
     let loaded = rec.record_op_with_descr(OpCode::RawLoadI, &[r0, const_offset], ad.clone());
-    rec.finish(&[loaded], make_descr(0));
+    rec.finish(&[loaded], make_finish());
     let trace = rec.get_trace();
 
     let backend = CraneliftBackend::new();
-    backend.attach_default_test_descrs();
 
     let token = JitCellToken::new(606);
     backend
@@ -1763,11 +1746,10 @@ fn test_raw_store_load_float_odd_offset() {
 
     rec.record_op_with_descr(OpCode::RawStore, &[r0, const_offset, f0], ad.clone());
     let loaded = rec.record_op_with_descr(OpCode::RawLoadF, &[r0, const_offset], ad.clone());
-    rec.finish(&[loaded], make_descr(0));
+    rec.finish(&[loaded], make_finish());
     let trace = rec.get_trace();
 
     let backend = CraneliftBackend::new();
-    backend.attach_default_test_descrs();
 
     let token = JitCellToken::new(607);
     backend
@@ -1810,11 +1792,10 @@ fn test_raw_ops_different_offsets_no_interference() {
     let l1 = rec.record_op_with_descr(OpCode::RawLoadI, &[r0, off8], ad.clone());
     // Add the two loaded values together
     let sum = rec.record_op(OpCode::IntAdd, &[l0, l1]);
-    rec.finish(&[sum], make_descr(0));
+    rec.finish(&[sum], make_finish());
     let trace = rec.get_trace();
 
     let backend = CraneliftBackend::new();
-    backend.attach_default_test_descrs();
 
     let token = JitCellToken::new(602);
     backend
@@ -1854,11 +1835,10 @@ fn test_raw_load_unsigned_byte() {
     let r0 = rec.record_input_arg(Type::Ref);
 
     let loaded = rec.record_op_with_descr(OpCode::RawLoadI, &[r0, const_offset], ad);
-    rec.finish(&[loaded], make_descr(0));
+    rec.finish(&[loaded], make_finish());
     let trace = rec.get_trace();
 
     let backend = CraneliftBackend::new();
-    backend.attach_default_test_descrs();
 
     let token = JitCellToken::new(603);
     backend
@@ -1954,12 +1934,11 @@ fn test_call_release_gil_with_guard_not_forced() {
     // GuardNotForced with fail_args — exits here if the callee forced
     let guard = rec.record_guard(OpCode::GuardNotForced, &[], Some(make_descr(0)));
 
-    rec.finish(&[result], make_descr(1));
+    rec.finish(&[result], make_finish());
     let trace = rec.get_trace();
     set_guard_failargs(&trace, guard, &[x, result]);
 
     let backend = CraneliftBackend::new();
-    backend.attach_default_test_descrs();
 
     let token = JitCellToken::new(700);
     backend
@@ -2011,12 +1990,11 @@ fn test_call_may_force_with_forcing_semantics() {
     let guard_descr = make_descr(0);
     let guard = rec.record_guard(OpCode::GuardNotForced, &[], Some(Arc::clone(&guard_descr)));
 
-    rec.finish(&[result], make_descr(1));
+    rec.finish(&[result], make_finish());
     let trace = rec.get_trace();
     set_guard_failargs(&trace, guard, &[flag, result]);
 
     let backend = CraneliftBackend::new();
-    backend.attach_default_test_descrs();
 
     let token = JitCellToken::new(701);
     backend
@@ -2083,13 +2061,12 @@ fn test_ffi_call_exception_propagation() {
         Some(Arc::clone(&no_exc_descr)),
     );
 
-    rec.finish(&[result], make_descr(1));
+    rec.finish(&[result], make_finish());
     let trace = rec.get_trace();
     set_guard_failargs(&trace, not_forced, &[val, result]);
     set_guard_failargs(&trace, no_exc, &[result]);
 
     let backend = CraneliftBackend::new();
-    backend.attach_default_test_descrs();
 
     let token = JitCellToken::new(702);
     backend
@@ -2132,12 +2109,11 @@ fn test_compiled_guard_failure_preserves_fail_args() {
     let cmp = rec.record_op(OpCode::IntLt, &[result, const_100]);
     let guard_descr = make_descr(0);
     let guard = rec.record_guard(OpCode::GuardTrue, &[cmp], Some(Arc::clone(&guard_descr)));
-    rec.finish(&[result], make_descr(1));
+    rec.finish(&[result], make_finish());
     let trace = rec.get_trace();
     set_guard_failargs(&trace, guard, &[x]);
 
     let backend = CraneliftBackend::new();
-    backend.attach_default_test_descrs();
 
     let token = JitCellToken::new(900);
     backend
@@ -2178,7 +2154,6 @@ fn test_compiled_bridge_guard_failure() {
     set_guard_failargs(&trace, guard, &[i, sum]);
 
     let backend = CraneliftBackend::new();
-    backend.attach_default_test_descrs();
 
     backend.set_next_trace_id(910);
     backend.set_next_header_pc(1000);
@@ -2198,7 +2173,7 @@ fn test_compiled_bridge_guard_failure() {
     let bcmp = bridge_rec.record_op(OpCode::IntGt, &[bsum, bridge_const_zero]);
     let bridge_guard = bridge_rec.record_guard(OpCode::GuardTrue, &[bcmp], Some(make_descr(10)));
     let bresult = bridge_rec.record_op(OpCode::IntMul, &[bsum, bridge_const_two]);
-    bridge_rec.finish(&[bresult], make_descr(11));
+    bridge_rec.finish(&[bresult], make_finish());
     let bridge_trace = bridge_rec.get_trace();
     set_guard_failargs(&bridge_trace, bridge_guard, &[_bi, bsum]);
 
@@ -2257,7 +2232,7 @@ fn test_compiled_callee_guard_failure_preserves_fail_args() {
         Op::with_descr(
             OpCode::Finish,
             &[rb(OpRef::input_arg_int(0))],
-            make_descr(1),
+            make_finish(),
         ),
     ];
     assign_positions(&mut callee_ops, 0);
@@ -2266,7 +2241,6 @@ fn test_compiled_callee_guard_failure_preserves_fail_args() {
     rebind_trace_arg_boxes(&callee_inputargs, &callee_ops_rc);
 
     let backend = CraneliftBackend::new();
-    backend.attach_default_test_descrs();
 
     backend.set_next_trace_id(920);
     backend.set_next_header_pc(3000);
@@ -2301,12 +2275,11 @@ fn test_compiled_guard_failure_preserves_int_and_float_fail_args() {
     let cmp = rec.record_op(OpCode::IntGt, &[x_int, const_0]);
     let guard_descr = make_descr(0);
     let guard = rec.record_guard(OpCode::GuardTrue, &[cmp], Some(Arc::clone(&guard_descr)));
-    rec.finish(&[x_int], make_descr(1));
+    rec.finish(&[x_int], make_finish());
     let trace = rec.get_trace();
     set_guard_failargs(&trace, guard, &[x_int, x_float]);
 
     let backend = CraneliftBackend::new();
-    backend.attach_default_test_descrs();
 
     backend.set_next_trace_id(930);
     backend.set_next_header_pc(5000);
@@ -2396,12 +2369,11 @@ fn test_ffi_exchange_buffer_pattern() {
     // Step 3: Load result from buffer at offset 32 (exchange_result)
     let loaded = rec.record_op_with_descr(OpCode::RawLoadI, &[r0, off_result], ad);
 
-    rec.finish(&[loaded], make_descr(0));
+    rec.finish(&[loaded], make_finish());
     let trace = rec.get_trace();
     set_guard_failargs(&trace, guard, &[r0, i0]);
 
     let backend = CraneliftBackend::new();
-    backend.attach_default_test_descrs();
 
     let token = JitCellToken::new(950);
     backend
@@ -2455,7 +2427,7 @@ fn test_redirect_call_assembler_overlays_old_entry() {
         let i0 = rec.record_input_arg(Type::Int);
         let k = OpRef::const_int(addend);
         let result = rec.record_op(OpCode::IntAdd, &[i0, k]);
-        rec.finish(&[result], make_descr(0));
+        rec.finish(&[result], make_finish());
         let trace = rec.get_trace();
         backend
             .compile_loop(&inputargs_view(&trace), &trace.ops, token)
@@ -2463,7 +2435,6 @@ fn test_redirect_call_assembler_overlays_old_entry() {
     }
 
     let backend = CraneliftBackend::new();
-    backend.attach_default_test_descrs();
     let old = JitCellToken::new(501);
     let new = JitCellToken::new(502);
     compile_add(&backend, &old, 1);
@@ -2518,7 +2489,10 @@ fn test_call_assembler_follows_redirect_after_caller_compiled() {
         let i0 = rec.record_input_arg(Type::Int);
         let k = OpRef::const_int(addend);
         let result = rec.record_op(OpCode::IntAdd, &[i0, k]);
-        rec.finish(&[result], make_descr(0));
+        let descr = backend
+            .attached_done_with_this_frame_descr(Type::Int)
+            .expect("CALL_ASSEMBLER callee FINISH uses attached DoneWithThisFrameDescrInt");
+        rec.finish(&[result], descr);
         let trace = rec.get_trace();
         backend
             .compile_loop(&inputargs_view(&trace), &trace.ops, token)
@@ -2577,7 +2551,7 @@ fn test_call_assembler_follows_redirect_after_caller_compiled() {
             Type::Int,
         )),
     );
-    caller_rec.finish(&[ca], make_descr(1));
+    caller_rec.finish(&[ca], make_finish());
     let caller_trace = caller_rec.get_trace();
     let caller = JitCellToken::new(1_500_601);
     backend
@@ -2605,4 +2579,29 @@ fn test_call_assembler_follows_redirect_after_caller_compiled() {
     assert_eq!(callee.ll_function_addr(), overlay);
     let frame = backend.execute_token(&caller, &[Value::Int(0)]);
     assert_eq!(backend.get_int_value(&frame, 0), 7);
+}
+
+/// `runner_test.py` compiles FINISH with a plain `BasicFinalDescr` and no
+/// cpu-attached singletons. `x86/assembler.py genop_finish` stores
+/// `get_gcref_from_faildescr(op.getdescr())` (`AbstractDescr.hide`).
+#[test]
+fn finish_plain_final_descr_without_attached_singletons() {
+    let _gil = (!majit_gc::rgil::am_i_holding_the_gil()).then(majit_gc::rgil::GilGuard::acquire);
+    let descr = majit_ir::descr::make_finish_descr(0, vec![Type::Int]);
+    let mut rec = Trace::new();
+    let i0 = rec.record_input_arg(Type::Int);
+    let result = rec.record_op(OpCode::IntAdd, &[i0, OpRef::const_int(1)]);
+    rec.finish(&[result], Arc::clone(&descr));
+    let trace = rec.get_trace();
+    let backend = CraneliftBackend::new();
+    let token = JitCellToken::new(1_600_001);
+    backend
+        .compile_loop(&inputargs_view(&trace), &trace.ops, &token)
+        .expect("compilation should succeed");
+    let frame = backend.execute_token(&token, &[Value::Int(41)]);
+    assert!(
+        Arc::ptr_eq(&backend.get_latest_descr_arc(&frame), &descr),
+        "get_latest_descr must be the FINISH op's own descr"
+    );
+    assert_eq!(backend.get_int_value(&frame, 0), 42);
 }
