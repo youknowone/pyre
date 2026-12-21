@@ -3313,12 +3313,9 @@ pub(crate) fn registration_decline(canonical_strip: &[String]) -> Option<&'stati
     // `pyre_object::lltype::malloc_raw` is the raw (non-GC) allocation
     // intrinsic (`lltype.malloc(T, flavor='raw')` parity), recognised as
     // a host builtin (annotator `malloc_raw_alloc`, HOST_ENV
-    // `pyre_object.lltype` module).  Its body calls the analyser-less
-    // `Box::new` / `Box::into_raw`, so lifting it records a poison
-    // lift-error that surfaces on the first raw-allocating caller.  Skip
-    // registering it as a user function for the same reason as
-    // `malloc_typed`: callsites resolve to the HOST_ENV builtin
-    // (translate_op Layer-3b) instead of this failed user-graph entry.
+    // `pyre_object.lltype` module).  Not registered as a user function,
+    // for the same reason as `malloc_typed`: callsites resolve to the
+    // HOST_ENV builtin (translate_op Layer-3b).
     if canonical_strip == ["lltype", "malloc_raw"] {
         return Some("skip-malloc-raw-intrinsic");
     }
@@ -3494,8 +3491,41 @@ pub(crate) fn registration_decline(canonical_strip: &[String]) -> Option<&'stati
     if is_slice_from_raw_parts(canonical_strip) {
         return Some(SKIP_SLICE_FROM_RAW_PARTS);
     }
+    // `Box::new` / `into_raw` / `from_raw` / `clone` are generic over the payload. A
+    // harvested stub has one declared result for every `T`, the
+    // classdef-less shell of the opaque `Box`. The host builtin computes
+    // the result from the argument (`lltype.malloc(T, flavor='raw')`).
+    if is_box_raw_alloc(canonical_strip) {
+        return Some(SKIP_BOX_RAW_ALLOC);
+    }
 
     None
+}
+
+/// [`registration_decline`] reason for `Box::{new,into_raw,from_raw,clone}`.
+const SKIP_BOX_RAW_ALLOC: &str = "skip-box-raw-alloc";
+
+/// `alloc::boxed::Box::{new,into_raw,from_raw}` and the thin `Clone` impl,
+/// with or without the crate root. The owner is part of the match: `new`,
+/// `from_raw` and `clone` are the names of many unrelated functions.
+fn is_box_raw_alloc(canonical_strip: &[String]) -> bool {
+    let path = match canonical_strip {
+        [root, rest @ ..] if root == "alloc" || root == "std" => rest,
+        path => path,
+    };
+    if let [module, owner, clone_impl, leaf] = path {
+        return module == "boxed"
+            && owner == "Box"
+            && clone_impl == crate::flowspace::model::THIN_BOX_CLONE_IMPL
+            && crate::front::clause_spec::template_callable_leaf(leaf) == "clone";
+    }
+    matches!(path, [module, owner, leaf]
+    if module == "boxed"
+        && owner == "Box"
+        && matches!(
+            crate::front::clause_spec::template_callable_leaf(leaf),
+            "new" | "into_raw" | "from_raw"
+        ))
 }
 
 /// [`registration_decline`] reason for `ptr::copy_nonoverlapping`.
@@ -12668,6 +12698,20 @@ fn reconcile_elided_phi_inputargs(
     changed
 }
 
+/// Whether the declared name of a `Ref` dest is one word pointing at the
+/// rstr `STR` block: the pointee itself, one pointer to it, or a nullable
+/// `Option` of either (`rstr.py` `StringRepr` is the repr of a
+/// `can_be_None` `SomeString` too). A Rust-heap `String` is a
+/// `{cap, ptr, len}` header and is not this layout.
+fn named_ref_is_rstr_str(name: &str) -> bool {
+    let name = name.trim();
+    let word = crate::front::result_exc::option_spelling_payload(name)
+        .unwrap_or(name)
+        .trim();
+    let pointee = crate::front::typestr::peel_pointer_prefix(word).unwrap_or(word);
+    crate::front::mir::is_rstr_str_layout_declaration(pointee)
+}
+
 /// `rclass.py getinstancerepr(rtyper, classdef)` `lowleveltype` for a
 /// named `Ref(Some(name))`.
 ///
@@ -12691,6 +12735,9 @@ fn lltype_for_named_ref(
     use crate::annotator::model::SomeValue;
     use crate::translator::rtyper::lltypesystem::lltype::GCREF;
     use crate::translator::rtyper::rmodel::Repr;
+    if named_ref_is_rstr_str(name) {
+        return valuetype_to_lltype(&ValueType::Str).expect("StringRepr.lowleveltype is Ptr(STR)");
+    }
     let Some(rtyper) = rtyper else {
         return GCREF.clone();
     };
@@ -14467,6 +14514,39 @@ mod tests {
             ]),
             Some("skip-error-pin")
         );
+    }
+
+    #[test]
+    fn registration_decline_skips_box_raw_alloc() {
+        for leaf in ["new", "into_raw", "from_raw", "new__inst_BufferView"] {
+            for root in [&[][..], &["alloc"][..], &["std"][..]] {
+                let path: Vec<String> = root
+                    .iter()
+                    .chain(&["boxed", "Box", leaf])
+                    .map(|s| s.to_string())
+                    .collect();
+                assert_eq!(
+                    registration_decline(&path),
+                    Some(SKIP_BOX_RAW_ALLOC),
+                    "{path:?}"
+                );
+            }
+        }
+        let clone_path =
+            |clone_impl: &str| ["alloc", "boxed", "Box", clone_impl, "clone"].map(str::to_string);
+        let thin = clone_path(crate::flowspace::model::THIN_BOX_CLONE_IMPL);
+        assert_eq!(registration_decline(&thin), Some(SKIP_BOX_RAW_ALLOC));
+        assert!(crate::flowspace::model::host_env_callable(&thin[1..]).is_some());
+        let fat = clone_path("<impl core::clone::Clone<Box<[v0],v1>>>");
+        assert_eq!(registration_decline(&fat), None);
+        for path in [
+            &["boxed", "Box", "as_ref"][..],
+            &["pyframe", "FrameBox", "new"][..],
+            &["Box", "new"][..],
+        ] {
+            let path: Vec<String> = path.iter().map(|s| s.to_string()).collect();
+            assert_eq!(registration_decline(&path), None, "{path:?}");
+        }
     }
 
     #[test]
@@ -17824,6 +17904,123 @@ mod tests {
             "pure add must fold; got {:?}",
             op.kind
         );
+    }
+
+    /// `matches!(opt, Some("..."))` twice on one `Option<&str>`: every block
+    /// input that carries `opt` is a phi `remove_identical_vars_SSA` renames
+    /// to the parameter, so each publishes the parameter's `Ptr(STR)`.
+    /// `_rewrite_equality` compares it with a `nullptr(STR)`.
+    #[test]
+    fn option_str_phis_across_null_tests_publish_the_str_pointer() {
+        use crate::codewriter::jtransform::{GraphTransformConfig, transform_graph};
+        use crate::codewriter::type_state::{
+            apply_from_flowspace_constants, apply_from_flowspace_variables,
+        };
+        use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
+
+        let _lock = anchor_lock();
+        let mut graph = LegacyGraph::new("option_str_matches_twice");
+        let entry = graph.startblock;
+        let opt = graph
+            .push_op_var(
+                entry,
+                OpKind::Input {
+                    name: "opt".to_string(),
+                    ty: ValueType::Str,
+                    class_root: Some("Option<&str>".to_string()),
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        graph.push_inputarg_var(entry, opt.clone());
+        let mut source = entry;
+        let mut carried = opt;
+        let mut phis = Vec::new();
+        let mut answer = None;
+        for _ in 0..2 {
+            let (test, test_args) = graph.create_block_with_arg_vars(1);
+            LegacyGraph::set_concretetype_of_inline(&test_args[0], ConcreteType::GcRef);
+            graph.set_goto(source, test, vec![carried]);
+            let null = graph.push_niche_null(test, Some(&("str".to_string(), ValueType::Str)));
+            let is_none = graph
+                .push_op_var(
+                    test,
+                    OpKind::BinOp {
+                        op: "is_".to_string(),
+                        lhs: test_args[0].clone(),
+                        rhs: null,
+                        result_ty: ValueType::Int,
+                    },
+                    true,
+                )
+                .unwrap();
+            let (some, some_args) = graph.create_block_with_arg_vars(1);
+            let (join, join_args) = graph.create_block_with_arg_vars(2);
+            LegacyGraph::set_concretetype_of_inline(&join_args[0], ConcreteType::GcRef);
+            let (none, none_args) = graph.create_block_with_arg_vars(1);
+            graph.set_branch(
+                test,
+                is_none,
+                none,
+                vec![test_args[0].clone()],
+                some,
+                vec![test_args[0].clone()],
+            );
+            let literal = graph
+                .push_op_var(
+                    some,
+                    OpKind::Call {
+                        target: crate::model::CallTarget::function_path(["__str_const", "x"]),
+                        args: crate::model::call_args(vec![]),
+                        result_ty: ValueType::Str,
+                    },
+                    true,
+                )
+                .unwrap();
+            crate::front::mir::stamp_as_rstr_str(&literal);
+            let equal = graph
+                .push_op_var(
+                    some,
+                    OpKind::BinOp {
+                        op: "eq".to_string(),
+                        lhs: some_args[0].clone(),
+                        rhs: literal,
+                        result_ty: ValueType::Int,
+                    },
+                    true,
+                )
+                .unwrap();
+            graph.set_goto(some, join, vec![some_args[0].clone(), equal]);
+            let no = graph
+                .push_op_var(none, OpKind::ConstBool(false), true)
+                .unwrap();
+            graph.set_goto(none, join, vec![none_args[0].clone(), no]);
+            phis.extend([test_args[0].clone(), join_args[0].clone()]);
+            source = join;
+            carried = join_args[0].clone();
+            answer = Some(join_args[1].clone());
+        }
+        graph.set_return(source, answer);
+
+        let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
+        let registry = std::rc::Rc::new(CallRegistry::new(ann.bookkeeper.clone()));
+        let graphs = crate::codewriter::call::GraphStore::default();
+        let outcome = dual_gate_check_with_registry(&graph, &registry, &graphs).expect("dual-gate");
+        let DualGateOutcome::Match {
+            real_value_to_var,
+            real_constants,
+            ..
+        } = outcome
+        else {
+            panic!("the Option<&str> graph must Match, got {outcome:?}");
+        };
+        apply_from_flowspace_variables(&real_value_to_var);
+        apply_from_flowspace_constants(&real_constants);
+        for phi in &phis {
+            assert_eq!(phi.concretetype().as_ref(), Some(&*STRPTR), "{phi:?}");
+        }
+        transform_graph(&graph, &GraphTransformConfig::default());
     }
 
     /// Match-path: dual-gate Match. The spelled `null_fn` hop dest is
@@ -22965,6 +23162,75 @@ mod tests {
             Some(expected.lowleveltype().clone()),
             "startblock Input dest is getinstancerepr from class_root"
         );
+    }
+
+    #[test]
+    fn named_ref_is_rstr_str_reads_the_str_layout_declaration() {
+        for name in [
+            "unicodeobject::Utf8Str",
+            "*mut Utf8Str",
+            "Option<*mut Utf8Str>",
+            "bytesobject::BytesBlock",
+        ] {
+            assert!(named_ref_is_rstr_str(name), "{name}");
+        }
+        for name in [
+            "String",
+            "Option<String>",
+            "*mut *mut Utf8Str",
+            "other::Utf8Str",
+            "celldict::StrKey",
+            "Function",
+        ] {
+            assert!(!named_ref_is_rstr_str(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn stamp_named_ref_call_dests_types_a_str_layout_name_as_strptr() {
+        use crate::annotator::bookkeeper::Bookkeeper;
+        use crate::translator::rtyper::legacy_annotator::annotate;
+        use crate::translator::rtyper::legacy_resolve::resolve_types;
+        use crate::translator::rtyper::lltypesystem::rstr::STRPTR;
+
+        let bk = Rc::new(Bookkeeper::new());
+        bk.set_struct_fields(Rc::new(crate::front::StructFieldRegistry::default()));
+        let registry = CallRegistry::new(bk);
+        let (_, rtyper) = registry.ensure_session().expect("session");
+
+        let mut graph = LegacyGraph::new("str_layout_names");
+        let key_block = graph.alloc_value_var();
+        let cast = graph.alloc_value_var();
+        let joined = graph.alloc_value_var();
+        let start = graph.block_mut(graph.startblock);
+        start.inputargs.push(key_block.clone());
+        start.operations.push(crate::model::SpaceOperation {
+            result: Some(key_block.clone()),
+            kind: crate::model::OpKind::Input {
+                name: "key_block".into(),
+                ty: ValueType::Ref(None),
+                class_root: Some("Option<*mut Utf8Str>".into()),
+                param: Some(crate::model::InputParam::Whole(0)),
+            },
+        });
+        start.operations.push(crate::model::SpaceOperation {
+            result: Some(cast.clone()),
+            kind: crate::model::cast_instance_call_result(
+                "Utf8Str",
+                key_block.clone(),
+                ValueType::Ref(Some("unicodeobject::Utf8Str".into())),
+            ),
+        });
+        let join = graph.create_block();
+        graph.block_mut(join).inputargs.push(joined.clone());
+        graph.set_goto(graph.startblock, join, vec![cast.clone()]);
+
+        annotate(&graph);
+        resolve_types(&graph, &std::collections::HashSet::new());
+        stamp_named_ref_call_dests(&graph, &rtyper);
+        for var in [&key_block, &cast, &joined] {
+            assert_eq!(var.concretetype(), Some(STRPTR.clone()));
+        }
     }
 
     #[test]

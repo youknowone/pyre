@@ -3275,6 +3275,7 @@ fn ensure_enum_variant_instance_layout(
     gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
     raw_alloc_flavor_structs: &std::collections::HashSet<String>,
     struct_layouts: &crate::codewriter::call::StructLayoutTable,
+    struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
 ) -> Result<(), LowerError> {
     let TypeDeclKind::Enum(variants) = &td.kind else {
         return Ok(());
@@ -3560,9 +3561,16 @@ fn ensure_enum_variant_instance_layout(
         0,
         crate::front::semantic::FieldRow::named("__discriminant", discr_ty),
     );
+    // This layout replaces the provider's row of the same vsid, so a pointer
+    // to declared raw storage is the raw word here too (`provider_pair_fields`).
     let pairs: Vec<(String, String)> = rows
         .iter()
-        .map(|row| (row.name.clone(), row.ty.clone()))
+        .map(|row| {
+            let ty = struct_fields.map_or(row.ty.as_str(), |registry| {
+                registry.erase_raw_struct_pointer(&row.ty)
+            });
+            (row.name.clone(), ty.to_string())
+        })
         .collect();
     let mut layout = crate::layout::struct_layout_from_rows_and_exact_with(
         &pairs,
@@ -3637,6 +3645,7 @@ fn stamp_enum_variant_instance_layout(
     gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
     raw_alloc_flavor_structs: &std::collections::HashSet<String>,
     struct_layouts: &crate::codewriter::call::StructLayoutTable,
+    struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
 ) -> Result<Option<majit_ir::descr::StructId>, LowerError> {
     let Some(dest_adt) = tyref_adt_map(ty, llbc) else {
         return Ok(None);
@@ -3686,6 +3695,7 @@ fn stamp_enum_variant_instance_layout(
         gc_struct_ids,
         raw_alloc_flavor_structs,
         struct_layouts,
+        struct_fields,
     )?;
     Ok(Some(vsid))
 }
@@ -13395,6 +13405,8 @@ pub(crate) use self::lltype::{
 };
 pub use self::lltype::{collect_unsafe_fn_stubs_from_llbc, slice_array_type_id};
 pub(crate) use self::malloc::forward_identity;
+#[cfg(test)]
+pub(crate) use self::operation::push_cast_ptr_to_int;
 pub(crate) use self::operation::{
     cast_int_to_ptr_call, cast_ptr_to_int_call, lltype_for_direct_ptradd_pointer, value_type_bank,
 };

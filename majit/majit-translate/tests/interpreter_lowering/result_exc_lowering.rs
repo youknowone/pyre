@@ -21,8 +21,8 @@ use majit_translate::front::mir::{
     LowerContext, RootStackState, erased_root_bracket_guards, lower_fun_decl_with_static_addrs,
 };
 use majit_translate::model::{
-    CallTarget, ExitCase, ExitSwitch, LinkArg, OpKind, SpaceOperation, ValueType,
-    cast_instance_root,
+    CallTarget, ConcreteType, ExitCase, ExitSwitch, FunctionGraph, LinkArg, OpKind, SpaceOperation,
+    ValueType, cast_instance_root, is_core_ptr_null_call,
 };
 use majit_translate::{CallPath, ErrorCarrierSpec, GraphTransformConfig, HostStaticAddrs};
 use std::collections::{HashMap, HashSet};
@@ -618,6 +618,175 @@ fn check_len_result_returns_the_tail_call_payload() {
         }
     }
     assert!(returns >= 1, "_check_len_result returns");
+}
+
+/// `classmethod_def` returns `Result<*mut CPyMethodDef, PyError>`. A
+/// `match is_null()` true arm is a literal `Err` via `PyError::new`; the
+/// false arm is `Ok(raw ptr)`. Recasting that pointer onto the pointee
+/// class painted GcRef on the CFG return against `FUNC.RESULT=i`
+/// (`call.py` `get_jitcode_calldescr`). The Err arm must raise; the Ok
+/// payload keeps the raw-pointer int kind.
+#[test]
+fn literal_err_arm_does_not_join_the_raw_pointer_return() {
+    use majit_translate::model::{ConcreteType, FunctionGraph, LinkArg};
+    let graph = lower_function(
+        interp(),
+        "pyre_interpreter::cpyext::typeobject::classmethod_def",
+    )
+    .unwrap_or_else(|e| panic!("lower classmethod_def: {e}"));
+    let mut except_links = 0usize;
+    let mut return_links = 0usize;
+    for block in &graph.blocks {
+        for op in &block.operations {
+            if let Some(root) = cast_instance_root(&op.kind) {
+                assert!(
+                    !root.contains("CPyMethodDef"),
+                    "raw *mut CPyMethodDef recast onto {root}"
+                );
+            }
+        }
+        for link in &block.exits {
+            if link.target == graph.exceptblock {
+                except_links += 1;
+            }
+            if link.target != graph.returnblock {
+                continue;
+            }
+            return_links += 1;
+            assert_eq!(link.args.len(), 1, "raw-pointer return has one arg");
+            let LinkArg::Value(var) = &link.args[0] else {
+                panic!("return arg is a value");
+            };
+            assert_ne!(
+                FunctionGraph::concretetype_of(var),
+                ConcreteType::GcRef,
+                "CFG return kind must be the raw-pointer payload (`i`), not a GC ref"
+            );
+            let producer = graph.blocks.iter().find_map(|src| {
+                src.operations
+                    .iter()
+                    .find(|op| op.result.as_ref() == Some(var))
+            });
+            if let Some(OpKind::FieldRead { field, .. }) = producer.map(|op| &op.kind) {
+                let owner = field.owner_root.as_deref().unwrap_or("");
+                assert!(
+                    !(field.name == "__pos_0" && owner.ends_with("::Err")),
+                    "Err payload reaches returnblock via {owner}"
+                );
+            }
+            if let Some(kind) = producer.map(|op| &op.kind)
+                && let Some(root) = cast_instance_root(kind)
+            {
+                panic!("raw-pointer return is recast onto {root}");
+            }
+        }
+    }
+    for var in &graph.block(graph.returnblock).inputargs {
+        let ty = FunctionGraph::concretetype_of(var);
+        assert_ne!(
+            ty,
+            ConcreteType::GcRef,
+            "returnblock inputarg must not be a GC ref"
+        );
+        assert_eq!(
+            ty,
+            ConcreteType::Signed,
+            "raw-pointer payload is int (`history.getkind` of a raw Ptr)"
+        );
+    }
+    assert!(
+        except_links >= 1,
+        "literal Err arm must raise towards exceptblock"
+    );
+    assert!(
+        return_links >= 1,
+        "Ok arm must reach returnblock with the raw pointer"
+    );
+}
+
+/// `alloc_pyerror_object` stores `null_mut()` into GCREF fields
+/// (`message`, `fmt_x0`) as `lltype.nullptr(FIELDTYPE.TO)` and
+/// `&PYERROR_TYPE` into `PyObject.ob_type` (`jtransform.py`
+/// `is_typeptr_getset`: CLASSTYPE int, write dropped).
+#[test]
+fn alloc_pyerror_object_null_gcref_fields_recast() {
+    let graph = lower_function(interp(), "pyre_interpreter::error::alloc_pyerror_object")
+        .unwrap_or_else(|e| panic!("lower alloc_pyerror_object: {e}"));
+    let ops = || graph.blocks.iter().flat_map(|block| &block.operations);
+    // The one narrow onto `PyType` is the class constant itself
+    // (`emit_const_ref_addr_maybe_instance`), read by `get_instantiate`.
+    let recasts_a_constant = |kind: &OpKind| {
+        let OpKind::Call { args, .. } = kind else {
+            return false;
+        };
+        let Some(LinkArg::Value(operand)) = args.first() else {
+            return false;
+        };
+        ops().any(|op| {
+            op.result.as_ref() == Some(operand) && matches!(op.kind, OpKind::ConstRefAddr(_))
+        })
+    };
+    assert!(
+        ops()
+            .filter(|op| {
+                cast_instance_root(&op.kind)
+                    .is_some_and(|root| majit_ir::descr::class_root_leaf(root) == "PyType")
+            })
+            .all(|op| recasts_a_constant(&op.kind)),
+        "typeptr is not recast onto PyType; graph={}",
+        graph.dump()
+    );
+    let mut dest_typed_nulls = 0usize;
+    for block in &graph.blocks {
+        for op in &block.operations {
+            let OpKind::FieldWrite { field, value, .. } = &op.kind else {
+                continue;
+            };
+            if field.name != "message" && field.name != "fmt_x0" {
+                continue;
+            }
+            let LinkArg::Value(var) = value else {
+                continue;
+            };
+            let producer = graph.blocks.iter().find_map(|src| {
+                src.operations
+                    .iter()
+                    .find(|o| o.result.as_ref() == Some(var))
+            });
+            let is_null = producer.is_some_and(|o| {
+                matches!(o.kind, OpKind::ConstRefNull) || is_core_ptr_null_call(&o.kind)
+            });
+            let dest_typed = FunctionGraph::concretetype_of(var) == ConcreteType::GcRef;
+            if is_null && dest_typed {
+                dest_typed_nulls += 1;
+            }
+        }
+    }
+    assert!(
+        dest_typed_nulls >= 2,
+        "GCREF fields store dest-typed nullptr; graph={}",
+        graph.dump()
+    );
+    for block in &graph.blocks {
+        for op in &block.operations {
+            let OpKind::FieldWrite { field, ty, .. } = &op.kind else {
+                continue;
+            };
+            if field.name == "ob_type"
+                && field
+                    .owner_root
+                    .as_deref()
+                    .is_some_and(|owner| majit_ir::descr::class_root_leaf(owner) == "PyObject")
+            {
+                assert_eq!(
+                    ty,
+                    &ValueType::Int,
+                    "typeptr store is CLASSTYPE int; graph={}",
+                    graph.dump()
+                );
+            }
+        }
+    }
 }
 
 /// The catch-and-rewrap fallback rebuilds the shell from the call's result,
@@ -5495,7 +5664,7 @@ fn gateway_fastcall_bodies() -> Vec<(
 #[test]
 fn gateway_fastcall_closure_calls_its_captured_fastfunc() {
     let bodies = gateway_fastcall_bodies();
-    assert_eq!(bodies.len(), 4, "fastcall_1..4 each own one closure body");
+    assert_eq!(bodies.len(), 5, "fastcall_0..4 each own one closure body");
     for (name, lowered) in bodies {
         let graph = lowered.unwrap_or_else(|err| panic!("{name}: {err}"));
         let ops = || graph.blocks.iter().flat_map(|block| &block.operations);
@@ -5537,4 +5706,89 @@ fn string_iter_next_passes_the_instance_to_its_getitem_fn() {
         })
         .count();
     assert_eq!(casts, 0, "a function-set call takes instance arguments");
+}
+
+/// `Result<Option<Wtf8Buf>, PyError>` after exceptiontransform is a
+/// nullable STR. `Ok(None)` is `lltype.nullptr(STR)`
+/// (`StringRepr.convert_const(None)`), not classdef-less `ConstRefNull`.
+/// CodeWriter `dual_gate_publish_concretetypes` annotates with the
+/// carrier-named bookkeeper (`set_exception_carrier`).
+#[test]
+fn exception_kind_str_wtf8_annotates_dest_typed_str_null() {
+    let graph = lower_function(
+        interp(),
+        "pyre_interpreter::display::exception_kind_str_wtf8",
+    )
+    .expect("lower exception_kind_str_wtf8");
+    assert!(
+        graph.return_is_str,
+        "exceptiontransform leaves a nullable STR return"
+    );
+    let strptr = &*majit_translate::translator::rtyper::lltypesystem::rstr::STRPTR;
+    let dest_typed_nulls = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .filter(|op| {
+            let is_null =
+                matches!(op.kind, OpKind::ConstRefNull) || is_core_ptr_null_call(&op.kind);
+            is_null
+                && op.result.as_ref().is_some_and(|v| {
+                    FunctionGraph::concretetype_of(v) == ConcreteType::GcRef
+                        && v.concretetype().as_ref() == Some(strptr)
+                })
+        })
+        .count();
+    assert!(
+        dest_typed_nulls >= 1,
+        "Ok(None) interned as nullptr(STR); dest_typed_nulls={dest_typed_nulls}"
+    );
+    let fields = with_shared_lowering(interp(), |ctx| ctx.struct_field_registry());
+    let bk = Rc::new(Bookkeeper::new());
+    bk.set_struct_fields(Rc::new(fields));
+    bk.set_exception_carrier(ERROR_CARRIER.carrier_path);
+    majit_translate::translator::rtyper::legacy_annotator::annotate_with_bookkeeper(
+        &graph,
+        Some(&bk),
+    );
+}
+
+/// `rtuple.py` `TUPLE_TYPE` is a `GcStruct`: a closure's argument tuple that
+/// holds an rstr `STR` pointer is a GC owner, so reading its item is
+/// `getfield_gc_r`. A raw owner would make it `getfield_raw_r`, which
+/// `jtransform.py` `rewrite_op_getfield` refuses.
+#[test]
+fn closure_argument_tuple_of_a_str_pointer_is_a_gc_owner() {
+    let llbc = load_llbc(OBJECT_LLBC);
+    let graph = lower_function(
+        llbc,
+        "pyre_object::celldict::<Impl>::setitem_str_cell_known_inner::<Impl>::call_once",
+    )
+    .expect("lower the key_block closure");
+    let mut cc = CallControl::new();
+    cc.set_struct_fields(with_shared_lowering(llbc, |ctx| {
+        ctx.struct_field_registry()
+    }));
+    let transformed =
+        majit_translate::jtransform::Transformer::new(&GraphTransformConfig::default())
+            .with_callcontrol(&mut cc)
+            .transform(&graph);
+    let ops: Vec<_> = transformed
+        .graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .collect();
+    assert!(
+        ops.iter().any(
+            |op| matches!(&op.kind, OpKind::FieldRead { field, .. } if field.name == "__pos_0")
+        ),
+        "the closure reads its argument\n{}",
+        transformed.graph.dump()
+    );
+    assert!(
+        !ops.iter().any(|op| matches!(op.kind, OpKind::Abort { .. })),
+        "the argument tuple is a GC owner\n{}",
+        transformed.graph.dump()
+    );
 }

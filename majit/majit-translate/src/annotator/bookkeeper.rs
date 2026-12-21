@@ -890,9 +890,7 @@ pub(crate) fn raw_struct_ptr_from_layout(
     layouts: &crate::codewriter::call::StructLayoutTable,
     class_root: &str,
 ) -> Option<super::model::SomeValue> {
-    use crate::translator::rtyper::lltypesystem::lltype::{
-        ForwardReference, GcKind, LowLevelType, Ptr, PtrTarget,
-    };
+    use crate::translator::rtyper::lltypesystem::lltype::{GcKind, LowLevelType, Ptr, PtrTarget};
 
     // A fieldless enum value is the integer tag. A payload enum's address
     // is `Ptr` of the raw struct; the base still carries only
@@ -933,7 +931,7 @@ pub(crate) fn raw_struct_ptr_from_layout(
     if layout_for_owner(layouts, lookup).is_some_and(|(_, layout)| layout.repr_transparent) {
         return None;
     }
-    let mut building: HashMap<(String, GcKind), ForwardReference> = HashMap::new();
+    let mut building = PendingContainers::default();
     let container = owner_ll_container(registry, layouts, class_root, &mut building)?;
     let LowLevelType::Struct(st) = container else {
         return None;
@@ -1032,7 +1030,7 @@ pub(crate) fn gc_struct_ptr_lltype_from_layout(
     field0_parents: &HashSet<majit_ir::descr::StructId>,
     class_root: &str,
 ) -> Option<crate::translator::rtyper::lltypesystem::lltype::LowLevelType> {
-    use crate::translator::rtyper::lltypesystem::lltype::{ForwardReference, GcKind, LowLevelType};
+    use crate::translator::rtyper::lltypesystem::lltype::{GcKind, LowLevelType};
 
     // An Input formal can spell the pointer (`*mut TypedItemsBlock`) while a
     // Call result spells the pointee (`lltypesystem::rlist::TypedItemsBlock`).
@@ -1056,7 +1054,7 @@ pub(crate) fn gc_struct_ptr_lltype_from_layout(
                 .filter(|k| majit_ir::descr::struct_id_for_name(generic_owner_lookup(k)).is_some())
         };
     let owner = resolved_owner.as_deref().unwrap_or(pointee);
-    let mut building: HashMap<(String, GcKind), ForwardReference> = HashMap::new();
+    let mut building = PendingContainers::default();
     let container = owner_ll_container(registry, layouts, owner, &mut building)?;
     let LowLevelType::Struct(st) = &container else {
         return None;
@@ -1205,22 +1203,98 @@ pub(crate) fn intern_nongc_raw_ptr_result_is_int_bank(
             && crate::front::mir::gcarray_item_struct_ptr_lltype(registry, pointee).is_some())
 }
 
+/// One container whose `ForwardReference` has been handed out and has not
+/// `become` its `Struct`.
+struct PendingContainer {
+    sid: majit_ir::descr::StructId,
+    name: String,
+    gckind: crate::translator::rtyper::lltypesystem::lltype::GcKind,
+    fwd: crate::translator::rtyper::lltypesystem::lltype::ForwardReference,
+    /// Its fields are being typed. An entry that has not started waits for
+    /// an owner it embeds by value.
+    started: bool,
+}
+
+/// `lltype.ForwardReference`s in the order they were handed out.
+///
+/// An entry is identified by the STRUCT, its argument list and its gckind.
+/// The gckind keeps a flavor override of the root out of a nested owner's
+/// registered-flavor back-reference.
+#[derive(Default)]
+struct PendingContainers {
+    entries: Vec<PendingContainer>,
+}
+
+impl PendingContainers {
+    fn position(
+        &self,
+        sid: majit_ir::descr::StructId,
+        name: &str,
+        gckind: crate::translator::rtyper::lltypesystem::lltype::GcKind,
+    ) -> Option<usize> {
+        let args = &name[generic_owner_lookup(name).len()..];
+        self.entries.iter().position(|entry| {
+            entry.sid == sid
+                && entry.gckind == gckind
+                && &entry.name[generic_owner_lookup(&entry.name).len()..] == args
+        })
+    }
+
+    /// Entry of `name`, added with a new `ForwardReference` when missing.
+    fn hand_out(
+        &mut self,
+        sid: majit_ir::descr::StructId,
+        name: &str,
+        gckind: crate::translator::rtyper::lltypesystem::lltype::GcKind,
+    ) -> usize {
+        use crate::translator::rtyper::lltypesystem::lltype::{ForwardReference, GcKind};
+
+        self.position(sid, name, gckind).unwrap_or_else(|| {
+            let fwd = if gckind == GcKind::Gc {
+                ForwardReference::gc()
+            } else {
+                ForwardReference::new()
+            };
+            self.entries.push(PendingContainer {
+                sid,
+                name: name.to_string(),
+                gckind,
+                fwd,
+                started: false,
+            });
+            self.entries.len() - 1
+        })
+    }
+
+    /// Marks `name` in progress. The innermost started owner is the last
+    /// started entry.
+    fn start(
+        &mut self,
+        sid: majit_ir::descr::StructId,
+        name: &str,
+        gckind: crate::translator::rtyper::lltypesystem::lltype::GcKind,
+    ) -> crate::translator::rtyper::lltypesystem::lltype::ForwardReference {
+        let entry = self.hand_out(sid, name, gckind);
+        let mut entry = self.entries.remove(entry);
+        entry.started = true;
+        let fwd = entry.fwd.clone();
+        self.entries.push(entry);
+        fwd
+    }
+
+    fn any_started(&self) -> bool {
+        self.entries.iter().any(|entry| entry.started)
+    }
+}
+
 /// Container lltype of `name`: a finished `Struct`, or the `ForwardReference`
-/// already being built for a pointer back to it. In-progress types are
-/// keyed by `(name, gckind)` so a flavor override of the root does not
-/// leak into a nested owner's registered-flavor back-reference. Uses the
-/// registered layout gckind and its `ll_struct` / `ll_struct_by_args` cache.
+/// already being built for a pointer back to it. Uses the registered layout
+/// gckind and its `ll_struct` / `ll_struct_by_args` cache.
 fn owner_ll_container(
     registry: &crate::front::StructFieldRegistry,
     layouts: &crate::codewriter::call::StructLayoutTable,
     name: &str,
-    building: &mut HashMap<
-        (
-            String,
-            crate::translator::rtyper::lltypesystem::lltype::GcKind,
-        ),
-        crate::translator::rtyper::lltypesystem::lltype::ForwardReference,
-    >,
+    building: &mut PendingContainers,
 ) -> Option<crate::translator::rtyper::lltypesystem::lltype::LowLevelType> {
     let lookup = generic_owner_lookup(name);
     let (_sid, layout) = layout_for_owner(layouts, lookup)?;
@@ -1238,15 +1312,9 @@ fn owner_ll_container_with_gckind(
     layouts: &crate::codewriter::call::StructLayoutTable,
     name: &str,
     gckind: crate::translator::rtyper::lltypesystem::lltype::GcKind,
-    building: &mut HashMap<
-        (
-            String,
-            crate::translator::rtyper::lltypesystem::lltype::GcKind,
-        ),
-        crate::translator::rtyper::lltypesystem::lltype::ForwardReference,
-    >,
+    building: &mut PendingContainers,
 ) -> Option<crate::translator::rtyper::lltypesystem::lltype::LowLevelType> {
-    use crate::translator::rtyper::lltypesystem::lltype::{ForwardReference, GcKind, LowLevelType};
+    use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
 
     // Field rows and layouts are registered under the bare owner. The
     // `<...>` suffix is only the concrete arguments for field spellings.
@@ -1254,30 +1322,24 @@ fn owner_ll_container_with_gckind(
     // `ll_struct`: `Raw<f64>` and `Raw<usize>` share that slot.
     let lookup = generic_owner_lookup(name);
     let generic = name.contains('<');
-    let (_sid, layout) = layout_for_owner(layouts, lookup)?;
+    let (sid, layout) = layout_for_owner(layouts, lookup)?;
     let cache = gckind == layout.gckind;
-    if cache {
-        if generic {
-            if let Some(st) = layout.ll_struct_by_args.borrow().get(name).cloned() {
-                return Some(LowLevelType::Struct(Box::new(st)));
-            }
-        } else if let Some(st) = layout.ll_struct.borrow().clone() {
-            return Some(LowLevelType::Struct(Box::new(st)));
-        }
+    // The rows decide whether `name` has a container. Asking the cache first
+    // would answer for a spelling without rows once its STRUCT is built.
+    let rows = registry
+        .field_rows(lookup)
+        .filter(|rows| !rows.is_empty())?;
+    if cache && let Some(st) = cached_ll_struct(&layout, name) {
+        return Some(LowLevelType::Struct(Box::new(st)));
     }
-    if let Some(fwd) = building.get(&(name.to_string(), gckind)) {
-        return Some(LowLevelType::ForwardReference(Box::new(fwd.clone())));
+    if let Some(entry) = building.position(sid, name, gckind)
+        && building.entries[entry].started
+    {
+        return Some(LowLevelType::ForwardReference(Box::new(
+            building.entries[entry].fwd.clone(),
+        )));
     }
-    let rows = registry.field_rows(lookup)?;
-    if rows.is_empty() {
-        return None;
-    }
-    let fwd = if gckind == GcKind::Gc {
-        ForwardReference::gc()
-    } else {
-        ForwardReference::new()
-    };
-    building.insert((name.to_string(), gckind), fwd.clone());
+    let fwd = building.start(sid, name, gckind);
     let mut fields = Vec::with_capacity(rows.len());
     let mut ranks = Vec::new();
     for (index, row) in rows.iter().enumerate() {
@@ -1304,8 +1366,11 @@ fn owner_ll_container_with_gckind(
             ranks.push((row.name.clone(), rank));
         }
     }
+    let entry = building
+        .position(sid, name, gckind)
+        .expect("a started container stays pending until it is finished");
+    building.entries.remove(entry);
     if fields.is_empty() {
-        building.remove(&(name.to_string(), gckind));
         return None;
     }
     let mut st = crate::translator::rtyper::lltypesystem::lltype::Struct::registry_fields(
@@ -1326,8 +1391,90 @@ fn owner_ll_container_with_gckind(
             *layout.ll_struct.borrow_mut() = Some(st.clone());
         }
     }
-    building.remove(&(name.to_string(), gckind));
+    // Every owner a waiting container embeds is finished once nothing is
+    // in progress (`ForwardReference.become`).
+    while !building.any_started()
+        && let Some(waiting) = building.entries.first()
+    {
+        let (name, gckind) = (waiting.name.clone(), waiting.gckind);
+        owner_ll_container_with_gckind(registry, layouts, &name, gckind, building)
+            .unwrap_or_else(|| panic!("forward reference to {name} has no container"));
+    }
     Some(LowLevelType::Struct(Box::new(st)))
+}
+
+/// The finished `Struct` of `name` in its registered flavor.
+fn cached_ll_struct(
+    layout: &crate::codewriter::call::StructLayout,
+    name: &str,
+) -> Option<crate::translator::rtyper::lltypesystem::lltype::Struct> {
+    if name.contains('<') {
+        layout.ll_struct_by_args.borrow().get(name).cloned()
+    } else {
+        layout.ll_struct.borrow().clone()
+    }
+}
+
+/// Target of a pointer to `name`. A pointee that embeds by value an owner
+/// still being built gets its `ForwardReference` now and is built when that
+/// owner is finished: `cpython_struct` hands out `forward` the same way.
+/// Building it here would need the unfinished owner's container.
+fn pointer_target_container(
+    registry: &crate::front::StructFieldRegistry,
+    layouts: &crate::codewriter::call::StructLayoutTable,
+    name: &str,
+    building: &mut PendingContainers,
+) -> Option<crate::translator::rtyper::lltypesystem::lltype::LowLevelType> {
+    use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+
+    if building.any_started()
+        && embeds_started_owner(registry, layouts, name, building, &mut Vec::new())
+    {
+        let (sid, layout) = layout_for_owner(layouts, generic_owner_lookup(name))?;
+        let entry = building.hand_out(sid, name, layout.gckind);
+        return Some(LowLevelType::ForwardReference(Box::new(
+            building.entries[entry].fwd.clone(),
+        )));
+    }
+    owner_ll_container(registry, layouts, name, building)
+}
+
+/// Whether `name` holds, through by-value fields only, an owner whose
+/// fields are being typed.
+fn embeds_started_owner(
+    registry: &crate::front::StructFieldRegistry,
+    layouts: &crate::codewriter::call::StructLayoutTable,
+    name: &str,
+    building: &PendingContainers,
+    seen: &mut Vec<String>,
+) -> bool {
+    let lookup = generic_owner_lookup(name);
+    let Some((sid, layout)) = layout_for_owner(layouts, lookup) else {
+        return false;
+    };
+    let Some(rows) = registry.field_rows(lookup) else {
+        return false;
+    };
+    // A finished container has finished by-value fields.
+    if cached_ll_struct(&layout, name).is_some() || seen.iter().any(|have| have == name) {
+        return false;
+    }
+    if building
+        .position(sid, name, layout.gckind)
+        .is_some_and(|entry| building.entries[entry].started)
+    {
+        return true;
+    }
+    seen.push(name.to_string());
+    rows.iter().any(|row| {
+        if row.name.is_empty() || row.is_fieldless_enum {
+            return false;
+        }
+        let concrete = instantiate_field_spelling(registry, name, &row.ty);
+        let concrete = concrete.trim();
+        field_spelling_is_by_value(registry, layouts, concrete)
+            && embeds_started_owner(registry, layouts, concrete, building, seen)
+    })
 }
 
 /// Registry and layout keys drop the argument list (`Raw<f64>` → `Raw`).
@@ -1651,13 +1798,7 @@ fn enum_base_field_lltype(
     registry: &crate::front::StructFieldRegistry,
     layouts: &crate::codewriter::call::StructLayoutTable,
     spelling: &str,
-    building: &mut HashMap<
-        (
-            String,
-            crate::translator::rtyper::lltypesystem::lltype::GcKind,
-        ),
-        crate::translator::rtyper::lltypesystem::lltype::ForwardReference,
-    >,
+    building: &mut PendingContainers,
 ) -> Option<crate::translator::rtyper::lltypesystem::lltype::LowLevelType> {
     use crate::translator::rtyper::lltypesystem::lltype::{LowLevelType, Ptr, PtrTarget};
 
@@ -1666,7 +1807,7 @@ fn enum_base_field_lltype(
         return None;
     }
     if let Some(intern) = payload_enum_layout_intern(registry, layouts, lookup) {
-        let container = owner_ll_container(registry, layouts, &intern, building)?;
+        let container = pointer_target_container(registry, layouts, &intern, building)?;
         let to = match container {
             LowLevelType::Struct(st) => PtrTarget::Struct(*st),
             LowLevelType::ForwardReference(fwd) => PtrTarget::ForwardReference(*fwd),
@@ -1754,13 +1895,7 @@ fn field_spelling_lltype(
     spelling: &str,
     parent_gckind: crate::translator::rtyper::lltypesystem::lltype::GcKind,
     field_index: usize,
-    building: &mut HashMap<
-        (
-            String,
-            crate::translator::rtyper::lltypesystem::lltype::GcKind,
-        ),
-        crate::translator::rtyper::lltypesystem::lltype::ForwardReference,
-    >,
+    building: &mut PendingContainers,
 ) -> crate::translator::rtyper::lltypesystem::lltype::LowLevelType {
     use crate::translator::rtyper::lltypesystem::lltype::{GcKind, LowLevelType};
 
@@ -1801,6 +1936,15 @@ fn field_spelling_lltype(
         if pointee == "i8" && (spelling.starts_with("*const ") || parent_gckind == GcKind::Raw) {
             return LowLevelType::Address;
         }
+        // `&*mut T` holds the raw pointer word (`project_struct_field_type`).
+        let word = crate::front::typestr::borrowed_pointer_word(spelling);
+        if word != spelling
+            && let Some(target) = crate::front::typestr::peel_pointer_prefix(word)
+            && scalar_lltype(target).is_none()
+            && !is_str_layout_pointee(target)
+        {
+            return pointer_field_lltype(registry, layouts, target, building);
+        }
         return pointer_field_lltype(registry, layouts, &pointee, building);
     }
     if let Some(scalar) = scalar_lltype(spelling) {
@@ -1831,20 +1975,43 @@ fn field_spelling_lltype(
     let Some(container) = owner_ll_container(registry, layouts, spelling, building) else {
         return LowLevelType::Address;
     };
-    // A by-value field is the container itself. An unresolved forward
-    // reference cannot be inlined (`_note_inlined_into`), and a Gc container
+    // A by-value field is the container itself (`_note_inlined_into`), so its
+    // owner is finished first (`pointer_target_container`). A Gc container
     // can only be inlined as field 0 of a Gc struct.
+    if matches!(container, LowLevelType::ForwardReference(ref fwd) if fwd.resolved().is_none()) {
+        let owner = building
+            .entries
+            .iter()
+            .rfind(|entry| entry.started)
+            .map_or("<no owner>", |entry| entry.name.as_str());
+        panic!("{owner} embeds {spelling} by value before {spelling} is finished");
+    }
     let child_gc = container._gckind();
-    let unresolved =
-        matches!(container, LowLevelType::ForwardReference(ref fwd) if fwd.resolved().is_none());
-    let can_inline = !unresolved
-        && (child_gc == GcKind::Raw
-            || (child_gc == GcKind::Gc && parent_gckind == GcKind::Gc && field_index == 0));
+    let can_inline = child_gc == GcKind::Raw
+        || (child_gc == GcKind::Gc && parent_gckind == GcKind::Gc && field_index == 0);
     if can_inline && container.is_container_type() {
         container
     } else {
         LowLevelType::Address
     }
+}
+
+/// Whether [`field_spelling_lltype`] inlines the owner `spelling` names:
+/// none of its pointer, scalar or string-family arms takes the field.
+fn field_spelling_is_by_value(
+    registry: &crate::front::StructFieldRegistry,
+    layouts: &crate::codewriter::call::StructLayoutTable,
+    spelling: &str,
+) -> bool {
+    let lookup = generic_owner_lookup(spelling);
+    !string_family_gc_field_declares_strptr(spelling)
+        && fat_box_field_lltype(spelling).is_none()
+        && fat_dyn_pointer_field_lltype(spelling).is_none()
+        && (option_keeps_tag(spelling) || peel_one_pointer(spelling).is_none())
+        && scalar_lltype(spelling).is_none()
+        && niche_word_lltype(spelling).is_none()
+        && option_raw_word_payload_pointee(registry, spelling).is_none()
+        && payload_enum_layout_intern(registry, layouts, lookup).is_none()
 }
 
 /// Payload pointee of `Option<T>` when `T` is a harvested raw-word owner.
@@ -1877,13 +2044,7 @@ fn pointer_field_lltype(
     registry: &crate::front::StructFieldRegistry,
     layouts: &crate::codewriter::call::StructLayoutTable,
     pointee: &str,
-    building: &mut HashMap<
-        (
-            String,
-            crate::translator::rtyper::lltypesystem::lltype::GcKind,
-        ),
-        crate::translator::rtyper::lltypesystem::lltype::ForwardReference,
-    >,
+    building: &mut PendingContainers,
 ) -> crate::translator::rtyper::lltypesystem::lltype::LowLevelType {
     use crate::translator::rtyper::lltypesystem::lltype::{LowLevelType, Ptr, PtrTarget};
 
@@ -1906,7 +2067,12 @@ fn pointer_field_lltype(
         let _ = scalar;
         return LowLevelType::Address;
     }
-    let Some(container) = owner_ll_container(registry, layouts, pointee, building) else {
+    // The name table drops pointer markers, so `*mut T` would find the
+    // layout of `T` and type `*mut *mut T` as `Ptr(T)`.
+    if crate::front::typestr::peel_pointer_prefix(pointee).is_some() {
+        return LowLevelType::Address;
+    }
+    let Some(container) = pointer_target_container(registry, layouts, pointee, building) else {
         return LowLevelType::Address;
     };
     let to = match container {
@@ -5284,6 +5450,27 @@ impl Bookkeeper {
         projected
     }
 
+    /// `llannotation.py` `lltype_to_annotation` of `Ptr(GcArray)` for a
+    /// declared-Gc `{integer, [T; 0]}` wrapper pointer. Same projection
+    /// [`Self::project_struct_field_type`] already builds for that
+    /// spelling (`gcarray_wrapper_items_field` →
+    /// [`Self::stable_gcarray_wrapper_list`] for an object ITEM).
+    /// `None` when the peeled root is not that wrapper.
+    pub(crate) fn gcarray_wrapper_ptr_annotation(
+        self: &Rc<Self>,
+        spelling: &str,
+    ) -> Option<SomeValue> {
+        let mut root = spelling.trim();
+        if let Some(pointee) = crate::front::typestr::peel_pointer_prefix(root) {
+            root = pointee.trim().trim_start_matches("mut ");
+        }
+        let is_wrapper = {
+            let guard = self.struct_fields.borrow();
+            gcarray_wrapper_items_field(root, guard.as_deref()).is_some()
+        };
+        is_wrapper.then(|| self.project_struct_field_type(spelling))
+    }
+
     /// `RDict<K, V>` / `RDict<K, V, S>` at an insert/get cast
     /// (`rordereddict.py` `OrderedDictRepr`). The hasher is not a
     /// lattice type. `is_r_dict` stays false: a custom eq/hash dict
@@ -7890,7 +8077,9 @@ impl Bookkeeper {
     /// `binaryop.py` `is__default` const-folds `is_(opt, None)` unless
     /// `can_be_None`. Field projection already unions the payload with
     /// `s_None`; an unregistered payload is a classdef-less instance
-    /// (or `s_str0`) then noneified. The intern gate is
+    /// (or `s_str0`) then noneified. A `Ptr(GcArray)` payload is the
+    /// `SomeList` its field projects to, and `SomeList.can_be_none()` is
+    /// always True (`annotator/model.py`). The intern gate is
     /// [`Self::is_niche_option_gc_payload_spelling`].
     pub(crate) fn niche_option_gc_payload_annotation(
         bookkeeper: Option<&Rc<Self>>,
@@ -7900,9 +8089,9 @@ impl Bookkeeper {
         let from_option = bookkeeper.map(|bk| bk.project_struct_field_type(root));
         let from_inner = bookkeeper.map(|bk| bk.project_struct_field_type(inner));
         let s = match from_option {
-            Some(s @ (SomeValue::Instance(_) | SomeValue::String(_))) => s,
+            Some(s @ (SomeValue::Instance(_) | SomeValue::String(_) | SomeValue::List(_))) => s,
             _ => match from_inner {
-                Some(s @ (SomeValue::Instance(_) | SomeValue::String(_))) => s,
+                Some(s @ (SomeValue::Instance(_) | SomeValue::String(_) | SomeValue::List(_))) => s,
                 _ => {
                     let pointee = inner
                         .strip_prefix("*mut ")
@@ -9172,12 +9361,16 @@ impl Bookkeeper {
 
     /// Per-member call through a harvested fn-pointer VALUE.
     ///
-    /// `rtyper/extfunc.py` `ExtFuncEntry` / `register_external` types a
-    /// call to a function the annotator cannot see from its declared
-    /// signature; a member pyre failed to annotate is treated the same
-    /// way. Consistent with `normalizecalls` + lltype `indirect_call` on
-    /// `Ptr(FuncType)` yielding `FuncType.RESULT`. Direct calls to a
-    /// failed callee still raise (`FunctionDesc.pycall` / `cachedgraph`).
+    /// A member that failed to annotate contributes `FuncType.RESULT` of
+    /// the pointer type, as `SomePtr.call` (`llannotation.py`) does for a
+    /// pointer value that may reach a function without a graph. The call
+    /// then rtypes as `PtrRepr.rtype_simple_call` (`rptr.py`):
+    /// `indirect_call` with no graph list, which `graphanalyze.py`
+    /// `analyze` answers with `top_result()`. Upstream makes that choice
+    /// for the whole pointer value; doing it per member of a `SomePBC` is
+    /// a pyre shape with no upstream counterpart, to be replaced by the
+    /// family-level choice. Direct calls to a failed callee still raise
+    /// (`FunctionDesc.pycall` / `cachedgraph`).
     ///
     /// A member another subject annotated after its substitution is called
     /// again; its mark goes away when that call succeeds.
@@ -12499,7 +12692,7 @@ mod tests {
             },
         );
         let layouts = cc.struct_layouts_handle();
-        let mut building = HashMap::new();
+        let mut building = PendingContainers::default();
         let container =
             owner_ll_container(&registry, &layouts, owner, &mut building).expect("STRUCT");
         let LowLevelType::Struct(st) = container else {
@@ -12581,12 +12774,12 @@ mod tests {
         );
         let layouts = cc.struct_layouts_handle();
         let first = {
-            let mut building = HashMap::new();
+            let mut building = PendingContainers::default();
             owner_ll_container_with_gckind(&registry, &layouts, owner, GcKind::Gc, &mut building)
                 .expect("first rebuild")
         };
         let second = {
-            let mut building = HashMap::new();
+            let mut building = PendingContainers::default();
             owner_ll_container_with_gckind(&registry, &layouts, owner, GcKind::Gc, &mut building)
                 .expect("second rebuild")
         };
@@ -21857,7 +22050,7 @@ mod tests {
         let layouts = cc.struct_layouts_handle();
         bk.set_struct_layouts(layouts.clone());
 
-        let mut building = HashMap::new();
+        let mut building = PendingContainers::default();
         let container = owner_ll_container(&registry, &layouts, owner, &mut building)
             .expect("GC owner lays out");
         let LowLevelType::Struct(st) = container else {
@@ -22037,6 +22230,173 @@ mod tests {
             GcKind::Raw,
             "Gc flavor must not replace the cached ll_struct"
         );
+    }
+
+    /// `Head.class -> Class`, and `Class` embeds `Head` two levels deep:
+    /// the types of all three are the same whichever is asked first.
+    fn embedded_header_cycle_is_order_independent(
+        gckind: crate::translator::rtyper::lltypesystem::lltype::GcKind,
+    ) {
+        use crate::translator::rtyper::lltypesystem::lltype::{LowLevelType, PtrTarget};
+
+        let [head, sized, class] = ["fixture::Head", "fixture::SizedHead", "fixture::Class"];
+        let mut reg = crate::front::StructFieldRegistry::default();
+        for (owner, rows) in [
+            (
+                head,
+                vec![
+                    ("count", "isize"),
+                    ("class", "*mut fixture::Class"),
+                    ("table", "*mut *mut fixture::Class"),
+                    ("borrowed", "&*mut fixture::Class"),
+                ],
+            ),
+            (sized, vec![("base", "fixture::Head"), ("size", "isize")]),
+            (
+                class,
+                vec![
+                    ("base", "fixture::SizedHead"),
+                    ("parent", "*mut fixture::Class"),
+                ],
+            ),
+        ] {
+            reg.fields.insert(
+                owner.to_string(),
+                rows.into_iter()
+                    .map(|(name, ty)| (name.to_string(), ty.to_string()))
+                    .collect::<Vec<_>>(),
+            );
+        }
+        let build = |order: [&str; 3]| -> Vec<LowLevelType> {
+            let (layouts, _ids) =
+                crate::test_support::layout_table_for(&[head, sized, class], gckind);
+            for owner in order {
+                owner_ll_container(&reg, &layouts, owner, &mut PendingContainers::default())
+                    .unwrap_or_else(|| panic!("{owner} has a container"));
+            }
+            [head, sized, class]
+                .into_iter()
+                .map(|owner| {
+                    owner_ll_container(&reg, &layouts, owner, &mut PendingContainers::default())
+                        .expect("cached container")
+                })
+                .collect()
+        };
+        let field = |container: &LowLevelType, name: &str| -> LowLevelType {
+            let LowLevelType::Struct(st) = container else {
+                panic!("a finished owner is a Struct, got {container:?}");
+            };
+            st.getattr_field_type(name)
+                .unwrap_or_else(|| panic!("{} has no {name}", st._name))
+        };
+        let expected = build([class, sized, head]);
+        for order in [
+            [head, sized, class],
+            [head, class, sized],
+            [sized, head, class],
+            [sized, class, head],
+            [class, head, sized],
+        ] {
+            let built = build(order);
+            assert!(
+                field(&built[1], "base") == built[0],
+                "{gckind:?} {order:?}: SizedHead.base is Head by value, got {:?}",
+                field(&built[1], "base")
+            );
+            assert!(
+                field(&built[2], "base") == built[1],
+                "{gckind:?} {order:?}: Class.base is SizedHead by value"
+            );
+            assert!(
+                field(&built[0], "table") == LowLevelType::Address,
+                "{gckind:?} {order:?}: a pointer to a pointer is a slot, got {:?}",
+                field(&built[0], "table")
+            );
+            assert!(
+                field(&built[0], "borrowed") == field(&built[0], "class"),
+                "{gckind:?} {order:?}: a borrow of a pointer is that pointer, got {:?}",
+                field(&built[0], "borrowed")
+            );
+            let LowLevelType::Ptr(ptr) = field(&built[0], "class") else {
+                panic!("{gckind:?} {order:?}: Head.class is a Ptr");
+            };
+            let target = match ptr.TO {
+                PtrTarget::ForwardReference(fwd) => {
+                    fwd.resolved().expect("no forward reference stays open")
+                }
+                target => LowLevelType::from(target),
+            };
+            assert!(
+                target == built[2],
+                "{gckind:?} {order:?}: Head.class -> Class"
+            );
+            assert!(built == expected, "{gckind:?} {order:?}: types differ");
+        }
+        assert!(matches!(&expected[0], LowLevelType::Struct(st) if st._gckind == gckind));
+    }
+
+    #[test]
+    fn raw_header_embedded_behind_its_own_pointer_is_order_independent() {
+        embedded_header_cycle_is_order_independent(
+            crate::translator::rtyper::lltypesystem::lltype::GcKind::Raw,
+        );
+    }
+
+    #[test]
+    fn gc_header_embedded_behind_its_own_pointer_is_order_independent() {
+        embedded_header_cycle_is_order_independent(
+            crate::translator::rtyper::lltypesystem::lltype::GcKind::Gc,
+        );
+    }
+
+    /// `inner::Twin` names one STRUCT, but two owners end in that path, so
+    /// it has no rows.
+    #[test]
+    fn owner_spelling_without_rows_has_no_container_after_its_struct_is_built() {
+        use crate::translator::rtyper::lltypesystem::lltype::GcKind;
+
+        let [left, right] = ["left::inner::Twin", "right::inner::Twin"];
+        let sid = majit_ir::descr::StructId::from_canonical(left);
+        let _ids =
+            crate::test_support::register_struct_ids_serialized(std::collections::HashMap::from([
+                (left.to_string(), Some(sid)),
+                ("inner::Twin".to_string(), Some(sid)),
+            ]));
+        let mut reg = crate::front::StructFieldRegistry::default();
+        for owner in [left, right] {
+            reg.fields.insert(
+                owner.to_string(),
+                vec![("count".to_string(), "isize".to_string())],
+            );
+        }
+        let mut cc = crate::call::CallControl::new();
+        cc.set_struct_layout(
+            sid,
+            crate::call::StructLayout {
+                size: 8,
+                align: 8,
+                gckind: GcKind::Raw,
+                repr_transparent: false,
+                fields: vec![crate::call::StructFieldLayout {
+                    name: "count".into(),
+                    offset: 0,
+                    size: 8,
+                    flag: majit_ir::descr::ArrayFlag::Signed,
+                    field_type: majit_ir::value::Type::Int,
+                    rank: None,
+                }],
+                host: None,
+                ll_struct: std::cell::RefCell::new(None),
+                ll_struct_by_args: Default::default(),
+            },
+        );
+        let layouts = cc.struct_layouts_handle();
+        let container = |name: &str| {
+            owner_ll_container(&reg, &layouts, name, &mut PendingContainers::default())
+        };
+        assert!(container("inner::Twin").is_none(), "asked first");
+        assert!(container(left).is_some());
+        assert!(container("inner::Twin").is_none(), "asked after its STRUCT");
     }
 
     #[test]
@@ -25263,17 +25623,28 @@ mod tests {
         );
 
         FunctionDesc::consider_call_site(&[fd_ok.clone(), fd_bad.clone()], &args, &s_int, None)
-            .expect("consider_call_site skips an open family");
+            .expect("consider_call_site records the annotated members");
         let cf = fd_ok
             .borrow()
             .base
             .getcallfamily()
             .expect("call family materializes");
-        assert_eq!(
-            cf.borrow().total_calltable_size,
-            0,
-            "substituted family adds no calltable row"
-        );
+        let ok_key = fd_ok.borrow().base.identity;
+        let bad_key = fd_bad.borrow().base.identity;
+        {
+            let cf = cf.borrow();
+            assert_eq!(cf.total_calltable_size, 1);
+            let row = &cf.calltables.values().next().expect("one shape")[0];
+            assert!(row.contains_key(&ok_key));
+            assert!(
+                !row.contains_key(&bad_key),
+                "the substituted member has no graph"
+            );
+            assert!(
+                cf.descs.contains_key(&bad_key),
+                "the families merge whether or not the row names every member"
+            );
+        }
 
         let direct = SomePBC::new(vec![DescEntry::function(fd_bad.clone())], false);
         assert!(direct.base.const_box.is_some());
@@ -26810,7 +27181,7 @@ mod tests {
             },
         );
         let layouts = cc.struct_layouts_handle();
-        let mut building = std::collections::HashMap::new();
+        let mut building = PendingContainers::default();
         let field_t = field_spelling_lltype(&reg, &layouts, &bag, GcKind::Raw, 0, &mut building);
         let LowLevelType::Ptr(ptr) = field_t else {
             panic!("Option of a raw-word owner must intern as Ptr of the payload, got {field_t:?}");
@@ -26847,18 +27218,12 @@ mod tests {
     fn empty_field_spelling_ctx() -> (
         crate::front::StructFieldRegistry,
         crate::codewriter::call::StructLayoutTable,
-        std::collections::HashMap<
-            (
-                String,
-                crate::translator::rtyper::lltypesystem::lltype::GcKind,
-            ),
-            crate::translator::rtyper::lltypesystem::lltype::ForwardReference,
-        >,
+        PendingContainers,
     ) {
         (
             crate::front::StructFieldRegistry::default(),
             crate::codewriter::call::StructLayoutTable::default(),
-            std::collections::HashMap::new(),
+            PendingContainers::default(),
         )
     }
 

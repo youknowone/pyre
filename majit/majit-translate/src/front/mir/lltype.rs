@@ -2199,7 +2199,12 @@ pub(crate) fn collect_fun_decl_identity_aliases(
 /// still declined by [`foreign_opaque_method_result_valuetype`].  A
 /// zero-arg method on an opaque owner (`Default::default`) has no
 /// `self`; it is harvested with the opaque-owner methods because
-/// `opaque_nullary_impl_target` emits that path.
+/// `opaque_nullary_impl_target` emits that path. A zero-arg trait-impl
+/// associated function whose Self is a primitive (no TypeDecl) is the
+/// same residual: `impl_method_owner_for_fundecl` has no ADT, and
+/// [`opaque_nullary_impl_segments`] names the impl identity
+/// `spec_segments` already uses for `impl PartialOrd<char> for char`
+/// (`ClassDesc.lookup` / `extfunc.py` `register_external`).
 ///
 /// A bodyless trait-impl method on a Struct owner is harvested too
 /// (`Iterator::next` after CHARON includes `RangeInclusive`). Including
@@ -2284,6 +2289,25 @@ pub(crate) fn collect_foreign_opaque_method_externals(
             out.push((segments, signature, result_ty, fun_decl_identity));
             continue;
         }
+        if let Some(harvest) = opaque_nullary_impl_segments(llbc, fd, struct_fields) {
+            let Some(result_ty) =
+                foreign_opaque_method_result_valuetype(&fd.signature.output, llbc, struct_fields)
+            else {
+                continue;
+            };
+            let signature = Signature::new(fundecl_stub_argnames(fd), None, None);
+            let fun_decl_identity = registered_path_for_fun_decl(llbc, fd);
+            if harvest != fun_decl_identity.segments {
+                out.push((
+                    harvest.clone(),
+                    signature.clone(),
+                    result_ty.clone(),
+                    fun_decl_identity.clone(),
+                ));
+            }
+            out.push((harvest, signature, result_ty, fun_decl_identity));
+            continue;
+        }
         if let Some(row) = local_crate_opaque_import_external(llbc, fd, struct_fields) {
             out.push(row);
         }
@@ -2339,6 +2363,40 @@ pub(in crate::front::mir) fn local_crate_opaque_import_external(
         result_ty,
         registered_path_for_fun_decl(llbc, fd),
     ))
+}
+
+/// Path `opaque_nullary_impl_target` emits for a zero-arg impl method
+/// whose FunDecl has no unstructured body.
+///
+/// An opaque ADT owner is the existing `Default::default` residual
+/// (`collect_foreign_opaque_method_externals`). A primitive Self has no
+/// TypeDecl, so `impl_method_owner_for_fundecl` declines;
+/// `spec_segments` still names that impl via `render_trait_impl`
+/// (`impl PartialOrd<char> for char`, `ClassDesc.lookup`). A method
+/// with a receiver stays off this path: retargeting it would name
+/// graphs the prepass does not annotate.
+pub(in crate::front::mir) fn opaque_nullary_impl_segments(
+    llbc: &Llbc,
+    fd: &FunDecl,
+    struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
+) -> Option<Vec<String>> {
+    if !fd.signature.inputs.is_empty() {
+        return None;
+    }
+    foreign_opaque_method_result_valuetype(&fd.signature.output, llbc, struct_fields)?;
+    match impl_owner_adt_def_id_for_fundecl(llbc, fd) {
+        Some(owner_def_id) => {
+            let owner_td = llbc.type_by_id(owner_def_id)?;
+            if !matches!(owner_td.kind, TypeDeclKind::Opaque) && !owner_td.published_struct_copy {
+                return None;
+            }
+        }
+        None => {
+            trait_impl_id_for_fundecl(fd)?;
+        }
+    }
+    let leaf = registered_leaf(llbc, fd);
+    Some(spec_segments(llbc, fd, &leaf))
 }
 
 /// Resolve the impl-owner ADT `def_id` of an impl-block method `fd`
@@ -4301,6 +4359,12 @@ fn adt_def_is_raw_storage_at(
     }
     let carrier = llbc.exception_carrier();
     if !carrier.is_empty() && td.item_meta.name_path_str() == carrier {
+        return false;
+    }
+    // rstr `STR` is `GcStruct('rpy_string')`. Its declaration has no `GcType`
+    // seed and its items are integers, so the field walk below would answer
+    // raw. `pointee_is_raw_word` gives the same answer for a pointer to it.
+    if is_rstr_str_layout_declaration(td.item_meta.name_path_str()) {
         return false;
     }
     // Flavor-raw stays `InstanceRepr` with malloc flavor raw
@@ -12106,12 +12170,13 @@ pub(in crate::front::mir) fn inline_struct_field_leaves_for_ty(
         ByValueStructShape::Struct(nested) => {
             let offset = type_decl_struct_field_offset(td, llbc, field_idx);
             // `lltype.py` `Struct._first_struct`: declared index 0 and ABI
-            // offset 0 (or unknown Charon offset on declared field 0).
-            // A later field at offset 0 is not a parent.
-            let offset_zero = match offset {
-                Some(off) => Some(is_first_struct_field(field_idx, Some(off))),
-                None => (field_idx == 0).then_some(true),
-            };
+            // offset 0 (or unknown Charon offset on declared field 0). A later
+            // field is composition even when Charon records no layout for a
+            // generic owner (`RDict.hash_builder`).
+            let offset_zero = Some(match offset {
+                Some(off) => is_first_struct_field(field_idx, Some(off)),
+                None => field_idx == 0,
+            });
             let owner_id = struct_id_for_type_decl(td);
             let owner_is_gc = struct_id_is_declared_gc(gc_struct_ids, owner_id, owner);
             let leaves = collect_by_value_struct_leaves(
@@ -15885,6 +15950,89 @@ pub(in crate::front::mir) fn registered_gc_ptr_class_root_with(
         return None;
     }
     Some(root)
+}
+
+/// STR family or a registered GC struct (`GcType` / first-field ancestor).
+///
+/// This is the body [`Lowering::ptr_pointee_is_gc`] already used for
+/// dest-GCREF splits and `is_null` intern. GCREF erasure and list /
+/// `GcArray` wrappers are not this set; [`ptr_pointee_is_declared_gc`]
+/// adds them.
+pub(in crate::front::mir) fn ptr_pointee_is_str_or_registered_gc(
+    ptr_ty: Option<&TyRef>,
+    llbc: &Llbc,
+    tombstoned: &std::collections::HashSet<String>,
+    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
+    immutable_fields: &ImmutableFieldsTable,
+    raw_alloc_flavor_structs: &std::collections::HashSet<String>,
+) -> bool {
+    let Some(ty) = ptr_ty else {
+        return false;
+    };
+    if tyref_class_root_with(ty, llbc, tombstoned)
+        .is_some_and(|root| is_str_family_class_root(&root))
+    {
+        return true;
+    }
+    if container_declared_gc(
+        ty,
+        llbc,
+        gc_struct_ids,
+        immutable_fields,
+        raw_alloc_flavor_structs,
+    ) == Some(false)
+    {
+        return false;
+    }
+    registered_gc_ptr_class_root_with(
+        ty,
+        llbc,
+        tombstoned,
+        gc_struct_ids,
+        raw_alloc_flavor_structs,
+    )
+    .is_some()
+}
+
+/// Ptr(T) is GC iff T is a declared GC struct (`history.py` `getkind`
+/// of `Ptr(GcStruct)` / `Ptr(GcArray)` / `llmemory.GCREF`).
+///
+/// Yes: W_Root / PyObject-family instances (`gc_struct_ids`), the
+/// STR / UNICODE family (`is_str_family_class_root`), GC arrays
+/// (`is_list_container_spelling` of the pointee), GCREF
+/// (`tyref_is_gcref_spelling`). No: OBJECT_VTABLE (`PyType`),
+/// flavor-raw / declared-raw, primitive address. A typeptr field
+/// (`jtransform.py` `is_typeptr_getset`) is decided by that rule,
+/// not by this predicate.
+pub(in crate::front::mir) fn ptr_pointee_is_declared_gc(
+    ptr_ty: Option<&TyRef>,
+    llbc: &Llbc,
+    tombstoned: &std::collections::HashSet<String>,
+    gc_struct_ids: &std::collections::HashSet<majit_ir::descr::StructId>,
+    immutable_fields: &ImmutableFieldsTable,
+    raw_alloc_flavor_structs: &std::collections::HashSet<String>,
+) -> bool {
+    let Some(ty) = ptr_ty else {
+        return false;
+    };
+    if tyref_is_gcref_spelling(ty, llbc) {
+        return true;
+    }
+    if ptr_pointee_is_str_or_registered_gc(
+        Some(ty),
+        llbc,
+        tombstoned,
+        gc_struct_ids,
+        immutable_fields,
+        raw_alloc_flavor_structs,
+    ) {
+        return true;
+    }
+    let Some(node) = tyref_node(ty, llbc).and_then(|n| strip_ty_indirections(n, llbc)) else {
+        return false;
+    };
+    raw_ptr_pointee_container_root(node, llbc)
+        .is_some_and(|root| majit_ir::descr::is_list_container_spelling(&root))
 }
 
 /// True when `ty` is `llmemory.GCREF`: exactly one pointer onto `GCREFOpaque`.

@@ -8935,7 +8935,10 @@ impl CallControl {
             } else {
                 crate::front::mir::positional_shape_rows(name)?
                     .iter()
-                    .map(|row| (row.name.clone(), row.ty.clone()))
+                    .map(|row| {
+                        let ty = self.struct_fields.erase_raw_struct_pointer(&row.ty);
+                        (row.name.clone(), ty.to_string())
+                    })
                     .collect()
             };
             // `rtuple.py TUPLE_TYPE`: every rtyper tuple `tuple{n}<...>` is a
@@ -9144,6 +9147,20 @@ impl CallControl {
             optional,
             declared: row.native_vec.is_some(),
         })
+    }
+
+    /// `descr.py` `get_type_flag` of a declared field or item type, with
+    /// the pointee's `_gckind` read from the harvested registry.
+    pub(crate) fn type_flag(
+        &self,
+        type_str: &str,
+        layout_size: Option<usize>,
+    ) -> (majit_ir::descr::ArrayFlag, majit_ir::value::Type, usize) {
+        get_type_flag_with_size(
+            self.struct_fields.erase_raw_struct_pointer(type_str),
+            &self.raw_alloc_flavor_structs,
+            layout_size,
+        )
     }
 
     /// RPython: ordered `STRUCT._names` + field types for descriptor layout
@@ -9540,7 +9557,7 @@ impl CallControl {
                 majit_ir::value::Type::Ref,
             )
         } else if let Some(elem) = elem_ref {
-            let (f, t, s) = get_type_flag(elem, &self.raw_alloc_flavor_structs);
+            let (f, t, s) = self.type_flag(elem, None);
             (f, s, t)
         } else {
             (
@@ -10157,10 +10174,8 @@ impl CallControl {
                         self, owner_root,
                     )
                     .and_then(|_| enum_variant_word_int_option_seat(fty));
-                let (flag, ir_type, field_size) =
-                    variant_word_int_option_seat.unwrap_or_else(|| {
-                        get_type_flag_with_size(fty, &self.raw_alloc_flavor_structs, layout_size)
-                    });
+                let (flag, ir_type, field_size) = variant_word_int_option_seat
+                    .unwrap_or_else(|| self.type_flag(fty, layout_size));
                 // `heaptracker.py all_fielddescrs` / `get_fielddescr_index_in`
                 // open with `if FIELD is lltype.Void: continue`, so a zero-sized
                 // field is in neither the descr list nor the positional census.
@@ -10565,8 +10580,7 @@ impl CallControl {
                 .struct_layout_for(fty)
                 .map(|layout| layout.size)
                 .filter(|&s| s > 0);
-            let (flag, ir_type, field_size) =
-                get_type_flag_with_size(fty, &self.raw_alloc_flavor_structs, layout_size);
+            let (flag, ir_type, field_size) = self.type_flag(fty, layout_size);
             if ir_type == majit_ir::value::Type::Void || fname == "typeptr" {
                 continue;
             }
@@ -10838,8 +10852,7 @@ impl CallControl {
             for row in fields {
                 let fname = &row.name;
                 let fty = &row.ty;
-                let (flag, ir_type, field_size) =
-                    get_type_flag(fty, &self.raw_alloc_flavor_structs);
+                let (flag, ir_type, field_size) = self.type_flag(fty, None);
                 // Same skip, same reason as `fielddescrof_concrete`: this walk
                 // hands its match to `field_pos_in`, and `heaptracker.py
                 // all_interiorfielddescrs` / `get_fielddescr_index_in` both drop
@@ -22287,8 +22300,7 @@ fn all_interiorfielddescrs(
     for row in fields.iter() {
         let field_name = &row.name;
         let field_type_str = &row.ty;
-        let (flag, field_type, field_size) =
-            get_type_flag(field_type_str, &cc.raw_alloc_flavor_structs);
+        let (flag, field_type, field_size) = cc.type_flag(field_type_str, None);
         if field_type == majit_ir::value::Type::Void {
             continue;
         }
@@ -37758,6 +37770,67 @@ mod tests {
         assert_eq!(descr.result_type, 'i');
         assert_eq!(descr.result_size, 8);
         assert!(descr.result_signed);
+    }
+
+    /// `descr.py` `get_type_flag` tests `TYPE.TO._gckind == 'gc'`. A
+    /// pointer to declared raw storage is FLAG_UNSIGNED, so a struct of
+    /// scalars and such pointers is itself raw storage. A pointer to any
+    /// other struct stays FLAG_POINTER and makes its owner a GcStruct.
+    #[test]
+    fn pointer_to_declared_raw_struct_is_an_unsigned_word() {
+        use crate::layout::{HeuristicLayoutProvider, LayoutProvider, provider_pair_fields};
+        use crate::translator::rtyper::lltypesystem::lltype::GcKind;
+        use majit_ir::descr::ArrayFlag;
+
+        let word = crate::layout::target_word_size();
+        let raw = (ArrayFlag::Unsigned, Type::Int, word);
+        let gc = (ArrayFlag::Pointer, Type::Ref, word);
+        let mut fields = crate::front::StructFieldRegistry::default();
+        fields.fields.insert(
+            "raw_flag::Cell".to_string(),
+            vec![
+                ("count".into(), "isize".into()),
+                ("kind".into(), "*mut raw_flag::Kind".into()),
+            ],
+        );
+        fields.fields.insert(
+            "raw_flag::Holder".to_string(),
+            vec![
+                ("cell".into(), "*const raw_flag::Cell".into()),
+                ("node".into(), "*mut raw_flag::Node".into()),
+            ],
+        );
+        for owner in ["raw_flag::Cell", "raw_flag::Kind"] {
+            fields.raw_word_owners.insert(owner.to_string());
+        }
+        let provider = HeuristicLayoutProvider::from_struct_fields(
+            &provider_pair_fields(&fields),
+            &HashSet::new(),
+            &HashMap::new(),
+            &HashSet::new(),
+        );
+        let mut cc = CallControl::new();
+        cc.set_struct_fields(fields);
+        assert_eq!(cc.type_flag("*mut raw_flag::Kind", None), raw);
+        assert_eq!(cc.type_flag("*const raw_flag::Cell", None), raw);
+        assert_eq!(cc.type_flag("*mut raw_flag::Node", None), gc);
+        assert_eq!(cc.type_flag("&raw_flag::Cell", None), gc);
+        assert_eq!(cc.type_flag("&*mut raw_flag::Kind", None), raw);
+        assert_eq!(cc.type_flag("&*mut raw_flag::Node", None), gc);
+
+        let cell = provider.get_struct_layout("raw_flag::Cell").unwrap();
+        assert_eq!(cell.fields[1].flag, ArrayFlag::Unsigned);
+        assert_eq!(cell.effective_gckind(), GcKind::Raw);
+        let holder = provider.get_struct_layout("raw_flag::Holder").unwrap();
+        assert_eq!(holder.fields[0].flag, ArrayFlag::Unsigned);
+        assert_eq!(holder.fields[1].flag, ArrayFlag::Pointer);
+        assert_eq!(holder.effective_gckind(), GcKind::Gc);
+
+        let pair = cc
+            .struct_layout_for("Tuple<*mut raw_flag::Cell,*mut raw_flag::Node>")
+            .expect("a positional shape is laid out on demand");
+        let flags: Vec<ArrayFlag> = pair.fields.iter().map(|field| field.flag).collect();
+        assert_eq!(flags, [ArrayFlag::Unsigned, ArrayFlag::Pointer]);
     }
 
     #[test]
