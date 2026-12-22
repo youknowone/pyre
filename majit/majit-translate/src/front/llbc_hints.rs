@@ -29,7 +29,7 @@ use majit_charon_reader::{
     ullbc::{FunDecl, GlobalDecl, Operand, PlaceKind, Rvalue, StmtKind, TypeDeclKind},
 };
 use std::borrow::Borrow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::flowspace::model::{HOST_ENV, HostObject};
 
@@ -89,6 +89,9 @@ pub fn harvest_hints_from_llbcs<L: Borrow<Llbc>>(llbcs: &[L]) -> HashMap<String,
         let marker_keys = |gd: &GlobalDecl, prefix: &str| {
             harvest_marker_fn_keys(llbc, gd, prefix, &function_paths)
         };
+        // `extregistry.py` `AutoRegisteringType._register` raises
+        // `ValueError` on a second registration of the same function.
+        let mut register_external_first: BTreeMap<String, String> = BTreeMap::new();
         for gd in llbc.iter_global_decls() {
             let path = gd.item_meta.name_path_str();
             // Charon emits a crate-less duplicate Ident for some
@@ -284,11 +287,17 @@ pub fn harvest_hints_from_llbcs<L: Borrow<Llbc>>(llbcs: &[L]) -> HashMap<String,
                          so this signals a Charon encoding change"
                     )
                 });
-                push_hint(
-                    &mut out,
-                    funcptr_marker_call_path_key(fd),
-                    "register_external",
-                );
+                let key = funcptr_marker_call_path_key(fd);
+                if let Some(first) = register_external_first.get(&key) {
+                    if first != path {
+                        panic!(
+                            "register_external: `{key}` is registered twice (`{first}` and `{path}`) (extregistry duplicate)"
+                        );
+                    }
+                } else {
+                    register_external_first.insert(key.clone(), path.to_string());
+                }
+                push_hint(&mut out, key, "register_external");
                 continue;
             }
             // `#[specialize_argtype(N, …)]` emits the body-local

@@ -654,7 +654,8 @@ fn pick_merged_symbolic_decl_idx(group: &[(u32, bool, bool)]) -> Option<u32> {
 }
 
 /// `extregistry.py` `AutoRegisteringType._register` raises `ValueError`
-/// on a duplicate. Same-owner duplicates keep the first.
+/// on a duplicate. Same-owner rows are the same registration (one marker
+/// per artefact is enforced by the harvester).
 fn reject_duplicate_register_external_owners<'a>(
     path: &str,
     owners: impl IntoIterator<Item = Option<&'a str>>,
