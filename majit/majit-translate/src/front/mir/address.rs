@@ -2862,7 +2862,10 @@ impl<'a> Lowering<'a> {
     /// The local a `Some` payload place of a niche `Option<Ref>` names:
     /// the `Option` local itself, or the local `r` borrows for `*r`. A cell
     /// local holds an address, not the word, and is not one.
-    fn niche_option_some_payload_owner(&self, place: &Place) -> Option<usize> {
+    pub(in crate::front::mir) fn niche_option_some_payload_owner(
+        &self,
+        place: &Place,
+    ) -> Option<usize> {
         let base = option_some_payload_base_place(place)?;
         let PlaceKind::Local(local) = base.kind else {
             return None;

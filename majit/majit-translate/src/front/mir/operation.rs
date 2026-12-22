@@ -7768,16 +7768,25 @@ impl<'a> Lowering<'a> {
                                         let value =
                                             self.resolve_place(mir_bb, clone_place(&place))?;
                                         let cell = self.emit_gc_mut_ref_cell(mir_bb, &root, value);
-                                        let locals = place_read_locals(&place)
-                                            .into_iter()
-                                            .filter_map(|l| {
-                                                self.local_var[l].clone().map(|v| (l, v))
-                                            })
-                                            .collect();
+                                        // A niche `Option` payload word is the local's own
+                                        // storage: the copy-out rebinds that local.
+                                        let target = if let Some(owner) =
+                                            self.niche_option_some_payload_owner(&place)
+                                        {
+                                            FnFamilyArgsCopyTarget::Local(owner)
+                                        } else {
+                                            let locals = place_read_locals(&place)
+                                                .into_iter()
+                                                .filter_map(|l| {
+                                                    self.local_var[l].clone().map(|v| (l, v))
+                                                })
+                                                .collect();
+                                            FnFamilyArgsCopyTarget::Place { place, locals }
+                                        };
                                         fn_family_args_captures.push(FnFamilyArgsCapture {
                                             index: i,
                                             root,
-                                            target: FnFamilyArgsCopyTarget::Place { place, locals },
+                                            target,
                                         });
                                         arg_vars.push(cell);
                                         pair_lens.push(None);

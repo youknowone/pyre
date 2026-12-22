@@ -18251,7 +18251,8 @@ pub(in crate::front::mir) struct FnFamilyArgsCapture {
 
 #[derive(Clone)]
 pub(in crate::front::mir) enum FnFamilyArgsCopyTarget {
-    /// `GcMutRefArg::WholeLocal`: rebind this local after the call.
+    /// `GcMutRefArg::WholeLocal`: rebind this local after the call. The `Some` payload of a
+    /// niche `Option` local is recorded here too, because its payload word is the local itself.
     Local(usize),
     /// `GcMutRefArg::Place`: write through this place after the call, resolving it with
     /// the Variables its root and `Index` offset locals held when the tuple was built.
