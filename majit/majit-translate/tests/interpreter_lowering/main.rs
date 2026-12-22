@@ -33,6 +33,7 @@ mod shared_opcode_pop_n;
 mod textio_pending_bytes;
 mod trait_assoc_type_bank;
 mod trait_const_mir;
+mod tuple_items_not_host_vec;
 mod typed_byte_pointer_cast;
 mod unicode_error_codewriter;
 mod unroll_safe_inventory;
