@@ -576,9 +576,9 @@ struct LoopTargetEntry {
     /// Frozen after compile — `Box<[T]>` reflects RPython's no-mutation
     /// contract (compile.py record_loop_or_bridge).
     fail_descrs: Box<[DescrRef]>,
-    /// Position-aligned `FailDescrCell` wrappers — see `CompiledLoop`.
+    /// The `FailDescrCells` this function's guards bake — see `CompiledLoop`.
     /// `publish_family_loop_target` copies the arc into a retargeted entry.
-    fail_descr_cells: Arc<[Box<majit_ir::FailDescrCell>]>,
+    fail_descr_cells: Arc<majit_backend::fail_descr_cell::FailDescrCells>,
     /// Input arity retained for the external-JUMP path. A family publish
     /// keeps this value when it replaces the rest of the entry.
     num_inputs: usize,
@@ -9274,7 +9274,7 @@ pub struct MergedGeneration {
     pub asm_memory_blocks: Vec<majit_backend::AsmMemoryBlock>,
     /// Leaked `[length, data...]` pointers from `allocate_gcmap`.
     pub gcmap_allocs: Vec<i64>,
-    pub fail_descr_cells: Vec<Arc<[Box<majit_ir::FailDescrCell>]>>,
+    pub fail_descr_cells: Vec<Arc<majit_backend::fail_descr_cell::FailDescrCells>>,
     /// Reference-constant table baked by `LoadFromGcTable`, when the merged
     /// function has one.
     pub gc_table: Option<Arc<majit_gc::GcTable>>,
@@ -10255,10 +10255,10 @@ struct CompiledLoop {
     /// `patch_pending_failure_recoveries` after `materialize_loop`.
     pending_guard_tokens: Vec<(DescrRef, usize)>,
     fail_descrs: Box<[DescrRef]>,
-    /// Position-aligned `FailDescrCell` wrappers (`model.py
+    /// The `FailDescrCells` this function's guards bake (`model.py
     /// asmmemmgr_gcreftracers`). Keep-alive root for baked `jf_descr`
     /// thin pointers (`majit_ir::recover_fail_descr_cell`).
-    fail_descr_cells: Arc<[Box<majit_ir::FailDescrCell>]>,
+    fail_descr_cells: Arc<majit_backend::fail_descr_cell::FailDescrCells>,
     num_inputs: usize,
     num_ref_roots: usize,
     max_output_slots: usize,
@@ -11652,12 +11652,12 @@ impl CraneliftMut {
 
     /// Pin the metainterp descr Arcs referenced by this compiled trace
     /// onto the owning CLT's `asmmemmgr_gcreftracers` (`model.py`,
-    /// `assembler.py:820-823 gcreftracers.append(tracer)`).  The raw
-    /// addresses baked into JIT code are `FailDescrCell` thin pointers,
-    /// kept alive separately by `CompiledLoop::fail_descr_cells` /
-    /// `BridgeData::fail_descr_cells`; this tracer pins the inner descrs
-    /// those cells dereference for the same CLT lifetime.  Mirrors
-    /// dynasm's API for late-stamp helpers.
+    /// `assembler.py gcreftracers.append(tracer)`).  The baked
+    /// addresses are `FailDescrCells` cells kept alive by
+    /// `CompiledLoop::fail_descr_cells` (a sealed `GcTable` under a
+    /// collector). This tracer pins the inner descrs those cells
+    /// dereference for the same CLT lifetime.  Mirrors dynasm's API
+    /// for late-stamp helpers.
     pub fn register_fail_descrs(&self, token: &majit_backend::JitCellToken, descrs: &[DescrRef]) {
         // `assembler.py:820-823 gcreftracers.append(tracer)` parity —
         // each `register_fail_descrs` call appends one tracer that
@@ -12459,7 +12459,10 @@ impl CraneliftMut {
         // Pre-scan
         let force_tokens = build_force_token_set(inputargs, ops);
         let mut fail_descrs: Vec<DescrRef> = Vec::new();
-        let mut fail_descr_cells: Vec<Box<majit_ir::FailDescrCell>> = Vec::new();
+        let mut fail_descr_cells = majit_backend::fail_descr_cell::FailDescrCells::new(
+            self.jitframe_facts.fail_descr_cell_type_id(),
+            0,
+        );
         let mut guard_infos: Vec<GuardInfo> = Vec::new();
         let mut max_output_slots: usize = 0;
         let num_inputs = inputargs.len();
@@ -12698,6 +12701,8 @@ impl CraneliftMut {
             &fail_arg_homes,
             finish_arity,
         )?;
+        fail_descr_cells.seal();
+        let fail_descr_cells = Arc::new(fail_descr_cells);
         // `write_pending_failure_recoveries` / `generate_quick_failure`: one
         // out-of-line trampoline per bridgeable guard. Finish and JUMP
         // deadframe exits tail-call the shared helper directly.
@@ -20233,7 +20238,6 @@ impl CraneliftMut {
         // record_loop_or_bridge). Runtime identity is the `jf_descr`
         // descr (`llmodel.py get_latest_descr` / `descr_identity`).
         let fail_descrs: Box<[DescrRef]> = fail_descrs.into_boxed_slice();
-        let fail_descr_cells: Arc<[Box<majit_ir::FailDescrCell>]> = fail_descr_cells.into();
         // history.py:470-499 / x86/regalloc.py:1397 / x86/assembler.py fixup_target_tokens  allow-line-citation
         // parity: set TargetToken._ll_loop_code on every Label in this
         // function, and store the entry on each Label's TargetToken so that
@@ -21044,7 +21048,7 @@ fn collect_guards(
     inputargs: &[InputArgRc],
     counter_slot: Option<usize>,
     fail_descrs: &mut Vec<DescrRef>,
-    fail_descr_cells: &mut Vec<Box<majit_ir::FailDescrCell>>,
+    fail_descr_cells: &mut majit_backend::fail_descr_cell::FailDescrCells,
     guard_infos: &mut Vec<GuardInfo>,
     max_output_slots: &mut usize,
     _attachments: &CpuDescrAttachments,
@@ -21371,11 +21375,9 @@ fn collect_guards(
         // once `fail_locs` are absolute (`regalloc.py consider_guard_value`).
         // x86/assembler.py `get_gcref_from_faildescr` / `AbstractDescr.hide`:
         // FINISH bakes `descr_instance_ptr` of this op's descr into `jf_descr`.
-        // Guards bake the per-emission `FailDescrCell` thin ptr: `Arc<dyn Descr>`
-        // is fat and can't round-trip through a `usize` JIT bake, while
-        // `Arc<FailDescrCell>` is concrete-typed and `Arc::from_raw`
-        // recovers identity without a process-global Weak registry.
-        let cell = majit_ir::FailDescrCell::wrap(descr.clone());
+        // Guards bake the `FailDescrCells` cell (a MiniMark cell under a
+        // collector, a host cell otherwise), kept alive by
+        // `CompiledLoop::fail_descr_cells`.
         let fail_descr_ptr = if is_finish {
             let ptr = majit_ir::descr_instance_ptr(&descr);
             assert!(
@@ -21384,12 +21386,7 @@ fn collect_guards(
             );
             ptr as i64
         } else {
-            // `history.py AbstractDescr.show(cpu, descr_gcref)`
-            // parity — the JIT bake address is recovered by a pure cast
-            // (`majit_ir::recover_fail_descr_cell`) at the guard-fail
-            // C-ABI boundary.  Strong refcount lives on
-            // `CompiledLoop::fail_descr_cells` (this push site below).
-            majit_ir::FailDescrCell::thin_ptr(&cell) as i64
+            fail_descr_cells.push(descr.clone()) as i64
         };
         // Restricted to Resume-family descrs: `_assemble_op` skips
         // bridge logic for non-Resume FailDescrs (PropagateExceptionDescr
@@ -21446,7 +21443,6 @@ fn collect_guards(
             gcmap_slots.append(&mut finish_gcmap_slots);
         }
         fail_descrs.push(descr);
-        fail_descr_cells.push(cell);
         // assembler.py must_save_exception parity (`guard_must_save_exception`).
         let must_save_exception = guard_must_save_exception(op.opcode);
         // `llsupport/assembler.py rebuild_faillocs_from_descr`: walk `rd_locs`,
