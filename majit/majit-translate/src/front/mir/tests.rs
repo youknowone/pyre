@@ -34295,11 +34295,18 @@ fn data_tuple_option_as_mut_payload_reaches_the_call_as_the_existing_cell() {
     );
 
     let OpKind::Call {
-        args: consume_args, ..
+        target: consume_target,
+        args: consume_args,
+        ..
     } = &ops[consume_idx].kind
     else {
         panic!("consume op");
     };
+    assert_eq!(
+        consume_target.call_abi().cell_args,
+        [0],
+        "the call names the argument it passes as a cell"
+    );
     let consume_err = consume_args
         .first()
         .and_then(LinkArg::as_variable)
