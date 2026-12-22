@@ -19762,20 +19762,18 @@ impl<M: Clone> MetaInterp<M> {
                     .and_then(|pos| staticdata.jitcode(pos))
             })
             .unwrap_or_else(|| framestack.frames[section_i].jitcode.clone());
-        let indices =
-            crate::resume::read_frame_liveness_reg_indices(&jitcode, pc, op_live, liveness);
-        let mut order = Vec::with_capacity(indices.total_len());
-        for index in indices.int {
-            order.push((majit_ir::Type::Int, index as usize));
-        }
-        for index in indices.ref_ {
-            order.push((majit_ir::Type::Ref, index as usize));
-        }
-        for index in indices.float {
-            order.push((majit_ir::Type::Float, index as usize));
-        }
+        // `MIFrame.get_current_position_info` is
+        // `jitcode.get_live_vars_info(self.pc, op_live)`. The section's
+        // values were counted off this same record when the numbering was
+        // split into frames, so a pc without one never reaches here.
+        let info = jitcode.get_live_vars_info(pc, op_live);
+        assert!(
+            majit_jitcode::liveness::liveness_record_is_complete(liveness, info),
+            "resume.py enumerate_vars: liveness record {info} is past all_liveness (len {})",
+            liveness.len()
+        );
         assert_eq!(
-            order.len(),
+            liveness[info] as usize + liveness[info + 1] as usize + liveness[info + 2] as usize,
             section.values.len(),
             "resume.py enumerate_vars: live register count must equal the encoded values"
         );
@@ -19785,8 +19783,12 @@ impl<M: Clone> MetaInterp<M> {
         // after that allocate(); `cpu.get_ref_value(deadframe, num)` is
         // a traced slot. Do not snapshot bits into `pending` before
         // `materialize_bridge_virtual`.
-        for (slot, value) in order.iter().zip(section.values.iter()) {
-            let (bank, index) = *slot;
+        let mut values = section.values.iter();
+        let consume = |bank: majit_ir::Type, index: u32| {
+            let index = index as usize;
+            let value = values
+                .next()
+                .expect("resume.py enumerate_vars: one encoded value per live register");
             let (opref, bits) = match value {
                 majit_ir::resumedata::RebuiltValue::Virtual(vidx) => {
                     let ctx = tracing.as_deref_mut().expect(
@@ -19905,6 +19907,11 @@ impl<M: Clone> MetaInterp<M> {
                 };
                 let _ = ctx.try_set_opref_concrete(opref, stamped);
             }
+        };
+        // SAFETY: `liveness_record_is_complete` proved the three count bytes
+        // and the three banks of those lengths (`jitcode.py enumerate_vars`).
+        unsafe {
+            majit_jitcode::codewriter::jitcode::enumerate_vars_by_bank(info, liveness, consume);
         }
         true
     }

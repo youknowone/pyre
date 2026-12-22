@@ -7901,9 +7901,7 @@ impl<S: JitState> JitDriver<S> {
                 // bank callback per live index and stores nothing. Rebuilt
                 // values follow that bank order (int, then ref, then float;
                 // see `FrameLivenessRegIndices`), so one cursor pairs each
-                // index with the next value. The root frame's materialized
-                // indices stay on the trace ctx for `setup_bridge_sym`, which
-                // is static and has no jitcode.
+                // index with the next value.
                 //
                 // The same two conditions `read_frame_liveness_reg_indices`
                 // declines on produce empty banks here, and the count check
@@ -14323,42 +14321,8 @@ impl<S: JitState> JitDriver<S> {
             // `resume.py` `rebuild_from_resumedata` walks every encoded
             // section: `read_jitcode_pos_pc` then `newframe(jitcode)` then
             // `consume_boxes` with that frame's `get_current_position_info`.
-            // Decode each section's live register indices here, where the
-            // jitcode table + `liveness_info` are reachable, and stash them
-            // on the trace ctx. A JitDriver `setup_bridge_sym` (static,
-            // metainterp-blind) reads the root banks back to map each
-            // decoded frame value to its sym slot.
+            // `rebuild_portal_framestack_from_resumedata` below is that walk.
             //
-            // The frame's `pc` word is a position in the frame's OWN
-            // jitcode. A frame resumed inside a runtime-registered jitcode
-            // carries a pc the portal jitcode cannot decode, and reading it
-            // there yields empty banks: every register of that frame then
-            // resumes unset. The dispatch jitcode is only the fallback for
-            // a section without an index.
-            let bridge_liveness = self
-                .attempt()
-                .meta
-                .staticdata
-                .liveness_info()
-                .snapshot_arc();
-            let bridge_reg_indices = bfm.frames.first().and_then(|frame| {
-                let Ok(pc) = usize::try_from(frame.pc) else {
-                    return Some(crate::resume::FrameLivenessRegIndices::default());
-                };
-                let jc = usize::try_from(frame.jitcode_index)
-                    .ok()
-                    .and_then(|pos| {
-                        S::resolve_resume_jitcode(pos)
-                            .or_else(|| self.attempt().meta.staticdata.jitcode(pos))
-                    })
-                    .or_else(|| self.dispatch_jitcode())?;
-                Some(crate::resume::read_frame_liveness_reg_indices(
-                    &jc,
-                    pc,
-                    self.attempt().meta.staticdata.op_live() as u8,
-                    &bridge_liveness,
-                ))
-            });
             // Both `self.attempt().sym` (set above via `self.attempt().sym = Some(sym)`) and
             // `self.attempt().meta.tracing` (set by `start_retrace_from_guard`) must be
             // live by construction at this point. Skipping `setup_bridge_sym`
@@ -14407,9 +14371,6 @@ impl<S: JitState> JitDriver<S> {
                         .tracing
                         .as_mut()
                         .expect("bridge: tracing context must be live");
-                    if let Some(idx) = bridge_reg_indices {
-                        ctx.set_bridge_reg_indices(idx);
-                    }
                     // An entry that asked to apply and has no allocator to apply
                     // through cannot fall back to recording only: nothing else will
                     // write this guard's deferred stores.
@@ -22253,6 +22214,12 @@ mod tests {
                 .attempt()
                 .meta
                 .staticdata
+                .liveness_info()
+                .set(vec![0, 0, 0]);
+            driver
+                .attempt()
+                .meta
+                .staticdata
                 .push_jitcode(jitcode.clone());
         }
         driver.install_extracted_portal_jitcode(jitcode);
@@ -22387,8 +22354,10 @@ mod tests {
         // `blackhole.py _done_with_this_frame` with no terminal image;
         // `seeded_ladder_decline_void_return_finishes_done_with_this_frame`
         // covers that Halt.
+        let mut asm = crate::Assembler::new();
         let foreign = {
             let mut b = crate::jitcode::JitCodeBuilder::new();
+            b.live(&mut asm, &[], &[], &[]);
             b.load_const_i_value(0, 0);
             b.jit_merge_point(0, &[0], &[], &[], &[], &[], &[]);
             b.void_return();
@@ -22402,6 +22371,12 @@ mod tests {
                 .meta
                 .staticdata
                 .set_op_live(i32::from(majit_jitcode::insns::BC_LIVE));
+            driver
+                .attempt()
+                .meta
+                .staticdata
+                .liveness_info()
+                .set(asm.all_liveness().to_vec());
             driver
                 .attempt()
                 .meta
@@ -22718,8 +22693,10 @@ mod tests {
             jc.set_index(0);
             Arc::new(jc)
         };
+        let mut asm = crate::Assembler::new();
         let foreign = {
             let mut b = crate::jitcode::JitCodeBuilder::new();
+            b.live(&mut asm, &[], &[], &[]);
             b.void_return();
             let jc = b.finish();
             jc.set_index(1);
@@ -22731,6 +22708,12 @@ mod tests {
                 .meta
                 .staticdata
                 .set_op_live(i32::from(majit_jitcode::insns::BC_LIVE));
+            driver
+                .attempt()
+                .meta
+                .staticdata
+                .liveness_info()
+                .set(asm.all_liveness().to_vec());
             driver
                 .attempt()
                 .meta
@@ -23909,6 +23892,12 @@ mod tests {
                 .meta
                 .staticdata
                 .set_op_live(i32::from(BC_LIVE));
+            driver
+                .attempt()
+                .meta
+                .staticdata
+                .liveness_info()
+                .set(vec![0, 0, 0]);
             driver
                 .attempt()
                 .meta
