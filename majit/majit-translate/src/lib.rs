@@ -631,8 +631,8 @@ struct CollectedSymbolicDecl {
 
 /// Prefer a harvested `register_external!` marker (`extfunc.py`
 /// `register_external`) over a unique local when several artefacts name
-/// the same path. Group order is artefact then def_id, so the first
-/// marked row is deterministic.
+/// the same path. Duplicate registrations across artefacts are rejected
+/// (`extregistry.py` `AutoRegisteringType._register`).
 fn pick_merged_symbolic_decl_idx(group: &[(u32, bool, bool)]) -> Option<u32> {
     if group.len() == 1 {
         return Some(group[0].0);
@@ -651,6 +651,29 @@ fn pick_merged_symbolic_decl_idx(group: &[(u32, bool, bool)]) -> Option<u32> {
         return Some(local_idx);
     }
     None
+}
+
+/// `extregistry.py` `AutoRegisteringType._register` raises `ValueError`
+/// on a duplicate. Same-owner duplicates keep the first.
+fn reject_duplicate_register_external_owners<'a>(
+    path: &str,
+    owners: impl IntoIterator<Item = Option<&'a str>>,
+) {
+    let mut first: Option<Option<&str>> = None;
+    for owner in owners {
+        match first {
+            None => first = Some(owner),
+            Some(existing) if existing != owner => {
+                let a = existing.unwrap_or("");
+                let b = owner.unwrap_or("");
+                panic!(
+                    "register_external: `{path}` is registered by both `{a}` and `{b}` \
+                     (extregistry duplicate)"
+                );
+            }
+            Some(_) => {}
+        }
+    }
 }
 
 struct SymbolicTargetDeclIndexes {
@@ -736,6 +759,13 @@ impl SymbolicTargetDeclIndexes {
             {
                 group.push(rest.next().expect("peeked"));
             }
+            reject_duplicate_register_external_owners(
+                path,
+                group.iter().filter_map(|&(idx, _, registered_external)| {
+                    registered_external
+                        .then(|| entries[idx as usize].1.registered_external_owner.as_deref())
+                }),
+            );
             if let Some(picked) = pick_merged_symbolic_decl_idx(&group) {
                 by_path.push(picked);
             }
@@ -1981,6 +2011,44 @@ mod target_fnaddr_manifest_tests {
             }
         );
     }
+
+    #[test]
+    #[should_panic(expected = "registered by both")]
+    fn from_rows_rejects_register_external_duplicate_across_artefacts() {
+        let bool_out = serde_json::json!({"Scalar": "Bool"});
+        let llbc_a = foreign_is_decimal_llbc_for(
+            "A",
+            Some("_register_external_function_x"),
+            bool_out.clone(),
+        );
+        let llbc_b =
+            foreign_is_decimal_llbc_for("B", Some("_register_external_function_x"), bool_out);
+        let mut rows = Vec::new();
+        collect_symbolic_target_decls(&llbc_a, &mut rows, false);
+        collect_symbolic_target_decls(&llbc_b, &mut rows, false);
+        let _ = SymbolicTargetDeclIndexes::from_rows(
+            rows,
+            std::collections::BTreeSet::new(),
+            std::collections::BTreeSet::new(),
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "registered by both")]
+    fn unique_symbolic_target_decls_rejects_register_external_duplicate_across_artefacts() {
+        let bool_out = serde_json::json!({"Scalar": "Bool"});
+        let llbc_a = foreign_is_decimal_llbc_for(
+            "A",
+            Some("_register_external_function_x"),
+            bool_out.clone(),
+        );
+        let llbc_b =
+            foreign_is_decimal_llbc_for("B", Some("_register_external_function_x"), bool_out);
+        let mut rows = Vec::new();
+        collect_symbolic_target_decls(&llbc_a, &mut rows, false);
+        collect_symbolic_target_decls(&llbc_b, &mut rows, false);
+        let _ = unique_symbolic_target_decls(rows);
+    }
 }
 
 /// Crate-qualified `Type::method` path when the owner ADT is public.
@@ -2035,6 +2103,13 @@ fn unique_symbolic_target_decls(
             out.push((path, decl));
             continue;
         }
+        reject_duplicate_register_external_owners(
+            &path,
+            group.iter().filter_map(|(decl, _)| {
+                decl.registered_external
+                    .then(|| decl.registered_external_owner.as_deref())
+            }),
+        );
         if let Some((decl, _)) = group
             .iter()
             .find(|(decl, _)| decl.registered_external)
