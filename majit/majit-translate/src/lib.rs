@@ -812,6 +812,26 @@ fn copy_path_fallback_decl_identity(
     }
 }
 
+/// `extfunc.py` `register_external`: a registered function is always a
+/// graphless external funcptr (`ExternalFunctionRepr.get_funcptr`).
+/// `registered_external` is set only on the artefact that holds the marker;
+/// a call from another artefact joins its own unmarked foreign row by id.
+fn prefer_registered_external_decl<'a>(
+    decls: &'a SymbolicTargetDeclIndexes,
+    hit: (&'a str, &'a pipeline::SymbolicTargetDecl),
+) -> (&'a str, &'a pipeline::SymbolicTargetDecl) {
+    if !hit.1.is_local
+        && !hit.1.registered_external
+        && let Some(path_hit) = decls.lookup_by_path(hit.0)
+        && path_hit.1.registered_external
+        && path_hit.1.inputs == hit.1.inputs
+        && path_hit.1.output == hit.1.output
+    {
+        return path_hit;
+    }
+    hit
+}
+
 fn symbolic_fnaddr_targets_from(
     paths: &[(i64, String)],
     call_control: &call::CallControl,
@@ -861,7 +881,10 @@ fn symbolic_fnaddr_targets_from(
                 .filter(|_| !identity.owner_artifact.is_empty())
             {
                 match decls.lookup_by_id(&identity.owner_artifact, def_id) {
-                    Some(hit) => (Some(hit.0), Some(hit.1)),
+                    Some(hit) => {
+                        let hit = prefer_registered_external_decl(decls, hit);
+                        (Some(hit.0), Some(hit.1))
+                    }
                     None => match decls.lookup_by_path(path) {
                         Some(hit) => {
                             decl_by_path_fallback = true;
@@ -1675,6 +1698,18 @@ mod target_fnaddr_manifest_tests {
     }
 
     fn foreign_is_decimal_llbc(funcptr_marker: Option<&str>) -> majit_charon_reader::Llbc {
+        foreign_is_decimal_llbc_for(
+            "fixture",
+            funcptr_marker,
+            serde_json::json!({"Scalar": "Bool"}),
+        )
+    }
+
+    fn foreign_is_decimal_llbc_for(
+        crate_name: &str,
+        funcptr_marker: Option<&str>,
+        output: serde_json::Value,
+    ) -> majit_charon_reader::Llbc {
         fn meta(path: &[&str], is_local: bool) -> serde_json::Value {
             serde_json::json!({
                 "name": path.iter().map(|segment| serde_json::json!({"Ident": [segment, 0]})).collect::<Vec<_>>(),
@@ -1702,7 +1737,7 @@ mod target_fnaddr_manifest_tests {
             "signature": {
                 "is_unsafe": false,
                 "inputs": [{"Scalar": "Char"}],
-                "output": {"Scalar": "Bool"}
+                "output": output
             },
             "body": "Opaque"
         });
@@ -1711,7 +1746,7 @@ mod target_fnaddr_manifest_tests {
                 "charon_version": "0.1.201",
                 "has_errors": false,
                 "translated": {
-                    "crate_name": "fixture",
+                    "crate_name": crate_name,
                     "type_decls": [],
                     "fun_decls": [fun],
                     "global_decls": [],
@@ -1731,7 +1766,7 @@ mod target_fnaddr_manifest_tests {
         let unit_ptr = serde_json::json!({"RawPtr": [{"Tuple": []}, "Const"]});
         let init = serde_json::json!({
             "def_id": 1,
-            "item_meta": meta(&["fixture", "init_elidable_x"], true),
+            "item_meta": meta(&[crate_name, "init_elidable_x"], true),
             "signature": {"is_unsafe": false, "inputs": [], "output": unit_ptr.clone()},
             "src": {"GlobalInitializer": {"id": 0}},
             "body": {
@@ -1766,7 +1801,7 @@ mod target_fnaddr_manifest_tests {
         });
         let global = serde_json::json!({
             "def_id": 0,
-            "item_meta": meta(&["fixture", funcptr_marker], true),
+            "item_meta": meta(&[crate_name, funcptr_marker], true),
             "global_kind": "NamedConst",
             "ty": unit_ptr.clone(),
             "value": {"Value": [0, [{"Call": [
@@ -1778,7 +1813,7 @@ mod target_fnaddr_manifest_tests {
             "charon_version": "0.1.201",
             "has_errors": false,
             "translated": {
-                "crate_name": "fixture",
+                "crate_name": crate_name,
                 "type_decls": [],
                 "fun_decls": [fun, init],
                 "global_decls": [global],
@@ -1894,6 +1929,56 @@ mod target_fnaddr_manifest_tests {
         assert_eq!(
             hit.1.registered_external_owner.as_deref(),
             Some("zzz_holder")
+        );
+    }
+
+    #[test]
+    fn id_hit_prefers_registered_external_row_of_matching_path() {
+        let path = "rustpython_unicode::classify::is_decimal";
+        let bool_out = serde_json::json!({"Scalar": "Bool"});
+        let llbc_a = foreign_is_decimal_llbc_for(
+            "A",
+            Some("_register_external_function_x"),
+            bool_out.clone(),
+        );
+        let llbc_b = foreign_is_decimal_llbc_for("B", None, bool_out);
+        let mut rows = Vec::new();
+        collect_symbolic_target_decls(&llbc_a, &mut rows, false);
+        collect_symbolic_target_decls(&llbc_b, &mut rows, false);
+        let decls = SymbolicTargetDeclIndexes::from_rows(
+            rows,
+            std::collections::BTreeSet::new(),
+            std::collections::BTreeSet::new(),
+        );
+        let id_hit = decls.lookup_by_id("B", 0).expect("B id-hit");
+        assert_eq!(id_hit.0, path);
+        assert!(!id_hit.1.registered_external);
+        let preferred = prefer_registered_external_decl(&decls, id_hit);
+        assert!(preferred.1.registered_external);
+        assert_eq!(preferred.1.registered_external_owner.as_deref(), Some("A"));
+
+        let llbc_b_mismatch =
+            foreign_is_decimal_llbc_for("B", None, serde_json::json!({"Scalar": "U32"}));
+        let mut mismatch_rows = Vec::new();
+        collect_symbolic_target_decls(&llbc_a, &mut mismatch_rows, false);
+        collect_symbolic_target_decls(&llbc_b_mismatch, &mut mismatch_rows, false);
+        let mismatch_decls = SymbolicTargetDeclIndexes::from_rows(
+            mismatch_rows,
+            std::collections::BTreeSet::new(),
+            std::collections::BTreeSet::new(),
+        );
+        let mismatch_hit = mismatch_decls
+            .lookup_by_id("B", 0)
+            .expect("B mismatch id-hit");
+        let kept = prefer_registered_external_decl(&mismatch_decls, mismatch_hit);
+        assert!(!kept.1.registered_external);
+        assert_eq!(kept.1.registered_external_owner, None);
+        assert_eq!(
+            kept.1.output,
+            pipeline::TyShape::Int {
+                signed: false,
+                bits: 32
+            }
         );
     }
 }

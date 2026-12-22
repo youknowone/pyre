@@ -11969,7 +11969,7 @@ pub(crate) fn empty_hint_set() -> &'static std::collections::HashSet<String> {
 ///
 /// This is the function-level half of `JitPolicy.look_inside_graph`
 /// (`rpython/jit/codewriter/policy.py`): `_jit_look_inside_` overrides
-/// everything, and otherwise `_reject_function` rejects an
+/// `_reject_function`, and otherwise `_reject_function` rejects an
 /// `_elidable_function_` callee unconditionally — "explicitly elidable
 /// functions are always opaque".  `call.py find_all_graphs` then never makes
 /// the rejected graph a candidate, so its call sites stay residual.
@@ -11977,7 +11977,7 @@ pub(crate) fn empty_hint_set() -> &'static std::collections::HashSet<String> {
 /// `extfunc.py` `register_external` is the same residual boundary: the
 /// registered function is a graphless external funcptr
 /// (`ExternalFunctionRepr.get_funcptr`), so `"register_external"` rejects
-/// the body here too.
+/// the body here too and wins over `jit_look_inside`.
 ///
 /// The spellings differ only in how the rejection was written down, so
 /// everything that exists to serve a body-less residual boundary — above all
@@ -11993,12 +11993,15 @@ pub(crate) fn empty_hint_set() -> &'static std::collections::HashSet<String> {
 /// token covers all three.
 #[cfg(any(test, feature = "mir-frontend"))]
 pub(crate) fn hints_reject_body(hints: &[String]) -> bool {
+    if hints.iter().any(|h| h == "register_external") {
+        return true;
+    }
     if hints.iter().any(|h| h == "jit_look_inside") {
         return false;
     }
     hints
         .iter()
-        .any(|h| h == "dont_look_inside" || h == "elidable" || h == "register_external")
+        .any(|h| h == "dont_look_inside" || h == "elidable")
 }
 
 /// The set of paths in this LLBC whose bodies [`hints_reject_body`] keeps out
