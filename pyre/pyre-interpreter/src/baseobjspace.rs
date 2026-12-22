@@ -12017,6 +12017,76 @@ pub fn text0_wtf8_w(obj: PyObjectRef) -> Result<&'static Wtf8, PyError> {
     Ok(s)
 }
 
+/// `ObjSpace` buffer-request flags (`pypy/interpreter/baseobjspace.py`).
+/// One home: callers in this crate and `builtins::BUF_SIMPLE` /
+/// `builtins::BUF_WRITABLE` alias these instead of restating the numbers.
+pub const BUF_SIMPLE: i32 = 0x0000;
+pub const BUF_WRITABLE: i32 = 0x0001;
+pub const BUF_FORMAT: i32 = 0x0004;
+pub const BUF_ND: i32 = 0x0008;
+pub const BUF_STRIDES: i32 = 0x0010 | BUF_ND;
+pub const BUF_C_CONTIGUOUS: i32 = 0x0020 | BUF_STRIDES;
+pub const BUF_F_CONTIGUOUS: i32 = 0x0040 | BUF_STRIDES;
+pub const BUF_ANY_CONTIGUOUS: i32 = 0x0080 | BUF_STRIDES;
+pub const BUF_INDIRECT: i32 = 0x0100 | BUF_STRIDES;
+pub const BUF_CONTIG_RO: i32 = BUF_ND;
+pub const BUF_CONTIG: i32 = BUF_ND | BUF_WRITABLE;
+pub const BUF_FULL_RO: i32 = BUF_INDIRECT | BUF_FORMAT;
+pub const BUF_FULL: i32 = BUF_FULL_RO | BUF_WRITABLE;
+
+/// `ObjSpace.check_buf_flags`.
+pub fn check_buf_flags(flags: i32, readonly: bool) -> Result<(), PyError> {
+    if readonly && flags & BUF_WRITABLE == BUF_WRITABLE {
+        return Err(PyError::new(
+            PyErrorKind::BufferError,
+            "Object is not writable.",
+        ));
+    }
+    Ok(())
+}
+
+/// Result of `ObjSpace._try_buffer_w` when an exporter answered.
+///
+/// `Ok(None)` is `BufferInterfaceNotFound` (`pypy/interpreter/buffer.py`).
+pub(crate) enum TryBufferW {
+    /// `W_BytesObject.buffer_w` / `W_BytearrayObject.buffer_w` (`SimpleView`).
+    View(pyre_object::bufferview::BufferView),
+    /// `W_Root.__buffer_w` — the memoryview `w_memoryview_new_python_buffer` built.
+    PythonMemoryView(PyObjectRef),
+}
+
+/// `ObjSpace._try_buffer_w`: layout typeptr tests, then the per-type
+/// function, else `W_Root.buffer_w` → `__buffer_w`.
+///
+/// This slice names `bytes` and `bytearray`. memoryview / array / mmap /
+/// MiniBuffer / PickleBuffer stay on the leftover `buffer_bytes` arms.
+pub(crate) fn try_buffer_w(
+    mut obj: PyObjectRef,
+    flags: i32,
+) -> Result<Option<TryBufferW>, PyError> {
+    unsafe {
+        if pyre_object::bytesobject::is_bytes(obj) {
+            check_buf_flags(flags, true)?;
+            return Ok(Some(TryBufferW::View(
+                pyre_object::bytesobject::w_bytes_buffer_w(obj),
+            )));
+        }
+        if pyre_object::bytearrayobject::is_bytearray(obj) {
+            return Ok(Some(TryBufferW::View(
+                pyre_object::bytearrayobject::w_bytearray_buffer_w(obj),
+            )));
+        }
+        // The `__buffer__` lookup can collect, so `obj` is reloaded after it.
+        let descr =
+            pyre_object::with_roots!(obj => crate::builtins::memoryview_python_buffer_descr(obj));
+        if let Some(descr) = descr {
+            let w_view = crate::builtins::w_memoryview_new_python_buffer(obj, descr, flags)?;
+            return Ok(Some(TryBufferW::PythonMemoryView(w_view)));
+        }
+        Ok(None)
+    }
+}
+
 /// baseobjspace.py charbuf_w — `buffer_w(w_obj, BUF_SIMPLE).as_str()`.
 ///
 /// Every exporter of a C-contiguous read-only buffer qualifies, not only the
@@ -12187,8 +12257,6 @@ pub fn full_ro_buffer_bytes(obj: PyObjectRef) -> Result<Option<SimpleBufferBytes
     buffer_bytes(obj, BufferRequest::FullRo)
 }
 
-pub(crate) const BUF_FULL_RO: i32 = 0x011c;
-
 #[derive(Clone, Copy)]
 enum BufferRequest {
     Simple,
@@ -12202,7 +12270,7 @@ impl BufferRequest {
 
     fn flags(self) -> i32 {
         match self {
-            Self::Simple => 0,
+            Self::Simple => BUF_SIMPLE,
             Self::FullRo => BUF_FULL_RO,
         }
     }
@@ -12240,63 +12308,96 @@ fn buffer_bytes(
             }));
         }
     }
-    let native_export_active = unsafe { crate::builtins::buffer_export_incref(r_obj) };
-    match crate::typedef::buffer_as_bytes_like(r_obj) {
-        Ok(Some(w_bytes)) => {
-            let mut itemsize = if unsafe { pyre_object::interp_array::is_array(r_obj) } {
-                unsafe { pyre_object::interp_array::w_array_itemsize(r_obj) as i64 }
-            } else {
-                1
-            };
-            if let Some(hooks) = crate::importing::optional_module_hooks()
-                && let Some((_, _, _, _, c_itemsize, _)) = (hooks.ctypes_buffer_view)(r_obj)
-            {
-                itemsize = c_itemsize as i64;
+    let r_obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
+    // memoryview / array / mmap / MiniBuffer / ctypes stay in front of
+    // `_try_buffer_w` this slice. Skip that ladder for the unique-layout
+    // `bytes` / `bytearray` exporters so they take `try_buffer_w`.
+    if !unsafe { pyre_object::bytesobject::is_bytes(r_obj) }
+        && !unsafe { pyre_object::bytearrayobject::is_bytearray(r_obj) }
+    {
+        let native_export_active = unsafe { crate::builtins::buffer_export_incref(r_obj) };
+        match crate::typedef::buffer_as_bytes_like(r_obj) {
+            Ok(Some(w_bytes)) => {
+                let mut itemsize = if unsafe { pyre_object::interp_array::is_array(r_obj) } {
+                    unsafe { pyre_object::interp_array::w_array_itemsize(r_obj) as i64 }
+                } else {
+                    1
+                };
+                if let Some(hooks) = crate::importing::optional_module_hooks()
+                    && let Some((_, _, _, _, c_itemsize, _)) = (hooks.ctypes_buffer_view)(r_obj)
+                {
+                    itemsize = c_itemsize as i64;
+                }
+                return Ok(Some(SimpleBufferBytes {
+                    _roots: roots,
+                    data: unsafe { pyre_object::bytesobject::bytes_like_data(w_bytes) }.to_vec(),
+                    itemsize,
+                    native_owner_slot: native_export_active.then_some(obj_slot),
+                    native_export_active,
+                    release_view_slot: None,
+                }));
             }
+            Ok(None) => {
+                debug_assert!(!native_export_active);
+            }
+            Err(error) => {
+                if native_export_active {
+                    unsafe { crate::builtins::buffer_export_decref(r_obj) };
+                }
+                return Err(error);
+            }
+        }
+    }
+
+    let r_obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
+    let w_view = match try_buffer_w(r_obj, flags)? {
+        Some(TryBufferW::View(view)) => {
+            let native_export_active = view.backing().needs_release();
+            let itemsize = view.itemsize();
+            let data = match unsafe { view.as_contiguous_bytes() } {
+                Some(bytes) => bytes.to_vec(),
+                None => unsafe { view.gather() },
+            };
             return Ok(Some(SimpleBufferBytes {
                 _roots: roots,
-                data: unsafe { pyre_object::bytesobject::bytes_like_data(w_bytes) }.to_vec(),
+                data,
                 itemsize,
                 native_owner_slot: native_export_active.then_some(obj_slot),
                 native_export_active,
                 release_view_slot: None,
             }));
         }
-        Ok(None) => {
-            debug_assert!(!native_export_active);
-        }
-        Err(error) => {
-            if native_export_active {
-                unsafe { crate::builtins::buffer_export_decref(r_obj) };
+        Some(TryBufferW::PythonMemoryView(w_view)) => w_view,
+        None => {
+            let r_obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
+            // A C exporter has no `__buffer__` descriptor: its `bf_getbuffer` is
+            // reached through the memoryview acquisition itself.
+            #[cfg(all(
+                feature = "cpyext",
+                not(feature = "sandbox"),
+                any(target_os = "macos", target_os = "linux")
+            ))]
+            let c_exporter = unsafe { crate::cpyext::buffer::exports_buffer(r_obj) };
+            #[cfg(not(all(
+                feature = "cpyext",
+                not(feature = "sandbox"),
+                any(target_os = "macos", target_os = "linux")
+            )))]
+            let c_exporter = false;
+            let r_obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
+            if unsafe { lookup(r_obj, "__buffer__") }.is_none() && !c_exporter {
+                return Ok(None);
             }
-            return Err(error);
+            let r_obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
+            crate::builtins::w_memoryview_new_with_flags(r_obj, flags)?
         }
-    }
+    };
 
-    // Python 3.14 `slot_bf_getbuffer`: use the ordinary memoryview acquisition
-    // path so its exact `_buffer_wrapper(mv, obj)` lease is also used by
-    // bytes-like consumers.  Releasing this outer view invokes the paired
-    // `__release_buffer__` callback with the exact returned memoryview.
+    // Python 3.14 `slot_bf_getbuffer`: the memoryview acquisition's exact
+    // `_buffer_wrapper(mv, obj)` lease is also used by bytes-like consumers.
+    // Releasing this outer view invokes the paired `__release_buffer__`
+    // callback with the exact returned memoryview.
     unsafe {
-        let r_obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
-        // A C exporter has no `__buffer__` descriptor: its `bf_getbuffer` is
-        // reached through the memoryview acquisition itself.
-        #[cfg(all(
-            feature = "cpyext",
-            not(feature = "sandbox"),
-            any(target_os = "macos", target_os = "linux")
-        ))]
-        let c_exporter = crate::cpyext::buffer::exports_buffer(r_obj);
-        #[cfg(not(all(
-            feature = "cpyext",
-            not(feature = "sandbox"),
-            any(target_os = "macos", target_os = "linux")
-        )))]
-        let c_exporter = false;
-        if lookup(r_obj, "__buffer__").is_none() && !c_exporter {
-            return Ok(None);
-        }
-        let w_view = crate::builtins::w_memoryview_new_with_flags(r_obj, flags)?;
         let _ = pyre_object::gc_roots::pin_root(w_view);
         let view_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
         let r_view = pyre_object::gc_roots::shadow_stack_get(view_slot);
@@ -29392,6 +29493,99 @@ mod tests {
         );
         let _ = roots.pin_root(obj);
         assert!(!is_shortcut_dict(roots.get(slot + 7)));
+    }
+
+    /// `ObjSpace.check_buf_flags` / `ObjSpace._try_buffer_w`.
+    #[test]
+    fn check_buf_flags_and_try_buffer_w_bytes_bytearray() {
+        crate::typedef::init_typeobjects();
+        crate::test_hooks::install_hash_hook();
+        assert!(check_buf_flags(BUF_SIMPLE, true).is_ok());
+        assert!(check_buf_flags(BUF_FULL_RO, true).is_ok());
+        assert!(check_buf_flags(BUF_CONTIG_RO, true).is_ok());
+        assert!(check_buf_flags(BUF_C_CONTIGUOUS, true).is_ok());
+        assert!(check_buf_flags(BUF_F_CONTIGUOUS, true).is_ok());
+        assert!(check_buf_flags(BUF_ANY_CONTIGUOUS, true).is_ok());
+        assert!(check_buf_flags(BUF_WRITABLE, false).is_ok());
+        let err = check_buf_flags(BUF_WRITABLE, true).unwrap_err();
+        assert_eq!(err.kind, PyErrorKind::BufferError);
+        assert_eq!(err.message_text(), "Object is not writable.");
+        assert_eq!(
+            check_buf_flags(BUF_FULL, true).unwrap_err().kind,
+            PyErrorKind::BufferError
+        );
+        assert_eq!(
+            check_buf_flags(BUF_CONTIG, true).unwrap_err().kind,
+            PyErrorKind::BufferError
+        );
+
+        let roots = pyre_object::gc_roots::push_roots();
+        let slot = roots.base();
+        let _ = roots.pin_root(pyre_object::bytesobject::w_bytes_from_bytes(b"xy"));
+        let Ok(Some(TryBufferW::View(view))) = try_buffer_w(roots.get(slot), BUF_SIMPLE) else {
+            panic!("bytes exports");
+        };
+        unsafe {
+            assert_eq!(view.as_contiguous_bytes().unwrap(), b"xy");
+        }
+        let err = match try_buffer_w(roots.get(slot), BUF_WRITABLE) {
+            Err(err) => err,
+            Ok(_) => panic!("writable bytes must raise BufferError"),
+        };
+        assert_eq!(err.kind, PyErrorKind::BufferError);
+
+        let _ = roots.pin_root(pyre_object::bytearrayobject::w_bytearray_from_bytes(b"ab"));
+        let ba = roots.get(slot + 1);
+        unsafe {
+            assert_eq!(pyre_object::bytearrayobject::w_bytearray_exports(ba), 0);
+        }
+        let Ok(Some(TryBufferW::View(view))) = try_buffer_w(ba, BUF_WRITABLE) else {
+            panic!("bytearray exports");
+        };
+        unsafe {
+            assert_eq!(view.as_contiguous_bytes().unwrap(), b"ab");
+            assert!(view.backing().needs_release());
+            assert_eq!(pyre_object::bytearrayobject::w_bytearray_exports(ba), 1);
+            view.backing().release_export();
+            assert_eq!(pyre_object::bytearrayobject::w_bytearray_exports(ba), 0);
+        }
+
+        let _ = roots.pin_root(w_int_new(1));
+        assert!(simple_buffer_bytes(roots.get(slot + 2)).unwrap().is_none());
+        assert!(matches!(
+            try_buffer_w(roots.get(slot + 2), BUF_SIMPLE),
+            Ok(None)
+        ));
+        let err = charbuf_w(roots.get(slot + 2)).unwrap_err();
+        assert_eq!(err.kind, PyErrorKind::TypeError);
+        assert_eq!(
+            err.message_text(),
+            "a bytes-like object is required, not 'int'"
+        );
+
+        let got = simple_buffer_bytes(roots.get(slot))
+            .unwrap()
+            .expect("bytes simple");
+        assert_eq!(got.as_bytes(), b"xy");
+        got.releasebuffer();
+
+        let got = simple_buffer_bytes(roots.get(slot + 1))
+            .unwrap()
+            .expect("bytearray simple");
+        assert_eq!(got.as_bytes(), b"ab");
+        unsafe {
+            assert_eq!(
+                pyre_object::bytearrayobject::w_bytearray_exports(roots.get(slot + 1)),
+                1
+            );
+        }
+        got.release();
+        unsafe {
+            assert_eq!(
+                pyre_object::bytearrayobject::w_bytearray_exports(roots.get(slot + 1)),
+                0
+            );
+        }
     }
 }
 

@@ -606,7 +606,7 @@ unsafe fn memoryview_is_native_buffer_descr(descr: PyObjectRef) -> bool {
 
 /// The Python `__buffer__` descriptor selected for `obj`, or `None` when the
 /// type uses a native buffer slot (or has no Python-visible descriptor).
-unsafe fn memoryview_python_buffer_descr(obj: PyObjectRef) -> Option<PyObjectRef> {
+pub(crate) unsafe fn memoryview_python_buffer_descr(obj: PyObjectRef) -> Option<PyObjectRef> {
     unsafe {
         let mut descr = crate::baseobjspace::lookup(obj, "__buffer__")?;
         (!pyre_object::with_roots!(descr => memoryview_is_native_buffer_descr(descr)))
@@ -617,7 +617,7 @@ unsafe fn memoryview_python_buffer_descr(obj: PyObjectRef) -> Option<PyObjectRef
 /// CPython 3.14 `slot_bf_getbuffer`: call Python `__buffer__(flags)`, acquire
 /// the returned memoryview, allocate `_buffer_wrapper(mv, obj)`, and copy its
 /// geometry while replacing only `Py_buffer.obj` with that wrapper.
-unsafe fn w_memoryview_new_python_buffer(
+pub(crate) unsafe fn w_memoryview_new_python_buffer(
     w_obj: PyObjectRef,
     w_descr: PyObjectRef,
     flags: i32,
@@ -26554,8 +26554,8 @@ fn bytes_like_required(obj: PyObjectRef) -> crate::PyError {
 }
 
 /// `ObjSpace.BUF_SIMPLE` / `ObjSpace.BUF_WRITABLE` (`baseobjspace.py`).
-pub const BUF_SIMPLE: i32 = 0x0000;
-pub const BUF_WRITABLE: i32 = 0x0001;
+pub const BUF_SIMPLE: i32 = crate::baseobjspace::BUF_SIMPLE;
+pub const BUF_WRITABLE: i32 = crate::baseobjspace::BUF_WRITABLE;
 
 /// One `space.acquire_py_buffer(w_obj, space.BUF_SIMPLE)` export.
 ///
