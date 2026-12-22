@@ -5392,9 +5392,7 @@ mod tests {
     /// `jitframe.py` — the `JITFRAME` shape a collector with a type table must
     /// carry before `check_jitframe_descr` lets it be installed.
     fn register_jitframe_type(gc: &mut MiniMarkGC) -> u32 {
-        let id = gc.register_type(majit_backend::jitframe::jitframe_type_info());
-        majit_gc::GcAllocator::set_jitframe_type_id(gc, id);
-        id
+        majit_backend::jitframe::register_jitframe_gc_types(gc)
     }
 
     fn install_call_assembler_test_layout(jitframe_tid: u32) {
@@ -6248,7 +6246,7 @@ mod tests {
             ..GcConfig::default()
         });
         gc.register_type(TypeInfo::simple(16));
-        let jitframe_tid = gc.register_type(majit_backend::jitframe::jitframe_type_info());
+        let jitframe_tid = majit_backend::jitframe::register_jitframe_gc_types(&mut gc);
         let payload_tid = gc.register_type(TypeInfo::simple(16));
         let wrong_tid = gc.register_type(TypeInfo::simple(16));
         let payload = gc.alloc_with_type(payload_tid, 16);
@@ -6256,8 +6254,6 @@ mod tests {
 
         let payload_vtable: usize = 0x4444_6600;
         majit_gc::GcAllocator::register_vtable_for_type(&mut gc, payload_vtable, payload_tid);
-
-        majit_gc::GcAllocator::set_jitframe_type_id(&mut gc, jitframe_tid);
         install_call_assembler_test_layout(jitframe_tid);
         install_test_libc_jitframe_tracer();
 
@@ -6357,7 +6353,7 @@ mod tests {
             ..GcConfig::default()
         });
         gc.register_type(TypeInfo::simple(16));
-        let jitframe_tid = gc.register_type(majit_backend::jitframe::jitframe_type_info());
+        let jitframe_tid = majit_backend::jitframe::register_jitframe_gc_types(&mut gc);
         let payload_tid = gc.register_type(TypeInfo::simple(16));
         let wrong_tid = gc.register_type(TypeInfo::simple(16));
         let payload = gc.alloc_with_type(payload_tid, 16);
@@ -6365,7 +6361,6 @@ mod tests {
         let wrong_vtable: usize = 0x2222_4400;
         majit_gc::GcAllocator::register_vtable_for_type(&mut gc, wrong_vtable, wrong_tid);
 
-        majit_gc::GcAllocator::set_jitframe_type_id(&mut gc, jitframe_tid);
         install_call_assembler_test_layout(jitframe_tid);
         install_test_libc_jitframe_tracer();
 
@@ -6462,7 +6457,7 @@ mod tests {
             ..GcConfig::default()
         });
         gc.register_type(TypeInfo::simple(16));
-        let jitframe_tid = gc.register_type(majit_backend::jitframe::jitframe_type_info());
+        let jitframe_tid = majit_backend::jitframe::register_jitframe_gc_types(&mut gc);
         let frame_tid = gc.register_type(TypeInfo::simple(24));
         let other_tid = gc.register_type(TypeInfo::simple(16));
         let wrong_tid = gc.register_type(TypeInfo::simple(16));
@@ -6477,7 +6472,6 @@ mod tests {
         let wrong_vtable: usize = 0x3333_5500;
         majit_gc::GcAllocator::register_vtable_for_type(&mut gc, wrong_vtable, wrong_tid);
 
-        majit_gc::GcAllocator::set_jitframe_type_id(&mut gc, jitframe_tid);
         install_call_assembler_test_layout(jitframe_tid);
         install_test_libc_jitframe_tracer();
 
@@ -6834,11 +6828,10 @@ mod tests {
             ..GcConfig::default()
         });
         gc.register_type(TypeInfo::simple(16));
-        let jitframe_tid = gc.register_type(majit_backend::jitframe::jitframe_type_info());
+        let jitframe_tid = majit_backend::jitframe::register_jitframe_gc_types(&mut gc);
         let payload_tid = gc.register_type(TypeInfo::simple(16));
         let payload = gc.alloc_with_type(payload_tid, 16);
 
-        majit_gc::GcAllocator::set_jitframe_type_id(&mut gc, jitframe_tid);
         install_call_assembler_test_layout(jitframe_tid);
         install_test_libc_jitframe_tracer();
 
@@ -6892,10 +6885,9 @@ mod tests {
             large_object_threshold: 1024,
             ..GcConfig::default()
         });
-        let jitframe_tid = gc.register_type(majit_backend::jitframe::jitframe_type_info());
+        let jitframe_tid = majit_backend::jitframe::register_jitframe_gc_types(&mut gc);
         let payload_tid = gc.register_type(TypeInfo::simple(16));
 
-        majit_gc::GcAllocator::set_jitframe_type_id(&mut gc, jitframe_tid);
         install_call_assembler_test_layout(jitframe_tid);
         TEST_HELPER_ALLOC_TYPE_ID.store(payload_tid, Ordering::Relaxed);
 
@@ -6944,10 +6936,9 @@ mod tests {
             large_object_threshold: 1024,
             ..GcConfig::default()
         });
-        let jitframe_tid = gc.register_type(majit_backend::jitframe::jitframe_type_info());
+        let jitframe_tid = majit_backend::jitframe::register_jitframe_gc_types(&mut gc);
         let payload_tid = gc.register_type(TypeInfo::simple(16));
 
-        majit_gc::GcAllocator::set_jitframe_type_id(&mut gc, jitframe_tid);
         install_call_assembler_test_layout(jitframe_tid);
         TEST_HELPER_ALLOC_TYPE_ID.store(payload_tid, Ordering::Relaxed);
 

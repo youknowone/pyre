@@ -291,8 +291,7 @@ impl Fixture {
         let probe_tid = gc.register_type(majit_gc::TypeInfo::simple(PROBE_SIZE));
         // jitframe.py — the frame is a nursery object traced through
         // `jf_gcmap`; a collector with a type table must carry JITFRAME.
-        let jitframe_tid = gc.register_type(majit_backend::jitframe::jitframe_type_info());
-        majit_gc::GcAllocator::set_jitframe_type_id(&mut gc, jitframe_tid);
+        majit_backend::jitframe::register_jitframe_gc_types(&mut gc);
         let mut allocated = [GcRef(0); PROBE_COUNT];
         for (index, slot) in allocated.iter_mut().enumerate() {
             let obj = gc.alloc_with_type(probe_tid, PROBE_SIZE);
@@ -574,8 +573,7 @@ struct CollectorBackend {
 impl CollectorBackend {
     fn new() -> Self {
         let mut gc = majit_gc::collector::MiniMarkGC::new();
-        let jitframe_tid = gc.register_type(majit_backend::jitframe::jitframe_type_info());
-        majit_gc::GcAllocator::set_jitframe_type_id(&mut gc, jitframe_tid);
+        majit_backend::jitframe::register_jitframe_gc_types(&mut gc);
         let backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
         backend.set_gc_allocator(Box::new(gc));

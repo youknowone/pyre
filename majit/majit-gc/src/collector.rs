@@ -1153,6 +1153,9 @@ pub struct MiniMarkGC {
     /// The registered `JITFRAME` type, once the frontend has named it
     /// (`GcAllocator::set_jitframe_type_id`).
     jitframe_type_id: Option<u32>,
+    /// The registered fail-descr cell type, once the frontend has named it
+    /// (`GcAllocator::set_fail_descr_cell_type_id`).
+    fail_descr_cell_type_id: Option<u32>,
     /// Root set.
     pub roots: RootSet,
     /// incminimark.py:344 `old_objects_pointing_to_young = AddressStack()`.
@@ -1549,6 +1552,7 @@ impl MiniMarkGC {
             oldgen: OldGen::new(),
             types: TypeRegistry::new(),
             jitframe_type_id: None,
+            fail_descr_cell_type_id: None,
             roots: RootSet::new(),
             old_objects_pointing_to_young: Vec::new(),
             pending_gc_tables: Vec::new(),
@@ -11823,6 +11827,18 @@ impl GcAllocator for MiniMarkGC {
 
     fn jitframe_type_id(&self) -> Option<u32> {
         self.jitframe_type_id
+    }
+
+    fn set_fail_descr_cell_type_id(&mut self, id: u32) {
+        assert!(
+            (id as usize) < self.types.len(),
+            "fail-descr-cell type id {id} is not registered on this collector"
+        );
+        self.fail_descr_cell_type_id = Some(id);
+    }
+
+    fn fail_descr_cell_type_id(&self) -> Option<u32> {
+        self.fail_descr_cell_type_id
     }
 
     /// gc.py `GcLLDescr_framework.supports_guard_gc_type = True`.

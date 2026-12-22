@@ -8305,11 +8305,11 @@ mod tests {
     #[test]
     fn ca_pop_publishes_the_forwarded_shadow_stack_frame() {
         let _compile_guard = failguard::lock_cpu();
-        use majit_backend::jitframe::{FIRST_ITEM_OFFSET, JitFrame, jitframe_type_info};
+        use majit_backend::jitframe::{FIRST_ITEM_OFFSET, JitFrame, register_jitframe_gc_types};
         use majit_gc::GcAllocator;
 
         let mut gc = MiniMarkGC::new();
-        let tid = gc.register_type(jitframe_type_info());
+        let tid = register_jitframe_gc_types(&mut gc);
         let old = gc.alloc_oldgen_typed(tid, JitFrame::alloc_size(1));
         let forwarded = gc.alloc_oldgen_typed(tid, JitFrame::alloc_size(1));
         let map = [1_usize, 0];
@@ -9391,12 +9391,12 @@ mod tests {
     fn jitframe_oldgen_gcmap_minor_forwards_ref_item() {
         let _compile_guard = failguard::lock_cpu();
         use majit_backend::jitframe::{
-            FIRST_ITEM_OFFSET, JF_FRAME_OFS, JF_GCMAP_OFS, JitFrame, jitframe_type_info,
+            FIRST_ITEM_OFFSET, JF_FRAME_OFS, JF_GCMAP_OFS, JitFrame, register_jitframe_gc_types,
         };
         use majit_gc::GcAllocator;
 
         let mut gc = MiniMarkGC::new();
-        let jf_tid = gc.register_type(jitframe_type_info());
+        let jf_tid = register_jitframe_gc_types(&mut gc);
         let payload_tid = gc.register_type(TypeInfo::simple(16));
 
         let depth = 2usize;
@@ -9463,12 +9463,12 @@ mod tests {
     fn oldgen_entry_frame_is_remembered_by_the_entry_barrier_across_the_pop() {
         let _compile_guard = failguard::lock_cpu();
         use majit_backend::jitframe::{
-            FIRST_ITEM_OFFSET, JF_GCMAP_OFS, JitFrame, jitframe_type_info,
+            FIRST_ITEM_OFFSET, JF_GCMAP_OFS, JitFrame, register_jitframe_gc_types,
         };
         use majit_gc::GcAllocator;
 
         let mut gc = MiniMarkGC::new();
-        let jf_tid = gc.register_type(jitframe_type_info());
+        let jf_tid = register_jitframe_gc_types(&mut gc);
         let payload_tid = gc.register_type(TypeInfo::simple(16));
         let frame = gc.alloc_oldgen_typed(jf_tid, JitFrame::alloc_size(2));
         let frame_ptr = frame.0 as *mut JitFrame;

@@ -24052,9 +24052,7 @@ mod tests {
     /// first, and a fixture that made JITFRAME the first type would be
     /// exercising an id the shipped configuration cannot produce.
     fn publish_jitframe_type(gc: &mut MiniMarkGC) -> u32 {
-        let id = gc.register_type(majit_backend::jitframe::jitframe_type_info());
-        gc.set_jitframe_type_id(id);
-        id
+        majit_backend::jitframe::register_jitframe_gc_types(gc)
     }
 
     /// [`publish_jitframe_type`] and the install, for the fixtures that build a

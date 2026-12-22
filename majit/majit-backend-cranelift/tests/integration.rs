@@ -2511,8 +2511,7 @@ fn test_call_assembler_follows_redirect_after_caller_compiled() {
             ..GcConfig::default()
         });
         gc.register_type(TypeInfo::simple(16));
-        let tid = gc.register_type(majit_backend::jitframe::jitframe_type_info());
-        gc.set_jitframe_type_id(tid);
+        let tid = majit_backend::jitframe::register_jitframe_gc_types(&mut gc);
         let backend = CraneliftBackend::with_gc_allocator(Box::new(gc));
         backend.attach_default_test_descrs();
         register_jitframe_layout(JitFrameLayoutInfo {

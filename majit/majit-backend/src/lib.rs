@@ -123,6 +123,7 @@ pub fn fallback_cpu_tracker() -> &'static CpuTotalTracker {
 pub mod call_stub;
 pub mod deadframe;
 pub mod eager;
+pub mod fail_descr_cell;
 pub mod finish_descrs;
 pub mod jitframe;
 pub mod libc_deadframe;

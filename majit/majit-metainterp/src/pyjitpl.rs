@@ -50,8 +50,7 @@ use majit_ir::operand::Operand;
 /// table.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn register_active_backend_jitframe_gc_type(gc: &mut dyn majit_gc::GcAllocator) -> u32 {
-    let id = gc.register_type(majit_backend::jitframe::jitframe_type_info());
-    gc.set_jitframe_type_id(id);
+    let id = majit_backend::jitframe::register_jitframe_gc_types(gc);
     // `opencoder.py` `Trace._ops`, same registration pass as `JITFRAME`.
     crate::opencoder::register_trace_ops_gc_type(gc);
     id

@@ -946,6 +946,10 @@ pub fn check_jitframe_descr(gc: &dyn majit_gc::GcAllocator) -> JitframeDescrFact
             Some(jitframe_type_info().size),
             "JITFRAME type id {id} does not name a JITFRAME in the collector being installed"
         );
+        assert!(
+            gc.fail_descr_cell_type_id().is_some(),
+            "register_jitframe_gc_types / set_fail_descr_cell_type_id before install"
+        );
     }
     // Always a complete snapshot: `HostHeapGc` / no type id is HOST, never
     // a leftover of a previous descr. `GcLLDescription.malloc_jitframe`
@@ -1286,6 +1290,17 @@ pub fn jitframe_type_info() -> majit_gc::trace::TypeInfo {
     )
 }
 
+/// Register `JITFRAME` and the fail-descr cell type, then tell the descr
+/// both ids. Every collector that traces jitframes registers both before
+/// freeze / `check_jitframe_descr`.
+pub fn register_jitframe_gc_types(gc: &mut dyn majit_gc::GcAllocator) -> u32 {
+    let jitframe_tid = gc.register_type(jitframe_type_info());
+    gc.set_jitframe_type_id(jitframe_tid);
+    let cell_tid = gc.register_type(crate::fail_descr_cell::fail_descr_cell_type_info());
+    gc.set_fail_descr_cell_type_id(cell_tid);
+    jitframe_tid
+}
+
 /// Whether a GC-managed JITFRAME should be born in the old generation.
 ///
 /// `jitframe_allocate` is `lltype.malloc(JITFRAME, depth)` — a regular
@@ -1383,7 +1398,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use majit_gc::GcAllocator;
 
     #[test]
     fn entry_init_clears_the_header_without_touching_frame_slots() {
@@ -1447,9 +1461,8 @@ mod tests {
     #[test]
     fn jitframe_is_off_gc_host_rejects_type_id_zero_gc_frame() {
         let mut gc = majit_gc::collector::MiniMarkGC::new();
-        let tid = gc.register_type(jitframe_type_info());
+        let tid = register_jitframe_gc_types(&mut gc);
         assert_eq!(tid, 0, "this case is the first registered type");
-        gc.set_jitframe_type_id(tid);
         let bytes = JitFrame::alloc_size(4);
         let host = alloc_off_gc_jitframe(bytes);
         let gc_frame = malloc_jitframe(&mut gc, bytes);
@@ -1474,8 +1487,7 @@ mod tests {
             "lltype.malloc(JITFRAME) is a nursery GcStruct malloc"
         );
         let mut gc = majit_gc::collector::MiniMarkGC::new();
-        let tid = gc.register_type(jitframe_type_info());
-        gc.set_jitframe_type_id(tid);
+        register_jitframe_gc_types(&mut gc);
         let frame = malloc_jitframe(&mut gc, JitFrame::alloc_size(8));
         assert!(!frame.is_null());
         assert!(
@@ -1582,8 +1594,7 @@ mod tests {
             "a published nursery window would hide the test hook"
         );
         let mut gc = majit_gc::collector::MiniMarkGC::new();
-        let tid = gc.register_type(jitframe_type_info());
-        gc.set_jitframe_type_id(tid);
+        register_jitframe_gc_types(&mut gc);
         let bytes = JitFrame::alloc_size(8);
         let corpse = malloc_jitframe_no_collect(&mut gc, bytes);
         let live = malloc_jitframe_no_collect(&mut gc, bytes);
