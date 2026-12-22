@@ -60,13 +60,12 @@ fn multibyte_nop(len: usize) -> &'static [u8] {
     NOPS[len]
 }
 
+use majit_backend::fail_descr_cell::FailDescrCells;
 use majit_backend::regalloc::LifetimeScratch;
 use majit_backend::{
     AsmMemoryBlock, AsmMemoryManager, BackendError, JitCellToken, MachineDataBlockWrapper,
 };
-use majit_ir::{
-    FailDescr, FailDescrStore, InputArgRc, Op, OpCode, OpRc, OpRef, TargetArgLoc, Type,
-};
+use majit_ir::{FailDescr, InputArgRc, Op, OpCode, OpRc, OpRef, TargetArgLoc, Type};
 
 use crate::arch::*;
 use crate::codebuf;
@@ -2104,10 +2103,10 @@ pub struct Assembler386<'a> {
     frame_depth: usize,
     /// `BaseAssembler._previous_rd_locs`.
     previous_rd_locs: majit_ir::RdLocs,
-    /// Fail descriptors built during assembly — wrapped in `FailDescrCell`
-    /// so `Arc::as_ptr` is a thin pointer suitable for direct
-    /// `Arc::from_raw` recovery (`history.py AbstractDescr.show`).
-    fail_descrs: FailDescrStore,
+    /// Fail descriptors built during assembly. Cells are `FailDescrCells`
+    /// (MiniMark cells under a collector, host cells otherwise).
+    fail_descrs: majit_backend::fail_descr_cell::FailDescrCells,
+    pub(crate) fail_descr_cell_type_id: Option<u32>,
     /// trace_id for this compilation.
     trace_id: u64,
     /// header_pc (green_key) for this compilation.
@@ -2272,7 +2271,7 @@ struct GuardToken {
     fail_label: DynamicLabel,
     /// Descr for stub bookkeeping (`set_adr_jump_offset`).
     fail_descr: majit_ir::DescrRef,
-    /// [`FailDescrCell::thin_ptr`] baked into `jf_descr`. The `Box` lives
+    /// [`FailDescrCell::thin_ptr`] baked into `jf_descr`. The cell lives
     /// on `Asm::fail_descrs` so the address stays valid.
     fail_cell_ptr: usize,
     /// opassembler.py:515 GuardToken.gcmap.
@@ -2332,7 +2331,7 @@ pub struct CompiledCode {
     /// contract (`compile.py` `record_loop_or_bridge`). A guard is
     /// identified by the descr object (`compute_unique_id(faildescr)` /
     /// `descr_identity`).
-    pub fail_descrs: std::sync::Arc<FailDescrStore>,
+    pub fail_descrs: std::sync::Arc<majit_backend::fail_descr_cell::FailDescrCells>,
     /// Input argument types.
     pub input_types: Vec<Type>,
     /// `compile.py` parity: `Arc` clone of the owning cpu's
@@ -2427,7 +2426,8 @@ impl<'a> Assembler386<'a> {
             fail_index: 0,
             frame_depth: JITFRAME_FIXED_SIZE,
             previous_rd_locs: majit_ir::RdLocs::new(),
-            fail_descrs: FailDescrStore::default(),
+            fail_descrs: FailDescrCells::default(),
+            fail_descr_cell_type_id: None,
             trace_id,
             header_pc,
             input_types: Vec::new(),
@@ -3374,7 +3374,11 @@ impl<'a> Assembler386<'a> {
         Ok(CompiledCode {
             buffer,
             entry_offset: entry,
-            fail_descrs: std::sync::Arc::new(std::mem::take(&mut self.fail_descrs)),
+            fail_descrs: {
+                let mut cells = std::mem::take(&mut self.fail_descrs);
+                cells.seal();
+                std::sync::Arc::new(cells)
+            },
             input_types: std::mem::take(&mut self.input_types),
             cpu_attachments: self.cpu_handle.clone(),
             trace_id: self.trace_id,
@@ -3522,7 +3526,11 @@ impl<'a> Assembler386<'a> {
         Ok(CompiledCode {
             buffer,
             entry_offset: entry,
-            fail_descrs: std::sync::Arc::new(std::mem::take(&mut self.fail_descrs)),
+            fail_descrs: {
+                let mut cells = std::mem::take(&mut self.fail_descrs);
+                cells.seal();
+                std::sync::Arc::new(cells)
+            },
             input_types: std::mem::take(&mut self.input_types),
             cpu_attachments: self.cpu_handle.clone(),
             trace_id: self.trace_id,
@@ -3579,7 +3587,8 @@ impl<'a> Assembler386<'a> {
         // `LocationCodeBuilder` drops `_scratch_register_value` when
         // `X86_64_SCRATCH_REG` is written and at the end of `CALL`/`JMP`
         // (`_relative_unaryop`), not before every op.
-        self.fail_descrs = FailDescrStore::with_capacity(fail_cell_capacity(ops));
+        self.fail_descrs =
+            FailDescrCells::new(self.fail_descr_cell_type_id, fail_cell_capacity(ops));
         self.fail_index = 0;
         // assembler.py pending_guard_tokens — one token per guard.
         self.pending_guard_tokens
@@ -5831,10 +5840,10 @@ impl<'a> Assembler386<'a> {
         // `PUSH` descr, then `PUSH` gcmap. The recovery pops gcmap first.
         // Upstream pushes the descr from the gc table (`PUSH_p` +
         // `_patch_load_from_gc_table`), the slot the rewriter filled with the
-        // descr's GCREF. The cell here is a prebuilt immortal leaf
-        // (`FailDescrCell`, `GC_IMMORTAL_LEAF_HEADER`) owned by `fail_descrs`
-        // and minted after the rewriter ran, so it never moves and its
-        // address is the value that slot would hold.
+        // descr's GCREF. The cell is a `FailDescrCells` payload (MiniMark
+        // under a collector, host otherwise) owned by `fail_descrs` and
+        // minted after the rewriter ran, so it never moves and its address
+        // is the value that slot would hold.
         self.mc.PUSH(imm(guard_token.fail_cell_ptr as i64));
         self.mc.PUSH(imm(guard_token.gcmap as i64));
 

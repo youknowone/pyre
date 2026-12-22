@@ -21,14 +21,13 @@ use std::sync::Arc;
 pub(crate) type Assembler = dynasmrt::VecAssembler<dynasmrt::aarch64::Aarch64Relocation>;
 use dynasmrt::{AssemblyOffset, DynamicLabel, DynasmApi, DynasmLabelApi, dynasm};
 
+use majit_backend::fail_descr_cell::FailDescrCells;
 use majit_backend::regalloc::LifetimeScratch;
 use majit_backend::{
     AsmMemoryBlock, AsmMemoryManager, BackendError, JitCellToken, MachineDataBlockWrapper,
     ResumeGuardDescr,
 };
-use majit_ir::{
-    FailDescr, FailDescrStore, InputArgRc, Op, OpCode, OpRc, OpRef, TargetArgLoc, Type,
-};
+use majit_ir::{FailDescr, InputArgRc, Op, OpCode, OpRc, OpRef, TargetArgLoc, Type};
 
 use crate::arch::*;
 use crate::codebuf;
@@ -986,8 +985,10 @@ pub struct AssemblerARM64<'a> {
     /// `frame_depth` to fit so a bridge's prologue `_check_frame_depth`
     /// reallocs the in-flight JITFRAME large enough before the `br`.
     jump_target_frame_depth: usize,
-    /// Fail descriptors built during assembly.
-    fail_descrs: FailDescrStore,
+    /// Fail descriptors built during assembly. Cells are `FailDescrCells`
+    /// (MiniMark cells under a collector, host cells otherwise).
+    fail_descrs: majit_backend::fail_descr_cell::FailDescrCells,
+    pub(crate) fail_descr_cell_type_id: Option<u32>,
     /// trace_id for this compilation.
     trace_id: u64,
     /// header_pc (green_key) for this compilation.
@@ -1205,7 +1206,7 @@ pub struct CompiledCode {
     /// contract (`compile.py` `record_loop_or_bridge`). A guard is
     /// identified by the descr object (`compute_unique_id(faildescr)` /
     /// `descr_identity`).
-    pub fail_descrs: std::sync::Arc<FailDescrStore>,
+    pub fail_descrs: std::sync::Arc<majit_backend::fail_descr_cell::FailDescrCells>,
     /// Input argument types.
     pub input_types: Vec<Type>,
     /// `compile.py` parity: `Arc` clone of the owning cpu's
@@ -1289,7 +1290,8 @@ impl<'a> AssemblerARM64<'a> {
             previous_rd_locs: majit_ir::RdLocs::new(),
             frame_depth_to_patch: Vec::new(),
             jump_target_frame_depth: 0,
-            fail_descrs: FailDescrStore::default(),
+            fail_descrs: FailDescrCells::default(),
+            fail_descr_cell_type_id: None,
             trace_id,
             header_pc,
             input_types: Vec::new(),
@@ -2467,7 +2469,11 @@ impl<'a> AssemblerARM64<'a> {
         Ok(CompiledCode {
             buffer,
             entry_offset: entry,
-            fail_descrs: std::sync::Arc::new(std::mem::take(&mut self.fail_descrs)),
+            fail_descrs: {
+                let mut cells = std::mem::take(&mut self.fail_descrs);
+                cells.seal();
+                std::sync::Arc::new(cells)
+            },
             input_types: std::mem::take(&mut self.input_types),
             cpu_attachments: self.cpu_handle.clone(),
             trace_id: self.trace_id,
@@ -2622,7 +2628,11 @@ impl<'a> AssemblerARM64<'a> {
         Ok(CompiledCode {
             buffer,
             entry_offset: entry,
-            fail_descrs: std::sync::Arc::new(std::mem::take(&mut self.fail_descrs)),
+            fail_descrs: {
+                let mut cells = std::mem::take(&mut self.fail_descrs);
+                cells.seal();
+                std::sync::Arc::new(cells)
+            },
             input_types: std::mem::take(&mut self.input_types),
             cpu_attachments: self.cpu_handle.clone(),
             trace_id: self.trace_id,
@@ -2689,7 +2699,8 @@ impl<'a> AssemblerARM64<'a> {
         // assembler op by op (`regalloc_perform*`). The VFP manager reaches
         // `assembler.datablockwrapper` during it, so the wrapper leaves
         // `self` for the walk instead of being reachable two ways.
-        self.fail_descrs = FailDescrStore::with_capacity(fail_cell_capacity(ops));
+        self.fail_descrs =
+            FailDescrCells::new(self.fail_descr_cell_type_id, fail_cell_capacity(ops));
         self.fail_index = 0;
         // assembler.py pending_guard_tokens — one token per guard.
         self.pending_guard_tokens

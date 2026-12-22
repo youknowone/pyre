@@ -2571,7 +2571,7 @@ impl DynasmBackend {
         Arc::clone(&self.descr_attachments)
     }
 
-    /// Pin a newly compiled loop/bridge's baked `FailDescrCell`s on the
+    /// Pin a newly compiled loop/bridge's baked fail-descr cells on the
     /// owning CLT.  Called after every `compile_loop` / `compile_bridge`
     /// returns so `recover_fail_descr_cell` can safely recover a descr
     /// even when a bridge JUMPs into another compiled loop and that
@@ -2579,17 +2579,17 @@ impl DynasmBackend {
     /// token.
     ///
     /// Lifetime root: `token.compiled_loop_token.asmmemmgr_gcreftracers`
-    /// (`model.py:294`, `llsupport/assembler.py get_asmmemmgr_gcreftracers`  allow-line-citation
-    /// `get_asmmemmgr_gcreftracers`).  Pushes one tracer per
-    /// `register_fail_descrs` call mirroring
-    /// `assembler.py:822 gcreftracers.append(tracer)`; the tracer owns
-    /// the cell `Arc`s for the lifetime of the compiled loop so the
-    /// `FailDescrCell` addresses baked into machine code stay live until
+    /// (`model.py`, `llsupport/assembler.py get_asmmemmgr_gcreftracers`).
+    /// Pushes one tracer per `register_fail_descrs` call mirroring
+    /// `assembler.py gcreftracers.append(tracer)`. Under a collector the
+    /// tracer owns the sealed `GcTable` that roots the MiniMark cells
+    /// (`gcreftracer.py`); without one it owns the host cells. The
+    /// addresses baked into machine code stay live until
     /// `free_loop_and_bridges` drops the CLT (`llmodel.py`).
     pub fn register_fail_descrs(
         &self,
         token: &majit_backend::JitCellToken,
-        cells: &Arc<majit_ir::FailDescrStore>,
+        cells: &Arc<majit_backend::fail_descr_cell::FailDescrCells>,
     ) {
         // `assembler.py:820-823` parity: each call appends one tracer.
         // `clt.asmmemmgr_gcreftracers` is the sole lifetime root for the
@@ -3654,6 +3654,7 @@ impl Backend for DynasmBackend {
             &prepared_ops,
         );
         asm.lifetime_scratch = self.take_lifetime_scratch();
+        asm.fail_descr_cell_type_id = self.facts().fail_descr_cell_type_id();
         // `assembler.py assemble_loop`: `reserve_gcref_table(allgcrefs)`
         // opens the code block with one word per reference constant, and
         // `patch_gcref_table` fills them in once the block is materialized.
@@ -3695,15 +3696,15 @@ impl Backend for DynasmBackend {
         // guard op (unified descr), so the write lands on the
         // same `ResumeGuardDescr` Arc upstream targets.
         if let Some(clt) = token.compiled_loop_token() {
-            for descr in compiled.fail_descrs.iter() {
+            compiled.fail_descrs.for_each_descr(|descr| {
                 if !descr.is_resume_guard() {
-                    continue;
+                    return;
                 }
                 if let Some(fd) = descr.as_fail_descr() {
                     fd.set_rd_loop_token_clt(std::sync::Arc::clone(&clt)
                         as std::sync::Arc<dyn std::any::Any + Send + Sync>);
                 }
-            }
+            });
         }
 
         // `rpython/jit/backend/x86/assembler.py:513-526` initializes the
@@ -3993,6 +3994,7 @@ impl Backend for DynasmBackend {
             &prepared_ops,
         );
         asm.lifetime_scratch = self.take_lifetime_scratch();
+        asm.fail_descr_cell_type_id = self.facts().fail_descr_cell_type_id();
         // `assembler.py assemble_bridge`: `reserve_gcref_table(allgcrefs)`
         // opens the bridge's own code block (same as compile_loop).
         asm.reserve_gcref_table(gcrefs.len());
@@ -4106,15 +4108,15 @@ impl Backend for DynasmBackend {
         // sibling `compile_loop` site for the parity rationale on the
         // `is_resume_guard()` predicate (`compile.py:185`).
         if let Some(clt) = original_token.compiled_loop_token() {
-            for descr in compiled.fail_descrs.iter() {
+            compiled.fail_descrs.for_each_descr(|descr| {
                 if !descr.is_resume_guard() {
-                    continue;
+                    return;
                 }
                 if let Some(fd) = descr.as_fail_descr() {
                     fd.set_rd_loop_token_clt(std::sync::Arc::clone(&clt)
                         as std::sync::Arc<dyn std::any::Any + Send + Sync>);
                 }
-            }
+            });
         }
 
         let clt = original_token.compiled_loop_token_expect();

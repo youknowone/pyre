@@ -73,6 +73,115 @@ pub unsafe fn init_fail_descr_cell(obj: GcRef, descr: DescrRef) -> usize {
     obj.0
 }
 
+/// The fail-descr cells one assembly bakes into `jf_descr`, kept alive for
+/// the loop's life.
+///
+/// `rewrite.py GcRewriterAssembler.rewrite` appends each guard / FINISH
+/// descr gcref to the loop's gcref list and `assembler.py
+/// get_gcref_from_faildescr` names it from there; the list is traced by the
+/// loop's `gcreftracer.py` tracer. `Gc` is that shape: MiniMark cells
+/// rooted by a `GcTable` once [`Self::seal`] runs. `Host` is the
+/// collector-less descr (`GcLLDescr_boehm`): immortal-header host cells.
+pub enum FailDescrCells {
+    Host(majit_ir::FailDescrStore),
+    Gc {
+        type_id: u32,
+        cells: Vec<GcRef>,
+        table: Option<std::sync::Arc<majit_gc::GcTable>>,
+    },
+}
+
+impl Default for FailDescrCells {
+    fn default() -> Self {
+        Self::Host(majit_ir::FailDescrStore::default())
+    }
+}
+
+impl FailDescrCells {
+    pub fn new(cell_type_id: Option<u32>, capacity: usize) -> Self {
+        match cell_type_id {
+            None => Self::Host(majit_ir::FailDescrStore::with_capacity(capacity)),
+            Some(t) => Self::Gc {
+                type_id: t,
+                cells: Vec::with_capacity(capacity),
+                table: None,
+            },
+        }
+    }
+
+    pub fn push(&mut self, descr: DescrRef) -> usize {
+        self.push_with(descr, majit_gc::alloc_oldgen_typed)
+    }
+
+    fn push_with(&mut self, descr: DescrRef, alloc: impl FnOnce(u32, usize) -> GcRef) -> usize {
+        match self {
+            Self::Host(s) => s.push(descr),
+            Self::Gc {
+                type_id,
+                cells,
+                table,
+            } => {
+                assert!(table.is_none(), "push after seal");
+                // `alloc_oldgen_typed` is non-collecting and the object never
+                // moves; a cell born while a major is MARKING is born VISITED,
+                // so the window until `seal` is safe as long as nothing
+                // collects in between.
+                let obj = alloc(*type_id, size_of::<DescrRef>());
+                assert!(!obj.is_null(), "fail-descr cell allocation failed");
+                let addr = unsafe { init_fail_descr_cell(obj, descr) };
+                cells.push(obj);
+                addr
+            }
+        }
+    }
+
+    pub fn seal(&mut self) {
+        if let Self::Gc { cells, table, .. } = self
+            && table.is_none()
+            && !cells.is_empty()
+        {
+            *table = Some(majit_gc::GcTable::from_gcrefs(cells));
+        }
+    }
+
+    pub fn for_each_descr(&self, mut f: impl FnMut(&DescrRef)) {
+        match self {
+            Self::Host(s) => {
+                for cell in s.iter() {
+                    f(&cell.descr);
+                }
+            }
+            Self::Gc { cells, .. } => {
+                for obj in cells {
+                    // Payload is live while `self` roots it.
+                    f(unsafe { &*(obj.0 as *const DescrRef) });
+                }
+            }
+        }
+    }
+
+    pub fn host_store(&self) -> Option<&majit_ir::FailDescrStore> {
+        match self {
+            Self::Host(s) => Some(s),
+            Self::Gc { .. } => None,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Host(s) => s.iter().count(),
+            Self::Gc { cells, .. } => cells.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::Host(s) => s.iter().count() == 0,
+            Self::Gc { cells, .. } => cells.is_empty(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -124,5 +233,44 @@ mod tests {
             ));
             gc.roots.remove(&mut obj);
         }
+    }
+
+    #[test]
+    fn fail_descr_cells_gc_push_seal_roots_cells() {
+        let mut gc = MiniMarkGC::new();
+        register_jitframe_gc_types(&mut gc);
+        let cell_tid = gc.fail_descr_cell_type_id().expect("cell type id");
+        let descr_a: DescrRef = make_finish_descr(0, vec![]);
+        let descr_b: DescrRef = make_finish_descr(1, vec![]);
+        let mut cells = FailDescrCells::new(Some(cell_tid), 2);
+        let addr_a = cells.push_with(descr_a.clone(), |t, s| gc.alloc_oldgen_typed(t, s));
+        let addr_b = cells.push_with(descr_b.clone(), |t, s| gc.alloc_oldgen_typed(t, s));
+        cells.seal();
+        gc.do_collect_full();
+        gc.do_collect_full();
+        assert_eq!(Arc::strong_count(&descr_a), 2);
+        assert_eq!(Arc::strong_count(&descr_b), 2);
+        assert!(gc.is_managed_heap_object(addr_a));
+        assert!(gc.is_managed_heap_object(addr_b));
+        drop(cells);
+        gc.do_collect_full();
+        gc.do_collect_full();
+        assert_eq!(Arc::strong_count(&descr_a), 1);
+        assert_eq!(Arc::strong_count(&descr_b), 1);
+    }
+
+    #[test]
+    fn fail_descr_cells_host_for_each_descr() {
+        let mut cells = FailDescrCells::new(None, 2);
+        let descr_a: DescrRef = make_finish_descr(0, vec![]);
+        let descr_b: DescrRef = make_finish_descr(1, vec![]);
+        cells.push(descr_a.clone());
+        cells.push(descr_b.clone());
+        let mut seen = Vec::new();
+        cells.for_each_descr(|d| seen.push(Arc::clone(d)));
+        assert_eq!(seen.len(), 2);
+        assert!(Arc::ptr_eq(&seen[0], &descr_a));
+        assert!(Arc::ptr_eq(&seen[1], &descr_b));
+        assert!(cells.host_store().is_some());
     }
 }

@@ -663,6 +663,9 @@ pub struct JitframeDescrFacts {
     /// The GC rewriter fills `max_nursery_size` from the same answer
     /// (`GcAllocator::max_nursery_object_size`). [`Self::HOST`] is 0.
     max_size_of_young_obj: usize,
+    /// `assembler.py get_gcref_from_faildescr`: the type a guard's fail descr is
+    /// allocated as; `None` on a descr without a type table.
+    fail_descr_cell_type_id: Option<u32>,
 }
 
 impl JitframeDescrFacts {
@@ -675,6 +678,7 @@ impl JitframeDescrFacts {
         nursery_top_addr: 0,
         chases_forwarding_stubs: false,
         max_size_of_young_obj: 0,
+        fail_descr_cell_type_id: None,
     };
 
     /// Snapshot of `gc`'s `JITFRAME` answers, including this thread's nursery
@@ -689,6 +693,7 @@ impl JitframeDescrFacts {
                 nursery_top_addr: gc.nursery_top_addr(),
                 chases_forwarding_stubs: gc.has_gcrootmap(),
                 max_size_of_young_obj: gc.max_nursery_object_size(),
+                fail_descr_cell_type_id: gc.fail_descr_cell_type_id(),
             },
             None => Self::HOST,
         }
@@ -698,6 +703,12 @@ impl JitframeDescrFacts {
     #[inline]
     pub fn type_id(self) -> u32 {
         self.type_id
+    }
+
+    /// `assembler.py get_gcref_from_faildescr` cell type id of this descr.
+    #[inline]
+    pub fn fail_descr_cell_type_id(self) -> Option<u32> {
+        self.fail_descr_cell_type_id
     }
 
     /// Frame the compiled run returned, ready for `jf_descr` and slot 0.
@@ -736,6 +747,8 @@ static STANDALONE_CHASES_FORWARDING_STUBS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static STANDALONE_MAX_SIZE_OF_YOUNG_OBJ: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
+static STANDALONE_FAIL_DESCR_CELL_TYPE_ID: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(u32::MAX);
 
 /// Publish the standalone descr's facts. Always writes the full set.
 pub fn publish_standalone_jitframe_facts(facts: JitframeDescrFacts) {
@@ -751,6 +764,10 @@ pub fn publish_standalone_jitframe_facts(facts: JitframeDescrFacts) {
     );
     STANDALONE_MAX_SIZE_OF_YOUNG_OBJ.store(
         facts.max_size_of_young_obj,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    STANDALONE_FAIL_DESCR_CELL_TYPE_ID.store(
+        facts.fail_descr_cell_type_id.unwrap_or(u32::MAX),
         std::sync::atomic::Ordering::Relaxed,
     );
     STANDALONE_DESCR_JITFRAME_IS_GC_OBJECT
@@ -785,6 +802,10 @@ pub fn standalone_jitframe_facts() -> JitframeDescrFacts {
             .load(std::sync::atomic::Ordering::Relaxed),
         max_size_of_young_obj: STANDALONE_MAX_SIZE_OF_YOUNG_OBJ
             .load(std::sync::atomic::Ordering::Relaxed),
+        fail_descr_cell_type_id: {
+            let id = STANDALONE_FAIL_DESCR_CELL_TYPE_ID.load(std::sync::atomic::Ordering::Relaxed);
+            (id != u32::MAX).then_some(id)
+        },
     }
 }
 
