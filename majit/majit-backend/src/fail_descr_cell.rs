@@ -110,10 +110,22 @@ impl FailDescrCells {
     }
 
     pub fn push(&mut self, descr: DescrRef) -> usize {
-        self.push_with(descr, majit_gc::alloc_oldgen_typed)
+        self.push_with(
+            descr,
+            majit_gc::alloc_oldgen_typed,
+            majit_gc::gc_write_barrier_managed,
+        )
     }
 
-    fn push_with(&mut self, descr: DescrRef, alloc: impl FnOnce(u32, usize) -> GcRef) -> usize {
+    /// `gcreftracer.py make_framework_tracer`: allocate, fill the object,
+    /// then `llop.gc_writebarrier(tr)`, with no GC from the allocation to
+    /// the barrier.
+    fn push_with(
+        &mut self,
+        descr: DescrRef,
+        alloc: impl FnOnce(u32, usize) -> GcRef,
+        write_barrier: impl FnOnce(GcRef),
+    ) -> usize {
         match self {
             Self::Host(s) => s.push(descr),
             Self::Gc {
@@ -123,12 +135,17 @@ impl FailDescrCells {
             } => {
                 assert!(table.is_none(), "push after seal");
                 // `alloc_oldgen_typed` is non-collecting and the object never
-                // moves; a cell born while a major is MARKING is born VISITED,
-                // so the window until `seal` is safe as long as nothing
-                // collects in between.
+                // moves. A cell born while a major is MARKING is born VISITED
+                // before its payload is written, so this cycle would never
+                // scan the `rd_numb` / `rd_consts` it stores.
+                // `incminimark.py write_barrier` remembers the cell, which
+                // makes marking trace it again and the next minor forward its
+                // young children. The barrier does not root the cell: until
+                // `seal` it is safe only as long as no major starts.
                 let obj = alloc(*type_id, size_of::<DescrRef>());
                 assert!(!obj.is_null(), "fail-descr cell allocation failed");
                 let addr = unsafe { init_fail_descr_cell(obj, descr) };
+                write_barrier(obj);
                 cells.push(obj);
                 addr
             }
@@ -185,13 +202,26 @@ impl FailDescrCells {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
     use std::sync::Arc;
 
     use crate::jitframe::register_jitframe_gc_types;
-    use majit_gc::GcAllocator;
+    use crate::make_resume_guard_descr_typed;
     use majit_gc::collector::MiniMarkGC;
+    use majit_gc::header::header_of;
+    use majit_gc::{GcAllocator, GcFlags, GcStepTransition, TypeInfo};
     use majit_ir::FailDescrCell;
     use majit_ir::descr::make_finish_descr;
+
+    /// [`FailDescrCells::push`] on a local collector instead of the active one.
+    fn push_on(cells: &mut FailDescrCells, gc: &mut MiniMarkGC, descr: DescrRef) -> usize {
+        let gc = RefCell::new(gc);
+        cells.push_with(
+            descr,
+            |t, s| gc.borrow_mut().alloc_oldgen_typed(t, s),
+            |obj| gc.borrow_mut().do_write_barrier(obj),
+        )
+    }
 
     #[test]
     fn fail_descr_cell_finalizer_releases_descr_after_unreachable() {
@@ -243,8 +273,8 @@ mod tests {
         let descr_a: DescrRef = make_finish_descr(0, vec![]);
         let descr_b: DescrRef = make_finish_descr(1, vec![]);
         let mut cells = FailDescrCells::new(Some(cell_tid), 2);
-        let addr_a = cells.push_with(descr_a.clone(), |t, s| gc.alloc_oldgen_typed(t, s));
-        let addr_b = cells.push_with(descr_b.clone(), |t, s| gc.alloc_oldgen_typed(t, s));
+        let addr_a = push_on(&mut cells, &mut gc, descr_a.clone());
+        let addr_b = push_on(&mut cells, &mut gc, descr_b.clone());
         cells.seal();
         gc.do_collect_full();
         gc.do_collect_full();
@@ -257,6 +287,48 @@ mod tests {
         gc.do_collect_full();
         assert_eq!(Arc::strong_count(&descr_a), 1);
         assert_eq!(Arc::strong_count(&descr_b), 1);
+    }
+
+    #[test]
+    fn cell_born_during_marking_keeps_its_children() {
+        let mut gc = MiniMarkGC::new();
+        register_jitframe_gc_types(&mut gc);
+        let cell_tid = gc.fail_descr_cell_type_id().expect("cell type id");
+        let leaf_tid = gc.register_type(TypeInfo::simple(16));
+        let leaf = gc.alloc_oldgen_typed(leaf_tid, 16);
+        assert!(!leaf.is_null());
+
+        // The pool predates the cycle, and nothing but the cell will trace it.
+        let descr: DescrRef = make_resume_guard_descr_typed(vec![]);
+        descr
+            .as_fail_descr()
+            .expect("resume guard descr")
+            .set_rd_consts(Some(vec![Const::Ref(leaf)]));
+
+        let started =
+            (0..10).any(|_| gc.collect_step().new_state == GcStepTransition::STATE_MARKING);
+        assert!(started, "no major cycle reached MARKING");
+        assert!(gc.is_managed_heap_object(leaf.0));
+        let visited = |obj: usize| unsafe { (*header_of(obj)).has_flag(GcFlags::GCFLAG_VISITED) };
+        assert!(!visited(leaf.0), "the leaf must still be white");
+
+        let mut cells = FailDescrCells::new(Some(cell_tid), 1);
+        let cell = push_on(&mut cells, &mut gc, descr.clone());
+        cells.seal();
+        assert!(visited(cell), "the cell must be born black");
+        assert!(!visited(leaf.0), "the leaf must still be white");
+
+        let finished = (0..100).any(|_| gc.collect_step().is_done());
+        assert!(finished, "the major cycle did not finish");
+        assert!(gc.is_managed_heap_object(cell));
+        assert!(gc.is_managed_heap_object(leaf.0));
+
+        drop(cells);
+        gc.do_collect_full();
+        gc.do_collect_full();
+        assert_eq!(Arc::strong_count(&descr), 1);
+        assert!(!gc.is_managed_heap_object(cell));
+        assert!(!gc.is_managed_heap_object(leaf.0));
     }
 
     #[test]
