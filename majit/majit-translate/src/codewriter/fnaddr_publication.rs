@@ -483,7 +483,7 @@ fn is_owned_heap_adt(ty: &TyShape) -> bool {
 
 /// Record/struct ADT that `RecordRepr` mallocs. Option/Result/list/STR/Arc
 /// have their own conversions; a `Box`/`Mutex` return is not a GC shell.
-fn is_record_adt(ty: &TyShape) -> bool {
+pub(crate) fn is_record_adt(ty: &TyShape) -> bool {
     match ty {
         TyShape::Adt { path, .. }
             if path != OPTION_PATH

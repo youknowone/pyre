@@ -702,6 +702,8 @@ struct CollectedSymbolicDecl {
     def_id: u64,
     decl: pipeline::SymbolicTargetDecl,
     is_local: bool,
+    /// [`output_record_runs_drop`] of the declared output.
+    output_runs_drop: bool,
 }
 
 /// Prefer a harvested `register_external!` marker (`extfunc.py`
@@ -754,7 +756,8 @@ fn reject_duplicate_register_external_owners<'a>(
 
 struct SymbolicTargetDeclIndexes {
     artifacts: Vec<String>,
-    entries: Vec<(String, pipeline::SymbolicTargetDecl)>,
+    /// `(path, decl, output_runs_drop)` of each [`CollectedSymbolicDecl`].
+    entries: Vec<(String, pipeline::SymbolicTargetDecl, bool)>,
     /// `(artifact_idx, FunDecl.def_id, entry_idx)` sorted by `(artifacts[artifact_idx], def_id)`.
     by_id: Vec<(u16, u64, u32)>,
     /// `entry_idx` sorted by `entries[entry_idx].0`, keeping unique paths (or unique local).
@@ -795,7 +798,7 @@ impl SymbolicTargetDeclIndexes {
         });
         rows.dedup_by(|a, b| a.artifact == b.artifact && a.def_id == b.def_id);
         let mut artifacts: Vec<String> = Vec::new();
-        let mut entries: Vec<(String, pipeline::SymbolicTargetDecl)> =
+        let mut entries: Vec<(String, pipeline::SymbolicTargetDecl, bool)> =
             Vec::with_capacity(rows.len());
         let mut by_id: Vec<(u16, u64, u32)> = Vec::with_capacity(rows.len());
         let mut path_rows: Vec<(u32, bool, bool)> = Vec::with_capacity(rows.len());
@@ -809,7 +812,7 @@ impl SymbolicTargetDeclIndexes {
                 });
             let entry_idx = u32::try_from(entries.len()).expect("too many symbolic target decls");
             let registered_external = row.decl.registered_external;
-            entries.push((row.path, row.decl));
+            entries.push((row.path, row.decl, row.output_runs_drop));
             by_id.push((
                 u16::try_from(artifact_idx).expect("too many LLBC artifacts"),
                 row.def_id,
@@ -863,7 +866,7 @@ impl SymbolicTargetDeclIndexes {
         &self,
         artifact: &str,
         def_id: u64,
-    ) -> Option<(&str, &pipeline::SymbolicTargetDecl)> {
+    ) -> Option<(&str, &pipeline::SymbolicTargetDecl, bool)> {
         self.by_id
             .binary_search_by(|&(artifact_idx, existing_id, _)| {
                 self.artifacts[artifact_idx as usize]
@@ -874,11 +877,11 @@ impl SymbolicTargetDeclIndexes {
             .ok()
             .map(|i| {
                 let entry = &self.entries[self.by_id[i].2 as usize];
-                (entry.0.as_str(), &entry.1)
+                (entry.0.as_str(), &entry.1, entry.2)
             })
     }
 
-    fn lookup_by_path(&self, path: &str) -> Option<(&str, &pipeline::SymbolicTargetDecl)> {
+    fn lookup_by_path(&self, path: &str) -> Option<(&str, &pipeline::SymbolicTargetDecl, bool)> {
         let found: Vec<usize> = match self
             .by_path
             .binary_search_by(|&idx| self.entries[idx as usize].0.as_str().cmp(path))
@@ -902,7 +905,7 @@ impl SymbolicTargetDeclIndexes {
         match found.as_slice() {
             [i] => {
                 let entry = &self.entries[self.by_path[*i] as usize];
-                (entry.0.as_str(), &entry.1).into()
+                (entry.0.as_str(), &entry.1, entry.2).into()
             }
             _ => None,
         }
@@ -927,8 +930,8 @@ fn copy_path_fallback_decl_identity(
 /// a call from another artefact joins its own unmarked foreign row by id.
 fn prefer_registered_external_decl<'a>(
     decls: &'a SymbolicTargetDeclIndexes,
-    hit: (&'a str, &'a pipeline::SymbolicTargetDecl),
-) -> (&'a str, &'a pipeline::SymbolicTargetDecl) {
+    hit: (&'a str, &'a pipeline::SymbolicTargetDecl, bool),
+) -> (&'a str, &'a pipeline::SymbolicTargetDecl, bool) {
     if !hit.1.is_local
         && !hit.1.registered_external
         && let Some(path_hit) = decls.lookup_by_path(hit.0)
@@ -952,6 +955,11 @@ fn symbolic_fnaddr_targets_from(
             let call_path = crate::parse::CallPath::from_segments(path.split("::"));
             let call_path = call_control.resolve_symbolic_fnaddr_path(&call_path);
             let lowered = call_control.symbolic_signature_for_path(path);
+            let graph = call_control.function_graphs().get(&call_path);
+            let graphless_calls = match graph {
+                Some(_) => call::GraphlessCalls::None,
+                None => call_control.graphless_calls_for_path(path),
+            };
             let mut abi_by_path_fallback = false;
             let abi = if let Some(signature) = lowered.as_ref() {
                 Some(call::lowered_signature_abi(signature))
@@ -974,43 +982,59 @@ fn symbolic_fnaddr_targets_from(
             let exception_transformed = lowered
                 .as_ref()
                 .map(|signature| signature.exception_transformed)
-                .or_else(|| {
-                    call_control
-                        .function_graphs()
-                        .get(&call_path)
-                        .map(|graph| graph.exceptiontransformed)
-                })
+                .or_else(|| graph.as_ref().map(|graph| graph.exceptiontransformed))
                 .unwrap_or(false);
             let mut identity = call_control.symbolic_identity_for_path(path);
             // `getfunctionptr(graph)`: join on artefact + FunDecl.def_id.
             // Display-path equality is a counted diagnostic fallback.
             let mut decl_by_path_fallback = false;
-            let (decl_path, decl) = if let Some(def_id) = identity
+            let hit = if let Some(def_id) = identity
                 .decl
                 .filter(|_| !identity.owner_artifact.is_empty())
             {
                 match decls.lookup_by_id(&identity.owner_artifact, def_id) {
-                    Some(hit) => {
-                        let hit = prefer_registered_external_decl(decls, hit);
-                        (Some(hit.0), Some(hit.1))
+                    Some(hit) => Some(prefer_registered_external_decl(decls, hit)),
+                    None => {
+                        let hit = decls.lookup_by_path(path);
+                        decl_by_path_fallback = hit.is_some();
+                        hit
                     }
-                    None => match decls.lookup_by_path(path) {
-                        Some(hit) => {
-                            decl_by_path_fallback = true;
-                            (Some(hit.0), Some(hit.1))
-                        }
-                        None => (None, None),
-                    },
                 }
             } else {
-                match decls.lookup_by_path(path) {
-                    Some(hit) => {
-                        decl_by_path_fallback = true;
-                        (Some(hit.0), Some(hit.1))
-                    }
-                    None => (None, None),
-                }
+                let hit = decls.lookup_by_path(path);
+                decl_by_path_fallback = hit.is_some();
+                hit
             };
+            // `call.py getcalldescr` raises when a call differs from the
+            // callee's `FUNC`. The calls state that `FUNC` for a function an
+            // adapter is generated for. A front-end marker (`__dyn_call`)
+            // joins no declaration: `getcalldescr` reads `FUNC` off each
+            // op's own `args[0]`. A foreign item gets no adapter.
+            if let call::GraphlessCalls::Disagree(calls) = &graphless_calls
+                && hit.is_some_and(|(decl_path, decl, _)| {
+                    decl.is_local
+                        || decl.registered_external
+                        || decl_path
+                            .split("::")
+                            .next()
+                            .is_some_and(local_crates::is_local_crate_root)
+                })
+            {
+                panic!(
+                    "getcalldescr: two calls of `{path}`, which has no graph, disagree on \
+                     its signature: {:?} and {:?}",
+                    calls[0], calls[1]
+                );
+            }
+            // The adapter hands a record back as a GC shell and lets the
+            // native value go undropped. A record with a destructor holds
+            // something the destructor returns: a buffer export, a
+            // `RootScope`, a shadow stack slot in the caller's bracket,
+            // which the adapter's own bracket pops. A graphless callee that
+            // returns one keeps its symbolic address. For a callee with a
+            // graph, `record_result_is_drop_unowned` decides.
+            let abi = abi.filter(|_| graph.is_some() || !hit.is_some_and(|hit| hit.2));
+            let (decl_path, decl) = hit.map(|hit| (hit.0, hit.1)).unzip();
             // `front::mir` (`is_items_block_base_ptr_add`) collapses
             // `.add(*_ITEMS_OFFSET)` in these accessors so the translated
             // graph returns the block header pointer for downstream
@@ -1065,39 +1089,45 @@ fn symbolic_fnaddr_targets_from(
             // already-decided ABI for pyre's runtime adapter generator.
             // One flag per parameter: the second word of a two-word parameter
             // and the return-length slot are inputargs of their own.
-            let cell_args = call_control
-                .function_graphs()
-                .get(&call_path)
-                .map(|graph| {
-                    graph
-                        .block(graph.startblock)
-                        .operations
-                        .iter()
-                        .filter_map(|op| match &op.kind {
-                            crate::model::OpKind::Input {
-                                ty,
-                                class_root,
-                                param: Some(param),
-                                ..
-                            } if !matches!(ty, crate::model::ValueType::Void)
-                                && !matches!(
-                                    param,
-                                    crate::model::InputParam::Length(_)
-                                        | crate::model::InputParam::TaggedOptionDisc(_)
-                                        | crate::model::InputParam::ReturnLen
-                                ) =>
-                            {
-                                Some(
-                                    class_root
-                                        .as_deref()
-                                        .is_some_and(crate::front::mir::is_mut_ref_cell_name),
-                                )
-                            }
-                            _ => None,
-                        })
+            let cell_args = match (&graph, &graphless_calls, &decl) {
+                (Some(graph), ..) => graph
+                    .block(graph.startblock)
+                    .operations
+                    .iter()
+                    .filter_map(|op| match &op.kind {
+                        crate::model::OpKind::Input {
+                            ty,
+                            class_root,
+                            param: Some(param),
+                            ..
+                        } if !matches!(ty, crate::model::ValueType::Void)
+                            && !matches!(
+                                param,
+                                crate::model::InputParam::Length(_)
+                                    | crate::model::InputParam::TaggedOptionDisc(_)
+                                    | crate::model::InputParam::ReturnLen
+                            ) =>
+                        {
+                            Some(
+                                class_root
+                                    .as_deref()
+                                    .is_some_and(crate::front::mir::is_mut_ref_cell_name),
+                            )
+                        }
+                        _ => None,
+                    })
+                    .collect(),
+                // No inputargs to read: the calls say which arguments they
+                // pass as cells.
+                (None, call::GraphlessCalls::Agree(call), Some(decl))
+                    if !call.abi.cell_args.is_empty() =>
+                {
+                    (0..decl.inputs.len())
+                        .map(|index| call.abi.cell_args.contains(&index))
                         .collect()
-                })
-                .unwrap_or_default();
+                }
+                _ => Vec::new(),
+            };
             pipeline::SymbolicFnaddrTarget {
                 path: path.clone(),
                 abi,
@@ -1224,6 +1254,7 @@ fn collect_symbolic_target_decls_with_gc(
         .collect();
     type_public.sort_by(|a, b| a.0.cmp(&b.0));
     let copy_owners = explicit_copy_owners(llbc);
+    let mut user_drops = memory::gctransform::liveness::UserDropQuery::new(llbc);
     // `extfunc.py` `register_external` / `lltype.functionptr`: a harvested
     // `_register_external_function_` marker records this artefact as owner
     // (local or foreign). Publication (`registered_external`) stays foreign-only.
@@ -1249,6 +1280,12 @@ fn collect_symbolic_target_decls_with_gc(
             def_id: fd.def_id,
             decl,
             is_local: fd.item_meta.is_local,
+            output_runs_drop: output_record_runs_drop(
+                tyref_json(&fd.signature.output, llbc),
+                llbc,
+                &mut user_drops,
+                0,
+            ),
         });
     }
 }
@@ -2103,6 +2140,7 @@ mod target_fnaddr_manifest_tests {
                 def_id: 0,
                 decl: decl(false, None),
                 is_local: false,
+                output_runs_drop: false,
             },
             CollectedSymbolicDecl {
                 path: path.to_string(),
@@ -2110,6 +2148,7 @@ mod target_fnaddr_manifest_tests {
                 def_id: 1,
                 decl: decl(true, Some("zzz_holder")),
                 is_local: false,
+                output_runs_drop: false,
             },
         ];
         let unique = unique_symbolic_target_decls(rows.clone());
@@ -2329,7 +2368,7 @@ mod target_fnaddr_manifest_tests {
                 .by_path
                 .iter()
                 .map(|&idx| &indexes.entries[idx as usize])
-                .find(|(p, _)| p == path)
+                .find(|(p, _, _)| p == path)
                 .unwrap_or_else(|| panic!("no entry for {path}"))
                 .1
                 .registered_external_owner
@@ -2574,6 +2613,50 @@ fn tyref_is_copy(
     copy_owners: &std::collections::BTreeSet<u64>,
 ) -> bool {
     ty_json_is_copy(tyref_json(ty, llbc), llbc, copy_owners, 0)
+}
+
+/// Whether a returned `value` is, or carries in an `Option` / `Result` /
+/// tuple, a record whose drop glue can run a `Drop` impl.
+///
+/// `ResultConversion::RtypedInstance` copies such a record's fields into a
+/// GC shell. The containers with a conversion of their own (`String`,
+/// `Vec`, `Wtf8Buf`) are not records and do not count.
+#[cfg(feature = "mir-frontend")]
+fn output_record_runs_drop(
+    value: Option<&serde_json::Value>,
+    llbc: &majit_charon_reader::Llbc,
+    user_drops: &mut memory::gctransform::liveness::UserDropQuery<'_>,
+    depth: usize,
+) -> bool {
+    let Some(value) = value.and_then(|value| json_ty_peel(value, llbc, depth)) else {
+        return false;
+    };
+    let parts = match ty_shape_from_json(Some(value), llbc, depth) {
+        shape if codewriter::fnaddr_publication::is_record_adt(&shape) => {
+            return user_drops.may_run(value);
+        }
+        pipeline::TyShape::Tuple { .. } => value
+            .get("Tuple")
+            .or_else(|| value.get("Adt")?.get("generics")?.get("types")),
+        pipeline::TyShape::Adt { path, .. }
+            if matches!(
+                path.as_str(),
+                "core::option::Option" | "core::result::Result"
+            ) =>
+        {
+            value
+                .get("Adt")
+                .and_then(|adt| adt.get("generics")?.get("types"))
+        }
+        _ => None,
+    };
+    parts
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|parts| {
+            parts
+                .iter()
+                .any(|part| output_record_runs_drop(Some(part), llbc, user_drops, depth + 1))
+        })
 }
 
 #[cfg(feature = "mir-frontend")]
@@ -4986,6 +5069,83 @@ mod fnaddr_copy_tests {
         assert_eq!(
             collect_inputs_copy(type_decls, trait_decls, trait_impls, input),
             vec![true]
+        );
+    }
+
+    /// `Result<Lease, PyError>` whose `Lease` record has, or holds a field
+    /// with, a `Drop` impl.
+    #[test]
+    fn a_returned_record_with_a_drop_impl_is_marked() {
+        fn output_runs_drop(drop_owner: Option<u64>, payload: u64) -> bool {
+            let adt = |id: u64, types: serde_json::Value| json!({"Adt": {"id": id, "generics": {"types": types}, "builtin": null}});
+            let decl = |id: u64, path: &[&str], kind: serde_json::Value| {
+                json!({
+                    "def_id": id,
+                    "item_meta": item_meta(path),
+                    "kind": kind,
+                    "ptr_metadata": "None"
+                })
+            };
+            let field = |ty: serde_json::Value| {
+                json!({
+                    "span": null,
+                    "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
+                    "name": "field",
+                    "ty": ty
+                })
+            };
+            let trait_impls = match drop_owner {
+                Some(owner) => json!([{
+                    "impl_trait": {
+                        "id": 0,
+                        "generics": {"types": [{"Value": [1, adt(owner, json!([]))]}]}
+                    }
+                }]),
+                None => json!([]),
+            };
+            let mut take = fun_decl("take", json!({"Scalar": {"Integer": {"Signed": "I64"}}}));
+            take["signature"]["output"] =
+                adt(0, json!([adt(payload, json!([])), adt(4, json!([]))]));
+            let bytes = serde_json::to_vec(&json!({
+                "charon_version": "test",
+                "has_errors": false,
+                "translated": {
+                    "crate_name": "example_runtime",
+                    "fun_decls": [take],
+                    "type_decls": [
+                        decl(0, &["core", "result", "Result"], json!({"Enum": []})),
+                        decl(1, &["example_runtime", "Lease"], json!({"Struct": []})),
+                        decl(
+                            2,
+                            &["example_runtime", "Holder"],
+                            json!({"Struct": [field(adt(1, json!([])))]})
+                        ),
+                        decl(3, &["alloc", "string", "String"], json!({"Struct": []})),
+                        decl(4, &["pyre_interpreter", "error", "PyError"], json!({"Struct": []}))
+                    ],
+                    "trait_decls": [{
+                        "def_id": 0,
+                        "item_meta": item_meta(&["core", "ops", "drop", "Drop"])
+                    }],
+                    "trait_impls": trait_impls
+                }
+            }))
+            .unwrap();
+            let llbc = majit_charon_reader::Llbc::from_slice(&bytes).unwrap();
+            let mut rows = Vec::new();
+            collect_symbolic_target_decls(&llbc, &mut rows, false);
+            rows.into_iter()
+                .find(|row| row.path.ends_with("::take"))
+                .expect("take")
+                .output_runs_drop
+        }
+        assert!(output_runs_drop(Some(1), 1), "the record's own impl");
+        assert!(output_runs_drop(Some(1), 2), "a field's impl");
+        assert!(!output_runs_drop(None, 1), "no impl");
+        assert!(!output_runs_drop(Some(4), 1), "the error is not a record");
+        assert!(
+            !output_runs_drop(Some(3), 3),
+            "an owned string has a conversion of its own"
         );
     }
 
