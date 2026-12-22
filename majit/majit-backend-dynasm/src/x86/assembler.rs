@@ -4525,7 +4525,15 @@ impl<'a> Assembler386<'a> {
                 let descr = op
                     .getdescr()
                     .expect("genop_finish: FINISH always carries a descr (`op.getdescr`)");
-                let descr_ptr = majit_ir::descr_instance_ptr(&descr);
+                // Attached singletons keep `descr_instance_ptr`
+                // (`compile.py make_and_attach_done_descrs`,
+                // `propagate_exception_descr`); any other FINISH descr is a
+                // loop-owned cell (`rewrite.py GcRewriterAssembler.rewrite`).
+                let attached = self.cpu_handle.read().attached_descr_ptr(&descr);
+                let descr_ptr = match attached {
+                    Some(ptr) => ptr,
+                    None => self.fail_descrs.push(descr),
+                };
 
                 // Store result to jf_frame[0]
                 if let Some(result) = arglocs.first() {
@@ -4558,7 +4566,6 @@ impl<'a> Assembler386<'a> {
                 }
 
                 self._call_footer();
-                self.fail_descrs.push(descr);
             }
             OpCode::Label => {
                 let label = self.mc.new_dynamic_label();

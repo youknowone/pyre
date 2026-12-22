@@ -1836,6 +1836,29 @@ impl CpuDescrAttachments {
         }
     }
 
+    /// The prebuilt cell address of `descr` when it is one of the six
+    /// attached singletons (`compile.py make_and_attach_done_descrs`,
+    /// `propagate_exception_descr`), else `None`: any other FINISH descr is
+    /// owned by its loop (`rewrite.py GcRewriterAssembler.rewrite`).
+    pub fn attached_descr_ptr(&self, descr: &majit_ir::DescrRef) -> Option<usize> {
+        let slots = [
+            &self.done_with_this_frame_descr_void,
+            &self.done_with_this_frame_descr_int,
+            &self.done_with_this_frame_descr_ref,
+            &self.done_with_this_frame_descr_float,
+            &self.exit_frame_with_exception_descr_ref,
+            &self.propagate_exception_descr,
+        ];
+        for slot in slots {
+            if let Some(attached) = slot {
+                if Arc::ptr_eq(attached, descr) {
+                    return Some(majit_ir::descr_instance_ptr(descr));
+                }
+            }
+        }
+        None
+    }
+
     /// Rebuild [`Self::cached_ptrs`] after a slot assignment.
     pub fn recompute_cached_ptrs(&mut self) {
         fn ptr(slot: &Option<majit_ir::DescrRef>) -> usize {
@@ -5095,5 +5118,18 @@ mod tests {
         drop(clt);
         drop(token);
         assert_eq!(tracker.total_freed_loops.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn attached_descr_ptr_matches_only_attached_singletons() {
+        let d = majit_ir::descr::make_finish_descr(0, vec![]);
+        let mut attachments = CpuDescrAttachments::default();
+        attachments.done_with_this_frame_descr_int = Some(d.clone());
+        assert_eq!(
+            attachments.attached_descr_ptr(&d),
+            Some(majit_ir::descr_instance_ptr(&d)),
+        );
+        let other = majit_ir::descr::make_finish_descr(1, vec![]);
+        assert_eq!(attachments.attached_descr_ptr(&other), None);
     }
 }

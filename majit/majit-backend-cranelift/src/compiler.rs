@@ -2792,8 +2792,12 @@ pub fn get_latest_descr_from_deadframe(frame: &DeadFrame) -> Result<&dyn FailDes
 ///
 /// `cpu.get_latest_descr(deadframe)` returns the metainterp
 /// `AbstractFailDescr` Arc the optimizer stamped onto `op.descr`.
-/// FINISH bakes `descr_instance_ptr` of that same op descr
-/// (`x86/assembler.py genop_finish` / `get_gcref_from_faildescr` /
+/// An attached singleton FINISH bakes `descr_instance_ptr` of that
+/// same op descr (`compile.py make_and_attach_done_descrs`,
+/// `propagate_exception_descr`); any other FINISH descr bakes a
+/// loop-owned `FailDescrCells` cell
+/// (`rewrite.py GcRewriterAssembler.rewrite` /
+/// `x86/assembler.py genop_finish` / `get_gcref_from_faildescr` /
 /// `AbstractDescr.hide`). Recovered from `jf_descr` via
 /// `recover_fail_descr_cell`.
 pub fn get_latest_descr_arc_from_deadframe(
@@ -10462,13 +10466,16 @@ fn find_fail_descr_by_identity(
 /// `DescrRef` (`history.py AbstractDescr.show`).
 ///
 /// Guard and FINISH emissions bake a `FailDescrCell` thin pointer.
-/// FINISH uses `descr_instance_ptr` of the op's own descr
-/// (`x86/assembler.py genop_finish` / `get_gcref_from_faildescr` /
-/// `AbstractDescr.hide`); production ops carry the cpu-attached
-/// `DoneWithThisFrame*` / `ExitFrameWithExceptionDescrRef` singletons.
-/// Guards use the per-emission cell `collect_guards` wraps. Recovery
-/// is `recover_fail_descr_cell`. Attached finish descrs are classified
-/// first by `match_metainterp_finish_descr` in `resolve_exit_descr`;
+/// An attached singleton FINISH uses `descr_instance_ptr` of the op's
+/// own descr (`compile.py make_and_attach_done_descrs`,
+/// `propagate_exception_descr`); any other FINISH descr uses the
+/// loop-owned cell `collect_guards` wraps
+/// (`rewrite.py GcRewriterAssembler.rewrite` /
+/// `x86/assembler.py genop_finish` / `get_gcref_from_faildescr` /
+/// `AbstractDescr.hide`). Guards use the per-emission cell
+/// `collect_guards` wraps. Recovery is `recover_fail_descr_cell`.
+/// Attached finish descrs are classified first by
+/// `match_metainterp_finish_descr` in `resolve_exit_descr`;
 /// a non-attached final descr falls through to this recovery.
 fn find_fail_descr_by_ptr(descr_ptr: usize) -> Option<DescrRef> {
     if descr_ptr == 0 {
@@ -21051,7 +21058,7 @@ fn collect_guards(
     fail_descr_cells: &mut majit_backend::fail_descr_cell::FailDescrCells,
     guard_infos: &mut Vec<GuardInfo>,
     max_output_slots: &mut usize,
-    _attachments: &CpuDescrAttachments,
+    attachments: &CpuDescrAttachments,
     preserve_descrs: bool,
     homes: &FailArgHomes<'_>,
     finish_arity: usize,
@@ -21374,12 +21381,18 @@ fn collect_guards(
         // `make_a_counter_per_value` is stamped in `resolve_fail_locs_and_stamp`
         // once `fail_locs` are absolute (`regalloc.py consider_guard_value`).
         // x86/assembler.py `get_gcref_from_faildescr` / `AbstractDescr.hide`:
-        // FINISH bakes `descr_instance_ptr` of this op's descr into `jf_descr`.
-        // Guards bake the `FailDescrCells` cell (a MiniMark cell under a
-        // collector, a host cell otherwise), kept alive by
-        // `CompiledLoop::fail_descr_cells`.
+        // an attached singleton FINISH bakes `descr_instance_ptr` of this
+        // op's descr (`compile.py make_and_attach_done_descrs`,
+        // `propagate_exception_descr`); any other FINISH descr is a
+        // loop-owned `FailDescrCells` cell like a guard
+        // (`rewrite.py GcRewriterAssembler.rewrite`). Guards bake the
+        // `FailDescrCells` cell (a MiniMark cell under a collector, a host
+        // cell otherwise), kept alive by `CompiledLoop::fail_descr_cells`.
         let fail_descr_ptr = if is_finish {
-            let ptr = majit_ir::descr_instance_ptr(&descr);
+            let ptr = match attachments.attached_descr_ptr(&descr) {
+                Some(ptr) => ptr,
+                None => fail_descr_cells.push(descr.clone()),
+            };
             assert!(
                 ptr != 0,
                 "genop_finish: AbstractDescr.hide produced a null jf_descr word"
