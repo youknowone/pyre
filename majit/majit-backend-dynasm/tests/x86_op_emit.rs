@@ -2627,6 +2627,11 @@ fn compile_call_assembler_force_callee(
         OpRc::new(call),
         OpRc::new(finish_of(OpRef::int_op(1), Type::Int, 2, arena)),
     ];
+    if let Some(descr) = backend.attached_done_with_this_frame_descr(Type::Int) {
+        // `_call_assembler_check_descr` CMP against the attached
+        // `DoneWithThisFrame*` cell (`get_gcref_from_faildescr`).
+        ops[1].setdescr(descr);
+    }
     common::rebind_trace_arg_boxes(&inputargs, &ops);
     backend
         .compile_loop(&inputargs, &ops, &token)
