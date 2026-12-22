@@ -2470,7 +2470,7 @@ pub unsafe fn get_and_call_function(
         // — a stack array, not a `Vec`, so the interpreter does not
         // allocate per dunder and the tracer sees a constant-length call.
         // Longer calls still build the dynamic list `call_function` uses:
-        // `with_capacity`/`push` lower to `newlist`/`append`.
+        // `list(args_w)` is a fixed `GcArray` (`newlist_clear`).
         return match args_w.len() {
             0 => crate::function::funccall_result(w_descr, &[w_obj]),
             1 => crate::function::funccall_result(w_descr, &[w_obj, args_w[0]]),
@@ -2479,10 +2479,22 @@ pub unsafe fn get_and_call_function(
                 crate::function::funccall_result(w_descr, &[w_obj, args_w[0], args_w[1], args_w[2]])
             }
             _ => {
-                let mut full = Vec::with_capacity(args_w.len() + 1);
-                full.push(w_obj);
-                full.extend_from_slice(args_w);
-                crate::function::funccall_result(w_descr, full.as_slice())
+                let nargs = args_w.len();
+                let _arr_root = pyre_object::gc_roots::push_roots();
+                let base = _arr_root.publish(&[w_descr, w_obj]);
+                let args_base = _arr_root.publish(args_w);
+                _arr_root.normalize(base, 2 + nargs);
+                let arr = crate::argument::alloc_args_array(nargs + 1)?;
+                let arr_slot = _arr_root.publish(&[arr as PyObjectRef]);
+                _arr_root.normalize(arr_slot, 1);
+                let arr = _arr_root.get(arr_slot) as *mut FixedObjectArray;
+                unsafe {
+                    (*arr).set_ref(0, _arr_root.get(base + 1));
+                    for i in 0..nargs {
+                        (*arr).set_ref(i + 1, _arr_root.get(args_base + i));
+                    }
+                }
+                crate::function::funccall_result(_arr_root.get(base), unsafe { (*arr).as_slice() })
             }
         };
     }
@@ -2529,7 +2541,7 @@ unsafe fn get_and_call_function_slow(
     // GCREFs is untraced memory in the blackhole.  Spell the common
     // fixed-arity cases as ordinary locals reloaded from the root slots
     // right before the call, the way `call_builtin_code_positional` does.
-    // The uncommon n > 4 case still rebuilds a `Vec`.
+    // The uncommon n > 4 case builds the same fixed `GcArray`.
     let n = args_w.len();
     match n {
         0 => crate::call::call_function_impl_result(w_impl, &[]),
@@ -2556,11 +2568,15 @@ unsafe fn get_and_call_function_slow(
             crate::call::call_function_impl_result(w_impl, &[a0, a1, a2, a3])
         }
         _ => {
-            let mut reloaded = Vec::with_capacity(args_w.len());
-            for i in 0..args_w.len() {
-                reloaded.push(_roots.get(args_base + i));
+            let arr = crate::argument::alloc_args_array(n)?;
+            let extra = _roots.publish(&[w_impl, arr as PyObjectRef]);
+            _roots.normalize(extra, 2);
+            let w_impl = _roots.get(extra);
+            let arr = _roots.get(extra + 1) as *mut FixedObjectArray;
+            for i in 0..n {
+                unsafe { (*arr).set_ref(i, _roots.get(args_base + i)) }
             }
-            crate::call::call_function_impl_result(w_impl, reloaded.as_slice())
+            crate::call::call_function_impl_result(w_impl, unsafe { (*arr).as_slice() })
         }
     }
 }

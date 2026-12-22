@@ -35,6 +35,24 @@ pub(crate) fn alloc_scope_array(scopelen: usize) -> Result<*mut FixedObjectArray
     }
 }
 
+/// `descroperation.py get_and_call_function` `list(args_w)`.
+///
+/// `rlist.py` `_ll_alloc_and_clear` (`@jit.oopspec("newlist_clear(count)")`).
+/// `alloc_object_array_young_nonmoving_clear` is that oopspec for a
+/// fixed argument list whose holder is not a GC object, so `_parse`'s
+/// `scope_w` and a looked-inside n>4 `args_w` share the arraydescr.
+/// A refused allocation is `allocated_or_raise`: MemoryError is pending
+/// and the helper returns null with no host fallback.
+pub fn alloc_args_array(n: usize) -> Result<*mut FixedObjectArray, crate::PyError> {
+    let arr =
+        unsafe { pyre_object::object_array::alloc_object_array_young_nonmoving_clear(n as i64) };
+    if pyre_object::gc_hook::gc_alloc_failed_pending() && arr.is_null() {
+        Err(crate::runtime_ops::fetch_memory_error())
+    } else {
+        Ok(arr)
+    }
+}
+
 /// The `%T` conversion `oefmt` applies, for the `*args` / `**kwargs` parity
 /// messages ("Value after * must be an iterable, not %T" /
 /// "Value after ** must be a mapping, not %T", no function-name prefix;
@@ -182,21 +200,17 @@ fn type_error_oefmt(valuefmt: &'static str, args: &[FmtArg<'_>]) -> crate::PyErr
 /// parallel string-typed list), so the typed dispatch reduces to byte
 /// equality of the underlying utf8.
 ///
-/// The identity fast path `is_w` is preserved as the cheap shortcut PyPy gets
-/// from CPython-style interned-string identity.  The typed fallback routes
-/// through `W_UnicodeObject.eq_w`; using generic `space.eq_w` here would invoke
-/// Python-level `__eq__` on hand-built Arguments and silently drift.
+/// The identity test is the cheap shortcut PyPy gets from interned-string
+/// identity. The typed fallback routes through `W_UnicodeObject.eq_w`; using
+/// generic `space.eq_w` here would invoke Python-level `__eq__` on hand-built
+/// Arguments and silently drift. Neither test allocates, so a caller's slice
+/// stays valid across the call.
 pub fn contains_w_names(w_key: PyObjectRef, keys_w: &[PyObjectRef]) -> bool {
-    // `is_w` can build a bigint, so the key and the names are read from their
-    // slots on every turn.
-    let roots = pyre_object::gc_roots::push_roots();
-    let key_slot = roots.pin_roots(&[w_key]);
-    let keys_base = roots.pin_roots(keys_w);
     for i in 0..keys_w.len() {
-        if crate::baseobjspace::is_w(roots.get(keys_base + i), roots.get(key_slot)) {
+        let w_other = keys_w[i];
+        if w_other == w_key {
             return true;
         }
-        let (w_other, w_key) = (roots.get(keys_base + i), roots.get(key_slot));
         unsafe {
             if pyre_object::is_str(w_other)
                 && pyre_object::is_str(w_key)
@@ -249,26 +263,10 @@ pub fn check_not_duplicate_kwargs(
 ) -> Result<(), crate::PyError> {
     // argument.py `_check_not_duplicate_kwargs`: the `for w_key in
     // keyword_names_w` / `contains_w_names` loop lives on the
-    // `unroll_safe` original (`look_inside_iff`). `contains_w_names` can
-    // collect, so both lists and the callable are read from their slots.
-    let existing_len = existingkeywords_w.len();
-    let names_len = keyword_names_w.len();
-    let roots = pyre_object::gc_roots::push_roots();
-    let function_slot = roots.pin_roots(&[w_function]);
-    let existing_base = roots.pin_roots(existingkeywords_w);
-    let names_base = roots.pin_roots(keyword_names_w);
-    let mut existing_now = Vec::with_capacity(existing_len);
-    for _ in 0..existing_len {
-        existing_now.push(pyre_object::PY_NULL);
-    }
-    for i in 0..names_len {
-        pyre_object::gc_roots::shadow_stack_copy_range(existing_base, &mut existing_now);
-        if contains_w_names(roots.get(names_base + i), &existing_now) {
-            // `_check_not_duplicate_kwargs` calls `raise_type_error` in the
-            // loop (`'%S'` of `w_key`). `contains_w_names` can collect, so
-            // both words are read back from the slots this bracket published.
-            let w_key = roots.get(names_base + i);
-            let w_function = roots.get(function_slot);
+    // `unroll_safe` original (`look_inside_iff`).
+    for i in 0..keyword_names_w.len() {
+        let w_key = keyword_names_w[i];
+        if contains_w_names(w_key, existingkeywords_w) {
             return Err(raise_type_error!(
                 w_function,
                 "got multiple values for keyword argument '%S'",
@@ -401,16 +399,11 @@ pub fn do_combine_starstarargs_wrapped(
             pyre_object::gc_roots::shadow_stack_copy_range(existing_base, &mut existing_now);
             contains_w_names(w_key, &existing_now)
         };
-        // `contains_w_names` can collect (`is_w` / `eq_w`). Restore
-        // before `w_str_storage` (`shadowstack.py` restore-before-use).
-        let w_key = pyre_object::gc_roots::shadow_stack_get(keys_base + i);
         let seen_key = pyre_object::celldict::StrKey(unsafe {
             pyre_object::unicodeobject::w_str_storage(w_key)
         });
         seen.restore_from_roots(seen_entries_slot, seen_indexes_slot);
         if already_in_existing || seen.contains_key(&seen_key) {
-            // `contains_w_names` can collect; `%S` needs the key object.
-            let w_key = pyre_object::gc_roots::shadow_stack_get(keys_base + i);
             return Err(raise_type_error!(
                 w_function(),
                 "got multiple values for keyword argument '%S'",
@@ -577,25 +570,16 @@ pub fn combine_starstarargs_wrapped(
     if let Some(names) = fast_names {
         let values = fast_values
             .expect("baseobjspace.py:1159 view_as_kwargs returns matching Some/Some or None/None");
-        let mut names = names;
-        let mut values = values;
         pyre_object::gc_roots::shadow_stack_copy_range(names_base, &mut keyword_names_out[..]);
         pyre_object::gc_roots::shadow_stack_copy_range(values_base, &mut keywords_out[..]);
         // argument.py:111-119 — merge with optional duplicate check.
         if !keyword_names_out.is_empty() {
-            // The duplicate check compares through `is_w`, which can collect.
-            let fast_names_base = pyre_object::gc_roots::pin_roots(&names);
-            let fast_values_base = pyre_object::gc_roots::pin_roots(&values);
             check_not_duplicate_kwargs(
                 keyword_names_out,
                 &names,
                 &values,
                 pyre_object::gc_roots::shadow_stack_get(root_base + 1),
             )?;
-            pyre_object::gc_roots::shadow_stack_copy_range(names_base, &mut keyword_names_out[..]);
-            pyre_object::gc_roots::shadow_stack_copy_range(values_base, &mut keywords_out[..]);
-            pyre_object::gc_roots::shadow_stack_copy_range(fast_names_base, &mut names[..]);
-            pyre_object::gc_roots::shadow_stack_copy_range(fast_values_base, &mut values[..]);
         }
         keyword_names_out.extend(names);
         keywords_out.extend(values);

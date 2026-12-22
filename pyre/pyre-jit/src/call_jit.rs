@@ -7842,7 +7842,8 @@ fn scope_args_for_jit_callee(
     if let Ok(filled) =
         pyre_interpreter::call::fill_user_function_args(callable, code_ref, &positional, false)
     {
-        return filled;
+        let filled = roots.pin_root(filled as PyObjectRef) as *mut pyre_object::FixedObjectArray;
+        return unsafe { (*filled).as_slice().to_vec() };
     }
     let callable = roots.get(base);
     let w_code = roots.get(base + 1);
@@ -7858,7 +7859,36 @@ fn scope_args_for_jit_callee(
 /// `*args` / `**kwargs` locals `createframe` writes.
 fn scope_args_for_jit_code(code: *const (), args: &[PyObjectRef]) -> Vec<PyObjectRef> {
     let code_ref = unsafe { &*(pyre_interpreter::w_code_get_ptr(code as PyObjectRef)) };
-    pyre_interpreter::call::pack_varargs(code_ref, args.to_vec())
+    let n = args.len();
+    let roots = pyre_object::gc_roots::push_roots();
+    let args_base = roots.pin_roots(args);
+    let arr = match pyre_interpreter::argument::alloc_args_array(n) {
+        Ok(arr) => arr,
+        Err(_) => {
+            let mut out = Vec::with_capacity(n);
+            for i in 0..n {
+                out.push(roots.get(args_base + i));
+            }
+            return out;
+        }
+    };
+    let arr_slot = roots.pin_roots(&[arr as PyObjectRef]);
+    let arr = roots.get(arr_slot) as *mut pyre_object::FixedObjectArray;
+    for i in 0..n {
+        unsafe { (*arr).set_ref(i, roots.get(args_base + i)) }
+    }
+    let arr = roots.get(arr_slot) as *mut pyre_object::FixedObjectArray;
+    match pyre_interpreter::call::pack_varargs(code_ref, arr) {
+        Ok(packed) => {
+            let packed =
+                roots.pin_root(packed as PyObjectRef) as *mut pyre_object::FixedObjectArray;
+            unsafe { (*packed).as_slice().to_vec() }
+        }
+        Err(_) => {
+            let arr = roots.get(arr_slot) as *mut pyre_object::FixedObjectArray;
+            unsafe { (*arr).as_slice().to_vec() }
+        }
+    }
 }
 
 fn create_callee_frame_impl_1_boxed(
