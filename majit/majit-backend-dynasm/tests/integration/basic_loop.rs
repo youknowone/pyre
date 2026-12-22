@@ -1616,8 +1616,7 @@ fn test_aarch64_varsize_nursery_alloc_single_tls_load_and_alignment() {
         large_object_threshold: 1 << 20,
         ..majit_gc::collector::GcConfig::default()
     });
-    let jitframe_tid = gc.register_type(majit_backend::jitframe::jitframe_type_info());
-    majit_gc::GcAllocator::set_jitframe_type_id(&mut gc, jitframe_tid);
+    majit_backend::jitframe::register_jitframe_gc_types(&mut gc);
 
     let cases = [
         (1usize, 13i64, 32usize), // 8 + 8 + 13 = 29 -> 32

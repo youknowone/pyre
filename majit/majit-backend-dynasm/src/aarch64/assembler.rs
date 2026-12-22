@@ -8951,8 +8951,7 @@ mod tests {
     #[test]
     fn varsize_nursery_alloc_uses_single_tls_load_and_mul_const_scaled() {
         let mut gc = majit_gc::collector::MiniMarkGC::new();
-        let jitframe_tid = gc.register_type(majit_backend::jitframe::jitframe_type_info());
-        majit_gc::GcAllocator::set_jitframe_type_id(&mut gc, jitframe_tid);
+        majit_backend::jitframe::register_jitframe_gc_types(&mut gc);
         let backend = DynasmBackend::new();
         backend.attach_default_test_descrs();
 
@@ -9025,8 +9024,7 @@ mod tests {
                 .expect("compile CallMallocNurseryVarsize");
             // Keep gc alive across remaining iterations without resetting jitframe_tid.
             gc = majit_gc::collector::MiniMarkGC::new();
-            let jtid = gc.register_type(majit_backend::jitframe::jitframe_type_info());
-            majit_gc::GcAllocator::set_jitframe_type_id(&mut gc, jtid);
+            majit_backend::jitframe::register_jitframe_gc_types(&mut gc);
 
             let compiled = token
                 .compiled

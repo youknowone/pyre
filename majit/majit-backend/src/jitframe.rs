@@ -958,8 +958,8 @@ pub fn check_jitframe_descr(gc: &dyn majit_gc::GcAllocator) -> JitframeDescrFact
         let Some(id) = jitframe_tid else {
             panic!(
                 "installing a collector with a type registry requires the JITFRAME type id: \
-                 register majit_backend::jitframe::jitframe_type_info() on that collector \
-                 and pass the id to GcAllocator::set_jitframe_type_id() BEFORE the install"
+                 call majit_backend::jitframe::register_jitframe_gc_types() on that collector \
+                 BEFORE the install"
             );
         };
         assert_eq!(
@@ -969,7 +969,9 @@ pub fn check_jitframe_descr(gc: &dyn majit_gc::GcAllocator) -> JitframeDescrFact
         );
         assert!(
             gc.fail_descr_cell_type_id().is_some(),
-            "register_jitframe_gc_types / set_fail_descr_cell_type_id before install"
+            "installing a collector with a type registry requires the fail-descr cell type id: \
+             call majit_backend::jitframe::register_jitframe_gc_types() on that collector \
+             BEFORE the install"
         );
     }
     // Always a complete snapshot: `HostHeapGc` / no type id is HOST, never
