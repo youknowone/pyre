@@ -3677,7 +3677,7 @@ impl<'a> Lowering<'a> {
     }
 
     pub(in crate::front::mir) fn lower(&mut self, order: BlockOrder) -> Result<(), LowerError> {
-        self.seed_conflicting_borrow_referents();
+        self.seed_conflicting_borrow_referents()?;
         // Each MIR basic block is a FlowGraph block.  Locals live across
         // a successor edge are explicit `Link.args` into the target
         // block's `inputargs`, mirroring FlowContext.mergeblock rather
@@ -5689,7 +5689,7 @@ impl<'a> Lowering<'a> {
     /// is not a jitcode address). An ordinary `&mut local` uses main's
     /// predicate: not a raw-primitive reborrow of a currently unrecorded
     /// pointer (`current_raw_address_reborrow_inner` / `atomic_ref_place`),
-    /// and `cell_reborrow || !multi` (`PtrRepr.rtype_getattr` /
+    /// and a dest with one assignment (`PtrRepr.rtype_getattr` /
     /// `rtype_setitem`).
     pub(in crate::front::mir) fn records_atomic_ref_place(
         &self,
@@ -5712,11 +5712,16 @@ impl<'a> Lowering<'a> {
         {
             return Ok(false);
         }
-        let cell_reborrow = self
+        // A borrow of a cell follows the word: this map keeps one place per
+        // local, so it cannot name the cell of a local assigned twice.
+        if let Some(cell) = self
             .reborrow_cell_param(place)
             .or_else(|| self.deref_cell_param_local(place))
-            .is_some();
-        Ok(cell_reborrow || !self.multi_assigned_locals.contains(&dest_local))
+        {
+            return Ok(!self.reassigned_locals.contains(dest_local)
+                && !self.reassigned_locals.contains(cell));
+        }
+        Ok(!self.multi_assigned_locals.contains(&dest_local))
     }
 
     pub(in crate::front::mir) fn lower_assign(

@@ -1528,6 +1528,19 @@ impl<'a> Lowering<'a> {
         self.gc_mut_ref_cell_root_of_ty(&self.body.locals.locals.get(local)?.ty)
     }
 
+    /// Class root of the `MutRef` cell the word of `local` is here. What the
+    /// local borrows at this point decides; `gc_mut_ref_params` describes one
+    /// assignment.
+    pub(in crate::front::mir) fn gc_mut_ref_cell_root(&self, local: usize) -> Option<String> {
+        match self.borrow_referents.get(local).and_then(Option::as_ref) {
+            Some(BorrowReferent::Cell) => {
+                self.gc_mut_ref_cell_root_of_ty(&self.body.locals.locals.get(local)?.ty)
+            }
+            Some(BorrowReferent::Place { .. } | BorrowReferent::Conflict) => None,
+            Some(BorrowReferent::SelfWord) | None => self.gc_mut_ref_param_root(local),
+        }
+    }
+
     pub(in crate::front::mir) fn gc_mut_ref_cell_root_of_ty(&self, ty: &TyRef) -> Option<String> {
         tyref_gc_mut_ref_cell_root(
             ty,
@@ -1541,7 +1554,7 @@ impl<'a> Lowering<'a> {
 
     pub(in crate::front::mir) fn deref_cell_param_local(&self, place: &Place) -> Option<usize> {
         let local = deref_of_local(place)?;
-        self.gc_mut_ref_params.contains(&local).then_some(local)
+        self.gc_mut_ref_cell_root(local).map(|_| local)
     }
 
     /// `&mut *p` where `p` is a cell, or a temp whose borrow peels to one.
@@ -1556,7 +1569,7 @@ impl<'a> Lowering<'a> {
         {
             if let Some(cell) = self.deref_cell_param_local(current)
                 && self.mut_ref_cell_root(&place.ty).is_some_and(|root| {
-                    self.gc_mut_ref_param_root(cell).as_deref() == Some(root.as_str())
+                    self.gc_mut_ref_cell_root(cell).as_deref() == Some(root.as_str())
                 })
             {
                 return Some(cell);
@@ -2528,7 +2541,11 @@ impl<'a> Lowering<'a> {
     /// `Conflict` for every `&mut` GC local whose assignments do not all
     /// borrow the same place. The fallback lowering walks each block once
     /// and never sees a back edge's referent, so it decides this up front.
-    pub(in crate::front::mir) fn seed_conflicting_borrow_referents(&mut self) {
+    /// `Err` when one assignment borrows a cell and another does not: a read
+    /// cannot tell which kind of word the local holds.
+    pub(in crate::front::mir) fn seed_conflicting_borrow_referents(
+        &mut self,
+    ) -> Result<(), LowerError> {
         #[derive(Clone, Copy, PartialEq)]
         enum Source {
             Word,
@@ -2544,7 +2561,7 @@ impl<'a> Lowering<'a> {
             .filter(|local| *local < n_locals && self.reassigned_locals.contains(*local))
             .collect();
         if ambiguous.is_empty() {
-            return;
+            return Ok(());
         }
         let mut sources: Vec<Vec<Source>> = vec![Vec::new(); n_locals];
         for param in 1..=(self.body.locals.arg_count as usize) {
@@ -2574,6 +2591,14 @@ impl<'a> Lowering<'a> {
                 sources[dest].push(match (alias, borrowed_place_referent(rvalue)) {
                     (Some(alias), _) => Source::Alias(alias),
                     (None, None) => Source::Word,
+                    (None, Some(place))
+                        if matches!(
+                            rvalue,
+                            Rvalue::Ref { kind, .. } if borrow_kind_is_exclusive(kind)
+                        ) && self.reborrow_cell_param(&place).is_some() =>
+                    {
+                        Source::Cell
+                    }
                     (None, Some(place)) => {
                         match (self.niche_option_some_payload_owner(&place), &place.kind) {
                             (Some(owner), _) => Source::Whole(owner),
@@ -2607,22 +2632,35 @@ impl<'a> Lowering<'a> {
             }
             Source::Other
         };
-        let conflicts: Vec<usize> = ambiguous
-            .into_iter()
-            .filter(|local| {
-                let mut found = sources[*local]
-                    .iter()
-                    .filter(|source| **source != Source::Alias(*local))
-                    .map(|source| resolve(*source));
-                let Some(first) = found.next() else {
-                    return false;
-                };
-                first == Source::Other || !found.all(|source| source == first)
-            })
-            .collect();
-        for local in conflicts {
-            self.borrow_referents[local] = Some(BorrowReferent::Conflict);
+        let mut seeds = Vec::new();
+        for local in ambiguous {
+            let found: Vec<Source> = sources[local]
+                .iter()
+                .filter(|source| **source != Source::Alias(local))
+                .map(|source| resolve(*source))
+                .collect();
+            let Some(first) = found.first() else {
+                continue;
+            };
+            if found.iter().all(|source| source == first) {
+                match first {
+                    Source::Other => seeds.push((local, BorrowReferent::Conflict)),
+                    Source::Cell => seeds.push((local, BorrowReferent::Cell)),
+                    _ => {}
+                }
+                continue;
+            }
+            if found.contains(&Source::Cell) {
+                return Err(LowerError::Unsupported(format!(
+                    "local {local} merges a MutRef cell with another borrow"
+                )));
+            }
+            seeds.push((local, BorrowReferent::Conflict));
         }
+        for (local, referent) in seeds {
+            self.borrow_referents[local] = Some(referent);
+        }
+        Ok(())
     }
 
     /// [`Self::classify_gc_mut_ref_arg`] of the place the argument local
@@ -3054,9 +3092,10 @@ impl<'a> Lowering<'a> {
                 continue;
             }
             let arg_local = arg_locals.get(index).copied().flatten();
-            if let Ok(GcMutRefArg::CellParam(local)) = self.classify_gc_mut_ref_arg(arg_local, None)
+            if let Ok(GcMutRefArg::CellParam(local)) =
+                self.classify_borrowed_gc_mut_ref_arg(mir_bb, arg_local, None)
             {
-                let Some(root) = self.gc_mut_ref_param_root(local) else {
+                let Some(root) = self.gc_mut_ref_cell_root(local) else {
                     continue;
                 };
                 plan.push((index, root, local));

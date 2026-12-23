@@ -31885,6 +31885,146 @@ fn gc_mut_ref_borrow_referent_fixture_of(handle_path: &[&str]) -> Llbc {
         "merged_cells_store",
         block(vec![assign(deref_r.clone(), read(b.clone()))], goto(4)),
     );
+    // A join that only returns is copied into its predecessors
+    // (`duplicate_return`), so this one ends in a switch.
+    let read_deref = block(
+        vec![assign(place(0, &handle_ty), read(deref_r.clone()))],
+        serde_json::json!({"Switch": {
+            "discr": {"Read": place(3, &bool_ty)},
+            "targets": {"If": [4, 5]}
+        }}),
+    );
+    let read_then_return = |decl: &mut serde_json::Value| {
+        let blocks = decl["body"]["Unstructured"]["body"]
+            .as_array_mut()
+            .expect("the fixture has a block list");
+        blocks[4] = block(vec![], serde_json::json!("Return"));
+        blocks.push(block(vec![], serde_json::json!("Return")));
+    };
+    let mut merged_cells_read = merged_cells_then(39, "merged_cells_read", read_deref.clone());
+    read_then_return(&mut merged_cells_read);
+    // `t = &mut *r; *t = b`.
+    let merged_cells_reborrow_store = merged_cells_then(
+        44,
+        "merged_cells_reborrow_store",
+        block(
+            vec![
+                reborrow_r.clone(),
+                assign(
+                    serde_json::json!({
+                        "kind": {"Projection": [place(10, &mut_ref), "Deref"]},
+                        "ty": handle_ty
+                    }),
+                    read(b.clone()),
+                ),
+            ],
+            goto(4),
+        ),
+    );
+    let merged_cells_opaque = merged_cells_then(
+        40,
+        "merged_cells_opaque_call",
+        block(
+            vec![],
+            call(
+                serde_json::json!({"Fun": 41}),
+                serde_json::json!([{"Move": place(7, &mut_ref)}]),
+                4,
+            ),
+        ),
+    );
+    let consume_handle_opaque = interior_opaque(
+        41,
+        &["fixture", "consume_handle_opaque"],
+        vec![mut_ref.clone()],
+        unit.clone(),
+    );
+    let mut cell_or_plain_read = cell_or_plain.clone();
+    cell_or_plain_read["def_id"] = serde_json::json!(42);
+    cell_or_plain_read["item_meta"] =
+        fixture_item_meta(ident_path(&["fixture", "cell_or_plain_read"]));
+    cell_or_plain_read["body"]["Unstructured"]["body"][3] = read_deref;
+    read_then_return(&mut cell_or_plain_read);
+    // `s = &mut (*o).left; x = &mut (**s).f; s = &mut (*o).right;
+    // y = &mut (**s).f; r = if cond { x } else { y }; consume(r)`.
+    let holder_ptr = serde_json::json!({"RawPtr": [holder_ty.clone(), "Mut"]});
+    let holder_slot = serde_json::json!({"Ref": ["Erased", holder_ptr.clone(), "Mut"]});
+    let pair_ty = adt_node(8);
+    let pair_mut = serde_json::json!({"Ref": ["Erased", pair_ty.clone(), "Mut"]});
+    let pair = struct_decl(
+        8,
+        ident_path(&["fixture", "Pair"]),
+        serde_json::json!([
+            {"name": "left", "ty": holder_ptr.clone(), "attr_info": null},
+            {"name": "right", "ty": holder_ptr.clone(), "attr_info": null}
+        ]),
+        false,
+    );
+    let exclusive = |dest: serde_json::Value, referent: serde_json::Value| {
+        assign(
+            dest,
+            serde_json::json!({"Ref": {"place": referent, "kind": "Mut", "ptr_metadata": null}}),
+        )
+    };
+    let borrow_side = |field: u64| {
+        exclusive(
+            place(10, &holder_slot),
+            serde_json::json!({
+                "kind": {"Projection": [
+                    {"kind": {"Projection": [place(5, &pair_mut), "Deref"]}, "ty": pair_ty},
+                    {"Field": [null, field]}
+                ]},
+                "ty": holder_ptr
+            }),
+        )
+    };
+    let borrow_through_side = |dest: u64| {
+        let side = serde_json::json!({
+            "kind": {"Projection": [place(10, &holder_slot), "Deref"]},
+            "ty": holder_ptr
+        });
+        exclusive(
+            place(dest, &mut_ref),
+            serde_json::json!({
+                "kind": {"Projection": [
+                    {"kind": {"Projection": [side, "Deref"]}, "ty": holder_ty},
+                    {"Field": [null, 0]}
+                ]},
+                "ty": handle_ty
+            }),
+        )
+    };
+    let r_from = |source: u64| assign(place(7, &mut_ref), read(place(source, &mut_ref)));
+    let mut merged_sides = mk_fn(
+        43,
+        "merged_borrow_through_two_fields",
+        vec![
+            block(
+                vec![
+                    borrow_side(0),
+                    borrow_through_side(12),
+                    borrow_side(1),
+                    borrow_through_side(13),
+                ],
+                switch.clone(),
+            ),
+            block(vec![r_from(12)], goto(3)),
+            block(vec![r_from(13)], goto(3)),
+            block(vec![], consume_r(4)),
+            return_a.clone(),
+        ],
+    );
+    merged_sides["signature"]["inputs"][4] = pair_mut.clone();
+    let side_locals = &mut merged_sides["body"]["Unstructured"]["locals"]["locals"];
+    side_locals[5] = local(5, Some("o"), &pair_mut);
+    side_locals[10] = local(10, Some("s"), &holder_slot);
+    side_locals
+        .as_array_mut()
+        .expect("the fixture has a local list")
+        .extend([
+            local(12, Some("x"), &mut_ref),
+            local(13, Some("y"), &mut_ref),
+        ]);
     let merged_read = merged_then(
         17,
         "merged_read",
@@ -31956,7 +32096,8 @@ fn gc_mut_ref_borrow_referent_fixture_of(handle_path: &[&str]) -> Llbc {
                     false,
                 ),
                 outer,
-                native
+                native,
+                pair
             ],
             "fun_decls": [
                 merged,
@@ -31997,7 +32138,13 @@ fn gc_mut_ref_borrow_referent_fixture_of(handle_path: &[&str]) -> Llbc {
                 args_field,
                 next_block_raw_replace,
                 reassigned_native_replace,
-                next_block_native_replace
+                next_block_native_replace,
+                merged_cells_read,
+                merged_cells_opaque,
+                consume_handle_opaque,
+                cell_or_plain_read,
+                merged_sides,
+                merged_cells_reborrow_store
             ],
             "global_decls": [],
             "trait_decls": [
@@ -32013,6 +32160,7 @@ fn gc_mut_ref_borrow_referent_fixture_of(handle_path: &[&str]) -> Llbc {
                 fixture_gctype_impl_for(2),
                 fixture_gctype_impl_for(4),
                 fixture_gctype_impl_for(6),
+                fixture_gctype_impl_for(8),
                 {
                     "impl_trait": {
                         "id": 1,
@@ -32679,8 +32827,95 @@ fn mem_replace_through_merged_cells_writes_the_merged_cell() {
 }
 
 #[test]
-fn error_carrier_store_through_merged_cells_writes_the_merged_cell() {
-    assert_merged_cells_use_the_merged_word(&["error", "PyError"], "merged_cells_store", true);
+fn store_through_merged_cells_writes_the_merged_cell() {
+    for path in [&["error", "PyError"], &["fixture", "Handle"]] {
+        for name in ["merged_cells_store", "merged_cells_reborrow_store"] {
+            assert_merged_cells_use_the_merged_word(path, name, true);
+        }
+    }
+}
+
+/// `*r` of two merged cells is the `value` of the merged cell, and a callee
+/// with no body to specialise takes that value and not the cell.
+#[test]
+fn read_through_merged_cells_loads_the_value() {
+    let llbc = gc_mut_ref_borrow_referent_fixture();
+    for name in ["merged_cells_read", "merged_cells_opaque_call"] {
+        for framestate in [true, false] {
+            let graph = lower_fixture_in_one_mode(&llbc, name, framestate)
+                .expect("both arms borrow a cell");
+            let ops = graph_ops(&graph);
+            let used = if name == "merged_cells_read" {
+                graph
+                    .blocks
+                    .iter()
+                    .flat_map(|block| &block.exits)
+                    .find(|link| link.target == graph.returnblock)
+                    .and_then(|link| link.args.first()?.as_variable().cloned())
+            } else {
+                ops.iter().find_map(|op| match &op.kind {
+                    OpKind::Call { target, args, .. }
+                        if is_call_of(target, "consume_handle_opaque") =>
+                    {
+                        args.first()?.as_variable().cloned()
+                    }
+                    _ => None,
+                })
+            }
+            .unwrap_or_else(|| {
+                panic!("{name} (framestate {framestate}): the value is unused; ops={ops:?}")
+            });
+            let used = single_source(&graph, &used);
+            let cell = ops
+                .iter()
+                .find_map(|op| match &op.kind {
+                    OpKind::FieldRead { base, field, .. }
+                        if op.result.as_ref().map(Variable::id) == Some(used.id())
+                            && field.name == "value"
+                            && field
+                                .owner_root
+                                .as_deref()
+                                .is_some_and(is_mut_ref_handle_root) =>
+                    {
+                        Some(single_source(&graph, base))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{name} (framestate {framestate}) uses {}; ops={ops:?}",
+                        used.id()
+                    )
+                });
+            assert!(
+                graph.blocks.iter().any(|block| block.id != graph.startblock
+                    && block.inputargs.iter().any(|input| input.id() == cell.id())),
+                "{name} (framestate {framestate}) reads one arm's cell; ops={ops:?}"
+            );
+        }
+    }
+}
+
+/// `r = if cond { &mut *c } else { &mut a }; return *r` with a cell `c`: one
+/// arm holds a cell and the other the reference.
+#[test]
+fn read_of_a_cell_merged_with_a_plain_borrow_fails_closed() {
+    assert_declines_in_every_mode(
+        &gc_mut_ref_borrow_referent_fixture(),
+        "cell_or_plain_read",
+        &["merges a MutRef cell with another borrow"],
+    );
+}
+
+/// The two borrows go through one local that named `(*o).left` and then
+/// `(*o).right`. Its word is `o` both times, but the places differ.
+#[test]
+fn gc_mut_ref_call_merged_borrow_through_two_fields_fails_closed() {
+    assert_declines_in_every_mode(
+        &gc_mut_ref_borrow_referent_fixture(),
+        "merged_borrow_through_two_fields",
+        &[MERGED_BORROW],
+    );
 }
 
 /// `r = <borrow>; consume(&mut *r); return *r`, with `r` a borrow of `a`
@@ -33341,10 +33576,14 @@ fn data_tuple_option_as_mut_payload_fixture() -> Llbc {
 }
 
 fn is_consume_call(target: &CallTarget) -> bool {
+    is_call_of(target, "consume")
+}
+
+fn is_call_of(target: &CallTarget, leaf: &str) -> bool {
     match target {
-        CallTarget::Method { name, .. } => name == "consume",
+        CallTarget::Method { name, .. } => name == leaf,
         CallTarget::FunctionPath { segments, .. } => {
-            segments.last().map(String::as_str) == Some("consume")
+            segments.last().map(String::as_str) == Some(leaf)
         }
         _ => false,
     }

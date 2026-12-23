@@ -3719,6 +3719,7 @@ impl<'a> Lowering<'a> {
                     return Ok(());
                 } else if let Some(local) = inner_local
                     && !self.is_field_interior_local(local)
+                    && self.gc_mut_ref_cell_root(local).is_none()
                     && let Some(referent) = self.atomic_ref_place.get(&local).map(clone_place)
                 {
                     // `*p = v` where `p` was bound as `&mut place` is that
@@ -4262,7 +4263,7 @@ impl<'a> Lowering<'a> {
             );
         }
         if let Some(local) = inner_local
-            && self.gc_mut_ref_param_root(local).is_some()
+            && self.gc_mut_ref_cell_root(local).is_some()
             && self
                 .body
                 .locals
@@ -4280,7 +4281,7 @@ impl<'a> Lowering<'a> {
             )));
         }
         if let Some(local) = inner_local
-            && let Some(root) = self.gc_mut_ref_param_root(local)
+            && let Some(root) = self.gc_mut_ref_cell_root(local)
         {
             return Ok(Some(OpKind::FieldWrite {
                 base,
@@ -4427,13 +4428,7 @@ impl<'a> Lowering<'a> {
                 Ok(true)
             }
             BorrowReferent::Cell if reassigned => {
-                let Some(root) = self
-                    .body
-                    .locals
-                    .locals
-                    .get(local)
-                    .and_then(|decl| self.gc_mut_ref_cell_root_of_ty(&decl.ty))
-                else {
+                let Some(root) = self.gc_mut_ref_cell_root(local) else {
                     return Ok(false);
                 };
                 self.write_mem_slot(mir_bb, MemSlot::Cell { local, root }, value)?;
@@ -16067,7 +16062,7 @@ impl<'a> Lowering<'a> {
                     && let PlaceKind::Local(local) = &inner.kind
                 {
                     let local = *local as usize;
-                    if let Some(root) = self.gc_mut_ref_param_root(local) {
+                    if let Some(root) = self.gc_mut_ref_cell_root(local) {
                         let base = self.defined_local(mir_bb, local)?;
                         return Ok(self.emit_gc_mut_ref_field_read(mir_bb, base, &root));
                     }
@@ -16170,7 +16165,7 @@ impl<'a> Lowering<'a> {
                                 return self.resolve_place(mir_bb, followed);
                             }
                             if let Some(cell) = self.deref_cell_param_local(&followed) {
-                                let root = self.gc_mut_ref_param_root(cell).ok_or_else(|| {
+                                let root = self.gc_mut_ref_cell_root(cell).ok_or_else(|| {
                                     LowerError::Unsupported(format!(
                                         "bb{mir_bb}: GC reference cell {cell} has no root"
                                     ))

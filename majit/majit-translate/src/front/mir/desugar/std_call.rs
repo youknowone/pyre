@@ -3112,16 +3112,12 @@ impl<'a> Lowering<'a> {
                 }))
             }
             // One assignment: `atomic_ref_place` names the cell.
-            Some(BorrowReferent::Cell) if self.reassigned_locals.contains(borrow) => Ok(self
-                .body
-                .locals
-                .locals
-                .get(borrow)
-                .and_then(|decl| self.gc_mut_ref_cell_root_of_ty(&decl.ty))
-                .map(|root| MemSlot::Cell {
+            Some(BorrowReferent::Cell) if self.reassigned_locals.contains(borrow) => {
+                Ok(self.gc_mut_ref_cell_root(borrow).map(|root| MemSlot::Cell {
                     local: borrow,
                     root,
-                })),
+                }))
+            }
             _ => Ok(self.mem_slot(local)),
         }
     }
@@ -3199,7 +3195,7 @@ impl<'a> Lowering<'a> {
         // `*p` of a cell parameter exchanges the cell's `value` field.
         // Raw memory cannot hold the GC reference.
         if let Some(cell) = self.deref_cell_param_local(place)
-            && let Some(root) = self.gc_mut_ref_param_root(cell)
+            && let Some(root) = self.gc_mut_ref_cell_root(cell)
         {
             let base = self.defined_local(mir_bb, cell)?;
             let old = self.emit_gc_mut_ref_field_read(mir_bb, base.clone(), &root);
