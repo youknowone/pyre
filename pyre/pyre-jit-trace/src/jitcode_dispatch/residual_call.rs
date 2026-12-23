@@ -517,6 +517,26 @@ impl DisplacedFrameAddr {
     }
 }
 
+/// An object the tracer holds for the whole span of a walk.
+///
+/// A guard can fail inside a helper that has a `push_roots` bracket open. The
+/// walk that resumes there closes that bracket, which cuts the root stack
+/// back to where the helper opened it, below anything the tracer pushed after
+/// the guard. An owner root has a slot of its own that no bracket close
+/// reaches, the way a `MIFrame` field keeps its object alive without a
+/// shadow-stack entry. An address outside the collector is returned as given.
+pub(crate) struct WalkSpanRoot(DisplacedFrameAddr);
+
+impl WalkSpanRoot {
+    pub(crate) fn new(addr: usize) -> Self {
+        Self(DisplacedFrameAddr::new(addr))
+    }
+
+    pub(crate) fn get(&self) -> usize {
+        self.0.get()
+    }
+}
+
 /// One [`owner_root_if_gc`] per `Ref` concrete, for a fold that carries an
 /// operand list across the Trace-pool appends of its guards and sub-walk.
 pub(crate) fn owner_roots_for_concretes(
