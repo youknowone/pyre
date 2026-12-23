@@ -2635,14 +2635,16 @@ fn emit_alloc_shell(
         out,
         "            let __obj = pyre_object::rtyped_alloc({key:#x});\n"
     );
-    if native_pin {
-        emit_reload_places(out, &native_places, "__live", 0);
-    }
     // Zero is inside `rtyped_alloc` (`gct_zero_gc_pointers_inside` /
     // `malloc_fixedsize_clear`). Pin after that so a collection during
     // `pin_roots` traces a null payload (`FrameBox::new_placed`).
     if pinned {
         emit_pin_result_obj(out);
+    }
+    // `pin_roots` queries the GC and can wait for another thread's
+    // collection, so the native references are written back after it.
+    if native_pin {
+        emit_reload_places(out, &native_places, "__live", 0);
     }
     if let Some(tag) = disc {
         emit_store_tagged_disc(out, "__obj", &tag.to_string());
@@ -3203,14 +3205,16 @@ fn emit_rtyped_instance(
                 out,
                 "            let __obj = pyre_object::rtyped_alloc({key:#x});\n"
             );
-            if native_pin {
-                emit_reload_places(out, &native_places, "__live", 0);
-            }
             // Zero is inside `rtyped_alloc` (`gct_zero_gc_pointers_inside` /
             // `malloc_fixedsize_clear`). Pin after that so a collection during
             // `pin_roots` traces a null payload (`FrameBox::new_placed`).
             if pinned {
                 emit_pin_result_obj(out);
+            }
+            // `pin_roots` queries the GC and can wait for another thread's
+            // collection, so the native references are written back after it.
+            if native_pin {
+                emit_reload_places(out, &native_places, "__live", 0);
             }
             emit_tuple_fields(
                 out,
@@ -6613,6 +6617,7 @@ mod tests {
                 "unsafe { match &value.0 { Some(__inner) => core::ptr::read(core::ptr::addr_of!((*__inner).0) as *const pyre_object::PyObjectRef), _ => core::ptr::null_mut() } },",
                 "unsafe { match &value.0 { Some(__inner) => core::ptr::read(core::ptr::addr_of!((*__inner).1) as *const pyre_object::PyObjectRef), _ => core::ptr::null_mut() } },",
                 "rtyped_alloc(0x7301)",
+                "let __pin = pyre_object::gc_roots::pin_roots(&[__obj",
                 "unsafe { if let Some(__inner) = &mut value.0 { (core::ptr::addr_of_mut!((*__inner).0) as *mut pyre_object::PyObjectRef).write(pyre_object::gc_roots::shadow_stack_get(__live)); } }",
                 "unsafe { if let Some(__inner) = &mut value.0 { (core::ptr::addr_of_mut!((*__inner).1) as *mut pyre_object::PyObjectRef).write(pyre_object::gc_roots::shadow_stack_get(__live + 1)); } }",
                 "let value = value.0;",
@@ -6648,6 +6653,7 @@ mod tests {
                 "unsafe { match &value { Ok(__inner) => core::ptr::read(core::ptr::addr_of!((*__inner)) as *const pyre_object::PyObjectRef), _ => core::ptr::null_mut() } },",
                 "unsafe { match &value { Err(__inner) => core::ptr::read(core::ptr::addr_of!((*__inner)) as *const pyre_object::PyObjectRef), _ => core::ptr::null_mut() } },",
                 "rtyped_alloc(",
+                "let __pin = pyre_object::gc_roots::pin_roots(&[__obj",
                 "unsafe { if let Ok(__inner) = &mut value { (core::ptr::addr_of_mut!((*__inner)) as *mut pyre_object::PyObjectRef).write(pyre_object::gc_roots::shadow_stack_get(__live)); } }",
                 "unsafe { if let Err(__inner) = &mut value { (core::ptr::addr_of_mut!((*__inner)) as *mut pyre_object::PyObjectRef).write(pyre_object::gc_roots::shadow_stack_get(__live + 1)); } }",
                 "let __payload = match value { Ok(value) => ",
