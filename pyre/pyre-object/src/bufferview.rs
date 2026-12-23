@@ -389,18 +389,19 @@ pub unsafe fn bufferview_free(view: *const BufferView) {
 }
 
 impl BufferView {
-    /// Clone this `Py_buffer` geometry while replacing only its immediate
-    /// owner.  CPython `slot_bf_getbuffer` copies the returned memoryview's
-    /// `Py_buffer` and then replaces `buffer->obj` with `_buffer_wrapper`;
-    /// its underlying storage and nested geometry remain unchanged.
-    pub fn clone_with_obj(&self, new_obj: PyObjectRef) -> BufferView {
+    /// This view's geometry with `new_obj` as its immediate owner.
+    /// `slot_bf_getbuffer` copies the returned memoryview's `Py_buffer` and
+    /// then replaces `buffer->obj` with the `_buffer_wrapper`; the storage and
+    /// the nested geometry stay as they are.  A view is `_immutable_`, so this
+    /// builds the new one out of the old one's fields.
+    pub fn with_obj(self, new_obj: PyObjectRef) -> BufferView {
         match self {
             BufferView::Simple {
                 backing, length, ..
             } => BufferView::Simple {
-                backing: backing.clone(),
+                backing,
                 w_obj: new_obj,
-                length: *length,
+                length,
             },
             BufferView::Raw {
                 backing,
@@ -409,11 +410,11 @@ impl BufferView {
                 length,
                 ..
             } => BufferView::Raw {
-                backing: backing.clone(),
+                backing,
                 w_obj: new_obj,
-                w_fmt: *w_fmt,
-                itemsize: *itemsize,
-                length: *length,
+                w_fmt,
+                itemsize,
+                length,
             },
             BufferView::Slice {
                 parent,
@@ -422,11 +423,11 @@ impl BufferView {
                 length,
                 ..
             } => BufferView::Slice {
-                parent: parent.clone(),
+                parent,
                 w_obj: new_obj,
-                start: *start,
-                step: *step,
-                length: *length,
+                start,
+                step,
+                length,
             },
             BufferView::View1D {
                 parent,
@@ -434,10 +435,10 @@ impl BufferView {
                 itemsize,
                 ..
             } => BufferView::View1D {
-                parent: parent.clone(),
+                parent,
                 w_obj: new_obj,
-                w_fmt: *w_fmt,
-                itemsize: *itemsize,
+                w_fmt,
+                itemsize,
             },
             BufferView::ViewND {
                 parent,
@@ -446,11 +447,11 @@ impl BufferView {
                 w_strides,
                 ..
             } => BufferView::ViewND {
-                parent: parent.clone(),
+                parent,
                 w_obj: new_obj,
-                ndim: *ndim,
-                w_shape: *w_shape,
-                w_strides: *w_strides,
+                ndim,
+                w_shape,
+                w_strides,
             },
             BufferView::CBuffer {
                 backing,
@@ -464,23 +465,23 @@ impl BufferView {
                 suboffsets,
                 ..
             } => BufferView::CBuffer {
-                backing: backing.clone(),
+                backing,
                 w_obj: new_obj,
-                w_fmt: *w_fmt,
-                itemsize: *itemsize,
-                length: *length,
-                ndim: *ndim,
-                offset: *offset,
-                shape: shape.clone(),
-                strides: strides.clone(),
-                suboffsets: suboffsets.clone(),
+                w_fmt,
+                itemsize,
+                length,
+                ndim,
+                offset,
+                shape,
+                strides,
+                suboffsets,
             },
             BufferView::Readonly { view, .. } => BufferView::Readonly {
-                view: view.clone(),
+                view,
                 w_obj: new_obj,
             },
             BufferView::NonOwningRelease { view } => BufferView::NonOwningRelease {
-                view: Box::new(view.clone_with_obj(new_obj)),
+                view: Box::new((*view).with_obj(new_obj)),
             },
         }
     }

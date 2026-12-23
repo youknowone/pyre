@@ -873,11 +873,20 @@ unsafe fn spec_format_bytes(
         // the two conversions coerce identically; the parser keeps `%b` as its
         // own format type, which is why both spellings reach this one arm.
         CFormatType::Bytes | CFormatType::String(CFormatConversion::Str) => {
-            if let Some(src) = pyre_object::with_roots!(obj, site_key => crate::typedef::buffer_as_bytes_like(obj))?
-            {
-                return Ok(spec.format_bytes(pyre_object::bytesobject::bytes_like_data(src)));
+            // [3.15-spec] `format_obj` reads a bytes or bytearray payload, then
+            // asks `__bytes__`, and only then for a `PyBUF_FULL_RO` export,
+            // whose error propagates; `fmt_b` asks for the buffer first.
+            // Measured on python3.15t with a class defining both.
+            if pyre_object::bytesobject::is_bytes_like(obj) {
+                return Ok(spec.format_bytes(pyre_object::bytesobject::bytes_like_data(obj)));
             }
-            let Some(method) = crate::baseobjspace::lookup(obj, "__bytes__") else {
+            let method = pyre_object::with_roots!(obj, site_key => crate::baseobjspace::lookup(obj, "__bytes__"));
+            let Some(method) = method else {
+                if let Some(data) = pyre_object::with_roots!(obj, site_key => crate::baseobjspace::full_ro_buffer_bytes(obj)
+                    .map(|buffer| buffer.map(crate::baseobjspace::SimpleBufferBytes::into_bytes)))?
+                {
+                    return Ok(spec.format_bytes(&data));
+                }
                 return Err(format_site_error(
                     site_key,
                     site_idx,

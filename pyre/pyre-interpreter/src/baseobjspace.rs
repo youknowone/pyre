@@ -6516,10 +6516,15 @@ fn copied_byte_vec(data: &[u8]) -> Vec<u8> {
 /// `__bytes__`. Measured on python3.15t.
 unsafe fn bytearray_assign_source(value: PyObjectRef) -> Result<Vec<u8>, PyError> {
     let mut value = value;
-    if let Some(src) = crate::typedef::buffer_as_bytes_like(value)? {
+    if pyre_object::bytearrayobject::is_bytearray(value) {
         return Ok(copied_byte_vec(pyre_object::bytesobject::bytes_like_data(
-            src,
+            value,
         )));
+    }
+    if let Some(data) = pyre_object::with_roots!(value =>
+        full_ro_buffer_bytes(value).map(|buffer| buffer.map(SimpleBufferBytes::into_bytes)))?
+    {
+        return Ok(data);
     }
     // A `str` or index operand (`= "x"` / `= 5`) is the common mis-assignment
     // → the "can assign only ..." hint; any other non-iterable is "cannot convert".
@@ -12102,8 +12107,8 @@ pub(crate) fn native_buffer_w(
         // `W_PickleBuffer.buffer_w`: `space.buffer_w(self.buf.w_obj, flags)`.
         // Construction left either a native exporter or the memoryview it
         // built from one there.
-        if let Some(target) = crate::module::__pypy__::interp_buffer::forwarded_exporter(obj) {
-            return native_buffer_w(target?, flags);
+        if let Some(target) = crate::module::__pypy__::interp_buffer::forwarded_exporter(obj)? {
+            return native_buffer_w(target, flags);
         }
         let boxed = typedef_buffer_w(obj, flags)?;
         if boxed.is_null() {
