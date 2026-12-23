@@ -7820,12 +7820,13 @@ fn fill_positional_defaults_for_jit_call<'a>(
 /// Copying the raw positional into it makes `len(args)` raise
 /// `TypeError` on the int. A mismatch still uses the defaults-only
 /// slice: the assembler entry has no error return, and the previous
-/// frame shape is what that path already ran.
+/// frame shape is what that path already ran. A refused allocation is
+/// returned instead, and the frame creator publishes it.
 fn scope_args_for_jit_callee(
     callable: PyObjectRef,
     w_code: PyObjectRef,
     args: &[PyObjectRef],
-) -> Vec<PyObjectRef> {
+) -> Result<Vec<PyObjectRef>, pyre_interpreter::PyError> {
     let roots = pyre_object::gc_roots::push_roots();
     let mut live = Vec::with_capacity(2 + args.len());
     live.push(callable);
@@ -7839,11 +7840,10 @@ fn scope_args_for_jit_callee(
         positional.push(roots.get(base + 2 + i));
     }
     let code_ref = unsafe { &*(pyre_interpreter::w_code_get_ptr(w_code)) };
-    if let Ok(filled) =
-        pyre_interpreter::call::fill_user_function_args(callable, code_ref, &positional, false)
-    {
-        let filled = roots.pin_root(filled as PyObjectRef) as *mut pyre_object::FixedObjectArray;
-        return unsafe { (*filled).as_slice().to_vec() };
+    match pyre_interpreter::call::fill_user_function_args(callable, code_ref, &positional, false) {
+        Ok(filled) => return Ok(unsafe { (*filled).as_slice().to_vec() }),
+        Err(e) if e.kind == pyre_interpreter::PyErrorKind::MemoryError => return Err(e),
+        Err(_) => {}
     }
     let callable = roots.get(base);
     let w_code = roots.get(base + 1);
@@ -7851,44 +7851,28 @@ fn scope_args_for_jit_callee(
     for i in 0..args.len() {
         positional.push(roots.get(base + 2 + i));
     }
-    fill_positional_defaults_for_jit_call(callable, w_code, &positional).into_owned()
+    Ok(fill_positional_defaults_for_jit_call(callable, w_code, &positional).into_owned())
 }
 
 /// Self-recursive entries have the caller's code and no function object,
 /// so defaults stay unbound here. `pack_varargs` still builds the
 /// `*args` / `**kwargs` locals `createframe` writes.
-fn scope_args_for_jit_code(code: *const (), args: &[PyObjectRef]) -> Vec<PyObjectRef> {
+fn scope_args_for_jit_code(
+    code: *const (),
+    args: &[PyObjectRef],
+) -> Result<Vec<PyObjectRef>, pyre_interpreter::PyError> {
     let code_ref = unsafe { &*(pyre_interpreter::w_code_get_ptr(code as PyObjectRef)) };
     let n = args.len();
     let roots = pyre_object::gc_roots::push_roots();
     let args_base = roots.pin_roots(args);
-    let arr = match pyre_interpreter::argument::alloc_args_array(n) {
-        Ok(arr) => arr,
-        Err(_) => {
-            let mut out = Vec::with_capacity(n);
-            for i in 0..n {
-                out.push(roots.get(args_base + i));
-            }
-            return out;
-        }
-    };
+    let arr = pyre_interpreter::argument::alloc_args_array(n)?;
     let arr_slot = roots.pin_roots(&[arr as PyObjectRef]);
     let arr = roots.get(arr_slot) as *mut pyre_object::FixedObjectArray;
     for i in 0..n {
         unsafe { (*arr).set_ref(i, roots.get(args_base + i)) }
     }
-    let arr = roots.get(arr_slot) as *mut pyre_object::FixedObjectArray;
-    match pyre_interpreter::call::pack_varargs(code_ref, arr) {
-        Ok(packed) => {
-            let packed =
-                roots.pin_root(packed as PyObjectRef) as *mut pyre_object::FixedObjectArray;
-            unsafe { (*packed).as_slice().to_vec() }
-        }
-        Err(_) => {
-            let arr = roots.get(arr_slot) as *mut pyre_object::FixedObjectArray;
-            unsafe { (*arr).as_slice().to_vec() }
-        }
-    }
+    let packed = pyre_interpreter::call::pack_varargs(code_ref, roots.get(arr_slot) as *mut _)?;
+    Ok(unsafe { (*packed).as_slice().to_vec() })
 }
 
 fn create_callee_frame_impl_1_boxed(
@@ -7972,7 +7956,13 @@ fn create_callee_frame_in_ctx(
         positional.push(roots.get(base + 1 + i));
     }
     let w_code = unsafe { pyre_interpreter::getcode(callable) };
-    let filled = scope_args_for_jit_callee(callable, w_code, &positional);
+    let filled = match scope_args_for_jit_callee(callable, w_code, &positional) {
+        Ok(filled) => filled,
+        Err(e) => {
+            publish_residual_call_error(e);
+            return 0;
+        }
+    };
     let callable = roots.get(base);
     let w_code = unsafe { pyre_interpreter::getcode(callable) };
     let w_globals = unsafe { function_get_globals_obj(callable) };
@@ -7998,7 +7988,13 @@ fn alloc_matched_self_recursive_frame(
         positional.push(roots.get(base + 2 + i));
     }
     let func_code = roots.get(base) as *const ();
-    let filled = scope_args_for_jit_code(func_code, &positional);
+    let filled = match scope_args_for_jit_code(func_code, &positional) {
+        Ok(filled) => filled,
+        Err(e) => {
+            publish_residual_call_error(e);
+            return std::ptr::null_mut();
+        }
+    };
     let func_code = roots.get(base) as *const ();
     let w_globals = roots.get(base + 1);
     alloc_callee_frame(func_code, &filled, w_globals, execution_context)
@@ -8067,7 +8063,7 @@ pub extern "C" fn jit_create_self_recursive_callee_frame_1_raw_int(
 
     let frame_ptr =
         alloc_matched_self_recursive_frame(func_code, w_globals, &[boxed], execution_context);
-    if majit_metainterp::majit_log_enabled() {
+    if !frame_ptr.is_null() && majit_metainterp::majit_log_enabled() {
         let f = unsafe { &*frame_ptr };
         eprintln!(
             "[jit][ca-frame-raw] ptr={frame_ptr:p} locals=0x{:x} local0=0x{:x} vsd={} raw_arg={}",
