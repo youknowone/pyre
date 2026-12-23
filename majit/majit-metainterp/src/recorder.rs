@@ -2629,19 +2629,23 @@ impl Trace {
         Some((descr, obj))
     }
 
-    /// First argument of the value op recorded at box id `raw`, the funcbox
-    /// when that op is a call. Decoded from the byte stream like
-    /// [`Self::getfield_gc_r_at`].
-    pub(crate) fn first_arg_at(&self, raw: u32) -> Option<OpRef> {
+    /// First argument of the op that produced the live value box `opref`,
+    /// the funcbox when that op is a call. Decoded from the byte stream like
+    /// [`Self::getfield_gc_r_at`], which is indexed by
+    /// [`Self::position_of`] and not by the box id.
+    pub(crate) fn first_arg_of(&self, opref: OpRef) -> Option<OpRef> {
         let Some(trb) = self.trb.as_ref() else {
-            return self.get_op_by_raw_pos(raw).map(|op| op.arg(0).to_opref());
+            return self
+                .get_op_by_raw_pos(opref.raw())
+                .map(|op| op.arg(0).to_opref());
         };
+        let position = self.position_of(opref);
         let mut found = None;
         trb.for_each_encoded_op(|op| {
-            if op.box_index > raw {
+            if op.box_index > position {
                 return false;
             }
-            if op.opcode.result_type() != Type::Void && op.box_index == raw {
+            if op.opcode.result_type() != Type::Void && op.box_index == position {
                 found = (op.arity >= 1).then_some(op.args_pos);
                 return false;
             }
@@ -4245,6 +4249,25 @@ mod tests {
         assert!(std::sync::Arc::ptr_eq(&descr, &field));
         assert_eq!(base, obj);
         assert!(rec.ops().is_empty());
+    }
+
+    #[test]
+    fn byte_mode_first_arg_of_after_cut_reads_the_boxes_own_op() {
+        // A cut reuses `_index` but not box ids, so a box recorded after it
+        // sits at a position lower than its id.
+        let mut rec = Trace::new();
+        let x = rec.record_input_arg(Type::Int);
+        rec.attach_byte_buffer(std::sync::Arc::new(crate::MetaInterpStaticData::new()));
+        let start = rec.get_position();
+        rec.record_op(OpCode::IntAdd, &[x, x]);
+        rec.record_op(OpCode::IntSub, &[x, x]);
+        rec.cut(start);
+        let funcbox = OpRef::const_int(0x1234_5678_9abc);
+        let first = rec.record_op(OpCode::IntNeg, &[funcbox]);
+        let second = rec.record_op(OpCode::IntNeg, &[x]);
+        assert_ne!(rec.position_of(first), first.raw());
+        assert_eq!(rec.first_arg_of(first), Some(funcbox));
+        assert_eq!(rec.first_arg_of(second), Some(x));
     }
 
     #[test]

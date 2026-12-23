@@ -3686,7 +3686,7 @@ impl TraceCtx {
     /// `opref` is not the result of a recorded call.
     pub fn call_funcbox_of(&self, opref: OpRef) -> Option<OpRef> {
         self.opcode_of(opref)?.is_call().then_some(())?;
-        self.recorder.first_arg_at(opref.raw())
+        self.recorder.first_arg_of(opref)
     }
 
     /// Number of guard operations recorded so far.  The walker compares
