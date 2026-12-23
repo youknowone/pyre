@@ -12,6 +12,8 @@
 use crate::regloc::ebp_loc_pat;
 use indexmap::IndexMap;
 use smallvec::SmallVec;
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 // x86/assembler.py parity: x86_64-only backend.
@@ -75,7 +77,10 @@ use crate::jitframe::{
     JF_GUARD_EXC_OFS,
 };
 use crate::jump::RegallocMoves;
-use crate::regalloc::{LifetimeManager, RegAlloc, RegAllocAssembler, visit_boxes_with_frame_loc};
+use crate::regalloc::{
+    DataBlockWrapper, LifetimeManager, RegAlloc, RegAllocAssembler, data_block_error,
+    visit_boxes_with_frame_loc,
+};
 use crate::regloc::Loc;
 use crate::runner::GuardGcTypeInfo;
 
@@ -2155,8 +2160,8 @@ pub struct Assembler386<'a> {
     self_entry_addr_ptr: *mut usize,
     /// opassembler.py:1177 _finish_gcmap.
     finish_gcmap: Option<*mut usize>,
-    /// opassembler.py:1215 gcmap_for_finish.
-    gcmap_for_finish: *mut usize,
+    /// `BaseAssembler.gcmap_for_finish`, once per cpu.
+    pub(crate) gcmap_for_finish: *mut usize,
     /// assembler.py _store_force_index parity:
     /// Pre-allocated fail descr for the next GUARD_NOT_FORCED, created
     /// at CALL_ASSEMBLER emission time so we can store its pointer to
@@ -2251,7 +2256,7 @@ pub struct Assembler386<'a> {
     /// `assembler.py` `datablockwrapper`. Float constants live here
     /// (`X86XMMRegisterManager.convert_to_imm` → `ConstFloatLoc`), not in
     /// the instruction stream.
-    datablockwrapper: MachineDataBlockWrapper,
+    datablockwrapper: DataBlockWrapper,
     /// Cell pool handed across compilations for `LifetimeManager::with_lifetime_scratch`.
     pub(crate) lifetime_scratch: LifetimeScratch,
 }
@@ -2409,7 +2414,9 @@ impl<'a> Assembler386<'a> {
         inputargs: &'a [InputArgRc],
         operations: &'a [OpRc],
     ) -> Self {
-        let datablockwrapper = MachineDataBlockWrapper::new(Arc::clone(&asm_memory_manager));
+        let datablockwrapper = Rc::new(RefCell::new(MachineDataBlockWrapper::new(Arc::clone(
+            &asm_memory_manager,
+        ))));
         Assembler386 {
             mc: LocationCodeBuilder::new(),
             asm_memory_manager,
@@ -2442,11 +2449,7 @@ impl<'a> Assembler386<'a> {
             self_entry_label: None,
             self_entry_addr_ptr: Box::into_raw(Box::new(0usize)),
             finish_gcmap: None,
-            gcmap_for_finish: {
-                let gcmap = allocate_gcmap(1, JITFRAME_FIXED_SIZE);
-                gcmap_set_bit(gcmap, 0);
-                gcmap
-            },
+            gcmap_for_finish: std::ptr::null_mut(),
             pending_force_descr: None,
             pending_force_cell: None,
             cpu_handle,
@@ -3232,7 +3235,7 @@ impl<'a> Assembler386<'a> {
         faillocs: &[Option<Loc>],
         frame_depth: usize,
     ) -> *mut usize {
-        let gcmap = allocate_gcmap(frame_depth, JITFRAME_FIXED_SIZE);
+        let gcmap = allocate_gcmap(&self.datablockwrapper, frame_depth, JITFRAME_FIXED_SIZE);
         for (tp, loc) in fail_arg_types.iter().zip(faillocs.iter()) {
             if *tp != Type::Ref {
                 continue;
@@ -3337,7 +3340,8 @@ impl<'a> Assembler386<'a> {
         let stub_offsets = self.write_pending_failure_recoveries();
         // `materialize_loop` calls `datablockwrapper.done()` before the
         // code block is copied out. The constants are not in that stream.
-        let data_blocks = self.datablockwrapper.done();
+        let data_blocks = self.datablockwrapper.borrow_mut().done();
+        let data_blocks = data_blocks.map_err(data_block_error)?;
 
         // assembler.py:556 materialize_loop — finalize to executable memory
         let tokens = std::mem::take(&mut self.compiled_target_tokens);
@@ -3471,7 +3475,8 @@ impl<'a> Assembler386<'a> {
         self.fail_descrs.seal()?;
         self.check_unrelocated_jump_target()?;
         let stub_offsets = self.write_pending_failure_recoveries();
-        let data_blocks = self.datablockwrapper.done();
+        let data_blocks = self.datablockwrapper.borrow_mut().done();
+        let data_blocks = data_blocks.map_err(data_block_error)?;
 
         let tokens = std::mem::take(&mut self.compiled_target_tokens);
         let frame_depth = self.frame_depth;
@@ -3560,6 +3565,7 @@ impl<'a> Assembler386<'a> {
         } else {
             ra.prepare_loop();
         }
+        ra.use_datablockwrapper(&self.datablockwrapper);
         // assembler.py:647 — bridges emit `_check_frame_depth` between
         // `prepare_bridge` and `_update_at_exit` so the JIT can grow the
         // in-flight JITFRAME if the bridge's frame_depth exceeds the
@@ -3573,9 +3579,7 @@ impl<'a> Assembler386<'a> {
             eprintln!("[dynasm] _assemble: {} ops", ops.len());
         }
         // assembler.py:374 walk_operations — the regalloc drives this
-        // assembler op by op (`regalloc_perform*`). The XMM manager reaches
-        // `assembler.datablockwrapper` during it, so the wrapper leaves
-        // `self` for the walk instead of being reachable two ways.
+        // assembler op by op (`regalloc_perform*`).
         // `LocationCodeBuilder` drops `_scratch_register_value` when
         // `X86_64_SCRATCH_REG` is written and at the end of `CALL`/`JMP`
         // (`_relative_unaryop`), not before every op.
@@ -3588,13 +3592,7 @@ impl<'a> Assembler386<'a> {
         // assembler.py pending_guard_tokens — one token per guard.
         self.pending_guard_tokens
             .reserve(ops.iter().filter(|op| op.opcode.is_guard()).count());
-        let mut datablockwrapper = std::mem::replace(
-            &mut self.datablockwrapper,
-            MachineDataBlockWrapper::new(Arc::clone(&self.asm_memory_manager)),
-        );
-        let walked = ra.walk_operations_with_datablockwrapper(&mut datablockwrapper, self);
-        self.datablockwrapper = datablockwrapper;
-        walked?;
+        ra.walk_operations(self)?;
         self.lifetime_scratch = ra.longevity.take_lifetime_scratch();
         // ra.get_final_frame_depth() returns a USER-position count; convert
         // to absolute by adding JITFRAME_FIXED_SIZE before comparing.
@@ -6167,7 +6165,6 @@ impl<'a> Assembler386<'a> {
         guard_token_no_exception: Option<GuardToken>,
         expects_guard_no_exception: bool,
     ) {
-        assert!(gcmap != 0, "cond_call published a null gcmap");
         self.push_gcmap(gcmap as *mut usize);
         let arg_regs = crate::x86::regalloc::cond_call_argument_regs();
         let gprs = [

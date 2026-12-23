@@ -3099,7 +3099,7 @@ fn emit_label_bridge_preamble_gcmap(
     jf_ptr: CValue,
     raw_dispatch_key: CValue,
     ref_slots: &[usize],
-    extra_gcmaps: &mut Vec<i64>,
+    gcmaps: &mut GcMaps,
 ) {
     let label_selector_mask = (!IN_CODE_ENTRY_KEY_FLAG) as i64;
     let selector = builder
@@ -3112,14 +3112,7 @@ fn emit_label_bridge_preamble_gcmap(
     builder.ins().brif(is_preamble, publish, &[], done, &[]);
     builder.switch_to_block(publish);
     builder.seal_block(publish);
-    let entry_gcmap = if ref_slots.is_empty() {
-        0
-    } else {
-        allocate_gcmap(ref_slots)
-    };
-    if entry_gcmap != 0 {
-        extra_gcmaps.push(entry_gcmap);
-    }
+    let entry_gcmap = gcmaps.allocate(ref_slots);
     let gcmap_val = builder.ins().iconst(cl_types::I64, entry_gcmap);
     builder
         .ins()
@@ -6955,9 +6948,9 @@ fn ptr_arg_as_i64(
 /// `last_usage >= position` (regalloc.py:380 is_still_alive). Guard/finish
 /// exits supply their Ref fail-arg slots; ordinary calls supply none.
 ///
-/// Returns a leaked `[length, data]` gcmap array pointer (same layout
-/// as RPython's allocate_gcmap), or 0 (NULLGCMAP) if no live refs.
+/// Returns the address `GcMaps::allocate` returns.
 fn get_gcmap(
+    gcmaps: &mut GcMaps,
     position: usize,
     ref_root_gcmap_base: usize,
     always_live_bit_positions: &[usize],
@@ -7008,38 +7001,58 @@ fn get_gcmap(
             live_bit_positions.push(ref_root_gcmap_base + slot);
         }
     }
-    allocate_gcmap(&live_bit_positions)
+    gcmaps.allocate(&live_bit_positions)
 }
 
-/// llsupport/assembler.py:60-64 `allocate_gcmap` — pack frame-slot indices into
-/// the `[length, data…]` array `jitframe_trace` walks. Positions rather than a
-/// `u64` because a 157- or 340-slot frame puts live bits well past bit 63.
-///
-/// Returns a leaked array pointer, or 0 (NULLGCMAP) when nothing is live.
-fn allocate_gcmap(live_bit_positions: &[usize]) -> i64 {
-    if live_bit_positions.is_empty() {
-        return 0; // NULLGCMAP
-    }
-    let max_bit = live_bit_positions.iter().copied().max().unwrap() + 1;
-    if max_bit <= 64 {
-        let mut bitmap: usize = 0;
-        for bit_pos in live_bit_positions {
-            bitmap |= 1usize << bit_pos;
+/// GC maps of the function being compiled. Upstream takes each one from the
+/// loop's `datablockwrapper` (`gcmap.py allocate_gcmap`); here they are boxes
+/// that move to the owning token's `asmmemmgr_blocks` with the code, so
+/// `free_loop_and_bridges` frees both. A frame that still names a map has a
+/// guard of the loop in `jf_descr` or `jf_force_descr`, whose
+/// `rd_loop_token` keeps the loop.
+struct GcMaps {
+    /// `BaseAssembler.gcmap_for_finish`: the map of a frame whose only
+    /// reference is the result in slot 0. A finished frame's `jf_descr`
+    /// keeps no loop, so this one is never freed.
+    for_finish: &'static [isize; 2],
+    blocks: Vec<Box<[isize]>>,
+}
+
+impl GcMaps {
+    fn new(for_finish: &'static [isize; 2]) -> Self {
+        GcMaps {
+            for_finish,
+            blocks: Vec::new(),
         }
-        let gcmap_arr = Box::leak(Box::new([1isize, bitmap as isize]));
-        return gcmap_arr.as_ptr() as i64;
     }
-    let num_words = max_bit.div_ceil(64);
-    let mut gcmap: Vec<isize> = vec![0; 1 + num_words];
-    gcmap[0] = num_words as isize;
-    for bit_pos in live_bit_positions {
-        let word_idx = bit_pos / 64;
-        let bit_idx = bit_pos % 64;
-        gcmap[1 + word_idx] |= (1usize << bit_idx) as isize;
+
+    /// `gcmap.py allocate_gcmap`: pack frame-slot indices into the
+    /// `[length, data...]` array `jitframe_trace` walks. Positions rather than
+    /// a `u64` because a 157- or 340-slot frame puts live bits well past bit
+    /// 63. Returns its address, or 0 (NULLGCMAP) when nothing is live.
+    fn allocate(&mut self, live_bit_positions: &[usize]) -> i64 {
+        let Some(max_bit) = live_bit_positions.iter().copied().max() else {
+            return 0; // NULLGCMAP
+        };
+        let num_words = max_bit / 64 + 1;
+        let mut gcmap = vec![0isize; 1 + num_words].into_boxed_slice();
+        gcmap[0] = num_words as isize;
+        for bit_pos in live_bit_positions {
+            gcmap[1 + bit_pos / 64] |= (1usize << (bit_pos % 64)) as isize;
+        }
+        let address = gcmap.as_ptr() as i64;
+        self.blocks.push(gcmap);
+        address
     }
-    let leaked = gcmap.into_boxed_slice();
-    let ptr = Box::leak(leaked).as_ptr();
-    ptr as i64
+
+    /// The map of one exit. `genop_finish` stores `gcmap_for_finish` unless a
+    /// GUARD_NOT_FORCED_2 left its `_finish_gcmap`.
+    fn allocate_for_exit(&mut self, is_finish: bool, ref_slots: &[usize]) -> i64 {
+        if is_finish && ref_slots == [0] {
+            return self.for_finish.as_ptr() as i64;
+        }
+        self.allocate(ref_slots)
+    }
 }
 
 /// Record the frame bindings a `before_call` dense publish establishes.
@@ -9292,8 +9305,8 @@ fn emit_failarg_stores(
 /// token that can enter it (`llmodel.py free_loop_and_bridges`).
 pub struct MergedGeneration {
     pub asm_memory_blocks: Vec<majit_backend::AsmMemoryBlock>,
-    /// Leaked `[length, data...]` pointers from `allocate_gcmap`.
-    pub gcmap_allocs: Vec<i64>,
+    /// GC maps the merged function's exits and calls bake by address.
+    pub gcmaps: Vec<Box<[isize]>>,
     pub fail_descr_cells: Option<Arc<majit_backend::fail_descr_cell::FailDescrCells>>,
     /// Reference-constant table baked by `LoadFromGcTable`, when the merged
     /// function has one.
@@ -10303,10 +10316,9 @@ struct CompiledLoop {
     /// `register_fail_descrs`), because a bridge's `CompiledLoop` is
     /// consumed into `BridgeData` and would otherwise drop the table.
     gc_table: Option<Arc<majit_gc::GcTable>>,
-    /// Leaked `[length, data...]` pointers from `allocate_gcmap` for this
-    /// function's exits. A merged generation moves them so the baked
-    /// `jf_gcmap` immediates stay allocated.
-    gcmap_allocs: Vec<i64>,
+    /// This function's GC maps, on their way to the owning token's
+    /// `asmmemmgr_blocks` or to a merged generation.
+    gcmaps: Vec<Box<[isize]>>,
     /// Retained compile inputs. `None` when `merge_source_eligible` refused
     /// the trace. Set in `compile_loop`; a bridge's copy lives on `BridgeData`.
     merge_source: Option<MergeSource>,
@@ -11181,6 +11193,9 @@ struct CraneliftMut {
     /// Index is `usize::from(must_save_exception)`. Each guard trampoline
     /// `JMP`s here until `patch_jump_for_descr` retargets it at a bridge.
     failure_recovery: [Option<usize>; 2],
+    /// `setup_once` `self.gcmap_for_finish`: one word with bit 0 set,
+    /// allocated once per cpu and never freed (`track_allocation=False`).
+    gcmap_for_finish: &'static [isize; 2],
     /// Shared `_build_cond_call_slowpath` helpers, compiled once per backend.
     /// Indexed by integer arity `0..=4` (`x86/regalloc.py consider_cond_call`:
     /// `assert 2 <= len(args) <= 4 + 2`). Each helper is
@@ -11626,6 +11641,7 @@ impl CraneliftMut {
             cpu_tracker: Arc::new(majit_backend::CpuTotalTracker::default()),
             asm_memory_handle,
             failure_recovery: [None, None],
+            gcmap_for_finish: Box::leak(Box::new([1, 1])),
             cond_call_slowpath: [None; COND_CALL_SLOWPATH_MAX_NARGS + 1],
             module,
             func_ctx,
@@ -12806,7 +12822,9 @@ impl CraneliftMut {
                 .max(inputargs.len())
                 .max(max_label_arity(ops));
         }
+        let mut gcmaps = GcMaps::new(self.gcmap_for_finish);
         resolve_fail_locs_and_stamp(
+            &mut gcmaps,
             &mut guard_infos,
             ops,
             &fail_descrs,
@@ -12831,7 +12849,7 @@ impl CraneliftMut {
                     info.failarg_ref_slots.append(&mut finish_force_ref_slots);
                     info.failarg_ref_slots.sort_unstable();
                     info.failarg_ref_slots.dedup();
-                    info.gcmap = allocate_gcmap(&info.failarg_ref_slots);
+                    info.gcmap = gcmaps.allocate(&info.failarg_ref_slots);
                     // `_finish_gcmap` belongs to this terminal trace. A
                     // joined bridge is another control-flow arm and must
                     // not inherit roots from this arm's force image.
@@ -12951,7 +12969,6 @@ impl CraneliftMut {
         // is not already the register's value; overflow inputargs already
         // occupy their bind homes. Refs must be in the gcmap before
         // `_check_frame_depth` / `cranelift_realloc_frame`.
-        let mut extra_gcmaps: Vec<i64> = Vec::new();
         let source_slots_for_entry = bridge_source_slots.as_deref().unwrap_or(&[]);
         let bridge_ref_gcmap_slots: Vec<usize> = bridge_arg_types
             .iter()
@@ -12967,14 +12984,7 @@ impl CraneliftMut {
             // gcmap (`patch_jump_for_descr` never runs the recovery stub),
             // so `jf_gcmap` still names the loop body's last map. Always
             // replace it with the bind-home map.
-            let entry_gcmap = if bridge_ref_gcmap_slots.is_empty() {
-                0
-            } else {
-                allocate_gcmap(&bridge_ref_gcmap_slots)
-            };
-            if entry_gcmap != 0 {
-                extra_gcmaps.push(entry_gcmap);
-            }
+            let entry_gcmap = gcmaps.allocate(&bridge_ref_gcmap_slots);
             let gcmap_val = builder.ins().iconst(cl_types::I64, entry_gcmap);
             builder
                 .ins()
@@ -13001,7 +13011,7 @@ impl CraneliftMut {
                 initial_jf_ptr,
                 raw_dispatch_key,
                 &bridge_ref_gcmap_slots,
-                &mut extra_gcmaps,
+                &mut gcmaps,
             );
         }
         let in_code_bit = builder
@@ -14394,6 +14404,7 @@ impl CraneliftMut {
             // regalloc.py:1089-1106 get_gcmap: per-call-site gcmap
             // marking the alive ref root slots at this position.
             let per_call_gcmap = get_gcmap(
+                &mut gcmaps,
                 op_idx,
                 ref_root_gcmap_base,
                 pre_call_failarg_slots,
@@ -20331,15 +20342,6 @@ impl CraneliftMut {
                 label_block_id += 1;
             }
         }
-        let gcmap_allocs: Vec<i64> = extra_gcmaps
-            .into_iter()
-            .filter(|&g| g != 0)
-            .chain(
-                guard_infos
-                    .iter()
-                    .filter_map(|info| (info.gcmap != 0).then_some(info.gcmap)),
-            )
-            .collect();
         Ok(CompiledLoop {
             trace_id,
             input_types: inputargs.iter().map(|arg| arg.tp.get()).collect(),
@@ -20359,7 +20361,7 @@ impl CraneliftMut {
             frame_depth: guaranteed_frame_depth as usize,
             cpu_attachments: self.cpu_handle(),
             gc_table,
-            gcmap_allocs,
+            gcmaps: gcmaps.blocks,
             merge_source: None,
             merged_label_targets,
             entry_code_ptr: AtomicUsize::new(code_ptr as usize),
@@ -20857,6 +20859,7 @@ fn demoted_home_index_map(
 }
 
 fn resolve_fail_locs_and_stamp(
+    gcmaps: &mut GcMaps,
     guard_infos: &mut [GuardInfo],
     ops: &[OpRc],
     fail_descrs: &[DescrRef],
@@ -20865,7 +20868,8 @@ fn resolve_fail_locs_and_stamp(
     preserve_descrs: bool,
 ) {
     for info in guard_infos.iter_mut() {
-        let is_guard = ops[info.source_op_index].opcode.is_guard();
+        let opcode = ops[info.source_op_index].opcode;
+        let is_guard = opcode.is_guard();
         for loc in &mut info.fail_locs {
             if *loc == FAIL_LOC_HOLE {
                 continue;
@@ -20892,7 +20896,7 @@ fn resolve_fail_locs_and_stamp(
             ref_slots.push(loc);
         }
         info.failarg_ref_slots = ref_slots;
-        info.gcmap = allocate_gcmap(&info.failarg_ref_slots);
+        info.gcmap = gcmaps.allocate_for_exit(opcode == OpCode::Finish, &info.failarg_ref_slots);
         info.bridge_source_slots = info
             .fail_locs
             .iter()
@@ -21072,10 +21076,6 @@ fn collect_guards(
 ) -> Result<(), BackendError> {
     let type_index = OpTypeIndex::new(inputargs, ops);
     let (type_overrides, op_def_positions) = build_type_overrides(ops, &type_index);
-
-    // assembler.py `store_force_descr` / `genop_finish`: the terminal
-    // force guard's reference spills remain roots after FINISH.
-    let mut finish_gcmap_slots = Vec::new();
 
     // LABEL identity → arity, used to distinguish internal vs external
     // JUMPs.  rewriter.py LABEL/JUMP redirect parity: a JUMP whose descr
@@ -21457,16 +21457,6 @@ fn collect_guards(
         } else {
             None
         };
-        if op.opcode == OpCode::GuardNotForced2 {
-            // `store_force_descr` records current locations after packing;
-            // `resolve_fail_locs_and_stamp` writes `rd_locs`. Keep the
-            // force-path gcmap union for FINISH (`opassembler.py _finish_gcmap`).
-            finish_gcmap_slots.clone_from(&failarg_ref_slots);
-        }
-        let mut gcmap_slots = failarg_ref_slots.clone();
-        if is_finish {
-            gcmap_slots.append(&mut finish_gcmap_slots);
-        }
         fail_descrs.push(descr);
         // assembler.py must_save_exception parity (`guard_must_save_exception`).
         let must_save_exception = guard_must_save_exception(op.opcode);
@@ -21509,7 +21499,7 @@ fn collect_guards(
             // one the deadframe walk must mark. A slot this exit does not
             // write and that is not such a home stays out of the map.
             bridge_source_slots,
-            gcmap: allocate_gcmap(&gcmap_slots),
+            gcmap: 0,
             failarg_ref_slots,
             fail_descr_ptr,
             accum_info,
@@ -21776,7 +21766,7 @@ impl CraneliftMut {
         let label_targets = std::mem::take(&mut merged.merged_label_targets);
         let keepalive = Arc::new(MergedGeneration {
             asm_memory_blocks: merged.take_asm_memory_blocks(),
-            gcmap_allocs: std::mem::take(&mut merged.gcmap_allocs),
+            gcmaps: std::mem::take(&mut merged.gcmaps),
             fail_descr_cells: Some(merged.fail_descr_cells.clone()),
             gc_table: merged.gc_table.clone(),
             cpu_attachments: Some(merged.cpu_attachments.clone()),
@@ -22054,7 +22044,8 @@ impl majit_backend::Backend for CraneliftBackend {
                 compiled
                     .take_asm_memory_blocks()
                     .into_iter()
-                    .map(|block| Box::new(block) as Box<dyn std::any::Any + Send>),
+                    .map(|block| Box::new(block) as Box<dyn std::any::Any + Send>)
+                    .chain([Box::new(std::mem::take(&mut compiled.gcmaps)) as Box<_>]),
             );
         }
 
@@ -22224,7 +22215,8 @@ impl majit_backend::Backend for CraneliftBackend {
                 compiled
                     .take_asm_memory_blocks()
                     .into_iter()
-                    .map(|block| Box::new(block) as Box<dyn std::any::Any + Send>),
+                    .map(|block| Box::new(block) as Box<dyn std::any::Any + Send>)
+                    .chain([Box::new(std::mem::take(&mut compiled.gcmaps)) as Box<_>]),
             );
         }
         // `compile.py record_loop_or_bridge`: bridge descrs
@@ -27503,7 +27495,7 @@ mod tests {
             depth,
             Arc::new(MergedGeneration {
                 asm_memory_blocks: Vec::new(),
-                gcmap_allocs: Vec::new(),
+                gcmaps: Vec::new(),
                 fail_descr_cells: None,
                 gc_table: None,
                 cpu_attachments: None,
@@ -27568,7 +27560,7 @@ mod tests {
             depth,
             Arc::new(MergedGeneration {
                 asm_memory_blocks: Vec::new(),
-                gcmap_allocs: Vec::new(),
+                gcmaps: Vec::new(),
                 fail_descr_cells: None,
                 gc_table: None,
                 cpu_attachments: None,

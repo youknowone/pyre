@@ -121,13 +121,12 @@ impl Drop for LoopAsmResources {
     }
 }
 
-/// Address of `map`, baked as a `jf_gcmap` word. The map lives for the
-/// process, as `gcmap.py` `allocate_gcmap`'s does on the native backends.
+/// Address of `map`, baked as a `jf_gcmap` word. The map is never freed.
 ///
-/// Upstream frees it with the CompiledLoopToken's asmmemmgr blocks, and a
-/// dead frame's descr keeps that token through `rd_loop_token`. Here
-/// `JitCellToken`'s drop frees the token's resources while such a frame can
-/// still be traced, so the map cannot be one of them.
+/// `gcmap.py allocate_gcmap` takes it from the loop's data blocks, freed with
+/// the CompiledLoopToken. That needs a map outside the loop for a finished
+/// frame (`gcmap_for_finish`): its `jf_descr` keeps no loop, and here the
+/// result's slot depends on the loop's frame layout.
 pub fn park_gcmap(map: Box<[usize]>) -> usize {
     Box::leak(map).as_ptr() as usize
 }

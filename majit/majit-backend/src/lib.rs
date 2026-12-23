@@ -2744,6 +2744,9 @@ pub struct MachineDataBlockWrapper {
     open: Option<OpenMalloc>,
     rawposition: usize,
     finished: Vec<AsmMemoryBlock>,
+    /// The first allocation error an emitter without an error channel met.
+    /// [`Self::done`] returns it.
+    deferred_error: Option<io::Error>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2760,6 +2763,7 @@ impl MachineDataBlockWrapper {
             open: None,
             rawposition: 0,
             finished: Vec::new(),
+            deferred_error: None,
         }
     }
 
@@ -2809,10 +2813,20 @@ impl MachineDataBlockWrapper {
         self.rawposition = 0;
     }
 
+    /// Hand a [`Self::malloc_aligned`] error to [`Self::done`]. The caller
+    /// goes on emitting; the assembly is rejected before it is copied out.
+    pub fn defer_error(&mut self, err: io::Error) {
+        self.deferred_error.get_or_insert(err);
+    }
+
     /// `MachineDataBlockWrapper.done`. Idempotent: a second call is empty.
-    pub fn done(&mut self) -> Vec<AsmMemoryBlock> {
+    pub fn done(&mut self) -> io::Result<Vec<AsmMemoryBlock>> {
         self.finish_open();
-        std::mem::take(&mut self.finished)
+        let finished = std::mem::take(&mut self.finished);
+        match self.deferred_error.take() {
+            Some(err) => Err(err),
+            None => Ok(finished),
+        }
     }
 }
 
@@ -5160,8 +5174,8 @@ mod tests {
             (second as *mut u64).write(second_bits);
         }
         drop(_writing);
-        let blocks = wrapper.done();
-        assert!(wrapper.done().is_empty());
+        let blocks = wrapper.done().unwrap();
+        assert!(wrapper.done().unwrap().is_empty());
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].len(), 16);
         assert_eq!(stats.get_stats().1, 16);

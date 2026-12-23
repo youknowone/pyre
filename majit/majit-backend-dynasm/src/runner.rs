@@ -3652,6 +3652,14 @@ impl Backend for DynasmBackend {
             &prepared_ops,
         );
         asm.lifetime_scratch = self.take_lifetime_scratch();
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+            asm.gcmap_for_finish = unsafe { &*self.arch_cpu_ext.get() }
+                .gcmap_for_finish
+                .as_ptr()
+                .cast_mut();
+        }
         asm.fail_descr_cell_type_id = self.facts().fail_descr_cell_type_id();
         asm.current_clt_cell = token.compiled_loop_token_expect().gc_cell();
         // `assembler.py assemble_loop`: `reserve_gcref_table(allgcrefs)`
@@ -4002,6 +4010,14 @@ impl Backend for DynasmBackend {
             &prepared_ops,
         );
         asm.lifetime_scratch = self.take_lifetime_scratch();
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            // GilCell borrow ends before return; nothing in it runs Python, releases the GIL, or re-enters the JIT.
+            asm.gcmap_for_finish = unsafe { &*self.arch_cpu_ext.get() }
+                .gcmap_for_finish
+                .as_ptr()
+                .cast_mut();
+        }
         asm.fail_descr_cell_type_id = self.facts().fail_descr_cell_type_id();
         asm.current_clt_cell = original_token.compiled_loop_token_expect().gc_cell();
         // `assembler.py assemble_bridge`: `reserve_gcref_table(allgcrefs)`
