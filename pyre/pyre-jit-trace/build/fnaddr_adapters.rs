@@ -1966,6 +1966,56 @@ fn conv_is_native_gcref(conv: &ResultConversion) -> bool {
     )
 }
 
+/// One GC reference held inside the native `value` an adapter boxes.
+struct NativeGcPlace {
+    /// Enclosing Option/Result payloads, outermost first: the scrutinee and
+    /// the variant that holds the reference. Each one binds `__inner` for the
+    /// scrutinees after it and for `place`.
+    variants: Vec<(String, &'static str)>,
+    /// Place expression of the reference.
+    place: String,
+}
+
+impl NativeGcPlace {
+    fn direct(place: String) -> Self {
+        Self {
+            variants: Vec::new(),
+            place,
+        }
+    }
+
+    /// Read of the reference, null when an enclosing variant is inactive.
+    fn read_expr(&self) -> String {
+        let read = format!(
+            "core::ptr::read(core::ptr::addr_of!({}) as *const pyre_object::PyObjectRef)",
+            self.place
+        );
+        self.variants
+            .iter()
+            .rev()
+            .fold(read, |expr, (scrutinee, variant)| {
+                format!(
+                    "match &{scrutinee} {{ {variant}(__inner) => {expr}, _ => core::ptr::null_mut() }}"
+                )
+            })
+    }
+
+    /// Write of `expr` over the reference, nothing when an enclosing variant
+    /// is inactive.
+    fn write_stmt(&self, expr: &str) -> String {
+        let write = format!(
+            "(core::ptr::addr_of_mut!({}) as *mut pyre_object::PyObjectRef).write({expr});",
+            self.place
+        );
+        self.variants
+            .iter()
+            .rev()
+            .fold(write, |stmt, (scrutinee, variant)| {
+                format!("if let {variant}(__inner) = &mut {scrutinee} {{ {stmt} }}")
+            })
+    }
+}
+
 fn record_gcref_places(
     spec: &BhSizeSpec,
     layouts: &[Arc<BhSizeSpec>],
@@ -1990,57 +2040,90 @@ fn record_gcref_places(
     out
 }
 
+/// Every GC reference the native value `root` holds, those of an enum payload
+/// included.
 fn native_gc_places(
     conv: &ResultConversion,
     root: &str,
     layouts: &[Arc<BhSizeSpec>],
-) -> Vec<String> {
+) -> Vec<NativeGcPlace> {
     match result_inner(conv) {
-        ResultConversion::GcRef | ResultConversion::OptionNiche => vec![root.to_string()],
+        ResultConversion::GcRef | ResultConversion::OptionNiche => {
+            vec![NativeGcPlace::direct(root.to_string())]
+        }
         ResultConversion::RtypedInstance {
             intern_owner,
             shape,
         } => match shape {
-            RtypedShape::Tuple { elems } => {
-                let mut out = Vec::new();
-                for (i, elem) in elems.iter().enumerate() {
-                    out.extend(native_gc_places(elem, &format!("{root}.{i}"), layouts));
-                }
-                out
-            }
+            RtypedShape::Tuple { elems } => tuple_gc_places(elems, root, layouts),
             RtypedShape::Record => size_spec_for(layouts, intern_owner)
                 .map(|spec| record_gcref_places(spec, layouts, root))
-                .unwrap_or_default(),
-            RtypedShape::Option { .. } | RtypedShape::Result { .. } => Vec::new(),
+                .unwrap_or_default()
+                .into_iter()
+                .map(NativeGcPlace::direct)
+                .collect(),
+            RtypedShape::Option { some } => variant_gc_places(some, root, "Some", layouts),
+            RtypedShape::Result { ok, err } => {
+                let mut out = variant_gc_places(ok, root, "Ok", layouts);
+                out.extend(variant_gc_places(err, root, "Err", layouts));
+                out
+            }
         },
         _ => Vec::new(),
     }
 }
 
-fn emit_pin_places(out: &mut String, places: &[String], base_name: &str) {
+/// [`native_gc_places`] of the elements of the tuple `root`, in element order.
+fn tuple_gc_places(
+    elems: &[ResultConversion],
+    root: &str,
+    layouts: &[Arc<BhSizeSpec>],
+) -> Vec<NativeGcPlace> {
+    elems
+        .iter()
+        .enumerate()
+        .flat_map(|(i, elem)| native_gc_places(elem, &format!("{root}.{i}"), layouts))
+        .collect()
+}
+
+/// [`native_gc_places`] of the payload of the enum `root` in `variant`.
+fn variant_gc_places(
+    payload: &ResultConversion,
+    root: &str,
+    variant: &'static str,
+    layouts: &[Arc<BhSizeSpec>],
+) -> Vec<NativeGcPlace> {
+    let mut out = native_gc_places(payload, "(*__inner)", layouts);
+    for place in &mut out {
+        place.variants.insert(0, (root.to_string(), variant));
+    }
+    out
+}
+
+fn emit_pin_places(out: &mut String, places: &[NativeGcPlace], base_name: &str) {
     let _ = write!(
         out,
         "            let {base_name} = pyre_object::gc_roots::pin_roots(&[\n"
     );
     for place in places {
-        let _ = write!(
-            out,
-            "                unsafe {{ core::ptr::read(core::ptr::addr_of!({place}) as *const pyre_object::PyObjectRef) }},\n"
-        );
+        let _ = write!(out, "                unsafe {{ {} }},\n", place.read_expr());
     }
     out.push_str("            ]);\n");
 }
 
-fn emit_reload_places(out: &mut String, places: &[String], base_name: &str) {
+/// Write the pinned references back into `places`. `first` is the slot of
+/// `places[0]` counted from `base_name`.
+fn emit_reload_places(out: &mut String, places: &[NativeGcPlace], base_name: &str, first: usize) {
     for (k, place) in places.iter().enumerate() {
-        let idx = if k == 0 {
-            base_name.to_string()
-        } else {
-            format!("{base_name} + {k}")
+        let idx = match first + k {
+            0 => base_name.to_string(),
+            slot => format!("{base_name} + {slot}"),
         };
+        let slot = format!("pyre_object::gc_roots::shadow_stack_get({idx})");
         let _ = write!(
             out,
-            "            unsafe {{ (core::ptr::addr_of_mut!({place}) as *mut pyre_object::PyObjectRef).write(pyre_object::gc_roots::shadow_stack_get({idx})); }}\n"
+            "            unsafe {{ {} }}\n",
+            place.write_stmt(&slot)
         );
     }
 }
@@ -2553,7 +2636,7 @@ fn emit_alloc_shell(
         "            let __obj = pyre_object::rtyped_alloc({key:#x});\n"
     );
     if native_pin {
-        emit_reload_places(out, &native_places, "__live");
+        emit_reload_places(out, &native_places, "__live", 0);
     }
     // Zero is inside `rtyped_alloc` (`gct_zero_gc_pointers_inside` /
     // `malloc_fixedsize_clear`). Pin after that so a collection during
@@ -2649,6 +2732,7 @@ fn emit_tuple_fields(
     out_slot: Option<usize>,
     layouts: &[Arc<BhSizeSpec>],
     pinned: bool,
+    native_pin: bool,
 ) {
     let widths = tuple_field_widths(intern_owner, elems).expect("rtyped Tuple field widths");
     // `CallControl::layout_of` → `StructLayout::from_type_strings`:
@@ -2671,10 +2755,22 @@ fn emit_tuple_fields(
             );
         }
     }
+    // Slot of the next element's first reference, counted from `__live`.
+    let mut slot = 0;
+    let mut collected = false;
     for (i, conv) in elems.iter().enumerate() {
+        let places = native_gc_places(conv, &format!("value.{i}"), layouts);
+        let first = slot;
+        slot += places.len();
         if tuple_elem_keeps_native(conv) {
             continue;
         }
+        // An earlier element's conversion allocates, so the references this
+        // element still holds may have moved since the outer reload.
+        if native_pin && collected {
+            emit_reload_places(out, &places, "__live", first);
+        }
+        collected |= result_needs_gc_ctor(conv);
         out.push_str("            {\n");
         let _ = write!(out, "            let __e{i} = {{\n");
         let _ = write!(out, "            let value = value.{i};\n");
@@ -2967,7 +3063,10 @@ fn emit_rtyped_record(
 ) {
     let spec = size_spec_for(layouts, intern_owner).expect("rtyped Record layout");
     let key = spec.type_id;
-    let places = record_gcref_places(spec, layouts, "value");
+    let places: Vec<NativeGcPlace> = record_gcref_places(spec, layouts, "value")
+        .into_iter()
+        .map(NativeGcPlace::direct)
+        .collect();
     let native_pin = !places.is_empty() && crate_can_pin(crate_head);
     out.push_str("{\n");
     let binding = if native_pin {
@@ -2988,7 +3087,7 @@ fn emit_rtyped_record(
         "            let __obj = pyre_object::rtyped_alloc({key:#x});\n"
     );
     if native_pin {
-        emit_reload_places(out, &places, "__live");
+        emit_reload_places(out, &places, "__live", 0);
     }
     // Zero is inside `rtyped_alloc` (`gct_zero_gc_pointers_inside` /
     // `malloc_fixedsize_clear`). Field stores run on a null payload.
@@ -3089,11 +3188,7 @@ fn emit_rtyped_instance(
         RtypedShape::Tuple { elems } => {
             let spec = size_spec_for(layouts, intern_owner).expect("rtyped Tuple layout");
             let pinned = elems.iter().any(result_needs_gc_ctor) && crate_can_pin(crate_head);
-            let native_places: Vec<String> = elems
-                .iter()
-                .enumerate()
-                .flat_map(|(i, elem)| native_gc_places(elem, &format!("value.{i}"), layouts))
-                .collect();
+            let native_places = tuple_gc_places(elems, "value", layouts);
             let native_pin = !native_places.is_empty() && crate_can_pin(crate_head);
             let key = spec.type_id;
             out.push_str("{\n");
@@ -3109,7 +3204,7 @@ fn emit_rtyped_instance(
                 "            let __obj = pyre_object::rtyped_alloc({key:#x});\n"
             );
             if native_pin {
-                emit_reload_places(out, &native_places, "__live");
+                emit_reload_places(out, &native_places, "__live", 0);
             }
             // Zero is inside `rtyped_alloc` (`gct_zero_gc_pointers_inside` /
             // `malloc_fixedsize_clear`). Pin after that so a collection during
@@ -3127,6 +3222,7 @@ fn emit_rtyped_instance(
                 out_slot,
                 layouts,
                 pinned,
+                native_pin,
             );
             if pinned {
                 emit_reload_pinned_obj(out);
@@ -6464,6 +6560,143 @@ mod tests {
                 "{owner}"
             );
         }
+    }
+
+    /// Row of the tuple shell `owner`, every field one word.
+    fn word_tuple_layout(type_id: u64, owner: &str, flags: &[ArrayFlag]) -> Arc<BhSizeSpec> {
+        let fields = flags.iter().enumerate().map(|(i, flag)| {
+            field_spec(&format!("{owner}.__pos_{i}"), i * 8, 8, flag.clone(), false)
+        });
+        size_spec(type_id, flags.len() * 8, fields.collect())
+    }
+
+    /// Adapter text of a function returning `output`.
+    fn emit_result(output: TyShape, layouts: &[Arc<BhSizeSpec>]) -> String {
+        let target = record_target("pyre_interpreter::baseobjspace::nested_refs", output);
+        let plan = plan_adapter(&target).expect("plan");
+        assert_eq!(attach_rtyped_layouts(&plan.result, layouts), Ok(()));
+        emit_plan(&target, "super::nested_refs", "pyre_interpreter", layouts)
+    }
+
+    fn assert_in_order(src: &str, parts: &[&str]) {
+        let mut at = 0;
+        for part in parts {
+            let found = src[at..]
+                .find(part)
+                .unwrap_or_else(|| panic!("no `{part}` after byte {at} of\n{src}"));
+            at += found + part.len();
+        }
+    }
+
+    const PTR_PAIR: &str = "(*mut PyObject,*mut PyObject)";
+
+    #[test]
+    fn rtyped_tuple_roots_the_references_of_an_enum_element() {
+        let mut layouts = two_ptr_tuple_layouts();
+        layouts.extend(tagged_layouts(
+            &format!("option::Option<{PTR_PAIR}>"),
+            &[("Some", ArrayFlag::Pointer)],
+        ));
+        layouts.push(word_tuple_layout(
+            0x7301,
+            &format!("Tuple<Option<{PTR_PAIR}>,usize>"),
+            &[ArrayFlag::Pointer, ArrayFlag::Unsigned],
+        ));
+        let src = emit_result(
+            tuple_of(vec![option_of(two_ptr_tuple_ty()), usize_ty()]),
+            &layouts,
+        );
+        assert_in_order(
+            &src,
+            &[
+                "let __live = pyre_object::gc_roots::pin_roots(&[",
+                "unsafe { match &value.0 { Some(__inner) => core::ptr::read(core::ptr::addr_of!((*__inner).0) as *const pyre_object::PyObjectRef), _ => core::ptr::null_mut() } },",
+                "unsafe { match &value.0 { Some(__inner) => core::ptr::read(core::ptr::addr_of!((*__inner).1) as *const pyre_object::PyObjectRef), _ => core::ptr::null_mut() } },",
+                "rtyped_alloc(0x7301)",
+                "unsafe { if let Some(__inner) = &mut value.0 { (core::ptr::addr_of_mut!((*__inner).0) as *mut pyre_object::PyObjectRef).write(pyre_object::gc_roots::shadow_stack_get(__live)); } }",
+                "unsafe { if let Some(__inner) = &mut value.0 { (core::ptr::addr_of_mut!((*__inner).1) as *mut pyre_object::PyObjectRef).write(pyre_object::gc_roots::shadow_stack_get(__live + 1)); } }",
+                "let value = value.0;",
+            ],
+        );
+        // Nothing allocates between the outer reload and the first conversion.
+        assert_eq!(src.matches("= &mut value.0 {").count(), 2, "{src}");
+    }
+
+    #[test]
+    fn rtyped_option_roots_both_variants_of_a_result_payload() {
+        let result = "Result<*mut PyObject,*mut PyObject>";
+        let mut layouts = tagged_layouts(
+            &format!("result::{result}"),
+            &[("Ok", ArrayFlag::Pointer), ("Err", ArrayFlag::Pointer)],
+        );
+        layouts.extend(tagged_layouts(
+            &format!("option::Option<{result}>"),
+            &[("Some", ArrayFlag::Pointer)],
+        ));
+        layouts.push(word_tuple_layout(
+            0x7302,
+            &format!("Tuple<usize,Option<{result}>>"),
+            &[ArrayFlag::Unsigned, ArrayFlag::Pointer],
+        ));
+        let option = option_of(result_of(raw_ptr(), raw_ptr()));
+        // The payload is `value` itself here, and one variant deeper in the
+        // tuple.
+        assert_in_order(
+            &emit_result(option.clone(), &layouts),
+            &[
+                "Some(value) => ",
+                "unsafe { match &value { Ok(__inner) => core::ptr::read(core::ptr::addr_of!((*__inner)) as *const pyre_object::PyObjectRef), _ => core::ptr::null_mut() } },",
+                "unsafe { match &value { Err(__inner) => core::ptr::read(core::ptr::addr_of!((*__inner)) as *const pyre_object::PyObjectRef), _ => core::ptr::null_mut() } },",
+                "rtyped_alloc(",
+                "unsafe { if let Ok(__inner) = &mut value { (core::ptr::addr_of_mut!((*__inner)) as *mut pyre_object::PyObjectRef).write(pyre_object::gc_roots::shadow_stack_get(__live)); } }",
+                "unsafe { if let Err(__inner) = &mut value { (core::ptr::addr_of_mut!((*__inner)) as *mut pyre_object::PyObjectRef).write(pyre_object::gc_roots::shadow_stack_get(__live + 1)); } }",
+                "let __payload = match value { Ok(value) => ",
+            ],
+        );
+        assert_in_order(
+            &emit_result(tuple_of(vec![usize_ty(), option]), &layouts),
+            &[
+                "unsafe { match &value.1 { Some(__inner) => match &(*__inner) { Ok(__inner) => core::ptr::read(core::ptr::addr_of!((*__inner)) as *const pyre_object::PyObjectRef), _ => core::ptr::null_mut() }, _ => core::ptr::null_mut() } },",
+                "unsafe { match &value.1 { Some(__inner) => match &(*__inner) { Err(__inner) => core::ptr::read(core::ptr::addr_of!((*__inner)) as *const pyre_object::PyObjectRef), _ => core::ptr::null_mut() }, _ => core::ptr::null_mut() } },",
+                "rtyped_alloc(0x7302)",
+                "unsafe { if let Some(__inner) = &mut value.1 { if let Ok(__inner) = &mut (*__inner) { (core::ptr::addr_of_mut!((*__inner)) as *mut pyre_object::PyObjectRef).write(pyre_object::gc_roots::shadow_stack_get(__live)); } } }",
+                "unsafe { if let Some(__inner) = &mut value.1 { if let Err(__inner) = &mut (*__inner) { (core::ptr::addr_of_mut!((*__inner)) as *mut pyre_object::PyObjectRef).write(pyre_object::gc_roots::shadow_stack_get(__live + 1)); } } }",
+                "let value = value.1;",
+            ],
+        );
+    }
+
+    /// The first conversion allocates after the outer reload, so the second
+    /// element's references are written back again before it converts.
+    #[test]
+    fn rtyped_tuple_reloads_an_element_after_an_earlier_conversion() {
+        let mut layouts = two_ptr_tuple_layouts();
+        layouts.extend(tagged_layouts(
+            &format!("option::Option<{PTR_PAIR}>"),
+            &[("Some", ArrayFlag::Pointer)],
+        ));
+        layouts.push(word_tuple_layout(
+            0x7303,
+            &format!("Tuple<*mut PyObject,String,Option<{PTR_PAIR}>>"),
+            &[ArrayFlag::Pointer, ArrayFlag::Pointer, ArrayFlag::Pointer],
+        ));
+        let src = emit_result(
+            tuple_of(vec![raw_ptr(), string_ty(), option_of(two_ptr_tuple_ty())]),
+            &layouts,
+        );
+        let reload = "if let Some(__inner) = &mut value.2 { (core::ptr::addr_of_mut!((*__inner).1) as *mut pyre_object::PyObjectRef).write(pyre_object::gc_roots::shadow_stack_get(__live + 2)); }";
+        assert_in_order(
+            &src,
+            &[
+                "rtyped_alloc(0x7303)",
+                reload,
+                "let value = value.1;",
+                "alloc_utf8_payload",
+                "if let Some(__inner) = &mut value.2 { (core::ptr::addr_of_mut!((*__inner).0) as *mut pyre_object::PyObjectRef).write(pyre_object::gc_roots::shadow_stack_get(__live + 1)); }",
+                reload,
+                "let value = value.2;",
+            ],
+        );
     }
 
     #[test]
