@@ -7555,6 +7555,22 @@ fn slice_of_items_containing_a_gc_pointer_is_a_list() {
             );
         }
     }
+    // An array or a tuple contains its items by value.
+    let tuple = serde_json::json!({"Adt": {"id": 0, "builtin": "Tuple", "generics": {
+        "regions": [], "types": [i64_ty(), object.clone()], "const_generics": [], "trait_refs": []
+    }}});
+    let array = serde_json::json!({"Array": [object.clone(), window_usize()]});
+    for item in [tuple, array] {
+        let ty = TyRef::Other(serde_json::json!({"Slice": [item, null]}).into());
+        assert!(!super::views::tyref_is_leftover_f1_slice_value(&ty, &llbc));
+        assert!(super::views::tyref_slice_field_hides_gc_items(&ty, &llbc));
+    }
+    // The spelling of an object pointer item shows the pointer; an item of
+    // borrowed storage contains none.
+    for item in [object, adt_node(2)] {
+        let ty = TyRef::Other(serde_json::json!({"Slice": [item, null]}).into());
+        assert!(!super::views::tyref_slice_field_hides_gc_items(&ty, &llbc));
+    }
 }
 
 /// `xs[i]` of a `{data: Address, len}` slice: a struct item is

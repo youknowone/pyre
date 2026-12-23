@@ -65,9 +65,19 @@ fn node_holds_gc_pointer(node: &serde_json::Value, llbc: &Llbc) -> bool {
     if tyref_decl_names_gcref(&ty, llbc) {
         return true;
     }
-    let Some(node) = strip_ty_indirections(node, llbc) else {
+    let Some(node) = type_node_peel_aliases_subst(node, llbc) else {
         return false;
     };
+    let node = node.as_ref();
+    if slice_item_node_is_object_pointer(node, llbc) {
+        return true;
+    }
+    if let Some(item) = node.get("Array").and_then(|array| array.get(0)) {
+        return node_holds_gc_pointer(item, llbc);
+    }
+    if let Some(items) = tuple_node_items(node) {
+        return items.iter().any(|item| node_holds_gc_pointer(item, llbc));
+    }
     let Some(decl) = adt_node_def_id(node).and_then(|id| llbc.type_by_id(id)) else {
         return false;
     };
@@ -81,6 +91,43 @@ fn node_holds_gc_pointer(node: &serde_json::Value, llbc: &Llbc) -> bool {
             .unwrap_or_else(|| clone_tyref(&field.ty));
         tyref_node(&field_ty, llbc).is_some_and(|node| node_holds_gc_pointer(node, llbc))
     })
+}
+
+fn tuple_node_items(node: &serde_json::Value) -> Option<&Vec<serde_json::Value>> {
+    let adt = node.get("Adt")?;
+    if adt.get("builtin").and_then(serde_json::Value::as_str) != Some("Tuple") {
+        return None;
+    }
+    adt.get("generics")?.get("types")?.as_array()
+}
+
+/// Whether `ty` is a slice field whose items contain a GC pointer that its
+/// field spelling does not show (`&[(Wtf8Buf, PyObjectRef)]`). The annotator
+/// types a field from that spelling, so it would read the list word as an
+/// address (`rtyper.py` `getrepr`: one annotation, one Repr).
+pub(in crate::front::mir) fn tyref_slice_field_hides_gc_items(ty: &TyRef, llbc: &Llbc) -> bool {
+    if let Some(inner) = tyref_cell_payload(ty, llbc)
+        .or_else(|| crate::front::result_exc::tyref_option_payload(ty, llbc))
+    {
+        return tyref_slice_field_hides_gc_items(&inner, llbc);
+    }
+    let Some(node) = tyref_node(ty, llbc).and_then(|node| strip_ty_indirections(node, llbc)) else {
+        return false;
+    };
+    let pointee = type_node_box_pointee(node, llbc)
+        .or_else(|| node.get("Ref")?.get(1))
+        .or_else(|| node.get("RawPtr")?.get(0))
+        .unwrap_or(node);
+    let Some(item) =
+        strip_ty_indirections(pointee, llbc).and_then(|pointee| pointee.get("Slice")?.get(0))
+    else {
+        return false;
+    };
+    let spelling = format!("&[{}]", charon_type_value_to_ast_string(item, llbc, 0));
+    !node_is_str_repr_item(item, llbc)
+        && node_holds_gc_pointer(item, llbc)
+        && crate::fat_ptr_layout::spelling_slice_item(&spelling)
+            != Some(crate::fat_ptr_layout::SliceItem::ListInterned)
 }
 
 /// Declared result whose data word is an address and whose length goes

@@ -14199,6 +14199,14 @@ impl<'a> Lowering<'a> {
         let list_ref = tyref_f1_fat_data_keeps_list_ref(&field_ty, self.llbc)
             || tyref_f1_fat_data_keeps_list_ref(&place_ty, self.llbc);
         if f1_field {
+            if tyref_slice_field_hides_gc_items(&field_ty, self.llbc)
+                || tyref_slice_field_hides_gc_items(&place_ty, self.llbc)
+            {
+                return Err(LowerError::Unsupported(format!(
+                    "field {} is a slice of items that contain a GC pointer",
+                    field.name
+                )));
+            }
             // `rtuple.py` `TupleRepr.getitem_internal`: the data word of
             // `two_word_fat_struct`, never the STRUCT as one value
             // (`history.py` `getkind`). Item 0 of leftover F1 / a
@@ -14746,6 +14754,12 @@ impl<'a> Lowering<'a> {
             (value, ty)
         };
         if field.vec_part.is_none() && tyref_is_f1_two_word_field(dest_ty, self.llbc) {
+            if tyref_slice_field_hides_gc_items(dest_ty, self.llbc) {
+                return Err(LowerError::Unsupported(format!(
+                    "field {} is a slice of items that contain a GC pointer",
+                    field.name
+                )));
+            }
             let list_ref = tyref_f1_fat_data_keeps_list_ref(dest_ty, self.llbc);
             if tyref_is_u8_window_field(dest_ty, self.llbc) {
                 field = field.with_owner_declared_gc(Some(false));
@@ -18576,6 +18590,19 @@ impl<'a> Lowering<'a> {
                 })
                 .and_then(|id| self.llbc.type_by_id(id))
                 .is_some_and(type_decl_is_closure_env);
+        for i in 0..n_operands {
+            let hidden = field_rows
+                .get(i)
+                .and_then(|(_, _, ty)| ty.as_ref())
+                .map(|ty| tyref_subst_bound_typevar(ty, dest_ty, self.llbc))
+                .or_else(|| tyref_tuple_element(dest_ty, i, self.llbc))
+                .is_some_and(|ty| tyref_slice_field_hides_gc_items(&ty, self.llbc));
+            if hidden {
+                return Err(LowerError::Unsupported(format!(
+                    "field {i} of {result_owner} is a slice of items that contain a GC pointer"
+                )));
+            }
+        }
         let fields: Vec<AggregateField> = (0..n_operands)
             .map(|i| {
                 let (name, field_ty) = field_rows
