@@ -1219,10 +1219,10 @@ pub struct CompiledCode {
     pub trace_id: u64,
     /// header_pc (green_key).
     pub header_pc: u64,
-    /// Frame depth (number of jitframe slots used).
-    /// AtomicUsize for redirect_call_assembler's update_frame_info
-    /// parity: may be updated through &CompiledCode (shared ref).
-    pub frame_depth: std::sync::atomic::AtomicUsize,
+    /// Frame depth (number of jitframe slots used) this trace was assembled
+    /// with. The depth a frame is allocated with is
+    /// `clt.frame_info.jfi_frame_depth`, which bridges and redirects raise.
+    pub frame_depth: usize,
     /// `assembler.py process_pending_guards` — the `GUARD_NOT_INVALIDATED`
     /// sites this trace left for `clt.invalidate_positions`.
     pub invalidate_positions: Vec<majit_backend::InvalidatePosition>,
@@ -2478,7 +2478,7 @@ impl<'a> AssemblerARM64<'a> {
             cpu_attachments: self.cpu_handle.clone(),
             trace_id: self.trace_id,
             header_pc: self.header_pc,
-            frame_depth: std::sync::atomic::AtomicUsize::new(self.frame_depth),
+            frame_depth: self.frame_depth,
             invalidate_positions,
             data_blocks,
         })
@@ -2635,7 +2635,7 @@ impl<'a> AssemblerARM64<'a> {
             cpu_attachments: self.cpu_handle.clone(),
             trace_id: self.trace_id,
             header_pc: self.header_pc,
-            frame_depth: std::sync::atomic::AtomicUsize::new(self.frame_depth),
+            frame_depth: self.frame_depth,
             invalidate_positions,
             data_blocks,
         })
@@ -8177,12 +8177,7 @@ mod tests {
             .compile_loop(&[], &rebind_ops_1, &token)
             .expect("compile a loop whose prologue includes the stack check");
 
-        let compiled = token
-            .compiled
-            .get()
-            .expect("compiled code")
-            .downcast_ref::<super::CompiledCode>()
-            .expect("dynasm compiled code");
+        let compiled = crate::runner::loop_code(&token);
         let code = unsafe {
             std::slice::from_raw_parts(
                 compiled.buffer.ptr(dynasmrt::AssemblyOffset(0)),
@@ -8258,14 +8253,9 @@ mod tests {
             .compile_loop(&[], &rebind_ops_2, &token)
             .expect("compile register-resident nursery result trace");
 
-        let compiled = token
-            .compiled
-            .get()
-            .expect("compiled code")
-            .downcast_ref::<super::CompiledCode>()
-            .expect("dynasm compiled code");
+        let compiled = crate::runner::loop_code(&token);
         assert_eq!(
-            compiled.frame_depth.load(Ordering::Acquire),
+            compiled.frame_depth,
             super::JITFRAME_FIXED_SIZE,
             "a register-resident nursery result must not allocate a shadow frame slot",
         );
@@ -8309,12 +8299,7 @@ mod tests {
             3.5f64.to_bits()
         );
 
-        let compiled = token
-            .compiled
-            .get()
-            .expect("compiled code")
-            .downcast_ref::<super::CompiledCode>()
-            .expect("dynasm compiled code");
+        let compiled = crate::runner::loop_code(&token);
         let code = unsafe {
             std::slice::from_raw_parts(
                 compiled.buffer.ptr(dynasmrt::AssemblyOffset(0)),
@@ -8908,12 +8893,7 @@ mod tests {
             .compile_loop(&inputargs, &ops_rc, &token)
             .expect("compile GuardGcType");
 
-        let compiled = token
-            .compiled
-            .get()
-            .expect("compiled code")
-            .downcast_ref::<super::CompiledCode>()
-            .expect("dynasm compiled code");
+        let compiled = crate::runner::loop_code(&token);
         let code = unsafe {
             std::slice::from_raw_parts(
                 compiled.buffer.ptr(dynasmrt::AssemblyOffset(0)),
@@ -9024,12 +9004,7 @@ mod tests {
             gc = majit_gc::collector::MiniMarkGC::new();
             majit_backend::jitframe::register_jitframe_gc_types(&mut gc);
 
-            let compiled = token
-                .compiled
-                .get()
-                .expect("compiled code")
-                .downcast_ref::<super::CompiledCode>()
-                .expect("dynasm compiled code");
+            let compiled = crate::runner::loop_code(&token);
             let code = &compiled.buffer[compiled.entry_offset.0..];
             let free_tls_loads = code.windows(8).filter(|w| *w == tls_then_free).count();
             assert_eq!(

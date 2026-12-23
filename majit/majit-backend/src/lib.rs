@@ -814,8 +814,8 @@ pub struct JitCellToken {
     pub keepalive_tokens: parking_lot::Mutex<Vec<Arc<JitCellToken>>>,
     /// `rpython/jit/backend/model.py` `CompiledLoopToken` parity.
     ///
-    /// Carries per-compilation metadata: `asmmemmgr_blocks` (owned bridge
-    /// memory blocks — `model.py`), `asmmemmgr_gcreftracers`
+    /// Carries per-compilation metadata: `asmmemmgr_blocks` (owned loop
+    /// and bridge memory blocks — `model.py`), `asmmemmgr_gcreftracers`
     /// (`model.py:294`), `frame_info` (JIT frame layout —
     /// `x86/assembler.py:514`), `bridges_count`,
     /// `looptokens_redirected_to`. Populated eagerly by `JitCellToken::new`
