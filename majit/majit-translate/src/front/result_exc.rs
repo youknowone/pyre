@@ -4346,7 +4346,9 @@ fn lower_result_exc_returns_inner(
 fn has_tail_forwarded_call_result(graph: &FunctionGraph) -> bool {
     for bi in 0..graph.blocks.len() {
         for op in &graph.blocks[bi].operations {
-            if matches!(op.kind, OpKind::Call { .. })
+            // `exceptiontransform.py` `transform_block` gives `direct_call`
+            // and `indirect_call` the same exception check.
+            if matches!(op.kind, OpKind::Call { .. } | OpKind::IndirectCall { .. })
                 && let Some(r) = &op.result
                 && forwards_to_returnblock(graph, bi, r).is_ok()
             {
@@ -16127,7 +16129,7 @@ fn catch_via_direct_match(
         }
     }
     let e_exc_value_in = e_inputs[nonr_args.len() + 1].clone();
-    let ok_payload = if unit_ok {
+    let (received, ok_payload) = if unit_ok {
         let unit = graph.alloc_value_var_with_type(crate::model::ConcreteType::Void);
         graph.blocks[n_id.0]
             .operations
@@ -16135,18 +16137,19 @@ fn catch_via_direct_match(
                 result: Some(unit.clone()),
                 kind: OpKind::ConstNone,
             });
-        unit
+        (None, unit)
     } else {
         let r_value_idx = value_args
             .iter()
             .position(&is_r)
             .expect("has_r implies a Value position");
         let received = n_inputs[r_value_idx].clone();
-        if pair_use == RbigintPairUse::None {
-            received
+        let ok_payload = if pair_use == RbigintPairUse::None {
+            received.clone()
         } else {
-            expand_rbigint_pair_use(graph, n_id, received, &wrap_ty, pair_use)?
-        }
+            expand_rbigint_pair_use(graph, n_id, received.clone(), &wrap_ty, pair_use)?
+        };
+        (Some(received), ok_payload)
     };
     let err_payload = if err_payload_is_dead(graph, &orig, r) {
         e_exc_value_in.clone()
@@ -16214,6 +16217,14 @@ fn catch_via_direct_match(
             {
                 *v = payload.clone();
             }
+        }
+        // The normal-arm inputarg was stamped from the Result shell before
+        // remint. Overlay the call's value kind, as the rebuilt-shell arm of
+        // [`catch_and_rewrap_with`] does, so the phis
+        // `separate_payload_from_shell` mints up to `returnblock` carry
+        // that kind (`exceptiontransform.py` `transform_completely`).
+        if let Some(received) = &received {
+            copy_concretetype(&payload, received);
         }
         payload
     };
@@ -29964,6 +29975,118 @@ mod rebuilt_shell_collapse_tests {
             err_arm.0,
             "exception edge reaches the Err arm"
         );
+    }
+
+    /// `lower_call` banks the call's dest as the Result shell's `Ref`.
+    /// Once the call is reminted as the `i64` payload, the direct match
+    /// carries `Signed` on the normal edge and up to the returnblock, so
+    /// the CFG return kind is `FUNC.RESULT` (`call.py`
+    /// `get_jitcode_calldescr`).
+    #[test]
+    fn catch_and_rewrap_direct_match_returns_the_payload_kind() {
+        let mut graph = FunctionGraph::new("rewrap_direct_payload_kind");
+        let a = graph.startblock;
+        let r = graph
+            .push_op_var(
+                a,
+                OpKind::Call {
+                    target: CallTarget::function_path(["callee"]),
+                    args: Vec::new(),
+                    result_ty: ValueType::Ref(None),
+                },
+                true,
+            )
+            .expect("call");
+        FunctionGraph::set_concretetype_of_inline(&r, crate::model::ConcreteType::GcRef);
+        let (m, m_args) = graph.create_block_with_arg_vars(1);
+        let shell_in = m_args[0].clone();
+        let disc = graph
+            .push_op_var(
+                m,
+                OpKind::FieldRead {
+                    base: shell_in.clone(),
+                    field: FieldDescriptor::new(
+                        "__discriminant",
+                        Some("core::result::Result<i64,PyError>".into()),
+                    ),
+                    ty: ValueType::Int,
+                    pure: true,
+                },
+                true,
+            )
+            .expect("disc");
+        let (ok_arm, ok_args) = graph.create_block_with_arg_vars(1);
+        let v = graph
+            .push_op_var(
+                ok_arm,
+                OpKind::FieldRead {
+                    base: ok_args[0].clone(),
+                    field: FieldDescriptor::new(
+                        "__pos_0",
+                        Some("core::result::Result<i64,PyError>::Ok".into()),
+                    ),
+                    ty: ValueType::Int,
+                    pure: true,
+                },
+                true,
+            )
+            .expect("ok read");
+        graph.set_return(ok_arm, Some(v));
+        let (err_arm, err_args) = graph.create_block_with_arg_vars(1);
+        let err = graph
+            .push_op_var(
+                err_arm,
+                OpKind::FieldRead {
+                    base: err_args[0].clone(),
+                    field: FieldDescriptor::new(
+                        "__pos_0",
+                        Some("core::result::Result<i64,PyError>::Err".into()),
+                    ),
+                    ty: ValueType::Ref(None),
+                    pure: true,
+                },
+                true,
+            )
+            .expect("err read");
+        crate::front::exc_from_raise::set_raise_from_instance(&mut graph, err_arm, err);
+        graph.block_mut(m).exitswitch = Some(ExitSwitch::Value(disc));
+        graph.block_mut(m).exits = vec![
+            Link::new_mixed(
+                vec![LinkArg::Value(shell_in.clone())],
+                ok_arm,
+                Some(ExitCase::Const(ConstValue::Int(0))),
+            ),
+            Link::new_mixed(
+                vec![LinkArg::Value(shell_in)],
+                err_arm,
+                Some(ExitCase::Const(ConstValue::Int(1))),
+            ),
+        ];
+        graph.set_goto(a, m, vec![r.clone()]);
+        catch_and_rewrap(
+            &mut graph,
+            a.0,
+            &r,
+            "<i64,PyError>",
+            &ValueType::Int,
+            None,
+            None,
+            None,
+            &mut [],
+        )
+        .expect("rewrap");
+        assert_eq!(shell_ctors(&graph), 0, "the match is reached directly");
+        let normal = graph.blocks[a.0].exits[0].target;
+        for block in [normal, ok_arm, graph.returnblock] {
+            for var in &graph.blocks[block.0].inputargs {
+                assert_eq!(
+                    FunctionGraph::concretetype_of(var),
+                    crate::model::ConcreteType::Signed,
+                    "block {} carries the i64 payload",
+                    block.0
+                );
+            }
+        }
     }
 
     /// Two `Result::Ok.__pos_0` FieldReads of one shell are one payload

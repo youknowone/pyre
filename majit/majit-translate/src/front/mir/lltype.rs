@@ -5669,6 +5669,48 @@ pub(in crate::front::mir) fn raw_ptr_node_is_declared_raw(
     .is_some()
 }
 
+/// `history.py getkind` of a `Ptr` whose pointee is genuinely Raw:
+/// an `_alloc_flavor_ = raw` instance or a raw item Struct embedded
+/// in a `GcArray`. An ordinary class instance remains Ref.
+pub(in crate::front::mir) fn raw_ptr_nongc_adt_is_int_bank(
+    ty: &TyRef,
+    llbc: &Llbc,
+    raw_alloc_flavor_structs: &std::collections::HashSet<String>,
+    struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
+) -> bool {
+    if tyref_is_gcref_spelling(ty, llbc) || tyref_raw_ptr_pointee_is_string_value(ty, llbc) {
+        return false;
+    }
+
+    let Some(node) = tyref_node(ty, llbc).and_then(|n| type_node_peel_aliases(n, llbc)) else {
+        return false;
+    };
+    let Some(pointee) = node
+        .as_object()
+        .and_then(|obj| obj.get("RawPtr"))
+        .and_then(serde_json::Value::as_array)
+        .and_then(|args| args.first())
+        .and_then(|pointee| strip_ty_wrappers(pointee, llbc))
+    else {
+        return false;
+    };
+
+    if flavor_raw_adt_node(pointee, llbc, raw_alloc_flavor_structs) {
+        return true;
+    }
+
+    let Some(root) = adt_node_def_id(pointee)
+        .and_then(|id| llbc.type_by_id(id))
+        .map(|decl| decl.item_meta.name_path_stripped())
+    else {
+        return false;
+    };
+
+    struct_fields.is_some_and(|registry| {
+        crate::annotator::bookkeeper::struct_root_template_is_gcarray_item(registry, root)
+    })
+}
+
 pub(in crate::front::mir) fn tyref_to_value_type_with(
     ty: &TyRef,
     llbc: &Llbc,
@@ -6168,6 +6210,13 @@ pub(in crate::front::mir) fn tyref_to_value_type_with(
     ) {
         return ValueType::Ref(Some(root));
     }
+    // `rptr.py` `InteriorPtrRepr.__init__` uses a GC Interior wrapper,
+    // not Ptr(ITEM), for a reference into a scanned array. Call results,
+    // inputs and copies must therefore use the reference bank as well as
+    // the return signature (`history.py` `getkind` of that lowleveltype).
+    if ty_is_gcarray_item_pointer(ty, llbc, gc_struct_ids, raw_alloc_flavor_structs) {
+        return ValueType::Ref(None);
+    }
     // `RootScope.save_point` is the shadow-stack depth word
     // (`shadowstack.py` `root_stack_top`). `history.py` `getkind` of a
     // raw `Ptr` / `llmemory.Address` is int.
@@ -6180,6 +6229,14 @@ pub(in crate::front::mir) fn tyref_to_value_type_with(
     // `[0u8; 16]` and a by-value `sockaddr_in6_get_addr` join.
     if let Some(root) = tyref_positional_aggregate_root(ty, llbc) {
         return ValueType::Ref(Some(root));
+    }
+    // history.py getkind: Ptr with TO._gckind == 'raw' is 'int'.
+    // A harvested `_alloc_flavor_ = raw` ADT is that Ptr. Scanned array
+    // item references already selected Interior above. An ordinary class
+    // instance remains Ref. *mut u8 /
+    // GCREF / rstr already returned.
+    if raw_ptr_nongc_adt_is_int_bank(ty, llbc, raw_alloc_flavor_structs, struct_fields) {
+        return ValueType::Int;
     }
     ValueType::Ref(None)
 }
@@ -6493,14 +6550,20 @@ pub(in crate::front::mir) fn adt_field_read_value_type(
     match declared {
         ValueType::Ref(None) => {
             if owner_is_closure_env
-                && let Some(peeled) =
-                    tyref_shared_borrow_primitive_value(field_ty, llbc, struct_fields)
-                        .or_else(|| {
-                            tyref_shared_borrow_primitive_value(place_ty, llbc, struct_fields)
-                        })
-                        .or_else(|| {
-                            [field_ty, place_ty].into_iter().find_map(|ty| {
-                                tyref_is_borrowed_transparent_scalar(
+                && let Some(peeled) = closure_env_shared_word_value(field_ty, llbc, struct_fields)
+                    .or_else(|| closure_env_shared_word_value(place_ty, llbc, struct_fields))
+                    .or_else(|| {
+                        [field_ty, place_ty].into_iter().find_map(|ty| {
+                            tyref_is_borrowed_transparent_scalar(
+                                ty,
+                                llbc,
+                                tombstoned,
+                                gc_struct_ids,
+                                raw_alloc_flavor_structs,
+                                struct_fields,
+                            )
+                            .then(|| {
+                                tyref_transparent_inner_value_type(
                                     ty,
                                     llbc,
                                     tombstoned,
@@ -6508,19 +6571,10 @@ pub(in crate::front::mir) fn adt_field_read_value_type(
                                     raw_alloc_flavor_structs,
                                     struct_fields,
                                 )
-                                .then(|| {
-                                    tyref_transparent_inner_value_type(
-                                        ty,
-                                        llbc,
-                                        tombstoned,
-                                        gc_struct_ids,
-                                        raw_alloc_flavor_structs,
-                                        struct_fields,
-                                    )
-                                })
-                                .flatten()
                             })
+                            .flatten()
                         })
+                    })
             {
                 return peeled;
             }
@@ -6757,13 +6811,12 @@ pub(in crate::front::mir) fn tyref_is_closure_env(ty: &TyRef, llbc: &Llbc) -> bo
         .is_some_and(type_decl_is_closure_env)
 }
 
-/// A closure-env capture of `&P` or `&mut P` for a primitive `P` is `P`.
-pub(in crate::front::mir) fn tyref_shared_borrow_primitive_value(
+pub(in crate::front::mir) fn closure_env_shared_word_value(
     ty: &TyRef,
     llbc: &Llbc,
     struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
 ) -> Option<ValueType> {
-    let pointee = tyref_shared_borrow_primitive_pointee(ty, llbc)?;
+    let pointee = closure_env_shared_word_pointee(ty, llbc)?;
     let inputs = value_type_inputs(llbc);
     Some(tyref_to_value_type_with(
         &TyRef::Other(pointee.clone().into()),
@@ -6856,7 +6909,7 @@ pub(in crate::front::mir) fn closure_env_shared_primitive_layout_spelling(
     if !owner_is_closure_env {
         return None;
     }
-    let pointee = tyref_shared_borrow_primitive_pointee(field_ty, llbc)?;
+    let pointee = closure_env_shared_word_pointee(field_ty, llbc)?;
     let spelling = charon_type_value_to_ast_string(&pointee, llbc, 0);
     if spelling.is_empty() || spelling.starts_with("??") {
         return None;
@@ -7393,6 +7446,25 @@ pub(in crate::front::mir) fn tyref_shared_borrow_primitive_pointee(
     llbc: &Llbc,
 ) -> Option<serde_json::Value> {
     tyref_ref_primitive_pointee(ty, llbc, false)
+}
+
+/// Pointee of a closure-env shared borrow whose capture is the one-word
+/// value itself: a primitive ([`tyref_shared_borrow_primitive_pointee`])
+/// or a function pointer. `lltype.py` `Ptr(FuncType)` is that word and
+/// `history.py` `getkind` of a raw Ptr is `'int'`; the capture stores the
+/// loaded pointer, never the address of the Rust local holding it.
+pub(in crate::front::mir) fn closure_env_shared_word_pointee(
+    ty: &TyRef,
+    llbc: &Llbc,
+) -> Option<serde_json::Value> {
+    let pointee = tyref_ref_pointee_node(ty, llbc, false)?;
+    if let Some(primitive) = tyref_primitive_node(pointee, llbc) {
+        return Some(primitive.clone());
+    }
+    type_node_peel_aliases_subst(pointee, llbc)?
+        .get("FnPtr")
+        .is_some()
+        .then(|| pointee.clone())
 }
 
 pub(in crate::front::mir) fn tyref_ref_primitive_pointee(
@@ -8279,6 +8351,13 @@ pub(in crate::front::mir) fn dont_look_inside_return_token(
     if frame_box::erased_tyref_lowering(kind_src, llbc).is_some() {
         return Some("ref".to_string());
     }
+    // `rptr.py` `InteriorPtrRepr.lowleveltype` is a Ptr to the GC
+    // `Interior` wrapper (`lltype.py` `Ptr._interior_ptr_type_with_index`).
+    // FUNC.RESULT and the variable bank both follow that repr
+    // (`history.py` `getkind`), rather than the source-level raw ITEM.
+    if ty_is_gcarray_item_pointer(kind_src, llbc, gc_struct_ids, raw_alloc_flavor_structs) {
+        return Some("ref".to_string());
+    }
     // Remaining-pointer `Option<&mut *mut T>` falls through to `"ref"`:
     // leftover intern is `InteriorPtrRepr` / parentptrtype
     // (`rptr.py` `InteriorPtrRepr.__init__`), not `llmemory.GCREF`.
@@ -8345,6 +8424,19 @@ pub(in crate::front::mir) fn dont_look_inside_return_token(
                 raw_alloc_flavor_structs,
             ) {
                 return Some(format!("raw:{root}"));
+            }
+            if let Some(root) = gcarray_item_ptr_return_class_root(kind_src, llbc, gc_struct_ids) {
+                let owner = root.strip_prefix("*mut ").unwrap_or(&root);
+                return Some(format!("raw:{owner}"));
+            }
+            if let Some(root) = nongc_raw_ptr_return_class_root(
+                kind_src,
+                llbc,
+                gc_struct_ids,
+                raw_alloc_flavor_structs,
+            ) {
+                let owner = root.strip_prefix("*mut ").unwrap_or(&root);
+                return Some(format!("raw:{owner}"));
             }
             // `RootScope` / `&RootScope` is already Int from
             // `tyref_to_value_type_with`. Name the owner so the stub
@@ -8444,6 +8536,12 @@ pub(in crate::front::mir) fn dont_look_inside_return_class_root(
     if tyref_is_gcref_spelling(ty, llbc) {
         return None;
     }
+    // `rptr.py` `InteriorPtrRepr` carries the parent ARRAY in its
+    // lowleveltype. An ITEM ClassDef or raw `*mut ITEM` class key would
+    // replace that repr and recolour a GC Interior as an integer pointer.
+    if ty_is_gcarray_item_pointer(ty, llbc, gc_struct_ids, raw_alloc_flavor_structs) {
+        return None;
+    }
     // Erased TyRefs (FrameBox → the PyFrame instance). Same decision as
     // the token projector and as FrameAnchor's class root.
     if let Some(erased) = frame_box::erased_tyref_lowering(ty, llbc) {
@@ -8518,7 +8616,10 @@ pub(in crate::front::mir) fn dont_look_inside_return_class_root(
     // `llannotation.py` `lltype_to_annotation` of `Ptr(STRUCT)`
     // (`declared_return_annotation` / `project_struct_field_type`). A
     // monomorph `Entry<K, V>` is the same ITEM; intern of the suffix
-    // would mint a ClassDef (`bookkeeper.py` `getuniqueclassdef`).
+    // would mint a ClassDef (`bookkeeper.py` `getuniqueclassdef`). A
+    // `RawPtr` intern key is `*mut {ITEM}` so residual intern is
+    // `lltype.py` `SomePtr` of that `Ptr(DICTENTRY)`; `&T` keeps the ITEM
+    // class.
     if let Some(root) = gcarray_item_ptr_return_class_root(ty, llbc, gc_struct_ids) {
         return Some(root);
     }
@@ -8650,7 +8751,14 @@ pub(in crate::front::mir) fn gcarray_item_ptr_return_class_root(
     if struct_id_is_declared_gc(gc_struct_ids, struct_id_for_type_decl(td), &identity) {
         return None;
     }
-    type_decl_is_gcarray_item(td, llbc, gc_struct_ids).then_some(identity)
+    if !type_decl_is_gcarray_item(td, llbc, gc_struct_ids) {
+        return None;
+    }
+    if node.as_object().is_some_and(|o| o.contains_key("RawPtr")) {
+        Some(format!("*mut {identity}"))
+    } else {
+        Some(identity)
+    }
 }
 
 fn type_decl_unsuffixed_identity(td: &TypeDecl) -> String {
@@ -9481,9 +9589,17 @@ pub(in crate::front::mir) fn tyref_to_attr_value_type_for_struct_field(
         {
             return ValueType::Ref(None);
         }
-        if let Some(peeled) =
-            tyref_shared_borrow_primitive_value(ty, llbc, struct_fields).or_else(|| {
-                tyref_is_borrowed_transparent_scalar(
+        if let Some(peeled) = closure_env_shared_word_value(ty, llbc, struct_fields).or_else(|| {
+            tyref_is_borrowed_transparent_scalar(
+                ty,
+                llbc,
+                no_tombstoned_leaves(),
+                gc_struct_ids,
+                raw_alloc_flavor_structs,
+                struct_fields,
+            )
+            .then(|| {
+                tyref_transparent_inner_value_type(
                     ty,
                     llbc,
                     no_tombstoned_leaves(),
@@ -9491,19 +9607,9 @@ pub(in crate::front::mir) fn tyref_to_attr_value_type_for_struct_field(
                     raw_alloc_flavor_structs,
                     struct_fields,
                 )
-                .then(|| {
-                    tyref_transparent_inner_value_type(
-                        ty,
-                        llbc,
-                        no_tombstoned_leaves(),
-                        gc_struct_ids,
-                        raw_alloc_flavor_structs,
-                        struct_fields,
-                    )
-                })
-                .flatten()
             })
-        {
+            .flatten()
+        }) {
             return peeled;
         }
         if closure_env_field_is_cell_address(type_decl_is_closure_env(owner), ty, llbc).is_some() {
@@ -11710,6 +11816,16 @@ pub(in crate::front::mir) fn expand_inline_field(
 /// walks Inner's leaves (`llmemory.py` `_reccopy`) instead of storing
 /// the container as one word (`rptr.py` `InteriorPtrRepr.rtype_setattr`
 /// `not isinstance(FIELD_TYPE, lltype.ContainerType)`).
+///
+/// Ordinary graph copy (`expand_inline_struct`) looks the field up on
+/// the TypeDecl template. A by-value TypeVar (`RDict.hash_builder: S`)
+/// is bound from the instantiated owner suffix
+/// (`rordereddict.py` `get_ll_dict` keeps `<K,V,S>` on the class;
+/// `heaptracker.py` `all_fielddescrs` walks the bound STRUCT) so
+/// `lower_inlined_struct_field_writes` copies `fnkeyeq` / `fnkeyhash`
+/// rather than storing the hasher as one word
+/// (`jtransform.py` `rewrite_op_setfield`). An owner with no suffix
+/// still leaves the shape unknown.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::front::mir) fn inline_struct_field_leaves_for_ty(
     llbc: &Llbc,
@@ -11734,19 +11850,39 @@ pub(in crate::front::mir) fn inline_struct_field_leaves_for_ty(
     else {
         return crate::model::InlineFieldShape::Unknown;
     };
-    let field_ty = instantiated_field_ty.unwrap_or(&field.ty);
+    let declared_or_inst = instantiated_field_ty.unwrap_or(&field.ty);
     // A pointer field is one word whatever its pointee's generic arguments
-    // (`lltype.Ptr`); only a by-value field can hide an inline struct.
-    let is_pointer_word = tyref_node(field_ty, llbc)
+    // (`lltype.Ptr`); only a by-value field can hide an inline struct. Asked
+    // before the owner-suffix bind: a registered field row spells the pointee
+    // without its pointer.
+    let is_pointer_word = tyref_node(declared_or_inst, llbc)
         .and_then(|n| strip_ty_indirections(n, llbc))
         .is_some_and(|node| {
             node.as_object()
                 .is_some_and(|o| o.contains_key("Ref") || o.contains_key("RawPtr"))
                 || type_node_is_thin_box(node, llbc)
         });
+    let substituted_field_ty;
+    let field_ty = if !is_pointer_word && super::tyref_mentions_typevar(declared_or_inst, llbc) {
+        match substitute_inline_field_typevar(
+            llbc,
+            owner,
+            field_name,
+            declared_or_inst,
+            struct_fields,
+        ) {
+            Some(ty) => {
+                substituted_field_ty = ty;
+                &substituted_field_ty
+            }
+            None => declared_or_inst,
+        }
+    } else {
+        declared_or_inst
+    };
     // A type variable in a by-value field leaves the shape unknown.
-    // The interior path substitutes first; a remaining TypeVar is still
-    // unknown.
+    // The interior path and the owner-suffix bind above substitute first;
+    // a remaining TypeVar is still unknown.
     if !is_pointer_word && super::tyref_mentions_typevar(field_ty, llbc) {
         return crate::model::InlineFieldShape::Unknown;
     }
@@ -11812,6 +11948,99 @@ pub(in crate::front::mir) fn inline_struct_field_leaves_for_ty(
             })
         }
     }
+}
+
+/// Bind a by-value TypeVar field from the instantiated owner.
+///
+/// Interned rows of `owner` may already name the hasher
+/// (`alias_instance_field_rows`); `??TypeVar#i` is filled from the
+/// owner suffix. Otherwise the suffix rebuilds the owner Adt
+/// (`get_ll_dict` one dictionary type per representation) and
+/// [`tyref_subst_bound_typevar`] / [`substitute_spill_typevars`]
+/// walk the declared field. A remaining TypeVar is `None`.
+fn substitute_inline_field_typevar(
+    llbc: &Llbc,
+    owner: &str,
+    field_name: &str,
+    field_ty: &TyRef,
+    struct_fields: Option<&crate::front::semantic::StructFieldRegistry>,
+) -> Option<TyRef> {
+    let args = spelling_type_args(owner);
+    if let Some(reg) = struct_fields
+        && let Some(rows) = reg.intern_field_rows(owner)
+        && let Some(row) = rows.iter().find(|row| row.name == field_name)
+    {
+        let spelled = substitute_typevar_markers(&row.ty, &args);
+        if !spelled.contains("??")
+            && let Some(ty) = spelling_to_by_value_struct_tyref(llbc, &spelled)
+            && !super::tyref_mentions_typevar(&ty, llbc)
+        {
+            return Some(ty);
+        }
+    }
+    let owner_ty = tyref_from_instantiated_owner_root(llbc, owner)?;
+    let mut subst = tyref_subst_bound_typevar(field_ty, &owner_ty, llbc);
+    if super::tyref_mentions_typevar(&subst, llbc)
+        && let Some(owner_node) =
+            tyref_node(&owner_ty, llbc).and_then(|n| strip_ty_wrappers(n, llbc))
+        && let Some(spill) = substitute_spill_typevars(field_ty, owner_node, llbc)
+    {
+        subst = spill;
+    }
+    (!super::tyref_mentions_typevar(&subst, llbc)).then_some(subst)
+}
+
+fn tyref_from_instantiated_owner_root(llbc: &Llbc, owner: &str) -> Option<TyRef> {
+    if spelling_type_args(owner).is_empty() {
+        return None;
+    }
+    spelling_arg_to_json(llbc, owner).map(|json| TyRef::Other(json.into()))
+}
+
+fn spelling_to_by_value_struct_tyref(llbc: &Llbc, spelling: &str) -> Option<TyRef> {
+    if spelling.contains("??") {
+        return None;
+    }
+    spelling_arg_to_json(llbc, spelling).map(|json| TyRef::Other(json.into()))
+}
+
+fn spelling_arg_to_json(llbc: &Llbc, arg: &str) -> Option<serde_json::Value> {
+    let arg = arg.trim();
+    if arg == "()" {
+        return Some(serde_json::json!({"Tuple": []}));
+    }
+    let (head, type_args) = split_spelling_head_args(arg);
+    if head.is_empty() {
+        return None;
+    }
+    let td = type_decl_by_owner_root(llbc, head)?;
+    let types: Option<Vec<serde_json::Value>> = type_args
+        .into_iter()
+        .map(|type_arg| spelling_arg_to_json(llbc, type_arg))
+        .collect();
+    Some(serde_json::json!({
+        "Adt": {
+            "id": td.def_id,
+            "generics": {
+                "regions": [],
+                "types": types?,
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    }))
+}
+
+fn split_spelling_head_args(spelling: &str) -> (&str, Vec<&str>) {
+    let Some(start) = spelling.find('<') else {
+        return (spelling.trim(), Vec::new());
+    };
+    if !spelling.ends_with('>') {
+        return (spelling.trim(), Vec::new());
+    }
+    let head = spelling[..start].trim();
+    let inner = spelling[start + 1..spelling.len() - 1].trim();
+    (head, split_top_level_type_args(inner))
 }
 
 /// Whether the pointee of exactly one raw-pointer layer is a string-family

@@ -946,9 +946,11 @@ impl<'a> Lowering<'a> {
         // Call.generics the fixture (and Charon) often leaves behind.
         let specialize_generics = match &call.func {
             CallFunc::Regular(reg) => match &reg.kind {
-                CallKind::Trait(v) => crate::front::clause_spec::trait_impl_method(v, None, self.llbc)
-                    .map(|(_, impl_g)| merge_impl_and_method_generics(&impl_g, &reg.generics))
-                    .or_else(|| Some((*reg.generics).clone())),
+                CallKind::Trait(v) => {
+                    crate::front::clause_spec::trait_impl_method(v, None, self.llbc)
+                        .map(|(_, impl_g)| merge_impl_and_method_generics(&impl_g, &reg.generics))
+                        .or_else(|| Some((*reg.generics).clone()))
+                }
                 _ => Some((*reg.generics).clone()),
             },
             _ => None,
@@ -2934,8 +2936,15 @@ impl<'a> Lowering<'a> {
                     self.graph.set_goto(bb_id, target_bb, link_args);
                     return Ok(());
                 }
-                if args.len() == 1
-                    && self.is_string_to_str_identity(&reg, first_arg_ty.as_ref(), &call.dest.ty)
+                if (args.len() == 1
+                    && self.is_string_to_str_identity(&reg, first_arg_ty.as_ref(), &call.dest.ty))
+                    || (args.len() == 2
+                        && self.is_string_rangefull_index_identity(
+                            &reg,
+                            first_arg_ty.as_ref(),
+                            second_arg_ty.as_ref(),
+                            &call.dest.ty,
+                        ))
                 {
                     let arg = match self.builder_identity_string(mir_bb, &arg_locals)? {
                         Some(built) => built,
@@ -4231,9 +4240,9 @@ impl<'a> Lowering<'a> {
                         || one_word_vec_item.is_some())
                 {
                     let mut array_type_id = array_type_id;
-                    // `Box<[u8]>[i]` addresses the data word. The `[u8]`
-                    // identity is length-prefixed; the fat box is not.
-                    // A list view of a W2 owner stays the list
+                    // `Box<[u8]>[i]` addresses the data word (`rffi.CArray`,
+                    // `cpu.arraydescrof`). `[u8]` is length-prefixed; the fat
+                    // box is not. A list view of a W2 owner stays the list
                     // (`rlist.py` `ll_getitem_nonneg`).
                     let fat_data = if first_arg_is_list_view {
                         None
@@ -5467,6 +5476,25 @@ impl<'a> Lowering<'a> {
                     // `frame_ptr` call, which is not a guard word.
                     let dest_kind = self.value_type_of(&call.dest.ty);
                     let dest_is_ref = matches!(dest_kind, ValueType::Ref(_));
+                    // history.py getkind: Ptr with TO._gckind == 'raw' is
+                    // 'int'. A RawPtr of a non-GC ADT (GcArray ITEM) is
+                    // that Ptr, so dest_is_ref is false. Skipping
+                    // direct_arrayitems aliases the FieldRead (the array
+                    // value, Ref) onto dest and FUNC.RESULT=i disagrees
+                    // with CFG r. instance_narrow stays dest_is_ref:
+                    // a recast onto SomeInstance is a Ref dest.
+                    let dest_is_nongc_raw_int = matches!(dest_kind, ValueType::Int)
+                        && raw_ptr_nongc_adt_is_int_bank(
+                            &call.dest.ty,
+                            self.llbc,
+                            &self.raw_alloc_flavor_structs,
+                            self.struct_fields,
+                        );
+                    let array_tail = if dest_is_ref || dest_is_nongc_raw_int {
+                        self.taken_array_field_address(bb_id, &args[0], Some(&call.dest.ty))?
+                    } else {
+                        None
+                    };
                     // Dest rstr `STR` (`is_rstr_str_layout_declaration`).
                     // Aliasing keeps the source annotation (`llmemory.GCREF`
                     // `alloc_varsize_with_gc_header_immortal` returns) on a
@@ -5517,9 +5545,7 @@ impl<'a> Lowering<'a> {
                             dest_root.as_deref(),
                         );
                         self.local_var[dest_local] = Some(LocalValue::One(raw));
-                    } else if dest_is_ref
-                        && let Some((base, offset)) =
-                            self.taken_array_field_address(bb_id, &args[0], Some(&call.dest.ty))?
+                    } else if let Some((base, offset)) = array_tail
                         && (self.ty_is_item_pointer(&call.dest.ty)
                             || tyref_class_root_with(
                                 &call.dest.ty,
@@ -6941,7 +6967,8 @@ impl<'a> Lowering<'a> {
                 // spelling follows intern of the pointer.
                 //
                 // SomePtr (word-storage ADT, flavor-raw, Address, GCREF,
-                // scalar): `eq(bool(p), Constant(False))` (`llannotation.py`
+                // scalar, GcArray wrapper / `TypedItemsBlock`):
+                // `eq(bool(p), Constant(False))` (`llannotation.py`
                 // `SomePtr.bool`, `rptr.py` `PtrRepr.rtype_bool` →
                 // `ptr_nonzero`, `raddress.py` `AddressRepr.rtype_bool` →
                 // `adr_ne`). `SomePtr.can_be_none` is False, so `is_`
@@ -9804,11 +9831,22 @@ impl<'a> Lowering<'a> {
                                         specialization: crate::parse::GraphSpecialization::Regular,
                                         is_closure_body: false,
                                     };
-                                    // A closure-body DirectCall (`closure_call_once_direct_call`)
-                                    // rewrites FunOnce to Fun of the body, so harvest segments
-                                    // differ from the trait method's original spelling.
-                                    // Still stamp FunDecl identity: residual `getfunctionptr`
-                                    // cannot bind a closure body (`call.py guess_call_kind`
+                                    // Method stamps whenever `fun_decl_id` is
+                                    // present so `target_to_path` reads
+                                    // `funcobj.graph`. FunctionPath must too:
+                                    // `enqueue_spec` rewrites the leaf to
+                                    // `leaf__spec_<hash>`, and an unstamped
+                                    // Call then misses the specialized graph
+                                    // (`graphanalyze.py` `analyze_direct_call`).
+                                    // `same_callee` keeps that stamp off a
+                                    // rewritten helper (`list`, `ll_vec_*`).
+                                    // A closure-body DirectCall
+                                    // (`closure_call_once_direct_call`) rewrites
+                                    // FunOnce to Fun of the body, so harvest
+                                    // segments differ from the trait method.
+                                    // Still stamp FunDecl identity: residual
+                                    // `getfunctionptr` cannot bind a closure
+                                    // body (`call.py guess_call_kind`
                                     // `is_candidate` → regular).
                                     if (same_callee || closure_body || residual_inst)
                                         && let Some(identity) = fun_decl_identity.clone()
@@ -9969,7 +10007,7 @@ impl<'a> Lowering<'a> {
                     .or_else(|| fnptr_field_under_use(self.llbc, self.body, &dyn_operand))
                     .unwrap_or_else(|| dyn_operand.clone());
                 let indirect = self.dyn_indirect_target(&vtable_slot)?;
-                let fnptr_field = self.fnptr_struct_field_target(&vtable_slot);
+                let harvested_fnptr_field = self.fnptr_struct_field_target(&vtable_slot);
                 // A stored `Ptr(FuncType)` call site in RPython writes
                 // `cast_instance_to_base_ptr` or `cast_instance_to_gcref`
                 // in the source (`annlowlevel.py`), including for a null
@@ -9980,9 +10018,14 @@ impl<'a> Lowering<'a> {
                 // FunctionReprBase.call takes the source-level annotations.
                 // Erasing its instance arguments to OBJECTPTR here would
                 // feed SomePtr into source graphs that accept SomeInstance.
+                // An unpublished stored field is SomePtr; wrap still runs.
+                // `fnptr_stored_field_target` is kept for the residual
+                // `indirect_call` arm below, not for this wrap skip.
                 if indirect.is_none()
-                    && fnptr_field.is_none()
-                    && (eval_hook_graphs.is_some() || fn_ptr_family.is_some())
+                    && harvested_fnptr_field.is_none()
+                    && (eval_hook_graphs.is_some()
+                        || fn_ptr_family.is_some()
+                        || operand_is_declared_fnptr_result(self.llbc, self.body, &dyn_operand))
                 {
                     args = self.wrap_stored_fn_ptr_call_args(
                         mir_bb,
@@ -10101,7 +10144,9 @@ impl<'a> Lowering<'a> {
                         family_key: None,
                         result_ty,
                     }
-                } else if let Some((struct_path, field_name)) = fnptr_field {
+                } else if let Some((struct_path, field_name)) =
+                    harvested_fnptr_field.or_else(|| self.fnptr_stored_field_target(&vtable_slot))
+                {
                     // `FunctionReprBase.call`: `descs = list(s_pbc.descriptions)`
                     // then `row_of_graphs = callfamily.calltables[shape][index]`;
                     // `vfn = hop.inputarg(self, arg=0)` is the already-loaded

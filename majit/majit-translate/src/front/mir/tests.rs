@@ -5657,6 +5657,85 @@ fn f1_tuple_u8_slice_ctor_is_data_and_len() {
     );
 }
 
+/// `newtuple` takes every item (`rtuple.py` `TupleRepr.newtuple`): an item
+/// whose class has no fields is still written, a `()` item is not.
+#[test]
+fn tuple_ctor_writes_an_empty_class_item() {
+    let marker_decl = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "Marker"], true),
+        "kind": {"Struct": []},
+        "layout": [{
+            "key": "fixture-target",
+            "value": {
+                "size": 0,
+                "align": 1,
+                "variant_layouts": [{"field_offsets": []}],
+                "repr": {"repr_algo": "Rust", "transparent": false}
+            }
+        }]
+    });
+    let marker = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": window_empty_generics()}
+    });
+    let unit = serde_json::json!({
+        "Adt": {"builtin": "Tuple", "generics": window_empty_generics()}
+    });
+    let tuple_ty = serde_json::json!({
+        "Adt": {
+            "builtin": "Tuple",
+            "generics": {
+                "regions": [],
+                "types": [marker.clone(), unit.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "empty_class_tuple"], true),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [marker.clone(), unit.clone()],
+            "output": tuple_ty.clone()
+        },
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 2, "locals": [
+                window_local(0, &tuple_ty),
+                window_local(1, &marker),
+                window_local(2, &unit)
+            ]},
+            "body": [{
+                "statements": [{
+                    "span": window_span(),
+                    "kind": {"Assign": [
+                        window_place(serde_json::json!({"Local": 0}), &tuple_ty),
+                        {"Aggregate": ["Tuple", [
+                            {"Read": window_place(serde_json::json!({"Local": 1}), &marker)},
+                            {"Read": window_place(serde_json::json!({"Local": 2}), &unit)}
+                        ]]}
+                    ]}
+                }],
+                "kind": "Regular",
+                "terminator": {"span": window_span(), "kind": "Return"}
+            }]
+        }}
+    });
+    let llbc = window_llbc(vec![marker_decl], vec![caller]);
+    let graph = crate::test_support::lower_function(&llbc, "empty_class_tuple")
+        .expect("lower (Marker, ()) ctor");
+    let written: Vec<String> = window_graph_ops(&graph)
+        .iter()
+        .filter_map(|op| match &op.kind {
+            crate::model::OpKind::FieldWrite { field, .. } => Some(field.name.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(written, ["__pos_0"], "graph={}", graph.dump());
+}
+
 /// `&T` for a TypeVar is one pointer word. TypeVar is not an unsized
 /// Slice/Str/Dyn node (`symbolic.py` `get_size`).
 #[test]
@@ -25418,6 +25497,88 @@ fn raw_ptr_is_null_of_gcref_is_bool_of_a_gcref_operand() {
     assert!(
         bool_operand_is_gcref,
         "*mut GCREFOpaque is_null bool operand must be GCREF; ops={ops:?}"
+    );
+}
+
+/// `<*mut TypedItemsBlock>::is_null` intern is SomePtr(GcArray)
+/// (`llannotation.py` `lltype_to_annotation`). `SomePtr.can_be_none` is
+/// False, so `is_(p, None)` folds (`binaryop.py` `is__default`) and
+/// `transform.py` `transform_dead_code` cuts the null arm of
+/// `ll_dict_lookup_for_store_call`. Keep `eq(bool(p), False)`
+/// (`SomePtr.bool` / `PtrRepr.rtype_bool`).
+#[test]
+fn raw_ptr_is_null_of_typed_items_block_lowers_to_bool() {
+    let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
+    let u64_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U64"}}});
+    let items_ty = serde_json::json!({"Array": [u64_ty, [
+        {"Integer": {"Unsigned": ["Usize", "0"]}},
+        {"Scalar": {"Integer": {"Unsigned": "Usize"}}}
+    ], null]});
+    let block_adt = named_adt(0, vec![]);
+    let block_ptr = serde_json::json!({"RawPtr": [block_adt, "Mut"]});
+    let graph = lower_raw_ptr_is_null_gc(
+        block_ptr,
+        vec![type_decl_struct(
+            0,
+            &["lltypesystem", "rlist", "TypedItemsBlock"],
+            vec![
+                struct_field_json("capacity", usize_ty),
+                struct_field_json("items", items_ty),
+            ],
+        )],
+        true,
+    );
+    let ops = graph_ops(&graph);
+    assert!(
+        is_null_bool_form(&ops),
+        "*mut TypedItemsBlock is_null must be eq(bool(p), False); ops={ops:?}"
+    );
+    assert!(
+        !is_null_is_none_form(&ops),
+        "*mut TypedItemsBlock is_null must not be is_(p, None); ops={ops:?}"
+    );
+}
+
+/// An object-item wrapper interns as the `FixedSizeListRepr` list, which
+/// can be None, so `is_null` is `is_(p, None)` (`rnone.py` `rtype_is_None`).
+#[test]
+fn raw_ptr_is_null_of_object_items_block_lowers_to_is_none() {
+    let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
+    let obj_adt = named_adt(1, vec![]);
+    let obj_ptr = serde_json::json!({"RawPtr": [obj_adt, "Mut"]});
+    let items_ty = serde_json::json!({"Array": [obj_ptr, [
+        {"Integer": {"Unsigned": ["Usize", "0"]}},
+        {"Scalar": {"Integer": {"Unsigned": "Usize"}}}
+    ], null]});
+    let block_adt = named_adt(0, vec![]);
+    let block_ptr = serde_json::json!({"RawPtr": [block_adt, "Mut"]});
+    let graph = lower_raw_ptr_is_null_gc(
+        block_ptr,
+        vec![
+            type_decl_struct(
+                0,
+                &["pyre_object", "object_array", "ItemsBlock"],
+                vec![
+                    struct_field_json("capacity", usize_ty.clone()),
+                    struct_field_json("items", items_ty),
+                ],
+            ),
+            type_decl_struct(
+                1,
+                &["pyobject", "PyObject"],
+                vec![struct_field_json("ob_type", usize_ty)],
+            ),
+        ],
+        true,
+    );
+    let ops = graph_ops(&graph);
+    assert!(
+        is_null_is_none_form(&ops),
+        "*mut ItemsBlock is_null must stay is_(p, None); ops={ops:?}"
+    );
+    assert!(
+        !is_null_bool_form(&ops),
+        "*mut ItemsBlock is_null must not be bool; ops={ops:?}"
     );
 }
 
@@ -45217,7 +45378,7 @@ fn array_ty_node(elem: serde_json::Value, len: serde_json::Value) -> serde_json:
     serde_json::json!({"Array": [elem, len, null]})
 }
 
-fn gctype_impl_row(self_id: u64) -> serde_json::Value {
+pub(in crate::front::mir) fn gctype_impl_row(self_id: u64) -> serde_json::Value {
     serde_json::json!({
         "impl_trait": {
             "id": 0,
@@ -45233,7 +45394,7 @@ fn gctype_impl_row(self_id: u64) -> serde_json::Value {
     })
 }
 
-fn gctype_trait_decl() -> serde_json::Value {
+pub(in crate::front::mir) fn gctype_trait_decl() -> serde_json::Value {
     serde_json::json!({
         "def_id": 0,
         "item_meta": item_meta_json(&["majit_gc", "header", "GcType"], "", false)
@@ -46162,6 +46323,17 @@ pub(in crate::front::mir) fn llbc_with_types_funs_globals(
     funs: Vec<serde_json::Value>,
     globals: Vec<serde_json::Value>,
 ) -> Llbc {
+    llbc_with_types_funs_globals_traits(crate_name, types, funs, globals, vec![], vec![])
+}
+
+pub(in crate::front::mir) fn llbc_with_types_funs_globals_traits(
+    crate_name: &str,
+    types: Vec<serde_json::Value>,
+    funs: Vec<serde_json::Value>,
+    globals: Vec<serde_json::Value>,
+    trait_decls: Vec<serde_json::Value>,
+    trait_impls: Vec<serde_json::Value>,
+) -> Llbc {
     let file = serde_json::json!({
         "charon_version": "0.1.201",
         "has_errors": false,
@@ -46170,8 +46342,8 @@ pub(in crate::front::mir) fn llbc_with_types_funs_globals(
             "type_decls": types,
             "fun_decls": funs,
             "global_decls": globals,
-            "trait_decls": [],
-            "trait_impls": []
+            "trait_decls": trait_decls,
+            "trait_impls": trait_impls
         }
     });
     Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses")
@@ -54373,6 +54545,256 @@ fn named_const_gc_pointee_null_is_not_folded_here() {
         has_nullary_path_leaf(&ops, "G"),
         "GC-pointee const must stay residual; graph={}",
         graph.dump()
+    );
+}
+
+/// `null_mut` of a scanned GcArray ITEM is `lltype.nullptr` of the
+/// same GC wrapper used by `rptr.py` `InteriorPtrRepr.lowleveltype`.
+#[test]
+fn null_mut_of_gcarray_item_uses_interior_repr() {
+    use crate::model::{CallTarget, OpKind, ValueType};
+    let dest = interior_raw_mut(named_adt(0, vec![]));
+    let array_len = serde_json::json!([
+        {"Integer": {"Unsigned": ["Usize", "0"]}},
+        {"Scalar": {"Integer": {"Unsigned": "Usize"}}}
+    ]);
+    let caller = interior_caller(
+        "null_voidp",
+        0,
+        vec![],
+        dest.clone(),
+        vec![interior_local(0, None, &dest)],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call(1, vec![], interior_place(0, &dest), 2, 1),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(vec![], interior_return()),
+        ],
+    );
+    let null_mut = interior_opaque(1, &["std", "ptr", "null_mut"], vec![], dest.clone());
+    let llbc = llbc_with_declared_gc(
+        "fixture",
+        vec![
+            type_decl_struct(
+                0,
+                &["fixture", "Cell"],
+                vec![serde_json::json!({
+                    "name": "payload",
+                    "ty": {"Scalar": {"Integer": {"Signed": "I64"}}},
+                    "attr_info": null
+                })],
+            ),
+            type_decl_struct(
+                1,
+                &["fixture", "GcCells"],
+                vec![
+                    serde_json::json!({
+                        "name": "length",
+                        "ty": {"Scalar": {"Integer": {"Unsigned": "Usize"}}},
+                        "attr_info": null
+                    }),
+                    serde_json::json!({
+                        "name": "items",
+                        "ty": {"Array": [named_adt(0, vec![]), array_len, null]},
+                        "attr_info": null
+                    }),
+                ],
+            ),
+        ],
+        vec![caller, null_mut],
+        &[1],
+    );
+    let graph = lower_harvested(&llbc, "null_voidp");
+    let ops: Vec<_> = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .collect();
+    assert!(
+        ops.iter().all(|op| {
+            !matches!(
+                &op.kind,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } if segments.as_slice() == ["core", "ptr", "null_mut"]
+                    || segments.as_slice() == ["std", "ptr", "null_mut"]
+                    || segments.as_slice() == ["core", "ptr", "null"]
+                    || segments.as_slice() == ["std", "ptr", "null"]
+            )
+        }),
+        "GC null_mut leftover; ops={ops:?}"
+    );
+    assert!(
+        ops.iter().any(|op| match &op.kind {
+            OpKind::Call { result_ty, .. } =>
+                matches!(result_ty, ValueType::Ref(_))
+                    && op
+                        .result
+                        .as_ref()
+                        .is_some_and(|v| crate::model::FunctionGraph::concretetype_of(v)
+                            == crate::model::ConcreteType::GcRef),
+            _ => false,
+        }),
+        "null of scanned Cell has the GC Interior TYPE; ops={ops:?}"
+    );
+}
+
+/// An address into a scanned `GcArray` carries its parent and item index.
+/// `rptr.py` `InteriorPtrRepr` and `lltype.py`
+/// `Ptr._interior_ptr_type_with_index` represent it as `GcStruct("Interior")`.
+#[test]
+fn gcarray_item_addr_of_items_cast_is_interior_pointer() {
+    use crate::codewriter::flatten::{FlatOp, flatten_graph};
+    use crate::codewriter::type_state::ConcreteType;
+    use crate::model::OpKind;
+
+    let i64_ty = interior_i64();
+    let usize_ty = interior_usize();
+    let cell = interior_adt(0);
+    let header = interior_adt(1);
+    let items_ty = serde_json::json!({
+        "Array": [
+            cell.clone(),
+            [
+                {"Integer": {"Unsigned": ["Usize", "0"]}},
+                {"Scalar": {"Integer": {"Unsigned": "Usize"}}}
+            ],
+            null
+        ]
+    });
+    let header_ptr = interior_raw_mut(header.clone());
+    let cell_ptr = interior_raw_mut(cell.clone());
+    let items_ptr = interior_raw_mut(items_ty.clone());
+    let cell_decl = interior_struct(
+        0,
+        &["fixture", "Cell"],
+        &[("payload", i64_ty)],
+        8,
+        &[0],
+        false,
+    );
+    let header_decl = interior_struct(
+        1,
+        &["fixture", "GcCells"],
+        &[("length", usize_ty), ("items", items_ty.clone())],
+        8,
+        &[0, 8],
+        false,
+    );
+    let caller = interior_caller(
+        "cell_items_ptr",
+        1,
+        vec![header_ptr.clone()],
+        cell_ptr.clone(),
+        vec![
+            interior_local(0, None, &cell_ptr),
+            interior_local(1, Some("header"), &header_ptr),
+            interior_local(2, Some("items"), &items_ptr),
+        ],
+        vec![
+            interior_bb(
+                vec![interior_assign(
+                    interior_place(2, &items_ptr),
+                    serde_json::json!({
+                        "RawPtr": {
+                            "place": interior_field(1, &header_ptr, &header, &items_ty, 1),
+                            "kind": "Mut",
+                            "ptr_metadata": null
+                        }
+                    }),
+                )],
+                interior_call(
+                    1,
+                    vec![interior_copy(interior_place(2, &items_ptr))],
+                    interior_place(0, &cell_ptr),
+                    2,
+                    1,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(vec![], interior_return()),
+        ],
+    );
+    let cast = interior_opaque(
+        1,
+        &["core", "ptr", "mut_ptr", "<Impl>", "cast"],
+        vec![items_ptr],
+        cell_ptr,
+    );
+    let llbc = llbc_with_types_traits(
+        "fixture",
+        vec![cell_decl, header_decl],
+        vec![caller, cast],
+        vec![gctype_trait_decl()],
+        vec![gctype_impl_row(1)],
+    );
+    let graph = lower_harvested(&llbc, "cell_items_ptr");
+    assert_eq!(
+        graph.residual_return_type.as_deref(),
+        Some("ref"),
+        "FUNC.RESULT must carry InteriorPtrRepr's GC wrapper"
+    );
+    assert!(
+        graph.return_class_root.is_none(),
+        "Interior's parent ARRAY determines its repr, not the raw ITEM class"
+    );
+    let ops = graph_ops(&graph);
+    assert!(
+        ops.iter()
+            .any(|op| matches!(&op.kind, OpKind::New { owner, .. } if owner == "Interior")),
+        "a scanned array item keeps its parent alive; ops={ops:?}"
+    );
+    for name in ["ptr", "index"] {
+        assert!(
+            ops.iter()
+                .any(|op| matches!(&op.kind, OpKind::FieldWrite { field, .. }
+                if field.owner_root.as_deref() == Some("Interior") && field.name == name)),
+            "Interior.{name} must be initialized; ops={ops:?}"
+        );
+    }
+    assert!(
+        ops.iter().any(|op| matches!(&op.kind, OpKind::ConstInt(0))),
+        "direct_arrayitems starts at item index zero; ops={ops:?}"
+    );
+    assert!(
+        !ops.iter().any(|op| op_boxes_interior_address(op)),
+        "a scanned array item must not become a raw address; ops={ops:?}"
+    );
+    let ret = graph
+        .block(graph.returnblock)
+        .inputargs
+        .first()
+        .expect("returnblock inputarg");
+    let ret_ct = crate::model::FunctionGraph::concretetype_of(ret);
+    assert_eq!(
+        ret_ct,
+        ConcreteType::GcRef,
+        "Interior return is GC-traced; ops={ops:?}"
+    );
+    let mut transformed = crate::jtransform::transform_graph(
+        &graph,
+        &crate::jtransform::GraphTransformConfig::default(),
+    )
+    .graph;
+    crate::regalloc::augment_canonical_exceptblock_on_graph(&mut transformed);
+    let mut regallocs = crate::regalloc::perform_all_register_allocations(&transformed);
+    let flat = flatten_graph(&transformed, &mut regallocs);
+    assert!(
+        flat.insns
+            .iter()
+            .any(|op| matches!(op, FlatOp::RefReturn(_))),
+        "flatten emits ref_return, insns={:?}",
+        flat.insns
+    );
+    assert!(
+        flat.insns
+            .iter()
+            .all(|op| !matches!(op, FlatOp::IntReturn(_))),
+        "flatten must not emit int_return, insns={:?}",
+        flat.insns
     );
 }
 
@@ -79031,6 +79453,46 @@ fn gc_sum_shell_discriminant_uses_logical_tag() {
     );
 }
 
+/// [`lower_interior`] through [`CrateLoweringState`] so harvest keeps
+/// declared-GC ids on the field registry (`collect_gcarray_item_keys`).
+fn lower_harvested(llbc: &Llbc, name: &str) -> FunctionGraph {
+    let layouts = crate::codewriter::call::StructLayoutTable::default();
+    let skipped = super::LoweringSkips::default();
+    let tomb = std::collections::HashSet::new();
+    let gc = super::harvest_declared_gc_facts(llbc).gc_struct_ids();
+    let state = super::CrateLoweringState::new(
+        llbc,
+        &tomb,
+        std::collections::HashMap::new(),
+        skipped,
+        &gc,
+        &std::collections::HashSet::new(),
+        None,
+        None,
+        layouts,
+        &[],
+    );
+    let functions = super::CrateLowering::new(llbc, crate::HostStaticAddrs::default(), &[], &state)
+        .lower_all(None, None);
+    let program = state.finish(functions);
+    program
+        .functions
+        .iter()
+        .find(|f| f.name == name)
+        .unwrap_or_else(|| {
+            panic!(
+                "lower {name}: missing from {:?}",
+                program
+                    .functions
+                    .iter()
+                    .map(|f| f.name.as_str())
+                    .collect::<Vec<_>>()
+            )
+        })
+        .graph()
+        .clone()
+}
+
 /// `*self = fresh` through `&mut Self` of type `types[0]` (`def_id` 0).
 fn lower_deref_store_mut_self(
     types: Vec<serde_json::Value>,
@@ -83911,7 +84373,7 @@ fn parent_mut_bool_param_reborrow_captured_in_closure_env_does_not_store_scalar(
 
 /// `let mut n = 1; let mut f = || n = 2; f(); let g = || observe(n); g();`
 /// The exclusive capture makes `n` a cell. The shared capture's field is
-/// the peeled scalar (`tyref_shared_borrow_primitive_value`); the store
+/// the peeled scalar (`closure_env_shared_word_value`); the store
 /// converts the cell address through that field repr
 /// (`InstanceRepr.rtype_setattr`).
 #[test]
@@ -85156,7 +85618,7 @@ fn deref_store_through_cell_address_reborrow_temp_is_raw_store() {
 }
 
 /// `let p = &mut *(*env).n; let s = &*p;` stored into a shared capture.
-/// The shared field is the peeled scalar (`tyref_shared_borrow_primitive_value`);
+/// The shared field is the peeled scalar (`closure_env_shared_word_value`);
 /// the store converts the cell address (`InstanceRepr.rtype_setattr`).
 #[test]
 fn shared_capture_through_cell_address_reborrow_temp_stores_raw_load() {

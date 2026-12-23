@@ -4776,17 +4776,13 @@ pub fn translate_op(
         // (`rtyper.rs`'s `translate_operation`). InstanceRepr later lowers the
         // `getattr`/`setattr` op into a `getfield_*` / `setfield_*`
         // bytecode keyed on the field's lltype kind.
-        OpKind::FieldRead { base, field, .. }
-            if field.name == "length"
-                && field
-                    .owner_root
-                    .as_deref()
-                    .is_some_and(crate::front::mir::is_str_length_field_class_root) =>
-        {
+        OpKind::FieldRead { base, field, .. } if field_read_length_is_len(field, call_registry) => {
             // `Utf8Str` / `LowlevelStringHeader` carry the `rstr.py STR`
             // layout, which the bookkeeper annotates as `SomeString`: the
-            // length word is `len(s)` (`LLHelpers.ll_strlen`), not a
-            // `getattr` the string repr has no attribute for.
+            // length word is `len(s)` (`LLHelpers.ll_strlen`). A declared
+            // `{integer, [T; 0]}` wrapper is `lltype.py` `GcArray`: length
+            // is `getarraysize` / `rlist.py` `ll_fixed_length`, never a
+            // field (`ARRAY.length` is an adtmeth).
             let base_hl = lookup_operand(value_map, base, op, "base")?;
             let result = resolve_result_hlvalue(op, value_map)?;
             Ok(vec![FlowspaceOp::new("len", vec![base_hl], result)])
@@ -6520,7 +6516,7 @@ fn post_rtyper_jtransform_variant_name(kind: &OpKind) -> Option<&'static str> {
 /// `specialize_legacy_graph` to drive `RPythonTyper::specialize`
 /// against pyre's annotator surface and read back per-`Variable`
 /// concretetypes.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct FlowspaceAdapterOutput {
     /// Assembled `flowspace::FunctionGraph` carrying every legacy block
     /// translated to a `flowspace::Block` over `Hlvalue` operands.
@@ -8130,6 +8126,31 @@ fn input_class_name(kind: &OpKind) -> Option<&str> {
         crate::model::ValueType::Ref(Some(name)) => Some(name.as_str()),
         _ => None,
     }
+}
+
+/// `len` of a `STR` overlay or a declared `GcArray` wrapper, not
+/// `getattr` of a named field (`LLHelpers.ll_strlen` / `getarraysize`).
+fn field_read_length_is_len(
+    field: &crate::model::FieldDescriptor,
+    call_registry: &crate::translator::rtyper::call_registry::CallRegistry,
+) -> bool {
+    if field.name != "length" {
+        return false;
+    }
+    let Some(root) = field.owner_root.as_deref() else {
+        return false;
+    };
+    if crate::front::mir::is_str_length_field_class_root(root) {
+        return true;
+    }
+    call_registry
+        .bookkeeper()
+        .struct_fields
+        .borrow()
+        .as_ref()
+        .is_some_and(|reg| {
+            crate::annotator::bookkeeper::gcarray_wrapper_items_field(root, Some(reg)).is_some()
+        })
 }
 
 /// Declared layout spelling of `field`, after the same exact-key /

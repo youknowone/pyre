@@ -558,14 +558,16 @@ fn push_unique_spelling(out: &mut Vec<String>, spelling: String) {
 /// (`FunctionReprBase.call` `descs = list(s_pbc.descriptions)` then
 /// `row_of_graphs`). The family is the union of every store: a static
 /// Aggregate, a runtime constructor, a field assignment through a place,
-/// a `from_access`-style copy of the same `(struct, field)`, and a
-/// constructor parameter whose call sites pass FunDecl constants
+/// a `from_access`-style copy of the same `(struct, field)`, a copy of
+/// another struct's FnPtr field (`FunctionReprBase.call` unions
+/// `s_pbc.descriptions` of that source field), and a constructor
+/// parameter whose call sites pass FunDecl constants
 /// (`description.py FunctionDesc.pycall` unions arguments over call
 /// sites; `bookkeeper.py Bookkeeper.consider_call_site` sees a direct
 /// call and a call through a `SomePBC` of the storing function). A store
 /// that is not a recoverable FunDecl (a parameter with no such call site,
-/// a call result, a field of another type) marks the slot unknown; that
-/// field publishes no row (`FnPtrFamily::Unknown` / `graphs_from` None).
+/// a call result, a non-FnPtr place) marks the slot unknown; that field
+/// publishes no row (`FnPtrFamily::Unknown` / `graphs_from` None).
 pub fn discover_fnptr_field_families(llbc: &Llbc) -> Vec<(String, String, String)> {
     llbc_derived(llbc)
         .fnptr_field_families
@@ -637,6 +639,8 @@ enum FieldStore {
         arg_pos: usize,
     },
     /// Copy of another FnPtr field (`FunctionDesc` of that PBC).
+    /// Resolve unions the source field's FunDecls (`s_pbc.descriptions`);
+    /// an unknown source still opens the dest.
     Alias {
         struct_path: String,
         field: String,
@@ -705,12 +709,17 @@ pub(crate) fn resolve_fnptr_field_families(
                 field,
                 src_struct_path,
                 src_field,
-            } => aliases.push((
-                struct_path.clone(),
-                field.clone(),
-                src_struct_path.clone(),
-                src_field.clone(),
-            )),
+            } => {
+                let edge = (
+                    struct_path.clone(),
+                    field.clone(),
+                    src_struct_path.clone(),
+                    src_field.clone(),
+                );
+                if !aliases.contains(&edge) {
+                    aliases.push(edge);
+                }
+            }
             FieldStore::Param {
                 struct_path,
                 field,
@@ -1446,12 +1455,13 @@ fn record_param_stores(
 ///
 /// `ClosedCopy` is a read of the same `(struct, field)` (`from_access`-style
 /// `x.f` stored into `y.f` of the same type): it adds no new target.
+/// `Copies` is a read of another struct's FnPtr field: resolve unions
+/// that field's FunDecls (`FunctionReprBase.call` / `s_pbc.descriptions`).
 /// `Params` is a constructor argument; `resolve_fnptr_field_families`
 /// unions call sites of that FunDecl path (`FunctionDesc.pycall`).
 /// `Unknown` is any other non-FunDecl (a parameter whose call sites do
-/// not close, a call, a different field). `FunctionReprBase.call` unions
-/// `s_pbc.descriptions`; an unknown store means the annotated set is
-/// not closed.
+/// not close, a call, a non-FnPtr place). An unknown store means the
+/// annotated set is not closed (`graphanalyze.py` `graphs is None`).
 enum StoreSource {
     Funs(std::collections::BTreeSet<u64>),
     Params(std::collections::BTreeSet<(u64, usize)>),
@@ -1949,15 +1959,29 @@ pub(crate) fn fnptr_struct_field_target(
     body: &Unstructured,
     place: &Place,
 ) -> Option<(String, String)> {
+    let (struct_path, field_name) = fnptr_stored_field_target(llbc, body, place)?;
+    if !fnptr_field_family_contains(llbc, &struct_path, &field_name) {
+        return None;
+    }
+    Some((struct_path, field_name))
+}
+
+/// Stored `Ptr(FuncType)` field a Dynamic call loads, whether or not a
+/// family was harvested for that slot. `jtransform.py`
+/// `rewrite_op_indirect_call` / `handle_residual_indirect_call` residualize
+/// through the funcptr register; an unpublished family is still that
+/// residual, not `__dyn_call`.
+pub(crate) fn fnptr_stored_field_target(
+    llbc: &Llbc,
+    body: &Unstructured,
+    place: &Place,
+) -> Option<(String, String)> {
     let operand = Operand::Copy(place.clone());
     let slot = vtable_slot_under_fn_ptr_cast(llbc, body, &operand)
         .or_else(|| fnptr_field_under_use(llbc, body, &operand))
         .unwrap_or(operand);
     let place = operand_place(&slot)?;
     let (_, struct_path, field_name) = fnptr_field_slot(llbc, place)?;
-    if !fnptr_field_family_contains(llbc, &struct_path, &field_name) {
-        return None;
-    }
     Some((struct_path, field_name))
 }
 
@@ -2424,6 +2448,72 @@ pub(in crate::front::mir) fn operand_produced_by_get_eval_fn(
         }
     }
     false
+}
+
+/// Whether a Dynamic call's operand is the result of a call to a function
+/// that declares a `fn(...)` / `Option<fn(...)>` result.
+///
+/// The declared result annotates as `SomePtr(Ptr(FuncType))`
+/// (`llannotation.py` `lltype_to_annotation`), so the call is `SomePtr.call`,
+/// not `SomePBC.call`, and its instance arguments carry the conversion the
+/// source writes there (`annlowlevel.py` `cast_instance_to_base_ptr`).
+/// The declaration decides, not the instantiated destination type:
+/// `Option<T>::unwrap` returns whatever the payload already was, which can be
+/// a function PBC. A parameter, a harvested field and a getter of one can be
+/// one too, and stay out for the same reason.
+pub(in crate::front::mir) fn operand_is_declared_fnptr_result(
+    llbc: &Llbc,
+    body: &Unstructured,
+    operand: &Operand,
+) -> bool {
+    let mut cur = operand.clone();
+    for _ in 0..16 {
+        let Some(place) = operand_place(&cur) else {
+            return false;
+        };
+        if !tyref_is_fnptr(&place.ty, llbc) {
+            return false;
+        }
+        if let PlaceKind::Local(local) = place.kind
+            && let Some(local) = peel_copies(llbc, body, local as usize)
+            && let Some(call) = defining_call_ref(llbc, body, local)
+        {
+            return call_declares_fnptr_result(llbc, call);
+        }
+        let Some(next) = step_fnptr_origin(llbc, body, &cur) else {
+            return false;
+        };
+        cur = next;
+    }
+    false
+}
+
+fn call_declares_fnptr_result(llbc: &Llbc, call: &CallPayload) -> bool {
+    let CallFunc::Regular(reg) = &call.func else {
+        return false;
+    };
+    let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
+        return false;
+    };
+    llbc.fn_by_id(*id).is_some_and(|fd| {
+        tyref_is_fnptr(&fd.signature.output, llbc) && !fn_returns_harvested_fnptr_field(llbc, fd)
+    })
+}
+
+/// Whether `fd` returns a field whose stored functions were harvested.
+///
+/// Such a getter hands the caller the field's `SomePBC`
+/// (`FunctionDesc.pycall` answers the graph's return annotation), so the
+/// caller's call is `SomePBC.call` and keeps its source-level arguments.
+fn fn_returns_harvested_fnptr_field(llbc: &Llbc, fd: &FunDecl) -> bool {
+    let Some(body) = fd.unstructured_transient() else {
+        return false;
+    };
+    let returned = Place {
+        kind: PlaceKind::Local(0),
+        ty: fd.signature.output.clone(),
+    };
+    fnptr_struct_field_target(llbc, &body, &returned).is_some()
 }
 
 /// Classify a `CallFunc::Dynamic` operand that resolves to a bare
@@ -6012,8 +6102,9 @@ pub(in crate::front::mir) fn regular_call_fun_decl_id(kind: &CallKind) -> Option
     }
 }
 
-/// `RDict::insert` / `RDict::get` receiver spelling for
-/// `__cast_instance_intrinsic`.
+/// `RDict::insert` / `RDict::get` / `RDict::get_value` receiver spelling for
+/// `__cast_instance_intrinsic`. The same leaves are rewritten to the dict
+/// methods by `rdict_insert_or_get_leaf`.
 ///
 /// `ll_dict_setitem` / `ll_dict_lookup` (`rordereddict.py`) see an ordered
 /// dict. The cast root is the instantiated `RDict<K,V,S>` (references and
@@ -6029,7 +6120,7 @@ pub(in crate::front::mir) fn rdict_insert_get_cast_root(
         return None;
     }
     let leaf = crate::front::clause_spec::template_callable_leaf(segments.last()?);
-    if leaf != "insert" && leaf != "get" {
+    if !matches!(leaf, "insert" | "get" | "get_value") {
         return None;
     }
     let spelled = tyref_to_ast_string(recv_ty?, llbc);

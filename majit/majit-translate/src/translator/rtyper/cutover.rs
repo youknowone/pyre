@@ -1320,9 +1320,35 @@ fn leftover_would_poison_memo(
         })
 }
 
+/// Graph-less builtin whose rtyped hop is only a Constant: `null_fn`,
+/// or `r_uint` of a constant (`rtype_r_uint` / `hop.inputargs` of
+/// Unsigned, no llop). Folding the op is `constfold.py` `canfold` /
+/// `LL_OPERATIONS[...].sideeffects`; a path-less `CallTarget` is not
+/// proof of purity (`function_path` also leaves `fun_decl_id` and
+/// `resolved_path` unset).
+fn is_rtype_const_result_builtin(kind: &OpKind, c: &Constant) -> bool {
+    if op_is_null_fn_call(kind) {
+        return true;
+    }
+    let OpKind::Call { target, .. } = kind else {
+        return false;
+    };
+    let void = matches!(c.concretetype.as_ref(), Some(LowLevelType::Void));
+    !void
+        && matches!(
+            target.path_segments().as_deref(),
+            Some(["rpython", "rlib", "rarithmetic", "r_uint"])
+        )
+}
+
 /// Replace FunctionGraph ops whose flowspace twin `specialize_block`
 /// rewrote to a Constant, so jtransform sees a `Const*` the way
 /// `jtransform.py` sees the rtyper's `Constant`.
+///
+/// `rtyper.py` `translate_hl_to_ll` keeps every llop the repr emitted and
+/// only makes the RESULT a constant (`same_as` / constant substitution of
+/// the result variable). Folding the op itself is `constfold.py` for ops
+/// without `LL_OPERATIONS[...].sideeffects` / `canfold`.
 #[expect(
     clippy::mutable_key_type,
     reason = "Eq and Hash use immutable identity/value data; interior mutation is excluded, matching RPython identity-keyed dict semantics"
@@ -1358,6 +1384,7 @@ pub(crate) fn apply_rtyper_const_results(
             };
             if matches!(op.kind, OpKind::Call { .. } | OpKind::IndirectCall { .. })
                 && !rtyper_const_replaces_call(&op.kind, function_graphs, call_registry)
+                && !is_rtype_const_result_builtin(&op.kind, c)
             {
                 continue;
             }
@@ -1374,6 +1401,19 @@ pub(crate) fn apply_rtyper_const_results(
                 {
                     continue;
                 }
+            }
+            // `rtyper.py` `translate_hl_to_ll` keeps every llop a hop emitted
+            // and only substitutes the Constant for the result. An effectful
+            // call (a graph call, a `setitem`/`write` lowered to Void) stays.
+            // A graph-less builtin whose `specialize_call` returns
+            // `hop.inputconst(...)` (`rbuiltin.py` `rtype_const_result`,
+            // `null`/`null_mut`, `r_uint` of a constant) emits no llop, so
+            // its op folds into the Constant.
+            if crate::model::op_has_side_effects(&op.kind)
+                && !rtyper_const_replaces_call(&op.kind, function_graphs, call_registry)
+                && !is_rtype_const_result_builtin(&op.kind, c)
+            {
+                continue;
             }
             if let Some(ct) = c.concretetype.clone() {
                 result.set_concretetype(Some(ct));
@@ -8550,6 +8590,11 @@ fn phase_a_failure_reason<T>(
     }
 }
 
+/// `tool/error.py format_blocked_annotation_error` text in a failure reason.
+fn is_blocked_annotation_reason(reason: &str) -> bool {
+    reason.contains("Blocked block -- operation cannot succeed")
+}
+
 fn record_phase_a_skip(
     call_registry: &CallRegistry,
     function_graphs: &crate::codewriter::call::GraphStore,
@@ -9024,6 +9069,15 @@ fn path_startblock_is_annotated(
     flowspace_startblock_is_annotated(call_registry, &pygraph.graph)
 }
 
+/// What one [`phase_a_try_drive`] left behind.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PhaseADrive {
+    /// Recorded as a subject or as a skip, or nothing to drive.
+    Settled,
+    /// An entry root whose annotation is blocked; not recorded yet.
+    BlockedRoot,
+}
+
 fn phase_a_try_drive(
     path: &crate::parse::CallPath,
     call_registry: &CallRegistry,
@@ -9035,16 +9089,24 @@ fn phase_a_try_drive(
     index: usize,
     drive_class: &str,
     drain_after: bool,
-) {
+) -> PhaseADrive {
     let Some(legacy) = function_graphs.get(path) else {
-        return;
+        return PhaseADrive::Settled;
     };
     if crate::codewriter::call::is_access_directly_path(path)
         && !seeded_access_direct.contains_key(path)
     {
-        return;
+        return PhaseADrive::Settled;
     }
     let session_at_entry = SubjectSessionSnapshot::capture(call_registry);
+    // `annrpython.py RPythonAnnotator.complete` judges `blocked_blocks` once,
+    // after every pending block has flowed. An entry root is driven before
+    // the graphs that supply the attributes it reads, so its first blocked
+    // verdict is not final: the side tables of its lift go back to
+    // `LazyRegularCtx::tables` and the caller drives it again after every
+    // other subject. `Some(None)` is a lift no FunctionDesc holds; the next
+    // drive lifts it afresh.
+    let retry_seed: RefCell<Option<Option<RegularLiftTables>>> = RefCell::new(None);
     if determinism_trace {
         emit_determinism_trace("phaseA", index, &path.display_name());
     }
@@ -9061,8 +9123,21 @@ fn phase_a_try_drive(
             drive_access_direct_subject(&legacy, call_registry, function_graphs, path, lifted)
                 .map(|(driven, pygraph)| subject_with_pygraph(driven, Some(pygraph)))
         } else {
-            match take_or_lift_regular(path, &legacy, call_registry, function_graphs, lazy_regular)?
-            {
+            let seed =
+                take_or_lift_regular(path, &legacy, call_registry, function_graphs, lazy_regular)?;
+            if drive_class == "root" {
+                *retry_seed.borrow_mut() = Some(match &seed {
+                    RegularSeed::Cached(lifted) => Some(RegularLiftTables {
+                        value_to_var: lifted.value_to_var.clone(),
+                        value_to_var_candidates: lifted.value_to_var_candidates.clone(),
+                        constant_concretetypes: lifted.constant_concretetypes.clone(),
+                        constant_hlvalues: lifted.constant_hlvalues.clone(),
+                        block_map: lifted.block_map.clone(),
+                    }),
+                    RegularSeed::Fresh(_) => None,
+                });
+            }
+            match seed {
                 RegularSeed::Fresh(lifted) => {
                     fresh_regular.insert((*path).clone());
                     drive_lifted_subject(&legacy, call_registry, false, lifted)
@@ -9075,6 +9150,7 @@ fn phase_a_try_drive(
             }
         }
     }));
+    let mut verdict = PhaseADrive::Settled;
     match attempt {
         Ok(Ok((
             graph,
@@ -9106,13 +9182,28 @@ fn phase_a_try_drive(
         }
         other => {
             if let Some(reason) = phase_a_failure_reason(&other) {
-                record_phase_a_skip(
-                    call_registry,
-                    function_graphs,
-                    path,
-                    reason,
-                    &mut lazy_regular.phase_a_reasons.borrow_mut(),
-                );
+                match retry_seed.into_inner() {
+                    Some(tables) if is_blocked_annotation_reason(&reason) => {
+                        if rtyper_verbose_enabled() {
+                            eprintln!("[PREPASS blocked root] driven again later: {path}");
+                        }
+                        if let Some(tables) = tables {
+                            lazy_regular
+                                .tables
+                                .borrow_mut()
+                                .insert(path.clone(), tables);
+                            lazy_regular.lifted.borrow_mut().insert(path.clone());
+                        }
+                        verdict = PhaseADrive::BlockedRoot;
+                    }
+                    _ => record_phase_a_skip(
+                        call_registry,
+                        function_graphs,
+                        path,
+                        reason,
+                        &mut lazy_regular.phase_a_reasons.borrow_mut(),
+                    ),
+                }
             }
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 unpoison_failed_subject_callees(
@@ -9124,6 +9215,7 @@ fn phase_a_try_drive(
             }));
         }
     }
+    verdict
 }
 
 fn legacy_call_op_args(op: &crate::model::SpaceOperation) -> Option<Vec<LinkArg>> {
@@ -9357,7 +9449,11 @@ fn annotate_legacy_callee_entries(
     while !pending.is_empty() {
         pending.sort_by_cached_key(|path| path.display_name());
         let callers = std::mem::take(&mut pending);
-        let mut sites: Vec<(crate::parse::CallPath, RecoveredCallCells)> = Vec::new();
+        let mut sites: Vec<(
+            crate::parse::CallPath,
+            crate::parse::CallPath,
+            RecoveredCallCells,
+        )> = Vec::new();
         for caller in callers {
             if !scanned.insert(caller.clone()) {
                 continue;
@@ -9403,12 +9499,12 @@ fn annotate_legacy_callee_entries(
                         };
                         let recovered =
                             recover_legacy_call_cells(&caller_body, &args, formals, call_registry);
-                        sites.push((path, recovered));
+                        sites.push((caller.clone(), path, recovered));
                     }
                 }
             }
         }
-        for (path, recovered) in sites {
+        for (caller, path, recovered) in sites {
             let (graph, graph_key) = {
                 let tp = call_registry.two_phase();
                 if tp.annotate_skipped.contains_key(&path) {
@@ -9462,7 +9558,7 @@ fn annotate_legacy_callee_entries(
                         function_graphs,
                         path,
                         graph_key,
-                        format!("annotate Err: {err:?}"),
+                        format!("annotate Err: {err:?} (call from {caller})"),
                         phase_a_reasons,
                         &mut pending,
                         &session_at_entry,
@@ -9797,7 +9893,7 @@ fn classify_unported_reason(reason: &str) -> &'static str {
         // classdef monotonicity as the mergeinputargs `UnionError` bucket —
         // fixed by the same generic-ADT union work, so it shares the label.
         "UNION-ERROR (generic-ADT phi / pair)"
-    } else if reason.contains("Blocked block -- operation cannot succeed") {
+    } else if is_blocked_annotation_reason(reason) {
         "BLOCKED-BLOCK (annotation dead-end downstream)"
     } else if reason.contains("compute_at_fixpoint failed")
         || reason.contains("complete_pending_blocks failed")
@@ -10540,6 +10636,7 @@ fn run_two_phase_prepass_inner(
     let mut drive_index = 0usize;
 
     // ── Phase A — entry roots first (`annrpython.py` `build_types`) ──
+    let mut blocked_roots: Vec<&crate::parse::CallPath> = Vec::new();
     for path in paths.iter() {
         if !root_set.contains(*path) {
             continue;
@@ -10562,7 +10659,7 @@ fn run_two_phase_prepass_inner(
             n_roots += 1;
             "root"
         };
-        phase_a_try_drive(
+        let drive = phase_a_try_drive(
             path,
             call_registry,
             function_graphs,
@@ -10574,6 +10671,9 @@ fn run_two_phase_prepass_inner(
             drive_class,
             false,
         );
+        if drive == PhaseADrive::BlockedRoot {
+            blocked_roots.push(*path);
+        }
         drive_index += 1;
     }
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -10613,7 +10713,7 @@ fn run_two_phase_prepass_inner(
                 false,
             );
             drive_index += 1;
-        } else {
+        } else if !blocked_roots.contains(path) {
             leftover_paths.push(*path);
         }
     }
@@ -10743,6 +10843,39 @@ fn run_two_phase_prepass_inner(
             drain_session_pending(call_registry)
         }));
     }
+
+    // `annrpython.py RPythonAnnotator.complete`: the blocked roots are judged
+    // once nothing else is pending. A round that settles one may store the
+    // attribute another waits for; the round that settles none is the verdict.
+    let mut drive_class = "root";
+    while !blocked_roots.is_empty() {
+        let before = blocked_roots.len();
+        blocked_roots.retain(|path| {
+            if phase_a_subject_recorded(call_registry, path) {
+                return false;
+            }
+            let drive = phase_a_try_drive(
+                path,
+                call_registry,
+                function_graphs,
+                &mut seeded_access_direct,
+                &lazy_regular,
+                &mut fresh_regular,
+                determinism_trace,
+                drive_index,
+                drive_class,
+                false,
+            );
+            drive_index += 1;
+            drive == PhaseADrive::BlockedRoot
+        });
+        if blocked_roots.len() == before {
+            drive_class = "blocked root";
+        }
+    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        drain_session_pending(call_registry)
+    }));
 
     let occupied_key_fallbacks = fresh_regular.len();
     eprintln!(
@@ -15807,6 +15940,128 @@ mod tests {
         }
     }
 
+    /// `annrpython.py RPythonAnnotator.complete` raises for `blocked_blocks`
+    /// only after every pending block has flowed: a root that reads an
+    /// attribute annotates once a later graph has stored it, and still skips
+    /// when nothing stores it.
+    #[test]
+    fn root_blocked_on_a_later_attribute_store_is_driven_again() {
+        let _lock = anchor_lock();
+        for with_writer in [true, false] {
+            let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
+            let registry = Rc::new(CallRegistry::new(ann.bookkeeper.clone()));
+            let reader = crate::parse::CallPath::from_segments(["owner", "a_reader"]);
+            let writer = crate::parse::CallPath::from_segments(["owner", "z_writer"]);
+            let class_root = "owner::LateAttributeHolder";
+            // The class is known, the attribute's type is not: only a store
+            // annotates it.
+            let mut fields = crate::front::StructFieldRegistry::default();
+            fields.fields.insert(
+                class_root.to_string(),
+                vec![("other".to_string(), "i64".to_string())],
+            );
+            registry.set_struct_fields(Rc::new(fields));
+            let field =
+                || crate::model::FieldDescriptor::new("late_attr", Some(class_root.to_string()));
+            let input = |graph: &mut LegacyGraph, name: &str, ty, class_root: Option<&str>| {
+                let bb = graph.startblock;
+                let var = graph
+                    .push_op_var(
+                        bb,
+                        OpKind::Input {
+                            name: name.into(),
+                            ty,
+                            class_root: class_root.map(str::to_string),
+                            param: None,
+                        },
+                        true,
+                    )
+                    .unwrap();
+                graph.push_inputarg_var(bb, var.clone());
+                var
+            };
+            let mut graphs = crate::codewriter::call::GraphStore::default();
+
+            let mut source = LegacyGraph::new("a_reader");
+            let bb = source.startblock;
+            let base = input(
+                &mut source,
+                "self",
+                ValueType::Ref(Some(class_root.to_string())),
+                Some(class_root),
+            );
+            let read = source
+                .push_op_var(
+                    bb,
+                    OpKind::FieldRead {
+                        base,
+                        field: field(),
+                        ty: ValueType::Int,
+                        pure: false,
+                    },
+                    true,
+                )
+                .unwrap();
+            source.set_return(bb, Some(read));
+            graphs.insert(reader.clone(), source);
+
+            if with_writer {
+                let mut source = LegacyGraph::new("z_writer");
+                let bb = source.startblock;
+                let base = input(
+                    &mut source,
+                    "self",
+                    ValueType::Ref(Some(class_root.to_string())),
+                    Some(class_root),
+                );
+                let value = input(&mut source, "value", ValueType::Int, None);
+                source.push_op_var(
+                    bb,
+                    OpKind::FieldWrite {
+                        base,
+                        field: field(),
+                        value: LinkArg::Value(value.clone()),
+                        ty: ValueType::Int,
+                    },
+                    false,
+                );
+                source.set_return(bb, Some(value));
+                graphs.insert(writer.clone(), source);
+            }
+            populate_call_registry_from_call_graphs(&graphs, &[], &[], &[], &[], &registry)
+                .expect("register callable identities");
+
+            let mut candidates = HashSet::from([reader.clone()]);
+            if with_writer {
+                candidates.insert(writer.clone());
+            }
+            run_two_phase_prepass_with_wrappers(
+                &registry,
+                &candidates,
+                &graphs,
+                &[],
+                &[],
+                &[],
+                &[reader.clone()],
+            );
+            let tp = registry.two_phase();
+            assert_eq!(
+                tp.subjects.contains_key(&reader),
+                with_writer,
+                "skips: {:?}",
+                tp.annotate_skipped
+            );
+            assert_eq!(
+                tp.annotate_skipped
+                    .get(&reader)
+                    .is_some_and(|reason| is_blocked_annotation_reason(reason)),
+                !with_writer,
+                "skips: {:?}",
+                tp.annotate_skipped
+            );
+        }
+    }
+
     /// After seeding, the subject's `value_to_var` typed Variables live
     /// on `subj.graph`, which is the `(AccessDirect, None)` cache graph
     /// (`description.py FunctionDesc.cachedgraph`).
@@ -17227,6 +17482,119 @@ mod tests {
         }
         matches!(opkind_from_rtyper_constant(c), Some(OpKind::ConstInt(0)))
             && kind_of_rtyper_constant(c) == Some(ConcreteType::Signed)
+    }
+
+    /// `rtyper.py` `translate_hl_to_ll` keeps an effectful llop when the
+    /// result is a Constant; `constfold.py` does not fold
+    /// `LL_OPERATIONS[...].sideeffects`.
+    #[test]
+    fn rtyper_const_result_keeps_effectful_call() {
+        let mut graph = LegacyGraph::new("effectful_const_result");
+        let entry = graph.startblock;
+        let result = graph
+            .push_op_var(
+                entry,
+                OpKind::Call {
+                    target: crate::model::CallTarget::function_path(["unresolved_effectful"]),
+                    args: vec![],
+                    result_ty: ValueType::Void,
+                },
+                true,
+            )
+            .unwrap();
+        let mut const_results = HashMap::new();
+        const_results.insert(
+            result.clone(),
+            Constant::with_concretetype(ConstValue::None, LowLevelType::Void),
+        );
+        apply_rtyper_const_results(&mut graph, &const_results, None, None);
+        let op = graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .find(|op| op.result.as_ref() == Some(&result))
+            .expect("call result op must remain");
+        assert!(
+            matches!(op.kind, OpKind::Call { .. }),
+            "effectful Call must stay; got {:?}",
+            op.kind
+        );
+    }
+
+    #[test]
+    fn rtyper_const_result_folds_graphless_builtin() {
+        let mut graph = LegacyGraph::new("graphless_builtin_const_result");
+        let entry = graph.startblock;
+        let result = graph
+            .push_op_var(
+                entry,
+                OpKind::Call {
+                    target: crate::model::CallTarget::function_path([
+                        "rpython",
+                        "rlib",
+                        "rarithmetic",
+                        "r_uint",
+                    ]),
+                    args: vec![],
+                    result_ty: ValueType::Int,
+                },
+                true,
+            )
+            .unwrap();
+        let mut const_results = HashMap::new();
+        const_results.insert(
+            result.clone(),
+            Constant::with_concretetype(ConstValue::Int(0), LowLevelType::Signed),
+        );
+        apply_rtyper_const_results(&mut graph, &const_results, None, None);
+        let op = graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .find(|op| op.result.as_ref() == Some(&result))
+            .expect("r_uint result op must remain as a constant definition");
+        assert!(
+            !matches!(op.kind, OpKind::Call { .. }),
+            "graph-less builtin must fold; got {:?}",
+            op.kind
+        );
+    }
+
+    #[test]
+    fn rtyper_const_result_replaces_pure_op() {
+        let mut graph = LegacyGraph::new("pure_const_result");
+        let entry = graph.startblock;
+        let lhs = graph.push_op_var(entry, OpKind::ConstInt(1), true).unwrap();
+        let rhs = graph.push_op_var(entry, OpKind::ConstInt(2), true).unwrap();
+        let sum = graph
+            .push_op_var(
+                entry,
+                OpKind::BinOp {
+                    op: "add".to_string(),
+                    lhs,
+                    rhs,
+                    result_ty: ValueType::Int,
+                },
+                true,
+            )
+            .unwrap();
+        let mut const_results = HashMap::new();
+        const_results.insert(
+            sum.clone(),
+            Constant::with_concretetype(ConstValue::Int(3), LowLevelType::Signed),
+        );
+        apply_rtyper_const_results(&mut graph, &const_results, None, None);
+        let op = graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .find(|op| op.result.as_ref() == Some(&sum))
+            .expect("add result op must remain as a constant definition");
+        assert!(
+            matches!(op.kind, OpKind::ConstInt(3)),
+            "pure add must fold; got {:?}",
+            op.kind
+        );
     }
 
     /// Match-path: dual-gate Match. The spelled `null_fn` hop dest is
@@ -28673,6 +29041,8 @@ mod tests {
 
         // Registered non-GC owner with a ClassDef-bearing projection, not
         // a raw-word owner (`rclass.py` `getgcflavor` / `InstanceRepr`).
+        // Annotator shell stays SomeInstance; FUNC.RESULT kind is Int
+        // (`getcalldescr_nongc_classed_raw_ptr_intern_result_is_int`).
         let owner = "host::FrameDebugData";
         let word = "host::RawWord";
         let (layouts, _ids) = crate::test_support::raw_layout_table_for(&[owner, word]);
@@ -29275,11 +29645,31 @@ mod tests {
             has_interior_malloc(item_ptr),
             "entries_item_ptr is Interior(array, 0), not cast_int_to_ptr"
         );
-        assert!(
-            !calls_leaf(item_ptr, "cast_int_to_ptr"),
-            "entries_item_ptr does not box an interior address, leaves {:?}",
-            call_leaves(item_ptr)
-        );
+        for op in item_ptr
+            .graph()
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+        {
+            let OpKind::Call { target, args, .. } = &op.kind else {
+                continue;
+            };
+            if !target
+                .path_segments()
+                .is_some_and(|segments| segments.last().copied() == Some("cast_int_to_ptr"))
+            {
+                continue;
+            }
+            assert!(
+                matches!(args.get(1), Some(crate::model::LinkArg::Const(c)) if c.value == ConstValue::Int(0)),
+                "entries_item_ptr only casts the null constant, never an interior address: {op:?}"
+            );
+            assert_eq!(
+                op.result.as_ref().and_then(|v| v.concretetype()),
+                interior_return_lltype(item_ptr.graph()),
+                "the null arm uses the same Interior TYPE as the non-null arm"
+            );
+        }
         let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
         let registry = CallRegistry::new(ann.bookkeeper.clone());
         registry.set_struct_fields(Rc::new(program.struct_fields.clone()));

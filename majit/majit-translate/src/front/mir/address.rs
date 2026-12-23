@@ -829,7 +829,7 @@ pub(in crate::front::mir) fn collect_cell_scalar_locals(
     // The callee writes through that address (`rewrite_op_raw_store`);
     // the parent must use the same Char-varsize cell (`rdtoa.py`
     // `strtod` `end_ptr`). A shared `&P` capture stays the peeled
-    // scalar (`tyref_shared_borrow_primitive_value`).
+    // scalar (`closure_env_shared_word_value`).
     for (bb_idx, block) in body.body().iter().enumerate() {
         if !forward.get(bb_idx).copied().unwrap_or(false) {
             continue;

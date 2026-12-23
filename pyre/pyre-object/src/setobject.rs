@@ -867,12 +867,11 @@ impl crate::rordereddict::GcEntriesType for (crate::celldict::StrKey, ()) {
 #[derive(Clone, Copy)]
 pub struct IdentitySetKey(pub PyObjectRef);
 
-/// `typedef.py` `default_identity_hash`: the digest an identity-compared
-/// object hashes to, `identity ^ (identity >> 4)` over `gc_identityhash`.
+/// `typedef.py` `default_identity_hash`: `compute_identity_hash`, which `gc_identityhash` already
+/// mangles (MiniMark `identityhash`).
 #[inline]
 pub(crate) fn identity_set_digest(obj: PyObjectRef) -> i64 {
-    let identity = crate::gc_hook::gc_identityhash(obj as usize) as i64;
-    identity ^ (identity >> 4)
+    crate::gc_hook::gc_identityhash(obj as usize) as i64
 }
 
 impl std::hash::Hash for IdentitySetKey {

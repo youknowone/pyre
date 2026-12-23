@@ -8279,7 +8279,7 @@ fn published_struct_field_layout(
         // `Ptr(GcArray(OBJECTPTR))`. `getitem` is `getarrayitem_gc`.
         "[*mut PyObject]".to_string()
     } else if owner_is_closure_env
-        && let Some(pointee) = tyref_shared_borrow_primitive_pointee(field_ty, llbc)
+        && let Some(pointee) = closure_env_shared_word_pointee(field_ty, llbc)
     {
         // The closure captures the scalar value already used by its field
         // reads and writes, not a pointer to the Rust local.
@@ -10315,6 +10315,15 @@ pub(in crate::front::mir) fn derive_program_metadata(
                 if unresolved
                     && let Some(exact) = crate::codeobject_layout::exact_layout_for(&canonical_name)
                 {
+                    // Instantiation STRUCT identity is
+                    // `concrete_adt_struct_id`: template plus the intern
+                    // `<…>` suffix. `get_field_descr` / `llmemory.offsetof`
+                    // read that STRUCT; it has the probed host layout.
+                    if let Some(args) = majit_ir::descr::generic_args_span(&intern_spelling) {
+                        exact_layouts
+                            .entry(sid.instantiate(args))
+                            .or_insert_with(|| exact.clone());
+                    }
                     exact_layouts.insert(sid, exact);
                 }
                 // `bare leaf → crate-relative module`: drop the crate
@@ -13237,8 +13246,8 @@ pub use self::desugar::callee::discover_fnptr_field_families;
 pub(crate) use self::desugar::callee::{
     FnPtrFamilyInputs, collect_fnptr_family_inputs, discover_eval_hook_graphs,
     discover_eval_override_graphs, discover_profilefunc_graphs, discover_profilefunc_spellings,
-    fnptr_field_family_member_fn_ids, fnptr_field_under_use, fnptr_struct_field_target,
-    inherent_callable_rust_path, publish_fnptr_field_families_across,
+    fnptr_field_family_member_fn_ids, fnptr_field_under_use, fnptr_stored_field_target,
+    fnptr_struct_field_target, inherent_callable_rust_path, publish_fnptr_field_families_across,
     release_declared_vable_array_address, resolve_fnptr_field_families, seed_fnptr_field_families,
     vtable_slot_under_fn_ptr_cast,
 };
