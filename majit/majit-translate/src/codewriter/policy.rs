@@ -207,6 +207,16 @@ pub trait JitPolicy {
             record_look_inside_decline("unlowered-user-drop", graph);
             return false;
         }
+        // The address of a GC object's field passed to a residual call: no
+        // word of the graph holds it.
+        if graph
+            .notes
+            .iter()
+            .any(|note| note == crate::decline::ESCAPING_GC_FIELD_ADDRESS)
+        {
+            record_look_inside_decline("escaping-gc-field-address", graph);
+            return false;
+        }
         // The address of an element field that leaves the graph has no
         // word for the field (`InteriorPtrRepr.lowleveltype`). Refuse the
         // graph so the compiled body runs as a residual call.

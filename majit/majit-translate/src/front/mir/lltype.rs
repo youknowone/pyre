@@ -18127,21 +18127,14 @@ fn place_invalidates_args_tuple(place: &Place) -> Option<usize> {
     None
 }
 
-/// Operands of a tuple local passed as argument 1 of
-/// `FnOnce::call_once`, `FnMut::call_mut`, or `Fn::call`.
-#[derive(Clone)]
-pub(in crate::front::mir) struct FnFamilyArgsTupleDef {
-    pub(in crate::front::mir) operands: Vec<Operand>,
-}
-
-/// Dense, per-local definition site and operands of a tuple that is passed as
+/// Dense, per-local operands of the one construction of a tuple that is passed as
 /// argument 1 of `FnOnce::call_once`, `FnMut::call_mut`, or `Fn::call`.
 /// A non-Args local is `None`. Multiple assignments, projected field writes,
 /// or call destinations directly overwriting the tuple local fail closed to `None`.
-pub(in crate::front::mir) fn fn_family_args_tuple_defs(
+pub(in crate::front::mir) fn fn_family_args_tuple_operands(
     body: &Unstructured,
     llbc: &Llbc,
-) -> Vec<Option<FnFamilyArgsTupleDef>> {
+) -> Vec<Option<Vec<Operand>>> {
     let mut args_locals = std::collections::HashSet::new();
     for block in body.body() {
         let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc) else {
@@ -18158,7 +18151,7 @@ pub(in crate::front::mir) fn fn_family_args_tuple_defs(
         }
     }
 
-    let mut found: Vec<Option<FnFamilyArgsTupleDef>> = vec![None; body.locals.locals.len()];
+    let mut found: Vec<Option<Vec<Operand>>> = vec![None; body.locals.locals.len()];
     let mut conflicted = vec![false; body.locals.locals.len()];
     for block in body.body() {
         for stmt in &block.statements {
@@ -18189,9 +18182,7 @@ pub(in crate::front::mir) fn fn_family_args_tuple_defs(
                 continue;
             };
             if aggregate_kind_is_tuple(kind) {
-                found[local] = Some(FnFamilyArgsTupleDef {
-                    operands: operands.clone(),
-                });
+                found[local] = Some(operands.clone());
             } else {
                 conflicted[local] = true;
             }
@@ -18205,20 +18196,6 @@ pub(in crate::front::mir) fn fn_family_args_tuple_defs(
         }
     }
     found
-}
-
-/// Dense, per-local copy of the operands used to build a tuple that is passed
-/// as argument 1 of `FnOnce::call_once`, `FnMut::call_mut`, or `Fn::call`.
-/// A non-Args local is `None`. Multiple assignments, projected field writes,
-/// or call destinations directly overwriting the tuple local fail closed to `None`.
-pub(in crate::front::mir) fn fn_family_args_tuple_operands(
-    body: &Unstructured,
-    llbc: &Llbc,
-) -> Vec<Option<Vec<Operand>>> {
-    fn_family_args_tuple_defs(body, llbc)
-        .into_iter()
-        .map(|def| def.map(|d| d.operands))
-        .collect()
 }
 
 /// The positional `Args` parameter of a closure body implementing one of the
@@ -18512,8 +18489,13 @@ pub(in crate::front::mir) enum GcMutRefArg {
     WholeLocal(usize),
     CellParam(usize),
     /// Field or array element: copy-in is `getfield` / `getarrayitem`,
-    /// copy-out is `setfield` / `setarrayitem`.
-    Place(Place),
+    /// copy-out is `setfield` / `setarrayitem`. `locals` are the values
+    /// that locals of `place` held at the borrow; the others are read at
+    /// the call.
+    Place {
+        place: Place,
+        locals: Vec<(usize, LocalValue)>,
+    },
     /// Projected tuple field that already stores a `MutRef` cell
     /// (`rpython/rtyper/rtuple.py` `TupleRepr.getitem_internal`).
     CellPlace(Place),
@@ -18525,14 +18507,10 @@ pub(in crate::front::mir) enum GcMutRefCopy {
         root: String,
         local: usize,
     },
+    /// Copy-out through a place resolved with the Variables captured at the
+    /// borrow, or when the Args tuple was built (`rtuple.py`
+    /// `TupleRepr.newtuple`).
     Place {
-        cell: Variable,
-        root: String,
-        place: Place,
-    },
-    /// Copy-out through a place resolved with the Variables captured when
-    /// the Args tuple was built (`rtuple.py` `TupleRepr.newtuple`).
-    CapturedPlace {
         cell: Variable,
         root: String,
         place: Place,
@@ -22478,6 +22456,47 @@ pub(in crate::front::mir) struct TupleCellProvenance {
     /// reference or raw pointer to a tuple carrying `fields`.
     pub(in crate::front::mir) borrow_depth: u8,
     pub(in crate::front::mir) fields: TupleCellFields,
+    pub(in crate::front::mir) copy_outs: FnFamilyArgsCopyOuts,
+}
+
+/// What a call has to store back from the cells of a tuple.
+#[derive(Clone, Default)]
+pub(in crate::front::mir) enum FnFamilyArgsCopyOuts {
+    /// Every cell already was one when the tuple was built. The code that
+    /// made it copies it out.
+    #[default]
+    None,
+    /// The items one construction wrapped.
+    Built(std::rc::Rc<[FnFamilyArgsCapture]>),
+    /// Tuples of different constructions merge here. Reading the tuple is
+    /// still right; a call has no one place to copy a cell out to.
+    Conflict,
+}
+
+/// Two `Built` values are equal when one construction made them.
+impl PartialEq for FnFamilyArgsCopyOuts {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::None, Self::None) | (Self::Conflict, Self::Conflict) => true,
+            (Self::Built(a), Self::Built(b)) => std::rc::Rc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for FnFamilyArgsCopyOuts {}
+
+impl std::fmt::Debug for FnFamilyArgsCopyOuts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::None => f.write_str("None"),
+            Self::Built(items) => f
+                .debug_set()
+                .entries(items.iter().map(|item| item.index))
+                .finish(),
+            Self::Conflict => f.write_str("Conflict"),
+        }
+    }
 }
 
 impl TupleCellProvenance {
@@ -22492,6 +22511,7 @@ impl TupleCellProvenance {
             Self {
                 borrow_depth: 0,
                 fields,
+                copy_outs: FnFamilyArgsCopyOuts::None,
             }
         }
     }
@@ -22502,7 +22522,7 @@ impl TupleCellProvenance {
         } else {
             Self {
                 borrow_depth: self.borrow_depth.saturating_add(1),
-                fields: self.fields,
+                ..self
             }
         }
     }
@@ -22513,9 +22533,21 @@ impl TupleCellProvenance {
         } else {
             Self {
                 borrow_depth: self.borrow_depth - count,
-                fields: self.fields,
+                ..self
             }
         }
+    }
+
+    /// `SomeTuple.union`: the layouts have to agree (`Err` returns both
+    /// sides); different copy-outs become `Conflict`.
+    pub(in crate::front::mir) fn union(mut self, other: Self) -> Result<Self, (Self, Self)> {
+        if self.borrow_depth != other.borrow_depth || self.fields != other.fields {
+            return Err((self, other));
+        }
+        if self.copy_outs != other.copy_outs {
+            self.copy_outs = FnFamilyArgsCopyOuts::Conflict;
+        }
+        Ok(self)
     }
 
     pub(in crate::front::mir) fn is_empty(&self) -> bool {

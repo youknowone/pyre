@@ -3712,6 +3712,12 @@ impl<'a> Lowering<'a> {
                     );
                     return Ok(());
                 } else if let Some(local) = inner_local
+                    && (self.ty_is_error_carrier(dest_ty)
+                        || tyref_is_error_carrier(dest_ty, self.llbc))
+                    && self.store_error_carrier_through_borrow(mir_bb, local, value_var(&value))?
+                {
+                    return Ok(());
+                } else if let Some(local) = inner_local
                     && !self.is_field_interior_local(local)
                     && let Some(referent) = self.atomic_ref_place.get(&local).map(clone_place)
                 {
@@ -4378,6 +4384,63 @@ impl<'a> Lowering<'a> {
         Err(LowerError::Unsupported(format!(
             "bb{mir_bb}: deref store is not a field, array element, or raw word"
         )))
+    }
+
+    /// `*r = v` of the exception handle, stored to the place `r` borrows on
+    /// every path that reaches the store. `Ok(false)` when `r` names no
+    /// place, or when its cell is stored through `gc_mut_ref_params`.
+    fn store_error_carrier_through_borrow(
+        &mut self,
+        mir_bb: usize,
+        local: usize,
+        value: Variable,
+    ) -> Result<bool, LowerError> {
+        if !self.gc_mut_ref_locals.contains(local) || self.is_field_interior_local(local) {
+            return Ok(false);
+        }
+        let reassigned = self.reassigned_locals.contains(local);
+        let Some(referent) = self.borrow_referents.get(local).cloned().flatten() else {
+            return Ok(false);
+        };
+        match &referent {
+            BorrowReferent::Conflict => Err(merged_borrow_error(mir_bb, local)),
+            BorrowReferent::Place { place, locals } => {
+                match &place.kind {
+                    PlaceKind::Local(borrowed) => {
+                        self.local_var[*borrowed as usize] = Some(LocalValue::One(value.clone()));
+                    }
+                    PlaceKind::Projection(inner, elem) => {
+                        self.with_captured_locals(mir_bb, locals, |this| {
+                            this.emit_projection_write(
+                                mir_bb,
+                                clone_place(inner),
+                                elem.clone(),
+                                LinkArg::Value(value.clone()),
+                                &place.ty,
+                                None,
+                            )
+                        })?;
+                    }
+                    _ => return Ok(false),
+                }
+                self.refresh_borrow_words(&referent, &value);
+                Ok(true)
+            }
+            BorrowReferent::Cell if reassigned => {
+                let Some(root) = self
+                    .body
+                    .locals
+                    .locals
+                    .get(local)
+                    .and_then(|decl| self.gc_mut_ref_cell_root_of_ty(&decl.ty))
+                else {
+                    return Ok(false);
+                };
+                self.write_mem_slot(mir_bb, MemSlot::Cell { local, root }, value)?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
     }
 
     /// Whole-value store of the exception handle through a pointer.
@@ -7576,14 +7639,8 @@ impl<'a> Lowering<'a> {
             // `CallTarget::SyntheticTransparentCtor` for the later rewrites
             // that still match that shape.
             Rvalue::Aggregate(kind, operands) => {
-                let is_fn_family_args = if aggregate_kind_is_tuple(&kind) {
-                    let args_tuples = fn_family_args_tuple_operands(self.body, self.llbc);
-                    dest_local
-                        .and_then(|local| args_tuples.get(local))
-                        .is_some_and(Option::is_some)
-                } else {
-                    false
-                };
+                let is_fn_family_args = aggregate_kind_is_tuple(&kind)
+                    && dest_local.is_some_and(|local| self.fn_family_args_tuples.contains(local));
                 if aggregate_kind_is_tuple(&kind) {
                     if !is_fn_family_args {
                         for (index, operand) in operands.iter().enumerate() {
@@ -7809,19 +7866,7 @@ impl<'a> Lowering<'a> {
                                         "bb{mir_bb}: Fn-family Args tuple field {i} has no MutRef cell root"
                                     )));
                                 };
-                                let dest = dest_local.ok_or_else(|| {
-                                    LowerError::Unsupported(format!(
-                                        "bb{mir_bb}: Fn-family Args tuple field {i} wrap has no destination local"
-                                    ))
-                                })?;
-                                match self.follow_fn_family_args_wrap_class(
-                                    mir_bb,
-                                    dest,
-                                    self.classify_gc_mut_ref_arg(
-                                        operand_local(Some(&op)),
-                                        Some(&op),
-                                    )?,
-                                )? {
+                                match self.classify_fn_family_args_item(mir_bb, &op)? {
                                     GcMutRefArg::WholeLocal(local) => {
                                         let current = self
                                             .local_var
@@ -7841,9 +7886,11 @@ impl<'a> Lowering<'a> {
                                         arg_vars.push(cell);
                                         pair_lens.push(None);
                                     }
-                                    GcMutRefArg::Place(place) => {
+                                    GcMutRefArg::Place { place, locals } => {
                                         let value =
-                                            self.resolve_place(mir_bb, clone_place(&place))?;
+                                            self.with_captured_locals(mir_bb, &locals, |this| {
+                                                this.resolve_place(mir_bb, clone_place(&place))
+                                            })?;
                                         let cell = self.emit_gc_mut_ref_cell(mir_bb, &root, value);
                                         // A niche `Option` payload word is the local's own
                                         // storage: the copy-out rebinds that local.
@@ -7852,12 +7899,7 @@ impl<'a> Lowering<'a> {
                                         {
                                             FnFamilyArgsCopyTarget::Local(owner)
                                         } else {
-                                            let locals = place_read_locals(&place)
-                                                .into_iter()
-                                                .filter_map(|l| {
-                                                    self.local_var[l].clone().map(|v| (l, v))
-                                                })
-                                                .collect();
+                                            let locals = self.capture_place_locals(&place, &locals);
                                             FnFamilyArgsCopyTarget::Place { place, locals }
                                         };
                                         fn_family_args_captures.push(FnFamilyArgsCapture {
@@ -8071,10 +8113,13 @@ impl<'a> Lowering<'a> {
                             arg_vars.push(var);
                             pair_lens.push(None);
                         }
-                        if let Some(dest) = dest_local
-                            && is_fn_family_args
+                        if !fn_family_args_captures.is_empty()
+                            && let Some(prov) = dest_local
+                                .and_then(|dest| self.gc_mut_ref_tuple_fields.get_mut(dest))
+                                .and_then(Option::as_mut)
                         {
-                            self.fn_family_args_captures[dest] = Some(fn_family_args_captures);
+                            prov.copy_outs =
+                                FnFamilyArgsCopyOuts::Built(fn_family_args_captures.into());
                         }
                         if pair_lens.iter().any(Option::is_some)
                             && aggregate_ctor_name(&kind) == "Array"

@@ -2564,9 +2564,20 @@ impl<'a> Lowering<'a> {
                 _ => None,
             }
         };
+        // The words a store through each argument replaces.
+        let referent_of = |this: &Self, index: usize| {
+            arg_locals
+                .get(index)
+                .copied()
+                .flatten()
+                .and_then(|local| this.borrow_referents.get(local).cloned().flatten())
+                .unwrap_or(BorrowReferent::SelfWord)
+        };
         match leaf {
             Some("replace") if args.len() == 2 => {
-                let Some(slot) = self.mem_slot(arg_locals.first().copied().flatten()) else {
+                let Some(slot) =
+                    self.exchange_slot(mir_bb, arg_locals.first().copied().flatten())?
+                else {
                     return Ok(false);
                 };
                 let address = arg_address(self, 0);
@@ -2611,14 +2622,19 @@ impl<'a> Lowering<'a> {
                 } else {
                     let old = self.read_mem_slot(mir_bb, &slot)?;
                     self.write_mem_slot(mir_bb, slot, args[1].clone())?;
+                    self.refresh_borrow_words(&referent_of(self, 0), &args[1]);
                     self.local_var[dest_local] = Some(LocalValue::One(old));
                 }
             }
             Some("swap") if args.len() == 2 => {
-                let Some(slot0) = self.mem_slot(arg_locals.first().copied().flatten()) else {
+                let Some(slot0) =
+                    self.exchange_slot(mir_bb, arg_locals.first().copied().flatten())?
+                else {
                     return Ok(false);
                 };
-                let Some(slot1) = self.mem_slot(arg_locals.get(1).copied().flatten()) else {
+                let Some(slot1) =
+                    self.exchange_slot(mir_bb, arg_locals.get(1).copied().flatten())?
+                else {
                     return Ok(false);
                 };
                 let address0 = arg_address(self, 0);
@@ -2645,8 +2661,10 @@ impl<'a> Lowering<'a> {
                 } else {
                     let old0 = self.read_mem_slot(mir_bb, &slot0)?;
                     let old1 = self.read_mem_slot(mir_bb, &slot1)?;
-                    self.write_mem_slot(mir_bb, slot0, old1)?;
-                    self.write_mem_slot(mir_bb, slot1, old0)?;
+                    self.write_mem_slot(mir_bb, slot0, old1.clone())?;
+                    self.write_mem_slot(mir_bb, slot1, old0.clone())?;
+                    self.refresh_borrow_words(&referent_of(self, 0), &old1);
+                    self.refresh_borrow_words(&referent_of(self, 1), &old0);
                 }
                 let bb_id = self.emit_bb(mir_bb);
                 self.local_var[dest_local] = Some(LocalValue::One(self.emit_unit(bb_id)));
@@ -2703,7 +2721,9 @@ impl<'a> Lowering<'a> {
                     };
                     self.local_var[dest_local] = Some(LocalValue::One(taken));
                 } else {
-                    let Some(slot) = self.mem_slot(arg_locals.first().copied().flatten()) else {
+                    let Some(slot) =
+                        self.exchange_slot(mir_bb, arg_locals.first().copied().flatten())?
+                    else {
                         return Ok(false);
                     };
                     let address = arg_address(self, 0);
@@ -2771,7 +2791,9 @@ impl<'a> Lowering<'a> {
                             // `build_rvalue` emits for a fieldless Adt None.
                             // A scalar `zero_for_mem_slot` would store
                             // integer 0 into a pointer niche.
-                            let MemSlot::Place(place) = &slot else {
+                            let (MemSlot::Place(place) | MemSlot::CapturedPlace { place, .. }) =
+                                &slot
+                            else {
                                 return Ok(false);
                             };
                             let Some(fresh) = self.emit_option_none(mir_bb, &place.ty)? else {
@@ -2785,7 +2807,8 @@ impl<'a> Lowering<'a> {
                             zero
                         };
                         let old = self.read_mem_slot(mir_bb, &slot)?;
-                        self.write_mem_slot(mir_bb, slot, fresh)?;
+                        self.write_mem_slot(mir_bb, slot, fresh.clone())?;
+                        self.refresh_borrow_words(&referent_of(self, 0), &fresh);
                         self.local_var[dest_local] = Some(LocalValue::One(old));
                     }
                 }
@@ -3054,6 +3077,64 @@ impl<'a> Lowering<'a> {
             return Some(MemSlot::Index(local));
         }
         None
+    }
+
+    /// The slot `mem::replace` / `swap` / `take` exchanges through `local`.
+    /// A `&mut` GC local names the place it borrows on every path that
+    /// reaches the call.
+    fn exchange_slot(
+        &self,
+        mir_bb: usize,
+        local: Option<usize>,
+    ) -> Result<Option<MemSlot>, LowerError> {
+        let Some(borrow) = local.filter(|local| {
+            self.gc_mut_ref_locals.contains(*local) && !self.is_field_interior_local(*local)
+        }) else {
+            return Ok(self.mem_slot(local));
+        };
+        match self.borrow_referents.get(borrow).and_then(Option::as_ref) {
+            Some(BorrowReferent::Conflict) => Err(merged_borrow_error(mir_bb, borrow)),
+            Some(BorrowReferent::Place { place, locals }) => {
+                if locals.is_empty() {
+                    return Ok(Some(MemSlot::Place(place.clone())));
+                }
+                // `*p` is exchanged as one raw word or field by field at the
+                // address `p` holds here.
+                if self
+                    .bare_deref_place(&MemSlot::Place(place.clone()))
+                    .is_some()
+                {
+                    let pointer_is_current = locals.iter().all(|(local, captured)| {
+                        self.local_var
+                            .get(*local)
+                            .and_then(Option::as_ref)
+                            .is_some_and(|live| live.same_words(captured))
+                    });
+                    if !pointer_is_current {
+                        return Err(LowerError::Unsupported(format!(
+                            "bb{mir_bb}: exchange through local {borrow} whose pointer was reassigned after the borrow"
+                        )));
+                    }
+                    return Ok(Some(MemSlot::Place(place.clone())));
+                }
+                Ok(Some(MemSlot::CapturedPlace {
+                    place: place.clone(),
+                    locals: locals.clone(),
+                }))
+            }
+            // One assignment: `atomic_ref_place` names the cell.
+            Some(BorrowReferent::Cell) if self.reassigned_locals.contains(borrow) => Ok(self
+                .body
+                .locals
+                .locals
+                .get(borrow)
+                .and_then(|decl| self.gc_mut_ref_cell_root_of_ty(&decl.ty))
+                .map(|root| MemSlot::Cell {
+                    local: borrow,
+                    root,
+                })),
+            _ => Ok(self.mem_slot(local)),
+        }
     }
 
     /// `&mut *borrow` where `borrow` is itself `&mut place` is that place.
@@ -4750,6 +4831,15 @@ impl<'a> Lowering<'a> {
                         "bb{mir_bb}: field-interior mem slot {local} lost its owner"
                     ))
                 }),
+            MemSlot::CapturedPlace { place, locals } => {
+                self.with_captured_locals(mir_bb, locals, |this| {
+                    this.resolve_place(mir_bb, place.clone())
+                })
+            }
+            MemSlot::Cell { local, root } => {
+                let cell = self.defined_local(mir_bb, *local)?;
+                Ok(self.emit_gc_mut_ref_field_read(mir_bb, cell, root))
+            }
         }
     }
 
@@ -4765,6 +4855,9 @@ impl<'a> Lowering<'a> {
                 match place.kind {
                     PlaceKind::Local(i) => {
                         self.local_var[i as usize] = Some(LocalValue::One(value));
+                        // The stored word of a `&mut` local borrows whatever
+                        // its source did.
+                        self.record_borrow_referent(i as usize, BorrowReferent::Conflict);
                         Ok(())
                     }
                     PlaceKind::Projection(inner, elem) => self.emit_projection_write(
@@ -4802,6 +4895,25 @@ impl<'a> Lowering<'a> {
                 }
                 Ok(())
             }
+            MemSlot::CapturedPlace { place, locals } => {
+                self.with_captured_locals(mir_bb, &locals, |this| {
+                    this.write_mem_slot(mir_bb, MemSlot::Place(place), value)
+                })
+            }
+            MemSlot::Cell { local, root } => {
+                let base = self.defined_local(mir_bb, local)?;
+                let bb_id = self.emit_bb(mir_bb);
+                self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                    result: None,
+                    kind: OpKind::FieldWrite {
+                        base,
+                        field: FieldDescriptor::new("value", Some(root)),
+                        value: LinkArg::Value(value),
+                        ty: ValueType::Ref(None),
+                    },
+                });
+                Ok(())
+            }
         }
     }
 
@@ -4813,7 +4925,11 @@ impl<'a> Lowering<'a> {
         slot: &MemSlot,
     ) -> Option<Variable> {
         let vt = match slot {
-            MemSlot::Place(place) => self.value_type_of(&place.ty),
+            MemSlot::Place(place) | MemSlot::CapturedPlace { place, .. } => {
+                self.value_type_of(&place.ty)
+            }
+            // The cell holds a GC reference, which has no literal default.
+            MemSlot::Cell { .. } => return None,
             MemSlot::Index(local) => self.index_elem_alias.get(local)?.item_ty.clone(),
             MemSlot::FieldInterior(local) => {
                 self.value_type_of(&self.field_interior_place(*local)?.ty)

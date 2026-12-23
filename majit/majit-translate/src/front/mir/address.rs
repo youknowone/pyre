@@ -1525,7 +1525,10 @@ impl<'a> Lowering<'a> {
         if !self.gc_mut_ref_params.contains(&local) {
             return None;
         }
-        let ty = &self.body.locals.locals.get(local)?.ty;
+        self.gc_mut_ref_cell_root_of_ty(&self.body.locals.locals.get(local)?.ty)
+    }
+
+    pub(in crate::front::mir) fn gc_mut_ref_cell_root_of_ty(&self, ty: &TyRef) -> Option<String> {
         tyref_gc_mut_ref_cell_root(
             ty,
             self.llbc,
@@ -2340,7 +2343,10 @@ impl<'a> Lowering<'a> {
                     return Ok(GcMutRefArg::CellParam(cell));
                 }
                 if self.mut_ref_cell_root(&followed.ty).is_some() {
-                    return Ok(GcMutRefArg::Place(followed));
+                    return Ok(GcMutRefArg::Place {
+                        place: followed,
+                        locals: Vec::new(),
+                    });
                 }
                 return Err(gc_mut_ref_not_whole_local());
             }
@@ -2370,88 +2376,401 @@ impl<'a> Lowering<'a> {
             .is_some()
                 || self.mut_ref_cell_root(&followed.ty).is_some()
             {
-                return Ok(GcMutRefArg::Place(followed));
+                return Ok(GcMutRefArg::Place {
+                    place: followed,
+                    locals: Vec::new(),
+                });
             }
         }
         Err(gc_mut_ref_not_whole_local())
     }
 
-    /// Last `r = &mut place` in this block before the Args tuple is
-    /// assigned. `classify_gc_mut_ref_arg` follows `atomic_ref_place` to
-    /// that place (`WholeLocal(a)` for `r = &mut a; args = (move r,)`); a
-    /// multi-assigned borrow temp is not recorded there
-    /// (`records_atomic_ref_place` `!multi`). Construction still sees the
-    /// referent that was live when `TupleRepr.newtuple` ran.
-    fn last_borrow_referent_before_assign(
-        &self,
-        mir_bb: usize,
-        dest: usize,
-        local: usize,
-    ) -> Option<Place> {
-        let block = self.body.body().get(mir_bb)?;
-        let mut last = None;
-        for stmt in &block.statements {
-            let Ok(StmtKind::Assign(d, rvalue)) = stmt.stmt_kind_ref() else {
-                continue;
-            };
-            let PlaceKind::Local(idx) = d.kind else {
-                continue;
-            };
-            let idx = idx as usize;
-            if idx == dest {
-                break;
+    /// What `local` borrows at this point, for a source the caller copies or
+    /// reborrows. The word of an unreassigned cell local is that cell.
+    fn borrow_referent_of_local(&self, local: usize) -> BorrowReferent {
+        match self.borrow_referents.get(local).and_then(Option::as_ref) {
+            Some(BorrowReferent::SelfWord) | None => {
+                if self.gc_mut_ref_params.contains(&local)
+                    && !self.reassigned_locals.contains(local)
+                {
+                    BorrowReferent::Cell
+                } else {
+                    BorrowReferent::SelfWord
+                }
             }
-            if idx == local {
-                last = borrowed_place_referent(rvalue);
-            }
+            Some(referent) => referent.clone(),
         }
-        last
     }
 
-    /// Follow a `WholeLocal` Args item through the borrow temp's
-    /// construction-time referent, the same hop `classify_gc_mut_ref_arg`
-    /// takes through `atomic_ref_place`. A multi-assigned borrow with no
-    /// `&mut` referent assignment in the construction block is declined
-    /// because its referent is unknown.
-    pub(in crate::front::mir) fn follow_fn_family_args_wrap_class(
+    /// The referent `dest = rvalue` gives a `&mut` GC local.
+    pub(in crate::front::mir) fn borrow_referent_of_rvalue(
+        &self,
+        dest: usize,
+        rvalue: &Rvalue,
+    ) -> BorrowReferent {
+        // A copy and a reborrow alias the same place
+        // (`InteriorPtrRepr` / `PtrRepr`: the reborrow is that pointer).
+        if let Some(source) =
+            whole_local_copy_source(rvalue).or_else(|| atomic_pure_reborrow_source(rvalue))
+            && self.gc_mut_ref_locals.contains(source)
+        {
+            return self.borrow_referent_of_local(source);
+        }
+        let Some(borrowed) = borrowed_place_referent(rvalue) else {
+            return BorrowReferent::SelfWord;
+        };
+        if let Rvalue::Ref { kind, .. } = rvalue
+            && borrow_kind_is_exclusive(kind)
+            && self.reborrow_cell_param(&borrowed).is_some()
+        {
+            return BorrowReferent::Cell;
+        }
+        let place = self.concrete_borrow_place(borrowed);
+        let names_cell = match &place.kind {
+            PlaceKind::Local(local) => self.gc_mut_ref_params.contains(&(*local as usize)),
+            _ => self.deref_cell_param_local(&place).is_some(),
+        };
+        if names_cell {
+            // The cell is another local's word. `atomic_ref_place` still
+            // names that local for a borrow with one assignment.
+            return if self.reassigned_locals.contains(dest) {
+                BorrowReferent::Conflict
+            } else {
+                BorrowReferent::SelfWord
+            };
+        }
+        if let PlaceKind::Local(_) = place.kind {
+            return BorrowReferent::Place {
+                place,
+                locals: Vec::new(),
+            };
+        }
+        // The payload word of a niche `Option` is the local itself.
+        if let Some(owner) = self.niche_option_some_payload_owner(&place) {
+            return self.whole_local_referent(owner);
+        }
+        if let Some(source) = deref_of_local(&place)
+            && self.gc_mut_ref_locals.contains(source)
+        {
+            return self.borrow_referent_of_local(source);
+        }
+        if self.mut_ref_cell_root(&place.ty).is_none() {
+            return BorrowReferent::SelfWord;
+        }
+        let mut locals: Vec<(usize, LocalValue)> = Vec::new();
+        for local in place_read_locals(&place) {
+            if !self.borrow_captures_local(&place, local)
+                || locals.iter().any(|(captured, _)| *captured == local)
+            {
+                continue;
+            }
+            let Some(value) = self.local_var.get(local).cloned().flatten() else {
+                return BorrowReferent::Conflict;
+            };
+            locals.push((local, value));
+        }
+        BorrowReferent::Place { place, locals }
+    }
+
+    /// Record what `dest` borrows from here on. The fallback lowering has no
+    /// block state, so there a second, different referent is `Conflict` for
+    /// good.
+    pub(in crate::front::mir) fn record_borrow_referent(
+        &mut self,
+        dest: usize,
+        referent: BorrowReferent,
+    ) {
+        if !self.gc_mut_ref_locals.contains(dest) {
+            return;
+        }
+        let Some(slot) = self.borrow_referents.get_mut(dest) else {
+            return;
+        };
+        let referent = match slot.take() {
+            Some(current) if !self.in_framestate && !current.same(&referent) => {
+                BorrowReferent::Conflict
+            }
+            _ => referent,
+        };
+        *slot = Some(referent);
+    }
+
+    fn whole_local_referent(&self, local: usize) -> BorrowReferent {
+        BorrowReferent::Place {
+            place: Place {
+                kind: PlaceKind::Local(local as u64),
+                ty: clone_tyref(&self.body.locals.locals[local].ty),
+            },
+            locals: Vec::new(),
+        }
+    }
+
+    /// `value` was stored to the place `referent` names. Every `&mut` GC
+    /// local that borrows the place holds its word, so each one now holds
+    /// `value` (`r = &mut a; f(&mut *r); *r`).
+    pub(in crate::front::mir) fn refresh_borrow_words(
+        &mut self,
+        referent: &BorrowReferent,
+        value: &Variable,
+    ) {
+        if !matches!(referent, BorrowReferent::Place { .. }) {
+            return;
+        }
+        for (local, borrowed) in self.borrow_referents.iter().enumerate() {
+            if borrowed.as_ref().is_some_and(|b| b.same(referent))
+                && let Some(LocalValue::One(word)) = self.local_var[local].as_mut()
+            {
+                *word = value.clone();
+            }
+        }
+    }
+
+    /// `Conflict` for every `&mut` GC local whose assignments do not all
+    /// borrow the same place. The fallback lowering walks each block once
+    /// and never sees a back edge's referent, so it decides this up front.
+    pub(in crate::front::mir) fn seed_conflicting_borrow_referents(&mut self) {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Source {
+            Word,
+            Cell,
+            Whole(usize),
+            Alias(usize),
+            Other,
+        }
+        let n_locals = self.borrow_referents.len();
+        let ambiguous: Vec<usize> = self
+            .gc_mut_ref_locals
+            .iter()
+            .filter(|local| *local < n_locals && self.reassigned_locals.contains(*local))
+            .collect();
+        if ambiguous.is_empty() {
+            return;
+        }
+        let mut sources: Vec<Vec<Source>> = vec![Vec::new(); n_locals];
+        for param in 1..=(self.body.locals.arg_count as usize) {
+            if self.gc_mut_ref_locals.contains(param) {
+                sources[param].push(if self.gc_mut_ref_params.contains(&param) {
+                    Source::Cell
+                } else {
+                    Source::Word
+                });
+            }
+        }
+        for block in self.body.body() {
+            for stmt in &block.statements {
+                let Ok(StmtKind::Assign(dest, rvalue)) = stmt.stmt_kind_ref() else {
+                    continue;
+                };
+                let PlaceKind::Local(dest) = dest.kind else {
+                    continue;
+                };
+                let dest = dest as usize;
+                if !self.gc_mut_ref_locals.contains(dest) {
+                    continue;
+                }
+                let alias = whole_local_copy_source(rvalue)
+                    .or_else(|| atomic_pure_reborrow_source(rvalue))
+                    .filter(|source| self.gc_mut_ref_locals.contains(*source));
+                sources[dest].push(match (alias, borrowed_place_referent(rvalue)) {
+                    (Some(alias), _) => Source::Alias(alias),
+                    (None, None) => Source::Word,
+                    (None, Some(place)) => {
+                        match (self.niche_option_some_payload_owner(&place), &place.kind) {
+                            (Some(owner), _) => Source::Whole(owner),
+                            (None, PlaceKind::Local(local))
+                                if !self.gc_mut_ref_params.contains(&(*local as usize)) =>
+                            {
+                                Source::Whole(*local as usize)
+                            }
+                            _ => Source::Other,
+                        }
+                    }
+                });
+            }
+            if let Ok(TermKind::Call { call, .. }) = block.term_ref(self.llbc)
+                && let PlaceKind::Local(dest) = call.dest.kind
+                && self.gc_mut_ref_locals.contains(dest as usize)
+            {
+                sources[dest as usize].push(Source::Word);
+            }
+        }
+        // Follow single-definition aliases to what they borrow.
+        let resolve = |mut source: Source| {
+            for _ in 0..8 {
+                let Source::Alias(local) = source else {
+                    return source;
+                };
+                let [only] = sources[local].as_slice() else {
+                    return Source::Other;
+                };
+                source = *only;
+            }
+            Source::Other
+        };
+        let conflicts: Vec<usize> = ambiguous
+            .into_iter()
+            .filter(|local| {
+                let mut found = sources[*local]
+                    .iter()
+                    .filter(|source| **source != Source::Alias(*local))
+                    .map(|source| resolve(*source));
+                let Some(first) = found.next() else {
+                    return false;
+                };
+                first == Source::Other || !found.all(|source| source == first)
+            })
+            .collect();
+        for local in conflicts {
+            self.borrow_referents[local] = Some(BorrowReferent::Conflict);
+        }
+    }
+
+    /// [`Self::classify_gc_mut_ref_arg`] of the place the argument local
+    /// borrows on every path that reaches this call.
+    fn classify_borrowed_gc_mut_ref_arg(
         &self,
         mir_bb: usize,
-        dest: usize,
-        class: GcMutRefArg,
+        arg_local: Option<usize>,
+        operand: Option<&Operand>,
     ) -> Result<GcMutRefArg, LowerError> {
-        let GcMutRefArg::WholeLocal(local) = class else {
-            return Ok(class);
+        let Some(local) = arg_local.filter(|local| self.gc_mut_ref_locals.contains(*local)) else {
+            return self.classify_gc_mut_ref_arg(arg_local, operand);
         };
-        let Some(place) = self.last_borrow_referent_before_assign(mir_bb, dest, local) else {
-            let is_multi_assigned_borrow = self.multi_assigned_locals.contains(&local)
-                && self
-                    .body
-                    .locals
-                    .locals
-                    .get(local)
-                    .is_some_and(|l| tyref_is_mut_ref(&l.ty, self.llbc));
-            if is_multi_assigned_borrow {
-                return Err(LowerError::Unsupported(format!(
-                    "bb{mir_bb}: Fn-family Args item local {local} is a multi-assigned borrow with no referent in the construction block"
-                )));
+        // `atomic_ref_place` and `gc_mut_ref_params` describe a reassigned
+        // local's other assignments too.
+        let reassigned = self.reassigned_locals.contains(local);
+        let class = match self.borrow_referents.get(local).and_then(Option::as_ref) {
+            Some(BorrowReferent::Conflict) => Err(merged_borrow_error(mir_bb, local)),
+            Some(BorrowReferent::Place { place, locals }) => Ok(match place.kind {
+                PlaceKind::Local(slot) => GcMutRefArg::WholeLocal(slot as usize),
+                _ => GcMutRefArg::Place {
+                    place: place.clone(),
+                    locals: locals.clone(),
+                },
+            }),
+            Some(BorrowReferent::Cell) if reassigned => Ok(GcMutRefArg::CellParam(local)),
+            Some(BorrowReferent::SelfWord) | None if reassigned => self
+                .gc_mut_ref_arg_from_local_ty(local)
+                .ok_or_else(gc_mut_ref_not_whole_local),
+            _ => self.classify_gc_mut_ref_arg(arg_local, operand),
+        }?;
+        if self.is_field_interior_local(local) && !matches!(class, GcMutRefArg::Place { .. }) {
+            // The word is the parent pointer, not the field.
+            return Err(LowerError::Unsupported(format!(
+                "bb{mir_bb}: GC reference argument local {local} is an interior pointer with no recorded place"
+            )));
+        }
+        Ok(class)
+    }
+
+    /// The class of a GC `&mut` item when its closure Args tuple is built
+    /// (`rtuple.py` `TupleRepr.newtuple`).
+    pub(in crate::front::mir) fn classify_fn_family_args_item(
+        &self,
+        mir_bb: usize,
+        operand: &Operand,
+    ) -> Result<GcMutRefArg, LowerError> {
+        let arg_local = operand_local(Some(operand));
+        let class = self.classify_borrowed_gc_mut_ref_arg(mir_bb, arg_local, Some(operand))?;
+        // A call result says nothing about the storage it borrows, and a
+        // reassigned local does not even name one call.
+        if let GcMutRefArg::WholeLocal(local) = &class
+            && arg_local == Some(*local)
+            && self.gc_mut_ref_locals.contains(*local)
+            && self.reassigned_locals.contains(*local)
+        {
+            return Err(LowerError::Unsupported(format!(
+                "bb{mir_bb}: Fn-family Args item local {local} is a multi-assigned borrow with no known referent"
+            )));
+        }
+        Ok(class)
+    }
+
+    /// The value a store to `place` resolves `local` with has to be the one
+    /// it held at the borrow. The storage a place starts in cannot be
+    /// replaced while it is borrowed; a pointer it goes through and an index
+    /// can.
+    fn borrow_captures_local(&self, place: &Place, local: usize) -> bool {
+        self.reassigned_locals.contains(local)
+            && (place_root_is_dereferenced(place) || place_root_local(place) != Some(local))
+    }
+
+    /// Every local `place` reads, with the value it held at the borrow
+    /// (`at_borrow`) or holds here. The call that copies the cell out may be
+    /// in a block none of them reaches.
+    pub(in crate::front::mir) fn capture_place_locals(
+        &self,
+        place: &Place,
+        at_borrow: &[(usize, LocalValue)],
+    ) -> Vec<(usize, LocalValue)> {
+        let mut captured: Vec<(usize, LocalValue)> = Vec::new();
+        for local in place_read_locals(place) {
+            if captured.iter().any(|(seen, _)| *seen == local) {
+                continue;
             }
-            return Ok(GcMutRefArg::WholeLocal(local));
-        };
-        let followed = self.concrete_borrow_place(place);
-        if let PlaceKind::Local(slot) = &followed.kind {
-            let slot = *slot as usize;
-            if self.gc_mut_ref_params.contains(&slot) {
-                return Ok(GcMutRefArg::CellParam(slot));
+            let value = at_borrow
+                .iter()
+                .find(|(borrowed, _)| *borrowed == local)
+                .map(|(_, value)| value.clone())
+                .or_else(|| self.local_var.get(local).cloned().flatten());
+            if let Some(value) = value {
+                captured.push((local, value));
             }
-            return Ok(GcMutRefArg::WholeLocal(slot));
         }
-        if let Some(cell) = self.deref_cell_param_local(&followed) {
-            return Ok(GcMutRefArg::CellParam(cell));
+        captured
+    }
+
+    /// Run `f` with `locals` bound to the values captured at a borrow
+    /// (`rtuple.py` `TupleRepr.newtuple` for an Args tuple). `finish`
+    /// threads those Variables to this block (`ssa.py` `SSA_to_SSI`).
+    pub(in crate::front::mir) fn with_captured_locals<T>(
+        &mut self,
+        mir_bb: usize,
+        locals: &[(usize, LocalValue)],
+        f: impl FnOnce(&mut Self) -> Result<T, LowerError>,
+    ) -> Result<T, LowerError> {
+        if locals.is_empty() {
+            return f(self);
         }
-        if self.mut_ref_cell_root(&followed.ty).is_some() {
-            return Ok(GcMutRefArg::Place(followed));
+        self.captured_borrow_locals_used = true;
+        let mut live: Vec<(usize, &LocalValue, Option<LocalValue>)> =
+            Vec::with_capacity(locals.len());
+        for (local, captured) in locals {
+            // `m[i][i]` names `i` twice.
+            if live.iter().any(|(seen, _, _)| seen == local) {
+                continue;
+            }
+            let value = self.local_var[*local].replace(captured.clone());
+            live.push((*local, captured, value));
         }
-        Err(gc_mut_ref_not_whole_local())
+        let result = f(self);
+        let mut lost = None;
+        for (local, captured, value) in live {
+            let unchanged = self.local_var[local]
+                .as_ref()
+                .is_some_and(|now| now.same_words(captured));
+            if !unchanged {
+                if value
+                    .as_ref()
+                    .is_some_and(|value| value.same_words(captured))
+                {
+                    // The local still holds the captured value, so the new
+                    // binding is its value too.
+                    continue;
+                }
+                if self.gc_mut_ref_locals.contains(local) {
+                    lost = Some(local);
+                }
+            }
+            self.local_var[local] = value;
+        }
+        let result = result?;
+        if let Some(local) = lost {
+            return Err(LowerError::Unsupported(format!(
+                "bb{mir_bb}: store through a borrow rebinds local {local}, which was reassigned after the borrow"
+            )));
+        }
+        Ok(result)
     }
 
     /// Whole-local wrap when the local is `&mut T` of a GC handle, or a
@@ -2486,6 +2805,10 @@ impl<'a> Lowering<'a> {
         .then_some(GcMutRefArg::WholeLocal(local))
     }
 
+    /// Wrap each GC `&mut` argument in its `MutRef` cell and return the
+    /// copy-outs. `rewrites_binding_args` says that
+    /// [`Self::rewrite_look_inside_binding_args`] replaces the arguments of
+    /// this call by their bindings.
     pub(in crate::front::mir) fn install_gc_mut_ref_call(
         &mut self,
         mir_bb: usize,
@@ -2494,6 +2817,7 @@ impl<'a> Lowering<'a> {
         arg_locals: &[Option<usize>],
         arg_operands: &[Operand],
         resolved_args: &[Variable],
+        rewrites_binding_args: bool,
     ) -> Result<Vec<GcMutRefCopy>, LowerError> {
         let plan = {
             let Some((fun_id, cells)) = sig else {
@@ -2530,11 +2854,16 @@ impl<'a> Lowering<'a> {
                     };
                     option_some_payload_local(place)
                 });
-                plan.push((
-                    *index,
-                    root.clone(),
-                    self.classify_gc_mut_ref_arg(arg_local, operand)?,
-                ));
+                // The specialised callee takes the parent pointer and stores
+                // the field itself (`InteriorPtrRepr` `rtype_setattr`). A
+                // copy-out would store the old value over it.
+                if rewrites_binding_args
+                    && arg_local.is_some_and(|local| self.is_field_interior_local(local))
+                {
+                    continue;
+                }
+                let class = self.classify_borrowed_gc_mut_ref_arg(mir_bb, arg_local, operand)?;
+                plan.push((*index, root.clone(), class));
             }
             plan
         };
@@ -2562,13 +2891,16 @@ impl<'a> Lowering<'a> {
                     };
                     replacements.push((index, current.one()?));
                 }
-                GcMutRefArg::Place(place) => {
-                    let current = self.resolve_place(mir_bb, clone_place(&place))?;
+                GcMutRefArg::Place { place, locals } => {
+                    let current = self.with_captured_locals(mir_bb, &locals, |this| {
+                        this.resolve_place(mir_bb, clone_place(&place))
+                    })?;
                     let cell = self.emit_gc_mut_ref_cell(mir_bb, &root, current);
                     copies.push(GcMutRefCopy::Place {
                         cell: cell.clone(),
                         root,
                         place,
+                        locals,
                     });
                     replacements.push((index, cell));
                 }
@@ -2598,12 +2930,8 @@ impl<'a> Lowering<'a> {
         if regular_call_is_fn_family(reg, self.llbc) {
             return true;
         }
-        operand_local(arg_operands.get(1)).is_some_and(|local| {
-            matches!(
-                fn_family_args_tuple_operands(self.body, self.llbc).get(local),
-                Some(Some(_))
-            )
-        })
+        operand_local(arg_operands.get(1))
+            .is_some_and(|local| self.fn_family_args_tuples.contains(local))
     }
 
     pub(in crate::front::mir) fn install_gc_mut_ref_fn_family_args_call(
@@ -2618,25 +2946,6 @@ impl<'a> Lowering<'a> {
             return Ok(Vec::new());
         }
         let tuple_local = operand_local(arg_operands.get(1));
-        // Trait `FnOnce`/`Fn`/`FnMut` is the LLBC calling convention.
-        // A DirectCall of the closure body (`FunctionReprBase.call` of
-        // that PBC) keeps the same Args tuple; rebuild MutRef items
-        // either way (`rtuple.py` `TupleRepr.items_r`). For non-Fn-family
-        // callees require a harvested Args tuple so ordinary 2-arg calls
-        // stay untouched; for Fn-family callees fall through so the
-        // `src_cell_mask` / fail-closed check below still governs.
-        let mut cached_tuple_def: Option<Option<FnFamilyArgsTupleDef>> = None;
-        if let CallFunc::Regular(reg) = func
-            && !regular_call_is_fn_family(reg, self.llbc)
-        {
-            let harvested = tuple_local.and_then(|local| {
-                fn_family_args_tuple_defs(self.body, self.llbc)
-                    .get(local)
-                    .cloned()
-                    .flatten()
-            });
-            cached_tuple_def = Some(harvested);
-        }
         let OpKind::Call { args, .. } = op_kind else {
             return Ok(Vec::new());
         };
@@ -2660,19 +2969,20 @@ impl<'a> Lowering<'a> {
         };
         let suffix = tyref_closure_args_tuple_suffix(tuple_ty, self.llbc);
         if suffix == src_suffix {
-            let Some(tuple_local) = tuple_local else {
-                return Ok(Vec::new());
-            };
-            let Some(captures) = self
-                .fn_family_args_captures
-                .get(tuple_local)
-                .cloned()
-                .flatten()
-            else {
-                return Ok(Vec::new());
+            let captures = match self
+                .operand_tuple_cell_provenance(&arg_operands[1])
+                .copy_outs
+            {
+                FnFamilyArgsCopyOuts::Built(captures) => captures,
+                FnFamilyArgsCopyOuts::None => return Ok(Vec::new()),
+                FnFamilyArgsCopyOuts::Conflict => {
+                    return Err(LowerError::Unsupported(format!(
+                        "bb{mir_bb}: Fn-family Args tuple merges tuples that wrap different GC &mut items"
+                    )));
+                }
             };
             let mut copies = Vec::new();
-            for capture in captures {
+            for capture in captures.iter().cloned() {
                 // Stored as a MutRef cell in `tuple_value` — read the
                 // captured cell from the tuple (`rtuple.py`
                 // `TupleRepr.getitem_internal`).
@@ -2699,30 +3009,21 @@ impl<'a> Lowering<'a> {
                     FnFamilyArgsCopyTarget::Local(local) => {
                         GcMutRefCopy::Local { cell, root, local }
                     }
-                    FnFamilyArgsCopyTarget::Place { place, locals } => {
-                        GcMutRefCopy::CapturedPlace {
-                            cell,
-                            root,
-                            place,
-                            locals,
-                        }
-                    }
+                    FnFamilyArgsCopyTarget::Place { place, locals } => GcMutRefCopy::Place {
+                        cell,
+                        root,
+                        place,
+                        locals,
+                    },
                 });
             }
             return Ok(copies);
         }
-        let Some(_tuple_def) = cached_tuple_def.unwrap_or_else(|| {
-            tuple_local.and_then(|local| {
-                fn_family_args_tuple_defs(self.body, self.llbc)
-                    .get(local)
-                    .cloned()
-                    .flatten()
-            })
-        }) else {
+        if !tuple_local.is_some_and(|local| self.fn_family_args_tuples.contains(local)) {
             return Err(LowerError::Unsupported(format!(
                 "bb{mir_bb}: Fn-family Args tuple requires Tuple{suffix} but its construction operands are unavailable (source Tuple{src_suffix})"
             )));
-        };
+        }
         Err(LowerError::Unsupported(format!(
             "bb{mir_bb}: Fn-family Args tuple Tuple{src_suffix} was not built with the closure Args cell repr Tuple{suffix}"
         )))
@@ -2784,11 +3085,9 @@ impl<'a> Lowering<'a> {
     fn copy_out_gc_mut_ref_place(
         &mut self,
         mir_bb: usize,
-        cell: &Variable,
-        root: &str,
+        loaded: Variable,
         place: &Place,
     ) -> Result<(), LowerError> {
-        let loaded = self.emit_gc_mut_ref_field_read(mir_bb, cell.clone(), root);
         // A niche `Option<Ref>` local is the payload word itself
         // (`resolve_place` reads `Some.0` as identity), so the
         // payload comes back by rebinding that local. The tagged
@@ -2830,30 +3129,29 @@ impl<'a> Lowering<'a> {
             match copy {
                 GcMutRefCopy::Local { cell, root, local } => {
                     let loaded = self.emit_gc_mut_ref_field_read(mir_bb, cell.clone(), root);
-                    self.local_var[*local] = Some(LocalValue::One(loaded));
+                    self.local_var[*local] = Some(LocalValue::One(loaded.clone()));
+                    self.refresh_borrow_words(&self.whole_local_referent(*local), &loaded);
                 }
-                GcMutRefCopy::Place { cell, root, place } => {
-                    self.copy_out_gc_mut_ref_place(mir_bb, cell, root, place)?;
-                }
-                GcMutRefCopy::CapturedPlace {
+                GcMutRefCopy::Place {
                     cell,
                     root,
                     place,
                     locals,
                 } => {
-                    // The place is resolved with the Variables its root and `Index` offset locals held when the Args tuple was
-                    // built (`rtuple.py` `TupleRepr.newtuple`); `finish` threads them (`ssa.py` `SSA_to_SSI`).
-                    let mut saved = Vec::with_capacity(locals.len());
-                    for (l, v) in locals {
-                        saved.push((*l, self.local_var[*l].clone()));
-                        self.local_var[*l] = Some(v.clone());
-                    }
-                    let result = self.copy_out_gc_mut_ref_place(mir_bb, cell, root, place);
-                    // `m[i][i]` saves `i` twice; the first save holds the live value.
-                    for (l, prev) in saved.into_iter().rev() {
-                        self.local_var[l] = prev;
-                    }
-                    result?;
+                    let loaded = self.emit_gc_mut_ref_field_read(mir_bb, cell.clone(), root);
+                    self.with_captured_locals(mir_bb, locals, |this| {
+                        this.copy_out_gc_mut_ref_place(mir_bb, loaded.clone(), place)
+                    })?;
+                    // An Args item captures more locals than its borrow does.
+                    let referent = BorrowReferent::Place {
+                        place: place.clone(),
+                        locals: locals
+                            .iter()
+                            .filter(|(local, _)| self.borrow_captures_local(place, *local))
+                            .cloned()
+                            .collect(),
+                    };
+                    self.refresh_borrow_words(&referent, &loaded);
                 }
             }
         }
@@ -3103,8 +3401,15 @@ impl<'a> Lowering<'a> {
     /// only). Look-inside (`fun_decl_is_residual` false) and inlined
     /// `mem::replace` / `swap` / `take` (`is_inlined_mem_exchange_path`)
     /// stay off this refusal (`residual_scalar_ref_callee`).
+    ///
+    /// `&mut T` / `*mut T` of a GC reference still lowers, because the
+    /// annotation of the interior merges with the other callers'
+    /// (`FunctionDesc.pycall`). Its word is the parent pointer or the field
+    /// value, never the field's address (`rptr.py` `InteriorPtrRepr`), so the
+    /// graph is noted for `look_inside_graph` to refuse. A GCREF slot is
+    /// passed as a `MutRef` cell instead ([`Self::gc_mut_ref_signature`]).
     pub(in crate::front::mir) fn refuse_residual_interior_scalar_ptr(
-        &self,
+        &mut self,
         mir_bb: usize,
         func: &CallFunc,
         arg_locals: &[Option<usize>],
@@ -3131,6 +3436,9 @@ impl<'a> Lowering<'a> {
         let inputs = subst_inputs
             .as_deref()
             .unwrap_or(fd.signature.inputs.as_slice());
+        // The view is lowered as the field value itself, not as a call.
+        let atomic_view = self.is_atomic_from_ptr_identity(reg);
+        let mut gc_field_address_escapes = false;
         for (index, declared) in inputs.iter().enumerate() {
             let Some(local) = arg_locals.get(index).copied().flatten() else {
                 continue;
@@ -3147,8 +3455,37 @@ impl<'a> Lowering<'a> {
                     "bb{mir_bb}: residual scalar pointer of an interior (direct_fieldptr unsupported by jtransform)"
                 )));
             }
+            if !atomic_view
+                && tyref_gcref_slot_cell_root(declared, self.llbc).is_none()
+                && self.tyref_is_mut_pointer_to_gc_reference(declared)
+            {
+                gc_field_address_escapes = true;
+            }
+        }
+        if gc_field_address_escapes
+            && !self
+                .graph
+                .notes
+                .iter()
+                .any(|note| note == crate::decline::ESCAPING_GC_FIELD_ADDRESS)
+        {
+            self.graph
+                .notes
+                .push(crate::decline::ESCAPING_GC_FIELD_ADDRESS.to_string());
         }
         Ok(())
+    }
+
+    /// `&mut T` / `*mut T` whose `T` is a GC reference.
+    fn tyref_is_mut_pointer_to_gc_reference(&self, ty: &TyRef) -> bool {
+        tyref_mut_ref_pointee(ty, self.llbc)
+            .or_else(|| {
+                raw_ptr_kind_is_mut(ty, self.llbc)
+                    .then(|| tyref_peel_one_raw_ptr_node(ty, self.llbc))
+                    .flatten()
+                    .map(|node| TyRef::Other(node.clone().into()))
+            })
+            .is_some_and(|pointee| self.mut_ref_cell_root(&pointee).is_some())
     }
 
     /// Kind `'r'`: `lltype.GCREF` / `Ptr(GcStruct)`, or a niche
@@ -8404,6 +8741,13 @@ pub(in crate::front::mir) fn places_alias(a: &Place, b: &Place) -> bool {
         (PlaceKind::Global { id: left, .. }, PlaceKind::Global { id: right, .. }) => left == right,
         _ => false,
     }
+}
+
+/// A store through `local` has no single place to go to.
+pub(in crate::front::mir) fn merged_borrow_error(mir_bb: usize, local: usize) -> LowerError {
+    LowerError::Unsupported(format!(
+        "bb{mir_bb}: GC reference argument local {local} merges borrows of different places"
+    ))
 }
 
 /// `inner` is `outer` plus at least one field or index.
