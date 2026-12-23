@@ -2774,7 +2774,9 @@ fn tyref_is_copy(
 ///
 /// `ResultConversion::RtypedInstance` copies such a record's fields into a
 /// GC shell. The containers with a conversion of their own (`String`,
-/// `Vec`, `Wtf8Buf`) are not records and do not count.
+/// `Vec`, `Wtf8Buf`) are not records and do not count. Nor does a
+/// `FrameBox`: `ResultConversion::FrameInstance` releases the handle and
+/// hands back the frame it owned, and no shell takes one as a payload.
 #[cfg(feature = "mir-frontend")]
 fn output_record_runs_drop(
     value: Option<&serde_json::Value>,
@@ -2787,7 +2789,8 @@ fn output_record_runs_drop(
     };
     let parts = match ty_shape_from_json(Some(value), llbc, depth) {
         shape if codewriter::fnaddr_publication::is_record_adt(&shape) => {
-            return user_drops.may_run(value);
+            return !codewriter::fnaddr_publication::is_frame_box_adt(&shape)
+                && user_drops.may_run(value);
         }
         pipeline::TyShape::Tuple { .. } => value
             .get("Tuple")
@@ -5275,7 +5278,8 @@ mod fnaddr_copy_tests {
                             json!({"Struct": [field(adt(1, json!([])))]})
                         ),
                         decl(3, &["alloc", "string", "String"], json!({"Struct": []})),
-                        decl(4, &["pyre_interpreter", "error", "PyError"], json!({"Struct": []}))
+                        decl(4, &["pyre_interpreter", "error", "PyError"], json!({"Struct": []})),
+                        decl(5, &["pyre_interpreter", "pyframe", "FrameBox"], json!({"Struct": []}))
                     ],
                     "trait_decls": [{
                         "def_id": 0,
@@ -5301,6 +5305,69 @@ mod fnaddr_copy_tests {
             !output_runs_drop(Some(3), 3),
             "an owned string has a conversion of its own"
         );
+        assert!(
+            !output_runs_drop(Some(5), 5),
+            "a frame handle has a conversion of its own"
+        );
+    }
+
+    /// `graphanalyze.py` `DependencyTracker`: two types that hold each other
+    /// get one answer, whichever is asked first. `Node` holds an `Edge` list
+    /// and the only destructor; `Edge` holds a `Node` list.
+    #[test]
+    fn types_of_a_cycle_share_the_drop_answer() {
+        let adt = |id: u64, types: serde_json::Value| json!({"Adt": {"id": id, "generics": {"types": types}, "builtin": null}});
+        let node = json!({"Value": [11, adt(1, json!([]))]});
+        let edge = json!({"Value": [12, adt(2, json!([]))]});
+        let decl = |id: u64, name: &str, kind: serde_json::Value| {
+            json!({
+                "def_id": id,
+                "item_meta": item_meta(&["example_runtime", name]),
+                "kind": kind,
+                "ptr_metadata": "None"
+            })
+        };
+        let field = |ty: serde_json::Value| {
+            json!({
+                "span": null,
+                "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
+                "name": "field",
+                "ty": ty
+            })
+        };
+        let bytes = serde_json::to_vec(&json!({
+            "charon_version": "test",
+            "has_errors": false,
+            "translated": {
+                "crate_name": "example_runtime",
+                "fun_decls": [],
+                "type_decls": [
+                    decl(0, "List", json!("Opaque")),
+                    decl(1, "Node", json!({"Struct": [
+                        field(adt(0, json!([edge]))),
+                        field(adt(3, json!([])))
+                    ]})),
+                    decl(2, "Edge", json!({"Struct": [field(adt(0, json!([node])))]})),
+                    decl(3, "Leaf", json!({"Struct": []})),
+                ],
+                "trait_decls": [{
+                    "def_id": 0,
+                    "item_meta": item_meta(&["core", "ops", "drop", "Drop"])
+                }],
+                "trait_impls": [{
+                    "impl_trait": {
+                        "id": 0,
+                        "generics": {"types": [{"Value": [13, adt(3, json!([]))]}]}
+                    }
+                }]
+            }
+        }))
+        .unwrap();
+        let llbc = majit_charon_reader::Llbc::from_slice(&bytes).unwrap();
+        for order in [[&node, &edge], [&edge, &node]] {
+            let mut query = memory::gctransform::liveness::UserDropQuery::new(&llbc);
+            assert_eq!(order.map(|ty| query.may_run(ty)), [true, true]);
+        }
     }
 
     #[test]

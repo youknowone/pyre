@@ -2290,6 +2290,18 @@ impl FrameBox {
         ptr
     }
 
+    /// The frame itself, which is what a handle lowers to: an instance is
+    /// its pointer (`rclass.py` `InstanceRepr`), whoever owns it. An owned
+    /// frame is released as by [`Self::into_raw`]; a [`Self::non_owning`]
+    /// one stays with its owner.
+    pub fn into_instance(self) -> *mut PyFrame {
+        if self.borrowed {
+            self.frame_ptr()
+        } else {
+            self.into_raw()
+        }
+    }
+
     /// Extra translated livevar on an already-owned GC frame.
     ///
     /// Portal and bridge tracing pin the interpreter's live virtualizable
@@ -8802,6 +8814,7 @@ x = 7
             assert_eq!(borrowed.last_instr, 42);
             drop(borrowed);
         }
+        assert_eq!(super::FrameBox::non_owning(ptr).into_instance(), ptr);
         assert_eq!(owned.last_instr, 42);
         owned.last_instr = 7;
         assert_eq!(owned.last_instr, 7);
