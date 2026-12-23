@@ -3646,18 +3646,6 @@ pub unsafe fn w_set_discard_checked(
     w_set_discard_key_checked(crate::gc_roots::shadow_stack_get(obj_slot), key, hash)
 }
 
-/// True when `obj` is still on `EmptySetStrategy` (`set.strategy.kind == Empty`).
-///
-/// Reads `strategy.kind` directly without taking `w_set_lock` (the twin of
-/// `listobject::w_list_uses_empty_storage`), so `set.__init__` can skip
-/// `w_set_clear` on a fresh `w_set_new()` instance.
-///
-/// # Safety
-/// `obj` must point to a valid `W_SetObject`.
-pub unsafe fn w_set_uses_empty_storage(obj: PyObjectRef) -> bool {
-    (*(obj as *const W_SetObject)).strategy.kind == SetStrategyKind::Empty
-}
-
 /// Remove every element.
 ///
 /// `setobject.py W_BaseSetObject.clear` → `AbstractUnwrappedSetStrategy.clear`
