@@ -6303,7 +6303,8 @@ impl<'a> Lowering<'a> {
         else {
             return false;
         };
-        let Some((fn_id, _)) = crate::front::clause_spec::trait_impl_method(payload, self.llbc)
+        let Some((fn_id, _)) =
+            crate::front::clause_spec::trait_impl_method(payload, Some(&reg.generics), self.llbc)
         else {
             return false;
         };
@@ -10299,11 +10300,14 @@ impl<'a> Lowering<'a> {
     ) -> Option<Vec<String>> {
         let fn_id = match &reg.kind {
             CallKind::Fun(FunId::Regular { id }) => *id,
-            CallKind::Trait(v) => crate::front::clause_spec::trait_impl_method(v, self.llbc)
-                .map(|(id, _)| id)
-                .or_else(|| {
-                    trait_method_on_known_receiver(first_arg_ty, v, self.llbc).map(|(id, _, _)| id)
-                })?,
+            CallKind::Trait(v) => {
+                crate::front::clause_spec::trait_impl_method(v, Some(&reg.generics), self.llbc)
+                    .map(|(id, _)| id)
+                    .or_else(|| {
+                        trait_method_on_known_receiver(first_arg_ty, v, self.llbc)
+                            .map(|(id, _, _)| id)
+                    })?
+            }
             _ => return None,
         };
         let fd = self.llbc.fn_by_id(fn_id)?;

@@ -28,7 +28,8 @@ pub struct IdentityKey(pub PyObjectRef);
 impl std::hash::Hash for IdentityKey {
     #[inline]
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        crate::gc_hook::gc_identityhash(self.0 as usize).hash(state);
+        // rclass.ll_inst_hash: lltype.identityhash is a Signed word.
+        state.write_i64(crate::gc_hook::gc_identityhash(self.0 as usize) as i64);
     }
 }
 

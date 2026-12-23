@@ -16464,12 +16464,12 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
             kw.dict_op,
             pyre_object::get_instantiate(&pyre_object::pyobject::DICT_TYPE),
         )?;
-        let strategy = crate::state::opimpl_getfield_gc_i(
+        let strategy_const = ctx.trace_ctx.const_ref(kw.strategy as *const _ as i64);
+        let strategy = crate::state::opimpl_getfield_gc_r(
             ctx.trace_ctx,
             kw.dict_op,
-            crate::descr::dict_strategy_word_descr(),
+            crate::descr::dict_dstrategy_descr(),
         );
-        let strategy_const = ctx.trace_ctx.const_int(kw.strategy as *const _ as i64);
         walker_emit_guard_with_snapshot(
             ctx,
             op.pc,

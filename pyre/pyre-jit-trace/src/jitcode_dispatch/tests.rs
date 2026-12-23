@@ -1619,6 +1619,48 @@ fn operator_tail_known_class_result_records_no_guard_class() {
     );
 }
 
+/// `generate_guard` returns before recording when the box is a `Const`.
+#[test]
+fn guard_class_on_a_constant_records_nothing() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    let mut tc = fresh_trace_ctx();
+    let value = pyre_object::w_int_new(7);
+    let boxed = tc.const_ref(value as i64);
+    let ops_before = tc.num_ops();
+    let session = std::cell::RefCell::new(WalkSession::default());
+    let mut wc = WalkContext {
+        frame_state: WalkFrameState::new(WalkFrameStateData::default()),
+        inline_callee_consts: None,
+        fbw_mode: test_fbw_mode(),
+        session: &session,
+        registers_r: &RegisterBank::default(),
+        registers_i: &RegisterBank::default(),
+        registers_f: &RegisterBank::default(),
+        concrete_registers_i: &mut [],
+        descr_refs: &[],
+        raw_descrs: RawDescrPool::Global,
+        is_authoritative_executor: false,
+        trace_ctx: &mut tc,
+        is_top_level: true,
+        sub_jitcode_lookup: &no_sub_jitcodes,
+        entry_py_pc: EntryPyPc::Py(0),
+        outer_resume_marker_jit_pc: None,
+        outer_jitcode_index: 0,
+        pending_guard_snapshot_error: None,
+        live_before_jit_pc: usize::MAX,
+        live_after_jit_pc: usize::MAX,
+    };
+    walker_guard_class(
+        &mut wc,
+        0,
+        boxed,
+        &pyre_object::pyobject::INT_TYPE as *const _ as i64,
+    )
+    .expect("a constant's class needs no guard");
+    drop(wc);
+    assert_eq!(tc.num_ops(), ops_before);
+}
+
 /// One `residual_call_r_i/iRd>i` with an empty argument varlist, whose funcbox
 /// operand names the Int-bank slot `funcbox`.
 fn residual_call_with_funcbox(funcbox: u8) -> Vec<u8> {
@@ -3660,13 +3702,20 @@ fn rlock_acquire_wait_residual_is_callable_fnaddr() {
 #[test]
 fn sub_not_implemented_resume_does_not_reach_a_blocker() {
     let _test_gil = crate::TestGilGuard::acquire();
-    fn assert_callable(name: &str) {
-        let jc = crate::jitcode_runtime::named_jitcode(name)
-            .unwrap_or_else(|| panic!("{name} must be a discovered jitcode"));
+    fn assert_callable_at(path: &str) {
+        let jc = crate::jitcode_runtime::pathed_jitcode(path)
+            .unwrap_or_else(|| panic!("{path} must be a discovered jitcode"));
         assert!(
             majit_jitcode::codewriter::call::is_callable_fnaddr(jc.fnaddr),
-            "{name} JitCode.fnaddr must be callable for bhimpl_inline_call_r_r"
+            "{path} JitCode.fnaddr must be callable for bhimpl_inline_call_r_r"
         );
+    }
+    fn assert_callable(name: &str) {
+        // `call.py` `CallControl.get_jitcode` keys by graph identity;
+        // SetStrategy.add and the arithmetic add legitimately share a leaf.
+        assert_callable_at(&format!(
+            "pyre_interpreter::objspace::descroperation::{name}"
+        ));
     }
     assert_callable("sub");
     assert_callable("sub_impl");
@@ -3688,7 +3737,7 @@ fn sub_not_implemented_resume_does_not_reach_a_blocker() {
     assert_callable("and_impl");
     assert_callable("or_impl");
     assert_callable("xor_impl");
-    assert_callable("operator_symbol");
+    assert_callable_at("pyre_interpreter::opcode_ops::operator_symbol");
     assert_callable("try_call_special");
     assert_callable("lookup_type_special");
 
@@ -4190,32 +4239,6 @@ fn a_new_opref_is_allocated_after_the_helper_entry_index() {
     assert!(!opref_allocated_after(OpRef::ref_op(9), 10));
     assert!(!opref_allocated_after(OpRef::input_arg_ref(11), 10));
     assert!(!opref_allocated_after(OpRef::NONE, 0));
-}
-
-/// The `s.add(x)` substitution replaces a residual the executed-effect odometer
-/// counts (`CallFn`) with one it judges by descr shape alone.  A `Ref` result
-/// clears the `Void` write proxy, so the helper tag is the only thing left
-/// saying an insert happened — and the element's `__hash__` cannot stand in for
-/// it, since a cpyext `tp_hash` runs native code and moves no frame-entry
-/// odometer.  Drop the tag and a nested abort rewinds past a completed insert.
-#[test]
-fn the_substituted_set_add_descr_still_reads_as_a_live_heap_write() {
-    let _test_gil = crate::TestGilGuard::acquire();
-    let descr = super::specialize::set_add_method_descr();
-    let call_descr = descr
-        .as_call_descr()
-        .expect("the substitution installs a call descr");
-    assert_eq!(
-        call_descr.result_type(),
-        Type::Ref,
-        "`set.add` returns None, so the Void write proxy cannot see this store"
-    );
-    assert!(
-        super::residual_call::helper_kind_writes_live_heap(
-            call_descr.get_extra_info().runtime_helper
-        ),
-        "an untagged descr takes the insert out of the executed-effect odometer"
-    );
 }
 
 /// The zero-argument `super()` substitution has the same two obligations, and
@@ -25907,6 +25930,68 @@ fn elidable_can_raise_call_follows_record_result_of_call_pure() {
     assert!(can_raise, "a raising call still owes its exception guard");
     assert_eq!(recorded, 1);
     assert_eq!(tc.opcode_of(result), Some(majit_ir::OpCode::CallPureI));
+}
+
+/// `MIFrame.execute_varargs(..., exc, pure=True)` under `do_conditional_call`:
+/// `exc = exc and not isinstance(op, Const)`. An all-constant
+/// `COND_CALL_VALUE` whose helper can raise is cut back out of the trace and
+/// leaves no `GUARD_NO_EXCEPTION` behind.
+#[test]
+fn constant_conditional_call_value_owes_no_exception_guard() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    let byte = *insns_opname_to_byte()
+        .get("conditional_call_value_ir_i/iiIRd>i")
+        .expect("`conditional_call_value_ir_i/iiIRd>i` must be in insns table");
+    // value = r0, funcbox = r1, I = [r2, r3], R = [], descr 0, dest = r0.
+    let code = [byte, 0, 1, 2, 2, 3, 0, 0, 0, 0];
+    let mut tc = fresh_trace_ctx();
+    let regs_i = RegisterBank::new([
+        tc.const_int(0),
+        tc.const_int(add2_for_walker_test as *const () as i64),
+        tc.const_int(40),
+        tc.const_int(2),
+    ]);
+    let descr_pool = vec![make_call_descr(
+        0,
+        vec![Type::Int, Type::Int],
+        Type::Int,
+        majit_ir::ExtraEffect::ElidableCanRaise,
+    )];
+    let ops_before = tc.num_ops();
+    let session = std::cell::RefCell::new(WalkSession::default());
+    let mut concrete_i = [ConcreteValue::Null; 4];
+    let mut wc = WalkContext {
+        frame_state: WalkFrameState::new(WalkFrameStateData::default()),
+        inline_callee_consts: None,
+        fbw_mode: test_fbw_mode(),
+        session: &session,
+        registers_r: &RegisterBank::default(),
+        registers_i: &regs_i,
+        registers_f: &RegisterBank::default(),
+        concrete_registers_i: &mut concrete_i,
+        descr_refs: &descr_pool,
+        raw_descrs: RawDescrPool::Global,
+        is_authoritative_executor: true,
+        trace_ctx: &mut tc,
+        is_top_level: true,
+        sub_jitcode_lookup: &no_sub_jitcodes,
+        entry_py_pc: EntryPyPc::Py(0),
+        outer_resume_marker_jit_pc: None,
+        outer_jitcode_index: 0,
+        pending_guard_snapshot_error: None,
+        live_before_jit_pc: usize::MAX,
+        live_after_jit_pc: usize::MAX,
+    };
+    let (outcome, next_pc) =
+        step(&code, 0, &mut wc).expect("conditional_call_value_ir_i must dispatch");
+    drop(wc);
+    assert!(matches!(outcome, DispatchOutcome::Continue));
+    assert_eq!(next_pc, code.len());
+    assert_eq!(
+        regs_i.get(0).inline_const_to_value(),
+        Some(majit_ir::Value::Int(42))
+    );
+    assert_eq!(tc.num_ops(), ops_before);
 }
 
 fn may_force_call_i_fixture(tc: &mut TraceCtx) -> ([OpRef; 3], DescrRef) {

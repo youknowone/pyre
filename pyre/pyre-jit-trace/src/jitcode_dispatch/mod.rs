@@ -13096,6 +13096,12 @@ fn walker_guard_class<Sym: WalkSym>(
     // payload path: `jit_bigint_int_eq` then treats the intval as a
     // `*const BigInt`.  Skip only when the known class is this one, the
     // same compare `walker_guard_mapdict_instance_shape` already does.
+    //
+    // `generate_guard`: `if isinstance(box, Const): return`.
+    if obj.is_constant() {
+        ctx.trace_ctx.heap_cache_mut().class_now_known(obj);
+        return Ok(());
+    }
     let known_cls = walker_concrete_ref_object(ctx, obj).map(|o| unsafe { (*o).ob_type as i64 });
     if !(ctx.trace_ctx.heap_cache().is_class_known(obj) && known_cls == Some(type_addr)) {
         // `GuardClass` reads `ob_type` off `obj` (rpython/jit/backend/x86/

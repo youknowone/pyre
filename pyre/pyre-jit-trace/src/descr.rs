@@ -2205,12 +2205,6 @@ static W_BYTEARRAY_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|
 /// declaration `W_ListObject.length` and `W_BytearrayObject.length` carry
 /// over their own atomic slots.
 ///
-/// `content_gen` is the same mutable `AtomicUsize` shape. The integer `add`
-/// hit guard re-reads it every iteration; an immutable or pure descr would
-/// fold the load away (`opimpl_getfield_gc_i` const-folds only a constant
-/// receiver through an always-pure descr). `set_id` is immutable: it is
-/// written once in `alloc_set_object` and a nursery move does not change it.
-///
 /// One STRUCT gets one def-path-keyed group (see [`DECLARED_GROUPS`]), so the
 /// vtable here is `SET_TYPE` and a `frozenset` receiver reads its length
 /// through the same field descr.  The parent vtable is consulted in exactly
@@ -2263,24 +2257,6 @@ static W_SET_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
                 std::mem::size_of::<i64>(),
                 Type::Int,
                 true,
-                false,
-                false,
-            ),
-            (
-                "set_id",
-                std::mem::offset_of!(pyre_object::setobject::W_SetObject, set_id),
-                std::mem::size_of::<usize>(),
-                Type::Int,
-                false,
-                true,
-                false,
-            ),
-            (
-                "content_gen",
-                std::mem::offset_of!(pyre_object::setobject::W_SetObject, content_gen),
-                std::mem::size_of::<usize>(),
-                Type::Int,
-                false,
                 false,
                 false,
             ),
@@ -3000,10 +2976,10 @@ static FUNCTION_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
 /// GC object: a prebuilt immortal holder (`space.fromcache`,
 /// `GCTypeLayoutBuilder.consider_constant`) or a per-dict holder: constructors
 /// write it as a `Ref` (`setfield_gc_r`) and the group field uses the same
-/// FLAG_POINTER, one coherent pointer descr. `dstrategy_word` /
-/// `dstorage_lookup_ns` are distinct Int cache keys minted outside the group
-/// by `mint_w_dict_int_alias`, so `getfield_gc_i` folds and the `dict.lookup`
-/// oopspec keep their identity without occupying a virtual slot.
+/// FLAG_POINTER, one coherent pointer descr. `dstorage_lookup_ns` is a
+/// distinct Int cache key minted outside the group by
+/// `mint_w_dict_int_alias`, so the `dict.lookup` oopspec keeps its identity
+/// without occupying a virtual slot.
 static W_DICT_DESCR_GROUP: LazyLock<PyreObjectDescrGroup> = LazyLock::new(|| {
     build_object_descr_group_with_def_path(
         pyre_object::dictmultiobject::W_DICT_OBJECT_SIZE,
@@ -3084,15 +3060,6 @@ static W_DICT_LOOKUP_NS_DESCR: LazyLock<DescrRef> = LazyLock::new(|| {
         "dstorage_lookup_ns",
         "W_DictObject.dstorage_lookup_ns",
         std::mem::offset_of!(pyre_object::dictmultiobject::W_DictObject, dstorage),
-    )
-});
-
-/// Int view of `dstrategy` for `getfield_gc_i` / `GuardValue` folds.
-static W_DICT_STRATEGY_WORD_DESCR: LazyLock<DescrRef> = LazyLock::new(|| {
-    mint_w_dict_int_alias(
-        "dstrategy_word",
-        "W_DictObject.dstrategy_word",
-        std::mem::offset_of!(pyre_object::dictmultiobject::W_DictObject, dstrategy),
     )
 });
 
@@ -5280,20 +5247,22 @@ pub fn w_function_size_descr() -> DescrRef {
 
 /// `W_DictObject.dstorage` — the strategy-erased storage box
 /// (`dictmultiobject.py`). Read as a `Ref` only after the trace has pinned
-/// the strategy through [`dict_strategy_word_descr`], because what the pointer
+/// the strategy through [`dict_dstrategy_descr`], because what the pointer
 /// addresses is whatever the live strategy erased into it.
 pub fn dict_dstorage_descr() -> DescrRef {
     field_descr_from_group(&W_DICT_DESCR_GROUP, 0)
 }
 
-/// `W_DictObject.dstrategy` as a raw word, for the `GuardValue` that pins a
-/// dict to one strategy singleton.
+/// `W_DictObject.dstrategy`, for the `GuardValue` that pins a dict to one
+/// strategy singleton. The field the strategy dispatch itself reads: the
+/// heapcache answers that read with the promoted holder, whose immutable
+/// `kind` / `imp` then fold.
 ///
 /// `keys_version` is not an alternative for that guard — `MapDictStrategy`
 /// never bumps it, which is why the `dict.get` fold declines a Map-backed
 /// dictionary outright.
-pub fn dict_strategy_word_descr() -> DescrRef {
-    W_DICT_STRATEGY_WORD_DESCR.clone()
+pub fn dict_dstrategy_descr() -> DescrRef {
+    field_descr_from_group(&W_DICT_DESCR_GROUP, 1)
 }
 
 /// The cache-namespace half of the `dict.lookup` oopspec's `extradescrs`
@@ -9036,16 +9005,6 @@ pub fn bytearray_length_descr() -> DescrRef {
 pub fn set_len_descr() -> DescrRef {
     // `sstorage`, `strategy`, then `len`.
     field_descr_from_group(&W_SET_DESCR_GROUP, 2)
-}
-
-/// `W_SetObject.set_id`. Immutable; see [`W_SET_DESCR_GROUP`].
-pub fn set_id_descr() -> DescrRef {
-    field_descr_from_group(&W_SET_DESCR_GROUP, 4)
-}
-
-/// `W_SetObject.content_gen`. Mutable; see [`W_SET_DESCR_GROUP`].
-pub fn set_content_gen_descr() -> DescrRef {
-    field_descr_from_group(&W_SET_DESCR_GROUP, 5)
 }
 
 pub fn str_len_descr() -> DescrRef {
@@ -16922,6 +16881,38 @@ mod tests {
         }
     }
 
+    /// The strategy pin and the read inside the dispatch body are one field:
+    /// `heapcache.py` keys `getfield` by the descr index, so a second index
+    /// would read the promoted strategy again.
+    #[test]
+    fn dict_strategy_pin_reads_the_field_the_dispatch_reads() {
+        let _test_gil = crate::TestGilGuard::acquire();
+        use majit_ir::descr::ArrayFlag;
+        use majit_jitcode::jitcode::BhDescr;
+
+        let pin = dict_dstrategy_descr();
+        let body = make_descr_from_bh(&BhDescr::Field {
+            offset: core::mem::offset_of!(pyre_object::dictmultiobject::W_DictObject, dstrategy),
+            field_size: WORD,
+            field_type: Type::Ref,
+            field_flag: ArrayFlag::Pointer,
+            is_field_signed: false,
+            is_immutable: false,
+            is_quasi_immutable: false,
+            index_in_parent: Some(1),
+            parent: None,
+            name: "dstrategy".into(),
+            owner: "dictmultiobject::W_DictObject".into(),
+            load_is_acquire: false,
+            store_is_release: false,
+        });
+        assert_eq!(pin.index(), body.index());
+        assert_eq!(
+            pin.as_field_descr().expect("field descr").field_type(),
+            Type::Ref
+        );
+    }
+
     #[test]
     fn make_descr_from_bh_bridges_module_dict_mutate_version() {
         let _test_gil = crate::TestGilGuard::acquire();
@@ -19012,7 +19003,6 @@ static DECLARED_GROUPS: &[(&str, fn())] = &[
     ("dictmultiobject::W_DictObject", || {
         LazyLock::force(&W_DICT_DESCR_GROUP);
         LazyLock::force(&W_DICT_LOOKUP_NS_DESCR);
-        LazyLock::force(&W_DICT_STRATEGY_WORD_DESCR);
     }),
     ("dictmultiobject::W_ModuleDictObject", || {
         LazyLock::force(&W_MODULE_DICT_DESCR_GROUP);

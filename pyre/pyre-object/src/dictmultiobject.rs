@@ -276,6 +276,11 @@ impl std::hash::Hasher for StrKeyHasher {
     fn write_u8(&mut self, value: u8) {
         self.mix(value as u64);
     }
+
+    #[inline]
+    fn write_i64(&mut self, value: i64) {
+        self.0 = value as u64;
+    }
 }
 
 pub type StrKeyBuildHasher = std::hash::BuildHasherDefault<StrKeyHasher>;
@@ -10674,6 +10679,34 @@ mod tests {
             assert!(w_dict_getitem_str(dict, "missing").is_none());
             assert_eq!(GETITEM_STR_EQ_HOOK_CALLS.with(std::cell::Cell::get), 0);
             crate::dict_eq_hook::clear_eq_w_hook();
+        }
+    }
+
+    /// Exact-str `getitem` / `w_dict_lookup_checked` on a Unicode-strategy
+    /// dict answers from typed storage and leaves the strategy Unicode.
+    #[test]
+    fn unicode_exact_str_lookup_stays_on_unicode_strategy() {
+        install_test_hash_hook();
+        unsafe {
+            let dict = w_dict_new();
+            w_dict_setitem_str(dict, "a", w_int_new(7));
+            assert_eq!(w_dict_strategy_name(dict), "UnicodeDictStrategy");
+
+            let strategy = w_dict_get_strategy(dict);
+            let hit_key = w_str_new("a");
+            let miss_key = w_str_new("missing");
+
+            let via_getitem = strategy.getitem(dict, hit_key);
+            assert_eq!(w_int_get_value(via_getitem), 7);
+            assert_eq!(strategy.getitem(dict, miss_key), crate::PY_NULL);
+
+            assert_eq!(
+                w_int_get_value(w_dict_lookup_checked(dict, hit_key).unwrap().unwrap()),
+                7,
+            );
+            assert!(matches!(w_dict_lookup_checked(dict, miss_key), Ok(None)));
+
+            assert_eq!(w_dict_strategy_name(dict), "UnicodeDictStrategy");
         }
     }
 
