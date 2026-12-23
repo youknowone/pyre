@@ -13,60 +13,6 @@ use rustpython_wtf8::{CodePoint, Wtf8, Wtf8Buf};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStringExt;
 
-/// Exact `array.array` or a subclass of the wrapped type, once that type
-/// exists.  `ensure_array_typeobjects` is a no-op without pyre-module hooks,
-/// so `gettypeobject(ARRAY_TYPE)` stays null on a core build — skip the
-/// `isinstance_w` then, as `memoryview_is_native_buffer_descr` already does.
-unsafe fn is_array_or_subclass(obj: PyObjectRef) -> bool {
-    if pyre_object::interp_array::is_array(obj) {
-        return true;
-    }
-    let array_ty = crate::typedef::gettypeobject(&pyre_object::interp_array::ARRAY_TYPE);
-    !array_ty.is_null() && crate::baseobjspace::isinstance_w(obj, array_ty)
-}
-
-/// `buffer_w` — select the byte-storage `Buffer` variant for a memoryview
-/// backing by concrete kind, so a bytes / bytearray / array *subclass* backing
-/// is tagged for its own fields (`bytes_like_data` exact-branches on the type
-/// and would mis-read a subclass).  Construction lives here, not in
-/// pyre-object's `Buffer`, because the subclass fallback needs `isinstance_w`.
-unsafe fn memoryview_backing_buffer(backing: PyObjectRef) -> pyre_object::buffer::Buffer {
-    use pyre_object::buffer::Buffer;
-    let mut backing = backing;
-    unsafe {
-        pyre_object::with_roots!(backing => crate::typedef::ensure_array_typeobjects());
-        if pyre_object::interp_array::is_array(backing) {
-            Buffer::Array { w_obj: backing }
-        } else if pyre_object::bytearrayobject::is_bytearray(backing) {
-            Buffer::Byte { w_obj: backing }
-        } else if pyre_object::bytesobject::is_bytes(backing) {
-            Buffer::String { w_obj: backing }
-        } else if is_array_or_subclass(backing) {
-            Buffer::Array { w_obj: backing }
-        } else if crate::baseobjspace::isinstance_w(
-            backing,
-            crate::typedef::gettypeobject(&pyre_object::bytearrayobject::BYTEARRAY_TYPE),
-        ) {
-            Buffer::Byte { w_obj: backing }
-        } else {
-            Buffer::String { w_obj: backing }
-        }
-    }
-}
-
-/// True when `obj` is a `bytearray` (exact or subclass — a subclass shares the
-/// primitive layout).  The `_exports` lock only tracks bytearray sources: the
-/// sole resizable exporter carrying the lock (`array.array` has none).
-unsafe fn backing_is_bytearray(obj: PyObjectRef) -> bool {
-    unsafe {
-        pyre_object::bytearrayobject::is_bytearray(obj)
-            || crate::baseobjspace::isinstance_w(
-                obj,
-                crate::typedef::gettypeobject(&pyre_object::bytearrayobject::BYTEARRAY_TYPE),
-            )
-    }
-}
-
 /// Acquire one live buffer export directly from a Python exporter.
 ///
 /// This is the object-level half of `space.acquire_py_buffer`: callers keep
@@ -314,73 +260,6 @@ pub(crate) unsafe fn w_memoryview_new_formatted_nd(
     unsafe { w_memoryview_cast_nd(mv_src, fmt, itemsize, shape, strides) }
 }
 
-/// Build a `memoryview` over a plain contiguous 1-D exporter — a `SimpleView`
-/// (`bytes` / `bytearray`, derived format `'B'`) or a `RawBufferView`
-/// (`array.array`, explicit format).  The exporter's `Buffer` variant picks
-/// which, and both derive shape / strides / ndim / offset, so no geometry
-/// Python objects are constructed; only a
-/// `Raw` view keeps a format object.  Pins the exporter (and, for `Raw`, the
-/// format) across the header allocation (the sole collection point), then
-/// re-reads them relocated before building the off-heap box.
-unsafe fn w_memoryview_new_plain(
-    w_obj: PyObjectRef,
-    fmt: &str,
-    itemsize: i64,
-    length: i64,
-) -> Result<PyObjectRef, crate::PyError> {
-    use pyre_object::bufferview::BufferView;
-    unsafe {
-        let _roots = pyre_object::gc_roots::push_roots();
-        let sp = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(w_obj);
-        crate::typedef::ensure_array_typeobjects();
-        let r_obj = pyre_object::gc_roots::shadow_stack_get(sp);
-        let is_array = is_array_or_subclass(r_obj);
-        // A Raw view keeps its explicit format object; a Simple view derives 'B'.
-        if is_array {
-            let _ = pyre_object::gc_roots::pin_root(w_str_new_managed(fmt));
-        }
-        // Root view over an exporter: it owns the backing's buffer export.
-        let mv = pyre_object::memoryview::w_memoryview_alloc_header(false, true);
-        if pyre_object::gc_hook::gc_alloc_failed_pending() && mv.is_null() {
-            return Err(crate::runtime_ops::fetch_memory_error());
-        }
-        let mv_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(mv);
-        let r_obj = pyre_object::gc_roots::shadow_stack_get(sp);
-        // `buffer_w`: record the export on a bytearray backing so a
-        // size-changing mutation is refused while this view is live.
-        if backing_is_bytearray(r_obj) {
-            pyre_object::bytearrayobject::w_bytearray_exports_incref(r_obj);
-        } else if is_array {
-            pyre_object::interp_array::w_array_exports_incref(r_obj);
-        }
-        let backing = memoryview_backing_buffer(r_obj);
-        let r_obj = pyre_object::gc_roots::shadow_stack_get(sp);
-        let view = if is_array {
-            let r_fmt = pyre_object::gc_roots::shadow_stack_get(sp + 1);
-            BufferView::Raw {
-                backing,
-                w_obj: r_obj,
-                w_fmt: r_fmt,
-                itemsize,
-                length,
-            }
-        } else {
-            BufferView::Simple {
-                backing,
-                w_obj: r_obj,
-                length,
-            }
-        };
-        let view_ptr = pyre_object::memoryview::bufferview_alloc(view);
-        let mv = pyre_object::gc_roots::shadow_stack_get(mv_slot);
-        pyre_object::memoryview::w_memoryview_set_view(mv, view_ptr);
-        memoryview_register_finalizer(mv);
-        Ok(mv)
-    }
-}
-
 /// Build the `BytesIOView` returned by `W_BytesIO.getbuffer_w`
 /// (`interp_bytesio.py`): its `BytesIOBuffer` reads the bytearray
 /// backing, while `BytesIOView.__init__` reports the `W_BytesIO` as `.obj`
@@ -390,7 +269,6 @@ pub(crate) fn w_memoryview_new_simple_with_owner(
     w_backing: PyObjectRef,
     w_obj: PyObjectRef,
 ) -> Result<PyObjectRef, crate::PyError> {
-    use pyre_object::bufferview::BufferView;
     unsafe {
         let _roots = pyre_object::gc_roots::push_roots();
         let sp = pyre_object::gc_roots::pin_roots(&[w_backing, w_obj]);
@@ -401,15 +279,11 @@ pub(crate) fn w_memoryview_new_simple_with_owner(
         let mv_slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root(mv);
         let r_backing = pyre_object::gc_roots::shadow_stack_get(sp);
-        pyre_object::bytearrayobject::w_bytearray_exports_incref(r_backing);
-        let length = pyre_object::bytearrayobject::w_bytearray_len(r_backing) as i64;
-        let backing = memoryview_backing_buffer(r_backing);
         let r_obj = pyre_object::gc_roots::shadow_stack_get(sp + 1);
-        let view = BufferView::Simple {
-            backing,
-            w_obj: r_obj,
-            length,
-        };
+        // The backing is a `bytearray`; only `.obj` differs from the view it
+        // exports itself.
+        let view =
+            pyre_object::bytearrayobject::w_bytearray_buffer_w(r_backing).clone_with_obj(r_obj);
         let view_ptr = pyre_object::memoryview::bufferview_alloc(view);
         let mv = pyre_object::gc_roots::shadow_stack_get(mv_slot);
         pyre_object::memoryview::w_memoryview_set_view(mv, view_ptr);
@@ -440,7 +314,7 @@ pub(crate) fn w_memoryview_new_raw_window(
     use pyre_object::bufferview::BufferView;
     unsafe {
         // Nursery header (`try_gc_alloc_nursery_raw`); pin it across
-        // `bufferview_alloc` the same way `w_memoryview_new_plain` does.
+        // `bufferview_alloc`, as `w_memoryview_new_simple_with_owner` does.
         let _roots = pyre_object::gc_roots::push_roots();
         let mv = pyre_object::memoryview::w_memoryview_alloc_header(false, false);
         if pyre_object::gc_hook::gc_alloc_failed_pending() && mv.is_null() {
@@ -532,47 +406,6 @@ unsafe fn memoryview_gather_fortran_bytes(mv: PyObjectRef) -> Vec<u8> {
     unsafe { pyre_object::memoryview::w_memoryview_view(mv).gather_order(true) }
 }
 
-/// Buffer-acquisition parameters `(format, itemsize, readonly, total_bytes)`
-/// for a bytes / bytearray / array exporter (or a subclass of one), or
-/// `None` when `obj` provides no buffer.
-unsafe fn memoryview_buffer_params(obj: PyObjectRef) -> Option<(String, i64, bool, usize)> {
-    let mut obj = obj;
-    unsafe {
-        pyre_object::with_roots!(obj => crate::typedef::ensure_array_typeobjects());
-        if is_array_or_subclass(obj) {
-            let tc = pyre_object::interp_array::w_array_typecode(obj);
-            let isz = pyre_object::interp_array::w_array_itemsize(obj);
-            let fmt = pyre_object::interp_array::typecode_str(tc).to_owned();
-            let nbytes = pyre_object::interp_array::w_array_bytes(obj).len();
-            return Some((fmt, isz as i64, false, nbytes));
-        }
-        let bytearray_ty =
-            crate::typedef::gettypeobject(&pyre_object::bytearrayobject::BYTEARRAY_TYPE);
-        if pyre_object::bytearrayobject::is_bytearray(obj)
-            || crate::baseobjspace::isinstance_w(obj, bytearray_ty)
-        {
-            return Some((
-                "B".to_owned(),
-                1,
-                false,
-                pyre_object::bytearrayobject::w_bytearray_len(obj),
-            ));
-        }
-        let bytes_ty = crate::typedef::gettypeobject(&pyre_object::bytesobject::BYTES_TYPE);
-        if pyre_object::bytesobject::is_bytes(obj)
-            || crate::baseobjspace::isinstance_w(obj, bytes_ty)
-        {
-            return Some((
-                "B".to_owned(),
-                1,
-                true,
-                pyre_object::bytesobject::w_bytes_len(obj),
-            ));
-        }
-        None
-    }
-}
-
 /// Is `descr` one of pyre's native `bf_getbuffer` wrappers?
 ///
 /// CPython installs `slot_bf_getbuffer` only when the descriptor selected by
@@ -606,8 +439,17 @@ unsafe fn memoryview_is_native_buffer_descr(descr: PyObjectRef) -> bool {
 
 /// The Python `__buffer__` descriptor selected for `obj`, or `None` when the
 /// type uses a native buffer slot (or has no Python-visible descriptor).
+///
+/// An exact builtin exporter always has its native slot, so it is answered
+/// from its typeptr without a type lookup.
 pub(crate) unsafe fn memoryview_python_buffer_descr(obj: PyObjectRef) -> Option<PyObjectRef> {
     unsafe {
+        if is_exact_type(obj, &pyre_object::bytesobject::BYTES_TYPE)
+            || is_exact_type(obj, &pyre_object::bytearrayobject::BYTEARRAY_TYPE)
+            || is_exact_type(obj, &pyre_object::interp_array::ARRAY_TYPE)
+        {
+            return None;
+        }
         let mut descr = crate::baseobjspace::lookup(obj, "__buffer__")?;
         (!pyre_object::with_roots!(descr => memoryview_is_native_buffer_descr(descr)))
             .then_some(descr)
@@ -873,34 +715,35 @@ pub fn w_memoryview_new_with_flags_impl(
         ) {
             return view;
         }
-        let (fmt, itemsize, readonly, byte_len) =
-            match memoryview_buffer_params(pyre_object::gc_roots::shadow_stack_get(obj_slot)) {
-                Some(p) => p,
-                None => {
-                    let w_obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
-                    let tname = crate::typedef::r#type(w_obj)
-                        .map(|t| pyre_object::w_type_get_name(t.as_ptr()))
-                        .unwrap_or("object");
-                    return Err(crate::PyError::type_error(format!(
-                        "memoryview: a bytes-like object is required, not '{tname}'"
-                    )));
-                }
-            };
-        if flags & 0x0001 != 0 && readonly {
-            return Err(crate::PyError::new(
-                crate::PyErrorKind::BufferError,
-                "Object is not writable.",
-            ));
+        // `descr_new_memoryview`: `view = space.buffer_w(w_object, flags)`,
+        // then `view.wrap(space)`.  The header is allocated first: the view
+        // holds raw references the collector does not see until it is
+        // attached, so nothing may allocate between `native_buffer_w`'s
+        // return and `w_memoryview_set_view`.  Nothing in between can fail
+        // either, so an export that was taken always reaches its owner.
+        let mv = w_memoryview_alloc_header(false, true);
+        if pyre_object::gc_hook::gc_alloc_failed_pending() && mv.is_null() {
+            return Err(crate::runtime_ops::fetch_memory_error());
         }
-        // A plain view derives its geometry: a bytes / bytearray backing builds
-        // a `SimpleView`, an array.array a `RawBufferView` (readonly follows the
-        // backing kind).
-        w_memoryview_new_plain(
+        let mv_slot = pyre_object::gc_roots::shadow_stack_len();
+        let _ = pyre_object::gc_roots::pin_root(mv);
+        let Some(view) = crate::baseobjspace::native_buffer_w(
             pyre_object::gc_roots::shadow_stack_get(obj_slot),
-            &fmt,
-            itemsize,
-            byte_len as i64,
-        )
+            flags,
+        )?
+        else {
+            let w_obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
+            let tname = crate::typedef::r#type(w_obj)
+                .map(|t| pyre_object::w_type_get_name(t.as_ptr()))
+                .unwrap_or("object");
+            return Err(crate::PyError::type_error(format!(
+                "memoryview: a bytes-like object is required, not '{tname}'"
+            )));
+        };
+        let mv = pyre_object::gc_roots::shadow_stack_get(mv_slot);
+        w_memoryview_set_view(mv, bufferview_alloc(view));
+        memoryview_register_finalizer(mv);
+        Ok(mv)
     }
 }
 
@@ -20696,9 +20539,14 @@ fn source_as_str(
                 "utf-8",
                 "strict",
             )?
-        } else if pyre_object::bytesobject::is_bytes(pyre_object::gc_roots::shadow_stack_get(
+        } else if pyre_object::bytesobject::is_bytes_like(pyre_object::gc_roots::shadow_stack_get(
             source_slot,
         )) {
+            // [3.15-spec] `_Py_SourceAsString` reads a `bytearray`, a subclass
+            // included, after `PyByteArray_Check` and before asking for a
+            // buffer, so its `__buffer__` override is not called.  Upstream's
+            // `source_as_str` sends it to `space.buffer_w`, which reaches the
+            // same payload through `W_BytearrayObject.buffer_w`.
             pyre_object::bytesobject::bytes_like_data(pyre_object::gc_roots::shadow_stack_get(
                 source_slot,
             ))
@@ -30816,12 +30664,19 @@ mod tests {
     /// resume) `W_TypeObject.issubtype` takes its version-tag arm, which reads
     /// the type object, so the array test must not hand it that null.
     #[test]
-    fn memoryview_buffer_params_bytes_without_array_type_under_jitted_guard() {
+    fn native_buffer_w_bytes_without_array_type_under_jitted_guard() {
         crate::typedef::init_typeobjects();
         let obj = pyre_object::bytesobject::w_bytes_from_bytes(b"abc");
         let _guard = majit_metainterp::JittedGuard::enter();
-        let params = unsafe { memoryview_buffer_params(obj) };
-        assert_eq!(params, Some(("B".to_owned(), 1, true, 3)));
+        let view = crate::baseobjspace::native_buffer_w(obj, crate::baseobjspace::BUF_FULL_RO)
+            .unwrap()
+            .expect("bytes exports natively");
+        assert_eq!(view.itemsize(), 1);
+        assert!(view.readonly());
+        assert_eq!(unsafe { view.as_contiguous_bytes() }.unwrap(), b"abc");
+        let mv = w_memoryview_new(obj).unwrap();
+        assert!(unsafe { pyre_object::memoryview::w_memoryview_readonly(mv) });
+        assert_eq!(unsafe { memoryview_gather_bytes(mv) }, b"abc");
     }
 
     /// The identity helpers must match the function objects installed in the

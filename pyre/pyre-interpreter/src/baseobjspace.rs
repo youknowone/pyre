@@ -12049,33 +12049,62 @@ pub fn check_buf_flags(flags: i32, readonly: bool) -> Result<(), PyError> {
 ///
 /// `Ok(None)` is `BufferInterfaceNotFound` (`pypy/interpreter/buffer.py`).
 pub(crate) enum TryBufferW {
-    /// `W_BytesObject.buffer_w` / `W_BytearrayObject.buffer_w` (`SimpleView`).
+    /// A `W_*.buffer_w` override's view ([`native_buffer_w`]).
     View(pyre_object::bufferview::BufferView),
     /// `W_Root.__buffer_w` — the memoryview `w_memoryview_new_python_buffer` built.
     PythonMemoryView(PyObjectRef),
 }
 
-/// `ObjSpace._try_buffer_w`: layout typeptr tests, then the per-type
-/// function, else `W_Root.buffer_w` → `__buffer_w`.
+/// The `W_*.buffer_w` overrides: the layout typeptr selects the exporter's
+/// own function, as the vtable does for `w_obj.buffer_w(space, flags)`.
+/// `Ok(None)` is an object without a native override.
 ///
-/// This slice names `bytes` and `bytearray`. memoryview / array / mmap /
-/// MiniBuffer / PickleBuffer stay on the leftover `buffer_bytes` arms.
+/// `bytes`, `bytearray` and `array.array` answer here, each with its user
+/// subclass layout.  memoryview, mmap, MiniBuffer, ctypes, PickleBuffer and
+/// C exporters are still acquired by the callers' own arms.
+///
+/// The returned view holds raw references that nothing traces until it is
+/// attached to a memoryview: the caller must not reach a collection point
+/// before that, or before it is done with the view.
+pub(crate) fn native_buffer_w(
+    obj: PyObjectRef,
+    flags: i32,
+) -> Result<Option<pyre_object::bufferview::BufferView>, PyError> {
+    unsafe {
+        if pyre_object::bytesobject::is_bytes(obj) {
+            check_buf_flags(flags, true)?;
+            return Ok(Some(pyre_object::bytesobject::w_bytes_buffer_w(obj)));
+        }
+        if pyre_object::bytearrayobject::is_bytearray(obj) {
+            return Ok(Some(pyre_object::bytearrayobject::w_bytearray_buffer_w(
+                obj,
+            )));
+        }
+        if pyre_object::interp_array::is_array(obj) {
+            return match pyre_object::interp_array::w_array_buffer_w(obj) {
+                Some(view) => Ok(Some(view)),
+                None => Err(crate::runtime_ops::fetch_memory_error()),
+            };
+        }
+        Ok(None)
+    }
+}
+
+/// `ObjSpace._try_buffer_w`: `w_obj.buffer_w(self, flags)`, where
+/// `W_Root.buffer_w` calls a Python `__buffer__` (`W_Root.__buffer_w`).
+///
+/// [3.15-spec] A Python `__buffer__` that the MRO selects ahead of the native
+/// one is called even on a `bytes` / `bytearray` / `array` layout, because
+/// `slot_bf_getbuffer` replaces the inherited `bf_getbuffer`.  `W_BytesObject`,
+/// `W_BytearrayObject` and `W_ArrayBase` override `buffer_w` instead, so
+/// upstream's `_try_buffer_w` never consults `__buffer__` on such a subclass.
+/// `memoryview_python_buffer_descr` makes the slot decision, and answers an
+/// exact builtin without a lookup.
 pub(crate) fn try_buffer_w(
     mut obj: PyObjectRef,
     flags: i32,
 ) -> Result<Option<TryBufferW>, PyError> {
     unsafe {
-        if pyre_object::bytesobject::is_bytes(obj) {
-            check_buf_flags(flags, true)?;
-            return Ok(Some(TryBufferW::View(
-                pyre_object::bytesobject::w_bytes_buffer_w(obj),
-            )));
-        }
-        if pyre_object::bytearrayobject::is_bytearray(obj) {
-            return Ok(Some(TryBufferW::View(
-                pyre_object::bytearrayobject::w_bytearray_buffer_w(obj),
-            )));
-        }
         // The `__buffer__` lookup can collect, so `obj` is reloaded after it.
         let descr =
             pyre_object::with_roots!(obj => crate::builtins::memoryview_python_buffer_descr(obj));
@@ -12083,7 +12112,10 @@ pub(crate) fn try_buffer_w(
             let w_view = crate::builtins::w_memoryview_new_python_buffer(obj, descr, flags)?;
             return Ok(Some(TryBufferW::PythonMemoryView(w_view)));
         }
-        Ok(None)
+    }
+    match native_buffer_w(obj, flags)? {
+        Some(view) => Ok(Some(TryBufferW::View(view))),
+        None => Ok(None),
     }
 }
 
@@ -12117,6 +12149,29 @@ pub struct SimpleBufferBytes {
 }
 
 impl SimpleBufferBytes {
+    /// Copy a [`native_buffer_w`] view and keep its export.  The exporter is
+    /// pinned in `owner_slot` of `roots`, which this value takes over.
+    fn from_native_view(
+        roots: pyre_object::gc_roots::RootScope,
+        owner_slot: usize,
+        view: pyre_object::bufferview::BufferView,
+    ) -> Self {
+        let native_export_active = view.backing().needs_release();
+        let itemsize = view.itemsize();
+        let data = match unsafe { view.as_contiguous_bytes() } {
+            Some(bytes) => bytes.to_vec(),
+            None => unsafe { view.gather() },
+        };
+        Self {
+            _roots: roots,
+            data,
+            itemsize,
+            native_owner_slot: native_export_active.then_some(owner_slot),
+            native_export_active,
+            release_view_slot: None,
+        }
+    }
+
     pub fn as_bytes(&self) -> &[u8] {
         &self.data
     }
@@ -12238,7 +12293,33 @@ impl SimpleBufferBytes {
     }
 }
 
+/// `W_BytesObject._val` / `W_BytearrayObject._val`: the payload of a `bytes` /
+/// `bytearray` object itself, as `StringMethods` reads `self`.
+///
+/// No `buffer_w` request is involved upstream, so neither a `__buffer__`
+/// override nor its lookup applies.  A bytearray keeps its export until the
+/// caller closes it, so an operand conversion that runs Python code cannot
+/// resize the storage underneath; [`SimpleBufferBytes::recopy_live_storage`]
+/// re-reads what such code wrote in place.
+///
+/// `w_self` must be a `bytes` or `bytearray`, a subclass included.
+pub(crate) fn val_bytes(w_self: PyObjectRef) -> Result<SimpleBufferBytes, PyError> {
+    let roots = pyre_object::gc_roots::push_roots();
+    let self_slot = roots.base();
+    let _ = pyre_object::gc_roots::pin_root(w_self);
+    debug_assert!(unsafe {
+        pyre_object::bytesobject::is_bytes(w_self)
+            || pyre_object::bytearrayobject::is_bytearray(w_self)
+    });
+    let view = native_buffer_w(w_self, BUF_SIMPLE)?
+        .expect("bytes/bytearray receiver always exports a buffer");
+    Ok(SimpleBufferBytes::from_native_view(roots, self_slot, view))
+}
+
 /// `ObjSpace.acquire_readbuf`: acquire and copy one `PyBUF_SIMPLE` export.
+///
+/// This is the operand's side (`_op_val`); a method reads its own `self`
+/// through [`val_bytes`].
 ///
 /// PyPy: `W_Root.buffer_w` → `__buffer_w`; CPython:
 /// `PyObject_GetBuffer(..., PyBUF_SIMPLE)` / `PyBuffer_Release`.
@@ -12309,20 +12390,16 @@ fn buffer_bytes(
         }
     }
     let r_obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
-    // memoryview / array / mmap / MiniBuffer / ctypes stay in front of
-    // `_try_buffer_w` this slice. Skip that ladder for the unique-layout
-    // `bytes` / `bytearray` exporters so they take `try_buffer_w`.
+    // mmap / MiniBuffer / ctypes stay in front of `_try_buffer_w`; the
+    // exporters `native_buffer_w` names skip that ladder.
     if !unsafe { pyre_object::bytesobject::is_bytes(r_obj) }
         && !unsafe { pyre_object::bytearrayobject::is_bytearray(r_obj) }
+        && !unsafe { pyre_object::interp_array::is_array(r_obj) }
     {
         let native_export_active = unsafe { crate::builtins::buffer_export_incref(r_obj) };
         match crate::typedef::buffer_as_bytes_like(r_obj) {
             Ok(Some(w_bytes)) => {
-                let mut itemsize = if unsafe { pyre_object::interp_array::is_array(r_obj) } {
-                    unsafe { pyre_object::interp_array::w_array_itemsize(r_obj) as i64 }
-                } else {
-                    1
-                };
+                let mut itemsize = 1;
                 if let Some(hooks) = crate::importing::optional_module_hooks()
                     && let Some((_, _, _, _, c_itemsize, _)) = (hooks.ctypes_buffer_view)(r_obj)
                 {
@@ -12352,20 +12429,9 @@ fn buffer_bytes(
     let r_obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
     let w_view = match try_buffer_w(r_obj, flags)? {
         Some(TryBufferW::View(view)) => {
-            let native_export_active = view.backing().needs_release();
-            let itemsize = view.itemsize();
-            let data = match unsafe { view.as_contiguous_bytes() } {
-                Some(bytes) => bytes.to_vec(),
-                None => unsafe { view.gather() },
-            };
-            return Ok(Some(SimpleBufferBytes {
-                _roots: roots,
-                data,
-                itemsize,
-                native_owner_slot: native_export_active.then_some(obj_slot),
-                native_export_active,
-                release_view_slot: None,
-            }));
+            return Ok(Some(SimpleBufferBytes::from_native_view(
+                roots, obj_slot, view,
+            )));
         }
         Some(TryBufferW::PythonMemoryView(w_view)) => w_view,
         None => {
@@ -27708,7 +27774,9 @@ pub fn contains_bytes_like(
 ) -> Result<bool, PyError> {
     use pyre_object::*;
     unsafe {
-        if is_bytes(haystack) && is_bytes(needle) {
+        // A `bytes` subclass may override `__buffer__`, which the operand
+        // conversion below asks; the receiver is read through `_val`.
+        if is_bytes(haystack) && is_exact_type(needle, &BYTES_TYPE) {
             return Ok(pyre_object::bytesobject::jit_bytes_contains(haystack, needle) != 0);
         }
         // The receiver's export owns a bracket of its own, above this one;
@@ -27720,10 +27788,10 @@ pub fn contains_bytes_like(
         // resize the storage under a borrowed slice.
         let roots = pyre_object::gc_roots::push_roots();
         let base = roots.pin_roots(&[haystack, needle]);
-        let exported = simple_buffer_bytes(haystack);
+        let exported = val_bytes(haystack);
         haystack = roots.get(base);
         needle = roots.get(base + 1);
-        let mut receiver = exported?.expect("bytes/bytearray receiver always exports a buffer");
+        let mut receiver = exported?;
         if is_int(needle) || is_long(needle) {
             let v = if is_int(needle) {
                 pyre_object::w_int_get_value(needle)
@@ -29495,6 +29563,105 @@ mod tests {
         assert!(!is_shortcut_dict(roots.get(slot + 7)));
     }
 
+    /// A `bytes` / `bytearray` subclass that overrides `__buffer__`: a method
+    /// reads its receiver through `_val`, an operand through the override.
+    #[test]
+    fn buffer_override_applies_to_operands_not_receivers() {
+        fn override_buffer(_args: &[PyObjectRef]) -> Result<PyObjectRef, PyError> {
+            crate::builtins::w_memoryview_new(pyre_object::bytesobject::w_bytes_from_bytes(b"ovr"))
+        }
+        crate::typedef::init_typeobjects();
+        crate::test_hooks::install_hash_hook();
+        crate::call::clear_call_error();
+        let roots = pyre_object::gc_roots::push_roots();
+        let pin = |obj: PyObjectRef| {
+            let slot = pyre_object::gc_roots::shadow_stack_len();
+            let _ = pyre_object::gc_roots::pin_root(obj);
+            slot
+        };
+        // `slots[k]` is `(subclass instance over b"-nat-", exact b"-ovr-")`.
+        let mut slots = Vec::new();
+        for is_bytes in [true, false] {
+            let layout = if is_bytes {
+                &pyre_object::bytesobject::BYTES_TYPE
+            } else {
+                &pyre_object::bytearrayobject::BYTEARRAY_TYPE
+            };
+            let name = pin(w_str_new("Override"));
+            let bases = pin(w_tuple_new(vec![crate::typedef::gettypeobject(layout)]));
+            let ns = pin(w_dict_new());
+            let func = crate::make_builtin_function_with_arity("__buffer__", override_buffer, 2);
+            unsafe { pyre_object::w_dict_setitem_str(roots.get(ns), "__buffer__", func) };
+            let cls = pin(crate::builtins::type_descr_new(&[
+                crate::typedef::w_type(),
+                roots.get(name),
+                roots.get(bases),
+                roots.get(ns),
+            ])
+            .expect("class Override"));
+            let instance = if is_bytes {
+                pyre_object::bytesobject::w_bytes_subclass_from_bytes(b"-nat-", roots.get(cls))
+            } else {
+                pyre_object::bytearrayobject::w_bytearray_subclass_from_bytes(
+                    b"-nat-",
+                    roots.get(cls),
+                )
+            };
+            let instance = pin(instance);
+            let exact = pin(if is_bytes {
+                pyre_object::bytesobject::w_bytes_from_bytes(b"-ovr-")
+            } else {
+                pyre_object::bytearrayobject::w_bytearray_from_bytes(b"-ovr-")
+            });
+            slots.push((is_bytes, instance, exact));
+        }
+        let nat = pin(pyre_object::bytesobject::w_bytes_from_bytes(b"nat"));
+        let method = |receiver: usize, name: &str, arg: usize| {
+            let result = call_method(roots.get(receiver), name, &[roots.get(arg)]);
+            assert!(
+                !result.is_null(),
+                "{name}: {:?}",
+                crate::call::take_call_error()
+            );
+            result
+        };
+        let int = |obj: PyObjectRef| unsafe { pyre_object::w_int_get_value(obj) };
+
+        for &(is_bytes, instance, _) in &slots {
+            let receiver = val_bytes(roots.get(instance)).unwrap();
+            assert_eq!(receiver.as_bytes(), b"-nat-");
+            assert_eq!(receiver.native_export_active, !is_bytes);
+            receiver.releasebuffer();
+            for name in ["find", "rfind", "index", "count"] {
+                assert_eq!(int(method(instance, name, nat)), 1, "receiver.{name}");
+            }
+            let split = method(instance, "split", nat);
+            assert_eq!(unsafe { pyre_object::w_list_len(split) }, 2);
+            assert!(contains_bytes_like(roots.get(instance), roots.get(nat)).unwrap());
+            if !is_bytes {
+                let exports = unsafe {
+                    pyre_object::bytearrayobject::w_bytearray_exports(roots.get(instance))
+                };
+                assert_eq!(exports, 0);
+            }
+
+            let operand = simple_buffer_bytes(roots.get(instance)).unwrap().unwrap();
+            assert_eq!(operand.as_bytes(), b"ovr");
+            operand.release();
+            for &(_, _, exact) in &slots {
+                assert_eq!(int(method(exact, "find", instance)), 1, "operand of find");
+                assert!(contains_bytes_like(roots.get(exact), roots.get(instance)).unwrap());
+                // `tailmatch`: a `bytes` prefix is read through its payload.
+                let prefix = pin(pyre_object::bytesobject::w_bytes_from_bytes(b"ovr"));
+                let matched = method(prefix, "startswith", instance);
+                assert_eq!(
+                    std::ptr::eq(matched, pyre_object::w_bool_from(true)),
+                    !is_bytes
+                );
+            }
+        }
+    }
+
     /// `ObjSpace.check_buf_flags` / `ObjSpace._try_buffer_w`.
     #[test]
     fn check_buf_flags_and_try_buffer_w_bytes_bytearray() {
@@ -29585,6 +29752,36 @@ mod tests {
                 pyre_object::bytearrayobject::w_bytearray_exports(roots.get(slot + 1)),
                 0
             );
+        }
+
+        // `W_ArrayBase.buffer_w`: writable, typed, and counted.
+        let _ = roots.pin_root(pyre_object::interp_array::w_array_from_bytes(
+            b'H',
+            2,
+            vec![1, 0, 2, 0],
+        ));
+        let array = roots.get(slot + 3);
+        let Ok(Some(TryBufferW::View(view))) = try_buffer_w(array, BUF_WRITABLE) else {
+            panic!("array exports");
+        };
+        unsafe {
+            assert_eq!(view.itemsize(), 2);
+            assert_eq!(view.as_contiguous_bytes().unwrap(), &[1, 0, 2, 0]);
+            assert_eq!(pyre_object::interp_array::w_array_exports(array), 1);
+            view.backing().release_export();
+            assert_eq!(pyre_object::interp_array::w_array_exports(array), 0);
+        }
+        let got = simple_buffer_bytes(roots.get(slot + 3))
+            .unwrap()
+            .expect("array simple");
+        assert_eq!(got.as_bytes(), &[1, 0, 2, 0]);
+        assert_eq!(got.itemsize(), 2);
+        unsafe {
+            assert_eq!(pyre_object::interp_array::w_array_exports(array), 1);
+        }
+        got.release();
+        unsafe {
+            assert_eq!(pyre_object::interp_array::w_array_exports(array), 0);
         }
     }
 }

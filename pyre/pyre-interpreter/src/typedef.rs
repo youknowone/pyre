@@ -28119,8 +28119,7 @@ fn bytes_search(args: &[PyObjectRef], forward: bool) -> Result<i64, crate::PyErr
     // converting `sub` (gh-142560), so re-entrant buffer conversion cannot
     // resize the storage under a borrowed slice.  Argument-clinic converted
     // start/end above, before the implementation acquires that export.
-    let mut receiver = crate::baseobjspace::simple_buffer_bytes(load(0))?
-        .expect("bytes/bytearray receiver always exports a buffer");
+    let mut receiver = crate::baseobjspace::val_bytes(load(0))?;
     let sub = match bytes_sub_arg(load(1)) {
         Ok(sub) => sub,
         Err(error) => {
@@ -28195,8 +28194,7 @@ fn bytes_method_count(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyErro
     // converting `sub` (gh-142560), so re-entrant buffer conversion cannot
     // resize the storage under a borrowed slice.  Argument-clinic converted
     // start/end above, before the implementation acquires that export.
-    let mut receiver = crate::baseobjspace::simple_buffer_bytes(load(0))?
-        .expect("bytes/bytearray receiver always exports a buffer");
+    let mut receiver = crate::baseobjspace::val_bytes(load(0))?;
     let sub = match bytes_sub_arg(load(1)) {
         Ok(sub) => sub,
         Err(error) => {
@@ -28222,6 +28220,18 @@ fn bytes_method_count(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyErro
     Ok(pyre_object::w_int_new(n))
 }
 
+/// A `startswith` / `endswith` prefix's bytes, or `None` when it exports no
+/// buffer.  `_op_val` reads a `bytes` operand, a subclass included, through
+/// `space.bytes_w`, and `tailmatch` does the same after `PyBytes_Check`: a
+/// `__buffer__` override on one is not consulted.
+fn bytes_prefix_arg(mut w_prefix: PyObjectRef) -> Result<Option<Vec<u8>>, crate::PyError> {
+    if unsafe { pyre_object::bytesobject::is_bytes(w_prefix) } {
+        return Ok(Some(crate::baseobjspace::val_bytes(w_prefix)?.into_bytes()));
+    }
+    pyre_object::with_roots!(w_prefix => crate::baseobjspace::simple_buffer_bytes(w_prefix)
+        .map(|buffer| buffer.map(crate::baseobjspace::SimpleBufferBytes::into_bytes)))
+}
+
 /// `stringmethods.py:descr_startswith` / `descr_endswith` — test the
 /// byte window `[start, end)` against a single bytes-like prefix or a
 /// tuple of bytes-like prefixes.  `forward` selects starts/ends.
@@ -28234,8 +28244,7 @@ fn bytes_prefix_match(
     let base = pyre_object::gc_roots::pin_roots(args);
     let load = |i: usize| pyre_object::gc_roots::shadow_stack_get(base + i);
     let bounds = bytes_idx_args(base, args.len())?;
-    let mut receiver = crate::baseobjspace::simple_buffer_bytes(load(0))?
-        .expect("bytes/bytearray receiver always exports a buffer");
+    let mut receiver = crate::baseobjspace::val_bytes(load(0))?;
     let result = (|| {
         // `start > len(value)` collapses the window to None → no match.
         // `_startswith`/`_endswith` reach that early-out only after
@@ -28261,10 +28270,8 @@ fn bytes_prefix_match(
                 for i in 0..n {
                     let mut item =
                         pyre_object::w_tuple_getitem(needle, i).expect("index is in range");
-                    let Some(prefix) = pyre_object::with_roots!(item, needle =>
-                    crate::baseobjspace::simple_buffer_bytes(item).map(|buffer| {
-                        buffer.map(crate::baseobjspace::SimpleBufferBytes::into_bytes)
-                    }))?
+                    let Some(prefix) =
+                        pyre_object::with_roots!(item, needle => bytes_prefix_arg(item))?
                     else {
                         return Err(crate::PyError::type_error(format!(
                             "a bytes-like object is required, not '{}'",
@@ -28278,10 +28285,7 @@ fn bytes_prefix_match(
                 }
                 return Ok(false);
             }
-            let Some(prefix) = pyre_object::with_roots!(needle =>
-                crate::baseobjspace::simple_buffer_bytes(needle)
-                    .map(|buffer| buffer.map(crate::baseobjspace::SimpleBufferBytes::into_bytes)))?
-            else {
+            let Some(prefix) = pyre_object::with_roots!(needle => bytes_prefix_arg(needle))? else {
                 return Err(crate::PyError::type_error(format!(
                     "{method} first arg must be bytes or a tuple of bytes, not {}",
                     type_name_of(needle)
@@ -28764,10 +28768,8 @@ fn bytes_split(args: &[PyObjectRef], forward: bool) -> Result<PyObjectRef, crate
     };
     // CPython 3.14 bytearray split keeps the receiver export across separator
     // buffer acquisition (gh-142560).
-    let receiver = crate::baseobjspace::simple_buffer_bytes(
-        pyre_object::gc_roots::shadow_stack_get(recv_slot),
-    )?
-    .expect("bytes/bytearray receiver always exports a buffer");
+    let receiver =
+        crate::baseobjspace::val_bytes(pyre_object::gc_roots::shadow_stack_get(recv_slot))?;
     let mut sep_buffer = None;
     let result = (|| {
         let _roots = pyre_object::gc_roots::push_roots();
@@ -30010,10 +30012,8 @@ pub(crate) fn descr_hex(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyEr
     // `_Py_strhex_with_sep` calls `len(sep)`, so this export makes a
     // re-entrant resize raise BufferError instead of invalidating the
     // receiver pointer/length pair (gh-143195).
-    let receiver = crate::baseobjspace::simple_buffer_bytes(
-        pyre_object::gc_roots::shadow_stack_get(recv_slot),
-    )?
-    .expect("bytes/bytearray receiver always exports a buffer");
+    let receiver =
+        crate::baseobjspace::val_bytes(pyre_object::gc_roots::shadow_stack_get(recv_slot))?;
     let result = (|| {
         let data = receiver.as_bytes();
         let Some(sep_obj) = sep_idx.map(|i| pyre_object::gc_roots::shadow_stack_get(recv_slot + i))

@@ -4,10 +4,9 @@
 //! Each variant tags the concrete exporter, so a byte read dispatches to that
 //! exporter's own storage accessor and a `bytes`/`bytearray`/`array` *subclass*
 //! is read through its own fields.  The concrete kind is decided once, at
-//! construction time, by the objspace-level `buffer_w` — which lives in the
-//! interpreter crate because picking the variant needs `isinstance_w`, a
-//! dependency pyre-object must not take.  The `memoryview` `BufferView` /
-//! `W_MemoryView` layers sit on top of this.
+//! construction time, by the exporter's own `buffer_w` (`w_bytes_buffer_w`,
+//! `w_bytearray_buffer_w`, `w_array_buffer_w`), next to its type.  The
+//! `memoryview` `BufferView` / `W_MemoryView` layers sit on top of this.
 
 use crate::pyobject::PyObjectRef;
 
