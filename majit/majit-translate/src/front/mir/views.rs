@@ -40,7 +40,7 @@ fn tyref_slice_item(ty: &TyRef, llbc: &Llbc) -> Option<crate::fat_ptr_layout::Sl
     use crate::fat_ptr_layout::SliceItem;
     let item = tyref_f1_shared_slice_item_node(ty, llbc)?;
     Some(
-        if node_is_str_repr_item(&item, llbc) || slice_item_node_is_object_pointer(&item, llbc) {
+        if node_is_str_repr_item(&item, llbc) || node_holds_gc_pointer(&item, llbc) {
             SliceItem::ListInterned
         } else if json_ty_scalar_element_spelling(&item, llbc).as_deref() == Some("u8") {
             SliceItem::Byte
@@ -50,6 +50,37 @@ fn tyref_slice_item(ty: &TyRef, llbc: &Llbc) -> Option<crate::fat_ptr_layout::Sl
             SliceItem::Raw
         },
     )
+}
+
+/// Whether a value of type `node` is or contains a GC pointer
+/// (`llmemory.GCREF` / `OBJECTPTR`). The GC traces no pointer inside raw
+/// memory, so a list of such items is a GcArray of instances (`rlist.py`
+/// `FixedSizeListRepr`), never a `CArrayPtr`. A pointer to other storage
+/// (`&T`, `*const T`, `Vec<T>`) contains none.
+fn node_holds_gc_pointer(node: &serde_json::Value, llbc: &Llbc) -> bool {
+    if slice_item_node_is_object_pointer(node, llbc) {
+        return true;
+    }
+    let ty = TyRef::Other(node.clone().into());
+    if tyref_decl_names_gcref(&ty, llbc) {
+        return true;
+    }
+    let Some(node) = strip_ty_indirections(node, llbc) else {
+        return false;
+    };
+    let Some(decl) = adt_node_def_id(node).and_then(|id| llbc.type_by_id(id)) else {
+        return false;
+    };
+    let fields: Vec<&FieldDecl> = match &decl.kind {
+        TypeDeclKind::Struct(fields) => fields.iter().collect(),
+        TypeDeclKind::Enum(variants) => variants.iter().flat_map(|v| &v.fields).collect(),
+        _ => return false,
+    };
+    fields.into_iter().any(|field| {
+        let field_ty = substitute_spill_typevars(&field.ty, node, llbc)
+            .unwrap_or_else(|| clone_tyref(&field.ty));
+        tyref_node(&field_ty, llbc).is_some_and(|node| node_holds_gc_pointer(node, llbc))
+    })
 }
 
 /// Declared result whose data word is an address and whose length goes
@@ -73,6 +104,9 @@ pub(in crate::front::mir) fn tyref_is_leftover_f1_slice_value(ty: &TyRef, llbc: 
         && tyref_pair_slice_item_kind(ty, llbc).is_none()
         && tyref_is_f1_two_word_field(ty, llbc)
         && !tyref_f1_slice_item_is_str_repr(ty, llbc)
+        && !tyref_node(ty, llbc)
+            .and_then(|node| strip_ty_indirections(node, llbc)?.get("Slice")?.get(0))
+            .is_some_and(|item| node_holds_gc_pointer(item, llbc))
 }
 
 /// `core::slice::iter::Iter<T>`, or a reference to one, whose `&[T]` is
@@ -92,19 +126,8 @@ pub(in crate::front::mir) fn tyref_is_leftover_f1_slice_iter(ty: &TyRef, llbc: &
 /// `Box<[T; N]>` is a sized array (thin in layout; `json_ty_is_statically_sized`
 /// Array). `Box<str>` / `Box<[u8]>` / `Box<[PyObjectRef]>` are other reprs.
 pub(in crate::front::mir) fn tyref_is_leftover_f1_fat_box(ty: &TyRef, llbc: &Llbc) -> bool {
-    tyref_is_leftover_f1_fat_box_from(ty, llbc, 0)
-}
-
-fn tyref_is_leftover_f1_fat_box_from(ty: &TyRef, llbc: &Llbc, depth: usize) -> bool {
-    if depth > 4 {
-        return false;
-    }
-    let cell = adt_path_of_tyref(ty, llbc).is_some_and(|p| {
-        let leaf = p.rsplit("::").next().unwrap_or(p.as_str());
-        leaf == "Cell" || leaf == "UnsafeCell"
-    });
-    if cell && let Some(inner) = tyref_adt_generics_type_arg(ty, 0, llbc) {
-        return tyref_is_leftover_f1_fat_box_from(&inner, llbc, depth + 1);
+    if let Some(inner) = tyref_cell_payload(ty, llbc) {
+        return tyref_is_leftover_f1_fat_box(&inner, llbc);
     }
     if !tyref_is_inline_fat_box(ty, llbc) {
         return false;
@@ -145,25 +168,16 @@ pub(in crate::front::mir) fn tyref_leftover_f1_address_data(ty: &TyRef, llbc: &L
 /// object-pointer slice and `Option<Box<[String]>>` keep the interned
 /// list, matching [`spelling_f1_fat_data_keeps_list_ref`].
 pub(in crate::front::mir) fn tyref_f1_fat_data_keeps_list_ref(ty: &TyRef, llbc: &Llbc) -> bool {
-    tyref_f1_fat_data_keeps_list_ref_from(ty, llbc, 0)
-}
-
-fn tyref_f1_fat_data_keeps_list_ref_from(ty: &TyRef, llbc: &Llbc, depth: usize) -> bool {
-    if depth > 4 {
-        return false;
-    }
     // Same Cell / UnsafeCell peel as `tyref_is_f1_fat_field_from_node`.
-    let cell = adt_path_of_tyref(ty, llbc).is_some_and(|p| {
-        let leaf = p.rsplit("::").next().unwrap_or(p.as_str());
-        leaf == "Cell" || leaf == "UnsafeCell"
-    });
-    if cell && let Some(inner) = tyref_adt_generics_type_arg(ty, 0, llbc) {
-        return tyref_f1_fat_data_keeps_list_ref_from(&inner, llbc, depth + 1);
+    if let Some(inner) = tyref_cell_payload(ty, llbc) {
+        return tyref_f1_fat_data_keeps_list_ref(&inner, llbc);
     }
     if let Some(payload) = crate::front::result_exc::tyref_option_payload(ty, llbc) {
-        return tyref_f1_fat_data_keeps_list_ref_from(&payload, llbc, depth + 1);
+        return tyref_f1_fat_data_keeps_list_ref(&payload, llbc);
     }
-    if tyref_f1_slice_item_is_str_repr(ty, llbc) || tyref_is_object_pointer_slice_storage(ty, llbc)
+    if tyref_f1_slice_item_is_str_repr(ty, llbc)
+        || tyref_is_object_pointer_slice_storage(ty, llbc)
+        || tyref_slice_item(ty, llbc) == Some(crate::fat_ptr_layout::SliceItem::ListInterned)
     {
         return true;
     }
@@ -176,7 +190,7 @@ fn tyref_f1_fat_data_keeps_list_ref_from(ty: &TyRef, llbc: &Llbc, depth: usize) 
         return false;
     };
     let peeled = strip_ty_indirections(pointee, llbc).unwrap_or(pointee);
-    tyref_f1_fat_data_keeps_list_ref_from(&TyRef::Other(peeled.clone().into()), llbc, depth + 1)
+    tyref_f1_fat_data_keeps_list_ref(&TyRef::Other(peeled.clone().into()), llbc)
 }
 
 /// Spelling of a list-interned F1 field (`Box<[String]>`,
@@ -4953,7 +4967,8 @@ impl<'a> Lowering<'a> {
     /// `Unsize` of `[T; N]` / `&[T; N]` / `Box<[T; N]>` to leftover F1
     /// `&[T]` / `Box<[T]>`: the array address and `N`
     /// (`rffi.ptradd` / `item_lltype_for_size`). Missing `N` or item
-    /// stride is `None` so the assignment fails loud.
+    /// stride is `None` so the assignment fails loud. The storage behind
+    /// the address is checked by [`Self::check_f1_array_storage`].
     pub(in crate::front::mir) fn leftover_f1_array_unsize_source(
         &mut self,
         mir_bb: usize,
@@ -4965,19 +4980,145 @@ impl<'a> Lowering<'a> {
         let PlaceKind::Local(local) = src.kind else {
             return None;
         };
-        let ptr = self
+        let array = self
             .local_var
             .get(local as usize)
             .and_then(|slot| slot.as_ref())
             .and_then(|value| value.one().ok())?;
         let bb_id = self.emit_bb(mir_bb);
-        let (retype, ptr) = push_ptr_to_unsigned_cast(&mut self.graph, bb_id, ptr);
-        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
-            result: Some(ptr.clone()),
-            kind: retype,
-        });
+        let address = push_cast_ptr_to_int(&mut self.graph, bb_id, array);
+        self.f1_array_addresses.push(address.clone());
+        let ptr = push_r_uint(&mut self.graph, bb_id, address);
         let len = self.emit_const_uint(mir_bb, n);
         Some((ptr, len))
+    }
+
+    /// Every array address the finished graph still takes for a leftover F1
+    /// data word is an address of storage the GC does not move. The word is
+    /// an integer, which is no root: a collection in the callee would leave
+    /// it dangling. `rffi.py` `get_nonmovingbuffer_ll` hands out the address
+    /// of a GC object only while it is pinned and kept alive.
+    pub(in crate::front::mir) fn check_f1_array_storage(&self) -> Result<(), LowerError> {
+        let casts = self
+            .graph
+            .iterblocks()
+            .into_iter()
+            .flat_map(|block| &block.operations)
+            .filter(|op| {
+                op.result
+                    .as_ref()
+                    .is_some_and(|result| self.f1_array_addresses.contains(result))
+            });
+        for cast in casts {
+            let OpKind::Call { args, .. } = &cast.kind else {
+                continue;
+            };
+            let raw = args
+                .first()
+                .and_then(crate::model::LinkArg::as_variable)
+                .is_some_and(|array| self.word_is_raw_address(array, &mut Vec::new()));
+            if !raw {
+                return Err(LowerError::Unsupported(format!(
+                    "{}: leftover F1 data word is the address of an array the GC may move",
+                    self.graph.name
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether `word` is an address on every path that defines it: an
+    /// integer-banked word (`history.py` `getkind` of a raw `Ptr`), a
+    /// global, a `Box` read from its field, or an inline field of one of
+    /// these. Any other word is a `Ref`: an array
+    /// built in this frame, and a `&[T; N]` parameter or call result, which
+    /// may be the array the other frame built.
+    fn word_is_raw_address(&self, word: &Variable, seen: &mut Vec<Variable>) -> bool {
+        if FunctionGraph::concretetype_of(word) == crate::model::ConcreteType::Signed {
+            return true;
+        }
+        // A back edge brings the word itself: the other links decide.
+        if seen.contains(word) {
+            return true;
+        }
+        seen.push(word.clone());
+        match producer_op(&self.graph, word).map(|op| &op.kind) {
+            Some(OpKind::ConstRefAddr(_)) => true,
+            // A global with no registered address is read as a nullary call
+            // of its own path (`resolve_place`).
+            Some(OpKind::Call {
+                target: CallTarget::FunctionPath { segments, .. },
+                args,
+                ..
+            }) if args.is_empty()
+                && self
+                    .llbc
+                    .iter_global_decls()
+                    .any(|global| static_key_segments(&global.item_meta.name) == *segments) =>
+            {
+                true
+            }
+            Some(OpKind::Input { ty, .. }) => matches!(ty, ValueType::Int | ValueType::Unsigned),
+            Some(OpKind::FieldRead { base, field, .. }) => {
+                self.field_is_declared_box(field)
+                    || (field.taken_by_address && self.word_is_raw_address(base, seen))
+            }
+            Some(kind) => crate::front::result_exc::identity_predecessor(kind)
+                .is_some_and(|source| self.word_is_raw_address(&source, seen)),
+            None => {
+                let mut sources = self
+                    .graph
+                    .iterblocks()
+                    .into_iter()
+                    .flat_map(|block| &block.exits)
+                    .filter_map(|link| {
+                        let inputs = &self.graph.block(link.target).inputargs;
+                        let pos = inputs.iter().position(|input| input == word)?;
+                        link.args.get(pos)
+                    })
+                    .peekable();
+                sources.peek().is_some()
+                    && sources.all(|source| {
+                        source
+                            .as_variable()
+                            .is_some_and(|source| self.word_is_raw_address(source, seen))
+                    })
+            }
+        }
+    }
+
+    /// Whether `field` is declared `Box<T>`. The word it holds is the
+    /// address of a Rust heap allocation.
+    fn field_is_declared_box(&self, field: &FieldDescriptor) -> bool {
+        let Some(owner_id) = field.owner_id else {
+            return false;
+        };
+        let declares_box = |path: &str, fields: &[FieldDecl]| {
+            majit_ir::descr::StructId::from_canonical(path) == owner_id
+                && fields.iter().enumerate().any(|(index, decl)| {
+                    field_decl_name(index, decl) == field.name
+                        && tyref_node(&decl.ty, self.llbc)
+                            .and_then(|node| type_node_box_pointee(node, self.llbc))
+                            .is_some()
+                })
+        };
+        self.llbc
+            .file
+            .translated
+            .type_decls
+            .iter()
+            .flatten()
+            .any(|td| {
+                let path =
+                    decl_path_for_tombstone(td.item_meta.name_path_str(), self.tombstoned_leaves);
+                match &td.kind {
+                    TypeDeclKind::Struct(fields) => declares_box(&path, fields),
+                    TypeDeclKind::Enum(variants) => variants.iter().any(|variant| {
+                        declares_box(&format!("{path}::{}", variant.name), &variant.fields)
+                    }),
+                    _ => false,
+                }
+            })
     }
 
     /// `(ptr, N, kind)` of `&a as &[T]`. A raw-buffer array local is
@@ -5931,19 +6072,15 @@ impl<'a> Lowering<'a> {
                 ("core::slice::<Impl>::get" | "core::slice::[v0]::get", _)
                     if args.len() == 2 && matches!(pair_lens.as_slice(), [(0, _)]) =>
                 {
-                    let recv_kind = self
-                        .pair_slice_kind(arg_tys[0].as_ref().expect("pair receiver"))
-                        .expect("pair receiver");
-                    let dest_kind = self.option_pair_slice_kind(&dest_ty).ok_or_else(|| {
-                        LowerError::Unsupported(format!(
-                            "bb{mir_bb}: pair slice passed to or returned from {name}"
-                        ))
-                    })?;
-                    if dest_kind != recv_kind {
+                    // `ll_slice_offset` strides by one word, so only a
+                    // word-item receiver has a subslice here.
+                    let recv_kind = arg_tys[0].as_ref().and_then(|ty| self.pair_slice_kind(ty));
+                    let dest_kind = self.option_pair_slice_kind(&dest_ty);
+                    let Some(recv_kind) = recv_kind.filter(|kind| dest_kind == Some(*kind)) else {
                         return Err(LowerError::Unsupported(format!(
                             "bb{mir_bb}: pair slice passed to or returned from {name}"
                         )));
-                    }
+                    };
                     let len = pair_lens[0].1.clone();
                     let index_ty = arg_tys
                         .get(1)
@@ -6150,12 +6287,7 @@ impl<'a> Lowering<'a> {
                             "bb{mir_bb}: residual {name} returns a pair slice"
                         )));
                     }
-                    let slot = self.emit_path_call(
-                        mir_bb,
-                        majit_ir::rvec::SLICE_LEN_SLOT_NEW,
-                        vec![],
-                        ValueType::Unsigned,
-                    );
+                    let slot = self.emit_return_len_slot(mir_bb, fd)?;
                     let target_op = self.pair_call_target(
                         mir_bb,
                         reg,
@@ -7227,7 +7359,7 @@ impl<'a> Lowering<'a> {
 
     /// `Option::ok_or` / `ok_or_else`, the combinators
     /// `rewire_option_ok_or_else_try_sites` rebuilds as an if/else.
-    fn is_option_ok_or(&self, reg: &RegularCall) -> bool {
+    pub(in crate::front::mir) fn is_option_ok_or(&self, reg: &RegularCall) -> bool {
         regular_call_name_path(reg, self.llbc).is_some_and(|path| {
             is_core_option_method(&path, "ok_or_else") || is_core_option_method(&path, "ok_or")
         })
@@ -7281,10 +7413,66 @@ impl<'a> Lowering<'a> {
         )))
     }
 
+    /// Which formals of a bodyless generic `fd` are leftover F1 slices once
+    /// `T` is the call's own type argument. `<[T]>::get` of `[SlotValue]`
+    /// takes `&[SlotValue]`, two words (`callparse.py` `getrinputs`).
+    /// [`Self::pair_or_window_fun_inputs`] reads a body's formals the same
+    /// way. A callee that returns a tuple (`align_to`, `split_at`) has none:
+    /// a residual call returns one word.
+    fn opaque_f1_slice_inputs(&self, fd: &FunDecl, generics: &serde_json::Value) -> Vec<bool> {
+        if crate::front::clause_spec::decl_has_unstructured_body(fd) {
+            return Vec::new();
+        }
+        let Some((types, consts)) =
+            crate::front::clause_spec::concrete_type_args(generics, self.llbc)
+        else {
+            return Vec::new();
+        };
+        if tyref_tuple_arity(&fd.signature.output, self.llbc) > 0 {
+            return Vec::new();
+        }
+        crate::front::clause_spec::substituted_signature(&fd.signature, self.llbc, &types, &consts)
+            .inputs
+            .iter()
+            .map(|ty| tyref_is_leftover_f1_slice_value(ty, self.llbc))
+            .collect()
+    }
+
+    /// The one-word slot a two-word result's length comes back through
+    /// (`callparse.py` `getrresult`). The slot is uninitialised memory, so
+    /// the callee must write it: its own body does, and a residual entry
+    /// does for the results [`residual_result_stores_ret_len`] names. A
+    /// callee with neither is not callable with a slot.
+    ///
+    /// [`residual_result_stores_ret_len`]: crate::codewriter::fnaddr_publication::residual_result_stores_ret_len
+    pub(in crate::front::mir) fn emit_return_len_slot(
+        &mut self,
+        mir_bb: usize,
+        fd: &FunDecl,
+    ) -> Result<Variable, LowerError> {
+        let look_inside = crate::front::clause_spec::decl_has_unstructured_body(fd)
+            && !fun_decl_is_dont_look_inside(self.llbc, fd, self.dont_look_inside);
+        if !look_inside
+            && !crate::codewriter::fnaddr_publication::residual_result_stores_ret_len(
+                &crate::ty_shape_of(&fd.signature.output, self.llbc, self.gc_struct_ids),
+            )
+        {
+            return Err(LowerError::Unsupported(format!(
+                "bb{mir_bb}: no residual entry of {} stores the returned length",
+                fd.item_meta.name_path_str()
+            )));
+        }
+        Ok(self.emit_path_call(
+            mir_bb,
+            majit_ir::rvec::SLICE_LEN_SLOT_NEW,
+            vec![],
+            ValueType::Unsigned,
+        ))
+    }
+
     /// The declaration of a callee that takes or returns pair slices: its
-    /// declared parameters must be pair slices exactly where the call passes
-    /// one, and its result one when `returns_pair`.  A generic callee, whose
-    /// `&[T]` is one word for every `T`, fails this.
+    /// parameters, at the call's type arguments, must be pair slices exactly
+    /// where the call passes one, and its result one when `returns_pair`.
     pub(in crate::front::mir) fn pair_callee_decl(
         &self,
         mir_bb: usize,
@@ -7302,10 +7490,11 @@ impl<'a> Lowering<'a> {
             .and_then(|id| self.llbc.fn_by_id(id))
             .ok_or_else(mismatch)?;
         let (input_flags, output_is_pair) = self.pair_or_window_fun_inputs(fd, &reg.generics);
-        let params_match = input_flags
-            .iter()
-            .enumerate()
-            .all(|(index, wants)| *wants == pair_lens.iter().any(|(at, _)| *at == index));
+        let opaque_f1 = self.opaque_f1_slice_inputs(fd, &reg.generics);
+        let params_match = input_flags.iter().enumerate().all(|(index, declared)| {
+            let wants = *declared || opaque_f1.get(index).copied().unwrap_or(false);
+            wants == pair_lens.iter().any(|(at, _)| *at == index)
+        });
         let result_matches = (output_is_pair
             || self.result_pair_slice_kind(&fd.signature.output).is_some()
             || tyref_result_ok_is_leftover_f1(

@@ -1090,10 +1090,6 @@ fn rust_heap_string_ptr_lltype() -> crate::translator::rtyper::lltypesystem::llt
 
 /// Rust-heap `{cap, ptr, len}` `String` from the lowleveltype STRUCT
 /// `_name` (`StringRepr.lowleveltype` is `Ptr(STR)`, not this struct).
-pub(crate) fn var_lltype_is_rust_heap_string(var: &crate::flowspace::model::Variable) -> bool {
-    lltype_is_rust_heap_string(var.concretetype().as_ref())
-}
-
 fn lltype_is_rust_heap_string(
     ll: Option<&crate::translator::rtyper::lltypesystem::lltype::LowLevelType>,
 ) -> bool {

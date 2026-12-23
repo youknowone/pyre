@@ -1500,6 +1500,7 @@ mod tests {
             error_ty: ValueType::Ref(None),
             niche: false,
             pair_slice_niche: false,
+            f1_payload: false,
             scalar_niche: false,
             niche_int_null: None,
             niche_null_cast: None,

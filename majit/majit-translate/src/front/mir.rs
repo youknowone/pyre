@@ -12902,7 +12902,7 @@ pub(crate) use self::operation::{
 pub(crate) use self::removeassert::bind_array_view_len_in_block;
 pub(crate) use self::strformat::{
     interpolant_is_rust_heap_string, interpolant_is_rust_heap_vec_string, stamp_as_rstr_str,
-    stamp_rust_heap_string_dest_annotation, var_lltype_is_rust_heap_string,
+    stamp_rust_heap_string_dest_annotation,
 };
 #[cfg(feature = "mir-frontend")]
 pub(crate) use self::views::tagged_formals_from_dont_look_inside_trampoline;
@@ -13675,6 +13675,22 @@ fn lower_unstructured_body(
                 result_exc_callee,
             )
         };
+        // The combinator below reads a tag and a payload field, which the
+        // two words of a leftover F1 Option do not have.
+        if lo.option_ok_or_else_try_sites.iter().any(|site| {
+            site.f1_payload
+                && lo.graph.blocks.iter().any(|block| {
+                    block
+                        .operations
+                        .iter()
+                        .any(|op| op.result.as_ref() == Some(&site.result_var))
+                })
+        }) {
+            return Err(LowerError::Unsupported(format!(
+                "{}: `?` on ok_or_else of an address-pair slice is not fused",
+                lo.graph.name
+            )));
+        }
         let (option_ok_or_else_sites, disc_combinator_sites): (Vec<_>, Vec<_>) =
             disc_combinator_sites
                 .into_iter()
@@ -14184,6 +14200,8 @@ fn lower_unstructured_body(
             )
             .map_err(LowerError::Unsupported)?;
         }
+        crate::front::result_exc::check_return_len_is_stored(&lo.graph)
+            .map_err(LowerError::Unsupported)?;
         if !lo.result_exc_call_results.is_empty()
             || !lo.toint_call_results.is_empty()
             || result_exc_callee
@@ -14300,6 +14318,7 @@ fn lower_unstructured_body(
         lo.graph.thread_undefined_field_bases();
         // `flowcontext.py` `fixeggblocks`, once the body is a finished graph.
         lo.graph.fixeggblocks();
+        lo.check_f1_array_storage()?;
         reject_rust_heap_string_attr_call(lo)?;
         // `binding(graph.getreturnvar())` after the body (`recursivecall`).
         lo.finish_return_binding();

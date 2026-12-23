@@ -7419,16 +7419,11 @@ impl<'a> Lowering<'a> {
         // the caller allocates `ret_len_slot_local` (`SLICE_LEN_SLOT_NEW`),
         // passes it, and reads the length (`SLICE_LEN_SLOT_TAKE`). Same
         // path as `lower_pair_call` residual pair-return.
-        if regular_call_fun_decl_id(&reg.kind)
+        if let Some(fd) = regular_call_fun_decl_id(&reg.kind)
             .and_then(|id| self.llbc.fn_by_id(id))
-            .is_some_and(|fd| self.pair_or_window_fun_inputs(fd, &reg.generics).1)
+            .filter(|fd| self.pair_or_window_fun_inputs(fd, &reg.generics).1)
         {
-            let slot = self.emit_path_call(
-                mir_bb,
-                majit_ir::rvec::SLICE_LEN_SLOT_NEW,
-                vec![],
-                ValueType::Unsigned,
-            );
+            let slot = self.emit_return_len_slot(mir_bb, fd)?;
             let target_op = self.pair_call_target(
                 mir_bb,
                 reg,

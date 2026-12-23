@@ -5308,6 +5308,187 @@ fn f1_box_u32_is_leftover_f1_fat_box() {
     );
 }
 
+/// `Box<item>` and `UnsafeCell<Box<item>>` with the cell's declaration at
+/// type id 1.
+fn f1_boxed_slice_and_cell(item: serde_json::Value) -> (serde_json::Value, serde_json::Value) {
+    let generics = |ty: serde_json::Value| {
+        serde_json::json!({
+            "regions": [], "types": [ty], "const_generics": [], "trait_refs": []
+        })
+    };
+    let box_ty = serde_json::json!({
+        "Adt": {"builtin": "Box", "generics": generics(serde_json::json!({"Slice": [item, null]}))}
+    });
+    let cell_ty = serde_json::json!({
+        "Adt": {"id": 1, "builtin": null, "generics": generics(box_ty.clone())}
+    });
+    (box_ty, cell_ty)
+}
+
+fn f1_unsafecell_decl() -> serde_json::Value {
+    serde_json::json!({
+        "def_id": 1,
+        "item_meta": window_meta(&["core", "cell", "UnsafeCell"], false),
+        "kind": {"Struct": [{
+            "name": "value",
+            "ty": {"TypeVar": {"Bound": [0, 0]}},
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}
+        }]}
+    })
+}
+
+/// A cell has the storage of its payload; a reference to that cell is one
+/// pointer word (`symbolic.py` `get_size`), like the reference to the box.
+#[test]
+fn f1_ref_to_cell_of_box_slice_is_not_fat_storage() {
+    use majit_charon_reader::ullbc::TyRef;
+
+    let holder = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "Holder"], true),
+        "kind": {"Struct": []}
+    });
+    let string = serde_json::json!({
+        "def_id": 2,
+        "item_meta": window_meta(&["alloc", "string", "String"], false),
+        "kind": {"Struct": []}
+    });
+    let llbc = window_llbc(vec![holder, f1_unsafecell_decl(), string], vec![]);
+    let by_value = |ty: &serde_json::Value| TyRef::Other(ty.clone().into());
+    let by_ref = |ty: &serde_json::Value, kind: &str| {
+        TyRef::Other(serde_json::json!({"Ref": ["Erased", ty, kind]}).into())
+    };
+    let u32_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
+    let (box_ty, cell_ty) = f1_boxed_slice_and_cell(u32_ty);
+    for owner in [&box_ty, &cell_ty] {
+        assert!(
+            super::tyref_is_leftover_f1_fat_box(&by_value(owner), &llbc)
+                && super::tyref_is_f1_two_word_field(&by_value(owner), &llbc),
+            "{owner} is two-word storage"
+        );
+        for kind in ["Shared", "Mut"] {
+            assert!(
+                !super::tyref_is_leftover_f1_fat_box(&by_ref(owner, kind), &llbc)
+                    && !super::tyref_is_f1_two_word_field(&by_ref(owner, kind), &llbc)
+                    && !super::tyref_leftover_f1_address_data(&by_ref(owner, kind), &llbc),
+                "{kind} reference to {owner} is one pointer word"
+            );
+        }
+    }
+    let string_ty = serde_json::json!({
+        "Adt": {"id": 2, "builtin": null, "generics": window_empty_generics()}
+    });
+    let (_, string_cell) = f1_boxed_slice_and_cell(string_ty);
+    assert!(
+        super::tyref_f1_fat_data_keeps_list_ref(&by_value(&string_cell), &llbc)
+            && super::tyref_f1_slice_item_is_str_repr(&by_value(&string_cell), &llbc),
+        "a cell of Box<[String]> holds the interned list"
+    );
+    assert!(
+        !super::tyref_f1_fat_data_keeps_list_ref(&by_ref(&string_cell, "Mut"), &llbc)
+            && !super::tyref_f1_slice_item_is_str_repr(&by_ref(&string_cell, "Mut"), &llbc),
+        "a reference to that cell is not the list"
+    );
+}
+
+/// `fn f(s: &mut CodeUnits) { s.units.get_mut(); }` with
+/// `units: UnsafeCell<Box<[u32]>>`: receiver and result are one word each,
+/// so the call is the cell-word identity and not a pair call.
+#[test]
+fn f1_unsafecell_get_mut_of_a_box_slice_is_one_word() {
+    let u32_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
+    let (box_ty, cell_ty) = f1_boxed_slice_and_cell(u32_ty);
+    let mut_ref = |ty: &serde_json::Value| serde_json::json!({"Ref": ["Erased", ty, "Mut"]});
+    let (box_ref, cell_ref) = (mut_ref(&box_ty), mut_ref(&cell_ty));
+    let holder_adt = serde_json::json!({
+        "Adt": {"id": 0, "builtin": null, "generics": window_empty_generics()}
+    });
+    let holder_ref = mut_ref(&holder_adt);
+    let usize_ty = window_usize();
+    let holder = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "CodeUnits"], true),
+        "kind": {"Struct": [{
+            "name": "units",
+            "ty": cell_ty,
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}
+        }]}
+    });
+    let units = window_place(
+        serde_json::json!({"Projection": [
+            window_place(serde_json::json!({"Projection": [
+                window_place(serde_json::json!({"Local": 1}), &holder_ref),
+                "Deref"
+            ]}), &holder_adt),
+            {"Field": [null, 0]}
+        ]}),
+        &cell_ty,
+    );
+    let get_mut = window_opaque_fun(
+        1,
+        &["core", "cell", "UnsafeCell", "get_mut"],
+        vec![cell_ref.clone()],
+        box_ref.clone(),
+    );
+    let (unwind, ret) = window_unwind_and_return_blocks();
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "units_mut"], true),
+        "signature": {"is_unsafe": false, "inputs": [holder_ref, usize_ty], "output": usize_ty},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 2, "locals": [
+                window_local(0, &usize_ty),
+                window_local(1, &holder_ref),
+                window_local(2, &usize_ty),
+                window_local(3, &cell_ref),
+                window_local(4, &box_ref)
+            ]},
+            "body": [
+                {
+                    "statements": [
+                        {"span": window_span(), "kind": {"Assign": [
+                            window_place(serde_json::json!({"Local": 0}), &usize_ty),
+                            {"Use": [{"Read": window_place(
+                                serde_json::json!({"Local": 2}), &usize_ty)}, "No"]}
+                        ]}},
+                        {"span": window_span(), "kind": {"Assign": [
+                            window_place(serde_json::json!({"Local": 3}), &cell_ref),
+                            {"Ref": {"place": units, "kind": "Mut", "ptr_metadata": null}}
+                        ]}}
+                    ],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Call": {
+                        "call": {
+                            "func": {"Regular": {
+                                "kind": {"Fun": 1},
+                                "generics": window_empty_generics()
+                            }},
+                            "args": [{"Move": window_place(
+                                serde_json::json!({"Local": 3}), &cell_ref)}]
+                        },
+                        "dest": window_place(serde_json::json!({"Local": 4}), &box_ref),
+                        "target": 2,
+                        "on_unwind": 1
+                    }}}
+                },
+                unwind,
+                ret
+            ]
+        }}
+    });
+    let llbc = window_llbc(vec![holder, f1_unsafecell_decl()], vec![caller, get_mut]);
+    let graph = crate::test_support::lower_function(&llbc, "units_mut")
+        .expect("a reference to the cell takes no length slot");
+    assert!(
+        !window_call_leafs(&graph)
+            .iter()
+            .any(|leaf| leaf == "get_mut"),
+        "UnsafeCell::get_mut is the cell word; graph={}",
+        graph.dump()
+    );
+}
+
 /// A box of a sized array is one word (`lltype.py` `FixedSizeArray`).
 #[test]
 fn box_fixed_array_is_thin_box() {
@@ -6751,6 +6932,69 @@ fn f1_field_passed_to_slice_formal_has_one_type_in_both_paths() {
         ),
         "the field's data word has one type, got {outcome:?}"
     );
+}
+
+/// An item that contains a GC pointer cannot lie in raw memory, so its
+/// slice is a list (`rlist.py` `FixedSizeListRepr`). An item that only
+/// points to other storage stays an address pair.
+#[test]
+fn slice_of_items_containing_a_gc_pointer_is_a_list() {
+    let object = interior_raw_mut(adt_node(0));
+    let word = i64_ty();
+    let variant = |name: &str, ty: serde_json::Value, tag: &str| {
+        serde_json::json!({
+            "name": name,
+            "fields": [{"name": null, "ty": ty, "attr_info": {
+                "attributes": [], "inline": null, "rename": null, "public": true
+            }}],
+            "discriminant": {"Scalar": {"Unsigned": ["Usize", tag]}}
+        })
+    };
+    let arg_enum = |def_id: u64, name: &str, payload: serde_json::Value| {
+        serde_json::json!({
+            "def_id": def_id,
+            "item_meta": window_meta(&["fixture", name], true),
+            "kind": {"Enum": [variant("Obj", payload, "0"), variant("Int", word.clone(), "1")]}
+        })
+    };
+    let llbc = window_llbc(
+        vec![
+            type_decl_struct(0, &["pyre_object", "pyobject", "PyObject"], vec![]),
+            arg_enum(1, "ObjArg", object.clone()),
+            interior_struct(
+                2,
+                &["fixture", "BorrowedArg"],
+                &[("tag", i64_ty()), ("arg", interior_shared(adt_node(1)))],
+                16,
+                &[0, 8],
+                false,
+            ),
+            interior_struct(
+                3,
+                &["fixture", "Nested"],
+                &[("tag", i64_ty()), ("arg", adt_node(1))],
+                24,
+                &[0, 8],
+                false,
+            ),
+        ],
+        vec![],
+    );
+    for (item, is_list) in [(1, true), (3, true), (2, false)] {
+        for ty in [
+            interior_shared(serde_json::json!({"Slice": [adt_node(item), null]})),
+            serde_json::json!({"Slice": [adt_node(item), null]}),
+        ] {
+            assert_eq!(
+                super::views::tyref_is_leftover_f1_slice_value(
+                    &TyRef::Other(ty.clone().into()),
+                    &llbc
+                ),
+                !is_list,
+                "type {item} as {ty}"
+            );
+        }
+    }
 }
 
 /// `xs[i]` of a `{data: Address, len}` slice: a struct item is
@@ -10110,6 +10354,622 @@ fn f1_residual_taking_u32_slice_passes_both_words() {
         "residual taking &[u32] is (data, len); graph={}",
         graph.dump()
     );
+}
+
+/// `s.{method}(..)` of `&[item]`, with `method` an opaque generic
+/// `core::slice::<Impl>` method returning `Option<payload>`. `index_ty` is
+/// the type of the second argument of `get`.
+fn lower_f1_slice_option_method(
+    mutability: &str,
+    mut types: Vec<serde_json::Value>,
+    item: serde_json::Value,
+    method: &str,
+    index_ty: Option<serde_json::Value>,
+    payload: serde_json::Value,
+) -> Result<FunctionGraph, super::LowerError> {
+    let type_var = |i: u64| serde_json::json!({"TypeVar": {"Bound": [0, i]}});
+    let slice_ref = |item: serde_json::Value| serde_json::json!({"Ref": ["Erased", {"Slice": [item, null]}, mutability]});
+    let slice_ty = slice_ref(item.clone());
+    let option_id = types.len() as u64;
+    let option_ty = named_adt(option_id, vec![payload]);
+    let public = serde_json::json!({
+        "attributes": [], "inline": null, "rename": null, "public": true
+    });
+    types.push(serde_json::json!({
+        "def_id": option_id,
+        "item_meta": window_meta(&["core", "option", "Option"], false),
+        "kind": {"Enum": [
+            {"name": "None", "fields": [],
+             "discriminant": {"Scalar": {"Unsigned": ["Usize", "0"]}}},
+            {"name": "Some",
+             "fields": [{"name": null, "ty": type_var(0), "attr_info": public}],
+             "discriminant": {"Scalar": {"Unsigned": ["Usize", "1"]}}}
+        ]}
+    }));
+    let mut inputs = vec![slice_ty.clone()];
+    let mut formals = vec![slice_ref(type_var(0))];
+    let mut type_args = vec![item];
+    if let Some(index_ty) = index_ty {
+        inputs.push(index_ty.clone());
+        formals.push(type_var(1));
+        type_args.push(index_ty);
+    }
+    lower_opaque_slice_call(types, inputs, formals, type_args, method, option_ty)
+}
+
+/// `fn f(inputs..) -> output { core::slice::<Impl>::method(inputs..) }`
+/// over a bodyless generic callee.
+fn lower_opaque_slice_call(
+    types: Vec<serde_json::Value>,
+    inputs: Vec<serde_json::Value>,
+    formals: Vec<serde_json::Value>,
+    type_args: Vec<serde_json::Value>,
+    method: &str,
+    output: serde_json::Value,
+) -> Result<FunctionGraph, super::LowerError> {
+    let mut locals = vec![window_local(0, &output)];
+    let mut args = Vec::new();
+    for (i, ty) in inputs.iter().enumerate() {
+        let local = i as u64 + 1;
+        locals.push(window_local(local, ty));
+        args.push(
+            serde_json::json!({"Read": window_place(serde_json::json!({"Local": local}), ty)}),
+        );
+    }
+    let (unwind, ret) = window_unwind_and_return_blocks();
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "f1_slice_option_method"], true),
+        "signature": {"is_unsafe": false, "inputs": inputs.clone(), "output": output.clone()},
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": inputs.len(), "locals": locals},
+            "body": [
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 1},
+                            "generics": {
+                                "regions": [],
+                                "types": type_args,
+                                "const_generics": [],
+                                "trait_refs": []
+                            }
+                        }},
+                        "args": args
+                    }, "dest": window_place(serde_json::json!({"Local": 0}), &output), "target": 2, "on_unwind": 1}}}
+                },
+                unwind,
+                ret
+            ]
+        }}
+    });
+    let callee = window_opaque_fun(1, &["core", "slice", "<Impl>", method], formals, output);
+    let llbc = window_llbc(types, vec![caller, callee]);
+    crate::test_support::lower_function(&llbc, "f1_slice_option_method")
+}
+
+/// Argument counts of the residual `core::slice::<Impl>::{method}` calls.
+fn residual_slice_method_arities(graph: &FunctionGraph, method: &str) -> Vec<usize> {
+    window_graph_ops(graph)
+        .iter()
+        .filter_map(|op| match &op.kind {
+            crate::model::OpKind::Call {
+                target: crate::model::CallTarget::FunctionPath { segments, .. },
+                args,
+                ..
+            } if segments.last().map(String::as_str) == Some(method) => Some(args.len()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `first` / `last` / `get` of a primitive item of an address pair
+/// (`fat_ptr_layout::slice_repr`) are bounded by the length word and read the
+/// item at its own width from the data word (`rffi.py` `CArrayPtr`).
+#[test]
+fn f1_scalar_slice_option_methods_are_bounded_by_the_length_word() {
+    use crate::model::OpKind;
+
+    let u32_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
+    let u16_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U16"}}});
+    for (item, width) in [(u32_ty, 4), (u16_ty, 2)] {
+        let item_ref = serde_json::json!({"Ref": ["Erased", item.clone(), "Shared"]});
+        for (method, index_ty) in [
+            ("first", None),
+            ("last", None),
+            ("get", Some(window_usize())),
+        ] {
+            let graph = lower_f1_slice_option_method(
+                "Shared",
+                vec![],
+                item.clone(),
+                method,
+                index_ty,
+                item_ref.clone(),
+            )
+            .unwrap_or_else(|err| panic!("lower {method} of &[{item}]: {err:?}"));
+            assert_eq!(
+                residual_slice_method_arities(&graph, method),
+                Vec::<usize>::new(),
+                "{method} is a bounds-checked item read; graph={}",
+                graph.dump()
+            );
+            let ops = window_graph_ops(&graph);
+            assert!(
+                !window_call_leafs(&graph).iter().any(|leaf| leaf == "__len")
+                    && !ops.iter().any(|op| matches!(
+                        op.kind,
+                        OpKind::ArrayLen { .. } | OpKind::ArrayRead { .. }
+                    )),
+                "{method} reads the data word as an address; graph={}",
+                graph.dump()
+            );
+            assert!(
+                ops.iter().any(|op| matches!(
+                    &op.kind,
+                    OpKind::RawLoad { itemsize, .. } if *itemsize == width
+                )),
+                "{method} reads one {width}-byte item; graph={}",
+                graph.dump()
+            );
+        }
+    }
+}
+
+/// An aggregate item has no element read, so the call stays residual and
+/// takes both words of `&[Wide]` (`callparse.py` `getrinputs`).
+#[test]
+fn f1_aggregate_slice_option_methods_pass_both_words() {
+    let wide = interior_c_struct(
+        0,
+        &["fixture", "Wide"],
+        &[("lhs", i64_ty()), ("rhs", i64_ty())],
+        16,
+        &[0, 8],
+        false,
+    );
+    let item = named_adt(0, vec![]);
+    let item_ref = serde_json::json!({"Ref": ["Erased", item.clone(), "Shared"]});
+    for (method, index_ty, arity) in [
+        ("first", None, 2),
+        ("last", None, 2),
+        ("get", Some(window_usize()), 3),
+    ] {
+        let graph = lower_f1_slice_option_method(
+            "Shared",
+            vec![wide.clone()],
+            item.clone(),
+            method,
+            index_ty,
+            item_ref.clone(),
+        )
+        .unwrap_or_else(|err| panic!("lower {method} of &[Wide]: {err:?}"));
+        assert_eq!(
+            residual_slice_method_arities(&graph, method),
+            vec![arity],
+            "{method} of an aggregate is residual over (data, len); graph={}",
+            graph.dump()
+        );
+        assert!(
+            !window_graph_ops(&graph)
+                .iter()
+                .any(|op| matches!(op.kind, crate::model::OpKind::ArrayRead { .. })),
+            "{method} does not stride the aggregate by one word; graph={}",
+            graph.dump()
+        );
+    }
+}
+
+/// `get` of `&[Counter]` is a place: the caller may write through the
+/// reference (`AtomicU64::fetch_add`). A packed `Copy` struct has no typed
+/// element address, so the call is rejected, not read as its one field.
+#[test]
+fn f1_wrapped_scalar_get_is_not_a_value_read() {
+    let counter = interior_c_struct(
+        0,
+        &["fixture", "Counter"],
+        &[("value", u64_ty())],
+        8,
+        &[0],
+        true,
+    );
+    let item = named_adt(0, vec![]);
+    let lowered = lower_f1_slice_option_method(
+        "Shared",
+        vec![counter],
+        item.clone(),
+        "get",
+        Some(window_usize()),
+        serde_json::json!({"Ref": ["Erased", item, "Shared"]}),
+    );
+    match lowered {
+        Err(super::LowerError::Unsupported(msg)) => {
+            assert!(msg.contains("get of an address-pair slice"), "{msg}");
+        }
+        other => panic!(
+            "expected Unsupported, got {:?}",
+            other.map(|graph| graph.dump())
+        ),
+    }
+}
+
+/// `last_mut` of `&mut [u32]` is a place. `&mut [T]` is not a pair of
+/// this kind, so the item is never loaded through a data word.
+#[test]
+fn mut_slice_last_mut_loads_no_item_value() {
+    let u32_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
+    for (method, index_ty) in [("last_mut", None), ("get_mut", Some(window_usize()))] {
+        let lowered = lower_f1_slice_option_method(
+            "Mut",
+            vec![],
+            u32_ty.clone(),
+            method,
+            index_ty,
+            serde_json::json!({"Ref": ["Erased", u32_ty, "Mut"]}),
+        );
+        if let Ok(graph) = lowered {
+            assert!(
+                !window_graph_ops(&graph)
+                    .iter()
+                    .any(|op| matches!(op.kind, crate::model::OpKind::RawLoad { .. })),
+                "{method}; graph={}",
+                graph.dump()
+            );
+        }
+    }
+}
+
+/// `get(range)` of a leftover F1 receiver is rejected: `ll_slice_offset`
+/// strides by one word.
+#[test]
+fn f1_slice_get_range_is_rejected() {
+    let u32_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
+    let public = serde_json::json!({
+        "attributes": [], "inline": null, "rename": null, "public": true
+    });
+    let range = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["core", "ops", "range", "Range"], true),
+        "kind": {"Struct": [
+            {"name": "start", "ty": window_usize(), "attr_info": public},
+            {"name": "end", "ty": window_usize(), "attr_info": public}
+        ]}
+    });
+    let subslice = serde_json::json!({"Ref": ["Erased", {"Slice": [u32_ty, null]}, "Shared"]});
+    let lowered = lower_f1_slice_option_method(
+        "Shared",
+        vec![range],
+        u32_ty,
+        "get",
+        Some(named_adt(0, vec![])),
+        subslice,
+    );
+    match lowered {
+        Err(super::LowerError::Unsupported(msg)) => assert!(
+            msg.contains("pair slice passed to or returned from core::slice::<Impl>::get"),
+            "{msg}"
+        ),
+        other => panic!("expected Unsupported, got {:?}", other.map(|g| g.dump())),
+    }
+}
+
+/// `[u32; 4]`, `&[u32; 4]` and `&[u32]`.
+fn f1_array_types() -> (serde_json::Value, serde_json::Value, serde_json::Value) {
+    let u32_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
+    let array = serde_json::json!({"Array": [
+        u32_ty,
+        [{"Integer": {"Unsigned": ["Usize", "4"]}}, {"Scalar": {"Integer": {"Unsigned": "Usize"}}}],
+        null
+    ]});
+    let array_ref = serde_json::json!({"Ref": ["Erased", array, "Shared"]});
+    let slice_ref = serde_json::json!({"Ref": ["Erased", {"Slice": [u32_ty, null]}, "Shared"]});
+    (array, array_ref, slice_ref)
+}
+
+/// `static TABLE: [u32; 4]` as global 1, with its address registered.
+fn f1_static_array() -> (Vec<serde_json::Value>, crate::HostStaticAddrs<'static>) {
+    let (array, _, _) = f1_array_types();
+    let globals = vec![
+        serde_json::Value::Null,
+        serde_json::json!({
+            "def_id": 1,
+            "item_meta": window_meta(&["fixture", "TABLE"], true),
+            "global_kind": "Static",
+            "ty": array
+        }),
+    ];
+    let addrs = crate::HostStaticAddrs {
+        refs: &[("fixture::TABLE", 0x1110)],
+        ..Default::default()
+    };
+    (globals, addrs)
+}
+
+fn f1_borrow(place: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"Ref": {"place": place, "kind": "Shared", "ptr_metadata": null}})
+}
+
+/// `array as &[u32]` passes the array's address as an integer, so the array
+/// has to stay where it is: a static, or the heap array a `Box` field holds.
+/// An array built in the frame is a GC object, and a `&[u32; 4]` parameter
+/// may be the array its caller built.
+#[test]
+fn f1_array_unsize_takes_only_storage_the_gc_does_not_move() {
+    use crate::model::OpKind;
+
+    let u32_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
+    let bool_ty = serde_json::json!({"Scalar": "Bool"});
+    let (array, array_ref, slice_ref) = f1_array_types();
+    let box_ty = serde_json::json!({"Adt": {"builtin": "Box", "generics": {
+        "regions": [], "types": [array], "const_generics": [], "trait_refs": []
+    }}});
+    let holder = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "Holder"], true),
+        "kind": {"Struct": [{
+            "name": "items",
+            "ty": box_ty,
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}
+        }]}
+    });
+    let holder_adt = named_adt(0, vec![]);
+    let holder_ref = serde_json::json!({"Ref": ["Erased", holder_adt, "Shared"]});
+    let local = |i: u64, ty: &serde_json::Value| window_place(serde_json::json!({"Local": i}), ty);
+    let project = |place: serde_json::Value, elem: serde_json::Value, ty: &serde_json::Value| {
+        window_place(serde_json::json!({"Projection": [place, elem]}), ty)
+    };
+    let assign = |dest: serde_json::Value, rvalue: serde_json::Value| {
+        let kind = serde_json::json!({"Assign": [dest, rvalue]});
+        serde_json::json!({"span": window_span(), "kind": kind})
+    };
+    let block = |statements: Vec<serde_json::Value>, terminator: serde_json::Value| {
+        serde_json::json!({
+            "statements": statements,
+            "kind": "Regular",
+            "terminator": {"span": window_span(), "kind": terminator}
+        })
+    };
+    let goto = |target: u64| serde_json::json!({"Goto": {"target": target}});
+    let lower = |arg: &serde_json::Value, mut blocks: Vec<serde_json::Value>, registered: bool| {
+        blocks.push(block(
+            vec![assign(
+                local(0, &slice_ref),
+                serde_json::json!({"UnaryOp": [
+                    {"Cast": {"Unsize": [array_ref, slice_ref, {"Length": null}]}},
+                    {"Move": local(2, &array_ref)}
+                ]}),
+            )],
+            serde_json::json!("Return"),
+        ));
+        let caller = serde_json::json!({
+            "def_id": 0,
+            "item_meta": window_meta(&["fixture", "f1_array_unsize"], true),
+            "signature": {"is_unsafe": false, "inputs": [arg], "output": slice_ref},
+            "body": {"Unstructured": {
+                "span": window_span(),
+                "locals": {"arg_count": 1, "locals": [
+                    window_local(0, &slice_ref),
+                    window_local(1, arg),
+                    window_local(2, &array_ref),
+                    window_local(3, &array)
+                ]},
+                "body": blocks
+            }}
+        });
+        let (globals, mut addrs) = f1_static_array();
+        if !registered {
+            addrs = crate::HostStaticAddrs::default();
+        }
+        let llbc = window_llbc_with_globals(vec![holder.clone()], vec![caller], globals);
+        crate::test_support::lower_function_with_static_addrs(&llbc, "f1_array_unsize", addrs)
+    };
+    let table = || {
+        let global = serde_json::json!({"Global": {"generics": window_empty_generics(), "id": 1}});
+        assign(
+            local(2, &array_ref),
+            f1_borrow(window_place(global, &array)),
+        )
+    };
+    let literal = || {
+        let items: Vec<_> = (0..4)
+            .map(|i: u32| {
+                serde_json::json!({"Const": [
+                    {"Integer": {"Unsigned": ["U32", i.to_string()]}}, u32_ty
+                ]})
+            })
+            .collect();
+        let ctor = serde_json::json!({"Aggregate": [array, items]});
+        vec![
+            assign(local(3, &array), ctor),
+            assign(local(2, &array_ref), f1_borrow(local(3, &array))),
+        ]
+    };
+    let boxed = {
+        let owner = project(
+            local(1, &holder_ref),
+            serde_json::json!("Deref"),
+            &holder_adt,
+        );
+        let field = project(owner, serde_json::json!({"Field": [null, 0]}), &box_ty);
+        let items = project(field, serde_json::json!("Deref"), &array);
+        assign(local(2, &array_ref), f1_borrow(items))
+    };
+    for (what, arg, statement, registered) in [
+        ("static", &bool_ty, table(), true),
+        (
+            "static with no registered address",
+            &bool_ty,
+            table(),
+            false,
+        ),
+        ("Box field", &holder_ref, boxed, true),
+    ] {
+        let graph = lower(arg, vec![block(vec![statement], goto(1))], registered)
+            .unwrap_or_else(|err| panic!("lower {what}: {err:?}"));
+        assert!(
+            window_graph_ops(&graph)
+                .iter()
+                .any(|op| matches!(op.kind, OpKind::ConstUInt(4)))
+                && window_call_leafs(&graph)
+                    .iter()
+                    .any(|leaf| leaf == "cast_ptr_to_int"),
+            "{what}: the array address and N; graph={}",
+            graph.dump()
+        );
+    }
+
+    let parameter = assign(
+        local(2, &array_ref),
+        serde_json::json!({"Use": [{"Read": local(1, &array_ref)}, "No"]}),
+    );
+    let branch = serde_json::json!({"Switch": {
+        "discr": {"Read": local(1, &bool_ty)}, "targets": {"If": [1, 2]}
+    }});
+    for (what, arg, blocks) in [
+        ("literal", &bool_ty, vec![block(literal(), goto(1))]),
+        (
+            "parameter",
+            &array_ref,
+            vec![block(vec![parameter], goto(1))],
+        ),
+        (
+            "literal on one path",
+            &bool_ty,
+            vec![
+                block(vec![], branch),
+                block(vec![table()], goto(3)),
+                block(literal(), goto(3)),
+            ],
+        ),
+    ] {
+        match lower(arg, blocks, true) {
+            Err(super::LowerError::Unsupported(msg)) => {
+                assert!(msg.contains("an array the GC may move"), "{what}: {msg}");
+            }
+            other => panic!(
+                "{what}: expected Unsupported, got {:?}",
+                other.map(|graph| graph.dump())
+            ),
+        }
+    }
+}
+
+/// The slot of a returned length is uninitialised memory, so a bodyless
+/// callee is callable only when its residual entry stores that word:
+/// `&[u32]` has such an entry, `&[Wide]` and `Option<&[u32]>` have none.
+#[test]
+fn a_bodyless_callee_that_never_stores_the_length_is_rejected() {
+    let wide = interior_c_struct(
+        0,
+        &["fixture", "Wide"],
+        &[("lhs", i64_ty()), ("rhs", i64_ty())],
+        16,
+        &[0, 8],
+        false,
+    );
+    let option = serde_json::json!({
+        "def_id": 1,
+        "item_meta": window_meta(&["core", "option", "Option"], false),
+        "kind": {"Enum": [
+            {
+                "name": "None",
+                "fields": [],
+                "discriminant": {"Scalar": {"Unsigned": ["Usize", "0"]}}
+            },
+            {
+                "name": "Some",
+                "fields": [{
+                    "name": null,
+                    "ty": {"TypeVar": {"Bound": [0, 0]}},
+                    "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}
+                }],
+                "discriminant": {"Scalar": {"Unsigned": ["Usize", "1"]}}
+            }
+        ]}
+    });
+    let shared = |item: serde_json::Value| serde_json::json!({"Ref": ["Erased", {"Slice": [item, null]}, "Shared"]});
+    let u32_slice = shared(serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}}));
+    let wide_slice = shared(named_adt(0, vec![]));
+    let option_slice = serde_json::json!({"Adt": {
+        "id": 1,
+        "builtin": null,
+        "generics": {
+            "regions": [],
+            "types": [u32_slice.clone()],
+            "const_generics": [],
+            "trait_refs": []
+        }
+    }});
+    let lower = |input: &serde_json::Value, output: serde_json::Value| {
+        lower_opaque_slice_call(
+            vec![wide.clone(), option.clone()],
+            vec![input.clone()],
+            vec![input.clone()],
+            vec![],
+            "opaque_tail",
+            output,
+        )
+    };
+    let graph = lower(&u32_slice, u32_slice.clone())
+        .unwrap_or_else(|err| panic!("&[u32] has a residual entry: {err:?}"));
+    let leafs = window_call_leafs(&graph);
+    assert!(
+        leafs.iter().any(|leaf| leaf == "ll_slice_len_slot_new"),
+        "the returned length comes back through a slot; leafs={leafs:?}"
+    );
+    for (input, output) in [
+        (&wide_slice, wide_slice.clone()),
+        (&u32_slice, option_slice),
+    ] {
+        match lower(input, output.clone()) {
+            Err(super::LowerError::Unsupported(msg)) => assert!(
+                msg.contains(
+                    "no residual entry of core::slice::<Impl>::opaque_tail stores the returned length"
+                ),
+                "{output}: {msg}"
+            ),
+            other => panic!(
+                "{output}: expected Unsupported, got {:?}",
+                other.map(|graph| graph.dump())
+            ),
+        }
+    }
+}
+
+/// `align_to` returns a tuple of slices. A residual call returns one word,
+/// so the lengths have nowhere to go.
+#[test]
+fn f1_slice_align_to_is_rejected() {
+    let u32_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
+    let u8_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U8"}}});
+    let slice = |item: serde_json::Value| serde_json::json!({"Ref": ["Erased", {"Slice": [item, null]}, "Shared"]});
+    let output = serde_json::json!({"Adt": {
+        "builtin": "Tuple",
+        "generics": {
+            "regions": [],
+            "types": [slice(u32_ty.clone()), slice(u8_ty.clone()), slice(u32_ty.clone())],
+            "const_generics": [],
+            "trait_refs": []
+        }
+    }});
+    let lowered = lower_opaque_slice_call(
+        vec![],
+        vec![slice(u32_ty.clone())],
+        vec![slice(serde_json::json!({"TypeVar": {"Bound": [0, 0]}}))],
+        vec![u32_ty, u8_ty],
+        "align_to",
+        output,
+    );
+    match lowered {
+        Err(super::LowerError::Unsupported(msg)) => assert!(
+            msg.contains("pair slice passed to or returned from core::slice::<Impl>::align_to"),
+            "{msg}"
+        ),
+        other => panic!("expected Unsupported, got {:?}", other.map(|g| g.dump())),
+    }
 }
 
 /// `s.iter().{adapter}(..)`, with `adapter` the path of an opaque method

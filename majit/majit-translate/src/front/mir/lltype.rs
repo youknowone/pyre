@@ -8518,7 +8518,7 @@ pub(in crate::front::mir) fn tyref_is_string_adt(ty: &TyRef, llbc: &Llbc) -> boo
         .and_then(|id| llbc.type_by_id(id))
         .is_some_and(|td| {
             let path = td.item_meta.name_path_str();
-            path == "alloc::string::String" || td.item_meta.name_path_stripped() == "string::String"
+            path == "alloc::string::String"
         })
 }
 
@@ -16271,12 +16271,28 @@ pub(in crate::front::mir) fn tyref_is_inline_fat_ptr(ty: &TyRef, llbc: &Llbc) ->
     tyref_is_inline_fat_box(ty, llbc) || tyref_is_fat_ref(ty, llbc)
 }
 
+/// `T` of a `Cell<T>` / `UnsafeCell<T>` held by value: the cell has the
+/// storage of its payload. A reference to the cell is one pointer word
+/// (`symbolic.py` `get_size`), so it answers `None`;
+/// [`adt_path_of_tyref`] peels that `Ref`.
+pub(in crate::front::mir) fn tyref_cell_payload(ty: &TyRef, llbc: &Llbc) -> Option<TyRef> {
+    let node = strip_ty_indirections(tyref_node(ty, llbc)?, llbc)?;
+    if node.get("Ref").is_some() {
+        return None;
+    }
+    let path = adt_path_of_tyref(ty, llbc)?;
+    if !crate::fat_ptr_layout::is_transparent_cell_path(&path) {
+        return None;
+    }
+    tyref_adt_generics_type_arg(ty, 0, llbc)
+}
+
 /// F1 fat-pointer field: two-word slice/str storage, including `Option`
 /// and a transparent cell wrapper. Dyn fat is F2. `&&[T]` is one pointer
 /// word. Decided from the type node so a thin `&Box<[T]>` stays one word
 /// (`type_node_box_pointee` does not peel `Ref`; `symbolic.py` `get_size`).
 pub(in crate::front::mir) fn tyref_is_f1_fat_field(ty: &TyRef, llbc: &Llbc) -> bool {
-    tyref_is_f1_fat_field_from_node(ty, llbc, 0)
+    tyref_is_f1_fat_field_from_node(ty, llbc)
 }
 
 /// Two-word F1 field storage. `Option<&str>` is one `Ptr(STR)` word
@@ -16305,24 +16321,13 @@ pub(in crate::front::mir) fn tyref_is_f1_shared_fat_slice(ty: &TyRef, llbc: &Llb
 /// `String` interned as that word). A list of those items is a GcArray of
 /// `Ptr(STR)` (`rlist.py`), not leftover F1 Address items.
 pub(in crate::front::mir) fn tyref_f1_slice_item_is_str_repr(ty: &TyRef, llbc: &Llbc) -> bool {
-    tyref_f1_slice_item_is_str_repr_from(ty, llbc, 0)
-}
-
-fn tyref_f1_slice_item_is_str_repr_from(ty: &TyRef, llbc: &Llbc, depth: usize) -> bool {
-    if depth > 4 {
-        return false;
-    }
     if let Some(item) = tyref_f1_shared_slice_item_node(ty, llbc)
         .or_else(|| tyref_bare_slice_item(ty, llbc).map(std::borrow::Cow::Borrowed))
     {
         return node_is_str_repr_item(&item, llbc);
     }
-    let cell = adt_path_of_tyref(ty, llbc).is_some_and(|p| {
-        let leaf = p.rsplit("::").next().unwrap_or(p.as_str());
-        leaf == "Cell" || leaf == "UnsafeCell"
-    });
-    if cell && let Some(inner) = tyref_adt_generics_type_arg(ty, 0, llbc) {
-        return tyref_f1_slice_item_is_str_repr_from(&inner, llbc, depth + 1);
+    if let Some(inner) = tyref_cell_payload(ty, llbc) {
+        return tyref_f1_slice_item_is_str_repr(&inner, llbc);
     }
     let Some(node) = tyref_node(ty, llbc) else {
         return false;
@@ -16331,7 +16336,7 @@ fn tyref_f1_slice_item_is_str_repr_from(ty: &TyRef, llbc: &Llbc, depth: usize) -
         return false;
     };
     let peeled = strip_ty_indirections(pointee, llbc).unwrap_or(pointee);
-    tyref_f1_slice_item_is_str_repr_from(&TyRef::Other(peeled.clone().into()), llbc, depth + 1)
+    tyref_f1_slice_item_is_str_repr(&TyRef::Other(peeled.clone().into()), llbc)
 }
 
 /// Item of `&[T]` / `[T]` whose Repr is `StringRepr` (`rstr.py` /
@@ -16382,10 +16387,7 @@ pub(in crate::front::mir) fn tyref_f1_shared_slice_item_bytes(
     json_ty_byte_size(&item, llbc)
 }
 
-fn tyref_is_f1_fat_field_from_node(ty: &TyRef, llbc: &Llbc, depth: usize) -> bool {
-    if depth > 4 {
-        return false;
-    }
+fn tyref_is_f1_fat_field_from_node(ty: &TyRef, llbc: &Llbc) -> bool {
     if tyref_is_object_pointer_slice_storage(ty, llbc) {
         return false;
     }
@@ -16405,12 +16407,8 @@ fn tyref_is_f1_fat_field_from_node(ty: &TyRef, llbc: &Llbc, depth: usize) -> boo
     if tyref_strips_to_str(ty, llbc) {
         return false;
     }
-    let cell = adt_path_of_tyref(ty, llbc).is_some_and(|p| {
-        let leaf = p.rsplit("::").next().unwrap_or(p.as_str());
-        leaf == "Cell" || leaf == "UnsafeCell"
-    });
-    if cell && let Some(inner) = tyref_adt_generics_type_arg(ty, 0, llbc) {
-        return tyref_is_f1_fat_field_from_node(&inner, llbc, depth + 1);
+    if let Some(inner) = tyref_cell_payload(ty, llbc) {
+        return tyref_is_f1_fat_field_from_node(&inner, llbc);
     }
     if tyref_is_inline_fat_box(ty, llbc) {
         return true;
@@ -16451,7 +16449,7 @@ fn tyref_is_f1_fat_field_from_node(ty: &TyRef, llbc: &Llbc, depth: usize) -> boo
         if tyref_is_mut_u8_slice(&payload, llbc) {
             return false;
         }
-        if tyref_is_f1_fat_field_from_node(&payload, llbc, depth + 1) {
+        if tyref_is_f1_fat_field_from_node(&payload, llbc) {
             return true;
         }
         // Shared fat `&[T]` / `&str` payload. `Option<&str>` is still

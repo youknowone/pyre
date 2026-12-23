@@ -952,11 +952,10 @@ impl<'a> Lowering<'a> {
         // `ClassRepr.getvtable`). A generic translation subject is
         // substituted with the call's `generics.types` (`hash_of<Q>` with
         // `Q = [u8]` → `&[u8]`). Generic `core::slice::<Impl>::get` is
-        // opaque (no unstructured body) and still spells `&[T]`; splicing
-        // the window length there makes `pair_callee_decl` reject the
-        // call. Those sites keep the data word as the receiver and leave
-        // the length in the frame (`slice_get` reads it via FatLen / the
-        // recorded diamond). A trait-method receiver is the data word
+        // opaque (no unstructured body) and still spells `&[T]`: a u8
+        // window keeps the data word as the receiver there, and a leftover
+        // F1 slice passes both words (`pair_callee_decl` reads the formal at
+        // the call's type arguments). A trait-method receiver is the data word
         // even when the call-site operand is fat dyn: the vtable word
         // selects the function (`MethodsPBCRepr` / `indirect_call`).
         let dest_is_fat_dyn = tyref_is_fat_dyn(&call.dest.ty, self.llbc);
@@ -967,22 +966,26 @@ impl<'a> Lowering<'a> {
                 self.llbc,
                 self.static_addrs.error_carrier,
             );
-        let (pair_input_is_pair_or_window, callee_output_is_pair): (Vec<bool>, bool) =
-            match &call.func {
-                CallFunc::Regular(reg) => regular_call_fun_decl_id(&reg.kind)
-                    .and_then(|id| self.llbc.fn_by_id(id))
-                    .map(|fd| {
-                        let (inputs, output) = self.pair_or_window_fun_inputs(fd, &reg.generics);
-                        (
-                            inputs,
-                            output
-                                && fd.is_global_initializer().is_none()
-                                && !fundecl_is_promoted_const(fd),
-                        )
-                    })
-                    .unwrap_or_default(),
-                _ => (Vec::new(), false),
-            };
+        let callee_decl = match &call.func {
+            CallFunc::Regular(reg) => regular_call_fun_decl_id(&reg.kind)
+                .and_then(|id| self.llbc.fn_by_id(id))
+                .map(|fd| (fd, &reg.generics)),
+            _ => None,
+        };
+        let (pair_input_is_pair_or_window, callee_output_is_pair): (Vec<bool>, bool) = callee_decl
+            .map(|(fd, generics)| {
+                let (inputs, output) = self.pair_or_window_fun_inputs(fd, generics);
+                (
+                    inputs,
+                    output
+                        && fd.is_global_initializer().is_none()
+                        && !fundecl_is_promoted_const(fd),
+                )
+            })
+            .unwrap_or_default();
+        let ret_len_callee = callee_decl
+            .map(|(fd, _)| fd)
+            .filter(|_| callee_output_is_pair);
         let callee_output_is_fat_dyn = callee_output_is_pair && dest_is_fat_dyn;
         // Leftover F1 `{data, len}` is not a CCHARP window
         // (`callparse.py` `getrresult` from the callee signature).
@@ -1333,6 +1336,35 @@ impl<'a> Lowering<'a> {
             .iter()
             .find(|(index, _)| *index == 0)
             .map(|(_, len)| len.clone());
+        // `first` / `last` / `get` of a leftover F1 receiver is
+        // `(data, len, ..)`. Their recorded diamonds bound by that length.
+        let f1_recv_words = usize::from(
+            window_recv_len.is_some()
+                && first_arg_ty
+                    .as_ref()
+                    .is_some_and(|ty| tyref_is_leftover_f1_slice_value(ty, self.llbc)),
+        );
+        // Their item is read at the descr of `T` (`rffi.py` `CArrayPtr`).
+        // Only a scalar is read: the referent of a cell or an atomic stays a
+        // place, so its call stays residual and returns the item address.
+        let f1_raw_item = first_arg_ty
+            .as_ref()
+            .filter(|_| f1_recv_words == 1)
+            .and_then(|ty| tyref_slice_elem(ty, self.llbc))
+            .and_then(|elem| {
+                primitive_scalar_cell_descr(
+                    &TyRef::Other(elem.clone().into()),
+                    self.llbc,
+                    self.gc_struct_ids,
+                )
+            })
+            .map(
+                |(item_ty, itemsize, is_item_signed)| crate::model::RawWordDescr {
+                    item_ty,
+                    itemsize,
+                    is_item_signed,
+                },
+            );
         // Full `name_path()` of a `CallKind::Fun` callee, captured for the
         // `Result<T, PyError>` scope decision at the `?`-diamond capture
         // site below: the built `CallTarget::Method` keeps only the leaf,
@@ -10232,6 +10264,31 @@ impl<'a> Lowering<'a> {
         } else {
             false
         };
+        // The Option of a leftover F1 slice is a nullable data word and a
+        // length word, with no tag and no payload field. Only the fused `?`
+        // reads it that way; the call takes both words for it.
+        let f1_option_len = if first_arg_ty
+            .as_ref()
+            .is_some_and(|ty| tyref_option_payload_is_leftover_f1(ty, self.llbc))
+            && let CallFunc::Regular(reg) = &call.func
+            && self.is_option_ok_or(reg)
+        {
+            let len = match arg_operands.first() {
+                Some(Operand::Copy(place) | Operand::Move(place))
+                    if captured_option_ok_or_else_try =>
+                {
+                    self.leftover_f1_len_word(mir_bb, place)?
+                }
+                _ => None,
+            };
+            Some(len.ok_or_else(|| {
+                LowerError::Unsupported(format!(
+                    "bb{mir_bb}: ok_or on an Option of an address-pair slice without `?`"
+                ))
+            })?)
+        } else {
+            None
+        };
         // `Option::ok_or_else` is a combinator (`DiscCombinator::OptionOkOrElse`),
         // not a transformed `Result<T, PyError>` callee.  Capturing it as a
         // scoped call remints the residual Method / FunctionPath as a payload
@@ -11221,7 +11278,7 @@ impl<'a> Lowering<'a> {
             args,
             ..
         } = &op_kind
-            && args.len() == 1
+            && args.len() == 1 + f1_recv_words
             && call_path_ends_with(segments, &["slice", "<Impl>", "first"])
             && let Some(mut site) = self.recognize_slice_first_site(&call.dest.ty, &result_var)?
         {
@@ -11232,6 +11289,7 @@ impl<'a> Lowering<'a> {
                 slice_first_element.clone(),
             );
             site.object_array_type_id = slice_object_array_type_id.clone();
+            site.raw_item = f1_raw_item.clone();
             self.slice_first_sites.push(site);
         }
         // `<[T]>::last(slice)` is `first` with index `len-1` and the
@@ -11241,7 +11299,7 @@ impl<'a> Lowering<'a> {
             args,
             ..
         } = &op_kind
-            && args.len() == 1
+            && args.len() == 1 + f1_recv_words
             && call_path_ends_with(segments, &["slice", "<Impl>", "last"])
             && let Some(mut site) = self.recognize_slice_first_site(&call.dest.ty, &result_var)?
         {
@@ -11253,6 +11311,7 @@ impl<'a> Lowering<'a> {
                 slice_first_element.clone(),
             );
             site.object_array_type_id = slice_object_array_type_id.clone();
+            site.raw_item = f1_raw_item.clone();
             self.slice_first_sites.push(site);
         }
         // `<[T]>::last_mut(slice)` is `last` for a GC-ref element: the
@@ -11295,7 +11354,7 @@ impl<'a> Lowering<'a> {
             args,
             ..
         } = &op_kind
-            && args.len() == 2
+            && args.len() == 2 + f1_recv_words
             && crate::front::slice_get::is_slice_get_segments(
                 &call_segments_with_template_leaf(segments),
             )
@@ -11323,7 +11382,15 @@ impl<'a> Lowering<'a> {
                     array_type_id,
                 )?
             {
+                // An item read of an address pair is `Ptr(ITEM)`; the integer
+                // element address would join it as another type.
+                if payload_is_element_addr && f1_recv_words == 1 {
+                    return Err(LowerError::Unsupported(format!(
+                        "bb{mir_bb}: get of an address-pair slice of structs"
+                    )));
+                }
                 site.object_array_type_id = slice_object_array_type_id.clone();
+                site.raw_item = f1_raw_item.clone();
                 if payload_is_element_addr {
                     site.payload_is_element_addr = true;
                     site.element_byte_size = element_byte_size;
@@ -11827,26 +11894,20 @@ impl<'a> Lowering<'a> {
                 return Ok(());
             }
         }
-        let window_ret_slot =
-            if (callee_output_is_window || callee_output_is_fat_dyn || callee_output_is_f1_pair)
-                && !first_arg_is_string_byte_view
-                && !range_index_consumer
-            {
-                if let OpKind::Call { args, .. } = &mut op_kind {
-                    let slot = self.emit_path_call(
-                        mir_bb,
-                        majit_ir::rvec::SLICE_LEN_SLOT_NEW,
-                        vec![],
-                        ValueType::Unsigned,
-                    );
-                    args.push(crate::model::LinkArg::from(slot.clone()));
-                    Some(slot)
-                } else {
-                    None
-                }
+        let window_ret_slot = if let Some(fd) = ret_len_callee
+            && !first_arg_is_string_byte_view
+            && !range_index_consumer
+        {
+            if let OpKind::Call { args, .. } = &mut op_kind {
+                let slot = self.emit_return_len_slot(mir_bb, fd)?;
+                args.push(crate::model::LinkArg::from(slot.clone()));
+                Some(slot)
             } else {
                 None
-            };
+            }
+        } else {
+            None
+        };
         // Dual-gate Skip wipes the ARRAY stamp on the result Variable.
         // `do_fixed_newlist` then recovers from the Call's `result_ty`
         // naming TypedItemsBlock (`newlist_typed_items_block_from_call`).
@@ -11893,6 +11954,11 @@ impl<'a> Lowering<'a> {
             &call_formals,
             result_var.id(),
         );
+        if let Some(len) = f1_option_len
+            && let OpKind::Call { args, .. } = &mut op_kind
+        {
+            args.push(crate::model::LinkArg::Value(len));
+        }
         self.graph.block_mut(bb_id).operations.push(SpaceOperation {
             result: Some(result_var.clone()),
             kind: op_kind,

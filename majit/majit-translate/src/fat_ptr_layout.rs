@@ -109,13 +109,31 @@ pub fn peel_transparent_cell_spelling(s: &str) -> &str {
     if s.starts_with('*') || s.starts_with('&') {
         return s;
     }
-    for _ in 0..4 {
+    while let Some((head, _)) = s.split_once('<') {
+        if !is_transparent_cell_path(head.trim()) {
+            break;
+        }
         match wrapper_inner(s, &["Cell", "UnsafeCell"]) {
             Some(inner) => s = inner,
             None => break,
         }
     }
     s
+}
+
+/// `core::cell::Cell` / `core::cell::UnsafeCell`, or the bare leaf a field
+/// spelling carries. A same-named type of another module is an ordinary
+/// struct with fields of its own.
+pub(crate) fn is_transparent_cell_path(path: &str) -> bool {
+    matches!(
+        path,
+        "Cell"
+            | "UnsafeCell"
+            | "core::cell::Cell"
+            | "core::cell::UnsafeCell"
+            | "std::cell::Cell"
+            | "std::cell::UnsafeCell"
+    )
 }
 
 /// Exclusive `&mut [T]` / `&mut str` (and `Option` of those). Those are
@@ -228,7 +246,8 @@ pub fn spelling_is_f1_item_ops(s: &str) -> bool {
 /// whether the items are GC-managed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SliceItem {
-    /// An item with a GC Repr of its own: an rstr `STR` or an object pointer.
+    /// An item with a GC Repr of its own: an rstr `STR`, an object pointer,
+    /// or an instance that contains one (`rlist.py`: a GcArray of `Ptr`s).
     ListInterned,
     /// `u8`.
     Byte,
@@ -272,7 +291,7 @@ pub(crate) fn spelling_slice_item(s: &str) -> Option<SliceItem> {
     let item = f1_slice_item(s)?;
     let list_interned = crate::front::mir::is_str_family_class_root(item)
         || spelling_is_w1_str_ref(item)
-        || object_pointer_item_spelling(item);
+        || object_pointer_item_spelling(wrapper_inner(item, &["Option"]).unwrap_or(item).trim());
     Some(if list_interned {
         SliceItem::ListInterned
     } else if item == "u8" {
@@ -522,6 +541,28 @@ fn measure_indices() -> (usize, usize) {
 mod tests {
     use super::layout_for_word;
 
+    /// Any number of `core::cell` wrappers keeps the payload's storage; a
+    /// type of another module that is named `Cell` is not a wrapper.
+    #[test]
+    fn cell_wrappers_are_core_cell_types_at_any_depth() {
+        let nested = format!("{}&[u32]{}", "Cell<".repeat(6), ">".repeat(6));
+        for spelling in [
+            nested.as_str(),
+            "core::cell::UnsafeCell<&[u32]>",
+            "Cell<core::cell::Cell<&[u32]>>",
+        ] {
+            assert_eq!(
+                super::peel_transparent_cell_spelling(spelling),
+                "&[u32]",
+                "{spelling}"
+            );
+            assert!(super::spelling_is_f1_fat_field(spelling), "{spelling}");
+        }
+        let other = "fixture::Cell<&[u32]>";
+        assert_eq!(super::peel_transparent_cell_spelling(other), other);
+        assert!(!super::spelling_is_f1_fat_field(other));
+    }
+
     #[test]
     fn dyn_trait_spellings_are_fat() {
         assert!(super::spelling_is_dyn_fat_ptr("&dyn"));
@@ -582,6 +623,7 @@ mod tests {
             ("*const [u8]", Some(Window)),
             ("Option<&[u8]>", Some(Window)),
             ("&[PyObjectRef]", Some(List)),
+            ("&[Option<PyObjectRef>]", Some(List)),
             ("&[*mut PyObject]", Some(List)),
             ("Box<[PyObjectRef]>", Some(List)),
             ("Box<[String]>", Some(List)),

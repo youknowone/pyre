@@ -4780,9 +4780,14 @@ impl<'a> Transformer<'a> {
                 detail: "abort: raises to exceptblock".to_string(),
             });
         }
-        peel_residual_string_conversions(
+        let last = split_after_operand_string_conversions(
             graph,
             BlockId(block_idx),
+            self.config.rust_string_str_helper.as_str(),
+        );
+        peel_residual_string_conversions(
+            graph,
+            last,
             self.config.rust_string_owned_helper.as_str(),
         );
     }
@@ -21349,6 +21354,46 @@ fn attach_exception_exits(graph: &mut FunctionGraph, block_id: BlockId, exceptio
     graph.set_control_flow_metadata(block_id, Some(ExitSwitch::LastException), exits);
 }
 
+/// End a raising block after each operand conversion that precedes its
+/// operation. `blackhole.py` `handle_exception_in_frame` finds
+/// `catch_exception` only right after the raising call, so a conversion
+/// followed by another one, or by the concatenation it feeds, needs the
+/// exception exits on a block of its own. Returns the block that holds
+/// the operation.
+fn split_after_operand_string_conversions(
+    graph: &mut FunctionGraph,
+    start: BlockId,
+    helper: &str,
+) -> BlockId {
+    let mut current = start;
+    if helper.is_empty() {
+        return current;
+    }
+    loop {
+        let block = &graph.blocks[current.0];
+        if !block.canraise() || block.exits.len() < 2 {
+            return current;
+        }
+        let ops = &block.operations;
+        let Some(end) = (0..ops.len()).find_map(|i| {
+            (is_residual_string_conversion_helper(&ops[i].kind, helper)
+                && matches!(
+                    ops.get(i + 1).map(|op| &op.kind),
+                    Some(OpKind::CallResidual { .. })
+                )
+                && matches!(ops.get(i + 2).map(|op| &op.kind), Some(OpKind::Live { .. }))
+                && i + 3 < ops.len())
+            .then_some(i + 3)
+        }) else {
+            return current;
+        };
+        let exception_exits = block.exits[1..].to_vec();
+        let rest = crate::unsimplify::split_block(graph, current, end, None);
+        attach_exception_exits(graph, current, &exception_exits);
+        current = rest;
+    }
+}
+
 /// Peel each residual String conversion onto the non-exception successor.
 /// Native call keeps the original exception links; conversion `CanRaise`
 /// receives the same exits after `unsimplify.py` `split_block` has interned
@@ -23030,10 +23075,10 @@ fn operand_is_rstr_str_visited(
     if matches!(stroruni_first_arg_kind(var), StrOrUniKind::Str) {
         return true;
     }
-    // STRUCT `_name` is the rust-heap header (`is_rust_heap_string_root`).
-    // `SomeString` without that struct is ordinary `Ptr(STR)`
+    // A rust-heap `String` header is `SomeString` too. Its lltype or its
+    // producer names that struct; any other `SomeString` is `Ptr(STR)`
     // (`rstr.py` `StringRepr.lowleveltype`).
-    if crate::front::mir::var_lltype_is_rust_heap_string(var) {
+    if crate::front::mir::interpolant_is_rust_heap_string(graph, var) {
         return false;
     }
     if var
@@ -32540,6 +32585,22 @@ mod tests {
     /// `ll_strconcat` (`rstr.py` `rtype_add` / `HighLevelOp.convertvar`).
     #[test]
     fn transform_graph_add_of_rust_heap_string_and_str_concats() {
+        add_of_rust_heap_string_and_str_converts(None);
+    }
+
+    /// `SomeString` annotates a rust-heap `String` as well: the annotation
+    /// does not make its `{cap, ptr, len}` header a `Ptr(STR)`.
+    #[test]
+    fn transform_graph_add_converts_an_annotated_rust_heap_string() {
+        use crate::annotator::model::{SomeString, SomeValue};
+        add_of_rust_heap_string_and_str_converts(Some(SomeValue::String(SomeString::new(
+            false, false,
+        ))));
+    }
+
+    fn add_of_rust_heap_string_and_str_converts(
+        annotation: Option<crate::annotator::model::SomeValue>,
+    ) {
         let mut graph = FunctionGraph::new("string_add_str");
         let lhs = graph
             .push_op_var(
@@ -32577,6 +32638,7 @@ mod tests {
             )
             .unwrap();
         graph.set_return(graph.startblock, Some(result_var.clone()));
+        *lhs.annotation.borrow_mut() = annotation.map(std::rc::Rc::new);
         FunctionGraph::set_concretetype_of_inline(&lhs, ConcreteType::GcRef);
         FunctionGraph::set_concretetype_of_inline(&rhs, ConcreteType::GcRef);
         FunctionGraph::set_concretetype_of_inline(&result_var, ConcreteType::GcRef);
@@ -33076,6 +33138,62 @@ mod tests {
                 .iter()
                 .all(|v| v.id() != keep.id())
         );
+    }
+
+    /// Two operand conversions and the call they feed each end a raising
+    /// block, so `catch_exception` follows every one of them.
+    #[test]
+    fn operand_conversions_each_end_a_raising_block() {
+        let (mut graph, _keep, start) = residual_string_peel_graph(false, false);
+        let OpKind::ConstFnAddr { path, .. } = helper_fnaddr() else {
+            panic!("helper is a ConstFnAddr");
+        };
+        // `native; helper; conversion; live` with a second `helper;
+        // conversion; live` and the operation after it.
+        let second = graph.blocks[start.0].operations[1..4].to_vec();
+        let second_ptr = graph.alloc_value_var();
+        let second_result = graph.alloc_value_var();
+        FunctionGraph::set_concretetype_of_inline(&second_ptr, ConcreteType::Signed);
+        FunctionGraph::set_concretetype_of_inline(&second_result, ConcreteType::GcRef);
+        for (mut op, result) in
+            second
+                .into_iter()
+                .zip([Some(second_ptr), Some(second_result.clone()), None])
+        {
+            op.result = result;
+            graph.blocks[start.0].operations.push(op);
+        }
+        graph.blocks[start.0].operations.push(residual_call(
+            CallFuncPtr::Target(CallTarget::function_path(["concat"])),
+            vec![second_result],
+            None,
+        ));
+
+        let last = super::split_after_operand_string_conversions(&mut graph, start, &path);
+        assert_ne!(last, start);
+        let is_conversion = |block: crate::model::BlockId| {
+            graph
+                .block(block)
+                .operations
+                .iter()
+                .filter(|op| matches!(&op.kind, OpKind::ConstFnAddr { path: p, .. } if *p == path))
+                .count()
+        };
+        let middle = graph.block(start).exits[0].target;
+        assert_eq!(
+            [start, middle, last].map(is_conversion),
+            [1, 1, 0],
+            "one conversion per block, none beside the operation"
+        );
+        for block in [start, middle] {
+            assert!(graph.block(block).canraise());
+            assert!(matches!(
+                graph.block(block).operations.last().map(|op| &op.kind),
+                Some(OpKind::Live { .. })
+            ));
+            assert_exception_args_defined_in_source(&graph, block);
+        }
+        assert!(graph.block(last).canraise());
     }
 
     /// Each raising block mints its own last_exception / last_exc_value

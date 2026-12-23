@@ -14582,7 +14582,7 @@ impl<'a> Lowering<'a> {
 
     /// `p[i]` of a `rffi.CArrayPtr(ITEM)`.
     ///
-    /// A struct item is `getarraysubstruct` (`rptr.py`
+    /// A struct or enum item is `getarraysubstruct` (`rptr.py`
     /// `PtrRepr.rtype_getitem`), which `rewrite_op_getarraysubstruct`
     /// turns into `direct_ptradd`: the item's own address, recast to its
     /// class. A primitive or thin-pointer item is `getarrayitem_raw` at
@@ -14605,10 +14605,18 @@ impl<'a> Lowering<'a> {
             self.struct_fields,
         )
         .is_some();
-        if is_struct {
+        // A payload enum is inline like a struct; its variants are
+        // subclasses of the root (`rclass.py` `InstanceRepr`).
+        let enum_root = (!is_struct)
+            .then(|| tyref_payload_enum_class_root_with(item_ty, self.llbc, self.tombstoned_leaves))
+            .flatten();
+        if is_struct || enum_root.is_some() {
             let size = json_ty_byte_size(tyref_node(item_ty, self.llbc)?, self.llbc)
                 .filter(|size| *size > 0)?;
-            let root = tyref_class_root_with(item_ty, self.llbc, self.tombstoned_leaves)?;
+            let root = match enum_root {
+                Some(root) => root,
+                None => tyref_class_root_with(item_ty, self.llbc, self.tombstoned_leaves)?,
+            };
             let bb_id = self.emit_bb(mir_bb);
             let item = item_lltype_for_size(size);
             let array_ty = lltype_for_direct_ptradd_pointer(None, &item);

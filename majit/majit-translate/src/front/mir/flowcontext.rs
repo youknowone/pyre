@@ -766,6 +766,9 @@ pub(in crate::front::mir) struct Lowering<'a> {
     /// `Layout::size` / `Layout::align` field accessors on a virtualized Layout.
     pub(in crate::front::mir) layout_accessor_sites:
         Vec<crate::front::from_size_align::LayoutAccessorSite>,
+    /// `cast_ptr_to_int` results of [`Self::leftover_f1_array_unsize_source`],
+    /// checked by [`Self::check_f1_array_storage`] on the finished graph.
+    pub(in crate::front::mir) f1_array_addresses: Vec<Variable>,
     /// `<[T]>::first(slice)` call sites recorded for the length-checked
     /// `Option<&T>` diamond the `front::slice_first` post-pass synthesizes
     /// after the body lowering completes (see
@@ -3025,6 +3028,7 @@ impl<'a> Lowering<'a> {
             from_size_align_expect_sites: Vec::new(),
             from_size_align_call_sites: Vec::new(),
             layout_accessor_sites: Vec::new(),
+            f1_array_addresses: Vec::new(),
             slice_first_sites: Vec::new(),
             slice_get_sites: Vec::new(),
             slice_is_ascii_sites: Vec::new(),
