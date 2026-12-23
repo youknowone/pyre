@@ -6743,28 +6743,6 @@ where
     S: JitCodeSym,
     R: JitCodeRuntime,
 {
-    trace_jitcode_from_merge_point_in_framestack(
-        ctx, frames, sym, jitcode, header_pc, runtime, green_args, red_args,
-    )
-}
-
-/// `MetaInterp._interpret` keeps every inline frame on the metainterpreter.
-/// A residual can collect after invalidating the heap cache, so its caller's
-/// register boxes must remain reachable through that same owner.
-pub fn trace_jitcode_from_merge_point_in_framestack<S, R>(
-    ctx: &mut TraceCtx,
-    frames: &mut MIFrameStack,
-    sym: &mut S,
-    jitcode: &JitCode,
-    header_pc: usize,
-    runtime: &R,
-    green_args: &[(JitArgKind, i64)],
-    red_args: &[(JitArgKind, OpRef, i64)],
-) -> TraceAction
-where
-    S: JitCodeSym,
-    R: JitCodeRuntime,
-{
     if refuse_reachable_symbolic_residuals(jitcode) {
         return TraceAction::Abort;
     }
@@ -6788,6 +6766,9 @@ where
     let action = machine.run_to_end(ctx, sym, runtime);
     let last_exc_value = machine.live_last_exc_value(ctx);
     drop(machine);
+    // `_create_segmented_trace_and_blackhole` raises `SwitchToBlackhole` as
+    // well: it is "at a really arbitrary place", so its frames are finished
+    // in the blackhole like those of any other cancelled walk.
     publish_walk_abort_handoff_from_frames(ctx, &action, frames, last_exc_value);
     action
 }
@@ -9676,7 +9657,7 @@ mod tests {
         let jitcode = builder.finish();
         let action = meta
             .with_trace_ctx_and_framestack(|ctx, frames, _, _, _, _, _, _| {
-                trace_jitcode_from_merge_point_in_framestack(
+                trace_jitcode_from_merge_point(
                     ctx,
                     frames,
                     &mut sym,
@@ -9751,7 +9732,7 @@ mod tests {
             let reds = [(JitArgKind::Ref, string_box, string)];
             let action = if from_merge_point {
                 let mut standalone = StandaloneFrameStack::new();
-                trace_jitcode_from_merge_point_in_framestack(
+                trace_jitcode_from_merge_point(
                     &mut ctx,
                     &mut standalone.frames,
                     &mut sym,
