@@ -7,6 +7,16 @@
 # `seek` is a bound method on two of the receivers and a builtin function on
 # the third.  The first groups compile a loop and a bridge that both expect a
 # bound method; the mixed groups then hand the bridge the builtin function.
+#
+# decay=0 because a minor-collection `JitCounter` decay inside a guard window
+# makes guard_failures follow the nursery size.
+try:
+    import pypyjit
+
+    pypyjit.set_param("decay=0")
+except ImportError:
+    pass
+
 import io
 
 
@@ -37,5 +47,5 @@ c = Plain()
 total = 0
 for _ in range(40):
     for group in ([a], [b], [c], [a, b, c], [a, b], [b, c]):
-        total += run(group, 180)
+        total += run(group, 197)
 print(total)
