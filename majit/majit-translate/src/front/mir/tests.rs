@@ -67101,11 +67101,15 @@ pub(in crate::front::mir) fn interior_goto(target: u64) -> serde_json::Value {
     serde_json::json!({"span": interior_span(), "kind": {"Goto": {"target": target}}})
 }
 
-fn interior_bool() -> serde_json::Value {
+pub(in crate::front::mir) fn interior_bool() -> serde_json::Value {
     serde_json::json!({"Scalar": "Bool"})
 }
 
-fn interior_switch_if(discr: serde_json::Value, then_bb: u64, else_bb: u64) -> serde_json::Value {
+pub(in crate::front::mir) fn interior_switch_if(
+    discr: serde_json::Value,
+    then_bb: u64,
+    else_bb: u64,
+) -> serde_json::Value {
     serde_json::json!({
         "span": interior_span(),
         "kind": {
@@ -69421,7 +69425,7 @@ pub(in crate::front::mir) fn interior_return() -> serde_json::Value {
 /// `Return` itself: `FunDecl::unstructured` runs `duplicate_return`,
 /// which copies a `Return` block onto every predecessor `Goto` and
 /// would erase the join (`FrameState.union` / `convert_from_to`).
-fn interior_trailing_return() -> serde_json::Value {
+pub(in crate::front::mir) fn interior_trailing_return() -> serde_json::Value {
     interior_bb(vec![], interior_return())
 }
 

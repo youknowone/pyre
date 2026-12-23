@@ -6038,13 +6038,18 @@ impl<'a> Lowering<'a> {
                     {
                         return Ok((Some(op), res));
                     }
+                    let dst_int = int_cast_size_and_sign(dest_ty, self.llbc);
+                    if let (Some(src), Some(dst)) = (src_int, dst_int)
+                        && let Some((op, res)) = self.cast_signed_to_unsigned(src, dst, arg.clone())
+                    {
+                        return Ok((Some(op), res));
+                    }
                     // An integer cast to a narrower unsigned type keeps only
                     // the low bytes. The JIT carries every integer in one
                     // machine word, so the truncation has to be an explicit
                     // `int_and` (`jtransform.py _int_to_int_cast`); aliasing
                     // the operand would leave the high bits in place.
-                    if let (Some(src), Some(dst)) =
-                        (src_int, int_cast_size_and_sign(dest_ty, self.llbc))
+                    if let (Some(src), Some(dst)) = (src_int, dst_int)
                         && let Some(IntToIntCast::And(mask)) =
                             int_to_int_cast(src, dst, crate::layout::target_signed_size() as u64)
                     {
@@ -18560,6 +18565,56 @@ impl<'a> Lowering<'a> {
         None
     }
 
+    /// A signed to unsigned cast of equal width, narrower than
+    /// `lltype.Signed`, as [`crate::runtime_names::shims::CAST_SIGNED_TO_UNSIGNED`].
+    /// The rtyper knows whether `arg` can be negative and picks the operation.
+    /// `src` and `dst` are [`int_cast_size_and_sign`] pairs; `None` for every
+    /// other cast.
+    fn cast_signed_to_unsigned(
+        &mut self,
+        src: (u64, bool),
+        dst: (u64, bool),
+        arg: Variable,
+    ) -> Option<(OpKind, Variable)> {
+        use crate::flowspace::model::ConstValue;
+        use crate::translator::rtyper::lltypesystem::rffi;
+        let ((src_size, false), (dst_size, true)) = (src, dst) else {
+            return None;
+        };
+        if src_size != dst_size || src_size >= crate::layout::target_signed_size() as u64 {
+            return None;
+        }
+        let (src_ty, dst_ty) = match src_size {
+            1 => (&rffi::SIGNEDCHAR, &rffi::UCHAR),
+            2 => (&rffi::SHORT, &rffi::USHORT),
+            4 => (&rffi::INT, &rffi::UINT),
+            _ => return None,
+        };
+        let restype = |ty: &crate::translator::rtyper::lltypesystem::lltype::LowLevelType| {
+            crate::model::LinkArg::from(ConstValue::LowLevelType(Box::new(ty.clone())))
+        };
+        let res = self
+            .graph
+            .alloc_value_var_with_type(crate::model::ConcreteType::Signed);
+        Some((
+            OpKind::Call {
+                target: CallTarget::function_path([
+                    "rpython",
+                    "rlib",
+                    "rarithmetic",
+                    crate::runtime_names::shims::CAST_SIGNED_TO_UNSIGNED,
+                ]),
+                args: vec![
+                    restype(src_ty),
+                    restype(dst_ty),
+                    crate::model::LinkArg::from(arg),
+                ],
+                result_ty: ValueType::Unsigned,
+            },
+            res,
+        ))
+    }
+
     /// `jtransform.py` `_int_to_int_cast` / `rewrite_op_cast_primitive`.
     /// A word-sized target is an identity retype (`r_uint` / `intmask`).
     /// A narrower unsigned target is `int_and` with the low-byte mask; a
@@ -18571,6 +18626,10 @@ impl<'a> Lowering<'a> {
         dst: (u32, bool),
         arg: Variable,
     ) -> Option<(Option<OpKind>, Variable)> {
+        let bytes = |(bits, unsigned): (u32, bool)| (u64::from(bits / 8), unsigned);
+        if let Some((op, res)) = self.cast_signed_to_unsigned(bytes(src), bytes(dst), arg.clone()) {
+            return Some((Some(op), res));
+        }
         let action = int_cast_action(src.0, src.1, dst.0, dst.1)?;
         let bb_id = self.emit_bb(mir_bb);
         Some(match action {
