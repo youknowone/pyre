@@ -2338,11 +2338,19 @@ fn attach_rtyped_arg_conversion(
             ..
         } => {
             attach_rtyped_shape(intern_owner, shape, layouts).map_err(arg_layout_detail)?;
-            // The rebuild copies field bits. A converted element's field is
-            // a GCREF, which is not the native element's bits.
+            // The rebuild copies field bits. The field of a converted element
+            // or payload is a GCREF, which is not the native value's bits.
             match shape {
                 RtypedShape::Tuple { elems } if !elems.iter().all(tuple_elem_keeps_native) => {
                     Err("arg-rtyped-tuple-width")
+                }
+                RtypedShape::Option { some } if !tuple_elem_keeps_native(some) => {
+                    Err("arg-rtyped-payload")
+                }
+                RtypedShape::Result { ok, err }
+                    if !tuple_elem_keeps_native(ok) || !tuple_elem_keeps_native(err) =>
+                {
+                    Err("arg-rtyped-payload")
                 }
                 _ => Ok(()),
             }
@@ -6345,6 +6353,115 @@ mod tests {
             assert!(
                 src.contains(&format!("object_gcarray_slice::<{int}>(a0)")),
                 "{src}"
+            );
+        }
+    }
+
+    /// Rows of `owner` and of its variants. Each variant is `(name, payload
+    /// flag)`; a converted payload is one GCREF field.
+    fn tagged_layouts(owner: &str, variants: &[(&str, ArrayFlag)]) -> Vec<Arc<BhSizeSpec>> {
+        let disc = |owner: &str| {
+            field_spec(
+                &format!("{owner}.__discriminant"),
+                0,
+                8,
+                ArrayFlag::Signed,
+                true,
+            )
+        };
+        let mut layouts = vec![size_spec(0x7201, 8, vec![disc(owner)])];
+        for (i, (variant, flag)) in variants.iter().enumerate() {
+            let owner = format!("{owner}::{variant}");
+            layouts.push(size_spec(
+                0x7202 + i as u64,
+                16,
+                vec![
+                    disc(&owner),
+                    field_spec(
+                        &format!("{owner}.__pos_0"),
+                        8,
+                        8,
+                        flag.clone(),
+                        matches!(flag, ArrayFlag::Signed),
+                    ),
+                ],
+            ));
+        }
+        layouts
+    }
+
+    fn result_of(ok: TyShape, err: TyShape) -> TyShape {
+        TyShape::Adt {
+            path: "core::result::Result".to_string(),
+            args: vec![ok, err],
+            unsized_pointee_field: false,
+        }
+    }
+
+    #[test]
+    fn rtyped_arg_with_a_shell_payload_is_skipped() {
+        let pair = || tuple_of(vec![raw_ptr(), raw_ptr()]);
+        let int = || word_int(true, false);
+        let (shell, word) = (ArrayFlag::Pointer, ArrayFlag::Signed);
+        for (ty, variants) in [
+            (option_of(pair()), vec![("Some", shell.clone())]),
+            (
+                option_of(option_of(TyShape::Bool)),
+                vec![("Some", shell.clone())],
+            ),
+            (
+                result_of(pair(), int()),
+                vec![("Ok", shell.clone()), ("Err", word.clone())],
+            ),
+            (
+                result_of(int(), pair()),
+                vec![("Ok", word.clone()), ("Err", shell.clone())],
+            ),
+        ] {
+            let owner = intern_owner_of(&ty).unwrap();
+            let mut layouts = tagged_layouts(&owner, &variants);
+            layouts.extend(two_ptr_tuple_layouts());
+            layouts.extend(tagged_layouts(
+                "option::Option<bool>",
+                &[("Some", ArrayFlag::Unsigned)],
+            ));
+            let target = copy_arg_target(ty);
+            let plan = plan_adapter(&target).expect("plan");
+            assert_eq!(
+                attach_rtyped_arg_layouts(&plan.args, &layouts),
+                Err("arg-rtyped-payload"),
+                "{owner}"
+            );
+            let summary = skip_summary(target, &layouts);
+            assert!(
+                summary.contains("setitem_lookup_done arg-shape arg-rtyped-payload"),
+                "{owner}: {summary}"
+            );
+        }
+    }
+
+    #[test]
+    fn rtyped_arg_with_a_native_payload_is_planned() {
+        let int = || word_int(true, false);
+        let (word, ptr) = (ArrayFlag::Signed, ArrayFlag::Pointer);
+        for (ty, variants) in [
+            (option_of(int()), vec![("Some", word.clone())]),
+            (
+                result_of(int(), raw_ptr()),
+                vec![("Ok", word.clone()), ("Err", ptr.clone())],
+            ),
+            (
+                result_of(raw_ptr(), int()),
+                vec![("Ok", ptr.clone()), ("Err", word.clone())],
+            ),
+        ] {
+            let owner = intern_owner_of(&ty).unwrap();
+            let layouts = tagged_layouts(&owner, &variants);
+            let plan = plan_adapter(&copy_arg_target(ty)).expect("plan");
+            assert_eq!(
+                attach_rtyped_arg_layouts(&plan.args, &layouts),
+                Ok(()),
+                "{owner}"
             );
         }
     }
