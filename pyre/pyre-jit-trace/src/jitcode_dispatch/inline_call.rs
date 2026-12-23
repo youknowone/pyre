@@ -27434,6 +27434,15 @@ fn run_inline_call_subwalk<Sym: WalkSym>(
                     DispatchError::OrthodoxSubWalkTraceUnsupported { pc, symbolic: 0 },
                 )
             } else {
+                if matches!(
+                    outcome,
+                    DispatchOutcome::SubReturn { .. } | DispatchOutcome::SubRaise { .. }
+                ) {
+                    super::residual_call::settle_raw_frees_of_completed_subwalk(
+                        ctx.session,
+                        saved_subwalk_floor,
+                    );
+                }
                 Ok(InlineCallOutcome::from(outcome))
             }
         }
@@ -29640,6 +29649,18 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                     // parent bind so `framestack` names the caller.
                     drop(frame);
                     let result = result.map(|(outcome, _)| outcome);
+                    if let Some(parent) = self.frames.last()
+                        && matches!(
+                            &result,
+                            Ok(DispatchOutcome::SubReturn { .. }
+                                | DispatchOutcome::SubRaise { .. })
+                        )
+                    {
+                        residual_call::settle_raw_frees_of_completed_subwalk(
+                            parent.session,
+                            parent.fbw_mode.subwalk_floor,
+                        );
+                    }
                     let Some(_) = self.frames.last() else {
                         if portal_jd_no.is_some()
                             && !matches!(

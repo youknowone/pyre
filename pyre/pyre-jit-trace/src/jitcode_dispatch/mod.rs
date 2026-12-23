@@ -911,6 +911,11 @@ pub struct WalkSession {
     /// `aborted_tracing` captured, so a single-frame adopt of the caller
     /// declines into entry replay.
     pub crossed_inline_subwalk: bool,
+    /// Raw buffers freed inside a subwalk that did not allocate them. Each
+    /// is one counted effect, since that subwalk alone cannot run again. A
+    /// subwalk that completes takes back the ones its caller's own region
+    /// allocated (`settle_raw_frees_of_completed_subwalk`).
+    pub raw_frees_below_floor: Vec<OpRef>,
     /// The frame box of a portal call being executed for its caller, with
     /// the `jit.virtual_ref` box `pyframe.py execute_frame`'s `ec.enter`
     /// recorded for it.  `record_walker_loop_callee_portal_call` sets it for
@@ -1075,6 +1080,7 @@ impl Default for WalkSession {
             root_debug_merge_point_py_pc: None,
             abort_in_subwalk: false,
             crossed_inline_subwalk: false,
+            raw_frees_below_floor: Vec::new(),
             portal_call_frame: None,
             trace_too_long: false,
             keep_recording_too_long_tallied: false,

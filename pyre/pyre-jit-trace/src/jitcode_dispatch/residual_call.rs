@@ -5665,6 +5665,27 @@ fn residual_frees_raw_buffer_allocated_after<Sym: WalkSym>(
         })
 }
 
+/// Take back the effect count of raw frees once the subwalk that executed
+/// them has completed into a caller whose region begins at `floor`.
+///
+/// Only the caller's region can run again from then on, and that allocates
+/// its buffers anew. A buffer older than `floor` stays counted until an outer
+/// caller is reached.
+pub(crate) fn settle_raw_frees_of_completed_subwalk(
+    session: &std::cell::RefCell<WalkSession>,
+    floor: Option<majit_metainterp::recorder::TracePosition>,
+) {
+    let settled = {
+        let frees = &mut session.borrow_mut().raw_frees_below_floor;
+        let executed = frees.len();
+        frees.retain(|&buffer| {
+            floor.is_some_and(|floor| !opref_allocated_after(buffer, floor._box_id))
+        });
+        executed - frees.len()
+    };
+    fbw_unbump_executed_effects(settled);
+}
+
 /// Recorder `_index` of the outermost helper on `framestack`, if any.
 ///
 /// CALL-entry replay re-runs from that level (`numbered_helper_guard_resume`),
@@ -8002,6 +8023,14 @@ pub(crate) fn try_execute_residual_call_via_executor_inner<Sym: WalkSym>(
             });
         if !rerun_safe_in_subwalk {
             fbw_bump_executed_effect("residual");
+            if !entered_frame
+                && residual_frees_raw_buffer_allocated_after(ctx, func_ptr, allboxes, None)
+            {
+                ctx.session
+                    .borrow_mut()
+                    .raw_frees_below_floor
+                    .push(allboxes[1]);
+            }
         }
         // CALL-entry re-runs this residual. Bump unless the call is proven
         // not to write an object that existed before it. Journaled stores

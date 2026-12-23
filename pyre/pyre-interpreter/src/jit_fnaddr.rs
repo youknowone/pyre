@@ -2785,6 +2785,9 @@ pub fn is_list_write_barrier(addr: usize) -> bool {
 /// raise `RecursionError`.  Re-runnability and foldability are different
 /// questions, and only the former is asked here.
 ///
+/// `may_ignore_finalizer` sets a hint on the object's finalizer
+/// (`rgc.may_ignore_finalizer`); setting it again changes nothing.
+///
 /// Matches the registered fnaddr for the same address-stability reason as
 /// [`is_list_write_barrier`].
 pub fn is_rerunnable_bookkeeping_residual(addr: usize) -> bool {
@@ -2793,7 +2796,10 @@ pub fn is_rerunnable_bookkeeping_residual(addr: usize) -> bool {
     let addrs = RERUNNABLE_ADDRS.get_or_init(|| {
         jit_trace_fnaddr_rows()
             .iter()
-            .filter(|(path, _)| path.ends_with("::stack_check::stack_check"))
+            .filter(|(path, _)| {
+                path.ends_with("::stack_check::stack_check")
+                    || path.ends_with("::executioncontext::may_ignore_finalizer")
+            })
             .map(|(_, fnaddr)| *fnaddr)
             .collect()
     });
@@ -10392,11 +10398,15 @@ mod tests {
     #[test]
     fn is_rerunnable_bookkeeping_residual_matches_the_registered_helpers() {
         let bindings: HashMap<&'static str, i64> = jit_trace_fnaddrs().into_iter().collect();
-        let path = "pyre_interpreter::stack_check::stack_check";
-        assert!(
-            is_rerunnable_bookkeeping_residual(bindings[path] as usize),
-            "{path} is registered but not exempt"
-        );
+        for path in [
+            "pyre_interpreter::stack_check::stack_check",
+            "pyre_interpreter::executioncontext::may_ignore_finalizer",
+        ] {
+            assert!(
+                is_rerunnable_bookkeeping_residual(bindings[path] as usize),
+                "{path} is registered but not exempt"
+            );
+        }
         // rclass.py ll_isinstance has no lazy initialization call. The
         // object-only seeding helper belongs to standalone unit tests, not
         // the production residual registry or replay bookkeeping.
