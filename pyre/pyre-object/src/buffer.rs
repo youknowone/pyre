@@ -164,6 +164,22 @@ fn external_release(buf: &Buffer) {
     }
 }
 
+/// `needs_release` of an `External` buffer; opaque like
+/// [`external_address`].
+#[majit_macros::dont_look_inside]
+fn external_needs_release(buf: &Buffer) -> bool {
+    matches!(
+        buf,
+        Buffer::External {
+            exporter: Some(BufferExporter {
+                releasebuffer: Some(_),
+                ..
+            }),
+            ..
+        }
+    )
+}
+
 impl Buffer {
     /// Release the single exporter lock owned by a root memoryview.
     /// Derived/sub views do not call this; their root view owns the count.
@@ -194,10 +210,7 @@ impl Buffer {
     pub fn needs_release(&self) -> bool {
         match self {
             Buffer::Byte { .. } | Buffer::Array { .. } => true,
-            Buffer::External { exporter, .. } => match exporter {
-                Some(exporter) => exporter.releasebuffer.is_some(),
-                None => false,
-            },
+            Buffer::External { .. } => external_needs_release(self),
             Buffer::CPyBuffer { .. } => false, // FQ, not `Buffer.release_export`
             Buffer::String { .. } => false,
             Buffer::Sub { parent, .. } => parent.needs_release(),

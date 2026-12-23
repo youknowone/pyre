@@ -28521,7 +28521,7 @@ fn buffer_foreign_bytes_like(mut obj: PyObjectRef) -> Result<Option<PyObjectRef>
     let data = unsafe {
         let data = view.as_contiguous_bytes().map(<[u8]>::to_vec);
         let data = data.unwrap_or_else(|| view.gather());
-        view.backing().release_export();
+        view.releasebuffer();
         data
     };
     Ok(Some(pyre_object::bytesobject::w_bytes_from_bytes(&data)))

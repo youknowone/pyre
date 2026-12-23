@@ -706,7 +706,7 @@ pub(crate) unsafe fn memoryview_register_finalizer(mv: PyObjectRef) {
             return;
         }
         let view = w_memoryview_view(mv);
-        if is_w_buffer_wrapper(view.w_obj()) || view.backing().needs_release() {
+        if is_w_buffer_wrapper(view.w_obj()) || view.needs_release() {
             crate::executioncontext::register_finalizer(mv);
         }
     }
@@ -738,7 +738,7 @@ pub(crate) unsafe fn memoryview_finalize(mv: PyObjectRef) {
                 }
                 w_buffer_wrapper_clear(owner);
             } else {
-                w_memoryview_view(mv).backing().release_export();
+                w_memoryview_view(mv).releasebuffer();
             }
         }
         w_memoryview_set_released(mv);
@@ -752,6 +752,55 @@ pub unsafe fn memoryview_check_released(mv: PyObjectRef) -> Result<(), crate::Py
         return Err(crate::PyError::value_error(
             "operation forbidden on released memoryview object",
         ));
+    }
+    Ok(())
+}
+
+/// `W_MemoryView._check_buffer_flags`: whether the view can answer `flags`.
+///
+/// [3.15-spec] `memory_getbuf` names the view when it refuses a writable
+/// request (`memoryview: underlying buffer is not writable`), where
+/// `check_buf_flags` says `Object is not writable.`  Measured on python3.15t
+/// with `memoryview(b'').__buffer__(1)`.
+pub(crate) unsafe fn memoryview_check_buffer_flags(
+    mv: PyObjectRef,
+    flags: i32,
+) -> Result<(), crate::PyError> {
+    use crate::baseobjspace::*;
+    let refuse = |message: &str| {
+        Err(crate::PyError::new(
+            crate::PyErrorKind::BufferError,
+            message,
+        ))
+    };
+    let requests = |request: i32| flags & request == request;
+    unsafe {
+        memoryview_check_released(mv)?;
+        let view = pyre_object::memoryview::w_memoryview_view(mv);
+        if requests(BUF_WRITABLE) && view.readonly() {
+            return refuse("memoryview: underlying buffer is not writable");
+        }
+        let (c_contiguous, f_contiguous) = memoryview_contiguity(mv);
+        if requests(BUF_C_CONTIGUOUS) && !c_contiguous {
+            return refuse("memoryview: underlying buffer is not C-contiguous");
+        }
+        if requests(BUF_F_CONTIGUOUS) && !f_contiguous {
+            return refuse("memoryview: underlying buffer is not Fortran contiguous");
+        }
+        if requests(BUF_ANY_CONTIGUOUS) && !c_contiguous && !f_contiguous {
+            return refuse("memoryview: underlying buffer is not contiguous");
+        }
+        if !requests(BUF_INDIRECT) && !view.native_suboffsets().is_empty() {
+            return refuse("memoryview: underlying buffer requires suboffsets");
+        }
+        if !requests(BUF_STRIDES) && !c_contiguous {
+            return refuse("memoryview: underlying buffer is not C-contiguous");
+        }
+        if !requests(BUF_ND) && requests(BUF_FORMAT) {
+            return refuse(
+                "memoryview: cannot cast to unsigned bytes if the format flag is present",
+            );
+        }
     }
     Ok(())
 }
@@ -1158,22 +1207,6 @@ fn memoryview_native_fmtchar(fmt: &str) -> Option<(u8, i64)> {
             ))
         }
     }
-}
-
-/// `_strides_from_shape` — C-contiguous strides for `shape`: the last
-/// dimension steps by `itemsize`, each earlier one by the product of the
-/// faster dimensions.
-pub(crate) fn strides_from_shape(shape: &[i64], itemsize: i64) -> Vec<i64> {
-    let ndim = shape.len();
-    if ndim == 0 {
-        return vec![];
-    }
-    let mut s = vec![0i64; ndim];
-    s[ndim - 1] = itemsize;
-    for i in (0..ndim - 1).rev() {
-        s[i] = s[i + 1] * shape[i + 1];
-    }
-    s
 }
 
 /// `lookup_dimension` — `index` wrapped into dimension `dim` and bounds-checked
@@ -1981,7 +2014,7 @@ fn memoryview_cast(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> 
                 "memoryview: product(shape) * itemsize != buffer size",
             ));
         }
-        let strides_v = strides_from_shape(&dims, new_itemsize);
+        let strides_v = pyre_object::bufferview::strides_from_shape(&dims, new_itemsize);
         w_memoryview_cast_nd(mv, &fmt, new_itemsize, &dims, &strides_v)
     }
 }
@@ -26280,11 +26313,10 @@ unsafe fn native_readbuf(
         let Some(view) = crate::baseobjspace::native_buffer_w(obj, BUF_SIMPLE)? else {
             return Ok(None);
         };
-        let backing = view.backing();
-        let data = backing.as_bytes();
-        let readonly = backing.readonly();
-        backing.release_export();
-        Ok(Some((data, readonly)))
+        let data = view.as_readbuf();
+        let readonly = view.readonly();
+        view.releasebuffer();
+        Ok(data.map(|data| (data, readonly)))
     }
 }
 
@@ -26293,7 +26325,7 @@ unsafe fn native_readbuf(
 /// Python `__buffer__` / C exporter without swallowing a real error (a
 /// released or strided memoryview).
 pub unsafe fn try_acquire_readbuf<'a>(
-    mut obj: PyObjectRef,
+    obj: PyObjectRef,
 ) -> Result<Option<&'a [u8]>, crate::PyError> {
     unsafe {
         if pyre_object::bytesobject::is_bytes_like(obj) {
@@ -26302,34 +26334,9 @@ pub unsafe fn try_acquire_readbuf<'a>(
         if pyre_object::interp_array::is_array(obj) {
             return Ok(Some(pyre_object::interp_array::w_array_bytes(obj)));
         }
-        if pyre_object::memoryview::is_w_memoryview(obj) {
-            // `memoryview_check_released` builds `PyError::value_error`
-            // (`make_pyerror`) and `BufferView::offset` is the same class of
-            // host allocator. `obj` is still live for the window below.
-            pyre_object::with_roots!(obj => memoryview_check_released(obj))?;
-            if !pyre_object::with_roots!(obj => memoryview_contiguity(obj)).0 {
-                // `PyBUF_SIMPLE` asks for the bytes in address order, and a
-                // strided view cannot hand them over without copying, so the
-                // request is refused rather than answered with the wrong ones.
-                return Err(crate::PyError::new(
-                    crate::PyErrorKind::BufferError,
-                    "memoryview: underlying buffer is not C-contiguous",
-                ));
-            }
-            let off = {
-                let view = pyre_object::memoryview::w_memoryview_view(obj);
-                pyre_object::with_roots!(obj => view.offset()) as usize
-            };
-            let view = pyre_object::memoryview::w_memoryview_view(obj);
-            let full = view.backing().as_bytes();
-            let len = pyre_object::memoryview::w_memoryview_length(obj) as usize;
-            if off <= full.len() && len <= full.len() - off {
-                return Ok(Some(&full[off..off + len]));
-            }
-            return Ok(None);
-        }
-        // A class with its own `buffer_w`: the live mapping, or cffi's
-        // `LLBuffer`, which may sit over a NULL pointer.
+        // A memoryview or PickleBuffer, or a class above this crate with its
+        // own `buffer_w`: the live mapping, or cffi's `LLBuffer`, which may
+        // sit over a NULL pointer.
         Ok(native_readbuf(obj)?.map(|(data, _readonly)| data))
     }
 }
@@ -26438,33 +26445,17 @@ impl ReadableBuffer {
         }
     }
 
-    /// `W_MemoryView._check_buffer_flags`: released, then writable
-    /// (`check_buf_flags`), then C-contiguity. `buffer_w` then returns
+    /// `W_MemoryView.buffer_w`: [`memoryview_check_buffer_flags`], then a
     /// `NonOwningReleaseView` (`held=false`).
     unsafe fn acquire_buffer_w_memoryview(
         obj_slot: usize,
         flags: i32,
     ) -> Result<Self, crate::PyError> {
         unsafe {
-            // The exporter is already pinned in `obj_slot`. Reload after
-            // `memoryview_check_released` (`make_pyerror` on the released
-            // path) instead of holding `r_obj` across it.
-            memoryview_check_released(pyre_object::gc_roots::shadow_stack_get(obj_slot))?;
-            let r_obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
-            if flags & BUF_WRITABLE == BUF_WRITABLE
-                && pyre_object::memoryview::w_memoryview_readonly(r_obj)
-            {
-                return Err(crate::PyError::new(
-                    crate::PyErrorKind::BufferError,
-                    "Object is not writable.",
-                ));
-            }
-            if !memoryview_contiguity(r_obj).0 {
-                return Err(crate::PyError::new(
-                    crate::PyErrorKind::BufferError,
-                    "memoryview: underlying buffer is not C-contiguous",
-                ));
-            }
+            memoryview_check_buffer_flags(
+                pyre_object::gc_roots::shadow_stack_get(obj_slot),
+                flags,
+            )?;
             Ok(Self {
                 owner_slot: obj_slot,
                 held: false,
@@ -26764,12 +26755,12 @@ pub unsafe fn acquire_readbuf_raw_address(
             };
         }
         if let Some(view) = crate::baseobjspace::native_buffer_w(obj, BUF_SIMPLE)? {
-            let backing = view.backing();
-            let address = backing.get_raw_address();
+            let address = view.backing().get_raw_address();
+            let offset = view.offset() as usize;
             let length = view.length() as usize;
-            backing.release_export();
+            view.releasebuffer();
             return match address {
-                Ok(address) => Ok((address, length)),
+                Ok(address) => Ok((address.add(offset), length)),
                 Err(_) => Err(crate::PyError::memory_error("")),
             };
         }

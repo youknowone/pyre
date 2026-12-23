@@ -190,7 +190,7 @@ unsafe fn shape_and_strides(
     }
     let shape = dims(shape_ptr, ndim);
     let strides = if strides_ptr.is_null() {
-        crate::builtins::strides_from_shape(&shape, itemsize)
+        pyre_object::bufferview::strides_from_shape(&shape, itemsize)
     } else {
         dims(strides_ptr, ndim)
     };

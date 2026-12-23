@@ -12060,9 +12060,10 @@ pub(crate) enum TryBufferW {
 /// `Ok(None)` is an object without a native override.
 ///
 /// `bytes`, `bytearray` and `array.array` answer here, each with its user
-/// subclass layout; a class above this crate (`W_MMap`, cffi's `MiniBuffer`)
-/// answers through [`typedef_buffer_w`].  memoryview, ctypes, PickleBuffer
-/// and C exporters are still acquired by the callers' own arms.
+/// subclass layout, and so do memoryview and `PickleBuffer`; a class above
+/// this crate (`W_MMap`, cffi's `MiniBuffer`) answers through
+/// [`typedef_buffer_w`].  ctypes and C exporters are still acquired by the
+/// callers' own arms.
 ///
 /// The returned view holds raw references that nothing traces until it is
 /// attached to a memoryview: the caller must not reach a collection point
@@ -12086,6 +12087,23 @@ pub(crate) fn native_buffer_w(
                 Some(view) => Ok(Some(view)),
                 None => Err(crate::runtime_ops::fetch_memory_error()),
             };
+        }
+        // `W_MemoryView.buffer_w`: the memoryview keeps the export, so the
+        // view handed out releases nothing.
+        if pyre_object::memoryview::is_w_memoryview(obj) {
+            crate::builtins::memoryview_check_buffer_flags(obj, flags)?;
+            let view = pyre_object::memoryview::w_memoryview_view(obj).clone();
+            return Ok(Some(
+                pyre_object::bufferview::BufferView::NonOwningRelease {
+                    view: Box::new(view),
+                },
+            ));
+        }
+        // `W_PickleBuffer.buffer_w`: `space.buffer_w(self.buf.w_obj, flags)`.
+        // Construction left either a native exporter or the memoryview it
+        // built from one there.
+        if let Some(target) = crate::module::__pypy__::interp_buffer::forwarded_exporter(obj) {
+            return native_buffer_w(target?, flags);
         }
         let boxed = typedef_buffer_w(obj, flags)?;
         if boxed.is_null() {
@@ -12146,6 +12164,11 @@ pub(crate) fn try_buffer_w(
     mut obj: PyObjectRef,
     flags: i32,
 ) -> Result<Option<TryBufferW>, PyError> {
+    // `PickleBuffer` is final and overrides `buffer_w`; its `__buffer__` is the
+    // app-level spelling of the same export.
+    if crate::module::__pypy__::W_PickleBuffer::from_obj(obj).is_some() {
+        return Ok(native_buffer_w(obj, flags)?.map(TryBufferW::View));
+    }
     unsafe {
         // The `__buffer__` lookup can collect, so `obj` is reloaded after it.
         let descr =
@@ -12198,11 +12221,24 @@ impl SimpleBufferBytes {
         owner_slot: usize,
         view: pyre_object::bufferview::BufferView,
     ) -> Self {
-        let native_export_active = view.backing().needs_release();
+        let native_export_active = view.needs_release();
         let itemsize = view.itemsize();
         let data = match unsafe { view.as_contiguous_bytes() } {
             Some(bytes) => bytes.to_vec(),
             None => unsafe { view.gather() },
+        };
+        // `W_PickleBuffer.buffer_w` answers with the wrapped exporter's view,
+        // and that exporter is the one whose export has to end.
+        let exporter = view.w_obj();
+        let owner_slot = if native_export_active
+            && !std::ptr::eq(
+                exporter,
+                pyre_object::gc_roots::shadow_stack_get(owner_slot),
+            ) {
+            let _ = pyre_object::gc_roots::pin_root(exporter);
+            pyre_object::gc_roots::shadow_stack_len() - 1
+        } else {
+            owner_slot
         };
         Self {
             _roots: roots,
@@ -12403,40 +12439,18 @@ fn buffer_bytes(
     obj: PyObjectRef,
     request: BufferRequest,
 ) -> Result<Option<SimpleBufferBytes>, PyError> {
-    if let Some(target) = crate::module::__pypy__::interp_buffer::forwarded_exporter(obj) {
-        return buffer_bytes(target?, request);
-    }
     let require_contiguous = request.require_contiguous();
     let flags = request.flags();
     let roots = pyre_object::gc_roots::push_roots();
     let _ = pyre_object::gc_roots::pin_root(obj);
     let obj_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
     let r_obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
-    unsafe {
-        if pyre_object::memoryview::is_w_memoryview(r_obj) {
-            crate::builtins::memoryview_check_released(r_obj)?;
-            if require_contiguous && !crate::builtins::memoryview_contiguity(r_obj).0 {
-                return Err(PyError::new(
-                    PyErrorKind::BufferError,
-                    "memoryview: underlying buffer is not C-contiguous",
-                ));
-            }
-            return Ok(Some(SimpleBufferBytes {
-                _roots: roots,
-                data: crate::builtins::memoryview_gather_bytes(r_obj),
-                itemsize: pyre_object::memoryview::w_memoryview_view(r_obj).itemsize(),
-                native_owner_slot: None,
-                native_export_active: false,
-                release_view_slot: None,
-            }));
-        }
-    }
-    let r_obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
     // ctypes stays in front of `_try_buffer_w`; the exporters
     // `native_buffer_w` names by layout skip the probe.
     if !unsafe { pyre_object::bytesobject::is_bytes(r_obj) }
         && !unsafe { pyre_object::bytearrayobject::is_bytearray(r_obj) }
         && !unsafe { pyre_object::interp_array::is_array(r_obj) }
+        && !unsafe { pyre_object::memoryview::is_w_memoryview(r_obj) }
         && let Some(w_bytes) = crate::typedef::ctypes_bytes_like(r_obj)
     {
         let data = unsafe { pyre_object::bytesobject::bytes_like_data(w_bytes) }.to_vec();
