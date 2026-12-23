@@ -16108,11 +16108,10 @@ fn handle<Sym: WalkSym>(
             let base = read_int_reg(code, op, 0, ctx)?;
             let descr = read_descr(code, op, 1, ctx)?;
             let dst = code[op.pc + 4] as usize;
-            // ConstPtr + always-pure (`pyjitpl.py` getfield_gc): a constant
-            // vtable through an immutable `method_*` descr loads the slot
-            // now and substitutes a Const, recording no op. `heap.py`
-            // `optimize_getfield` does this for GetfieldGc*; GetfieldRawI
-            // is PassOn there, so the walker has to fold it.
+            // The fold loads through `do_getfield_raw_i`
+            // (`pyjitpl.py MIFrame.execute_and_record` folds
+            // pure-with-descr ops over constant args via
+            // `executor.execute`).
             if base.is_constant() && descr.is_always_pure() {
                 let folded = match (
                     read_int_reg_concrete(code, op, 0, ctx),
@@ -16120,7 +16119,7 @@ fn handle<Sym: WalkSym>(
                 ) {
                     (ConcreteValue::Int(ptr), Some(_)) if ptr != 0 => ctx
                         .trace_ctx
-                        .field_sanity_load(ptr, &descr, majit_ir::Type::Int)
+                        .raw_field_sanity_load(ptr, &descr, majit_ir::Type::Int)
                         .and_then(|v| match v {
                             majit_ir::Value::Int(n) => Some(n),
                             _ => None,
@@ -16139,7 +16138,7 @@ fn handle<Sym: WalkSym>(
             ) {
                 (ConcreteValue::Int(ptr), Some(_)) if ptr != 0 => ctx
                     .trace_ctx
-                    .field_sanity_load(ptr, &descr, majit_ir::Type::Int)
+                    .raw_field_sanity_load(ptr, &descr, majit_ir::Type::Int)
                     .and_then(|v| match v {
                         majit_ir::Value::Int(n) => Some(ConcreteValue::Int(n)),
                         _ => None,
@@ -16174,7 +16173,7 @@ fn handle<Sym: WalkSym>(
             ) {
                 (ConcreteValue::Int(ptr), Some(_)) if ptr != 0 => ctx
                     .trace_ctx
-                    .field_sanity_load(ptr, &descr, majit_ir::Type::Float)
+                    .raw_field_sanity_load(ptr, &descr, majit_ir::Type::Float)
                     .and_then(|v| match v {
                         majit_ir::Value::Float(n) => Some(ConcreteValue::Float(n)),
                         _ => None,
@@ -16218,11 +16217,10 @@ fn handle<Sym: WalkSym>(
             let base = read_int_reg(code, op, 0, ctx)?;
             let descr = read_descr(code, op, 1, ctx)?;
             let dst = code[op.pc + 4] as usize;
-            // ConstPtr + always-pure (`pyjitpl.py` getfield_gc): a constant
-            // raw struct through an immutable field descr loads the slot
-            // now and substitutes a Const, recording no op. `heap.py`
-            // `optimize_getfield` does this for GetfieldGc*; GetfieldRawR
-            // is PassOn there, so the walker has to fold it.
+            // The fold loads through `do_getfield_raw_r`
+            // (`pyjitpl.py MIFrame.execute_and_record` folds
+            // pure-with-descr ops over constant args via
+            // `executor.execute`).
             // `MetaInterp.execute_and_record` (`pyjitpl.py`) counts OPS
             // before execute/fold; only `RECORDED_OPS` is skipped for a
             // folded op.
@@ -16236,7 +16234,7 @@ fn handle<Sym: WalkSym>(
                 ) {
                     (ConcreteValue::Int(ptr), Some(_)) if ptr != 0 => ctx
                         .trace_ctx
-                        .field_sanity_load(ptr, &descr, majit_ir::Type::Ref)
+                        .raw_field_sanity_load(ptr, &descr, majit_ir::Type::Ref)
                         .and_then(|v| match v {
                             majit_ir::Value::Ref(r) if r != majit_ir::GcRef::NO_CONCRETE => Some(r),
                             _ => None,
@@ -16258,7 +16256,7 @@ fn handle<Sym: WalkSym>(
             ) {
                 (ConcreteValue::Int(ptr), Some(_)) if ptr != 0 => ctx
                     .trace_ctx
-                    .field_sanity_load(ptr, &descr, majit_ir::Type::Ref)
+                    .raw_field_sanity_load(ptr, &descr, majit_ir::Type::Ref)
                     .and_then(|v| match v {
                         majit_ir::Value::Ref(r) if r != majit_ir::GcRef::NO_CONCRETE => {
                             Some(ConcreteValue::Ref(r.0 as pyre_object::PyObjectRef))

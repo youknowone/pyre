@@ -18281,6 +18281,7 @@ fn try_walker_inline_resolved_user_call_inner<'sess, Sym: WalkSym>(
                 protocol_cont: None,
                 resolved_tail: Some(Box::new(resolved_tail)),
                 resume_residual_by_dest_write: ResidualDestWrite::No,
+                declined_residual_pc: None,
             });
             match yield_pending_subwalk_frame(ctx, frame, op.pc, true)? {}
         }
@@ -28727,6 +28728,12 @@ struct SubWalkFrame<'a, Sym: WalkSym> {
     /// / `resume_perform_call_caller_by_dest_write`) when the step also kept
     /// its recordings. Copied from the exchange at `SubWalkSuspended`.
     resume_residual_by_dest_write: ResidualDestWrite,
+    /// CALL pc whose residual re-dispatch (`operator_residual_pc`) already
+    /// declined once. That re-dispatch fallback has no upstream counterpart:
+    /// `pyjitpl.py MIFrame.do_residual_or_indirect_call` picks the route once.
+    /// This bounds it to one retry; a second decline at the same pc aborts
+    /// tracing as `SwitchToBlackhole` does. Cleared when the pc moves.
+    declined_residual_pc: Option<usize>,
 }
 
 /// How a residual CALL opted into dest-write resume after a nested helper.
@@ -28767,6 +28774,15 @@ struct PendingSubRaise {
 }
 
 impl<'a, Sym: WalkSym> SubWalkFrame<'a, Sym> {
+    /// Advance this frame's pc. Leaving the CALL pc clears
+    /// `declined_residual_pc`.
+    fn set_pc(&mut self, pc: usize) {
+        if self.declined_residual_pc != Some(pc) {
+            self.declined_residual_pc = None;
+        }
+        self.pc = pc;
+    }
+
     /// `residual_replay` is true when `SubWalkDriver` has parked a child at
     /// this frame's CALL (`replay_log` was non-empty). That re-entry is not
     /// `newframe`; the CALL opcode still has to consume the parked result.
@@ -28938,6 +28954,11 @@ impl<'a, Sym: WalkSym> SubWalkFrame<'a, Sym> {
                 latch_caught_handler_pc(&mut walk_ctx, target);
                 walk_ctx.set_last_exc_value(pending.exc, pending.exc_concrete);
                 super::residual_call::discard_residual_pc_advanced(&walk_ctx);
+                // Field writes: `set_pc` would reborrow `self` while
+                // `walk_ctx` still holds `concrete_registers_i`.
+                if self.declined_residual_pc != Some(target) {
+                    self.declined_residual_pc = None;
+                }
                 self.pc = target;
                 finishframe_error_pc = Some(pending.error_pc);
             } else {
@@ -29436,7 +29457,7 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                     .frames
                     .last_mut()
                     .expect("resolved user call lost its caller");
-                parent.pc = next_pc;
+                parent.set_pc(next_pc);
                 Ok(())
             }
             Ok(Some((DispatchOutcome::SubRaise { exc, exc_concrete }, next_pc))) => {
@@ -29449,7 +29470,7 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                     exc_concrete,
                     error_pc: caller_pc,
                 });
-                parent.pc = next_pc;
+                parent.set_pc(next_pc);
                 Ok(())
             }
             Ok(Some((_, next_pc))) => {
@@ -29457,7 +29478,7 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                     .frames
                     .last_mut()
                     .expect("resolved user call lost its caller");
-                parent.pc = next_pc;
+                parent.set_pc(next_pc);
                 Ok(())
             }
             Ok(None) => {
@@ -29505,7 +29526,7 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
             .last_mut()
             .expect("resolved user call lost its caller");
         parent.suspend_trace_position.take();
-        parent.pc = caller_pc;
+        parent.set_pc(caller_pc);
         self.exchange.operator_residual_pc = Some(caller_pc);
     }
 
@@ -29543,7 +29564,7 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                     .last_mut()
                     .expect("nested generator bind lost its caller");
                 parent.fbw_mode.class_of_last_exc_is_const = class_state;
-                parent.pc = next_pc;
+                parent.set_pc(next_pc);
                 Ok(())
             }
             Err(DispatchError::SubWalkSuspended { .. }) => {
@@ -29680,7 +29701,7 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                             .expect("nested generator outcome lost its caller");
                         parent.fbw_mode.class_of_last_exc_is_const = class_state;
                         parent.send_ex_caller = None;
-                        parent.pc = next_pc;
+                        parent.set_pc(next_pc);
                         Ok(true)
                     }
                     Ok(Some((DispatchOutcome::SubRaise { exc, exc_concrete }, next_pc))) => {
@@ -29695,7 +29716,7 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                             exc_concrete,
                             error_pc: caller_pc,
                         });
-                        parent.pc = next_pc;
+                        parent.set_pc(next_pc);
                         Ok(true)
                     }
                     Ok(_) => Err(DispatchError::callee_inline_unsupported(caller_pc)),
@@ -29746,7 +29767,7 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                             exc_concrete,
                             error_pc: caller_pc,
                         });
-                        parent.pc = next_pc;
+                        parent.set_pc(next_pc);
                         Ok(true)
                     }
                     Ok(_) => Err(DispatchError::callee_inline_unsupported(caller_pc)),
@@ -29821,7 +29842,7 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                     .last_mut()
                     .expect("pending generator bind lost its caller");
                 parent.fbw_mode.class_of_last_exc_is_const = pending.class_state;
-                parent.pc = next_pc;
+                parent.set_pc(next_pc);
                 Ok(())
             }
             Err(DispatchError::SubWalkSuspended { .. }) => {
@@ -29954,7 +29975,7 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                             .frames
                             .last_mut()
                             .expect("sub-walk driver lost its root frame");
-                        frame.pc = pc;
+                        frame.set_pc(pc);
                         // Replay keeps the cut after the optional yield-cut,
                         // before the callee records: opcode start sits before
                         // `emit_wrapper_args_array` / orthodox-append pins that
@@ -30295,7 +30316,7 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                                 exc_concrete: *exc_concrete,
                                 error_pc: caller_pc,
                             });
-                            parent.pc = op.next_pc;
+                            parent.set_pc(op.next_pc);
                             close_dest_write_portal_if_open(portal_jd_no, dest_kind);
                             continue;
                         }
@@ -30423,7 +30444,26 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                             self.unwind_all_frames_after_child(dest_kind);
                             return result.map(|outcome| (outcome, class_state));
                         }
-                        parent.pc = caller_pc;
+                        // The residual re-dispatch below is pyre's fallback, not an upstream
+                        // route (`MIFrame.do_residual_or_indirect_call` picks inline or
+                        // residual once). Allow it once per CALL pc; a second decline aborts
+                        // as `SwitchToBlackhole` does (`run_blackhole_interp_to_cancel_tracing`).
+                        if parent.declined_residual_pc == Some(caller_pc) {
+                            let symbolic = match &result {
+                                Err(DispatchError::OrthodoxSubWalkTraceUnsupported {
+                                    symbolic,
+                                    ..
+                                }) => *symbolic,
+                                _ => 0,
+                            };
+                            self.unwind_all_frames_after_child(dest_kind);
+                            return Err(DispatchError::OrthodoxSubWalkTraceUnsupported {
+                                pc: caller_pc,
+                                symbolic,
+                            });
+                        }
+                        parent.declined_residual_pc = Some(caller_pc);
+                        parent.set_pc(caller_pc);
                         self.exchange.operator_residual_pc = Some(caller_pc);
                         continue;
                     }
@@ -30454,7 +30494,7 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                                 result_concrete: *result_concrete,
                                 exc_before: caller_exc_before,
                             });
-                            parent.pc = next_pc;
+                            parent.set_pc(next_pc);
                             close_dest_write_portal_if_open(portal_jd_no, dest_kind);
                             continue;
                         }
@@ -30494,7 +30534,7 @@ impl<'a, Sym: WalkSym> SubWalkDriver<'a, Sym> {
                         let (direct, replay) = counts.get();
                         counts.set((direct, replay + 1));
                     });
-                    parent.pc = caller_pc;
+                    parent.set_pc(caller_pc);
                     debug_assert!(
                         parent
                             .replay_log
@@ -34173,6 +34213,7 @@ pub(crate) fn run_sub_jitcode_walk_from<'frame, 'a: 'frame, Sym: WalkSym>(
         protocol_cont: None,
         resolved_tail: None,
         resume_residual_by_dest_write: ResidualDestWrite::No,
+        declined_residual_pc: None,
     });
 
     if nested_on_this_driver {

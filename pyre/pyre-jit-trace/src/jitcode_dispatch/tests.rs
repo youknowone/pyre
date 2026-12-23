@@ -7882,6 +7882,7 @@ fn call_trace_callee_prologue_walk_does_not_leave_helper_as_call_result() {
                     op.opcode,
                     majit_ir::OpCode::GuardValue
                         | majit_ir::OpCode::GuardFalse
+                        | majit_ir::OpCode::GuardTrue
                         | majit_ir::OpCode::GuardNotInvalidated
                 )
             })
@@ -27903,6 +27904,65 @@ fn residual_call_refused_up_front_may_force_inside_transparent_helper() {
         .map(|(r, _, _)| r),
         None,
         "harvested cannot_raise is CALL, not CALL_MAY_FORCE"
+    );
+}
+
+#[test]
+fn residual_call_refused_up_front_may_force_red_funcbox_inside_transparent_helper() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    // `indirect_call` of a stored fn-pointer is a red funcbox.
+    // `execute_varargs` still needs `ConstInt.getint`; a symbolic
+    // decline must not let a later residual in this helper run.
+    let mut tc = fresh_trace_ctx();
+    let func = dummy_int_add_box(&mut tc);
+    assert!(!func.is_constant());
+    let regs_i: Vec<OpRef> = Vec::new();
+    let regs_r: Vec<OpRef> = Vec::new();
+    let descr = call_descr_with_effect(1, majit_ir::ExtraEffect::RandomEffects);
+    let session = std::cell::RefCell::new(WalkSession::default());
+    let mut mode = test_fbw_mode();
+    mode.inline_subwalk = true;
+    mode.transparent_helper_subwalk = true;
+    let mut wc = WalkContext {
+        frame_state: WalkFrameState::new(WalkFrameStateData {
+            callee_shadow: None,
+            concrete_registers_r: ([]).to_vec(),
+            outer_active_boxes: Vec::new(),
+            ..Default::default()
+        }),
+        inline_callee_consts: None,
+        fbw_mode: mode,
+        session: &session,
+        registers_r: &RegisterBank::new(regs_r.iter().copied()),
+        registers_i: &RegisterBank::new(regs_i.iter().copied()),
+        registers_f: &RegisterBank::default(),
+        concrete_registers_i: &mut [],
+        descr_refs: &[],
+        raw_descrs: RawDescrPool::Global,
+        is_authoritative_executor: true,
+        trace_ctx: &mut tc,
+        is_top_level: true,
+        sub_jitcode_lookup: &no_sub_jitcodes,
+        entry_py_pc: EntryPyPc::Py(0),
+        outer_resume_marker_jit_pc: None,
+        outer_jitcode_index: 0,
+        pending_guard_snapshot_error: None,
+        live_before_jit_pc: usize::MAX,
+        live_after_jit_pc: usize::MAX,
+    };
+    let refused = super::residual_call::residual_call_refused_up_front(
+        &mut wc,
+        majit_ir::OpCode::CallMayForceI,
+        &[func],
+        descr.as_call_descr().expect("SimpleCallDescr"),
+        usize::MAX,
+        usize::MAX,
+        None,
+    );
+    assert_eq!(
+        refused.map(|(r, _, _)| r),
+        Some("may-force-in-transparent-helper"),
+        "red CALL_MAY_FORCE inside a transparent helper is refused"
     );
 }
 

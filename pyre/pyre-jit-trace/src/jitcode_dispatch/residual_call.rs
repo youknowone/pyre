@@ -6656,9 +6656,14 @@ pub(crate) fn residual_call_refused_up_front<Sym: WalkSym>(
     // `_match_signature` (and nested finditem) sets `allow_numbered_may_force`
     // so a numbered CallResult section records even when the blocker-free
     // pre-check has not yet seen the post-call `-live-`.
-    if ctx.fbw_mode.inline_subwalk
-        && allboxes.first().is_some_and(|b| b.is_constant())
-        && let Some(majit_ir::Value::Int(addr)) = ctx.trace_ctx.box_value(allboxes[0])
+    if !ctx.fbw_mode.inline_subwalk {
+        return None;
+    }
+    let Some(&funcbox) = allboxes.first() else {
+        return None;
+    };
+    if funcbox.is_constant()
+        && let Some(majit_ir::Value::Int(addr)) = ctx.trace_ctx.box_value(funcbox)
     {
         if addr == 0 || majit_jitcode::codewriter::call::is_symbolic_fnaddr(addr) {
             // `symbolic` resolves against `symbolic_fnaddr_paths` in the
@@ -6695,6 +6700,17 @@ pub(crate) fn residual_call_refused_up_front<Sym: WalkSym>(
         } else {
             None
         }
+    } else if call_opcode.is_call_may_force()
+        && ctx.fbw_mode.transparent_helper_subwalk
+        && !allow_numbered_may_force_record(ctx)
+    {
+        // A red funcbox cannot run through `cpu.bh_call_*`
+        // (`ConstInt.getint`). Falling through records it symbolically
+        // (`do_residual_call` after `execute_varargs`) and lets a later
+        // residual in this helper execute. The Const may-force gate
+        // above already refuses that resume; a register target is the
+        // same CALL_MAY_FORCE.
+        Some(("may-force-in-transparent-helper", 0, 0))
     } else {
         None
     }
@@ -9686,12 +9702,16 @@ pub(crate) fn disarm_folded_inline_callee_after_escape<Sym: WalkSym>(
 /// audit hook) reads the heap, so this republishes the virtualizable
 /// `last_instr` static onto the live frame and records the matching
 /// `vable_setfield_descr` for compiled execution. The heap cache flushes
-/// the lazy store before the call.
+/// the lazy store before the call. The published coordinate is the executing
+/// opcode at `jit_pc` (`portal_residual_last_instr_py_pc`), not the shadow
+/// `last_instr` box, which still holds the previous opcode's value
+/// (`pyopcode.py dispatch_bytecode`).
 ///
 /// Returns `None` when this walk is inside an inline callee — that frame's
 /// coordinate is [`record_and_publish_inline_callee_last_instr`].
 pub(crate) fn publish_portal_executing_last_instr<Sym: WalkSym>(
     ctx: &mut WalkContext<'_, '_, Sym>,
+    jit_pc: usize,
     frame_op: OpRef,
     frame_ptr: *mut pyre_interpreter::PyFrame,
 ) -> Option<u32> {
@@ -9707,7 +9727,7 @@ pub(crate) fn publish_portal_executing_last_instr<Sym: WalkSym>(
             .inline_caller_py_pc
             .or_else(|| portal_vable_last_instr_py_pc(ctx))?
     } else {
-        portal_vable_last_instr_py_pc(ctx)?
+        portal_residual_last_instr_py_pc(ctx, jit_pc)?
     };
     if ctx.fbw_mode.transparent_helper_subwalk && py_pc == 0 {
         return None;
@@ -11458,6 +11478,18 @@ fn try_perform_call<Sym: WalkSym>(
         // Extra args cannot be stored. Capability bound, not a callee filter.
         return Ok(None);
     }
+    // Same pre-walk residualize as `run_inline_call_subwalk`. A numbered
+    // helper chain that already has an unrewindable effect cannot finish a
+    // callee whose body reaches a resume blocker (`helper_resume_reaches_blocker`);
+    // the blackhole native-calls that callee (`bhimpl_inline_call_*`).
+    // `Ok(None)` lets `do_residual_or_indirect_call` take `do_residual_call`,
+    // which runs `residual_call_refused_up_front` before `execute_varargs`.
+    let operator_residual_decline = take_operator_residual_decline::<Sym>(op_pc);
+    let blocker_residual_decline =
+        numbered_helper_callee_must_residualize(&ctx.session.borrow(), jitcode.index());
+    if operator_residual_decline || blocker_residual_decline {
+        return Ok(None);
+    }
     let int_concretes = residual_arg_concretes(ctx, i_args);
     let ref_concretes = residual_arg_concretes(ctx, r_args);
     // `pyjitpl.py MIFrame.perform_call` leaves the caller's jitcode intact
@@ -11475,6 +11507,12 @@ fn try_perform_call<Sym: WalkSym>(
     // `strategy.setitem` has no result register.
     keep_residual_recordings_across_suspend::<Sym>();
     resume_perform_call_caller_by_dest_write::<Sym>();
+    let rewind = SubWalkRewind::new(
+        ctx.trace_ctx.get_trace_position(),
+        fbw_executed_effect_count(),
+        fbw_unjournaled_counts(),
+        ctx.session.borrow().crossed_inline_subwalk,
+    );
     let walk = run_codewriter_helper_inline_call(
         ctx,
         op_pc,
@@ -11488,6 +11526,23 @@ fn try_perform_call<Sym: WalkSym>(
     let walk_outcome = match walk {
         Ok(outcome) => outcome,
         Err(error) if abort_blackhole_latched() => return Err(error),
+        Err(error @ DispatchError::GuardResumeCoordinateUnavailable { .. }) => {
+            // `run_inline_call_subwalk` residualizes this CALL through
+            // `do_residual_call` when resume cannot stamp the helper frame
+            // and nothing unrewindable has run. `AccessDirect` cannot pass
+            // an unforced virtualizable through a plain fnaddr residual.
+            if sub_body.jitcode_index
+                == crate::jitcode_runtime::operation_error_attach_tb_access_directly_jitcode_index()
+            {
+                return Err(error);
+            }
+            if !rewind.nothing_unrewindable_applied() {
+                return Err(error);
+            }
+            rewind.cut(ctx);
+            resume_residual_caller_by_dest_write::<Sym>();
+            return Ok(None);
+        }
         Err(DispatchError::OrthodoxSubWalkTraceUnsupported { symbolic, .. }) => {
             // `perform_call` has entered this generated body. An unlowered
             // operation aborts tracing; it does not change this call into a
@@ -11941,16 +11996,33 @@ fn finish_dispatch_residual_call<Sym: WalkSym>(
                 });
             }
             // `do_residual_call` records after `execute_varargs`.
-            if ctx.fbw_mode.inline_subwalk
-                && allboxes.first().is_some_and(|b| b.is_constant())
-                && let Some(majit_ir::Value::Int(addr)) = ctx.trace_ctx.box_value(allboxes[0])
-                && may_force_needs_helper_frame_resume(ctx, call_opcode, call_descr, addr)
-            {
-                ctx.trace_ctx.cut_trace_with_snapshots(patch_pos);
-                return Err(DispatchError::OrthodoxSubWalkTraceUnsupported {
-                    pc: op_pc,
-                    symbolic: 0,
-                });
+            // A Const funcbox uses the address allowlists; a red
+            // funcbox cannot run (`ConstInt.getint`) and is the same
+            // CALL_MAY_FORCE in this helper.
+            if ctx.fbw_mode.inline_subwalk && call_opcode.is_call_may_force() {
+                let const_addr =
+                    allboxes.first().filter(|b| b.is_constant()).and_then(|b| {
+                        match ctx.trace_ctx.box_value(*b) {
+                            Some(majit_ir::Value::Int(addr)) => Some(addr),
+                            _ => None,
+                        }
+                    });
+                let abort_helper = match const_addr {
+                    Some(addr) => {
+                        may_force_needs_helper_frame_resume(ctx, call_opcode, call_descr, addr)
+                    }
+                    None => {
+                        ctx.fbw_mode.transparent_helper_subwalk
+                            && !allow_numbered_may_force_record(ctx)
+                    }
+                };
+                if abort_helper {
+                    ctx.trace_ctx.cut_trace_with_snapshots(patch_pos);
+                    return Err(DispatchError::OrthodoxSubWalkTraceUnsupported {
+                        pc: op_pc,
+                        symbolic: 0,
+                    });
+                }
             }
             fbw_abort_nested_unjournaled_residual(ctx, op_pc, Some(cause))?;
             fbw_mark_unjournaled_effect(cause);

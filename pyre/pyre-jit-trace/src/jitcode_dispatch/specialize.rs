@@ -14171,6 +14171,7 @@ pub(crate) fn try_walker_specialize_sys_getframe<Sym: WalkSym>(
     if depth_value == 0 {
         residual_call::publish_portal_executing_last_instr(
             ctx,
+            op.pc,
             cur_op,
             live_frame(&cur_pin, cur_ptr),
         );
