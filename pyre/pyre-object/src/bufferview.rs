@@ -352,6 +352,17 @@ pub enum BufferView {
     },
 }
 
+/// Drop a view box made by `bufferview_alloc`.  Opaque to the JIT, which has
+/// no graph for the host deallocator.
+///
+/// # Safety
+/// `view` must come from `bufferview_alloc`, be attached to no memoryview, and
+/// not be used after the call.
+#[majit_macros::dont_look_inside]
+pub unsafe fn bufferview_free(view: *const BufferView) {
+    drop(unsafe { Box::from_raw(view as *mut BufferView) });
+}
+
 impl BufferView {
     /// Clone this `Py_buffer` geometry while replacing only its immediate
     /// owner.  CPython `slot_bf_getbuffer` copies the returned memoryview's
@@ -1120,6 +1131,7 @@ mod tests {
                 address: 0x40000,
                 size: length.max(0) as usize,
                 readonly: false,
+                exporter: None,
             },
             w_obj: fake(0x3000),
             w_fmt: fake(0x3004),
@@ -1180,6 +1192,7 @@ mod tests {
                 address: block as usize,
                 size,
                 readonly: true,
+                exporter: None,
             },
             w_obj: fake(0x3000),
             w_fmt: fake(0x3004),
@@ -1243,6 +1256,7 @@ mod tests {
                 address: unsafe { block.as_ptr().offset(3).offset(low as isize) } as usize,
                 size: (high - low) as usize,
                 readonly: true,
+                exporter: None,
             },
             w_obj: fake(0x3000),
             w_fmt: fake(0x3004),

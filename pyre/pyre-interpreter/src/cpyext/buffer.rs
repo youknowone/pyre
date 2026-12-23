@@ -510,6 +510,7 @@ fn window_backing(
             address,
             size,
             readonly,
+            exporter: None,
         },
     }
 }
@@ -1675,6 +1676,7 @@ fn unowned_view(
             address,
             size: length as usize,
             readonly,
+            exporter: None,
         },
         w_obj,
         w_fmt: pyre_object::gc_roots::shadow_stack_get(fmt_slot),

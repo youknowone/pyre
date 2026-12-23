@@ -12060,8 +12060,9 @@ pub(crate) enum TryBufferW {
 /// `Ok(None)` is an object without a native override.
 ///
 /// `bytes`, `bytearray` and `array.array` answer here, each with its user
-/// subclass layout.  memoryview, mmap, MiniBuffer, ctypes, PickleBuffer and
-/// C exporters are still acquired by the callers' own arms.
+/// subclass layout; a class above this crate (`W_MMap`, cffi's `MiniBuffer`)
+/// answers through [`typedef_buffer_w`].  memoryview, ctypes, PickleBuffer
+/// and C exporters are still acquired by the callers' own arms.
 ///
 /// The returned view holds raw references that nothing traces until it is
 /// attached to a memoryview: the caller must not reach a collection point
@@ -12086,7 +12087,48 @@ pub(crate) fn native_buffer_w(
                 None => Err(crate::runtime_ops::fetch_memory_error()),
             };
         }
-        Ok(None)
+        let boxed = typedef_buffer_w(obj, flags)?;
+        if boxed.is_null() {
+            return Ok(None);
+        }
+        let view = (*boxed).clone();
+        pyre_object::bufferview::bufferview_free(boxed);
+        Ok(Some(view))
+    }
+}
+
+/// The `buffer_w` override `obj`'s class declares or inherits
+/// (`TypeDef.buffer_exporter`).  Reads fields only, so it cannot collect.
+pub(crate) fn typedef_buffer_exporter(
+    obj: PyObjectRef,
+) -> Option<&'static pyre_object::buffer::BufferExporter> {
+    let w_type = crate::typedef::r#type(obj)?;
+    unsafe { pyre_object::w_type_get_buffer_exporter(w_type.as_ptr()) }
+}
+
+/// `w_obj.buffer_w(space, flags)` of a class that declares its override in
+/// `TypeDef.buffer_exporter`: a `bufferview_alloc` box the caller owns, or
+/// null for a class without one.
+///
+/// The override is a function pointer unknown at translation time, which
+/// `call.py guess_call_kind` makes a residual call.  A residual call carries
+/// one word and a `BufferView` is several, so the view comes back boxed.
+#[majit_macros::dont_look_inside]
+fn typedef_buffer_w(
+    obj: PyObjectRef,
+    flags: i32,
+) -> Result<*const pyre_object::bufferview::BufferView, PyError> {
+    use pyre_object::buffer::BufferWError;
+    let Some(exporter) = typedef_buffer_exporter(obj) else {
+        return Ok(std::ptr::null());
+    };
+    match unsafe { (exporter.buffer_w)(obj, flags) } {
+        Ok(view) => Ok(pyre_object::memoryview::bufferview_alloc(view)),
+        Err(BufferWError::NotWritable) => Err(PyError::new(
+            PyErrorKind::BufferError,
+            "Object is not writable.",
+        )),
+        Err(BufferWError::Closed(message)) => Err(PyError::value_error(message)),
     }
 }
 
@@ -12390,40 +12432,29 @@ fn buffer_bytes(
         }
     }
     let r_obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
-    // mmap / MiniBuffer / ctypes stay in front of `_try_buffer_w`; the
-    // exporters `native_buffer_w` names skip that ladder.
+    // ctypes stays in front of `_try_buffer_w`; the exporters
+    // `native_buffer_w` names by layout skip the probe.
     if !unsafe { pyre_object::bytesobject::is_bytes(r_obj) }
         && !unsafe { pyre_object::bytearrayobject::is_bytearray(r_obj) }
         && !unsafe { pyre_object::interp_array::is_array(r_obj) }
+        && let Some(w_bytes) = crate::typedef::ctypes_bytes_like(r_obj)
     {
-        let native_export_active = unsafe { crate::builtins::buffer_export_incref(r_obj) };
-        match crate::typedef::buffer_as_bytes_like(r_obj) {
-            Ok(Some(w_bytes)) => {
-                let mut itemsize = 1;
-                if let Some(hooks) = crate::importing::optional_module_hooks()
-                    && let Some((_, _, _, _, c_itemsize, _)) = (hooks.ctypes_buffer_view)(r_obj)
-                {
-                    itemsize = c_itemsize as i64;
-                }
-                return Ok(Some(SimpleBufferBytes {
-                    _roots: roots,
-                    data: unsafe { pyre_object::bytesobject::bytes_like_data(w_bytes) }.to_vec(),
-                    itemsize,
-                    native_owner_slot: native_export_active.then_some(obj_slot),
-                    native_export_active,
-                    release_view_slot: None,
-                }));
-            }
-            Ok(None) => {
-                debug_assert!(!native_export_active);
-            }
-            Err(error) => {
-                if native_export_active {
-                    unsafe { crate::builtins::buffer_export_decref(r_obj) };
-                }
-                return Err(error);
-            }
+        let data = unsafe { pyre_object::bytesobject::bytes_like_data(w_bytes) }.to_vec();
+        let r_obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
+        let mut itemsize = 1;
+        if let Some(hooks) = crate::importing::optional_module_hooks()
+            && let Some((_, _, _, _, c_itemsize, _)) = (hooks.ctypes_buffer_view)(r_obj)
+        {
+            itemsize = c_itemsize as i64;
         }
+        return Ok(Some(SimpleBufferBytes {
+            _roots: roots,
+            data,
+            itemsize,
+            native_owner_slot: None,
+            native_export_active: false,
+            release_view_slot: None,
+        }));
     }
 
     let r_obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
@@ -29660,6 +29691,143 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// `TypeDef.buffer_exporter`: a class above this crate answers
+    /// `buffer_w`, a Python subclass inherits the override, and a subclass
+    /// that defines `__buffer__` is asked first.
+    #[test]
+    fn typedef_buffer_exporter_answers_native_buffer_w() {
+        use pyre_object::buffer::{Buffer, BufferExporter, BufferWError};
+        use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+        static BLOCK: [u8; 4] = *b"wxyz";
+        static EXPORTS: AtomicI64 = AtomicI64::new(0);
+        static CLOSED: AtomicBool = AtomicBool::new(false);
+        unsafe fn block_buffer_w(
+            w_obj: PyObjectRef,
+            flags: i32,
+        ) -> Result<pyre_object::bufferview::BufferView, BufferWError> {
+            if CLOSED.load(Ordering::Relaxed) {
+                return Err(BufferWError::Closed("block closed"));
+            }
+            if flags & BUF_WRITABLE != 0 {
+                return Err(BufferWError::NotWritable);
+            }
+            EXPORTS.fetch_add(1, Ordering::Relaxed);
+            Ok(pyre_object::bufferview::BufferView::Simple {
+                backing: Buffer::External {
+                    w_obj,
+                    address: BLOCK.as_ptr() as usize,
+                    size: BLOCK.len(),
+                    readonly: true,
+                    exporter: Some(&EXPORTER),
+                },
+                w_obj,
+                length: BLOCK.len() as i64,
+            })
+        }
+        unsafe fn block_releasebuffer(_w_obj: PyObjectRef) {
+            EXPORTS.fetch_sub(1, Ordering::Relaxed);
+        }
+        static EXPORTER: BufferExporter = BufferExporter {
+            buffer_w: block_buffer_w,
+            live_window: None,
+            releasebuffer: Some(block_releasebuffer),
+        };
+        fn override_buffer(_args: &[PyObjectRef]) -> Result<PyObjectRef, PyError> {
+            crate::builtins::w_memoryview_new(pyre_object::bytesobject::w_bytes_from_bytes(b"ovr"))
+        }
+        fn exports() -> i64 {
+            EXPORTS.load(Ordering::Relaxed)
+        }
+
+        crate::typedef::init_typeobjects();
+        crate::test_hooks::install_hash_hook();
+        crate::call::clear_call_error();
+        let roots = pyre_object::gc_roots::push_roots();
+        let pin = |obj: PyObjectRef| {
+            let slot = pyre_object::gc_roots::shadow_stack_len();
+            let _ = pyre_object::gc_roots::pin_root(obj);
+            slot
+        };
+        let base = pin(crate::typedef::make_builtin_type("test.Block", |_ns| {}));
+        unsafe {
+            pyre_object::w_type_set_acceptable_as_base_class(roots.get(base), true);
+            assert!(pyre_object::w_type_get_buffer_exporter(roots.get(base)).is_none());
+            pyre_object::w_type_set_buffer_exporter(roots.get(base), &EXPORTER);
+        }
+        let subclass = |with_override: bool| {
+            let name = pin(w_str_new("BlockSub"));
+            let bases = pin(w_tuple_new(vec![roots.get(base)]));
+            let ns = pin(w_dict_new());
+            if with_override {
+                let func =
+                    crate::make_builtin_function_with_arity("__buffer__", override_buffer, 2);
+                unsafe { pyre_object::w_dict_setitem_str(roots.get(ns), "__buffer__", func) };
+            }
+            pin(crate::builtins::type_descr_new(&[
+                crate::typedef::w_type(),
+                roots.get(name),
+                roots.get(bases),
+                roots.get(ns),
+            ])
+            .expect("class BlockSub"))
+        };
+        let plain = subclass(false);
+        let overriding = subclass(true);
+        let instances =
+            [base, plain, overriding].map(|cls| pin(pyre_object::w_instance_new(roots.get(cls))));
+
+        for slot in instances {
+            let view = native_buffer_w(roots.get(slot), BUF_FULL_RO)
+                .unwrap()
+                .expect("the class or its base exports");
+            assert_eq!(exports(), 1);
+            assert!(view.readonly());
+            assert!(view.backing().needs_release());
+            assert!(std::ptr::eq(view.w_obj(), roots.get(slot)));
+            assert_eq!(unsafe { view.as_contiguous_bytes() }.unwrap(), b"wxyz");
+            unsafe { view.backing().release_export() };
+            assert_eq!(exports(), 0);
+
+            let err = native_buffer_w(roots.get(slot), BUF_WRITABLE)
+                .map(|_| ())
+                .unwrap_err();
+            assert_eq!(err.kind, PyErrorKind::BufferError);
+            assert_eq!(err.message_text(), "Object is not writable.");
+
+            unsafe {
+                assert!(crate::builtins::buffer_export_incref(roots.get(slot)));
+                assert_eq!(exports(), 1);
+                crate::builtins::buffer_export_decref(roots.get(slot));
+                assert_eq!(exports(), 0);
+                let window = crate::builtins::acquire_readbuf(roots.get(slot)).unwrap();
+                assert_eq!((window, exports()), (&b"wxyz"[..], 0));
+            }
+        }
+        for (slot, expected) in [
+            (instances[0], &b"wxyz"[..]),
+            (instances[1], b"wxyz"),
+            (instances[2], b"ovr"),
+        ] {
+            let got = simple_buffer_bytes(roots.get(slot)).unwrap().unwrap();
+            assert_eq!(got.as_bytes(), expected);
+            assert_eq!(exports(), i64::from(slot != instances[2]));
+            got.release();
+            assert_eq!(exports(), 0);
+        }
+        let mv = pin(crate::builtins::w_memoryview_new(roots.get(instances[1])).unwrap());
+        assert_eq!(exports(), 1);
+        crate::builtins::memoryview_release(&[roots.get(mv)]).unwrap();
+        assert_eq!(exports(), 0);
+
+        CLOSED.store(true, Ordering::Relaxed);
+        let err = simple_buffer_bytes(roots.get(instances[0]))
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(err.kind, PyErrorKind::ValueError);
+        assert_eq!(err.message_text(), "block closed");
+        assert!(!unsafe { crate::builtins::buffer_export_incref(roots.get(instances[0])) });
     }
 
     /// `ObjSpace.check_buf_flags` / `ObjSpace._try_buffer_w`.

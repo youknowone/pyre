@@ -2486,19 +2486,12 @@ fn ctypes_pointer_layout(obj: PyObjectRef) -> bool {
         .is_some_and(|hooks| (hooks.ctypes_pointer_instance)(obj))
 }
 
-/// `mmap.mmap`'s layout test.  The module is not built for wasm32 or under
-/// `sandbox`, where the type is never created either, so the row above is
-/// dead there rather than wrong.
+/// `mmap.mmap`'s layout test, a Python subclass included.  `W_MMap` is the one
+/// class whose buffer re-reads its storage (`MMapBuffer`); `MiniBuffer`'s
+/// `LLBuffer` window is fixed, so it declares none.
 fn mmap_layout(obj: PyObjectRef) -> bool {
-    #[cfg(all(not(target_arch = "wasm32"), not(feature = "sandbox")))]
-    {
-        pyre_object::buffer::has_external_buffer_layout(obj)
-    }
-    #[cfg(any(target_arch = "wasm32", feature = "sandbox"))]
-    {
-        let _ = obj;
-        false
-    }
+    crate::baseobjspace::typedef_buffer_exporter(obj)
+        .is_some_and(|exporter| exporter.live_window.is_some())
 }
 
 /// The `MethodOwner` for a builtin type with no entry in the table above.
@@ -28501,42 +28494,37 @@ pub fn buffer_as_bytes_like(obj: PyObjectRef) -> Result<Option<PyObjectRef>, cra
     Ok(None)
 }
 
-/// The `buffer_w` of objects whose type lives in an optional module (cffi
-/// `MiniBuffer`, ctypes `_CData`, `W_MMap`) — reached through hooks the
-/// module installs at import, so the call target is unknown when the
-/// interpreter is translated: `call.py guess_call_kind` makes such an
-/// `indirect_call` 'residual'. The fn-pointer hooks also return multi-word
-/// values the residual ABI cannot carry; this helper returns the one GCREF
-/// that `W_MMap.buffer_w`'s `SimpleView` stands for.
+/// The bytes of a ctypes `_CData` instance, or `None` for anything else.
+///
+/// The module installs the hook at import, so the call target is unknown when
+/// the interpreter is translated: `call.py guess_call_kind` makes such an
+/// `indirect_call` 'residual'.
 #[majit_macros::dont_look_inside]
-fn buffer_foreign_bytes_like(obj: PyObjectRef) -> Result<Option<PyObjectRef>, crate::PyError> {
-    if let Some(hooks) = crate::importing::optional_module_hooks()
-        && let Some((address, length)) = (hooks.mini_buffer_params)(obj)
-    {
-        // A buffer over a NULL cdata is empty, and no slice may be built from
-        // a null address even at length zero.
-        let data = if address.is_null() {
-            &[][..]
-        } else {
-            unsafe { std::slice::from_raw_parts(address, length) }
-        };
-        return Ok(Some(pyre_object::bytesobject::w_bytes_from_bytes(data)));
-    }
-    if let Some(hooks) = crate::importing::optional_module_hooks()
-        && let Some(data) = (hooks.ctypes_bytes_object)(obj)
-    {
+pub(crate) fn ctypes_bytes_like(obj: PyObjectRef) -> Option<PyObjectRef> {
+    crate::importing::optional_module_hooks().and_then(|hooks| (hooks.ctypes_bytes_object)(obj))
+}
+
+/// The bytes of an object whose type lives in an optional module: a ctypes
+/// `_CData`, or a class with its own `buffer_w` (`W_MMap`, `MiniBuffer`),
+/// whose export is copied and released here.
+#[majit_macros::dont_look_inside]
+fn buffer_foreign_bytes_like(mut obj: PyObjectRef) -> Result<Option<PyObjectRef>, crate::PyError> {
+    if let Some(data) = pyre_object::with_roots!(obj => ctypes_bytes_like(obj)) {
         return Ok(Some(data));
     }
-    // `W_MMap.readbuf_w` — the mapping is a bytes-like source in its own
-    // right, so `bytes(m)` / `bytearray(m)` copy it here instead of falling
-    // through to the iterable path.
-    #[cfg(all(any(unix, windows), not(feature = "sandbox")))]
-    if let Some(view) = pyre_object::buffer::external_buffer_view(obj) {
-        let (address, length, _readonly) = view.map_err(crate::PyError::value_error)?;
-        let data = unsafe { std::slice::from_raw_parts(address as *const u8, length) };
-        return Ok(Some(pyre_object::bytesobject::w_bytes_from_bytes(data)));
-    }
-    Ok(None)
+    let Some(view) = crate::baseobjspace::native_buffer_w(obj, crate::baseobjspace::BUF_SIMPLE)?
+    else {
+        return Ok(None);
+    };
+    // The copy is taken and the export ended before anything allocates: the
+    // view holds references the collector does not see.
+    let data = unsafe {
+        let data = view.as_contiguous_bytes().map(<[u8]>::to_vec);
+        let data = data.unwrap_or_else(|| view.gather());
+        view.backing().release_export();
+        data
+    };
+    Ok(Some(pyre_object::bytesobject::w_bytes_from_bytes(&data)))
 }
 
 /// `space.buffer_w(w_obj, space.BUF_SIMPLE)`'s contiguity requirement.

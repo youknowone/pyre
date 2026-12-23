@@ -39,13 +39,37 @@ pub unsafe fn buffer_export_incref(obj: PyObjectRef) -> bool {
             pyre_object::memoryview::w_memoryview_exports_incref(obj);
             return true;
         }
-        #[cfg(all(any(unix, windows), not(feature = "sandbox")))]
-        if pyre_object::buffer::has_external_buffer_layout(obj) {
-            unsafe { pyre_object::buffer::external_buffer_acquire(obj) };
-            return true;
-        }
+        typedef_export_incref(obj)
     }
-    false
+}
+
+/// [`buffer_export_incref`] of a class with its own `buffer_w`
+/// (`TypeDef.buffer_exporter`): take the export the override returns and drop
+/// the view.  A class that counts nothing, or that refuses the request, holds
+/// no export.
+///
+/// The exporter's functions are unknown at translation time, so this and
+/// [`typedef_export_decref`] are opaque to the JIT.
+#[majit_macros::dont_look_inside]
+unsafe fn typedef_export_incref(obj: PyObjectRef) -> bool {
+    match crate::baseobjspace::typedef_buffer_exporter(obj) {
+        Some(exporter) if exporter.releasebuffer.is_some() => {
+            unsafe { (exporter.buffer_w)(obj, BUF_SIMPLE) }.is_ok()
+        }
+        _ => false,
+    }
+}
+
+/// End one export of a class with its own `buffer_w`.  Returns `false` for a
+/// class that counts none.
+#[majit_macros::dont_look_inside]
+unsafe fn typedef_export_decref(obj: PyObjectRef) -> bool {
+    let exporter = crate::baseobjspace::typedef_buffer_exporter(obj);
+    let Some(releasebuffer) = exporter.and_then(|exporter| exporter.releasebuffer) else {
+        return false;
+    };
+    unsafe { releasebuffer(obj) };
+    true
 }
 
 /// Release one export acquired by [`buffer_export_incref`].
@@ -62,8 +86,7 @@ pub unsafe fn buffer_export_decref(obj: PyObjectRef) {
         } else if pyre_object::memoryview::is_w_memoryview(obj) {
             pyre_object::memoryview::w_memoryview_exports_decref(obj);
         } else {
-            #[cfg(all(any(unix, windows), not(feature = "sandbox")))]
-            pyre_object::buffer::external_buffer_release(obj);
+            typedef_export_decref(obj);
         }
     }
 }
@@ -328,6 +351,7 @@ pub(crate) fn w_memoryview_new_raw_window(
                 address,
                 size: length,
                 readonly: false,
+                exporter: None,
             },
             w_obj: pyre_object::w_none(),
             length: length as i64,
@@ -335,47 +359,6 @@ pub(crate) fn w_memoryview_new_raw_window(
         let view_ptr = pyre_object::memoryview::bufferview_alloc(view);
         let mv = pyre_object::gc_roots::shadow_stack_get(mv_slot);
         pyre_object::memoryview::w_memoryview_set_view(mv, view_ptr);
-        Ok(mv)
-    }
-}
-
-/// Build the `W_MMap.readbuf_w`/`writebuf_w` view: one contiguous external
-/// byte window whose owner remains the mmap object.
-#[cfg(all(any(unix, windows), not(feature = "sandbox")))]
-unsafe fn w_memoryview_new_mmap(
-    w_obj: PyObjectRef,
-    address: usize,
-    length: usize,
-    readonly: bool,
-) -> Result<PyObjectRef, crate::PyError> {
-    use pyre_object::buffer::Buffer;
-    use pyre_object::bufferview::BufferView;
-    unsafe {
-        let _roots = pyre_object::gc_roots::push_roots();
-        let sp = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(w_obj);
-        let mv = pyre_object::memoryview::w_memoryview_alloc_header(false, true);
-        if pyre_object::gc_hook::gc_alloc_failed_pending() && mv.is_null() {
-            return Err(crate::runtime_ops::fetch_memory_error());
-        }
-        let r_obj = pyre_object::gc_roots::shadow_stack_get(sp);
-        let view = BufferView::Simple {
-            backing: Buffer::External {
-                w_obj: r_obj,
-                address,
-                size: length,
-                readonly,
-            },
-            w_obj: r_obj,
-            length: length as i64,
-        };
-        let view_ptr = pyre_object::memoryview::bufferview_alloc(view);
-        pyre_object::memoryview::w_memoryview_set_view(mv, view_ptr);
-        // Unlike the GC-owned exporters, the mapping is foreign memory that
-        // `close`/`resize` hand straight back to the kernel, so the window
-        // must keep it from being unmapped while this view can still read it.
-        pyre_object::buffer::external_buffer_acquire(r_obj);
-        memoryview_register_finalizer(mv);
         Ok(mv)
     }
 }
@@ -570,7 +553,7 @@ pub fn w_memoryview_new_with_flags_impl(
         ));
     }
     use pyre_object::memoryview::*;
-    // `lookup("__buffer__")`, `mmap_type()`, and `cdata_type()` are
+    // `lookup("__buffer__")` and `cdata_type()` are
     // first-use constructors and can collect. Pin the exporter for the
     // whole probe chain and reload it at each call.
     let _roots = pyre_object::gc_roots::push_roots();
@@ -613,45 +596,6 @@ pub fn w_memoryview_new_with_flags_impl(
             // clone preserves the variant, so copying a sliced / plain view
             // keeps its zero-copy window and derived geometry.
             return w_memoryview_copy_derived(w_obj);
-        }
-        if let Some(hooks) = crate::importing::optional_module_hooks()
-            && let Some((address, length)) = (hooks.mini_buffer_params)(w_obj)
-        {
-            use pyre_object::buffer::Buffer;
-            use pyre_object::bufferview::BufferView;
-            let roots = pyre_object::gc_roots::push_roots();
-            let owner_slot = roots.base();
-            let _ = roots.pin_root(w_obj);
-            let mv = w_memoryview_alloc_header(false, true);
-            if pyre_object::gc_hook::gc_alloc_failed_pending() && mv.is_null() {
-                return Err(crate::runtime_ops::fetch_memory_error());
-            }
-            let owner = roots.get(owner_slot);
-            let view = BufferView::Simple {
-                backing: Buffer::External {
-                    w_obj: owner,
-                    address: address as usize,
-                    size: length,
-                    readonly: false,
-                },
-                w_obj: owner,
-                length: length as i64,
-            };
-            w_memoryview_set_view(mv, bufferview_alloc(view));
-            memoryview_register_finalizer(mv);
-            return Ok(mv);
-        }
-        #[cfg(all(any(unix, windows), not(feature = "sandbox")))]
-        if let Some(view) = pyre_object::buffer::external_buffer_view(
-            pyre_object::gc_roots::shadow_stack_get(obj_slot),
-        ) {
-            let (address, length, readonly) = view.map_err(crate::PyError::value_error)?;
-            return w_memoryview_new_mmap(
-                pyre_object::gc_roots::shadow_stack_get(obj_slot),
-                address,
-                length,
-                readonly,
-            );
         }
         if let Some(hooks) = crate::importing::optional_module_hooks()
             && let Some((backing_obj, offset, byte_len, fmt, itemsize, shape)) =
@@ -2076,18 +2020,6 @@ fn memoryview_repr(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> 
     )))
 }
 
-/// Drop a foreign-memory view's export directly, bypassing any Python-callable
-/// release.  Returns `true` when it handled the backing.
-unsafe fn release_external_backing(backing: PyObjectRef) -> bool {
-    #[cfg(all(any(unix, windows), not(feature = "sandbox")))]
-    if pyre_object::buffer::has_external_buffer_layout(backing) {
-        unsafe { pyre_object::buffer::external_buffer_release(backing) };
-        return true;
-    }
-    let _ = backing;
-    false
-}
-
 /// Invoke the native `bf_releasebuffer` paired with a root memoryview's
 /// acquisition.  Python-visible `__release_buffer__` is a slot wrapper in
 /// CPython 3.14: it calls `memoryview.release()`, which in turn reaches this
@@ -2107,7 +2039,7 @@ unsafe fn release_native_backing(mv: PyObjectRef, backing: PyObjectRef) -> bool 
             // accounting and has no Python-visible release wrapper.
             return true;
         }
-        release_external_backing(backing)
+        typedef_export_decref(backing)
     }
 }
 
@@ -26321,8 +26253,8 @@ impl Drop for WritableBuffer {
 ///
 /// Every readable exporter pyre has: bytes / bytearray, a live mmap, an
 /// `array.array`'s element bytes, and a contiguous memoryview's window.
-pub unsafe fn acquire_readbuf<'a>(obj: PyObjectRef) -> Result<&'a [u8], crate::PyError> {
-    match unsafe { try_acquire_readbuf(obj)? } {
+pub unsafe fn acquire_readbuf<'a>(mut obj: PyObjectRef) -> Result<&'a [u8], crate::PyError> {
+    match unsafe { pyre_object::with_roots!(obj => try_acquire_readbuf(obj)) }? {
         Some(buf) => Ok(buf),
         None => Err(crate::PyError::type_error(if pyre_object::is_none(obj) {
             "a bytes-like object is required, not None".to_string()
@@ -26335,6 +26267,27 @@ pub unsafe fn acquire_readbuf<'a>(obj: PyObjectRef) -> Result<&'a [u8], crate::P
     }
 }
 
+/// `with space.buffer_w(w_obj, space.BUF_SIMPLE) as buf: return
+/// buf.as_readbuf()` (`ObjSpace.readbuf_w`) for a class whose `buffer_w` is
+/// [`crate::baseobjspace::native_buffer_w`]: the live bytes and `readonly`.
+/// `SimpleView.as_readbuf` is the buffer itself and asks for no raw address.
+/// The export has ended on return; a caller that keeps the window counts its
+/// own.
+unsafe fn native_readbuf(
+    obj: PyObjectRef,
+) -> Result<Option<(&'static [u8], bool)>, crate::PyError> {
+    unsafe {
+        let Some(view) = crate::baseobjspace::native_buffer_w(obj, BUF_SIMPLE)? else {
+            return Ok(None);
+        };
+        let backing = view.backing();
+        let data = backing.as_bytes();
+        let readonly = backing.readonly();
+        backing.release_export();
+        Ok(Some((data, readonly)))
+    }
+}
+
 /// Native half of `space.readbuf_w`.  `Ok(None)` is `BufferInterfaceNotFound`
 /// so a caller can fall through to `w_memoryview_new_with_flags` for a
 /// Python `__buffer__` / C exporter without swallowing a real error (a
@@ -26343,22 +26296,8 @@ pub unsafe fn try_acquire_readbuf<'a>(
     mut obj: PyObjectRef,
 ) -> Result<Option<&'a [u8]>, crate::PyError> {
     unsafe {
-        if let Some(hooks) = crate::importing::optional_module_hooks()
-            && let Some((address, length)) = (hooks.mini_buffer_params)(obj)
-        {
-            return Ok(Some(std::slice::from_raw_parts(address, length)));
-        }
         if pyre_object::bytesobject::is_bytes_like(obj) {
             return Ok(Some(pyre_object::bytesobject::bytes_like_data(obj)));
-        }
-        // `W_MMap.readbuf_w` — the live mapping.
-        #[cfg(all(any(unix, windows), not(feature = "sandbox")))]
-        if let Some(view) = pyre_object::buffer::external_buffer_view(obj) {
-            let (address, length, _readonly) = view.map_err(crate::PyError::value_error)?;
-            return Ok(Some(std::slice::from_raw_parts(
-                address as *const u8,
-                length,
-            )));
         }
         if pyre_object::interp_array::is_array(obj) {
             return Ok(Some(pyre_object::interp_array::w_array_bytes(obj)));
@@ -26367,8 +26306,6 @@ pub unsafe fn try_acquire_readbuf<'a>(
             // `memoryview_check_released` builds `PyError::value_error`
             // (`make_pyerror`) and `BufferView::offset` is the same class of
             // host allocator. `obj` is still live for the window below.
-            // `external_buffer_view` above is an unresolved fn-pointer call,
-            // so the bracket stays on the call that can allocate.
             pyre_object::with_roots!(obj => memoryview_check_released(obj))?;
             if !pyre_object::with_roots!(obj => memoryview_contiguity(obj)).0 {
                 // `PyBUF_SIMPLE` asks for the bytes in address order, and a
@@ -26389,8 +26326,11 @@ pub unsafe fn try_acquire_readbuf<'a>(
             if off <= full.len() && len <= full.len() - off {
                 return Ok(Some(&full[off..off + len]));
             }
+            return Ok(None);
         }
-        Ok(None)
+        // A class with its own `buffer_w`: the live mapping, or cffi's
+        // `LLBuffer`, which may sit over a NULL pointer.
+        Ok(native_readbuf(obj)?.map(|(data, _readonly)| data))
     }
 }
 
@@ -26447,8 +26387,7 @@ unsafe fn native_buffer_readonly(mut obj: PyObjectRef) -> bool {
             return pyre_object::memoryview::w_memoryview_readonly(obj);
         }
         // `isinstance_w` walks the MRO. `obj` is live for the exporter
-        // check below. `external_buffer_view` is an unresolved fn-pointer
-        // call, so this bracket is not a root around a closed leaf.
+        // check below.
         let mut bytes_type = crate::typedef::gettypeobject(&pyre_object::bytesobject::BYTES_TYPE);
         if pyre_object::bytesobject::is_bytes(obj)
             || pyre_object::with_roots!(obj, bytes_type => {
@@ -26457,14 +26396,16 @@ unsafe fn native_buffer_readonly(mut obj: PyObjectRef) -> bool {
         {
             return true;
         }
-        #[cfg(all(any(unix, windows), not(feature = "sandbox")))]
-        if let Some(view) = pyre_object::buffer::external_buffer_view(obj) {
-            return match view {
-                Ok((_, _, readonly)) => readonly,
-                Err(_) => true,
-            };
+        if pyre_object::bytearrayobject::is_bytearray(obj)
+            || pyre_object::interp_array::is_array(obj)
+        {
+            return false;
         }
-        false
+        match native_readbuf(obj) {
+            Ok(Some((_, readonly))) => readonly,
+            Ok(None) => false,
+            Err(_) => true,
+        }
     }
 }
 
@@ -26782,22 +26723,12 @@ pub unsafe fn acquire_readbuf_raw_address(
     obj: PyObjectRef,
 ) -> Result<(*mut u8, usize), crate::PyError> {
     unsafe {
-        if let Some(hooks) = crate::importing::optional_module_hooks()
-            && let Some((address, length)) = (hooks.mini_buffer_params)(obj)
-        {
-            return Ok((address as *mut u8, length));
-        }
         // Bytes go through `_cffi_backend` `from_buffer` /
         // `get_raw_address_of_string` (`RawBytesCache`) before this helper.
         if pyre_object::bytesobject::is_bytes_like(obj) && !pyre_object::bytesobject::is_bytes(obj)
         {
             let data = pyre_object::bytesobject::bytes_like_data(obj);
             return Ok((data.as_ptr() as *mut u8, data.len()));
-        }
-        #[cfg(all(any(unix, windows), not(feature = "sandbox")))]
-        if let Some(view) = pyre_object::buffer::external_buffer_view(obj) {
-            let (address, length, _readonly) = view.map_err(crate::PyError::value_error)?;
-            return Ok((address as *mut u8, length));
         }
         if pyre_object::interp_array::is_array(obj) {
             let data = pyre_object::interp_array::w_array_bytes(obj);
@@ -26832,6 +26763,16 @@ pub unsafe fn acquire_readbuf_raw_address(
                 }
             };
         }
+        if let Some(view) = crate::baseobjspace::native_buffer_w(obj, BUF_SIMPLE)? {
+            let backing = view.backing();
+            let address = backing.get_raw_address();
+            let length = view.length() as usize;
+            backing.release_export();
+            return match address {
+                Ok(address) => Ok((address, length)),
+                Err(_) => Err(crate::PyError::memory_error("")),
+            };
+        }
         Err(crate::PyError::type_error(
             "a bytes-like object is required",
         ))
@@ -26861,16 +26802,6 @@ pub unsafe fn fileio_writebuf(
         let _roots = pyre_object::gc_roots::push_roots();
         let obj_slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root(obj);
-        if let Some(hooks) = crate::importing::optional_module_hooks()
-            && let Some((address, length)) =
-                (hooks.mini_buffer_params)(pyre_object::gc_roots::shadow_stack_get(obj_slot))
-        {
-            return Ok((
-                std::slice::from_raw_parts_mut(address, length),
-                pyre_object::gc_roots::shadow_stack_get(obj_slot),
-                false,
-            ));
-        }
         let obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
         if pyre_object::bytearrayobject::is_bytearray(obj) {
             return Ok((
@@ -26885,19 +26816,6 @@ pub unsafe fn fileio_writebuf(
                 obj,
                 false,
             ));
-        }
-        #[cfg(all(any(unix, windows), not(feature = "sandbox")))]
-        if let Some(view) = pyre_object::buffer::external_buffer_view(
-            pyre_object::gc_roots::shadow_stack_get(obj_slot),
-        ) {
-            let (address, length, readonly) = view.map_err(crate::PyError::value_error)?;
-            if !readonly {
-                return Ok((
-                    std::slice::from_raw_parts_mut(address as *mut u8, length),
-                    pyre_object::gc_roots::shadow_stack_get(obj_slot),
-                    false,
-                ));
-            }
         }
         if let Some(hooks) = crate::importing::optional_module_hooks()
             && let Some((backing, offset, length, _format, _itemsize, _shape)) =
@@ -26930,6 +26848,18 @@ pub unsafe fn fileio_writebuf(
             }
             return Ok((
                 &mut full[offset..offset + length],
+                pyre_object::gc_roots::shadow_stack_get(obj_slot),
+                false,
+            ));
+        }
+        // A class with its own `buffer_w`: a mapping, unless it is read-only,
+        // or cffi's `LLBuffer`, which may sit over a NULL pointer.
+        let obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
+        if let Some((data, false)) = native_readbuf(obj)? {
+            let window: &'static mut [u8] =
+                std::slice::from_raw_parts_mut(data.as_ptr() as *mut u8, data.len());
+            return Ok((
+                window,
                 pyre_object::gc_roots::shadow_stack_get(obj_slot),
                 false,
             ));
