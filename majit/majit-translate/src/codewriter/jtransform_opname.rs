@@ -1177,10 +1177,31 @@ fn transduce_op(
                 result,
             );
         }
-        // 32-bit longlong lives in the float bank. `jtransform.py`
+        // Where `Signed` is 64 bits wide a longlong is the same machine word
+        // (`longlong.py` `is_64_bit`), so a cast between the two is an alias.
+        "cast_int_to_longlong"
+        | "cast_int_to_ulonglong"
+        | "cast_uint_to_longlong"
+        | "cast_uint_to_ulonglong"
+        | "truncate_longlong_to_int"
+            if crate::codewriter::longlong::is_64_bit() =>
+        {
+            let operand = materialize(out, block, &op.args[0]);
+            let result = expect_var(&op.result);
+            let result_ty = value_type_of(&result);
+            out.push_op_with_result_var(
+                block,
+                OpKind::UnaryOp {
+                    op: "same_as".to_string(),
+                    operand,
+                    result_ty,
+                },
+                result,
+            );
+        }
+        // A 32-bit longlong lives in the float bank (`f64` bits):
         // `rewrite_op_cast_int_to_longlong` and the ulonglong siblings
-        // call `llong_from_*` / `ullong_from_*` instead of aliasing the
-        // float result onto the int operand.
+        // call `llong_from_*` / `ullong_from_*`.
         name @ ("cast_int_to_longlong"
         | "cast_int_to_ulonglong"
         | "cast_uint_to_longlong"
@@ -1193,17 +1214,6 @@ fn transduce_op(
                 "cast_int_to_ulonglong" => "ullong_from_int",
                 "cast_uint_to_ulonglong" => "ullong_from_uint",
                 _ => unreachable!(),
-            };
-            // 32-bit longlong is the float bank (`f64` bits). 64-bit stays
-            // an int. `rewrite_op_cast_int_to_longlong` residualizes to
-            // `llong_from_*`; the result kind follows `is_64_bit`
-            // (`longlong.py`): Signed width 8 is int, otherwise float.
-            let longlong_is_float = !crate::codewriter::longlong::is_64_bit();
-            let result_kind = if longlong_is_float { 'f' } else { 'i' };
-            let result_ll = if longlong_is_float {
-                majit_ir::value::Type::Float
-            } else {
-                majit_ir::value::Type::Int
             };
             let oopspec = match helper {
                 "llong_from_int" | "ullong_from_int" => majit_ir::descr::OopSpecIndex::LlongFromInt,
@@ -1233,7 +1243,7 @@ fn transduce_op(
                     funcptr: crate::model::CallFuncPtr::Value(funcptr),
                     descriptor: crate::codewriter::call::CallDescriptor::from_signature(
                         &[majit_ir::value::Type::Int],
-                        result_ll,
+                        majit_ir::value::Type::Float,
                         majit_ir::descr::EffectInfo::new(
                             majit_ir::descr::ExtraEffect::ElidableCannotRaise,
                             oopspec,
@@ -1242,7 +1252,7 @@ fn transduce_op(
                     args_i: vec![operand],
                     args_r: Vec::new(),
                     args_f: Vec::new(),
-                    result_kind,
+                    result_kind: 'f',
                     indirect_targets: None,
                 },
                 result,
@@ -4315,12 +4325,14 @@ mod tests {
         let unichar = variable_with_lltype("unichar", LowLevelType::UniChar);
         let signed = variable_with_lltype("signed", LowLevelType::Signed);
         let unsigned = variable_with_lltype("unsigned", LowLevelType::Unsigned);
+        let longlong = variable_with_lltype("longlong", LowLevelType::SignedLongLong);
         let start = Block::shared(vec![
             Hlvalue::Variable(boolean.clone()),
             Hlvalue::Variable(character.clone()),
             Hlvalue::Variable(unichar.clone()),
             Hlvalue::Variable(signed.clone()),
             Hlvalue::Variable(unsigned.clone()),
+            Hlvalue::Variable(longlong.clone()),
         ]);
         let returned = variable_with_lltype("returned", LowLevelType::Signed);
         let graph = FlowGraph::with_return_var(
@@ -4336,7 +4348,28 @@ mod tests {
             ("cast_unichar_to_int", unichar, LowLevelType::Signed),
             ("cast_int_to_char", signed.clone(), LowLevelType::Char),
             ("cast_int_to_unichar", signed.clone(), LowLevelType::UniChar),
-            ("cast_int_to_uint", signed, LowLevelType::Unsigned),
+            ("cast_int_to_uint", signed.clone(), LowLevelType::Unsigned),
+            (
+                "cast_int_to_longlong",
+                signed.clone(),
+                LowLevelType::SignedLongLong,
+            ),
+            (
+                "cast_int_to_ulonglong",
+                signed,
+                LowLevelType::UnsignedLongLong,
+            ),
+            (
+                "cast_uint_to_longlong",
+                unsigned.clone(),
+                LowLevelType::SignedLongLong,
+            ),
+            (
+                "cast_uint_to_ulonglong",
+                unsigned.clone(),
+                LowLevelType::UnsignedLongLong,
+            ),
+            ("truncate_longlong_to_int", longlong, LowLevelType::Signed),
             ("cast_uint_to_int", unsigned, LowLevelType::Signed),
         ];
         let mut last = None;
@@ -4368,7 +4401,7 @@ mod tests {
                 other => panic!("integer-bank cast must lower to an alias, got {other:?}"),
             })
             .collect();
-        assert_eq!(aliases, vec!["same_as"; 8]);
+        assert_eq!(aliases, vec!["same_as"; 13]);
 
         use crate::codewriter::call::CallControl;
         use crate::codewriter::codewriter::CodeWriter;
