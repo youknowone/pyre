@@ -2257,13 +2257,13 @@ impl FailDescr for ResumeAtPositionDescr {
     }
     fn rd_loop_token_clt(&self) -> Option<&dyn std::any::Any> {
         let cell = unsafe { &*self.inner.rd_loop_token_clt.get() };
-        cell.as_ref().map(|arc| arc as &dyn std::any::Any)
+        cell.as_ref().map(|weak| weak as &dyn std::any::Any)
     }
     fn set_rd_loop_token_clt(&self, clt: std::sync::Arc<dyn std::any::Any + Send + Sync>) {
         let typed: std::sync::Arc<CompiledLoopToken> = clt
             .downcast::<CompiledLoopToken>()
             .expect("set_rd_loop_token_clt expected Arc<CompiledLoopToken>");
-        unsafe { *self.inner.rd_loop_token_clt.get() = Some(typed) };
+        unsafe { *self.inner.rd_loop_token_clt.get() = Some(std::sync::Arc::downgrade(&typed)) };
     }
     fn bridge_cache_addrs(&self) -> Option<(usize, usize)> {
         FailDescr::bridge_cache_addrs(&self.inner)
@@ -2643,13 +2643,13 @@ impl FailDescr for ResumeGuardForcedDescr {
     }
     fn rd_loop_token_clt(&self) -> Option<&dyn std::any::Any> {
         let cell = unsafe { &*self.inner.rd_loop_token_clt.get() };
-        cell.as_ref().map(|arc| arc as &dyn std::any::Any)
+        cell.as_ref().map(|weak| weak as &dyn std::any::Any)
     }
     fn set_rd_loop_token_clt(&self, clt: std::sync::Arc<dyn std::any::Any + Send + Sync>) {
         let typed: std::sync::Arc<CompiledLoopToken> = clt
             .downcast::<CompiledLoopToken>()
             .expect("set_rd_loop_token_clt expected Arc<CompiledLoopToken>");
-        unsafe { *self.inner.rd_loop_token_clt.get() = Some(typed) };
+        unsafe { *self.inner.rd_loop_token_clt.get() = Some(std::sync::Arc::downgrade(&typed)) };
     }
     fn bridge_cache_addrs(&self) -> Option<(usize, usize)> {
         FailDescr::bridge_cache_addrs(&self.inner)
@@ -2872,13 +2872,13 @@ impl FailDescr for ResumeGuardExcDescr {
     }
     fn rd_loop_token_clt(&self) -> Option<&dyn std::any::Any> {
         let cell = unsafe { &*self.inner.rd_loop_token_clt.get() };
-        cell.as_ref().map(|arc| arc as &dyn std::any::Any)
+        cell.as_ref().map(|weak| weak as &dyn std::any::Any)
     }
     fn set_rd_loop_token_clt(&self, clt: std::sync::Arc<dyn std::any::Any + Send + Sync>) {
         let typed: std::sync::Arc<CompiledLoopToken> = clt
             .downcast::<CompiledLoopToken>()
             .expect("set_rd_loop_token_clt expected Arc<CompiledLoopToken>");
-        unsafe { *self.inner.rd_loop_token_clt.get() = Some(typed) };
+        unsafe { *self.inner.rd_loop_token_clt.get() = Some(std::sync::Arc::downgrade(&typed)) };
     }
     fn bridge_cache_addrs(&self) -> Option<(usize, usize)> {
         FailDescr::bridge_cache_addrs(&self.inner)
@@ -2987,7 +2987,7 @@ pub struct ResumeGuardCopiedDescr {
     /// `ResumeGuardCopiedDescr` — `_attrs_` lists `rd_loop_token`
     /// directly on `AbstractFailDescr` at history.py, owned by
     /// the receiver, not chased through `prev`).
-    rd_loop_token_clt: UnsafeCell<Option<std::sync::Arc<CompiledLoopToken>>>,
+    rd_loop_token_clt: UnsafeCell<Option<std::sync::Weak<CompiledLoopToken>>>,
     /// Pyre-only per-emission slot: GC-root classification for force-
     /// token producer slots.  PyPy bakes the equivalent GC map into
     /// machine code via `assembler.py:write_failure_recovery_description`
@@ -3269,13 +3269,13 @@ impl FailDescr for ResumeGuardCopiedDescr {
     }
     fn rd_loop_token_clt(&self) -> Option<&dyn std::any::Any> {
         let cell = unsafe { &*self.rd_loop_token_clt.get() };
-        cell.as_ref().map(|arc| arc as &dyn std::any::Any)
+        cell.as_ref().map(|weak| weak as &dyn std::any::Any)
     }
     fn set_rd_loop_token_clt(&self, clt: std::sync::Arc<dyn std::any::Any + Send + Sync>) {
         let typed: std::sync::Arc<CompiledLoopToken> = clt
             .downcast::<CompiledLoopToken>()
             .expect("set_rd_loop_token_clt expected Arc<CompiledLoopToken>");
-        unsafe { *self.rd_loop_token_clt.get() = Some(typed) };
+        unsafe { *self.rd_loop_token_clt.get() = Some(std::sync::Arc::downgrade(&typed)) };
     }
     /// Per-emission, and deliberately NOT
     /// chased through `prev`: the classification describes this guard's own
@@ -3949,13 +3949,13 @@ impl FailDescr for CompileLoopVersionDescr {
     }
     fn rd_loop_token_clt(&self) -> Option<&dyn std::any::Any> {
         let cell = unsafe { &*self.inner.rd_loop_token_clt.get() };
-        cell.as_ref().map(|arc| arc as &dyn std::any::Any)
+        cell.as_ref().map(|weak| weak as &dyn std::any::Any)
     }
     fn set_rd_loop_token_clt(&self, clt: std::sync::Arc<dyn std::any::Any + Send + Sync>) {
         let typed: std::sync::Arc<CompiledLoopToken> = clt
             .downcast::<CompiledLoopToken>()
             .expect("set_rd_loop_token_clt expected Arc<CompiledLoopToken>");
-        unsafe { *self.inner.rd_loop_token_clt.get() = Some(typed) };
+        unsafe { *self.inner.rd_loop_token_clt.get() = Some(std::sync::Arc::downgrade(&typed)) };
     }
     fn bridge_cache_addrs(&self) -> Option<(usize, usize)> {
         FailDescr::bridge_cache_addrs(&self.inner)

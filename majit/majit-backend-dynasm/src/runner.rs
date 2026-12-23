@@ -2596,10 +2596,8 @@ impl DynasmBackend {
     /// (`model.py`, `llsupport/assembler.py get_asmmemmgr_gcreftracers`).
     /// Pushes one tracer per `register_fail_descrs` call mirroring
     /// `assembler.py gcreftracers.append(tracer)`. Under a collector the
-    /// tracer owns the sealed `GcTable` that roots the MiniMark cells
-    /// (`gcreftracer.py`); without one it owns the host cells. The
-    /// addresses baked into machine code stay live until
-    /// `free_loop_and_bridges` drops the CLT (`llmodel.py`).
+    /// CLT's GC object keeps the tracer's MiniMark cells; without one the
+    /// tracer owns the host cells.
     pub fn register_fail_descrs(
         &self,
         token: &majit_backend::JitCellToken,
@@ -2612,8 +2610,7 @@ impl DynasmBackend {
         // machine code, so the tracer must keep the same `Box`es alive —
         // clone the `Arc`, not the cells.
         if let Some(clt) = token.compiled_loop_token() {
-            let tracer: Arc<dyn std::any::Any + Send + Sync> = cells.clone();
-            clt.asmmemmgr_gcreftracers.lock().push(tracer);
+            clt.append_gcreftracer(cells.clone());
         }
     }
 
@@ -2622,17 +2619,14 @@ impl DynasmBackend {
     /// is baked into machine code by the `LoadFromGcTable` genops, so the
     /// strong `Arc` must outlive the compiled trace.
     /// `clt.asmmemmgr_gcreftracers` is that lifetime root (`model.py:294`
-    /// / `llmodel.py free_loop_and_bridges`); when the CLT drops,
-    /// the table frees and its `Weak` in the gcreftracer registry is
-    /// reaped lazily, so deregistration needs no `free_loop` hook.
+    /// / `llmodel.py free_loop_and_bridges`).
     fn register_gc_table(
         &self,
         token: &majit_backend::JitCellToken,
         table: Arc<majit_gc::GcTable>,
     ) {
         if let Some(clt) = token.compiled_loop_token() {
-            let tracer: Arc<dyn std::any::Any + Send + Sync> = table.clone();
-            clt.asmmemmgr_gcreftracers.lock().push(tracer);
+            clt.append_gcreftracer(table.clone());
         }
         // `gcreftracer.py` `llop.gc_writebarrier(tr)`: the table enters
         // this MiniMark's remembered set for one minor.
@@ -3517,6 +3511,8 @@ impl Backend for DynasmBackend {
         if let Some(clt) = token.compiled_loop_token() {
             majit_backend::record_compiled_loop_token(&self.cpu_tracker, &clt);
         }
+        let facts = self.facts();
+        token.ensure_clt_cell(facts.clt_cell_type_id(), facts.gcref_tracer_type_id())?;
         token.set_inputarg_types(inputargs.iter().map(|ia| ia.tp.get()).collect());
         let trace_id = self.next_trace_id.fetch_add(1, Ordering::Relaxed);
         let header_pc = self.next_header_pc.load(Ordering::Relaxed);
@@ -3657,6 +3653,7 @@ impl Backend for DynasmBackend {
         );
         asm.lifetime_scratch = self.take_lifetime_scratch();
         asm.fail_descr_cell_type_id = self.facts().fail_descr_cell_type_id();
+        asm.current_clt_cell = token.compiled_loop_token_expect().gc_cell();
         // `assembler.py assemble_loop`: `reserve_gcref_table(allgcrefs)`
         // opens the code block with one word per reference constant, and
         // `patch_gcref_table` fills them in once the block is materialized.
@@ -4006,6 +4003,7 @@ impl Backend for DynasmBackend {
         );
         asm.lifetime_scratch = self.take_lifetime_scratch();
         asm.fail_descr_cell_type_id = self.facts().fail_descr_cell_type_id();
+        asm.current_clt_cell = original_token.compiled_loop_token_expect().gc_cell();
         // `assembler.py assemble_bridge`: `reserve_gcref_table(allgcrefs)`
         // opens the bridge's own code block (same as compile_loop).
         asm.reserve_gcref_table(gcrefs.len());

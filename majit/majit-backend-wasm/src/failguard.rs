@@ -77,6 +77,17 @@ impl Descr for WasmFailDescr {
     fn as_fail_descr(&self) -> Option<&dyn FailDescr> {
         Some(self)
     }
+    /// The class of the metainterp descr this one wraps.
+    fn is_resume_guard(&self) -> bool {
+        self.meta_descr
+            .as_ref()
+            .is_some_and(|d| d.is_resume_guard())
+    }
+    fn is_resume_guard_copied(&self) -> bool {
+        self.meta_descr
+            .as_ref()
+            .is_some_and(|d| d.is_resume_guard_copied())
+    }
     fn as_fail_descr_arc(self: std::sync::Arc<Self>) -> Option<std::sync::Arc<dyn FailDescr>> {
         Some(self)
     }

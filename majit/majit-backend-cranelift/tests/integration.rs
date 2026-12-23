@@ -2613,8 +2613,8 @@ fn finish_plain_final_descr_without_attached_singletons() {
     assert_eq!(backend.get_int_value(&frame, 0), 42);
 }
 
-/// `jitframe.py jitframe_trace` keeps `jf_descr` alive after
-/// `llmodel.py free_loop_and_bridges` released the loop, and the descr is
+/// `jitframe.py jitframe_trace` keeps `jf_descr` alive, and
+/// `rd_loop_token` keeps the loop, after its token is dropped. Both are
 /// released once the frame is gone too.
 #[test]
 fn guard_deadframe_outlives_its_token_under_a_collector() {
@@ -2645,8 +2645,10 @@ fn guard_deadframe_outlives_its_token_under_a_collector() {
         "the frame must be a GC frame"
     );
 
+    let clt = Arc::downgrade(&token.compiled_loop_token_expect());
     drop(token);
     collect_majors();
+    assert!(clt.upgrade().is_some(), "the frame's descr keeps the loop");
     assert_eq!(
         majit_ir::descr_identity(&backend.get_latest_descr_arc(&frame)),
         descr_id,
@@ -2659,6 +2661,10 @@ fn guard_deadframe_outlives_its_token_under_a_collector() {
     assert!(
         weak.upgrade().is_none(),
         "the finalized cell must release the guard descr"
+    );
+    assert!(
+        clt.upgrade().is_none(),
+        "the loop is freed with its last frame"
     );
 }
 

@@ -989,6 +989,9 @@ pub struct AssemblerARM64<'a> {
     /// (MiniMark cells under a collector, host cells otherwise).
     fail_descrs: majit_backend::fail_descr_cell::FailDescrCells,
     pub(crate) fail_descr_cell_type_id: Option<u32>,
+    /// GC object of `assembler.py` `self.current_clt`, the token whose code
+    /// this is; 0 without a collector.
+    pub(crate) current_clt_cell: usize,
     /// trace_id for this compilation.
     trace_id: u64,
     /// header_pc (green_key) for this compilation.
@@ -1292,6 +1295,7 @@ impl<'a> AssemblerARM64<'a> {
             jump_target_frame_depth: 0,
             fail_descrs: FailDescrCells::default(),
             fail_descr_cell_type_id: None,
+            current_clt_cell: 0,
             trace_id,
             header_pc,
             input_types: Vec::new(),
@@ -2697,8 +2701,11 @@ impl<'a> AssemblerARM64<'a> {
         // assembler op by op (`regalloc_perform*`). The VFP manager reaches
         // `assembler.datablockwrapper` during it, so the wrapper leaves
         // `self` for the walk instead of being reachable two ways.
-        self.fail_descrs =
-            FailDescrCells::new(self.fail_descr_cell_type_id, fail_cell_capacity(ops));
+        self.fail_descrs = FailDescrCells::new(
+            self.fail_descr_cell_type_id,
+            self.current_clt_cell,
+            fail_cell_capacity(ops),
+        );
         self.fail_index = 0;
         // assembler.py pending_guard_tokens — one token per guard.
         self.pending_guard_tokens

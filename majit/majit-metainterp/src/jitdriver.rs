@@ -14757,8 +14757,7 @@ fn abort_blackhole_restore_banks<'a>(
 
 /// First non-finish fail descr at `fail_index` on the compiled token.
 /// Walks `asmmemmgr_gcreftracers` the way `assembler.py
-/// get_asmmemmgr_gcreftracers` keeps the descrs: dynasm registers a
-/// `FailDescrCells`, cranelift a `Vec<DescrRef>`.
+/// get_asmmemmgr_gcreftracers` keeps the descrs.
 #[cfg(test)]
 pub(crate) fn compiled_token_guard_descr(
     token: &majit_backend::JitCellToken,
@@ -14783,14 +14782,6 @@ pub(crate) fn compiled_token_guard_descr(
             if let Some(descr) = found {
                 return descr;
             }
-        } else if let Some(descrs) = tracer.downcast_ref::<Vec<majit_ir::DescrRef>>()
-            && let Some(descr) = descrs.iter().enumerate().find_map(|(idx, descr)| {
-                (idx as u32 == fail_index
-                    && descr.as_fail_descr().is_some_and(|fd| !fd.is_finish()))
-                .then(|| descr.clone())
-            })
-        {
-            return descr;
         }
     }
     panic!("compiled guard descr")

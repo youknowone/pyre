@@ -576,9 +576,6 @@ struct LoopTargetEntry {
     /// Frozen after compile — `Box<[T]>` reflects RPython's no-mutation
     /// contract (compile.py record_loop_or_bridge).
     fail_descrs: Box<[DescrRef]>,
-    /// The `FailDescrCells` this function's guards bake — see `CompiledLoop`.
-    /// `publish_family_loop_target` copies the arc into a retargeted entry.
-    fail_descr_cells: Arc<majit_backend::fail_descr_cell::FailDescrCells>,
     /// Input arity retained for the external-JUMP path. A family publish
     /// keeps this value when it replaces the rest of the entry.
     num_inputs: usize,
@@ -3624,8 +3621,7 @@ fn call_assembler_guard_failure_inner(
     // `history.py` `AbstractDescr.show(cpu, descr_gcref)`
     // parity.  `fail_descr_ptr` is the JIT-baked
     // `FailDescrCell` thin pointer; recovery is a pure
-    // `Arc::from_raw` (`recover_fail_descr_cell`).  Strong refcount
-    // lives on the callee `CompiledLoop::fail_descr_cells`.
+    // `Arc::from_raw` (`recover_fail_descr_cell`).
     let fail_descr_owned = unsafe { majit_ir::recover_fail_descr_cell(fail_descr_ptr as usize) };
     // `compile.py` `PropagateExceptionDescr.handle_fail`
     // (`compile_tmp_callback`): that GUARD_NO_EXCEPTION's descr is the
@@ -9292,13 +9288,13 @@ fn emit_failarg_stores(
 
 /// Keepalive for one merged generation published by `publish_merged_entry`.
 /// Stage C fills the vectors; an empty generation still occupies a slot so
-/// the publish order is fixed. Dropping the `CompiledLoop` drops every
-/// generation with it (`llmodel.py free_loop_and_bridges`).
+/// the publish order is fixed. It sits in the `asmmemmgr_blocks` of every
+/// token that can enter it (`llmodel.py free_loop_and_bridges`).
 pub struct MergedGeneration {
     pub asm_memory_blocks: Vec<majit_backend::AsmMemoryBlock>,
     /// Leaked `[length, data...]` pointers from `allocate_gcmap`.
     pub gcmap_allocs: Vec<i64>,
-    pub fail_descr_cells: Vec<Arc<majit_backend::fail_descr_cell::FailDescrCells>>,
+    pub fail_descr_cells: Option<Arc<majit_backend::fail_descr_cell::FailDescrCells>>,
     /// Reference-constant table baked by `LoadFromGcTable`, when the merged
     /// function has one.
     pub gc_table: Option<Arc<majit_gc::GcTable>>,
@@ -10279,9 +10275,9 @@ struct CompiledLoop {
     /// `patch_pending_failure_recoveries` after `materialize_loop`.
     pending_guard_tokens: Vec<(DescrRef, usize)>,
     fail_descrs: Box<[DescrRef]>,
-    /// The `FailDescrCells` this function's guards bake (`model.py
-    /// asmmemmgr_gcreftracers`). Keep-alive root for baked `jf_descr`
-    /// thin pointers (`majit_ir::recover_fail_descr_cell`).
+    /// The `FailDescrCells` this function's guards bake, on their way to the
+    /// owning CLT's `asmmemmgr_gcreftracers` (`model.py`), which keeps the
+    /// baked `jf_descr` words live (`majit_ir::recover_fail_descr_cell`).
     fail_descr_cells: Arc<majit_backend::fail_descr_cell::FailDescrCells>,
     num_inputs: usize,
     num_ref_roots: usize,
@@ -10353,11 +10349,6 @@ struct CompiledLoop {
     /// at; that body may be a family function owned by another loop. The
     /// anchor also stores `entry_code_ptr`. Both stores are Release.
     entry_body_ptr: AtomicUsize,
-    /// Merged generations' keepalives, oldest first. A family function is
-    /// one `Arc` shared by the anchor and every member: a member's cells
-    /// point into it, so it stays alive as long as any of them does.
-    /// `publish_merged_entry` pushes before it retargets any entry.
-    merged_generations: parking_lot::Mutex<Vec<Arc<MergedGeneration>>>,
 }
 
 unsafe impl Send for CompiledLoop {}
@@ -11238,6 +11229,9 @@ struct CraneliftMut {
     /// in [`Self::set_gc_allocator`]; [`JitframeDescrFacts::HOST`] when the
     /// descr has no `JITFRAME` type id.
     jitframe_facts: JitframeDescrFacts,
+    /// GC object of `assembler.py` `self.current_clt`, the token
+    /// `do_compile` emits code for; 0 without a collector.
+    current_clt_cell: usize,
     /// CLIF of the body most recently compiled by this backend.
     #[cfg(test)]
     last_body_clif: String,
@@ -11651,6 +11645,7 @@ impl CraneliftMut {
             descr_attachments: Arc::new(majit_backend::CpuDescrCell::default()),
             done_ref_cell: AtomicUsize::new(0),
             jitframe_facts: jitframe_facts_at_cpu_init(),
+            current_clt_cell: 0,
             #[cfg(test)]
             last_body_clif: String::new(),
             #[cfg(test)]
@@ -11677,32 +11672,27 @@ impl CraneliftMut {
         self.clif_ctx = ctx;
     }
 
-    /// Pin the metainterp descr Arcs referenced by this compiled trace
-    /// onto the owning CLT's `asmmemmgr_gcreftracers` (`model.py`,
-    /// `assembler.py gcreftracers.append(tracer)`).  The baked
-    /// addresses are `FailDescrCells` cells kept alive by
-    /// `CompiledLoop::fail_descr_cells` (a sealed `GcTable` under a
-    /// collector). This tracer pins the inner descrs those cells
-    /// dereference for the same CLT lifetime.  Mirrors dynasm's API
-    /// for late-stamp helpers.
-    pub fn register_fail_descrs(&self, token: &majit_backend::JitCellToken, descrs: &[DescrRef]) {
+    /// Pin the fail-descr cells this compiled trace bakes on the owning
+    /// CLT's `asmmemmgr_gcreftracers` (`model.py`, `assembler.py
+    /// gcreftracers.append(tracer)`).  Mirrors dynasm's API for late-stamp
+    /// helpers.
+    pub fn register_fail_descrs(
+        &self,
+        token: &majit_backend::JitCellToken,
+        cells: &Arc<majit_backend::fail_descr_cell::FailDescrCells>,
+    ) {
         // `assembler.py:820-823 gcreftracers.append(tracer)` parity —
-        // each `register_fail_descrs` call appends one tracer that
-        // owns the batch of descr `Arc`s, scoped to the token's
-        // `CompiledLoopToken` lifetime (`model.py`,
+        // each `register_fail_descrs` call appends one tracer, scoped to
+        // the token's `CompiledLoopToken` lifetime (`model.py`,
         // `llmodel.py free_loop_and_bridges`).
         //
         // `recover_fail_descr_cell` lifts the descr Arc
         // from the JIT-baked `FailDescrCell` thin pointer directly
         // (`history.py AbstractDescr.show` = pure cast); the
         // process-global Weak registry that used to bridge addr→Arc
-        // no longer exists.  Cells are pinned by
-        // `CompiledLoop::fail_descr_cells` for the life of the CLT
-        // they belong to; this tracer keeps the descrs alive for the
-        // same scope.
+        // no longer exists.
         if let Some(clt) = token.compiled_loop_token() {
-            let tracer: Arc<dyn std::any::Any + Send + Sync> = Arc::new(descrs.to_vec());
-            clt.asmmemmgr_gcreftracers.lock().push(tracer);
+            clt.append_gcreftracer(cells.clone());
         }
     }
 
@@ -12488,6 +12478,7 @@ impl CraneliftMut {
         let mut fail_descrs: Vec<DescrRef> = Vec::new();
         let mut fail_descr_cells = majit_backend::fail_descr_cell::FailDescrCells::new(
             self.jitframe_facts.fail_descr_cell_type_id(),
+            self.current_clt_cell,
             0,
         );
         let mut guard_infos: Vec<GuardInfo> = Vec::new();
@@ -20296,7 +20287,6 @@ impl CraneliftMut {
         let entry = Arc::new(LoopTargetEntry {
             code_ptr,
             fail_descrs: fail_descrs.clone(),
-            fail_descr_cells: fail_descr_cells.clone(),
             num_inputs: inputargs.len(),
             num_ref_roots: reserved_tail,
             max_output_slots,
@@ -20374,7 +20364,6 @@ impl CraneliftMut {
             merged_label_targets,
             entry_code_ptr: AtomicUsize::new(code_ptr as usize),
             entry_body_ptr: AtomicUsize::new(body_ptr as usize),
-            merged_generations: parking_lot::Mutex::new(Vec::new()),
         })
     }
 
@@ -20384,16 +20373,14 @@ impl CraneliftMut {
     /// strong `Arc` must outlive the compiled trace.
     /// `clt.asmmemmgr_gcreftracers` is that lifetime root (`model.py:294`
     /// / `llmodel.py free_loop_and_bridges`), the same root used
-    /// by `register_fail_descrs`; when the CLT drops, the table frees and
-    /// its `Weak` in the gcreftracer registry is reaped lazily.
+    /// by `register_fail_descrs`.
     fn register_gc_table(
         &self,
         token: &majit_backend::JitCellToken,
         table: Arc<majit_gc::GcTable>,
     ) {
         if let Some(clt) = token.compiled_loop_token() {
-            let tracer: Arc<dyn std::any::Any + Send + Sync> = table.clone();
-            clt.asmmemmgr_gcreftracers.lock().push(tracer);
+            clt.append_gcreftracer(table.clone());
         }
         // `gcreftracer.py` `llop.gc_writebarrier(tr)`: the table enters
         // this MiniMark's remembered set for one minor.
@@ -21407,7 +21394,7 @@ fn collect_guards(
         // loop-owned `FailDescrCells` cell like a guard
         // (`rewrite.py GcRewriterAssembler.rewrite`). Guards bake the
         // `FailDescrCells` cell (a MiniMark cell under a collector, a host
-        // cell otherwise), kept alive by `CompiledLoop::fail_descr_cells`.
+        // cell otherwise), kept alive by the CLT's `asmmemmgr_gcreftracers`.
         let fail_descr_ptr = if is_finish {
             match attachments.attached_descr_ptr(&descr) {
                 Some(ptr) => {
@@ -21420,6 +21407,9 @@ fn collect_guards(
                 // 0 after a failed cell allocation, which `seal` returns.
                 None => fail_descr_cells.push(descr.clone()) as i64,
             }
+        } else if preserve_descrs {
+            // A merged family emits guards of several loops.
+            fail_descr_cells.push_stamped(descr.clone()) as i64
         } else {
             fail_descr_cells.push(descr.clone()) as i64
         };
@@ -21574,7 +21564,6 @@ fn publish_family_loop_target(descr: &DescrRef, family: &LoopTargetEntry) {
         Arc::new(LoopTargetEntry {
             code_ptr: family.code_ptr,
             fail_descrs: family.fail_descrs.clone(),
-            fail_descr_cells: family.fail_descr_cells.clone(),
             num_inputs: entry.num_inputs,
             num_ref_roots: family.num_ref_roots,
             max_output_slots: family.max_output_slots,
@@ -21630,22 +21619,17 @@ impl CraneliftMut {
             .get()
             .and_then(|c| c.downcast_ref::<CompiledLoop>())
             .expect("publish_merged_entry: token has no CompiledLoop");
-        compiled
-            .merged_generations
-            .lock()
-            .push(Arc::clone(&keepalive));
-        for member in members {
-            let Some(member_compiled) = member
-                .compiled
-                .get()
-                .and_then(|c| c.downcast_ref::<CompiledLoop>())
-            else {
-                continue;
-            };
-            member_compiled
-                .merged_generations
+        for owner in std::iter::once(token).chain(members.iter().map(|member| &**member)) {
+            let clt = owner.compiled_loop_token_expect();
+            if let Some(cells) = &keepalive.fail_descr_cells {
+                clt.append_gcreftracer(cells.clone());
+            }
+            if let Some(table) = &keepalive.gc_table {
+                clt.append_gcreftracer(table.clone());
+            }
+            clt.asmmemmgr_blocks
                 .lock()
-                .push(Arc::clone(&keepalive));
+                .push(Box::new(Arc::clone(&keepalive)));
         }
         update_published_frame_depth(token, frame_depth);
         let cur_body = compiled.entry_body_ptr.load(Ordering::Acquire);
@@ -21756,6 +21740,7 @@ impl CraneliftMut {
             return;
         };
         let flag_ptr = Arc::as_ptr(&token.invalidated) as *const AtomicBool as usize;
+        self.current_clt_cell = token.compiled_loop_token_expect().gc_cell();
         let Ok(mut merged) = self.do_compile(
             &inputargs,
             &ops,
@@ -21773,9 +21758,10 @@ impl CraneliftMut {
         // `x86/assembler.py gcreftracers.append(tracer)` +
         // `gcreftracer.py llop.gc_writebarrier(tr)`, as `compile_loop` and
         // `compile_bridge` do: the new table may hold young references, so
-        // the next minor has to forward it.
-        if let Some(table) = merged.gc_table.clone() {
-            self.register_gc_table(token, table);
+        // the next minor has to forward it. `publish_merged_entry` appends
+        // it to every token that can enter the merged function.
+        if let Some(table) = &merged.gc_table {
+            let _ = with_cranelift_gc(|gc| gc.remember_gc_table(table));
         }
         let depth = merged.frame_depth;
         let code_ptr = merged.code_ptr as usize;
@@ -21783,7 +21769,6 @@ impl CraneliftMut {
         let family_entry = LoopTargetEntry {
             code_ptr: merged.code_ptr,
             fail_descrs: merged.fail_descrs.clone(),
-            fail_descr_cells: merged.fail_descr_cells.clone(),
             num_inputs: merged.num_inputs,
             num_ref_roots: merged.num_ref_roots,
             max_output_slots: merged.max_output_slots,
@@ -21792,7 +21777,7 @@ impl CraneliftMut {
         let keepalive = Arc::new(MergedGeneration {
             asm_memory_blocks: merged.take_asm_memory_blocks(),
             gcmap_allocs: std::mem::take(&mut merged.gcmap_allocs),
-            fail_descr_cells: vec![merged.fail_descr_cells.clone()],
+            fail_descr_cells: Some(merged.fail_descr_cells.clone()),
             gc_table: merged.gc_table.clone(),
             cpu_attachments: Some(merged.cpu_attachments.clone()),
         });
@@ -21990,6 +21975,11 @@ impl majit_backend::Backend for CraneliftBackend {
         if let Some(clt) = token.compiled_loop_token() {
             majit_backend::record_compiled_loop_token(&self.cpu_tracker, &clt);
         }
+        token.ensure_clt_cell(
+            inner.jitframe_facts.clt_cell_type_id(),
+            inner.jitframe_facts.gcref_tracer_type_id(),
+        )?;
+        inner.current_clt_cell = token.compiled_loop_token_expect().gc_cell();
         token.set_inputarg_types(inputargs.iter().map(|ia| ia.tp.get()).collect());
         #[cfg(test)]
         rebind_trace_arg_boxes(inputargs, ops);
@@ -22023,7 +22013,7 @@ impl majit_backend::Backend for CraneliftBackend {
             );
             return Err(err);
         }
-        inner.register_fail_descrs(token, &compiled.fail_descrs);
+        inner.register_fail_descrs(token, &compiled.fail_descr_cells);
         if let Some(table) = compiled.gc_table.clone() {
             inner.register_gc_table(token, table);
         }
@@ -22163,6 +22153,7 @@ impl majit_backend::Backend for CraneliftBackend {
         // tracker and the per-loop bridges_count before assembling.
         if let Some(clt) = original_token.compiled_loop_token() {
             clt.compiling_a_bridge(&self.cpu_tracker);
+            inner.current_clt_cell = clt.gc_cell();
         }
         let invalidated_arc = original_token.mint_bridge_invalidation_flag();
         let flag_ptr =
@@ -22239,13 +22230,9 @@ impl majit_backend::Backend for CraneliftBackend {
         // `compile.py record_loop_or_bridge`: bridge descrs
         // are scoped to the original loop's CLT, so the tracer batch
         // lands on `original_token`'s `asmmemmgr_gcreftracers`.
-        inner.register_fail_descrs(original_token, &compiled.fail_descrs);
+        inner.register_fail_descrs(original_token, &compiled.fail_descr_cells);
         // Pin the bridge's `gc_table` on the original loop's CLT (same scope
-        // as the bridge's fail descrs, `compile.py:183-186`). The bridge code
-        // lives in the global `JITModule` and is also attached to fail descrs
-        // in other tokens, so each `BridgeData` below additionally holds an
-        // Arc clone — the table outlives every token that can dispatch to the
-        // bridge, not only `original_token`.
+        // as the bridge's fail descrs, `compile.py record_loop_or_bridge`).
         if let Some(table) = compiled.gc_table.clone() {
             inner.register_gc_table(original_token, table);
         }
@@ -22290,7 +22277,6 @@ impl majit_backend::Backend for CraneliftBackend {
                 code_ptr: compiled.code_ptr,
                 body_ptr: compiled.body_ptr,
                 fail_descrs: compiled.fail_descrs,
-                fail_descr_cells: compiled.fail_descr_cells,
                 loop_reentry,
                 num_inputs: bridge_num_inputs,
                 num_ref_roots: compiled.num_ref_roots,
@@ -22751,7 +22737,7 @@ impl majit_backend::Backend for CraneliftBackend {
         // thin pointer baked at codegen (`collect_guards`).
         // Recovery is a pure `Arc::from_raw` with a
         // refcount bump; the strong reference is pinned by the
-        // owning `CompiledLoop::fail_descr_cells` for the life of
+        // owning `asmmemmgr_gcreftracers` for the life of
         // the executing JIT code (`model.py`).
         unsafe { majit_ir::recover_fail_descr_cell(descr_addr) }
     }
@@ -22858,13 +22844,9 @@ impl majit_backend::Backend for CraneliftBackend {
         if let Some(clt) = token.compiled_loop_token() {
             unregister_call_assembler_target(&clt, token.identity_key());
         }
-        // `llmodel.py free_loop_and_bridges` parity.  Strong
-        // refs to baked `FailDescrCell` Arcs live on
-        // `clt.asmmemmgr_gcreftracers` (`model.py:294`); dropping the
-        // CLT releases them, and the JIT-emitted code that holds the
-        // baked `FailDescrCell` thin pointers is retired in lockstep,
-        // so no live caller can reach a stale pointer.
-        let _ = token;
+        // The code and the baked `FailDescrCell`s belong to the
+        // `CompiledLoopToken`; its drop frees them together
+        // (`llmodel.py free_loop_and_bridges`).
     }
 
     /// llmodel.py bh_new(sizedescr) → gc_ll_descr.gc_malloc(sizedescr).
@@ -27502,7 +27484,6 @@ mod tests {
             let family_entry = LoopTargetEntry {
                 code_ptr: compiled_b.code_ptr,
                 fail_descrs: compiled_b.fail_descrs.clone(),
-                fail_descr_cells: compiled_b.fail_descr_cells.clone(),
                 num_inputs: compiled_b.num_inputs,
                 num_ref_roots: compiled_b.num_ref_roots,
                 max_output_slots: compiled_b.max_output_slots,
@@ -27523,7 +27504,7 @@ mod tests {
             Arc::new(MergedGeneration {
                 asm_memory_blocks: Vec::new(),
                 gcmap_allocs: Vec::new(),
-                fail_descr_cells: Vec::new(),
+                fail_descr_cells: None,
                 gc_table: None,
                 cpu_attachments: None,
             }),
@@ -27568,7 +27549,6 @@ mod tests {
             let family_entry = LoopTargetEntry {
                 code_ptr: compiled_b.code_ptr,
                 fail_descrs: compiled_b.fail_descrs.clone(),
-                fail_descr_cells: compiled_b.fail_descr_cells.clone(),
                 num_inputs: compiled_b.num_inputs,
                 num_ref_roots: compiled_b.num_ref_roots,
                 max_output_slots: compiled_b.max_output_slots,
@@ -27589,7 +27569,7 @@ mod tests {
             Arc::new(MergedGeneration {
                 asm_memory_blocks: Vec::new(),
                 gcmap_allocs: Vec::new(),
-                fail_descr_cells: Vec::new(),
+                fail_descr_cells: None,
                 gc_table: None,
                 cpu_attachments: None,
             }),
@@ -38629,14 +38609,13 @@ mod tests {
         backend
             .compile_bridge(as_fd(&branch_descr), &inputargs, &returning_ops(20), &token)
             .unwrap();
-        let compiled = token
-            .compiled
-            .get()
-            .unwrap()
-            .downcast_ref::<CompiledLoop>()
-            .unwrap();
         assert!(
-            !compiled.merged_generations.lock().is_empty(),
+            token
+                .compiled_loop_token_expect()
+                .asmmemmgr_blocks
+                .lock()
+                .iter()
+                .any(|block| block.is::<Arc<MergedGeneration>>()),
             "bridge must be joined"
         );
         for (input, expected) in [(1, 11), (0, 20)] {

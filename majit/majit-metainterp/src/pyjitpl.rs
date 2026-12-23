@@ -3724,17 +3724,13 @@ impl<M: Clone> MetaInterp<M> {
                         fd.visit_rd_numb(&mut visitor);
                     }
                 };
-                // GC cells are NOT visited here: their type's custom trace visits `rd_numb` / `rd_consts` when the GcTable roots them.
+                // GC cells are NOT visited here: the token's GC object traces them, and their own trace visits `rd_numb` / `rd_consts`.
                 if let Some(store) = tracer
                     .downcast_ref::<majit_backend::fail_descr_cell::FailDescrCells>()
                     .and_then(|c| c.host_store())
                 {
                     for cell in store.iter() {
                         visit_descr(&*cell.descr);
-                    }
-                } else if let Some(descrs) = tracer.downcast_ref::<Vec<DescrRef>>() {
-                    for descr in descrs {
-                        visit_descr(&**descr);
                     }
                 }
             }
@@ -3856,11 +3852,9 @@ impl<M: Clone> MetaInterp<M> {
                     // root and bridge guard pools are roots for the token's
                     // lifetime. A minor visit of a published pool comes from the
                     // remembered set (`remember_const_pool`).
-                    // Dynasm registers `FailDescrCells` (host cells walked
-                    // here, GC cells traced by `fail_descr_cell_type_info`'s
-                    // custom trace), cranelift and wasm `Vec<DescrRef>`;
-                    // the other tracer kinds (GcTables) are rooted through
-                    // the gcreftracer registry.
+                    // Every backend registers `FailDescrCells`: host cells are
+                    // walked here, GC cells and the other tracer kind
+                    // (GcTables) are traced from the token's GC object.
                     for token in &tokens {
                         let Some(clt) = token.compiled_loop_token() else {
                             continue;
@@ -3870,17 +3864,13 @@ impl<M: Clone> MetaInterp<M> {
                                 let pool = descr.as_fail_descr().and_then(|fd| fd.rd_consts_pool());
                                 visit_pool(pool, generation, &mut visitor);
                             };
-                            // GC cells are NOT visited here: their type's custom trace visits `rd_numb` / `rd_consts` when the GcTable roots them.
+                            // GC cells are NOT visited here: the token's GC object traces them, and their own trace visits `rd_numb` / `rd_consts`.
                             if let Some(store) = tracer
                                 .downcast_ref::<majit_backend::fail_descr_cell::FailDescrCells>()
                                 .and_then(|c| c.host_store())
                             {
                                 for cell in store.iter() {
                                     visit_descr(&*cell.descr);
-                                }
-                            } else if let Some(descrs) = tracer.downcast_ref::<Vec<DescrRef>>() {
-                                for descr in descrs {
-                                    visit_descr(&**descr);
                                 }
                             }
                         }
@@ -15044,8 +15034,8 @@ impl<M: Clone> MetaInterp<M> {
 
     /// `pyjitpl.py MetaInterpStaticData.try_to_free_some_loops`:
     /// `warmrunnerdesc.memory_manager.next_generation()`. `LoopToken.__del__`
-    /// (`memmgr.py`) runs `cpu.free_loop_and_bridges`; pyre does that in
-    /// `JitCellToken::drop` / `CompiledLoopToken::drop`.
+    /// (`memmgr.py`) runs `cpu.free_loop_and_bridges`; here
+    /// `CompiledLoopToken::drop` does.
     pub fn try_to_free_some_loops(&mut self) {
         // Same bounded metadata-only borrow as `release_all_driver_loops`.
         let mut memory_manager = self.staticdata.memory_manager.clone();

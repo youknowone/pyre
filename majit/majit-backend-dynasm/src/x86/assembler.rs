@@ -2097,6 +2097,9 @@ pub struct Assembler386<'a> {
     /// (MiniMark cells under a collector, host cells otherwise).
     fail_descrs: majit_backend::fail_descr_cell::FailDescrCells,
     pub(crate) fail_descr_cell_type_id: Option<u32>,
+    /// GC object of `assembler.py` `self.current_clt`, the token whose code
+    /// this is; 0 without a collector.
+    pub(crate) current_clt_cell: usize,
     /// trace_id for this compilation.
     trace_id: u64,
     /// header_pc (green_key) for this compilation.
@@ -2418,6 +2421,7 @@ impl<'a> Assembler386<'a> {
             previous_rd_locs: majit_ir::RdLocs::new(),
             fail_descrs: FailDescrCells::default(),
             fail_descr_cell_type_id: None,
+            current_clt_cell: 0,
             trace_id,
             header_pc,
             input_types: Vec::new(),
@@ -3575,8 +3579,11 @@ impl<'a> Assembler386<'a> {
         // `LocationCodeBuilder` drops `_scratch_register_value` when
         // `X86_64_SCRATCH_REG` is written and at the end of `CALL`/`JMP`
         // (`_relative_unaryop`), not before every op.
-        self.fail_descrs =
-            FailDescrCells::new(self.fail_descr_cell_type_id, fail_cell_capacity(ops));
+        self.fail_descrs = FailDescrCells::new(
+            self.fail_descr_cell_type_id,
+            self.current_clt_cell,
+            fail_cell_capacity(ops),
+        );
         self.fail_index = 0;
         // assembler.py pending_guard_tokens — one token per guard.
         self.pending_guard_tokens

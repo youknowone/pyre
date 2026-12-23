@@ -3844,18 +3844,16 @@ impl WasmBackend {
     /// frame that still names a cell keeps it after the token is gone.
     fn register_exit_cells(token: &JitCellToken, cells: FailDescrCells) {
         if let Some(clt) = token.compiled_loop_token() {
-            clt.asmmemmgr_gcreftracers.lock().push(Arc::new(cells));
+            clt.append_gcreftracer(Arc::new(cells));
         }
     }
 
     /// `x86/assembler.py` `gcreftracers.append(tracer)` — keep the
     /// per-loop table alive for as long as the compiled trace that bakes its
-    /// base address. `LIVE_GC_TABLES` holds only a `Weak`, so this strong
-    /// reference is what keeps the slots rooted and forwardable.
+    /// base address, and let the token's GC object trace the slots.
     fn register_gc_table(token: &JitCellToken, table: Arc<majit_gc::GcTable>) {
         if let Some(clt) = token.compiled_loop_token() {
-            let tracer: Arc<dyn std::any::Any + Send + Sync> = table.clone();
-            clt.asmmemmgr_gcreftracers.lock().push(tracer);
+            clt.append_gcreftracer(table.clone());
         }
         // `gcreftracer.py` `llop.gc_writebarrier(tr)`: the table enters
         // this MiniMark's remembered set for one minor.
@@ -4636,6 +4634,7 @@ impl WasmBackend {
             .collect();
 
         let exit_cells = publish_exit_slots(
+            token,
             &mut asm_resources,
             &guard_exits,
             &descrs,
@@ -5327,14 +5326,18 @@ fn dead_frame_from_forced_frame(frame_ptr: usize, fail_descr: Arc<WasmFailDescr>
 /// GC object the returned value roots; without one it is a host cell. An
 /// attached FINISH descr uses the cpu's own cell. The caller registers the
 /// cells once the emission is accepted; an error means nothing may run.
+/// `token` is the loop the exits belong to (`compile.py
+/// record_loop_or_bridge` `descr.rd_loop_token`).
 fn publish_exit_slots(
+    token: &JitCellToken,
     resources: &mut release::LoopAsmResources,
     guards: &[codegen::GuardExit],
     descrs: &[Arc<WasmFailDescr>],
     attached: &majit_backend::AttachedDescrPtrs,
 ) -> Result<FailDescrCells, BackendError> {
     let cell_type_id = with_wasm_active_gc(|gc| gc.fail_descr_cell_type_id()).flatten();
-    let mut cells = FailDescrCells::new(cell_type_id, guards.len());
+    let clt_cell = token.compiled_loop_token_expect().gc_cell();
+    let mut cells = FailDescrCells::new(cell_type_id, clt_cell, guards.len());
     for (index, (guard, descr)) in guards.iter().zip(descrs).enumerate() {
         let attached_cell = guard
             .is_finish
@@ -5583,6 +5586,10 @@ impl majit_backend::Backend for WasmBackend {
         if let Some(clt) = token.compiled_loop_token() {
             majit_backend::record_compiled_loop_token(&self.cpu_tracker, &clt);
         }
+        token.ensure_clt_cell(
+            with_wasm_active_gc(|gc| gc.clt_cell_type_id()).flatten(),
+            with_wasm_active_gc(|gc| gc.gcref_tracer_type_id()).flatten(),
+        )?;
         let arena = CompileArena::new();
         let mut ops_owned: Vec<Op> = normalize_ops_for_codegen(inputargs, ops, &arena);
         codegen::materialize_unbound_label_args(inputargs, &mut ops_owned, &arena);
@@ -5816,6 +5823,7 @@ impl majit_backend::Backend for WasmBackend {
             })
             .collect();
         let exit_cells = publish_exit_slots(
+            token,
             &mut asm_resources,
             &guard_exits,
             &fail_descrs,
@@ -6939,6 +6947,7 @@ impl majit_backend::Backend for WasmBackend {
             })
             .collect();
         let exit_cells = publish_exit_slots(
+            original_token,
             &mut asm_resources,
             &guard_exits,
             &bridge_descrs,
@@ -9681,8 +9690,8 @@ mod tests {
         (backend, token, dead, descr, cell)
     }
 
-    /// `jitframe.py jitframe_trace` keeps `jf_descr` alive after
-    /// `llmodel.py free_loop_and_bridges` released the loop, and the Ref
+    /// `jitframe.py jitframe_trace` keeps `jf_descr` alive after the
+    /// loop's token is dropped, and the Ref
     /// slots `jf_gcmap` names are still forwarded.
     #[test]
     fn guard_deadframe_outlives_its_token_under_a_collector() {
@@ -9712,8 +9721,10 @@ mod tests {
         let (_backend, token, dead, descr, cell) = guard_exit_deadframe();
         let weak = Arc::downgrade(&descr);
         drop(descr);
+        let clt = Arc::downgrade(&token.compiled_loop_token_expect());
         drop(token);
         collect_majors();
+        assert!(clt.upgrade().is_some(), "the frame's descr keeps the loop");
         assert!(weak.upgrade().is_some(), "the deadframe holds the descr");
         assert!(wasm_gc_owns_object(cell));
 
@@ -9724,6 +9735,10 @@ mod tests {
             "the finalized cell drops its descr"
         );
         assert!(!wasm_gc_owns_object(cell), "the cell is freed");
+        assert!(
+            clt.upgrade().is_none(),
+            "the loop is freed with its last frame"
+        );
     }
 
     /// The constants of a guard are looked up by compile-time address in the
