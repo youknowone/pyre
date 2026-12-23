@@ -17156,10 +17156,10 @@ fn generator_and_memoryview_constructor_jitcodes_are_new_with_vtable() {
     // `malloc_typed_managed` + `fuse_boxing_alloc` records
     // `new_with_vtable` + setfields, matching `w_zip_allocate`.
     // `w_memoryview_alloc_header` is a callee of harvested memoryview
-    // methods. The three generator constructors live only under
-    // `initialize_as_generator`, which the prepass does not take as a
-    // graph; when they are harvested they must be the same shape, not
-    // `try_gc_alloc_nursery_raw`.
+    // methods. The three generator constructors must be the same shape when
+    // they are harvested, not `try_gc_alloc_nursery_raw`. They ask
+    // `try_gc_owns_object` whether to pin the frame; that query is their one
+    // residual call.
     let required = ["pyre_object::memoryview::w_memoryview_alloc_header"];
     let optional = [
         "pyre_object::generator::w_generator_new",
@@ -17183,9 +17183,15 @@ fn generator_and_memoryview_constructor_jitcodes_are_new_with_vtable() {
             ops.iter().any(|op| *op == "new_with_vtable"),
             "{name} must box via new_with_vtable; ops={ops:?}"
         );
+        let is_generator = optional.contains(name);
+        let residuals = ops.iter().filter(|op| op.contains("residual")).count();
+        assert_eq!(residuals, usize::from(is_generator), "{name}: ops={ops:?}");
+        let targets = jitcode_fnaddr_paths(&jc);
         assert!(
-            !ops.iter().any(|op| op.contains("residual")),
-            "{name} must not residualise try_gc_alloc_nursery_raw; ops={ops:?}"
+            targets
+                .iter()
+                .all(|path| is_generator && path.ends_with("::try_gc_owns_object")),
+            "{name} must not residualise try_gc_alloc_nursery_raw; targets={targets:?}"
         );
     }
 }
