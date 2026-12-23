@@ -9,6 +9,8 @@ use std::ptr;
 
 use majit_ir::{Const, DescrRef, GcRef};
 
+use crate::BackendError;
+
 const _: () = assert!(majit_gc::header::GcHeader::SIZE == majit_ir::GC_HEADER_WORD_SIZE);
 const _: () = assert!(size_of::<DescrRef>() == 2 * size_of::<usize>());
 #[cfg(target_pointer_width = "64")]
@@ -88,6 +90,10 @@ pub enum FailDescrCells {
         type_id: u32,
         cells: Vec<GcRef>,
         table: Option<std::sync::Arc<majit_gc::GcTable>>,
+        /// A cell allocation returned NULL, where `incminimark.py
+        /// external_malloc` raises `MemoryError`. [`Self::seal`] returns it,
+        /// so code emission between the pushes stays infallible.
+        alloc_failed: bool,
     },
 }
 
@@ -105,10 +111,14 @@ impl FailDescrCells {
                 type_id: t,
                 cells: Vec::with_capacity(capacity),
                 table: None,
+                alloc_failed: false,
             },
         }
     }
 
+    /// Own a cell for `descr` and return its `jf_descr` word. The word is 0
+    /// once an allocation has failed; [`Self::seal`] then rejects the
+    /// assembly, so no emitted code runs with it.
     pub fn push(&mut self, descr: DescrRef) -> usize {
         self.push_with(
             descr,
@@ -132,8 +142,12 @@ impl FailDescrCells {
                 type_id,
                 cells,
                 table,
+                alloc_failed,
             } => {
                 assert!(table.is_none(), "push after seal");
+                if *alloc_failed {
+                    return 0;
+                }
                 // `alloc_oldgen_typed` is non-collecting and the object never
                 // moves. A cell born while a major is MARKING is born VISITED
                 // before its payload is written, so this cycle would never
@@ -143,7 +157,10 @@ impl FailDescrCells {
                 // young children. The barrier does not root the cell: until
                 // `seal` it is safe only as long as no major starts.
                 let obj = alloc(*type_id, size_of::<DescrRef>());
-                assert!(!obj.is_null(), "fail-descr cell allocation failed");
+                if obj.is_null() {
+                    *alloc_failed = true;
+                    return 0;
+                }
                 let addr = unsafe { init_fail_descr_cell(obj, descr) };
                 write_barrier(obj);
                 cells.push(obj);
@@ -152,13 +169,27 @@ impl FailDescrCells {
         }
     }
 
-    pub fn seal(&mut self) {
-        if let Self::Gc { cells, table, .. } = self
-            && table.is_none()
-            && !cells.is_empty()
+    /// Root the cells once the last one is pushed. An error means some
+    /// [`Self::push`] returned 0; the caller discards the assembly before it
+    /// publishes any address.
+    pub fn seal(&mut self) -> Result<(), BackendError> {
+        if let Self::Gc {
+            cells,
+            table,
+            alloc_failed,
+            ..
+        } = self
         {
-            *table = Some(majit_gc::GcTable::from_gcrefs(cells));
+            if *alloc_failed {
+                return Err(BackendError::CompilationFailed(
+                    "fail-descr cell allocation failed".to_string(),
+                ));
+            }
+            if table.is_none() && !cells.is_empty() {
+                *table = Some(majit_gc::GcTable::from_gcrefs(cells));
+            }
         }
+        Ok(())
     }
 
     pub fn for_each_descr(&self, mut f: impl FnMut(&DescrRef)) {
@@ -275,7 +306,7 @@ mod tests {
         let mut cells = FailDescrCells::new(Some(cell_tid), 2);
         let addr_a = push_on(&mut cells, &mut gc, descr_a.clone());
         let addr_b = push_on(&mut cells, &mut gc, descr_b.clone());
-        cells.seal();
+        cells.seal().expect("every cell was allocated");
         gc.do_collect_full();
         gc.do_collect_full();
         assert_eq!(Arc::strong_count(&descr_a), 2);
@@ -314,7 +345,7 @@ mod tests {
 
         let mut cells = FailDescrCells::new(Some(cell_tid), 1);
         let cell = push_on(&mut cells, &mut gc, descr.clone());
-        cells.seal();
+        cells.seal().expect("every cell was allocated");
         assert!(visited(cell), "the cell must be born black");
         assert!(!visited(leaf.0), "the leaf must still be white");
 
@@ -329,6 +360,42 @@ mod tests {
         assert_eq!(Arc::strong_count(&descr), 1);
         assert!(!gc.is_managed_heap_object(cell));
         assert!(!gc.is_managed_heap_object(leaf.0));
+    }
+
+    #[test]
+    fn failed_cell_allocation_is_reported_by_seal() {
+        let mut gc = MiniMarkGC::new();
+        register_jitframe_gc_types(&mut gc);
+        let cell_tid = gc.fail_descr_cell_type_id().expect("cell type id");
+        let mut cells = FailDescrCells::new(Some(cell_tid), 3);
+        assert_ne!(
+            push_on(&mut cells, &mut gc, make_finish_descr(0, vec![])),
+            0
+        );
+
+        let failed: DescrRef = make_finish_descr(1, vec![]);
+        let word = cells.push_with(
+            failed.clone(),
+            |_, _| GcRef(0),
+            |_| panic!("no cell to barrier"),
+        );
+        assert_eq!(word, 0);
+        assert_eq!(Arc::strong_count(&failed), 1);
+
+        let later: DescrRef = make_finish_descr(2, vec![]);
+        let word = cells.push_with(
+            later.clone(),
+            |_, _| panic!("allocation after a failure"),
+            |_| panic!("no cell to barrier"),
+        );
+        assert_eq!(word, 0);
+        assert_eq!(Arc::strong_count(&later), 1);
+
+        assert_eq!(cells.len(), 1);
+        assert!(matches!(
+            cells.seal(),
+            Err(BackendError::CompilationFailed(_))
+        ));
     }
 
     #[test]

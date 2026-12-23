@@ -12708,7 +12708,7 @@ impl CraneliftMut {
             &fail_arg_homes,
             finish_arity,
         )?;
-        fail_descr_cells.seal();
+        fail_descr_cells.seal()?;
         let fail_descr_cells = Arc::new(fail_descr_cells);
         // `write_pending_failure_recoveries` / `generate_quick_failure`: one
         // out-of-line trampoline per bridgeable guard. Finish and JUMP
@@ -21389,15 +21389,17 @@ fn collect_guards(
         // `FailDescrCells` cell (a MiniMark cell under a collector, a host
         // cell otherwise), kept alive by `CompiledLoop::fail_descr_cells`.
         let fail_descr_ptr = if is_finish {
-            let ptr = match attachments.attached_descr_ptr(&descr) {
-                Some(ptr) => ptr,
-                None => fail_descr_cells.push(descr.clone()),
-            };
-            assert!(
-                ptr != 0,
-                "genop_finish: AbstractDescr.hide produced a null jf_descr word"
-            );
-            ptr as i64
+            match attachments.attached_descr_ptr(&descr) {
+                Some(ptr) => {
+                    assert!(
+                        ptr != 0,
+                        "genop_finish: AbstractDescr.hide produced a null jf_descr word"
+                    );
+                    ptr as i64
+                }
+                // 0 after a failed cell allocation, which `seal` returns.
+                None => fail_descr_cells.push(descr.clone()) as i64,
+            }
         } else {
             fail_descr_cells.push(descr.clone()) as i64
         };

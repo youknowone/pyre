@@ -3329,6 +3329,10 @@ impl<'a> Assembler386<'a> {
         // past them.
         self.min_bytes_before_label = entry.0 + 13;
         self._assemble(true)?;
+        // Every cell is pushed during `_assemble`. A failed cell allocation
+        // returns here, before `patch_pending_failure_recoveries` and
+        // `fixup_target_tokens` publish addresses of this code.
+        self.fail_descrs.seal()?;
         self.check_unrelocated_jump_target()?;
 
         // regalloc sets fail_arg_locs in append_guard_token_with_faillocs,
@@ -3374,11 +3378,7 @@ impl<'a> Assembler386<'a> {
         Ok(CompiledCode {
             buffer,
             entry_offset: entry,
-            fail_descrs: {
-                let mut cells = std::mem::take(&mut self.fail_descrs);
-                cells.seal();
-                std::sync::Arc::new(cells)
-            },
+            fail_descrs: std::sync::Arc::new(std::mem::take(&mut self.fail_descrs)),
             input_types: std::mem::take(&mut self.input_types),
             cpu_attachments: self.cpu_handle.clone(),
             trace_id: self.trace_id,
@@ -3473,6 +3473,8 @@ impl<'a> Assembler386<'a> {
         self.min_bytes_before_label = 0;
         let entry = self.mc.offset();
         self._assemble(false)?;
+        // As in `assemble_loop`: before any address is published.
+        self.fail_descrs.seal()?;
         self.check_unrelocated_jump_target()?;
         let stub_offsets = self.write_pending_failure_recoveries();
         let data_blocks = self.datablockwrapper.done();
@@ -3526,11 +3528,7 @@ impl<'a> Assembler386<'a> {
         Ok(CompiledCode {
             buffer,
             entry_offset: entry,
-            fail_descrs: {
-                let mut cells = std::mem::take(&mut self.fail_descrs);
-                cells.seal();
-                std::sync::Arc::new(cells)
-            },
+            fail_descrs: std::sync::Arc::new(std::mem::take(&mut self.fail_descrs)),
             input_types: std::mem::take(&mut self.input_types),
             cpu_attachments: self.cpu_handle.clone(),
             trace_id: self.trace_id,
