@@ -30595,6 +30595,488 @@ fn closure_args_niche_option_payload_item_rebinds_the_option_local() {
     );
 }
 
+/// `r = &mut a; args0 = (r,)`, then one arm calls with `args0` and the other
+/// moves it: `args1 = args0; call_once(env, args1)`. `moved_tuple_multi_assigned`
+/// also assigns `args1` on the first arm.
+fn closure_args_moved_tuple_fixture() -> Llbc {
+    let span = fixture_span();
+    let generics = empty_generics();
+    let handle = struct_decl(
+        1,
+        ident_path(&["fixture", "Handle"]),
+        serde_json::json!([{
+            "name": null,
+            "ty": {"RawPtr": [{"Adt": {"id": 2}}, "Mut"]},
+            "attr_info": null
+        }]),
+        true,
+    );
+    let payload = struct_decl(
+        2,
+        ident_path(&["fixture", "Payload"]),
+        serde_json::json!([]),
+        false,
+    );
+    let env = struct_decl(3, ident_path(&["fixture", "Env"]), i64_field(), false);
+    let handle_ty = adt_node(1);
+    let env_ty = adt_node(3);
+    let bool_ty = serde_json::json!({"Scalar": "Bool"});
+    let mut_ref = serde_json::json!({"Ref": ["Erased", handle_ty.clone(), "Mut"]});
+    let tuple_ty = serde_json::json!({"Adt": {
+        "builtin": "Tuple",
+        "generics": {"regions": [], "types": [mut_ref.clone()], "const_generics": [], "trait_refs": []}
+    }});
+    let unit = serde_json::json!({"Adt": {
+        "builtin": "Tuple",
+        "generics": generics.clone()
+    }});
+    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
+        serde_json::json!({
+            "index": index,
+            "name": name,
+            "span": span,
+            "ty": ty
+        })
+    };
+    let place = |index: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": index}, "ty": ty});
+    let assign = |dest: serde_json::Value, rvalue: serde_json::Value| serde_json::json!({"span": span, "kind": {"Assign": [dest, rvalue]}});
+    let block = |statements: serde_json::Value, terminator: serde_json::Value| {
+        serde_json::json!({
+            "statements": statements,
+            "kind": "Regular",
+            "terminator": {"span": span, "kind": terminator}
+        })
+    };
+    let call_once = |args_local: u64, target: u64| {
+        serde_json::json!({"Call": {
+            "call": {
+                "func": {"Regular": {
+                    "kind": {"Trait": [
+                        {
+                            "kind": "Unknown",
+                            "trait_decl_ref": {"skip_binder": {"id": 1}}
+                        },
+                        0
+                    ]},
+                    "generics": generics.clone()
+                }},
+                "args": [
+                    {"Read": place(2, &env_ty)},
+                    {"Read": place(args_local, &tuple_ty)}
+                ]
+            },
+            "dest": place(7, &unit),
+            "target": target,
+            "on_unwind": target
+        }})
+    };
+    let assign_args1 = |operand: &str| {
+        assign(
+            place(6, &tuple_ty),
+            serde_json::json!({"Use": [{(operand): place(5, &tuple_ty)}, "No"]}),
+        )
+    };
+    let mk_fn = |def_id: u64, name: &str, first_arm: serde_json::Value| {
+        let return_a = block(
+            serde_json::json!([assign(
+                place(0, &handle_ty),
+                serde_json::json!({"Use": [{"Read": place(1, &handle_ty)}, "No"]}),
+            )]),
+            serde_json::json!("Return"),
+        );
+        serde_json::json!({
+            "def_id": def_id,
+            "item_meta": fixture_item_meta(ident_path(&["fixture", name])),
+            "signature": {
+                "is_unsafe": false,
+                "inputs": [handle_ty.clone(), env_ty.clone(), bool_ty.clone()],
+                "output": handle_ty.clone()
+            },
+            "body": {"Unstructured": {
+                "span": span,
+                "locals": {
+                    "arg_count": 3,
+                    "locals": [
+                        local(0, None, &handle_ty),
+                        local(1, Some("a"), &handle_ty),
+                        local(2, Some("env"), &env_ty),
+                        local(3, Some("cond"), &bool_ty),
+                        local(4, Some("r"), &mut_ref),
+                        local(5, Some("args0"), &tuple_ty),
+                        local(6, Some("args1"), &tuple_ty),
+                        local(7, Some("after"), &unit)
+                    ]
+                },
+                "body": [
+                    block(
+                        serde_json::json!([
+                            assign(
+                                place(4, &mut_ref),
+                                serde_json::json!({"Ref": {
+                                    "place": place(1, &handle_ty),
+                                    "kind": "Mut",
+                                    "ptr_metadata": null
+                                }}),
+                            ),
+                            assign(
+                                place(5, &tuple_ty),
+                                serde_json::json!({"Aggregate": ["Tuple", [{"Move": place(4, &mut_ref)}]]}),
+                            )
+                        ]),
+                        serde_json::json!({"Switch": {
+                            "discr": {"Read": place(3, &bool_ty)},
+                            "targets": {"If": [1, 2]}
+                        }}),
+                    ),
+                    block(first_arm, call_once(5, 3)),
+                    block(serde_json::json!([assign_args1("Move")]), call_once(6, 4)),
+                    return_a.clone(),
+                    return_a
+                ]
+            }}
+        })
+    };
+    let moved = mk_fn(0, "moved_tuple", serde_json::json!([]));
+    let multi_assigned = mk_fn(
+        1,
+        "moved_tuple_multi_assigned",
+        serde_json::json!([assign_args1("Read")]),
+    );
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [option_enum(0), handle, payload, env],
+            "fun_decls": [moved, multi_assigned],
+            "global_decls": [],
+            "trait_decls": [
+                fixture_gctype_trait_decl(),
+                {
+                    "def_id": 1,
+                    "item_meta": fixture_item_meta(ident_path(&["core", "ops", "function", "FnOnce"])),
+                    "methods": [{"skip_binder": {"name": "call_once"}}]
+                }
+            ],
+            "trait_impls": [
+                fixture_gctype_impl_for(1),
+                {
+                    "impl_trait": {
+                        "id": 1,
+                        "generics": {"types": [env_ty, tuple_ty]}
+                    }
+                }
+            ],
+            "assoc_item_names": [
+                {"types": [], "methods": [], "consts": []},
+                {"types": [], "methods": ["call_once"], "consts": []}
+            ]
+        }
+    });
+    Llbc::from_slice(file.to_string().as_bytes()).expect("moved Args tuple fixture Llbc parses")
+}
+
+/// Links from `first` through the first exits to the return block, and the
+/// Variable that defines the returned value on that path.
+fn returned_value_on_path<'a>(
+    graph: &'a FunctionGraph,
+    first: &'a crate::model::Link,
+) -> (Vec<&'a crate::model::Link>, Variable) {
+    let mut links = vec![first];
+    let mut link = first;
+    while link.target != graph.returnblock {
+        link = graph
+            .block(link.target)
+            .exits
+            .first()
+            .expect("the path reaches the return block");
+        links.push(link);
+    }
+    let mut returned = link
+        .args
+        .first()
+        .and_then(LinkArg::as_variable)
+        .cloned()
+        .expect("the return link carries a Variable");
+    for incoming in links[..links.len() - 1].iter().rev() {
+        let inputargs = &graph.block(incoming.target).inputargs;
+        if let Some(index) = inputargs.iter().position(|v| v.id() == returned.id()) {
+            returned = incoming.args[index]
+                .as_variable()
+                .cloned()
+                .expect("the returned value is a Variable on every link");
+        }
+    }
+    (links, returned)
+}
+
+#[test]
+fn closure_args_moved_tuple_keeps_the_captured_copy_out() {
+    let llbc = closure_args_moved_tuple_fixture();
+    let graph = crate::test_support::lower_function(&llbc, "moved_tuple")
+        .expect("a moved Args tuple must lower");
+    let ops = graph_ops(&graph);
+    // Walk the arm that calls with the moved tuple, from the switch to the return.
+    let arm = graph
+        .block(graph.startblock)
+        .exits
+        .iter()
+        .find(|link| link.exitcase == Some(crate::model::ExitCase::Bool(false)))
+        .expect("the switch has a false arm");
+    let (links, returned) = returned_value_on_path(&graph, arm);
+    let arm_ops: Vec<_> = links[..links.len() - 1]
+        .iter()
+        .flat_map(|link| graph.block(link.target).operations.iter())
+        .collect();
+    let call_idx = arm_ops
+        .iter()
+        .position(
+            |op| matches!(&op.kind, OpKind::Call { target, .. } if is_call_once_target(target)),
+        )
+        .expect(&format!("the arm calls call_once; ops={ops:?}"));
+    let a_input = graph.block(graph.startblock).inputargs[0].id();
+    assert_ne!(
+        returned.id(),
+        a_input,
+        "a returned after the call with the moved tuple is the parameter, not the copied-out cell value; ops={ops:?}"
+    );
+    assert!(
+        arm_ops.iter().skip(call_idx).any(|op| {
+            op.result.as_ref().map(Variable::id) == Some(returned.id())
+                && matches!(
+                    &op.kind,
+                    OpKind::FieldRead { field, .. }
+                        if field.name == "value"
+                            && field.owner_root.as_deref().is_some_and(|root| {
+                                root.starts_with("MutRef<") && root.contains("Handle")
+                            })
+                )
+        }),
+        "copy-out after the call with the moved tuple rebinds a to the cell value; returned={} ops={ops:?}",
+        returned.id()
+    );
+}
+
+#[test]
+fn closure_args_moved_tuple_into_multi_assigned_local_fails_closed() {
+    let llbc = closure_args_moved_tuple_fixture();
+    let err = crate::test_support::lower_function(&llbc, "moved_tuple_multi_assigned").expect_err(
+        "captures are per local, so a multi-assigned destination cannot name the reaching tuple",
+    );
+    assert!(
+        matches!(
+            err,
+            super::LowerError::Unsupported(ref msg)
+                if msg.contains("is moved into multi-assigned local")
+        ),
+        "expected the multi-assigned Args move error, got {err:?}"
+    );
+}
+
+/// `r = &mut m[i][i]; args = (r,); i = j`: the place reads `i` twice, so the
+/// copy-out installs the captured `i` twice and has to put `j` back.
+#[test]
+fn closure_args_repeated_index_place_item_keeps_the_reassigned_index() {
+    let span = fixture_span();
+    let generics = empty_generics();
+    let handle = struct_decl(
+        1,
+        ident_path(&["fixture", "Handle"]),
+        serde_json::json!([{
+            "name": null,
+            "ty": {"RawPtr": [{"Adt": {"id": 2}}, "Mut"]},
+            "attr_info": null
+        }]),
+        true,
+    );
+    let payload = struct_decl(
+        2,
+        ident_path(&["fixture", "Payload"]),
+        serde_json::json!([]),
+        false,
+    );
+    let env = struct_decl(3, ident_path(&["fixture", "Env"]), i64_field(), false);
+    let handle_ty = adt_node(1);
+    let env_ty = adt_node(3);
+    let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
+    let mut_ref = serde_json::json!({"Ref": ["Erased", handle_ty.clone(), "Mut"]});
+    let array_of = |item: &serde_json::Value| {
+        serde_json::json!({"Array": [
+            item,
+            [{"Integer": {"Unsigned": ["Usize", "2"]}}, usize_ty.clone()],
+            null
+        ]})
+    };
+    let row_ty = array_of(&handle_ty);
+    let matrix_ty = array_of(&row_ty);
+    let matrix_mut = serde_json::json!({"Ref": ["Erased", matrix_ty.clone(), "Mut"]});
+    let tuple_ty = serde_json::json!({"Adt": {
+        "builtin": "Tuple",
+        "generics": {"regions": [], "types": [mut_ref.clone()], "const_generics": [], "trait_refs": []}
+    }});
+    let unit = serde_json::json!({"Adt": {
+        "builtin": "Tuple",
+        "generics": generics.clone()
+    }});
+    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
+        serde_json::json!({
+            "index": index,
+            "name": name,
+            "span": span,
+            "ty": ty
+        })
+    };
+    let place = |index: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": index}, "ty": ty});
+    let assign = |dest: serde_json::Value, rvalue: serde_json::Value| serde_json::json!({"span": span, "kind": {"Assign": [dest, rvalue]}});
+    let project = |base: serde_json::Value, elem: serde_json::Value, ty: &serde_json::Value| serde_json::json!({"kind": {"Projection": [base, elem]}, "ty": ty});
+    let index_i = serde_json::json!({"Index": {
+        "offset": {"Read": place(2, &usize_ty)},
+        "from_end": false
+    }});
+    let matrix = project(
+        place(1, &matrix_mut),
+        serde_json::json!("Deref"),
+        &matrix_ty,
+    );
+    let row = project(matrix, index_i.clone(), &row_ty);
+    let item = project(row, index_i, &handle_ty);
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": fixture_item_meta(ident_path(&["fixture", "repeated_index_item"])),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [matrix_mut.clone(), usize_ty.clone(), usize_ty.clone(), env_ty.clone()],
+            "output": usize_ty.clone()
+        },
+        "body": {"Unstructured": {
+            "span": span,
+            "locals": {
+                "arg_count": 4,
+                "locals": [
+                    local(0, None, &usize_ty),
+                    local(1, Some("m"), &matrix_mut),
+                    local(2, Some("i"), &usize_ty),
+                    local(3, Some("j"), &usize_ty),
+                    local(4, Some("env"), &env_ty),
+                    local(5, Some("r"), &mut_ref),
+                    local(6, Some("args"), &tuple_ty),
+                    local(7, Some("after"), &unit)
+                ]
+            },
+            "body": [
+                {
+                    "statements": [
+                        assign(
+                            place(5, &mut_ref),
+                            serde_json::json!({"Ref": {"place": item, "kind": "Mut", "ptr_metadata": null}}),
+                        ),
+                        assign(
+                            place(6, &tuple_ty),
+                            serde_json::json!({"Aggregate": ["Tuple", [{"Move": place(5, &mut_ref)}]]}),
+                        ),
+                        assign(
+                            place(2, &usize_ty),
+                            serde_json::json!({"Use": [{"Read": place(3, &usize_ty)}, "No"]}),
+                        )
+                    ],
+                    "kind": "Regular",
+                    "terminator": {"span": span, "kind": {"Call": {
+                        "call": {
+                            "func": {"Regular": {
+                                "kind": {"Trait": [
+                                    {
+                                        "kind": "Unknown",
+                                        "trait_decl_ref": {"skip_binder": {"id": 1}}
+                                    },
+                                    0
+                                ]},
+                                "generics": generics.clone()
+                            }},
+                            "args": [
+                                {"Read": place(4, &env_ty)},
+                                {"Read": place(6, &tuple_ty)}
+                            ]
+                        },
+                        "dest": place(7, &unit),
+                        "target": 1,
+                        "on_unwind": 1
+                    }}}
+                },
+                {
+                    "statements": [assign(
+                        place(0, &usize_ty),
+                        serde_json::json!({"Use": [{"Read": place(2, &usize_ty)}, "No"]}),
+                    )],
+                    "kind": "Regular",
+                    "terminator": {"span": span, "kind": "Return"}
+                }
+            ]
+        }}
+    });
+    let file = serde_json::json!({
+        "charon_version": "0.1.201",
+        "has_errors": false,
+        "translated": {
+            "crate_name": "fixture",
+            "type_decls": [option_enum(0), handle, payload, env],
+            "fun_decls": [caller],
+            "global_decls": [],
+            "trait_decls": [
+                fixture_gctype_trait_decl(),
+                {
+                    "def_id": 1,
+                    "item_meta": fixture_item_meta(ident_path(&["core", "ops", "function", "FnOnce"])),
+                    "methods": [{"skip_binder": {"name": "call_once"}}]
+                }
+            ],
+            "trait_impls": [
+                fixture_gctype_impl_for(1),
+                {
+                    "impl_trait": {
+                        "id": 1,
+                        "generics": {"types": [env_ty, tuple_ty]}
+                    }
+                }
+            ],
+            "assoc_item_names": [
+                {"types": [], "methods": [], "consts": []},
+                {"types": [], "methods": ["call_once"], "consts": []}
+            ]
+        }
+    });
+    let llbc = Llbc::from_slice(file.to_string().as_bytes())
+        .expect("repeated Index Args fixture Llbc parses");
+    let graph = crate::test_support::lower_function(&llbc, "repeated_index_item")
+        .expect("a place that indexes twice with the same local must lower");
+    let ops = graph_ops(&graph);
+    let i_input = graph.block(graph.startblock).inputargs[1].id();
+    let j_input = graph.block(graph.startblock).inputargs[2].id();
+    let call_once_idx = ops
+        .iter()
+        .position(
+            |op| matches!(&op.kind, OpKind::Call { target, .. } if is_call_once_target(target)),
+        )
+        .expect(&format!("Fn-family call_once Call; ops={ops:?}"));
+    assert!(
+        ops.iter().skip(call_once_idx).any(|op| matches!(
+            &op.kind,
+            OpKind::ArrayWrite { index, .. } if index.id() == i_input
+        )),
+        "copy-out writes through the construction-time i; i={i_input} j={j_input} ops={ops:?}"
+    );
+    let first = graph
+        .block(graph.startblock)
+        .exits
+        .first()
+        .expect("the entry block has an exit");
+    let (_, returned) = returned_value_on_path(&graph, first);
+    assert_eq!(
+        returned.id(),
+        j_input,
+        "i read after the call is the reassigned value j, not the captured index; i={i_input} ops={ops:?}"
+    );
+}
+
 fn data_tuple_error_carrier_fixture() -> (Llbc, super::Unstructured) {
     use majit_charon_reader::ullbc::Unstructured;
 

@@ -6056,6 +6056,26 @@ impl<'a> Lowering<'a> {
                     };
                     return Err(LowerError::Unsupported(format!("bb{mir_bb}: {msg}")));
                 }
+                // A whole-local move of a closure Args tuple carries its copy-out
+                // targets to the new local. `fn_family_args_captures` is per local,
+                // not a flow state, so a multi-assigned destination cannot name the
+                // tuple that reaches the call.
+                if let Rvalue::Use(Operand::Copy(src) | Operand::Move(src), _) = &rvalue
+                    && let PlaceKind::Local(src_local) = src.kind
+                    && let Some(captures) = self
+                        .fn_family_args_captures
+                        .get(src_local as usize)
+                        .and_then(Option::as_ref)
+                        .filter(|captures| !captures.is_empty())
+                        .cloned()
+                {
+                    if self.multi_assigned_locals.contains(&dest_local) {
+                        return Err(LowerError::Unsupported(format!(
+                            "bb{mir_bb}: Fn-family Args tuple with captured GC &mut items is moved into multi-assigned local {dest_local}"
+                        )));
+                    }
+                    self.fn_family_args_captures[dest_local] = Some(captures);
+                }
                 let dest_tracks_tuple = self.in_framestate
                     || tyref_is_tuple(&dest_ty, self.llbc)
                     || tyref_ref_to_tuple(&dest_ty, self.llbc)

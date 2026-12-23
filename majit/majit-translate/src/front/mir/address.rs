@@ -2849,7 +2849,8 @@ impl<'a> Lowering<'a> {
                         self.local_var[*l] = Some(v.clone());
                     }
                     let result = self.copy_out_gc_mut_ref_place(mir_bb, cell, root, place);
-                    for (l, prev) in saved {
+                    // `m[i][i]` saves `i` twice; the first save holds the live value.
+                    for (l, prev) in saved.into_iter().rev() {
                         self.local_var[l] = prev;
                     }
                     result?;
