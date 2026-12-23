@@ -2753,6 +2753,8 @@ pub fn is_list_write_barrier(addr: usize) -> bool {
                     || *path == "pyre_object::prepare_list_ref_store"
                     || path.ends_with("::listobject::current_gc_ref")
                     || *path == "pyre_object::current_gc_ref"
+                    || path.ends_with("::gc_hook::try_gc_write_barrier")
+                    || path.ends_with("::gc_hook::try_gc_write_barrier_managed")
             })
             .map(|(_, fnaddr)| *fnaddr)
             .collect()
@@ -5099,12 +5101,6 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_interpreter::module::_io::allocate_buffered_lock",
         "pyre_interpreter::allocate_buffered_lock",
         crate::module::_io::allocate_buffered_lock,
-    );
-    pa1!(
-        &mut entries,
-        "pyre_interpreter::module::_io::acquire_buffered_lock",
-        "pyre_interpreter::acquire_buffered_lock",
-        crate::module::_io::acquire_buffered_lock,
     );
     pa1!(
         &mut entries,

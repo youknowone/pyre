@@ -3392,13 +3392,7 @@ fn identity_trampoline_entry_array_length(
 /// an extraeffect that blanks writes, so `OS_NOT_IN_TRACE` falls through
 /// to these checks.
 pub(crate) fn extra_info_is_rewindable_allocation(info: &majit_ir::EffectInfo) -> bool {
-    if matches!(
-        info.extraeffect,
-        majit_ir::ExtraEffect::ElidableCannotRaise
-            | majit_ir::ExtraEffect::ElidableCanRaise
-            | majit_ir::ExtraEffect::ElidableOrMemoryError
-            | majit_ir::ExtraEffect::LoopInvariant
-    ) {
+    if extra_info_is_elidable(info) {
         return true;
     }
     if info.has_random_effects() || info.check_forces_virtual_or_virtualizable() {
@@ -3412,12 +3406,35 @@ pub(crate) fn extra_info_is_rewindable_allocation(info: &majit_ir::EffectInfo) -
         )
 }
 
+fn extra_info_is_elidable(info: &majit_ir::EffectInfo) -> bool {
+    matches!(
+        info.extraeffect,
+        majit_ir::ExtraEffect::ElidableCannotRaise
+            | majit_ir::ExtraEffect::ElidableCanRaise
+            | majit_ir::ExtraEffect::ElidableOrMemoryError
+            | majit_ir::ExtraEffect::LoopInvariant
+    )
+}
+
+/// Whether running this residual a second time is harmless: it is elidable,
+/// or it only allocates the object it returns.
+///
+/// `graphanalyze.py analyze_external_call` answers `bottom_result()`, so a
+/// known-empty write set also describes an external that changes state
+/// outside the GC heap, such as a lock release. The write set proves an
+/// allocation only for a call that returns a Ref.
+pub(crate) fn residual_is_rewindable(call: &dyn majit_ir::descr::CallDescr) -> bool {
+    let info = call.get_extra_info();
+    extra_info_is_elidable(info)
+        || (call.result_type() == majit_ir::Type::Ref && extra_info_is_rewindable_allocation(info))
+}
+
 /// Whether the residual call behind `descr_index` applies no effect the walk
 /// would have to undo, by the call's own effectinfo.
 ///
 /// The walk's odometer (`fbw_bump_executed_effect`) counts an executed
 /// residual that writes live heap, has random effects, or forces a frame.
-/// [`extra_info_is_rewindable_allocation`] is the static form of that.
+/// [`residual_is_rewindable`] is the static form of that.
 fn residual_call_is_effect_free(descr_index: usize) -> bool {
     residual_call_is_effect_free_in(None, descr_index)
 }
@@ -3432,7 +3449,7 @@ fn residual_call_is_effect_free_in(
     let Some(call) = descr.as_call_descr() else {
         return false;
     };
-    extra_info_is_rewindable_allocation(call.get_extra_info())
+    residual_is_rewindable(call)
 }
 
 /// Whether a residual is identity-elidable for [`DescentSummaryAnalysis`].
@@ -3452,13 +3469,7 @@ fn residual_call_is_elidable(descr_index: usize) -> bool {
     let Some(call) = descr.as_call_descr() else {
         return false;
     };
-    matches!(
-        call.get_extra_info().extraeffect,
-        majit_ir::ExtraEffect::ElidableCannotRaise
-            | majit_ir::ExtraEffect::ElidableCanRaise
-            | majit_ir::ExtraEffect::ElidableOrMemoryError
-            | majit_ir::ExtraEffect::LoopInvariant
-    )
+    extra_info_is_elidable(call.get_extra_info())
 }
 
 /// The arm targets of the `switch/id` whose descr is `descr_index`, in key

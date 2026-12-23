@@ -5629,6 +5629,42 @@ pub(crate) fn is_fresh_object_only_residual_path(path: &str) -> bool {
 static FRESH_OBJECT_ONLY_RESIDUAL_FNADDRS: std::sync::LazyLock<std::collections::HashSet<i64>> =
     std::sync::LazyLock::new(|| fnaddr_set(is_fresh_object_only_residual_path));
 
+static RAW_MALLOC_FNADDRS: std::sync::LazyLock<std::collections::HashSet<i64>> =
+    std::sync::LazyLock::new(|| {
+        fnaddr_set(|path| {
+            let leaf = residual_fnaddr_leaf(path);
+            leaf.starts_with("raw_malloc_varsize") || leaf.starts_with("ll_raw_malloc_fixedsize")
+        })
+    });
+
+static RAW_FREE_FNADDRS: std::sync::LazyLock<std::collections::HashSet<i64>> =
+    std::sync::LazyLock::new(|| {
+        fnaddr_set(|path| matches!(residual_fnaddr_leaf(path), "raw_free" | "ll_raw_free"))
+    });
+
+/// Whether this residual frees a raw buffer that a call recorded at or after
+/// `entry_index` allocated. Running the region again allocates and frees
+/// another buffer.
+fn residual_frees_raw_buffer_allocated_after<Sym: WalkSym>(
+    ctx: &WalkContext<'_, '_, Sym>,
+    func_ptr: i64,
+    allboxes: &[OpRef],
+    entry_index: Option<u32>,
+) -> bool {
+    RAW_FREE_FNADDRS.contains(&func_ptr)
+        && allboxes.get(1).is_some_and(|&buffer| {
+            entry_index.is_none_or(|entry| opref_allocated_after(buffer, entry))
+                && ctx
+                    .trace_ctx
+                    .call_funcbox_of(buffer)
+                    .and_then(|funcbox| ctx.trace_ctx.box_value(funcbox))
+                    .is_some_and(|value| {
+                        matches!(value, majit_ir::Value::Int(addr)
+                            if RAW_MALLOC_FNADDRS.contains(&addr))
+                    })
+        })
+}
+
 /// Recorder `_index` of the outermost helper on `framestack`, if any.
 ///
 /// CALL-entry replay re-runs from that level (`numbered_helper_guard_resume`),
@@ -5736,10 +5772,13 @@ fn residual_skips_heap_writing_odometer<Sym: WalkSym>(
     allboxes: &[OpRef],
     entry_index: Option<u32>,
 ) -> bool {
-    if extra_info_is_rewindable_allocation(call_descr.get_extra_info()) {
+    if residual_is_rewindable(call_descr) {
         return true;
     }
     if FRESH_OBJECT_ONLY_RESIDUAL_FNADDRS.contains(&func_ptr) {
+        return true;
+    }
+    if residual_frees_raw_buffer_allocated_after(ctx, func_ptr, allboxes, entry_index) {
         return true;
     }
     call_descr.result_type() == majit_ir::Type::Void
@@ -5763,8 +5802,9 @@ fn residual_rerun_safe_after_floor<Sym: WalkSym>(
     floor_index: u32,
 ) -> bool {
     let ei = call_descr.get_extra_info();
-    if extra_info_is_rewindable_allocation(ei)
+    if residual_is_rewindable(call_descr)
         || FRESH_OBJECT_ONLY_RESIDUAL_FNADDRS.contains(&func_ptr)
+        || residual_frees_raw_buffer_allocated_after(ctx, func_ptr, allboxes, Some(floor_index))
     {
         return true;
     }
@@ -5961,6 +6001,72 @@ pub(crate) enum AssemblerContinuationEscape {
     SendEx { call_pc: usize, generator: OpRef },
 }
 
+/// Whether this residual would apply the first effect of the numbered helper
+/// chain that a rewind to its CALL cannot undo, at a point the blackhole
+/// could not continue from.
+///
+/// `MIFrame.pc` is already past the call when a later abort runs
+/// `convert_and_run_from_pyjitpl`, so upstream continues after any effect. A
+/// helper body here can still reach an operation the blackhole cannot run (an
+/// `abort/` marker or a funcbox with no address), and then neither
+/// continuing nor running the CALL again is right. Before the first effect
+/// the CALL can still be made as one residual call, which is what
+/// `policy.py look_inside_graph` gets for a graph the JIT cannot handle.
+fn first_effect_is_unresumable<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    call_descr: &dyn majit_ir::descr::CallDescr,
+    func_ptr: i64,
+    allboxes: &[OpRef],
+    op_pc: usize,
+    post_call_pc: usize,
+    pending_result: Option<(char, usize)>,
+) -> bool {
+    let helper = call_descr.get_extra_info().runtime_helper;
+    let commits = (call_descr.result_type() == majit_ir::Type::Void
+        || helper_kind_writes_live_heap(helper))
+        && helper != majit_ir::RuntimeHelperKind::ClearInFlightException
+        && !pyre_interpreter::is_list_write_barrier(func_ptr as usize)
+        && !pyre_interpreter::is_rerunnable_bookkeeping_residual(func_ptr as usize)
+        && !pyre_interpreter::is_rewindable_root_bracket_residual(func_ptr as usize)
+        && !is_rewindable_exc_materialize_residual(func_ptr);
+    if !commits {
+        return false;
+    }
+    let (entry_index, already_applied) = {
+        let session = ctx.session.borrow();
+        if session.helper_chain() != super::HelperChain::Numbered {
+            return false;
+        }
+        let Some(outer) = session
+            .framestack
+            .iter()
+            .rev()
+            .take_while(|frame| frame.is_helper_level())
+            .last()
+        else {
+            return false;
+        };
+        (
+            outer.entry_trace_index,
+            fbw_heap_writing_effect_count() != outer.entry_heap_writing_effects,
+        )
+    };
+    !already_applied
+        && !residual_skips_heap_writing_odometer(
+            ctx,
+            call_descr,
+            func_ptr,
+            allboxes,
+            Some(entry_index),
+        )
+        && !super::resume_snapshot::helper_may_force_resumes_in_frame(
+            ctx,
+            op_pc,
+            post_call_pc,
+            pending_result,
+        )
+}
+
 /// The executor's up-front refusal, decided before anything runs: the
 /// `(reason, funcptr, symbolic)` that makes
 /// [`try_execute_residual_call_via_executor_inner`] return
@@ -6049,6 +6155,16 @@ pub(crate) fn residual_call_refused_up_front<Sym: WalkSym>(
             && forced_inline_callee_retire_is_unresumable(ctx, op_pc)
         {
             Some(("may-force-under-folded-inline-callee", addr, 0))
+        } else if first_effect_is_unresumable(
+            ctx,
+            call_descr,
+            addr,
+            allboxes,
+            op_pc,
+            post_call_pc,
+            pending_result,
+        ) {
+            Some(("effect-before-unlowered-op", addr, 0))
         } else {
             None
         }

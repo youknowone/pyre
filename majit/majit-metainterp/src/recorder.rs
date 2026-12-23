@@ -2629,6 +2629,35 @@ impl Trace {
         Some((descr, obj))
     }
 
+    /// First argument of the value op recorded at box id `raw`, the funcbox
+    /// when that op is a call. Decoded from the byte stream like
+    /// [`Self::getfield_gc_r_at`].
+    pub(crate) fn first_arg_at(&self, raw: u32) -> Option<OpRef> {
+        let Some(trb) = self.trb.as_ref() else {
+            return self.get_op_by_raw_pos(raw).map(|op| op.arg(0).to_opref());
+        };
+        let mut found = None;
+        trb.for_each_encoded_op(|op| {
+            if op.box_index > raw {
+                return false;
+            }
+            if op.opcode.result_type() != Type::Void && op.box_index == raw {
+                found = (op.arity >= 1).then_some(op.args_pos);
+                return false;
+            }
+            true
+        });
+        let tagged =
+            crate::opencoder::TraceRecordBuffer::encoded_arg_at(trb.ops_bytes(), found?, 0);
+        Some(match self.untag_snapshot(tagged) {
+            SnapshotTagged::Box(r, _) => r,
+            SnapshotTagged::Const(v, Type::Ref) => OpRef::ConstPtr(v as u32),
+            SnapshotTagged::Const(v, Type::Int) => OpRef::const_int(v),
+            SnapshotTagged::Const(v, Type::Float) => OpRef::const_float(f64::from_bits(v as u64)),
+            SnapshotTagged::Const(_, Type::Void) => return None,
+        })
+    }
+
     /// Fill `self.ops` from the byte buffer so `&[Op]` readers
     /// (`get_op_by_raw_pos`, tests after `into_recorder`) see the
     /// materialized trace. Re-walks when `slots` has grown since the last
