@@ -464,6 +464,9 @@ impl RecentPureOpTable {
 
     /// `getrecentops` reads the limit when it creates a ring, so a ring made
     /// under another limit is dropped and created again on its next use.
+    /// That loses no operation: the limit is set while an optimizer is being
+    /// initialised, before its run records one. Upstream each run has a new
+    /// `OptPure`, whose rings `getrecentops` creates under the current limit.
     fn set_history_length(&mut self, limit: usize) {
         if self.history_length == limit {
             return;
