@@ -69,7 +69,9 @@ fn node_holds_gc_pointer(node: &serde_json::Value, llbc: &Llbc) -> bool {
         return false;
     };
     let node = node.as_ref();
-    if slice_item_node_is_object_pointer(node, llbc) {
+    if slice_item_node_is_object_pointer(node, llbc)
+        || tyref_decl_names_gcref(&TyRef::Other(node.clone().into()), llbc)
+    {
         return true;
     }
     if let Some(item) = node.get("Array").and_then(|array| array.get(0)) {
@@ -5460,7 +5462,7 @@ impl<'a> Lowering<'a> {
     /// `&[T]` / `Box<[T]>`: the array address and `N`
     /// (`rffi.ptradd` / `item_lltype_for_size`). Missing `N` or item
     /// stride is `None` so the assignment fails loud. The storage behind
-    /// the address is checked by [`Self::check_f1_array_storage`].
+    /// the address is checked by [`Self::note_moving_f1_array_storage`].
     pub(in crate::front::mir) fn leftover_f1_array_unsize_source(
         &mut self,
         mir_bb: usize,
@@ -5485,13 +5487,14 @@ impl<'a> Lowering<'a> {
         Some((ptr, len))
     }
 
-    /// Every array address the finished graph still takes for a leftover F1
-    /// data word is an address of storage the GC does not move. The word is
-    /// an integer, which is no root: a collection in the callee would leave
-    /// it dangling. `rffi.py` `get_nonmovingbuffer_ll` hands out the address
-    /// of a GC object only while it is pinned and kept alive.
-    pub(in crate::front::mir) fn check_f1_array_storage(&self) -> Result<(), LowerError> {
-        let casts = self
+    /// Mark the finished graph [`crate::decline::MOVING_ARRAY_ADDRESS`] when
+    /// it takes the address of storage the GC may move for a leftover F1 data
+    /// word. The word is an integer, which is no root: a collection in the
+    /// callee would leave it dangling. `rffi.py` `get_nonmovingbuffer_ll`
+    /// hands out the address of a GC object only while it is pinned and kept
+    /// alive.
+    pub(in crate::front::mir) fn note_moving_f1_array_storage(&mut self) {
+        let moving = self
             .graph
             .iterblocks()
             .into_iter()
@@ -5500,23 +5503,21 @@ impl<'a> Lowering<'a> {
                 op.result
                     .as_ref()
                     .is_some_and(|result| self.f1_array_addresses.contains(result))
+            })
+            .any(|cast| {
+                let OpKind::Call { args, .. } = &cast.kind else {
+                    return false;
+                };
+                !args
+                    .first()
+                    .and_then(crate::model::LinkArg::as_variable)
+                    .is_some_and(|array| self.word_is_raw_address(array, &mut Vec::new()))
             });
-        for cast in casts {
-            let OpKind::Call { args, .. } = &cast.kind else {
-                continue;
-            };
-            let raw = args
-                .first()
-                .and_then(crate::model::LinkArg::as_variable)
-                .is_some_and(|array| self.word_is_raw_address(array, &mut Vec::new()));
-            if !raw {
-                return Err(LowerError::Unsupported(format!(
-                    "{}: leftover F1 data word is the address of an array the GC may move",
-                    self.graph.name
-                )));
-            }
+        if moving {
+            self.graph
+                .notes
+                .push(crate::decline::MOVING_ARRAY_ADDRESS.to_string());
         }
-        Ok(())
     }
 
     /// Whether `word` is an address on every path that defines it: an
@@ -6818,7 +6819,13 @@ impl<'a> Lowering<'a> {
                     (data, args[1].clone())
                 }
                 _ => {
-                    let fd = self.pair_callee_decl(mir_bb, reg, &name, &pair_lens, true)?;
+                    let pair_is_f1 = arg_tys
+                        .iter()
+                        .flatten()
+                        .chain([&dest_ty])
+                        .any(|ty| self.is_f1_slice_or_option(ty));
+                    let fd =
+                        self.pair_callee_decl(mir_bb, reg, &name, &pair_lens, true, pair_is_f1)?;
                     // A `dont_look_inside` method has no generated pair-return
                     // shim (`MethodReceiver`). A free DLI helper takes the
                     // extra length slot the macros emit; a look-inside
@@ -6831,7 +6838,7 @@ impl<'a> Lowering<'a> {
                             "bb{mir_bb}: residual {name} returns a pair slice"
                         )));
                     }
-                    let slot = self.emit_return_len_slot(mir_bb, fd)?;
+                    let slot = self.emit_return_len_slot(mir_bb, fd);
                     let target_op = self.pair_call_target(
                         mir_bb,
                         reg,
@@ -7997,6 +8004,12 @@ impl<'a> Lowering<'a> {
         })
     }
 
+    /// `&[T]` / `Option<&[T]>` of an address-pair slice.
+    pub(in crate::front::mir) fn is_f1_slice_or_option(&self, ty: &TyRef) -> bool {
+        tyref_is_leftover_f1_slice_value(ty, self.llbc)
+            || tyref_option_payload_is_leftover_f1(ty, self.llbc)
+    }
+
     /// Whether this front lowers `reg` from the data word of a leftover F1
     /// operand of type `ty`: the container iterator of a `&[T]`
     /// ([`Self::is_concrete_iter_constructor`]), and an `Option::ok_or` /
@@ -8013,20 +8026,19 @@ impl<'a> Lowering<'a> {
         })
     }
 
-    /// Refuse a residual call that hands the iterator of a leftover F1
-    /// slice to a formal that is not declared as that iterator. The
+    /// Mark the graph [`crate::decline::ADDRESS_PAIR_WITHOUT_REPR`] when a residual
+    /// call hands the iterator of a leftover F1 slice to a formal that is not
+    /// declared as that iterator. The
     /// adapters of `Iterator` take an unsubstituted `Self`, whose Repr has
     /// no pair (`callparse.py` `getrinputs`). `next` (`rlist.py`
     /// `ll_listnext`) and `enumerate` (`builtin.py` `builtin_enumerate`)
     /// are lowered to iterator operations and are not residual.
-    pub(in crate::front::mir) fn refuse_f1_slice_iter_residual(
-        &self,
-        mir_bb: usize,
-        reg: &RegularCall,
+    pub(in crate::front::mir) fn note_f1_slice_iter_residual(
+        &mut self,
         segments: &[String],
         arg_tys: &[Option<TyRef>],
         formals: &[TyRef],
-    ) -> Result<(), LowerError> {
+    ) {
         let undeclared = arg_tys.iter().enumerate().any(|(index, ty)| {
             ty.as_ref()
                 .is_some_and(|ty| tyref_is_leftover_f1_slice_iter(ty, self.llbc))
@@ -8036,13 +8048,15 @@ impl<'a> Lowering<'a> {
         });
         let lowered = crate::front::iter_next::is_slice_iter_next_segments(segments)
             || crate::front::iter_next::is_slice_iter_enumerate_segments(segments);
-        if !undeclared || lowered {
-            return Ok(());
+        if undeclared && !lowered {
+            self.note_address_pair_without_repr();
         }
-        let name = regular_call_name_path(reg, self.llbc).unwrap_or_default();
-        Err(LowerError::Unsupported(format!(
-            "bb{mir_bb}: pair slice passed to or returned from {name}"
-        )))
+    }
+
+    pub(in crate::front::mir) fn note_address_pair_without_repr(&mut self) {
+        self.graph
+            .notes
+            .push(crate::decline::ADDRESS_PAIR_WITHOUT_REPR.to_string());
     }
 
     /// Which formals of a bodyless generic `fd` are leftover F1 slices once
@@ -8073,15 +8087,15 @@ impl<'a> Lowering<'a> {
     /// The one-word slot a two-word result's length comes back through
     /// (`callparse.py` `getrresult`). The slot is uninitialised memory, so
     /// the callee must write it: its own body does, and a residual entry
-    /// does for the results [`residual_result_stores_ret_len`] names. A
-    /// callee with neither is not callable with a slot.
+    /// does for the results [`residual_result_stores_ret_len`] names. The
+    /// policy does not look inside a caller of a callee with neither.
     ///
     /// [`residual_result_stores_ret_len`]: crate::codewriter::fnaddr_publication::residual_result_stores_ret_len
     pub(in crate::front::mir) fn emit_return_len_slot(
         &mut self,
         mir_bb: usize,
         fd: &FunDecl,
-    ) -> Result<Variable, LowerError> {
+    ) -> Variable {
         let look_inside = crate::front::clause_spec::decl_has_unstructured_body(fd)
             && !fun_decl_is_dont_look_inside(self.llbc, fd, self.dont_look_inside);
         if !look_inside
@@ -8089,29 +8103,32 @@ impl<'a> Lowering<'a> {
                 &crate::ty_shape_of(&fd.signature.output, self.llbc, self.gc_struct_ids),
             )
         {
-            return Err(LowerError::Unsupported(format!(
-                "bb{mir_bb}: no residual entry of {} stores the returned length",
-                fd.item_meta.name_path_str()
-            )));
+            self.note_address_pair_without_repr();
         }
-        Ok(self.emit_path_call(
+        self.emit_path_call(
             mir_bb,
             majit_ir::rvec::SLICE_LEN_SLOT_NEW,
             vec![],
             ValueType::Unsigned,
-        ))
+        )
     }
 
     /// The declaration of a callee that takes or returns pair slices: its
     /// parameters, at the call's type arguments, must be pair slices exactly
     /// where the call passes one, and its result one when `returns_pair`.
+    ///
+    /// A bodyless callee that declares none for an address-pair slice
+    /// (`Option::map` of an `Option<&[usize]>`) has no Repr for the two
+    /// words. `pair_is_f1` marks the caller for the policy instead of
+    /// refusing it.
     pub(in crate::front::mir) fn pair_callee_decl(
-        &self,
+        &mut self,
         mir_bb: usize,
         reg: &RegularCall,
         name: &str,
         pair_lens: &[(usize, Variable)],
         returns_pair: bool,
+        pair_is_f1: bool,
     ) -> Result<&'a FunDecl, LowerError> {
         let mismatch = || {
             LowerError::Unsupported(format!(
@@ -8135,9 +8152,14 @@ impl<'a> Lowering<'a> {
                 self.static_addrs.error_carrier,
             ))
             == returns_pair;
-        if !params_match || !result_matches || abstract_trait_call_target(reg, self.llbc).is_some()
-        {
+        if abstract_trait_call_target(reg, self.llbc).is_some() {
             return Err(mismatch());
+        }
+        if !params_match || !result_matches {
+            if !pair_is_f1 || crate::front::clause_spec::decl_has_unstructured_body(fd) {
+                return Err(mismatch());
+            }
+            self.note_address_pair_without_repr();
         }
         Ok(fd)
     }

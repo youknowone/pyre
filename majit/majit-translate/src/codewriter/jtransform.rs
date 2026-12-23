@@ -24156,7 +24156,8 @@ fn split_nullable_rstr_ll_str_in_block(graph: &mut crate::model::FunctionGraph, 
     graph.set_branch(bid, nz, join, true_args, false_block, false_args);
 }
 
-/// Whether an incoming link of the inputarg `var` passes an rstr `STR`.
+/// Whether an incoming link of the inputarg `var` passes an rstr `STR`,
+/// directly or through another join.
 /// A join of that word with a rust-heap `String` header has no single
 /// conversion after it (`rtyper.py` `insert_link_conversions` converts
 /// each link).
@@ -24164,7 +24165,19 @@ fn phi_joins_rstr_str(
     graph: &crate::model::FunctionGraph,
     var: &crate::flowspace::model::Variable,
 ) -> bool {
+    phi_joins_rstr_str_visited(graph, var, &mut Vec::new())
+}
+
+fn phi_joins_rstr_str_visited(
+    graph: &crate::model::FunctionGraph,
+    var: &crate::flowspace::model::Variable,
+    visited: &mut Vec<u64>,
+) -> bool {
     use crate::model::LinkArg;
+    if visited.contains(&var.id()) {
+        return false;
+    }
+    visited.push(var.id());
     let Some((owner, pos)) = graph.blocks.iter().find_map(|block| {
         let pos = block.inputargs.iter().position(|a| a.id() == var.id())?;
         Some((block.id, pos))
@@ -24177,7 +24190,9 @@ fn phi_joins_rstr_str(
         .flat_map(|block| &block.exits)
         .filter(|link| link.target == owner)
         .any(|link| match link.args.get(pos) {
-            Some(LinkArg::Value(v)) => v.id() != var.id() && operand_is_rstr_str(graph, v),
+            Some(LinkArg::Value(v)) => {
+                operand_is_rstr_str(graph, v) || phi_joins_rstr_str_visited(graph, v, visited)
+            }
             Some(LinkArg::Const(c)) => {
                 matches!(c.value, crate::flowspace::model::ConstValue::ByteStr(_))
             }
@@ -33948,6 +33963,38 @@ mod tests {
                 accepted
             );
         }
+    }
+
+    /// The `Ptr(STR)` word reaches the outer join through an inner one.
+    #[test]
+    fn a_nested_join_of_string_and_str_is_not_a_concat_operand() {
+        let string = || OpKind::Input {
+            name: "got".into(),
+            ty: ValueType::Ref(Some("String".into())),
+            class_root: Some("String".into()),
+            param: None,
+        };
+        let constant = OpKind::Call {
+            target: CallTarget::function_path(["__str_const", ")"]),
+            args: crate::model::call_args(Vec::<crate::flowspace::model::Variable>::new()),
+            result_ty: ValueType::Str,
+        };
+        let mut graph = FunctionGraph::new("nested_join_add");
+        let start = graph.startblock;
+        let str_block = graph.create_block();
+        let outer_block = graph.create_block();
+        let native = graph.push_op_var(start, string(), true).unwrap();
+        let rstr = graph.push_op_var(str_block, constant, true).unwrap();
+        let outer_native = graph.push_op_var(outer_block, string(), true).unwrap();
+        let (inner, inner_args) = graph.create_block_with_arg_vars(1);
+        let (outer, outer_args) = graph.create_block_with_arg_vars(1);
+        graph.set_goto(start, inner, vec![native]);
+        graph.set_goto(str_block, inner, vec![rstr]);
+        graph.set_goto(inner, outer, vec![inner_args[0].clone()]);
+        graph.set_goto(outer_block, outer, vec![outer_native]);
+        graph.set_return(outer, Some(outer_args[0].clone()));
+        let config = GraphTransformConfig::default();
+        assert!(!Transformer::new(&config).operand_can_concat_as_rstr(&graph, &outer_args[0]));
     }
 
     /// `rstr.py AbstractStringRepr.ll_str`: `str` of a `Ptr(STR)` is
