@@ -21190,6 +21190,8 @@ mod tests {
             let i0 = OpRef::input_arg_int(0);
             let c2 = ctx.const_int(2);
             ctx.record_op(OpCode::IntAdd, &[i0, c2]);
+            ctx.record_guard(OpCode::GuardFutureCondition, &[]);
+            ctx.capture_snapshot_for_last_guard(&[i0], 0, 0);
         }
         let n_bridge_inputs = 1u32;
         let bridge_inputarg_base = driver
@@ -21335,6 +21337,8 @@ mod tests {
             let i0 = OpRef::input_arg_int(0); // bridge input from start_retrace
             let c2 = ctx.const_int(2);
             ctx.record_op(OpCode::IntAdd, &[i0, c2]);
+            ctx.record_guard(OpCode::GuardFutureCondition, &[]);
+            ctx.capture_snapshot_for_last_guard(&[i0], 0, 0);
         }
         let finish_boxes =
             jump_boxes_from_recorder(&mut driver.attempt_mut().meta, &[OpRef::input_arg_int(0)]);
@@ -21445,6 +21449,8 @@ mod tests {
             let i0 = OpRef::input_arg_int(0);
             let c2 = ctx.const_int(2);
             ctx.record_op(OpCode::IntAdd, &[i0, c2]);
+            ctx.record_guard(OpCode::GuardFutureCondition, &[]);
+            ctx.capture_snapshot_for_last_guard(&[i0], 0, 0);
         }
         let finish_boxes =
             jump_boxes_from_recorder(&mut driver.attempt_mut().meta, &[OpRef::input_arg_int(0)]);
@@ -25711,6 +25717,8 @@ mod cross_loop_cut_close_tests {
             ctx.close_greens = Some(inner_greens());
             ctx.close_jump_into_key = Some(target);
             ctx.close_jump_boxes = Some(vec![(OpRef::input_arg_int(0), Type::Int)]);
+            ctx.record_guard(OpCode::GuardFutureCondition, &[]);
+            ctx.capture_snapshot_for_last_guard(&[OpRef::input_arg_int(0)], 0, 0);
             TraceAction::CloseLoop
         });
     }
@@ -25791,6 +25799,8 @@ mod cross_loop_cut_close_tests {
             ctx.close_green_pc = close_pc;
             ctx.close_jump_into_key = Some(target);
             ctx.close_jump_boxes = Some(vec![(OpRef::input_arg_int(0), Type::Int)]);
+            ctx.record_guard(OpCode::GuardFutureCondition, &[]);
+            ctx.capture_snapshot_for_last_guard(&[OpRef::input_arg_int(0)], 0, 0);
             TraceAction::CloseLoop
         });
         observed

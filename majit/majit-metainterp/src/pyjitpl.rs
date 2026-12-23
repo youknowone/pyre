@@ -37902,6 +37902,7 @@ mod tests {
                 1,
                 &arena,
             ),
+            mk_op(OpCode::GuardFutureCondition, &[], OpRef::NONE.raw(), &arena),
             mk_op_with_descr(
                 OpCode::Jump,
                 &[OpRef::input_arg_int(0)],
