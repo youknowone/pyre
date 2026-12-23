@@ -18494,7 +18494,7 @@ pub(in crate::front::mir) enum GcMutRefArg {
     /// the call.
     Place {
         place: Place,
-        locals: Vec<(usize, LocalValue)>,
+        locals: Vec<CapturedLocal>,
     },
     /// Projected tuple field that already stores a `MutRef` cell
     /// (`rpython/rtyper/rtuple.py` `TupleRepr.getitem_internal`).
@@ -18514,7 +18514,7 @@ pub(in crate::front::mir) enum GcMutRefCopy {
         cell: Variable,
         root: String,
         place: Place,
-        locals: Vec<(usize, LocalValue)>,
+        locals: Vec<CapturedLocal>,
     },
 }
 
@@ -18556,7 +18556,7 @@ pub(in crate::front::mir) enum FnFamilyArgsCopyTarget {
     /// the Variables its root and `Index` offset locals held when the tuple was built.
     Place {
         place: Place,
-        locals: Vec<(usize, LocalValue)>,
+        locals: Vec<CapturedLocal>,
     },
 }
 

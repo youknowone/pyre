@@ -5735,14 +5735,29 @@ impl<'a> Lowering<'a> {
             &dest.ty,
             GcArrayItemPtrProducer::Rvalue(&rvalue),
         )?;
-        // The borrowed place is resolved with the locals' values before this
-        // assignment (`r = &mut (*r).next`).
-        if let PlaceKind::Local(local) = dest.kind
-            && self.gc_mut_ref_locals.contains(local as usize)
-        {
-            let referent = self.borrow_referent_of_rvalue(local as usize, &rvalue);
-            self.record_borrow_referent(local as usize, referent);
+        // `r = &mut (*r).next` resolves the borrowed place with the word `r`
+        // held before the assignment, and reads that word as what it was
+        // (`flowcontext.py` `STORE_FAST` replaces the local last).
+        let borrowed = match dest.kind {
+            PlaceKind::Local(local) if self.gc_mut_ref_locals.contains(local as usize) => {
+                let local = local as usize;
+                Some((local, self.borrow_referent_of_rvalue(local, &rvalue)))
+            }
+            _ => None,
+        };
+        self.lower_assign_value(mir_bb, dest, rvalue)?;
+        if let Some((local, referent)) = borrowed {
+            self.record_borrow_referent(local, referent);
         }
+        Ok(())
+    }
+
+    fn lower_assign_value(
+        &mut self,
+        mir_bb: usize,
+        dest: Place,
+        rvalue: Rvalue,
+    ) -> Result<(), LowerError> {
         // The destination place's post-projection type is the rvalue's
         // result type (for both a `Local` slot and a `place.field`
         // write).  `build_rvalue` reads it to pick a cast's result bank.

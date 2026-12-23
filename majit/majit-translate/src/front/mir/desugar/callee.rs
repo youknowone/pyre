@@ -9276,7 +9276,7 @@ pub(in crate::front::mir) enum MemSlot {
     /// locals held at the borrow ([`BorrowReferent::Place`]).
     CapturedPlace {
         place: Place,
-        locals: Vec<(usize, LocalValue)>,
+        locals: Vec<CapturedLocal>,
     },
     /// The pointer word itself is a `MutRef` cell with this class root.
     Cell {

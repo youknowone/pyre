@@ -31192,7 +31192,7 @@ fn gc_mut_ref_borrow_referent_fixture_of(handle_path: &[&str]) -> Llbc {
     let payload = struct_decl(
         2,
         ident_path(&["fixture", "Payload"]),
-        serde_json::json!([]),
+        serde_json::json!([{"name": "next", "ty": adt_node(1), "attr_info": null}]),
         false,
     );
     let env = struct_decl(3, ident_path(&["fixture", "Env"]), i64_field(), false);
@@ -32025,6 +32025,58 @@ fn gc_mut_ref_borrow_referent_fixture_of(handle_path: &[&str]) -> Llbc {
             local(12, Some("x"), &mut_ref),
             local(13, Some("y"), &mut_ref),
         ]);
+    // `(*(*c).0).next` through the cell parameter `c`.
+    let next_of_c = {
+        let handle = serde_json::json!({
+            "kind": {"Projection": [place(4, &mut_ref), "Deref"]},
+            "ty": handle_ty
+        });
+        let payload = serde_json::json!({
+            "kind": {"Projection": [handle, {"Field": [null, 0]}]},
+            "ty": raw_ty
+        });
+        serde_json::json!({
+            "kind": {"Projection": [
+                {"kind": {"Projection": [payload, "Deref"]}, "ty": adt_node(2)},
+                {"Field": [null, 0]}
+            ]},
+            "ty": handle_ty
+        })
+    };
+    let next_through_cell = |def_id: u64, name: &str, blocks: Vec<serde_json::Value>| {
+        let mut decl = mk_fn(def_id, name, blocks);
+        decl["signature"]["inputs"][3] = mut_ref.clone();
+        decl["body"]["Unstructured"]["locals"]["locals"][4] = local(4, Some("c"), &mut_ref);
+        decl
+    };
+    // `c = &mut (*(*c).0).next; consume(c)`.
+    let cell_advanced = next_through_cell(
+        45,
+        "cell_advanced_to_its_next",
+        vec![
+            block(
+                vec![exclusive(place(4, &mut_ref), next_of_c.clone())],
+                call(
+                    serde_json::json!({"Fun": 5}),
+                    serde_json::json!([{"Move": place(4, &mut_ref)}]),
+                    1,
+                ),
+            ),
+            return_a.clone(),
+        ],
+    );
+    // `r = &mut (*(*c).0).next; c = &mut a; consume(r)`.
+    let cell_replaced = next_through_cell(
+        46,
+        "cell_replaced_after_the_borrow",
+        vec![
+            block(
+                vec![borrow(next_of_c), exclusive(place(4, &mut_ref), a.clone())],
+                consume_r(1),
+            ),
+            return_a.clone(),
+        ],
+    );
     let merged_read = merged_then(
         17,
         "merged_read",
@@ -32144,7 +32196,9 @@ fn gc_mut_ref_borrow_referent_fixture_of(handle_path: &[&str]) -> Llbc {
                 consume_handle_opaque,
                 cell_or_plain_read,
                 merged_sides,
-                merged_cells_reborrow_store
+                merged_cells_reborrow_store,
+                cell_advanced,
+                cell_replaced
             ],
             "global_decls": [],
             "trait_decls": [
@@ -32891,6 +32945,72 @@ fn read_through_merged_cells_loads_the_value() {
                 graph.blocks.iter().any(|block| block.id != graph.startblock
                     && block.inputargs.iter().any(|input| input.id() == cell.id())),
                 "{name} (framestate {framestate}) reads one arm's cell; ops={ops:?}"
+            );
+        }
+    }
+}
+
+/// A place borrowed through the cell `c` is read from and written back to the
+/// object in `c.value`, also once `c` itself borrows something else.
+#[test]
+fn borrow_through_a_cell_that_is_reassigned_reads_the_cell_value() {
+    let llbc = gc_mut_ref_borrow_referent_fixture();
+    for name in [
+        "cell_advanced_to_its_next",
+        "cell_replaced_after_the_borrow",
+    ] {
+        for (mode, graph) in [
+            ("public", crate::test_support::lower_function(&llbc, name)),
+            ("framestate", lower_fixture_in_one_mode(&llbc, name, true)),
+        ] {
+            let graph = graph.expect("the borrowed place is known");
+            let ops = graph_ops(&graph);
+            let cell = graph.block(graph.startblock).inputargs[3].id();
+            // `next` is reached from a `value` read of `c`, with the one-word
+            // handle and its field read in between.
+            let reached_from_the_cell = |base: &Variable| {
+                let mut current = single_source(&graph, base);
+                for _ in 0..8 {
+                    let Some((base, field)) = ops.iter().find_map(|op| match &op.kind {
+                        OpKind::FieldRead { base, field, .. }
+                            if op.result.as_ref().map(Variable::id) == Some(current.id()) =>
+                        {
+                            Some((base, field))
+                        }
+                        _ => None,
+                    }) else {
+                        return false;
+                    };
+                    let source = single_source(&graph, base);
+                    if source.id() == cell {
+                        return field.name == "value";
+                    }
+                    current = source;
+                }
+                false
+            };
+            let (mut reads, mut writes) = (0, 0);
+            for op in &ops {
+                let base = match &op.kind {
+                    OpKind::FieldRead { base, field, .. } if field.name == "next" => {
+                        reads += 1;
+                        base
+                    }
+                    OpKind::FieldWrite { base, field, .. } if field.name == "next" => {
+                        writes += 1;
+                        base
+                    }
+                    _ => continue,
+                };
+                assert!(
+                    reached_from_the_cell(base),
+                    "{name} ({mode}): {:?} is not reached through the cell value; ops={ops:?}",
+                    op.kind
+                );
+            }
+            assert!(
+                reads >= 1 && writes == 1,
+                "{name} ({mode}): reads={reads} writes={writes} ops={ops:?}"
             );
         }
     }

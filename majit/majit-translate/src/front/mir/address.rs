@@ -2470,17 +2470,17 @@ impl<'a> Lowering<'a> {
         if self.mut_ref_cell_root(&place.ty).is_none() {
             return BorrowReferent::SelfWord;
         }
-        let mut locals: Vec<(usize, LocalValue)> = Vec::new();
+        let mut locals: Vec<CapturedLocal> = Vec::new();
         for local in place_read_locals(&place) {
             if !self.borrow_captures_local(&place, local)
-                || locals.iter().any(|(captured, _)| *captured == local)
+                || locals.iter().any(|captured| captured.local == local)
             {
                 continue;
             }
-            let Some(value) = self.local_var.get(local).cloned().flatten() else {
+            let Some(captured) = self.captured_local(local) else {
                 return BorrowReferent::Conflict;
             };
-            locals.push((local, value));
+            locals.push(captured);
         }
         BorrowReferent::Place { place, locals }
     }
@@ -2739,23 +2739,31 @@ impl<'a> Lowering<'a> {
     pub(in crate::front::mir) fn capture_place_locals(
         &self,
         place: &Place,
-        at_borrow: &[(usize, LocalValue)],
-    ) -> Vec<(usize, LocalValue)> {
-        let mut captured: Vec<(usize, LocalValue)> = Vec::new();
+        at_borrow: &[CapturedLocal],
+    ) -> Vec<CapturedLocal> {
+        let mut captured: Vec<CapturedLocal> = Vec::new();
         for local in place_read_locals(place) {
-            if captured.iter().any(|(seen, _)| *seen == local) {
+            if captured.iter().any(|seen| seen.local == local) {
                 continue;
             }
-            let value = at_borrow
-                .iter()
-                .find(|(borrowed, _)| *borrowed == local)
-                .map(|(_, value)| value.clone())
-                .or_else(|| self.local_var.get(local).cloned().flatten());
-            if let Some(value) = value {
-                captured.push((local, value));
-            }
+            captured.extend(
+                at_borrow
+                    .iter()
+                    .find(|borrowed| borrowed.local == local)
+                    .cloned()
+                    .or_else(|| self.captured_local(local)),
+            );
         }
         captured
+    }
+
+    /// `local` as it is here.
+    fn captured_local(&self, local: usize) -> Option<CapturedLocal> {
+        Some(CapturedLocal {
+            local,
+            value: self.local_var.get(local).cloned().flatten()?,
+            is_cell: self.gc_mut_ref_cell_root(local).is_some(),
+        })
     }
 
     /// Run `f` with `locals` bound to the values captured at a borrow
@@ -2764,7 +2772,7 @@ impl<'a> Lowering<'a> {
     pub(in crate::front::mir) fn with_captured_locals<T>(
         &mut self,
         mir_bb: usize,
-        locals: &[(usize, LocalValue)],
+        locals: &[CapturedLocal],
         f: impl FnOnce(&mut Self) -> Result<T, LowerError>,
     ) -> Result<T, LowerError> {
         if locals.is_empty() {
@@ -2773,15 +2781,34 @@ impl<'a> Lowering<'a> {
         self.captured_borrow_locals_used = true;
         let mut live: Vec<(usize, &LocalValue, Option<LocalValue>)> =
             Vec::with_capacity(locals.len());
-        for (local, captured) in locals {
+        let mut live_referents = Vec::new();
+        for CapturedLocal {
+            local,
+            value: captured,
+            is_cell,
+        } in locals
+        {
             // `m[i][i]` names `i` twice.
             if live.iter().any(|(seen, _, _)| seen == local) {
                 continue;
+            }
+            // The word is read the way it was at the borrow
+            // (`rptr.py` `PtrRepr`: the repr belongs to the value).
+            if self.gc_mut_ref_cell_root(*local).is_some() != *is_cell {
+                let at_borrow = if *is_cell {
+                    BorrowReferent::Cell
+                } else {
+                    BorrowReferent::Conflict
+                };
+                live_referents.push((*local, self.borrow_referents[*local].replace(at_borrow)));
             }
             let value = self.local_var[*local].replace(captured.clone());
             live.push((*local, captured, value));
         }
         let result = f(self);
+        for (local, referent) in live_referents {
+            self.borrow_referents[local] = referent;
+        }
         let mut lost = None;
         for (local, captured, value) in live {
             let unchanged = self.local_var[local]
@@ -3186,7 +3213,7 @@ impl<'a> Lowering<'a> {
                         place: place.clone(),
                         locals: locals
                             .iter()
-                            .filter(|(local, _)| self.borrow_captures_local(place, *local))
+                            .filter(|captured| self.borrow_captures_local(place, captured.local))
                             .cloned()
                             .collect(),
                     };

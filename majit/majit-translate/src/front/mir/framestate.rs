@@ -49,11 +49,21 @@ pub(in crate::front::mir) enum BorrowReferent {
     /// A whole local has none: a store rebinds it.
     Place {
         place: Place,
-        locals: Vec<(usize, LocalValue)>,
+        locals: Vec<CapturedLocal>,
     },
     /// Predecessors borrow different places. A read of the word is still
     /// right; a store has no one place to go to.
     Conflict,
+}
+
+/// A local of a borrowed place as it was at the borrow.
+#[derive(Clone)]
+pub(in crate::front::mir) struct CapturedLocal {
+    pub(in crate::front::mir) local: usize,
+    pub(in crate::front::mir) value: LocalValue,
+    /// `value` is a `MutRef` cell. The local may borrow something else by the
+    /// time the place is resolved.
+    pub(in crate::front::mir) is_cell: bool,
 }
 
 impl BorrowReferent {
@@ -90,16 +100,15 @@ impl BorrowReferent {
 /// The same place, whose reassigned locals held the same values.
 pub(in crate::front::mir) fn same_captured_place(
     place: &Place,
-    locals: &[(usize, LocalValue)],
+    locals: &[CapturedLocal],
     other_place: &Place,
-    other_locals: &[(usize, LocalValue)],
+    other_locals: &[CapturedLocal],
 ) -> bool {
     places_alias(place, other_place)
         && locals.len() == other_locals.len()
-        && locals
-            .iter()
-            .zip(other_locals)
-            .all(|((l, v), (ol, ov))| l == ol && v.same_words(ov))
+        && locals.iter().zip(other_locals).all(|(a, b)| {
+            a.local == b.local && a.is_cell == b.is_cell && a.value.same_words(&b.value)
+        })
 }
 
 /// Packed Repr of one bound slot (`InteriorPtrRepr` on the Variable,

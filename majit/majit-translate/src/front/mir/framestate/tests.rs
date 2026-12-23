@@ -488,7 +488,11 @@ fn borrow_of(
     Some(super::BorrowReferent::Place {
         place: serde_json::from_value(place).unwrap(),
         locals: captured
-            .map(|var| (local as usize, super::LocalValue::One(var.clone())))
+            .map(|var| super::CapturedLocal {
+                local: local as usize,
+                value: super::LocalValue::One(var.clone()),
+                is_cell: false,
+            })
             .into_iter()
             .collect(),
     })
@@ -541,7 +545,11 @@ fn borrow_referent_union_keeps_equal_places_and_marks_unequal_ones() {
         };
         Some(super::BorrowReferent::Place {
             place,
-            locals: vec![(1, super::LocalValue::FieldInterior(p.clone(), repr))],
+            locals: vec![super::CapturedLocal {
+                local: 1,
+                value: super::LocalValue::FieldInterior(p.clone(), repr),
+                is_cell: false,
+            }],
         })
     };
     assert_eq!(
