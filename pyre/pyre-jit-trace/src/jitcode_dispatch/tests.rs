@@ -27600,6 +27600,28 @@ fn extra_info_rewindable_allocation_absent_raw_write_set_is_not_empty() {
 }
 
 #[test]
+fn residual_is_rewindable_needs_a_ref_result_for_an_empty_write_set() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    use super::inline_call::residual_is_rewindable;
+    // `graphanalyze.py analyze_external_call` answers `bottom_result()`, so a
+    // lock acquire (Int) or release (Void) carries the same empty write set as
+    // a constructor (Ref). Only the constructor may run a second time.
+    let can_raise = majit_ir::ExtraEffect::CanRaise;
+    for (result, rewindable) in [(Type::Ref, true), (Type::Int, false), (Type::Void, false)] {
+        let descr = make_call_descr(6, vec![], result, can_raise);
+        assert_eq!(
+            residual_is_rewindable(descr.as_call_descr().unwrap()),
+            rewindable,
+            "{result:?}",
+        );
+    }
+    // An elidable call is rewindable whatever it returns.
+    let elidable = majit_ir::ExtraEffect::ElidableCanRaise;
+    let descr = make_call_descr(6, vec![], Type::Int, elidable);
+    assert!(residual_is_rewindable(descr.as_call_descr().unwrap()));
+}
+
+#[test]
 fn rewindable_exc_materialize_paths_match_the_published_leaves() {
     let _test_gil = crate::TestGilGuard::acquire();
     use super::residual_call::is_rewindable_exc_materialize_path;
