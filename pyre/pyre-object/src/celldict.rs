@@ -636,7 +636,7 @@ fn module_dict_entries_get_iff(entries: &ModuleDictEntries, key: &Wtf8) -> bool 
 
 #[majit_macros::look_inside_iff(module_dict_entries_get_iff)]
 pub fn module_dict_entries_get(entries: &ModuleDictEntries, key: &Wtf8) -> Option<PyObjectRef> {
-    entries.get(&Wtf8Chars(key)).copied()
+    entries.get_value(&Wtf8Chars(key))
 }
 
 /// `celldict.py _getdictvalue_no_unwrapping_pure` over the interned key.
@@ -1694,24 +1694,15 @@ impl crate::dictmultiobject::DictStrategy for ModuleDictStrategy {
     /// trait surface stays strategy-agnostic.
     fn get_empty_storage(&self) -> crate::gc_hook::GCREF {
         // `celldict.py get_empty_storage`: `self.erase({})` is a nursery
-        // `dicttable`. `ll_newdict`: malloc + field stores.
-        let tid = module_dict_storage_gc_type_id();
-        let raw = crate::gc_hook::try_gc_alloc_young_nonmoving_no_collect_raw(
-            tid,
+        // `dicttable`. `rordereddict.py ll_newdict` /
+        // `jtransform.py rewrite_op_malloc`.
+        crate::lltype::malloc_young_nonmoving_storage!(
+            module_dict_storage_gc_type_id(),
             MODULE_DICT_STORAGE_SIZE,
-        );
-        let d = if raw.is_null() {
-            crate::gc_storage::malloc_raw_zeroed_unless_gc_failed_bytes(
-                MODULE_DICT_STORAGE_SIZE,
-                MODULE_DICT_STORAGE_ALIGN,
-            ) as *mut ModuleDictStorage
-        } else {
-            raw as *mut ModuleDictStorage
-        };
-        unsafe {
-            crate::rordereddict::rdict_ll_newdict_in_place(d);
-        }
-        d as crate::gc_hook::GCREF
+            MODULE_DICT_STORAGE_ALIGN,
+            ModuleDictStorage,
+            d => crate::rordereddict::rdict_ll_newdict_fields!(d),
+        ) as crate::gc_hook::GCREF
     }
 
     /// `celldict.py getitem` — str fast path, else

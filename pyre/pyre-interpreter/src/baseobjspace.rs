@@ -22608,7 +22608,7 @@ pub(crate) fn set_iter_descr_next(obj: PyObjectRef) -> PyResult {
         }
         // `w_set_next_slot` / `w_set_key_at` take the set stripe. Contention
         // parks in `before_external_block`. An unwrapped key then reaches
-        // `object_key_for` → `try_hash_w`, which runs `__hash__`.
+        // `object_key_for` → `RDict::ll_keyhash_custom`, which runs `__hash__`.
         // `IteratorImplementation.next` stores `index` and the resume slot
         // on the iterator reloaded after those calls.
         let _roots = pyre_object::gc_roots::push_roots();
@@ -22633,7 +22633,7 @@ pub(crate) fn set_iter_descr_next(obj: PyObjectRef) -> PyResult {
         }
         // Pin the yielded key, then read the iterator back: `pin_roots`
         // normalizes, and that query is a safepoint when another mutator
-        // exists. `try_hash_w` inside `w_set_key_at` has the same window.
+        // exists. `ll_keyhash_custom` inside `w_set_key_at` has the same window.
         let key_slot = pyre_object::gc_roots::pin_roots(&[key]);
         let obj = pyre_object::gc_roots::shadow_stack_get(base);
         pyre_object::w_set_iter_set_index(obj, index + 1);

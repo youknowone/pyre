@@ -65261,6 +65261,111 @@ mod tests {
         );
     }
 
+    /// FLAG_STORE `ll_dict_lookup_store_trampoline` carries
+    /// `ordereddict.lookup(d, key, hash, 1)`, so the residual is
+    /// `OS_DICT_LOOKUP` with the entries field and entry-array extra descrs.
+    #[test]
+    fn store_lookup_trampoline_residual_is_dict_lookup_with_two_extradescrs() {
+        use crate::call::CallControl;
+        use crate::front::StructFieldRegistry;
+        use crate::parse::CallPath;
+        use crate::translator::rtyper::lltypesystem::lltype::{
+            LowLevelType, Ptr, PtrTarget, Struct,
+        };
+
+        let entry = "pyre_object::rordereddict_entries::Entry<i64,*mut PyObject>";
+        let owner = "pyre_object::rordereddict::RDict<i64,*mut PyObject,IntKeyHash>";
+        let mut fields = StructFieldRegistry::default();
+        fields.fields.insert(
+            entry.to_string(),
+            vec![
+                ("key".to_string(), "i64".to_string()),
+                ("f_valid".to_string(), "bool".to_string()),
+                ("value".to_string(), "*mut PyObject".to_string()),
+                ("f_hash".to_string(), "u64".to_string()),
+            ],
+        );
+        fields.fields.insert(
+            owner.to_string(),
+            vec![
+                ("indexes".to_string(), "*mut TypedItemsBlock".to_string()),
+                ("entries".to_string(), "*mut GcEntries".to_string()),
+            ],
+        );
+        let mut names = std::collections::HashSet::new();
+        names.insert(entry.to_string());
+        names.insert(owner.to_string());
+
+        let mut cc = CallControl::new();
+        cc.set_known_struct_names(names);
+        cc.set_struct_fields(fields);
+        let path = CallPath::from_segments(["ll_dict_lookup_store_trampoline"]);
+        cc.mark_oopspec(
+            path.clone(),
+            "ordereddict.lookup(d, key, hash, 1)".to_string(),
+        );
+        cc.mark_oopspec_argnames(
+            path,
+            vec![
+                "d".to_string(),
+                "key".to_string(),
+                "hash".to_string(),
+                "flag".to_string(),
+            ],
+        );
+
+        let mut graph = FunctionGraph::new("store_lookup_site");
+        let d = graph.alloc_value_var_with_type(ConcreteType::GcRef);
+        let key = graph.alloc_value_var_with_type(ConcreteType::Signed);
+        let hash = graph.alloc_value_var_with_type(ConcreteType::Signed);
+        let flag = graph.alloc_value_var_with_type(ConcreteType::Signed);
+        let result = graph.alloc_value_var_with_type(ConcreteType::Signed);
+        d.set_concretetype(Some(LowLevelType::Ptr(Box::new(Ptr {
+            TO: PtrTarget::Struct(Struct::new(owner, vec![])),
+        }))));
+        let startblock = graph.startblock;
+        graph.push_op_var(
+            startblock,
+            OpKind::Call {
+                target: CallTarget::function_path(["ll_dict_lookup_store_trampoline"]),
+                args: crate::model::call_args(vec![d, key, hash, flag]),
+                result_ty: ValueType::Int,
+            },
+            false,
+        );
+        graph
+            .block_mut(startblock)
+            .operations
+            .last_mut()
+            .unwrap()
+            .result = Some(result);
+
+        let config = GraphTransformConfig::default();
+        let transformed = Transformer::new(&config)
+            .with_callcontrol(&mut cc)
+            .transform(&graph);
+        let ops = &transformed.graph.block(startblock).operations;
+        let descriptor = ops
+            .iter()
+            .find_map(|op| match &op.kind {
+                OpKind::CallResidual { descriptor, .. } => Some(descriptor),
+                _ => None,
+            })
+            .expect("store lookup trampoline must residualize as a call");
+        assert_eq!(descriptor.extra_info.oopspecindex, OopSpecIndex::DictLookup);
+        let extras = descriptor
+            .extra_info
+            .extradescrs
+            .as_ref()
+            .expect("OS_DICT_LOOKUP carries two extra descrs");
+        assert_eq!(
+            extras.len(),
+            2,
+            "entries field + entry array, got {extras:?}"
+        );
+        assert_eq!(descriptor.extra_info.extraeffect, ExtraEffect::CanRaise);
+    }
+
     /// `rlist.py` `ll_extend_with_str_slice_startonly` is residual because
     /// it contains a loop. Leftover `OpKind::ExtendWithCharp` residual-calls
     /// the compiled CHAR helper, which can raise MemoryError.

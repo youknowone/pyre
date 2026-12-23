@@ -20001,28 +20001,158 @@ fn minted_size_collector_tid(owner: &str, vtable: u64, fallback: u32) -> u32 {
 /// (`descr.py` one SizeDescr per STRUCT); leave it. A zero or unresolved
 /// tid is the structural placeholder and takes the minted id.
 fn bind_minted_size_descr(cache_key: u64, owner: &str, vtable: u64) {
-    let Some(tid) = crate::minted_exception_classes::minted_exception_collector_tid(owner, vtable)
-    else {
+    let Some(sd) = interned_simple_size_descr(cache_key) else {
         return;
     };
-    if cache_key == 0 {
+    if let Some(tid) =
+        crate::minted_exception_classes::minted_exception_collector_tid(owner, vtable)
+    {
+        stamp_size_descr_collector_tid(&sd, cache_key, tid);
         return;
+    }
+    bind_dict_storage_size_descr(&sd, cache_key, owner);
+}
+
+/// `gc.py` `GcLLDescr_framework.init_size_descr` stamps `descr.tid` from
+/// `TypeLayoutBuilder.get_type_id(STRUCT)`. Each dict-storage STRUCT's
+/// SizeDescr must carry the cell tid `register_traced_storage_box`
+/// published. Assembler `OpKind::New` packs `BhSizeSpec.owner` empty;
+/// STRUCT identity is `BhSizeSpec.type_id` and the field-name prefix.
+/// Row `owner` is that STRUCT spelling. Distinct RDict specializations
+/// keep distinct rows. Interpreter birth is
+/// `try_gc_alloc_young_nonmoving_no_collect_raw` for the six RDict
+/// storages (`malloc_young_nonmoving_storage!`) and
+/// `gc_alloc_nursery_storage_box` for kwargs.
+struct DictStorageSizeBind {
+    owner: &'static str,
+    cell_tid: fn() -> u32,
+    non_moving: bool,
+}
+
+const DICT_STORAGE_SIZE_BINDS: &[DictStorageSizeBind] = &[
+    DictStorageSizeBind {
+        owner: "rordereddict::RDict<ObjectKey,*mut PyObject,ObjectKeyBuildHasher>",
+        cell_tid: pyre_object::dictmultiobject::object_dict_storage_gc_type_id,
+        non_moving: true,
+    },
+    DictStorageSizeBind {
+        owner: "rordereddict::RDict<IdentityKey,*mut PyObject,BuildHasherDefault<ObjectKeyHasher>>",
+        cell_tid: pyre_object::identitydict::identity_dict_storage_gc_type_id,
+        non_moving: true,
+    },
+    DictStorageSizeBind {
+        owner: "rordereddict::RDict<i64,*mut PyObject,BuildHasherDefault<IntKeyHasher>>",
+        cell_tid: pyre_object::dictmultiobject::int_dict_storage_gc_type_id,
+        non_moving: true,
+    },
+    DictStorageSizeBind {
+        owner: "rordereddict::RDict<BytesKey,*mut PyObject,BuildHasherDefault<ObjectKeyHasher>>",
+        cell_tid: pyre_object::dictmultiobject::bytes_dict_storage_gc_type_id,
+        non_moving: true,
+    },
+    DictStorageSizeBind {
+        owner: "rordereddict::RDict<StrKey,*mut PyObject,BuildHasherDefault<StrKeyHasher>>",
+        cell_tid: pyre_object::celldict::module_dict_storage_gc_type_id,
+        non_moving: true,
+    },
+    DictStorageSizeBind {
+        owner: "rordereddict::RDict<ObjectKey,(),ObjectKeyBuildHasher>",
+        cell_tid: pyre_object::setobject::set_items_gc_type_id,
+        non_moving: true,
+    },
+    DictStorageSizeBind {
+        owner: "Tuple<Vec<*mut PyObject>,Vec<*mut PyObject>>",
+        cell_tid: pyre_object::kwargsdict::kwargs_dict_storage_gc_type_id,
+        non_moving: false,
+    },
+];
+
+fn interned_simple_size_descr(cache_key: u64) -> Option<Arc<majit_ir::descr::SimpleSizeDescr>> {
+    if cache_key == 0 {
+        return None;
     }
     let key = majit_ir::descr::LLType::Struct(cache_key);
     let gc = majit_ir::descr::gc_cache().lock();
-    let Some(size_ref) = gc._cache_size.get(&key).cloned() else {
-        return;
-    };
-    let Ok(sd) = majit_ir::descr::try_downcast_arc::<majit_ir::descr::SimpleSizeDescr>(size_ref)
-    else {
-        return;
-    };
-    let current = majit_ir::descr::SizeDescr::type_id(sd.as_ref());
+    let size_ref = gc._cache_size.get(&key).cloned()?;
+    majit_ir::descr::try_downcast_arc::<majit_ir::descr::SimpleSizeDescr>(size_ref).ok()
+}
+
+fn stamp_size_descr_collector_tid(sd: &majit_ir::descr::SimpleSizeDescr, cache_key: u64, tid: u32) {
+    let current = majit_ir::descr::SizeDescr::type_id(sd);
     if current == 0 || majit_ir::descr::struct_tid_is_unresolved(cache_key, current) {
         sd.set_type_id(tid);
         sd.fix_collector_tid();
     } else if current == tid {
         sd.fix_collector_tid();
+    }
+}
+
+fn dict_storage_cache_key_matches(cache_key: u64, owner: &str) -> bool {
+    if cache_key == 0 || owner.is_empty() {
+        return false;
+    }
+    cache_key == majit_ir::descr::StructId::from_canonical_spelling(owner).as_u64()
+        || cache_key == majit_ir::descr::path_hash(owner)
+}
+
+fn interned_size_descr_has_owner_prefix(
+    sd: &majit_ir::descr::SimpleSizeDescr,
+    owner: &str,
+) -> bool {
+    if owner.is_empty() {
+        return false;
+    }
+    let prefix = format!("{owner}.");
+    majit_ir::descr::SizeDescr::all_fielddescrs(sd)
+        .iter()
+        .any(|fd| fd.field_name().starts_with(&prefix))
+}
+
+fn dict_storage_size_bind_for(
+    cache_key: u64,
+    owner: &str,
+    sd: &majit_ir::descr::SimpleSizeDescr,
+) -> Option<&'static DictStorageSizeBind> {
+    DICT_STORAGE_SIZE_BINDS.iter().find(|row| {
+        (!owner.is_empty() && owner == row.owner)
+            || dict_storage_cache_key_matches(cache_key, row.owner)
+            || interned_size_descr_has_owner_prefix(sd, row.owner)
+    })
+}
+
+fn bind_dict_storage_size_descr(
+    sd: &majit_ir::descr::SimpleSizeDescr,
+    cache_key: u64,
+    owner: &str,
+) {
+    let Some(row) = dict_storage_size_bind_for(cache_key, owner, sd) else {
+        return;
+    };
+    let tid = (row.cell_tid)();
+    if tid == 0 {
+        return;
+    }
+    stamp_size_descr_collector_tid(sd, cache_key, tid);
+    sd.set_non_moving(row.non_moving);
+}
+
+/// If a dict-storage SizeDescr is already interned and still carries the
+/// truncated cache-key sentinel, stamp the published cell tid onto that
+/// same SizeDescr. Does not force the group: a later force reads the
+/// published collector cell, and `register_unresolved_struct_tids` then
+/// sees a collector tid and mints nothing for it.
+pub fn restamp_dict_storage_size_descrs_if_unresolved() {
+    let gc = majit_ir::descr::gc_cache().lock();
+    for (key, size_ref) in &gc._cache_size {
+        let majit_ir::descr::LLType::Struct(cache_key) = *key else {
+            continue;
+        };
+        let Ok(sd) =
+            majit_ir::descr::try_downcast_arc::<majit_ir::descr::SimpleSizeDescr>(size_ref.clone())
+        else {
+            continue;
+        };
+        bind_dict_storage_size_descr(&sd, cache_key, "");
     }
 }
 
@@ -20062,6 +20192,7 @@ fn simple_descr_group_from_bh_size(
             &listed,
         );
         bind_own_fields_to_size(&group.size_descr, &own);
+        bind_minted_size_descr(cache_key, &spec.owner, spec.vtable);
         return group;
     }
     // The spec describes every field as plain mutable: the codewriter's

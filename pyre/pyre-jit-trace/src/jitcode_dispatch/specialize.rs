@@ -16876,9 +16876,12 @@ pub(crate) fn run_orthodox_helper_subwalk<Sym: WalkSym>(
     ref_arg_concretes: &[ConcreteValue],
     float_args: &[OpRef],
 ) -> Result<(DispatchOutcome, majit_metainterp::recorder::TracePosition), DispatchError> {
-    // The image publication below can minor-collect; the sub-walk seeds its
-    // registers from the re-read concretes.
-    let ref_arg_pins = residual_call::owner_roots_for_concretes(ref_arg_concretes);
+    // `publish_helper_outer_call_image` / `collect_outer_active_boxes` can
+    // intern and minor-collect before `run_sub_jitcode_walk_from` pins the
+    // callee-bank copies. Hold the caller's Ref arguments here.
+    let mut live_ref_args = ref_arg_concretes.to_vec();
+    let mut live_ref_pins = residual_call::PinnedConcretes::new(&live_ref_args);
+    live_ref_pins.refresh(&mut live_ref_args);
     let nested_helper = nested_entry.nested;
     let (outer_jitcode_index, call_site_marker) = if nested_helper {
         (ctx.outer_jitcode_index, ctx.outer_resume_marker_jit_pc)
@@ -16989,8 +16992,7 @@ pub(crate) fn run_orthodox_helper_subwalk<Sym: WalkSym>(
         ctx.fbw_mode.native_arguments = nested_entry.native_arguments;
     }
     let helper_frame = enter_helper_level(ctx, nested_entry.level);
-    let mut ref_arg_concretes = ref_arg_concretes.to_vec();
-    residual_call::refresh_pinned_concretes(&mut ref_arg_concretes, &ref_arg_pins);
+    live_ref_pins.refresh(&mut live_ref_args);
     let walk_result = run_sub_jitcode_walk(
         ctx,
         op_pc,
@@ -16998,10 +17000,11 @@ pub(crate) fn run_orthodox_helper_subwalk<Sym: WalkSym>(
         int_args,
         int_arg_concretes,
         ref_args,
-        &ref_arg_concretes,
+        &live_ref_args,
         float_args,
     );
     drop(helper_frame);
+    let _keep_helper_ref_pins = live_ref_pins;
     ctx.fbw_mode = saved_fbw_mode;
     ctx.live_after_jit_pc = saved_live_after;
     ctx.live_before_jit_pc = saved_live_before;

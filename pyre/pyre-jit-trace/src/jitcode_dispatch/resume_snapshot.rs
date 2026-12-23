@@ -6554,7 +6554,7 @@ pub(crate) fn numbered_helper_guard_resume<Sym: WalkSym>(
 /// twice. A later plain guard (`after_residual_call=false`) runs
 /// [`helper_resume_reaches_blocker`] on every numbered section; refusing
 /// it after the callback has executed rewinds that Python code
-/// (`hash_w_hooked` / `eq_w_hooked`). Admission therefore requires the
+/// (`RDict::ll_keyhash_custom` / `ll_keyeq_custom`). Admission therefore requires the
 /// same scan now. The innermost section is the helper at `post_call_pc`;
 /// its remaining-body scan, and the whole-body callee summaries
 /// [`helper_resume_reaches_blocker`] consults, cover every helper the

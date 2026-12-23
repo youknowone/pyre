@@ -489,9 +489,11 @@ fn pyre_object_gc_write_barrier_managed_trampoline(obj: majit_gc::GCREF) {
 /// `baseobjspace.py eq_w` raises through `get_and_call_function`. This
 /// residual keeps the `fn -> bool` ABI and publishes the raise on the
 /// one ll exception state (`exceptiontransform.py` `rpyexc_raise`) so
-/// `GUARD_NO_EXCEPTION` after `eq_w_hooked` fails (`jtransform.py
+/// `GUARD_NO_EXCEPTION` after `ll_keyeq_custom` fails (`jtransform.py
 /// handle_residual_call`, `pyjitpl.py handle_possible_exception`).
-unsafe fn pyre_object_eq_w_trampoline(
+/// Stays a residual so the jitcode never inlines the `note_dict_callback_raise` raise path.
+#[majit_macros::dont_look_inside]
+pub unsafe fn pyre_object_eq_w_trampoline(
     a: pyre_object::PyObjectRef,
     b: pyre_object::PyObjectRef,
 ) -> bool {
@@ -517,7 +519,9 @@ unsafe fn pyre_object_eq_w_trampoline(
 /// This residual keeps the `fn -> i64` ABI and publishes the raise on
 /// the one ll exception state; the dummy 0 is what the exception
 /// transformer leaves in the return register.
-unsafe fn pyre_object_hash_w_trampoline(obj: pyre_object::PyObjectRef) -> i64 {
+/// Stays a residual so the jitcode never inlines the `note_dict_callback_raise` raise path.
+#[majit_macros::dont_look_inside]
+pub unsafe fn pyre_object_hash_w_trampoline(obj: pyre_object::PyObjectRef) -> i64 {
     match pyre_interpreter::builtins::try_hash_value(obj) {
         Ok(h) => h,
         Err(mut e) => {
@@ -528,11 +532,14 @@ unsafe fn pyre_object_hash_w_trampoline(obj: pyre_object::PyObjectRef) -> i64 {
     }
 }
 
+pyre_object::object_callback_fnaddr!(eq pyre_object_eq_w_trampoline);
+pyre_object::object_callback_fnaddr!(hash pyre_object_hash_w_trampoline);
+
 /// `space.hash_w` for a `str` straight from its WTF-8 bytes — the str-keyed
 /// `getitem_str` companion to [`pyre_object_hash_w_trampoline`], so a str-key
 /// dict probe lands in the same bucket without building a `W_UnicodeObject`.
 /// `ptr`/`len` describe a valid WTF-8 range for the duration of the call.
-unsafe fn pyre_object_hash_str_trampoline(ptr: *const u8, len: usize) -> i64 {
+pub unsafe fn pyre_object_hash_str_trampoline(ptr: *const u8, len: usize) -> i64 {
     let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
     pyre_interpreter::builtins::hash_str_bytes(bytes)
 }
@@ -545,7 +552,9 @@ unsafe fn pyre_object_hash_str_trampoline(ptr: *const u8, len: usize) -> i64 {
 /// JIT init so `EmptyDictStrategy::switch_to_correct_strategy`
 /// (`dictmultiobject.py`) reaches the full
 /// `__eq__`/`__hash__` resolution.
-unsafe fn pyre_object_compares_by_identity_trampoline(w_type: pyre_object::PyObjectRef) -> bool {
+pub unsafe fn pyre_object_compares_by_identity_trampoline(
+    w_type: pyre_object::PyObjectRef,
+) -> bool {
     unsafe { pyre_interpreter::baseobjspace::compares_by_identity(w_type) }
 }
 
@@ -5541,6 +5550,10 @@ fn build_gc() -> Box<MiniMarkGC> {
         pyre_object::gc_storage::storage_box_destructor::<pyre_object::celldict::ModuleDictStorage>,
         pyre_object::celldict::set_module_dict_storage_gc_type_id,
     );
+    // `gc.py` `GcLLDescr_framework.init_size_descr`: if a dict-storage
+    // SizeDescr was interned before these cells were published, stamp
+    // the same tid onto that descr. Do not force the group.
+    pyre_jit_trace::descr::restamp_dict_storage_size_descrs_if_unresolved();
     // `d.entries`: `GcArray(DICTENTRY)` (`get_ll_dict`), one varsize type per pair.
     register_dict_entries::<pyre_object::dictmultiobject::ObjectKey, pyre_object::PyObjectRef>(
         &mut gc,
@@ -15108,23 +15121,26 @@ pub fn init_jit_hooks() {
     pyre_interpreter::call::register_pypyjit_portal_runner_hook(
         crate::call_jit::pypyjit_ll_portal_runner,
     );
-    // Install the dict key `eq_w` / `hash_w` / `compares_by_identity`
-    // trampolines here, at boot, before any user statement runs. They are
-    // also registered inside the `JIT_DRIVER` initializer for the
-    // standalone/test path that touches `driver_pair()` without going
-    // through `main_entry`; doing it here too makes them live before the
-    // first `{}` literal is filled. Otherwise a str-keyed dict built at
-    // module level hashes its keys through `object_key_for`'s structural
-    // fallback (dictmultiobject.py __repr__), and once the real hook installs
-    // on the first JIT entry every later lookup recomputes the siphash and
-    // misses its bucket. The trampolines only call interpreter-side
-    // `eq_w`/`try_hash_value`/`compares_by_identity`, so they need neither
-    // the GC allocator nor the JIT driver — safe to install this early.
-    pyre_object::dict_eq_hook::register_eq_w_hook(pyre_object_eq_w_trampoline);
-    pyre_object::dict_eq_hook::register_hash_w_hook(pyre_object_hash_w_trampoline);
-    pyre_object::dict_eq_hook::register_hash_str_hook(pyre_object_hash_str_trampoline);
-    pyre_object::dict_eq_hook::register_compares_by_identity_hook(
-        pyre_object_compares_by_identity_trampoline,
+    // Install the process-global object-key callbacks here, at boot,
+    // before any user statement runs. Custom tables store the
+    // `space_eq_w` / `space_hash_w` function items (`rordereddict.py`
+    // `get_ll_dict`); those items read this registry at call time.
+    // `ensure_pyre_jit_process_setup` covers the standalone/test path
+    // that touches `driver_pair()` without going through `main_entry`;
+    // doing it here too makes the factory live before the first `{}`
+    // literal is filled. Otherwise a str-keyed dict built at module
+    // level hashes its keys through a missing `hash_w`
+    // (`dict_eq_hook::missing_hash_hook`). The trampolines only call
+    // interpreter-side `eq_w`/`try_hash_value`/`compares_by_identity`,
+    // so they need neither the GC allocator nor the JIT driver — safe
+    // to install this early.
+    pyre_object::dict_callbacks::register_interpreter_object_callbacks(
+        pyre_object::dict_callbacks::InterpreterObjectCallbacks {
+            eq_w: pyre_object_eq_w_trampoline,
+            hash_w: pyre_object_hash_w_trampoline,
+            hash_str: pyre_object_hash_str_trampoline,
+            compares_by_identity: pyre_object_compares_by_identity_trampoline,
+        },
     );
     pyre_object::dictmultiobject::register_make_instance_dict_hook(
         pyre_interpreter::objspace::std::mapdict::make_instance_dict,

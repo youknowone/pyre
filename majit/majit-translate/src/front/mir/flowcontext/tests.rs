@@ -13870,6 +13870,208 @@ fn resolve_aggregate_adt_rdict_hasher_field_is_void() {
     }
 }
 
+/// `RDict.hash_builder: S` instantiated at a two-fn-pointer hasher
+/// (`rordereddict.py` `get_ll_dict` `fnkeyeq`/`fnkeyhash`) is two
+/// pointer-width fields at the tail, not Void.
+#[test]
+fn resolve_aggregate_adt_rdict_custom_hasher_fields_are_two_fnptrs() {
+    let obj_ptr = serde_json::json!({"RawPtr": [adt_node(2), "Mut"]});
+    let eq_fn = serde_json::json!({
+        "FnPtr": {
+            "skip_binder": {
+                "inputs": [obj_ptr.clone(), obj_ptr.clone()],
+                "output": {"Scalar": "Bool"},
+                "is_unsafe": true
+            }
+        }
+    });
+    let hash_fn = serde_json::json!({
+        "FnPtr": {
+            "skip_binder": {
+                "inputs": [obj_ptr.clone()],
+                "output": {"Scalar": {"Integer": {"Signed": "I64"}}},
+                "is_unsafe": true
+            }
+        }
+    });
+    // `collect_by_value_struct_leaves` is fail-closed on Charon size / align /
+    // offset, and `type_decl_struct` carries no layout.
+    let with_layout = |mut decl: serde_json::Value, size: u64, offsets: &[u64]| {
+        decl["layout"] = serde_json::json!([{
+            "key": "",
+            "value": {
+                "size": size,
+                "align": 8,
+                "variant_layouts": [{"field_offsets": offsets}]
+            }
+        }]);
+        decl
+    };
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![
+            with_layout(
+                type_decl_struct(
+                    0,
+                    &["rordereddict", "RDict"],
+                    vec![
+                        serde_json::json!({
+                            "name": "num_live_items",
+                            "ty": {"Scalar": {"Integer": {"Unsigned": "Usize"}}},
+                            "attr_info": null
+                        }),
+                        serde_json::json!({
+                            "name": "hash_builder",
+                            "ty": {"TypeVar": {"Bound": [0, 2]}},
+                            "attr_info": null
+                        }),
+                    ],
+                ),
+                24,
+                &[0, 8],
+            ),
+            type_decl_struct(1, &["dictmultiobject", "ObjectKey"], vec![]),
+            type_decl_struct(2, &["pyobject", "PyObject"], vec![]),
+            with_layout(
+                type_decl_struct(
+                    3,
+                    &["dictmultiobject", "ObjectKeyBuildHasher"],
+                    vec![
+                        serde_json::json!({
+                            "name": "fnkeyeq",
+                            "ty": eq_fn,
+                            "attr_info": null
+                        }),
+                        serde_json::json!({
+                            "name": "fnkeyhash",
+                            "ty": hash_fn,
+                            "attr_info": null
+                        }),
+                    ],
+                ),
+                16,
+                &[0, 8],
+            ),
+        ],
+        vec![],
+    );
+    let span = serde_json::json!({"data": {
+        "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
+    }});
+    let body: super::Unstructured = serde_json::from_value(serde_json::json!({
+        "locals": {"arg_count": 0, "locals": []}, "body": [], "span": span
+    }))
+    .unwrap();
+    let dont_look_inside = std::collections::HashSet::new();
+    let accum = super::AccumulatorFacts::build(&llbc, &body);
+    let tombstoned = std::collections::HashSet::new();
+    let gc_struct_ids_llbc = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
+    let lowering = super::Lowering::new(
+        &llbc,
+        "fixture".into(),
+        &body,
+        crate::HostStaticAddrs::default(),
+        &[],
+        None,
+        &dont_look_inside,
+        crate::front::mir::empty_hint_set(),
+        &tombstoned,
+        &gc_struct_ids_llbc,
+        super::no_immutable_fields(),
+        &std::collections::HashSet::<String>::new(),
+        &accum,
+        &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
+        false,
+        false,
+    )
+    .unwrap();
+    let kind = serde_json::json!({"Adt": [0]});
+    let dest = TyRef::Other(named_adt(0, vec![adt_node(1), adt_node(2), adt_node(3)]).into());
+    let (_path, _leaf, fields, _, _, _) = lowering
+        .resolve_aggregate_adt(&kind, Some(&dest))
+        .expect("RDict constructor")
+        .expect("RDict constructor");
+    let hasher = fields
+        .iter()
+        .find(|(name, _, _)| name == "hash_builder")
+        .expect("hash_builder field");
+    assert!(
+        hasher
+            .2
+            .as_ref()
+            .is_some_and(|ty| !super::tyref_is_void_zst(ty, &llbc)),
+        "custom hasher TyRef is stored"
+    );
+    let hasher_kind = serde_json::json!({"Adt": [3]});
+    let hasher_dest = TyRef::Other(adt_node(3).into());
+    let (_path, _leaf, hasher_fields, _, _, _) = lowering
+        .resolve_aggregate_adt(&hasher_kind, Some(&hasher_dest))
+        .expect("ObjectKeyBuildHasher constructor")
+        .expect("ObjectKeyBuildHasher constructor");
+    assert_eq!(hasher_fields.len(), 2);
+    assert_eq!(hasher_fields[0].0, "fnkeyeq");
+    assert_eq!(hasher_fields[1].0, "fnkeyhash");
+    for (name, spelling, ty) in &hasher_fields {
+        assert!(
+            ty.as_ref()
+                .is_some_and(|ty| !super::tyref_is_void_zst(ty, &llbc)),
+            "{name} occupies a slot"
+        );
+        let field_ty = ty.as_ref().expect("hasher field TyRef");
+        assert_eq!(
+            super::tyref_to_value_type(field_ty, &llbc),
+            crate::model::ValueType::Int,
+            "{name} spelling={spelling} is pointer-width"
+        );
+    }
+    let rdict_td = llbc.type_by_id(0).expect("RDict TypeDecl");
+    let leaves = super::collect_by_value_struct_leaves(
+        rdict_td,
+        &dest,
+        &llbc,
+        &tombstoned,
+        &gc_struct_ids_llbc,
+        &std::collections::HashSet::<String>::new(),
+        None,
+    );
+    assert!(
+        leaves.len() >= 2,
+        "custom hasher contributes tail fields; leaves={leaves:?}"
+    );
+    let tail = &leaves[leaves.len() - 2..];
+    for leaf in tail {
+        assert_eq!(
+            leaf.ty,
+            crate::model::ValueType::Int,
+            "tail field {} is pointer-width",
+            leaf.field.name
+        );
+    }
+    let tail_names: Vec<&str> = tail.iter().map(|leaf| leaf.field.name.as_str()).collect();
+    assert!(
+        tail_names.iter().any(|n| n.contains("fnkeyeq")),
+        "fnkeyeq at tail: {tail_names:?}"
+    );
+    assert!(
+        tail_names.iter().any(|n| n.contains("fnkeyhash")),
+        "fnkeyhash at tail: {tail_names:?}"
+    );
+    let shape = lowering
+        .aggregate_shape(&kind, &dest, 2)
+        .expect("RDict shape");
+    match shape {
+        super::AggregateShape::Ctor(ctor) => {
+            assert_eq!(ctor.fields.len(), 2);
+            assert!(!ctor.fields[0].void, "num_live_items stays stored");
+            assert!(
+                !ctor.fields[1].void,
+                "custom hash_builder occupies two pointer words"
+            );
+        }
+        other => panic!("expected Ctor, got {other:?}"),
+    }
+}
+
 /// `aggregate_shape` of `Ok(Zst)` / `Ok(())` stamps `payload_void` and
 /// marks `__pos_0` void (`lltype.py` `Struct._names_without_voids`);
 /// `Ok(5i64)` does not.

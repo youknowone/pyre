@@ -37980,6 +37980,53 @@ fn step_getfield_gc_r(
     step(&code, 0, &mut wc)
 }
 
+fn step_getfield_gc_i(
+    descr: DescrRef,
+    inline_subwalk: bool,
+) -> Result<(DispatchOutcome, usize), DispatchError> {
+    let byte = *insns_opname_to_byte()
+        .get("getfield_gc_i/rd>i")
+        .expect("`getfield_gc_i/rd>i` must be in insns table");
+    let code = [byte, 0x02, 0x01, 0x00, 0x05];
+    let mut tc = fresh_trace_ctx();
+    let regs_r = distinct_const_refs(&mut tc, 8);
+    let regs_i = distinct_const_ints(&mut tc, 8);
+    let descr_pool: Vec<DescrRef> = vec![make_fail_descr(0), descr];
+    done_descr_ref_for_tests();
+    let session = std::cell::RefCell::new(WalkSession::default());
+    let mut wc = WalkContext {
+        frame_state: WalkFrameState::new(WalkFrameStateData {
+            callee_shadow: None,
+            concrete_registers_r: ([]).to_vec(),
+            outer_active_boxes: Vec::new(),
+            ..Default::default()
+        }),
+        inline_callee_consts: None,
+        fbw_mode: FbwWalkMode {
+            inline_subwalk,
+            ..test_fbw_mode()
+        },
+        session: &session,
+        registers_r: &RegisterBank::new(regs_r.iter().copied()),
+        registers_i: &RegisterBank::new(regs_i.iter().copied()),
+        registers_f: &RegisterBank::default(),
+        concrete_registers_i: &mut [],
+        descr_refs: &descr_pool,
+        raw_descrs: RawDescrPool::Global,
+        is_authoritative_executor: false,
+        trace_ctx: &mut tc,
+        is_top_level: !inline_subwalk,
+        sub_jitcode_lookup: &no_sub_jitcodes,
+        entry_py_pc: EntryPyPc::Py(0),
+        outer_resume_marker_jit_pc: None,
+        outer_jitcode_index: 0,
+        pending_guard_snapshot_error: None,
+        live_before_jit_pc: usize::MAX,
+        live_after_jit_pc: usize::MAX,
+    };
+    step(&code, 0, &mut wc)
+}
+
 #[test]
 fn getfield_gc_i_cache_miss_records_op_and_writes_dst() {
     let _test_gil = crate::TestGilGuard::acquire();
@@ -38432,6 +38479,39 @@ fn getfield_gc_r_inline_subwalk_declines_struct_flag_field() {
         err,
         DispatchError::OrthodoxSubWalkTraceUnsupported { pc: 0, symbolic: 0 }
     );
+}
+
+/// The offset-56 integer leaf of a flattened callback field is a
+/// scalar `GetfieldGcI`. Inline subwalk accepts it; FLAG_STRUCT
+/// `GetfieldGcR` stays declined by
+/// `getfield_gc_r_inline_subwalk_declines_struct_flag_field`.
+#[test]
+fn getfield_gc_i_inline_subwalk_accepts_offset_56_integer_leaf() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    let group = majit_ir::descr::make_simple_descr_group_keyed(
+        1,
+        64,
+        1,
+        majit_ir::descr::path_hash(
+            "pyre_jit_trace::jitcode_dispatch::tests::getfield_gc_i_inline_subwalk_accepts_offset_56_integer_leaf::Struct",
+        ),
+        0,
+        true,
+        &[grouped_field_spec(
+            1,
+            "hash_builder.fnkeyhash",
+            56,
+            8,
+            majit_ir::descr::ArrayFlag::Unsigned,
+            majit_ir::Type::Int,
+            0,
+        )],
+    );
+    let descr: DescrRef = group.field_descrs[0].clone();
+    let (outcome, next_pc) = step_getfield_gc_i(descr, true)
+        .expect("inline-subwalk GetfieldGcI of an offset-56 integer leaf must record");
+    assert_eq!(outcome, DispatchOutcome::Continue);
+    assert_eq!(next_pc, 5, "getfield_gc_i/rd>i operand layout = 4 bytes");
 }
 
 #[test]

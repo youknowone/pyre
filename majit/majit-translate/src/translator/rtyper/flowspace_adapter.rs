@@ -7222,6 +7222,16 @@ pub(crate) fn derive_subject_inputcells(
                 );
                 continue;
             }
+            // A `()` parameter is a runtime value. `llannotation.py`
+            // `lltype_to_annotation(Void)` is `s_None`. `valuetype_to_someshell(Void)`
+            // stays Impossible for a no-result op (`consider_op` handler
+            // returning None). Leftover `addpendingblock` of that
+            // Impossible cell makes `simple_call` of `gc_word(self)`
+            // `BlockedInference` (`annrpython.py` `consider_op`).
+            if matches!(ty, crate::model::ValueType::Void) {
+                cells.push(lltype_to_annotation(LowLevelType::Void));
+                continue;
+            }
             let shell = valuetype_to_someshell(ty).ok_or_else(|| {
                 TyperError::message(format!(
                     "derive_subject_inputcells: startblock.inputargs[{idx}] \
@@ -10442,6 +10452,32 @@ mod tests {
             matches!(cells[2], SomeValue::Instance(_)),
             "z: Ref -> SomeInstance(classdef=None), got {:?}",
             cells[2],
+        );
+    }
+
+    #[test]
+    fn derive_subject_inputcells_seeds_void_input_as_s_none() {
+        let mut graph = LegacyGraph::new("takes_unit");
+        let entry = graph.startblock;
+        let value = graph
+            .push_op_var(
+                entry,
+                OpKind::Input {
+                    name: "value".to_string(),
+                    ty: ValueType::Void,
+                    class_root: None,
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        graph.push_inputarg_var(entry, value);
+        let cells = derive_subject_inputcells(&graph, None).expect("a () Input is a runtime value");
+        assert_eq!(cells.len(), 1);
+        assert!(
+            matches!(cells[0], SomeValue::None_(_)),
+            "() leftover seed is s_None (lltype_to_annotation(Void)), got {:?}",
+            cells[0],
         );
     }
 

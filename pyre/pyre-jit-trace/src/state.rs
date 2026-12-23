@@ -213,7 +213,7 @@ impl MetaInterpStaticData {
         // `pyjitpl.py bytecode_for_address` is `indirectcall_dict.get`
         // (`Assembler.indirectcalltargets`). A translator symbolic hash
         // is `getfunctionptr(graph)` only for a graph in that set; a
-        // direct residual (`getitem_slot`, `hash_w_hooked`) stays a
+        // direct residual (`getitem_slot`, `RDict::ll_keyhash_custom`) stays a
         // residual (`do_residual_call`).
         let index = crate::jitcode_runtime::indirectcalltarget_index_for_address(fnaddress)?;
         let jitcode = crate::jitcode_runtime::indirectcalltarget_by_index(index)?;
@@ -15374,7 +15374,8 @@ mod tests {
     #[test]
     fn materialized_inline_frame_slots_are_symbolic_heap_reads() {
         let _test_gil = crate::TestGilGuard::acquire();
-        // libtest runs each test on a fresh thread; `HASH_W_HOOK` is TLS
+        // libtest runs each test on a fresh thread; object-key callbacks
+        // live in the `dict_callbacks` registry
         // and `space.builtin` is built once per process.
         pyre_interpreter::test_hooks::install_hash_hook();
         let code = compile_function_body("def f(a, b, c):\n    return a if b is None else c\n");

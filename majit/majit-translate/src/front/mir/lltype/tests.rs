@@ -20156,7 +20156,7 @@ fn alias_of_build_hasher_default_is_void_zst() {
         vec![
             type_decl_alias(
                 0,
-                &["dictmultiobject", "ObjectKeyBuildHasher"],
+                &["dictmultiobject", "CachedObjectDigestBuildHasher"],
                 hasher.clone(),
             ),
             type_decl_struct(1, &["core", "hash", "BuildHasherDefault"], vec![]),
@@ -20167,7 +20167,7 @@ fn alias_of_build_hasher_default_is_void_zst() {
     let alias_ty = TyRef::Other(adt_node(0).into());
     assert!(
         super::tyref_is_zero_sized(&alias_ty, &llbc),
-        "ObjectKeyBuildHasher alias peels to BuildHasherDefault"
+        "CachedObjectDigestBuildHasher alias peels to BuildHasherDefault"
     );
     assert!(super::tyref_is_void_zst(&alias_ty, &llbc));
     let direct = TyRef::Other(hasher.into());

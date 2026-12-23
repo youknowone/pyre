@@ -3207,7 +3207,7 @@ pub extern "C" fn rpyexc_raise(obj: PyObjectRef) {
 /// `exceptiontransform.py` `rpyexc_occurred`.
 ///
 /// `dont_look_inside`: the installed cell has no extractable graph
-/// (`has_hash_w_hook`). Distinct `black_box` datum so the residual
+/// (`has_hash_str_hook`). Distinct `black_box` datum so the residual
 /// fnaddr is not folded onto a sibling predicate.
 ///
 /// The installed cell is called from this body, not from a closure, so

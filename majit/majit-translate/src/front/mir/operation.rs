@@ -2863,9 +2863,13 @@ impl<'a> Lowering<'a> {
                     if tyref_is_enum_free(&nested_base.ty, self.llbc) {
                         return Ok(None);
                     }
+                    // The owner may be a generic instantiation of a
+                    // declared GC struct. Harvest seeds the template
+                    // identity; `struct_id_is_declared_gc` accepts that
+                    // identity or the template the name instantiates.
                     if !owner_id
                         .as_ref()
-                        .is_some_and(|id| self.gc_struct_ids.contains(id))
+                        .is_some_and(|id| struct_id_is_declared_gc(self.gc_struct_ids, *id, &owner))
                     {
                         return Ok(None);
                     }

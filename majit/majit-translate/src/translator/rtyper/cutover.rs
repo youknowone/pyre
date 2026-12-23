@@ -3997,8 +3997,7 @@ pub(crate) fn populate_call_registry_from_call_graphs(
         };
         if should_store {
             let signature = crate::codewriter::call::StoreCore::signature_from_graph(&graph);
-            let body = function_graphs
-                .body(path)
+            let body = source_body_for_funcobj(function_graphs, &entry, path)
                 .expect("a declared path names a funcobj");
             pending.insert(entry_ptr, (key, Rc::clone(graph), entry, signature, body));
         }
@@ -4211,9 +4210,42 @@ fn describe_declared_funcobj(
     alias_graphstore_spellings(Some(store), registry, key, &entry);
     publish_source_signature(&graph, &entry);
     seed_declared_funcptr_type(&graph, &entry, Some(registry.bookkeeper()));
-    let body = store.body(&path).expect("a declared path names a funcobj");
+    record_fun_decl_identity_for_graphstore_path(store, &entry, &path);
+    let body =
+        source_body_for_funcobj(store, &entry, &path).expect("a declared path names a funcobj");
     install_source_graph(registry, key, &graph, &entry, &signature, &body);
     Some(entry)
+}
+
+/// GraphStore body of a FunctionDesc (`bookkeeper.py Bookkeeper.getdesc` /
+/// `description.py FunctionDesc`). A Charon identity spelling in
+/// `funcobj_keys` that still resolves wins; other recorded keys next;
+/// `fallback` is the display name used only when none of those resolve.
+fn source_body_for_funcobj(
+    store: &crate::codewriter::call::GraphStore,
+    entry: &FunctionEntry,
+    fallback: &crate::parse::CallPath,
+) -> Option<crate::codewriter::call::StoredBody> {
+    let fd = entry.function_desc.borrow();
+    let mut other = None;
+    for key in &fd.funcobj_keys {
+        let path = key.call_path();
+        if path
+            .segments
+            .iter()
+            .any(|s| crate::front::mir::is_trait_impl_identity_segment(s))
+        {
+            if let Some(body) = store.body(&path) {
+                return Some(body);
+            }
+        } else if other.is_none() && store.names_funcobj(&path) {
+            other = Some(path);
+        }
+    }
+    if let Some(path) = other {
+        return store.body(&path);
+    }
+    store.body(fallback)
 }
 
 /// Already-registered GraphStore alias of `path`'s funcobj, if any.
@@ -4711,7 +4743,8 @@ fn alias_opaque_stub_keys_onto_graphstore(
         alias_graphstore_spellings(Some(store), registry, &key, &entry);
         publish_source_signature(&header, &entry);
         seed_declared_funcptr_type(&header, &entry, Some(registry.bookkeeper()));
-        if let Some(body) = store.body(&path) {
+        record_fun_decl_identity_for_graphstore_path(store, &entry, &path);
+        if let Some(body) = source_body_for_funcobj(store, &entry, &path) {
             install_source_graph(registry, &canonical_key, &header, &entry, &signature, &body);
         }
     }
@@ -4793,6 +4826,90 @@ fn bind_rust_vec_return_annotation(
     }
 }
 
+/// True iff at least one link reaches the returnblock and every return link carries `Constant(None)` (`annrpython.py` `mergeinputargs` union).
+fn flowspace_has_constant_none_return(graph: &crate::flowspace::model::GraphRef) -> bool {
+    let g = graph.borrow();
+    let returnblock = g.returnblock.clone();
+    let mut saw_return = false;
+    for block in g.iterblocks() {
+        let blk = block.borrow();
+        for exit in &blk.exits {
+            let link = exit.borrow();
+            let Some(target) = link.target.as_ref() else {
+                continue;
+            };
+            if !Rc::ptr_eq(target, &returnblock) {
+                continue;
+            }
+            saw_return = true;
+            let is_none = matches!(
+                link.args.first(),
+                Some(Some(Hlvalue::Constant(c))) if matches!(c.value, ConstValue::None)
+            );
+            if !is_none {
+                return false;
+            }
+        }
+    }
+    saw_return
+}
+
+/// True iff at least one link reaches the returnblock and every return link is `LinkArg::Const(None)` or a `ConstNone` Variable (`annrpython.py` `mergeinputargs` union).
+fn legacy_has_unit_return(legacy: &LegacyGraph) -> bool {
+    let mut saw_return = false;
+    for block in &legacy.blocks {
+        if block.id == legacy.returnblock {
+            continue;
+        }
+        for link in &block.exits {
+            if link.target != legacy.returnblock {
+                continue;
+            }
+            saw_return = true;
+            let is_none = match link.args.first() {
+                Some(LinkArg::Const(c)) if matches!(c.value, ConstValue::None) => true,
+                Some(LinkArg::Value(v)) => legacy.blocks.iter().any(|b| {
+                    b.operations.iter().any(|op| {
+                        matches!(op.kind, OpKind::ConstNone) && op.result.as_ref() == Some(v)
+                    })
+                }),
+                _ => false,
+            };
+            if !is_none {
+                return false;
+            }
+        }
+    }
+    saw_return
+}
+
+fn bind_s_none_on_returnvar(
+    graph: &crate::flowspace::model::GraphRef,
+    bookkeeper: Option<&crate::annotator::bookkeeper::Bookkeeper>,
+) {
+    let Some(s_none) = default_someshell_for_lltype(&LowLevelType::Void) else {
+        return;
+    };
+    let Hlvalue::Variable(mut ret) = graph.borrow().getreturnvar() else {
+        return;
+    };
+    if let Some(annotator) = bookkeeper.and_then(|bk| bk.try_annotator()) {
+        annotator.setbinding(&mut ret, s_none);
+        mark_returnblock_annotated(&annotator, graph);
+    } else if ret.annotation.borrow().is_none() {
+        *ret.annotation.borrow_mut() = Some(Rc::new(s_none));
+    }
+}
+
+/// `copygraph` `copyvar` drops `annotation`. A specialized
+/// `cachedgraph` key still carries `Constant(None)` on the return
+/// link (`flowcontext.py` `Return`), which is `s_None`.
+pub(crate) fn rebind_unit_return_from_constant_none(graph: &crate::flowspace::model::GraphRef) {
+    if flowspace_has_constant_none_return(graph) {
+        bind_s_none_on_returnvar(graph, None);
+    }
+}
+
 /// Bind `graph.getreturnvar()` to `s_None` when the lowered body
 /// returns unit (`()` / Void).
 ///
@@ -4810,8 +4927,12 @@ fn bind_rust_vec_return_annotation(
 /// (`func_result_kind` follows the CFG) while
 /// `residual_return_type` still holds the `"()"` FUNC.RESULT token.
 /// Binding from that token is the `_signature_` / residual-stub
-/// shape, not `complete()`'s Impossible seed for an always-raising
-/// graph whose returnblock was never reached.
+/// shape. A specialized look-inside copy can omit the token and
+/// still return: `flowcontext.py` `Return` puts `Constant(None)` on
+/// the return link. That is `s_None`, not `complete()`'s Impossible
+/// seed for an always-raising graph whose returnblock was never
+/// reached. `valuetype_to_someshell(Void)` stays Impossible for a
+/// no-result op (`consider_op` handler returning None).
 fn bind_unit_return_annotation(
     legacy: &LegacyGraph,
     graph: &crate::flowspace::model::GraphRef,
@@ -4821,21 +4942,16 @@ fn bind_unit_return_annotation(
         .return_type
         .as_deref()
         .or(legacy.residual_return_type.as_deref());
-    if token != Some("()") {
+    if token.is_some() && token != Some("()") {
         return;
     }
-    let Some(s_none) = default_someshell_for_lltype(&LowLevelType::Void) else {
+    if token != Some("()")
+        && !legacy_has_unit_return(legacy)
+        && !flowspace_has_constant_none_return(graph)
+    {
         return;
-    };
-    let Hlvalue::Variable(mut ret) = graph.borrow().getreturnvar() else {
-        return;
-    };
-    if let Some(annotator) = bookkeeper.try_annotator() {
-        annotator.setbinding(&mut ret, s_none);
-        mark_returnblock_annotated(&annotator, graph);
-    } else if ret.annotation.borrow().is_none() {
-        *ret.annotation.borrow_mut() = Some(Rc::new(s_none));
     }
+    bind_s_none_on_returnvar(graph, Some(bookkeeper));
 }
 
 /// Bind `graph.getreturnvar()` to `SomeInstance(classdef)` when the
@@ -18927,6 +19043,60 @@ mod tests {
         );
     }
 
+    /// Shared Charon `<Impl>::gc_word` display of two impls stays
+    /// unresolved (`bookkeeper.py Bookkeeper.getdesc` /
+    /// `description.py FunctionDesc`). Each identity spelling keeps its
+    /// own FunctionDesc; the display name on those descs does not change.
+    #[test]
+    fn populate_leaves_shared_impl_display_unresolved_and_keeps_identity_entries() {
+        let display =
+            crate::parse::CallPath::from_segments(["rordereddict_entries", "<Impl>", "gc_word"]);
+        let bytes_id = crate::parse::CallPath::from_segments([
+            "rordereddict_entries",
+            "<Impl>",
+            "<impl GcRefOffsets<BytesKey>>",
+            "gc_word",
+        ]);
+        let utf8_id = crate::parse::CallPath::from_segments([
+            "rordereddict_entries",
+            "<Impl>",
+            "<impl GcRefOffsets<Utf8Str>>",
+            "gc_word",
+        ]);
+        let mut bytes = empty_return_graph("rordereddict_entries::<Impl>::gc_word");
+        bytes.source_identity =
+            Some("rordereddict_entries::<Impl>::<impl GcRefOffsets<BytesKey>>::gc_word".into());
+        let mut utf8 = empty_return_graph("rordereddict_entries::<Impl>::gc_word");
+        utf8.source_identity =
+            Some("rordereddict_entries::<Impl>::<impl GcRefOffsets<Utf8Str>>::gc_word".into());
+        let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
+        let registry = std::rc::Rc::new(CallRegistry::new(ann.bookkeeper.clone()));
+        let mut graphs = crate::codewriter::call::GraphStore::default();
+        graphs.insert(bytes_id.clone(), bytes.clone());
+        graphs.insert(display.clone(), bytes);
+        graphs.insert(utf8_id.clone(), utf8.clone());
+        graphs.insert(display.clone(), utf8);
+        populate_call_registry_from_call_graphs(&graphs, &[], &[], &[], &[], &registry).unwrap();
+        assert!(
+            registry.lookup(&FunctionPathKey::from(&display)).is_none(),
+            "ambiguous display must not resolve to a FunctionDesc"
+        );
+        let bytes_entry = registry
+            .lookup(&FunctionPathKey::from(&bytes_id))
+            .expect("BytesKey identity FunctionDesc");
+        let utf8_entry = registry
+            .lookup(&FunctionPathKey::from(&utf8_id))
+            .expect("Utf8Str identity FunctionDesc");
+        assert!(
+            !Rc::ptr_eq(&bytes_entry, &utf8_entry),
+            "each impl keeps its own FunctionDesc"
+        );
+        assert_eq!(
+            bytes_entry.function_desc.borrow().name,
+            utf8_entry.function_desc.borrow().name
+        );
+    }
+
     /// Charon's `{module}::<Impl>::{leaf}` spelling of a declared
     /// trait-impl is the same pyobj as `trait_impl_identity_path`
     /// (`bookkeeper.py Bookkeeper.getdesc`). Pass 1 skips declared
@@ -28537,6 +28707,207 @@ mod tests {
                 Some(Some(g)) if std::rc::Rc::ptr_eq(g, &graph)
             ),
             "MixLevelHelperAnnotator.finish_annotate marks returnblock"
+        );
+    }
+
+    #[test]
+    fn unit_return_helpers_require_every_return_link_none() {
+        let mixed_start = crate::flowspace::model::Block::shared(vec![]);
+        let mixed_graph =
+            crate::flowspace::model::FunctionGraph::new("mixed_returns", mixed_start.clone())
+                .into_ref();
+        let mixed_return = mixed_graph.borrow().returnblock.clone();
+        mixed_start.borrow_mut().closeblock(vec![
+            crate::flowspace::model::Link::new(
+                vec![Hlvalue::Constant(Constant::new(ConstValue::None))],
+                Some(mixed_return.clone()),
+                None,
+            )
+            .into_ref(),
+            crate::flowspace::model::Link::new(
+                vec![Hlvalue::Variable(Variable::new())],
+                Some(mixed_return),
+                None,
+            )
+            .into_ref(),
+        ]);
+        assert!(
+            !flowspace_has_constant_none_return(&mixed_graph),
+            "a Variable return link is not a unit graph"
+        );
+
+        let unit_start = crate::flowspace::model::Block::shared(vec![]);
+        let unit_graph =
+            crate::flowspace::model::FunctionGraph::new("unit_return", unit_start.clone())
+                .into_ref();
+        let unit_return = unit_graph.borrow().returnblock.clone();
+        unit_start.borrow_mut().closeblock(vec![
+            crate::flowspace::model::Link::new(
+                vec![Hlvalue::Constant(Constant::new(ConstValue::None))],
+                Some(unit_return),
+                None,
+            )
+            .into_ref(),
+        ]);
+        assert!(
+            flowspace_has_constant_none_return(&unit_graph),
+            "the only return link is Constant(None)"
+        );
+
+        let mut mixed_legacy = LegacyGraph::new("mixed_returns");
+        mixed_legacy.set_return(mixed_legacy.startblock, None);
+        let other = mixed_legacy.create_block();
+        let live = mixed_legacy
+            .push_op_var(
+                other,
+                OpKind::Input {
+                    name: "x".into(),
+                    ty: ValueType::Int,
+                    class_root: None,
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        mixed_legacy.set_return(other, Some(live));
+        assert!(
+            !legacy_has_unit_return(&mixed_legacy),
+            "a Variable return link is not a unit graph"
+        );
+
+        let mut unit_legacy = LegacyGraph::new("unit_return");
+        unit_legacy.set_return(unit_legacy.startblock, None);
+        assert!(
+            legacy_has_unit_return(&unit_legacy),
+            "the only return link is Constant(None)"
+        );
+    }
+
+    /// A specialized impl method whose Rust output is `()` must annotate
+    /// as `s_None` (`flowcontext.py` `Return` / `Constant(None)`) even
+    /// when the `"()"` FUNC.RESULT token is missing, so a caller
+    /// `simple_call` is not cut off.
+    #[test]
+    fn specialized_unit_method_return_is_s_none() {
+        use crate::annotator::model::SomeValue;
+        use crate::translator::rtyper::call_registry::{CallRegistry, FunctionPathKey};
+
+        let _lock = anchor_lock();
+        let callee_name = "setitem_with_hash__spec_StrKey____StrKeyHasher";
+        let mut callee = LegacyGraph::new(callee_name);
+        let entry = callee.startblock;
+        let self_arg = callee
+            .push_op_var(
+                entry,
+                OpKind::Input {
+                    name: "self".into(),
+                    ty: ValueType::Int,
+                    class_root: None,
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        let value_arg = callee
+            .push_op_var(
+                entry,
+                OpKind::Input {
+                    name: "value".into(),
+                    ty: ValueType::Void,
+                    class_root: None,
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        callee.push_inputarg_var(entry, self_arg);
+        callee.push_inputarg_var(entry, value_arg);
+        callee.set_return(entry, None);
+        assert!(
+            callee.return_type.is_none() && callee.residual_return_type.is_none(),
+            "the specialized unit body has no () token"
+        );
+
+        let mut caller = LegacyGraph::new("setitem__spec_StrKey____StrKeyHasher");
+        let centry = caller.startblock;
+        let cself = caller
+            .push_op_var(
+                centry,
+                OpKind::Input {
+                    name: "self".into(),
+                    ty: ValueType::Int,
+                    class_root: None,
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        let cvalue = caller
+            .push_op_var(
+                centry,
+                OpKind::Input {
+                    name: "value".into(),
+                    ty: ValueType::Void,
+                    class_root: None,
+                    param: None,
+                },
+                true,
+            )
+            .unwrap();
+        caller.push_inputarg_var(centry, cself.clone());
+        caller.push_inputarg_var(centry, cvalue.clone());
+        let call_result = caller
+            .push_op_var(
+                centry,
+                OpKind::Call {
+                    target: CallTarget::function_path([callee_name]),
+                    args: crate::model::call_args(vec![cself, cvalue]),
+                    result_ty: ValueType::Void,
+                },
+                true,
+            )
+            .unwrap();
+        caller.set_return(centry, None);
+
+        let registry = CallRegistry::new(Rc::new(crate::annotator::bookkeeper::Bookkeeper::new()));
+        let signature = Signature::new(vec!["self".into(), "value".into()], None, None);
+        let leaf = CallRegistry::new(Rc::new(crate::annotator::bookkeeper::Bookkeeper::new()));
+        let pygraph = lift_callee_to_pygraph(&callee, signature.clone(), &leaf)
+            .expect("specialized unit method lifts");
+        assert!(
+            matches!(return_annotation(&pygraph.graph), Some(SomeValue::None_(_))),
+            "lift binds s_None from Constant(None) on the return link, got {:?}",
+            return_annotation(&pygraph.graph)
+        );
+
+        let copy = crate::annotator::description::clone_lifted_graph(
+            &pygraph,
+            Some("setitem_with_hash__spec_copy"),
+        );
+        assert!(
+            matches!(return_annotation(&copy.graph), Some(SomeValue::None_(_))),
+            "copygraph drops annotations; Constant(None) rebinds s_None, got {:?}",
+            return_annotation(&copy.graph)
+        );
+
+        registry.register_callee(
+            FunctionPathKey::from_segments([callee_name]),
+            signature,
+            pygraph,
+        );
+        let (value_to_var, _) =
+            specialize_legacy_graph_with_registry_returning_value_to_var(&caller, &registry)
+                .expect("caller of a specialized unit method must annotate");
+        let result_ann = value_to_var.get(&call_result).and_then(|typed| {
+            typed
+                .annotation
+                .borrow()
+                .as_ref()
+                .map(|cell| (**cell).clone())
+        });
+        assert!(
+            matches!(result_ann, Some(SomeValue::None_(_))),
+            "simple_call of a specialized unit method must be s_None, not cut off; got {result_ann:?}"
         );
     }
 

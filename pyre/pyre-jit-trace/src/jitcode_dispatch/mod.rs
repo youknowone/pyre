@@ -9708,18 +9708,12 @@ impl<'a> WalkSessionRoots<'a> {
     }
 }
 
-fn walk_paused_register_bank(
-    bank: &Option<RegisterBank>,
-    visitor: &mut dyn FnMut(&mut majit_ir::GcRef),
-) {
-    let Some(bank) = bank else {
-        return;
-    };
+fn walk_register_bank(bank: &RegisterBank, visitor: &mut dyn FnMut(&mut majit_ir::GcRef)) {
     if bank.is_empty() {
         return;
     }
-    // `ConstPtr` stores its `GcRef` by value. Walk a copy, then write the
-    // forwarded word back into the shared bank (`OpRef::walk_const_ptr_refs_mut`).
+    // Same ConstPtr walk as framestack parents (`walk_inline_parent_frame`).
+    // `_resref` is extra-area's job once `InlineRegisterBankGuard` is entered.
     let mut values = bank.to_vec();
     for value in &mut values {
         value.walk_const_ptr_refs_mut(visitor);
@@ -9727,6 +9721,23 @@ fn walk_paused_register_bank(
     for (index, value) in values.into_iter().enumerate() {
         bank.set(index, value);
     }
+}
+
+fn walk_paused_register_bank(
+    bank: &Option<RegisterBank>,
+    visitor: &mut dyn FnMut(&mut majit_ir::GcRef),
+) {
+    let Some(bank) = bank else {
+        return;
+    };
+    walk_register_bank(bank, visitor);
+}
+
+fn walk_live_frame_regs(live: &LiveFrameRegs, visitor: &mut dyn FnMut(&mut majit_ir::GcRef)) {
+    walk_register_bank(&live.registers_r, visitor);
+    walk_register_bank(&live.registers_i, visitor);
+    walk_register_bank(&live.registers_f, visitor);
+    frame_state::walk_live_frame_state(&live.frame_state, visitor);
 }
 
 fn walk_inline_parent_frame(
@@ -9838,6 +9849,11 @@ unsafe fn walk_session_roots(data: *const (), visitor: &mut dyn FnMut(&mut majit
         for parent in frame.parents.iter_mut().chain(call_entry) {
             walk_inline_parent_frame(parent, visitor);
         }
+        // `bind_paused_caller_regs` parks the caller's banks here while a
+        // nested helper walks. Same unpublished-window rule as `helper_live`.
+        if let Some(live) = frame.live.as_ref() {
+            walk_live_frame_regs(live, visitor);
+        }
     }
     if let Some(level) = session.pending_helper_level.as_mut() {
         let call_entry = match &mut level.call_entry {
@@ -9865,6 +9881,13 @@ unsafe fn walk_session_roots(data: *const (), visitor: &mut dyn FnMut(&mut majit
     }
     if let Some(parent) = session.helper_outer_call_parent.as_mut() {
         walk_inline_parent_frame(parent, visitor);
+    }
+    // Helper `MIFrame` banks sit in `helper_live` from `push_helper_live`
+    // until `InlineRegisterBankGuard` in `SubWalkDriver::push_frame`. That
+    // window is not extra-area-published, so walk them here the way
+    // framestack parents are walked (`pyjitpl.py` `MIFrame.registers_r`).
+    for live in &session.helper_live {
+        walk_live_frame_regs(live, visitor);
     }
 }
 
@@ -15297,6 +15320,16 @@ pub(super) fn walker_walk_call_trace<Sym: WalkSym>(
         specialize::orthodox_helper_nested_entry(ctx, op_pc, HelperReturn::CalleePrologue)
             .map_err(|_| DispatchError::GuardResumeCoordinateUnavailable { pc: op_pc })?;
 
+    // `call_trace` records `jit.promote` guards; those snapshots realloc
+    // and can minor-collect. The raw `ec`/`frame` copies are not boxes.
+    let frame_pin = residual_call::owner_root_if_gc(concrete_frame as usize);
+    let ec_pin = residual_call::owner_root_if_gc(concrete_ec as usize);
+    let concrete_frame =
+        specialize::pinned_obj(&frame_pin, concrete_frame as pyre_object::PyObjectRef)
+            as *mut pyre_interpreter::PyFrame;
+    let concrete_ec = specialize::pinned_obj(&ec_pin, concrete_ec as pyre_object::PyObjectRef)
+        as *mut pyre_interpreter::PyExecutionContext;
+
     ctx.trace_ctx.set_opref_concrete(
         ec_box,
         majit_ir::Value::Ref(majit_ir::GcRef(concrete_ec as usize)),
@@ -15307,12 +15340,18 @@ pub(super) fn walker_walk_call_trace<Sym: WalkSym>(
             majit_ir::Value::Ref(majit_ir::GcRef(concrete_frame as usize)),
         );
     }
+    let concrete_frame =
+        specialize::pinned_obj(&frame_pin, concrete_frame as pyre_object::PyObjectRef)
+            as *mut pyre_interpreter::PyFrame;
+    let concrete_ec = specialize::pinned_obj(&ec_pin, concrete_ec as pyre_object::PyObjectRef)
+        as *mut pyre_interpreter::PyExecutionContext;
 
     let ref_args = [ec_box, frame_box];
     let ref_concretes = [
         crate::state::ConcreteValue::Ref(concrete_ec as pyre_object::PyObjectRef),
         crate::state::ConcreteValue::Ref(concrete_frame as pyre_object::PyObjectRef),
     ];
+    let _keep_call_trace_pins = (frame_pin, ec_pin);
     let sym = unsafe { &*sym_ptr };
     let (walk_outcome, _walk_start) = specialize::run_orthodox_helper_subwalk(
         ctx,
@@ -17212,9 +17251,18 @@ fn handle<Sym: WalkSym>(
                 }
             };
             // pyjitpl.py `execute_new` → `execute_and_record(rop.NEW, typedescr)`.
-            // `_record_helper` pins the allocation across the Trace-pool
-            // append (`opencoder.py Trace._ops`) and stamps the forwarded
-            // address onto the recorded op.
+            // The Trace-pool append can minor-collect; pin the allocation
+            // the same way `new_with_vtable/d>r` does.
+            let alloc_pin = match concrete {
+                Some(Value::Ref(r)) if r.0 != 0 && majit_gc::gc_owns_object(r.0) => {
+                    Some(majit_gc::shadow_stack::OwnerRootGuard::new(r))
+                }
+                _ => None,
+            };
+            let concrete = alloc_pin
+                .as_ref()
+                .map(|pin| Value::Ref(pin.get()))
+                .or(concrete);
             let resbox =
                 ctx.trace_ctx
                     .execute_and_record(None, OpCode::New, Some(descr), &[], concrete, 0);
@@ -17224,7 +17272,10 @@ fn handle<Sym: WalkSym>(
                 Some(Value::Ref(majit_ir::GcRef(ptr))) => {
                     ConcreteValue::Ref(ptr as pyre_object::PyObjectRef)
                 }
-                _ => ConcreteValue::Null,
+                _ => alloc_pin
+                    .as_ref()
+                    .map(|pin| ConcreteValue::Ref(pin.get().0 as pyre_object::PyObjectRef))
+                    .unwrap_or(ConcreteValue::Null),
             };
             write_ref_reg(ctx, op.pc, dst, resbox, concrete)?;
             Ok((DispatchOutcome::Continue, op.next_pc))

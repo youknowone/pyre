@@ -7805,14 +7805,32 @@ pub(crate) fn try_execute_residual_call_via_executor_inner<Sym: WalkSym>(
     // The `last_instr` publish above appends to `opencoder.py Trace._ops` and
     // can minor-collect after `args` was read. The boxes are
     // `history.py *FrontendOp.value` and are forwarded; re-read the Refs.
-    for (slot, &arg) in args.iter_mut().zip(&allboxes[1..]) {
-        if let Some(majit_ir::Value::Ref(r)) = ctx.trace_ctx.box_value(arg)
+    // Pin each Ref for the residual itself: `execute_residual_call` is a
+    // collection point, and the i64 slice is not extra-area.
+    let residual_arg_pins: Vec<Option<majit_gc::shadow_stack::OwnerRootGuard>> = args
+        .iter()
+        .zip(&allboxes[1..])
+        .map(|(_, &arg)| match ctx.trace_ctx.box_value(arg) {
+            Some(majit_ir::Value::Ref(r)) if r != majit_ir::GcRef::NO_CONCRETE => {
+                owner_root_if_gc(r.as_usize())
+            }
+            _ => None,
+        })
+        .collect();
+    for (slot, (pin, &arg)) in args
+        .iter_mut()
+        .zip(residual_arg_pins.iter().zip(&allboxes[1..]))
+    {
+        if let Some(pin) = pin {
+            *slot = pin.get().0 as i64;
+        } else if let Some(majit_ir::Value::Ref(r)) = ctx.trace_ctx.box_value(arg)
             && r != majit_ir::GcRef::NO_CONCRETE
         {
             *slot = r.as_usize() as i64;
         }
     }
     let exec_result = {
+        let _residual_arg_pins = residual_arg_pins;
         let escape_frame = if is_may_force { live_frame } else { 0 };
         // `virtualizable.py tracing_before_residual_call` stamps
         // TOKEN_TRACING_RESCALL; a force inside the callee is then
@@ -7874,6 +7892,11 @@ pub(crate) fn try_execute_residual_call_via_executor_inner<Sym: WalkSym>(
             )
         });
         let _suspend = majit_metainterp::TraceContinuationSuspendGuard::enter(ctx.trace_ctx);
+        for (slot, pin) in args.iter_mut().zip(_residual_arg_pins.iter()) {
+            if let Some(pin) = pin {
+                *slot = pin.get().0 as i64;
+            }
+        }
         let exec_result =
             majit_metainterp::executor::execute_residual_call(call_descr, func_ptr, &args);
         // `pyframe.py execute_frame`'s `finally: ec.leave(self, w_exitvalue,

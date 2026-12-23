@@ -4341,6 +4341,64 @@ fn copy_struct_item_of_str_key_payload_field_is_interior_field_write_of_key() {
     );
 }
 
+/// A one-argument Regular call whose callee path ends
+/// `gc_hook::gc_store_write_barrier` is erased at source translation
+/// (`is_source_write_barrier_call`). Jitcode is produced before the GC
+/// transform, so the call does not survive; the backend rewrite inserts
+/// `COND_CALL_GC_WB` in front of the following store.
+#[test]
+fn gc_store_write_barrier_call_is_erased_from_the_graph() {
+    let ptr_ty = serde_json::json!({
+        "RawPtr": [{"Scalar": {"Integer": {"Unsigned": "U8"}}}, "Mut"]
+    });
+    let unit = serde_json::json!({"Adt": {
+        "id": 0,
+        "builtin": "Tuple",
+        "generics": {"regions": [], "types": [], "const_generics": [], "trait_refs": []}
+    }});
+    let llbc = std_extern_call_fixture(
+        "call_gc_store_write_barrier",
+        &["pyre_object", "gc_hook", "gc_store_write_barrier"],
+        &[ptr_ty],
+        unit,
+    );
+    let graph = crate::test_support::lower_function(&llbc, "call_gc_store_write_barrier")
+        .expect("lower gc_store_write_barrier caller");
+    assert!(
+        !calls_leaf(&graph, "gc_store_write_barrier"),
+        "gc_store_write_barrier call was not erased\n{}",
+        graph.dump()
+    );
+}
+
+/// A one-argument Regular call whose callee leaf is
+/// `gc_store_write_barrier` but whose host path is not
+/// `pyre_object::gc_hook::gc_store_write_barrier` keeps its call.
+#[test]
+fn same_named_gc_store_write_barrier_elsewhere_keeps_its_call() {
+    let ptr_ty = serde_json::json!({
+        "RawPtr": [{"Scalar": {"Integer": {"Unsigned": "U8"}}}, "Mut"]
+    });
+    let unit = serde_json::json!({"Adt": {
+        "id": 0,
+        "builtin": "Tuple",
+        "generics": {"regions": [], "types": [], "const_generics": [], "trait_refs": []}
+    }});
+    let llbc = std_extern_call_fixture(
+        "call_gc_store_write_barrier",
+        &["fixture", "other", "gc_store_write_barrier"],
+        &[ptr_ty],
+        unit,
+    );
+    let graph = crate::test_support::lower_function(&llbc, "call_gc_store_write_barrier")
+        .expect("lower gc_store_write_barrier caller");
+    assert!(
+        calls_leaf(&graph, "gc_store_write_barrier"),
+        "same-named gc_store_write_barrier elsewhere was erased\n{}",
+        graph.dump()
+    );
+}
+
 /// `write_cell`'s in-place `ObjectMutableCell` arm is
 /// `try_gc_write_barrier_prebuilt(cell); cell.w_value = w_value`. It does
 /// not call `try_gc_owns_object` itself. jtransform
@@ -25504,7 +25562,7 @@ fn raw_ptr_is_null_of_gcref_is_bool_of_a_gcref_operand() {
 /// (`llannotation.py` `lltype_to_annotation`). `SomePtr.can_be_none` is
 /// False, so `is_(p, None)` folds (`binaryop.py` `is__default`) and
 /// `transform.py` `transform_dead_code` cuts the null arm of
-/// `ll_dict_lookup_for_store_call`. Keep `eq(bool(p), False)`
+/// `ll_dict_lookup_store_orig`. Keep `eq(bool(p), False)`
 /// (`SomePtr.bool` / `PtrRepr.rtype_bool`).
 #[test]
 fn raw_ptr_is_null_of_typed_items_block_lowers_to_bool() {
@@ -115449,4 +115507,1167 @@ fn live_iter_unit_value_instantiations_split_and_project_concrete_entries() {
         object_key_item, identity_item,
         "each LiveIter suffix must project its own Entry type"
     );
+}
+
+fn pad_by_def_id(decls: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
+    let max_id = decls
+        .iter()
+        .filter_map(|decl| decl.get("def_id")?.as_u64())
+        .max()
+        .unwrap_or(0);
+    let mut out = vec![serde_json::Value::Null; max_id as usize + 1];
+    for decl in decls {
+        let id = decl
+            .get("def_id")
+            .and_then(serde_json::Value::as_u64)
+            .expect("decl def_id") as usize;
+        out[id] = decl;
+    }
+    out
+}
+
+fn fnptr_fn_ty() -> serde_json::Value {
+    unit_fn_ptr()
+}
+
+fn fnptr_adt(id: u64) -> serde_json::Value {
+    serde_json::json!({
+        "Adt": {
+            "id": id,
+            "generics": empty_generics()
+        }
+    })
+}
+
+fn fnptr_fn_def_const(fun_id: u64) -> serde_json::Value {
+    serde_json::json!({"Const": [{
+        "FnDef": {
+            "kind": {"Fun": fun_id},
+            "generics": empty_generics()
+        }
+    }, fnptr_fn_ty()]})
+}
+
+fn fnptr_fn_def_to_fn_ptr(operand: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"UnaryOp": [{"Cast": "FnDefToFnPtr"}, operand]})
+}
+
+fn fnptr_local(index: u64, ty: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "index": index,
+        "name": null,
+        "span": span_json(),
+        "ty": ty
+    })
+}
+
+fn fnptr_typed_local(index: u64, ty: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"kind": {"Local": index}, "ty": ty})
+}
+
+fn fnptr_move_local(index: u64, ty: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"Move": fnptr_typed_local(index, ty)})
+}
+
+fn fnptr_copy_local(index: u64, ty: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"Read": fnptr_typed_local(index, ty)})
+}
+
+fn fnptr_assign_local(
+    index: u64,
+    ty: &serde_json::Value,
+    rvalue: serde_json::Value,
+) -> serde_json::Value {
+    serde_json::json!({
+        "span": span_json(),
+        "kind": {"Assign": [fnptr_typed_local(index, ty), rvalue]}
+    })
+}
+
+fn fnptr_unit_fun(def_id: u64, path: &[&str]) -> serde_json::Value {
+    serde_json::json!({
+        "def_id": def_id,
+        "item_meta": item_meta_json(path, "", true),
+        "signature": {"is_unsafe": false, "inputs": [], "output": interior_unit_ty()},
+        "src": "Normal",
+        "body": {"Unstructured": {
+            "span": span_json(),
+            "locals": {"arg_count": 0, "locals": [fnptr_local(0, &interior_unit_ty())]},
+            "body": [{
+                "statements": [],
+                "kind": "Regular",
+                "terminator": {"span": span_json(), "kind": "Return"}
+            }]
+        }}
+    })
+}
+
+fn fnptr_field_place(
+    local: u64,
+    ptr_ty: &serde_json::Value,
+    struct_ty: serde_json::Value,
+    field_idx: u64,
+) -> serde_json::Value {
+    serde_json::json!({
+        "kind": {"Projection": [
+            {"kind": {"Projection": [
+                {"kind": {"Local": local}, "ty": ptr_ty.clone()},
+                "Deref"
+            ]}, "ty": struct_ty},
+            {"Field": [null, field_idx]}
+        ]},
+        "ty": fnptr_fn_ty()
+    })
+}
+
+fn fnptr_family_members<'a>(
+    rows: &'a [(String, String, String)],
+    struct_path: &str,
+    field: &str,
+) -> Vec<&'a str> {
+    let mut members: Vec<&'a str> = rows
+        .iter()
+        .filter(|(path, name, _)| path == struct_path && name == field)
+        .map(|(_, _, callpath)| callpath.as_str())
+        .collect();
+    members.sort_unstable();
+    members
+}
+
+/// `Callbacks { eq_fn, hash_fn }` copied into `TablePolicy { eq_fn, hash_fn }`:
+/// constructor parameters, a deferred default store, and a field alias.
+fn fnptr_callbacks_table_llbc() -> Llbc {
+    let fn_ty = fnptr_fn_ty();
+    let callbacks_ty = fnptr_adt(0);
+    let policy_ty = fnptr_adt(1);
+    let callbacks_ptr = serde_json::json!({"RawPtr": [callbacks_ty.clone(), "Const"]});
+    let policy_ptr = serde_json::json!({"RawPtr": [policy_ty.clone(), "Mut"]});
+    let types = vec![
+        interior_struct(
+            0,
+            &["c", "mod", "Callbacks"],
+            &[("eq_fn", fn_ty.clone()), ("hash_fn", fn_ty.clone())],
+            16,
+            &[0, 8],
+            false,
+        ),
+        interior_struct(
+            1,
+            &["c", "mod", "TablePolicy"],
+            &[("eq_fn", fn_ty.clone()), ("hash_fn", fn_ty.clone())],
+            16,
+            &[0, 8],
+            false,
+        ),
+    ];
+    let ctor = serde_json::json!({
+        "def_id": 10,
+        "item_meta": item_meta_json(&["c", "mod", "callbacks_new"], "", true),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [fn_ty.clone(), fn_ty.clone()],
+            "output": callbacks_ty.clone()
+        },
+        "src": "Normal",
+        "body": {"Unstructured": {
+            "span": span_json(),
+            "locals": {"arg_count": 2, "locals": [
+                fnptr_local(0, &callbacks_ty),
+                fnptr_local(1, &fn_ty),
+                fnptr_local(2, &fn_ty)
+            ]},
+            "body": [{
+                "statements": [fnptr_assign_local(
+                    0,
+                    &callbacks_ty,
+                    serde_json::json!({"Aggregate": [{"Adt": [0, null]}, [
+                        fnptr_move_local(1, &fn_ty),
+                        fnptr_move_local(2, &fn_ty)
+                    ]]})
+                )],
+                "kind": "Regular",
+                "terminator": {"span": span_json(), "kind": "Return"}
+            }]
+        }}
+    });
+    let call_ctor = |def_id: u64, path: &[&str], eq_id: u64, hash_id: u64| {
+        serde_json::json!({
+            "def_id": def_id,
+            "item_meta": item_meta_json(path, "", true),
+            "signature": {"is_unsafe": false, "inputs": [], "output": interior_unit_ty()},
+            "src": "Normal",
+            "body": {"Unstructured": {
+                "span": span_json(),
+                "locals": {"arg_count": 0, "locals": [
+                    fnptr_local(0, &interior_unit_ty()),
+                    fnptr_local(1, &fn_ty),
+                    fnptr_local(2, &fn_ty),
+                    fnptr_local(3, &callbacks_ty)
+                ]},
+                "body": [
+                    {
+                        "statements": [
+                            fnptr_assign_local(1, &fn_ty, fnptr_fn_def_to_fn_ptr(fnptr_fn_def_const(eq_id))),
+                            fnptr_assign_local(2, &fn_ty, fnptr_fn_def_to_fn_ptr(fnptr_fn_def_const(hash_id)))
+                        ],
+                        "kind": "Regular",
+                        "terminator": {"span": span_json(), "kind": {"Call": {
+                            "call": {
+                                "func": {"Regular": {
+                                    "kind": {"Fun": 10},
+                                    "generics": empty_generics()
+                                }},
+                                "args": [
+                                    fnptr_move_local(1, &fn_ty),
+                                    fnptr_move_local(2, &fn_ty)
+                                ]
+                            },
+                            "dest": fnptr_typed_local(3, &callbacks_ty),
+                            "target": 1,
+                            "on_unwind": 1
+                        }}}
+                    },
+                    {
+                        "statements": [],
+                        "kind": "Regular",
+                        "terminator": {"span": span_json(), "kind": "Return"}
+                    }
+                ]
+            }}
+        })
+    };
+    let deferred_default = serde_json::json!({
+        "def_id": 13,
+        "item_meta": item_meta_json(&["c", "mod", "callbacks_deferred"], "", true),
+        "signature": {"is_unsafe": false, "inputs": [], "output": callbacks_ty.clone()},
+        "src": "Normal",
+        "body": {"Unstructured": {
+            "span": span_json(),
+            "locals": {"arg_count": 0, "locals": [
+                fnptr_local(0, &callbacks_ty),
+                fnptr_local(1, &fn_ty),
+                fnptr_local(2, &fn_ty)
+            ]},
+            "body": [{
+                "statements": [
+                    fnptr_assign_local(1, &fn_ty, fnptr_fn_def_to_fn_ptr(fnptr_fn_def_const(1))),
+                    fnptr_assign_local(2, &fn_ty, fnptr_fn_def_to_fn_ptr(fnptr_fn_def_const(4))),
+                    fnptr_assign_local(
+                        0,
+                        &callbacks_ty,
+                        serde_json::json!({"Aggregate": [{"Adt": [0, null]}, [
+                            fnptr_move_local(1, &fn_ty),
+                            fnptr_move_local(2, &fn_ty)
+                        ]]})
+                    )
+                ],
+                "kind": "Regular",
+                "terminator": {"span": span_json(), "kind": "Return"}
+            }]
+        }}
+    });
+    let copy = serde_json::json!({
+        "def_id": 14,
+        "item_meta": item_meta_json(&["c", "mod", "copy_callbacks"], "", true),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [callbacks_ptr.clone(), policy_ptr.clone()],
+            "output": interior_unit_ty()
+        },
+        "src": "Normal",
+        "body": {"Unstructured": {
+            "span": span_json(),
+            "locals": {"arg_count": 2, "locals": [
+                fnptr_local(0, &interior_unit_ty()),
+                fnptr_local(1, &callbacks_ptr),
+                fnptr_local(2, &policy_ptr)
+            ]},
+            "body": [{
+                "statements": [
+                    serde_json::json!({
+                        "span": span_json(),
+                        "kind": {"Assign": [
+                            fnptr_field_place(2, &policy_ptr, policy_ty.clone(), 0),
+                            serde_json::json!({"Use": [
+                                {"Read": fnptr_field_place(1, &callbacks_ptr, callbacks_ty.clone(), 0)},
+                                "No"
+                            ]})
+                        ]}
+                    }),
+                    serde_json::json!({
+                        "span": span_json(),
+                        "kind": {"Assign": [
+                            fnptr_field_place(2, &policy_ptr, policy_ty.clone(), 1),
+                            serde_json::json!({"Use": [
+                                {"Read": fnptr_field_place(1, &callbacks_ptr, callbacks_ty.clone(), 1)},
+                                "No"
+                            ]})
+                        ]}
+                    })
+                ],
+                "kind": "Regular",
+                "terminator": {"span": span_json(), "kind": "Return"}
+            }]
+        }}
+    });
+    let call_stored = |def_id: u64, path: &[&str], field_idx: u64| {
+        serde_json::json!({
+            "def_id": def_id,
+            "item_meta": item_meta_json(path, "", true),
+            "signature": {
+                "is_unsafe": false,
+                "inputs": [policy_ptr.clone()],
+                "output": interior_unit_ty()
+            },
+            "src": "Normal",
+            "body": {"Unstructured": {
+                "span": span_json(),
+                "locals": {"arg_count": 1, "locals": [
+                    fnptr_local(0, &interior_unit_ty()),
+                    fnptr_local(1, &policy_ptr),
+                    fnptr_local(2, &fn_ty)
+                ]},
+                "body": [
+                    {
+                        "statements": [fnptr_assign_local(
+                            2,
+                            &fn_ty,
+                            serde_json::json!({"Use": [
+                                {"Read": fnptr_field_place(1, &policy_ptr, policy_ty.clone(), field_idx)},
+                                "No"
+                            ]})
+                        )],
+                        "kind": "Regular",
+                        "terminator": {"span": span_json(), "kind": {"Call": {
+                            "call": {
+                                "func": {"Dynamic": [
+                                    fnptr_copy_local(2, &fn_ty),
+                                    {"regions": []}
+                                ]},
+                                "args": []
+                            },
+                            "dest": fnptr_typed_local(0, &interior_unit_ty()),
+                            "target": 1,
+                            "on_unwind": 1
+                        }}}
+                    },
+                    {
+                        "statements": [],
+                        "kind": "Regular",
+                        "terminator": {"span": span_json(), "kind": "Return"}
+                    }
+                ]
+            }}
+        })
+    };
+    llbc_with_types_funs_globals(
+        "c",
+        types,
+        pad_by_def_id(vec![
+            fnptr_unit_fun(1, &["c", "mod", "deferred_eq"]),
+            fnptr_unit_fun(2, &["c", "mod", "trampoline_eq"]),
+            fnptr_unit_fun(3, &["c", "mod", "unicode_eq"]),
+            fnptr_unit_fun(4, &["c", "mod", "deferred_hash"]),
+            fnptr_unit_fun(5, &["c", "mod", "trampoline_hash"]),
+            fnptr_unit_fun(6, &["c", "mod", "unicode_hash"]),
+            ctor,
+            call_ctor(11, &["c", "mod", "call_trampoline"], 2, 5),
+            call_ctor(12, &["c", "mod", "call_unicode"], 3, 6),
+            deferred_default,
+            copy,
+            call_stored(15, &["c", "mod", "call_hash_fn"], 1),
+            call_stored(16, &["c", "mod", "call_eq_fn"], 0),
+        ]),
+        vec![],
+    )
+}
+
+/// Constructor parameters, a deferred default member, and a `Callbacks` →
+/// `TablePolicy` field alias union the same FunDecl set on both structs.
+#[test]
+fn fnptr_field_family_unions_callbacks_copied_into_table_policy() {
+    let llbc = fnptr_callbacks_table_llbc();
+    let rows = super::discover_fnptr_field_families(&llbc);
+    let eq_members = [
+        "c::mod::deferred_eq",
+        "c::mod::trampoline_eq",
+        "c::mod::unicode_eq",
+    ];
+    let hash_members = [
+        "c::mod::deferred_hash",
+        "c::mod::trampoline_hash",
+        "c::mod::unicode_hash",
+    ];
+    for owner in ["mod::Callbacks", "mod::TablePolicy"] {
+        assert_eq!(
+            fnptr_family_members(&rows, owner, "eq_fn"),
+            eq_members,
+            "{owner}.eq_fn members: {rows:?}"
+        );
+        assert_eq!(
+            fnptr_family_members(&rows, owner, "hash_fn"),
+            hash_members,
+            "{owner}.hash_fn members: {rows:?}"
+        );
+    }
+}
+
+/// A Dynamic call through the stored `TablePolicy` field is
+/// `IndirectCall` with `IndirectFamilyKey::FnPtrField`. After
+/// `CallControl::find_all_graphs_for_tests` (which materializes deferred
+/// families) the filled `graphs` set is every harvested member.
+#[test]
+fn fnptr_field_call_through_stored_field_is_indirect_family() {
+    use crate::call::CallControl;
+    use crate::model::IndirectFamilyKey;
+    use crate::parse::CallPath;
+    use crate::translator::rtyper::rpbc::lower_indirect_calls;
+
+    let llbc = fnptr_callbacks_table_llbc();
+    let rows = super::discover_fnptr_field_families(&llbc);
+    let graph = lower_interior(&llbc, "call_hash_fn");
+    let ops = graph_ops(&graph);
+    let indirect = ops.iter().find_map(|op| match &op.kind {
+        OpKind::IndirectCall {
+            graphs, family_key, ..
+        } => Some((graphs, family_key)),
+        _ => None,
+    });
+    let (graphs, family_key) =
+        indirect.unwrap_or_else(|| panic!("IndirectCall missing; ops={ops:?}"));
+    assert!(
+        graphs.is_none(),
+        "frontend leaves graphs deferred; got {graphs:?}"
+    );
+    match family_key {
+        Some(IndirectFamilyKey::FnPtrField {
+            struct_path,
+            field_name,
+        }) => {
+            assert_eq!(struct_path, "mod::TablePolicy");
+            assert_eq!(field_name, "hash_fn");
+        }
+        other => panic!("expected FnPtrField family key, got {other:?}"),
+    }
+
+    let mut cc = CallControl::new();
+    let hash_members = fnptr_family_members(&rows, "mod::TablePolicy", "hash_fn");
+    assert!(
+        !hash_members.is_empty(),
+        "hash family must be nonempty: {rows:?}"
+    );
+    for member in &hash_members {
+        let path = CallPath::from_segments(member.split("::"));
+        cc.register_fnptr_field_family_path("mod::TablePolicy", "hash_fn", path.clone());
+        cc.register_function_graph(path, FunctionGraph::new((*member).to_string()));
+    }
+    let caller = CallPath::from_segments(["c", "mod", "call_hash_fn"]);
+    cc.register_function_graph(caller, graph.clone());
+    cc.find_all_graphs_for_tests();
+    let mut filled = graph;
+    lower_indirect_calls(&mut filled, &cc);
+    let filled_ops = graph_ops(&filled);
+    let filled_graphs = filled_ops.iter().find_map(|op| match &op.kind {
+        OpKind::IndirectCall { graphs, .. } => graphs.as_ref(),
+        _ => None,
+    });
+    let filled_graphs = filled_graphs
+        .unwrap_or_else(|| panic!("filled IndirectCall missing graphs; ops={filled_ops:?}"));
+    let filled_names: Vec<String> = filled_graphs
+        .iter()
+        .map(|p| p.segments.join("::"))
+        .collect();
+    for member in &hash_members {
+        assert!(
+            filled_names.iter().any(|name| name == member),
+            "materialized graphs missing {member}: {filled_names:?}"
+        );
+    }
+    assert_eq!(filled_names.len(), hash_members.len());
+}
+
+/// `&(*p).policy` of a GC-classed owner, where `policy` is an inline
+/// nested struct at a nonzero offset, stays the `RawAddr` refusal.
+#[test]
+fn fnptr_gc_inline_substruct_borrow_aborts_rawaddr() {
+    let i64_ty = interior_i64();
+    let fn_ty = fnptr_fn_ty();
+    let table_ty = interior_adt(0);
+    let callbacks_ty = interior_adt(1);
+    let table_ptr = interior_raw_mut(table_ty.clone());
+    let shared_callbacks = interior_shared(callbacks_ty.clone());
+    let field_place = serde_json::json!({
+        "kind": {
+            "Projection": [
+                interior_deref(1, &table_ptr, &table_ty),
+                {"Field": [{"Adt": [0, null]}, 1]}
+            ]
+        },
+        "ty": callbacks_ty
+    });
+    let caller = interior_caller(
+        "borrow_policy",
+        1,
+        vec![table_ptr.clone()],
+        shared_callbacks.clone(),
+        vec![
+            interior_local(0, None, &shared_callbacks),
+            interior_local(1, Some("table"), &table_ptr),
+        ],
+        vec![interior_bb(
+            vec![assign_shared_field_borrow(
+                interior_place(0, &shared_callbacks),
+                field_place,
+            )],
+            interior_return(),
+        )],
+    );
+    let table_decl = interior_c_struct(
+        0,
+        &["fixture", "Table"],
+        &[("hdr", i64_ty), ("policy", callbacks_ty.clone())],
+        24,
+        &[0, 8],
+        false,
+    );
+    let callbacks_decl = interior_c_struct(
+        1,
+        &["fixture", "Callbacks"],
+        &[("eq_fn", fn_ty.clone()), ("hash_fn", fn_ty)],
+        16,
+        &[0, 8],
+        false,
+    );
+    let llbc = llbc_with_declared_gc(
+        "fixture",
+        vec![table_decl, callbacks_decl],
+        vec![caller],
+        &[0],
+    );
+    let graph = lower_interior(&llbc, "borrow_policy");
+    let ops = graph_ops(&graph);
+    assert!(
+        ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::Abort {
+                kind: crate::model::UnknownKind::UnsupportedExpr {
+                    variant: crate::model::UnsupportedExprKind::RawAddr,
+                },
+            }
+        )),
+        "nonzero GC inline substructure borrow must RawAddr-abort; ops={ops:?}"
+    );
+}
+
+/// Generic declared-GC `Table<i64>` with a nonzero-offset inline
+/// `Callbacks { eq_fn, hash_fn }`. The harvested GC seed is the
+/// template identity; the use-site owner is the instantiation.
+fn generic_gc_inline_callbacks_table_llbc() -> Llbc {
+    let i64_ty = interior_i64();
+    let fn_ty = fnptr_fn_ty();
+    let typevar = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
+    let table_ty = interior_adt_with(0, vec![i64_ty]);
+    let callbacks_ty = interior_adt(1);
+    let table_ptr = interior_raw_mut(table_ty.clone());
+    let deref = interior_deref(1, &table_ptr, &table_ty);
+    let callbacks_place = serde_json::json!({
+        "kind": {
+            "Projection": [deref, {"Field": [null, 1]}]
+        },
+        "ty": callbacks_ty
+    });
+    let hash_fn_place = serde_json::json!({
+        "kind": {
+            "Projection": [callbacks_place, {"Field": [null, 1]}]
+        },
+        "ty": fn_ty
+    });
+    let caller = interior_caller(
+        "read_hash_fn",
+        1,
+        vec![table_ptr.clone()],
+        fn_ty.clone(),
+        vec![
+            interior_local(0, None, &fn_ty),
+            interior_local(1, Some("table"), &table_ptr),
+        ],
+        vec![interior_bb(
+            vec![interior_assign(
+                interior_place(0, &fn_ty),
+                interior_use(hash_fn_place),
+            )],
+            interior_return(),
+        )],
+    );
+    let table_decl = interior_c_struct(
+        0,
+        &["fixture", "Table"],
+        &[("hdr", typevar), ("callbacks", callbacks_ty.clone())],
+        24,
+        &[0, 8],
+        false,
+    );
+    let callbacks_decl = interior_c_struct(
+        1,
+        &["fixture", "Callbacks"],
+        &[("eq_fn", fn_ty.clone()), ("hash_fn", fn_ty)],
+        16,
+        &[0, 8],
+        false,
+    );
+    llbc_with_declared_gc(
+        "fixture",
+        vec![table_decl, callbacks_decl],
+        vec![caller],
+        &[0],
+    )
+}
+
+fn register_generic_gc_table_template(llbc: &Llbc) -> parking_lot::MutexGuard<'static, ()> {
+    let template = super::struct_id_for_type_decl(llbc.type_by_id(0).expect("Table decl"));
+    crate::test_support::register_struct_ids_serialized(std::collections::HashMap::from([
+        ("Table".to_string(), Some(template)),
+        ("fixture::Table".to_string(), Some(template)),
+    ]))
+}
+
+/// `(*table).callbacks.hash_fn` on a generic declared-GC owner is one
+/// Int-banked leaf `FieldRead` of `callbacks.hash_fn` on the outer
+/// object. Exact `gc_struct_ids.contains` misses the instantiated
+/// identity; `struct_id_is_declared_gc` accepts the template seed.
+#[test]
+fn generic_gc_inline_callbacks_hash_fn_is_one_int_field_read() {
+    let llbc = generic_gc_inline_callbacks_table_llbc();
+    let template = super::struct_id_for_type_decl(llbc.type_by_id(0).expect("Table decl"));
+    let gc = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
+    assert!(
+        gc.contains(&template),
+        "GcType harvest seeds the Table template"
+    );
+    let _registry = register_generic_gc_table_template(&llbc);
+    let graph = lower_interior(&llbc, "read_hash_fn");
+    let ops = graph_ops(&graph);
+    let table = graph
+        .block(graph.startblock)
+        .inputargs
+        .first()
+        .expect("table is the first inputarg");
+    let reads: Vec<_> = ops
+        .iter()
+        .filter(|op| matches!(&op.kind, OpKind::FieldRead { .. }))
+        .collect();
+    assert_eq!(
+        reads.len(),
+        1,
+        "nested callback leaf must be one FieldRead; ops={ops:?}"
+    );
+    let OpKind::FieldRead {
+        base, field, ty, ..
+    } = &reads[0].kind
+    else {
+        unreachable!("filtered FieldRead");
+    };
+    assert_eq!(
+        field.name, "callbacks.hash_fn",
+        "flattened leaf name; field={field:?}"
+    );
+    let owner = field
+        .owner_root
+        .as_deref()
+        .expect("flattened read names the outer table");
+    assert!(
+        owner.contains("Table"),
+        "owner is the outer table identity, got {owner}"
+    );
+    let owner_id = field.owner_id.expect("owner_id is the instantiated table");
+    assert_ne!(
+        owner_id, template,
+        "use-site Table<i64> must differ from the harvested template"
+    );
+    assert!(
+        !gc.contains(&owner_id),
+        "instantiated id is absent from the harvested exact set"
+    );
+    assert!(
+        super::struct_id_is_declared_gc(&gc, owner_id, owner),
+        "generic template seed classifies the instantiated owner as GC"
+    );
+    assert_eq!(*ty, ValueType::Int, "FnPtr leaf is Int-banked; ty={ty:?}");
+    assert_eq!(base, table, "leaf base is the outer table object");
+    assert!(
+        !ops.iter().any(|op| match &op.kind {
+            OpKind::FieldRead { field, .. } => {
+                field.name == "callbacks" || field.name == "hash_fn"
+            }
+            _ => false,
+        }),
+        "must not emit a whole-callbacks or unsuffixed hash_fn read; ops={ops:?}"
+    );
+}
+
+/// The flattened generic-GC callback leaf assembles as `getfield_gc_i`,
+/// not `getfield_gc_r`. Descriptor offset 56 is the product-layout
+/// `fielddescrof` test; the closed FnPtrField family is
+/// `fnptr_field_call_through_stored_field_is_indirect_family`.
+#[test]
+fn flattened_generic_gc_callback_leaf_assembles_getfield_gc_i() {
+    use crate::assembler::{Assembler, AssemblerExt};
+    use crate::flatten::flatten_graph;
+
+    let llbc = generic_gc_inline_callbacks_table_llbc();
+    let _registry = register_generic_gc_table_template(&llbc);
+    let graph = lower_interior(&llbc, "read_hash_fn");
+    let mut transformed = crate::jtransform::transform_graph(
+        &graph,
+        &crate::jtransform::GraphTransformConfig::default(),
+    )
+    .graph;
+    crate::codewriter::type_state::promote_gc_field_bases(&mut transformed, None);
+    crate::regalloc::augment_canonical_exceptblock_on_graph(&mut transformed);
+    let mut regallocs = crate::regalloc::perform_all_register_allocations(&transformed);
+    let mut flat = flatten_graph(&transformed, &mut regallocs);
+    let mut asm = Assembler::new();
+    let _ = asm.assemble(&mut flat, &regallocs);
+    let keys: Vec<&str> = asm.insns.keys().map(String::as_str).collect();
+    assert!(
+        keys.iter()
+            .any(|k| k.starts_with("getfield_gc_i") || *k == "getfield_gc_i/rd>i"),
+        "flattened Int callback leaf assembles getfield_gc_i, got {keys:?}"
+    );
+    assert!(
+        !keys.iter().any(|k| k.starts_with("getfield_gc_r")),
+        "flattened Int callback leaf must not assemble getfield_gc_r, got {keys:?}"
+    );
+}
+
+fn fnptr_nested_inline_policy_llbc() -> Llbc {
+    let i64_ty = interior_i64();
+    let fn_ty = fnptr_fn_ty();
+    let outer_ty = fnptr_adt(0);
+    let policy_ty = fnptr_adt(1);
+    let callbacks_ty = fnptr_adt(2);
+    let outer_ptr = interior_raw_mut(outer_ty.clone());
+    let callbacks_ptr = serde_json::json!({"RawPtr": [callbacks_ty.clone(), "Const"]});
+    let types = vec![
+        interior_c_struct(
+            0,
+            &["c", "mod", "Outer"],
+            &[("hdr", i64_ty), ("inline_policy", policy_ty.clone())],
+            24,
+            &[0, 8],
+            false,
+        ),
+        interior_c_struct(
+            1,
+            &["c", "mod", "Policy"],
+            &[("eq_fn", fn_ty.clone()), ("hash_fn", fn_ty.clone())],
+            16,
+            &[0, 8],
+            false,
+        ),
+        interior_c_struct(
+            2,
+            &["c", "mod", "Callbacks"],
+            &[("eq_fn", fn_ty.clone()), ("hash_fn", fn_ty.clone())],
+            16,
+            &[0, 8],
+            false,
+        ),
+    ];
+    let with_callbacks = serde_json::json!({
+        "def_id": 10,
+        "item_meta": item_meta_json(&["c", "mod", "with_callbacks"], "", true),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [fn_ty.clone(), fn_ty.clone()],
+            "output": policy_ty.clone()
+        },
+        "src": "Normal",
+        "body": {"Unstructured": {
+            "span": span_json(),
+            "locals": {"arg_count": 2, "locals": [
+                fnptr_local(0, &policy_ty),
+                fnptr_local(1, &fn_ty),
+                fnptr_local(2, &fn_ty)
+            ]},
+            "body": [{
+                "statements": [fnptr_assign_local(
+                    0,
+                    &policy_ty,
+                    serde_json::json!({"Aggregate": [{"Adt": [1, null]}, [
+                        fnptr_move_local(1, &fn_ty),
+                        fnptr_move_local(2, &fn_ty)
+                    ]]})
+                )],
+                "kind": "Regular",
+                "terminator": {"span": span_json(), "kind": "Return"}
+            }]
+        }}
+    });
+    let store_trampolines = serde_json::json!({
+        "def_id": 11,
+        "item_meta": item_meta_json(&["c", "mod", "store_trampolines"], "", true),
+        "signature": {"is_unsafe": false, "inputs": [], "output": callbacks_ty.clone()},
+        "src": "Normal",
+        "body": {"Unstructured": {
+            "span": span_json(),
+            "locals": {"arg_count": 0, "locals": [
+                fnptr_local(0, &callbacks_ty),
+                fnptr_local(1, &fn_ty),
+                fnptr_local(2, &fn_ty)
+            ]},
+            "body": [{
+                "statements": [
+                    fnptr_assign_local(1, &fn_ty, fnptr_fn_def_to_fn_ptr(fnptr_fn_def_const(2))),
+                    fnptr_assign_local(2, &fn_ty, fnptr_fn_def_to_fn_ptr(fnptr_fn_def_const(5))),
+                    fnptr_assign_local(
+                        0,
+                        &callbacks_ty,
+                        serde_json::json!({"Aggregate": [{"Adt": [2, null]}, [
+                            fnptr_move_local(1, &fn_ty),
+                            fnptr_move_local(2, &fn_ty)
+                        ]]})
+                    )
+                ],
+                "kind": "Regular",
+                "terminator": {"span": span_json(), "kind": "Return"}
+            }]
+        }}
+    });
+    let from_alias = serde_json::json!({
+        "def_id": 12,
+        "item_meta": item_meta_json(&["c", "mod", "from_alias"], "", true),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [callbacks_ptr.clone()],
+            "output": interior_unit_ty()
+        },
+        "src": "Normal",
+        "body": {"Unstructured": {
+            "span": span_json(),
+            "locals": {"arg_count": 1, "locals": [
+                fnptr_local(0, &interior_unit_ty()),
+                fnptr_local(1, &callbacks_ptr),
+                fnptr_local(2, &fn_ty),
+                fnptr_local(3, &fn_ty),
+                fnptr_local(4, &policy_ty)
+            ]},
+            "body": [
+                {
+                    "statements": [
+                        fnptr_assign_local(
+                            2,
+                            &fn_ty,
+                            serde_json::json!({"Use": [
+                                {"Read": fnptr_field_place(1, &callbacks_ptr, callbacks_ty.clone(), 0)},
+                                "No"
+                            ]})
+                        ),
+                        fnptr_assign_local(
+                            3,
+                            &fn_ty,
+                            serde_json::json!({"Use": [
+                                {"Read": fnptr_field_place(1, &callbacks_ptr, callbacks_ty.clone(), 1)},
+                                "No"
+                            ]})
+                        )
+                    ],
+                    "kind": "Regular",
+                    "terminator": {"span": span_json(), "kind": {"Call": {
+                        "call": {
+                            "func": {"Regular": {
+                                "kind": {"Fun": 10},
+                                "generics": empty_generics()
+                            }},
+                            "args": [
+                                fnptr_copy_local(2, &fn_ty),
+                                fnptr_copy_local(3, &fn_ty)
+                            ]
+                        },
+                        "dest": fnptr_typed_local(4, &policy_ty),
+                        "target": 1,
+                        "on_unwind": 1
+                    }}}
+                },
+                {
+                    "statements": [],
+                    "kind": "Regular",
+                    "terminator": {"span": span_json(), "kind": "Return"}
+                }
+            ]
+        }}
+    });
+    let call_ctor = |def_id: u64, path: &[&str], eq_id: u64, hash_id: u64| {
+        serde_json::json!({
+            "def_id": def_id,
+            "item_meta": item_meta_json(path, "", true),
+            "signature": {"is_unsafe": false, "inputs": [], "output": interior_unit_ty()},
+            "src": "Normal",
+            "body": {"Unstructured": {
+                "span": span_json(),
+                "locals": {"arg_count": 0, "locals": [
+                    fnptr_local(0, &interior_unit_ty()),
+                    fnptr_local(1, &fn_ty),
+                    fnptr_local(2, &fn_ty),
+                    fnptr_local(3, &policy_ty)
+                ]},
+                "body": [
+                    {
+                        "statements": [
+                            fnptr_assign_local(1, &fn_ty, fnptr_fn_def_to_fn_ptr(fnptr_fn_def_const(eq_id))),
+                            fnptr_assign_local(2, &fn_ty, fnptr_fn_def_to_fn_ptr(fnptr_fn_def_const(hash_id)))
+                        ],
+                        "kind": "Regular",
+                        "terminator": {"span": span_json(), "kind": {"Call": {
+                            "call": {
+                                "func": {"Regular": {
+                                    "kind": {"Fun": 10},
+                                    "generics": empty_generics()
+                                }},
+                                "args": [
+                                    fnptr_move_local(1, &fn_ty),
+                                    fnptr_move_local(2, &fn_ty)
+                                ]
+                            },
+                            "dest": fnptr_typed_local(3, &policy_ty),
+                            "target": 1,
+                            "on_unwind": 1
+                        }}}
+                    },
+                    {
+                        "statements": [],
+                        "kind": "Regular",
+                        "terminator": {"span": span_json(), "kind": "Return"}
+                    }
+                ]
+            }}
+        })
+    };
+    let deref = interior_deref(1, &outer_ptr, &outer_ty);
+    let policy_place = serde_json::json!({
+        "kind": {"Projection": [deref, {"Field": [null, 1]}]},
+        "ty": policy_ty
+    });
+    let call_stored = |def_id: u64, path: &[&str], field_idx: u64| {
+        let field_place = serde_json::json!({
+            "kind": {"Projection": [policy_place.clone(), {"Field": [null, field_idx]}]},
+            "ty": fn_ty
+        });
+        serde_json::json!({
+            "def_id": def_id,
+            "item_meta": item_meta_json(path, "", true),
+            "signature": {
+                "is_unsafe": false,
+                "inputs": [outer_ptr.clone()],
+                "output": interior_unit_ty()
+            },
+            "src": "Normal",
+            "body": {"Unstructured": {
+                "span": span_json(),
+                "locals": {"arg_count": 1, "locals": [
+                    fnptr_local(0, &interior_unit_ty()),
+                    fnptr_local(1, &outer_ptr),
+                    fnptr_local(2, &fn_ty)
+                ]},
+                "body": [
+                    {
+                        "statements": [fnptr_assign_local(
+                            2,
+                            &fn_ty,
+                            serde_json::json!({"Use": [{"Read": field_place}, "No"]})
+                        )],
+                        "kind": "Regular",
+                        "terminator": {"span": span_json(), "kind": {"Call": {
+                            "call": {
+                                "func": {"Dynamic": [
+                                    fnptr_copy_local(2, &fn_ty),
+                                    {"regions": []}
+                                ]},
+                                "args": []
+                            },
+                            "dest": fnptr_typed_local(0, &interior_unit_ty()),
+                            "target": 1,
+                            "on_unwind": 1
+                        }}}
+                    },
+                    {
+                        "statements": [],
+                        "kind": "Regular",
+                        "terminator": {"span": span_json(), "kind": "Return"}
+                    }
+                ]
+            }}
+        })
+    };
+    llbc_with_declared_gc(
+        "c",
+        types,
+        pad_by_def_id(vec![
+            fnptr_unit_fun(1, &["c", "mod", "deferred_eq"]),
+            fnptr_unit_fun(2, &["c", "mod", "trampoline_eq"]),
+            fnptr_unit_fun(3, &["c", "mod", "typed_eq"]),
+            fnptr_unit_fun(4, &["c", "mod", "deferred_hash"]),
+            fnptr_unit_fun(5, &["c", "mod", "trampoline_hash"]),
+            fnptr_unit_fun(6, &["c", "mod", "typed_hash"]),
+            with_callbacks,
+            store_trampolines,
+            from_alias,
+            call_ctor(13, &["c", "mod", "call_deferred"], 1, 4),
+            call_ctor(14, &["c", "mod", "call_typed"], 3, 6),
+            call_stored(15, &["c", "mod", "call_hash_fn"], 1),
+            call_stored(16, &["c", "mod", "call_eq_fn"], 0),
+        ]),
+        &[0],
+    )
+}
+
+fn fnptr_op_is_dyn_call(op: &SpaceOperation) -> bool {
+    match &op.kind {
+        OpKind::Call {
+            target: CallTarget::FunctionPath { segments, .. },
+            ..
+        } => segments.as_slice() == ["__dyn_call"],
+        _ => false,
+    }
+}
+
+fn assert_nested_inline_call_is_indirect_inner_family(caller: &str, field_name: &str) {
+    use crate::model::IndirectFamilyKey;
+
+    let llbc = fnptr_nested_inline_policy_llbc();
+    let rows = super::discover_fnptr_field_families(&llbc);
+    assert!(
+        !fnptr_family_members(&rows, "mod::Policy", field_name).is_empty(),
+        "Policy.{field_name} must be published: {rows:?}"
+    );
+    let graph = lower_interior(&llbc, caller);
+    let ops = graph_ops(&graph);
+    let reads: Vec<_> = ops
+        .iter()
+        .filter(|op| matches!(&op.kind, OpKind::FieldRead { .. }))
+        .collect();
+    assert_eq!(
+        reads.len(),
+        1,
+        "nested policy leaf must be one FieldRead; ops={ops:?}"
+    );
+    let OpKind::FieldRead { field, ty, .. } = &reads[0].kind else {
+        unreachable!("filtered FieldRead");
+    };
+    assert_eq!(
+        field.name,
+        format!("inline_policy.{field_name}"),
+        "flattened leaf name; field={field:?}"
+    );
+    assert_eq!(*ty, ValueType::Int, "FnPtr leaf is Int-banked; ty={ty:?}");
+    let indirect = ops.iter().find_map(|op| match &op.kind {
+        OpKind::IndirectCall { family_key, .. } => Some(family_key),
+        _ => None,
+    });
+    let family_key = indirect.unwrap_or_else(|| panic!("IndirectCall missing; ops={ops:?}"));
+    match family_key {
+        Some(IndirectFamilyKey::FnPtrField {
+            struct_path,
+            field_name: got_field,
+        }) => {
+            assert_eq!(struct_path, "mod::Policy");
+            assert_eq!(got_field, field_name);
+        }
+        other => panic!("expected inner Policy FnPtrField key, got {other:?}"),
+    }
+    assert!(
+        !ops.iter().any(|op| fnptr_op_is_dyn_call(op)),
+        "nested inline call must not emit Call(__dyn_call); ops={ops:?}"
+    );
+}
+
+fn assert_fnptr_field_lowers_int_guard_and_ict(caller: &str, field_name: &str) {
+    use crate::call::CallControl;
+    use crate::jtransform::{GraphTransformConfig, Transformer};
+    use crate::parse::CallPath;
+    use crate::translator::rtyper::rpbc::lower_indirect_calls;
+
+    let llbc = fnptr_nested_inline_policy_llbc();
+    let rows = super::discover_fnptr_field_families(&llbc);
+    let members = fnptr_family_members(&rows, "mod::Policy", field_name);
+    assert!(
+        !members.is_empty(),
+        "Policy.{field_name} family must be nonempty: {rows:?}"
+    );
+    let graph = lower_interior(&llbc, caller);
+    let mut cc = CallControl::new();
+    for member in &members {
+        let path = CallPath::from_segments(member.split("::"));
+        cc.register_fnptr_field_family_path("mod::Policy", field_name, path.clone());
+        cc.register_function_graph(path, FunctionGraph::new((*member).to_string()));
+    }
+    let caller_path = CallPath::from_segments(["c", "mod", caller]);
+    cc.register_function_graph(caller_path, graph.clone());
+    cc.find_all_graphs_for_tests();
+    let mut filled = graph;
+    lower_indirect_calls(&mut filled, &cc);
+    let config = GraphTransformConfig::default();
+    let mut transformer = Transformer::new(&config).with_callcontrol(&mut cc);
+    let transformed = transformer.transform(&filled);
+    let ops = graph_ops(&transformed.graph);
+    let guard_pos = ops
+        .iter()
+        .position(|op| matches!(&op.kind, OpKind::GuardValue { kind_char: 'i', .. }));
+    let residual_pos = ops.iter().position(|op| {
+        matches!(
+            &op.kind,
+            OpKind::CallResidual {
+                indirect_targets: Some(_),
+                ..
+            }
+        )
+    });
+    let guard_pos = guard_pos.unwrap_or_else(|| panic!("missing int_guard_value/i; ops={ops:?}"));
+    let residual_pos =
+        residual_pos.unwrap_or_else(|| panic!("missing residual IndirectCallTargets; ops={ops:?}"));
+    assert!(
+        guard_pos < residual_pos,
+        "int_guard_value/i must precede the residual call; ops={ops:?}"
+    );
+    let OpKind::CallResidual {
+        indirect_targets: Some(targets),
+        ..
+    } = &ops[residual_pos].kind
+    else {
+        unreachable!("filtered CallResidual");
+    };
+    assert_eq!(
+        targets.lst.len(),
+        members.len(),
+        "IndirectCallTargets must list every member; members={members:?} ops={ops:?}"
+    );
+}
+
+/// Nested flattened call through `Outer.inline_policy.hash_fn` is one
+/// integer `FieldRead` plus `IndirectCall` keyed to the inner Policy leaf.
+#[test]
+fn fnptr_field_nested_inline_hash_call_is_indirect_inner_family() {
+    assert_nested_inline_call_is_indirect_inner_family("call_hash_fn", "hash_fn");
+}
+
+/// Nested flattened call through `Outer.inline_policy.eq_fn` is the
+/// equality counterpart of the hash nested-call test.
+#[test]
+fn fnptr_field_nested_inline_eq_call_is_indirect_inner_family() {
+    assert_nested_inline_call_is_indirect_inner_family("call_eq_fn", "eq_fn");
+}
+
+/// Materialized Policy.hash_fn family lowers to `int_guard_value/i`
+/// then a residual call whose `IndirectCallTargets` lists every member
+/// (`rpbc.py FunctionReprBase.call`).
+#[test]
+fn fnptr_field_constructor_alias_hash_lowers_int_guard_and_ict() {
+    assert_fnptr_field_lowers_int_guard_and_ict("call_hash_fn", "hash_fn");
+}
+
+/// Equality counterpart: Policy.eq_fn family lowers to `int_guard_value/i`
+/// and `IndirectCallTargets` for every member.
+#[test]
+fn fnptr_field_constructor_alias_eq_lowers_int_guard_and_ict() {
+    assert_fnptr_field_lowers_int_guard_and_ict("call_eq_fn", "eq_fn");
 }
