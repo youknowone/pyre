@@ -348,14 +348,23 @@ pub unsafe fn rtyped_enum_from_int<T: Copy>(disc: i64) -> T {
     }
 }
 
+/// Rebuild a native value by filling its fields from a rtyped shell.
+/// RecordRepr shells do not run native Drop; the adapter moves the
+/// result into the callee (`gc_alloc_storage_box`).
+#[inline(always)]
+#[majit_macros::dont_look_inside]
+pub unsafe fn rtyped_rebuild<T>(fill: impl FnOnce(*mut T)) -> T {
+    let mut value = core::mem::MaybeUninit::<T>::uninit();
+    fill(value.as_mut_ptr());
+    unsafe { value.assume_init() }
+}
+
 /// Rebuild a Copy native value by filling its fields from a rtyped shell.
 /// `Copy` refuses Drop / owned-heap records at adapter compile time.
 #[inline(always)]
 #[majit_macros::dont_look_inside]
 pub unsafe fn rtyped_rebuild_copy<T: Copy>(fill: impl FnOnce(*mut T)) -> T {
-    let mut value = core::mem::MaybeUninit::<T>::uninit();
-    fill(value.as_mut_ptr());
-    unsafe { value.assume_init() }
+    unsafe { rtyped_rebuild(fill) }
 }
 
 // The `NoRoute` / `Failed` split is the allocator's contract, not this hook
