@@ -491,7 +491,7 @@ fn borrow_of(
             .map(|var| super::CapturedLocal {
                 local: local as usize,
                 value: super::LocalValue::One(var.clone()),
-                is_cell: false,
+                referent: None,
             })
             .into_iter()
             .collect(),
@@ -548,7 +548,7 @@ fn borrow_referent_union_keeps_equal_places_and_marks_unequal_ones() {
             locals: vec![super::CapturedLocal {
                 local: 1,
                 value: super::LocalValue::FieldInterior(p.clone(), repr),
-                is_cell: false,
+                referent: None,
             }],
         })
     };

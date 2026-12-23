@@ -29430,14 +29430,24 @@ fn closure_args_multi_assigned_borrow_from_another_block_copies_back_to_its_refe
         vec![a_input],
         "the one cell holds `a`; ops={ops:?}"
     );
+    let first = graph
+        .block(graph.startblock)
+        .exits
+        .first()
+        .expect("the borrow and the call are in different blocks");
+    let (_, returned) = returned_value_on_path(&graph, first);
     assert!(
-        ops[call_idx..].iter().any(|op| matches!(
-            &op.kind,
-            OpKind::FieldRead { field, .. }
-                if field.name == "value"
-                    && field.owner_root.as_deref().is_some_and(is_mut_ref_handle_root)
-        )),
-        "the cell is copied out after the call; ops={ops:?}"
+        ops[call_idx..].iter().any(|op| {
+            op.result.as_ref().map(Variable::id) == Some(returned.id())
+                && matches!(
+                    &op.kind,
+                    OpKind::FieldRead { field, .. }
+                        if field.name == "value"
+                            && field.owner_root.as_deref().is_some_and(is_mut_ref_handle_root)
+                )
+        }),
+        "`a` is returned as copied out of the cell after the call; returned={} ops={ops:?}",
+        returned.id()
     );
 }
 
@@ -31637,43 +31647,52 @@ fn gc_mut_ref_borrow_referent_fixture_of(handle_path: &[&str]) -> Llbc {
             }}),
         )
     };
-    let mut payload_of_reassigned_handle = mk_fn(
-        32,
-        "payload_of_reassigned_handle",
-        vec![
-            block(
-                vec![
-                    borrow_t(1),
-                    borrow(serde_json::json!({
-                        "kind": {"Projection": [
-                            {
-                                "kind": {"Projection": [place(10, &outer_mut), "Deref"]},
-                                "ty": outer_ty
-                            },
-                            {"Field": [null, 0]}
-                        ]},
-                        "ty": handle_ty
-                    })),
-                    borrow_t(2),
-                ],
-                consume_r(1),
-            ),
-            block(
-                vec![assign(place(0, &outer_ty), read(place(1, &outer_ty)))],
-                serde_json::json!("Return"),
-            ),
-        ],
-    );
-    payload_of_reassigned_handle["signature"]["output"] = outer_ty.clone();
-    for (index, name) in [(0, None), (1, Some("a")), (2, Some("b"))] {
-        payload_of_reassigned_handle["body"]["Unstructured"]["locals"]["locals"][index] =
-            local(index as u64, name, &outer_ty);
-        if index > 0 {
-            payload_of_reassigned_handle["signature"]["inputs"][index - 1] = outer_ty.clone();
+    let payload_of_handle = |def_id: u64, name: &str, before: Vec<serde_json::Value>| {
+        let mut statements = before;
+        statements.extend([
+            borrow_t(1),
+            borrow(serde_json::json!({
+                "kind": {"Projection": [
+                    {
+                        "kind": {"Projection": [place(10, &outer_mut), "Deref"]},
+                        "ty": outer_ty
+                    },
+                    {"Field": [null, 0]}
+                ]},
+                "ty": handle_ty
+            })),
+            borrow_t(2),
+        ]);
+        let mut decl = mk_fn(
+            def_id,
+            name,
+            vec![
+                block(statements, consume_r(1)),
+                block(
+                    vec![assign(place(0, &outer_ty), read(place(1, &outer_ty)))],
+                    serde_json::json!("Return"),
+                ),
+            ],
+        );
+        decl["signature"]["output"] = outer_ty.clone();
+        for (index, name) in [(0, None), (1, Some("a")), (2, Some("b"))] {
+            decl["body"]["Unstructured"]["locals"]["locals"][index] =
+                local(index as u64, name, &outer_ty);
+            if index > 0 {
+                decl["signature"]["inputs"][index - 1] = outer_ty.clone();
+            }
         }
-    }
-    payload_of_reassigned_handle["body"]["Unstructured"]["locals"]["locals"][10] =
-        local(10, Some("t"), &outer_mut);
+        decl["body"]["Unstructured"]["locals"]["locals"][10] = local(10, Some("t"), &outer_mut);
+        decl
+    };
+    let payload_of_reassigned_handle =
+        payload_of_handle(32, "payload_of_reassigned_handle", vec![]);
+    // `b = a` first, so `t` holds the same word before and after `t = &mut b`.
+    let payload_of_rebound_equal_handle = payload_of_handle(
+        49,
+        "payload_of_rebound_equal_handle",
+        vec![assign(place(2, &outer_ty), read(place(1, &outer_ty)))],
+    );
     let raw_raw = serde_json::json!({"RawPtr": [raw_ty.clone(), "Mut"]});
     let atomic_view_ty = serde_json::json!({"Ref": ["Erased", {"Adt": {
         "id": 5,
@@ -32077,6 +32096,35 @@ fn gc_mut_ref_borrow_referent_fixture_of(handle_path: &[&str]) -> Llbc {
             return_a.clone(),
         ],
     );
+    // `word = (*p).g; r = &mut a; (*r).0 = word; return a`, and the same
+    // through the cell parameter `c` once it borrows `a`.
+    let payload_store = |target: u64| {
+        let word = place(11, &raw_ty);
+        vec![block(
+            vec![
+                assign(word.clone(), read(g_place.clone())),
+                exclusive(place(target, &mut_ref), a.clone()),
+                assign(
+                    serde_json::json!({
+                        "kind": {"Projection": [
+                            {
+                                "kind": {"Projection": [place(target, &mut_ref), "Deref"]},
+                                "ty": handle_ty
+                            },
+                            {"Field": [null, 0]}
+                        ]},
+                        "ty": raw_ty
+                    }),
+                    read(word),
+                ),
+                return_value(&a),
+            ],
+            serde_json::json!("Return"),
+        )]
+    };
+    let payload_store_borrow = mk_fn(47, "payload_store_through_a_borrow", payload_store(7));
+    let payload_store_rebound_cell =
+        next_through_cell(48, "payload_store_through_a_rebound_cell", payload_store(4));
     let merged_read = merged_then(
         17,
         "merged_read",
@@ -32198,7 +32246,10 @@ fn gc_mut_ref_borrow_referent_fixture_of(handle_path: &[&str]) -> Llbc {
                 merged_sides,
                 merged_cells_reborrow_store,
                 cell_advanced,
-                cell_replaced
+                cell_replaced,
+                payload_store_borrow,
+                payload_store_rebound_cell,
+                payload_of_rebound_equal_handle
             ],
             "global_decls": [],
             "trait_decls": [
@@ -32950,6 +33001,41 @@ fn read_through_merged_cells_loads_the_value() {
     }
 }
 
+/// `(*r).0 = word` with `r = &mut a` replaces `a`, also when `r` is a cell
+/// parameter that held a caller's cell before.
+#[test]
+fn error_carrier_payload_store_through_a_borrow_replaces_the_borrowed_local() {
+    let llbc = gc_mut_ref_borrow_referent_fixture_of(&["error", "PyError"]);
+    for name in [
+        "payload_store_through_a_borrow",
+        "payload_store_through_a_rebound_cell",
+    ] {
+        let graph = crate::test_support::lower_function(&llbc, name)
+            .expect("the store has one destination");
+        let ops = graph_ops(&graph);
+        let returned = graph
+            .blocks
+            .iter()
+            .flat_map(|block| &block.exits)
+            .find(|link| link.target == graph.returnblock)
+            .and_then(|link| link.args.first()?.as_variable())
+            .expect("the graph returns `a`");
+        let returned = single_source(&graph, returned);
+        assert!(
+            ops.iter().any(|op| {
+                op.result.as_ref().map(Variable::id) == Some(returned.id())
+                    && matches!(&op.kind, OpKind::FieldRead { field, .. } if field.name == "g")
+            }),
+            "{name}: `a` is the stored word; returned={} ops={ops:?}",
+            returned.id()
+        );
+        assert!(
+            mut_ref_cell_fills(&graph).is_empty(),
+            "{name}: no cell is written; ops={ops:?}"
+        );
+    }
+}
+
 /// A place borrowed through the cell `c` is read from and written back to the
 /// object in `c.value`, also once `c` itself borrows something else.
 #[test]
@@ -33218,17 +33304,62 @@ fn mem_replace_through_a_reassigned_raw_pointer_uses_the_address_at_the_borrow()
     }
 }
 
-/// `t = &mut a; r = &mut (*t).0; t = &mut b; consume(r)` with a one-word
-/// handle inside a one-word error carrier. The payload word is the carrier's
-/// word, so the copy-out rebinds `t`, which now borrows `b`.
+/// `t = &mut a; r = &mut (*t).0; t = &mut b; consume(r); return a` with a
+/// one-word handle inside a one-word error carrier. The payload word is the
+/// carrier's word, so the copy-out replaces `a`, which `t` borrowed when `r`
+/// was made. The fallback has one referent per local and declines.
 #[test]
-fn gc_mut_ref_copy_out_that_rebinds_a_reassigned_borrow_fails_closed() {
+fn gc_mut_ref_copy_out_through_a_reassigned_borrow_replaces_the_borrowed_local() {
     let llbc = gc_mut_ref_borrow_referent_fixture();
-    assert_declines_in_every_mode(
-        &llbc,
+    for name in [
         "payload_of_reassigned_handle",
-        &["which was reassigned after the borrow"],
-    );
+        "payload_of_rebound_equal_handle",
+    ] {
+        for (mode, graph) in [
+            ("public", crate::test_support::lower_function(&llbc, name)),
+            ("framestate", lower_fixture_in_one_mode(&llbc, name, true)),
+        ] {
+            let graph = graph.expect("`t` borrowed `a` when `r` was made");
+            let ops = graph_ops(&graph);
+            let returned = graph
+                .blocks
+                .iter()
+                .flat_map(|block| &block.exits)
+                .find(|link| link.target == graph.returnblock)
+                .and_then(|link| link.args.first()?.as_variable())
+                .expect("the graph returns `a`");
+            let returned = single_source(&graph, returned);
+            let call_idx = ops
+                .iter()
+                .position(
+                    |op| matches!(&op.kind, OpKind::Call { target, .. } if is_consume_call(target)),
+                )
+                .expect("the graph makes the call");
+            assert!(
+                ops[call_idx..].iter().any(|op| {
+                    op.result.as_ref().map(Variable::id) == Some(returned.id())
+                        && matches!(
+                            &op.kind,
+                            OpKind::FieldRead { field, .. }
+                                if field.name == "value"
+                                    && field
+                                        .owner_root
+                                        .as_deref()
+                                        .is_some_and(is_mut_ref_handle_root)
+                        )
+                }),
+                "{name} ({mode}): `a` is the word copied out of the cell; returned={} ops={ops:?}",
+                returned.id()
+            );
+        }
+        let err = lower_fixture_in_one_mode(&llbc, name, false)
+            .map(|graph| format!("{:?}", graph_ops(&graph)))
+            .expect_err("the fallback cannot tell what `t` borrowed");
+        assert!(
+            matches!(err, super::LowerError::Unsupported(ref msg) if msg.contains(MERGED_BORROW)),
+            "{name} (fallback): {err:?}"
+        );
+    }
 }
 
 /// The switch arm that uses the borrow of `a` returns the `b` stored

@@ -61,9 +61,30 @@ pub(in crate::front::mir) enum BorrowReferent {
 pub(in crate::front::mir) struct CapturedLocal {
     pub(in crate::front::mir) local: usize,
     pub(in crate::front::mir) value: LocalValue,
-    /// `value` is a `MutRef` cell. The local may borrow something else by the
-    /// time the place is resolved.
-    pub(in crate::front::mir) is_cell: bool,
+    /// What `value` borrows. The local may borrow something else by the time
+    /// the place is resolved.
+    pub(in crate::front::mir) referent: Option<BorrowReferent>,
+}
+
+impl CapturedLocal {
+    /// The same local, holding the same value borrowed from the same place.
+    fn same(&self, other: &Self) -> bool {
+        self.local == other.local
+            && self.value.same_words(&other.value)
+            && same_referent(self.referent.as_ref(), other.referent.as_ref())
+    }
+}
+
+/// Both unset, or both the same referent.
+pub(in crate::front::mir) fn same_referent(
+    left: Option<&BorrowReferent>,
+    right: Option<&BorrowReferent>,
+) -> bool {
+    match (left, right) {
+        (Some(left), Some(right)) => left.same(right),
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 impl BorrowReferent {
@@ -106,9 +127,7 @@ pub(in crate::front::mir) fn same_captured_place(
 ) -> bool {
     places_alias(place, other_place)
         && locals.len() == other_locals.len()
-        && locals.iter().zip(other_locals).all(|(a, b)| {
-            a.local == b.local && a.is_cell == b.is_cell && a.value.same_words(&b.value)
-        })
+        && locals.iter().zip(other_locals).all(|(a, b)| a.same(b))
 }
 
 /// Packed Repr of one bound slot (`InteriorPtrRepr` on the Variable,

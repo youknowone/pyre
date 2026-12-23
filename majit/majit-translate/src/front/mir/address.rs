@@ -2573,7 +2573,9 @@ impl<'a> Lowering<'a> {
                 });
             }
         }
-        for block in self.body.body() {
+        // `FlowContext.build_flow` records only the blocks it reaches.
+        for mir_bb in self.model_rpo() {
+            let block = &self.body.body()[mir_bb];
             for stmt in &block.statements {
                 let Ok(StmtKind::Assign(dest, rvalue)) = stmt.stmt_kind_ref() else {
                     continue;
@@ -2619,9 +2621,10 @@ impl<'a> Lowering<'a> {
                 sources[dest as usize].push(Source::Word);
             }
         }
-        // Follow single-definition aliases to what they borrow.
+        // Follow single-definition aliases to what they borrow. A chain
+        // longer than the locals is a cycle.
         let resolve = |mut source: Source| {
-            for _ in 0..8 {
+            for _ in 0..n_locals {
                 let Source::Alias(local) = source else {
                     return source;
                 };
@@ -2762,7 +2765,7 @@ impl<'a> Lowering<'a> {
         Some(CapturedLocal {
             local,
             value: self.local_var.get(local).cloned().flatten()?,
-            is_cell: self.gc_mut_ref_cell_root(local).is_some(),
+            referent: self.borrow_referents.get(local).cloned().flatten(),
         })
     }
 
@@ -2779,51 +2782,54 @@ impl<'a> Lowering<'a> {
             return f(self);
         }
         self.captured_borrow_locals_used = true;
-        let mut live: Vec<(usize, &LocalValue, Option<LocalValue>)> =
+        let mut live: Vec<(&CapturedLocal, Option<LocalValue>, Option<BorrowReferent>)> =
             Vec::with_capacity(locals.len());
-        let mut live_referents = Vec::new();
-        for CapturedLocal {
-            local,
-            value: captured,
-            is_cell,
-        } in locals
-        {
+        for captured in locals {
+            let local = captured.local;
             // `m[i][i]` names `i` twice.
-            if live.iter().any(|(seen, _, _)| seen == local) {
+            if live.iter().any(|(seen, _, _)| seen.local == local) {
                 continue;
             }
-            // The word is read the way it was at the borrow
-            // (`rptr.py` `PtrRepr`: the repr belongs to the value).
-            if self.gc_mut_ref_cell_root(*local).is_some() != *is_cell {
-                let at_borrow = if *is_cell {
-                    BorrowReferent::Cell
-                } else {
-                    BorrowReferent::Conflict
-                };
-                live_referents.push((*local, self.borrow_referents[*local].replace(at_borrow)));
-            }
-            let value = self.local_var[*local].replace(captured.clone());
-            live.push((*local, captured, value));
+            let value = self.local_var[local].replace(captured.value.clone());
+            // The word is read and stored through the way it was at the
+            // borrow (`rptr.py` `PtrRepr`: the repr belongs to the value).
+            let referent =
+                std::mem::replace(&mut self.borrow_referents[local], captured.referent.clone());
+            live.push((captured, value, referent));
         }
         let result = f(self);
-        for (local, referent) in live_referents {
-            self.borrow_referents[local] = referent;
-        }
         let mut lost = None;
-        for (local, captured, value) in live {
-            let unchanged = self.local_var[local]
-                .as_ref()
-                .is_some_and(|now| now.same_words(captured));
-            if !unchanged {
-                if value
+        for (captured, value, referent) in live {
+            let local = captured.local;
+            let still_captured = same_referent(referent.as_ref(), captured.referent.as_ref())
+                && value
                     .as_ref()
-                    .is_some_and(|value| value.same_words(captured))
-                {
+                    .is_some_and(|value| value.same_words(&captured.value));
+            self.borrow_referents[local] = referent;
+            let now = self.local_var[local].as_ref();
+            let unchanged = now.is_some_and(|now| now.same_words(&captured.value));
+            if !unchanged {
+                if still_captured {
                     // The local still holds the captured value, so the new
                     // binding is its value too.
                     continue;
                 }
-                if self.gc_mut_ref_locals.contains(local) {
+                // `refresh_borrow_words` rebound the captured word after the
+                // store to the local it borrows. That local has the value.
+                let stored_to_owner = match &captured.referent {
+                    Some(BorrowReferent::Place { place, .. }) => match place.kind {
+                        PlaceKind::Local(owner) => {
+                            locals.iter().all(|other| other.local != owner as usize)
+                                && self.local_var[owner as usize]
+                                    .as_ref()
+                                    .zip(now)
+                                    .is_some_and(|(owner, now)| owner.same_words(now))
+                        }
+                        _ => false,
+                    },
+                    _ => false,
+                };
+                if self.gc_mut_ref_locals.contains(local) && !stored_to_owner {
                     lost = Some(local);
                 }
             }

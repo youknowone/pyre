@@ -5610,7 +5610,7 @@ impl<'a> Lowering<'a> {
     ) -> Result<Option<OpKind>, LowerError> {
         if let Some(local) = dest_local
             && let Some(root) = self
-                .gc_mut_ref_param_root(local)
+                .gc_mut_ref_cell_root(local)
                 .or_else(|| self.gc_mut_ref_cell_alias_root(local))
         {
             let base = match mutref_cell {
@@ -5654,6 +5654,13 @@ impl<'a> Lowering<'a> {
                     result: Some(retagged.clone()),
                     kind,
                 });
+            }
+            // `(*r).0 = v` replaces the word of the place `r` borrows, the
+            // same as `*r = v`.
+            if let Some(local) = deref_of_local(inner)
+                && self.store_error_carrier_through_borrow(mir_bb, local, retagged.clone())?
+            {
+                return Ok(());
             }
             if let Some(kind) = self.emit_error_carrier_dest_assignment(
                 mir_bb,
