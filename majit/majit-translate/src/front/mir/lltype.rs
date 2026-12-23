@@ -18528,6 +18528,25 @@ pub(in crate::front::mir) struct FnFamilyArgsCapture {
     pub(in crate::front::mir) target: FnFamilyArgsCopyTarget,
 }
 
+impl FnFamilyArgsCapture {
+    /// The same item, copied out to the same place.
+    fn same(&self, other: &Self) -> bool {
+        self.index == other.index
+            && self.root == other.root
+            && match (&self.target, &other.target) {
+                (FnFamilyArgsCopyTarget::Local(a), FnFamilyArgsCopyTarget::Local(b)) => a == b,
+                (
+                    FnFamilyArgsCopyTarget::Place { place, locals },
+                    FnFamilyArgsCopyTarget::Place {
+                        place: other_place,
+                        locals: other_locals,
+                    },
+                ) => same_captured_place(place, locals, other_place, other_locals),
+                _ => false,
+            }
+    }
+}
+
 #[derive(Clone)]
 pub(in crate::front::mir) enum FnFamilyArgsCopyTarget {
     /// `GcMutRefArg::WholeLocal`: rebind this local after the call. The `Some` payload of a
@@ -22468,17 +22487,20 @@ pub(in crate::front::mir) enum FnFamilyArgsCopyOuts {
     None,
     /// The items one construction wrapped.
     Built(std::rc::Rc<[FnFamilyArgsCapture]>),
-    /// Tuples of different constructions merge here. Reading the tuple is
+    /// Tuples that wrap different items merge here. Reading the tuple is
     /// still right; a call has no one place to copy a cell out to.
     Conflict,
 }
 
-/// Two `Built` values are equal when one construction made them.
+/// Two `Built` values are equal when they copy the same cells out to the same
+/// places. The cells themselves are read from the merged tuple.
 impl PartialEq for FnFamilyArgsCopyOuts {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::None, Self::None) | (Self::Conflict, Self::Conflict) => true,
-            (Self::Built(a), Self::Built(b)) => std::rc::Rc::ptr_eq(a, b),
+            (Self::Built(a), Self::Built(b)) => {
+                a.len() == b.len() && a.iter().zip(b.iter()).all(|(a, b)| a.same(b))
+            }
             _ => false,
         }
     }

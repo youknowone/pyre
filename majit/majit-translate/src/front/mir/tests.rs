@@ -30772,14 +30772,11 @@ fn closure_args_moved_tuple_fixture() -> Llbc {
         decl
     };
     let joined = arms_join(2, "moved_tuple_joined", assign_args1("Read"));
-    let mut merged = arms_join(
-        3,
-        "moved_tuple_merged",
-        assign(
-            place(6, &tuple_ty),
-            serde_json::json!({"Use": [{"Read": place(10, &tuple_ty)}, "No"]}),
-        ),
+    let assign_args1_args2 = assign(
+        place(6, &tuple_ty),
+        serde_json::json!({"Use": [{"Read": place(10, &tuple_ty)}, "No"]}),
     );
+    let mut merged = arms_join(3, "moved_tuple_merged", assign_args1_args2);
     let merged_body = &mut merged["body"]["Unstructured"];
     merged_body["locals"]["locals"]
         .as_array_mut()
@@ -30814,13 +30811,25 @@ fn closure_args_moved_tuple_fixture() -> Llbc {
         .as_array_mut()
         .expect("the fixture has a block list")
         .push(block(serde_json::json!([]), call_once(10, 3)));
+    // `args2 = (&mut a,)` instead: another construction of the same item.
+    let mut rebuilt = merged.clone();
+    rebuilt["def_id"] = serde_json::json!(4);
+    rebuilt["item_meta"] = fixture_item_meta(ident_path(&["fixture", "rebuilt_tuple_merged"]));
+    rebuilt["body"]["Unstructured"]["body"][0]["statements"][3] = assign(
+        place(9, &mut_ref),
+        serde_json::json!({"Ref": {
+            "place": place(1, &handle_ty),
+            "kind": "Mut",
+            "ptr_metadata": null
+        }}),
+    );
     let file = serde_json::json!({
         "charon_version": "0.1.201",
         "has_errors": false,
         "translated": {
             "crate_name": "fixture",
             "type_decls": [option_enum(0), handle, payload, env],
-            "fun_decls": [moved, multi_assigned, joined, merged],
+            "fun_decls": [moved, multi_assigned, joined, merged, rebuilt],
             "global_decls": [],
             "trait_decls": [
                 fixture_gctype_trait_decl(),
@@ -30932,12 +30941,13 @@ fn assert_moved_tuple_keeps_the_captured_copy_out(name: &str) {
 
 #[test]
 fn closure_args_moved_tuple_keeps_the_captured_copy_out() {
-    // One construction reaches every call, also when two arms move it to
-    // the same local and when the arms join before the call.
+    // Every tuple that reaches the call wraps `a`: moved in one arm, moved in
+    // both, joined before the call, and merged with a second `(&mut a,)`.
     for name in [
         "moved_tuple",
         "moved_tuple_multi_assigned",
         "moved_tuple_joined",
+        "rebuilt_tuple_merged",
     ] {
         assert_moved_tuple_keeps_the_captured_copy_out(name);
     }
@@ -30946,7 +30956,7 @@ fn closure_args_moved_tuple_keeps_the_captured_copy_out() {
 /// `args1 = if cond { args0 } else { args2 }` with `args0 = (&mut a,)` and
 /// `args2 = (&mut b,)`.
 #[test]
-fn closure_args_merged_tuples_of_two_constructions_fail_closed() {
+fn closure_args_merged_tuples_of_different_items_fail_closed() {
     assert_declines_in_every_mode(
         &closure_args_moved_tuple_fixture(),
         "moved_tuple_merged",
@@ -31546,28 +31556,66 @@ fn gc_mut_ref_borrow_referent_fixture_of(handle_path: &[&str]) -> Llbc {
     cell_or_plain["signature"]["inputs"][3] = mut_ref.clone();
     cell_or_plain["body"]["Unstructured"]["locals"]["locals"][4] = local(4, Some("c"), &mut_ref);
     let raw_handle = serde_json::json!({"RawPtr": [handle_ty.clone(), "Mut"]});
-    let mut reassigned_raw_replace = mk_fn(
-        31,
-        "reassigned_raw_replace",
-        vec![
-            block(
-                vec![
-                    borrow(serde_json::json!({
-                        "kind": {"Projection": [place(5, &raw_handle), "Deref"]},
-                        "ty": handle_ty
-                    })),
-                    assign(place(5, &raw_handle), read(place(6, &raw_handle))),
-                ],
-                replace_r(1),
-            ),
-            block(vec![], serde_json::json!("Return")),
-        ],
+    let raw_replace = |def_id: u64, name: &str, native: bool, blocks: Vec<serde_json::Value>| {
+        let mut decl = mk_fn(def_id, name, blocks);
+        for (index, name) in [(5, "p"), (6, "q")] {
+            decl["signature"]["inputs"][index - 1] = raw_handle.clone();
+            decl["body"]["Unstructured"]["locals"]["locals"][index] =
+                local(index as u64, Some(name), &raw_handle);
+        }
+        if native {
+            // A pointer to a struct that is not a GC object is one raw word.
+            let native_ptr = serde_json::json!({"RawPtr": [adt_node(7), "Mut"]});
+            let text = decl.to_string();
+            decl = serde_json::from_str(
+                &text.replace(&handle_ty.to_string(), &native_ptr.to_string()),
+            )
+            .expect("the retyped function parses");
+        }
+        decl
+    };
+    let borrow_p = borrow(serde_json::json!({
+        "kind": {"Projection": [place(5, &raw_handle), "Deref"]},
+        "ty": handle_ty
+    }));
+    let assign_raw_p_q = assign(place(5, &raw_handle), read(place(6, &raw_handle)));
+    let return_replaced = block(vec![], serde_json::json!("Return"));
+    let reassigned_after = |def_id: u64, name: &str, native: bool| {
+        raw_replace(
+            def_id,
+            name,
+            native,
+            vec![
+                block(vec![borrow_p.clone(), assign_raw_p_q.clone()], replace_r(1)),
+                return_replaced.clone(),
+            ],
+        )
+    };
+    let next_block = |def_id: u64, name: &str, native: bool| {
+        raw_replace(
+            def_id,
+            name,
+            native,
+            vec![
+                block(vec![assign_raw_p_q.clone(), borrow_p.clone()], goto(1)),
+                block(vec![], replace_r(2)),
+                return_replaced.clone(),
+            ],
+        )
+    };
+    let reassigned_raw_replace = reassigned_after(31, "reassigned_raw_replace", false);
+    let next_block_raw_replace = next_block(36, "next_block_raw_replace", false);
+    let reassigned_native_replace = reassigned_after(37, "reassigned_native_replace", true);
+    let next_block_native_replace = next_block(38, "next_block_native_replace", true);
+    let native = struct_decl(
+        7,
+        ident_path(&["fixture", "Native"]),
+        serde_json::json!([
+            {"name": "x", "ty": {"Scalar": {"Integer": {"Signed": "I64"}}}, "attr_info": null},
+            {"name": "y", "ty": {"Scalar": {"Integer": {"Signed": "I64"}}}, "attr_info": null}
+        ]),
+        false,
     );
-    for (index, name) in [(5, "p"), (6, "q")] {
-        reassigned_raw_replace["signature"]["inputs"][index - 1] = raw_handle.clone();
-        reassigned_raw_replace["body"]["Unstructured"]["locals"]["locals"][index] =
-            local(index as u64, Some(name), &raw_handle);
-    }
     // `Outer(Handle)` is one word, so a store to its field replaces the word.
     let outer = struct_decl(
         6,
@@ -31907,7 +31955,8 @@ fn gc_mut_ref_borrow_referent_fixture_of(handle_path: &[&str]) -> Llbc {
                     serde_json::json!([]),
                     false,
                 ),
-                outer
+                outer,
+                native
             ],
             "fun_decls": [
                 merged,
@@ -31945,7 +31994,10 @@ fn gc_mut_ref_borrow_referent_fixture_of(handle_path: &[&str]) -> Llbc {
                 payload_of_reassigned_handle,
                 args_merged,
                 args_projected_read_after_reborrow,
-                args_field
+                args_field,
+                next_block_raw_replace,
+                reassigned_native_replace,
+                next_block_native_replace
             ],
             "global_decls": [],
             "trait_decls": [
@@ -32777,17 +32829,38 @@ fn mem_replace_through_borrow_from_predecessor_block_writes_its_referent() {
     assert_other_arm_returns_b(&graph);
 }
 
-/// `r = &mut *p; p = q; return core::mem::replace(r, b)` with raw pointers.
-/// The exchange loads and stores at the address `p` holds, which is no
-/// longer the borrowed one.
+/// `r = &mut *p; p = q; return core::mem::replace(r, b)` with raw pointers,
+/// and `p = q; r = &mut *p` with the exchange in the next block. The exchange
+/// uses the address `p` held at the borrow: one raw load and store of a
+/// non-GC pointer word, or the call for a GC reference.
 #[test]
-fn mem_replace_through_a_reassigned_raw_pointer_fails_closed() {
+fn mem_replace_through_a_reassigned_raw_pointer_uses_the_address_at_the_borrow() {
     let llbc = gc_mut_ref_borrow_referent_fixture();
-    assert_declines_in_every_mode(
-        &llbc,
-        "reassigned_raw_replace",
-        &["whose pointer was reassigned after the borrow"],
-    );
+    for (name, borrowed, uses) in [
+        ("reassigned_raw_replace", 4, &["call"][..]),
+        ("next_block_raw_replace", 5, &["call"]),
+        ("reassigned_native_replace", 4, &["load", "store"]),
+        ("next_block_native_replace", 5, &["load", "store"]),
+    ] {
+        let graph = crate::test_support::lower_function(&llbc, name)
+            .expect("the borrow captured the address");
+        let ops = graph_ops(&graph);
+        let addresses: Vec<_> = ops
+            .iter()
+            .filter_map(|op| match &op.kind {
+                OpKind::RawLoad { base, .. } => Some(("load", base)),
+                OpKind::RawStore { base, .. } => Some(("store", base)),
+                OpKind::Call { target, args, .. } if is_mem_exchange_call(target) => {
+                    Some(("call", args.first().and_then(LinkArg::as_variable)?))
+                }
+                _ => None,
+            })
+            .map(|(what, address)| (what, single_source(&graph, address).id()))
+            .collect();
+        let address = graph.block(graph.startblock).inputargs[borrowed].id();
+        let expected: Vec<_> = uses.iter().map(|what| (*what, address)).collect();
+        assert_eq!(addresses, expected, "{name}: ops={ops:?}");
+    }
 }
 
 /// `t = &mut a; r = &mut (*t).0; t = &mut b; consume(r)` with a one-word

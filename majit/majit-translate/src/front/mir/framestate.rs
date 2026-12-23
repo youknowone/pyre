@@ -69,14 +69,7 @@ impl BorrowReferent {
                     place: other_place,
                     locals: other_locals,
                 },
-            ) => {
-                places_alias(place, other_place)
-                    && locals.len() == other_locals.len()
-                    && locals
-                        .iter()
-                        .zip(other_locals)
-                        .all(|((l, v), (ol, ov))| l == ol && v.same_words(ov))
-            }
+            ) => same_captured_place(place, locals, other_place, other_locals),
             _ => false,
         }
     }
@@ -92,6 +85,21 @@ impl BorrowReferent {
             _ => Ok(Self::Conflict),
         }
     }
+}
+
+/// The same place, whose reassigned locals held the same values.
+pub(in crate::front::mir) fn same_captured_place(
+    place: &Place,
+    locals: &[(usize, LocalValue)],
+    other_place: &Place,
+    other_locals: &[(usize, LocalValue)],
+) -> bool {
+    places_alias(place, other_place)
+        && locals.len() == other_locals.len()
+        && locals
+            .iter()
+            .zip(other_locals)
+            .all(|((l, v), (ol, ov))| l == ol && v.same_words(ov))
 }
 
 /// Packed Repr of one bound slot (`InteriorPtrRepr` on the Variable,
@@ -535,7 +543,13 @@ impl LocalValue {
 
     /// The same Repr over the same Variables.
     pub(in crate::front::mir) fn same_words(&self, other: &Self) -> bool {
-        std::mem::discriminant(self) == std::mem::discriminant(other)
+        let same_repr = match (self, other) {
+            // Two fields of one owner are the same word.
+            (Self::FieldInterior(_, a), Self::FieldInterior(_, b)) => a.dict_key == b.dict_key,
+            (Self::ScalarAddress(_, a), Self::ScalarAddress(_, b)) => a == b,
+            _ => std::mem::discriminant(self) == std::mem::discriminant(other),
+        };
+        same_repr
             && self
                 .words()
                 .iter()

@@ -412,16 +412,18 @@ fn built_copy_outs(local: usize) -> super::FnFamilyArgsCopyOuts {
 }
 
 #[test]
-fn packed_framestate_tuple_copy_outs_keep_one_construction() {
+fn packed_framestate_tuple_copy_outs_keep_equal_items() {
     use super::FnFamilyArgsCopyOuts::{Conflict, None as Existing};
 
     let entries = vec![Some(crate::flowspace::model::Variable::new())];
     let built = built_copy_outs(1);
-    // The same items, wrapped by another construction.
+    // The same item, wrapped by another construction.
     let rebuilt = built_copy_outs(1);
+    let other = built_copy_outs(2);
     for (left, right, expected) in [
         (built.clone(), built.clone(), built.clone()),
-        (built.clone(), rebuilt.clone(), Conflict),
+        (built.clone(), rebuilt.clone(), built.clone()),
+        (built.clone(), other.clone(), Conflict),
         (built.clone(), Existing, Conflict),
         (Conflict, built.clone(), Conflict),
         (Existing, Existing, Existing),
@@ -434,13 +436,13 @@ fn packed_framestate_tuple_copy_outs_keep_one_construction() {
 
     let mut header = tuple_exit(built.clone());
     header
-        .merge_tuple_cells_from(&tuple_exit(built), true)
-        .expect("a latch with the same construction changes nothing");
+        .merge_tuple_cells_from(&tuple_exit(rebuilt), true)
+        .expect("a latch that wraps the same item changes nothing");
     header
-        .merge_tuple_cells_from(&tuple_exit(rebuilt.clone()), true)
-        .expect_err("the lowered body copied out to the first construction's places");
+        .merge_tuple_cells_from(&tuple_exit(other.clone()), true)
+        .expect_err("the lowered body copied out to the first item's place");
     header
-        .merge_tuple_cells_from(&tuple_exit(rebuilt), false)
+        .merge_tuple_cells_from(&tuple_exit(other), false)
         .expect("a forward edge merges before the body is lowered");
     assert_eq!(header.tuple_cells[0].1.copy_outs, Conflict);
 }
@@ -529,6 +531,27 @@ fn borrow_referent_union_keeps_equal_places_and_marks_unequal_ones() {
     let through = |var| borrow_of(1, Some(var));
     assert_eq!(union(through(&p), through(&p), true), Ok("place"));
     assert_eq!(union(through(&p), through(&q), true), Ok("conflict"));
+    // Two fields of one owner are one word but two places.
+    let through_field = |field| {
+        let super::InteriorMerge::Interior(repr) = interior_of_field(field) else {
+            panic!("interior_of_field makes an interior");
+        };
+        let Some(super::BorrowReferent::Place { place, .. }) = through(&p) else {
+            panic!("borrow_of makes a place");
+        };
+        Some(super::BorrowReferent::Place {
+            place,
+            locals: vec![(1, super::LocalValue::FieldInterior(p.clone(), repr))],
+        })
+    };
+    assert_eq!(
+        union(through_field("f"), through_field("f"), true),
+        Ok("place")
+    );
+    assert_eq!(
+        union(through_field("f"), through_field("g"), true),
+        Ok("conflict")
+    );
     // A cell and a reference word are two kinds of word.
     assert_eq!(union(Some(Cell), Some(Cell), true), Ok("cell"));
     assert_eq!(union(Some(Cell), one(1), true), Err(0));
@@ -604,6 +627,10 @@ fn borrow_referent_loop_header_ignores_a_slot_dead_in_the_header() {
 }
 
 fn dummy_interior() -> super::InteriorMerge {
+    interior_of_field("f")
+}
+
+fn interior_of_field(field_name: &str) -> super::InteriorMerge {
     use majit_charon_reader::ullbc::{Place, PlaceKind, TyRef};
     super::InteriorMerge::Interior(std::rc::Rc::new(super::FieldInteriorRepr {
         dict_key: FieldInteriorDictKey {
@@ -611,7 +638,7 @@ fn dummy_interior() -> super::InteriorMerge {
             owner_fallback: "T".to_string(),
             owner_def_id: None,
             owner_generics: crate::front::repr_binding::empty_generic_args(),
-            field_name: "f".to_string(),
+            field_name: field_name.to_string(),
             field_ty: "i64".to_string(),
         },
         place: Place {
