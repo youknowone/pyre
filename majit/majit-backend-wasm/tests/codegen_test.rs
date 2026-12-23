@@ -4985,11 +4985,10 @@ fn wasm_contains_i64_const(bytes: &[u8], value: i64) -> bool {
 }
 
 #[test]
-fn test_force_arm_names_constptr_by_its_place_on_the_descr() {
+fn test_force_arm_rematerializes_constptr_from_gc_table() {
     // A movable non-null ConstPtr must not be stored as its compile-time
-    // address in the untraced force slot, nor as a GC-table address: a
-    // force can come after the token freed the table. The word names the
-    // constant on the guard's descr.
+    // address in the untraced force slot. Tag the GC-table slot so
+    // `dead_frame_from_forced_frame` reloads after a collection.
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
     let table_base = 0x2000u32;
@@ -5022,17 +5021,124 @@ fn test_force_arm_names_constptr_by_its_place_on_the_descr() {
         &[0x1000],
     );
     validate_wasm(&bytes);
+    let tagged = i64::from(table_base) | 3;
     assert!(
-        wasm_contains_i64_const(&bytes, codegen::force_const_word(0)),
-        "force slot must publish the constant's place on the descr"
-    );
-    assert!(
-        !wasm_contains_i64_const(&bytes, i64::from(table_base) | 3),
-        "force slot must not name the token's GC table"
+        wasm_contains_i64_const(&bytes, tagged),
+        "force slot must publish the tagged GC-table address {tagged:#x}"
     );
     assert!(
         !wasm_contains_i64_const(&bytes, 0x1000),
         "force slot must not bake the compile-time ConstPtr address"
+    );
+}
+
+#[test]
+fn test_force_arm_rebinding_keeps_compile_time_constptr_key() {
+    // After a collection forwards the live slot, rebind must still find
+    // the leftover ConstPtr by its compile-time address.
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
+    let table = majit_gc::GcTable::from_gcrefs(&[majit_ir::GcRef(0x1000)]);
+    table.trace(&mut |r| {
+        if r.0 == 0x1000 {
+            r.0 = 0x9000;
+        }
+    });
+    let call = make_op(
+        OpCode::CallMayForceI,
+        &[OpRef::const_int(42)],
+        OpRef::int_op(1),
+        &arena,
+    );
+    call.setdescr(majit_ir::descr::make_call_descr_full(
+        0,
+        vec![],
+        Type::Int,
+        false,
+        8,
+        EffectInfo::default(),
+    ));
+    let guard = Op::new(OpCode::GuardNotForced, &[]);
+    guard.setfailargs(smallvec![
+        rb(OpRef::input_arg_ref(0)),
+        rb(OpRef::const_ptr(majit_ir::GcRef(0x1000))),
+    ]);
+    let finish = Op::new(OpCode::Finish, &[rb(OpRef::int_op(1))]);
+    finish.setfailargs(smallvec![rb(OpRef::input_arg_ref(0))]);
+    let bytes = build_module_with_gc_table(
+        &[InputArg::from_type_rc(Type::Ref, 0)],
+        &[call, guard, finish],
+        127,
+        table.base_addr() as u32,
+        &[table.compile_key(0)],
+    );
+    validate_wasm(&bytes);
+    let tagged = i64::from(table.base_addr() as u32) | 3;
+    assert!(
+        wasm_contains_i64_const(&bytes, tagged),
+        "rebind must still tag the table slot for the original ConstPtr"
+    );
+    assert!(
+        !wasm_contains_i64_const(&bytes, 0x1000),
+        "must not fall through to the compile-time address"
+    );
+    assert!(
+        !wasm_contains_i64_const(&bytes, 0x9000),
+        "must not key the map on the forwarded slot"
+    );
+}
+
+#[test]
+fn test_force_arm_lookup_stays_on_the_emitting_table() {
+    // Two tables can share a compile-time nursery address after a move.
+    // Force-arm must tag the emitting region's slot, not the later table's.
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
+    let owner = majit_gc::GcTable::from_gcrefs(&[majit_ir::GcRef(0x1000)]);
+    owner.trace(&mut |r| {
+        if r.0 == 0x1000 {
+            r.0 = 0x9000;
+        }
+    });
+    let later = majit_gc::GcTable::from_gcrefs(&[majit_ir::GcRef(0x1000)]);
+    let call = make_op(
+        OpCode::CallMayForceI,
+        &[OpRef::const_int(42)],
+        OpRef::int_op(1),
+        &arena,
+    );
+    call.setdescr(majit_ir::descr::make_call_descr_full(
+        0,
+        vec![],
+        Type::Int,
+        false,
+        8,
+        EffectInfo::default(),
+    ));
+    let guard = Op::new(OpCode::GuardNotForced, &[]);
+    guard.setfailargs(smallvec![
+        rb(OpRef::input_arg_ref(0)),
+        rb(OpRef::const_ptr(majit_ir::GcRef(0x1000))),
+    ]);
+    let finish = Op::new(OpCode::Finish, &[rb(OpRef::int_op(1))]);
+    finish.setfailargs(smallvec![rb(OpRef::input_arg_ref(0))]);
+    let bytes = build_module_with_gc_table(
+        &[InputArg::from_type_rc(Type::Ref, 0)],
+        &[call, guard, finish],
+        127,
+        owner.base_addr() as u32,
+        &[owner.compile_key(0)],
+    );
+    validate_wasm(&bytes);
+    let owner_tagged = i64::from(owner.base_addr() as u32) | 3;
+    let later_tagged = i64::from(later.base_addr() as u32) | 3;
+    assert!(
+        wasm_contains_i64_const(&bytes, owner_tagged),
+        "owner emit must tag the owner table"
+    );
+    assert!(
+        !wasm_contains_i64_const(&bytes, later_tagged),
+        "a later table with the same compile_key must not win"
     );
 }
 
@@ -17995,7 +18101,6 @@ fn tail_fail_args_decode_through_the_deadframe() {
         fail_locs: exit.fail_locs.clone(),
         is_finish: false,
         force_locs: frame.force_locs_for(&exit.fail_locs),
-        force_consts: None,
         bridge_cell: 0,
         fail_arg_advanced: Vec::new(),
         trace_ref_homes: 0,
@@ -18323,7 +18428,6 @@ fn nursery_entry_frame_moves_and_the_host_decodes_ref_and_int() {
         fail_locs: exit.fail_locs.clone(),
         is_finish: false,
         force_locs: frame.force_locs_for(&exit.fail_locs),
-        force_consts: None,
         bridge_cell: 0,
         fail_arg_advanced: Vec::new(),
         trace_ref_homes: 0,

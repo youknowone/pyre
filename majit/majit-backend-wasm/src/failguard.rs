@@ -26,11 +26,6 @@ pub struct WasmFailDescr {
     /// holes are `FORCE_LOC_HOLE`. `force_arg_word` indexes this the way
     /// `llmodel.py` `_decode_pos` indexes `descr.rd_locs`.
     pub force_locs: Vec<u32>,
-    /// The non-null constant Refs among a GUARD_NOT_FORCED(_2)'s fail args,
-    /// in the order `codegen::force_const_word` numbers them. A lazy force
-    /// can run after the token freed its `GcTable`, so the descr holds the
-    /// constants and the fail-descr cell traces them.
-    pub force_consts: Option<Arc<majit_ir::SharedConstPool>>,
     /// Guest address of this guard's bridge-target cell. The same address
     /// is stamped on the metainterp descr's `adr_jump_offset` until
     /// `compile_bridge` patches it and clears that slot. The cell allocation
@@ -109,18 +104,8 @@ impl FailDescr for WasmFailDescr {
 
     /// The fail-descr cell traces its payload through this and
     /// [`Self::rd_consts_pool`]. The resume data belongs to the metainterp
-    /// descr this one wraps. `force_consts` is this descr's own GC field and
-    /// has no visitor of its own, so it is visited here.
+    /// descr this one wraps.
     fn visit_rd_numb(&self, visitor: &mut dyn FnMut(&mut majit_ir::GcRef)) {
-        if let Some(pool) = &self.force_consts {
-            // SAFETY: the visitor is the collector's walk, which runs with
-            // no reader of the pool.
-            for constant in unsafe { pool.as_mut_vec_for_gc() } {
-                if let majit_ir::Const::Ref(gcref) = constant {
-                    visitor(gcref);
-                }
-            }
-        }
         if let Some(meta) = self.meta_descr.as_ref().and_then(|d| d.as_fail_descr()) {
             meta.visit_rd_numb(visitor);
         }
@@ -357,7 +342,6 @@ mod tests {
             fail_locs: Vec::new(),
             is_finish: false,
             force_locs: Vec::new(),
-            force_consts: None,
             bridge_cell: 0,
             fail_arg_advanced: Vec::new(),
             trace_ref_homes: 0,
@@ -791,7 +775,6 @@ fn reserved_finish_descr(exit_index: u32, meta_descr: Option<DescrRef>) -> Arc<W
         fail_locs: Vec::new(),
         is_finish: true,
         force_locs: Vec::new(),
-        force_consts: None,
         bridge_cell: 0,
         fail_arg_advanced: Vec::new(),
         trace_ref_homes: 0,
@@ -900,7 +883,6 @@ fn propagate_wasm_descr(meta_descr: Option<DescrRef>) -> Arc<WasmFailDescr> {
         fail_locs: Vec::new(),
         is_finish: false,
         force_locs: Vec::new(),
-        force_consts: None,
         bridge_cell: 0,
         fail_arg_advanced: Vec::new(),
         trace_ref_homes: 0,

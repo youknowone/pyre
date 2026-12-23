@@ -3057,70 +3057,14 @@ fn frame_info_ptr(token: &JitCellToken) -> *const majit_backend::jitframe::JitFr
 /// marked bit, so marking those indices exposes each home's `GcRef` (the high
 /// word stays unmarked). Returns `[data_word_count, word0, ...]` in `usize`
 /// words (GCMAP array layout: `gcmap[0]` = number of data words).
-fn leak_home_gcmap(
+fn park_home_gcmap(
+    own: &mut release::LoopAsmResources,
     frame: codegen::FrameGeometry,
     used_ordinary: usize,
     used_labels: usize,
 ) -> usize {
-    release::park_gcmap(codegen::build_home_gcmap(frame, used_ordinary, used_labels))
-}
-
-/// Bitwise union of two GCMAP arrays (`[n, word0, ...]`).
-///
-/// Ordinary homes and LABEL captures grow independently, so two live maps
-/// can be incomparable: a retained bridge may mark more LABEL bits while a
-/// re-emitted owner marks more ordinary bits. Returning either pointer
-/// unmarks the other region. `None` of either argument is treated as empty.
-/// When one already covers the other the covered pointer is returned so a
-/// comparable publish does not leak.
-pub extern "C" fn wasm_jit_union_gcmap(old: i64, new: i64) -> i64 {
-    let old_ptr = old as usize as *const usize;
-    let new_ptr = new as usize as *const usize;
-    if old_ptr.is_null() {
-        return new;
-    }
-    if new_ptr.is_null() {
-        return old;
-    }
-    unsafe {
-        let n_old = *old_ptr;
-        let n_new = *new_ptr;
-        let n_overlap = n_old.min(n_new);
-        let mut old_extra = false;
-        let mut new_extra = false;
-        for i in 0..n_overlap {
-            let o = *old_ptr.add(1 + i);
-            let n = *new_ptr.add(1 + i);
-            old_extra |= o & !n != 0;
-            new_extra |= n & !o != 0;
-        }
-        for i in n_overlap..n_old {
-            old_extra |= *old_ptr.add(1 + i) != 0;
-        }
-        for i in n_overlap..n_new {
-            new_extra |= *new_ptr.add(1 + i) != 0;
-        }
-        if !old_extra {
-            return new;
-        }
-        if !new_extra {
-            return old;
-        }
-        let n = n_old.max(n_new);
-        let mut buf = vec![0usize; 1 + n];
-        buf[0] = n;
-        for i in 0..n_old {
-            buf[1 + i] |= *old_ptr.add(1 + i);
-        }
-        for i in 0..n_new {
-            buf[1 + i] |= *new_ptr.add(1 + i);
-        }
-        // Runtime union. The two inputs are compile-time maps owned by the
-        // loop's asm blocks. This result is stored into `jf_gcmap` while the
-        // trace is running; `allocate_gcmap` likewise hands the caller a
-        // leaked pointer with no second owner.
-        Box::into_raw(buf.into_boxed_slice()) as *mut usize as i64
-    }
+    let map = codegen::build_home_gcmap(frame, used_ordinary, used_labels);
+    release::park_gcmap(own as *mut _ as usize, map)
 }
 
 /// `__indirect_function_table` slot of `call_jit::wasm_ca_resume_deopt`,
@@ -4542,37 +4486,21 @@ impl WasmBackend {
             }
         };
         let code_size = wasm_bytes.len();
-        let table_at = |base: u32| {
-            let clt = token.compiled_loop_token()?;
-            let tracers = clt.asmmemmgr_gcreftracers.lock();
-            tracers
-                .iter()
-                .filter_map(|tracer| Arc::clone(tracer).downcast::<majit_gc::GcTable>().ok())
-                .find(|table| table.base_addr() as u32 == base)
-        };
         let descrs: Vec<Arc<WasmFailDescr>> = guard_exits
             .iter()
             .enumerate()
             .map(|(index, g)| {
                 let mut region_start = own_guard_count;
-                let (trace_id, param_dispatch, gc_table_base) = inputs
+                let (trace_id, param_dispatch) = inputs
                     .inlined_bridges
                     .iter()
                     .zip(&region_guard_counts)
                     .find_map(|(region, &count)| {
                         let contains = (region_start..region_start + count).contains(&index);
                         region_start += count;
-                        contains.then_some((
-                            region.trace_id,
-                            region.param_dispatch,
-                            region.gc_table_base,
-                        ))
+                        contains.then_some((region.trace_id, region.param_dispatch))
                     })
-                    .unwrap_or((
-                        compiled.trace_id,
-                        inputs.bridge_param_dispatch,
-                        inputs.gc_table_base,
-                    ));
+                    .unwrap_or((compiled.trace_id, inputs.bridge_param_dispatch));
                 let previous = compiled.fail_descrs.borrow().iter().find_map(|descr| {
                     descr
                         .meta_descr
@@ -4588,12 +4516,6 @@ impl WasmBackend {
                     fail_locs: g.fail_locs.clone(),
                     is_finish: g.is_finish,
                     force_locs: inputs.frame.force_locs_for(&g.fail_locs),
-                    force_consts: match &previous {
-                        Some(descr) => descr.force_consts.clone(),
-                        None => {
-                            force_consts(&g.force_const_ptrs, table_at(gc_table_base).as_deref())
-                        }
-                    },
                     bridge_cell: g.bridge_cell,
                     fail_arg_advanced: previous
                         .as_ref()
@@ -4745,9 +4667,12 @@ impl WasmBackend {
         compiled.num_guard_cells.set(guard_exits.len());
         compiled.num_ref_homes.set(widened);
         compiled.used_label_homes.set(widened_labels);
-        compiled
-            .home_gcmap_ptr
-            .set(leak_home_gcmap(inputs.frame, widened, widened_labels));
+        compiled.home_gcmap_ptr.set(park_home_gcmap(
+            &mut asm_resources,
+            inputs.frame,
+            widened,
+            widened_labels,
+        ));
         if let Some(clt) = token.compiled_loop_token() {
             let baseofs = (majit_gc::header::GcHeader::SIZE
                 + majit_backend::jitframe::FIRST_ITEM_OFFSET) as i64;
@@ -5260,8 +5185,8 @@ fn decoded_force_word(frame_ptr: usize, fail_descr: &WasmFailDescr, index: usize
     // `emit_force_arm` publishes a Ref as `home_offset * 2 + 1`
     // (bit 0) so the value is read out of the traced home a
     // collection inside the bracketed call forwards. A non-null
-    // ConstPtr has no home; `codegen::force_const_word` (bits 0
-    // and 1) names its entry in the descr's traced constants.
+    // ConstPtr has no home; it is published as `slot_addr | 3` of
+    // the loop's GC table, whose slot the collector forwards.
     // Anything else is a literal: Ref pointers are 8-aligned, and a
     // null and a non-Ref argument are published as themselves.
     if fail_descr.fail_arg_types.get(index) != Some(&majit_ir::Type::Ref) || word & 1 == 0 {
@@ -5270,34 +5195,8 @@ fn decoded_force_word(frame_ptr: usize, fail_descr: &WasmFailDescr, index: usize
     if word & 2 == 0 {
         return unsafe { *((frame_ptr + (word >> 1) as usize) as *const i64) };
     }
-    let constants = fail_descr.force_consts.as_ref();
-    match constants.and_then(|pool| pool.get((word >> 2) as usize)) {
-        Some(majit_ir::Const::Ref(value)) => value.0 as i64,
-        _ => panic!("force word {word:#x} names no constant of its guard"),
-    }
-}
-
-/// `WasmFailDescr.force_consts` for `GuardExit.force_const_ptrs`. The op still
-/// names a constant by its compile-time address; `table`, the emission's own,
-/// has the current one.
-fn force_consts(
-    keys: &[GcRef],
-    table: Option<&majit_gc::GcTable>,
-) -> Option<Arc<majit_ir::SharedConstPool>> {
-    let current = |key: GcRef| {
-        table
-            .and_then(|t| {
-                (0..t.len())
-                    .find(|&i| t.compile_key(i) == key.0)
-                    .map(|i| t.slot(i))
-            })
-            .unwrap_or(key)
-    };
-    let constants: Vec<_> = keys
-        .iter()
-        .map(|&key| majit_ir::Const::Ref(current(key)))
-        .collect();
-    (!constants.is_empty()).then(|| majit_ir::SharedConstPool::new(constants))
+    // SAFETY: the descr of the armed frame keeps the loop and its table.
+    unsafe { (*((word & !3) as usize as *const GcRef)).0 as i64 }
 }
 
 /// Reconstruct a [`DeadFrame`] for a frame a FORCE interrupted while its call
@@ -5798,7 +5697,8 @@ impl majit_backend::Backend for WasmBackend {
                     return Err(err);
                 }
             };
-        let home_gcmap_ptr = leak_home_gcmap(frame, num_ref_homes, used_label_homes);
+        let home_gcmap_ptr =
+            park_home_gcmap(&mut asm_resources, frame, num_ref_homes, used_label_homes);
 
         // Build fail descriptors
         let fail_descrs: Vec<Arc<WasmFailDescr>> = guard_exits
@@ -5811,7 +5711,6 @@ impl majit_backend::Backend for WasmBackend {
                     fail_locs: g.fail_locs.clone(),
                     is_finish: g.is_finish,
                     force_locs: frame.force_locs_for(&g.fail_locs),
-                    force_consts: force_consts(&g.force_const_ptrs, gc_table.as_deref()),
                     bridge_cell: g.bridge_cell,
                     fail_arg_advanced: Vec::new(),
                     trace_ref_homes: 0,
@@ -6935,7 +6834,6 @@ impl majit_backend::Backend for WasmBackend {
                     fail_locs: g.fail_locs.clone(),
                     is_finish: g.is_finish,
                     force_locs: source_frame.force_locs_for(&g.fail_locs),
-                    force_consts: force_consts(&g.force_const_ptrs, gc_table.as_deref()),
                     bridge_cell: g.bridge_cell,
                     fail_arg_advanced: bridge_advanced.get(index).cloned().unwrap_or_default(),
                     trace_ref_homes: bridge_ref_floor,
@@ -7651,7 +7549,6 @@ mod tests {
             fail_locs,
             is_finish: false,
             force_locs,
-            force_consts: None,
             bridge_cell: 0,
             fail_arg_advanced: Vec::new(),
             trace_ref_homes: 0,
@@ -8316,55 +8213,6 @@ mod tests {
             !gcmap_marks(&narrow, idx(129)),
             "reserved unused label slot"
         );
-    }
-
-    #[test]
-    fn union_gcmap_covers_incomparable_ordinary_and_label_maps() {
-        let _compile_guard = failguard::lock_cpu();
-        let frame = codegen::FrameGeometry::compact(16, 128 + 2, 2, 0);
-        let owner = codegen::build_home_gcmap(frame, 8, 0);
-        let bridge = codegen::build_home_gcmap(frame, 3, 2);
-        let union = wasm_jit_union_gcmap(
-            owner.as_ptr() as usize as i64,
-            bridge.as_ptr() as usize as i64,
-        ) as usize as *const usize;
-        assert!(!union.is_null());
-        let n = unsafe { *union };
-        let words = unsafe { std::slice::from_raw_parts(union, 1 + n) };
-        let sign = std::mem::size_of::<isize>();
-        let idx = |h: usize| (frame.home_slot_base as usize + h * 8) / sign;
-        for h in 0..8 {
-            assert!(gcmap_marks(words, idx(h)), "owner ordinary home {h}");
-        }
-        assert!(gcmap_marks(words, idx(128)), "bridge label 0");
-        assert!(gcmap_marks(words, idx(129)), "bridge label 1");
-        assert_eq!(
-            wasm_jit_union_gcmap(union as usize as i64, owner.as_ptr() as usize as i64),
-            union as usize as i64,
-            "owner is a subset of the union"
-        );
-    }
-
-    #[test]
-    fn union_gcmap_keeps_bits_past_sixty_four_words() {
-        let _compile_guard = failguard::lock_cpu();
-        // value_slots=16, 4200 homes: last signed index is past 64 data words
-        // on a 64-bit host (`build_home_gcmap` word count).
-        let frame = codegen::FrameGeometry::compact(16, 4200, 2, 0);
-        let owner = codegen::build_home_gcmap(frame, 4100, 0);
-        let bridge = codegen::build_home_gcmap(frame, 3, 2);
-        assert!(owner[0] > 64, "fixture must exceed the old 64-word cap");
-        let union = wasm_jit_union_gcmap(
-            owner.as_ptr() as usize as i64,
-            bridge.as_ptr() as usize as i64,
-        ) as usize as *const usize;
-        let n = unsafe { *union };
-        let words = unsafe { std::slice::from_raw_parts(union, 1 + n) };
-        let sign = std::mem::size_of::<isize>();
-        let idx = |h: usize| (frame.home_slot_base as usize + h * 8) / sign;
-        assert!(gcmap_marks(words, idx(4099)), "high ordinary home");
-        assert!(gcmap_marks(words, idx(4198)), "bridge label 0");
-        assert!(gcmap_marks(words, idx(4199)), "bridge label 1");
     }
 
     #[test]
@@ -9741,20 +9589,42 @@ mod tests {
         );
     }
 
-    /// The constants of a guard are looked up by compile-time address in the
-    /// table of the emission that owns the guard, and taken as they are now.
+    /// The `jf_descr` of a finished frame keeps no loop, so its map is not one
+    /// of the loop's. The map after GUARD_NOT_FORCED_2 is.
     #[test]
-    fn force_consts_read_the_current_slot_of_the_given_table() {
+    fn finished_frame_names_the_cpus_gcmap() {
         let _compile_guard = failguard::lock_cpu();
-        let key = GcRef(0x1000);
-        let owner = majit_gc::GcTable::from_gcrefs(&[GcRef(0x2000), key]);
-        owner.trace(&mut |r| r.0 += 0x8000);
-        let other = majit_gc::GcTable::from_gcrefs(&[key]);
-        let first = |table| force_consts(&[key], table).expect("one constant")[0].clone();
-        assert_eq!(first(Some(&*owner)), majit_ir::Const::Ref(GcRef(0x9000)));
-        assert_eq!(first(Some(&*other)), majit_ir::Const::Ref(key));
-        assert_eq!(first(None), majit_ir::Const::Ref(key));
-        assert!(force_consts(&[], Some(&*owner)).is_none());
+        let (backend, ..) = collector_backend();
+        let done: majit_ir::DescrRef = Arc::new(majit_backend::DoneWithThisFrameDescrRef::new());
+        backend
+            .exit_cells
+            .attach_finish(failguard::FINISH_EXIT_INDEX_REF, done.clone());
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
+        let r0 = majit_ir::OpRef::input_arg_ref(0);
+        let finish_map = |number: i64, armed: bool| {
+            let mut ops = Vec::new();
+            if armed {
+                let types = vec![majit_ir::Type::Ref];
+                let guard = majit_ir::Op::new(majit_ir::OpCode::GuardNotForced2, &[]);
+                guard.setfailargs(vec![rb(r0)].into());
+                guard.set_fail_arg_types(types.clone());
+                guard.setdescr(majit_backend::make_resume_guard_descr_typed(types));
+                ops.push(OpRc::new(guard));
+            }
+            let finish = majit_ir::Op::new(majit_ir::OpCode::Finish, &[rb(r0)]);
+            finish.set_fail_arg_types(vec![majit_ir::Type::Ref]);
+            finish.setdescr(done.clone());
+            ops.push(OpRc::new(finish));
+            let token = JitCellToken::new(number);
+            backend
+                .compile_loop(&[InputArg::new_ref_rc(0)], &ops, &token)
+                .expect("loop compiles");
+            exit_pair(&token, usize::from(armed)).1
+        };
+        let for_finish = codegen::GCMAP_FOR_FINISH.as_ptr() as usize;
+        assert_eq!(finish_map(1_500_403, false), for_finish);
+        assert_ne!(finish_map(1_500_404, true), for_finish);
     }
 
     /// A frame GUARD_NOT_FORCED_2 armed and FINISH left, reachable only as a
@@ -9802,14 +9672,14 @@ mod tests {
             )
             .expect("loop compiles");
         with_wasm_active_gc_mut(|gc| gc.collect_nursery()).expect("active wasm MiniMark");
-        let constant = {
+        let (constant, slot) = {
             let clt = token.compiled_loop_token_expect();
             let tracers = clt.asmmemmgr_gcreftracers.lock();
             let table = tracers
                 .iter()
                 .find_map(|tracer| tracer.downcast_ref::<majit_gc::GcTable>())
                 .expect("the constant is interned");
-            table.slot(0)
+            (table.slot(0), table.base_addr())
         };
         assert_eq!(unsafe { *(constant.0 as *const u64) }, CONST_MARK);
 
@@ -9833,7 +9703,7 @@ mod tests {
                 frame.home_ofs(0) as i64 * 2 + 1,
             );
             write_frame_word(jf, frame.force_slot_ofs(1), 7777);
-            write_frame_word(jf, frame.force_slot_ofs(2), codegen::force_const_word(0));
+            write_frame_word(jf, frame.force_slot_ofs(2), slot as i64 | 3);
             (*jf).jf_force_descr = force_cell;
             // FINISH.
             write_frame_word(jf, frame.spill_slot_ofs(0), value.0 as i64);
@@ -9852,7 +9722,7 @@ mod tests {
 
         assert!(
             wasm_gc_owns_object(constant.0),
-            "the guard descr keeps the constant after the GcTable is gone"
+            "the guard descr keeps the loop's GcTable"
         );
         let dead = backend.force(root.get()).expect("an armed frame forces");
         let latest = backend.get_latest_descr_arc(&dead);

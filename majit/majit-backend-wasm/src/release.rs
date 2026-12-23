@@ -20,11 +20,16 @@ pub struct PendingInlineSlot {
     pub(crate) counter: Cell<u64>,
 }
 
-/// Table slots, label rows, exit words and bridge cells of one emission.
+/// GC maps, table slots, label rows, exit words and bridge cells of one emission.
 /// Pushed into `asmmemmgr_blocks`; `Drop` runs when `free_loop_and_bridges`
 /// clears that list.
 #[derive(Default)]
 pub struct LoopAsmResources {
+    /// Maps this emission bakes as `jf_gcmap` words (`gcmap.py allocate_gcmap`
+    /// takes them from the loop's data blocks). A frame that still names one
+    /// has a guard of the loop in `jf_descr` or `jf_force_descr`, whose
+    /// `rd_loop_token` keeps the loop.
+    pub gcmaps: Vec<Box<[usize]>>,
     /// The cpu's exit cells this emission baked as `jf_descr` immediates.
     /// Held so the cells outlive the `WasmBackend` while the code can still
     /// run (dynasm keeps the same `CpuDescrHandle` clone on its compiled
@@ -121,29 +126,32 @@ impl Drop for LoopAsmResources {
     }
 }
 
-/// Address of `map`, baked as a `jf_gcmap` word. The map is never freed.
-///
-/// `gcmap.py allocate_gcmap` takes it from the loop's data blocks, freed with
-/// the CompiledLoopToken. That needs a map outside the loop for a finished
-/// frame (`gcmap_for_finish`): its `jf_descr` keeps no loop, and here the
-/// result's slot depends on the loop's frame layout.
-pub fn park_gcmap(map: Box<[usize]>) -> usize {
-    Box::leak(map).as_ptr() as usize
+/// Address of `map`, baked as a `jf_gcmap` word. `sink` is the
+/// `LoopAsmResources` the caller will push into `asmmemmgr_blocks`. A null sink
+/// (a direct `build_wasm_module` test) leaks the map.
+pub fn park_gcmap(sink: usize, map: Box<[usize]>) -> usize {
+    let addr = map.as_ptr() as usize;
+    if sink == 0 {
+        Box::leak(map);
+        return addr;
+    }
+    // SAFETY: `sink` is `&mut LoopAsmResources` held by the compile that
+    // called `build_wasm_module`, and that borrow lasts until the build
+    // returns.
+    let resources = unsafe { &mut *(sink as *mut LoopAsmResources) };
+    resources.gcmaps.push(map);
+    addr
 }
 
 /// Park the outlined guard-exit blob and return the guest address baked
-/// into the module. `sink` is the `LoopAsmResources` the caller will push
-/// into `asmmemmgr_blocks`. A null sink (a direct `build_wasm_module` test)
-/// leaks the blob.
+/// into the module. `sink` is that of [`park_gcmap`].
 pub fn park_guard_exit_blob(sink: usize, words: Box<[u32]>) -> u32 {
     let addr = words.as_ptr() as usize as u32;
     if sink == 0 {
         Box::leak(words);
         return addr;
     }
-    // SAFETY: `sink` is `&mut LoopAsmResources` held by the compile that
-    // called `build_wasm_module`, and that borrow lasts until the build
-    // returns.
+    // SAFETY: same borrow as [`park_gcmap`].
     let resources = unsafe { &mut *(sink as *mut LoopAsmResources) };
     resources.guard_exit_blobs.push(words);
     addr
