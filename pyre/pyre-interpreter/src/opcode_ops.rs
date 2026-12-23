@@ -686,7 +686,6 @@ pub fn match_class_value(
     if unsafe { !pyre_object::typeobject::is_type(cls) } {
         return Err(PyError::type_error("called match pattern must be a class"));
     }
-    let type_name = unsafe { pyre_object::w_type_get_name(cls) };
 
     // `isinstance`, the `__match_args__` probe and each attribute fetch below
     // run Python, so the subject moves under the pattern and so does every
@@ -730,6 +729,7 @@ pub fn match_class_value(
                             .map_or(std::ptr::null_mut(), |p| p.as_ptr()),
                     )
                 };
+                let type_name = unsafe { pyre_object::w_type_get_name(cls()) };
                 return Err(PyError::type_error(format!(
                     "{type_name}.__match_args__ must be a tuple (got {got})"
                 )));
@@ -737,6 +737,7 @@ pub fn match_class_value(
             let ma_len = unsafe { pyre_object::tupleobject::w_tuple_len(roots.get(ma_slot)) };
             if ma_len < count {
                 let plural = if ma_len == 1 { "" } else { "s" };
+                let type_name = unsafe { pyre_object::w_type_get_name(cls()) };
                 return Err(PyError::type_error(format!(
                     "{type_name}() accepts {} positional sub-pattern{plural} ({count} given)",
                     ma_len
@@ -771,6 +772,7 @@ pub fn match_class_value(
                     }
                 };
                 if seen.iter().any(|s| s == attr_name) {
+                    let type_name = unsafe { pyre_object::w_type_get_name(cls()) };
                     return Err(PyError::type_error(format!(
                         "{type_name}() got multiple sub-patterns for attribute '{attr_name}'"
                     )));
@@ -796,11 +798,13 @@ pub fn match_class_value(
                 if count == 1 {
                     extracted.push(subject_slot);
                 } else {
+                    let type_name = unsafe { pyre_object::w_type_get_name(cls()) };
                     return Err(PyError::type_error(format!(
                         "{type_name}() accepts 1 positional sub-pattern ({count} given)"
                     )));
                 }
             } else {
+                let type_name = unsafe { pyre_object::w_type_get_name(cls()) };
                 return Err(PyError::type_error(format!(
                     "{type_name}() accepts 0 positional sub-patterns ({count} given)"
                 )));
@@ -816,6 +820,7 @@ pub fn match_class_value(
             None => return Err(PyError::type_error("Attribute name must be string")),
         };
         if seen.iter().any(|s| s == name) {
+            let type_name = unsafe { pyre_object::w_type_get_name(cls()) };
             return Err(PyError::type_error(format!(
                 "{type_name}() got multiple sub-patterns for attribute '{name}'"
             )));
