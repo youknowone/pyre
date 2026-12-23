@@ -2792,6 +2792,7 @@ fn close_disc_arm(
             site.result_tag0_vsid,
             site.result_tag1_vsid,
             None,
+            &mut [],
         )?;
     }
     Ok(())
@@ -2896,6 +2897,7 @@ fn anchor_stored_scoped_result(
         info.ok_vsid,
         info.err_vsid,
         None,
+        &mut [],
     )?;
     Ok(())
 }

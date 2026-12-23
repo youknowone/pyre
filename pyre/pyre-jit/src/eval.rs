@@ -6486,16 +6486,15 @@ fn walk_guard_exc_value(visitor: &mut dyn FnMut(&mut majit_ir::GcRef)) {
 /// `memory_error_singleton` and the per-kind `standard_exc_instance` reusable
 /// instances are `malloc_typed`, so `is_managed_heap_object` is false for them:
 /// a store into one of their reference slots takes no write barrier, and major
-/// seeding skips them, leaving the collector no path to the `args_w` /
-/// `w_traceback` a raise attaches. Upstream has no such hole — its
+/// seeding skips them, leaving the collector no path to the `args_w`
+/// a raise attaches. Upstream has no such hole — its
 /// `memory_error` (`compile.py`) and the reusable prebuilt instances
 /// (`exceptiondata.py get_standard_ll_exc_instance`) are ordinary prebuilt GC objects, which
 /// incminimark keeps in `prebuilt_root_objects` (`incminimark.py:355`) and
 /// traces on every major.
 ///
-/// Forwarding every prebuilt W and every prebuilt carrier means their children
-/// stay live even when neither object happens to be parked in an exception
-/// cell.
+/// Forwarding every prebuilt W means their children stay live even when
+/// neither object happens to be parked in an exception cell.
 ///
 /// This is presently latent rather than a live fix: the per-kind instances are
 /// materialized lazily by the `_ovf` direct-raise resolver, which the current
@@ -6506,30 +6505,6 @@ fn walk_guard_exc_value(visitor: &mut dyn FnMut(&mut majit_ir::GcRef)) {
 fn walk_immortal_exception_singleton_roots(visitor: &mut dyn FnMut(&mut majit_ir::GcRef)) {
     pyre_object::interp_exceptions::for_each_immortal_exception_singleton(|exc| unsafe {
         pyre_interpreter::eval::walk_raw_exception_roots(exc, visitor)
-    });
-    pyre_interpreter::error::for_each_prebuilt_exception_carrier(|carrier| unsafe {
-        // `OperationError` is an ordinary prebuilt RPython object beside the
-        // reusable exception instance (`exceptiondata.py
-        // get_standard_ll_exc_instance`).  This native `malloc_typed` owner is
-        // outside the moving heap, so visit the same inline fields its GC type
-        // descriptor names and then the off-heap W value's children.
-        for offset in [
-            std::mem::offset_of!(pyre_interpreter::error::PyErrorObject, ob_header.w_class),
-            pyre_interpreter::error::PYERROR_W_TYPE_OFFSET,
-            pyre_interpreter::error::PYERROR_MESSAGE_OFFSET,
-            pyre_interpreter::error::PYERROR_EXC_OBJECT_OFFSET,
-            pyre_interpreter::error::PYERROR_APPLICATION_TRACEBACK_OFFSET,
-            pyre_interpreter::error::PYERROR_W_NAME_CONTEXT_OFFSET,
-            pyre_interpreter::error::PYERROR_W_OBJ_CONTEXT_OFFSET,
-            pyre_interpreter::error::PYERROR_FMT_X0_OFFSET,
-            pyre_interpreter::error::PYERROR_FMT_XSTRING0_OFFSET,
-            pyre_interpreter::error::PYERROR_FMT_XSTRING1_OFFSET,
-        ] {
-            let slot = (carrier as usize + offset) as *mut majit_ir::GcRef;
-            visitor(&mut *slot);
-        }
-        let w_value = (*(carrier as *const pyre_interpreter::error::PyErrorObject)).exc_object;
-        pyre_interpreter::eval::walk_raw_exception_roots(w_value, visitor);
     });
 }
 
@@ -23628,7 +23603,6 @@ mod tests {
     /// the low-level MemoryError instance; any other carrier is unchanged.
     #[test]
     fn exit_frame_words_reach_the_interpreter_without_the_ll_memory_error() {
-        use pyre_interpreter::error::memory_error_carrier_for_raise;
         use pyre_interpreter::{PyError, PyErrorKind};
         let _test_gil = crate::TestGilGuard::acquire();
         pyre_interpreter::typedef::init_typeobjects();
@@ -23636,11 +23610,10 @@ mod tests {
         // `OperationError(w_MemoryError, w_None)` reads the exception classes
         // the builtins module registers.
         let _ctx = pyre_interpreter::PyExecutionContext::default();
-        let carrier = memory_error_carrier_for_raise();
         let singleton = pyre_object::interp_exceptions::memory_error_singleton();
-        let err = portal_error_from_exc_ref(carrier as i64).expect("a live exception word");
+        let err = portal_error_from_exc_ref(singleton as i64).expect("a live exception word");
         assert_eq!(err.kind, PyErrorKind::MemoryError);
-        assert_ne!(err.as_gc_ref(), carrier);
+        assert_ne!(err.as_gc_ref(), singleton);
         assert_ne!(err.exc_object, singleton);
 
         let mut ordinary = PyError::new(PyErrorKind::ValueError, "x");
