@@ -35743,6 +35743,53 @@ fn registered_gc_ptr_gcrefopaque_has_no_class_root() {
     );
 }
 
+/// A residual `&[u32]` / `Option<&[u32]>` result is its data address, so the
+/// stub is the `"u64"` integer and names no list. A string item keeps the
+/// list container root.
+#[test]
+fn residual_address_pair_result_is_an_integer_stub() {
+    let llbc = kwargs_unerase_cast_llbc(true);
+    let gc = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
+    let empty = std::collections::HashSet::<String>::new();
+    let slice_of = |item: serde_json::Value| {
+        serde_json::from_value::<TyRef>(serde_json::json!({
+            "Value": [0, {"Ref": ["Erased", {"Slice": [item, null]}, "Shared"]}]
+        }))
+        .expect("fixture TyRef")
+    };
+    let stub = |ty: &TyRef| {
+        (
+            dont_look_inside_return_token(
+                ty,
+                &llbc,
+                crate::ErrorCarrierSpec::default(),
+                &gc,
+                &empty,
+                None,
+            ),
+            super::dont_look_inside_return_container_root(
+                ty,
+                &llbc,
+                crate::ErrorCarrierSpec::default(),
+                &gc,
+                None,
+            ),
+        )
+    };
+    let words = slice_of(serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}}));
+    assert_eq!(stub(&words), (Some("u64".to_string()), None));
+    let strs = slice_of(serde_json::json!({"Ref": [
+        "Erased",
+        {"Adt": {"builtin": "Str", "generics": empty_generics()}},
+        "Shared"
+    ]}));
+    assert!(
+        stub(&strs).1.is_some(),
+        "a list of strings keeps its container root, got {:?}",
+        stub(&strs)
+    );
+}
+
 /// `llmemory.py` `GCREF = lltype.Ptr(GCREFOpaque)`: exactly one pointer
 /// onto `GCREFOpaque`. A pointer to a GCREF cell is a different type.
 #[test]

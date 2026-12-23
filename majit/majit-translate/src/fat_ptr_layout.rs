@@ -224,6 +224,84 @@ pub fn spelling_is_f1_item_ops(s: &str) -> bool {
     })
 }
 
+/// Item class of a slice, the part of its declared type that decides
+/// whether the items are GC-managed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SliceItem {
+    /// An item with a GC Repr of its own: an rstr `STR` or an object pointer.
+    ListInterned,
+    /// `u8`.
+    Byte,
+    /// A one-word item of a harvested pair slice (`i64`, `usize`, `f64`,
+    /// `*const T`; `majit_ir::rvec::VecItemKind`).
+    Word,
+    /// Any other item, inline in memory the GC does not move.
+    Raw,
+}
+
+/// Representation of a slice value (`rmodel.py` `getrepr`: one Repr per
+/// annotation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SliceRepr {
+    /// One GcArray `Ref`; the length is the array's (`rlist.py`
+    /// `FixedSizeListRepr`).
+    List,
+    /// Shared `&[u8]`: `{data: CCHARP, len}` (`rffi.get_nonmovingbuffer`).
+    Window,
+    /// Data and length words whose slot is annotated as the `SomeList` of
+    /// its items: the length is the list's.
+    ListPair,
+    /// `{data: Address, len}`: a `rffi.py` `CArrayPtr` with its length.
+    AddressPair,
+}
+
+/// The one representation of a slice with item class `item`. `shared` is
+/// a borrowed `&[T]` / `*const [T]`; an owned `Box<[T]>` is not shared.
+pub(crate) fn slice_repr(item: SliceItem, shared: bool) -> SliceRepr {
+    match item {
+        SliceItem::ListInterned => SliceRepr::List,
+        SliceItem::Byte if shared => SliceRepr::Window,
+        SliceItem::Byte => SliceRepr::ListPair,
+        SliceItem::Word if shared => SliceRepr::ListPair,
+        SliceItem::Word | SliceItem::Raw => SliceRepr::AddressPair,
+    }
+}
+
+/// [`SliceItem`] of a slice spelling ([`f1_slice_item`]).
+pub(crate) fn spelling_slice_item(s: &str) -> Option<SliceItem> {
+    let item = f1_slice_item(s)?;
+    let list_interned = crate::front::mir::is_str_family_class_root(item)
+        || spelling_is_w1_str_ref(item)
+        || object_pointer_item_spelling(item);
+    Some(if list_interned {
+        SliceItem::ListInterned
+    } else if item == "u8" {
+        SliceItem::Byte
+    } else if majit_ir::rvec::vec_item_kind_for_spelling(item, crate::layout::target_word_size())
+        .is_some()
+    {
+        SliceItem::Word
+    } else {
+        SliceItem::Raw
+    })
+}
+
+/// [`slice_repr`] of a declared-type spelling. `None` for a type that is
+/// not a slice pointer (`str`, `dyn Trait`, `[T; N]`, `&&[T]`), for a bare
+/// `[T]`, whose pointer is unknown, and for the exclusive `&mut [T]` /
+/// `*mut [T]`, which is a list header.
+pub(crate) fn spelling_slice_repr(s: &str) -> Option<SliceRepr> {
+    let s = peel_transparent_cell_spelling(s);
+    let inner = wrapper_inner(s, &["Option"]).unwrap_or(s).trim();
+    if inner.starts_with("&mut ") || inner.starts_with("*mut ") {
+        return None;
+    }
+    pointer_pointee(inner)?;
+    let item = spelling_slice_item(inner)?;
+    let owned = wrapper_inner(inner, &["Box", "Arc", "Rc"]).is_some();
+    Some(slice_repr(item, !owned))
+}
+
 /// `PyObjectRef` / `*mut PyObject` / `*const PyObject`: the item of the
 /// length-prefixed object array, not of a `(ptr, len)` pair.
 pub(crate) fn object_pointer_item_spelling(item: &str) -> bool {
@@ -253,14 +331,10 @@ pub(crate) fn f1_slice_item(s: &str) -> Option<&str> {
     {
         return Some(body.trim());
     }
-    if s.starts_with('[') && s.ends_with(']') {
-        let body = s[1..s.len() - 1].trim();
-        if body.contains(';') {
-            return None;
-        }
-        return Some(body);
-    }
-    None
+    s.strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .filter(|body| !has_top_level_semicolon(body))
+        .map(str::trim)
 }
 
 fn unsized_pointee(s: &str) -> Option<&str> {
@@ -383,17 +457,19 @@ fn is_unsized_pointee(inner: &str) -> bool {
     inner
         .strip_prefix('[')
         .and_then(|rest| rest.strip_suffix(']'))
-        // A semicolon inside the element (`[[u16; 4]]`) does not
-        // make the outer pointee sized. Only `[T; N]` is sized.
-        // `()`, `[]`, and `<>` can each wrap that element.
-        .is_some_and(|body| {
-            !bracket_depth(body, |ch| match ch {
-                '[' | '(' | '<' => 1,
-                ']' | ')' | '>' => -1,
-                _ => 0,
-            })
-            .any(|(ch, depth)| ch == ';' && depth == 0)
-        })
+        .is_some_and(|body| !has_top_level_semicolon(body))
+}
+
+/// `[T; N]`: a sized array. A semicolon inside the element
+/// (`[[u16; 4]]`) does not make the outer pointee sized. `()`, `[]`, and
+/// `<>` can each wrap that element.
+fn has_top_level_semicolon(body: &str) -> bool {
+    bracket_depth(body, |ch| match ch {
+        '[' | '(' | '<' => 1,
+        ']' | ')' | '>' => -1,
+        _ => 0,
+    })
+    .any(|(ch, depth)| ch == ';' && depth == 0)
 }
 
 /// A comma that is not nested in `<…>` / `(…)` / `[…]` is a second generic
@@ -479,6 +555,52 @@ mod tests {
         ));
         assert!(!super::spelling_is_dyn_fat_field("&[i64]"));
         assert!(!super::spelling_is_dyn_fat_field("*mut Holder"));
+    }
+
+    #[test]
+    fn slice_repr_of_declared_types() {
+        use super::SliceRepr::{AddressPair, List, ListPair, Window};
+        for (spelling, expected) in [
+            ("&[CodeUnit]", Some(AddressPair)),
+            ("&'static [u32]", Some(AddressPair)),
+            ("&[&Holder]", Some(AddressPair)),
+            ("*const [u16]", Some(AddressPair)),
+            ("&[f64]", Some(ListPair)),
+            ("&[i64]", Some(ListPair)),
+            ("*const [usize]", Some(ListPair)),
+            ("&[*const Holder]", Some(ListPair)),
+            ("Box<[i64]>", Some(AddressPair)),
+            ("Option<&[u32]>", Some(AddressPair)),
+            ("Box<[ConstantData]>", Some(AddressPair)),
+            ("alloc::boxed::Box<[u8]>", Some(ListPair)),
+            (
+                "core::cell::UnsafeCell<Box<[bytecode::CodeUnit]>>",
+                Some(AddressPair),
+            ),
+            ("&[[u16; 4]]", Some(AddressPair)),
+            ("&[u8]", Some(Window)),
+            ("*const [u8]", Some(Window)),
+            ("Option<&[u8]>", Some(Window)),
+            ("&[PyObjectRef]", Some(List)),
+            ("&[*mut PyObject]", Some(List)),
+            ("Box<[PyObjectRef]>", Some(List)),
+            ("Box<[String]>", Some(List)),
+            ("&'static [&'static str]", Some(List)),
+            ("Option<Box<[String]>>", Some(List)),
+            ("&mut [f64]", None),
+            ("*mut [f64]", None),
+            ("&&[u32]", None),
+            ("[u32]", None),
+            ("&[u32; 4]", None),
+            ("Box<[u32; 4]>", None),
+            ("&str", None),
+            ("Box<str>", None),
+            ("&dyn Storage", None),
+            ("Vec<u32>", None),
+            ("i64", None),
+        ] {
+            assert_eq!(super::spelling_slice_repr(spelling), expected, "{spelling}");
+        }
     }
 
     #[test]

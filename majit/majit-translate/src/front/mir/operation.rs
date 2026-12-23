@@ -14568,6 +14568,132 @@ impl<'a> Lowering<'a> {
         res
     }
 
+    /// Base of `xs[i]` whose data word is the raw address of its items
+    /// ([`crate::fat_ptr_layout::SliceRepr::AddressPair`]). The declared
+    /// type is the pointer's: a bare `[T]` behind `&mut` is a list.
+    fn place_is_address_pair_index_base(&self, place: &Place) -> bool {
+        let ty = match &place.kind {
+            PlaceKind::Projection(inner, _) if place.is_deref_projection() => &inner.ty,
+            _ => &place.ty,
+        };
+        tyref_is_leftover_f1_slice_value(ty, self.llbc)
+            || tyref_is_leftover_f1_fat_box(ty, self.llbc)
+    }
+
+    /// `p[i]` of a `rffi.CArrayPtr(ITEM)`.
+    ///
+    /// A struct item is `getarraysubstruct` (`rptr.py`
+    /// `PtrRepr.rtype_getitem`), which `rewrite_op_getarraysubstruct`
+    /// turns into `direct_ptradd`: the item's own address, recast to its
+    /// class. A primitive or thin-pointer item is `getarrayitem_raw` at
+    /// its own width (`rewrite_op_raw_load`). `None` for any other item;
+    /// the caller rejects the body, because `getitem` has no annotation on
+    /// an address.
+    fn emit_address_pair_item_read(
+        &mut self,
+        mir_bb: usize,
+        data: Variable,
+        index: Variable,
+        item_ty: &TyRef,
+    ) -> Option<Variable> {
+        let is_struct = tyref_by_value_struct_decl(
+            item_ty,
+            self.llbc,
+            self.tombstoned_leaves,
+            self.gc_struct_ids,
+            &self.raw_alloc_flavor_structs,
+            self.struct_fields,
+        )
+        .is_some();
+        if is_struct {
+            let size = json_ty_byte_size(tyref_node(item_ty, self.llbc)?, self.llbc)
+                .filter(|size| *size > 0)?;
+            let root = tyref_class_root_with(item_ty, self.llbc, self.tombstoned_leaves)?;
+            let bb_id = self.emit_bb(mir_bb);
+            let item = item_lltype_for_size(size);
+            let array_ty = lltype_for_direct_ptradd_pointer(None, &item);
+            let array = emit_rffi_cast(&mut self.graph, bb_id, data, array_ty);
+            let item_ptr = push_direct_ptradd(&mut self.graph, bb_id, array, index, &item);
+            // A raw STRUCT is `Ptr(STRUCT)` itself (`rffi.py` `CStruct`);
+            // it has no GC instance to recast onto.
+            let node = tyref_node(item_ty, self.llbc)?;
+            let item_pointer = TyRef::Other(serde_json::json!({"RawPtr": [node, "Const"]}).into());
+            if let Some(raw_root) = raw_address_owner_root(
+                &item_pointer,
+                self.llbc,
+                self.tombstoned_leaves,
+                self.gc_struct_ids,
+                &self.raw_alloc_flavor_structs,
+            ) {
+                let struct_ptr = self
+                    .graph
+                    .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+                let kind = crate::model::cast_instance_call_result(
+                    raw_root,
+                    item_ptr,
+                    self.value_type_of(item_ty),
+                );
+                self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                    result: Some(struct_ptr.clone()),
+                    kind,
+                });
+                return Some(struct_ptr);
+            }
+            let addr = push_cast_ptr_to_int(&mut self.graph, bb_id, item_ptr);
+            let pointer = self
+                .graph
+                .alloc_value_var_with_type(crate::model::ConcreteType::GcRef);
+            self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                result: Some(pointer.clone()),
+                kind: OpKind::Call {
+                    target: CallTarget::function_path([
+                        "rpython",
+                        "rtyper",
+                        "lltypesystem",
+                        "lltype",
+                        "cast_int_to_ptr",
+                    ]),
+                    args: crate::model::call_args(vec![addr]),
+                    result_ty: ValueType::Ref(None),
+                },
+            });
+            return self
+                .narrow_value_to_instance_root(bb_id, LinkArg::Value(pointer), &root)
+                .as_variable()
+                .cloned();
+        }
+        let (word_ty, itemsize, is_item_signed) = self.raw_word_descr(item_ty)?;
+        // A pointer item in the ref bank needs a pointer result, which
+        // `raw_load` of an address word is not.
+        if matches!(
+            self.value_type_of(item_ty),
+            ValueType::Ref(_) | ValueType::Str
+        ) {
+            return None;
+        }
+        let size = self.emit_const_uint(mir_bb, itemsize as u64);
+        let offset = self.emit_uint_binop(mir_bb, "mul", index, size);
+        let bb_id = self.emit_bb(mir_bb);
+        let bank = match word_ty {
+            ValueType::Int | ValueType::Unsigned | ValueType::Bool => {
+                crate::model::ConcreteType::Signed
+            }
+            _ => crate::model::ConcreteType::Unknown,
+        };
+        let loaded = self.graph.alloc_value_var_with_type(bank);
+        self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+            result: Some(loaded.clone()),
+            kind: OpKind::RawLoad {
+                base: data,
+                offset,
+                item_ty: word_ty,
+                itemsize,
+                is_item_signed,
+            },
+        });
+        Some(loaded)
+    }
+
     pub(in crate::front::mir) fn resolve_place(
         &mut self,
         mir_bb: usize,
@@ -15522,6 +15648,10 @@ impl<'a> Lowering<'a> {
                         .string_array_view_locals
                         .iter()
                         .any(|(local, _)| place_references_local(&inner, *local));
+                    let address_pair = !string_byte_view
+                        && !list_view
+                        && !string_array_view
+                        && self.place_is_address_pair_index_base(&inner);
                     let (value_local, index_spelling) = index_identity_inputs(&inner, self.llbc);
                     let (mut array_type_id, mut nolength) =
                         fixed_array_index_identity(value_local, &index_spelling);
@@ -15619,6 +15749,15 @@ impl<'a> Lowering<'a> {
                     {
                         return Ok(self
                             .emit_rust_heap_string_interior_ptr(bb_id, base, idx_var, &place_ty));
+                    }
+                    if address_pair {
+                        return self
+                            .emit_address_pair_item_read(mir_bb, base, idx_var, &place_ty)
+                            .ok_or_else(|| {
+                                LowerError::Unsupported(format!(
+                                    "bb{mir_bb}: item read of an address-pair slice: {place_ty:?}"
+                                ))
+                            });
                     }
                     let kind = if string_byte_view {
                         OpKind::Call {

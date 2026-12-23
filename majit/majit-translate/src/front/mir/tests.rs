@@ -6526,6 +6526,494 @@ fn f1_unsafecell_c_repr_two_byte_slice_deref_len_is_fat_len() {
     );
 }
 
+/// `DualGateOutcome` of `subject`, with every function of `program` in the
+/// call registry.
+fn two_phase_outcome_in(
+    program: &crate::front::semantic::SemanticProgram,
+    subject: &str,
+) -> crate::translator::rtyper::cutover::DualGateOutcome {
+    use std::rc::Rc;
+
+    use crate::translator::rtyper::call_registry::CallRegistry;
+    use crate::translator::rtyper::cutover::{
+        dual_gate_outcome_from_cache, populate_call_registry_from_call_graphs,
+        run_two_phase_prepass,
+    };
+
+    let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
+    ann.bookkeeper
+        .set_struct_fields(Rc::new(program.struct_fields.clone()));
+    let registry = Rc::new(CallRegistry::new(ann.bookkeeper.clone()));
+    // A raw STRUCT is `SomePtr` only once its layout is known
+    // (`raw_struct_ptr_from_layout`).
+    let provider = crate::layout::HeuristicLayoutProvider::from_struct_fields(
+        &crate::layout::provider_pair_fields(&program.struct_fields),
+        &program.known_struct_names,
+        &Default::default(),
+        &program.raw_alloc_flavor_structs,
+    );
+    let mut layouts = crate::call::CallControl::new();
+    for entry in crate::layout::program_struct_layouts(
+        &program.struct_fields,
+        &program.exact_layouts,
+        &provider,
+    ) {
+        use crate::translator::rtyper::lltypesystem::lltype::GcKind;
+        let mut layout = entry.layout;
+        let declared_gc = crate::front::mir::struct_id_is_declared_gc(
+            &program.struct_fields.gc_struct_ids,
+            entry.sid,
+            &entry.spelling,
+        );
+        layout.gckind = if declared_gc || layout.holds_gc_pointer() {
+            GcKind::Gc
+        } else {
+            GcKind::Raw
+        };
+        layouts.set_struct_layout(entry.sid, layout);
+    }
+    registry.set_struct_layouts(layouts.struct_layouts_handle());
+    let mut graphs = crate::codewriter::call::GraphStore::default();
+    let mut path = None;
+    for function in &program.functions {
+        let mut segments = function.call_segments.clone();
+        if segments.is_empty() {
+            segments = function.harvest_segments.clone();
+        }
+        let key = crate::parse::CallPath::from_segments(segments);
+        graphs.insert(key.clone(), function.graph().clone());
+        if !function.harvest_segments.is_empty() {
+            let harvest = crate::parse::CallPath::from_segments(function.harvest_segments.clone());
+            if harvest != key {
+                graphs.insert(harvest, function.graph().clone());
+            }
+        }
+        if function.name == subject {
+            path = Some((key, function));
+        }
+    }
+    let (path, function) = path.unwrap_or_else(|| panic!("no function named {subject}"));
+    populate_call_registry_from_call_graphs(&graphs, &[], &[], &[], &[], &registry)
+        .expect("populate the call registry");
+    run_two_phase_prepass(
+        &registry,
+        &std::collections::HashSet::from([path.clone()]),
+        &graphs,
+        &[],
+    );
+    dual_gate_outcome_from_cache(function.graph(), &registry, &graphs, &path)
+        .expect("publish reads the cache")
+}
+
+/// `fn exec(h: &Units, pos: usize) -> usize { owning(&*h.units, pos) }` with
+/// `units: Box<[CodePair]>` and `owning(&[CodePair], usize)`: the field's
+/// data word is the callee's `Address` formal in both paths
+/// (`callparse.py` `getrinputs`; `rmodel.py` `getrepr`).
+#[test]
+fn f1_field_passed_to_slice_formal_has_one_type_in_both_paths() {
+    let u8_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U8"}}});
+    let pair = interior_c_struct(
+        0,
+        &["fixture", "CodePair"],
+        &[("op", u8_ty.clone()), ("arg", u8_ty)],
+        2,
+        &[0, 1],
+        false,
+    );
+    let slice_ty = serde_json::json!({"Slice": [adt_node(0), null]});
+    let shared = serde_json::json!({"Ref": ["Erased", slice_ty.clone(), "Shared"]});
+    let box_ty = serde_json::json!({
+        "Adt": {
+            "id": 0,
+            "builtin": "Box",
+            "generics": {
+                "regions": [],
+                "types": [slice_ty.clone()],
+                "const_generics": [],
+                "trait_refs": []
+            }
+        }
+    });
+    let holder = type_decl_struct(
+        1,
+        &["fixture", "PairUnits"],
+        vec![serde_json::json!({
+            "name": "units",
+            "ty": box_ty,
+            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}
+        })],
+    );
+    let holder_ref = serde_json::json!({"Ref": ["Erased", adt_node(1), "Shared"]});
+    let n = window_usize();
+    let local =
+        |index: u64, ty: &serde_json::Value| window_place(serde_json::json!({"Local": index}), ty);
+    let units_place = window_place(
+        serde_json::json!({"Projection": [
+            window_place(
+                serde_json::json!({"Projection": [local(1, &holder_ref), "Deref"]}),
+                &adt_node(1),
+            ),
+            {"Field": [null, 0]}
+        ]}),
+        &box_ty,
+    );
+    let deref_units = window_place(
+        serde_json::json!({"Projection": [units_place, "Deref"]}),
+        &slice_ty,
+    );
+    let units_len = window_place(
+        serde_json::json!({"Projection": [deref_units.clone(), "PtrMetadata"]}),
+        &n,
+    );
+    let (unwind, ret) = window_unwind_and_return_blocks();
+    let caller = serde_json::json!({
+        "def_id": 0,
+        "item_meta": window_meta(&["fixture", "exec_pair_units"], true),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [holder_ref.clone(), n.clone()],
+            "output": n.clone()
+        },
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 2, "locals": [
+                window_local(0, &n),
+                window_local(1, &holder_ref),
+                window_local(2, &n),
+                window_local(3, &shared)
+            ]},
+            "body": [
+                {
+                    "statements": [{
+                        "span": window_span(),
+                        "kind": {"Assign": [
+                            local(3, &shared),
+                            {"Ref": {
+                                "place": deref_units,
+                                "kind": "Shared",
+                                "ptr_metadata": {"Read": units_len}
+                            }}
+                        ]}
+                    }],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 1},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": [
+                            {"Read": local(3, &shared)},
+                            {"Read": local(2, &n)}
+                        ]
+                    }, "dest": local(0, &n), "target": 2, "on_unwind": 1}}}
+                },
+                unwind,
+                ret
+            ]
+        }}
+    });
+    let callee = serde_json::json!({
+        "def_id": 1,
+        "item_meta": window_meta(&["fixture", "owning_pair_unit"], true),
+        "signature": {
+            "is_unsafe": false,
+            "inputs": [shared.clone(), n.clone()],
+            "output": n.clone()
+        },
+        "body": {"Unstructured": {
+            "span": window_span(),
+            "locals": {"arg_count": 2, "locals": [
+                window_local(0, &n),
+                window_local(1, &shared),
+                window_local(2, &n)
+            ]},
+            "body": [{
+                "statements": [{
+                    "span": window_span(),
+                    "kind": {"Assign": [
+                        local(0, &n),
+                        {"Use": [{"Read": local(2, &n)}, "No"]}
+                    ]}
+                }],
+                "kind": "Regular",
+                "terminator": {"span": window_span(), "kind": "Return"}
+            }]
+        }}
+    });
+    let llbc = window_llbc(vec![pair, holder], vec![caller, callee]);
+    let program = crate::test_support::build_semantic_program_from_llbc(&llbc)
+        .expect("lower exec_pair_units");
+    let outcome = two_phase_outcome_in(&program, "exec_pair_units");
+    assert!(
+        matches!(
+            outcome,
+            crate::translator::rtyper::cutover::DualGateOutcome::Match { .. }
+        ),
+        "the field's data word has one type, got {outcome:?}"
+    );
+}
+
+/// `xs[i]` of a `{data: Address, len}` slice: a struct item is
+/// `getarraysubstruct` (`rptr.py` `PtrRepr.rtype_getitem`), read by field
+/// or passed on by value; a `u32` item is a four-byte `raw_load`.
+#[test]
+fn address_pair_slice_item_has_one_type_in_both_paths() {
+    use crate::model::OpKind;
+    use crate::translator::rtyper::cutover::DualGateOutcome;
+
+    let u8_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U8"}}});
+    let u32_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
+    let pair_decl = interior_c_struct(
+        0,
+        &["fixture", "CodePair"],
+        &[("op", u8_ty.clone()), ("arg", u8_ty.clone())],
+        2,
+        &[0, 1],
+        false,
+    );
+    let pair = adt_node(0);
+    let n = window_usize();
+    let slice_of = |item: &serde_json::Value| serde_json::json!({"Slice": [item, null]});
+    let shared_of =
+        |item: &serde_json::Value| serde_json::json!({"Ref": ["Erased", slice_of(item), "Shared"]});
+    let local =
+        |index: u64, ty: &serde_json::Value| window_place(serde_json::json!({"Local": index}), ty);
+    let item_place = |item: &serde_json::Value| {
+        let slice = window_place(
+            serde_json::json!({"Projection": [local(1, &shared_of(item)), "Deref"]}),
+            &slice_of(item),
+        );
+        window_place(
+            serde_json::json!({"Projection": [slice, {"Index": {
+                "offset": {"Read": local(2, &n)},
+                "from_end": false
+            }}]}),
+            item,
+        )
+    };
+    let arg_of = |place: serde_json::Value| {
+        window_place(
+            serde_json::json!({"Projection": [place, {"Field": [null, 1]}]}),
+            &u8_ty,
+        )
+    };
+    let assign = |dest: serde_json::Value, src: serde_json::Value| {
+        serde_json::json!({
+            "span": window_span(),
+            "kind": {"Assign": [dest, {"Use": [{"Read": src}, "No"]}]}
+        })
+    };
+    let function = |def_id: u64,
+                    name: &str,
+                    inputs: Vec<serde_json::Value>,
+                    output: &serde_json::Value,
+                    temps: Vec<serde_json::Value>,
+                    blocks: serde_json::Value| {
+        let locals: Vec<_> = std::iter::once(output)
+            .chain(&inputs)
+            .chain(&temps)
+            .enumerate()
+            .map(|(index, ty)| window_local(index as u64, ty))
+            .collect();
+        serde_json::json!({
+            "def_id": def_id,
+            "item_meta": window_meta(&["fixture", name], true),
+            "signature": {"is_unsafe": false, "inputs": inputs, "output": output},
+            "body": {"Unstructured": {
+                "span": window_span(),
+                "locals": {"arg_count": inputs.len(), "locals": locals},
+                "body": blocks
+            }}
+        })
+    };
+    let returning = |statement: serde_json::Value| {
+        serde_json::json!([{
+            "statements": [statement],
+            "kind": "Regular",
+            "terminator": {"span": window_span(), "kind": "Return"}
+        }])
+    };
+    let (unwind, ret) = window_unwind_and_return_blocks();
+    let funs = vec![
+        function(
+            0,
+            "pair_field_at",
+            vec![shared_of(&pair), n.clone()],
+            &u8_ty,
+            vec![],
+            returning(assign(local(0, &u8_ty), arg_of(item_place(&pair)))),
+        ),
+        function(
+            1,
+            "pass_pair_at",
+            vec![shared_of(&pair), n.clone()],
+            &u8_ty,
+            vec![pair.clone()],
+            serde_json::json!([
+                {
+                    "statements": [assign(local(3, &pair), item_place(&pair))],
+                    "kind": "Regular",
+                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                        "func": {"Regular": {
+                            "kind": {"Fun": 2},
+                            "generics": window_empty_generics()
+                        }},
+                        "args": [{"Read": local(3, &pair)}]
+                    }, "dest": local(0, &u8_ty), "target": 2, "on_unwind": 1}}}
+                },
+                unwind,
+                ret
+            ]),
+        ),
+        function(
+            2,
+            "pair_arg",
+            vec![pair.clone()],
+            &u8_ty,
+            vec![],
+            returning(assign(local(0, &u8_ty), arg_of(local(1, &pair)))),
+        ),
+        function(
+            3,
+            "word_at",
+            vec![shared_of(&u32_ty), n.clone()],
+            &u32_ty,
+            vec![],
+            returning(assign(local(0, &u32_ty), item_place(&u32_ty))),
+        ),
+    ];
+    let llbc = window_llbc(vec![pair_decl], funs);
+    let program =
+        crate::test_support::build_semantic_program_from_llbc(&llbc).expect("lower the item reads");
+    let failures: Vec<_> = ["pair_field_at", "pass_pair_at", "word_at"]
+        .into_iter()
+        .map(|name| (name, two_phase_outcome_in(&program, name)))
+        .filter(|(_, outcome)| !matches!(outcome, DualGateOutcome::Match { .. }))
+        .collect();
+    assert!(
+        failures.is_empty(),
+        "an item read has one type, got {failures:?}"
+    );
+    let word_at = program
+        .functions
+        .iter()
+        .find(|function| function.name == "word_at")
+        .expect("word_at lowers");
+    assert!(
+        window_graph_ops(word_at.graph())
+            .iter()
+            .any(|op| matches!(op.kind, OpKind::RawLoad { itemsize: 4, .. })),
+        "a u32 item is read at its own width"
+    );
+}
+
+/// The variable the links forward into `var`, following the first incoming
+/// link of each block.
+fn through_links(graph: &FunctionGraph, var: &Variable) -> Variable {
+    let mut var = var.clone();
+    while let Some((block, index)) = graph.blocks.iter().find_map(|block| {
+        let index = block.inputargs.iter().position(|arg| *arg == var)?;
+        Some((block, index))
+    }) {
+        let link = graph
+            .blocks
+            .iter()
+            .flat_map(|source| &source.exits)
+            .find(|link| link.target == block.id)
+            .unwrap_or_else(|| panic!("{var:?} enters {:?} without a link", block.id));
+        let crate::model::LinkArg::Value(source) = &link.args[index] else {
+            panic!("{var:?} is a link constant: {:?}", link.args[index]);
+        };
+        var = source.clone();
+    }
+    var
+}
+
+/// `w_list_getslice` copies `i64`, `f64`, byte string, text string and
+/// object items through `copy_unwrapped_range<T>(&[T], ..)`. Each call
+/// passes the word its own instance declares (`callparse.py`
+/// `getrinputs`): an address is annotated as an integer, a GcArray as the
+/// list of its items.
+#[test]
+fn w_list_getslice_passes_each_instance_its_declared_slice() {
+    use crate::front::mir::value_type_bank;
+    use crate::model::{CallTarget, LinkArg, OpKind};
+
+    let Some(object) =
+        crate::test_support::load_ullbc_if_present(crate::runtime_names::artifacts::OBJECT_ULLBC)
+    else {
+        return;
+    };
+    let program = crate::test_support::build_semantic_program_from_llbcs_with_static_addrs_and_function_names(
+        &[object],
+        crate::HostStaticAddrs::default(),
+        &["listobject"],
+        &["w_list_getslice"],
+    )
+    .expect("lower w_list_getslice");
+    let bookkeeper = std::rc::Rc::new(crate::annotator::bookkeeper::Bookkeeper::new());
+    bookkeeper.set_struct_fields(std::rc::Rc::new(program.struct_fields.clone()));
+    let graph = program
+        .functions
+        .iter()
+        .find(|function| function.name == "w_list_getslice")
+        .expect("w_list_getslice lowers")
+        .graph();
+    let ops = window_graph_ops(graph);
+    let mut lowered = 0;
+    let mut address = 0;
+    for op in &ops {
+        let OpKind::Call {
+            target: CallTarget::FunctionPath { segments, .. },
+            args,
+            ..
+        } = &op.kind
+        else {
+            continue;
+        };
+        let Some(leaf) = segments
+            .last()
+            .filter(|leaf| leaf.starts_with("copy_unwrapped_range"))
+        else {
+            continue;
+        };
+        let Some(LinkArg::Value(src)) = args.first() else {
+            panic!("{leaf} takes the slice first; graph={}", graph.dump());
+        };
+        let passed = map_or_producer_ty(graph, &through_links(graph, src));
+        // An instance the front rejects has no graph to compare with.
+        let Some(callee) = program
+            .functions
+            .iter()
+            .find(|function| function.name == *leaf)
+        else {
+            continue;
+        };
+        lowered += 1;
+        let cells = crate::translator::rtyper::flowspace_adapter::derive_subject_inputcells(
+            callee.graph(),
+            Some(&bookkeeper),
+        )
+        .unwrap_or_else(|error| panic!("{leaf} formals: {error:?}"));
+        let is_address = value_type_bank(&passed) == value_type_bank(&ValueType::Unsigned);
+        address += usize::from(is_address);
+        assert!(
+            match &cells[0] {
+                crate::annotator::model::SomeValue::Integer(_) => is_address,
+                crate::annotator::model::SomeValue::List(_) => !is_address,
+                _ => false,
+            },
+            "{leaf} declares {:?} and receives {passed:?}",
+            cells[0]
+        );
+    }
+    assert!(
+        address > 0 && lowered > address,
+        "an address instance and a list instance lower, got {address} of {lowered}; graph={}",
+        graph.dump()
+    );
+}
+
 /// `Rvalue::Len` of leftover `&[u32]` is the pair length word.
 #[test]
 fn f1_u32_rvalue_len_uses_length_word() {

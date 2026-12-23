@@ -28,7 +28,35 @@ pub(in crate::front::mir) fn core_slice_inherent_leaf(path: &str) -> Option<&str
 /// declared type (`rmodel.py` `Repr`; `callparse.py` `getrinputs` /
 /// `getrresult`).
 pub(in crate::front::mir) fn tyref_is_leftover_f1_pair(ty: &TyRef, llbc: &Llbc) -> bool {
-    tyref_is_f1_shared_fat_slice(ty, llbc) && tyref_pair_slice_item_kind(ty, llbc).is_none()
+    use crate::fat_ptr_layout::{SliceRepr, slice_repr};
+    tyref_is_f1_shared_fat_slice(ty, llbc)
+        && tyref_slice_item(ty, llbc)
+            .is_some_and(|item| slice_repr(item, true) == SliceRepr::AddressPair)
+}
+
+/// [`crate::fat_ptr_layout::SliceItem`] of a one-level slice pointer, the
+/// type-node reading of [`crate::fat_ptr_layout::spelling_slice_item`].
+fn tyref_slice_item(ty: &TyRef, llbc: &Llbc) -> Option<crate::fat_ptr_layout::SliceItem> {
+    use crate::fat_ptr_layout::SliceItem;
+    let item = tyref_f1_shared_slice_item_node(ty, llbc)?;
+    Some(
+        if node_is_str_repr_item(&item, llbc) || slice_item_node_is_object_pointer(&item, llbc) {
+            SliceItem::ListInterned
+        } else if json_ty_scalar_element_spelling(&item, llbc).as_deref() == Some("u8") {
+            SliceItem::Byte
+        } else if pair_item_kind_of_node(&item, llbc).is_some() {
+            SliceItem::Word
+        } else {
+            SliceItem::Raw
+        },
+    )
+}
+
+/// Declared result whose data word is an address and whose length goes
+/// through the caller's slot. [`dont_look_inside_return_token`] and
+/// [`dont_look_inside_return_container_root`] answer one stub for it.
+pub(in crate::front::mir) fn tyref_returns_address_pair(ty: &TyRef, llbc: &Llbc) -> bool {
+    tyref_is_leftover_f1_slice_value(ty, llbc) || tyref_option_payload_is_leftover_f1(ty, llbc)
 }
 
 /// Leftover F1 slice value: `&[T]`, or Charon's peeled `[T]` referent.
@@ -156,8 +184,8 @@ fn tyref_f1_fat_data_keeps_list_ref_from(ty: &TyRef, llbc: &Llbc, depth: usize) 
 /// (`rlist.py` `FixedSizeListRepr`); ctor / store must not demand a
 /// separate `FatLen`.
 pub(crate) fn spelling_f1_fat_data_keeps_list_ref(s: &str) -> bool {
-    f1_slice_item(s)
-        .is_some_and(|item| is_str_family_class_root(item) || object_pointer_item_spelling(item))
+    crate::fat_ptr_layout::spelling_slice_item(s)
+        == Some(crate::fat_ptr_layout::SliceItem::ListInterned)
 }
 
 /// `Option<&[T]>` / Charon `Option<[T]>` whose payload is leftover F1.

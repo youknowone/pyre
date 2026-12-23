@@ -7381,7 +7381,10 @@ pub(in crate::front::mir) fn dont_look_inside_return_token(
     // `pair_len_shadow` leaves it without a length slot, so FUNC.RESULT
     // follows the CFG GcRef. A `BytesBlock.chars` view is one STR Ref;
     // `arraylen_gc` reads length.
-    if tyref_pair_slice_item_kind(kind_src, llbc).is_some() {
+    // A leftover F1 slice returns its data word the same way.
+    if tyref_pair_slice_item_kind(kind_src, llbc).is_some()
+        || tyref_returns_address_pair(kind_src, llbc)
+    {
         return Some("u64".to_string());
     }
     // A function-return tuple is `model.py SomeTuple` (`rtuple.py`).
@@ -7982,6 +7985,12 @@ pub(in crate::front::mir) fn dont_look_inside_return_container_root(
         || majit_ir::descr::is_option_of_u8_window_spelling(&spelling)
     {
         return Some(spelling);
+    }
+    // The result word is the data address; the length goes through the
+    // caller's slot. The stub is the integer of the `"u64"` token
+    // [`dont_look_inside_return_token`] answers, not a list.
+    if tyref_returns_address_pair(ty, llbc) {
+        return None;
     }
     slice_or_vec_container_root_spelling(&spelling).map(str::to_string)
 }
@@ -16328,7 +16337,7 @@ fn tyref_f1_slice_item_is_str_repr_from(ty: &TyRef, llbc: &Llbc, depth: usize) -
 /// Item of `&[T]` / `[T]` whose Repr is `StringRepr` (`rstr.py` /
 /// rust-heap `String`). Peels a `type T = String` alias and a resolved
 /// trait associated type (`C::Name` on `CodeObject`).
-fn node_is_str_repr_item(item: &serde_json::Value, llbc: &Llbc) -> bool {
+pub(in crate::front::mir) fn node_is_str_repr_item(item: &serde_json::Value, llbc: &Llbc) -> bool {
     let peeled = type_node_peel_aliases(item, llbc).unwrap_or(item);
     let item_ty = trait_assoc_projection_target(peeled, llbc)
         .unwrap_or_else(|| TyRef::Other(peeled.clone().into()));
@@ -16348,7 +16357,7 @@ fn node_is_str_repr_item(item: &serde_json::Value, llbc: &Llbc) -> bool {
 /// item's low-level size (`json_ty_byte_size`: Scalar then harvested
 /// Charon layout). `rffi.ptradd` uses that width as
 /// `item_lltype_for_size`. An unsubstituted type-var item stays `None`.
-fn tyref_f1_shared_slice_item_node<'l>(
+pub(in crate::front::mir) fn tyref_f1_shared_slice_item_node<'l>(
     ty: &'l TyRef,
     llbc: &'l Llbc,
 ) -> Option<std::borrow::Cow<'l, serde_json::Value>> {
