@@ -1199,64 +1199,16 @@ fn transduce_op(
                 result,
             );
         }
-        // A 32-bit longlong lives in the float bank (`f64` bits):
-        // `rewrite_op_cast_int_to_longlong` and the ulonglong siblings
-        // call `llong_from_*` / `ullong_from_*`.
+        // A 32-bit longlong lives in the float bank (`f64` bits).
         name @ ("cast_int_to_longlong"
         | "cast_int_to_ulonglong"
         | "cast_uint_to_longlong"
-        | "cast_uint_to_ulonglong") => {
+        | "cast_uint_to_ulonglong"
+        | "truncate_longlong_to_int") => {
             let operand = materialize(out, block, &op.args[0]);
             let result = expect_var(&op.result);
-            let helper = match name {
-                "cast_int_to_longlong" => "llong_from_int",
-                "cast_uint_to_longlong" => "llong_from_uint",
-                "cast_int_to_ulonglong" => "ullong_from_int",
-                "cast_uint_to_ulonglong" => "ullong_from_uint",
-                _ => unreachable!(),
-            };
-            let oopspec = match helper {
-                "llong_from_int" | "ullong_from_int" => majit_ir::descr::OopSpecIndex::LlongFromInt,
-                _ => majit_ir::descr::OopSpecIndex::LlongFromUint,
-            };
-            let target = crate::model::CallTarget::function_path([helper]);
-            let fnaddr = crate::codewriter::call::symbolic_fnaddr_for_target(&target);
-            let path = crate::codewriter::call::symbolic_fnaddr_path_for_target(&target);
-            let funcptr = out
-                .push_op_var(
-                    block,
-                    OpKind::ConstFnAddr {
-                        value: fnaddr,
-                        path,
-                        symbolic: true,
-                    },
-                    true,
-                )
-                .expect("funcptr const produces a result");
-            crate::model::FunctionGraph::set_concretetype_of_inline(
-                &funcptr,
-                crate::model::ConcreteType::Signed,
-            );
-            out.push_op_with_result_var(
-                block,
-                OpKind::CallResidual {
-                    funcptr: crate::model::CallFuncPtr::Value(funcptr),
-                    descriptor: crate::codewriter::call::CallDescriptor::from_signature(
-                        &[majit_ir::value::Type::Int],
-                        majit_ir::value::Type::Float,
-                        majit_ir::descr::EffectInfo::new(
-                            majit_ir::descr::ExtraEffect::ElidableCannotRaise,
-                            oopspec,
-                        ),
-                    ),
-                    args_i: vec![operand],
-                    args_r: Vec::new(),
-                    args_f: Vec::new(),
-                    result_kind: 'f',
-                    indirect_targets: None,
-                },
-                result,
-            );
+            let call = crate::codewriter::jtransform::llong_cast_call(out, name, &operand, &result);
+            out.blocks[block.0].operations.extend(call);
         }
         // `direct_call(funcptr, arg0, arg1, …)` → `Call`.  The callee is
         // `funcobj.graph` when `callee_path` knows that graph (`call.py
@@ -4341,7 +4293,7 @@ mod tests {
             Hlvalue::Variable(returned),
         );
 
-        let cases = [
+        let mut casts = vec![
             ("cast_bool_to_int", boolean.clone(), LowLevelType::Signed),
             ("cast_bool_to_uint", boolean, LowLevelType::Unsigned),
             ("cast_char_to_int", character, LowLevelType::Signed),
@@ -4349,31 +4301,37 @@ mod tests {
             ("cast_int_to_char", signed.clone(), LowLevelType::Char),
             ("cast_int_to_unichar", signed.clone(), LowLevelType::UniChar),
             ("cast_int_to_uint", signed.clone(), LowLevelType::Unsigned),
-            (
-                "cast_int_to_longlong",
-                signed.clone(),
-                LowLevelType::SignedLongLong,
-            ),
-            (
-                "cast_int_to_ulonglong",
-                signed,
-                LowLevelType::UnsignedLongLong,
-            ),
-            (
-                "cast_uint_to_longlong",
-                unsigned.clone(),
-                LowLevelType::SignedLongLong,
-            ),
-            (
-                "cast_uint_to_ulonglong",
-                unsigned.clone(),
-                LowLevelType::UnsignedLongLong,
-            ),
-            ("truncate_longlong_to_int", longlong, LowLevelType::Signed),
-            ("cast_uint_to_int", unsigned, LowLevelType::Signed),
+            ("cast_uint_to_int", unsigned.clone(), LowLevelType::Signed),
         ];
+        // `longlong.py`: only there is a longlong in the integer bank.
+        if crate::codewriter::longlong::is_64_bit() {
+            casts.extend([
+                (
+                    "cast_int_to_longlong",
+                    signed.clone(),
+                    LowLevelType::SignedLongLong,
+                ),
+                (
+                    "cast_int_to_ulonglong",
+                    signed,
+                    LowLevelType::UnsignedLongLong,
+                ),
+                (
+                    "cast_uint_to_longlong",
+                    unsigned.clone(),
+                    LowLevelType::SignedLongLong,
+                ),
+                (
+                    "cast_uint_to_ulonglong",
+                    unsigned,
+                    LowLevelType::UnsignedLongLong,
+                ),
+                ("truncate_longlong_to_int", longlong, LowLevelType::Signed),
+            ]);
+        }
+        let cast_count = casts.len();
         let mut last = None;
-        for (index, (opname, operand, result_ty)) in cases.into_iter().enumerate() {
+        for (index, (opname, operand, result_ty)) in casts.into_iter().enumerate() {
             let result = variable_with_lltype(&format!("cast_{index}"), result_ty);
             start.borrow_mut().operations.push(SpaceOperation::new(
                 opname,
@@ -4401,7 +4359,7 @@ mod tests {
                 other => panic!("integer-bank cast must lower to an alias, got {other:?}"),
             })
             .collect();
-        assert_eq!(aliases, vec!["same_as"; 13]);
+        assert_eq!(aliases, vec!["same_as"; cast_count]);
 
         use crate::codewriter::call::CallControl;
         use crate::codewriter::codewriter::CodeWriter;
