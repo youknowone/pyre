@@ -885,6 +885,50 @@ macro_rules! reload_gc_twins {
 }
 pub(crate) use reload_gc_twins;
 
+/// Root the receiver and the three lists of an `Arguments` as one livevar
+/// set (`shadowstack.py` `push_roots`), for a `func__args__` body that keeps
+/// using them past its first safepoint. A pin is itself a safepoint, so
+/// pinning the receiver alone would leave the lists invisible to it.
+///
+/// Answers the receiver's slot and an `Arguments` over the live lists. The
+/// caller owns the enclosing `push_roots` scope and runs
+/// [`reload_arguments!`] after each collecting call.
+#[macro_export]
+macro_rules! root_arguments {
+    ($w_obj:expr, $args:expr) => {{
+        let args: &$crate::argument::Arguments = $args;
+        let base = pyre_object::gc_roots::pin_roots(&[
+            $w_obj,
+            args.arguments_w as pyre_object::PyObjectRef,
+            args.keyword_names_w as pyre_object::PyObjectRef,
+            args.keywords_w as pyre_object::PyObjectRef,
+        ]);
+        let mut rooted = $crate::argument::Arguments {
+            arguments_w: args.arguments_w,
+            keyword_names_w: args.keyword_names_w,
+            keywords_w: args.keywords_w,
+            jit_few_keywords: args.jit_few_keywords,
+            methodcall: args.methodcall,
+        };
+        $crate::reload_arguments!(rooted, base);
+        (base, rooted)
+    }};
+}
+
+/// `shadowstack.py` `pop_roots` for the lists [`root_arguments!`] published
+/// after the receiver's slot.
+#[macro_export]
+macro_rules! reload_arguments {
+    ($args:ident, $base:expr) => {{
+        $args.arguments_w = pyre_object::gc_roots::shadow_stack_get($base + 1)
+            as *mut pyre_object::FixedObjectArray;
+        $args.keyword_names_w = pyre_object::gc_roots::shadow_stack_get($base + 2)
+            as *mut pyre_object::FixedObjectArray;
+        $args.keywords_w = pyre_object::gc_roots::shadow_stack_get($base + 3)
+            as *mut pyre_object::FixedObjectArray;
+    }};
+}
+
 /// `setarrayitem` into the `_parse` / `parse_into_scope` `scope_w` array.
 /// Reload from the root after every collecting call (`framework.py` `pop_roots`).
 macro_rules! scope_store {

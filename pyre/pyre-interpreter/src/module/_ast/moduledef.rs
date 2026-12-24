@@ -621,9 +621,8 @@ fn expr_context_type() -> PyObjectRef {
 /// instantiation still warns (`DeprecationWarning` until 3.20).
 pub fn ast_init_args(self_: PyObjectRef, args: &crate::argument::Arguments) -> crate::PyResult {
     let _roots = pyre_object::gc_roots::push_roots();
-    let self_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(self_);
-    let (pos, kwargs) = crate::builtins::arguments_pos_and_kwargs(args)?;
+    let (self_slot, args) = crate::root_arguments!(self_, args);
+    let (pos, kwargs) = crate::builtins::arguments_pos_and_kwargs(&args)?;
     let mut positional = Vec::with_capacity(pos.len() + 1);
     positional.push(pyre_object::gc_roots::shadow_stack_get(self_slot));
     positional.extend_from_slice(&pos);
@@ -837,9 +836,8 @@ pub fn ast_replace_args(self_: PyObjectRef, args: &crate::argument::Arguments) -
         ));
     }
     let _roots = pyre_object::gc_roots::push_roots();
-    let self_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(self_);
-    let kwargs = crate::builtins::arguments_as_kwargs_dict(args)?;
+    let (self_slot, args) = crate::root_arguments!(self_, args);
+    let kwargs = crate::builtins::arguments_as_kwargs_dict(&args)?;
     ast_replace_from(pyre_object::gc_roots::shadow_stack_get(self_slot), kwargs)
 }
 

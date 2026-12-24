@@ -2925,18 +2925,11 @@ pub(crate) fn call_obj_args_arguments(
             return unsafe { crate::gateway::builtin_code_funcrun_obj(code, w_obj, args) };
         }
     }
-    // `prepend` → `replace_arguments` allocates a new positional array.
-    // `func` is read after that malloc; pin it (the Method arm of
-    // `baseobjspace::call_args` does the same).
-    let _roots = pyre_object::gc_roots::push_roots();
-    let func_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(func);
-    let receiver = pyre_object::gc_roots::pin_root(w_obj);
-    let prepended = args.prepend(receiver)?;
-    crate::baseobjspace::call_args_residual(
-        pyre_object::gc_roots::shadow_stack_get(func_slot),
-        &prepended,
-    )
+    // `alloc_args_array` does not collect, so `func` and `args` are not
+    // live across a safepoint here (the Method arm of
+    // `baseobjspace::call_args` is the same).
+    let prepended = args.prepend(w_obj)?;
+    crate::baseobjspace::call_args_residual(func, &prepended)
 }
 
 /// [`call_kw_in_ctx`] reached from a frame — `pyopcode.py CALL_FUNCTION_KW`.

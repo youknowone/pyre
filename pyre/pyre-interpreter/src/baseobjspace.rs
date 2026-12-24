@@ -18047,18 +18047,12 @@ pub fn call_args(
         if crate::call::is_user_pycode_function(func) {
             return crate::call::funcrun_obj(func, receiver, args);
         }
-        // `prepend` → `replace_arguments` allocates a new positional array.
-        // `func` is read after that malloc; pin it (`argument.py prepend`
-        // builds a new `Arguments`, then `_Method.call_args` recurses).
-        let _roots = pyre_object::gc_roots::push_roots();
-        let func_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(func);
-        let receiver = pyre_object::gc_roots::pin_root(receiver);
+        // `function.py _Method.call_args`:
+        // `return space.call_args(self.w_function, args.prepend(w_instance))`.
+        // `alloc_args_array` does not collect, so nothing here is live
+        // across a safepoint; a pin would be one, with `args` still unrooted.
         let prepended = args.prepend(receiver)?;
-        return call_args(
-            pyre_object::gc_roots::shadow_stack_get(func_slot),
-            &prepended,
-        );
+        return call_args(func, &prepended);
     }
     // descroperation.py call_args: `isinstance(w_obj, Function): return
     // w_obj.call_args(args)`. The builtin-code body is not ported yet

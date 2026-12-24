@@ -1784,15 +1784,11 @@ mod local_class {
             kwargs: Option<PyObjectRef>,
         ) -> Result<PyObjectRef, crate::PyError> {
             let roots = pyre_object::gc_roots::push_roots();
-            let cls_slot = pyre_object::gc_roots::shadow_stack_len();
-            let _ = pyre_object::gc_roots::pin_root(cls);
             let n_extra = extra_pos.len();
-            let extra_base = pyre_object::gc_roots::pin_roots(extra_pos);
-            let initkwargs_slot = kwargs.map(|dict| {
-                let slot = pyre_object::gc_roots::shadow_stack_len();
-                let _ = pyre_object::gc_roots::pin_root(dict);
-                slot
-            });
+            let cls_slot = roots.publish(&[cls, kwargs.unwrap_or(PY_NULL)]);
+            let extra_base = roots.publish(extra_pos);
+            roots.normalize(cls_slot, 2 + n_extra);
+            let initkwargs_slot = kwargs.map(|_| cls_slot + 1);
             crate::typedef::check_user_subclass(
                 type_object(),
                 pyre_object::gc_roots::shadow_stack_get(cls_slot),
@@ -1893,23 +1889,12 @@ mod local_class {
         args: &crate::argument::Arguments,
     ) -> Result<PyObjectRef, crate::PyError> {
         let roots = pyre_object::gc_roots::push_roots();
-        let type_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(w_type);
-        let (extra, kwargs) = crate::builtins::arguments_pos_and_kwargs(args)?;
-        let n_extra = extra.len();
-        let extra_base = pyre_object::gc_roots::pin_roots(&extra);
-        let kwargs_slot = kwargs.map(|dict| {
-            let slot = pyre_object::gc_roots::shadow_stack_len();
-            let _ = pyre_object::gc_roots::pin_root(dict);
-            slot
-        });
-        let extra_now: Vec<PyObjectRef> = (0..n_extra)
-            .map(|i| pyre_object::gc_roots::shadow_stack_get(extra_base + i))
-            .collect();
+        let (type_slot, args) = crate::root_arguments!(w_type, args);
+        let (extra, kwargs) = crate::builtins::arguments_pos_and_kwargs(&args)?;
         let result = W_Local::descr_new(
             pyre_object::gc_roots::shadow_stack_get(type_slot),
-            &extra_now,
-            kwargs_slot.map(pyre_object::gc_roots::shadow_stack_get),
+            &extra,
+            kwargs,
         );
         drop(roots);
         result

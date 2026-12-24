@@ -488,53 +488,6 @@ pub struct BuiltinCodePassThroughArguments0 {
     pub code: PyObjectRef,
 }
 
-#[derive(Debug, Clone)]
-pub struct BuiltinCodePassThroughArguments1 {
-    pub code: PyObjectRef,
-}
-
-impl BuiltinCodePassThroughArguments1 {
-    /// gateway.py `BuiltinCodePassThroughArguments1.funcrun_obj`: call the
-    /// builtin with `[w_obj] + args_w`.
-    ///
-    /// The caller does not root the `args` list. Publish `[code]`,
-    /// `[w_obj]`, and `args` before any collecting call, then one
-    /// `normalize` of the whole run (`RootScope::publish` /
-    /// `normalize`; sequential `pin_root` queries after the first write
-    /// and leaves the rest invisible). Rebuild the flat `[w_obj, ...args]`
-    /// from the forwarded slots. A `|index| get` closure over the RootScope
-    /// unions `Ptr(RootScope)` with the index word; the copy helper is the
-    /// `framework.py pop_roots` loop, outside this graph.
-    ///
-    /// Not inlined into `funccall_valuestack`: a rest-copy loop in that
-    /// graph is `loop-without-unroll_safe` under `access_directly`.
-    #[inline(never)]
-    pub fn funcrun_obj(
-        code: PyObjectRef,
-        w_obj: PyObjectRef,
-        args: &crate::argument::Arguments,
-    ) -> PyObjectRef {
-        let args = args.arguments_w();
-        let n_rest = args.len();
-        let roots = pyre_object::gc_roots::push_roots();
-        let root_base = roots.base();
-        let _ = roots.publish(&[code]);
-        let _ = roots.publish(&[w_obj]);
-        let args_base = roots.publish(args);
-        roots.normalize(root_base, 2 + n_rest);
-        let mut live = vec![pyre_object::PY_NULL; 1 + n_rest];
-        live[0] = roots.get(root_base + 1);
-        pyre_object::gc_roots::shadow_stack_copy_range(args_base, &mut live[1..]);
-        match unsafe { crate::builtin_code_call(roots.get(root_base), &live) } {
-            Ok(v) => v,
-            Err(e) => {
-                crate::call::set_call_error(e);
-                pyre_object::PY_NULL
-            }
-        }
-    }
-}
-
 /// `gateway.py` `BuiltinCode0.fastfunc_0` — `make_fastfunc` body taking no
 /// wrapped arguments. Pyre omits `space`; unwraps are free functions.
 pub type BuiltinFastFn0 = fn() -> Result<PyObjectRef, crate::PyError>;
@@ -1243,25 +1196,6 @@ pub fn builtin_code_new_with_doc(
     builtin_code_new_full(name, func, docstring, HOPELESS, std::ptr::null())
 }
 
-/// Allocate a new `BuiltinCode` with `fast_natural_arity = PASSTHROUGHARGS1`.
-///
-/// PyPy gateway.py — picks `BuiltinCodePassThroughArguments1` when the
-/// `unwrap_spec` is `[W_Root, Arguments]`. `funcrun_obj` then receives the
-/// first positional unwrapped (`w_obj`) and the rest as an `Arguments`
-/// object. Pyre's single `BuiltinCodeFn` signature already takes a flat
-/// slice, so the same closure shape works — the dispatch path in
-/// `function.rs:funccall_valuestack` peeks `args[0]` separately to mirror
-/// `function.py:194-199`, but the closure still receives `[w_obj, ...rest]`.
-pub fn builtin_code_new_passthrough_args1(name: &'static str, func: BuiltinCodeFn) -> PyObjectRef {
-    builtin_code_new_full(
-        name,
-        func,
-        None,
-        BuiltinCodeFlags::PASSTHROUGHARGS1.bits(),
-        std::ptr::null(),
-    )
-}
-
 /// `BuiltinCodePassThroughArguments0`: keyword calls invoke `func_args`
 /// with an `Arguments` object (`gateway.py` `funcrun` → `func__args__`).
 /// Positional calls keep `func` so a no-keyword `dict()` / `min(a, b)`
@@ -1278,16 +1212,22 @@ pub fn builtin_code_new_passthrough0(
     code
 }
 
-/// `BuiltinCodePassThroughArguments1`: keyword calls invoke `func_args`
-/// as `func__args__(space, w_obj, args)`.  `fast_natural_arity` stays
-/// `PASSTHROUGHARGS1` so `funccall` still peels the receiver for a
-/// positional call and hands `func` the flat slice.
+/// `BuiltinCodePassThroughArguments1`: `func_args` is
+/// `func__args__(space, w_obj, args)`, called by
+/// [`builtin_code_funcrun_obj`] and by keyword calls. `func` takes the flat
+/// slice of a call that arrives without an `Arguments`.
 pub fn builtin_code_new_passthrough1(
     name: &'static str,
     func: BuiltinCodeFn,
     func_args: BuiltinCodePassThroughFn1,
 ) -> PyObjectRef {
-    let code = builtin_code_new_passthrough_args1(name, func);
+    let code = builtin_code_new_full(
+        name,
+        func,
+        None,
+        BuiltinCodeFlags::PASSTHROUGHARGS1.bits(),
+        std::ptr::null(),
+    );
     unsafe {
         (*(code as *mut BuiltinCode)).func_args1 = Some(func_args);
     }
@@ -3017,16 +2957,6 @@ pub fn make_method_descriptor_passthrough1_with_doc(
         (*(code as *mut BuiltinCode)).docstring = Some(docstring);
     }
     crate::function_new_method_descriptor(code as *const (), name.to_string())
-}
-
-/// `make_builtin_function` with `fast_natural_arity = PASSTHROUGHARGS1` —
-/// PyPy `BuiltinCodePassThroughArguments1` registration shape.
-pub fn make_builtin_function_passthrough_args1(
-    name: &'static str,
-    func: BuiltinCodeFn,
-) -> PyObjectRef {
-    let code = builtin_code_new_passthrough_args1(name, func);
-    crate::function_new_with_fixed_code(code as *const (), name.to_string(), pyre_object::PY_NULL)
 }
 
 /// Module-level `BuiltinCodePassThroughArguments0` (`funcrun` → `func__args__`).

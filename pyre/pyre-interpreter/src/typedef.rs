@@ -5675,9 +5675,8 @@ pub fn frozendict_descr_new_args(
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
     let _roots = pyre_object::gc_roots::push_roots();
-    let type_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(w_type);
-    let (pos, kwargs) = crate::builtins::arguments_pos_and_kwargs(args)?;
+    let (type_slot, args) = crate::root_arguments!(w_type, args);
+    let (pos, kwargs) = crate::builtins::arguments_pos_and_kwargs(&args)?;
     frozendict_new_from(
         pyre_object::gc_roots::shadow_stack_get(type_slot),
         &pos,
@@ -37024,16 +37023,21 @@ pub fn count_descr_new_args(
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
     let _roots = pyre_object::gc_roots::push_roots();
-    let w_zero = w_int_new(0);
-    let w_zero = pyre_object::gc_roots::pin_root(w_zero);
-    let w_one = w_int_new(1);
-    let w_one = pyre_object::gc_roots::pin_root(w_one);
+    let (type_slot, mut args) = crate::root_arguments!(w_type, args);
+    let zero_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(w_int_new(0));
+    let one_slot = pyre_object::gc_roots::shadow_stack_len();
+    let _ = pyre_object::gc_roots::pin_root(w_int_new(1));
+    crate::reload_arguments!(args, type_slot);
     let (cls, scope) = itertools_constructor_scope_from_args(
-        w_type,
-        args,
+        pyre_object::gc_roots::shadow_stack_get(type_slot),
+        &args,
         "count",
         vec!["start", "step"],
-        &[w_zero, w_one],
+        &[
+            pyre_object::gc_roots::shadow_stack_get(zero_slot),
+            pyre_object::gc_roots::shadow_stack_get(one_slot),
+        ],
     )?;
     count_descr_new_from(cls, scope)
 }

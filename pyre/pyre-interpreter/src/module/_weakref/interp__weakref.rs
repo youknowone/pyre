@@ -1527,22 +1527,10 @@ fn callable_proxy_descr__call_args(
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, PyError> {
     let _roots = pyre_object::gc_roots::push_roots();
-    let self_base = _roots.pin_roots(&[self_]);
-    let pos = args.arguments_w();
-    let names = args.keyword_names_w().unwrap_or(&[]);
-    let values = args.keywords_w().unwrap_or(&[]);
-    let pos_base = _roots.pin_roots(pos);
-    let names_base = _roots.pin_roots(names);
-    let values_base = _roots.pin_roots(values);
-    let npos = pos.len();
-    let nnames = names.len();
-    let w_obj = force(_roots.get(self_base))?;
-    let obj_slot = _roots.pin_roots(&[w_obj]);
-    let pos_now: Vec<PyObjectRef> = (0..npos).map(|i| _roots.get(pos_base + i)).collect();
-    let names_now: Vec<PyObjectRef> = (0..nnames).map(|i| _roots.get(names_base + i)).collect();
-    let values_now: Vec<PyObjectRef> = (0..nnames).map(|i| _roots.get(values_base + i)).collect();
-    let forwarded = crate::argument::Arguments::with_kw(&pos_now, &names_now, &values_now)?;
-    crate::call::call_args(_roots.get(obj_slot), &forwarded)
+    let (base, mut args) = crate::root_arguments!(self_, args);
+    let w_obj = force(_roots.get(base))?;
+    crate::reload_arguments!(args, base);
+    crate::call::call_args(w_obj, &args)
 }
 
 /// pypy/module/_weakref/interp__weakref.py proxy

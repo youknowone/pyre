@@ -249,9 +249,8 @@ pub fn sys_namespace_init_args(
         ));
     }
     let _roots = pyre_object::gc_roots::push_roots();
-    let self_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(self_obj);
-    let kwargs = crate::builtins::arguments_as_kwargs_dict(args)?;
+    let (self_slot, args) = crate::root_arguments!(self_obj, args);
+    let kwargs = crate::builtins::arguments_as_kwargs_dict(&args)?;
     namespace_apply_kwargs(pyre_object::gc_roots::shadow_stack_get(self_slot), kwargs)
 }
 
@@ -455,13 +454,14 @@ pub fn simple_namespace_init_args(
         )));
     }
     let _roots = pyre_object::gc_roots::push_roots();
-    let self_slot = _roots.pin_roots(&[self_obj]);
+    let (self_slot, args) = crate::root_arguments!(self_obj, args);
     let (nrest, had_kwargs, rest_slot, kwargs_slot) = {
-        let (rest, kwargs) = crate::builtins::arguments_pos_and_kwargs(args)?;
+        let (rest, kwargs) = crate::builtins::arguments_pos_and_kwargs(&args)?;
         let nrest = rest.len();
         let had_kwargs = kwargs.is_some();
-        let rest_slot = _roots.pin_roots(&rest);
-        let kwargs_slot = _roots.pin_roots(&[kwargs.unwrap_or(pyre_object::PY_NULL)]);
+        let rest_slot = _roots.publish(&rest);
+        let kwargs_slot = _roots.publish(&[kwargs.unwrap_or(pyre_object::PY_NULL)]);
+        _roots.normalize(rest_slot, nrest + 1);
         (nrest, had_kwargs, rest_slot, kwargs_slot)
     };
     if nrest == 1 {
@@ -918,9 +918,8 @@ pub fn simple_namespace_replace_args(
         ));
     }
     let _roots = pyre_object::gc_roots::push_roots();
-    let self_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(self_obj);
-    let kwargs = crate::builtins::arguments_as_kwargs_dict(args)?;
+    let (self_slot, args) = crate::root_arguments!(self_obj, args);
+    let kwargs = crate::builtins::arguments_as_kwargs_dict(&args)?;
     simple_namespace_replace_from(pyre_object::gc_roots::shadow_stack_get(self_slot), kwargs)
 }
 
@@ -1415,14 +1414,7 @@ fn sys_breakpointhook(args: &[PyObjectRef]) -> crate::PyResult {
 /// Keyword path: `space.call_args(hook, __args__)`.
 fn sys_breakpointhook_args(args: &crate::argument::Arguments) -> crate::PyResult {
     let _roots = pyre_object::gc_roots::push_roots();
-    let pos = args.arguments_w();
-    let names = args.keyword_names_w().unwrap_or(&[]);
-    let values = args.keywords_w().unwrap_or(&[]);
-    let pos_base = _roots.pin_roots(pos);
-    let names_base = _roots.pin_roots(names);
-    let values_base = _roots.pin_roots(values);
-    let npos = pos.len();
-    let nnames = names.len();
+    let (base, mut args) = crate::root_arguments!(pyre_object::PY_NULL, args);
     let hookname = match crate::importing::host::os::var("PYTHONBREAKPOINT") {
         Ok(name) if name == "0" => return Ok(w_none()),
         Ok(name) if !name.is_empty() => name,
@@ -1451,12 +1443,8 @@ fn sys_breakpointhook_args(args: &crate::argument::Arguments) -> crate::PyResult
         )?;
         return Ok(w_none());
     };
-    let hook_slot = _roots.pin_roots(&[hook]);
-    let pos_now: Vec<PyObjectRef> = (0..npos).map(|i| _roots.get(pos_base + i)).collect();
-    let names_now: Vec<PyObjectRef> = (0..nnames).map(|i| _roots.get(names_base + i)).collect();
-    let values_now: Vec<PyObjectRef> = (0..nnames).map(|i| _roots.get(values_base + i)).collect();
-    let forwarded = crate::argument::Arguments::with_kw(&pos_now, &names_now, &values_now)?;
-    crate::call::call_args(_roots.get(hook_slot), &forwarded)
+    crate::reload_arguments!(args, base);
+    crate::call::call_args(hook, &args)
 }
 
 /// `sys._baserepl` — `PyRun_AnyFileExFlags(stdin, "<stdin>", 0, &cf)`: read
