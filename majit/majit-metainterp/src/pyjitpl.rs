@@ -20229,8 +20229,11 @@ impl<M: Clone> MetaInterp<M> {
             // resume.py `rebuild_from_resumedata` calls
             // `f.handle_rvmprof_enter_on_resume()` after that section's
             // `consume_boxes`, before the next `read_jitcode_pos_pc`.
-            self.framestack.get_mut().frames[frame_index]
-                .handle_rvmprof_enter_on_resume(staticdata.op_live(), staticdata.op_rvmprof_code());
+            self.framestack.get_mut().frames[frame_index].handle_rvmprof_enter_on_resume(
+                self.tracing.as_deref(),
+                staticdata.op_live(),
+                staticdata.op_rvmprof_code(),
+            );
         }
         true
     }
@@ -25639,6 +25642,18 @@ mod portal_resume_rebuild_tests {
         );
         assert_eq!(RVMPROF_LEAVING.load(Ordering::SeqCst), 0);
         assert_eq!(RVMPROF_UID.load(Ordering::SeqCst), 42);
+
+        // `registers_i[arg].getint()` reads a live box as well as a constant.
+        let mut ctx = crate::TraceCtx::for_test(1);
+        ctx.stamp_live_inputargs(&[majit_ir::Value::Int(77)]);
+        let frame = &mut meta.framestack.get_mut().frames[0];
+        frame.int_regs[1] = Some(majit_ir::OpRef::input_arg_int(0));
+        frame.handle_rvmprof_enter_on_resume(
+            Some(&ctx),
+            i32::from(BC_LIVE),
+            i32::from(BC_RVMPROF_CODE),
+        );
+        assert_eq!(RVMPROF_UID.load(Ordering::SeqCst), 77);
     }
 
     #[test]

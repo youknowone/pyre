@@ -849,7 +849,12 @@ impl MIFrame {
     /// so emit the matching enter `jit_rvmprof_code(0, arg2)` first.
     /// `op_live` / `op_rvmprof_code` are `staticdata` lookups
     /// (`insns.get(..., -1)`). `-1` matches no opcode byte.
-    pub fn handle_rvmprof_enter_on_resume(&mut self, op_live: i32, op_rvmprof_code: i32) {
+    pub fn handle_rvmprof_enter_on_resume(
+        &self,
+        ctx: Option<&crate::trace_ctx::TraceCtx>,
+        op_live: i32,
+        op_rvmprof_code: i32,
+    ) {
         let code = &self.jitcode.code;
         let mut position = self.pc;
         let mut opcode = code[position];
@@ -858,24 +863,18 @@ impl MIFrame {
             opcode = code[position];
         }
         if op_rvmprof_code >= 0 && opcode == op_rvmprof_code as u8 {
-            let arg1 = self.int_regs[code[position + 1] as usize]
-                .and_then(|op| op.inline_const_to_value())
-                .map(|v| v.as_raw_i64())
-                .unwrap_or_else(|| {
-                    panic!(
-                        "handle_rvmprof_enter_on_resume: registers_i[{}] has no int",
-                        code[position + 1]
-                    )
-                });
-            let arg2 = self.int_regs[code[position + 2] as usize]
-                .and_then(|op| op.inline_const_to_value())
-                .map(|v| v.as_raw_i64())
-                .unwrap_or_else(|| {
-                    panic!(
-                        "handle_rvmprof_enter_on_resume: registers_i[{}] has no int",
-                        code[position + 2]
-                    )
-                });
+            let getint = |index: u8| {
+                self.int_regs[index as usize]
+                    .and_then(|op| match ctx {
+                        Some(ctx) => ctx.box_bits(op),
+                        None => op.inline_const_to_value().map(|v| v.as_raw_i64()),
+                    })
+                    .unwrap_or_else(|| {
+                        panic!("handle_rvmprof_enter_on_resume: registers_i[{index}] has no int")
+                    })
+            };
+            let arg1 = getint(code[position + 1]);
+            let arg2 = getint(code[position + 2]);
             if arg1 == 1 {
                 // pyjitpl.py `cintf.jit_rvmprof_code(0, arg2)`.
                 majit_rlib::rvmprof::cintf::jit_rvmprof_code(0, arg2);
