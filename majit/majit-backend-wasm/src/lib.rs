@@ -7244,11 +7244,10 @@ impl majit_backend::Backend for WasmBackend {
                 descr_at(unsafe { (*tip).jf_descr }).expect("invalid jf_descr from compiled wasm");
             // FINISH(force_token) parks this JitFrame pointer in the frame.
             // Own the off-GC block so a later `force` does not dereference
-            // a freed frame. Fail args stay in the frame.
+            // a freed frame, and the loop whose GC map the frame names. Fail
+            // args stay in the frame.
             let owner = unsafe {
-                majit_backend::libc_deadframe::LibcJitFrameDeadFrame::owning_frame_only(
-                    jf, tip, tip_depth,
-                )
+                majit_backend::libc_deadframe::LibcJitFrameDeadFrame::owning(jf, tip, tip_depth)
             };
             DeadFrame::Boxed(WasmFrameData::from_live_frame(
                 tip,
@@ -9654,6 +9653,21 @@ mod tests {
             clt.upgrade().is_none(),
             "the loop is freed with its last frame"
         );
+    }
+
+    /// An off-GC deadframe takes the loop to keep off the descr its cell holds.
+    #[test]
+    fn exit_descr_names_the_loop_of_its_metainterp_descr() {
+        let _compile_guard = failguard::lock_cpu();
+        let (_backend, token, _dead, descr, cell) = guard_exit_deadframe();
+        let clt = token.compiled_loop_token_expect();
+        descr
+            .as_fail_descr()
+            .expect("resume guard")
+            .set_rd_loop_token_clt(clt.clone());
+        let exit = failguard::descr_at(cell).expect("guard exit");
+        let owner = majit_backend::descr_owning_clt(exit.as_ref()).expect("owning loop");
+        assert!(Arc::ptr_eq(&owner, &clt));
     }
 
     /// The `jf_descr` of a finished frame keeps no loop, so its map is not one

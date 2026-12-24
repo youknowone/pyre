@@ -102,6 +102,14 @@ impl FailDescr for WasmFailDescr {
         self.is_finish
     }
 
+    /// `record_loop_or_bridge` sets the token on the metainterp descr.
+    fn rd_loop_token_clt(&self) -> Option<&dyn std::any::Any> {
+        self.meta_descr
+            .as_ref()?
+            .as_fail_descr()?
+            .rd_loop_token_clt()
+    }
+
     /// The fail-descr cell traces its payload through this and
     /// [`Self::rd_consts_pool`]. The resume data belongs to the metainterp
     /// descr this one wraps.
