@@ -5902,13 +5902,12 @@ fn residual_callable_has_closure_or_cells<Sym: WalkSym>(
 /// `__get__`, or `__bool__`. `bootstrap_handle_fromlist` and
 /// `default_importlib_import_word` are the same kind of lookup: a miss is
 /// null, and neither calls `_handle_fromlist`.
+static TRANSPARENT_HELPER_RECORDABLE_FNADDRS: std::sync::LazyLock<std::collections::HashSet<i64>> =
+    std::sync::LazyLock::new(|| fnaddr_set(transparent_helper_recordable_leaf));
+
+/// Whether `addr` is one of [`TRANSPARENT_HELPER_RECORDABLE_FNADDRS`].
 fn records_inside_transparent_helper(addr: i64) -> bool {
-    if addr <= 0 {
-        return false;
-    }
-    pyre_interpreter::jit_trace_fnaddr_rows()
-        .iter()
-        .any(|(path, registered)| *registered == addr && transparent_helper_recordable_leaf(path))
+    addr > 0 && TRANSPARENT_HELPER_RECORDABLE_FNADDRS.contains(&addr)
 }
 
 /// Portal-runner residual: `portal_runner_adr` (`do_recursive_call` /
@@ -14360,6 +14359,16 @@ pub(crate) fn dispatch_residual_call_iIRd_kind<Sym: WalkSym>(
                     dst_bank,
                 )? {
                     return Ok(inlined);
+                }
+                // Full-body walks only: the eager store rides `FBW_STORE_JOURNAL`,
+                // whose commit/rollback epilogues run on FBW walk ends.
+                fbw_binop_rewind_refuse_commit(ctx, op.pc, Some(obj_opref))?;
+                if let Some(outcome) =
+                    try_walker_orthodox_setattr(ctx, op.pc, &r_args, &i_args, dst, dst_bank)?
+                {
+                    fbw_mark_foriter_body_effect_since_consume();
+                    fbw_bump_executed_effect("store_attr_descent");
+                    return Ok((outcome, op.next_pc));
                 }
             }
         }
