@@ -5248,6 +5248,7 @@ fn publish_exit_slots(
         resources.write_exit_slot(index, cell, guard.exit_gcmap_ptr);
     }
     cells.seal()?;
+    token.compiled_loop_token_expect().reserve_gcreftracers()?;
     Ok(cells)
 }
 

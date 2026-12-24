@@ -3870,6 +3870,7 @@ impl Backend for DynasmBackend {
         // `jit-mem-looptoken-alloc` debug section.
         if let Some(clt) = original_token.compiled_loop_token() {
             clt.compiling_a_bridge(&self.cpu_tracker);
+            clt.reserve_gcreftracers()?;
         }
         let trace_id = self.next_trace_id.fetch_add(1, Ordering::Relaxed);
 

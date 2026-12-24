@@ -133,9 +133,9 @@ mod tests {
             })
             .collect();
         cells.seal().unwrap();
-        clt.append_gcreftracer_with(Arc::new(cells), alloc, barrier);
+        clt.append_gcreftracer_with(Arc::new(cells), barrier);
         if !consts.is_empty() {
-            clt.append_gcreftracer_with(GcTable::from_gcrefs(consts), alloc, barrier);
+            clt.append_gcreftracer_with(GcTable::from_gcrefs(consts), barrier);
         }
         words
     }
@@ -235,6 +235,50 @@ mod tests {
             })
         };
         assert_eq!(traced, 6);
+        drop(token);
+        gc.do_collect_full();
+    }
+
+    /// A tracer that cannot be allocated fails the assembly before any code is
+    /// reachable, and the token's loop is still freed.
+    #[test]
+    fn a_failed_tracer_allocation_rejects_the_bridge() {
+        let mut gc = new_gc();
+        let tracker = Arc::new(CpuTotalTracker::default());
+        let token = compiled_token(&tracker);
+        assemble(&mut gc, &token, 2, &[]);
+        let clt = token.compiled_loop_token_expect();
+        // The loop had no constants, so one of its two tracers is left.
+        assert_eq!(clt.unfilled_gcref_tracers(), 1);
+
+        let refused = clt.reserve_gcreftracers_with(
+            |_, _| GcRef(0),
+            |_| panic!("nothing was stored in the token's object"),
+        );
+        assert!(refused.is_err());
+        assert_eq!(clt.unfilled_gcref_tracers(), 1);
+        drop(clt);
+
+        drop(token);
+        for _ in 0..3 {
+            gc.do_collect_full();
+        }
+        assert_eq!(tracker.total_freed_loops.load(Ordering::Relaxed), 1);
+    }
+
+    /// A rejected assembly's reserved tracers serve the next one.
+    #[test]
+    fn reserved_tracers_do_not_accumulate() {
+        let mut gc = new_gc();
+        let tracker = Arc::new(CpuTotalTracker::default());
+        let token = compiled_token(&tracker);
+        for _ in 0..4 {
+            assemble(&mut gc, &token, 1, &[]);
+            gc.do_collect_full();
+        }
+        let clt = token.compiled_loop_token_expect();
+        assert_eq!(clt.gcref_tracers.lock().len(), 5);
+        drop(clt);
         drop(token);
         gc.do_collect_full();
     }

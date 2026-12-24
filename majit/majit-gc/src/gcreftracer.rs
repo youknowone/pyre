@@ -11,15 +11,15 @@
 //! forwards it in place during a collection step, so the next load
 //! observes the relocated object.
 //!
-//! The array is traced by a `GCREFTRACER` object ([`GcTable::make_tracer`])
+//! The array is traced by a `GCREFTRACER` object ([`GcTable::fill_tracer`])
 //! carrying `array_base_addr` + `array_length`, reached through the loop
 //! token's `asmmemmgr_gcreftracers`. One object per assembly keeps a minor
 //! collection off the arrays of the token's earlier bridges: only the tracer
 //! the write barrier remembered is walked. The Rust-side `GcTable` owns the
 //! array and is what the backends read.
 //!
-//! Until a tracer takes a table over ([`GcTable::hand_over`]) the table is a
-//! root: the assembler still holds it, as upstream's stack does. A one-slot
+//! Until a tracer is filled with a table ([`GcTable::fill_tracer`]) the table
+//! is a root: the assembler still holds it, as upstream's stack does. A one-slot
 //! table is also how a `JitCellToken` roots its token's object, and with no
 //! such object (a collector without the type) a table stays a root for its
 //! whole life. Those roots are walked by an extra root walker
@@ -53,7 +53,7 @@ pub struct GcTable {
     /// leftover failarg ConstPtrs still name these originals.
     compile_keys: Box<[usize]>,
     /// Whether [`walk_all_gc_tables`] visits the slots. True from creation;
-    /// [`GcTable::hand_over`] clears it.
+    /// [`GcTable::fill_tracer`] clears it.
     is_root: AtomicBool,
 }
 
@@ -100,13 +100,37 @@ unsafe fn gcrefs_trace(obj_addr: usize, f: &mut dyn FnMut(*mut GcRef)) {
 /// and `tracer` may be traced once more.
 ///
 /// # Safety
-/// `tracer` is a live object made by [`GcTable::make_tracer`].
+/// `tracer` is a live object made by [`new_gcref_tracer`].
 pub unsafe fn clear_gcref_tracer(tracer: GcRef) {
     unsafe { (*(tracer.0 as *mut GcRefTracer)).array_length = 0 };
 }
 
+/// `gcreftracer.py` `make_framework_tracer`: `lltype.malloc(GCREFTRACER)`. The
+/// tracer traces nothing until [`GcTable::fill_tracer`]. `alloc` must not
+/// collect, and nothing may collect before the caller stores the tracer where
+/// the collector reaches it. NULL when the allocation failed.
+pub fn new_gcref_tracer(type_id: u32, alloc: impl FnOnce(u32, usize) -> GcRef) -> GcRef {
+    let tracer = alloc(type_id, core::mem::size_of::<GcRefTracer>());
+    if !tracer.is_null() {
+        let payload = GcRefTracer {
+            array_base_addr: 0,
+            array_length: 0,
+        };
+        unsafe { core::ptr::write(tracer.0 as *mut GcRefTracer, payload) };
+    }
+    tracer
+}
+
+/// Whether no [`GcTable::fill_tracer`] has used `tracer` yet.
+///
+/// # Safety
+/// `tracer` is a live object made by [`new_gcref_tracer`].
+pub unsafe fn is_unfilled_tracer(tracer: GcRef) -> bool {
+    unsafe { (*(tracer.0 as *const GcRefTracer)).array_base_addr == 0 }
+}
+
 /// Tables that are roots of their own, as `Weak`s: a dropped table and one
-/// that was handed over ([`GcTable::hand_over`]) are skipped, and
+/// whose tracer was filled ([`GcTable::fill_tracer`]) are skipped, and
 /// `register_table` sweeps them out.
 static LIVE_GC_TABLES: RwLock<Vec<Weak<GcTable>>> = RwLock::new(Vec::new());
 
@@ -183,32 +207,21 @@ impl GcTable {
         table
     }
 
-    /// `gcreftracer.py` `make_framework_tracer`: the GC object that traces
-    /// this table's array. `alloc` must not collect. The caller stores the
-    /// tracer where the collector reaches it and then calls
-    /// [`Self::hand_over`]; the table itself must outlive the tracer's last
-    /// trace ([`clear_gcref_tracer`]). NULL when the allocation failed.
-    pub fn make_tracer(
-        &self,
-        type_id: u32,
-        alloc: impl FnOnce(u32, usize) -> GcRef,
-        write_barrier: impl FnOnce(GcRef),
-    ) -> GcRef {
-        let tracer = alloc(type_id, core::mem::size_of::<GcRefTracer>());
-        if !tracer.is_null() {
-            let payload = GcRefTracer {
-                array_base_addr: self.array_base_addr,
-                array_length: self.array_length,
-            };
-            unsafe { core::ptr::write(tracer.0 as *mut GcRefTracer, payload) };
-            write_barrier(tracer);
-        }
-        tracer
-    }
-
-    /// The table is now reached through its tracer ([`Self::make_tracer`]),
-    /// so it stops being a root of its own.
-    pub fn hand_over(&self) {
+    /// `gcreftracer.py` `make_framework_tracer`: store the array into
+    /// `tracer`, then `llop.gc_writebarrier(tr)`. The table is now reached
+    /// through its tracer, so it stops being a root of its own. The table must
+    /// outlive the tracer's last trace ([`clear_gcref_tracer`]).
+    ///
+    /// # Safety
+    /// `tracer` is a live, unfilled object made by [`new_gcref_tracer`] that
+    /// the collector reaches.
+    pub unsafe fn fill_tracer(&self, tracer: GcRef, write_barrier: impl FnOnce(GcRef)) {
+        let payload = GcRefTracer {
+            array_base_addr: self.array_base_addr,
+            array_length: self.array_length,
+        };
+        unsafe { core::ptr::write(tracer.0 as *mut GcRefTracer, payload) };
+        write_barrier(tracer);
         self.is_root.store(false, Ordering::Release);
     }
 

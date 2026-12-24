@@ -417,11 +417,16 @@ pub struct CompiledLoopToken {
     /// collector.
     gc_cell: AtomicUsize,
     /// The `GCREFTRACER` objects of [`Self::asmmemmgr_gcreftracers`], which
-    /// the token's GC object keeps. They do not move.
+    /// the token's GC object keeps. They do not move. The last ones may be
+    /// reserved for the next assembly ([`Self::reserve_gcreftracers`]).
     gcref_tracers: parking_lot::Mutex<Vec<majit_ir::GcRef>>,
     /// Type id of those objects, set with [`Self::gc_cell`].
     gcref_tracer_type_id: AtomicU32,
 }
+
+/// One assembly has at most two gcref arrays: its fail-descr cells and its
+/// reference constants.
+const GCREF_ARRAYS_PER_ASSEMBLY: usize = 2;
 
 /// PyPy `model.py:296-307` `CompiledLoopToken.__init__` opens the
 /// `jit-mem-looptoken-alloc` debug section and bumps
@@ -497,28 +502,69 @@ impl CompiledLoopToken {
         self.gc_cell.store(addr, Ordering::Release);
     }
 
-    /// `assembler.py patch_gcref_table`: `make_gcref_tracer`, then
-    /// `gcreftracers.append(tracer)`. `tracer` lives as long as this token.
-    /// With a GC object the token names a `GCREFTRACER` for it, and the write
-    /// barrier makes a running major cycle see the new edge; without one, or
-    /// when the tracer cannot be allocated, a `GcTable` stays a root.
-    pub fn append_gcreftracer(&self, tracer: Arc<dyn std::any::Any + Send + Sync>) {
-        self.append_gcreftracer_with(
-            tracer,
+    /// Allocate the `GCREFTRACER` objects the next assembly needs, before any
+    /// of its code is reachable. `assembler.py patch_gcref_table` allocates
+    /// its tracer ahead of `patch_jump_for_descr`, where a `MemoryError` still
+    /// discards the assembly. An assembly that is rejected leaves the tracers
+    /// for the next one.
+    pub fn reserve_gcreftracers(&self) -> Result<(), BackendError> {
+        self.reserve_gcreftracers_with(
             majit_gc::alloc_oldgen_typed,
             majit_gc::gc_write_barrier_managed,
-        );
+        )
+    }
+
+    pub(crate) fn reserve_gcreftracers_with(
+        &self,
+        alloc: impl Fn(u32, usize) -> majit_ir::GcRef,
+        write_barrier: impl Fn(majit_ir::GcRef),
+    ) -> Result<(), BackendError> {
+        let cell = self.gc_cell();
+        if cell == 0 {
+            return Ok(());
+        }
+        let type_id = self.gcref_tracer_type_id.load(Ordering::Relaxed);
+        for _ in self.unfilled_gcref_tracers()..GCREF_ARRAYS_PER_ASSEMBLY {
+            let tracer = majit_gc::gcreftracer::new_gcref_tracer(type_id, &alloc);
+            if tracer.is_null() {
+                return Err(BackendError::CompilationFailed(
+                    "gcref tracer allocation failed".to_string(),
+                ));
+            }
+            self.gcref_tracers.lock().push(tracer);
+            write_barrier(majit_ir::GcRef(cell));
+        }
+        Ok(())
+    }
+
+    /// Length of the run of reserved tracers that ends
+    /// [`Self::gcref_tracers`]; they are filled in order.
+    fn unfilled_gcref_tracers(&self) -> usize {
+        self.gcref_tracers
+            .lock()
+            .iter()
+            .rev()
+            // The token's GC object keeps every tracer on the list.
+            .take_while(|&&tracer| unsafe { majit_gc::gcreftracer::is_unfilled_tracer(tracer) })
+            .count()
+    }
+
+    /// `assembler.py patch_gcref_table`: `make_gcref_tracer`, then
+    /// `gcreftracers.append(tracer)`. `tracer` lives as long as this token.
+    /// With a GC object the token names a `GCREFTRACER` for it, which
+    /// [`Self::reserve_gcreftracers`] allocated; without one a `GcTable`
+    /// stays a root.
+    pub fn append_gcreftracer(&self, tracer: Arc<dyn std::any::Any + Send + Sync>) {
+        self.append_gcreftracer_with(tracer, majit_gc::gc_write_barrier_managed);
     }
 
     pub(crate) fn append_gcreftracer_with(
         &self,
         tracer: Arc<dyn std::any::Any + Send + Sync>,
-        alloc: impl FnOnce(u32, usize) -> majit_ir::GcRef,
         write_barrier: impl Fn(majit_ir::GcRef),
     ) {
         self.asmmemmgr_gcreftracers.lock().push(Arc::clone(&tracer));
-        let cell = self.gc_cell();
-        if cell == 0 {
+        if self.gc_cell() == 0 {
             return;
         }
         let table = match tracer.downcast_ref::<fail_descr_cell::FailDescrCells>() {
@@ -528,14 +574,14 @@ impl CompiledLoopToken {
         let Some(table) = table else {
             return;
         };
-        let type_id = self.gcref_tracer_type_id.load(Ordering::Relaxed);
-        let obj = table.make_tracer(type_id, alloc, &write_barrier);
-        if obj.is_null() {
-            return;
-        }
-        self.gcref_tracers.lock().push(obj);
-        write_barrier(majit_ir::GcRef(cell));
-        table.hand_over();
+        let unfilled = self.unfilled_gcref_tracers();
+        assert!(unfilled > 0, "append_gcreftracer without a reserved tracer");
+        let obj = {
+            let tracers = self.gcref_tracers.lock();
+            tracers[tracers.len() - unfilled]
+        };
+        // The token's GC object keeps `obj`, and `tracer` outlives it.
+        unsafe { table.fill_tracer(obj, write_barrier) };
     }
 
     /// `llmodel.py free_loop_and_bridges`: turn off all gcreftracers. The
@@ -1182,10 +1228,10 @@ impl JitCellToken {
         Arc::as_ptr(&self.compiled_loop_token)
     }
 
-    /// Give the `compiled_loop_token` its GC object and root it for this
-    /// token's life. A backend calls this before it allocates the first
-    /// fail-descr cell; see [`clt_cell`]. The type ids are `None` without a
-    /// collector.
+    /// Give the `compiled_loop_token` its GC object, root it for this token's
+    /// life, and reserve the tracers of the loop's assembly. A backend calls
+    /// this before it allocates the first fail-descr cell; see [`clt_cell`].
+    /// The type ids are `None` without a collector.
     pub fn ensure_clt_cell(
         &self,
         type_id: Option<u32>,
@@ -1203,21 +1249,21 @@ impl JitCellToken {
         &self,
         type_id: Option<u32>,
         gcref_tracer_type_id: Option<u32>,
-        alloc: impl FnOnce(u32, usize) -> majit_ir::GcRef,
-        write_barrier: impl FnOnce(majit_ir::GcRef),
+        alloc: impl Fn(u32, usize) -> majit_ir::GcRef,
+        write_barrier: impl Fn(majit_ir::GcRef),
     ) -> Result<(), BackendError> {
         let (Some(type_id), Some(tracer_type_id)) = (type_id, gcref_tracer_type_id) else {
             return Ok(());
         };
+        let clt = &self.compiled_loop_token;
         let mut root = self.clt_cell_root.lock();
         if root.is_none() {
-            let clt = self.compiled_loop_token_expect();
             clt.gcref_tracer_type_id
                 .store(tracer_type_id, Ordering::Relaxed);
-            let cell = clt_cell::new_clt_cell(type_id, &clt, alloc, write_barrier)?;
+            let cell = clt_cell::new_clt_cell(type_id, clt, &alloc, &write_barrier)?;
             *root = Some(majit_gc::GcTable::from_gcrefs(&[cell]));
         }
-        Ok(())
+        clt.reserve_gcreftracers_with(alloc, write_barrier)
     }
 
     /// The token's `compiled_loop_token`. Callers keep

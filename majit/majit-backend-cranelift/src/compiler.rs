@@ -21729,6 +21729,15 @@ impl CraneliftMut {
         else {
             return;
         };
+        for owner in std::iter::once(token).chain(plan.members.iter().map(|member| &**member)) {
+            if owner
+                .compiled_loop_token_expect()
+                .reserve_gcreftracers()
+                .is_err()
+            {
+                return;
+            }
+        }
         let flag_ptr = Arc::as_ptr(&token.invalidated) as *const AtomicBool as usize;
         self.current_clt_cell = token.compiled_loop_token_expect().gc_cell();
         let Ok(mut merged) = self.do_compile(
@@ -22144,6 +22153,7 @@ impl majit_backend::Backend for CraneliftBackend {
         // tracker and the per-loop bridges_count before assembling.
         if let Some(clt) = original_token.compiled_loop_token() {
             clt.compiling_a_bridge(&self.cpu_tracker);
+            clt.reserve_gcreftracers()?;
             inner.current_clt_cell = clt.gc_cell();
         }
         let invalidated_arc = original_token.mint_bridge_invalidation_flag();
