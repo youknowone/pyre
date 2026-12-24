@@ -8585,9 +8585,6 @@ impl<'a> Assembler386<'a> {
         let Some(gcmap) = self.pending_malloc_nursery_gcmap else {
             panic!("cond_call gcmap is missing (perform_with_gcmap_ptr)");
         };
-        if gcmap == 0 {
-            panic!("cond_call published a null gcmap");
-        }
         let expects_guard_no_exception = self
             .operations
             .get(op_index + 1)

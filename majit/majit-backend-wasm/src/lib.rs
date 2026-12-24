@@ -7812,9 +7812,8 @@ mod tests {
 
     /// `llmodel.py` `free_loop_and_bridges`: a loop and its bridge drop their
     /// table slot, bridge-cell reservation, exit words, label target and
-    /// call-assembler entry. Gcmaps are not the token's: a dead frame can
-    /// outlive it, so they live for the process. The next compile reuses the
-    /// slot id instead of growing it.
+    /// call-assembler entry. Its gcmaps go with the other resources. The next
+    /// compile reuses the slot id instead of growing it.
     #[test]
     fn free_loop_releases_slot_cells_and_registries() {
         let _compile_guard = failguard::lock_cpu();
