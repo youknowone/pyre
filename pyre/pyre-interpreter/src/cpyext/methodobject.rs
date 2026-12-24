@@ -1283,9 +1283,8 @@ fn descr_call_args(
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
     let _roots = pyre_object::gc_roots::push_roots();
-    let carrier_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(carrier);
-    let (pos, kwargs) = crate::builtins::arguments_pos_and_kwargs(args)?;
+    let (carrier_slot, args) = crate::root_arguments!(carrier, args);
+    let (pos, kwargs) = crate::builtins::arguments_pos_and_kwargs(&args)?;
     descr_call_method(
         pyre_object::gc_roots::shadow_stack_get(carrier_slot),
         &pos,

@@ -18091,6 +18091,7 @@ pub fn call(
 /// A missing or non-Function descriptor falls to the residual tail
 /// (`space.get` + recursive `call_args` not ported yet). The `nkw` split
 /// lives only inside that residual tail.
+#[pyre_macros::gc_roots]
 pub fn call_args(
     callable: PyObjectRef,
     args: &crate::argument::Arguments,
@@ -18104,18 +18105,12 @@ pub fn call_args(
         if crate::call::is_user_pycode_function(func) {
             return crate::call::funcrun_obj(func, receiver, args);
         }
-        // `argument.py prepend` builds a new `Arguments`, then
-        // `_Method.call_args` recurses. Pin `func` across that malloc.
-        let _roots = pyre_object::gc_roots::push_roots();
-        let func_slot = pyre_object::gc_roots::shadow_stack_len();
-        let _ = pyre_object::gc_roots::pin_root(func);
-        let receiver = pyre_object::gc_roots::pin_root(receiver);
+        // `function.py _Method.call_args`:
+        // `return space.call_args(self.w_function, args.prepend(w_instance))`.
+        // `prepend` collects only while it builds the MemoryError of a
+        // refused malloc.
         let prepended = args.prepend(receiver)?;
-        let prepended = crate::rooted_arguments!(prepended);
-        return call_args(
-            pyre_object::gc_roots::shadow_stack_get(func_slot),
-            &prepended,
-        );
+        return call_args(func, &prepended);
     }
     // descroperation.py call_args: `isinstance(w_obj, Function): return
     // w_obj.call_args(args)`. The builtin-code body is not ported yet

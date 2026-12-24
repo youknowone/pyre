@@ -315,9 +315,11 @@ fn add_normalization_failure_note(err: &mut PyError, w_type: PyObjectRef, w_valu
 /// Arguments._combine_starargs_wrapped` would `space.fixedview` the value and
 /// so run a tuple subclass's `__iter__`; `_PyErr_CreateException` hands the
 /// tuple to `PyObject_Call`, which does not.
-fn call_with_tuple(w_type: PyObjectRef, w_tuple: PyObjectRef) -> Result<PyObjectRef, PyError> {
-    let mut w_type = w_type;
-    let mut w_tuple = w_tuple;
+#[pyre_macros::gc_roots]
+fn call_with_tuple(
+    mut w_type: PyObjectRef,
+    mut w_tuple: PyObjectRef,
+) -> Result<PyObjectRef, PyError> {
     let items = pyre_object::with_roots!(w_type, w_tuple => unsafe {
         pyre_object::w_tuple_items_copy_as_vec(w_tuple)
     });

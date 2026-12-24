@@ -31341,9 +31341,8 @@ fn pyerror_to_exc_object_jitcode_is_looked_inside() {
     for name in [
         "call_function_impl_result",
         "type_descr_call_impl",
-        "descr_call_call_obj_args",
+        "call_obj_args_arguments",
         "descr_call_get_and_call_args",
-        "descr_call_invoke",
     ] {
         let bracket: Vec<String> = method(name)
             .into_iter()

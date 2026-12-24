@@ -2973,6 +2973,7 @@ pub(crate) fn funcrun_obj(
 /// this is an interpreter-level forward and carries no C-profile arm (see
 /// [`call_args_in_frame`]). Other builtin code prepends `w_obj` and uses
 /// the residual `call_args` tail.
+#[pyre_macros::gc_roots]
 pub(crate) fn call_obj_args_arguments(
     func: PyObjectRef,
     w_obj: PyObjectRef,
@@ -2994,18 +2995,11 @@ pub(crate) fn call_obj_args_arguments(
             };
         }
     }
-    // `prepend` → `replace_arguments` allocates a new positional array.
-    // `func` is read after that malloc; pin it (the Method arm of
-    // `baseobjspace::call_args` does the same).
-    let _roots = pyre_object::gc_roots::push_roots();
-    let func_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(func);
-    let receiver = pyre_object::gc_roots::pin_root(w_obj);
-    let prepended = args.prepend(receiver)?;
-    crate::baseobjspace::call_args_residual(
-        pyre_object::gc_roots::shadow_stack_get(func_slot),
-        &prepended,
-    )
+    // `alloc_args_array` does not collect, so `func` and `args` are not
+    // live across a safepoint here (the Method arm of
+    // `baseobjspace::call_args` is the same).
+    let prepended = args.prepend(w_obj)?;
+    crate::baseobjspace::call_args_residual(func, &prepended)
 }
 
 /// [`call_kw_in_ctx`] reached from a frame — `pyopcode.py CALL_FUNCTION_KW`.
@@ -5648,6 +5642,7 @@ fn type_new_accepts_keywords(w_type: PyObjectRef) -> bool {
 /// `type.__call__(cls, *args)` — `W_TypeObject.descr_call` without keywords.
 /// A custom metaclass whose `__call__` delegates via `super().__call__` lands
 /// here and must not consult that override a second time.
+#[pyre_macros::gc_roots]
 pub fn type_call_instantiate(
     w_type: PyObjectRef,
     args: &[PyObjectRef],
@@ -5660,6 +5655,7 @@ pub fn type_call_instantiate(
 ///
 /// typeobject.py `W_TypeObject.descr_call(self, __args__)`: the same
 /// `Arguments` object is passed to both `__new__` and `__init__`.
+#[pyre_macros::gc_roots]
 pub fn type_call_instantiate_with_kwargs(
     w_type: PyObjectRef,
     args: &[PyObjectRef],
@@ -6082,14 +6078,16 @@ fn type_constructor_keyword_error(w_type: PyObjectRef) -> PyError {
 ///
 /// typeobject.py `W_TypeObject.descr_call(self, __args__)`. Positional
 /// `BuiltinCodePassThroughArguments1.funcrun_obj` hands `[self, *arguments_w]`.
+#[pyre_macros::gc_roots]
 pub fn __majit_wrap_type_descr_call(args: &[PyObjectRef]) -> Result<PyObjectRef, PyError> {
     if args.is_empty() {
         return Err(PyError::type_error(
             "type.__call__() takes at least 1 argument (0 given)",
         ));
     }
+    let w_type = args[0];
     let call_args = crate::argument::Arguments::positional_only(&args[1..])?;
-    type_descr_call_impl(args[0], &call_args)
+    type_descr_call_impl(w_type, &call_args)
 }
 
 /// Keyword `func__args__` twin of [`__majit_wrap_type_descr_call`].
@@ -8037,6 +8035,7 @@ pub(crate) fn call_init_subclass_on_bases(
 // ── Type calling (instance creation) ─────────────────────────────────
 // PyPy equivalent: typeobject.py descr_call → __new__ + __init__
 
+#[pyre_macros::gc_roots]
 fn type_descr_call_with_mode(
     _execution_context: *const crate::PyExecutionContext,
     w_type: PyObjectRef,

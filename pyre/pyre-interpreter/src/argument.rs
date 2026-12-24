@@ -899,22 +899,68 @@ fn merge_keyword_arrays(
     ))
 }
 
+/// The malloc and copy half of [`list_from_slice`]. Null is a refused
+/// malloc with MemoryError pending, as the null check
+/// `exceptiontransform.py` `gen_exc_check` puts after a `malloc`: the
+/// caller returns `fetch_memory_error()` at once. Neither the malloc nor
+/// the copy collects, so nothing needs a root across this call.
+#[majit_macros::unroll_safe]
+pub(crate) fn copy_args_list(src: &[PyObjectRef]) -> *mut pyre_object::FixedObjectArray {
+    let n = src.len();
+    if n == 0 {
+        return pyre_object::object_array::prebuilt_empty_object_array();
+    }
+    let arr =
+        unsafe { pyre_object::object_array::alloc_object_array_young_nonmoving_clear(n as i64) };
+    if arr.is_null() {
+        return arr;
+    }
+    for i in 0..n {
+        unsafe { (*arr).set_ref(i, src[i]) };
+    }
+    arr
+}
+
 /// `baseobjspace.py` `ObjSpace.call_function` `list(args_w)` and
 /// `pyframe.py` `popvalues` (`@jit.unroll_safe`): copy a slice into a
 /// fresh `make_sure_not_resized` list. Empty is
-/// `prebuilt_empty_object_array()`. `alloc_args_array` does not
-/// collect, so `src` needs no root across the allocation.
-#[majit_macros::unroll_safe]
+/// `prebuilt_empty_object_array()`. Only the MemoryError of a refused
+/// malloc is built by a call that can collect; `src` is dead by then.
 pub fn list_from_slice(
     src: &[PyObjectRef],
 ) -> Result<*mut pyre_object::FixedObjectArray, crate::PyError> {
-    let n = src.len();
-    if n == 0 {
-        return Ok(pyre_object::object_array::prebuilt_empty_object_array());
+    let arr = copy_args_list(src);
+    if arr.is_null() {
+        return Err(crate::runtime_ops::fetch_memory_error());
     }
-    let arr = alloc_args_array(n)?;
-    for i in 0..n {
-        unsafe { (*arr).set_ref(i, src[i]) };
+    Ok(arr)
+}
+
+/// `argument.py` `Arguments.prepend` `[w_firstarg] + self.arguments_w`: `rlist.py`
+/// `ll_concat`, one allocation, then `ll_arraycopy` of the old list.
+/// The malloc does not collect; only the MemoryError of a refused one is
+/// built by a call that can.
+#[pyre_macros::gc_roots]
+fn prepend_to_list(
+    arguments: &Arguments,
+    w_firstarg: PyObjectRef,
+) -> Result<*mut pyre_object::FixedObjectArray, crate::PyError> {
+    let n = arguments.args_slice().len();
+    let arr = unsafe {
+        pyre_object::object_array::alloc_object_array_young_nonmoving_clear((n + 1) as i64)
+    };
+    if arr.is_null() {
+        return Err(crate::runtime_ops::fetch_memory_error());
+    }
+    unsafe {
+        (*arr).set_ref(0, w_firstarg);
+        pyre_object::object_array::ll_arraycopy_fixed_array(
+            (*arguments.arguments_w).as_slice(),
+            arr,
+            0,
+            1,
+            n as i64,
+        );
     }
     Ok(arr)
 }
@@ -980,6 +1026,50 @@ macro_rules! reload_gc_twins {
     };
 }
 pub(crate) use reload_gc_twins;
+
+/// Root the receiver and the three lists of an `Arguments` as one livevar
+/// set (`shadowstack.py` `push_roots`), for a `func__args__` body that keeps
+/// using them past its first safepoint. A pin is itself a safepoint, so
+/// pinning the receiver alone would leave the lists invisible to it.
+///
+/// Answers the receiver's slot and an `Arguments` over the live lists. The
+/// caller owns the enclosing `push_roots` scope and runs
+/// [`reload_arguments!`] after each collecting call.
+#[macro_export]
+macro_rules! root_arguments {
+    ($w_obj:expr, $args:expr) => {{
+        let args: &$crate::argument::Arguments = $args;
+        let base = pyre_object::gc_roots::pin_roots(&[
+            $w_obj,
+            args.arguments_w as pyre_object::PyObjectRef,
+            args.keyword_names_w as pyre_object::PyObjectRef,
+            args.keywords_w as pyre_object::PyObjectRef,
+        ]);
+        let mut rooted = $crate::argument::Arguments {
+            arguments_w: args.arguments_w,
+            keyword_names_w: args.keyword_names_w,
+            keywords_w: args.keywords_w,
+            jit_few_keywords: args.jit_few_keywords,
+            methodcall: args.methodcall,
+        };
+        $crate::reload_arguments!(rooted, base);
+        (base, rooted)
+    }};
+}
+
+/// `shadowstack.py` `pop_roots` for the lists [`root_arguments!`] published
+/// after the receiver's slot.
+#[macro_export]
+macro_rules! reload_arguments {
+    ($args:ident, $base:expr) => {{
+        $args.arguments_w = pyre_object::gc_roots::shadow_stack_get($base + 1)
+            as *mut pyre_object::FixedObjectArray;
+        $args.keyword_names_w = pyre_object::gc_roots::shadow_stack_get($base + 2)
+            as *mut pyre_object::FixedObjectArray;
+        $args.keywords_w = pyre_object::gc_roots::shadow_stack_get($base + 3)
+            as *mut pyre_object::FixedObjectArray;
+    }};
+}
 
 /// `setarrayitem` into the `_parse` / `parse_into_scope` `scope_w` array.
 /// Reload from the root after every collecting call (`framework.py` `pop_roots`).
@@ -1270,12 +1360,19 @@ impl Arguments {
         keyword_names_w: &[PyObjectRef],
         keywords_w: &[PyObjectRef],
     ) -> Result<Self, crate::PyError> {
-        Self::from_lists(
-            list_from_slice(args_w)?,
-            list_from_slice(keyword_names_w)?,
-            list_from_slice(keywords_w)?,
-            false,
-        )
+        let arguments_w = copy_args_list(args_w);
+        if arguments_w.is_null() {
+            return Err(crate::runtime_ops::fetch_memory_error());
+        }
+        let names_w = copy_args_list(keyword_names_w);
+        if names_w.is_null() {
+            return Err(crate::runtime_ops::fetch_memory_error());
+        }
+        let values_w = copy_args_list(keywords_w);
+        if values_w.is_null() {
+            return Err(crate::runtime_ops::fetch_memory_error());
+        }
+        Self::from_lists(arguments_w, names_w, values_w, false)
     }
 
     /// pypy/interpreter/argument.py `__init__` shortcut with the
@@ -1289,19 +1386,18 @@ impl Arguments {
         keywords_w: Option<&[PyObjectRef]>,
         methodcall: bool,
     ) -> Result<Self, crate::PyError> {
-        let arguments_w = list_from_slice(args_w)?;
-        let (keyword_names_w, keywords_w) = match (keyword_names_w, keywords_w) {
-            (None, None) => (std::ptr::null_mut(), std::ptr::null_mut()),
-            (Some(names), Some(values)) => (list_from_slice(names)?, list_from_slice(values)?),
-            _ => {
+        let mut arguments = match (keyword_names_w, keywords_w) {
+            (Some(names), Some(values)) => Self::with_kw(args_w, names, values)?,
+            (names, values) => {
                 debug_assert!(
-                    false,
+                    names.is_none() && values.is_none(),
                     "keyword_names_w and keywords_w must agree on Some/None"
                 );
-                (std::ptr::null_mut(), std::ptr::null_mut())
+                Self::positional_only(args_w)?
             }
         };
-        Self::from_lists(arguments_w, keyword_names_w, keywords_w, methodcall)
+        arguments.methodcall = methodcall;
+        Ok(arguments)
     }
 
     /// pypy/interpreter/argument.py `fixedunpack`.
@@ -1477,16 +1573,7 @@ impl Arguments {
     ///     return self.replace_arguments([w_firstarg] + self.arguments_w)
     /// ```
     pub fn prepend(&self, w_firstarg: PyObjectRef) -> Result<Self, crate::PyError> {
-        let n = self.args_slice().len();
-        let arr = alloc_args_array(n + 1)?;
-        unsafe {
-            (*arr).set_ref(0, w_firstarg);
-            let src = (*self.arguments_w).as_slice();
-            for i in 0..n {
-                (*arr).set_ref(i + 1, src[i]);
-            }
-        }
-        self.replace_arguments(arr)
+        self.replace_arguments(prepend_to_list(self, w_firstarg)?)
     }
 
     /// pypy/interpreter/argument.py `_match_signature`.

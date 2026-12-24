@@ -104,9 +104,8 @@ pub fn structseq_replace_args(
         ));
     }
     let _roots = pyre_object::gc_roots::push_roots();
-    let inst_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(inst);
-    let kwargs = crate::builtins::arguments_as_kwargs_dict(args)?;
+    let (inst_slot, args) = crate::root_arguments!(inst, args);
+    let kwargs = crate::builtins::arguments_as_kwargs_dict(&args)?;
     structseq_replace_from(pyre_object::gc_roots::shadow_stack_get(inst_slot), kwargs)
 }
 

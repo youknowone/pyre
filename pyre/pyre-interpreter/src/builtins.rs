@@ -6361,40 +6361,18 @@ pub fn arguments_as_kwargs_dict(
 /// Reload `arguments_w` after building the kwargs dict, which allocates.
 ///
 /// `BuiltinCodePassThroughArguments0.funcrun` hands an `Arguments` whose
-/// arrays are traced. A body that rebuilds a dict reads the positionals
-/// back from the same roots.
+/// lists are traced upstream. Here the three lists are rooted across the
+/// dict, and the positionals are read back from the live list.
 pub fn arguments_pos_and_kwargs(
     args: &crate::argument::Arguments,
 ) -> Result<(Vec<PyObjectRef>, Option<PyObjectRef>), crate::PyError> {
-    let npos = args.args_slice().len();
     let _roots = pyre_object::gc_roots::push_roots();
-    let arr_base = pyre_object::gc_roots::publish_roots(&[
-        args.arguments_w as PyObjectRef,
-        args.keyword_names_w as PyObjectRef,
-        args.keywords_w as PyObjectRef,
-    ]);
-    pyre_object::gc_roots::normalize_roots(arr_base, 3);
-    let arguments_w =
-        pyre_object::gc_roots::shadow_stack_get(arr_base) as *mut pyre_object::FixedObjectArray;
-    let keyword_names_w =
-        pyre_object::gc_roots::shadow_stack_get(arr_base + 1) as *mut pyre_object::FixedObjectArray;
-    let keywords_w =
-        pyre_object::gc_roots::shadow_stack_get(arr_base + 2) as *mut pyre_object::FixedObjectArray;
-    let names = if keyword_names_w.is_null() {
-        &[][..]
-    } else {
-        unsafe { (*keyword_names_w).as_slice() }
-    };
-    let values = if keywords_w.is_null() {
-        &[][..]
-    } else {
-        unsafe { (*keywords_w).as_slice() }
-    };
-    let pos_base = pyre_object::gc_roots::pin_roots(unsafe { (*arguments_w).as_slice() });
+    let (base, mut args) = crate::root_arguments!(pyre_object::PY_NULL, args);
+    let names = args.keyword_names_slice();
+    let values = args.keywords_slice();
     let kwargs = fill_kwargs_dict(names, values)?;
-    let mut pos = vec![pyre_object::PY_NULL; npos];
-    pyre_object::gc_roots::shadow_stack_copy_range(pos_base, &mut pos);
-    Ok((pos, kwargs))
+    crate::reload_arguments!(args, base);
+    Ok((args.args_slice().to_vec(), kwargs))
 }
 
 /// True when `Arguments` carries at least one keyword name
@@ -6430,8 +6408,9 @@ fn fill_kwargs_dict(
     if names.is_empty() {
         return Ok(None);
     }
-    let names_base = pyre_object::gc_roots::pin_roots(names);
-    let values_base = pyre_object::gc_roots::pin_roots(values);
+    let names_base = pyre_object::gc_roots::publish_roots(names);
+    let values_base = pyre_object::gc_roots::publish_roots(values);
+    pyre_object::gc_roots::normalize_roots(names_base, names.len() + values.len());
     let dict_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(pyre_object::dictmultiobject::w_dict_new());
     for i in 0..names.len() {
@@ -7286,9 +7265,8 @@ pub fn type_descr_new_args(
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
     let _roots = pyre_object::gc_roots::push_roots();
-    let ty_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(w_typetype);
-    let (pos, kwargs) = arguments_pos_and_kwargs(args)?;
+    let (ty_slot, args) = crate::root_arguments!(w_typetype, args);
+    let (pos, kwargs) = arguments_pos_and_kwargs(&args)?;
     type_descr_new_from(
         pyre_object::gc_roots::shadow_stack_get(ty_slot),
         &pos,
@@ -8453,12 +8431,24 @@ exc_constructor!(
     pyre_object::interp_exceptions::ExcKind::SyntaxError
 );
 
+/// Split a non-empty flat slice into its first word (`self` / `w_subtype`)
+/// and the `args_w` list of the rest (`argument.py` `list(args_w)` /
+/// `pyframe.py` `popvalues`). The first word is rooted across the copy
+/// (`shadowstack.py` `push_roots`). `publish_roots` only stores: a pin would
+/// be a safepoint the borrowed slice is not rooted across.
+macro_rules! split_first_and_args_w {
+    ($args:expr => $w_first:ident, $args_w:ident) => {
+        let roots = pyre_object::gc_roots::push_roots();
+        let first_slot = pyre_object::gc_roots::publish_roots(&[$args[0]]);
+        let $args_w = crate::argument::list_from_slice(&$args[1..])?;
+        let $w_first = pyre_object::gc_roots::shadow_stack_get(first_slot);
+        drop(roots);
+    };
+}
+
 /// Positional wrap for an array-taking `descr_init` body: `args[0]` is
-/// `self`, `list_from_slice(&args[1..])` is the `args_w` list
-/// (`argument.py` `list(args_w)` / `pyframe.py` `popvalues`). The copy does
-/// not collect, and `self` is read after it: a pin before the copy would be a
-/// safepoint the borrowed slice is not rooted across. Direct
-/// `$body(args[0], arr)` — not a fn-pointer parameter.
+/// `self`, the rest is the `args_w` list. Direct `$body(w_self, args_w)` —
+/// not a fn-pointer parameter.
 macro_rules! wrap_exc_descr_init {
     ($args:expr, $body:expr) => {{
         let args: &[PyObjectRef] = $args;
@@ -8467,8 +8457,8 @@ macro_rules! wrap_exc_descr_init {
                 "__init__() missing 1 required positional argument: 'self'",
             ));
         }
-        let arr = crate::argument::list_from_slice(&args[1..])?;
-        $body(args[0], arr)
+        split_first_and_args_w!(args => w_self, args_w);
+        $body(w_self, args_w)
     }};
 }
 
@@ -8510,12 +8500,17 @@ fn exc_base_exception_descr_init(
 /// positional. One extra positional stores `args` without the general walk.
 /// Any other arity that fits in six words stays in
 /// [`exc_base_exception_init_slow`]; a longer slice is passed through whole.
+#[pyre_macros::gc_roots]
 pub fn __majit_wrap_base_exception_descr_init(
     args: &[PyObjectRef],
 ) -> Result<PyObjectRef, crate::PyError> {
     if args.len() == 2 && !args[0].is_null() {
-        let arr = crate::argument::list_from_slice(&args[1..])?;
-        return exc_base_exception_descr_init(args[0], arr);
+        let w_self = args[0];
+        let arr = crate::argument::copy_args_list(&args[1..]);
+        if arr.is_null() {
+            return Err(crate::runtime_ops::fetch_memory_error());
+        }
+        return exc_base_exception_descr_init(w_self, arr);
     }
     // The six-word residual cannot see a longer tail. Hand the real slice
     // to the initializer instead of shortening it.
@@ -8640,10 +8635,8 @@ fn exc_value_error_new_long(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::
 #[majit_macros::dont_look_inside_cannot_raise]
 fn value_error_one_arg(cls: PyObjectRef, arg: PyObjectRef) -> PyObjectRef {
     let _roots = pyre_object::gc_roots::push_roots();
-    let arg_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(arg);
-    let cls_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(cls);
+    let arg_slot = pyre_object::gc_roots::pin_roots(&[arg, cls]);
+    let cls_slot = arg_slot + 1;
     let exc = unsafe {
         pyre_object::interp_exceptions::w_exception_new_empty_for_class(
             pyre_object::interp_exceptions::ExcKind::ValueError,
@@ -8679,24 +8672,16 @@ pub fn __majit_wrap_exc_value_error_descr_new_args(
 ) -> Result<PyObjectRef, crate::PyError> {
     // `descr_new_base_exception`: `args_w, kwds_w = __args__.unpack()`
     // (`# ignore kwds`), then `allocate_instance(cls, w_subtype)`.
-    let _roots = pyre_object::gc_roots::push_roots();
-    let type_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(w_type);
-    let (args_w, _kwds_w) = args.unpack()?;
-    let positional = unsafe { (*args_w).as_slice() };
+    // `unpack` answers `self.arguments_w`. Both constructors root the class
+    // and the arguments before their first safepoint.
+    let positional = args.args_slice();
     // The positional wrap's one-arg arm uses `w_exception_new_empty_for_class`
     // so a heap subclass whose best base is wider than ValueError (VS =
     // ValueError+StopIteration) keeps that layout's tag.
     if positional.len() == 1 {
-        return Ok(value_error_one_arg(
-            pyre_object::gc_roots::shadow_stack_get(type_slot),
-            positional[0],
-        ));
+        return Ok(value_error_one_arg(w_type, positional[0]));
     }
-    exc_value_error(
-        Some(pyre_object::gc_roots::shadow_stack_get(type_slot)),
-        args_w,
-    )
+    exc_value_error(Some(w_type), args.arguments_w)
 }
 
 /// `interp_exceptions.py W_StopIteration.descr_init` — initialize
@@ -8707,10 +8692,10 @@ fn exc_stop_iteration_descr_init(
     args_w: *mut pyre_object::FixedObjectArray,
 ) -> Result<PyObjectRef, crate::PyError> {
     let positional = unsafe { (*args_w).as_slice() };
-    let w_value = positional
-        .first()
-        .copied()
-        .unwrap_or_else(pyre_object::w_none);
+    let w_value = match positional.first() {
+        Some(&w_value) => w_value,
+        None => pyre_object::w_none(),
+    };
     // `descr_init` is one store (no allocation). `w_exception_set_value` is a
     // field write; the barrier is not a collection point.
     unsafe { pyre_object::interp_exceptions::w_exception_set_value(w_self, w_value) };
@@ -9799,17 +9784,7 @@ pub fn exc_os_error_init_args(
             crate::typedef::r#type(w_self).map(|p| p.as_ptr()),
         ));
     }
-    let _roots = pyre_object::gc_roots::push_roots();
-    let self_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(w_self);
-    let n = args.args_slice().len();
-    let pos_base = pyre_object::gc_roots::pin_roots(args.args_slice());
-    let mut positional = vec![pyre_object::PY_NULL; n];
-    pyre_object::gc_roots::shadow_stack_copy_range(pos_base, &mut positional);
-    os_error_fill_slots(
-        pyre_object::gc_roots::shadow_stack_get(self_slot),
-        &positional,
-    )?;
+    os_error_fill_slots(w_self, args.args_slice())?;
     Ok(pyre_object::w_none())
 }
 
@@ -10198,8 +10173,8 @@ fn exc_import_error_init(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyE
             "__init__() missing 1 required positional argument: 'self'",
         ));
     }
-    let arr = crate::argument::list_from_slice(&args[1..])?;
-    exc_import_error_init_from(args[0], arr, None)
+    split_first_and_args_w!(args => w_self, args_w);
+    exc_import_error_init_from(w_self, args_w, None)
 }
 
 pub fn exc_import_error_init_args(
@@ -10344,8 +10319,8 @@ fn exc_name_error_init(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyErr
             "__init__() missing 1 required positional argument: 'self'",
         ));
     }
-    let arr = crate::argument::list_from_slice(&args[1..])?;
-    exc_name_error_init_from(args[0], arr, None)
+    split_first_and_args_w!(args => w_self, args_w);
+    exc_name_error_init_from(w_self, args_w, None)
 }
 
 pub fn exc_name_error_init_args(
@@ -10409,8 +10384,8 @@ fn exc_attribute_error_init(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::
             "__init__() missing 1 required positional argument: 'self'",
         ));
     }
-    let arr = crate::argument::list_from_slice(&args[1..])?;
-    exc_attribute_error_init_from(args[0], arr, None)
+    split_first_and_args_w!(args => w_self, args_w);
+    exc_attribute_error_init_from(w_self, args_w, None)
 }
 
 pub fn exc_attribute_error_init_args(
@@ -10520,20 +10495,11 @@ fn os_error_family_new_args(
         &[PyObjectRef],
     ) -> Result<PyObjectRef, crate::PyError>,
 ) -> Result<PyObjectRef, crate::PyError> {
-    let _roots = pyre_object::gc_roots::push_roots();
-    let type_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(w_type);
-    let (arr, kwds_w) = args.unpack()?;
-    let has_keywords = unsafe { (*kwds_w).len() != 0 };
-    let positional = unsafe { (*arr).as_slice() };
-    let pn = positional.len();
-    let pos_base = pyre_object::gc_roots::pin_roots(positional);
-    let mut flat = Vec::with_capacity(1 + pn);
-    flat.push(pyre_object::gc_roots::shadow_stack_get(type_slot));
-    for i in 0..pn {
-        flat.push(pyre_object::gc_roots::shadow_stack_get(pos_base + i));
-    }
-    os_error_family_construct(&flat, has_keywords, ctor)
+    // `unpack` answers `self.arguments_w`, and `W_OSError.descr_new` only
+    // tests `kwds_w` for emptiness. The callee roots the flat slice before
+    // its first safepoint.
+    let flat = passthrough1_positional_slice(w_type, args);
+    os_error_family_construct(&flat, arguments_has_keywords(args), ctor)
 }
 
 fn os_error_family_construct(
@@ -11239,15 +11205,9 @@ pub fn __majit_wrap_exc_unicode_encode_error_descr_new_args(
 ) -> Result<PyObjectRef, crate::PyError> {
     // `descr_new_base_exception`: `args_w, kwds_w = __args__.unpack()`
     // (`# ignore kwds`), then `allocate_instance(cls, w_subtype)`.
-    let _roots = pyre_object::gc_roots::push_roots();
-    let type_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(w_type);
-    let (arr, _kwds_w) = args.unpack()?;
-    let positional = unsafe { (*arr).as_slice() };
-    exc_unicode_encode_error(
-        Some(pyre_object::gc_roots::shadow_stack_get(type_slot)),
-        positional,
-    )
+    // `unpack` answers `self.arguments_w`. The constructor roots the class
+    // and the arguments before its first safepoint.
+    exc_unicode_encode_error(Some(w_type), args.args_slice())
 }
 
 pub fn __majit_wrap_exc_unicode_decode_error_descr_new_args(
@@ -11256,15 +11216,9 @@ pub fn __majit_wrap_exc_unicode_decode_error_descr_new_args(
 ) -> Result<PyObjectRef, crate::PyError> {
     // `descr_new_base_exception`: `args_w, kwds_w = __args__.unpack()`
     // (`# ignore kwds`), then `allocate_instance(cls, w_subtype)`.
-    let _roots = pyre_object::gc_roots::push_roots();
-    let type_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(w_type);
-    let (arr, _kwds_w) = args.unpack()?;
-    let positional = unsafe { (*arr).as_slice() };
-    exc_unicode_decode_error(
-        Some(pyre_object::gc_roots::shadow_stack_get(type_slot)),
-        positional,
-    )
+    // `unpack` answers `self.arguments_w`. The constructor roots the class
+    // and the arguments before its first safepoint.
+    exc_unicode_decode_error(Some(w_type), args.args_slice())
 }
 
 pub fn __majit_wrap_exc_unicode_translate_error_descr_new_args(
@@ -11273,15 +11227,9 @@ pub fn __majit_wrap_exc_unicode_translate_error_descr_new_args(
 ) -> Result<PyObjectRef, crate::PyError> {
     // `descr_new_base_exception`: `args_w, kwds_w = __args__.unpack()`
     // (`# ignore kwds`), then `allocate_instance(cls, w_subtype)`.
-    let _roots = pyre_object::gc_roots::push_roots();
-    let type_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(w_type);
-    let (arr, _kwds_w) = args.unpack()?;
-    let positional = unsafe { (*arr).as_slice() };
-    exc_unicode_translate_error(
-        Some(pyre_object::gc_roots::shadow_stack_get(type_slot)),
-        positional,
-    )
+    // `unpack` answers `self.arguments_w`. The constructor roots the class
+    // and the arguments before its first safepoint.
+    exc_unicode_translate_error(Some(w_type), args.args_slice())
 }
 
 /// An exact `int` (or `bool`) whose value is in `Py_ssize_t` range: the bound
@@ -11324,7 +11272,10 @@ macro_rules! unicode_error_descr_init_gateway {
                 && !$args[0].is_null()
                 && unsafe { $exact_shape }
             {
-                let arr = crate::argument::list_from_slice(&$args[1..])?;
+                let arr = crate::argument::copy_args_list(&$args[1..]);
+                if arr.is_null() {
+                    return Err(crate::runtime_ops::fetch_memory_error());
+                }
                 unsafe {
                     $body($args[0], arr);
                 }
@@ -11439,10 +11390,15 @@ pub unsafe fn unicode_error_descr_init_five(
     let end = w_int_get_value(slice[3]);
     let w_reason = slice[4];
     let _roots = pyre_object::gc_roots::push_roots();
-    let self_slot = pyre_object::gc_roots::pin_roots(&[w_self, w_encoding, w_object, w_reason]);
+    let self_slot = pyre_object::gc_roots::pin_roots(&[
+        w_self,
+        w_encoding,
+        w_object,
+        w_reason,
+        args_w as PyObjectRef,
+    ]);
     let (encoding_slot, object_slot, reason_slot) = (self_slot + 1, self_slot + 2, self_slot + 3);
-    let args_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(args_w as PyObjectRef);
+    let args_slot = self_slot + 4;
     let _ = exc_base_exception_descr_init(
         pyre_object::gc_roots::shadow_stack_get(self_slot),
         pyre_object::gc_roots::shadow_stack_get(args_slot) as *mut pyre_object::FixedObjectArray,
@@ -11486,10 +11442,10 @@ pub unsafe fn unicode_translate_error_descr_init(
     let end = w_int_get_value(slice[2]);
     let w_reason = slice[3];
     let _roots = pyre_object::gc_roots::push_roots();
-    let self_slot = pyre_object::gc_roots::pin_roots(&[w_self, w_object, w_reason]);
+    let self_slot =
+        pyre_object::gc_roots::pin_roots(&[w_self, w_object, w_reason, args_w as PyObjectRef]);
     let (object_slot, reason_slot) = (self_slot + 1, self_slot + 2);
-    let args_slot = pyre_object::gc_roots::shadow_stack_len();
-    let _ = pyre_object::gc_roots::pin_root(args_w as PyObjectRef);
+    let args_slot = self_slot + 3;
     let _ = exc_base_exception_descr_init(
         pyre_object::gc_roots::shadow_stack_get(self_slot),
         pyre_object::gc_roots::shadow_stack_get(args_slot) as *mut pyre_object::FixedObjectArray,
@@ -11518,22 +11474,22 @@ pub unsafe fn unicode_translate_error_descr_init(
 /// `cls.__new__` wrapper that strips `cls` and calls an exception constructor.
 /// `descr_new_base_exception` does `args_w, kwds_w = __args__.unpack()`
 /// (`# ignore kwds`) then `allocate_instance`. Wrap is positional, so
-/// `list_from_slice` builds that array once (`argument.py` `list(args_w)` /
-/// `pyframe.py` `popvalues`); `kwds_w` is empty. The copy does not collect,
-/// and `w_subtype` is read after it, so no pin runs while `args` is borrowed.
+/// `split_first_and_args_w!` builds that array once; `kwds_w` is empty.
 /// The `*_args` companion is `BuiltinCodePassThroughArguments1.func__args__`.
-/// `unpack` joins a list with a shadow-stack `PyObjectRef` cast (`None ∪
-/// list`); both wrappers pass `$ctor` a `list_from_slice` array instead
-/// (`# ignore kwds`). Empty is the prebuilt empty array.
+/// Empty is the prebuilt empty array.
 macro_rules! exc_new_wrapper {
     ($wrapper:ident, $ctor:ident) => {
         pub fn $wrapper(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
-            let rest = if args.len() <= 1 { &[] } else { &args[1..] };
-            let arr = crate::argument::list_from_slice(rest)?;
-            let cls = if args.is_empty() { None } else { Some(args[0]) };
-            // `allocate_instance` stamps `w_class` from `cls` and enqueues a
-            // user finalizer when the layout is `_getusercls`.
-            $ctor(cls, arr)
+            if args.is_empty() {
+                return $ctor(
+                    None,
+                    pyre_object::object_array::prebuilt_empty_object_array(),
+                );
+            }
+            split_first_and_args_w!(args => w_subtype, args_w);
+            // `allocate_instance` stamps `w_class` from `w_subtype` and
+            // enqueues a user finalizer when the layout is `_getusercls`.
+            $ctor(Some(w_subtype), args_w)
         }
 
         paste::paste! {
@@ -11541,13 +11497,12 @@ macro_rules! exc_new_wrapper {
                 w_type: PyObjectRef,
                 args: &crate::argument::Arguments,
             ) -> Result<PyObjectRef, crate::PyError> {
-                // `descr_new_base_exception`: positional `args_w` then
-                // `allocate_instance(cls, w_subtype)`. `# ignore kwds`.
-                let _roots = pyre_object::gc_roots::push_roots();
-                let type_slot = pyre_object::gc_roots::shadow_stack_len();
-                let _ = pyre_object::gc_roots::pin_root(w_type);
-                let args_w = crate::argument::list_from_slice(args.args_slice())?;
-                $ctor(Some(pyre_object::gc_roots::shadow_stack_get(type_slot)), args_w)
+                // `descr_new_base_exception`: `args_w, kwds_w = __args__.unpack()`
+                // (`# ignore kwds`), then `exc.args_w = args_w`. `unpack`
+                // answers `self.arguments_w` itself, so the exception shares
+                // that list. `$ctor` roots the class and the list before its
+                // first safepoint.
+                $ctor(Some(w_type), args.arguments_w)
             }
         }
     };
@@ -11574,12 +11529,9 @@ macro_rules! exc_unicode_new_wrapper {
             ) -> Result<PyObjectRef, crate::PyError> {
                 // `descr_new_base_exception`: `args_w, kwds_w = __args__.unpack()`
                 // (`# ignore kwds`), then `allocate_instance(cls, w_subtype)`.
-                let _roots = pyre_object::gc_roots::push_roots();
-                let type_slot = pyre_object::gc_roots::shadow_stack_len();
-                let _ = pyre_object::gc_roots::pin_root(w_type);
-                let (arr, _kwds_w) = args.unpack()?;
-                let positional = unsafe { (*arr).as_slice() };
-                $ctor(Some(pyre_object::gc_roots::shadow_stack_get(type_slot)), positional)
+                // `unpack` answers `self.arguments_w`; `$ctor` roots the class
+                // and the arguments before its first safepoint.
+                $ctor(Some(w_type), args.args_slice())
             }
         }
     };
@@ -30605,31 +30557,16 @@ fn builtin_breakpoint(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyErro
 fn builtin_breakpoint_args(
     args: &crate::argument::Arguments,
 ) -> Result<PyObjectRef, crate::PyError> {
-    let roots = pyre_object::gc_roots::push_roots();
-    let pos = args.args_slice();
-    let names = args.keyword_names_slice();
-    let values = args.keywords_slice();
-    let pos_base = roots.pin_roots(pos);
-    let names_base = roots.pin_roots(names);
-    let values_base = roots.pin_roots(values);
-    let npos = pos.len();
-    let nnames = names.len();
+    let _roots = pyre_object::gc_roots::push_roots();
+    let (base, mut args) = crate::root_arguments!(pyre_object::PY_NULL, args);
     let Some(sys) = crate::importing::get_interpreter_sys_module() else {
         return Err(crate::PyError::runtime_error("lost sys.breakpointhook"));
     };
     let Ok(hook) = crate::baseobjspace::getattr_str(sys, "breakpointhook") else {
         return Err(crate::PyError::runtime_error("lost sys.breakpointhook"));
     };
-    let hook_slot = roots.pin_roots(&[hook]);
-    let pos_now: Vec<PyObjectRef> = (0..npos).map(|i| roots.get(pos_base + i)).collect();
-    let names_now: Vec<PyObjectRef> = (0..nnames).map(|i| roots.get(names_base + i)).collect();
-    let values_now: Vec<PyObjectRef> = (0..nnames).map(|i| roots.get(values_base + i)).collect();
-    let forwarded = crate::rooted_arguments!(crate::argument::Arguments::with_kw(
-        &pos_now,
-        &names_now,
-        &values_now
-    )?);
-    crate::call::call_args(roots.get(hook_slot), &forwarded)
+    crate::reload_arguments!(args, base);
+    crate::call::call_args(hook, &args)
 }
 
 /// `__import__` — PyPy: `_frozen_importlib/interp_import.py:interp___import__`.
