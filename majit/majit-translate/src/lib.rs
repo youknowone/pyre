@@ -1037,6 +1037,8 @@ fn symbolic_fnaddr_targets_from(
             // inputargs. The MIR front end stamps an exclusive GC-handle
             // borrow as the synthetic `MutRef<T>` input class; preserve that
             // already-decided ABI for pyre's runtime adapter generator.
+            // One flag per parameter: the second word of a two-word parameter
+            // and the return-length slot are inputargs of their own.
             let cell_args = call_control
                 .function_graphs()
                 .get(&call_path)
@@ -1049,13 +1051,22 @@ fn symbolic_fnaddr_targets_from(
                             crate::model::OpKind::Input {
                                 ty,
                                 class_root,
-                                param: Some(_),
+                                param: Some(param),
                                 ..
-                            } if !matches!(ty, crate::model::ValueType::Void) => Some(
-                                class_root
-                                    .as_deref()
-                                    .is_some_and(crate::front::mir::is_mut_ref_cell_name),
-                            ),
+                            } if !matches!(ty, crate::model::ValueType::Void)
+                                && !matches!(
+                                    param,
+                                    crate::model::InputParam::Length(_)
+                                        | crate::model::InputParam::TaggedOptionDisc(_)
+                                        | crate::model::InputParam::ReturnLen
+                                ) =>
+                            {
+                                Some(
+                                    class_root
+                                        .as_deref()
+                                        .is_some_and(crate::front::mir::is_mut_ref_cell_name),
+                                )
+                            }
                             _ => None,
                         })
                         .collect()
