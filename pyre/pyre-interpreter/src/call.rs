@@ -1912,11 +1912,6 @@ fn make_user_call_frame(
     crate::pyframe::FrameBox::new(frame)
 }
 
-enum PreparedUserCall {
-    Frame(crate::pyframe::FrameBox),
-    Generator(PyObjectRef),
-}
-
 /// PyPy `Function.funccall` prepares arguments and allocates the callee frame
 /// before entering `PyFrame.execute_frame`.  Keep that preparation in its own
 /// native graph as well: none of its argument-matching or frame-construction
@@ -1927,7 +1922,7 @@ fn prepare_user_call(
     mut callable: PyObjectRef,
     args: &[PyObjectRef],
     methodcall: bool,
-) -> Result<PreparedUserCall, crate::PyError> {
+) -> Result<crate::pyframe::FrameBox, crate::PyError> {
     let mut w_code = unsafe { crate::getcode(callable) };
     let mut w_globals = unsafe { function_get_globals_obj(callable) };
     let mut closure = unsafe { function_get_closure(callable) } as PyObjectRef;
@@ -1935,24 +1930,20 @@ fn prepare_user_call(
     let code_ref = unsafe { &*func_code };
     let final_args = pyre_object::with_roots!(callable, closure, w_code, w_globals => fill_user_function_args(callable, code_ref, args, methodcall))?;
     let func_frame = pyre_object::with_roots!(callable => make_user_call_frame(w_code, &final_args, w_globals, execution_context, closure))?;
-
-    if crate::pyframe::code_flags_make_generator(code_ref.flags) {
-        return frame_into_generator_for_function(func_frame, callable)
-            .map(PreparedUserCall::Generator);
-    }
-    Ok(PreparedUserCall::Frame(func_frame))
+    Ok(func_frame)
 }
 
 fn run_prepared_user_frame(
     frame: &PyFrame,
-    callable: PyObjectRef,
+    mut callable: PyObjectRef,
     args: &[PyObjectRef],
 ) -> PyResult {
     let _ = frame;
-    let mut func_frame = match prepare_user_call(getexecutioncontext(), callable, args, false)? {
-        PreparedUserCall::Frame(func_frame) => func_frame,
-        PreparedUserCall::Generator(generator) => return Ok(generator),
-    };
+    let mut func_frame = pyre_object::with_roots!(callable => prepare_user_call(getexecutioncontext(), callable, args, false))?;
+    // `pyframe.py PyFrame.run`.
+    if func_frame._is_generator_or_coroutine() {
+        return frame_into_generator_for_function(func_frame, callable);
+    }
     func_frame.fix_array_ptrs();
     // The caller is the executing frame: `FrameAnchor` and the
     // execution-context chain already root it, and
@@ -2001,14 +1992,15 @@ fn run_prepared_user_frame(
 /// can visit `locals_cells_stack_w`.
 pub fn call_user_function_with_ctx(
     execution_context: *const crate::PyExecutionContext,
-    callable: PyObjectRef,
+    mut callable: PyObjectRef,
     args: &[PyObjectRef],
     methodcall: bool,
 ) -> PyResult {
-    let mut func_frame = match prepare_user_call(execution_context, callable, args, methodcall)? {
-        PreparedUserCall::Frame(func_frame) => func_frame,
-        PreparedUserCall::Generator(generator) => return Ok(generator),
-    };
+    let mut func_frame = pyre_object::with_roots!(callable => prepare_user_call(execution_context, callable, args, methodcall))?;
+    // `pyframe.py PyFrame.run`.
+    if func_frame._is_generator_or_coroutine() {
+        return frame_into_generator_for_function(func_frame, callable);
+    }
     func_frame.fix_array_ptrs();
     let _callee_locals_root = crate::pyframe::FrameLocalsRoot::new(func_frame.as_mut_ptr());
     let result = eval_current_frame_raw(&mut func_frame);
@@ -2041,13 +2033,15 @@ pub fn function_call_args(func: PyObjectRef, args: &crate::argument::Arguments) 
 /// Call a user function whose scope is already bound.
 ///
 /// `pycode.py PyCode.funcrun` binds with `argument.py Arguments.parse_into_scope`
-/// and then runs the frame. Skips defaults-fill and pack_varargs.
+/// and then runs the frame. Skips defaults-fill and pack_varargs. `w_code` is
+/// the code the frame was created with: binding can run Python code that
+/// assigns `callable.__code__`.
 pub fn call_user_function_resolved(
     execution_context: *const crate::PyExecutionContext,
     mut callable: PyObjectRef,
+    w_code: PyObjectRef,
     args: &[PyObjectRef],
 ) -> PyResult {
-    let w_code = unsafe { crate::getcode(callable) };
     let w_globals = unsafe { function_get_globals_obj(callable) };
     let closure = unsafe { function_get_closure(callable) } as PyObjectRef;
     let func_code = unsafe { crate::w_code_get_ptr(w_code) };
@@ -2791,6 +2785,26 @@ fn copy_shadow_slice(base: usize, n: usize) -> Vec<PyObjectRef> {
     out
 }
 
+/// `argument.py parse_into_scope` `except ArgErr` for a call of `func`: raise
+/// the shape error with the function's name in front, and any other error as
+/// it is.
+///
+/// [3.15-spec] `missing_arguments` and its siblings format
+/// `func->func_qualname` when they raise, after an `__eq__` in the lookup of a
+/// keyword-only default may have assigned it ↔ `PyCode.funcrun` evaluates
+/// `func.qualname` before it binds.
+pub fn funcrun_except_arg_err(func: PyObjectRef, mut err: crate::PyError) -> crate::PyError {
+    let roots = pyre_object::gc_roots::push_roots();
+    let func_slot = pyre_object::gc_roots::shadow_stack_len();
+    let func = roots.pin_root(func);
+    let err_slot = err.pin(&roots);
+    // The name of a function that never had one is allocated here.
+    let _ = unsafe { function_get_qualname_obj(func) };
+    err.reload(&roots, err_slot);
+    let fnname = unsafe { crate::function_get_qualname(roots.get(func_slot)) };
+    crate::argument::parse_into_scope_except_arg_err(&fnname, err)
+}
+
 /// `pycode.py PyCode.funcrun` writes `parse_into_scope` into
 /// `fresh_frame.locals_cells_stack_w`:
 ///
@@ -2805,9 +2819,9 @@ fn copy_shadow_slice(base: usize, n: usize) -> Vec<PyObjectRef> {
 #[majit_macros::unroll_safe]
 fn parse_into_fresh_frame(
     args: &crate::argument::Arguments,
+    func: PyObjectRef,
     w_firstarg: PyObjectRef,
     frame: &mut PyFrame,
-    fnname: &Wtf8,
     signature: &crate::gateway::Signature,
     defaults_w: &[PyObjectRef],
     w_kw_defs: PyObjectRef,
@@ -2825,7 +2839,8 @@ fn parse_into_fresh_frame(
     let defaults_base = pyre_object::gc_roots::publish_roots(defaults_w);
     let frame_ptr = frame as *mut PyFrame;
     let frame_slot = pyre_object::gc_roots::publish_roots(&[frame_ptr as PyObjectRef]);
-    pyre_object::gc_roots::normalize_roots(args_gc_slot, 6 + ndef);
+    let func_slot = pyre_object::gc_roots::publish_roots(&[func]);
+    pyre_object::gc_roots::normalize_roots(args_gc_slot, 7 + ndef);
     let defaults_w: Vec<PyObjectRef> = (0..ndef)
         .map(|i| pyre_object::gc_roots::shadow_stack_get(defaults_base + i))
         .collect();
@@ -2849,14 +2864,19 @@ fn parse_into_fresh_frame(
         let _ = pyre_object::gc_roots::pin_root(fresh_frame.locals_cells_stack_w as PyObjectRef);
         locals_slot
     };
-    args.parse_into_scope(
+    if let Err(err) = args.match_signature(
         pyre_object::gc_roots::shadow_stack_get(first_slot),
         pyre_object::gc_roots::shadow_stack_get(locals_slot) as *mut pyre_object::FixedObjectArray,
-        fnname,
         signature,
         &defaults_w,
         pyre_object::gc_roots::shadow_stack_get(kw_defs_slot),
-    )?;
+        0,
+    ) {
+        return Err(funcrun_except_arg_err(
+            pyre_object::gc_roots::shadow_stack_get(func_slot),
+            err,
+        ));
+    }
     let frame =
         unsafe { &mut *(pyre_object::gc_roots::shadow_stack_get(frame_slot) as *mut PyFrame) };
     let fresh_frame = majit_metainterp::jit::hint_fresh_virtualizable(
@@ -2944,14 +2964,10 @@ pub(crate) fn funcrun_obj(
     debug_assert!(!sig_ptr.is_null(), "PyCode._signature");
     let signature = unsafe { &*sig_ptr };
 
-    // `pycode.py PyCode.funcrun` / `funcrun_obj` pass `func.qualname` into
-    // `parse_into_scope`, so a binding TypeError is `C.m()` /
-    // `outer.<locals>.inner()` rather than the bare `co_name`. Defaults
-    // are read off the shadow stack after `arguments_from_funcrun_pins`,
-    // whose `freeze_gc_arrays` can collect (`shadowstack.py` `push_roots` /
-    // `pop_roots`: a root is reloaded after a collection point).
-    let fnname =
-        unsafe { crate::function_get_qualname(pyre_object::gc_roots::shadow_stack_get(func_slot)) };
+    // Defaults are read off the shadow stack after
+    // `arguments_from_funcrun_pins`, whose `freeze_gc_arrays` can collect
+    // (`shadowstack.py` `push_roots` / `pop_roots`: a root is reloaded after a
+    // collection point).
     let parsed = arguments_from_funcrun_pins(
         args_base,
         nargs,
@@ -2968,9 +2984,9 @@ pub(crate) fn funcrun_obj(
     // `args.parse_into_scope(..., fresh_frame.locals_cells_stack_w, ...)`.
     parse_into_fresh_frame(
         &parsed,
+        pyre_object::gc_roots::shadow_stack_get(func_slot),
         pyre_object::gc_roots::shadow_stack_get(first_slot),
         &mut *frame,
-        &fnname,
         signature,
         &defaults_w,
         pyre_object::gc_roots::shadow_stack_get(kw_defs_slot),

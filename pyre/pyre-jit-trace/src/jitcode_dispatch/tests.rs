@@ -650,12 +650,12 @@ fn every_continuation_parent_carries_the_pending_result_placeholder() {
         crate::operator_continuation::OperatorTail::Len,
         crate::operator_continuation::OperatorTail::Truth,
         crate::operator_continuation::OperatorTail::Bool,
+        crate::operator_continuation::OperatorTail::FuncRun,
     ] {
-        let parent = operator_continuation_parent_frame(tail, None).expect("tail installs");
-        let expected = if tail.has_receiver() { 2 } else { 1 };
+        let parent = operator_continuation_parent_frame(tail, &[]).expect("tail installs");
         assert_eq!(
             parent.boxes.len(),
-            expected,
+            1 + tail.extra_refs(),
             "{tail:?}: resume-pc liveness names the parent snapshot's boxes",
         );
     }
@@ -6200,6 +6200,54 @@ fn abort_latch_does_not_rerun_object_new_after_dest_write() {
     );
 }
 
+/// The step of a residual CALL that returned `Continue` leaves the CALL behind
+/// (`pyjitpl.py` `make_result_of_lastop`), whichever route wrote dest: an abort
+/// at a later opcode resumes there. A dest whose value is unknown cannot be
+/// copied into an image, so that abort resumes at the CALL.
+#[test]
+fn finished_residual_step_is_a_resume_point_only_while_its_dest_is_unknown() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    let residual_byte = *insns_opname_to_byte()
+        .get("residual_call_r_r/iRd>r")
+        .expect("`residual_call_r_r/iRd>r` must be in the insns table");
+    let live = crate::state::op_live();
+    let code = [live, 0, 0, residual_byte, 0, 1, 0, 0, 0, 0, live, 0, 0];
+    let call_pc = 3;
+    let next_pc = decode_op_at(&code, call_pc)
+        .expect("the CALL decodes")
+        .next_pc;
+    assert_eq!(next_pc, 10);
+    let later_pc = 40;
+    let resume_after = |concrete: ConcreteValue, finished_at: usize| {
+        let mut tc = fresh_trace_ctx();
+        let dest = dummy_same_as_r_box(&mut tc);
+        with_hint_walk_context(
+            &mut tc,
+            &mut [dest],
+            &mut [concrete],
+            &mut [],
+            &mut [],
+            &mut [],
+            &[],
+            |wc| {
+                residual_call::note_residual_pc_advanced(wc, call_pc, next_pc);
+                residual_call::note_residual_call_finished(wc, &code, finished_at);
+                // The `-live-` after the CALL, then the opcode that aborts.
+                residual_call::clear_residual_pc_advanced(wc);
+                residual_call::clear_residual_pc_advanced(wc);
+                residual_call::abort_latch_resume_pc(wc, later_pc)
+            },
+        )
+    };
+    let known = ConcreteValue::Ref(pyre_object::w_none());
+    assert_eq!(resume_after(known, next_pc), later_pc);
+    let executed_null = ConcreteValue::Ref(pyre_object::PY_NULL);
+    assert_eq!(resume_after(executed_null, next_pc), later_pc);
+    assert_eq!(resume_after(ConcreteValue::Null, next_pc), call_pc);
+    // A step that went somewhere else did not finish the CALL.
+    assert_eq!(resume_after(known, later_pc), call_pc);
+}
+
 #[test]
 fn orgpc_liveness_banks_match_decoder_when_previous_insn_is_live() {
     let _test_gil = crate::TestGilGuard::acquire();
@@ -8124,8 +8172,9 @@ fn call_trace_callee_prologue_walk_does_not_leave_helper_as_call_result() {
 }
 
 /// A transparent helper whose return is not the CALL's result
-/// (`HelperReturn::CalleePrologue`, or a `'v'` boxed descent and every
-/// helper below it: `FbwWalkMode::call_entry_helper_chain`) is not latched
+/// (`HelperReturn::CalleePrologue`, or a `HelperResultUse::TakenBack`
+/// descent and every helper below it:
+/// `FbwWalkMode::call_entry_helper_chain`) is not latched
 /// as innermost: `blackhole.py convert_and_run_from_pyjitpl` would
 /// dest-write its return into the CALL. `blackhole_if_trace_too_long`
 /// (`pyjitpl.py`) uses the ordinary [`helper_too_long_decision`] table, so a
@@ -35741,6 +35790,94 @@ fn numbered_helper_after_residual_guard_numbers_complete_python_chain() {
     );
 }
 
+/// A guard inside `_match_signature` numbers three sections: the caller
+/// paused past the CALL, `OperatorTail::FuncRun` with the function, the scope
+/// array and the code, and the binder. The binder then returns into the level
+/// that runs the function, for a plain guard and for one that follows a
+/// residual call.
+#[test]
+fn a_binder_guard_numbers_the_funcrun_level_between_the_caller_and_the_binder() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    let _ = test_outer_resume_jitcode_index();
+    let python = install_python_resume_jitcode();
+    let binder = install_live_only_helper_jitcode();
+    let live_pc = 0;
+    let mut tc = fresh_trace_ctx();
+    let func = dummy_same_as_r_box(&mut tc);
+    let scope_array = dummy_same_as_r_box(&mut tc);
+    let code = dummy_same_as_r_box(&mut tc);
+    let extra = [func, scope_array, code];
+    let tail = crate::operator_continuation::OperatorTail::FuncRun;
+    let funcrun =
+        operator_continuation_parent_frame(tail, &extra).expect("the FuncRun level installs");
+    assert_eq!(funcrun.boxes[1..], extra);
+    let (tail_index, resume_pc) = (funcrun.jitcode_index, funcrun.resume_pc);
+    let parents = vec![numbered_helper_parent(python, live_pc), funcrun];
+    let session = std::cell::RefCell::new(WalkSession::default());
+    session.borrow_mut().framestack.push(InlineFrame::portal());
+    session
+        .borrow_mut()
+        .framestack
+        .push(numbered_helper_level(parents.clone()));
+    assert_eq!(session.borrow().helper_chain(), HelperChain::Numbered);
+
+    let regs_r = RegisterBank::default();
+    let regs_i = RegisterBank::default();
+    let regs_f = RegisterBank::default();
+    let mut wc = WalkContext {
+        frame_state: WalkFrameState::new(WalkFrameStateData::default()),
+        inline_callee_consts: None,
+        fbw_mode: FbwWalkMode {
+            inline_subwalk: true,
+            transparent_helper_subwalk: true,
+            transparent_helper_jitcode_index: Some(binder as usize),
+            ..test_fbw_mode()
+        },
+        session: &session,
+        registers_r: &regs_r,
+        registers_i: &regs_i,
+        registers_f: &regs_f,
+        concrete_registers_i: &mut [],
+        descr_refs: &[],
+        raw_descrs: RawDescrPool::Global,
+        is_authoritative_executor: true,
+        trace_ctx: &mut tc,
+        is_top_level: true,
+        sub_jitcode_lookup: &no_sub_jitcodes,
+        entry_py_pc: EntryPyPc::Py(0),
+        outer_resume_marker_jit_pc: None,
+        outer_jitcode_index: 0,
+        pending_guard_snapshot_error: None,
+        live_before_jit_pc: live_pc,
+        live_after_jit_pc: live_pc,
+    };
+    for after_residual_call in [false, true] {
+        let scope = GuardCaptureScope {
+            residual_call_catch_resume: after_residual_call,
+            ..GuardCaptureScope::default()
+        };
+        let NumberedHelperGuard::Frames(frames) = numbered_helper_guard_resume(
+            &mut wc,
+            live_pc,
+            after_residual_call,
+            &scope,
+            parents.clone(),
+        )
+        .expect("the binder guard captures") else {
+            panic!("a binder guard must not resume at the CALL");
+        };
+        let indexes: Vec<u32> = frames.iter().map(|frame| frame.jitcode_index).collect();
+        assert_eq!(indexes, [python, tail_index, binder]);
+        assert_eq!(frames[1].resume_pc, resume_pc);
+        assert_eq!(frames[1].boxes[1..], extra);
+        assert_eq!(
+            frames[1].result_slot,
+            CallResultSlot::At(0),
+            "the binder's return lands in the level, not in the CALL"
+        );
+    }
+}
+
 /// The admission probe omits only the not-yet-produced destination
 /// (`MIFrame.do_residual_call` / `make_result_of_lastop` in `pyjitpl.py`).
 /// Other post-call-live slots still reject a pre-call `OpRef::NONE`.
@@ -44740,6 +44877,7 @@ fn orthodox_helper_subwalk_keeps_setfield_vable_vsd_and_last_instr() {
         &snapshot_sym,
         &sub_body,
         nested_entry,
+        HelperResultUse::OpcodeResult,
         &[guard_src],
         &[ConcreteValue::Int(0)],
         &[],

@@ -7559,11 +7559,10 @@ fn through_links(graph: &FunctionGraph, var: &Variable) -> Variable {
     var
 }
 
-/// `w_list_getslice` copies `i64`, `f64`, byte string, text string and
-/// object items through `copy_unwrapped_range<T>(&[T], ..)`. Each call
-/// passes the word its own instance declares (`callparse.py`
-/// `getrinputs`): an address is annotated as an integer, a GcArray as the
-/// list of its items.
+/// `w_list_getslice` copies `i64`, `f64`, byte string and text string items
+/// through `copy_unwrapped_range<T>(&[T], ..)`. Each call passes the word its
+/// own instance declares (`callparse.py` `getrinputs`): the address of the
+/// items, annotated as an integer. Object items do not take this path.
 #[test]
 fn w_list_getslice_passes_each_instance_its_declared_slice() {
     use crate::front::mir::value_type_bank;
@@ -7591,7 +7590,6 @@ fn w_list_getslice_passes_each_instance_its_declared_slice() {
         .graph();
     let ops = window_graph_ops(graph);
     let mut lowered = 0;
-    let mut address = 0;
     for op in &ops {
         let OpKind::Call {
             target: CallTarget::FunctionPath { segments, .. },
@@ -7625,21 +7623,16 @@ fn w_list_getslice_passes_each_instance_its_declared_slice() {
             Some(&bookkeeper),
         )
         .unwrap_or_else(|error| panic!("{leaf} formals: {error:?}"));
-        let is_address = value_type_bank(&passed) == value_type_bank(&ValueType::Unsigned);
-        address += usize::from(is_address);
         assert!(
-            match &cells[0] {
-                crate::annotator::model::SomeValue::Integer(_) => is_address,
-                crate::annotator::model::SomeValue::List(_) => !is_address,
-                _ => false,
-            },
+            matches!(&cells[0], crate::annotator::model::SomeValue::Integer(_))
+                && value_type_bank(&passed) == value_type_bank(&ValueType::Unsigned),
             "{leaf} declares {:?} and receives {passed:?}",
             cells[0]
         );
     }
     assert!(
-        address > 0 && lowered > address,
-        "an address instance and a list instance lower, got {address} of {lowered}; graph={}",
+        lowered > 1,
+        "more than one instance lowers, got {lowered}; graph={}",
         graph.dump()
     );
 }

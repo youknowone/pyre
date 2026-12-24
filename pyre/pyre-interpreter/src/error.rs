@@ -1424,6 +1424,10 @@ impl PyError {
         unsafe { (*self.raw()).context_recorded = context_recorded };
     }
 
+    pub fn set_arg_err(&mut self, arg_err: ArgErrClass) {
+        unsafe { (*self.raw()).arg_err = arg_err };
+    }
+
     pub fn set_reraise_lasti(&mut self, reraise_lasti: i32) {
         unsafe { (*self.raw()).reraise_lasti = reraise_lasti };
     }

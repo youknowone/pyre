@@ -14965,8 +14965,10 @@ mod tests {
         }
     }
 
-    /// Generated adapters project Option/Vec/Wtf8Buf results onto the
-    /// calldescr word. Compare published addresses with a direct Rust call.
+    /// Generated adapters project Option/Wtf8Buf results onto the calldescr
+    /// word. Compare published addresses with a direct Rust call. An owned
+    /// `Vec` result has no such word: the graph carries the address of the
+    /// native header, so its producers are not published.
     #[test]
     fn generated_aggregate_result_adapters_round_trip() {
         crate::typedef::init_typeobjects();
