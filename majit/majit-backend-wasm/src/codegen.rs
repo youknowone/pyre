@@ -3353,7 +3353,12 @@ fn emit_frame_wb_slow_path(sink: &mut PeepSink<'_, '_>, wb: FrameWriteBarrier) {
 /// appended region's body. Those reads are not successors of the owner's
 /// collect points — the guard-fail branch is the region's only predecessor
 /// — so they must not keep a Ref home live across the owner
-/// (`regalloc.py` `Lifetime.last_usage` on the reachable path).
+/// (`regalloc.py` `Lifetime.last_usage` on the reachable path). Such a value
+/// is still read, so its interval ends where it is defined rather than being
+/// absent.
+///
+/// The walk is backwards (`compute_vars_longevity`), so the first use noted is
+/// the last one.
 fn note_home_use(
     last_use: &mut [i32],
     def_pos: &[i32],
@@ -3368,10 +3373,11 @@ fn note_home_use(
     {
         let region_def = region.ops_start as i32 - 1;
         if def_pos[raw] < region_def && !region.inputarg_ids.contains(&(raw as u32)) {
+            last_use[raw] = last_use[raw].max(def_pos[raw]);
             return;
         }
     }
-    last_use[raw] = at;
+    last_use[raw] = last_use[raw].max(at);
 }
 
 /// Per-value def / last-use op positions over the trace, used to filter the
@@ -3414,38 +3420,46 @@ impl HomeLiveness {
             def_pos[ia.index as usize] = -1;
         }
         for (i, op) in ops.iter().enumerate() {
-            if let Some(id) = result_value_raw(op)
-                && (id as usize) < n
-            {
+            if let Some(id) = result_value_raw(op) {
                 let d = &mut def_pos[id as usize];
                 *d = (*d).min(i as i32);
             }
+            if op.opcode != OpCode::Label {
+                continue;
+            }
+            // A LABEL arg is a phi def (`consider_label`). A
+            // producerless RefOp is a residual virtualizable slot,
+            // not a phi: dating it here would hide the unwritten
+            // local from the post-collection reload.
             for a in op.getarglist().iter() {
                 let a = a.to_opref();
-                let Some(id) = value_box_raw(a) else {
-                    continue;
-                };
-                if (id as usize) >= n {
+                if matches!(a, OpRef::RefOp(_)) {
                     continue;
                 }
-                note_home_use(&mut last_use, &def_pos, regions, id as usize, i as i32);
-                // A LABEL arg is a phi def (`consider_label`). A
-                // producerless RefOp is a residual virtualizable slot,
-                // not a phi: dating it here would hide the unwritten
-                // local from the post-collection reload.
-                if op.opcode == OpCode::Label && !matches!(a, OpRef::RefOp(_)) {
-                    let d = &mut def_pos[id as usize];
+                if let Some(d) = value_box_raw(a).and_then(|id| def_pos.get_mut(id as usize)) {
                     *d = (*d).min(i as i32);
                 }
             }
+        }
+        for (i, op) in ops.iter().enumerate().rev() {
+            // `compute_vars_longevity`: "result not used, operation has no
+            // side-effect, it can be removed". Its arguments are not uses.
+            if Self::is_unused(&last_use, op) {
+                continue;
+            }
+            let mut note = |a: OpRef| {
+                if let Some(id) = value_box_raw(a)
+                    && (id as usize) < n
+                {
+                    note_home_use(&mut last_use, &def_pos, regions, id as usize, i as i32);
+                }
+            };
+            for a in op.getarglist().iter() {
+                note(a.to_opref());
+            }
             if let Some(fa) = op.getfailargs() {
                 for a in fa.iter() {
-                    let Some(id) = value_box_raw(a.to_opref()) else {
-                        continue;
-                    };
-                    if (id as usize) < n {
-                        note_home_use(&mut last_use, &def_pos, regions, id as usize, i as i32);
-                    }
+                    note(a.to_opref());
                 }
             }
         }
@@ -3489,6 +3503,17 @@ impl HomeLiveness {
             }
         }
         Self { def_pos, last_use }
+    }
+
+    fn is_unused(last_use: &[i32], op: &Op) -> bool {
+        op.opcode.has_no_side_effect()
+            && result_value_raw(op).is_some_and(|id| last_use[id as usize] < 0)
+    }
+
+    /// `walk_operations`: `rop.has_no_side_effect(op.opnum) and op not in
+    /// self.longevity`.
+    fn is_dead(&self, op: &Op) -> bool {
+        Self::is_unused(&self.last_use, op)
     }
 
     /// Value `raw` is defined before op `at` and read after it — i.e. its
@@ -5634,44 +5659,6 @@ pub fn ops_with_arg_keepalive(rewritten: Vec<OpRc>) -> (Vec<Op>, Vec<OpRc>) {
     let mut keep = arg_producers(&ops);
     keep.extend(rewritten);
     (ops, keep)
-}
-
-/// x86/regalloc.py `walk_operations` skips an operation whose
-/// `has_no_side_effect` holds and whose result `compute_vars_longevity` left
-/// out of the longevity. As there, the walk runs backwards and a skipped
-/// operation's own arguments do not count as reads, so a chain that only fed
-/// it goes too.
-pub(crate) fn retain_read_ops(ops: &mut Vec<Op>) {
-    let mut read = Vec::new();
-    let mut kept = vec![true; ops.len()];
-    for (op, kept) in ops.iter().zip(&mut kept).rev() {
-        if op.opcode.has_no_side_effect()
-            && result_value_raw(op)
-                .is_some_and(|id| !read.get(id as usize).copied().unwrap_or(false))
-        {
-            *kept = false;
-            continue;
-        }
-        let mut note = |arg: OpRef| {
-            if let Some(id) = value_box_raw(arg) {
-                let id = id as usize;
-                if id >= read.len() {
-                    read.resize(id + 1, false);
-                }
-                read[id] = true;
-            }
-        };
-        for arg in op.getarglist().iter() {
-            note(arg.to_opref());
-        }
-        if let Some(fail_args) = op.getfailargs() {
-            for arg in fail_args.iter() {
-                note(arg.to_opref());
-            }
-        }
-    }
-    let mut kept = kept.into_iter();
-    ops.retain(|_| kept.next().expect("one flag per op"));
 }
 
 impl ModuleBuildInputs {
@@ -8085,6 +8072,10 @@ fn build_function(
         // `labels_passed` or opens the `loop`, and a guard is neither.
         if fused_guard_at == Some(op_idx) {
             fused_guard_at = None;
+            continue;
+        }
+        // x86/regalloc.py `walk_operations`.
+        if liveness.is_dead(op) {
             continue;
         }
         if let Some(kind) = cond_kind_of(op.opcode) {
@@ -15393,8 +15384,18 @@ mod tests {
         eq
     }
 
+    /// FINISH reading `ids`, so the operations that produce them are not dead.
+    fn finish_reading(ids: &[u32], arena: &CompileArena) -> Op {
+        use majit_ir::forwarding::bound_operand_from_opref;
+        let args: Vec<_> = ids
+            .iter()
+            .map(|&id| bound_operand_from_opref(OpRef::int_op(id), arena))
+            .collect();
+        Op::new(OpCode::Finish, &args)
+    }
+
     #[test]
-    fn an_unread_op_without_side_effects_is_not_emitted() {
+    fn an_unread_op_without_side_effects_is_dead() {
         let _cpu = cpu();
         use majit_ir::forwarding::bound_operand_from_opref;
         let arena = CompileArena::new();
@@ -15418,24 +15419,49 @@ mod tests {
             guard,
             ref_new(13),
         ];
-        // A call keeps its place even when nothing reads its result.
+        // A call stays even when nothing reads its result.
         let call = Op::new(OpCode::CallI, &[]);
         call.pos().set(OpRef::int_op(22));
         ops.push(call);
-        retain_read_ops(&mut ops);
-        let kept: Vec<(OpCode, OpRef)> = ops.iter().map(|op| (op.opcode, op.pos().get())).collect();
+        let liveness = HomeLiveness::collect_with_regions(&[], &ops, &[]);
+        let kept: Vec<OpRef> = ops
+            .iter()
+            .filter(|op| !liveness.is_dead(op))
+            .map(|op| op.pos().get())
+            .collect();
         assert_eq!(
-            kept.iter().map(|(opcode, _)| *opcode).collect::<Vec<_>>(),
+            kept,
             [
-                OpCode::ForceToken,
-                OpCode::ForceToken,
-                OpCode::PtrEq,
-                OpCode::GuardTrue,
-                OpCode::CallI,
+                OpRef::ref_op(11),
+                OpRef::ref_op(12),
+                OpRef::int_op(21),
+                ops[5].pos().get(),
+                OpRef::int_op(22),
             ]
         );
-        assert_eq!(kept[0].1, OpRef::ref_op(11));
-        assert_eq!(kept[1].1, OpRef::ref_op(12));
+    }
+
+    #[test]
+    fn an_owner_op_read_only_in_an_appended_region_is_not_dead() {
+        let _cpu = cpu();
+        let arena = CompileArena::new();
+        let ops = vec![
+            ref_new(10),
+            ref_new(11),
+            Op::new(OpCode::Finish, &[]),
+            ptr_eq(10, 10, 20, &arena),
+            finish_reading(&[20], &arena),
+        ];
+        let region = InlinedRegionSpan {
+            ops_start: 3,
+            param_dispatch: false,
+            inputarg_ids: Vec::new(),
+        };
+        let liveness = HomeLiveness::collect_with_regions(&[], &ops, &[region]);
+        assert!(!liveness.is_dead(&ops[0]));
+        assert!(liveness.is_dead(&ops[1]));
+        // The region's read does not carry r10 across the owner's own ops.
+        assert!(!liveness.live_across(10, 1));
     }
 
     #[test]
@@ -15451,6 +15477,7 @@ mod tests {
             ref_new(20),
             ref_new(101),
             ptr_eq(20, 20, 21, &arena),
+            finish_reading(&[11, 21], &arena),
         ];
         assert_eq!(count_ref_homes(&[], &ops), 1);
         let homes = RefHomes::collect(&[], &ops, true, &[], &[]);
@@ -15468,6 +15495,7 @@ mod tests {
             ref_new(20),
             ref_new(100),
             ptr_eq(10, 20, 11, &arena),
+            finish_reading(&[11], &arena),
         ];
         assert_eq!(count_ref_homes(&[], &ops), 2);
         let homes = RefHomes::collect(&[], &ops, true, &[], &[]);
@@ -15493,6 +15521,7 @@ mod tests {
             ref_new(20),
             ref_new(100),
             ptr_eq(20, 20, 21, &arena),
+            finish_reading(&[21], &arena),
         ];
         let homes = RefHomes::collect(&[], &ops, true, &[], &[]);
         assert_eq!(
@@ -15520,6 +15549,7 @@ mod tests {
             ref_new(20),
             ref_new(100),
             ptr_eq(20, 20, 21, &arena),
+            finish_reading(&[21], &arena),
         ];
         let homes = RefHomes::collect(&[], &ops, true, &[], &[]);
         let h_fail = homes
@@ -15553,6 +15583,7 @@ mod tests {
             ref_new(20),
             ref_new(100),
             ptr_eq(20, 20, 21, &arena),
+            finish_reading(&[21], &arena),
         ];
         let homes = RefHomes::collect(&[], &ops, true, &[], &[]);
         assert_eq!(

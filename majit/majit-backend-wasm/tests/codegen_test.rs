@@ -14319,9 +14319,14 @@ fn unlowered_virtual_refs_and_errno_calls_decline() {
             },
             &arena,
         );
+        let finish = if opcode == OpCode::VirtualRefFinish {
+            Op::new(OpCode::Finish, &[])
+        } else {
+            Op::new(OpCode::Finish, &[rb(OpRef::ref_op(1))])
+        };
         let inputs = inline_region_inputs(
             &[InputArg::from_type_rc(Type::Ref, 0)],
-            vec![op, Op::new(OpCode::Finish, &[])],
+            vec![op, finish],
             vec![],
             std::rc::Rc::clone(&arena),
         );
@@ -15826,7 +15831,8 @@ fn newstr_without_a_descr_injects_the_builtin_layout() {
         &arena,
     );
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
-    let frontend = vec![newstr, finish_int_arg0(&arena)];
+    let finish = make_op(OpCode::Finish, &[OpRef::ref_op(1)], OpRef::NONE, &arena);
+    let frontend = vec![newstr, finish];
     let (rewritten, _keep, _rewrite_arena) = rewrite_frontend_ops(&inputargs, frontend.clone());
     assert!(
         rewritten.iter().all(|op| op.opcode != OpCode::Newstr),
@@ -16092,7 +16098,7 @@ fn call_malloc_nursery_and_ptr_increment_share_one_bump() {
         vec![
             call_malloc_nursery(1, 72, &arena),
             incr,
-            finish_int_arg0(&arena),
+            make_op(OpCode::Finish, &[OpRef::ref_op(2)], OpRef::NONE, &arena),
         ],
         53,
     );
@@ -16487,7 +16493,7 @@ fn collecting_call_stores_live_ref_home_before_the_call() {
         EffectInfo::default(),
     ));
     let finish = Op::new(OpCode::Finish, &[rb(OpRef::input_arg_ref(0))]);
-    finish.setfailargs(smallvec![rb(OpRef::input_arg_ref(0))]);
+    finish.setfailargs(smallvec![rb(OpRef::input_arg_ref(0)), rb(OpRef::int_op(2))]);
     let inputargs = [
         InputArg::from_type_rc(Type::Ref, 0),
         InputArg::from_type_rc(Type::Int, 1),
