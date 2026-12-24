@@ -10880,19 +10880,61 @@ fn build_function(
                     )
                 })?;
 
-                emit_resolve(&mut sink, value_types, op.arg(0).to_opref());
-                sink.i32_wrap_i64();
-                emit_resolve(&mut sink, value_types, op.arg(1).to_opref());
-                sink.i32_wrap_i64();
-                emit_scale_index(&mut sink, scale_start);
-                sink.i32_add();
-                sink.i32_const(ad.base_size() as i32);
-                sink.i32_add();
-                sink.i32_const(0);
-                emit_resolve(&mut sink, value_types, op.arg(2).to_opref());
-                sink.i32_wrap_i64();
-                emit_scale_index(&mut sink, scale_size);
-                sink.memory_fill(0);
+                // x86/regalloc.py `consider_zero_array`: a constant length of
+                // at most `16 * 8` bytes is stores, the rest is `memset()`.
+                // `memory.fill` is that call here: the engine leaves the
+                // guest for it whatever the length is.
+                let constbytes = const_operand_value(op.arg(2).to_opref())
+                    .and_then(|length| u64::try_from(length).ok())
+                    .and_then(|length| length.checked_mul(scale_size))
+                    .filter(|bytes| *bytes <= 16 * 8);
+                if let Some(nbytes) = constbytes {
+                    // x86/assembler.py `genop_discard_zero_array`.
+                    let mut i = 0;
+                    while i < nbytes {
+                        let offset = emit_scaled_index_addr(
+                            &mut sink,
+                            value_types,
+                            op.arg(0).to_opref(),
+                            op.arg(1).to_opref(),
+                            scale_start,
+                            ad.base_size() as u64 + i,
+                        );
+                        sink.i64_const(0);
+                        i += match nbytes - i {
+                            8.. => {
+                                sink.i64_store(mem64(offset));
+                                8
+                            }
+                            4.. => {
+                                sink.i64_store32(mem32(offset));
+                                4
+                            }
+                            2.. => {
+                                sink.i64_store16(memarg(offset, 1));
+                                2
+                            }
+                            _ => {
+                                sink.i64_store8(memarg(offset, 0));
+                                1
+                            }
+                        };
+                    }
+                } else {
+                    emit_resolve(&mut sink, value_types, op.arg(0).to_opref());
+                    sink.i32_wrap_i64();
+                    emit_resolve(&mut sink, value_types, op.arg(1).to_opref());
+                    sink.i32_wrap_i64();
+                    emit_scale_index(&mut sink, scale_start);
+                    sink.i32_add();
+                    sink.i32_const(ad.base_size() as i32);
+                    sink.i32_add();
+                    sink.i32_const(0);
+                    emit_resolve(&mut sink, value_types, op.arg(2).to_opref());
+                    sink.i32_wrap_i64();
+                    emit_scale_index(&mut sink, scale_size);
+                    sink.memory_fill(0);
+                }
             }
             OpCode::LoadFromGcTable => {
                 // `assembler.py` `genop_load_from_gc_table`: the arg is a
