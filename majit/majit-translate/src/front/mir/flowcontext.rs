@@ -1345,7 +1345,10 @@ pub(in crate::front::mir) fn pygraph_initial_block(
         }
         let len_slot = len_shadow[i];
         let (ty, class_root) = match len_slot {
-            Some(_) if tyref_is_u8_window(&local.ty, llbc) => {
+            Some(_)
+                if tyref_is_u8_window(&local.ty, llbc)
+                    || tyref_is_shared_ref_to_u8_window(&local.ty, llbc) =>
+            {
                 // Window data word is CCHARP (`rffi.py` `CCHARP`). The
                 // register bank stays Unsigned so `getcalldescr` sees
                 // Int-kind; `class_root` lets `derive_subject_inputcells`
@@ -2496,7 +2499,8 @@ impl<'a> Lowering<'a> {
             let (ty, class_root) = match len_slot {
                 Some(_)
                     if tyref_is_u8_window(&local.ty, llbc)
-                        || tyref_is_mut_u8_slice(&local.ty, llbc) =>
+                        || tyref_is_mut_u8_slice(&local.ty, llbc)
+                        || tyref_is_shared_ref_to_u8_window(&local.ty, llbc) =>
                 {
                     // Window data word is CCHARP (`rffi.py` `CCHARP`). The
                     // register bank stays Unsigned so `getcalldescr` sees
