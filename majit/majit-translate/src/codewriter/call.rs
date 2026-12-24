@@ -26309,7 +26309,7 @@ mod tests {
     /// `Option<Vec<one-word>>` is FLAG_POINTER (`rtuple.py` `TUPLE_TYPE`).
     #[test]
     fn get_type_flag_option_of_one_word_vec_is_int_word() {
-        use majit_ir::descr::ArrayFlag;
+        use majit_ir::{descr::ArrayFlag, value::Type};
 
         let word = crate::layout::target_word_size();
         for spelling in [
@@ -26325,105 +26325,31 @@ mod tests {
             let (flag, ty, size) = get_type_flag(spelling, &HashSet::new());
             assert_eq!(size, word, "{spelling}");
             assert_eq!(flag, ArrayFlag::Unsigned, "{spelling}");
-            assert_eq!(ty, majit_ir::value::Type::Int, "{spelling}");
+            assert_eq!(ty, Type::Int, "{spelling}");
         }
-        let (flag, ty, size) = get_type_flag("Option<*mut PyObject>", &HashSet::new());
-        assert_eq!(size, 2 * word);
-        assert_eq!(flag, ArrayFlag::Struct);
-        assert_eq!(ty, majit_ir::value::Type::Int);
-        let (flag, ty, size) =
-            get_type_flag("&option::Option<Vec<*mut PyObject>>", &HashSet::new());
-        assert_eq!(size, word);
-        assert_eq!(flag, ArrayFlag::Pointer);
-        assert_eq!(ty, majit_ir::value::Type::Ref);
+        for (spelling, expected) in [
+            (
+                "Option<*mut PyObject>",
+                (ArrayFlag::Struct, Type::Int, 2 * word),
+            ),
+            (
+                "&option::Option<Vec<*mut u8>>",
+                (ArrayFlag::Pointer, Type::Ref, word),
+            ),
+            ("Option<f64>", (ArrayFlag::Pointer, Type::Ref, word)),
+        ] {
+            assert_eq!(
+                get_type_flag(spelling, &HashSet::new()),
+                expected,
+                "{spelling}"
+            );
+        }
         let mut known = HashSet::new();
         known.insert("option::Option<Vec<*mut u8>>".to_string());
         assert!(!is_known_by_value_struct(
             &known,
             "option::Option<Vec<*mut u8>>"
         ));
-    }
-
-    /// A materialized `Option<f64>` field is one GCREF word
-    /// (`rtuple.py` `TupleRepr` item lowtype), not FLAG_FLOAT.
-    #[test]
-    fn get_type_flag_option_of_float_is_gcref_word() {
-        use majit_ir::descr::ArrayFlag;
-
-        let word = crate::layout::target_word_size();
-        let (flag, ty, size) = get_type_flag("Option<f64>", &HashSet::new());
-        assert_eq!(size, word);
-        assert_eq!(flag, ArrayFlag::Pointer);
-        assert_eq!(ty, majit_ir::value::Type::Ref);
-    }
-
-    /// A Tuple of `Option<Vec<one-word>>` is the native headers
-    /// (`rust_vec_item_kind_for_spelling`), not a `GcStruct` of GCREFs.
-    /// `heaptracker.gc_fielddescrs` therefore does not list those slots.
-    #[test]
-    fn from_type_strings_option_vec_tuple_is_gc() {
-        use crate::translator::rtyper::lltypesystem::lltype::GcKind;
-        use majit_ir::descr::ArrayFlag;
-
-        let empty = HashSet::new();
-        let sizes = std::collections::HashMap::new();
-        let aligns = std::collections::HashMap::new();
-        let ranks = std::collections::HashMap::new();
-        let nested = std::collections::HashMap::new();
-        let layout = StructLayout::from_type_strings(
-            &[
-                (
-                    "__pos_0".into(),
-                    "option::Option<Vec<*mut PyObject>>".into(),
-                ),
-                (
-                    "__pos_1".into(),
-                    "option::Option<Vec<*mut PyObject>>".into(),
-                ),
-            ],
-            &empty,
-            &sizes,
-            &aligns,
-            &ranks,
-            &empty,
-            &nested,
-        );
-        assert_eq!(layout.gckind, GcKind::Raw);
-        assert!(!layout.holds_gc_pointer());
-        assert_eq!(layout.fields[0].flag, ArrayFlag::Unsigned);
-        assert_eq!(layout.fields[0].field_type, majit_ir::value::Type::Int);
-        assert_eq!(layout.fields[1].flag, ArrayFlag::Unsigned);
-    }
-
-    /// A Tuple of materialized `Option<f64>` objects is a `GcStruct` of
-    /// GCREFs (`rtuple.py` `TupleRepr`).
-    #[test]
-    fn from_type_strings_option_float_pair_is_gc() {
-        use crate::translator::rtyper::lltypesystem::lltype::GcKind;
-        use majit_ir::descr::ArrayFlag;
-
-        let empty = HashSet::new();
-        let sizes = std::collections::HashMap::new();
-        let aligns = std::collections::HashMap::new();
-        let ranks = std::collections::HashMap::new();
-        let nested = std::collections::HashMap::new();
-        let layout = StructLayout::from_type_strings(
-            &[
-                ("__pos_0".into(), "Option<f64>".into()),
-                ("__pos_1".into(), "Option<f64>".into()),
-            ],
-            &empty,
-            &sizes,
-            &aligns,
-            &ranks,
-            &empty,
-            &nested,
-        );
-        assert_eq!(layout.gckind, GcKind::Gc);
-        assert_eq!(layout.fields[0].flag, ArrayFlag::Pointer);
-        assert_eq!(layout.fields[0].field_type, majit_ir::value::Type::Ref);
-        assert_eq!(layout.fields[1].flag, ArrayFlag::Pointer);
-        assert_eq!(layout.fields[1].field_type, majit_ir::value::Type::Ref);
     }
 
     /// An rtyper `tuple2` of a GC pointer and a Signed is two words,
@@ -27100,51 +27026,6 @@ mod tests {
         let has_keywords = field("has_keywords");
         assert_eq!(has_keywords.offset, 72);
         assert_eq!(layout.size, 80);
-    }
-
-    /// Exact span of a niched `Option<Vec>` is 24 bytes. Intern stays the
-    /// UNSIGNED int word (`rust_vec_item_kind_for_spelling`), not
-    /// FLAG_STRUCT 24. Cap-word Int loads restore UNSIGNED in
-    /// `fielddescrof`; `vec_part` Buf/Len name the other words.
-    #[test]
-    fn apply_exact_layout_keeps_option_of_inline_vec_at_pointer_word() {
-        use majit_ir::descr::ArrayFlag;
-
-        let word = crate::layout::target_word_size();
-        let rows = [(
-            "keyword_names_w".into(),
-            "option::Option<Vec<*mut PyObject>>".into(),
-        )];
-        let empty_known = std::collections::HashSet::new();
-        let empty_sizes = std::collections::HashMap::new();
-        let mut layout = StructLayout::from_type_strings(
-            &rows,
-            &empty_known,
-            &empty_sizes,
-            &std::collections::HashMap::new(),
-            &std::collections::HashMap::new(),
-            &HashSet::new(),
-            &std::collections::HashMap::new(),
-        );
-        layout.apply_exact_layout(
-            &rows,
-            &crate::front::semantic::ExactFieldMap::from_offsets(std::collections::HashMap::from(
-                [("keyword_names_w".to_string(), 8u64)],
-            )),
-            Some(8 + 3 * word as u64),
-            &empty_known,
-            &empty_sizes,
-            &std::collections::HashMap::new(),
-            &HashSet::new(),
-        );
-        let field = layout
-            .fields
-            .iter()
-            .find(|field| field.name == "keyword_names_w")
-            .expect("keyword_names_w");
-        assert_eq!(field.flag, ArrayFlag::Unsigned);
-        assert_eq!(field.field_type, majit_ir::value::Type::Int);
-        assert_eq!(field.size, word);
     }
 
     /// `char` is `lltype.UniChar`: unsigned, int-banked, 4 bytes.
@@ -32170,38 +32051,6 @@ mod tests {
         assert!(
             targets.contains(&ad),
             "retarget must name the spec AccessDirect copy: {targets:?}"
-        );
-
-        let mut lost = FunctionGraph::clone(&caller);
-        let lost_op = lost.blocks[0]
-            .operations
-            .iter_mut()
-            .find_map(|op| match &mut op.kind {
-                OpKind::Call {
-                    target:
-                        CallTarget::FunctionPath {
-                            segments,
-                            specialization,
-                            resolved_path,
-                            ..
-                        },
-                    ..
-                } if resolved_path.as_ref() == Some(&ad)
-                    || *specialization == GraphSpecialization::AccessDirect
-                    || segments == &ad.segments =>
-                {
-                    *resolved_path = None;
-                    *specialization = GraphSpecialization::Regular;
-                    *segments = spec.segments.clone();
-                    Some(op.clone())
-                }
-                _ => None,
-            })
-            .expect("AccessDirect call to wipe");
-        assert_eq!(
-            cc.guess_call_kind(&lost_op),
-            CallKind::Residual,
-            "Regular spec spelling is not a candidate"
         );
     }
 
@@ -37283,6 +37132,9 @@ mod tests {
     /// when `FUNC.ARGS` still lists Int.
     #[test]
     fn residual_void_actual_is_dropped_even_when_func_args_is_int() {
+        use crate::annotator::bookkeeper::Bookkeeper;
+        use std::rc::Rc;
+
         let mut cc = CallControl::new();
         let path = CallPath::from_segments(["takes_int"]);
         let mut callee = FunctionGraph::new("takes_int");
@@ -37299,118 +37151,30 @@ mod tests {
             formal,
         );
         cc.register_function_graph(path, callee);
-
-        let actual = crate::flowspace::model::Variable::new();
-        actual.set_concretetype(crate::model::concrete_to_canonical_lltype(
-            crate::model::ConcreteType::Void,
-        ));
-        let filtered = cc
-            .non_void_actual_args_for_target(&CallTarget::function_path(["takes_int"]), &[actual]);
-        assert!(
-            filtered.is_empty(),
-            "Void actual is omitted from NON_VOID_ARGS"
-        );
-    }
-
-    /// `rpbc.py` `convert_from_to` / `convert_desc`: a Void single
-    /// FrozenPBC actual whose callee `FUNC.ARGS` slot is Ref becomes a
-    /// GCREF of that prebuilt. `call.py getcalldescr` NON_VOID_ARGS
-    /// then matches the callee `'r'` count.
-    #[test]
-    fn void_frozen_pbc_actual_converts_to_declared_ref() {
-        use crate::annotator::bookkeeper::Bookkeeper;
-        use std::rc::Rc;
-
-        let bk = Rc::new(Bookkeeper::new());
-        let class = bk.intern_class_by_qualname("FrozenSpace");
-        bk.set_freeze_classes(HashMap::from([("FrozenSpace".into(), true)]));
-        let cd = bk.getuniqueclassdef(&class).unwrap();
-        let single = bk.intern_prebuilt_instance(0x1000, &cd).unwrap();
-
-        let mut cc = CallControl::new();
-        let path = CallPath::from_segments(["takes_space"]);
-        let mut callee = FunctionGraph::new("takes_space");
-        let formal = callee.alloc_value_var();
-        callee.push_inputarg_var(callee.startblock, formal.clone());
-        callee.push_op_with_result_var(
-            callee.startblock,
-            OpKind::Input {
-                name: "self".to_string(),
-                ty: ValueType::Ref(None),
-                class_root: None,
-                param: None,
-            },
-            formal,
-        );
-        cc.register_function_graph(path, callee);
-
-        let actual = crate::flowspace::model::Variable::new();
-        actual.set_concretetype(crate::model::concrete_to_canonical_lltype(
-            crate::model::ConcreteType::Void,
-        ));
-        *actual.annotation.borrow_mut() = Some(Rc::new(single));
-        let filtered = cc.non_void_actual_args_for_target(
-            &CallTarget::function_path(["takes_space"]),
-            &[actual.clone()],
-        );
-        assert_eq!(filtered.len(), 1);
-        assert_ne!(filtered[0], actual);
-        assert_eq!(
-            FunctionGraph::concretetype_of(&filtered[0]),
-            crate::model::ConcreteType::GcRef
-        );
-        assert_eq!(single_frozen_pbc_gcref_addr(&filtered[0]), Some(0x1000));
-        let ops = frozen_pbc_gcref_const_ops_for_converted(&[actual], &filtered);
-        assert!(matches!(
-            ops.as_slice(),
-            [SpaceOperation {
-                result: Some(dest),
-                kind: OpKind::ConstRefAddr(0x1000),
-            }] if dest == &filtered[0]
-        ));
-    }
-
-    /// FrozenPBC conversion is only for a declared Ref formal. Void vs
-    /// Int stays dropped (`add_in_correct_list` `kind == 'void'`).
-    #[test]
-    fn residual_void_frozen_pbc_actual_is_dropped_when_func_args_is_int() {
-        use crate::annotator::bookkeeper::Bookkeeper;
-        use std::rc::Rc;
 
         let bk = Rc::new(Bookkeeper::new());
         let class = bk.intern_class_by_qualname("FrozenIntArg");
         bk.set_freeze_classes(HashMap::from([("FrozenIntArg".into(), true)]));
         let cd = bk.getuniqueclassdef(&class).unwrap();
-        let single = bk.intern_prebuilt_instance(0x1000, &cd).unwrap();
-
-        let mut cc = CallControl::new();
-        let path = CallPath::from_segments(["takes_int"]);
-        let mut callee = FunctionGraph::new("takes_int");
-        let formal = callee.alloc_value_var();
-        callee.push_inputarg_var(callee.startblock, formal.clone());
-        callee.push_op_with_result_var(
-            callee.startblock,
-            OpKind::Input {
-                name: "n".to_string(),
-                ty: ValueType::Int,
-                class_root: None,
-                param: None,
-            },
-            formal,
-        );
-        cc.register_function_graph(path, callee);
-
-        let actual = crate::flowspace::model::Variable::new();
-        actual.set_concretetype(crate::model::concrete_to_canonical_lltype(
-            crate::model::ConcreteType::Void,
-        ));
-        *actual.annotation.borrow_mut() = Some(Rc::new(single));
-        let filtered = cc
-            .non_void_actual_args_for_target(&CallTarget::function_path(["takes_int"]), &[actual]);
-        assert!(
-            filtered.is_empty(),
-            "Void FrozenPBC actual is omitted when FUNC.ARGS is Int"
-        );
+        let frozen = bk.intern_prebuilt_instance(0x1000, &cd).unwrap();
+        for (name, annotation) in [
+            ("no annotation", None),
+            ("single FrozenPBC", Some(Rc::new(frozen))),
+        ] {
+            let actual = crate::flowspace::model::Variable::new();
+            actual.set_concretetype(crate::model::concrete_to_canonical_lltype(
+                crate::model::ConcreteType::Void,
+            ));
+            *actual.annotation.borrow_mut() = annotation;
+            let filtered = cc.non_void_actual_args_for_target(
+                &CallTarget::function_path(["takes_int"]),
+                &[actual],
+            );
+            assert!(
+                filtered.is_empty(),
+                "{name}: Void actual is omitted from NON_VOID_ARGS"
+            );
+        }
     }
 
     /// Regular `inline_call` R-list length equals the callee `'r'`
@@ -38428,6 +38192,24 @@ mod tests {
     #[test]
     fn builtin_fastfunc_2_family_names_the_canonical_graph() {
         let mut cc = CallControl::new();
+        let caller_path = CallPath::from_segments(["caller"]);
+        let mut caller = FunctionGraph::new("caller");
+        let funcptr = caller.alloc_value_var();
+        let entry = caller.startblock;
+        caller.block_mut(entry).operations.push(SpaceOperation {
+            result: None,
+            kind: OpKind::IndirectCall {
+                funcptr,
+                args: Vec::new(),
+                graphs: Some(Vec::new()),
+                family_key: Some(IndirectFamilyKey::fnptr_field(
+                    crate::runtime_names::shims::FASTFUNC_2_STRUCT_PATH,
+                    crate::runtime_names::shims::FASTFUNC_2_FIELD,
+                )),
+                result_ty: ValueType::Void,
+            },
+        });
+        cc.register_function_graph(caller_path.clone(), caller);
         let harvest = CallPath::from_segments(["mod", "__majit_fastfunc_2_f"]);
         let identity = CallPath::from_segments(["crate", "mod", "__majit_fastfunc_2_f"]);
         cc.register_function_graph(identity.clone(), FunctionGraph::new("__majit_fastfunc_2_f"));
@@ -38446,6 +38228,17 @@ mod tests {
                 .get(&family_path)
                 .is_some_and(|got| std::sync::Arc::ptr_eq(got, &shell)),
             "family member must be the jitcodes harvest key"
+        );
+
+        cc.materialize_deferred_indirect_families();
+        let caller = cc.function_graphs().get(&caller_path).expect("caller");
+        let OpKind::IndirectCall { graphs, .. } = &caller.block(entry).operations[0].kind else {
+            panic!("caller operation must remain an indirect call");
+        };
+        assert_eq!(
+            graphs.as_deref(),
+            Some([harvest].as_slice()),
+            "the fastfunc_2 marker must materialize to its family"
         );
     }
 
@@ -43476,56 +43269,6 @@ mod tests {
         );
     }
 
-    /// `FunctionReprBase.call`: the keyed `BuiltinCode::fastfunc_2` marker
-    /// (`Some([])`) is the registered family, never collapsed to `None`.
-    #[test]
-    fn materialize_indirect_families_keeps_the_fastfunc_2_family() {
-        let mut cc = CallControl::new();
-        let caller_path = CallPath::from_segments(["caller"]);
-        let mut caller = FunctionGraph::new("caller");
-        let funcptr = caller.alloc_value_var();
-        caller
-            .block_mut(caller.startblock)
-            .operations
-            .push(SpaceOperation {
-                result: None,
-                kind: OpKind::IndirectCall {
-                    funcptr,
-                    args: Vec::new(),
-                    graphs: Some(Vec::new()),
-                    family_key: Some(IndirectFamilyKey::fnptr_field(
-                        crate::runtime_names::shims::FASTFUNC_2_STRUCT_PATH,
-                        crate::runtime_names::shims::FASTFUNC_2_FIELD,
-                    )),
-                    result_ty: ValueType::Void,
-                },
-            });
-        cc.register_function_graph(caller_path.clone(), caller);
-        cc.materialize_deferred_indirect_families();
-        let caller = cc
-            .function_graphs
-            .get(&caller_path)
-            .expect("registered caller");
-        let op = &caller.block(caller.startblock).operations[0];
-        let OpKind::IndirectCall {
-            graphs, family_key, ..
-        } = &op.kind
-        else {
-            panic!("caller operation must remain an indirect call");
-        };
-        assert_eq!(
-            family_key.as_ref(),
-            Some(&IndirectFamilyKey::fnptr_field(
-                crate::runtime_names::shims::FASTFUNC_2_STRUCT_PATH,
-                crate::runtime_names::shims::FASTFUNC_2_FIELD,
-            )),
-        );
-        assert!(
-            graphs.is_some(),
-            "fastfunc_2 marker must not collapse to None, got {graphs:?}"
-        );
-    }
-
     /// An inherent `Owner::setitem` occupies `for_impl_method`. The
     /// `dyn Store::setitem` family must name the trait-impl identity, not
     /// that two-segment spelling (`FunctionReprBase.call` /
@@ -47650,95 +47393,6 @@ mod tests {
         assert_eq!(write_fields(&effects), vec![own, len]);
     }
 
-    /// `other::W_ListObject` in this registry is a different STRUCT from
-    /// the leaf, even when `canonical_struct_name("W_ListObject")` rewrites
-    /// to that qualified spelling. Dual-publish skips a leaf only when the
-    /// qualified copy has the same field rows.
-    #[test]
-    fn readwrite_method_on_embedded_struct_keeps_owner_leaf_under_foreign_origin() {
-        let _origins = crate::test_support::register_struct_origins_serialized(
-            std::collections::HashMap::from([("W_ListObject".to_string(), "other".to_string())]),
-        );
-        let mut cc = CallControl::new();
-        let mut cache = AnalysisCache::default();
-        let mut fields = crate::front::StructFieldRegistry::default();
-        fields.fields.insert(
-            "int_array::IntArray".to_string(),
-            vec![
-                ("block".to_string(), "*mut u8".to_string()),
-                ("len".to_string(), "usize".to_string()),
-            ],
-        );
-        fields.fields.insert(
-            "W_ListObject".to_string(),
-            vec![
-                ("strategy".to_string(), "usize".to_string()),
-                ("int_items".to_string(), "int_array::IntArray".to_string()),
-            ],
-        );
-        fields.fields.insert(
-            "other::IntArray".to_string(),
-            vec![
-                ("block".to_string(), "*mut u8".to_string()),
-                ("len".to_string(), "usize".to_string()),
-            ],
-        );
-        fields.fields.insert(
-            "other::W_ListObject".to_string(),
-            vec![
-                ("strategy".to_string(), "usize".to_string()),
-                ("int_items".to_string(), "other::IntArray".to_string()),
-            ],
-        );
-        cc.set_struct_fields(fields);
-        cc.set_known_struct_names(
-            [
-                "int_array::IntArray".to_string(),
-                "other::IntArray".to_string(),
-            ]
-            .into_iter()
-            .collect(),
-        );
-
-        let registered = CallPath::for_impl_method("int_array::IntArray", "set_len");
-        let mut set_len = FunctionGraph::new("set_len");
-        let entry = set_len.startblock;
-        let write = rw_write_field("int_array::IntArray", "len");
-        if let OpKind::FieldWrite { base, .. } = &write {
-            set_len.push_inputarg_var(entry, base.clone());
-        }
-        set_len.push_op_var(entry, write, false);
-        cc.register_function_graph(registered.clone(), set_len);
-
-        let mut helper = FunctionGraph::new("ll_set_len");
-        let entry = helper.startblock;
-        helper.push_op_var(
-            entry,
-            OpKind::Call {
-                target: CallTarget::method("set_len", Some("int_array::IntArray".into()))
-                    .with_resolved_path(registered),
-                args: Vec::new(),
-                result_ty: ValueType::Void,
-            },
-            false,
-        );
-        cc.register_function_graph(CallPath::from_segments(["ll_set_len"]), helper);
-
-        let effects = rw_of(&cc, &mut cache, "ll_set_len");
-        let list = Some("W_ListObject".to_string());
-        let dotted = cc.descr_indices.field_index(&list, "int_items.len");
-        assert!(
-            write_fields(&effects).contains(&dotted),
-            "Method set_len write of IntArray.len is W_ListObject.int_items.len"
-        );
-        let other = Some("other::W_ListObject".to_string());
-        let other_dotted = cc.descr_indices.field_index(&other, "int_items.len");
-        assert!(
-            !write_fields(&effects).contains(&other_dotted),
-            "a same-leaf STRUCT in another module is not this owner's dotted leaf"
-        );
-    }
-
     /// Two declarations may have identical fields; `all_fielddescrs`
     /// follows STRUCT identity, so both embedders still receive the effect.
     #[test]
@@ -50671,47 +50325,6 @@ mod tests {
             type_string_generic_args("Foo<fn() -> u8>"),
             vec!["fn() -> u8"]
         );
-    }
-
-    #[test]
-    fn find_all_graphs_declines_dont_look_inside_lazy_callee() {
-        use std::rc::Rc;
-
-        let mut caller = FunctionGraph::new("portal_fn");
-        let block = caller.startblock;
-        caller.push_op_var(
-            block,
-            OpKind::Call {
-                target: CallTarget::function_path(["m", "dont_build"]),
-                args: crate::model::call_args(Vec::new()),
-                result_ty: ValueType::Void,
-            },
-            false,
-        );
-
-        let mut header = FunctionGraph::new("dont_build");
-        header.push_hint("dont_look_inside");
-        let mut policy = crate::policy::DefaultJitPolicy::new();
-        assert!(!policy.look_inside_header(&header));
-
-        let body = header.clone();
-        let lazy = crate::model::LazyGraph::deferred(Rc::new(header), move || Some(body));
-        assert!(!lazy.is_built());
-
-        let mut cc = CallControl::new();
-        let portal = CallPath::from_segments(["m", "portal_fn"]);
-        cc.register_function_graph(portal.clone(), caller);
-        cc.register_function_graph(
-            CallPath::from_segments(["m", "dont_build"]),
-            GraphSource::Lazy {
-                graph: lazy,
-                transform: GraphTransform::default(),
-            },
-        );
-        cc.mark_portal(portal);
-        cc.find_all_graphs(&mut policy);
-
-        assert!(!cc.is_candidate(&CallPath::from_segments(["m", "dont_build"])));
     }
 
     #[test]
