@@ -108,10 +108,9 @@ unsafe fn marshal_getslice(
 /// `marshal_impl.py marshal`'s last resort: `space.readbuf_w(w_obj)`, written
 /// as `TYPE_STRING`.  Heap types bypass every builtin marshaller and land here.
 ///
-/// [3.15-spec] `w_complex_object` answers any failed `PyBUF_SIMPLE` request as
-/// "unmarshallable object" (`None` here), where `marshal` only catches the
-/// TypeError.  Measured on python3.15t with a strided and a released
-/// memoryview.
+/// [3.15-spec] `w_complex_object` (v3.15.2 Python/marshal.c) answers any failed
+/// `PyBUF_SIMPLE` request with `WFERR_UNMARSHALLABLE` (`None` here), where
+/// `marshal` only catches the TypeError.
 fn marshal_buffer_bytes(obj: PyObjectRef) -> Option<Vec<u8>> {
     match crate::baseobjspace::simple_buffer_bytes(obj) {
         Ok(Some(buffer)) => Some(buffer.into_bytes()),

@@ -758,12 +758,14 @@ pub unsafe fn memoryview_check_released(mv: PyObjectRef) -> Result<(), crate::Py
     Ok(())
 }
 
+/// `memoryobject.py MEMORYVIEW_MAX_DIM`.
+const MEMORYVIEW_MAX_DIM: i64 = 64;
+
 /// `W_MemoryView._check_buffer_flags`: whether the view can answer `flags`.
 ///
-/// [3.15-spec] `memory_getbuf` names the view when it refuses a writable
-/// request (`memoryview: underlying buffer is not writable`), where
-/// `check_buf_flags` says `Object is not writable.`  Measured on python3.15t
-/// with `memoryview(b'').__buffer__(1)`.
+/// [3.15-spec] `memory_getbuf` (v3.15.2 Objects/memoryobject.c) names the view
+/// when it refuses a writable request (`memoryview: underlying buffer is not
+/// writable`), where `check_buf_flags` says `Object is not writable.`
 pub(crate) unsafe fn memoryview_check_buffer_flags(
     mv: PyObjectRef,
     flags: i32,
@@ -772,6 +774,12 @@ pub(crate) unsafe fn memoryview_check_buffer_flags(
     unsafe {
         memoryview_check_released(mv)?;
         let view = pyre_object::memoryview::w_memoryview_view(mv);
+        let ndim = view.ndim();
+        if ndim > MEMORYVIEW_MAX_DIM {
+            return Err(crate::PyError::value_error(format!(
+                "memoryview: number of dimensions must not exceed {MEMORYVIEW_MAX_DIM}, got {ndim}"
+            )));
+        }
         let (c_contiguous, f_contiguous) = memoryview_contiguity(mv);
         let message = if flags & BUF_WRITABLE == BUF_WRITABLE && view.readonly() {
             "memoryview: underlying buffer is not writable"
@@ -14057,10 +14065,10 @@ pub fn builtin_str(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> 
         if unsafe { is_str(obj) } {
             return Err(crate::PyError::type_error("decoding str is not supported"));
         }
-        // [3.15-spec] `PyUnicode_FromEncodedObject` reads a `bytes` payload
-        // directly and answers any other failed acquisition with this
-        // TypeError; `unicode_from_encoded_object` lets `space.charbuf_w`'s
-        // error through.  Measured on python3.15t.
+        // [3.15-spec] `PyUnicode_FromEncodedObject` (v3.15.2
+        // Objects/unicodeobject.c) reads a `bytes` payload directly and
+        // answers any failed acquisition with this TypeError; `decode_object`
+        // lets an error other than TypeError through.
         let src = if unsafe { pyre_object::bytesobject::is_bytes(obj) } {
             Some(obj)
         } else {
@@ -14374,10 +14382,10 @@ pub(crate) fn builtin_int_from(
         }
         // intobject.py:1056-1070 — bytes / bytearray, then any object
         // exposing a readable buffer (`space.charbuf_w`).
-        // [3.15-spec] `PyNumber_Long` reads a bytes or bytearray payload
-        // directly, parses any other export as a `bytes`, and takes a failed
-        // acquisition for no buffer at all, where `space.charbuf_w`'s error
-        // propagates.  Measured on python3.15t.
+        // [3.15-spec] `PyNumber_Long` (v3.15.2 Objects/abstract.c) reads a
+        // bytes or bytearray payload directly, parses any other export as a
+        // `bytes`, and takes a failed acquisition for no buffer at all, where
+        // `space.charbuf_w`'s error propagates.
         let src = if unsafe { pyre_object::bytesobject::is_bytes_like(obj()) } {
             Some(obj())
         } else {
@@ -15103,9 +15111,9 @@ pub fn builtin_float(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError
     // bytearray / array / memoryview) is decoded and parsed like a str; an
     // unparseable value reprs as `b'...'` in the error (space.repr / `%R`).
     //
-    // [3.15-spec] `PyFloat_FromString` takes a failed acquisition for no buffer
-    // at all, where `space.charbuf_w`'s error propagates.  Measured on
-    // python3.15t with a strided and a released memoryview.
+    // [3.15-spec] `PyFloat_FromString` (v3.15.2 Objects/floatobject.c) takes a
+    // failed acquisition for no buffer at all, where `space.charbuf_w`'s error
+    // propagates.
     let mut obj = obj;
     let src = if unsafe { pyre_object::bytesobject::is_bytes_like(obj) } {
         Some(obj)
@@ -26512,6 +26520,13 @@ impl ReadableBuffer {
             let obj_slot = pyre_object::gc_roots::shadow_stack_len() - 1;
             let want_write = flags & BUF_WRITABLE == BUF_WRITABLE;
             let r_obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
+            // `W_PickleBuffer.buffer_w`: `space.buffer_w(self.buf.w_obj, flags)`.
+            // The lease is on the wrapped exporter, so it outlives the
+            // PickleBuffer's own `release()`.
+            if let Some(target) = crate::module::__pypy__::interp_buffer::forwarded_exporter(r_obj)?
+            {
+                return Self::acquire_buffer_w(target, flags);
+            }
             if pyre_object::memoryview::is_w_memoryview(r_obj) {
                 return Self::acquire_buffer_w_memoryview(obj_slot, flags);
             }
@@ -26810,16 +26825,18 @@ fn readinto_type_error(obj: PyObjectRef) -> crate::PyError {
 /// `space.acquire_writebuf` for FileIO.readinto.  These are pyre's native
 /// writable exporters; a memoryview contributes its exact contiguous window.
 ///
-/// [3.15-spec] the `w*` converter answers any failed acquisition with the
-/// argument TypeError naming the object it was given, where
-/// `ObjSpace.acquire_writebuf` lets the exporter's error through.  Measured on
-/// python3.15t with a released memoryview and a raising `__buffer__`.
+/// [3.15-spec] the `w*` converter (v3.15.2 Python/getargs.c `convertsimple`)
+/// clears whatever a failed acquisition raised and answers with the argument
+/// TypeError naming the object it was given, where
+/// `ObjSpace.acquire_writebuf` lets the exporter's error through.
 pub unsafe fn fileio_writebuf(
     obj: PyObjectRef,
 ) -> Result<(&'static mut [u8], PyObjectRef, bool), crate::PyError> {
     let mut obj = obj;
-    pyre_object::with_roots!(obj => unsafe { writable_window(obj) })
-        .map_err(|_| readinto_type_error(obj))
+    match pyre_object::with_roots!(obj => unsafe { writable_window(obj) }) {
+        Ok(window) => Ok(window),
+        Err(_) => Err(readinto_type_error(obj)),
+    }
 }
 
 unsafe fn writable_window(

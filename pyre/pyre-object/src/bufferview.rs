@@ -525,19 +525,31 @@ impl BufferView {
     /// # Safety
     /// The backing exporter must be live, and the export not released yet.
     pub unsafe fn releasebuffer(&self) {
-        if let BufferView::NonOwningRelease { .. } = self {
-            return;
+        match self {
+            BufferView::Simple { backing, .. }
+            | BufferView::Raw { backing, .. }
+            | BufferView::CBuffer { backing, .. } => unsafe { backing.release_export() },
+            BufferView::Slice { parent, .. }
+            | BufferView::View1D { parent, .. }
+            | BufferView::ViewND { parent, .. } => unsafe { parent.releasebuffer() },
+            BufferView::Readonly { view, .. } => unsafe { view.releasebuffer() },
+            BufferView::NonOwningRelease { .. } => {}
         }
-        unsafe { self.backing().release_export() }
     }
 
     /// `BufferView.needs_release` — whether
     /// [`releasebuffer`](Self::releasebuffer) has a side effect.
     pub fn needs_release(&self) -> bool {
-        if let BufferView::NonOwningRelease { .. } = self {
-            return false;
+        match self {
+            BufferView::Simple { backing, .. }
+            | BufferView::Raw { backing, .. }
+            | BufferView::CBuffer { backing, .. } => backing.needs_release(),
+            BufferView::Slice { parent, .. }
+            | BufferView::View1D { parent, .. }
+            | BufferView::ViewND { parent, .. } => parent.needs_release(),
+            BufferView::Readonly { view, .. } => view.needs_release(),
+            BufferView::NonOwningRelease { .. } => false,
         }
-        self.backing().needs_release()
     }
 
     /// The exporter reported by `memoryview.obj`.

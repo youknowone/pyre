@@ -28403,7 +28403,6 @@ fn bytes_strip(
         recv_slot
     };
     let recv = || pyre_object::gc_roots::shadow_stack_get(recv_slot);
-    let data = unsafe { pyre_object::bytesobject::bytes_like_data(recv()) }.to_vec();
     let chars: Option<Vec<u8>> = if args.len() > 1 {
         let a = pyre_object::gc_roots::shadow_stack_get(recv_slot + 1);
         if !a.is_null() && unsafe { !pyre_object::is_none(a) } {
@@ -28414,6 +28413,9 @@ fn bytes_strip(
     } else {
         None
     };
+    // `_strip` reads `self._val(space)` after `_op_val(chars)`, whose
+    // `__buffer__` can write a bytearray receiver.
+    let data = unsafe { pyre_object::bytesobject::bytes_like_data(recv()) }.to_vec();
     let in_set = |b: u8| match &chars {
         Some(set) => set.contains(&b),
         None => matches!(b, 0x09 | 0x0a | 0x0b | 0x0c | 0x0d | 0x20),
@@ -28525,9 +28527,10 @@ fn require_bytes_like_source(mut obj: PyObjectRef) -> Result<PyObjectRef, crate:
 /// `NotImplemented` for an operand with no buffer, so `+` goes on to the
 /// reflected method.
 ///
-/// [3.15-spec] `bytes_concat` answers a failed `PyObject_GetBuffer` with its
-/// own TypeError, where `descr_add` lets `space.buffer_w`'s error through.
-/// Measured on python3.15t with a strided and a released memoryview.
+/// [3.15-spec] `_PyBytes_Concat` (v3.15.2 Objects/bytesobject.c) and
+/// `PyByteArray_Concat` (Objects/bytearrayobject.c) answer any failed
+/// `PyObject_GetBuffer` with their own TypeError, where `descr_add` lets an
+/// error other than TypeError through.
 unsafe fn bytes_like_descr_add(
     mut lhs: PyObjectRef,
     mut rhs: PyObjectRef,
@@ -28732,7 +28735,7 @@ fn bytes_split(args: &[PyObjectRef], forward: bool) -> Result<PyObjectRef, crate
     };
     // CPython 3.14 bytearray split keeps the receiver export across separator
     // buffer acquisition (gh-142560).
-    let receiver =
+    let mut receiver =
         crate::baseobjspace::val_bytes(pyre_object::gc_roots::shadow_stack_get(recv_slot))?;
     let mut sep_buffer = None;
     let result = (|| {
@@ -28753,6 +28756,9 @@ fn bytes_split(args: &[PyObjectRef], forward: bool) -> Result<PyObjectRef, crate
                         )));
                     }
                 };
+                // The held export refuses a resize; an in-place write by the
+                // separator's `__buffer__` is still visible to the search.
+                receiver.recopy_live_storage();
             }
         }
         let data = receiver.as_bytes();
@@ -28940,10 +28946,10 @@ fn bytes_method_join(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError
             if i > 0 {
                 out.extend_from_slice(&sep);
             }
-            // [3.15-spec] `bytes_join` answers a failed `PyObject_GetBuffer`
-            // with this TypeError whatever the exporter raised, where
-            // `descr_join` lets `space.buffer_w`'s error through.  Measured on
-            // python3.15t with a strided and a released memoryview.
+            // [3.15-spec] `bytes_join` (v3.15.2 Objects/stringlib/join.h)
+            // answers a failed `PyObject_GetBuffer` with this TypeError
+            // whatever the exporter raised, where `_str_join_many_items` lets
+            // an error other than TypeError through.
             let Ok(Some(src)) = buffer_as_bytes_like(item) else {
                 return Err(crate::PyError::type_error(crate::display::wtf8_format!(
                     format!("sequence item {i}: expected a bytes-like object, "),
@@ -28976,8 +28982,11 @@ fn bytes_partition(args: &[PyObjectRef], forward: bool) -> Result<PyObjectRef, c
     let _roots = pyre_object::gc_roots::push_roots();
     let base = pyre_object::gc_roots::pin_roots(&[args[0], args[1]]);
     let recv = || pyre_object::gc_roots::shadow_stack_get(base);
-    let data = unsafe { pyre_object::bytesobject::bytes_like_data(recv()) }.to_vec();
     let sep = require_bytes_like(pyre_object::gc_roots::shadow_stack_get(base + 1))?.to_vec();
+    // [3.15-spec] `bytearray_partition_impl` (v3.15.2
+    // Objects/bytearrayobject.c) acquires the separator before it reads
+    // `self`; `descr_partition` reads `self._val(space)` first.
+    let data = unsafe { pyre_object::bytesobject::bytes_like_data(recv()) }.to_vec();
     if sep.is_empty() {
         return Err(crate::PyError::value_error("empty separator"));
     }
@@ -29453,7 +29462,6 @@ fn bytes_method_translate(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::Py
     let n = args.len();
     let recv_slot = pyre_object::gc_roots::pin_roots(args);
     let recv = || pyre_object::gc_roots::shadow_stack_get(recv_slot);
-    let data = unsafe { pyre_object::bytesobject::bytes_like_data(recv()) }.to_vec();
     let table_obj = if n > 1 {
         pyre_object::gc_roots::shadow_stack_get(recv_slot + 1)
     } else {
@@ -29486,6 +29494,8 @@ fn bytes_method_translate(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::Py
             deleted[b as usize] = true;
         }
     }
+    // The operands' `__buffer__` can write a bytearray receiver.
+    let data = unsafe { pyre_object::bytesobject::bytes_like_data(recv()) }.to_vec();
     let mut out = Vec::with_capacity(data.len());
     for &b in &data {
         if deleted[b as usize] {
@@ -29788,10 +29798,9 @@ fn int_from_bytes(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
     let data_slot = signed_slot + 2;
     cls = signed_roots.get(cls_slot);
     data_obj = signed_roots.get(data_slot);
-    // [3.15-spec] `int_from_bytes_impl` asks for a `PyBUF_SIMPLE` export before
-    // `__bytes__`, and its failure is final; `makebytesdata_w` asks `__bytes__`
-    // first and linearises a strided view.  Measured on python3.15t with a
-    // class defining both and with `memoryview(b'x-y-')[::2]`.
+    // [3.15-spec] `int_from_bytes_impl` (v3.15.2 Objects/longobject.c) asks for
+    // a `PyBUF_SIMPLE` export before `__bytes__`, and its failure is final;
+    // `makebytesdata_w` asks `__bytes__` first and linearises a strided view.
     let exported = buffer_as_bytes_like(data_obj)?;
     cls = signed_roots.get(cls_slot);
     data_obj = signed_roots.get(data_slot);
@@ -31069,11 +31078,12 @@ fn bytearray_method_extend(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::P
         // `BUF_FULL_RO` before falling back to the integer iterator.  This
         // matters for exporters such as `array('i')`: iteration yields ten
         // integers, while its buffer contains forty bytes.
-        // [3.15-spec] `bytearray_setslice` answers any failure of that request
-        // with its own TypeError, and never falls back to iteration once the
+        // [3.15-spec] `bytearray_setslice` (v3.15.2 Objects/bytearrayobject.c)
+        // asks for `PyBUF_SIMPLE`, answers any failure of that request with
+        // its own TypeError, and never falls back to iteration once the
         // operand is an exporter; `makebytesdata_w` lets the error through.
-        // Measured on python3.15t with a strided memoryview and a raising
-        // `__buffer__`.
+        // The exports are checked by the resize that follows
+        // (`bytearray_resize_lock_held`), which an empty operand does not need.
         let buffer = buffer_as_bytes_like(pyre_object::gc_roots::shadow_stack_get(base + 1))
             .map_err(|_| {
                 let other = pyre_object::gc_roots::shadow_stack_get(base + 1);
@@ -31886,11 +31896,12 @@ fn init_bytearray_type(ns: PyObjectRef) {
                     let base = pyre_object::gc_roots::pin_roots(&[args[0], args[1]]);
                     unsafe {
                         let other = pyre_object::gc_roots::shadow_stack_get(base + 1);
-                        // [3.15-spec] `bytearray_iconcat` acquires the operand
+                        // [3.15-spec] `bytearray_iconcat_lock_held` (v3.15.2
+                        // Objects/bytearrayobject.c) acquires the operand
                         // first, names both operands when that fails for any
                         // reason, and refuses an exported receiver only when it
                         // has to be resized; `descr_inplace_add` checks the
-                        // exports first.  Measured on python3.15t.
+                        // exports first.
                         let Ok(Some(src)) = buffer_as_bytes_like(other) else {
                             return Err(crate::objspace::descroperation::bytes_concat_type_error(
                                 pyre_object::gc_roots::shadow_stack_get(base),

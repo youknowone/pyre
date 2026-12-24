@@ -316,3 +316,68 @@ for _ in range(20):
     pattern = re.compile(b"x")
     assert pattern.split(Collecting(b"axbxc"), One()) == [b"a", b"bxc"]
     assert pattern.sub(bytes([33]), Collecting(b"axbxc"), One()) == b"a!bxc"
+
+
+# A bytes-like whose own `__add__` declines is not concatenated behind its back.
+class Declines(bytes):
+    def __add__(self, other):
+        return NotImplemented
+
+
+class DeclinesArray(bytearray):
+    def __add__(self, other):
+        return NotImplemented
+
+
+for left in (Declines(b"a"), DeclinesArray(b"a")):
+    for right in (b"b", memoryview(b"b"), 5):
+        assert error(lambda x: left + x, right) == (
+            TypeError,
+            "unsupported operand type(s) for +: '%s' and '%s'"
+            % (type(left).__name__, type(right).__name__),
+        )
+
+
+# The receiver is read after the operand's `__buffer__` has run.
+class Rewrites(bytes):
+    def __buffer__(self, flags):
+        target[:] = b"b"
+        return memoryview(self[:])
+
+
+for name, expected in (
+    ("strip", bytearray(b"b")),
+    ("lstrip", bytearray(b"b")),
+    ("rstrip", bytearray(b"b")),
+    ("split", [bytearray(b"b")]),
+    ("rsplit", [bytearray(b"b")]),
+    ("partition", (bytearray(b"b"), bytearray(), bytearray())),
+    ("rpartition", (bytearray(), bytearray(), bytearray(b"b"))),
+):
+    target = bytearray(b"a")
+    assert getattr(target, name)(Rewrites(b"a")) == expected, name
+target = bytearray(b"a")
+assert target.translate(Rewrites(bytes(range(256)))) == b"b"
+target = bytearray(b"a")
+assert target.translate(None, Rewrites(b"a")) == b"b"
+
+
+# An address taken through a PickleBuffer outlives the PickleBuffer's release.
+try:
+    import _cffi_backend
+except ImportError:
+    pass
+else:
+    char_array = _cffi_backend.new_array_type(
+        _cffi_backend.new_pointer_type(_cffi_backend.new_primitive_type("char")), None
+    )
+    storage = bytearray(8)
+    wrapper = pickle.PickleBuffer(storage)
+    cdata = _cffi_backend.from_buffer(char_array, wrapper)
+    wrapper.release()
+    assert error(storage.extend, b"x") == (
+        BufferError,
+        "Existing exports of data: object cannot be re-sized",
+    )
+    _cffi_backend.release(cdata)
+    storage.extend(b"x")

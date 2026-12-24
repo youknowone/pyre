@@ -873,10 +873,10 @@ unsafe fn spec_format_bytes(
         // the two conversions coerce identically; the parser keeps `%b` as its
         // own format type, which is why both spellings reach this one arm.
         CFormatType::Bytes | CFormatType::String(CFormatConversion::Str) => {
-            // [3.15-spec] `format_obj` reads a bytes or bytearray payload, then
-            // asks `__bytes__`, and only then for a `PyBUF_FULL_RO` export,
-            // whose error propagates; `fmt_b` asks for the buffer first.
-            // Measured on python3.15t with a class defining both.
+            // `fmt_b`: a bytes or bytearray payload, then `__bytes__`, then the
+            // buffer.  [3.15-spec] `format_obj` (v3.15.2 Objects/bytesobject.c)
+            // takes a `PyBUF_FULL_RO` export of any object in that last step;
+            // `fmt_b` takes a memoryview's only.
             if pyre_object::bytesobject::is_bytes_like(obj) {
                 return Ok(spec.format_bytes(pyre_object::bytesobject::bytes_like_data(obj)));
             }

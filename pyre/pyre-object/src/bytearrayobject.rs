@@ -808,6 +808,31 @@ mod tests {
         }
     }
 
+    /// `ReadonlyWrapper.releasebuffer` is its view's, and
+    /// `NonOwningReleaseView.releasebuffer` ends no export.
+    #[test]
+    fn a_wrapped_non_owning_view_releases_nothing() {
+        use crate::bufferview::BufferView;
+        let obj = w_bytearray_from_bytes(b"ab");
+        unsafe {
+            let readonly = |view| BufferView::Readonly {
+                view: Box::new(view),
+                w_obj: obj,
+            };
+            let owned = w_bytearray_buffer_w(obj);
+            let borrowed = readonly(BufferView::NonOwningRelease {
+                view: Box::new(owned.clone()),
+            });
+            assert!(!borrowed.needs_release());
+            borrowed.releasebuffer();
+            assert_eq!(w_bytearray_exports(obj), 1);
+            let owning = readonly(owned);
+            assert!(owning.needs_release());
+            owning.releasebuffer();
+            assert_eq!(w_bytearray_exports(obj), 0);
+        }
+    }
+
     #[test]
     fn delitem_slice_helper_compacts_extended_step() {
         // bytearrayobject.py `_delitem_slice_helper`

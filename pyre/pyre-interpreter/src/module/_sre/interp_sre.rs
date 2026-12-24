@@ -1197,10 +1197,9 @@ fn pattern_is_known_unicode(pat: PyObjectRef) -> bool {
 /// is stored into.  `PY_NULL` for a `str`/`bytes`/`bytearray` subject, which
 /// `subject_of` re-resolves from `string`.
 ///
-/// [3.15-spec] `getstring` answers any failed `PyBUF_SIMPLE` request as if the
-/// subject had no buffer (`PY_NULL` here), where `space.readbuf_w` lets
-/// `_check_released`'s error through.  Measured on python3.15t with a strided
-/// and a released memoryview.
+/// [3.15-spec] `getstring` (v3.15.2 Modules/_sre/sre.c) answers any failed
+/// `PyBUF_SIMPLE` request as if the subject had no buffer (`PY_NULL` here),
+/// where `space.readbuf_w` lets `_check_released`'s error through.
 unsafe fn readbuf_obj(obj: PyObjectRef) -> PyObjectRef {
     if unsafe { is_str(obj) } || unsafe { pyre_object::bytesobject::is_bytes_like(obj) } {
         return pyre_object::PY_NULL;

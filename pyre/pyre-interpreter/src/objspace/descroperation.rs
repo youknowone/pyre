@@ -5235,26 +5235,32 @@ fn add_impl_symbol(mut a: PyObjectRef, mut b: PyObjectRef, symbol: &str) -> PyRe
         // memoryview included), and the result type follows the left operand:
         // `bytes + <buffer>` is bytes, `bytearray + <buffer>` is bytearray.
         if pyre_object::bytesobject::is_bytes_like(a) {
-            // [3.15-spec] `binary_op1` offers the operands' own `__add__` /
-            // `__radd__` before `sq_concat` acquires the right one, so an
-            // exporter that defines `__radd__` answers with it.  The builtin
-            // `__add__` is the concatenation below, not a candidate here.
-            // `_make_binop_impl` calls it first.  Measured on python3.15t.
+            // [3.15-spec] `PyNumber_Add` (v3.15.2 Objects/abstract.c) offers
+            // the operands' own `__add__` / `__radd__` through `binary_op1`
+            // before `sq_concat` acquires the right one, so an exporter that
+            // defines `__radd__` answers with it.  The builtin `__add__` is
+            // the concatenation below, not a candidate here.
+            // `_make_binop_impl` calls it first.
+            let left_overrides =
+                !is_exact_builtin_instance(a) && bytes_operand_overrides(a, "__add__", "__add__");
             let result = if pyre_object::bytesobject::is_bytes_like(b) {
                 if needs_bytes_binop_dispatch_unless_exact(a, b, BinopDunder::Add) {
                     pyre_object::with_roots!(a, b => try_dispatch_binary_special(a, b, BinopDunder::Add))?
                 } else {
                     None
                 }
-            } else if !is_exact_builtin_instance(a)
-                && bytes_operand_overrides(a, "__add__", "__add__")
-            {
+            } else if left_overrides {
                 pyre_object::with_roots!(a, b => try_dispatch_binary_special(a, b, BinopDunder::Add))?
             } else {
                 pyre_object::with_roots!(a, b => try_reflected_binary_special(a, b, "__radd__"))?
             };
             if let Some(result) = result {
                 return Ok(result);
+            }
+            // A left operand whose own `__add__` declined has no other
+            // `__add__` to fall back on.
+            if left_overrides {
+                return Err(binop_type_error(symbol, a, b));
             }
             // `bytes_concat` refuses with its own TypeError whatever the
             // acquisition raised; `W_BytesObject.descr_add` returns
