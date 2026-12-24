@@ -1476,7 +1476,7 @@ fn build_module_with_gc_table(
     write_barrier_target: i64,
     gc_table_base: u32,
     gc_const_keys: &[usize],
-) -> Vec<u8> {
+) -> (Vec<u8>, Vec<codegen::GuardExit>) {
     let inputs = codegen::ModuleBuildInputs {
         inputargs: inputargs.to_vec(),
         ops: ops.iter().cloned().collect(),
@@ -1508,9 +1508,9 @@ fn build_module_with_gc_table(
         ca: codegen::CaParams::default(),
         arena: CompileArena::new(),
     };
-    let (bytes, _, _, _) =
+    let (bytes, guards, _, _) =
         codegen::build_wasm_module(&inputs).expect("wasm codegen should succeed");
-    bytes
+    (bytes, guards)
 }
 
 fn module_with_collecting_calls(call_count: usize) -> Vec<u8> {
@@ -4981,8 +4981,8 @@ fn wasm_contains_i64_const(bytes: &[u8], value: i64) -> bool {
 #[test]
 fn test_force_arm_rematerializes_constptr_from_gc_table() {
     // A movable non-null ConstPtr must not be stored as its compile-time
-    // address in the untraced force slot. Tag the GC-table slot so
-    // `dead_frame_from_forced_frame` reloads after a collection.
+    // address in an untraced force word. Its location is the GC-table slot,
+    // which `force_arg_word` reads after a collection.
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
     let table_base = 0x2000u32;
@@ -5007,7 +5007,7 @@ fn test_force_arm_rematerializes_constptr_from_gc_table() {
     ]);
     let finish = Op::new(OpCode::Finish, &[rb(OpRef::int_op(1))]);
     finish.setfailargs(smallvec![rb(OpRef::input_arg_ref(0))]);
-    let bytes = build_module_with_gc_table(
+    let (bytes, guards) = build_module_with_gc_table(
         &[InputArg::from_type_rc(Type::Ref, 0)],
         &[call, guard, finish],
         127,
@@ -5015,10 +5015,10 @@ fn test_force_arm_rematerializes_constptr_from_gc_table() {
         &[0x1000],
     );
     validate_wasm(&bytes);
-    let tagged = i64::from(table_base) | 3;
-    assert!(
-        wasm_contains_i64_const(&bytes, tagged),
-        "force slot must publish the tagged GC-table address {tagged:#x}"
+    assert_eq!(
+        guards[0].force_locs[1],
+        codegen::ForceLoc::GcTable(table_base),
+        "a non-null ConstPtr is read out of its GC-table slot"
     );
     assert!(
         !wasm_contains_i64_const(&bytes, 0x1000),
@@ -5059,7 +5059,7 @@ fn test_force_arm_rebinding_keeps_compile_time_constptr_key() {
     ]);
     let finish = Op::new(OpCode::Finish, &[rb(OpRef::int_op(1))]);
     finish.setfailargs(smallvec![rb(OpRef::input_arg_ref(0))]);
-    let bytes = build_module_with_gc_table(
+    let (bytes, guards) = build_module_with_gc_table(
         &[InputArg::from_type_rc(Type::Ref, 0)],
         &[call, guard, finish],
         127,
@@ -5067,10 +5067,10 @@ fn test_force_arm_rebinding_keeps_compile_time_constptr_key() {
         &[table.compile_key(0)],
     );
     validate_wasm(&bytes);
-    let tagged = i64::from(table.base_addr() as u32) | 3;
-    assert!(
-        wasm_contains_i64_const(&bytes, tagged),
-        "rebind must still tag the table slot for the original ConstPtr"
+    assert_eq!(
+        guards[0].force_locs[1],
+        codegen::ForceLoc::GcTable(table.base_addr() as u32),
+        "rebind must still name the table slot of the original ConstPtr"
     );
     assert!(
         !wasm_contains_i64_const(&bytes, 0x1000),
@@ -5085,7 +5085,7 @@ fn test_force_arm_rebinding_keeps_compile_time_constptr_key() {
 #[test]
 fn test_force_arm_lookup_stays_on_the_emitting_table() {
     // Two tables can share a compile-time nursery address after a move.
-    // Force-arm must tag the emitting region's slot, not the later table's.
+    // The location must be the emitting region's slot, not the later table's.
     let arena = CompileArena::new();
     let rb = |r| bound_operand_from_opref(r, &arena);
     let owner = majit_gc::GcTable::from_gcrefs(&[majit_ir::GcRef(0x1000)]);
@@ -5116,7 +5116,7 @@ fn test_force_arm_lookup_stays_on_the_emitting_table() {
     ]);
     let finish = Op::new(OpCode::Finish, &[rb(OpRef::int_op(1))]);
     finish.setfailargs(smallvec![rb(OpRef::input_arg_ref(0))]);
-    let bytes = build_module_with_gc_table(
+    let (bytes, guards) = build_module_with_gc_table(
         &[InputArg::from_type_rc(Type::Ref, 0)],
         &[call, guard, finish],
         127,
@@ -5124,16 +5124,12 @@ fn test_force_arm_lookup_stays_on_the_emitting_table() {
         &[owner.compile_key(0)],
     );
     validate_wasm(&bytes);
-    let owner_tagged = i64::from(owner.base_addr() as u32) | 3;
-    let later_tagged = i64::from(later.base_addr() as u32) | 3;
-    assert!(
-        wasm_contains_i64_const(&bytes, owner_tagged),
-        "owner emit must tag the owner table"
-    );
-    assert!(
-        !wasm_contains_i64_const(&bytes, later_tagged),
+    assert_eq!(
+        guards[0].force_locs[1],
+        codegen::ForceLoc::GcTable(owner.base_addr() as u32),
         "a later table with the same compile_key must not win"
     );
+    assert_ne!(owner.base_addr(), later.base_addr());
 }
 
 #[test]
@@ -16392,6 +16388,67 @@ fn a_constant_fail_arg_in_a_force_bracket_is_published_as_a_literal() {
     validate_wasm(&bytes);
 }
 
+/// `store_info_on_descr`: the location of a force fail argument is static. The
+/// bracket stores the scalars; a Ref is read out of its home, and the call's
+/// own result is not defined while a force can run.
+#[test]
+fn a_force_bracket_stores_only_its_scalar_fail_args() {
+    let arena = CompileArena::new();
+    let rb = |r| bound_operand_from_opref(r, &arena);
+    let call = make_op(
+        OpCode::CallMayForceI,
+        &[OpRef::const_int(42)],
+        OpRef::int_op(2),
+        &arena,
+    );
+    call.setdescr(majit_ir::descr::make_call_descr_full(
+        0,
+        vec![],
+        Type::Int,
+        false,
+        8,
+        EffectInfo::default(),
+    ));
+    let guard = Op::new(OpCode::GuardNotForced, &[]);
+    guard.setfailargs(smallvec![
+        rb(OpRef::int_op(2)),
+        rb(OpRef::input_arg_ref(0)),
+        rb(OpRef::input_arg_int(1)),
+    ]);
+    let finish = Op::new(OpCode::Finish, &[rb(OpRef::int_op(2))]);
+    let inputargs = [
+        InputArg::from_type_rc(Type::Ref, 0),
+        InputArg::from_type_rc(Type::Int, 1),
+    ];
+    let ops = [call, guard, finish];
+    let frame =
+        codegen::FrameGeometry::compact(5, 2, 0, codegen::frame_force_slots(&inputargs, &ops));
+    let (bytes, guards) = build_module_with_gc_table(&inputargs, &ops, 127, 0, &[]);
+    validate_wasm(&bytes);
+    let word = frame.force_slot_ofs(0);
+    let home = frame.home_ofs(0);
+    assert_eq!(
+        guards[0].force_locs,
+        [
+            codegen::ForceLoc::Zero,
+            codegen::ForceLoc::Home(home as u32),
+            codegen::ForceLoc::Word(word as u32),
+        ]
+    );
+    let bodies = code_bodies(&bytes);
+    let force_word_stores = bodies[0]
+        .iter()
+        .filter(|op| {
+            matches!(
+                op,
+                wasmparser::Operator::I64Store { memarg } if memarg.offset >= frame.force_slot_base
+                    && memarg.offset < frame.frame_bytes as u64
+            )
+        })
+        .count();
+    assert_eq!(force_word_stores, 1);
+}
+
 /// A plain `CallN` does not publish `jf_force_descr`, even when
 /// `GuardNotForced` follows it. `CallMayForce*` does. Dynasm's
 /// `_store_force_index_if_next_guard` is gated on the call opcode the same
@@ -18068,7 +18125,7 @@ fn tail_fail_args_decode_through_the_deadframe() {
         fail_arg_types: exit.fail_arg_types.clone(),
         fail_locs: exit.fail_locs.clone(),
         is_finish: false,
-        force_locs: frame.force_locs_for(&exit.fail_locs),
+        force_locs: exit.force_locs.clone(),
         bridge_cell: 0,
         fail_arg_advanced: Vec::new(),
         trace_ref_homes: 0,
@@ -18395,7 +18452,7 @@ fn nursery_entry_frame_moves_and_the_host_decodes_ref_and_int() {
         fail_arg_types: exit.fail_arg_types.clone(),
         fail_locs: exit.fail_locs.clone(),
         is_finish: false,
-        force_locs: frame.force_locs_for(&exit.fail_locs),
+        force_locs: exit.force_locs.clone(),
         bridge_cell: 0,
         fail_arg_advanced: Vec::new(),
         trace_ref_homes: 0,
