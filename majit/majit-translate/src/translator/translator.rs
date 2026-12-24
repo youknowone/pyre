@@ -243,6 +243,10 @@ pub struct TranslationContext {
     /// translator. `RPythonAnnotator.complete()` iterates this to force
     /// annotation of each return variable.
     pub graphs: RefCell<Vec<GraphRef>>,
+    /// Pointer-identity index synced with `graphs` so `remember_graph` is O(1)
+    /// while callers may still push/clear `graphs` directly.
+    graph_ptrs: RefCell<rustc_hash::FxHashSet<usize>>,
+    graph_ptrs_synced_len: Cell<usize>,
     /// RPython `self.callgraph = {}` (translator.py).
     /// `{opaque_tag: (caller-graph, callee-graph)}` — keyed by
     /// `(caller, callee, tag)` triple (translator.py:66). Populated
@@ -299,11 +303,34 @@ impl TranslationContext {
             annotator: RefCell::new(None),
             rtyper: RefCell::new(None),
             graphs: RefCell::new(Vec::new()),
+            graph_ptrs: RefCell::new(rustc_hash::FxHashSet::default()),
+            graph_ptrs_synced_len: Cell::new(0),
             callgraph: RefCell::new(HashMap::new()),
             _prebuilt_graphs: RefCell::new(HashMap::new()),
             _lift_errors: RefCell::new(HashMap::new()),
             entry_point_graph: RefCell::new(None),
         }
+    }
+
+    /// Append `graph` to `self.graphs` once by `Rc` pointer identity.
+    pub(crate) fn remember_graph(&self, graph: &GraphRef) {
+        let mut graphs = self.graphs.borrow_mut();
+        let mut ptrs = self.graph_ptrs.borrow_mut();
+        let synced = self.graph_ptrs_synced_len.get();
+        if synced > graphs.len() {
+            ptrs.clear();
+            for existing in graphs.iter() {
+                ptrs.insert(Rc::as_ptr(existing) as usize);
+            }
+        } else if synced < graphs.len() {
+            for existing in &graphs[synced..] {
+                ptrs.insert(Rc::as_ptr(existing) as usize);
+            }
+        }
+        if ptrs.insert(Rc::as_ptr(graph) as usize) {
+            graphs.push(graph.clone());
+        }
+        self.graph_ptrs_synced_len.set(graphs.len());
     }
 
     /// RPython `translator.annotator = self` assignment performed in
@@ -825,5 +852,28 @@ mod tests {
 
         assert!(err.contains("buildflowgraph() expects a function"));
         assert!(ctx._prebuilt_graphs.borrow().contains_key(&module));
+    }
+
+    #[test]
+    fn remember_graph_dedups_and_resyncs_with_direct_mutations() {
+        let ctx = TranslationContext::new();
+        let g1 = mk_graph("g1");
+        let g2 = mk_graph("g2");
+        let g3 = mk_graph("g3");
+
+        ctx.remember_graph(&g1);
+        ctx.remember_graph(&g1);
+        assert_eq!(ctx.graphs.borrow().len(), 1);
+
+        // Direct push outside remember_graph must be seen on the next call.
+        ctx.graphs.borrow_mut().push(g2.clone());
+        ctx.remember_graph(&g2);
+        assert_eq!(ctx.graphs.borrow().len(), 2);
+
+        // Direct clear outside remember_graph must rebuild the pointer set.
+        ctx.graphs.borrow_mut().clear();
+        ctx.remember_graph(&g1);
+        ctx.remember_graph(&g3);
+        assert_eq!(ctx.graphs.borrow().len(), 2);
     }
 }
