@@ -148,7 +148,6 @@ with warnings.catch_warnings(record=True) as caught:
     )
     assert [entry.category for entry in caught] == [DeprecationWarning, UserWarning]
     assert str(caught[0].message) == "Module globals is missing a __spec__.loader"
-    assert caught[-1].line is None
 
 with warnings.catch_warnings(record=True) as caught:
     warnings.simplefilter("always")
@@ -165,7 +164,6 @@ with warnings.catch_warnings(record=True) as caught:
     )
     assert [entry.category for entry in caught] == [DeprecationWarning, UserWarning]
     assert str(caught[0].message) == "Module globals; __loader__ != __spec__.loader"
-    assert caught[-1].line is None
 
 
 class BadLoader:

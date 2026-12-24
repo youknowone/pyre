@@ -1,18 +1,24 @@
 # pyre-check: gate=1
+# `__alloc__` counts the header of the bytes object that holds the storage, and
+# is 0 while there is no storage.
+header = b"".__sizeof__()
+
 value = bytearray()
+assert value.__alloc__() == 0, value.__alloc__()
 allocations = []
 for item in range(20):
     value.append(item)
-    allocations.append(value.__alloc__())
+    allocations.append(value.__alloc__() - header)
+assert allocations == [1, 2, 3, 4, 5, 6, 7, 8] + [16] * 8 + [25] * 4, allocations
 
 del value[:5]
-after_prefix_delete = value.__alloc__()
-for _ in range(7):
-    value.append(0)
+assert value.__alloc__() - header == 25, value.__alloc__()
+value.clear()
+assert value.__alloc__() == 0, value.__alloc__()
+
 
 class Sub(bytearray):
     pass
-sub = Sub(b'abc')
 
 
 sub = Sub(b"abc")
