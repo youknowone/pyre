@@ -13850,6 +13850,61 @@ mod tests {
         }
     }
 
+    /// `raw_store_i` and `raw_store_f` share `_opimpl_raw_store`: each writes
+    /// the item while tracing and records one `RAW_STORE` of the value box
+    /// from its own register bank.
+    #[test]
+    fn a_raw_store_writes_and_records_the_value_of_its_bank() {
+        let _test_gil = crate::test_gil();
+        let fbits = 2.5f64.to_bits() as i64;
+        for (kind, value_box, value) in [
+            (JitArgKind::Int, OpRef::input_arg_int(2), 0x0123_4567_i64),
+            (JitArgKind::Float, OpRef::input_arg_float(2), fbits),
+        ] {
+            let mut items = [0i64; 2];
+            let base = items.as_mut_ptr() as i64;
+            let mut b = JitCodeBuilder::new();
+            let value_type = if kind == JitArgKind::Float {
+                let descr = b.add_raw_float_array_descr();
+                b.raw_store_f(0, 1, 0, descr);
+                Type::Float
+            } else {
+                let descr = b.add_raw_int_array_descr(8);
+                b.raw_store_i(0, 1, 2, descr);
+                Type::Int
+            };
+            let jitcode = b.finish();
+            let mut ctx = TraceCtx::for_test_types(&[Type::Int, Type::Int, value_type]);
+            let mut sym = DummySym;
+            let action = trace_jitcode_with_args(
+                &mut ctx,
+                &mut sym,
+                &jitcode,
+                0,
+                |_pc| 0,
+                &[
+                    (JitArgKind::Int, OpRef::input_arg_int(0), base),
+                    (JitArgKind::Int, OpRef::input_arg_int(1), 8),
+                    (kind, value_box, value),
+                ],
+            );
+            assert!(matches!(action, TraceAction::Continue), "{kind:?}");
+            assert_eq!(
+                unsafe { *(base as *const [i64; 2]) },
+                [0, value],
+                "{kind:?}"
+            );
+            let recorder = ctx.into_recorder();
+            let stores: Vec<_> = recorder
+                .ops()
+                .iter()
+                .filter(|op| op.opcode == OpCode::RawStore)
+                .collect();
+            assert_eq!(stores.len(), 1, "{kind:?}");
+            assert_eq!(stores[0].arg(2).to_opref(), value_box, "{kind:?}");
+        }
+    }
+
     /// `opimpl_getarrayitem_gc_f` reads one f64 and
     /// `_do_getarrayitem_gc_any` stores it with `getarrayitem_now_known`,
     /// so a second read of the same array and constant index is the cached
