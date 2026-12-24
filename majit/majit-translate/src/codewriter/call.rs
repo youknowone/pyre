@@ -1998,6 +1998,46 @@ impl CallDescriptor {
         self
     }
 
+    /// `descr.py get_call_descr` for the lltypes an IR type does not tell
+    /// apart on a target whose `Signed` has `signed_size` bytes and is
+    /// narrower than a longlong. A longlong has argument and result class
+    /// `'L'` (`map_type_to_argclass`), and `get_type_flag` gives it
+    /// `FLAG_FLOAT`, so such a result is not signed. A `Signed` or
+    /// `Unsigned` result has the size of the word unless the callee declares
+    /// another layout ([`Self::with_int_result_layout`]).
+    pub fn with_word_lltypes(
+        mut self,
+        args: &[Option<crate::translator::rtyper::lltypesystem::lltype::LowLevelType>],
+        result: Option<&crate::translator::rtyper::lltypesystem::lltype::LowLevelType>,
+        signed_size: usize,
+    ) -> Self {
+        use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+        assert_eq!(self.arg_classes.len(), args.len());
+        self.arg_classes = self
+            .arg_classes
+            .chars()
+            .zip(args)
+            .map(|(class, ty)| match ty {
+                Some(LowLevelType::SignedLongLong | LowLevelType::UnsignedLongLong) => 'L',
+                _ => class,
+            })
+            .collect();
+        let longlong = match result {
+            Some(LowLevelType::Signed) => return self.with_int_result_layout(true, signed_size),
+            Some(LowLevelType::Unsigned) => {
+                return self.with_int_result_layout(false, signed_size);
+            }
+            Some(LowLevelType::SignedLongLong) => CallResultErasedKey::SignedLongLong,
+            Some(LowLevelType::UnsignedLongLong) => CallResultErasedKey::UnsignedLongLong,
+            _ => return self,
+        };
+        self.result_type = 'L';
+        self.result_signed = false;
+        self.result_size = 8;
+        self.result_erased = longlong;
+        self
+    }
+
     /// `descr.py CallDescr.is_result_signed`: `result_flag == FLAG_SIGNED`.
     pub fn is_result_signed(&self) -> bool {
         self.result_signed
@@ -2103,6 +2143,61 @@ fn result_layout_key(result_type: Type) -> (char, bool, usize, CallResultErasedK
 mod call_descriptor_intern_tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn a_thirty_two_bit_descriptor_keeps_the_lltype_of_its_operands_and_result() {
+        use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+        let descr = |args: &[Type], result| {
+            CallDescriptor::from_signature(
+                args,
+                result,
+                EffectInfo::new(ExtraEffect::ElidableCannotRaise, OopSpecIndex::None),
+            )
+        };
+        let narrowing = descr(&[Type::Float, Type::Float], Type::Int).with_word_lltypes(
+            &[
+                Some(LowLevelType::SignedLongLong),
+                Some(LowLevelType::Float),
+            ],
+            Some(&LowLevelType::Signed),
+            4,
+        );
+        assert_eq!(narrowing.arg_classes, "Lf");
+        assert_eq!((narrowing.result_type, narrowing.result_size()), ('i', 4));
+        assert!(narrowing.is_result_signed());
+
+        for (lltype, erased) in [
+            (
+                LowLevelType::SignedLongLong,
+                CallResultErasedKey::SignedLongLong,
+            ),
+            (
+                LowLevelType::UnsignedLongLong,
+                CallResultErasedKey::UnsignedLongLong,
+            ),
+        ] {
+            let widening = descr(&[Type::Int], Type::Float).with_word_lltypes(
+                &[Some(LowLevelType::Signed)],
+                Some(&lltype),
+                4,
+            );
+            assert_eq!(widening.arg_classes, "i");
+            assert_eq!((widening.result_type, widening.result_size()), ('L', 8));
+            assert!(!widening.is_result_signed());
+            assert_eq!(widening.result_erased, erased);
+        }
+
+        // A fieldless enum is `Signed` to the graph and one byte to the callee.
+        let narrow = descr(&[Type::Int], Type::Int)
+            .with_word_lltypes(
+                &[Some(LowLevelType::Signed)],
+                Some(&LowLevelType::Signed),
+                4,
+            )
+            .with_int_result_layout(false, 1);
+        assert_eq!((narrow.result_type, narrow.result_size()), ('i', 1));
+        assert!(!narrow.is_result_signed());
+    }
 
     #[test]
     fn to_descr_ref_twice_on_one_call_descriptor_is_the_same_arc() {
@@ -19615,13 +19710,46 @@ impl CallControl {
         // Pyre's CallDescriptor stores the same structural cache key that
         // RPython's `cpu.calldescrof()` would use; the matching funcptr is
         // plumbed separately by callers.
-        let calldescr = CallDescriptor::from_signature(&arg_types, result_type, effectinfo);
+        let mut calldescr = CallDescriptor::from_signature(&arg_types, result_type, effectinfo);
+        if !crate::codewriter::longlong::is_64_bit() {
+            calldescr = Self::with_word_lltypes_of(calldescr, op);
+        }
+        // `concretetype` names the register bank, so a declared layout, which
+        // is what the callee returns, goes last.
         match declared_result_layout {
             Some((signed, size)) if result_type == Type::Int => {
                 calldescr.with_int_result_layout(signed, size)
             }
             _ => calldescr,
         }
+    }
+
+    /// [`CallDescriptor::with_word_lltypes`] of the call's own operands and
+    /// result.
+    fn with_word_lltypes_of(calldescr: CallDescriptor, op: &SpaceOperation) -> CallDescriptor {
+        use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
+        let arg_lltypes: Vec<Option<LowLevelType>> = match &op.kind {
+            OpKind::Call { args, .. } => args
+                .iter()
+                .map(|arg| match arg {
+                    LinkArg::Value(var) => var.concretetype(),
+                    LinkArg::Const(c) => c.concretetype.clone(),
+                })
+                .filter(|ty| *ty != Some(LowLevelType::Void))
+                .collect(),
+            OpKind::IndirectCall { args, .. } => args
+                .iter()
+                .map(|var| var.concretetype())
+                .filter(|ty| *ty != Some(LowLevelType::Void))
+                .collect(),
+            other => panic!("getcalldescr called on non-call op: {other:?}"),
+        };
+        let result_lltype = op.result.as_ref().and_then(|var| var.concretetype());
+        calldescr.with_word_lltypes(
+            &arg_lltypes,
+            result_lltype.as_ref(),
+            crate::layout::target_signed_size(),
+        )
     }
 
     /// RPython: calldescr_canraise(calldescr) (call.py).
