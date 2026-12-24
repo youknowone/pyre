@@ -131,9 +131,8 @@ with warnings.catch_warnings(record=True) as caught:
         },
     )
     assert len(caught) == 1
-    # A loader-provided source line feeds the direct stderr fallback only;
-    # WarningMessage.line remains None.
-    assert caught[0].line is None
+    # `WarningMessage.line` is not asserted here or below: 3.15.0 leaves it
+    # None, and later 3.15 builds pass the line that the loader returned.
 
 # module_globals is read through __spec__.loader; naming the loader only as
 # __loader__, or disagreeing with __spec__.loader, is deprecated and warns

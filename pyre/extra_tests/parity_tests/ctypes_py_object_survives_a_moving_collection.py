@@ -152,25 +152,19 @@ none_pointer = ctypes.cast(none_pointer_base, ctypes.POINTER(ctypes.py_object))
 none_pointer[0] = None
 assert "0" not in none_pointer._objects
 
-# After CFuncPtr.__del__, a later call still reaches the Python callable.
+# The release of the thunk and of the prepared cif is internal: the type has no
+# `__del__` to call by hand.
+assert not hasattr(ctypes._CFuncPtr, "__del__")
+
+
 @ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int)
 def cb(x):
     return x + 1
 
 
-recorded = cb(1)
-d = getattr(cb, "__del__", None)
-if d is not None:
-    d()
-    d()
-    assert cb(1, 2) == 2
-    try:
-        bool(cb)
-        raise AssertionError("bool(cb) after __del__")
-    except TypeError:
-        pass
-    assert cb(1) == 2
 assert cb(1) == 2
+assert cb(1, 2) == 2
+assert bool(cb)
 
 # CFuncPtr.__call__: a Python callback given more than CTYPES_MAX_ARGCOUNT
 # arguments raises ArgumentError before cdecl surplus truncation.
@@ -181,7 +175,7 @@ except Exception as e:
     print(e)
 
 # A CFUNCTYPE wrapping a native address: CFuncPtr._get_address is the
-# buffer word, and 3.15 has no CFuncPtr.__del__, so the call still runs.
+# buffer word.
 @ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_int)
 def kept(x):
     return x + 1
