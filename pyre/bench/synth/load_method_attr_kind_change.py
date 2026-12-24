@@ -10,6 +10,11 @@
 #
 # decay=0 because a minor-collection `JitCounter` decay inside a guard window
 # makes guard_failures follow the nursery size.
+#
+# The collection before the loops makes the objects above old.  A GUARD_VALUE
+# counts its failures per value address (`compile.py must_compile`), so an
+# object that a minor collection moves between two failures starts a new count.
+# A core build has no `gc` and skips it.
 try:
     import pypyjit
 
@@ -44,6 +49,12 @@ def run(targets, n):
 a = io.BytesIO(b"x" * 9)
 b = io.StringIO("x" * 9)
 c = Plain()
+try:
+    import gc
+
+    gc.collect()
+except ImportError:
+    pass
 total = 0
 for _ in range(40):
     for group in ([a], [b], [c], [a, b, c], [a, b], [b, c]):
