@@ -21618,7 +21618,11 @@ pub fn exec_or_eval(
         // for a module or class frame, an independent snapshot for an
         // optimized one.  The snapshot is what keeps `exec("y = 1")` inside a
         // function from adding `y` to that function's locals.
-        implicit_caller_locals = unsafe { (*caller_frame).frame_locals_snapshot()? };
+        //
+        // The snapshot reads `locals_cells_stack_w`, so it needs the force of
+        // `rvirtualizable.py hook_access_field`, as in `topframe_for_locals`.
+        crate::executioncontext::jit_force_virtualizable(caller_frame);
+        implicit_caller_locals = unsafe { (*caller_anchor.live()).frame_locals_snapshot()? };
     }
     let implicit_locals_slot = if !implicit_caller_locals.is_null() {
         let slot = pyre_object::gc_roots::shadow_stack_len();
