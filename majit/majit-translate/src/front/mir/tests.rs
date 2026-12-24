@@ -89301,6 +89301,76 @@ fn look_inside_bump_of_field_interior_passes_parent() {
     );
 }
 
+/// `bump(&mut obj.f)` with `obj: &mut Obj<i64>` and `struct Obj<T> { f: T }`:
+/// the BindingKey copy rebuilds the field place with `T` bound to the owner's
+/// type argument, so `f` is the same scalar field as in the caller
+/// (`InteriorPtrRepr.__init__` `resulttype`).
+#[test]
+fn look_inside_bump_of_generic_owner_field_interior_passes_parent() {
+    let i64_ty = interior_i64();
+    let obj_ty = interior_adt_with(0, vec![i64_ty.clone()]);
+    let mut_obj = mut_ref(&obj_ty);
+    let mut_i64 = mut_ref(&i64_ty);
+    let unit = interior_unit();
+    let field_place = interior_field(1, &mut_obj, &obj_ty, &i64_ty, 0);
+    let p_place = interior_place(2, &mut_i64);
+    let caller = interior_caller(
+        "call_bump_generic_f",
+        1,
+        vec![mut_obj.clone()],
+        unit.clone(),
+        vec![
+            interior_local(0, None, &unit),
+            interior_local(1, Some("obj"), &mut_obj),
+            interior_local(2, Some("p"), &mut_i64),
+        ],
+        vec![
+            interior_bb(
+                vec![assign_mut_field_borrow(p_place.clone(), field_place)],
+                interior_call(
+                    1,
+                    vec![interior_copy(p_place)],
+                    interior_place(0, &unit),
+                    1,
+                    2,
+                ),
+            ),
+            interior_bb(vec![], interior_return()),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    );
+    let generic_obj = interior_struct(
+        0,
+        &["fixture", "Obj"],
+        &[("f", serde_json::json!({"TypeVar": {"Bound": [0, 0]}}))],
+        8,
+        &[0],
+        false,
+    );
+    let llbc = llbc_with_types(
+        "fixture",
+        vec![generic_obj],
+        vec![caller, bump_mut_i64_fun()],
+    );
+    let (_, cache) = super::lower_function_with_binding_cache(&llbc, "call_bump_generic_f")
+        .expect("lower bump(&mut obj.f) of a generic owner");
+    let copies = cache.graphs_for_fn(1);
+    assert_eq!(copies.len(), 1, "one BindingKey copy of bump");
+    let ops = graph_ops(copies[0]);
+    let parent = copies[0]
+        .block(copies[0].startblock)
+        .inputargs
+        .first()
+        .expect("bump BindingKey copy has the parent inputarg");
+    assert!(
+        ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::FieldRead { field, base, .. } if field.name == "f" && base == parent
+        )),
+        "*x must getfield f on the parent; ops={ops:?}"
+    );
+}
+
 /// Same `FieldInteriorDictKey` shares one `cachedgraph`; a different field
 /// is another copy (`specialize_argtype`).
 #[test]
