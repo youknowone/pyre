@@ -3335,6 +3335,9 @@ pub(crate) unsafe fn tuple_slice_startstop(
     } else {
         tuple_getslice_step1_block(obj, start as i64, slicelength)
     };
+    if pyre_object::gc_hook::gc_alloc_failed_pending() && block.is_null() {
+        return pyre_object::PY_NULL;
+    }
     pyre_object::tupleobject::wraptuple(block)
 }
 
@@ -3370,6 +3373,9 @@ unsafe fn tuple_descr_getslice(obj: PyObjectRef, index: PyObjectRef) -> PyResult
     } else {
         tuple_getslice_advanced_block(obj_now, start, step, slicelength)
     };
+    if pyre_object::gc_hook::gc_alloc_failed_pending() && block.is_null() {
+        return Err(crate::runtime_ops::fetch_memory_error());
+    }
     Ok(pyre_object::tupleobject::wraptuple(block))
 }
 
@@ -3386,6 +3392,8 @@ unsafe fn tuple_has_wrappeditems(obj: PyObjectRef) -> bool {
 /// `@jit.oopspec("newlist_clear(count)")`). A traced call is
 /// `new_array_clear`; the body is the interpreter's allocation. No root
 /// bracket. The fill loop stays in this body so the step-1 caller has none.
+/// A refused allocation returns null with MemoryError pending; the host
+/// block is only for a missing collector.
 #[inline(never)]
 #[majit_macros::oopspec("newlist_clear(count)")]
 pub(crate) unsafe fn tuple_ll_newlist(count: i64) -> *mut pyre_object::object_array::ItemsBlock {
@@ -3395,6 +3403,9 @@ pub(crate) unsafe fn tuple_ll_newlist(count: i64) -> *mut pyre_object::object_ar
     let count = count as usize;
     if let Some(block) = pyre_object::object_array::alloc_cleared_ref_items_block_gc(count) {
         return block;
+    }
+    if pyre_object::gc_hook::gc_alloc_failed_pending() {
+        return std::ptr::null_mut();
     }
     pyre_object::object_array::alloc_tuple_items_block(&vec![pyre_object::PY_NULL; count])
 }
@@ -3429,6 +3440,9 @@ unsafe fn tuple_ll_listslice_startstop(
     let _roots = pyre_object::gc_roots::push_roots();
     let obj_slot = pyre_object::gc_roots::pin_roots(&[obj]);
     let dest = tuple_ll_newlist(slicelength);
+    if pyre_object::gc_hook::gc_alloc_failed_pending() && dest.is_null() {
+        return dest;
+    }
     // The pin operand has to be its own local. A cast in the call is not one.
     let dest_ref = dest as PyObjectRef;
     let dest_slot = pyre_object::gc_roots::shadow_stack_len();
@@ -3479,6 +3493,9 @@ pub unsafe fn tuple_getslice_advanced_array(
         let _roots = pyre_object::gc_roots::push_roots();
         let obj_slot = pyre_object::gc_roots::pin_roots(&[obj]);
         let block = tuple_ll_newlist(slicelength);
+        if pyre_object::gc_hook::gc_alloc_failed_pending() && block.is_null() {
+            return block;
+        }
         let obj_now = pyre_object::gc_roots::shadow_stack_get(obj_slot);
         let src = (*(obj_now as *const pyre_object::tupleobject::W_TupleObject)).wrappeditems;
         (
@@ -3511,6 +3528,9 @@ pub unsafe fn tuple_copy_boxed_items(
     let _roots = pyre_object::gc_roots::push_roots();
     let obj_slot = pyre_object::gc_roots::pin_roots(&[obj]);
     let block = tuple_ll_newlist(slicelength);
+    if pyre_object::gc_hook::gc_alloc_failed_pending() && block.is_null() {
+        return block;
+    }
     let block_ref = block as PyObjectRef;
     let block_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(block_ref);

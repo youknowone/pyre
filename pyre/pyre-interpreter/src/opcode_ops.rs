@@ -650,6 +650,9 @@ pub fn match_keys_value(subject: PyObjectRef, keys: PyObjectRef) -> Result<PyObj
     }
     Ok(if all_match {
         let block = unsafe { crate::baseobjspace::tuple_ll_newlist(value_count as i64) };
+        if pyre_object::gc_hook::gc_alloc_failed_pending() && block.is_null() {
+            return Err(crate::runtime_ops::fetch_memory_error());
+        }
         let block_slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root(block as PyObjectRef);
         for i in 0..value_count {
@@ -840,6 +843,9 @@ pub fn match_class_value(
 
     let n = extracted.len();
     let block = unsafe { crate::baseobjspace::tuple_ll_newlist(n as i64) };
+    if pyre_object::gc_hook::gc_alloc_failed_pending() && block.is_null() {
+        return Err(crate::runtime_ops::fetch_memory_error());
+    }
     let block_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = roots.pin_root(block as PyObjectRef);
     for i in 0..n {

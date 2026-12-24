@@ -6226,6 +6226,9 @@ pub fn pack_varargs(
         // `starargs_newtuple_copy`: the `*args` items are the tuple's own
         // `newlist_clear` block, then `wraptuple`.
         let block = unsafe { crate::baseobjspace::tuple_ll_newlist(extra_len as i64) };
+        if pyre_object::gc_hook::gc_alloc_failed_pending() && block.is_null() {
+            return Err(crate::runtime_ops::fetch_memory_error());
+        }
         let block_slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root(block as PyObjectRef);
         let mut i = 0usize;
