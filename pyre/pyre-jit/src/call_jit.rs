@@ -5779,7 +5779,7 @@ fn start_novable_bridge_session(
             .tracing_session()
             .meta_mut()
             .wire_rebuilt_inline_framestack();
-        if !wired {
+        if wired.is_err() {
             abort_active_bridge_trace("inline framestack not wired");
             return None;
         }

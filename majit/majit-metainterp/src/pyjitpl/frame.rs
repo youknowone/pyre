@@ -1469,11 +1469,12 @@ pub struct MIFrameStack {
     /// The extra-root walkers enter this struct by address.
     _gc_aliased: majit_ir::GcAliased,
     pub frames: Vec<MIFrame>,
-    /// `pyjitpl.py MetaInterp.free_frames_list` for the generated
-    /// `JitCodeMachine` adapter.  The machine borrows this wrapper instead of
-    /// the whole `MetaInterp`, so the wrapper must carry the paired free list
-    /// alongside the live `framestack`; they still have one owner and one
-    /// lifetime, just as the two upstream `MetaInterp` attributes do.
+    /// `pyjitpl.py MetaInterp.free_frames_list`: popped frames whose register
+    /// storage `MIFrame.setup` resets for the next `newframe`.  The
+    /// `JitCodeMachine` borrows this wrapper instead of the whole
+    /// `MetaInterp`, so the wrapper carries the free list alongside the live
+    /// `framestack`; they have one owner and one lifetime, just as the two
+    /// upstream `MetaInterp` attributes do.
     free_frames: Vec<MIFrame>,
 }
 
@@ -1535,6 +1536,13 @@ impl MIFrameStack {
     pub fn recycle_frame(&mut self, mut frame: MIFrame) {
         frame.cleanup_registers();
         self.free_frames.push(frame);
+    }
+
+    /// `MetaInterp.popframe` for every frame a finished walk left behind.
+    pub fn recycle_all(&mut self) {
+        while let Some(frame) = self.frames.pop() {
+            self.recycle_frame(frame);
+        }
     }
 
     /// Park the free list so a standalone walk can hand it to the next

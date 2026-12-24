@@ -220,8 +220,8 @@ pub use io_buffer::{
     io_buffer_write_fmt, jit_write_number_i64, jit_write_utf8_codepoint,
 };
 pub use jit_state::{
-    DeoptMaterializationCache, GuardResumeFrame, GuardResumeReg, JitState, PendingFieldWriteLayout,
-    ResumeDataResult, VrefVableBoxes, bridge_decode_red,
+    DeoptMaterializationCache, JitState, PendingFieldWriteLayout, ResumeDataResult, VrefVableBoxes,
+    bridge_decode_red,
 };
 pub use jitcode::{
     BC_GOTO, EmbeddedJitCodeTable, JitArgKind, JitCallArg, JitCode, JitCodeBuilder, RuntimeBhDescr,
@@ -505,7 +505,9 @@ pub fn is_bridge_walking() -> bool {
 }
 
 /// A bound residual saw a walk-local `Vm` or index and did not run.
-/// The walker checks this after the call and aborts to the merge point.
+/// The walker checks this after the call and aborts. The call is made again
+/// by whoever resumes, so a residual that requests this must not have
+/// changed anything.
 pub fn request_walk_abort() {
     WALK_ABORT_REQUESTED.with(majit_backend::arm_walk_latch);
 }

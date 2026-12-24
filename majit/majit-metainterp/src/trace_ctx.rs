@@ -1344,7 +1344,8 @@ impl TraceCtx {
             .unwrap_or(0)
     }
 
-    /// pyjitpl.py `MetaInterp.newframe` / `popframe` `portal_call_depth` ± 1.
+    /// pyjitpl.py `MetaInterp.newframe` / `popframe` `portal_call_depth` ± 1,
+    /// with the `call_ids` push or pop beside it.
     pub fn adjust_portal_call_depth(&self, delta: i32) {
         if let Some(f) = &self.portal_call_depth_adjust_fn {
             f(delta);

@@ -6690,7 +6690,7 @@ pub fn helper_section_catch_target(jitcode_index: i32, jitcode_pc: i32) -> Optio
 }
 
 /// `rclass.ll_issubclass` for `goto_if_exception_mismatch`. Same fallback
-/// as `Backend::bh_issubclass` / `MetaInterp::issubclass_of`: subclass
+/// as `Backend::bh_issubclass` / `default_issubclass`: subclass
 /// ranges when the GC descriptor published them, else exact typeptr.
 fn walker_ll_issubclass(typeptr: i64, bounding_class: i64) -> bool {
     if let (Some((cls_min, cls_max)), Some((subcls_min, _))) = (

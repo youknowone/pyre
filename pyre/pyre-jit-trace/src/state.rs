@@ -14461,30 +14461,6 @@ impl JitState for PyreJitState {
         })
     }
 
-    fn jitcode_at_resume_index(
-        index: i32,
-    ) -> Option<std::sync::Arc<majit_metainterp::jitcode::JitCode>> {
-        if index < 0 {
-            return None;
-        }
-        let index = index as usize;
-        if let Some(portal) = crate::jitcode_runtime::portal_metainterp_jitcode()
-            && portal.try_index() == Some(index)
-        {
-            return Some(portal);
-        }
-        if let Some(canonical) = crate::jitcode_runtime::get_jitcode_by_index(index) {
-            return Some(std::sync::Arc::new(
-                majit_metainterp::jitcode::JitCode::from_canonical((*canonical).clone()),
-            ));
-        }
-        // `resume.py jitcodes[jitcode_pos]`: function-entry traces number
-        // the per-CodeObject body (`run_perfn_walk`). Those live in
-        // `METAINTERP_SD.jitcodes` above the build-time table, which is
-        // also how `blackhole_from_resumedata` resolves the same index.
-        pyjitcode_for_jitcode_index(index as i32).map(|pjc| std::sync::Arc::clone(&pjc.jitcode))
-    }
-
     /// pyjitpl.py `handle_guard_failure` → `_prepare_resume_from_failure` →
     /// `interpret()` from the rebuilt resume framestack (`resume.py`
     /// `rebuild_from_resumedata`, one MIFrame per jitcode header). Generated
@@ -14494,7 +14470,7 @@ impl JitState for PyreJitState {
     fn trace_from_guard_resume_position<R: majit_metainterp::JitCodeRuntime>(
         ctx: &mut TraceCtx,
         _sym: &mut Self::Sym,
-        frames: &[majit_metainterp::GuardResumeFrame],
+        frames: &mut majit_metainterp::MIFrameStack,
         outer_program_pc: usize,
         runtime: &R,
     ) -> Option<TraceAction> {
@@ -19645,7 +19621,7 @@ mod tests {
     #[test]
     fn portal_guard_resume_hands_framestack_to_trace_walk() {
         let _test_gil = crate::TestGilGuard::acquire();
-        use majit_metainterp::{GuardResumeFrame, JitCodeBuilder, JitCodeRuntime};
+        use majit_metainterp::{JitCodeBuilder, JitCodeRuntime, MIFrame, MIFrameStack};
 
         struct LabelOnlyRuntime;
         impl JitCodeRuntime for LabelOnlyRuntime {
@@ -19657,19 +19633,13 @@ mod tests {
         let mut builder = JitCodeBuilder::new();
         builder.void_return();
         let jitcode = std::sync::Arc::new(builder.finish());
-        let frames = [GuardResumeFrame {
-            jitcode,
-            pc: 0,
-            regs: Vec::new(),
-            result_slot: None,
-            sub_idx: None,
-        }];
+        let mut frames = MIFrameStack::new(MIFrame::new(jitcode, 0));
         let mut ctx = crate::trace_ctx_for_test(0);
         let mut sym = PyreSym::new_uninit(OpRef::NONE);
         let action = PyreJitState::trace_from_guard_resume_position(
             &mut ctx,
             &mut sym,
-            &frames,
+            &mut frames,
             0,
             &LabelOnlyRuntime,
         );

@@ -278,8 +278,7 @@ where
         table[jitcode::insns::BC_NEW_ARRAY_CLEAR as usize] = Self::opimpl_new_array;
         table[jitcode::insns::BC_NEW_ARRAY_CLEAR_C as usize] = Self::opimpl_new_array;
         table[jitcode::insns::BC_NEWLIST_CLEAR as usize] = Self::opimpl_newlist_clear;
-        table[jitcode::insns::BC_CURRENT_TRACE_LENGTH as usize] =
-            Self::opimpl_current_trace_length;
+        table[jitcode::insns::BC_CURRENT_TRACE_LENGTH as usize] = Self::opimpl_current_trace_length;
         table[jitcode::insns::BC_INT_ISCONSTANT as usize] = Self::opimpl_int_isconstant;
         table[jitcode::insns::BC_REF_ISCONSTANT as usize] = Self::opimpl_ref_isconstant;
         table[jitcode::insns::BC_INT_ISVIRTUAL as usize] = Self::opimpl_int_isvirtual;
@@ -1140,14 +1139,7 @@ where
             let baseofs_reg = frame.next_reg() as usize;
             let bytes_reg = frame.next_reg() as usize;
             let dst = frame.next_reg() as usize;
-            (
-                addr_reg,
-                index_reg,
-                scale_reg,
-                baseofs_reg,
-                bytes_reg,
-                dst,
-            )
+            (addr_reg, index_reg, scale_reg, baseofs_reg, bytes_reg, dst)
         };
         let (addr_opref, addr) = self.read_ref_reg(ctx, addr_reg);
         let (index_opref, index) = self.read_int_reg(ctx, index_reg);
@@ -1211,14 +1203,7 @@ where
             let baseofs_reg = frame.next_reg() as usize;
             let bytes_reg = frame.next_reg() as usize;
             let dst = frame.next_reg() as usize;
-            (
-                addr_reg,
-                index_reg,
-                scale_reg,
-                baseofs_reg,
-                bytes_reg,
-                dst,
-            )
+            (addr_reg, index_reg, scale_reg, baseofs_reg, bytes_reg, dst)
         };
         let (addr_opref, addr) = self.read_ref_reg(ctx, addr_reg);
         let (index_opref, index) = self.read_int_reg(ctx, index_reg);
@@ -1397,9 +1382,7 @@ where
                 self.cpu
                     .bh_getfield_gc_r(
                         struct_ptr as usize,
-                        descr_ref
-                            .as_field_descr()
-                            .expect("GC ref field descriptor"),
+                        descr_ref.as_field_descr().expect("GC ref field descriptor"),
                     )
                     .0 as i64
             } else {
@@ -1817,9 +1800,9 @@ where
         // loaded GCREF is live across recording. Pin the Rust-local
         // copy; `record_op_with_descr` can collect.
         let loaded_pin = if loaded != 0 && majit_gc::gc_owns_object(loaded as usize) {
-            Some(majit_gc::shadow_stack::OwnerRootGuard::new(majit_ir::GcRef(
-                loaded as usize,
-            )))
+            Some(majit_gc::shadow_stack::OwnerRootGuard::new(
+                majit_ir::GcRef(loaded as usize),
+            ))
         } else {
             None
         };
@@ -4625,12 +4608,12 @@ where
         //         self.pc = next_exc_target
         //
         // `cls_of_box` (model.py) reads the runtime
-        // typeptr; `issubclass_of` mirrors the blackhole-side
+        // typeptr; `default_issubclass` mirrors the blackhole-side
         // resolution (`handler_goto_if_exception_mismatch` in
         // `blackhole.rs` calls `cpu.bh_issubclass`) over RPython
         // subclass ranges.
         let exc_typeptr = self.read_typeptr_from_exception(ctx, exc_value);
-        if !self.issubclass_of(exc_typeptr, bounding_vtable) {
+        if !crate::pyjitpl::default_issubclass(exc_typeptr, bounding_vtable) {
             self.frames.current_mut().code_cursor = target;
         }
         TraceAction::Continue
@@ -5279,7 +5262,10 @@ where
                 //     (leave_portal_frame=False).
                 let callee_scalar_state = sym.snapshot_inline_scalar_state();
                 let mut popped = self.frames.pop().expect("recursive-cut: framestack < 2");
-                let inline_entry = popped.inline_frame.then(|| ctx.inline_frames.pop()).flatten();
+                let inline_entry = popped
+                    .inline_frame
+                    .then(|| ctx.inline_frames.pop())
+                    .flatten();
                 // pyjitpl.py `popframe(leave_portal_frame=False)` still
                 // decrements `portal_call_depth` when `jitcode.jitdriver_sd`.
                 if popped.jitcode.jitdriver_sd().is_some() {
@@ -6153,6 +6139,9 @@ where
         let src = self.frames.current_mut().next_reg() as usize;
         let (opref, concrete) = self.read_int_reg(ctx, src);
         let target = self.frames.current_mut().return_i;
+        if target.is_none() && self.frames.len() > 1 {
+            return typed_return_without_caller_destination("BC_INT_RETURN", 'i', self.frames);
+        }
         if target.is_none() {
             self.capture_single_pass_finish(ctx, Some(Value::Int(concrete)));
         }
@@ -6181,7 +6170,7 @@ where
                 exc_value: 0,
             };
         } else {
-            return typed_return_without_caller_destination("BC_INT_RETURN", 'i', self.frames);
+            unreachable!("a typed return without a caller register is refused before the pop");
         }
         TraceAction::Continue
     }
@@ -6203,6 +6192,9 @@ where
         let value = self.frames.current_mut().next_u8() as i8 as i64;
         let opref = OpRef::ConstInt(value);
         let target = self.frames.current_mut().return_i;
+        if target.is_none() && self.frames.len() > 1 {
+            return typed_return_without_caller_destination("BC_INT_RETURN_C", 'i', self.frames);
+        }
         if target.is_none() {
             self.capture_single_pass_finish(ctx, Some(Value::Int(value)));
         }
@@ -6231,7 +6223,7 @@ where
                 exc_value: 0,
             };
         } else {
-            return typed_return_without_caller_destination("BC_INT_RETURN_C", 'i', self.frames);
+            unreachable!("a typed return without a caller register is refused before the pop");
         }
         TraceAction::Continue
     }
@@ -6249,6 +6241,9 @@ where
         let src = self.frames.current_mut().next_reg() as usize;
         let (opref, concrete) = self.read_ref_reg(ctx, src);
         let target = self.frames.current_mut().return_r;
+        if target.is_none() && self.frames.len() > 1 {
+            return typed_return_without_caller_destination("BC_REF_RETURN", 'r', self.frames);
+        }
         if target.is_none() {
             self.capture_single_pass_finish(
                 ctx,
@@ -6280,7 +6275,7 @@ where
                 exc_value: 0,
             };
         } else {
-            return typed_return_without_caller_destination("BC_REF_RETURN", 'r', self.frames);
+            unreachable!("a typed return without a caller register is refused before the pop");
         }
         TraceAction::Continue
     }
@@ -6298,6 +6293,9 @@ where
         let src = self.frames.current_mut().next_reg() as usize;
         let (opref, concrete) = self.read_float_reg(ctx, src);
         let target = self.frames.current_mut().return_f;
+        if target.is_none() && self.frames.len() > 1 {
+            return typed_return_without_caller_destination("BC_FLOAT_RETURN", 'f', self.frames);
+        }
         if target.is_none() {
             self.capture_single_pass_finish(
                 ctx,
@@ -6329,7 +6327,7 @@ where
                 exc_value: 0,
             };
         } else {
-            return typed_return_without_caller_destination("BC_FLOAT_RETURN", 'f', self.frames);
+            unreachable!("a typed return without a caller register is refused before the pop");
         }
         TraceAction::Continue
     }

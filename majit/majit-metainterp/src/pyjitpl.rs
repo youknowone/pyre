@@ -2326,7 +2326,7 @@ impl PartialTrace {
 /// Uses the active backend's GC subclass range table, matching
 /// `rclass.py ll_issubclass`.  The exact-match fallback is only
 /// for standalone fixtures that run without installed GC hooks.
-fn default_issubclass(typeptr: i64, bounding_class: i64) -> bool {
+pub(crate) fn default_issubclass(typeptr: i64, bounding_class: i64) -> bool {
     if let (Some((cls_min, cls_max)), Some((subcls_min, _))) = (
         majit_gc::subclass_range(bounding_class as usize),
         majit_gc::subclass_range(typeptr as usize),
@@ -2722,14 +2722,6 @@ pub struct MetaInterp<M: Clone> {
     /// lltype typeptr-at-offset-0 layout.
     pub(crate) cpu: std::sync::Arc<dyn crate::cpu::Cpu>,
 
-    /// model.py:266-273 + RPython `rclass.ll_issubclass` parity: callback
-    /// that decides whether `typeptr` is a subclass of `bounding_class`.
-    /// Default: `Some(default_issubclass)` — active GC subclass-range
-    /// lookup, matching `rclass.py ll_issubclass`. Mirrors the
-    /// blackhole-side resolution in `handler_goto_if_exception_mismatch`
-    /// (`blackhole.rs`).
-    pub(crate) issubclass: Option<fn(i64, i64) -> bool>,
-
     /// pyjitpl.py:2179 `self.metainterp.staticdata` — per-process
     /// static lookup tables (insns, descrs, indirectcalltargets,
     /// list_of_addr2name).  See [`MetaInterpStaticData`] for the
@@ -2748,11 +2740,6 @@ pub struct MetaInterp<M: Clone> {
     /// `popframe` (pyjitpl.py).  Initialized as empty by
     /// `initialize_state_from_start` and `rebuild_state_after_failure`.
     pub framestack: RefCell<crate::pyjitpl::MIFrameStack>,
-    /// pyjitpl.py `MetaInterp.free_frames_list` — popped frames whose
-    /// register storage can be reset by `MIFrame.setup` and reused by the next
-    /// inlined call. The list belongs to one MetaInterp exactly as upstream's
-    /// does; it is neither process-global nor thread-local.
-    pub free_frames_list: RefCell<Vec<crate::pyjitpl::MIFrame>>,
 
     /// pyjitpl.py `MetaInterp.portal_call_depth = 0` (class
     /// attribute, instance-mutated).  Counts the nesting depth of
@@ -3609,9 +3596,9 @@ fn walk_framestack_ref_regs(
 ) {
     for frame in frames.iter_mut() {
         // pyjitpl.py `MIFrame.greenkey` — `newframe` / `setup` stores
-        // the portal green boxes. Recycled `free_frames` /
-        // `free_frames_list` entries are reset by `setup_reused`
-        // before they are read again, so they are not walked.
+        // the portal green boxes. Recycled `free_frames` entries are
+        // reset by `setup_reused` before they are read again, so they
+        // are not walked.
         if let Some((_, gk)) = frame.greenkey.as_mut() {
             gk.walk_refs(&mut |g| visitor(g));
         }
@@ -3689,7 +3676,7 @@ impl<M: Clone> MetaInterp<M> {
     /// distinct meta-interpreter for one root or bridge attempt.
     /// `staticdata` is the one shared `MetaInterpStaticData`
     /// (`pyjitpl.py MetaInterp.__init__` `self.staticdata = staticdata`).
-    /// `cpu`, `result_type`, `issubclass`, and
+    /// `cpu`, `result_type`, and
     /// `guard_failure_diag_enabled` are copied so both objects observe the
     /// same shared values. The backend `Arc` is cloned, matching
     /// `pyjitpl.py MetaInterp.__init__` `self.cpu = staticdata.cpu`.
@@ -3701,7 +3688,6 @@ impl<M: Clone> MetaInterp<M> {
             Arc::clone(&self.cpu),
         ));
         fresh.result_type = self.result_type;
-        fresh.issubclass = self.issubclass;
         fresh.guard_failure_diag_enabled = self.guard_failure_diag_enabled;
         fresh
     }
@@ -3817,7 +3803,7 @@ impl<M: Clone> MetaInterp<M> {
     /// `compile.py _trace_and_compile_from_bridge`) drops them with the
     /// object; the reused one has to empty them at every attempt end.
     fn drop_leftover_active_trace_roots(&mut self) {
-        *self.framestack.get_mut() = crate::pyjitpl::MIFrameStack::empty();
+        self.framestack.get_mut().frames.clear();
         self.pending_vable_ptr.set(std::ptr::null());
         self.vable_array_lengths.clear();
     }
@@ -4821,10 +4807,8 @@ impl<M: Clone> MetaInterp<M> {
             pending_frontend_boxes: None,
             pending_frontend_box_types: None,
             cpu,
-            issubclass: Some(default_issubclass),
             staticdata,
             framestack: RefCell::new(crate::pyjitpl::MIFrameStack::empty()),
-            free_frames_list: RefCell::new(Vec::new()),
             portal_call_depth: Cell::new(0),
             call_ids: RefCell::new(Vec::new()),
             current_call_id: Cell::new(0),
@@ -6701,13 +6685,6 @@ impl<M: Clone> MetaInterp<M> {
         self.cpu = cpu;
     }
 
-    /// model.py:266-273 + RPython `rclass.ll_issubclass` — override the
-    /// default subclass test.  The default reads the active GC subclass
-    /// range table, falling back to exact-match only in standalone fixtures.
-    pub fn set_issubclass(&mut self, f: fn(i64, i64) -> bool) {
-        self.issubclass = Some(f);
-    }
-
     /// Set a callback for loop compilation events.
     pub fn set_on_compile_loop(
         &mut self,
@@ -7878,7 +7855,6 @@ impl<M: Clone> MetaInterp<M> {
     fn begin_attempt(&mut self) {
         // pyjitpl.py MetaInterp.__init__
         *self.portal_trace_positions.get_mut() = Some(Vec::new());
-        self.free_frames_list.get_mut().clear();
         self.last_exc_value.set(0);
         self.forced_virtualizable.set(0);
         self.partial_trace = None;
@@ -7896,7 +7872,8 @@ impl<M: Clone> MetaInterp<M> {
         self.last_exc_box = None;
         self.class_of_last_exc_is_const = false;
         self.ovf_flag = false;
-        *self.framestack.get_mut() = crate::pyjitpl::MIFrameStack::empty();
+        // `self.framestack = []` and `self.free_frames_list = []`.
+        *self.framestack.get_mut() = MIFrameStack::empty();
         self.pending_abort_green_key = None;
         self.pending_abort_reason.set(None);
         self.pending_abort_permanent = false;
@@ -7981,9 +7958,21 @@ impl<M: Clone> MetaInterp<M> {
     }
 
     fn hook_adjust_portal_call_depth(p: *const (), delta: i32) {
-        let meta = unsafe { &*(p as *const Self) };
-        meta.portal_call_depth
-            .set(meta.portal_call_depth.get() + delta);
+        unsafe { (*(p as *const Self)).adjust_portal_call_depth(delta) }
+    }
+
+    /// The `jitcode.jitdriver_sd` half of `pyjitpl.py MetaInterp.newframe`
+    /// (`delta` 1) and `popframe` (`delta` -1): `portal_call_depth`,
+    /// `call_ids` and `current_call_id` move together.
+    fn adjust_portal_call_depth(&self, delta: i32) {
+        self.portal_call_depth
+            .set(self.portal_call_depth.get() + delta);
+        if delta > 0 {
+            self.call_ids.borrow_mut().push(self.current_call_id.get());
+            self.current_call_id.set(self.current_call_id.get() + 1);
+        } else {
+            self.call_ids.borrow_mut().pop();
+        }
     }
 
     fn hook_unique_id_for_greenkey(p: *const (), jd_no: usize, greenkey: &PortalGreenKey) -> u64 {
@@ -8488,7 +8477,6 @@ impl<M: Clone> MetaInterp<M> {
         self.last_interpret_abort_reason = None;
         let _jitted = crate::JittedGuard::enter();
         let cpu = self.cpu.clone();
-        let issubclass = self.issubclass;
         let pending_exc_box = self.last_exc_box;
         let pending_exc_value = self.last_exc_value.get();
         let pending_exc_class_is_const = self.class_of_last_exc_is_const;
@@ -8512,7 +8500,6 @@ impl<M: Clone> MetaInterp<M> {
                     let mut machine =
                         crate::pyjitpl::JitCodeMachine::with_framestack(framestack, &[], &[]);
                     machine.set_cpu(cpu);
-                    machine.set_issubclass(issubclass);
                     machine.last_exception_box = pending_exc_box;
                     machine.last_exception_value = pending_exc_value;
                     machine.class_of_last_exc_is_const = pending_exc_class_is_const;
@@ -18008,8 +17995,7 @@ impl<M: Clone> MetaInterp<M> {
             }));
             ctx.portal_call_depth_adjust_fn = Some(Box::new(move |delta: i32| {
                 let meta = unsafe { &*(self_ptr as *const Self) };
-                meta.portal_call_depth
-                    .set(meta.portal_call_depth.get() + delta);
+                meta.adjust_portal_call_depth(delta);
             }));
             ctx.unique_id_for_greenkey_fn = Some(Box::new(move |jd_no, greenkey| {
                 let meta = unsafe { &*(self_ptr as *const Self) };
@@ -18525,12 +18511,6 @@ impl<M: Clone> MetaInterp<M> {
             header_pc: portal_pc,
             redboxes: Vec::new(),
         };
-        // `make_result_of_lastop` recovers the caller dest from bytecode.
-        // The walker writes that slot through the callee's `return_*`;
-        // copy the leftover `BC_INLINE_CALL` onto the rebuilt chain.
-        // A portal residual-call parent (`NoInlineCallSite`) keeps an
-        // empty dest, matching `bridge_from_guard_resume_position`.
-        let _ = self.wire_rebuilt_inline_framestack();
         self._handle_guard_failure(&mut portal_sym, portal_pc)
     }
 
@@ -18931,7 +18911,7 @@ impl<M: Clone> MetaInterp<M> {
     /// and does not interact with `MetaInterp::framestack` yet, so the
     /// helper just clears the stack to match the upstream invariant.
     pub fn reset_framestack_for_failure(&mut self) {
-        *self.framestack.get_mut() = crate::pyjitpl::MIFrameStack::empty();
+        self.framestack.get_mut().frames.clear();
     }
 
     /// pyjitpl.py `MIFrame.execute_varargs(opnum, argboxes, descr, exc, pure)`.
@@ -19932,7 +19912,7 @@ impl<M: Clone> MetaInterp<M> {
         // pyjitpl.py `initialize_state_from_start`: self.portal_call_depth = -1 # always one portal around
         self.portal_call_depth.set(-1);
         // pyjitpl.py `initialize_state_from_start`: self.framestack = []
-        *self.framestack.get_mut() = crate::pyjitpl::MIFrameStack::empty();
+        self.framestack.get_mut().frames.clear();
         self.call_ids.get_mut().clear();
         self.current_call_id.set(0);
         let pins = crate::trace_ctx::TraceCtx::pin_argbox_ref_roots(original_boxes);
@@ -19970,7 +19950,7 @@ impl<M: Clone> MetaInterp<M> {
         resume_pcs: &[i32],
     ) {
         self.portal_call_depth.set(-1);
-        *self.framestack.get_mut() = crate::pyjitpl::MIFrameStack::empty();
+        self.framestack.get_mut().frames.clear();
         self.call_ids.get_mut().clear();
         self.current_call_id.set(0);
         let count = resume_pcs.len().max(1);
@@ -20142,7 +20122,7 @@ impl<M: Clone> MetaInterp<M> {
         // then `newframe(jitcode)` and `setup_resume_at_op(pc)`. Each section
         // carries its own jitcode.
         self.portal_call_depth.set(-1);
-        *self.framestack.get_mut() = crate::pyjitpl::MIFrameStack::empty();
+        self.framestack.get_mut().frames.clear();
         self.call_ids.get_mut().clear();
         self.current_call_id.set(0);
         let jitcodes = std::sync::Arc::clone(&self.staticdata);
@@ -20270,10 +20250,17 @@ impl<M: Clone> MetaInterp<M> {
     /// (`resume.py rebuild_from_resumedata`). A pair that is not a
     /// matching `BC_INLINE_CALL` or `BC_RECURSIVE_CALL_*` is not a
     /// valid edge: `interpret` needs every `return_*` slot, so a failed
-    /// `inline_resume_site_for` declines the rebuilt stack. `false` is
-    /// the same abort `trace_bridge_via_interpret` used when the
-    /// innermost frame is not an inlined call.
-    pub fn wire_rebuilt_inline_framestack(&mut self) -> bool {
+    /// `inline_resume_site_for` declines the rebuilt stack. A caller with
+    /// neither a call site nor a result slot takes no result, which
+    /// `finishframe` needs only for a `resultbox`; a callee that does return
+    /// one aborts at its return.
+    ///
+    /// The rebuilt frames do not enter `TraceCtx.inline_frames`: `newframe`
+    /// gave them no greenkey, and `_opimpl_recursive_call` skips such a frame
+    /// when it counts the recursion.
+    pub fn wire_rebuilt_inline_framestack(
+        &mut self,
+    ) -> Result<(), crate::jitcode::InlineResumeSiteError> {
         let framestack = self.framestack.get_mut();
         let n = framestack.frames.len();
         for i in 0..n {
@@ -20290,7 +20277,7 @@ impl<M: Clone> MetaInterp<M> {
                 // `resulttypes`, not a leftover `BC_INLINE_CALL`
                 // (`JitCode::result_slot_at_pc`). Keep the section.
                 Err(crate::jitcode::InlineResumeSiteError::NoInlineCallSite) => None,
-                Err(_) => return false,
+                Err(why) => return Err(why),
             };
             let (caller, rest) = framestack.frames.split_at_mut(depth);
             let caller = &mut caller[depth - 1];
@@ -20299,9 +20286,6 @@ impl<M: Clone> MetaInterp<M> {
                 .as_ref()
                 .and_then(|site| site.result_slot())
                 .or_else(|| caller.jitcode.result_slot_at_pc(caller_pc));
-            if site.is_some() || slot.is_some() {
-                callee.inline_frame = true;
-            }
             if let Some(site) = site {
                 callee.return_i = site.return_i;
                 callee.return_r = site.return_r;
@@ -20322,7 +20306,7 @@ impl<M: Clone> MetaInterp<M> {
             caller._result_argcode = argcode;
             caller.result_arg_index = dst;
         }
-        n <= 1 || framestack.frames[n - 1].inline_frame
+        Ok(())
     }
 
     /// `resume.py` `ResumeDataBoxReader.consume_boxes`: pair each section's
@@ -20529,7 +20513,18 @@ impl<M: Clone> MetaInterp<M> {
                         "jitcode.py enumerate_vars walks the int, ref, and float banks only"
                     ),
                 };
-                let _ = ctx.try_set_opref_concrete(opref, stamped);
+                match value {
+                    // resume.py `decode_box`: `box = self.liveboxes[num]`;
+                    // `if box is None: box = self.load_box_from_cpu(num, kind)`.
+                    majit_ir::resumedata::RebuiltValue::Box(n, kind)
+                        if ctx.box_value(opref).is_none() =>
+                    {
+                        ctx.load_box_from_cpu(*n as u32, *kind, stamped);
+                    }
+                    _ => {
+                        let _ = ctx.try_set_opref_concrete(opref, stamped);
+                    }
+                }
             }
         };
         // SAFETY: `liveness_record_is_complete` proved the three count bytes
@@ -20679,13 +20674,10 @@ impl<M: Clone> MetaInterp<M> {
             && self.is_main_jitcode(&jitcode)
             && self.portal_trace_positions.borrow().is_some();
         // pyjitpl.py: reuse / allocate MIFrame, push onto framestack.
-        let reused = self.free_frames_list.borrow_mut().pop();
-        let mut frame = if let Some(mut frame) = reused {
-            frame.setup_reused(jitcode, 0, greenkey, history);
-            frame
-        } else {
-            crate::pyjitpl::MIFrame::setup(jitcode, 0, greenkey, history)
-        };
+        let mut frame = self
+            .framestack
+            .borrow_mut()
+            .take_frame(jitcode, 0, greenkey, history);
         // `newframe` increments depth for every portal, including resume
         // frames without a greenkey. The dispatcher's `popframe` paths
         // must decrement that same portal even when no ENTER was recorded.
@@ -20761,7 +20753,7 @@ impl<M: Clone> MetaInterp<M> {
     pub fn popframe(&self, mut history: Option<&mut TraceCtx>, leave_portal_frame: bool) {
         // pyjitpl.py:2463: frame = self.framestack.pop()
         let popped = self.framestack.borrow_mut().pop();
-        if let Some(mut frame) = popped {
+        if let Some(frame) = popped {
             // pyjitpl.py: jitdriver_sd → portal_call_depth/leave_portal_frame/call_ids.
             if let Some(jd_no) = frame.jitcode.jitdriver_sd() {
                 self.portal_call_depth.set(self.portal_call_depth.get() - 1);
@@ -20785,9 +20777,6 @@ impl<M: Clone> MetaInterp<M> {
                     }
                 }
             }
-            // pyjitpl.py: frame.cleanup_registers().
-            frame.cleanup_registers();
-            // `MetaInterp.popframe`'s `self.free_frames_list.append(frame)`.
             // Pair `push_inline_frame` only for the greenkey-bearing
             // push; the root has none.
             if frame.greenkey.is_some()
@@ -20795,7 +20784,9 @@ impl<M: Clone> MetaInterp<M> {
             {
                 history.pop_inline_frame();
             }
-            self.free_frames_list.borrow_mut().push(frame);
+            // `frame.cleanup_registers()`, then
+            // `self.free_frames_list.append(frame)`.
+            self.framestack.borrow_mut().recycle_frame(frame);
         }
     }
 
@@ -28637,6 +28628,7 @@ mod metainterp_static_data_tests {
         assert!(!meta.ovf_flag);
         assert_eq!(meta.trace_length_at_last_tco, -1);
         assert!(meta.framestack.get_mut().is_empty());
+        assert!(meta.framestack.get_mut().take_free_frames().is_empty());
         assert!(
             meta.portal_trace_positions
                 .borrow()
@@ -28649,6 +28641,23 @@ mod metainterp_static_data_tests {
         assert_eq!(meta.last_compiled_key, Some(0xC0DE));
         // Long-lived owner: the same WarmEnterState instance remains.
         assert_eq!(meta.warm_state_for_driver(0).threshold(), 10);
+    }
+
+    #[test]
+    fn rebuilt_caller_without_a_result_slot_is_wired_as_void() {
+        let _test_gil = crate::test_gil();
+        // pyjitpl.py `finishframe`: `make_result_of_lastop` runs only for a
+        // `resultbox`, so rebuilding needs no slot in the caller.
+        use crate::jitcode::JitCodeBuilder;
+        let mut meta = MetaInterp::<()>::new(0);
+        for _ in 0..2 {
+            let mut builder = JitCodeBuilder::new();
+            builder.void_return();
+            let jitcode = std::sync::Arc::new(builder.finish());
+            meta.framestack.get_mut().push(MIFrame::new(jitcode, 0));
+        }
+        assert_eq!(meta.wire_rebuilt_inline_framestack(), Ok(()));
+        assert_eq!(meta.framestack.get_mut().frames[0]._result_argcode, b'v');
     }
 
     #[test]
@@ -32682,6 +32691,14 @@ mod metainterp_static_data_tests {
             2,
             "current_call_id is monotonic"
         );
+
+        // A walk that cannot borrow the MetaInterp moves the same fields.
+        let hooked = std::ptr::addr_of!(meta) as *const ();
+        MetaInterp::<()>::hook_adjust_portal_call_depth(hooked, 1);
+        assert_eq!(*meta.call_ids.borrow(), vec![0, 2]);
+        assert_eq!(meta.current_call_id.get(), 3);
+        MetaInterp::<()>::hook_adjust_portal_call_depth(hooked, -1);
+        assert_eq!(*meta.call_ids.borrow(), vec![0]);
 
         meta.popframe_on_own_history(true);
         assert!(meta.call_ids.borrow().is_empty());

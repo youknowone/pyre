@@ -1792,6 +1792,7 @@ fn refuse_walk_local_ref_args(
         return None;
     }
     ctx.symbolic_residual_abort = true;
+    ctx.residual_refused_before_call = true;
     if crate::is_bridge_walking() || ctx.is_bridge_trace {
         ctx.deterministic_bridge_abort = true;
     }
@@ -1844,6 +1845,8 @@ impl Drop for ResidualRefRoot {
     }
 }
 
+/// The callee refused its arguments and did nothing
+/// ([`crate::request_walk_abort`]), so the blackhole makes this call.
 fn host_requested_walk_abort(
     ctx: &mut TraceCtx,
     func: usize,
@@ -1853,6 +1856,7 @@ fn host_requested_walk_abort(
         return None;
     }
     ctx.symbolic_residual_abort = true;
+    ctx.residual_refused_before_call = true;
     if crate::is_bridge_walking() || ctx.is_bridge_trace {
         ctx.deterministic_bridge_abort = true;
     }
@@ -2041,7 +2045,6 @@ pub struct JitCodeMachine<'mi, S, R> {
     pub(super) last_exception_value: i64,
     pub(super) class_of_last_exc_is_const: bool,
     cpu: std::sync::Arc<dyn crate::cpu::Cpu>,
-    issubclass: Option<fn(i64, i64) -> bool>,
     /// Outer interpreter pc captured BEFORE the
     /// `MIFrame::setup_call` reset (it sets `frame.pc = 0`),
     /// supplied by callers that walk through `setup_call` between
@@ -2142,9 +2145,7 @@ impl Drop for RecycleFramestackOnDrop {
 }
 
 pub fn recycle_framestack(mut stack: MIFrameStack) {
-    while let Some(frame) = stack.pop() {
-        stack.recycle_frame(frame);
-    }
+    stack.recycle_all();
     let parked = stack.take_free_frames();
     if parked.is_empty() {
         return;
@@ -3376,7 +3377,6 @@ where
             last_exception_value: 0,
             class_of_last_exc_is_const: false,
             cpu: crate::cpu::default_cpu(),
-            issubclass: None,
             outer_program_pc: None,
             // pyjitpl.py:2882 / :2916 — sentinel "no loop_header seen yet".
             seen_loop_header_for_jdindex: -1,
@@ -3395,10 +3395,6 @@ where
 
     pub fn set_cpu(&mut self, cpu: std::sync::Arc<dyn crate::cpu::Cpu>) {
         self.cpu = cpu;
-    }
-
-    pub fn set_issubclass(&mut self, issubclass: Option<fn(i64, i64) -> bool>) {
-        self.issubclass = issubclass;
     }
 
     /// Called by [`trace_jitcode`]-style entry points that go through
@@ -3515,19 +3511,6 @@ where
             &ctx.recorder.arena,
         );
         self.cpu.cls_of_box(&const_box)
-    }
-
-    /// rclass.ll_issubclass parity (mirrors the blackhole-side
-    /// `handler_goto_if_exception_mismatch` in `blackhole.rs`).
-    /// `set_issubclass` wires the active
-    /// backend/MetaInterp subclass-range resolver; the standalone fallback
-    /// is exact-match only for fixtures without a GC descriptor.
-    fn issubclass_of(&self, typeptr: i64, bounding_class: i64) -> bool {
-        if let Some(callback) = self.issubclass {
-            callback(typeptr, bounding_class)
-        } else {
-            typeptr == bounding_class
-        }
     }
 
     /// pyjitpl.py `MetaInterp.clear_exception()`:
@@ -5127,8 +5110,12 @@ where
         sym: &mut S,
         runtime: &R,
     ) -> TraceAction {
-        if crate::take_walk_abort() || majit_backend::take_null_mem_access() {
+        // The last instruction is over: a call that refused its arguments did
+        // nothing and is made again, a null memory access is not repeated.
+        let refused_call = crate::take_walk_abort();
+        if refused_call || majit_backend::take_null_mem_access() {
             ctx.symbolic_residual_abort = true;
+            ctx.residual_refused_before_call = refused_call;
             if crate::is_bridge_walking() || ctx.is_bridge_trace {
                 ctx.deterministic_bridge_abort = true;
             }
@@ -6163,14 +6150,18 @@ where
 /// shape as the green write `lower_stmt_fallback` used to discard, one layer
 /// down.
 ///
-/// Return [`TraceAction::Abort`]: discard the trace and let the interpreter
-/// answer. `check.py` treats a default-hook `panicked at` on stderr as
-/// JIT-PANIC even when `run_to_end`'s `catch_unwind` would convert it.
+/// Return [`TraceAction::Abort`] with the callee still stacked and its cursor
+/// back on the return, so the blackhole runs that instruction rather than
+/// resuming the caller without the value. `check.py` treats a default-hook
+/// `panicked at` on stderr as JIT-PANIC even when `run_to_end`'s
+/// `catch_unwind` would convert it.
 fn typed_return_without_caller_destination(
     insn: &str,
     argcode: char,
-    frames: &MIFrameStack,
+    frames: &mut MIFrameStack,
 ) -> TraceAction {
+    let callee = frames.current_mut();
+    callee.code_cursor = callee.last_opcode_position;
     if crate::majit_log_enabled() {
         let depth = frames.frames.len();
         let callee = frames.frames.last();
@@ -6521,20 +6512,12 @@ fn publish_walk_abort_handoff_from_frames(
 /// The other entries in this file start a walk at a position the interpreter
 /// is re-enterable at — jitcode entry, or a merge point — and derive the
 /// register file by running forward from it.  A guard is neither: it sits
-/// mid-opcode, so the register file cannot be re-derived and has to be handed
-/// over.  `frames` is that file, one entry per rebuilt frame and one register
-/// per live register within it.
+/// mid-opcode, so the register file comes from the rebuild.
 ///
-/// `frames` arrives in the resume stream's own order — outermost caller first
-/// — and is pushed in that order, so the walk resumes in the innermost frame
-/// with its callers underneath it, which is where `rebuild_from_resumedata`
-/// leaves `metainterp.framestack`.  A frame below the
-/// top is suspended inside a `BC_INLINE_CALL`, and the two things that call
-/// left on the live frames are restored here rather than re-derived: the
-/// caller's own `_result_argcode` / `result_arg_index`, which the next
-/// snapshot capture reads to blank the not-yet-written result register
-/// (`opencoder.py _ensure_parent_resumedata`), and the callee's `return_*`,
-/// which its typed return writes through (`make_result_of_lastop`).
+/// `frames` is `MetaInterp.framestack` as
+/// `rebuild_portal_framestack_from_resumedata` left it, with
+/// `wire_rebuilt_inline_framestack` having restored what each suspended
+/// `BC_INLINE_CALL` had left on its two frames.
 ///
 /// `outer_program_pc` is the interpreter-space anchor `run_to_end` reports
 /// portal positions against; the guard's own position is jitcode-space and
@@ -6542,7 +6525,7 @@ fn publish_walk_abort_handoff_from_frames(
 pub fn trace_jitcode_at_resume_framestack<S, R>(
     ctx: &mut TraceCtx,
     sym: &mut S,
-    frames: &[crate::jit_state::GuardResumeFrame],
+    frames: &mut MIFrameStack,
     outer_program_pc: usize,
     runtime: &R,
 ) -> TraceAction
@@ -6550,151 +6533,31 @@ where
     S: JitCodeSym,
     R: JitCodeRuntime,
 {
-    if frames
-        .first()
-        .is_some_and(|frame| refuse_reachable_symbolic_residuals(&frame.jitcode))
-    {
-        return TraceAction::Abort;
-    }
-    run_resume_framestack(ctx, sym, frames, outer_program_pc, runtime)
-}
-
-fn run_resume_framestack<S, R>(
-    ctx: &mut TraceCtx,
-    sym: &mut S,
-    frames: &[crate::jit_state::GuardResumeFrame],
-    outer_program_pc: usize,
-    runtime: &R,
-) -> TraceAction
-where
-    S: JitCodeSym,
-    R: JitCodeRuntime,
-{
-    let mut standalone = StandaloneFrameStack::new();
-    // pyjitpl.py `initialize_state_from_guard_failure`:
-    // `portal_call_depth = -1` then `newframe` per resume section
-    // (`jitcode.jitdriver_sd` increments). Unique interpret walks a
-    // StandaloneFrameStack; `portal_call_depth_fn` still samples
-    // MetaInterp.portal_call_depth, so seed it the same way. Depth 0 is
-    // the outermost portal; inner merges must not publish last_mp / CRN.
-    {
-        let current = ctx.portal_call_depth();
-        ctx.adjust_portal_call_depth(-1 - current);
-    }
-    for (depth, resume_frame) in frames.iter().enumerate() {
-        let mut frame = standalone.frames.take_frame(
-            resume_frame.jitcode.clone(),
-            resume_frame.pc,
-            None,
-            Some(ctx),
-        );
-        if let Some(jd) = resume_frame.jitcode.jitdriver_sd() {
-            ctx.adjust_portal_call_depth(1);
-            // Resume rebuild does not record ENTER_PORTAL_FRAME
-            // (`newframe` greenkey is None). `portal_entered` still
-            // pairs popframe's depth decrement.
-            frame.portal_entered = true;
-            frame.portal_jd = jd;
-        }
-        // `resume.py rebuild_from_resumedata` does `newframe`, then
-        // `setup_resume_at_op`, then `consume_boxes` into that frame's
-        // registers. The resume list already holds the portal reds.
-        for reg in &resume_frame.regs {
-            let index = reg.index as usize;
-            let bank_regs = match reg.bank {
-                majit_ir::Type::Ref => &mut frame.ref_regs,
-                majit_ir::Type::Float => &mut frame.float_regs,
-                _ => &mut frame.int_regs,
-            };
-            // A register the jitcode does not declare is one the guard cannot
-            // have been holding, so there is no value to lose by skipping it —
-            // and indexing past the bank would panic on a mismatch that is
-            // already recoverable.
-            if index >= bank_regs.len() {
-                continue;
-            }
-            bank_regs[index] = Some(reg.opref);
-            let stamped = match reg.bank {
-                majit_ir::Type::Ref => Value::Ref(majit_ir::GcRef(reg.value as usize)),
-                majit_ir::Type::Float => Value::Float(f64::from_bits(reg.value as u64)),
-                _ => Value::Int(reg.value),
-            };
-            // `resume.py consume_boxes` stores the box; the value was
-            // attached at `load_box_from_cpu` (`GuardResumeFrame.regs` producer).
-            debug_assert_box_holds(ctx, reg.opref, stamped);
-        }
-        // A register the guard did not keep live is absent from resume
-        // data. The first opcode after the guard can still read it as an
-        // INLINE_CALL arg (from_exc_object's completed body is one such
-        // site). Seed a null/zero so interpret does not panic; a later
-        // use of a truly-live missing box is a liveness bug to fix.
-        for r in 0..frame.ref_regs.len() {
-            if frame.ref_regs[r].is_none() {
-                frame.ref_regs[r] = Some(ctx.const_ref(0));
-            }
-        }
-        for r in 0..frame.int_regs.len() {
-            if frame.int_regs[r].is_none() {
-                frame.int_regs[r] = Some(ctx.const_int(0));
-            }
-        }
-        // The walker reads from `code_cursor`; `pc` is what a snapshot taken
-        // inside this frame reports. `setup_resume_at_op` is both.
-        frame.code_cursor = resume_frame.pc;
-        frame.pc = resume_frame.pc;
-        if depth > 0 {
-            // What `BC_INLINE_CALL` marks its pushed frame with, and what the
-            // return path reads back to decide whether to pop the ctx's inline
-            // ledger with it.
-            frame.inline_frame = true;
-        }
-        standalone.frames.push(frame);
-        if depth == 0 {
-            continue;
-        }
-        // The caller's half of the suspended call, in the shape
-        // `BC_INLINE_CALL` left it: the callee frame it pushed carries the
-        // caller register its typed return writes to, and the caller itself
-        // carries the same slot for the next snapshot to blank.
-        let caller_index = depth - 1;
-        let caller_pc = frames[caller_index].pc;
-        if let Some(sub_idx) = resume_frame.sub_idx {
-            ctx.push_inline_frame((sub_idx, caller_pc), u32::MAX);
-        }
-        let (argcode, dst) = match frames[caller_index].result_slot {
-            Some((JitArgKind::Int, dst)) => {
-                standalone.frames.frames[depth].return_i = Some(dst);
-                (b'i', Some(dst))
-            }
-            Some((JitArgKind::Ref, dst)) => {
-                standalone.frames.frames[depth].return_r = Some(dst);
-                (b'r', Some(dst))
-            }
-            Some((JitArgKind::Float, dst)) => {
-                standalone.frames.frames[depth].return_f = Some(dst);
-                (b'f', Some(dst))
-            }
-            None => (b'v', None),
-        };
-        let caller = &mut standalone.frames.frames[caller_index];
-        caller._result_argcode = argcode;
-        caller.result_arg_index = dst;
-    }
-
-    let mut machine = JitCodeMachine::<S, _>::with_framestack(&mut standalone.frames, &[], &[]);
+    let mut machine = JitCodeMachine::<S, _>::with_framestack(frames, &[], &[]);
     machine.set_outer_program_pc(outer_program_pc);
     machine.set_cpu(ctx.metainterp_cpu.clone());
     // pyjitpl.py `_handle_guard_failure`: `prepare_resume_from_failure`
-    // then `interpret()`. Unique walk of an exception-guard bridge has
-    // no MetaInterp machine, so the same sequence runs here before
-    // `run_to_end`.
+    // then `interpret()`.
     let action = match machine.prepare_resume_from_failure(ctx) {
         TraceAction::Continue => machine.run_to_end(ctx, sym, runtime),
         other => other,
     };
     let last_exc_value = machine.live_last_exc_value(ctx);
     drop(machine);
-    publish_walk_abort_handoff(ctx, &action, &mut standalone, last_exc_value);
+    // `pyjitpl.py handle_guard_failure` answers every `SwitchToBlackhole` with
+    // `run_blackhole_interp_to_cancel_tracing` on the live framestack. A fresh
+    // trace whose instruction panicked, or whose residual was refused, replays
+    // the source opcode from its merge point instead; this walk started
+    // mid-opcode and the resume data is already applied, so its frames are the
+    // only position there is. The blackhole runs next the instruction that
+    // panicked or the call that was refused; a walk that stopped after an
+    // instruction finished goes on behind it.
+    let panicked = std::mem::replace(&mut ctx.abort_after_panic, false);
+    ctx.symbolic_residual_abort = false;
+    if panicked {
+        ctx.residual_refused_before_call = true;
+    }
+    publish_walk_abort_handoff_from_frames(ctx, &action, frames, last_exc_value);
     action
 }
 
@@ -6763,9 +6626,7 @@ where
     if refuse_reachable_symbolic_residuals(jitcode) {
         return TraceAction::Abort;
     }
-    while let Some(frame) = frames.pop() {
-        frames.recycle_frame(frame);
-    }
+    frames.recycle_all();
     let frame = setup_frame_from_merge_point(
         ctx,
         frames,
@@ -12744,6 +12605,148 @@ mod tests {
         );
     }
 
+    /// A guard-resume walk over `jitcode`, entered at pc 0. Returns the
+    /// framestack the blackhole gets and how often the prefix residual ran.
+    fn abort_guard_resume_walk(mut ctx: TraceCtx, jitcode: JitCode) -> (MIFrameStack, usize) {
+        let before = RESIDUAL_PREFIX_CALLS.load(std::sync::atomic::Ordering::Relaxed);
+        ctx.is_bridge_trace = true;
+        let mut sym = DummySym;
+        let mut frames = MIFrameStack::empty();
+        let frame = frames.take_frame(std::sync::Arc::new(jitcode), 0, None, Some(&mut ctx));
+        frames.push(frame);
+        let action = trace_jitcode_at_resume_framestack(
+            &mut ctx,
+            &mut sym,
+            &mut frames,
+            41,
+            &ClosureRuntime::new(|_pc| 0),
+        );
+        assert!(matches!(action, TraceAction::Abort), "got {action:?}");
+        assert!(!ctx.abort_after_panic && !ctx.symbolic_residual_abort);
+        assert!(
+            frames.is_empty(),
+            "the live framestack moves to the blackhole"
+        );
+        let stack = ctx
+            .aborted_framestack
+            .take()
+            .expect("the resume data is applied, so only the live frames can finish the opcode");
+        let calls = RESIDUAL_PREFIX_CALLS.load(std::sync::atomic::Ordering::Relaxed) - before;
+        (stack, calls)
+    }
+
+    #[test]
+    fn guard_resume_walk_that_panics_resumes_at_the_instruction_that_panicked() {
+        let _test_gil = crate::test_gil();
+        let _counter_guard = SYMBOLIC_RESIDUAL_COUNTER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut builder = JitCodeBuilder::new();
+        let concrete_idx = builder.add_fn_ptr(residual_count_prefix as *const ());
+        builder.residual_call_void_canonical_via_target_with_effect_info(
+            concrete_idx,
+            &[],
+            residual_effect(majit_ir::descr::ExtraEffect::CannotRaise),
+        );
+        // No instruction writes int r3.
+        builder.int_return(3);
+        let jitcode = builder.finish();
+        let failing_pc = *jitcode.startpoints.as_ref().unwrap().iter().max().unwrap();
+
+        let (stack, calls) = abort_guard_resume_walk(TraceCtx::for_test(0), jitcode);
+        assert_eq!(calls, 1);
+        let top = stack.frames.last().unwrap();
+        assert_eq!(
+            (top.pc, top.code_cursor),
+            (failing_pc, failing_pc),
+            "the blackhole runs the failed instruction, not the residual before it"
+        );
+    }
+
+    #[test]
+    fn guard_resume_walk_that_refuses_a_residual_resumes_at_that_call() {
+        let _test_gil = crate::test_gil();
+        let _counter_guard = SYMBOLIC_RESIDUAL_COUNTER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let symbolic = majit_jitcode::codewriter::call::symbolic_fnaddr_for_segments([
+            "symbolic_residual_on_a_guard_resume_walk",
+        ]);
+        let build = |asm: &mut majit_jitcode::codewriter::assembler::Assembler, prefix_effect| {
+            let mut builder = JitCodeBuilder::new();
+            builder.load_const_i_value(0, symbolic);
+            let concrete_idx = builder.add_fn_ptr(residual_count_prefix as *const ());
+            builder.residual_call_void_canonical_via_target_with_effect_info(
+                concrete_idx,
+                &[],
+                residual_effect(prefix_effect),
+            );
+            builder.live(asm, &[], &[], &[]);
+            let symbolic_idx = builder.add_fn_ptr(symbolic as usize as *const ());
+            builder.residual_call_void_canonical_via_target_with_effect_info(
+                symbolic_idx,
+                &[],
+                residual_effect(majit_ir::descr::ExtraEffect::CannotRaise),
+            );
+            builder.finish()
+        };
+
+        // Neither whether the residual before it committed nor whether its
+        // funcptr is a constant or a register changes which call never ran.
+        for (effect, in_register) in [
+            (majit_ir::descr::ExtraEffect::CannotRaise, false),
+            (majit_ir::descr::ExtraEffect::CannotRaise, true),
+            (majit_ir::descr::ExtraEffect::CanRaise, true),
+        ] {
+            let mut asm = majit_jitcode::codewriter::assembler::Assembler::new();
+            let mut jitcode = build(&mut asm, effect);
+            let symbolic_pc = *jitcode.startpoints.as_ref().unwrap().iter().max().unwrap();
+            if in_register {
+                jitcode.body_mut().code[symbolic_pc + 1] = 0;
+            }
+            let refusals =
+                || SYMBOLIC_RESIDUAL_TRACE_ABORTS.load(std::sync::atomic::Ordering::Relaxed);
+            let before = refusals();
+            let ctx = context_with_liveness(&[], &asm);
+            let (stack, calls) = abort_guard_resume_walk(ctx, jitcode);
+            assert_eq!((calls, refusals() - before), (1, 1));
+            let top = stack.frames.last().unwrap();
+            assert_eq!((top.pc, top.code_cursor), (symbolic_pc, symbolic_pc));
+        }
+    }
+
+    #[test]
+    fn guard_resume_walk_repeats_a_call_only_when_the_callee_refused_it() {
+        let _test_gil = crate::test_gil();
+        let _counter_guard = SYMBOLIC_RESIDUAL_COUNTER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        extern "C" fn refuse() {
+            crate::request_walk_abort();
+        }
+        extern "C" fn finish_with_a_null_access() {
+            crate::note_residual_committed();
+            majit_backend::note_null_mem_access();
+        }
+        for (callee, repeated) in [
+            (refuse as *const (), true),
+            (finish_with_a_null_access as *const (), false),
+        ] {
+            let mut builder = JitCodeBuilder::new();
+            let idx = builder.add_fn_ptr(callee);
+            builder.residual_call_void_canonical_via_target_with_effect_info(
+                idx,
+                &[],
+                residual_effect(majit_ir::descr::ExtraEffect::CannotRaise),
+            );
+            let behind = builder.current_pos();
+            builder.void_return();
+            let (stack, _) = abort_guard_resume_walk(TraceCtx::for_test(0), builder.finish());
+            let pc = stack.frames.last().unwrap().pc;
+            assert_eq!(pc, if repeated { 0 } else { behind });
+        }
+    }
+
     /// A side-effecting bound residual (`EF_CAN_RAISE`) then an unbound
     /// symbolic target: replay would apply the residual twice, so the
     /// publisher keeps the live framestack (`pyjitpl.py`
@@ -14756,6 +14759,10 @@ mod tests {
             matches!(action, TraceAction::Abort),
             "a typed return with no caller destination must abort the trace, got {action:?}",
         );
+        let stack = ctx.aborted_framestack.take().unwrap();
+        assert_eq!(stack.len(), 2, "the callee still holds the value");
+        let top = stack.frames.last().unwrap();
+        assert_eq!(top.jitcode.code[top.pc], jitcode::insns::BC_INT_RETURN);
     }
 
     /// Positive control for [`typed_return_under_a_void_inline_call_is_refused`]:
