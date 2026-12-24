@@ -908,21 +908,7 @@ pub struct JitCellToken {
     /// Interior mutability on fields uses `parking_lot::Mutex` because
     /// bridge compilation and execution may see `&JitCellToken` from
     /// multiple threads (compile_bridge receives `&JitCellToken`).
-    ///
-    /// The `Option<Arc<..>>` slot itself is wrapped in `parking_lot::Mutex`
-    /// because `register_call_assembler_target` reassigns it through
-    /// `&JitCellToken` when a token number is re-registered (preserving the
-    /// previously baked CLT pointer). Read a cloned handle via
-    /// `compiled_loop_token()`.
-    pub compiled_loop_token: parking_lot::Mutex<Option<Arc<CompiledLoopToken>>>,
-    /// Address of the `Arc` in [`Self::compiled_loop_token`].
-    ///
-    /// `execute_token` reads `frame_info` off this pointer. Cloning the
-    /// `Arc` out of the mutex took the lock on every entry;
-    /// `make_execute_token` reads `clt.frame_info` with no lock. The mutex
-    /// still owns the `Arc`, so the address stays live until
-    /// [`Self::set_compiled_loop_token`] publishes a replacement.
-    clt_ptr: AtomicPtr<CompiledLoopToken>,
+    compiled_loop_token: Arc<CompiledLoopToken>,
     /// Roots the token's GC object ([`clt_cell`]) while this
     /// `JitCellToken` lives: upstream `compiled_loop_token` is an ordinary
     /// GC field.
@@ -1086,7 +1072,6 @@ impl JitCellToken {
         let bridge_invalidation_flags = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let invalidate_sites = Arc::new(parking_lot::Mutex::new(InvalidateSites::default()));
         let clt = Arc::new(CompiledLoopToken::new(number));
-        let clt_ptr = Arc::as_ptr(&clt) as *mut CompiledLoopToken;
         JitCellToken {
             number: Cell::new(number),
             identity: Box::new(0),
@@ -1109,8 +1094,7 @@ impl JitCellToken {
             // `compiled_loop_token` at the start of `assemble_loop` —
             // i.e., lazily when the backend compiles the token. pyre
             // initializes it eagerly here so the field is always present.
-            compiled_loop_token: parking_lot::Mutex::new(Some(clt)),
-            clt_ptr: AtomicPtr::new(clt_ptr),
+            compiled_loop_token: clt,
             clt_cell_root: parking_lot::Mutex::new(None),
             _ll_function_addr: AtomicUsize::new(0),
             _ll_raw_start: AtomicUsize::new(0),
@@ -1185,36 +1169,17 @@ impl JitCellToken {
         parked
     }
 
-    /// Clone the current `compiled_loop_token` handle out of its `Mutex`.
-    /// `None` only before the eager `JitCellToken::new` init is observed
-    /// (never in practice) or on a token whose CLT was cleared.
+    /// A handle on the `compiled_loop_token`. Always `Some`:
+    /// [`Self::new`] creates it.
     #[inline]
     pub fn compiled_loop_token(&self) -> Option<Arc<CompiledLoopToken>> {
-        self.compiled_loop_token.lock().clone()
+        Some(Arc::clone(&self.compiled_loop_token))
     }
 
-    /// Reassign the `compiled_loop_token` slot through `&JitCellToken`.
-    /// `register_call_assembler_target` calls this to reuse a previously
-    /// registered CLT Arc so metadata pointers baked into callers stay
-    /// stable across a token-number re-registration.
-    #[inline]
-    pub fn set_compiled_loop_token(&self, clt: Option<Arc<CompiledLoopToken>>) {
-        let ptr = clt
-            .as_ref()
-            .map(|arc| Arc::as_ptr(arc) as *mut CompiledLoopToken)
-            .unwrap_or(std::ptr::null_mut());
-        // Publish the new address while `clt` still owns it, then move that
-        // owner into the mutex. A reader that loaded the previous address
-        // can still be inside `frame_info`; replacement happens at
-        // registration, before entries run against the new token.
-        self.clt_ptr.store(ptr, Ordering::Release);
-        *self.compiled_loop_token.lock() = clt;
-    }
-
-    /// The CLT `execute_token` reads. Never null after [`Self::new`].
+    /// The CLT `execute_token` reads. Never null.
     #[inline]
     pub fn compiled_loop_token_ptr(&self) -> *const CompiledLoopToken {
-        self.clt_ptr.load(Ordering::Acquire)
+        Arc::as_ptr(&self.compiled_loop_token)
     }
 
     /// Give the `compiled_loop_token` its GC object and root it for this
@@ -1255,18 +1220,16 @@ impl JitCellToken {
         Ok(())
     }
 
-    /// The token's `compiled_loop_token`, panicking if absent. Callers keep
+    /// The token's `compiled_loop_token`. Callers keep
     /// the returned `Arc` alive while locking its inner mutexes
     /// (`asmmemmgr_blocks`, `frame_info`, ...).
     ///
     /// `rpython/jit/backend/llsupport/assembler.py get_asmmemmgr_blocks`
     /// `get_asmmemmgr_blocks(self, looptoken)` reaches `asmmemmgr_blocks`
-    /// through this Arc.  `JitCellToken::new` sets the CLT eagerly, so
-    /// production callers never hit the panic.
+    /// through this Arc.
     #[inline]
     pub fn compiled_loop_token_expect(&self) -> Arc<CompiledLoopToken> {
-        self.compiled_loop_token()
-            .expect("JitCellToken missing compiled_loop_token")
+        Arc::clone(&self.compiled_loop_token)
     }
 
     /// history.py: record_jump_to — record that this loop can

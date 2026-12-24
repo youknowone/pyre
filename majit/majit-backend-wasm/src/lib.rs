@@ -7766,9 +7766,9 @@ mod tests {
     #[test]
     fn a_freed_pending_slot_is_not_dereferenced_on_drain() {
         let token = std::sync::Arc::new(JitCellToken::new(9_910_077));
-        let clt = std::sync::Arc::new(majit_backend::CompiledLoopToken::new(token.number()));
-        clt.set_loop_token_wref(std::sync::Arc::downgrade(&token));
-        token.set_compiled_loop_token(Some(clt));
+        token
+            .compiled_loop_token_expect()
+            .set_loop_token_wref(std::sync::Arc::downgrade(&token));
 
         let mut resources = release::LoopAsmResources::default();
         let (slot, _counter) = resources.alloc_pending_inline(PendingInline {
