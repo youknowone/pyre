@@ -3969,6 +3969,154 @@ fn raw_taken_by_address_offset(
     Some(Err(()))
 }
 
+/// Shape of the marker that stands for a refused `getsubstruct`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefusedSubstruct {
+    /// The marker defines the result; there is no read to keep.
+    Marker,
+    /// The marker precedes the original read, which defines the result.
+    MarkerThenRead,
+}
+
+/// `jtransform.py rewrite_op_getsubstruct`: `&gc.field` at a nonzero
+/// offset is an interior address, which the Ref bank cannot hold.
+fn refused_gc_substruct(
+    field: &FieldDescriptor,
+    cc: Option<&crate::call::CallControl>,
+) -> Option<RefusedSubstruct> {
+    if !field.taken_by_address
+        || field.vec_part == Some(crate::model::VecFieldPart::HostNicheWord)
+        || !crate::codewriter::type_state::field_owner_is_gc(field, cc)
+    {
+        return None;
+    }
+    if rust_vec_header_substruct_offset(field, cc).is_some()
+        || wide_inline_borrow_offset(field, cc).is_some()
+    {
+        return Some(RefusedSubstruct::Marker);
+    }
+    cc.and_then(|cc| crate::assembler::inline_substruct_field_offset(cc, field))
+        .is_some_and(|offset| offset != 0)
+        .then_some(RefusedSubstruct::MarkerThenRead)
+}
+
+/// `jtransform.py rewrite_op_setfield`: `argname == 'raw' and kind == 'r'`
+/// raises `"setfield_raw_r not supported"`.
+fn is_setfield_raw_r(
+    field: &FieldDescriptor,
+    value_ty: &ValueType,
+    cc: Option<&crate::call::CallControl>,
+) -> bool {
+    matches!(value_ty, ValueType::Ref(_))
+        && !crate::codewriter::type_state::field_owner_is_gc(field, cc)
+}
+
+/// `jtransform.py rewrite_op_getfield`: a `getfield_raw_r` that is not
+/// `_pure` raises.
+fn is_getfield_raw_r(
+    field: &FieldDescriptor,
+    result_ty: &ValueType,
+    pure: bool,
+    cc: Option<&crate::call::CallControl>,
+) -> bool {
+    !pure
+        && matches!(result_ty, ValueType::Ref(_))
+        && !crate::codewriter::type_state::field_owner_is_gc(field, cc)
+}
+
+/// An operation this module replaces with an `abort` marker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RefusedOperation {
+    /// Bounded reason, a decline census row.
+    pub(crate) reason: &'static str,
+    pub(crate) detail: String,
+}
+
+/// The first operation of `graph` that the rewrites are known to refuse
+/// before the graph is transformed.
+///
+/// A kind is read from `concretetype` when the rtyper has published it and
+/// from the operation's declared type otherwise. A refusal that needs a kind
+/// neither of them has (`getfield_raw_r` of an untyped base,
+/// `cast_ptr_to_adr`, `abort_unwired_ref_result`) is not reported here; the
+/// marker it leaves is named by `decline::gate::ABORT_MARKER`.
+pub(crate) fn refused_operation(
+    graph: &FunctionGraph,
+    cc: &crate::call::CallControl,
+) -> Option<RefusedOperation> {
+    use crate::codewriter::type_state::ConcreteType;
+
+    let named = |field: &FieldDescriptor| {
+        format!(
+            "{}.{}",
+            field.owner_root.as_deref().unwrap_or("<?>"),
+            field.name
+        )
+    };
+    graph.iter_block_ops().find_map(|(_, op)| {
+        let (reason, detail) = match &op.kind {
+            OpKind::Abort { kind } => ("front-end-abort", format!("{kind:?}")),
+            OpKind::FieldWrite {
+                field, value, ty, ..
+            } => {
+                let gcref = ValueType::Ref(None);
+                let value_ty = match value.as_variable().map(FunctionGraph::concretetype_of) {
+                    None | Some(ConcreteType::Unknown) => ty,
+                    Some(ConcreteType::GcRef) => &gcref,
+                    Some(ConcreteType::Signed | ConcreteType::Float | ConcreteType::Void) => {
+                        return None;
+                    }
+                };
+                // `rewrite_op_setfield` stores a pointer to a raw struct as an
+                // int.
+                let raw_pointer = matches!(ty, ValueType::Ref(Some(name))
+                if crate::front::llbc_hints::alloc_flavor_raw_contains(
+                    &cc.raw_alloc_flavor_structs,
+                    name,
+                ));
+                // `rewrite_op_setfield` drops the typeptr and mutate-word
+                // stores.
+                if raw_pointer
+                    || crate::codewriter::heaptracker::is_typeptr_field(cc, field)
+                    || cc.field_is_mutate_word(field.owner_root.as_deref(), &field.name)
+                    || !is_setfield_raw_r(field, value_ty, Some(cc))
+                {
+                    return None;
+                }
+                ("setfield-raw-r", named(field))
+            }
+            OpKind::FieldRead { field, .. } if refused_gc_substruct(field, Some(cc)).is_some() => {
+                ("getsubstruct-gc", named(field))
+            }
+            OpKind::FieldRead {
+                base,
+                field,
+                ty,
+                pure,
+            } => {
+                // `ImmutableRanking.__nonzero__`: a quasi-immutable field is
+                // not `_pure`.
+                let pure = cc
+                    .field_immutability(field.owner_root.as_deref(), &field.name)
+                    .map_or(*pure, |rank| rank.is_immutable());
+                // An int base turns the read into `getfield_raw_i`; an
+                // address is another operation.
+                if FunctionGraph::concretetype_of(base) != ConcreteType::GcRef
+                    || field.taken_by_address
+                    || field.vec_part.is_some()
+                    || inline_aggregate_offset(field, Some(cc)).is_some()
+                    || !is_getfield_raw_r(field, ty, pure, Some(cc))
+                {
+                    return None;
+                }
+                ("getfield-raw-r", named(field))
+            }
+            _ => return None,
+        };
+        Some(RefusedOperation { reason, detail })
+    })
+}
+
 /// Struct name of a VTYPEPTR-shaped lltype (`Ptr(Struct)` / resolved fwd).
 fn lltype_vtype_name(
     ty: &crate::translator::rtyper::lltypesystem::lltype::LowLevelType,
@@ -7909,7 +8057,7 @@ impl<'a> Transformer<'a> {
                 operand,
                 ..
             } if unop_name == "str" && self.get_value_kind_var(operand) == 'f' => {
-                self.abort_unwired_ref_result(op.result.clone())
+                self.abort_unwired_ref_result(op)
             }
             // Leftover `str` of a Ref that is not rstr `STR`. A rust-heap
             // `String` copies into `STR` (`rmodel.py Repr.rtype_str` of a
@@ -7952,7 +8100,7 @@ impl<'a> Transformer<'a> {
                     });
                     RewriteResult::Replace(ops)
                 } else {
-                    self.abort_unwired_ref_result(op.result.clone())
+                    self.abort_unwired_ref_result(op)
                 }
             }
             // RPython `jtransform.py:1592` rename pass:
@@ -8151,7 +8299,7 @@ impl<'a> Transformer<'a> {
                     || crate::front::mir::interpolant_is_rust_heap_string(graph, rhs))
                     && self.config.rust_string_str_helper.is_empty()
                 {
-                    self.abort_unwired_ref_result(op.result.clone())
+                    self.abort_unwired_ref_result(op)
                 } else {
                     RewriteResult::Replace(self.emit_string_contains(
                         graph,
@@ -8458,7 +8606,7 @@ impl<'a> Transformer<'a> {
                     || crate::front::mir::interpolant_is_rust_heap_string(graph, rhs))
                     && self.config.rust_string_str_helper.is_empty()
                 {
-                    return self.abort_unwired_ref_result(op.result.clone());
+                    return self.abort_unwired_ref_result(op);
                 }
                 let (lhs, mut coerce_ops) = self.coerce_operand_to_rstr_str(graph, lhs);
                 let (rhs, rhs_ops) = self.coerce_operand_to_rstr_str(graph, rhs);
@@ -8510,7 +8658,7 @@ impl<'a> Transformer<'a> {
                 && self.get_value_kind_var(lhs) == 'r'
                 && self.get_value_kind_var(rhs) == 'r' =>
             {
-                self.abort_unwired_ref_result(op.result.clone())
+                self.abort_unwired_ref_result(op)
             }
             OpKind::UnaryOp {
                 op: unop_name,
@@ -10129,10 +10277,8 @@ impl<'a> Transformer<'a> {
     /// names `int_str/r>r` or `int_add/rr>r`. `ConstRefNull` (`ref_copy`)
     /// binds the result for later SSA uses; tracing and the blackhole
     /// refuse at the abort.
-    fn abort_unwired_ref_result(
-        &self,
-        result: Option<crate::flowspace::model::Variable>,
-    ) -> RewriteResult {
+    fn abort_unwired_ref_result(&self, op: &SpaceOperation) -> RewriteResult {
+        eprintln!("[unwired-ref-result] operation={:?}", op.kind);
         let mut ops = vec![SpaceOperation {
             result: None,
             kind: OpKind::Abort {
@@ -10141,7 +10287,7 @@ impl<'a> Transformer<'a> {
                 },
             },
         }];
-        if let Some(result) = result {
+        if let Some(result) = op.result.clone() {
             ops.push(SpaceOperation {
                 result: Some(result),
                 kind: OpKind::ConstRefNull,
@@ -12304,22 +12450,30 @@ impl<'a> Transformer<'a> {
                 },
             }]);
         }
-        // One-word-item `Vec` header (`RustVecRepr`): the field address
-        // is `rewrite_op_getsubstruct` on a raw owner; a GC owner is
-        // refused as upstream does. `inline_vec` stays false so this
-        // does not open the GC+inline_vec abort below.
-        if let Some(offset) = rust_vec_header_substruct_offset(field, self.callcontrol.as_deref()) {
-            if crate::codewriter::type_state::field_owner_is_gc(field, self.callcontrol.as_deref())
-            {
-                return RewriteResult::Replace(vec![SpaceOperation {
+        // `jtransform.py rewrite_op_getsubstruct` refuses a GC container:
+        // emitting the field's first word as a Ref and then reading `buf`
+        // off it is the capacity-word fault.
+        if let Some(refused) = refused_gc_substruct(field, self.callcontrol.as_deref()) {
+            let kind = OpKind::Abort {
+                kind: crate::model::UnknownKind::UnsupportedExpr {
+                    variant: crate::model::UnsupportedExprKind::RawAddr,
+                },
+            };
+            return RewriteResult::Replace(match refused {
+                RefusedSubstruct::Marker => vec![SpaceOperation {
                     result: op.result.clone(),
-                    kind: OpKind::Abort {
-                        kind: crate::model::UnknownKind::UnsupportedExpr {
-                            variant: crate::model::UnsupportedExprKind::RawAddr,
-                        },
-                    },
-                }]);
-            }
+                    kind,
+                }],
+                // The original read stays so the result is defined for the
+                // residual call.
+                RefusedSubstruct::MarkerThenRead => {
+                    vec![SpaceOperation { result: None, kind }, op.clone()]
+                }
+            });
+        }
+        // One-word-item `Vec` header (`RustVecRepr`): the field address
+        // is `rewrite_op_getsubstruct` on a raw owner.
+        if let Some(offset) = rust_vec_header_substruct_offset(field, self.callcontrol.as_deref()) {
             let OpKind::FieldRead { base, .. } = &op.kind else {
                 unreachable!("rewrite_op_getfield called on non-FieldRead op")
             };
@@ -12344,16 +12498,11 @@ impl<'a> Transformer<'a> {
         // `jtransform.py rewrite_op_getsubstruct`: `int_add(ptr, ofs)`.
         // A raw address is an int. A later getfield/setfield/raw_load/
         // raw_store through it keeps that int base (`_gckind == 'raw'`).
-        // A GC container is refused: emitting the field's first word as a
-        // Ref and then reading `buf` off it is the capacity-word fault.
+        // A GC container was refused above.
         // Retarget (`vec_part`) already selected one word and is not this
         // address; `wide_inline_borrow_offset` leaves that read alone.
         if let Some(offset) = wide_inline_borrow_offset(field, self.callcontrol.as_deref()) {
-            let gc = crate::codewriter::type_state::field_owner_is_gc(
-                field,
-                self.callcontrol.as_deref(),
-            );
-            if gc || offset.is_err() {
+            if offset.is_err() {
                 return RewriteResult::Replace(vec![SpaceOperation {
                     result: op.result.clone(),
                     kind: OpKind::Abort {
@@ -12536,25 +12685,9 @@ impl<'a> Transformer<'a> {
             if offset == 0 {
                 return RewriteResult::Identity(base.clone());
             }
-            // `rewrite_op_getsubstruct` is `int_add` for `_gckind == 'raw'`.
-            // The GC refusal stays: a nonzero interior address cannot enter
-            // the Ref bank. The original read stays so the result is defined
-            // for the residual call.
-            if !crate::codewriter::type_state::field_owner_is_gc(field, self.callcontrol.as_deref())
-            {
-                return self.rewrite_raw_substruct_address(op, base, offset, graph);
-            }
-            return RewriteResult::Replace(vec![
-                SpaceOperation {
-                    result: None,
-                    kind: OpKind::Abort {
-                        kind: crate::model::UnknownKind::UnsupportedExpr {
-                            variant: crate::model::UnsupportedExprKind::RawAddr,
-                        },
-                    },
-                },
-                op.clone(),
-            ]);
+            // `rewrite_op_getsubstruct` is `int_add` for `_gckind == 'raw'`;
+            // a nonzero offset of a GC container was refused above.
+            return self.rewrite_raw_substruct_address(op, base, offset, graph);
         }
         // A by-value read of the first inlined nested struct (offset 0,
         // wider than a word) is the parent object: the child pointer IS
@@ -12790,16 +12923,7 @@ impl<'a> Transformer<'a> {
         // `pure == ''`): `rewrite_op_getfield` raises before the quasi
         // `record_quasiimmut_field` branch. A truthy-pure raw-ref load is
         // kept (class attributes that are GC objects).
-        let result_kind = match &typed_ty {
-            ValueType::Ref(_) => 'r',
-            ValueType::Float => 'f',
-            ValueType::Void => 'v',
-            _ => 'i',
-        };
-        if !crate::codewriter::type_state::field_owner_is_gc(field, self.callcontrol.as_deref())
-            && result_kind == 'r'
-            && !pure
-        {
+        if is_getfield_raw_r(field, &typed_ty, pure, self.callcontrol.as_deref()) {
             self.notes.push(GraphTransformNote {
                 function: graph_name.to_string(),
                 detail: format!(
@@ -13174,15 +13298,7 @@ impl<'a> Transformer<'a> {
         // `jtransform.py rewrite_op_setfield`:
         //     if argname == 'raw' and kind == 'r':
         //         raise Exception("setfield_raw_r not supported")
-        let value_kind = match &rewrite_ty {
-            ValueType::Ref(_) => 'r',
-            ValueType::Float => 'f',
-            ValueType::Void => 'v',
-            _ => 'i',
-        };
-        if !crate::codewriter::type_state::field_owner_is_gc(field, self.callcontrol.as_deref())
-            && value_kind == 'r'
-        {
+        if is_setfield_raw_r(field, &rewrite_ty, self.callcontrol.as_deref()) {
             self.notes.push(GraphTransformNote {
                 function: graph_name.to_string(),
                 detail: format!(
@@ -20092,7 +20208,7 @@ impl<'a> Transformer<'a> {
         // header exists (the trampoline did not return), so nothing leaks.
         if convert_rust_heap_string {
             if self.config.rust_string_owned_helper.is_empty() {
-                return self.abort_unwired_ref_result(op.result.clone());
+                return self.abort_unwired_ref_result(op);
             }
             let native_tmp = self.fresh_synthetic_variable_typed(
                 graph,
@@ -23991,122 +24107,136 @@ fn split_nullable_rstr_ll_str_in_block(graph: &mut crate::model::FunctionGraph, 
 /// producer; a Rust-heap `String` is `ValueType::Ref` and stays out.
 /// `W_UnicodeObject.value` is a `FieldRead { ty: Str }` (`emit_w_str_utf8_read`);
 /// dual-gate may still leave OBJECTPTR on that result cell.
+///
+/// A merge is `STR` when every definition that reaches it is and there is at
+/// least one: `rstr.py AbstractStringRepr` stays the repr of the variable
+/// through every link. A cycle that no definition enters proves nothing.
 fn operand_is_rstr_str(
     graph: &crate::model::FunctionGraph,
     var: &crate::flowspace::model::Variable,
 ) -> bool {
-    operand_is_rstr_str_visited(graph, var, &mut Vec::new())
-}
-
-fn operand_is_rstr_str_visited(
-    graph: &crate::model::FunctionGraph,
-    var: &crate::flowspace::model::Variable,
-    visited: &mut Vec<u64>,
-) -> bool {
-    if matches!(stroruni_first_arg_kind(var), StrOrUniKind::Str) {
-        return true;
-    }
-    // A rust-heap `String` header is `SomeString` too. Its lltype or its
-    // producer names that struct; any other `SomeString` is `Ptr(STR)`
-    // (`rstr.py` `StringRepr.lowleveltype`).
-    if crate::front::mir::interpolant_is_rust_heap_string(graph, var) {
-        return false;
-    }
-    if var
-        .annotation
-        .borrow()
-        .as_ref()
-        .is_some_and(|ann| matches!(&**ann, crate::annotator::model::SomeValue::String(_)))
-    {
-        return true;
-    }
-    if visited.contains(&var.id()) {
-        return false;
-    }
-    visited.push(var.id());
-    let Some((bid, idx)) = crate::front::mir::resolve_to_producer_op(graph, var) else {
-        // A block `inputarg` (e.g. a `ValueType::Str` value carried across a
-        // branch or a `Result<&str, PyError>` normal-exit edge) has no
-        // producer op in its own block. Check every non-self incoming link
-        // argument at that inputarg slot (`rstr.py AbstractStringRepr.ll_str`).
-        let Some((owner, pos)) = graph.blocks.iter().find_map(|block| {
-            block
-                .inputargs
-                .iter()
-                .position(|a| a.id() == var.id())
-                .map(|pos| (block.id, pos))
-        }) else {
+    let mut visited: Vec<u64> = Vec::new();
+    let mut pending = vec![var.clone()];
+    let mut found = false;
+    while let Some(var) = pending.pop() {
+        if visited.contains(&var.id()) {
+            continue;
+        }
+        visited.push(var.id());
+        if matches!(stroruni_first_arg_kind(&var), StrOrUniKind::Str) {
+            found = true;
+            continue;
+        }
+        // A rust-heap `String` header is `SomeString` too. Its lltype or its
+        // producer names that struct; any other `SomeString` is `Ptr(STR)`
+        // (`rstr.py` `StringRepr.lowleveltype`).
+        if crate::front::mir::interpolant_is_rust_heap_string(graph, &var) {
             return false;
-        };
-        let mut saw_edge = false;
-        for block in &graph.blocks {
-            for link in &block.exits {
-                if link.target != owner {
-                    continue;
-                }
-                let Some(arg) = link.args.get(pos) else {
-                    return false;
-                };
-                match arg {
-                    crate::model::LinkArg::Value(v) if v.id() == var.id() => {}
-                    crate::model::LinkArg::Value(v) => {
-                        saw_edge = true;
-                        if !operand_is_rstr_str_visited(graph, v, visited) {
-                            return false;
+        }
+        if var
+            .annotation
+            .borrow()
+            .as_ref()
+            .is_some_and(|ann| matches!(&**ann, crate::annotator::model::SomeValue::String(_)))
+        {
+            found = true;
+            continue;
+        }
+        let Some((bid, idx)) = crate::front::mir::resolve_to_producer_op(graph, &var) else {
+            // A block `inputarg` (e.g. a `ValueType::Str` value carried across a
+            // branch or a `Result<&str, PyError>` normal-exit edge) has no
+            // producer op in its own block. Check every non-self incoming link
+            // argument at that inputarg slot (`rstr.py AbstractStringRepr.ll_str`).
+            let Some((owner, pos)) = graph.blocks.iter().find_map(|block| {
+                block
+                    .inputargs
+                    .iter()
+                    .position(|a| a.id() == var.id())
+                    .map(|pos| (block.id, pos))
+            }) else {
+                return false;
+            };
+            // Without an edge this is a graph parameter or an unreachable block.
+            let mut has_edge = false;
+            for block in &graph.blocks {
+                for link in &block.exits {
+                    if link.target != owner {
+                        continue;
+                    }
+                    let Some(arg) = link.args.get(pos) else {
+                        return false;
+                    };
+                    match arg {
+                        crate::model::LinkArg::Value(v) if v.id() == var.id() => {}
+                        crate::model::LinkArg::Value(v) => {
+                            has_edge = true;
+                            pending.push(v.clone());
                         }
+                        crate::model::LinkArg::Const(c)
+                            if matches!(
+                                c.value,
+                                crate::flowspace::model::ConstValue::ByteStr(_)
+                            ) =>
+                        {
+                            has_edge = true;
+                            found = true;
+                        }
+                        _ => return false,
                     }
-                    crate::model::LinkArg::Const(c)
-                        if matches!(c.value, crate::flowspace::model::ConstValue::ByteStr(_)) =>
-                    {
-                        saw_edge = true;
-                    }
-                    _ => return false,
                 }
             }
+            if !has_edge {
+                return false;
+            }
+            continue;
+        };
+        let Some(block) = graph.blocks.iter().find(|b| b.id == bid) else {
+            return false;
+        };
+        let Some(op) = block.operations.get(idx) else {
+            return false;
+        };
+        let is_str = match &op.kind {
+            crate::model::OpKind::Input { ty, .. }
+            | crate::model::OpKind::VableFieldRead { ty, .. } => {
+                matches!(ty, crate::model::ValueType::Str)
+            }
+            crate::model::OpKind::FieldRead { ty, field, .. } => {
+                matches!(ty, crate::model::ValueType::Str)
+                    || field.owner_root.as_deref().is_some_and(|owner| {
+                        matches!(
+                            crate::front::mir::positional_item_value_type(owner, &field.name),
+                            Some(crate::model::ValueType::Str)
+                        )
+                    })
+            }
+            crate::model::OpKind::ArrayRead { item_ty: ty, .. }
+            | crate::model::OpKind::InteriorFieldRead { item_ty: ty, .. }
+            | crate::model::OpKind::VableArrayRead { item_ty: ty, .. } => {
+                matches!(ty, crate::model::ValueType::Str)
+            }
+            crate::model::OpKind::UnaryOp {
+                op: unop,
+                operand,
+                result_ty,
+            } if unop == "same_as" && !matches!(result_ty, crate::model::ValueType::Str) => {
+                pending.push(operand.clone());
+                continue;
+            }
+            crate::model::OpKind::UnaryOp { result_ty, .. }
+            | crate::model::OpKind::BinOp { result_ty, .. }
+            | crate::model::OpKind::Call { result_ty, .. } => {
+                matches!(result_ty, crate::model::ValueType::Str)
+            }
+            crate::model::OpKind::ConstStr(_) | crate::model::OpKind::ConstInternedStr(_) => true,
+            _ => false,
+        };
+        if !is_str {
+            return false;
         }
-        return saw_edge;
-    };
-    let Some(block) = graph.blocks.iter().find(|b| b.id == bid) else {
-        return false;
-    };
-    let Some(op) = block.operations.get(idx) else {
-        return false;
-    };
-    match &op.kind {
-        crate::model::OpKind::Input { ty, .. }
-        | crate::model::OpKind::VableFieldRead { ty, .. } => {
-            matches!(ty, crate::model::ValueType::Str)
-        }
-        crate::model::OpKind::FieldRead { ty, field, .. } => {
-            matches!(ty, crate::model::ValueType::Str)
-                || field.owner_root.as_deref().is_some_and(|owner| {
-                    matches!(
-                        crate::front::mir::positional_item_value_type(owner, &field.name),
-                        Some(crate::model::ValueType::Str)
-                    )
-                })
-        }
-        crate::model::OpKind::ArrayRead { item_ty: ty, .. }
-        | crate::model::OpKind::InteriorFieldRead { item_ty: ty, .. }
-        | crate::model::OpKind::VableArrayRead { item_ty: ty, .. } => {
-            matches!(ty, crate::model::ValueType::Str)
-        }
-        crate::model::OpKind::UnaryOp {
-            op: unop,
-            operand,
-            result_ty,
-        } if unop == "same_as" => {
-            matches!(result_ty, crate::model::ValueType::Str)
-                || operand_is_rstr_str_visited(graph, operand, visited)
-        }
-        crate::model::OpKind::UnaryOp { result_ty, .. }
-        | crate::model::OpKind::BinOp { result_ty, .. }
-        | crate::model::OpKind::Call { result_ty, .. } => {
-            matches!(result_ty, crate::model::ValueType::Str)
-        }
-        crate::model::OpKind::ConstStr(_) | crate::model::OpKind::ConstInternedStr(_) => true,
-        _ => false,
+        found = true;
     }
+    found
 }
 
 /// `rclass.py` `OBJECT` — `concrete_to_canonical_lltype(GcRef)` and

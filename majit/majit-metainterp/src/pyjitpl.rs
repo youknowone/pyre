@@ -8232,6 +8232,25 @@ impl<M: Clone> MetaInterp<M> {
             .frames
             .last_mut()
             .expect("live portal frame");
+        // The cursor is past the last opcode, which is right for an opcode
+        // that ran. An `abort` marker did not run the operation it stands
+        // for, so there is no position to continue from: past the marker the
+        // operation is lost, at the marker `handler_abort_marker` repeats the
+        // effects since the start of the interpreter's opcode.
+        let marker = top.last_opcode_position;
+        assert!(
+            marker >= top.code_cursor
+                || !matches!(
+                    top.jitcode.code.get(marker).copied(),
+                    Some(
+                        crate::jitcode::insns::BC_ABORT
+                            | crate::jitcode::insns::BC_ABORT_RESULT_R
+                            | crate::jitcode::insns::BC_ABORT_RESULT_I
+                    )
+                ),
+            "tracing stopped at the abort marker of jitcode {:?} at pos {marker}",
+            top.jitcode.name
+        );
         top.pc = top.code_cursor;
         // `pyjitpl.py run_blackhole_interp_to_cancel_tracing(stb)` reads the
         // caught `SwitchToBlackhole`, not a side slot.
@@ -27486,6 +27505,62 @@ mod metainterp_static_data_tests {
         assert!(meta.framestack.is_empty());
         assert!(!meta.is_tracing());
         assert_eq!(meta.get_stats().loops_aborted, 1);
+    }
+
+    /// An `abort` marker stands for an operation that did not run, so the
+    /// blackhole must not continue past it (here into `int_return`).
+    #[test]
+    #[should_panic(expected = "abort marker of jitcode \"marked\" at pos 0")]
+    fn cancel_tracing_refuses_to_continue_past_an_abort_marker() {
+        let _test_gil = crate::test_gil();
+        use crate::jitcode::{JitArgKind, JitCodeBuilder};
+
+        let mut portal = JitCodeBuilder::new();
+        portal.set_name("marked");
+        portal.abort();
+        portal.int_return(0);
+        let portal = portal.finish();
+        portal.set_index(0);
+        portal.set_jitdriver_sd(0);
+        let mut meta = MetaInterp::<()>::new(0);
+        meta.finish_setup_descrs_for_jitdrivers();
+        let key = gk(0);
+        {
+            let _zbh_pin = crate::warmstate::GreenRefPin::pin_slices(&key.values, &key.types);
+            meta.force_start_tracing(
+                key.get_uhash(),
+                _zbh_pin.save(),
+                0,
+                Some((&key.values, &key.types)),
+                None,
+                &[Value::Int(40)],
+            );
+        }
+        meta.initialize_state_from_start(
+            Arc::new(portal),
+            &[(JitArgKind::Int, OpRef::input_arg_int(0), 40)],
+        );
+        struct Sym;
+        impl crate::JitCodeSym for Sym {
+            fn total_slots(&self) -> usize {
+                0
+            }
+            fn loop_header_pc(&self) -> usize {
+                0
+            }
+        }
+        assert!(matches!(
+            meta.interpret(&mut Sym, 0),
+            crate::TraceAction::Abort
+        ));
+        let mut builder = crate::blackhole::build_inline_call_only_bh_builder(&[]);
+        meta.run_blackhole_interp_to_cancel_tracing(
+            SwitchToBlackhole::bad_loop(),
+            &mut builder,
+            None,
+            None,
+            None,
+        );
     }
 
     #[test]

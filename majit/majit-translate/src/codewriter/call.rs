@@ -13748,6 +13748,11 @@ impl CallControl {
         // `direct_call` targets as two paths.
         self.annotate_access_directly(&todo);
         prof.mark("    find_all_graphs: annotate_access_directly");
+        for line in self.escaping_seed_addresses(&todo) {
+            eprintln!("{line}");
+        }
+        // Callees `residual_if_refused` declined; a graph has many callers.
+        let mut refused: indexmap::IndexSet<CallPath> = indexmap::IndexSet::new();
         let mut popped = 0usize;
         while let Some(path) = todo.pop() {
             popped += 1;
@@ -13866,7 +13871,14 @@ impl CallControl {
                         // `poison_unbound_closure_residuals` then drops the
                         // enclosing nameable graph (`lltype.py
                         // getfunctionptr`).
+                        if refused.contains(&callee_path) {
+                            continue;
+                        }
                         if policy.look_inside_graph(&graph_ref) {
+                            if self.residual_if_refused(&callee_path, &graph_ref) {
+                                refused.insert(callee_path);
+                                continue;
+                            }
                             self.candidate_graphs.insert(callee_path.clone());
                             todo.push(callee_path);
                         } else {
@@ -13891,6 +13903,64 @@ impl CallControl {
         prof.mark("    find_all_graphs: bfs");
         self.poison_unbound_closure_residuals();
         prof.mark("    find_all_graphs: poison_unbound_closure_residuals");
+    }
+
+    /// One line per seed, or `access_directly` copy of a seed, whose graph
+    /// lets an exposed field address escape.
+    ///
+    /// A seed is a candidate without `policy.look_inside_graph`, so
+    /// `interior_ptr::escaping_field_address` does not keep it out of the
+    /// JitCodes. Such a graph is still unsafe: its callee gets the
+    /// `{ptr, index}` pair in place of the field address. A graph reached by
+    /// a call is asked by the policy.
+    fn escaping_seed_addresses(&self, seeds: &[CallPath]) -> Vec<String> {
+        seeds
+            .iter()
+            .flat_map(|path| [path.clone(), access_directly_path(path)])
+            .filter_map(|path| {
+                let graph = self.function_graphs.get(&path)?;
+                let escape = crate::codewriter::interior_ptr::escaping_field_address(&graph)?;
+                Some(format!(
+                    "[escaping-field-address] graph={} field={} use={} seed",
+                    path.display_name(),
+                    escape.field,
+                    escape.used_by
+                ))
+            })
+            .collect()
+    }
+
+    /// Whether `path` stays out of the candidate set because `jtransform`
+    /// would leave an `abort` marker in its JitCode.
+    ///
+    /// `jtransform.py` raises on such an operation and translation stops. A
+    /// JitCode with a marker drops the operation when a trace aborts there,
+    /// so the call becomes a residual call of the compiled body, as for a
+    /// graph `policy.py contains_unsupported_variable_type` refuses.
+    ///
+    /// A graph without a bound address stays a candidate: a residual call of
+    /// it could not run at all. So does an `access_directly` copy
+    /// (`warmspot.py check_access_directly_sanity`). The portal and the seeds
+    /// are candidates before this is asked. Those graphs keep the marker and
+    /// are named by `decline::gate::ABORT_MARKER`.
+    fn residual_if_refused(&self, path: &CallPath, graph: &FunctionGraph) -> bool {
+        if graph.access_directly
+            || is_access_directly_path(path)
+            || self.concrete_fnaddr_binding(path).is_none()
+        {
+            return false;
+        }
+        let Some(refused) = crate::codewriter::jtransform::refused_operation(graph, self) else {
+            return false;
+        };
+        crate::decline::record_named(BFS_GATE, refused.reason, &path.display_name());
+        eprintln!(
+            "[refused-operation] graph={} reason={} operation={}",
+            path.display_name(),
+            refused.reason,
+            refused.detail
+        );
+        true
     }
 
     /// Drop candidate graphs whose DirectCall residual cannot bind a
@@ -37562,6 +37632,123 @@ mod tests {
             cc.guess_call_kind(&direct_call_op(other_target)),
             CallKind::Regular
         );
+    }
+
+    /// A seed skips `policy.look_inside_graph`; the field address it returns
+    /// is reported and the seed stays a candidate.
+    #[test]
+    fn a_seed_with_an_escaping_field_address_is_reported() {
+        let mut graph = FunctionGraph::new("seed");
+        let entry = graph.startblock;
+        let input = OpKind::Input {
+            name: "element".into(),
+            ty: ValueType::Ref(None),
+            class_root: None,
+            param: None,
+        };
+        let base = graph.push_op_var(entry, input, true).unwrap();
+        let expose = OpKind::InteriorPtrExpose {
+            base,
+            field: FieldDescriptor::new("value", Some("Entry".into())),
+            ty: ValueType::Ref(None),
+        };
+        let address = graph.push_op_var(entry, expose, true).unwrap();
+        graph.set_return(entry, Some(address));
+
+        let mut cc = CallControl::new();
+        let seed = CallPath::from_segments(["seed"]);
+        cc.register_function_graph(seed.clone(), graph);
+        cc.mark_portal(seed.clone());
+        let lines = cc.escaping_seed_addresses(std::slice::from_ref(&seed));
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("[escaping-field-address] graph=seed field=value use="));
+        assert!(lines[0].ends_with(" seed"));
+        cc.find_all_graphs(&mut crate::policy::DefaultJitPolicy::new());
+        assert!(cc.is_candidate(&seed));
+    }
+
+    /// `jtransform.py rewrite_op_setfield` refuses `setfield_raw_r`. The
+    /// graph is residual when its compiled body has an address and stays a
+    /// candidate when it has none; a GC owner is not refused.
+    #[test]
+    fn a_callee_with_a_refused_operation_is_residual_with_a_bound_fnaddr() {
+        let base_and_value = |graph: &mut FunctionGraph| {
+            ["base", "value"].map(|name| {
+                let input = OpKind::Input {
+                    name: name.into(),
+                    ty: ValueType::Ref(None),
+                    class_root: None,
+                    param: None,
+                };
+                graph.push_op_var(graph.startblock, input, true).unwrap()
+            })
+        };
+        let store = |name: &str, raw: bool| {
+            let mut graph = FunctionGraph::new(name);
+            let entry = graph.startblock;
+            let [base, value] = base_and_value(&mut graph);
+            graph.push_op_var(
+                entry,
+                OpKind::FieldWrite {
+                    base,
+                    field: FieldDescriptor::new("item", Some(format!("fixture::{name}")))
+                        .with_owner_declared_gc(Some(!raw)),
+                    value: value.into(),
+                    ty: ValueType::Ref(None),
+                },
+                false,
+            );
+            graph.set_return(entry, None);
+            graph
+        };
+        let path = |name: &str| CallPath::from_segments([name]);
+        let call = |name: &str| direct_call_op(CallTarget::function_path([name]));
+
+        let mut cc = CallControl::new();
+        let mut portal = FunctionGraph::new("portal");
+        let args = base_and_value(&mut portal);
+        for (name, raw, bound) in [
+            ("raw_store", true, true),
+            ("raw_store_unbound", true, false),
+            ("gc_store", false, true),
+        ] {
+            cc.register_function_graph(path(name), store(name, raw));
+            if bound {
+                cc.register_function_fnaddr(path(name), 0x1000);
+            }
+            let op = OpKind::Call {
+                target: CallTarget::function_path([name]),
+                args: args.iter().cloned().map(Into::into).collect(),
+                result_ty: ValueType::Void,
+            };
+            portal.push_op_var(portal.startblock, op, false);
+        }
+        portal.set_return(portal.startblock, None);
+        cc.register_function_graph(path("portal"), portal.clone());
+        cc.mark_portal(path("portal"));
+        cc.find_all_graphs(&mut crate::policy::DefaultJitPolicy::new());
+
+        assert_eq!(cc.guess_call_kind(&call("raw_store")), CallKind::Residual);
+        for kept in ["raw_store_unbound", "gc_store"] {
+            assert_eq!(cc.guess_call_kind(&call(kept)), CallKind::Regular, "{kept}");
+        }
+
+        let config = crate::jtransform::GraphTransformConfig::default();
+        let lowered = crate::jtransform::Transformer::new(&config)
+            .with_callcontrol(&mut cc)
+            .transform(&portal);
+        let emitted = |matches: fn(&OpKind) -> bool| {
+            lowered
+                .graph
+                .iter_block_ops()
+                .filter(|(_, op)| matches(&op.kind))
+                .count()
+        };
+        assert_eq!(
+            emitted(|kind| matches!(kind, OpKind::CallResidual { .. })),
+            1
+        );
+        assert_eq!(emitted(|kind| matches!(kind, OpKind::InlineCall { .. })), 2);
     }
 
     /// Look-inside `bytecode_only_trace` / `call_trace` / `run_trace_func`
