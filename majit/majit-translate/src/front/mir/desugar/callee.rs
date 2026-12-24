@@ -6730,6 +6730,23 @@ pub(in crate::front::mir) fn regular_call_is_typed_items_block_accessor(
     })
 }
 
+/// `<[T]>::as_ptr` / `as_mut_ptr`: the data word of a slice pair.
+pub(in crate::front::mir) fn regular_call_is_core_slice_as_ptr(
+    reg: &RegularCall,
+    llbc: &Llbc,
+) -> bool {
+    let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
+        return false;
+    };
+    llbc.fn_by_id(*id).is_some_and(|fd| {
+        let name = fd.item_meta.name_path_str();
+        matches!(
+            core_slice_inherent_leaf(&name),
+            Some("as_ptr" | "as_mut_ptr")
+        )
+    })
+}
+
 /// The two unwrapped-string adapters whose Rust return type is the physical
 /// `*mut PyObjectRef`, while their RPython list item is externally `str` and
 /// internally GCREF.  Keep these out of the generic object-array predicate:

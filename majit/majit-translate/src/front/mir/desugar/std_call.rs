@@ -914,6 +914,17 @@ pub(in crate::front::mir) fn regular_call_is_fn_family(reg: &RegularCall, llbc: 
     })
 }
 
+/// How a bodyless one-word `Deref::deref` lowers
+/// ([`Lowering::deref_cast_root`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(in crate::front::mir) enum DerefCast {
+    /// `cast_pointer(T, p)` onto the pointee struct root (`lltype.py`).
+    Pointer(String),
+    /// The handle holds a transparent scalar inline; `*p` is its word
+    /// (`same_as`, `rint.py` `IntegerRepr`).
+    Word,
+}
+
 impl<'a> Lowering<'a> {
     /// `w_obj._utf8` — narrow the `PyObjectRef` receiver to
     /// `W_UnicodeObject` and read its `value` field, the rstr `STR`
@@ -6184,6 +6195,12 @@ impl<'a> Lowering<'a> {
     /// thin-pointer treatment, since the dereferenced `&T` must still
     /// resolve a registered struct root below.
     ///
+    /// A by-value one-word handle (`ManuallyDrop<T>`) yields
+    /// [`DerefCast::Word`] only when the handle holds that linked
+    /// transparent scalar inline: a transparent scalar is `SomeInteger`
+    /// (`rint.py` `IntegerRepr`), never a struct `cast_pointer` could
+    /// reinterpret onto.
+    ///
     /// Returns `None` when the call is not a `deref` / `deref_mut` leaf,
     /// the callee has a body, the handle is not one pointer word, or the
     /// dereferenced type is not a named ADT (slice / `str` derefs resolve
@@ -6195,7 +6212,7 @@ impl<'a> Lowering<'a> {
         reg: &RegularCall,
         dest_ty: &TyRef,
         first_arg_ty: Option<&TyRef>,
-    ) -> Result<Option<String>, LowerError> {
+    ) -> Result<Option<DerefCast>, LowerError> {
         let Some(fd) = deref_callee_fun_decl(reg, first_arg_ty, self.llbc) else {
             return Ok(None);
         };
@@ -6234,11 +6251,16 @@ impl<'a> Lowering<'a> {
         if !self.deref_handle_is_one_pointer_word(self_node)? {
             return Ok(None);
         }
-        Ok(tyref_class_root_with(
-            dest_ty,
-            self.llbc,
-            self.tombstoned_leaves,
-        ))
+        let Some(root) = tyref_class_root_with(dest_ty, self.llbc, self.tombstoned_leaves) else {
+            return Ok(None);
+        };
+        if one_word_pointer_pointee(self_node, self.llbc).is_none()
+            && transparent_scalar_kind_for_path(&root, self.llbc).is_some()
+            && self.deref_handle_holds_payload_inline(fd, self_node, &root)
+        {
+            return Ok(Some(DerefCast::Word));
+        }
+        Ok(Some(DerefCast::Pointer(root)))
     }
 
     /// `Self` of a bodyless `Deref` after peeling `&self`: one pointer
@@ -6292,6 +6314,39 @@ impl<'a> Lowering<'a> {
             },
             _ => false,
         })
+    }
+
+    /// A size-only one-word handle may hold a pointer to the payload, so
+    /// `Word` needs the payload inline (`ManuallyDrop<T>` is
+    /// `repr(transparent)` over `T`, or a struct whose only non-ZST field is
+    /// the payload).
+    fn deref_handle_holds_payload_inline(
+        &self,
+        fd: &FunDecl,
+        self_node: &serde_json::Value,
+        root: &str,
+    ) -> bool {
+        if let Some(leaf) = deref_impl_owner_leaf(self.llbc, fd)
+            && matches!(leaf.as_str(), "ManuallyDrop")
+        {
+            return true;
+        }
+        let Some(decl) = adt_node_def_id(self_node).and_then(|id| self.llbc.type_by_id(id)) else {
+            return false;
+        };
+        let TypeDeclKind::Struct(fields) = &decl.kind else {
+            return false;
+        };
+        let mut nonzst = fields
+            .iter()
+            .filter(|field| !field_is_zst(&field.ty, self.llbc));
+        match (nonzst.next(), nonzst.next()) {
+            (Some(field), None) => {
+                tyref_class_root_with(&field.ty, self.llbc, self.tombstoned_leaves).as_deref()
+                    == Some(root)
+            }
+            _ => false,
+        }
     }
 
     /// `<String as Deref>::deref(&self) -> &str` / `<Vec<T> as

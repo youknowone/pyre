@@ -1,7 +1,7 @@
 //! Hand lowering of individual call sites (`lower_call` … `impl_method_owner`).
 
 use super::std_call::{
-    AtomicClass, interior_deref_root_local, is_char_from_u32_unchecked,
+    AtomicClass, DerefCast, interior_deref_root_local, is_char_from_u32_unchecked,
     rewrite_interior_index_slots,
 };
 use super::*;
@@ -2786,19 +2786,32 @@ impl<'a> Lowering<'a> {
                 // like any other callee.  `Rc` / `Arc` stay out of the
                 // cast (their word addresses a refcount header).  Slice /
                 // `str` derefs resolve no struct root and keep their
-                // ordinary lowering.
+                // ordinary lowering.  A by-value handle over a transparent
+                // scalar (`ManuallyDrop<Guard>`) is that integer word, so
+                // the dest aliases the receiver instead.
                 if args.len() == 1
-                    && let Some(root) =
+                    && let Some(cast) =
                         self.deref_cast_root(&reg, &call.dest.ty, first_arg_ty.as_ref())?
                 {
-                    let res = self
-                        .graph
-                        .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
-                    self.graph.block_mut(bb_id).operations.push(SpaceOperation {
-                        result: Some(res.clone()),
-                        kind: cast_pointer_marker_op(root, args[0].clone()),
-                    });
-                    self.local_var[dest_local] = Some(LocalValue::One(res));
+                    match cast {
+                        DerefCast::Pointer(root) => {
+                            let res = self
+                                .graph
+                                .alloc_value_var_with_type(crate::model::ConcreteType::Unknown);
+                            self.graph.block_mut(bb_id).operations.push(SpaceOperation {
+                                result: Some(res.clone()),
+                                kind: cast_pointer_marker_op(root, args[0].clone()),
+                            });
+                            self.local_var[dest_local] = Some(LocalValue::One(res));
+                        }
+                        DerefCast::Word => {
+                            self.alias_dest_to_arg0_inherit(
+                                dest_local,
+                                args[0].clone(),
+                                &arg_locals,
+                            );
+                        }
+                    }
                     let target_bb = self.block_id[target];
                     let link_args = self.edge_args(mir_bb, target)?;
                     self.graph.set_goto(bb_id, target_bb, link_args);
@@ -12014,13 +12027,19 @@ impl<'a> Lowering<'a> {
         // and keep their identity; a wrapper the LLBC leaves Opaque reads
         // `Ref` against a scalar destination and declines, because that
         // member is a load, not an alias.
-        let identity_banks_agree = first_arg_ty.as_ref().is_some_and(|ty| {
-            let recv_ty = match self.tyref_peel_ref_to_pointee(ty) {
-                Some(pointee) => self.value_type_of(&pointee),
-                None => self.value_type_of(ty),
-            };
-            value_type_bank(&recv_ty) == value_type_bank(&identity_dest_ty)
-        });
+        // A literal payload (`Cell::new(false)`) has no place type; its
+        // declared `ty` is its bank, as `const_arg_ty` is for a constructor.
+        let identity_banks_agree =
+            first_arg_ty
+                .as_ref()
+                .or(const_arg_ty.as_ref())
+                .is_some_and(|ty| {
+                    let recv_ty = match self.tyref_peel_ref_to_pointee(ty) {
+                        Some(pointee) => self.value_type_of(&pointee),
+                        None => self.value_type_of(ty),
+                    };
+                    value_type_bank(&recv_ty) == value_type_bank(&identity_dest_ty)
+                });
         // A std cell whose `value` is a pointer to T (`Ref` / `RefMut`)
         // occupies T's bank (`tyref_std_cell_class_root` is None). Passing
         // that layout would FieldRead the NonNull word. Harvested inline
