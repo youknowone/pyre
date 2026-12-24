@@ -13301,9 +13301,6 @@ impl<M: Clone> MetaInterp<M> {
         // rd_consts/rd_virtuals). RPython has no compile-time abort
         // heuristic — runtime guard-fail recovery handles unrecoverable
         // cases via `cpu.invalidate_loop` / `release_all_loops`.
-        drop(_live_finish);
-        optimized_ops = compile::strip_stray_overflow_guards(optimized_ops);
-        let _live_finish = self.publish_live_ops(&optimized_ops);
 
         if crate::majit_log_enabled() {
             eprintln!("--- finish trace (after unbox) ---");
@@ -13672,7 +13669,7 @@ impl<M: Clone> MetaInterp<M> {
                     num_trace_inputargs,
                 )
             });
-        let mut optimized_ops = match optimize_result {
+        let optimized_ops = match optimize_result {
             Ok(ops) => ops,
             // A guard proven to always fail (deferred `InvalidLoop` signal):
             // abandon the loop.
@@ -13715,7 +13712,6 @@ impl<M: Clone> MetaInterp<M> {
 
         // `compile.py` `compile_simple_loop` holds the optimized op list on
         // the compiling frame until `send_loop_to_backend`.
-        optimized_ops = compile::strip_stray_overflow_guards(optimized_ops);
         let mut _live_simple = self.publish_live_ops(&optimized_ops);
 
         // This path mints one TargetToken with no virtual state and no
@@ -16292,7 +16288,7 @@ impl<M: Clone> MetaInterp<M> {
         // an early return that skipped this would leave `staticdata.all_descrs`
         // empty for every later trace.
         self.take_back_all_descrs(std::mem::take(&mut optimizer.all_descrs));
-        let (optimized_ops, retrace_requested) = match bridge_optimize_result {
+        let (mut optimized_ops, retrace_requested) = match bridge_optimize_result {
             Ok(result) => result,
             // unroll.py:119-123 `except (InvalidLoop, SpeculativeError)`: a
             // guard proven to always fail, or a speculative heap access proven
@@ -16310,7 +16306,7 @@ impl<M: Clone> MetaInterp<M> {
                 return false;
             }
         };
-        let _entry_live_pre_strip = self.publish_live_ops(&optimized_ops);
+        let _entry_live_ops = self.publish_live_ops(&optimized_ops);
         let opt_time = Instant::now().saturating_duration_since(optimize_start);
         // optimizer.py:557 self.resumedata_memo.update_counters(profiler)
         optimizer.update_counters(&self.staticdata.profiler);
@@ -16331,9 +16327,6 @@ impl<M: Clone> MetaInterp<M> {
             return false;
         }
 
-        drop(_entry_live_pre_strip);
-        let mut optimized_ops = compile::strip_stray_overflow_guards(optimized_ops);
-        let _entry_live_ops = self.publish_live_ops(&optimized_ops);
         let mut entry_inputargs: Vec<InputArgRc> = bridge_inputargs.to_vec();
         // compile.py -> send_loop_to_backend(..., orig_inputargs):
         // entry bridges are loops installed as an interpreter front door, so
@@ -16999,9 +16992,8 @@ impl<M: Clone> MetaInterp<M> {
             }
         };
         // Folded ConstPtr indexes live on this vec until the backend
-        // re-interns them. Hold it across retrace, then again after strip
-        // moves the `Vec`.
-        let _live_pre_strip = self.publish_live_ops(&optimized_ops);
+        // re-interns them.
+        let _live_ops = self.publish_live_ops(&optimized_ops);
         // optimizer.py:557 self.resumedata_memo.update_counters(profiler)
         optimizer.update_counters(&self.staticdata.profiler);
         // RPython-orthodox: no post-optimize cross-trace constant merge.
@@ -17035,10 +17027,6 @@ impl<M: Clone> MetaInterp<M> {
             self.retrace_after_bridge = true;
             return false;
         }
-
-        drop(_live_pre_strip);
-        let optimized_ops = compile::strip_stray_overflow_guards(optimized_ops);
-        let _live_ops = self.publish_live_ops(&optimized_ops);
 
         let num_optimized_ops = optimized_ops.len();
         let bridge_trace_id = self.alloc_trace_id();

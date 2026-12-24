@@ -862,42 +862,6 @@ pub fn patch_new_loop_to_load_virtualizable_fields(
     *ops = extra_ops;
 }
 
-/// RPython dependency.py requires GUARD_(NO_)OVERFLOW to be scheduled only
-/// when there is a live preceding INT_*_OVF operation to consume.
-/// intbounds.py optimize_GUARD_OVERFLOW: optimizer raises InvalidLoop for stray overflow
-/// guards. This function is a post-optimization safety net: if any stray
-/// guard survived, strip it to prevent backend panic.
-pub(crate) fn strip_stray_overflow_guards(ops: Vec<majit_ir::OpRc>) -> Vec<majit_ir::OpRc> {
-    use majit_ir::OpCode;
-
-    let mut pending_ovf = false;
-    let mut result = Vec::with_capacity(ops.len());
-    for op in ops {
-        match op.opcode {
-            OpCode::IntAddOvf | OpCode::IntSubOvf | OpCode::IntMulOvf => {
-                pending_ovf = true;
-                result.push(op);
-            }
-            OpCode::GuardNoOverflow | OpCode::GuardOverflow => {
-                if pending_ovf {
-                    result.push(op);
-                }
-                // else: stray guard — strip it (intbounds.py optimize_GUARD_OVERFLOW InvalidLoop
-                // should have caught it; this is a safety net).
-                pending_ovf = false;
-            }
-            OpCode::Label | OpCode::Jump | OpCode::Finish => {
-                pending_ovf = false;
-                result.push(op);
-            }
-            _ => {
-                result.push(op);
-            }
-        }
-    }
-    result
-}
-
 // `rpython/jit/metainterp/compile.py _DoneWithThisFrameDescr` — finish/propagate descrs.
 //
 // These are ported as backend-agnostic `FailDescr` impls in the
