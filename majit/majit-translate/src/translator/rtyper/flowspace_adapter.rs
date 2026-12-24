@@ -2278,18 +2278,13 @@ fn emit_rdict_insert_or_get(
     let value = iter
         .next()
         .ok_or_else(|| TyperError::message("RDict::insert requires a value arg".to_string()))?;
-    let bound_method = Hlvalue::Variable(Variable::new());
-    Ok(vec![
-        FlowspaceOp::new(
-            "getattr",
-            vec![
-                receiver,
-                Hlvalue::Constant(Constant::new(ConstValue::byte_str("insert"))),
-            ],
-            bound_method.clone(),
-        ),
-        FlowspaceOp::new("simple_call", vec![bound_method, key, value], result),
-    ])
+    // `d[key] = value`: `OrderedDictRepr.rtype_setitem` calls
+    // `ll_dict_setitem`, which returns nothing, as `RDict::insert` does.
+    Ok(vec![FlowspaceOp::new(
+        "setitem",
+        vec![receiver, key, value],
+        result,
+    )])
 }
 
 /// `Vec::extend_from_slice(l, slice)` (Rust MIR `vec::Vec::extend_from_slice`)
@@ -17906,11 +17901,9 @@ mod tests {
     }
 
     #[test]
-    fn translate_op_rdict_insert_lowers_to_one_insert_method_call() {
-        // `RDict::insert(recv, key, value)` → `getattr(recv, "insert") +
-        // simple_call(bound, key, value)`. One method call: no `get`
-        // probe and no `setitem` (`ll_dict_lookup(FLAG_STORE)` +
-        // `_ll_dict_setitem_lookup_done`).
+    fn translate_op_rdict_insert_lowers_to_setitem() {
+        // `RDict::insert(recv, key, value)` is `recv[key] = value`: one
+        // `setitem`, no `get` probe before it.
         let mut value_map: HashMap<Variable, Hlvalue> = HashMap::new();
         let mut graph = LegacyGraph::new("translate_op_fixture");
         let vars = mint_vars(&mut graph, 11);
@@ -17941,48 +17934,10 @@ mod tests {
         };
         let translated = translate_op(&op, &value_map, &empty_call_registry())
             .expect("RDict::insert must lower");
-        assert_eq!(translated.len(), 2, "getattr + simple_call");
-        assert!(
-            translated.iter().all(|op| op.opname != "setitem"),
-            "insert must not emit setitem"
-        );
-        assert_eq!(translated[0].opname, "getattr");
-        assert_eq!(translated[0].args[0], recv);
-        let Hlvalue::Constant(ref name_const) = translated[0].args[1] else {
-            panic!("insert getattr name must be a Constant");
-        };
-        assert!(matches!(
-            name_const.value,
-            ConstValue::ByteStr(ref bytes) if bytes == b"insert"
-        ));
-        assert!(
-            !matches!(
-                name_const.value,
-                ConstValue::ByteStr(ref bytes) if bytes == b"get"
-            ),
-            "insert must not getattr get"
-        );
-        let bound = &translated[0].result;
-        assert_eq!(translated[1].opname, "simple_call");
-        assert_eq!(translated[1].args.len(), 3);
-        assert_eq!(&translated[1].args[0], bound);
-        assert_eq!(translated[1].args[1], key);
-        assert_eq!(translated[1].args[2], value);
-        assert_eq!(translated[1].result, result_var);
-        assert!(
-            translated.iter().all(|op| {
-                !op.args.iter().any(|arg| {
-                    matches!(
-                        arg,
-                        Hlvalue::Constant(c) if matches!(
-                            &c.value,
-                            ConstValue::ByteStr(bytes) if bytes == b"get"
-                        )
-                    )
-                })
-            }),
-            "insert lowering must not mention get"
-        );
+        assert_eq!(translated.len(), 1);
+        assert_eq!(translated[0].opname, "setitem");
+        assert_eq!(translated[0].args, vec![recv, key, value]);
+        assert_eq!(translated[0].result, result_var);
     }
 
     #[test]

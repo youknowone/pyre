@@ -751,7 +751,7 @@ fn int_strategy_getitem_calls_hash_of_and_lookup() {
         .collect();
     assert!(
         trampoline_rows.iter().any(|row| {
-            row.contains("oopspec:ordereddict.lookup(d, key, hash, 0)")
+            row.contains("oopspec:ordereddict.lookup(d, key, hash, flag)")
                 && row.contains("oopspec_argnames:d,key,hash,flag")
         }),
         "trampoline harvest missing ordereddict.lookup argnames: {trampoline_rows:?}"

@@ -502,20 +502,58 @@ where
 
 /// One-word residual ABI for [`pyre_object::rordereddict::ll_dict_lookup_trampoline`]
 /// (`ll_dict_lookup`). `rordereddict.py` `ll_dict_lookup(d, key, hash, store_flag, T)`.
-fn ll_dict_lookup_trampoline_word<K, V, S>(
-    d: &pyre_object::rordereddict::RDict<K, V, S>,
+///
+/// # Safety
+/// Same as [`pyre_object::rordereddict::ll_dict_lookup_orig`].
+unsafe fn ll_dict_lookup_trampoline_word<K, V, S>(
+    d: *mut pyre_object::rordereddict::RDict<K, V, S>,
     key: K,
     hash: u64,
     flag: i64,
 ) -> isize
 where
-    K: std::hash::Hash + Eq + Copy + pyre_object::rordereddict::EntryDummy,
-    V: Copy + pyre_object::rordereddict::EntryDummy,
+    K: std::hash::Hash
+        + Eq
+        + Copy
+        + pyre_object::rordereddict::EntryDummy
+        + pyre_object::rordereddict::GcRefOffsets,
+    V: Copy + pyre_object::rordereddict::EntryDummy + pyre_object::rordereddict::GcRefOffsets,
     S: std::hash::BuildHasher,
     (K, V): pyre_object::rordereddict::GcEntriesType,
     K: pyre_object::rordereddict::Equivalent<K>,
 {
-    pyre_object::rordereddict::ll_dict_lookup_trampoline::<K, V, S, K>(d, &key, hash, flag)
+    unsafe {
+        pyre_object::rordereddict::ll_dict_lookup_trampoline::<K, V, S, K>(d, &key, hash, flag)
+    }
+}
+
+/// One-word residual ABI for [`pyre_object::rordereddict::ll_dict_lookup_store_trampoline`]
+/// (`ll_dict_lookup` with `FLAG_STORE`).
+///
+/// # Safety
+/// Same as [`pyre_object::rordereddict::ll_dict_lookup_store_orig`].
+unsafe fn ll_dict_lookup_store_trampoline_word<K, V, S>(
+    d: *mut pyre_object::rordereddict::RDict<K, V, S>,
+    key: K,
+    hash: u64,
+    flag: i64,
+) -> isize
+where
+    K: std::hash::Hash
+        + Eq
+        + Copy
+        + pyre_object::rordereddict::EntryDummy
+        + pyre_object::rordereddict::GcRefOffsets,
+    V: Copy + pyre_object::rordereddict::EntryDummy + pyre_object::rordereddict::GcRefOffsets,
+    S: std::hash::BuildHasher,
+    (K, V): pyre_object::rordereddict::GcEntriesType,
+    K: pyre_object::rordereddict::Equivalent<K>,
+{
+    unsafe {
+        pyre_object::rordereddict::ll_dict_lookup_store_trampoline::<K, V, S, K>(
+            d, &key, hash, flag,
+        )
+    }
 }
 
 /// One-word residual ABI for [`pyre_object::rordereddict::ll_dict_contains_trampoline`].
@@ -525,8 +563,12 @@ fn ll_dict_contains_trampoline_word<K, V, S>(
     key: K,
 ) -> bool
 where
-    K: std::hash::Hash + Eq + Copy + pyre_object::rordereddict::EntryDummy,
-    V: Copy + pyre_object::rordereddict::EntryDummy,
+    K: std::hash::Hash
+        + Eq
+        + Copy
+        + pyre_object::rordereddict::EntryDummy
+        + pyre_object::rordereddict::GcRefOffsets,
+    V: Copy + pyre_object::rordereddict::EntryDummy + pyre_object::rordereddict::GcRefOffsets,
     S: std::hash::BuildHasher,
     (K, V): pyre_object::rordereddict::GcEntriesType,
     K: pyre_object::rordereddict::Equivalent<K>,
@@ -903,17 +945,6 @@ pub(crate) extern "C" fn w_bytes_from_bytes_word(ptr: i64, len: i64) -> i64 {
     majit_ir::icf_identity!("jit_fnaddr::w_bytes_from_bytes_word");
     let bytes = unsafe { core::slice::from_raw_parts(ptr as usize as *const u8, len as usize) };
     pyre_object::bytesobject::w_bytes_from_bytes(bytes) as usize as i64
-}
-
-/// One-word residual ABI for `dict_entries_insert_hashed`.
-fn dict_entries_insert_hashed_word(
-    entries: &mut pyre_object::ObjectDictStorage,
-    hash: i64,
-    obj: pyre_object::PyObjectRef,
-    value: pyre_object::PyObjectRef,
-) -> pyre_object::PyObjectRef {
-    unsafe { pyre_object::dictmultiobject::dict_entries_insert_hashed(entries, hash, obj, value) }
-        .unwrap_or(pyre_object::PY_NULL)
 }
 
 /// One-word residual ABI for `dict_entries_key_obj_at`.
@@ -2147,14 +2178,6 @@ macro_rules! p3 {
         publish_p3($e, $p, |a0, a1, a2| $f(a0, a1, a2), $f);
     };
 }
-macro_rules! p4 {
-    ($e:expr, $p:expr, $f:path $(,)?) => {
-        publish_p4($e, $p, $f, $f);
-    };
-    ($e:expr, $p:expr, $f:expr $(,)?) => {
-        publish_p4($e, $p, |a0, a1, a2, a3| $f(a0, a1, a2, a3), $f);
-    };
-}
 macro_rules! pa3 {
     ($e:expr, $m:expr, $r:expr, $f:path $(,)?) => {
         publish_pa3($e, $m, $r, $f, $f);
@@ -2267,9 +2290,14 @@ macro_rules! p3_inst {
         p3!($e, interned_residual_inst_path($template, $types), $f);
     };
 }
-macro_rules! p4_inst {
+macro_rules! up4_inst {
     ($e:expr, $template:expr, $f:path, $types:expr $(,)?) => {
-        p4!($e, interned_residual_inst_path($template, $types), $f);
+        publish_up4(
+            $e,
+            interned_residual_inst_path($template, $types),
+            |a0, a1, a2, a3| unsafe { $f(a0, a1, a2, a3) },
+            $f,
+        );
     };
 }
 macro_rules! p5_inst {
@@ -4735,7 +4763,8 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
     );
     // The typed int/bytes dict-storage leaves residualise their
     // `IndexMap::{insert,get}` (an external-crate heap store/lookup the tracer
-    // cannot model): the stores return `()`, the lookups `Option<PyObjectRef>`.
+    // cannot model): the stores return a status word, the lookups
+    // `Option<PyObjectRef>`.
     upa3!(
         &mut entries,
         "pyre_object::dictmultiobject::w_dict_store_int_strategy",
@@ -7464,11 +7493,11 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_object::scan_dict_key_reentrant",
         pyre_object::dictmultiobject::scan_dict_key_reentrant,
     );
-    pa4!(
+    upa4!(
         &mut entries,
         "pyre_object::dictmultiobject::dict_entries_insert_hashed",
         "pyre_object::dict_entries_insert_hashed",
-        dict_entries_insert_hashed_word,
+        pyre_object::dictmultiobject::dict_entries_insert_hashed,
     );
     // `rordereddict.py ll_dict_setitem` callback-free / reentrant probes
     // (`@jit.dont_look_inside`, `rlib/jit.py`).
@@ -8923,10 +8952,16 @@ where
         std::any::type_name::<S>(),
         std::any::type_name::<K>(),
     ];
-    p4_inst!(
+    up4_inst!(
         entries,
         "pyre_object::rordereddict::ll_dict_lookup_trampoline",
         pyre_object::rordereddict::ll_dict_lookup_trampoline::<K, V, S, K>,
+        &kvsk,
+    );
+    up4_inst!(
+        entries,
+        "pyre_object::rordereddict::ll_dict_lookup_store_trampoline",
+        pyre_object::rordereddict::ll_dict_lookup_store_trampoline::<K, V, S, K>,
         &kvsk,
     );
     p3_inst!(
@@ -8963,10 +8998,16 @@ where
         std::any::type_name::<S>(),
         std::any::type_name::<K>(),
     ];
-    p4_inst!(
+    up4_inst!(
         entries,
         "pyre_object::rordereddict::ll_dict_lookup_trampoline",
         ll_dict_lookup_trampoline_word::<K, V, S>,
+        &kvsk,
+    );
+    up4_inst!(
+        entries,
+        "pyre_object::rordereddict::ll_dict_lookup_store_trampoline",
+        ll_dict_lookup_store_trampoline_word::<K, V, S>,
         &kvsk,
     );
     p3_inst!(
@@ -12167,11 +12208,13 @@ mod tests {
             ),
             (
                 "pyre_object::dictmultiobject::dict_entries_insert_hashed",
-                dict_entries_insert_hashed_word as *const () as usize as i64,
+                pyre_object::dictmultiobject::dict_entries_insert_hashed as *const () as usize
+                    as i64,
             ),
             (
                 "pyre_object::dict_entries_insert_hashed",
-                dict_entries_insert_hashed_word as *const () as usize as i64,
+                pyre_object::dictmultiobject::dict_entries_insert_hashed as *const () as usize
+                    as i64,
             ),
             (
                 "pyre_object::dictmultiobject::dict_entries_key_obj_at",
@@ -12241,6 +12284,10 @@ mod tests {
                 super::ll_dict_lookup_trampoline_word::<K, V, S> as *const (),
             ),
             (
+                "pyre_object::rordereddict::ll_dict_lookup_store_trampoline",
+                super::ll_dict_lookup_store_trampoline_word::<K, V, S> as *const (),
+            ),
+            (
                 "pyre_object::rordereddict::ll_dict_contains_trampoline",
                 super::ll_dict_contains_trampoline_word::<K, V, S> as *const (),
             ),
@@ -12255,14 +12302,16 @@ mod tests {
 
         let mut d = pyre_object::dictmultiobject::IntDictStorage::new();
         d.insert(7, 1 as usize as pyre_object::PyObjectRef);
-        assert!(
+        let hash = super::ll_dict_hash_of_word(&d, 7);
+        let slot = unsafe {
             super::ll_dict_lookup_trampoline_word(
-                &d,
+                &mut d,
                 7,
-                super::ll_dict_hash_of_word(&d, 7),
+                hash,
                 pyre_object::rordereddict::FLAG_LOOKUP,
-            ) >= 0
-        );
+            )
+        };
+        assert_eq!(slot, 0);
         assert!(!super::ll_dict_contains_trampoline_word(
             &d,
             super::ll_dict_hash_of_word(&d, 8),
@@ -12292,6 +12341,10 @@ mod tests {
                 super::ll_dict_lookup_trampoline_word::<K, V, S> as *const (),
             ),
             (
+                "pyre_object::rordereddict::ll_dict_lookup_store_trampoline",
+                super::ll_dict_lookup_store_trampoline_word::<K, V, S> as *const (),
+            ),
+            (
                 "pyre_object::rordereddict::ll_dict_contains_trampoline",
                 super::ll_dict_contains_trampoline_word::<K, V, S> as *const (),
             ),
@@ -12312,14 +12365,16 @@ mod tests {
             pyre_object::bytesobject::alloc_bytes_block(b"B"),
         );
         d.insert(present, 1 as usize as pyre_object::PyObjectRef);
-        assert!(
+        let hash = super::ll_dict_hash_of_word(&d, present);
+        let slot = unsafe {
             super::ll_dict_lookup_trampoline_word(
-                &d,
+                &mut d,
                 present,
-                super::ll_dict_hash_of_word(&d, present),
-                pyre_object::rordereddict::FLAG_LOOKUP
-            ) >= 0
-        );
+                hash,
+                pyre_object::rordereddict::FLAG_LOOKUP,
+            )
+        };
+        assert_eq!(slot, 0);
         assert!(!super::ll_dict_contains_trampoline_word(
             &d,
             super::ll_dict_hash_of_word(&d, missing),

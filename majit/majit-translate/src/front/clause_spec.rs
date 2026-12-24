@@ -773,7 +773,7 @@ pub(crate) fn substituted_unstructured(
     // indices; every scan uses `forward_reachable_mask`. A spec copy
     // that stripped them would lower a different CFG than the template.
     // Unreachable cleanup is skipped the same way on both paths, so the
-    // i64 instantiation of RDict::lookup_for_store still becomes a graph.
+    // i64 instantiation of ll_dict_lookup_orig still becomes a graph.
     // getkind banks the substituted &i64 key as int (lltype.Ptr with
     // _gckind == 'raw').
     fd.rewrite_str_literal_reads(&mut u);

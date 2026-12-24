@@ -47593,3 +47593,67 @@ fn parent_frame_at_call_return_advances_call_entry_parent_and_rejects_unadvanced
         DispatchError::GuardResumeCoordinateUnavailable { pc: CALL_JIT_PC }
     ));
 }
+
+/// `exc_cell_w_value_for_recording` reads the memo as a field only where the
+/// trace proves it set; otherwise it records the residual conversion.
+#[test]
+fn exc_memo_is_read_as_a_field_only_when_proven() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    pyre_interpreter::module::thread::ensure_runtime_thread();
+    let instance = pyre_object::interp_exceptions::w_exception_new(
+        pyre_object::interp_exceptions::ExcKind::ValueError,
+        "boom",
+    );
+    let carrier = unsafe { pyre_interpreter::PyError::from_exc_object(instance) }.as_gc_ref();
+    let descr = crate::descr::pyerror_exc_object_descr();
+    let instance_value = majit_ir::Value::Ref(majit_ir::GcRef(instance as usize));
+
+    // What the trace knows about the memo, and the op the conversion records.
+    enum Known {
+        Nothing,
+        BareGetfield,
+        StoredUnprovenBox,
+        StoredProvenBox,
+        ConstCarrier,
+    }
+    for (known, expected) in [
+        (Known::Nothing, Some(majit_ir::OpCode::CallR)),
+        (Known::BareGetfield, Some(majit_ir::OpCode::CallR)),
+        (Known::StoredUnprovenBox, Some(majit_ir::OpCode::CallR)),
+        (Known::StoredProvenBox, None),
+        (Known::ConstCarrier, Some(majit_ir::OpCode::GetfieldGcR)),
+    ] {
+        let mut tc = TraceCtx::for_test_types(&[Type::Ref, Type::Ref]);
+        let memo = OpRef::input_arg_ref(1);
+        tc.set_opref_concrete(memo, instance_value);
+        let exc = match known {
+            Known::ConstCarrier => tc.const_ref(carrier as i64),
+            _ => OpRef::input_arg_ref(0),
+        };
+        tc.set_opref_concrete(
+            OpRef::input_arg_ref(0),
+            majit_ir::Value::Ref(majit_ir::GcRef(carrier as usize)),
+        );
+        match known {
+            Known::BareGetfield => {
+                crate::state::opimpl_getfield_gc_r(&mut tc, exc, descr.clone());
+            }
+            Known::StoredUnprovenBox => tc.heapcache_setfield_cached(exc, descr.index(), memo),
+            Known::StoredProvenBox => {
+                tc.heap_cache_mut().nullity_now_known(memo);
+                tc.heapcache_setfield_cached(exc, descr.index(), memo);
+            }
+            Known::Nothing | Known::ConstCarrier => {}
+        }
+        let before = tc.num_ops();
+        let (w_value_box, w_value) = exc_cell_w_value_for_recording(&mut tc, exc, carrier);
+        assert_eq!(w_value, instance);
+        match expected {
+            Some(opcode) => assert_eq!(tc.last_op_opcode(), Some(opcode)),
+            None => {
+                assert_eq!(w_value_box, memo, "a proven cached memo records nothing");
+                assert_eq!(tc.num_ops(), before);
+            }
+        }
+    }
+}

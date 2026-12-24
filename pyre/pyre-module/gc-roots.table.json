@@ -957,69 +957,6 @@
       "col": 19
     },
     {
-      "file": "pyre/pyre-module/src/module/_csv/mod.rs",
-      "func": "pyre_module::module::_csv::init::__reader_impl",
-      "func_key": "pyre_module::module::_csv::init::__reader_impl",
-      "fn_ident": "__reader_impl",
-      "impl_self": null,
-      "segment": "w_instance_new",
-      "ordinal": 0,
-      "segment_calls": 1,
-      "live": [
-        "dialect_obj",
-        "w_iter"
-      ],
-      "line": 1262,
-      "col": 20
-    },
-    {
-      "file": "pyre/pyre-module/src/module/_csv/mod.rs",
-      "func": "pyre_module::module::_csv::init::__writer_impl",
-      "func_key": "pyre_module::module::_csv::init::__writer_impl",
-      "fn_ident": "__writer_impl",
-      "impl_self": null,
-      "segment": "w_instance_new",
-      "ordinal": 0,
-      "segment_calls": 1,
-      "live": [
-        "dialect_obj",
-        "w_write"
-      ],
-      "line": 1302,
-      "col": 20
-    },
-    {
-      "file": "pyre/pyre-module/src/module/_csv/mod.rs",
-      "func": "pyre_module::module::_csv::init::__register_dialect_impl",
-      "func_key": "pyre_module::module::_csv::init::__register_dialect_impl",
-      "fn_ident": "__register_dialect_impl",
-      "impl_self": null,
-      "segment": "csv_dialects",
-      "ordinal": 0,
-      "segment_calls": 1,
-      "live": [
-        "dialect_obj",
-        "name"
-      ],
-      "line": 1333,
-      "col": 27
-    },
-    {
-      "file": "pyre/pyre-module/src/module/_csv/mod.rs",
-      "func": "pyre_module::module::_csv::init::__unregister_dialect_impl",
-      "func_key": "pyre_module::module::_csv::init::__unregister_dialect_impl",
-      "fn_ident": "__unregister_dialect_impl",
-      "impl_self": null,
-      "segment": "csv_dialects",
-      "ordinal": 0,
-      "segment_calls": 1,
-      "live": [
-        "name"
-      ],
-      "line": 1340,
-      "col": 27
-    },
-    {
       "file": "pyre/pyre-module/src/module/_ctypes/callbacks.rs",
       "func": "pyre_module::module::_ctypes::callbacks::imp::ffi_type_for_arg",
       "func_key": "pyre_module::module::_ctypes::callbacks::imp::ffi_type_for_arg",

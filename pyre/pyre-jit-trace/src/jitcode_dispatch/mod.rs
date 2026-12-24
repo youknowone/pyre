@@ -1359,6 +1359,25 @@ fn journaled_concrete_traceback_attach(
     *exc_ptr = pyre_object::gc_roots::shadow_stack_get(slot);
 }
 
+/// Whether every run of the trace finds `exc_object` set on the carrier `exc`.
+///
+/// The recording's own carrier proves nothing: a compiled callee may finish
+/// with a lazy `OperationError(w_type, None)`, whose memo is still null.
+/// Proof is a memo box cached by the heapcache whose non-nullness an
+/// allocation or a guard established. A box cached by a bare getfield has no
+/// such knowledge. A constant carrier is one object, and no store resets a
+/// filled memo to null.
+fn exc_memo_is_proven(ctx: &mut TraceCtx, exc: OpRef) -> bool {
+    if exc.is_constant() {
+        return true;
+    }
+    let memo_index = crate::descr::pyerror_exc_object_descr().index();
+    match ctx.heapcache_getfield_cached(exc, memo_index) {
+        Some(memo) => crate::state::frame_debugdata_box_is_known_non_null(ctx, memo),
+        None => false,
+    }
+}
+
 /// The application exception object of a carrier-backed cell, for walker
 /// field operations: `error.py OperationError.get_w_value`.  Callers keep the
 /// original carrier box in the standing exception cell.
@@ -1375,15 +1394,10 @@ pub(crate) fn exc_cell_w_value_for_recording(
         .as_ref()
         .map(|pin| pin.get().0 as pyre_object::PyObjectRef)
         .unwrap_or(exc_ptr);
-    // `error.py OperationError.get_w_value` returns the memoised `_w_value`
-    // without normalizing.  Every carrier the JIT exception cells receive is
-    // published with that memo already set (`runtime_ops.rs
-    // jit_publish_residual_error`, `PyError::from_exc_object`), so the
-    // recording reads the field.  The residual conversion below is only for a
-    // carrier that reached the cell without a memo.
     let memoised =
         unsafe { (*(live_carrier as *mut pyre_interpreter::error::PyErrorObject)).exc_object };
-    if !memoised.is_null() {
+    let has_instance = !memoised.is_null() && unsafe { pyre_object::is_exception(memoised) };
+    if has_instance && exc_memo_is_proven(ctx, exc) {
         let w_value_box =
             crate::state::opimpl_getfield_gc_r(ctx, exc, crate::descr::pyerror_exc_object_descr());
         // Recording can collect (see `intern_live_exc`); reread the field
@@ -1397,7 +1411,17 @@ pub(crate) fn exc_cell_w_value_for_recording(
         ctx.set_opref_concrete(w_value_box, Value::Ref(majit_ir::GcRef(memoised as usize)));
         return (w_value_box, memoised);
     }
-    let w_value = pyre_interpreter::error::exc_cell_w_value(live_carrier);
+    // `error.py OperationError.normalize_exception` tests `_w_value` on every
+    // run and instantiates `w_type` when it is None. The residual makes that
+    // test at run time. It may run a constructor and it writes the memo, so it
+    // carries `default_effect_info()`; `exc` escapes into it, which drops the
+    // cached memo. The result is not cached as the memo: when the constructor
+    // fails, the residual answers that failure and leaves the field alone.
+    let w_value = if has_instance {
+        memoised
+    } else {
+        pyre_interpreter::error::exc_cell_w_value(live_carrier)
+    };
     let w_value_pin = residual_call::owner_root_if_gc(w_value as usize);
     let helper = crate::runtime_fnaddr_patch::runtime_fnaddr_by_path(
         "pyre_interpreter::error::pyerror_to_exc_object",

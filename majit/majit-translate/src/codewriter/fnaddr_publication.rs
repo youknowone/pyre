@@ -5445,7 +5445,7 @@ mod tests {
 
     #[test]
     fn result_usize_err_is_scalar() {
-        // RDict::lookup_for_store: Ok=occupied slot, Err=insert hole.
+        // Both arms carry one unsigned word.
         accept_untransformed_result(
             ">w",
             result_of_err(usize_ty(), usize_ty()),
