@@ -5525,19 +5525,7 @@ impl<'a> Lowering<'a> {
     /// `FnPtrCell::get` (`hook_cell::FnPtrCell::get`). Keyed on the
     /// receiver ADT path and the method leaf, never on the static's name.
     pub(in crate::front::mir) fn is_fnptrcell_get(&self, reg: &RegularCall) -> bool {
-        let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
-            return false;
-        };
-        let Some(fd) = self.llbc.fn_by_id(*id) else {
-            return false;
-        };
-        if fd.item_meta.name_path_str().rsplit("::").next() != Some("get") {
-            return false;
-        }
-        fd.signature
-            .inputs
-            .first()
-            .is_some_and(|t| tyref_is_fnptrcell(t, self.llbc))
+        regular_call_is_fnptrcell_get(self.llbc, reg)
     }
 
     /// `OnceLock::get` on a `OnceLock<fn>` receiver. Leaf `get` only
@@ -6195,11 +6183,12 @@ impl<'a> Lowering<'a> {
     /// thin-pointer treatment, since the dereferenced `&T` must still
     /// resolve a registered struct root below.
     ///
-    /// A by-value one-word handle (`ManuallyDrop<T>`) yields
-    /// [`DerefCast::Word`] only when the handle holds that linked
-    /// transparent scalar inline: a transparent scalar is `SomeInteger`
-    /// (`rint.py` `IntegerRepr`), never a struct `cast_pointer` could
-    /// reinterpret onto.
+    /// `ManuallyDrop<T>` is `repr(transparent)` over `T` and its `deref`
+    /// returns that `T`, so over a linked transparent scalar it yields
+    /// [`DerefCast::Word`]: the scalar is `SomeInteger` (`rint.py`
+    /// `IntegerRepr`), never a struct `cast_pointer` could reinterpret
+    /// onto. The layout of any other handle does not say what its `deref`
+    /// returns.
     ///
     /// Returns `None` when the call is not a `deref` / `deref_mut` leaf,
     /// the callee has a body, the handle is not one pointer word, or the
@@ -6254,10 +6243,10 @@ impl<'a> Lowering<'a> {
         let Some(root) = tyref_class_root_with(dest_ty, self.llbc, self.tombstoned_leaves) else {
             return Ok(None);
         };
-        if one_word_pointer_pointee(self_node, self.llbc).is_none()
-            && transparent_scalar_kind_for_path(&root, self.llbc).is_some()
-            && self.deref_handle_holds_payload_inline(fd, self_node, &root)
-        {
+        let is_manually_drop = adt_node_def_id(self_node)
+            .and_then(|id| self.llbc.type_by_id(id))
+            .is_some_and(|decl| decl.item_meta.name_path_str() == MANUALLY_DROP_PATH);
+        if is_manually_drop && transparent_scalar_kind_for_path(&root, self.llbc).is_some() {
             return Ok(Some(DerefCast::Word));
         }
         Ok(Some(DerefCast::Pointer(root)))
@@ -6314,39 +6303,6 @@ impl<'a> Lowering<'a> {
             },
             _ => false,
         })
-    }
-
-    /// A size-only one-word handle may hold a pointer to the payload, so
-    /// `Word` needs the payload inline (`ManuallyDrop<T>` is
-    /// `repr(transparent)` over `T`, or a struct whose only non-ZST field is
-    /// the payload).
-    fn deref_handle_holds_payload_inline(
-        &self,
-        fd: &FunDecl,
-        self_node: &serde_json::Value,
-        root: &str,
-    ) -> bool {
-        if let Some(leaf) = deref_impl_owner_leaf(self.llbc, fd)
-            && matches!(leaf.as_str(), "ManuallyDrop")
-        {
-            return true;
-        }
-        let Some(decl) = adt_node_def_id(self_node).and_then(|id| self.llbc.type_by_id(id)) else {
-            return false;
-        };
-        let TypeDeclKind::Struct(fields) = &decl.kind else {
-            return false;
-        };
-        let mut nonzst = fields
-            .iter()
-            .filter(|field| !field_is_zst(&field.ty, self.llbc));
-        match (nonzst.next(), nonzst.next()) {
-            (Some(field), None) => {
-                tyref_class_root_with(&field.ty, self.llbc, self.tombstoned_leaves).as_deref()
-                    == Some(root)
-            }
-            _ => false,
-        }
     }
 
     /// `<String as Deref>::deref(&self) -> &str` / `<Vec<T> as

@@ -888,6 +888,9 @@ impl<'a> Lowering<'a> {
         if string_return_is_ll_str {
             recast_result_root = None;
         }
+        // Set when the call is `SomePtr.call` (`lltype.py`): its result is
+        // the low-level `FUNC.RESULT`.
+        let mut lowlevel_call_result = false;
 
         // Resolve arguments before deciding the call shape so receiver
         // resolution and `dyn` operand handling share the same path.
@@ -10060,11 +10063,15 @@ impl<'a> Lowering<'a> {
                 // An unpublished stored field is SomePtr; wrap still runs.
                 // `fnptr_stored_field_target` is kept for the residual
                 // `indirect_call` arm below, not for this wrap skip.
+                // A `global_hook!` cell read is that `SomePtr(FuncType)`
+                // whatever family the switch names: with no family it is
+                // the `__dyn_call` residue, still `SomePtr.call`.
                 if indirect.is_none()
                     && harvested_fnptr_field.is_none()
                     && (eval_hook_graphs.is_some()
                         || fn_ptr_family.is_some()
-                        || operand_is_declared_fnptr_result(self.llbc, self.body, &dyn_operand))
+                        || operand_is_declared_fnptr_result(self.llbc, self.body, &dyn_operand)
+                        || operand_is_fnptrcell_hook_read(self.llbc, self.body, &dyn_operand))
                 {
                     args = self.wrap_stored_fn_ptr_call_args(
                         mir_bb,
@@ -10078,6 +10085,7 @@ impl<'a> Lowering<'a> {
                     // (`annlowlevel.py` `CastBasePtrToInstanceEntry`),
                     // also when the declared pointee already names
                     // the class.
+                    lowlevel_call_result = true;
                     if recast_result_root.is_none() {
                         recast_result_root = result_narrow_root.clone();
                     }
@@ -11554,6 +11562,18 @@ impl<'a> Lowering<'a> {
                 ValueType::Ref(_) | ValueType::Str | ValueType::StringBuilder
             );
             if !indirect_family_call || !payload_shares_shell_bank {
+                // The Ok payload of a `SomePtr.call` is the low-level
+                // pointer. `result_exc` erases the Result shell, so its
+                // `cast_base_ptr_to_instance` goes on the normal edge
+                // (`apply_payload_recasts`).
+                if lowlevel_call_result && let ValueType::Ref(Some(root)) = &payload_ty {
+                    self.lowlevel_payload_recasts.push(
+                        crate::front::result_exc::LowLevelPayloadRecast {
+                            result: result_var.clone(),
+                            root: root.clone(),
+                        },
+                    );
+                }
                 self.result_exc_call_results
                     .push(crate::front::result_exc::ResultExcCall {
                         result: result_var.clone(),

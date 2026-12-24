@@ -12701,6 +12701,9 @@ pub(in crate::front::mir) fn tyref_std_cell_payload_value_type(
     ))
 }
 
+/// Declaration path of `ManuallyDrop`, the `repr(transparent)` wrapper.
+pub(in crate::front::mir) const MANUALLY_DROP_PATH: &str = "core::mem::manually_drop::ManuallyDrop";
+
 /// Bank of `T` for a `core::mem::ManuallyDrop<T>` (or a borrow of one).
 ///
 /// `ManuallyDrop<T>` is `repr(transparent)` over `T`; RPython has no such
@@ -12722,17 +12725,7 @@ pub(in crate::front::mir) fn tyref_manually_drop_payload_value_type(
 ) -> Option<ValueType> {
     let node = strip_ty_wrappers(tyref_node(ty, llbc)?, llbc)?;
     let meta = &llbc.type_by_id(adt_node_def_id(node)?)?.item_meta;
-    // Leaf first: this runs on the `tyref_to_value_type` fallback path.
-    match meta.template_name().next_back()? {
-        NameSeg::Ident { ident: (s, _) } if s == "ManuallyDrop" => {}
-        _ => return None,
-    }
-    // Confirm std's `mem::manually_drop` module so a user type
-    // coincidentally named `ManuallyDrop` does not match.
-    let in_std_mod = meta
-        .template_name()
-        .any(|s| matches!(s, NameSeg::Ident { ident: (id, _) } if id == "manually_drop"));
-    if !in_std_mod {
+    if meta.name_path_str() != MANUALLY_DROP_PATH {
         return None;
     }
     let inner = tyref_adt_generics_type_arg(ty, 0, llbc)?;

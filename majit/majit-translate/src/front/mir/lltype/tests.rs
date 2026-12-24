@@ -33185,18 +33185,15 @@ fn deref_cast_root_is_one_word_handle_only() {
 
 /// `ManuallyDrop::new(guard).lock`: a linked transparent scalar (one
 /// integer field plus a `PhantomData` marker) is that integer word through
-/// `ManuallyDrop<T>` and through the bodyless `Deref` of a by-value
-/// one-word handle, not a `cast_pointer` onto a class (`rint.py`
+/// `ManuallyDrop<T>` and through the bodyless `Deref` of `ManuallyDrop<T>`,
+/// not a `cast_pointer` onto a class (`rint.py`
 /// `IntegerRepr`). A `Box` of the same scalar is a pointer word and keeps
 /// the cast.
 #[test]
-fn deref_of_by_value_handle_over_transparent_scalar_is_the_word() {
+fn deref_of_manually_drop_over_transparent_scalar_is_the_word() {
     use crate::front::mir::desugar::std_call::DerefCast;
     let guard_adt = serde_json::json!({
         "Adt": {"id": 0, "generics": {"types": []}}
-    });
-    let hold_adt = serde_json::json!({
-        "Adt": {"id": 1, "generics": {"types": []}}
     });
     let box_adt = serde_json::json!({
         "Adt": {
@@ -33227,15 +33224,6 @@ fn deref_of_by_value_handle_over_transparent_scalar_is_the_word() {
         true,
     );
     guard["layout"][0]["value"]["variant_layouts"] = serde_json::json!([{"field_offsets": [0, 8]}]);
-    // The dependency-side `ManuallyDrop<Guard>`: `repr(transparent)`, one
-    // field, not defined in this crate.
-    let mut hold = struct_decl(
-        1,
-        ident_path(&["core", "mem", "Hold"]),
-        serde_json::json!([{"name": "value", "ty": guard_adt.clone(), "attr_info": null}]),
-        true,
-    );
-    hold["item_meta"]["is_local"] = serde_json::json!(false);
     // A dependency artefact keeps `ManuallyDrop` `Opaque`, with no field list.
     let mut manually_drop = serde_json::json!({
         "def_id": 2,
@@ -33243,6 +33231,18 @@ fn deref_of_by_value_handle_over_transparent_scalar_is_the_word() {
         "kind": "Opaque"
     });
     manually_drop["item_meta"]["is_local"] = serde_json::json!(false);
+    // A user type under a module of the same name is not that wrapper.
+    let user_manually_drop = serde_json::json!({
+        "def_id": 3,
+        "item_meta": fixture_item_meta(ident_path(&["app", "manually_drop", "ManuallyDrop"])),
+        "kind": "Opaque"
+    });
+    let user_manually_drop_ty = TyRef::Other(
+        serde_json::json!({
+            "Adt": {"id": 3, "generics": {"types": [guard_adt.clone()]}}
+        })
+        .into(),
+    );
     let manually_drop_ty = TyRef::Other(
         serde_json::json!({
             "Adt": {"id": 2, "generics": {"types": [guard_adt.clone()]}}
@@ -33263,6 +33263,9 @@ fn deref_of_by_value_handle_over_transparent_scalar_is_the_word() {
         })
         .into(),
     );
+    let manually_drop_handle = serde_json::json!({
+        "Adt": {"id": 2, "generics": {"types": [guard_adt.clone()]}}
+    });
     let deref_fun = |def_id: u64, impl_id: u64, handle: serde_json::Value| {
         serde_json::json!({
             "def_id": def_id,
@@ -33316,9 +33319,9 @@ fn deref_of_by_value_handle_over_transparent_scalar_is_the_word() {
                     "is_little_endian": true
                 }
             }],
-            "type_decls": [guard, hold, manually_drop],
+            "type_decls": [guard, null, manually_drop, user_manually_drop],
             "fun_decls": [
-                deref_fun(0, 0, hold_adt.clone()),
+                deref_fun(0, 0, manually_drop_handle.clone()),
                 deref_fun(1, 1, box_adt.clone())
             ],
             "global_decls": [],
@@ -33344,7 +33347,7 @@ fn deref_of_by_value_handle_over_transparent_scalar_is_the_word() {
                 "methods": [{"skip_binder": {"name": "deref"}}]
             }],
             "trait_impls": [
-                deref_trait_impl(0, hold_adt),
+                deref_trait_impl(0, manually_drop_handle),
                 deref_trait_impl(1, box_adt)
             ]
         }
@@ -33369,6 +33372,10 @@ fn deref_of_by_value_handle_over_transparent_scalar_is_the_word() {
         tyref_to_value_type(&manually_drop_borrow_ty, &llbc),
         crate::model::ValueType::Unsigned
     );
+    assert!(matches!(
+        tyref_to_value_type(&user_manually_drop_ty, &llbc),
+        crate::model::ValueType::Ref(_)
+    ));
     let call = |id: u64| {
         serde_json::from_value::<RegularCall>(serde_json::json!({
             "kind": {"Fun": id},
@@ -33382,7 +33389,7 @@ fn deref_of_by_value_handle_over_transparent_scalar_is_the_word() {
                 .deref_cast_root(&call(0), &dest_ty, None)
                 .expect("deref_cast_root"),
             Some(DerefCast::Word),
-            "a by-value handle over a transparent scalar is the integer word"
+            "`ManuallyDrop` of a transparent scalar is the integer word"
         );
         assert_eq!(
             lowering
@@ -33400,6 +33407,35 @@ fn deref_of_by_value_handle_over_transparent_scalar_is_the_word() {
 /// word (`rint.py` `IntegerRepr`).
 #[test]
 fn deref_of_opaque_size_only_handle_over_transparent_scalar_is_not_the_word() {
+    assert_foreign_guard_deref_is_a_pointer(opaque_handle_decl(
+        1,
+        ident_path(&["dep", "guard", "ForeignGuard"]),
+        8,
+    ));
+}
+
+/// The layout of a one-field handle does not say what its `deref` returns,
+/// whether the field holds the scalar or points at it.
+#[test]
+fn deref_of_one_field_handle_over_transparent_scalar_is_not_the_word() {
+    let guard_adt = serde_json::json!({
+        "Adt": {"id": 0, "generics": {"types": []}}
+    });
+    for field_ty in [
+        serde_json::json!({"RawPtr": [guard_adt.clone(), "Mut"]}),
+        serde_json::json!({"Ref": [null, guard_adt.clone(), "Shared"]}),
+        guard_adt.clone(),
+    ] {
+        assert_foreign_guard_deref_is_a_pointer(struct_decl(
+            1,
+            ident_path(&["dep", "guard", "ForeignGuard"]),
+            serde_json::json!([{"name": "value", "ty": field_ty, "attr_info": null}]),
+            true,
+        ));
+    }
+}
+
+fn assert_foreign_guard_deref_is_a_pointer(mut hold: serde_json::Value) {
     use crate::front::mir::desugar::std_call::DerefCast;
     let guard_adt = serde_json::json!({
         "Adt": {"id": 0, "generics": {"types": []}}
@@ -33436,7 +33472,6 @@ fn deref_of_opaque_size_only_handle_over_transparent_scalar_is_not_the_word() {
         true,
     );
     guard["layout"][0]["value"]["variant_layouts"] = serde_json::json!([{"field_offsets": [0, 8]}]);
-    let mut hold = opaque_handle_decl(1, ident_path(&["dep", "guard", "ForeignGuard"]), 8);
     hold["item_meta"]["is_local"] = serde_json::json!(false);
     hold["layout"][0]["value"]["repr"]["transparent"] = serde_json::json!(false);
     let dest_ty = TyRef::Other(
@@ -33555,7 +33590,7 @@ fn deref_of_opaque_size_only_handle_over_transparent_scalar_is_not_the_word() {
                 .deref_cast_root(&call(0), &dest_ty, None)
                 .expect("deref_cast_root"),
             Some(DerefCast::Pointer("objlock::Guard".to_string())),
-            "an opaque size-only handle over a transparent scalar is a pointer word, not the integer word"
+            "a handle that may point at the transparent scalar is a pointer word, not the integer word"
         );
         assert_eq!(
             lowering
