@@ -214,6 +214,103 @@ pub struct CallGraphEdge {
     pub callee: GraphRef,
 }
 
+/// `Vec<GraphRef>` paired with an `Rc`-pointer membership set so
+/// `remember_graph` stays O(1) without letting direct mutations leave
+/// stale entries. Deliberately omits `Clone` and `DerefMut`: `Deref`
+/// targets `Vec<GraphRef>` so existing `graphs.borrow().clone()` callers
+/// keep returning `Vec<GraphRef>`, while mutations go through methods
+/// that keep `ptrs` in sync.
+#[derive(Default, Debug)]
+pub struct GraphList {
+    items: Vec<GraphRef>,
+    ptrs: rustc_hash::FxHashSet<usize>,
+}
+
+impl GraphList {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&mut self, graph: GraphRef) {
+        self.ptrs.insert(Rc::as_ptr(&graph) as usize);
+        self.items.push(graph);
+    }
+
+    /// Append `graph` once by `Rc` pointer identity. Returns `true` when
+    /// inserted.
+    pub fn push_unique(&mut self, graph: &GraphRef) -> bool {
+        if self.ptrs.insert(Rc::as_ptr(graph) as usize) {
+            self.items.push(graph.clone());
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.items.clear();
+        self.ptrs.clear();
+    }
+
+    pub fn pop(&mut self) -> Option<GraphRef> {
+        let removed = self.items.pop()?;
+        let ptr = Rc::as_ptr(&removed) as usize;
+        if !self.items.iter().any(|g| Rc::as_ptr(g) as usize == ptr) {
+            self.ptrs.remove(&ptr);
+        }
+        Some(removed)
+    }
+
+    pub fn retain<F: FnMut(&GraphRef) -> bool>(&mut self, f: F) {
+        self.items.retain(f);
+        self.ptrs.clear();
+        for existing in &self.items {
+            self.ptrs.insert(Rc::as_ptr(existing) as usize);
+        }
+    }
+
+    pub fn extend<I: IntoIterator<Item = GraphRef>>(&mut self, iter: I) {
+        for graph in iter {
+            self.push(graph);
+        }
+    }
+
+    pub fn contains_ptr(&self, graph: &GraphRef) -> bool {
+        self.ptrs.contains(&(Rc::as_ptr(graph) as usize))
+    }
+}
+
+impl std::ops::Deref for GraphList {
+    type Target = Vec<GraphRef>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.items
+    }
+}
+
+impl<I: std::slice::SliceIndex<[GraphRef]>> std::ops::Index<I> for GraphList {
+    type Output = I::Output;
+
+    fn index(&self, index: I) -> &Self::Output {
+        &self.items[index]
+    }
+}
+
+impl AsRef<[GraphRef]> for GraphList {
+    fn as_ref(&self) -> &[GraphRef] {
+        &self.items
+    }
+}
+
+impl<'a> IntoIterator for &'a GraphList {
+    type Item = &'a GraphRef;
+    type IntoIter = std::slice::Iter<'a, GraphRef>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.items.iter()
+    }
+}
+
 /// RPython `class TranslationContext` (translator.py).
 ///
 /// Held by [`RPythonAnnotator`]; fields land incrementally as the
@@ -242,11 +339,7 @@ pub struct TranslationContext {
     /// RPython `self.graphs = []` — every flow graph known to the
     /// translator. `RPythonAnnotator.complete()` iterates this to force
     /// annotation of each return variable.
-    pub graphs: RefCell<Vec<GraphRef>>,
-    /// Pointer-identity index synced with `graphs` so `remember_graph` is O(1)
-    /// while callers may still push/clear `graphs` directly.
-    graph_ptrs: RefCell<rustc_hash::FxHashSet<usize>>,
-    graph_ptrs_synced_len: Cell<usize>,
+    pub graphs: RefCell<GraphList>,
     /// RPython `self.callgraph = {}` (translator.py).
     /// `{opaque_tag: (caller-graph, callee-graph)}` — keyed by
     /// `(caller, callee, tag)` triple (translator.py:66). Populated
@@ -302,9 +395,7 @@ impl TranslationContext {
             frozen: Cell::new(false),
             annotator: RefCell::new(None),
             rtyper: RefCell::new(None),
-            graphs: RefCell::new(Vec::new()),
-            graph_ptrs: RefCell::new(rustc_hash::FxHashSet::default()),
-            graph_ptrs_synced_len: Cell::new(0),
+            graphs: RefCell::new(GraphList::new()),
             callgraph: RefCell::new(HashMap::new()),
             _prebuilt_graphs: RefCell::new(HashMap::new()),
             _lift_errors: RefCell::new(HashMap::new()),
@@ -314,23 +405,7 @@ impl TranslationContext {
 
     /// Append `graph` to `self.graphs` once by `Rc` pointer identity.
     pub(crate) fn remember_graph(&self, graph: &GraphRef) {
-        let mut graphs = self.graphs.borrow_mut();
-        let mut ptrs = self.graph_ptrs.borrow_mut();
-        let synced = self.graph_ptrs_synced_len.get();
-        if synced > graphs.len() {
-            ptrs.clear();
-            for existing in graphs.iter() {
-                ptrs.insert(Rc::as_ptr(existing) as usize);
-            }
-        } else if synced < graphs.len() {
-            for existing in &graphs[synced..] {
-                ptrs.insert(Rc::as_ptr(existing) as usize);
-            }
-        }
-        if ptrs.insert(Rc::as_ptr(graph) as usize) {
-            graphs.push(graph.clone());
-        }
-        self.graph_ptrs_synced_len.set(graphs.len());
+        self.graphs.borrow_mut().push_unique(graph);
     }
 
     /// RPython `translator.annotator = self` assignment performed in
@@ -864,16 +939,53 @@ mod tests {
         ctx.remember_graph(&g1);
         ctx.remember_graph(&g1);
         assert_eq!(ctx.graphs.borrow().len(), 1);
+        assert!(ctx.graphs.borrow().contains_ptr(&g1));
 
         // Direct push outside remember_graph must be seen on the next call.
         ctx.graphs.borrow_mut().push(g2.clone());
         ctx.remember_graph(&g2);
         assert_eq!(ctx.graphs.borrow().len(), 2);
 
-        // Direct clear outside remember_graph must rebuild the pointer set.
+        // Clearing and directly pushing to the same length must neither drop
+        // g1 on re-registration nor duplicate g2.
         ctx.graphs.borrow_mut().clear();
+        ctx.graphs.borrow_mut().push(g2.clone());
+        assert_eq!(ctx.graphs.borrow().len(), 1);
+        ctx.remember_graph(&g2);
+        assert_eq!(ctx.graphs.borrow().len(), 1);
         ctx.remember_graph(&g1);
-        ctx.remember_graph(&g3);
         assert_eq!(ctx.graphs.borrow().len(), 2);
+        assert!(Rc::ptr_eq(&ctx.graphs.borrow()[0], &g2));
+        assert!(Rc::ptr_eq(&ctx.graphs.borrow()[1], &g1));
+
+        // retain must drop removed pointers from the index so re-registration works.
+        ctx.graphs.borrow_mut().retain(|g| !Rc::ptr_eq(g, &g1));
+        assert_eq!(ctx.graphs.borrow().len(), 1);
+        assert!(!ctx.graphs.borrow().contains_ptr(&g1));
+        ctx.remember_graph(&g1);
+        assert_eq!(ctx.graphs.borrow().len(), 2);
+
+        // pop removes the tail pointer when no earlier duplicate exists.
+        let popped = ctx.graphs.borrow_mut().pop().expect("pop g1");
+        assert!(Rc::ptr_eq(&popped, &g1));
+        assert!(!ctx.graphs.borrow().contains_ptr(&g1));
+        ctx.remember_graph(&g1);
+        assert_eq!(ctx.graphs.borrow().len(), 2);
+
+        // pop preserves membership when an earlier duplicate remains.
+        ctx.graphs.borrow_mut().push(g2.clone());
+        let dup = ctx.graphs.borrow_mut().pop().expect("pop dup g2");
+        assert!(Rc::ptr_eq(&dup, &g2));
+        assert!(ctx.graphs.borrow().contains_ptr(&g2));
+        ctx.remember_graph(&g2);
+        assert_eq!(ctx.graphs.borrow().len(), 2);
+
+        // Direct borrow().clone() still returns Vec<GraphRef>.
+        ctx.graphs.borrow_mut().clear();
+        ctx.graphs.borrow_mut().extend([g1.clone(), g3.clone()]);
+        let cloned: Vec<GraphRef> = ctx.graphs.borrow().clone();
+        assert_eq!(cloned.len(), 2);
+        assert!(Rc::ptr_eq(&cloned[0], &g1));
+        assert!(Rc::ptr_eq(&cloned[1], &g3));
     }
 }
