@@ -5636,6 +5636,44 @@ pub fn ops_with_arg_keepalive(rewritten: Vec<OpRc>) -> (Vec<Op>, Vec<OpRc>) {
     (ops, keep)
 }
 
+/// x86/regalloc.py `walk_operations` skips an operation whose
+/// `has_no_side_effect` holds and whose result `compute_vars_longevity` left
+/// out of the longevity. As there, the walk runs backwards and a skipped
+/// operation's own arguments do not count as reads, so a chain that only fed
+/// it goes too.
+pub(crate) fn retain_read_ops(ops: &mut Vec<Op>) {
+    let mut read = Vec::new();
+    let mut kept = vec![true; ops.len()];
+    for (op, kept) in ops.iter().zip(&mut kept).rev() {
+        if op.opcode.has_no_side_effect()
+            && result_value_raw(op)
+                .is_some_and(|id| !read.get(id as usize).copied().unwrap_or(false))
+        {
+            *kept = false;
+            continue;
+        }
+        let mut note = |arg: OpRef| {
+            if let Some(id) = value_box_raw(arg) {
+                let id = id as usize;
+                if id >= read.len() {
+                    read.resize(id + 1, false);
+                }
+                read[id] = true;
+            }
+        };
+        for arg in op.getarglist().iter() {
+            note(arg.to_opref());
+        }
+        if let Some(fail_args) = op.getfailargs() {
+            for arg in fail_args.iter() {
+                note(arg.to_opref());
+            }
+        }
+    }
+    let mut kept = kept.into_iter();
+    ops.retain(|_| kept.next().expect("one flag per op"));
+}
+
 impl ModuleBuildInputs {
     /// Refill keepalive lists from the stored `ops` clones (and each
     /// inlined region's). Used after a rewrite replaces `ops`.
@@ -15311,6 +15349,51 @@ mod tests {
         );
         eq.pos().set(OpRef::int_op(result));
         eq
+    }
+
+    #[test]
+    fn an_unread_op_without_side_effects_is_not_emitted() {
+        let _cpu = cpu();
+        use majit_ir::forwarding::bound_operand_from_opref;
+        let arena = CompileArena::new();
+        let token = |id| {
+            let op = Op::new(OpCode::ForceToken, &[]);
+            op.pos().set(OpRef::ref_op(id));
+            op
+        };
+        let guard = Op::new(
+            OpCode::GuardTrue,
+            &[bound_operand_from_opref(OpRef::int_op(21), &arena)],
+        );
+        guard.setfailargs(vec![bound_operand_from_opref(OpRef::ref_op(12), &arena)].into());
+        // r10 feeds only the unread i20; r11 is read by i21, r12 by the guard.
+        let mut ops = vec![
+            token(10),
+            ptr_eq(10, 10, 20, &arena),
+            token(11),
+            token(12),
+            ptr_eq(11, 11, 21, &arena),
+            guard,
+            ref_new(13),
+        ];
+        // A call keeps its place even when nothing reads its result.
+        let call = Op::new(OpCode::CallI, &[]);
+        call.pos().set(OpRef::int_op(22));
+        ops.push(call);
+        retain_read_ops(&mut ops);
+        let kept: Vec<(OpCode, OpRef)> = ops.iter().map(|op| (op.opcode, op.pos().get())).collect();
+        assert_eq!(
+            kept.iter().map(|(opcode, _)| *opcode).collect::<Vec<_>>(),
+            [
+                OpCode::ForceToken,
+                OpCode::ForceToken,
+                OpCode::PtrEq,
+                OpCode::GuardTrue,
+                OpCode::CallI,
+            ]
+        );
+        assert_eq!(kept[0].1, OpRef::ref_op(11));
+        assert_eq!(kept[1].1, OpRef::ref_op(12));
     }
 
     #[test]

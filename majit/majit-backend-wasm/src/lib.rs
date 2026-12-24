@@ -3835,7 +3835,9 @@ impl WasmBackend {
         ops: Vec<Op>,
         arena: Rc<CompileArena>,
     ) -> (Vec<Op>, Vec<OpRc>, Option<Arc<majit_gc::GcTable>>) {
-        crate::rewrite_ops_for_gc(ops, arena)
+        let (mut ops, keep, table) = crate::rewrite_ops_for_gc(ops, arena);
+        codegen::retain_read_ops(&mut ops);
+        (ops, keep, table)
     }
     /// `x86/assembler.py` `gcreftracers.append(tracer)` — keep the
     /// per-loop table alive for as long as the compiled trace that bakes its
