@@ -5633,7 +5633,9 @@ static RAW_MALLOC_FNADDRS: std::sync::LazyLock<std::collections::HashSet<i64>> =
     std::sync::LazyLock::new(|| {
         fnaddr_set(|path| {
             let leaf = residual_fnaddr_leaf(path);
-            leaf.starts_with("raw_malloc_varsize") || leaf.starts_with("ll_raw_malloc_fixedsize")
+            leaf.starts_with("raw_malloc_varsize")
+                || leaf.starts_with("ll_raw_malloc_varsize")
+                || leaf.starts_with("ll_raw_malloc_fixedsize")
         })
     });
 
