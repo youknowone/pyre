@@ -2137,9 +2137,10 @@ pub const MC_DIAG_LABELS: &[&str] = &[
     // ambiguity these slots exist to remove. 83 = nothing to enter at (no
     // rebuilt resume data, no frame, no position, or no live session) — also
     // a negative section pc (`NO_JITCODE_PC`) declined by
-    // `resolve_resume_sections`, before the apply; 84 =
-    // the frame names a jitcode other than the dispatch one, whose positions
-    // are offsets into different code; 85 = the guard's pending-field storage
+    // `resolve_resume_sections`, before the apply; 84 is historical (a root
+    // frame other than the dispatch jitcode is walked, and the name stays so
+    // later `mc_diag_bump(N)` indices do not shift); 85 = the guard's
+    // pending-field storage
     // would make the applying reader incomplete, so the entry declines
     // before `start_bridge_tracing` and the blackhole arm is the only
     // applier (`resume.py _prepare_pendingfields`); 86 = the
@@ -2149,24 +2150,18 @@ pub const MC_DIAG_LABELS: &[&str] = &[
     //
     // 85 and 87 are properties of the guard the failing trace stopped at, not
     // of this driver: they say the blackhole arm is the one that can serve it.
-    // 83, 84 and 86 are shape disagreements, and a nonzero one is worth
+    // 83 and 86 are shape disagreements, and a nonzero one is worth
     // reading as a defect rather than as a workload property.
     "guard_resume_decline_no_state",
     "guard_resume_decline_foreign_jitcode",
     "guard_resume_decline_replay_incomplete",
     "guard_resume_decline_regcount",
     "guard_resume_decline_unreadable_reg",
-    // The rungs the same ladder grew once it rebuilt EVERY encoded resume
-    // section rather than the root alone. All five are disagreements between
-    // the resume stream's frame chain and the bytecode that pushed it, and a
-    // nonzero one is worth reading as a defect rather than as a workload
-    // property: 88 = a section names a `jitcode_index` the flat registry does
-    // not hand out, including that miss declined by `resolve_resume_sections`;
-    // 89 = a section below the top is not suspended on the far
-    // side of a `BC_INLINE_CALL`, so nothing names its callee or its result
-    // register; 90 = that call's `j` operand does not resolve to a JitCode; 91
-    // = it names a different callee than the section stacked on it; 92 = the
-    // callee ends in a typed return the call site has no slot for.
+    // 88 = a section names a `jitcode_index` the flat registry does not hand
+    // out (`resolve_resume_sections`). 89..=92 are historical: a return finds
+    // its register in the caller's bytecode (`pyjitpl.py
+    // MIFrame.make_result_of_lastop`), so the rebuilt frames are no longer
+    // matched against the calls that pushed them.
     "guard_resume_decline_unregistered_jitcode",
     "guard_resume_decline_no_inline_call_site",
     "guard_resume_decline_call_not_jitcode",

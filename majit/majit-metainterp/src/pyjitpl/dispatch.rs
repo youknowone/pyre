@@ -14,7 +14,7 @@ use smallvec::SmallVec;
 
 use super::{MIFrame, MIFrameStack};
 use crate::jitcode::insns::MAX_HOST_CALL_ARITY;
-use crate::jitcode::{self, JitArgKind, JitCallArg, JitCallTarget, JitCode, JitCodeRuntimeExt};
+use crate::jitcode::{self, JitArgKind, JitCallArg, JitCallTarget, JitCode};
 use crate::trace_ctx::{ClearReplaceFrames, NonstandardVable, VableArrayStore};
 use crate::{TraceAction, TraceCtx};
 
@@ -4292,7 +4292,6 @@ where
                 (Some(JitArgKind::Float), Some(_)) => b'f',
                 _ => b'v',
             };
-            frame.result_arg_index = result_dst;
             frame.pc = frame.code_cursor;
             (
                 jd_reg, result_dst, greens_i, greens_r, greens_f, reds_i, reds_r, reds_f,
@@ -4496,12 +4495,6 @@ where
             }
             portal_frame.setup_call(&argboxes);
             portal_frame.code_cursor = 0;
-            match result_kind {
-                Some(JitArgKind::Int) => portal_frame.return_i = result_dst,
-                Some(JitArgKind::Ref) => portal_frame.return_r = result_dst,
-                Some(JitArgKind::Float) => portal_frame.return_f = result_dst,
-                None => {}
-            }
             self.frames.push(portal_frame);
             return TraceAction::Continue;
         }
@@ -5168,33 +5161,6 @@ where
             if let Some(snapshot) = finished_frame.portal_scalar_state.take() {
                 sym.restore_inline_scalar_state(snapshot);
             }
-            if let Some(parent) = self.frames.frames.last_mut()
-                && let Some((return_kind, callee_src)) =
-                    finished_frame.jitcode.trailing_return_info()
-            {
-                // A portal residual-call parent leaves `return_*` empty
-                // (`bridge_from_guard_resume_position` `NoInlineCallSite`).
-                match return_kind {
-                    JitArgKind::Int => {
-                        if let Some(caller_dst) = finished_frame.return_i {
-                            parent.int_regs[caller_dst] =
-                                finished_frame.int_regs[callee_src as usize];
-                        }
-                    }
-                    JitArgKind::Ref => {
-                        if let Some(caller_dst) = finished_frame.return_r {
-                            parent.ref_regs[caller_dst] =
-                                finished_frame.ref_regs[callee_src as usize];
-                        }
-                    }
-                    JitArgKind::Float => {
-                        if let Some(caller_dst) = finished_frame.return_f {
-                            parent.float_regs[caller_dst] =
-                                finished_frame.float_regs[callee_src as usize];
-                        }
-                    }
-                }
-            }
             self.frames.recycle_frame(finished_frame);
             return TraceAction::Continue;
         }
@@ -5290,7 +5256,7 @@ where
         // pyjitpl.py newframe decoder + fill_registers: write each callee
         // slot as the caller bytecode names it. Do not collect the index
         // lists (9 usizes = 72 B).
-        let result_dst = {
+        {
             let caller = self.frames.current_mut();
             if has_i_list {
                 let n = caller.next_u8() as usize;
@@ -5302,39 +5268,36 @@ where
                 let n_f = caller.next_u8() as usize;
                 caller.fill_registers(&mut sub_frame, n_f, b'F');
             }
-            let result_dst = return_kind.map(|_| caller.next_reg() as usize);
+            if return_kind.is_some() {
+                let _ = caller.next_reg();
+            }
             caller._result_argcode = match return_kind {
                 Some(JitArgKind::Int) => b'i',
                 Some(JitArgKind::Ref) => b'r',
                 Some(JitArgKind::Float) => b'f',
                 None => b'v',
             };
-            caller.result_arg_index = result_dst;
             caller.pc = caller.code_cursor;
             ctx.push_inline_frame((sub_idx, caller.pc), u32::MAX);
-            result_dst
-        };
-
-        sub_frame.return_i = None;
-        sub_frame.return_r = None;
-        sub_frame.return_f = None;
-        match return_kind {
-            Some(JitArgKind::Int) => {
-                sub_frame.return_i =
-                    Some(result_dst.expect("BC_INLINE_CALL_*_I must encode an int destination"));
-            }
-            Some(JitArgKind::Ref) => {
-                sub_frame.return_r =
-                    Some(result_dst.expect("BC_INLINE_CALL_*_R must encode a ref destination"));
-            }
-            Some(JitArgKind::Float) => {
-                sub_frame.return_f =
-                    Some(result_dst.expect("BC_INLINE_CALL_IRF_F must encode a float destination"));
-            }
-            None => {}
         }
         self.frames.push(sub_frame);
         TraceAction::Continue
+    }
+
+    /// The register the suspended caller's instruction names for its result,
+    /// as `pyjitpl.py MIFrame.make_result_of_lastop` reads it at the return.
+    fn caller_result_slot(&self) -> Option<(JitArgKind, usize)> {
+        let caller = self.frames.frames.iter().rev().nth(1)?;
+        caller.jitcode.result_slot_at_pc(caller.pc)
+    }
+
+    /// Whether the suspended caller's instruction takes a `kind` result.
+    /// `make_result_of_lastop` asserts the same from `_resulttypes`, only
+    /// when not translated; here the table is part of every jitcode, and a
+    /// mismatch refuses the return instead of writing a wrong register.
+    fn caller_takes_result(&self, kind: JitArgKind) -> bool {
+        self.caller_result_slot()
+            .is_some_and(|(slot_kind, _)| slot_kind == kind)
     }
 
     fn set_int_reg(
@@ -6515,9 +6478,7 @@ fn publish_walk_abort_handoff_from_frames(
 /// mid-opcode, so the register file comes from the rebuild.
 ///
 /// `frames` is `MetaInterp.framestack` as
-/// `rebuild_portal_framestack_from_resumedata` left it, with
-/// `wire_rebuilt_inline_framestack` having restored what each suspended
-/// `BC_INLINE_CALL` had left on its two frames.
+/// `rebuild_portal_framestack_from_resumedata` left it.
 ///
 /// `outer_program_pc` is the interpreter-space anchor `run_to_end` reports
 /// portal positions against; the guard's own position is jitcode-space and
@@ -15311,7 +15272,6 @@ mod tests {
         let mut root = MIFrame::new(root_jitcode, root_live_pc);
         root.int_regs[0] = Some(majit_ir::OpRef::int_op(100));
         root._result_argcode = b'i';
-        root.result_arg_index = Some(0);
 
         let mut sub_builder = JitCodeBuilder::new();
         sub_builder.load_const_i_value(0, 0);

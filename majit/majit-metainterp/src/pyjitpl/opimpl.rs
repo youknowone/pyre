@@ -5238,21 +5238,11 @@ where
                     Some((pre_args, pre_red_values, pre_arg_types))
                 };
                 //
-                // (1) capture old_frame (the inlined portal callee, top
-                //     of stack) before the pop (pyjitpl.py) so its
-                //     return-destination slot and jitdriver index are
-                //     read from the callee, not the caller.
+                // (1) `jd_no = old_frame.jitcode.jitdriver_sd.index`, read
+                //     before the pop.
                 let old_frame = self.frames.current_mut();
                 let jd_no = old_frame.jitcode.jitdriver_sd().unwrap_or(jdindex);
-                let (result_kind, result_dst) = if let Some(d) = old_frame.return_i {
-                    (Some(JitArgKind::Int), Some(d))
-                } else if let Some(d) = old_frame.return_r {
-                    (Some(JitArgKind::Ref), Some(d))
-                } else if let Some(d) = old_frame.return_f {
-                    (Some(JitArgKind::Float), Some(d))
-                } else {
-                    (None, None)
-                };
+                let (result_kind, result_dst) = self.caller_result_slot().unzip();
                 // (2) finishframe(leave_portal_frame=False) analog
                 //     (pyjitpl.py): pop the inline callee
                 //     frame, mirror the ctx inline depth, and restore the
@@ -5996,7 +5986,7 @@ where
         );
         let mut sub_frame = self.frames.take_frame(sub_jitcode, 0, None, Some(ctx));
         sub_frame.inline_frame = true;
-        let (return_i, return_r, return_f) = {
+        {
             let caller = self.frames.current_mut();
             for _ in 0..num_args {
                 let kind = JitArgKind::decode(caller.next_u8());
@@ -6020,36 +6010,16 @@ where
                     }
                 }
             }
-            let dest = {
-                let dst = caller.next_reg() as usize;
-                if dst == crate::jitcode::NO_RETURN_REG as usize {
-                    None
-                } else {
-                    Some(dst)
-                }
-            };
+            let _ = caller.next_reg();
             caller.pc = caller.code_cursor;
-            let resulttype = caller
-                .jitcode
-                .core()
-                .body()
-                .resulttypes
-                .as_ref()
-                .and_then(|types| types.get(&caller.pc).copied());
-            let (return_i, return_r, return_f, result_argcode) = match resulttype {
-                Some('i') => (dest, None, None, b'i'),
-                Some('r') => (None, dest, None, b'r'),
-                Some('f') => (None, None, dest, b'f'),
-                _ => (None, None, None, b'v'),
+            caller._result_argcode = match caller.jitcode.result_slot_at_pc(caller.pc) {
+                Some((JitArgKind::Int, _)) => b'i',
+                Some((JitArgKind::Ref, _)) => b'r',
+                Some((JitArgKind::Float, _)) => b'f',
+                None => b'v',
             };
-            caller._result_argcode = result_argcode;
-            caller.result_arg_index = dest;
             ctx.push_inline_frame((sub_idx, caller.pc), u32::MAX);
-            (return_i, return_r, return_f)
-        };
-        sub_frame.return_i = return_i;
-        sub_frame.return_r = return_r;
-        sub_frame.return_f = return_f;
+        }
         self.frames.push(sub_frame);
         TraceAction::Continue
     }
@@ -6112,8 +6082,7 @@ where
     //     `return state.regs[r]` lowered by `lower_dispatch_chain`'s
     //     Lowerable arm path; the sub-frame was pushed by the
     //     preceding BC_INLINE_CALL — `inline_frame=true`, no
-    //     jitdriver_sd, return_i/r/f filled by the caller's
-    //     destination slot).  On return: pop sub-frame, write
+    //     jitdriver_sd).  On return: pop sub-frame, write
     //     result into caller's slot via make_result_of_lastop
     //     (pyjitpl.py).
     //   * dispatch body trailing terminator (lower_dispatch_body
@@ -6138,11 +6107,11 @@ where
         self.clear_exception();
         let src = self.frames.current_mut().next_reg() as usize;
         let (opref, concrete) = self.read_int_reg(ctx, src);
-        let target = self.frames.current_mut().return_i;
-        if target.is_none() && self.frames.len() > 1 {
+        let in_a_call = self.frames.len() > 1;
+        if in_a_call && !self.caller_takes_result(JitArgKind::Int) {
             return typed_return_without_caller_destination("BC_INT_RETURN", 'i', self.frames);
         }
-        if target.is_none() {
+        if !in_a_call {
             self.capture_single_pass_finish(ctx, Some(Value::Int(concrete)));
         }
         if self.frames.frames.len() == 1 {
@@ -6151,27 +6120,17 @@ where
         if let Some(snapshot) = self.pop_exception_frame(ctx) {
             sym.restore_inline_scalar_state(snapshot);
         }
-        if let Some(target_idx) = target {
-            debug_assert!(
-                !self.frames.is_empty(),
-                "BC_INT_RETURN with return_i=Some but framestack drained",
-            );
-            self.frames.current_mut().make_result_of_lastop(
-                JitArgKind::Int,
-                target_idx,
-                opref,
-                concrete,
-            );
-        } else if self.frames.is_empty() {
+        if self.frames.is_empty() {
             return TraceAction::Finish {
                 finish_args: vec![opref],
                 finish_arg_types: vec![majit_ir::Type::Int],
                 exit_with_exception: false,
                 exc_value: 0,
             };
-        } else {
-            unreachable!("a typed return without a caller register is refused before the pop");
         }
+        self.frames
+            .current_mut()
+            .make_result_of_lastop(JitArgKind::Int, opref);
         TraceAction::Continue
     }
 
@@ -6191,11 +6150,11 @@ where
         self.clear_exception();
         let value = self.frames.current_mut().next_u8() as i8 as i64;
         let opref = OpRef::ConstInt(value);
-        let target = self.frames.current_mut().return_i;
-        if target.is_none() && self.frames.len() > 1 {
+        let in_a_call = self.frames.len() > 1;
+        if in_a_call && !self.caller_takes_result(JitArgKind::Int) {
             return typed_return_without_caller_destination("BC_INT_RETURN_C", 'i', self.frames);
         }
-        if target.is_none() {
+        if !in_a_call {
             self.capture_single_pass_finish(ctx, Some(Value::Int(value)));
         }
         if self.frames.frames.len() == 1 {
@@ -6204,27 +6163,17 @@ where
         if let Some(snapshot) = self.pop_exception_frame(ctx) {
             sym.restore_inline_scalar_state(snapshot);
         }
-        if let Some(target_idx) = target {
-            debug_assert!(
-                !self.frames.is_empty(),
-                "BC_INT_RETURN_C with return_i=Some but framestack drained",
-            );
-            self.frames.current_mut().make_result_of_lastop(
-                JitArgKind::Int,
-                target_idx,
-                opref,
-                value,
-            );
-        } else if self.frames.is_empty() {
+        if self.frames.is_empty() {
             return TraceAction::Finish {
                 finish_args: vec![opref],
                 finish_arg_types: vec![majit_ir::Type::Int],
                 exit_with_exception: false,
                 exc_value: 0,
             };
-        } else {
-            unreachable!("a typed return without a caller register is refused before the pop");
         }
+        self.frames
+            .current_mut()
+            .make_result_of_lastop(JitArgKind::Int, opref);
         TraceAction::Continue
     }
 
@@ -6240,11 +6189,11 @@ where
         self.clear_exception();
         let src = self.frames.current_mut().next_reg() as usize;
         let (opref, concrete) = self.read_ref_reg(ctx, src);
-        let target = self.frames.current_mut().return_r;
-        if target.is_none() && self.frames.len() > 1 {
+        let in_a_call = self.frames.len() > 1;
+        if in_a_call && !self.caller_takes_result(JitArgKind::Ref) {
             return typed_return_without_caller_destination("BC_REF_RETURN", 'r', self.frames);
         }
-        if target.is_none() {
+        if !in_a_call {
             self.capture_single_pass_finish(
                 ctx,
                 Some(Value::Ref(majit_ir::GcRef(concrete as usize))),
@@ -6256,27 +6205,17 @@ where
         if let Some(snapshot) = self.pop_exception_frame(ctx) {
             sym.restore_inline_scalar_state(snapshot);
         }
-        if let Some(target_idx) = target {
-            debug_assert!(
-                !self.frames.is_empty(),
-                "BC_REF_RETURN with return_r=Some but framestack drained",
-            );
-            self.frames.current_mut().make_result_of_lastop(
-                JitArgKind::Ref,
-                target_idx,
-                opref,
-                concrete,
-            );
-        } else if self.frames.is_empty() {
+        if self.frames.is_empty() {
             return TraceAction::Finish {
                 finish_args: vec![opref],
                 finish_arg_types: vec![majit_ir::Type::Ref],
                 exit_with_exception: false,
                 exc_value: 0,
             };
-        } else {
-            unreachable!("a typed return without a caller register is refused before the pop");
         }
+        self.frames
+            .current_mut()
+            .make_result_of_lastop(JitArgKind::Ref, opref);
         TraceAction::Continue
     }
 
@@ -6292,11 +6231,11 @@ where
         self.clear_exception();
         let src = self.frames.current_mut().next_reg() as usize;
         let (opref, concrete) = self.read_float_reg(ctx, src);
-        let target = self.frames.current_mut().return_f;
-        if target.is_none() && self.frames.len() > 1 {
+        let in_a_call = self.frames.len() > 1;
+        if in_a_call && !self.caller_takes_result(JitArgKind::Float) {
             return typed_return_without_caller_destination("BC_FLOAT_RETURN", 'f', self.frames);
         }
-        if target.is_none() {
+        if !in_a_call {
             self.capture_single_pass_finish(
                 ctx,
                 Some(Value::Float(f64::from_bits(concrete as u64))),
@@ -6308,27 +6247,17 @@ where
         if let Some(snapshot) = self.pop_exception_frame(ctx) {
             sym.restore_inline_scalar_state(snapshot);
         }
-        if let Some(target_idx) = target {
-            debug_assert!(
-                !self.frames.is_empty(),
-                "BC_FLOAT_RETURN with return_f=Some but framestack drained",
-            );
-            self.frames.current_mut().make_result_of_lastop(
-                JitArgKind::Float,
-                target_idx,
-                opref,
-                concrete,
-            );
-        } else if self.frames.is_empty() {
+        if self.frames.is_empty() {
             return TraceAction::Finish {
                 finish_args: vec![opref],
                 finish_arg_types: vec![majit_ir::Type::Float],
                 exit_with_exception: false,
                 exc_value: 0,
             };
-        } else {
-            unreachable!("a typed return without a caller register is refused before the pop");
         }
+        self.frames
+            .current_mut()
+            .make_result_of_lastop(JitArgKind::Float, opref);
         TraceAction::Continue
     }
 

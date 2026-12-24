@@ -101,9 +101,6 @@ pub struct MIFrame {
     /// the same push that set `portal_entered`. Unused when `portal_entered` is
     /// false.
     pub portal_jd: usize,
-    pub return_i: Option<usize>,
-    pub return_r: Option<usize>,
-    pub return_f: Option<usize>,
     /// pyjitpl.py `MIFrame.greenkey` — set when this frame is a
     /// recursive portal call (pyjitpl.py).
     pub greenkey: Option<super::PortalGreenKey>,
@@ -117,15 +114,6 @@ pub struct MIFrame {
     /// because a fresh frame's "previous opimpl" is the implicit
     /// frame setup (returns void).
     pub _result_argcode: u8,
-    /// Rust bytecode adaptation for `pyjitpl.py ord(self.bytecode[self.pc - 1])`.
-    ///
-    /// RPython encodes the result register as the last byte before the
-    /// post-call LIVE marker, so `get_list_of_active_boxes(in_a_call=True)`
-    /// can recover it from `self.pc - 1`.  pyre's grouped inline-call
-    /// encoding stores one result register as the last operand,
-    /// so the exact result index is carried here while preserving
-    /// `_result_argcode` for the line-by-line clear logic.
-    pub result_arg_index: Option<usize>,
     /// pyjitpl.py `MIFrame.pushed_box` — the box that the previous
     /// `_opimpl_any_push` instruction parked on the frame.  Reset to
     /// `None` by `cleanup_registers` so a recycled frame does not keep
@@ -181,12 +169,8 @@ impl MIFrame {
             portal_entered: false,
             portal_trace_logged: false,
             portal_jd: 0,
-            return_i: None,
-            return_r: None,
-            return_f: None,
             greenkey: None,
             _result_argcode: b'v',
-            result_arg_index: None,
             pushed_box: None,
             parent_snapshot: -1,
             unroll_iterations: 1,
@@ -320,7 +304,6 @@ impl MIFrame {
             frame.copy_constants(ctx);
         }
         frame._result_argcode = b'v';
-        frame.result_arg_index = None;
         frame.parent_snapshot = -1;
         frame.unroll_iterations = 1;
         frame
@@ -366,12 +349,8 @@ impl MIFrame {
         self.portal_entered = false;
         self.portal_trace_logged = false;
         self.portal_jd = 0;
-        self.return_i = None;
-        self.return_r = None;
-        self.return_f = None;
         self.greenkey = greenkey;
         self._result_argcode = b'v';
-        self.result_arg_index = None;
         self.pushed_box = None;
         self.parent_snapshot = -1;
         self.unroll_iterations = 1;
@@ -884,17 +863,9 @@ impl MIFrame {
 
     /// pyjitpl.py `MIFrame.make_result_of_lastop(resultbox)`.
     ///
-    /// Stores the result of the last opimpl into the typed register at
-    /// `target_index`. RPython reads `target_index = ord(self.bytecode[self.pc-1])`
-    /// from the bytecode; pyre's call BC encodes `dst` explicitly so
-    /// callers pass it directly.
-    pub fn make_result_of_lastop(
-        &mut self,
-        kind: JitArgKind,
-        target_index: usize,
-        opref: OpRef,
-        _concrete: i64,
-    ) {
+    /// `kind` is `resultbox.type`. The register is the last byte of the
+    /// instruction before `self.pc`.
+    pub fn make_result_of_lastop(&mut self, kind: JitArgKind, opref: OpRef) {
         #[cfg(debug_assertions)]
         {
             // pyjitpl.py:260-264 non-translated check:
@@ -928,6 +899,7 @@ impl MIFrame {
                 self.pc
             );
         }
+        let target_index = self.jitcode.code[self.pc - 1] as usize;
         match kind {
             JitArgKind::Int => {
                 #[cfg(feature = "jit-audits")]
@@ -1017,10 +989,7 @@ impl MIFrame {
         // contents.
         let (clear_int_idx, clear_ref_idx, clear_float_idx) = if in_a_call {
             let argcode = self._result_argcode;
-            let index = self
-                .result_arg_index
-                .take()
-                .unwrap_or_else(|| self.jitcode.code[self.pc - 1] as usize);
+            let index = self.jitcode.code[self.pc - 1] as usize;
             // pyjitpl.py `self._result_argcode = '?'` — mark cleared.
             self._result_argcode = b'?';
             if clear_result_register {
@@ -1175,10 +1144,7 @@ impl MIFrame {
 
         let (clear_int_idx, clear_ref_idx, clear_float_idx) = if in_a_call {
             let argcode = self._result_argcode;
-            let index = self
-                .result_arg_index
-                .take()
-                .unwrap_or_else(|| self.jitcode.code[self.pc - 1] as usize);
+            let index = self.jitcode.code[self.pc - 1] as usize;
             self._result_argcode = b'?';
             if clear_result_register {
                 match argcode {
@@ -1581,8 +1547,7 @@ mod tests {
         for i in 0..num_f {
             builder.load_const_f_value(i, 0);
         }
-        let mut jitcode = builder.finish();
-        jitcode.body_mut().resulttypes = Some([(0, 'i'), (1, 'r'), (2, 'f')].into_iter().collect());
+        let jitcode = builder.finish();
         Arc::new(jitcode)
     }
 
@@ -1675,7 +1640,7 @@ mod tests {
         frame.ref_regs[0] = Some(OpRef::ref_op(12));
         frame.float_regs[0] = Some(OpRef::float_op(13));
         frame.inline_frame = true;
-        frame.return_i = Some(1);
+        frame._result_argcode = b'i';
         frame.pushed_box = Some(OpRef::ref_op(14));
 
         stack.recycle_frame(frame);
@@ -1697,7 +1662,7 @@ mod tests {
             assert!(frame.float_regs.iter().all(Option::is_none));
         }
         assert!(!frame.inline_frame);
-        assert_eq!(frame.return_i, None);
+        assert_eq!(frame._result_argcode, b'v');
         assert_eq!(frame.pushed_box, None);
         assert_eq!(frame.pc, 3);
     }
@@ -2232,19 +2197,23 @@ mod tests {
     #[test]
     fn make_result_of_lastop_stores_into_typed_slot() {
         let _test_gil = crate::test_gil();
-        let jitcode = make_jitcode_with_regs(2, 2, 1);
+        // `target_index = ord(self.bytecode[self.pc-1])`.
+        let mut jitcode = make_jitcode_with_regs(2, 2, 1);
+        let body = Arc::get_mut(&mut jitcode).expect("fresh Arc").body_mut();
+        body.code = vec![1, 0, 0];
+        body.resulttypes = Some([(1, 'i'), (2, 'r'), (3, 'f')].into_iter().collect());
         let mut frame = MIFrame::new(jitcode.clone(), 0);
 
-        frame.pc = 0;
-        frame.make_result_of_lastop(JitArgKind::Int, 1, OpRef::int_op(7), 77);
+        frame.pc = 1;
+        frame.make_result_of_lastop(JitArgKind::Int, OpRef::int_op(7));
         assert_eq!(frame.int_regs[1], Some(OpRef::int_op(7)));
 
-        frame.pc = 1;
-        frame.make_result_of_lastop(JitArgKind::Ref, 0, OpRef::ref_op(8), 88);
+        frame.pc = 2;
+        frame.make_result_of_lastop(JitArgKind::Ref, OpRef::ref_op(8));
         assert_eq!(frame.ref_regs[0], Some(OpRef::ref_op(8)));
 
-        frame.pc = 2;
-        frame.make_result_of_lastop(JitArgKind::Float, 0, OpRef::float_op(9), 99);
+        frame.pc = 3;
+        frame.make_result_of_lastop(JitArgKind::Float, OpRef::float_op(9));
         assert_eq!(frame.float_regs[0], Some(OpRef::float_op(9)));
     }
 
@@ -2279,7 +2248,7 @@ mod tests {
         let mut frame = MIFrame::new(jitcode.clone(), 0);
         frame.pc = post_call_pc;
         // Matching kind — assertion passes silently.
-        frame.make_result_of_lastop(JitArgKind::Int, 0, OpRef::int_op(7), 77);
+        frame.make_result_of_lastop(JitArgKind::Int, OpRef::int_op(7));
         assert_eq!(frame.int_regs[0], Some(OpRef::int_op(7)));
     }
 
@@ -2300,7 +2269,7 @@ mod tests {
 
         let mut frame = MIFrame::new(jitcode.clone(), 0);
         frame.pc = post_call_pc;
-        frame.make_result_of_lastop(JitArgKind::Ref, 0, OpRef::ref_op(7), 77);
+        frame.make_result_of_lastop(JitArgKind::Ref, OpRef::ref_op(7));
     }
 
     #[test]

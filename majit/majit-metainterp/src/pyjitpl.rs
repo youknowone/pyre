@@ -19020,11 +19020,11 @@ impl<M: Clone> MetaInterp<M> {
             // when they have decoded the call's target register; if
             // `dst` is `None`, the caller is responsible for writing
             // the result itself after we return (legacy dispatch path).
-            if let (Some((opref, concrete)), Some((kind, target_index))) = (op, dst) {
+            if let (Some((opref, _)), Some((kind, _))) = (op, dst) {
                 self.framestack
                     .get_mut()
                     .current_mut()
-                    .make_result_of_lastop(kind, target_index, opref, concrete);
+                    .make_result_of_lastop(kind, opref);
             }
             self.handle_possible_exception()?;
         } else {
@@ -20238,80 +20238,6 @@ impl<M: Clone> MetaInterp<M> {
         true
     }
 
-    /// `pyjitpl.py MIFrame.make_result_of_lastop` recovers the result
-    /// register from the caller's bytecode at return
-    /// (`ord(self.bytecode[self.pc-1])`). Pyre's walker writes that
-    /// slot through the callee's `return_*` instead, so a matching
-    /// `BC_INLINE_CALL` is copied onto the rebuilt frames before
-    /// `interpret` (`trace_bridge_via_interpret`).
-    ///
-    /// `setup_resume_at_op` stores `pc` and `code_cursor`. This helper
-    /// reseats `code_cursor` from `pc` so a rebuild that skipped
-    /// `setup_resume_at_op` still walks from the encoded section.
-    ///
-    /// Resume sections are the inlined MIFrame chain
-    /// (`resume.py rebuild_from_resumedata`). A pair that is not a
-    /// matching `BC_INLINE_CALL` or `BC_RECURSIVE_CALL_*` is not a
-    /// valid edge: `interpret` needs every `return_*` slot, so a failed
-    /// `inline_resume_site_for` declines the rebuilt stack. A caller with
-    /// neither a call site nor a result slot takes no result, which
-    /// `finishframe` needs only for a `resultbox`; a callee that does return
-    /// one aborts at its return.
-    ///
-    /// The rebuilt frames do not enter `TraceCtx.inline_frames`: `newframe`
-    /// gave them no greenkey, and `_opimpl_recursive_call` skips such a frame
-    /// when it counts the recursion.
-    pub fn wire_rebuilt_inline_framestack(
-        &mut self,
-    ) -> Result<(), crate::jitcode::InlineResumeSiteError> {
-        let framestack = self.framestack.get_mut();
-        let n = framestack.frames.len();
-        for i in 0..n {
-            let pc = framestack.frames[i].pc;
-            framestack.frames[i].code_cursor = pc;
-        }
-        for depth in 1..n {
-            let caller_pc = framestack.frames[depth - 1].pc;
-            let caller_jc = std::sync::Arc::clone(&framestack.frames[depth - 1].jitcode);
-            let callee_jc = std::sync::Arc::clone(&framestack.frames[depth].jitcode);
-            let site = match caller_jc.inline_resume_site_for(caller_pc, &callee_jc) {
-                Ok(site) => Some(site),
-                // Portal residual-call / eval-loop parent: dest is in
-                // `resulttypes`, not a leftover `BC_INLINE_CALL`
-                // (`JitCode::result_slot_at_pc`). Keep the section.
-                Err(crate::jitcode::InlineResumeSiteError::NoInlineCallSite) => None,
-                Err(why) => return Err(why),
-            };
-            let (caller, rest) = framestack.frames.split_at_mut(depth);
-            let caller = &mut caller[depth - 1];
-            let callee = &mut rest[0];
-            let slot = site
-                .as_ref()
-                .and_then(|site| site.result_slot())
-                .or_else(|| caller.jitcode.result_slot_at_pc(caller_pc));
-            if let Some(site) = site {
-                callee.return_i = site.return_i;
-                callee.return_r = site.return_r;
-                callee.return_f = site.return_f;
-            } else if let Some((kind, dst)) = slot {
-                match kind {
-                    crate::jitcode::JitArgKind::Int => callee.return_i = Some(dst),
-                    crate::jitcode::JitArgKind::Ref => callee.return_r = Some(dst),
-                    crate::jitcode::JitArgKind::Float => callee.return_f = Some(dst),
-                }
-            }
-            let (argcode, dst) = match slot {
-                Some((crate::jitcode::JitArgKind::Int, dst)) => (b'i', Some(dst)),
-                Some((crate::jitcode::JitArgKind::Ref, dst)) => (b'r', Some(dst)),
-                Some((crate::jitcode::JitArgKind::Float, dst)) => (b'f', Some(dst)),
-                None => (b'v', None),
-            };
-            caller._result_argcode = argcode;
-            caller.result_arg_index = dst;
-        }
-        Ok(())
-    }
-
     /// `resume.py` `ResumeDataBoxReader.consume_boxes`: pair each section's
     /// rebuilt values with that jitcode's live registers and store the box.
     ///
@@ -20813,11 +20739,7 @@ impl<M: Clone> MetaInterp<M> {
     /// ```
     ///
     /// `result` is `None` for void returns; otherwise it is the
-    /// `(kind, target_index, opref, concrete)` tuple
-    /// `MIFrame::make_result_of_lastop` consumes.
-    /// pyre's call BC encodes `target_index` explicitly per call site
-    /// instead of reading `bytecode[pc-1]` after dispatch, so the
-    /// caller threads it through here.
+    /// `(kind, opref, concrete)` of the `resultbox`.
     ///
     /// `compile_done_with_this_frame` is invoked here line-by-line
     /// per pyjitpl.py; its body is the structural port at
@@ -20832,7 +20754,7 @@ impl<M: Clone> MetaInterp<M> {
     /// `aborted_tracing(reason)` per pyjitpl.py.
     pub fn finishframe(
         &mut self,
-        result: Option<(crate::jitcode::JitArgKind, usize, OpRef, i64)>,
+        result: Option<(crate::jitcode::JitArgKind, OpRef, i64)>,
         leave_portal_frame: bool,
     ) -> Result<(), FinishFrameSignal> {
         // Capture the popping frame's jitdriver_sd index BEFORE
@@ -20872,16 +20794,16 @@ impl<M: Clone> MetaInterp<M> {
             // kind so the helper's caller still gets a typed signal.
             .unwrap_or_else(|| match &result {
                 None => majit_ir::Type::Void,
-                Some((crate::jitcode::JitArgKind::Int, _, _, _)) => majit_ir::Type::Int,
-                Some((crate::jitcode::JitArgKind::Ref, _, _, _)) => majit_ir::Type::Ref,
-                Some((crate::jitcode::JitArgKind::Float, _, _, _)) => majit_ir::Type::Float,
+                Some((crate::jitcode::JitArgKind::Int, _, _)) => majit_ir::Type::Int,
+                Some((crate::jitcode::JitArgKind::Ref, _, _)) => majit_ir::Type::Ref,
+                Some((crate::jitcode::JitArgKind::Float, _, _)) => majit_ir::Type::Float,
             });
         // pyjitpl.py:2487-2491:
         //     try:
         //         self.compile_done_with_this_frame(resultbox)
         //     except SwitchToBlackhole as stb:
         //         self.aborted_tracing(stb.reason)
-        let exitbox = result.map(|(_, _, opref, _)| opref);
+        let exitbox = result.map(|(_, opref, _)| opref);
         if let Err(stb) = self.compile_done_with_this_frame(exitbox, result_type) {
             self.aborted_tracing(stb.reason);
         }
@@ -20897,7 +20819,7 @@ impl<M: Clone> MetaInterp<M> {
             }
             // pyjitpl.py:2497-2498: INT → DoneWithThisFrameInt(resultbox.getint())
             majit_ir::Type::Int => {
-                let value = result.map(|(_, _, _, v)| v).unwrap_or(0);
+                let value = result.map(|(_, _, v)| v).unwrap_or(0);
                 DoneWithThisFrame::Int(value)
             }
             // pyjitpl.py:2499-2500: REF → DoneWithThisFrameRef(resultbox.getref_base())
@@ -20905,7 +20827,7 @@ impl<M: Clone> MetaInterp<M> {
             // pointer as `i64` in the make_result_of_lastop tuple, so
             // wrap it back into the typed jitexc payload here.
             majit_ir::Type::Ref => {
-                let value = result.map(|(_, _, _, v)| v).unwrap_or(0);
+                let value = result.map(|(_, _, v)| v).unwrap_or(0);
                 DoneWithThisFrame::Ref(majit_ir::GcRef(value as usize))
             }
             // pyjitpl.py:2501-2502: FLOAT → DoneWithThisFrameFloat(resultbox.getfloatstorage())
@@ -20913,7 +20835,7 @@ impl<M: Clone> MetaInterp<M> {
             // pattern through the i64 result tuple, so decode it back
             // to f64 for the typed payload.
             majit_ir::Type::Float => {
-                let value = result.map(|(_, _, _, v)| v).unwrap_or(0);
+                let value = result.map(|(_, _, v)| v).unwrap_or(0);
                 DoneWithThisFrame::Float(f64::from_bits(value as u64))
             }
         };
@@ -20926,7 +20848,7 @@ impl<M: Clone> MetaInterp<M> {
     pub fn finishframe_to_caller(
         &self,
         history: Option<&mut TraceCtx>,
-        result: Option<(crate::jitcode::JitArgKind, usize, OpRef, i64)>,
+        result: Option<(crate::jitcode::JitArgKind, OpRef, i64)>,
         leave_portal_frame: bool,
     ) -> Result<(), ChangeFrame> {
         // pyjitpl.py:2481: self.last_exc_value = lltype.nullptr(...)
@@ -20938,11 +20860,11 @@ impl<M: Clone> MetaInterp<M> {
             return Ok(());
         }
         // pyjitpl.py: framestack[-1].make_result_of_lastop(resultbox)
-        if let Some((kind, target_index, opref, concrete)) = result {
+        if let Some((kind, opref, _)) = result {
             self.framestack
                 .borrow_mut()
                 .current_mut()
-                .make_result_of_lastop(kind, target_index, opref, concrete);
+                .make_result_of_lastop(kind, opref);
         }
         // pyjitpl.py: raise ChangeFrame
         Err(ChangeFrame)
@@ -27973,7 +27895,7 @@ mod metainterp_static_data_tests {
         };
         assert!(matches!(action, BackEdgeAction::StartedTracing));
         let resultbox_ref = meta.trace_ctx().expect("active trace").const_int(0xc0ffee);
-        let result = meta.finishframe(Some((JitArgKind::Int, 0, resultbox_ref, 0xc0ffee)), true);
+        let result = meta.finishframe(Some((JitArgKind::Int, resultbox_ref, 0xc0ffee)), true);
         assert!(matches!(
             result,
             Err(FinishFrameSignal::Done(DoneWithThisFrame::Int(0xc0ffee)))
@@ -27987,7 +27909,7 @@ mod metainterp_static_data_tests {
         use crate::jitcode::JitArgKind;
         let mut meta = MetaInterp::<()>::new(0);
         meta.finish_setup_descrs_for_jitdrivers();
-        let result = meta.finishframe(Some((JitArgKind::Ref, 0, OpRef::ref_op(101), 0xfeed)), true);
+        let result = meta.finishframe(Some((JitArgKind::Ref, OpRef::ref_op(101), 0xfeed)), true);
         assert!(matches!(
             result,
             Err(FinishFrameSignal::Done(DoneWithThisFrame::Ref(r))) if r.0 == 0xfeed
@@ -28002,10 +27924,7 @@ mod metainterp_static_data_tests {
         let mut meta = MetaInterp::<()>::new(0);
         meta.finish_setup_descrs_for_jitdrivers();
         let bits = f64::to_bits(2.5) as i64;
-        let result = meta.finishframe(
-            Some((JitArgKind::Float, 0, OpRef::float_op(102), bits)),
-            true,
-        );
+        let result = meta.finishframe(Some((JitArgKind::Float, OpRef::float_op(102), bits)), true);
         assert!(matches!(
             result,
             Err(FinishFrameSignal::Done(DoneWithThisFrame::Float(v))) if v.to_bits() == bits as u64
@@ -28069,7 +27988,7 @@ mod metainterp_static_data_tests {
             std::sync::Arc::new(jitcode),
             0,
         ));
-        let result = meta.finishframe(Some((JitArgKind::Int, 0, OpRef::int_op(1), 0xfeed)), true);
+        let result = meta.finishframe(Some((JitArgKind::Int, OpRef::int_op(1), 0xfeed)), true);
         assert!(matches!(
             result,
             Err(FinishFrameSignal::Done(DoneWithThisFrame::Ref(r))) if r.0 == 0xfeed
@@ -28161,7 +28080,7 @@ mod metainterp_static_data_tests {
         // `caller.jitcode.body.resulttypes[caller.pc]` matches the
         // runtime kind — both are 'i' here, so the debug_assert
         // passes and the result is written.
-        let result = meta.finishframe(Some((JitArgKind::Int, 1, OpRef::int_op(42), 4242)), true);
+        let result = meta.finishframe(Some((JitArgKind::Int, OpRef::int_op(42), 4242)), true);
         assert!(matches!(result, Err(FinishFrameSignal::ChangeFrame)));
         assert_eq!(meta.framestack.get_mut().len(), 1);
         let caller_frame = meta.framestack.get_mut().current_mut();
@@ -28656,23 +28575,6 @@ mod metainterp_static_data_tests {
         assert_eq!(meta.last_compiled_key, Some(0xC0DE));
         // Long-lived owner: the same WarmEnterState instance remains.
         assert_eq!(meta.warm_state_for_driver(0).threshold(), 10);
-    }
-
-    #[test]
-    fn rebuilt_caller_without_a_result_slot_is_wired_as_void() {
-        let _test_gil = crate::test_gil();
-        // pyjitpl.py `finishframe`: `make_result_of_lastop` runs only for a
-        // `resultbox`, so rebuilding needs no slot in the caller.
-        use crate::jitcode::JitCodeBuilder;
-        let mut meta = MetaInterp::<()>::new(0);
-        for _ in 0..2 {
-            let mut builder = JitCodeBuilder::new();
-            builder.void_return();
-            let jitcode = std::sync::Arc::new(builder.finish());
-            meta.framestack.get_mut().push(MIFrame::new(jitcode, 0));
-        }
-        assert_eq!(meta.wire_rebuilt_inline_framestack(), Ok(()));
-        assert_eq!(meta.framestack.get_mut().frames[0]._result_argcode, b'v');
     }
 
     #[test]
