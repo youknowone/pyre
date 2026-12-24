@@ -9855,7 +9855,23 @@ pub(crate) fn record_operator_tail_residual<Sym: WalkSym>(
     value: OpRef,
     receiver: OpRef,
 ) -> Result<OperatorTailResidual, DispatchError> {
-    record_operator_tail_residual_inner(ctx, op, dst, dst_bank, tail, &[value, receiver], None)
+    let call = (tail.tail_call().0, tail.effect_info());
+    record_operator_tail_residual_inner(ctx, op, dst, dst_bank, call, &[value, receiver], None)
+}
+
+/// The FuncRun level's handler
+/// ([`crate::operator_continuation::OperatorTail::except_call`]) on
+/// `(w_func, exc)`, for an exception that leaves the binder. The helper always
+/// raises, so the call is void and the CALL's destination stays as it is.
+pub(crate) fn record_operator_tail_except_residual<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    op: &DecodedOp,
+    tail: crate::operator_continuation::OperatorTail,
+    w_func: OpRef,
+    exc: OpRef,
+) -> Result<OperatorTailResidual, DispatchError> {
+    let call = tail.except_call().expect("the level catches exceptions");
+    record_operator_tail_residual_inner(ctx, op, 0, 'v', call, &[w_func, exc], None)
 }
 
 /// One-arg sibling of [`record_operator_tail_residual`]: `bh_len_tail` on the
@@ -9871,7 +9887,9 @@ pub(crate) fn record_operator_tail_residual_r<Sym: WalkSym>(
     value: OpRef,
     caller: &InlineParentFrame,
 ) -> Result<OperatorTailResidual, DispatchError> {
-    record_operator_tail_residual_inner(ctx, op, dst, dst_bank, tail, &[value], Some(caller))
+    let call = (tail.tail_call().0, tail.effect_info());
+    let after_call = Some((tail, caller));
+    record_operator_tail_residual_inner(ctx, op, dst, dst_bank, call, &[value], after_call)
 }
 
 fn record_operator_tail_residual_inner<Sym: WalkSym>(
@@ -9879,9 +9897,12 @@ fn record_operator_tail_residual_inner<Sym: WalkSym>(
     op: &DecodedOp,
     dst: usize,
     dst_bank: char,
-    tail: crate::operator_continuation::OperatorTail,
+    (helper, ei): (i64, majit_ir::EffectInfo),
     args: &[OpRef],
-    after_call: Option<&InlineParentFrame>,
+    after_call: Option<(
+        crate::operator_continuation::OperatorTail,
+        &InlineParentFrame,
+    )>,
 ) -> Result<OperatorTailResidual, DispatchError> {
     let _pins: Vec<_> = args
         .iter()
@@ -9890,10 +9911,14 @@ fn record_operator_tail_residual_inner<Sym: WalkSym>(
             _ => None,
         })
         .collect();
-    let funcptr = ctx.trace_ctx.const_int(tail.tail_call().0);
-    let ei = tail.effect_info();
+    let funcptr = ctx.trace_ctx.const_int(helper);
     let arg_types: Vec<Type> = vec![Type::Ref; args.len()];
-    let descr = majit_metainterp::make_call_descr_with_effect(&arg_types, Type::Ref, ei.clone());
+    let result_type = if dst_bank == 'v' {
+        Type::Void
+    } else {
+        Type::Ref
+    };
+    let descr = majit_metainterp::make_call_descr_with_effect(&arg_types, result_type, ei.clone());
     let call_descr = descr
         .as_call_descr()
         .expect("make_call_descr_with_effect returns a CallDescr");
@@ -9919,6 +9944,11 @@ fn record_operator_tail_residual_inner<Sym: WalkSym>(
     {
         return Ok(OperatorTailResidual::NotRun);
     }
+    // `execute_varargs` starts with `metainterp.clear_exception()`. A handler
+    // runs with the exception it caught still standing, and
+    // `walker_record_guard_exception` would read that one off its box instead
+    // of the one the helper raises. `_pins` keeps the caught one alive.
+    ctx.clear_last_exc_value();
     // `do_residual_call`: preparation, the concrete call, then
     // `vrefs_after_residual_call`, then `direct_call_may_force`.
     let recorded_residual = finish_dispatch_residual_call(
@@ -9944,7 +9974,7 @@ fn record_operator_tail_residual_inner<Sym: WalkSym>(
         ctx.trace_ctx.record_guard(OpCode::GuardNotForced, &[]);
         walker_capture_snapshot_for_last_guard(ctx, op.pc)?;
     }
-    let after_call_scope = after_call.map(|caller| GuardCaptureScope {
+    let after_call_scope = after_call.map(|(tail, caller)| GuardCaptureScope {
         operator_tail_after_call: Some((tail, caller.clone(), recorded_residual.recorded)),
         ..GuardCaptureScope::default()
     });

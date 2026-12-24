@@ -67,7 +67,8 @@ pub enum ArgConversion {
         elem: SliceElem,
         mutable: bool,
     },
-    /// Thin pointer to `[T; N]`, or a by-value array lowered as one word.
+    /// One fixed-size-list Ref word → `&[T; N]` / `&mut [T; N]`, or the array
+    /// read out of it.
     FixedArray {
         elem: SliceElem,
         by_ref: bool,

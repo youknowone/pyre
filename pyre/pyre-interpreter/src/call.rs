@@ -8,6 +8,8 @@ use std::sync::OnceLock;
 
 use rustpython_wtf8::{Wtf8, Wtf8Buf};
 
+use crate::argument::parse_obj_except_arg_err;
+use crate::error::ArgErrClass;
 use crate::runtime_ops::{CallableKind, classify_callable};
 use crate::{
     PyError, PyResult, builtin_code_get, function_get_closure, function_get_globals_obj,
@@ -2048,7 +2050,7 @@ pub fn call_user_function_resolved(
     let w_code = unsafe { crate::getcode(callable) };
     let w_globals = unsafe { function_get_globals_obj(callable) };
     let closure = unsafe { function_get_closure(callable) } as PyObjectRef;
-    let func_code = unsafe { crate::w_code_get_ptr(w_code as pyre_object::PyObjectRef) };
+    let func_code = unsafe { crate::w_code_get_ptr(w_code) };
     let code_ref = unsafe { &*func_code };
 
     // `baseobjspace.py createframe` takes no argument list; write locals
@@ -3865,7 +3867,7 @@ pub fn parse_builtin_signature(
         0,
     ) {
         Ok(scope) => scope,
-        Err(crate::argument::MatchSignatureError::Shape(err)) => {
+        Err(err) => {
             let names_now: Vec<PyObjectRef> = (0..nkw)
                 .map(|i| pyre_object::gc_roots::shadow_stack_get(names_base + i))
                 .collect();
@@ -3873,18 +3875,16 @@ pub fn parse_builtin_signature(
             // slot even when the call also passed an unknown or duplicate
             // keyword (`traceback(None, frame, 0, spam=1)`).
             if matches!(
-                err,
-                crate::argument::ArgErr::UnknownKwds { .. }
-                    | crate::argument::ArgErr::MultipleValues { .. }
+                err.arg_err,
+                ArgErrClass::UnknownKwds | ArgErrClass::MultipleValues
             ) && let Some(msg) =
                 clinic_first_unfilled_required(sig, fname, npos, ndef, &names_now)
             {
                 return Err(crate::PyError::type_error(msg));
             }
             if matches!(
-                err,
-                crate::argument::ArgErr::TooMany { .. }
-                    | crate::argument::ArgErr::TooManyMethod { .. }
+                err.arg_err,
+                ArgErrClass::TooMany | ArgErrClass::TooManyMethod
             ) && sig.num_argnames() == sig.posonlyargcount
                 && !sig.has_vararg()
                 && (sig.num_kwonlyargnames() > 0 || sig.has_kwarg())
@@ -3898,10 +3898,9 @@ pub fn parse_builtin_signature(
                 }
             }
             return Err(rewrite_builtin_keyword_error(
-                sig, fname, npos, &names_now, err,
+                sig, fname, npos, ndef, &names_now, err,
             ));
         }
-        Err(crate::argument::MatchSignatureError::Py(err)) => return Err(err),
     };
     Ok(scope_w)
 }
@@ -3992,7 +3991,8 @@ fn clinic_first_unfilled_required(
     None
 }
 
-/// [3.14-spec] overlay on `ArgErr` variants while they are still known.
+/// [3.14-spec] overlay on the `ArgErr` classes. The parameter each text names
+/// is found again from the call's own arguments.
 /// `parse_obj` (`argument.py`) reports `ArgErrUnknownKwds` as
 /// `takes no keyword arguments` when `posonlyargcount == num_argnames()`
 /// and `kwonlyargcount == 0`, and `ArgErrPosonlyAsKwds` as `got some
@@ -4006,29 +4006,29 @@ fn rewrite_builtin_keyword_error(
     sig: &crate::Signature,
     fname: &str,
     npos: usize,
+    ndef: usize,
     keyword_names_w: &[PyObjectRef],
-    err: crate::argument::ArgErr,
+    err: crate::PyError,
 ) -> crate::PyError {
-    match &err {
-        crate::argument::ArgErr::MultipleValues { argname } if signature_accepts_keywords(sig) => {
-            let skip = usize::from(signature_cls_constructor(sig) || signature_method_self(sig));
-            let idx = argname
-                .as_str()
-                .map(|name| sig.find_argname(name))
-                .unwrap_or(-1);
-            let pos = if idx >= 0 {
-                (idx as usize + 1).saturating_sub(skip)
-            } else {
-                1
+    let skip = usize::from(signature_cls_constructor(sig) || signature_method_self(sig));
+    match err.arg_err {
+        ArgErrClass::MultipleValues if signature_accepts_keywords(sig) => {
+            // `_match_keywords` raises at the first keyword that names a
+            // positional argument already filled.
+            let filled = sig.posonlyargcount..npos.min(sig.num_argnames());
+            let twice = keyword_names_w.iter().find_map(|&w_name| {
+                keyword_argname_index(sig, w_name).filter(|i| filled.contains(i))
+            });
+            let Some(idx) = twice else {
+                return parse_obj_except_arg_err(fname, sig, err);
             };
-            crate::PyError::type_error(crate::display::wtf8_format!(
-                format!("argument for {fname}() given by name ('"),
-                argname,
-                format!("') and position ({pos})"),
+            let name = sig.argnames[idx].as_ref();
+            let pos = (idx + 1).saturating_sub(skip);
+            crate::PyError::type_error(format!(
+                "argument for {fname}() given by name ('{name}') and position ({pos})"
             ))
         }
-        crate::argument::ArgErr::UnknownKwds { .. }
-        | crate::argument::ArgErr::PosonlyAsKwds { .. }
+        ArgErrClass::UnknownKwds | ArgErrClass::PosonlyAsKwds
             if signature_accepts_keywords(sig) =>
         {
             match first_unexpected_keyword_name(sig, keyword_names_w) {
@@ -4037,30 +4037,31 @@ fn rewrite_builtin_keyword_error(
                     name,
                     "'",
                 )),
-                None => format_parse_obj_argerr(fname, sig, err),
+                None => parse_obj_except_arg_err(fname, sig, err),
             }
         }
-        crate::argument::ArgErr::Missing {
-            missing,
-            positional: true,
-        } if !missing.is_empty() => {
+        ArgErrClass::Missing => {
             // Clinic `_PyArg_UnpackKeywords` names the first empty
             // positional-or-keyword slot (`compile() missing required
             // argument 'source' (pos 1)`). Required positional-only
-            // slots keep `ArgErrMissing.getmsg`.
-            let skip = usize::from(signature_cls_constructor(sig) || signature_method_self(sig));
-            let first = missing[0].as_str();
-            let idx = sig.find_argname(first);
-            if idx >= 0 && (idx as usize) >= sig.posonlyargcount {
-                let pos = (idx as usize + 1).saturating_sub(skip);
+            // slots keep `ArgErrMissing.getmsg`, and so does a missing
+            // keyword-only argument, when no positional one is.
+            let required = sig.num_argnames().saturating_sub(ndef);
+            let first_missing = (npos..required).find(|&i| {
+                !keyword_names_w
+                    .iter()
+                    .any(|&w_name| keyword_argname_index(sig, w_name) == Some(i))
+            });
+            let Some(idx) = first_missing else {
+                return parse_obj_except_arg_err(fname, sig, err);
+            };
+            if idx >= sig.posonlyargcount {
+                let first = sig.argnames[idx].as_ref();
+                let pos = (idx + 1).saturating_sub(skip);
                 crate::PyError::type_error(format!(
                     "{fname}() missing required argument '{first}' (pos {pos})"
                 ))
-            } else if signature_cls_constructor(sig)
-                && idx >= 0
-                && (idx as usize) < sig.posonlyargcount
-                && !sig.has_vararg()
-            {
+            } else if signature_cls_constructor(sig) && !sig.has_vararg() {
                 // Clinic `_PyArg_UnpackKeywords` with minpos == maxpos:
                 // `ContextVar()` is "takes exactly 1 positional argument
                 // (0 given)". Required pos-or-kw slots keep the named
@@ -4072,29 +4073,20 @@ fn rewrite_builtin_keyword_error(
                     "{fname}() takes exactly {n} positional {argword} ({m} given)"
                 ))
             } else {
-                format_parse_obj_argerr(fname, sig, err)
+                parse_obj_except_arg_err(fname, sig, err)
             }
         }
-        _ => format_parse_obj_argerr(fname, sig, err),
+        _ => parse_obj_except_arg_err(fname, sig, err),
     }
 }
 
-/// `Arguments.parse_obj` TypeError text for an `ArgErr`.
-fn format_parse_obj_argerr(
-    fname: &str,
-    sig: &crate::Signature,
-    err: crate::argument::ArgErr,
-) -> crate::PyError {
-    if let crate::argument::ArgErr::UnknownKwds { .. } = &err
-        && sig.num_posonlyargnames() == sig.num_argnames()
-        && sig.num_kwonlyargnames() == 0
-    {
-        return crate::PyError::type_error(format!("{fname}() takes no keyword arguments"));
-    }
-    crate::PyError::type_error(crate::display::wtf8_format!(
-        format!("{fname}() "),
-        err.getmsg_wtf8()
-    ))
+/// Index of the positional argument a keyword fills. A positional-only name
+/// is not one (`_match_keywords`).
+fn keyword_argname_index(sig: &crate::Signature, w_name: PyObjectRef) -> Option<usize> {
+    let idx = sig.find_argname(keyword_name_utf8(&keyword_name_text(w_name))?);
+    usize::try_from(idx)
+        .ok()
+        .filter(|&i| i >= sig.posonlyargcount)
 }
 
 fn first_unexpected_keyword_name(
@@ -4102,16 +4094,8 @@ fn first_unexpected_keyword_name(
     keyword_names_w: &[PyObjectRef],
 ) -> Option<Wtf8Buf> {
     for &w_name in keyword_names_w {
-        let text = keyword_name_text(w_name);
-        match keyword_name_utf8(&text) {
-            Some(name) => {
-                let idx = sig.find_argname(name);
-                if idx >= 0 && (idx as usize) >= sig.posonlyargcount {
-                    continue;
-                }
-                return Some(text);
-            }
-            None => return Some(text),
+        if keyword_argname_index(sig, w_name).is_none() {
+            return Some(keyword_name_text(w_name));
         }
     }
     None
@@ -4912,55 +4896,6 @@ pub fn call_with_kwargs_in_ctx_impl(
                     }
                 }
             }
-            // Fill keyword-only defaults from __kwdefaults__ dict.
-            // function.py Function._apply_defaults — kw-only args take their
-            // defaults from the kwdefaults dict by name lookup.
-            let nkwonly = code.kwonlyarg_count as usize;
-            // The defaults lookup can run a key's `__eq__`, and `w_tuple_new` /
-            // `store_collected_keyword` allocate; pin `w_code` across them.
-            let w_code_slot = pyre_object::gc_roots::shadow_stack_len();
-            let _ = pyre_object::gc_roots::pin_root(w_code);
-            if nkwonly > 0 {
-                let kwdefaults = unsafe { crate::function_get_kwdefaults(current_callable()) };
-                // A dict subclass keeps its entries in a backing dict; read that
-                // storage, so its `__getitem__` / `__missing__` never runs.
-                let backing = if kwdefaults.is_null() {
-                    kwdefaults
-                } else {
-                    crate::type_methods::resolve_dict_backing(kwdefaults)
-                };
-                let backing_slot = pyre_object::gc_roots::shadow_stack_len();
-                let _ = pyre_object::gc_roots::pin_root(backing);
-                // A missing positional is reported before `func_kwdefaults` is
-                // read, so a colliding key's `__eq__` cannot preempt it.
-                let missing_pos = (0..n_pos_params).any(|pi| {
-                    pyre_object::gc_roots::shadow_stack_get(bound_root_base + pi).is_null()
-                });
-                if !missing_pos && !pyre_object::gc_roots::shadow_stack_get(backing_slot).is_null()
-                {
-                    for ki in 0..nkwonly {
-                        let slot = n_pos_params + ki;
-                        if slot < result.len()
-                            && pyre_object::gc_roots::shadow_stack_get(bound_root_base + slot)
-                                .is_null()
-                        {
-                            match unsafe {
-                                pyre_object::dictmultiobject::w_dict_getitem_str_checked(
-                                    pyre_object::gc_roots::shadow_stack_get(backing_slot),
-                                    code.varnames[slot].as_str(),
-                                )
-                            } {
-                                Ok(Some(v)) => set_bound(slot, v),
-                                Ok(None) => {}
-                                Err(_) => {
-                                    return Err(crate::baseobjspace::take_pending_hash_error());
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
             // `argument.py:302-338` — missing-required after defaults fill.
             let mut missing_positional: Vec<&str> = Vec::new();
             for pi in 0..n_pos_params {
@@ -4972,6 +4907,48 @@ pub fn call_with_kwargs_in_ctx_impl(
                 return Err(binding_error(crate::PyError::type_error(
                     format_missing_err(&fname, &missing_positional, true),
                 )));
+            }
+            // The defaults lookup can run a key's `__eq__`, and `w_tuple_new` /
+            // `store_collected_keyword` allocate; pin `w_code` across them.
+            let w_code_slot = pyre_object::gc_roots::shadow_stack_len();
+            let _ = pyre_object::gc_roots::pin_root(w_code);
+            // [3.15-spec] `Python/ceval.c initialize_locals` raises
+            // `missing_arguments` for positionals before it reads
+            // `func_kwdefaults`, so the fill below follows that raise, as in
+            // `_match_signature`.
+            //
+            // `w_def = self.space.finditem_str(w_kw_defs, name)`
+            // (argument.py `_match_signature`), read from the dict's storage as
+            // `fill_user_function_args` does: a dict subclass `__getitem__` /
+            // `__missing__` is never dispatched, while an error from a colliding
+            // key's `__eq__` propagates.
+            let nkwonly = code.kwonlyarg_count as usize;
+            let kwdefaults = unsafe { crate::function_get_kwdefaults(current_callable()) };
+            if nkwonly > 0 && !kwdefaults.is_null() {
+                let backing_slot = pyre_object::gc_roots::shadow_stack_len();
+                let _ = pyre_object::gc_roots::pin_root(crate::type_methods::resolve_dict_backing(
+                    kwdefaults,
+                ));
+                if !pyre_object::gc_roots::shadow_stack_get(backing_slot).is_null() {
+                    for ki in 0..nkwonly {
+                        let slot = n_pos_params + ki;
+                        if !pyre_object::gc_roots::shadow_stack_get(bound_root_base + slot)
+                            .is_null()
+                        {
+                            continue;
+                        }
+                        match unsafe {
+                            pyre_object::dictmultiobject::w_dict_getitem_str_checked(
+                                pyre_object::gc_roots::shadow_stack_get(backing_slot),
+                                code.varnames[slot].as_str(),
+                            )
+                        } {
+                            Ok(Some(v)) => set_bound(slot, v),
+                            Ok(None) => {}
+                            Err(_) => return Err(crate::baseobjspace::take_pending_hash_error()),
+                        }
+                    }
+                }
             }
             let mut missing_kwonly: Vec<&str> = Vec::new();
             for ki in 0..nkwonly {

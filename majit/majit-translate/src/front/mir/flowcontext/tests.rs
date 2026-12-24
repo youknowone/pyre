@@ -19794,6 +19794,26 @@ fn option_of_one_word_item_vec_keeps_the_enum_tag() {
     });
 }
 
+/// `Arguments.__init__` carries no JIT hint, so the policy looks inside it.
+/// A residual call to it has no address, and a driver without an interpreter
+/// to fall back to cannot continue.
+#[test]
+fn arguments_new_is_looked_inside() {
+    use crate::codewriter::policy::{DefaultJitPolicy, JitPolicy};
+    let llbc = crate::test_support::load_ullbc(crate::runtime_names::artifacts::INTERPRETER_ULLBC);
+    let fd = llbc
+        .iter_local_fns()
+        .find(|fd| {
+            fd.item_meta.name_path_str() == "pyre_interpreter::argument::<Impl>::new"
+                && fd.signature.inputs.len() == 7
+        })
+        .expect("Arguments::new");
+    crate::test_support::with_lowering(llbc, |context| {
+        let graph = super::lower_fun_decl(context, fd).expect("lower Arguments::new");
+        assert!(DefaultJitPolicy::new().look_inside_graph(&graph));
+    });
+}
+
 #[test]
 fn struct_ptr_write_copies_inlined_struct_field_leaves() {
     use crate::model::{CallTarget, OpKind};

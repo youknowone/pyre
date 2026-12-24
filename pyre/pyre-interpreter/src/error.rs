@@ -559,6 +559,22 @@ pub enum TwoPayloadStr {
     Right(Wtf8Buf),
 }
 
+/// The class of an `argument.py ArgErr`, for the `except` clauses that test
+/// it: `except ArgErrUnknownKwds` and `except ArgErr` in
+/// `Arguments.parse_obj`, `except ArgErr` in `Arguments.parse_into_scope`.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArgErrClass {
+    /// Any other error.
+    NotArgErr,
+    Missing,
+    TooMany,
+    TooManyMethod,
+    MultipleValues,
+    UnknownKwds,
+    PosonlyAsKwds,
+}
+
 /// `OperationError` (`pypy/interpreter/error.py`) as a GC object.
 ///
 /// The class word is [`PYERROR_TYPE`]. `message` is a nullable rstr `STR`:
@@ -631,6 +647,12 @@ pub struct PyErrorObject {
     /// distinction is this field, read with an ordinary field load that the
     /// tracer records and the blackhole executes.
     pub prebuilt: bool,
+    /// Which `argument.py ArgErr` class the error is.  Upstream raises
+    /// `ArgErr` and `OperationError` by class and `parse_obj` /
+    /// `parse_into_scope` catch by class; here both are `PYERROR_TYPE`, so
+    /// the `except` clauses test this field.  While it names a class,
+    /// `message` is `getmsg()` without the function name.
+    pub arg_err: ArgErrClass,
     /// `pypy/interpreter/pyopcode.py handle_operation_error(..., reraise_lasti=-1)`
     /// parity.  RERAISE N reads the original raise-site lasti from the
     /// value stack and carries it through `RaiseWithExplicitTraceback`
@@ -1101,6 +1123,7 @@ fn alloc_pyerror_object(
         attach_tb,
         context_recorded,
         prebuilt: false,
+        arg_err: ArgErrClass::NotArgErr,
         reraise_lasti,
         w_name_context,
         w_obj_context,
@@ -1141,6 +1164,7 @@ fn alloc_prebuilt_exception_carrier(w_value: PyObjectRef, kind: ExcKind) -> PyOb
         attach_tb: true,
         context_recorded: false,
         prebuilt: true,
+        arg_err: ArgErrClass::NotArgErr,
         reraise_lasti: -1,
         w_name_context: std::ptr::null_mut(),
         w_obj_context: std::ptr::null_mut(),
@@ -1274,6 +1298,7 @@ pub(crate) fn make_pyerror_deferred_t(
         attach_tb: true,
         context_recorded: false,
         prebuilt: false,
+        arg_err: ArgErrClass::NotArgErr,
         reraise_lasti: -1,
         w_name_context: std::ptr::null_mut(),
         w_obj_context: std::ptr::null_mut(),
@@ -1311,6 +1336,7 @@ fn make_pyerror_noargs(
         attach_tb: true,
         context_recorded: false,
         prebuilt: false,
+        arg_err: ArgErrClass::NotArgErr,
         reraise_lasti: -1,
         w_name_context: std::ptr::null_mut(),
         w_obj_context: std::ptr::null_mut(),

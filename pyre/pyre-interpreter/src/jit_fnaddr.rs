@@ -2185,11 +2185,6 @@ macro_rules! pa4 {
         publish_pa4($e, $m, $r, $f, $f);
     };
 }
-macro_rules! pa5 {
-    ($e:expr, $m:expr, $r:expr, $f:path $(,)?) => {
-        publish_pa5($e, $m, $r, |a0, a1, a2, a3, a4| $f(a0, a1, a2, a3, a4), $f);
-    };
-}
 macro_rules! upa4 {
     ($e:expr, $m:expr, $r:expr, $f:path $(,)?) => {
         publish_upa4(
@@ -8007,30 +8002,6 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "argument::kwdefaults_storage_lookup_str_at",
         crate::argument::kwdefaults_storage_lookup_str_at_jit_abi,
     );
-    pa4!(
-        &mut entries,
-        "pyre_interpreter::argument::unknown_kwds_err",
-        "argument::unknown_kwds_err",
-        crate::argument::unknown_kwds_err_jit_abi,
-    );
-    pa5!(
-        &mut entries,
-        "pyre_interpreter::argument::too_many_args_err",
-        "argument::too_many_args_err",
-        crate::argument::too_many_args_err_jit_abi,
-    );
-    pa2!(
-        &mut entries,
-        "pyre_interpreter::argument::match_signature_missing_err",
-        "argument::match_signature_missing_err",
-        crate::argument::match_signature_missing_err_jit_abi,
-    );
-    pa1!(
-        &mut entries,
-        "pyre_interpreter::argument::match_keywords_multiple_values_err",
-        "argument::match_keywords_multiple_values_err",
-        crate::argument::match_keywords_multiple_values_err_jit_abi,
-    );
     upa4!(
         &mut entries,
         "pyre_interpreter::baseobjspace::tuple_copy_boxed_items",
@@ -12463,23 +12434,6 @@ mod tests {
                     as i64,
             ),
             (
-                "pyre_interpreter::argument::unknown_kwds_err",
-                crate::argument::unknown_kwds_err_jit_abi as *const () as usize as i64,
-            ),
-            (
-                "pyre_interpreter::argument::too_many_args_err",
-                crate::argument::too_many_args_err_jit_abi as *const () as usize as i64,
-            ),
-            (
-                "pyre_interpreter::argument::match_signature_missing_err",
-                crate::argument::match_signature_missing_err_jit_abi as *const () as usize as i64,
-            ),
-            (
-                "pyre_interpreter::argument::match_keywords_multiple_values_err",
-                crate::argument::match_keywords_multiple_values_err_jit_abi as *const () as usize
-                    as i64,
-            ),
-            (
                 "pyre_interpreter::baseobjspace::tuple_copy_boxed_items",
                 crate::baseobjspace::tuple_copy_boxed_items as *const () as usize as i64,
             ),
@@ -12494,6 +12448,19 @@ mod tests {
                 !is_abi_unsound_result_residual(expected as usize),
                 "{path} must be a checked one-word result"
             );
+        }
+        // The `ArgErr` builders return the error, so the macro's word
+        // adapter publishes them.
+        for leaf in [
+            "match_keywords_posonly_err",
+            "match_keywords_multiple_values_err",
+            "unknown_kwds_err",
+            "unknown_kwds_err_vec",
+            "too_many_args_err",
+            "match_signature_missing_err",
+        ] {
+            let path = format!("pyre_interpreter::argument::{leaf}");
+            assert!(bindings.contains_key(path.as_str()), "missing {path}");
         }
     }
 
@@ -12896,6 +12863,9 @@ mod tests {
         }
     }
 
+    /// Each residual callee binds under its crate-relative and its full
+    /// path: the native function, or the word adapter where its signature
+    /// is not word-shaped.
     #[test]
     fn enter_recursive_frame_residual_is_the_native_function() {
         let bindings: std::collections::HashMap<&'static str, i64> =

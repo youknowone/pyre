@@ -439,6 +439,14 @@ unsafe fn kwonly_defaults_for_inline(
     // inlined call (too-few / too-many positional and unknown keywords
     // decline the same way), so a miss here declines instead of leaving a
     // `GUARD_ISNULL` plus a raise the emit cannot yet record.
+    //
+    // The probe runs next to the call's own lookup, so it must not run user
+    // code. `ObjectDictStrategy` compares with the keys' `__eq__`, so such a
+    // dict declines before the probe.
+    let kind = unsafe { (*(dict as *const pyre_object::W_DictObject)).dstrategy.kind };
+    if kind == pyre_object::StrategyKind::Object {
+        return None;
+    }
     let names: Vec<String> = varnames[arg_count..arg_count + kwonly_count]
         .iter()
         .map(|name| name.as_str().to_string())
@@ -8134,24 +8142,6 @@ pub(crate) fn cut_declined_subwalk<Sym: WalkSym>(
     ctx.trace_ctx.cut_trace_with_snapshots(pre_fold_pos);
 }
 
-/// Drop a residual-error publication so the residual Python CALL does not
-/// see it. `jit_publish_residual_error` writes `BH_LAST_EXC_VALUE` and the
-/// backend `_store_exception` cells; `execute_residual_call` /
-/// `take_published_residual_error` consume with get+set 0. Do not call
-/// `take_published_residual_error` when empty (dummy TypeError). The
-/// walker Err arm also drains the backend cells. `binder_can_cut` still
-/// counts the residual as an executed effect.
-fn consume_published_residual_error_for_cut<Sym: WalkSym>(ctx: &mut WalkContext<'_, '_, Sym>) {
-    majit_metainterp::blackhole::BH_LAST_EXC_VALUE.with(|c| {
-        let _ = c.get();
-        c.set(0);
-    });
-    if let Some(cb) = crate::callbacks::try_get() {
-        (cb.drain_backend_jit_exc)();
-    }
-    ctx.clear_last_exc_value();
-}
-
 /// The point a builtin descent cuts back to, with the effect state it was
 /// entered with.
 #[derive(Clone, Copy)]
@@ -8638,43 +8628,6 @@ fn seed_match_signature_argument_fields<Sym: WalkSym>(
             break;
         }
         pc = op.next_pc;
-    }
-}
-
-/// Recording-time `MatchOutcome` from `_match_signature`.
-///
-/// `parse_into_scope` maps `Shape` to TypeError (`fnname() ` + `ArgErr.getmsg`)
-/// and propagates `Py`; the callee is never entered. The helper returns the
-/// enum as a value (`ValueType::Ref`), so a `SubReturn` is not a successful
-/// bind. A payload-enum GCREF stores `__discriminant` at word 0 (`jtransform`
-/// `New` + `FieldWrite`; Charon `discriminant_i64`; `Ok` is 0). An unreadable
-/// concrete declines rather than assuming success.
-fn match_signature_outcome_is_ok<Sym: WalkSym>(
-    ctx: &WalkContext<'_, '_, Sym>,
-    result: Option<OpRef>,
-) -> bool {
-    let Some(op) = result else {
-        return false;
-    };
-    let value = ctx
-        .trace_ctx
-        .box_value(op)
-        .or_else(|| ctx.trace_ctx.concrete_of_opref(op));
-    match value {
-        Some(majit_ir::Value::Int(0)) => true,
-        Some(majit_ir::Value::Ref(gcref)) => {
-            if gcref == majit_ir::GcRef::NO_CONCRETE || gcref.is_null() {
-                return false;
-            }
-            let ptr = gcref.as_usize();
-            if ptr % std::mem::align_of::<i64>() != 0 {
-                return false;
-            }
-            // SAFETY: recording-time concrete of a payload-enum GCREF from
-            // `bh_new` (no vtable header). Word 0 is `__discriminant`.
-            unsafe { *(ptr as *const i64) == 0 }
-        }
-        _ => false,
     }
 }
 
@@ -9828,22 +9781,10 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
     ctx.fbw_mode.allow_numbered_may_force = saved_allow_may_force;
     ctx.fbw_mode.call_entry_helper_chain = saved_call_entry_helper_chain;
     match walk {
-        Ok((DispatchOutcome::SubReturn { result, .. }, _)) => {
-            if !match_signature_outcome_is_ok(ctx, result) {
-                if binder_can_cut() {
-                    consume_published_residual_error_for_cut(ctx);
-                    binder_rewind.cut(ctx);
-                    return Ok(None);
-                }
-                drop(args_box);
-                // The binder already executed an effect (a journaled store or an
-                // unjournaled residual), so a residual re-execution of the call would
-                // run it twice (`SubWalkRewind::nothing_applied`).
-                return Err(DispatchError::OrthodoxSubWalkTraceUnsupported {
-                    pc: op.pc,
-                    symbolic: 0,
-                });
-            }
+        Ok((
+            outcome @ (DispatchOutcome::SubReturn { .. } | DispatchOutcome::SubRaise { .. }),
+            _,
+        )) => {
             // GETFIELDs of this native `Box<Arguments>` were served from
             // the seeded heapcache (`seed_match_signature_argument_fields`);
             // compiled code does not read the box. `argument.py Arguments`
@@ -9858,6 +9799,7 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
                     holders.join("; ")
                 );
                 if binder_can_cut() {
+                    ctx.clear_last_exc_value();
                     binder_rewind.cut(ctx);
                     drop(args_box);
                     return Ok(None);
@@ -9872,27 +9814,35 @@ fn try_walker_descend_match_signature<Sym: WalkSym>(
                 });
             }
             drop(args_box);
-        }
-        Ok((DispatchOutcome::SubRaise { .. }, _)) => {
-            // Residual `*_jit_abi` error builders publish `TypeError(getmsg)`
-            // and the helper SubRaises before `_match_signature` returns
-            // Shape. Same cut as SubReturn !ok: residual CALL_KW lets
-            // `parse_into_scope` format `fnname() ` + getmsg.
-            if binder_can_cut() {
-                consume_published_residual_error_for_cut(ctx);
-                binder_rewind.cut(ctx);
-                return Ok(None);
+            if let DispatchOutcome::SubRaise { exc, .. } = outcome {
+                // `pyjitpl.py finishframe_exception` pops the binder and finds
+                // the `catch_exception` of the FuncRun level: `parse_into_scope`
+                // names the function in an `ArgErr` and raises again.
+                ctx.trace_ctx.try_set_opref_concrete(
+                    func_box,
+                    majit_ir::Value::Ref(majit_ir::GcRef(pyre_object::gc_roots::shadow_stack_get(
+                        pin_code_globals + 2,
+                    ) as usize)),
+                );
+                return match super::residual_call::record_operator_tail_except_residual(
+                    ctx,
+                    op,
+                    crate::operator_continuation::OperatorTail::FuncRun,
+                    func_box,
+                    exc,
+                )? {
+                    super::residual_call::OperatorTailResidual::Raised(raised) => Ok(Some(raised)),
+                    // The helper always raises; `NotRun` leaves the error
+                    // without the function's name, so the trace stops here.
+                    super::residual_call::OperatorTailResidual::Returned(_)
+                    | super::residual_call::OperatorTailResidual::NotRun => {
+                        Err(DispatchError::OrthodoxSubWalkTraceUnsupported {
+                            pc: op.pc,
+                            symbolic: 0,
+                        })
+                    }
+                };
             }
-            drop(args_box);
-            // The binder already executed an effect (a journaled store or an
-            // unjournaled residual), so a residual re-execution of the call would
-            // run it twice (`SubWalkRewind::nothing_applied`). The published error
-            // carries `getmsg` without `parse_into_scope`'s function-name prefix,
-            // so the trace cannot raise it either.
-            return Err(DispatchError::OrthodoxSubWalkTraceUnsupported {
-                pc: op.pc,
-                symbolic: 0,
-            });
         }
         Ok(_) => {
             if binder_can_cut() {
