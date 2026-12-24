@@ -11078,25 +11078,12 @@ fn liveiter_entry_at_lowers_ptr_add_as_interior_ptr() {
     let mut saw_f_valid = false;
     let mut saw_key = false;
     let mut saw_value = false;
-    let mut saw_getitem = false;
     let mut reports = Vec::new();
     for fd in fds {
         let path = fd.item_meta.name_path();
         let graph =
             super::lower_fun_decl(&context, fd).unwrap_or_else(|err| panic!("lower {path}: {err}"));
         let ops: Vec<_> = graph.blocks.iter().flat_map(|b| &b.operations).collect();
-        // `getitem(entries, i)` of the struct ARRAY: the annotator's
-        // `SomeInteriorPtr` (`rtype_getitem` mallocs `{ptr, index}`).
-        let has_interior_getitem = ops.iter().any(|op| match &op.kind {
-            OpKind::ArrayRead {
-                array_type_id: Some(id),
-                ..
-            } => id.contains("Entry"),
-            _ => false,
-        });
-        // A body that only reads fields through the alias leaves the
-        // getitem dead; the one returning `&Entry` keeps it.
-        saw_getitem |= has_interior_getitem;
         assert!(
             !calls_leaf(&graph, "add"),
             "entry_at {path} must not residualize host add, ops={:?}",

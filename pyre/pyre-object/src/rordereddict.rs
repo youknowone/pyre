@@ -1015,20 +1015,6 @@ impl<K, V, S> RDict<K, V, S> {
         unsafe { (*self.entry_ptr().add(slot)).key }
     }
 
-    /// `ll_getitem_nonneg` / `ll_getitem_fast` on `d.entries`.
-    #[inline]
-    fn entry_at(&self, slot: usize) -> &Entry<K, V> {
-        unsafe { &*self.entry_ptr().add(slot) }
-    }
-
-    /// `ll_setitem_fast` on `d.entries`. The barrier runs before the
-    /// reference is handed out; the caller stores immediately.
-    #[inline]
-    fn entry_at_mut(&mut self, slot: usize) -> &mut Entry<K, V> {
-        self.barrier_entries();
-        unsafe { &mut *self.entry_ptr().add(slot) }
-    }
-
     /// `ll_mark_deleted_in_flag`, then `must_clear_key` / `must_clear_value`
     /// (`_ll_dict_del_entry`): `f_valid = False` and the key and value are
     /// reset to [`EntryDummy::dummy`]. Each is an interior-field write, as in
@@ -1104,8 +1090,10 @@ impl<K, V, S> RDict<K, V, S> {
         if !self.entry_valid(slot) {
             return None;
         }
-        let e = self.entry_at(slot);
-        Some((slot, &e.key, &e.value))
+        unsafe {
+            let e = self.entry_ptr().add(slot);
+            Some((slot, &(*e).key, &(*e).value))
+        }
     }
 
     pub fn entry_slots(&self) -> usize {
@@ -1164,8 +1152,12 @@ impl<K, V, S> RDict<K, V, S> {
         if !self.entry_valid(slot) {
             return None;
         }
-        let e = self.entry_at(slot);
-        Some((&e.key, &e.value))
+        // The entry address stays inside this body, as in
+        // [`Self::set_slot_value`].
+        unsafe {
+            let e = self.entry_ptr().add(slot);
+            Some((&(*e).key, &(*e).value))
+        }
     }
 
     /// `entries[i].key` without building the `(key, value)` pair.
@@ -1173,7 +1165,7 @@ impl<K, V, S> RDict<K, V, S> {
         if slot >= self.num_ever_used_items || !self.entry_valid(slot) {
             return None;
         }
-        Some(&self.entry_at(slot).key)
+        Some(unsafe { &(*self.entry_ptr().add(slot)).key })
     }
 
     /// `entries.entry_hash(d, i)` / `ll_hash_from_cache` (`rordereddict.py`).
@@ -1181,7 +1173,7 @@ impl<K, V, S> RDict<K, V, S> {
         if slot >= self.num_ever_used_items || !self.entry_valid(slot) {
             return None;
         }
-        Some(self.entry_at(slot).f_hash)
+        Some(self.hash_at(slot))
     }
 
     #[inline]
@@ -1192,8 +1184,13 @@ impl<K, V, S> RDict<K, V, S> {
         if !self.entry_valid(slot) {
             return None;
         }
-        let e = self.entry_at_mut(slot);
-        Some((&e.key, &mut e.value))
+        // The barrier runs before the reference is handed out; the caller
+        // stores immediately.
+        self.barrier_entries();
+        unsafe {
+            let e = self.entry_ptr().add(slot);
+            Some((&(*e).key, &mut (*e).value))
+        }
     }
 
     /// `ll_get_value`: `d.entries[i].value`. Same shape as [`Self::entry_valid`].
@@ -2161,7 +2158,7 @@ where
         if slot >= self.num_ever_used_items || !self.entry_valid(slot) {
             return None;
         }
-        Some(&self.entry_at(slot).value)
+        Some(unsafe { &(*self.entry_ptr().add(slot)).value })
     }
 
     /// `ll_dict_get`: the found entry's value, `d.entries[index].value`,
@@ -2198,7 +2195,9 @@ where
         if slot >= self.num_ever_used_items || !self.entry_valid(slot) {
             return None;
         }
-        Some(&mut self.entry_at_mut(slot).value)
+        // Same barrier order as [`Self::get_slot_mut`].
+        self.barrier_entries();
+        Some(unsafe { &mut (*self.entry_ptr().add(slot)).value })
     }
 
     /// `ll_dict_contains` (rordereddict.py) — `d.keyhash(key)` then
@@ -3794,8 +3793,8 @@ mod tests {
         d.insert(3, 30);
         assert_eq!(d.remove(&2), Some(20));
         assert!(!d.entry_valid(1));
-        assert_eq!(d.entry_at(1).key, 0);
-        assert_eq!(d.entry_at(1).value, 0);
+        assert_eq!(d.key_at(1), 0);
+        assert_eq!(d.slot_value(1), 0);
         let got: Vec<(u64, u64)> = d.iter().map(|(k, v)| (*k, *v)).collect();
         assert_eq!(got, vec![(1, 10), (3, 30)]);
     }

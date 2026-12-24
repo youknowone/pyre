@@ -207,23 +207,6 @@ pub trait JitPolicy {
             record_look_inside_decline("unlowered-user-drop", graph);
             return false;
         }
-        // The address of an element field that leaves the graph has no
-        // word for the field (`InteriorPtrRepr.lowleveltype`). Refuse the
-        // graph so the compiled body runs as a residual call.
-        if let Some(escape) = crate::codewriter::interior_ptr::escaping_field_address(graph) {
-            record_look_inside_decline("escaping-field-address", graph);
-            if self
-                .state_mut()
-                .escaping_field_address_graphs
-                .insert(graph.name.clone())
-            {
-                eprintln!(
-                    "[escaping-field-address] graph={} field={} use={}",
-                    graph.name, escape.field, escape.used_by
-                );
-            }
-            return false;
-        }
         // A `Drop::drop` body is an ordinary graph. `FinallyBlock.handle`
         // records the finally body as traced ops; the same `_jit_look_inside_`,
         // loop / `_jit_unroll_safe_`, and `dont_look_inside` rules below
@@ -240,6 +223,27 @@ pub trait JitPolicy {
             .notes
             .iter()
             .any(|note| note == crate::decline::ESCAPING_GC_FIELD_ADDRESS);
+        // The address of an element field that leaves the graph has no
+        // word for the field (`InteriorPtrRepr.lowleveltype`), so it counts
+        // as an unsupported variable type: the compiled body runs as a
+        // residual call.
+        let escape = if see_function {
+            crate::codewriter::interior_ptr::escaping_field_address(graph)
+        } else {
+            None
+        };
+        if let Some(escape) = &escape
+            && self
+                .state_mut()
+                .escaping_field_address_graphs
+                .insert(graph.name.clone())
+        {
+            eprintln!(
+                "[escaping-field-address] graph={} field={} use={}",
+                graph.name, escape.field, escape.used_by
+            );
+        }
+
         let res = see_function
             && !field_address_escapes
             && !contains_unsupported_variable_type(
@@ -247,7 +251,8 @@ pub trait JitPolicy {
                 self.state().supports_floats,
                 self.state().supports_longlong,
                 self.state().supports_singlefloats,
-            );
+            )
+            && escape.is_none();
         if res && contains_loop {
             self.state_mut()
                 .unsafe_loopy_graphs
@@ -292,6 +297,8 @@ pub trait JitPolicy {
                 reason
             } else if field_address_escapes {
                 "escaping-gc-field-address"
+            } else if escape.is_some() {
+                "escaping-field-address"
             } else if contains_loop {
                 "loop-without-unroll_safe"
             } else {
@@ -1048,7 +1055,8 @@ mod tests {
     /// `InteriorPtrRepr.lowleveltype`. A store through it names the field in
     /// `setinteriorfield`; a callee that receives the pair cannot name it, so
     /// the graph is refused. The address is followed through `same_as` and a
-    /// link argument.
+    /// link argument. The refusal is part of `res`, so an `access_directly`
+    /// graph aborts on it.
     #[test]
     fn look_inside_graph_declines_a_field_address_passed_to_a_call() {
         use crate::flowspace::model::Variable;
@@ -1123,7 +1131,7 @@ mod tests {
             value,
             raw: None,
         });
-        let passed = store_value(&|ptr, value| OpKind::Call {
+        let mut passed = store_value(&|ptr, value| OpKind::Call {
             target: CallTarget::function_path(["replace"]),
             args: vec![ptr.into(), value.into()],
             result_ty: ValueType::Void,
@@ -1131,6 +1139,15 @@ mod tests {
         let mut policy = DefaultJitPolicy::new();
         assert!(policy.look_inside_graph(&stored));
         assert!(!policy.look_inside_graph(&passed));
+
+        passed.access_directly = true;
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            policy.look_inside_graph(&passed)
+        }));
+        assert!(
+            panicked.is_err(),
+            "an access_directly graph must not turn residual"
+        );
     }
 
     #[test]

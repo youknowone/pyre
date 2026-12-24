@@ -3908,8 +3908,9 @@ fn orig_list_resize_drops_list_write_barrier() {
 /// body calls `majit_gc::gc_write_barrier_from_array` because host C
 /// has no GC transform. Looking inside drops that call; `framework.py`
 /// `transform_generic_set` puts `COND_CALL_GC_WB_ARRAY` on the interior
-/// store. The generic product FunDecl still has a Bound-clause
-/// TraitConst slice, so this fixture is the inlined shape.
+/// store. The generic product FunDecl has a Bound-clause TraitConst
+/// slice, which only a specialised copy resolves, so this fixture is the
+/// inlined shape.
 #[test]
 fn copy_struct_item_drops_gc_write_barrier_from_array() {
     use crate::model::OpKind;
