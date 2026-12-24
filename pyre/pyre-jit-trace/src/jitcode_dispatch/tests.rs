@@ -4361,6 +4361,20 @@ fn walk_with_entry_facts_self_trampoline_uses_fact_free_summary() {
 }
 
 #[test]
+fn raw_malloc_undone_by_free_excludes_memory_pressure() {
+    use super::residual_call::is_raw_malloc_undone_by_free_path as undone;
+    assert!(undone("majit_rlib::rffi::ll_raw_malloc_fixedsize"));
+    assert!(undone("majit_rlib::rffi::ll_raw_malloc_varsize_zero"));
+    assert!(!undone(
+        "majit_rlib::rffi::ll_raw_malloc_fixedsize_add_memory_pressure"
+    ));
+    assert!(!undone(
+        "majit_rlib::rffi::ll_raw_malloc_fixedsize_zero_add_memory_pressure_no_track_allocation"
+    ));
+    assert!(!undone("majit_rlib::rffi::ll_raw_free"));
+}
+
+#[test]
 fn fresh_object_only_residual_paths_match_the_named_leaves() {
     let _test_gil = crate::TestGilGuard::acquire();
     use super::residual_call::is_fresh_object_only_residual_path;

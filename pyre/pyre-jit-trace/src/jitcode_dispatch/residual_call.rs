@@ -5629,15 +5629,19 @@ pub(crate) fn is_fresh_object_only_residual_path(path: &str) -> bool {
 static FRESH_OBJECT_ONLY_RESIDUAL_FNADDRS: std::sync::LazyLock<std::collections::HashSet<i64>> =
     std::sync::LazyLock::new(|| fnaddr_set(is_fresh_object_only_residual_path));
 
+/// Raw allocators whose matching `raw_free` undoes the whole call. The
+/// `add_memory_pressure` variants also notify the GC, which a free does not
+/// take back.
+pub(crate) fn is_raw_malloc_undone_by_free_path(path: &str) -> bool {
+    let leaf = residual_fnaddr_leaf(path);
+    (leaf.starts_with("raw_malloc_varsize")
+        || leaf.starts_with("ll_raw_malloc_varsize")
+        || leaf.starts_with("ll_raw_malloc_fixedsize"))
+        && !leaf.contains("add_memory_pressure")
+}
+
 static RAW_MALLOC_FNADDRS: std::sync::LazyLock<std::collections::HashSet<i64>> =
-    std::sync::LazyLock::new(|| {
-        fnaddr_set(|path| {
-            let leaf = residual_fnaddr_leaf(path);
-            leaf.starts_with("raw_malloc_varsize")
-                || leaf.starts_with("ll_raw_malloc_varsize")
-                || leaf.starts_with("ll_raw_malloc_fixedsize")
-        })
-    });
+    std::sync::LazyLock::new(|| fnaddr_set(is_raw_malloc_undone_by_free_path));
 
 static RAW_FREE_FNADDRS: std::sync::LazyLock<std::collections::HashSet<i64>> =
     std::sync::LazyLock::new(|| {
