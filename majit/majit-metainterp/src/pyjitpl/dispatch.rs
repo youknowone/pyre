@@ -4236,7 +4236,7 @@ where
     /// `program` green from the ref bank, an int `pc` green from the int
     /// bank), so the concrete green value hashes against
     /// `green_args_spec`.  `green_pc` (the concrete of the first int
-    /// green, or 0) keys the per-depth `recursive_depth` count. It is a
+    /// green, or 0) labels the `inline_frames` entry. It is a
     /// portal argument (`warmspot.py` portal args = greens + reds), not a
     /// jitcode offset: `MIFrame.setup_call` sets `self.pc = 0`.
     ///
@@ -4317,7 +4317,19 @@ where
             .map(|&src| self.read_int_reg(ctx, src).1 as usize)
             .unwrap_or(0);
 
-        let recursive_depth = ctx.recursive_depth((jd_index, green_pc));
+        // `greenkey` of `perform_call(portal_code, allboxes,
+        // greenkey=greenboxes)`; `boxes3` concatenates I then R then F.
+        let mut types = Vec::with_capacity(green_values.len());
+        types.extend(std::iter::repeat_n(GreenType::Int, greens_i.len()));
+        types.extend(std::iter::repeat_n(GreenType::Ref, greens_r.len()));
+        types.extend(std::iter::repeat_n(GreenType::Float, greens_f.len()));
+        let greenkey = GreenKey::with_types(green_values.clone(), types);
+        let recursive_depth = runtime
+            .portal_jitcode(jd_index)
+            .or_else(|| ctx.metainterp_sd.mainjitcode_of(jd_index))
+            .map_or(0, |portal_code| {
+                self.count_portal_frames(&portal_code, &greenkey)
+            });
         let inline_depth = ctx.inline_depth();
         let decision = runtime.recursive_inline_decision(
             jd_index,
@@ -4411,16 +4423,10 @@ where
             None => None,
         };
         if let Some(portal) = portal {
-            // pyjitpl.py `_opimpl_recursive_call` `boxes3` concatenates I then
-            // R then F; `newframe(jitcode, greenkey)` → `f.setup(jitcode,
+            // pyjitpl.py `newframe(jitcode, greenkey)` → `f.setup(jitcode,
             // greenkey)` uses that one `greenkey` for unique_id and
             // `portal_trace_positions`.
-            let mut types = Vec::with_capacity(greens_i.len() + greens_r.len() + greens_f.len());
-            types.extend(std::iter::repeat_n(GreenType::Int, greens_i.len()));
-            types.extend(std::iter::repeat_n(GreenType::Ref, greens_r.len()));
-            types.extend(std::iter::repeat_n(GreenType::Float, greens_f.len()));
-            let typed = GreenKey::with_types(green_values.clone(), types);
-            let greenkey: crate::pyjitpl::PortalGreenKey = (typed.get_uhash(), typed);
+            let greenkey: crate::pyjitpl::PortalGreenKey = (greenkey.get_uhash(), greenkey);
             let mut portal_frame =
                 self.frames
                     .take_frame(portal, 0, Some(greenkey.clone()), Some(ctx));
@@ -5282,6 +5288,23 @@ where
         }
         self.frames.push(sub_frame);
         TraceAction::Continue
+    }
+
+    /// The `count` loop of `pyjitpl.py _opimpl_recursive_call`: how many
+    /// frames of `framestack` run `portal_code` under the same greens, each
+    /// compared with `Const.same_constant`. A frame without a greenkey (the
+    /// trace's root, or a rebuilt one) is skipped.
+    fn count_portal_frames(&self, portal_code: &Arc<JitCode>, greenkey: &GreenKey) -> usize {
+        self.frames
+            .frames
+            .iter()
+            .filter(|f| Arc::ptr_eq(&f.jitcode, portal_code))
+            .filter(|f| {
+                f.greenkey
+                    .as_ref()
+                    .is_some_and(|(_, gk)| gk.same_constant(greenkey))
+            })
+            .count()
     }
 
     /// The register the suspended caller's instruction names for its result,
@@ -9734,6 +9757,91 @@ mod tests {
         let red = portal_frame.int_regs[1].expect("red arg seated at i1");
         assert_eq!(ctx.box_bits(green), Some(99));
         assert_eq!(ctx.box_bits(red), Some(42));
+    }
+
+    /// pyjitpl.py `_opimpl_recursive_call` compares every green with
+    /// `same_constant`, so a portal frame entered with the same first green
+    /// and a different second one is another function.
+    #[test]
+    fn recursive_call_counts_only_portal_frames_with_the_same_greens() {
+        struct CountingRuntime {
+            portal: Arc<JitCode>,
+            counts: std::cell::RefCell<Vec<usize>>,
+        }
+        impl JitCodeRuntime for CountingRuntime {
+            fn label_at(&self, _pc: usize) -> usize {
+                0
+            }
+            fn recursive_inline_decision(
+                &self,
+                _jd_index: usize,
+                _green_values: &[i64],
+                inline_depth: usize,
+                recursive_depth: usize,
+            ) -> crate::pyjitpl::InlineDecision {
+                self.counts.borrow_mut().push(recursive_depth);
+                if inline_depth < 2 {
+                    crate::pyjitpl::InlineDecision::Inline
+                } else {
+                    crate::pyjitpl::InlineDecision::ResidualCall
+                }
+            }
+            fn portal_jitcode(&self, _jd_index: usize) -> Option<Arc<JitCode>> {
+                Some(self.portal.clone())
+            }
+        }
+
+        let _test_gil = crate::test_gil();
+        // Every portal frame recurses with greens (i0, 7).
+        let mut portal_builder = JitCodeBuilder::new();
+        portal_builder.load_const_i_value(2, 7);
+        portal_builder.recursive_call_int(0, 3, &[(JitArgKind::Int, 0), (JitArgKind::Int, 2)], &[]);
+        portal_builder.int_return(3);
+        let runtime = CountingRuntime {
+            portal: Arc::new(portal_builder.finish()),
+            counts: Default::default(),
+        };
+        // The outer call enters with greens (0, 5).
+        let mut caller_builder = JitCodeBuilder::new();
+        caller_builder.load_const_i_value(0, 0);
+        caller_builder.load_const_i_value(1, 5);
+        caller_builder.recursive_call_int(0, 2, &[(JitArgKind::Int, 0), (JitArgKind::Int, 1)], &[]);
+        caller_builder.int_return(2);
+        let caller = caller_builder.finish();
+
+        let mut ctx = TraceCtx::for_test(0);
+        let action =
+            trace_jitcode_with_args_and_runtime(&mut ctx, &mut DummySym, &caller, 0, &runtime, &[]);
+        assert!(matches!(action, TraceAction::Abort), "got {action:?}");
+        // (0, 5); (0, 7) under a (0, 5) frame; (0, 7) under (0, 5) and (0, 7).
+        assert_eq!(*runtime.counts.borrow(), [0, 0, 1]);
+
+        // `ConstFloat.same_constant` compares the bits: a NaN matches itself,
+        // 0.0 does not match -0.0.
+        for (outer, inner, counts) in [(f64::NAN, f64::NAN, [0, 1, 2]), (0.0, -0.0, [0, 0, 1])] {
+            let float_call = |value: f64| {
+                let mut builder = JitCodeBuilder::new();
+                builder.load_const_f_value(0, value.to_bits() as i64);
+                builder.recursive_call_int(0, 0, &[(JitArgKind::Float, 0)], &[]);
+                builder.int_return(0);
+                builder.finish()
+            };
+            let runtime = CountingRuntime {
+                portal: Arc::new(float_call(inner)),
+                counts: Default::default(),
+            };
+            let mut ctx = TraceCtx::for_test(0);
+            let action = trace_jitcode_with_args_and_runtime(
+                &mut ctx,
+                &mut DummySym,
+                &float_call(outer),
+                0,
+                &runtime,
+                &[],
+            );
+            assert!(matches!(action, TraceAction::Abort), "got {action:?}");
+            assert_eq!(*runtime.counts.borrow(), counts, "{outer} {inner}");
+        }
     }
 
     /// [`RecursivePortalRuntime`] without a portal jitcode: the inline
