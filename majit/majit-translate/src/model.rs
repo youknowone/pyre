@@ -4362,7 +4362,6 @@ enum ResolvedSwitch {
     Bool(bool),
     Int(i64),
     UInt(u64),
-    UnaryBool(crate::flowspace::model::Variable),
 }
 
 impl ResolvedSwitch {
@@ -4376,13 +4375,12 @@ impl ResolvedSwitch {
     }
 
     /// `bool` of the constant, as `fold_op_list` (`constfold.py`) evaluates
-    /// the operation. `None` for a value not known yet.
-    fn truth(&self) -> Option<bool> {
+    /// the operation.
+    fn truth(&self) -> bool {
         match self {
-            Self::Bool(flag) => Some(*flag),
-            Self::Int(n) => Some(*n != 0),
-            Self::UInt(n) => Some(*n != 0),
-            Self::UnaryBool(_) => None,
+            Self::Bool(flag) => *flag,
+            Self::Int(n) => *n != 0,
+            Self::UInt(n) => *n != 0,
         }
     }
 }
@@ -4393,30 +4391,35 @@ impl ResolvedSwitch {
 /// single predecessor dominates the block, so a `LinkArg::Value` whose
 /// backing Variable is defined in the predecessor propagates soundly.
 /// `LinkArg::Const` is accepted too: `constant_fold_graph` replaces
-/// link args by `Constant` (`constfold.py`).
-fn resolve_switch_def(
+/// link args by `Constant` (`constfold.py`).  A `bool` operation is
+/// evaluated on its operand from the block that holds it, as
+/// `fold_op_list` does.
+fn resolve_switch_constant(
     graph: &FunctionGraph,
     preds: &std::collections::HashMap<BlockId, Vec<BlockId>>,
     mut block: BlockId,
     mut v: crate::flowspace::model::Variable,
 ) -> Option<ResolvedSwitch> {
     let mut seen: std::collections::HashSet<BlockId> = std::collections::HashSet::new();
-    loop {
+    let mut through_bool = false;
+    let known = loop {
         let b = &graph.blocks[block.0];
         if let Some(op) = b
             .operations
             .iter()
             .find(|op| op.result.as_ref() == Some(&v))
         {
-            return match &op.kind {
-                OpKind::ConstBool(flag) => Some(ResolvedSwitch::Bool(*flag)),
-                OpKind::ConstInt(n) => Some(ResolvedSwitch::Int(*n)),
-                OpKind::ConstUInt(n) => Some(ResolvedSwitch::UInt(*n)),
+            match &op.kind {
+                OpKind::ConstBool(flag) => break ResolvedSwitch::Bool(*flag),
+                OpKind::ConstInt(n) => break ResolvedSwitch::Int(*n),
+                OpKind::ConstUInt(n) => break ResolvedSwitch::UInt(*n),
                 OpKind::UnaryOp { op, operand, .. } if op == "bool" => {
-                    Some(ResolvedSwitch::UnaryBool(operand.clone()))
+                    through_bool = true;
+                    v = operand.clone();
+                    continue;
                 }
-                _ => None,
-            };
+                _ => return None,
+            }
         }
         // `v` is not defined by an op here; if it is an inputarg and the
         // block has exactly one predecessor, hop to the link arg feeding
@@ -4435,28 +4438,14 @@ fn resolve_switch_def(
                 v = pv.clone();
                 block = *pred;
             }
-            LinkArg::Const(c) => {
-                return ResolvedSwitch::from_const(&c.value);
-            }
+            LinkArg::Const(c) => break ResolvedSwitch::from_const(&c.value)?,
         }
-    }
-}
-
-/// [`resolve_switch_def`] seen through the `bool` hop
-/// [`FunctionGraph::set_branch`] appends.
-fn resolve_switch_constant(
-    graph: &FunctionGraph,
-    preds: &std::collections::HashMap<BlockId, Vec<BlockId>>,
-    block: BlockId,
-    v: crate::flowspace::model::Variable,
-) -> Option<ResolvedSwitch> {
-    match resolve_switch_def(graph, preds, block, v)? {
-        ResolvedSwitch::UnaryBool(operand) => {
-            let truth = resolve_switch_def(graph, preds, block, operand)?.truth()?;
-            Some(ResolvedSwitch::Bool(truth))
-        }
-        known => Some(known),
-    }
+    };
+    Some(if through_bool {
+        ResolvedSwitch::Bool(known.truth())
+    } else {
+        known
+    })
 }
 
 /// The exit a switch on `known` takes, if any arm does.
@@ -4473,7 +4462,6 @@ fn exit_for_switch_constant(
         ResolvedSwitch::Bool(b) => (Some(b), Some(i64::from(b))),
         ResolvedSwitch::Int(n) => ((n == 0 || n == 1).then_some(n != 0), Some(n)),
         ResolvedSwitch::UInt(n) => ((n == 0 || n == 1).then_some(n != 0), Some(n as i64)),
-        ResolvedSwitch::UnaryBool(_) => return None,
     };
     let block = &graph.blocks[block_idx];
     let matches_case = |link: &Link| match &link.exitcase {
@@ -4621,7 +4609,7 @@ fn known_exitswitch_hop(
     // and its result is a constant from here on.
     let (known, folded) = match truth {
         Some(result) => {
-            let flag = known.truth()?;
+            let flag = known.truth();
             let mut constant = crate::flowspace::model::Constant::new(ConstValue::Bool(flag));
             constant.concretetype = result.concretetype();
             (ResolvedSwitch::Bool(flag), Some((result, constant)))
@@ -15372,6 +15360,63 @@ mod tests {
             assert_eq!(fold_constant_exitswitch(&mut graph), 1);
             assert_eq!(graph.block(b).exits[0].target, live);
         }
+    }
+
+    /// `fold_op_list` evaluates `bool` where its operand is defined; the
+    /// constant then crosses the link into the switch block.
+    #[test]
+    fn a_bool_defined_in_a_predecessor_decides_the_switch() {
+        let mut graph = FunctionGraph::new("bool_above");
+        let entry = graph.startblock;
+        let two = graph.push_op_var(entry, OpKind::ConstInt(2), true).unwrap();
+        let flag = graph
+            .push_op_var(
+                entry,
+                OpKind::UnaryOp {
+                    op: "bool".into(),
+                    operand: two,
+                    result_ty: ValueType::Bool,
+                },
+                true,
+            )
+            .unwrap();
+        let (b, b_args) = graph.create_block_with_arg_vars(1);
+        let dead = graph.create_block();
+        let live = graph.create_block();
+        graph.block_mut(graph.returnblock).inputargs.clear();
+        graph.set_goto(entry, b, vec![flag]);
+        graph.set_branch(b, b_args[0].clone(), live, vec![], dead, vec![]);
+        graph.set_goto(live, graph.returnblock, vec![]);
+        graph.set_goto(dead, graph.returnblock, vec![]);
+        assert_eq!(fold_constant_exitswitch(&mut graph), 1);
+        assert_eq!(graph.block(b).exits[0].target, live);
+    }
+
+    /// A ring that feeds a `bool` back into its own operand has no constant.
+    #[test]
+    fn a_bool_fed_by_its_own_ring_stays_unresolved() {
+        let mut graph = FunctionGraph::new("bool_ring");
+        let (ring, args) = graph.create_block_with_arg_vars(1);
+        let out = graph.create_block();
+        graph.block_mut(graph.returnblock).inputargs.clear();
+        let entry = graph.startblock;
+        graph.set_goto(entry, graph.returnblock, vec![]);
+        graph.set_branch(
+            ring,
+            args[0].clone(),
+            out,
+            vec![],
+            ring,
+            vec![args[0].clone()],
+        );
+        let truth = graph.block(ring).operations[0].result.clone().unwrap();
+        for exit in &mut graph.block_mut(ring).exits {
+            if exit.target == ring {
+                exit.args = vec![LinkArg::Value(truth.clone())];
+            }
+        }
+        graph.set_goto(out, graph.returnblock, vec![]);
+        assert_eq!(fold_constant_exitswitch(&mut graph), 0);
     }
 
     /// The `bool` a join computes is a definition like its inputargs: a block
