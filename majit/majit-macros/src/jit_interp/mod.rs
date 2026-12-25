@@ -2440,16 +2440,9 @@ fn generate_merge_wrapper(config: &JitInterpConfig, func: &ItemFn) -> TokenStrea
                     )
                     .expect("merge_point invariant: tracing must be Some");
                 __sym.trace_started = true;
-                // pyjitpl.py blackhole_if_trace_too_long — check
-                // AFTER executing the step (RPython _interpret loop order).
-                let __too_long = __meta
-                    .trace_ctx()
-                    .map(|__ctx| __ctx.is_too_long())
-                    .unwrap_or(false);
-                if __too_long {
-                    majit_metainterp::debug::log_one("jit-abort", "trace too long, aborting");
-                    return majit_metainterp::TraceAction::Abort;
-                }
+                // `_interpret` runs `blackhole_if_trace_too_long` after each
+                // step inside the walk. A step that ended the trace raised
+                // past that check, so the result is not checked again here.
                 __result
             });
             // Single-pass tracing: surface the walk-final (pc, reds, green

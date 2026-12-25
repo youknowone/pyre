@@ -8170,7 +8170,7 @@ impl<M: Clone> MetaInterp<M> {
         green_args: &[(crate::jitcode::JitArgKind, i64)],
         red_args: &[(crate::jitcode::JitArgKind, OpRef, i64)],
     ) -> Option<crate::TraceAction> {
-        self.with_trace_ctx_and_framestack(
+        let action = self.with_trace_ctx_and_framestack(
             |ctx, frames, target, decision, exec_i, exec_r, exec_f, exec_v| {
                 let runtime = ClosureRuntimeWithResolver::new(
                     |_pc| 0,
@@ -8185,7 +8185,30 @@ impl<M: Clone> MetaInterp<M> {
                     ctx, frames, sym, jitcode, header_pc, &runtime, green_args, red_args,
                 )
             },
-        )
+        )?;
+        Some(self.raise_if_trace_too_long(action))
+    }
+
+    /// pyjitpl.py `_interpret`:
+    ///
+    /// ```text
+    /// self.framestack[-1].run_one_step()
+    /// self.blackhole_if_trace_too_long()
+    /// ```
+    ///
+    /// `run_to_end` stops after the overflowing step with `Abort`.
+    /// `blackhole_if_trace_too_long` is the raise
+    /// `SwitchToBlackhole(ABORT_TOO_LONG)` (`prepare_trace_segmenting` /
+    /// `disable_noninlinable_function`), which `_compile_and_run_once` and
+    /// `handle_guard_failure` catch.
+    fn raise_if_trace_too_long(&mut self, action: crate::TraceAction) -> crate::TraceAction {
+        if matches!(action, crate::TraceAction::Abort)
+            && self.blackhole_if_trace_too_long().is_some()
+        {
+            crate::TraceAction::SwitchToBlackhole(SwitchToBlackhole::too_long())
+        } else {
+            action
+        }
     }
 
     /// Split the borrows of `MetaInterp`'s history, frame stack and warmstate.
@@ -8499,24 +8522,7 @@ impl<M: Clone> MetaInterp<M> {
         // consult other cells.
         self.last_exc_value.set(last_exc_value);
         self.class_of_last_exc_is_const = last_exc_class_is_const;
-        // pyjitpl.py `_interpret`:
-        //
-        //     self.framestack[-1].run_one_step()
-        //     self.blackhole_if_trace_too_long()
-        //
-        // `run_to_end` stops after the overflowing step with `Abort`.
-        // `blackhole_if_trace_too_long` is the raise
-        // `SwitchToBlackhole(ABORT_TOO_LONG)` (`prepare_trace_segmenting` /
-        // `disable_noninlinable_function`). `_compile_and_run_once` then
-        // `except SwitchToBlackhole`.
-        let action = if matches!(action, crate::TraceAction::Abort) {
-            match self.blackhole_if_trace_too_long() {
-                Some(_) => crate::TraceAction::SwitchToBlackhole(SwitchToBlackhole::too_long()),
-                None => action,
-            }
-        } else {
-            action
-        };
+        let action = self.raise_if_trace_too_long(action);
         // pyjitpl.py `_compile_and_run_once` `except SwitchToBlackhole`:
         // `run_blackhole_interp_to_cancel_tracing` reads `self.framestack`.
         // Stamp `MIFrame.pc` so `copy_data_from_miframe` resumes where the
@@ -13253,6 +13259,9 @@ impl<M: Clone> MetaInterp<M> {
     pub fn abort_trace(&mut self, permanent: bool) {
         self.stage_interpret_abort_blackhole();
         self.abort_trace_live(permanent);
+        // `MetaInterp.framestack` dies with the attempt. The blackhole took the
+        // frames above or before this call, or they have no continuation.
+        self.framestack.get_mut().frames.clear();
         // A compile step that already decided to give the trace up staged its
         // `Counters.ABORT_*` reason; this is the catch that turns it into the
         // one accounting event, as `aborted_tracing(stb.reason)` does for the
@@ -28694,6 +28703,72 @@ mod metainterp_static_data_tests {
             cell.flags.get().contains(JcFlags::JC_DONT_TRACE_HERE),
             "dont_trace_here on the overflowing loop key"
         );
+    }
+
+    /// `_interpret` runs `blackhole_if_trace_too_long` after every step, for a
+    /// walk that starts at a merge point as well. An aborted attempt leaves no
+    /// frame behind on the metainterpreter.
+    #[test]
+    fn merge_point_walk_too_long_raises_switch_to_blackhole() {
+        let _test_gil = crate::test_gil();
+        use crate::jitcode::{JitArgKind, JitCodeBuilder};
+
+        let mut portal = JitCodeBuilder::new();
+        portal.jit_merge_point(0, &[], &[], &[], &[0, 1], &[], &[]);
+        portal.record_binop_i(0, OpCode::IntAdd, 0, 1);
+        portal.record_binop_i(0, OpCode::IntAdd, 0, 1);
+        portal.int_return(0);
+        let portal = portal.finish();
+        portal.set_index(0);
+        portal.set_jitdriver_sd(0);
+
+        let mut meta = MetaInterp::<()>::new(0);
+        meta.finish_setup_descrs_for_jitdrivers();
+        let key = gk(0);
+        let pin = crate::warmstate::GreenRefPin::pin_slices(&key.values, &key.types);
+        let action = meta.force_start_tracing(
+            key.get_uhash(),
+            pin.save(),
+            0,
+            Some((&key.values, &key.types)),
+            None,
+            &[Value::Int(40), Value::Int(2)],
+        );
+        assert!(matches!(action, crate::BackEdgeAction::StartedTracing));
+        meta.trace_ctx().unwrap().set_trace_limit(0);
+
+        struct NoopSym;
+        impl crate::JitCodeSym for NoopSym {
+            fn total_slots(&self) -> usize {
+                0
+            }
+            fn loop_header_pc(&self) -> usize {
+                0
+            }
+        }
+        let reds = [
+            (JitArgKind::Int, OpRef::input_arg_int(0), 40),
+            (JitArgKind::Int, OpRef::input_arg_int(1), 2),
+        ];
+        let action = meta.trace_from_merge_point(&mut NoopSym, &portal, 0, &[], &reds);
+        assert!(
+            matches!(
+                action,
+                Some(crate::TraceAction::SwitchToBlackhole(stb))
+                    if stb.reason == counters::ABORT_TOO_LONG && !stb.raising_exception
+            ),
+            "got {action:?}"
+        );
+        assert!(
+            meta.warm_state_for_driver(0)
+                .should_force_finish_tracing(key.get_uhash()),
+            "prepare_trace_segmenting marks JC_FORCE_FINISH on the loop cell"
+        );
+
+        assert!(meta.adopt_aborted_framestack());
+        assert_eq!(meta.framestack.get_mut().len(), 1);
+        meta.abort_trace(false);
+        assert!(meta.framestack.get_mut().is_empty());
     }
 
     #[test]
