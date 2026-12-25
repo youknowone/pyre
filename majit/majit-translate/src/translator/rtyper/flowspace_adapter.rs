@@ -4833,6 +4833,33 @@ pub fn translate_op(
             let result = resolve_result_hlvalue(op, value_map)?;
             Ok(vec![FlowspaceOp::new("len", vec![base_hl], result)])
         }
+        // The buffer or capacity of a Vec that a struct, tuple or variant
+        // holds: read that Vec as any other field, then the word off it
+        // (`rlist.py` `ll_items` is `l.items`).
+        OpKind::FieldRead { field, .. } if field_is_held_vec_header_word(field) => {
+            let mut read_vec = op.clone();
+            let OpKind::FieldRead { field: whole, .. } = &mut read_vec.kind else {
+                unreachable!("matched a FieldRead")
+            };
+            whole.vec_part = None;
+            let mut ops = translate_op(&read_vec, value_map, call_registry)?;
+            let last = ops
+                .last_mut()
+                .ok_or_else(|| TyperError::message("field read of a Vec has no operation"))?;
+            let vec = Hlvalue::Variable(Variable::new());
+            let result = std::mem::replace(&mut last.result, vec.clone());
+            ops.push(FlowspaceOp::new(
+                "getattr",
+                vec![
+                    vec,
+                    Hlvalue::Constant(Constant::new(ConstValue::byte_str(field_read_attr_name(
+                        field,
+                    )))),
+                ],
+                result,
+            ));
+            Ok(ops)
+        }
         OpKind::FieldRead {
             base, field, ty, ..
         } => {
@@ -8323,13 +8350,22 @@ fn shaped_tuple_item_index(field: &crate::model::FieldDescriptor) -> Option<i64>
         .and_then(|n| n.parse::<i64>().ok())
 }
 
-/// `rlist.py` `ll_items`: the semantic buffer part of a Vec header is
-/// the `ptr` field `rust_vec_lltype` declares.
+/// `rlist.py` `ll_items`: the buffer and capacity parts of a Vec header are
+/// the `ptr` and `cap` fields `rust_vec_lltype` declares.
 fn field_read_attr_name(field: &crate::model::FieldDescriptor) -> &str {
     match field.vec_part {
         Some(crate::model::VecFieldPart::Buf) => "ptr",
+        Some(crate::model::VecFieldPart::Cap) => "cap",
         _ => field.name.as_str(),
     }
+}
+
+/// A `ptr` / `cap` word whose base is the owner of the Vec, not the Vec.
+fn field_is_held_vec_header_word(field: &crate::model::FieldDescriptor) -> bool {
+    matches!(
+        field.vec_part,
+        Some(crate::model::VecFieldPart::Buf | crate::model::VecFieldPart::Cap)
+    ) && field.owner_root.as_deref() != Some("alloc::vec::Vec")
 }
 
 /// Select one field of `base_hl`: `getitem(t, N)` for a shaped-tuple
@@ -19932,6 +19968,62 @@ mod tests {
         assert_eq!(getattr_attr_bytes(&translated[0]), Some(b"ptr".as_slice()));
     }
 
+    /// `rlist.py` `ll_items` is `l.items`: a header word of a Vec held in a
+    /// struct field or a tuple item is read off that Vec, not off its parent.
+    #[test]
+    fn translate_op_inline_vec_header_word_selects_the_vec_first() {
+        use crate::model::{FieldDescriptor, VecFieldPart};
+
+        for (part, word) in [
+            (VecFieldPart::Buf, b"ptr".as_slice()),
+            (VecFieldPart::Cap, b"cap"),
+        ] {
+            for (field, select, selector) in [
+                (
+                    FieldDescriptor::new("storage", Some("Object".into())).with_inline_vec(true),
+                    "getattr",
+                    ConstValue::byte_str("storage"),
+                ),
+                (
+                    FieldDescriptor::new("__pos_1", Some("Tuple<i64,Vec<*mut PyObject>>".into())),
+                    "getitem",
+                    ConstValue::Int(1),
+                ),
+            ] {
+                let mut value_map: HashMap<Variable, Hlvalue> = HashMap::new();
+                let parent = Hlvalue::Variable(Variable::new());
+                let result = Hlvalue::Variable(Variable::new());
+                let mut graph = LegacyGraph::new("translate_op_inline_vec_buf_fixture");
+                let vars = mint_vars(&mut graph, 3);
+                value_map.insert(vars[1].clone(), parent.clone());
+                value_map.insert(vars[2].clone(), result.clone());
+                let op = SpaceOperation {
+                    result: Some(vars[2].clone()),
+                    kind: OpKind::FieldRead {
+                        base: vars[1].clone(),
+                        field: field.with_vec_part(part),
+                        ty: ValueType::Int,
+                        pure: false,
+                    },
+                };
+                let translated = translate_op(&op, &value_map, &empty_call_registry())
+                    .expect("inline Vec header word read must lower");
+                let [vec, read] = translated.as_slice() else {
+                    panic!("select the Vec, then its word: {translated:?}");
+                };
+                assert_eq!(vec.opname, select);
+                assert_eq!(vec.args[0], parent);
+                let Hlvalue::Constant(ref key) = vec.args[1] else {
+                    panic!("constant selector");
+                };
+                assert_eq!(key.value, selector);
+                assert_eq!(getattr_attr_bytes(read), Some(word));
+                assert_eq!(read.args[0], vec.result);
+                assert_eq!(read.result, result);
+            }
+        }
+    }
+
     #[test]
     fn translate_op_enum_payload_field_narrows_before_getattr() {
         let owner = "core::option::Option<i64>::Some";
@@ -21524,7 +21616,11 @@ mod tests {
                 "parent field",
                 from_parent,
                 &[Cap, Buf, Len],
-                &["getattr", "getattr", "getattr", "len", "getattr", "setattr"],
+                // The Vec, then one word of it: `cap`, `ptr`, `len`.
+                &[
+                    "getattr", "getattr", "getattr", "getattr", "getattr", "len", "getattr",
+                    "setattr",
+                ],
             ),
             ("lone cap", lone_cap, &[Cap], &["setattr"]),
         ] {
@@ -21586,7 +21682,13 @@ mod tests {
             match name {
                 "local Vec" => assert_eq!(value, &startblock.inputargs[1], "{name}"),
                 "parent field" => {
-                    let getattr = &ops[4];
+                    for (read, attr) in
+                        ops.iter()
+                            .zip([b"items", b"cap".as_slice(), b"items", b"ptr"])
+                    {
+                        assert_eq!(getattr_attr_bytes(read), Some(attr));
+                    }
+                    let getattr = &ops[6];
                     assert_eq!(getattr_attr_bytes(getattr), Some(b"items".as_slice()));
                     assert_eq!(value, &getattr.result, "{name}");
                 }
