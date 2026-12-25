@@ -76855,6 +76855,24 @@ fn class_dict_strategy_ref_has_no_process_wide_oncelock() {
         spec_fns.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(),
         skipped.borrow()
     );
+    // The `&self` of `Arc::deref` / `Arc::inner` is the raw pointer to the
+    // refcount header (`history.py` `getkind`: `'int'`).
+    for leaf in ["deref", "inner"] {
+        let func = spec_fns
+            .iter()
+            .find(|func| crate::front::clause_spec::unspecialized_leaf(&func.name) == leaf)
+            .unwrap_or_else(|| panic!("no specialized Arc::{leaf}"));
+        let graph = func.graph();
+        let input = &graph.block(graph.startblock).operations[0].kind;
+        assert!(
+            matches!(
+                input,
+                OpKind::Input { ty: ValueType::Int, class_root: Some(root), .. }
+                    if crate::front::mir::is_refcount_header_instantiation(root)
+            ),
+            "Arc::{leaf}: {input:?}"
+        );
+    }
     for func in &spec_fns {
         let path = if !func.harvest_segments.is_empty() {
             func.harvest_segments.join("::")
