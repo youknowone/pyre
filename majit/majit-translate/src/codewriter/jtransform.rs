@@ -33015,6 +33015,65 @@ mod tests {
         );
     }
 
+    /// `op.result.concretetype` belongs to the Variable, so a rust-heap
+    /// `String` returned by an inlined call is still that header at a
+    /// `str` one link away, where `Call` has already become `InlineCall`.
+    #[test]
+    fn transform_graph_str_of_inlined_string_call_across_a_link_copies_into_str() {
+        let mut graph = FunctionGraph::new("string_call_then_str");
+        let string_ty = ValueType::Ref(Some("string::String".into()));
+        let target = CallTarget::function_path(["returns_string"]);
+        let dest = graph
+            .push_op_var(
+                graph.startblock,
+                OpKind::Call {
+                    target: target.clone(),
+                    args: crate::model::call_args(Vec::<crate::flowspace::model::Variable>::new()),
+                    result_ty: string_ty.clone(),
+                },
+                true,
+            )
+            .unwrap();
+        FunctionGraph::set_concretetype_of_inline(&dest, ConcreteType::GcRef);
+        let (str_block, inputs) = graph.create_block_with_arg_vars(1);
+        FunctionGraph::set_concretetype_of_inline(&inputs[0], ConcreteType::GcRef);
+        let result_var = graph
+            .push_op_var(
+                str_block,
+                OpKind::UnaryOp {
+                    op: "str".into(),
+                    operand: inputs[0].clone(),
+                    result_ty: ValueType::Str,
+                },
+                true,
+            )
+            .unwrap();
+        FunctionGraph::set_concretetype_of_inline(&result_var, ConcreteType::GcRef);
+        graph.set_goto(graph.startblock, str_block, vec![dest.clone()]);
+        graph.set_return(str_block, Some(result_var));
+
+        let op = graph.block(graph.startblock).operations[0].clone();
+        let config = GraphTransformConfig::default();
+        let mut transformer = Transformer::new(&config);
+        let RewriteResult::Replace(ops) = transformer.handle_regular_call(
+            &op,
+            &target,
+            &[],
+            &string_ty,
+            "string_call_then_str",
+            &mut graph,
+        ) else {
+            panic!("a regular call is replaced by inline_call");
+        };
+        assert!(matches!(ops[0].kind, OpKind::InlineCall { .. }));
+        let start = graph.startblock;
+        graph.block_mut(start).operations = ops;
+        assert!(
+            crate::front::mir::interpolant_is_rust_heap_string(&graph, &inputs[0]),
+            "the inlined call's String reaches str through the link"
+        );
+    }
+
     /// `format_args` Tuple<String> FieldRead intern is often `Ref(None)`
     /// (`lookup_fields` strips the shape). The item is still rust-heap
     /// `String` (`rtuple.py` `TupleRepr`); leftover `str` copies into STR.
