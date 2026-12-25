@@ -9379,6 +9379,7 @@ mod tests {
         Block, BlockId, FunctionGraph as LegacyGraph, OpKind, PrebuiltConst, PrebuiltGlobalKey,
         SpaceOperation, ValueType,
     };
+    use crate::test_support::mir_json;
     use crate::translator::rtyper::call_registry::CallRegistry;
     use crate::translator::rtyper::legacy_annotator::setbinding;
 
@@ -10926,29 +10927,20 @@ mod tests {
             "end": {"line": 1, "col": 1}
         }});
         let item_meta = |path: &[&str], is_local: bool| {
-            serde_json::json!({
-                "name": path.iter().map(|s| serde_json::json!({"Ident": [s, 0]})).collect::<Vec<_>>(),
-                "span": span,
-                "source_text": null,
-                "attr_info": {
-                    "attributes": [],
-                    "inline": null,
-                    "rename": null,
-                    "public": true
-                },
-                "is_local": is_local
-            })
+            mir_json::item_meta(
+                &span,
+                path.iter()
+                    .map(|s| serde_json::json!({"Ident": [s, 0]}))
+                    .collect::<Vec<_>>(),
+                is_local,
+            )
         };
         let type_var = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
         let unit = serde_json::json!({"Tuple": []});
         let fun = serde_json::json!({
             "def_id": 0,
             "item_meta": item_meta(&["fixture", "takes_cb"], true),
-            "signature": {
-                "is_unsafe": false,
-                "inputs": [type_var.clone()],
-                "output": unit.clone()
-            },
+            "signature": mir_json::signature(serde_json::json!([type_var.clone()]), unit.clone()),
             "generics": {
                 "regions": [],
                 "types": [{"index": 0, "name": "F"}],
@@ -10965,40 +10957,28 @@ mod tests {
                     }
                 }]
             },
-            "body": {
-                "Unstructured": {
-                    "span": span,
-                    "locals": {
-                        "arg_count": 1,
-                        "locals": [
+            "body": mir_json::unstructured(
+                &span,
+                1,
+                serde_json::json!([
                             {"index": 0, "name": null, "span": span, "ty": unit},
                             {"index": 1, "name": "f_", "span": span, "ty": type_var}
-                        ]
-                    },
-                    "body": [{
+                        ]),
+                serde_json::json!([{
                         "statements": [],
                         "terminator": {"span": span, "kind": "Return"}
-                    }]
-                }
-            }
+                    }]),
+            ),
         });
         let trait_decl = serde_json::json!({
             "def_id": 0,
             "item_meta": item_meta(&["core", "ops", "function", "FnOnce"], false),
             "methods": []
         });
-        let file = serde_json::json!({
-            "charon_version": "0.1.201",
-            "has_errors": false,
-            "translated": {
-                "crate_name": "fixture",
-                "type_decls": [],
-                "fun_decls": [fun],
-                "global_decls": [],
-                "trait_decls": [trait_decl],
-                "trait_impls": []
-            }
-        });
+        let file = mir_json::krate(
+            "fixture",
+            serde_json::json!({"fun_decls": [fun], "trait_decls": [trait_decl]}),
+        );
         majit_charon_reader::Llbc::from_slice(file.to_string().as_bytes())
             .expect("generic FnOnce fixture Llbc parses")
     }

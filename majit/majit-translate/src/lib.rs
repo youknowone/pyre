@@ -1240,25 +1240,22 @@ fn collect_symbolic_target_decls_with_gc(
 #[cfg(all(test, feature = "mir-frontend"))]
 mod target_fnaddr_manifest_tests {
     use super::*;
+    use crate::test_support::mir_json;
 
     fn declaration(leaf: &str, output: serde_json::Value) -> serde_json::Value {
         serde_json::json!({
             "def_id": 0,
-            "item_meta": {
-                "name": [{"Ident": ["example_runtime", 0]}, {"Ident": [leaf, 0]}],
-                "span": {"data": {
+            "item_meta": mir_json::item_meta(
+                serde_json::json!({"data": {
                     "file_id": 0,
                     "beg": {"line": 1, "col": 0},
                     "end": {"line": 1, "col": 1}
-                }},
-                "source_text": null,
-                "attr_info": {
-                    "attributes": [], "inline": null, "rename": null, "public": true
-                },
-                "is_local": true
-            },
-            "signature": {"is_unsafe": false, "inputs": [], "output": output},
-            "body": null
+                }}),
+                serde_json::json!([{"Ident": ["example_runtime", 0]}, {"Ident": [leaf, 0]}]),
+                true,
+            ),
+            "signature": mir_json::signature(serde_json::json!([]), &output),
+            "body": null,
         })
     }
 
@@ -1352,17 +1349,7 @@ mod target_fnaddr_manifest_tests {
             "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
         }});
         let ident = |s: &str| serde_json::json!({"Ident": [s, 0]});
-        let meta = |name: Vec<serde_json::Value>| {
-            serde_json::json!({
-                "name": name,
-                "span": span.clone(),
-                "source_text": null,
-                "attr_info": {
-                    "attributes": [], "inline": null, "rename": null, "public": true
-                },
-                "is_local": true
-            })
-        };
+        let meta = |name: Vec<serde_json::Value>| mir_json::item_meta(span.clone(), &name, true);
         let owner_adt = serde_json::json!({
             "Adt": {"id": 0, "builtin": null, "generics": {"types": [], "const_generics": []}}
         });
@@ -1429,17 +1416,7 @@ mod target_fnaddr_manifest_tests {
             "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
         }});
         let ident = |s: &str| serde_json::json!({"Ident": [s, 0]});
-        let meta = |name: Vec<serde_json::Value>| {
-            serde_json::json!({
-                "name": name,
-                "span": span.clone(),
-                "source_text": null,
-                "attr_info": {
-                    "attributes": [], "inline": null, "rename": null, "public": true
-                },
-                "is_local": true
-            })
-        };
+        let meta = |name: Vec<serde_json::Value>| mir_json::item_meta(span.clone(), &name, true);
         let owner_adt = serde_json::json!({
             "Adt": {"id": 0, "builtin": null, "generics": {"types": [], "const_generics": []}}
         });
@@ -1618,23 +1595,19 @@ mod target_fnaddr_manifest_tests {
                 "files": [{"id": 0, "name": "pyre/pyre-object/src/buffer.rs"}],
                 "fun_decls": [{
                     "def_id": 0,
-                    "item_meta": {
-                        "name": [
+                    "item_meta": mir_json::item_meta(
+                        &span,
+                        serde_json::json!([
                             ident("example_runtime"),
                             ident("buffer"),
                             ident("has_external_buffer_layout")
-                        ],
-                        "span": span,
-                        "source_text": null,
-                        "attr_info": {
-                            "attributes": [], "inline": null, "rename": null, "public": true
-                        },
-                        "is_local": true
-                    },
-                    "signature": {"is_unsafe": false, "inputs": [], "output": "Bool"},
-                    "body": null
-                }]
-            }
+                        ]),
+                        true,
+                    ),
+                    "signature": mir_json::signature(serde_json::json!([]), "Bool"),
+                    "body": null,
+                }],
+            },
         }))
         .unwrap();
         let llbc = majit_charon_reader::Llbc::from_slice(&bytes).unwrap();
@@ -1699,36 +1672,28 @@ mod target_fnaddr_manifest_tests {
                 "files": [{"id": 0, "name": "pyre/pyre-object/src/buffer.rs"}],
                 "type_decls": [{
                     "def_id": 0,
-                    "item_meta": {
-                        "name": [ident("example_runtime"), ident("buffer")],
-                        "span": module_span,
-                        "source_text": null,
-                        "attr_info": {
-                            "attributes": [], "inline": null, "rename": null, "public": true
-                        },
-                        "is_local": true
-                    },
-                    "kind": {"Struct": []}
+                    "item_meta": mir_json::item_meta(
+                        &module_span,
+                        serde_json::json!([ident("example_runtime"), ident("buffer")]),
+                        true,
+                    ),
+                    "kind": {"Struct": []},
                 }],
                 "fun_decls": [{
                     "def_id": 0,
-                    "item_meta": {
-                        "name": [
+                    "item_meta": mir_json::item_meta(
+                        serde_json::json!({"Deduplicated": 99}),
+                        serde_json::json!([
                             ident("example_runtime"),
                             ident("buffer"),
                             ident("has_external_buffer_layout")
-                        ],
-                        "span": {"Deduplicated": 99},
-                        "source_text": null,
-                        "attr_info": {
-                            "attributes": [], "inline": null, "rename": null, "public": true
-                        },
-                        "is_local": true
-                    },
-                    "signature": {"is_unsafe": false, "inputs": [], "output": "Bool"},
-                    "body": null
-                }]
-            }
+                        ]),
+                        true,
+                    ),
+                    "signature": mir_json::signature(serde_json::json!([]), "Bool"),
+                    "body": null,
+                }],
+            },
         }))
         .unwrap();
         let llbc = majit_charon_reader::Llbc::from_slice(&bytes).unwrap();
@@ -1921,19 +1886,17 @@ mod target_fnaddr_manifest_tests {
     }
 
     fn item_meta(path: &[&str], is_local: bool) -> serde_json::Value {
-        serde_json::json!({
-            "name": path.iter().map(|segment| serde_json::json!({"Ident": [segment, 0]})).collect::<Vec<_>>(),
-            "span": {"data": {
+        mir_json::item_meta(
+            serde_json::json!({"data": {
                 "file_id": 0,
                 "beg": {"line": 1, "col": 0},
                 "end": {"line": 1, "col": 1}
-            }},
-            "source_text": null,
-            "attr_info": {
-                "attributes": [], "inline": null, "rename": null, "public": true
-            },
-            "is_local": is_local
-        })
+            }}),
+            path.iter()
+                .map(|segment| serde_json::json!({"Ident": [segment, 0]}))
+                .collect::<Vec<_>>(),
+            is_local,
+        )
     }
 
     fn opaque_fun(
@@ -1945,12 +1908,8 @@ mod target_fnaddr_manifest_tests {
         serde_json::json!({
             "def_id": def_id,
             "item_meta": item_meta(path, is_local),
-            "signature": {
-                "is_unsafe": false,
-                "inputs": [{"Scalar": "Char"}],
-                "output": output
-            },
-            "body": "Opaque"
+            "signature": mir_json::signature(serde_json::json!([{"Scalar": "Char"}]), &output),
+            "body": "Opaque",
         })
     }
 
@@ -1977,9 +1936,7 @@ mod target_fnaddr_manifest_tests {
         output: serde_json::Value,
         extra_funs: &[serde_json::Value],
     ) -> majit_charon_reader::Llbc {
-        let empty_generics = serde_json::json!({
-            "regions": [], "types": [], "const_generics": [], "trait_refs": []
-        });
+        let empty_generics = mir_json::no_generics();
         let span = serde_json::json!({"data": {
             "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
         }});
@@ -1987,18 +1944,10 @@ mod target_fnaddr_manifest_tests {
         let Some(funcptr_marker) = funcptr_marker else {
             let mut fun_decls = vec![fun];
             fun_decls.extend(extra_funs.iter().cloned());
-            let bytes = serde_json::to_vec(&serde_json::json!({
-                "charon_version": "0.1.201",
-                "has_errors": false,
-                "translated": {
-                    "crate_name": crate_name,
-                    "type_decls": [],
-                    "fun_decls": fun_decls,
-                    "global_decls": [],
-                    "trait_decls": [],
-                    "trait_impls": []
-                }
-            }))
+            let bytes = serde_json::to_vec(&mir_json::krate(
+                &crate_name,
+                serde_json::json!({"fun_decls": fun_decls}),
+            ))
             .unwrap();
             return majit_charon_reader::Llbc::from_slice(&bytes).unwrap();
         };
@@ -2012,21 +1961,18 @@ mod target_fnaddr_manifest_tests {
         let init = serde_json::json!({
             "def_id": 1,
             "item_meta": item_meta(&[crate_name, "init_elidable_x"], true),
-            "signature": {"is_unsafe": false, "inputs": [], "output": unit_ptr.clone()},
+            "signature": mir_json::signature(serde_json::json!([]), unit_ptr.clone()),
             "src": {"GlobalInitializer": {"id": 0}},
-            "body": {
-                "Unstructured": {
-                    "span": span.clone(),
-                    "locals": {
-                        "arg_count": 0,
-                        "locals": [{
+            "body": mir_json::unstructured(
+                span.clone(),
+                0,
+                serde_json::json!([{
                             "index": 0,
                             "name": null,
                             "span": span.clone(),
                             "ty": fn_ty.clone()
-                        }]
-                    },
-                    "body": [{
+                        }]),
+                serde_json::json!([{
                         "statements": [{
                             "kind": {"Assign": [
                                 {"kind": {"Local": 0}, "ty": fn_ty.clone()},
@@ -2040,9 +1986,8 @@ mod target_fnaddr_manifest_tests {
                             "span": span.clone()
                         }],
                         "terminator": {"span": span, "kind": "Return"}
-                    }]
-                }
-            }
+                    }]),
+            ),
         });
         let global = serde_json::json!({
             "def_id": 0,
@@ -2056,18 +2001,10 @@ mod target_fnaddr_manifest_tests {
         });
         let mut fun_decls = vec![fun, init];
         fun_decls.extend(extra_funs.iter().cloned());
-        let bytes = serde_json::to_vec(&serde_json::json!({
-            "charon_version": "0.1.201",
-            "has_errors": false,
-            "translated": {
-                "crate_name": crate_name,
-                "type_decls": [],
-                "fun_decls": fun_decls,
-                "global_decls": [global],
-                "trait_decls": [],
-                "trait_impls": []
-            }
-        }))
+        let bytes = serde_json::to_vec(&mir_json::krate(
+            &crate_name,
+            serde_json::json!({"fun_decls": fun_decls, "global_decls": [global]}),
+        ))
         .unwrap();
         majit_charon_reader::Llbc::from_slice(&bytes).unwrap()
     }
@@ -3739,6 +3676,7 @@ fn adt_type_args(
 mod ty_shape_tests {
     use super::ty_shape_from_json;
     use crate::pipeline::TyShape;
+    use crate::test_support::mir_json;
     use serde_json::{Value, json};
 
     const NONNULL: &str = "core::ptr::non_null::NonNull";
@@ -3760,24 +3698,17 @@ mod ty_shape_tests {
     fn type_decl(id: u64, name: &str, ptr_metadata: Value) -> Value {
         json!({
             "def_id": id,
-            "item_meta": {
-                "name": [{"Ident": [name, 0]}],
-                "span": {"data": {
+            "item_meta": mir_json::item_meta(
+                json!({"data": {
                     "file_id": 0,
                     "beg": {"line": 1, "col": 0},
                     "end": {"line": 1, "col": 1}
-                }},
-                "source_text": null,
-                "attr_info": {
-                    "attributes": [],
-                    "inline": null,
-                    "rename": null,
-                    "public": true
-                },
-                "is_local": true
-            },
+                }}),
+                json!([{"Ident": [name, 0]}]),
+                true,
+            ),
             "kind": {"Struct": []},
-            "ptr_metadata": ptr_metadata
+            "ptr_metadata": ptr_metadata,
         })
     }
 
@@ -4082,30 +4013,19 @@ mod ty_shape_tests {
                 "fun_decls": [],
                 "type_decls": [{
                     "def_id": 0,
-                    "item_meta": {
-                        "name": [
-                            {"Ident": ["pyre_object", 0]},
-                            {"Ident": ["gc_roots", 0]},
-                            {"Ident": ["RootScope", 0]}
-                        ],
-                        "span": {"data": {
+                    "item_meta": mir_json::item_meta(
+                        json!({"data": {
                             "file_id": 0,
                             "beg": {"line": 1, "col": 0},
                             "end": {"line": 1, "col": 1}
-                        }},
-                        "source_text": null,
-                        "attr_info": {
-                            "attributes": [],
-                            "inline": null,
-                            "rename": null,
-                            "public": true
-                        },
-                        "is_local": true
-                    },
+                        }}),
+                        mir_json::idents(&["pyre_object", "gc_roots", "RootScope"]),
+                        true,
+                    ),
                     "kind": {"Struct": []},
-                    "ptr_metadata": "None"
-                }]
-            }
+                    "ptr_metadata": "None",
+                }],
+            },
         }));
         let shared = ty_shape_from_json(
             Some(&json!({"Ref": ["_", {"Adt": {"id": 0}}, "Shared"]})),
@@ -4161,22 +4081,15 @@ mod ty_shape_tests {
     }
 
     fn item_meta_named(name: Value) -> Value {
-        json!({
-            "name": name,
-            "span": {"data": {
+        mir_json::item_meta(
+            json!({"data": {
                 "file_id": 0,
                 "beg": {"line": 1, "col": 0},
                 "end": {"line": 1, "col": 1}
-            }},
-            "source_text": null,
-            "attr_info": {
-                "attributes": [],
-                "inline": null,
-                "rename": null,
-                "public": true
-            },
-            "is_local": true
-        })
+            }}),
+            &name,
+            true,
+        )
     }
 
     fn transparent_word_layout() -> Value {
@@ -4855,28 +4768,17 @@ mod ty_shape_tests {
         // slot 0 and the pointee is slot 1 (`Llbc::type_by_id`).
         let alias = json!({
             "def_id": 0,
-            "item_meta": {
-                "name": [
-                    {"Ident": ["pyre_object", 0]},
-                    {"Ident": ["pyobject", 0]},
-                    {"Ident": ["PyObjectRef", 0]}
-                ],
-                "span": {"data": {
+            "item_meta": mir_json::item_meta(
+                json!({"data": {
                     "file_id": 0,
                     "beg": {"line": 1, "col": 0},
                     "end": {"line": 1, "col": 1}
-                }},
-                "source_text": null,
-                "attr_info": {
-                    "attributes": [],
-                    "inline": null,
-                    "rename": null,
-                    "public": true
-                },
-                "is_local": true
-            },
+                }}),
+                mir_json::idents(&["pyre_object", "pyobject", "PyObjectRef"]),
+                true,
+            ),
             "kind": {"Alias": {"aliased_ty": {"RawPtr": [{"Adt": {"id": 1}}, "Mut"]}}},
-            "ptr_metadata": "None"
+            "ptr_metadata": "None",
         });
         let object = type_decl(1, "PyObject", json!("None"));
         let bytes = serde_json::to_vec(&json!({
@@ -4940,24 +4842,17 @@ mod ty_shape_tests {
         type_decls[254] = type_decl(254, "PyObject", json!("None"));
         type_decls[343] = json!({
             "def_id": 343,
-            "item_meta": {
-                "name": [{"Ident": ["alloc", 0]}, {"Ident": ["vec", 0]}, {"Ident": ["Vec", 0]}],
-                "span": {"data": {
+            "item_meta": mir_json::item_meta(
+                json!({"data": {
                     "file_id": 0,
                     "beg": {"line": 1, "col": 0},
                     "end": {"line": 1, "col": 1}
-                }},
-                "source_text": null,
-                "attr_info": {
-                    "attributes": [],
-                    "inline": null,
-                    "rename": null,
-                    "public": true
-                },
-                "is_local": false
-            },
+                }}),
+                mir_json::idents(&["alloc", "vec", "Vec"]),
+                false,
+            ),
             "kind": "Opaque",
-            "ptr_metadata": "None"
+            "ptr_metadata": "None",
         });
         type_decls[346] = type_decl(346, "Global", json!("None"));
         let llbc = llbc_from_json(json!({
@@ -4996,22 +4891,21 @@ mod ty_shape_tests {
 #[cfg(all(test, feature = "mir-frontend"))]
 mod fnaddr_copy_tests {
     use super::*;
+    use crate::test_support::mir_json;
     use serde_json::json;
 
     fn item_meta(path: &[&str]) -> serde_json::Value {
-        json!({
-            "name": path.iter().map(|s| json!({"Ident": [s, 0]})).collect::<Vec<_>>(),
-            "span": {"data": {
+        mir_json::item_meta(
+            json!({"data": {
                 "file_id": 0,
                 "beg": {"line": 1, "col": 0},
                 "end": {"line": 1, "col": 1}
-            }},
-            "source_text": null,
-            "attr_info": {
-                "attributes": [], "inline": null, "rename": null, "public": true
-            },
-            "is_local": true
-        })
+            }}),
+            path.iter()
+                .map(|s| json!({"Ident": [s, 0]}))
+                .collect::<Vec<_>>(),
+            true,
+        )
     }
 
     fn fun_decl(leaf: &str, input: serde_json::Value) -> serde_json::Value {

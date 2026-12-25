@@ -2,6 +2,7 @@ use super::{
     cast_call_segments, cast_kind_is_raw_ptr, cast_kind_is_scalar, instance_roots_match,
     int_binop_needs_ptr_to_int, item_lltype_for_size, same_width_signedness_cast_label,
 };
+use crate::test_support::mir_json;
 
 use crate::model::{CallTarget, FunctionGraph, OpKind, ValueType};
 
@@ -1745,25 +1746,16 @@ fn combinator_accepts_dummy_kind_fn_item_const() {
                 vec![],
                 serde_json::json!({
                     "span": interior_return()["span"],
-                    "kind": {
-                        "Call": {
-                            "call": {
-                                "func": {
-                                    "Regular": {
-                                        "kind": {"Fun": 1},
-                                        "generics": empty_generics()
-                                    }
-                                },
-                                "args": [
+                    "kind": mir_json::call(
+                        mir_json::fun(1, empty_generics()),
+                        serde_json::json!([
                                     {"Read": interior_place(1, &result_ty)},
                                     {"Const": ["ZeroSized", fn_ty]}
-                                ]
-                            },
-                            "dest": interior_place(0, &result_ty),
-                            "target": 2,
-                            "on_unwind": 1
-                        }
-                    }
+                                ]),
+                        interior_place(0, &result_ty),
+                        2,
+                        1,
+                    ),
                 }),
             ),
             interior_bb(vec![], unwind),

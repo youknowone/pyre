@@ -1,4 +1,5 @@
 use crate::model::{CallTarget, OpKind};
+use crate::test_support::mir_json;
 
 use majit_charon_reader::Llbc;
 
@@ -1139,15 +1140,15 @@ fn niche_option_str_ne_lowers_to_string_binop() {
     let span = serde_json::json!({"data": {"file_id": 0,
             "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
     let meta = |path: &[&str]| {
-        serde_json::json!({
-            "name": path.iter().map(|s| serde_json::json!({"Ident": [s, 0]})).collect::<Vec<_>>(),
-            "span": span, "source_text": null, "is_local": true,
-            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}
-        })
+        mir_json::item_meta(
+            &span,
+            path.iter()
+                .map(|s| serde_json::json!({"Ident": [s, 0]}))
+                .collect::<Vec<_>>(),
+            true,
+        )
     };
-    let generics = serde_json::json!({
-        "regions": [], "types": [], "const_generics": [], "trait_refs": []
-    });
+    let generics = mir_json::no_generics();
     let str_ty = serde_json::json!({
         "Adt": {"builtin": "Str", "generics": generics}
     });
@@ -1166,11 +1167,9 @@ fn niche_option_str_ne_lowers_to_string_binop() {
     let option_ref = serde_json::json!({"Ref": ["Erased", option_ty, "Shared"]});
     let bool_ty = serde_json::json!({"Scalar": "Bool"});
     let place = |id, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": id}, "ty": ty});
-    let file = serde_json::json!({
-        "charon_version": "0.1.201",
-        "has_errors": false,
-        "translated": {
-            "crate_name": "fixture",
+    let file = mir_json::krate(
+        "fixture",
+        serde_json::json!({
             "type_decls": [{
                 "def_id": 0,
                 "item_meta": meta(&["core", "option", "Option"]),
@@ -1180,28 +1179,34 @@ fn niche_option_str_ne_lowers_to_string_binop() {
                 {
                     "def_id": 0,
                     "item_meta": meta(&["fixture", "cmp_option_str"]),
-                    "signature": {
-                        "is_unsafe": false,
-                        "inputs": [option_ref.clone(), option_ref.clone()],
-                        "output": bool_ty.clone()
-                    },
-                    "body": {"Unstructured": {"span": span,
-                        "locals": {"arg_count": 2, "locals": [
+                    "signature": mir_json::signature(
+                        serde_json::json!([option_ref.clone(), option_ref.clone()]),
+                        bool_ty.clone(),
+                    ),
+                    "body": mir_json::unstructured(
+                        &span,
+                        2,
+                        serde_json::json!([
                             {"index": 0, "name": null, "span": span, "ty": bool_ty.clone()},
                             {"index": 1, "name": "lhs", "span": span, "ty": option_ref.clone()},
                             {"index": 2, "name": "rhs", "span": span, "ty": option_ref.clone()},
                             {"index": 3, "name": null, "span": span, "ty": bool_ty.clone()}
-                        ]},
-                        "body": [
-                            {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": {"Call": {
-                                "call": {
-                                    "func": {"Regular": {"kind": {"Fun": 1}, "generics": generics}},
-                                    "args": [
+                        ]),
+                        serde_json::json!([
+                            mir_json::block(
+                                &span,
+                                serde_json::json!([]),
+                                mir_json::call(
+                                    mir_json::fun(1, &generics),
+                                    serde_json::json!([
                                         {"Read": place(1, &option_ref)},
                                         {"Read": place(2, &option_ref)}
-                                    ]}, "dest": place(3, &bool_ty),
-                                "target": 1, "on_unwind": 2
-                            }}}},
+                                    ]),
+                                    place(3, &bool_ty),
+                                    1,
+                                    2,
+                                ),
+                            ),
                             {"statements": [{
                                 "span": span,
                                 "kind": {"Assign": [
@@ -1209,26 +1214,22 @@ fn niche_option_str_ne_lowers_to_string_binop() {
                                     {"Use": [{"Read": place(3, &bool_ty)}, "Yes"]}
                                 ]}
                             }], "terminator": {"span": span, "kind": "Return"}},
-                            {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "UnwindResume"}}
-                        ]
-                    }}
+                            mir_json::block(&span, serde_json::json!([]), "UnwindResume"),
+                        ]),
+                    ),
                 },
                 {
                     "def_id": 1,
                     "item_meta": meta(&["core", "option", "Option", "ne"]),
-                    "signature": {
-                        "is_unsafe": false,
-                        "inputs": [option_ref.clone(), option_ref.clone()],
-                        "output": bool_ty
-                    },
-                    "body": "Opaque"
-                }
+                    "signature": mir_json::signature(
+                        serde_json::json!([option_ref.clone(), option_ref.clone()]),
+                        &bool_ty,
+                    ),
+                    "body": "Opaque",
+                },
             ],
-            "global_decls": [],
-            "trait_decls": [],
-            "trait_impls": []
-        }
-    });
+        }),
+    );
     let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("option-str fixture parses");
     let graph =
         crate::test_support::lower_function(&llbc, "cmp_option_str").expect("lower cmp_option_str");
@@ -1261,27 +1262,20 @@ fn result_partial_eq_fixture(leaf: &str) -> Llbc {
     let span = serde_json::json!({"data": {"file_id": 0,
             "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
     let meta = |path: &[&str]| {
-        serde_json::json!({
-            "name": path.iter().map(|s| serde_json::json!({"Ident": [s, 0]})).collect::<Vec<_>>(),
-            "span": span, "source_text": null, "is_local": true,
-            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}
-        })
+        mir_json::item_meta(
+            &span,
+            path.iter()
+                .map(|s| serde_json::json!({"Ident": [s, 0]}))
+                .collect::<Vec<_>>(),
+            true,
+        )
     };
-    let generics = serde_json::json!({
-        "regions": [], "types": [], "const_generics": [], "trait_refs": []
-    });
+    let generics = mir_json::no_generics();
     let str_ty = serde_json::json!({
         "Adt": {"builtin": "Str", "generics": generics}
     });
     let str_ref = serde_json::json!({"Ref": ["Erased", str_ty, "Shared"]});
-    let token_ty = serde_json::json!({
-        "Adt": {
-            "id": 1,
-            "generics": {
-                "regions": [], "types": [], "const_generics": [], "trait_refs": []
-            }
-        }
-    });
+    let token_ty = serde_json::json!({"Adt": {"id": 1, "generics": mir_json::no_generics()}});
     let result_ty = serde_json::json!({
         "Adt": {
             "id": 0,
@@ -1546,27 +1540,20 @@ fn result_opaque_err_ok_lit_fixture(leaf: &str) -> Llbc {
     let span = serde_json::json!({"data": {"file_id": 0,
             "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
     let meta = |path: &[&str]| {
-        serde_json::json!({
-            "name": path.iter().map(|s| serde_json::json!({"Ident": [s, 0]})).collect::<Vec<_>>(),
-            "span": span, "source_text": null, "is_local": true,
-            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}
-        })
+        mir_json::item_meta(
+            &span,
+            path.iter()
+                .map(|s| serde_json::json!({"Ident": [s, 0]}))
+                .collect::<Vec<_>>(),
+            true,
+        )
     };
-    let generics = serde_json::json!({
-        "regions": [], "types": [], "const_generics": [], "trait_refs": []
-    });
+    let generics = mir_json::no_generics();
     let str_ty = serde_json::json!({
         "Adt": {"builtin": "Str", "generics": generics}
     });
     let str_ref = serde_json::json!({"Ref": ["Erased", str_ty, "Shared"]});
-    let err_ty = serde_json::json!({
-        "Adt": {
-            "id": 1,
-            "generics": {
-                "regions": [], "types": [], "const_generics": [], "trait_refs": []
-            }
-        }
-    });
+    let err_ty = serde_json::json!({"Adt": {"id": 1, "generics": mir_json::no_generics()}});
     let result_ty = serde_json::json!({
         "Adt": {
             "id": 0,
@@ -1581,11 +1568,9 @@ fn result_opaque_err_ok_lit_fixture(leaf: &str) -> Llbc {
     let result_ref = serde_json::json!({"Ref": ["Erased", result_ty, "Shared"]});
     let bool_ty = serde_json::json!({"Scalar": "Bool"});
     let place = |id, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": id}, "ty": ty});
-    let file = serde_json::json!({
-        "charon_version": "0.1.201",
-        "has_errors": false,
-        "translated": {
-            "crate_name": "fixture",
+    let file = mir_json::krate(
+        "fixture",
+        serde_json::json!({
             "type_decls": [
                 {
                     "def_id": 0,
@@ -1613,21 +1598,24 @@ fn result_opaque_err_ok_lit_fixture(leaf: &str) -> Llbc {
                 {
                     "def_id": 0,
                     "item_meta": meta(&["fixture", "cmp_result_str"]),
-                    "signature": {
-                        "is_unsafe": false,
-                        "inputs": [result_ref.clone()],
-                        "output": bool_ty.clone()
-                    },
-                    "body": {"Unstructured": {"span": span,
-                        "locals": {"arg_count": 1, "locals": [
+                    "signature": mir_json::signature(
+                        serde_json::json!([result_ref.clone()]),
+                        bool_ty.clone(),
+                    ),
+                    "body": mir_json::unstructured(
+                        &span,
+                        1,
+                        serde_json::json!([
                             {"index": 0, "name": null, "span": span, "ty": bool_ty.clone()},
                             {"index": 1, "name": "lhs", "span": span, "ty": result_ref.clone()},
                             {"index": 2, "name": "ok_lit", "span": span, "ty": result_ty.clone()},
                             {"index": 3, "name": "ok_ref", "span": span, "ty": result_ref.clone()},
                             {"index": 4, "name": null, "span": span, "ty": bool_ty.clone()}
-                        ]},
-                        "body": [
-                            {"statements": [
+                        ]),
+                        serde_json::json!([
+                            mir_json::block(
+                                &span,
+                                serde_json::json!([
                                 {
                                     "span": span,
                                     "kind": {"Assign": [
@@ -1649,15 +1637,18 @@ fn result_opaque_err_ok_lit_fixture(leaf: &str) -> Llbc {
                                         }}
                                     ]}
                                 }
-                            ], "kind": "Regular", "terminator": {"span": span, "kind": {"Call": {
-                                "call": {
-                                    "func": {"Regular": {"kind": {"Fun": 1}, "generics": generics}},
-                                    "args": [
+                            ]),
+                                mir_json::call(
+                                    mir_json::fun(1, &generics),
+                                    serde_json::json!([
                                         {"Read": place(1, &result_ref)},
                                         {"Read": place(3, &result_ref)}
-                                    ]}, "dest": place(4, &bool_ty),
-                                "target": 1, "on_unwind": 2
-                            }}}},
+                                    ]),
+                                    place(4, &bool_ty),
+                                    1,
+                                    2,
+                                ),
+                            ),
                             {"statements": [{
                                 "span": span,
                                 "kind": {"Assign": [
@@ -1665,26 +1656,22 @@ fn result_opaque_err_ok_lit_fixture(leaf: &str) -> Llbc {
                                     {"Use": [{"Read": place(4, &bool_ty)}, "Yes"]}
                                 ]}
                             }], "terminator": {"span": span, "kind": "Return"}},
-                            {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "UnwindResume"}}
-                        ]
-                    }}
+                            mir_json::block(&span, serde_json::json!([]), "UnwindResume"),
+                        ]),
+                    ),
                 },
                 {
                     "def_id": 1,
                     "item_meta": meta(&["core", "result", "Result", leaf]),
-                    "signature": {
-                        "is_unsafe": false,
-                        "inputs": [result_ref.clone(), result_ref.clone()],
-                        "output": bool_ty
-                    },
-                    "body": "Opaque"
-                }
+                    "signature": mir_json::signature(
+                        serde_json::json!([result_ref.clone(), result_ref.clone()]),
+                        &bool_ty,
+                    ),
+                    "body": "Opaque",
+                },
             ],
-            "global_decls": [],
-            "trait_decls": [],
-            "trait_impls": []
-        }
-    });
+        }),
+    );
     Llbc::from_slice(file.to_string().as_bytes()).expect("result opaque-err Ok(lit) fixture parses")
 }
 
@@ -1719,27 +1706,20 @@ fn result_opaque_err_mut_store_fixture(leaf: &str) -> Llbc {
     let span = serde_json::json!({"data": {"file_id": 0,
             "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
     let meta = |path: &[&str]| {
-        serde_json::json!({
-            "name": path.iter().map(|s| serde_json::json!({"Ident": [s, 0]})).collect::<Vec<_>>(),
-            "span": span, "source_text": null, "is_local": true,
-            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}
-        })
+        mir_json::item_meta(
+            &span,
+            path.iter()
+                .map(|s| serde_json::json!({"Ident": [s, 0]}))
+                .collect::<Vec<_>>(),
+            true,
+        )
     };
-    let generics = serde_json::json!({
-        "regions": [], "types": [], "const_generics": [], "trait_refs": []
-    });
+    let generics = mir_json::no_generics();
     let str_ty = serde_json::json!({
         "Adt": {"builtin": "Str", "generics": generics}
     });
     let str_ref = serde_json::json!({"Ref": ["Erased", str_ty, "Shared"]});
-    let err_ty = serde_json::json!({
-        "Adt": {
-            "id": 1,
-            "generics": {
-                "regions": [], "types": [], "const_generics": [], "trait_refs": []
-            }
-        }
-    });
+    let err_ty = serde_json::json!({"Adt": {"id": 1, "generics": mir_json::no_generics()}});
     let result_ty = serde_json::json!({
         "Adt": {
             "id": 0,
@@ -1759,11 +1739,9 @@ fn result_opaque_err_mut_store_fixture(leaf: &str) -> Llbc {
         "kind": {"Projection": [place(4, &result_mut), "Deref"]},
         "ty": result_ty
     });
-    let file = serde_json::json!({
-        "charon_version": "0.1.201",
-        "has_errors": false,
-        "translated": {
-            "crate_name": "fixture",
+    let file = mir_json::krate(
+        "fixture",
+        serde_json::json!({
             "type_decls": [
                 {
                     "def_id": 0,
@@ -1791,13 +1769,14 @@ fn result_opaque_err_mut_store_fixture(leaf: &str) -> Llbc {
                 {
                     "def_id": 0,
                     "item_meta": meta(&["fixture", "cmp_result_str"]),
-                    "signature": {
-                        "is_unsafe": false,
-                        "inputs": [result_ref.clone(), err_ty.clone()],
-                        "output": bool_ty.clone()
-                    },
-                    "body": {"Unstructured": {"span": span,
-                        "locals": {"arg_count": 2, "locals": [
+                    "signature": mir_json::signature(
+                        serde_json::json!([result_ref.clone(), err_ty.clone()]),
+                        bool_ty.clone(),
+                    ),
+                    "body": mir_json::unstructured(
+                        &span,
+                        2,
+                        serde_json::json!([
                             {"index": 0, "name": null, "span": span, "ty": bool_ty.clone()},
                             {"index": 1, "name": "lhs", "span": span, "ty": result_ref.clone()},
                             {"index": 2, "name": "e", "span": span, "ty": err_ty.clone()},
@@ -1805,9 +1784,11 @@ fn result_opaque_err_mut_store_fixture(leaf: &str) -> Llbc {
                             {"index": 4, "name": "r_mut", "span": span, "ty": result_mut.clone()},
                             {"index": 5, "name": "r_ref", "span": span, "ty": result_ref.clone()},
                             {"index": 6, "name": null, "span": span, "ty": bool_ty.clone()}
-                        ]},
-                        "body": [
-                            {"statements": [
+                        ]),
+                        serde_json::json!([
+                            mir_json::block(
+                                &span,
+                                serde_json::json!([
                                 {
                                     "span": span,
                                     "kind": {"Assign": [
@@ -1850,15 +1831,18 @@ fn result_opaque_err_mut_store_fixture(leaf: &str) -> Llbc {
                                         }}
                                     ]}
                                 }
-                            ], "kind": "Regular", "terminator": {"span": span, "kind": {"Call": {
-                                "call": {
-                                    "func": {"Regular": {"kind": {"Fun": 1}, "generics": generics}},
-                                    "args": [
+                            ]),
+                                mir_json::call(
+                                    mir_json::fun(1, &generics),
+                                    serde_json::json!([
                                         {"Read": place(5, &result_ref)},
                                         {"Read": place(1, &result_ref)}
-                                    ]}, "dest": place(6, &bool_ty),
-                                "target": 1, "on_unwind": 2
-                            }}}},
+                                    ]),
+                                    place(6, &bool_ty),
+                                    1,
+                                    2,
+                                ),
+                            ),
                             {"statements": [{
                                 "span": span,
                                 "kind": {"Assign": [
@@ -1866,26 +1850,22 @@ fn result_opaque_err_mut_store_fixture(leaf: &str) -> Llbc {
                                     {"Use": [{"Read": place(6, &bool_ty)}, "Yes"]}
                                 ]}
                             }], "terminator": {"span": span, "kind": "Return"}},
-                            {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "UnwindResume"}}
-                        ]
-                    }}
+                            mir_json::block(&span, serde_json::json!([]), "UnwindResume"),
+                        ]),
+                    ),
                 },
                 {
                     "def_id": 1,
                     "item_meta": meta(&["core", "result", "Result", leaf]),
-                    "signature": {
-                        "is_unsafe": false,
-                        "inputs": [result_ref.clone(), result_ref.clone()],
-                        "output": bool_ty
-                    },
-                    "body": "Opaque"
-                }
+                    "signature": mir_json::signature(
+                        serde_json::json!([result_ref.clone(), result_ref.clone()]),
+                        &bool_ty,
+                    ),
+                    "body": "Opaque",
+                },
             ],
-            "global_decls": [],
-            "trait_decls": [],
-            "trait_impls": []
-        }
-    });
+        }),
+    );
     Llbc::from_slice(file.to_string().as_bytes())
         .expect("result opaque-err mut-store fixture parses")
 }
@@ -1895,27 +1875,20 @@ fn result_opaque_err_mut_alias_hop_fixture(leaf: &str) -> Llbc {
     let span = serde_json::json!({"data": {"file_id": 0,
             "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
     let meta = |path: &[&str]| {
-        serde_json::json!({
-            "name": path.iter().map(|s| serde_json::json!({"Ident": [s, 0]})).collect::<Vec<_>>(),
-            "span": span, "source_text": null, "is_local": true,
-            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}
-        })
+        mir_json::item_meta(
+            &span,
+            path.iter()
+                .map(|s| serde_json::json!({"Ident": [s, 0]}))
+                .collect::<Vec<_>>(),
+            true,
+        )
     };
-    let generics = serde_json::json!({
-        "regions": [], "types": [], "const_generics": [], "trait_refs": []
-    });
+    let generics = mir_json::no_generics();
     let str_ty = serde_json::json!({
         "Adt": {"builtin": "Str", "generics": generics}
     });
     let str_ref = serde_json::json!({"Ref": ["Erased", str_ty, "Shared"]});
-    let err_ty = serde_json::json!({
-        "Adt": {
-            "id": 1,
-            "generics": {
-                "regions": [], "types": [], "const_generics": [], "trait_refs": []
-            }
-        }
-    });
+    let err_ty = serde_json::json!({"Adt": {"id": 1, "generics": mir_json::no_generics()}});
     let result_ty = serde_json::json!({
         "Adt": {
             "id": 0,
@@ -1931,11 +1904,9 @@ fn result_opaque_err_mut_alias_hop_fixture(leaf: &str) -> Llbc {
     let result_mut = serde_json::json!({"Ref": ["Erased", result_ty, "Mut"]});
     let bool_ty = serde_json::json!({"Scalar": "Bool"});
     let place = |id, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": id}, "ty": ty});
-    let file = serde_json::json!({
-        "charon_version": "0.1.201",
-        "has_errors": false,
-        "translated": {
-            "crate_name": "fixture",
+    let file = mir_json::krate(
+        "fixture",
+        serde_json::json!({
             "type_decls": [
                 {
                     "def_id": 0,
@@ -1963,21 +1934,24 @@ fn result_opaque_err_mut_alias_hop_fixture(leaf: &str) -> Llbc {
                 {
                     "def_id": 0,
                     "item_meta": meta(&["fixture", "cmp_result_str"]),
-                    "signature": {
-                        "is_unsafe": false,
-                        "inputs": [result_ref.clone()],
-                        "output": bool_ty.clone()
-                    },
-                    "body": {"Unstructured": {"span": span,
-                        "locals": {"arg_count": 1, "locals": [
+                    "signature": mir_json::signature(
+                        serde_json::json!([result_ref.clone()]),
+                        bool_ty.clone(),
+                    ),
+                    "body": mir_json::unstructured(
+                        &span,
+                        1,
+                        serde_json::json!([
                             {"index": 0, "name": null, "span": span, "ty": bool_ty.clone()},
                             {"index": 1, "name": "lhs", "span": span, "ty": result_ref.clone()},
                             {"index": 2, "name": "r", "span": span, "ty": result_ty.clone()},
                             {"index": 3, "name": "r_mut", "span": span, "ty": result_mut.clone()},
                             {"index": 4, "name": null, "span": span, "ty": bool_ty.clone()}
-                        ]},
-                        "body": [
-                            {"statements": [
+                        ]),
+                        serde_json::json!([
+                            mir_json::block(
+                                &span,
+                                serde_json::json!([
                                 {
                                     "span": span,
                                     "kind": {"Assign": [
@@ -1999,15 +1973,18 @@ fn result_opaque_err_mut_alias_hop_fixture(leaf: &str) -> Llbc {
                                         }}
                                     ]}
                                 }
-                            ], "kind": "Regular", "terminator": {"span": span, "kind": {"Call": {
-                                "call": {
-                                    "func": {"Regular": {"kind": {"Fun": 1}, "generics": generics}},
-                                    "args": [
+                            ]),
+                                mir_json::call(
+                                    mir_json::fun(1, &generics),
+                                    serde_json::json!([
                                         {"Read": place(3, &result_mut)},
                                         {"Read": place(1, &result_ref)}
-                                    ]}, "dest": place(4, &bool_ty),
-                                "target": 1, "on_unwind": 2
-                            }}}},
+                                    ]),
+                                    place(4, &bool_ty),
+                                    1,
+                                    2,
+                                ),
+                            ),
                             {"statements": [{
                                 "span": span,
                                 "kind": {"Assign": [
@@ -2015,26 +1992,22 @@ fn result_opaque_err_mut_alias_hop_fixture(leaf: &str) -> Llbc {
                                     {"Use": [{"Read": place(4, &bool_ty)}, "Yes"]}
                                 ]}
                             }], "terminator": {"span": span, "kind": "Return"}},
-                            {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "UnwindResume"}}
-                        ]
-                    }}
+                            mir_json::block(&span, serde_json::json!([]), "UnwindResume"),
+                        ]),
+                    ),
                 },
                 {
                     "def_id": 1,
                     "item_meta": meta(&["core", "result", "Result", leaf]),
-                    "signature": {
-                        "is_unsafe": false,
-                        "inputs": [result_mut.clone(), result_ref.clone()],
-                        "output": bool_ty
-                    },
-                    "body": "Opaque"
-                }
+                    "signature": mir_json::signature(
+                        serde_json::json!([result_mut.clone(), result_ref.clone()]),
+                        &bool_ty,
+                    ),
+                    "body": "Opaque",
+                },
             ],
-            "global_decls": [],
-            "trait_decls": [],
-            "trait_impls": []
-        }
-    });
+        }),
+    );
     Llbc::from_slice(file.to_string().as_bytes())
         .expect("result opaque-err mut-alias-hop fixture parses")
 }
@@ -2101,27 +2074,20 @@ fn result_err_kind_fixture(
     let span = serde_json::json!({"data": {"file_id": 0,
             "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
     let meta = |path: &[&str]| {
-        serde_json::json!({
-            "name": path.iter().map(|s| serde_json::json!({"Ident": [s, 0]})).collect::<Vec<_>>(),
-            "span": span, "source_text": null, "is_local": true,
-            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}
-        })
+        mir_json::item_meta(
+            &span,
+            path.iter()
+                .map(|s| serde_json::json!({"Ident": [s, 0]}))
+                .collect::<Vec<_>>(),
+            true,
+        )
     };
-    let generics = serde_json::json!({
-        "regions": [], "types": [], "const_generics": [], "trait_refs": []
-    });
+    let generics = mir_json::no_generics();
     let str_ty = serde_json::json!({
         "Adt": {"builtin": "Str", "generics": generics}
     });
     let str_ref = serde_json::json!({"Ref": ["Erased", str_ty, "Shared"]});
-    let err_ty = serde_json::json!({
-        "Adt": {
-            "id": 1,
-            "generics": {
-                "regions": [], "types": [], "const_generics": [], "trait_refs": []
-            }
-        }
-    });
+    let err_ty = serde_json::json!({"Adt": {"id": 1, "generics": mir_json::no_generics()}});
     let result_ty = serde_json::json!({
         "Adt": {
             "id": 0,
@@ -2224,20 +2190,15 @@ fn result_derived_err_fixture() -> Llbc {
     let span = serde_json::json!({"data": {"file_id": 0,
             "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
     let meta = |path: &[&str]| {
-        serde_json::json!({
-            "name": path.iter().map(|s| serde_json::json!({"Ident": [s, 0]})).collect::<Vec<_>>(),
-            "span": span, "source_text": null, "is_local": true,
-            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}
-        })
+        mir_json::item_meta(
+            &span,
+            path.iter()
+                .map(|s| serde_json::json!({"Ident": [s, 0]}))
+                .collect::<Vec<_>>(),
+            true,
+        )
     };
-    let err_ty = serde_json::json!({
-        "Adt": {
-            "id": 1,
-            "generics": {
-                "regions": [], "types": [], "const_generics": [], "trait_refs": []
-            }
-        }
-    });
+    let err_ty = serde_json::json!({"Adt": {"id": 1, "generics": mir_json::no_generics()}});
     result_err_kind_fixture(
         serde_json::json!({"Struct": [
             {"name": "a", "ty": {"Scalar": {"Integer": {"Unsigned": "U8"}}}},
@@ -2282,32 +2243,23 @@ fn non_result_adt_ne_is_unchanged() {
     let span = serde_json::json!({"data": {"file_id": 0,
             "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
     let meta = |path: &[&str]| {
-        serde_json::json!({
-            "name": path.iter().map(|s| serde_json::json!({"Ident": [s, 0]})).collect::<Vec<_>>(),
-            "span": span, "source_text": null, "is_local": true,
-            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}
-        })
+        mir_json::item_meta(
+            &span,
+            path.iter()
+                .map(|s| serde_json::json!({"Ident": [s, 0]}))
+                .collect::<Vec<_>>(),
+            true,
+        )
     };
-    let generics = serde_json::json!({
-        "regions": [], "types": [], "const_generics": [], "trait_refs": []
-    });
+    let generics = mir_json::no_generics();
     let i32_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I32"}}});
-    let choice_ty = serde_json::json!({
-        "Adt": {
-            "id": 0,
-            "generics": {
-                "regions": [], "types": [], "const_generics": [], "trait_refs": []
-            }
-        }
-    });
+    let choice_ty = serde_json::json!({"Adt": {"id": 0, "generics": mir_json::no_generics()}});
     let choice_ref = serde_json::json!({"Ref": ["Erased", choice_ty, "Shared"]});
     let bool_ty = serde_json::json!({"Scalar": "Bool"});
     let place = |id, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": id}, "ty": ty});
-    let file = serde_json::json!({
-        "charon_version": "0.1.201",
-        "has_errors": false,
-        "translated": {
-            "crate_name": "fixture",
+    let file = mir_json::krate(
+        "fixture",
+        serde_json::json!({
             "type_decls": [{
                 "def_id": 0,
                 "item_meta": meta(&["fixture", "Choice"]),
@@ -2328,28 +2280,34 @@ fn non_result_adt_ne_is_unchanged() {
                 {
                     "def_id": 0,
                     "item_meta": meta(&["fixture", "cmp_choice"]),
-                    "signature": {
-                        "is_unsafe": false,
-                        "inputs": [choice_ref.clone(), choice_ref.clone()],
-                        "output": bool_ty.clone()
-                    },
-                    "body": {"Unstructured": {"span": span,
-                        "locals": {"arg_count": 2, "locals": [
+                    "signature": mir_json::signature(
+                        serde_json::json!([choice_ref.clone(), choice_ref.clone()]),
+                        bool_ty.clone(),
+                    ),
+                    "body": mir_json::unstructured(
+                        &span,
+                        2,
+                        serde_json::json!([
                             {"index": 0, "name": null, "span": span, "ty": bool_ty.clone()},
                             {"index": 1, "name": "lhs", "span": span, "ty": choice_ref.clone()},
                             {"index": 2, "name": "rhs", "span": span, "ty": choice_ref.clone()},
                             {"index": 3, "name": null, "span": span, "ty": bool_ty.clone()}
-                        ]},
-                        "body": [
-                            {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": {"Call": {
-                                "call": {
-                                    "func": {"Regular": {"kind": {"Fun": 1}, "generics": generics}},
-                                    "args": [
+                        ]),
+                        serde_json::json!([
+                            mir_json::block(
+                                &span,
+                                serde_json::json!([]),
+                                mir_json::call(
+                                    mir_json::fun(1, &generics),
+                                    serde_json::json!([
                                         {"Read": place(1, &choice_ref)},
                                         {"Read": place(2, &choice_ref)}
-                                    ]}, "dest": place(3, &bool_ty),
-                                "target": 1, "on_unwind": 2
-                            }}}},
+                                    ]),
+                                    place(3, &bool_ty),
+                                    1,
+                                    2,
+                                ),
+                            ),
                             {"statements": [{
                                 "span": span,
                                 "kind": {"Assign": [
@@ -2357,26 +2315,22 @@ fn non_result_adt_ne_is_unchanged() {
                                     {"Use": [{"Read": place(3, &bool_ty)}, "Yes"]}
                                 ]}
                             }], "terminator": {"span": span, "kind": "Return"}},
-                            {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "UnwindResume"}}
-                        ]
-                    }}
+                            mir_json::block(&span, serde_json::json!([]), "UnwindResume"),
+                        ]),
+                    ),
                 },
                 {
                     "def_id": 1,
                     "item_meta": meta(&["fixture", "Choice", "ne"]),
-                    "signature": {
-                        "is_unsafe": false,
-                        "inputs": [choice_ref.clone(), choice_ref.clone()],
-                        "output": bool_ty
-                    },
-                    "body": "Opaque"
-                }
+                    "signature": mir_json::signature(
+                        serde_json::json!([choice_ref.clone(), choice_ref.clone()]),
+                        &bool_ty,
+                    ),
+                    "body": "Opaque",
+                },
             ],
-            "global_decls": [],
-            "trait_decls": [],
-            "trait_impls": []
-        }
-    });
+        }),
+    );
     let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("choice fixture parses");
     let graph = crate::test_support::lower_function(&llbc, "cmp_choice").expect("lower cmp_choice");
     let ops = || graph.blocks.iter().flat_map(|b| b.operations.iter());

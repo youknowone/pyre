@@ -1,3 +1,4 @@
+use crate::test_support::mir_json;
 use majit_charon_reader::{
     Llbc,
     ullbc::{CallKind, FunId, RegularCall, TyRef, Unstructured},
@@ -51,13 +52,13 @@ fn deref_impl_fixture(owner_path: &[&str]) -> (Llbc, RegularCall) {
         "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 10}
     }});
     let meta = |path: &[&str]| {
-        serde_json::json!({
-            "name": path.iter().map(|s| serde_json::json!({"Ident": [s, 0]})).collect::<Vec<_>>(),
-            "span": span.clone(),
-            "source_text": null,
-            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-            "is_local": false
-        })
+        mir_json::item_meta(
+            span.clone(),
+            path.iter()
+                .map(|s| serde_json::json!({"Ident": [s, 0]}))
+                .collect::<Vec<_>>(),
+            false,
+        )
     };
     let owner_adt = serde_json::json!({
         "Adt": {"id": 0, "builtin": null, "generics": {"types": []}}
@@ -78,28 +79,18 @@ fn deref_impl_fixture(owner_path: &[&str]) -> (Llbc, RegularCall) {
     name.push(serde_json::json!({"Ident": ["deref", 0]}));
     let deref_fd = serde_json::json!({
         "def_id": 1,
-        "item_meta": {
-            "name": name,
-            "span": span.clone(),
-            "source_text": null,
-            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-            "is_local": false
-        },
-        "signature": {
-            "is_unsafe": false,
-            "inputs": [{"Ref": [null, owner_adt.clone(), "Shared"]}],
-            "output": {"Tuple": []}
-        },
-        "body": null
+        "item_meta": mir_json::item_meta(span.clone(), &name, false),
+        "signature": mir_json::signature(
+            serde_json::json!([{"Ref": [null, owner_adt.clone(), "Shared"]}]),
+            serde_json::json!({"Tuple": []}),
+        ),
+        "body": null,
     });
-    let file = serde_json::json!({
-        "charon_version": "0.1.201",
-        "has_errors": false,
-        "translated": {
-            "crate_name": "fixture",
+    let file = mir_json::krate(
+        "fixture",
+        serde_json::json!({
             "type_decls": [owner_td],
             "fun_decls": [null, deref_fd],
-            "global_decls": [],
             "trait_decls": [{
                 "def_id": 0,
                 "item_meta": meta(&["core", "ops", "deref", "Deref"]),
@@ -112,9 +103,9 @@ fn deref_impl_fixture(owner_path: &[&str]) -> (Llbc, RegularCall) {
                     "kind": {"TraitMethod": [0, 0]},
                     "skip_binder": {"id": 1}
                 }]
-            }]
-        }
-    });
+            }],
+        }),
+    );
     let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
     let call = serde_json::from_value::<RegularCall>(serde_json::json!({
         "kind": {"Trait": [{
@@ -474,19 +465,12 @@ fn pathbuf_deref_llbc() -> Llbc {
     deref_name.push(serde_json::json!({"Ident": ["deref", 0]}));
     let deref_fd = serde_json::json!({
         "def_id": 1,
-        "item_meta": {
-            "name": deref_name,
-            "span": span.clone(),
-            "source_text": null,
-            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-            "is_local": false
-        },
-        "signature": {
-            "is_unsafe": false,
-            "inputs": [pathbuf_ref.clone()],
-            "output": path_ref.clone()
-        },
-        "body": "Opaque"
+        "item_meta": mir_json::item_meta(span.clone(), &deref_name, false),
+        "signature": mir_json::signature(
+            serde_json::json!([pathbuf_ref.clone()]),
+            path_ref.clone(),
+        ),
+        "body": "Opaque",
     });
     let (unwind, ret) = window_unwind_and_return_blocks();
     let arg = window_place(serde_json::json!({"Local": 1}), &pathbuf_adt);
@@ -494,51 +478,45 @@ fn pathbuf_deref_llbc() -> Llbc {
     let viewer = serde_json::json!({
         "def_id": 0,
         "item_meta": window_meta(&["fixture", "view_pathbuf_deref"], true),
-        "signature": {
-            "is_unsafe": false,
-            "inputs": [pathbuf_adt.clone()],
-            "output": path_ref.clone()
-        },
-        "body": {"Unstructured": {
-            "span": span.clone(),
-            "locals": {"arg_count": 1, "locals": [
+        "signature": mir_json::signature(
+            serde_json::json!([pathbuf_adt.clone()]),
+            path_ref.clone(),
+        ),
+        "body": mir_json::unstructured(
+            span.clone(),
+            1,
+            serde_json::json!([
                 {"index": 0, "name": null, "span": span.clone(), "ty": path_ref.clone()},
                 {"index": 1, "name": "buf", "span": span.clone(), "ty": pathbuf_adt.clone()}
-            ]},
-            "body": [
-                {
-                    "statements": [],
-                    "kind": "Regular",
-                    "terminator": {"span": span.clone(), "kind": {"Call": {
+            ]),
+            serde_json::json!([
+                mir_json::block(
+                    span.clone(),
+                    serde_json::json!([]),
+                    serde_json::json!({"Call": {
                         "call": {
-                            "func": {"Regular": {
-                                "kind": {"Fun": 1},
-                                "generics": gens.clone()
-                            }},
+                            "func": mir_json::fun(1, gens.clone()),
                             "args": [{"Read": arg}],
-                            "safety": "Inherit"
+                            "safety": "Inherit",
                         },
                         "dest": dest,
                         "target": 2,
-                        "on_unwind": 1
-                    }}}
-                },
+                        "on_unwind": 1,
+                    }}),
+                ),
                 unwind,
-                ret
-            ]
-        }}
+                ret,
+            ]),
+        ),
     });
-    let file = serde_json::json!({
-        "charon_version": "0.1.201",
-        "has_errors": false,
-        "translated": {
-            "crate_name": "fixture",
+    let file = mir_json::krate(
+        "fixture",
+        serde_json::json!({
             "type_decls": [
                 opaque(0, &["std", "path", "PathBuf"]),
                 opaque(1, &["std", "path", "Path"])
             ],
             "fun_decls": [viewer, deref_fd],
-            "global_decls": [],
             "trait_decls": [{
                 "def_id": 0,
                 "item_meta": window_meta(&["core", "ops", "deref", "Deref"], false),
@@ -551,9 +529,9 @@ fn pathbuf_deref_llbc() -> Llbc {
                     "kind": {"TraitMethod": [0, 0]},
                     "skip_binder": {"id": 1}
                 }]
-            }]
-        }
-    });
+            }],
+        }),
+    );
     Llbc::from_slice(file.to_string().as_bytes()).expect("PathBuf deref fixture Llbc parses")
 }
 
@@ -606,30 +584,22 @@ fn bits_fixture() -> (Llbc, TyRef, TyRef) {
     let bits_fd = |def_id: u64, name: Vec<serde_json::Value>| {
         serde_json::json!({
             "def_id": def_id,
-            "item_meta": {
-                "name": name,
-                "span": span.clone(),
-                "source_text": null,
-                "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-                "is_local": true
-            },
-            "signature": {
-                "is_unsafe": false,
-                "inputs": [flags_ref.clone()],
-                "output": u32_ty.clone()
-            },
-            "body": {"Unstructured": {
-                "span": span.clone(),
-                "locals": {"arg_count": 1, "locals": []},
-                "body": []
-            }}
+            "item_meta": mir_json::item_meta(span.clone(), &name, true),
+            "signature": mir_json::signature(
+                serde_json::json!([flags_ref.clone()]),
+                u32_ty.clone(),
+            ),
+            "body": mir_json::unstructured(
+                span.clone(),
+                1,
+                serde_json::json!([]),
+                serde_json::json!([]),
+            ),
         })
     };
-    let file = serde_json::json!({
-        "charon_version": "0.1.201",
-        "has_errors": false,
-        "translated": {
-            "crate_name": "fixture",
+    let file = mir_json::krate(
+        "fixture",
+        serde_json::json!({
             "type_decls": [{
                 "def_id": 0,
                 "item_meta": window_meta(
@@ -648,11 +618,8 @@ fn bits_fixture() -> (Llbc, TyRef, TyRef) {
                 ]),
                 bits_fd(2, vec![ident("application"), ident("bits")]),
             ],
-            "global_decls": [],
-            "trait_decls": [],
-            "trait_impls": [],
-        }
-    });
+        }),
+    );
     let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
     let src = TyRef::Other(flags_ref.into());
     let dest = TyRef::Other(u32_ty.into());

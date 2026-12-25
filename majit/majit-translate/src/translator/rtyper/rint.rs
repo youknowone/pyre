@@ -1533,6 +1533,7 @@ mod tests {
         KnownType, SomeChar, SomeInteger, SomeUnicodeCodePoint, SomeValue,
     };
     use crate::flowspace::model::Variable;
+    use crate::test_support::mir_json;
     use crate::translator::rtyper::llinterp::eval_funcptr;
     use crate::translator::rtyper::lltypesystem::lltype::{
         _getconcretetype, build_number, getfunctionptr, signed_long_long_for,
@@ -2603,13 +2604,13 @@ mod tests {
             }})
         }
         fn meta(path: &[&str]) -> serde_json::Value {
-            serde_json::json!({
-                "name": path.iter().map(|s| serde_json::json!({"Ident": [s, 0]})).collect::<Vec<_>>(),
-                "span": span(),
-                "source_text": null,
-                "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-                "is_local": true
-            })
+            mir_json::item_meta(
+                span(),
+                path.iter()
+                    .map(|s| serde_json::json!({"Ident": [s, 0]}))
+                    .collect::<Vec<_>>(),
+                true,
+            )
         }
         fn local(i: u64, ty: &serde_json::Value) -> serde_json::Value {
             serde_json::json!({"index": i, "name": null, "span": span(), "ty": ty})
@@ -2667,33 +2668,33 @@ mod tests {
             })
         }
         fn assign_return(rhs: serde_json::Value, ret_ty: &serde_json::Value) -> serde_json::Value {
-            serde_json::json!({
-                "statements": [{
+            mir_json::block(
+                span(),
+                serde_json::json!([{
                     "span": span(),
                     "kind": {"Assign": [
                         place(serde_json::json!({"Local": 0}), ret_ty),
                         rhs
                     ]}
-                }],
-                "kind": "Regular",
-                "terminator": {"span": span(), "kind": "Return"}
-            })
+                }]),
+                "Return",
+            )
         }
 
         let utf8_adt = serde_json::json!({
-            "Adt": {"id": 0, "builtin": null, "generics": {"regions": [], "types": [], "const_generics": [], "trait_refs": []}}
+            "Adt": {"id": 0, "builtin": null, "generics": mir_json::no_generics()},
         });
         let key_adt = serde_json::json!({
-            "Adt": {"id": 1, "builtin": null, "generics": {"regions": [], "types": [], "const_generics": [], "trait_refs": []}}
+            "Adt": {"id": 1, "builtin": null, "generics": mir_json::no_generics()},
         });
         let obj_adt = serde_json::json!({
-            "Adt": {"id": 2, "builtin": null, "generics": {"regions": [], "types": [], "const_generics": [], "trait_refs": []}}
+            "Adt": {"id": 2, "builtin": null, "generics": mir_json::no_generics()},
         });
         let obj_key_adt = serde_json::json!({
-            "Adt": {"id": 3, "builtin": null, "generics": {"regions": [], "types": [], "const_generics": [], "trait_refs": []}}
+            "Adt": {"id": 3, "builtin": null, "generics": mir_json::no_generics()},
         });
         let vec_adt = serde_json::json!({
-            "Adt": {"id": 4, "builtin": null, "generics": {"regions": [], "types": [], "const_generics": [], "trait_refs": []}}
+            "Adt": {"id": 4, "builtin": null, "generics": mir_json::no_generics()},
         });
         let utf8_ptr = serde_json::json!({"RawPtr": [utf8_adt, "Mut"]});
         let key_ty = serde_json::json!({"Value": [0, key_adt]});
@@ -2787,14 +2788,11 @@ mod tests {
                 &obj_key_ty,
             ),
         );
-        let file = serde_json::json!({
-            "charon_version": "0.1.201",
-            "has_errors": false,
-            "translated": {
-                "crate_name": "fixture",
+        let file = mir_json::krate(
+            "fixture",
+            serde_json::json!({
                 "type_decls": [utf8, key, obj, obj_key, vec_decl],
                 "fun_decls": [wrap, read, recv, wrap_obj],
-                "global_decls": [],
                 "trait_decls": [{
                     "def_id": 0,
                     "item_meta": meta(&["majit_gc", "header", "GcType"])
@@ -2806,9 +2804,9 @@ mod tests {
                             "Adt": {"id": 2, "builtin": null, "generics": {"types": []}}
                         }]}]}
                     }
-                }]
-            }
-        });
+                }],
+            }),
+        );
         let llbc = majit_charon_reader::Llbc::from_slice(file.to_string().as_bytes())
             .expect("str-pointer newtype fixture parses");
 

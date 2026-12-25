@@ -2049,6 +2049,7 @@ mod tests {
         parse_exception_class_overrides, parse_immutable_entry_list,
     };
     use crate::model::ImmutableRank;
+    use crate::test_support::mir_json;
     use std::collections::{HashMap, HashSet};
 
     #[test]
@@ -2642,13 +2643,13 @@ mod tests {
             }
         });
         let item_meta = |path: &[&str]| {
-            serde_json::json!({
-                "name": path.iter().map(|s| serde_json::json!({"Ident": [s, 0]})).collect::<Vec<_>>(),
-                "span": span,
-                "source_text": null,
-                "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true},
-                "is_local": true
-            })
+            mir_json::item_meta(
+                &span,
+                path.iter()
+                    .map(|s| serde_json::json!({"Ident": [s, 0]}))
+                    .collect::<Vec<_>>(),
+                true,
+            )
         };
         let file = serde_json::json!({
             "charon_version": "t",
@@ -2891,13 +2892,13 @@ mod tests {
     fn item_meta(path: &[&str]) -> serde_json::Value {
         let span = serde_json::json!({"data": {"file_id": 0,
             "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
-        serde_json::json!({
-            "name": path.iter().map(|segment| serde_json::json!({"Ident": [segment, 0]})).collect::<Vec<_>>(),
-            "span": span,
-            "source_text": null,
-            "is_local": true,
-            "attr_info": {"attributes": [], "inline": null, "rename": null, "public": true}
-        })
+        mir_json::item_meta(
+            &span,
+            path.iter()
+                .map(|segment| serde_json::json!({"Ident": [segment, 0]}))
+                .collect::<Vec<_>>(),
+            true,
+        )
     }
 
     fn enum_type(id: u64, path: &[&str], variants: &[&str]) -> serde_json::Value {
@@ -2940,18 +2941,10 @@ mod tests {
         types: Vec<serde_json::Value>,
         globals: Vec<serde_json::Value>,
     ) -> majit_charon_reader::Llbc {
-        let file = serde_json::json!({
-            "charon_version": "0.1.201",
-            "has_errors": false,
-            "translated": {
-                "crate_name": "fixture",
-                "type_decls": types,
-                "fun_decls": [],
-                "global_decls": globals,
-                "trait_decls": [],
-                "trait_impls": []
-            }
-        });
+        let file = mir_json::krate(
+            "fixture",
+            serde_json::json!({"type_decls": types, "global_decls": globals}),
+        );
         majit_charon_reader::Llbc::from_slice(file.to_string().as_bytes())
             .expect("hint fixture parses")
     }
