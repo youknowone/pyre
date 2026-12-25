@@ -8306,6 +8306,25 @@ fn f1_index_of_u32_field_is_data_and_len() {
         "Tuple<&[u32], u32> from slice::index of a field is FatData/FatLen; graph={}",
         graph.dump()
     );
+    // The field's data word is an address: it becomes the array pointer for
+    // `direct_ptradd` and an address again before it is stored.
+    let leafs = window_call_leafs(&graph);
+    let order: Vec<&str> = leafs
+        .iter()
+        .map(String::as_str)
+        .filter(|leaf| {
+            matches!(
+                *leaf,
+                "cast" | "direct_ptradd" | "cast_ptr_to_int" | "r_uint"
+            )
+        })
+        .collect();
+    assert_eq!(
+        order,
+        ["cast", "direct_ptradd", "cast_ptr_to_int", "r_uint"],
+        "graph={}",
+        graph.dump()
+    );
 }
 
 /// A Call dest whose callee returns leftover `&[u32]` threads `{data, len}`
