@@ -2670,8 +2670,13 @@ fn a_resume_inside_a_promoted_switch_arm_is_walked() {
     let blocked_arm = code.len();
     code.extend(residual_call_with_funcbox(2));
     code.extend(void_return());
+    // An arm holding an inline call whose callee does not resolve and an
+    // `abort`: neither counts against a resume pc in another arm.
+    let unread_arm = code.len();
+    code.extend(inline_call_with_descr(9));
+    code.extend(abort_op());
 
-    let descr_refs = switch_descr_pool(&[(0, clean_arm), (1, blocked_arm)]);
+    let descr_refs = switch_descr_pool(&[(0, clean_arm), (1, blocked_arm), (2, unread_arm)]);
     let resume = |pc| {
         super::inline_call::summarize_body_blockers_resume_in(
             pc,
@@ -2689,6 +2694,8 @@ fn a_resume_inside_a_promoted_switch_arm_is_walked() {
     let blocked = resume(blocked_arm);
     assert!(!blocked.body_not_walked);
     assert_eq!(blocked.blocker_effect_free, Some(symbolic));
+
+    assert!(resume(unread_arm).body_not_walked);
 }
 
 /// An `abort` only in a handler that protects an earlier call is not a
