@@ -1726,9 +1726,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn two_creation_points_of_different_owners_are_kept() {
-        let mut graph = FunctionGraph::new("two_mallocs_diff_type");
+    fn check_two_owners_creation_points_are_kept(name: &str, stamp_objectptr: bool) {
+        let mut graph = FunctionGraph::new(name);
         let entry = graph.startblock;
         let cond = input_int(&mut graph, entry, "cond");
         let t = graph.create_block();
@@ -1736,7 +1735,6 @@ mod tests {
         let (m, m_args) = graph.create_block_with_arg_vars(1);
         graph.set_branch(entry, cond, t, vec![], f, vec![]);
         let p1 = news(&mut graph, t);
-        graph.set_goto(t, m, vec![p1]);
         let p2 = graph
             .push_op_var(
                 f,
@@ -1747,6 +1745,11 @@ mod tests {
                 true,
             )
             .unwrap();
+        if stamp_objectptr {
+            p1.set_concretetype(Some(OBJECTPTR.clone()));
+            p2.set_concretetype(Some(OBJECTPTR.clone()));
+        }
+        graph.set_goto(t, m, vec![p1]);
         graph.set_goto(f, m, vec![p2]);
         let v = m_args[0].clone();
         let r = graph
@@ -1763,12 +1766,18 @@ mod tests {
             .unwrap();
         graph.set_return(m, Some(r));
         let n = remove_simple_mallocs(&mut graph, &layout_s, &|_| false);
-        assert_eq!(n, 0);
+        assert_eq!(n, 0, "{name}");
         let news: Vec<_> = graph
             .iter_block_ops()
             .filter(|(_, op)| matches!(&op.kind, OpKind::New { .. }))
             .collect();
-        assert_eq!(news.len(), 2, "mallocs of two owners are kept");
+        assert_eq!(news.len(), 2, "{name}: mallocs of two owners are kept");
+    }
+
+    #[test]
+    fn two_owners_creation_points_are_kept() {
+        check_two_owners_creation_points_are_kept("two_mallocs_diff_type", false);
+        check_two_owners_creation_points_are_kept("two_owners_objectptr", true); // stamped OBJECTPTR
     }
 
     #[test]
@@ -2876,53 +2885,6 @@ mod tests {
             matches!(read, Some(OpKind::ConstInt(0))),
             "unread provider field is the zero default, got {read:?}"
         );
-    }
-
-    #[test]
-    fn two_owners_stamped_objectptr_are_kept() {
-        let mut graph = FunctionGraph::new("two_owners_objectptr");
-        let entry = graph.startblock;
-        let cond = input_int(&mut graph, entry, "cond");
-        let t = graph.create_block();
-        let f = graph.create_block();
-        let (m, m_args) = graph.create_block_with_arg_vars(1);
-        graph.set_branch(entry, cond, t, vec![], f, vec![]);
-        let p1 = news(&mut graph, t);
-        p1.set_concretetype(Some(OBJECTPTR.clone()));
-        graph.set_goto(t, m, vec![p1]);
-        let p2 = graph
-            .push_op_var(
-                f,
-                OpKind::New {
-                    owner: "T".into(),
-                    owner_id: None,
-                },
-                true,
-            )
-            .unwrap();
-        p2.set_concretetype(Some(OBJECTPTR.clone()));
-        graph.set_goto(f, m, vec![p2]);
-        let v = m_args[0].clone();
-        let r = graph
-            .push_op_var(
-                m,
-                OpKind::FieldRead {
-                    base: v,
-                    field: field_a(),
-                    ty: ValueType::Int,
-                    pure: false,
-                },
-                true,
-            )
-            .unwrap();
-        graph.set_return(m, Some(r));
-        let n = remove_simple_mallocs(&mut graph, &layout_s, &|_| false);
-        assert_eq!(n, 0);
-        let news: Vec<_> = graph
-            .iter_block_ops()
-            .filter(|(_, op)| matches!(&op.kind, OpKind::New { .. }))
-            .collect();
-        assert_eq!(news.len(), 2, "two owners stamped OBJECTPTR are kept");
     }
 
     #[test]

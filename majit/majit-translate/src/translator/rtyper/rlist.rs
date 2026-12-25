@@ -15113,85 +15113,61 @@ mod tests {
         );
     }
 
-    /// The resized `ll_getitem_fast` helper body asserts
-    /// `index < l.length` (`lltypesystem/rlist.py` `ll_getitem_fast`)
-    /// then reads the `items` array out of the header:
-    /// `getfield(l, "length")` → `int_lt` → `debug_assert` →
-    /// `getfield(l, "items")` → `getarrayitem(items, index)`.
+    /// The resized `ll_getitem_fast` / `ll_setitem_fast` helper bodies
+    /// (`lltypesystem/rlist.py` `ll_getitem_fast` / `ll_setitem_fast`)
+    /// assert `index < l.length` then read the `items` array out of the
+    /// header: `getfield(l, "length")` → `int_lt` → `debug_assert` →
+    /// `getfield(l, "items")` → `getarrayitem` / `setarrayitem`.
     #[test]
-    fn build_ll_getitem_fast_helper_reads_items_then_getarrayitem() {
+    fn build_ll_getitem_and_setitem_fast_helpers_read_items_then_array_op() {
+        type Build = fn(&str, LowLevelType, LowLevelType) -> Result<PyGraph, TyperError>;
         let rtyper = fresh_rtyper();
         let repr = ListRepr::new(&rtyper, signed_repr() as Arc<dyn Repr>).expect("ListRepr::new");
-        let pygraph = build_ll_getitem_fast_helper_graph(
-            "ll_getitem_fast",
-            repr.lowleveltype().clone(),
-            LowLevelType::Signed,
-        )
-        .expect("build_ll_getitem_fast_helper_graph");
-        let graph = pygraph.graph.borrow();
-        let ops: Vec<_> = graph
-            .startblock
-            .borrow()
-            .operations
-            .iter()
-            .map(|op| op.opname.clone())
-            .collect();
-        assert_eq!(
-            ops,
-            vec![
-                "getfield",
-                "int_lt",
-                "debug_assert",
-                "getfield",
-                "getarrayitem"
-            ]
-        );
+        let ptr = repr.lowleveltype().clone();
+        for (name, build, last) in [
+            (
+                "getitem",
+                build_ll_getitem_fast_helper_graph as Build,
+                "getarrayitem",
+            ),
+            (
+                "setitem",
+                build_ll_setitem_fast_helper_graph as Build,
+                "setarrayitem",
+            ),
+        ] {
+            let helper_name = format!("ll_{name}_fast");
+            let pygraph = build(&helper_name, ptr.clone(), LowLevelType::Signed)
+                .unwrap_or_else(|_| panic!("{name}: build_ll_{name}_fast_helper_graph"));
+            let graph = pygraph.graph.borrow();
+            let ops: Vec<_> = graph
+                .startblock
+                .borrow()
+                .operations
+                .iter()
+                .map(|op| op.opname.clone())
+                .collect();
+            assert_eq!(
+                ops,
+                vec![
+                    "getfield".to_string(),
+                    "int_lt".to_string(),
+                    "debug_assert".to_string(),
+                    "getfield".to_string(),
+                    last.to_string(),
+                ],
+                "{name}"
+            );
+        }
     }
 
-    /// The resized `ll_setitem_fast` helper body reads the `items` array
-    /// out of the `length`/`items` header struct before storing:
-    /// `getfield(l, "items")` → `setarrayitem(items, index, item)`.
-    #[test]
-    fn build_ll_setitem_fast_helper_reads_items_then_setarrayitem() {
-        let rtyper = fresh_rtyper();
-        let repr = ListRepr::new(&rtyper, signed_repr() as Arc<dyn Repr>).expect("ListRepr::new");
-        let pygraph = build_ll_setitem_fast_helper_graph(
-            "ll_setitem_fast",
-            repr.lowleveltype().clone(),
-            LowLevelType::Signed,
-        )
-        .expect("build_ll_setitem_fast_helper_graph");
-        let graph = pygraph.graph.borrow();
-        let ops: Vec<_> = graph
-            .startblock
-            .borrow()
-            .operations
-            .iter()
-            .map(|op| op.opname.clone())
-            .collect();
-        assert_eq!(
-            ops,
-            vec![
-                "getfield",
-                "int_lt",
-                "debug_assert",
-                "getfield",
-                "setarrayitem"
-            ]
-        );
-    }
-
-    /// `slice.reverse()` rtypes through `rtype_method("reverse")` to a
-    /// `direct_call(ll_reverse, v_lst)` (`rlist.py`); `reverse`
-    /// returns `None` (void), and the path calls
-    /// `hop.exception_cannot_occur()`.
-    #[test]
-    fn fixed_size_list_reverse_emits_direct_call_to_ll_reverse() {
+    fn check_list_reverse(
+        name: &str,
+        resized: bool,
+        make_repr: impl FnOnce(&Rc<RPythonTyper>) -> Arc<dyn Repr>,
+    ) {
         let (_ann, rtyper) = initialized_rtyper();
-        let list_repr: Arc<FixedSizeListRepr> = Arc::new(
-            FixedSizeListRepr::new(&rtyper, signed_repr() as Arc<dyn Repr>)
-                .expect("FixedSizeListRepr::new"),
-        );
+        let list_repr = make_repr(&rtyper);
         let list_lltype = list_repr.lowleveltype().clone();
         let llops = empty_llops(&rtyper);
         let v_list = typed_var(list_lltype);
@@ -15209,18 +15185,38 @@ mod tests {
                 None,
                 SomeValue::Integer(SomeInteger::new(false, false)),
                 /* mutated */ true,
-                /* resized */ false,
+                resized,
             )))]);
-        hop.args_r
-            .borrow_mut()
-            .extend([Some(list_repr.clone() as Arc<dyn Repr>)]);
+        hop.args_r.borrow_mut().extend([Some(list_repr.clone())]);
 
         let result = list_repr
             .rtype_method("reverse", &hop)
-            .unwrap_or_else(|err| panic!("list reverse: {err:?}"));
-        assert!(result.is_some());
-        assert_eq!(only_call(&llops), "ll_reverse");
-        assert!(llops.borrow()._called_exception_is_here_or_cannot_occur);
+            .unwrap_or_else(|err| panic!("{name}: list reverse: {err:?}"));
+        assert!(result.is_some(), "{name}");
+        assert_eq!(only_call(&llops), "ll_reverse", "{name}");
+        assert!(
+            llops.borrow()._called_exception_is_here_or_cannot_occur,
+            "{name}"
+        );
+    }
+
+    /// `slice.reverse()` rtypes through `rtype_method("reverse")` to a
+    /// `direct_call(ll_reverse, v_lst)` (`rlist.py`); `reverse`
+    /// returns `None` (void), and the path calls
+    /// `hop.exception_cannot_occur()`.
+    #[test]
+    fn list_reverse_emits_direct_call_to_ll_reverse() {
+        check_list_reverse("fixed", false, |rtyper| {
+            Arc::new(
+                FixedSizeListRepr::new(rtyper, signed_repr() as Arc<dyn Repr>)
+                    .expect("FixedSizeListRepr::new"),
+            ) as Arc<dyn Repr>
+        });
+        check_list_reverse("resized", true, |rtyper| {
+            // ListRepr inherits reverse from the common base (`rlist.py`).
+            Arc::new(ListRepr::new(rtyper, signed_repr() as Arc<dyn Repr>).expect("ListRepr::new"))
+                as Arc<dyn Repr>
+        });
     }
 
     /// An unknown method name surfaces a `TyperError` so the subject stays
@@ -15314,47 +15310,6 @@ mod tests {
             ]),
             "expected the read-both-before-write swap body, got {block_op_seqs:?}"
         );
-    }
-
-    /// The resized [`ListRepr`] inherits `reverse` from the common base
-    /// (`rlist.py:138-143`); it rtypes through `rtype_method("reverse")` to a
-    /// `direct_call(ll_reverse, v_lst)` just like `FixedSizeListRepr`, and the
-    /// path calls `hop.exception_cannot_occur()`.
-    #[test]
-    fn resized_list_reverse_emits_direct_call_to_ll_reverse() {
-        let (_ann, rtyper) = initialized_rtyper();
-        let list_repr: Arc<ListRepr> = Arc::new(
-            ListRepr::new(&rtyper, signed_repr() as Arc<dyn Repr>).expect("ListRepr::new"),
-        );
-        let list_lltype = list_repr.lowleveltype().clone();
-        let llops = empty_llops(&rtyper);
-        let v_list = typed_var(list_lltype);
-        let v_result = typed_var(LowLevelType::Void);
-        let hop = operation(
-            &rtyper,
-            &llops,
-            "simple_call",
-            vec![Hlvalue::Variable(v_list)],
-            Hlvalue::Variable(v_result),
-        );
-        hop.args_s
-            .borrow_mut()
-            .extend([SomeValue::List(SomeList::new(ListDef::new(
-                None,
-                SomeValue::Integer(SomeInteger::new(false, false)),
-                /* mutated */ true,
-                /* resized */ true,
-            )))]);
-        hop.args_r
-            .borrow_mut()
-            .extend([Some(list_repr.clone() as Arc<dyn Repr>)]);
-
-        let result = list_repr
-            .rtype_method("reverse", &hop)
-            .unwrap_or_else(|err| panic!("resized list reverse: {err:?}"));
-        assert!(result.is_some());
-        assert_eq!(only_call(&llops), "ll_reverse");
-        assert!(llops.borrow()._called_exception_is_here_or_cannot_occur);
     }
 
     /// The resized `ll_reverse` is the same four-block swap loop as the
@@ -18458,65 +18413,56 @@ mod tests {
         .expect("build_ll_pop_default_helper_graph")
     }
 
-    /// rlist.py `ll_pop_default` with `func is dum_checkidx`: empty list
-    /// raises IndexError; the live path calls `ll_getitem_fast` and
+    /// rlist.py `ll_pop_default`: `dum_checkidx` raises IndexError on an
+    /// empty list; `dum_nocheck` does not. Both call `ll_getitem_fast` and
     /// `_ll_list_resize_le`.
     #[test]
-    fn build_ll_pop_default_checked_raises_indexerror_on_empty() {
-        let (ann, rtyper) = initialized_rtyper();
-        let helper = mint_ll_pop_default_for_test(
-            &rtyper,
-            resized_list_lltype(),
-            LowLevelType::Signed,
-            /* checkidx */ true,
-        );
-        assert_eq!(helper.func.name, "ll_pop_default");
-        assert_eq!(
-            count_links_to_exceptblock(&helper),
-            1,
-            "checked ll_pop_default raises IndexError when length == 0"
-        );
-        let inner = helper.graph.borrow();
-        let callees = direct_call_callees(&inner);
-        assert!(
-            callees.iter().any(|(_, name)| name == "ll_getitem_fast"),
-            "checked ll_pop_default must call ll_getitem_fast, got {callees:?}"
-        );
-        assert!(
-            callees.iter().any(|(_, name)| name == "_ll_list_resize_le"),
-            "checked ll_pop_default must call _ll_list_resize_le, got {callees:?}"
-        );
-        let _keep = ann;
-    }
-
-    /// rlist.py `ll_pop_default` with `func is dum_nocheck`: no IndexError
-    /// raise, still calls `ll_getitem_fast` and `_ll_list_resize_le`.
-    #[test]
-    fn build_ll_pop_default_nocheck_has_no_indexerror_raise() {
-        let (ann, rtyper) = initialized_rtyper();
-        let helper = mint_ll_pop_default_for_test(
-            &rtyper,
-            resized_list_lltype(),
-            LowLevelType::Signed,
-            /* checkidx */ false,
-        );
-        assert_eq!(helper.func.name, "ll_pop_default_nocheck");
-        assert_eq!(
-            count_links_to_exceptblock(&helper),
-            0,
-            "nocheck ll_pop_default must not raise IndexError"
-        );
-        let inner = helper.graph.borrow();
-        let callees = direct_call_callees(&inner);
-        assert!(
-            callees.iter().any(|(_, name)| name == "ll_getitem_fast"),
-            "nocheck ll_pop_default must call ll_getitem_fast, got {callees:?}"
-        );
-        assert!(
-            callees.iter().any(|(_, name)| name == "_ll_list_resize_le"),
-            "nocheck ll_pop_default must call _ll_list_resize_le, got {callees:?}"
-        );
-        let _keep = ann;
+    fn build_ll_pop_default_checkidx_controls_indexerror_on_empty() {
+        for (name, checkidx, helper_name, excepts, except_msg) in [
+            (
+                "checked",
+                true,
+                "ll_pop_default",
+                1usize,
+                "checked ll_pop_default raises IndexError when length == 0",
+            ),
+            (
+                "nocheck",
+                false,
+                "ll_pop_default_nocheck",
+                0,
+                "nocheck ll_pop_default must not raise IndexError",
+            ),
+        ] {
+            let (ann, rtyper) = initialized_rtyper();
+            let helper = mint_ll_pop_default_for_test(
+                &rtyper,
+                resized_list_lltype(),
+                LowLevelType::Signed,
+                checkidx,
+            );
+            assert_eq!(helper.func.name, helper_name, "{name}");
+            assert_eq!(
+                count_links_to_exceptblock(&helper),
+                excepts,
+                "{name}: {except_msg}"
+            );
+            let inner = helper.graph.borrow();
+            let callees = direct_call_callees(&inner);
+            assert!(
+                callees
+                    .iter()
+                    .any(|(_, callee)| callee == "ll_getitem_fast"),
+                "{name}: {helper_name} must call ll_getitem_fast, got {callees:?}"
+            );
+            assert!(
+                callees
+                    .iter()
+                    .any(|(_, callee)| callee == "_ll_list_resize_le"),
+                "{name}: {helper_name} must call _ll_list_resize_le, got {callees:?}"
+            );
+            let _keep = ann;
+        }
     }
 
     /// `ll_null_item` is a nullptr for Ptr items (`rlist.py`): write it

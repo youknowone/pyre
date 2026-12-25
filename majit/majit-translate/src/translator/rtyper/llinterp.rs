@@ -7607,37 +7607,29 @@ mod tests {
         .expect("nested struct")
     }
 
+    /// `LLFrame.op_getfield` / `op_getinteriorfield`: a container field or
+    /// interior pointer raises AssertionError.
     #[test]
-    fn getfield_of_container_field_raises() {
-        // `LLFrame.op_getfield`: container field (inlined sub-struct) is
-        // `AssertionError`, not a value.
-        let mut frame = dummy_frame();
-        let p = nested_struct_ptr();
-        let err = frame
-            .getoperationhandler(
-                "getfield",
-                &[LLValue::Ptr(Box::new(p)), LLValue::Str("sub".into())],
-                None,
-            )
-            .expect_err("container field")
-            .into_task_error();
-        assert!(err.message.contains("AssertionError"), "{}", err.message);
-    }
-
-    #[test]
-    fn getinteriorfield_of_interior_pointer_raises() {
-        // `LLFrame.op_getinteriorfield`: walking to an inlined Raw sub-struct
-        // of a Gc parent lands on `_interior_ptr`.
-        let mut frame = dummy_frame();
-        let p = nested_struct_ptr();
-        let err = frame
-            .getoperationhandler(
-                "getinteriorfield",
-                &[LLValue::Ptr(Box::new(p)), LLValue::Str("sub".into())],
-                None,
-            )
-            .expect_err("interior pointer")
-            .into_task_error();
-        assert!(err.message.contains("AssertionError"), "{}", err.message);
+    fn getfield_and_getinteriorfield_of_container_raise() {
+        for (op, expect) in [
+            ("getfield", "container field"),
+            ("getinteriorfield", "interior pointer"),
+        ] {
+            let mut frame = dummy_frame();
+            let p = nested_struct_ptr();
+            let err = frame
+                .getoperationhandler(
+                    op,
+                    &[LLValue::Ptr(Box::new(p)), LLValue::Str("sub".into())],
+                    None,
+                )
+                .expect_err(expect)
+                .into_task_error();
+            assert!(
+                err.message.contains("AssertionError"),
+                "{op}: {}",
+                err.message
+            );
+        }
     }
 }

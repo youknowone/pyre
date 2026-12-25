@@ -3448,29 +3448,37 @@ mod foriter_delivery_tests {
         fbw_store_journal_reset();
     }
 
-    /// Two FOR_ITERs of one frame can be in flight at once (an outer `list`
-    /// loop through the residual leg, a `range` body inside it through the
-    /// specialised leg). The deliver site can only push at the header the
-    /// frame is parked on, so the take must select on that coordinate: taking
-    /// the most-recent entry returns a body pc this frame will refuse AND
-    /// discards the entry it could have delivered, losing the outer iteration.
-    #[test]
-    fn take_selects_the_entry_the_parked_frame_can_accept_not_the_most_recent() {
+    fn check_foriter_take(name: &str, match_header: bool) {
         let _test_gil = crate::TestGilGuard::acquire();
         fbw_store_journal_reset();
         let lf = loop_frame();
-        let outer = 1usize as pyre_object::PyObjectRef;
-        let inner = 2usize as pyre_object::PyObjectRef;
-        fbw_foriter_inflight_capture(OWNER, outer, InflightForiterBody::Py(lf.outer_body), false);
-        fbw_foriter_inflight_capture(OWNER, inner, InflightForiterBody::Py(lf.inner_body), false);
-
-        // Parked at the OUTER header, whose fallthrough body pc is the outer loop's body pc.
+        let first = 1usize as pyre_object::PyObjectRef;
+        let second = 2usize as pyre_object::PyObjectRef;
+        fbw_foriter_inflight_capture(OWNER, first, InflightForiterBody::Py(lf.outer_body), false);
+        fbw_foriter_inflight_capture(OWNER, second, InflightForiterBody::Py(lf.inner_body), false);
+        let (header, expected) = if match_header {
+            (lf.outer_header, (first, lf.outer_body))
+        } else {
+            (lf.not_a_header, (second, lf.inner_body))
+        };
         assert_eq!(
-            fbw_foriter_inflight_take(0, lf.addr(), lf.outer_header),
-            Some((outer, lf.outer_body))
+            fbw_foriter_inflight_take(0, lf.addr(), header),
+            Some(expected),
+            "{name}"
         );
-
         fbw_store_journal_reset();
+    }
+
+    /// Take selects the entry the parked frame can accept: the most recent one
+    /// may carry a body pc this frame refuses, and taking it would discard the
+    /// entry the frame could have delivered. With no matching header the most
+    /// recent entry stands.
+    #[test]
+    fn take_selects_parked_frame_or_falls_back_to_most_recent() {
+        // outer header, not the most recent entry
+        check_foriter_take("parked_outer", true);
+        // not a header: most-recent entry stands
+        check_foriter_take("no_match", false);
     }
 
     /// Two activations of one loop body are two `MIFrame`s
@@ -3531,27 +3539,6 @@ mod foriter_delivery_tests {
             None
         );
         assert_eq!(FBW_FORITER_INFLIGHT.with(|c| c.borrow().len()), 0);
-        fbw_store_journal_reset();
-    }
-
-    /// With no entry the parked frame can accept, the single-slot most-recent
-    /// behaviour stands: the deliver site refuses on its header check exactly
-    /// as before, so this change never widens what gets pushed.
-    #[test]
-    fn take_falls_back_to_the_most_recent_entry_when_none_matches_the_frame() {
-        let _test_gil = crate::TestGilGuard::acquire();
-        fbw_store_journal_reset();
-        let lf = loop_frame();
-        let older = 1usize as pyre_object::PyObjectRef;
-        let newer = 2usize as pyre_object::PyObjectRef;
-        fbw_foriter_inflight_capture(OWNER, older, InflightForiterBody::Py(lf.outer_body), false);
-        fbw_foriter_inflight_capture(OWNER, newer, InflightForiterBody::Py(lf.inner_body), false);
-
-        assert_eq!(
-            fbw_foriter_inflight_take(0, lf.addr(), lf.not_a_header),
-            Some((newer, lf.inner_body))
-        );
-
         fbw_store_journal_reset();
     }
 

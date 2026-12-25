@@ -14956,70 +14956,95 @@ mod tests {
     /// direct-compare `ptr_eq` landmine is now covered by the
     /// `d.keyeq`-fallback wiring in `build_ll_dict_lookup_helper_graph`
     /// (`ll_streq`, via `key_repr.get_ll_eq_function()`), so
-    /// `OrderedDictRepr::rtype_getitem` succeeds like the int-key case.
+    /// `OrderedDictRepr::rtype_getitem` / `rtype_delitem` succeed like the
+    /// int-key case.
     #[test]
-    fn ordereddictrepr_rtype_getitem_str_key_emits_direct_call_chain() {
-        let ann = Rc::new(RPythonAnnotator::new(None, None, None, false));
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper.initialize_exceptiondata().expect("rtyper init");
-        let dictdef = DictDef::new(
-            None,
-            SomeValue::String(SomeString::new(false, false)),
-            SomeValue::Integer(SomeInteger::default()),
-            false,
-            false,
-            false,
-        );
-        let repr = Arc::new(
-            OrderedDictRepr::new(
-                rtyper.clone(),
-                string_repr() as Arc<dyn Repr>,
-                signed_repr() as Arc<dyn Repr>,
-                dictdef,
-                None,
-                false,
-                false,
-            )
-            .expect("ordered dict repr"),
-        );
-        let dict_lltype = repr.lowleveltype().clone();
-        let llops = empty_llops(&rtyper);
-
-        let v_dict = typed_var(dict_lltype);
-        let v_key = typed_var(string_repr().lowleveltype().clone());
-        let v_result = typed_var(LowLevelType::Signed);
-
-        let hop = HighLevelOp::new(
-            rtyper,
-            SpaceOperation::new(
-                "getitem".to_string(),
-                vec![Hlvalue::Variable(v_dict), Hlvalue::Variable(v_key)],
-                Hlvalue::Variable(v_result),
+    fn ordereddictrepr_rtype_getitem_and_delitem_str_key_emit_direct_call_chain() {
+        for (name, opname, result_ty, helper) in [
+            (
+                "getitem",
+                "getitem",
+                LowLevelType::Signed,
+                "ll_dict_getitem",
             ),
-            vec![],
-            llops.clone(),
-        );
-        hop.args_v.borrow_mut().extend(hop.spaceop.args.clone());
-        hop.args_s
-            .borrow_mut()
-            .extend([SomeValue::Impossible, SomeValue::Impossible]);
-        hop.args_r.borrow_mut().extend([
-            Some(repr.clone() as Arc<dyn Repr>),
-            Some(string_repr() as Arc<dyn Repr>),
-        ]);
+            ("delitem", "delitem", LowLevelType::Void, "ll_dict_delitem"),
+        ] {
+            let ann = Rc::new(RPythonAnnotator::new(None, None, None, false));
+            let rtyper = Rc::new(RPythonTyper::new(&ann));
+            rtyper.initialize_exceptiondata().expect("rtyper init");
+            let dictdef = DictDef::new(
+                None,
+                SomeValue::String(SomeString::new(false, false)),
+                SomeValue::Integer(SomeInteger::default()),
+                false,
+                false,
+                false,
+            );
+            let repr = Arc::new(
+                OrderedDictRepr::new(
+                    rtyper.clone(),
+                    string_repr() as Arc<dyn Repr>,
+                    signed_repr() as Arc<dyn Repr>,
+                    dictdef,
+                    None,
+                    false,
+                    false,
+                )
+                .expect("ordered dict repr"),
+            );
+            let dict_lltype = repr.lowleveltype().clone();
+            let llops = empty_llops(&rtyper);
 
-        let result = repr
-            .rtype_getitem(&hop)
-            .unwrap_or_else(|err| panic!("OrderedDictRepr::rtype_getitem: {err:?}"));
-        assert!(matches!(result, Some(Hlvalue::Variable(_))));
+            let v_dict = typed_var(dict_lltype);
+            let v_key = typed_var(string_repr().lowleveltype().clone());
+            let v_result = typed_var(result_ty);
 
-        let ops = llops.borrow();
-        assert_eq!(ops.ops.len(), 1);
-        assert_eq!(ops.ops[0].opname, "direct_call");
-        let Hlvalue::Constant(c) = &ops.ops[0].args[0] else {
-            panic!("expected Constant funcptr as direct_call arg 0");
-        };
-        assert!(format!("{:?}", c.value).contains("ll_dict_getitem"));
+            let hop = HighLevelOp::new(
+                rtyper,
+                SpaceOperation::new(
+                    opname.to_string(),
+                    vec![Hlvalue::Variable(v_dict), Hlvalue::Variable(v_key)],
+                    Hlvalue::Variable(v_result),
+                ),
+                vec![],
+                llops.clone(),
+            );
+            hop.args_v.borrow_mut().extend(hop.spaceop.args.clone());
+            hop.args_s
+                .borrow_mut()
+                .extend([SomeValue::Impossible, SomeValue::Impossible]);
+            hop.args_r.borrow_mut().extend([
+                Some(repr.clone() as Arc<dyn Repr>),
+                Some(string_repr() as Arc<dyn Repr>),
+            ]);
+
+            let result = match opname {
+                "getitem" => repr.rtype_getitem(&hop),
+                "delitem" => repr.rtype_delitem(&hop),
+                other => panic!("{name}: unknown op {other}"),
+            }
+            .unwrap_or_else(|err| panic!("{name}: OrderedDictRepr::rtype_{opname}: {err:?}"));
+            if opname == "delitem" {
+                assert!(
+                    result.is_none(),
+                    "{name}: rtype_delitem returns None (Void op)"
+                );
+            } else {
+                assert!(matches!(result, Some(Hlvalue::Variable(_))), "{name}");
+            }
+
+            let ops = llops.borrow();
+            assert_eq!(ops.ops.len(), 1, "{name}");
+            assert_eq!(ops.ops[0].opname, "direct_call", "{name}");
+            let Hlvalue::Constant(c) = &ops.ops[0].args[0] else {
+                panic!("{name}: expected Constant funcptr as direct_call arg 0");
+            };
+            assert!(
+                format!("{:?}", c.value).contains(helper),
+                "{name}: expected {helper} in {:?}",
+                c.value
+            );
+        }
     }
 
     /// `ll_dict_store_clean` probes for the first `FREE` slot (no key
@@ -16140,197 +16165,77 @@ mod tests {
         assert!(format!("{:?}", c.value).contains("ll_dict_delitem"));
     }
 
-    /// Method routing: `d.get(k, default)` goes through
-    /// `OrderedDictRepr::rtype_method("get")` and emits `ll_dict_get`.
+    /// Method routing: `d.get(k, default)` / `d.setdefault(k, default)`
+    /// go through `OrderedDictRepr::rtype_method` and emit `ll_dict_get`
+    /// / `ll_dict_setdefault`.
     #[test]
-    fn ordereddictrepr_rtype_method_get_int_key_emits_ll_dict_get() {
+    fn ordereddictrepr_rtype_method_get_and_setdefault_int_key_emit_helpers() {
         use crate::translator::rtyper::rtyper::LowLevelOpList;
 
-        let ann = Rc::new(RPythonAnnotator::new(None, None, None, false));
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper.initialize_exceptiondata().expect("rtyper init");
-        let repr = make_int_int_dict_repr(rtyper);
-        let dict_lltype = repr.lowleveltype().clone();
-        let llops = Rc::new(std::cell::RefCell::new(LowLevelOpList::new(
-            repr.base.rtyper.clone(),
-            None,
-        )));
-
-        let v_dict = typed_var(dict_lltype);
-        let v_key = typed_var(LowLevelType::Signed);
-        let v_default = typed_var(LowLevelType::Signed);
-        let v_result = typed_var(LowLevelType::Signed);
-
-        let hop = HighLevelOp::new(
-            repr.base.rtyper.clone(),
-            SpaceOperation::new(
-                "simple_call".to_string(),
-                vec![
-                    Hlvalue::Variable(v_dict),
-                    Hlvalue::Variable(v_key),
-                    Hlvalue::Variable(v_default),
-                ],
-                Hlvalue::Variable(v_result),
-            ),
-            vec![],
-            llops.clone(),
-        );
-        hop.args_v.borrow_mut().extend(hop.spaceop.args.clone());
-        hop.args_s.borrow_mut().extend([
-            SomeValue::Impossible,
-            SomeValue::Impossible,
-            SomeValue::Impossible,
-        ]);
-        hop.args_r.borrow_mut().extend([
-            Some(repr.clone() as Arc<dyn Repr>),
-            Some(signed_repr() as Arc<dyn Repr>),
-            Some(signed_repr() as Arc<dyn Repr>),
-        ]);
-
-        let result = repr
-            .rtype_method("get", &hop)
-            .unwrap_or_else(|err| panic!("OrderedDictRepr::rtype_method_get: {err:?}"));
-        assert!(matches!(result, Some(Hlvalue::Variable(_))));
-        let ops = llops.borrow();
-        assert!(
-            ops._called_exception_is_here_or_cannot_occur,
-            "rtype_method_get must call hop.exception_cannot_occur()"
-        );
-        assert_eq!(ops.ops.len(), 1);
-        let Hlvalue::Constant(c) = &ops.ops[0].args[0] else {
-            panic!("expected Constant funcptr as direct_call arg 0");
-        };
-        assert!(format!("{:?}", c.value).contains("ll_dict_get"));
-    }
-
-    /// Method routing: `d.setdefault(k, default)` emits
-    /// `ll_dict_setdefault` and returns the value repr.
-    #[test]
-    fn ordereddictrepr_rtype_method_setdefault_int_key_emits_ll_dict_setdefault() {
-        use crate::translator::rtyper::rtyper::LowLevelOpList;
-
-        let ann = Rc::new(RPythonAnnotator::new(None, None, None, false));
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper.initialize_exceptiondata().expect("rtyper init");
-        let repr = make_int_int_dict_repr(rtyper);
-        let dict_lltype = repr.lowleveltype().clone();
-        let llops = Rc::new(std::cell::RefCell::new(LowLevelOpList::new(
-            repr.base.rtyper.clone(),
-            None,
-        )));
-
-        let v_dict = typed_var(dict_lltype);
-        let v_key = typed_var(LowLevelType::Signed);
-        let v_default = typed_var(LowLevelType::Signed);
-        let v_result = typed_var(LowLevelType::Signed);
-
-        let hop = HighLevelOp::new(
-            repr.base.rtyper.clone(),
-            SpaceOperation::new(
-                "simple_call".to_string(),
-                vec![
-                    Hlvalue::Variable(v_dict),
-                    Hlvalue::Variable(v_key),
-                    Hlvalue::Variable(v_default),
-                ],
-                Hlvalue::Variable(v_result),
-            ),
-            vec![],
-            llops.clone(),
-        );
-        hop.args_v.borrow_mut().extend(hop.spaceop.args.clone());
-        hop.args_s.borrow_mut().extend([
-            SomeValue::Impossible,
-            SomeValue::Impossible,
-            SomeValue::Impossible,
-        ]);
-        hop.args_r.borrow_mut().extend([
-            Some(repr.clone() as Arc<dyn Repr>),
-            Some(signed_repr() as Arc<dyn Repr>),
-            Some(signed_repr() as Arc<dyn Repr>),
-        ]);
-
-        let result = repr
-            .rtype_method("setdefault", &hop)
-            .unwrap_or_else(|err| panic!("OrderedDictRepr::rtype_method_setdefault: {err:?}"));
-        assert!(matches!(result, Some(Hlvalue::Variable(_))));
-        let ops = llops.borrow();
-        assert!(
-            ops._called_exception_is_here_or_cannot_occur,
-            "rtype_method_setdefault must call hop.exception_cannot_occur()"
-        );
-        assert_eq!(ops.ops.len(), 1);
-        let Hlvalue::Constant(c) = &ops.ops[0].args[0] else {
-            panic!("expected Constant funcptr as direct_call arg 0");
-        };
-        assert!(format!("{:?}", c.value).contains("ll_dict_setdefault"));
-    }
-
-    /// The eq-gate lets plain str keys through on delitem too, same
-    /// `d.keyeq`-fallback wiring as getitem/contains/setitem.
-    #[test]
-    fn ordereddictrepr_rtype_delitem_str_key_emits_direct_call_chain() {
-        let ann = Rc::new(RPythonAnnotator::new(None, None, None, false));
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper.initialize_exceptiondata().expect("rtyper init");
-        let dictdef = DictDef::new(
-            None,
-            SomeValue::String(SomeString::new(false, false)),
-            SomeValue::Integer(SomeInteger::default()),
-            false,
-            false,
-            false,
-        );
-        let repr = Arc::new(
-            OrderedDictRepr::new(
-                rtyper.clone(),
-                string_repr() as Arc<dyn Repr>,
-                signed_repr() as Arc<dyn Repr>,
-                dictdef,
+        for (name, method, helper) in [
+            ("get", "get", "ll_dict_get"),
+            ("setdefault", "setdefault", "ll_dict_setdefault"),
+        ] {
+            let ann = Rc::new(RPythonAnnotator::new(None, None, None, false));
+            let rtyper = Rc::new(RPythonTyper::new(&ann));
+            rtyper.initialize_exceptiondata().expect("rtyper init");
+            let repr = make_int_int_dict_repr(rtyper);
+            let dict_lltype = repr.lowleveltype().clone();
+            let llops = Rc::new(std::cell::RefCell::new(LowLevelOpList::new(
+                repr.base.rtyper.clone(),
                 None,
-                false,
-                false,
-            )
-            .expect("ordered dict repr"),
-        );
-        let dict_lltype = repr.lowleveltype().clone();
-        let llops = empty_llops(&rtyper);
+            )));
 
-        let v_dict = typed_var(dict_lltype);
-        let v_key = typed_var(string_repr().lowleveltype().clone());
-        let v_result = typed_var(LowLevelType::Void);
+            let v_dict = typed_var(dict_lltype);
+            let v_key = typed_var(LowLevelType::Signed);
+            let v_default = typed_var(LowLevelType::Signed);
+            let v_result = typed_var(LowLevelType::Signed);
 
-        let hop = HighLevelOp::new(
-            rtyper,
-            SpaceOperation::new(
-                "delitem".to_string(),
-                vec![Hlvalue::Variable(v_dict), Hlvalue::Variable(v_key)],
-                Hlvalue::Variable(v_result),
-            ),
-            vec![],
-            llops.clone(),
-        );
-        hop.args_v.borrow_mut().extend(hop.spaceop.args.clone());
-        hop.args_s
-            .borrow_mut()
-            .extend([SomeValue::Impossible, SomeValue::Impossible]);
-        hop.args_r.borrow_mut().extend([
-            Some(repr.clone() as Arc<dyn Repr>),
-            Some(string_repr() as Arc<dyn Repr>),
-        ]);
+            let hop = HighLevelOp::new(
+                repr.base.rtyper.clone(),
+                SpaceOperation::new(
+                    "simple_call".to_string(),
+                    vec![
+                        Hlvalue::Variable(v_dict),
+                        Hlvalue::Variable(v_key),
+                        Hlvalue::Variable(v_default),
+                    ],
+                    Hlvalue::Variable(v_result),
+                ),
+                vec![],
+                llops.clone(),
+            );
+            hop.args_v.borrow_mut().extend(hop.spaceop.args.clone());
+            hop.args_s.borrow_mut().extend([
+                SomeValue::Impossible,
+                SomeValue::Impossible,
+                SomeValue::Impossible,
+            ]);
+            hop.args_r.borrow_mut().extend([
+                Some(repr.clone() as Arc<dyn Repr>),
+                Some(signed_repr() as Arc<dyn Repr>),
+                Some(signed_repr() as Arc<dyn Repr>),
+            ]);
 
-        let result = repr
-            .rtype_delitem(&hop)
-            .unwrap_or_else(|err| panic!("OrderedDictRepr::rtype_delitem: {err:?}"));
-        assert!(result.is_none(), "rtype_delitem returns None (Void op)");
-
-        let ops = llops.borrow();
-        assert_eq!(ops.ops.len(), 1);
-        assert_eq!(ops.ops[0].opname, "direct_call");
-        let Hlvalue::Constant(c) = &ops.ops[0].args[0] else {
-            panic!("expected Constant funcptr as direct_call arg 0");
-        };
-        assert!(format!("{:?}", c.value).contains("ll_dict_delitem"));
+            let result = repr.rtype_method(method, &hop).unwrap_or_else(|err| {
+                panic!("{name}: OrderedDictRepr::rtype_method_{method}: {err:?}")
+            });
+            assert!(matches!(result, Some(Hlvalue::Variable(_))), "{name}");
+            let ops = llops.borrow();
+            assert!(
+                ops._called_exception_is_here_or_cannot_occur,
+                "{name}: rtype_method_{method} must call hop.exception_cannot_occur()"
+            );
+            assert_eq!(ops.ops.len(), 1, "{name}");
+            let Hlvalue::Constant(c) = &ops.ops[0].args[0] else {
+                panic!("{name}: expected Constant funcptr as direct_call arg 0");
+            };
+            assert!(
+                format!("{:?}", c.value).contains(helper),
+                "{name}: expected {helper} in {:?}",
+                c.value
+            );
+        }
     }
 
     /// The eq-gate lets plain str keys through on setitem too — same

@@ -23115,108 +23115,65 @@ mod tests {
     }
 
     #[test]
-    fn stamp_startblock_input_twins_replaces_objectptr_from_input_class_root() {
+    fn stamp_startblock_input_twins_stamps_getinstancerepr_from_class_root() {
         use crate::annotator::bookkeeper::Bookkeeper;
         use crate::front::StructFieldRegistry;
         use crate::translator::rtyper::rclass::{Flavor, OBJECTPTR, getinstancerepr};
         use crate::translator::rtyper::rmodel::Repr;
 
-        let bk = Rc::new(Bookkeeper::new());
-        let mut fields = StructFieldRegistry::default();
-        fields.fields.insert(
-            "Function".to_string(),
-            vec![("w_qualname".to_string(), "PyObjectRef".to_string())],
-        );
-        bk.set_struct_fields(Rc::new(fields));
-        let registry = CallRegistry::new(bk.clone());
-        let function_cd = bk
-            .getuniqueclassdef_for_struct_root("Function")
-            .expect("Function classdef");
-        let (_, rtyper) = registry.ensure_session().expect("session");
+        for (name, graph_name, dest_is_input) in [
+            ("class_root", "input_formal_twin", true),
+            ("inputarg_key", "input_formal_twin_split", false), // dest differs from inputarg
+        ] {
+            let bk = Rc::new(Bookkeeper::new());
+            let mut fields = StructFieldRegistry::default();
+            fields.fields.insert(
+                "Function".to_string(),
+                vec![("w_qualname".to_string(), "PyObjectRef".to_string())],
+            );
+            bk.set_struct_fields(Rc::new(fields));
+            let registry = CallRegistry::new(bk.clone());
+            let function_cd = bk
+                .getuniqueclassdef_for_struct_root("Function")
+                .expect("Function classdef");
+            let (_, rtyper) = registry.ensure_session().expect("session");
 
-        let mut graph = LegacyGraph::new("input_formal_twin");
-        let self_arg = graph.alloc_value_var();
-        graph
-            .block_mut(graph.startblock)
-            .inputargs
-            .push(self_arg.clone());
-        graph
-            .block_mut(graph.startblock)
-            .operations
-            .push(crate::model::SpaceOperation {
-                result: Some(self_arg.clone()),
-                kind: crate::model::OpKind::Input {
-                    name: "self".into(),
-                    ty: ValueType::Ref(Some("Function".into())),
-                    class_root: Some("Function".into()),
-                    param: Some(crate::model::InputParam::Whole(0)),
-                },
-            });
-        let twin = Variable::named("twin");
-        twin.set_concretetype(Some(OBJECTPTR.clone()));
-        let value_to_var = HashMap::from([(self_arg, twin.clone())]);
-        stamp_startblock_input_twins(&graph, &value_to_var, Some(&rtyper));
-        let expected =
-            getinstancerepr(&rtyper, Some(&function_cd), Flavor::Gc).expect("getinstancerepr");
-        Repr::setup(expected.as_ref()).expect("setup");
-        assert_eq!(
-            twin.concretetype(),
-            Some(expected.lowleveltype().clone()),
-            "compared twin of an Input formal is getinstancerepr from class_root"
-        );
-    }
-
-    #[test]
-    fn stamp_startblock_input_twins_stamps_inputarg_key_when_not_input_dest() {
-        use crate::annotator::bookkeeper::Bookkeeper;
-        use crate::front::StructFieldRegistry;
-        use crate::translator::rtyper::rclass::{Flavor, OBJECTPTR, getinstancerepr};
-        use crate::translator::rtyper::rmodel::Repr;
-
-        let bk = Rc::new(Bookkeeper::new());
-        let mut fields = StructFieldRegistry::default();
-        fields.fields.insert(
-            "Function".to_string(),
-            vec![("w_qualname".to_string(), "PyObjectRef".to_string())],
-        );
-        bk.set_struct_fields(Rc::new(fields));
-        let registry = CallRegistry::new(bk.clone());
-        let function_cd = bk
-            .getuniqueclassdef_for_struct_root("Function")
-            .expect("Function classdef");
-        let (_, rtyper) = registry.ensure_session().expect("session");
-
-        let mut graph = LegacyGraph::new("input_formal_twin_split");
-        let self_arg = graph.alloc_value_var();
-        let dest = graph.alloc_value_var();
-        graph
-            .block_mut(graph.startblock)
-            .inputargs
-            .push(self_arg.clone());
-        graph
-            .block_mut(graph.startblock)
-            .operations
-            .push(crate::model::SpaceOperation {
-                result: Some(dest.clone()),
-                kind: crate::model::OpKind::Input {
-                    name: "self".into(),
-                    ty: ValueType::Ref(Some("Function".into())),
-                    class_root: Some("Function".into()),
-                    param: Some(crate::model::InputParam::Whole(0)),
-                },
-            });
-        let twin = Variable::named("twin");
-        twin.set_concretetype(Some(OBJECTPTR.clone()));
-        let value_to_var = HashMap::from([(self_arg, twin.clone())]);
-        stamp_startblock_input_twins(&graph, &value_to_var, Some(&rtyper));
-        let expected =
-            getinstancerepr(&rtyper, Some(&function_cd), Flavor::Gc).expect("getinstancerepr");
-        Repr::setup(expected.as_ref()).expect("setup");
-        assert_eq!(
-            twin.concretetype(),
-            Some(expected.lowleveltype().clone()),
-            "twin keyed by startblock inputarg is getinstancerepr when dest differs"
-        );
+            let mut graph = LegacyGraph::new(graph_name);
+            let self_arg = graph.alloc_value_var();
+            let dest = if dest_is_input {
+                self_arg.clone()
+            } else {
+                graph.alloc_value_var()
+            };
+            graph
+                .block_mut(graph.startblock)
+                .inputargs
+                .push(self_arg.clone());
+            graph
+                .block_mut(graph.startblock)
+                .operations
+                .push(crate::model::SpaceOperation {
+                    result: Some(dest.clone()),
+                    kind: crate::model::OpKind::Input {
+                        name: "self".into(),
+                        ty: ValueType::Ref(Some("Function".into())),
+                        class_root: Some("Function".into()),
+                        param: Some(crate::model::InputParam::Whole(0)),
+                    },
+                });
+            let twin = Variable::named("twin");
+            twin.set_concretetype(Some(OBJECTPTR.clone()));
+            let value_to_var = HashMap::from([(self_arg, twin.clone())]);
+            stamp_startblock_input_twins(&graph, &value_to_var, Some(&rtyper));
+            let expected =
+                getinstancerepr(&rtyper, Some(&function_cd), Flavor::Gc).expect("getinstancerepr");
+            Repr::setup(expected.as_ref()).expect("setup");
+            assert_eq!(
+                twin.concretetype(),
+                Some(expected.lowleveltype().clone()),
+                "{name}: twin is getinstancerepr from class_root"
+            );
+        }
     }
 
     #[test]
@@ -25814,50 +25771,64 @@ mod tests {
         super::specialize_test_lock()
     }
 
+    /// Identity-return graphs with a single typed inputarg specialize
+    /// through the adapter + annotator-surface seeding + projection chain.
     #[test]
-    fn specialize_legacy_graph_minimal_int_identity_resolves_signed() {
-        let _lock = anchor_lock();
-        // Smallest validation: identity-return graph carrying a single
-        // Int-typed inputarg. Dual-gate's first anchor — proves
-        // the adapter + annotator-surface seeding + specialize +
-        // projection chain works end-to-end on a graph the rtyper can
-        // resolve without any unported OpKind variants.
-        let mut graph = LegacyGraph::new("identity_int");
-        let vars = mint_vars(&mut graph, 2);
-        let inputargs = block_inputargs(&vars, &[1]);
-        let v1_var = vars[1].clone();
-        let startblock = Block {
-            id: graph.startblock,
-            inputargs,
-            operations: vec![],
-            exitswitch: None,
-            exits: vec![link_to_returnblock(
-                vec![LinkArg::Value(v1_var.clone())],
-                graph.returnblock,
-            )],
-            framestate: None,
-            dead: false,
-        };
-        let returnblock = Block {
-            id: graph.returnblock,
-            inputargs: block_inputargs(&vars, &[1]),
-            operations: vec![],
-            exitswitch: None,
-            exits: vec![],
-            framestate: None,
-            dead: false,
-        };
-        graph.blocks = vec![startblock, returnblock];
+    fn specialize_legacy_graph_minimal_identity_resolves_input_kind() {
+        for (name, graph_name, ty, concrete, msg) in [
+            (
+                "int",
+                "identity_int",
+                ValueType::Int,
+                ConcreteType::Signed,
+                "Int-typed inputarg must specialize to Signed via SomeInteger → IntegerRepr",
+            ),
+            (
+                "float",
+                "identity_float",
+                ValueType::Float,
+                ConcreteType::Float,
+                "Float-typed inputarg must specialize to Float via SomeFloat → FloatRepr",
+            ),
+        ] {
+            let _lock = anchor_lock();
+            let mut graph = LegacyGraph::new(graph_name);
+            let vars = mint_vars(&mut graph, 2);
+            let inputargs = block_inputargs(&vars, &[1]);
+            let v1_var = vars[1].clone();
+            let startblock = Block {
+                id: graph.startblock,
+                inputargs,
+                operations: vec![],
+                exitswitch: None,
+                exits: vec![link_to_returnblock(
+                    vec![LinkArg::Value(v1_var.clone())],
+                    graph.returnblock,
+                )],
+                framestate: None,
+                dead: false,
+            };
+            let returnblock = Block {
+                id: graph.returnblock,
+                inputargs: block_inputargs(&vars, &[1]),
+                operations: vec![],
+                exitswitch: None,
+                exits: vec![],
+                framestate: None,
+                dead: false,
+            };
+            graph.blocks = vec![startblock, returnblock];
 
-        setbinding(&v1_var, ValueType::Int);
-        let (value_to_var, _constants) =
-            specialize_legacy_graph(&graph).expect("identity int graph must specialize");
+            setbinding(&v1_var, ty);
+            let (value_to_var, _constants) = specialize_legacy_graph(&graph)
+                .unwrap_or_else(|_| panic!("{name}: identity {name} graph must specialize"));
 
-        assert_eq!(
-            kind_of_in(&value_to_var, &vars[1]),
-            ConcreteType::Signed,
-            "Int-typed inputarg must specialize to Signed via SomeInteger → IntegerRepr"
-        );
+            assert_eq!(
+                kind_of_in(&value_to_var, &vars[1]),
+                concrete,
+                "{name}: {msg}"
+            );
+        }
     }
 
     /// `Vec::set_len` on a one-word header is a `raw_store` of `VEC_LEN_WORD`
@@ -25956,47 +25927,6 @@ mod tests {
                 "{kind:?} header getkind stays int"
             );
         }
-    }
-
-    #[test]
-    fn specialize_legacy_graph_minimal_float_identity_resolves_float() {
-        let _lock = anchor_lock();
-        let mut graph = LegacyGraph::new("identity_float");
-        let vars = mint_vars(&mut graph, 2);
-        let inputargs = block_inputargs(&vars, &[1]);
-        let v1_var = vars[1].clone();
-        let startblock = Block {
-            id: graph.startblock,
-            inputargs,
-            operations: vec![],
-            exitswitch: None,
-            exits: vec![link_to_returnblock(
-                vec![LinkArg::Value(v1_var.clone())],
-                graph.returnblock,
-            )],
-            framestate: None,
-            dead: false,
-        };
-        let returnblock = Block {
-            id: graph.returnblock,
-            inputargs: block_inputargs(&vars, &[1]),
-            operations: vec![],
-            exitswitch: None,
-            exits: vec![],
-            framestate: None,
-            dead: false,
-        };
-        graph.blocks = vec![startblock, returnblock];
-
-        setbinding(&v1_var, ValueType::Float);
-        let (value_to_var, _constants) =
-            specialize_legacy_graph(&graph).expect("identity float graph must specialize");
-
-        assert_eq!(
-            kind_of_in(&value_to_var, &vars[1]),
-            ConcreteType::Float,
-            "Float-typed inputarg must specialize to Float via SomeFloat → FloatRepr"
-        );
     }
 
     /// `&S` where `S` is Raw and holds `&T` (`T` Raw with an `i64` field).

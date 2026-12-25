@@ -5095,63 +5095,41 @@ mod tests {
     }
 
     #[test]
-    fn option_i64_result_is_rtyped_instance() {
-        let plan = plan_adapter(&target(
-            ">w",
-            decl(Vec::new(), option_of(int64()), false),
-            LoweredSignature {
-                args: Vec::new(),
-                result: 'r',
-                exception_transformed: false,
-                source_params: Some(Vec::new()),
-            },
-            false,
-        ))
-        .expect("Option<i64> is a tagged GC instance");
-        assert_eq!(
-            plan.result,
-            ResultConversion::RtypedInstance {
-                intern_owner: "option::Option<i64>".to_string(),
-                shape: RtypedShape::Option {
-                    some: Box::new(ResultConversion::Word),
+    fn option_integer_results_are_rtyped_instances() {
+        let cases: [(&str, fn() -> TyShape, &str); 2] = [
+            ("i64", int64, "option::Option<i64>"),
+            // Tagged GC Option instance
+            // (`option_integer_instantiations_paint_distinct_class_roots`); no
+            // recorded one-word sentinel. `ll_dict_lookup` `-1` lives on the
+            // isize twin.
+            ("usize", usize_ty, "option::Option<usize>"),
+        ];
+        for (name, inner, intern_owner) in cases {
+            let ty = option_of(inner());
+            let plan = plan_adapter(&target(
+                ">w",
+                decl(Vec::new(), ty.clone(), false),
+                LoweredSignature {
+                    args: Vec::new(),
+                    result: 'r',
+                    exception_transformed: false,
+                    source_params: Some(Vec::new()),
                 },
-            }
-        );
-        assert_eq!(
-            result_reject_detail(&option_of(int64())),
-            "option-not-one-word"
-        );
-    }
-
-    #[test]
-    fn option_usize_result_is_rtyped_instance() {
-        // Tagged GC Option instance (`option_integer_instantiations_paint_distinct_class_roots`);
-        // no recorded one-word sentinel. `ll_dict_lookup` `-1` lives on the isize twin.
-        let plan = plan_adapter(&target(
-            ">w",
-            decl(Vec::new(), option_of(usize_ty()), false),
-            LoweredSignature {
-                args: Vec::new(),
-                result: 'r',
-                exception_transformed: false,
-                source_params: Some(Vec::new()),
-            },
-            false,
-        ))
-        .expect("Option<usize> is a tagged instance");
-        assert_eq!(
-            plan.result,
-            ResultConversion::RtypedInstance {
-                intern_owner: "option::Option<usize>".to_string(),
-                shape: RtypedShape::Option {
-                    some: Box::new(ResultConversion::Word),
+                false,
+            ))
+            .unwrap_or_else(|e| panic!("Option<{name}> is a tagged GC instance: {e}"));
+            assert_eq!(
+                plan.result,
+                ResultConversion::RtypedInstance {
+                    intern_owner: intern_owner.to_string(),
+                    shape: RtypedShape::Option {
+                        some: Box::new(ResultConversion::Word),
+                    },
                 },
-            }
-        );
-        assert_eq!(
-            result_reject_detail(&option_of(usize_ty())),
-            "option-not-one-word"
-        );
+                "{name}"
+            );
+            assert_eq!(result_reject_detail(&ty), "option-not-one-word", "{name}");
+        }
     }
 
     #[test]
@@ -5192,71 +5170,28 @@ mod tests {
     }
 
     #[test]
-    fn option_wtf8buf_result_is_option_scalar_str() {
-        let plan = plan_adapter(&target(
-            "w>w",
-            decl(vec![raw_ptr()], option_of(wtf8buf()), false),
-            LoweredSignature {
-                args: vec!['r'],
-                result: 'r',
-                exception_transformed: false,
-                source_params: Some(vec![SourceParamSlot::Word { class: 'r' }]),
-            },
-            false,
-        ))
-        .expect("Option<Wtf8Buf> is a nullable STR");
-        assert_eq!(plan.result, option_scalar_str(true, true));
-    }
-
-    #[test]
-    fn option_string_result_is_option_scalar_str() {
-        let plan = plan_adapter(&target(
-            "w>w",
-            decl(vec![raw_ptr()], option_of(string_ty()), false),
-            LoweredSignature {
-                args: vec!['r'],
-                result: 'r',
-                exception_transformed: false,
-                source_params: Some(vec![SourceParamSlot::Word { class: 'r' }]),
-            },
-            false,
-        ))
-        .expect("Option<String> is a nullable STR");
-        assert_eq!(plan.result, option_scalar_str(false, true));
-    }
-
-    #[test]
-    fn option_wtf8_ref_result_is_option_scalar_str() {
-        let plan = plan_adapter(&target(
-            "w>w",
-            decl(vec![raw_ptr()], option_of(wtf8_ref()), false),
-            LoweredSignature {
-                args: vec!['r'],
-                result: 'r',
-                exception_transformed: false,
-                source_params: Some(vec![SourceParamSlot::Word { class: 'r' }]),
-            },
-            false,
-        ))
-        .expect("Option<&Wtf8> is a nullable STR");
-        assert_eq!(plan.result, option_scalar_str(true, false));
-    }
-
-    #[test]
-    fn option_str_ref_result_is_option_scalar_str() {
-        let plan = plan_adapter(&target(
-            "w>w",
-            decl(vec![raw_ptr()], option_of(str_ref()), false),
-            LoweredSignature {
-                args: vec!['r'],
-                result: 'r',
-                exception_transformed: false,
-                source_params: Some(vec![SourceParamSlot::Word { class: 'r' }]),
-            },
-            false,
-        ))
-        .expect("Option<&str> is a nullable STR");
-        assert_eq!(plan.result, option_scalar_str(false, false));
+    fn option_string_results_are_option_scalar_str() {
+        let cases: [(&str, fn() -> TyShape, bool, bool); 4] = [
+            ("Wtf8Buf", wtf8buf, true, true),
+            ("String", string_ty, false, true),
+            ("&Wtf8", wtf8_ref, true, false),
+            ("&str", str_ref, false, false),
+        ];
+        for (name, inner, wtf8, owned) in cases {
+            let plan = plan_adapter(&target(
+                "w>w",
+                decl(vec![raw_ptr()], option_of(inner()), false),
+                LoweredSignature {
+                    args: vec!['r'],
+                    result: 'r',
+                    exception_transformed: false,
+                    source_params: Some(vec![SourceParamSlot::Word { class: 'r' }]),
+                },
+                false,
+            ))
+            .unwrap_or_else(|e| panic!("Option<{name}> is a nullable STR: {e}"));
+            assert_eq!(plan.result, option_scalar_str(wtf8, owned), "{name}");
+        }
     }
 
     #[test]

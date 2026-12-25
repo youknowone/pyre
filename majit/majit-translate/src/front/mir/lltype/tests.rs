@@ -8746,89 +8746,52 @@ fn trait_assoc_impl_ref_resolves_its_own_binding() {
 
 /// A generic impl binds the associated type to a type parameter. The
 /// selected `TraitImpl` instantiation's type arguments substitute that
-/// parameter (`BuildHasherDefault<H>::Hasher = H`).
-#[test]
-fn trait_assoc_impl_ref_substitutes_open_binding() {
-    let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
-    let typevar = serde_json::json!({"TypeVar": {"Bound": [0, 0]}});
-    let binding = serde_json::json!({
-        "kind": {"TraitType": [0, 0]},
-        "skip_binder": {"value": typevar}
-    });
-    let row = serde_json::json!({
-        "impl_trait": {"id": 0, "generics": {"types": [typevar]}},
-        "types": [binding],
-        "implied_trait_refs": []
-    });
-    let impl_ref = serde_json::json!({
-        "kind": {"TraitImpl": {
-            "id": 0,
-            "generics": {"regions": [], "types": [i64_ty], "const_generics": [], "trait_refs": []}
-        }},
-        "trait_decl_ref": {
-            "skip_binder": {
-                "id": 0,
-                "generics": {
-                    "regions": [],
-                    "types": [i64_ty],
-                    "const_generics": [],
-                    "trait_refs": []
-                }
-            }
-        }
-    });
-    let llbc = llbc_with_trait_impls(serde_json::json!([row]));
-    let projection = serde_json::json!({"TraitType": [impl_ref, 0, mir_json::no_generics()]});
-    let resolved = super::trait_assoc_projection_target(&projection, &llbc)
-        .expect("open Hasher binding instantiates");
-    let node = super::tyref_node(&resolved, &llbc).expect("resolved node");
-    assert_eq!(
-        node, &i64_ty,
-        "TraitImpl subst of Hasher = H is the instantiation i64"
-    );
-}
-
-/// Charon `move_under_binder` stores the associated-type parameter as
+/// parameter (`BuildHasherDefault<H>::Hasher = H`). Charon
+/// `move_under_binder` stores the associated-type parameter as
 /// `Bound[1, i]` under the `RegionBinder` (`skip_binder.value`).
 #[test]
-fn trait_assoc_impl_ref_substitutes_bound1_open_binding() {
+fn trait_assoc_impl_ref_substitutes_open_bindings() {
     let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
-    let typevar = serde_json::json!({"TypeVar": {"Bound": [1, 0]}});
-    let binding = serde_json::json!({
-        "kind": {"TraitType": [0, 0]},
-        "skip_binder": {"value": typevar}
-    });
-    let row = serde_json::json!({
-        "impl_trait": {"id": 0, "generics": {"types": [typevar]}},
-        "types": [binding],
-        "implied_trait_refs": []
-    });
-    let impl_ref = serde_json::json!({
-        "kind": {"TraitImpl": {
-            "id": 0,
-            "generics": {"regions": [], "types": [i64_ty], "const_generics": [], "trait_refs": []}
-        }},
-        "trait_decl_ref": {
-            "skip_binder": {
+    for (name, depth) in [("bound0", 0), ("bound1", 1)] {
+        // bound1: interned-depth Hasher = H under skip_binder.value
+        let typevar = serde_json::json!({"TypeVar": {"Bound": [depth, 0]}});
+        let binding = serde_json::json!({
+            "kind": {"TraitType": [0, 0]},
+            "skip_binder": {"value": typevar}
+        });
+        let row = serde_json::json!({
+            "impl_trait": {"id": 0, "generics": {"types": [typevar]}},
+            "types": [binding],
+            "implied_trait_refs": []
+        });
+        let impl_ref = serde_json::json!({
+            "kind": {"TraitImpl": {
                 "id": 0,
-                "generics": {
-                    "regions": [],
-                    "types": [i64_ty],
-                    "const_generics": [],
-                    "trait_refs": []
+                "generics": {"regions": [], "types": [i64_ty], "const_generics": [], "trait_refs": []}
+            }},
+            "trait_decl_ref": {
+                "skip_binder": {
+                    "id": 0,
+                    "generics": {
+                        "regions": [],
+                        "types": [i64_ty],
+                        "const_generics": [],
+                        "trait_refs": []
+                    }
                 }
             }
-        }
-    });
-    let llbc = llbc_with_trait_impls(serde_json::json!([row]));
-    let projection = serde_json::json!({"TraitType": [impl_ref, 0, mir_json::no_generics()]});
-    let resolved = super::trait_assoc_projection_target(&projection, &llbc)
-        .expect("Bound[1] Hasher binding instantiates");
-    let node = super::tyref_node(&resolved, &llbc).expect("resolved node");
-    assert_eq!(
-        node, &i64_ty,
-        "TraitImpl subst of interned-depth Hasher = H is i64"
-    );
+        });
+        let llbc = llbc_with_trait_impls(serde_json::json!([row]));
+        let projection = serde_json::json!({"TraitType": [impl_ref, 0, mir_json::no_generics()]});
+        let resolved = super::trait_assoc_projection_target(&projection, &llbc)
+            .unwrap_or_else(|| panic!("{name}: Hasher binding instantiates"));
+        let node =
+            super::tyref_node(&resolved, &llbc).unwrap_or_else(|| panic!("{name}: resolved node"));
+        assert_eq!(
+            node, &i64_ty,
+            "{name}: TraitImpl subst of Hasher = H is i64"
+        );
+    }
 }
 
 /// Live Charon intern the Bound[1] TypeVar (`Deduplicated` of the type
@@ -25342,55 +25305,33 @@ fn vec_len_autoderef_fixture(raw_ptr_receiver: bool) -> (Llbc, &'static str) {
     )
 }
 
-/// `(*p).len()` on a stored `*mut Vec<T>` autoderefs to `&Vec`; the
-/// receiver is the `RustVecRepr` header, so the length is
-/// `ll_vec_length`.
+/// `(*p).len()` on a stored `*mut Vec<T>` and `v.len()` on a by-value
+/// `Vec<T>` autoderef to `&Vec`; the receiver is the `RustVecRepr`
+/// header, so the length is `ll_vec_length`.
 #[test]
-fn rust_vec_raw_ptr_autoderef_len_is_ll_vec_length() {
+fn rust_vec_autoderef_len_is_ll_vec_length() {
     use crate::model::OpKind;
-    let (llbc, name) = vec_len_autoderef_fixture(true);
-    let graph = super::lower_function(&llbc, name).expect("lower raw-ptr vec len");
-    let ops: Vec<_> = graph.blocks.iter().flat_map(|b| &b.operations).collect();
-    assert!(
-        ops.iter().any(|op| matches!(
-            &op.kind,
-            OpKind::Call {
-                target: crate::model::CallTarget::FunctionPath { segments, .. },
-                ..
-            } if segments.iter().any(|s| s.starts_with("ll_vec_length"))
-        )),
-        "stored *mut Vec len is ll_vec_length, ops={ops:?}"
-    );
-    assert!(
-        !ops.iter()
-            .any(|op| matches!(op.kind, OpKind::ArrayLen { .. })),
-        "stored *mut Vec len is not arraylen_gc, ops={ops:?}"
-    );
-}
-
-/// `v.len()` on a by-value `Vec<T>` autoderefs to `&Vec`; the receiver
-/// is the `RustVecRepr` header, so the length is `ll_vec_length`.
-#[test]
-fn rust_vec_header_autoderef_len_is_ll_vec_length() {
-    use crate::model::OpKind;
-    let (llbc, name) = vec_len_autoderef_fixture(false);
-    let graph = super::lower_function(&llbc, name).expect("lower header vec len");
-    let ops: Vec<_> = graph.blocks.iter().flat_map(|b| &b.operations).collect();
-    assert!(
-        ops.iter().any(|op| matches!(
-            &op.kind,
-            OpKind::Call {
-                target: crate::model::CallTarget::FunctionPath { segments, .. },
-                ..
-            } if segments.iter().any(|s| s.starts_with("ll_vec_length"))
-        )),
-        "by-value Vec len is ll_vec_length, ops={ops:?}"
-    );
-    assert!(
-        !ops.iter()
-            .any(|op| matches!(op.kind, OpKind::ArrayLen { .. })),
-        "by-value Vec len is not arraylen_gc, ops={ops:?}"
-    );
+    for (name, raw_ptr) in [("raw_ptr", true), ("header", false)] {
+        let (llbc, fun_name) = vec_len_autoderef_fixture(raw_ptr);
+        let graph = super::lower_function(&llbc, fun_name)
+            .unwrap_or_else(|err| panic!("{name}: lower: {err}"));
+        let ops: Vec<_> = graph.blocks.iter().flat_map(|b| &b.operations).collect();
+        assert!(
+            ops.iter().any(|op| matches!(
+                &op.kind,
+                OpKind::Call {
+                    target: crate::model::CallTarget::FunctionPath { segments, .. },
+                    ..
+                } if segments.iter().any(|s| s.starts_with("ll_vec_length"))
+            )),
+            "{name}: Vec len is ll_vec_length, ops={ops:?}"
+        );
+        assert!(
+            !ops.iter()
+                .any(|op| matches!(op.kind, OpKind::ArrayLen { .. })),
+            "{name}: Vec len is not arraylen_gc, ops={ops:?}"
+        );
+    }
 }
 
 /// A closure that captures `fn(PyObjectRef)` stores the address
@@ -36081,35 +36022,24 @@ fn stub_keys_contain(
 }
 
 #[test]
-fn policy_stub_admits_marked_foreign_bodyless_fn() {
-    let llbc = foreign_is_decimal_llbc(Some("_callable_elidable_function_x"));
-    let specs = super::collect_policy_opaque_fn_stubs_from_llbc(
-        &llbc,
-        &std::collections::HashSet::new(),
-        crate::ErrorCarrierSpec::default(),
-        &std::collections::HashSet::new(),
-        None,
-    );
-    assert!(
-        stub_keys_contain(&specs, "rustpython_unicode::classify::is_decimal"),
-        "marked foreign bodyless FunDecl must be a policy stub, got {specs:?}"
-    );
-}
-
-#[test]
-fn policy_stub_admits_register_external_foreign_bodyless_fn() {
-    let llbc = foreign_is_decimal_llbc(Some("_register_external_function_x"));
-    let specs = super::collect_policy_opaque_fn_stubs_from_llbc(
-        &llbc,
-        &std::collections::HashSet::new(),
-        crate::ErrorCarrierSpec::default(),
-        &std::collections::HashSet::new(),
-        None,
-    );
-    assert!(
-        stub_keys_contain(&specs, "rustpython_unicode::classify::is_decimal"),
-        "register_external foreign bodyless FunDecl must be a policy stub, got {specs:?}"
-    );
+fn policy_stub_admits_foreign_bodyless_fn() {
+    for (name, marker) in [
+        ("callable_elidable", Some("_callable_elidable_function_x")),
+        ("register_external", Some("_register_external_function_x")),
+    ] {
+        let llbc = foreign_is_decimal_llbc(marker);
+        let specs = super::collect_policy_opaque_fn_stubs_from_llbc(
+            &llbc,
+            &std::collections::HashSet::new(),
+            crate::ErrorCarrierSpec::default(),
+            &std::collections::HashSet::new(),
+            None,
+        );
+        assert!(
+            stub_keys_contain(&specs, "rustpython_unicode::classify::is_decimal"),
+            "{name}: foreign bodyless FunDecl must be a policy stub, got {specs:?}"
+        );
+    }
 }
 
 #[test]

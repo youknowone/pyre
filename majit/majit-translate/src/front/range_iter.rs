@@ -1324,13 +1324,16 @@ mod tests {
             .count()
     }
 
-    /// Build a `for _ in a..b` shape — the range ctor + FieldWrites in the
-    /// entry block, the reflexive-into_iter alias delivering the range to a
-    /// loop header, `next(range)` in the header — and assert the rewrite
-    /// drops the ctor + both FieldWrites and emits `range(a,b)` + `iter`.
-    #[test]
-    fn rewrite_diverts_int_range_forloop_to_range_plus_iter() {
-        let mut g = FunctionGraph::new("test_range_iter");
+    fn exclusive_range_forloop_setup(
+        name: &str,
+    ) -> (
+        FunctionGraph,
+        Variable,
+        crate::model::BlockId,
+        crate::model::BlockId,
+        Variable,
+    ) {
+        let mut g = FunctionGraph::new(name);
         let n = g.startblock;
         let a = g.push_op_var(n, OpKind::ConstInt(0), true).unwrap();
         let b = g.push_op_var(n, OpKind::ConstInt(10), true).unwrap();
@@ -1353,7 +1356,6 @@ mod tests {
             result: None,
             kind: field_write(&range, "end", &b),
         });
-
         // Loop header H: inputarg = the iterator (entry-threaded range).
         let (h, h_args) = g.create_block_with_arg_vars(1);
         let it = h_args[0].clone();
@@ -1369,6 +1371,16 @@ mod tests {
             )
             .unwrap();
         g.set_return(h, Some(opt.clone()));
+        (g, range, n, h, opt)
+    }
+
+    /// Build a `for _ in a..b` shape — the range ctor + FieldWrites in the
+    /// entry block, the reflexive-into_iter alias delivering the range to a
+    /// loop header, `next(range)` in the header — and assert the rewrite
+    /// drops the ctor + both FieldWrites and emits `range(a,b)` + `iter`.
+    #[test]
+    fn rewrite_diverts_int_range_forloop_to_range_plus_iter() {
+        let (mut g, range, n, h, opt) = exclusive_range_forloop_setup("test_range_iter");
         g.set_goto(n, h, vec![range.clone()]);
 
         let rewritten = rewire_range_iter_sites(
@@ -1813,48 +1825,11 @@ mod tests {
     /// full-graph rescans.
     #[test]
     fn rewrite_diverts_range_threaded_through_two_blocks() {
-        let mut g = FunctionGraph::new("test_range_iter_two_hops");
-        let n = g.startblock;
-        let a = g.push_op_var(n, OpKind::ConstInt(0), true).unwrap();
-        let b = g.push_op_var(n, OpKind::ConstInt(10), true).unwrap();
-        let range = g
-            .push_op_var(
-                n,
-                OpKind::Call {
-                    target: range_ctor_target(),
-                    args: Vec::new(),
-                    result_ty: ValueType::Ref(Some("core::ops::range::Range".into())),
-                },
-                true,
-            )
-            .unwrap();
-        g.block_mut(n).operations.push(SpaceOperation {
-            result: None,
-            kind: field_write(&range, "start", &a),
-        });
-        g.block_mut(n).operations.push(SpaceOperation {
-            result: None,
-            kind: field_write(&range, "end", &b),
-        });
+        let (mut g, range, n, h, opt) = exclusive_range_forloop_setup("test_range_iter_two_hops");
 
         // Intermediate block M just relays the range value onward.
         let (m, m_args) = g.create_block_with_arg_vars(1);
         let mid = m_args[0].clone();
-        // Loop header H: inputarg = the iterator, reached only via M.
-        let (h, h_args) = g.create_block_with_arg_vars(1);
-        let it = h_args[0].clone();
-        let opt = g
-            .push_op_var(
-                h,
-                OpKind::Call {
-                    target: CallTarget::method("next", Some("Range".to_string())),
-                    args: crate::model::call_args(vec![it.clone()]),
-                    result_ty: ValueType::Ref(None),
-                },
-                true,
-            )
-            .unwrap();
-        g.set_return(h, Some(opt.clone()));
         g.set_goto(n, m, vec![range.clone()]);
         g.set_goto(m, h, vec![mid.clone()]);
 
@@ -2372,29 +2347,8 @@ mod tests {
     /// break that reader.
     #[test]
     fn rewrite_declines_when_range_has_second_consumer() {
-        let mut g = FunctionGraph::new("test_range_iter_second_consumer");
-        let n = g.startblock;
-        let a = g.push_op_var(n, OpKind::ConstInt(0), true).unwrap();
-        let b = g.push_op_var(n, OpKind::ConstInt(10), true).unwrap();
-        let range = g
-            .push_op_var(
-                n,
-                OpKind::Call {
-                    target: range_ctor_target(),
-                    args: Vec::new(),
-                    result_ty: ValueType::Ref(Some("core::ops::range::Range".into())),
-                },
-                true,
-            )
-            .unwrap();
-        g.block_mut(n).operations.push(SpaceOperation {
-            result: None,
-            kind: field_write(&range, "start", &a),
-        });
-        g.block_mut(n).operations.push(SpaceOperation {
-            result: None,
-            kind: field_write(&range, "end", &b),
-        });
+        let (mut g, range, n, h, opt) =
+            exclusive_range_forloop_setup("test_range_iter_second_consumer");
         // Second consumer: an op reads the range value directly.
         let _second = g.push_op_var(
             n,
@@ -2405,21 +2359,6 @@ mod tests {
             },
             true,
         );
-
-        let (h, h_args) = g.create_block_with_arg_vars(1);
-        let it = h_args[0].clone();
-        let opt = g
-            .push_op_var(
-                h,
-                OpKind::Call {
-                    target: CallTarget::method("next", Some("Range".to_string())),
-                    args: crate::model::call_args(vec![it.clone()]),
-                    result_ty: ValueType::Ref(None),
-                },
-                true,
-            )
-            .unwrap();
-        g.set_return(h, Some(opt.clone()));
         g.set_goto(n, h, vec![range.clone()]);
 
         let rewritten = rewire_range_iter_sites(

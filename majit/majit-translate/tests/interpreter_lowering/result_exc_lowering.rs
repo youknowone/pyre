@@ -3986,78 +3986,51 @@ fn flat_pycall_empty_slice_is_a_cleared_object_gcarray() {
     );
 }
 
-/// `readinto_impl` returns `Result<i64, PyError>`. `Ok(0)` is `CONST_0`
-/// (`history.py`); coercing that payload to `ConstRefNull` made the CFG
-/// return kind `r` against `FUNC.RESULT=i`.
+/// `Ok(0)` of an `Int` Result payload is `CONST_0` (`history.py`), not
+/// `ConstRefNull`. `readinto_impl` returns `Result<i64, PyError>`;
+/// `classify_callable` returns `Result<CallableKind, PyError>` whose
+/// fieldless enum discriminant 0 is the same `CONST_0`.
 #[test]
-fn readinto_impl_ok_zero_stays_int() {
-    let path = "buffered_random::<Impl>::readinto_impl";
-    let graph = lower_function(interp(), path).unwrap_or_else(|e| panic!("lower {path}: {e}"));
-    let transformed = transform_graph(&graph, &GraphTransformConfig::default()).graph;
-    let mut null_returns = 0usize;
-    for block in &transformed.blocks {
-        for link in &block.exits {
-            if link.target != transformed.returnblock {
-                continue;
-            }
-            for arg in &link.args {
-                let Some(var) = arg.as_variable() else {
+fn result_ok_zero_stays_int() {
+    for (name, path) in [
+        ("readinto_impl", "buffered_random::<Impl>::readinto_impl"),
+        (
+            "classify_callable",
+            "pyre_interpreter::runtime_ops::classify_callable",
+        ),
+    ] {
+        let graph =
+            lower_function(interp(), path).unwrap_or_else(|e| panic!("{name}: lower {path}: {e}"));
+        let transformed = transform_graph(&graph, &GraphTransformConfig::default()).graph;
+        let mut null_returns = 0usize;
+        for block in &transformed.blocks {
+            for link in &block.exits {
+                if link.target != transformed.returnblock {
                     continue;
-                };
-                if transformed
-                    .blocks
-                    .iter()
-                    .flat_map(|b| &b.operations)
-                    .any(|op| {
-                        op.result.as_ref() == Some(var) && matches!(op.kind, OpKind::ConstRefNull)
-                    })
-                {
-                    null_returns += 1;
+                }
+                for arg in &link.args {
+                    let Some(var) = arg.as_variable() else {
+                        continue;
+                    };
+                    if transformed
+                        .blocks
+                        .iter()
+                        .flat_map(|b| &b.operations)
+                        .any(|op| {
+                            op.result.as_ref() == Some(var)
+                                && matches!(op.kind, OpKind::ConstRefNull)
+                        })
+                    {
+                        null_returns += 1;
+                    }
                 }
             }
         }
+        assert_eq!(
+            null_returns, 0,
+            "{path}: Ok(0) must not return ConstRefNull"
+        );
     }
-    assert_eq!(
-        null_returns, 0,
-        "{path}: Ok(0) must not return ConstRefNull"
-    );
-}
-
-/// `classify_callable` returns `Result<CallableKind, PyError>`.
-/// `CallableKind` is a fieldless enum (`Int`); `Ok(CallableKind::Builtin)`
-/// is discriminant 0, `CONST_0`, not `CONST_NULL`.
-#[test]
-fn classify_callable_ok_kind_stays_int() {
-    let path = "pyre_interpreter::runtime_ops::classify_callable";
-    let graph = lower_function(interp(), path).unwrap_or_else(|e| panic!("lower {path}: {e}"));
-    let transformed = transform_graph(&graph, &GraphTransformConfig::default()).graph;
-    let mut null_returns = 0usize;
-    for block in &transformed.blocks {
-        for link in &block.exits {
-            if link.target != transformed.returnblock {
-                continue;
-            }
-            for arg in &link.args {
-                let Some(var) = arg.as_variable() else {
-                    continue;
-                };
-                if transformed
-                    .blocks
-                    .iter()
-                    .flat_map(|b| &b.operations)
-                    .any(|op| {
-                        op.result.as_ref() == Some(var) && matches!(op.kind, OpKind::ConstRefNull)
-                    })
-                {
-                    null_returns += 1;
-                }
-            }
-        }
-    }
-    assert_eq!(
-        null_returns, 0,
-        "{path}: Ok(CallableKind) must not return ConstRefNull"
-    );
 }
 
 /// `prepare_frame_resume` reads `PyFrame.w_yielding_from` (a GCREF) and

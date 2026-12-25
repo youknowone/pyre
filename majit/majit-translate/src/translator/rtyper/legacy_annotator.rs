@@ -3651,52 +3651,67 @@ mod tests {
     }
 
     #[test]
-    fn raw_const_ptr_input_is_instance_not_void() {
-        // `*const T` Input spelling is the intern key. A freeze class
-        // unique-interns Void (`rpbc.py` `getFrozenPBCRepr`); the live
-        // pointer-word argument is SomeInstance (`llannotation.py`
+    fn freeze_class_live_inputs_are_instance_not_void() {
+        // A freeze class unique-interns Void (`rpbc.py` `getFrozenPBCRepr`);
+        // a live Input is SomeInstance (`llannotation.py`
         // `lltype_to_annotation`).
         use crate::front::StructFieldRegistry;
         use std::collections::HashMap;
 
-        let bk = Rc::new(Bookkeeper::new());
-        // Freeze harvest names the class; intern fill's Input key is
-        // the pointer word (`*const T`).
-        let interned = bk.intern_class_by_qualname("*const Q2ExecCtx");
-        bk.set_freeze_classes(HashMap::from([("Q2ExecCtx".to_string(), true)]));
-        let mut reg = StructFieldRegistry::default();
-        reg.fields.insert(
-            "*const Q2ExecCtx".to_string(),
-            vec![("topframeref".to_string(), "i64".to_string())],
-        );
-        bk.set_struct_fields(Rc::new(reg));
-        let classdef = bk.getuniqueclassdef(&interned).expect("classdef");
-        bk.intern_prebuilt_instance(0x4000, &classdef)
-            .expect("unique intern of pointer-word ClassDef");
+        for (name, intern_key, graph_name, input_name, classdef_msg) in [
+            (
+                "raw_const_ptr",
+                "*const Q2ExecCtx",
+                "raw_const_ptr_input",
+                "execution_context",
+                "*const Input must keep ClassDef",
+            ),
+            // MixLevel `self` only (`annlowlevel.py` `MixLevelHelperAnnotator`).
+            (
+                "classed_freeze_live",
+                "Q2ExecCtx",
+                "eval_loop_jit_portal",
+                "ec",
+                "live freeze-class Input keeps ClassDef",
+            ),
+        ] {
+            let bk = Rc::new(Bookkeeper::new());
+            let interned = bk.intern_class_by_qualname(intern_key);
+            bk.set_freeze_classes(HashMap::from([("Q2ExecCtx".to_string(), true)]));
+            let mut reg = StructFieldRegistry::default();
+            reg.fields.insert(
+                intern_key.to_string(),
+                vec![("topframeref".to_string(), "i64".to_string())],
+            );
+            bk.set_struct_fields(Rc::new(reg));
+            let classdef = bk.getuniqueclassdef(&interned).expect("classdef");
+            bk.intern_prebuilt_instance(0x4000, &classdef)
+                .unwrap_or_else(|_| panic!("{name}: unique intern"));
 
-        let mut graph = FunctionGraph::new("raw_const_ptr_input");
-        let entry = graph.startblock;
-        let ctx_var = graph
-            .push_op_var(
-                entry,
-                OpKind::Input {
-                    name: "execution_context".into(),
-                    ty: ValueType::Ref(Some("*const Q2ExecCtx".into())),
-                    class_root: Some("*const Q2ExecCtx".into()),
-                    param: None,
-                },
-                true,
-            )
-            .unwrap();
-        graph.set_return(entry, Some(ctx_var.clone()));
-        annotate_with_bookkeeper(&graph, Some(&bk));
-        match read_binding_some(&ctx_var).as_deref() {
-            Some(SomeValue::Instance(inst)) => {
-                assert!(inst.classdef.is_some(), "*const Input must keep ClassDef");
+            let mut graph = FunctionGraph::new(graph_name);
+            let entry = graph.startblock;
+            let ctx_var = graph
+                .push_op_var(
+                    entry,
+                    OpKind::Input {
+                        name: input_name.into(),
+                        ty: ValueType::Ref(Some(intern_key.into())),
+                        class_root: Some(intern_key.into()),
+                        param: None,
+                    },
+                    true,
+                )
+                .unwrap();
+            graph.set_return(entry, Some(ctx_var.clone()));
+            annotate_with_bookkeeper(&graph, Some(&bk));
+            match read_binding_some(&ctx_var).as_deref() {
+                Some(SomeValue::Instance(inst)) => {
+                    assert!(inst.classdef.is_some(), "{name}: {classdef_msg}");
+                }
+                other => panic!("{name}: expected SomeInstance, got {other:?}"),
             }
-            other => panic!("expected classed SomeInstance, got {other:?}"),
+            assert_ne!(read_binding(&ctx_var), ValueType::Void, "{name}");
         }
-        assert_ne!(read_binding(&ctx_var), ValueType::Void);
     }
 
     #[test]
@@ -3792,56 +3807,6 @@ mod tests {
                 .contains_key("*mut TypedItemsBlock"),
             "must not mint a synthetic *mut TypedItemsBlock ClassDef"
         );
-    }
-
-    #[test]
-    fn classed_freeze_live_input_is_instance_not_pbc() {
-        // Unique intern of a freeze class is MixLevel `self` only
-        // (`annlowlevel.py` `MixLevelHelperAnnotator`). A live
-        // class-spelling Input is SomeInstance so leftover does not
-        // union PBC ∪ Instance (`rpbc.py` `getFrozenPBCRepr`).
-        use crate::front::StructFieldRegistry;
-        use std::collections::HashMap;
-
-        let bk = Rc::new(Bookkeeper::new());
-        let interned = bk.intern_class_by_qualname("Q2ExecCtx");
-        bk.set_freeze_classes(HashMap::from([("Q2ExecCtx".to_string(), true)]));
-        let mut reg = StructFieldRegistry::default();
-        reg.fields.insert(
-            "Q2ExecCtx".to_string(),
-            vec![("topframeref".to_string(), "i64".to_string())],
-        );
-        bk.set_struct_fields(Rc::new(reg));
-        let classdef = bk.getuniqueclassdef(&interned).expect("classdef");
-        bk.intern_prebuilt_instance(0x4000, &classdef)
-            .expect("unique intern of freeze class");
-
-        let mut graph = FunctionGraph::new("eval_loop_jit_portal");
-        let entry = graph.startblock;
-        let ctx_var = graph
-            .push_op_var(
-                entry,
-                OpKind::Input {
-                    name: "ec".into(),
-                    ty: ValueType::Ref(Some("Q2ExecCtx".into())),
-                    class_root: Some("Q2ExecCtx".into()),
-                    param: None,
-                },
-                true,
-            )
-            .unwrap();
-        graph.set_return(entry, Some(ctx_var.clone()));
-        annotate_with_bookkeeper(&graph, Some(&bk));
-        match read_binding_some(&ctx_var).as_deref() {
-            Some(SomeValue::Instance(inst)) => {
-                assert!(
-                    inst.classdef.is_some(),
-                    "live freeze-class Input keeps ClassDef"
-                );
-            }
-            other => panic!("expected live SomeInstance, got {other:?}"),
-        }
-        assert_ne!(read_binding(&ctx_var), ValueType::Void);
     }
 
     #[test]

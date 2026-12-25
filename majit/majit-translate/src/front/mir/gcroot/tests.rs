@@ -4398,9 +4398,10 @@ fn scope_owner_rendered_name_prints_nonzero_ident_disambiguator() {
 }
 
 /// Two trait impls on the same Self keep the trait from that segment's
-/// own payload (`render_trait_impl`), not the method's last Impl.
+/// own payload (`render_trait_impl`). Nested ancestor Impl segments keep
+/// their own payload; the method's impl is not reused for every `<Impl>` slot.
 #[test]
-fn scope_owner_rendered_name_splits_trait_impls_on_same_self() {
+fn scope_owner_rendered_name_keeps_each_impl_segment_payload() {
     let foo_adt = serde_json::json!({"Adt": {"id": 0, "generics": mir_json::no_generics()}});
     let foo = identity_struct_decl(
         0,
@@ -4414,43 +4415,59 @@ fn scope_owner_rendered_name_splits_trait_impls_on_same_self() {
         "impl_trait": {"id": 0, "generics": {"types": [foo_adt.clone()]}}
     });
     let impl_debug = serde_json::json!({
-        "impl_trait": {"id": 1, "generics": {"types": [foo_adt]}}
+        "impl_trait": {"id": 1, "generics": {"types": [foo_adt.clone()]}}
     });
-    let llbc = identity_llbc_with_traits(
-        vec![foo],
-        vec![
-            identity_fun_named(
-                0,
-                serde_json::json!([
-                    {"Ident": ["fixture", 0]},
-                    {"Ident": ["types", 0]},
-                    {"Impl": {"Trait": 0}},
-                    {"Ident": ["fmt", 0]}
-                ]),
-            ),
-            identity_fun_named(
-                1,
-                serde_json::json!([
-                    {"Ident": ["fixture", 0]},
-                    {"Ident": ["types", 0]},
-                    {"Impl": {"Trait": 1}},
-                    {"Ident": ["fmt", 0]}
-                ]),
-            ),
-        ],
-        vec![display, debug],
-        vec![impl_display, impl_debug],
-    );
-    let a = super::scope_owner_rendered_name(&llbc, llbc.fn_by_id(0).expect("fun"));
-    let b = super::scope_owner_rendered_name(&llbc, llbc.fn_by_id(1).expect("fun"));
-    assert_eq!(
-        a,
-        "fixture::types::<impl core::fmt::Display<fixture::types::Foo>>::fmt"
-    );
-    assert_eq!(
-        b,
-        "fixture::types::<impl core::fmt::Debug<fixture::types::Foo>>::fmt"
-    );
+    let inherent = serde_json::json!({"Impl": {"Ty": {"skip_binder": foo_adt.clone()}}});
+    for (name, fun0_path, fun1_path, expected_a, expected_b) in [
+        (
+            "same_self",
+            serde_json::json!([
+                {"Ident": ["fixture", 0]},
+                {"Ident": ["types", 0]},
+                {"Impl": {"Trait": 0}},
+                {"Ident": ["fmt", 0]}
+            ]),
+            serde_json::json!([
+                {"Ident": ["fixture", 0]},
+                {"Ident": ["types", 0]},
+                {"Impl": {"Trait": 1}},
+                {"Ident": ["fmt", 0]}
+            ]),
+            "fixture::types::<impl core::fmt::Display<fixture::types::Foo>>::fmt",
+            "fixture::types::<impl core::fmt::Debug<fixture::types::Foo>>::fmt",
+        ),
+        (
+            "nested_ancestor",
+            serde_json::json!([
+                {"Ident": ["fixture", 0]},
+                {"Impl": {"Trait": 0}},
+                inherent.clone(),
+                {"Ident": ["method", 0]}
+            ]),
+            serde_json::json!([
+                {"Ident": ["fixture", 0]},
+                {"Impl": {"Trait": 1}},
+                inherent,
+                {"Ident": ["method", 0]}
+            ]),
+            "fixture::<impl core::fmt::Display<fixture::types::Foo>>::<impl fixture::types::Foo>::method",
+            "fixture::<impl core::fmt::Debug<fixture::types::Foo>>::<impl fixture::types::Foo>::method",
+        ),
+    ] {
+        let llbc = identity_llbc_with_traits(
+            vec![foo.clone()],
+            vec![
+                identity_fun_named(0, fun0_path),
+                identity_fun_named(1, fun1_path),
+            ],
+            vec![display.clone(), debug.clone()],
+            vec![impl_display.clone(), impl_debug.clone()],
+        );
+        let a = super::scope_owner_rendered_name(&llbc, llbc.fn_by_id(0).expect("fun"));
+        let b = super::scope_owner_rendered_name(&llbc, llbc.fn_by_id(1).expect("fun"));
+        assert_eq!(a, expected_a, "{name}");
+        assert_eq!(b, expected_b, "{name}");
+    }
 }
 
 /// Inherent impl segments spell Self from that payload (`spec_type_name`).
@@ -4486,63 +4503,6 @@ fn scope_owner_rendered_name_uses_impl_payload_self() {
     let b = super::scope_owner_rendered_name(&llbc, llbc.fn_by_id(1).expect("fun"));
     assert_eq!(a, "core::num::<impl usize>::saturating_add");
     assert_eq!(b, "core::num::<impl i64>::saturating_add");
-}
-
-/// Nested ancestor Impl segments keep their own payload; the method's
-/// impl is not reused for every `<Impl>` slot.
-#[test]
-fn scope_owner_rendered_name_keeps_nested_ancestor_impl_payloads() {
-    let foo_adt = serde_json::json!({"Adt": {"id": 0, "generics": mir_json::no_generics()}});
-    let foo = identity_struct_decl(
-        0,
-        identity_plain_name("fixture", "types", "Foo"),
-        "mark",
-        serde_json::json!({"Scalar": {"Integer": {"Signed": "I32"}}}),
-    );
-    let display = identity_trait_decl(0, &["core", "fmt", "Display"]);
-    let debug = identity_trait_decl(1, &["core", "fmt", "Debug"]);
-    let impl_display = serde_json::json!({
-        "impl_trait": {"id": 0, "generics": {"types": [foo_adt.clone()]}}
-    });
-    let impl_debug = serde_json::json!({
-        "impl_trait": {"id": 1, "generics": {"types": [foo_adt.clone()]}}
-    });
-    let inherent = serde_json::json!({"Impl": {"Ty": {"skip_binder": foo_adt}}});
-    let llbc = identity_llbc_with_traits(
-        vec![foo],
-        vec![
-            identity_fun_named(
-                0,
-                serde_json::json!([
-                    {"Ident": ["fixture", 0]},
-                    {"Impl": {"Trait": 0}},
-                    inherent.clone(),
-                    {"Ident": ["method", 0]}
-                ]),
-            ),
-            identity_fun_named(
-                1,
-                serde_json::json!([
-                    {"Ident": ["fixture", 0]},
-                    {"Impl": {"Trait": 1}},
-                    inherent,
-                    {"Ident": ["method", 0]}
-                ]),
-            ),
-        ],
-        vec![display, debug],
-        vec![impl_display, impl_debug],
-    );
-    let a = super::scope_owner_rendered_name(&llbc, llbc.fn_by_id(0).expect("fun"));
-    let b = super::scope_owner_rendered_name(&llbc, llbc.fn_by_id(1).expect("fun"));
-    assert_eq!(
-        a,
-        "fixture::<impl core::fmt::Display<fixture::types::Foo>>::<impl fixture::types::Foo>::method"
-    );
-    assert_eq!(
-        b,
-        "fixture::<impl core::fmt::Debug<fixture::types::Foo>>::<impl fixture::types::Foo>::method"
-    );
 }
 
 /// A `monomorphize:false` field `Generic<T>` is keyed by the template

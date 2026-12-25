@@ -10678,59 +10678,46 @@ mod tests {
     }
 
     #[test]
-    fn derive_subject_inputcells_seeds_gcrefopaque_ref_input_as_someptr() {
-        let mut graph = LegacyGraph::new("takes_gcref");
-        let entry = graph.startblock;
-        let p_var = graph
-            .push_op_var(
-                entry,
-                OpKind::Input {
-                    name: "root".to_string(),
-                    ty: ValueType::Ref(None),
-                    class_root: Some("header::GCREFOpaque".to_string()),
-                    param: None,
-                },
-                true,
-            )
-            .unwrap();
-        graph.push_inputarg_var(entry, p_var);
+    fn derive_subject_inputcells_seeds_ref_class_root_inputs_as_someptr() {
+        for (name, graph_name, input_name, class_root, ptr_name) in [
+            (
+                "gcrefopaque",
+                "takes_gcref",
+                "root",
+                "header::GCREFOpaque",
+                "GCREF",
+            ),
+            ("ccharp", "takes_ccharp", "cp", "CCHARP", "CCHARP"),
+        ] {
+            let mut graph = LegacyGraph::new(graph_name);
+            let entry = graph.startblock;
+            let p_var = graph
+                .push_op_var(
+                    entry,
+                    OpKind::Input {
+                        name: input_name.to_string(),
+                        ty: ValueType::Ref(None),
+                        class_root: Some(class_root.to_string()),
+                        param: None,
+                    },
+                    true,
+                )
+                .unwrap();
+            graph.push_inputarg_var(entry, p_var);
 
-        let cells = derive_subject_inputcells(&graph, None)
-            .expect("GCREFOpaque argument Input must project to a definite SomeValue cell");
-        assert_eq!(cells.len(), 1);
-        assert!(
-            matches!(cells[0], SomeValue::Ptr(_)),
-            "Ref + class_root GCREFOpaque must seed SomePtr(GCREF), got {:?}",
-            cells[0],
-        );
-    }
-
-    #[test]
-    fn derive_subject_inputcells_seeds_ccharp_ref_input_as_someptr() {
-        let mut graph = LegacyGraph::new("takes_ccharp");
-        let entry = graph.startblock;
-        let p_var = graph
-            .push_op_var(
-                entry,
-                OpKind::Input {
-                    name: "cp".to_string(),
-                    ty: ValueType::Ref(None),
-                    class_root: Some("CCHARP".to_string()),
-                    param: None,
-                },
-                true,
-            )
-            .unwrap();
-        graph.push_inputarg_var(entry, p_var);
-
-        let cells = derive_subject_inputcells(&graph, None)
-            .expect("CCHARP argument Input must project to a definite SomeValue cell");
-        assert_eq!(cells.len(), 1);
-        assert!(
-            matches!(cells[0], SomeValue::Ptr(_)),
-            "Ref + class_root CCHARP must seed SomePtr(CCHARP), got {:?}",
-            cells[0],
-        );
+            let expect_label = class_root.rsplit("::").next().unwrap();
+            let cells = derive_subject_inputcells(&graph, None).unwrap_or_else(|_| {
+                panic!(
+                    "{name}: {expect_label} argument Input must project to a definite SomeValue cell"
+                )
+            });
+            assert_eq!(cells.len(), 1, "{name}");
+            assert!(
+                matches!(cells[0], SomeValue::Ptr(_)),
+                "{name}: Ref + class_root {class_root} must seed SomePtr({ptr_name}), got {:?}",
+                cells[0],
+            );
+        }
     }
 
     #[test]
@@ -14593,74 +14580,47 @@ mod tests {
     }
 
     #[test]
-    fn translate_op_reload_top_root_is_the_annotator_identity() {
-        let mut value_map: HashMap<Variable, Hlvalue> = HashMap::new();
-        let mut graph = LegacyGraph::new("translate_reload_top_root_fixture");
-        let vars = mint_vars(&mut graph, 3);
-        value_map.insert(vars[1].clone(), Hlvalue::Variable(Variable::new()));
-        value_map.insert(vars[2].clone(), Hlvalue::Variable(Variable::new()));
-        let op = SpaceOperation {
-            result: Some(vars[2].clone()),
-            kind: OpKind::Call {
-                target: crate::model::CallTarget::function_path([
-                    "pyre_object",
-                    "gc_roots",
-                    "reload_top_root",
-                ]),
-                args: crate::model::call_args(vec![vars[1].clone()]),
-                result_ty: ValueType::Ref(None),
-            },
-        };
-        let translated = translate_op(&op, &value_map, &empty_call_registry())
-            .expect("reload_top_root must not walk the residual body");
-        assert_eq!(translated.len(), 1);
-        let lowered = &translated[0];
-        assert_eq!(lowered.opname, "simple_call");
-        let Hlvalue::Constant(callable) = &lowered.args[0] else {
-            panic!("reload callable must be constant");
-        };
-        let ConstValue::HostObject(host) = &callable.value else {
-            panic!("reload callable must be a HostObject");
-        };
-        assert_eq!(host.qualname(), "pyre_object.gc_roots.reload_top_root");
-        assert!(crate::annotator::builtin::is_registered(host.qualname()));
-    }
-
-    #[test]
-    fn translate_op_try_gc_current_object_address_is_the_annotator_identity() {
-        let mut value_map: HashMap<Variable, Hlvalue> = HashMap::new();
-        let mut graph = LegacyGraph::new("translate_try_gc_current_object_address_fixture");
-        let vars = mint_vars(&mut graph, 3);
-        value_map.insert(vars[1].clone(), Hlvalue::Variable(Variable::new()));
-        value_map.insert(vars[2].clone(), Hlvalue::Variable(Variable::new()));
-        let op = SpaceOperation {
-            result: Some(vars[2].clone()),
-            kind: OpKind::Call {
-                target: crate::model::CallTarget::function_path([
-                    "pyre_object",
-                    "gc_hook",
-                    "try_gc_current_object_address",
-                ]),
-                args: crate::model::call_args(vec![vars[1].clone()]),
-                result_ty: ValueType::Ref(None),
-            },
-        };
-        let translated = translate_op(&op, &value_map, &empty_call_registry())
-            .expect("try_gc_current_object_address must not walk the residual body");
-        assert_eq!(translated.len(), 1);
-        let lowered = &translated[0];
-        assert_eq!(lowered.opname, "simple_call");
-        let Hlvalue::Constant(callable) = &lowered.args[0] else {
-            panic!("try_gc callable must be constant");
-        };
-        let ConstValue::HostObject(host) = &callable.value else {
-            panic!("try_gc callable must be a HostObject");
-        };
-        assert_eq!(
-            host.qualname(),
-            "pyre_object.gc_hook.try_gc_current_object_address"
-        );
-        assert!(crate::annotator::builtin::is_registered(host.qualname()));
+    fn translate_op_gc_identity_markers_are_the_annotator_identity() {
+        for (name, path) in [
+            (
+                "reload_top_root",
+                ["pyre_object", "gc_roots", "reload_top_root"],
+            ),
+            (
+                "try_gc_current_object_address",
+                ["pyre_object", "gc_hook", "try_gc_current_object_address"],
+            ),
+        ] {
+            let mut value_map: HashMap<Variable, Hlvalue> = HashMap::new();
+            let mut graph = LegacyGraph::new(format!("translate_{name}_fixture"));
+            let vars = mint_vars(&mut graph, 3);
+            value_map.insert(vars[1].clone(), Hlvalue::Variable(Variable::new()));
+            value_map.insert(vars[2].clone(), Hlvalue::Variable(Variable::new()));
+            let op = SpaceOperation {
+                result: Some(vars[2].clone()),
+                kind: OpKind::Call {
+                    target: crate::model::CallTarget::function_path(path),
+                    args: crate::model::call_args(vec![vars[1].clone()]),
+                    result_ty: ValueType::Ref(None),
+                },
+            };
+            let translated = translate_op(&op, &value_map, &empty_call_registry())
+                .unwrap_or_else(|_| panic!("{name} must not walk the residual body"));
+            assert_eq!(translated.len(), 1, "{name}");
+            let lowered = &translated[0];
+            assert_eq!(lowered.opname, "simple_call", "{name}");
+            let Hlvalue::Constant(callable) = &lowered.args[0] else {
+                panic!("{name}: callable must be constant");
+            };
+            let ConstValue::HostObject(host) = &callable.value else {
+                panic!("{name}: callable must be a HostObject");
+            };
+            assert_eq!(host.qualname(), path.join("."), "{name}");
+            assert!(
+                crate::annotator::builtin::is_registered(host.qualname()),
+                "{name}"
+            );
+        }
     }
 
     #[test]
@@ -17669,122 +17629,107 @@ mod tests {
     }
 
     #[test]
-    fn translate_op_unichr_as_utf8_marker_calls_the_unichr_as_utf8_builtin() {
-        // `__majit_unichr_as_utf8(code)` (the front's spelling of
-        // `rutf8.unichr_as_utf8`) → `simple_call(unichr_as_utf8, code)`.
-        let mut value_map: HashMap<Variable, Hlvalue> = HashMap::new();
-        let mut graph = LegacyGraph::new("translate_op_fixture");
-        let vars = mint_vars(&mut graph, 2);
-        let code = Hlvalue::Variable(Variable::new());
-        let result_var = Hlvalue::Variable(Variable::new());
-        value_map.insert(vars[0].clone(), code.clone());
-        value_map.insert(vars[1].clone(), result_var.clone());
-        let op = SpaceOperation {
-            result: Some(vars[1].clone()),
-            kind: OpKind::Call {
-                target: crate::model::CallTarget::function_path(vec![
-                    crate::runtime_names::shims::UNICHAR_AS_UTF8.to_string(),
-                ]),
-                args: crate::model::call_args(vec![vars[0].clone()]),
-                result_ty: ValueType::Str,
-            },
-        };
-        let translated = translate_op(&op, &value_map, &empty_call_registry())
-            .expect("__majit_unichr_as_utf8 marker must lower");
-        assert_eq!(translated.len(), 1);
-        assert_eq!(translated[0].opname, "simple_call");
-        let Hlvalue::Constant(ref callable) = translated[0].args[0] else {
-            panic!("simple_call callable must be a Constant");
-        };
-        let ConstValue::HostObject(ref host) = callable.value else {
-            panic!("callable must be ConstValue::HostObject");
-        };
-        assert_eq!(
-            *host,
-            HOST_ENV
-                .lookup_builtin("unichr_as_utf8")
-                .expect("unichr_as_utf8 builtin")
-        );
-        assert_eq!(translated[0].args[1..], [code]);
-        assert_eq!(translated[0].result, result_var);
+    fn translate_op_unichr_as_utf8_and_charp2str_markers_call_the_builtin() {
+        // `__majit_unichr_as_utf8(code)` (`rutf8.unichr_as_utf8`) and
+        // `__majit_charp2str` lower to `simple_call` of the matching builtin.
+        for (name, shim, builtin) in [
+            (
+                "unichr_as_utf8",
+                crate::runtime_names::shims::UNICHAR_AS_UTF8,
+                "unichr_as_utf8",
+            ),
+            (
+                "charp2str",
+                crate::runtime_names::shims::CHARP2STR,
+                "charp2str",
+            ),
+        ] {
+            let mut value_map: HashMap<Variable, Hlvalue> = HashMap::new();
+            let mut graph = LegacyGraph::new("translate_op_fixture");
+            let vars = mint_vars(&mut graph, 2);
+            let arg = Hlvalue::Variable(Variable::new());
+            let result_var = Hlvalue::Variable(Variable::new());
+            value_map.insert(vars[0].clone(), arg.clone());
+            value_map.insert(vars[1].clone(), result_var.clone());
+            let op = SpaceOperation {
+                result: Some(vars[1].clone()),
+                kind: OpKind::Call {
+                    target: crate::model::CallTarget::function_path([shim]),
+                    args: crate::model::call_args(vec![vars[0].clone()]),
+                    result_ty: ValueType::Str,
+                },
+            };
+            let translated = translate_op(&op, &value_map, &empty_call_registry())
+                .unwrap_or_else(|_| panic!("{name}: {shim} marker must lower"));
+            assert_eq!(translated.len(), 1, "{name}");
+            assert_eq!(translated[0].opname, "simple_call", "{name}");
+            let Hlvalue::Constant(ref callable) = translated[0].args[0] else {
+                panic!("{name}: simple_call callable must be a Constant");
+            };
+            let ConstValue::HostObject(ref host) = callable.value else {
+                panic!("{name}: callable must be ConstValue::HostObject");
+            };
+            assert_eq!(
+                *host,
+                HOST_ENV
+                    .lookup_builtin(builtin)
+                    .unwrap_or_else(|| panic!("{name}: {builtin} builtin")),
+                "{name}"
+            );
+            assert_eq!(translated[0].args[1..], [arg], "{name}");
+            assert_eq!(translated[0].result, result_var, "{name}");
+        }
     }
 
     #[test]
-    fn translate_op_get_raw_address_of_string_marker_calls_the_builtin() {
-        let mut value_map: HashMap<Variable, Hlvalue> = HashMap::new();
-        let mut graph = LegacyGraph::new("translate_op_fixture");
-        let vars = mint_vars(&mut graph, 2);
-        let s = Hlvalue::Variable(Variable::new());
-        let result_var = Hlvalue::Variable(Variable::new());
-        value_map.insert(vars[0].clone(), s.clone());
-        value_map.insert(vars[1].clone(), result_var.clone());
-        let op = SpaceOperation {
-            result: Some(vars[1].clone()),
-            kind: OpKind::Call {
-                target: crate::model::CallTarget::function_path([
-                    crate::runtime_names::shims::GET_RAW_ADDRESS_OF_STRING,
-                ]),
-                args: crate::model::call_args(vec![vars[0].clone()]),
-                result_ty: ValueType::Int,
-            },
-        };
-        let translated = translate_op(&op, &value_map, &empty_call_registry())
-            .expect("__majit_get_raw_address_of_string marker must lower");
-        assert_eq!(translated.len(), 1);
-        assert_eq!(translated[0].opname, "simple_call");
-        let Hlvalue::Constant(ref callable) = translated[0].args[0] else {
-            panic!("simple_call callable must be a Constant");
-        };
-        let ConstValue::HostObject(ref host) = callable.value else {
-            panic!("callable must be ConstValue::HostObject");
-        };
-        assert_eq!(
-            *host,
-            HOST_ENV
-                .lookup_builtin("get_raw_address_of_string")
-                .expect("get_raw_address_of_string builtin")
-        );
-        assert_eq!(translated[0].args[1..], [s]);
-        assert_eq!(translated[0].result, result_var);
-    }
-
-    #[test]
-    fn translate_op_charp2str_marker_calls_the_builtin() {
-        let mut value_map: HashMap<Variable, Hlvalue> = HashMap::new();
-        let mut graph = LegacyGraph::new("translate_op_fixture");
-        let vars = mint_vars(&mut graph, 2);
-        let cp = Hlvalue::Variable(Variable::new());
-        let result_var = Hlvalue::Variable(Variable::new());
-        value_map.insert(vars[0].clone(), cp.clone());
-        value_map.insert(vars[1].clone(), result_var.clone());
-        let op = SpaceOperation {
-            result: Some(vars[1].clone()),
-            kind: OpKind::Call {
-                target: crate::model::CallTarget::function_path(vec![
-                    crate::runtime_names::shims::CHARP2STR.to_string(),
-                ]),
-                args: crate::model::call_args(vec![vars[0].clone()]),
-                result_ty: ValueType::Str,
-            },
-        };
-        let translated = translate_op(&op, &value_map, &empty_call_registry())
-            .expect("__majit_charp2str marker must lower");
-        assert_eq!(translated.len(), 1);
-        assert_eq!(translated[0].opname, "simple_call");
-        let Hlvalue::Constant(ref callable) = translated[0].args[0] else {
-            panic!("simple_call callable must be a Constant");
-        };
-        let ConstValue::HostObject(ref host) = callable.value else {
-            panic!("callable must be ConstValue::HostObject");
-        };
-        assert_eq!(
-            *host,
-            HOST_ENV
-                .lookup_builtin("charp2str")
-                .expect("charp2str builtin")
-        );
-        assert_eq!(translated[0].args[1..], [cp]);
-        assert_eq!(translated[0].result, result_var);
+    fn translate_op_raw_address_markers_call_the_builtin() {
+        for (name, shim, builtin) in [
+            (
+                "get_raw_address_of_string",
+                crate::runtime_names::shims::GET_RAW_ADDRESS_OF_STRING,
+                "get_raw_address_of_string",
+            ),
+            (
+                "nonmoving_raw_ptr_for_resizable_list",
+                crate::runtime_names::shims::NONMOVING_RAW_PTR_FOR_RESIZABLE_LIST,
+                "nonmoving_raw_ptr_for_resizable_list",
+            ),
+        ] {
+            let mut value_map: HashMap<Variable, Hlvalue> = HashMap::new();
+            let mut graph = LegacyGraph::new("translate_op_fixture");
+            let vars = mint_vars(&mut graph, 2);
+            let arg = Hlvalue::Variable(Variable::new());
+            let result_var = Hlvalue::Variable(Variable::new());
+            value_map.insert(vars[0].clone(), arg.clone());
+            value_map.insert(vars[1].clone(), result_var.clone());
+            let op = SpaceOperation {
+                result: Some(vars[1].clone()),
+                kind: OpKind::Call {
+                    target: crate::model::CallTarget::function_path([shim]),
+                    args: crate::model::call_args(vec![vars[0].clone()]),
+                    result_ty: ValueType::Int,
+                },
+            };
+            let translated = translate_op(&op, &value_map, &empty_call_registry())
+                .unwrap_or_else(|_| panic!("{name}: {shim} marker must lower"));
+            assert_eq!(translated.len(), 1, "{name}");
+            assert_eq!(translated[0].opname, "simple_call", "{name}");
+            let Hlvalue::Constant(ref callable) = translated[0].args[0] else {
+                panic!("{name}: simple_call callable must be a Constant");
+            };
+            let ConstValue::HostObject(ref host) = callable.value else {
+                panic!("{name}: callable must be ConstValue::HostObject");
+            };
+            assert_eq!(
+                *host,
+                HOST_ENV
+                    .lookup_builtin(builtin)
+                    .unwrap_or_else(|| panic!("{name}: {builtin} builtin")),
+                "{name}"
+            );
+            assert_eq!(translated[0].args[1..], [arg], "{name}");
+            assert_eq!(translated[0].result, result_var, "{name}");
+        }
     }
 
     #[test]
@@ -17825,45 +17770,6 @@ mod tests {
                 .expect("charpsize2str builtin")
         );
         assert_eq!(translated[0].args[1..], [cp, size]);
-        assert_eq!(translated[0].result, result_var);
-    }
-
-    #[test]
-    fn translate_op_nonmoving_raw_ptr_for_resizable_list_marker_calls_the_builtin() {
-        let mut value_map: HashMap<Variable, Hlvalue> = HashMap::new();
-        let mut graph = LegacyGraph::new("translate_op_fixture");
-        let vars = mint_vars(&mut graph, 2);
-        let lst = Hlvalue::Variable(Variable::new());
-        let result_var = Hlvalue::Variable(Variable::new());
-        value_map.insert(vars[0].clone(), lst.clone());
-        value_map.insert(vars[1].clone(), result_var.clone());
-        let op = SpaceOperation {
-            result: Some(vars[1].clone()),
-            kind: OpKind::Call {
-                target: crate::model::CallTarget::function_path([
-                    crate::runtime_names::shims::NONMOVING_RAW_PTR_FOR_RESIZABLE_LIST,
-                ]),
-                args: crate::model::call_args(vec![vars[0].clone()]),
-                result_ty: ValueType::Int,
-            },
-        };
-        let translated = translate_op(&op, &value_map, &empty_call_registry())
-            .expect("__majit_nonmoving_raw_ptr_for_resizable_list marker must lower");
-        assert_eq!(translated.len(), 1);
-        assert_eq!(translated[0].opname, "simple_call");
-        let Hlvalue::Constant(ref callable) = translated[0].args[0] else {
-            panic!("simple_call callable must be a Constant");
-        };
-        let ConstValue::HostObject(ref host) = callable.value else {
-            panic!("callable must be ConstValue::HostObject");
-        };
-        assert_eq!(
-            *host,
-            HOST_ENV
-                .lookup_builtin("nonmoving_raw_ptr_for_resizable_list")
-                .expect("nonmoving_raw_ptr_for_resizable_list builtin")
-        );
-        assert_eq!(translated[0].args[1..], [lst]);
         assert_eq!(translated[0].result, result_var);
     }
 

@@ -11277,15 +11277,43 @@ mod portal_driver_tests {
     }
 
     /// `eval_loop_jit` reloads the hinted frame through
-    /// `gc_roots::reload_top_root` inside the loop that holds
-    /// `jit_merge_point`. The reload is a GC-erasure identity of its first
-    /// argument (`peel_recast_to_source`), so the split portal red still
-    /// inherits the flag.
-    #[test]
-    fn split_portal_inherits_access_directly_through_identity_wrapper_loop() {
+    /// `gc_roots::reload_top_root` (`peel_recast_to_source`) or through a
+    /// callee whose `access_directly_return` the annotator analog reads
+    /// (`annrpython.py recursivecall`). Prefix `reload_cached(slot, frame)`
+    /// is not a GC-reload identity. The loop reload is `reload_top_root` so
+    /// the join keeps the flag the way `unionof` keeps a backedge that still
+    /// carries it.
+    fn check_split_portal_inherits_access_directly(name: &str, via_callee_return: bool) {
         use crate::codewriter::type_state::ConcreteType;
 
         let mut call_control = call::CallControl::new();
+        let (prefix_target, prefix_needs_slot) = if via_callee_return {
+            let mut cached = FunctionGraph::new("reload_cached");
+            let slot_in = cached.alloc_value_var_with_type(ConcreteType::Signed);
+            let frame_in = cached.alloc_value_var_with_type(ConcreteType::GcRef);
+            cached.blocks[cached.startblock.0].inputargs = vec![slot_in, frame_in.clone()];
+            let cached_out = cached.alloc_value_var_with_type(ConcreteType::GcRef);
+            cached.blocks[cached.startblock.0]
+                .operations
+                .push(SpaceOperation {
+                    result: Some(cached_out.clone()),
+                    kind: OpKind::Call {
+                        target: CallTarget::function_path(["gc_roots", "reload_top_root"]),
+                        args: crate::model::call_args(vec![frame_in]),
+                        result_ty: ValueType::Ref(None),
+                    },
+                });
+            cached.set_return(cached.startblock, Some(cached_out));
+            call_control
+                .register_function_graph(CallPath::from_segments(["reload_cached"]), cached);
+            (CallTarget::function_path(["reload_cached"]), true)
+        } else {
+            (
+                CallTarget::function_path(["gc_roots", "reload_top_root"]),
+                false,
+            )
+        };
+
         let portal = CallPath::from_segments(["fixture", "eval_loop_jit"]);
         let mut graph = FunctionGraph::new("pyre_jit::eval::eval_loop_jit");
         let next_instr = graph.alloc_value_var_with_type(ConcreteType::Signed);
@@ -11311,14 +11339,19 @@ mod portal_driver_tests {
                     result_ty: ValueType::Ref(None),
                 },
             });
+        let prefix_args = if prefix_needs_slot {
+            crate::model::call_args(vec![is_being_profiled.clone(), hinted])
+        } else {
+            crate::model::call_args(vec![hinted])
+        };
         let f0 = graph.alloc_value_var_with_type(ConcreteType::GcRef);
         graph.blocks[graph.startblock.0]
             .operations
             .push(SpaceOperation {
                 result: Some(f0.clone()),
                 kind: OpKind::Call {
-                    target: CallTarget::function_path(["gc_roots", "reload_top_root"]),
-                    args: crate::model::call_args(vec![hinted]),
+                    target: prefix_target,
+                    args: prefix_args,
                     result_ty: ValueType::Ref(None),
                 },
             });
@@ -11404,167 +11437,18 @@ mod portal_driver_tests {
         assert_eq!(
             split_graph.access_directly_inputs.as_deref(),
             Some([frame_red.id()].as_slice()),
-            "identity wrapper in the loop must not drop the merge-point frame flag"
+            "{name}: reload binding must flag the merge-point frame red"
         );
         assert!(
             !call::CallControl::access_directly_result_ids(&split_graph).contains(&ec_red.id()),
-            "unhinted ec red must not inherit access_directly"
+            "{name}: unhinted ec red must not inherit access_directly"
         );
     }
 
-    /// Prefix `reload_cached(slot, frame)` is not a GC-reload identity
-    /// (first argument is the slot). The annotator analog must run on the
-    /// original graph before the split so inherit reads the callee's
-    /// `access_directly_return` (`annrpython.py recursivecall`). The loop
-    /// reload is `reload_top_root` so the join keeps the flag the way
-    /// `unionof` keeps a backedge that still carries it.
     #[test]
-    fn split_portal_inherits_access_directly_through_callee_return_binding() {
-        use crate::codewriter::type_state::ConcreteType;
-
-        let mut call_control = call::CallControl::new();
-        let mut cached = FunctionGraph::new("reload_cached");
-        let slot_in = cached.alloc_value_var_with_type(ConcreteType::Signed);
-        let frame_in = cached.alloc_value_var_with_type(ConcreteType::GcRef);
-        cached.blocks[cached.startblock.0].inputargs = vec![slot_in, frame_in.clone()];
-        let cached_out = cached.alloc_value_var_with_type(ConcreteType::GcRef);
-        cached.blocks[cached.startblock.0]
-            .operations
-            .push(SpaceOperation {
-                result: Some(cached_out.clone()),
-                kind: OpKind::Call {
-                    target: CallTarget::function_path(["gc_roots", "reload_top_root"]),
-                    args: crate::model::call_args(vec![frame_in]),
-                    result_ty: ValueType::Ref(None),
-                },
-            });
-        cached.set_return(cached.startblock, Some(cached_out));
-        call_control.register_function_graph(CallPath::from_segments(["reload_cached"]), cached);
-
-        let portal = CallPath::from_segments(["fixture", "eval_loop_jit"]);
-        let mut graph = FunctionGraph::new("pyre_jit::eval::eval_loop_jit");
-        let next_instr = graph.alloc_value_var_with_type(ConcreteType::Signed);
-        let is_being_profiled = graph.alloc_value_var_with_type(ConcreteType::Signed);
-        let pycode = graph.alloc_value_var_with_type(ConcreteType::GcRef);
-        let frame = graph.alloc_value_var_with_type(ConcreteType::GcRef);
-        let ec = graph.alloc_value_var_with_type(ConcreteType::GcRef);
-        graph.blocks[graph.startblock.0].inputargs = vec![
-            next_instr.clone(),
-            is_being_profiled.clone(),
-            pycode.clone(),
-            frame.clone(),
-            ec.clone(),
-        ];
-        let hinted = graph.alloc_value_var_with_type(ConcreteType::GcRef);
-        graph.blocks[graph.startblock.0]
-            .operations
-            .push(SpaceOperation {
-                result: Some(hinted.clone()),
-                kind: OpKind::Call {
-                    target: CallTarget::function_path(["hint_access_directly"]),
-                    args: crate::model::call_args(vec![frame]),
-                    result_ty: ValueType::Ref(None),
-                },
-            });
-        let f0 = graph.alloc_value_var_with_type(ConcreteType::GcRef);
-        graph.blocks[graph.startblock.0]
-            .operations
-            .push(SpaceOperation {
-                result: Some(f0.clone()),
-                kind: OpKind::Call {
-                    target: CallTarget::function_path(["reload_cached"]),
-                    args: crate::model::call_args(vec![is_being_profiled.clone(), hinted]),
-                    result_ty: ValueType::Ref(None),
-                },
-            });
-        let (loop_block, loop_ins) = graph.create_block_with_arg_vars(5);
-        graph.set_goto(
-            graph.startblock,
-            loop_block,
-            vec![next_instr, is_being_profiled, pycode, f0, ec],
-        );
-        let loop_next = loop_ins[0].clone();
-        let loop_profiled = loop_ins[1].clone();
-        let loop_pycode = loop_ins[2].clone();
-        let loop_f = loop_ins[3].clone();
-        let loop_ec = loop_ins[4].clone();
-        let f1 = graph.alloc_value_var_with_type(ConcreteType::GcRef);
-        graph.block_mut(loop_block).operations.push(SpaceOperation {
-            result: Some(f1.clone()),
-            kind: OpKind::Call {
-                target: CallTarget::function_path(["gc_roots", "reload_top_root"]),
-                args: crate::model::call_args(vec![loop_f]),
-                result_ty: ValueType::Ref(None),
-            },
-        });
-        graph.block_mut(loop_block).operations.push(SpaceOperation {
-            result: None,
-            kind: OpKind::Call {
-                target: CallTarget::method("jit_merge_point", Some("PyPyJitDriver".into())),
-                args: crate::model::call_args(vec![
-                    f1.clone(),
-                    loop_next.clone(),
-                    loop_profiled.clone(),
-                    loop_pycode.clone(),
-                    f1.clone(),
-                    loop_ec.clone(),
-                ]),
-                result_ty: ValueType::Void,
-            },
-        });
-        graph.set_goto(
-            loop_block,
-            loop_block,
-            vec![loop_next, loop_profiled, loop_pycode, f1, loop_ec],
-        );
-        call_control.register_function_graph(portal.clone(), graph);
-
-        let config = pipeline::PipelineConfig {
-            transform: GraphTransformConfig::default(),
-            jit_drivers: vec![pipeline::JitDriverSpec {
-                portal: portal.clone(),
-                portal_runner: Some(CallPath::from_segments(["fixture", "portal_runner"])),
-
-                greens: vec![
-                    "next_instr".into(),
-                    "is_being_profiled".into(),
-                    "pycode".into(),
-                ],
-                reds: vec!["frame".into(), "ec".into()],
-                green_kinds: Vec::new(),
-                red_kinds: Vec::new(),
-                autoreds: false,
-                virtualizables: vec!["frame".into()],
-                red_types: vec!["PyFrame".into(), "ExecutionContext".into()],
-                split_portal: true,
-                extends: None,
-            }],
-            register_trait_families: Vec::new(),
-            helper_graphs: Vec::new(),
-            builtin_graphs: Vec::new(),
-        };
-        register_configured_jitdrivers(
-            &mut call_control,
-            &config.jit_drivers,
-            &config.transform.jitdriver_receiver_roots,
-        );
-        let split_portal = CallPath::from_segments(["fixture", "eval_loop_jit_portal"]);
-        let split_graph = call_control
-            .function_graphs()
-            .get(&split_portal)
-            .expect("split portal graph must be registered");
-        let n_inputs = split_graph.block(split_graph.startblock).inputargs.len();
-        let frame_red = &split_graph.block(split_graph.startblock).inputargs[n_inputs - 2];
-        let ec_red = &split_graph.block(split_graph.startblock).inputargs[n_inputs - 1];
-        assert_eq!(
-            split_graph.access_directly_inputs.as_deref(),
-            Some([frame_red.id()].as_slice()),
-            "callee return binding must flag the merge-point frame red"
-        );
-        assert!(
-            !call::CallControl::access_directly_result_ids(&split_graph).contains(&ec_red.id()),
-            "unhinted ec red must not inherit access_directly"
-        );
+    fn split_portal_inherits_access_directly_through_reload_bindings() {
+        check_split_portal_inherits_access_directly("identity_wrapper", false);
+        check_split_portal_inherits_access_directly("callee_return", true);
     }
 
     #[test]

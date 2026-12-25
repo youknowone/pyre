@@ -24872,18 +24872,14 @@ mod tests {
             .unwrap_or_else(|| panic!("test source should contain function code {name}"))
     }
 
+    /// LIST_APPEND comprehension bodies and per-iteration updates of a
+    /// fresh container are admitted: Object-strategy append residuals
+    /// `list_write_barrier`; a per-element CALL is recovered like any
+    /// other body-built value; `SET_UPDATE` / `DICT_UPDATE` / `DICT_MERGE`
+    /// lower like `LIST_EXTEND`.
     #[test]
-    fn for_iter_value_producing_list_append_comprehension_body_is_jit_safe() {
+    fn for_iter_body_building_or_updating_a_container_is_jit_safe() {
         let _test_gil = crate::TestGilGuard::acquire();
-        // A call-free LIST_APPEND body whose element is an Object-strategy value
-        // or an empty nested container is admitted: an Object-strategy append's
-        // only residual is the idempotent `list_write_barrier`, exempt from the
-        // FBW body-effect gate. An empty `[]` element is Empty-strategy (no
-        // backing block). A non-empty nested `BUILD_LIST` element (`[[i] …]`) is
-        // also admitted: with the
-        // trace-time single-executor forks retired the inner list's separately
-        // allocated backing block is bound at every guard-exit deopt without an
-        // extra resume-data root.
         use pyre_interpreter::compile_exec;
         for source in [
             "def f(n):\n    return [i + 1 for i in range(n)]\n",
@@ -24896,49 +24892,19 @@ mod tests {
             "def f(n):\n    return [[] for i in range(n)]\n",
             "def f(n):\n    return [[i] for i in range(n)]\n",
             "def f(n):\n    return [[i, i + 1] for i in range(n)]\n",
-        ] {
-            let module = compile_exec(source).expect("test code should compile");
-            let code = function_code_from_module(&module, "f");
-            assert_eq!(unsupported_jit_shape_of(&code), UnsupportedJitShape::None);
-        }
-    }
-
-    #[test]
-    fn for_iter_call_bearing_list_append_comprehension_body_is_jit_safe() {
-        let _test_gil = crate::TestGilGuard::acquire();
-        // A per-element CALL no longer withholds LIST_APPEND. The element the
-        // call produces is reachable from the compiled loop's exit state like
-        // any other body-built value, and a mid-body abort recovers through the
-        // same Layer 2 defence that already admits `Call` on its own; the two
-        // opcodes together carry no hazard neither carries alone.
-        use pyre_interpreter::compile_exec;
-        for source in [
             "def f(n):\n    return [str(i) for i in range(n)]\n",
             "def f(n):\n    def g(x):\n        return x\n    return [g(i) for i in range(n)]\n",
-        ] {
-            let module = compile_exec(source).expect("test code should compile");
-            let code = function_code_from_module(&module, "f");
-            assert_eq!(unsupported_jit_shape_of(&code), UnsupportedJitShape::None);
-        }
-    }
-
-    #[test]
-    fn for_iter_body_updating_a_fresh_container_is_jit_safe() {
-        let _test_gil = crate::TestGilGuard::acquire();
-        // `SET_UPDATE`, `DICT_UPDATE` and `DICT_MERGE` lower like `LIST_EXTEND`
-        // -- one void accumulate residual over a container the same expression
-        // just built. A set display that must yield a mutable set emits
-        // `BUILD_SET 0` + `SET_UPDATE 1` even with constant elements, so
-        // declining it took the whole loop out of the JIT.
-        use pyre_interpreter::compile_exec;
-        for source in [
             "def f(n):\n    c = 0\n    for i in range(n):\n        s = {0, 1, 2, 3}\n        c += len(s)\n    return c\n",
             "def f(n):\n    c = 0\n    for i in range(n):\n        d = {**{'a': 1}, 'b': i}\n        c += len(d)\n    return c\n",
             "def f(n, g):\n    c = 0\n    for i in range(n):\n        c += g(**{'a': i})\n    return c\n",
         ] {
             let module = compile_exec(source).expect("test code should compile");
             let code = function_code_from_module(&module, "f");
-            assert_eq!(unsupported_jit_shape_of(&code), UnsupportedJitShape::None);
+            assert_eq!(
+                unsupported_jit_shape_of(&code),
+                UnsupportedJitShape::None,
+                "{source}"
+            );
         }
     }
 

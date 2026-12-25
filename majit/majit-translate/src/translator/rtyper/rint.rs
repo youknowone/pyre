@@ -2312,57 +2312,44 @@ mod tests {
         assert!(lltype.contains_value(&zero));
     }
 
+    /// `IntegerRepr.rtype_chr` / `rtype_unichr` (`rint.py`). With no
+    /// exceptionlinks, has_implicit_exception is false and the check helper
+    /// is not emitted.
     #[test]
-    fn rtype_chr_emits_cast_int_to_char_like_rint() {
-        // rint.py rtype_chr. With no exceptionlinks, has_implicit_exception
-        // returns false and the check helper is not emitted.
-        let (_ann, rtyper) = initialized_rtyper();
-        let llops = empty_llops(&rtyper);
-        let hop = unary_integer_hop(
-            "chr",
-            &rtyper,
-            llops.clone(),
-            LowLevelType::Signed,
-            LowLevelType::Char,
-            SomeValue::Integer(SomeInteger::new(false, false)),
-            SomeValue::Char(SomeChar::new(false)),
-        );
-
-        let result = signed_repr()
-            .rtype_chr(&hop)
-            .expect("chr should rtype")
-            .expect("chr should return a value");
-        assert!(matches!(result, Hlvalue::Variable(_)));
-        let ops = llops.borrow();
-        assert!(ops._called_exception_is_here_or_cannot_occur);
-        assert_eq!(ops.ops.len(), 1);
-        assert_eq!(ops.ops[0].opname, "cast_int_to_char");
-    }
-
-    #[test]
-    fn rtype_unichr_emits_cast_int_to_unichar_like_rint() {
-        // rint.py. Mirrors rtype_chr with UniChar result type.
-        let (_ann, rtyper) = initialized_rtyper();
-        let llops = empty_llops(&rtyper);
-        let hop = unary_integer_hop(
-            "unichr",
-            &rtyper,
-            llops.clone(),
-            LowLevelType::Signed,
-            LowLevelType::UniChar,
-            SomeValue::Integer(SomeInteger::new(false, false)),
-            SomeValue::UnicodeCodePoint(SomeUnicodeCodePoint::new(false)),
-        );
-
-        let result = signed_repr()
-            .rtype_unichr(&hop)
-            .expect("unichr should rtype")
-            .expect("unichr should return a value");
-        assert!(matches!(result, Hlvalue::Variable(_)));
-        let ops = llops.borrow();
-        assert!(ops._called_exception_is_here_or_cannot_occur);
-        assert_eq!(ops.ops.len(), 1);
-        assert_eq!(ops.ops[0].opname, "cast_int_to_unichar");
+    fn rtype_chr_and_unichr_emit_cast_int_to_char_like() {
+        for (name, result_lltype, opname) in [
+            ("chr", LowLevelType::Char, "cast_int_to_char"),
+            ("unichr", LowLevelType::UniChar, "cast_int_to_unichar"),
+        ] {
+            let (_ann, rtyper) = initialized_rtyper();
+            let llops = empty_llops(&rtyper);
+            let result_ann = if name == "chr" {
+                SomeValue::Char(SomeChar::new(false))
+            } else {
+                SomeValue::UnicodeCodePoint(SomeUnicodeCodePoint::new(false))
+            };
+            let hop = unary_integer_hop(
+                name,
+                &rtyper,
+                llops.clone(),
+                LowLevelType::Signed,
+                result_lltype,
+                SomeValue::Integer(SomeInteger::new(false, false)),
+                result_ann,
+            );
+            let result = if name == "chr" {
+                signed_repr().rtype_chr(&hop)
+            } else {
+                signed_repr().rtype_unichr(&hop)
+            }
+            .unwrap_or_else(|e| panic!("{name} should rtype: {e}"))
+            .unwrap_or_else(|| panic!("{name} should return a value"));
+            assert!(matches!(result, Hlvalue::Variable(_)), "{name}");
+            let ops = llops.borrow();
+            assert!(ops._called_exception_is_here_or_cannot_occur, "{name}");
+            assert_eq!(ops.ops.len(), 1, "{name}");
+            assert_eq!(ops.ops[0].opname, opname, "{name}");
+        }
     }
 
     /// `self.0 & other.0 == other.0` where both words are the integer a

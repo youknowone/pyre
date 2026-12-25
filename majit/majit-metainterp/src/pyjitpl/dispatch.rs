@@ -14112,18 +14112,21 @@ mod tests {
         assert!(recorded.contains(&OpCode::PtrNe));
     }
 
-    #[test]
-    fn float_binop_folds_two_constant_floats() {
+    fn check_two_constant_floats_fold(
+        name: &str,
+        opcode: OpCode,
+        record: fn(&mut JitCodeBuilder, u16, OpCode, u16, u16),
+    ) {
         let _test_gil = crate::test_gil();
         let mut builder = JitCodeBuilder::new();
         builder.load_const_f_value(0, 1.5f64.to_bits() as i64);
         builder.load_const_f_value(1, 2.5f64.to_bits() as i64);
-        builder.record_binop_f(2, OpCode::FloatAdd, 0, 1);
+        record(&mut builder, 2, opcode, 0, 1);
         let folded = traced_opcodes(&[], &builder.finish(), &[]);
-        assert!(!folded.contains(&OpCode::FloatAdd));
+        assert!(!folded.contains(&opcode), "{name}");
 
         let mut builder = JitCodeBuilder::new();
-        builder.record_binop_f(2, OpCode::FloatAdd, 0, 1);
+        record(&mut builder, 2, opcode, 0, 1);
         let recorded = traced_opcodes(
             &[majit_ir::Type::Float, majit_ir::Type::Float],
             &builder.finish(),
@@ -14140,7 +14143,14 @@ mod tests {
                 ),
             ],
         );
-        assert!(recorded.contains(&OpCode::FloatAdd));
+        assert!(recorded.contains(&opcode), "{name}");
+    }
+
+    /// Two constant floats fold a binop and a compare. Inputs record both.
+    #[test]
+    fn float_ops_fold_two_constant_floats() {
+        check_two_constant_floats_fold("add", OpCode::FloatAdd, JitCodeBuilder::record_binop_f);
+        check_two_constant_floats_fold("lt", OpCode::FloatLt, JitCodeBuilder::record_compare_f);
     }
 
     #[test]
@@ -14155,37 +14165,6 @@ mod tests {
         builder.record_binop_f(2, OpCode::FloatTrueDiv, 0, 1);
         let ops = traced_opcodes(&[], &builder.finish(), &[]);
         assert!(ops.contains(&OpCode::FloatTrueDiv));
-    }
-
-    #[test]
-    fn float_compare_folds_two_constant_floats() {
-        let _test_gil = crate::test_gil();
-        let mut builder = JitCodeBuilder::new();
-        builder.load_const_f_value(0, 1.5f64.to_bits() as i64);
-        builder.load_const_f_value(1, 2.5f64.to_bits() as i64);
-        builder.record_compare_f(2, OpCode::FloatLt, 0, 1);
-        let folded = traced_opcodes(&[], &builder.finish(), &[]);
-        assert!(!folded.contains(&OpCode::FloatLt));
-
-        let mut builder = JitCodeBuilder::new();
-        builder.record_compare_f(2, OpCode::FloatLt, 0, 1);
-        let recorded = traced_opcodes(
-            &[majit_ir::Type::Float, majit_ir::Type::Float],
-            &builder.finish(),
-            &[
-                (
-                    JitArgKind::Float,
-                    OpRef::input_arg_float(0),
-                    1.5f64.to_bits() as i64,
-                ),
-                (
-                    JitArgKind::Float,
-                    OpRef::input_arg_float(1),
-                    2.5f64.to_bits() as i64,
-                ),
-            ],
-        );
-        assert!(recorded.contains(&OpCode::FloatLt));
     }
 
     #[test]

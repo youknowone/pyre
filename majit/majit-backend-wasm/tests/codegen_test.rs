@@ -1326,56 +1326,35 @@ fn unbound_read_without_a_producer_declines() {
     );
 }
 
-/// A peeled loop header names live-ins as InputArgs that are not portal
-/// inputargs and have no producing op. Those boxes are the LABEL's block
-/// parameters (`consider_label`); they must not trip unbound-pool decline.
+/// Peeled-header live-ins are LABEL block parameters (`consider_label`)
+/// and must not trip unbound-pool decline.
 #[test]
-fn label_livein_inputarg_is_defined_at_the_label() {
-    let arena = CompileArena::new();
-    let rb = |r| bound_operand_from_opref(r, &arena);
-    let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
-    let live_in = OpRef::input_arg_int(101);
-    let ops = vec![
-        Op::new(OpCode::Label, &[rb(OpRef::input_arg_int(0)), rb(live_in)]),
-        make_op(
-            OpCode::IntAdd,
-            &[OpRef::input_arg_int(0), OpRef::const_int(1)],
-            OpRef::int_op(1),
-            &arena,
-        ),
-        make_guard(OpCode::GuardTrue, &[OpRef::int_op(1)], &[live_in], &arena),
-        Op::new(OpCode::Jump, &[rb(OpRef::int_op(1)), rb(live_in)]),
-    ];
-    let (bytes, guards) = build_module_default(&inputargs, &ops);
-    validate_wasm(&bytes);
-    assert_eq!(guards.len(), 1);
-}
-
-/// Same as `label_livein_inputarg_is_defined_at_the_label`, but the peeled
-/// live-in is an `InputArgRef`. Declining every `Type::Ref` at LABEL
-/// re-broke those traces (`fib_loop` / `int_loop`). Residual vable slots
-/// are `RefOp`s and stay declined — see
-/// `label_ref_phi_without_a_producer_declines`.
-#[test]
-fn label_livein_inputarg_ref_is_defined_at_the_label() {
-    let arena = CompileArena::new();
-    let rb = |r| bound_operand_from_opref(r, &arena);
-    let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
-    let live_in = OpRef::input_arg_ref(101);
-    let ops = vec![
-        Op::new(OpCode::Label, &[rb(OpRef::input_arg_int(0)), rb(live_in)]),
-        make_op(
-            OpCode::IntAdd,
-            &[OpRef::input_arg_int(0), OpRef::const_int(1)],
-            OpRef::int_op(1),
-            &arena,
-        ),
-        make_guard(OpCode::GuardTrue, &[OpRef::int_op(1)], &[live_in], &arena),
-        Op::new(OpCode::Jump, &[rb(OpRef::int_op(1)), rb(live_in)]),
-    ];
-    let (bytes, guards) = build_module_default(&inputargs, &ops);
-    validate_wasm(&bytes);
-    assert_eq!(guards.len(), 1);
+fn label_livein_inputargs_are_defined_at_the_label() {
+    for (name, live_in) in [
+        ("int", OpRef::input_arg_int(101)),
+        // InputArgRef is defined here too. Declining every Type::Ref at LABEL
+        // re-broke fib_loop / int_loop. Residual vable RefOps stay declined.
+        ("ref", OpRef::input_arg_ref(101)),
+    ] {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
+        let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
+        let ops = vec![
+            Op::new(OpCode::Label, &[rb(OpRef::input_arg_int(0)), rb(live_in)]),
+            make_op(
+                OpCode::IntAdd,
+                &[OpRef::input_arg_int(0), OpRef::const_int(1)],
+                OpRef::int_op(1),
+                &arena,
+            ),
+            make_guard(OpCode::GuardTrue, &[OpRef::int_op(1)], &[live_in], &arena),
+            Op::new(OpCode::Jump, &[rb(OpRef::int_op(1)), rb(live_in)]),
+        ];
+        let (bytes, guards) = build_module_default(&inputargs, &ops);
+        wasmparser::validate(&bytes)
+            .unwrap_or_else(|err| panic!("{name}: generated wasm should be valid: {err:?}"));
+        assert_eq!(guards.len(), 1, "{name}");
+    }
 }
 
 /// Count the direct `wasm_jit_write_barrier` table calls by their unique table
@@ -6534,31 +6513,46 @@ fn wide_label_dispatch_key_preserves_every_argument() {
     );
 }
 
+/// `VecGuardFalse` fails when the fused comparison is true
+/// (`next_op_can_accept_cc` / `push_guard_failure_cond`).
 #[test]
-fn vec_guard_true_compiles() {
-    let arena = CompileArena::new();
-    let rb = |r| bound_operand_from_opref(r, &arena);
-    let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
-    let ops = vec![
-        make_op(
-            OpCode::IntLt,
-            &[OpRef::input_arg_int(0), OpRef::const_int(10)],
-            OpRef::int_op(1),
-            &arena,
+fn vec_guards_compile_with_fixed_polarity() {
+    for (name, guard_op, pass_input, runs) in [
+        ("true", OpCode::VecGuardTrue, true, [(3_i64, 3), (11, 11)]),
+        // The comparison is the guard's only reader, so it fuses.
+        (
+            "false_fused",
+            OpCode::VecGuardFalse,
+            false,
+            [(3, 20), (11, 10)],
         ),
-        make_guard(
-            OpCode::VecGuardTrue,
-            &[OpRef::int_op(1)],
-            &[OpRef::input_arg_int(0)],
-            &arena,
-        ),
-        Op::new(OpCode::Finish, &[rb(OpRef::input_arg_int(0))]),
-    ];
-    let (bytes, guards) = build_module_default(&inputargs, &ops);
-    validate_wasm(&bytes);
-    assert_eq!(guards.len(), 2);
-    assert_eq!(execute_simple_trace(&bytes, &[3]), 3);
-    assert_eq!(execute_simple_trace(&bytes, &[11]), 11);
+    ] {
+        let arena = CompileArena::new();
+        let rb = |r| bound_operand_from_opref(r, &arena);
+        let (fail_arg, finish_arg) = if pass_input {
+            (OpRef::input_arg_int(0), OpRef::input_arg_int(0))
+        } else {
+            (OpRef::const_int(20), OpRef::const_int(10))
+        };
+        let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
+        let ops = vec![
+            make_op(
+                OpCode::IntLt,
+                &[OpRef::input_arg_int(0), OpRef::const_int(10)],
+                OpRef::int_op(1),
+                &arena,
+            ),
+            make_guard(guard_op, &[OpRef::int_op(1)], &[fail_arg], &arena),
+            Op::new(OpCode::Finish, &[rb(finish_arg)]),
+        ];
+        let (bytes, guards) = build_module_default(&inputargs, &ops);
+        wasmparser::validate(&bytes)
+            .unwrap_or_else(|err| panic!("{name}: generated wasm should be valid: {err:?}"));
+        assert_eq!(guards.len(), 2, "{name}");
+        for (input, expected) in runs {
+            assert_eq!(execute_simple_trace(&bytes, &[input]), expected, "{name}");
+        }
+    }
 }
 
 /// `VecGuardFalse` fails when its argument is nonzero. Success and failure
@@ -6583,36 +6577,6 @@ fn vec_guard_false_direct_polarity() {
     assert_eq!(guards.len(), 2);
     assert_eq!(execute_simple_trace(&bytes, &[0]), 10);
     assert_eq!(execute_simple_trace(&bytes, &[1]), 20);
-}
-
-/// The comparison is the guard's only reader, so `next_op_can_accept_cc`
-/// fuses it into `push_guard_failure_cond`. `VecGuardFalse` fails when the
-/// comparison is true.
-#[test]
-fn vec_guard_false_fused_comparison_polarity() {
-    let arena = CompileArena::new();
-    let rb = |r| bound_operand_from_opref(r, &arena);
-    let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
-    let ops = vec![
-        make_op(
-            OpCode::IntLt,
-            &[OpRef::input_arg_int(0), OpRef::const_int(10)],
-            OpRef::int_op(1),
-            &arena,
-        ),
-        make_guard(
-            OpCode::VecGuardFalse,
-            &[OpRef::int_op(1)],
-            &[OpRef::const_int(20)],
-            &arena,
-        ),
-        Op::new(OpCode::Finish, &[rb(OpRef::const_int(10))]),
-    ];
-    let (bytes, guards) = build_module_default(&inputargs, &ops);
-    validate_wasm(&bytes);
-    assert_eq!(guards.len(), 2);
-    assert_eq!(execute_simple_trace(&bytes, &[3]), 20);
-    assert_eq!(execute_simple_trace(&bytes, &[11]), 10);
 }
 
 /// A `LoadFromGcTable` placed inside the loop body is emitted inside the loop.

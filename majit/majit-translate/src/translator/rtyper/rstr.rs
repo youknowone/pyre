@@ -5558,62 +5558,49 @@ mod tests {
         let _iter = AbstractStringIteratorRepr;
     }
 
-    /// rstr.py:496-500 — `CharRepr.get_ll_eq_function` returns None;
-    /// `get_ll_hash_function` returns `ll_char_hash` which casts to int.
+    /// `CharRepr.get_ll_eq_function` / `UniCharRepr.get_ll_eq_function`
+    /// return None; `get_ll_hash_function` returns `ll_char_hash` /
+    /// `ll_unichar_hash` which cast to int.
     #[test]
-    fn char_repr_get_ll_hash_function_emits_cast_char_to_int() {
+    fn char_reprs_get_ll_hash_function_emits_cast_to_int() {
         let ann = RPythonAnnotator::new(None, None, None, false);
         let rtyper = RPythonTyper::new(&ann);
-        let r = char_repr();
+        for (name, r, hash_name, arg_ty, cast_op) in [
+            (
+                "char",
+                char_repr() as Arc<dyn Repr>,
+                "ll_char_hash",
+                LowLevelType::Char,
+                "cast_char_to_int",
+            ),
+            (
+                "unichar",
+                unichar_repr() as Arc<dyn Repr>,
+                "ll_unichar_hash",
+                LowLevelType::UniChar,
+                "cast_unichar_to_int",
+            ),
+        ] {
+            assert!(r.get_ll_eq_function(&rtyper).unwrap().is_none(), "{name}");
 
-        assert!(r.get_ll_eq_function(&rtyper).unwrap().is_none());
+            let llfn = r
+                .get_ll_hash_function(&rtyper)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{name}: Some helper"));
+            assert_eq!(llfn.name, hash_name, "{name}");
+            assert_eq!(llfn.args, vec![arg_ty], "{name}");
+            assert_eq!(llfn.result, LowLevelType::Signed, "{name}");
 
-        let llfn = r
-            .get_ll_hash_function(&rtyper)
-            .unwrap()
-            .expect("Some helper");
-        assert_eq!(llfn.name, "ll_char_hash");
-        assert_eq!(llfn.args, vec![LowLevelType::Char]);
-        assert_eq!(llfn.result, LowLevelType::Signed);
-
-        let graph = llfn.graph.as_ref().unwrap();
-        let inner = graph.graph.borrow();
-        let startblock = inner.startblock.borrow();
-        let opnames: Vec<&str> = startblock
-            .operations
-            .iter()
-            .map(|op| op.opname.as_str())
-            .collect();
-        assert_eq!(opnames, vec!["cast_char_to_int"]);
-    }
-
-    /// rstr.py:764-768 — `UniCharRepr.get_ll_eq_function` returns None;
-    /// `get_ll_hash_function` returns `ll_unichar_hash` which casts to int.
-    #[test]
-    fn unichar_repr_get_ll_hash_function_emits_cast_unichar_to_int() {
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = RPythonTyper::new(&ann);
-        let r = unichar_repr();
-
-        assert!(r.get_ll_eq_function(&rtyper).unwrap().is_none());
-
-        let llfn = r
-            .get_ll_hash_function(&rtyper)
-            .unwrap()
-            .expect("Some helper");
-        assert_eq!(llfn.name, "ll_unichar_hash");
-        assert_eq!(llfn.args, vec![LowLevelType::UniChar]);
-        assert_eq!(llfn.result, LowLevelType::Signed);
-
-        let graph = llfn.graph.as_ref().unwrap();
-        let inner = graph.graph.borrow();
-        let startblock = inner.startblock.borrow();
-        let opnames: Vec<&str> = startblock
-            .operations
-            .iter()
-            .map(|op| op.opname.as_str())
-            .collect();
-        assert_eq!(opnames, vec!["cast_unichar_to_int"]);
+            let graph = llfn.graph.as_ref().unwrap();
+            let inner = graph.graph.borrow();
+            let startblock = inner.startblock.borrow();
+            let opnames: Vec<&str> = startblock
+                .operations
+                .iter()
+                .map(|op| op.opname.as_str())
+                .collect();
+            assert_eq!(opnames, vec![cast_op], "{name}");
+        }
     }
 
     /// rstr.py — `AbstractStringRepr.get_ll_eq_function`
@@ -7571,34 +7558,62 @@ mod tests {
     }
 
     /// `pairtype(AbstractStringRepr, AbstractStringRepr).rtype_add` (`rstr.py`)
-    /// emits `direct_call(ll_strconcat, v_s1, v_s2)` returning Ptr(STR).
+    /// emits `direct_call` of `ll_strconcat` / `ll_unicode_concat`.
     #[test]
-    fn pair_string_string_rtype_add_emits_direct_call_to_ll_strconcat() {
-        let (_ann, rtyper) = initialized_rtyper();
-        let llops = empty_llops(&rtyper);
-        let v_s1 = typed_var(STRPTR.clone());
-        let v_s2 = typed_var(STRPTR.clone());
-        let v_result = typed_var(STRPTR.clone());
-        let hop = operation(
-            &rtyper,
-            &llops,
-            "add",
-            vec![Hlvalue::Variable(v_s1), Hlvalue::Variable(v_s2)],
-            Hlvalue::Variable(v_result),
-        );
-        let s_str = crate::annotator::model::SomeValue::String(
-            crate::annotator::model::SomeString::new(false, false),
-        );
-        hop.args_s.borrow_mut().extend([s_str.clone(), s_str]);
-        hop.args_r.borrow_mut().extend([
-            Some(string_repr() as Arc<dyn Repr>),
-            Some(string_repr() as Arc<dyn Repr>),
-        ]);
+    fn pair_same_string_rtype_add_emits_direct_call_to_concat_helper() {
+        type Rtype = fn(&HighLevelOp) -> RTypeResult;
+        for (name, unicode, rtype, helper) in [
+            (
+                "string",
+                false,
+                pair_string_string_rtype_add as Rtype,
+                "ll_strconcat",
+            ),
+            (
+                "unicode",
+                true,
+                pair_unicode_unicode_rtype_add as Rtype,
+                "ll_unicode_concat",
+            ),
+        ] {
+            let (ptr, s_val, repr) = if unicode {
+                (
+                    UNICODEPTR.clone(),
+                    crate::annotator::model::SomeValue::UnicodeString(
+                        crate::annotator::model::SomeUnicodeString::new(false, false),
+                    ),
+                    unicode_repr() as Arc<dyn Repr>,
+                )
+            } else {
+                (
+                    STRPTR.clone(),
+                    crate::annotator::model::SomeValue::String(
+                        crate::annotator::model::SomeString::new(false, false),
+                    ),
+                    string_repr() as Arc<dyn Repr>,
+                )
+            };
+            let (_ann, rtyper) = initialized_rtyper();
+            let llops = empty_llops(&rtyper);
+            let hop = operation(
+                &rtyper,
+                &llops,
+                "add",
+                vec![
+                    Hlvalue::Variable(typed_var(ptr.clone())),
+                    Hlvalue::Variable(typed_var(ptr.clone())),
+                ],
+                Hlvalue::Variable(typed_var(ptr)),
+            );
+            hop.args_s.borrow_mut().extend([s_val.clone(), s_val]);
+            hop.args_r
+                .borrow_mut()
+                .extend([Some(repr.clone()), Some(repr)]);
 
-        let result =
-            pair_string_string_rtype_add(&hop).unwrap_or_else(|err| panic!("pair add: {err:?}"));
-        assert!(matches!(result, Some(Hlvalue::Variable(_))));
-        assert_eq!(only_call(&llops), "ll_strconcat");
+            let result = rtype(&hop).unwrap_or_else(|err| panic!("{name}: pair add: {err:?}"));
+            assert!(matches!(result, Some(Hlvalue::Variable(_))), "{name}");
+            assert_eq!(only_call(&llops), helper, "{name}");
+        }
     }
 
     /// A Char operand concatenated with a String reaches the same
@@ -7661,37 +7676,6 @@ mod tests {
             called[1].contains("ll_strconcat"),
             "then the shared string body runs: {called:?}"
         );
-    }
-
-    /// rstr.py (UnicodeRepr inherited) — UNICODE pair surface
-    /// uses distinct helper-cache identity `ll_unicode_concat`.
-    #[test]
-    fn pair_unicode_unicode_rtype_add_emits_direct_call_to_ll_unicode_concat() {
-        let (_ann, rtyper) = initialized_rtyper();
-        let llops = empty_llops(&rtyper);
-        let v_s1 = typed_var(UNICODEPTR.clone());
-        let v_s2 = typed_var(UNICODEPTR.clone());
-        let v_result = typed_var(UNICODEPTR.clone());
-        let hop = operation(
-            &rtyper,
-            &llops,
-            "add",
-            vec![Hlvalue::Variable(v_s1), Hlvalue::Variable(v_s2)],
-            Hlvalue::Variable(v_result),
-        );
-        let s_uni = crate::annotator::model::SomeValue::UnicodeString(
-            crate::annotator::model::SomeUnicodeString::new(false, false),
-        );
-        hop.args_s.borrow_mut().extend([s_uni.clone(), s_uni]);
-        hop.args_r.borrow_mut().extend([
-            Some(unicode_repr() as Arc<dyn Repr>),
-            Some(unicode_repr() as Arc<dyn Repr>),
-        ]);
-
-        let result = pair_unicode_unicode_rtype_add(&hop)
-            .unwrap_or_else(|err| panic!("pair unicode add: {err:?}"));
-        assert!(matches!(result, Some(Hlvalue::Variable(_))));
-        assert_eq!(only_call(&llops), "ll_unicode_concat");
     }
 
     /// rstr.py:253-269 isxxx batch —
@@ -8343,31 +8327,43 @@ mod tests {
         assert!(matches!(c.value, ConstValue::ByteStr(ref b) if b == b"chars"));
     }
 
-    /// rstr.py mirror for UnicodeRepr — same shape, different
-    /// helper identity (`ll_unilen`) and pointer lltype (Ptr(UNICODE)).
+    /// UnicodeRepr `rtype_len` emits `ll_unilen`; `rtype_bool` with
+    /// `can_be_None == True` emits `ll_unicode_is_true` (`rstr.py`).
     #[test]
-    fn unicode_repr_rtype_len_emits_direct_call_to_ll_unilen() {
-        let (_ann, rtyper) = initialized_rtyper();
-        let llops = empty_llops(&rtyper);
-        let s_uni = crate::annotator::model::SomeValue::UnicodeString(
-            crate::annotator::model::SomeUnicodeString::new(false, false),
-        );
-        let hop = build_string_unary_hop(
-            rtyper.clone(),
-            llops.clone(),
-            "len",
-            UNICODEPTR.clone(),
-            LowLevelType::Signed,
-            unicode_repr() as Arc<dyn Repr>,
-            s_uni,
-        );
-
-        let result = unicode_repr()
-            .rtype_len(&hop)
-            .unwrap_or_else(|err| panic!("rtype_len: {err:?}"));
-        assert!(matches!(result, Some(Hlvalue::Variable(_))));
-
-        assert_eq!(only_call(&llops), "ll_unilen");
+    fn unicode_repr_rtype_len_and_bool_can_be_none_emit_direct_calls() {
+        for (name, op, result_ty, can_be_none, helper) in [
+            ("len", "len", LowLevelType::Signed, false, "ll_unilen"),
+            (
+                "bool_can_be_none",
+                "bool",
+                LowLevelType::Bool,
+                true,
+                "ll_unicode_is_true",
+            ),
+        ] {
+            let (_ann, rtyper) = initialized_rtyper();
+            let llops = empty_llops(&rtyper);
+            let s_uni = crate::annotator::model::SomeValue::UnicodeString(
+                crate::annotator::model::SomeUnicodeString::new(can_be_none, false),
+            );
+            let hop = build_string_unary_hop(
+                rtyper.clone(),
+                llops.clone(),
+                op,
+                UNICODEPTR.clone(),
+                result_ty,
+                unicode_repr() as Arc<dyn Repr>,
+                s_uni,
+            );
+            let result = if op == "len" {
+                unicode_repr().rtype_len(&hop)
+            } else {
+                unicode_repr().rtype_bool(&hop)
+            }
+            .unwrap_or_else(|err| panic!("{name}: {err:?}"));
+            assert!(matches!(result, Some(Hlvalue::Variable(_))), "{name}");
+            assert_eq!(only_call(&llops), helper, "{name}");
+        }
     }
 
     /// rstr.py — `AbstractStringRepr.rtype_bool` with
@@ -8397,94 +8393,55 @@ mod tests {
         assert_eq!(only_call(&llops), "ll_str_is_true");
     }
 
-    /// rstr.py mirror for UnicodeRepr — `can_be_None == True`
-    /// path emits `gendirectcall(ll_unicode_is_true)`.
+    /// `AbstractStringRepr.rtype_bool` (`rstr.py`) / `Repr.rtype_bool`
+    /// (`rmodel.py`): when `can_be_None == False`, `rtype_bool` falls
+    /// through to `self.rtype_len(hop)` wrapped with `int_is_true`.
     #[test]
-    fn unicode_repr_rtype_bool_when_can_be_none_emits_direct_call_to_ll_unicode_is_true() {
-        let (_ann, rtyper) = initialized_rtyper();
-        let llops = empty_llops(&rtyper);
-        let s_uni = crate::annotator::model::SomeValue::UnicodeString(
-            crate::annotator::model::SomeUnicodeString::new(true, false),
-        );
-        let hop = build_string_unary_hop(
-            rtyper.clone(),
-            llops.clone(),
-            "bool",
-            UNICODEPTR.clone(),
-            LowLevelType::Bool,
-            unicode_repr() as Arc<dyn Repr>,
-            s_uni,
-        );
+    fn string_and_unicode_repr_rtype_bool_when_not_can_be_none_falls_back_to_int_is_true_of_length()
+    {
+        for (name, unicode, helper) in [
+            ("string", false, "ll_strlen"),
+            ("unicode", true, "ll_unilen"),
+        ] {
+            let (_ann, rtyper) = initialized_rtyper();
+            let llops = empty_llops(&rtyper);
+            let (s_val, ptr, repr) = if unicode {
+                (
+                    crate::annotator::model::SomeValue::UnicodeString(
+                        crate::annotator::model::SomeUnicodeString::new(false, false),
+                    ),
+                    UNICODEPTR.clone(),
+                    unicode_repr() as Arc<dyn Repr>,
+                )
+            } else {
+                (
+                    crate::annotator::model::SomeValue::String(
+                        crate::annotator::model::SomeString::new(false, false),
+                    ),
+                    STRPTR.clone(),
+                    string_repr() as Arc<dyn Repr>,
+                )
+            };
+            let hop = build_string_unary_hop(
+                rtyper.clone(),
+                llops.clone(),
+                "bool",
+                ptr,
+                LowLevelType::Bool,
+                repr.clone(),
+                s_val,
+            );
 
-        let result = unicode_repr()
-            .rtype_bool(&hop)
-            .unwrap_or_else(|err| panic!("rtype_bool: {err:?}"));
-        assert!(matches!(result, Some(Hlvalue::Variable(_))));
+            let result = repr
+                .rtype_bool(&hop)
+                .unwrap_or_else(|err| panic!("{name}: rtype_bool: {err:?}"));
+            assert!(matches!(result, Some(Hlvalue::Variable(_))), "{name}");
 
-        assert_eq!(only_call(&llops), "ll_unicode_is_true");
-    }
-
-    /// rstr.py + rmodel.py rtype_bool — when `can_be_None ==
-    /// False`, `rtype_bool` falls through to the `Repr.rtype_bool`
-    /// default which calls `self.rtype_len(hop)` and wraps the result
-    /// with `int_is_true`. Two llops emitted: `direct_call(ll_strlen)`
-    /// then `int_is_true(v_len)`.
-    #[test]
-    fn string_repr_rtype_bool_when_not_can_be_none_falls_back_to_int_is_true_of_length() {
-        let (_ann, rtyper) = initialized_rtyper();
-        let llops = empty_llops(&rtyper);
-        let s_str = crate::annotator::model::SomeValue::String(
-            crate::annotator::model::SomeString::new(false, false),
-        );
-        let hop = build_string_unary_hop(
-            rtyper.clone(),
-            llops.clone(),
-            "bool",
-            STRPTR.clone(),
-            LowLevelType::Bool,
-            string_repr() as Arc<dyn Repr>,
-            s_str,
-        );
-
-        let result = string_repr()
-            .rtype_bool(&hop)
-            .unwrap_or_else(|err| panic!("rtype_bool: {err:?}"));
-        assert!(matches!(result, Some(Hlvalue::Variable(_))));
-
-        let ops = llops.borrow();
-        let opnames: Vec<&str> = ops.ops.iter().map(|op| op.opname.as_str()).collect();
-        assert_eq!(opnames, vec!["direct_call", "int_is_true"]);
-        assert_eq!(called_function(&ops.ops[0]), "ll_strlen");
-    }
-
-    /// rstr.py + rmodel.py rtype_bool mirror for UnicodeRepr —
-    /// same shape but the underlying length helper is `ll_unilen`.
-    #[test]
-    fn unicode_repr_rtype_bool_when_not_can_be_none_falls_back_to_int_is_true_of_length() {
-        let (_ann, rtyper) = initialized_rtyper();
-        let llops = empty_llops(&rtyper);
-        let s_uni = crate::annotator::model::SomeValue::UnicodeString(
-            crate::annotator::model::SomeUnicodeString::new(false, false),
-        );
-        let hop = build_string_unary_hop(
-            rtyper.clone(),
-            llops.clone(),
-            "bool",
-            UNICODEPTR.clone(),
-            LowLevelType::Bool,
-            unicode_repr() as Arc<dyn Repr>,
-            s_uni,
-        );
-
-        let result = unicode_repr()
-            .rtype_bool(&hop)
-            .unwrap_or_else(|err| panic!("rtype_bool: {err:?}"));
-        assert!(matches!(result, Some(Hlvalue::Variable(_))));
-
-        let ops = llops.borrow();
-        let opnames: Vec<&str> = ops.ops.iter().map(|op| op.opname.as_str()).collect();
-        assert_eq!(opnames, vec!["direct_call", "int_is_true"]);
-        assert_eq!(called_function(&ops.ops[0]), "ll_unilen");
+            let ops = llops.borrow();
+            let opnames: Vec<&str> = ops.ops.iter().map(|op| op.opname.as_str()).collect();
+            assert_eq!(opnames, vec!["direct_call", "int_is_true"], "{name}");
+            assert_eq!(called_function(&ops.ops[0]), helper, "{name}");
+        }
     }
 
     /// rstr.py — `unicode(s)` for a byte string emits

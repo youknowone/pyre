@@ -4362,69 +4362,52 @@ mod tests {
         Ok(hop.llops.borrow().ops.clone())
     }
 
-    fn assert_fixed_size_field_rejected(msg: &str, field: &str) {
+    fn assert_fixed_size_field_rejected(name: &str, msg: &str, field: &str) {
         assert!(
             msg.contains("no field") && msg.contains(field),
-            "item field on Ptr(FixedSizeArray) is TyperError (`Ptr._nofield`), got {msg}"
+            "{name}: item field on Ptr(FixedSizeArray) is TyperError (`Ptr._nofield`), got {msg}"
         );
     }
 
-    fn assert_item0_field_op(ops: &[SpaceOperation], opname: &str) {
-        assert_eq!(ops.len(), 1, "ops={ops:?}");
-        assert_eq!(ops[0].opname, opname);
+    fn assert_item0_field_op(name: &str, ops: &[SpaceOperation], opname: &str) {
+        assert_eq!(ops.len(), 1, "{name}: ops={ops:?}");
+        assert_eq!(ops[0].opname, opname, "{name}");
         let Hlvalue::Constant(field) = &ops[0].args[1] else {
             panic!(
-                "{opname} field name is a Constant, got {:?}",
+                "{name}: {opname} field name is a Constant, got {:?}",
                 ops[0].args[1]
             );
         };
-        assert_eq!(field.value.as_text(), Some("item0"));
+        assert_eq!(field.value.as_text(), Some("item0"), "{name}");
     }
 
     #[test]
-    fn ptrrepr_getattr_fixed_size_array_struct_item_emits_getarraysubstruct() {
+    fn ptrrepr_fixed_size_array_item_emits_field_op() {
         use crate::translator::rtyper::lltypesystem::lltype::{
             FixedSizeArray, Ptr, PtrTarget, Struct,
         };
 
-        let item = Struct::new("Item", vec![("x".into(), LowLevelType::Signed)]);
-        let struct_items = Ptr {
-            TO: PtrTarget::FixedSizeArray(FixedSizeArray::new(
-                LowLevelType::Struct(Box::new(item)),
-                1,
-            )),
-        };
-        let err = fixed_size_ptr_field_ops(struct_items, "getattr", "x", false).unwrap_err();
-        assert_fixed_size_field_rejected(&err.to_string(), "x");
+        for (name, op, has_value, field_op) in [
+            ("getattr", "getattr", false, "getfield"),
+            ("setattr", "setattr", true, "setfield"),
+        ] {
+            let item = Struct::new("Item", vec![("x".into(), LowLevelType::Signed)]);
+            let struct_items = Ptr {
+                TO: PtrTarget::FixedSizeArray(FixedSizeArray::new(
+                    LowLevelType::Struct(Box::new(item)),
+                    1,
+                )),
+            };
+            let err = fixed_size_ptr_field_ops(struct_items, op, "x", has_value).unwrap_err();
+            assert_fixed_size_field_rejected(name, &err.to_string(), "x");
 
-        let signed_items = Ptr {
-            TO: PtrTarget::FixedSizeArray(FixedSizeArray::new(LowLevelType::Signed, 1)),
-        };
-        let ops = fixed_size_ptr_field_ops(signed_items, "getattr", "item0", false).unwrap();
-        assert_item0_field_op(&ops, "getfield");
-    }
-
-    #[test]
-    fn ptrrepr_setattr_fixed_size_array_struct_item_emits_getarraysubstruct() {
-        use crate::translator::rtyper::lltypesystem::lltype::{
-            FixedSizeArray, Ptr, PtrTarget, Struct,
-        };
-
-        let item = Struct::new("Item", vec![("x".into(), LowLevelType::Signed)]);
-        let struct_items = Ptr {
-            TO: PtrTarget::FixedSizeArray(FixedSizeArray::new(
-                LowLevelType::Struct(Box::new(item)),
-                1,
-            )),
-        };
-        let err = fixed_size_ptr_field_ops(struct_items, "setattr", "x", true).unwrap_err();
-        assert_fixed_size_field_rejected(&err.to_string(), "x");
-
-        let signed_items = Ptr {
-            TO: PtrTarget::FixedSizeArray(FixedSizeArray::new(LowLevelType::Signed, 1)),
-        };
-        let ops = fixed_size_ptr_field_ops(signed_items, "setattr", "item0", true).unwrap();
-        assert_item0_field_op(&ops, "setfield");
+            let signed_items = Ptr {
+                TO: PtrTarget::FixedSizeArray(FixedSizeArray::new(LowLevelType::Signed, 1)),
+            };
+            let ops = fixed_size_ptr_field_ops(signed_items, op, "item0", has_value)
+                .unwrap_or_else(|_| panic!("{name}"));
+            assert_item0_field_op(name, &ops, field_op);
+        }
     }
 
     #[test]
@@ -5248,50 +5231,43 @@ mod tests {
         assert_eq!(repr.class_name(), "RootClassRepr");
     }
 
-    /// rstr.py — `SomeString.rtyper_makerepr` returns the
-    /// module-global `string_repr` (`lltypesystem/rstr.py`).
+    /// `SomeString.rtyper_makerepr` / `SomeUnicodeString.rtyper_makerepr`
+    /// (`rstr.py`) return the module-global `string_repr` / `unicode_repr`
+    /// (`lltypesystem/rstr.py`).
     #[test]
-    fn rtyper_makerepr_somestring_returns_string_repr_singleton() {
-        use crate::annotator::model::SomeString;
+    fn rtyper_makerepr_string_ann_returns_repr_singleton() {
+        use crate::annotator::model::{SomeString, SomeUnicodeString};
         let ann = RPythonAnnotator::new(None, None, None, false);
         let rtyper = Rc::new(RPythonTyper::new(&ann));
+        for (name, sv, class_name, class_id) in [
+            (
+                "string",
+                SomeValue::String(SomeString::new(false, false)),
+                "StringRepr",
+                crate::translator::rtyper::pairtype::ReprClassId::StringRepr,
+            ),
+            (
+                "unicode",
+                SomeValue::UnicodeString(SomeUnicodeString::new(false, false)),
+                "UnicodeRepr",
+                crate::translator::rtyper::pairtype::ReprClassId::UnicodeRepr,
+            ),
+        ] {
+            let repr =
+                rtyper_makerepr(&sv, &rtyper).unwrap_or_else(|_| panic!("{name}: rtyper_makerepr"));
+            assert_eq!(repr.class_name(), class_name, "{name}");
+            assert_eq!(repr.repr_class_id(), class_id, "{name}");
 
-        let sv = SomeValue::String(SomeString::new(false, false));
-        let repr = rtyper_makerepr(&sv, &rtyper).expect("rtyper_makerepr");
-        assert_eq!(repr.class_name(), "StringRepr");
-        assert_eq!(
-            repr.repr_class_id(),
-            crate::translator::rtyper::pairtype::ReprClassId::StringRepr
-        );
-
-        let again = rtyper_makerepr(&sv, &rtyper).expect("rtyper_makerepr");
-        assert!(std::sync::Arc::ptr_eq(
-            &(repr as std::sync::Arc<dyn Repr>),
-            &(again as std::sync::Arc<dyn Repr>),
-        ));
-    }
-
-    /// rstr.py — `SomeUnicodeString.rtyper_makerepr` returns
-    /// the module-global `unicode_repr` (`lltypesystem/rstr.py`).
-    #[test]
-    fn rtyper_makerepr_someunicodestring_returns_unicode_repr_singleton() {
-        use crate::annotator::model::SomeUnicodeString;
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-
-        let sv = SomeValue::UnicodeString(SomeUnicodeString::new(false, false));
-        let repr = rtyper_makerepr(&sv, &rtyper).expect("rtyper_makerepr");
-        assert_eq!(repr.class_name(), "UnicodeRepr");
-        assert_eq!(
-            repr.repr_class_id(),
-            crate::translator::rtyper::pairtype::ReprClassId::UnicodeRepr
-        );
-
-        let again = rtyper_makerepr(&sv, &rtyper).expect("rtyper_makerepr");
-        assert!(std::sync::Arc::ptr_eq(
-            &(repr as std::sync::Arc<dyn Repr>),
-            &(again as std::sync::Arc<dyn Repr>),
-        ));
+            let again =
+                rtyper_makerepr(&sv, &rtyper).unwrap_or_else(|_| panic!("{name}: rtyper_makerepr"));
+            assert!(
+                std::sync::Arc::ptr_eq(
+                    &(repr as std::sync::Arc<dyn Repr>),
+                    &(again as std::sync::Arc<dyn Repr>),
+                ),
+                "{name}"
+            );
+        }
     }
 
     /// `SomeByteArray.rtyper_makerepr` imports and returns

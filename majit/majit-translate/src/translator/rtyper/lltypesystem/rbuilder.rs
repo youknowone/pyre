@@ -7391,62 +7391,107 @@ mod tests {
         assert_eq!(ret.concretetype.borrow().clone(), Some(LowLevelType::Bool));
     }
 
-    #[test]
-    fn build_ll_append_branches_on_we_are_jitted_symbolic() {
+    fn check_ll_append_we_are_jitted(
+        name: &str,
+        helper: super::PyGraph,
+        extra_ops: &[(&str, usize)],
+        extra_inputargs: Option<usize>,
+    ) {
         use super::Hlvalue;
-        let helper = super::build_ll_append_helper_graph(
-            "ll_append",
-            super::STRINGBUILDERPTR.clone(),
-            super::STRPTR.clone(),
-            super::STRPTR.clone(),
-            dummy_funcptr_const(),
-            dummy_funcptr_const(),
-        )
-        .expect("build_ll_append_helper_graph");
-        assert_eq!(helper.func.name, "ll_append");
+        assert_eq!(helper.func.name, name, "{name}");
         let inner = helper.graph.borrow();
         let startblock = inner.startblock.borrow();
-        // startblock only branches; no ops.
-        assert!(startblock.operations.is_empty());
-        assert_eq!(startblock.exits.len(), 2);
-        // exitswitch is the identity-bearing we_are_jitted SpecTag const.
+        assert!(
+            startblock.operations.is_empty(),
+            "{name}: startblock only branches"
+        );
+        assert_eq!(startblock.exits.len(), 2, "{name}");
         match &startblock.exitswitch {
             Some(Hlvalue::Constant(c)) => assert_eq!(
                 c.value,
-                super::ConstValue::SpecTag(super::WE_ARE_JITTED_TAG_ID)
+                super::ConstValue::SpecTag(super::WE_ARE_JITTED_TAG_ID),
+                "{name}"
             ),
-            other => panic!("exitswitch must be the SpecTag constant, got {other:?}"),
+            other => panic!("{name}: exitswitch must be the SpecTag constant, got {other:?}"),
+        }
+        if let Some(n) = extra_inputargs {
+            assert_eq!(startblock.inputargs.len(), n, "{name}");
         }
         drop(startblock);
         let (count, all_ops) = walk_ops(&inner.startblock);
-        // start, jit arm, no-jit arm, returnblock.
-        assert_eq!(count, 4);
-        // jit arm: ll_jit_append; no-jit arm: getsubstruct+getarraysize+_ll_append.
+        // start, jit arm, no-jit arm, returnblock — nested jit-guard
+        // shares the fallback so the walk still sees 4 blocks.
+        assert_eq!(count, 4, "{name}");
         assert_eq!(
             all_ops
                 .iter()
                 .filter(|o| o.as_str() == "direct_call")
                 .count(),
-            2
+            2,
+            "{name}"
         );
-        assert_eq!(
-            all_ops
-                .iter()
-                .filter(|o| o.as_str() == "getsubstruct")
-                .count(),
-            1
-        );
-        assert_eq!(
-            all_ops
-                .iter()
-                .filter(|o| o.as_str() == "getarraysize")
-                .count(),
-            1
-        );
+        for &(op, n) in extra_ops {
+            assert_eq!(
+                all_ops.iter().filter(|o| o.as_str() == op).count(),
+                n,
+                "{name}: {op}"
+            );
+        }
         let Hlvalue::Variable(ret) = &inner.returnblock.borrow().inputargs[0] else {
-            panic!("returnblock inputarg must be a Variable");
+            panic!("{name}: returnblock inputarg must be a Variable");
         };
-        assert_eq!(ret.concretetype.borrow().clone(), Some(LowLevelType::Void));
+        assert_eq!(
+            ret.concretetype.borrow().clone(),
+            Some(LowLevelType::Void),
+            "{name}"
+        );
+    }
+
+    /// `ll_append`, `ll_append_slice`, and `ll_append_multiple_char` start
+    /// with a `we_are_jitted` SpecTag switch; jit and interp arms share the
+    /// Void returnblock.
+    #[test]
+    fn build_ll_append_helpers_branch_on_we_are_jitted_symbolic() {
+        check_ll_append_we_are_jitted(
+            "ll_append",
+            super::build_ll_append_helper_graph(
+                "ll_append",
+                super::STRINGBUILDERPTR.clone(),
+                super::STRPTR.clone(),
+                super::STRPTR.clone(),
+                dummy_funcptr_const(),
+                dummy_funcptr_const(),
+            )
+            .expect("build_ll_append_helper_graph"),
+            &[("getsubstruct", 1), ("getarraysize", 1)], // jit: ll_jit_append; interp: getsubstruct+getarraysize+_ll_append
+            None,
+        );
+        check_ll_append_we_are_jitted(
+            "ll_append_slice",
+            super::build_ll_append_slice_helper_graph(
+                "ll_append_slice",
+                super::STRINGBUILDERPTR.clone(),
+                super::STRPTR.clone(),
+                dummy_funcptr_const(),
+                dummy_funcptr_const(),
+            )
+            .expect("build_ll_append_slice_helper_graph"),
+            &[("int_sub", 1)], // jit: ll_jit_append_slice; interp: int_sub + _ll_append
+            Some(4),
+        );
+        check_ll_append_we_are_jitted(
+            "ll_append_multiple_char",
+            super::build_ll_append_multiple_char_helper_graph(
+                "ll_append_multiple_char",
+                super::STRINGBUILDERPTR.clone(),
+                LowLevelType::Char,
+                dummy_funcptr_const(),
+                dummy_funcptr_const(),
+            )
+            .expect("build_ll_append_multiple_char_helper_graph"),
+            &[], // jit-guard direct_call + shared fallback direct_call
+            None,
+        );
     }
 
     #[test]
@@ -7520,94 +7565,6 @@ mod tests {
                 .filter(|o| o.as_str() == "direct_call")
                 .count(),
             1
-        );
-        let Hlvalue::Variable(ret) = &inner.returnblock.borrow().inputargs[0] else {
-            panic!("returnblock inputarg must be a Variable");
-        };
-        assert_eq!(ret.concretetype.borrow().clone(), Some(LowLevelType::Void));
-    }
-
-    #[test]
-    fn build_ll_append_slice_branches_on_we_are_jitted_symbolic() {
-        use super::Hlvalue;
-        let helper = super::build_ll_append_slice_helper_graph(
-            "ll_append_slice",
-            super::STRINGBUILDERPTR.clone(),
-            super::STRPTR.clone(),
-            dummy_funcptr_const(),
-            dummy_funcptr_const(),
-        )
-        .expect("build_ll_append_slice_helper_graph");
-        assert_eq!(helper.func.name, "ll_append_slice");
-        let inner = helper.graph.borrow();
-        let startblock = inner.startblock.borrow();
-        assert!(startblock.operations.is_empty());
-        assert_eq!(startblock.exits.len(), 2);
-        match &startblock.exitswitch {
-            Some(Hlvalue::Constant(c)) => assert_eq!(
-                c.value,
-                super::ConstValue::SpecTag(super::WE_ARE_JITTED_TAG_ID)
-            ),
-            other => panic!("exitswitch must be the SpecTag constant, got {other:?}"),
-        }
-        assert_eq!(startblock.inputargs.len(), 4);
-        drop(startblock);
-        let (count, all_ops) = walk_ops(&inner.startblock);
-        // start, jit arm, no-jit arm, returnblock.
-        assert_eq!(count, 4);
-        // jit arm: ll_jit_append_slice; no-jit arm: int_sub + _ll_append.
-        assert_eq!(
-            all_ops
-                .iter()
-                .filter(|o| o.as_str() == "direct_call")
-                .count(),
-            2
-        );
-        assert_eq!(
-            all_ops.iter().filter(|o| o.as_str() == "int_sub").count(),
-            1
-        );
-        let Hlvalue::Variable(ret) = &inner.returnblock.borrow().inputargs[0] else {
-            panic!("returnblock inputarg must be a Variable");
-        };
-        assert_eq!(ret.concretetype.borrow().clone(), Some(LowLevelType::Void));
-    }
-
-    #[test]
-    fn build_ll_append_multiple_char_nested_jit_guard_shares_fallback() {
-        use super::Hlvalue;
-        let helper = super::build_ll_append_multiple_char_helper_graph(
-            "ll_append_multiple_char",
-            super::STRINGBUILDERPTR.clone(),
-            LowLevelType::Char,
-            dummy_funcptr_const(),
-            dummy_funcptr_const(),
-        )
-        .expect("build_ll_append_multiple_char_helper_graph");
-        assert_eq!(helper.func.name, "ll_append_multiple_char");
-        let inner = helper.graph.borrow();
-        let startblock = inner.startblock.borrow();
-        assert!(startblock.operations.is_empty());
-        assert_eq!(startblock.exits.len(), 2);
-        match &startblock.exitswitch {
-            Some(Hlvalue::Constant(c)) => assert_eq!(
-                c.value,
-                super::ConstValue::SpecTag(super::WE_ARE_JITTED_TAG_ID)
-            ),
-            other => panic!("exitswitch must be the SpecTag constant, got {other:?}"),
-        }
-        drop(startblock);
-        // start, jit-guard, shared fallback, returnblock — the fallback
-        // block is shared by both false edges, so the walk sees 4 blocks.
-        let (count, all_ops) = walk_ops(&inner.startblock);
-        assert_eq!(count, 4);
-        // jit-guard direct_call + fallback direct_call = 2.
-        assert_eq!(
-            all_ops
-                .iter()
-                .filter(|o| o.as_str() == "direct_call")
-                .count(),
-            2
         );
         let Hlvalue::Variable(ret) = &inner.returnblock.borrow().inputargs[0] else {
             panic!("returnblock inputarg must be a Variable");
@@ -8741,11 +8698,15 @@ mod tests {
         }
     }
 
-    /// `rtype_method("append_slice")` (builder, str, start, end) lowers to a
-    /// single `direct_call` against `ll_append_slice` and eagerly mints its
-    /// whole nested callee tree (res_slice + the shared `_ll_append` chain).
-    #[test]
-    fn stringbuilder_rtype_method_append_slice_emits_direct_call() {
+    fn check_builder_append_slice(
+        name: &str,
+        builder_ptr: LowLevelType,
+        piece_ptr: LowLevelType,
+        piece_ann: crate::annotator::model::SomeValue,
+        builder_repr: std::sync::Arc<dyn Repr>,
+        piece_repr: std::sync::Arc<dyn Repr>,
+        extra_helpers: [&str; 2],
+    ) {
         use super::{ConstValue, constant_with_lltype};
         use crate::flowspace::model::{Hlvalue, SpaceOperation};
         let (_ann, rtyper) = setup_rtyper();
@@ -8754,8 +8715,8 @@ mod tests {
         ));
         // args: (builder receiver, str piece, start, end); start/end are
         // Signed constants so `inputarg` binds them via `inputconst`.
-        let v_builder = typed_var(super::STRINGBUILDERPTR.clone());
-        let v_piece = typed_var(super::STRPTR.clone());
+        let v_builder = typed_var(builder_ptr.clone());
+        let v_piece = typed_var(piece_ptr);
         let c_start = constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed);
         let c_end = constant_with_lltype(ConstValue::Int(5), LowLevelType::Signed);
         let v_result = typed_var(LowLevelType::Void);
@@ -8776,16 +8737,14 @@ mod tests {
         );
         hop.args_v.borrow_mut().extend(hop.spaceop.args.clone());
         {
-            let LowLevelType::Ptr(inner) = super::STRINGBUILDERPTR.clone() else {
-                panic!("builder lltype must be a Ptr");
+            let LowLevelType::Ptr(inner) = builder_ptr else {
+                panic!("{name}: builder lltype must be a Ptr");
             };
             let mut s = hop.args_s.borrow_mut();
             s.push(crate::annotator::model::SomeValue::Ptr(
                 crate::translator::rtyper::lltypesystem::lltype::SomePtr::new(*inner),
             ));
-            s.push(crate::annotator::model::SomeValue::String(
-                crate::annotator::model::SomeString::new(false, false),
-            ));
+            s.push(piece_ann);
             s.push(crate::annotator::model::SomeValue::Integer(
                 crate::annotator::model::SomeInteger::new(true, false),
             ));
@@ -8795,19 +8754,25 @@ mod tests {
         }
         {
             let mut r = hop.args_r.borrow_mut();
-            r.push(Some(super::stringbuilder_repr() as std::sync::Arc<dyn Repr>));
-            r.push(Some(
-                crate::translator::rtyper::rstr::string_repr() as std::sync::Arc<dyn Repr>
-            ));
+            r.push(Some(builder_repr.clone()));
+            r.push(Some(piece_repr));
             // start/end are constants; `inputarg` never reads their source repr.
             r.push(None);
             r.push(None);
         }
-        let result = super::stringbuilder_repr()
+        let result = builder_repr
             .rtype_method("append_slice", &hop)
-            .unwrap_or_else(|err| panic!("rtype_method append_slice: {err:?}"));
-        assert!(matches!(result, Some(Hlvalue::Variable(_)) | None));
-        assert_single_direct_call_to(&llops, "ll_append_slice");
+            .unwrap_or_else(|err| panic!("{name}: rtype_method append_slice: {err:?}"));
+        assert!(
+            matches!(result, Some(Hlvalue::Variable(_)) | None),
+            "{name}"
+        );
+        {
+            let ops = llops.borrow();
+            assert_eq!(ops.ops.len(), 1, "{name}: expected one direct_call");
+            assert_eq!(ops.ops[0].opname, "direct_call", "{name}");
+            assert_eq!(called_function(&ops.ops[0]), "ll_append_slice", "{name}");
+        }
 
         let graph_names: std::collections::HashSet<String> = _ann
             .translator
@@ -8822,14 +8787,45 @@ mod tests {
             "_ll_append",
             "ll_grow_and_append",
             "ll_grow_by",
-            "copy_string_contents",
-            "mallocstr",
+            extra_helpers[0],
+            extra_helpers[1],
         ] {
             assert!(
                 graph_names.contains(expected),
-                "append_slice helper tree missing `{expected}`; minted graphs = {graph_names:?}"
+                "{name}: append_slice helper tree missing `{expected}`; minted graphs = {graph_names:?}"
             );
         }
+    }
+
+    /// `rtype_method("append_slice")` (builder, str/unicode, start, end)
+    /// lowers to a single `direct_call` against `ll_append_slice` and
+    /// eagerly mints its whole nested callee tree (res_slice + the shared
+    /// `_ll_append` chain).
+    #[test]
+    fn builder_rtype_method_append_slice_emits_direct_call() {
+        check_builder_append_slice(
+            "string",
+            super::STRINGBUILDERPTR.clone(),
+            super::STRPTR.clone(),
+            crate::annotator::model::SomeValue::String(crate::annotator::model::SomeString::new(
+                false, false,
+            )),
+            super::stringbuilder_repr() as std::sync::Arc<dyn Repr>,
+            crate::translator::rtyper::rstr::string_repr() as std::sync::Arc<dyn Repr>,
+            ["copy_string_contents", "mallocstr"],
+        );
+        check_builder_append_slice(
+            "unicode",
+            super::UNICODEBUILDERPTR.clone(),
+            super::UNICODEPTR.clone(),
+            crate::annotator::model::SomeValue::UnicodeString(
+                crate::annotator::model::SomeUnicodeString::new(false, false),
+            ),
+            super::unicodebuilder_repr() as std::sync::Arc<dyn Repr>,
+            crate::translator::rtyper::rstr::unicode_repr() as std::sync::Arc<dyn Repr>,
+            // UNICODE pointer / piece lltypes and the `mallocunicode` helper.
+            ["copy_unicode_contents", "mallocunicode"],
+        );
     }
 
     /// rbuilder.py — `rtype_bool` lowers to a single `direct_call`
@@ -9017,96 +9013,6 @@ mod tests {
             .unwrap_or_else(|err| panic!("rtype_method getlength: {err:?}"));
         assert!(matches!(result, Some(Hlvalue::Variable(_))));
         assert_single_direct_call_to(&llops, "ll_getlength");
-    }
-
-    /// UnicodeBuilder mirror of the StringBuilder `append_slice` surface: the
-    /// same shared `rtype_builder_append_slice` body, threaded with the UNICODE
-    /// pointer / piece lltypes and the `mallocunicode` malloc helper.
-    #[test]
-    fn unicodebuilder_rtype_method_append_slice_emits_direct_call() {
-        use super::{ConstValue, constant_with_lltype};
-        use crate::flowspace::model::{Hlvalue, SpaceOperation};
-        let (_ann, rtyper) = setup_rtyper();
-        let llops = std::rc::Rc::new(std::cell::RefCell::new(
-            crate::translator::rtyper::rtyper::LowLevelOpList::new(rtyper.clone(), None),
-        ));
-        let v_builder = typed_var(super::UNICODEBUILDERPTR.clone());
-        let v_piece = typed_var(super::UNICODEPTR.clone());
-        let c_start = constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed);
-        let c_end = constant_with_lltype(ConstValue::Int(5), LowLevelType::Signed);
-        let v_result = typed_var(LowLevelType::Void);
-        let hop = crate::translator::rtyper::rtyper::HighLevelOp::new(
-            rtyper.clone(),
-            SpaceOperation::new(
-                "append_slice".to_string(),
-                vec![
-                    Hlvalue::Variable(v_builder.clone()),
-                    Hlvalue::Variable(v_piece.clone()),
-                    c_start,
-                    c_end,
-                ],
-                Hlvalue::Variable(v_result),
-            ),
-            Vec::new(),
-            llops.clone(),
-        );
-        hop.args_v.borrow_mut().extend(hop.spaceop.args.clone());
-        {
-            let LowLevelType::Ptr(inner) = super::UNICODEBUILDERPTR.clone() else {
-                panic!("builder lltype must be a Ptr");
-            };
-            let mut s = hop.args_s.borrow_mut();
-            s.push(crate::annotator::model::SomeValue::Ptr(
-                crate::translator::rtyper::lltypesystem::lltype::SomePtr::new(*inner),
-            ));
-            s.push(crate::annotator::model::SomeValue::UnicodeString(
-                crate::annotator::model::SomeUnicodeString::new(false, false),
-            ));
-            s.push(crate::annotator::model::SomeValue::Integer(
-                crate::annotator::model::SomeInteger::new(true, false),
-            ));
-            s.push(crate::annotator::model::SomeValue::Integer(
-                crate::annotator::model::SomeInteger::new(true, false),
-            ));
-        }
-        {
-            let mut r = hop.args_r.borrow_mut();
-            r.push(Some(
-                super::unicodebuilder_repr() as std::sync::Arc<dyn Repr>
-            ));
-            r.push(Some(
-                crate::translator::rtyper::rstr::unicode_repr() as std::sync::Arc<dyn Repr>
-            ));
-            r.push(None);
-            r.push(None);
-        }
-        let result = super::unicodebuilder_repr()
-            .rtype_method("append_slice", &hop)
-            .unwrap_or_else(|err| panic!("rtype_method append_slice: {err:?}"));
-        assert!(matches!(result, Some(Hlvalue::Variable(_)) | None));
-        assert_single_direct_call_to(&llops, "ll_append_slice");
-
-        let graph_names: std::collections::HashSet<String> = _ann
-            .translator
-            .graphs
-            .borrow()
-            .iter()
-            .map(|g| g.borrow().name.clone())
-            .collect();
-        for expected in [
-            "ll_append_slice",
-            "ll_append_res_slice",
-            "_ll_append",
-            "ll_grow_and_append",
-            "ll_grow_by",
-            "copy_unicode_contents",
-            "mallocunicode",
-        ] {
-            assert!(
-                graph_names.contains(expected),
-                "append_slice helper tree missing `{expected}`; minted graphs = {graph_names:?}"
-            );
-        }
     }
 
     /// rbuilder.py mirror for UnicodeBuilderRepr.

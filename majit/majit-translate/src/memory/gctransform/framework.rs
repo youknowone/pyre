@@ -2446,11 +2446,12 @@ mod tests {
         );
     }
 
-    /// Trampoline Regular-calls a majit_gc dispatcher whose body is
-    /// Dynamic (`gc_writebarrier` `canmallocgc=False`). The wrapper
-    /// must leave `reaching(indirect)`.
-    #[test]
-    fn hook_wrapper_gc_dispatch_not_in_reaching_indirect() {
+    fn gc_hook_family_graph(
+        wrapper_path: &[&str],
+        trampoline_path: &[&str],
+        dispatch_path: &[&str],
+        dispatch_opaque: bool,
+    ) -> super::CallGraph {
         let span = serde_json::json!({
             "data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}
         });
@@ -2458,37 +2459,35 @@ mod tests {
         let empty_g = mir_json::no_generics();
         let ret = mir_json::block(span.clone(), serde_json::json!([]), "Return");
         let unwind = mir_json::block(span.clone(), serde_json::json!([]), "UnwindResume");
+        let dynamic_call_body = serde_json::json!({"Unstructured": {
+            "span": span.clone(),
+            "locals": {"arg_count": 0, "locals": [local(0)]},
+            "body": [
+                {"statements": [], "kind": "Regular", "terminator": {"span": span.clone(), "kind": {"Call": {
+                    "call": {
+                        "func": {"Dynamic": [
+                            {"Read": place(0)},
+                            {"regions": []}
+                        ]},
+                        "args": []
+                    },
+                    "dest": place(0),
+                    "target": 2,
+                    "on_unwind": 1
+                }}}},
+                unwind.clone(),
+                ret.clone()
+            ]
+        }});
         let wrapper = serde_json::json!({
             "def_id": 0,
-            "item_meta": item_meta(&["gc_hook", "try_gc_write_barrier"]),
+            "item_meta": item_meta(wrapper_path),
             "signature": {"is_unsafe": false, "inputs": [], "output": scalar.clone()},
-            "body": {"Unstructured": {
-                "span": span.clone(),
-                "locals": {"arg_count": 0, "locals": [local(0)]},
-                "body": [
-                    {"statements": [], "kind": "Regular", "terminator": {"span": span.clone(), "kind": {"Call": {
-                        "call": {
-                            "func": {"Dynamic": [
-                                {"Read": place(0)},
-                                {"regions": []}
-                            ]},
-                            "args": []
-                        },
-                        "dest": place(0),
-                        "target": 2,
-                        "on_unwind": 1
-                    }}}},
-                    unwind.clone(),
-                    ret.clone()
-                ]
-            }}
+            "body": dynamic_call_body.clone(),
         });
         let trampoline = serde_json::json!({
             "def_id": 1,
-            "item_meta": item_meta(&[
-                "eval",
-                "pyre_object_gc_write_barrier_trampoline"
-            ]),
+            "item_meta": item_meta(trampoline_path),
             "signature": mir_json::signature(serde_json::json!([]), scalar.clone()),
             "body": mir_json::unstructured(
                 span.clone(),
@@ -2511,38 +2510,42 @@ mod tests {
                 ]),
             ),
         });
+        let dispatch_body = if dispatch_opaque {
+            serde_json::json!("Opaque")
+        } else {
+            dynamic_call_body
+        };
+        let dispatch_sig = if dispatch_opaque {
+            mir_json::signature(serde_json::json!([]), scalar.clone())
+        } else {
+            serde_json::json!({"is_unsafe": false, "inputs": [], "output": scalar.clone()})
+        };
         let dispatch = serde_json::json!({
             "def_id": 2,
-            "item_meta": item_meta(&["majit_gc", "gc_write_barrier"]),
-            "signature": {"is_unsafe": false, "inputs": [], "output": scalar.clone()},
-            "body": {"Unstructured": {
-                "span": span.clone(),
-                "locals": {"arg_count": 0, "locals": [local(0)]},
-                "body": [
-                    {"statements": [], "kind": "Regular", "terminator": {"span": span.clone(), "kind": {"Call": {
-                        "call": {
-                            "func": {"Dynamic": [
-                                {"Read": place(0)},
-                                {"regions": []}
-                            ]},
-                            "args": []
-                        },
-                        "dest": place(0),
-                        "target": 2,
-                        "on_unwind": 1
-                    }}}},
-                    unwind,
-                    ret
-                ]
-            }}
+            "item_meta": item_meta(dispatch_path),
+            "signature": dispatch_sig,
+            "body": dispatch_body,
         });
         let file = mir_json::krate(
             "fixture",
             serde_json::json!({"fun_decls": [wrapper, trampoline, dispatch]}),
         );
         let llbc = majit_charon_reader::Llbc::from_slice(file.to_string().as_bytes())
-            .expect("hook-dispatch fixture parses");
-        let cg = build(&llbc);
+            .expect("hook family fixture parses");
+        build(&llbc)
+    }
+
+    /// Trampoline Regular-calls a majit_gc dispatcher whose body is
+    /// Dynamic (`gc_writebarrier` `canmallocgc=False`). The wrapper
+    /// must leave `reaching(indirect)`.
+    #[test]
+    fn hook_wrapper_gc_dispatch_not_in_reaching_indirect() {
+        let cg = gc_hook_family_graph(
+            &["gc_hook", "try_gc_write_barrier"],
+            &["eval", "pyre_object_gc_write_barrier_trampoline"],
+            &["majit_gc", "gc_write_barrier"],
+            false,
+        );
         assert!(
             !cg.indirect.contains(&0),
             "wrapper must drop indirect: {:?}",
@@ -3512,79 +3515,12 @@ mod tests {
     /// through its trampoline family.
     #[test]
     fn identity_hash_dispatcher_is_a_collecting_seed() {
-        let span = serde_json::json!({
-            "data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}
-        });
-        let scalar = serde_json::json!({"Value": [1, {"Scalar": "Bool"}]});
-        let empty_g = mir_json::no_generics();
-        let ret = mir_json::block(span.clone(), serde_json::json!([]), "Return");
-        let unwind = mir_json::block(span.clone(), serde_json::json!([]), "UnwindResume");
-        let wrapper = serde_json::json!({
-            "def_id": 0,
-            "item_meta": item_meta(&["gc_hook", "gc_identityhash"]),
-            "signature": {"is_unsafe": false, "inputs": [], "output": scalar.clone()},
-            "body": {"Unstructured": {
-                "span": span.clone(),
-                "locals": {"arg_count": 0, "locals": [local(0)]},
-                "body": [
-                    {"statements": [], "kind": "Regular", "terminator": {"span": span.clone(), "kind": {"Call": {
-                        "call": {
-                            "func": {"Dynamic": [
-                                {"Read": place(0)},
-                                {"regions": []}
-                            ]},
-                            "args": []
-                        },
-                        "dest": place(0),
-                        "target": 2,
-                        "on_unwind": 1
-                    }}}},
-                    unwind.clone(),
-                    ret.clone()
-                ]
-            }}
-        });
-        let trampoline = serde_json::json!({
-            "def_id": 1,
-            "item_meta": item_meta(&[
-                "eval",
-                "pyre_object_gc_identity_hash_trampoline"
-            ]),
-            "signature": mir_json::signature(serde_json::json!([]), scalar.clone()),
-            "body": mir_json::unstructured(
-                span.clone(),
-                0,
-                serde_json::json!([local(0)]),
-                serde_json::json!([
-                    mir_json::block(
-                        span.clone(),
-                        serde_json::json!([]),
-                        mir_json::call(
-                            mir_json::fun(2, &empty_g),
-                            serde_json::json!([]),
-                            place(0),
-                            2,
-                            1,
-                        ),
-                    ),
-                    unwind.clone(),
-                    ret.clone(),
-                ]),
-            ),
-        });
-        let dispatch = serde_json::json!({
-            "def_id": 2,
-            "item_meta": item_meta(&["majit_gc", "gc_id_or_identityhash"]),
-            "signature": mir_json::signature(serde_json::json!([]), scalar.clone()),
-            "body": "Opaque",
-        });
-        let file = mir_json::krate(
-            "fixture",
-            serde_json::json!({"fun_decls": [wrapper, trampoline, dispatch]}),
+        let cg = gc_hook_family_graph(
+            &["gc_hook", "gc_identityhash"],
+            &["eval", "pyre_object_gc_identity_hash_trampoline"],
+            &["majit_gc", "gc_id_or_identityhash"],
+            true,
         );
-        let llbc = majit_charon_reader::Llbc::from_slice(file.to_string().as_bytes())
-            .expect("identity-hash fixture parses");
-        let cg = build(&llbc);
         let seeds = cg.collecting_seed_ids();
         assert!(
             seeds.contains(&2),

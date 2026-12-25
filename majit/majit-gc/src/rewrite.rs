@@ -5120,52 +5120,72 @@ mod tests {
         );
     }
 
-    /// rewrite.py:506-512 — an explicit SETFIELD_GC at offset `ofs`
-    /// removes `ofs` from `_delayed_zero_setfields`, so the flush does
-    /// not re-zero the slot.
+    /// `rewrite.py` `_delayed_zero_setfields`: an explicit SETFIELD_GC removes
+    /// that offset, so the flush does not re-zero it. The same cancel applies
+    /// to a headerless NEW.
     #[test]
-    fn test_consider_setfield_gc_drops_overwritten_offset() {
-        let _const_ptr_table = const_ptr_table_test_guard();
-        let arena = CompileArena::new();
-        let ro = |r| bound_operand_from_opref(r, &arena);
-        let mut rw = make_rewriter();
-        rw.malloc_zero_filled = false;
-        let gc_fields = vec![ref_field_descr_at(24), ref_field_descr_at(32)];
-        let descr = size_descr_with_gc_fields(48, 42, gc_fields);
-        let val = OpRef::const_ptr(majit_ir::GcRef(0x1234));
-        // The SETFIELD_GC names the allocation by position, so the allocation
-        // has to carry that position rather than rely on the rewriter minting
-        // it there.
-        let new_op = Op::with_descr(OpCode::New, &[], descr);
-        new_op.pos().set(OpRef::ref_op(0));
-        let ops = vec![
-            new_op,
-            Op::with_descr(
-                OpCode::SetfieldGc,
-                &[ro(OpRef::ref_op(0)), ro(val)],
-                ref_field_descr_ref_at(24),
+    fn consider_setfield_gc_drops_the_overwritten_offset() {
+        let cases: [(
+            &str,
+            fn(usize, u32, Vec<Arc<dyn FieldDescr>>) -> DescrRef,
+            usize,
+            u32,
+            usize,
+            usize,
+        ); 2] = [
+            ("with_header", size_descr_with_gc_fields, 48, 42, 24, 32),
+            (
+                "headerless",
+                headerless_size_descr_with_gc_fields,
+                16,
+                78,
+                0,
+                8,
             ),
-            Op::new(OpCode::Jump, &[]),
         ];
+        for (name, make_descr, size, type_id, written, remaining) in cases {
+            let _const_ptr_table = const_ptr_table_test_guard();
+            let arena = CompileArena::new();
+            let ro = |r| bound_operand_from_opref(r, &arena);
+            let mut rw = make_rewriter();
+            rw.malloc_zero_filled = false;
+            let gc_fields = vec![ref_field_descr_at(written), ref_field_descr_at(remaining)];
+            let descr = make_descr(size, type_id, gc_fields);
+            let val = OpRef::const_ptr(majit_ir::GcRef(0x1234));
+            // The SETFIELD_GC names the allocation by position, so the allocation
+            // has to carry that position rather than rely on the rewriter minting
+            // it there.
+            let new_op = Op::with_descr(OpCode::New, &[], descr);
+            new_op.pos().set(OpRef::ref_op(0));
+            let ops = vec![
+                new_op,
+                Op::with_descr(
+                    OpCode::SetfieldGc,
+                    &[ro(OpRef::ref_op(0)), ro(val)],
+                    ref_field_descr_ref_at(written),
+                ),
+                Op::new(OpCode::Jump, &[]),
+            ];
 
-        let (result, _gcrefs, _arena) = rw.rewrite_ops_with_constants(&ops);
+            let (result, _gcrefs, _arena) = rw.rewrite_ops_with_constants(&ops);
 
-        let null_offsets: Vec<i64> = result
-            .iter()
-            .filter(|o| o.opcode == OpCode::GcStore)
-            .filter(|o| o.arg(2).to_opref().inline_const_bits() == Some(0))
-            .map(|o| {
-                o.arg(1)
-                    .to_opref()
-                    .inline_const_bits()
-                    .expect("inline ConstInt")
-            })
-            .collect();
-        assert_eq!(
-            null_offsets,
-            vec![32],
-            "SETFIELD_GC at ofs=24 must drop the pending-zero at ofs=24; only ofs=32 remains"
-        );
+            let null_offsets: Vec<i64> = result
+                .iter()
+                .filter(|o| o.opcode == OpCode::GcStore)
+                .filter(|o| o.arg(2).to_opref().inline_const_bits() == Some(0))
+                .map(|o| {
+                    o.arg(1)
+                        .to_opref()
+                        .inline_const_bits()
+                        .unwrap_or_else(|| panic!("{name}: inline ConstInt"))
+                })
+                .collect();
+            assert_eq!(
+                null_offsets,
+                vec![remaining as i64],
+                "{name}: SETFIELD_GC at ofs={written} must drop that pending-zero; only ofs={remaining} remains",
+            );
+        }
     }
 
     /// `handle_new_fixedsize` records delayed zeros for headerless NEW too:
@@ -5206,50 +5226,6 @@ mod tests {
             seen_offsets,
             vec![0, 8],
             "headerless pending-zero flush must emit one NULL store per GC field, got {result:?}"
-        );
-    }
-
-    /// An explicit SETFIELD_GC still cancels the matching delayed zero on a
-    /// headerless NEW, so the flush does not re-zero a field the caller wrote.
-    #[test]
-    fn test_headerless_consider_setfield_gc_drops_overwritten_offset() {
-        let _const_ptr_table = const_ptr_table_test_guard();
-        let arena = CompileArena::new();
-        let ro = |r| bound_operand_from_opref(r, &arena);
-        let mut rw = make_rewriter();
-        rw.malloc_zero_filled = false;
-        let gc_fields = vec![ref_field_descr_at(0), ref_field_descr_at(8)];
-        let descr = headerless_size_descr_with_gc_fields(16, 78, gc_fields);
-        let val = OpRef::const_ptr(majit_ir::GcRef(0x1234));
-        let new_op = Op::with_descr(OpCode::New, &[], descr);
-        new_op.pos().set(OpRef::ref_op(0));
-        let ops = vec![
-            new_op,
-            Op::with_descr(
-                OpCode::SetfieldGc,
-                &[ro(OpRef::ref_op(0)), ro(val)],
-                ref_field_descr_ref_at(0),
-            ),
-            Op::new(OpCode::Jump, &[]),
-        ];
-
-        let (result, _gcrefs, _arena) = rw.rewrite_ops_with_constants(&ops);
-
-        let null_offsets: Vec<i64> = result
-            .iter()
-            .filter(|o| o.opcode == OpCode::GcStore)
-            .filter(|o| o.arg(2).to_opref().inline_const_bits() == Some(0))
-            .map(|o| {
-                o.arg(1)
-                    .to_opref()
-                    .inline_const_bits()
-                    .expect("inline ConstInt")
-            })
-            .collect();
-        assert_eq!(
-            null_offsets,
-            vec![8],
-            "headerless SETFIELD_GC at ofs=0 must drop that pending-zero; only ofs=8 remains"
         );
     }
 
@@ -7303,49 +7279,34 @@ mod tests {
     // remove_constptr, rewrite.py _gcref_index, rewrite.py
     // emit_label CSE reset.
 
+    /// A ref constant, whether a const value or a const `OpRef`, is collected
+    /// at gc-table index 0 and the consumer reads the `LoadFromGcTable` that
+    /// replaces it.
     #[test]
-    fn test_remove_constptr_emits_load_and_collects_gcref() {
-        let _const_ptr_table = const_ptr_table_test_guard();
-        let rw = make_rewriter();
-        let arena = CompileArena::new();
-        let r = majit_ir::GcRef(0x4000);
-        let ops = vec![Op::new(
-            OpCode::GuardNonnull,
-            &[Operand::const_from_value_in(Value::Ref(r), &arena)],
-        )];
-
-        let (result, gcrefs, _arena) = rw.rewrite_ops_with_constants(&ops);
-
-        // The reference constant is collected at index 0.
-        assert_eq!(gcrefs, vec![r]);
-        // A LoadFromGcTable(0) is emitted before the consuming op.
-        assert_eq!(result.len(), 2);
-        assert_eq!(result[0].opcode, OpCode::LoadFromGcTable);
-        assert_eq!(result[0].arg(0).const_value(), Some(Value::Int(0)));
-        // The consumer's ConstPtr arg is replaced by the load result.
-        assert_eq!(result[1].opcode, OpCode::GuardNonnull);
-        assert_eq!(result[1].arg(0).to_opref(), result[0].pos().get());
-    }
-
-    #[test]
-    fn test_remove_constptr_from_opref_in_rewrites_to_gc_table_load() {
-        let _const_ptr_table = const_ptr_table_test_guard();
-        let rw = make_rewriter();
-        let arena = CompileArena::new();
-        let r = majit_ir::GcRef(0x4000);
-        let ops = vec![Op::new(
-            OpCode::GuardNonnull,
-            &[Operand::from_opref_in(OpRef::const_ptr(r), &arena)],
-        )];
-
-        let (result, gcrefs, _rewrite_arena) = rw.rewrite_ops_with_constants(&ops);
-
-        assert_eq!(gcrefs, vec![r]);
-        assert_eq!(result.len(), 2);
-        assert_eq!(result[0].opcode, OpCode::LoadFromGcTable);
-        assert_eq!(result[0].arg(0).const_value(), Some(Value::Int(0)));
-        assert_eq!(result[1].opcode, OpCode::GuardNonnull);
-        assert_eq!(result[1].arg(0).to_opref(), result[0].pos().get());
+    fn remove_constptr_rewrites_a_ref_constant_to_a_gc_table_load() {
+        for (name, from_opref) in [("const_value", false), ("opref", true)] {
+            let _const_ptr_table = const_ptr_table_test_guard();
+            let rw = make_rewriter();
+            let arena = CompileArena::new();
+            let r = majit_ir::GcRef(0x4000);
+            let arg = if from_opref {
+                Operand::from_opref_in(OpRef::const_ptr(r), &arena)
+            } else {
+                Operand::const_from_value_in(Value::Ref(r), &arena)
+            };
+            let ops = vec![Op::new(OpCode::GuardNonnull, &[arg])];
+            let (result, gcrefs, _arena) = rw.rewrite_ops_with_constants(&ops);
+            assert_eq!(gcrefs, vec![r], "{name}");
+            assert_eq!(result.len(), 2, "{name}");
+            assert_eq!(result[0].opcode, OpCode::LoadFromGcTable, "{name}");
+            assert_eq!(
+                result[0].arg(0).const_value(),
+                Some(Value::Int(0)),
+                "{name}"
+            );
+            assert_eq!(result[1].opcode, OpCode::GuardNonnull, "{name}");
+            assert_eq!(result[1].arg(0).to_opref(), result[0].pos().get(), "{name}");
+        }
     }
 
     #[test]

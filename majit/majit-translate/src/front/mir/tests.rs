@@ -14189,190 +14189,103 @@ fn as_star_into_option_dest_is_not_a_view_noop() {
     );
 }
 
-/// Heap `String::as_bytes` into a shared `&[u8]` parameter keeps the
-/// residual `as_bytes` call; the receiver is not a W1 STR.
+/// Heap `String::as_bytes` / `String::as_ref` into a shared `&[u8]`
+/// parameter keeps the residual call; the receiver is not a W1 STR.
 #[test]
-fn heap_string_as_bytes_into_window_param_keeps_call() {
-    let string_adt = serde_json::json!({
-        "Adt": {"id": 0, "builtin": null, "generics": window_empty_generics()}
-    });
-    let string_ref = serde_json::json!({"Ref": ["Erased", string_adt.clone(), "Shared"]});
-    let shared = window_shared_slice();
-    let unit = serde_json::json!({"Tuple": []});
-    let string_td = serde_json::json!({
-        "def_id": 0,
-        "item_meta": window_meta(&["alloc", "string", "String"], true),
-        "kind": {"Struct": [
-            {"name": "ptr", "ty": window_usize(), "attr_info": null},
-            {"name": "len", "ty": window_usize(), "attr_info": null},
-            {"name": "cap", "ty": window_usize(), "attr_info": null}
-        ]}
-    });
-    let (unwind, ret) = window_unwind_and_return_blocks();
-    let as_bytes = window_opaque_fun(
-        1,
-        &["alloc", "string", "<Impl>", "as_bytes"],
-        vec![string_ref.clone()],
-        shared.clone(),
-    );
-    let callee = window_opaque_fun(
-        2,
-        &["fixture", "window_param"],
-        vec![shared.clone()],
-        unit.clone(),
-    );
-    let s_place = window_place(serde_json::json!({"Local": 1}), &string_adt);
-    let caller = serde_json::json!({
-        "def_id": 0,
-        "item_meta": window_meta(&["fixture", "string_as_bytes_window_param"], true),
-        "signature": {"is_unsafe": false, "inputs": [string_adt.clone()], "output": unit},
-        "body": {"Unstructured": {
-            "span": window_span(),
-            "locals": {"arg_count": 1, "locals": [
-                window_local(0, &unit),
-                window_local(1, &string_adt),
-                window_local(2, &string_ref),
-                window_local(3, &shared)
-            ]},
-            "body": [
-                {
-                    "statements": [{
-                        "span": window_span(),
-                        "kind": {"Assign": [
-                            window_place(serde_json::json!({"Local": 2}), &string_ref),
-                            {"Ref": {"place": s_place, "kind": "Shared", "ptr_metadata": null}}
-                        ]}
-                    }],
-                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
-                        "func": {"Regular": {
-                            "kind": {"Fun": 1},
-                            "generics": window_empty_generics()
-                        }},
-                        "args": [{"Read": window_place(serde_json::json!({"Local": 2}), &string_ref)}]}, "dest": window_place(serde_json::json!({"Local": 3}), &shared), "target": 2, "on_unwind": 1}}}
-                },
-                unwind,
-                {
-                    "statements": [],
-                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
-                        "func": {"Regular": {
-                            "kind": {"Fun": 2},
-                            "generics": window_empty_generics()
-                        }},
-                        "args": [{"Read": window_place(serde_json::json!({"Local": 3}), &shared)}]}, "dest": window_place(serde_json::json!({"Local": 0}), &unit), "target": 3, "on_unwind": 1}}}
-                },
-                ret
-            ]
-        }}
-    });
-    let llbc = window_llbc(vec![string_td], vec![caller, as_bytes, callee]);
-    let graph = crate::test_support::lower_function(&llbc, "string_as_bytes_window_param")
-        .expect("lower String::as_bytes into window param");
-    let leafs = window_call_leafs(&graph);
-    assert!(
-        leafs.iter().any(|leaf| leaf == "as_bytes"),
-        "heap String::as_bytes keeps the residual call; leafs={leafs:?} graph={}",
-        graph.dump()
-    );
-    assert!(
-        !leafs
-            .iter()
-            .any(|leaf| leaf == crate::runtime_names::shims::GET_RAW_ADDRESS_OF_STRING),
-        "heap String::as_bytes is not get_raw_address_of_string; leafs={leafs:?} graph={}",
-        graph.dump()
-    );
-}
-
-/// Heap `String::as_ref` into a shared `&[u8]` parameter keeps the
-/// residual `as_ref` call; the receiver is not a W1 STR.
-#[test]
-fn heap_string_as_ref_bytes_into_window_param_keeps_call() {
-    let string_adt = serde_json::json!({
-        "Adt": {"id": 0, "builtin": null, "generics": window_empty_generics()}
-    });
-    let string_ref = serde_json::json!({"Ref": ["Erased", string_adt.clone(), "Shared"]});
-    let shared = window_shared_slice();
-    let unit = serde_json::json!({"Tuple": []});
-    let string_td = serde_json::json!({
-        "def_id": 0,
-        "item_meta": window_meta(&["alloc", "string", "String"], true),
-        "kind": {"Struct": [
-            {"name": "ptr", "ty": window_usize(), "attr_info": null},
-            {"name": "len", "ty": window_usize(), "attr_info": null},
-            {"name": "cap", "ty": window_usize(), "attr_info": null}
-        ]}
-    });
-    let (unwind, ret) = window_unwind_and_return_blocks();
-    let as_ref = window_opaque_fun(
-        1,
-        &["alloc", "string", "<Impl>", "as_ref"],
-        vec![string_ref.clone()],
-        shared.clone(),
-    );
-    let callee = window_opaque_fun(
-        2,
-        &["fixture", "window_param"],
-        vec![shared.clone()],
-        unit.clone(),
-    );
-    let s_place = window_place(serde_json::json!({"Local": 1}), &string_adt);
-    let caller = serde_json::json!({
-        "def_id": 0,
-        "item_meta": window_meta(&["fixture", "string_as_ref_window_param"], true),
-        "signature": {"is_unsafe": false, "inputs": [string_adt.clone()], "output": unit},
-        "body": {"Unstructured": {
-            "span": window_span(),
-            "locals": {"arg_count": 1, "locals": [
-                window_local(0, &unit),
-                window_local(1, &string_adt),
-                window_local(2, &string_ref),
-                window_local(3, &shared)
-            ]},
-            "body": [
-                {
-                    "statements": [{
-                        "span": window_span(),
-                        "kind": {"Assign": [
-                            window_place(serde_json::json!({"Local": 2}), &string_ref),
-                            {"Ref": {"place": s_place, "kind": "Shared", "ptr_metadata": null}}
-                        ]}
-                    }],
-                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
-                        "func": {"Regular": {
-                            "kind": {"Fun": 1},
-                            "generics": window_empty_generics()
-                        }},
-                        "args": [{"Read": window_place(serde_json::json!({"Local": 2}), &string_ref)}]}, "dest": window_place(serde_json::json!({"Local": 3}), &shared), "target": 2, "on_unwind": 1}}}
-                },
-                unwind,
-                {
-                    "statements": [],
-                    "terminator": {"span": window_span(), "kind": {"Call": {"call": {
-                        "func": {"Regular": {
-                            "kind": {"Fun": 2},
-                            "generics": window_empty_generics()
-                        }},
-                        "args": [{"Read": window_place(serde_json::json!({"Local": 3}), &shared)}]}, "dest": window_place(serde_json::json!({"Local": 0}), &unit), "target": 3, "on_unwind": 1}}}
-                },
-                ret
-            ]
-        }}
-    });
-    let llbc = window_llbc(vec![string_td], vec![caller, as_ref, callee]);
-    let graph = crate::test_support::lower_function(&llbc, "string_as_ref_window_param")
-        .expect("lower String::as_ref into window param");
-    let leafs = window_call_leafs(&graph);
-    assert!(
-        leafs.iter().any(|leaf| leaf == "as_ref"),
-        "heap String::as_ref keeps the residual call; leafs={leafs:?} graph={}",
-        graph.dump()
-    );
-    assert!(
-        !leafs
-            .iter()
-            .any(|leaf| leaf == crate::runtime_names::shims::GET_RAW_ADDRESS_OF_STRING),
-        "heap String::as_ref is not get_raw_address_of_string; leafs={leafs:?} graph={}",
-        graph.dump()
-    );
+fn heap_string_bytes_into_window_param_keeps_call() {
+    for (name, method) in [
+        ("string_as_bytes_window_param", "as_bytes"),
+        ("string_as_ref_window_param", "as_ref"),
+    ] {
+        let string_adt = serde_json::json!({
+            "Adt": {"id": 0, "builtin": null, "generics": window_empty_generics()}
+        });
+        let string_ref = serde_json::json!({"Ref": ["Erased", string_adt.clone(), "Shared"]});
+        let shared = window_shared_slice();
+        let unit = serde_json::json!({"Tuple": []});
+        let string_td = serde_json::json!({
+            "def_id": 0,
+            "item_meta": window_meta(&["alloc", "string", "String"], true),
+            "kind": {"Struct": [
+                {"name": "ptr", "ty": window_usize(), "attr_info": null},
+                {"name": "len", "ty": window_usize(), "attr_info": null},
+                {"name": "cap", "ty": window_usize(), "attr_info": null}
+            ]}
+        });
+        let (unwind, ret) = window_unwind_and_return_blocks();
+        let as_bytes = window_opaque_fun(
+            1,
+            &["alloc", "string", "<Impl>", method],
+            vec![string_ref.clone()],
+            shared.clone(),
+        );
+        let callee = window_opaque_fun(
+            2,
+            &["fixture", "window_param"],
+            vec![shared.clone()],
+            unit.clone(),
+        );
+        let s_place = window_place(serde_json::json!({"Local": 1}), &string_adt);
+        let caller = serde_json::json!({
+            "def_id": 0,
+            "item_meta": window_meta(&["fixture", name], true),
+            "signature": {"is_unsafe": false, "inputs": [string_adt.clone()], "output": unit},
+            "body": {"Unstructured": {
+                "span": window_span(),
+                "locals": {"arg_count": 1, "locals": [
+                    window_local(0, &unit),
+                    window_local(1, &string_adt),
+                    window_local(2, &string_ref),
+                    window_local(3, &shared)
+                ]},
+                "body": [
+                    {
+                        "statements": [{
+                            "span": window_span(),
+                            "kind": {"Assign": [
+                                window_place(serde_json::json!({"Local": 2}), &string_ref),
+                                {"Ref": {"place": s_place, "kind": "Shared", "ptr_metadata": null}}
+                            ]}
+                        }],
+                        "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                            "func": {"Regular": {
+                                "kind": {"Fun": 1},
+                                "generics": window_empty_generics()
+                            }},
+                            "args": [{"Read": window_place(serde_json::json!({"Local": 2}), &string_ref)}]}, "dest": window_place(serde_json::json!({"Local": 3}), &shared), "target": 2, "on_unwind": 1}}}
+                    },
+                    unwind,
+                    {
+                        "statements": [],
+                        "terminator": {"span": window_span(), "kind": {"Call": {"call": {
+                            "func": {"Regular": {
+                                "kind": {"Fun": 2},
+                                "generics": window_empty_generics()
+                            }},
+                            "args": [{"Read": window_place(serde_json::json!({"Local": 3}), &shared)}]}, "dest": window_place(serde_json::json!({"Local": 0}), &unit), "target": 3, "on_unwind": 1}}}
+                    },
+                    ret
+                ]
+            }}
+        });
+        let llbc = window_llbc(vec![string_td], vec![caller, as_bytes, callee]);
+        let graph = crate::test_support::lower_function(&llbc, name).unwrap_or_else(|err| {
+            panic!("{name}: lower String::{method} into window param: {err}")
+        });
+        let leafs = window_call_leafs(&graph);
+        assert!(
+            leafs.iter().any(|leaf| leaf == method),
+            "{name}: heap String::{method} keeps the residual call; leafs={leafs:?} graph={}",
+            graph.dump()
+        );
+        assert!(
+            !leafs
+                .iter()
+                .any(|leaf| leaf == crate::runtime_names::shims::GET_RAW_ADDRESS_OF_STRING),
+            "{name}: heap String::{method} is not get_raw_address_of_string; leafs={leafs:?} graph={}",
+            graph.dump()
+        );
+    }
 }
 
 /// Keep-gain: `FmtArg::Bytes(qualname.as_bytes())` writes a window
@@ -18452,35 +18365,53 @@ fn unsize_of_registered_local_then_field_emits_const_vtable() {
     );
 }
 
-/// Charon `Unsize(tgt, VTable(impl), extra)` still emits `{data, vtable}`
-/// because the assignment dest names the trait (`rclass.py` `getvtable`).
+/// Charon `Unsize(tgt, VTable(impl), extra)` and a registered impl of a
+/// non-local trait still emit `{data, vtable}` (`rclass.py` `getvtable`).
+/// Registration is the gate, not `is_local`.
 #[test]
-fn unsize_of_charon_vtable_payload_into_dyn_fat_local_emits_const_vtable() {
+fn registered_unsize_into_dyn_fat_emits_const_vtable() {
     use crate::model::OpKind;
 
-    let llbc = unsize_into_dyn_fat_llbc_cfg(UnsizeDynFatCfg {
-        with_impl: true,
-        registered: true,
-        store_field: false,
-        read_metadata: true,
-        trait_is_local: true,
-        registered_impl_key: "fixture::Concrete",
-        local_then_field: false,
-        charon_unsize_payload: true,
-        raw_pointer: false,
-        reborrow: false,
-    });
-    let graph = crate::test_support::lower_function(&llbc, "unsize_into_dyn_fat_local_meta")
-        .expect("Charon Unsize VTable payload must lower");
-    let ops = graph_ops(&graph);
-    assert!(
-        ops.iter().any(|op| matches!(
-            &op.kind,
-            OpKind::ConstVtable { impl_key, trait_leaf }
-                if impl_key == "fixture::Concrete" && trait_leaf == "Storage"
-        )),
-        "Charon Unsize VTable payload must emit ConstVtable; ops={ops:?}"
-    );
+    for (name, store_field, read_metadata, trait_is_local, charon_unsize_payload) in [
+        (
+            "unsize_into_dyn_fat_local_meta",
+            false,
+            true,
+            true,
+            true, // Charon Unsize VTable payload
+        ),
+        (
+            "unsize_into_dyn_fat_field",
+            true,
+            false,
+            false,
+            false, // registered non-local trait
+        ),
+    ] {
+        let llbc = unsize_into_dyn_fat_llbc_cfg(UnsizeDynFatCfg {
+            with_impl: true,
+            registered: true,
+            store_field,
+            read_metadata,
+            trait_is_local,
+            registered_impl_key: "fixture::Concrete",
+            local_then_field: false,
+            charon_unsize_payload,
+            raw_pointer: false,
+            reborrow: false,
+        });
+        let graph = crate::test_support::lower_function(&llbc, name)
+            .unwrap_or_else(|err| panic!("{name}: registered Unsize must lower: {err}"));
+        let ops = graph_ops(&graph);
+        assert!(
+            ops.iter().any(|op| matches!(
+                &op.kind,
+                OpKind::ConstVtable { impl_key, trait_leaf }
+                    if impl_key == "fixture::Concrete" && trait_leaf == "Storage"
+            )),
+            "{name}: registered Unsize must emit ConstVtable; ops={ops:?}"
+        );
+    }
 }
 
 /// Registration `impl_key` that is not the Charon `name_path()` of the
@@ -18509,37 +18440,6 @@ fn unsize_of_exact_impl_key_miss_into_dyn_fat_field_is_unsupported() {
     assert!(
         msg.contains("Concrete") && msg.contains("Storage"),
         "Unsupported must name the source type and trait; {msg}"
-    );
-}
-
-/// A registered impl of a trait whose decl is not crate-local still
-/// emits `ConstVtable` (registration is the gate, not `is_local`).
-#[test]
-fn unsize_of_registered_nonlocal_trait_emits_const_vtable() {
-    use crate::model::OpKind;
-
-    let llbc = unsize_into_dyn_fat_llbc_cfg(UnsizeDynFatCfg {
-        with_impl: true,
-        registered: true,
-        store_field: true,
-        read_metadata: false,
-        trait_is_local: false,
-        registered_impl_key: "fixture::Concrete",
-        local_then_field: false,
-        charon_unsize_payload: false,
-        raw_pointer: false,
-        reborrow: false,
-    });
-    let graph = crate::test_support::lower_function(&llbc, "unsize_into_dyn_fat_field")
-        .expect("registered Unsize of a non-local trait must lower");
-    let ops = graph_ops(&graph);
-    assert!(
-        ops.iter().any(|op| matches!(
-            &op.kind,
-            OpKind::ConstVtable { impl_key, trait_leaf }
-                if impl_key == "fixture::Concrete" && trait_leaf == "Storage"
-        )),
-        "non-local trait with a registered impl must emit ConstVtable; ops={ops:?}"
     );
 }
 
@@ -18573,112 +18473,82 @@ fn unsize_of_unregistered_local_then_field_is_unsupported() {
     );
 }
 
-/// An unregistered `Unsize` into a dyn-fat field declines rather than
-/// storing a zero vtable word.
+/// Unregistered `Unsize` into a dyn-fat field or `PtrMetadata` declines
+/// rather than storing/reading a zero vtable word (`rclass.py` `getvtable`,
+/// `ClassRepr.getclsfield`). A crate-local impl without a
+/// `DynImplVtableDesc` static is the same unregistered case.
 #[test]
-fn unsize_of_unregistered_into_dyn_fat_field_is_unsupported() {
-    let llbc = unsize_into_dyn_fat_llbc(false, false, true, false);
-    let err = crate::test_support::lower_function(&llbc, "unsize_into_dyn_fat_field")
-        .expect_err("unregistered Unsize into a dyn-fat field must decline");
-    let msg = err.to_string();
-    assert!(
-        matches!(err, super::LowerError::Unsupported(_)),
-        "unregistered Unsize into a dyn-fat field must be Unsupported; {msg}"
-    );
-    assert!(
-        msg.contains("Concrete") && msg.contains("Storage"),
-        "Unsupported must name the source type and trait; {msg}"
-    );
+fn unregistered_unsize_into_dyn_fat_is_unsupported() {
+    for (name, with_impl, store_field, read_metadata, lower_name) in [
+        (
+            "unregistered_field",
+            false,
+            true,
+            false,
+            "unsize_into_dyn_fat_field",
+        ),
+        (
+            "impl_without_registration_field",
+            true,
+            true,
+            false,
+            "unsize_into_dyn_fat_field",
+        ),
+        (
+            "unregistered_ptr_metadata",
+            false,
+            false,
+            true,
+            "unsize_into_dyn_fat_local_meta",
+        ),
+    ] {
+        let llbc = unsize_into_dyn_fat_llbc(with_impl, false, store_field, read_metadata);
+        let err = match crate::test_support::lower_function(&llbc, lower_name) {
+            Err(err) => err,
+            Ok(_) => panic!("{name}: unregistered Unsize must decline"),
+        };
+        let msg = err.to_string();
+        assert!(
+            matches!(err, super::LowerError::Unsupported(_)),
+            "{name}: unregistered Unsize must be Unsupported; {msg}"
+        );
+        assert!(
+            msg.contains("Concrete") && msg.contains("Storage"),
+            "{name}: Unsupported must name the source type and trait; {msg}"
+        );
+    }
 }
 
-/// An unregistered `Unsize` into a body local keeps the one-word ABI.
+/// An unregistered `Unsize` into a body local keeps the one-word ABI,
+/// including a crate-local impl without a `DynImplVtableDesc` static.
 #[test]
-fn unsize_of_unregistered_into_dyn_fat_local_stays_one_word() {
+fn unregistered_unsize_into_dyn_fat_local_stays_one_word() {
     use crate::model::{OpKind, VecFieldPart};
 
-    let llbc = unsize_into_dyn_fat_llbc(false, false, false, false);
-    let graph = crate::test_support::lower_function(&llbc, "unsize_into_dyn_fat_local")
-        .expect("unregistered Unsize into a local stays one word");
-    let ops = graph_ops(&graph);
-    assert!(
-        !ops.iter().any(|op| matches!(
-            &op.kind,
-            OpKind::FieldWrite { field, .. }
-                if field.vec_part == Some(VecFieldPart::FatData)
-                    || field.vec_part == Some(VecFieldPart::FatMeta)
-        )),
-        "unregistered Unsize local must not form a fat pair; ops={ops:?}"
-    );
-    assert!(
-        !ops.iter().any(|op| matches!(
-            &op.kind,
-            OpKind::ConstFnAddr { .. } | OpKind::ConstVtable { .. }
-        )),
-        "unregistered Unsize local must not emit a vtable constant; ops={ops:?}"
-    );
-}
-
-/// A crate-local impl without a `DynImplVtableDesc` static is unregistered:
-/// storing it into a dyn-fat field declines (`rclass.py` `getvtable`).
-#[test]
-fn unsize_of_impl_without_registration_into_dyn_fat_field_is_unsupported() {
-    let llbc = unsize_into_dyn_fat_llbc(true, false, true, false);
-    let err = crate::test_support::lower_function(&llbc, "unsize_into_dyn_fat_field")
-        .expect_err("Unsize of an unregistered impl into a dyn-fat field must decline");
-    let msg = err.to_string();
-    assert!(
-        matches!(err, super::LowerError::Unsupported(_)),
-        "Unsize of an unregistered impl into a dyn-fat field must be Unsupported; {msg}"
-    );
-    assert!(
-        msg.contains("Concrete") && msg.contains("Storage"),
-        "Unsupported must name the source type and trait; {msg}"
-    );
-}
-
-/// A crate-local impl without a `DynImplVtableDesc` static stays one word.
-#[test]
-fn unsize_of_impl_without_registration_into_dyn_fat_local_stays_one_word() {
-    use crate::model::{OpKind, VecFieldPart};
-
-    let llbc = unsize_into_dyn_fat_llbc(true, false, false, false);
-    let graph = crate::test_support::lower_function(&llbc, "unsize_into_dyn_fat_local")
-        .expect("Unsize of an unregistered impl into a local stays one word");
-    let ops = graph_ops(&graph);
-    assert!(
-        !ops.iter().any(|op| matches!(
-            &op.kind,
-            OpKind::FieldWrite { field, .. }
-                if field.vec_part == Some(VecFieldPart::FatData)
-                    || field.vec_part == Some(VecFieldPart::FatMeta)
-        )),
-        "unregistered impl Unsize local must not form a fat pair; ops={ops:?}"
-    );
-    assert!(
-        !ops.iter().any(|op| matches!(
-            &op.kind,
-            OpKind::ConstFnAddr { .. } | OpKind::ConstVtable { .. }
-        )),
-        "unregistered impl Unsize local must not emit a vtable constant; ops={ops:?}"
-    );
-}
-
-/// `PtrMetadata` of an unregistered Unsize dest needs the vtable word
-/// and declines rather than reading a zero (`ClassRepr.getclsfield`).
-#[test]
-fn unsize_of_unregistered_ptr_metadata_is_unsupported() {
-    let llbc = unsize_into_dyn_fat_llbc(false, false, false, true);
-    let err = crate::test_support::lower_function(&llbc, "unsize_into_dyn_fat_local_meta")
-        .expect_err("PtrMetadata of an unregistered Unsize must decline");
-    let msg = err.to_string();
-    assert!(
-        matches!(err, super::LowerError::Unsupported(_)),
-        "PtrMetadata of an unregistered Unsize must be Unsupported; {msg}"
-    );
-    assert!(
-        msg.contains("Concrete") && msg.contains("Storage"),
-        "Unsupported must name the source type and trait; {msg}"
-    );
+    for (name, with_impl) in [("unregistered", false), ("impl_without_registration", true)] {
+        let llbc = unsize_into_dyn_fat_llbc(with_impl, false, false, false);
+        let graph = crate::test_support::lower_function(&llbc, "unsize_into_dyn_fat_local")
+            .unwrap_or_else(|err| {
+                panic!("{name}: unregistered Unsize into a local stays one word: {err}")
+            });
+        let ops = graph_ops(&graph);
+        assert!(
+            !ops.iter().any(|op| matches!(
+                &op.kind,
+                OpKind::FieldWrite { field, .. }
+                    if field.vec_part == Some(VecFieldPart::FatData)
+                        || field.vec_part == Some(VecFieldPart::FatMeta)
+            )),
+            "{name}: unregistered Unsize local must not form a fat pair; ops={ops:?}"
+        );
+        assert!(
+            !ops.iter().any(|op| matches!(
+                &op.kind,
+                OpKind::ConstFnAddr { .. } | OpKind::ConstVtable { .. }
+            )),
+            "{name}: unregistered Unsize local must not emit a vtable constant; ops={ops:?}"
+        );
+    }
 }
 
 /// `*const T as *const dyn Trait` Unsize is the same `{data, vtable}`
@@ -22307,44 +22177,33 @@ fn tagged_option_clone_stays_residual() {
     );
 }
 
+/// `NonNull::new_unchecked` and `NonNull::as_ptr` are identity, not host calls.
 #[test]
-fn nonnull_new_unchecked_is_identity_not_a_host_call() {
-    let ptr_ty = serde_json::json!({
-        "RawPtr": [{"Scalar": {"Integer": {"Unsigned": "U8"}}}, "Mut"]
-    });
-    let llbc = std_extern_call_fixture(
-        "nonnull_new_unchecked",
-        &["core", "ptr", "non_null", "NonNull", "new_unchecked"],
-        &[ptr_ty.clone()],
-        ptr_ty,
-    );
-    let graph = crate::test_support::lower_function(&llbc, "nonnull_new_unchecked")
-        .expect("lower NonNull::new_unchecked");
-    let ops = graph_ops(&graph);
-    assert!(
-        !call_leafs(&ops).iter().any(|leaf| *leaf == "new_unchecked"),
-        "NonNull::new_unchecked must not residualize as a host call; ops={ops:?}"
-    );
-}
-
-#[test]
-fn nonnull_as_ptr_is_identity_not_a_host_call() {
-    let ptr_ty = serde_json::json!({
-        "RawPtr": [{"Scalar": {"Integer": {"Unsigned": "U8"}}}, "Mut"]
-    });
-    let llbc = std_extern_call_fixture(
-        "nonnull_as_ptr",
-        &["core", "ptr", "non_null", "NonNull", "as_ptr"],
-        &[ptr_ty.clone()],
-        ptr_ty,
-    );
-    let graph = crate::test_support::lower_function(&llbc, "nonnull_as_ptr")
-        .expect("lower NonNull::as_ptr");
-    let ops = graph_ops(&graph);
-    assert!(
-        !call_leafs(&ops).iter().any(|leaf| *leaf == "as_ptr"),
-        "NonNull::as_ptr must not residualize as a host call; ops={ops:?}"
-    );
+fn nonnull_new_unchecked_and_as_ptr_are_identity() {
+    let cases: [(&str, &[&str]); 2] = [
+        (
+            "nonnull_new_unchecked",
+            &["core", "ptr", "non_null", "NonNull", "new_unchecked"],
+        ),
+        (
+            "nonnull_as_ptr",
+            &["core", "ptr", "non_null", "NonNull", "as_ptr"],
+        ),
+    ];
+    for (name, path) in cases {
+        let leaf = path[path.len() - 1];
+        let ptr_ty = serde_json::json!({
+            "RawPtr": [{"Scalar": {"Integer": {"Unsigned": "U8"}}}, "Mut"]
+        });
+        let llbc = std_extern_call_fixture(name, path, &[ptr_ty.clone()], ptr_ty);
+        let graph = crate::test_support::lower_function(&llbc, name)
+            .unwrap_or_else(|err| panic!("{name}: lower NonNull::{leaf}: {err}"));
+        let ops = graph_ops(&graph);
+        assert!(
+            !call_leafs(&ops).iter().any(|l| *l == leaf),
+            "{name}: NonNull::{leaf} must not residualize as a host call; ops={ops:?}"
+        );
+    }
 }
 
 pub(in crate::front::mir) fn named_adt(
@@ -23100,54 +22959,50 @@ fn trait_clone_of_field_written_one_word_copy_struct_vec_is_list_builtin() {
     assert_no_clone_leaf(&ops, "field-written CopyStruct vec");
 }
 
-/// An opaque `fn(&mut CopyStruct)` elsewhere is not a clone proof.
-#[test]
-fn trait_clone_of_one_word_copy_struct_vec_is_list_builtin_with_opaque_mut_callee() {
+fn check_trait_clone_of_copy_struct_vec_is_list_builtin(
+    name: &str,
+    extra_funs: Vec<serde_json::Value>,
+    proof_msg: &str,
+    copy_msg: &str,
+) {
     let vec_ty = vec_of(copy_struct_ty());
     let llbc = trait_clone_call_fixture_full(
-        "clone_opaque_mut_copy_struct_vec",
+        name,
         vec_ty.clone(),
         copy_struct_decls(),
         vec![marker_copy_trait_decl()],
         vec![copy_impl_json(named_adt(1, vec![]))],
-        opaque_mut_take_fun_decls(copy_struct_ty()),
+        extra_funs,
     );
-    let graph = crate::test_support::lower_function(&llbc, "clone_opaque_mut_copy_struct_vec")
-        .expect("lower trait clone");
+    let graph = crate::test_support::lower_function(&llbc, name)
+        .unwrap_or_else(|err| panic!("{name}: lower trait clone: {err}"));
     let ops = graph_ops(&graph);
     assert_eq!(
         super::specialized_trait_clone_list_target(&trait_clone_kind_payload(vec_ty), &llbc)
             .map(|(path, _)| path),
         Some(vec!["list".to_string()]),
-        "opaque &mut callee is not a clone proof"
+        "{name}: {proof_msg}"
     );
-    assert_list_copies(&ops, 1, "opaque-mut CopyStruct vec");
-    assert_no_clone_leaf(&ops, "opaque-mut CopyStruct vec");
+    assert_list_copies(&ops, 1, copy_msg);
+    assert_no_clone_leaf(&ops, copy_msg);
 }
 
-/// `from_mut` takes `&mut T` and only converts the pointer.
+/// Vec of a one-word Copy struct is `ll_copy`. An opaque `fn(&mut CopyStruct)`
+/// is not a clone proof; `from_mut` only converts the pointer.
 #[test]
-fn trait_clone_of_copy_struct_vec_is_list_builtin_with_from_mut() {
-    let vec_ty = vec_of(copy_struct_ty());
-    let llbc = trait_clone_call_fixture_full(
+fn trait_clone_of_copy_struct_vec_with_mut_callee_is_list_builtin() {
+    check_trait_clone_of_copy_struct_vec_is_list_builtin(
+        "clone_opaque_mut_copy_struct_vec",
+        opaque_mut_take_fun_decls(copy_struct_ty()),
+        "opaque &mut callee is not a clone proof",
+        "opaque-mut CopyStruct vec",
+    );
+    check_trait_clone_of_copy_struct_vec_is_list_builtin(
         "clone_from_mut_copy_struct_vec",
-        vec_ty.clone(),
-        copy_struct_decls(),
-        vec![marker_copy_trait_decl()],
-        vec![copy_impl_json(named_adt(1, vec![]))],
         opaque_from_mut_fun_decls(copy_struct_ty()),
+        "Vec of a one-word Copy struct is ll_copy with from_mut in the artefact",
+        "from_mut CopyStruct vec",
     );
-    let graph = crate::test_support::lower_function(&llbc, "clone_from_mut_copy_struct_vec")
-        .expect("lower trait clone");
-    let ops = graph_ops(&graph);
-    assert_eq!(
-        super::specialized_trait_clone_list_target(&trait_clone_kind_payload(vec_ty), &llbc)
-            .map(|(path, _)| path),
-        Some(vec!["list".to_string()]),
-        "Vec of a one-word Copy struct is ll_copy with from_mut in the artefact"
-    );
-    assert_list_copies(&ops, 1, "from_mut CopyStruct vec");
-    assert_no_clone_leaf(&ops, "from_mut CopyStruct vec");
 }
 
 /// The same pair with no `Copy` impl stays the residual `Clone::clone`.
@@ -26184,60 +26039,41 @@ fn trait_default_of_string_is_empty_str() {
     );
 }
 
+/// `alloc::string::<Impl>::default` and `new` become `__str_const ""`.
 #[test]
-fn alloc_string_default_is_empty_str() {
-    let string_ty = serde_json::json!({"Adt": {"id": 0, "generics": mir_json::no_generics()}});
-    let llbc = std_extern_call_fixture_with_types(
-        "default_string",
-        &["alloc", "string", "<Impl>", "default"],
-        &[],
-        string_ty,
-        vec![code_struct(0, &["alloc", "string", "String"])],
-    );
-    let graph = super::lower_function(&llbc, "default_string").expect("lower alloc String default");
-    let ops = graph_ops(&graph);
-    assert!(
-        ops.iter().any(|op| matches!(
-            &op.kind,
-            OpKind::Call {
-                target: CallTarget::FunctionPath { segments, .. },
-                ..
-            } if segments.as_slice() == ["__str_const", ""]
-        )),
-        "alloc::string::<Impl>::default must become __str_const \"\"; ops={ops:?}"
-    );
-    assert!(
-        !call_leafs(&ops).iter().any(|leaf| *leaf == "default"),
-        "alloc String default must not residualize; ops={ops:?}"
-    );
-}
-
-#[test]
-fn alloc_string_new_is_empty_str() {
-    let string_ty = serde_json::json!({"Adt": {"id": 0, "generics": mir_json::no_generics()}});
-    let llbc = std_extern_call_fixture_with_types(
-        "new_string",
-        &["alloc", "string", "<Impl>", "new"],
-        &[],
-        string_ty,
-        vec![code_struct(0, &["alloc", "string", "String"])],
-    );
-    let graph = super::lower_function(&llbc, "new_string").expect("lower alloc String::new");
-    let ops = graph_ops(&graph);
-    assert!(
-        ops.iter().any(|op| matches!(
-            &op.kind,
-            OpKind::Call {
-                target: CallTarget::FunctionPath { segments, .. },
-                ..
-            } if segments.as_slice() == ["__str_const", ""]
-        )),
-        "alloc::string::<Impl>::new must become __str_const \"\"; ops={ops:?}"
-    );
-    assert!(
-        !call_leafs(&ops).iter().any(|leaf| *leaf == "new"),
-        "alloc String::new must not residualize; ops={ops:?}"
-    );
+fn alloc_string_default_and_new_are_empty_str() {
+    let cases: [(&str, &[&str]); 2] = [
+        ("default_string", &["alloc", "string", "<Impl>", "default"]),
+        ("new_string", &["alloc", "string", "<Impl>", "new"]),
+    ];
+    for (name, callee) in cases {
+        let method = callee[callee.len() - 1];
+        let string_ty = serde_json::json!({"Adt": {"id": 0, "generics": mir_json::no_generics()}});
+        let llbc = std_extern_call_fixture_with_types(
+            name,
+            callee,
+            &[],
+            string_ty,
+            vec![code_struct(0, &["alloc", "string", "String"])],
+        );
+        let graph = super::lower_function(&llbc, name)
+            .unwrap_or_else(|err| panic!("{name}: lower alloc String::{method}: {err}"));
+        let ops = graph_ops(&graph);
+        assert!(
+            ops.iter().any(|op| matches!(
+                &op.kind,
+                OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                } if segments.as_slice() == ["__str_const", ""]
+            )),
+            "{name}: alloc::string::<Impl>::{method} must become __str_const \"\"; ops={ops:?}"
+        );
+        assert!(
+            !call_leafs(&ops).iter().any(|leaf| *leaf == method),
+            "{name}: alloc String::{method} must not residualize; ops={ops:?}"
+        );
+    }
 }
 
 #[test]
@@ -35260,7 +35096,7 @@ fn is_power_of_two_binops(ops: &[&SpaceOperation]) -> Vec<(String, ValueType)> {
         .collect()
 }
 
-fn assert_lowered_is_power_of_two(graph: &FunctionGraph, mask: Option<u64>) {
+fn assert_lowered_is_power_of_two(name: &str, graph: &FunctionGraph, mask: Option<u64>) {
     let ops = graph_ops(graph);
     let mut expect = Vec::new();
     if mask.is_some() {
@@ -35273,25 +35109,25 @@ fn assert_lowered_is_power_of_two(graph: &FunctionGraph, mask: Option<u64>) {
         ("eq".to_string(), ValueType::Int),
         ("and".to_string(), ValueType::Int),
     ]);
-    assert_eq!(is_power_of_two_binops(&ops), expect, "ops={ops:?}");
+    assert_eq!(is_power_of_two_binops(&ops), expect, "{name}: ops={ops:?}");
     if let Some(mask) = mask {
-        assert!(has_and_const_uint(&ops, mask), "ops={ops:?}");
+        assert!(has_and_const_uint(&ops, mask), "{name}: ops={ops:?}");
     }
     assert!(
         ops.iter().any(|op| matches!(op.kind, OpKind::ConstUInt(0))),
-        "ops={ops:?}"
+        "{name}: ops={ops:?}"
     );
     assert!(
         ops.iter().any(|op| matches!(op.kind, OpKind::ConstUInt(1))),
-        "ops={ops:?}"
+        "{name}: ops={ops:?}"
     );
     assert!(
         !ops.iter().any(|op| matches!(op.kind, OpKind::ConstInt(_))),
-        "ops={ops:?}"
+        "{name}: ops={ops:?}"
     );
     assert!(
         call_leafs(&ops).is_empty(),
-        "is_power_of_two must not residualize; ops={ops:?}"
+        "{name}: is_power_of_two must not residualize; ops={ops:?}"
     );
     let prod = graph
         .blocks
@@ -35302,9 +35138,9 @@ fn assert_lowered_is_power_of_two(graph: &FunctionGraph, mask: Option<u64>) {
                 .iter()
                 .any(|op| matches!(&op.kind, OpKind::BinOp { op, .. } if op == "ne"))
         })
-        .expect("ne block");
-    assert_eq!(prod.exits.len(), 1);
-    assert!(prod.exitswitch.is_none());
+        .unwrap_or_else(|| panic!("{name}: ne block"));
+    assert_eq!(prod.exits.len(), 1, "{name}");
+    assert!(prod.exitswitch.is_none(), "{name}");
 }
 
 fn lower_is_power_of_two(
@@ -35317,36 +35153,30 @@ fn lower_is_power_of_two(
     crate::test_support::lower_function(&llbc, caller).expect("lower is_power_of_two")
 }
 
+/// `usize::is_power_of_two` (`<Impl>` and `core::num::usize`) is
+/// straight-line uint ops, masking on a 32-bit host word.
 #[test]
 fn is_power_of_two_of_usize_is_straight_line_uint_ops() {
+    let cases: [(&str, &[&str]); 2] = [
+        (
+            "is_power_of_two_usize",
+            &["core", "num", "<Impl>", "is_power_of_two"],
+        ),
+        (
+            "is_power_of_two_usize_self",
+            &["core", "num", "usize", "is_power_of_two"],
+        ),
+    ];
     let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
-    let graph = lower_is_power_of_two(
-        "is_power_of_two_usize",
-        &["core", "num", "<Impl>", "is_power_of_two"],
-        usize_ty,
-    );
     let mask = if crate::layout::target_word_size() == 8 {
         None
     } else {
         Some(0xFFFF_FFFF)
     };
-    assert_lowered_is_power_of_two(&graph, mask);
-}
-
-#[test]
-fn is_power_of_two_of_usize_primitive_self_path() {
-    let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
-    let graph = lower_is_power_of_two(
-        "is_power_of_two_usize_self",
-        &["core", "num", "usize", "is_power_of_two"],
-        usize_ty,
-    );
-    let mask = if crate::layout::target_word_size() == 8 {
-        None
-    } else {
-        Some(0xFFFF_FFFF)
-    };
-    assert_lowered_is_power_of_two(&graph, mask);
+    for (name, path) in cases {
+        let graph = lower_is_power_of_two(name, path, usize_ty.clone());
+        assert_lowered_is_power_of_two(name, &graph, mask);
+    }
 }
 
 #[test]
@@ -35357,7 +35187,7 @@ fn is_power_of_two_of_u64_has_no_mask() {
         &["core", "num", "<Impl>", "is_power_of_two"],
         u64_ty,
     );
-    assert_lowered_is_power_of_two(&graph, None);
+    assert_lowered_is_power_of_two("is_power_of_two_u64", &graph, None);
 }
 
 #[test]
@@ -35368,7 +35198,7 @@ fn is_power_of_two_of_u32_masks_then_tests() {
         &["core", "num", "<Impl>", "is_power_of_two"],
         u32_ty,
     );
-    assert_lowered_is_power_of_two(&graph, Some(0xFFFF_FFFF));
+    assert_lowered_is_power_of_two("is_power_of_two_u32", &graph, Some(0xFFFF_FFFF));
 }
 
 #[test]
@@ -35379,7 +35209,7 @@ fn is_power_of_two_of_u16_masks_then_tests() {
         &["core", "num", "<Impl>", "is_power_of_two"],
         u16_ty,
     );
-    assert_lowered_is_power_of_two(&graph, Some(0xFFFF));
+    assert_lowered_is_power_of_two("is_power_of_two_u16", &graph, Some(0xFFFF));
 }
 
 #[test]
@@ -35390,43 +35220,32 @@ fn is_power_of_two_of_u8_masks_then_tests() {
         &["core", "num", "<Impl>", "is_power_of_two"],
         u8_ty,
     );
-    assert_lowered_is_power_of_two(&graph, Some(0xFF));
+    assert_lowered_is_power_of_two("is_power_of_two_u8", &graph, Some(0xFF));
 }
 
+/// `i64::is_power_of_two` and `u128::is_power_of_two` stay residual calls.
 #[test]
-fn is_power_of_two_of_i64_stays_a_call() {
-    let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
-    let graph = lower_is_power_of_two(
-        "is_power_of_two_i64",
-        &["core", "num", "<Impl>", "is_power_of_two"],
-        i64_ty,
-    );
-    let ops = graph_ops(&graph);
-    assert!(
-        call_leafs(&ops)
-            .iter()
-            .any(|leaf| leaf == "is_power_of_two"),
-        "i64::is_power_of_two must stay a call; ops={ops:?}"
-    );
-    assert!(!has_binop(&ops, "ne"), "ops={ops:?}");
-}
-
-#[test]
-fn is_power_of_two_of_u128_stays_a_call() {
-    let u128_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U128"}}});
-    let graph = lower_is_power_of_two(
-        "is_power_of_two_u128",
-        &["core", "num", "<Impl>", "is_power_of_two"],
-        u128_ty,
-    );
-    let ops = graph_ops(&graph);
-    assert!(
-        call_leafs(&ops)
-            .iter()
-            .any(|leaf| leaf == "is_power_of_two"),
-        "u128::is_power_of_two must stay a call; ops={ops:?}"
-    );
-    assert!(!has_binop(&ops, "ne"), "ops={ops:?}");
+fn is_power_of_two_of_i64_and_u128_stays_a_call() {
+    for (name, ty) in [
+        (
+            "is_power_of_two_i64",
+            serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}}),
+        ),
+        (
+            "is_power_of_two_u128",
+            serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U128"}}}),
+        ),
+    ] {
+        let graph = lower_is_power_of_two(name, &["core", "num", "<Impl>", "is_power_of_two"], ty);
+        let ops = graph_ops(&graph);
+        assert!(
+            call_leafs(&ops)
+                .iter()
+                .any(|leaf| leaf == "is_power_of_two"),
+            "{name}: is_power_of_two must stay a call; ops={ops:?}"
+        );
+        assert!(!has_binop(&ops, "ne"), "{name}: ops={ops:?}");
+    }
 }
 
 fn is_lltype_direct_ptradd(op: &SpaceOperation) -> bool {
@@ -41459,18 +41278,21 @@ fn high_level_holder_value_store_llbc() -> Llbc {
     )
 }
 
-#[test]
-fn high_level_instance_attr_store_has_no_cast_instance_to_base_ptr() {
-    let llbc = high_level_holder_value_store_llbc();
+fn check_field_store_has_no_cast_instance_to_base_ptr(
+    name: &str,
+    llbc: Llbc,
+    field: &str,
+    expect: &str,
+) {
     let program = crate::test_support::build_semantic_program_from_llbc(&llbc)
-        .expect("build semantic program for high-level Holder store");
+        .unwrap_or_else(|err| panic!("{name}: {expect}: {err}"));
     let graph = program
         .functions
         .iter()
-        .find(|f| f.name == "store_holder_value")
+        .find(|f| f.name == name)
         .unwrap_or_else(|| {
             panic!(
-                "store_holder_value in {:?}",
+                "{name} in {:?}",
                 program
                     .functions
                     .iter()
@@ -41482,13 +41304,31 @@ fn high_level_instance_attr_store_has_no_cast_instance_to_base_ptr() {
     let ops = graph_ops(graph);
     assert!(
         graph_cast_instance_to_base_ptr_results(&ops).is_empty(),
-        "high-level instance attr store must not emit cast_instance_to_base_ptr; graph={}",
+        "{name}: field store must not emit cast_instance_to_base_ptr; graph={}",
         graph.dump()
     );
     assert!(
-        field_store_value_var(&ops, "value").is_some(),
-        "the store is FieldWrite/InteriorFieldWrite value; graph={}",
+        field_store_value_var(&ops, field).is_some(),
+        "{name}: the store is FieldWrite/InteriorFieldWrite {field}; graph={}",
         graph.dump()
+    );
+}
+
+/// High-level instance attr store and integer field store omit
+/// `cast_instance_to_base_ptr`.
+#[test]
+fn field_stores_have_no_cast_instance_to_base_ptr() {
+    check_field_store_has_no_cast_instance_to_base_ptr(
+        "store_holder_value",
+        high_level_holder_value_store_llbc(),
+        "value",
+        "build semantic program for high-level Holder store",
+    );
+    check_field_store_has_no_cast_instance_to_base_ptr(
+        "store_point_y",
+        integer_field_store_llbc(),
+        "y",
+        "build semantic program for integer field store",
     );
 }
 
@@ -41525,39 +41365,6 @@ fn integer_field_store_llbc() -> Llbc {
         )],
     );
     llbc_with_types("fixture", vec![point_decl], vec![caller])
-}
-
-#[test]
-fn integer_field_store_has_no_cast_instance_to_base_ptr() {
-    let llbc = integer_field_store_llbc();
-    let program = crate::test_support::build_semantic_program_from_llbc(&llbc)
-        .expect("build semantic program for integer field store");
-    let graph = program
-        .functions
-        .iter()
-        .find(|f| f.name == "store_point_y")
-        .unwrap_or_else(|| {
-            panic!(
-                "store_point_y in {:?}",
-                program
-                    .functions
-                    .iter()
-                    .map(|f| f.name.as_str())
-                    .collect::<Vec<_>>()
-            )
-        })
-        .graph();
-    let ops = graph_ops(graph);
-    assert!(
-        graph_cast_instance_to_base_ptr_results(&ops).is_empty(),
-        "integer field store must not emit cast_instance_to_base_ptr; graph={}",
-        graph.dump()
-    );
-    assert!(
-        field_store_value_var(&ops, "y").is_some(),
-        "the store is FieldWrite/InteriorFieldWrite y; graph={}",
-        graph.dump()
-    );
 }
 
 fn is_hlstr(kind: &OpKind) -> bool {
@@ -46662,7 +46469,7 @@ fn lower_blanket_try_into(spec: BlanketTryIntoCall) -> FunctionGraph {
     lower_interior(&llbc, spec.caller)
 }
 
-fn assert_selected_try_from(graph: &FunctionGraph, module_seg: &str) {
+fn assert_selected_try_from(graph: &FunctionGraph, name: &str, module_seg: &str) {
     let paths = call_path_leaves(graph);
     assert!(
         paths.iter().any(|segs| {
@@ -46670,7 +46477,7 @@ fn assert_selected_try_from(graph: &FunctionGraph, module_seg: &str) {
                 && segs.iter().any(|seg| seg == module_seg)
                 && segs.iter().any(|seg| seg.starts_with("<impl "))
         }),
-        "blanket try_into must name the selected try_from (`ClassDesc.lookup`); \
+        "{name}: blanket try_into must name the selected try_from (`ClassDesc.lookup`); \
          ops={:?} paths={paths:?}",
         graph_ops(graph)
     );
@@ -46678,49 +46485,54 @@ fn assert_selected_try_from(graph: &FunctionGraph, module_seg: &str) {
         paths
             .iter()
             .all(|segs| segs.last().map(String::as_str) != Some("try_into")),
-        "blanket try_into must not remain residual; paths={paths:?}"
+        "{name}: blanket try_into must not remain residual; paths={paths:?}"
     );
 }
 
-fn assert_residual_try_into(graph: &FunctionGraph) {
+fn assert_residual_try_into(graph: &FunctionGraph, name: &str) {
     let paths = call_path_leaves(graph);
     assert!(
         paths
             .iter()
             .any(|segs| segs.last().map(String::as_str) == Some("try_into")),
-        "this try_into is not the blanket forward; ops={:?} paths={paths:?}",
+        "{name}: this try_into is not the blanket forward; ops={:?} paths={paths:?}",
         graph_ops(graph)
     );
     assert!(
         paths
             .iter()
             .all(|segs| segs.last().map(String::as_str) != Some("try_from")),
-        "non-blanket try_into must not retarget; paths={paths:?}"
+        "{name}: non-blanket try_into must not retarget; paths={paths:?}"
     );
 }
 
 /// `u32.try_into::<SreOpcode>()` is `SreOpcode::try_from` via the
-/// blanket `TryInto` in `core::convert`. The obligation is the
-/// production `PolyTraitRef` (`regions` + `skip_binder.Value`).
+/// blanket `TryInto` in `core::convert`. FunDecl `CallKind::Fun` uses
+/// the production `PolyTraitRef`; `CallKind::Trait` is `U::try_from(self)`.
 /// Segments are the FunDecl identity `Bookkeeper.getdesc` registers.
 #[test]
-fn blanket_try_into_fun_targets_selected_try_from() {
-    let src = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
-    let success = interior_i64();
-    let graph = lower_blanket_try_into(BlanketTryIntoCall {
-        caller: "peek_as_opcode",
-        try_from_path: &["fixture", "constants", "<Impl>", "try_from"],
-        try_into_path: &["core", "convert", "<Impl>", "try_into"],
-        src,
-        success,
-        blanket_input_is_type_var: true,
-        try_from_clause: true,
-        trait_call: false,
-        poly_obligation: true,
-        unresolved_clause: false,
-        pointer_size: None,
-    });
-    assert_selected_try_from(&graph, "constants");
+fn blanket_try_into_targets_selected_try_from() {
+    for (caller, trait_call, poly_obligation) in [
+        ("peek_as_opcode", false, true),
+        ("trait_try_into_opcode", true, false),
+    ] {
+        let src = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
+        let success = interior_i64();
+        let graph = lower_blanket_try_into(BlanketTryIntoCall {
+            caller,
+            try_from_path: &["fixture", "constants", "<Impl>", "try_from"],
+            try_into_path: &["core", "convert", "<Impl>", "try_into"],
+            src,
+            success,
+            blanket_input_is_type_var: true,
+            try_from_clause: true,
+            trait_call,
+            poly_obligation,
+            unresolved_clause: false,
+            pointer_size: None,
+        });
+        assert_selected_try_from(&graph, caller, "constants");
+    }
 }
 
 /// Equal `TryFrom` type args are still a call. Reflexive
@@ -46742,28 +46554,7 @@ fn blanket_try_into_equal_types_stays_try_from_call() {
         unresolved_clause: false,
         pointer_size: None,
     });
-    assert_selected_try_from(&graph, "constants");
-}
-
-/// `CallKind::Trait` of the same blanket is `U::try_from(self)`.
-#[test]
-fn blanket_try_into_trait_targets_selected_try_from() {
-    let src = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U32"}}});
-    let success = interior_i64();
-    let graph = lower_blanket_try_into(BlanketTryIntoCall {
-        caller: "trait_try_into_opcode",
-        try_from_path: &["fixture", "constants", "<Impl>", "try_from"],
-        try_into_path: &["core", "convert", "<Impl>", "try_into"],
-        src,
-        success,
-        blanket_input_is_type_var: true,
-        try_from_clause: true,
-        trait_call: true,
-        poly_obligation: false,
-        unresolved_clause: false,
-        pointer_size: None,
-    });
-    assert_selected_try_from(&graph, "constants");
+    assert_selected_try_from(&graph, "try_into_same_word", "constants");
 }
 
 /// `usize::try_from(u64)` reached through the blanket, on an eight-byte
@@ -46812,67 +46603,62 @@ fn blanket_try_into_u64_to_usize_lowers_ok() {
     );
 }
 
-/// A `try_into` outside `core::convert` stays residual even when it
-/// carries a `TryFrom` clause and a resolved `TryFrom` obligation.
+/// Residual `try_into`: a FunDecl outside `core::convert`, a
+/// `core::convert` impl whose where-clause is not `TryFrom`, or an
+/// unresolved `Clause` obligation (`ClassDesc.lookup`).
 #[test]
-fn fixture_try_into_with_try_from_clause_stays_try_into() {
-    let src = interior_i64();
-    let graph = lower_blanket_try_into(BlanketTryIntoCall {
-        caller: "foreign_try_into",
-        try_from_path: &["fixture", "constants", "<Impl>", "try_from"],
-        try_into_path: &["fixture", "other", "<Impl>", "try_into"],
-        src: src.clone(),
-        success: src,
-        blanket_input_is_type_var: false,
-        try_from_clause: true,
-        trait_call: false,
-        poly_obligation: true,
-        unresolved_clause: false,
-        pointer_size: None,
-    });
-    assert_residual_try_into(&graph);
-}
-
-/// `core::convert::<Impl>::try_into` whose impl trait is `TryInto` but
-/// whose where-clause is not `TryFrom` is not the blanket.
-#[test]
-fn core_convert_try_into_without_try_from_clause_stays_try_into() {
-    let src = interior_i64();
-    let graph = lower_blanket_try_into(BlanketTryIntoCall {
-        caller: "try_into_no_clause",
-        try_from_path: &["fixture", "constants", "<Impl>", "try_from"],
-        try_into_path: &["core", "convert", "<Impl>", "try_into"],
-        src: src.clone(),
-        success: src,
-        blanket_input_is_type_var: false,
-        try_from_clause: false,
-        trait_call: false,
-        poly_obligation: true,
-        unresolved_clause: false,
-        pointer_size: None,
-    });
-    assert_residual_try_into(&graph);
-}
-
-/// An unresolved `Clause` obligation keeps the blanket call. There is
-/// no selected `try_from` to name (`ClassDesc.lookup`).
-#[test]
-fn blanket_try_into_unresolved_clause_stays_try_into() {
-    let src = interior_i64();
-    let graph = lower_blanket_try_into(BlanketTryIntoCall {
-        caller: "try_into_clause",
-        try_from_path: &["fixture", "constants", "<Impl>", "try_from"],
-        try_into_path: &["core", "convert", "<Impl>", "try_into"],
-        src: src.clone(),
-        success: src,
-        blanket_input_is_type_var: true,
-        try_from_clause: true,
-        trait_call: false,
-        poly_obligation: false,
-        unresolved_clause: true,
-        pointer_size: None,
-    });
-    assert_residual_try_into(&graph);
+fn try_into_outside_blanket_stays_try_into() {
+    let cases: [(&str, &[&str], bool, bool, bool, bool); 3] = [
+        (
+            "foreign_try_into", // FunDecl outside core::convert
+            &["fixture", "other", "<Impl>", "try_into"],
+            false,
+            true,
+            true,
+            false,
+        ),
+        (
+            "try_into_no_clause", // TryInto impl without a TryFrom clause
+            &["core", "convert", "<Impl>", "try_into"],
+            false,
+            false,
+            true,
+            false,
+        ),
+        (
+            "try_into_clause", // unresolved Clause obligation
+            &["core", "convert", "<Impl>", "try_into"],
+            true,
+            true,
+            false,
+            true,
+        ),
+    ];
+    for (
+        caller,
+        try_into_path,
+        blanket_input_is_type_var,
+        try_from_clause,
+        poly_obligation,
+        unresolved_clause,
+    ) in cases
+    {
+        let src = interior_i64();
+        let graph = lower_blanket_try_into(BlanketTryIntoCall {
+            caller,
+            try_from_path: &["fixture", "constants", "<Impl>", "try_from"],
+            try_into_path,
+            src: src.clone(),
+            success: src,
+            blanket_input_is_type_var,
+            try_from_clause,
+            trait_call: false,
+            poly_obligation,
+            unresolved_clause,
+            pointer_size: None,
+        });
+        assert_residual_try_into(&graph, caller);
+    }
 }
 
 /// `i64::from(u8)` (`core::convert::num::<Impl>::from`) is
@@ -57707,7 +57493,7 @@ fn enumerate_tuple_store_traces_repeat(
     var_traces_to_repeat(graph, array, repeat_id)
 }
 
-fn assert_repeat_object_array_gc_store(graph: &crate::model::FunctionGraph) {
+fn assert_repeat_object_array_gc_store(name: &str, graph: &crate::model::FunctionGraph) {
     use crate::model::{ArrayGcKind, CallTarget, OpKind};
     let ops = graph_ops(graph);
     let leaf_of = |op: &SpaceOperation| -> Option<String> {
@@ -57732,9 +57518,13 @@ fn assert_repeat_object_array_gc_store(graph: &crate::model::FunctionGraph) {
         .iter()
         .find(|op| leaf_of(op).as_deref() == Some("__array_repeat"));
     let Some(repeat) = repeat else {
-        panic!("Repeat must be __array_repeat; ops={ops:?}");
+        panic!("{name}: Repeat must be __array_repeat; ops={ops:?}");
     };
-    let repeat_id = repeat.result.as_ref().expect("__array_repeat result").id();
+    let repeat_id = repeat
+        .result
+        .as_ref()
+        .unwrap_or_else(|| panic!("{name}: __array_repeat result"))
+        .id();
     let stores: Vec<&SpaceOperation> = ops
         .iter()
         .copied()
@@ -57759,7 +57549,7 @@ fn assert_repeat_object_array_gc_store(graph: &crate::model::FunctionGraph) {
     assert_eq!(
         stores.len() + through.len(),
         1,
-        "one GC array store or getitem StoreThroughPtr; ops={ops:?}"
+        "{name}: one GC array store or getitem StoreThroughPtr; ops={ops:?}"
     );
     if let Some(store) = stores.first() {
         let OpKind::ArrayWrite { base, .. } = &store.kind else {
@@ -57767,7 +57557,7 @@ fn assert_repeat_object_array_gc_store(graph: &crate::model::FunctionGraph) {
         };
         assert!(
             var_traces_to_repeat(graph, base.id(), repeat_id),
-            "GC array store base must be the Repeat array; base={} repeat={repeat_id}",
+            "{name}: GC array store base must be the Repeat array; base={} repeat={repeat_id}",
             base.id()
         );
         // `ListIteratorRepr` keeps the traced array; after Interior SROA the
@@ -57781,7 +57571,7 @@ fn assert_repeat_object_array_gc_store(graph: &crate::model::FunctionGraph) {
                         crate::translator::rtyper::lltypesystem::lltype::PtrTarget::Array(_)
                     )
             ),
-            "iterator items stay Ptr(GcArray); base={base:?}"
+            "{name}: iterator items stay Ptr(GcArray); base={base:?}"
         );
     }
     // `EnumerateIteratorRepr.rtype_next` yields the index as `__pos_0`
@@ -57792,12 +57582,12 @@ fn assert_repeat_object_array_gc_store(graph: &crate::model::FunctionGraph) {
             OpKind::FieldRead { field, .. }
                 if field.name == "__pos_0" && field.owner_root.as_deref() == Some("Option")
         )),
-        "Enumerate::next yields the index word"
+        "{name}: Enumerate::next yields the index word"
     );
     let leaves: Vec<String> = ops.iter().filter_map(|op| leaf_of(op)).collect();
     assert!(
         leaves.iter().any(|leaf| leaf == "next"),
-        "iterator steps with IterMut::next: {leaves:?}"
+        "{name}: iterator steps with IterMut::next: {leaves:?}"
     );
     for forbidden in [
         "index_mut",
@@ -57811,13 +57601,13 @@ fn assert_repeat_object_array_gc_store(graph: &crate::model::FunctionGraph) {
     ] {
         assert!(
             !leaves.iter().any(|leaf| leaf == forbidden),
-            "{forbidden} must not stay residual: {leaves:?}"
+            "{name}: {forbidden} must not stay residual: {leaves:?}"
         );
     }
     assert!(
         !ops.iter()
             .any(|op| matches!(op.kind, OpKind::RawStore { .. })),
-        "store must not be raw; ops={ops:?}"
+        "{name}: store must not be raw; ops={ops:?}"
     );
     let cast_of_repeat: Vec<u64> = ops
         .iter()
@@ -57829,7 +57619,7 @@ fn assert_repeat_object_array_gc_store(graph: &crate::model::FunctionGraph) {
         .collect();
     assert!(
         cast_of_repeat.is_empty(),
-        "items must not be an integer address of the array; ops={ops:?}"
+        "{name}: items must not be an integer address of the array; ops={ops:?}"
     );
     let word = crate::layout::target_word_size() as u64;
     let word_ids: Vec<u64> = ops
@@ -57846,16 +57636,17 @@ fn assert_repeat_object_array_gc_store(graph: &crate::model::FunctionGraph) {
                 if op == "add"
                     && word_ids.iter().any(|wid| lhs.id() == *wid || rhs.id() == *wid)
         )),
-        "items must not be int_add of an items address; ops={ops:?}"
+        "{name}: items must not be int_add of an items address; ops={ops:?}"
     );
 }
 
 /// `[T; N]` Repeat of an object pointer, then `&mut arr[..n].iter_mut().enumerate()`
 /// and `*slot = v`. The store is `setarrayitem_gc` on the GC array after
 /// `getitem` (`FixedSizeListRepr` / `InteriorPtrRepr` / `rewrite_op_setarrayitem`),
-/// not a raw store of an integer items address.
-#[test]
-fn repeat_object_array_index_mut_enumerate_store_writes_item_base() {
+/// not a raw store of an integer items address. One case projects the item
+/// from the `Some` payload in place; the other moves that payload into a
+/// `(usize, &mut T)` temporary first (`EnumerateIteratorRepr.rtype_next` `newtuple`).
+fn check_repeat_object_array_enumerate_store(fun_name: &str, with_tuple_temp: bool) {
     let span = fixture_span();
     let generics = mir_json::no_generics();
     let obj = serde_json::json!({"Adt": {"id": 0, "generics": {"types": []}}});
@@ -57913,10 +57704,17 @@ fn repeat_object_array_index_mut_enumerate_store_writes_item_base() {
         "kind": {"Projection": [place(14, &opt_ty), {"Field": [1, 0]}]},
         "ty": tuple_ty
     });
-    let item_field = serde_json::json!({
-        "kind": {"Projection": [tuple_field, {"Field": [null, 1]}]},
-        "ty": slot_ty
-    });
+    let item_field = if with_tuple_temp {
+        serde_json::json!({
+            "kind": {"Projection": [place(16, &tuple_ty), {"Field": [null, 1]}]},
+            "ty": slot_ty
+        })
+    } else {
+        serde_json::json!({
+            "kind": {"Projection": [tuple_field.clone(), {"Field": [null, 1]}]},
+            "ty": slot_ty
+        })
+    };
     let deref_slot = serde_json::json!({
         "kind": {"Projection": [place(15, &slot_ty), "Deref"]},
         "ty": objptr
@@ -57934,26 +57732,43 @@ fn repeat_object_array_index_mut_enumerate_store_writes_item_base() {
             "body": body,
         })
     };
+    let mut locals = vec![
+        local(0, Some("ret"), &unit),
+        local(1, Some("value"), &objptr),
+        local(2, Some("end"), &usize_ty),
+        local(3, Some("items"), &array_ty),
+        local(4, Some("items_mut"), &array_mut),
+        local(5, Some("window"), &range_ty),
+        local(6, Some("sub"), &slice_ty),
+        local(7, Some("sub_mut"), &slice_ty),
+        local(8, Some("iter"), &iter_ty),
+        local(9, Some("enumerated"), &enum_ty),
+        local(10, Some("into"), &enum_ty),
+        local(11, Some("carrier"), &enum_ty),
+        local(12, Some("carrier_mut"), &enum_mut),
+        local(13, Some("carrier_re"), &enum_mut),
+        local(14, Some("next"), &opt_ty),
+        local(15, Some("slot"), &slot_ty),
+    ];
+    let mut store_stmts = Vec::new();
+    if with_tuple_temp {
+        locals.push(local(16, Some("payload"), &tuple_ty));
+        store_stmts.push(serde_json::json!({"span": span, "kind": {"Assign": [
+            place(16, &tuple_ty),
+            {"Use": [{"Read": tuple_field}, "No"]}
+        ]}}));
+    }
+    store_stmts.push(serde_json::json!({"span": span, "kind": {"Assign": [
+        place(15, &slot_ty),
+        {"Use": [{"Read": item_field}, "No"]}
+    ]}}));
+    store_stmts.push(serde_json::json!({"span": span, "kind": {"Assign": [
+        deref_slot,
+        {"Use": [{"Read": place(1, &objptr)}, "No"]}
+    ]}}));
     let body = serde_json::json!({"Unstructured": {
         "span": span,
-        "locals": {"arg_count": 2, "locals": [
-            local(0, Some("ret"), &unit),
-            local(1, Some("value"), &objptr),
-            local(2, Some("end"), &usize_ty),
-            local(3, Some("items"), &array_ty),
-            local(4, Some("items_mut"), &array_mut),
-            local(5, Some("window"), &range_ty),
-            local(6, Some("sub"), &slice_ty),
-            local(7, Some("sub_mut"), &slice_ty),
-            local(8, Some("iter"), &iter_ty),
-            local(9, Some("enumerated"), &enum_ty),
-            local(10, Some("into"), &enum_ty),
-            local(11, Some("carrier"), &enum_ty),
-            local(12, Some("carrier_mut"), &enum_mut),
-            local(13, Some("carrier_re"), &enum_mut),
-            local(14, Some("next"), &opt_ty),
-            local(15, Some("slot"), &slot_ty)
-        ]},
+        "locals": {"arg_count": 2, "locals": locals},
         "body": [
             call(1, vec![
                 serde_json::json!({"Read": place(4, &array_mut)}),
@@ -58022,16 +57837,7 @@ fn repeat_object_array_index_mut_enumerate_store_writes_item_base() {
                     }}
                 ]}})
             ]),
-            {"statements": [
-                {"span": span, "kind": {"Assign": [
-                    place(15, &slot_ty),
-                    {"Use": [{"Read": item_field}, "No"]}
-                ]}},
-                {"span": span, "kind": {"Assign": [
-                    deref_slot,
-                    {"Use": [{"Read": place(1, &objptr)}, "No"]}
-                ]}}
-            ], "terminator": {"span": span, "kind": {"Goto": {"target": 6}}}},
+            {"statements": store_stmts, "terminator": {"span": span, "kind": {"Goto": {"target": 6}}}},
             {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "Return"}},
             {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "UnwindResume"}}
         ]
@@ -58052,7 +57858,7 @@ fn repeat_object_array_index_mut_enumerate_store_writes_item_base() {
                 struct_decl(4, ident_path(&["core", "ops", "range", "RangeTo"]), range_fields, false)
             ],
             "fun_decls": [
-                fun(0, &["fixture", "repeat_store"], vec![objptr.clone(), usize_ty.clone()], unit.clone(), body),
+                fun(0, &["fixture", fun_name], vec![objptr.clone(), usize_ty.clone()], unit.clone(), body),
                 fun(1, &["core", "array", "<Impl>", "index_mut"], vec![array_mut.clone(), range_ty.clone()], slice_ty.clone(), serde_json::json!("Opaque")),
                 fun(2, &["core", "slice", "<Impl>", "iter_mut"], vec![slice_ty.clone()], iter_ty.clone(), serde_json::json!("Opaque")),
                 fun(3, &["core", "iter", "traits", "iterator", "Iterator", "enumerate"], vec![iter_ty.clone()], enum_ty.clone(), serde_json::json!("Opaque")),
@@ -58061,231 +57867,22 @@ fn repeat_object_array_index_mut_enumerate_store_writes_item_base() {
             ],
         }),
     );
-    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
-    let graph = crate::test_support::lower_function(&llbc, "repeat_store")
-        .unwrap_or_else(|err| panic!("lower repeat_store: {err}"));
-    assert_repeat_object_array_gc_store(&graph);
+    let llbc = Llbc::from_slice(file.to_string().as_bytes())
+        .unwrap_or_else(|err| panic!("{fun_name}: fixture Llbc parses: {err}"));
+    let graph = crate::test_support::lower_function(&llbc, fun_name)
+        .unwrap_or_else(|err| panic!("lower {fun_name}: {err}"));
+    assert_repeat_object_array_gc_store(fun_name, &graph);
 }
 
-/// Same Repeat enumerate store, with the `Some` payload moved into a
-/// `(usize, &mut T)` temporary before the item is projected
-/// (`EnumerateIteratorRepr.rtype_next` `newtuple`).
 #[test]
-fn repeat_object_array_enumerate_tuple_temp_store_writes_gc_array() {
-    let span = fixture_span();
-    let generics = mir_json::no_generics();
-    let obj = serde_json::json!({"Adt": {"id": 0, "generics": {"types": []}}});
-    let objptr = serde_json::json!({"RawPtr": [obj, "Mut"]});
-    let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
-    let array_len = serde_json::json!([
-        {"Integer": {"Unsigned": ["Usize", "2"]}},
-        {"Scalar": {"Integer": {"Unsigned": "Usize"}}}
-    ]);
-    let array_ty = serde_json::json!({"Array": [objptr.clone(), array_len, null]});
-    let array_mut = serde_json::json!({"Ref": ["'_", array_ty, "Mut"]});
-    let slice_ty = serde_json::json!({
-        "Ref": ["'_", {"Slice": [objptr.clone(), null]}, "Mut"]
-    });
-    let iter_ty = serde_json::json!({
-        "Adt": {"id": 1, "generics": {"types": [objptr.clone()]}}
-    });
-    let enum_ty = serde_json::json!({
-        "Adt": {"id": 2, "generics": {"types": [iter_ty.clone()]}}
-    });
-    let enum_mut = serde_json::json!({"Ref": ["'_", enum_ty, "Mut"]});
-    let range_ty = serde_json::json!({
-        "Adt": {"id": 4, "generics": {"types": [usize_ty.clone()]}}
-    });
-    let slot_ty = serde_json::json!({"Ref": ["'_", objptr.clone(), "Mut"]});
-    let tuple_ty = serde_json::json!({
-        "Adt": {
-            "builtin": "Tuple",
-            "generics": {
-                "regions": [],
-                "types": [usize_ty.clone(), slot_ty.clone()],
-                "const_generics": [],
-                "trait_refs": []
-            }
-        }
-    });
-    let opt_ty = serde_json::json!({
-        "Adt": {"id": 3, "generics": {"types": [tuple_ty.clone()]}}
-    });
-    let unit = serde_json::json!({"Tuple": []});
-    let call = |fun: u64,
-                args: Vec<serde_json::Value>,
-                dest: serde_json::Value,
-                target: u64,
-                statements: Vec<serde_json::Value>| {
-        serde_json::json!({
-            "statements": statements,
-            "terminator": {
-                "span": span,
-                "kind": mir_json::call(mir_json::fun(&fun, &generics), &args, &dest, &target, 7),
-            },
-        })
-    };
-    let payload_field = serde_json::json!({
-        "kind": {"Projection": [place(14, &opt_ty), {"Field": [1, 0]}]},
-        "ty": tuple_ty
-    });
-    let item_field = serde_json::json!({
-        "kind": {"Projection": [place(16, &tuple_ty), {"Field": [null, 1]}]},
-        "ty": slot_ty
-    });
-    let deref_slot = serde_json::json!({
-        "kind": {"Projection": [place(15, &slot_ty), "Deref"]},
-        "ty": objptr
-    });
-    let meta = |path: &[&str]| fixture_item_meta(ident_path(path));
-    let fun = |id: u64,
-               path: &[&str],
-               inputs: Vec<serde_json::Value>,
-               output: serde_json::Value,
-               body: serde_json::Value| {
-        serde_json::json!({
-            "def_id": id,
-            "item_meta": meta(path),
-            "signature": mir_json::signature(&inputs, &output),
-            "body": body,
-        })
-    };
-    let body = serde_json::json!({"Unstructured": {
-        "span": span,
-        "locals": {"arg_count": 2, "locals": [
-            local(0, Some("ret"), &unit),
-            local(1, Some("value"), &objptr),
-            local(2, Some("end"), &usize_ty),
-            local(3, Some("items"), &array_ty),
-            local(4, Some("items_mut"), &array_mut),
-            local(5, Some("window"), &range_ty),
-            local(6, Some("sub"), &slice_ty),
-            local(7, Some("sub_mut"), &slice_ty),
-            local(8, Some("iter"), &iter_ty),
-            local(9, Some("enumerated"), &enum_ty),
-            local(10, Some("into"), &enum_ty),
-            local(11, Some("carrier"), &enum_ty),
-            local(12, Some("carrier_mut"), &enum_mut),
-            local(13, Some("carrier_re"), &enum_mut),
-            local(14, Some("next"), &opt_ty),
-            local(15, Some("slot"), &slot_ty),
-            local(16, Some("payload"), &tuple_ty)
-        ]},
-        "body": [
-            call(1, vec![
-                serde_json::json!({"Read": place(4, &array_mut)}),
-                serde_json::json!({"Read": place(5, &range_ty)})
-            ], place(6, &slice_ty), 1, vec![
-                serde_json::json!({"span": span, "kind": {"Assign": [
-                    place(0, &unit),
-                    {"Aggregate": ["Tuple", []]}
-                ]}}),
-                serde_json::json!({"span": span, "kind": {"Assign": [
-                    place(3, &array_ty),
-                    {"Repeat": {
-                        "operand": {"Read": place(1, &objptr)},
-                        "count": null,
-                        "elem_is_copy": true,
-                        "elem_is_sized": null
-                    }}
-                ]}}),
-                serde_json::json!({"span": span, "kind": {"Assign": [
-                    place(4, &array_mut),
-                    {"Ref": {
-                        "place": place(3, &array_ty),
-                        "kind": "Mut",
-                        "ptr_metadata": null
-                    }}
-                ]}}),
-                serde_json::json!({"span": span, "kind": {"Assign": [
-                    place(5, &range_ty),
-                    {"Aggregate": [
-                        {"Adt": [4, null, null]},
-                        [{"Read": place(2, &usize_ty)}]
-                    ]}
-                ]}})
-            ]),
-            call(2, vec![serde_json::json!({"Read": place(7, &slice_ty)})], place(8, &iter_ty), 2, vec![
-                serde_json::json!({"span": span, "kind": {"Assign": [
-                    place(7, &slice_ty),
-                    {"Ref": {
-                        "place": deref_of(6, &slice_ty),
-                        "kind": "TwoPhaseMut",
-                        "ptr_metadata": null
-                    }}
-                ]}})
-            ]),
-            call(3, vec![serde_json::json!({"Read": place(8, &iter_ty)})], place(9, &enum_ty), 3, vec![]),
-            call(4, vec![serde_json::json!({"Read": place(9, &enum_ty)})], place(10, &enum_ty), 4, vec![]),
-            call(5, vec![serde_json::json!({"Read": place(13, &enum_mut)})], place(14, &opt_ty), 5, vec![
-                serde_json::json!({"span": span, "kind": {"Assign": [
-                    place(11, &enum_ty),
-                    {"Use": [{"Read": place(10, &enum_ty)}, "No"]}
-                ]}}),
-                serde_json::json!({"span": span, "kind": {"Assign": [
-                    place(12, &enum_mut),
-                    {"Ref": {
-                        "place": place(11, &enum_ty),
-                        "kind": "Mut",
-                        "ptr_metadata": null
-                    }}
-                ]}}),
-                serde_json::json!({"span": span, "kind": {"Assign": [
-                    place(13, &enum_mut),
-                    {"Ref": {
-                        "place": deref_of(12, &enum_mut),
-                        "kind": "TwoPhaseMut",
-                        "ptr_metadata": null
-                    }}
-                ]}})
-            ]),
-            {"statements": [
-                {"span": span, "kind": {"Assign": [
-                    place(16, &tuple_ty),
-                    {"Use": [{"Read": payload_field}, "No"]}
-                ]}},
-                {"span": span, "kind": {"Assign": [
-                    place(15, &slot_ty),
-                    {"Use": [{"Read": item_field}, "No"]}
-                ]}},
-                {"span": span, "kind": {"Assign": [
-                    deref_slot,
-                    {"Use": [{"Read": place(1, &objptr)}, "No"]}
-                ]}}
-            ], "terminator": {"span": span, "kind": {"Goto": {"target": 6}}}},
-            {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "Return"}},
-            {"statements": [], "kind": "Regular", "terminator": {"span": span, "kind": "UnwindResume"}}
-        ]
-    }});
-    let range_fields = serde_json::json!([{
-        "name": "end",
-        "ty": usize_ty.clone(),
-        "attr_info": null
-    }]);
-    let file = mir_json::krate(
-        "fixture",
-        serde_json::json!({
-            "type_decls": [
-                {"def_id": 0, "item_meta": meta(&["PyObject"]), "kind": {"Struct": []}},
-                {"def_id": 1, "item_meta": meta(&["core", "slice", "iter", "IterMut"]), "kind": {"Struct": []}},
-                {"def_id": 2, "item_meta": meta(&["core", "iter", "adapters", "enumerate", "Enumerate"]), "kind": {"Struct": []}},
-                {"def_id": 3, "item_meta": meta(&["core", "option", "Option"]), "kind": {"Enum": []}},
-                struct_decl(4, ident_path(&["core", "ops", "range", "RangeTo"]), range_fields, false)
-            ],
-            "fun_decls": [
-                fun(0, &["fixture", "repeat_tuple_temp"], vec![objptr.clone(), usize_ty.clone()], unit.clone(), body),
-                fun(1, &["core", "array", "<Impl>", "index_mut"], vec![array_mut.clone(), range_ty.clone()], slice_ty.clone(), serde_json::json!("Opaque")),
-                fun(2, &["core", "slice", "<Impl>", "iter_mut"], vec![slice_ty.clone()], iter_ty.clone(), serde_json::json!("Opaque")),
-                fun(3, &["core", "iter", "traits", "iterator", "Iterator", "enumerate"], vec![iter_ty.clone()], enum_ty.clone(), serde_json::json!("Opaque")),
-                fun(4, &["core", "iter", "traits", "collect", "<Impl>", "into_iter"], vec![enum_ty.clone()], enum_ty.clone(), serde_json::json!("Opaque")),
-                fun(5, &["core", "iter", "adapters", "enumerate", "Enumerate", "next"], vec![enum_mut.clone()], opt_ty.clone(), serde_json::json!("Opaque"))
-            ],
-        }),
-    );
-    let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
-    let graph = crate::test_support::lower_function(&llbc, "repeat_tuple_temp")
-        .unwrap_or_else(|err| panic!("lower repeat_tuple_temp: {err}"));
-    assert_repeat_object_array_gc_store(&graph);
+fn repeat_object_array_enumerate_store_writes_gc_array() {
+    for (fun_name, with_tuple_temp) in [
+        ("repeat_store", false),
+        // Some payload moved into a `(usize, &mut T)` temporary before the item is projected.
+        ("repeat_tuple_temp", true),
+    ] {
+        check_repeat_object_array_enumerate_store(fun_name, with_tuple_temp);
+    }
 }
 
 fn var_traces_to_const_uint(graph: &crate::model::FunctionGraph, start: u64, value: u64) -> bool {
@@ -62138,131 +61735,111 @@ fn owned_ctor_push_str_as_bytes_lowers_to_stringbuilder() {
     assert_builder_identity_lowering(&graph, "ctor_push_as_bytes");
 }
 
-/// `String::new(); s.push_str(x); g(s.as_bytes())` with `g(&[u8])`.
-/// `ll_build` (`AbstractStringBuilderRepr.rtype_method_build`) makes
-/// the receiver a `Ptr(STR)`, so the window dest is a W1 STR view of
-/// the built string rather than a residual `as_bytes` of the builder.
+/// `String::new(); s.push_str(x); g(s.as_bytes())` / `g(s.as_ref())` with `g(&[u8])`.
+/// `<String as AsRef<[u8]>>::as_ref` is `as_bytes`, so `ll_build`
+/// (`AbstractStringBuilderRepr.rtype_method_build`) makes the receiver a
+/// `Ptr(STR)` and the window dest is a W1 STR view of the built string
+/// rather than a residual `as_bytes`/`as_ref` of the builder.
 #[test]
-fn builder_as_bytes_into_window_param_builds_the_str() {
+fn builder_bytes_into_window_param_builds_the_str() {
     let string = string_adt();
     let word = word_ty();
     let unit = unit_ty();
     let borrow = ref_string("Mut");
     let shared = ref_string("Shared");
     let window = window_shared_slice();
-    let graph = lower_owned_concat(
-        "builder_as_bytes_window_param",
-        vec![string_decl()],
-        vec![
-            subject_decl(
-                "builder_as_bytes_window_param",
-                1,
-                vec![word.clone()],
-                unit.clone(),
-                vec![
-                    local_of(0, &unit),
-                    local_of(1, &word),
-                    local_of(2, &string),
-                    local_of(3, &borrow),
-                    local_of(4, &unit),
-                    local_of(5, &shared),
-                    local_of(6, &window),
-                ],
-                vec![
-                    bb(vec![], call_term(1, vec![], place_of(2, &string), 1, 5)),
-                    bb(
-                        vec![assign_stmt(
-                            place_of(3, &borrow),
-                            ref_rvalue(place_of(2, &string), "Mut"),
-                        )],
-                        call_term(
-                            2,
-                            vec![move_op(place_of(3, &borrow)), copy_op(place_of(1, &word))],
-                            place_of(4, &unit),
-                            2,
-                            5,
-                        ),
-                    ),
-                    bb(
-                        vec![assign_stmt(
-                            place_of(5, &shared),
-                            ref_rvalue(place_of(2, &string), "Shared"),
-                        )],
-                        call_term(
-                            3,
-                            vec![move_op(place_of(5, &shared))],
-                            place_of(6, &window),
-                            3,
-                            5,
-                        ),
-                    ),
-                    bb(
-                        vec![],
-                        call_term(
-                            4,
-                            vec![move_op(place_of(6, &window))],
-                            place_of(0, &unit),
-                            4,
-                            5,
-                        ),
-                    ),
-                    bb(vec![], json!("Return")),
-                    bb(vec![], json!("UnwindResume")),
-                ],
-            ),
-            string_new_decl(),
-            string_push_str_decl(),
+    for (name, bytes_decl, residual) in [
+        (
+            "builder_as_bytes_window_param",
             string_as_bytes_decl(),
-            opaque_decl(4, &["fixture", "g"], vec![window.clone()], unit),
-        ],
-    );
-    assert!(
-        has_path_leaf(&graph, crate::runtime_names::shims::STRINGBUILDER_BUILD),
-        "as_bytes of a builder into a window param must ll_build: {graph:#?}"
-    );
-    assert!(
-        !has_path_leaf(&graph, "as_bytes"),
-        "as_bytes must not stay residual: {graph:#?}"
-    );
-    let new_ids: std::collections::HashSet<u64> = graph
-        .blocks
-        .iter()
-        .flat_map(|block| &block.operations)
-        .filter_map(|op| match &op.kind {
-            OpKind::Call {
-                target: CallTarget::FunctionPath { segments, .. },
-                ..
-            } if segments.last().map(String::as_str)
-                == Some(crate::runtime_names::shims::STRINGBUILDER_NEW) =>
-            {
-                op.result.as_ref().map(|v| v.id())
-            }
-            _ => None,
-        })
-        .collect();
-    let fed_by_new = graph
-        .blocks
-        .iter()
-        .flat_map(|block| &block.operations)
-        .any(|op| match &op.kind {
-            OpKind::Call {
-                target: CallTarget::FunctionPath { segments, .. },
-                args,
-                ..
-            } => {
-                let leaf = segments.last().map(String::as_str);
-                let watches_g = leaf == Some("g");
-                let watches_window = leaf
-                    == Some(crate::runtime_names::shims::GET_RAW_ADDRESS_OF_STRING)
-                    || leaf == Some("__strlen");
-                (watches_g || watches_window) && args.iter().any(|arg| new_ids.contains(&arg.id()))
-            }
-            _ => false,
-        });
-    assert!(
-        !fed_by_new,
-        "g (or the window conversion feeding it) must not take the StringBuilder: {graph:#?}"
-    );
+            "as_bytes",
+        ),
+        (
+            "builder_as_ref_window_param",
+            string_as_ref_bytes_decl(),
+            "as_ref",
+        ),
+    ] {
+        let graph = lower_owned_concat(
+            name,
+            vec![string_decl()],
+            vec![
+                subject_decl(
+                    name,
+                    1,
+                    vec![word.clone()],
+                    unit.clone(),
+                    vec![
+                        local_of(0, &unit),
+                        local_of(1, &word),
+                        local_of(2, &string),
+                        local_of(3, &borrow),
+                        local_of(4, &unit),
+                        local_of(5, &shared),
+                        local_of(6, &window),
+                    ],
+                    vec![
+                        bb(vec![], call_term(1, vec![], place_of(2, &string), 1, 5)),
+                        bb(
+                            vec![assign_stmt(
+                                place_of(3, &borrow),
+                                ref_rvalue(place_of(2, &string), "Mut"),
+                            )],
+                            call_term(
+                                2,
+                                vec![move_op(place_of(3, &borrow)), copy_op(place_of(1, &word))],
+                                place_of(4, &unit),
+                                2,
+                                5,
+                            ),
+                        ),
+                        bb(
+                            vec![assign_stmt(
+                                place_of(5, &shared),
+                                ref_rvalue(place_of(2, &string), "Shared"),
+                            )],
+                            call_term(
+                                3,
+                                vec![move_op(place_of(5, &shared))],
+                                place_of(6, &window),
+                                3,
+                                5,
+                            ),
+                        ),
+                        bb(
+                            vec![],
+                            call_term(
+                                4,
+                                vec![move_op(place_of(6, &window))],
+                                place_of(0, &unit),
+                                4,
+                                5,
+                            ),
+                        ),
+                        bb(vec![], json!("Return")),
+                        bb(vec![], json!("UnwindResume")),
+                    ],
+                ),
+                string_new_decl(),
+                string_push_str_decl(),
+                bytes_decl,
+                opaque_decl(4, &["fixture", "g"], vec![window.clone()], unit.clone()),
+            ],
+        );
+        assert!(
+            has_path_leaf(&graph, crate::runtime_names::shims::STRINGBUILDER_BUILD),
+            "{name}: {residual} of a builder into a window param must ll_build: {graph:#?}"
+        );
+        assert!(
+            !has_path_leaf(&graph, residual),
+            "{name}: {residual} must not stay residual: {graph:#?}"
+        );
+        let new_ids = stringbuilder_new_ids(&graph);
+        assert!(
+            !g_or_str_window_fed_by(&graph, &new_ids),
+            "{name}: g (or the window conversion feeding it) must not take the StringBuilder: {graph:#?}"
+        );
+    }
 }
 
 fn format_call_result_ids(graph: &FunctionGraph) -> std::collections::HashSet<u64> {
@@ -62718,134 +62295,6 @@ fn shadowed_builder_wtf8buf_as_bytes_builds_the_str() {
         as_bytes_decl(),
     );
     assert_shadowed_builder_as_bytes_builds_the_str(&graph, "shadowed_builder_wtf8buf_as_bytes");
-}
-
-/// `String::new(); s.push_str(x); g(s.as_ref())` with `g(&[u8])`.
-/// `<String as AsRef<[u8]>>::as_ref` is `as_bytes`, so `ll_build`
-/// (`AbstractStringBuilderRepr.rtype_method_build`) makes the receiver
-/// a `Ptr(STR)` and the window dest is a W1 STR view of the built
-/// string rather than a residual `as_ref` of the builder.
-#[test]
-fn builder_as_ref_bytes_into_window_param_builds_the_str() {
-    let string = string_adt();
-    let word = word_ty();
-    let unit = unit_ty();
-    let borrow = ref_string("Mut");
-    let shared = ref_string("Shared");
-    let window = window_shared_slice();
-    let graph = lower_owned_concat(
-        "builder_as_ref_window_param",
-        vec![string_decl()],
-        vec![
-            subject_decl(
-                "builder_as_ref_window_param",
-                1,
-                vec![word.clone()],
-                unit.clone(),
-                vec![
-                    local_of(0, &unit),
-                    local_of(1, &word),
-                    local_of(2, &string),
-                    local_of(3, &borrow),
-                    local_of(4, &unit),
-                    local_of(5, &shared),
-                    local_of(6, &window),
-                ],
-                vec![
-                    bb(vec![], call_term(1, vec![], place_of(2, &string), 1, 5)),
-                    bb(
-                        vec![assign_stmt(
-                            place_of(3, &borrow),
-                            ref_rvalue(place_of(2, &string), "Mut"),
-                        )],
-                        call_term(
-                            2,
-                            vec![move_op(place_of(3, &borrow)), copy_op(place_of(1, &word))],
-                            place_of(4, &unit),
-                            2,
-                            5,
-                        ),
-                    ),
-                    bb(
-                        vec![assign_stmt(
-                            place_of(5, &shared),
-                            ref_rvalue(place_of(2, &string), "Shared"),
-                        )],
-                        call_term(
-                            3,
-                            vec![move_op(place_of(5, &shared))],
-                            place_of(6, &window),
-                            3,
-                            5,
-                        ),
-                    ),
-                    bb(
-                        vec![],
-                        call_term(
-                            4,
-                            vec![move_op(place_of(6, &window))],
-                            place_of(0, &unit),
-                            4,
-                            5,
-                        ),
-                    ),
-                    bb(vec![], json!("Return")),
-                    bb(vec![], json!("UnwindResume")),
-                ],
-            ),
-            string_new_decl(),
-            string_push_str_decl(),
-            string_as_ref_bytes_decl(),
-            opaque_decl(4, &["fixture", "g"], vec![window.clone()], unit),
-        ],
-    );
-    assert!(
-        has_path_leaf(&graph, crate::runtime_names::shims::STRINGBUILDER_BUILD),
-        "as_ref of a builder into a window param must ll_build: {graph:#?}"
-    );
-    assert!(
-        !has_path_leaf(&graph, "as_ref"),
-        "as_ref must not stay residual: {graph:#?}"
-    );
-    let new_ids: std::collections::HashSet<u64> = graph
-        .blocks
-        .iter()
-        .flat_map(|block| &block.operations)
-        .filter_map(|op| match &op.kind {
-            OpKind::Call {
-                target: CallTarget::FunctionPath { segments, .. },
-                ..
-            } if segments.last().map(String::as_str)
-                == Some(crate::runtime_names::shims::STRINGBUILDER_NEW) =>
-            {
-                op.result.as_ref().map(|v| v.id())
-            }
-            _ => None,
-        })
-        .collect();
-    let fed_by_new = graph
-        .blocks
-        .iter()
-        .flat_map(|block| &block.operations)
-        .any(|op| match &op.kind {
-            OpKind::Call {
-                target: CallTarget::FunctionPath { segments, .. },
-                args,
-                ..
-            } => {
-                let leaf = segments.last().map(String::as_str);
-                let watches_g = leaf == Some("g");
-                let watches_window = leaf
-                    == Some(crate::runtime_names::shims::GET_RAW_ADDRESS_OF_STRING)
-                    || leaf == Some("__strlen");
-                (watches_g || watches_window) && args.iter().any(|arg| new_ids.contains(&arg.id()))
-            }
-            _ => false,
-        });
-    assert!(
-        !fed_by_new,
-        "g (or the window conversion feeding it) must not take the StringBuilder: {graph:#?}"
-    );
 }
 
 /// `Wtf8Buf::new(); buf.push_str(s); Deref::deref(&buf).as_bytes()` —
@@ -65025,90 +64474,51 @@ fn const_byte_str_constant_index_call_arg_is_not_strconst() {
     );
 }
 
-/// PyPy's `bytesobject.py::string_escape_encode` is an ordinary
-/// StringBuilder loop.  The interpreter now carries that loop directly,
-/// so the frozen production LLBC must lower without the former external
-/// `rustpython_literal::escape::AsciiEscape` iterator.
+/// `bytesobject.py::string_escape_encode` and
+/// `unicodeobject.py::_repr_function` (`rutf8.make_utf8_escape_function`)
+/// are ordinary StringBuilder loops. Production LLBC must lower without
+/// an external escape iterator or a named HEX accessor.
 #[test]
-fn bytes_repr_lifts_without_external_ascii_escape() {
+fn repr_lifts_without_external_escape() {
     use crate::model::{CallTarget, OpKind};
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../target/llbc/pyre-interpreter.ullbc"
     );
     let llbc = crate::test_support::load_ullbc(path);
-    let graph = crate::test_support::lower_function(llbc, "bytes_repr_string")
-        .expect("lower bytes_repr_string");
-    assert!(
+    for (name, escape) in [
+        ("bytes_repr_string", "AsciiEscape"),
+        ("format_wtf8_repr", "UnicodeEscape"),
+    ] {
+        let graph = crate::test_support::lower_function(llbc, name)
+            .unwrap_or_else(|err| panic!("{name}: lower {name}: {err}"));
+        assert!(
             !graph.blocks.iter().flat_map(|b| &b.operations).any(|op| {
                 matches!(&op.kind, OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, .. }
-                    if segments.iter().any(|segment| segment == "AsciiEscape"))
+                    if segments.iter().any(|segment| segment == escape))
             }),
-            "external AsciiEscape must not survive the PyPy loop port"
+            "{name}: external {escape} must not survive the loop port"
         );
-    assert!(
+        assert!(
             !graph.blocks.iter().flat_map(|b| &b.operations).any(|op| {
                 matches!(&op.kind, OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, .. }
                     if segments.last().is_some_and(|segment| segment == "HEX"))
             }),
-            "the borrowed HEX table must be a prebuilt constant, not an accessor call"
+            "{name}: the borrowed HEX table must be a prebuilt constant, not an accessor call"
         );
-    for marker in [
-        "__majit_stringbuilder_new",
-        "__majit_stringbuilder_append",
-        "__majit_stringbuilder_build",
-    ] {
-        assert!(
+        for marker in [
+            "__majit_stringbuilder_new",
+            "__majit_stringbuilder_append",
+            "__majit_stringbuilder_build",
+        ] {
+            assert!(
                 graph.blocks.iter().flat_map(|b| &b.operations).any(|op| {
                     matches!(&op.kind, OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, .. }
                         if segments == &[marker])
                 }),
-                "missing builder marker {marker}"
+                "{name}: missing builder marker {marker}"
             );
-    }
-}
-
-/// PyPy's `unicodeobject.py::_repr_function` is the ordinary
-/// `rutf8.make_utf8_escape_function(pass_printable=True, quotes=True)`
-/// StringBuilder loop.  The production graph must retain that loop and
-/// its prebuilt lowercase-hex table without the former RustPython escape
-/// iterator or a named-const accessor.
-#[test]
-fn unicode_repr_lifts_without_external_unicode_escape() {
-    use crate::model::{CallTarget, OpKind};
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../target/llbc/pyre-interpreter.ullbc"
-    );
-    let llbc = crate::test_support::load_ullbc(path);
-    let graph = crate::test_support::lower_function(llbc, "format_wtf8_repr")
-        .expect("lower format_wtf8_repr");
-    assert!(
-            !graph.blocks.iter().flat_map(|b| &b.operations).any(|op| {
-                matches!(&op.kind, OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, .. }
-                    if segments.iter().any(|segment| segment == "UnicodeEscape"))
-            }),
-            "external UnicodeEscape must not survive the PyPy loop port"
-        );
-    assert!(
-            !graph.blocks.iter().flat_map(|b| &b.operations).any(|op| {
-                matches!(&op.kind, OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, .. }
-                    if segments.last().is_some_and(|segment| segment == "HEX"))
-            }),
-            "the borrowed HEX table must be a prebuilt constant, not an accessor call"
-        );
-    for marker in [
-        "__majit_stringbuilder_new",
-        "__majit_stringbuilder_append",
-        "__majit_stringbuilder_build",
-    ] {
-        assert!(
-                graph.blocks.iter().flat_map(|b| &b.operations).any(|op| {
-                    matches!(&op.kind, OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, .. }
-                        if segments == &[marker])
-                }),
-                "missing builder marker {marker}"
-            );
+        }
     }
 }
 
@@ -65169,29 +64579,50 @@ fn str_traced_codepoint_bound_some_ctors_keep_i64_instantiation() {
     }
 }
 
+/// `?` Continue `__pos_0` owners stay the instantiated payload
+/// (`Option<i64>` / `Option<usize>`); Break's `Option<Never>` residual is
+/// `lltype.Void`.
 #[test]
-fn str_idx_params_unrooted_pos0_owners_are_option_i64() {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../target/llbc/pyre-interpreter.ullbc"
-    );
-    let llbc = crate::test_support::load_ullbc(path);
-    let graph = crate::test_support::lower_function(llbc, "str_idx_params_unrooted")
-        .expect("lower str_idx_params_unrooted");
-    let (continues, breaks) = control_flow_pos0_owners(&graph);
-    assert_eq!(
-        continues.len(),
-        2,
-        "two Option<i64> `?` Continue payloads; was Option<i64>::Some.__pos_0 while the rewrite inlined the diamond, got {continues:?}"
-    );
-    assert!(
-        continues.iter().all(|o| o.contains("i64")),
-        "Continue payload stays i64, got {continues:?}"
-    );
-    assert!(
-        breaks.is_empty(),
-        "Break's Option<Never> residual is lltype.Void so there is no Break.__pos_0 FieldRead, got {breaks:?}"
-    );
+fn question_mark_continue_pos0_owners_are_instantiated() {
+    let cases: [(&str, &str, usize, &str); 2] = [
+        (
+            "str_idx_params_unrooted",
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../target/llbc/pyre-interpreter.ullbc"
+            ),
+            2,
+            "i64",
+        ),
+        (
+            "w_dict_lookup_or_null_int_strategy", // `w_dict_index_of_int_locked(obj, key)?`
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../target/llbc/pyre-object.ullbc"
+            ),
+            1,
+            "usize",
+        ),
+    ];
+    for (name, path, expected_len, payload) in cases {
+        let llbc = crate::test_support::load_ullbc(path);
+        let graph = crate::test_support::lower_function(llbc, name)
+            .unwrap_or_else(|err| panic!("{name}: lower {name}: {err}"));
+        let (continues, breaks) = control_flow_pos0_owners(&graph);
+        assert_eq!(
+            continues.len(),
+            expected_len,
+            "{name}: {expected_len} Option<{payload}> `?` Continue payloads; was Option<{payload}>::Some.__pos_0 while the rewrite inlined the diamond, got {continues:?}"
+        );
+        assert!(
+            continues.iter().all(|o| o.contains(payload)),
+            "{name}: Continue payload stays {payload}, got {continues:?}"
+        );
+        assert!(
+            breaks.is_empty(),
+            "{name}: Break's Option<Never> residual is lltype.Void so there is no Break.__pos_0 FieldRead, got {breaks:?}"
+        );
+    }
 }
 
 #[test]
@@ -65225,35 +64656,6 @@ fn iobase_read_dict_does_not_getattr_template_option_some() {
     assert!(
         !template_pos0,
         "iobase_read_dict must not read template Option::Some.__pos_0"
-    );
-}
-
-#[test]
-fn match_on_call_returned_option_usize_reads_instantiated_some_pos0() {
-    // `w_dict_lookup_or_null_int_strategy` does
-    // `w_dict_index_of_int_locked(obj, key)?` on `Option<usize>`. The caller
-    // now reads ControlFlow Continue/Break `__pos_0` (the rewrite used to
-    // inline Option<usize>::Some).
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../target/llbc/pyre-object.ullbc"
-    );
-    let llbc = crate::test_support::load_ullbc(path);
-    let graph = crate::test_support::lower_function(llbc, "w_dict_lookup_or_null_int_strategy")
-        .expect("lower w_dict_lookup_or_null_int_strategy");
-    let (continues, breaks) = control_flow_pos0_owners(&graph);
-    assert_eq!(
-        continues.len(),
-        1,
-        "one Option<usize> `?` Continue payload; was Option<usize>::Some.__pos_0 while the rewrite inlined the diamond, got {continues:?}"
-    );
-    assert!(
-        continues.iter().all(|o| o.contains("usize")),
-        "Continue payload stays usize, got {continues:?}"
-    );
-    assert!(
-        breaks.is_empty(),
-        "Break's Option<Never> residual is lltype.Void so there is no Break.__pos_0 FieldRead, got {breaks:?}"
     );
 }
 
@@ -101040,23 +100442,27 @@ fn gcarray_item_class_leaf(root: &str) -> &str {
     root.rsplit("::").next().unwrap_or(root)
 }
 
-/// `(*item).value` where `value` is a classed declared-GC pointer stored
-/// as OBJECTPTR (`field_row_lltype`). Read is getfield then
-/// `cast_base_ptr_to_instance` (`annlowlevel.py` `cast_instance`).
+/// Classed declared-GC pointer stored as OBJECTPTR (`field_row_lltype`),
+/// including a transparent newtype over that pointer (`rmodel.py`
+/// `externalvsinternal`). Read is getfield then `cast_instance`
+/// (`annlowlevel.py`).
 #[test]
-fn gcarray_item_gcref_field_read_is_getfield_then_cast_instance() {
-    let ops = gcarray_item_ops("read_item_value");
-    let root = gcarray_item_cast_root_of_field_read(&ops, "value")
-        .unwrap_or_else(|| panic!("GCREF item read must cast the getfield; ops={ops:?}"));
-    assert_eq!(
-        gcarray_item_class_leaf(&root),
-        "Obj",
-        "cast_gcref_to_instance names the class; ops={ops:?}"
-    );
-    assert!(
-        !ops.iter().any(|op| gcarray_item_is_base_ptr(&op.kind)),
-        "a GCREF read is cast_instance, not cast_instance_to_base_ptr; ops={ops:?}"
-    );
+fn gcarray_item_gcref_field_reads_are_cast_instance() {
+    for (name, field) in [("read_item_value", "value"), ("read_id_key", "key")] {
+        let ops = gcarray_item_ops(name);
+        let root = gcarray_item_cast_root_of_field_read(&ops, field).unwrap_or_else(|| {
+            panic!("{name}: GCREF item read must cast the getfield; ops={ops:?}")
+        });
+        assert_eq!(
+            gcarray_item_class_leaf(&root),
+            "Obj",
+            "{name}: cast_gcref_to_instance names the class; ops={ops:?}"
+        );
+        assert!(
+            !ops.iter().any(|op| gcarray_item_is_base_ptr(&op.kind)),
+            "{name}: a GCREF read is cast_instance, not cast_instance_to_base_ptr; ops={ops:?}"
+        );
+    }
 }
 
 /// A classed declared-GC field uses OBJECTPTR in the generic field row.
@@ -101163,25 +100569,6 @@ fn gcarray_item_ops_have_no_instance_cast(ops: &[SpaceOperation]) {
                 && !gcarray_item_is_base_ptr(&op.kind)
         }),
         "field is not an item pointer word; ops={ops:?}"
-    );
-}
-
-/// Transparent newtype over a declared-GC pointer. The `DICTENTRY` row
-/// is that `RawPtr` (`rmodel.py` `externalvsinternal`). Read is getfield
-/// then `cast_instance` of the pointee (`cast_gcref_to_instance`).
-#[test]
-fn gcarray_item_transparent_gcref_newtype_read_is_cast_instance() {
-    let ops = gcarray_item_ops("read_id_key");
-    let root = gcarray_item_cast_root_of_field_read(&ops, "key")
-        .unwrap_or_else(|| panic!("transparent GCREF newtype read must cast; ops={ops:?}"));
-    assert_eq!(
-        gcarray_item_class_leaf(&root),
-        "Obj",
-        "cast names the inner class; ops={ops:?}"
-    );
-    assert!(
-        !ops.iter().any(|op| gcarray_item_is_base_ptr(&op.kind)),
-        "declared-GC inner word is cast_instance, not cast_instance_to_base_ptr; ops={ops:?}"
     );
 }
 
@@ -104754,23 +104141,37 @@ fn hashed_chars_offset0_read_llbc() -> Llbc {
     llbc_with_types("fixture", vec![block], vec![caller])
 }
 
-#[test]
-fn hashed_chars_offset0_read_is_field_read() {
-    let llbc = hashed_chars_offset0_read_llbc();
-    let graph = lower_interior(&llbc, "read_hashed_chars_hash");
+fn check_flexible_header_offset0_read_is_field_read(name: &str, llbc: Llbc, field: &str) {
+    let graph = lower_interior(&llbc, name);
     let ops = graph_ops(&graph);
-    let field = ops
+    let read = ops
         .iter()
         .copied()
-        .find(|op| matches!(&op.kind, OpKind::FieldRead { field, .. } if field.name == "hash"));
+        .find(|op| matches!(&op.kind, OpKind::FieldRead { field: f, .. } if f.name == field));
     assert!(
-        field.is_some(),
-        "offset-0 prefix field of a three-field [T; 0] struct must stay FieldRead; ops={ops:?}"
+        read.is_some(),
+        "{name}: offset-0 prefix field of a [T; 0] struct must stay FieldRead; ops={ops:?}"
     );
     assert!(
         !ops.iter()
             .any(|op| matches!(&op.kind, OpKind::ArrayLen { .. })),
-        "offset-0 prefix field must not become ArrayLen; ops={ops:?}"
+        "{name}: offset-0 prefix field must not become ArrayLen; ops={ops:?}"
+    );
+}
+
+/// Offset 0 of a GcStruct/`_arrayfld` header (`HashedChars`, undeclared
+/// two-field `{u8, [T; 0]}`) stays FieldRead, not ArrayLen.
+#[test]
+fn flexible_header_offset0_read_is_field_read() {
+    check_flexible_header_offset0_read_is_field_read(
+        "read_hashed_chars_hash",
+        hashed_chars_offset0_read_llbc(),
+        "hash",
+    );
+    check_flexible_header_offset0_read_is_field_read(
+        "read_marker_buf_marker",
+        marker_tail_offset0_read_llbc(),
+        "marker",
     );
 }
 
@@ -104853,26 +104254,6 @@ fn marker_tail_offset0_read_llbc() -> Llbc {
         )],
     );
     llbc_with_types("fixture", vec![block], vec![caller])
-}
-
-#[test]
-fn undeclared_two_field_flexible_header_read_is_field_read() {
-    let llbc = marker_tail_offset0_read_llbc();
-    let graph = lower_interior(&llbc, "read_marker_buf_marker");
-    let ops = graph_ops(&graph);
-    let field = ops
-        .iter()
-        .copied()
-        .find(|op| matches!(&op.kind, OpKind::FieldRead { field, .. } if field.name == "marker"));
-    assert!(
-        field.is_some(),
-        "offset-0 field of an undeclared two-field [T; 0] struct must stay FieldRead; ops={ops:?}"
-    );
-    assert!(
-        !ops.iter()
-            .any(|op| matches!(&op.kind, OpKind::ArrayLen { .. })),
-        "undeclared two-field [T; 0] header must not become ArrayLen; ops={ops:?}"
-    );
 }
 
 fn marker_tail_offset0_write_llbc() -> Llbc {
@@ -105051,248 +104432,194 @@ fn op_recasts_to_gcref(op: &crate::model::SpaceOperation) -> bool {
     crate::model::cast_instance_root(&op.kind) == Some("GCREF") || is_rffi_cast_to_gcref(&op.kind)
 }
 
-/// `(*mut GCREFOpaque).cast::<STR>()` is dest-Str restore
+fn check_identity_cast_gcref_str(
+    name: &str,
+    src_is_gcref: bool,
+    pred: fn(&crate::model::SpaceOperation) -> bool,
+    msg: &str,
+) {
+    let header = str_layout_header_block();
+    let header_ptr = interior_raw_mut(interior_adt(0));
+    let gcref = gcref_opaque_decl(1);
+    let gcref_ptr = interior_raw_mut(interior_adt(1));
+    let (arg_ptr, dest_ptr) = if src_is_gcref {
+        (gcref_ptr.clone(), header_ptr.clone())
+    } else {
+        (header_ptr.clone(), gcref_ptr.clone())
+    };
+    let caller = interior_caller(
+        name,
+        1,
+        vec![arg_ptr.clone()],
+        dest_ptr.clone(),
+        vec![
+            interior_local(0, None, &dest_ptr),
+            interior_local(1, Some("p"), &arg_ptr),
+        ],
+        vec![
+            interior_bb(
+                vec![],
+                interior_call(
+                    1,
+                    vec![interior_copy(interior_place(1, &arg_ptr))],
+                    interior_place(0, &dest_ptr),
+                    2,
+                    1,
+                ),
+            ),
+            interior_bb(vec![], interior_unwind()),
+            interior_bb(vec![], interior_return()),
+        ],
+    );
+    let cast = interior_opaque(
+        1,
+        &["core", "ptr", "mut_ptr", "<Impl>", "cast"],
+        vec![arg_ptr],
+        dest_ptr,
+    );
+    let llbc = llbc_with_types("fixture", vec![header, gcref], vec![caller, cast]);
+    let graph = lower_interior(&llbc, name);
+    let ops = graph_ops(&graph);
+    assert!(ops.iter().copied().any(pred), "{name}: {msg}; ops={ops:?}");
+}
+
+/// Identity `(*mut T).cast::<U>()` between GCREF and an rstr STR layout
 /// (`GCRefRepr.convert_from_to` / `lltype.py` `ann_cast_opaque_ptr`).
 /// Aliasing keeps `SomePtr(GCREF)` on a `SomeString` dest.
 #[test]
-fn gcref_identity_cast_to_str_layout_restores_str() {
-    let header = str_layout_header_block();
-    let header_ptr = interior_raw_mut(interior_adt(0));
-    let gcref = gcref_opaque_decl(1);
-    let gcref_ptr = interior_raw_mut(interior_adt(1));
-    let caller = interior_caller(
+fn identity_cast_between_gcref_and_str_layout() {
+    check_identity_cast_gcref_str(
         "cast_gcref_to_header",
-        1,
-        vec![gcref_ptr.clone()],
-        header_ptr.clone(),
-        vec![
-            interior_local(0, None, &header_ptr),
-            interior_local(1, Some("p"), &gcref_ptr),
-        ],
-        vec![
-            interior_bb(
-                vec![],
-                interior_call(
-                    1,
-                    vec![interior_copy(interior_place(1, &gcref_ptr))],
-                    interior_place(0, &header_ptr),
-                    2,
-                    1,
-                ),
-            ),
-            interior_bb(vec![], interior_unwind()),
-            interior_bb(vec![], interior_return()),
-        ],
+        true,
+        op_restores_str_ptr,
+        "GCREF identity-cast onto an rstr STR layout must dest-Str restore",
     );
-    let cast = interior_opaque(
-        1,
-        &["core", "ptr", "mut_ptr", "<Impl>", "cast"],
-        vec![gcref_ptr],
-        header_ptr,
-    );
-    let llbc = llbc_with_types("fixture", vec![header, gcref], vec![caller, cast]);
-    let graph = lower_interior(&llbc, "cast_gcref_to_header");
-    let ops = graph_ops(&graph);
-    assert!(
-        ops.iter().copied().any(op_restores_str_ptr),
-        "GCREF identity-cast onto an rstr STR layout must dest-Str restore; ops={ops:?}"
+    check_identity_cast_gcref_str(
+        "cast_header_to_gcref",
+        false,
+        op_recasts_to_gcref,
+        "STR identity-cast onto GCREF must dest-GCREF recast",
     );
 }
 
-/// `p as *mut STR` of a GCREF is the same dest-Str path as the identity-cast
-/// method (`lltype.py` `ann_cast_opaque_ptr`).
-#[test]
-fn gcref_rvalue_cast_to_str_layout_restores_str() {
+fn check_rvalue_cast_gcref_str(
+    name: &str,
+    src_is_gcref: bool,
+    pred: fn(&crate::model::SpaceOperation) -> bool,
+    msg: &str,
+) {
     let header = str_layout_header_block();
     let header_ptr = interior_raw_mut(interior_adt(0));
     let gcref = gcref_opaque_decl(1);
     let gcref_ptr = interior_raw_mut(interior_adt(1));
+    let (arg_ptr, dest_ptr) = if src_is_gcref {
+        (gcref_ptr.clone(), header_ptr.clone())
+    } else {
+        (header_ptr.clone(), gcref_ptr.clone())
+    };
     let caller = interior_caller(
-        "rvalue_gcref_to_header",
+        name,
         1,
-        vec![gcref_ptr.clone()],
-        header_ptr.clone(),
+        vec![arg_ptr.clone()],
+        dest_ptr.clone(),
         vec![
-            interior_local(0, None, &header_ptr),
-            interior_local(1, Some("p"), &gcref_ptr),
+            interior_local(0, None, &dest_ptr),
+            interior_local(1, Some("p"), &arg_ptr),
         ],
         vec![interior_bb(
             vec![interior_assign(
-                interior_place(0, &header_ptr),
+                interior_place(0, &dest_ptr),
                 serde_json::json!({"Cast": [
                     "RawPtr",
-                    {"Move": interior_place(1, &gcref_ptr)},
-                    header_ptr.clone()
+                    {"Move": interior_place(1, &arg_ptr)},
+                    dest_ptr.clone()
                 ]}),
             )],
             interior_return(),
         )],
     );
     let llbc = llbc_with_types("fixture", vec![header, gcref], vec![caller]);
-    let graph = lower_interior(&llbc, "rvalue_gcref_to_header");
+    let graph = lower_interior(&llbc, name);
     let ops = graph_ops(&graph);
-    assert!(
-        ops.iter().copied().any(op_restores_str_ptr),
-        "GCREF Rvalue::Cast onto an rstr STR layout must dest-Str restore; ops={ops:?}"
-    );
+    assert!(ops.iter().copied().any(pred), "{name}: {msg}; ops={ops:?}");
 }
 
-/// `(*mut STR).cast::<GCREFOpaque>()` is dest-GCREF
-/// (`rgc.cast_instance_to_gcref` / `lltype.py` `ann_cast_opaque_ptr`).
-#[test]
-fn str_layout_identity_cast_to_gcref_emits_cast_instance() {
-    let header = str_layout_header_block();
-    let header_ptr = interior_raw_mut(interior_adt(0));
-    let gcref = gcref_opaque_decl(1);
-    let gcref_ptr = interior_raw_mut(interior_adt(1));
-    let caller = interior_caller(
-        "cast_header_to_gcref",
-        1,
-        vec![header_ptr.clone()],
-        gcref_ptr.clone(),
-        vec![
-            interior_local(0, None, &gcref_ptr),
-            interior_local(1, Some("p"), &header_ptr),
-        ],
-        vec![
-            interior_bb(
-                vec![],
-                interior_call(
-                    1,
-                    vec![interior_copy(interior_place(1, &header_ptr))],
-                    interior_place(0, &gcref_ptr),
-                    2,
-                    1,
-                ),
-            ),
-            interior_bb(vec![], interior_unwind()),
-            interior_bb(vec![], interior_return()),
-        ],
-    );
-    let cast = interior_opaque(
-        1,
-        &["core", "ptr", "mut_ptr", "<Impl>", "cast"],
-        vec![header_ptr],
-        gcref_ptr,
-    );
-    let llbc = llbc_with_types("fixture", vec![header, gcref], vec![caller, cast]);
-    let graph = lower_interior(&llbc, "cast_header_to_gcref");
-    let ops = graph_ops(&graph);
-    assert!(
-        ops.iter().copied().any(op_recasts_to_gcref),
-        "STR identity-cast onto GCREF must dest-GCREF recast; ops={ops:?}"
-    );
-}
-
-/// `p as GCREF` of an rstr `STR` pointer is the same dest-GCREF path as
+/// `p as *mut STR` / `p as GCREF` is the same dest-Str / dest-GCREF path as
 /// the identity-cast method (`lltype.py` `ann_cast_opaque_ptr`).
 #[test]
-fn str_layout_rvalue_cast_to_gcref_emits_cast_instance() {
-    let header = str_layout_header_block();
-    let header_ptr = interior_raw_mut(interior_adt(0));
-    let gcref = gcref_opaque_decl(1);
-    let gcref_ptr = interior_raw_mut(interior_adt(1));
-    let caller = interior_caller(
+fn rvalue_cast_between_gcref_and_str_layout() {
+    check_rvalue_cast_gcref_str(
+        "rvalue_gcref_to_header",
+        true,
+        op_restores_str_ptr,
+        "GCREF Rvalue::Cast onto an rstr STR layout must dest-Str restore",
+    );
+    check_rvalue_cast_gcref_str(
         "rvalue_header_to_gcref",
+        false,
+        op_recasts_to_gcref,
+        "STR Rvalue::Cast onto GCREF must dest-GCREF recast",
+    );
+}
+
+fn check_unary_dest_only_cast_gcref_str(
+    name: &str,
+    src_is_gcref: bool,
+    pred: fn(&crate::model::SpaceOperation) -> bool,
+    msg: &str,
+) {
+    let header = str_layout_header_block();
+    let header_ptr = interior_raw_mut(interior_adt(0));
+    let gcref = gcref_opaque_opaque_decl(1);
+    let gcref_ptr = interior_raw_mut(interior_adt(1));
+    let (arg_ptr, dest_ptr) = if src_is_gcref {
+        (gcref_ptr.clone(), header_ptr.clone())
+    } else {
+        (header_ptr.clone(), gcref_ptr.clone())
+    };
+    let caller = interior_caller(
+        name,
         1,
-        vec![header_ptr.clone()],
-        gcref_ptr.clone(),
+        vec![arg_ptr.clone()],
+        dest_ptr.clone(),
         vec![
-            interior_local(0, None, &gcref_ptr),
-            interior_local(1, Some("p"), &header_ptr),
+            interior_local(0, None, &dest_ptr),
+            interior_local(1, Some("p"), &arg_ptr),
         ],
         vec![interior_bb(
             vec![interior_assign(
-                interior_place(0, &gcref_ptr),
-                serde_json::json!({"Cast": [
-                    "RawPtr",
-                    {"Move": interior_place(1, &header_ptr)},
-                    gcref_ptr.clone()
-                ]}),
+                interior_place(0, &dest_ptr),
+                dest_only_raw_ptr_unary(
+                    serde_json::json!({"Move": interior_place(1, &arg_ptr)}),
+                    dest_ptr.clone(),
+                ),
             )],
             interior_return(),
         )],
     );
     let llbc = llbc_with_types("fixture", vec![header, gcref], vec![caller]);
-    let graph = lower_interior(&llbc, "rvalue_header_to_gcref");
+    let graph = lower_interior(&llbc, name);
     let ops = graph_ops(&graph);
-    assert!(
-        ops.iter().copied().any(op_recasts_to_gcref),
-        "STR Rvalue::Cast onto GCREF must dest-GCREF recast; ops={ops:?}"
-    );
+    assert!(ops.iter().copied().any(pred), "{name}: {msg}; ops={ops:?}");
 }
 
-/// Dest-only `UnaryOp` `{"Cast": {"RawPtr": dest}}` of Opaque `GCREFOpaque`
-/// (`block as GCREF`). Pair encoding and Struct `GCREFOpaque` are the
-/// existing fixtures; production Charon uses dest-only + Opaque.
+/// Dest-only `UnaryOp` `{"Cast": {"RawPtr": dest}}` between Opaque
+/// `GCREFOpaque` and an rstr STR layout (`block as GCREF` /
+/// `<*mut GCREFOpaque>::cast`). Pair encoding and Struct `GCREFOpaque`
+/// are the existing fixtures; production Charon uses dest-only + Opaque.
 #[test]
-fn str_layout_unary_dest_only_cast_to_gcref_emits_cast_instance() {
-    let header = str_layout_header_block();
-    let header_ptr = interior_raw_mut(interior_adt(0));
-    let gcref = gcref_opaque_opaque_decl(1);
-    let gcref_ptr = interior_raw_mut(interior_adt(1));
-    let caller = interior_caller(
+fn unary_dest_only_cast_between_gcref_and_str_layout() {
+    check_unary_dest_only_cast_gcref_str(
         "unary_dest_only_header_to_gcref",
-        1,
-        vec![header_ptr.clone()],
-        gcref_ptr.clone(),
-        vec![
-            interior_local(0, None, &gcref_ptr),
-            interior_local(1, Some("p"), &header_ptr),
-        ],
-        vec![interior_bb(
-            vec![interior_assign(
-                interior_place(0, &gcref_ptr),
-                dest_only_raw_ptr_unary(
-                    serde_json::json!({"Move": interior_place(1, &header_ptr)}),
-                    gcref_ptr.clone(),
-                ),
-            )],
-            interior_return(),
-        )],
+        false,
+        op_recasts_to_gcref,
+        "dest-only UnaryOp STR as GCREF must dest-GCREF recast",
     );
-    let llbc = llbc_with_types("fixture", vec![header, gcref], vec![caller]);
-    let graph = lower_interior(&llbc, "unary_dest_only_header_to_gcref");
-    let ops = graph_ops(&graph);
-    assert!(
-        ops.iter().copied().any(op_recasts_to_gcref),
-        "dest-only UnaryOp STR as GCREF must dest-GCREF recast; ops={ops:?}"
-    );
-}
-
-/// Dest-only `UnaryOp` GCREF → rstr `STR` (`<*mut GCREFOpaque>::cast` twin).
-#[test]
-fn gcref_unary_dest_only_cast_to_str_layout_restores_str() {
-    let header = str_layout_header_block();
-    let header_ptr = interior_raw_mut(interior_adt(0));
-    let gcref = gcref_opaque_opaque_decl(1);
-    let gcref_ptr = interior_raw_mut(interior_adt(1));
-    let caller = interior_caller(
+    check_unary_dest_only_cast_gcref_str(
         "unary_dest_only_gcref_to_header",
-        1,
-        vec![gcref_ptr.clone()],
-        header_ptr.clone(),
-        vec![
-            interior_local(0, None, &header_ptr),
-            interior_local(1, Some("p"), &gcref_ptr),
-        ],
-        vec![interior_bb(
-            vec![interior_assign(
-                interior_place(0, &header_ptr),
-                dest_only_raw_ptr_unary(
-                    serde_json::json!({"Move": interior_place(1, &gcref_ptr)}),
-                    header_ptr.clone(),
-                ),
-            )],
-            interior_return(),
-        )],
-    );
-    let llbc = llbc_with_types("fixture", vec![header, gcref], vec![caller]);
-    let graph = lower_interior(&llbc, "unary_dest_only_gcref_to_header");
-    let ops = graph_ops(&graph);
-    assert!(
-        ops.iter().copied().any(op_restores_str_ptr),
-        "dest-only UnaryOp GCREF as STR must dest-Str restore; ops={ops:?}"
+        true,
+        op_restores_str_ptr,
+        "dest-only UnaryOp GCREF as STR must dest-Str restore",
     );
 }
 

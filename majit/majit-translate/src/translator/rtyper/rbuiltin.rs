@@ -9062,66 +9062,36 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn rtype_builtin_unicode_delegates_to_default_rtype_unicode_stub() {
+    fn rtype_builtin_unicode_bytearray_list_delegate_to_default_stubs() {
         use crate::annotator::model::SomeInteger;
         use crate::flowspace::model::{Hlvalue, Variable};
         use crate::translator::rtyper::rint::IntegerRepr;
 
-        let hop = dummy_hop();
-        hop.args_v
-            .borrow_mut()
-            .push(Hlvalue::Variable(Variable::new()));
-        hop.args_s
-            .borrow_mut()
-            .push(SomeValue::Integer(SomeInteger::new(false, false)));
-        let int_repr: Arc<dyn Repr> = Arc::new(IntegerRepr::new(LowLevelType::Signed, Some("int")));
-        hop.args_r.borrow_mut().push(Some(int_repr));
+        type Rtype = fn(&HighLevelOp, &HashMap<String, usize>) -> RTypeResult;
+        for (name, rtype, needle) in [
+            ("unicode", rtype_builtin_unicode as Rtype, "unicode"),
+            ("bytearray", rtype_builtin_bytearray as Rtype, "bytearray"),
+            ("list", rtype_builtin_list as Rtype, "bltn_list"),
+        ] {
+            let hop = dummy_hop();
+            hop.args_v
+                .borrow_mut()
+                .push(Hlvalue::Variable(Variable::new()));
+            hop.args_s
+                .borrow_mut()
+                .push(SomeValue::Integer(SomeInteger::new(false, false)));
+            let int_repr: Arc<dyn Repr> =
+                Arc::new(IntegerRepr::new(LowLevelType::Signed, Some("int")));
+            hop.args_r.borrow_mut().push(Some(int_repr));
 
-        let err = rtype_builtin_unicode(&hop, &HashMap::new()).unwrap_err();
-        assert!(err.is_missing_rtype_operation());
-        assert!(err.to_string().contains("unicode"));
-    }
-
-    #[test]
-    fn rtype_builtin_bytearray_delegates_to_default_rtype_bytearray_stub() {
-        use crate::annotator::model::SomeInteger;
-        use crate::flowspace::model::{Hlvalue, Variable};
-        use crate::translator::rtyper::rint::IntegerRepr;
-
-        let hop = dummy_hop();
-        hop.args_v
-            .borrow_mut()
-            .push(Hlvalue::Variable(Variable::new()));
-        hop.args_s
-            .borrow_mut()
-            .push(SomeValue::Integer(SomeInteger::new(false, false)));
-        let int_repr: Arc<dyn Repr> = Arc::new(IntegerRepr::new(LowLevelType::Signed, Some("int")));
-        hop.args_r.borrow_mut().push(Some(int_repr));
-
-        let err = rtype_builtin_bytearray(&hop, &HashMap::new()).unwrap_err();
-        assert!(err.is_missing_rtype_operation());
-        assert!(err.to_string().contains("bytearray"));
-    }
-
-    #[test]
-    fn rtype_builtin_list_delegates_to_default_rtype_bltn_list_stub() {
-        use crate::annotator::model::SomeInteger;
-        use crate::flowspace::model::{Hlvalue, Variable};
-        use crate::translator::rtyper::rint::IntegerRepr;
-
-        let hop = dummy_hop();
-        hop.args_v
-            .borrow_mut()
-            .push(Hlvalue::Variable(Variable::new()));
-        hop.args_s
-            .borrow_mut()
-            .push(SomeValue::Integer(SomeInteger::new(false, false)));
-        let int_repr: Arc<dyn Repr> = Arc::new(IntegerRepr::new(LowLevelType::Signed, Some("int")));
-        hop.args_r.borrow_mut().push(Some(int_repr));
-
-        let err = rtype_builtin_list(&hop, &HashMap::new()).unwrap_err();
-        assert!(err.is_missing_rtype_operation());
-        assert!(err.to_string().contains("bltn_list"));
+            let err = rtype(&hop, &HashMap::new()).unwrap_err();
+            assert!(err.is_missing_rtype_operation(), "{name}");
+            assert!(
+                err.to_string().contains(needle),
+                "{name}: expected {needle} in {}",
+                err
+            );
+        }
     }
 
     #[test]

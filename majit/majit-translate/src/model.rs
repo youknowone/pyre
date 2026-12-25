@@ -21042,18 +21042,17 @@ mod tests {
         );
     }
 
-    #[test]
-    fn headerless_plan_declines_when_offset_zero_parent_declares_header() {
-        // `heaptracker.py has_gcstruct_a_vtable` walks `lltype.Struct._first_struct`.
-        // Derived has no direct header field, but field zero is an offset-0
-        // inline Base that declares `ob_header`. With no header store and no
-        // resolvable parent store, that is incomplete initialization, not a
-        // headerless `new`.
+    /// `has_gcstruct_a_vtable` walks `lltype.Struct._first_struct`. Derived has
+    /// no direct header field, but field zero is an offset-0 inline Base whose
+    /// first leaf is a header or typeptr word. With no header store and no
+    /// resolvable parent store, that is incomplete initialization, not a
+    /// headerless `new`.
+    fn check_headerless_plan_declines_offset_zero_parent(name: &str, header_field: &str) {
         let mut attrs = numeric_boxing_attrs();
         attrs.insert(
             "Base".to_string(),
             vec![
-                ("ob_header".to_string(), ValueType::Ref(None)),
+                (header_field.to_string(), ValueType::Ref(None)),
                 ("args".to_string(), ValueType::Ref(None)),
             ],
         );
@@ -21100,7 +21099,7 @@ mod tests {
                 test_inline_expansion(
                     true,
                     vec![(
-                        FieldDescriptor::new("ob_header", Some("Base".into())),
+                        FieldDescriptor::new(header_field, Some("Base".into())),
                         ValueType::Ref(None),
                     )],
                 )
@@ -21114,7 +21113,7 @@ mod tests {
                 &std::collections::HashMap::new(),
             ),
             0,
-            "an offset-zero parent that declares a header must not fuse to plain New"
+            "{name}: an offset-zero parent that declares a header must not fuse to plain New"
         );
         let ops = &graph.block(entry).operations;
         assert!(
@@ -21123,100 +21122,20 @@ mod tests {
                 OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, .. }
                     if segments.last().map(String::as_str) == Some("malloc_typed_managed")
             )),
-            "malloc_typed_managed must remain residual when the offset-zero parent declares a header"
+            "{name}: malloc_typed_managed must remain residual when the offset-zero parent declares a header"
         );
         assert!(
             !ops.iter()
                 .any(|op| matches!(&op.kind, OpKind::New { .. } | OpKind::NewWithVtable { .. })),
-            "an unstored offset-zero parent header must not lower to New or NewWithVtable"
+            "{name}: an unstored offset-zero parent header must not lower to New or NewWithVtable"
         );
     }
 
     #[test]
-    fn headerless_plan_declines_when_offset_zero_parent_reaches_typeptr() {
-        // The offset-zero parent's first leaf is the typeptr word under a
-        // field name that is not `ob_header`/`ob`.
-        let mut attrs = numeric_boxing_attrs();
-        attrs.insert(
-            "Base".to_string(),
-            vec![
-                ("ob_type".to_string(), ValueType::Ref(None)),
-                ("args".to_string(), ValueType::Ref(None)),
-            ],
-        );
-        attrs.insert(
-            "Derived".to_string(),
-            vec![
-                ("base".to_string(), ValueType::Ref(Some("Base".into()))),
-                ("extra".to_string(), ValueType::Ref(None)),
-            ],
-        );
-        let mut graph = FunctionGraph::new("test");
-        let entry = graph.startblock;
-        let extra = graph.alloc_value_var();
-        graph.block_mut(entry).inputargs = vec![extra.clone()];
-        let unresolved_parent = graph
-            .push_op_var(entry, OpKind::ConstRefAddr(0), true)
-            .unwrap();
-        let agg = graph.push_op_var(entry, ctor("Derived"), true).unwrap();
-        graph.push_op_var(
-            entry,
-            field(&agg, "base", "Derived", &unresolved_parent),
-            false,
-        );
-        graph.push_op_var(entry, field(&agg, "extra", "Derived", &extra), false);
-        let raw = graph
-            .push_op_var(
-                entry,
-                OpKind::Call {
-                    target: CallTarget::function_path([
-                        crate::runtime_names::crates::OBJECT,
-                        "lltype",
-                        "malloc_typed_managed",
-                    ]),
-                    args: crate::model::call_args(vec![agg.clone()]),
-                    result_ty: ValueType::Ref(Some("Derived".into())),
-                },
-                true,
-            )
-            .unwrap();
-        graph.set_return(entry, Some(raw));
-
-        let expand = |owner: &str, field: &str| {
-            test_field_shape((owner == "Derived" && field == "base").then(|| {
-                test_inline_expansion(
-                    true,
-                    vec![(
-                        FieldDescriptor::new("ob_type", Some("Base".into())),
-                        ValueType::Ref(None),
-                    )],
-                )
-            }))
-        };
-        assert_eq!(
-            fuse_boxing_alloc_with(
-                &mut graph,
-                &attrs,
-                &expand,
-                &std::collections::HashMap::new(),
-            ),
-            0,
-            "an offset-zero parent that declares a header must not fuse to plain New"
-        );
-        let ops = &graph.block(entry).operations;
-        assert!(
-            ops.iter().any(|op| matches!(
-                &op.kind,
-                OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, .. }
-                    if segments.last().map(String::as_str) == Some("malloc_typed_managed")
-            )),
-            "malloc_typed_managed must remain residual when the offset-zero parent declares a header"
-        );
-        assert!(
-            !ops.iter()
-                .any(|op| matches!(&op.kind, OpKind::New { .. } | OpKind::NewWithVtable { .. })),
-            "an unstored offset-zero parent header must not lower to New or NewWithVtable"
-        );
+    fn headerless_plan_declines_when_offset_zero_parent_has_header_leaf() {
+        check_headerless_plan_declines_offset_zero_parent("ob_header", "ob_header");
+        // first leaf is the typeptr word, not `ob_header`/`ob`
+        check_headerless_plan_declines_offset_zero_parent("ob_type", "ob_type");
     }
 
     #[test]
@@ -22029,199 +21948,231 @@ mod tests {
         );
     }
 
+    /// Residual `IntArray::empty()` has no inner `FieldWrite`s;
+    /// `heaptracker.all_fielddescrs` still numbers the leaves, so fusion
+    /// copies them as dotted payloads (`lower_inlined_struct_field_writes`).
+    /// A residual call of `nested` before or after the by-value copy does
+    /// not change the copied value: `FieldRead` sits at the copy
+    /// (`BaseMallocRemover.flowin_op`).
     #[test]
-    fn fuse_boxing_alloc_copies_finished_nested_struct_leaves() {
-        // Production `w_list_adopt_int_items` stores `IntArray::empty()`, a
-        // residual call, not a `SyntheticTransparentCtor`. There are no inner
-        // `FieldWrite`s on that result; `heaptracker.all_fielddescrs` still
-        // numbers the leaves, so fusion copies them as dotted payloads
-        // (`lower_inlined_struct_field_writes`).
-        let mut graph = FunctionGraph::new("test");
-        let entry = graph.startblock;
-        let allocated = graph.push_op_var(entry, OpKind::ConstInt(7), true).unwrap();
-        let items = graph
-            .push_op_var(entry, OpKind::ConstRefAddr(0), true)
-            .unwrap();
-        let strategy = graph.push_op_var(entry, OpKind::ConstInt(1), true).unwrap();
-        let nested = graph
-            .push_op_var(
-                entry,
-                OpKind::Call {
-                    target: CallTarget::function_path([
-                        crate::runtime_names::crates::OBJECT,
-                        "int_array",
-                        "IntArray",
-                        "empty",
-                    ]),
-                    args: crate::model::call_args(vec![]),
-                    result_ty: ValueType::Ref(Some("IntArray".into())),
-                },
-                true,
-            )
-            .unwrap();
-        let header = push_boxing_header(&mut graph, entry, 4357049520);
-        let agg = graph
-            .push_op_var(
-                entry,
-                OpKind::Call {
-                    target: CallTarget::synthetic_transparent_ctor("W_ListObject"),
-                    args: crate::model::call_args(vec![]),
-                    result_ty: ValueType::Ref(Some("W_ListObject".into())),
-                },
-                true,
-            )
-            .unwrap();
-        let field =
-            |base: &crate::flowspace::model::Variable, name: &str, value, ty| OpKind::FieldWrite {
-                base: base.clone(),
-                field: FieldDescriptor::new(name, Some("W_ListObject".into())),
-                value,
-                ty,
-            };
-        graph.push_op_var(
-            entry,
-            field(
-                &agg,
-                "ob_header",
-                LinkArg::Value(header),
-                ValueType::Ref(None),
-            ),
-            false,
-        );
-        graph.push_op_var(
-            entry,
-            field(&agg, "allocated", LinkArg::Value(allocated), ValueType::Int),
-            false,
-        );
-        graph.push_op_var(
-            entry,
-            field(&agg, "items", LinkArg::Value(items), ValueType::Ref(None)),
-            false,
-        );
-        graph.push_op_var(
-            entry,
-            field(&agg, "strategy", LinkArg::Value(strategy), ValueType::Int),
-            false,
-        );
-        graph.push_op_var(
-            entry,
-            field(
-                &agg,
-                "int_items",
-                LinkArg::Value(nested.clone()),
-                ValueType::Ref(Some("IntArray".into())),
-            ),
-            false,
-        );
-        let ret = graph
-            .push_op_var(
-                entry,
-                OpKind::Call {
-                    target: CallTarget::function_path([
-                        crate::runtime_names::crates::OBJECT,
-                        "lltype",
-                        "malloc_typed_managed",
-                    ]),
-                    args: crate::model::call_args(vec![agg.clone()]),
-                    result_ty: ValueType::Ref(Some("W_ListObject".into())),
-                },
-                true,
-            )
-            .unwrap();
-        graph.set_return(entry, Some(ret.clone()));
-
-        let attrs = std::collections::HashMap::from([
-            (
-                "PyObject".to_string(),
-                vec![
-                    ("ob_type".to_string(), ValueType::Ref(None)),
-                    ("w_class".to_string(), ValueType::Ref(None)),
-                ],
-            ),
-            (
-                "W_ListObject".to_string(),
-                vec![
-                    ("ob_header".to_string(), ValueType::Ref(None)),
-                    ("allocated".to_string(), ValueType::Int),
-                    ("items".to_string(), ValueType::Ref(None)),
-                    ("strategy".to_string(), ValueType::Int),
-                    (
-                        "int_items".to_string(),
-                        ValueType::Ref(Some("IntArray".into())),
-                    ),
-                ],
-            ),
-        ]);
-        let leaf = |name: &str| FieldDescriptor::new(name, Some("IntArray".into()));
-        let expand = |owner: &str, field: &str| {
-            test_field_shape((owner == "W_ListObject" && field == "int_items").then_some(
-                test_inline_expansion(
+    fn fuse_boxing_alloc_fuses_finished_nested_int_array_leaves() {
+        for (name, call_before_copy, call_after_copy) in [
+            ("finished_leaves", false, false),
+            ("call_after_copy", false, true),
+            ("call_before_copy", true, false),
+        ] {
+            let mut graph = FunctionGraph::new("test");
+            let entry = graph.startblock;
+            let allocated = graph.push_op_var(entry, OpKind::ConstInt(7), true).unwrap();
+            let items = graph
+                .push_op_var(entry, OpKind::ConstRefAddr(0), true)
+                .unwrap();
+            let strategy = graph.push_op_var(entry, OpKind::ConstInt(1), true).unwrap();
+            let nested = graph
+                .push_op_var(
+                    entry,
+                    OpKind::Call {
+                        target: CallTarget::function_path([
+                            crate::runtime_names::crates::OBJECT,
+                            "int_array",
+                            "IntArray",
+                            "empty",
+                        ]),
+                        args: crate::model::call_args(vec![]),
+                        result_ty: ValueType::Ref(Some("IntArray".into())),
+                    },
+                    true,
+                )
+                .unwrap();
+            if call_before_copy {
+                graph.push_op_var(
+                    entry,
+                    OpKind::Call {
+                        target: CallTarget::function_path(["helper", "touch_nested"]),
+                        args: crate::model::call_args(vec![nested.clone()]),
+                        result_ty: ValueType::Void,
+                    },
                     false,
+                );
+            }
+            let header = push_boxing_header(&mut graph, entry, 4357049520);
+            let agg = graph
+                .push_op_var(
+                    entry,
+                    OpKind::Call {
+                        target: CallTarget::synthetic_transparent_ctor("W_ListObject"),
+                        args: crate::model::call_args(vec![]),
+                        result_ty: ValueType::Ref(Some("W_ListObject".into())),
+                    },
+                    true,
+                )
+                .unwrap();
+            let field = |base: &crate::flowspace::model::Variable, name: &str, value, ty| {
+                OpKind::FieldWrite {
+                    base: base.clone(),
+                    field: FieldDescriptor::new(name, Some("W_ListObject".into())),
+                    value,
+                    ty,
+                }
+            };
+            graph.push_op_var(
+                entry,
+                field(
+                    &agg,
+                    "ob_header",
+                    LinkArg::Value(header),
+                    ValueType::Ref(None),
+                ),
+                false,
+            );
+            graph.push_op_var(
+                entry,
+                field(&agg, "allocated", LinkArg::Value(allocated), ValueType::Int),
+                false,
+            );
+            graph.push_op_var(
+                entry,
+                field(&agg, "items", LinkArg::Value(items), ValueType::Ref(None)),
+                false,
+            );
+            graph.push_op_var(
+                entry,
+                field(&agg, "strategy", LinkArg::Value(strategy), ValueType::Int),
+                false,
+            );
+            graph.push_op_var(
+                entry,
+                field(
+                    &agg,
+                    "int_items",
+                    LinkArg::Value(nested.clone()),
+                    ValueType::Ref(Some("IntArray".into())),
+                ),
+                false,
+            );
+            if call_after_copy {
+                graph.push_op_var(
+                    entry,
+                    OpKind::Call {
+                        target: CallTarget::function_path(["helper", "touch_nested"]),
+                        args: crate::model::call_args(vec![nested.clone()]),
+                        result_ty: ValueType::Void,
+                    },
+                    false,
+                );
+            }
+            let ret = graph
+                .push_op_var(
+                    entry,
+                    OpKind::Call {
+                        target: CallTarget::function_path([
+                            crate::runtime_names::crates::OBJECT,
+                            "lltype",
+                            "malloc_typed_managed",
+                        ]),
+                        args: crate::model::call_args(vec![agg.clone()]),
+                        result_ty: ValueType::Ref(Some("W_ListObject".into())),
+                    },
+                    true,
+                )
+                .unwrap();
+            graph.set_return(entry, Some(ret.clone()));
+
+            let attrs = std::collections::HashMap::from([
+                (
+                    "PyObject".to_string(),
                     vec![
-                        (leaf("block"), ValueType::Ref(None)),
-                        (leaf("len"), ValueType::Int),
+                        ("ob_type".to_string(), ValueType::Ref(None)),
+                        ("w_class".to_string(), ValueType::Ref(None)),
                     ],
                 ),
-            ))
-        };
-        let copy_pos = graph
-            .block(entry)
-            .operations
-            .iter()
-            .position(|op| {
-                matches!(
-                    &op.kind,
-                    OpKind::FieldWrite { base, field, .. }
-                        if base == &agg && field.name == "int_items"
-                )
-            })
-            .expect("the by-value copy of nested");
-        let fused = fuse_boxing_alloc_with(
-            &mut graph,
-            &attrs,
-            &expand,
-            &std::collections::HashMap::new(),
-        );
-        assert_eq!(fused, 1, "the list boxing cluster must fuse");
-
-        let ops = &graph.block(entry).operations;
-        for (k, leaf_name) in ["block", "len"].iter().enumerate() {
-            match &ops[copy_pos + k].kind {
-                OpKind::FieldRead { base, field, .. } => {
-                    assert_eq!(base, &nested);
-                    assert_eq!(field.name, *leaf_name);
-                }
-                other => panic!(
-                    "expected FieldRead of {leaf_name} immediately before the copy, got {other:?}"
+                (
+                    "W_ListObject".to_string(),
+                    vec![
+                        ("ob_header".to_string(), ValueType::Ref(None)),
+                        ("allocated".to_string(), ValueType::Int),
+                        ("items".to_string(), ValueType::Ref(None)),
+                        ("strategy".to_string(), ValueType::Int),
+                        (
+                            "int_items".to_string(),
+                            ValueType::Ref(Some("IntArray".into())),
+                        ),
+                    ],
                 ),
+            ]);
+            let leaf = |name: &str| FieldDescriptor::new(name, Some("IntArray".into()));
+            let expand = |owner: &str, field: &str| {
+                test_field_shape((owner == "W_ListObject" && field == "int_items").then_some(
+                    test_inline_expansion(
+                        false,
+                        vec![
+                            (leaf("block"), ValueType::Ref(None)),
+                            (leaf("len"), ValueType::Int),
+                        ],
+                    ),
+                ))
+            };
+            let copy_pos = graph
+                .block(entry)
+                .operations
+                .iter()
+                .position(|op| {
+                    matches!(
+                        &op.kind,
+                        OpKind::FieldWrite { base, field, .. }
+                            if base == &agg && field.name == "int_items"
+                    )
+                })
+                .unwrap_or_else(|| panic!("{name}: the by-value copy of nested"));
+            let fused = fuse_boxing_alloc_with(
+                &mut graph,
+                &attrs,
+                &expand,
+                &std::collections::HashMap::new(),
+            );
+            assert_eq!(fused, 1, "{name}: the list boxing cluster must fuse");
+
+            let ops = &graph.block(entry).operations;
+            for (k, leaf_name) in ["block", "len"].iter().enumerate() {
+                match &ops[copy_pos + k].kind {
+                    OpKind::FieldRead { base, field, .. } => {
+                        assert_eq!(base, &nested, "{name}");
+                        assert_eq!(field.name, *leaf_name, "{name}");
+                    }
+                    other => panic!(
+                        "{name}: expected FieldRead of {leaf_name} immediately before the copy, got {other:?}"
+                    ),
+                }
             }
-        }
-        let nwv_pos = ops
-            .iter()
-            .position(|op| {
-                matches!(&op.kind, OpKind::NewWithVtable { owner, vtable }
-                    if owner == "W_ListObject" && *vtable == 4357049520)
-            })
-            .expect("NewWithVtable must be emitted with the captured type pointer");
-        let mut writes: Vec<String> = Vec::new();
-        for op in ops.iter().skip(nwv_pos + 1) {
-            if let OpKind::FieldWrite { base, field, .. } = &op.kind
-                && base == &ret
-            {
-                writes.push(field.name.clone());
+            let nwv_pos = ops
+                .iter()
+                .position(|op| {
+                    matches!(&op.kind, OpKind::NewWithVtable { owner, vtable }
+                        if owner == "W_ListObject" && *vtable == 4357049520)
+                })
+                .unwrap_or_else(|| {
+                    panic!("{name}: NewWithVtable must be emitted with the captured type pointer")
+                });
+            let mut writes: Vec<String> = Vec::new();
+            for op in ops.iter().skip(nwv_pos + 1) {
+                if let OpKind::FieldWrite { base, field, .. } = &op.kind
+                    && base == &ret
+                {
+                    writes.push(field.name.clone());
+                }
             }
+            assert_eq!(
+                writes,
+                vec![
+                    "allocated".to_string(),
+                    "items".to_string(),
+                    "strategy".to_string(),
+                    "int_items.block".to_string(),
+                    "int_items.len".to_string(),
+                ],
+                "{name}: finished nested IntArray leaves must become dotted payload stores"
+            );
         }
-        assert_eq!(
-            writes,
-            vec![
-                "allocated".to_string(),
-                "items".to_string(),
-                "strategy".to_string(),
-                "int_items.block".to_string(),
-                "int_items.len".to_string(),
-            ],
-            "finished nested IntArray leaves must become dotted payload stores"
-        );
     }
 
     #[test]
@@ -23504,417 +23455,6 @@ mod tests {
             got[3].1.as_ref(),
             Some(&nested_val),
             "the fused int_items.block must be the value both copies agree on"
-        );
-    }
-
-    #[test]
-    fn fuse_boxing_alloc_nested_read_back_ignores_call_after_copy() {
-        // `nested` comes from a non-ctor helper. After the by-value copy
-        // into `outer.int_items`, a residual call takes `nested`. The
-        // `FieldRead` of a missing leaf is placed at the copy
-        // (`BaseMallocRemover.flowin_op`), so the later call does not
-        // change the copied value.
-        let mut graph = FunctionGraph::new("test");
-        let entry = graph.startblock;
-        let allocated = graph.push_op_var(entry, OpKind::ConstInt(7), true).unwrap();
-        let items = graph
-            .push_op_var(entry, OpKind::ConstRefAddr(0), true)
-            .unwrap();
-        let strategy = graph.push_op_var(entry, OpKind::ConstInt(1), true).unwrap();
-        let nested = graph
-            .push_op_var(
-                entry,
-                OpKind::Call {
-                    target: CallTarget::function_path([
-                        crate::runtime_names::crates::OBJECT,
-                        "int_array",
-                        "IntArray",
-                        "empty",
-                    ]),
-                    args: crate::model::call_args(vec![]),
-                    result_ty: ValueType::Ref(Some("IntArray".into())),
-                },
-                true,
-            )
-            .unwrap();
-        let header = push_boxing_header(&mut graph, entry, 4357049520);
-        let agg = graph
-            .push_op_var(
-                entry,
-                OpKind::Call {
-                    target: CallTarget::synthetic_transparent_ctor("W_ListObject"),
-                    args: crate::model::call_args(vec![]),
-                    result_ty: ValueType::Ref(Some("W_ListObject".into())),
-                },
-                true,
-            )
-            .unwrap();
-        let field =
-            |base: &crate::flowspace::model::Variable, name: &str, value, ty| OpKind::FieldWrite {
-                base: base.clone(),
-                field: FieldDescriptor::new(name, Some("W_ListObject".into())),
-                value,
-                ty,
-            };
-        graph.push_op_var(
-            entry,
-            field(
-                &agg,
-                "ob_header",
-                LinkArg::Value(header),
-                ValueType::Ref(None),
-            ),
-            false,
-        );
-        graph.push_op_var(
-            entry,
-            field(&agg, "allocated", LinkArg::Value(allocated), ValueType::Int),
-            false,
-        );
-        graph.push_op_var(
-            entry,
-            field(&agg, "items", LinkArg::Value(items), ValueType::Ref(None)),
-            false,
-        );
-        graph.push_op_var(
-            entry,
-            field(&agg, "strategy", LinkArg::Value(strategy), ValueType::Int),
-            false,
-        );
-        graph.push_op_var(
-            entry,
-            field(
-                &agg,
-                "int_items",
-                LinkArg::Value(nested.clone()),
-                ValueType::Ref(Some("IntArray".into())),
-            ),
-            false,
-        );
-        graph.push_op_var(
-            entry,
-            OpKind::Call {
-                target: CallTarget::function_path(["helper", "touch_nested"]),
-                args: crate::model::call_args(vec![nested.clone()]),
-                result_ty: ValueType::Void,
-            },
-            false,
-        );
-        let ret = graph
-            .push_op_var(
-                entry,
-                OpKind::Call {
-                    target: CallTarget::function_path([
-                        crate::runtime_names::crates::OBJECT,
-                        "lltype",
-                        "malloc_typed_managed",
-                    ]),
-                    args: crate::model::call_args(vec![agg.clone()]),
-                    result_ty: ValueType::Ref(Some("W_ListObject".into())),
-                },
-                true,
-            )
-            .unwrap();
-        graph.set_return(entry, Some(ret.clone()));
-
-        let attrs = std::collections::HashMap::from([
-            (
-                "PyObject".to_string(),
-                vec![
-                    ("ob_type".to_string(), ValueType::Ref(None)),
-                    ("w_class".to_string(), ValueType::Ref(None)),
-                ],
-            ),
-            (
-                "W_ListObject".to_string(),
-                vec![
-                    ("ob_header".to_string(), ValueType::Ref(None)),
-                    ("allocated".to_string(), ValueType::Int),
-                    ("items".to_string(), ValueType::Ref(None)),
-                    ("strategy".to_string(), ValueType::Int),
-                    (
-                        "int_items".to_string(),
-                        ValueType::Ref(Some("IntArray".into())),
-                    ),
-                ],
-            ),
-        ]);
-        let leaf = |name: &str| FieldDescriptor::new(name, Some("IntArray".into()));
-        let expand = |owner: &str, field: &str| {
-            test_field_shape((owner == "W_ListObject" && field == "int_items").then_some(
-                test_inline_expansion(
-                    false,
-                    vec![
-                        (leaf("block"), ValueType::Ref(None)),
-                        (leaf("len"), ValueType::Int),
-                    ],
-                ),
-            ))
-        };
-        let copy_pos = graph
-            .block(entry)
-            .operations
-            .iter()
-            .position(|op| {
-                matches!(
-                    &op.kind,
-                    OpKind::FieldWrite { base, field, .. }
-                        if base == &agg && field.name == "int_items"
-                )
-            })
-            .expect("the by-value copy of nested");
-        let fused = fuse_boxing_alloc_with(
-            &mut graph,
-            &attrs,
-            &expand,
-            &std::collections::HashMap::new(),
-        );
-        assert_eq!(
-            fused, 1,
-            "a call of nested after the copy must not block read-back fusion"
-        );
-        let ops = &graph.block(entry).operations;
-        for (k, leaf_name) in ["block", "len"].iter().enumerate() {
-            match &ops[copy_pos + k].kind {
-                OpKind::FieldRead { base, field, .. } => {
-                    assert_eq!(base, &nested);
-                    assert_eq!(field.name, *leaf_name);
-                }
-                other => panic!(
-                    "expected FieldRead of {leaf_name} immediately before the copy, got {other:?}"
-                ),
-            }
-        }
-        let nwv_pos = ops
-            .iter()
-            .position(|op| {
-                matches!(&op.kind, OpKind::NewWithVtable { owner, vtable }
-                    if owner == "W_ListObject" && *vtable == 4357049520)
-            })
-            .expect("NewWithVtable must be emitted with the captured type pointer");
-        let mut writes: Vec<String> = Vec::new();
-        for op in ops.iter().skip(nwv_pos + 1) {
-            if let OpKind::FieldWrite { base, field, .. } = &op.kind
-                && base == &ret
-            {
-                writes.push(field.name.clone());
-            }
-        }
-        assert_eq!(
-            writes,
-            vec![
-                "allocated".to_string(),
-                "items".to_string(),
-                "strategy".to_string(),
-                "int_items.block".to_string(),
-                "int_items.len".to_string(),
-            ],
-            "finished nested IntArray leaves must become dotted payload stores"
-        );
-    }
-
-    #[test]
-    fn fuse_boxing_alloc_nested_read_back_ignores_call_before_copy() {
-        // The same residual call as the after-copy case, but it runs
-        // before the by-value copy. The `FieldRead` is placed at the copy
-        // (`BaseMallocRemover.flowin_op`) and still observes the copied value.
-        let mut graph = FunctionGraph::new("test");
-        let entry = graph.startblock;
-        let allocated = graph.push_op_var(entry, OpKind::ConstInt(7), true).unwrap();
-        let items = graph
-            .push_op_var(entry, OpKind::ConstRefAddr(0), true)
-            .unwrap();
-        let strategy = graph.push_op_var(entry, OpKind::ConstInt(1), true).unwrap();
-        let nested = graph
-            .push_op_var(
-                entry,
-                OpKind::Call {
-                    target: CallTarget::function_path([
-                        crate::runtime_names::crates::OBJECT,
-                        "int_array",
-                        "IntArray",
-                        "empty",
-                    ]),
-                    args: crate::model::call_args(vec![]),
-                    result_ty: ValueType::Ref(Some("IntArray".into())),
-                },
-                true,
-            )
-            .unwrap();
-        graph.push_op_var(
-            entry,
-            OpKind::Call {
-                target: CallTarget::function_path(["helper", "touch_nested"]),
-                args: crate::model::call_args(vec![nested.clone()]),
-                result_ty: ValueType::Void,
-            },
-            false,
-        );
-        let header = push_boxing_header(&mut graph, entry, 4357049520);
-        let agg = graph
-            .push_op_var(
-                entry,
-                OpKind::Call {
-                    target: CallTarget::synthetic_transparent_ctor("W_ListObject"),
-                    args: crate::model::call_args(vec![]),
-                    result_ty: ValueType::Ref(Some("W_ListObject".into())),
-                },
-                true,
-            )
-            .unwrap();
-        let field =
-            |base: &crate::flowspace::model::Variable, name: &str, value, ty| OpKind::FieldWrite {
-                base: base.clone(),
-                field: FieldDescriptor::new(name, Some("W_ListObject".into())),
-                value,
-                ty,
-            };
-        graph.push_op_var(
-            entry,
-            field(
-                &agg,
-                "ob_header",
-                LinkArg::Value(header),
-                ValueType::Ref(None),
-            ),
-            false,
-        );
-        graph.push_op_var(
-            entry,
-            field(&agg, "allocated", LinkArg::Value(allocated), ValueType::Int),
-            false,
-        );
-        graph.push_op_var(
-            entry,
-            field(&agg, "items", LinkArg::Value(items), ValueType::Ref(None)),
-            false,
-        );
-        graph.push_op_var(
-            entry,
-            field(&agg, "strategy", LinkArg::Value(strategy), ValueType::Int),
-            false,
-        );
-        graph.push_op_var(
-            entry,
-            field(
-                &agg,
-                "int_items",
-                LinkArg::Value(nested.clone()),
-                ValueType::Ref(Some("IntArray".into())),
-            ),
-            false,
-        );
-        let ret = graph
-            .push_op_var(
-                entry,
-                OpKind::Call {
-                    target: CallTarget::function_path([
-                        crate::runtime_names::crates::OBJECT,
-                        "lltype",
-                        "malloc_typed_managed",
-                    ]),
-                    args: crate::model::call_args(vec![agg.clone()]),
-                    result_ty: ValueType::Ref(Some("W_ListObject".into())),
-                },
-                true,
-            )
-            .unwrap();
-        graph.set_return(entry, Some(ret.clone()));
-
-        let attrs = std::collections::HashMap::from([
-            (
-                "PyObject".to_string(),
-                vec![
-                    ("ob_type".to_string(), ValueType::Ref(None)),
-                    ("w_class".to_string(), ValueType::Ref(None)),
-                ],
-            ),
-            (
-                "W_ListObject".to_string(),
-                vec![
-                    ("ob_header".to_string(), ValueType::Ref(None)),
-                    ("allocated".to_string(), ValueType::Int),
-                    ("items".to_string(), ValueType::Ref(None)),
-                    ("strategy".to_string(), ValueType::Int),
-                    (
-                        "int_items".to_string(),
-                        ValueType::Ref(Some("IntArray".into())),
-                    ),
-                ],
-            ),
-        ]);
-        let leaf = |name: &str| FieldDescriptor::new(name, Some("IntArray".into()));
-        let expand = |owner: &str, field: &str| {
-            test_field_shape((owner == "W_ListObject" && field == "int_items").then_some(
-                test_inline_expansion(
-                    false,
-                    vec![
-                        (leaf("block"), ValueType::Ref(None)),
-                        (leaf("len"), ValueType::Int),
-                    ],
-                ),
-            ))
-        };
-        let copy_pos = graph
-            .block(entry)
-            .operations
-            .iter()
-            .position(|op| {
-                matches!(
-                    &op.kind,
-                    OpKind::FieldWrite { base, field, .. }
-                        if base == &agg && field.name == "int_items"
-                )
-            })
-            .expect("the by-value copy of nested");
-        let fused = fuse_boxing_alloc_with(
-            &mut graph,
-            &attrs,
-            &expand,
-            &std::collections::HashMap::new(),
-        );
-        assert_eq!(
-            fused, 1,
-            "a call of nested before the copy must not block read-back fusion"
-        );
-
-        let ops = &graph.block(entry).operations;
-        for (k, leaf_name) in ["block", "len"].iter().enumerate() {
-            match &ops[copy_pos + k].kind {
-                OpKind::FieldRead { base, field, .. } => {
-                    assert_eq!(base, &nested);
-                    assert_eq!(field.name, *leaf_name);
-                }
-                other => panic!(
-                    "expected FieldRead of {leaf_name} immediately before the copy, got {other:?}"
-                ),
-            }
-        }
-        let nwv_pos = ops
-            .iter()
-            .position(|op| {
-                matches!(&op.kind, OpKind::NewWithVtable { owner, vtable }
-                    if owner == "W_ListObject" && *vtable == 4357049520)
-            })
-            .expect("NewWithVtable must be emitted with the captured type pointer");
-        let mut writes: Vec<String> = Vec::new();
-        for op in ops.iter().skip(nwv_pos + 1) {
-            if let OpKind::FieldWrite { base, field, .. } = &op.kind
-                && base == &ret
-            {
-                writes.push(field.name.clone());
-            }
-        }
-        assert_eq!(
-            writes,
-            vec![
-                "allocated".to_string(),
-                "items".to_string(),
-                "strategy".to_string(),
-                "int_items.block".to_string(),
-                "int_items.len".to_string(),
-            ],
-            "finished nested IntArray leaves must become dotted payload stores"
         );
     }
 
@@ -25636,18 +25176,16 @@ mod tests {
         }
     }
 
-    #[test]
-    fn fuse_boxing_alloc_without_layout_keeps_headerless_nonempty_struct_residual() {
-        // The layout-free wrapper classifies every field as Unknown, so a
-        // nonempty headerless struct is not proven Absent
-        // (`has_gcstruct_a_vtable` walks a concrete `_first_struct` chain).
-        type Var = crate::flowspace::model::Variable;
-        let field = |base: &Var, name: &str, owner: &str, value: &Var| OpKind::FieldWrite {
-            base: base.clone(),
-            field: FieldDescriptor::new(name, Some(owner.into())),
-            value: LinkArg::Value(value.clone()),
-            ty: ValueType::Ref(None),
-        };
+    /// A nonempty headerless struct stays residual when every field is
+    /// Unknown (`has_gcstruct_a_vtable`) or the alloc is `malloc_typed`
+    /// (`rewrite_op_malloc` / `UnsupportedMallocFlags` on `nonmovable`).
+    fn check_fuse_boxing_alloc_keeps_headerless_struct_residual(
+        name: &str,
+        malloc: &str,
+        fuse_msg: &str,
+        residual_msg: &str,
+        no_new_msg: &str,
+    ) {
         let mut graph = FunctionGraph::new("test");
         let entry = graph.startblock;
         let payload = graph
@@ -25672,7 +25210,7 @@ mod tests {
                     target: CallTarget::function_path([
                         crate::runtime_names::crates::OBJECT,
                         "lltype",
-                        "malloc_typed_managed",
+                        malloc,
                     ]),
                     args: crate::model::call_args(vec![agg]),
                     result_ty: ValueType::Ref(Some("Weakref".into())),
@@ -25688,91 +25226,40 @@ mod tests {
         assert_eq!(
             fuse_boxing_alloc(&mut graph, &attrs),
             0,
-            "layout-free Unknown must not prove a nonempty headerless struct Absent"
+            "{name}: {fuse_msg}"
         );
         let ops = &graph.block(entry).operations;
         assert!(
             ops.iter().any(|op| matches!(
                 &op.kind,
                 OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, .. }
-                    if segments.last().map(String::as_str) == Some("malloc_typed_managed")
+                    if segments.last().map(String::as_str) == Some(malloc)
             )),
-            "malloc_typed_managed must remain"
+            "{name}: {residual_msg}"
         );
         assert!(
             !ops.iter()
                 .any(|op| matches!(&op.kind, OpKind::New { .. } | OpKind::NewWithVtable { .. })),
-            "neither New nor NewWithVtable may appear"
+            "{name}: {no_new_msg}"
         );
     }
 
     #[test]
-    fn fuse_boxing_alloc_keeps_a_nonmovable_headerless_struct_residual() {
+    fn fuse_boxing_alloc_keeps_headerless_nonempty_struct_residual() {
+        check_fuse_boxing_alloc_keeps_headerless_struct_residual(
+            "layout_free",
+            "malloc_typed_managed",
+            "layout-free Unknown must not prove a nonempty headerless struct Absent",
+            "malloc_typed_managed must remain",
+            "neither New nor NewWithVtable may appear",
+        );
         // `lltype::malloc_typed` is collector-external (immortal, never moves).
-        // `rewrite_op_malloc` raises `UnsupportedMallocFlags` on `nonmovable`;
-        // lowering it to `New` would re-flavor the object into a nursery block.
-        type Var = crate::flowspace::model::Variable;
-        let field = |base: &Var, name: &str, owner: &str, value: &Var| OpKind::FieldWrite {
-            base: base.clone(),
-            field: FieldDescriptor::new(name, Some(owner.into())),
-            value: LinkArg::Value(value.clone()),
-            ty: ValueType::Ref(None),
-        };
-        let mut graph = FunctionGraph::new("test");
-        let entry = graph.startblock;
-        let payload = graph
-            .push_op_var(entry, OpKind::ConstRefAddr(0), true)
-            .unwrap();
-        let agg = graph
-            .push_op_var(
-                entry,
-                OpKind::Call {
-                    target: CallTarget::synthetic_transparent_ctor("Weakref"),
-                    args: crate::model::call_args(vec![]),
-                    result_ty: ValueType::Ref(Some("Weakref".into())),
-                },
-                true,
-            )
-            .unwrap();
-        graph.push_op_var(entry, field(&agg, "weakptr", "Weakref", &payload), false);
-        let ret = graph
-            .push_op_var(
-                entry,
-                OpKind::Call {
-                    target: CallTarget::function_path([
-                        crate::runtime_names::crates::OBJECT,
-                        "lltype",
-                        "malloc_typed",
-                    ]),
-                    args: crate::model::call_args(vec![agg]),
-                    result_ty: ValueType::Ref(Some("Weakref".into())),
-                },
-                true,
-            )
-            .unwrap();
-        graph.set_return(entry, Some(ret));
-        let attrs = std::collections::HashMap::from([(
-            "Weakref".to_string(),
-            vec![("weakptr".to_string(), ValueType::Ref(None))],
-        )]);
-        assert_eq!(
-            fuse_boxing_alloc(&mut graph, &attrs),
-            0,
-            "a nonmovable headerless cluster must stay residual"
-        );
-        let ops = &graph.block(entry).operations;
-        assert!(
-            ops.iter().any(|op| matches!(
-                &op.kind,
-                OpKind::Call { target: CallTarget::FunctionPath { segments, .. }, .. }
-                    if segments.last().map(String::as_str) == Some("malloc_typed")
-            )),
-            "malloc_typed must survive"
-        );
-        assert!(
-            !ops.iter()
-                .any(|op| matches!(&op.kind, OpKind::New { .. } | OpKind::NewWithVtable { .. })),
-            "nonmovable malloc_typed must not lower to New"
+        check_fuse_boxing_alloc_keeps_headerless_struct_residual(
+            "nonmovable",
+            "malloc_typed",
+            "a nonmovable headerless cluster must stay residual",
+            "malloc_typed must survive",
+            "nonmovable malloc_typed must not lower to New",
         );
     }
 

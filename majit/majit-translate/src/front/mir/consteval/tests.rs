@@ -4506,15 +4506,13 @@ fn call_paths_in(graph: &crate::model::FunctionGraph) -> Vec<Vec<String>> {
         .collect()
 }
 
-/// An Opaque `FnPtrCell` Global with a `refs` row is the cell's address,
-/// not a 0-arg Call to the static path.
-#[test]
-fn fnptrcell_opaque_global_emits_bare_const_ref_addr() {
+/// An Opaque Global with a `refs` row is the cell's address, not a
+/// 0-arg Call to the static path.
+fn check_opaque_global_emits_bare_const_ref_addr(name: &str, llbc: majit_charon_reader::Llbc) {
     super::register_foldable_const_lits(Vec::new());
-    let llbc = fnptrcell_global_llbc(serde_json::json!("Opaque"));
     let graph = super::lower_function_with_static_addrs(&llbc, "read_cell", fnptrcell_refs())
-        .expect("FnPtrCell Global lowers");
-    assert_eq!(const_ref_addrs(&graph), vec![0x1111]);
+        .unwrap_or_else(|err| panic!("{name} Global lowers: {err:?}"));
+    assert_eq!(const_ref_addrs(&graph), vec![0x1111], "{name}");
     let cell = graph
         .blocks
         .iter()
@@ -4523,30 +4521,42 @@ fn fnptrcell_opaque_global_emits_bare_const_ref_addr() {
             OpKind::ConstRefAddr(_) => op.result.clone(),
             _ => None,
         })
-        .expect("ConstRefAddr dest");
+        .unwrap_or_else(|| panic!("{name}: ConstRefAddr dest"));
     assert_eq!(
         crate::model::FunctionGraph::concretetype_of(&cell),
         crate::model::ConcreteType::Signed,
-        "llmemory.Address getkind is int"
+        "{name}: llmemory.Address getkind is int"
     );
     assert!(
         matches!(
             cell.concretetype(),
             Some(crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Address)
         ),
-        "FnPtrCell address is Address, got {:?}",
+        "{name}: address is Address, got {:?}",
         cell.concretetype()
     );
     assert_eq!(
         nullary_calls_ending(&graph, "CELL"),
         0,
-        "FnPtrCell Global must not residualize: {graph:?}"
+        "{name}: Global must not residualize: {graph:?}"
     );
     assert!(
         call_paths_in(&graph).iter().all(
             |segments| segments.last().map(String::as_str) != Some("__cast_instance_intrinsic")
         ),
-        "Opaque FnPtrCell must not wrap ConstRefAddr: {graph:?}"
+        "{name}: Opaque Global must not wrap ConstRefAddr: {graph:?}"
+    );
+}
+
+#[test]
+fn opaque_global_emits_bare_const_ref_addr() {
+    check_opaque_global_emits_bare_const_ref_addr(
+        "FnPtrCell",
+        fnptrcell_global_llbc(serde_json::json!("Opaque")),
+    );
+    check_opaque_global_emits_bare_const_ref_addr(
+        "OnceLock<fn>",
+        oncelock_fn_global_llbc(serde_json::json!("Opaque"), None),
     );
 }
 
@@ -4911,50 +4921,6 @@ fn oncelock_fn_struct_kind() -> serde_json::Value {
         {"name": "once", "ty": {"Scalar": {"Integer": {"Unsigned": "Usize"}}}, "attr_info": null},
         {"name": "value", "ty": i64_fn_ptr(), "attr_info": null}
     ]})
-}
-
-/// An Opaque `OnceLock<fn>` Global with a `refs` row is the cell's address,
-/// not a 0-arg Call to the static path.
-#[test]
-fn oncelock_fn_opaque_global_emits_bare_const_ref_addr() {
-    super::register_foldable_const_lits(Vec::new());
-    let llbc = oncelock_fn_global_llbc(serde_json::json!("Opaque"), None);
-    let graph = super::lower_function_with_static_addrs(&llbc, "read_cell", fnptrcell_refs())
-        .expect("OnceLock<fn> Global lowers");
-    assert_eq!(const_ref_addrs(&graph), vec![0x1111]);
-    let cell = graph
-        .blocks
-        .iter()
-        .flat_map(|block| &block.operations)
-        .find_map(|op| match op.kind {
-            OpKind::ConstRefAddr(_) => op.result.clone(),
-            _ => None,
-        })
-        .expect("ConstRefAddr dest");
-    assert_eq!(
-        crate::model::FunctionGraph::concretetype_of(&cell),
-        crate::model::ConcreteType::Signed,
-        "llmemory.Address getkind is int"
-    );
-    assert!(
-        matches!(
-            cell.concretetype(),
-            Some(crate::translator::rtyper::lltypesystem::lltype::LowLevelType::Address)
-        ),
-        "OnceLock<fn> address is Address, got {:?}",
-        cell.concretetype()
-    );
-    assert_eq!(
-        nullary_calls_ending(&graph, "CELL"),
-        0,
-        "OnceLock<fn> Global must not residualize: {graph:?}"
-    );
-    assert!(
-        call_paths_in(&graph).iter().all(
-            |segments| segments.last().map(String::as_str) != Some("__cast_instance_intrinsic")
-        ),
-        "Opaque OnceLock<fn> must not wrap ConstRefAddr: {graph:?}"
-    );
 }
 
 /// A refs-row `OnceLock<fn>` static stays `llmemory.Address`

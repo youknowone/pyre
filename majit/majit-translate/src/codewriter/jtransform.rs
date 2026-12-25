@@ -32592,34 +32592,47 @@ mod tests {
 
     /// An unnamed helper emits the host-refusal abort before the original op.
     #[test]
-    fn an_unnamed_int_str_helper_aborts_before_the_original_op() {
-        let (graph, _n_var) = int_str_graph();
-        let config = GraphTransformConfig {
-            int_str_helper: String::new(),
-            ..Default::default()
-        };
-        let transformed = Transformer::new(&config).transform(&graph);
-        let ops = &transformed.graph.block(graph.startblock).operations;
-        assert!(
-            !ops.iter()
-                .any(|op| matches!(op.kind, OpKind::CallResidual { .. })),
-            "no helper is named, so nothing is called: {ops:?}",
-        );
-        assert!(
-            matches!(
-                &ops[1].kind,
-                OpKind::Abort {
-                    kind: crate::model::UnknownKind::UnsupportedExpr {
-                        variant: crate::model::UnsupportedExprKind::HostHelperRefused,
-                    },
-                }
-            ),
-            "the host refusal must be explicit: {ops:?}",
-        );
-        assert!(
-            matches!(&ops[2].kind, OpKind::UnaryOp { op: name, .. } if name == "str"),
-            "the original op stays residual after the abort: {ops:?}",
-        );
+    fn unnamed_str_helpers_abort_before_the_original_op() {
+        let cases: [(
+            &str,
+            fn() -> (FunctionGraph, crate::flowspace::model::Variable),
+            fn(&mut GraphTransformConfig),
+        ); 3] = [
+            ("int", int_str_graph, |c| c.int_str_helper = String::new()),
+            ("float", float_str_graph, |c| {
+                c.float_str_helper = String::new()
+            }),
+            ("rust_string", rust_string_str_graph, |c| {
+                c.rust_string_str_helper = String::new()
+            }),
+        ];
+        for (name, build, set) in cases {
+            let (graph, _) = build();
+            let mut config = GraphTransformConfig::default();
+            set(&mut config);
+            let transformed = Transformer::new(&config).transform(&graph);
+            let ops = &transformed.graph.block(graph.startblock).operations;
+            assert!(
+                !ops.iter()
+                    .any(|op| matches!(op.kind, OpKind::CallResidual { .. })),
+                "{name}: no helper is named, so nothing is called: {ops:?}",
+            );
+            assert!(
+                matches!(
+                    &ops[1].kind,
+                    OpKind::Abort {
+                        kind: crate::model::UnknownKind::UnsupportedExpr {
+                            variant: crate::model::UnsupportedExprKind::HostHelperRefused,
+                        },
+                    }
+                ),
+                "{name}: the host refusal must be explicit: {ops:?}",
+            );
+            assert!(
+                matches!(&ops[2].kind, OpKind::UnaryOp { op: opname, .. } if opname == "str"),
+                "{name}: the original op stays residual after the abort: {ops:?}",
+            );
+        }
     }
 
     /// `str(float)` over a Float operand, as one graph, for the tests below.
@@ -32679,38 +32692,6 @@ mod tests {
             }
             other => panic!("expected CallResidual, got {other:?}"),
         }
-    }
-
-    /// An unnamed helper emits the host-refusal abort before the original op.
-    #[test]
-    fn an_unnamed_float_str_helper_aborts_before_the_original_op() {
-        let (graph, _x_var) = float_str_graph();
-        let config = GraphTransformConfig {
-            float_str_helper: String::new(),
-            ..Default::default()
-        };
-        let transformed = Transformer::new(&config).transform(&graph);
-        let ops = &transformed.graph.block(graph.startblock).operations;
-        assert!(
-            !ops.iter()
-                .any(|op| matches!(op.kind, OpKind::CallResidual { .. })),
-            "no helper is named, so nothing is called: {ops:?}",
-        );
-        assert!(
-            matches!(
-                &ops[1].kind,
-                OpKind::Abort {
-                    kind: crate::model::UnknownKind::UnsupportedExpr {
-                        variant: crate::model::UnsupportedExprKind::HostHelperRefused,
-                    },
-                }
-            ),
-            "the host refusal must be explicit: {ops:?}",
-        );
-        assert!(
-            matches!(&ops[2].kind, OpKind::UnaryOp { op: name, .. } if name == "str"),
-            "the original op stays residual after the abort: {ops:?}",
-        );
     }
 
     /// `str(s)` over a rust-heap `String` operand (`{cap, ptr, len}`).
@@ -33654,37 +33635,6 @@ mod tests {
         assert!(
             matches!(&ops[1].kind, OpKind::ConstFnAddr { value, .. } if *value == expected),
             "the fnptr names the configured helper, not this layer's default",
-        );
-    }
-
-    #[test]
-    fn an_unnamed_rust_string_str_helper_aborts_before_the_original_op() {
-        let (graph, _s_var) = rust_string_str_graph();
-        let config = GraphTransformConfig {
-            rust_string_str_helper: String::new(),
-            ..Default::default()
-        };
-        let transformed = Transformer::new(&config).transform(&graph);
-        let ops = &transformed.graph.block(graph.startblock).operations;
-        assert!(
-            !ops.iter()
-                .any(|op| matches!(op.kind, OpKind::CallResidual { .. })),
-            "no helper is named, so nothing is called: {ops:?}",
-        );
-        assert!(
-            matches!(
-                &ops[1].kind,
-                OpKind::Abort {
-                    kind: crate::model::UnknownKind::UnsupportedExpr {
-                        variant: crate::model::UnsupportedExprKind::HostHelperRefused,
-                    },
-                }
-            ),
-            "the host refusal must be explicit: {ops:?}",
-        );
-        assert!(
-            matches!(&ops[2].kind, OpKind::UnaryOp { op: name, .. } if name == "str"),
-            "the original op stays residual after the abort: {ops:?}",
         );
     }
 
@@ -40243,33 +40193,20 @@ mod tests {
     }
 
     #[test]
-    fn record_exact_value_str_ptr_const_unused_is_defined_by_conststr() {
-        let c = strptr_const();
-        assert_record_exact_value_ref_const_defined(c.clone(), false, |kind| match kind {
-            OpKind::LoweredBlackholeOp { opname, args } => {
-                opname == "ref_copy"
-                    && matches!(
-                        args.as_slice(),
-                        [LinkArg::Const(got)] if got.value == c.value
-                    )
-            }
-            _ => false,
-        });
-    }
-
-    #[test]
-    fn record_exact_value_str_ptr_const_used_is_defined_by_conststr() {
-        let c = strptr_const();
-        assert_record_exact_value_ref_const_defined(c.clone(), true, |kind| match kind {
-            OpKind::LoweredBlackholeOp { opname, args } => {
-                opname == "ref_copy"
-                    && matches!(
-                        args.as_slice(),
-                        [LinkArg::Const(got)] if got.value == c.value
-                    )
-            }
-            _ => false,
-        });
+    fn record_exact_value_str_ptr_const_is_defined_by_conststr() {
+        for used in [false, true] {
+            let c = strptr_const();
+            assert_record_exact_value_ref_const_defined(c.clone(), used, |kind| match kind {
+                OpKind::LoweredBlackholeOp { opname, args } => {
+                    opname == "ref_copy"
+                        && matches!(
+                            args.as_slice(),
+                            [LinkArg::Const(got)] if got.value == c.value
+                        )
+                }
+                _ => false,
+            });
+        }
     }
 
     #[test]
@@ -43196,354 +43133,201 @@ mod tests {
         );
     }
 
-    /// `ssa.py` `SSA_to_SSI` `record_used_var(block.exitswitch)`: the
-    /// discriminant FieldRead lives in the marker block and the switch
-    /// uses a `Variable.copy()` inputarg. `none_switch_zero_like_constant`
-    /// must follow that link; otherwise the FieldRead stays and flatten
-    /// emits `getfield_gc_i` of the Void marker Option.
+    /// `ssa.py` `SSA_to_SSI` `record_used_var(block.exitswitch)` and production
+    /// `if let Some(result) = jit_merge_point(...)`: the Void marker Option
+    /// discriminant is folded so flatten does not emit `getfield_gc_i`.
     #[test]
-    fn autoreds_portal_marker_none_folds_ssi_discriminant_copy_switch() {
+    fn autoreds_portal_marker_none_folds_discriminant_switch() {
         use crate::codewriter::call::CallControl;
         use crate::flowspace::model::ConstValue;
         use crate::model::{ExitCase, ExitSwitch, FieldDescriptor, Link};
         use crate::parse::CallPath;
 
-        let mut graph = FunctionGraph::new("autoreds_portal_marker_ssi_disc");
-        let (switch_block, switch_args) = graph.create_block_with_arg_vars(2);
-        let (none_body, none_args) = graph.create_block_with_arg_vars(1);
-        let (some_arm, some_args) = graph.create_block_with_arg_vars(1);
-        for _ in 0..3 {
-            let _ = graph.create_block();
-        }
-        let marker = graph.create_block();
-        graph.startblock = marker;
-        assert!(
-            marker.0 > switch_block.0,
-            "portal startblock must sit after the SSI switch in storage: marker={marker:?} switch={switch_block:?}"
-        );
+        for (name, disc_pure, none_is_int_zero) in [
+            ("autoreds_portal_marker_ssi_disc", false, true), // none_switch_zero_like_constant Int(0)
+            ("autoreds_portal_marker_if_let_some", true, false), // SwitchInt Some Int(1) + None "default"
+        ] {
+            let mut graph = FunctionGraph::new(name);
+            let (switch_block, switch_args) = graph.create_block_with_arg_vars(2);
+            let (none_body, none_args) = graph.create_block_with_arg_vars(1);
+            let (some_arm, some_args) = graph.create_block_with_arg_vars(1);
+            for _ in 0..3 {
+                let _ = graph.create_block();
+            }
+            let marker = graph.create_block();
+            graph.startblock = marker;
+            assert!(
+                marker.0 > switch_block.0,
+                "{name}: portal startblock must sit after the SSI switch in storage: marker={marker:?} switch={switch_block:?}"
+            );
 
-        let green = graph.alloc_value_var();
-        let red = graph.alloc_value_var();
-        FunctionGraph::set_concretetype_of_inline(&green, ConcreteType::GcRef);
-        FunctionGraph::set_concretetype_of_inline(&red, ConcreteType::Signed);
-        FunctionGraph::set_concretetype_of_inline(&switch_args[0], ConcreteType::Signed);
-        FunctionGraph::set_concretetype_of_inline(&switch_args[1], ConcreteType::Signed);
-        FunctionGraph::set_concretetype_of_inline(&none_args[0], ConcreteType::Signed);
-        FunctionGraph::set_concretetype_of_inline(&some_args[0], ConcreteType::GcRef);
-        graph.blocks[marker.0].inputargs = vec![green.clone(), red.clone()];
+            let green = graph.alloc_value_var();
+            let red = graph.alloc_value_var();
+            FunctionGraph::set_concretetype_of_inline(&green, ConcreteType::GcRef);
+            FunctionGraph::set_concretetype_of_inline(&red, ConcreteType::Signed);
+            FunctionGraph::set_concretetype_of_inline(&switch_args[0], ConcreteType::Signed);
+            FunctionGraph::set_concretetype_of_inline(&switch_args[1], ConcreteType::Signed);
+            FunctionGraph::set_concretetype_of_inline(&none_args[0], ConcreteType::Signed);
+            FunctionGraph::set_concretetype_of_inline(&some_args[0], ConcreteType::GcRef);
+            graph.blocks[marker.0].inputargs = vec![green.clone(), red.clone()];
 
-        let receiver = graph
-            .push_op_var(marker, OpKind::ConstRefNull, true)
-            .unwrap();
-        let opt = graph
-            .push_op_var(
+            let receiver = graph
+                .push_op_var(marker, OpKind::ConstRefNull, true)
+                .unwrap();
+            let opt = graph
+                .push_op_var(
+                    marker,
+                    OpKind::Call {
+                        target: CallTarget::method(
+                            "jit_merge_point",
+                            Some("TupleHashJitDriver".into()),
+                        ),
+                        args: crate::model::call_args(vec![receiver, green.clone(), red.clone()]),
+                        result_ty: ValueType::Ref(None),
+                    },
+                    true,
+                )
+                .expect("marker call defines the Option result");
+            let disc = graph
+                .push_op_var(
+                    marker,
+                    OpKind::FieldRead {
+                        base: opt,
+                        field: FieldDescriptor::new("__discriminant", Some("Option".into())),
+                        ty: ValueType::Int,
+                        pure: disc_pure,
+                    },
+                    true,
+                )
+                .expect("discriminant FieldRead in the marker block");
+            graph.closeblock(
                 marker,
-                OpKind::Call {
-                    target: CallTarget::method(
-                        "jit_merge_point",
-                        Some("TupleHashJitDriver".into()),
-                    ),
-                    args: crate::model::call_args(vec![receiver, green.clone(), red.clone()]),
-                    result_ty: ValueType::Ref(None),
-                },
-                true,
-            )
-            .expect("marker call defines the Option result");
-        let disc = graph
-            .push_op_var(
-                marker,
-                OpKind::FieldRead {
-                    base: opt,
-                    field: FieldDescriptor::new("__discriminant", Some("Option".into())),
-                    ty: ValueType::Int,
-                    pure: false,
-                },
-                true,
-            )
-            .expect("discriminant FieldRead in the marker block");
-        graph.closeblock(
-            marker,
-            vec![Link::from_variables(
-                &graph,
-                vec![disc, red.clone()],
-                switch_block,
-                None,
-            )],
-        );
+                vec![Link::from_variables(
+                    &graph,
+                    vec![disc, red.clone()],
+                    switch_block,
+                    None,
+                )],
+            );
 
-        graph.block_mut(switch_block).exitswitch = Some(ExitSwitch::Value(switch_args[0].clone()));
-        let none_link = Link::from_variables(
-            &graph,
-            vec![switch_args[1].clone()],
-            none_body,
-            Some(ExitCase::Const(ConstValue::Int(0))),
-        )
-        .with_llexitcase_from_exitcase();
-        let some_link = Link::from_variables(
-            &graph,
-            vec![switch_args[0].clone()],
-            some_arm,
-            Some(ExitCase::Const(ConstValue::Int(1))),
-        )
-        .with_llexitcase_from_exitcase();
-        graph.closeblock(switch_block, vec![none_link, some_link]);
-        let payload = graph
-            .push_op_var(
-                some_arm,
-                OpKind::FieldRead {
-                    base: some_args[0].clone(),
-                    field: FieldDescriptor::new("__pos_0", Some("Option".into())),
-                    ty: ValueType::Int,
-                    pure: false,
-                },
-                true,
-            )
-            .expect("Some-arm payload FieldRead");
-        graph.set_return(some_arm, Some(payload));
-        graph.set_return(none_body, Some(none_args[0].clone()));
-
-        let mut cc = CallControl::new();
-        cc.setup_jitdriver(
-            CallPath::from_segments(["autoreds_portal_marker_ssi_disc"]),
-            vec!["greenkey".to_string()],
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            true,
-            Vec::new(),
-            Vec::new(),
-            CallPath::from_segments(["autoreds_portal_marker_ssi_disc"]),
-        );
-        let result = Transformer::new(&GraphTransformConfig::default())
-            .with_callcontrol(&mut cc)
-            .with_portal_jd(Some(0))
-            .transform(&graph);
-        let rewritten = &result.graph;
-        assert_eq!(rewritten.startblock, marker);
-        let marker_block = rewritten.block(marker);
-        assert!(
-            marker_block
-                .operations
-                .iter()
-                .any(|op| matches!(op.kind, OpKind::JitMergePoint { .. })),
-            "portal marker must lower to JitMergePoint: {:?}",
-            marker_block.operations
-        );
-        let mut cursor = rewritten.startblock;
-        let mut seen = std::collections::HashSet::new();
-        let mut reached_none = false;
-        while seen.insert(cursor.0) {
-            let block = rewritten.block(cursor);
-            if cursor == some_arm {
-                panic!(
-                    "Some arm must be unreachable after the SSI None fold; ops={:?}",
-                    block.operations
+            graph.block_mut(switch_block).exitswitch =
+                Some(ExitSwitch::Value(switch_args[0].clone()));
+            if none_is_int_zero {
+                let none_link = Link::from_variables(
+                    &graph,
+                    vec![switch_args[1].clone()],
+                    none_body,
+                    Some(ExitCase::Const(ConstValue::Int(0))),
+                )
+                .with_llexitcase_from_exitcase();
+                let some_link = Link::from_variables(
+                    &graph,
+                    vec![switch_args[0].clone()],
+                    some_arm,
+                    Some(ExitCase::Const(ConstValue::Int(1))),
+                )
+                .with_llexitcase_from_exitcase();
+                graph.closeblock(switch_block, vec![none_link, some_link]);
+            } else {
+                let some_link = Link::from_variables(
+                    &graph,
+                    vec![switch_args[0].clone()],
+                    some_arm,
+                    Some(ExitCase::Const(ConstValue::Int(1))),
+                )
+                .with_llexitcase_from_exitcase();
+                let none_link = Link::from_variables(
+                    &graph,
+                    vec![switch_args[1].clone()],
+                    none_body,
+                    Some(ExitCase::Const(ConstValue::UniStr("default".into()))),
                 );
+                graph.closeblock(switch_block, vec![some_link, none_link]);
             }
-            if cursor == none_body {
-                reached_none = true;
-                break;
-            }
-            assert!(
-                block.exitswitch.is_none(),
-                "block {cursor:?} still switches: {:?}",
-                block.exitswitch
+            let payload = graph
+                .push_op_var(
+                    some_arm,
+                    OpKind::FieldRead {
+                        base: some_args[0].clone(),
+                        field: FieldDescriptor::new("__pos_0", Some("Option".into())),
+                        ty: ValueType::Int,
+                        pure: false,
+                    },
+                    true,
+                )
+                .expect("Some-arm payload FieldRead");
+            graph.set_return(some_arm, Some(payload));
+            graph.set_return(none_body, Some(none_args[0].clone()));
+
+            let mut cc = CallControl::new();
+            cc.setup_jitdriver(
+                CallPath::from_segments([name]),
+                vec!["greenkey".to_string()],
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                true,
+                Vec::new(),
+                Vec::new(),
+                CallPath::from_segments([name]),
             );
-            assert_eq!(
-                block.exits.len(),
-                1,
-                "block {cursor:?} exits={:?} ops={:?}",
-                block.exits,
-                block.operations
-            );
+            let result = Transformer::new(&GraphTransformConfig::default())
+                .with_callcontrol(&mut cc)
+                .with_portal_jd(Some(0))
+                .transform(&graph);
+            let rewritten = &result.graph;
+            assert_eq!(rewritten.startblock, marker, "{name}");
+            let marker_block = rewritten.block(marker);
             assert!(
-                block
+                marker_block
                     .operations
                     .iter()
-                    .all(|op| !matches!(op.kind, OpKind::FieldRead { .. })),
-                "SSI discriminant copy must drop getfield_gc_i of the Option: {:?}",
-                block.operations
+                    .any(|op| matches!(op.kind, OpKind::JitMergePoint { .. })),
+                "{name}: portal marker must lower to JitMergePoint: {:?}",
+                marker_block.operations
             );
-            cursor = block.exits[0].target;
-        }
-        assert!(
-            reached_none,
-            "portal continuation must reach the None arm; last={cursor:?}"
-        );
-    }
-
-    /// Production `if let Some(result) = jit_merge_point(...)`: SwitchInt
-    /// keeps the Some tag (`Int(1)`) and None as `"default"` — no 0-like
-    /// `llexitcase`. Flatten still emitted `getfield_gc_i_pure` of the
-    /// Void marker Option (`tuple_hash_portal_portal` pc 24).
-    #[test]
-    fn autoreds_portal_marker_none_folds_if_let_some_default() {
-        use crate::codewriter::call::CallControl;
-        use crate::flowspace::model::ConstValue;
-        use crate::model::{ExitCase, ExitSwitch, FieldDescriptor, Link};
-        use crate::parse::CallPath;
-
-        let mut graph = FunctionGraph::new("autoreds_portal_marker_if_let_some");
-        let (switch_block, switch_args) = graph.create_block_with_arg_vars(2);
-        let (none_body, none_args) = graph.create_block_with_arg_vars(1);
-        let (some_arm, some_args) = graph.create_block_with_arg_vars(1);
-        for _ in 0..3 {
-            let _ = graph.create_block();
-        }
-        let marker = graph.create_block();
-        graph.startblock = marker;
-        assert!(
-            marker.0 > switch_block.0,
-            "portal startblock must sit after the SSI switch in storage: marker={marker:?} switch={switch_block:?}"
-        );
-
-        let green = graph.alloc_value_var();
-        let red = graph.alloc_value_var();
-        FunctionGraph::set_concretetype_of_inline(&green, ConcreteType::GcRef);
-        FunctionGraph::set_concretetype_of_inline(&red, ConcreteType::Signed);
-        FunctionGraph::set_concretetype_of_inline(&switch_args[0], ConcreteType::Signed);
-        FunctionGraph::set_concretetype_of_inline(&switch_args[1], ConcreteType::Signed);
-        FunctionGraph::set_concretetype_of_inline(&none_args[0], ConcreteType::Signed);
-        FunctionGraph::set_concretetype_of_inline(&some_args[0], ConcreteType::GcRef);
-        graph.blocks[marker.0].inputargs = vec![green.clone(), red.clone()];
-
-        let receiver = graph
-            .push_op_var(marker, OpKind::ConstRefNull, true)
-            .unwrap();
-        let opt = graph
-            .push_op_var(
-                marker,
-                OpKind::Call {
-                    target: CallTarget::method(
-                        "jit_merge_point",
-                        Some("TupleHashJitDriver".into()),
-                    ),
-                    args: crate::model::call_args(vec![receiver, green.clone(), red.clone()]),
-                    result_ty: ValueType::Ref(None),
-                },
-                true,
-            )
-            .expect("marker call defines the Option result");
-        let disc = graph
-            .push_op_var(
-                marker,
-                OpKind::FieldRead {
-                    base: opt,
-                    field: FieldDescriptor::new("__discriminant", Some("Option".into())),
-                    ty: ValueType::Int,
-                    pure: true,
-                },
-                true,
-            )
-            .expect("discriminant FieldRead in the marker block");
-        graph.closeblock(
-            marker,
-            vec![Link::from_variables(
-                &graph,
-                vec![disc, red.clone()],
-                switch_block,
-                None,
-            )],
-        );
-
-        graph.block_mut(switch_block).exitswitch = Some(ExitSwitch::Value(switch_args[0].clone()));
-        let some_link = Link::from_variables(
-            &graph,
-            vec![switch_args[0].clone()],
-            some_arm,
-            Some(ExitCase::Const(ConstValue::Int(1))),
-        )
-        .with_llexitcase_from_exitcase();
-        let none_link = Link::from_variables(
-            &graph,
-            vec![switch_args[1].clone()],
-            none_body,
-            Some(ExitCase::Const(ConstValue::UniStr("default".into()))),
-        );
-        graph.closeblock(switch_block, vec![some_link, none_link]);
-        let payload = graph
-            .push_op_var(
-                some_arm,
-                OpKind::FieldRead {
-                    base: some_args[0].clone(),
-                    field: FieldDescriptor::new("__pos_0", Some("Option".into())),
-                    ty: ValueType::Int,
-                    pure: false,
-                },
-                true,
-            )
-            .expect("Some-arm payload FieldRead");
-        graph.set_return(some_arm, Some(payload));
-        graph.set_return(none_body, Some(none_args[0].clone()));
-
-        let mut cc = CallControl::new();
-        cc.setup_jitdriver(
-            CallPath::from_segments(["autoreds_portal_marker_if_let_some"]),
-            vec!["greenkey".to_string()],
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            true,
-            Vec::new(),
-            Vec::new(),
-            CallPath::from_segments(["autoreds_portal_marker_if_let_some"]),
-        );
-        let result = Transformer::new(&GraphTransformConfig::default())
-            .with_callcontrol(&mut cc)
-            .with_portal_jd(Some(0))
-            .transform(&graph);
-        let rewritten = &result.graph;
-        assert_eq!(rewritten.startblock, marker);
-        let marker_block = rewritten.block(marker);
-        assert!(
-            marker_block
-                .operations
-                .iter()
-                .any(|op| matches!(op.kind, OpKind::JitMergePoint { .. })),
-            "portal marker must lower to JitMergePoint: {:?}",
-            marker_block.operations
-        );
-        let mut cursor = rewritten.startblock;
-        let mut seen = std::collections::HashSet::new();
-        let mut reached_none = false;
-        while seen.insert(cursor.0) {
-            let block = rewritten.block(cursor);
-            if cursor == some_arm {
-                panic!(
-                    "Some arm must be unreachable after the if-let None fold; ops={:?}",
+            let mut cursor = rewritten.startblock;
+            let mut seen = std::collections::HashSet::new();
+            let mut reached_none = false;
+            while seen.insert(cursor.0) {
+                let block = rewritten.block(cursor);
+                if cursor == some_arm {
+                    panic!(
+                        "{name}: Some arm must be unreachable after the None fold; ops={:?}",
+                        block.operations
+                    );
+                }
+                if cursor == none_body {
+                    reached_none = true;
+                    break;
+                }
+                assert!(
+                    block.exitswitch.is_none(),
+                    "{name}: block {cursor:?} still switches: {:?}",
+                    block.exitswitch
+                );
+                assert_eq!(
+                    block.exits.len(),
+                    1,
+                    "{name}: block {cursor:?} exits={:?} ops={:?}",
+                    block.exits,
                     block.operations
                 );
-            }
-            if cursor == none_body {
-                reached_none = true;
-                break;
+                assert!(
+                    block
+                        .operations
+                        .iter()
+                        .all(|op| !matches!(op.kind, OpKind::FieldRead { .. })),
+                    "{name}: discriminant copy must drop getfield_gc_i of the Option: {:?}",
+                    block.operations
+                );
+                cursor = block.exits[0].target;
             }
             assert!(
-                block.exitswitch.is_none(),
-                "block {cursor:?} still switches: {:?}",
-                block.exitswitch
+                reached_none,
+                "{name}: portal continuation must reach the None arm; last={cursor:?}"
             );
-            assert_eq!(
-                block.exits.len(),
-                1,
-                "block {cursor:?} exits={:?} ops={:?}",
-                block.exits,
-                block.operations
-            );
-            assert!(
-                block
-                    .operations
-                    .iter()
-                    .all(|op| !matches!(op.kind, OpKind::FieldRead { .. })),
-                "if-let Some default must drop getfield_gc_i of the Option: {:?}",
-                block.operations
-            );
-            cursor = block.exits[0].target;
         }
-        assert!(
-            reached_none,
-            "portal continuation must take the default None arm; last={cursor:?}"
-        );
     }
 
     /// Production `tuple_hash_portal_portal`: flatten concatenates the
@@ -52941,201 +52725,124 @@ mod tests {
         );
     }
 
-    /// Producer `object_space` (`FUNC.RESULT` Ref, dest Void) then
-    /// consumer `w_base_exception` (`FUNC.ARGS` Ref). The producer
-    /// result register is the consumer receiver; no ConstRefAddr.
+    /// Producer `object_space` (`FUNC.RESULT` Ref, dest Void) then consumer
+    /// `w_base_exception` (`FUNC.ARGS` Ref). A declared `return_type` or
+    /// `residual_return_type` restamps the Void dest so the producer result
+    /// is the consumer receiver; no ConstRefAddr.
     #[test]
-    fn declared_ref_void_producer_result_feeds_ref_consumer_receiver() {
+    fn void_producer_ref_result_feeds_ref_consumer_receiver() {
         use crate::call::CallControl;
 
-        let mut producer = FunctionGraph::new("object_space").with_return_type("ObjSpace");
-        producer.set_return(producer.startblock, None);
+        for (name, declared) in [
+            ("declared", true),  // with_return_type("ObjSpace")
+            ("residual", false), // residual_return_type "ref"
+        ] {
+            let mut producer = FunctionGraph::new("object_space");
+            if declared {
+                producer = producer.with_return_type("ObjSpace");
+            } else {
+                producer.residual_return_type = Some("ref".into());
+            }
+            producer.set_return(producer.startblock, None);
 
-        let mut consumer = FunctionGraph::new("w_base_exception");
-        let self_var = consumer.alloc_value_var();
-        consumer.push_inputarg_var(consumer.startblock, self_var.clone());
-        consumer.push_op_with_result_var(
-            consumer.startblock,
-            OpKind::input("self", ValueType::Ref(None)),
-            self_var,
-        );
-        consumer.set_return(consumer.startblock, None);
+            let mut consumer = FunctionGraph::new("w_base_exception");
+            let self_var = consumer.alloc_value_var();
+            consumer.push_inputarg_var(consumer.startblock, self_var.clone());
+            consumer.push_op_with_result_var(
+                consumer.startblock,
+                OpKind::input("self", ValueType::Ref(None)),
+                self_var,
+            );
+            consumer.set_return(consumer.startblock, None);
 
-        let mut cc = CallControl::new();
-        cc.register_function_graph(
-            crate::parse::CallPath::from_segments(["object_space"]),
-            producer,
-        );
-        cc.register_function_graph(
-            crate::parse::CallPath::from_segments(["w_base_exception"]),
-            consumer.with_return_type("W_Root"),
-        );
-        cc.find_all_graphs_for_tests();
+            let mut cc = CallControl::new();
+            cc.register_function_graph(
+                crate::parse::CallPath::from_segments(["object_space"]),
+                producer,
+            );
+            cc.register_function_graph(
+                crate::parse::CallPath::from_segments(["w_base_exception"]),
+                consumer.with_return_type("W_Root"),
+            );
+            cc.find_all_graphs_for_tests();
 
-        let mut caller = FunctionGraph::new("cached_base_exception");
-        let space = caller.alloc_value_var_with_type(ConcreteType::Void);
-        caller.push_op_with_result_var(
-            caller.startblock,
-            OpKind::Call {
-                target: CallTarget::function_path(["object_space"]),
-                args: crate::model::call_args(vec![]),
-                result_ty: ValueType::Void,
-            },
-            space.clone(),
-        );
-        let exc = caller.alloc_value_var_with_type(ConcreteType::GcRef);
-        caller.push_op_with_result_var(
-            caller.startblock,
-            OpKind::Call {
-                target: CallTarget::function_path(["w_base_exception"]),
-                args: crate::model::call_args(vec![space.clone()]),
-                result_ty: ValueType::Ref(None),
-            },
-            exc.clone(),
-        );
-        caller.set_return(caller.startblock, Some(exc));
+            let mut caller = FunctionGraph::new("cached_base_exception");
+            let space = caller.alloc_value_var_with_type(ConcreteType::Void);
+            caller.push_op_with_result_var(
+                caller.startblock,
+                OpKind::Call {
+                    target: CallTarget::function_path(["object_space"]),
+                    args: crate::model::call_args(vec![]),
+                    result_ty: ValueType::Void,
+                },
+                space.clone(),
+            );
+            let exc = caller.alloc_value_var_with_type(ConcreteType::GcRef);
+            caller.push_op_with_result_var(
+                caller.startblock,
+                OpKind::Call {
+                    target: CallTarget::function_path(["w_base_exception"]),
+                    args: crate::model::call_args(vec![space.clone()]),
+                    result_ty: ValueType::Ref(None),
+                },
+                exc.clone(),
+            );
+            caller.set_return(caller.startblock, Some(exc));
 
-        let config = GraphTransformConfig::default();
-        let transformed = Transformer::new(&config)
-            .with_callcontrol(&mut cc)
-            .transform(&caller);
-        let ops = &transformed.graph.block(caller.startblock).operations;
-        assert!(
-            !ops.iter()
-                .any(|op| matches!(op.kind, OpKind::ConstRefAddr(_))),
-            "receiver comes from the producer result, not a materialized constant: {ops:?}"
-        );
-        let inlines: Vec<_> = ops
-            .iter()
-            .filter_map(|op| match &op.kind {
-                OpKind::InlineCall {
-                    jitcode,
-                    args_r,
-                    result_kind,
-                    arg_classes,
-                    ..
-                } => Some((
-                    jitcode.0.name.as_str(),
-                    args_r.clone(),
-                    *result_kind,
-                    arg_classes.clone(),
-                    op.result.clone(),
-                )),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(inlines.len(), 2, "expected producer then consumer: {ops:?}");
-        assert_eq!(inlines[0].0, "object_space");
-        assert!(inlines[0].1.is_empty(), "object_space takes no args");
-        assert_eq!(
-            inlines[0].2, 'r',
-            "declared Ref RESULT encodes a result register, not NO_RETURN_REG"
-        );
-        assert_eq!(inlines[0].4, Some(space.clone()));
-        assert_eq!(FunctionGraph::concretetype_of(&space), ConcreteType::GcRef);
-        assert_eq!(inlines[1].0, "w_base_exception");
-        assert_eq!(inlines[1].1, vec![space.clone()]);
-        assert_eq!(inlines[1].2, 'r');
-        assert_eq!(inlines[1].3, "r");
-    }
-
-    /// Look-inside producer with unstamped `return_type` still carries
-    /// FUNC.RESULT on `residual_return_type`. That token must restamp a
-    /// Void dest so the consumer's Ref actual is the producer result.
-    #[test]
-    fn residual_ref_void_producer_result_feeds_ref_consumer_receiver() {
-        use crate::call::CallControl;
-
-        let mut producer = FunctionGraph::new("object_space");
-        producer.set_return(producer.startblock, None);
-        producer.residual_return_type = Some("ref".into());
-
-        let mut consumer = FunctionGraph::new("w_base_exception");
-        let self_var = consumer.alloc_value_var();
-        consumer.push_inputarg_var(consumer.startblock, self_var.clone());
-        consumer.push_op_with_result_var(
-            consumer.startblock,
-            OpKind::input("self", ValueType::Ref(None)),
-            self_var,
-        );
-        consumer.set_return(consumer.startblock, None);
-
-        let mut cc = CallControl::new();
-        cc.register_function_graph(
-            crate::parse::CallPath::from_segments(["object_space"]),
-            producer,
-        );
-        cc.register_function_graph(
-            crate::parse::CallPath::from_segments(["w_base_exception"]),
-            consumer.with_return_type("W_Root"),
-        );
-        cc.find_all_graphs_for_tests();
-
-        let mut caller = FunctionGraph::new("cached_base_exception");
-        let space = caller.alloc_value_var_with_type(ConcreteType::Void);
-        caller.push_op_with_result_var(
-            caller.startblock,
-            OpKind::Call {
-                target: CallTarget::function_path(["object_space"]),
-                args: crate::model::call_args(vec![]),
-                result_ty: ValueType::Void,
-            },
-            space.clone(),
-        );
-        let exc = caller.alloc_value_var_with_type(ConcreteType::GcRef);
-        caller.push_op_with_result_var(
-            caller.startblock,
-            OpKind::Call {
-                target: CallTarget::function_path(["w_base_exception"]),
-                args: crate::model::call_args(vec![space.clone()]),
-                result_ty: ValueType::Ref(None),
-            },
-            exc.clone(),
-        );
-        caller.set_return(caller.startblock, Some(exc));
-
-        let config = GraphTransformConfig::default();
-        let transformed = Transformer::new(&config)
-            .with_callcontrol(&mut cc)
-            .transform(&caller);
-        let ops = &transformed.graph.block(caller.startblock).operations;
-        assert!(
-            !ops.iter()
-                .any(|op| matches!(op.kind, OpKind::ConstRefAddr(_))),
-            "receiver comes from the producer result, not a materialized constant: {ops:?}"
-        );
-        let inlines: Vec<_> = ops
-            .iter()
-            .filter_map(|op| match &op.kind {
-                OpKind::InlineCall {
-                    jitcode,
-                    args_r,
-                    result_kind,
-                    arg_classes,
-                    ..
-                } => Some((
-                    jitcode.0.name.as_str(),
-                    args_r.clone(),
-                    *result_kind,
-                    arg_classes.clone(),
-                    op.result.clone(),
-                )),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(inlines.len(), 2, "expected producer then consumer: {ops:?}");
-        assert_eq!(inlines[0].0, "object_space");
-        assert!(inlines[0].1.is_empty(), "object_space takes no args");
-        assert_eq!(
-            inlines[0].2, 'r',
-            "residual Ref FUNC.RESULT encodes a result register, not NO_RETURN_REG"
-        );
-        assert_eq!(inlines[0].4, Some(space.clone()));
-        assert_eq!(FunctionGraph::concretetype_of(&space), ConcreteType::GcRef);
-        assert_eq!(inlines[1].0, "w_base_exception");
-        assert_eq!(inlines[1].1, vec![space.clone()]);
-        assert_eq!(inlines[1].2, 'r');
-        assert_eq!(inlines[1].3, "r");
+            let config = GraphTransformConfig::default();
+            let transformed = Transformer::new(&config)
+                .with_callcontrol(&mut cc)
+                .transform(&caller);
+            let ops = &transformed.graph.block(caller.startblock).operations;
+            assert!(
+                !ops.iter()
+                    .any(|op| matches!(op.kind, OpKind::ConstRefAddr(_))),
+                "{name}: receiver comes from the producer result, not a materialized constant: {ops:?}"
+            );
+            let inlines: Vec<_> = ops
+                .iter()
+                .filter_map(|op| match &op.kind {
+                    OpKind::InlineCall {
+                        jitcode,
+                        args_r,
+                        result_kind,
+                        arg_classes,
+                        ..
+                    } => Some((
+                        jitcode.0.name.as_str(),
+                        args_r.clone(),
+                        *result_kind,
+                        arg_classes.clone(),
+                        op.result.clone(),
+                    )),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                inlines.len(),
+                2,
+                "{name}: expected producer then consumer: {ops:?}"
+            );
+            assert_eq!(inlines[0].0, "object_space", "{name}");
+            assert!(
+                inlines[0].1.is_empty(),
+                "{name}: object_space takes no args"
+            );
+            assert_eq!(
+                inlines[0].2, 'r',
+                "{name}: Ref RESULT encodes a result register, not NO_RETURN_REG"
+            );
+            assert_eq!(inlines[0].4, Some(space.clone()), "{name}");
+            assert_eq!(
+                FunctionGraph::concretetype_of(&space),
+                ConcreteType::GcRef,
+                "{name}"
+            );
+            assert_eq!(inlines[1].0, "w_base_exception", "{name}");
+            assert_eq!(inlines[1].1, vec![space.clone()], "{name}");
+            assert_eq!(inlines[1].2, 'r', "{name}");
+            assert_eq!(inlines[1].3, "r", "{name}");
+        }
     }
 
     /// A front-dropped dest of a callee that declares Ref is minted from
@@ -53768,47 +53475,32 @@ mod tests {
         }
     }
 
-    /// Non-GC UnaryOp `cast_ptr_to_adr` is identity, like the host Call.
+    /// Non-GC unary pointer/address/int casts alias the operand.
+    /// Address is kind `'int'`.
     #[test]
-    fn unary_cast_ptr_to_adr_of_int_aliases() {
-        let config = GraphTransformConfig::default();
-        let mut transformer = Transformer::new(&config);
-        let mut graph = FunctionGraph::new("cast_ptr_to_adr_unop_raw");
-        let raw = graph.alloc_value_var_with_type(ConcreteType::Signed);
-        let result = graph.alloc_value_var_with_type(ConcreteType::Signed);
-        let op = SpaceOperation {
-            result: Some(result),
-            kind: OpKind::UnaryOp {
-                op: "cast_ptr_to_adr".into(),
-                operand: raw.clone(),
-                result_ty: ValueType::Int,
-            },
-        };
-        match transformer.rewrite_operation(&op, "cast_ptr_to_adr_unop_raw", &mut graph) {
-            RewriteResult::Identity(alias) => assert_eq!(alias, raw),
-            _ => panic!("expected Identity alias"),
-        }
-    }
-
-    /// Address is kind `'int'`; UnaryOp `cast_adr_to_int` aliases.
-    #[test]
-    fn unary_cast_adr_to_int_aliases() {
-        let config = GraphTransformConfig::default();
-        let mut transformer = Transformer::new(&config);
-        let mut graph = FunctionGraph::new("cast_adr_to_int_unop");
-        let adr = graph.alloc_value_var_with_type(ConcreteType::Signed);
-        let result = graph.alloc_value_var_with_type(ConcreteType::Signed);
-        let op = SpaceOperation {
-            result: Some(result),
-            kind: OpKind::UnaryOp {
-                op: "cast_adr_to_int".into(),
-                operand: adr.clone(),
-                result_ty: ValueType::Int,
-            },
-        };
-        match transformer.rewrite_operation(&op, "cast_adr_to_int_unop", &mut graph) {
-            RewriteResult::Identity(alias) => assert_eq!(alias, adr),
-            _ => panic!("expected Identity alias"),
+    fn unary_cast_int_aliases() {
+        for (graph_name, op) in [
+            ("cast_ptr_to_adr_unop_raw", "cast_ptr_to_adr"), // identity, like the host Call
+            ("cast_adr_to_int_unop", "cast_adr_to_int"),
+            ("unary_cast_raw_to_int", "cast_ptr_to_int"), // rewrite_op_cast_ptr_to_int implicit None; Call form is lltype_cast_ptr_to_int_of_int_aliases
+        ] {
+            let config = GraphTransformConfig::default();
+            let mut transformer = Transformer::new(&config);
+            let mut graph = FunctionGraph::new(graph_name);
+            let operand = graph.alloc_value_var_with_type(ConcreteType::Signed);
+            let result = graph.alloc_value_var_with_type(ConcreteType::Signed);
+            let space_op = SpaceOperation {
+                result: Some(result),
+                kind: OpKind::UnaryOp {
+                    op: op.into(),
+                    operand: operand.clone(),
+                    result_ty: ValueType::Int,
+                },
+            };
+            match transformer.rewrite_operation(&space_op, graph_name, &mut graph) {
+                RewriteResult::Identity(alias) => assert_eq!(alias, operand, "{op}"),
+                _ => panic!("{op}: expected Identity alias"),
+            }
         }
     }
 
@@ -53844,31 +53536,6 @@ mod tests {
             &mut graph,
         ) {
             RewriteResult::Identity(alias) => assert_eq!(alias, adr),
-            _ => panic!("expected Identity alias"),
-        }
-    }
-
-    /// UnaryOp `cast_ptr_to_int` of an already-int operand aliases
-    /// (`rewrite_op_cast_ptr_to_int` implicit None). The Call form is
-    /// `lltype_cast_ptr_to_int_of_int_aliases`; a leftover UnaryOp would
-    /// assemble as the unwired `cast_ptr_to_int/i>i`.
-    #[test]
-    fn unary_cast_ptr_to_int_of_int_aliases() {
-        let config = GraphTransformConfig::default();
-        let mut transformer = Transformer::new(&config);
-        let mut graph = FunctionGraph::new("unary_cast_raw_to_int");
-        let raw = graph.alloc_value_var_with_type(ConcreteType::Signed);
-        let result = graph.alloc_value_var_with_type(ConcreteType::Signed);
-        let op = SpaceOperation {
-            result: Some(result),
-            kind: OpKind::UnaryOp {
-                op: "cast_ptr_to_int".into(),
-                operand: raw.clone(),
-                result_ty: ValueType::Int,
-            },
-        };
-        match transformer.rewrite_operation(&op, "unary_cast_raw_to_int", &mut graph) {
-            RewriteResult::Identity(alias) => assert_eq!(alias, raw),
             _ => panic!("expected Identity alias"),
         }
     }
@@ -56366,39 +56033,25 @@ mod tests {
             .expect("OS_ARRAYCOPY must carry single_write_descr_array")
     }
 
-    /// Dest `Ptr(GcArray(Signed))` names an Int ARRAY, the dest of
-    /// `rgc.ll_arraycopy`'s `setarrayitem`.
+    /// Dest `Ptr(GcArray(Signed|Float))` names an Int/Float ARRAY (`rgc.ll_arraycopy`).
     #[test]
-    fn list_ll_arraycopy_int_dest_extradescr_is_int() {
+    fn list_ll_arraycopy_dest_extradescr_matches_item_type() {
         use crate::translator::rtyper::lltypesystem::lltype::{
             Array, LowLevelType, Ptr, PtrTarget,
         };
-
-        let dest_ty = LowLevelType::Ptr(Box::new(Ptr {
-            TO: PtrTarget::Array(Array::gc(LowLevelType::Signed)),
-        }));
-        let descr = list_ll_arraycopy_write_descr_for_dest(dest_ty);
-        let ad = descr
-            .as_array_descr()
-            .expect("write descr must be an array descr");
-        assert_eq!(ad.item_type(), majit_ir::value::Type::Int);
-    }
-
-    /// Dest `Ptr(GcArray(Float))` names a Float ARRAY.
-    #[test]
-    fn list_ll_arraycopy_float_dest_extradescr_is_float() {
-        use crate::translator::rtyper::lltypesystem::lltype::{
-            Array, LowLevelType, Ptr, PtrTarget,
-        };
-
-        let dest_ty = LowLevelType::Ptr(Box::new(Ptr {
-            TO: PtrTarget::Array(Array::gc(LowLevelType::Float)),
-        }));
-        let descr = list_ll_arraycopy_write_descr_for_dest(dest_ty);
-        let ad = descr
-            .as_array_descr()
-            .expect("write descr must be an array descr");
-        assert_eq!(ad.item_type(), majit_ir::value::Type::Float);
+        for (name, elem, expected) in [
+            ("int", LowLevelType::Signed, majit_ir::value::Type::Int),
+            ("float", LowLevelType::Float, majit_ir::value::Type::Float),
+        ] {
+            let dest_ty = LowLevelType::Ptr(Box::new(Ptr {
+                TO: PtrTarget::Array(Array::gc(elem)),
+            }));
+            let descr = list_ll_arraycopy_write_descr_for_dest(dest_ty);
+            let ad = descr
+                .as_array_descr()
+                .unwrap_or_else(|| panic!("{name}: write descr must be an array descr"));
+            assert_eq!(ad.item_type(), expected, "{name}");
+        }
     }
 
     /// Dest pointing at the physical object items block (`newlist_clear_shape`
@@ -58890,38 +58543,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn indirect_regular_call_kinds() {
-        let none: &[ValueType] = &[];
-        let int_only: &[ValueType] = &[ValueType::Int];
-        let int_float: &[ValueType] = &[ValueType::Int, ValueType::Float];
-        let arg_sets: &[(&str, &[ValueType], (usize, usize, usize))] = &[
-            ("r", none, (0, 1, 0)),
-            ("ir", int_only, (1, 1, 0)),
-            ("irf", int_float, (1, 1, 1)),
-        ];
-        let results = [
-            ("i", ValueType::Int, 'i'),
-            ("r", ValueType::Ref(None), 'r'),
-            ("f", ValueType::Float, 'f'),
-            ("v", ValueType::Void, 'v'),
-        ];
-        for (arg_name, extras, expect) in arg_sets {
-            for (res_name, result_ty, kind) in &results {
-                let name = format!("{arg_name}_{res_name}");
-                let result_ty = result_ty.clone();
-                let kind = *kind;
-                let expect = *expect;
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    check_indirect_regular_call_kind(extras, result_ty, expect, kind);
-                }));
-                if let Err(payload) = result {
-                    panic!("case {name}: {}", panic_payload_jt(&payload));
-                }
-            }
-        }
-    }
-
     fn panic_payload_jt(payload: &Box<dyn std::any::Any + Send>) -> String {
         if let Some(s) = payload.downcast_ref::<String>() {
             s.clone()
@@ -59110,7 +58731,7 @@ mod tests {
     }
 
     #[test]
-    fn indirect_residual_call_kinds() {
+    fn indirect_call_kind_matrices() {
         let none: &[ValueType] = &[];
         let int_only: &[ValueType] = &[ValueType::Int];
         let int_float: &[ValueType] = &[ValueType::Int, ValueType::Float];
@@ -59125,17 +58746,26 @@ mod tests {
             ("f", ValueType::Float, 'f'),
             ("v", ValueType::Void, 'v'),
         ];
-        for (arg_name, extras, expect) in arg_sets {
-            for (res_name, result_ty, kind) in &results {
-                let name = format!("{arg_name}_{res_name}");
-                let result_ty = result_ty.clone();
-                let kind = *kind;
-                let expect = *expect;
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    check_indirect_residual_call_kind(extras, result_ty, expect, kind);
-                }));
-                if let Err(payload) = result {
-                    panic!("case {name}: {}", panic_payload_jt(&payload));
+        let checks: [(
+            &str,
+            fn(&[ValueType], ValueType, (usize, usize, usize), char),
+        ); 2] = [
+            ("regular", check_indirect_regular_call_kind),
+            ("residual", check_indirect_residual_call_kind),
+        ];
+        for (kind_name, check) in checks {
+            for (arg_name, extras, expect) in arg_sets {
+                for (res_name, result_ty, kind) in &results {
+                    let name = format!("{kind_name}_{arg_name}_{res_name}");
+                    let result_ty = result_ty.clone();
+                    let kind = *kind;
+                    let expect = *expect;
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        check(extras, result_ty, expect, kind);
+                    }));
+                    if let Err(payload) = result {
+                        panic!("case {name}: {}", panic_payload_jt(&payload));
+                    }
                 }
             }
         }
@@ -61643,63 +61273,87 @@ mod tests {
         assert_eq!(ops[1].result, Some(result));
     }
 
-    /// `list.int_setitem(l, i, v)` lowers to `getfield_gc_r(l,
-    /// int_items.block)` feeding `setarrayitem_gc(block, i, v)`.
+    /// `list.{int,float}_setitem(l, i, v)` lowers to `getfield_gc_r(l,
+    /// {int,float}_items.block)` feeding `setarrayitem_gc(block, i, v)`.
     #[test]
-    fn handle_list_call_int_setitem_lowers_to_block_plus_setarrayitem() {
-        let config = GraphTransformConfig::default();
-        let mut graph = FunctionGraph::new("list_int_setitem");
-        let l = graph.alloc_value_var_with_type(ConcreteType::GcRef);
-        let index = graph.alloc_value_var_with_type(ConcreteType::Signed);
-        let value = graph.alloc_value_var_with_type(ConcreteType::Signed);
-        let op = SpaceOperation {
-            result: None,
-            kind: OpKind::ConstInt(0),
-        };
-        let mut transformer = Transformer::new(&config);
-        let rewrite = transformer
-            ._handle_list_call(
+    fn handle_list_call_setitem_lowers_to_block_plus_setarrayitem() {
+        for (oopspec, graph_name, value_kind, field_name, array_id) in [
+            (
                 "list.int_setitem",
-                &op,
-                &[l.clone(), index.clone(), value.clone()],
-                &mut graph,
                 "list_int_setitem",
-            )
-            .expect("list.int_setitem must lower");
-        let RewriteResult::Replace(ops) = rewrite else {
-            panic!("expected Replace");
-        };
-        assert_eq!(ops.len(), 2);
-        let block = match &ops[0].kind {
-            OpKind::FieldRead { base, field, .. } => {
-                assert_eq!(base, &l);
-                assert_eq!(field.name, "int_items.block");
-                ops[0].result.clone().expect("block result var")
+                ConcreteType::Signed,
+                "int_items.block",
+                LIST_INT_ITEMS_ARRAY,
+            ),
+            (
+                "list.float_setitem",
+                "list_float_setitem",
+                ConcreteType::Float,
+                "float_items.block",
+                LIST_FLOAT_ITEMS_ARRAY, // unboxed f64 store, no write barrier
+            ),
+        ] {
+            let expect_item = match value_kind {
+                ConcreteType::Float => ValueType::Float,
+                _ => ValueType::Int,
+            };
+            let config = GraphTransformConfig::default();
+            let mut graph = FunctionGraph::new(graph_name);
+            let l = graph.alloc_value_var_with_type(ConcreteType::GcRef);
+            let index = graph.alloc_value_var_with_type(ConcreteType::Signed);
+            let value = graph.alloc_value_var_with_type(value_kind);
+            let op = SpaceOperation {
+                result: None,
+                kind: OpKind::ConstInt(0),
+            };
+            let mut transformer = Transformer::new(&config);
+            let rewrite = transformer
+                ._handle_list_call(
+                    oopspec,
+                    &op,
+                    &[l.clone(), index.clone(), value.clone()],
+                    &mut graph,
+                    graph_name,
+                )
+                .unwrap_or_else(|| panic!("{oopspec} must lower"));
+            let RewriteResult::Replace(ops) = rewrite else {
+                panic!("{oopspec}: expected Replace");
+            };
+            assert_eq!(ops.len(), 2, "{oopspec}");
+            let block = match &ops[0].kind {
+                OpKind::FieldRead { base, field, .. } => {
+                    assert_eq!(base, &l, "{oopspec}");
+                    assert_eq!(field.name, field_name, "{oopspec}");
+                    ops[0]
+                        .result
+                        .clone()
+                        .unwrap_or_else(|| panic!("{oopspec}: block result var"))
+                }
+                other => panic!("{oopspec}: expected FieldRead, got {other:?}"),
+            };
+            match &ops[1].kind {
+                OpKind::ArrayWrite {
+                    base,
+                    index: idx,
+                    value: written,
+                    item_ty,
+                    array_type_id,
+                    array: _,
+                    nolength,
+                    gckind,
+                } => {
+                    assert_eq!(base, &block, "{oopspec}");
+                    assert_eq!(idx, &index, "{oopspec}");
+                    assert_eq!(written.as_variable(), Some(&value), "{oopspec}");
+                    assert_eq!(item_ty, &expect_item, "{oopspec}");
+                    assert_eq!(array_type_id, &Some(array_id.to_string()), "{oopspec}");
+                    assert!(!nolength, "{oopspec}");
+                    assert!(gckind.is_gc(), "{oopspec}");
+                }
+                other => panic!("{oopspec}: expected ArrayWrite, got {other:?}"),
             }
-            other => panic!("expected FieldRead, got {other:?}"),
-        };
-        match &ops[1].kind {
-            OpKind::ArrayWrite {
-                base,
-                index: idx,
-                value: written,
-                item_ty,
-                array_type_id,
-                array: _,
-                nolength,
-                gckind,
-            } => {
-                assert_eq!(base, &block);
-                assert_eq!(idx, &index);
-                assert_eq!(written.as_variable(), Some(&value));
-                assert!(matches!(item_ty, ValueType::Int));
-                assert_eq!(array_type_id, &Some(LIST_INT_ITEMS_ARRAY.to_string()));
-                assert!(!nolength);
-                assert!(gckind.is_gc());
-            }
-            other => panic!("expected ArrayWrite, got {other:?}"),
+            assert_eq!(ops[1].result, None, "{oopspec}");
         }
-        assert_eq!(ops[1].result, None);
     }
 
     /// `list.{int,float}_capacity(l)` lowers to `getfield_gc_r({int,float}_items.block)
@@ -62186,66 +61840,6 @@ mod tests {
         assert_eq!(ops[0].result, Some(result));
     }
 
-    /// `list.float_setitem(l, i, v)` lowers to `getfield_gc_r(l,
-    /// float_items.block)` feeding `setarrayitem_gc_f(block, i, v)` — an
-    /// unboxed `f64` store (item type Float, no write barrier).
-    #[test]
-    fn handle_list_call_float_setitem_lowers_to_setarrayitem_gc_f() {
-        let config = GraphTransformConfig::default();
-        let mut graph = FunctionGraph::new("list_float_setitem");
-        let l = graph.alloc_value_var_with_type(ConcreteType::GcRef);
-        let index = graph.alloc_value_var_with_type(ConcreteType::Signed);
-        let value = graph.alloc_value_var_with_type(ConcreteType::Float);
-        let op = SpaceOperation {
-            result: None,
-            kind: OpKind::ConstInt(0),
-        };
-        let mut transformer = Transformer::new(&config);
-        let rewrite = transformer
-            ._handle_list_call(
-                "list.float_setitem",
-                &op,
-                &[l.clone(), index.clone(), value.clone()],
-                &mut graph,
-                "list_float_setitem",
-            )
-            .expect("list.float_setitem must lower");
-        let RewriteResult::Replace(ops) = rewrite else {
-            panic!("expected Replace");
-        };
-        assert_eq!(ops.len(), 2);
-        let block = match &ops[0].kind {
-            OpKind::FieldRead { base, field, .. } => {
-                assert_eq!(base, &l);
-                assert_eq!(field.name, "float_items.block");
-                ops[0].result.clone().expect("block result var")
-            }
-            other => panic!("expected FieldRead, got {other:?}"),
-        };
-        match &ops[1].kind {
-            OpKind::ArrayWrite {
-                base,
-                index: idx,
-                value: written,
-                item_ty,
-                array_type_id,
-                array: _,
-                nolength,
-                gckind,
-            } => {
-                assert_eq!(base, &block);
-                assert_eq!(idx, &index);
-                assert_eq!(written.as_variable(), Some(&value));
-                assert!(matches!(item_ty, ValueType::Float));
-                assert_eq!(array_type_id, &Some(LIST_FLOAT_ITEMS_ARRAY.to_string()));
-                assert!(!nolength);
-                assert!(gckind.is_gc());
-            }
-            other => panic!("expected ArrayWrite, got {other:?}"),
-        }
-        assert_eq!(ops[1].result, None);
-    }
-
     /// `list.obj_capacity(l)` names the ItemsBlock ARRAY identity so
     /// `arraylen_gc` carries a resolvable GC tid (`rlist.py len(l.items)`).
     #[test]
@@ -62633,81 +62227,52 @@ mod tests {
             })
         }
 
+        /// `x == 0` and `int_eq(x, 0)` fold to the unary test.
         #[test]
-        fn an_int_equality_against_zero_becomes_int_is_zero() {
-            let (ops, x) = transform_binop(
-                "eq",
-                OpKind::ConstInt(0),
-                ConcreteType::Signed,
-                ConcreteType::Signed,
-                ValueType::Int,
-                false,
-            );
-            assert_eq!(
-                unary_op(&ops),
-                Some(("int_is_zero".to_string(), x)),
-                "`x == 0` must fold to the unary test: {ops:?}"
-            );
-            assert!(
-                binary_op(&ops).is_none(),
-                "the binary compare must be gone: {ops:?}"
-            );
+        fn int_equality_against_zero_becomes_int_is_zero() {
+            for op in [
+                "eq", "int_eq", // rewrite_op_int_eq is `_rewrite_equality` of the rtyped llop
+            ] {
+                let (ops, x) = transform_binop(
+                    op,
+                    OpKind::ConstInt(0),
+                    ConcreteType::Signed,
+                    ConcreteType::Signed,
+                    ValueType::Int,
+                    false,
+                );
+                assert_eq!(
+                    unary_op(&ops),
+                    Some(("int_is_zero".to_string(), x)),
+                    "{op}: must fold to the unary test: {ops:?}"
+                );
+                assert!(
+                    binary_op(&ops).is_none(),
+                    "{op}: the binary compare must be gone: {ops:?}"
+                );
+            }
         }
 
         #[test]
-        fn an_int_inequality_against_zero_becomes_int_is_true() {
-            let (ops, x) = transform_binop(
-                "ne",
-                OpKind::ConstInt(0),
-                ConcreteType::Signed,
-                ConcreteType::Signed,
-                ValueType::Int,
-                false,
-            );
-            assert_eq!(
-                unary_op(&ops),
-                Some(("int_is_true".to_string(), x)),
-                "`x != 0` must fold to the unary test: {ops:?}"
-            );
-        }
-
-        #[test]
-        fn a_zero_on_the_left_folds_the_same_way() {
-            let (ops, x) = transform_binop(
-                "eq",
-                OpKind::ConstInt(0),
-                ConcreteType::Signed,
-                ConcreteType::Signed,
-                ValueType::Int,
-                true,
-            );
-            assert_eq!(
-                unary_op(&ops),
-                Some(("int_is_zero".to_string(), x)),
-                "`0 == x` is `_rewrite_symmetric` then the same fold: {ops:?}"
-            );
-        }
-
-        /// `rewrite_op_int_eq` is `_rewrite_equality` of the rtyped llop.
-        #[test]
-        fn an_int_eq_llop_against_zero_becomes_int_is_zero() {
-            let (ops, x) = transform_binop(
-                "int_eq",
-                OpKind::ConstInt(0),
-                ConcreteType::Signed,
-                ConcreteType::Signed,
-                ValueType::Int,
-                false,
-            );
-            assert_eq!(
-                unary_op(&ops),
-                Some(("int_is_zero".to_string(), x)),
-                "`int_eq(x, 0)` must fold the same way as `eq`: {ops:?}"
-            );
-            assert!(
-                binary_op(&ops).is_none(),
-                "the binary compare must be gone: {ops:?}"
-            );
+        fn int_compares_against_zero_fold_to_unary_tests() {
+            for (name, op, constant_first, expected) in [
+                ("ne", "ne", false, "int_is_true"),
+                ("eq_swapped", "eq", true, "int_is_zero"), // `_rewrite_symmetric` then the same fold
+            ] {
+                let (ops, x) = transform_binop(
+                    op,
+                    OpKind::ConstInt(0),
+                    ConcreteType::Signed,
+                    ConcreteType::Signed,
+                    ValueType::Int,
+                    constant_first,
+                );
+                assert_eq!(
+                    unary_op(&ops),
+                    Some((expected.to_string(), x)),
+                    "{name}: must fold to the unary test: {ops:?}"
+                );
+            }
         }
 
         /// Mixed i+r `eq(p, False)` is `_rewrite_equality` on `ptr_eq`,
@@ -62809,38 +62374,24 @@ mod tests {
             );
         }
 
+        /// Ref compares against NULL fold to the unary pointer test.
         #[test]
-        fn a_ref_equality_against_null_becomes_ptr_iszero() {
-            let (ops, x) = transform_binop(
-                "eq",
-                OpKind::ConstRefNull,
-                ConcreteType::GcRef,
-                ConcreteType::GcRef,
-                ValueType::Ref(None),
-                false,
-            );
-            assert_eq!(
-                unary_op(&ops),
-                Some(("ptr_iszero".to_string(), x)),
-                "`p == NULL` must fold to the unary pointer test: {ops:?}"
-            );
-        }
-
-        #[test]
-        fn a_ref_inequality_against_null_becomes_ptr_nonzero() {
-            let (ops, x) = transform_binop(
-                "ne",
-                OpKind::ConstRefNull,
-                ConcreteType::GcRef,
-                ConcreteType::GcRef,
-                ValueType::Ref(None),
-                false,
-            );
-            assert_eq!(
-                unary_op(&ops),
-                Some(("ptr_nonzero".to_string(), x)),
-                "`p != NULL` must fold to the unary pointer test: {ops:?}"
-            );
+        fn a_ref_compare_against_null_becomes_a_unary_pointer_test() {
+            for (op, expected) in [("eq", "ptr_iszero"), ("ne", "ptr_nonzero")] {
+                let (ops, x) = transform_binop(
+                    op,
+                    OpKind::ConstRefNull,
+                    ConcreteType::GcRef,
+                    ConcreteType::GcRef,
+                    ValueType::Ref(None),
+                    false,
+                );
+                assert_eq!(
+                    unary_op(&ops),
+                    Some((expected.to_string(), x)),
+                    "{op}: must fold to the unary pointer test: {ops:?}"
+                );
+            }
         }
 
         /// `v0 = ConstRefNull; v1 = same_as(v0); r = ptr_eq(x, v1)` —
@@ -63039,50 +62590,31 @@ mod tests {
             );
         }
 
+        /// Subtraction is not symmetric: a constant left operand stays on the left.
         #[test]
-        fn a_constant_left_operand_of_sub_ovf_keeps_its_operand_order() {
-            let (ops, _x) = transform_binop(
-                "sub_ovf",
-                OpKind::ConstInt(5),
-                ConcreteType::Signed,
-                ConcreteType::Signed,
-                ValueType::Int,
-                true,
-            );
-            let (op, lhs, _) = binary_op(&ops).expect("the overflow sub must survive");
-            assert_eq!(op, "sub_ovf");
-            assert!(
-                matches!(
-                    ops.iter()
-                        .find(|o| o.result.as_ref() == Some(&lhs))
-                        .map(|o| &o.kind),
-                    Some(OpKind::ConstInt(5))
-                ),
-                "`5 -ovf x` must keep the constant on the left: {ops:?}"
-            );
-        }
-
-        #[test]
-        fn a_subtraction_is_not_symmetric_and_keeps_its_operand_order() {
-            let (ops, _x) = transform_binop(
-                "sub",
-                OpKind::ConstInt(5),
-                ConcreteType::Signed,
-                ConcreteType::Signed,
-                ValueType::Int,
-                true,
-            );
-            let (op, lhs, _) = binary_op(&ops).expect("the subtraction must survive");
-            assert_eq!(op, "sub");
-            assert!(
-                matches!(
-                    ops.iter()
-                        .find(|o| o.result.as_ref() == Some(&lhs))
-                        .map(|o| &o.kind),
-                    Some(OpKind::ConstInt(5))
-                ),
-                "`5 - x` must keep the constant on the left: {ops:?}"
-            );
+        fn a_constant_left_operand_of_sub_keeps_its_operand_order() {
+            for opname in ["sub_ovf", "sub"] {
+                let (ops, _x) = transform_binop(
+                    opname,
+                    OpKind::ConstInt(5),
+                    ConcreteType::Signed,
+                    ConcreteType::Signed,
+                    ValueType::Int,
+                    true,
+                );
+                let (op, lhs, _) = binary_op(&ops)
+                    .unwrap_or_else(|| panic!("{opname}: the subtraction must survive"));
+                assert_eq!(op, opname, "{opname}");
+                assert!(
+                    matches!(
+                        ops.iter()
+                            .find(|o| o.result.as_ref() == Some(&lhs))
+                            .map(|o| &o.kind),
+                        Some(OpKind::ConstInt(5))
+                    ),
+                    "{opname}: `5 {opname} x` must keep the constant on the left: {ops:?}"
+                );
+            }
         }
 
         #[test]

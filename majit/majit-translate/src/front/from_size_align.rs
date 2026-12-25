@@ -1859,43 +1859,21 @@ mod tests {
         assert!(!is_layout_new(&from_size));
     }
 
+    /// Layout::from_size_align Ok sites rewrite for the `<Impl>` FunDecl,
+    /// Method, and FunctionPath `Result::ok` spellings.
     #[test]
-    fn from_size_align_ok_impl_spelling_lowers() {
-        let (mut g, ok) = build_ok_site_with(fsa_impl_target(), ok_target());
-        let rewritten = rewire_from_size_align_sites(&mut g, &[site_for(&ok)]);
-        assert_eq!(rewritten, 1, "the <Impl> FunDecl spelling must rewrite");
-        assert!(
-            !residual_from_size_align_survives(&g),
-            "the <Impl> residual must be gone"
-        );
-    }
-
-    #[test]
-    fn from_size_align_ok_method_target_lowers() {
-        let (mut g, ok) = build_ok_site_with(fsa_method_target(), ok_target());
-        let rewritten = rewire_from_size_align_sites(&mut g, &[site_for(&ok)]);
-        assert_eq!(
-            rewritten, 1,
-            "the Method Layout::from_size_align form must rewrite"
-        );
-        assert!(
-            !residual_from_size_align_survives(&g),
-            "the Method residual must be gone"
-        );
-    }
-
-    #[test]
-    fn from_size_align_ok_functionpath_result_ok_lowers() {
-        let (mut g, ok) = build_ok_site_with(fsa_target(), ok_impl_target());
-        let rewritten = rewire_from_size_align_sites(&mut g, &[site_for(&ok)]);
-        assert_eq!(
-            rewritten, 1,
-            "Result::ok as core::result::<Impl>::ok must rewrite"
-        );
-        assert!(
-            !residual_from_size_align_survives(&g),
-            "from_size_align residual must be gone when .ok() is a FunctionPath"
-        );
+    fn from_size_align_ok_spellings_lower() {
+        let cases: [(&str, fn() -> CallTarget, fn() -> CallTarget); 3] = [
+            ("impl", fsa_impl_target, ok_target), // <Impl> FunDecl spelling
+            ("method", fsa_method_target, ok_target), // Method Layout::from_size_align
+            ("functionpath_result_ok", fsa_target, ok_impl_target), // Result::ok as core::result::<Impl>::ok
+        ];
+        for (name, fsa, ok) in cases {
+            let (mut g, ok_var) = build_ok_site_with(fsa(), ok());
+            let rewritten = rewire_from_size_align_sites(&mut g, &[site_for(&ok_var)]);
+            assert_eq!(rewritten, 1, "{name}");
+            assert!(!residual_from_size_align_survives(&g), "{name}");
+        }
     }
 
     fn call_site_for(result_var: &Variable) -> FromSizeAlignCallSite {

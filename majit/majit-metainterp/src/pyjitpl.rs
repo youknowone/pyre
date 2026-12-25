@@ -26889,18 +26889,17 @@ mod metainterp_static_data_tests {
         );
     }
 
+    /// `pyjitpl.py MetaInterp.get_procedure_token` /
+    /// `warmstate.py maybe_compile_and_run` decide `RunCompiled` from the
+    /// called driver's cell. A sibling token does not make driver 0 return
+    /// `RunCompiled`.
     #[test]
-    fn maybe_compile_and_run_step_on_driver_ignores_sibling_compiled_loops() {
+    fn maybe_compile_and_run_reads_only_the_called_driver() {
         let _test_gil = crate::test_gil();
-        // pyjitpl.py MetaInterp.get_procedure_token /
-        // warmstate.py maybe_compile_and_run decide RunCompiled from
-        // JitCell.get_procedure_token on that driver's WarmEnterState.
-        // A sibling driver's token at the same u64 must not make driver 0
-        // return RunCompiled.
-        let mut meta = MetaInterp::<()>::new(0);
         extern "C" fn portal_runner_helper() -> i64 {
             0
         }
+        let mut meta = MetaInterp::<()>::new(0);
         let mut first = crate::jitdriver::JitDriverStaticData::new(vec![], vec![]);
         first.portal_runner_adr = portal_runner_helper as *const () as i64;
         first.index = Some(0);
@@ -26913,14 +26912,14 @@ mod metainterp_static_data_tests {
         assert_eq!(idx1, 1);
         meta.finish_setup_descrs_for_jitdrivers();
 
-        let key = gk(0x7e13);
+        let key = gk(0x7e13i64);
         let token = make_jitcell_token(Some(idx1));
         token.set_number(73);
         token.set_compiled(Box::new(()));
         meta.warm_state_for_driver(idx1)
             .memory_manager
             .keep_loop_alive(&token);
-        let _ = crate::warmstate::GreenRefPin::with(&key, |__p, __l| {
+        crate::warmstate::GreenRefPin::with(&key, |__p, __l| {
             meta.warm_state_for_driver(idx1)
                 .ensure_cell_for_key(__p, __l)
         });
@@ -26947,7 +26946,7 @@ mod metainterp_static_data_tests {
         };
         assert!(
             !matches!(on_portal, crate::warmstate::HotResult::RunCompiled),
-            "portal slot 0 does not return RunCompiled just because a sibling token exists"
+            "portal slot 0 does not return RunCompiled from a sibling token"
         );
     }
 
@@ -30493,65 +30492,6 @@ mod metainterp_static_data_tests {
         assert!(
             !meta.warm_state_for_driver(0).vec_all(),
             "driver 0 keeps the default vec_all"
-        );
-    }
-
-    #[test]
-    fn maybe_compile_and_run_reads_the_entry_driver() {
-        let _test_gil = crate::test_gil();
-        // warmstate.py maybe_compile_and_run is bound on that driver's
-        // WarmEnterState, not leftover portal slot 0.
-        let mut meta = MetaInterp::<()>::new(0);
-        extern "C" fn portal_runner_helper() -> i64 {
-            0
-        }
-        let mut first = crate::jitdriver::JitDriverStaticData::new(vec![], vec![]);
-        first.portal_runner_adr = portal_runner_helper as *const () as i64;
-        first.index = Some(0);
-        let mut second = crate::jitdriver::JitDriverStaticData::new(vec![], vec![]);
-        second.portal_runner_adr = portal_runner_helper as *const () as i64;
-        second.index = Some(1);
-        let idx0 = meta.register_jitdriver_sd(first);
-        let idx1 = meta.register_jitdriver_sd(second);
-        assert_eq!(idx0, 0);
-        assert_eq!(idx1, 1);
-        meta.finish_setup_descrs_for_jitdrivers();
-
-        let key = gk(0x7e11);
-        let token = make_jitcell_token(Some(idx1));
-        token.set_number(71);
-        token.set_compiled(Box::new(()));
-        meta.warm_state_for_driver(idx1)
-            .memory_manager
-            .keep_loop_alive(&token);
-        let _ = crate::warmstate::GreenRefPin::with(&key, |__p, __l| {
-            meta.warm_state_for_driver(idx1)
-                .ensure_cell_for_key(__p, __l)
-        });
-        crate::warmstate::GreenRefPin::with(&key, |__p, __l| {
-            meta.warm_state_for_driver(idx1)
-                .attach_procedure_to_interp_for_key(__p, __l, std::sync::Arc::clone(&token))
-        });
-
-        let (on_entry, _, _) = {
-            let _zbh_pin = crate::warmstate::GreenRefPin::pin_one((0) as usize);
-            let resolved =
-                meta.resolve_jit_cell_on_driver(idx1, key.get_uhash(), &key.values, &key.types);
-            meta.maybe_compile_and_run_step_on_driver(idx1, resolved, _zbh_pin.save(), 0, None, &[])
-        };
-        assert!(
-            matches!(on_entry, crate::warmstate::HotResult::RunCompiled),
-            "maybe_compile_and_run on jd1 reads that driver's compiled cell"
-        );
-        let (on_portal, _, _) = {
-            let _zbh_pin = crate::warmstate::GreenRefPin::pin_one((0) as usize);
-            let resolved =
-                meta.resolve_jit_cell_on_driver(0, key.get_uhash(), &key.values, &key.types);
-            meta.maybe_compile_and_run_step_on_driver(0, resolved, _zbh_pin.save(), 0, None, &[])
-        };
-        assert!(
-            !matches!(on_portal, crate::warmstate::HotResult::RunCompiled),
-            "portal slot 0 does not see jd1's compiled cell"
         );
     }
 

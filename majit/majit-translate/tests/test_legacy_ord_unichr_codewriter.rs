@@ -22,7 +22,7 @@ use majit_translate::codewriter::jitcode::JitCode;
 use majit_translate::flatten::{FlatOp, SSARepr};
 use majit_translate::model::{CallTarget, FunctionGraph, OpKind, ValueType, call_args};
 use majit_translate::translator::rtyper::lltypesystem::lltype::LowLevelType;
-use majit_translate::{CallPath, GraphSpecialization, GraphTransformConfig, transform_graph};
+use majit_translate::{CallPath, GraphTransformConfig, transform_graph};
 use std::sync::Arc;
 
 fn leftover_ord_unichr(graph: &FunctionGraph) -> Vec<String> {
