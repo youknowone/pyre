@@ -15872,7 +15872,7 @@ impl<'a> Transformer<'a> {
                         .filter(|(_, _, is_override)| *is_override)
                         .map(|(info, _, _)| info.extraeffect);
                     let mut descriptor = cc_ref.getcalldescr(
-                        op,
+                        &call_with_args(op, &call_args),
                         non_void_args,
                         result_ir_type,
                         OopSpecIndex::None,
@@ -16172,7 +16172,7 @@ impl<'a> Transformer<'a> {
         let descriptor = {
             let cc_ref: &crate::call::CallControl = self.callcontrol.as_deref().unwrap();
             cc_ref.getcalldescr(
-                op,
+                &call_with_args(op, args),
                 non_void_args,
                 result_ir_type,
                 oopspecindex,
@@ -19310,7 +19310,7 @@ impl<'a> Transformer<'a> {
         let descriptor = {
             let cc_ref: &crate::call::CallControl = self.callcontrol.as_deref().unwrap();
             cc_ref.getcalldescr(
-                op,
+                &call_with_args(op, args),
                 non_void_args,
                 result_ir_type,
                 oopspecindex,
@@ -19892,7 +19892,7 @@ impl<'a> Transformer<'a> {
         let descriptor = {
             let cc_ref: &crate::call::CallControl = self.callcontrol.as_deref().unwrap();
             cc_ref.getcalldescr(
-                op,
+                &call_with_args(op, func_args),
                 non_void_args,
                 result_ir_type,
                 OopSpecIndex::None,
@@ -20427,7 +20427,7 @@ impl<'a> Transformer<'a> {
             .as_mut()
             .expect("rewrite_op_indirect_call requires &mut CallControl");
         let descriptor = cc_mut.getcalldescr(
-            op,
+            &call_with_args(op, args),
             non_void_args,
             result_ir_type,
             OopSpecIndex::None,
@@ -21088,6 +21088,22 @@ fn shadow_stack_copy_target(
         "gc_roots",
         "shadow_stack_copy_range",
     ]))
+}
+
+/// The call `op` with the operands it passes after `FUNC.ARGS` dropped or
+/// converted some of them. `call.py getcalldescr` reads `NON_VOID_ARGS` out
+/// of the operation.
+fn call_with_args(
+    op: &SpaceOperation,
+    passed: &[crate::flowspace::model::Variable],
+) -> SpaceOperation {
+    let mut op = op.clone();
+    match &mut op.kind {
+        OpKind::Call { args, .. } => *args = crate::model::call_args(passed.iter().cloned()),
+        OpKind::IndirectCall { args, .. } => *args = passed.to_vec(),
+        other => panic!("call_with_args on non-call op: {other:?}"),
+    }
+    op
 }
 
 /// Resolve the IR types of call arguments, skipping Void.

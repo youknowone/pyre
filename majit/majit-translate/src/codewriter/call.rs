@@ -19710,9 +19710,20 @@ impl CallControl {
         // Pyre's CallDescriptor stores the same structural cache key that
         // RPython's `cpu.calldescrof()` would use; the matching funcptr is
         // plumbed separately by callers.
+        let arg_lltypes = Self::non_void_arg_lltypes(op);
+        assert_eq!(
+            arg_types.len(),
+            arg_lltypes.len(),
+            "getcalldescr: {op:?} does not pass the arguments {arg_types:?}"
+        );
         let mut calldescr = CallDescriptor::from_signature(&arg_types, result_type, effectinfo);
         if !crate::codewriter::longlong::is_64_bit() {
-            calldescr = Self::with_word_lltypes_of(calldescr, op);
+            let result_lltype = op.result.as_ref().and_then(|var| var.concretetype());
+            calldescr = calldescr.with_word_lltypes(
+                &arg_lltypes,
+                result_lltype.as_ref(),
+                crate::layout::target_signed_size(),
+            );
         }
         // `concretetype` names the register bank, so a declared layout, which
         // is what the callee returns, goes last.
@@ -19724,11 +19735,13 @@ impl CallControl {
         }
     }
 
-    /// [`CallDescriptor::with_word_lltypes`] of the call's own operands and
-    /// result.
-    fn with_word_lltypes_of(calldescr: CallDescriptor, op: &SpaceOperation) -> CallDescriptor {
+    /// `call.py getcalldescr` `NON_VOID_ARGS`: the `concretetype` of every
+    /// operand of the call that is not `Void`.
+    fn non_void_arg_lltypes(
+        op: &SpaceOperation,
+    ) -> Vec<Option<crate::translator::rtyper::lltypesystem::lltype::LowLevelType>> {
         use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
-        let arg_lltypes: Vec<Option<LowLevelType>> = match &op.kind {
+        match &op.kind {
             OpKind::Call { args, .. } => args
                 .iter()
                 .map(|arg| match arg {
@@ -19743,13 +19756,7 @@ impl CallControl {
                 .filter(|ty| *ty != Some(LowLevelType::Void))
                 .collect(),
             other => panic!("getcalldescr called on non-call op: {other:?}"),
-        };
-        let result_lltype = op.result.as_ref().and_then(|var| var.concretetype());
-        calldescr.with_word_lltypes(
-            &arg_lltypes,
-            result_lltype.as_ref(),
-            crate::layout::target_signed_size(),
-        )
+        }
     }
 
     /// RPython: calldescr_canraise(calldescr) (call.py).
@@ -36819,6 +36826,18 @@ mod tests {
         }
     }
 
+    /// [`direct_call_op`] that passes `nargs` operands.
+    fn direct_call_op_passing(target: CallTarget, nargs: usize) -> SpaceOperation {
+        let mut op = direct_call_op(target);
+        let OpKind::Call { args, .. } = &mut op.kind else {
+            unreachable!("direct_call_op builds a call")
+        };
+        *args = (0..nargs)
+            .map(|_| LinkArg::from(crate::flowspace::model::Variable::default()))
+            .collect();
+        op
+    }
+
     /// Synthetic `OpKind::IndirectCall` wrapper — mirrors RPython test
     /// construction of `SpaceOperation('indirect_call', [..., c_graphs])`.
     fn indirect_call_op(graphs: Option<Vec<CallPath>>) -> SpaceOperation {
@@ -37295,7 +37314,7 @@ mod tests {
         cc.register_function_graph(path, graph.with_return_type("i64"));
         let mut cache = AnalysisCache::default();
         let _ = cc.getcalldescr(
-            &direct_call_op(CallTarget::function_path(["takes_int"])),
+            &direct_call_op_passing(CallTarget::function_path(["takes_int"]), 1),
             vec![Type::Ref],
             Type::Int,
             OopSpecIndex::None,
@@ -41015,7 +41034,7 @@ mod tests {
         let target = CallTarget::function_path(["forcer"]);
         let mut cache = AnalysisCache::default();
         let descriptor = cc.getcalldescr(
-            &direct_call_op(target.clone()),
+            &direct_call_op_passing(target.clone(), 1),
             vec![Type::Ref],
             Type::Void,
             OopSpecIndex::None,
@@ -41068,7 +41087,7 @@ mod tests {
         crate::local_crates::with_local_crate_root("pyre_object", || {
             let mut cache = AnalysisCache::default();
             let descriptor = cc.getcalldescr(
-                &direct_call_op(target),
+                &direct_call_op_passing(target, 1),
                 vec![Type::Ref],
                 Type::Int,
                 OopSpecIndex::None,
@@ -41091,7 +41110,7 @@ mod tests {
         cc.mark_decorator_hints(&path, &["may_force".into()]);
         let mut cache = AnalysisCache::default();
         let descriptor = cc.getcalldescr(
-            &direct_call_op(CallTarget::function_path(["eq_w_hooked"])),
+            &direct_call_op_passing(CallTarget::function_path(["eq_w_hooked"]), 2),
             vec![Type::Ref, Type::Ref],
             Type::Int,
             OopSpecIndex::None,
@@ -41605,7 +41624,7 @@ mod tests {
         let target = CallTarget::function_path(["accessor"]);
         let mut cache = AnalysisCache::default();
         let descriptor = cc.getcalldescr(
-            &direct_call_op(target.clone()),
+            &direct_call_op_passing(target.clone(), 1),
             vec![Type::Ref],
             Type::Void,
             OopSpecIndex::None,
@@ -41633,7 +41652,7 @@ mod tests {
         // while this test's GraphStore keeps only the template. Write
         // analysis still walks `funcobj.graph`.
         let inst = cc.getcalldescr(
-            &direct_call_op(CallTarget::function_path(["accessor__inst_i64"])),
+            &direct_call_op_passing(CallTarget::function_path(["accessor__inst_i64"]), 1),
             vec![Type::Ref],
             Type::Void,
             OopSpecIndex::None,
@@ -41656,7 +41675,7 @@ mod tests {
                 .is_some_and(|v| !v.is_empty()),
         );
         let residual = cc.getcalldescr(
-            &direct_call_op(CallTarget::function_path(["__fn_const", "accessor"])),
+            &direct_call_op_passing(CallTarget::function_path(["__fn_const", "accessor"]), 1),
             vec![Type::Ref],
             Type::Void,
             OopSpecIndex::None,
@@ -41710,7 +41729,7 @@ mod tests {
 
         let mut cache = AnalysisCache::default();
         let descriptor = cc.getcalldescr(
-            &direct_call_op(CallTarget::function_path(["hash_of__inst_i64"])),
+            &direct_call_op_passing(CallTarget::function_path(["hash_of__inst_i64"]), 2),
             vec![Type::Ref, Type::Int],
             Type::Void,
             OopSpecIndex::None,
@@ -41891,7 +41910,12 @@ mod tests {
                             result: None,
                             kind: OpKind::Call {
                                 target: CallTarget::from_call_path(call_path),
-                                args: Vec::new(),
+                                args: arg_types
+                                    .iter()
+                                    .map(|_| {
+                                        LinkArg::from(crate::flowspace::model::Variable::default())
+                                    })
+                                    .collect(),
                                 result_ty: ValueType::Void,
                             },
                         },
@@ -41955,7 +41979,7 @@ mod tests {
 
         let mut cache = AnalysisCache::default();
         let descriptor = cc.getcalldescr(
-            &direct_call_op(CallTarget::function_path(["opaque_writer"])),
+            &direct_call_op_passing(CallTarget::function_path(["opaque_writer"]), 1),
             vec![Type::Ref],
             Type::Void,
             OopSpecIndex::None,
@@ -41989,7 +42013,7 @@ mod tests {
         crate::local_crates::with_local_crate_root("rhai", || {
             let mut cache = AnalysisCache::default();
             let descriptor = cc.getcalldescr(
-                &direct_call_op(target),
+                &direct_call_op_passing(target, 2),
                 vec![Type::Ref, Type::Int],
                 Type::Void,
                 OopSpecIndex::None,
@@ -42018,7 +42042,7 @@ mod tests {
         crate::local_crates::with_local_crate_root("rhai", || {
             let mut cache = AnalysisCache::default();
             let descriptor = cc.getcalldescr(
-                &direct_call_op(target),
+                &direct_call_op_passing(target, 2),
                 vec![Type::Ref, Type::Int],
                 Type::Void,
                 OopSpecIndex::None,
@@ -42265,7 +42289,7 @@ mod tests {
         let target = CallTarget::function_path(["pure_writer"]);
         let mut cache = AnalysisCache::default();
         let descriptor = cc.getcalldescr(
-            &direct_call_op(target.clone()),
+            &direct_call_op_passing(target.clone(), 1),
             vec![Type::Ref],
             Type::Int,
             OopSpecIndex::None,
@@ -42358,7 +42382,7 @@ mod tests {
 
         let mut cache = AnalysisCache::default();
         let descriptor = cc.getcalldescr(
-            &direct_call_op(CallTarget::function_path(["pure_cache"])),
+            &direct_call_op_passing(CallTarget::function_path(["pure_cache"]), 1),
             vec![Type::Ref],
             Type::Int,
             OopSpecIndex::None,
@@ -42761,7 +42785,7 @@ mod tests {
         let target = CallTarget::function_path(["rw_same_field"]);
         let mut cache = AnalysisCache::default();
         let descriptor = cc.getcalldescr(
-            &direct_call_op(target.clone()),
+            &direct_call_op_passing(target.clone(), 1),
             vec![Type::Ref],
             Type::Void,
             OopSpecIndex::None,
@@ -46831,7 +46855,7 @@ mod tests {
         assert!(spelled_vable);
 
         let matching = cc.getcalldescr(
-            &direct_call_op(spelled.clone()),
+            &direct_call_op_passing(spelled.clone(), 1),
             vec![Type::Ref],
             Type::Void,
             OopSpecIndex::None,
