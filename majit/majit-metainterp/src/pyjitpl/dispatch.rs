@@ -1909,7 +1909,7 @@ where
 /// seams (inline decision, green-key target resolver, concrete loop
 /// executor).  Used by `MetaInterp::interpret` so the dispatcher routes
 /// recursive portal calls through the production warmstate / backend.
-/// All closures are built by `MetaInterp::with_trace_ctx_and_token_resolver`,
+/// All closures are built by `MetaInterp::with_trace_ctx_and_framestack`,
 /// which split-borrows the MetaInterp fields they read.
 pub struct ClosureRuntimeWithResolver<FLabel, FTarget, FDecision, FExec, FExecR, FExecF, FExecV> {
     label_at: FLabel,
@@ -2036,9 +2036,8 @@ where
 /// framestack — matching `pyjitpl.py`'s `self.framestack` invariant
 /// where MIFrame.run_one_step and the metainterp share one stack.
 ///
-/// Trace-side helpers that have no MetaInterp handy can wrap an
-/// interim stack via [`StandaloneFrameStack`] — the legacy entry
-/// points (`trace_jitcode`, test fixtures) take that path.
+/// [`trace_jitcode`] and [`trace_jitcode_with_args`], which tests call
+/// without a MetaInterp, make a stack of their own.
 pub struct JitCodeMachine<'mi, S, R> {
     frames: &'mi mut MIFrameStack,
     pub(super) last_exception_box: Option<OpRef>,
@@ -2092,110 +2091,6 @@ pub struct JitCodeMachine<'mi, S, R> {
     walk_steps_since_growth: u64,
     walk_last_num_ops: usize,
     marker: PhantomData<(S, R)>,
-}
-
-/// Owns an [`MIFrameStack`] for legacy `trace_jitcode` callers that
-/// do not (yet) hand a `MetaInterp::framestack` borrow into the
-/// jitcode interpreter.  Drops back to RPython parity once those
-/// call sites migrate.
-pub struct StandaloneFrameStack {
-    pub frames: MIFrameStack,
-}
-
-// `MetaInterp.free_frames_list` for standalone walks that have no
-// `MetaInterp`. The metainterp is the current thread's execution
-// context; this list is the same pool that attribute would hold.
-std::thread_local! {
-    static STANDALONE_FREE_FRAMES: std::cell::RefCell<Vec<MIFrame>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-}
-
-impl StandaloneFrameStack {
-    pub fn new() -> Self {
-        let mut frames = MIFrameStack::empty();
-        STANDALONE_FREE_FRAMES.with(|free| {
-            frames.restore_free_frames(std::mem::take(&mut *free.borrow_mut()));
-        });
-        Self { frames }
-    }
-}
-
-impl Drop for StandaloneFrameStack {
-    fn drop(&mut self) {
-        recycle_framestack(std::mem::replace(&mut self.frames, MIFrameStack::empty()));
-    }
-}
-
-/// `pyjitpl.py MetaInterp.popframe` `free_frames_list.append(frame)`.
-///
-/// A standalone walk parks its frames on [`STANDALONE_FREE_FRAMES`] (the
-/// `MetaInterp.free_frames_list` for walks that have no MetaInterp). Abort
-/// used to `mem::take` the stack onto `TraceCtx.aborted_framestack` and then
-/// drop it, so the next `StandaloneFrameStack::new` allocated a fresh
-/// `MIFrame` (`vec![None; num_regs_and_consts_i]`, 72 B for nine int
-/// slots) every deopt. Recycle through the same pool `new` reads.
-/// Return `stack` to the standalone pool when the owner is done with it,
-/// including early `return`s from `run_pending_abort_blackhole`.
-pub struct RecycleFramestackOnDrop(pub MIFrameStack);
-
-impl Drop for RecycleFramestackOnDrop {
-    fn drop(&mut self) {
-        recycle_framestack(std::mem::replace(&mut self.0, MIFrameStack::empty()));
-    }
-}
-
-pub fn recycle_framestack(mut stack: MIFrameStack) {
-    stack.recycle_all();
-    let parked = stack.take_free_frames();
-    if parked.is_empty() {
-        return;
-    }
-    STANDALONE_FREE_FRAMES.with(|free| {
-        free.borrow_mut().extend(parked);
-    });
-}
-
-/// `pyjitpl.py MetaInterp.newframe` reuse half for an FBW abort latch
-/// that mints one MIFrame without a live `MetaInterp.framestack`.
-///
-/// `run_pending_abort_blackhole` / `discard_pending_abort_blackhole`
-/// `recycle_framestack` the published abort image onto
-/// [`STANDALONE_FREE_FRAMES`]. The next latch pops that pool.
-/// `setup_reused` is the translated `copy_constants` grow; abort
-/// handoff leaves MIFrame regs unset and copies through
-/// `BlackholeAbortBanks`, so leftover ConstPtrs are cleared before
-/// the latch GC-walks `ref_regs`.
-pub fn take_standalone_frame(jitcode: Arc<JitCode>, pc: usize) -> MIFrame {
-    STANDALONE_FREE_FRAMES.with(|free| {
-        let mut list = free.borrow_mut();
-        if let Some(mut frame) = list.pop() {
-            frame.setup_reused(jitcode, pc, None, None);
-            frame.int_regs.fill(None);
-            frame.ref_regs.fill(None);
-            frame.float_regs.fill(None);
-            frame
-        } else {
-            MIFrame::new(jitcode, pc)
-        }
-    })
-}
-
-/// Return one abort-handoff MIFrame to [`STANDALONE_FREE_FRAMES`].
-///
-/// Bridge cash (`cash_single_frame_blackhole`) drops the latched
-/// frame after `drive_single_frame_blackhole`; without this the next
-/// `take_standalone_frame` always `MIFrame::new`. Portal abort already
-/// `recycle_framestack`s via `RecycleFramestackOnDrop`.
-pub fn recycle_standalone_frame(frame: MIFrame) {
-    let mut stack = MIFrameStack::empty();
-    stack.recycle_frame(frame);
-    recycle_framestack(stack);
-}
-
-impl Default for StandaloneFrameStack {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 struct ActiveStandardVirtualizable {
@@ -3362,8 +3257,7 @@ where
 
     /// Construct a `JitCodeMachine` over an existing framestack borrow.
     ///
-    /// The caller — typically `MetaInterp::interpret`
-    /// or a [`StandaloneFrameStack`] wrapper — pushes the root MIFrame
+    /// The caller, typically `MetaInterp::interpret`, pushes the root MIFrame
     /// before calling and pops it after the machine returns.
     pub fn with_framestack(
         frames: &'mi mut MIFrameStack,
@@ -6164,11 +6058,7 @@ fn typed_return_without_caller_destination(
     TraceAction::Abort
 }
 
-/// Legacy entry point used by tests and integrations that still hold
-/// `JitCode` by reference and do not pass a `MetaInterp` framestack
-/// borrow.  Allocates a [`StandaloneFrameStack`], pushes the root
-/// frame, runs the machine, and discards the stack — preserving
-/// pre-unification semantics for callers that have not yet migrated.
+/// [`trace_jitcode_with_args`] without arguments.
 pub fn trace_jitcode<S, FLabel>(
     ctx: &mut TraceCtx,
     sym: &mut S,
@@ -6198,7 +6088,8 @@ where
     FLabel: Fn(usize) -> usize,
 {
     let runtime = ClosureRuntime::new(label_at);
-    trace_jitcode_with_args_and_runtime(ctx, sym, jitcode, pc, &runtime, argboxes)
+    let mut frames = MIFrameStack::empty();
+    trace_jitcode_with_args_and_runtime(ctx, &mut frames, sym, jitcode, pc, &runtime, argboxes)
 }
 
 /// Production wire-up: variant that takes a pre-built
@@ -6208,6 +6099,7 @@ where
 /// concrete loop executor).
 pub fn trace_jitcode_with_args_and_runtime<S, R>(
     ctx: &mut TraceCtx,
+    frames: &mut MIFrameStack,
     sym: &mut S,
     jitcode: &JitCode,
     pc: usize,
@@ -6222,11 +6114,10 @@ where
         return TraceAction::Abort;
     }
     let jitcode_arc = Arc::new(jitcode.clone());
-    let mut standalone = StandaloneFrameStack::new();
+    // pyjitpl.py `initialize_state_from_start`: self.framestack = []
+    frames.frames.clear();
     let pins = crate::trace_ctx::TraceCtx::pin_argbox_ref_roots(argboxes);
-    let mut frame = standalone
-        .frames
-        .take_frame(jitcode_arc, pc, None, Some(ctx));
+    let mut frame = frames.take_frame(jitcode_arc, pc, None, Some(ctx));
     // `setup_call` (`pyjitpl/frame.rs`) resets `frame.pc = 0` on the
     // newly-constructed callee frame; preserve the outer interpreter
     // pc on the machine so `run_to_end`'s portal-pc anchor reflects
@@ -6235,9 +6126,8 @@ where
     let argboxes = crate::trace_ctx::TraceCtx::refresh_argbox_ref_bits(argboxes, &pins);
     frame.setup_call(&argboxes);
     ctx.stamp_argboxes(&argboxes);
-    standalone.frames.push(frame);
-    let mut machine = JitCodeMachine::<S, _>::with_framestack(&mut standalone.frames, &[], &[]);
-    machine.set_cpu(ctx.metainterp_cpu.clone());
+    frames.push(frame);
+    let mut machine = JitCodeMachine::<S, _>::with_framestack(frames, &[], &[]);
     machine.set_outer_program_pc(outer_pc);
     // `pyjitpl.py` `MetaInterp.cpu`: every frame executes through one cpu.
     machine.set_cpu(ctx.metainterp_cpu.clone());
@@ -6245,7 +6135,7 @@ where
     let last_exc_value = machine.live_last_exc_value(ctx);
     drop(machine);
 
-    publish_walk_abort_handoff(ctx, &action, &mut standalone, last_exc_value);
+    publish_walk_abort_handoff(ctx, &action, frames, last_exc_value);
     action
 }
 
@@ -6291,15 +6181,6 @@ pub(crate) fn snap_pc_to_instruction_start(frame: &MIFrame) -> usize {
 /// Shared by every walk entry: where the walk started does not change what a
 /// consumer needs in order to resume from where it stopped.
 pub fn publish_walk_abort_handoff(
-    ctx: &mut TraceCtx,
-    action: &TraceAction,
-    standalone: &mut StandaloneFrameStack,
-    last_exc_value: i64,
-) {
-    publish_walk_abort_handoff_from_frames(ctx, action, &mut standalone.frames, last_exc_value);
-}
-
-fn publish_walk_abort_handoff_from_frames(
     ctx: &mut TraceCtx,
     action: &TraceAction,
     frames: &mut MIFrameStack,
@@ -6536,7 +6417,7 @@ where
     if panicked {
         ctx.residual_refused_before_call = true;
     }
-    publish_walk_abort_handoff_from_frames(ctx, &action, frames, last_exc_value);
+    publish_walk_abort_handoff(ctx, &action, frames, last_exc_value);
     action
 }
 
@@ -6605,7 +6486,7 @@ where
     if refuse_reachable_symbolic_residuals(jitcode) {
         return TraceAction::Abort;
     }
-    frames.recycle_all();
+    frames.frames.clear();
     let frame = setup_frame_from_merge_point(
         ctx,
         frames,
@@ -6623,7 +6504,7 @@ where
     let action = machine.run_to_end(ctx, sym, runtime);
     let last_exc_value = machine.live_last_exc_value(ctx);
     drop(machine);
-    publish_walk_abort_handoff_from_frames(ctx, &action, frames, last_exc_value);
+    publish_walk_abort_handoff(ctx, &action, frames, last_exc_value);
     action
 }
 
@@ -7379,14 +7260,14 @@ mod tests {
 
         let sd = std::sync::Arc::new(crate::MetaInterpStaticData::new());
         let mut ctx = TraceCtx::new(crate::recorder::Trace::new(), 0, sd);
-        let mut standalone = StandaloneFrameStack::new();
-        let mut frame = standalone.frames.take_frame(jitcode, start, None, None);
+        let mut frames = MIFrameStack::empty();
+        let mut frame = frames.take_frame(jitcode, start, None, None);
         frame.last_opcode_position = start;
         frame.code_cursor = mid;
         frame.pc = 0;
-        standalone.frames.push(frame);
+        frames.push(frame);
 
-        publish_walk_abort_handoff(&mut ctx, &TraceAction::Abort, &mut standalone, 0);
+        publish_walk_abort_handoff(&mut ctx, &TraceAction::Abort, &mut frames, 0);
         let resumed = ctx
             .aborted_framestack
             .expect("abort publishes the framestack");
@@ -7433,14 +7314,14 @@ mod tests {
         let mut ctx = TraceCtx::new(crate::recorder::Trace::new(), 0, sd);
         ctx.symbolic_residual_abort = true;
         ctx.is_bridge_trace = true;
-        let mut standalone = StandaloneFrameStack::new();
-        let mut frame = standalone.frames.take_frame(jitcode, start, None, None);
+        let mut frames = MIFrameStack::empty();
+        let mut frame = frames.take_frame(jitcode, start, None, None);
         frame.last_opcode_position = start;
         frame.code_cursor = next;
         frame.pc = 0;
-        standalone.frames.push(frame);
+        frames.push(frame);
 
-        publish_walk_abort_handoff(&mut ctx, &TraceAction::Abort, &mut standalone, 0);
+        publish_walk_abort_handoff(&mut ctx, &TraceAction::Abort, &mut frames, 0);
         assert!(
             ctx.aborted_framestack.is_none(),
             "a refused residual must not convert the live framestack",
@@ -7450,47 +7331,8 @@ mod tests {
             "leave the refusal flag so leftover MetaInterp frames stay unconverted",
         );
         assert_eq!(ctx.walk_final_pc, None);
-        assert_eq!(standalone.frames.frames.last().unwrap().pc, 0);
-        assert_eq!(
-            standalone
-                .frames
-                .frames
-                .last()
-                .unwrap()
-                .last_opcode_position,
-            start
-        );
-    }
-
-    #[test]
-    fn recycle_framestack_returns_abort_stolen_frames_to_the_standalone_pool() {
-        let _test_gil = crate::test_gil();
-        // pyjitpl.py popframe `free_frames_list.append(frame)`: publish_walk_abort_handoff
-        // mem::take's the stack onto aborted_framestack. Without recycle, the
-        // next StandaloneFrameStack::new allocates a fresh MIFrame.
-        let mut builder = JitCodeBuilder::new();
-        builder.set_name("recycle_canary");
-        for i in 0..9u16 {
-            builder.load_const_i_value(i, 0);
-        }
-        let jitcode = std::sync::Arc::new(builder.finish());
-
-        let mut standalone = StandaloneFrameStack::new();
-        let _ = standalone.frames.take_free_frames();
-        let frame = standalone.frames.take_frame(jitcode.clone(), 0, None, None);
-        standalone.frames.push(frame);
-        let stolen = std::mem::take(&mut standalone.frames);
-        recycle_framestack(stolen);
-        drop(standalone);
-
-        let mut next = StandaloneFrameStack::new();
-        let parked = next.frames.take_free_frames();
-        assert!(
-            parked
-                .iter()
-                .any(|frame| frame.jitcode.name() == "recycle_canary"),
-            "abort-stolen frames must return to the standalone free_frames_list"
-        );
+        assert_eq!(frames.frames.last().unwrap().pc, 0);
+        assert_eq!(frames.frames.last().unwrap().last_opcode_position, start);
     }
 
     fn intern_test_bh_array(
@@ -8925,10 +8767,8 @@ mod tests {
         let jitcode = Arc::new(builder.finish());
 
         let mut ctx = TraceCtx::for_test_types(&[Type::Int, Type::Int, Type::Int]);
-        let mut standalone = StandaloneFrameStack::new();
-        let mut frame = standalone
-            .frames
-            .take_frame(jitcode, 0, None, Some(&mut ctx));
+        let mut frames = MIFrameStack::empty();
+        let mut frame = frames.take_frame(jitcode, 0, None, Some(&mut ctx));
         frame.setup_call(&[
             (JitArgKind::Int, OpRef::input_arg_int(0), 1),
             (JitArgKind::Int, OpRef::input_arg_int(1), 2),
@@ -8937,11 +8777,11 @@ mod tests {
             (JitArgKind::Int, OpRef::input_arg_int(0), 1),
             (JitArgKind::Int, OpRef::input_arg_int(1), 2),
         ]);
-        standalone.frames.push(frame);
+        frames.push(frame);
 
         let runtime = ClosureRuntime::new(|_pc: usize| 0usize);
         let mut sym = DummySym;
-        let mut machine = JitCodeMachine::with_framestack(&mut standalone.frames, &[], &[]);
+        let mut machine = JitCodeMachine::with_framestack(&mut frames, &[], &[]);
         let _ = machine.run_to_end(&mut ctx, &mut sym, &runtime);
     }
 
@@ -9021,16 +8861,13 @@ mod tests {
                 (JitArgKind::Int, OpRef::input_arg_int(1), 0),
                 (JitArgKind::Int, OpRef::input_arg_int(2), i64::from(b'+')),
             ];
-            let mut standalone = StandaloneFrameStack::new();
-            let mut frame =
-                standalone
-                    .frames
-                    .take_frame(Arc::new(jitcode), 0, None, Some(&mut ctx));
+            let mut frames = MIFrameStack::empty();
+            let mut frame = frames.take_frame(Arc::new(jitcode), 0, None, Some(&mut ctx));
             frame.setup_call(&args);
             ctx.stamp_argboxes(&args);
-            standalone.frames.push(frame);
+            frames.push(frame);
             let runtime = ClosureRuntime::new(|_pc: usize| 0usize);
-            let mut machine = JitCodeMachine::with_framestack(&mut standalone.frames, &[], &[]);
+            let mut machine = JitCodeMachine::with_framestack(&mut frames, &[], &[]);
             let _ = machine.run_to_end(&mut ctx, &mut DummySym, &runtime);
 
             let ops = ctx.recorder.materialize_ops();
@@ -9317,17 +9154,15 @@ mod tests {
             Type::Float,
             Type::Float,
         ]);
-        let mut standalone = StandaloneFrameStack::new();
-        let mut frame = standalone
-            .frames
-            .take_frame(jitcode, 0, None, Some(&mut ctx));
+        let mut frames = MIFrameStack::empty();
+        let mut frame = frames.take_frame(jitcode, 0, None, Some(&mut ctx));
         frame.setup_call(&args);
         ctx.stamp_argboxes(&args);
-        standalone.frames.push(frame);
+        frames.push(frame);
 
         let runtime = ClosureRuntime::new(|_pc: usize| 0usize);
         let mut sym = DummySym;
-        let mut machine = JitCodeMachine::with_framestack(&mut standalone.frames, &[], &[]);
+        let mut machine = JitCodeMachine::with_framestack(&mut frames, &[], &[]);
 
         fn step<R: JitCodeRuntime>(
             machine: &mut JitCodeMachine<DummySym, R>,
@@ -9581,11 +9416,11 @@ mod tests {
             builder.int_return(1);
             let jitcode = builder.finish();
             let reds = [(JitArgKind::Ref, string_box, string)];
+            let mut frames = MIFrameStack::empty();
             let action = if from_merge_point {
-                let mut standalone = StandaloneFrameStack::new();
                 trace_jitcode_from_merge_point_in_framestack(
                     &mut ctx,
-                    &mut standalone.frames,
+                    &mut frames,
                     &mut sym,
                     &jitcode,
                     0,
@@ -9595,7 +9430,13 @@ mod tests {
                 )
             } else {
                 trace_jitcode_with_args_and_runtime(
-                    &mut ctx, &mut sym, &jitcode, 0, &runtime, &reds,
+                    &mut ctx,
+                    &mut frames,
+                    &mut sym,
+                    &jitcode,
+                    0,
+                    &runtime,
+                    &reds,
                 )
             };
             assert!(
@@ -9672,8 +9513,15 @@ mod tests {
         };
         let mut ctx = TraceCtx::for_test(0);
         let mut sym = DummySym;
-        let action =
-            trace_jitcode_with_args_and_runtime(&mut ctx, &mut sym, &caller, 0, &runtime, &[]);
+        let action = trace_jitcode_with_args_and_runtime(
+            &mut ctx,
+            &mut MIFrameStack::empty(),
+            &mut sym,
+            &caller,
+            0,
+            &runtime,
+            &[],
+        );
 
         let (finish_args, finish_arg_types) = match action {
             TraceAction::Finish {
@@ -9728,13 +9576,11 @@ mod tests {
             portal: portal.clone(),
         };
         let mut ctx = TraceCtx::for_test(0);
-        let mut standalone = StandaloneFrameStack::new();
-        let frame = standalone
-            .frames
-            .take_frame(caller, 0, None, Some(&mut ctx));
-        standalone.frames.push(frame);
+        let mut frames = MIFrameStack::empty();
+        let frame = frames.take_frame(caller, 0, None, Some(&mut ctx));
+        frames.push(frame);
         let mut sym = DummySym;
-        let mut machine = JitCodeMachine::with_framestack(&mut standalone.frames, &[], &[]);
+        let mut machine = JitCodeMachine::with_framestack(&mut frames, &[], &[]);
         let action = machine.run_one_step(&mut ctx, &mut sym, &runtime);
         assert!(
             matches!(action, TraceAction::Continue),
@@ -9805,8 +9651,15 @@ mod tests {
         let caller = caller_builder.finish();
 
         let mut ctx = TraceCtx::for_test(0);
-        let action =
-            trace_jitcode_with_args_and_runtime(&mut ctx, &mut DummySym, &caller, 0, &runtime, &[]);
+        let action = trace_jitcode_with_args_and_runtime(
+            &mut ctx,
+            &mut MIFrameStack::empty(),
+            &mut DummySym,
+            &caller,
+            0,
+            &runtime,
+            &[],
+        );
         assert!(matches!(action, TraceAction::Abort), "got {action:?}");
         // (0, 5); (0, 7) under a (0, 5) frame; (0, 7) under (0, 5) and (0, 7).
         assert_eq!(*runtime.counts.borrow(), [0, 0, 1]);
@@ -9828,6 +9681,7 @@ mod tests {
             let mut ctx = TraceCtx::for_test(0);
             let action = trace_jitcode_with_args_and_runtime(
                 &mut ctx,
+                &mut MIFrameStack::empty(),
                 &mut DummySym,
                 &float_call(outer),
                 0,
@@ -9876,6 +9730,7 @@ mod tests {
         let mut sym = DummySym;
         let action = trace_jitcode_with_args_and_runtime(
             &mut ctx,
+            &mut MIFrameStack::empty(),
             &mut sym,
             &caller,
             0,
@@ -9962,6 +9817,7 @@ mod tests {
         let mut ctx = TraceCtx::for_test(0);
         let action = trace_jitcode_with_args_and_runtime(
             &mut ctx,
+            &mut MIFrameStack::empty(),
             &mut DummySym,
             &caller,
             0,
@@ -10011,6 +9867,7 @@ mod tests {
         let mut sym = DummySym;
         let action = trace_jitcode_with_args_and_runtime(
             &mut ctx,
+            &mut MIFrameStack::empty(),
             &mut sym,
             &caller,
             0,
@@ -10245,8 +10102,15 @@ mod tests {
         };
         let mut ctx = context_with_liveness(&[], &asm);
         let mut sym = RecursiveFreshSym;
-        let action =
-            trace_jitcode_with_args_and_runtime(&mut ctx, &mut sym, &caller, 0, &runtime, &[]);
+        let action = trace_jitcode_with_args_and_runtime(
+            &mut ctx,
+            &mut MIFrameStack::empty(),
+            &mut sym,
+            &caller,
+            0,
+            &runtime,
+            &[],
+        );
 
         let finish_args = match action {
             TraceAction::Finish {
@@ -10390,8 +10254,15 @@ mod tests {
         };
         let mut ctx = context_with_liveness(&[], &asm);
         let mut sym = RecursiveFreshSym;
-        let action =
-            trace_jitcode_with_args_and_runtime(&mut ctx, &mut sym, &caller, 0, &runtime, &[]);
+        let action = trace_jitcode_with_args_and_runtime(
+            &mut ctx,
+            &mut MIFrameStack::empty(),
+            &mut sym,
+            &caller,
+            0,
+            &runtime,
+            &[],
+        );
 
         assert!(
             matches!(
@@ -10435,8 +10306,15 @@ mod tests {
         let runtime = RecursiveResidualDecisionRuntime { token: None };
         let mut ctx = TraceCtx::for_test(0);
         let mut sym = RecursiveFreshSym;
-        let action =
-            trace_jitcode_with_args_and_runtime(&mut ctx, &mut sym, &caller, 0, &runtime, &[]);
+        let action = trace_jitcode_with_args_and_runtime(
+            &mut ctx,
+            &mut MIFrameStack::empty(),
+            &mut sym,
+            &caller,
+            0,
+            &runtime,
+            &[],
+        );
 
         assert!(
             matches!(action, TraceAction::Abort),
@@ -10465,8 +10343,15 @@ mod tests {
         };
         let mut ctx = context_with_liveness(&[], &asm);
         let mut sym = RecursiveFreshSym;
-        let action =
-            trace_jitcode_with_args_and_runtime(&mut ctx, &mut sym, &caller, 0, &runtime, &[]);
+        let action = trace_jitcode_with_args_and_runtime(
+            &mut ctx,
+            &mut MIFrameStack::empty(),
+            &mut sym,
+            &caller,
+            0,
+            &runtime,
+            &[],
+        );
 
         let finish_args = match action {
             TraceAction::Finish {
@@ -10555,8 +10440,15 @@ mod tests {
             token: std::sync::Arc::new(majit_backend::JitCellToken::new(7)),
         };
         let mut sym = DummySym;
-        let action =
-            trace_jitcode_with_args_and_runtime(&mut ctx, &mut sym, &caller, 0, &runtime, &[]);
+        let action = trace_jitcode_with_args_and_runtime(
+            &mut ctx,
+            &mut MIFrameStack::empty(),
+            &mut sym,
+            &caller,
+            0,
+            &runtime,
+            &[],
+        );
 
         let finish_args = match action {
             TraceAction::Finish {
@@ -10624,8 +10516,15 @@ mod tests {
         };
         let mut ctx = context_with_liveness(&[], &asm);
         let mut sym = RecursiveFreshSym;
-        let action =
-            trace_jitcode_with_args_and_runtime(&mut ctx, &mut sym, &caller, 0, &runtime, &[]);
+        let action = trace_jitcode_with_args_and_runtime(
+            &mut ctx,
+            &mut MIFrameStack::empty(),
+            &mut sym,
+            &caller,
+            0,
+            &runtime,
+            &[],
+        );
 
         let finish_args = match action {
             TraceAction::Finish {
@@ -10693,8 +10592,15 @@ mod tests {
         };
         let mut ctx = context_with_liveness(&[], &asm);
         let mut sym = RecursiveFreshSym;
-        let action =
-            trace_jitcode_with_args_and_runtime(&mut ctx, &mut sym, &caller, 0, &runtime, &[]);
+        let action = trace_jitcode_with_args_and_runtime(
+            &mut ctx,
+            &mut MIFrameStack::empty(),
+            &mut sym,
+            &caller,
+            0,
+            &runtime,
+            &[],
+        );
 
         match action {
             TraceAction::Finish {
@@ -10803,6 +10709,7 @@ mod tests {
         let _ = crate::take_walk_abort();
         let action = trace_jitcode_with_args_and_runtime(
             &mut ctx,
+            &mut MIFrameStack::empty(),
             &mut sym,
             &jitcode,
             0,
@@ -11076,8 +10983,15 @@ mod tests {
             resolve_target: true,
         };
 
-        let action =
-            trace_jitcode_with_args_and_runtime(&mut ctx, &mut sym, &caller, 0, &runtime, &[]);
+        let action = trace_jitcode_with_args_and_runtime(
+            &mut ctx,
+            &mut MIFrameStack::empty(),
+            &mut sym,
+            &caller,
+            0,
+            &runtime,
+            &[],
+        );
 
         let finish_args = match action {
             TraceAction::Finish {
@@ -11173,8 +11087,15 @@ mod tests {
         };
         let mut ctx = TraceCtx::for_test(0);
         let mut sym = DummySym;
-        let action =
-            trace_jitcode_with_args_and_runtime(&mut ctx, &mut sym, &caller, 0, &runtime, &[]);
+        let action = trace_jitcode_with_args_and_runtime(
+            &mut ctx,
+            &mut MIFrameStack::empty(),
+            &mut sym,
+            &caller,
+            0,
+            &runtime,
+            &[],
+        );
         assert!(
             matches!(action, TraceAction::Abort),
             "recursive CALL_ASSEMBLER without a portal-runner execute must abort, got {action:?}",
@@ -13936,17 +13857,15 @@ mod tests {
         let jitcode = builder.finish();
 
         let mut ctx = TraceCtx::for_test_types(&[Type::Ref]);
-        let mut standalone = StandaloneFrameStack::new();
-        let mut frame = standalone
-            .frames
-            .take_frame(Arc::new(jitcode), 0, None, Some(&mut ctx));
+        let mut frames = MIFrameStack::empty();
+        let mut frame = frames.take_frame(Arc::new(jitcode), 0, None, Some(&mut ctx));
         frame.setup_call(&[(JitArgKind::Ref, OpRef::input_arg_ref(0), array_ptr)]);
         ctx.stamp_argboxes(&[(JitArgKind::Ref, OpRef::input_arg_ref(0), array_ptr)]);
-        standalone.frames.push(frame);
+        frames.push(frame);
 
         let runtime = ClosureRuntime::new(|_pc: usize| 0usize);
         let mut sym = DummySym;
-        let mut machine = JitCodeMachine::with_framestack(&mut standalone.frames, &[], &[]);
+        let mut machine = JitCodeMachine::with_framestack(&mut frames, &[], &[]);
         for _ in 0..8 {
             if machine
                 .frames
@@ -14044,17 +13963,15 @@ mod tests {
         let jitcode = builder.finish();
 
         let mut ctx = TraceCtx::for_test_types(&[Type::Ref]);
-        let mut standalone = StandaloneFrameStack::new();
-        let mut frame = standalone
-            .frames
-            .take_frame(Arc::new(jitcode), 0, None, Some(&mut ctx));
+        let mut frames = MIFrameStack::empty();
+        let mut frame = frames.take_frame(Arc::new(jitcode), 0, None, Some(&mut ctx));
         frame.setup_call(&[(JitArgKind::Ref, OpRef::input_arg_ref(0), array_ptr)]);
         ctx.stamp_argboxes(&[(JitArgKind::Ref, OpRef::input_arg_ref(0), array_ptr)]);
-        standalone.frames.push(frame);
+        frames.push(frame);
 
         let runtime = ClosureRuntime::new(|_pc: usize| 0usize);
         let mut sym = DummySym;
-        let mut machine = JitCodeMachine::with_framestack(&mut standalone.frames, &[], &[]);
+        let mut machine = JitCodeMachine::with_framestack(&mut frames, &[], &[]);
         for _ in 0..8 {
             if machine
                 .frames
@@ -14107,16 +14024,14 @@ mod tests {
         let jitcode = builder.finish();
 
         let mut ctx = TraceCtx::for_test(0);
-        let mut standalone = StandaloneFrameStack::new();
-        let mut frame = standalone
-            .frames
-            .take_frame(Arc::new(jitcode), 0, None, Some(&mut ctx));
+        let mut frames = MIFrameStack::empty();
+        let mut frame = frames.take_frame(Arc::new(jitcode), 0, None, Some(&mut ctx));
         frame.setup_call(&[]);
-        standalone.frames.push(frame);
+        frames.push(frame);
 
         let runtime = ClosureRuntime::new(|_pc: usize| 0usize);
         let mut sym = DummySym;
-        let mut machine = JitCodeMachine::with_framestack(&mut standalone.frames, &[], &[]);
+        let mut machine = JitCodeMachine::with_framestack(&mut frames, &[], &[]);
         for _ in 0..4 {
             if machine
                 .frames
@@ -14179,19 +14094,16 @@ mod tests {
         let opcodes = with_host_hooks(hooks, || {
             let mut ctx = context_with_liveness(&[Type::Int], &asm);
             let struct_int = ctx.const_int(ptr);
-            let mut standalone = StandaloneFrameStack::new();
-            let mut frame =
-                standalone
-                    .frames
-                    .take_frame(Arc::clone(&jitcode), 0, None, Some(&mut ctx));
+            let mut frames = MIFrameStack::empty();
+            let mut frame = frames.take_frame(Arc::clone(&jitcode), 0, None, Some(&mut ctx));
             let argboxes = [(JitArgKind::Int, struct_int, ptr)];
             frame.setup_call(&argboxes);
             ctx.stamp_argboxes(&argboxes);
-            standalone.frames.push(frame);
+            frames.push(frame);
 
             let runtime = ClosureRuntime::new(|_pc: usize| 0usize);
             let mut sym = DummySym;
-            let mut machine = JitCodeMachine::with_framestack(&mut standalone.frames, &[], &[]);
+            let mut machine = JitCodeMachine::with_framestack(&mut frames, &[], &[]);
             for _ in 0..8 {
                 if machine
                     .frames

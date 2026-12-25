@@ -10831,10 +10831,10 @@ fn drive_generatorentry_trace(
             }
         }
     } else {
-        // The merge-point walk stages its metainterpreter-owned stack
+        // The merge-point walk uses `MetaInterp::framestack`.
         // `publish_walk_abort_handoff` stages it on `aborted_framestack`
         // unless `symbolic_residual_abort` declined. Adopt before
-        // `abort_trace_live` recycles it. #62's
+        // `abort_trace_live` drops it. #62's
         // `run_blackhole_interp_to_cancel_tracing` is the same
         // `pyjitpl.py` runner the generatorentry bridge uses
         // (`cancel_novable_bridge_walk`): per-level `topframeref` and
@@ -11799,10 +11799,10 @@ fn drive_tuple_hash_trace(
             }
             return produced;
         } else {
-            // The merge-point walk stages its metainterpreter-owned stack
+            // The merge-point walk uses `MetaInterp::framestack`.
             // `publish_walk_abort_handoff` stages it on `aborted_framestack`
             // unless `symbolic_residual_abort` declined. Adopt before
-            // `abort_trace_live` recycles it.
+            // `abort_trace_live` drops it.
             if meta.adopt_aborted_framestack() {
                 let stb = interpret_abort_switch_to_blackhole(meta);
                 let outcome = run_blackhole_interp_to_cancel_tracing(meta, stb);
@@ -12769,10 +12769,10 @@ fn drive_unpack_iterable_trace(
             }
         }
     } else {
-        // `trace_jitcode_from_merge_point` walks a standalone stack.
+        // The merge-point walk uses `MetaInterp::framestack`.
         // `publish_walk_abort_handoff` stages it on `aborted_framestack`
         // unless `symbolic_residual_abort` declined. Adopt before
-        // `abort_trace_live` recycles it.
+        // `abort_trace_live` drops it.
         // `pyjitpl.py MetaInterp._compile_and_run_once` `except SwitchToBlackhole`
         // → `run_blackhole_interp_to_cancel_tracing`;
         // `blackhole.py convert_and_run_from_pyjitpl`.
@@ -14824,10 +14824,10 @@ fn drive_sortkey_trace(
             };
             return sortkey_from_produced(produced);
         } else {
-            // `trace_jitcode_from_merge_point` walks a standalone stack.
+            // The merge-point walk uses `MetaInterp::framestack`.
             // `publish_walk_abort_handoff` stages it on `aborted_framestack`
             // unless `symbolic_residual_abort` declined. Adopt before
-            // `abort_trace_live` recycles it.
+            // `abort_trace_live` drops it.
             // `pyjitpl.py MetaInterp._compile_and_run_once` `except SwitchToBlackhole`
             // → `run_blackhole_interp_to_cancel_tracing`;
             // `blackhole.py convert_and_run_from_pyjitpl`.

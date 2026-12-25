@@ -4463,9 +4463,7 @@ impl<S: JitState> JitDriver<S> {
     /// the framestack for a later `convert_and_run_from_pyjitpl`.
     pub fn discard_pending_abort_blackhole(&self) {
         let mut session = self.tracing_session();
-        if let Some(pending) = session.attempt_mut().meta.pending_abort_blackhole.take() {
-            crate::pyjitpl::recycle_framestack(pending.framestack);
-        }
+        session.attempt_mut().meta.pending_abort_blackhole = None;
         // `handle_guard_failure`'s `finally` for the dropped stash.
         session.attempt_mut().meta.finish_cancel_tracing();
     }
@@ -4549,7 +4547,7 @@ impl<S: JitState> TracingSession<'_, S> {
         on_leave_level: Option<&dyn Fn(i64, crate::blackhole::LevelExit) -> Option<i64>>,
     ) -> Option<PortalResume> {
         let PendingAbortBlackhole {
-            framestack,
+            mut framestack,
             scalar_values,
             ref_scalar_values,
             virt_array_values,
@@ -4563,10 +4561,7 @@ impl<S: JitState> TracingSession<'_, S> {
             root_brackets.is_empty(),
             "the caller of the drive reopens the walk's root brackets"
         );
-        // pyjitpl.py popframe appends to free_frames_list; the standalone
-        // walk's pool is that list. Recycle on every exit.
-        let mut recycle = crate::pyjitpl::RecycleFramestackOnDrop(framestack);
-        let framestack = &mut recycle.0;
+        let framestack = &mut framestack;
         let layout = state.state_field_layout();
         // `writeback_virt_array_state_fields_from_values`, run here rather than
         // by the `jit_merge_point!` hook's own virt-array writeback: the chain
@@ -5719,9 +5714,7 @@ impl<S: JitState> TracingSession<'_, S> {
         // ran (a `jit_merge_point!` expansion without a `state` argument, or a
         // non-macro driver).  It names frames from a finished walk, so drop it
         // rather than let this merge point's handoff read it.
-        if let Some(pending) = self.attempt_mut().meta.pending_abort_blackhole.take() {
-            crate::pyjitpl::recycle_framestack(pending.framestack);
-        }
+        self.attempt_mut().meta.pending_abort_blackhole = None;
         if self.attempt().sym.is_none() || self.attempt().meta.trace_meta().is_none() {
             crate::debug::log_one("jit-abort", "mp: abort:sym_none");
             self.attempt_mut().meta.abort_trace(false);

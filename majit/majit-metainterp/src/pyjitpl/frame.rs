@@ -1440,7 +1440,7 @@ pub struct MIFrameStack {
     /// `MetaInterp`, so the wrapper carries the free list alongside the live
     /// `framestack`; they have one owner and one lifetime, just as the two
     /// upstream `MetaInterp` attributes do.
-    free_frames: Vec<MIFrame>,
+    pub(super) free_frames: Vec<MIFrame>,
 }
 
 impl MIFrameStack {
@@ -1501,24 +1501,6 @@ impl MIFrameStack {
     pub fn recycle_frame(&mut self, mut frame: MIFrame) {
         frame.cleanup_registers();
         self.free_frames.push(frame);
-    }
-
-    /// `MetaInterp.popframe` for every frame a finished walk left behind.
-    pub fn recycle_all(&mut self) {
-        while let Some(frame) = self.frames.pop() {
-            self.recycle_frame(frame);
-        }
-    }
-
-    /// Park the free list so a standalone walk can hand it to the next
-    /// `StandaloneFrameStack` (`MetaInterp.free_frames_list` has no owner
-    /// on that path).
-    pub fn take_free_frames(&mut self) -> Vec<MIFrame> {
-        std::mem::take(&mut self.free_frames)
-    }
-
-    pub fn restore_free_frames(&mut self, frames: Vec<MIFrame>) {
-        self.free_frames = frames;
     }
 
     pub fn is_empty(&self) -> bool {

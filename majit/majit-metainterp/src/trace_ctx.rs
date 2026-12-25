@@ -796,12 +796,9 @@ pub struct TraceCtx {
     pub deterministic_bridge_abort: bool,
     /// `pyjitpl.py run_blackhole_interp_to_cancel_tracing` needs
     /// `metainterp.framestack` to still exist when it calls
-    /// `blackhole.py convert_and_run_from_pyjitpl(self, ...)`.  RPython
-    /// keeps the stack on the MetaInterp for the whole trace; pyre's walk owns
-    /// it locally (`trace_jitcode_with_args_and_runtime` allocates a
-    /// `StandaloneFrameStack` and drops it on return), so an aborting walk
-    /// moves it here — onto the tracing session the MetaInterp owns — for the
-    /// jitdriver's Abort arm to convert.  `None` on every non-aborting walk and
+    /// `blackhole.py convert_and_run_from_pyjitpl(self, ...)`.  An
+    /// aborting walk moves its frames here for the jitdriver's Abort arm to
+    /// convert.  `None` on every non-aborting walk and
     /// once the arm has taken it.
     pub aborted_framestack: Option<crate::pyjitpl::MIFrameStack>,
     /// `metainterp.last_exc_value` of the walk that published

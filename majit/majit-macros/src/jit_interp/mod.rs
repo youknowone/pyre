@@ -2397,7 +2397,7 @@ fn generate_merge_wrapper(config: &JitInterpConfig, func: &ItemFn) -> TokenStrea
                     __meta.close_header_revisit(__pc);
                     return majit_metainterp::TraceAction::CloseLoop;
                 }
-                // Split-borrow the active TraceCtx. CALL_ASSEMBLER descrs
+                // Split-borrow the active TraceCtx and framestack. CALL_ASSEMBLER descrs
                 // carry a `Weak<JitCellToken>` (`history.py JitCellToken`,
                 // `pyjitpl.py direct_assembler_call`); the token number is
                 // log-only. The helper also hands over the recursive-call
@@ -2405,8 +2405,9 @@ fn generate_merge_wrapper(config: &JitInterpConfig, func: &ItemFn) -> TokenStrea
                 // `execute_token_raw` concrete executor) wired to the
                 // production warmstate / backend.
                 let __result = __meta
-                    .with_trace_ctx_and_token_resolver(
+                    .with_trace_ctx_and_framestack(
                         |__ctx,
+                         __frames,
                          __rec_target,
                          __rec_decision,
                          __rec_exec,
@@ -2425,6 +2426,7 @@ fn generate_merge_wrapper(config: &JitInterpConfig, func: &ItemFn) -> TokenStrea
                                 );
                             #trace_fn_name(
                                 __ctx,
+                                __frames,
                                 __sym,
                                 state,
                                 __env,

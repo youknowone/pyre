@@ -5,11 +5,9 @@ pub use dispatch::build_state_field_snapshot;
 pub use dispatch::implement_guard_value_on_frames;
 pub use dispatch::{
     ClosureRuntime, ClosureRuntimeWithResolver, JitCodeMachine, JitCodeRuntime, JitCodeSym,
-    MergePointBanks, RecycleFramestackOnDrop, StandaloneFrameStack, decode_jit_merge_point_banks,
-    recycle_framestack, recycle_standalone_frame, residual_write_effect_info,
-    setup_frame_from_merge_point, take_standalone_frame, trace_jitcode,
-    trace_jitcode_at_resume_framestack, trace_jitcode_from_merge_point, trace_jitcode_with_args,
-    trace_jitcode_with_args_and_runtime,
+    MergePointBanks, decode_jit_merge_point_banks, residual_write_effect_info,
+    setup_frame_from_merge_point, trace_jitcode, trace_jitcode_at_resume_framestack,
+    trace_jitcode_from_merge_point, trace_jitcode_with_args, trace_jitcode_with_args_and_runtime,
 };
 pub use dispatch::{build_vable_snapshot_boxes, build_vref_snapshot_boxes};
 pub use dispatch::{
@@ -5323,8 +5321,7 @@ impl<M: Clone> MetaInterp<M> {
     /// scope `leave_profiler_tracing` kept open for it; the attempt it
     /// belongs to has already ended.
     fn drop_undriven_abort_blackhole(&mut self) {
-        if let Some(pending) = self.pending_abort_blackhole.take() {
-            recycle_framestack(pending.framestack);
+        if self.pending_abort_blackhole.take().is_some() {
             self.leave_profiler_tracing();
         }
     }
@@ -8146,8 +8143,8 @@ impl<M: Clone> MetaInterp<M> {
     /// Uses `live_portal_greens` captured at the last depth-0 merge point,
     /// replacing a still-live register (a write after that opcode). Reds
     /// re-read only while every listed slot is still live. A
-    /// `#[jit_interp]` Continue walk has already dropped its standalone
-    /// frames; that path refreshed the same banks before the last pop
+    /// `#[jit_interp]` Continue walk has already popped its frames;
+    /// that path refreshed the same banks before the last pop
     /// (`snapshot_live_portal_greens`).
     pub fn close_header_revisit(&mut self, pc: usize) {
         let Some(ctx) = self.tracing.as_mut() else {
@@ -8161,41 +8158,6 @@ impl<M: Clone> MetaInterp<M> {
         ctx.adopt_live_greens_as_close();
         let mut redboxes = ctx.live_portal_reds.clone().unwrap_or_default();
         ctx.reached_loop_header_live_arg_boxes(&mut redboxes, None);
-    }
-
-    /// Split-borrow helper that lets a
-    /// caller (typically the macro-generated `__merge_*` wrapper) hold
-    /// the active `TraceCtx` mutably while closures borrow disjoint
-    /// MetaInterp fields immutably.  Hands the caller, in order:
-    ///
-    /// 1. the active `&mut TraceCtx`;
-    /// 2. `recursive_target` — recursive-call green-key → `(Arc<JitCellToken>,
-    ///    green_key)` resolver for a recursive CALL_ASSEMBLER (mirrors
-    ///    `WarmEnterState.get_assembler_token`, including creation of a
-    ///    temporary callback token for an uncompiled callee);
-    /// 3. `recursive_decision` — the recursive-portal inline decision,
-    ///    sharing `decide_recursive_inline` with `should_inline_core`;
-    /// 4. `recursive_exec` — runs a recursive callee's compiled loop via
-    ///    `backend.execute_token_raw` and decodes the int FINISH output.
-    ///
-    /// Returns `None` when no trace is active.
-    pub fn with_trace_ctx_and_token_resolver<R>(
-        &mut self,
-        f: impl FnOnce(
-            &mut TraceCtx,
-            &dyn Fn(usize, &[i64]) -> Option<(Arc<JitCellToken>, u64)>,
-            &dyn Fn(usize, &[i64], usize, usize) -> InlineDecision,
-            &dyn Fn(&Arc<JitCellToken>, &[Value]) -> Option<i64>,
-            &dyn Fn(&Arc<JitCellToken>, &[Value]) -> Option<i64>,
-            &dyn Fn(&Arc<JitCellToken>, &[Value]) -> Option<i64>,
-            &dyn Fn(&Arc<JitCellToken>, &[Value]) -> Option<()>,
-        ) -> R,
-    ) -> Option<R> {
-        self.with_trace_ctx_and_framestack(
-            |ctx, _framestack, target, decision, exec_i, exec_r, exec_f, exec_v| {
-                f(ctx, target, decision, exec_i, exec_r, exec_f, exec_v)
-            },
-        )
     }
 
     /// `MetaInterp._interpret` enters a warm loop with its live frame stack
@@ -8232,9 +8194,24 @@ impl<M: Clone> MetaInterp<M> {
     /// recursive-call resolver to borrow warmstate during a frame step.
     ///
     /// Unique look-inside of an extracted portal (`trace_jitcode_from_merge_point`)
-    /// must use this seam so inlined `MIFrame`s sit on `self.framestack`.
-    /// `walk_active_trace_refs` walks those registers (`walk_framestack_ref_regs`);
-    /// a `StandaloneFrameStack` is invisible to that walk.
+    /// and the macro-generated `__merge_*` wrapper use this seam, so their
+    /// `MIFrame`s sit on `self.framestack`, whose registers
+    /// `walk_active_trace_refs` walks (`walk_framestack_ref_regs`).
+    ///
+    /// Hands the caller, in order:
+    ///
+    /// 1. the active `&mut TraceCtx`;
+    /// 2. `MetaInterp.framestack`;
+    /// 3. `recursive_target` — recursive-call green-key → `(Arc<JitCellToken>,
+    ///    green_key)` resolver for a recursive CALL_ASSEMBLER (mirrors
+    ///    `WarmEnterState.get_assembler_token`, including creation of a
+    ///    temporary callback token for an uncompiled callee);
+    /// 4. `recursive_decision` — the recursive-portal inline decision,
+    ///    sharing `decide_recursive_inline` with `should_inline_core`;
+    /// 5. one `recursive_exec` per result kind — runs a recursive callee's
+    ///    compiled loop via `backend.execute_token_raw` and decodes FINISH.
+    ///
+    /// Returns `None` when no trace is active.
     pub fn with_trace_ctx_and_framestack<R>(
         &mut self,
         f: impl FnOnce(
@@ -8544,7 +8521,7 @@ impl<M: Clone> MetaInterp<M> {
         // `run_blackhole_interp_to_cancel_tracing` reads `self.framestack`.
         // Stamp `MIFrame.pc` so `copy_data_from_miframe` resumes where the
         // walk stopped (`blackhole.py`). Leave the stack on the MetaInterp;
-        // `aborted_framestack` is only the standalone walker's handoff.
+        // `aborted_framestack` is the jitcode walk's handoff.
         //
         // A refused residual (`symbolic_residual_abort`) never ran, so the
         // blackhole resumes at that instruction's `orgpc` rather than after
@@ -13348,9 +13325,6 @@ impl<M: Clone> MetaInterp<M> {
         self.force_finish_trace = false;
         self.clear_retrace_state();
         if let Some(mut ctx) = self.tracing.take() {
-            if let Some(stack) = ctx.aborted_framestack.take() {
-                crate::pyjitpl::recycle_framestack(stack);
-            }
             let green_key = ctx.green_key;
             if crate::majit_log_enabled() {
                 eprintln!(
@@ -28569,7 +28543,7 @@ mod metainterp_static_data_tests {
         assert!(!meta.ovf_flag);
         assert_eq!(meta.trace_length_at_last_tco, -1);
         assert!(meta.framestack.get_mut().is_empty());
-        assert!(meta.framestack.get_mut().take_free_frames().is_empty());
+        assert!(meta.framestack.get_mut().free_frames.is_empty());
         assert!(
             meta.portal_trace_positions
                 .borrow()
@@ -38005,10 +37979,15 @@ mod tests {
         };
         assert!(matches!(action, BackEdgeAction::StartedTracing));
         let resolved = meta
-            .with_trace_ctx_and_token_resolver(
-                |_ctx, recursive_target, _decision, _exec, _exec_ref, _exec_float, _exec_void| {
-                    recursive_target(idx1, &[55])
-                },
+            .with_trace_ctx_and_framestack(
+                |_ctx,
+                 _frames,
+                 recursive_target,
+                 _decision,
+                 _exec,
+                 _exec_ref,
+                 _exec_float,
+                 _exec_void| { recursive_target(idx1, &[55]) },
             )
             .expect("trace is active");
         let (token, _) = resolved.expect("target driver compiled key resolves");
@@ -38059,10 +38038,15 @@ mod tests {
         assert!(matches!(action, BackEdgeAction::StartedTracing));
 
         let target = meta
-            .with_trace_ctx_and_token_resolver(
-                |_ctx, recursive_target, _decision, _exec, _exec_ref, _exec_float, _exec_void| {
-                    recursive_target(0, &[])
-                },
+            .with_trace_ctx_and_framestack(
+                |_ctx,
+                 _frames,
+                 recursive_target,
+                 _decision,
+                 _exec,
+                 _exec_ref,
+                 _exec_float,
+                 _exec_void| { recursive_target(0, &[]) },
             )
             .expect("trace is active");
         assert!(
