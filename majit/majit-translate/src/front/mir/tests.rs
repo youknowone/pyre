@@ -24034,12 +24034,10 @@ fn assert_one_word_getitem_wraps_fresh_instance(
     assert!(
         ops.iter().any(|op| matches!(
             &op.kind,
-            OpKind::Call {
-                target: CallTarget::SyntheticTransparentCtor { .. },
-                ..
-            }
+            OpKind::New { owner, .. }
+                if majit_ir::descr::strip_instantiation_suffix(owner) == "CopyStruct"
         )),
-        "must construct a fresh instance; ops={ops:?}"
+        "must allocate a fresh instance of the item struct; ops={ops:?}"
     );
     assert!(
         ops.iter().any(|op| matches!(
