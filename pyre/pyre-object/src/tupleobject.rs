@@ -477,6 +477,34 @@ pub fn w_tuple_new_array_backed(items: Vec<PyObjectRef>) -> PyObjectRef {
     w_tuple_new_array_backed_impl(&items, get_instantiate(&TUPLE_TYPE), false)
 }
 
+/// `tupleobject.py W_AbstractTupleObject.descr_new`'s
+/// `space.allocate_instance(W_TupleObject, w_tupletype)` followed by
+/// `W_TupleObject.__init__(w_obj, tuple_w)`: the instance takes the array.
+/// `map` is born null; `tag_subclass_instance` is `user_setup`.
+///
+/// `#[inline(never)]` for the reason given at
+/// [`crate::intobject::w_int_subclass_new`]. The allocation does not collect,
+/// so `wrappeditems` stays valid across it.
+///
+/// # Safety
+/// `wrappeditems` must be a live block whose capacity is the tuple's length
+/// and which nothing writes to any more.
+#[inline(never)]
+pub unsafe fn w_tuple_subclass_new(wrappeditems: *mut ItemsBlock) -> PyObjectRef {
+    crate::lltype::malloc_typed_managed(W_TupleObjectUser {
+        base: W_TupleObject {
+            ob_header: PyObject {
+                ob_type: &crate::pyobject::TUPLE_USER_TYPE as *const PyType,
+                w_class: get_instantiate(&TUPLE_TYPE),
+            },
+            hash: AtomicI64::new(TUPLE_HASH_UNSET),
+            wrappeditems,
+        },
+        map: std::ptr::null(),
+        storage: std::ptr::null_mut(),
+    }) as PyObjectRef
+}
+
 /// Build the array-backed layout used by a tuple user subclass. This is the
 /// allocation half of `typedef.py _getusercls`: the base tuple fields keep their
 /// offsets and the generated user class alone receives mapdict storage.

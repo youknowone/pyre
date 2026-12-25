@@ -6754,6 +6754,41 @@ pub unsafe fn w_list_items_copy_as_vec_mode(
     temporarily_as_objects(list, we_are_jitted)
 }
 
+/// `listobject.py W_ListObject.getitems_fixedsize`: a fixed-size array of all
+/// items after wrapping them. `AbstractUnwrappedStrategy.getitems_copy` creates
+/// `[None] * len(storage)` and stores each wrapped item into it. Null when an
+/// allocation fails (MemoryError pending).
+///
+/// # Safety
+/// `obj` must point to a valid `W_ListObject`.
+#[majit_macros::dont_look_inside_cannot_raise]
+pub unsafe fn w_list_getitems_fixedsize(obj: PyObjectRef) -> *mut ItemsBlock {
+    let _roots = crate::gc_roots::push_roots();
+    let stack_slot = crate::gc_roots::shadow_stack_cell();
+    let obj_slot = crate::gc_roots::publish_one_at(stack_slot, obj);
+    crate::gc_roots::normalize_at(stack_slot, obj_slot, 1);
+    let _list_guard = w_list_lock(crate::gc_roots::get_at(stack_slot, obj_slot));
+    let length = w_list_len(crate::gc_roots::get_at(stack_slot, obj_slot));
+    let res = crate::object_array::ll_new_items_array(length as i64);
+    if res.is_null() {
+        return res;
+    }
+    let res_slot = crate::gc_roots::publish_one_at(stack_slot, res as PyObjectRef);
+    crate::gc_roots::normalize_at(stack_slot, res_slot, 1);
+    for index in 0..length {
+        // Wrapping collects, so both words are read back for every item.
+        let w_item =
+            w_list_getitem_inner(crate::gc_roots::get_at(stack_slot, obj_slot), index as i64);
+        let Some(w_item) = w_item else {
+            return std::ptr::null_mut();
+        };
+        let res = crate::gc_roots::get_at(stack_slot, res_slot);
+        crate::gc_hook::try_gc_write_barrier_managed(res as crate::gc_hook::GCREF);
+        *items_block_items_base(res as *mut ItemsBlock).add(index) = w_item;
+    }
+    crate::gc_roots::get_at(stack_slot, res_slot) as *mut ItemsBlock
+}
+
 /// Raw `(ptr, len)` view of an Object-strategy list's `PyObjectRef` items for
 /// GC root walking. Returns `None` for Empty / Integer / Float / Bytes
 /// strategies: scalar strategies have no GC children, while Bytes storage is

@@ -5564,12 +5564,77 @@ fn init_none_type(ns: PyObjectRef) {
     }
 }
 
+/// `unicodeobject.py W_UnicodeObject.descr_new` for one argument:
+/// `unicode_from_object`, then an instance of a subclass `cls` that shares the
+/// value's string. Every other call continues in [`str_descr_new`].
+pub fn __majit_wrap_str_descr_new(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
+    // Copy the two words off the slice, as `__majit_wrap_int_descr_new` does.
+    if args.len() != 2 || args[1].is_null() {
+        return str_descr_new(args);
+    }
+    let mut cls = args[0];
+    let mut w_object = args[1];
+    let str_type = gettypeobject(&pyre_object::STR_TYPE);
+    let is_subclass = !std::ptr::eq(cls, str_type);
+    if is_subclass {
+        pyre_object::with_roots!(cls, w_object => check_user_subclass(str_type, cls))?;
+    }
+    let mut w_value = if unsafe { pyre_object::is_exact_type(w_object, &pyre_object::STR_TYPE) } {
+        w_object
+    } else {
+        pyre_object::with_roots!(cls, w_object => unicode_from_object(w_object))?
+    };
+    if !is_subclass {
+        return Ok(w_value);
+    }
+    let obj = pyre_object::with_roots!(cls, w_value => unsafe {
+        pyre_object::unicodeobject::w_str_subclass_new(w_value)
+    });
+    if obj.is_null() {
+        return Err(crate::runtime_ops::fetch_memory_error());
+    }
+    Ok(tag_subclass_instance(obj, cls))
+}
+
+crate::builtin_wrapper_descriptor!(
+    __majit_builtin_wrapper_target_str_descr_new,
+    __majit_wrap_str_descr_new
+);
+
+/// `unicodeobject.py unicode_from_object` for an argument that is not an exact
+/// `str`. A `W_IntObject` of exact type `int` renders in `intobject.py
+/// descr_str`, which is traced; `W_LongObject` shares the type but not the
+/// layout, and has the digit limit.
+fn unicode_from_object(w_object: PyObjectRef) -> Result<PyObjectRef, crate::PyError> {
+    if unsafe {
+        pyre_object::is_exact_type(w_object, &pyre_object::INT_TYPE)
+            && !pyre_object::is_long(w_object)
+    } {
+        return crate::runtime_ops::obj_or_memory_error(unsafe {
+            pyre_object::descr_str(w_object)
+        });
+    }
+    unicode_from_object_generic(w_object)
+}
+
+/// The rest of [`unicode_from_object`]. `dont_look_inside`: the conversion
+/// dispatches on every builtin layout and builds its result from a host
+/// buffer.
+#[majit_macros::dont_look_inside]
+fn unicode_from_object_generic(w_object: PyObjectRef) -> Result<PyObjectRef, crate::PyError> {
+    crate::builtins::builtin_str(&[w_object])
+}
+
 /// `str.__new__(cls, *args)` — PyPy: unicodeobject.py descr__new__
 ///
 /// `cls` is `str` itself: return the plain `W_UnicodeObject` from `builtin_str`.
 /// `cls` is a `str` subclass: build the value, then allocate a fresh
 /// `W_UnicodeObject` tagged with `__class__ = cls` so `type(obj) == cls` while
 /// the underlying layout still satisfies `is_str()` for the JIT fast path.
+///
+/// `dont_look_inside`: reached for no argument, `encoding`/`errors` and a null
+/// `cls`, and it copies the value through a host buffer.
+#[majit_macros::dont_look_inside]
 fn str_descr_new(args: &[PyObjectRef]) -> Result<PyObjectRef, crate::PyError> {
     let mut cls = if args.is_empty() {
         pyre_object::PY_NULL
@@ -6188,12 +6253,30 @@ pub fn __majit_wrap_tuple_descr_new(args: &[PyObjectRef]) -> Result<PyObjectRef,
     if args.len() != 2 || args[0].is_null() {
         return tuple_new_slow(args);
     }
-    let cls = args[0];
+    let mut cls = args[0];
+    let mut obj = args[1];
     let tuple_type = gettypeobject(&pyre_object::TUPLE_TYPE);
     if !std::ptr::eq(cls, tuple_type) {
-        return tuple_new_slow(args);
+        if obj.is_null()
+            || !unsafe { pyre_object::is_exact_tuple(obj) || pyre_object::is_exact_list(obj) }
+        {
+            return tuple_new_slow(args);
+        }
+        pyre_object::with_roots!(cls, obj => check_user_subclass(tuple_type, cls))?;
+        let mut tuple_w = pyre_object::with_roots!(cls, obj => tuple_fixedview(obj)) as PyObjectRef;
+        if tuple_w.is_null() {
+            return Err(crate::runtime_ops::fetch_memory_error());
+        }
+        let w_obj = pyre_object::with_roots!(cls, tuple_w => unsafe {
+            pyre_object::tupleobject::w_tuple_subclass_new(
+                tuple_w as *mut pyre_object::object_array::ItemsBlock,
+            )
+        });
+        if w_obj.is_null() {
+            return Err(crate::runtime_ops::fetch_memory_error());
+        }
+        return Ok(tag_subclass_instance(w_obj, cls));
     }
-    let obj = args[1];
     unsafe {
         if pyre_object::is_exact_tuple(obj) {
             return Ok(obj);
@@ -6257,6 +6340,40 @@ fn tuple_descr_new_from(
         return tuple_subclass_retarget(value, sub);
     }
     Ok(value)
+}
+
+/// `objspace.py StdObjSpace.fixedview` of an exact tuple or list: the array of
+/// a `W_TupleObject` itself (`tolist`), a fresh one for a specialised tuple or
+/// a list (`getitems_fixedsize`). Null when an allocation fails (MemoryError
+/// pending).
+fn tuple_fixedview(obj: PyObjectRef) -> *mut pyre_object::object_array::ItemsBlock {
+    if unsafe { std::ptr::eq((*obj).ob_type, &pyre_object::TUPLE_TYPE) } {
+        return unsafe { (*(obj as *const pyre_object::W_TupleObject)).wrappeditems };
+    }
+    if unsafe { pyre_object::is_list(obj) } {
+        return unsafe { pyre_object::listobject::w_list_getitems_fixedsize(obj) };
+    }
+    specialised_tuple_tolist(obj)
+}
+
+/// `specialisedtupleobject.py tolist`: a fresh array of the wrapped fields.
+/// Null when an allocation fails (MemoryError pending).
+#[majit_macros::dont_look_inside_cannot_raise]
+fn specialised_tuple_tolist(obj: PyObjectRef) -> *mut pyre_object::object_array::ItemsBlock {
+    let roots = pyre_object::gc_roots::push_roots();
+    let obj_slot = roots.pin_roots(&[obj]);
+    let n = unsafe { pyre_object::w_tuple_len(roots.get(obj_slot)) };
+    // Reading an item can box it, so each is rooted as it is read.
+    let mut items = pyre_object::gc_roots::RootedItems::new();
+    for i in 0..n {
+        let Some(w_item) = (unsafe { pyre_object::w_tuple_getitem(roots.get(obj_slot), i as i64) })
+        else {
+            return std::ptr::null_mut();
+        };
+        items.push(w_item);
+    }
+    let items = items.take();
+    unsafe { pyre_object::object_array::alloc_instance_items_block(&items, items.len()) }
 }
 
 /// `tuple(exact list)` storage copy.  `PyObjectRef`, not `Result`: the
@@ -8532,8 +8649,9 @@ fn init_str_type(ns: PyObjectRef) {
             // unicodeobject.py descr_new — `object`/`encoding`/`errors`
             // are all positional-or-keyword with `None` defaults.
             crate::gateway::function_set_null_positional_defaults(
-                make_new_descr_with_signature(
-                    str_descr_new,
+                make_new_descr_with_fast_arity_and_signature(
+                    __majit_wrap_str_descr_new,
+                    2,
                     crate::gateway::Signature::new(
                         vec!["cls", "object", "encoding", "errors"],
                         None,
