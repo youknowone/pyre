@@ -12767,16 +12767,7 @@ mod tests {
     ) -> crate::flowspace::model::Variable {
         let block = graph.startblock;
         let var = graph
-            .push_op_var(
-                block,
-                crate::model::OpKind::Input {
-                    name: name.into(),
-                    ty,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(block, crate::model::OpKind::input(name, ty), true)
             .unwrap();
         graph.push_inputarg_var(block, var.clone());
         var
@@ -18778,12 +18769,7 @@ mod tests {
         let base_var = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "block".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("block", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
@@ -19583,26 +19569,12 @@ mod tests {
         let base_var = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "block".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("block", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
         let index_var = graph
-            .push_op_var(
-                graph.startblock,
-                OpKind::Input {
-                    name: "i".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(graph.startblock, OpKind::input("i", ValueType::Int), true)
             .unwrap();
         let array_result_var = graph
             .push_op_var(
@@ -19856,12 +19828,7 @@ mod tests {
             name: "bad_input".into(),
             insns: vec![FlatOp::op(crate::model::SpaceOperation {
                 result: Some(vid_var),
-                kind: crate::model::OpKind::Input {
-                    name: "x".into(),
-                    ty: crate::model::ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
+                kind: crate::model::OpKind::input("x", crate::model::ValueType::Int),
             })],
             num_blocks: 1,
             insns_pos: None,

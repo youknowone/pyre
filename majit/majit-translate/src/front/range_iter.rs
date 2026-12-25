@@ -1252,19 +1252,10 @@ mod tests {
     fn field_write(base: &Variable, name: &str, value: &Variable) -> OpKind {
         OpKind::FieldWrite {
             base: base.clone(),
-            field: crate::model::FieldDescriptor {
-                name: name.to_string(),
-                owner_root: Some("core::ops::range::Range".to_string()),
-                owner_id: None,
-                base_is_deref: None,
-                taken_by_address: false,
-                inline_vec: false,
-                vec_part: None,
-                owner_declared_gc: None,
-                owner_typeptr_hint: false,
-                host_index: None,
-                scalar_word: None,
-            },
+            field: crate::model::FieldDescriptor::new(
+                name,
+                Some("core::ops::range::Range".to_string()),
+            ),
             value: LinkArg::Value(value.clone()),
             ty: ValueType::Ref(None),
         }

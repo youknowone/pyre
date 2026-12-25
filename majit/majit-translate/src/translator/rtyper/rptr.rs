@@ -326,16 +326,7 @@ mod tests {
             )
             .unwrap();
         let x_var = graph
-            .push_op_var(
-                entry,
-                OpKind::Input {
-                    name: "x".to_string(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(entry, OpKind::input("x", ValueType::Int), true)
             .unwrap();
         graph.push_inputarg_var(entry, f_var.clone());
         graph.push_inputarg_var(entry, x_var.clone());
@@ -508,16 +499,7 @@ mod tests {
             )
             .unwrap();
         let x_var = graph
-            .push_op_var(
-                entry,
-                OpKind::Input {
-                    name: "x".to_string(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(entry, OpKind::input("x", ValueType::Int), true)
             .unwrap();
         graph.push_inputarg_var(entry, f_var.clone());
         graph.push_inputarg_var(entry, x_var.clone());
@@ -864,40 +846,13 @@ mod tests {
         let mut graph = LegacyGraph::new("leaf_store_through");
         let entry = graph.startblock;
         let entries = graph
-            .push_op_var(
-                entry,
-                OpKind::Input {
-                    name: "entries".to_string(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(entry, OpKind::input("entries", ValueType::Ref(None)), true)
             .unwrap();
         let index = graph
-            .push_op_var(
-                entry,
-                OpKind::Input {
-                    name: "i".to_string(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(entry, OpKind::input("i", ValueType::Int), true)
             .unwrap();
         let value = graph
-            .push_op_var(
-                entry,
-                OpKind::Input {
-                    name: "v".to_string(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(entry, OpKind::input("v", ValueType::Ref(None)), true)
             .unwrap();
         graph.push_inputarg_var(entry, entries.clone());
         graph.push_inputarg_var(entry, index.clone());

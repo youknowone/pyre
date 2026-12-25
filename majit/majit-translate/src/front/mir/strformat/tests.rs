@@ -389,17 +389,9 @@ fn rewrite_debug_enum_fmt_site_splits_into_discriminant_switch() {
         .push_op_var(
             bf,
             OpKind::Call {
-                target: CallTarget::FunctionPath {
-                    segments: ["alloc", "fmt", "format"]
-                        .iter()
-                        .map(|s| s.to_string())
-                        .collect(),
-                    resolved_path: None,
-                    fun_decl_id: None,
-                    generic_rust_args: Vec::new(),
-                    specialization: crate::parse::GraphSpecialization::Regular,
-                    is_closure_body: false,
-                },
+                target: CallTarget::function_path(
+                    ["alloc", "fmt", "format"].iter().map(|s| s.to_string()),
+                ),
                 args: crate::model::call_args(vec![fmt_args]),
                 result_ty: ValueType::Ref(None),
             },
@@ -538,17 +530,9 @@ fn rewrite_debug_enum_fmt_site_renames_exitswitch_to_block_local() {
         .push_op_var(
             bf,
             OpKind::Call {
-                target: CallTarget::FunctionPath {
-                    segments: ["alloc", "fmt", "format"]
-                        .iter()
-                        .map(|s| s.to_string())
-                        .collect(),
-                    resolved_path: None,
-                    fun_decl_id: None,
-                    generic_rust_args: Vec::new(),
-                    specialization: crate::parse::GraphSpecialization::Regular,
-                    is_closure_body: false,
-                },
+                target: CallTarget::function_path(
+                    ["alloc", "fmt", "format"].iter().map(|s| s.to_string()),
+                ),
                 args: crate::model::call_args(vec![fmt_args]),
                 result_ty: ValueType::Ref(None),
             },

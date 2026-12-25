@@ -3359,42 +3359,15 @@ mod tests {
         let mut graph = FunctionGraph::new("tuple_hash_portal").with_return_type(return_token);
         let start = graph.startblock;
         let acc = graph
-            .push_op_var(
-                start,
-                OpKind::Input {
-                    name: "acc".into(),
-                    ty: result_vt,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(start, OpKind::input("acc", result_vt), true)
             .unwrap();
         acc.set_concretetype(Some(result_ll.clone()));
         let i = graph
-            .push_op_var(
-                start,
-                OpKind::Input {
-                    name: "i".into(),
-                    ty: index_vt.clone(),
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(start, OpKind::input("i", index_vt.clone()), true)
             .unwrap();
         i.set_concretetype(Some(index_ll.clone()));
         let len = graph
-            .push_op_var(
-                start,
-                OpKind::Input {
-                    name: "len".into(),
-                    ty: index_vt,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(start, OpKind::input("len", index_vt), true)
             .unwrap();
         len.set_concretetype(Some(index_ll));
         graph.block_mut(start).inputargs = vec![acc.clone(), i.clone(), len.clone()];

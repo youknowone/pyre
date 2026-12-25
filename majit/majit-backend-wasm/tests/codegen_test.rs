@@ -42,6 +42,42 @@ use majit_ir::{
 use smallvec::smallvec;
 use wasmi::{Engine, Linker, Memory, MemoryType, Module, Store, Table, TableType, Val, ValType};
 
+/// One trace on its own: no bridge, no nursery, no barrier target, no jump to
+/// another module. A test spells the inputs it is about.
+fn test_module_inputs(inputargs: Vec<InputArgRc>, ops: Vec<Op>) -> codegen::ModuleBuildInputs {
+    codegen::ModuleBuildInputs {
+        arg_producers: codegen::arg_producers(&ops),
+        arg_inputargs: codegen::arg_inputargs(&ops),
+        inputargs,
+        ops,
+        inlined_bridges: Vec::new(),
+        vtable_offset: Some(0),
+        classptr_to_typeid: IndexMap::new(),
+        guard_gc_type_info: codegen::GuardGcTypeInfo::default(),
+        alloc: codegen::AllocHelpers::default(),
+        wb: codegen::WriteBarrierHelpers::for_current_gc(0, 0),
+        nursery: None,
+        invalidated_flag_addr: 0,
+        gc_table_base: 0,
+        gc_const_keys: Vec::new(),
+        fail_index_base: 0,
+        bridge_cells_base: 0,
+        guard_cell_addrs: Vec::new(),
+        bridge_entry_arity: None,
+        bridge_param_dispatch: false,
+        trace_entry_census: None,
+        inline_trip: None,
+        external_jump_slot: 0,
+        external_jump_wide_slot: 0,
+        external_jump_wide_arity: 0,
+        frozen_label_param_arity: None,
+        external_jump_key: 0,
+        frame: codegen::FrameGeometry::fixed(),
+        ca: codegen::CaParams::default(),
+        arena: CompileArena::new(),
+    }
+}
+
 fn validate_wasm(bytes: &[u8]) {
     wasmparser::validate(bytes).expect("generated wasm should be valid");
 }
@@ -1043,35 +1079,11 @@ fn build_module_with_ca(
     ca: codegen::CaParams,
 ) -> (Vec<u8>, Vec<codegen::GuardExit>) {
     let inputs = codegen::ModuleBuildInputs {
-        inputargs: inputargs.to_vec(),
-        ops: ops.iter().cloned().collect(),
-        arg_producers: codegen::arg_producers(&ops),
-        arg_inputargs: codegen::arg_inputargs(&ops),
-        inlined_bridges: Vec::new(),
         vtable_offset,
-        classptr_to_typeid: IndexMap::new(),
         guard_gc_type_info: gc_info.clone(),
-        alloc: codegen::AllocHelpers::default(),
-        wb: codegen::WriteBarrierHelpers::for_current_gc(0, 0),
-        nursery: None,
-        invalidated_flag_addr: 0,
-        gc_table_base: 0,
-        gc_const_keys: Vec::new(),
-        fail_index_base: 0,
-        bridge_cells_base: 0,
-        guard_cell_addrs: Vec::new(),
-        bridge_entry_arity: None,
-        bridge_param_dispatch: false,
-        trace_entry_census: None,
-        inline_trip: None,
-        external_jump_slot: 0,
-        external_jump_wide_slot: 0,
-        external_jump_wide_arity: 0,
-        frozen_label_param_arity: None,
-        external_jump_key: 0,
         frame,
         ca,
-        arena: CompileArena::new(),
+        ..test_module_inputs(inputargs.to_vec(), ops.iter().cloned().collect())
     };
     let (bytes, guards, _, _) = codegen::build_wasm_module(&rewrite_module_inputs(inputs))
         .expect("wasm codegen should succeed");
@@ -1303,37 +1315,7 @@ fn unbound_read_without_a_producer_declines() {
         Op::new(OpCode::Finish, &[rb(OpRef::int_op(100))]),
     ];
 
-    let inputs = codegen::ModuleBuildInputs {
-        inputargs: inputargs.to_vec(),
-        arg_producers: codegen::arg_producers(&ops),
-        arg_inputargs: codegen::arg_inputargs(&ops),
-        ops,
-        inlined_bridges: Vec::new(),
-        vtable_offset: Some(0),
-        classptr_to_typeid: IndexMap::new(),
-        guard_gc_type_info: codegen::GuardGcTypeInfo::default(),
-        alloc: codegen::AllocHelpers::default(),
-        wb: codegen::WriteBarrierHelpers::for_current_gc(0, 0),
-        nursery: None,
-        invalidated_flag_addr: 0,
-        gc_table_base: 0,
-        gc_const_keys: Vec::new(),
-        fail_index_base: 0,
-        bridge_cells_base: 0,
-        guard_cell_addrs: Vec::new(),
-        bridge_entry_arity: None,
-        bridge_param_dispatch: false,
-        trace_entry_census: None,
-        inline_trip: None,
-        external_jump_slot: 0,
-        external_jump_wide_slot: 0,
-        external_jump_wide_arity: 0,
-        frozen_label_param_arity: None,
-        external_jump_key: 0,
-        frame: codegen::FrameGeometry::fixed(),
-        ca: codegen::CaParams::default(),
-        arena: CompileArena::new(),
-    };
+    let inputs = test_module_inputs(inputargs.to_vec(), ops);
     let error = match codegen::build_wasm_module(&inputs) {
         Ok(_) => panic!("a read with no producer and no pool entry must decline"),
         Err(error) => error,
@@ -1478,35 +1460,11 @@ fn build_module_with_gc_table(
     gc_const_keys: &[usize],
 ) -> Vec<u8> {
     let inputs = codegen::ModuleBuildInputs {
-        inputargs: inputargs.to_vec(),
-        ops: ops.iter().cloned().collect(),
-        arg_producers: codegen::arg_producers(&ops),
-        arg_inputargs: codegen::arg_inputargs(&ops),
-        inlined_bridges: Vec::new(),
-        vtable_offset: Some(0),
-        classptr_to_typeid: IndexMap::new(),
-        guard_gc_type_info: codegen::GuardGcTypeInfo::default(),
-        alloc: codegen::AllocHelpers::default(),
         wb: codegen::WriteBarrierHelpers::for_current_gc(write_barrier_target, 0),
-        nursery: None,
-        invalidated_flag_addr: 0,
         gc_table_base,
         gc_const_keys: gc_const_keys.to_vec(),
-        fail_index_base: 0,
-        bridge_cells_base: 0,
-        guard_cell_addrs: Vec::new(),
-        bridge_entry_arity: None,
-        bridge_param_dispatch: false,
-        trace_entry_census: None,
-        inline_trip: None,
-        external_jump_slot: 0,
-        external_jump_wide_slot: 0,
-        external_jump_wide_arity: 0,
-        frozen_label_param_arity: None,
-        external_jump_key: 0,
         frame: codegen::FrameGeometry::compact(5, 2, 0, codegen::frame_force_slots(inputargs, ops)),
-        ca: codegen::CaParams::default(),
-        arena: CompileArena::new(),
+        ..test_module_inputs(inputargs.to_vec(), ops.iter().cloned().collect())
     };
     let (bytes, _, _, _) =
         codegen::build_wasm_module(&inputs).expect("wasm codegen should succeed");
@@ -1548,35 +1506,11 @@ fn module_with_collecting_calls(call_count: usize) -> Vec<u8> {
     let inputargs = vec![InputArg::from_type_rc(Type::Ref, 0)];
     let force_slots = codegen::frame_force_slots(&inputargs, &ops);
     let inputs = codegen::ModuleBuildInputs {
-        inputargs,
-        arg_producers: codegen::arg_producers(&ops),
-        arg_inputargs: codegen::arg_inputargs(&ops),
-        ops,
-        inlined_bridges: Vec::new(),
-        vtable_offset: Some(0),
-        classptr_to_typeid: IndexMap::new(),
-        guard_gc_type_info: codegen::GuardGcTypeInfo::default(),
-        alloc: codegen::AllocHelpers::default(),
         wb: codegen::WriteBarrierHelpers::for_current_gc(WB_TARGET, 0),
-        nursery: None,
-        invalidated_flag_addr: 0,
-        gc_table_base: 0,
-        gc_const_keys: Vec::new(),
-        fail_index_base: 0,
-        bridge_cells_base: 0,
-        guard_cell_addrs: Vec::new(),
-        bridge_entry_arity: None,
-        bridge_param_dispatch: false,
-        trace_entry_census: None,
-        inline_trip: None,
-        external_jump_slot: 0,
-        external_jump_wide_slot: 0,
-        external_jump_wide_arity: 0,
-        frozen_label_param_arity: None,
-        external_jump_key: 0,
         frame: codegen::FrameGeometry::compact(5, 2, 0, force_slots),
         ca,
         arena: std::rc::Rc::clone(&arena),
+        ..test_module_inputs(inputargs, ops)
     };
     let (bytes, _, _, _) = codegen::build_wasm_module(&rewrite_module_inputs(inputs))
         .expect("wasm codegen should succeed");
@@ -1733,35 +1667,10 @@ fn guard_exit_module(guard_count: usize, ref_fail: bool, exit_table_base: u32) -
         InputArg::from_type_rc(Type::Int, 0)
     };
     let inputs = codegen::ModuleBuildInputs {
-        inputargs: vec![input],
-        arg_producers: codegen::arg_producers(&ops),
-        arg_inputargs: codegen::arg_inputargs(&ops),
-        ops,
-        inlined_bridges: Vec::new(),
-        vtable_offset: Some(0),
-        classptr_to_typeid: IndexMap::new(),
-        guard_gc_type_info: codegen::GuardGcTypeInfo::default(),
-        alloc: codegen::AllocHelpers::default(),
-        wb: codegen::WriteBarrierHelpers::for_current_gc(0, 0),
-        nursery: None,
-        invalidated_flag_addr: 0,
-        gc_table_base: 0,
-        gc_const_keys: Vec::new(),
-        fail_index_base: 0,
-        bridge_cells_base: 0,
-        guard_cell_addrs: Vec::new(),
-        bridge_entry_arity: None,
-        bridge_param_dispatch: false,
-        trace_entry_census: None,
-        inline_trip: None,
-        external_jump_slot: 0,
-        external_jump_wide_slot: 0,
-        external_jump_wide_arity: 0,
-        frozen_label_param_arity: None,
-        external_jump_key: 0,
         frame: codegen::FrameGeometry::compact(8, 4, 0, 0),
         ca,
         arena: std::rc::Rc::clone(&arena),
+        ..test_module_inputs(vec![input], ops)
     };
     let (bytes, _, _, _) = codegen::build_wasm_module(&rewrite_module_inputs(inputs))
         .expect("wasm codegen should succeed");
@@ -2572,35 +2481,8 @@ fn test_cold_guard_recovery_preserves_nonzero_base_and_typed_bits() {
     finish.setfailargs(fail_args);
     let ops = [guard, finish];
     let inputs = codegen::ModuleBuildInputs {
-        inputargs: inputargs.to_vec(),
-        ops: ops.iter().cloned().collect(),
-        arg_producers: codegen::arg_producers(&ops),
-        arg_inputargs: codegen::arg_inputargs(&ops),
-        inlined_bridges: Vec::new(),
-        vtable_offset: Some(0),
-        classptr_to_typeid: IndexMap::new(),
-        guard_gc_type_info: codegen::GuardGcTypeInfo::default(),
-        alloc: codegen::AllocHelpers::default(),
-        wb: codegen::WriteBarrierHelpers::for_current_gc(0, 0),
-        nursery: None,
-        invalidated_flag_addr: 0,
-        gc_table_base: 0,
-        gc_const_keys: Vec::new(),
         fail_index_base: FAIL_INDEX_BASE,
-        bridge_cells_base: 0,
-        guard_cell_addrs: Vec::new(),
-        bridge_entry_arity: None,
-        bridge_param_dispatch: false,
-        trace_entry_census: None,
-        inline_trip: None,
-        external_jump_slot: 0,
-        external_jump_wide_slot: 0,
-        external_jump_wide_arity: 0,
-        frozen_label_param_arity: None,
-        external_jump_key: 0,
-        frame: codegen::FrameGeometry::fixed(),
-        ca: codegen::CaParams::default(),
-        arena: CompileArena::new(),
+        ..test_module_inputs(inputargs.to_vec(), ops.iter().cloned().collect())
     };
     let (bytes, guards, _, _) =
         codegen::build_wasm_module(&inputs).expect("wasm codegen should succeed");
@@ -2842,35 +2724,9 @@ fn inline_region_inputs(
     arena: std::rc::Rc<CompileArena>,
 ) -> codegen::ModuleBuildInputs {
     codegen::ModuleBuildInputs {
-        inputargs: inputargs.to_vec(),
-        arg_producers: codegen::arg_producers(&ops),
-        arg_inputargs: codegen::arg_inputargs(&ops),
-        ops,
         inlined_bridges,
-        vtable_offset: Some(0),
-        classptr_to_typeid: IndexMap::new(),
-        guard_gc_type_info: codegen::GuardGcTypeInfo::default(),
-        alloc: codegen::AllocHelpers::default(),
-        wb: codegen::WriteBarrierHelpers::for_current_gc(0, 0),
-        nursery: None,
-        invalidated_flag_addr: 0,
-        gc_table_base: 0,
-        gc_const_keys: Vec::new(),
-        fail_index_base: 0,
-        bridge_cells_base: 0,
-        guard_cell_addrs: Vec::new(),
-        bridge_entry_arity: None,
-        bridge_param_dispatch: false,
-        trace_entry_census: None,
-        inline_trip: None,
-        external_jump_slot: 0,
-        external_jump_wide_slot: 0,
-        external_jump_wide_arity: 0,
-        frozen_label_param_arity: None,
-        external_jump_key: 0,
-        frame: codegen::FrameGeometry::fixed(),
-        ca: codegen::CaParams::default(),
         arena,
+        ..test_module_inputs(inputargs.to_vec(), ops)
     }
 }
 
@@ -3028,10 +2884,6 @@ fn inlined_bridge_carrying_an_unarmed_call_assembler_declines() {
             ),
         ];
         let inputs = codegen::ModuleBuildInputs {
-            inputargs: inputargs.to_vec(),
-            arg_producers: codegen::arg_producers(&owner_ops),
-            arg_inputargs: codegen::arg_inputargs(&owner_ops),
-            ops: owner_ops,
             inlined_bridges: vec![codegen::InlinedBridge {
                 external_jump: None,
                 source_fail_index: 0,
@@ -3049,30 +2901,9 @@ fn inlined_bridge_carrying_an_unarmed_call_assembler_declines() {
                 gc_const_keys: Vec::new(),
                 arena: std::rc::Rc::clone(&arena),
             }],
-            vtable_offset: Some(0),
-            classptr_to_typeid: IndexMap::new(),
-            guard_gc_type_info: codegen::GuardGcTypeInfo::default(),
-            alloc: codegen::AllocHelpers::default(),
-            wb: codegen::WriteBarrierHelpers::for_current_gc(0, 0),
-            nursery: None,
-            invalidated_flag_addr: 0,
-            gc_table_base: 0,
-            gc_const_keys: Vec::new(),
-            fail_index_base: 0,
-            bridge_cells_base: 0,
-            guard_cell_addrs: Vec::new(),
-            bridge_entry_arity: None,
-            bridge_param_dispatch: false,
-            trace_entry_census: None,
-            inline_trip: None,
-            external_jump_slot: 0,
-            external_jump_wide_slot: 0,
-            external_jump_wide_arity: 0,
-            frozen_label_param_arity: None,
-            external_jump_key: 0,
-            frame: codegen::FrameGeometry::fixed(),
             ca,
             arena: std::rc::Rc::clone(&arena),
+            ..test_module_inputs(inputargs.to_vec(), owner_ops)
         };
         codegen::build_wasm_module(&inputs).map(|(bytes, _, _, _)| bytes)
     }
@@ -3188,33 +3019,6 @@ fn call_assembler_accepts_float_and_void_result_locals() {
             ),
         ];
         let inputs = codegen::ModuleBuildInputs {
-            inputargs,
-            arg_producers: codegen::arg_producers(&ops),
-            arg_inputargs: codegen::arg_inputargs(&ops),
-            ops,
-            inlined_bridges: Vec::new(),
-            vtable_offset: Some(0),
-            classptr_to_typeid: IndexMap::new(),
-            guard_gc_type_info: codegen::GuardGcTypeInfo::default(),
-            alloc: codegen::AllocHelpers::default(),
-            wb: codegen::WriteBarrierHelpers::for_current_gc(0, 0),
-            nursery: None,
-            invalidated_flag_addr: 0,
-            gc_table_base: 0,
-            gc_const_keys: Vec::new(),
-            fail_index_base: 0,
-            bridge_cells_base: 0,
-            guard_cell_addrs: Vec::new(),
-            bridge_entry_arity: None,
-            bridge_param_dispatch: false,
-            trace_entry_census: None,
-            inline_trip: None,
-            external_jump_slot: 0,
-            external_jump_wide_slot: 0,
-            external_jump_wide_arity: 0,
-            frozen_label_param_arity: None,
-            external_jump_key: 0,
-            frame: codegen::FrameGeometry::fixed(),
             ca: codegen::CaParams {
                 emit_ca: true,
                 targets: IndexMap::from([(
@@ -3231,6 +3035,7 @@ fn call_assembler_accepts_float_and_void_result_locals() {
                 ..codegen::CaParams::default()
             },
             arena: std::rc::Rc::clone(&arena),
+            ..test_module_inputs(inputargs, ops)
         };
         codegen::build_wasm_module(&inputs)
             .expect("Float/Void CALL_ASSEMBLER should compile")
@@ -3282,40 +3087,16 @@ fn call_assembler_inlines_malloc_cond_varsize_frame() {
         Op::new(OpCode::Finish, &[rb(OpRef::int_op(1))]),
     ];
     let inputs = codegen::ModuleBuildInputs {
-        inputargs,
-        arg_producers: codegen::arg_producers(&ops),
-        arg_inputargs: codegen::arg_inputargs(&ops),
-        ops,
-        inlined_bridges: Vec::new(),
-        vtable_offset: Some(0),
-        classptr_to_typeid: IndexMap::new(),
-        guard_gc_type_info: codegen::GuardGcTypeInfo::default(),
         alloc: codegen::AllocHelpers {
             new_fn_ptr: 0x11,
             ..codegen::AllocHelpers::default()
         },
-        wb: codegen::WriteBarrierHelpers::for_current_gc(0, 0),
         nursery: Some(codegen::NurseryAllocParams {
             free_addr: nursery_free,
             top_addr: 0x1008,
             large_threshold: 4096,
             plain_tids: std::collections::HashSet::new(),
         }),
-        invalidated_flag_addr: 0,
-        gc_table_base: 0,
-        gc_const_keys: Vec::new(),
-        fail_index_base: 0,
-        bridge_cells_base: 0,
-        guard_cell_addrs: Vec::new(),
-        bridge_entry_arity: None,
-        bridge_param_dispatch: false,
-        trace_entry_census: None,
-        inline_trip: None,
-        external_jump_slot: 0,
-        external_jump_wide_slot: 0,
-        external_jump_wide_arity: 0,
-        frozen_label_param_arity: None,
-        external_jump_key: 0,
         frame: codegen::FrameGeometry::compact(4, 1, 0, 0),
         ca: codegen::CaParams {
             emit_ca: true,
@@ -3341,6 +3122,7 @@ fn call_assembler_inlines_malloc_cond_varsize_frame() {
             ..codegen::CaParams::default()
         },
         arena: std::rc::Rc::clone(&arena),
+        ..test_module_inputs(inputargs, ops)
     };
     let bytes = codegen::build_wasm_module(&inputs)
         .expect("inline CA frame alloc should compile")
@@ -3399,33 +3181,6 @@ fn call_assembler_does_not_clear_reserved_homes() {
     }));
     let ops = vec![call, Op::new(OpCode::Finish, &[rb(OpRef::int_op(1))])];
     let inputs = codegen::ModuleBuildInputs {
-        inputargs,
-        arg_producers: codegen::arg_producers(&ops),
-        arg_inputargs: codegen::arg_inputargs(&ops),
-        ops,
-        inlined_bridges: Vec::new(),
-        vtable_offset: Some(0),
-        classptr_to_typeid: IndexMap::new(),
-        guard_gc_type_info: codegen::GuardGcTypeInfo::default(),
-        alloc: codegen::AllocHelpers::default(),
-        wb: codegen::WriteBarrierHelpers::for_current_gc(0, 0),
-        nursery: None,
-        invalidated_flag_addr: 0,
-        gc_table_base: 0,
-        gc_const_keys: Vec::new(),
-        fail_index_base: 0,
-        bridge_cells_base: 0,
-        guard_cell_addrs: Vec::new(),
-        bridge_entry_arity: None,
-        bridge_param_dispatch: false,
-        trace_entry_census: None,
-        inline_trip: None,
-        external_jump_slot: 0,
-        external_jump_wide_slot: 0,
-        external_jump_wide_arity: 0,
-        frozen_label_param_arity: None,
-        external_jump_key: 0,
-        frame: codegen::FrameGeometry::fixed(),
         ca: codegen::CaParams {
             emit_ca: true,
             targets: IndexMap::from([(
@@ -3442,6 +3197,7 @@ fn call_assembler_does_not_clear_reserved_homes() {
             ..codegen::CaParams::default()
         },
         arena: std::rc::Rc::clone(&arena),
+        ..test_module_inputs(inputargs, ops)
     };
     let bytes = codegen::build_wasm_module(&inputs)
         .expect("CALL_ASSEMBLER without a home clear should compile")
@@ -3690,38 +3446,13 @@ fn entry_prologue_does_not_null_unmarked_home_padding() {
     let frame = codegen::FrameGeometry::compact(64, 128, 2, 0);
     let home_fill_bytes = (frame.home_slots as i32) * 8;
     let inputs = codegen::ModuleBuildInputs {
-        inputargs,
-        arg_producers: codegen::arg_producers(&ops),
-        arg_inputargs: codegen::arg_inputargs(&ops),
-        ops,
-        inlined_bridges: Vec::new(),
-        vtable_offset: Some(0),
-        classptr_to_typeid: IndexMap::new(),
-        guard_gc_type_info: codegen::GuardGcTypeInfo::default(),
-        alloc: codegen::AllocHelpers::default(),
-        wb: codegen::WriteBarrierHelpers::for_current_gc(0, 0),
-        nursery: None,
-        invalidated_flag_addr: 0,
-        gc_table_base: 0,
-        gc_const_keys: Vec::new(),
-        fail_index_base: 0,
-        bridge_cells_base: 0,
-        guard_cell_addrs: Vec::new(),
-        bridge_entry_arity: None,
-        bridge_param_dispatch: false,
-        trace_entry_census: None,
-        inline_trip: None,
-        external_jump_slot: 0,
-        external_jump_wide_slot: 0,
-        external_jump_wide_arity: 0,
-        frozen_label_param_arity: None,
-        external_jump_key: 0,
         frame,
         ca: codegen::CaParams {
             home_gcmap_ptr: 0x1000,
             ..codegen::CaParams::default()
         },
         arena: std::rc::Rc::clone(&arena),
+        ..test_module_inputs(inputargs, ops)
     };
     let bytes = codegen::build_wasm_module(&inputs)
         .expect("frozen-home entry prologue should compile")
@@ -3783,33 +3514,6 @@ fn call_assembler_pop_reads_callee_gnf2_from_snapshot() {
         }
         ops.push(Op::new(OpCode::Finish, &[rb(OpRef::int_op(1))]));
         let inputs = codegen::ModuleBuildInputs {
-            inputargs,
-            arg_producers: codegen::arg_producers(&ops),
-            arg_inputargs: codegen::arg_inputargs(&ops),
-            ops,
-            inlined_bridges: Vec::new(),
-            vtable_offset: Some(0),
-            classptr_to_typeid: IndexMap::new(),
-            guard_gc_type_info: codegen::GuardGcTypeInfo::default(),
-            alloc: codegen::AllocHelpers::default(),
-            wb: codegen::WriteBarrierHelpers::for_current_gc(0, 0),
-            nursery: None,
-            invalidated_flag_addr: 0,
-            gc_table_base: 0,
-            gc_const_keys: Vec::new(),
-            fail_index_base: 0,
-            bridge_cells_base: 0,
-            guard_cell_addrs: Vec::new(),
-            bridge_entry_arity: None,
-            bridge_param_dispatch: false,
-            trace_entry_census: None,
-            inline_trip: None,
-            external_jump_slot: 0,
-            external_jump_wide_slot: 0,
-            external_jump_wide_arity: 0,
-            frozen_label_param_arity: None,
-            external_jump_key: 0,
-            frame: codegen::FrameGeometry::fixed(),
             ca: codegen::CaParams {
                 emit_ca: true,
                 targets: IndexMap::from([(
@@ -3834,6 +3538,7 @@ fn call_assembler_pop_reads_callee_gnf2_from_snapshot() {
                 ..codegen::CaParams::default()
             },
             arena: std::rc::Rc::clone(&arena),
+            ..test_module_inputs(inputargs, ops)
         };
         codegen::build_wasm_module(&inputs)
             .expect("inline CA pop should compile")
@@ -3997,10 +3702,6 @@ fn inlined_bridge_emission_is_independent_of_the_regions_own_numbering() {
         ];
         let ops = owner_ops(&arena);
         let inputs = codegen::ModuleBuildInputs {
-            inputargs: inputargs.to_vec(),
-            arg_producers: codegen::arg_producers(&ops),
-            arg_inputargs: codegen::arg_inputargs(&ops),
-            ops,
             inlined_bridges: vec![codegen::InlinedBridge {
                 external_jump: None,
                 source_fail_index: 1,
@@ -4018,30 +3719,8 @@ fn inlined_bridge_emission_is_independent_of_the_regions_own_numbering() {
                 gc_const_keys: Vec::new(),
                 arena: std::rc::Rc::clone(&arena),
             }],
-            vtable_offset: Some(0),
-            classptr_to_typeid: IndexMap::new(),
-            guard_gc_type_info: codegen::GuardGcTypeInfo::default(),
-            alloc: codegen::AllocHelpers::default(),
-            wb: codegen::WriteBarrierHelpers::for_current_gc(0, 0),
-            nursery: None,
-            invalidated_flag_addr: 0,
-            gc_table_base: 0,
-            gc_const_keys: Vec::new(),
-            fail_index_base: 0,
-            bridge_cells_base: 0,
-            guard_cell_addrs: Vec::new(),
-            bridge_entry_arity: None,
-            bridge_param_dispatch: false,
-            trace_entry_census: None,
-            inline_trip: None,
-            external_jump_slot: 0,
-            external_jump_wide_slot: 0,
-            external_jump_wide_arity: 0,
-            frozen_label_param_arity: None,
-            external_jump_key: 0,
-            frame: codegen::FrameGeometry::fixed(),
-            ca: codegen::CaParams::default(),
             arena: std::rc::Rc::clone(&arena),
+            ..test_module_inputs(inputargs.to_vec(), ops)
         };
         codegen::build_wasm_module(&inputs).map(|(bytes, _, _, _)| bytes)
     }
@@ -4199,35 +3878,8 @@ fn label_ref_phi_without_a_producer_declines() {
         Op::new(OpCode::Jump, &[rb(OpRef::int_op(2)), rb(OpRef::ref_op(85))]),
     ];
     let inputs = codegen::ModuleBuildInputs {
-        inputargs: inputargs.to_vec(),
-        ops: ops.iter().cloned().collect(),
-        arg_producers: codegen::arg_producers(&ops),
-        arg_inputargs: codegen::arg_inputargs(&ops),
-        inlined_bridges: Vec::new(),
-        vtable_offset: Some(0),
-        classptr_to_typeid: IndexMap::new(),
-        guard_gc_type_info: codegen::GuardGcTypeInfo::default(),
-        alloc: codegen::AllocHelpers::default(),
-        wb: codegen::WriteBarrierHelpers::for_current_gc(0, 0),
-        nursery: None,
-        invalidated_flag_addr: 0,
-        gc_table_base: 0,
-        gc_const_keys: Vec::new(),
-        fail_index_base: 0,
-        bridge_cells_base: 0,
-        guard_cell_addrs: Vec::new(),
-        bridge_entry_arity: None,
-        bridge_param_dispatch: false,
-        trace_entry_census: None,
-        inline_trip: None,
-        external_jump_slot: 0,
-        external_jump_wide_slot: 0,
-        external_jump_wide_arity: 0,
-        frozen_label_param_arity: None,
-        external_jump_key: 0,
-        frame: codegen::FrameGeometry::fixed(),
-        ca: codegen::CaParams::default(),
         arena: std::rc::Rc::clone(&arena),
+        ..test_module_inputs(inputargs.to_vec(), ops.iter().cloned().collect())
     };
     let error = match codegen::build_wasm_module(&inputs) {
         Ok(_) => panic!("an unbound LABEL Ref must not compile as a null local"),
@@ -4284,35 +3936,10 @@ fn compute_home_gcmap_simple_loop_is_valid() {
     ca.compute_home_gcmap = true;
     let frame = codegen::FrameGeometry::compact(64, 128 + 2, 2, 0);
     let inputs = codegen::ModuleBuildInputs {
-        inputargs: inputargs.to_vec(),
-        ops: ops.iter().cloned().collect(),
-        arg_producers: codegen::arg_producers(&ops),
-        arg_inputargs: codegen::arg_inputargs(&ops),
-        inlined_bridges: Vec::new(),
-        vtable_offset: Some(0),
-        classptr_to_typeid: IndexMap::new(),
-        guard_gc_type_info: codegen::GuardGcTypeInfo::default(),
-        alloc: codegen::AllocHelpers::default(),
-        wb: codegen::WriteBarrierHelpers::for_current_gc(0, 0),
-        nursery: None,
-        invalidated_flag_addr: 0,
-        gc_table_base: 0,
-        gc_const_keys: Vec::new(),
-        fail_index_base: 0,
-        bridge_cells_base: 0,
-        guard_cell_addrs: Vec::new(),
-        bridge_entry_arity: None,
-        bridge_param_dispatch: false,
-        trace_entry_census: None,
-        inline_trip: None,
-        external_jump_slot: 0,
-        external_jump_wide_slot: 0,
-        external_jump_wide_arity: 0,
-        frozen_label_param_arity: None,
-        external_jump_key: 0,
         frame,
         ca,
         arena: std::rc::Rc::clone(&arena),
+        ..test_module_inputs(inputargs.to_vec(), ops.iter().cloned().collect())
     };
     let (bytes, _, _, _) =
         codegen::build_wasm_module(&inputs).expect("compute_home_gcmap loop should build");
@@ -4365,35 +3992,10 @@ fn home_gcmap_union_call_validates_on_a_reload_only_residual_family() {
     ca.ca_reload_fn_ptr = 1;
     let frame = codegen::FrameGeometry::compact(64, 128 + 2, 2, 0);
     let inputs = codegen::ModuleBuildInputs {
-        inputargs: inputargs.to_vec(),
-        ops: ops.iter().cloned().collect(),
-        arg_producers: codegen::arg_producers(&ops),
-        arg_inputargs: codegen::arg_inputargs(&ops),
-        inlined_bridges: Vec::new(),
-        vtable_offset: Some(0),
-        classptr_to_typeid: IndexMap::new(),
-        guard_gc_type_info: codegen::GuardGcTypeInfo::default(),
-        alloc: codegen::AllocHelpers::default(),
-        wb: codegen::WriteBarrierHelpers::for_current_gc(0, 0),
-        nursery: None,
-        invalidated_flag_addr: 0,
-        gc_table_base: 0,
-        gc_const_keys: Vec::new(),
-        fail_index_base: 0,
-        bridge_cells_base: 0,
-        guard_cell_addrs: Vec::new(),
-        bridge_entry_arity: None,
-        bridge_param_dispatch: false,
-        trace_entry_census: None,
-        inline_trip: None,
-        external_jump_slot: 0,
-        external_jump_wide_slot: 0,
-        external_jump_wide_arity: 0,
-        frozen_label_param_arity: None,
-        external_jump_key: 0,
         frame,
         ca,
         arena: std::rc::Rc::clone(&arena),
+        ..test_module_inputs(inputargs.to_vec(), ops.iter().cloned().collect())
     };
     let (bytes, _, _, _) = codegen::build_wasm_module(&inputs)
         .expect("reload-only residual family must declare arity 2 for union");
@@ -4449,35 +4051,10 @@ fn a_static_home_gcmap_needs_no_union_call() {
     ca.ca_reload_fn_ptr = 1;
     let frame = codegen::FrameGeometry::compact(64, 128 + 2, 2, 0);
     let inputs = codegen::ModuleBuildInputs {
-        inputargs: inputargs.to_vec(),
-        ops: ops.iter().cloned().collect(),
-        arg_producers: codegen::arg_producers(&ops),
-        arg_inputargs: codegen::arg_inputargs(&ops),
-        inlined_bridges: Vec::new(),
-        vtable_offset: Some(0),
-        classptr_to_typeid: IndexMap::new(),
-        guard_gc_type_info: codegen::GuardGcTypeInfo::default(),
-        alloc: codegen::AllocHelpers::default(),
-        wb: codegen::WriteBarrierHelpers::for_current_gc(0, 0),
-        nursery: None,
-        invalidated_flag_addr: 0,
-        gc_table_base: 0,
-        gc_const_keys: Vec::new(),
-        fail_index_base: 0,
-        bridge_cells_base: 0,
-        guard_cell_addrs: Vec::new(),
-        bridge_entry_arity: None,
-        bridge_param_dispatch: false,
-        trace_entry_census: None,
-        inline_trip: None,
-        external_jump_slot: 0,
-        external_jump_wide_slot: 0,
-        external_jump_wide_arity: 0,
-        frozen_label_param_arity: None,
-        external_jump_key: 0,
         frame,
         ca,
         arena: std::rc::Rc::clone(&arena),
+        ..test_module_inputs(inputargs.to_vec(), ops.iter().cloned().collect())
     };
     let (bytes, _, _, _) = codegen::build_wasm_module(&inputs)
         .expect("cover-check publish must still declare the union residual");
@@ -4525,35 +4102,10 @@ fn reemit_nulls_grown_label_homes_and_builds() {
     ca.home_gcmap_min_labels = 0;
     let frame = codegen::FrameGeometry::compact(16, 128 + 2, 2, 0);
     let inputs = codegen::ModuleBuildInputs {
-        inputargs: inputargs.to_vec(),
-        ops: ops.iter().cloned().collect(),
-        arg_producers: codegen::arg_producers(&ops),
-        arg_inputargs: codegen::arg_inputargs(&ops),
-        inlined_bridges: Vec::new(),
-        vtable_offset: Some(0),
-        classptr_to_typeid: IndexMap::new(),
-        guard_gc_type_info: codegen::GuardGcTypeInfo::default(),
-        alloc: codegen::AllocHelpers::default(),
-        wb: codegen::WriteBarrierHelpers::for_current_gc(0, 0),
-        nursery: None,
-        invalidated_flag_addr: 0,
-        gc_table_base: 0,
-        gc_const_keys: Vec::new(),
-        fail_index_base: 0,
-        bridge_cells_base: 0,
-        guard_cell_addrs: Vec::new(),
-        bridge_entry_arity: None,
-        bridge_param_dispatch: false,
-        trace_entry_census: None,
-        inline_trip: None,
-        external_jump_slot: 0,
-        external_jump_wide_slot: 0,
-        external_jump_wide_arity: 0,
-        frozen_label_param_arity: None,
-        external_jump_key: 0,
         frame,
         ca,
         arena: std::rc::Rc::clone(&arena),
+        ..test_module_inputs(inputargs.to_vec(), ops.iter().cloned().collect())
     };
     let (bytes, _, _, used_labels) =
         codegen::build_wasm_module(&inputs).expect("re-emission grown LABEL tail should build");
@@ -4594,35 +4146,10 @@ fn label_arg_import_hole_is_not_an_unbound_read() {
     ca.compute_home_gcmap = true;
     let frame = codegen::FrameGeometry::compact(64, 128 + 2, 2, 0);
     let inputs = codegen::ModuleBuildInputs {
-        inputargs: inputargs.to_vec(),
-        ops: ops.iter().cloned().collect(),
-        arg_producers: codegen::arg_producers(&ops),
-        arg_inputargs: codegen::arg_inputargs(&ops),
-        inlined_bridges: Vec::new(),
-        vtable_offset: Some(0),
-        classptr_to_typeid: IndexMap::new(),
-        guard_gc_type_info: codegen::GuardGcTypeInfo::default(),
-        alloc: codegen::AllocHelpers::default(),
-        wb: codegen::WriteBarrierHelpers::for_current_gc(0, 0),
-        nursery: None,
-        invalidated_flag_addr: 0,
-        gc_table_base: 0,
-        gc_const_keys: Vec::new(),
-        fail_index_base: 0,
-        bridge_cells_base: 0,
-        guard_cell_addrs: Vec::new(),
-        bridge_entry_arity: None,
-        bridge_param_dispatch: false,
-        trace_entry_census: None,
-        inline_trip: None,
-        external_jump_slot: 0,
-        external_jump_wide_slot: 0,
-        external_jump_wide_arity: 0,
-        frozen_label_param_arity: None,
-        external_jump_key: 0,
         frame,
         ca,
         arena: std::rc::Rc::clone(&arena),
+        ..test_module_inputs(inputargs.to_vec(), ops.iter().cloned().collect())
     };
     let (bytes, _, _, _) = codegen::build_wasm_module(&inputs)
         .expect("stale LABEL import hole must not decline the module");
@@ -4641,35 +4168,9 @@ fn unbound_non_label_read_of_import_hole_is_declined() {
         &arena,
     )];
     let err = match codegen::build_wasm_module(&codegen::ModuleBuildInputs {
-        inputargs: inputargs.to_vec(),
-        ops: ops.iter().cloned().collect(),
-        arg_producers: codegen::arg_producers(&ops),
-        arg_inputargs: codegen::arg_inputargs(&ops),
-        inlined_bridges: Vec::new(),
-        vtable_offset: Some(0),
-        classptr_to_typeid: IndexMap::new(),
-        guard_gc_type_info: codegen::GuardGcTypeInfo::default(),
-        alloc: codegen::AllocHelpers::default(),
-        wb: codegen::WriteBarrierHelpers::for_current_gc(0, 0),
-        nursery: None,
-        invalidated_flag_addr: 0,
-        gc_table_base: 0,
-        gc_const_keys: Vec::new(),
-        fail_index_base: 0,
-        bridge_cells_base: 0,
-        guard_cell_addrs: Vec::new(),
-        bridge_entry_arity: None,
-        bridge_param_dispatch: false,
-        trace_entry_census: None,
-        inline_trip: None,
-        external_jump_slot: 0,
-        external_jump_wide_slot: 0,
-        external_jump_wide_arity: 0,
-        frozen_label_param_arity: None,
-        external_jump_key: 0,
         frame: codegen::FrameGeometry::compact(16, 8, 0, 0),
-        ca: codegen::CaParams::default(),
         arena: std::rc::Rc::clone(&arena),
+        ..test_module_inputs(inputargs.to_vec(), ops.iter().cloned().collect())
     }) {
         Err(err) => err,
         Ok(_) => panic!("a real read of the hole must still decline"),
@@ -4808,35 +4309,8 @@ fn test_external_jump_leftover_inputarg_declines() {
         jump,
     ];
     let err = match codegen::build_wasm_module(&codegen::ModuleBuildInputs {
-        inputargs: inputargs.to_vec(),
-        arg_producers: codegen::arg_producers(&ops),
-        arg_inputargs: codegen::arg_inputargs(&ops),
-        ops,
-        inlined_bridges: Vec::new(),
-        vtable_offset: Some(0),
-        classptr_to_typeid: IndexMap::new(),
-        guard_gc_type_info: codegen::GuardGcTypeInfo::default(),
-        alloc: codegen::AllocHelpers::default(),
-        wb: codegen::WriteBarrierHelpers::for_current_gc(0, 0),
-        nursery: None,
-        invalidated_flag_addr: 0,
-        gc_table_base: 0,
-        gc_const_keys: Vec::new(),
-        fail_index_base: 0,
-        bridge_cells_base: 0,
-        guard_cell_addrs: Vec::new(),
-        bridge_entry_arity: None,
-        bridge_param_dispatch: false,
-        trace_entry_census: None,
-        inline_trip: None,
-        external_jump_slot: 0,
-        external_jump_wide_slot: 0,
-        external_jump_wide_arity: 0,
-        frozen_label_param_arity: None,
-        external_jump_key: 0,
-        frame: codegen::FrameGeometry::fixed(),
-        ca: codegen::CaParams::default(),
         arena: std::rc::Rc::clone(&arena),
+        ..test_module_inputs(inputargs.to_vec(), ops)
     }) {
         Err(err) => err,
         Ok(_) => panic!("an external JUMP leftover must decline, not seed 0"),
@@ -4882,35 +4356,8 @@ fn test_stray_failarg_ref_declines() {
         ),
     ];
     let inputs = codegen::ModuleBuildInputs {
-        inputargs: inputargs.to_vec(),
-        arg_producers: codegen::arg_producers(&ops),
-        arg_inputargs: codegen::arg_inputargs(&ops),
-        ops,
-        inlined_bridges: Vec::new(),
-        vtable_offset: Some(0),
-        classptr_to_typeid: IndexMap::new(),
-        guard_gc_type_info: codegen::GuardGcTypeInfo::default(),
-        alloc: codegen::AllocHelpers::default(),
-        wb: codegen::WriteBarrierHelpers::for_current_gc(0, 0),
-        nursery: None,
-        invalidated_flag_addr: 0,
-        gc_table_base: 0,
-        gc_const_keys: Vec::new(),
-        fail_index_base: 0,
-        bridge_cells_base: 0,
-        guard_cell_addrs: Vec::new(),
-        bridge_entry_arity: None,
-        bridge_param_dispatch: false,
-        trace_entry_census: None,
-        inline_trip: None,
-        external_jump_slot: 0,
-        external_jump_wide_slot: 0,
-        external_jump_wide_arity: 0,
-        frozen_label_param_arity: None,
-        external_jump_key: 0,
-        frame: codegen::FrameGeometry::fixed(),
-        ca: codegen::CaParams::default(),
         arena: std::rc::Rc::clone(&arena),
+        ..test_module_inputs(inputargs.to_vec(), ops)
     };
     let error = match codegen::build_wasm_module(&inputs) {
         Ok(_) => panic!("a stray Ref failarg must decline, not compile as null"),
@@ -5161,35 +4608,8 @@ fn test_inputarg_observation_is_not_a_folded_scalar() {
     ];
     let inputargs = vec![InputArg::from_type_rc(Type::Int, 0)];
     let err = match codegen::build_wasm_module(&codegen::ModuleBuildInputs {
-        inputargs: inputargs.to_vec(),
-        arg_producers: codegen::arg_producers(&ops),
-        arg_inputargs: codegen::arg_inputargs(&ops),
-        ops,
-        inlined_bridges: Vec::new(),
-        vtable_offset: Some(0),
-        classptr_to_typeid: IndexMap::new(),
-        guard_gc_type_info: codegen::GuardGcTypeInfo::default(),
-        alloc: codegen::AllocHelpers::default(),
-        wb: codegen::WriteBarrierHelpers::for_current_gc(0, 0),
-        nursery: None,
-        invalidated_flag_addr: 0,
-        gc_table_base: 0,
-        gc_const_keys: Vec::new(),
-        fail_index_base: 0,
-        bridge_cells_base: 0,
-        guard_cell_addrs: Vec::new(),
-        bridge_entry_arity: None,
-        bridge_param_dispatch: false,
-        trace_entry_census: None,
-        inline_trip: None,
-        external_jump_slot: 0,
-        external_jump_wide_slot: 0,
-        external_jump_wide_arity: 0,
-        frozen_label_param_arity: None,
-        external_jump_key: 0,
-        frame: codegen::FrameGeometry::fixed(),
-        ca: codegen::CaParams::default(),
         arena: std::rc::Rc::clone(&arena),
+        ..test_module_inputs(inputargs.to_vec(), ops)
     }) {
         Err(err) => err,
         Ok(_) => panic!("a body read of an InputArg observation must decline, not seed 7"),
@@ -5498,35 +4918,10 @@ fn zero_arity_parameter_entry_is_structurally_type_zero() {
     let inputargs = Vec::new();
     let ops = vec![Op::new(OpCode::Label, &[]), Op::new(OpCode::Finish, &[])];
     let inputs = codegen::ModuleBuildInputs {
-        inputargs,
-        arg_producers: codegen::arg_producers(&ops),
-        arg_inputargs: codegen::arg_inputargs(&ops),
-        ops,
-        inlined_bridges: Vec::new(),
-        vtable_offset: Some(0),
-        classptr_to_typeid: IndexMap::new(),
-        guard_gc_type_info: codegen::GuardGcTypeInfo::default(),
-        alloc: codegen::AllocHelpers::default(),
-        wb: codegen::WriteBarrierHelpers::for_current_gc(0, 0),
-        nursery: None,
-        invalidated_flag_addr: 0,
-        gc_table_base: 0,
-        gc_const_keys: Vec::new(),
-        fail_index_base: 0,
         bridge_cells_base: 4,
-        guard_cell_addrs: Vec::new(),
         bridge_entry_arity: Some(0),
         bridge_param_dispatch: true,
-        trace_entry_census: None,
-        inline_trip: None,
-        external_jump_slot: 0,
-        external_jump_wide_slot: 0,
-        external_jump_wide_arity: 0,
-        frozen_label_param_arity: None,
-        external_jump_key: 0,
-        frame: codegen::FrameGeometry::fixed(),
-        ca: codegen::CaParams::default(),
-        arena: CompileArena::new(),
+        ..test_module_inputs(inputargs, ops)
     };
     let (bytes, _, _, _) = codegen::build_wasm_module(&inputs).unwrap();
 
@@ -5545,35 +4940,11 @@ fn parameter_entry_bridge_inputs(
     arena: std::rc::Rc<CompileArena>,
 ) -> codegen::ModuleBuildInputs {
     codegen::ModuleBuildInputs {
-        inputargs,
-        arg_producers: codegen::arg_producers(&ops),
-        arg_inputargs: codegen::arg_inputargs(&ops),
-        ops,
-        inlined_bridges: Vec::new(),
-        vtable_offset: Some(0),
-        classptr_to_typeid: IndexMap::new(),
-        guard_gc_type_info: codegen::GuardGcTypeInfo::default(),
-        alloc: codegen::AllocHelpers::default(),
-        wb: codegen::WriteBarrierHelpers::for_current_gc(0, 0),
-        nursery: None,
-        invalidated_flag_addr: 0,
-        gc_table_base: 0,
-        gc_const_keys: Vec::new(),
-        fail_index_base: 0,
         bridge_cells_base: 4,
-        guard_cell_addrs: Vec::new(),
         bridge_entry_arity: Some(1),
         bridge_param_dispatch,
-        trace_entry_census: None,
-        inline_trip: None,
-        external_jump_slot: 0,
-        external_jump_wide_slot: 0,
-        external_jump_wide_arity: 0,
-        frozen_label_param_arity: None,
-        external_jump_key: 0,
-        frame: codegen::FrameGeometry::fixed(),
-        ca: codegen::CaParams::default(),
         arena,
+        ..test_module_inputs(inputargs, ops)
     }
 }
 
@@ -5975,33 +5346,6 @@ fn type_section_call_assembler_has_no_unused_unique_types() {
     }));
     let ops = vec![call, Op::new(OpCode::Finish, &[rb(OpRef::int_op(1))])];
     let inputs = codegen::ModuleBuildInputs {
-        inputargs,
-        arg_producers: codegen::arg_producers(&ops),
-        arg_inputargs: codegen::arg_inputargs(&ops),
-        ops,
-        inlined_bridges: Vec::new(),
-        vtable_offset: Some(0),
-        classptr_to_typeid: IndexMap::new(),
-        guard_gc_type_info: codegen::GuardGcTypeInfo::default(),
-        alloc: codegen::AllocHelpers::default(),
-        wb: codegen::WriteBarrierHelpers::for_current_gc(0, 0),
-        nursery: None,
-        invalidated_flag_addr: 0,
-        gc_table_base: 0,
-        gc_const_keys: Vec::new(),
-        fail_index_base: 0,
-        bridge_cells_base: 0,
-        guard_cell_addrs: Vec::new(),
-        bridge_entry_arity: None,
-        bridge_param_dispatch: false,
-        trace_entry_census: None,
-        inline_trip: None,
-        external_jump_slot: 0,
-        external_jump_wide_slot: 0,
-        external_jump_wide_arity: 0,
-        frozen_label_param_arity: None,
-        external_jump_key: 0,
-        frame: codegen::FrameGeometry::fixed(),
         ca: codegen::CaParams {
             emit_ca: true,
             targets: IndexMap::from([(
@@ -6018,6 +5362,7 @@ fn type_section_call_assembler_has_no_unused_unique_types() {
             ..codegen::CaParams::default()
         },
         arena: std::rc::Rc::clone(&arena),
+        ..test_module_inputs(inputargs, ops)
     };
     let bytes = codegen::build_wasm_module(&inputs)
         .expect("CALL_ASSEMBLER uniqueness fixture should compile")
@@ -6069,35 +5414,10 @@ fn attached_frame_entry_bridge_enters_with_jf_descr_clear() {
     let mut ca = codegen::CaParams::default();
     ca.exit_table_base = EXIT_TABLE;
     let inputs = codegen::ModuleBuildInputs {
-        inputargs,
-        arg_producers: codegen::arg_producers(&ops),
-        arg_inputargs: codegen::arg_inputargs(&ops),
-        ops,
-        inlined_bridges: Vec::new(),
-        vtable_offset: Some(0),
-        classptr_to_typeid: IndexMap::new(),
-        guard_gc_type_info: codegen::GuardGcTypeInfo::default(),
-        alloc: codegen::AllocHelpers::default(),
-        wb: codegen::WriteBarrierHelpers::for_current_gc(0, 0),
-        nursery: None,
-        invalidated_flag_addr: 0,
-        gc_table_base: 0,
-        gc_const_keys: Vec::new(),
-        fail_index_base: 0,
         bridge_cells_base: CELL_ADDR,
-        guard_cell_addrs: Vec::new(),
-        bridge_entry_arity: None,
-        bridge_param_dispatch: false,
-        trace_entry_census: None,
-        inline_trip: None,
-        external_jump_slot: 0,
-        external_jump_wide_slot: 0,
-        external_jump_wide_arity: 0,
-        frozen_label_param_arity: None,
-        external_jump_key: 0,
-        frame: codegen::FrameGeometry::fixed(),
         ca,
         arena: std::rc::Rc::clone(&arena),
+        ..test_module_inputs(inputargs, ops)
     };
     let (bytes, guards, _, _) =
         codegen::build_wasm_module(&inputs).expect("wasm codegen should succeed");
@@ -6229,35 +5549,9 @@ fn building_a_module_does_not_stamp_the_guard_cell_on_its_descr() {
         Op::new(OpCode::Finish, &[rb(OpRef::input_arg_int(0))]),
     ];
     let inputs = codegen::ModuleBuildInputs {
-        inputargs,
-        arg_producers: codegen::arg_producers(&ops),
-        arg_inputargs: codegen::arg_inputargs(&ops),
-        ops,
-        inlined_bridges: Vec::new(),
-        vtable_offset: Some(0),
-        classptr_to_typeid: IndexMap::new(),
-        guard_gc_type_info: codegen::GuardGcTypeInfo::default(),
-        alloc: codegen::AllocHelpers::default(),
-        wb: codegen::WriteBarrierHelpers::for_current_gc(0, 0),
-        nursery: None,
-        invalidated_flag_addr: 0,
-        gc_table_base: 0,
-        gc_const_keys: Vec::new(),
-        fail_index_base: 0,
         bridge_cells_base: 64,
-        guard_cell_addrs: Vec::new(),
-        bridge_entry_arity: None,
-        bridge_param_dispatch: false,
-        trace_entry_census: None,
-        inline_trip: None,
-        external_jump_slot: 0,
-        external_jump_wide_slot: 0,
-        external_jump_wide_arity: 0,
-        frozen_label_param_arity: None,
-        external_jump_key: 0,
-        frame: codegen::FrameGeometry::fixed(),
-        ca: codegen::CaParams::default(),
         arena: std::rc::Rc::clone(&arena),
+        ..test_module_inputs(inputargs, ops)
     };
     let (bytes, guards, _, _) = codegen::build_wasm_module(&inputs).unwrap();
 
@@ -6770,35 +6064,10 @@ fn test_guard_not_invalidated_loads_runtime_flag() {
         Op::new(OpCode::Finish, &[rb(OpRef::input_arg_int(0))]),
     ];
     let inputs = codegen::ModuleBuildInputs {
-        inputargs: inputargs.to_vec(),
-        ops: ops.iter().cloned().collect(),
-        arg_producers: codegen::arg_producers(&ops),
-        arg_inputargs: codegen::arg_inputargs(&ops),
-        inlined_bridges: Vec::new(),
         vtable_offset: None,
-        classptr_to_typeid: IndexMap::new(),
-        guard_gc_type_info: codegen::GuardGcTypeInfo::default(),
-        alloc: codegen::AllocHelpers::default(),
-        wb: codegen::WriteBarrierHelpers::for_current_gc(0, 0),
-        nursery: None,
         invalidated_flag_addr: 0x1000,
-        gc_table_base: 0,
-        gc_const_keys: Vec::new(),
-        fail_index_base: 0,
-        bridge_cells_base: 0,
-        guard_cell_addrs: Vec::new(),
-        bridge_entry_arity: None,
-        bridge_param_dispatch: false,
-        trace_entry_census: None,
-        inline_trip: None,
-        external_jump_slot: 0,
-        external_jump_wide_slot: 0,
-        external_jump_wide_arity: 0,
-        frozen_label_param_arity: None,
-        external_jump_key: 0,
-        frame: codegen::FrameGeometry::fixed(),
-        ca: codegen::CaParams::default(),
         arena: std::rc::Rc::clone(&arena),
+        ..test_module_inputs(inputargs.to_vec(), ops.iter().cloned().collect())
     };
     let (bytes, guards, _, _) =
         codegen::build_wasm_module(&inputs).expect("wasm codegen should succeed");
@@ -7389,35 +6658,9 @@ fn gc_table_load_inside_a_loop_body_is_emitted_inside_the_loop() {
     ];
     let gc_table_base = 4096;
     let inputs = codegen::ModuleBuildInputs {
-        inputargs: inputargs.to_vec(),
-        ops: ops.iter().cloned().collect(),
-        arg_producers: codegen::arg_producers(&ops),
-        arg_inputargs: codegen::arg_inputargs(&ops),
-        inlined_bridges: Vec::new(),
-        vtable_offset: Some(0),
-        classptr_to_typeid: IndexMap::new(),
-        guard_gc_type_info: codegen::GuardGcTypeInfo::default(),
-        alloc: codegen::AllocHelpers::default(),
-        wb: codegen::WriteBarrierHelpers::for_current_gc(0, 0),
-        nursery: None,
-        invalidated_flag_addr: 0,
         gc_table_base,
-        gc_const_keys: Vec::new(),
-        fail_index_base: 0,
-        bridge_cells_base: 0,
-        guard_cell_addrs: Vec::new(),
-        bridge_entry_arity: None,
-        bridge_param_dispatch: false,
-        trace_entry_census: None,
-        inline_trip: None,
-        external_jump_slot: 0,
-        external_jump_wide_slot: 0,
-        external_jump_wide_arity: 0,
-        frozen_label_param_arity: None,
-        external_jump_key: 0,
-        frame: codegen::FrameGeometry::fixed(),
-        ca: codegen::CaParams::default(),
         arena: std::rc::Rc::clone(&arena),
+        ..test_module_inputs(inputargs.to_vec(), ops.iter().cloned().collect())
     };
     let (bytes, _, _, _) =
         codegen::build_wasm_module(&inputs).expect("wasm codegen should succeed");
@@ -7514,35 +6757,10 @@ fn preamble_gc_table_failarg_is_reloaded_inside_the_loop() {
     ];
     let gc_table_base = 4096;
     let inputs = codegen::ModuleBuildInputs {
-        inputargs: inputargs.to_vec(),
-        arg_producers: codegen::arg_producers(&ops),
-        arg_inputargs: codegen::arg_inputargs(&ops),
-        ops,
-        inlined_bridges: Vec::new(),
-        vtable_offset: Some(0),
-        classptr_to_typeid: IndexMap::new(),
-        guard_gc_type_info: codegen::GuardGcTypeInfo::default(),
-        alloc: codegen::AllocHelpers::default(),
-        wb: codegen::WriteBarrierHelpers::for_current_gc(0, 0),
-        nursery: None,
-        invalidated_flag_addr: 0,
         gc_table_base,
-        gc_const_keys: Vec::new(),
-        fail_index_base: 0,
-        bridge_cells_base: 0,
-        guard_cell_addrs: Vec::new(),
-        bridge_entry_arity: None,
-        bridge_param_dispatch: false,
-        trace_entry_census: None,
-        inline_trip: None,
-        external_jump_slot: 0,
-        external_jump_wide_slot: 0,
-        external_jump_wide_arity: 0,
-        frozen_label_param_arity: None,
-        external_jump_key: 0,
         frame: codegen::FrameGeometry::compact(5, 3, 1, 0),
-        ca: codegen::CaParams::default(),
         arena: std::rc::Rc::clone(&arena),
+        ..test_module_inputs(inputargs.to_vec(), ops)
     };
     let (bytes, _, _, _) =
         codegen::build_wasm_module(&inputs).expect("wasm codegen should succeed");
@@ -8175,35 +7393,8 @@ fn reemit_keeps_the_frozen_label_param_width() {
     let ops10 = vec![extra0, extra1, extra2, label7, label10, jump];
     assert_eq!(codegen::label_param_arity_of(&inputargs7, &ops10), 10);
     let inputs = codegen::ModuleBuildInputs {
-        inputargs: inputargs7.clone(),
-        ops: ops10.clone(),
-        arg_producers: codegen::arg_producers(&ops10),
-        arg_inputargs: codegen::arg_inputargs(&ops10),
-        inlined_bridges: Vec::new(),
-        vtable_offset: Some(0),
-        classptr_to_typeid: IndexMap::new(),
-        guard_gc_type_info: codegen::GuardGcTypeInfo::default(),
-        alloc: codegen::AllocHelpers::default(),
-        wb: codegen::WriteBarrierHelpers::for_current_gc(0, 0),
-        nursery: None,
-        invalidated_flag_addr: 0,
-        gc_table_base: 0,
-        gc_const_keys: Vec::new(),
-        fail_index_base: 0,
-        bridge_cells_base: 0,
-        guard_cell_addrs: Vec::new(),
-        bridge_entry_arity: None,
-        bridge_param_dispatch: false,
-        trace_entry_census: None,
-        inline_trip: None,
-        external_jump_slot: 0,
-        external_jump_wide_slot: 0,
-        external_jump_wide_arity: 0,
         frozen_label_param_arity: Some(7),
-        external_jump_key: 0,
-        frame: codegen::FrameGeometry::fixed(),
-        ca: codegen::CaParams::default(),
-        arena: CompileArena::new(),
+        ..test_module_inputs(inputargs7.clone(), ops10.clone())
     };
     let (second, _, _, _) = codegen::build_wasm_module(&inputs).expect("frozen re-emit builds");
     validate_wasm(&second);
@@ -8323,35 +7514,14 @@ fn jump_uncovered_depth_declines() {
         ..codegen::CaParams::default()
     };
     let inputs = codegen::ModuleBuildInputs {
-        inputargs: inputargs.clone(),
-        ops: ops.clone(),
-        arg_producers: codegen::arg_producers(&ops),
-        arg_inputargs: codegen::arg_inputargs(&ops),
-        inlined_bridges: Vec::new(),
-        vtable_offset: Some(0),
-        classptr_to_typeid: IndexMap::new(),
-        guard_gc_type_info: codegen::GuardGcTypeInfo::default(),
-        alloc: codegen::AllocHelpers::default(),
-        wb: codegen::WriteBarrierHelpers::for_current_gc(0, 0),
-        nursery: None,
-        invalidated_flag_addr: 0,
-        gc_table_base: 0,
-        gc_const_keys: Vec::new(),
-        fail_index_base: 0,
         bridge_cells_base: 1,
-        guard_cell_addrs: Vec::new(),
-        bridge_entry_arity: None,
-        bridge_param_dispatch: false,
-        trace_entry_census: None,
-        inline_trip: None,
         external_jump_slot: 7,
         external_jump_wide_slot: 8,
         external_jump_wide_arity: 1,
-        frozen_label_param_arity: None,
         external_jump_key: 1,
         frame: ga,
         ca,
-        arena: CompileArena::new(),
+        ..test_module_inputs(inputargs.clone(), ops.clone())
     };
     let error = match codegen::build_wasm_module(&inputs) {
         Ok(_) => panic!("uncovered JUMP target depth must decline"),
@@ -8832,35 +8002,11 @@ fn attached_bridge_does_not_leave_jf_descr_for_guard_not_forced() {
     let mut ca = codegen::CaParams::default();
     ca.exit_table_base = EXIT_TABLE;
     let loop_inputs = codegen::ModuleBuildInputs {
-        inputargs: inputargs.clone(),
-        arg_producers: codegen::arg_producers(&loop_ops),
-        arg_inputargs: codegen::arg_inputargs(&loop_ops),
-        ops: loop_ops,
-        inlined_bridges: Vec::new(),
-        vtable_offset: Some(0),
-        classptr_to_typeid: IndexMap::new(),
-        guard_gc_type_info: codegen::GuardGcTypeInfo::default(),
-        alloc: codegen::AllocHelpers::default(),
-        wb: codegen::WriteBarrierHelpers::for_current_gc(0, 0),
-        nursery: None,
-        invalidated_flag_addr: 0,
-        gc_table_base: 0,
-        gc_const_keys: Vec::new(),
-        fail_index_base: 0,
         bridge_cells_base: CELLS_BASE,
-        guard_cell_addrs: Vec::new(),
-        bridge_entry_arity: None,
-        bridge_param_dispatch: false,
-        trace_entry_census: None,
-        inline_trip: None,
-        external_jump_slot: 0,
-        external_jump_wide_slot: 0,
-        external_jump_wide_arity: 0,
-        frozen_label_param_arity: None,
-        external_jump_key: 0,
         frame,
         ca,
         arena: std::rc::Rc::clone(&arena),
+        ..test_module_inputs(inputargs.clone(), loop_ops)
     };
     let (loop_bytes, loop_guards, _, _) =
         codegen::build_wasm_module(&loop_inputs).expect("loop module builds");
@@ -8991,35 +8137,11 @@ fn attached_bridge_does_not_write_jf_descr() {
     let mut ca = codegen::CaParams::default();
     ca.exit_table_base = EXIT_TABLE;
     let loop_inputs = codegen::ModuleBuildInputs {
-        inputargs: inputargs.clone(),
-        arg_producers: codegen::arg_producers(&loop_ops),
-        arg_inputargs: codegen::arg_inputargs(&loop_ops),
-        ops: loop_ops,
-        inlined_bridges: Vec::new(),
-        vtable_offset: Some(0),
-        classptr_to_typeid: IndexMap::new(),
-        guard_gc_type_info: codegen::GuardGcTypeInfo::default(),
-        alloc: codegen::AllocHelpers::default(),
-        wb: codegen::WriteBarrierHelpers::for_current_gc(0, 0),
-        nursery: None,
-        invalidated_flag_addr: 0,
-        gc_table_base: 0,
-        gc_const_keys: Vec::new(),
-        fail_index_base: 0,
         bridge_cells_base: CELLS_BASE,
-        guard_cell_addrs: Vec::new(),
-        bridge_entry_arity: None,
-        bridge_param_dispatch: false,
-        trace_entry_census: None,
-        inline_trip: None,
-        external_jump_slot: 0,
-        external_jump_wide_slot: 0,
-        external_jump_wide_arity: 0,
-        frozen_label_param_arity: None,
-        external_jump_key: 0,
         frame,
         ca,
         arena: std::rc::Rc::clone(&arena),
+        ..test_module_inputs(inputargs.clone(), loop_ops)
     };
     let (loop_bytes, loop_guards, _, _) =
         codegen::build_wasm_module(&loop_inputs).expect("loop module builds");
@@ -9131,35 +8253,14 @@ fn build_framed_module(
     external_jump_wide_arity: usize,
 ) -> (Vec<u8>, Vec<codegen::GuardExit>) {
     let inputs = codegen::ModuleBuildInputs {
-        inputargs: inputargs.to_vec(),
-        ops: ops.to_vec(),
-        arg_producers: codegen::arg_producers(&ops),
-        arg_inputargs: codegen::arg_inputargs(&ops),
-        inlined_bridges: Vec::new(),
-        vtable_offset: Some(0),
-        classptr_to_typeid: IndexMap::new(),
-        guard_gc_type_info: codegen::GuardGcTypeInfo::default(),
-        alloc: codegen::AllocHelpers::default(),
-        wb: codegen::WriteBarrierHelpers::for_current_gc(0, 0),
-        nursery: None,
-        invalidated_flag_addr: 0,
-        gc_table_base: 0,
-        gc_const_keys: Vec::new(),
-        fail_index_base: 0,
         bridge_cells_base: 1,
-        guard_cell_addrs: Vec::new(),
-        bridge_entry_arity: None,
-        bridge_param_dispatch: false,
-        trace_entry_census: None,
-        inline_trip: None,
         external_jump_slot,
         external_jump_wide_slot,
         external_jump_wide_arity,
-        frozen_label_param_arity: None,
         external_jump_key,
         frame,
         ca,
-        arena: CompileArena::new(),
+        ..test_module_inputs(inputargs.to_vec(), ops.to_vec())
     };
     let (bytes, guards, _, _) = codegen::build_wasm_module(&inputs).expect("wasm codegen");
     (bytes, guards)
@@ -9224,35 +8325,12 @@ fn build_external_jump_module(
     external_jump_wide_arity: usize,
 ) -> (Vec<u8>, Vec<codegen::GuardExit>) {
     let inputs = codegen::ModuleBuildInputs {
-        inputargs: inputargs.to_vec(),
-        ops: ops.to_vec(),
-        arg_producers: codegen::arg_producers(&ops),
-        arg_inputargs: codegen::arg_inputargs(&ops),
-        inlined_bridges: Vec::new(),
-        vtable_offset: Some(0),
-        classptr_to_typeid: IndexMap::new(),
-        guard_gc_type_info: codegen::GuardGcTypeInfo::default(),
-        alloc: codegen::AllocHelpers::default(),
-        wb: codegen::WriteBarrierHelpers::for_current_gc(0, 0),
-        nursery: None,
-        invalidated_flag_addr: 0,
-        gc_table_base: 0,
-        gc_const_keys: Vec::new(),
-        fail_index_base: 0,
         bridge_cells_base: 1,
-        guard_cell_addrs: Vec::new(),
-        bridge_entry_arity: None,
-        bridge_param_dispatch: false,
-        trace_entry_census: None,
-        inline_trip: None,
         external_jump_slot,
         external_jump_wide_slot,
         external_jump_wide_arity,
-        frozen_label_param_arity: None,
         external_jump_key,
-        frame: codegen::FrameGeometry::fixed(),
-        ca: codegen::CaParams::default(),
-        arena: CompileArena::new(),
+        ..test_module_inputs(inputargs.to_vec(), ops.to_vec())
     };
     let (bytes, guards, _, _) =
         codegen::build_wasm_module(&inputs).expect("wasm codegen should succeed");
@@ -11348,10 +10426,6 @@ fn region_closing_at_the_header_permutes_two_ref_label_args() {
         InputArg::from_type_rc(Type::Ref, 7),
     ];
     let inputs = codegen::ModuleBuildInputs {
-        inputargs: inputargs.to_vec(),
-        arg_producers: codegen::arg_producers(&ops),
-        arg_inputargs: codegen::arg_inputargs(&ops),
-        ops,
         inlined_bridges: vec![codegen::InlinedBridge {
             external_jump: None,
             source_fail_index: 0,
@@ -11370,30 +10444,8 @@ fn region_closing_at_the_header_permutes_two_ref_label_args() {
             gc_const_keys: Vec::new(),
             arena: std::rc::Rc::clone(&arena),
         }],
-        vtable_offset: Some(0),
-        classptr_to_typeid: IndexMap::new(),
-        guard_gc_type_info: codegen::GuardGcTypeInfo::default(),
-        alloc: codegen::AllocHelpers::default(),
-        wb: codegen::WriteBarrierHelpers::for_current_gc(0, 0),
-        nursery: None,
-        invalidated_flag_addr: 0,
-        gc_table_base: 0,
-        gc_const_keys: Vec::new(),
-        fail_index_base: 0,
-        bridge_cells_base: 0,
-        guard_cell_addrs: Vec::new(),
-        bridge_entry_arity: None,
-        bridge_param_dispatch: false,
-        trace_entry_census: None,
-        inline_trip: None,
-        external_jump_slot: 0,
-        external_jump_wide_slot: 0,
-        external_jump_wide_arity: 0,
-        frozen_label_param_arity: None,
-        external_jump_key: 0,
-        frame: codegen::FrameGeometry::fixed(),
-        ca: codegen::CaParams::default(),
         arena: std::rc::Rc::clone(&arena),
+        ..test_module_inputs(inputargs.to_vec(), ops)
     };
     let (bytes, _, _, _) = codegen::build_wasm_module(&inputs).expect("permuting region merges");
     validate_wasm(&bytes);
@@ -11569,10 +10621,6 @@ fn run_header_region_repro(full_arity: bool, region_guard: RegionGuard) {
         InputArg::from_type_rc(Type::Ref, 6),
     ];
     let inputs = codegen::ModuleBuildInputs {
-        inputargs: inputargs.to_vec(),
-        arg_producers: codegen::arg_producers(&ops),
-        arg_inputargs: codegen::arg_inputargs(&ops),
-        ops,
         inlined_bridges: vec![codegen::InlinedBridge {
             external_jump: None,
             source_fail_index: 0,
@@ -11590,30 +10638,8 @@ fn run_header_region_repro(full_arity: bool, region_guard: RegionGuard) {
             gc_const_keys: Vec::new(),
             arena: std::rc::Rc::clone(&arena),
         }],
-        vtable_offset: Some(0),
-        classptr_to_typeid: IndexMap::new(),
-        guard_gc_type_info: codegen::GuardGcTypeInfo::default(),
-        alloc: codegen::AllocHelpers::default(),
-        wb: codegen::WriteBarrierHelpers::for_current_gc(0, 0),
-        nursery: None,
-        invalidated_flag_addr: 0,
-        gc_table_base: 0,
-        gc_const_keys: Vec::new(),
-        fail_index_base: 0,
-        bridge_cells_base: 0,
-        guard_cell_addrs: Vec::new(),
-        bridge_entry_arity: None,
-        bridge_param_dispatch: false,
-        trace_entry_census: None,
-        inline_trip: None,
-        external_jump_slot: 0,
-        external_jump_wide_slot: 0,
-        external_jump_wide_arity: 0,
-        frozen_label_param_arity: None,
-        external_jump_key: 0,
-        frame: codegen::FrameGeometry::fixed(),
-        ca: codegen::CaParams::default(),
         arena: std::rc::Rc::clone(&arena),
+        ..test_module_inputs(inputargs.to_vec(), ops)
     };
     let built = codegen::build_wasm_module(&inputs);
     if !full_arity {
@@ -12068,35 +11094,9 @@ fn build_module_with_barrier_helpers(
     wb: codegen::WriteBarrierHelpers,
 ) -> Vec<u8> {
     let inputs = codegen::ModuleBuildInputs {
-        inputargs: inputargs.to_vec(),
-        ops: ops.to_vec(),
-        arg_producers: codegen::arg_producers(&ops),
-        arg_inputargs: codegen::arg_inputargs(&ops),
-        inlined_bridges: Vec::new(),
-        vtable_offset: Some(0),
-        classptr_to_typeid: IndexMap::new(),
-        guard_gc_type_info: codegen::GuardGcTypeInfo::default(),
-        alloc: codegen::AllocHelpers::default(),
         wb,
-        nursery: None,
-        invalidated_flag_addr: 0,
-        gc_table_base: 0,
-        gc_const_keys: Vec::new(),
-        fail_index_base: 0,
-        bridge_cells_base: 0,
-        guard_cell_addrs: Vec::new(),
-        bridge_entry_arity: None,
-        bridge_param_dispatch: false,
-        trace_entry_census: None,
-        inline_trip: None,
-        external_jump_slot: 0,
-        external_jump_wide_slot: 0,
-        external_jump_wide_arity: 0,
-        frozen_label_param_arity: None,
-        external_jump_key: 0,
         frame: codegen::FrameGeometry::compact(6, 3, 0, 0),
-        ca: codegen::CaParams::default(),
-        arena: CompileArena::new(),
+        ..test_module_inputs(inputargs.to_vec(), ops.to_vec())
     };
     let (bytes, _, _, _) = codegen::build_wasm_module(&rewrite_module_inputs(inputs))
         .expect("write barrier module compiles");
@@ -13896,35 +12896,8 @@ fn cond_call_without_call_descr_is_unsupported() {
         Op::new(OpCode::Finish, &[rb(OpRef::input_arg_int(0))]),
     ];
     let inputs = codegen::ModuleBuildInputs {
-        inputargs: inputargs.clone(),
-        arg_producers: codegen::arg_producers(&ops),
-        arg_inputargs: codegen::arg_inputargs(&ops),
-        ops,
-        inlined_bridges: Vec::new(),
-        vtable_offset: Some(0),
-        classptr_to_typeid: IndexMap::new(),
-        guard_gc_type_info: codegen::GuardGcTypeInfo::default(),
-        alloc: codegen::AllocHelpers::default(),
-        wb: codegen::WriteBarrierHelpers::for_current_gc(0, 0),
-        nursery: None,
-        invalidated_flag_addr: 0,
-        gc_table_base: 0,
-        gc_const_keys: Vec::new(),
-        fail_index_base: 0,
-        bridge_cells_base: 0,
-        guard_cell_addrs: Vec::new(),
-        bridge_entry_arity: None,
-        bridge_param_dispatch: false,
-        trace_entry_census: None,
-        inline_trip: None,
-        external_jump_slot: 0,
-        external_jump_wide_slot: 0,
-        external_jump_wide_arity: 0,
-        frozen_label_param_arity: None,
-        external_jump_key: 0,
-        frame: codegen::FrameGeometry::fixed(),
-        ca: codegen::CaParams::default(),
         arena: std::rc::Rc::clone(&arena),
+        ..test_module_inputs(inputargs.clone(), ops)
     };
     assert_unsupported(&inputs, "COND_CALL has no direct residual signature");
 }
@@ -14593,38 +13566,13 @@ fn ref_defined_after_last_collect_is_not_stored_to_its_home() {
     let home = frame.home_ofs(0);
     let spill = frame.spill_slot_ofs(0);
     let inputs = codegen::ModuleBuildInputs {
-        inputargs: vec![],
-        arg_producers: codegen::arg_producers(&ops),
-        arg_inputargs: codegen::arg_inputargs(&ops),
-        ops,
-        inlined_bridges: Vec::new(),
-        vtable_offset: Some(0),
-        classptr_to_typeid: IndexMap::new(),
-        guard_gc_type_info: codegen::GuardGcTypeInfo::default(),
         alloc: codegen::AllocHelpers {
             new_fn_ptr: 1,
             ..codegen::AllocHelpers::default()
         },
-        wb: codegen::WriteBarrierHelpers::for_current_gc(0, 0),
-        nursery: None,
-        invalidated_flag_addr: 0,
-        gc_table_base: 0,
-        gc_const_keys: Vec::new(),
-        fail_index_base: 0,
-        bridge_cells_base: 0,
-        guard_cell_addrs: Vec::new(),
-        bridge_entry_arity: None,
-        bridge_param_dispatch: false,
-        trace_entry_census: None,
-        inline_trip: None,
-        external_jump_slot: 0,
-        external_jump_wide_slot: 0,
-        external_jump_wide_arity: 0,
-        frozen_label_param_arity: None,
-        external_jump_key: 0,
         frame,
-        ca: codegen::CaParams::default(),
         arena: std::rc::Rc::clone(&arena),
+        ..test_module_inputs(vec![], ops)
     };
     let (bytes, _, emitted_homes, _) =
         codegen::build_wasm_module(&inputs).expect("wasm codegen should succeed");
@@ -14935,14 +13883,6 @@ fn nursery_new_inputs(ops: Vec<Op>, plain_tid: u32) -> codegen::ModuleBuildInput
     let mut plain_tids = std::collections::HashSet::new();
     plain_tids.insert(plain_tid);
     let inputs = codegen::ModuleBuildInputs {
-        inputargs: vec![InputArg::from_type_rc(Type::Int, 0)],
-        arg_producers: codegen::arg_producers(&ops),
-        arg_inputargs: codegen::arg_inputargs(&ops),
-        ops,
-        inlined_bridges: Vec::new(),
-        vtable_offset: Some(0),
-        classptr_to_typeid: IndexMap::new(),
-        guard_gc_type_info: codegen::GuardGcTypeInfo::default(),
         alloc: codegen::AllocHelpers {
             new_fn_ptr: 0x11,
             new_array_fn_ptr: 0x22,
@@ -14952,31 +13892,13 @@ fn nursery_new_inputs(ops: Vec<Op>, plain_tid: u32) -> codegen::ModuleBuildInput
             write_real_errno_fn_ptr: 0x77,
             read_real_errno_fn_ptr: 0x78,
         },
-        wb: codegen::WriteBarrierHelpers::for_current_gc(0, 0),
         nursery: Some(codegen::NurseryAllocParams {
             free_addr: 0x1000,
             top_addr: 0x1004,
             large_threshold: 4096,
             plain_tids,
         }),
-        invalidated_flag_addr: 0,
-        gc_table_base: 0,
-        gc_const_keys: Vec::new(),
-        fail_index_base: 0,
-        bridge_cells_base: 0,
-        guard_cell_addrs: Vec::new(),
-        bridge_entry_arity: None,
-        bridge_param_dispatch: false,
-        trace_entry_census: None,
-        inline_trip: None,
-        external_jump_slot: 0,
-        external_jump_wide_slot: 0,
-        external_jump_wide_arity: 0,
-        frozen_label_param_arity: None,
-        external_jump_key: 0,
-        frame: codegen::FrameGeometry::fixed(),
-        ca: codegen::CaParams::default(),
-        arena: CompileArena::new(),
+        ..test_module_inputs(vec![InputArg::from_type_rc(Type::Int, 0)], ops)
     };
     rewrite_module_inputs(inputs)
 }
@@ -16296,41 +15218,21 @@ fn inline_nursery_new_elides_the_barrier_like_gen_malloc_nursery() {
     plain_tids.insert(53);
     let ops = vec![new_op.clone(), store.clone(), finish.clone()];
     let make_inputs = |nursery: Option<codegen::NurseryAllocParams>| codegen::ModuleBuildInputs {
-        inputargs: vec![
-            InputArg::from_type_rc(Type::Ref, 0),
-            InputArg::from_type_rc(Type::Int, 2),
-        ],
-        arg_producers: codegen::arg_producers(&ops),
-        arg_inputargs: codegen::arg_inputargs(&ops),
-        ops: ops.clone(),
-        inlined_bridges: Vec::new(),
-        vtable_offset: Some(0),
-        classptr_to_typeid: IndexMap::new(),
-        guard_gc_type_info: codegen::GuardGcTypeInfo::default(),
         alloc: codegen::AllocHelpers {
             new_fn_ptr: 0x11,
             ..codegen::AllocHelpers::default()
         },
         wb: codegen::WriteBarrierHelpers::for_current_gc(WB_TARGET, 0),
         nursery,
-        invalidated_flag_addr: 0,
-        gc_table_base: 0,
-        gc_const_keys: Vec::new(),
-        fail_index_base: 0,
-        bridge_cells_base: 0,
-        guard_cell_addrs: Vec::new(),
-        bridge_entry_arity: None,
-        bridge_param_dispatch: false,
-        trace_entry_census: None,
-        inline_trip: None,
-        external_jump_slot: 0,
-        external_jump_wide_slot: 0,
-        external_jump_wide_arity: 0,
-        frozen_label_param_arity: None,
-        external_jump_key: 0,
         frame: codegen::FrameGeometry::compact(5, 2, 0, 0),
-        ca: codegen::CaParams::default(),
         arena: std::rc::Rc::clone(&arena),
+        ..test_module_inputs(
+            vec![
+                InputArg::from_type_rc(Type::Ref, 0),
+                InputArg::from_type_rc(Type::Int, 2),
+            ],
+            ops.clone(),
+        )
     };
     let nursery = Some(codegen::NurseryAllocParams {
         free_addr: 0x1000,
@@ -17715,35 +16617,10 @@ fn bridge_with_a_larger_frame_reallocates_and_returns_its_exit_values() {
     let mut ca = codegen::CaParams::default();
     ca.realloc_fn_ptr = 1;
     let inputs = codegen::ModuleBuildInputs {
-        inputargs: inputargs.clone(),
-        arg_producers: codegen::arg_producers(&ops),
-        arg_inputargs: codegen::arg_inputargs(&ops),
-        ops: ops.clone(),
-        inlined_bridges: Vec::new(),
-        vtable_offset: Some(0),
-        classptr_to_typeid: IndexMap::new(),
-        guard_gc_type_info: codegen::GuardGcTypeInfo::default(),
-        alloc: codegen::AllocHelpers::default(),
-        wb: codegen::WriteBarrierHelpers::for_current_gc(0, 0),
-        nursery: None,
-        invalidated_flag_addr: 0,
-        gc_table_base: 0,
-        gc_const_keys: Vec::new(),
-        fail_index_base: 0,
-        bridge_cells_base: 0,
-        guard_cell_addrs: Vec::new(),
-        bridge_entry_arity: None,
-        bridge_param_dispatch: false,
-        trace_entry_census: None,
-        inline_trip: None,
-        external_jump_slot: 0,
-        external_jump_wide_slot: 0,
-        external_jump_wide_arity: 0,
-        frozen_label_param_arity: None,
-        external_jump_key: 0,
         frame,
         ca,
         arena: std::rc::Rc::clone(&arena),
+        ..test_module_inputs(inputargs.clone(), ops.clone())
     };
     let (bytes, _, homes, _) =
         codegen::build_wasm_module(&inputs).expect("extended bridge compiles");
@@ -17941,35 +16818,10 @@ fn tail_fail_args_decode_through_the_deadframe() {
     ca.realloc_fn_ptr = 1;
     let ops = vec![guard];
     let inputs = codegen::ModuleBuildInputs {
-        inputargs: inputargs.clone(),
-        arg_producers: codegen::arg_producers(&ops),
-        arg_inputargs: codegen::arg_inputargs(&ops),
-        ops,
-        inlined_bridges: Vec::new(),
-        vtable_offset: Some(0),
-        classptr_to_typeid: IndexMap::new(),
-        guard_gc_type_info: codegen::GuardGcTypeInfo::default(),
-        alloc: codegen::AllocHelpers::default(),
-        wb: codegen::WriteBarrierHelpers::for_current_gc(0, 0),
-        nursery: None,
-        invalidated_flag_addr: 0,
-        gc_table_base: 0,
-        gc_const_keys: Vec::new(),
-        fail_index_base: 0,
-        bridge_cells_base: 0,
-        guard_cell_addrs: Vec::new(),
-        bridge_entry_arity: None,
-        bridge_param_dispatch: false,
-        trace_entry_census: None,
-        inline_trip: None,
-        external_jump_slot: 0,
-        external_jump_wide_slot: 0,
-        external_jump_wide_arity: 0,
-        frozen_label_param_arity: None,
-        external_jump_key: 0,
         frame,
         ca,
         arena: std::rc::Rc::clone(&arena),
+        ..test_module_inputs(inputargs.clone(), ops)
     };
     let (bytes, guards, _, _) = codegen::build_wasm_module(&inputs).expect("tail guard compiles");
     let exit = &guards[0];
@@ -18105,35 +16957,10 @@ fn realloc_zero_takes_the_memory_error_exit() {
     ca.attached.propagate_exception_descr = 0x1357;
     let ops = vec![Op::new(OpCode::Finish, &[rb(OpRef::input_arg_int(0))])];
     let inputs = codegen::ModuleBuildInputs {
-        inputargs,
-        arg_producers: codegen::arg_producers(&ops),
-        arg_inputargs: codegen::arg_inputargs(&ops),
-        ops,
-        inlined_bridges: Vec::new(),
-        vtable_offset: Some(0),
-        classptr_to_typeid: IndexMap::new(),
-        guard_gc_type_info: codegen::GuardGcTypeInfo::default(),
-        alloc: codegen::AllocHelpers::default(),
-        wb: codegen::WriteBarrierHelpers::for_current_gc(0, 0),
-        nursery: None,
-        invalidated_flag_addr: 0,
-        gc_table_base: 0,
-        gc_const_keys: Vec::new(),
-        fail_index_base: 0,
-        bridge_cells_base: 0,
-        guard_cell_addrs: Vec::new(),
-        bridge_entry_arity: None,
-        bridge_param_dispatch: false,
-        trace_entry_census: None,
-        inline_trip: None,
-        external_jump_slot: 0,
-        external_jump_wide_slot: 0,
-        external_jump_wide_arity: 0,
-        frozen_label_param_arity: None,
-        external_jump_key: 0,
         frame,
         ca,
         arena: std::rc::Rc::clone(&arena),
+        ..test_module_inputs(inputargs, ops)
     };
     let (bytes, _, _, _) = codegen::build_wasm_module(&inputs).expect("realloc module");
     validate_wasm(&bytes);
@@ -18231,41 +17058,17 @@ fn nursery_entry_frame_moves_and_the_host_decodes_ref_and_int() {
     guard.set_fail_arg_types(vec![Type::Int, Type::Int, Type::Ref]);
     let ops = vec![malloc, guard];
     let mut inputs = codegen::ModuleBuildInputs {
-        inputargs: inputargs.clone(),
-        arg_producers: codegen::arg_producers(&ops),
-        arg_inputargs: codegen::arg_inputargs(&ops),
-        ops,
-        inlined_bridges: Vec::new(),
-        vtable_offset: Some(0),
-        classptr_to_typeid: IndexMap::new(),
-        guard_gc_type_info: codegen::GuardGcTypeInfo::default(),
         alloc: codegen::AllocHelpers {
             new_fn_ptr: 1,
             ..codegen::AllocHelpers::default()
         },
-        wb: codegen::WriteBarrierHelpers::for_current_gc(0, 0),
-        nursery: None,
-        invalidated_flag_addr: 0,
-        gc_table_base: 0,
-        gc_const_keys: Vec::new(),
-        fail_index_base: 0,
-        bridge_cells_base: 0,
-        guard_cell_addrs: Vec::new(),
-        bridge_entry_arity: None,
-        bridge_param_dispatch: false,
-        trace_entry_census: None,
-        inline_trip: None,
-        external_jump_slot: 0,
-        external_jump_wide_slot: 0,
-        external_jump_wide_arity: 0,
-        frozen_label_param_arity: None,
-        external_jump_key: 0,
         frame: codegen::FrameGeometry::compact(8, 2, 0, 0),
         ca: codegen::CaParams {
             jf_top_addr: Some(0x2000),
             ..codegen::CaParams::default()
         },
         arena: std::rc::Rc::clone(&arena),
+        ..test_module_inputs(inputargs.clone(), ops)
     };
     inputs = rewrite_module_inputs(inputs);
     let value_slots = codegen::frame_value_slots(&inputs.inputargs, &inputs.ops).max(8);

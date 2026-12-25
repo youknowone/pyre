@@ -155,14 +155,7 @@ mod tests {
 
     fn str_const_call(payload: &str) -> OpKind {
         OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: vec!["__str_const".to_string(), payload.to_string()],
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+            target: CallTarget::function_path(vec!["__str_const".to_string(), payload.to_string()]),
             args: crate::model::call_args(vec![]),
             result_ty: ValueType::Ref(None),
         }
@@ -170,14 +163,7 @@ mod tests {
 
     fn box_str_constant_call(arg: Variable) -> OpKind {
         OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: BOX_STR_CONSTANT_PATH.map(str::to_string).to_vec(),
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+            target: CallTarget::function_path(BOX_STR_CONSTANT_PATH.map(str::to_string).to_vec()),
             args: crate::model::call_args(vec![arg]),
             result_ty: ValueType::Ref(None),
         }
@@ -190,14 +176,7 @@ mod tests {
         let mut graph = FunctionGraph::new("box_const_operand");
         let entry = graph.startblock;
         let call = |value: ConstValue| OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: BOX_STR_CONSTANT_PATH.map(str::to_string).to_vec(),
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+            target: CallTarget::function_path(BOX_STR_CONSTANT_PATH.map(str::to_string).to_vec()),
             args: vec![LinkArg::from(value)],
             result_ty: ValueType::Ref(None),
         };
@@ -284,14 +263,7 @@ mod tests {
         let mut graph = FunctionGraph::new("box_constant");
         let entry = graph.startblock;
         let original = OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: BOX_STR_CONSTANT_PATH.map(str::to_string).to_vec(),
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+            target: CallTarget::function_path(BOX_STR_CONSTANT_PATH.map(str::to_string).to_vec()),
             args: vec![LinkArg::from(crate::flowspace::model::ConstValue::None)],
             result_ty: ValueType::Ref(None),
         };
@@ -307,16 +279,7 @@ mod tests {
         let mut graph = FunctionGraph::new("box_dynamic");
         let entry = graph.startblock;
         let input = graph
-            .push_op_var(
-                entry,
-                OpKind::Input {
-                    name: "value".to_string(),
-                    ty: ValueType::Str,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(entry, OpKind::input("value", ValueType::Str), true)
             .expect("input must produce a value");
         let original = box_str_constant_call(input);
         graph.push_op_var(entry, original.clone(), true);
@@ -381,16 +344,7 @@ mod tests {
         let mut graph = FunctionGraph::new("lookup_unaryop_arms");
         let entry = graph.startblock;
         let cond = graph
-            .push_op_var(
-                entry,
-                OpKind::Input {
-                    name: "neg".to_string(),
-                    ty: ValueType::Bool,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(entry, OpKind::input("neg", ValueType::Bool), true)
             .expect("cond must produce a value");
         let neg_arm = graph.create_block();
         let pos_arm = graph.create_block();

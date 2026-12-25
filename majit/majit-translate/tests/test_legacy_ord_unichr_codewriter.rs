@@ -199,14 +199,7 @@ fn skip_arm_unichr_call_codewrites_without_int_unichr() {
         .push_op_var(
             start,
             OpKind::Call {
-                target: CallTarget::FunctionPath {
-                    segments: vec!["__majit_unichr".to_string()],
-                    resolved_path: None,
-                    fun_decl_id: None,
-                    generic_rust_args: Vec::new(),
-                    is_closure_body: false,
-                    specialization: GraphSpecialization::Regular,
-                },
+                target: CallTarget::function_path(["__majit_unichr"]),
                 args: call_args(vec![input]),
                 result_ty: ValueType::Int,
             },

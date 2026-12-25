@@ -776,12 +776,7 @@ fn fat_box_len_and_index_keep_the_field_read() {
     let code = graph
         .push_op_var(
             graph.startblock,
-            OpKind::Input {
-                name: "code".into(),
-                ty: ValueType::Ref(None),
-                class_root: None,
-                param: None,
-            },
+            OpKind::input("code", ValueType::Ref(None)),
             true,
         )
         .expect("code");
@@ -853,12 +848,7 @@ fn fat_box_len_and_index_keep_the_field_read() {
     let raw_base = raw_graph
         .push_op_var(
             raw_graph.startblock,
-            OpKind::Input {
-                name: "raw".into(),
-                ty: ValueType::Int,
-                class_root: None,
-                param: None,
-            },
+            OpKind::input("raw", ValueType::Int),
             true,
         )
         .expect("raw");

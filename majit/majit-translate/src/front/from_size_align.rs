@@ -1126,17 +1126,11 @@ mod tests {
     use crate::model::CallTarget;
 
     fn fsa_target() -> CallTarget {
-        CallTarget::FunctionPath {
-            segments: ["alloc", "layout", "Layout", "from_size_align"]
+        CallTarget::function_path(
+            ["alloc", "layout", "Layout", "from_size_align"]
                 .iter()
-                .map(|s| s.to_string())
-                .collect(),
-            resolved_path: None,
-            fun_decl_id: None,
-            generic_rust_args: Vec::new(),
-            specialization: crate::parse::GraphSpecialization::Regular,
-            is_closure_body: false,
-        }
+                .map(|s| s.to_string()),
+        )
     }
 
     fn ok_target() -> CallTarget {
@@ -1438,16 +1432,7 @@ mod tests {
         // A non-const align (a plain input-threaded value) has no ConstInt
         // producer, so the bound cannot be materialized — decline.
         let align = g
-            .push_op_var(
-                p,
-                OpKind::Input {
-                    name: "a".to_string(),
-                    ty: ValueType::Unsigned,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(p, OpKind::input("a", ValueType::Unsigned), true)
             .unwrap();
         let fsa = g
             .push_op_var(
@@ -1727,16 +1712,7 @@ mod tests {
         let p = g.startblock;
         let size = g.push_op_var(p, OpKind::ConstInt(64), true).unwrap();
         let align = g
-            .push_op_var(
-                p,
-                OpKind::Input {
-                    name: "a".to_string(),
-                    ty: ValueType::Unsigned,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(p, OpKind::input("a", ValueType::Unsigned), true)
             .unwrap();
         let fsa = g
             .push_op_var(
@@ -1781,17 +1757,11 @@ mod tests {
     }
 
     fn fsa_impl_target() -> CallTarget {
-        CallTarget::FunctionPath {
-            segments: ["alloc", "layout", "<Impl>", "from_size_align"]
+        CallTarget::function_path(
+            ["alloc", "layout", "<Impl>", "from_size_align"]
                 .iter()
-                .map(|s| s.to_string())
-                .collect(),
-            resolved_path: None,
-            fun_decl_id: None,
-            generic_rust_args: Vec::new(),
-            specialization: crate::parse::GraphSpecialization::Regular,
-            is_closure_body: false,
-        }
+                .map(|s| s.to_string()),
+        )
     }
 
     fn fsa_method_target() -> CallTarget {
@@ -1805,17 +1775,11 @@ mod tests {
     }
 
     fn ok_impl_target() -> CallTarget {
-        CallTarget::FunctionPath {
-            segments: ["core", "result", "<Impl>", "ok"]
+        CallTarget::function_path(
+            ["core", "result", "<Impl>", "ok"]
                 .iter()
-                .map(|s| s.to_string())
-                .collect(),
-            resolved_path: None,
-            fun_decl_id: None,
-            generic_rust_args: Vec::new(),
-            specialization: crate::parse::GraphSpecialization::Regular,
-            is_closure_body: false,
-        }
+                .map(|s| s.to_string()),
+        )
     }
 
     fn build_ok_site_with(fsa: CallTarget, ok: CallTarget) -> (FunctionGraph, Variable) {
@@ -1972,17 +1936,11 @@ mod tests {
     }
 
     fn size_target() -> CallTarget {
-        CallTarget::FunctionPath {
-            segments: ["alloc", "layout", "Layout", "size"]
+        CallTarget::function_path(
+            ["alloc", "layout", "Layout", "size"]
                 .iter()
-                .map(|s| s.to_string())
-                .collect(),
-            resolved_path: None,
-            fun_decl_id: None,
-            generic_rust_args: Vec::new(),
-            specialization: crate::parse::GraphSpecialization::Regular,
-            is_closure_body: false,
-        }
+                .map(|s| s.to_string()),
+        )
     }
 
     fn align_target() -> CallTarget {
@@ -2035,12 +1993,7 @@ mod tests {
 
     #[test]
     fn from_size_align_call_lowers_when_align_is_runtime() {
-        let (mut g, fsa) = build_call_site(OpKind::Input {
-            name: "a".to_string(),
-            ty: ValueType::Unsigned,
-            class_root: None,
-            param: None,
-        });
+        let (mut g, fsa) = build_call_site(OpKind::input("a", ValueType::Unsigned));
         let rewritten = rewire_from_size_align_call_sites(&mut g, &[call_site_for(&fsa)]);
         assert_eq!(
             rewritten, 1,

@@ -9730,12 +9730,7 @@ mod portal_driver_tests {
             graph
                 .push_op_var(
                     graph.startblock,
-                    OpKind::Input {
-                        name: "self".to_string(),
-                        ty: ValueType::Ref(None),
-                        class_root: None,
-                        param: None,
-                    },
+                    OpKind::input("self", ValueType::Ref(None)),
                     true,
                 )
                 .unwrap();
@@ -9795,12 +9790,7 @@ mod portal_driver_tests {
         let receiver = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "handler".to_string(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("handler", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
@@ -10703,12 +10693,7 @@ mod portal_driver_tests {
             .operations
             .push(SpaceOperation {
                 result: Some(acc.clone()),
-                kind: OpKind::Input {
-                    name: "acc".into(),
-                    ty: ValueType::Unsigned,
-                    class_root: None,
-                    param: None,
-                },
+                kind: OpKind::input("acc", ValueType::Unsigned),
             });
         graph
             .block_mut(graph.startblock)
@@ -10892,12 +10877,7 @@ mod portal_driver_tests {
         );
         override_graph.push_op_with_result_var(
             override_graph.startblock,
-            OpKind::Input {
-                name: "resume".into(),
-                ty: ValueType::Ref(None),
-                class_root: None,
-                param: None,
-            },
+            OpKind::input("resume", ValueType::Ref(None)),
             resume,
         );
         override_graph.set_return(override_graph.startblock, None);
@@ -11899,24 +11879,14 @@ mod portal_driver_tests {
             .operations
             .push(SpaceOperation {
                 result: Some(w_type.clone()),
-                kind: OpKind::Input {
-                    name: "w_type".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                kind: OpKind::input("w_type", ValueType::Ref(None)),
             });
         graph
             .block_mut(graph.startblock)
             .operations
             .push(SpaceOperation {
                 result: Some(obj.clone()),
-                kind: OpKind::Input {
-                    name: "obj".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                kind: OpKind::input("obj", ValueType::Ref(None)),
             });
         let len = graph.alloc_value_var_with_type(ConcreteType::Signed);
         graph

@@ -325,12 +325,7 @@ fn inline_vec_field_part_uses_ssi_local_as_field_read_base() {
     let base = graph
         .push_op_var(
             pred,
-            OpKind::Input {
-                name: "holder".into(),
-                ty: ValueType::Ref(Some("Holder".into())),
-                class_root: None,
-                param: None,
-            },
+            OpKind::input("holder", ValueType::Ref(Some("Holder".into()))),
             true,
         )
         .unwrap();
@@ -391,12 +386,10 @@ fn inline_vec_len_retargets_gc_option_field_through_phi_and_cast() {
     let holder = graph
         .push_op_var(
             pred,
-            OpKind::Input {
-                name: "arguments".into(),
-                ty: ValueType::Ref(Some("argument::Arguments".into())),
-                class_root: None,
-                param: None,
-            },
+            OpKind::input(
+                "arguments",
+                ValueType::Ref(Some("argument::Arguments".into())),
+            ),
             true,
         )
         .unwrap();
@@ -455,12 +448,7 @@ fn dyn_receiver_data_word_uses_ssi_local_as_field_read_base() {
     let base = graph
         .push_op_var(
             pred,
-            OpKind::Input {
-                name: "strategy".into(),
-                ty: ValueType::Ref(Some("Strategy".into())),
-                class_root: None,
-                param: None,
-            },
+            OpKind::input("strategy", ValueType::Ref(Some("Strategy".into()))),
             true,
         )
         .unwrap();
@@ -5796,19 +5784,7 @@ fn extract_fmt_chain_recovers_pieces_and_args_cross_block() {
     graph.block_mut(a).operations.push(SpaceOperation {
         result: Some(argument.clone()),
         kind: OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: vec![
-                    "fmt".to_string(),
-                    "rt".to_string(),
-                    "Argument".to_string(),
-                    "new_display".to_string(),
-                ],
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+            target: CallTarget::function_path(["fmt", "rt", "Argument", "new_display"]),
             args: crate::model::call_args(vec![arg_ref]),
             result_ty: ValueType::Ref(Some("Argument".to_string())),
         },
@@ -5869,18 +5845,7 @@ fn extract_fmt_chain_recovers_pieces_and_args_cross_block() {
     graph.block_mut(b).operations.push(SpaceOperation {
         result: Some(fmt_args.clone()),
         kind: OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: vec![
-                    "fmt".to_string(),
-                    "Arguments".to_string(),
-                    "new".to_string(),
-                ],
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+            target: CallTarget::function_path(["fmt", "Arguments", "new"]),
             args: crate::model::call_args(vec![pieces_arr.clone(), args_arr]),
             result_ty: ValueType::Ref(Some("Arguments".to_string())),
         },
@@ -5951,19 +5916,7 @@ fn extract_fmt_chain_sees_through_convertvar_on_tuple_and_args_array() {
     graph.block_mut(a).operations.push(SpaceOperation {
         result: Some(argument.clone()),
         kind: OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: vec![
-                    "fmt".to_string(),
-                    "rt".to_string(),
-                    "Argument".to_string(),
-                    "new_display".to_string(),
-                ],
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+            target: CallTarget::function_path(["fmt", "rt", "Argument", "new_display"]),
             args: crate::model::call_args(vec![arg_ref]),
             result_ty: ValueType::Ref(Some("Argument".to_string())),
         },
@@ -6026,18 +5979,7 @@ fn extract_fmt_chain_sees_through_convertvar_on_tuple_and_args_array() {
     graph.block_mut(b).operations.push(SpaceOperation {
         result: Some(fmt_args.clone()),
         kind: OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: vec![
-                    "fmt".to_string(),
-                    "Arguments".to_string(),
-                    "new".to_string(),
-                ],
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+            target: CallTarget::function_path(["fmt", "Arguments", "new"]),
             args: crate::model::call_args(vec![pieces_arr, args_arr]),
             result_ty: ValueType::Ref(Some("Arguments".to_string())),
         },
@@ -6212,17 +6154,11 @@ fn single_arg_display_fmt_fixture_spill(
     graph.block_mut(b0).operations.push(SpaceOperation {
         result: Some(new_display.clone()),
         kind: OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: ["fmt", "rt", "Argument", "new_display"]
+            target: CallTarget::function_path(
+                ["fmt", "rt", "Argument", "new_display"]
                     .iter()
-                    .map(|s| s.to_string())
-                    .collect(),
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+                    .map(|s| s.to_string()),
+            ),
             args: crate::model::call_args(vec![spilled.clone()]),
             result_ty: ValueType::Ref(None),
         },
@@ -6284,17 +6220,9 @@ fn single_arg_display_fmt_fixture_spill(
     graph.block_mut(bp).operations.push(SpaceOperation {
         result: Some(fmt_args.clone()),
         kind: OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: ["fmt", "Arguments", "new"]
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect(),
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+            target: CallTarget::function_path(
+                ["fmt", "Arguments", "new"].iter().map(|s| s.to_string()),
+            ),
             args: crate::model::call_args(vec![pieces_arr, args_arr]),
             result_ty: ValueType::Ref(None),
         },
@@ -6309,17 +6237,9 @@ fn single_arg_display_fmt_fixture_spill(
     graph.block_mut(bf).operations.push(SpaceOperation {
         result: Some(formatted.clone()),
         kind: OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: ["alloc", "fmt", "format"]
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect(),
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+            target: CallTarget::function_path(
+                ["alloc", "fmt", "format"].iter().map(|s| s.to_string()),
+            ),
             args: crate::model::call_args(vec![fmt_args_in.clone()]),
             result_ty: ValueType::Ref(None),
         },
@@ -6385,17 +6305,11 @@ fn collapse_fmt_chains_expands_single_arg_chain_to_str_concat() {
     graph.block_mut(b0).operations.push(SpaceOperation {
         result: Some(new_display.clone()),
         kind: OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: ["fmt", "rt", "Argument", "new_display"]
+            target: CallTarget::function_path(
+                ["fmt", "rt", "Argument", "new_display"]
                     .iter()
-                    .map(|s| s.to_string())
-                    .collect(),
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+                    .map(|s| s.to_string()),
+            ),
             args: crate::model::call_args(vec![arg_ref]),
             result_ty: ValueType::Ref(None),
         },
@@ -6453,17 +6367,9 @@ fn collapse_fmt_chains_expands_single_arg_chain_to_str_concat() {
     graph.block_mut(bp).operations.push(SpaceOperation {
         result: Some(fmt_args.clone()),
         kind: OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: ["fmt", "Arguments", "new"]
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect(),
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+            target: CallTarget::function_path(
+                ["fmt", "Arguments", "new"].iter().map(|s| s.to_string()),
+            ),
             args: crate::model::call_args(vec![pieces_arr, args_arr]),
             result_ty: ValueType::Ref(None),
         },
@@ -6478,17 +6384,9 @@ fn collapse_fmt_chains_expands_single_arg_chain_to_str_concat() {
     graph.block_mut(bf).operations.push(SpaceOperation {
         result: Some(formatted.clone()),
         kind: OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: ["alloc", "fmt", "format"]
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect(),
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+            target: CallTarget::function_path(
+                ["alloc", "fmt", "format"].iter().map(|s| s.to_string()),
+            ),
             args: crate::model::call_args(vec![fmt_args_in.clone()]),
             result_ty: ValueType::Ref(None),
         },
@@ -6577,12 +6475,7 @@ fn collapse_fmt_chains_expands_lower_hex_to_mod_pct_x() {
     let ctx = Variable::new();
     graph.block_mut(b0).operations.push(SpaceOperation {
         result: Some(ctx.clone()),
-        kind: OpKind::Input {
-            name: "n".into(),
-            ty: ValueType::Int,
-            class_root: None,
-            param: None,
-        },
+        kind: OpKind::input("n", ValueType::Int),
     });
     let tuple = Variable::new();
     graph.block_mut(b0).operations.push(SpaceOperation {
@@ -6616,17 +6509,11 @@ fn collapse_fmt_chains_expands_lower_hex_to_mod_pct_x() {
     graph.block_mut(b0).operations.push(SpaceOperation {
         result: Some(new_lower_hex.clone()),
         kind: OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: ["fmt", "rt", "Argument", "new_lower_hex"]
+            target: CallTarget::function_path(
+                ["fmt", "rt", "Argument", "new_lower_hex"]
                     .iter()
-                    .map(|s| s.to_string())
-                    .collect(),
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+                    .map(|s| s.to_string()),
+            ),
             args: crate::model::call_args(vec![arg_ref]),
             result_ty: ValueType::Ref(None),
         },
@@ -6683,17 +6570,9 @@ fn collapse_fmt_chains_expands_lower_hex_to_mod_pct_x() {
     graph.block_mut(bp).operations.push(SpaceOperation {
         result: Some(fmt_args.clone()),
         kind: OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: ["fmt", "Arguments", "new"]
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect(),
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+            target: CallTarget::function_path(
+                ["fmt", "Arguments", "new"].iter().map(|s| s.to_string()),
+            ),
             args: crate::model::call_args(vec![pieces_arr, args_arr]),
             result_ty: ValueType::Ref(None),
         },
@@ -6707,17 +6586,9 @@ fn collapse_fmt_chains_expands_lower_hex_to_mod_pct_x() {
     graph.block_mut(bf).operations.push(SpaceOperation {
         result: Some(formatted.clone()),
         kind: OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: ["alloc", "fmt", "format"]
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect(),
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+            target: CallTarget::function_path(
+                ["alloc", "fmt", "format"].iter().map(|s| s.to_string()),
+            ),
             args: crate::model::call_args(vec![fmt_args_in.clone()]),
             result_ty: ValueType::Ref(None),
         },
@@ -7126,12 +6997,7 @@ fn single_arg_lower_hex_fmt_graph(
     let ctx = Variable::new();
     graph.block_mut(b0).operations.push(SpaceOperation {
         result: Some(ctx.clone()),
-        kind: OpKind::Input {
-            name: "n".into(),
-            ty: value_ty.clone(),
-            class_root: None,
-            param: None,
-        },
+        kind: OpKind::input("n", value_ty.clone()),
     });
     let tuple = Variable::new();
     graph.block_mut(b0).operations.push(SpaceOperation {
@@ -7170,17 +7036,11 @@ fn single_arg_lower_hex_fmt_graph(
     graph.block_mut(b0).operations.push(SpaceOperation {
         result: Some(new_lower_hex.clone()),
         kind: OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: ["fmt", "rt", "Argument", "new_lower_hex"]
+            target: CallTarget::function_path(
+                ["fmt", "rt", "Argument", "new_lower_hex"]
                     .iter()
-                    .map(|s| s.to_string())
-                    .collect(),
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+                    .map(|s| s.to_string()),
+            ),
             args: crate::model::call_args(vec![new_arg.clone()]),
             result_ty: ValueType::Ref(None),
         },
@@ -7243,17 +7103,9 @@ fn single_arg_lower_hex_fmt_graph(
     graph.block_mut(bp).operations.push(SpaceOperation {
         result: Some(fmt_args.clone()),
         kind: OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: ["fmt", "Arguments", "new"]
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect(),
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+            target: CallTarget::function_path(
+                ["fmt", "Arguments", "new"].iter().map(|s| s.to_string()),
+            ),
             args: crate::model::call_args(vec![pieces_arr, args_arr]),
             result_ty: ValueType::Ref(None),
         },
@@ -7267,17 +7119,9 @@ fn single_arg_lower_hex_fmt_graph(
     graph.block_mut(bf).operations.push(SpaceOperation {
         result: Some(formatted.clone()),
         kind: OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: ["alloc", "fmt", "format"]
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect(),
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+            target: CallTarget::function_path(
+                ["alloc", "fmt", "format"].iter().map(|s| s.to_string()),
+            ),
             args: crate::model::call_args(vec![fmt_args_in.clone()]),
             result_ty: ValueType::Ref(None),
         },
@@ -7377,12 +7221,7 @@ fn peel_call_scoped_fmt_arg_spill_sees_function_scope_cell() {
     let ctx = crate::flowspace::model::Variable::new();
     graph.block_mut(b0).operations.push(SpaceOperation {
         result: Some(ctx.clone()),
-        kind: OpKind::Input {
-            name: "n".to_string(),
-            ty: ValueType::Int,
-            class_root: None,
-            param: None,
-        },
+        kind: OpKind::input("n", ValueType::Int),
     });
     graph.block_mut(b0).operations.push(SpaceOperation {
         result: None,
@@ -7408,17 +7247,11 @@ fn peel_call_scoped_fmt_arg_spill_sees_function_scope_cell() {
     graph.block_mut(b0).operations.push(SpaceOperation {
         result: Some(new_display.clone()),
         kind: OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: ["fmt", "rt", "Argument", "new_display"]
+            target: CallTarget::function_path(
+                ["fmt", "rt", "Argument", "new_display"]
                     .iter()
-                    .map(|s| s.to_string())
-                    .collect(),
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+                    .map(|s| s.to_string()),
+            ),
             args: crate::model::call_args(vec![spilled.clone()]),
             result_ty: ValueType::Ref(None),
         },
@@ -7473,12 +7306,7 @@ fn peel_call_scoped_fmt_arg_spill_sees_join_phi_cell() {
     let ctx = crate::flowspace::model::Variable::new();
     graph.block_mut(alloc_bb).operations.push(SpaceOperation {
         result: Some(ctx.clone()),
-        kind: OpKind::Input {
-            name: "n".to_string(),
-            ty: ValueType::Int,
-            class_root: None,
-            param: None,
-        },
+        kind: OpKind::input("n", ValueType::Int),
     });
     graph.block_mut(alloc_bb).operations.push(SpaceOperation {
         result: None,
@@ -7525,17 +7353,11 @@ fn peel_call_scoped_fmt_arg_spill_sees_join_phi_cell() {
     graph.block_mut(join_bb).operations.push(SpaceOperation {
         result: None,
         kind: OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: ["fmt", "rt", "Argument", "new_display"]
+            target: CallTarget::function_path(
+                ["fmt", "rt", "Argument", "new_display"]
                     .iter()
-                    .map(|s| s.to_string())
-                    .collect(),
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+                    .map(|s| s.to_string()),
+            ),
             args: crate::model::call_args(vec![join_h.clone()]),
             result_ty: ValueType::Ref(None),
         },
@@ -7581,12 +7403,7 @@ fn peel_call_scoped_fmt_arg_spill_sees_loop_carried_cell() {
     let ctx = crate::flowspace::model::Variable::new();
     graph.block_mut(alloc_bb).operations.push(SpaceOperation {
         result: Some(ctx.clone()),
-        kind: OpKind::Input {
-            name: "n".to_string(),
-            ty: ValueType::Int,
-            class_root: None,
-            param: None,
-        },
+        kind: OpKind::input("n", ValueType::Int),
     });
     graph.block_mut(alloc_bb).operations.push(SpaceOperation {
         result: None,
@@ -7633,17 +7450,11 @@ fn peel_call_scoped_fmt_arg_spill_sees_loop_carried_cell() {
     graph.block_mut(header_bb).operations.push(SpaceOperation {
         result: None,
         kind: OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: ["fmt", "rt", "Argument", "new_display"]
+            target: CallTarget::function_path(
+                ["fmt", "rt", "Argument", "new_display"]
                     .iter()
-                    .map(|s| s.to_string())
-                    .collect(),
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+                    .map(|s| s.to_string()),
+            ),
             args: crate::model::call_args(vec![carried.clone()]),
             result_ty: ValueType::Ref(None),
         },
@@ -7737,12 +7548,7 @@ fn collapse_fmt_chains_masks_signed_i8_hex_to_width() {
     let ctx = Variable::new();
     graph.block_mut(b0).operations.push(SpaceOperation {
         result: Some(ctx.clone()),
-        kind: OpKind::Input {
-            name: "n".into(),
-            ty: ValueType::Int,
-            class_root: None,
-            param: None,
-        },
+        kind: OpKind::input("n", ValueType::Int),
     });
     let tuple = Variable::new();
     graph.block_mut(b0).operations.push(SpaceOperation {
@@ -7776,17 +7582,11 @@ fn collapse_fmt_chains_masks_signed_i8_hex_to_width() {
     graph.block_mut(b0).operations.push(SpaceOperation {
         result: Some(new_lower_hex.clone()),
         kind: OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: ["fmt", "rt", "Argument", "new_lower_hex"]
+            target: CallTarget::function_path(
+                ["fmt", "rt", "Argument", "new_lower_hex"]
                     .iter()
-                    .map(|s| s.to_string())
-                    .collect(),
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+                    .map(|s| s.to_string()),
+            ),
             args: crate::model::call_args(vec![arg_ref]),
             result_ty: ValueType::Ref(None),
         },
@@ -7843,17 +7643,9 @@ fn collapse_fmt_chains_masks_signed_i8_hex_to_width() {
     graph.block_mut(bp).operations.push(SpaceOperation {
         result: Some(fmt_args.clone()),
         kind: OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: ["fmt", "Arguments", "new"]
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect(),
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+            target: CallTarget::function_path(
+                ["fmt", "Arguments", "new"].iter().map(|s| s.to_string()),
+            ),
             args: crate::model::call_args(vec![pieces_arr, args_arr]),
             result_ty: ValueType::Ref(None),
         },
@@ -7867,17 +7659,9 @@ fn collapse_fmt_chains_masks_signed_i8_hex_to_width() {
     graph.block_mut(bf).operations.push(SpaceOperation {
         result: Some(formatted.clone()),
         kind: OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: ["alloc", "fmt", "format"]
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect(),
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+            target: CallTarget::function_path(
+                ["alloc", "fmt", "format"].iter().map(|s| s.to_string()),
+            ),
             args: crate::model::call_args(vec![fmt_args_in.clone()]),
             result_ty: ValueType::Ref(None),
         },
@@ -7992,17 +7776,11 @@ fn collapse_fmt_chains_takes_tuple_ctor_type_as_integer_proof() {
     graph.block_mut(b0).operations.push(SpaceOperation {
         result: Some(new_lower_hex.clone()),
         kind: OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: ["fmt", "rt", "Argument", "new_lower_hex"]
+            target: CallTarget::function_path(
+                ["fmt", "rt", "Argument", "new_lower_hex"]
                     .iter()
-                    .map(|s| s.to_string())
-                    .collect(),
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+                    .map(|s| s.to_string()),
+            ),
             args: crate::model::call_args(vec![arg_ref]),
             result_ty: ValueType::Ref(None),
         },
@@ -8059,17 +7837,9 @@ fn collapse_fmt_chains_takes_tuple_ctor_type_as_integer_proof() {
     graph.block_mut(bp).operations.push(SpaceOperation {
         result: Some(fmt_args.clone()),
         kind: OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: ["fmt", "Arguments", "new"]
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect(),
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+            target: CallTarget::function_path(
+                ["fmt", "Arguments", "new"].iter().map(|s| s.to_string()),
+            ),
             args: crate::model::call_args(vec![pieces_arr, args_arr]),
             result_ty: ValueType::Ref(None),
         },
@@ -8083,17 +7853,9 @@ fn collapse_fmt_chains_takes_tuple_ctor_type_as_integer_proof() {
     graph.block_mut(bf).operations.push(SpaceOperation {
         result: Some(formatted.clone()),
         kind: OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: ["alloc", "fmt", "format"]
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect(),
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+            target: CallTarget::function_path(
+                ["alloc", "fmt", "format"].iter().map(|s| s.to_string()),
+            ),
             args: crate::model::call_args(vec![fmt_args_in.clone()]),
             result_ty: ValueType::Ref(None),
         },
@@ -8391,12 +8153,7 @@ fn collapse_fmt_chains_quotes_debug_of_str() {
     graph.block_mut(b0).inputargs = vec![ctx.clone()];
     graph.block_mut(b0).operations.push(SpaceOperation {
         result: Some(ctx.clone()),
-        kind: OpKind::Input {
-            name: "ctx".into(),
-            ty: ValueType::Str,
-            class_root: None,
-            param: None,
-        },
+        kind: OpKind::input("ctx", ValueType::Str),
     });
     let tuple = Variable::new();
     graph.block_mut(b0).operations.push(SpaceOperation {
@@ -8430,17 +8187,11 @@ fn collapse_fmt_chains_quotes_debug_of_str() {
     graph.block_mut(b0).operations.push(SpaceOperation {
         result: Some(new_debug.clone()),
         kind: OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: ["fmt", "rt", "Argument", "new_debug"]
+            target: CallTarget::function_path(
+                ["fmt", "rt", "Argument", "new_debug"]
                     .iter()
-                    .map(|s| s.to_string())
-                    .collect(),
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+                    .map(|s| s.to_string()),
+            ),
             args: crate::model::call_args(vec![arg_ref]),
             result_ty: ValueType::Ref(None),
         },
@@ -8497,17 +8248,9 @@ fn collapse_fmt_chains_quotes_debug_of_str() {
     graph.block_mut(bp).operations.push(SpaceOperation {
         result: Some(fmt_args.clone()),
         kind: OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: ["fmt", "Arguments", "new"]
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect(),
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+            target: CallTarget::function_path(
+                ["fmt", "Arguments", "new"].iter().map(|s| s.to_string()),
+            ),
             args: crate::model::call_args(vec![pieces_arr, args_arr]),
             result_ty: ValueType::Ref(None),
         },
@@ -8521,17 +8264,9 @@ fn collapse_fmt_chains_quotes_debug_of_str() {
     graph.block_mut(bf).operations.push(SpaceOperation {
         result: Some(formatted.clone()),
         kind: OpKind::Call {
-            target: CallTarget::FunctionPath {
-                segments: ["alloc", "fmt", "format"]
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect(),
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+            target: CallTarget::function_path(
+                ["alloc", "fmt", "format"].iter().map(|s| s.to_string()),
+            ),
             args: crate::model::call_args(vec![fmt_args_in.clone()]),
             result_ty: ValueType::Ref(None),
         },
@@ -8640,14 +8375,7 @@ fn collapse_fmt_chains_multi_expands_two_arg_chain() {
     let bf = graph.create_block();
     let bret = graph.create_block();
 
-    let fpath = |segs: &[&str]| CallTarget::FunctionPath {
-        segments: segs.iter().map(|s| s.to_string()).collect(),
-        resolved_path: None,
-        fun_decl_id: None,
-        generic_rust_args: Vec::new(),
-        specialization: crate::parse::GraphSpecialization::Regular,
-        is_closure_body: false,
-    };
+    let fpath = |segs: &[&str]| CallTarget::function_path(segs.iter().map(|s| s.to_string()));
 
     // ── B0: Tuple{x, y} + FieldRead __pos_0 + new_display(&x) ──
     let x = Variable::new();
@@ -8924,14 +8652,7 @@ fn collapse_fmt_chains_multi_eliminates_cross_block_local_tuple() {
     // only through b0), mirroring the real `index_type_error` CFG.
     graph.startblock = b0;
 
-    let fpath = |segs: &[&str]| CallTarget::FunctionPath {
-        segments: segs.iter().map(|s| s.to_string()).collect(),
-        resolved_path: None,
-        fun_decl_id: None,
-        generic_rust_args: Vec::new(),
-        specialization: crate::parse::GraphSpecialization::Regular,
-        is_closure_body: false,
-    };
+    let fpath = |segs: &[&str]| CallTarget::function_path(segs.iter().map(|s| s.to_string()));
 
     // ── B0: Tuple{x, y} + both FieldWrites + FieldRead __pos_0 + new_display ──
     let x = Variable::new();
@@ -12293,12 +12014,7 @@ fn vec_index_retargets_each_receiver_shape() {
         graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: name.into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input(name, ValueType::Ref(None)),
                 true,
             )
             .expect("input")
@@ -12405,12 +12121,7 @@ fn vec_set_len_write_keeps_the_struct_owner() {
     let frame = inline
         .push_op_var(
             inline.startblock,
-            OpKind::Input {
-                name: "frame".into(),
-                ty: ValueType::Ref(None),
-                class_root: None,
-                param: None,
-            },
+            OpKind::input("frame", ValueType::Ref(None)),
             true,
         )
         .expect("frame");
@@ -12443,12 +12154,7 @@ fn vec_set_len_write_keeps_the_struct_owner() {
     let arg = local
         .push_op_var(
             local.startblock,
-            OpKind::Input {
-                name: "v".into(),
-                ty: ValueType::Ref(None),
-                class_root: None,
-                param: None,
-            },
+            OpKind::input("v", ValueType::Ref(None)),
             true,
         )
         .expect("v");
@@ -12469,12 +12175,7 @@ fn shared_inline_vec_len_and_index_keep_the_field_read() {
     let frame = graph
         .push_op_var(
             graph.startblock,
-            OpKind::Input {
-                name: "frame".into(),
-                ty: ValueType::Ref(None),
-                class_root: None,
-                param: None,
-            },
+            OpKind::input("frame", ValueType::Ref(None)),
             true,
         )
         .expect("frame");
@@ -18193,12 +17894,7 @@ fn melt_abort_fixture_input(
     let var = graph
         .push_op_var(
             block,
-            OpKind::Input {
-                name: name.into(),
-                ty: ValueType::Ref(Some("Obj".into())),
-                class_root: None,
-                param: None,
-            },
+            OpKind::input(name, ValueType::Ref(Some("Obj".into()))),
             true,
         )
         .unwrap();

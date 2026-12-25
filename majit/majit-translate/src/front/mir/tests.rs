@@ -27839,24 +27839,14 @@ fn opaque_generic_core_ptr_eq_keeps_template_segments_and_rewrites_to_ptr_eq() {
     let lhs = rewrite_graph
         .push_op_var(
             rewrite_graph.startblock,
-            OpKind::Input {
-                name: "haystack".into(),
-                ty: ValueType::Str,
-                class_root: None,
-                param: None,
-            },
+            OpKind::input("haystack", ValueType::Str),
             true,
         )
         .unwrap();
     let rhs = rewrite_graph
         .push_op_var(
             rewrite_graph.startblock,
-            OpKind::Input {
-                name: "needle".into(),
-                ty: ValueType::Str,
-                class_root: None,
-                param: None,
-            },
+            OpKind::input("needle", ValueType::Str),
             true,
         )
         .unwrap();
@@ -35241,14 +35231,7 @@ fn install_field_interior_argument(
     let sig = lowering.gc_mut_ref_signature(&call.func, &[None]);
     assert!(sig.is_some(), "the callee takes a GC `&mut`");
     let mut op_kind = OpKind::Call {
-        target: CallTarget::FunctionPath {
-            segments: vec!["fixture".to_string(), "consume".to_string()],
-            resolved_path: None,
-            fun_decl_id: None,
-            generic_rust_args: Vec::new(),
-            specialization: crate::parse::GraphSpecialization::Regular,
-            is_closure_body: false,
-        },
+        target: CallTarget::function_path(["fixture", "consume"]),
         args: vec![LinkArg::Value(parent.clone())],
         result_ty: ValueType::Void,
     };
@@ -57644,16 +57627,7 @@ fn invert_of_int_as_branch_keeps_op_and_exit_order() {
     let mut g = FunctionGraph::new("invert_int_branch");
     let n = g.startblock;
     let x = g
-        .push_op_var(
-            n,
-            OpKind::Input {
-                name: "x".into(),
-                ty: ValueType::Int,
-                class_root: None,
-                param: None,
-            },
-            true,
-        )
+        .push_op_var(n, OpKind::input("x", ValueType::Int), true)
         .unwrap();
     let inv = g
         .push_op_var(
@@ -57725,16 +57699,7 @@ fn eq_int_const_bool_false_as_branch_is_not_peeled() {
     let mut g = FunctionGraph::new("eq_int_false_branch");
     let n = g.startblock;
     let x = g
-        .push_op_var(
-            n,
-            OpKind::Input {
-                name: "x".into(),
-                ty: ValueType::Int,
-                class_root: None,
-                param: None,
-            },
-            true,
-        )
+        .push_op_var(n, OpKind::input("x", ValueType::Int), true)
         .unwrap();
     let false_var = g.push_op_var(n, OpKind::ConstBool(false), true).unwrap();
     let eq = g
@@ -70727,16 +70692,7 @@ fn push_fat_data_read(
     let bb = lowering.graph.startblock;
     let base = lowering
         .graph
-        .push_op_var(
-            bb,
-            OpKind::Input {
-                name: "base".into(),
-                ty: ValueType::Ref(None),
-                class_root: None,
-                param: None,
-            },
-            true,
-        )
+        .push_op_var(bb, OpKind::input("base", ValueType::Ref(None)), true)
         .expect("base");
     let data = lowering.graph.alloc_value_var_with_type(bank);
     lowering.graph.push_op_with_result_var(
@@ -76407,14 +76363,7 @@ pub(in crate::front::mir) fn push_fn_const(
         .push_op_var(
             block,
             OpKind::Call {
-                target: CallTarget::FunctionPath {
-                    segments,
-                    resolved_path: None,
-                    fun_decl_id: None,
-                    generic_rust_args: Vec::new(),
-                    specialization: crate::parse::GraphSpecialization::Regular,
-                    is_closure_body: false,
-                },
+                target: CallTarget::function_path(segments),
                 args: crate::model::call_args(vec![]),
                 result_ty: ValueType::Int,
             },

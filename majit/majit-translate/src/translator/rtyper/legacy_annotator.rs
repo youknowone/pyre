@@ -4528,12 +4528,7 @@ mod tests {
         let cond = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "switch".into(),
-                    ty: ValueType::Bool,
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("switch", ValueType::Bool),
                 true,
             )
             .unwrap();
@@ -5372,16 +5367,7 @@ mod tests {
             .unwrap();
         let type_result = crate::front::exc_from_raise::push_type_of(&mut graph, pred_type, inst);
         let src_inst = graph
-            .push_op_var(
-                pred_inst,
-                OpKind::Input {
-                    name: "obj".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(pred_inst, OpKind::input("obj", ValueType::Ref(None)), true)
             .unwrap();
         if type_pred_is_true {
             branch_start_to_preds(&mut graph, pred_type, pred_inst);
@@ -6551,16 +6537,7 @@ mod tests {
         let entry = graph.startblock;
         let none = graph.push_const_none(entry);
         let void_var = graph
-            .push_op_var(
-                entry,
-                OpKind::Input {
-                    name: "v".into(),
-                    ty: ValueType::Void,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(entry, OpKind::input("v", ValueType::Void), true)
             .unwrap();
         let is_none = graph
             .push_op_var(
@@ -7599,16 +7576,7 @@ mod tests {
             .push_op_var(pred_const, OpKind::ConstInt(2), true)
             .unwrap();
         let unsigned_var = graph
-            .push_op_var(
-                pred_unsigned,
-                OpKind::Input {
-                    name: "n".into(),
-                    ty: ValueType::Unsigned,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(pred_unsigned, OpKind::input("n", ValueType::Unsigned), true)
             .unwrap();
         branch_start_to_preds(&mut graph, pred_const, pred_unsigned);
         graph.set_goto(pred_const, join, vec![const_var]);
@@ -7633,16 +7601,7 @@ mod tests {
         let (join, phi_args) = graph.create_block_with_arg_vars(1);
         let phi = phi_args[0].clone();
         let base = graph
-            .push_op_var(
-                pred_len,
-                OpKind::Input {
-                    name: "arr".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(pred_len, OpKind::input("arr", ValueType::Ref(None)), true)
             .unwrap();
         let len_var = graph
             .push_op_var(
@@ -7658,16 +7617,7 @@ mod tests {
             )
             .unwrap();
         let unsigned_var = graph
-            .push_op_var(
-                pred_unsigned,
-                OpKind::Input {
-                    name: "n".into(),
-                    ty: ValueType::Unsigned,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(pred_unsigned, OpKind::input("n", ValueType::Unsigned), true)
             .unwrap();
         branch_start_to_preds(&mut graph, pred_len, pred_unsigned);
         graph.set_goto(pred_len, join, vec![len_var]);
@@ -7707,16 +7657,7 @@ mod tests {
             )
             .unwrap();
         let unsigned_var = graph
-            .push_op_var(
-                pred_unsigned,
-                OpKind::Input {
-                    name: "n".into(),
-                    ty: ValueType::Unsigned,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(pred_unsigned, OpKind::input("n", ValueType::Unsigned), true)
             .unwrap();
         branch_start_to_preds(&mut graph, pred_len, pred_unsigned);
         graph.set_goto(pred_len, join, vec![same_var]);
@@ -7753,16 +7694,7 @@ mod tests {
             )
             .unwrap();
         let unsigned_var = graph
-            .push_op_var(
-                pred_unsigned,
-                OpKind::Input {
-                    name: "n".into(),
-                    ty: ValueType::Unsigned,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(pred_unsigned, OpKind::input("n", ValueType::Unsigned), true)
             .unwrap();
         branch_start_to_preds(&mut graph, pred_get, pred_unsigned);
         graph.set_goto(pred_get, join, vec![get_var]);
@@ -7816,16 +7748,7 @@ mod tests {
         let (join, phi_args) = graph.create_block_with_arg_vars(1);
         let phi = phi_args[0].clone();
         let unsigned_var = graph
-            .push_op_var(
-                pred_unsigned,
-                OpKind::Input {
-                    name: "n".into(),
-                    ty: ValueType::Unsigned,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(pred_unsigned, OpKind::input("n", ValueType::Unsigned), true)
             .unwrap();
         branch_start_to_preds(&mut graph, pred_unsigned, pred_const);
         graph.set_goto(pred_unsigned, join, vec![unsigned_var]);
@@ -7954,16 +7877,7 @@ mod tests {
             )
             .unwrap();
         let str_var = graph
-            .push_op_var(
-                pred_str,
-                OpKind::Input {
-                    name: "op".into(),
-                    ty: ValueType::Str,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(pred_str, OpKind::input("op", ValueType::Str), true)
             .unwrap();
         branch_start_to_preds(&mut graph, pred_const, pred_str);
         graph.set_goto(pred_const, join, vec![const_var]);
@@ -7993,16 +7907,7 @@ mod tests {
         let (join, phi_args) = graph.create_block_with_arg_vars(1);
         let phi = phi_args[0].clone();
         let str_var = graph
-            .push_op_var(
-                pred_str,
-                OpKind::Input {
-                    name: "op".into(),
-                    ty: ValueType::Str,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(pred_str, OpKind::input("op", ValueType::Str), true)
             .unwrap();
         branch_start_to_preds(&mut graph, pred_str, pred_const);
         graph.set_goto(pred_str, join, vec![str_var]);
@@ -8166,12 +8071,7 @@ mod tests {
         let base = graph
             .push_op_var(
                 pred_len,
-                OpKind::Input {
-                    name: "window".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("window", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
@@ -8189,16 +8089,7 @@ mod tests {
             )
             .unwrap();
         let unsigned_var = graph
-            .push_op_var(
-                pred_unsigned,
-                OpKind::Input {
-                    name: "n".into(),
-                    ty: ValueType::Unsigned,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(pred_unsigned, OpKind::input("n", ValueType::Unsigned), true)
             .unwrap();
         branch_start_to_preds(&mut graph, pred_len, pred_unsigned);
         graph.set_goto(pred_len, join, vec![len_var]);
@@ -8224,16 +8115,7 @@ mod tests {
         let (join, phi_args) = graph.create_block_with_arg_vars(1);
         let phi = phi_args[0].clone();
         let base = graph
-            .push_op_var(
-                pred_size,
-                OpKind::Input {
-                    name: "sub".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(pred_size, OpKind::input("sub", ValueType::Ref(None)), true)
             .unwrap();
         let size_var = graph
             .push_op_var(
@@ -8248,16 +8130,7 @@ mod tests {
             )
             .unwrap();
         let unsigned_var = graph
-            .push_op_var(
-                pred_unsigned,
-                OpKind::Input {
-                    name: "n".into(),
-                    ty: ValueType::Unsigned,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(pred_unsigned, OpKind::input("n", ValueType::Unsigned), true)
             .unwrap();
         branch_start_to_preds(&mut graph, pred_size, pred_unsigned);
         graph.set_goto(pred_size, join, vec![size_var]);
@@ -8279,16 +8152,7 @@ mod tests {
         let mut graph = FunctionGraph::new("fatmeta_signed");
         let entry = graph.startblock;
         let base = graph
-            .push_op_var(
-                entry,
-                OpKind::Input {
-                    name: "slot".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(entry, OpKind::input("slot", ValueType::Ref(None)), true)
             .unwrap();
         let meta_var = graph
             .push_op_var(
@@ -8325,16 +8189,7 @@ mod tests {
         let (join, phi_args) = graph.create_block_with_arg_vars(1);
         let phi = phi_args[0].clone();
         let base = graph
-            .push_op_var(
-                pred_meta,
-                OpKind::Input {
-                    name: "slot".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(pred_meta, OpKind::input("slot", ValueType::Ref(None)), true)
             .unwrap();
         let meta_var = graph
             .push_op_var(
@@ -8349,16 +8204,7 @@ mod tests {
             )
             .unwrap();
         let unsigned_var = graph
-            .push_op_var(
-                pred_unsigned,
-                OpKind::Input {
-                    name: "n".into(),
-                    ty: ValueType::Unsigned,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(pred_unsigned, OpKind::input("n", ValueType::Unsigned), true)
             .unwrap();
         branch_start_to_preds(&mut graph, pred_meta, pred_unsigned);
         graph.set_goto(pred_meta, join, vec![meta_var]);
@@ -8384,12 +8230,7 @@ mod tests {
         let base = graph
             .push_op_var(
                 pred_add,
-                OpKind::Input {
-                    name: "window".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("window", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
@@ -8422,16 +8263,7 @@ mod tests {
             )
             .unwrap();
         let unsigned_var = graph
-            .push_op_var(
-                pred_unsigned,
-                OpKind::Input {
-                    name: "n".into(),
-                    ty: ValueType::Unsigned,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(pred_unsigned, OpKind::input("n", ValueType::Unsigned), true)
             .unwrap();
         branch_start_to_preds(&mut graph, pred_add, pred_unsigned);
         graph.set_goto(pred_add, join, vec![add_var]);
@@ -8459,12 +8291,7 @@ mod tests {
         let base = graph
             .push_op_var(
                 pred_sub,
-                OpKind::Input {
-                    name: "window".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("window", ValueType::Ref(None)),
                 true,
             )
             .unwrap();
@@ -8497,16 +8324,7 @@ mod tests {
             )
             .unwrap();
         let unsigned_var = graph
-            .push_op_var(
-                pred_unsigned,
-                OpKind::Input {
-                    name: "n".into(),
-                    ty: ValueType::Unsigned,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(pred_unsigned, OpKind::input("n", ValueType::Unsigned), true)
             .unwrap();
         branch_start_to_preds(&mut graph, pred_sub, pred_unsigned);
         graph.set_goto(pred_sub, join, vec![sub_var]);
@@ -8763,16 +8581,7 @@ mod tests {
         let (join, phi_args) = graph.create_block_with_arg_vars(1);
         let phi = phi_args[0].clone();
         let unsigned_src = graph
-            .push_op_var(
-                pred_cast,
-                OpKind::Input {
-                    name: "u".into(),
-                    ty: ValueType::Unsigned,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(pred_cast, OpKind::input("u", ValueType::Unsigned), true)
             .unwrap();
         let same_var = graph
             .push_op_var(
@@ -8786,16 +8595,7 @@ mod tests {
             )
             .unwrap();
         let unsigned_var = graph
-            .push_op_var(
-                pred_unsigned,
-                OpKind::Input {
-                    name: "n".into(),
-                    ty: ValueType::Unsigned,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(pred_unsigned, OpKind::input("n", ValueType::Unsigned), true)
             .unwrap();
         branch_start_to_preds(&mut graph, pred_cast, pred_unsigned);
         graph.set_goto(pred_cast, join, vec![same_var]);
@@ -8819,16 +8619,7 @@ mod tests {
         field: &str,
     ) -> Variable {
         let base = graph
-            .push_op_var(
-                block,
-                OpKind::Input {
-                    name: "obj".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(block, OpKind::input("obj", ValueType::Ref(None)), true)
             .unwrap();
         let ptr = graph
             .push_op_var(

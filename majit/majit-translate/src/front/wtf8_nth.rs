@@ -446,28 +446,10 @@ mod tests {
         let start = graph.startblock;
         let s = graph.alloc_value_var();
         graph.push_inputarg_var(start, s.clone());
-        graph.push_op_with_result_var(
-            start,
-            OpKind::Input {
-                name: "s".to_string(),
-                ty: ValueType::Str,
-                class_root: None,
-                param: None,
-            },
-            s.clone(),
-        );
+        graph.push_op_with_result_var(start, OpKind::input("s", ValueType::Str), s.clone());
         let n = graph.alloc_value_var();
         graph.push_inputarg_var(start, n.clone());
-        graph.push_op_with_result_var(
-            start,
-            OpKind::Input {
-                name: "n".to_string(),
-                ty: ValueType::Unsigned,
-                class_root: None,
-                param: None,
-            },
-            n.clone(),
-        );
+        graph.push_op_with_result_var(start, OpKind::input("n", ValueType::Unsigned), n.clone());
         let result = push_call(
             &mut graph,
             start,
@@ -546,16 +528,7 @@ mod tests {
         let start = graph.startblock;
         let n = graph.alloc_value_var();
         graph.push_inputarg_var(start, n.clone());
-        graph.push_op_with_result_var(
-            start,
-            OpKind::Input {
-                name: "n".to_string(),
-                ty: ValueType::Unsigned,
-                class_root: None,
-                param: None,
-            },
-            n.clone(),
-        );
+        graph.push_op_with_result_var(start, OpKind::input("n", ValueType::Unsigned), n.clone());
         let i = push_const_int(&mut graph, start, 0);
         let still = push_binop(&mut graph, start, "lt", i, n);
         graph.set_return(start, Some(still));

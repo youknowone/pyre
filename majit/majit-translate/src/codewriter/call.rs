@@ -32572,12 +32572,7 @@ mod tests {
             .operations
             .push(SpaceOperation {
                 result: Some(ip),
-                kind: OpKind::Input {
-                    name: "arg".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                kind: OpKind::input("arg", ValueType::Ref(None)),
             });
         cc.register_function_graph(inner_path.clone(), inner);
         cc.register_function_graph(
@@ -37330,12 +37325,7 @@ mod tests {
         graph.push_inputarg_var(entry, flag.clone());
         graph.push_op_with_result_var(
             entry,
-            OpKind::Input {
-                name: "is_being_profiled".into(),
-                ty: ValueType::Int,
-                class_root: None,
-                param: None,
-            },
+            OpKind::input("is_being_profiled", ValueType::Int),
             flag.clone(),
         );
         crate::model::FunctionGraph::set_concretetype_of_inline(
@@ -37389,12 +37379,7 @@ mod tests {
         graph.push_inputarg_var(entry, flag.clone());
         graph.push_op_with_result_var(
             entry,
-            OpKind::Input {
-                name: "is_being_profiled".into(),
-                ty: ValueType::Int,
-                class_root: None,
-                param: None,
-            },
+            OpKind::input("is_being_profiled", ValueType::Int),
             flag.clone(),
         );
         let types = graph_non_void_arg_types(&graph, &HashSet::new());
@@ -37445,16 +37430,7 @@ mod tests {
         let mut graph = FunctionGraph::new("takes_int");
         let arg = graph.alloc_value_var();
         graph.push_inputarg_var(graph.startblock, arg.clone());
-        graph.push_op_with_result_var(
-            graph.startblock,
-            OpKind::Input {
-                name: "n".to_string(),
-                ty: ValueType::Int,
-                class_root: None,
-                param: None,
-            },
-            arg,
-        );
+        graph.push_op_with_result_var(graph.startblock, OpKind::input("n", ValueType::Int), arg);
         graph.set_return(graph.startblock, None);
         cc.register_function_graph(path, graph.with_return_type("i64"));
         let mut cache = AnalysisCache::default();
@@ -38200,12 +38176,7 @@ mod tests {
             graph.push_inputarg_var(graph.startblock, arg.clone());
             graph.push_op_with_result_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: name.to_string(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input(name, ValueType::Ref(None)),
                 arg,
             );
         }
@@ -38243,12 +38214,7 @@ mod tests {
                 graph.push_inputarg_var(graph.startblock, arg.clone());
                 graph.push_op_with_result_var(
                     graph.startblock,
-                    OpKind::Input {
-                        name: name.to_string(),
-                        ty: ValueType::Ref(None),
-                        class_root: None,
-                        param: None,
-                    },
+                    OpKind::input(name, ValueType::Ref(None)),
                     arg,
                 );
             }
@@ -38290,12 +38256,7 @@ mod tests {
                 header.push_inputarg_var(header.startblock, arg.clone());
                 header.push_op_with_result_var(
                     header.startblock,
-                    OpKind::Input {
-                        name: name.to_string(),
-                        ty: ValueType::Ref(None),
-                        class_root: None,
-                        param: None,
-                    },
+                    OpKind::input(name, ValueType::Ref(None)),
                     arg,
                 );
             }
@@ -38338,16 +38299,7 @@ mod tests {
             (value, "value", ValueType::Ref(None)),
         ] {
             callee.push_inputarg_var(callee.startblock, var.clone());
-            callee.push_op_with_result_var(
-                callee.startblock,
-                OpKind::Input {
-                    name: name.to_string(),
-                    ty,
-                    class_root: None,
-                    param: None,
-                },
-                var,
-            );
+            callee.push_op_with_result_var(callee.startblock, OpKind::input(name, ty), var);
         }
         cc.register_function_graph(path, callee);
 
@@ -38375,12 +38327,7 @@ mod tests {
         callee.push_inputarg_var(callee.startblock, formal.clone());
         callee.push_op_with_result_var(
             callee.startblock,
-            OpKind::Input {
-                name: "n".to_string(),
-                ty: ValueType::Int,
-                class_root: None,
-                param: None,
-            },
+            OpKind::input("n", ValueType::Int),
             formal,
         );
         cc.register_function_graph(path, callee);
@@ -38430,12 +38377,7 @@ mod tests {
         callee.push_inputarg_var(callee.startblock, formal.clone());
         callee.push_op_with_result_var(
             callee.startblock,
-            OpKind::Input {
-                name: "self".to_string(),
-                ty: ValueType::Ref(None),
-                class_root: None,
-                param: None,
-            },
+            OpKind::input("self", ValueType::Ref(None)),
             formal.clone(),
         );
         callee.set_return(callee.startblock, Some(formal));
@@ -38553,16 +38495,7 @@ mod tests {
         let mut graph = FunctionGraph::new("takes_int");
         let arg = graph.alloc_value_var();
         graph.push_inputarg_var(graph.startblock, arg.clone());
-        graph.push_op_with_result_var(
-            graph.startblock,
-            OpKind::Input {
-                name: "n".to_string(),
-                ty: ValueType::Int,
-                class_root: None,
-                param: None,
-            },
-            arg,
-        );
+        graph.push_op_with_result_var(graph.startblock, OpKind::input("n", ValueType::Int), arg);
         graph.set_return(graph.startblock, None);
         cc.register_function_graph(path, graph);
 
@@ -38637,12 +38570,7 @@ mod tests {
     fn a_seed_with_an_escaping_field_address_is_reported() {
         let mut graph = FunctionGraph::new("seed");
         let entry = graph.startblock;
-        let input = OpKind::Input {
-            name: "element".into(),
-            ty: ValueType::Ref(None),
-            class_root: None,
-            param: None,
-        };
+        let input = OpKind::input("element", ValueType::Ref(None));
         let base = graph.push_op_var(entry, input, true).unwrap();
         let expose = OpKind::InteriorPtrExpose {
             base,
@@ -38671,12 +38599,7 @@ mod tests {
     fn a_callee_with_a_refused_operation_is_residual_with_a_bound_fnaddr() {
         let base_and_value = |graph: &mut FunctionGraph| {
             ["base", "value"].map(|name| {
-                let input = OpKind::Input {
-                    name: name.into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                };
+                let input = OpKind::input(name, ValueType::Ref(None));
                 graph.push_op_var(graph.startblock, input, true).unwrap()
             })
         };
@@ -41159,12 +41082,7 @@ mod tests {
         graph.push_inputarg_var(graph.startblock, frame_var.clone());
         graph.push_op_with_result_var(
             graph.startblock,
-            OpKind::Input {
-                name: "frame".to_string(),
-                ty: ValueType::Ref(None),
-                class_root: None,
-                param: None,
-            },
+            OpKind::input("frame", ValueType::Ref(None)),
             frame_var.clone(),
         );
         graph.push_op_var(
@@ -46897,12 +46815,7 @@ mod tests {
             callee.push_inputarg_var(callee.startblock, base.clone());
             callee.push_op_with_result_var(
                 callee.startblock,
-                OpKind::Input {
-                    name: "base".to_string(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("base", ValueType::Ref(None)),
                 base.clone(),
             );
             callee.push_op_var(

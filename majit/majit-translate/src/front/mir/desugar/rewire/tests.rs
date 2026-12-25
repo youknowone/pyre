@@ -3219,12 +3219,10 @@ fn emit_aggregate_ctor_fieldreads_opaque_tagged_int_option() {
     let some = graph
         .push_op_var(
             block,
-            OpKind::Input {
-                name: "opt".into(),
-                ty: ValueType::Ref(Some("core::option::Option<usize>".into())),
-                class_root: None,
-                param: None,
-            },
+            OpKind::input(
+                "opt",
+                ValueType::Ref(Some("core::option::Option<usize>".into())),
+            ),
             true,
         )
         .expect("some");

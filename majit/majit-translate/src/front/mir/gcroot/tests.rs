@@ -811,18 +811,11 @@ fn root_scope_drop_is_classified_and_live() {
         "pyre_object::gc_roots::RootScope::<Impl>::drop_in_place"
     ));
     let release = crate::model::OpKind::Call {
-        target: crate::model::CallTarget::FunctionPath {
-            segments: vec![
-                "pyre_interpreter".to_string(),
-                "eval".to_string(),
-                "frame_anchor_release".to_string(),
-            ],
-            resolved_path: None,
-            fun_decl_id: None,
-            generic_rust_args: Vec::new(),
-            specialization: crate::parse::GraphSpecialization::Regular,
-            is_closure_body: false,
-        },
+        target: crate::model::CallTarget::function_path([
+            "pyre_interpreter",
+            "eval",
+            "frame_anchor_release",
+        ]),
         args: Vec::new(),
         result_ty: crate::model::ValueType::Void,
     };
@@ -832,32 +825,18 @@ fn root_scope_drop_is_classified_and_live() {
     );
     assert!(!super::is_root_scope_drop_glue_call(&release));
     let close = crate::model::OpKind::Call {
-        target: crate::model::CallTarget::FunctionPath {
-            segments: vec![
-                "pyre_object".to_string(),
-                "gc_roots".to_string(),
-                super::ROOT_SCOPE_CLOSE.to_string(),
-            ],
-            resolved_path: None,
-            fun_decl_id: None,
-            generic_rust_args: Vec::new(),
-            is_closure_body: false,
-            specialization: crate::parse::GraphSpecialization::Regular,
-        },
+        target: crate::model::CallTarget::function_path([
+            "pyre_object",
+            "gc_roots",
+            super::ROOT_SCOPE_CLOSE,
+        ]),
         args: Vec::new(),
         result_ty: crate::model::ValueType::Void,
     };
     assert!(super::is_root_scope_drop_glue_call(&close));
     assert!(super::is_shadow_stack_bracket_close(&close));
     let guard_drop = crate::model::OpKind::Call {
-        target: crate::model::CallTarget::FunctionPath {
-            segments: vec!["fixture".to_string(), "drop_glue".to_string()],
-            resolved_path: None,
-            fun_decl_id: None,
-            generic_rust_args: Vec::new(),
-            specialization: crate::parse::GraphSpecialization::Regular,
-            is_closure_body: false,
-        },
+        target: crate::model::CallTarget::function_path(["fixture", "drop_glue"]),
         args: Vec::new(),
         result_ty: crate::model::ValueType::Void,
     };
@@ -866,19 +845,7 @@ fn root_scope_drop_is_classified_and_live() {
         "paired raw owned-root-guard Drop glue must replay on the raise edge"
     );
     let impl_drop = crate::model::OpKind::Call {
-        target: crate::model::CallTarget::FunctionPath {
-            segments: vec![
-                "fixture".to_string(),
-                "Guard".to_string(),
-                "<Impl>".to_string(),
-                "drop".to_string(),
-            ],
-            resolved_path: None,
-            fun_decl_id: None,
-            generic_rust_args: Vec::new(),
-            specialization: crate::parse::GraphSpecialization::Regular,
-            is_closure_body: false,
-        },
+        target: crate::model::CallTarget::function_path(["fixture", "Guard", "<Impl>", "drop"]),
         args: vec![crate::model::LinkArg::Const(
             crate::flowspace::model::Constant::new(crate::flowspace::model::ConstValue::Int(0)),
         )],
@@ -889,14 +856,7 @@ fn root_scope_drop_is_classified_and_live() {
         "Drop::drop of a paired raw owned-root-guard must replay on the raise edge"
     );
     let mem_drop = crate::model::OpKind::Call {
-        target: crate::model::CallTarget::FunctionPath {
-            segments: vec!["core".to_string(), "mem".to_string(), "drop".to_string()],
-            resolved_path: None,
-            fun_decl_id: None,
-            generic_rust_args: Vec::new(),
-            specialization: crate::parse::GraphSpecialization::Regular,
-            is_closure_body: false,
-        },
+        target: crate::model::CallTarget::function_path(["core", "mem", "drop"]),
         args: vec![crate::model::LinkArg::Const(
             crate::flowspace::model::Constant::new(crate::flowspace::model::ConstValue::Int(0)),
         )],
@@ -911,38 +871,20 @@ fn root_scope_drop_is_classified_and_live() {
     // replay (`FinallyBlock.handle`). Leaf `drop` is the trait method,
     // not a type-name list.
     let user_drop = crate::model::OpKind::Call {
-        target: crate::model::CallTarget::FunctionPath {
-            segments: vec![
-                "pyre_interpreter".to_string(),
-                "eval".to_string(),
-                "CurrentFrameGuard".to_string(),
-                "<Impl>".to_string(),
-                "drop".to_string(),
-            ],
-            resolved_path: None,
-            fun_decl_id: None,
-            specialization: crate::parse::GraphSpecialization::Regular,
-            generic_rust_args: Vec::new(),
-            is_closure_body: false,
-        },
+        target: crate::model::CallTarget::function_path([
+            "pyre_interpreter",
+            "eval",
+            "CurrentFrameGuard",
+            "<Impl>",
+            "drop",
+        ]),
         args: Vec::new(),
         result_ty: crate::model::ValueType::Void,
     };
     assert!(super::is_user_drop_glue_call(&user_drop));
     assert!(super::is_shadow_stack_bracket_close(&user_drop));
     let glue = crate::model::OpKind::Call {
-        target: crate::model::CallTarget::FunctionPath {
-            segments: vec![
-                "fixture".to_string(),
-                "Flag".to_string(),
-                "drop_in_place".to_string(),
-            ],
-            resolved_path: None,
-            fun_decl_id: None,
-            specialization: crate::parse::GraphSpecialization::Regular,
-            generic_rust_args: Vec::new(),
-            is_closure_body: false,
-        },
+        target: crate::model::CallTarget::function_path(["fixture", "Flag", "drop_in_place"]),
         args: Vec::new(),
         result_ty: crate::model::ValueType::Void,
     };

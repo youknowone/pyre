@@ -1141,16 +1141,7 @@ mod tests {
         name: &str,
     ) -> crate::flowspace::model::Variable {
         let var = graph
-            .push_op_var(
-                block,
-                OpKind::Input {
-                    name: name.into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(block, OpKind::input(name, ValueType::Int), true)
             .unwrap();
         graph.push_inputarg_var(block, var.clone());
         var
@@ -1297,16 +1288,7 @@ mod tests {
         name: &str,
     ) -> crate::flowspace::model::Variable {
         let var = graph
-            .push_op_var(
-                block,
-                OpKind::Input {
-                    name: name.into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(block, OpKind::input(name, ValueType::Ref(None)), true)
             .unwrap();
         graph.push_inputarg_var(block, var.clone());
         var
@@ -1501,16 +1483,7 @@ mod tests {
             )
             .unwrap();
         let mid_in = graph
-            .push_op_var(
-                mid,
-                OpKind::Input {
-                    name: "scope_copy".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(mid, OpKind::input("scope_copy", ValueType::Ref(None)), true)
             .unwrap();
         graph.push_inputarg_var(mid, mid_in.clone());
         graph.set_goto(entry, mid, vec![loaded.clone()]);
@@ -1566,12 +1539,7 @@ mod tests {
         let mid_in = graph
             .push_op_var(
                 mid,
-                OpKind::Input {
-                    name: "engine_copy".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("engine_copy", ValueType::Ref(None)),
                 true,
             )
             .unwrap();

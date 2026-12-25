@@ -15414,12 +15414,7 @@ mod tests {
                 },
                 crate::model::SpaceOperation {
                     result: Some(v_arg.clone()),
-                    kind: crate::model::OpKind::Input {
-                        name: "arg".into(),
-                        ty: ValueType::Ref(None),
-                        class_root: None,
-                        param: None,
-                    },
+                    kind: crate::model::OpKind::input("arg", ValueType::Ref(None)),
                 },
                 crate::model::SpaceOperation {
                     result: Some(v_fn.clone()),
@@ -16522,12 +16517,7 @@ mod tests {
             inputargs: block_inputargs(&vars, &[1]),
             operations: vec![crate::model::SpaceOperation {
                 result: Some(v1.clone()),
-                kind: crate::model::OpKind::Input {
-                    name: "x".into(),
-                    ty,
-                    class_root: None,
-                    param: None,
-                },
+                kind: crate::model::OpKind::input("x", ty),
             }],
             exitswitch: None,
             exits: vec![link_to_returnblock(
@@ -16772,16 +16762,7 @@ mod tests {
         let mut source = LegacyGraph::new("legacy_caller");
         let bb = source.startblock;
         let arg = source
-            .push_op_var(
-                bb,
-                OpKind::Input {
-                    name: "x".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(bb, OpKind::input("x", ValueType::Int), true)
             .unwrap();
         source.push_inputarg_var(bb, arg.clone());
         let result = source
@@ -16865,16 +16846,7 @@ mod tests {
         let mut source = LegacyGraph::new("legacy_caller");
         let bb = source.startblock;
         let arg = source
-            .push_op_var(
-                bb,
-                OpKind::Input {
-                    name: "x".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(bb, OpKind::input("x", ValueType::Int), true)
             .unwrap();
         source.push_inputarg_var(bb, arg.clone());
         let result = source
@@ -16976,16 +16948,7 @@ mod tests {
         let mut source = LegacyGraph::new("legacy_caller");
         let bb = source.startblock;
         let arg = source
-            .push_op_var(
-                bb,
-                OpKind::Input {
-                    name: "x".into(),
-                    ty: ValueType::Str,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(bb, OpKind::input("x", ValueType::Str), true)
             .unwrap();
         source.push_inputarg_var(bb, arg.clone());
         let result = source
@@ -17196,14 +17159,7 @@ mod tests {
             .push_op_var(
                 start,
                 OpKind::Call {
-                    target: crate::model::CallTarget::FunctionPath {
-                        segments: vec![OPTION_FN_PBC_CALLEE.into()],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: crate::model::CallTarget::function_path([OPTION_FN_PBC_CALLEE]),
                     args: crate::model::call_args(vec![]),
                     result_ty: ValueType::Int,
                 },
@@ -17279,17 +17235,10 @@ mod tests {
             .push_op_var(
                 block,
                 OpKind::Call {
-                    target: crate::model::CallTarget::FunctionPath {
-                        segments: vec![
-                            crate::model::FN_CONST_HEAD.into(),
-                            OPTION_FN_PBC_CALLEE.into(),
-                        ],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: crate::model::CallTarget::function_path([
+                        crate::model::FN_CONST_HEAD,
+                        OPTION_FN_PBC_CALLEE,
+                    ]),
                     args: crate::model::call_args(vec![]),
                     result_ty: ValueType::Int,
                 },
@@ -17321,12 +17270,7 @@ mod tests {
         let cond = graph
             .push_op_var(
                 start,
-                crate::model::OpKind::Input {
-                    name: "c".into(),
-                    ty: ValueType::Bool,
-                    class_root: None,
-                    param: None,
-                },
+                crate::model::OpKind::input("c", ValueType::Bool),
                 true,
             )
             .unwrap();
@@ -17685,12 +17629,7 @@ mod tests {
         let cond = graph
             .push_op_var(
                 start,
-                crate::model::OpKind::Input {
-                    name: "c".into(),
-                    ty: ValueType::Bool,
-                    class_root: None,
-                    param: None,
-                },
+                crate::model::OpKind::input("c", ValueType::Bool),
                 true,
             )
             .unwrap();
@@ -18469,14 +18408,7 @@ mod tests {
             crate::model::SpaceOperation {
                 result: None,
                 kind: crate::model::OpKind::Call {
-                    target: crate::model::CallTarget::FunctionPath {
-                        segments: harvest.segments.clone(),
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        generic_rust_args: Vec::new(),
-                        is_closure_body: false,
-                    },
+                    target: crate::model::CallTarget::function_path(harvest.segments.clone()),
                     args: Vec::new(),
                     result_ty: ValueType::Void,
                 },
@@ -22838,14 +22770,7 @@ mod tests {
     #[test]
     fn backfill_untyped_call_results_leaves_ordinary_scalar_conflict_visible() {
         let (graph, result, value_to_var) = backfill_call_result_fixture(
-            crate::model::CallTarget::FunctionPath {
-                segments: vec!["ordinary_scalar_call".to_string()],
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+            crate::model::CallTarget::function_path(["ordinary_scalar_call"]),
             ValueType::Int,
         );
         backfill_untyped_call_results(&graph, &value_to_var, None, &HashSet::new());
@@ -22861,14 +22786,7 @@ mod tests {
         use crate::translator::rtyper::lltypesystem::lltype::GCREF;
         for untyped_twin in [true, false] {
             let (graph, result, value_to_var) = backfill_call_result_fixture(
-                crate::model::CallTarget::FunctionPath {
-                    segments: vec!["erased_gcref_call".to_string()],
-                    resolved_path: None,
-                    fun_decl_id: None,
-                    generic_rust_args: Vec::new(),
-                    specialization: crate::parse::GraphSpecialization::Regular,
-                    is_closure_body: false,
-                },
+                crate::model::CallTarget::function_path(["erased_gcref_call"]),
                 ValueType::Ref(None),
             );
             if untyped_twin {
@@ -22893,17 +22811,10 @@ mod tests {
 
         let (_registry, rtyper, _) = root_instance_rtyper_with_classdef();
         let (graph, result, value_to_var) = backfill_call_result_fixture(
-            crate::model::CallTarget::FunctionPath {
-                segments: vec![
-                    "gc_storage".to_string(),
-                    "gc_alloc_young_storage_box__inst_RDict".to_string(),
-                ],
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+            crate::model::CallTarget::function_path([
+                "gc_storage",
+                "gc_alloc_young_storage_box__inst_RDict",
+            ]),
             ValueType::Ref(None),
         );
         let twin = value_to_var.get(&result).expect("twin");
@@ -22922,14 +22833,7 @@ mod tests {
 
         let (_registry, rtyper, _) = root_instance_rtyper_with_classdef();
         let (graph, result, value_to_var) = backfill_call_result_fixture(
-            crate::model::CallTarget::FunctionPath {
-                segments: vec!["erased_gcref_call".to_string()],
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+            crate::model::CallTarget::function_path(["erased_gcref_call"]),
             ValueType::Ref(None),
         );
         let twin = value_to_var.get(&result).expect("twin");
@@ -22947,14 +22851,7 @@ mod tests {
     fn backfill_untyped_call_results_stamps_gcref_for_unregistered_named_ref() {
         use crate::translator::rtyper::lltypesystem::lltype::GCREF;
         let (graph, result, value_to_var) = backfill_call_result_fixture(
-            crate::model::CallTarget::FunctionPath {
-                segments: vec!["erased_named_ref_call".to_string()],
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+            crate::model::CallTarget::function_path(["erased_named_ref_call"]),
             ValueType::Ref(Some("NotARegisteredClass".to_string())),
         );
         value_to_var
@@ -22990,14 +22887,7 @@ mod tests {
         let (_, rtyper) = registry.ensure_session().expect("session");
 
         let (graph, result, value_to_var) = backfill_call_result_fixture(
-            crate::model::CallTarget::FunctionPath {
-                segments: vec!["erased_function_ref".to_string()],
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+            crate::model::CallTarget::function_path(["erased_function_ref"]),
             ValueType::Ref(Some("Function".to_string())),
         );
         value_to_var
@@ -23049,14 +22939,7 @@ mod tests {
 
         let (_registry, rtyper, classdef) = root_instance_rtyper_with_classdef();
         let (graph, result, value_to_var) = backfill_call_result_fixture(
-            crate::model::CallTarget::FunctionPath {
-                segments: vec!["erased_object_ref".to_string()],
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+            crate::model::CallTarget::function_path(["erased_object_ref"]),
             ValueType::Ref(Some("PyObjectRef".to_string())),
         );
         value_to_var
@@ -23173,14 +23056,7 @@ mod tests {
         let (_, rtyper) = registry.ensure_session().expect("session");
 
         let (graph, result, value_to_var) = backfill_call_result_fixture(
-            crate::model::CallTarget::FunctionPath {
-                segments: vec!["w_code_get_ptr".to_string()],
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+            crate::model::CallTarget::function_path(["w_code_get_ptr"]),
             ValueType::Ref(Some("bytecode::CodeObject".to_string())),
         );
         value_to_var
@@ -23206,14 +23082,7 @@ mod tests {
     #[test]
     fn backfill_untyped_call_results_gc_ref_without_harvest_stays_gcref() {
         let (graph, result, value_to_var) = backfill_call_result_fixture(
-            crate::model::CallTarget::FunctionPath {
-                segments: vec!["w_code_get_ptr".to_string()],
-                resolved_path: None,
-                fun_decl_id: None,
-                generic_rust_args: Vec::new(),
-                specialization: crate::parse::GraphSpecialization::Regular,
-                is_closure_body: false,
-            },
+            crate::model::CallTarget::function_path(["w_code_get_ptr"]),
             ValueType::Ref(Some("bytecode::CodeObject".to_string())),
         );
         backfill_untyped_call_results(&graph, &value_to_var, None, &HashSet::new());
@@ -23837,12 +23706,7 @@ mod tests {
         let cond = graph
             .push_op_var(
                 graph.startblock,
-                OpKind::Input {
-                    name: "switch".into(),
-                    ty: ValueType::Bool,
-                    class_root: None,
-                    param: None,
-                },
+                OpKind::input("switch", ValueType::Bool),
                 true,
             )
             .unwrap();
@@ -24595,19 +24459,7 @@ mod tests {
                 result: Some(vars[2].clone()),
                 kind: crate::model::OpKind::FieldRead {
                     base: v1.clone(),
-                    field: crate::model::FieldDescriptor {
-                        name: "f".to_string(),
-                        owner_root: None,
-                        owner_id: None,
-                        base_is_deref: None,
-                        taken_by_address: false,
-                        inline_vec: false,
-                        vec_part: None,
-                        owner_declared_gc: None,
-                        owner_typeptr_hint: false,
-                        host_index: None,
-                        scalar_word: None,
-                    },
+                    field: crate::model::FieldDescriptor::new("f", None),
                     ty: ValueType::Ref(None),
                     pure: false,
                 },
@@ -24746,14 +24598,7 @@ mod tests {
             operations: vec![crate::model::SpaceOperation {
                 result: Some(dead.clone()),
                 kind: crate::model::OpKind::Call {
-                    target: crate::model::CallTarget::FunctionPath {
-                        segments: vec!["side_effect".into()],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: crate::model::CallTarget::function_path(["side_effect"]),
                     args: crate::model::call_args(vec![base.clone(), index.clone()]),
                     result_ty: ValueType::Ref(None),
                 },
@@ -24838,19 +24683,10 @@ mod tests {
             result: Some(disc.clone()),
             kind: crate::model::OpKind::FieldRead {
                 base: base.clone(),
-                field: crate::model::FieldDescriptor {
-                    name: "__discriminant".to_string(),
-                    owner_root: Some("pyopcode::StepResult".to_string()),
-                    owner_id: None,
-                    base_is_deref: None,
-                    taken_by_address: false,
-                    inline_vec: false,
-                    vec_part: None,
-                    owner_declared_gc: None,
-                    owner_typeptr_hint: false,
-                    host_index: None,
-                    scalar_word: None,
-                },
+                field: crate::model::FieldDescriptor::new(
+                    "__discriminant",
+                    Some("pyopcode::StepResult".to_string()),
+                ),
                 ty: ValueType::Int,
                 pure: true,
             },
@@ -24931,19 +24767,10 @@ mod tests {
                 result: Some(disc.clone()),
                 kind: crate::model::OpKind::FieldRead {
                     base: base.clone(),
-                    field: crate::model::FieldDescriptor {
-                        name: "__discriminant".to_string(),
-                        owner_root: Some("pyopcode::StepResult".to_string()),
-                        owner_id: None,
-                        base_is_deref: None,
-                        taken_by_address: false,
-                        inline_vec: false,
-                        vec_part: None,
-                        owner_declared_gc: None,
-                        owner_typeptr_hint: false,
-                        host_index: None,
-                        scalar_word: None,
-                    },
+                    field: crate::model::FieldDescriptor::new(
+                        "__discriminant",
+                        Some("pyopcode::StepResult".to_string()),
+                    ),
                     ty: ValueType::Int,
                     pure: true,
                 },
@@ -25000,19 +24827,10 @@ mod tests {
         let pay = vars[2].clone();
         let dst = vars[3].clone();
         let mid_id = crate::model::BlockId(7);
-        let field = crate::model::FieldDescriptor {
-            name: "loop_header_pc".to_string(),
-            owner_root: Some("StepResult::CloseLoop".to_string()),
-            owner_id: None,
-            base_is_deref: None,
-            taken_by_address: false,
-            inline_vec: false,
-            vec_part: None,
-            owner_declared_gc: None,
-            owner_typeptr_hint: false,
-            host_index: None,
-            scalar_word: None,
-        };
+        let field = crate::model::FieldDescriptor::new(
+            "loop_header_pc",
+            Some("StepResult::CloseLoop".to_string()),
+        );
         let read = crate::model::SpaceOperation {
             result: Some(pay.clone()),
             kind: crate::model::OpKind::FieldRead {
@@ -25027,22 +24845,13 @@ mod tests {
                 result: None,
                 kind: crate::model::OpKind::FieldWrite {
                     base: dst.clone(),
-                    field: crate::model::FieldDescriptor {
-                        name: "payload".to_string(),
-                        owner_root: Some(
+                    field: crate::model::FieldDescriptor::new(
+                        "payload",
+                        Some(
                             "pyre_interpreter::pyopcode::StepResult<*mut PyObject>::CloseLoop"
                                 .to_string(),
                         ),
-                        owner_id: None,
-                        base_is_deref: None,
-                        taken_by_address: false,
-                        inline_vec: false,
-                        vec_part: None,
-                        owner_declared_gc: None,
-                        owner_typeptr_hint: false,
-                        host_index: None,
-                        scalar_word: None,
-                    },
+                    ),
                     value: crate::model::LinkArg::Value(pay.clone()),
                     ty: ValueType::Ref(None),
                 },
@@ -25051,14 +24860,7 @@ mod tests {
             crate::model::SpaceOperation {
                 result: Some(dst.clone()),
                 kind: crate::model::OpKind::Call {
-                    target: crate::model::CallTarget::FunctionPath {
-                        segments: vec!["consume".into()],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: crate::model::CallTarget::function_path(["consume"]),
                     args: crate::model::call_args(vec![pay.clone()]),
                     result_ty: ValueType::Int,
                 },
@@ -25133,14 +24935,7 @@ mod tests {
         mid.operations.push(crate::model::SpaceOperation {
             result: None,
             kind: crate::model::OpKind::Call {
-                target: crate::model::CallTarget::FunctionPath {
-                    segments: vec!["consume_carrier".into()],
-                    resolved_path: None,
-                    fun_decl_id: None,
-                    generic_rust_args: Vec::new(),
-                    specialization: crate::parse::GraphSpecialization::Regular,
-                    is_closure_body: false,
-                },
+                target: crate::model::CallTarget::function_path(["consume_carrier"]),
                 args: crate::model::call_args(vec![consumed_carrier.clone()]),
                 result_ty: ValueType::Void,
             },
@@ -25850,14 +25645,7 @@ mod tests {
                 vec![crate::model::SpaceOperation {
                     result: Some(call_result),
                     kind: crate::model::OpKind::Call {
-                        target: crate::model::CallTarget::FunctionPath {
-                            segments: vec!["consume".into()],
-                            resolved_path: None,
-                            fun_decl_id: None,
-                            generic_rust_args: Vec::new(),
-                            specialization: crate::parse::GraphSpecialization::Regular,
-                            is_closure_body: false,
-                        },
+                        target: crate::model::CallTarget::function_path(["consume"]),
                         args: crate::model::call_args(vec![threaded.clone()]),
                         result_ty: ValueType::Int,
                     },
@@ -26331,14 +26119,9 @@ mod tests {
                 .push_op_var(
                     entry,
                     OpKind::Call {
-                        target: CallTarget::FunctionPath {
-                            segments: hint_path.split("::").map(str::to_string).collect(),
-                            resolved_path: None,
-                            fun_decl_id: None,
-                            generic_rust_args: Vec::new(),
-                            specialization: crate::parse::GraphSpecialization::Regular,
-                            is_closure_body: false,
-                        },
+                        target: CallTarget::function_path(
+                            hint_path.split("::").map(str::to_string),
+                        ),
                         args: crate::model::call_args(vec![length.clone()]),
                         result_ty: ValueType::Ref(None),
                     },
@@ -26368,14 +26151,7 @@ mod tests {
             graph.block_mut(entry).operations.push(SpaceOperation {
                 result: None,
                 kind: OpKind::Call {
-                    target: CallTarget::FunctionPath {
-                        segments: free_path.split("::").map(str::to_string).collect(),
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: CallTarget::function_path(free_path.split("::").map(str::to_string)),
                     args: crate::model::call_args(vec![header.clone()]),
                     result_ty: ValueType::Void,
                 },
@@ -27216,14 +26992,7 @@ mod tests {
             operations: vec![crate::model::SpaceOperation {
                 result: Some(result.clone()),
                 kind: crate::model::OpKind::Call {
-                    target: crate::model::CallTarget::FunctionPath {
-                        segments: vec!["__array_repeat".into()],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: crate::model::CallTarget::function_path(["__array_repeat"]),
                     args: crate::model::call_args(vec![fill.clone(), count.clone()]),
                     result_ty: ValueType::Int,
                 },
@@ -27421,14 +27190,9 @@ mod tests {
             operations: vec![crate::model::SpaceOperation {
                 result: Some(result.clone()),
                 kind: crate::model::OpKind::Call {
-                    target: crate::model::CallTarget::FunctionPath {
-                        segments: callee_segments.iter().map(|s| s.to_string()).collect(),
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: crate::model::CallTarget::function_path(
+                        callee_segments.iter().map(|s| s.to_string()),
+                    ),
                     args: crate::model::call_args(vec![arg]),
                     result_ty: ValueType::Ref(None),
                 },
@@ -27602,14 +27366,7 @@ mod tests {
             operations: vec![crate::model::SpaceOperation {
                 result: Some(v3_var.clone()),
                 kind: crate::model::OpKind::Call {
-                    target: crate::model::CallTarget::FunctionPath {
-                        segments: vec!["foo".into()],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: crate::model::CallTarget::function_path(["foo"]),
                     args: crate::model::call_args(vec![v1_var.clone(), v2_var.clone()]),
                     result_ty: ValueType::Unknown,
                 },
@@ -27654,14 +27411,7 @@ mod tests {
             operations: vec![crate::model::SpaceOperation {
                 result: Some(foo_v12_var.clone()),
                 kind: crate::model::OpKind::Call {
-                    target: crate::model::CallTarget::FunctionPath {
-                        segments: vec!["__array_repeat".into()],
-                        resolved_path: None,
-                        fun_decl_id: None,
-                        generic_rust_args: Vec::new(),
-                        specialization: crate::parse::GraphSpecialization::Regular,
-                        is_closure_body: false,
-                    },
+                    target: crate::model::CallTarget::function_path(["__array_repeat"]),
                     args: crate::model::call_args(vec![foo_v10_var.clone(), foo_v11_var.clone()]),
                     result_ty: ValueType::Ref(None),
                 },
@@ -28192,12 +27942,7 @@ mod tests {
         let x = poisoning
             .push_op_var(
                 start,
-                crate::model::OpKind::Input {
-                    name: "x".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
+                crate::model::OpKind::input("x", ValueType::Int),
                 true,
             )
             .unwrap();
@@ -28383,12 +28128,7 @@ mod tests {
         let x = poisoning
             .push_op_var(
                 start,
-                crate::model::OpKind::Input {
-                    name: "x".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
+                crate::model::OpKind::input("x", ValueType::Int),
                 true,
             )
             .unwrap();
@@ -28457,12 +28197,7 @@ mod tests {
         let y = later
             .push_op_var(
                 later_start,
-                crate::model::OpKind::Input {
-                    name: "y".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
+                crate::model::OpKind::input("y", ValueType::Int),
                 true,
             )
             .unwrap();
@@ -28572,12 +28307,7 @@ mod tests {
         let x = poisoning
             .push_op_var(
                 start,
-                crate::model::OpKind::Input {
-                    name: "x".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
+                crate::model::OpKind::input("x", ValueType::Int),
                 true,
             )
             .unwrap();
@@ -28621,12 +28351,7 @@ mod tests {
         let y = later
             .push_op_var(
                 later_start,
-                crate::model::OpKind::Input {
-                    name: "y".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
+                crate::model::OpKind::input("y", ValueType::Int),
                 true,
             )
             .unwrap();
@@ -28943,16 +28668,7 @@ mod tests {
         mixed_legacy.set_return(mixed_legacy.startblock, None);
         let other = mixed_legacy.create_block();
         let live = mixed_legacy
-            .push_op_var(
-                other,
-                OpKind::Input {
-                    name: "x".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(other, OpKind::input("x", ValueType::Int), true)
             .unwrap();
         mixed_legacy.set_return(other, Some(live));
         assert!(
@@ -28982,28 +28698,10 @@ mod tests {
         let mut callee = LegacyGraph::new(callee_name);
         let entry = callee.startblock;
         let self_arg = callee
-            .push_op_var(
-                entry,
-                OpKind::Input {
-                    name: "self".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(entry, OpKind::input("self", ValueType::Int), true)
             .unwrap();
         let value_arg = callee
-            .push_op_var(
-                entry,
-                OpKind::Input {
-                    name: "value".into(),
-                    ty: ValueType::Void,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(entry, OpKind::input("value", ValueType::Void), true)
             .unwrap();
         callee.push_inputarg_var(entry, self_arg);
         callee.push_inputarg_var(entry, value_arg);
@@ -29016,28 +28714,10 @@ mod tests {
         let mut caller = LegacyGraph::new("setitem__spec_StrKey____StrKeyHasher");
         let centry = caller.startblock;
         let cself = caller
-            .push_op_var(
-                centry,
-                OpKind::Input {
-                    name: "self".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(centry, OpKind::input("self", ValueType::Int), true)
             .unwrap();
         let cvalue = caller
-            .push_op_var(
-                centry,
-                OpKind::Input {
-                    name: "value".into(),
-                    ty: ValueType::Void,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(centry, OpKind::input("value", ValueType::Void), true)
             .unwrap();
         caller.push_inputarg_var(centry, cself.clone());
         caller.push_inputarg_var(centry, cvalue.clone());
@@ -29782,12 +29462,7 @@ mod tests {
         let conn = graph
             .push_op_var(
                 graph.startblock,
-                crate::model::OpKind::Input {
-                    name: "conn".into(),
-                    ty: ValueType::Ref(None),
-                    class_root: None,
-                    param: None,
-                },
+                crate::model::OpKind::input("conn", ValueType::Ref(None)),
                 true,
             )
             .unwrap();

@@ -1403,16 +1403,7 @@ mod tests {
 
     fn input_int(graph: &mut FunctionGraph, block: BlockId, name: &str) -> Variable {
         let var = graph
-            .push_op_var(
-                block,
-                OpKind::Input {
-                    name: name.into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(block, OpKind::input(name, ValueType::Int), true)
             .unwrap();
         graph.push_inputarg_var(block, var.clone());
         var
@@ -1420,16 +1411,7 @@ mod tests {
 
     fn input_float(graph: &mut FunctionGraph, block: BlockId, name: &str) -> Variable {
         let var = graph
-            .push_op_var(
-                block,
-                OpKind::Input {
-                    name: name.into(),
-                    ty: ValueType::Float,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(block, OpKind::input(name, ValueType::Float), true)
             .unwrap();
         var.set_concretetype(Some(LowLevelType::Float));
         graph.push_inputarg_var(block, var.clone());
@@ -1671,16 +1653,7 @@ mod tests {
         let (m, m_args) = graph.create_block_with_arg_vars(1);
         graph.set_branch(entry, cond, t, vec![], f, vec![]);
         let x1 = graph
-            .push_op_var(
-                t,
-                OpKind::Input {
-                    name: "x1".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(t, OpKind::input("x1", ValueType::Int), true)
             .unwrap();
         let p1 = news(&mut graph, t);
         graph.push_op_var(
@@ -1695,16 +1668,7 @@ mod tests {
         );
         graph.set_goto(t, m, vec![p1]);
         let x2 = graph
-            .push_op_var(
-                f,
-                OpKind::Input {
-                    name: "x2".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(f, OpKind::input("x2", ValueType::Int), true)
             .unwrap();
         let p2 = news(&mut graph, f);
         graph.push_op_var(
@@ -1938,16 +1902,7 @@ mod tests {
         let p2 = news(&mut graph, f);
         let p2b = same_as(&mut graph, f, p2.clone());
         let cond2 = graph
-            .push_op_var(
-                f,
-                OpKind::Input {
-                    name: "cond2".into(),
-                    ty: ValueType::Int,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(f, OpKind::input("cond2", ValueType::Int), true)
             .unwrap();
         // False=`f→m` is exits[0]; true=`f→u` is exits[1], so the
         // aliasing link runs after both mallocs share a lifetime.
@@ -2150,16 +2105,7 @@ mod tests {
         let mut graph = FunctionGraph::new("unsigned_link");
         let entry = graph.startblock;
         let x = graph
-            .push_op_var(
-                entry,
-                OpKind::Input {
-                    name: "x".into(),
-                    ty: ValueType::Unsigned,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(entry, OpKind::input("x", ValueType::Unsigned), true)
             .unwrap();
         graph.push_inputarg_var(entry, x.clone());
         let p = news(&mut graph, entry);
@@ -2750,16 +2696,7 @@ mod tests {
         let mut graph = FunctionGraph::new("conflicting_same_bank_types");
         let entry = graph.startblock;
         let value = graph
-            .push_op_var(
-                entry,
-                OpKind::Input {
-                    name: "value".into(),
-                    ty: ValueType::Bool,
-                    class_root: None,
-                    param: None,
-                },
-                true,
-            )
+            .push_op_var(entry, OpKind::input("value", ValueType::Bool), true)
             .unwrap();
         value.set_concretetype(Some(LowLevelType::Bool));
         graph.push_inputarg_var(entry, value.clone());

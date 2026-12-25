@@ -48,6 +48,12 @@ impl<const N: usize> RegisterValues for [OpRef; N] {
 pub struct RegisterBank(Option<Rc<[Cell<OpRef>]>>, usize);
 
 #[cfg(test)]
+impl RegisterBank {
+    /// A bank with no registers, for a borrow that outlives its expression.
+    pub(crate) const EMPTY: Self = Self(None, 0);
+}
+
+#[cfg(test)]
 struct RegisterBankArea {
     ptr: *const Cell<OpRef>,
     len: usize,
