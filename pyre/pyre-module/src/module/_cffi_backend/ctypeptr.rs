@@ -8,7 +8,7 @@
 use pyre_interpreter::PyError;
 use pyre_object::PyObjectRef;
 use std::collections::HashSet;
-use std::ffi::{CString, c_int, c_void};
+use std::ffi::{c_int, c_void};
 use std::sync::{Mutex, OnceLock};
 
 use super::cdataobj::{self, W_CData};
@@ -183,6 +183,13 @@ pub(crate) fn initializer_unicode_too_long(ct: &W_CType, n: i64) -> PyObjectRef 
 #[majit_macros::dont_look_inside]
 pub(crate) fn bool_array_not_zero_or_one() -> PyObjectRef {
     PyError::value_error("an array of _Bool can only contain \\x00 or \\x01").to_exc_object()
+}
+
+/// The `oefmt` of `W_CTypePointer._prepare_pointer_call_argument`'s
+/// `ovfcheck`.
+#[majit_macros::dont_look_inside]
+pub(crate) fn array_size_overflow() -> PyObjectRef {
+    PyError::overflow_error("array size would overflow a ssize_t").to_exc_object()
 }
 
 /// `W_CTypeArray.convert_from_object`.
@@ -483,15 +490,11 @@ pub fn new_array_length(
             return Ok((w_value, s.len() as i64 + 1));
         }
         if pyre_object::unicodeobject::is_str(w_value) {
-            let value = pyre_object::w_str_get_wtf8(w_value);
             let item = item_of(ct)?;
-            let length: i64 = if item.size == 2 {
-                value
-                    .code_points()
-                    .map(|p| if p.to_u32() > 0xFFFF { 2 } else { 1 })
-                    .sum()
+            let length = if item.size == 2 {
+                super::wchar_helper::utf8_size_as_char16(pyre_object::w_str_get_wtf8(w_value))
             } else {
-                value.code_points().count() as i64
+                pyre_object::unicodeobject::w_str_len(w_value) as i64
             };
             return Ok((w_value, length + 1));
         }
@@ -690,16 +693,17 @@ pub unsafe fn pointer_convert_argument_from_object(
             // no non-moving pin, so this is that function's copy arm: the
             // tail from `offset`, null-terminated, freed after the call.
             let value = unsafe { pyre_object::bytesobject::w_bytes_data(offset.w_bytes) };
-            let tail = usize::try_from(offset.offset)
-                .ok()
-                .and_then(|start| value.get(start..))
-                .unwrap_or(&[]);
-            let buf = cdataobj::raw_alloc(tail.len() as i64 + 1, false)?;
-            unsafe {
-                std::ptr::copy_nonoverlapping(tail.as_ptr(), buf as *mut u8, tail.len());
-                (buf as *mut u8).add(tail.len()).write(0);
-                cdata.cast::<usize>().write_unaligned(buf);
-            }
+            let length = value.len() as i64;
+            let start = if offset.offset < 0 || offset.offset > length {
+                length
+            } else {
+                offset.offset
+            };
+            let size = length - start;
+            let buf = cdataobj::raw_alloc(size + 1, false)?;
+            misc::copy_string_to_raw(offset.w_bytes, buf, start as usize, size as usize);
+            misc::raw_write_u8(buf + size as usize, 0);
+            cdataobj::raw_write_ptr(cdata as usize, buf);
             unsafe { set_mustfree_flag(cdata, MUSTFREE_FREE) };
             return Ok(true);
         }
@@ -787,14 +791,10 @@ unsafe fn prepare_pointer_call_argument(
             // From a string, we add the null terminator.
             pyre_object::bytesobject::w_bytes_data(w_init).len() as i64 + 1
         } else if pyre_object::unicodeobject::is_str(w_init) {
-            let value = pyre_object::w_str_get_wtf8(w_init);
-            let n: i64 = if item.size == 2 {
-                value
-                    .code_points()
-                    .map(|p| if p.to_u32() > 0xFFFF { 2 } else { 1 })
-                    .sum()
+            let n = if item.size == 2 {
+                super::wchar_helper::utf8_size_as_char16(pyre_object::w_str_get_wtf8(w_init))
             } else {
-                value.code_points().count() as i64
+                pyre_object::unicodeobject::w_str_len(w_init) as i64
             };
             n + 1
         } else if ct.has(ctypeobj::CTypeFlags::FILE_PTR) {
@@ -815,10 +815,9 @@ unsafe fn prepare_pointer_call_argument(
     } else {
         return Ok(MUSTFREE_NOTHING);
     };
-    let datasize = length
-        .checked_mul(itemsize)
-        .filter(|&n| n >= 0)
-        .ok_or_else(|| PyError::overflow_error("array size would overflow a ssize_t"))?;
+    let Some(datasize) = length.checked_mul(itemsize) else {
+        return Err(unsafe { PyError::from_exc_object(array_size_overflow()) });
+    };
     let init_roots = pyre_object::gc_roots::push_roots();
     let init_slot = init_roots.base();
     let _ = init_roots.pin_root(w_init);
@@ -949,13 +948,6 @@ fn prepare_file_argument(w_fileobj: PyObjectRef) -> Result<*mut c_void, PyError>
     if fd < 0 {
         return Err(PyError::value_error("file has no OS file descriptor"));
     }
-    let w_mode = pyre_interpreter::baseobjspace::getattr_str(roots.get(file_slot), "mode")?;
-    let mode_slot = fd_slot + 1;
-    let _ = roots.pin_root(w_mode);
-    let mode = pyre_interpreter::baseobjspace::text_w(roots.get(mode_slot))?;
-    let mode = CString::new(mode.as_bytes())
-        .map_err(|_| PyError::value_error("embedded null character"))?;
-
     // `os.dup` — the C `FILE` gets a descriptor of its own, so closing either
     // side leaves the other usable.
     let fd = unsafe { rffi_dup(fd as c_int) };
@@ -965,7 +957,21 @@ fn prepare_file_argument(w_fileobj: PyObjectRef) -> Result<*mut c_void, PyError>
             "dup failed",
         ));
     }
-    let llf = unsafe { rffi_fdopen(fd, mode.as_ptr() as majit_rlib::rffi::CCHARP) };
+    let w_mode = pyre_interpreter::baseobjspace::getattr_str(roots.get(file_slot), "mode")?;
+    let mode_slot = fd_slot + 1;
+    let _ = roots.pin_root(w_mode);
+    let mode = pyre_interpreter::baseobjspace::text_w(roots.get(mode_slot))?;
+    let ll_mode = match majit_rlib::rffi::str2charp(mode.as_bytes(), true) {
+        Ok(ll_mode) => ll_mode,
+        Err(e) => {
+            return Err(pyre_interpreter::error::get_converted_unexpected_exception(
+                pyre_object::PY_NULL,
+                &e,
+            ));
+        }
+    };
+    let llf = unsafe { rffi_fdopen(fd, ll_mode) };
+    unsafe { majit_rlib::rffi::free_charp(ll_mode, true) };
     if llf.is_null() {
         let saved = majit_rlib::rposix::get_saved_errno();
         unsafe { rffi_close(fd) };
