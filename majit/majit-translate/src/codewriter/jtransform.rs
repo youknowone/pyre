@@ -7690,29 +7690,6 @@ impl<'a> Transformer<'a> {
                 let args = crate::model::call_arg_vars(args);
                 self.rewrite_op_direct_call(op, target, &args, result_ty, graph_name, graph)
             }
-            // `rpbc.py` `FunctionRepr.convert_to_concrete_llfn`: a PBC of one
-            // function has `lowleveltype = Void`, and `FunctionReprBase.call`
-            // emits `direct_call` of that function's constant.
-            OpKind::IndirectCall {
-                funcptr,
-                args,
-                graphs: Some(graphs),
-                result_ty,
-                ..
-            } if self.config.classify_calls
-                && graphs.len() == 1
-                && FunctionGraph::concretetype_of(funcptr) == crate::model::ConcreteType::Void =>
-            {
-                let direct = SpaceOperation {
-                    result: op.result.clone(),
-                    kind: OpKind::Call {
-                        target: CallTarget::from_call_path(&graphs[0]),
-                        args: crate::model::call_args(args.iter().cloned()),
-                        result_ty: result_ty.clone(),
-                    },
-                };
-                self.rewrite_operation(&direct, graph_name, graph)
-            }
             // ── rewrite_op_indirect_call ──
             // RPython jtransform.py. The MIR frontend emits
             // `{vtable}.method_*` FieldRead plus `OpKind::IndirectCall`
@@ -57930,6 +57907,7 @@ mod tests {
             },
         ]);
         graph.set_return(bb, None);
+        crate::translator::rtyper::rpbc::lower_indirect_calls(&mut graph, &cc);
         let config = GraphTransformConfig::default();
         let mut transformer = Transformer::new(&config).with_callcontrol(&mut cc);
         transformer.transform(&graph).graph
