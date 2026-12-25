@@ -5082,11 +5082,6 @@ where
             .metainterp_sd
             .with_opcode_implementations(|impls| impls.get(bytecode as usize).copied().flatten())
         {
-            Some(super::OPIMPL_TAG_RECORD_QUASIIMMUT_FIELD_IDD) => {
-                Self::opimpl_record_quasiimmut_field_idd
-            }
-            Some(super::OPIMPL_TAG_GETFIELD_RAW_R) => Self::opimpl_getfield_raw_r,
-            Some(super::OPIMPL_TAG_CURRENT_TRACE_LENGTH) => Self::opimpl_current_trace_length,
             Some(super::OPIMPL_TAG_NEWSTR_I) => Self::opimpl_newstr::<false>,
             Some(super::OPIMPL_TAG_NEWSTR_C) => Self::opimpl_newstr::<true>,
             Some(super::OPIMPL_TAG_STRSETITEM_RII) => Self::opimpl_strsetitem::<false, false>,

@@ -23635,8 +23635,7 @@ pub struct MetaInterpStaticData {
     ///
     /// Static `BC_*` bytes stay `None` and use `JitCodeMachine`'s
     /// `OPCODE_IMPLEMENTATIONS`. Assembler keys with no `BC_*`
-    /// (`record_quasiimmut_field/idd`, `getfield_raw_r/id>r`,
-    /// `current_trace_length/>i`, `newstr`, `strsetitem`) store an
+    /// (`newstr`, `strsetitem`) store an
     /// `OPIMPL_TAG_*` filled once by [`Self::setup_insns`].
     pub opcode_implementations: GilCell<Vec<Option<usize>>>,
     /// pyjitpl.py `setup_descrs(descrs)` — descriptor index table.
@@ -23899,23 +23898,17 @@ fn unique_effect_info_snapshots(
 /// `pyjitpl.py` `_get_opimpl_method` tags for assembler keys with no
 /// `BC_*`. `setup_insns` writes them into
 /// `MetaInterpStaticData.opcode_implementations`.
-pub(crate) const OPIMPL_TAG_RECORD_QUASIIMMUT_FIELD_IDD: usize = 1;
-pub(crate) const OPIMPL_TAG_GETFIELD_RAW_R: usize = 2;
-pub(crate) const OPIMPL_TAG_CURRENT_TRACE_LENGTH: usize = 3;
-pub(crate) const OPIMPL_TAG_NEWSTR_I: usize = 4;
-pub(crate) const OPIMPL_TAG_NEWSTR_C: usize = 5;
-pub(crate) const OPIMPL_TAG_STRSETITEM_RII: usize = 6;
-pub(crate) const OPIMPL_TAG_STRSETITEM_RCI: usize = 7;
-pub(crate) const OPIMPL_TAG_STRSETITEM_RIC: usize = 8;
-pub(crate) const OPIMPL_TAG_STRSETITEM_RCC: usize = 9;
+pub(crate) const OPIMPL_TAG_NEWSTR_I: usize = 1;
+pub(crate) const OPIMPL_TAG_NEWSTR_C: usize = 2;
+pub(crate) const OPIMPL_TAG_STRSETITEM_RII: usize = 3;
+pub(crate) const OPIMPL_TAG_STRSETITEM_RCI: usize = 4;
+pub(crate) const OPIMPL_TAG_STRSETITEM_RIC: usize = 5;
+pub(crate) const OPIMPL_TAG_STRSETITEM_RCC: usize = 6;
 
 /// `pyjitpl.py` `_get_opimpl_method(name, argcodes)` for keys the
 /// assembler numbered with `setdefault` rather than a `BC_*`.
 fn dynamic_opimpl_tag(key: &str) -> Option<usize> {
     match key {
-        "record_quasiimmut_field/idd" => Some(OPIMPL_TAG_RECORD_QUASIIMMUT_FIELD_IDD),
-        "getfield_raw_r/id>r" => Some(OPIMPL_TAG_GETFIELD_RAW_R),
-        "current_trace_length/>i" => Some(OPIMPL_TAG_CURRENT_TRACE_LENGTH),
         "newstr/i>r" => Some(OPIMPL_TAG_NEWSTR_I),
         "newstr/c>r" => Some(OPIMPL_TAG_NEWSTR_C),
         "strsetitem/rii" => Some(OPIMPL_TAG_STRSETITEM_RII),
@@ -24804,8 +24797,22 @@ impl MetaInterpStaticData {
         // keys store an OPIMPL_TAG_* resolved once from the key.
         let mut implementations = vec![None; table_len];
         for (key, &value) in insns.iter() {
+            // `assert self.opcode_implementations[value] is None`. A static
+            // key leaves its slot `None` here, so its name stands for it.
+            assert!(
+                names[value as usize] == "?",
+                "{key} is numbered {value}, like {}",
+                names[value as usize]
+            );
             names[value as usize] = key.clone();
-            implementations[value as usize] = dynamic_opimpl_tag(key);
+            let tag = dynamic_opimpl_tag(key);
+            // The table the assertion above reads does not hold a `BC_*`
+            // byte whose key was never emitted; its handler is static.
+            assert!(
+                tag.is_none() || !majit_jitcode::insns::is_reserved_opcode_byte(value),
+                "{key} is numbered {value}, which belongs to a static opcode"
+            );
+            implementations[value as usize] = tag;
         }
         // GilCell borrow ends before return; this write must not run Python, release the GIL, or re-enter the JIT.
         unsafe {
@@ -33623,17 +33630,31 @@ mod metainterp_static_data_tests {
         let _test_gil = crate::test_gil();
         let sd = MetaInterpStaticData::new();
         let mut insns: indexmap::IndexMap<String, u8> = indexmap::IndexMap::new();
-        insns.insert("current_trace_length/>i".to_string(), 7);
-        insns.insert("record_quasiimmut_field/idd".to_string(), 8);
-        insns.insert("getfield_raw_r/id>r".to_string(), 9);
+        insns.insert("newstr/i>r".to_string(), 47);
+        insns.insert("strsetitem/rii".to_string(), 48);
         insns.insert("live/".to_string(), 1);
         sd.setup_insns(&insns);
         sd.with_opcode_implementations(|impls| {
-            assert_eq!(impls[7], Some(OPIMPL_TAG_CURRENT_TRACE_LENGTH));
-            assert_eq!(impls[8], Some(OPIMPL_TAG_RECORD_QUASIIMMUT_FIELD_IDD));
-            assert_eq!(impls[9], Some(OPIMPL_TAG_GETFIELD_RAW_R));
+            assert_eq!(impls[47], Some(OPIMPL_TAG_NEWSTR_I));
+            assert_eq!(impls[48], Some(OPIMPL_TAG_STRSETITEM_RII));
             assert_eq!(impls[1], None);
         });
+    }
+
+    #[test]
+    #[should_panic(expected = "belongs to a static opcode")]
+    fn setup_insns_refuses_a_dynamic_key_on_a_static_opcode() {
+        let _test_gil = crate::test_gil();
+        let insns = [("newstr/i>r".to_string(), crate::jitcode::insns::BC_LIVE)];
+        MetaInterpStaticData::new().setup_insns(&insns.into_iter().collect());
+    }
+
+    #[test]
+    #[should_panic(expected = "strsetitem/rii is numbered 47, like newstr/i>r")]
+    fn setup_insns_refuses_two_keys_with_one_number() {
+        let _test_gil = crate::test_gil();
+        let insns = ["newstr/i>r", "strsetitem/rii"].map(|key| (key.to_string(), 47));
+        MetaInterpStaticData::new().setup_insns(&insns.into_iter().collect());
     }
 
     #[test]
