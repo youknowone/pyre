@@ -255,9 +255,6 @@ fn is_std_vec_extend_from_slice_requires_vec_identity() {
         "Vec",
         "extend_from_slice",
     ])));
-    assert!(super::is_std_vec_extend_from_slice_name(
-        "alloc::vec::<Impl>::extend_from_slice"
-    ));
     assert!(!super::is_std_vec_extend_from_slice(&path(&[
         "extend_from_slice"
     ])));
@@ -270,9 +267,6 @@ fn is_std_vec_extend_from_slice_requires_vec_identity() {
         "bytes",
         "extend_from_slice",
     ])));
-    assert!(!super::is_std_vec_extend_from_slice_name(
-        "mycrate::extend_from_slice"
-    ));
 }
 
 #[test]
@@ -351,26 +345,6 @@ fn rust_vec_clone_path_accepts_inherent_and_trait_impl_spellings() {
         "core::clone::impls::<Impl>::clone"
     ));
     assert!(!super::rust_vec_clone_path("core::clone::<Impl>::clone"));
-}
-
-#[test]
-fn rust_vec_clone_from_path_accepts_inherent_and_trait_impl_spellings() {
-    for path in [
-        "alloc::vec::<Impl>::clone_from",
-        "alloc::vec::Vec::clone_from",
-        "vec::Vec::clone_from",
-        "vec::Vec::<impl core::clone::Clone<alloc::vec::Vec<v0,v1>>>::clone_from",
-        "alloc::vec::Vec::<impl core::clone::Clone<alloc::vec::Vec<v0,v1>>>::clone_from",
-        "alloc::vec::<Impl>::clone_from__spec_deadbeef",
-    ] {
-        assert!(super::rust_vec_clone_from_path(path), "{path}");
-    }
-    assert!(!super::rust_vec_clone_from_path(
-        "alloc::vec::<Impl>::clone"
-    ));
-    assert!(!super::rust_vec_clone_from_path(
-        "core::clone::impls::<Impl>::clone_from"
-    ));
 }
 
 fn one_word_item_ty() -> serde_json::Value {

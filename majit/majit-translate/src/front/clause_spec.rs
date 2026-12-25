@@ -1834,10 +1834,6 @@ fn debruijn_var(var: &Value) -> Option<(u64, usize)> {
         .map(|index| (0, index as usize))
 }
 
-fn mentions_own_clause(v: &Value, llbc: &Llbc, space: Space) -> bool {
-    mentions_own_clause_at(v, llbc, space, None, 0, 0)
-}
-
 fn mentions_own_clause_at(
     v: &Value,
     llbc: &Llbc,
@@ -3906,7 +3902,14 @@ mod tests {
         });
         let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture");
         let shared = llbc.dedup_body(11).expect("dedup 11").clone();
-        assert!(mentions_own_clause(&shared, &llbc, Space::Ty));
+        assert!(mentions_own_clause_at(
+            &shared,
+            &llbc,
+            Space::Ty,
+            None,
+            0,
+            0
+        ));
         assert!(contains_depth0_var(&shared, &llbc, Space::Ty, None, 0));
         let fd = llbc.fn_by_id(0).expect("f");
         let copied =

@@ -7837,27 +7837,6 @@ pub(crate) fn sum_shell_discriminant_type<'a>(discr_ty: Option<&'a str>) -> &'a 
     }
 }
 
-/// Byte size of the explicit `Result` / `Option` shell that carries
-/// `field_offsets`.
-///
-/// The shell is a non-overlapping `[tag@0 | payload@WORD | ...]` laid out by this
-/// module rather than borrowed from Rust's enum layout, so its size follows
-/// from the offsets recorded for it: the last field's offset plus its word.
-/// A fixed 2*WORD would truncate any shell that ever records more than one payload
-/// word.  The floor keeps a tag-only shell at the full `[tag | payload]` width,
-/// matching the `size.max(2*WORD)` the codewriter applies to the same shell.
-pub(crate) fn sum_shell_size_for(
-    field_offsets: &std::collections::HashMap<String, u64>,
-    word: u64,
-) -> u64 {
-    let min = word.saturating_mul(2);
-    field_offsets
-        .values()
-        .copied()
-        .max()
-        .map_or(min, |last| last.saturating_add(word).max(min))
-}
-
 /// STRUCT alignment of the explicit shell (`lltype.py`
 /// `Struct._compute_ll_sizes`): max of each field's scalar align, at
 /// least WORD. An i64 payload is 8-aligned; a GCREF payload is WORD.
@@ -13352,14 +13331,12 @@ pub(crate) use self::desugar::callee::{
 pub use self::desugar::callee::{harvest_path_for_fun_decl, registered_path_for_fun_decl};
 pub(crate) use self::desugar::rewire::{
     AggregateCtor, AggregateShape, emit_aggregate_value, f1_len_or_null,
-    is_core_clone_impls_clone_path, is_core_default_path, is_core_option_clone_path,
-    link_arg_is_zero_word, operand_is_null_word,
+    is_core_clone_impls_clone_path, is_core_default_path, link_arg_is_zero_word,
+    operand_is_null_word,
 };
 #[cfg(test)]
 pub(crate) use self::frame_box::{ErasedTyRef, erased_tyref_lowering};
 pub(crate) use self::gc_root_registration::tyref_needs_drop_glue;
-#[cfg(test)]
-pub(crate) use self::gcroot::tyref_contains_root_scope;
 pub(crate) use self::gcroot::{
     OWNER_ROOT_DECLARED_PATH, ROOT_SCOPE_CLOSE, RootStackAnalyzer,
     harvest_root_stack_touching_paths_with, harvest_scope_owning_identities_with,
@@ -13377,6 +13354,8 @@ pub use self::gcroot::{
 #[cfg(test)]
 pub(crate) use self::lltype::harvest_freeze_classes_from_llbcs;
 #[cfg(test)]
+pub(crate) use self::lltype::is_refcount_header_instantiation;
+#[cfg(test)]
 pub(crate) use self::lltype::type_decl_nullable_str_enum;
 pub(crate) use self::lltype::{
     NullableStrEnum, RPY_LIST_OF_STR, STR_FAMILY_DECLARED_PATHS, STR_LENGTH_FIELD_CLASS_ROOTS,
@@ -13389,7 +13368,7 @@ pub(crate) use self::lltype::{
     host_rthread_threadlocalref_llop, impl_method_owner_for_fundecl, impl_owner_from_item_meta,
     int_result_token_kind, is_cow_str_family_class_root, is_flattened_storage_leaf,
     is_mut_ref_cell_name, is_niche_option_gc_payload_spelling, is_oparg_newtype_spelling,
-    is_os_path_family_root, is_raw_ptr_to_str_family_spelling, is_refcount_header_instantiation,
+    is_os_path_family_root, is_raw_ptr_to_str_family_spelling,
     is_refcount_header_or_thin_handle_path, is_rstr_str_family_spelling,
     is_rstr_str_layout_declaration, is_rust_heap_string_root, is_rustc_pointer_niche_spelling,
     is_str_family_class_root, is_str_length_field_class_root, is_str_oopspec_class_root,

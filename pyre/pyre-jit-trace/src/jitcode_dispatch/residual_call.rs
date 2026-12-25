@@ -2498,7 +2498,6 @@ fn blackhole_level_starts(
     in_flight_callee_may_raise: bool,
 ) -> Option<Vec<usize>> {
     let code = &frame.jitcode.code;
-    let jitcode = frame.jitcode.as_ref();
     blackhole_scan_root_pcs(frame)
         .into_iter()
         .map(|start| {

@@ -18845,134 +18845,12 @@ fn list_append_journal_push_re_reads_owner_root_after_forward() {
 }
 
 #[test]
-fn pop_end_journal_rollback_restores_item_and_length() {
+fn append_journal_rollback_undoes_appends_in_reverse_order() {
     let _test_gil = crate::TestGilGuard::acquire();
     use pyre_object::listobject::{
         ListStrategy, W_ListObject, ll_list_int_getitem_fast, w_list_len, w_list_new_with_strategy,
     };
-    use pyre_object::{w_int_new, w_list_pop_end};
-
-    super::fbw_store_journal_reset();
-    let list = w_list_new_with_strategy(
-        vec![w_int_new(10), w_int_new(20), w_int_new(30)],
-        ListStrategy::Integer,
-    );
-    let len_before = unsafe { w_list_len(list) };
-    let raw_item =
-        unsafe { ll_list_int_getitem_fast(&*(list as *const W_ListObject), len_before - 1) };
-    unsafe { w_list_pop_end(list) };
-    super::fbw_list_journal_push_pop_end(list, len_before, w_int_new(raw_item));
-    assert_eq!(unsafe { w_list_len(list) }, len_before - 1);
-
-    super::fbw_store_journal_rollback();
-    assert_eq!(unsafe { w_list_len(list) }, len_before);
-    assert_eq!(
-        unsafe { ll_list_int_getitem_fast(&*(list as *const W_ListObject), len_before - 1) },
-        raw_item
-    );
-}
-
-#[test]
-fn pop_end_journal_rollback_grows_shrunken_integer_backing() {
-    let _test_gil = crate::TestGilGuard::acquire();
-    // `ll_pop_default` ends in `_ll_resize_le`. A 1-element Integer list
-    // whose backing is at least 4 slots shrinks to the prebuilt empty array
-    // (`capacity 0`). Rollback must `_ll_resize_ge` before the fast store
-    // (`rlist.py ll_append`).
-    use pyre_object::listobject::{
-        W_ListObject, ll_list_int_getitem_fast, w_list_allocated, w_list_len,
-        w_list_new_with_sizehint,
-    };
-    use pyre_object::{w_int_new, w_list_append, w_list_pop_end};
-
-    super::fbw_store_journal_reset();
-    let list = w_list_new_with_sizehint(4);
-    unsafe { w_list_append(list, w_int_new(7)) };
-    assert!(
-        unsafe { w_list_allocated(list) } >= 4,
-        "sizehint-4 Integer list must start with backing capacity >= 4"
-    );
-    let w_item = unsafe { w_list_pop_end(list) }.unwrap();
-    assert!(
-        unsafe { w_list_allocated(list) } < 1,
-        "shrinking last-item pop must drop the backing below length_before"
-    );
-    super::fbw_list_journal_push_pop_end(list, 1, w_item);
-    super::fbw_store_journal_rollback();
-    assert_eq!(unsafe { w_list_len(list) }, 1);
-    assert_eq!(
-        unsafe { ll_list_int_getitem_fast(&*(list as *const W_ListObject), 0) },
-        7
-    );
-}
-
-#[test]
-fn pop_end_journal_rollback_grows_shrunken_object_backing() {
-    let _test_gil = crate::TestGilGuard::acquire();
-    // Same shrink-then-reappend contract for Object storage: a 1-element
-    // Object list with capacity >= 4 is left on the prebuilt empty items
-    // block, so rollback must `_ll_resize_ge` before `ll_setitem_fast`.
-    use pyre_object::listobject::{w_list_allocated, w_list_len, w_list_new_object_with_sizehint};
-    use pyre_object::{w_list_append, w_list_getitem, w_list_pop_end, w_str_new};
-
-    super::fbw_store_journal_reset();
-    let list = w_list_new_object_with_sizehint(4);
-    unsafe { w_list_append(list, w_str_new("item")) };
-    assert!(
-        unsafe { w_list_allocated(list) } >= 4,
-        "sizehint-4 Object list must start with backing capacity >= 4"
-    );
-    let w_item = unsafe { w_list_pop_end(list) }.unwrap();
-    assert!(
-        unsafe { w_list_allocated(list) } < 1,
-        "shrinking last-item pop must drop the backing below length_before"
-    );
-    super::fbw_list_journal_push_pop_end(list, 1, w_item);
-    super::fbw_store_journal_rollback();
-    assert_eq!(unsafe { w_list_len(list) }, 1);
-    let restored = unsafe { w_list_getitem(list, 0) }.unwrap();
-    assert_eq!(
-        unsafe { pyre_object::w_str_get_value_opt(restored) },
-        Some("item")
-    );
-}
-
-#[test]
-fn pop_end_journal_rollback_after_strategy_switch() {
-    let _test_gil = crate::TestGilGuard::acquire();
-    use pyre_object::listobject::{
-        ListStrategy, W_ListObject, ll_list_int_getitem_fast, w_list_len, w_list_new_with_strategy,
-        w_list_uses_object_storage,
-    };
-    use pyre_object::{w_int_get_value, w_int_new, w_list_append, w_list_getitem, w_list_pop_end};
-
-    super::fbw_store_journal_reset();
-    let list = w_list_new_with_strategy(
-        vec![w_int_new(10), w_int_new(20), w_int_new(30)],
-        ListStrategy::Integer,
-    );
-    let len_before = unsafe { w_list_len(list) };
-    let raw_item =
-        unsafe { ll_list_int_getitem_fast(&*(list as *const W_ListObject), len_before - 1) };
-    unsafe { w_list_pop_end(list) };
-    super::fbw_list_journal_push_pop_end(list, len_before, w_int_new(raw_item));
-
-    unsafe { w_list_append(list, pyre_object::w_str_new("strategy switch")) };
-    assert!(unsafe { w_list_uses_object_storage(list) });
-
-    super::fbw_store_journal_rollback();
-    assert_eq!(unsafe { w_list_len(list) }, len_before);
-    let restored = unsafe { w_list_getitem(list, (len_before - 1) as i64).unwrap() };
-    assert_eq!(unsafe { w_int_get_value(restored) }, raw_item);
-}
-
-#[test]
-fn interleaved_append_pop_journal_rollback_restores_original() {
-    let _test_gil = crate::TestGilGuard::acquire();
-    use pyre_object::listobject::{
-        ListStrategy, W_ListObject, ll_list_int_getitem_fast, w_list_len, w_list_new_with_strategy,
-    };
-    use pyre_object::{w_int_new, w_list_append, w_list_pop_end};
+    use pyre_object::{w_int_new, w_list_append};
 
     super::fbw_store_journal_reset();
     let original = [10, 20, 30];
@@ -18985,21 +18863,11 @@ fn interleaved_append_pop_journal_rollback_restores_original() {
     super::fbw_list_journal_push_append(list, len_before_append);
     unsafe { w_list_append(list, w_int_new(40)) };
 
-    let len_before_pop = unsafe { w_list_len(list) };
-    let raw_item =
-        unsafe { ll_list_int_getitem_fast(&*(list as *const W_ListObject), len_before_pop - 1) };
-    unsafe { w_list_pop_end(list) };
-    super::fbw_list_journal_push_pop_end(list, len_before_pop, w_int_new(raw_item));
-
     let len_before_append = unsafe { w_list_len(list) };
     super::fbw_list_journal_push_append(list, len_before_append);
     unsafe { w_list_append(list, w_int_new(50)) };
 
-    let len_before_pop = unsafe { w_list_len(list) };
-    let raw_item =
-        unsafe { ll_list_int_getitem_fast(&*(list as *const W_ListObject), len_before_pop - 1) };
-    unsafe { w_list_pop_end(list) };
-    super::fbw_list_journal_push_pop_end(list, len_before_pop, w_int_new(raw_item));
+    assert_eq!(unsafe { w_list_len(list) }, 5);
 
     super::fbw_store_journal_rollback();
     assert_eq!(unsafe { w_list_len(list) }, original.len());

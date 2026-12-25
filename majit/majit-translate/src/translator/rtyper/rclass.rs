@@ -72,10 +72,8 @@ use crate::annotator::classdesc::{ClassDef, ClassDesc, ClassDictEntry};
 pub(crate) use crate::annotator::description::ClassDefKey;
 use crate::annotator::description::DescEntry;
 use crate::annotator::model::{DescKind, SomeInstance, SomePBC, SomeValue};
-use crate::codewriter::type_state::ConcreteType;
 use crate::flowspace::model::{ConstValue, Constant, Hlvalue, HostObject, Variable};
 use crate::front::semantic::LayoutKind;
-use crate::model::{BlockId, FunctionGraph, OpKind, SpaceOperation};
 use crate::translator::rtyper::error::TyperError;
 use crate::translator::rtyper::lltypesystem::lltype::{
     self, _ptr, ForwardReference, GcKind, LowLevelType, Ptr, PtrTarget, RUNTIME_TYPE_INFO, Struct,
@@ -2650,15 +2648,6 @@ impl InstanceRepr {
             .as_ref()
             .map(|cd| cd.borrow().name.clone())
             .unwrap_or_default()
-    }
-
-    /// This repr as the `Arc` cached in `rtyper.instance_reprs`.
-    fn arc_self(&self) -> Result<Arc<InstanceRepr>, TyperError> {
-        let rtyper = self
-            .rtyper
-            .upgrade()
-            .ok_or_else(|| TyperError::message("InstanceRepr.arc_self: rtyper weak ref expired"))?;
-        getinstancerepr(&rtyper, self.classdef.as_ref(), self.gcflavor)
     }
 
     fn no_typeptr_error(&self, op: &str) -> TyperError {

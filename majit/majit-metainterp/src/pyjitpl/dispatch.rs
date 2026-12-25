@@ -9961,7 +9961,10 @@ mod tests {
         let frames = ctx.aborted_framestack.as_ref().expect("committed prefix");
         assert_eq!(frames.frames.last().unwrap().pc, call_pc);
         assert_eq!(frames.frames.last().unwrap().code_cursor, call_pc);
-        crate::take_residual_committed();
+        assert!(
+            !crate::take_residual_committed(),
+            "the abort consumed the committed flag"
+        );
     }
 
     /// Production `ClosureRuntimeWithResolver` leaves `portal_jitcode` None

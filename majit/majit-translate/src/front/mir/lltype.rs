@@ -11483,26 +11483,6 @@ pub(in crate::front::mir) fn is_first_struct_field(field_idx: usize, offset: Opt
     field_idx == 0 && offset == Some(0)
 }
 
-/// Whether field `field_idx` of `td` is `_first_struct` at offset 0 of the
-/// object (`lltype.py` `Struct._first_struct`).
-///
-/// Declared field 0 with recorded offset `Some(0)` is `_first_struct`. A
-/// later field (`field_idx != 0`) is composition even when `repr(Rust)` places
-/// it at offset 0. An unknown Charon offset of declaration-order field 0 is
-/// treated as offset 0 (`_note_inlined_into` of the first field); a recorded
-/// nonzero offset or a later field with unknown offset is not. OnceLock
-/// payload offset still uses [`type_decl_struct_field_offset`] alone
-/// (`oncelock_fn_payload_offset`): that field is not field 0.
-pub(in crate::front::mir) fn type_decl_field_at_offset_zero(
-    td: &TypeDecl,
-    llbc: &Llbc,
-    field_idx: usize,
-) -> bool {
-    match type_decl_struct_field_offset(td, llbc, field_idx) {
-        Some(off) => is_first_struct_field(field_idx, Some(off)),
-        None => field_idx == 0,
-    }
-}
 fn usize_tyref() -> TyRef {
     serde_json::from_value(serde_json::json!({
         "Scalar": {"Integer": {"Unsigned": "Usize"}}

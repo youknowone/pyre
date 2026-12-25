@@ -148,9 +148,6 @@ enum Leaf {
     /// `slot_from_cached` / `shadow_stack_slot`: the slot handle. Dead once
     /// a reload answers the frame the body already holds.
     ResolveSlot,
-    /// `shadow_stack::push`: dest is the slot index, the value occupies that
-    /// slot. Distinct from `Pin`, whose dest is the value itself.
-    PushIndex,
     /// `gc_current_object_address`: dest is a copy of the argument. A jitcode
     /// already roots the live word on the jitframe gcmap, so the query is
     /// `gc_restore_root` identity (`history.py` `getkind` of the GCREF).
@@ -2638,7 +2635,7 @@ fn classify_or_look_through_with_root_stack(
     }
     // FrameAnchor ops are identities of the frame, not shadow-stack leaves.
     // Looking through a helper that still pushes the native slot would
-    // paint the call as `PushIndex` / `Get` / `Close`.
+    // paint the call as `Get` / `Close`.
     if call_is_anchor_identity(call, llbc) {
         return None;
     }
@@ -5600,34 +5597,6 @@ fn run_erase_walk(cx: &mut EraseWalk<'_>) -> Result<(), Refusal> {
                             stmts.push(assign_json(dest_json.clone(), zero_use(&dest_json["ty"])));
                         }
                     }
-                    Leaf::PushIndex => {
-                        let value = &args_json[arg0];
-                        let ty = value
-                            .as_object()
-                            .and_then(|m| m.values().next())
-                            .and_then(|p| p.get("ty"))
-                            .cloned()
-                            .ok_or("pin-value-untyped")?;
-                        cx.ensure_slot_ty(ty.clone());
-                        cx.record_slot_ty(depth, &ty)?;
-                        if cx.emit() {
-                            let copied = copy_operand_json(value);
-                            stmts.push(assign_json(
-                                local_place_json(cx.slot_local(depth), &ty),
-                                json!({ "Use": [copied, "Yes"] }),
-                            ));
-                        }
-                        cx.bind(
-                            dest.ok_or("index-dest-projected")?,
-                            Special::Index {
-                                k: depth,
-                                relative: false,
-                                floor: 0,
-                            },
-                        )?;
-                        pin_depth(&mut depth, &mut lo, 1);
-                        cx.bump_slot_count(depth);
-                    }
                     Leaf::Identity => {
                         if cx.emit() {
                             let src = copy_operand_json(&args_json[arg0]);
@@ -7474,7 +7443,6 @@ fn independent_leaf_plan(
             | Leaf::SlotTop
             | Leaf::CacheSlot
             | Leaf::ResolveSlot
-            | Leaf::PushIndex
             | Leaf::RawPush
             | Leaf::RawGet
             | Leaf::RawPopTo
@@ -8360,10 +8328,7 @@ pub(super) fn body_packages_leftover_index_in_returned_guard(
         let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc) else {
             continue;
         };
-        if !matches!(
-            classify_call(call, llbc),
-            Some((Leaf::PushIndex | Leaf::RawPush, false))
-        ) {
+        if !matches!(classify_call(call, llbc), Some((Leaf::RawPush, false))) {
             continue;
         }
         if let Some(dest) = place_local(&call.dest) {
@@ -9338,13 +9303,6 @@ fn stack_walk_with_getters(
                                 }
                             }
                             Leaf::Pin | Leaf::ItemsPush => depth = depth.add(1),
-                            Leaf::PushIndex => {
-                                saw_open = true;
-                                if let Some(dest) = place_local(&call.dest) {
-                                    indices.insert(dest, depth);
-                                }
-                                depth = depth.add(1);
-                            }
                             Leaf::Publish => {
                                 let slice = call.args.get(arg0).and_then(operand_local);
                                 if let Some(n) = resolve_published_array_len(block, slice) {

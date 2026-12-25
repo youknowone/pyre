@@ -2538,7 +2538,6 @@ fn prebuilt_scalar_size(ty: &str) -> Option<usize> {
 
 #[derive(Clone)]
 struct InternedPrebuiltEntry {
-    classdef: Rc<RefCell<ClassDef>>,
     host: HostObject,
     source: Arc<InternedPrebuilt>,
 }
@@ -3455,7 +3454,6 @@ impl Bookkeeper {
         self.interned_prebuilts.borrow_mut().insert(
             cache_key,
             InternedPrebuiltEntry {
-                classdef: Rc::clone(classdef),
                 host: host.clone(),
                 source: prebuilt.clone(),
             },
@@ -3586,79 +3584,6 @@ impl Bookkeeper {
             return false;
         }
         true
-    }
-
-    /// `signature.py` `annotation` rejects SomeInstance for a frozen class;
-    /// `bookkeeper.py` `immutablevalue` represents each prebuilt by its FrozenDesc.
-    /// A leftover frozen-class input is the union of those prebuilts, including
-    /// subclasses, rather than an invented generic instance or chosen address.
-    pub(crate) fn interned_prebuilt_union(
-        self: &Rc<Self>,
-        classdef: &Rc<RefCell<ClassDef>>,
-    ) -> Result<Option<SomeValue>, AnnotatorError> {
-        if !self.classdef_is_freeze(classdef) {
-            return Ok(None);
-        }
-        self.discover_prebuilt_fields();
-        let hosts: Vec<HostObject> = self
-            .interned_prebuilts
-            .borrow()
-            .values()
-            .filter(|entry| entry.classdef.borrow().issubclass(classdef))
-            .map(|entry| entry.host.clone())
-            .collect();
-        let values = hosts
-            .into_iter()
-            .map(|host| self.immutablevalue(&ConstValue::HostObject(host)))
-            .collect::<Result<Vec<_>, _>>()?;
-        super::model::unionof(values.iter())
-            .map(Some)
-            .map_err(|err| AnnotatorError::new(err.to_string()))
-    }
-
-    /// Follow only fields of typed live roots and the objects they reach.
-    /// Untyped pointer notes cannot establish their parent's class or layout.
-    /// `InstanceSource.s_get_value` supplies the same live getattr reader.
-    fn discover_prebuilt_fields(self: &Rc<Self>) {
-        let _position = self.at_position(None);
-        let mut visited = HashSet::new();
-        loop {
-            let pending: Vec<_> = self
-                .interned_prebuilts
-                .borrow()
-                .iter()
-                .filter(|(key, _)| !visited.contains(*key))
-                .map(|(key, entry)| (*key, Arc::clone(&entry.source)))
-                .collect();
-            if pending.is_empty() {
-                break;
-            }
-            for (key, source) in pending {
-                visited.insert(key);
-                let mut names: Vec<String> = source
-                    .layout
-                    .iter()
-                    .filter(|field| field.pointer)
-                    .map(|field| field.name.clone())
-                    .collect();
-                // Explicit live pointer notes are cached by intern_prebuilt_host
-                // only after checking this particular owner's declared rows.
-                names.extend(
-                    source
-                        .fields
-                        .lock()
-                        .unwrap_or_else(|err| err.into_inner())
-                        .iter()
-                        .filter(|(_, value)| matches!(value, ConstValue::HostObject(_)))
-                        .map(|(name, _)| name.clone()),
-                );
-                names.sort();
-                names.dedup();
-                for name in names {
-                    let _ = source.get(&name);
-                }
-            }
-        }
     }
 
     /// Live addresses in `interned_prebuilts` (`bookkeeper.py` `descs`
@@ -12590,13 +12515,6 @@ mod tests {
             matches!(folded, Some(SomeValue::PBC(_))),
             "freeze PBC recast to its class is identity, got {folded:?}"
         );
-        let unique = bk
-            .interned_prebuilt_union(&classdef)
-            .expect("unique interned");
-        assert!(
-            matches!(unique, Some(SomeValue::PBC(_))),
-            "one interned freeze prebuilt is unique, got {unique:?}"
-        );
         let later_cd = bk.getuniqueclassdef(&later).expect("later classdef");
         let recast = bk
             .try_intern_freeze_cast(&later_cd, &s)
@@ -12604,13 +12522,6 @@ mod tests {
         assert!(
             recast.is_none(),
             "freeze PBC must not intern as a different freeze class, got {recast:?}"
-        );
-        bk.intern_prebuilt_instance(0x2000, &classdef)
-            .expect("second intern");
-        let unique_two = bk.interned_prebuilt_union(&classdef).expect("two interned");
-        assert!(
-            matches!(unique_two, Some(SomeValue::PBC(ref pbc)) if pbc.descriptions.len() == 2 && !pbc.is_constant()),
-            "two interned freeze addresses form a union, got {unique_two:?}"
         );
     }
 
@@ -13074,164 +12985,6 @@ mod tests {
             "freeze nested field still interns, got {cache:?}"
         );
         let _ = nested;
-    }
-
-    #[test]
-    fn interned_prebuilt_union_walks_typed_roots_not_field_names() {
-        use crate::annotator::model::SomeObjectTrait;
-        use crate::front::StructFieldRegistry;
-        use crate::translator::rtyper::lltypesystem::lltype::GcKind;
-
-        #[repr(C)]
-        struct Child {
-            link: *const Child,
-        }
-        #[repr(C)]
-        struct Root {
-            edge: *const Child,
-        }
-        #[repr(C)]
-        struct Other {
-            value: i64,
-        }
-        #[repr(C)]
-        struct Unrelated {
-            link: *const Other,
-        }
-        let mut child = Box::new(Child {
-            link: std::ptr::null(),
-        });
-        child.link = &*child;
-        let root = Box::new(Root { edge: &*child });
-        let other = Box::new(Other { value: 17 });
-        let unrelated = Box::new(Unrelated { link: &*other });
-        let bk = bk();
-        let mut registry = StructFieldRegistry::default();
-        registry.fields.insert(
-            "WalkChild".into(),
-            vec![("link".into(), "*const WalkChild".into())],
-        );
-        registry.fields.insert(
-            "WalkRoot".into(),
-            vec![("edge".into(), "*const WalkChild".into())],
-        );
-        registry
-            .fields
-            .insert("WalkOther".into(), vec![("value".into(), "i64".into())]);
-        registry.fields.insert(
-            "WalkUnrelated".into(),
-            vec![("link".into(), "*const WalkOther".into())],
-        );
-        bk.set_struct_fields(Rc::new(registry));
-        bk.set_freeze_classes(HashMap::from([
-            ("WalkChild".into(), true),
-            ("WalkRoot".into(), true),
-            ("WalkOther".into(), true),
-            ("WalkUnrelated".into(), true),
-        ]));
-        let child_id = majit_ir::descr::StructId::from_canonical("WalkChild");
-        let root_id = majit_ir::descr::StructId::from_canonical("WalkRoot");
-        let _ids = crate::test_support::register_struct_ids_serialized(HashMap::from([
-            ("WalkChild".to_string(), Some(child_id)),
-            ("WalkRoot".to_string(), Some(root_id)),
-        ]));
-        fn pointer_layout<T>(name: &str, offset: usize) -> crate::call::StructLayout {
-            crate::call::StructLayout {
-                size: std::mem::size_of::<T>(),
-                align: std::mem::align_of::<T>(),
-                gckind: GcKind::Gc,
-                repr_transparent: false,
-                fields: vec![crate::call::StructFieldLayout {
-                    name: name.into(),
-                    offset,
-                    size: std::mem::size_of::<usize>(),
-                    flag: majit_ir::descr::ArrayFlag::Signed,
-                    field_type: majit_ir::value::Type::Ref,
-                    rank: None,
-                }],
-                host: None,
-                ll_struct: RefCell::new(None),
-                ll_struct_by_args: RefCell::new(HashMap::new()),
-            }
-        }
-        let mut control = crate::call::CallControl::new();
-        control.set_struct_layout(
-            child_id,
-            pointer_layout::<Child>("link", std::mem::offset_of!(Child, link)),
-        );
-        control.set_struct_layout(
-            root_id,
-            pointer_layout::<Root>("edge", std::mem::offset_of!(Root, edge)),
-        );
-        bk.set_struct_layouts(control.struct_layouts_handle());
-        let child_cd = bk.getuniqueclassdef_for_struct_root("WalkChild").unwrap();
-        let unrelated_cd = bk
-            .getuniqueclassdef_for_struct_root("WalkUnrelated")
-            .unwrap();
-        let unrelated_addr = &*unrelated as *const Unrelated as i64;
-        // This real owner's `link` is WalkOther, despite WalkChild also having
-        // a field named `link`. Neither address is evidence of a WalkChild.
-        bk.note_prebuilt_ptr_field(unrelated_addr, "link", &*other as *const Other as i64);
-        bk.intern_prebuilt_host(unrelated_addr, &unrelated_cd)
-            .unwrap();
-        assert!(matches!(
-            bk.interned_prebuilt_union(&child_cd).unwrap(),
-            Some(SomeValue::Impossible)
-        ));
-
-        let root_cd = bk.getuniqueclassdef_for_struct_root("WalkRoot").unwrap();
-        bk.intern_prebuilt_host(&*root as *const Root as i64, &root_cd)
-            .unwrap();
-        // No pointer note for edge: discovery must use the real layout reader.
-        let Some(SomeValue::PBC(pbc)) = bk.interned_prebuilt_union(&child_cd).unwrap() else {
-            panic!("typed root must discover the child");
-        };
-        assert_eq!(pbc.descriptions.len(), 1);
-        assert!(pbc.is_constant());
-        let host = pbc.descriptions.values().next().unwrap().pyobj().unwrap();
-        assert_eq!(host.live_ref_addr(), Some(&*child as *const Child as i64));
-        assert_eq!(
-            host,
-            bk.intern_prebuilt_host(&*child as *const Child as i64, &child_cd)
-                .unwrap()
-        );
-        assert_eq!(
-            bk.interned_prebuilt_union(&child_cd).unwrap(),
-            Some(SomeValue::PBC(pbc))
-        );
-    }
-
-    #[test]
-    fn interned_prebuilt_union_includes_subclasses() {
-        use crate::annotator::model::SomeObjectTrait;
-        let bk = bk();
-        let base = HostObject::new_class("FrozenUnionBase", vec![]);
-        let sub = HostObject::new_class("FrozenUnionSub", vec![base.clone()]);
-        bk.set_freeze_classes(HashMap::from([
-            ("FrozenUnionBase".into(), true),
-            ("FrozenUnionSub".into(), true),
-        ]));
-        bk.stamp_freeze_method(&base, "FrozenUnionBase");
-        bk.stamp_freeze_method(&sub, "FrozenUnionSub");
-        let base_cd = bk.getuniqueclassdef(&base).unwrap();
-        let sub_cd = bk.getuniqueclassdef(&sub).unwrap();
-        assert!(sub_cd.borrow().issubclass(&base_cd));
-        let base_value = bk.intern_prebuilt_instance(0x1000, &base_cd).unwrap();
-        assert_eq!(
-            bk.interned_prebuilt_union(&base_cd).unwrap(),
-            Some(base_value)
-        );
-        bk.intern_prebuilt_instance(0x2000, &sub_cd).unwrap();
-        let Some(SomeValue::PBC(pbc)) = bk.interned_prebuilt_union(&base_cd).unwrap() else {
-            panic!("base and subclass must form a PBC");
-        };
-        assert_eq!(pbc.descriptions.len(), 2);
-        assert!(!pbc.is_constant());
-        assert!(
-            pbc.descriptions
-                .values()
-                .all(|desc| matches!(desc, DescEntry::Frozen(_)))
-        );
     }
 
     #[test]

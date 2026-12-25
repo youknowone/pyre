@@ -656,10 +656,6 @@ pub(crate) fn walk_parked_walk_tls_stack(
                 super::FbwListEffect::Append { list, .. } => {
                     visit_pyobject_ref(list, visitor);
                 }
-                super::FbwListEffect::PopEnd { list, w_item, .. } => {
-                    visit_pyobject_ref(list, visitor);
-                    visit_pyobject_ref(w_item, visitor);
-                }
             }
         }
         for list in &mut parked.append_promote_journal {
@@ -1519,24 +1515,6 @@ pub(crate) fn fbw_list_journal_push_append_from_root(
     );
 }
 
-/// Record an eagerly executed Integer-strategy end-pop and its boxed displaced
-/// item so a non-commit walk can restore both the length and element even if
-/// the list changes strategy before rollback.
-pub(crate) fn fbw_list_journal_push_pop_end(
-    list: pyre_object::PyObjectRef,
-    length_before: usize,
-    w_item: pyre_object::PyObjectRef,
-) {
-    FBW_LIST_EFFECT_JOURNAL.with(|j| {
-        j.borrow_mut().push(FbwListEffect::PopEnd {
-            list,
-            length_before,
-            w_item,
-        })
-    });
-    fbw_bump_executed_effect("list_pop_end");
-}
-
 /// Record an Empty-list first append whose eager execution promoted the list
 /// to a typed strategy, for strategy restore when the walk does not commit.
 pub(crate) fn fbw_append_promote_journal_push(list: pyre_object::PyObjectRef) {
@@ -1545,12 +1523,6 @@ pub(crate) fn fbw_append_promote_journal_push(list: pyre_object::PyObjectRef) {
 
 pub(crate) fn fbw_append_promote_journal_len() -> usize {
     FBW_APPEND_PROMOTE_JOURNAL.with(|j| j.borrow().len())
-}
-
-/// The list recorded at `index`. The journal is a GC root, so this is the
-/// forwarded pointer after `w_list_switch_to_strategy_for` moves the wrapper.
-pub(crate) fn fbw_append_promote_journal_at(index: usize) -> Option<pyre_object::PyObjectRef> {
-    FBW_APPEND_PROMOTE_JOURNAL.with(|j| j.borrow().get(index).copied())
 }
 
 /// Undo the newest Empty-to-typed promotion this attempt pushed.
@@ -2236,16 +2208,6 @@ pub(crate) enum PendingHelperConsume {
     /// STORE_SUBSCR list: journal root was pushed before the walk; decline
     /// pops it. The body's `setarrayitem_gc` already bumped the odometer.
     ListSetitem,
-    /// `fbw_list_journal_push_pop_end`. Dest is the helper result.
-    ListPop {
-        list: pyre_object::PyObjectRef,
-        list_pin: Option<majit_gc::shadow_stack::OwnerRootGuard>,
-        len_before: usize,
-        w_item: pyre_object::PyObjectRef,
-        item_pin: Option<majit_gc::shadow_stack::OwnerRootGuard>,
-        walk_start: majit_metainterp::recorder::TracePosition,
-        caller_pc: usize,
-    },
     /// Cell journal + in-place `write_cell` when the helper did not store.
     CellWrite {
         stored: pyre_object::PyObjectRef,
@@ -2269,10 +2231,7 @@ impl PendingHelperConsume {
     /// Promote-journal / unjournaled-append rewind after a dest-write decline.
     /// `cut_trace` of the CALL is the driver's.
     pub(crate) fn needs_heap_reset(&self) -> bool {
-        matches!(
-            self,
-            PendingHelperConsume::ListAppend { .. } | PendingHelperConsume::ListPop { .. }
-        )
+        matches!(self, PendingHelperConsume::ListAppend { .. })
     }
 }
 
@@ -2301,7 +2260,7 @@ pub(crate) fn fbw_helper_consume_apply_unsupported_cut(consume: PendingHelperCon
         PendingHelperConsume::ListSetitem => {
             fbw_store_journal_pop();
         }
-        PendingHelperConsume::ListPop { .. } | PendingHelperConsume::CellWrite { .. } => {}
+        PendingHelperConsume::CellWrite { .. } => {}
     }
 }
 
@@ -2326,20 +2285,6 @@ pub(crate) fn fbw_helper_consume_retire_after_raise(consume: PendingHelperConsum
         // stays journaled, so it counts on the executed-effect odometer.
         PendingHelperConsume::ListSetitem => {
             fbw_bump_executed_effect("store_journal");
-        }
-        PendingHelperConsume::ListPop {
-            list,
-            list_pin,
-            len_before,
-            w_item,
-            item_pin,
-            ..
-        } => {
-            let list = PendingHelperConsume::list_now(&list_pin, list);
-            let w_item = PendingHelperConsume::list_now(&item_pin, w_item);
-            if unsafe { pyre_object::w_list_len(list) } < len_before {
-                fbw_list_journal_push_pop_end(list, len_before, w_item);
-            }
         }
         PendingHelperConsume::CellWrite {
             stored,
@@ -2404,31 +2349,6 @@ pub(crate) fn apply_pending_helper_consume<Sym: WalkSym>(
             // `fbw_store_journal_root` pushed without bumping; the kept
             // root is one journal entry on the executed-effect odometer.
             fbw_bump_executed_effect("store_journal");
-            Ok(true)
-        }
-        PendingHelperConsume::ListPop {
-            list,
-            list_pin,
-            len_before,
-            w_item,
-            item_pin,
-            walk_start,
-            caller_pc,
-        } => {
-            let list = PendingHelperConsume::list_now(&list_pin, list);
-            let w_item = PendingHelperConsume::list_now(&item_pin, w_item);
-            if unsafe { pyre_object::w_list_len(list) } == len_before
-                && subwalk_guard_follows_store(ctx.trace_ctx, walk_start)
-            {
-                return Err(DispatchError::OrthodoxSubWalkTraceUnsupported {
-                    pc: caller_pc,
-                    symbolic: 0,
-                });
-            }
-            fbw_list_journal_push_pop_end(list, len_before, w_item);
-            if unsafe { pyre_object::w_list_len(list) } == len_before {
-                unsafe { pyre_object::w_list_pop_end(list) };
-            }
             Ok(true)
         }
         PendingHelperConsume::CellWrite {
@@ -3775,99 +3695,10 @@ fn undo_store_journal_entry(
 
 fn undo_list_effect_entry(entry: FbwListEffect) {
     unsafe {
-        let (list, length_before) = match entry {
-            FbwListEffect::Append {
-                list,
-                length_before,
-            } => (list, length_before),
-            FbwListEffect::PopEnd {
-                list,
-                length_before,
-                w_item,
-            } => {
-                // Undoing a pop is a re-append (`rlist.py ll_append`):
-                // `_ll_resize_ge(length_before)` then `ll_setitem_fast` at
-                // `length_before - 1`. `ll_pop_default` ends in `_ll_resize_le`,
-                // which can drop the backing below `length_before`.
-                let roots = pyre_object::gc_roots::push_roots();
-                let base = roots.base();
-                let _ = roots.pin_root(list);
-                let _ = roots.pin_root(w_item);
-                let strategy =
-                    (*(roots.get(base) as *const pyre_object::listobject::W_ListObject)).strategy;
-                match strategy {
-                    pyre_object::listobject::ListStrategy::Integer
-                    | pyre_object::listobject::ListStrategy::IntOrFloat => {
-                        // `w_list_append` grows IntOrFloat through
-                        // `ll_list_int_resize_ge` (`rlist.py _ll_resize_ge`).
-                        pyre_object::listobject::ll_list_int_resize_ge(
-                            roots.get(base),
-                            length_before,
-                        );
-                    }
-                    pyre_object::listobject::ListStrategy::Object => {
-                        pyre_object::listobject::ll_list_obj_resize_ge(
-                            roots.get(base),
-                            length_before,
-                        );
-                    }
-                    pyre_object::listobject::ListStrategy::Float
-                    | pyre_object::listobject::ListStrategy::Empty
-                    | pyre_object::listobject::ListStrategy::Size
-                    | pyre_object::listobject::ListStrategy::SimpleRange
-                    | pyre_object::listobject::ListStrategy::Range
-                    | pyre_object::listobject::ListStrategy::Bytes
-                    | pyre_object::listobject::ListStrategy::Ascii => {
-                        crate::trace::fbw_diag::bump(
-                            crate::trace::fbw_diag::STORE_JOURNAL_ROLLBACK_FAILED,
-                        );
-                        if fbw_debug_abort_enabled() {
-                            eprintln!(
-                                "[fbw-list-effect-journal] PopEnd rollback failed (invalid strategy)"
-                            );
-                        }
-                        return;
-                    }
-                }
-                let list = roots.get(base);
-                let w_item = roots.get(base + 1);
-                match strategy {
-                    pyre_object::listobject::ListStrategy::Integer => {
-                        let list_ref = &mut *(list as *mut pyre_object::listobject::W_ListObject);
-                        pyre_object::listobject::ll_list_int_setitem_fast(
-                            list_ref,
-                            length_before - 1,
-                            pyre_object::w_int_get_value(w_item),
-                        );
-                    }
-                    pyre_object::listobject::ListStrategy::Object => {
-                        // A later ordinary append of a non-int can switch
-                        // the popped Integer list to Object storage, seeded
-                        // only from the post-pop prefix. Restore into that
-                        // live block rather than the discarded int block.
-                        let list_ref = &mut *(list as *mut pyre_object::listobject::W_ListObject);
-                        pyre_object::listobject::ll_list_obj_setitem_fast(
-                            list_ref,
-                            length_before - 1,
-                            w_item,
-                        );
-                    }
-                    pyre_object::listobject::ListStrategy::IntOrFloat => {
-                        if !pyre_object::listobject::w_list_int_or_float_setitem(
-                            list,
-                            length_before - 1,
-                            w_item,
-                        ) {
-                            crate::trace::fbw_diag::bump(
-                                crate::trace::fbw_diag::STORE_JOURNAL_ROLLBACK_FAILED,
-                            );
-                        }
-                    }
-                    _ => {}
-                }
-                return;
-            }
-        };
+        let FbwListEffect::Append {
+            list,
+            length_before,
+        } = entry;
         let list_ref = &mut *(list as *mut pyre_object::listobject::W_ListObject);
         match list_ref.strategy {
             pyre_object::listobject::ListStrategy::Object => {

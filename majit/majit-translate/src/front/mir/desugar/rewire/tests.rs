@@ -232,17 +232,6 @@ fn std_extern_path_predicates_match_exact_full_paths_only() {
         "core::hash::<Impl>::hash"
     ));
 
-    assert!(super::is_core_hasher_write_i64_path(
-        "core::hash::<Impl>::write_i64"
-    ));
-    assert!(super::is_core_hasher_write_i64_path(
-        "core::hash::Hasher::write_i64"
-    ));
-    assert!(!super::is_core_hasher_write_i64_path(
-        "core::hash::<Impl>::write_u64"
-    ));
-    assert!(!super::is_core_hasher_write_i64_path("core::ptr::write"));
-
     assert!(super::is_alloc_string_default_path(
         "alloc::string::<Impl>::default"
     ));

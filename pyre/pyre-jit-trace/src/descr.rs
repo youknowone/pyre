@@ -20240,46 +20240,6 @@ fn simple_descr_group_from_bh_size(
     group
 }
 
-/// `descr.py` `GcCache.setup_descrs` numbers the rows `get_size_descr` /
-/// `get_field_descr` already stored. A parented kind-0 field is one of those
-/// rows: the parent layout's `all_fielddescrs` is the list. Publishing that
-/// layout once fills `_cache_field`. Decoding the field slot again would
-/// deserialize the same names and drop the `DescrRef`.
-fn field_spec_from_owned_bh(
-    spec: majit_jitcode::jitcode::BhFieldSpec,
-) -> majit_ir::descr::SimpleFieldDescrSpec {
-    debug_assert_eq!(
-        spec.declaring_struct_key, 0,
-        "field_spec_from_owned_bh is a local-row conversion; a parent key must be routed first"
-    );
-    // `descr.py` `get_field_descr` keeps one display name. An empty field key
-    // is that name; moving it avoids the clone `simple_field_spec_from_bh`
-    // does for a borrowed spec.
-    let field_key = if spec.field_key.is_empty() {
-        spec.name.clone()
-    } else {
-        spec.field_key
-    };
-    let mut out = majit_ir::descr::SimpleFieldDescrSpec {
-        index: spec.index,
-        field_key,
-        name: spec.name,
-        offset: spec.offset,
-        field_size: spec.field_size,
-        field_type: spec.field_type,
-        is_immutable: spec.is_immutable,
-        is_quasi_immutable: spec.is_quasi_immutable,
-        flag: spec.field_flag,
-        virtualizable: false,
-        is_class_word: spec.is_class_word,
-        index_in_parent: spec.index_in_parent,
-        load_is_acquire: spec.load_is_acquire,
-        store_is_release: spec.store_is_release,
-    };
-    stamp_vtable_method_field_spec(&mut out);
-    out
-}
-
 /// Field counts for STRUCT rows that already carry a vtable.
 ///
 /// `descr.py` `get_size_descr` returns the cached row. `pyjitpl.py`

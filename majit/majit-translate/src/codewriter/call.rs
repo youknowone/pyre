@@ -5736,10 +5736,6 @@ impl crate::translator::rtyper::rpbc::IndirectCallFamilies for StoreIndirectFami
         impls_for_family_key(self.trait_method_impls, self.fnptr_field_impls, key)
     }
 
-    fn all_impls_for_indirect(&self, trait_root: &str, method_name: &str) -> Vec<CallPath> {
-        impls_for_indirect(self.trait_method_impls, trait_root, method_name)
-    }
-
     fn builtin_wrapper_indirect_graphs(&self) -> &[CallPath] {
         self.builtin_wrappers
     }
@@ -14563,6 +14559,7 @@ impl CallControl {
 
     /// DirectCall whose callee graph itself DirectCalls a closure-body
     /// FunDecl (`FunctionDesc.cachedgraph` of a `f()` wrapper).
+    #[cfg(test)]
     pub(crate) fn callee_direct_calls_closure_body(&self, target: &CallTarget) -> bool {
         self.direct_callee_graph_path(target, None)
             .and_then(|path| self.function_graphs.get(&path))

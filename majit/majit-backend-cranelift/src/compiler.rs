@@ -38980,7 +38980,7 @@ mod tests {
             ..GcConfig::default()
         });
         let type_id = gc.register_type(TypeInfo::simple(16));
-        let mut backend = backend_with_gc(gc);
+        let backend = backend_with_gc(gc);
         let inputargs = vec![InputArg::new_int_rc(0), InputArg::new_ref_rc(1)];
         let branch = mk_op_with_descr(
             OpCode::GuardTrue,

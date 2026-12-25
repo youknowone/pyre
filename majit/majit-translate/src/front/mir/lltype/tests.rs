@@ -2059,10 +2059,10 @@ fn nested_dedup_i64_pointee_classifies_as_signed() {
     assert_eq!(tyref_to_value_type(&pointee, &llbc), ValueType::Int);
     assert_eq!(tyref_to_attr_value_type(&pointee, &llbc), ValueType::Int);
     let borrowed = TyRef::Other(
-        (serde_json::json!({
+        serde_json::json!({
             "Ref": ["Erased", {"Deduplicated": 7}, "Shared"]
         })
-        .into()),
+        .into(),
     );
     assert_eq!(
         tyref_to_value_type(&borrowed, &llbc),
@@ -3806,13 +3806,13 @@ fn std_cell_borrow_dest_ref_does_not_recast_onto_the_guard() {
 fn fn_ptr_value_type_is_int_and_input_class_root_is_fn() {
     let llbc = fixture_llbc();
     let ty = TyRef::Other(
-        (serde_json::json!({"FnPtr": {
+        serde_json::json!({"FnPtr": {
             "skip_binder": mir_json::signature(
                 serde_json::json!([{"Slice": [{"Adt": {"id": 0}}]}]),
                 serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}}),
             ),
         }})
-        .into()),
+        .into(),
     );
     assert_eq!(
         tyref_to_value_type(&ty, &llbc),
@@ -4387,10 +4387,10 @@ fn fn_ptr_ty_keeps_gcref_result() {
     );
 
     let opaque_out = TyRef::Other(
-        (serde_json::json!({
+        serde_json::json!({
             "FnPtr": {"skip_binder": mir_json::signature(serde_json::json!([]), &gcrefopaque_adt)},
         })
-        .into()),
+        .into(),
     );
     let ft_opaque = super::func_type_from_fn_ptr_ty(
         &opaque_out,
@@ -4548,13 +4548,13 @@ fn function_pointer_uses_the_raw_pointer_int_bank() {
     let file = mir_json::krate("fixture", serde_json::json!({}));
     let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
     let ty = TyRef::Other(
-        (serde_json::json!({"FnPtr": {
+        serde_json::json!({"FnPtr": {
             "skip_binder": mir_json::signature(
                 serde_json::json!([]),
                 serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}}),
             ),
         }})
-        .into()),
+        .into(),
     );
 
     assert_eq!(
@@ -4597,10 +4597,10 @@ fn a_tuple_param_names_the_shape_its_reads_name() {
         Some(owner.clone())
     );
     let unit = TyRef::Other(
-        (serde_json::json!({
+        serde_json::json!({
             "Adt": { "id": 0, "builtin": "Tuple", "generics": { "types": [] } }
         })
-        .into()),
+        .into(),
     );
 
     assert_eq!(tyref_shaped_tuple_root(&unit, &llbc), None);
@@ -4737,7 +4737,7 @@ fn a_tuple_param_names_the_shape_its_reads_name() {
         Some(shaped.clone())
     );
     let hashed = TyRef::Other(
-        (serde_json::json!({
+        serde_json::json!({
             "HashConsedValue": [99, {
                 "Adt": {
                     "id": 0, "builtin": "Tuple",
@@ -4750,7 +4750,7 @@ fn a_tuple_param_names_the_shape_its_reads_name() {
                 }
             }]
         })
-        .into()),
+        .into(),
     );
     assert_eq!(tyref_tuple_suffix(&hashed, &llbc), "<i64,bool>");
     assert_eq!(
@@ -4758,7 +4758,7 @@ fn a_tuple_param_names_the_shape_its_reads_name() {
         Some("Tuple<i64,bool>".to_string())
     );
     let valued = TyRef::Other(
-        (serde_json::json!({
+        serde_json::json!({
             "Value": [7, {
                 "Adt": {
                     "id": 0, "builtin": "Tuple",
@@ -4771,7 +4771,7 @@ fn a_tuple_param_names_the_shape_its_reads_name() {
                 }
             }]
         })
-        .into()),
+        .into(),
     );
     assert_eq!(tyref_tuple_suffix(&valued, &llbc), "<i64,bool>");
     assert_eq!(
@@ -8420,7 +8420,7 @@ fn object_items_pointer_names_its_element_list() {
     );
     let (llbc, _) = load_handle(vec![(2, object_decl)], serde_json::json!([]), 2);
     let items = TyRef::Other(
-        (serde_json::json!({
+        serde_json::json!({
             "RawPtr": [
                 {"RawPtr": [
                     {"Adt": {"id": 2, "generics": {"types": []}}},
@@ -8429,7 +8429,7 @@ fn object_items_pointer_names_its_element_list() {
                 "Mut"
             ]
         })
-        .into()),
+        .into(),
     );
     assert_eq!(
         object_ref_items_list_root(&items, &llbc).as_deref(),
@@ -8438,20 +8438,20 @@ fn object_items_pointer_names_its_element_list() {
     assert_eq!(super::list_spelling_item("[PyObject]"), Some("PyObject"));
     assert_eq!(super::list_spelling_item("[PyObject; 0]"), None);
     let scalar = TyRef::Other(
-        (serde_json::json!({
+        serde_json::json!({
             "RawPtr": [{"Scalar": {"Integer": {"Signed": "I64"}}}, "Mut"]
         })
-        .into()),
+        .into(),
     );
     assert_eq!(object_ref_items_list_root(&scalar, &llbc), None);
     let header = TyRef::Other(
-        (serde_json::json!({
+        serde_json::json!({
             "RawPtr": [
                 {"Adt": {"id": 2, "generics": {"types": []}}},
                 "Mut"
             ]
         })
-        .into()),
+        .into(),
     );
     assert_eq!(
         object_ref_items_list_root(&header, &llbc),
@@ -10954,10 +10954,10 @@ fn unique_unsafecell_slice_deref_field_index_picks_the_cell_slice() {
     );
     let llbc = llbc_with_types("fixture", vec![pair, unsafecell, holder], vec![]);
     let recv = TyRef::Other(
-        (serde_json::json!({
+        serde_json::json!({
             "Ref": ["_", {"Adt": {"id": 2, "generics": mir_json::no_generics()}}, "Shared"],
         })
-        .into()),
+        .into(),
     );
     let dest = TyRef::Other(
         serde_json::json!({
@@ -11265,16 +11265,16 @@ fn a_transparent_pointer_wrapper_is_one_word_not_its_host_layout_size() {
 fn field_layout_keeps_reference_repr_instead_of_embedding_the_referent() {
     let llbc = llbc_with_trait_impls(serde_json::json!([]));
     let shared = super::TyRef::Other(
-        (serde_json::json!({
+        serde_json::json!({
             "Ref": ["_", {"Scalar": {"Integer": {"Signed": "I64"}}}, "Shared"]
         })
-        .into()),
+        .into(),
     );
     let mutable = super::TyRef::Other(
-        (serde_json::json!({
+        serde_json::json!({
             "Ref": ["_", {"Scalar": {"Integer": {"Signed": "I64"}}}, "Mut"]
         })
-        .into()),
+        .into(),
     );
     let gc_struct_ids = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
 
@@ -12036,7 +12036,7 @@ fn box_dyn_ptr_metadata_is_fat_meta() {
     let empty_generics = mir_json::no_generics();
     let boxed = |pointee: serde_json::Value| {
         super::TyRef::Other(
-            (serde_json::json!({
+            serde_json::json!({
                 "Adt": {
                     "id": 0, "builtin": "Box",
                     "generics": {
@@ -12047,7 +12047,7 @@ fn box_dyn_ptr_metadata_is_fat_meta() {
                     }
                 }
             })
-            .into()),
+            .into(),
         )
     };
     let shared = |pointee: serde_json::Value| {
@@ -12223,12 +12223,12 @@ fn tyref_dyn_trait_decl_id_peels_value_wrapped_dyn_predicate() {
     assert!(super::tyref_is_fat_dyn(&wrapped, &llbc));
     assert_eq!(super::tyref_dyn_trait_decl_id(&wrapped, &llbc), Some(7));
     let outer_value = super::TyRef::Other(
-        (serde_json::json!({
+        serde_json::json!({
             "Value": [1869, {
                 "Ref": ["static", {"Value": [1870, {"DynTrait": binder}]}, "Shared"]
             }]
         })
-        .into()),
+        .into(),
     );
     assert!(super::tyref_is_fat_dyn(&outer_value, &llbc));
     assert_eq!(super::tyref_dyn_trait_decl_id(&outer_value, &llbc), Some(7));
@@ -12719,7 +12719,7 @@ fn field_row_struct_identity_qualifies_array_of_adt_element() {
 
     let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
     let primitive = TyRef::Other(
-        (serde_json::json!({
+        serde_json::json!({
             "Array": [
                 i64_ty,
                 [
@@ -12729,7 +12729,7 @@ fn field_row_struct_identity_qualifies_array_of_adt_element() {
                 null
             ]
         })
-        .into()),
+        .into(),
     );
     let primitive_layout = super::tyref_to_field_layout_string(&primitive, &llbc, &gc, &raw, None);
     assert_eq!(primitive_layout, "[i64;0]");
@@ -12792,7 +12792,7 @@ fn field_row_struct_identity_qualifies_slice_element_behind_box_and_unsafecell()
         }
     });
     let cell_ty = TyRef::Other(
-        (serde_json::json!({
+        serde_json::json!({
             "Adt": {
                 "id": 2,
                 "generics": {
@@ -12803,7 +12803,7 @@ fn field_row_struct_identity_qualifies_slice_element_behind_box_and_unsafecell()
                 }
             }
         })
-        .into()),
+        .into(),
     );
     let gc = std::collections::HashSet::<majit_ir::descr::StructId>::new();
     let raw = std::collections::HashSet::<String>::new();
@@ -12823,7 +12823,7 @@ fn field_row_struct_identity_qualifies_slice_element_behind_box_and_unsafecell()
     );
 
     let box_ty = TyRef::Other(
-        (serde_json::json!({
+        serde_json::json!({
             "Adt": {
                 "id": 0,
                 "builtin": "Box",
@@ -12835,7 +12835,7 @@ fn field_row_struct_identity_qualifies_slice_element_behind_box_and_unsafecell()
                 }
             }
         })
-        .into()),
+        .into(),
     );
     let box_layout = super::tyref_to_field_layout_string(&box_ty, &llbc, &gc, &raw, None);
     assert_eq!(box_layout, "Box<[CopyInstrWord]>");
@@ -12909,7 +12909,7 @@ fn field_row_struct_identity_keeps_slice_of_gc_pointer_struct() {
         }
     });
     let cell_ty = TyRef::Other(
-        (serde_json::json!({
+        serde_json::json!({
             "Adt": {
                 "id": 1,
                 "generics": {
@@ -12920,7 +12920,7 @@ fn field_row_struct_identity_keeps_slice_of_gc_pointer_struct() {
                 }
             }
         })
-        .into()),
+        .into(),
     );
     let gc = std::collections::HashSet::<majit_ir::descr::StructId>::new();
     let raw = std::collections::HashSet::<String>::new();
@@ -13033,10 +13033,10 @@ fn field_row_struct_identity_qualifies_raw_ptr_pointee() {
 
     let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
     let primitive = TyRef::Other(
-        (serde_json::json!({
+        serde_json::json!({
             "RawPtr": [i64_ty, "Shared"]
         })
-        .into()),
+        .into(),
     );
     let primitive_layout = super::tyref_to_field_layout_string(&primitive, &llbc, &gc, &raw, None);
     assert_eq!(primitive_layout, "*const i64");
@@ -14387,10 +14387,10 @@ fn trait_method_on_known_receiver_names_the_impl_graph() {
     );
     let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
     let recv = TyRef::Other(
-        (serde_json::json!({
+        serde_json::json!({
             "Ref": [null, range_adt, "Shared"]
         })
-        .into()),
+        .into(),
     );
     let payload = serde_json::json!([
         {
@@ -15258,22 +15258,22 @@ fn trait_box_slice_deref_is_container_identity() {
     );
     let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("fixture Llbc parses");
     let recv = TyRef::Other(
-        (serde_json::json!({
+        serde_json::json!({
             "Ref": [null, box_adt, "Shared"]
         })
-        .into()),
+        .into(),
     );
     let slice_ty = TyRef::Other(
-        (serde_json::json!({
+        serde_json::json!({
             "Ref": [null, {"Slice": [{"Scalar": {"Integer": {"Unsigned": "U8"}}}, null]}, "Shared"]
         })
-        .into()),
+        .into(),
     );
     let i64_ty = TyRef::Other(
-        (serde_json::json!({
+        serde_json::json!({
             "Ref": [null, {"Scalar": {"Integer": {"Signed": "I64"}}}, "Shared"]
         })
-        .into()),
+        .into(),
     );
     let trait_impl_call = serde_json::from_value::<super::RegularCall>(serde_json::json!({
         "kind": {"Trait": [{
@@ -15444,10 +15444,10 @@ fn user_trait_deref_method_is_not_ops_deref() {
     assert!(!super::is_deref_fundecl(my_deref_fd, &llbc));
 
     let recv = TyRef::Other(
-        (serde_json::json!({
+        serde_json::json!({
             "Ref": [null, string_adt, "Shared"]
         })
-        .into()),
+        .into(),
     );
     let fun_call = |id: u64| {
         serde_json::from_value::<super::RegularCall>(serde_json::json!({
@@ -18290,13 +18290,13 @@ fn shared_byte_window_tuple_keeps_both_words_without_aliasing_a_mutable_list() {
     let llbc = empty_llbc();
     let tuple = |borrow| {
         TyRef::Other(
-            (serde_json::json!({"Adt": {
+            serde_json::json!({"Adt": {
                 "builtin": "Tuple",
                 "generics": {"types": [{"Ref": ["'_", {
                     "Slice": [{"Scalar": {"Integer": {"Unsigned": "U8"}}}, null]
                 }, borrow]}]}
             }})
-            .into()),
+            .into(),
         )
     };
     let shared = tyref_positional_aggregate_root(&tuple("Shared"), &llbc).unwrap();
@@ -20548,14 +20548,14 @@ fn by_value_integer_newtype_types_as_the_inner_integer() {
     }));
     llbc.register_transparent_scalar_kinds(discovered);
     let flags_ref = TyRef::Other(
-        (serde_json::json!({
+        serde_json::json!({
             "Ref": [
                 "Erased",
                 {"Adt": {"id": 11, "generics": {"types": []}}},
                 "Shared"
             ]
         })
-        .into()),
+        .into(),
     );
     assert_eq!(
         super::tyref_to_value_type(&flags_ref, &llbc),
@@ -25076,7 +25076,7 @@ fn ptr_to_int_cast_origin_is_fn_ptr_or_ptr_to_vec() {
     };
     let vec_ty = vec_usize_ty_json();
     let fn_ptr = TyRef::Other(
-        (serde_json::json!({"FnPtr": {
+        serde_json::json!({"FnPtr": {
             "skip_binder": mir_json::signature(
                 serde_json::json!([]),
                 serde_json::json!({
@@ -25088,7 +25088,7 @@ fn ptr_to_int_cast_origin_is_fn_ptr_or_ptr_to_vec() {
                     }),
             ),
         }})
-        .into()),
+        .into(),
     );
     assert!(tyref_is_ptr_to_int_cast_origin(&fn_ptr, &llbc));
     assert!(tyref_ptr_pointee_is_vec(
@@ -25450,10 +25450,10 @@ fn string_storage_pointer_seeds_the_rpython_string_field_repr() {
         "Adt": {"id": 1, "generics": {"types": []}}
     });
     let storage_ptr = TyRef::Other(
-        (serde_json::json!({
+        serde_json::json!({
             "RawPtr": [pointee, "Mut"]
         })
-        .into()),
+        .into(),
     );
 
     assert_eq!(
@@ -25473,10 +25473,10 @@ fn string_storage_pointer_seeds_the_rpython_string_field_repr() {
     );
 
     let generic_message = TyRef::Other(
-        (serde_json::json!({
+        serde_json::json!({
             "TypeVar": {"Bound": [0, 0]}
         })
-        .into()),
+        .into(),
     );
     let generics = majit_charon_reader::FunGenerics {
         has_types: false,

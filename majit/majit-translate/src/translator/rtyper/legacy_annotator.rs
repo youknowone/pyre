@@ -2588,14 +2588,6 @@ fn merge_some_pbc(dst: &Variable, incoming: &SomeValue) -> Result<bool, TyperErr
     }
 }
 
-fn merge_value_type(
-    dst: &Variable,
-    src_ty: ValueType,
-    bookkeeper: Option<&Rc<Bookkeeper>>,
-) -> Result<bool, TyperError> {
-    merge_binding(dst, Incoming::Flat(src_ty), bookkeeper)
-}
-
 /// Op-result binding (`annrpython.py consider_op` → `setbinding`): the
 /// op's annotation is recomputed, not unioned with a second source.
 /// `infer_op_type` is a `ValueType` projection with no flags or classdef,
@@ -7120,7 +7112,7 @@ mod tests {
         });
         let identity = crate::parse::CallPath::from_segments(["crate_a", "mod", "f"]);
         // Lookup under `crate_a` so a stripped-suffix intersection
-        // (`call_registry_funcobj_spellings`) would also hit B's
+        // (`call_registry_funcobj_spellings_eq`) would also hit B's
         // `mod::f` row. Exact FunDecl identity must still pick A.
         with_local_crate_root("crate_a", || {
             let host = fn_const_registered_host(&bk, &identity)

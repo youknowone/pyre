@@ -331,7 +331,6 @@ pub(crate) fn family_key_is_fastfunc_2(key: &crate::model::IndirectFamilyKey) ->
 /// FnPtrField family, and the result type the family declares.
 pub(crate) trait IndirectCallFamilies {
     fn all_impls_for_family(&self, key: &crate::model::IndirectFamilyKey) -> Vec<CallPath>;
-    fn all_impls_for_indirect(&self, trait_root: &str, method_name: &str) -> Vec<CallPath>;
     fn builtin_wrapper_indirect_graphs(&self) -> &[CallPath];
     fn builtin_fastfunc_2_indirect_graphs(&self) -> &[CallPath];
     fn declared_result_type_for_indirect(
@@ -343,10 +342,6 @@ pub(crate) trait IndirectCallFamilies {
 impl IndirectCallFamilies for CallControl {
     fn all_impls_for_family(&self, key: &crate::model::IndirectFamilyKey) -> Vec<CallPath> {
         CallControl::all_impls_for_family(self, key)
-    }
-
-    fn all_impls_for_indirect(&self, trait_root: &str, method_name: &str) -> Vec<CallPath> {
-        CallControl::all_impls_for_indirect(self, trait_root, method_name)
     }
 
     fn builtin_wrapper_indirect_graphs(&self) -> &[CallPath] {

@@ -21282,20 +21282,6 @@ mod tests {
         );
     }
 
-    fn function_code_named(source: &str, name: &str) -> CodeObject {
-        fn walk(code: &CodeObject, name: &str) -> Option<CodeObject> {
-            if code.obj_name.as_str() == name {
-                return Some(code.clone());
-            }
-            code.constants.iter().find_map(|constant| match constant {
-                ConstantData::Code { code } => walk(code, name),
-                _ => None,
-            })
-        }
-        let module = compile_exec(source).expect("compile failed");
-        walk(&module, name).unwrap_or_else(|| panic!("expected code object {name}"))
-    }
-
     fn assemble_portal(code: &CodeObject) -> std::sync::Arc<PyJitCode> {
         let w_code = pyre_interpreter::box_code_constant(code).unwrap();
         let code_ptr = unsafe {

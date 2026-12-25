@@ -12876,6 +12876,7 @@ impl FunctionGraph {
     /// The Variable this block defines for `var`'s value: `var` itself
     /// when created here, otherwise the inputarg whose incoming
     /// `Link.args` carry `var` or an SSI copy (`ssa.py` `SSA_to_SSI`).
+    #[cfg(test)]
     pub(crate) fn ssi_variable_at_block(
         &self,
         block: BlockId,
@@ -13203,15 +13204,6 @@ impl FunctionGraph {
     ) -> Option<crate::flowspace::model::Variable> {
         let (producer, is_origin) = self.chase_ssi_producer_origin_with_preds(var, preds);
         is_origin.then_some(producer)
-    }
-
-    /// Incoming links that lost extra SSI slots (one predecessor
-    /// `recloseblock`'d) are padded from a still-full sibling, chasing
-    /// each slot back to the producer `SSA_to_SSI` would append.
-    #[cfg(test)]
-    fn repair_short_incoming_links(&mut self) {
-        let preds = self.live_predecessor_map();
-        self.repair_short_incoming_links_with_preds(&preds);
     }
 
     fn repair_short_incoming_links_with_preds(&mut self, preds: &[Vec<(BlockId, usize)>]) {

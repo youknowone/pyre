@@ -96991,7 +96991,7 @@ fn one_word_handle_by_value_struct_decl_is_none() {
         .into(),
     );
     let pair_ty = TyRef::Other(
-        (serde_json::json!({"Adt": {"id": 3, "generics": mir_json::no_generics()}}).into()),
+        serde_json::json!({"Adt": {"id": 3, "generics": mir_json::no_generics()}}).into(),
     );
     let llbc = llbc_with_types("fixture", vec![handle, phantom, global, pair], vec![]);
     let tomb = no_tombstoned_leaves();

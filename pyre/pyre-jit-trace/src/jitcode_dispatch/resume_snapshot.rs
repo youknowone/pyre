@@ -4316,8 +4316,6 @@ pub(crate) fn compute_inline_caller_frame<Sym: WalkSym>(
                 .depth_trivia_for_jitcode_pc(marker)
                 .map(|depth| depth as usize)
         });
-        let result_register =
-            super::residual_call::parent_call_result_color(&jc.payload, call_jit_pc);
         let call_result_register = resume_marker_jit_pc
             .map_or(super::CallResultRegister::Unknown, |marker| {
                 super::call_result_register_in(&jc.payload.jitcode.code, marker)
@@ -4329,7 +4327,6 @@ pub(crate) fn compute_inline_caller_frame<Sym: WalkSym>(
             fallthrough_py_pc,
             resume_marker_jit_pc,
             depth_trivia,
-            result_register,
             call_result_register,
         })
     };
@@ -4344,7 +4341,6 @@ pub(crate) fn compute_inline_caller_frame<Sym: WalkSym>(
         call_is_void,
         call_next_pc_opt,
         call_py_opt,
-        result_register,
         call_result_register,
         depth_read,
     ) = match facts {
@@ -4354,7 +4350,6 @@ pub(crate) fn compute_inline_caller_frame<Sym: WalkSym>(
             f.call_is_void,
             Some(f.call_next_pc),
             Some(f.call_py),
-            f.result_register,
             f.call_result_register,
             match f.resume_marker_jit_pc {
                 Some(_) => f.depth_trivia,
@@ -4419,7 +4414,6 @@ pub(crate) fn compute_inline_caller_frame<Sym: WalkSym>(
                 false,
                 None,
                 Some(call_py as u32),
-                super::residual_call::parent_call_result_color(&jc.payload, call_jit_pc),
                 super::CallResultRegister::Unknown,
                 depth,
             )

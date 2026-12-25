@@ -3934,28 +3934,6 @@ pub(crate) fn stack_depth_at_resume_live_hiding(
     entry_depth.saturating_sub(n_pops)
 }
 
-/// Encode-side color→slot map. After pops a dest color must not name the
-/// opcode-entry local or a live operand-stack slot predecessor /
-/// fallthrough pcdep still reports: that slot's box is often a loop
-/// inputarg or the value below the call, and `collect_outer_active_boxes`
-/// would then prefer the shadow (`pos`, `self._i`) over the dest register
-/// (`get_list_of_active_boxes` `registers_r[index]`).
-pub(crate) fn snapshot_ref_slot_for_reg_color(
-    nlocals: usize,
-    stack_only: usize,
-    pcdep_entries: &[(u8, u16, u16)],
-    pop_dest_colors: &[u16],
-    hide_dest_locals: bool,
-    color: usize,
-) -> Option<usize> {
-    let slot = semantic_ref_slot_for_reg_color(nlocals, stack_only, pcdep_entries, color)?;
-    if hide_dest_locals && pop_dest_colors.iter().any(|&c| c as usize == color) {
-        None
-    } else {
-        Some(slot)
-    }
-}
-
 /// One pcdep row inverted to color → slot for this capture.
 ///
 /// `semantic_slot_for_reg_color` walks the row per live color; capture
@@ -19154,20 +19132,6 @@ mod tests {
             overlay_heap_slots_for_reg_color(nlocals, 2, &stack_pcdep, &pop_dests, true, 1)
                 .is_empty()
         );
-        // Encode-side analog: after-pops dest color 1 must not name local
-        // `pos` or a fallthrough stack slot. Opcode-entry still does.
-        assert_eq!(
-            snapshot_ref_slot_for_reg_color(nlocals, stack_only, &pcdep, &pop_dests, true, 1),
-            None
-        );
-        assert_eq!(
-            snapshot_ref_slot_for_reg_color(nlocals, 2, &stack_pcdep, &pop_dests, true, 1),
-            None
-        );
-        assert_eq!(
-            snapshot_ref_slot_for_reg_color(nlocals, stack_only, &pcdep, &pop_dests, false, 1),
-            Some(1)
-        );
         // Reconstruct inverse: dest color 1 never takes a frame-array slot.
         assert!(!reconstructed_local_may_seed_color(
             1, nlocals, 1, &pop_dests
@@ -21612,8 +21576,7 @@ mod indirectcalltargets_tests {
     //! process-global `METAINTERP_SD` singleton.
     use super::{
         MetaInterpStaticData, MetainterpSdGuard, code_for_jitcode_index,
-        pyjitcode_for_jitcode_index, raw_code_for_jitcode_index, walk_jitcode_code_roots_in,
-        walk_jitcode_constants_refs_in,
+        raw_code_for_jitcode_index, walk_jitcode_code_roots_in, walk_jitcode_constants_refs_in,
     };
     use majit_metainterp::jitcode::{JitCode, JitCodeBuilder};
     use pyre_interpreter::bytecode::CodeObject;

@@ -551,6 +551,7 @@ pub trait JitWordArg: Sized {
     unsafe fn from_reg(reg: Self::Reg) -> Self;
 }
 
+#[allow(dead_code)]
 pub trait JitWordRet {
     type Reg: Copy;
     fn into_reg(self) -> Self::Reg;
@@ -691,11 +692,13 @@ impl JitWordRet for () {
 }
 /// `history.py` `getkind`: raw `Ptr(FuncType)` is one int word.
 #[inline(always)]
+#[allow(dead_code)]
 pub unsafe fn fnptr_from_reg<F>(reg: i64) -> F {
     const { assert!(core::mem::size_of::<F>() == core::mem::size_of::<usize>()); }
     unsafe { core::mem::transmute_copy(&(reg as usize)) }
 }
 #[inline(always)]
+#[allow(dead_code)]
 pub fn fnptr_into_reg<F: Copy>(f: F) -> i64 {
     const { assert!(core::mem::size_of::<F>() == core::mem::size_of::<usize>()); }
     unsafe { core::mem::transmute_copy::<F, usize>(&f) as i64 }

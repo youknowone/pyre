@@ -7543,7 +7543,7 @@ unsafe extern "C" fn force_pyframe(frame: *mut pyre_interpreter::PyFrame) {
         let tracing_frame = if driver.has_live_metainterp_attempt() {
             // The walk that armed the frame is suspended below this residual
             // call with its tracing session open, so only read its history.
-            unsafe { driver.suspended_trace_ctx() }.and_then(|ctx| {
+            driver.suspended_trace_ctx().and_then(|ctx| {
                 traced_frame_escaped =
                     pyre_jit_trace::jitcode_dispatch::flush_active_frame_escape(ctx, frame);
                 ctx.virtualizable_heap_ptr()
@@ -10914,33 +10914,6 @@ fn portal_error_from_exc_ref(exc: i64) -> Option<pyre_interpreter::error::PyErro
     let _roots = pyre_object::gc_roots::push_roots();
     let live = pyre_object::gc_roots::pin_root(exc as pyre_object::PyObjectRef);
     Some(pyre_interpreter::pyerror_from_rpyexc_value(live))
-}
-
-/// `warmstate.py maybe_compile_and_run` at the portal's merge point: the
-/// jit is on (`increment_threshold != 0`), the cell is found, it is
-/// neither `JC_TRACING` nor `JC_TEMPORARY`, and it holds a procedure
-/// token. That cell is entered without ticking; anything else is
-/// `portal_ptr`, whose merge point counts.
-fn compiled_procedure_token_on_driver(
-    jd_no: usize,
-    green_key: u64,
-) -> Option<std::sync::Arc<majit_backend::JitCellToken>> {
-    use majit_metainterp::warmstate::JcFlags;
-    let (driver, _) = driver_pair();
-    let warm = driver.shared_meta().warm_state_ref_for_driver(jd_no)?;
-    if warm.back_edge_jit_is_off() {
-        return None;
-    }
-    let cell = warm.cell_by_key(green_key)?;
-    if cell
-        .flags
-        .get()
-        .intersects(JcFlags::JC_TRACING | JcFlags::JC_TEMPORARY)
-    {
-        return None;
-    }
-    cell.get_procedure_token()
-        .filter(|token| token.has_compiled_code())
 }
 
 /// `execute_assembler` for a compiled `generatorentry` cell.
