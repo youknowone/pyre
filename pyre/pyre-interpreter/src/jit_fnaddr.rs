@@ -5057,6 +5057,11 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_interpreter::objspace::std::mapdict::_obj_getdict",
         crate::objspace::std::mapdict::_obj_getdict,
     );
+    p1!(
+        &mut entries,
+        "pyre_interpreter::objspace::std::mapdict::new_instance_dict",
+        crate::objspace::std::mapdict::new_instance_dict,
+    );
     // `compute_mro` deliberately remains unpublished: its multiword
     // `Vec<PyObjectRef>` return has no one-word residual-call ABI.
     // `compute_default_mro` deliberately remains unpublished for the same

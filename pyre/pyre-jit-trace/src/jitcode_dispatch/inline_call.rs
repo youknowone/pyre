@@ -1754,6 +1754,7 @@ pub(crate) fn index_inline_sample_safe(
             majit_ir::RuntimeHelperKind::LoadConst,
             majit_ir::RuntimeHelperKind::BoxInt,
             majit_ir::RuntimeHelperKind::LoadAttr,
+            majit_ir::RuntimeHelperKind::ImportFrom,
         ],
         num_regs_i,
         constants_i,

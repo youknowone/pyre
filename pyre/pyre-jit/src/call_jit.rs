@@ -9344,8 +9344,15 @@ pub extern "C" fn bh_load_attr_fn(
     if idx >= code.names.len() {
         return PY_NULL;
     }
-    let name = code.names.as_slice()[idx].as_ref();
-    match pyre_interpreter::baseobjspace::getattr_str(obj, name) {
+    // `pyopcode.py getname_w`
+    let w_name = unsafe {
+        pyre_interpreter::pycode::w_code_getname_w_or_new(
+            w_code_ptr,
+            idx,
+            code.names.as_slice()[idx].as_ref(),
+        )
+    };
+    match pyre_interpreter::runtime_ops::load_attr_value(obj, w_name) {
         Ok(attr) => attr,
         Err(mut err) => {
             // Publish the raise into BOTH the blackhole `BH_LAST_EXC_VALUE` and

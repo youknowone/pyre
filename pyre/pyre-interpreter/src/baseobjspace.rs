@@ -7385,6 +7385,11 @@ fn missing_dict_storage(w_type: PyObjectRef) -> PyError {
 /// it to call `_obj_getdict`. pyre dispatches at runtime via the type's
 /// hasdict flag because Rust has no per-class virtual table.
 pub fn getdict(mut obj: PyObjectRef) -> PyResult {
+    // `MapdictDictSupport.getdict` on `W_ObjectObject`: the typeptr excludes
+    // every typed owner below.
+    if unsafe { is_instance(obj) } {
+        return mapdict_getdict(obj, unsafe { instance_getclass(obj) });
+    }
     // typeobject.py W_TypeObject.getdict:
     //   strategy = space.fromcache(ClassDictStrategy)
     //   storage = strategy.erase(self)
@@ -7434,16 +7439,19 @@ pub fn getdict(mut obj: PyObjectRef) -> PyResult {
         Some(tp) => tp,
         None => return Ok(pyre_object::PY_NULL),
     };
-    if unsafe { pyre_object::w_type_get_hasdict(w_type.as_ptr()) } {
-        if unsafe { crate::objspace::std::mapdict::has_mapdict_storage(obj) } {
-            Ok(crate::objspace::std::mapdict::_obj_getdict(obj))
-        } else {
-            Err(missing_dict_storage(w_type.as_ptr()))
-        }
-    } else {
-        // W_Root.getdict default — return None
-        Ok(pyre_object::PY_NULL)
+    mapdict_getdict(obj, w_type.as_ptr())
+}
+
+/// `MapdictDictSupport.getdict` for a class with `hasdict`, else
+/// `W_Root.getdict`, which returns None.
+fn mapdict_getdict(obj: PyObjectRef, w_type: PyObjectRef) -> PyResult {
+    if !unsafe { pyre_object::w_type_get_hasdict(w_type) } {
+        return Ok(pyre_object::PY_NULL);
     }
+    if !unsafe { crate::objspace::std::mapdict::has_mapdict_storage(obj) } {
+        return Err(missing_dict_storage(w_type));
+    }
+    Ok(crate::objspace::std::mapdict::_obj_getdict(obj))
 }
 
 /// `__slots__` storage fallback for a native-layout subclass instance.
@@ -14644,10 +14652,7 @@ pub enum TypeAttrBinding {
 /// `w_obj` must be a valid, non-null object pointer.
 unsafe fn instance_dict_does_not_shadow_wtf8(w_obj: PyObjectRef, name: &Wtf8) -> Option<()> {
     if is_instance(w_obj) {
-        // Mapdict side storage: the entry lookup reads the map chain and
-        // allocates nothing.
-        return crate::objspace::std::mapdict::instance_node_getdictvalue(w_obj, name)
-            .is_none()
+        return (!crate::objspace::std::mapdict::instance_node_has_dictvalue(w_obj, name))
             .then_some(());
     }
     if pyre_object::is_exception(w_obj) {

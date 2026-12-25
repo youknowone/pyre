@@ -6891,6 +6891,14 @@ const SETATTR_DESCENT: HelperDescent = HelperDescent {
     decline_tag: "SETATTR-SUBWALK",
 };
 
+/// LOAD_ATTR residual: walk `runtime_ops::load_attr_value`, the opcode's own
+/// frame above `space.getattr`. The graph key and the name constant follow
+/// [`SETATTR_DESCENT`]. Not a spec-fold row.
+const GETATTR_DESCENT: HelperDescent = HelperDescent {
+    path: "pyre_interpreter::runtime_ops::load_attr_value",
+    decline_tag: "GETATTR-SUBWALK",
+};
+
 /// Walk `binary_slice_values_inner` for `obj[start:stop]`. Declines when
 /// the body is missing or the walk does not finish; the residual stays.
 ///
@@ -7002,6 +7010,54 @@ pub(crate) fn try_walker_orthodox_setattr<Sym: WalkSym>(
         dst,
         dst_bank,
         &SETATTR_DESCENT,
+        None,
+    )
+}
+
+/// Walk `space.getattr` for a LOAD_ATTR no other route answered. Declines when
+/// the body is missing or the walk does not finish; the residual stays.
+pub(crate) fn try_walker_orthodox_getattr<Sym: WalkSym>(
+    ctx: &mut WalkContext<'_, '_, Sym>,
+    op_pc: usize,
+    obj_op: OpRef,
+    w_code_ptr: usize,
+    namei: usize,
+    dst: usize,
+    dst_bank: char,
+) -> Result<Option<DispatchOutcome>, DispatchError> {
+    if !ctx.is_authoritative_executor || dst_bank != 'r' {
+        return Ok(None);
+    }
+    let Some(obj) = walker_concrete_ref_object(ctx, obj_op) else {
+        return Ok(None);
+    };
+    let w_code_obj = w_code_ptr as pyre_object::PyObjectRef;
+    if !unsafe { pyre_interpreter::pycode::w_code_name_index_covered(w_code_obj, namei) } {
+        return Ok(None);
+    }
+    let w_name = unsafe { pyre_interpreter::pycode::w_code_getname_w(w_code_obj, namei) };
+    if w_name.is_null() || take_operator_residual_decline::<Sym>(op_pc) {
+        return Ok(None);
+    }
+    let name_const_op = ctx.trace_ctx.const_ref(w_name as i64);
+    let Some(prep) = prepare_orthodox_descent_with_return(
+        ctx,
+        op_pc,
+        &GETATTR_DESCENT,
+        HelperReturn::CallResult,
+    ) else {
+        return Ok(None);
+    };
+    run_prepared_orthodox_descent(
+        ctx,
+        op_pc,
+        prep,
+        &[],
+        &[(obj_op, obj), (name_const_op, w_name)],
+        &[],
+        dst,
+        dst_bank,
+        &GETATTR_DESCENT,
         None,
     )
 }

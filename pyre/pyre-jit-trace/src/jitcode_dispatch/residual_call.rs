@@ -13887,7 +13887,10 @@ pub(crate) fn dispatch_residual_call_iIRd_kind<Sym: WalkSym>(
     // even in handler-bearing bodies; every unfoldable shape falls through to
     // the residual (which keeps its exception guard).
     if ctx.is_authoritative_executor
-        && foldable_runtime_helper == majit_ir::RuntimeHelperKind::LoadAttr
+        && matches!(
+            foldable_runtime_helper,
+            majit_ir::RuntimeHelperKind::LoadAttr | majit_ir::RuntimeHelperKind::ImportFrom
+        )
     {
         if let (Some(&obj_opref), Some(&code_opref), Some(&namei_opref)) =
             (r_args.first(), r_args.get(1), i_args.first())
@@ -14094,6 +14097,22 @@ pub(crate) fn dispatch_residual_call_iIRd_kind<Sym: WalkSym>(
                     .is_some()
                 {
                     return Ok((DispatchOutcome::Continue, op.next_pc));
+                }
+                // `pyopcode.py IMPORT_FROM` catches the AttributeError this
+                // body may raise, so only LOAD_ATTR walks it.
+                if foldable_runtime_helper == majit_ir::RuntimeHelperKind::LoadAttr
+                    && !next_op_is_load_method_self_for_attr(code, op, ctx, dst)
+                    && let Some(outcome) = try_walker_orthodox_getattr(
+                        ctx,
+                        op.pc,
+                        obj_opref,
+                        w_code_ptr,
+                        namei as usize,
+                        dst,
+                        dst_bank,
+                    )?
+                {
+                    return Ok((outcome, op.next_pc));
                 }
             }
         }

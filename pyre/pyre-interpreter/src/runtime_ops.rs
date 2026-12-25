@@ -58,6 +58,18 @@ pub extern "C" fn jit_make_function_from_globals(
     make_function_from_code_obj_with_globals_obj(code_obj, w_globals)
 }
 
+/// The `we_are_jitted()` arm of `pyopcode.py LOAD_ATTR`:
+/// `self.space.getattr(w_obj, w_attributename)`.
+///
+/// Shared by the JIT residual (`bh_load_attr_fn`) and the LOAD_ATTR descent,
+/// whose guards resume in this frame.
+pub fn load_attr_value(
+    w_obj: PyObjectRef,
+    w_attributename: PyObjectRef,
+) -> Result<PyObjectRef, PyError> {
+    crate::baseobjspace::getattr(w_obj, w_attributename)
+}
+
 /// The `we_are_jitted()` arm of `pyopcode.py STORE_ATTR` after its pops:
 /// `self.space.setattr(w_obj, w_attributename, w_newvalue)`, result dropped.
 ///

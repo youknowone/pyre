@@ -663,6 +663,23 @@ pub unsafe fn instance_node_getdictvalue(obj: PyObjectRef, name: &Wtf8) -> Optio
     unsafe { instance_node_getdictvalue_checked(obj, name) }.unwrap_or(None)
 }
 
+/// `getdictvalue(space, name) is not None` without the read. The map chain
+/// alone answers it, so an attribute whose class froze unboxing is not
+/// converted (`UnboxedPlainAttribute._direct_read`). A devolved map keeps its
+/// names in the dictionary, which has to be asked.
+///
+/// # Safety
+/// `obj` must be a live `W_ObjectObject` (caller guards with `is_instance`).
+pub unsafe fn instance_node_has_dictvalue(obj: PyObjectRef, name: &Wtf8) -> bool {
+    unsafe {
+        let map = mapdict_map_or_null(obj);
+        if map.is_null() || map_is_devolved(map) {
+            return instance_node_getdictvalue(obj, name).is_some();
+        }
+        find_map_attr(map, name, DICT).is_some()
+    }
+}
+
 /// Fallible [`instance_node_getdictvalue`], for the callers that have an error
 /// channel to propagate a raising `__eq__` on.
 ///
@@ -731,14 +748,8 @@ unsafe fn node_delete_and_transplant(obj: PyObjectRef, name: &Wtf8, attrkind: u1
 /// (mapdict.py `w_dict = self._get_mapdict_map().read(self, "dict",
 /// SPECIAL)`). Returns `None` when the wrapper has not been materialised.
 ///
-/// `dont_look_inside` — same residual-call rationale as
-/// [`instance_node_getdictvalue`]: the node read path
-/// (`node_read` → `prim_direct_read` → `convert_to_boxed`) still has the
-/// unported unboxed branch the annotator cannot lower.
-///
 /// # Safety
 /// `obj` must be a live `W_ObjectObject` (caller guards with `is_instance`).
-#[majit_macros::dont_look_inside]
 pub unsafe fn instance_get_dict_slot(obj: PyObjectRef) -> Option<PyObjectRef> {
     let mut obj = obj;
     pyre_object::with_objlock!(instance_lock; obj => {
@@ -6429,33 +6440,35 @@ impl pyre_object::dictmultiobject::DictStrategyMethods for MapDictStrategy {
 ///     return w_dict
 /// ```
 ///
-/// `dont_look_inside` — the miss path allocates the MapDictStrategy view and
-/// writes the `"dict"` SPECIAL slot, state the tracer cannot model; the call
-/// residualises via the registered fnaddr (`@objectmodel.dont_inline`
-/// upstream, mapdict.py).
-#[majit_macros::dont_look_inside]
+/// The first access per instance goes to [`new_instance_dict`]; every later
+/// one is the `map.read` above, which folds to a storage read.
 pub fn _obj_getdict(self_ref: PyObjectRef) -> PyObjectRef {
     debug_assert!(unsafe { has_mapdict_storage(self_ref) });
-    // mapdict.py: read the "dict" SPECIAL slot; on a miss build the
-    // MapDictStrategy view and write it back into that slot. `strategy.erase(self)`
-    // makes the view funnel every get/set/del/iter through the instance map+storage
-    // — the single `__dict__` authority.
-    //
+    let mut self_ref = self_ref;
     // mapdict.py `if w_dict is not None`.  RPython's `read` answers
     // None both for an absent slot and for one holding None, and both mean
     // "build the view" — so a null must not reach the caller.  It would be
     // reported as "the receiver has no dict", which is how
     // `descr__setattr__` decides an ordinary instance store is
     // `"'%T' object attribute '%s' is read-only"` (descroperation.py).
+    match pyre_object::with_roots!(self_ref => unsafe { instance_get_dict_slot(self_ref) }) {
+        Some(w_dict) if !w_dict.is_null() => w_dict,
+        _ => new_instance_dict(self_ref),
+    }
+}
+
+/// The rest of `_obj_getdict`: build the `MapDictStrategy` view and write it
+/// into the "dict" SPECIAL slot. `strategy.erase(self)` makes the view funnel
+/// every get/set/del/iter through the instance map+storage, the single
+/// `__dict__` authority.
+///
+/// `dont_look_inside`: `alloc_dict_object` is a collecting allocator with no
+/// `new_with_vtable` lowering.
+#[majit_macros::dont_look_inside]
+pub(crate) fn new_instance_dict(self_ref: PyObjectRef) -> PyObjectRef {
     let _roots = pyre_object::gc_roots::push_roots();
     let self_slot = pyre_object::gc_roots::shadow_stack_len();
     let _ = pyre_object::gc_roots::pin_root(self_ref);
-    if let Some(w_dict) =
-        unsafe { instance_get_dict_slot(pyre_object::gc_roots::shadow_stack_get(self_slot)) }
-        && !w_dict.is_null()
-    {
-        return w_dict;
-    }
     // Allocating the wrapper and claiming the SPECIAL slot both collect, so
     // the instance is published first and every use below reads back the
     // relocated address.

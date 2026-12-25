@@ -14796,19 +14796,9 @@ pub(crate) fn getset_property_get(
     if fget.is_null() {
         return Err(getset_no_accessor(w_self, "readable"));
     }
-    // typedef.py calls the getter as `self.fget(self, space, w_obj)` — an
-    // interp-level call, not `space.call_function`.  Every `GetSetProperty`
-    // registration declares the getter with exactly this receiver/instance
-    // pair, so when the callee is the plain fixed-arity builtin that
-    // declaration builds, the dispatcher in between has nothing left to
-    // decide.  Anything else — a getter carrying a receiver owner, a bound
-    // signature, another arity — keeps the dispatcher.
-    let result = match unsafe { crate::gateway::builtin_fixed_arity_fn(fget, 2) } {
-        Some(func) => call_getset_fget_direct(func, w_self, w_obj),
-        None => {
-            pyre_object::with_roots!(reqcls, w_obj, w_self => crate::call::call_function_impl_result(fget, &[w_self, w_obj]))
-        }
-    };
+    let result = pyre_object::with_roots!(
+        reqcls, w_obj, w_self => getset_call_fget(fget, w_self, w_obj)
+    );
     match result {
         Ok(v) => Ok(v),
         Err(e) if e.kind == crate::PyErrorKind::DescrMismatch => {
@@ -14816,6 +14806,31 @@ pub(crate) fn getset_property_get(
         }
         Err(e) => Err(e),
     }
+}
+
+/// `self.fget(self, space, w_obj)` in `typedef.py
+/// GetSetProperty.descr_property_get`: an interp-level call, not
+/// `space.call_function`. Every `GetSetProperty` registration declares the
+/// getter with exactly this receiver/instance pair, so when the callee is the
+/// plain fixed-arity builtin that declaration builds, the dispatcher in between
+/// has nothing left to decide. Anything else — a getter carrying a receiver
+/// owner, a bound signature, another arity — keeps the dispatcher.
+///
+/// A getter with a typed two-word entry is called through it, which the tracer
+/// follows; the slice entry is a residual.
+fn getset_call_fget(
+    fget: PyObjectRef,
+    w_self: PyObjectRef,
+    w_obj: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    let Some(func) = (unsafe { crate::gateway::builtin_fixed_arity_fn(fget, 2) }) else {
+        return crate::call::call_function_impl_result(fget, &[w_self, w_obj]);
+    };
+    let code = unsafe { crate::function_get_code(fget) } as *const crate::gateway::BuiltinCode;
+    if let Some(fastfunc) = unsafe { (*code).fastfunc_2 } {
+        return fastfunc(w_self, w_obj);
+    }
+    call_getset_fget_direct(func, w_self, w_obj)
 }
 
 /// `typedef.py GetSetProperty.descr_property_set`'s body, reachable without
@@ -39970,6 +39985,10 @@ pub fn dict_descr() -> pyre_object::PyObjectRef {
         let fget = make_builtin_function_with_arity("descr_get_dict", descr_get_dict, 2);
         let fget_slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root(fget);
+        crate::gateway::builtin_function_set_fastfunc_2(
+            pyre_object::gc_roots::shadow_stack_get(fget_slot),
+            __majit_fastfunc_2_descr_get_dict,
+        );
         let fset = make_builtin_function_with_arity("descr_set_dict", descr_set_dict, 3);
         let fset_slot = pyre_object::gc_roots::shadow_stack_len();
         let _ = pyre_object::gc_roots::pin_root(fset);
@@ -40209,8 +40228,21 @@ fn dict_not_writable(w_obj: pyre_object::PyObjectRef) -> crate::PyError {
 fn descr_get_dict(
     args: &[pyre_object::PyObjectRef],
 ) -> Result<pyre_object::PyObjectRef, crate::PyError> {
-    let _closure = args[0];
-    let mut w_obj = args[1];
+    __majit_fastfunc_2_descr_get_dict(args[0], args[1])
+}
+
+crate::builtin_fastfunc_2_descriptor!(
+    __majit_builtin_fastfunc_2_target_descr_get_dict,
+    __majit_fastfunc_2_descr_get_dict
+);
+
+/// [`descr_get_dict`] as `BuiltinCode2.fastfunc_2`: the body `GetSetProperty`
+/// calls as `self.fget(self, space, w_obj)`.
+pub fn __majit_fastfunc_2_descr_get_dict(
+    _closure: PyObjectRef,
+    w_obj: PyObjectRef,
+) -> Result<PyObjectRef, crate::PyError> {
+    let mut w_obj = w_obj;
     let w_dict = pyre_object::with_roots!(w_obj => crate::baseobjspace::getdict(w_obj))?;
     if w_dict.is_null() {
         return Err(object_has_no_slot("__dict__"));
