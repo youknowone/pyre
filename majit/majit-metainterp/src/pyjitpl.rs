@@ -8327,12 +8327,7 @@ impl<M: Clone> MetaInterp<M> {
         };
         // recursive-call recursive-portal inline decision, sharing
         // `decide_recursive_inline` with `should_inline_core` so the
-        // dispatch-side and metainterp-side decisions cannot drift.  The
-        // `should_disable` (`dont_trace_here` → `disable_noninlinable_function`)
-        // side-effect is deferred: it needs `&mut warm_state` (unavailable
-        // under this split-borrow) and only matters once a producer makes
-        // this path reachable, so it is wired with the producer slice; the
-        // decision itself is identical with or without it.
+        // dispatch-side and metainterp-side decisions cannot drift.
         let recursive_decision = |jd_index: usize,
                                   green_values: &[i64],
                                   inline_depth: usize,
@@ -8346,7 +8341,7 @@ impl<M: Clone> MetaInterp<M> {
             // one: `decide_recursive_inline` exists to keep this decision and
             // that resolver from drifting, which they would if one asked the
             // celltable about a cell the other never looked at.
-            let warm_state = Self::jd_warmstate(staticdata, jd_index);
+            let mut warm_state = Self::jd_warmstate(staticdata, jd_index);
             let pin = crate::warmstate::GreenRefPin::pin_slices(green_values, &spec);
             let mut live = majit_ir::GreenKey::with_types(green_values.to_vec(), spec.clone());
             pin.reload(&mut live);
@@ -8363,13 +8358,18 @@ impl<M: Clone> MetaInterp<M> {
             let callee_compiled = pending_green_key == Some(green_key)
                 || warm_state.get_compiled(green_key).is_some();
             let can_inline = warm_state.can_inline_callable(green_key);
-            let (decision, _should_disable) = decide_recursive_inline(
+            let (decision, should_disable) = decide_recursive_inline(
                 callee_compiled,
                 can_inline,
                 inline_depth,
                 recursive_depth,
                 warm_state.max_unroll_recursion() as usize,
             );
+            // `warmrunnerstate.dont_trace_here(greenboxes)`
+            if should_disable {
+                pin.reload(&mut live);
+                warm_state.disable_noninlinable_function_for_key(&pin, &mut live);
+            }
             decision
         };
         // recursive-call concrete recursive-callee execution: run the compiled loop
@@ -18547,8 +18547,7 @@ impl<M: Clone> MetaInterp<M> {
     /// walker implements this gate independently
     /// (`pyre-jit-trace/src/jitcode_dispatch/inline_call.rs`).  Kept as the
     /// metainterp-side home of the whole `_opimpl_recursive_call` decision —
-    /// including the `dont_trace_here` side effect that the `recursive_decision`
-    /// closure defers until its producer slice is wired, and the not-tracing arm
+    /// including the `dont_trace_here` side effect and the not-tracing arm
     /// no other caller of `decide_recursive_inline` models.  A census that finds
     /// no callers here has found a retention decision, not dead weight.
     pub fn should_inline(&mut self, callee_key: u64, callee_raw: (usize, usize)) -> InlineDecision {
@@ -22808,7 +22807,12 @@ pub(crate) fn decide_recursive_inline(
     if !can_inline {
         return (non_inline, false);
     }
-    // pyre-only native-stack guard (no upstream analog beyond rstack).
+    // No upstream analog: `_opimpl_recursive_call` bounds the recursion only.
+    // The walker executes every residual it records, and one whose target has
+    // no published address (`reject_unresolved_call`) ends a walk that has
+    // already run its predecessors. Inlining a portal at any depth reaches
+    // such calls from ordinary code; this bound stays until every residual
+    // target has an address.
     if inline_depth >= MAX_INLINE_DEPTH {
         return (non_inline, false);
     }
@@ -37996,6 +38000,47 @@ mod tests {
             22,
             "walker recursive_target reads targetjitdriver_sd.warmstate"
         );
+    }
+
+    /// `_opimpl_recursive_call`: a count of `max_unroll_recursion` calls
+    /// `dont_trace_here(greenboxes)`, after which `can_inline_callable` refuses
+    /// the same greens at any count.
+    #[test]
+    fn recursive_decision_at_the_unroll_bound_sets_dont_trace_here() {
+        let _test_gil = crate::test_gil();
+        let mut meta = MetaInterp::<()>::new(10);
+        for index in 0..2 {
+            let mut jd =
+                JitDriverStaticData::new(vec![("code", Type::Int)], vec![("frame", Type::Int)]);
+            jd.index = Some(index);
+            assert_eq!(meta.register_jitdriver_sd(jd), index);
+        }
+        meta.finish_setup_descrs_for_jitdrivers();
+        meta.warm_state_for_driver(1)
+            .set_param_max_unroll_recursion(20);
+
+        let key = gk(778);
+        let pin = crate::warmstate::GreenRefPin::pin_slices(&key.values, &key.types);
+        let action = meta.force_start_tracing(
+            key.get_uhash(),
+            pin.save(),
+            0,
+            Some((&key.values, &key.types)),
+            None,
+            &[],
+        );
+        assert!(matches!(action, BackEdgeAction::StartedTracing));
+
+        let inlined = meta
+            .with_trace_ctx_and_framestack(
+                |_ctx, _frames, _target, decision, _exec, _exec_ref, _exec_float, _exec_void| {
+                    [(1, 55, 19), (1, 55, 20), (1, 55, 0), (1, 56, 0), (0, 55, 0)]
+                        .map(|(jd, green, count)| decision(jd, &[green], 0, count))
+                        .map(|decision| decision == InlineDecision::Inline)
+                },
+            )
+            .expect("trace is active");
+        assert_eq!(inlined, [true, false, false, true, true]);
     }
 
     #[test]
