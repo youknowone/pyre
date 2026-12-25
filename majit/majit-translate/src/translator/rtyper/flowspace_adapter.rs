@@ -5013,7 +5013,12 @@ pub fn translate_op(
                     base_hl
                 } else {
                     let selected = Hlvalue::Variable(Variable::new());
-                    ops.extend(select_owner_field_ops(base_hl, field, selected.clone()));
+                    ops.extend(select_owner_field_ops(
+                        base_hl,
+                        field,
+                        selected.clone(),
+                        call_registry,
+                    )?);
                     selected
                 };
                 ops.push(FlowspaceOp::new(
@@ -5034,7 +5039,7 @@ pub fn translate_op(
                 // returned above as `getitem` of `two_word_fat_struct`
                 // (`rtuple.py` `rtype_getitem`).
                 let list = Hlvalue::Variable(Variable::new());
-                let mut ops = select_owner_field_ops(base_hl, field, list.clone());
+                let mut ops = select_owner_field_ops(base_hl, field, list.clone(), call_registry)?;
                 ops.push(FlowspaceOp::new("len", vec![list], result));
                 return Ok(ops);
             }
@@ -5053,7 +5058,8 @@ pub fn translate_op(
                 // RustVec and union with Integer at `ll_vec_alloc_and_set_*`.
                 if shaped_tuple_item_index(field).is_some() || field.inline_vec {
                     let list = Hlvalue::Variable(Variable::new());
-                    let mut ops = select_owner_field_ops(base_hl, field, list.clone());
+                    let mut ops =
+                        select_owner_field_ops(base_hl, field, list.clone(), call_registry)?;
                     ops.push(FlowspaceOp::new("len", vec![list], result));
                     return Ok(ops);
                 }
@@ -5073,7 +5079,7 @@ pub fn translate_op(
             // `t.N` of a Rust tuple is `getitem(t, N)` on the `SomeTuple`
             // that `newtuple` built (`rtuple.py` `rtype_getitem`).
             if shaped_tuple_item_index(field).is_some() {
-                return Ok(select_owner_field_ops(base_hl, field, result));
+                return select_owner_field_ops(base_hl, field, result, call_registry);
             }
             // `__discriminant` on a tagged Option/Result intern's the
             // FieldRead owner (`rclass.py` `getuniqueclassdef`) before
@@ -5087,63 +5093,10 @@ pub fn translate_op(
             )? {
                 return Ok(ops);
             }
-            // Registered per-instantiation `__pos_` rows
-            // (`Option<T>::Some.__pos_0`) intern the variant first
-            // (`Bookkeeper.getuniqueclassdef` via
-            // `getuniqueclassdef_for_enum_variant`): the first mint of a
-            // qualname wins, so the cast must not be that mint. Other
-            // enum-base owners fall through to the parent narrowing.
             if let Some(ops) =
-                enum_payload_getattr_ops(base_hl.clone(), field, result.clone(), call_registry)?
+                variant_field_getattr_ops(base_hl.clone(), field, result.clone(), call_registry)?
             {
                 return Ok(ops);
-            }
-            // A variant payload is not a field of the enum base. Narrow to
-            // the variant class before `getattr`, so `__pos_0` keeps that
-            // variant's type when another variant uses the same name.
-            // Only an owner whose parent is an enum base; a struct path
-            // also contains `::`.
-            let variant_owner = field.owner_root.as_deref().filter(|root| {
-                let Some((parent, _)) = root.rsplit_once("::") else {
-                    return false;
-                };
-                call_registry
-                    .bookkeeper()
-                    .struct_fields
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|reg| reg.is_enum_base(parent))
-            });
-            if let Some(owner) = variant_owner {
-                let callable_host = HOST_ENV
-                    .lookup_builtin(crate::runtime_names::shims::CAST_INSTANCE)
-                    .ok_or_else(|| {
-                        TyperError::message(
-                            "__cast_instance_intrinsic missing from HOST_ENV bootstrap".to_string(),
-                        )
-                    })?;
-                let narrowed = Hlvalue::Variable(Variable::new());
-                return Ok(vec![
-                    FlowspaceOp::new(
-                        "simple_call",
-                        vec![
-                            Hlvalue::Constant(Constant::new(ConstValue::HostObject(callable_host))),
-                            base_hl,
-                            Hlvalue::Constant(Constant::new(ConstValue::byte_str(owner))),
-                        ],
-                        narrowed.clone(),
-                    ),
-                    FlowspaceOp::new(
-                        "getattr",
-                        vec![
-                            narrowed,
-                            Hlvalue::Constant(Constant::new(ConstValue::byte_str(
-                                field_read_attr_name(field),
-                            ))),
-                        ],
-                        result,
-                    ),
-                ]);
             }
             if let Some(owner) = header_owner_for_projected_header_field(field, call_registry) {
                 let callable_host = HOST_ENV
@@ -8370,33 +8323,92 @@ fn field_is_held_vec_header_word(field: &crate::model::FieldDescriptor) -> bool 
 
 /// Select one field of `base_hl`: `getitem(t, N)` for a shaped-tuple
 /// `__pos_N` (`rtuple.py` `rtype_getitem`), otherwise `getattr` of the
-/// field name (`rclass.py` `InstanceRepr.getfield`).
+/// field name (`rclass.py` `InstanceRepr.getfield`), on the variant class
+/// when the field belongs to an enum variant.
 fn select_owner_field_ops(
     base_hl: Hlvalue,
     field: &crate::model::FieldDescriptor,
     dest: Hlvalue,
-) -> Vec<FlowspaceOp> {
-    if let Some(index) = shaped_tuple_item_index(field) {
-        vec![FlowspaceOp::new(
-            "getitem",
-            vec![
-                base_hl,
-                Hlvalue::Constant(Constant::new(ConstValue::Int(index))),
-            ],
-            dest,
-        )]
+    call_registry: &crate::translator::rtyper::call_registry::CallRegistry,
+) -> Result<Vec<FlowspaceOp>, TyperError> {
+    let (opname, key) = if let Some(index) = shaped_tuple_item_index(field) {
+        ("getitem", ConstValue::Int(index))
+    } else if let Some(ops) =
+        variant_field_getattr_ops(base_hl.clone(), field, dest.clone(), call_registry)?
+    {
+        return Ok(ops);
     } else {
-        vec![FlowspaceOp::new(
+        ("getattr", ConstValue::byte_str(field_read_attr_name(field)))
+    };
+    Ok(vec![FlowspaceOp::new(
+        opname,
+        vec![base_hl, Hlvalue::Constant(Constant::new(key))],
+        dest,
+    )])
+}
+
+/// `getattr` of an enum variant's field. A variant payload is not a field
+/// of the enum base, so the receiver is narrowed to the variant class
+/// first: `__pos_0` keeps that variant's type when another variant uses the
+/// same name. `None` when the owner's parent is not an enum base; a struct
+/// path also contains `::`.
+///
+/// Registered per-instantiation `__pos_` rows (`Option<T>::Some.__pos_0`)
+/// intern the variant first (`Bookkeeper.getuniqueclassdef` via
+/// `getuniqueclassdef_for_enum_variant`): the first mint of a qualname
+/// wins, so the cast must not be that mint.
+fn variant_field_getattr_ops(
+    base_hl: Hlvalue,
+    field: &crate::model::FieldDescriptor,
+    result: Hlvalue,
+    call_registry: &crate::translator::rtyper::call_registry::CallRegistry,
+) -> Result<Option<Vec<FlowspaceOp>>, TyperError> {
+    if let Some(ops) =
+        enum_payload_getattr_ops(base_hl.clone(), field, result.clone(), call_registry)?
+    {
+        return Ok(Some(ops));
+    }
+    let Some(owner) = field.owner_root.as_deref().filter(|root| {
+        root.rsplit_once("::").is_some_and(|(parent, _)| {
+            call_registry
+                .bookkeeper()
+                .struct_fields
+                .borrow()
+                .as_ref()
+                .is_some_and(|reg| reg.is_enum_base(parent))
+        })
+    }) else {
+        return Ok(None);
+    };
+    let callable_host = HOST_ENV
+        .lookup_builtin(crate::runtime_names::shims::CAST_INSTANCE)
+        .ok_or_else(|| {
+            TyperError::message(
+                "__cast_instance_intrinsic missing from HOST_ENV bootstrap".to_string(),
+            )
+        })?;
+    let narrowed = Hlvalue::Variable(Variable::new());
+    Ok(Some(vec![
+        FlowspaceOp::new(
+            "simple_call",
+            vec![
+                Hlvalue::Constant(Constant::new(ConstValue::HostObject(callable_host))),
+                base_hl,
+                Hlvalue::Constant(Constant::new(ConstValue::byte_str(owner))),
+            ],
+            narrowed.clone(),
+        ),
+        FlowspaceOp::new(
             "getattr",
             vec![
-                base_hl,
+                narrowed,
                 Hlvalue::Constant(Constant::new(ConstValue::byte_str(field_read_attr_name(
                     field,
                 )))),
             ],
-            dest,
-        )]
-    }
+            result,
+        ),
+    ]))
 }
 
 fn unique_string_field(
@@ -9213,7 +9225,8 @@ fn function_graph_to_flowspace_inner(
                                 parent_hl,
                                 field,
                                 src.clone(),
-                            ));
+                                call_registry,
+                            )?);
                             translated_ops.extend(setattr_instance_field(
                                 base_hl,
                                 &field_without_part,
@@ -20021,6 +20034,49 @@ mod tests {
                 assert_eq!(read.args[0], vec.result);
                 assert_eq!(read.result, result);
             }
+        }
+    }
+
+    /// Two variants spell their payload `__pos_0`. Reading a word of the
+    /// `&[u8]` one selects its variant class first, so the attribute is that
+    /// variant's pair and not the other variant's string.
+    #[test]
+    fn translate_op_variant_window_word_narrows_before_getattr() {
+        let mut fields = crate::front::StructFieldRegistry::default();
+        for (class, row) in [
+            ("error::FmtArg", ("__discriminant", "i64")),
+            ("error::FmtArg::Text", ("__pos_0", "str")),
+            ("error::FmtArg::Bytes", ("__pos_0", "&[u8]")),
+        ] {
+            fields.fields.insert(
+                class.to_string(),
+                vec![(row.0.to_string(), row.1.to_string())],
+            );
+        }
+        let bk = Rc::new(Bookkeeper::new());
+        bk.set_struct_fields(Rc::new(fields));
+        let registry = CallRegistry::new(bk);
+        for (part, ty, metadata) in [
+            (
+                crate::model::VecFieldPart::FatData,
+                ValueType::Unsigned,
+                false,
+            ),
+            (crate::model::VecFieldPart::FatLen, ValueType::Int, true),
+        ] {
+            let field =
+                crate::model::FieldDescriptor::new("__pos_0", Some("error::FmtArg::Bytes".into()))
+                    .with_vec_part(part);
+            let ops = translate_field_read(field, ty, &registry);
+            let names: Vec<&str> = ops.iter().map(|op| op.opname.as_str()).collect();
+            assert_eq!(names, ["simple_call", "getattr", "getitem"]);
+            assert!(matches!(
+                &ops[0].args[2],
+                Hlvalue::Constant(c) if c.value == ConstValue::byte_str("error::FmtArg::Bytes")
+            ));
+            assert_eq!(ops[1].args[0], ops[0].result);
+            assert_eq!(ops[2].args[0], ops[1].result);
+            assert_eq!(getitem_index(&ops[2]), fat_dyn_word_index(metadata));
         }
     }
 
