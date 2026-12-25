@@ -47825,6 +47825,49 @@ fn option_rust_vec_some_payload_is_cast_back_to_the_vec() {
         root.starts_with("Vec<"),
         "Vec-root cast names the payload Vec, got {root}; ops={ops:?}"
     );
+    // The tag is the truth of the same word, not a field of a shell.
+    let tag = ops
+        .iter()
+        .find_map(|op| match &op.kind {
+            OpKind::BinOp { op: name, lhs, .. } if name == "ne" => {
+                Some((lhs, op.result.as_ref().expect("ne writes a result")))
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("the tag is ne(word, 0); ops={ops:?}"));
+    assert!(
+        !ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::FieldRead { field, .. } if field.name == "__discriminant"
+        )),
+        "no tag field on the overlay word; ops={ops:?}"
+    );
+    let truth = ops
+        .iter()
+        .find_map(|op| match &op.kind {
+            OpKind::UnaryOp {
+                op: name, operand, ..
+            } if name == "bool" && operand == tag.1 => op.result.as_ref(),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("bool(tag) precedes the switch; ops={ops:?}"));
+    let head = body
+        .blocks
+        .iter()
+        .find(|block| {
+            matches!(
+                &block.exitswitch,
+                Some(crate::model::ExitSwitch::Value(switch)) if switch == truth
+            )
+        })
+        .unwrap_or_else(|| panic!("the tag closes the switch; graph={body:?}"));
+    assert!(
+        head.exits
+            .iter()
+            .all(|link| matches!(link.exitcase, Some(crate::model::ExitCase::Bool(_)))),
+        "the tag is a bool switch; exits={:?}",
+        head.exits
+    );
 }
 
 /// `Some.__pos_0` of `Option<Vec<&str>>` recasts the overlay as the
@@ -107221,6 +107264,97 @@ fn oparg_arg_get_lowers_without_try_get_unwrap() {
         residual.is_empty(),
         "Arg::get identity must not residualize try_get/unwrap: {residual:?}"
     );
+}
+
+/// `Arg::<UnpackExArgs>::get` is not the operand word: `From<u32>` splits
+/// it into two fields (`pyopcode.py` `UNPACK_EX`), so the call stays and
+/// `unpack_ex` receives its result.
+#[test]
+fn oparg_record_get_is_not_the_operand_word() {
+    let Some(llbc) = crate::test_support::load_ullbc_if_present(
+        crate::runtime_names::artifacts::INTERPRETER_ULLBC,
+    ) else {
+        return;
+    };
+    let graph = crate::test_support::lower_function(llbc, "execute_unpack_ex")
+        .expect("execute_unpack_ex lowers");
+    let ops = graph_ops(&graph);
+    let call_named = |name: &str| {
+        ops.iter()
+            .find_map(|op| match &op.kind {
+                OpKind::Call { target, args, .. } => {
+                    let leaf = match target {
+                        CallTarget::FunctionPath { segments, .. } => segments.last()?.as_str(),
+                        CallTarget::Method { name, .. } => name.as_str(),
+                        _ => return None,
+                    };
+                    (crate::front::clause_spec::unspecialized_leaf(leaf) == name)
+                        .then_some((op.result.clone(), args))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{name} is called; graph={}", graph.dump()))
+    };
+    let (counts, _) = call_named("get");
+    let (_, args) = call_named("unpack_ex");
+    // The value crosses block links between the two calls.
+    let mut reached: Vec<_> = counts.into_iter().collect();
+    let mut next = 0;
+    while let Some(value) = reached.get(next).cloned() {
+        next += 1;
+        for link in graph.blocks.iter().flat_map(|block| &block.exits) {
+            let inputs = &graph.block(link.target).inputargs;
+            for (arg, input) in link.args.iter().zip(inputs) {
+                if arg.as_variable() == Some(&value) && !reached.contains(input) {
+                    reached.push(input.clone());
+                }
+            }
+        }
+    }
+    let passed = args
+        .last()
+        .and_then(crate::model::LinkArg::as_variable)
+        .expect("unpack_ex takes the counts");
+    assert!(reached.contains(passed), "graph={}", graph.dump());
+}
+
+/// `match (&names, &values)` over two `Option<Vec<PyObjectRef>>` parameters
+/// reads each tag through the tuple. The values are header words, which have
+/// no `__discriminant` field.
+#[test]
+fn option_rust_vec_tag_through_a_borrow_tuple_reads_the_word() {
+    let Some(llbc) = crate::test_support::load_ullbc_if_present(
+        crate::runtime_names::artifacts::INTERPRETER_ULLBC,
+    ) else {
+        return;
+    };
+    let fd = llbc
+        .iter_local_fns()
+        .find(|fd| {
+            let path = fd.item_meta.name_path_str();
+            path.contains("::argument::")
+                && path.ends_with("::new")
+                && fd.signature.inputs.len() == 7
+        })
+        .expect("Arguments::new");
+    let ctx = crate::front::mir::LowerContext::new(llbc);
+    let graph = crate::front::mir::lower_fun_decl_with_static_addrs(
+        &ctx,
+        fd,
+        crate::HostStaticAddrs::default(),
+    )
+    .expect("Arguments::new lowers");
+    let tags: Vec<_> = graph_ops(&graph)
+        .into_iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::FieldRead { field, .. } if field.name == "__discriminant" => {
+                Some(field.owner_root.clone())
+            }
+            _ => None,
+        })
+        .filter(|owner| owner.as_deref().is_some_and(|root| root.contains("Vec<")))
+        .collect();
+    assert!(tags.is_empty(), "{tags:?}; graph={}", graph.dump());
 }
 
 /// `rclass.py getgcflavor` of harvested `_alloc_flavor_ = raw` is a raw

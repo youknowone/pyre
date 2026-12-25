@@ -2797,6 +2797,21 @@ fn cast_instance_intrinsic(
             ))),
         };
     }
+    // `Option<Vec<T>>` projects as list-or-none, the annotation of a field
+    // of that type. A JIT-local value of non-word items is the tagged Option
+    // its constructor instantiated, and its tag read recasts it to that same
+    // class: `rclass.py` `InstanceRepr.convert_from_to` keeps an instance
+    // whose class is the target or below it.
+    if matches!(&projected, SomeValue::List(_))
+        && majit_ir::descr::option_payload_spelling(&root).is_some()
+        && let SomeValue::Instance(inst) = operand
+        && let Some(classdef) = &inst.classdef
+        && crate::annotator::classdesc::ClassDef::getmro(classdef)
+            .iter()
+            .any(|class| class.borrow().name == root)
+    {
+        return Ok(operand.clone());
+    }
     // A physical `TypedItemsBlock` pointer is the Rust owner for RPython's
     // direct `GcArray(Signed|Float)`. The MIR front records that cast as this
     // same pointer-narrow marker with a `[i64]` / `[f64]` target spelling.
@@ -7538,6 +7553,60 @@ mod tests {
             !matches!(none_out, SomeValue::Tuple(_)),
             "None operand must not project dest as Tuple, got {none_out:?}"
         );
+    }
+
+    #[test]
+    fn cast_instance_intrinsic_option_of_byte_vec_keeps_the_tagged_option() {
+        // The tag read of a local `Option<Vec<u8>>` recasts the tagged Option
+        // its constructor instantiated. The root projects as a nullable list,
+        // which has no `__discriminant`.
+        use crate::annotator::classdesc::ClassDef;
+        use crate::front::StructFieldRegistry;
+
+        let bk = bk();
+        let root = "option::Option<Vec<u8>>";
+        let mut reg = StructFieldRegistry::default();
+        reg.fields.insert(
+            root.to_string(),
+            vec![("__discriminant".to_string(), "i64".to_string())],
+        );
+        reg.fields.insert(
+            format!("{root}::Some"),
+            vec![("__pos_0".to_string(), "Vec<u8>".to_string())],
+        );
+        bk.set_struct_fields(Rc::new(reg));
+        let s_root = bk
+            .immutablevalue(&ConstValue::byte_str(root))
+            .expect("Option root constant");
+        let cast = |operand: SomeValue| {
+            call_builtin(
+                &bk,
+                crate::runtime_names::shims::CAST_INSTANCE,
+                &[Some(operand), Some(s_root.clone())],
+                &no_kwds(),
+            )
+            .expect("cast onto the Option root")
+        };
+
+        let some = bk
+            .getuniqueclassdef_for_enum_variant(root, "Some")
+            .expect("Some classdef");
+        let s_some = SomeValue::Instance(SomeInstance::new(Some(some), false, Default::default()));
+        let out = cast(s_some.clone());
+        assert_eq!(out, s_some);
+        let SomeValue::Instance(inst) = &out else {
+            unreachable!()
+        };
+        ClassDef::s_getattr(
+            inst.classdef.as_ref().expect("classdef"),
+            "__discriminant",
+            &Default::default(),
+        )
+        .expect("the tag of the kept Option");
+
+        // A pointer that is not that Option is still the field's list.
+        let s_ptr = SomeValue::Instance(SomeInstance::new(None, true, Default::default()));
+        assert!(matches!(cast(s_ptr), SomeValue::List(_)));
     }
 
     #[test]
