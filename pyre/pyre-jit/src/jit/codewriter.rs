@@ -24202,6 +24202,10 @@ mod tests {
     #[test]
     fn jump_absolute_reads_getcode_and_is_being_profiled_before_loop_header() {
         let _test_gil = crate::TestGilGuard::acquire();
+        // `emit_jump_absolute_tick` omits the tick while neither word is
+        // published.
+        let _flag = pyre_interpreter::executioncontext::SpaceActionFlag::new();
+        majit_ir::eval_breaker_word::publish_addr();
         let code = first_nested_function_code(
             "def f(a):\n    while a:\n        a = a - 1\n    return a\n",
         );
