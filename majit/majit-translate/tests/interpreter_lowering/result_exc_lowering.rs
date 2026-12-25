@@ -5792,3 +5792,46 @@ fn closure_argument_tuple_of_a_str_pointer_is_a_gc_owner() {
         transformed.graph.dump()
     );
 }
+
+/// `interp_iobase.py` `with self.lock:` around a body that raises.
+/// `with_lock` returns the body's `Result` unchanged and drops its
+/// `BufferedLockGuard` on the way out (`flowcontext.py`
+/// `FinallyBlock.handle`). The body call stays the last operation of its
+/// block (`Block.raising_op`), and the edge it raises on drops the guard.
+#[test]
+fn buffered_with_lock_releases_the_lock_on_the_raise_edge() {
+    let graph = lower_function(
+        interp(),
+        "pyre_interpreter::module::_io::buffered_writer::<Impl>::with_lock",
+    )
+    .expect("with_lock lowers");
+    let leaf = |op: &SpaceOperation| match &op.kind {
+        OpKind::Call { target, .. } => call_target_leaf(target),
+        _ => String::new(),
+    };
+    let body_block = graph
+        .blocks
+        .iter()
+        .find(|block| block.operations.iter().any(|op| leaf(op) == "call_once"))
+        .expect("with_lock calls its body");
+    assert_eq!(
+        body_block.operations.last().map(leaf).as_deref(),
+        Some("call_once"),
+        "the raising call is not the last operation: {:#?}",
+        body_block.operations
+    );
+    let raise_link = body_block
+        .exits
+        .iter()
+        .find(|link| link.last_exc_value.is_some())
+        .expect("the body call has an exception link");
+    let raise = &graph.blocks[raise_link.target.0];
+    assert!(
+        raise
+            .operations
+            .iter()
+            .any(|op| matches!(leaf(op).as_str(), "drop" | "drop_in_place")),
+        "the raise edge leaves the lock held: {:#?}",
+        raise.operations
+    );
+}

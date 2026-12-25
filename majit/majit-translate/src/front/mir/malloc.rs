@@ -1660,6 +1660,7 @@ pub(in crate::front::mir) fn scalar_replace_one_struct_aggregate(
         }
     }
     let mut phi_copies: Vec<(BlockId, usize, Variable)> = Vec::new();
+    let raising_op = take_raising_op(&graph.blocks[block_idx], &mut out, &fields);
     let mut exits = std::mem::take(&mut graph.blocks[block_idx].exits);
     for link in &mut exits {
         for arg in &mut link.args {
@@ -1705,6 +1706,7 @@ pub(in crate::front::mir) fn scalar_replace_one_struct_aggregate(
             link.last_exc_value = Some(LinkArg::Value(copy));
         }
     }
+    out.extend(raising_op);
     graph.blocks[block_idx].operations = out;
     graph.blocks[block_idx].exits = exits;
     bind_struct_phi_copies(graph, &result, &phi_copies);
@@ -2418,6 +2420,32 @@ pub(in crate::front::mir) fn replace_whole_value_uses_in_kind(
     }
 }
 
+/// Detach the raising operation of a `canraise` block so the copies its
+/// exits carry are emitted before it. `model.py` `Block.raising_op` is
+/// `operations[-1]`: with a copy behind the call, `flatten.py`
+/// `insert_exits` finds no trailing `-live-` and emits the normal link only,
+/// so the exception link and the cleanup on it are lost.
+fn take_raising_op(
+    block: &crate::model::Block,
+    out: &mut Vec<SpaceOperation>,
+    fields: &[(crate::model::FieldDescriptor, LinkArg, ValueType)],
+) -> Option<SpaceOperation> {
+    if !block.canraise() {
+        return None;
+    }
+    let raising_op = out.pop()?;
+    if let Some(result) = &raising_op.result {
+        assert!(
+            fields
+                .iter()
+                .all(|(_, value, _)| value.as_variable() != Some(result)),
+            "an exit copy stores the result of the raising operation {:?}",
+            raising_op.kind
+        );
+    }
+    Some(raising_op)
+}
+
 pub(in crate::front::mir) fn materialize_whole_value_copies_in_block(
     graph: &mut FunctionGraph,
     block_idx: usize,
@@ -2456,6 +2484,7 @@ pub(in crate::front::mir) fn materialize_whole_value_copies_in_block(
             out.push(op);
         }
     }
+    let raising_op = take_raising_op(&graph.blocks[block_idx], &mut out, &fields);
     let mut exits = std::mem::take(&mut graph.blocks[block_idx].exits);
     for link in &mut exits {
         for arg in &mut link.args {
@@ -2466,6 +2495,7 @@ pub(in crate::front::mir) fn materialize_whole_value_copies_in_block(
             *arg = LinkArg::Value(copy);
         }
     }
+    out.extend(raising_op);
     graph.blocks[block_idx].operations = out;
     graph.blocks[block_idx].exits = exits;
 }
@@ -2688,5 +2718,98 @@ mod tests {
         assert_eq!(reads[0].0, aggregate);
         assert_eq!(reads[0].1, "inner.x");
         assert_eq!(reads[0].2.as_deref(), Some("Outer"));
+    }
+
+    /// A struct carried along both exits of a raising call is copied before
+    /// the call: `Block.raising_op` is `operations[-1]`.
+    #[test]
+    fn exit_copies_precede_the_raising_operation() {
+        use crate::model::{ExitSwitch, Link, exception_exitcase};
+
+        let mut graph = FunctionGraph::new("guard_across_a_raising_call");
+        let entry = graph.startblock;
+        let word = graph.alloc_value_var();
+        graph.block_mut(entry).inputargs = vec![word.clone()];
+        let guard = graph
+            .push_op_var(
+                entry,
+                OpKind::Call {
+                    target: CallTarget::synthetic_transparent_struct_ctor(
+                        vec!["m".to_string()],
+                        "Guard",
+                    ),
+                    args: Vec::new(),
+                    result_ty: ValueType::Ref(Some("Guard".to_string())),
+                },
+                true,
+            )
+            .expect("guard ctor");
+        graph.push_op_var(
+            entry,
+            OpKind::FieldWrite {
+                base: guard.clone(),
+                field: FieldDescriptor::new("__pos_0", Some("Guard".to_string())),
+                value: LinkArg::Value(word),
+                ty: ValueType::Int,
+            },
+            false,
+        );
+        let body = |args: Vec<Variable>| OpKind::Call {
+            target: CallTarget::function_path(["m", "body"]),
+            args: crate::model::call_args(args),
+            result_ty: ValueType::Int,
+        };
+        let value = graph
+            .push_op_var(entry, body(Vec::new()), true)
+            .expect("body result");
+        let close = |arg: Variable| OpKind::Call {
+            target: CallTarget::function_path(["m", "close"]),
+            args: crate::model::call_args(vec![arg]),
+            result_ty: ValueType::Void,
+        };
+        let (normal, normal_args) = graph.create_block_with_arg_vars(2);
+        graph.push_op_var(normal, close(normal_args[1].clone()), false);
+        graph.set_return(normal, Some(normal_args[0].clone()));
+        let (raise, raise_args) = graph.create_block_with_arg_vars(3);
+        graph.push_op_var(raise, close(raise_args[2].clone()), false);
+        let exceptblock = graph.exceptblock;
+        graph.set_goto(
+            raise,
+            exceptblock,
+            vec![raise_args[0].clone(), raise_args[1].clone()],
+        );
+        let etype = graph.alloc_value_var();
+        let evalue = graph.alloc_value_var();
+        let exits = vec![
+            Link::from_variables(&graph, vec![value, guard.clone()], normal, None),
+            Link::from_variables(
+                &graph,
+                vec![etype.clone(), evalue.clone(), guard],
+                raise,
+                Some(exception_exitcase()),
+            )
+            .extravars(Some(LinkArg::Value(etype)), Some(LinkArg::Value(evalue))),
+        ];
+        graph.set_control_flow_metadata(entry, Some(ExitSwitch::LastException), exits);
+
+        let mut attrs = std::collections::HashMap::new();
+        attrs.insert(
+            "Guard".to_string(),
+            vec![("__pos_0".to_string(), ValueType::Int)],
+        );
+        scalar_replace_named_struct_aggregates(&mut graph, &attrs);
+
+        assert!(has_new(&graph, "Guard"));
+        let operations = &graph.blocks[entry.0].operations;
+        assert!(
+            matches!(
+                operations.last().map(|op| &op.kind),
+                Some(OpKind::Call {
+                    target: CallTarget::FunctionPath { segments, .. },
+                    ..
+                }) if segments.last().is_some_and(|leaf| leaf == "body")
+            ),
+            "{operations:#?}"
+        );
     }
 }
