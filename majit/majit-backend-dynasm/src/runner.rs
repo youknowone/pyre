@@ -1152,6 +1152,11 @@ fn bh_alloc_struct(sizedescr: &majit_jitcode::jitcode::BhDescr) -> *mut libc::c_
     } else {
         match type_id {
             0 => 0,
+            // `external_malloc(alloc_young=True)`, zero-filled.
+            type_id if sizedescr.is_non_moving() => with_dynasm_active_gc_collecting(|gc| {
+                gc.alloc_young_nonmoving_typed(type_id, size).0
+            })
+            .unwrap_or(0),
             type_id => with_dynasm_active_gc_collecting(|gc| {
                 let obj = gc.alloc_nursery_typed(type_id, size);
                 if !obj.is_null() {
@@ -7010,6 +7015,58 @@ mod tests {
         };
         assert_ne!(raw, root.0, "minor collection must move the nursery ref");
         assert_eq!(unsafe { *(raw as *const u64) }, 0xABCDEF01);
+    }
+
+    /// The compiled `new` of a `non_moving` struct declines the nursery, so
+    /// the blackhole's `new` of the same STRUCT must as well: the host keeps
+    /// raw pointers to it across a minor collection.
+    #[test]
+    fn bh_new_of_a_non_moving_struct_declines_the_nursery() {
+        use majit_backend::Backend;
+        let mut gc = MiniMarkGC::new();
+        gc.register_type(TypeInfo::simple(8));
+        let tid = gc.register_type(TypeInfo::simple(32));
+        assert_ne!(tid, 0);
+        register_jitframe_type(&mut gc);
+        let backend = DynasmBackend::new();
+        backend.set_gc_allocator(Box::new(gc));
+
+        let struct_of = |key: u64, non_moving: bool| {
+            let mut sd = majit_ir::descr::SimpleSizeDescr::new(0, 32, tid);
+            sd.set_cache_key(key);
+            sd.set_non_moving(non_moving);
+            majit_ir::descr::gc_cache().lock().register_keyed_size(
+                majit_ir::descr::LLType::Struct(key),
+                std::sync::Arc::new(sd),
+            );
+            majit_jitcode::jitcode::BhDescr::Size {
+                size: 32,
+                type_id: key,
+                vtable: 0,
+                owner: String::new(),
+                all_fielddescrs: Vec::new(),
+                is_gc_managed: true,
+            }
+        };
+        let stable = struct_of(0xd15a_6eed_5a1e_0001, true);
+        let movable = struct_of(0xd15a_6eed_5a1e_0002, false);
+        assert!(stable.is_non_moving());
+        assert!(!movable.is_non_moving());
+
+        let free = || gc_box::with_mut(|gc| gc.nursery_free() as usize).expect("gc box");
+        let before = free();
+        let ptr = backend.bh_new(&stable);
+        assert_ne!(ptr, 0);
+        assert_eq!(
+            free(),
+            before,
+            "a non_moving birth leaves the nursery alone"
+        );
+        assert_eq!(unsafe { *(ptr as *const [u64; 4]) }, [0; 4]);
+
+        let ptr = backend.bh_new(&movable);
+        assert_ne!(ptr, 0);
+        assert_ne!(free(), before, "an ordinary struct is born in the nursery");
     }
 
     #[test]

@@ -3938,6 +3938,19 @@ impl GcCache {
             .map(|sd| (sd.type_id(), sd.size()))
     }
 
+    /// Whether `NEW` of the struct cached under `cache_key` must allocate at a
+    /// stable address ([`SizeDescr::non_moving`]). `false` when nothing is
+    /// cached there or the cached payload size is not `expected_size`.
+    ///
+    /// Companion to [`Self::resolve_struct_layout`]: the frozen `BhDescr`
+    /// carries the structural key, not the placement.
+    pub fn resolve_struct_non_moving(&self, cache_key: u64, expected_size: usize) -> bool {
+        self._cache_size
+            .get(&LLType::Struct(cache_key))
+            .and_then(|d| d.as_size_descr())
+            .is_some_and(|sd| sd.size() == expected_size && sd.non_moving())
+    }
+
     /// Read-only resolution of `LLType::Struct(cache_key)` to its class vtable
     /// (`heaptracker.py` `get_vtable_for_gcstruct` / `descr.py` `SizeDescr.vtable`),
     /// returning `None` when no object vtable is registered or when a cached
