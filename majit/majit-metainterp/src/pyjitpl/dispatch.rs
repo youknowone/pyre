@@ -15,7 +15,7 @@ use smallvec::SmallVec;
 use super::{MIFrame, MIFrameStack};
 use crate::jitcode::insns::MAX_HOST_CALL_ARITY;
 use crate::jitcode::{self, JitArgKind, JitCallArg, JitCallTarget, JitCode};
-use crate::trace_ctx::{ClearReplaceFrames, NonstandardVable, VableArrayStore};
+use crate::trace_ctx::{ClearReplaceFrames, NonstandardVable, PortalCall, VableArrayStore};
 use crate::{TraceAction, TraceCtx};
 
 /// Residual-call argument lists. Eight slots cover the common helper arity
@@ -1661,13 +1661,6 @@ fn refuse_unexecuted_recursive_call(ctx: &mut TraceCtx, frame: &mut MIFrame) -> 
     TraceAction::Abort
 }
 
-/// After `pyjitpl.py` `do_residual_call` / `execute_varargs` has really
-/// invoked the callee. `publish_walk_abort_handoff` replays the source
-/// arm only when no residual has committed.
-fn note_executed_walk_residual(effectinfo: &majit_ir::EffectInfo) {
-    crate::note_residual_committed_for_effect(effectinfo);
-}
-
 /// `cpu.bh_call_*` (`llmodel.py`) for a may-force residual: the same
 /// `bh_call_*_by_classes` the `BC_RESIDUAL_CALL_*` handlers in this
 /// walker use. `func` is `targetjitdriver_sd.portal_runner_adr`;
@@ -2089,6 +2082,11 @@ pub struct JitCodeMachine<'mi, S, R> {
     /// `run_one_step` advances them once per executed instruction.
     walk_steps: u64,
     walk_steps_since_growth: u64,
+    /// The step (`walk_steps`) whose call last applied effects, 0 for none.
+    committed_call_step: u64,
+    /// `run_one_step` panicked where its instruction can be run again: it
+    /// neither applied a call's effects nor pushed or popped a frame.
+    panicked_before_effects: bool,
     walk_last_num_ops: usize,
     marker: PhantomData<(S, R)>,
 }
@@ -3282,6 +3280,8 @@ where
             last_mp_red_f: Vec::new(),
             walk_steps: 0,
             walk_steps_since_growth: 0,
+            committed_call_step: 0,
+            panicked_before_effects: false,
             walk_last_num_ops: 0,
             marker: PhantomData,
         }
@@ -3536,7 +3536,7 @@ where
             // increments depth without ENTER and still pairs the
             // decrement; it sets `portal_entered` so leave also records.
             if frame.jitcode.jitdriver_sd().is_some() {
-                ctx.adjust_portal_call_depth(-1);
+                ctx.count_portal_call(PortalCall::Leave);
             }
             if frame.portal_entered {
                 let jd_box = ctx.const_int(frame.portal_jd as i64);
@@ -3986,8 +3986,10 @@ where
         // them itself (`count_walk_step`).
         self.walk_steps = 0;
         self.walk_steps_since_growth = 0;
+        self.committed_call_step = 0;
         self.walk_last_num_ops = ctx.num_recorded_ops();
         while !self.frames.is_empty() {
+            let depth = self.frames.len();
             // Catch panics from BigInt overflow in runtime stack operations.
             // RPython doesn't have this issue (no BigInt); we abort the trace.
             let action = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -4009,6 +4011,8 @@ where
                     // The unwind left `code_cursor` inside the panicking
                     // instruction, so the frames name no resumable position.
                     ctx.abort_after_panic = true;
+                    self.panicked_before_effects =
+                        self.frames.len() == depth && self.committed_call_step != self.walk_steps;
                     self.snapshot_live_portal_greens(ctx);
                     sym.abort_portal_op();
                     return TraceAction::Abort;
@@ -4328,7 +4332,7 @@ where
             // pyjitpl.py `MetaInterp.newframe`: `portal_call_depth += 1`, then
             // `unique_id = jitcode.jitdriver_sd.warmstate.get_unique_id(greenkey)`
             // and `enter_portal_frame(jd_no, unique_id)`.
-            ctx.adjust_portal_call_depth(1);
+            ctx.count_portal_call(PortalCall::Enter);
             let unique_id = ctx.unique_id_for_greenkey(jd_index, &greenkey);
             let jd_box = ctx.const_int(jd_index as i64);
             let uid_box = ctx.const_int(unique_id as i64);
@@ -4728,6 +4732,7 @@ where
                 }
             }
         };
+        self.note_committed_call();
         // `vrefs_after_residual_call` fires between the concrete run and the
         // CALL_ASSEMBLER record (`do_residual_call`).
         ctx.vrefs_after_residual_call();
@@ -4919,6 +4924,22 @@ where
         }
     }
 
+    /// After `pyjitpl.py` `do_residual_call` / `execute_varargs` has really
+    /// invoked the callee. `publish_walk_abort_handoff` replays the source
+    /// arm only when no call has committed.
+    pub(super) fn note_executed_walk_residual(&mut self, effectinfo: &majit_ir::EffectInfo) {
+        if crate::residual_call_commits(effectinfo) {
+            self.note_committed_call();
+        }
+    }
+
+    /// [`Self::note_executed_walk_residual`] for a call that ran a portal,
+    /// which can always apply effects.
+    pub(super) fn note_committed_call(&mut self) {
+        crate::note_residual_committed();
+        self.committed_call_step = self.walk_steps;
+    }
+
     /// Advance the walk-step counters and print under opcode tracing.
     /// Trace length is `TraceCtx::is_too_long` (`blackhole_if_trace_too_long`).
     fn count_walk_step(&mut self, ctx: &TraceCtx, optrace: bool) -> Option<TraceAction> {
@@ -5038,7 +5059,7 @@ where
             // portal_entered=false, no jitdriver_sd) recorded no ENTER
             // and record no LEAVE.
             if finished_frame.jitcode.jitdriver_sd().is_some() {
-                ctx.adjust_portal_call_depth(-1);
+                ctx.count_portal_call(PortalCall::Leave);
             }
             if finished_frame.portal_entered {
                 let jd_box = ctx.const_int(finished_frame.portal_jd as i64);
@@ -6403,6 +6424,7 @@ where
         other => other,
     };
     let last_exc_value = machine.live_last_exc_value(ctx);
+    let panicked_before_effects = machine.panicked_before_effects;
     drop(machine);
     // `pyjitpl.py handle_guard_failure` answers every `SwitchToBlackhole` with
     // `run_blackhole_interp_to_cancel_tracing` on the live framestack. A fresh
@@ -6412,9 +6434,16 @@ where
     // only position there is. The blackhole runs next the instruction that
     // panicked or the call that was refused; a walk that stopped after an
     // instruction finished goes on behind it.
+    // An instruction that panicked after its call ran, or between two frames,
+    // is neither: running it again repeats the effects and going on loses its
+    // result, so the panic leaves the walk as it leaves `handle_guard_failure`.
     let panicked = std::mem::replace(&mut ctx.abort_after_panic, false);
     ctx.symbolic_residual_abort = false;
     if panicked {
+        assert!(
+            panicked_before_effects,
+            "a guard-resume walk panicked inside an instruction that had already taken effect"
+        );
         ctx.residual_refused_before_call = true;
     }
     publish_walk_abort_handoff(ctx, &action, frames, last_exc_value);
@@ -9770,9 +9799,9 @@ mod tests {
             let depth = depth.clone();
             move || depth.get()
         }));
-        ctx.portal_call_depth_adjust_fn = Some(Box::new({
+        ctx.count_portal_call_fn = Some(Box::new({
             let depth = depth.clone();
-            move |delta| depth.set(depth.get() + delta)
+            move |call| depth.set(depth.get() + call.depth_delta())
         }));
         frame.int_regs[0] = Some(ctx.const_int(42));
         let mut frames = crate::pyjitpl::MIFrameStack::new(frame);
@@ -10905,9 +10934,14 @@ mod tests {
             let depth = depth.clone();
             move || depth.get()
         }));
-        ctx.portal_call_depth_adjust_fn = Some(Box::new({
-            let depth = depth.clone();
-            move |delta| depth.set(depth.get() + delta)
+        let portal_calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        ctx.current_call_id_fn = Some(Box::new(|| 5));
+        ctx.count_portal_call_fn = Some(Box::new({
+            let (depth, portal_calls) = (depth.clone(), portal_calls.clone());
+            move |call| {
+                depth.set(depth.get() + call.depth_delta());
+                portal_calls.borrow_mut().push(call);
+            }
         }));
         let mut frames = crate::pyjitpl::MIFrameStack::new(MIFrame::setup(
             Arc::new(caller.finish()),
@@ -10930,6 +10964,11 @@ mod tests {
         assert_eq!(frames.frames[1].pc, merge_pc);
         assert_eq!(frames.frames[1].code_cursor, merge_pc);
         assert_eq!(depth.get(), 1);
+        assert_eq!(
+            *portal_calls.borrow(),
+            [PortalCall::Enter, PortalCall::Leave, PortalCall::Restore(5)],
+            "the frame that goes back keeps its call id"
+        );
         assert_eq!(ctx.inline_frames.len(), 1);
     }
 
@@ -10973,8 +11012,8 @@ mod tests {
             let portal_depth = portal_depth.clone();
             ctx.portal_call_depth_fn = Some(Box::new(move || portal_depth.get()));
         }
-        ctx.portal_call_depth_adjust_fn = Some(Box::new(move |delta| {
-            portal_depth.set(portal_depth.get() + delta);
+        ctx.count_portal_call_fn = Some(Box::new(move |call| {
+            portal_depth.set(portal_depth.get() + call.depth_delta());
         }));
         let mut sym = RecursiveFreshSym;
         let runtime = RecursivePortalMergePointRuntime {
@@ -12646,6 +12685,32 @@ mod tests {
             (failing_pc, failing_pc),
             "the blackhole runs the failed instruction, not the residual before it"
         );
+    }
+
+    #[test]
+    fn guard_resume_walk_that_panics_after_its_call_ran_does_not_repeat_the_call() {
+        let _test_gil = crate::test_gil();
+        static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        extern "C" fn count() -> i64 {
+            CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) as i64
+        }
+        let mut builder = JitCodeBuilder::new();
+        let count_idx = builder.add_fn_ptr(count as *const ());
+        builder.residual_call_int_canonical_via_target_with_effect_info(
+            count_idx,
+            &[],
+            0,
+            residual_effect(majit_ir::descr::ExtraEffect::CanRaise),
+        );
+        let mut jitcode = builder.finish();
+        // The call's last byte names its result register; no frame has 255.
+        *jitcode.body_mut().code.last_mut().unwrap() = 255;
+
+        let walk = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            abort_guard_resume_walk(TraceCtx::for_test(0), jitcode)
+        }));
+        assert!(walk.is_err(), "no position resumes behind half a call");
+        assert_eq!(CALLS.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 
     #[test]

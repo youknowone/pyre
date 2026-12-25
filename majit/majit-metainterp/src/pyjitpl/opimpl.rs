@@ -5258,9 +5258,11 @@ where
                     .flatten();
                 // pyjitpl.py `popframe(leave_portal_frame=False)` still
                 // decrements `portal_call_depth` when `jitcode.jitdriver_sd`.
-                if popped.jitcode.jitdriver_sd().is_some() {
-                    ctx.adjust_portal_call_depth(-1);
-                }
+                let call_id = popped.jitcode.jitdriver_sd().is_some().then(|| {
+                    let call_id = ctx.current_call_id();
+                    ctx.count_portal_call(PortalCall::Leave);
+                    call_id
+                });
                 // popframe still appends the log close when greenkey
                 // is set, even with leave_portal_frame=False.
                 let pop_position = ctx.get_trace_position();
@@ -5303,8 +5305,8 @@ where
                     (caller.pc, caller.code_cursor) = caller_position;
                     popped.pc = popped.last_opcode_position;
                     popped.code_cursor = popped.last_opcode_position;
-                    if popped.portal_entered {
-                        ctx.adjust_portal_call_depth(1);
+                    if let Some(call_id) = call_id {
+                        ctx.count_portal_call(PortalCall::Restore(call_id));
                     }
                     if let Some(entry) = inline_entry {
                         ctx.inline_frames.push(entry);
@@ -6438,7 +6440,7 @@ where
                         &raw_f,
                     );
                 }
-                note_executed_walk_residual(effectinfo);
+                self.note_executed_walk_residual(effectinfo);
             }
             if let Some(action) =
                 host_requested_walk_abort(ctx, concrete_ptr as usize, &calldescr.arg_classes)
@@ -6561,7 +6563,7 @@ where
                     &raw_f,
                 );
             }
-            note_executed_walk_residual(effectinfo);
+            self.note_executed_walk_residual(effectinfo);
             if let Some(action) =
                 host_requested_walk_abort(ctx, concrete_ptr as usize, &calldescr.arg_classes)
             {
@@ -6807,7 +6809,7 @@ where
                         &raw_f,
                     );
                 }
-                note_executed_walk_residual(effectinfo);
+                self.note_executed_walk_residual(effectinfo);
             }
             if let Some(action) =
                 host_requested_walk_abort(ctx, concrete_ptr as usize, &calldescr.arg_classes)
@@ -6901,7 +6903,7 @@ where
                     calldescr,
                 )
             };
-            note_executed_walk_residual(effectinfo);
+            self.note_executed_walk_residual(effectinfo);
             if let Some(action) =
                 host_requested_walk_abort(ctx, concrete_ptr as usize, &calldescr.arg_classes)
             {
@@ -7168,7 +7170,7 @@ where
                         &raw_f,
                     );
                 }
-                note_executed_walk_residual(effectinfo);
+                self.note_executed_walk_residual(effectinfo);
             }
             if let Some(action) =
                 host_requested_walk_abort(ctx, concrete_ptr as usize, &calldescr.arg_classes)
@@ -7283,7 +7285,7 @@ where
                     &raw_f,
                 )
             };
-            note_executed_walk_residual(effectinfo);
+            self.note_executed_walk_residual(effectinfo);
             // `history.py` `ConstPtr` keeps this word alive across
             // `record_nospec`. Drop pops it on every return below.
             let residual_ref = ResidualRefRoot::pin(concrete);
@@ -7504,7 +7506,7 @@ where
                         &raw_f,
                     );
                 }
-                note_executed_walk_residual(effectinfo);
+                self.note_executed_walk_residual(effectinfo);
             }
             if let Some(action) =
                 host_requested_walk_abort(ctx, concrete_ptr as usize, &calldescr.arg_classes)
@@ -7583,7 +7585,7 @@ where
                     &raw_f,
                 )
             };
-            note_executed_walk_residual(effectinfo);
+            self.note_executed_walk_residual(effectinfo);
             // pyjitpl.py — vrefs_after_residual_call
             // (see void arm for the explanation; gated on
             // `is_forces` because the before-hook only stamps
@@ -7791,6 +7793,7 @@ where
                 &raw_f,
             );
         }
+        self.note_committed_call();
         if let Some(action) = host_requested_walk_abort(ctx, concrete_ptr as usize, &arg_classes) {
             ctx.vrefs_after_residual_call();
             let _ = Self::escaped_standard_virtualizable(ctx, active_vable);
@@ -7969,7 +7972,7 @@ where
                                     &raw_f,
                                 );
                             }
-                            note_executed_walk_residual(&calldescr.extra_info);
+                            self.note_executed_walk_residual(&calldescr.extra_info);
                         }
                         if let Some(action) = host_requested_walk_abort(
                             ctx,
@@ -8029,7 +8032,7 @@ where
                                     calldescr,
                                 )
                             };
-                            note_executed_walk_residual(&calldescr.extra_info);
+                            self.note_executed_walk_residual(&calldescr.extra_info);
                             n
                         };
                         if let Some(action) = host_requested_walk_abort(
@@ -8146,7 +8149,7 @@ where
                                     &raw_f,
                                 )
                             };
-                            note_executed_walk_residual(&calldescr.extra_info);
+                            self.note_executed_walk_residual(&calldescr.extra_info);
                             p
                         };
                         if let Some(action) = host_requested_walk_abort(
@@ -8428,6 +8431,7 @@ where
                 &raw_f,
             )
         };
+        self.note_committed_call();
         if let Some(action) = host_requested_walk_abort(ctx, concrete_ptr as usize, &arg_classes) {
             ctx.vrefs_after_residual_call();
             let _ = Self::escaped_standard_virtualizable(ctx, active_vable);
@@ -8569,6 +8573,7 @@ where
                 &raw_f,
             )
         };
+        self.note_committed_call();
         if let Some(action) = host_requested_walk_abort(ctx, concrete_ptr as usize, &arg_classes) {
             ctx.vrefs_after_residual_call();
             let _ = Self::escaped_standard_virtualizable(ctx, active_vable);
@@ -8833,6 +8838,7 @@ where
                 &raw_f,
             )
         };
+        self.note_committed_call();
         if let Some(action) = host_requested_walk_abort(ctx, concrete_ptr as usize, &arg_classes) {
             ctx.vrefs_after_residual_call();
             let _ = Self::escaped_standard_virtualizable(ctx, active_vable);

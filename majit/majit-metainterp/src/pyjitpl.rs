@@ -193,7 +193,7 @@ use crate::jitdriver::JitDriverStaticData;
 use crate::optimizeopt::snapshot_get;
 use crate::optimizeopt::{SnapshotBoxes, SnapshotFramePcs, SnapshotFrameSizes, snapshot_insert};
 use crate::resume::{ResumeStorage, SnapshotBox};
-use crate::trace_ctx::{ClearReplaceFrames, TraceCtx};
+use crate::trace_ctx::{ClearReplaceFrames, PortalCall, TraceCtx};
 use crate::virtualizable::VirtualizableInfo;
 
 static GUARDLOG_FLAG: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -7931,7 +7931,7 @@ impl<M: Clone> MetaInterp<M> {
                 has_compiled_targets: Self::hook_has_compiled_targets,
                 compiled_key_for_greens: Self::hook_compiled_key_for_greens,
                 portal_call_depth: Self::hook_portal_call_depth,
-                adjust_portal_call_depth: Self::hook_adjust_portal_call_depth,
+                count_portal_call: Self::hook_count_portal_call,
                 unique_id_for_greenkey: Self::hook_unique_id_for_greenkey,
                 current_call_id: Self::hook_current_call_id,
                 portal_trace_push: Self::hook_portal_trace_push,
@@ -7954,21 +7954,27 @@ impl<M: Clone> MetaInterp<M> {
         unsafe { (*(p as *const Self)).portal_call_depth.get() }
     }
 
-    fn hook_adjust_portal_call_depth(p: *const (), delta: i32) {
-        unsafe { (*(p as *const Self)).adjust_portal_call_depth(delta) }
+    fn hook_count_portal_call(p: *const (), call: PortalCall) {
+        unsafe { (*(p as *const Self)).count_portal_call(call) }
     }
 
     /// The `jitcode.jitdriver_sd` half of `pyjitpl.py MetaInterp.newframe`
-    /// (`delta` 1) and `popframe` (`delta` -1): `portal_call_depth`,
-    /// `call_ids` and `current_call_id` move together.
-    fn adjust_portal_call_depth(&self, delta: i32) {
+    /// and `popframe`: `portal_call_depth`, `call_ids` and
+    /// `current_call_id` move together.
+    fn count_portal_call(&self, call: PortalCall) {
         self.portal_call_depth
-            .set(self.portal_call_depth.get() + delta);
-        if delta > 0 {
-            self.call_ids.borrow_mut().push(self.current_call_id.get());
-            self.current_call_id.set(self.current_call_id.get() + 1);
-        } else {
-            self.call_ids.borrow_mut().pop();
+            .set(self.portal_call_depth.get() + call.depth_delta());
+        let mut call_ids = self.call_ids.borrow_mut();
+        match call {
+            PortalCall::Enter => {
+                let call_id = self.current_call_id.get();
+                call_ids.push(call_id);
+                self.current_call_id.set(call_id + 1);
+            }
+            PortalCall::Restore(call_id) => call_ids.push(call_id),
+            PortalCall::Leave => {
+                call_ids.pop();
+            }
         }
     }
 
@@ -17976,9 +17982,9 @@ impl<M: Clone> MetaInterp<M> {
                 let meta = unsafe { &*(self_ptr as *const Self) };
                 meta.portal_call_depth.get()
             }));
-            ctx.portal_call_depth_adjust_fn = Some(Box::new(move |delta: i32| {
+            ctx.count_portal_call_fn = Some(Box::new(move |call| {
                 let meta = unsafe { &*(self_ptr as *const Self) };
-                meta.adjust_portal_call_depth(delta);
+                meta.count_portal_call(call);
             }));
             ctx.unique_id_for_greenkey_fn = Some(Box::new(move |jd_no, greenkey| {
                 let meta = unsafe { &*(self_ptr as *const Self) };
@@ -32671,10 +32677,18 @@ mod metainterp_static_data_tests {
 
         // A walk that cannot borrow the MetaInterp moves the same fields.
         let hooked = std::ptr::addr_of!(meta) as *const ();
-        MetaInterp::<()>::hook_adjust_portal_call_depth(hooked, 1);
+        MetaInterp::<()>::hook_count_portal_call(hooked, PortalCall::Enter);
+        let depth = meta.portal_call_depth.get();
         assert_eq!(*meta.call_ids.borrow(), vec![0, 2]);
         assert_eq!(meta.current_call_id.get(), 3);
-        MetaInterp::<()>::hook_adjust_portal_call_depth(hooked, -1);
+        // A frame put back keeps its id and takes no new one.
+        MetaInterp::<()>::hook_count_portal_call(hooked, PortalCall::Leave);
+        assert_eq!(*meta.call_ids.borrow(), vec![0]);
+        MetaInterp::<()>::hook_count_portal_call(hooked, PortalCall::Restore(2));
+        assert_eq!(*meta.call_ids.borrow(), vec![0, 2]);
+        assert_eq!(meta.portal_call_depth.get(), depth);
+        assert_eq!(meta.current_call_id.get(), 3);
+        MetaInterp::<()>::hook_count_portal_call(hooked, PortalCall::Leave);
         assert_eq!(*meta.call_ids.borrow(), vec![0]);
 
         meta.popframe_on_own_history(true);
