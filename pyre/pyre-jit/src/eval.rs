@@ -4602,8 +4602,8 @@ fn build_gc() -> Box<MiniMarkGC> {
         &pyre_object::pyobject::TUPLE_USER_TYPE as *const _ as usize,
         tuple_user_tid,
     );
-    // `int_object_custom_trace` walks `w_class` plus mapdict `storage`
-    // through `MapdictCarrier`, so the same trace covers every
+    // `int_object_custom_trace` walks `w_class` plus the mapdict `map` and
+    // `storage` fields, so the same trace covers every
     // `_getusercls` layout whose only extra edge is that storage.
     let float_user_tid = gc.get_type_id(
         GcTypeKey::of(&pyre_object::floatobject::W_FLOAT_USER_GC_TYPE_ID_CELL),

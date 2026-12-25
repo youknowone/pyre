@@ -1240,8 +1240,7 @@ fn alloc_exception_nursery<T: crate::lltype::GcType>(
 
 /// `mapdict.py _mapdict_init_empty`: `self._set_mapdict_map(map); self.storage = None`.
 /// Writes the USER mixin's `map` word at `ob_type.mapdict_offset` and the
-/// following `storage` word (`MapdictStorageMixin`; same slots
-/// `MapdictCarrier` uses in the interpreter).
+/// following `storage` word (`MapdictStorageMixin`).
 fn exception_mapdict_init_empty(obj: PyObjectRef, map_slot: usize) {
     let map = crate::gc_roots::shadow_stack_get(map_slot) as crate::mapdict::MapRef;
     unsafe {
