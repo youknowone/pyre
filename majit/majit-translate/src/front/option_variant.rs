@@ -672,6 +672,10 @@ mod tests {
         // Re-check BOTH variants after the second graph has flowed through
         // the same annotator. No manual Attribute.modified or payload seeding.
         for (root, cell, _) in &cases {
+            // The nullable list has no variant class.
+            if matches!(cell, SomeValue::List(_)) {
+                continue;
+            }
             let host = bk.intern_enum_variant_host(root, "Some");
             let classdef = bk.getuniqueclassdef(&host).unwrap();
             let classdef = classdef.borrow();
@@ -682,6 +686,112 @@ mod tests {
             assert!(!payload.readonly);
             assert!(payload.s_value.contains(cell));
         }
+    }
+
+    /// `Option<Vec<u8>>` is the list or `None`: construction, the None test
+    /// and the payload read all rtype on that one repr (`rnone.py`
+    /// `rtype_is_None`).
+    #[test]
+    fn option_of_list_is_the_nullable_list_from_construction_to_payload() {
+        use crate::annotator::annrpython::RPythonAnnotator;
+        use crate::annotator::listdef::ListDef;
+        use crate::annotator::model::{SomeBool, SomeInteger, SomeList, SomeValue};
+        use crate::front::StructFieldRegistry;
+        use crate::translator::rtyper::call_registry::CallRegistry;
+        use crate::translator::rtyper::flowspace_adapter::function_graph_to_flowspace;
+        use crate::translator::rtyper::rtyper::RPythonTyper;
+        use std::rc::Rc;
+
+        let root = "option::Option<Vec<u8>>";
+        let ann = RPythonAnnotator::new(None, None, None, false);
+        let bk = &ann.bookkeeper;
+        let mut fields = StructFieldRegistry::default();
+        for name in ["option::Option", root] {
+            fields.fields.insert(
+                name.to_string(),
+                vec![("__discriminant".to_string(), "i64".to_string())],
+            );
+        }
+        bk.set_struct_fields(Rc::new(fields));
+        let registry = CallRegistry::new(bk.clone());
+        let list = || {
+            SomeValue::List(SomeList::new(ListDef::new(
+                Some(bk.clone()),
+                SomeValue::Integer(SomeInteger::new(true, true)),
+                false,
+                false,
+            )))
+        };
+        for (name, ty) in [
+            ("__discriminant", ValueType::Int),
+            ("__pos_0", ValueType::Ref(Some("Vec<u8>".to_string()))),
+        ] {
+            let mut graph = FunctionGraph::new("option_of_list");
+            let block = graph.startblock;
+            let disc = graph.alloc_value_var();
+            let payload = graph.alloc_value_var();
+            let result = graph.alloc_value_var();
+            graph.block_mut(block).inputargs = vec![disc.clone(), payload.clone()];
+            let (join, inputs) = graph.create_block_with_arg_vars(1);
+            let owner = match name {
+                "__pos_0" => format!("{root}::Some"),
+                _ => root.to_string(),
+            };
+            let read = graph
+                .push_op_var(
+                    join,
+                    OpKind::FieldRead {
+                        base: inputs[0].clone(),
+                        field: crate::model::FieldDescriptor::new(name, Some(owner)),
+                        ty,
+                        pure: false,
+                    },
+                    true,
+                )
+                .unwrap();
+            graph.set_return(join, Some(read));
+            graph.set_goto(block, join, vec![result.clone()]);
+            emit_option_variant_dynamic(
+                &mut graph,
+                block,
+                result,
+                root,
+                disc,
+                Some((
+                    &format!("{root}::Some"),
+                    payload,
+                    ValueType::Ref(Some("Vec<u8>".to_string())),
+                )),
+                [None, None],
+            );
+            let lifted = function_graph_to_flowspace(&graph, &registry).expect("lift");
+            for block in lifted.graph.borrow().iterblocks() {
+                for op in &block.borrow().operations {
+                    assert!(
+                        !matches!(op.opname.as_str(), "getattr" | "setattr"),
+                        "a nullable list has no field: {op:?}"
+                    );
+                }
+            }
+            let start = lifted.graph.borrow().startblock.clone();
+            ann.addpendingblock(
+                &lifted.graph,
+                &start,
+                &[Some(SomeValue::Bool(SomeBool::new())), Some(list())],
+            );
+            ann.complete_pending_blocks().expect("annotate");
+            let returned = ann.annotation(&lifted.graph.borrow().getreturnvar());
+            match (name, returned) {
+                ("__pos_0", Some(SomeValue::List(_))) => {}
+                ("__discriminant", Some(SomeValue::Bool(b))) => {
+                    assert!(b.base.const_box.is_none(), "None is a live state")
+                }
+                (name, other) => panic!("{name}: {other:?}"),
+            }
+        }
+        let rtyper = Rc::new(RPythonTyper::new(&ann));
+        rtyper.initialize_exceptiondata().expect("exception data");
+        rtyper.specialize(false).expect("rtype");
     }
 
     #[test]

@@ -3106,6 +3106,106 @@ fn concrete_rdict_entries_getattr_ops(
     ]))
 }
 
+/// `Option<L>` where `L` is an RPython list. The Option is the list or
+/// `None` (`rlist.py` `AbstractBaseListRepr.convert_const` of `None` is
+/// `null_const`), so it has no variant class and no tag field.
+fn option_is_nullable_list(
+    owner: &str,
+    call_registry: &crate::translator::rtyper::call_registry::CallRegistry,
+) -> bool {
+    enum_base_leaf_is_option(owner)
+        && matches!(
+            call_registry.bookkeeper().project_struct_field_type(owner),
+            crate::annotator::model::SomeValue::List(_)
+        )
+}
+
+/// `simple_call(__cast_instance_intrinsic, value, root)`.
+fn cast_instance_op(
+    value: Hlvalue,
+    root: &str,
+    result: Hlvalue,
+) -> Result<FlowspaceOp, TyperError> {
+    let callable_host = HOST_ENV
+        .lookup_builtin(crate::runtime_names::shims::CAST_INSTANCE)
+        .ok_or_else(|| {
+            TyperError::message(
+                "__cast_instance_intrinsic missing from HOST_ENV bootstrap".to_string(),
+            )
+        })?;
+    Ok(FlowspaceOp::new(
+        "simple_call",
+        vec![
+            Hlvalue::Constant(Constant::new(ConstValue::HostObject(callable_host))),
+            value,
+            Hlvalue::Constant(Constant::new(ConstValue::byte_str(root))),
+        ],
+        result,
+    ))
+}
+
+/// A `Some(list)` / `None` aggregate of an [`option_is_nullable_list`]
+/// Option: the list it holds, and the index of the block operation that
+/// takes its place.
+struct ListOptionAggregate {
+    root: String,
+    payload: Option<crate::model::LinkArg>,
+    at: usize,
+}
+
+/// The aggregate built by the variant ctor at `ctor_at`. The write of its
+/// tag has no counterpart on a list. A `Some` whose payload is not written
+/// exactly once in the block declines.
+fn list_option_aggregate(
+    operations: &[SpaceOperation],
+    ctor_at: usize,
+    call_registry: &crate::translator::rtyper::call_registry::CallRegistry,
+) -> Option<ListOptionAggregate> {
+    let OpKind::Call {
+        target:
+            crate::model::CallTarget::SyntheticTransparentCtor {
+                name, owner_path, ..
+            },
+        args,
+        ..
+    } = &operations[ctor_at].kind
+    else {
+        return None;
+    };
+    let result = operations[ctor_at].result.as_ref()?;
+    let root = owner_path.join("::");
+    if !args.is_empty() || !option_is_nullable_list(&root, call_registry) {
+        return None;
+    }
+    if name == "None" {
+        return Some(ListOptionAggregate {
+            root,
+            payload: None,
+            at: ctor_at,
+        });
+    }
+    let mut writes = operations
+        .iter()
+        .enumerate()
+        .filter_map(|(at, op)| match &op.kind {
+            OpKind::FieldWrite {
+                base, field, value, ..
+            } if base.id() == result.id() && field.name != "__discriminant" => {
+                Some((at, field, value))
+            }
+            _ => None,
+        });
+    let (at, field, value) = writes.next()?;
+    if writes.next().is_some() || field.name != "__pos_0" || field.vec_part.is_some() {
+        return None;
+    }
+    Some(ListOptionAggregate {
+        root,
+        payload: Some(value.clone()),
+        at,
+    })
+}
+
 /// Recast a `__discriminant` FieldRead receiver onto the FieldRead owner
 /// before `getattr`, so `getuniqueclassdef` of that tagged instantiation
 /// (`rclass.py`) supplies the tag field. Variant payload reads use
@@ -3130,6 +3230,28 @@ fn enum_discriminant_getattr_ops(
     };
     if !is_enum {
         return Ok(None);
+    }
+    // `Some` is variant 1: the tag of a nullable list is `v is not None`
+    // (`rnone.py` `rtype_is_None`).
+    if option_is_nullable_list(owner, call_registry) {
+        let list = Hlvalue::Variable(Variable::new());
+        let is_none = Hlvalue::Variable(Variable::new());
+        return Ok(Some(vec![
+            cast_instance_op(base_hl, owner, list.clone())?,
+            FlowspaceOp::new(
+                "is_",
+                vec![list, Hlvalue::Constant(Constant::new(ConstValue::None))],
+                is_none.clone(),
+            ),
+            FlowspaceOp::new(
+                "eq",
+                vec![
+                    is_none,
+                    Hlvalue::Constant(Constant::new(ConstValue::Bool(false))),
+                ],
+                result,
+            ),
+        ]));
     }
     // A generic core enum receiver (`option::Option`) intern's through
     // `getuniqueclassdef_for_core_enum_decl_receiver` (`ClassRepr.getclsfield`
@@ -3251,6 +3373,10 @@ fn enum_payload_getattr_ops(
         return Ok(None);
     }
     let enum_root = root_parts.join("::");
+    // The payload of a nullable list is the list.
+    if variant == "Some" && option_is_nullable_list(&enum_root, call_registry) {
+        return Ok(Some(vec![cast_instance_op(base_hl, &enum_root, result)?]));
+    }
     // `getuniqueclassdef_for_enum_variant` interns the variant under
     // `enum_root`. A closure capture is not a variant of that path, and
     // the first mint would freeze the closure without its own fields.
@@ -8972,6 +9098,16 @@ fn function_graph_to_flowspace_inner(
                 Some((result, aggregate))
             })
             .collect();
+        let list_options: HashMap<Variable, ListOptionAggregate> = legacy_block
+            .operations
+            .iter()
+            .enumerate()
+            .filter_map(|(index, op)| {
+                let aggregate =
+                    list_option_aggregate(&legacy_block.operations, index, call_registry)?;
+                Some((op.result.as_ref()?.clone(), aggregate))
+            })
+            .collect();
         let vec_header_writes = vec_header_field_writes(&legacy_block.operations);
         for (op_index, legacy_op) in legacy_block.operations.iter().enumerate() {
             if let Some(hlvalue) =
@@ -9169,6 +9305,28 @@ fn function_graph_to_flowspace_inner(
                     }
                     let result = lookup_operand(&value_map, tuple_var, legacy_op, "tuple")?;
                     translated_ops.push(FlowspaceOp::new("newtuple", args, result));
+                }
+                continue;
+            }
+            // `Some(list)` is the list and `None` the null list.
+            let option_var = match &legacy_op.kind {
+                OpKind::FieldWrite { base, .. } if list_options.contains_key(base) => Some(base),
+                _ => legacy_op
+                    .result
+                    .as_ref()
+                    .filter(|result| list_options.contains_key(*result)),
+            };
+            if let Some(option_var) = option_var {
+                let aggregate = &list_options[option_var];
+                if aggregate.at == op_index {
+                    let value = match &aggregate.payload {
+                        Some(payload) => {
+                            lookup_link_arg(&value_map, payload, legacy_op, "option_payload")?
+                        }
+                        None => Hlvalue::Constant(Constant::new(ConstValue::None)),
+                    };
+                    let result = lookup_operand(&value_map, option_var, legacy_op, "option")?;
+                    translated_ops.push(cast_instance_op(value, &aggregate.root, result)?);
                 }
                 continue;
             }
