@@ -39554,7 +39554,8 @@ mod tests {
         let mut rows = vec![crate::CollectedSymbolicDecl {
             path,
             artifact: "graphless_fixture".into(),
-            def_id: 7,
+            def_id: Some(7),
+            site: None,
             decl: crate::pipeline::SymbolicTargetDecl {
                 public: true,
                 is_local: declared == GraphlessDecl::Local,

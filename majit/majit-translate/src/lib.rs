@@ -496,6 +496,7 @@ fn build_semantic_program_via_active_frontend(
             let mut seen_struct_names = std::collections::HashSet::new();
             let mut seen_trait_names = std::collections::HashSet::new();
             let mut symbolic_decl_rows: Vec<CollectedSymbolicDecl> = Vec::new();
+            let mut host_decls: Vec<(FunDeclSite, u64)> = Vec::new();
             let mut identity_borrow_adt_paths = std::collections::BTreeSet::new();
             let mut fat_layout_adt_paths = std::collections::BTreeSet::new();
             let mut saw_target_declarations = false;
@@ -571,6 +572,10 @@ fn build_semantic_program_via_active_frontend(
                         "target layout sidecar {p} lacks a declaration manifest; re-extract LLBC"
                     );
                     saw_target_declarations |= present;
+                    host_decls.extend(
+                        llbc.iter_fun_decls()
+                            .filter_map(|fd| Some((FunDeclSite::of(&llbc, fd)?, fd.def_id))),
+                    );
                 }
                 collect_symbolic_target_decls_with_gc(
                     &llbc,
@@ -611,6 +616,7 @@ fn build_semantic_program_via_active_frontend(
                 !use_target_declarations || saw_target_declarations,
                 "cross-target fnaddr publication requires target declaration manifests; re-extract LLBC"
             );
+            bind_target_rows_to_host_decls(&mut symbolic_decl_rows, host_decls);
             let mut program = merged.unwrap_or_else(|| front::SemanticProgram {
                 functions: Vec::new(),
                 harvested_hints: std::collections::HashMap::new(),
@@ -699,11 +705,76 @@ fn build_semantic_program_via_active_frontend(
 struct CollectedSymbolicDecl {
     path: String,
     artifact: String,
-    def_id: u64,
+    /// `def_id` of the host artefact's `FunDecl`, which is the id a graph's
+    /// identity holds. A target declaration gets it from
+    /// [`bind_target_rows_to_host_decls`].
+    def_id: Option<u64>,
+    /// Set on a target declaration only.
+    site: Option<FunDeclSite>,
     decl: pipeline::SymbolicTargetDecl,
     is_local: bool,
     /// [`output_record_runs_drop`] of the declared output.
     output_runs_drop: bool,
+}
+
+/// The item a `FunDecl` declares: its crate artefact, path and source span.
+/// The host and the target extraction of one crate number their
+/// declarations separately, so a `def_id` of one names an unrelated item in
+/// the other.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct FunDeclSite {
+    artifact: String,
+    path: String,
+    file: String,
+    beg: (u64, u64),
+    end: (u64, u64),
+}
+
+#[cfg(feature = "mir-frontend")]
+impl FunDeclSite {
+    fn of(llbc: &majit_charon_reader::Llbc, fd: &majit_charon_reader::FunDecl) -> Option<Self> {
+        let span = llbc.span_data(&fd.item_meta.span)?;
+        Some(Self {
+            artifact: llbc.crate_name().to_string(),
+            path: fd.item_meta.name_path(),
+            file: llbc.file_path(span.file_id)?.to_string(),
+            beg: (span.beg.line, span.beg.col),
+            end: (span.end.line, span.end.col),
+        })
+    }
+}
+
+/// Give each target declaration the `def_id` of the host declaration of the
+/// same item. `lltype.getfunctionptr(graph)` binds the graph's own callable,
+/// so a site that several declarations share on either side stays unbound.
+#[cfg(feature = "mir-frontend")]
+fn bind_target_rows_to_host_decls(
+    rows: &mut [CollectedSymbolicDecl],
+    mut host_decls: Vec<(FunDeclSite, u64)>,
+) {
+    host_decls.sort();
+    let mut by_site: Vec<usize> = (0..rows.len())
+        .filter(|&row| rows[row].site.is_some())
+        .collect();
+    by_site.sort_by(|&a, &b| rows[a].site.cmp(&rows[b].site));
+    let bound: Vec<(usize, u64)> = by_site
+        .chunk_by(|&a, &b| rows[a].site == rows[b].site)
+        .filter_map(|group| {
+            let &[row] = group else {
+                return None;
+            };
+            let site = rows[row].site.as_ref()?;
+            let first = host_decls.partition_point(|(host, _)| host < site);
+            let mut hosts = host_decls[first..]
+                .iter()
+                .take_while(|(host, _)| host == site);
+            let (_, def_id) = hosts.next()?;
+            hosts.next().is_none().then_some((row, *def_id))
+        })
+        .collect();
+    for (row, def_id) in bound {
+        rows[row].def_id = Some(def_id);
+    }
 }
 
 /// Prefer a harvested `register_external!` marker (`extfunc.py`
@@ -796,7 +867,9 @@ impl SymbolicTargetDeclIndexes {
                 .then(a.def_id.cmp(&b.def_id))
                 .then(a.path.cmp(&b.path))
         });
-        rows.dedup_by(|a, b| a.artifact == b.artifact && a.def_id == b.def_id);
+        rows.dedup_by(|a, b| {
+            a.def_id.is_some() && a.artifact == b.artifact && a.def_id == b.def_id
+        });
         let mut artifacts: Vec<String> = Vec::new();
         let mut entries: Vec<(String, pipeline::SymbolicTargetDecl, bool)> =
             Vec::with_capacity(rows.len());
@@ -813,11 +886,13 @@ impl SymbolicTargetDeclIndexes {
             let entry_idx = u32::try_from(entries.len()).expect("too many symbolic target decls");
             let registered_external = row.decl.registered_external;
             entries.push((row.path, row.decl, row.output_runs_drop));
-            by_id.push((
-                u16::try_from(artifact_idx).expect("too many LLBC artifacts"),
-                row.def_id,
-                entry_idx,
-            ));
+            if let Some(def_id) = row.def_id {
+                by_id.push((
+                    u16::try_from(artifact_idx).expect("too many LLBC artifacts"),
+                    def_id,
+                    entry_idx,
+                ));
+            }
             path_rows.push((entry_idx, row.is_local, registered_external));
         }
         by_id.sort_by(|a, b| {
@@ -1277,7 +1352,10 @@ fn collect_symbolic_target_decls_with_gc(
         out.push(CollectedSymbolicDecl {
             path,
             artifact: artifact.clone(),
-            def_id: fd.def_id,
+            def_id: (!use_target_declarations).then_some(fd.def_id),
+            site: use_target_declarations
+                .then(|| FunDeclSite::of(llbc, fd))
+                .flatten(),
             decl,
             is_local: fd.item_meta.is_local,
             output_runs_drop: output_record_runs_drop(
@@ -1355,6 +1433,80 @@ mod target_fnaddr_manifest_tests {
                 .body
                 .is_none()
         );
+    }
+
+    /// A graph's identity holds the host `def_id`. The sidecar numbers its
+    /// declarations itself, so the row at that index is another function.
+    #[test]
+    fn a_target_row_joins_the_host_decl_of_the_same_item() {
+        let at = |mut decl: serde_json::Value, def_id: u64, line: u64| {
+            decl["def_id"] = def_id.into();
+            let span = &mut decl["item_meta"]["span"]["data"];
+            span["beg"]["line"] = line.into();
+            span["end"]["line"] = line.into();
+            decl
+        };
+        let named = |leaf: &str| declaration(leaf, serde_json::json!({"Scalar": "Bool"}));
+        let load = |file_id: u64, extra: serde_json::Value| {
+            let mut translated = serde_json::json!({
+                "crate_name": "example_runtime",
+                "files": [{"id": file_id, "name": {"Local": "example/src/lib.rs"}}],
+                "fun_decls": []
+            });
+            translated
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let bytes = serde_json::to_vec(&serde_json::json!({
+                "charon_version": "test", "has_errors": false, "translated": translated
+            }))
+            .unwrap();
+            majit_charon_reader::Llbc::from_slice(&bytes).unwrap()
+        };
+        let host = load(
+            0,
+            serde_json::json!({"fun_decls": [
+                at(named("unix_only"), 0, 1),
+                at(named("portable"), 1, 5),
+                at(named("expanded"), 2, 9),
+                at(named("expanded"), 3, 9)
+            ]}),
+        );
+        let sidecar = load(
+            0,
+            serde_json::json!({
+                "target_fun_decls_version": 1,
+                "target_decl_dedup": [],
+                "target_fun_decls": [
+                    at(named("portable"), 0, 5),
+                    at(named("wasm_only"), 1, 7),
+                    at(named("expanded"), 2, 9)
+                ]
+            }),
+        );
+        let mut rows = Vec::new();
+        collect_symbolic_target_decls(&sidecar, &mut rows, true);
+        assert_eq!(rows.len(), 3);
+        let host_decls = host
+            .iter_fun_decls()
+            .map(|fd| (FunDeclSite::of(&host, fd).expect("site"), fd.def_id))
+            .collect();
+        bind_target_rows_to_host_decls(&mut rows, host_decls);
+        let decls = SymbolicTargetDeclIndexes::from_rows(
+            rows,
+            std::collections::BTreeSet::new(),
+            std::collections::BTreeSet::new(),
+        );
+        let joined = |def_id| {
+            decls
+                .lookup_by_id("example_runtime", def_id)
+                .map(|hit| hit.0)
+        };
+        assert_eq!(joined(0), None, "`unix_only` has no target declaration");
+        assert_eq!(joined(1), Some("example_runtime::portable"));
+        assert_eq!(joined(2), None, "two host declarations share the site");
+        assert_eq!(joined(3), None);
+        assert!(decls.lookup_by_path("example_runtime::wasm_only").is_some());
     }
 
     #[test]
@@ -2137,7 +2289,8 @@ mod target_fnaddr_manifest_tests {
             CollectedSymbolicDecl {
                 path: path.to_string(),
                 artifact: "aaa_other".to_string(),
-                def_id: 0,
+                def_id: Some(0),
+                site: None,
                 decl: decl(false, None),
                 is_local: false,
                 output_runs_drop: false,
@@ -2145,7 +2298,8 @@ mod target_fnaddr_manifest_tests {
             CollectedSymbolicDecl {
                 path: path.to_string(),
                 artifact: "zzz_holder".to_string(),
-                def_id: 1,
+                def_id: Some(1),
+                site: None,
                 decl: decl(true, Some("zzz_holder")),
                 is_local: false,
                 output_runs_drop: false,
