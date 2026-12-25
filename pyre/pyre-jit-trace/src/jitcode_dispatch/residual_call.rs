@@ -6141,7 +6141,8 @@ pub(crate) fn is_raw_malloc_undone_by_free_path(path: &str) -> bool {
     let leaf = residual_fnaddr_leaf(path);
     (leaf.starts_with("raw_malloc_varsize")
         || leaf.starts_with("ll_raw_malloc_varsize")
-        || leaf.starts_with("ll_raw_malloc_fixedsize"))
+        || leaf.starts_with("ll_raw_malloc_fixedsize")
+        || leaf.starts_with("ll_slice_buffer_new_"))
         && !leaf.contains("add_memory_pressure")
 }
 
@@ -6150,7 +6151,12 @@ static RAW_MALLOC_FNADDRS: std::sync::LazyLock<std::collections::HashSet<i64>> =
 
 static RAW_FREE_FNADDRS: std::sync::LazyLock<std::collections::HashSet<i64>> =
     std::sync::LazyLock::new(|| {
-        fnaddr_set(|path| matches!(residual_fnaddr_leaf(path), "raw_free" | "ll_raw_free"))
+        fnaddr_set(|path| {
+            matches!(
+                residual_fnaddr_leaf(path),
+                "raw_free" | "ll_raw_free" | "ll_slice_buffer_free"
+            )
+        })
     });
 
 /// Whether this residual frees a raw buffer that a call recorded at or after

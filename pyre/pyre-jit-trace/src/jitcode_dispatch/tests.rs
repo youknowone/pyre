@@ -4270,6 +4270,9 @@ fn raw_malloc_undone_by_free_excludes_memory_pressure() {
     use super::residual_call::is_raw_malloc_undone_by_free_path as undone;
     assert!(undone("majit_rlib::rffi::ll_raw_malloc_fixedsize"));
     assert!(undone("majit_rlib::rffi::ll_raw_malloc_varsize_zero"));
+    assert!(undone(
+        "majit_rlib::lltypesystem::rvec::ll_slice_buffer_new_r"
+    ));
     assert!(!undone(
         "majit_rlib::rffi::ll_raw_malloc_fixedsize_add_memory_pressure"
     ));
