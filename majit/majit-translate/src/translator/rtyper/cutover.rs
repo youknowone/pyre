@@ -3807,6 +3807,10 @@ fn install_source_graph(
     // the callee's return `ValueType`; [`residual_return_shell`]
     // decodes it.  A token it declines falls through to the normal
     // lift.
+    //
+    // `look_inside_graph` refuses a function for the policy's reasons too
+    // (`JitPolicy.look_inside_function`, `_reject_function`): the same
+    // `see_function` decides, so those bodies get the same stub.
     // specialize.memo evaluates the host callable, never its original
     // flow graph. MemoTable.finish installs the decision graph later.
     if entry.function_desc.borrow().is_memo() {
@@ -3823,7 +3827,8 @@ fn install_source_graph(
         .borrow()
         .residualizes_as_signature_stub()
         || annotator_residual_raw_method(key);
-    if residualize {
+    let refusal = registry.see_function_refusal(graph);
+    if residualize || refusal.is_some() {
         // One residual signature for this GraphStore funcobj
         // ([`residual_registration_from_graph`]): startblock formals
         // plus the result shell. `register_unsafe_fn_stubs` uses the
@@ -3839,6 +3844,11 @@ fn install_source_graph(
             entry.install_external_stub(stub, result_shell);
             return;
         }
+        crate::decline::record(
+            crate::decline::gate::INSTALL_SOURCE_GRAPH,
+            "unseen-function-without-result-shell",
+            format_args!("{} {}", key.name(), refusal.unwrap_or("signature-stub")),
+        );
     }
     assert!(
         entry.host_object.user_function().is_some(),
@@ -18344,6 +18354,41 @@ mod tests {
                 .borrow()
                 .residualizes_as_signature_stub()
         );
+    }
+
+    /// A function `look_inside_graph` does not see for the policy's reasons
+    /// is the same external as a `dont_look_inside` one, and an explicit
+    /// `_jit_look_inside_ = True` overrides the policy.
+    #[test]
+    fn install_source_graph_residualizes_what_the_policy_does_not_see() {
+        let is_external = |module: &str, jit_look_inside: Option<bool>| {
+            let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
+            let registry = std::rc::Rc::new(CallRegistry::new(ann.bookkeeper.clone()));
+            registry.set_look_inside_function(std::rc::Rc::new(|graph: &LegacyGraph| {
+                graph.func.module.as_deref() != Some("fixture::refused")
+            }));
+            let mut graph = empty_return_graph("f");
+            graph.func.module = Some(module.into());
+            graph.func.jit_look_inside = jit_look_inside;
+            graph.return_type = Some("bool".into());
+            let mut graphs = crate::codewriter::call::GraphStore::default();
+            graphs.insert(crate::parse::CallPath::from_segments(["f"]), graph);
+            populate_call_registry_from_call_graphs(&graphs, &[], &[], &[], &[], &registry)
+                .unwrap();
+            let entry = registry
+                .lookup(&FunctionPathKey::from_segments(["f"]))
+                .expect("registered");
+            let external = entry.function_desc.borrow().has_external_registration();
+            external
+        };
+        assert!(is_external("fixture::refused", None));
+        assert!(!is_external("fixture::refused", Some(true)));
+        assert!(!is_external("fixture::seen", None));
+        assert!(is_external("fixture::seen", Some(false)));
+        assert!(is_external(
+            "majit_translate::translator::rtyper::module::ll_os",
+            None
+        ));
     }
 
     /// `extregistry.lookup`: a second `install_source_graph` of an

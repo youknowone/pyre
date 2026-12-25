@@ -826,6 +826,10 @@ impl CodeWriter {
             .as_ref()
             .map(|existing| (existing.clone(), existing.bookkeeper().clone()))
         {
+            assert!(
+                registry.has_look_inside_function(callcontrol.look_inside_function()),
+                "the call registry was populated before find_all_graphs recorded its policy"
+            );
             callcontrol.set_bookkeeper(bk.clone());
             for (parent, field, child) in callcontrol.prebuilt_ptr_fields() {
                 bk.note_prebuilt_ptr_field(*parent, field, *child);
@@ -847,6 +851,7 @@ impl CodeWriter {
         let registry = std::rc::Rc::new(
             crate::translator::rtyper::call_registry::CallRegistry::new(bk),
         );
+        registry.set_look_inside_function(callcontrol.look_inside_function().clone());
         // Driver `specialize:memo` evaluator (`specialize.py memo`
         // `func(*args)`). Attach before populate so
         // `get_or_register_with_func` copies it onto memo GraphFuncs.

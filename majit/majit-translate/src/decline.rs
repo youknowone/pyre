@@ -95,6 +95,9 @@ pub mod gate {
     /// The `resolve_header_plan` closure inside it, whose `None` the site
     /// loop can only report as `vtable-unresolved`.
     pub const RESOLVE_HEADER_PLAN: &str = "model::resolve_header_plan";
+    /// A function the JIT does not see whose declared result has no
+    /// annotation: its body is lifted after all.
+    pub const INSTALL_SOURCE_GRAPH: &str = "cutover::install_source_graph";
     /// The `Result<T, PyError>` callee rule.
     pub const RESULT_EXC_CALLEE: &str = "result_exc::lower_result_exc_returns";
     /// The `?`-site caller rule.
