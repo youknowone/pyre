@@ -18617,7 +18617,8 @@ impl<'a> Transformer<'a> {
             // goes through `rewrite_op_direct_call` with no oopspec. The leaf
             // is `_ll_1_raw_malloc_varsize(n)` and overflow-checks
             // `itemsize * n` inside (`gctransform.transform._ll_compute_size`).
-            // `newlist_clear` uses the zero-filling twin. The leaf's `Layout`
+            // `newlist_clear`, and `newlist` of pointer items, use the
+            // zero-filling twin. The leaf's `Layout`
             // is `RawVec`'s (`vec_item_malloc_path`): the byte size at the
             // item alignment, and the dangling `align` address for a zero
             // count.
@@ -18678,7 +18679,10 @@ impl<'a> Transformer<'a> {
                     && v_length
                         .as_ref()
                         .is_none_or(|length| raw_list_produced_const(graph, length) == Some(0));
-                let zero = oopspec_name == "newlist_clear";
+                // `opimpl_newlist`: `new_array_clear` for an array of
+                // pointers, `new_array` otherwise.
+                let zero = oopspec_name == "newlist_clear"
+                    || (oopspec_name == "newlist" && kind == VecItemKind::Ref);
                 let (items, length, capacity) = if empty_newlist {
                     // `_ll_new_empty_item_array`: the memoized prebuilt empty
                     // array, not a per-construction malloc. The dangling
@@ -59579,7 +59583,7 @@ mod tests {
 
     /// `do_resizable_newlist`: `newlist(length)` stores `length` in both the
     /// length and the capacity words and passes that count through
-    /// `vec_item_malloc_path(kind, false)`.
+    /// `vec_item_malloc_path`, zero-filled for pointer items only.
     #[test]
     fn handle_list_call_rust_vec_newlist_length_stores_the_length() {
         use majit_ir::rvec::{
@@ -59615,7 +59619,8 @@ mod tests {
                 } => Some(segments.join("::")),
                 _ => None,
             };
-            let item_path = majit_ir::rvec::vec_item_malloc_path(kind, false);
+            // `opimpl_newlist`: an array of pointers is allocated clear.
+            let item_path = majit_ir::rvec::vec_item_malloc_path(kind, kind == VecItemKind::Ref);
             let item_malloc = ops
                 .iter()
                 .find(|op| call_path(op).as_deref() == Some(item_path))
