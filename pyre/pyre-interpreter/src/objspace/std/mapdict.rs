@@ -5004,21 +5004,22 @@ unsafe fn convert_to_boxed<O: MapdictObject>(obj: &mut O) -> MapRef {
 }
 
 /// mapdict.py `UnboxedPlainAttribute._direct_write` type-change tail —
-/// convert `obj` to boxed storage, then write `(name, attrkind) = w_value`
+/// convert `obj` to boxed storage, then write `attr`'s `(name, attrkind)`
 /// through the now-boxed map (no `UnboxedPlainAttribute` remains because
 /// `allow_unboxing` was just frozen off).
 ///
 /// # Safety
-/// `obj` must implement the mapdict storage protocol.
+/// `obj` must implement the mapdict storage protocol; `attr` must point to a
+/// live `PlainAttribute` map node.
 unsafe fn convert_to_boxed_and_write<O: MapdictObject>(
     obj: &mut O,
-    name: &Wtf8,
-    attrkind: u16,
+    attr: MapRef,
     w_value: PyObjectRef,
 ) {
     let _roots = pyre_object::gc_roots::push_roots();
     let (obj_ptr, owner_slot, extra, value_slot) =
-        unsafe { mapdict_pin_source_with(obj, &[w_value]) };
+        unsafe { mapdict_pin_source_with(obj, &[w_value, attr as PyObjectRef]) };
+    let attr_slot = value_slot + 1;
     let obj = unsafe { &mut *mapdict_reload_carrier(obj_ptr, owner_slot, extra) };
     unsafe { convert_to_boxed(obj) };
     if pyre_object::gc_hook::gc_alloc_failed_pending() {
@@ -5036,11 +5037,16 @@ unsafe fn convert_to_boxed_and_write<O: MapdictObject>(
     // collect; its returned map lives in this frame's rooted slot for
     // `node_write`. Reload `obj` (`PlainAttribute.copy` livevar).
     let obj = unsafe { &mut *mapdict_reload_carrier(obj_ptr, owner_slot, extra) };
+    let (name, attrkind) = {
+        let p =
+            unsafe { (*(pyre_object::gc_roots::shadow_stack_get(attr_slot) as MapRef)).as_plain() };
+        (p.name.clone(), p.attrkind)
+    };
     let _ = unsafe {
         node_write(
             pyre_object::gc_roots::shadow_stack_get(map_slot) as MapRef,
             obj,
-            name,
+            &name,
             attrkind,
             pyre_object::gc_roots::shadow_stack_get(value_slot),
         )
@@ -5180,11 +5186,9 @@ pub unsafe fn plain_direct_write<O: MapdictObject>(
         } else {
             // `UnboxedPlainAttribute._direct_write` — type change. Freeze
             // unboxing for the terminator, then convert the instance to boxed
-            // storage and rewrite `(name, attrkind)` through the now-boxed map.
+            // storage and rewrite the attribute through the now-boxed map.
             unsafe { (*u.base.base.terminator).as_terminator() }.set_allow_unboxing(false);
-            let name = u.base.name.clone();
-            let attrkind = u.base.attrkind;
-            unsafe { convert_to_boxed_and_write(obj, &name, attrkind, w_value) };
+            unsafe { convert_to_boxed_and_write(obj, attr, w_value) };
         }
     } else {
         let p = unsafe { (*attr).as_plain() };
@@ -5819,8 +5823,21 @@ unsafe fn holder_pick_attr(
     if typ.is_null() || std::ptr::eq(typ, unbox_type) {
         return h.attr.get();
     }
-    // The cached attribute was unboxed but the new value has a different type;
-    // invalidate unboxing for this terminator and re-box (mapdict.py `pick_attr`).
+    unsafe { holder_pick_boxed_attr(holder) }
+}
+
+/// The tail of mapdict.py `CachedAttributeHolder.pick_attr`: the cached
+/// attribute was unboxed but the new value has a different type, so stop
+/// unboxing for this terminator and re-box.
+///
+/// "This will never be traced, because the previous assignment invalidates a
+/// quasi-immutable field." It is its own function because it copies the
+/// attribute's owned name, which has no word form a jitcode can hold.
+///
+/// # Safety
+/// `holder` must point to a live `CachedAttributeHolder`.
+#[majit_macros::dont_look_inside]
+unsafe fn holder_pick_boxed_attr(holder: *const CachedAttributeHolder) -> MapRef {
     let _roots = pyre_object::gc_roots::push_roots();
     let holder_slot = pyre_object::gc_roots::pin_roots(&[holder as PyObjectRef]);
     let h = unsafe {

@@ -21064,7 +21064,7 @@ fn init_member_descriptor_type(ns: PyObjectRef) {
                     None => Err(crate::baseobjspace::raiseattrerror(
                         pyre_object::gc_roots::shadow_stack_get(obj_slot),
                         slot_name,
-                        None,
+                        pyre_object::PY_NULL,
                         crate::baseobjspace::AttrErrorSite::Get,
                     )),
                 }

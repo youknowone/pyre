@@ -11221,7 +11221,7 @@ pub(crate) fn object_getattr_miss(
                     "__code__" | "__globals__" | "__closure__" | "__defaults__" | "__kwdefaults__"
                 )
             {
-                return Err(raiseattrerror(obj, name, None, AttrErrorSite::Get));
+                return Err(raiseattrerror(obj, name, PY_NULL, AttrErrorSite::Get));
             }
             match name {
                 "__code__" => {
@@ -11285,7 +11285,7 @@ pub(crate) fn object_getattr_miss(
                     // type, and this arm would otherwise answer through
                     // `fget___module__`.
                     if crate::function::is_method_descriptor(obj) {
-                        return Err(raiseattrerror(obj, name, None, AttrErrorSite::Get));
+                        return Err(raiseattrerror(obj, name, PY_NULL, AttrErrorSite::Get));
                     }
                     // `pypy/interpreter/function.py fget___module__`
                     // lazy-resolves from `w_func_globals['__name__']` on
@@ -17118,12 +17118,7 @@ pub fn object_setattr(obj: PyObjectRef, name: &str, mut value: PyObjectRef) -> P
     if pyre_object::with_roots!(obj, w_descr_obj => setdictvalue(obj, name, value))? {
         return Ok(w_none());
     }
-    Err(raiseattrerror(
-        obj,
-        name,
-        has_w_descr.then_some(w_descr_obj),
-        AttrErrorSite::Set,
-    ))
+    Err(raiseattrerror(obj, name, w_descr_obj, AttrErrorSite::Set))
 }
 
 /// A direct `W_BaseException` reference slot whose hard-coded getattr/setattr
@@ -17593,6 +17588,8 @@ pub(crate) enum AttrErrorSite {
 ///                     "'%T' object attribute '%s' is read-only", w_obj, name)
 /// ```
 ///
+/// `w_descr` is `PY_NULL` for the default `None`.
+///
 /// `site` names the terminal that is reporting.  A store or a removal that
 /// misses on a receiver with no instance dict cannot ever succeed, so
 /// `_PyObject_GenericSetAttrWithDict` names that reason in the message; a
@@ -17602,7 +17599,7 @@ pub(crate) enum AttrErrorSite {
 pub(crate) fn raiseattrerror(
     mut obj: PyObjectRef,
     name: &str,
-    w_descr: Option<PyObjectRef>,
+    w_descr: PyObjectRef,
     site: AttrErrorSite,
 ) -> PyError {
     // PyPy's `raiseattrerror` branches on `w_descr` alone.  The store and delete
@@ -17614,8 +17611,8 @@ pub(crate) fn raiseattrerror(
     // is the hot one and reaches none of them, passing no descriptor either.  A
     // raising `getdict` says nothing about whether the object could hold a dict,
     // so only a plainly absent one counts.
-    let has_w_descr = w_descr.is_some();
-    let mut w_descr_obj = w_descr.unwrap_or(PY_NULL);
+    let has_w_descr = !w_descr.is_null();
+    let mut w_descr_obj = w_descr;
     let no_dict_slot = site != AttrErrorSite::Get
         && pyre_object::with_roots!(obj, w_descr_obj => getdict_backing(obj))
             .is_ok_and(|dict| dict.is_null());
@@ -17873,7 +17870,7 @@ pub fn object_delattr(obj: PyObjectRef, name: &str) -> PyResult {
                         return Err(raiseattrerror(
                             _name_roots.get(obj_slot),
                             name,
-                            None,
+                            PY_NULL,
                             AttrErrorSite::Namespace,
                         ));
                     }
@@ -17929,7 +17926,7 @@ pub fn object_delattr(obj: PyObjectRef, name: &str) -> PyResult {
                     mutated(obj, name);
                     return Ok(w_none());
                 }
-                return Err(raiseattrerror(obj, name, None, AttrErrorSite::Namespace));
+                return Err(raiseattrerror(obj, name, PY_NULL, AttrErrorSite::Namespace));
             }
         }
     }
@@ -17983,7 +17980,7 @@ pub fn object_delattr(obj: PyObjectRef, name: &str) -> PyResult {
     Err(raiseattrerror(
         obj,
         name,
-        has_w_descr.then_some(w_descr_obj),
+        w_descr_obj,
         AttrErrorSite::Delete,
     ))
 }
