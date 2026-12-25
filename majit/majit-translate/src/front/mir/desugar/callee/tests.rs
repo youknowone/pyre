@@ -4573,6 +4573,22 @@ impl Drop for RestoreProfileFuncFamily {
     }
 }
 
+/// The stored discovery of an artefact does not take over a family that
+/// another artefact published on the thread. The query that lowering asks
+/// does read the published spellings.
+#[test]
+fn profilefunc_discovery_reads_the_artefact_alone() {
+    let _restore = RestoreProfileFuncFamily;
+    let llbc = llbc_with_types("fixture", vec![option_enum(0)], vec![]);
+    let ty = tyref_of(unit_fn_ptr());
+    let spelling = super::tyref_to_ast_string(&ty, &llbc);
+    crate::profilefunc_family::register_profilefunc_family(Vec::new(), vec![spelling]);
+
+    let info = super::profilefunc_type_info(&llbc);
+    assert!(!super::tyref_is_profilefunc_family_with(&ty, &llbc, info));
+    assert!(super::tyref_is_profilefunc_family(&ty, &llbc));
+}
+
 fn null_fn_result_and_spelling(
     graph: &crate::model::FunctionGraph,
 ) -> (crate::flowspace::model::Variable, String) {

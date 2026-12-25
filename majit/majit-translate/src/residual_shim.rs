@@ -3132,10 +3132,8 @@ mod tests {
 
     #[test]
     fn catalog_marks_results_without_an_instance_word() {
-        let path = crate::runtime_names::artifacts::OBJECT_ULLBC;
-        let llbc = majit_charon_reader::Llbc::load(path)
-            .unwrap_or_else(|err| panic!("load {path}: {err}"));
-        let catalog = catalog_from_llbc(&llbc);
+        let llbc = crate::test_support::load_ullbc(crate::runtime_names::artifacts::OBJECT_ULLBC);
+        let catalog = catalog_from_llbc(llbc);
         let packs = |leaf: &str| {
             catalog
                 .iter()
@@ -3277,10 +3275,9 @@ mod tests {
 
     #[test]
     fn catalog_harvests_decode_instruction_forward_dispatch_from_llbc() {
-        let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-        let llbc = majit_charon_reader::Llbc::load(path)
-            .unwrap_or_else(|err| panic!("load {path}: {err}"));
-        let catalog = catalog_from_llbc(&llbc);
+        let llbc =
+            crate::test_support::load_ullbc(crate::runtime_names::artifacts::INTERPRETER_ULLBC);
+        let catalog = catalog_from_llbc(llbc);
         let entry = catalog
             .iter()
             .find(|e| {
@@ -3855,12 +3852,10 @@ mod tests {
 
     #[test]
     fn catalog_converts_object_gcarray_slice_of_object_refs() {
-        let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-        if !std::path::Path::new(path).exists() {
+        let Some(llbc) = interpreter_llbc() else {
             return;
-        }
-        let llbc = majit_charon_reader::Llbc::load(path).expect("load pyre-interpreter.ullbc");
-        let entries = catalog_from_llbc(&llbc);
+        };
+        let entries = catalog_from_llbc(llbc);
         let entry = entries
             .iter()
             .find(|entry| {
@@ -3886,7 +3881,7 @@ mod tests {
         assert!(
             llbc.trait_impls_raw()
                 .iter()
-                .any(|row| { residual_error_impl_self_adt(row, &llbc).is_some() }),
+                .any(|row| { residual_error_impl_self_adt(row, llbc).is_some() }),
             "pyre-interpreter LLBC must carry ResidualError for the carrier"
         );
         let pop_n = entries
@@ -3911,10 +3906,10 @@ mod tests {
         }
     }
 
-    fn interpreter_llbc() -> Option<majit_charon_reader::Llbc> {
-        let path = std::path::Path::new(crate::runtime_names::artifacts::INTERPRETER_ULLBC);
-        path.exists()
-            .then(|| majit_charon_reader::Llbc::load(&path).expect("load pyre-interpreter.ullbc"))
+    fn interpreter_llbc() -> Option<&'static majit_charon_reader::Llbc> {
+        crate::test_support::load_ullbc_if_present(
+            crate::runtime_names::artifacts::INTERPRETER_ULLBC,
+        )
     }
 
     fn type_decl_named<'a>(
@@ -3931,8 +3926,8 @@ mod tests {
         let Some(llbc) = interpreter_llbc() else {
             return;
         };
-        let td = type_decl_named(&llbc, "::DisplayMessage");
-        let shape = crate::front::mir::type_decl_nullable_str_enum(td, &llbc)
+        let td = type_decl_named(llbc, "::DisplayMessage");
+        let shape = crate::front::mir::type_decl_nullable_str_enum(td, llbc)
             .expect("DisplayMessage TypeDecl is a nullable STR enum");
         let mut target = sample_target();
         target.path = "pyre_interpreter::error::make_pyerror".into();
@@ -4009,32 +4004,32 @@ mod tests {
         let Some(llbc) = interpreter_llbc() else {
             return;
         };
-        let display = type_decl_named(&llbc, "::DisplayMessage");
-        let alt = type_decl_named(&llbc, "::AltStrMessage");
-        let two = type_decl_named(&llbc, "::TwoPayloadStr");
+        let display = type_decl_named(llbc, "::DisplayMessage");
+        let alt = type_decl_named(llbc, "::AltStrMessage");
+        let two = type_decl_named(llbc, "::TwoPayloadStr");
         let display_shape =
-            crate::front::mir::type_decl_nullable_str_enum(display, &llbc).expect("DisplayMessage");
+            crate::front::mir::type_decl_nullable_str_enum(display, llbc).expect("DisplayMessage");
         let alt_shape =
-            crate::front::mir::type_decl_nullable_str_enum(alt, &llbc).expect("AltStrMessage");
+            crate::front::mir::type_decl_nullable_str_enum(alt, llbc).expect("AltStrMessage");
         assert_ne!(display_shape.enum_path, alt_shape.enum_path);
         assert_eq!(
             crate::front::mir::tyref_to_value_type(
                 &crate::front::mir::type_decl_adt_tyref(display.def_id),
-                &llbc
+                llbc
             ),
             crate::model::ValueType::Str
         );
         assert_eq!(
             crate::front::mir::tyref_to_value_type(
                 &crate::front::mir::type_decl_adt_tyref(alt.def_id),
-                &llbc
+                llbc
             ),
             crate::model::ValueType::Str
         );
-        assert!(crate::front::mir::type_decl_nullable_str_enum(two, &llbc).is_none());
+        assert!(crate::front::mir::type_decl_nullable_str_enum(two, llbc).is_none());
         let two_ty = crate::front::mir::type_decl_adt_tyref(two.def_id);
         assert_ne!(
-            crate::front::mir::tyref_to_value_type(&two_ty, &llbc),
+            crate::front::mir::tyref_to_value_type(&two_ty, llbc),
             crate::model::ValueType::Str
         );
         let mut target = sample_target();
@@ -4057,7 +4052,7 @@ mod tests {
         let Some(llbc) = interpreter_llbc() else {
             return;
         };
-        let option_td = type_decl_named(&llbc, "::Option");
+        let option_td = type_decl_named(llbc, "::Option");
         // `Option<&str>`: `adt_type_args` returns `None` for `&str`, so `args`
         // is empty. `shim_adt` must still decline `core::option::Option`
         // instead of falling through to `Some("core::option::Option")` and
@@ -4074,7 +4069,7 @@ mod tests {
         });
         let ty: TyRef = serde_json::from_value(opt_ref_str).expect("valid Option<&str> TyRef");
         assert_eq!(
-            shim_ty(&ty, &llbc, 0, true),
+            shim_ty(&ty, llbc, 0, true),
             None,
             "Option<&str> must decline instead of returning bare core::option::Option"
         );
@@ -4091,7 +4086,7 @@ mod tests {
         });
         let ty: TyRef = serde_json::from_value(opt_usize).expect("valid Option<usize> TyRef");
         assert_eq!(
-            shim_ty(&ty, &llbc, 0, true),
+            shim_ty(&ty, llbc, 0, true),
             None,
             "Option<usize> must decline instead of returning bare core::option::Option"
         );

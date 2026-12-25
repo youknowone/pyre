@@ -12512,6 +12512,33 @@ pub struct LowerContext<'a> {
         std::collections::HashMap<String, std::collections::HashMap<i64, String>>,
 }
 
+impl Clone for LowerContext<'_> {
+    /// The metadata is a property of the artefact. `gc_root_effects` is a memo
+    /// of one analysis (`GraphAnalyzer._analyzed_calls`), so the clone starts
+    /// its own.
+    fn clone(&self) -> Self {
+        Self {
+            llbc: self.llbc,
+            struct_field_attrs: self.struct_field_attrs.clone(),
+            struct_fields: self.struct_fields.clone(),
+            foreign_callables: self.foreign_callables.clone(),
+            dont_look_inside: self.dont_look_inside.clone(),
+            specialize_memo: self.specialize_memo.clone(),
+            func_hints: self.func_hints.clone(),
+            tombstoned_leaves: self.tombstoned_leaves.clone(),
+            gc_struct_ids: self.gc_struct_ids.clone(),
+            class_identity: self.class_identity.clone(),
+            registry_gc_struct_ids: self.registry_gc_struct_ids.clone(),
+            registry_raw_word_owners: self.registry_raw_word_owners.clone(),
+            inline_variant_fields: self.inline_variant_fields.clone(),
+            raw_alloc_flavor_structs: self.raw_alloc_flavor_structs.clone(),
+            immutable_fields: self.immutable_fields.clone(),
+            gc_root_effects: std::sync::Mutex::new(std::collections::HashMap::new()),
+            enum_variant_by_discriminant: self.enum_variant_by_discriminant.clone(),
+        }
+    }
+}
+
 impl<'a> LowerContext<'a> {
     /// Derive the program's lowering metadata once for this context.
     pub fn new(llbc: &'a Llbc) -> Self {

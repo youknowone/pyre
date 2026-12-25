@@ -34,9 +34,9 @@ mod common;
 
 use common::{
     INTERPRETER_LLBC, JIT_LLBC, MODULE_LLBC, OBJECT_LLBC, artifacts_present, interpreter_llbc,
-    load_llbc, module_llbc, object_llbc, object_root_stack_touching_paths, shared_context,
-    with_llbc_link_read, with_llbc_link_state, with_llbc_link_write, with_shared_lowering,
-    with_shared_lowering_many,
+    load_llbc, module_llbc, object_llbc, object_root_stack_touching_paths, own_context,
+    shared_context, with_llbc_link_read, with_llbc_link_state, with_llbc_link_write,
+    with_shared_lowering, with_shared_lowering_many,
 };
 use majit_charon_reader::Llbc;
 use majit_charon_reader::ullbc::{
@@ -78,8 +78,8 @@ fn extras_for(llbc: &'static Llbc) -> Vec<&'static Llbc> {
     }
 }
 
-fn context_with_extras<'a>(llbc: &'a Llbc, extras: &[&Llbc]) -> LowerContext<'a> {
-    let mut context = LowerContext::new(llbc);
+fn context_with_extras(llbc: &'static Llbc, extras: &[&Llbc]) -> LowerContext<'static> {
+    let mut context = own_context(llbc);
     for extra in extras {
         context.note_loaded_crate_bodies(extra);
     }
@@ -2419,7 +2419,7 @@ fn zip_two_tuple_next_erases_the_nested_root_brackets() {
     with_llbc_link_state(interpreter, || {
         let touching = object_root_stack_touching_paths().to_vec();
         interpreter.set_root_stack_effects(vec![object.crate_name().to_string()], touching);
-        let context = LowerContext::new(interpreter);
+        let context = own_context(interpreter);
         let graph = lower_fun(interpreter, &context, "zip_two_tuple_next");
         for leaf in [
             "push_roots",
@@ -2453,7 +2453,7 @@ fn frame_box_new_erases_the_explicit_drop_root_bracket() {
     with_llbc_link_state(interpreter, || {
         let touching = object_root_stack_touching_paths().to_vec();
         interpreter.set_root_stack_effects(vec![object.crate_name().to_string()], touching);
-        let context = LowerContext::new(interpreter);
+        let context = own_context(interpreter);
         let fd = interpreter
             .iter_local_fns()
             .find(|fd| {
@@ -2510,7 +2510,7 @@ fn attach_tb_helpers_erase_root_brackets() {
     let object = load_llbc(OBJECT_LLBC);
     let interpreter = load_llbc(INTERPRETER_LLBC);
     with_llbc_link_state(interpreter, || {
-        let touching = majit_translate::front::mir::harvest_root_stack_touching_paths(object);
+        let touching = object_root_stack_touching_paths().to_vec();
         interpreter.set_root_stack_effects(vec![object.crate_name().to_string()], touching);
         let context = context_with_extras(interpreter, &[object]);
         let leaves = [
@@ -2617,7 +2617,7 @@ fn long_rshift_erases_the_closure_capture_bracket() {
     with_llbc_link_state(interpreter, || {
         let touching = object_root_stack_touching_paths().to_vec();
         interpreter.set_root_stack_effects(vec![object.crate_name().to_string()], touching);
-        let context = LowerContext::new(interpreter);
+        let context = own_context(interpreter);
         let graph = lower_fun(interpreter, &context, "long_rshift");
         for leaf in [
             "push_roots",
@@ -2645,7 +2645,7 @@ fn dict_descr_keys_erases_the_incoming_slice_bracket() {
     with_llbc_link_state(interpreter, || {
         let touching = object_root_stack_touching_paths().to_vec();
         interpreter.set_root_stack_effects(vec![object.crate_name().to_string()], touching);
-        let context = LowerContext::new(interpreter);
+        let context = own_context(interpreter);
         let graph = lower_fun(interpreter, &context, "__majit_wrap_dict_descr_keys");
         for leaf in [
             "push_roots",
@@ -2994,7 +2994,7 @@ fn w_code_frame_stores_global_erases_the_outer_root_bracket() {
     with_llbc_link_state(interpreter, || {
         let touching = object_root_stack_touching_paths().to_vec();
         interpreter.set_root_stack_effects(vec![object.crate_name().to_string()], touching);
-        let context = LowerContext::new(interpreter);
+        let context = own_context(interpreter);
         let graph = lower_fun(interpreter, &context, "w_code_frame_stores_global");
         for leaf in ["push_roots", "pin_roots", "publish"] {
             assert_eq!(
@@ -3048,9 +3048,9 @@ fn publish_code_w_globals_has_no_cast_int_to_ptr() {
     let object = load_llbc(OBJECT_LLBC);
     let interpreter = load_llbc(INTERPRETER_LLBC);
     with_llbc_link_state(interpreter, || {
-        let touching = majit_translate::front::mir::harvest_root_stack_touching_paths(object);
+        let touching = object_root_stack_touching_paths().to_vec();
         interpreter.set_root_stack_effects(vec![object.crate_name().to_string()], touching);
-        let context = LowerContext::new(interpreter);
+        let context = own_context(interpreter);
         let graph = lower_fun(interpreter, &context, "publish_code_w_globals");
         let ops: Vec<_> = graph.blocks.iter().flat_map(|b| &b.operations).collect();
         assert!(
@@ -3083,8 +3083,8 @@ fn publish_code_w_globals_has_no_cast_int_to_ptr() {
                 && args.iter().all(|arg| matches!(arg, LinkArg::Value(_)))),
             "owner, two offsets, expected, value: {cas_args:?}"
         );
-        let object_ctx = LowerContext::new(object);
-        let callee = lower_fun(object, &object_ctx, "publish_quasi_immut_cas");
+        let object_ctx = shared_context(object);
+        let callee = lower_fun(object, object_ctx, "publish_quasi_immut_cas");
         let formals = callee.block(callee.startblock).operations.iter();
         let classes: String = formals
             .map_while(|op| match &op.kind {
@@ -3140,7 +3140,7 @@ fn dunder_import_inner_bracket_is_scalar_replaced() {
     let object = load_llbc(OBJECT_LLBC);
     let interpreter = load_llbc(INTERPRETER_LLBC);
     with_llbc_link_state(interpreter, || {
-        let touching = majit_translate::front::mir::harvest_root_stack_touching_paths(object);
+        let touching = object_root_stack_touching_paths().to_vec();
         interpreter.set_root_stack_effects(vec![object.crate_name().to_string()], touching);
         let context = context_with_extras(interpreter, &[object]);
         let outcome = majit_translate::front::mir::shadow_stack_erase_named(
@@ -3298,14 +3298,10 @@ fn quasi_immutable_traced_store_is_residual_invalidation_and_setfield() {
 /// `eval_loop_jit` by looking through wrapper bodies, without naming them.
 #[test]
 fn eval_loop_jit_erases_the_cached_slot_handle() {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../target/llbc/pyre-jit.ullbc"
-    );
-    if !artifacts_present(&[path]) {
+    if !artifacts_present(&[JIT_LLBC]) {
         return;
     }
-    let llbc = Llbc::load(&path).expect("load pyre-jit");
+    let llbc = load_llbc(JIT_LLBC);
     // The portal body is `eval_loop_jit`. The erase pass looks through
     // wrapper bodies (`FrameView::reload`, `reload_loop_frame`) without
     // naming them (`warmspot.py` `gc_enter_roots_frame`).
@@ -3316,7 +3312,7 @@ fn eval_loop_jit_erases_the_cached_slot_handle() {
     let body = fd
         .unstructured()
         .unwrap_or_else(|| panic!("{} has an unstructured body", fd.item_meta.name_path()));
-    match shadow_stack_erase_status(&llbc, fd, &body) {
+    match shadow_stack_erase_status(llbc, fd, &body) {
         Ok(true) => {}
         other => panic!(
             "{} must erase the cached-slot handle, got {other:?}",

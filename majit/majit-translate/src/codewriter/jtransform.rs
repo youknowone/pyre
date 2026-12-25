@@ -45590,13 +45590,11 @@ mod tests {
     /// read that result keeps only the false successor.
     #[test]
     fn eval_loop_jit_can_enter_jit_marker_lowers_to_loop_header_false() {
-        use crate::front::mir::lower_function;
         use crate::model::ExitCase;
-        use majit_charon_reader::Llbc;
+        use crate::test_support::{load_ullbc, lower_function};
 
-        let llbc =
-            Llbc::load(crate::runtime_names::artifacts::JIT_ULLBC).expect("load pyre-jit LLBC");
-        let graph = lower_function(&llbc, "eval_loop_jit").expect("lower eval_loop_jit");
+        let llbc = load_ullbc(crate::runtime_names::artifacts::JIT_ULLBC);
+        let graph = lower_function(llbc, "eval_loop_jit").expect("lower eval_loop_jit");
         let roots = default_jitdriver_receiver_roots();
 
         let mut marker_block = None;

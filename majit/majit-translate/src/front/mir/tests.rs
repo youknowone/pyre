@@ -3808,10 +3808,12 @@ fn w_set_items_fieldread_bases_are_defined() {
 /// not call `remember_frame_locals` (`function.py` `funccall` FLATPYCALL).
 #[test]
 fn funccall_flat_from_args_does_not_residualize_remember_frame_locals() {
-    let path = crate::runtime_names::artifacts::INTERPRETER_ULLBC;
-    let llbc = Llbc::load(path).expect("load pyre-interpreter LLBC");
-    let graph = super::lower_function(&llbc, "pyre_interpreter::function::funccall_flat_from_args")
-        .expect("lower funccall_flat_from_args");
+    let llbc = crate::test_support::load_ullbc(crate::runtime_names::artifacts::INTERPRETER_ULLBC);
+    let graph = crate::test_support::lower_function(
+        llbc,
+        "pyre_interpreter::function::funccall_flat_from_args",
+    )
+    .expect("lower funccall_flat_from_args");
     assert!(
         !calls_leaf(&graph, "remember_frame_locals"),
         "funccall_flat_from_args still calls remember_frame_locals\n{}",
@@ -75484,13 +75486,9 @@ fn generic_ref_field_keeps_ref_wrapper() {
 /// The `_r` helper's item is `llmemory.GCREF`, not `rffi.CCHARP`.
 #[test]
 fn ll_vec_setitem_fast_r_item_is_gcref() {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../target/llbc/majit-rlib.ullbc"
-    );
-    let llbc = Llbc::load(path).expect("load majit-rlib.ullbc");
-    let graph =
-        super::lower_function(&llbc, "ll_vec_setitem_fast_r").expect("lower ll_vec_setitem_fast_r");
+    let llbc = crate::test_support::load_ullbc(crate::runtime_names::artifacts::MAJIT_RLIB_ULLBC);
+    let graph = crate::test_support::lower_function(llbc, "ll_vec_setitem_fast_r")
+        .expect("lower ll_vec_setitem_fast_r");
     let start = graph.block(graph.startblock);
     let tys: Vec<ValueType> = start
         .inputargs
@@ -75527,12 +75525,9 @@ fn ll_vec_setitem_fast_r_item_is_gcref() {
 /// `look_inside_graph` and residualize with only a symbolic path hash.
 #[test]
 fn ll_vec_extend_r_is_resize_then_arraycopy() {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../target/llbc/majit-rlib.ullbc"
-    );
-    let llbc = Llbc::load(path).expect("load majit-rlib.ullbc");
-    let graph = super::lower_function(&llbc, "ll_vec_extend_r").expect("lower ll_vec_extend_r");
+    let llbc = crate::test_support::load_ullbc(crate::runtime_names::artifacts::MAJIT_RLIB_ULLBC);
+    let graph = crate::test_support::lower_function(llbc, "ll_vec_extend_r")
+        .expect("lower ll_vec_extend_r");
     let leaves: Vec<String> = graph
         .blocks
         .iter()
@@ -75561,12 +75556,9 @@ fn ll_vec_extend_r_is_resize_then_arraycopy() {
 #[test]
 fn newdict_empty_dstorage_setfield_is_ref() {
     use crate::model::{LinkArg, OpKind, ValueType};
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../target/llbc/pyre-object.ullbc"
-    );
-    let llbc = Llbc::load(path).expect("load pyre-object.ullbc");
-    let graph = super::lower_function(&llbc, "newdict_empty").expect("lower newdict_empty");
+    let llbc = crate::test_support::load_ullbc(crate::runtime_names::artifacts::OBJECT_ULLBC);
+    let graph =
+        crate::test_support::lower_function(llbc, "newdict_empty").expect("lower newdict_empty");
     let writes: Vec<&OpKind> = graph
         .blocks
         .iter()

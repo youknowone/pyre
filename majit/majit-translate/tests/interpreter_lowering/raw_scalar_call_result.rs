@@ -69,11 +69,10 @@
 use crate::common;
 
 use common::{
-    INTERPRETER_LLBC, MODULE_LLBC, OBJECT_LLBC, load_llbc, lower_named, rlib_llbc,
-    with_shared_lowering,
+    INTERPRETER_LLBC, MODULE_LLBC, OBJECT_LLBC, build_semantic_program_from_llbc, load_llbc,
+    lower_named, rlib_llbc, with_shared_lowering,
 };
 use majit_charon_reader::{FunDecl, Llbc, TypeDeclSrc};
-use majit_translate::front::mir::build_semantic_program_from_llbc;
 use majit_translate::{
     CallPath, ErrorCarrierSpec, HostStaticAddrs,
     call::CallControl,
@@ -1110,8 +1109,8 @@ fn copy_string_to_raw_residual_keeps_gc_src_and_ccharp_dst() {
 /// of a residual fat slice and must not become FUNC.RESULT.
 #[test]
 fn int_array_as_slice_does_not_stamp_pair_slice_token() {
-    let llbc = Llbc::load(OBJECT_LLBC).expect("pyre-object.ullbc is already extracted");
-    let program = build_semantic_program_from_llbc(&llbc).expect("build object SemanticProgram");
+    let llbc = load_llbc(OBJECT_LLBC);
+    let program = build_semantic_program_from_llbc(llbc).expect("build object SemanticProgram");
     let func = program
         .functions
         .iter()
@@ -1131,8 +1130,8 @@ fn int_array_as_slice_does_not_stamp_pair_slice_token() {
 
 #[test]
 fn set_strategy_remove_key_ptr_returns_gcref() {
-    let llbc = Llbc::load(OBJECT_LLBC).expect("pyre-object.ullbc is already extracted");
-    let graph = lower_function(&llbc, "setobject::set_strategy_remove_key_ptr")
+    let llbc = load_llbc(OBJECT_LLBC);
+    let graph = lower_named(llbc, "setobject::set_strategy_remove_key_ptr")
         .expect("lower set_strategy_remove_key_ptr");
     let ret = returned_var(&graph);
     let ty = match defining_op(&graph, &ret) {

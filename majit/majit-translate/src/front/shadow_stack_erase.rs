@@ -1334,8 +1334,35 @@ impl RawValueErase {
     }
 }
 
+/// Whether a reachable block of `body` calls the raw `push`, `get` and
+/// `pop_to` leaf.
+fn raw_leaves_called(body: &Unstructured, llbc: &Llbc) -> (bool, bool, bool) {
+    let forward = super::forward_reachable_mask(llbc, body);
+    let (mut push, mut get, mut pop_to) = (false, false, false);
+    for (bb, block) in body.body().iter().enumerate() {
+        if !forward.get(bb).copied().unwrap_or(false) {
+            continue;
+        }
+        let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc) else {
+            continue;
+        };
+        match classify_call(call, llbc) {
+            Some((Leaf::RawPush, _)) => push = true,
+            Some((Leaf::RawGet, _)) => get = true,
+            Some((Leaf::RawPopTo, _)) => pop_to = true,
+            _ => {}
+        }
+    }
+    (push, get, pop_to)
+}
+
 fn raw_value_erase(body: &Unstructured, llbc: &Llbc) -> RawValueErase {
-    if let Some((adt, field, dest)) = body_ctor_raw_field(body, llbc)
+    // A ctor half calls `push` and no `pop_to`; a Drop half calls `get` and
+    // `pop_to` and no `push`.
+    let (push, get, pop_to) = raw_leaves_called(body, llbc);
+    if push
+        && !pop_to
+        && let Some((adt, field, dest)) = body_ctor_raw_field(body, llbc)
         && llbc_has_paired_drop(llbc, adt, field)
     {
         let mut locals = HashSet::from([dest]);
@@ -1350,7 +1377,10 @@ fn raw_value_erase(body: &Unstructured, llbc: &Llbc) -> RawValueErase {
             gc_ty: gc_ty.as_ref().map(super::tyref_as_json),
         };
     }
-    if let Some((adt, field)) = body_drop_raw_field(body, llbc)
+    if !push
+        && get
+        && pop_to
+        && let Some((adt, field)) = body_drop_raw_field(body, llbc)
         && llbc_has_paired_ctor(llbc, adt, field)
     {
         let mut aliases = HashSet::from([1usize]);
@@ -8869,6 +8899,17 @@ fn stack_walk(
     llbc: &Llbc,
     effect: &dyn Fn(&str) -> CalleeEffect,
 ) -> StackWalk {
+    stack_walk_with_getters(body, llbc, effect, &mut HashMap::new())
+}
+
+/// [`stack_walk`] for a caller that walks many bodies of `llbc`: `getters`
+/// carries each callee's [`SlotGetter`] classification from walk to walk.
+fn stack_walk_with_getters(
+    body: &Unstructured,
+    llbc: &Llbc,
+    effect: &dyn Fn(&str) -> CalleeEffect,
+    getters: &mut HashMap<u64, Option<SlotGetter>>,
+) -> StackWalk {
     let n_blocks = body.body().len();
     if n_blocks == 0 {
         return StackWalk {
@@ -8902,7 +8943,6 @@ fn stack_walk(
             call_dests.insert(dest);
         }
     }
-    let mut getter_cache: HashMap<u64, Option<SlotGetter>> = HashMap::new();
     let mut why = String::new();
     let mut saw_open = false;
     let mut depth_in: Vec<Option<Depth>> = vec![None; n_blocks];
@@ -9436,7 +9476,7 @@ fn stack_walk(
                             &stmt_assigned,
                             &call_dests,
                             &forward_blocks,
-                            &mut getter_cache,
+                            getters,
                         )
                         .is_some();
                         if !getter_own && !call_is_anchor_identity(call, llbc) {
@@ -9836,6 +9876,7 @@ fn discover_stack_effects(
             }
         }
     }
+    let mut getters: HashMap<u64, Option<SlotGetter>> = HashMap::new();
     let mut queued = vec![false; fds.len()];
     let mut queue: VecDeque<usize> = VecDeque::new();
     for i in 0..fds.len() {
@@ -9902,7 +9943,7 @@ fn discover_stack_effects(
                     callee_effect_of(llbc, identity)
                 }
             };
-            let walk = stack_walk(&body, llbc, &effect);
+            let walk = stack_walk_with_getters(&body, llbc, &effect, &mut getters);
             let walk_effect = walk.effect();
             last_walk[i] = Some((queried.into_inner(), walk_effect.clone(), walk.saw_open));
             walk_effect
@@ -14390,12 +14431,12 @@ mod tests {
     /// `push_roots`.
     #[test]
     fn w_module_dict_setitem_str_internal_bracket_is_scalar_replaced() {
-        let path = crate::runtime_names::artifacts::OBJECT_ULLBC;
-        if !crate::test_support::artifacts_present(&[path]) {
+        let Some(llbc) = crate::test_support::load_ullbc_if_present(
+            crate::runtime_names::artifacts::OBJECT_ULLBC,
+        ) else {
             return;
-        }
-        let llbc = Llbc::load(path).expect("load pyre-object llbc");
-        ensure_stack_sensitive_fns(&llbc);
+        };
+        crate::test_support::ensure_link_baseline(llbc);
         let fd = llbc
             .iter_local_fns()
             .find(|fd| {
@@ -14405,16 +14446,18 @@ mod tests {
             })
             .expect("w_module_dict_setitem_str_internal present");
         let body = fd.unstructured().expect("body");
-        let erased = match erase_shadow_stack(fd, &body, &llbc) {
+        let erased = match crate::test_support::with_llbc_link_read([llbc], || {
+            erase_shadow_stack(fd, &body, llbc)
+        }) {
             Ok(Some(erased)) => erased,
             Ok(None) => panic!("expected a bracket to erase"),
             Err(reason) => panic!("expected accepted erase, got {reason}"),
         };
         for block in erased.body() {
-            let Ok(TermKind::Call { call, .. }) = block.term_ref(&llbc) else {
+            let Ok(TermKind::Call { call, .. }) = block.term_ref(llbc) else {
                 continue;
             };
-            if callee_path(&call, &llbc)
+            if callee_path(&call, llbc)
                 .as_deref()
                 .is_some_and(|p| p.rsplit("::").next() == Some("push_roots"))
             {

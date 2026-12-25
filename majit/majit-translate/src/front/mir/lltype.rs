@@ -6306,6 +6306,12 @@ pub(in crate::front::mir) struct LlbcDerived {
         std::sync::OnceLock<Vec<(String, String, String)>>,
     /// `(overrides, plain)` of the EvalFn family (`discover_eval_hook_families`).
     pub(in crate::front::mir) eval_hook_families: std::sync::OnceLock<(Vec<String>, Vec<String>)>,
+    /// The `ProfileFunc` slot's type identities and spellings
+    /// (`profilefunc_type_info`).
+    pub(in crate::front::mir) profilefunc_type_info:
+        std::sync::OnceLock<super::desugar::callee::ProfileFuncTypeInfo>,
+    /// Members of the `ProfileFunc` family (`discover_profilefunc_graphs`).
+    pub(in crate::front::mir) profilefunc_graphs: std::sync::OnceLock<Vec<String>>,
     /// `(ItemMeta::name_path, <…> suffix)` of a harvested-foreign generic
     /// struct that has exactly one Instantiated TypeDecl copy and one
     /// collected use-site instantiation. Empty-args TyRefs of that

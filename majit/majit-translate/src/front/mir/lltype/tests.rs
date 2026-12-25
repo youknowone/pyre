@@ -10557,11 +10557,7 @@ fn alias_instantiation_charon_typevar_slice_has_length_offset() {
 fn production_rdict_alias_instances_keep_distinct_num_live_items() {
     use crate::model::OpKind;
     use majit_charon_reader::ullbc::TypeDeclKind;
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../target/llbc/pyre-object.ullbc"
-    );
-    let llbc = Llbc::load(path).expect("load real pyre-object LLBC");
+    let llbc = crate::test_support::load_ullbc(crate::runtime_names::artifacts::OBJECT_ULLBC);
     let tombstoned = super::no_tombstoned_leaves();
     let ident_td = llbc
         .iter_type_decls()
@@ -10577,8 +10573,8 @@ fn production_rdict_alias_instances_keep_distinct_num_live_items() {
     let TypeDeclKind::Alias(int_body) = &int_td.kind else {
         panic!("IntDictStorage is an alias");
     };
-    let ident_adt = super::alias_target_adt(ident_body, &llbc).expect("identity Adt");
-    let int_adt = super::alias_target_adt(int_body, &llbc).expect("int Adt");
+    let ident_adt = super::alias_target_adt(ident_body, llbc).expect("identity Adt");
+    let int_adt = super::alias_target_adt(int_body, llbc).expect("int Adt");
     let ident_adt = ident_adt.as_ref();
     let int_adt = int_adt.as_ref();
     let rdict = llbc
@@ -10598,26 +10594,26 @@ fn production_rdict_alias_instances_keep_distinct_num_live_items() {
     // `exact_layouts`.
     let target = std::env::var("TARGET").unwrap_or_default();
     let ident_llbc_off = ident_td
-        .layout_for_target(&llbc, &target)
+        .layout_for_target(llbc, &target)
         .ok()
         .flatten()
         .and_then(|layout| layout.struct_field_offset(live_idx))
         .expect("IdentityDictStorage Charon offset for num_live_items");
     let int_llbc_off = int_td
-        .layout_for_target(&llbc, &target)
+        .layout_for_target(llbc, &target)
         .ok()
         .flatten()
         .and_then(|layout| layout.struct_field_offset(live_idx))
         .expect("IntDictStorage Charon offset for num_live_items");
     let canonical = rdict.item_meta.name_path_stripped();
     let template = majit_ir::descr::StructId::from_canonical(canonical);
-    let ident_sid = super::concrete_adt_struct_id(template, Some(ident_adt), &llbc, tombstoned);
-    let int_sid = super::concrete_adt_struct_id(template, Some(int_adt), &llbc, tombstoned);
+    let ident_sid = super::concrete_adt_struct_id(template, Some(ident_adt), llbc, tombstoned);
+    let int_sid = super::concrete_adt_struct_id(template, Some(int_adt), llbc, tombstoned);
     let (_, _, fields, _, _, _, exact_layouts, struct_ids) = super::derive_program_metadata(
-        &llbc,
-        &super::harvest_declared_gc_facts(&llbc).gc_struct_ids(),
+        llbc,
+        &super::harvest_declared_gc_facts(llbc).gc_struct_ids(),
         super::no_immutable_fields(),
-        &crate::front::llbc_hints::harvest_alloc_flavor_raw_from_llbcs(std::slice::from_ref(&llbc)),
+        &crate::front::llbc_hints::harvest_alloc_flavor_raw_from_llbcs(std::slice::from_ref(llbc)),
         &[],
     );
     let ident_off = exact_layouts
@@ -10630,7 +10626,7 @@ fn production_rdict_alias_instances_keep_distinct_num_live_items() {
     assert_eq!(ident_off, Some(ident_llbc_off), "identity num_live_items");
     assert_eq!(int_off, Some(int_llbc_off), "int num_live_items");
 
-    let graph = super::lower_function(&llbc, "w_dict_length_identity_strategy")
+    let graph = crate::test_support::lower_function(llbc, "w_dict_length_identity_strategy")
         .expect("lower identity length helper");
     let reads: Vec<_> = graph
         .blocks
@@ -10780,12 +10776,12 @@ fn production_rdict_alias_instances_keep_distinct_num_live_items() {
     let mut tombstoned = std::collections::HashSet::new();
     tombstoned.insert("RandomState".to_string());
     let ident_sid_tomb =
-        super::concrete_adt_struct_id(template, Some(ident_adt), &llbc, &tombstoned);
+        super::concrete_adt_struct_id(template, Some(ident_adt), llbc, &tombstoned);
     let mut fields_tomb = fields.clone();
     let mut ids_tomb = struct_ids.clone();
     let mut exact_tomb = exact_layouts.clone();
     super::register_alias_instantiation_layouts(
-        &llbc,
+        llbc,
         &std::env::var("TARGET").unwrap_or_default(),
         &mut fields_tomb,
         &mut ids_tomb,
