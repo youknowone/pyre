@@ -4608,17 +4608,29 @@ mod tests {
     }
 
     #[test]
-    fn record_arg_is_arg_record_drop() {
-        assert_arg_shape(
-            arg_shape_target(
-                "w>w",
-                adt_leaf_ty("pyre_interpreter::pyframe::PyFrame"),
-                SourceParamSlot::Word { class: 'r' },
-                'r',
-                'i',
+    fn adt_leaf_arg_is_arg_shape() {
+        for (path, detail) in [
+            ("pyre_interpreter::pyframe::PyFrame", "arg-record-drop"),
+            (
+                "majit_rlib::rbigint::NumberStringParser",
+                "arg-record-by-value",
             ),
-            "arg-record-drop",
-        );
+            (
+                "pyre_interpreter::baseobjspace::delattr_str::closure",
+                "arg-closure",
+            ),
+        ] {
+            assert_arg_shape(
+                arg_shape_target(
+                    "w>w",
+                    adt_leaf_ty(path),
+                    SourceParamSlot::Word { class: 'r' },
+                    'r',
+                    'i',
+                ),
+                detail,
+            );
+        }
     }
 
     #[test]
@@ -4899,20 +4911,6 @@ mod tests {
     }
 
     #[test]
-    fn noncopy_record_arg_is_arg_record_by_value() {
-        assert_arg_shape(
-            arg_shape_target(
-                "w>w",
-                adt_leaf_ty("majit_rlib::rbigint::NumberStringParser"),
-                SourceParamSlot::Word { class: 'r' },
-                'r',
-                'i',
-            ),
-            "arg-record-by-value",
-        );
-    }
-
-    #[test]
     fn noncopy_result_err_arg_is_arg_enum_by_value() {
         assert_arg_shape(
             arg_shape_target(
@@ -4988,20 +4986,6 @@ mod tests {
                 'i',
             ),
             "arg-dyn",
-        );
-    }
-
-    #[test]
-    fn closure_env_arg_is_arg_closure() {
-        assert_arg_shape(
-            arg_shape_target(
-                "w>w",
-                adt_leaf_ty("pyre_interpreter::baseobjspace::delattr_str::closure"),
-                SourceParamSlot::Word { class: 'r' },
-                'r',
-                'i',
-            ),
-            "arg-closure",
         );
     }
 
@@ -5908,48 +5892,30 @@ mod tests {
     }
 
     #[test]
-    fn result_csocket_error_is_tagged() {
-        accept_untransformed_result(
-            ">w",
-            result_of_err(
-                TyShape::Unit,
-                adt_leaf_ty("pyre_interpreter::rsocket::CSocketError"),
+    fn result_unit_error_is_tagged() {
+        for (err_path, intern_owner) in [
+            (
+                "pyre_interpreter::rsocket::CSocketError",
+                "result::Result<(),CSocketError>",
             ),
-            "result::Result<(),CSocketError>",
-            ResultConversion::Void,
-            ResultConversion::Void,
-            "result-err-tagged",
-        );
-    }
-
-    #[test]
-    fn result_os_error_is_tagged() {
-        accept_untransformed_result(
-            ">w",
-            result_of_err(
-                TyShape::Unit,
-                adt_leaf_ty("pyre_interpreter::rtermios::OsError"),
+            (
+                "pyre_interpreter::rtermios::OsError",
+                "result::Result<(),OsError>",
             ),
-            "result::Result<(),OsError>",
-            ResultConversion::Void,
-            ResultConversion::Void,
-            "result-err-tagged",
-        );
-    }
-
-    #[test]
-    fn result_set_update_error_is_tagged() {
-        accept_untransformed_result(
-            ">w",
-            result_of_err(
-                TyShape::Unit,
-                adt_leaf_ty("pyre_object::setobject::SetUpdateError"),
+            (
+                "pyre_object::setobject::SetUpdateError",
+                "result::Result<(),SetUpdateError>",
             ),
-            "result::Result<(),SetUpdateError>",
-            ResultConversion::Void,
-            ResultConversion::Void,
-            "result-err-tagged",
-        );
+        ] {
+            accept_untransformed_result(
+                ">w",
+                result_of_err(TyShape::Unit, adt_leaf_ty(err_path)),
+                intern_owner,
+                ResultConversion::Void,
+                ResultConversion::Void,
+                "result-err-tagged",
+            );
+        }
     }
 
     #[test]

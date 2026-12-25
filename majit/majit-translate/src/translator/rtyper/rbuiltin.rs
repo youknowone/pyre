@@ -7369,34 +7369,56 @@ pub(crate) mod tests {
         }
     }
 
+    /// The `@typer_for(<module>.<attr>)` rows of `rbuiltin.py` reach the
+    /// registry via module-attribute lookup, not the bare `builtins` table.
     #[test]
-    fn install_default_typers_registers_intmask_longlongmask_from_rarithmetic_module() {
-        // rbuiltin.py — `@typer_for(rarithmetic.intmask)` /
-        // `@typer_for(rarithmetic.longlongmask)` reach the registry via
-        // module-attribute lookup, not the bare `builtins` table.
-        for attr in ["intmask", "longlongmask"] {
-            let host = HOST_ENV
-                .import_module("rpython.rlib.rarithmetic")
-                .and_then(|m| m.module_get(attr))
-                .unwrap_or_else(|| panic!("HOST_ENV missing rarithmetic.{attr}"));
-            assert!(
-                lookup_typer(&host).is_some(),
-                "BUILTIN_TYPER missing entry for `rarithmetic.{attr}`"
-            );
+    fn install_default_typers_registers_module_attributes() {
+        for (module, attrs) in [
+            ("rpython.rlib.rarithmetic", &["intmask", "longlongmask"][..]),
+            (
+                "rpython.rtyper.lltypesystem.lltype",
+                &[
+                    "direct_fieldptr",
+                    "direct_arrayitems",
+                    "cast_opaque_ptr",
+                    "length_of_simple_gcarray_from_opaque",
+                    "identityhash",
+                    "runtime_type_info",
+                    "direct_ptradd",
+                    "cast_pointer",
+                    "render_immortal",
+                    "cast_primitive",
+                    "malloc",
+                    "free",
+                ][..],
+            ),
+            (
+                "rpython.rlib.objectmodel",
+                &["keepalive_until_here", "free_non_gc_object", "hlinvoke"][..],
+            ),
+            (
+                "rpython.rtyper.lltypesystem.llmemory",
+                &[
+                    "raw_malloc",
+                    "raw_malloc_usage",
+                    // `llmemory.py` `RawMemmoveEntry`.
+                    "raw_memmove",
+                    "cast_ptr_to_adr",
+                    "cast_int_to_adr",
+                ][..],
+            ),
+        ] {
+            for attr in attrs {
+                let host = HOST_ENV
+                    .import_module(module)
+                    .and_then(|m| m.module_get(attr))
+                    .unwrap_or_else(|| panic!("HOST_ENV missing {module}.{attr}"));
+                assert!(
+                    lookup_typer(&host).is_some(),
+                    "BUILTIN_TYPER missing entry for `{module}.{attr}`"
+                );
+            }
         }
-    }
-
-    #[test]
-    fn install_default_typers_registers_keepalive_until_here_from_objectmodel_module() {
-        // rbuiltin.py — `@typer_for(objectmodel.keepalive_until_here)`.
-        let host = HOST_ENV
-            .import_module("rpython.rlib.objectmodel")
-            .and_then(|m| m.module_get("keepalive_until_here"))
-            .expect("HOST_ENV missing objectmodel.keepalive_until_here");
-        assert!(
-            lookup_typer(&host).is_some(),
-            "BUILTIN_TYPER missing entry for `objectmodel.keepalive_until_here`"
-        );
     }
 
     #[test]
@@ -7416,79 +7438,34 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn install_default_typers_registers_identityhash_from_lltype_module() {
-        // rbuiltin.py — `@typer_for(lltype.identityhash)`.
-        let host = HOST_ENV
-            .import_module("rpython.rtyper.lltypesystem.lltype")
-            .and_then(|m| m.module_get("identityhash"))
-            .expect("HOST_ENV missing lltype.identityhash");
-        assert!(
-            lookup_typer(&host).is_some(),
-            "BUILTIN_TYPER missing entry for `lltype.identityhash`"
-        );
-    }
-
-    #[test]
-    fn install_default_typers_registers_runtime_type_info_from_lltype_module() {
-        // rbuiltin.py — `@typer_for(lltype.runtime_type_info)`.
-        let host = HOST_ENV
-            .import_module("rpython.rtyper.lltypesystem.lltype")
-            .and_then(|m| m.module_get("runtime_type_info"))
-            .expect("HOST_ENV missing lltype.runtime_type_info");
-        assert!(
-            lookup_typer(&host).is_some(),
-            "BUILTIN_TYPER missing entry for `lltype.runtime_type_info`"
-        );
-    }
-
-    #[test]
-    fn copy_nonoverlapping_typer_is_shared_by_core_and_std_ptr() {
-        let std_host = HOST_ENV
-            .import_module("std.ptr")
-            .and_then(|m| m.module_get("copy_nonoverlapping"))
-            .expect("HOST_ENV missing std.ptr.copy_nonoverlapping");
-        let core_host = HOST_ENV
-            .import_module("core.ptr")
-            .and_then(|m| m.module_get("copy_nonoverlapping"))
-            .expect("HOST_ENV missing core.ptr.copy_nonoverlapping");
-        assert_eq!(
-            std_host, core_host,
-            "core.ptr.copy_nonoverlapping must be the std.ptr HostObject"
-        );
-        assert_eq!(std_host.qualname(), "std.ptr.copy_nonoverlapping");
-        assert!(
-            lookup_typer(&std_host).is_some(),
-            "BUILTIN_TYPER missing std.ptr.copy_nonoverlapping"
-        );
-        assert!(
-            lookup_typer(&core_host).is_some(),
-            "the shared HostObject must carry the typer"
-        );
-    }
-
-    #[test]
-    fn copy_typer_is_shared_by_core_and_std_ptr() {
-        let std_host = HOST_ENV
-            .import_module("std.ptr")
-            .and_then(|m| m.module_get("copy"))
-            .expect("HOST_ENV missing std.ptr.copy");
-        let core_host = HOST_ENV
-            .import_module("core.ptr")
-            .and_then(|m| m.module_get("copy"))
-            .expect("HOST_ENV missing core.ptr.copy");
-        assert_eq!(
-            std_host, core_host,
-            "core.ptr.copy must be the std.ptr HostObject"
-        );
-        assert_eq!(std_host.qualname(), "std.ptr.copy");
-        assert!(
-            lookup_typer(&std_host).is_some(),
-            "BUILTIN_TYPER missing std.ptr.copy"
-        );
-        assert!(
-            lookup_typer(&core_host).is_some(),
-            "the shared HostObject must carry the typer"
-        );
+    fn ptr_copy_typer_is_shared_by_core_and_std_ptr() {
+        for attr in ["copy_nonoverlapping", "copy"] {
+            let std_host = HOST_ENV
+                .import_module("std.ptr")
+                .and_then(|m| m.module_get(attr))
+                .unwrap_or_else(|| panic!("HOST_ENV missing std.ptr.{attr}"));
+            let core_host = HOST_ENV
+                .import_module("core.ptr")
+                .and_then(|m| m.module_get(attr))
+                .unwrap_or_else(|| panic!("HOST_ENV missing core.ptr.{attr}"));
+            assert_eq!(
+                std_host, core_host,
+                "core.ptr.{attr} must be the std.ptr HostObject"
+            );
+            assert_eq!(
+                std_host.qualname(),
+                format!("std.ptr.{attr}"),
+                "std.ptr.{attr}"
+            );
+            assert!(
+                lookup_typer(&std_host).is_some(),
+                "BUILTIN_TYPER missing std.ptr.{attr}"
+            );
+            assert!(
+                lookup_typer(&core_host).is_some(),
+                "the shared HostObject must carry the typer ({attr})"
+            );
+        }
     }
 
     #[test]
@@ -8427,64 +8404,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn install_default_typers_registers_direct_ptradd_from_lltype_module() {
-        // rbuiltin.py — `@typer_for(lltype.direct_ptradd)`.
-        let host = HOST_ENV
-            .import_module("rpython.rtyper.lltypesystem.lltype")
-            .and_then(|m| m.module_get("direct_ptradd"))
-            .expect("HOST_ENV missing lltype.direct_ptradd");
-        assert!(
-            lookup_typer(&host).is_some(),
-            "BUILTIN_TYPER missing entry for `lltype.direct_ptradd`"
-        );
-    }
-
-    #[test]
-    fn install_default_typers_registers_direct_fieldptr_and_arrayitems_from_lltype_module() {
-        // rbuiltin.py / 455-461 — `@typer_for(lltype.direct_fieldptr)` /
-        // `@typer_for(lltype.direct_arrayitems)`.
-        for attr in ["direct_fieldptr", "direct_arrayitems"] {
-            let host = HOST_ENV
-                .import_module("rpython.rtyper.lltypesystem.lltype")
-                .and_then(|m| m.module_get(attr))
-                .unwrap_or_else(|| panic!("HOST_ENV missing lltype.{attr}"));
-            assert!(
-                lookup_typer(&host).is_some(),
-                "BUILTIN_TYPER missing entry for `lltype.{attr}`"
-            );
-        }
-    }
-
-    #[test]
-    fn install_default_typers_registers_cast_opaque_ptr_and_length_of_gcarray_from_lltype_module() {
-        // rbuiltin.py / 438-444 — `@typer_for(lltype.cast_opaque_ptr)` /
-        // `@typer_for(lltype.length_of_simple_gcarray_from_opaque)`.
-        for attr in ["cast_opaque_ptr", "length_of_simple_gcarray_from_opaque"] {
-            let host = HOST_ENV
-                .import_module("rpython.rtyper.lltypesystem.lltype")
-                .and_then(|m| m.module_get(attr))
-                .unwrap_or_else(|| panic!("HOST_ENV missing lltype.{attr}"));
-            assert!(
-                lookup_typer(&host).is_some(),
-                "BUILTIN_TYPER missing entry for `lltype.{attr}`"
-            );
-        }
-    }
-
-    #[test]
-    fn install_default_typers_registers_cast_pointer_from_lltype_module() {
-        // rbuiltin.py — `@typer_for(lltype.cast_pointer)`.
-        let host = HOST_ENV
-            .import_module("rpython.rtyper.lltypesystem.lltype")
-            .and_then(|m| m.module_get("cast_pointer"))
-            .expect("HOST_ENV missing lltype.cast_pointer");
-        assert!(
-            lookup_typer(&host).is_some(),
-            "BUILTIN_TYPER missing entry for `lltype.cast_pointer`"
-        );
-    }
-
-    #[test]
     fn install_default_typers_registers_hlstr_llstr_from_annlowlevel_module() {
         let module = HOST_ENV
             .import_module("rpython.rtyper.annlowlevel")
@@ -8523,45 +8442,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn install_default_typers_registers_render_immortal_from_lltype_module() {
-        // rbuiltin.py — `@typer_for(lltype.render_immortal)`.
-        let host = HOST_ENV
-            .import_module("rpython.rtyper.lltypesystem.lltype")
-            .and_then(|m| m.module_get("render_immortal"))
-            .expect("HOST_ENV missing lltype.render_immortal");
-        assert!(
-            lookup_typer(&host).is_some(),
-            "BUILTIN_TYPER missing entry for `lltype.render_immortal`"
-        );
-    }
-
-    #[test]
-    fn install_default_typers_registers_cast_primitive_from_lltype_module() {
-        // rbuiltin.py — `@typer_for(lltype.cast_primitive)`.
-        let host = HOST_ENV
-            .import_module("rpython.rtyper.lltypesystem.lltype")
-            .and_then(|m| m.module_get("cast_primitive"))
-            .expect("HOST_ENV missing lltype.cast_primitive");
-        assert!(
-            lookup_typer(&host).is_some(),
-            "BUILTIN_TYPER missing entry for `lltype.cast_primitive`"
-        );
-    }
-
-    #[test]
-    fn install_default_typers_registers_raw_malloc_from_llmemory_module() {
-        // rbuiltin.py — `@typer_for(llmemory.raw_malloc)`.
-        let host = HOST_ENV
-            .import_module("rpython.rtyper.lltypesystem.llmemory")
-            .and_then(|m| m.module_get("raw_malloc"))
-            .expect("HOST_ENV missing llmemory.raw_malloc");
-        assert!(
-            lookup_typer(&host).is_some(),
-            "BUILTIN_TYPER missing entry for `llmemory.raw_malloc`"
-        );
-    }
-
-    #[test]
     fn install_default_typers_registers_std_alloc_from_host_env() {
         for (module, attr) in [
             ("std.alloc", "alloc"),
@@ -8589,32 +8469,6 @@ pub(crate) mod tests {
         assert_eq!(
             std_zeroed, alloc_zeroed,
             "alloc::alloc::alloc_zeroed shares the std.alloc HostObject"
-        );
-    }
-
-    #[test]
-    fn install_default_typers_registers_raw_malloc_usage_from_llmemory_module() {
-        // rbuiltin.py — `@typer_for(llmemory.raw_malloc_usage)`.
-        let host = HOST_ENV
-            .import_module("rpython.rtyper.lltypesystem.llmemory")
-            .and_then(|m| m.module_get("raw_malloc_usage"))
-            .expect("HOST_ENV missing llmemory.raw_malloc_usage");
-        assert!(
-            lookup_typer(&host).is_some(),
-            "BUILTIN_TYPER missing entry for `llmemory.raw_malloc_usage`"
-        );
-    }
-
-    #[test]
-    fn install_default_typers_registers_raw_memmove_from_llmemory_module() {
-        // `llmemory.py` `RawMemmoveEntry`.
-        let host = HOST_ENV
-            .import_module("rpython.rtyper.lltypesystem.llmemory")
-            .and_then(|m| m.module_get("raw_memmove"))
-            .expect("HOST_ENV missing llmemory.raw_memmove");
-        assert!(
-            lookup_typer(&host).is_some(),
-            "BUILTIN_TYPER missing entry for `llmemory.raw_memmove`"
         );
     }
 
@@ -8664,19 +8518,6 @@ pub(crate) mod tests {
             llops.ops.iter().any(|op| op.opname == "raw_memmove"),
             "raw_memmove missing from {:?}",
             llops.ops.iter().map(|op| &op.opname).collect::<Vec<_>>()
-        );
-    }
-
-    #[test]
-    fn install_default_typers_registers_cast_ptr_to_adr_from_llmemory_module() {
-        // rbuiltin.py — `@typer_for(llmemory.cast_ptr_to_adr)`.
-        let host = HOST_ENV
-            .import_module("rpython.rtyper.lltypesystem.llmemory")
-            .and_then(|m| m.module_get("cast_ptr_to_adr"))
-            .expect("HOST_ENV missing llmemory.cast_ptr_to_adr");
-        assert!(
-            lookup_typer(&host).is_some(),
-            "BUILTIN_TYPER missing entry for `llmemory.cast_ptr_to_adr`"
         );
     }
 
@@ -8757,32 +8598,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn install_default_typers_registers_cast_int_to_adr_from_llmemory_module() {
-        // rbuiltin.py — `@typer_for(llmemory.cast_int_to_adr)`.
-        let host = HOST_ENV
-            .import_module("rpython.rtyper.lltypesystem.llmemory")
-            .and_then(|m| m.module_get("cast_int_to_adr"))
-            .expect("HOST_ENV missing llmemory.cast_int_to_adr");
-        assert!(
-            lookup_typer(&host).is_some(),
-            "BUILTIN_TYPER missing entry for `llmemory.cast_int_to_adr`"
-        );
-    }
-
-    #[test]
-    fn install_default_typers_registers_malloc_from_lltype_module() {
-        // rbuiltin.py — `@typer_for(lltype.malloc)`.
-        let host = HOST_ENV
-            .import_module("rpython.rtyper.lltypesystem.lltype")
-            .and_then(|m| m.module_get("malloc"))
-            .expect("HOST_ENV missing lltype.malloc");
-        assert!(
-            lookup_typer(&host).is_some(),
-            "BUILTIN_TYPER missing entry for `lltype.malloc`"
-        );
-    }
-
-    #[test]
     fn install_default_typers_registers_varsize_gc_header_allocs() {
         for leaf in [
             "alloc_varsize_with_gc_header",
@@ -8800,32 +8615,6 @@ pub(crate) mod tests {
                 "BUILTIN_TYPER missing entry for `majit_gc.header.{leaf}`"
             );
         }
-    }
-
-    #[test]
-    fn install_default_typers_registers_free_from_lltype_module() {
-        // rbuiltin.py — `@typer_for(lltype.free)`.
-        let host = HOST_ENV
-            .import_module("rpython.rtyper.lltypesystem.lltype")
-            .and_then(|m| m.module_get("free"))
-            .expect("HOST_ENV missing lltype.free");
-        assert!(
-            lookup_typer(&host).is_some(),
-            "BUILTIN_TYPER missing entry for `lltype.free`"
-        );
-    }
-
-    #[test]
-    fn install_default_typers_registers_free_non_gc_object_from_objectmodel_module() {
-        // rbuiltin.py — `@typer_for(objectmodel.free_non_gc_object)`.
-        let host = HOST_ENV
-            .import_module("rpython.rlib.objectmodel")
-            .and_then(|m| m.module_get("free_non_gc_object"))
-            .expect("HOST_ENV missing objectmodel.free_non_gc_object");
-        assert!(
-            lookup_typer(&host).is_some(),
-            "BUILTIN_TYPER missing entry for `objectmodel.free_non_gc_object`"
-        );
     }
 
     #[test]
@@ -11240,19 +11029,6 @@ pub(crate) mod tests {
                 .iter()
                 .map(|op| op.opname.as_str())
                 .collect::<Vec<_>>()
-        );
-    }
-
-    #[test]
-    fn install_default_typers_registers_hlinvoke_from_objectmodel_module() {
-        // rbuiltin.py — `@typer_for(objectmodel.hlinvoke)`.
-        let host = HOST_ENV
-            .import_module("rpython.rlib.objectmodel")
-            .and_then(|m| m.module_get("hlinvoke"))
-            .expect("HOST_ENV missing objectmodel.hlinvoke");
-        assert!(
-            lookup_typer(&host).is_some(),
-            "BUILTIN_TYPER missing entry for `objectmodel.hlinvoke`"
         );
     }
 

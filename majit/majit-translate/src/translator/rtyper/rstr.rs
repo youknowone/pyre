@@ -6487,52 +6487,53 @@ mod tests {
         }
     }
 
-    /// rstr.py — `AbstractStringRepr.rtype_method_startswith`
-    /// (String/String branch) lowers to a single `direct_call` against
-    /// the `ll_startswith` helper graph (Bool result).
+    /// rstr.py — `AbstractStringRepr.rtype_method_startswith` /
+    /// `rtype_method_endswith` (String/String branch) lowers to a single
+    /// `direct_call` against the `ll_startswith` / `ll_endswith` helper
+    /// graph (Bool result).
     #[test]
-    fn string_repr_rtype_method_startswith_emits_direct_call_to_ll_startswith() {
+    fn string_repr_rtype_method_startswith_or_endswith_emits_direct_call() {
         use crate::translator::rtyper::rtyper::LowLevelOpList;
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = std::rc::Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
-        let llops = std::rc::Rc::new(std::cell::RefCell::new(LowLevelOpList::new(
-            rtyper.clone(),
-            None,
-        )));
-        let hop = build_pair_compare_hop(
-            rtyper.clone(),
-            llops.clone(),
-            "startswith",
-            STRPTR.clone(),
-            string_repr() as Arc<dyn Repr>,
-            crate::annotator::model::SomeValue::String(crate::annotator::model::SomeString::new(
-                false, false,
-            )),
-        );
-        let result = string_repr()
-            .rtype_method("startswith", &hop)
-            .unwrap_or_else(|err| panic!("rtype_method startswith: {err:?}"));
-        assert!(matches!(result, Some(Hlvalue::Variable(_))));
-        let ops = llops.borrow();
-        assert_eq!(ops.ops.len(), 1);
-        assert_eq!(ops.ops[0].opname, "direct_call");
-        // rstr.py — `hop.exception_cannot_occur()` precedes the
-        // gendirectcall.
-        assert!(
-            ops._called_exception_is_here_or_cannot_occur,
-            "rtype_method_startswith must call hop.exception_cannot_occur()"
-        );
-        let Hlvalue::Constant(c) = &ops.ops[0].args[0] else {
-            panic!("expected Constant funcptr");
-        };
-        let dbg = format!("{:?}", c.value);
-        assert!(
-            dbg.contains("ll_startswith"),
-            "expected 'll_startswith' in {dbg}"
-        );
+
+        for (method, helper) in [("startswith", "ll_startswith"), ("endswith", "ll_endswith")] {
+            let ann = RPythonAnnotator::new(None, None, None, false);
+            let rtyper = std::rc::Rc::new(RPythonTyper::new(&ann));
+            rtyper.initialize_exceptiondata().unwrap_or_else(|err| {
+                panic!("{method}: initialize_exceptiondata in test setup: {err:?}")
+            });
+            let llops = std::rc::Rc::new(std::cell::RefCell::new(LowLevelOpList::new(
+                rtyper.clone(),
+                None,
+            )));
+            let hop = build_pair_compare_hop(
+                rtyper.clone(),
+                llops.clone(),
+                method,
+                STRPTR.clone(),
+                string_repr() as Arc<dyn Repr>,
+                crate::annotator::model::SomeValue::String(
+                    crate::annotator::model::SomeString::new(false, false),
+                ),
+            );
+            let result = string_repr()
+                .rtype_method(method, &hop)
+                .unwrap_or_else(|err| panic!("rtype_method {method}: {err:?}"));
+            assert!(matches!(result, Some(Hlvalue::Variable(_))), "{method}");
+            let ops = llops.borrow();
+            assert_eq!(ops.ops.len(), 1, "{method}");
+            assert_eq!(ops.ops[0].opname, "direct_call", "{method}");
+            // rstr.py — `hop.exception_cannot_occur()` precedes the
+            // gendirectcall.
+            assert!(
+                ops._called_exception_is_here_or_cannot_occur,
+                "rtype_method_{method} must call hop.exception_cannot_occur()"
+            );
+            let Hlvalue::Constant(c) = &ops.ops[0].args[0] else {
+                panic!("{method}: expected Constant funcptr");
+            };
+            let dbg = format!("{:?}", c.value);
+            assert!(dbg.contains(helper), "expected '{helper}' in {dbg}");
+        }
     }
 
     /// `class CharRepr(AbstractCharRepr, StringRepr)` inherits
@@ -7483,168 +7484,116 @@ mod tests {
         assert_eq!(llops.borrow().ops.len(), 2, "{text}");
     }
 
-    /// Mirror for `UnicodeRepr.rtype_method_startswith` — distinct
-    /// helper-cache identity (`ll_unicode_startswith`).
+    /// Mirror for `UnicodeRepr.rtype_method_startswith` /
+    /// `rtype_method_endswith` — distinct helper-cache identity
+    /// (`ll_unicode_startswith` / `ll_unicode_endswith`).
     #[test]
-    fn unicode_repr_rtype_method_startswith_emits_direct_call_to_ll_unicode_startswith() {
+    fn unicode_repr_rtype_method_startswith_or_endswith_emits_direct_call() {
         use crate::translator::rtyper::rtyper::LowLevelOpList;
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = std::rc::Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
-        let llops = std::rc::Rc::new(std::cell::RefCell::new(LowLevelOpList::new(
-            rtyper.clone(),
-            None,
-        )));
-        let hop = build_pair_compare_hop(
-            rtyper.clone(),
-            llops.clone(),
-            "startswith",
-            UNICODEPTR.clone(),
-            unicode_repr() as Arc<dyn Repr>,
-            crate::annotator::model::SomeValue::UnicodeString(
-                crate::annotator::model::SomeUnicodeString::new(false, false),
-            ),
-        );
-        let result = unicode_repr()
-            .rtype_method("startswith", &hop)
-            .unwrap_or_else(|err| panic!("rtype_method startswith: {err:?}"));
-        assert!(matches!(result, Some(Hlvalue::Variable(_))));
-        let ops = llops.borrow();
-        assert_eq!(ops.ops.len(), 1);
-        assert_eq!(ops.ops[0].opname, "direct_call");
-        let Hlvalue::Constant(c) = &ops.ops[0].args[0] else {
-            panic!("expected Constant funcptr");
-        };
-        let dbg = format!("{:?}", c.value);
-        assert!(
-            dbg.contains("ll_unicode_startswith"),
-            "expected 'll_unicode_startswith' in {dbg}"
-        );
+
+        for (method, helper) in [
+            ("startswith", "ll_unicode_startswith"),
+            ("endswith", "ll_unicode_endswith"),
+        ] {
+            let ann = RPythonAnnotator::new(None, None, None, false);
+            let rtyper = std::rc::Rc::new(RPythonTyper::new(&ann));
+            rtyper.initialize_exceptiondata().unwrap_or_else(|err| {
+                panic!("{method}: initialize_exceptiondata in test setup: {err:?}")
+            });
+            let llops = std::rc::Rc::new(std::cell::RefCell::new(LowLevelOpList::new(
+                rtyper.clone(),
+                None,
+            )));
+            let hop = build_pair_compare_hop(
+                rtyper.clone(),
+                llops.clone(),
+                method,
+                UNICODEPTR.clone(),
+                unicode_repr() as Arc<dyn Repr>,
+                crate::annotator::model::SomeValue::UnicodeString(
+                    crate::annotator::model::SomeUnicodeString::new(false, false),
+                ),
+            );
+            let result = unicode_repr()
+                .rtype_method(method, &hop)
+                .unwrap_or_else(|err| panic!("rtype_method {method}: {err:?}"));
+            assert!(matches!(result, Some(Hlvalue::Variable(_))), "{method}");
+            let ops = llops.borrow();
+            assert_eq!(ops.ops.len(), 1, "{method}");
+            assert_eq!(ops.ops[0].opname, "direct_call", "{method}");
+            let Hlvalue::Constant(c) = &ops.ops[0].args[0] else {
+                panic!("{method}: expected Constant funcptr");
+            };
+            let dbg = format!("{:?}", c.value);
+            assert!(dbg.contains(helper), "expected '{helper}' in {dbg}");
+        }
     }
 
-    /// Char-side branch of `rtype_method_startswith` (`ll_startswith_char`,
-    /// `rstr.py`) — when `args_r[1]` is a CharRepr, the
-    /// dispatcher gendirectcalls the single-char helper instead of
-    /// `ll_startswith`.
+    /// Char-side branch of `rtype_method_startswith` / `rtype_method_endswith`
+    /// (`ll_startswith_char` / `ll_endswith_char`, `rstr.py`) — when
+    /// `args_r[1]` is a CharRepr, the dispatcher gendirectcalls the
+    /// single-char helper instead of `ll_startswith` / `ll_endswith`.
     #[test]
-    fn string_repr_rtype_method_startswith_dispatches_to_ll_startswith_char_for_char_arg1() {
+    fn string_repr_rtype_method_startswith_or_endswith_dispatches_to_char_helper() {
         use crate::flowspace::model::Variable;
         use crate::translator::rtyper::rtyper::LowLevelOpList;
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = std::rc::Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
-        let llops = std::rc::Rc::new(std::cell::RefCell::new(LowLevelOpList::new(
-            rtyper.clone(),
-            None,
-        )));
-        let v_str = Variable::new();
-        v_str.set_concretetype(Some(STRPTR.clone()));
-        let v_ch = Variable::new();
-        v_ch.set_concretetype(Some(LowLevelType::Char));
-        let v_result = Variable::new();
-        v_result.set_concretetype(Some(LowLevelType::Bool));
-        let hop = HighLevelOp::new(
-            rtyper.clone(),
-            SpaceOperation::new(
-                "startswith".to_string(),
-                vec![Hlvalue::Variable(v_str), Hlvalue::Variable(v_ch)],
-                Hlvalue::Variable(v_result),
-            ),
-            Vec::new(),
-            llops.clone(),
-        );
-        hop.args_v.borrow_mut().extend(hop.spaceop.args.clone());
-        hop.args_s.borrow_mut().extend([
-            crate::annotator::model::SomeValue::String(crate::annotator::model::SomeString::new(
-                false, false,
-            )),
-            crate::annotator::model::SomeValue::Char(crate::annotator::model::SomeChar::new(false)),
-        ]);
-        hop.args_r.borrow_mut().extend([
-            Some(string_repr() as Arc<dyn Repr>),
-            Some(char_repr() as Arc<dyn Repr>),
-        ]);
 
-        let result = string_repr()
-            .rtype_method("startswith", &hop)
-            .unwrap_or_else(|err| panic!("rtype_method startswith char-side: {err:?}"));
-        assert!(matches!(result, Some(Hlvalue::Variable(_))));
-        let ops = llops.borrow();
-        assert_eq!(ops.ops.len(), 1);
-        assert_eq!(ops.ops[0].opname, "direct_call");
-        let Hlvalue::Constant(c) = &ops.ops[0].args[0] else {
-            panic!("expected Constant funcptr");
-        };
-        let dbg = format!("{:?}", c.value);
-        assert!(
-            dbg.contains("ll_startswith_char"),
-            "expected 'll_startswith_char' in {dbg}"
-        );
-    }
+        for (method, helper) in [
+            ("startswith", "ll_startswith_char"),
+            ("endswith", "ll_endswith_char"),
+        ] {
+            let ann = RPythonAnnotator::new(None, None, None, false);
+            let rtyper = std::rc::Rc::new(RPythonTyper::new(&ann));
+            rtyper.initialize_exceptiondata().unwrap_or_else(|err| {
+                panic!("{method}: initialize_exceptiondata in test setup: {err:?}")
+            });
+            let llops = std::rc::Rc::new(std::cell::RefCell::new(LowLevelOpList::new(
+                rtyper.clone(),
+                None,
+            )));
+            let v_str = Variable::new();
+            v_str.set_concretetype(Some(STRPTR.clone()));
+            let v_ch = Variable::new();
+            v_ch.set_concretetype(Some(LowLevelType::Char));
+            let v_result = Variable::new();
+            v_result.set_concretetype(Some(LowLevelType::Bool));
+            let hop = HighLevelOp::new(
+                rtyper.clone(),
+                SpaceOperation::new(
+                    method.to_string(),
+                    vec![Hlvalue::Variable(v_str), Hlvalue::Variable(v_ch)],
+                    Hlvalue::Variable(v_result),
+                ),
+                Vec::new(),
+                llops.clone(),
+            );
+            hop.args_v.borrow_mut().extend(hop.spaceop.args.clone());
+            hop.args_s.borrow_mut().extend([
+                crate::annotator::model::SomeValue::String(
+                    crate::annotator::model::SomeString::new(false, false),
+                ),
+                crate::annotator::model::SomeValue::Char(crate::annotator::model::SomeChar::new(
+                    false,
+                )),
+            ]);
+            hop.args_r.borrow_mut().extend([
+                Some(string_repr() as Arc<dyn Repr>),
+                Some(char_repr() as Arc<dyn Repr>),
+            ]);
 
-    /// Char-side branch of `rtype_method_endswith` (`ll_endswith_char`,
-    /// `rstr.py:151-153`) — analogous to the startswith char-side
-    /// branch, dispatcher routes through `ll_endswith_char`.
-    #[test]
-    fn string_repr_rtype_method_endswith_dispatches_to_ll_endswith_char_for_char_arg1() {
-        use crate::flowspace::model::Variable;
-        use crate::translator::rtyper::rtyper::LowLevelOpList;
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = std::rc::Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
-        let llops = std::rc::Rc::new(std::cell::RefCell::new(LowLevelOpList::new(
-            rtyper.clone(),
-            None,
-        )));
-        let v_str = Variable::new();
-        v_str.set_concretetype(Some(STRPTR.clone()));
-        let v_ch = Variable::new();
-        v_ch.set_concretetype(Some(LowLevelType::Char));
-        let v_result = Variable::new();
-        v_result.set_concretetype(Some(LowLevelType::Bool));
-        let hop = HighLevelOp::new(
-            rtyper.clone(),
-            SpaceOperation::new(
-                "endswith".to_string(),
-                vec![Hlvalue::Variable(v_str), Hlvalue::Variable(v_ch)],
-                Hlvalue::Variable(v_result),
-            ),
-            Vec::new(),
-            llops.clone(),
-        );
-        hop.args_v.borrow_mut().extend(hop.spaceop.args.clone());
-        hop.args_s.borrow_mut().extend([
-            crate::annotator::model::SomeValue::String(crate::annotator::model::SomeString::new(
-                false, false,
-            )),
-            crate::annotator::model::SomeValue::Char(crate::annotator::model::SomeChar::new(false)),
-        ]);
-        hop.args_r.borrow_mut().extend([
-            Some(string_repr() as Arc<dyn Repr>),
-            Some(char_repr() as Arc<dyn Repr>),
-        ]);
-
-        let result = string_repr()
-            .rtype_method("endswith", &hop)
-            .unwrap_or_else(|err| panic!("rtype_method endswith char-side: {err:?}"));
-        assert!(matches!(result, Some(Hlvalue::Variable(_))));
-        let ops = llops.borrow();
-        assert_eq!(ops.ops.len(), 1);
-        assert_eq!(ops.ops[0].opname, "direct_call");
-        let Hlvalue::Constant(c) = &ops.ops[0].args[0] else {
-            panic!("expected Constant funcptr");
-        };
-        let dbg = format!("{:?}", c.value);
-        assert!(
-            dbg.contains("ll_endswith_char"),
-            "expected 'll_endswith_char' in {dbg}"
-        );
+            let result = string_repr()
+                .rtype_method(method, &hop)
+                .unwrap_or_else(|err| panic!("rtype_method {method} char-side: {err:?}"));
+            assert!(matches!(result, Some(Hlvalue::Variable(_))), "{method}");
+            let ops = llops.borrow();
+            assert_eq!(ops.ops.len(), 1, "{method}");
+            assert_eq!(ops.ops[0].opname, "direct_call", "{method}");
+            let Hlvalue::Constant(c) = &ops.ops[0].args[0] else {
+                panic!("{method}: expected Constant funcptr");
+            };
+            let dbg = format!("{:?}", c.value);
+            assert!(dbg.contains(helper), "expected '{helper}' in {dbg}");
+        }
     }
 
     /// rstr.py:160-207 — char-needle `find` / `rfind` / `count`
@@ -7821,54 +7770,6 @@ mod tests {
         assert!(
             dbg.contains("ll_unicode_startswith_char"),
             "expected 'll_unicode_startswith_char' in {dbg}"
-        );
-    }
-
-    /// rstr.py — `AbstractStringRepr.rtype_method_endswith`
-    /// (String/String branch) lowers to a single `direct_call` against
-    /// the `ll_endswith` helper graph (Bool result).
-    #[test]
-    fn string_repr_rtype_method_endswith_emits_direct_call_to_ll_endswith() {
-        use crate::translator::rtyper::rtyper::LowLevelOpList;
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = std::rc::Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
-        let llops = std::rc::Rc::new(std::cell::RefCell::new(LowLevelOpList::new(
-            rtyper.clone(),
-            None,
-        )));
-        let hop = build_pair_compare_hop(
-            rtyper.clone(),
-            llops.clone(),
-            "endswith",
-            STRPTR.clone(),
-            string_repr() as Arc<dyn Repr>,
-            crate::annotator::model::SomeValue::String(crate::annotator::model::SomeString::new(
-                false, false,
-            )),
-        );
-        let result = string_repr()
-            .rtype_method("endswith", &hop)
-            .unwrap_or_else(|err| panic!("rtype_method endswith: {err:?}"));
-        assert!(matches!(result, Some(Hlvalue::Variable(_))));
-        let ops = llops.borrow();
-        assert_eq!(ops.ops.len(), 1);
-        assert_eq!(ops.ops[0].opname, "direct_call");
-        // rstr.py — `hop.exception_cannot_occur()` precedes the
-        // gendirectcall.
-        assert!(
-            ops._called_exception_is_here_or_cannot_occur,
-            "rtype_method_endswith must call hop.exception_cannot_occur()"
-        );
-        let Hlvalue::Constant(c) = &ops.ops[0].args[0] else {
-            panic!("expected Constant funcptr");
-        };
-        let dbg = format!("{:?}", c.value);
-        assert!(
-            dbg.contains("ll_endswith"),
-            "expected 'll_endswith' in {dbg}"
         );
     }
 
@@ -8725,47 +8626,6 @@ mod tests {
         assert!(
             dbg.contains("ll_unicode_stritem_nonneg"),
             "expected 'll_unicode_stritem_nonneg' in {dbg}"
-        );
-    }
-
-    /// Mirror for `UnicodeRepr.rtype_method_endswith` — distinct
-    /// helper-cache identity (`ll_unicode_endswith`).
-    #[test]
-    fn unicode_repr_rtype_method_endswith_emits_direct_call_to_ll_unicode_endswith() {
-        use crate::translator::rtyper::rtyper::LowLevelOpList;
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = std::rc::Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
-        let llops = std::rc::Rc::new(std::cell::RefCell::new(LowLevelOpList::new(
-            rtyper.clone(),
-            None,
-        )));
-        let hop = build_pair_compare_hop(
-            rtyper.clone(),
-            llops.clone(),
-            "endswith",
-            UNICODEPTR.clone(),
-            unicode_repr() as Arc<dyn Repr>,
-            crate::annotator::model::SomeValue::UnicodeString(
-                crate::annotator::model::SomeUnicodeString::new(false, false),
-            ),
-        );
-        let result = unicode_repr()
-            .rtype_method("endswith", &hop)
-            .unwrap_or_else(|err| panic!("rtype_method endswith: {err:?}"));
-        assert!(matches!(result, Some(Hlvalue::Variable(_))));
-        let ops = llops.borrow();
-        assert_eq!(ops.ops.len(), 1);
-        assert_eq!(ops.ops[0].opname, "direct_call");
-        let Hlvalue::Constant(c) = &ops.ops[0].args[0] else {
-            panic!("expected Constant funcptr");
-        };
-        let dbg = format!("{:?}", c.value);
-        assert!(
-            dbg.contains("ll_unicode_endswith"),
-            "expected 'll_unicode_endswith' in {dbg}"
         );
     }
 

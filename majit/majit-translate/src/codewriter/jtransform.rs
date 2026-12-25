@@ -39866,59 +39866,67 @@ mod tests {
     fn rewrite_op_jit_force_quasi_immutable_emits_live_and_llop() {
         use crate::flowspace::model::{ConstValue, Constant};
 
-        let mut graph = FunctionGraph::new("set_code");
-        let inst = graph.alloc_value_var();
-        inst.set_concretetype(Some(qi_ptr_struct("function::Function")));
-        graph.push_inputarg_var(graph.startblock, inst.clone());
-        let path = crate::parse::CallPath::for_impl_method(
-            "function::Function",
-            "jit_force_quasi_immutable",
-        );
-        graph.push_op_var(
-            graph.startblock,
-            OpKind::Call {
-                target: CallTarget::Method {
-                    name: "jit_force_quasi_immutable".to_string(),
-                    receiver_root: Some("Function".to_string()),
-                    resolved_path: Some(path.clone()),
-                    fun_decl_id: None,
-                    branch_payloads: None,
-                },
-                args: vec![
-                    LinkArg::from(inst.clone()),
-                    LinkArg::Const(Constant::new(ConstValue::byte_str("mutate_code"))),
-                ],
-                result_ty: ValueType::Void,
-            },
-            false,
-        );
-        graph.set_return(graph.startblock, None);
-
-        let result = transform_with_qi_llop(&graph, path);
-        let ops: Vec<&OpKind> = result
-            .graph
-            .block(graph.startblock)
-            .operations
-            .iter()
-            .map(|o| &o.kind)
-            .collect();
-        let live_idx = ops
-            .iter()
-            .position(|k| matches!(k, OpKind::Live { .. }))
-            .expect("Live marker present");
-        assert!(
-            matches!(
-                ops[live_idx + 1],
-                OpKind::JitForceQuasiImmutable { mutate_field, .. }
-                    if mutate_field.name == "mutate_code"
-                        && mutate_field.owner_root.as_deref() == Some("Function")
+        for (graph_name, type_path, receiver_root, mutate_field_name) in [
+            ("set_code", "function::Function", "Function", "mutate_code"),
+            (
+                "mutated",
+                "celldict::ModuleDictStrategy",
+                "ModuleDictStrategy",
+                "mutate_version",
             ),
-            "expected [Live, JitForceQuasiImmutable mutate_code/Function], got {ops:?}"
-        );
-        assert!(
-            !ops.iter().any(|o| matches!(o, OpKind::Call { .. })),
-            "call must be rewritten, got {ops:?}"
-        );
+        ] {
+            let mut graph = FunctionGraph::new(graph_name);
+            let inst = graph.alloc_value_var();
+            inst.set_concretetype(Some(qi_ptr_struct(type_path)));
+            graph.push_inputarg_var(graph.startblock, inst.clone());
+            let path =
+                crate::parse::CallPath::for_impl_method(type_path, "jit_force_quasi_immutable");
+            graph.push_op_var(
+                graph.startblock,
+                OpKind::Call {
+                    target: CallTarget::Method {
+                        name: "jit_force_quasi_immutable".to_string(),
+                        receiver_root: Some(receiver_root.to_string()),
+                        resolved_path: Some(path.clone()),
+                        fun_decl_id: None,
+                        branch_payloads: None,
+                    },
+                    args: vec![
+                        LinkArg::from(inst.clone()),
+                        LinkArg::Const(Constant::new(ConstValue::byte_str(mutate_field_name))),
+                    ],
+                    result_ty: ValueType::Void,
+                },
+                false,
+            );
+            graph.set_return(graph.startblock, None);
+
+            let result = transform_with_qi_llop(&graph, path);
+            let ops: Vec<&OpKind> = result
+                .graph
+                .block(graph.startblock)
+                .operations
+                .iter()
+                .map(|o| &o.kind)
+                .collect();
+            let live_idx = ops
+                .iter()
+                .position(|k| matches!(k, OpKind::Live { .. }))
+                .unwrap_or_else(|| panic!("{mutate_field_name}: Live marker present"));
+            assert!(
+                matches!(
+                    ops[live_idx + 1],
+                    OpKind::JitForceQuasiImmutable { mutate_field, .. }
+                        if mutate_field.name == mutate_field_name
+                            && mutate_field.owner_root.as_deref() == Some(receiver_root)
+                ),
+                "expected [Live, JitForceQuasiImmutable {mutate_field_name}/{receiver_root}], got {ops:?}"
+            );
+            assert!(
+                !ops.iter().any(|o| matches!(o, OpKind::Call { .. })),
+                "{mutate_field_name}: call must be rewritten, got {ops:?}"
+            );
+        }
     }
 
     /// `name = same_as("mutate_x")` reaches rewrite as the alias Variable.
@@ -39989,65 +39997,6 @@ mod tests {
                         && mutate_field.owner_root.as_deref() == Some("Function")
             ),
             "same_as(\"mutate_x\") fieldname must rewrite, got {ops:?}"
-        );
-    }
-
-    #[test]
-    fn rewrite_op_jit_force_quasi_immutable_emits_module_dict_mutate_version() {
-        use crate::flowspace::model::{ConstValue, Constant};
-
-        let mut graph = FunctionGraph::new("mutated");
-        let inst = graph.alloc_value_var();
-        inst.set_concretetype(Some(qi_ptr_struct("celldict::ModuleDictStrategy")));
-        graph.push_inputarg_var(graph.startblock, inst.clone());
-        let path = crate::parse::CallPath::for_impl_method(
-            "celldict::ModuleDictStrategy",
-            "jit_force_quasi_immutable",
-        );
-        graph.push_op_var(
-            graph.startblock,
-            OpKind::Call {
-                target: CallTarget::Method {
-                    name: "jit_force_quasi_immutable".to_string(),
-                    receiver_root: Some("ModuleDictStrategy".to_string()),
-                    resolved_path: Some(path.clone()),
-                    fun_decl_id: None,
-                    branch_payloads: None,
-                },
-                args: vec![
-                    LinkArg::from(inst.clone()),
-                    LinkArg::Const(Constant::new(ConstValue::byte_str("mutate_version"))),
-                ],
-                result_ty: ValueType::Void,
-            },
-            false,
-        );
-        graph.set_return(graph.startblock, None);
-
-        let result = transform_with_qi_llop(&graph, path);
-        let ops: Vec<&OpKind> = result
-            .graph
-            .block(graph.startblock)
-            .operations
-            .iter()
-            .map(|o| &o.kind)
-            .collect();
-        let live_idx = ops
-            .iter()
-            .position(|k| matches!(k, OpKind::Live { .. }))
-            .expect("Live marker present");
-        assert!(
-            matches!(
-                ops[live_idx + 1],
-                OpKind::JitForceQuasiImmutable { mutate_field, .. }
-                    if mutate_field.name == "mutate_version"
-                        && mutate_field.owner_root.as_deref() == Some("ModuleDictStrategy")
-            ),
-            "expected [Live, JitForceQuasiImmutable mutate_version/ModuleDictStrategy], got {ops:?}"
-        );
-        assert!(
-            !ops.iter().any(|o| matches!(o, OpKind::Call { .. })),
-            "call must be rewritten, got {ops:?}"
         );
     }
 
@@ -49147,67 +49096,41 @@ mod tests {
     /// (`rpython/rlib/jit.py`).
     #[test]
     fn we_are_jitted_specializes_to_symbolic() {
-        let mut graph = FunctionGraph::new("we_are_jitted_specialize");
-        let entry = graph.startblock;
-        let target = CallTarget::function_path(["majit_metainterp", "jit", "we_are_jitted"]);
-        let result_var = graph
-            .push_op_var(
-                entry,
-                OpKind::Call {
-                    target,
-                    args: crate::model::call_args(vec![]),
-                    result_ty: ValueType::Bool,
-                },
-                true,
-            )
-            .unwrap();
-        graph.set_return(entry, Some(result_var.clone()));
-        fold_we_are_jitted_calls(&mut graph);
-        let op = graph.blocks[0]
-            .operations
-            .iter()
-            .find(|op| op.result.as_ref() == Some(&result_var))
-            .expect("we_are_jitted op present");
-        match &op.kind {
-            OpKind::ConstSymbolic { tag, .. } => assert_eq!(
-                *tag,
-                crate::translator::backendopt::constfold::WE_ARE_JITTED_TAG_ID
-            ),
-            other => panic!("expected ConstSymbolic, got {other:?}"),
-        }
-    }
-
-    /// `look_inside_iff` emits `majit_rlib::jit::we_are_jitted`; the
-    /// fold must recognise that spelling too (`rlib/jit.py we_are_jitted`).
-    #[test]
-    fn we_are_jitted_rlib_path_specializes_to_symbolic() {
-        let mut graph = FunctionGraph::new("we_are_jitted_rlib_specialize");
-        let entry = graph.startblock;
-        let target = CallTarget::function_path(["majit_rlib", "jit", "we_are_jitted"]);
-        let result_var = graph
-            .push_op_var(
-                entry,
-                OpKind::Call {
-                    target,
-                    args: crate::model::call_args(vec![]),
-                    result_ty: ValueType::Bool,
-                },
-                true,
-            )
-            .unwrap();
-        graph.set_return(entry, Some(result_var.clone()));
-        fold_we_are_jitted_calls(&mut graph);
-        let op = graph.blocks[0]
-            .operations
-            .iter()
-            .find(|op| op.result.as_ref() == Some(&result_var))
-            .expect("we_are_jitted op present");
-        match &op.kind {
-            OpKind::ConstSymbolic { tag, .. } => assert_eq!(
-                *tag,
-                crate::translator::backendopt::constfold::WE_ARE_JITTED_TAG_ID
-            ),
-            other => panic!("expected ConstSymbolic, got {other:?}"),
+        for (graph_name, jit_crate) in [
+            ("we_are_jitted_specialize", "majit_metainterp"),
+            // `look_inside_iff` emits `majit_rlib::jit::we_are_jitted`; the
+            // fold must recognise that spelling too (`rlib/jit.py we_are_jitted`).
+            ("we_are_jitted_rlib_specialize", "majit_rlib"),
+        ] {
+            let mut graph = FunctionGraph::new(graph_name);
+            let entry = graph.startblock;
+            let target = CallTarget::function_path([jit_crate, "jit", "we_are_jitted"]);
+            let result_var = graph
+                .push_op_var(
+                    entry,
+                    OpKind::Call {
+                        target,
+                        args: crate::model::call_args(vec![]),
+                        result_ty: ValueType::Bool,
+                    },
+                    true,
+                )
+                .unwrap();
+            graph.set_return(entry, Some(result_var.clone()));
+            fold_we_are_jitted_calls(&mut graph);
+            let op = graph.blocks[0]
+                .operations
+                .iter()
+                .find(|op| op.result.as_ref() == Some(&result_var))
+                .unwrap_or_else(|| panic!("{jit_crate}: we_are_jitted op present"));
+            match &op.kind {
+                OpKind::ConstSymbolic { tag, .. } => assert_eq!(
+                    *tag,
+                    crate::translator::backendopt::constfold::WE_ARE_JITTED_TAG_ID,
+                    "{jit_crate}"
+                ),
+                other => panic!("{jit_crate}: expected ConstSymbolic, got {other:?}"),
+            }
         }
     }
 
@@ -54626,39 +54549,43 @@ mod tests {
     }
 
     /// A raw pointer is already kind `'int'` (`history.py getkind`).
-    /// `rewrite_op_cast_ptr_to_int` returns None and aliases the operand.
+    /// The rewrite returns None and aliases the operand.
     #[test]
-    fn lltype_cast_ptr_to_int_of_int_aliases() {
-        let config = GraphTransformConfig::default();
-        let mut transformer = Transformer::new(&config);
-        let mut graph = FunctionGraph::new("cast_raw_to_int");
-        let raw = graph.alloc_value_var_with_type(ConcreteType::Signed);
-        let result = graph.alloc_value_var_with_type(ConcreteType::Signed);
-        let target = CallTarget::function_path([
-            "rpython",
-            "rtyper",
-            "lltypesystem",
-            "lltype",
-            "cast_ptr_to_int",
-        ]);
-        let op = SpaceOperation {
-            result: Some(result),
-            kind: OpKind::Call {
-                target: target.clone(),
-                args: crate::model::call_args(vec![raw.clone()]),
-                result_ty: ValueType::Int,
-            },
-        };
-        match transformer.rewrite_op_direct_call(
-            &op,
-            &target,
-            std::slice::from_ref(&raw),
-            &ValueType::Int,
-            "cast_raw_to_int",
-            &mut graph,
-        ) {
-            RewriteResult::Identity(alias) => assert_eq!(alias, raw),
-            _ => panic!("expected Identity alias"),
+    fn cast_ptr_to_int_or_adr_of_int_aliases() {
+        for (fn_name, module, func) in [
+            // `rewrite_op_cast_ptr_to_int` returns None and aliases the operand.
+            ("cast_raw_to_int", "lltype", "cast_ptr_to_int"),
+            // Non-GC `cast_ptr_to_adr` returns None (identity). Address is `'int'`.
+            ("cast_ptr_to_adr_raw", "llmemory", "cast_ptr_to_adr"),
+        ] {
+            let config = GraphTransformConfig::default();
+            let mut transformer = Transformer::new(&config);
+            let mut graph = FunctionGraph::new(fn_name);
+            let raw = graph.alloc_value_var_with_type(ConcreteType::Signed);
+            let result = graph.alloc_value_var_with_type(ConcreteType::Signed);
+            let target =
+                CallTarget::function_path(["rpython", "rtyper", "lltypesystem", module, func]);
+            let op = SpaceOperation {
+                result: Some(result),
+                kind: OpKind::Call {
+                    target: target.clone(),
+                    args: crate::model::call_args(vec![raw.clone()]),
+                    result_ty: ValueType::Int,
+                },
+            };
+            match transformer.rewrite_op_direct_call(
+                &op,
+                &target,
+                std::slice::from_ref(&raw),
+                &ValueType::Int,
+                fn_name,
+                &mut graph,
+            ) {
+                RewriteResult::Identity(alias) => {
+                    assert_eq!(alias, raw, "{fn_name}");
+                }
+                _ => panic!("{fn_name}: expected Identity alias"),
+            }
         }
     }
 
@@ -54708,42 +54635,6 @@ mod tests {
                 ));
             }
             _ => panic!("expected Abort RawAddr"),
-        }
-    }
-
-    /// Non-GC `cast_ptr_to_adr` returns None (identity). Address is `'int'`.
-    #[test]
-    fn llmemory_cast_ptr_to_adr_of_int_aliases() {
-        let config = GraphTransformConfig::default();
-        let mut transformer = Transformer::new(&config);
-        let mut graph = FunctionGraph::new("cast_ptr_to_adr_raw");
-        let raw = graph.alloc_value_var_with_type(ConcreteType::Signed);
-        let result = graph.alloc_value_var_with_type(ConcreteType::Signed);
-        let target = CallTarget::function_path([
-            "rpython",
-            "rtyper",
-            "lltypesystem",
-            "llmemory",
-            "cast_ptr_to_adr",
-        ]);
-        let op = SpaceOperation {
-            result: Some(result),
-            kind: OpKind::Call {
-                target: target.clone(),
-                args: crate::model::call_args(vec![raw.clone()]),
-                result_ty: ValueType::Int,
-            },
-        };
-        match transformer.rewrite_op_direct_call(
-            &op,
-            &target,
-            std::slice::from_ref(&raw),
-            &ValueType::Int,
-            "cast_ptr_to_adr_raw",
-            &mut graph,
-        ) {
-            RewriteResult::Identity(alias) => assert_eq!(alias, raw),
-            _ => panic!("expected Identity alias"),
         }
     }
 
@@ -60291,44 +60182,68 @@ mod tests {
         }
     }
 
-    /// `rpython/jit/codewriter/jtransform.py:599-606` — when a
-    /// `hint(arg, promote=True, promote_string=True)` carries both
-    /// flags, the rewrite drops one based on whether the arg's
-    /// `concretetype` is `Ptr(STR)`.  Pyre's `value_kind` is too
-    /// coarse to make that distinction (every pointer maps to `'r'`),
-    /// so `PromoteOrString` defaults to the plain `<kind>_guard_value`
-    /// path — `ref_guard_value` is safe for every Ref, including
-    /// non-string pointers.  Users who need the value-equality
-    /// `str_guard_value` shape invoke `hint_promote_string(x)`
-    /// explicitly.
+    /// Promote-string hints on a Ref operand emit `r_guard_value`.
     #[test]
-    fn transform_graph_promote_or_string_picks_ref_guard_value_for_ref_arg() {
-        let mut graph = FunctionGraph::new("demo");
-        let v_var = graph.alloc_value_var();
-        graph.push_inputarg_var(graph.startblock, v_var.clone());
-        graph.push_op_var(
-            graph.startblock,
-            OpKind::Call {
-                target: CallTarget::function_path(["hint_promote_or_string"]),
-                args: crate::model::call_args(vec![v_var]),
-                result_ty: ValueType::Ref(None),
-            },
-            false,
-        );
-        graph.set_return(graph.startblock, None);
+    fn transform_graph_promote_hints_emit_ref_guard_value() {
+        for (hint, kind_msg) in [
+            // `jtransform.py` `rewrite_op_hint` — when a
+            // `hint(arg, promote=True, promote_string=True)` carries both
+            // flags, the rewrite drops one based on whether the arg's
+            // `concretetype` is `Ptr(STR)`.  Pyre's `value_kind` is too
+            // coarse to make that distinction (every pointer maps to `'r'`),
+            // so `PromoteOrString` defaults to the plain `<kind>_guard_value`
+            // path — `ref_guard_value` is safe for every Ref, including
+            // non-string pointers.  Users who need the value-equality
+            // `str_guard_value` shape invoke `hint_promote_string(x)`
+            // explicitly.
+            (
+                "hint_promote_or_string",
+                "Ref arg must default to ref_guard_value (no Ptr(STR) info)",
+            ),
+            // `promote_string` lowers a `W_UnicodeObject` ref through the shared
+            // `<kind>_guard_value` family: pyre has no `Ptr(rstr.STR)` to
+            // value-compare, so the ref operand collapses to `r_guard_value`
+            // (`jtransform.py` `rewrite_op_hint`, `promote_string`).
+            (
+                "hint_promote_string",
+                "string promote on a ref must emit r_guard_value",
+            ),
+            // `promote_unicode` shares the `PromoteString` lowering — the
+            // `rstr.UNICODE` value-equality guard has no `W_UnicodeObject`
+            // counterpart, so the ref operand emits `r_guard_value`
+            // (`jtransform.py` `rewrite_op_hint`, `promote_unicode`).
+            (
+                "hint_promote_unicode",
+                "unicode promote on a ref must emit r_guard_value",
+            ),
+        ] {
+            let mut graph = FunctionGraph::new("demo");
+            let v_var = graph.alloc_value_var();
+            graph.push_inputarg_var(graph.startblock, v_var.clone());
+            graph.push_op_var(
+                graph.startblock,
+                OpKind::Call {
+                    target: CallTarget::function_path([hint]),
+                    args: crate::model::call_args(vec![v_var]),
+                    result_ty: ValueType::Ref(None),
+                },
+                false,
+            );
+            graph.set_return(graph.startblock, None);
 
-        let result = transform_graph(&graph, &GraphTransformConfig::default());
-        let ops = &result.graph.block(graph.startblock).operations;
-        assert_eq!(ops.len(), 2);
-        assert!(matches!(ops[0].kind, OpKind::Live { .. }));
-        match &ops[1].kind {
-            OpKind::GuardValue { kind_char, .. } => {
-                assert_eq!(
-                    *kind_char, 'r',
-                    "Ref arg must default to ref_guard_value (no Ptr(STR) info)"
-                );
+            let result = transform_graph(&graph, &GraphTransformConfig::default());
+            let ops = &result.graph.block(graph.startblock).operations;
+            assert_eq!(ops.len(), 2, "{hint}");
+            assert!(
+                matches!(ops[0].kind, OpKind::Live { .. }),
+                "{hint}: expected Live"
+            );
+            match &ops[1].kind {
+                OpKind::GuardValue { kind_char, .. } => {
+                    assert_eq!(*kind_char, 'r', "{kind_msg}");
+                }
+                other => panic!("{hint}: expected GuardValue, got {other:?}"),
             }
-            other => panic!("expected GuardValue, got {other:?}"),
         }
     }
 
@@ -60362,76 +60277,6 @@ mod tests {
                 assert_eq!(
                     *kind_char, 'i',
                     "Int arg must route through the int_guard_value path"
-                );
-            }
-            other => panic!("expected GuardValue, got {other:?}"),
-        }
-    }
-
-    /// `promote_string` lowers a `W_UnicodeObject` ref through the shared
-    /// `<kind>_guard_value` family: pyre has no `Ptr(rstr.STR)` to
-    /// value-compare, so the ref operand collapses to `r_guard_value`
-    /// (`rpython/jit/codewriter/jtransform.py:615-631`).
-    #[test]
-    fn transform_graph_promote_string_emits_ref_guard_value() {
-        let mut graph = FunctionGraph::new("demo");
-        let v_var = graph.alloc_value_var();
-        graph.push_inputarg_var(graph.startblock, v_var.clone());
-        graph.push_op_var(
-            graph.startblock,
-            OpKind::Call {
-                target: CallTarget::function_path(["hint_promote_string"]),
-                args: crate::model::call_args(vec![v_var]),
-                result_ty: ValueType::Ref(None),
-            },
-            false,
-        );
-        graph.set_return(graph.startblock, None);
-
-        let result = transform_graph(&graph, &GraphTransformConfig::default());
-        let ops = &result.graph.block(graph.startblock).operations;
-        assert_eq!(ops.len(), 2);
-        assert!(matches!(ops[0].kind, OpKind::Live { .. }));
-        match &ops[1].kind {
-            OpKind::GuardValue { kind_char, .. } => {
-                assert_eq!(
-                    *kind_char, 'r',
-                    "string promote on a ref must emit r_guard_value"
-                );
-            }
-            other => panic!("expected GuardValue, got {other:?}"),
-        }
-    }
-
-    /// `promote_unicode` shares the `PromoteString` lowering — the
-    /// `rstr.UNICODE` value-equality guard has no `W_UnicodeObject`
-    /// counterpart, so the ref operand emits `r_guard_value`
-    /// (`rpython/jit/codewriter/jtransform.py:632-648`).
-    #[test]
-    fn transform_graph_promote_unicode_emits_ref_guard_value() {
-        let mut graph = FunctionGraph::new("demo");
-        let v_var = graph.alloc_value_var();
-        graph.push_inputarg_var(graph.startblock, v_var.clone());
-        graph.push_op_var(
-            graph.startblock,
-            OpKind::Call {
-                target: CallTarget::function_path(["hint_promote_unicode"]),
-                args: crate::model::call_args(vec![v_var]),
-                result_ty: ValueType::Ref(None),
-            },
-            false,
-        );
-        graph.set_return(graph.startblock, None);
-
-        let result = transform_graph(&graph, &GraphTransformConfig::default());
-        let ops = &result.graph.block(graph.startblock).operations;
-        assert_eq!(ops.len(), 2);
-        assert!(matches!(ops[0].kind, OpKind::Live { .. }));
-        match &ops[1].kind {
-            OpKind::GuardValue { kind_char, .. } => {
-                assert_eq!(
-                    *kind_char, 'r',
-                    "unicode promote on a ref must emit r_guard_value"
                 );
             }
             other => panic!("expected GuardValue, got {other:?}"),
@@ -62927,140 +62772,129 @@ mod tests {
         assert_eq!(ops[1].result, None);
     }
 
-    /// `list.int_capacity(l)` lowers to `getfield_gc_r(int_items.block) +
-    /// arraylen_gc(block)` — capacity is `len(l.items)` (rlist.py:251), an
+    /// `list.{int,float}_capacity(l)` lowers to `getfield_gc_r({int,float}_items.block)
+    /// + arraylen_gc(block)` — capacity is `len(l.items)` (`rlist.py` `_ll_list_resize_hint`), an
     /// ARRAY length on the backing block, not a struct field read. The
     /// `arraylen_gc` half is what keeps the block classified as an array, so
     /// the item cache can pair an append's store with a pop's read; a struct
     /// field read here made it a `StructPtrInfo` instead.
     #[test]
-    fn handle_list_call_int_capacity_lowers_to_block_arraylen() {
-        let config = GraphTransformConfig::default();
-        let mut graph = FunctionGraph::new("list_int_capacity");
-        let l = graph.alloc_value_var_with_type(ConcreteType::GcRef);
-        let result = graph.alloc_value_var_with_type(ConcreteType::Signed);
-        let op = SpaceOperation {
-            result: Some(result.clone()),
-            kind: OpKind::ConstInt(0),
-        };
-        let mut transformer = Transformer::new(&config);
-        let rewrite = transformer
-            ._handle_list_call(
-                "list.int_capacity",
-                &op,
-                std::slice::from_ref(&l),
-                &mut graph,
-                "list_int_capacity",
-            )
-            .expect("list.int_capacity must lower");
-        let RewriteResult::Replace(ops) = rewrite else {
-            panic!("expected Replace");
-        };
-        assert_eq!(ops.len(), 2);
-        let block = match &ops[0].kind {
-            OpKind::FieldRead {
-                base, field, ty, ..
-            } => {
-                assert_eq!(base, &l);
-                assert_eq!(field.name, "int_items.block");
-                assert!(matches!(ty, ValueType::Ref(_)));
-                ops[0].result.clone().expect("block read has a result")
+    fn handle_list_call_int_float_capacity_lowers_to_block_arraylen() {
+        for (oopspec, graph_name, field_name) in [
+            ("list.int_capacity", "list_int_capacity", "int_items.block"),
+            (
+                "list.float_capacity",
+                "list_float_capacity",
+                "float_items.block",
+            ),
+        ] {
+            let config = GraphTransformConfig::default();
+            let mut graph = FunctionGraph::new(graph_name);
+            let l = graph.alloc_value_var_with_type(ConcreteType::GcRef);
+            let result = graph.alloc_value_var_with_type(ConcreteType::Signed);
+            let op = SpaceOperation {
+                result: Some(result.clone()),
+                kind: OpKind::ConstInt(0),
+            };
+            let mut transformer = Transformer::new(&config);
+            let rewrite = transformer
+                ._handle_list_call(
+                    oopspec,
+                    &op,
+                    std::slice::from_ref(&l),
+                    &mut graph,
+                    graph_name,
+                )
+                .unwrap_or_else(|| panic!("{oopspec} must lower"));
+            let RewriteResult::Replace(ops) = rewrite else {
+                panic!("{oopspec}: expected Replace");
+            };
+            assert_eq!(ops.len(), 2, "{oopspec}");
+            let block = match &ops[0].kind {
+                OpKind::FieldRead {
+                    base, field, ty, ..
+                } => {
+                    assert_eq!(base, &l, "{oopspec}");
+                    assert_eq!(field.name, field_name, "{oopspec}");
+                    assert!(matches!(ty, ValueType::Ref(_)), "{oopspec}");
+                    ops[0]
+                        .result
+                        .clone()
+                        .unwrap_or_else(|| panic!("{oopspec}: block read has a result"))
+                }
+                other => panic!("{oopspec}: expected FieldRead, got {other:?}"),
+            };
+            match &ops[1].kind {
+                OpKind::ArrayLen { base, nolength, .. } => {
+                    assert_eq!(base, &block, "{oopspec}");
+                    assert!(!*nolength, "{oopspec}: the block carries its length header");
+                }
+                other => panic!("{oopspec}: expected ArrayLen, got {other:?}"),
             }
-            other => panic!("expected FieldRead, got {other:?}"),
-        };
-        match &ops[1].kind {
-            OpKind::ArrayLen { base, nolength, .. } => {
-                assert_eq!(base, &block);
-                assert!(!*nolength, "the block carries its length header");
-            }
-            other => panic!("expected ArrayLen, got {other:?}"),
+            assert_eq!(ops[1].result, Some(result), "{oopspec}");
         }
-        assert_eq!(ops[1].result, Some(result));
     }
 
-    /// `list.int_set_len(l, n)` lowers to a single `setfield_gc_i(l, n,
-    /// int_items.len)`.
+    /// `list.*_set_len(l, n)` lowers to a single `setfield_gc_i` of
+    /// `{int,bytes,ascii,float}_items.len`.
     #[test]
-    fn handle_list_call_int_set_len_lowers_to_len_field_write() {
-        let config = GraphTransformConfig::default();
-        let mut graph = FunctionGraph::new("list_int_set_len");
-        let l = graph.alloc_value_var_with_type(ConcreteType::GcRef);
-        let n = graph.alloc_value_var_with_type(ConcreteType::Signed);
-        let op = SpaceOperation {
-            result: None,
-            kind: OpKind::ConstInt(0),
-        };
-        let mut transformer = Transformer::new(&config);
-        let rewrite = transformer
-            ._handle_list_call(
-                "list.int_set_len",
-                &op,
-                &[l.clone(), n.clone()],
-                &mut graph,
-                "list_int_set_len",
-            )
-            .expect("list.int_set_len must lower");
-        let RewriteResult::Replace(ops) = rewrite else {
-            panic!("expected Replace");
-        };
-        assert_eq!(ops.len(), 1);
-        match &ops[0].kind {
-            OpKind::FieldWrite {
-                base,
-                field,
-                value,
-                ty,
-            } => {
-                assert_eq!(base, &l);
-                assert_eq!(field.name, "int_items.len");
-                assert_eq!(value.as_variable(), Some(&n));
-                assert!(matches!(ty, ValueType::Int));
-            }
-            other => panic!("expected FieldWrite, got {other:?}"),
-        }
-        assert_eq!(ops[0].result, None);
-    }
-
-    /// `list.bytes_set_len(l, n)` lowers to `setfield_gc_i(bytes_items.len)`.
-    #[test]
-    fn handle_list_call_bytes_set_len_lowers_to_len_field_write() {
-        let config = GraphTransformConfig::default();
-        let mut graph = FunctionGraph::new("list_bytes_set_len");
-        let l = graph.alloc_value_var_with_type(ConcreteType::GcRef);
-        let n = graph.alloc_value_var_with_type(ConcreteType::Signed);
-        let op = SpaceOperation {
-            result: None,
-            kind: OpKind::ConstInt(0),
-        };
-        let mut transformer = Transformer::new(&config);
-        let rewrite = transformer
-            ._handle_list_call(
+    fn handle_list_call_set_len_lowers_to_len_field_write() {
+        for (oopspec, graph_name, field_name) in [
+            ("list.int_set_len", "list_int_set_len", "int_items.len"),
+            (
                 "list.bytes_set_len",
-                &op,
-                &[l.clone(), n.clone()],
-                &mut graph,
                 "list_bytes_set_len",
-            )
-            .expect("list.bytes_set_len must lower");
-        let RewriteResult::Replace(ops) = rewrite else {
-            panic!("expected Replace");
-        };
-        assert_eq!(ops.len(), 1);
-        match &ops[0].kind {
-            OpKind::FieldWrite {
-                base,
-                field,
-                value,
-                ty,
-            } => {
-                assert_eq!(base, &l);
-                assert_eq!(field.name, "bytes_items.len");
-                assert_eq!(value.as_variable(), Some(&n));
-                assert!(matches!(ty, ValueType::Int));
+                "bytes_items.len",
+            ),
+            (
+                "list.ascii_set_len",
+                "list_ascii_set_len",
+                "ascii_items.len",
+            ),
+            (
+                "list.float_set_len",
+                "list_float_set_len",
+                "float_items.len",
+            ),
+        ] {
+            let config = GraphTransformConfig::default();
+            let mut graph = FunctionGraph::new(graph_name);
+            let l = graph.alloc_value_var_with_type(ConcreteType::GcRef);
+            let n = graph.alloc_value_var_with_type(ConcreteType::Signed);
+            let op = SpaceOperation {
+                result: None,
+                kind: OpKind::ConstInt(0),
+            };
+            let mut transformer = Transformer::new(&config);
+            let rewrite = transformer
+                ._handle_list_call(
+                    oopspec,
+                    &op,
+                    &[l.clone(), n.clone()],
+                    &mut graph,
+                    graph_name,
+                )
+                .unwrap_or_else(|| panic!("{oopspec} must lower"));
+            let RewriteResult::Replace(ops) = rewrite else {
+                panic!("{oopspec}: expected Replace");
+            };
+            assert_eq!(ops.len(), 1, "{oopspec}");
+            match &ops[0].kind {
+                OpKind::FieldWrite {
+                    base,
+                    field,
+                    value,
+                    ty,
+                } => {
+                    assert_eq!(base, &l, "{oopspec}");
+                    assert_eq!(field.name, field_name, "{oopspec}");
+                    assert_eq!(value.as_variable(), Some(&n), "{oopspec}");
+                    assert!(matches!(ty, ValueType::Int), "{oopspec}");
+                }
+                other => panic!("{oopspec}: expected FieldWrite, got {other:?}"),
             }
-            other => panic!("expected FieldWrite, got {other:?}"),
+            assert_eq!(ops[0].result, None, "{oopspec}");
         }
-        assert_eq!(ops[0].result, None);
     }
 
     /// `list.bytes_setitem(l, i, v)` lowers to `getfield_gc_r(bytes_items.block)`
@@ -63125,134 +62959,75 @@ mod tests {
         assert_eq!(ops[1].result, None);
     }
 
-    /// `list.ascii_set_len(l, n)` lowers to `setfield_gc_i(ascii_items.len)`.
+    /// `list.*_set_items(l, items)` lowers to `setfield_gc_r(l,
+    /// {bytes,ascii,int,float}_items.block)` (`rlist.py` `l.items = newitems`).
     #[test]
-    fn handle_list_call_ascii_set_len_lowers_to_len_field_write() {
-        let config = GraphTransformConfig::default();
-        let mut graph = FunctionGraph::new("list_ascii_set_len");
-        let l = graph.alloc_value_var_with_type(ConcreteType::GcRef);
-        let n = graph.alloc_value_var_with_type(ConcreteType::Signed);
-        let op = SpaceOperation {
-            result: None,
-            kind: OpKind::ConstInt(0),
-        };
-        let mut transformer = Transformer::new(&config);
-        let rewrite = transformer
-            ._handle_list_call(
-                "list.ascii_set_len",
-                &op,
-                &[l.clone(), n.clone()],
-                &mut graph,
-                "list_ascii_set_len",
-            )
-            .expect("list.ascii_set_len must lower");
-        let RewriteResult::Replace(ops) = rewrite else {
-            panic!("expected Replace");
-        };
-        assert_eq!(ops.len(), 1);
-        match &ops[0].kind {
-            OpKind::FieldWrite {
-                base,
-                field,
-                value,
-                ty,
-            } => {
-                assert_eq!(base, &l);
-                assert_eq!(field.name, "ascii_items.len");
-                assert_eq!(value.as_variable(), Some(&n));
-                assert!(matches!(ty, ValueType::Int));
-            }
-            other => panic!("expected FieldWrite, got {other:?}"),
-        }
-        assert_eq!(ops[0].result, None);
-    }
-
-    /// `list.bytes_set_items(l, items)` lowers to `setfield_gc_r(l,
-    /// bytes_items.block)` (`rlist.py` `l.items = newitems`).
-    #[test]
-    fn handle_list_call_bytes_set_items_lowers_to_block_field_write() {
-        let config = GraphTransformConfig::default();
-        let mut graph = FunctionGraph::new("list_bytes_set_items");
-        let l = graph.alloc_value_var_with_type(ConcreteType::GcRef);
-        let items = graph.alloc_value_var_with_type(ConcreteType::GcRef);
-        let op = SpaceOperation {
-            result: None,
-            kind: OpKind::ConstInt(0),
-        };
-        let mut transformer = Transformer::new(&config);
-        let rewrite = transformer
-            ._handle_list_call(
+    fn handle_list_call_set_items_lowers_to_block_field_write() {
+        for (oopspec, graph_name, field_name) in [
+            (
                 "list.bytes_set_items",
-                &op,
-                &[l.clone(), items.clone()],
-                &mut graph,
                 "list_bytes_set_items",
-            )
-            .expect("list.bytes_set_items must lower");
-        let RewriteResult::Replace(ops) = rewrite else {
-            panic!("expected Replace");
-        };
-        assert_eq!(ops.len(), 1);
-        match &ops[0].kind {
-            OpKind::FieldWrite {
-                base,
-                field,
-                value,
-                ty,
-            } => {
-                assert_eq!(base, &l);
-                assert_eq!(field.name, "bytes_items.block");
-                assert_eq!(field.owner_root.as_deref(), Some("W_ListObject"));
-                assert_eq!(value.as_variable(), Some(&items));
-                assert!(matches!(ty, ValueType::Ref(_)));
-            }
-            other => panic!("expected FieldWrite, got {other:?}"),
-        }
-        assert_eq!(ops[0].result, None);
-    }
-
-    /// `list.ascii_set_items(l, items)` lowers to `setfield_gc_r(l,
-    /// ascii_items.block)` (`rlist.py` `l.items = newitems`).
-    #[test]
-    fn handle_list_call_ascii_set_items_lowers_to_block_field_write() {
-        let config = GraphTransformConfig::default();
-        let mut graph = FunctionGraph::new("list_ascii_set_items");
-        let l = graph.alloc_value_var_with_type(ConcreteType::GcRef);
-        let items = graph.alloc_value_var_with_type(ConcreteType::GcRef);
-        let op = SpaceOperation {
-            result: None,
-            kind: OpKind::ConstInt(0),
-        };
-        let mut transformer = Transformer::new(&config);
-        let rewrite = transformer
-            ._handle_list_call(
+                "bytes_items.block",
+            ),
+            (
                 "list.ascii_set_items",
-                &op,
-                &[l.clone(), items.clone()],
-                &mut graph,
                 "list_ascii_set_items",
-            )
-            .expect("list.ascii_set_items must lower");
-        let RewriteResult::Replace(ops) = rewrite else {
-            panic!("expected Replace");
-        };
-        assert_eq!(ops.len(), 1);
-        match &ops[0].kind {
-            OpKind::FieldWrite {
-                base,
-                field,
-                value,
-                ty,
-            } => {
-                assert_eq!(base, &l);
-                assert_eq!(field.name, "ascii_items.block");
-                assert_eq!(field.owner_root.as_deref(), Some("W_ListObject"));
-                assert_eq!(value.as_variable(), Some(&items));
-                assert!(matches!(ty, ValueType::Ref(_)));
+                "ascii_items.block",
+            ),
+            (
+                "list.int_set_items",
+                "list_int_set_items",
+                "int_items.block",
+            ),
+            (
+                "list.float_set_items",
+                "list_float_set_items",
+                "float_items.block",
+            ),
+        ] {
+            let config = GraphTransformConfig::default();
+            let mut graph = FunctionGraph::new(graph_name);
+            let l = graph.alloc_value_var_with_type(ConcreteType::GcRef);
+            let items = graph.alloc_value_var_with_type(ConcreteType::GcRef);
+            let op = SpaceOperation {
+                result: None,
+                kind: OpKind::ConstInt(0),
+            };
+            let mut transformer = Transformer::new(&config);
+            let rewrite = transformer
+                ._handle_list_call(
+                    oopspec,
+                    &op,
+                    &[l.clone(), items.clone()],
+                    &mut graph,
+                    graph_name,
+                )
+                .unwrap_or_else(|| panic!("{oopspec} must lower"));
+            let RewriteResult::Replace(ops) = rewrite else {
+                panic!("{oopspec}: expected Replace");
+            };
+            assert_eq!(ops.len(), 1, "{oopspec}");
+            match &ops[0].kind {
+                OpKind::FieldWrite {
+                    base,
+                    field,
+                    value,
+                    ty,
+                } => {
+                    assert_eq!(base, &l, "{oopspec}");
+                    assert_eq!(field.name, field_name, "{oopspec}");
+                    assert_eq!(
+                        field.owner_root.as_deref(),
+                        Some("W_ListObject"),
+                        "{oopspec}"
+                    );
+                    assert_eq!(value.as_variable(), Some(&items), "{oopspec}");
+                    assert!(matches!(ty, ValueType::Ref(_)), "{oopspec}");
+                }
+                other => panic!("{oopspec}: expected FieldWrite, got {other:?}"),
             }
-            other => panic!("expected FieldWrite, got {other:?}"),
+            assert_eq!(ops[0].result, None, "{oopspec}");
         }
-        assert_eq!(ops[0].result, None);
     }
 
     /// `list.ascii_setitem(l, i, v)` lowers to `getfield_gc_r(ascii_items.block)`
@@ -63317,164 +63092,80 @@ mod tests {
         assert_eq!(ops[1].result, None);
     }
 
-    /// `list.ascii_capacity(l)` lowers to `getfield_gc_r(ascii_items.block)`
-    /// plus `arraylen_gc` on that erased `STR` block.
+    /// `list.{ascii,bytes}_capacity(l)` lowers to
+    /// `getfield_gc_r({ascii,bytes}_items.block)` plus `arraylen_gc` on
+    /// that erased block.
     #[test]
-    fn handle_list_call_ascii_capacity_lowers_to_block_arraylen() {
-        let config = GraphTransformConfig::default();
-        let mut graph = FunctionGraph::new("list_ascii_capacity");
-        let l = graph.alloc_value_var_with_type(ConcreteType::GcRef);
-        let result = graph.alloc_value_var_with_type(ConcreteType::Signed);
-        let op = SpaceOperation {
-            result: Some(result.clone()),
-            kind: OpKind::ConstInt(0),
-        };
-        let mut transformer = Transformer::new(&config);
-        let rewrite = transformer
-            ._handle_list_call(
+    fn handle_list_call_ascii_bytes_capacity_lowers_to_block_arraylen() {
+        for (oopspec, graph_name, field_name) in [
+            (
                 "list.ascii_capacity",
-                &op,
-                std::slice::from_ref(&l),
-                &mut graph,
                 "list_ascii_capacity",
-            )
-            .expect("list.ascii_capacity must lower");
-        let RewriteResult::Replace(ops) = rewrite else {
-            panic!("expected Replace");
-        };
-        assert_eq!(ops.len(), 2);
-        let block = match &ops[0].kind {
-            OpKind::FieldRead {
-                base, field, ty, ..
-            } => {
-                assert_eq!(base, &l);
-                assert_eq!(field.name, "ascii_items.block");
-                assert!(matches!(ty, ValueType::Ref(_)));
-                ops[0].result.clone().expect("block read has a result")
-            }
-            other => panic!("expected FieldRead, got {other:?}"),
-        };
-        match &ops[1].kind {
-            OpKind::ArrayLen {
-                base,
-                array_type_id,
-                array: _,
-                nolength,
-                gckind,
-            } => {
-                assert_eq!(base, &block);
-                assert_eq!(
-                    array_type_id.as_deref(),
-                    Some(crate::front::mir::OBJECT_REF_GCARRAY_TYPE_ID)
-                );
-                assert!(!*nolength, "the block carries its length header");
-                assert!(gckind.is_gc());
-            }
-            other => panic!("expected ArrayLen, got {other:?}"),
-        }
-        assert_eq!(ops[1].result, Some(result));
-    }
-
-    /// `list.bytes_capacity(l)` lowers to `getfield_gc_r(bytes_items.block)`
-    /// plus `arraylen_gc` on that erased bytes block.
-    #[test]
-    fn handle_list_call_bytes_capacity_lowers_to_block_arraylen() {
-        let config = GraphTransformConfig::default();
-        let mut graph = FunctionGraph::new("list_bytes_capacity");
-        let l = graph.alloc_value_var_with_type(ConcreteType::GcRef);
-        let result = graph.alloc_value_var_with_type(ConcreteType::Signed);
-        let op = SpaceOperation {
-            result: Some(result.clone()),
-            kind: OpKind::ConstInt(0),
-        };
-        let mut transformer = Transformer::new(&config);
-        let rewrite = transformer
-            ._handle_list_call(
+                "ascii_items.block",
+            ),
+            (
                 "list.bytes_capacity",
-                &op,
-                std::slice::from_ref(&l),
-                &mut graph,
                 "list_bytes_capacity",
-            )
-            .expect("list.bytes_capacity must lower");
-        let RewriteResult::Replace(ops) = rewrite else {
-            panic!("expected Replace");
-        };
-        assert_eq!(ops.len(), 2);
-        let block = match &ops[0].kind {
-            OpKind::FieldRead {
-                base, field, ty, ..
-            } => {
-                assert_eq!(base, &l);
-                assert_eq!(field.name, "bytes_items.block");
-                assert!(matches!(ty, ValueType::Ref(_)));
-                ops[0].result.clone().expect("block read has a result")
+                "bytes_items.block",
+            ),
+        ] {
+            let config = GraphTransformConfig::default();
+            let mut graph = FunctionGraph::new(graph_name);
+            let l = graph.alloc_value_var_with_type(ConcreteType::GcRef);
+            let result = graph.alloc_value_var_with_type(ConcreteType::Signed);
+            let op = SpaceOperation {
+                result: Some(result.clone()),
+                kind: OpKind::ConstInt(0),
+            };
+            let mut transformer = Transformer::new(&config);
+            let rewrite = transformer
+                ._handle_list_call(
+                    oopspec,
+                    &op,
+                    std::slice::from_ref(&l),
+                    &mut graph,
+                    graph_name,
+                )
+                .unwrap_or_else(|| panic!("{oopspec} must lower"));
+            let RewriteResult::Replace(ops) = rewrite else {
+                panic!("{oopspec}: expected Replace");
+            };
+            assert_eq!(ops.len(), 2, "{oopspec}");
+            let block = match &ops[0].kind {
+                OpKind::FieldRead {
+                    base, field, ty, ..
+                } => {
+                    assert_eq!(base, &l, "{oopspec}");
+                    assert_eq!(field.name, field_name, "{oopspec}");
+                    assert!(matches!(ty, ValueType::Ref(_)), "{oopspec}");
+                    ops[0]
+                        .result
+                        .clone()
+                        .unwrap_or_else(|| panic!("{oopspec}: block read has a result"))
+                }
+                other => panic!("{oopspec}: expected FieldRead, got {other:?}"),
+            };
+            match &ops[1].kind {
+                OpKind::ArrayLen {
+                    base,
+                    array_type_id,
+                    array: _,
+                    nolength,
+                    gckind,
+                } => {
+                    assert_eq!(base, &block, "{oopspec}");
+                    assert_eq!(
+                        array_type_id.as_deref(),
+                        Some(crate::front::mir::OBJECT_REF_GCARRAY_TYPE_ID),
+                        "{oopspec}"
+                    );
+                    assert!(!*nolength, "{oopspec}: the block carries its length header");
+                    assert!(gckind.is_gc(), "{oopspec}");
+                }
+                other => panic!("{oopspec}: expected ArrayLen, got {other:?}"),
             }
-            other => panic!("expected FieldRead, got {other:?}"),
-        };
-        match &ops[1].kind {
-            OpKind::ArrayLen {
-                base,
-                array_type_id,
-                array: _,
-                nolength,
-                gckind,
-            } => {
-                assert_eq!(base, &block);
-                assert_eq!(
-                    array_type_id.as_deref(),
-                    Some(crate::front::mir::OBJECT_REF_GCARRAY_TYPE_ID)
-                );
-                assert!(!*nolength, "the block carries its length header");
-                assert!(gckind.is_gc());
-            }
-            other => panic!("expected ArrayLen, got {other:?}"),
+            assert_eq!(ops[1].result, Some(result), "{oopspec}");
         }
-        assert_eq!(ops[1].result, Some(result));
-    }
-
-    /// `list.int_set_items(l, items)` lowers to `setfield_gc_r(l,
-    /// int_items.block)` (`rlist.py` `l.items = newitems`).
-    #[test]
-    fn handle_list_call_int_set_items_lowers_to_block_field_write() {
-        let config = GraphTransformConfig::default();
-        let mut graph = FunctionGraph::new("list_int_set_items");
-        let l = graph.alloc_value_var_with_type(ConcreteType::GcRef);
-        let items = graph.alloc_value_var_with_type(ConcreteType::GcRef);
-        let op = SpaceOperation {
-            result: None,
-            kind: OpKind::ConstInt(0),
-        };
-        let mut transformer = Transformer::new(&config);
-        let rewrite = transformer
-            ._handle_list_call(
-                "list.int_set_items",
-                &op,
-                &[l.clone(), items.clone()],
-                &mut graph,
-                "list_int_set_items",
-            )
-            .expect("list.int_set_items must lower");
-        let RewriteResult::Replace(ops) = rewrite else {
-            panic!("expected Replace");
-        };
-        assert_eq!(ops.len(), 1);
-        match &ops[0].kind {
-            OpKind::FieldWrite {
-                base,
-                field,
-                value,
-                ty,
-            } => {
-                assert_eq!(base, &l);
-                assert_eq!(field.name, "int_items.block");
-                assert_eq!(field.owner_root.as_deref(), Some("W_ListObject"));
-                assert_eq!(value.as_variable(), Some(&items));
-                assert!(matches!(ty, ValueType::Ref(_)));
-            }
-            other => panic!("expected FieldWrite, got {other:?}"),
-        }
-        assert_eq!(ops[0].result, None);
     }
 
     /// `list.{bytes,ascii}_set_items(l, items)` lower to
@@ -63625,55 +63316,6 @@ mod tests {
         assert_eq!(ops[1].result, None);
     }
 
-    /// `list.float_capacity(l)` lowers to `getfield_gc_r(float_items.block) +
-    /// arraylen_gc(block)` — capacity is `len(l.items)` (rlist.py:251), an
-    /// ARRAY length on the backing block, not a struct field read (mirrors
-    /// `int_capacity`).
-    #[test]
-    fn handle_list_call_float_capacity_lowers_to_block_arraylen() {
-        let config = GraphTransformConfig::default();
-        let mut graph = FunctionGraph::new("list_float_capacity");
-        let l = graph.alloc_value_var_with_type(ConcreteType::GcRef);
-        let result = graph.alloc_value_var_with_type(ConcreteType::Signed);
-        let op = SpaceOperation {
-            result: Some(result.clone()),
-            kind: OpKind::ConstInt(0),
-        };
-        let mut transformer = Transformer::new(&config);
-        let rewrite = transformer
-            ._handle_list_call(
-                "list.float_capacity",
-                &op,
-                std::slice::from_ref(&l),
-                &mut graph,
-                "list_float_capacity",
-            )
-            .expect("list.float_capacity must lower");
-        let RewriteResult::Replace(ops) = rewrite else {
-            panic!("expected Replace");
-        };
-        assert_eq!(ops.len(), 2);
-        let block = match &ops[0].kind {
-            OpKind::FieldRead {
-                base, field, ty, ..
-            } => {
-                assert_eq!(base, &l);
-                assert_eq!(field.name, "float_items.block");
-                assert!(matches!(ty, ValueType::Ref(_)));
-                ops[0].result.clone().expect("block read has a result")
-            }
-            other => panic!("expected FieldRead, got {other:?}"),
-        };
-        match &ops[1].kind {
-            OpKind::ArrayLen { base, nolength, .. } => {
-                assert_eq!(base, &block);
-                assert!(!*nolength, "the block carries its length header");
-            }
-            other => panic!("expected ArrayLen, got {other:?}"),
-        }
-        assert_eq!(ops[1].result, Some(result));
-    }
-
     /// `list.obj_capacity(l)` names the ItemsBlock ARRAY identity so
     /// `arraylen_gc` carries a resolvable GC tid (`rlist.py len(l.items)`).
     #[test]
@@ -63716,93 +63358,6 @@ mod tests {
             other => panic!("expected ArrayLen, got {other:?}"),
         }
         assert_eq!(ops[1].result, Some(result));
-    }
-
-    /// `list.float_set_len(l, n)` lowers to a single `setfield_gc_i(l, n,
-    /// float_items.len)` (mirrors `int_set_len`).
-    #[test]
-    fn handle_list_call_float_set_len_lowers_to_len_field_write() {
-        let config = GraphTransformConfig::default();
-        let mut graph = FunctionGraph::new("list_float_set_len");
-        let l = graph.alloc_value_var_with_type(ConcreteType::GcRef);
-        let n = graph.alloc_value_var_with_type(ConcreteType::Signed);
-        let op = SpaceOperation {
-            result: None,
-            kind: OpKind::ConstInt(0),
-        };
-        let mut transformer = Transformer::new(&config);
-        let rewrite = transformer
-            ._handle_list_call(
-                "list.float_set_len",
-                &op,
-                &[l.clone(), n.clone()],
-                &mut graph,
-                "list_float_set_len",
-            )
-            .expect("list.float_set_len must lower");
-        let RewriteResult::Replace(ops) = rewrite else {
-            panic!("expected Replace");
-        };
-        assert_eq!(ops.len(), 1);
-        match &ops[0].kind {
-            OpKind::FieldWrite {
-                base,
-                field,
-                value,
-                ty,
-            } => {
-                assert_eq!(base, &l);
-                assert_eq!(field.name, "float_items.len");
-                assert_eq!(value.as_variable(), Some(&n));
-                assert!(matches!(ty, ValueType::Int));
-            }
-            other => panic!("expected FieldWrite, got {other:?}"),
-        }
-        assert_eq!(ops[0].result, None);
-    }
-
-    /// `list.float_set_items(l, items)` lowers to `setfield_gc_r(l,
-    /// float_items.block)` (`rlist.py` `l.items = newitems`).
-    #[test]
-    fn handle_list_call_float_set_items_lowers_to_block_field_write() {
-        let config = GraphTransformConfig::default();
-        let mut graph = FunctionGraph::new("list_float_set_items");
-        let l = graph.alloc_value_var_with_type(ConcreteType::GcRef);
-        let items = graph.alloc_value_var_with_type(ConcreteType::GcRef);
-        let op = SpaceOperation {
-            result: None,
-            kind: OpKind::ConstInt(0),
-        };
-        let mut transformer = Transformer::new(&config);
-        let rewrite = transformer
-            ._handle_list_call(
-                "list.float_set_items",
-                &op,
-                &[l.clone(), items.clone()],
-                &mut graph,
-                "list_float_set_items",
-            )
-            .expect("list.float_set_items must lower");
-        let RewriteResult::Replace(ops) = rewrite else {
-            panic!("expected Replace");
-        };
-        assert_eq!(ops.len(), 1);
-        match &ops[0].kind {
-            OpKind::FieldWrite {
-                base,
-                field,
-                value,
-                ty,
-            } => {
-                assert_eq!(base, &l);
-                assert_eq!(field.name, "float_items.block");
-                assert_eq!(field.owner_root.as_deref(), Some("W_ListObject"));
-                assert_eq!(value.as_variable(), Some(&items));
-                assert!(matches!(ty, ValueType::Ref(_)));
-            }
-            other => panic!("expected FieldWrite, got {other:?}"),
-        }
-        assert_eq!(ops[0].result, None);
     }
 
     /// `do_fixed_list_len` (`jtransform.py`): `list.len` on `Ptr(GcArray)`

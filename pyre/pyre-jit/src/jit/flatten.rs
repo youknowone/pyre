@@ -13137,72 +13137,82 @@ mod tests {
     }
 
     #[test]
-    fn lower_build_map_from_array_emits_build_map_fn_residual() {
+    fn lower_build_from_array_emits_fn_residual() {
         let _test_gil = crate::TestGilGuard::acquire();
-        // `build_map_from_array(array)` →
-        // `residual_call_r_r(ConstInt(build_map_from_array_fn_idx),
-        // ListR([array]), Descr) → reg`, the BuildTuple-style array
-        // consumer (MayForce — dict key hashing runs user code).
-        let array_var = Variable::new(VariableId(8), Kind::Ref);
-        let result_var = Variable::new(VariableId(9), Kind::Ref);
-        let (ctx, _, _) = load_attr_lowering_fixture();
-        let op = super::super::flow::SpaceOperation::new(
-            "build_map_from_array",
-            vec![array_var.into()],
-            Some(result_var.into()),
-            0,
-        );
-        let mut get_register = |var: Variable| match var.id {
-            VariableId(8) => Register {
-                kind: Kind::Ref,
-                index: 101,
-            },
-            VariableId(9) => Register {
-                kind: Kind::Ref,
-                index: 102,
-            },
-            _ => panic!("unexpected var id {:?}", var.id),
-        };
-        let mut lower_constant = super::flatten_constant_operand_for_test;
-        let insn = super::lower_tuple_build_hlop_to_insn(
-            &op,
-            &ctx,
-            &mut get_register,
-            &mut lower_constant,
-        )
-        .expect("build_map_from_array lowering must succeed");
-        match insn {
-            Insn::Op {
-                opname,
-                args,
-                result,
-            } => {
-                assert_eq!(opname, "residual_call_r_r");
-                assert!(
-                    matches!(args[0], Operand::ConstInt(96)),
-                    "build_map_from_array_fn pool index, got {:?}",
-                    args[0]
-                );
-                match &args[1] {
-                    Operand::ListOfKind(list) => {
-                        assert_eq!(list.kind, Kind::Ref);
-                        assert!(
-                            matches!(&list.content[..], [Operand::Register(r)] if r.index == 101),
-                            "ListR = [array], got {:?}",
-                            list.content
-                        );
-                    }
-                    other => panic!("expected ListR, got {other:?}"),
-                }
-                assert_eq!(
+        // `{op}(array)` → residual_call_r_r(ConstInt(fn_idx), ListR([array]), Descr) → reg
+        for (hlop, fn_idx) in [
+            // BuildTuple-style array consumer (MayForce — dict key hashing runs user code).
+            ("build_map_from_array", 96),
+            // BuildMap-style array consumer (MayForce — set element hashing runs user code / may raise).
+            ("build_set_from_array", 100),
+            // BuildSet-style array consumer (CanRaise — a non-str fragment raises TypeError).
+            ("build_string_from_array", 103),
+        ] {
+            let array_var = Variable::new(VariableId(8), Kind::Ref);
+            let result_var = Variable::new(VariableId(9), Kind::Ref);
+            let (ctx, _, _) = load_attr_lowering_fixture();
+            let op = super::super::flow::SpaceOperation::new(
+                hlop,
+                vec![array_var.into()],
+                Some(result_var.into()),
+                0,
+            );
+            let mut get_register = |var: Variable| match var.id {
+                VariableId(8) => Register {
+                    kind: Kind::Ref,
+                    index: 101,
+                },
+                VariableId(9) => Register {
+                    kind: Kind::Ref,
+                    index: 102,
+                },
+                _ => panic!("{hlop}: unexpected var id {:?}", var.id),
+            };
+            let mut lower_constant = super::flatten_constant_operand_for_test;
+            let insn = super::lower_tuple_build_hlop_to_insn(
+                &op,
+                &ctx,
+                &mut get_register,
+                &mut lower_constant,
+            )
+            .unwrap_or_else(|| panic!("{hlop} lowering must succeed"));
+            match insn {
+                Insn::Op {
+                    opname,
+                    args,
                     result,
-                    Some(Register {
-                        kind: Kind::Ref,
-                        index: 102
-                    }),
-                );
+                } => {
+                    assert_eq!(opname, "residual_call_r_r", "{hlop}");
+                    assert!(
+                        matches!(args[0], Operand::ConstInt(idx) if idx == fn_idx),
+                        "{hlop}_fn pool index, got {:?}",
+                        args[0]
+                    );
+                    match &args[1] {
+                        Operand::ListOfKind(list) => {
+                            assert_eq!(list.kind, Kind::Ref, "{hlop}");
+                            assert!(
+                                matches!(
+                                    &list.content[..],
+                                    [Operand::Register(r)] if r.index == 101
+                                ),
+                                "{hlop}: ListR = [array], got {:?}",
+                                list.content
+                            );
+                        }
+                        other => panic!("{hlop}: expected ListR, got {other:?}"),
+                    }
+                    assert_eq!(
+                        result,
+                        Some(Register {
+                            kind: Kind::Ref,
+                            index: 102
+                        }),
+                        "{hlop}",
+                    );
+                }
+                _ => panic!("{hlop}: expected Insn::Op, got {insn:?}"),
             }
-            _ => panic!("expected Insn::Op, got {insn:?}"),
         }
     }
 
@@ -13480,146 +13490,6 @@ mod tests {
                                 "ListR must be [callable, null_or_self, kwnames, arg0, arg1], got {other:?}"
                             ),
                         }
-                    }
-                    other => panic!("expected ListR, got {other:?}"),
-                }
-                assert_eq!(
-                    result,
-                    Some(Register {
-                        kind: Kind::Ref,
-                        index: 102
-                    }),
-                );
-            }
-            _ => panic!("expected Insn::Op, got {insn:?}"),
-        }
-    }
-
-    #[test]
-    fn lower_build_set_from_array_emits_build_set_fn_residual() {
-        let _test_gil = crate::TestGilGuard::acquire();
-        // `build_set_from_array(array)` →
-        // `residual_call_r_r(ConstInt(build_set_from_array_fn_idx),
-        // ListR([array]), Descr) → reg`, the BuildMap-style array consumer
-        // (MayForce — set element hashing runs user code / may raise).
-        let array_var = Variable::new(VariableId(8), Kind::Ref);
-        let result_var = Variable::new(VariableId(9), Kind::Ref);
-        let (ctx, _, _) = load_attr_lowering_fixture();
-        let op = super::super::flow::SpaceOperation::new(
-            "build_set_from_array",
-            vec![array_var.into()],
-            Some(result_var.into()),
-            0,
-        );
-        let mut get_register = |var: Variable| match var.id {
-            VariableId(8) => Register {
-                kind: Kind::Ref,
-                index: 101,
-            },
-            VariableId(9) => Register {
-                kind: Kind::Ref,
-                index: 102,
-            },
-            _ => panic!("unexpected var id {:?}", var.id),
-        };
-        let mut lower_constant = super::flatten_constant_operand_for_test;
-        let insn = super::lower_tuple_build_hlop_to_insn(
-            &op,
-            &ctx,
-            &mut get_register,
-            &mut lower_constant,
-        )
-        .expect("build_set_from_array lowering must succeed");
-        match insn {
-            Insn::Op {
-                opname,
-                args,
-                result,
-            } => {
-                assert_eq!(opname, "residual_call_r_r");
-                assert!(
-                    matches!(args[0], Operand::ConstInt(100)),
-                    "build_set_from_array_fn pool index, got {:?}",
-                    args[0]
-                );
-                match &args[1] {
-                    Operand::ListOfKind(list) => {
-                        assert_eq!(list.kind, Kind::Ref);
-                        assert!(
-                            matches!(&list.content[..], [Operand::Register(r)] if r.index == 101),
-                            "ListR = [array], got {:?}",
-                            list.content
-                        );
-                    }
-                    other => panic!("expected ListR, got {other:?}"),
-                }
-                assert_eq!(
-                    result,
-                    Some(Register {
-                        kind: Kind::Ref,
-                        index: 102
-                    }),
-                );
-            }
-            _ => panic!("expected Insn::Op, got {insn:?}"),
-        }
-    }
-
-    #[test]
-    fn lower_build_string_from_array_emits_build_string_fn_residual() {
-        let _test_gil = crate::TestGilGuard::acquire();
-        // `build_string_from_array(array)` →
-        // `residual_call_r_r(ConstInt(build_string_from_array_fn_idx),
-        // ListR([array]), Descr) → reg`, the BuildSet-style array consumer
-        // (CanRaise — a non-str fragment raises TypeError).
-        let array_var = Variable::new(VariableId(8), Kind::Ref);
-        let result_var = Variable::new(VariableId(9), Kind::Ref);
-        let (ctx, _, _) = load_attr_lowering_fixture();
-        let op = super::super::flow::SpaceOperation::new(
-            "build_string_from_array",
-            vec![array_var.into()],
-            Some(result_var.into()),
-            0,
-        );
-        let mut get_register = |var: Variable| match var.id {
-            VariableId(8) => Register {
-                kind: Kind::Ref,
-                index: 101,
-            },
-            VariableId(9) => Register {
-                kind: Kind::Ref,
-                index: 102,
-            },
-            _ => panic!("unexpected var id {:?}", var.id),
-        };
-        let mut lower_constant = super::flatten_constant_operand_for_test;
-        let insn = super::lower_tuple_build_hlop_to_insn(
-            &op,
-            &ctx,
-            &mut get_register,
-            &mut lower_constant,
-        )
-        .expect("build_string_from_array lowering must succeed");
-        match insn {
-            Insn::Op {
-                opname,
-                args,
-                result,
-            } => {
-                assert_eq!(opname, "residual_call_r_r");
-                assert!(
-                    matches!(args[0], Operand::ConstInt(103)),
-                    "build_string_from_array_fn pool index, got {:?}",
-                    args[0]
-                );
-                match &args[1] {
-                    Operand::ListOfKind(list) => {
-                        assert_eq!(list.kind, Kind::Ref);
-                        assert!(
-                            matches!(&list.content[..], [Operand::Register(r)] if r.index == 101),
-                            "ListR = [array], got {:?}",
-                            list.content
-                        );
                     }
                     other => panic!("expected ListR, got {other:?}"),
                 }

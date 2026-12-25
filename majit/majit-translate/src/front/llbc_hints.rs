@@ -2052,21 +2052,39 @@ mod tests {
     use std::collections::{HashMap, HashSet};
 
     #[test]
-    fn memo_marker_recovers_its_function_attribute_and_owner() {
-        let (prefix, hints) = super::CONST_PREFIX_HINTS
-            .iter()
-            .find(|(prefix, _)| *prefix == "_annspecialcase_memo_")
-            .unwrap();
-        assert_eq!(*hints, &["specialize:memo"]);
-        let functions = HashSet::from(["owner::Cache::getorbuild".to_string()]);
-        assert_eq!(
-            marker_path_to_fn_path(
+    fn const_prefix_marker_recovers_its_function_attribute() {
+        for (prefix, expected_hints, fn_path, marker_path) in [
+            (
+                "_annspecialcase_memo_",
+                ["specialize:memo"],
+                "owner::Cache::getorbuild",
                 "pyre_interpreter::owner::Cache::getorbuild::_annspecialcase_memo_getorbuild",
-                prefix,
-                &functions,
             ),
-            "owner::Cache::getorbuild"
-        );
+            (
+                "_annspecialcase_call_location_",
+                ["specialize:call_location"],
+                "jit::isconstant",
+                "majit_rlib::jit::isconstant::_annspecialcase_call_location_isconstant",
+            ),
+            (
+                "_annspecialcase_ll_",
+                ["specialize:ll"],
+                "fixture::specialized",
+                "crate::fixture::specialized::_annspecialcase_ll_specialized",
+            ),
+        ] {
+            let (found_prefix, hints) = super::CONST_PREFIX_HINTS
+                .iter()
+                .find(|(p, _)| *p == prefix)
+                .unwrap_or_else(|| panic!("CONST_PREFIX_HINTS missing {prefix}"));
+            assert_eq!(*hints, &expected_hints, "{prefix}");
+            let functions = HashSet::from([fn_path.to_string()]);
+            assert_eq!(
+                marker_path_to_fn_path(marker_path, found_prefix, &functions),
+                fn_path,
+                "{marker_path}"
+            );
+        }
     }
 
     #[test]
@@ -2156,117 +2174,46 @@ mod tests {
     }
 
     #[test]
-    fn argtype_body_local_marker_binds_trait_impl_static_method() {
-        let functions = HashSet::from(["owner::<Impl>::convert".to_string()]);
-        assert_eq!(
-            marker_path_to_fn_path(
+    fn marker_path_to_fn_path_keeps_parent() {
+        for (fn_path, marker_path, prefix) in [
+            (
+                "owner::<Impl>::convert",
                 "crate::owner::<Impl>::convert::_annspecialcase_argtype_convert",
                 "_annspecialcase_argtype_",
-                &functions,
             ),
-            "owner::<Impl>::convert"
-        );
-    }
-
-    #[test]
-    fn argtype_body_local_marker_binds_free_function() {
-        let functions = HashSet::from(["rstring::startswith".to_string()]);
-        assert_eq!(
-            marker_path_to_fn_path(
+            (
+                "rstring::startswith",
                 "majit_rlib::rstring::startswith::_annspecialcase_argtype_startswith",
                 "_annspecialcase_argtype_",
-                &functions,
             ),
-            "rstring::startswith"
-        );
-    }
-
-    #[test]
-    fn call_location_marker_recovers_its_function_attribute() {
-        let (prefix, hints) = super::CONST_PREFIX_HINTS
-            .iter()
-            .find(|(prefix, _)| *prefix == "_annspecialcase_call_location_")
-            .unwrap();
-        assert_eq!(*hints, &["specialize:call_location"]);
-        let functions = HashSet::from(["jit::isconstant".to_string()]);
-        assert_eq!(
-            marker_path_to_fn_path(
-                "majit_rlib::jit::isconstant::_annspecialcase_call_location_isconstant",
-                prefix,
-                &functions,
-            ),
-            "jit::isconstant"
-        );
-    }
-
-    #[test]
-    fn ll_marker_recovers_its_function_attribute() {
-        let (prefix, hints) = super::CONST_PREFIX_HINTS
-            .iter()
-            .find(|(prefix, _)| *prefix == "_annspecialcase_ll_")
-            .unwrap();
-        assert_eq!(*hints, &["specialize:ll"]);
-        let functions = HashSet::from(["fixture::specialized".to_string()]);
-        assert_eq!(
-            marker_path_to_fn_path(
-                "crate::fixture::specialized::_annspecialcase_ll_specialized",
-                prefix,
-                &functions,
-            ),
-            "fixture::specialized"
-        );
-    }
-
-    #[test]
-    fn marker_path_keeps_same_named_module_function() {
-        let functions = HashSet::from(["stack_check::stack_check".to_string()]);
-        assert_eq!(
-            marker_path_to_fn_path(
+            (
+                "stack_check::stack_check",
                 "pyre_interpreter::stack_check::_jit_look_inside_stack_check",
                 "_jit_look_inside_",
-                &functions,
             ),
-            "stack_check::stack_check"
-        );
-    }
-
-    #[test]
-    fn marker_path_keeps_impl_body_local_parent() {
-        let functions = HashSet::from(["rbigint::RBigInt::mul".to_string()]);
-        assert_eq!(
-            marker_path_to_fn_path(
+            (
+                "rbigint::RBigInt::mul",
                 "majit_rlib::rbigint::RBigInt::mul::_elidable_function_mul",
                 "_elidable_function_",
-                &functions,
             ),
-            "rbigint::RBigInt::mul"
-        );
-    }
-
-    #[test]
-    fn marker_path_keeps_oopspec_impl_body_local_parent() {
-        let functions = HashSet::from(["rordereddict::<Impl>::lookup".to_string()]);
-        assert_eq!(
-            marker_path_to_fn_path(
+            (
+                "rordereddict::<Impl>::lookup",
                 "pyre_object::rordereddict::<Impl>::lookup::oopspec_lookup",
                 "oopspec_",
-                &functions,
             ),
-            "rordereddict::<Impl>::lookup"
-        );
-    }
-
-    #[test]
-    fn marker_path_keeps_jit_llop_impl_body_local_parent() {
-        let functions = HashSet::from(["owner::Type::jit_force_quasi_immutable".to_string()]);
-        assert_eq!(
-            marker_path_to_fn_path(
+            (
+                "owner::Type::jit_force_quasi_immutable",
                 "mod::owner::Type::jit_force_quasi_immutable::_jit_llop_jit_force_quasi_immutable",
                 "_jit_llop_",
-                &functions,
             ),
-            "owner::Type::jit_force_quasi_immutable"
-        );
+        ] {
+            let functions = HashSet::from([fn_path.to_string()]);
+            assert_eq!(
+                marker_path_to_fn_path(marker_path, prefix, &functions),
+                fn_path,
+                "{marker_path}"
+            );
+        }
     }
 
     #[test]
