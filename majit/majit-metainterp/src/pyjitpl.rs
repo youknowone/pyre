@@ -33654,6 +33654,7 @@ mod metainterp_static_data_tests {
         meta.finish_setup_descrs_for_jitdrivers();
         meta.enter_portal_frame_on_own_history(0, 0);
         meta.leave_portal_frame_on_own_history(0);
+        assert!(meta.tracing.is_none());
     }
 
     #[test]

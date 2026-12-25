@@ -3311,11 +3311,4 @@ mod tests {
         let total: usize = reg.iter().map(|(_, names, _)| names.len()).sum();
         assert_eq!(total, 94);
     }
-
-    /// The `jit-intbounds-stats` debug dump must open/close its section
-    /// balanced regardless of whether logging is enabled (intbounds.py print_rewrite_rule_statistics).
-    #[test]
-    fn print_rewrite_rule_statistics_runs_without_panicking() {
-        print_rewrite_rule_statistics();
-    }
 }

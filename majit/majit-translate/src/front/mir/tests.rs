@@ -12720,7 +12720,7 @@ fn window_f5_from_raw_parts_of_non_str_address_is_window() {
 /// `fn f() -> &'static [u8] { g() }` with opaque `g`: a nullary call
 /// whose dest is a shared `&[u8]` window must not index `args[0]`.
 #[test]
-fn window_nullary_opaque_call_to_shared_slice_does_not_panic() {
+fn window_nullary_opaque_call_to_shared_slice_lowers() {
     let shared = window_shared_slice();
     let (unwind, ret) = window_unwind_and_return_blocks();
     let g = window_opaque_fun(1, &["fixture", "g"], vec![], shared.clone());
@@ -12750,7 +12750,7 @@ fn window_nullary_opaque_call_to_shared_slice_does_not_panic() {
         }}
     });
     let llbc = window_llbc(vec![], vec![caller, g]);
-    let _ = crate::test_support::lower_function(&llbc, "window_nullary_g");
+    crate::test_support::lower_function(&llbc, "window_nullary_g").expect("lower the nullary call");
 }
 
 /// `fn f(b: &[u8]) -> i64 { g(b) }` with opaque window-param `g`: pass
