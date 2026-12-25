@@ -21557,8 +21557,8 @@ pub fn exec_or_eval(
     let locals_is_globals =
         !locals_is_absent && !globals_is_absent && std::ptr::eq(locals_arg, globals_arg);
     let separate_locals = !locals_is_absent && !locals_is_globals;
-    // Every namespace word is published before ensure_* and the caller-locals
-    // snapshot. Later reads use these slots.
+    // Every namespace word is published before the caller-locals snapshot and
+    // ensure_*. Later reads use these slots.
     let w_globals_slot = ns_roots.publish(&[w_globals]);
     let _globals_arg_slot = ns_roots.publish(&[globals_arg]);
     let locals_arg_slot = ns_roots.publish(&[locals_arg]);
@@ -21572,22 +21572,6 @@ pub fn exec_or_eval(
         ns_roots.base(),
         pyre_object::gc_roots::shadow_stack_len() - ns_roots.base(),
     );
-    // pyopcode.py:773-774 `space.call_method(w_globals, 'setdefault', ...)`
-    // (exec) and compiling.py:109-110 `space.setitem_str(w_globals, ...)`
-    // (eval) dispatch on the ORIGINAL `w_globals` object so a dict-subclass
-    // `setdefault` / `__contains__` / `__setitem__` override fires.
-    if is_eval {
-        ensure_eval_builtins(
-            pyre_object::gc_roots::shadow_stack_get(w_globals_slot),
-            exec_ctx,
-        )?;
-    } else {
-        ensure_exec_builtins(
-            pyre_object::gc_roots::shadow_stack_get(w_globals_slot),
-            caller_anchor.live(),
-            exec_ctx,
-        )?;
-    }
     // pypy/interpreter/pyopcode.py:771-776 — `code.exec_code(space,
     // w_globals, w_locals, outer_func)` runs the frame on the
     // user-supplied dict directly.  Pyre routes locals through
@@ -21611,6 +21595,9 @@ pub fn exec_or_eval(
     // live local mapping in via `frame.getdictscope()`.  When
     // globals_arg is supplied but locals_arg is None, PyPy collapses
     // locals=globals and pyre's existing same-dict path handles it.
+    //
+    // `ensure_ns` calls `getdictscope()` ahead of the `__builtins__` plant
+    // below, so Python code the plant runs cannot change these locals.
     let mut implicit_caller_locals: pyre_object::PyObjectRef = std::ptr::null_mut();
     let caller_frame = caller_anchor.live();
     if globals_is_absent && locals_is_absent && !caller_frame.is_null() {
@@ -21631,6 +21618,22 @@ pub fn exec_or_eval(
     } else {
         None
     };
+    // pyopcode.py `exec_`'s `space.call_method(w_globals, 'setdefault', ...)`
+    // and compiling.py `eval`'s `space.setitem_str(w_globals, ...)` dispatch
+    // on the ORIGINAL `w_globals` object so a dict-subclass `setdefault` /
+    // `__contains__` / `__setitem__` override fires.
+    if is_eval {
+        ensure_eval_builtins(
+            pyre_object::gc_roots::shadow_stack_get(w_globals_slot),
+            exec_ctx,
+        )?;
+    } else {
+        ensure_exec_builtins(
+            pyre_object::gc_roots::shadow_stack_get(w_globals_slot),
+            caller_anchor.live(),
+            exec_ctx,
+        )?;
+    }
 
     // function.py Function.__init__ — build the closure carrier for
     // `exec(code, ..., closure=...)`.  A `Function` whose `__closure__` is the
