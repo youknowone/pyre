@@ -9501,6 +9501,7 @@ pub fn jit_static_pytype_addrs() -> Vec<(&'static str, i64)> {
             "interp_array::ARRAY_USER_TYPE",
             interp_array::ARRAY_USER_TYPE
         ),
+        pytype_addr!("weakref::WEAKREF_LAYOUT_TYPE", weakref::WEAKREF_LAYOUT_TYPE),
         pytype_addr!(
             "weakref::WEAKREF_LAYOUT_USER_TYPE",
             weakref::WEAKREF_LAYOUT_USER_TYPE

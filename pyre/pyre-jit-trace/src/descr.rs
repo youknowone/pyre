@@ -6154,6 +6154,64 @@ fn make_mapdict_quasi_descr_group(
     )
 }
 
+/// `mapdict.py AbstractAttribute._immutable_fields_ = ['terminator']`, plus
+/// the `class` word that stands for `rclass.py OBJECT.typeptr`.
+///
+/// Every map node inlines this STRUCT at its start (`GcStruct._first_struct`)
+/// and is allocated under its own type id, so no object ever carries an
+/// `AbstractAttribute` id. The SizeDescr is headerless like its siblings:
+/// `llmodel.py protect_speculative_field` compares the header's id with the
+/// descr's, and `info.py StructPtrInfo.make_guards` would guard on it.
+static ABSTRACT_ATTRIBUTE_DESCR_GROUP: LazyLock<majit_ir::descr::SimpleDescrGroup> =
+    LazyLock::new(|| {
+        use majit_ir::descr::{ArrayFlag, SimpleFieldDescrSpec};
+        use pyre_object::mapdict::AbstractAttribute;
+        let field =
+            |field_key: &str, offset, field_type, flag, index_in_parent| SimpleFieldDescrSpec {
+                index: u32::MAX,
+                name: format!("AbstractAttribute.{field_key}"),
+                field_key: field_key.to_string(),
+                offset,
+                field_size: WORD,
+                field_type,
+                is_immutable: true,
+                is_quasi_immutable: false,
+                flag,
+                virtualizable: false,
+                index_in_parent,
+                is_class_word: Some(false),
+                load_is_acquire: false,
+                store_is_release: false,
+            };
+        make_declared_simple_group(
+            u32::MAX,
+            core::mem::size_of::<AbstractAttribute>(),
+            0,
+            majit_ir::descr::path_hash("mapdict::AbstractAttribute"),
+            0,
+            false,
+            true,
+            false,
+            &[
+                field(
+                    "class",
+                    core::mem::offset_of!(AbstractAttribute, class),
+                    Type::Int,
+                    ArrayFlag::Unsigned,
+                    0,
+                ),
+                field(
+                    "terminator",
+                    core::mem::offset_of!(AbstractAttribute, terminator),
+                    Type::Ref,
+                    ArrayFlag::Pointer,
+                    1,
+                ),
+            ],
+            &[],
+        )
+    });
+
 /// `mapdict.py Terminator._immutable_fields_ = ['w_cls', 'allow_unboxing?']`.
 /// Walker `QUASIIMMUT_FIELD` arg0 is the Terminator object start; offsets
 /// are `offset_of!` from that start (`GcStruct._first_struct`).
@@ -13357,6 +13415,13 @@ mod tests {
                 assert_eq!(descr.index_in_parent(), i, "{}", descr.field_key());
             }
         }
+        for descr in &ABSTRACT_ATTRIBUTE_DESCR_GROUP.field_descrs {
+            let sd = descr.get_parent_descr().expect("parent");
+            let sd = sd.as_size_descr().expect("headerless SizeDescr");
+            assert!(sd.headerless() && !sd.is_gc_managed());
+            assert!(descr.is_immutable() && !descr.is_quasi_immutable());
+        }
+        assert!(mapdict_group_for_owner("mapdict::AbstractAttribute").is_some());
         assert!(mapdict_group_for_owner("Terminator").is_none());
         assert!(mapdict_group_for_owner("ullbc::Terminator").is_none());
         assert!(mapdict_group_for_owner("mapdict::Terminator").is_some());
@@ -19033,6 +19098,15 @@ static DECLARED_GROUPS: &[(&str, fn())] = &[
     ("pyre_object::typeobject::W_TypeObject", || {
         LazyLock::force(&W_TYPE_OBJECT_DESCR_GROUP);
     }),
+    ("mapdict::AbstractAttribute", || {
+        LazyLock::force(&ABSTRACT_ATTRIBUTE_DESCR_GROUP);
+    }),
+    ("pyre_object::mapdict::AbstractAttribute", || {
+        LazyLock::force(&ABSTRACT_ATTRIBUTE_DESCR_GROUP);
+    }),
+    ("objspace::std::mapdict::AbstractAttribute", || {
+        LazyLock::force(&ABSTRACT_ATTRIBUTE_DESCR_GROUP);
+    }),
     ("mapdict::Terminator", || {
         LazyLock::force(&TERMINATOR_DESCR_GROUP);
     }),
@@ -22639,6 +22713,18 @@ fn is_mapdict_terminator_struct(struct_id: u64) -> bool {
     IDS.contains(&struct_id)
 }
 
+fn is_mapdict_abstract_attribute_struct(struct_id: u64) -> bool {
+    static IDS: LazyLock<[u64; 4]> = LazyLock::new(|| {
+        struct_ids([
+            "mapdict::AbstractAttribute",
+            "pyre_object::mapdict::AbstractAttribute",
+            "objspace::std::mapdict::AbstractAttribute",
+            "pyre_interpreter::objspace::std::mapdict::AbstractAttribute",
+        ])
+    });
+    IDS.contains(&struct_id)
+}
+
 fn is_mapdict_plain_attribute_struct(struct_id: u64) -> bool {
     static IDS: LazyLock<[u64; 4]> = LazyLock::new(|| {
         struct_ids([
@@ -22737,7 +22823,9 @@ fn is_classmethod_struct(struct_id: u64) -> bool {
 }
 
 fn mapdict_group_for_owner(owner: &str) -> Option<&'static majit_ir::descr::SimpleDescrGroup> {
-    if owner == "mapdict::Terminator" || owner.ends_with("::mapdict::Terminator") {
+    if owner == "mapdict::AbstractAttribute" || owner.ends_with("::mapdict::AbstractAttribute") {
+        Some(&*ABSTRACT_ATTRIBUTE_DESCR_GROUP)
+    } else if owner == "mapdict::Terminator" || owner.ends_with("::mapdict::Terminator") {
         Some(&*TERMINATOR_DESCR_GROUP)
     } else if owner == "mapdict::UnboxedPlainAttribute"
         || owner.ends_with("::mapdict::UnboxedPlainAttribute")
@@ -22757,7 +22845,9 @@ fn mapdict_group_for_owner(owner: &str) -> Option<&'static majit_ir::descr::Simp
 fn mapdict_group_for_struct_id(
     struct_id: u64,
 ) -> Option<&'static majit_ir::descr::SimpleDescrGroup> {
-    if is_mapdict_terminator_struct(struct_id) {
+    if is_mapdict_abstract_attribute_struct(struct_id) {
+        Some(&*ABSTRACT_ATTRIBUTE_DESCR_GROUP)
+    } else if is_mapdict_terminator_struct(struct_id) {
         Some(&*TERMINATOR_DESCR_GROUP)
     } else if is_mapdict_unboxed_plain_attribute_struct(struct_id) {
         Some(&*UNBOXED_PLAIN_ATTRIBUTE_DESCR_GROUP)

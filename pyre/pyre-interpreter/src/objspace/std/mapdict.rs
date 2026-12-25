@@ -4902,16 +4902,21 @@ unsafe fn holder_pick_attr(
     if typ.is_null() || std::ptr::eq(typ, unbox_type) {
         return h.attr.get();
     }
-    unsafe { holder_pick_boxed_attr(holder) }
+    // "This will never be traced, because the previous assignment invalidates
+    // a quasi-immutable field": the store has to stay visible to the tracer.
+    let mut w_holder = holder as PyObjectRef;
+    pyre_object::with_roots!(w_holder => unsafe {
+        (*(w_holder as *const CachedAttributeHolder)).set_typ(std::ptr::null())
+    });
+    unsafe { holder_pick_boxed_attr(w_holder as *const CachedAttributeHolder) }
 }
 
-/// The tail of mapdict.py `CachedAttributeHolder.pick_attr`: the cached
-/// attribute was unboxed but the new value has a different type, so stop
-/// unboxing for this terminator and re-box.
+/// The tail of mapdict.py `CachedAttributeHolder.pick_attr` after
+/// `self.typ = None`: the cached attribute was unboxed but the new value has a
+/// different type, so stop unboxing for this terminator and re-box.
 ///
-/// "This will never be traced, because the previous assignment invalidates a
-/// quasi-immutable field." It is its own function because it copies the
-/// attribute's owned name, which has no word form a jitcode can hold.
+/// It is its own function because it copies the attribute's owned name, which
+/// has no word form a jitcode can hold.
 ///
 /// # Safety
 /// `holder` must point to a live `CachedAttributeHolder`.
@@ -4919,12 +4924,6 @@ unsafe fn holder_pick_attr(
 unsafe fn holder_pick_boxed_attr(holder: *const CachedAttributeHolder) -> MapRef {
     let _roots = pyre_object::gc_roots::push_roots();
     let holder_slot = pyre_object::gc_roots::pin_roots(&[holder as PyObjectRef]);
-    let h = unsafe {
-        &*(pyre_object::gc_roots::shadow_stack_get(holder_slot) as *const CachedAttributeHolder)
-    };
-    h.set_typ(std::ptr::null());
-    // `set_typ` may sweep a quasi-immut field and park. Reload the holder
-    // before reading `order` / `attr` (`mapdict.py CachedAttributeHolder.pick_attr`).
     let h = unsafe {
         &*(pyre_object::gc_roots::shadow_stack_get(holder_slot) as *const CachedAttributeHolder)
     };

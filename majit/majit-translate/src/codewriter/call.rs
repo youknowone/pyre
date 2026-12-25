@@ -8930,12 +8930,23 @@ impl CallControl {
             // same layout `from_type_strings` already classified.
             // None of these has a TypeDecl; the fact lives on this layout
             // for SizeDescr to read.
+            // `TUPLE_TYPE` is built with `hints={'immutable': True}`, so
+            // every item of a tuple is immutable. An inline array is not.
+            let ranks: HashMap<String, crate::model::ImmutableRank> =
+                if is_ll_tuple || name.starts_with("Tuple<") {
+                    pairs
+                        .iter()
+                        .map(|(item, _)| (item.clone(), crate::model::ImmutableRank::Immutable))
+                        .collect()
+                } else {
+                    HashMap::new()
+                };
             let mut layout = StructLayout::from_type_strings(
                 &pairs,
                 &self.known_struct_names,
                 &HashMap::new(),
                 &HashMap::new(),
-                &HashMap::new(),
+                &ranks,
                 &self.raw_alloc_flavor_structs,
                 &HashMap::new(),
             );
@@ -25547,6 +25558,22 @@ mod tests {
 
     /// `rclass.py _immutable_fields_` lives on the class object. A suffixed
     /// instantiation (`CodeObject<ConstantData>`) is that same STRUCT.
+    #[test]
+    fn field_immutability_of_tuple_items() {
+        let cc = CallControl::new();
+        for (owner, item) in [
+            ("Tuple<usize,*mut PyObject>", "__pos_1"),
+            ("tuple2<i64,i64>", "item0"),
+        ] {
+            assert_eq!(
+                cc.field_immutability(Some(owner), item),
+                Some(crate::model::ImmutableRank::Immutable),
+                "{owner}.{item}"
+            );
+        }
+        assert_eq!(cc.field_immutability(Some("Array<i64;2>"), "__pos_0"), None);
+    }
+
     #[test]
     fn field_immutability_falls_back_to_generic_template() {
         use crate::model::ImmutableRank;

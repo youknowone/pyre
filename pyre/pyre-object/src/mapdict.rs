@@ -43,11 +43,12 @@ pub type MapRef = *const AbstractAttribute;
 /// Never allocated on its own. [`Terminator`] and [`PlainAttribute`] inline
 /// this as their first field (`GcStruct._first_struct`).
 /// [`UnboxedPlainAttribute`] inlines [`PlainAttribute`].
-/// `AbstractAttribute._immutable_fields_ = ['terminator']`.
+/// `AbstractAttribute._immutable_fields_ = ['terminator']`; `class` is the
+/// typeptr, immutable in `rclass.py OBJECT`.
 /// `AbstractAttribute._attrs_ = ['terminator', 'space', 'cache_attrs']`
 /// (`space` is omitted: pyre's object space is ambient).
 #[repr(C)]
-#[majit_macros::jit_immutable_fields("terminator")]
+#[majit_macros::jit_immutable_fields("class", "terminator")]
 pub struct AbstractAttribute {
     /// rclass `OBJECT.typeptr`. Distinguishes Terminator, PlainAttribute,
     /// and UnboxedPlainAttribute.
@@ -74,9 +75,16 @@ pub enum TerminatorKind {
 /// mapdict.py `Terminator(AbstractAttribute)` — the root of a map chain.
 ///
 /// `base` is the first-field-inlined parent (`GcStruct._first_struct`).
-/// `mapdict.py Terminator._immutable_fields_ = ['w_cls', 'allow_unboxing?']`.
+/// `mapdict.py Terminator._immutable_fields_ = ['w_cls', 'allow_unboxing?']`
+/// and `DictTerminator._immutable_fields_ = ['devolved_dict_terminator']`.
+/// `kind` stands for the subclass, which upstream reads off the typeptr.
 #[repr(C)]
-#[majit_macros::jit_immutable_fields("w_cls", "allow_unboxing?")]
+#[majit_macros::jit_immutable_fields(
+    "w_cls",
+    "allow_unboxing?",
+    "kind",
+    "devolved_dict_terminator"
+)]
 pub struct Terminator {
     /// `AbstractAttribute` prefix. Same address as the Terminator object.
     pub base: AbstractAttribute,
@@ -215,6 +223,7 @@ pub unsafe fn terminator_force_allow_unboxing_qmut(terminator: *const Terminator
 /// `mapdict.py PlainAttribute._immutable_fields_ = ['name', 'attrkind',
 /// 'storageindex', '_num_attributes', 'back', 'ever_mutated?', 'order']`;
 /// `_num_attributes` is the field `num_attributes` here.
+/// `_get_new_attr` stores `order` before it publishes the node.
 #[repr(C)]
 #[majit_macros::jit_immutable_fields(
     "name",

@@ -2276,12 +2276,11 @@ fn patch_typeobject_descriptor_names(reg: &HashMap<usize, usize>) {
 
 /// `space.w_type`, the wrapped `type` typeobject.
 ///
-/// `dont_look_inside` keeps the JIT from tracing into the space-attribute
-/// read: the attribute is set once at startup and holds the runtime
-/// typeobject address, which has no registry-resolvable accessor, so
-/// the call stays a residual returning that pointer (the trace-side twin
-/// registers the fnaddr in `jit_trace_fnaddrs`).
-#[majit_macros::dont_look_inside]
+/// `space` is a prebuilt constant and `w_type` one of its attributes, so a
+/// translated read is a constant. Here the attribute is set once at startup
+/// and holds a runtime address, so the read is `elidable` and folds in the
+/// trace (the trace-side twin registers the fnaddr in `jit_trace_fnaddrs`).
+#[majit_macros::elidable_cannot_raise]
 pub fn w_type() -> PyObjectRef {
     crate::baseobjspace::object_space().w_type()
 }
@@ -2299,8 +2298,8 @@ pub fn gettypeobject(tp: &PyType) -> PyObjectRef {
 
 /// Get the wrapped `object` typeobject.
 ///
-/// `dont_look_inside` for the same reason as [`w_type`].
-#[majit_macros::dont_look_inside]
+/// `elidable` for the same reason as [`w_type`].
+#[majit_macros::elidable_cannot_raise]
 pub fn w_object() -> PyObjectRef {
     crate::baseobjspace::object_space().w_object()
 }

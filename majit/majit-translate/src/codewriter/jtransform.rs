@@ -57875,8 +57875,8 @@ mod tests {
         );
     }
 
-    /// Same owner as `rewrite_op_setfield_gc_tuple_ref_is_kept`: a mutable
-    /// Ref load is `getfield_gc_r`, not `getfield_raw_r`.
+    /// Same owner as `rewrite_op_setfield_gc_tuple_ref_is_kept`: the Ref
+    /// load is `getfield_gc_r_pure` (`TUPLE_TYPE` is immutable), not a raw load.
     #[test]
     fn rewrite_op_getfield_gc_tuple_ref_is_kept() {
         use crate::call::CallControl;
@@ -57922,7 +57922,7 @@ mod tests {
                 block.operations.iter().any(|op| {
                     matches!(
                         &op.kind,
-                        OpKind::FieldRead { field, ty: ValueType::Ref(_), pure: false, .. }
+                        OpKind::FieldRead { field, ty: ValueType::Ref(_), pure: true, .. }
                             if field.name == "__pos_0"
                     )
                 })
