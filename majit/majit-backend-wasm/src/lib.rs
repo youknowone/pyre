@@ -2112,8 +2112,9 @@ fn wasm_bh_alloc_typed_clear(type_id: u32, payload_size: usize, non_moving: bool
     .unwrap_or(0)
 }
 
-/// `gc_malloc_array` for the blackhole `bh_new_array`: nursery unless the
-/// block is oversized, zero-filled, with the length stored at `len_offset`.
+/// `_bh_malloc_array` for the blackhole `bh_new_array`, `bh_newstr` and
+/// `bh_newunicode`: `do_malloc_varsize_clear`, so nursery unless the block is
+/// oversized, zero-filled, with the length stored at `len_offset`.
 fn wasm_bh_alloc_array_clear(
     type_id: u32,
     base_size: usize,
@@ -5415,18 +5416,30 @@ impl majit_backend::Backend for WasmBackend {
 
     /// `LLtypeMixin.bh_newstr` → `gc_ll_descr.gc_malloc_str`.
     fn bh_newstr(&self, length: i64) -> i64 {
-        if length < 0 {
+        let Ok(length) = usize::try_from(length) else {
             return 0;
-        }
-        wasm_malloc_str(majit_gc::lowlevel_str_type_id() as i64, length)
+        };
+        oom_signal_if_zero(wasm_bh_alloc_array_clear(
+            majit_gc::lowlevel_str_type_id(),
+            codegen::BUILTIN_STR_TOKEN_BASE_SIZE,
+            1,
+            codegen::BUILTIN_STRING_LEN_OFFSET,
+            length,
+        ))
     }
 
     /// `LLtypeMixin.bh_newunicode` → `gc_ll_descr.gc_malloc_unicode`.
     fn bh_newunicode(&self, length: i64) -> i64 {
-        if length < 0 {
+        let Ok(length) = usize::try_from(length) else {
             return 0;
-        }
-        wasm_malloc_unicode(majit_gc::lowlevel_unicode_type_id() as i64, length)
+        };
+        oom_signal_if_zero(wasm_bh_alloc_array_clear(
+            majit_gc::lowlevel_unicode_type_id(),
+            codegen::BUILTIN_UNICODE_TOKEN_BASE_SIZE,
+            4,
+            codegen::BUILTIN_STRING_LEN_OFFSET,
+            length,
+        ))
     }
 
     /// llmodel.py bh_arraylen_gc: read the length prefix at
@@ -8448,6 +8461,33 @@ mod tests {
         assert_ne!(ptr, 0);
         assert_ne!(free(), before, "an ordinary struct is born in the nursery");
         assert_eq!(unsafe { *(ptr as *const [u64; 4]) }, [0; 4]);
+    }
+
+    /// `_bh_malloc_array` is `do_malloc_varsize_clear`: a string born in
+    /// reused nursery memory has no stale `hash`, which
+    /// `rstr.py` `LLHelpers.ll_strhash` would return as computed.
+    #[test]
+    fn bh_newstr_and_bh_newunicode_clear_reused_nursery_memory() {
+        let _compile_guard = failguard::lock_cpu();
+        let mut gc = MiniMarkGC::new();
+        gc.register_type(TypeInfo::simple(8));
+        let backend = WasmBackend::new();
+        backend.set_gc_allocator(Box::new(gc));
+
+        for alloc in [
+            |b: &WasmBackend| b.bh_newstr(5),
+            |b: &WasmBackend| b.bh_newunicode(5),
+        ] {
+            let free = gc_box::with_mut(|gc| gc.nursery_free()).expect("gc box");
+            unsafe { std::ptr::write_bytes(free, 0xAA, 64) };
+            let ptr = alloc(&backend) as *const u8;
+            assert!((free as usize..free as usize + 64).contains(&(ptr as usize)));
+            let words = ptr as *const usize;
+            assert_eq!(unsafe { *words }, 0, "hash");
+            assert_eq!(unsafe { *words.add(1) }, 5, "length");
+            let chars = unsafe { std::slice::from_raw_parts(words.add(2) as *const u8, 5) };
+            assert_eq!(chars, [0; 5]);
+        }
     }
 
     #[test]
