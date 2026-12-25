@@ -6184,7 +6184,8 @@ fn call_target_variant_name(target: &CallTarget) -> &'static str {
 /// `look_inside_function`, not a separately constructed default policy.
 struct BfsPolicyView<'a> {
     state: &'a mut crate::policy::JitPolicyState,
-    look_inside_function: &'a dyn Fn(&FunctionGraph) -> bool,
+    /// `None` is `JitPolicy.look_inside_function`: look everywhere.
+    look_inside_function: Option<&'a dyn Fn(&FunctionGraph) -> bool>,
 }
 
 impl JitPolicy for BfsPolicyView<'_> {
@@ -6195,7 +6196,8 @@ impl JitPolicy for BfsPolicyView<'_> {
         self.state
     }
     fn look_inside_function(&self, func: &FunctionGraph) -> bool {
-        (self.look_inside_function)(func)
+        self.look_inside_function
+            .is_none_or(|look_inside_function| look_inside_function(func))
     }
 }
 
@@ -6205,12 +6207,12 @@ pub(crate) type LookInsideFunction = std::rc::Rc<dyn Fn(&FunctionGraph) -> bool>
 /// Why `policy.py look_inside_graph` does not see the function of `graph`
 /// (its `see_function`), under a policy with this `look_inside_function`.
 pub(crate) fn see_function_refusal(
-    look_inside_function: &LookInsideFunction,
+    look_inside_function: Option<&LookInsideFunction>,
     graph: &FunctionGraph,
 ) -> Option<&'static str> {
     let view = BfsPolicyView {
         state: &mut crate::policy::JitPolicyState::default(),
-        look_inside_function: look_inside_function.as_ref(),
+        look_inside_function: look_inside_function.map(|look_inside| &**look_inside),
     };
     crate::policy::see_function_decline_reason(&view, graph)
 }
@@ -6300,7 +6302,7 @@ pub struct CallControl {
     /// `look_inside_function` of that same policy (`policy.py
     /// look_inside_graph` delegates to it). Captured because
     /// `BfsPolicyView` cannot hold the original trait object.
-    bfs_look_inside_function: LookInsideFunction,
+    bfs_look_inside_function: Option<LookInsideFunction>,
     /// Callees `look_inside_graph` declined during `find_all_graphs`.
     /// Residual calls to these still need a callable address (`getfunctionptr`).
     policy_declined_callees: HashSet<CallPath>,
@@ -8039,7 +8041,7 @@ impl CallControl {
             method_to_impl_types: HashMap::new(),
             candidate_graphs: HashSet::new(),
             bfs_policy_state: crate::policy::JitPolicyState::new(),
-            bfs_look_inside_function: std::rc::Rc::new(|_: &FunctionGraph| true),
+            bfs_look_inside_function: None,
             policy_declined_callees: HashSet::new(),
             residual_call_descrs: HashMap::new(),
             helper_seed_graphs: Vec::new(),
@@ -11407,7 +11409,7 @@ impl CallControl {
         let see = {
             let mut view = BfsPolicyView {
                 state: &mut self.bfs_policy_state,
-                look_inside_function: self.bfs_look_inside_function.as_ref(),
+                look_inside_function: self.bfs_look_inside_function.as_deref(),
             };
             JitPolicy::look_inside_graph(&mut view, &graph)
         };
@@ -11416,9 +11418,10 @@ impl CallControl {
         }
     }
 
-    /// `look_inside_function` of the policy `find_all_graphs` ran with.
-    pub(crate) fn look_inside_function(&self) -> &LookInsideFunction {
-        &self.bfs_look_inside_function
+    /// `look_inside_function` of the policy `find_all_graphs` ran with;
+    /// `None` before it ran.
+    pub(crate) fn look_inside_function(&self) -> Option<&LookInsideFunction> {
+        self.bfs_look_inside_function.as_ref()
     }
 
     /// Read-only mirror of [`Self::add_candidate_graph_if_look_inside`]:
@@ -11427,7 +11430,7 @@ impl CallControl {
         let mut state = self.bfs_policy_state.clone();
         let mut view = BfsPolicyView {
             state: &mut state,
-            look_inside_function: self.bfs_look_inside_function.as_ref(),
+            look_inside_function: self.bfs_look_inside_function.as_deref(),
         };
         JitPolicy::look_inside_graph(&mut view, graph)
     }
@@ -13979,7 +13982,7 @@ impl CallControl {
         // Late-minted helpers reuse these flags and `look_inside_function`
         // in `look_inside_graph` (`policy.py look_inside_graph`).
         self.bfs_policy_state = policy.state().clone();
-        self.bfs_look_inside_function = policy.snapshot_look_inside_function().into();
+        self.bfs_look_inside_function = Some(policy.snapshot_look_inside_function().into());
         // RPython call.py find_all_graphs: BFS from portal targets.
         // For each graph, scan all Call ops. If guess_call_kind would
         // return 'regular' (i.e. graphs_from returns a graph AND it's

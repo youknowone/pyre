@@ -18364,9 +18364,9 @@ mod tests {
         let is_external = |module: &str, jit_look_inside: Option<bool>| {
             let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
             let registry = std::rc::Rc::new(CallRegistry::new(ann.bookkeeper.clone()));
-            registry.set_look_inside_function(std::rc::Rc::new(|graph: &LegacyGraph| {
+            registry.set_look_inside_function(Some(std::rc::Rc::new(|graph: &LegacyGraph| {
                 graph.func.module.as_deref() != Some("fixture::refused")
-            }));
+            })));
             let mut graph = empty_return_graph("f");
             graph.func.module = Some(module.into());
             graph.func.jit_look_inside = jit_look_inside;
