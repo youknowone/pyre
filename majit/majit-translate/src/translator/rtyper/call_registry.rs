@@ -836,11 +836,6 @@ impl CallRegistry {
         *self.look_inside_function.borrow_mut() = look_inside_function;
     }
 
-    /// Whether the registry was populated under a policy.
-    pub(crate) fn has_look_inside_function(&self) -> bool {
-        self.look_inside_function.borrow().is_some()
-    }
-
     /// Why the JIT policy does not see the function of `graph`, if it does
     /// not (`policy.py look_inside_graph`).
     pub(crate) fn see_function_refusal(&self, graph: &FunctionGraph) -> Option<&'static str> {

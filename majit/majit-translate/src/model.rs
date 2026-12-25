@@ -21278,8 +21278,8 @@ mod tests {
     fn inlined_parent_built_in_another_block_fuses() {
         // `BaseMallocRemover.compute_lifetimes` unions a link arg with the
         // inputarg it renames to: the parent copied into field zero is the
-        // one its creation block filled. Two creations stay residual
-        // (`_try_inline_malloc` requires a single creation point).
+        // one its creation block filled. Two creations stay residual: the
+        // copied fields are read from the stores of one creation.
         type Var = crate::flowspace::model::Variable;
         let field = |base: &Var, name: &str, owner: &str, value: &Var| OpKind::FieldWrite {
             base: base.clone(),

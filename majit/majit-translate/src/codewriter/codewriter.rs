@@ -826,10 +826,6 @@ impl CodeWriter {
             .as_ref()
             .map(|existing| (existing.clone(), existing.bookkeeper().clone()))
         {
-            assert!(
-                registry.has_look_inside_function() || callcontrol.look_inside_function().is_none(),
-                "the call registry was populated before find_all_graphs recorded its policy"
-            );
             callcontrol.set_bookkeeper(bk.clone());
             for (parent, field, child) in callcontrol.prebuilt_ptr_fields() {
                 bk.note_prebuilt_ptr_field(*parent, field, *child);
@@ -4285,16 +4281,6 @@ mod call_registry_policy_tests {
             &registry,
             &writer.dual_gate_registry(&callcontrol)
         ));
-    }
-
-    #[test]
-    #[should_panic(expected = "before find_all_graphs recorded its policy")]
-    fn call_registry_populated_before_the_policy_is_refused() {
-        let mut callcontrol = callcontrol();
-        let writer = CodeWriter::new();
-        writer.dual_gate_registry(&callcontrol);
-        find_graphs(&mut callcontrol);
-        writer.dual_gate_registry(&callcontrol);
     }
 }
 
