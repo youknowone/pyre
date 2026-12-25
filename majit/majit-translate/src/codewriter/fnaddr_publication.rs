@@ -741,15 +741,15 @@ fn intern_arg_spelling(ty: &TyShape) -> Option<String> {
         TyShape::Float { bits: 64 } => Some("f64".to_string()),
         TyShape::Float { bits: 32 } => Some("f32".to_string()),
         TyShape::RawPtr {
+            mutable,
+            sized: true,
+            pointee,
+        } => intern_ptr_spelling(if *mutable { "*mut" } else { "*const" }, pointee),
+        TyShape::Ref {
             sized: true,
             pointee,
             ..
-        }
-        | TyShape::Ref {
-            sized: true,
-            pointee,
-            ..
-        } => intern_ptr_spelling(pointee),
+        } => intern_ptr_spelling("*mut", pointee),
         TyShape::Tuple { elems } => intern_paren_tuple_spelling(elems),
         TyShape::Adt { path, args, .. } if path == OPTION_PATH && args.len() == 1 => {
             Some(format!("Option<{}>", intern_arg_spelling(&args[0])?))
@@ -784,12 +784,14 @@ fn intern_paren_tuple_spelling(elems: &[TyShape]) -> Option<String> {
     }
 }
 
-fn intern_ptr_spelling(pointee: &TyShape) -> Option<String> {
+/// The front end keeps `*const` and `*mut` apart in the interned STRUCT name,
+/// so the layout of `Tuple<usize,*const T>` is found only under that spelling.
+fn intern_ptr_spelling(kw: &str, pointee: &TyShape) -> Option<String> {
     match pointee {
         TyShape::Adt { path, args, .. } if args.is_empty() => {
-            Some(format!("*mut {}", adt_leaf(path)))
+            Some(format!("{kw} {}", adt_leaf(path)))
         }
-        other => Some(format!("*mut {}", intern_arg_spelling(other)?)),
+        other => Some(format!("{kw} {}", intern_arg_spelling(other)?)),
     }
 }
 
@@ -5393,11 +5395,11 @@ mod tests {
             },
             false,
         ))
-        .expect("mixed (usize, *mut T) tuple is an interned Tuple instance");
+        .expect("mixed (usize, *const T) tuple is an interned Tuple instance");
         assert_eq!(
             plan.result,
             ResultConversion::RtypedInstance {
-                intern_owner: "Tuple<usize,*mut AbstractAttribute>".to_string(),
+                intern_owner: "Tuple<usize,*const AbstractAttribute>".to_string(),
                 shape: RtypedShape::Tuple {
                     elems: vec![ResultConversion::Word, ResultConversion::GcRef],
                 },
