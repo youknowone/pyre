@@ -611,7 +611,7 @@ fn publish_optional_fnaddrs(entries: &mut Vec<(&'static str, i64)>) {
     ))]
     {
         use majit_rlib::jit_libffi;
-        use module::_cffi_backend::{cdataobj, ctypefunc, ctypeprim, misc};
+        use module::_cffi_backend::{cdataobj, ctypefunc, ctypeprim, ctypeptr, misc};
         single(
             entries,
             "pyre_interpreter::module::_cffi_backend::cdataobj::raw_malloc_varsize_char",
@@ -925,6 +925,21 @@ fn publish_optional_fnaddrs(entries: &mut Vec<(&'static str, i64)>) {
                 "pyre_module::module::_cffi_backend::cdataobj::raw_write_ptr",
                 cdataobj::raw_write_ptr as *const (),
             ),
+            (
+                "pyre_interpreter::module::_cffi_backend::ctypeptr::open_files_contains",
+                "pyre_module::module::_cffi_backend::ctypeptr::open_files_contains",
+                ctypeptr::open_files_contains as *const (),
+            ),
+            (
+                "pyre_interpreter::module::_cffi_backend::ctypeptr::open_files_add",
+                "pyre_module::module::_cffi_backend::ctypeptr::open_files_add",
+                ctypeptr::open_files_add as *const (),
+            ),
+            (
+                "pyre_interpreter::module::_cffi_backend::ctypeptr::open_files_remove",
+                "pyre_module::module::_cffi_backend::ctypeptr::open_files_remove",
+                ctypeptr::open_files_remove as *const (),
+            ),
         ] {
             single(entries, interp, fnptr);
             single(entries, module, fnptr);
@@ -985,6 +1000,23 @@ mod tests {
                 "pyre_module::module::_cffi_backend::cdataobj::raw_write_ptr",
                 "pyre_interpreter::module::_cffi_backend::cdataobj::raw_write_ptr",
                 crate::module::_cffi_backend::cdataobj::raw_write_ptr as *const () as usize as i64,
+            ),
+            (
+                "pyre_module::module::_cffi_backend::ctypeptr::open_files_contains",
+                "pyre_interpreter::module::_cffi_backend::ctypeptr::open_files_contains",
+                crate::module::_cffi_backend::ctypeptr::open_files_contains as *const () as usize
+                    as i64,
+            ),
+            (
+                "pyre_module::module::_cffi_backend::ctypeptr::open_files_add",
+                "pyre_interpreter::module::_cffi_backend::ctypeptr::open_files_add",
+                crate::module::_cffi_backend::ctypeptr::open_files_add as *const () as usize as i64,
+            ),
+            (
+                "pyre_module::module::_cffi_backend::ctypeptr::open_files_remove",
+                "pyre_interpreter::module::_cffi_backend::ctypeptr::open_files_remove",
+                crate::module::_cffi_backend::ctypeptr::open_files_remove as *const () as usize
+                    as i64,
             ),
         ];
         for (module_key, interpreter_key, fallback) in cases {

@@ -179,7 +179,7 @@ pub(crate) fn initializer_unicode_too_long(ct: &W_CType, n: i64) -> PyObjectRef 
     .to_exc_object()
 }
 
-/// `W_CTypePtrOrArray._must_be_string_of_zero_or_one`.
+/// The `oefmt` of `W_CTypePtrOrArray._must_be_string_of_zero_or_one`.
 #[majit_macros::dont_look_inside]
 pub(crate) fn bool_array_not_zero_or_one() -> PyObjectRef {
     PyError::value_error("an array of _Bool can only contain \\x00 or \\x01").to_exc_object()
@@ -257,8 +257,8 @@ pub unsafe fn convert_array_from_object(
         if ct.length >= 0 && n > ct.length {
             return Err(unsafe { PyError::from_exc_object(initializer_string_too_long(ct, n)) });
         }
-        if item.kind == ctypeobj::KIND_PRIM_BOOL && s.iter().any(|&c| c > 1) {
-            return Err(unsafe { PyError::from_exc_object(bool_array_not_zero_or_one()) });
+        if item.kind == ctypeobj::KIND_PRIM_BOOL {
+            must_be_string_of_zero_or_one(s)?;
         }
         unsafe {
             // `copy_string_to_raw` — residual memcpy of the initializer.
@@ -753,12 +753,14 @@ unsafe fn accept_movable_str(
     Ok(true)
 }
 
-/// `W_CTypePointer._must_be_string_of_zero_or_one`.
+/// `W_CTypePtrOrArray._must_be_string_of_zero_or_one`.
 fn must_be_string_of_zero_or_one(value: &[u8]) -> Result<(), PyError> {
-    if value.iter().any(|&c| c > 1) {
-        return Err(PyError::value_error(
-            "an array of _Bool can only contain \\x00 or \\x01",
-        ));
+    let mut i = 0;
+    while i < value.len() {
+        if value[i] > 1 {
+            return Err(unsafe { PyError::from_exc_object(bool_array_not_zero_or_one()) });
+        }
+        i += 1;
     }
     Ok(())
 }
@@ -854,14 +856,19 @@ majit_rlib::rffi::llexternal!(
     majit_rlib::rffi::INT
 );
 
-unsafe extern "C" {
+majit_rlib::rffi::llexternal!(
     #[cfg_attr(windows, link_name = "_dup")]
-    #[cfg_attr(not(windows), link_name = "dup")]
-    fn rffi_dup(fd: c_int) -> c_int;
+    pub rffi_dup = "dup",
+    [majit_rlib::rffi::INT],
+    majit_rlib::rffi::INT,
+    save_err = majit_rlib::rffi::RFFI_SAVE_ERRNO
+);
+majit_rlib::rffi::llexternal!(
     #[cfg_attr(windows, link_name = "_close")]
-    #[cfg_attr(not(windows), link_name = "close")]
-    fn rffi_close(fd: c_int) -> c_int;
-}
+    pub rffi_close = "close",
+    [majit_rlib::rffi::INT],
+    majit_rlib::rffi::INT
+);
 
 /// The slot `W_IOBase.cffi_fileobj` is here: the address `fdopen` returned,
 /// as an ordinary integer.
@@ -881,6 +888,23 @@ fn lock_open_files() -> std::sync::MutexGuard<'static, HashSet<usize>> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// The set and its lock are host library objects with no graph to look
+/// inside, so each use of them is one opaque call.
+#[majit_macros::dont_look_inside]
+pub(crate) fn open_files_contains(address: usize) -> bool {
+    lock_open_files().contains(&address)
+}
+
+#[majit_macros::dont_look_inside]
+pub(crate) fn open_files_add(address: usize) {
+    lock_open_files().insert(address);
+}
+
+#[majit_macros::dont_look_inside]
+pub(crate) fn open_files_remove(address: usize) {
+    lock_open_files().remove(&address);
+}
+
 /// The C `FILE` this stream already holds, if it holds one this module made.
 fn held_file(w_fileobj: PyObjectRef) -> Option<usize> {
     let w_held = pyre_interpreter::baseobjspace::getdictvalue_native(w_fileobj, CFFI_FILEOBJ_SLOT)?;
@@ -888,7 +912,11 @@ fn held_file(w_fileobj: PyObjectRef) -> Option<usize> {
         return None;
     }
     let address = unsafe { pyre_object::intobject::w_int_get_value(w_held) } as usize;
-    lock_open_files().contains(&address).then_some(address)
+    if open_files_contains(address) {
+        Some(address)
+    } else {
+        None
+    }
 }
 
 /// `W_CTypePointer.prepare_file` — a stream answers with the C `FILE` over
@@ -932,7 +960,10 @@ fn prepare_file_argument(w_fileobj: PyObjectRef) -> Result<*mut c_void, PyError>
     // side leaves the other usable.
     let fd = unsafe { rffi_dup(fd as c_int) };
     if fd < 0 {
-        return Err(PyError::os_error_with_errno(errno(), "dup failed"));
+        return Err(PyError::os_error_with_errno(
+            majit_rlib::rposix::get_saved_errno(),
+            "dup failed",
+        ));
     }
     let llf = unsafe { rffi_fdopen(fd, mode.as_ptr() as majit_rlib::rffi::CCHARP) };
     if llf.is_null() {
@@ -943,7 +974,7 @@ fn prepare_file_argument(w_fileobj: PyObjectRef) -> Result<*mut c_void, PyError>
     unsafe { rffi_setbuf(llf, std::ptr::null_mut()) };
 
     let address = llf as usize;
-    lock_open_files().insert(address);
+    open_files_add(address);
     let handle_slot = mode_slot + 1;
     let _ = roots.pin_root(pyre_object::w_int_new(address as i64));
     pyre_interpreter::baseobjspace::setdictvalue(
@@ -960,16 +991,11 @@ pub fn close_cffi_fileobj(mut w_fileobj: PyObjectRef) {
     let Some(address) = pyre_object::with_roots!(w_fileobj => held_file(w_fileobj)) else {
         return;
     };
-    lock_open_files().remove(&address);
+    open_files_remove(address);
     let _ = pyre_interpreter::baseobjspace::setdictvalue(
         w_fileobj,
         CFFI_FILEOBJ_SLOT,
         pyre_object::w_none(),
     );
     unsafe { rffi_fclose(address as FILEP) };
-}
-
-/// `rposix.get_saved_errno()`.
-fn errno() -> i32 {
-    std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
 }
