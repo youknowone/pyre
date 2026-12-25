@@ -6005,6 +6005,7 @@ fn return_token_to_lltype(token: Option<&str>) -> Option<LowLevelType> {
             Some(crate::translator::rtyper::lltypesystem::rstr::STRPTR.clone())
         }
         Some("bool") => Some(LowLevelType::Bool),
+        Some("char") => Some(LowLevelType::UniChar),
         Some(s) if crate::front::mir::int_result_token_kind(s) == Some(true) => {
             Some(LowLevelType::Signed)
         }
@@ -28150,6 +28151,16 @@ mod tests {
             ),
             other => panic!("expected SomeBool, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn residual_return_shell_char_token_is_a_code_point() {
+        use crate::annotator::model::SomeValue;
+        let shell = residual_return_shell(Some("char")).expect("a char residual has a shell");
+        assert!(
+            matches!(shell, SomeValue::UnicodeCodePoint(_)),
+            "`ord` takes a code point, got {shell:?}"
+        );
     }
 
     #[test]
