@@ -28121,12 +28121,19 @@ mod metainterp_static_data_tests {
         use crate::jitcode::{JitArgKind, JitCodeBuilder};
         use crate::jitexc::JitException;
 
-        // The first addition executes while tracing. Cancellation must finish
+        // The first addition executes while tracing, and the length is tested
+        // when the empty call changes the frame. Cancellation must finish
         // the second addition and return through the caller's own register
         // bank: 40 + 1 + 1 + 100 = 142. Restarting the callee repeats an effect;
         // dropping it loses its return and the caller's continuation.
+        let mut empty = JitCodeBuilder::new();
+        empty.void_return();
+        let empty = empty.finish();
+        empty.set_index(2);
         let mut callee = JitCodeBuilder::new();
+        let empty_index = callee.add_sub_jitcode(empty);
         callee.record_binop_i(0, OpCode::IntAdd, 0, 1);
+        callee.inline_call(empty_index);
         callee.record_binop_i(0, OpCode::IntAdd, 0, 1);
         callee.int_return(0);
         let mut portal = JitCodeBuilder::new();
@@ -28177,8 +28184,8 @@ mod metainterp_static_data_tests {
             crate::TraceAction::SwitchToBlackhole(stb)
                 if stb.reason == counters::ABORT_TOO_LONG && !stb.raising_exception
         ));
-        assert_eq!(meta.framestack.get_mut().len(), 2);
-        let i0 = meta.framestack.get_mut().frames.last().unwrap().int_regs[0].unwrap();
+        assert_eq!(meta.framestack.get_mut().len(), 3);
+        let i0 = meta.framestack.get_mut().frames[1].int_regs[0].unwrap();
         assert_eq!(meta.tracing.as_ref().unwrap().box_bits(i0), Some(41));
         let mut builder = crate::blackhole::build_inline_call_only_bh_builder(&[(
             "recursive_call_v/iIRFIRF",
@@ -28263,9 +28270,15 @@ mod metainterp_static_data_tests {
         // blackhole.py convert_and_run_from_pyjitpl distinguishes a caught
         // last exception from one that SwitchToBlackhole is still raising.
         for raising_exception in [false, true] {
+            let mut callee = JitCodeBuilder::new();
+            callee.last_exc_value(0);
+            callee.ref_return(0);
+            let callee = callee.finish();
+            callee.set_index(1);
             let mut portal = JitCodeBuilder::new();
+            let callee_index = portal.add_sub_jitcode(callee);
             portal.record_binop_i(0, OpCode::IntAdd, 0, 1);
-            portal.last_exc_value(0);
+            portal.inline_call_r_r(callee_index, &[], Some(0));
             portal.ref_return(0);
             let portal = portal.finish();
             portal.set_index(0);
@@ -28350,6 +28363,7 @@ mod metainterp_static_data_tests {
         let callee = callee.finish();
         callee.set_index(1);
         let callee_index = portal.add_sub_jitcode(callee);
+        portal.record_binop_i(0, OpCode::IntAdd, 0, 2);
         portal.inline_call_ir_i(callee_index, &[(1, 0), (2, 1)], &[], Some(3));
         portal.record_binop_i(3, OpCode::IntAdd, 3, 0);
         portal.int_return(3);
@@ -28639,9 +28653,14 @@ mod metainterp_static_data_tests {
         use crate::jitcode::{JitArgKind, JitCodeBuilder};
         use crate::warmstate::JcFlags;
 
+        let mut empty = JitCodeBuilder::new();
+        empty.void_return();
+        let empty = empty.finish();
+        empty.set_index(1);
         let mut portal = JitCodeBuilder::new();
+        let empty_index = portal.add_sub_jitcode(empty);
         portal.record_binop_i(0, OpCode::IntAdd, 0, 1);
-        portal.record_binop_i(0, OpCode::IntAdd, 0, 1);
+        portal.inline_call(empty_index);
         portal.record_binop_i(0, OpCode::IntAdd, 0, 1);
         portal.int_return(0);
         let portal = portal.finish();
@@ -28711,7 +28730,7 @@ mod metainterp_static_data_tests {
         );
     }
 
-    /// `_interpret` runs `blackhole_if_trace_too_long` after every step, for a
+    /// `_interpret` runs `blackhole_if_trace_too_long` at every frame change, for a
     /// walk that starts at a merge point as well. An aborted attempt leaves no
     /// frame behind on the metainterpreter.
     #[test]
@@ -28719,9 +28738,15 @@ mod metainterp_static_data_tests {
         let _test_gil = crate::test_gil();
         use crate::jitcode::{JitArgKind, JitCodeBuilder};
 
+        let mut empty = JitCodeBuilder::new();
+        empty.void_return();
+        let empty = empty.finish();
+        empty.set_index(1);
         let mut portal = JitCodeBuilder::new();
+        let empty_index = portal.add_sub_jitcode(empty);
         portal.jit_merge_point(0, &[], &[], &[], &[0, 1], &[], &[]);
         portal.record_binop_i(0, OpCode::IntAdd, 0, 1);
+        portal.inline_call(empty_index);
         portal.record_binop_i(0, OpCode::IntAdd, 0, 1);
         portal.int_return(0);
         let portal = portal.finish();
@@ -28772,7 +28797,7 @@ mod metainterp_static_data_tests {
         );
 
         assert!(meta.adopt_aborted_framestack());
-        assert_eq!(meta.framestack.get_mut().len(), 1);
+        assert_eq!(meta.framestack.get_mut().len(), 2);
         meta.abort_trace(false);
         assert!(meta.framestack.get_mut().is_empty());
     }

@@ -2087,6 +2087,9 @@ pub struct JitCodeMachine<'mi, S, R> {
     /// `run_one_step` panicked where its instruction can be run again: it
     /// neither applied a call's effects nor pushed or popped a frame.
     panicked_before_effects: bool,
+    /// `finishframe_exception` found a handler. It raises `ChangeFrame` there
+    /// even when the handler belongs to the frame that raised.
+    jumped_to_handler: bool,
     walk_last_num_ops: usize,
     marker: PhantomData<(S, R)>,
 }
@@ -3282,6 +3285,7 @@ where
             walk_steps_since_growth: 0,
             committed_call_step: 0,
             panicked_before_effects: false,
+            jumped_to_handler: false,
             walk_last_num_ops: 0,
             marker: PhantomData,
         }
@@ -3632,6 +3636,7 @@ where
                 // `pyjitpl.py finishframe_exception`: jump to the
                 // `catch_exception` target. The portal catch edge already
                 // inlines `handle_operation_error`.
+                self.jumped_to_handler = true;
                 return TraceAction::Continue;
             }
             self.pop_exception_frame(ctx);
@@ -4868,21 +4873,22 @@ where
     }
 
     /// `pyjitpl.py` `MIFrame.run_one_step`: execute the frame forward,
-    /// leaving the loop only when the current frame changes (`ChangeFrame`,
-    /// a call or a return) or an instruction ends the trace. `live` and
+    /// leaving the loop only when the current frame changes (`ChangeFrame`:
+    /// a call, a return or a jump to an exception handler) or an instruction
+    /// ends the trace. `live` and
     /// `goto` advance the position in the loop itself.
     ///
-    /// Two exits sit inside the loop because the checks they answer run once
-    /// per instruction: the runaway backstop (`count_walk_step`) and the
-    /// trace-length overflow `run_to_end` answers, which is left to that
-    /// caller. A `goto` counts toward the backstop too, so a cycle of `live`
-    /// and `goto` alone still reaches it.
+    /// The trace length is not tested here. `_interpret` runs
+    /// `blackhole_if_trace_too_long` after this returns, so `run_to_end`
+    /// tests it once per frame change. `count_walk_step` runs once per
+    /// instruction, a `goto` included.
     pub fn run_one_step(&mut self, ctx: &mut TraceCtx, sym: &mut S, runtime: &R) -> TraceAction {
         self.install_replace_frames(ctx);
         // SAFETY: the guard is a local of this call and `ctx` is borrowed for
         // longer, so it is dropped while the `TraceCtx` it names is alive.
         let _clear = unsafe { ClearReplaceFrames::new(ctx) };
         let depth = self.frames.len();
+        self.jumped_to_handler = false;
         loop {
             let Some(frame) = self.frames.frames.last_mut() else {
                 return TraceAction::Continue;
@@ -4917,7 +4923,7 @@ where
             let action = self.execute_one_instruction(ctx, sym, runtime);
             if !matches!(action, TraceAction::Continue)
                 || self.frames.len() != depth
-                || ctx.is_too_long()
+                || self.jumped_to_handler
             {
                 return action;
             }
