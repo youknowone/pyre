@@ -1380,10 +1380,7 @@ fn voidp_matches_ccharp_shape_not_identity() {
 /// `get_ll_dict`).
 #[test]
 fn interior_header_base_stamps_concrete_array_on_local_and_entries() {
-    use super::{
-        AccumulatorFacts, InteriorFieldAlias, InteriorHeader, Lowering, RootStackAnalyzer,
-        RootStackState, harvest_declared_gc_facts, no_immutable_fields,
-    };
+    use super::{InteriorFieldAlias, InteriorHeader};
     use crate::model::{FieldDescriptor, ValueType};
     use crate::translator::rtyper::lltypesystem::lltype::{
         Array, GCREF, LowLevelType, Ptr, PtrTarget, Struct,
@@ -1412,32 +1409,8 @@ fn interior_header_base_stamps_concrete_array_on_local_and_entries() {
         "locals": {"arg_count": 0, "locals": []}, "body": [], "span": span
     }))
     .unwrap();
-    let dont_look_inside = std::collections::HashSet::new();
-    let accum = AccumulatorFacts::build(&llbc, &body);
-    let tombstoned = std::collections::HashSet::new();
-    let gc_struct_ids_llbc = harvest_declared_gc_facts(&llbc).gc_struct_ids();
-    let raw_alloc = std::collections::HashSet::<String>::new();
-    let root_state = RootStackState::new(&llbc);
-    let root_stack = RootStackAnalyzer::new(&llbc, &root_state);
-    let mut lowering = Lowering::new(
-        &llbc,
-        "fixture".into(),
-        &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        None,
-        &dont_look_inside,
-        crate::front::mir::empty_hint_set(),
-        &tombstoned,
-        &gc_struct_ids_llbc,
-        no_immutable_fields(),
-        &raw_alloc,
-        &accum,
-        &root_stack,
-        false,
-        false,
-    )
-    .unwrap();
+    let inputs = crate::front::mir::tests::LoweringInputs::new(&llbc);
+    let mut lowering = inputs.lowering(&llbc, &body, "fixture");
 
     let local_var = crate::flowspace::model::Variable::new();
     let local_alias = InteriorFieldAlias {

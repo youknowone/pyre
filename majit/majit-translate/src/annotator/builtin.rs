@@ -4703,6 +4703,7 @@ fn someiterator_next_stub(bk: &Rc<Bookkeeper>, it: &SomeIterator) -> SomeValue {
 mod tests {
     use super::*;
     use crate::annotator::bookkeeper::Bookkeeper;
+    use crate::test_support::rtyping::initialized_rtyper;
 
     fn bk() -> Rc<Bookkeeper> {
         Rc::new(Bookkeeper::new())
@@ -4851,12 +4852,11 @@ mod tests {
     /// `PtrRepr` identity; there is no InstanceRepr→PtrRepr convert.
     #[test]
     fn dest_gcref_null_mut_family_unions_to_someptr_and_rtypes() {
-        use crate::annotator::annrpython::RPythonAnnotator;
         use crate::annotator::bookkeeper::{gcref_ptr_annotation, is_gcref_type_spelling};
         use crate::annotator::model::{SomeObjectTrait, unionof};
         use crate::flowspace::model::{Hlvalue, Variable};
         use crate::translator::rtyper::pairtype::ReprClassId;
-        use crate::translator::rtyper::rtyper::{LowLevelOpList, RPythonTyper};
+        use crate::translator::rtyper::rtyper::LowLevelOpList;
 
         let bk = bk();
         let s_null_mut = ptr_null_constant(&bk, &[], &no_kwds()).expect("ptr_null_constant");
@@ -4909,11 +4909,7 @@ mod tests {
             "family return is SomePtr(GCREF), got {family:?}"
         );
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
+        let (_ann, rtyper) = initialized_rtyper();
         let r_null = rtyper.getrepr(&s_null).expect("null member PtrRepr");
         let r_cast = rtyper.getrepr(&s_cast).expect("cast member PtrRepr");
         let r_family = rtyper.getrepr(&family).expect("family PtrRepr");

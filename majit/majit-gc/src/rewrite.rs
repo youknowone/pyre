@@ -6420,75 +6420,64 @@ mod tests {
     // ── Pending zero flush tests ──
 
     #[test]
-    fn test_pending_zero_fully_initialized() {
-        // NEW_ARRAY_CLEAR(3) + SET[0] + SET[1] + SET[2] → ZERO_ARRAY emitted
-        // with length=0 (RPython rewrite.py:754 "may be ConstInt(0)").
-        // rewrite.py consider_setarrayitem_gc requires the index
-        // to be `ConstInt` (`index_box.is_constant()` / `getint()`).
+    fn test_pending_zero_trims_initialized_ends() {
+        // NEW_ARRAY_CLEAR + SETs of constant indices → one ZERO_ARRAY that
+        // stays in place, trimmed from both ends only (`emit_pending_zeros`).
+        // `consider_setarrayitem_gc` requires a `ConstInt` index.
         //
         // malloc_zero_filled=false exercises the `clear_varsize_gc_fields`
-        // path (rewrite.py:521) that actually emits ZERO_ARRAY.
-        let arena = CompileArena::new();
-        let ro = |r| bound_operand_from_opref(r, &arena);
-        let mut rw = make_rewriter();
-        rw.malloc_zero_filled = false;
-        let new_array = Op::with_descr(
-            OpCode::NewArrayClear,
-            &[ro(OpRef::const_int(3))],
-            array_descr_int(),
-        );
-        new_array.pos().set(OpRef::ref_op(0));
-
-        let ops = vec![
-            new_array,
-            Op::with_descr(
-                OpCode::SetarrayitemGc,
-                &[
-                    ro(OpRef::ref_op(0)),
-                    ro(OpRef::const_int(0)),
-                    ro(OpRef::int_op(100)),
-                ],
+        // path that actually emits ZERO_ARRAY. item_size = 4
+        // (array_descr_int).
+        for (length, indices, byte_start, byte_length) in [
+            // Every item is written: the length "may be ConstInt(0)".
+            (3, &[0, 1, 2][..], 12, 0),
+            (4, &[0, 1], 8, 8),
+            // Index 2 falls inside the range and is zeroed before its SET.
+            (5, &[0, 2, 4], 4, 12),
+        ] {
+            let arena = CompileArena::new();
+            let ro = |r| bound_operand_from_opref(r, &arena);
+            let mut rw = make_rewriter();
+            rw.malloc_zero_filled = false;
+            let new_array = Op::with_descr(
+                OpCode::NewArrayClear,
+                &[ro(OpRef::const_int(length))],
                 array_descr_int(),
-            ),
-            Op::with_descr(
-                OpCode::SetarrayitemGc,
-                &[
-                    ro(OpRef::ref_op(0)),
-                    ro(OpRef::const_int(1)),
-                    ro(OpRef::int_op(100)),
-                ],
-                array_descr_int(),
-            ),
-            Op::with_descr(
-                OpCode::SetarrayitemGc,
-                &[
-                    ro(OpRef::ref_op(0)),
-                    ro(OpRef::const_int(2)),
-                    ro(OpRef::int_op(100)),
-                ],
-                array_descr_int(),
-            ),
-            Op::new(OpCode::Finish, &[]),
-        ];
+            );
+            new_array.pos().set(OpRef::ref_op(0));
 
-        let (result, _gcrefs, _arena) = rw.rewrite_ops_with_constants(&ops);
+            let mut ops = vec![new_array];
+            ops.extend(indices.iter().map(|&index| {
+                Op::with_descr(
+                    OpCode::SetarrayitemGc,
+                    &[
+                        ro(OpRef::ref_op(0)),
+                        ro(OpRef::const_int(index)),
+                        ro(OpRef::int_op(100)),
+                    ],
+                    array_descr_int(),
+                )
+            }));
+            ops.push(Op::new(OpCode::Finish, &[]));
 
-        // All indices were SET, so the in-place ZERO_ARRAY is rewritten
-        // to byte_length 0 — backend treats it as a no-op.
-        let zeros: Vec<_> = result
-            .iter()
-            .filter(|o| o.opcode == OpCode::ZeroArray)
-            .collect();
-        assert_eq!(zeros.len(), 1, "ZERO_ARRAY stays in place per parity");
-        assert_eq!(
-            zeros[0]
-                .arg(2)
-                .to_opref()
-                .inline_const_bits()
-                .expect("inline ConstInt"),
-            0,
-            "byte length must be 0"
-        );
+            let (result, _gcrefs, _arena) = rw.rewrite_ops_with_constants(&ops);
+
+            let zeros: Vec<_> = result
+                .iter()
+                .filter(|o| o.opcode == OpCode::ZeroArray)
+                .collect();
+            assert_eq!(zeros.len(), 1, "one ZERO_ARRAY for {indices:?}");
+            let bits = |arg: usize| {
+                zeros[0]
+                    .arg(arg)
+                    .to_opref()
+                    .inline_const_bits()
+                    .expect("inline ConstInt")
+            };
+            assert_eq!(bits(1), byte_start, "byte start for {indices:?}");
+            assert_eq!(bits(2), byte_length, "byte length for {indices:?}");
+            assert_eq!((bits(3), bits(4)), (1, 1), "scales for {indices:?}");
+        }
     }
 
     #[test]
@@ -6550,92 +6539,6 @@ mod tests {
     }
 
     #[test]
-    fn test_pending_zero_partially_initialized() {
-        // NEW_ARRAY_CLEAR(4) + SET[0] + SET[1] → ZERO_ARRAY trimmed to
-        // start=2 items, length=2 items → byte_start=8, byte_len=8.
-        // Index OpRefs 10/11 are ConstInt 0/1 per rewrite.py:514-518.
-        let arena = CompileArena::new();
-        let ro = |r| bound_operand_from_opref(r, &arena);
-        let mut rw = make_rewriter();
-        rw.malloc_zero_filled = false;
-        let new_array = Op::with_descr(
-            OpCode::NewArrayClear,
-            &[ro(OpRef::const_int(4))],
-            array_descr_int(),
-        );
-        new_array.pos().set(OpRef::ref_op(0));
-
-        let ops = vec![
-            new_array,
-            Op::with_descr(
-                OpCode::SetarrayitemGc,
-                &[
-                    ro(OpRef::ref_op(0)),
-                    ro(OpRef::const_int(0)),
-                    ro(OpRef::int_op(100)),
-                ],
-                array_descr_int(),
-            ),
-            Op::with_descr(
-                OpCode::SetarrayitemGc,
-                &[
-                    ro(OpRef::ref_op(0)),
-                    ro(OpRef::const_int(1)),
-                    ro(OpRef::int_op(100)),
-                ],
-                array_descr_int(),
-            ),
-            Op::new(OpCode::Finish, &[]),
-        ];
-
-        let (result, _gcrefs, _arena) = rw.rewrite_ops_with_constants(&ops);
-
-        let zeros: Vec<_> = result
-            .iter()
-            .filter(|o| o.opcode == OpCode::ZeroArray)
-            .collect();
-        assert_eq!(zeros.len(), 1, "should emit exactly one ZERO_ARRAY");
-        // item_size = 4 (array_descr_int), so start_items=2 → 8 bytes,
-        // length_items=2 → 8 bytes.
-        assert_eq!(
-            zeros[0]
-                .arg(1)
-                .to_opref()
-                .inline_const_bits()
-                .expect("inline ConstInt"),
-            8,
-            "byte start"
-        );
-        assert_eq!(
-            zeros[0]
-                .arg(2)
-                .to_opref()
-                .inline_const_bits()
-                .expect("inline ConstInt"),
-            8,
-            "byte length"
-        );
-        assert_eq!(
-            zeros[0]
-                .arg(3)
-                .to_opref()
-                .inline_const_bits()
-                .expect("inline ConstInt"),
-            1,
-            "scale arg(3) is 1"
-        );
-        assert_eq!(
-            zeros[0]
-                .arg(4)
-                .to_opref()
-                .inline_const_bits()
-                .expect("inline ConstInt"),
-            1,
-            "scale arg(4) is 1"
-        );
-    }
-
-    #[test]
     fn test_pending_zero_flushed_at_guard() {
         // Guard forces pending zero flush even if no indices were SET.
         let arena = CompileArena::new();
@@ -6682,84 +6585,6 @@ mod tests {
         );
         assert_eq!(
             zero.arg(2)
-                .to_opref()
-                .inline_const_bits()
-                .expect("inline ConstInt"),
-            12,
-            "byte length"
-        );
-    }
-
-    #[test]
-    fn test_pending_zero_gap_in_middle() {
-        // NEW_ARRAY_CLEAR(5) + SET[0] + SET[2] + SET[4] — RPython does
-        // trim-from-both-ends only (no middle splitting): start=1 (skip
-        // index 0), stop=4 (skip index 4), length=3.  Index 2 falls
-        // inside the zero range and is re-zeroed before the SET.
-        // Index OpRefs 10/12/14 hold ConstInt 0/2/4 per rewrite.py:514-518.
-        let arena = CompileArena::new();
-        let ro = |r| bound_operand_from_opref(r, &arena);
-        let mut rw = make_rewriter();
-        rw.malloc_zero_filled = false;
-        let new_array = Op::with_descr(
-            OpCode::NewArrayClear,
-            &[ro(OpRef::const_int(5))],
-            array_descr_int(),
-        );
-        new_array.pos().set(OpRef::ref_op(0));
-
-        let ops = vec![
-            new_array,
-            Op::with_descr(
-                OpCode::SetarrayitemGc,
-                &[
-                    ro(OpRef::ref_op(0)),
-                    ro(OpRef::const_int(0)),
-                    ro(OpRef::int_op(100)),
-                ],
-                array_descr_int(),
-            ),
-            Op::with_descr(
-                OpCode::SetarrayitemGc,
-                &[
-                    ro(OpRef::ref_op(0)),
-                    ro(OpRef::const_int(2)),
-                    ro(OpRef::int_op(100)),
-                ],
-                array_descr_int(),
-            ),
-            Op::with_descr(
-                OpCode::SetarrayitemGc,
-                &[
-                    ro(OpRef::ref_op(0)),
-                    ro(OpRef::const_int(4)),
-                    ro(OpRef::int_op(100)),
-                ],
-                array_descr_int(),
-            ),
-            Op::new(OpCode::Finish, &[]),
-        ];
-
-        let (result, _gcrefs, _arena) = rw.rewrite_ops_with_constants(&ops);
-
-        let zeros: Vec<_> = result
-            .iter()
-            .filter(|o| o.opcode == OpCode::ZeroArray)
-            .collect();
-        assert_eq!(zeros.len(), 1, "rewrite.py:719 emits one ZERO_ARRAY");
-        // start_items=1 → 4 bytes, length_items=3 → 12 bytes.
-        assert_eq!(
-            zeros[0]
-                .arg(1)
-                .to_opref()
-                .inline_const_bits()
-                .expect("inline ConstInt"),
-            4,
-            "byte start"
-        );
-        assert_eq!(
-            zeros[0]
-                .arg(2)
                 .to_opref()
                 .inline_const_bits()
                 .expect("inline ConstInt"),

@@ -2937,25 +2937,24 @@ mod tests {
         Block, ConstValue, Constant, FunctionGraph, GraphKey, GraphRef, Hlvalue, HostObject, Link,
         Variable, c_last_exception,
     };
+    use crate::test_support::rtyping::typed_var;
     use crate::translator::rtyper::lltypesystem::lltype;
     use crate::translator::translator::TranslationContext;
     use std::cell::RefCell;
     use std::rc::Rc;
 
     fn signed_var() -> Variable {
-        let v = Variable::new();
-        v.set_concretetype(Some(lltype::LowLevelType::Signed));
+        let v = typed_var(lltype::LowLevelType::Signed);
         v
     }
 
     fn fn_ptr_var() -> Variable {
-        let v = Variable::new();
-        v.set_concretetype(Some(lltype::LowLevelType::Ptr(Box::new(lltype::Ptr {
+        let v = typed_var(lltype::LowLevelType::Ptr(Box::new(lltype::Ptr {
             TO: lltype::PtrTarget::Func(lltype::FuncType {
                 args: vec![lltype::LowLevelType::Signed],
                 result: lltype::LowLevelType::Signed,
             }),
-        }))));
+        })));
         v
     }
 
@@ -2966,8 +2965,7 @@ mod tests {
     #[test]
     fn get_graph_reads_llptr_funcobj_graph() {
         let start = Block::shared(vec![]);
-        let ret = Variable::new();
-        ret.set_concretetype(Some(lltype::LowLevelType::Void));
+        let ret = typed_var(lltype::LowLevelType::Void);
         let graph: GraphRef = Rc::new(RefCell::new(FunctionGraph::with_return_var(
             "callee",
             start,

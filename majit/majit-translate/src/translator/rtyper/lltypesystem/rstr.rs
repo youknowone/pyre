@@ -15215,6 +15215,9 @@ pub(crate) fn sub_helper_funcptr_constant(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::rtyping::{
+        called_function, empty_llops, initialized_rtyper, operation, typed_var,
+    };
 
     /// `STR` resolves to a GcStruct named `rpy_string` with the two
     /// upstream fields `(hash: Signed, chars: Array(Char, ...))` and
@@ -17583,13 +17586,7 @@ mod tests {
             .collect();
         assert_eq!(start_ops, vec!["getsubstruct", "direct_call"]);
 
-        // direct_call's first arg must be a funcptr Constant (LLPtr).
-        let direct_call_op = &startblock.operations[1];
-        let Hlvalue::Constant(c_func) = &direct_call_op.args[0] else {
-            panic!("direct_call arg[0] must be a Constant funcptr");
-        };
-        let dbg = format!("{:?}", c_func.value);
-        assert!(dbg.contains("LLPtr"), "expected LLPtr funcptr, got {dbg}");
+        assert_eq!(called_function(&startblock.operations[1]), "_hash_string");
     }
 
     /// `_ll_strhash` synthesised against `Ptr(STR)` produces a
@@ -19449,37 +19446,23 @@ mod tests {
         use crate::translator::rtyper::pairtype::pair_rtype_mod;
         use crate::translator::rtyper::rint::unsigned_repr;
         use crate::translator::rtyper::rstr::string_repr;
-        use crate::translator::rtyper::rtyper::LowLevelOpList;
-        use std::cell::RefCell;
-        use std::rc::Rc;
         use std::sync::Arc;
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
-        let v_fmt = Variable::new();
-        v_fmt.set_concretetype(Some(STRPTR.clone()));
-        let v_n = Variable::new();
-        v_n.set_concretetype(Some(LowLevelType::Unsigned));
-        let v_result = Variable::new();
-        v_result.set_concretetype(Some(STRPTR.clone()));
-        let hop = HighLevelOp::new(
-            rtyper.clone(),
-            SpaceOperation::new(
-                "mod".to_string(),
-                vec![
-                    Hlvalue::Variable(v_fmt.clone()),
-                    Hlvalue::Variable(v_n.clone()),
-                ],
-                Hlvalue::Variable(v_result),
-            ),
-            Vec::new(),
-            llops.clone(),
+        let (_ann, rtyper) = initialized_rtyper();
+        let llops = empty_llops(&rtyper);
+        let v_fmt = typed_var(STRPTR.clone());
+        let v_n = typed_var(LowLevelType::Unsigned);
+        let v_result = typed_var(STRPTR.clone());
+        let hop = operation(
+            &rtyper,
+            &llops,
+            "mod",
+            vec![
+                Hlvalue::Variable(v_fmt.clone()),
+                Hlvalue::Variable(v_n.clone()),
+            ],
+            Hlvalue::Variable(v_result),
         );
-        hop.args_v.borrow_mut().extend(hop.spaceop.args.clone());
         let mut s_fmt = SomeString::new(false, false);
         s_fmt.inner.base.const_box = Some(Constant::new(ConstValue::ByteStr(b"%x".to_vec())));
         hop.args_s.borrow_mut().extend([
@@ -19568,37 +19551,23 @@ mod tests {
         use crate::translator::rtyper::pairtype::pair_rtype_mod;
         use crate::translator::rtyper::rint::signed_repr;
         use crate::translator::rtyper::rstr::string_repr;
-        use crate::translator::rtyper::rtyper::LowLevelOpList;
-        use std::cell::RefCell;
-        use std::rc::Rc;
         use std::sync::Arc;
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
-        let v_fmt = Variable::new();
-        v_fmt.set_concretetype(Some(STRPTR.clone()));
-        let v_n = Variable::new();
-        v_n.set_concretetype(Some(LowLevelType::Signed));
-        let v_result = Variable::new();
-        v_result.set_concretetype(Some(STRPTR.clone()));
-        let hop = HighLevelOp::new(
-            rtyper.clone(),
-            SpaceOperation::new(
-                "mod".to_string(),
-                vec![
-                    Hlvalue::Variable(v_fmt.clone()),
-                    Hlvalue::Variable(v_n.clone()),
-                ],
-                Hlvalue::Variable(v_result),
-            ),
-            Vec::new(),
-            llops.clone(),
+        let (_ann, rtyper) = initialized_rtyper();
+        let llops = empty_llops(&rtyper);
+        let v_fmt = typed_var(STRPTR.clone());
+        let v_n = typed_var(LowLevelType::Signed);
+        let v_result = typed_var(STRPTR.clone());
+        let hop = operation(
+            &rtyper,
+            &llops,
+            "mod",
+            vec![
+                Hlvalue::Variable(v_fmt.clone()),
+                Hlvalue::Variable(v_n.clone()),
+            ],
+            Hlvalue::Variable(v_result),
         );
-        hop.args_v.borrow_mut().extend(hop.spaceop.args.clone());
         let mut s_fmt = SomeString::new(false, false);
         s_fmt.inner.base.const_box = Some(Constant::new(ConstValue::ByteStr(b"%x".to_vec())));
         hop.args_s.borrow_mut().extend([
@@ -19646,37 +19615,23 @@ mod tests {
         use crate::annotator::model::{SomeInteger, SomeString, SomeValue};
         use crate::translator::rtyper::rint::unsigned_repr;
         use crate::translator::rtyper::rstr::string_repr;
-        use crate::translator::rtyper::rtyper::LowLevelOpList;
-        use std::cell::RefCell;
-        use std::rc::Rc;
         use std::sync::Arc;
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
-        let v_fmt = Variable::new();
-        v_fmt.set_concretetype(Some(STRPTR.clone()));
-        let v_n = Variable::new();
-        v_n.set_concretetype(Some(LowLevelType::Unsigned));
-        let v_result = Variable::new();
-        v_result.set_concretetype(Some(STRPTR.clone()));
-        let hop = HighLevelOp::new(
-            rtyper.clone(),
-            SpaceOperation::new(
-                "mod".to_string(),
-                vec![
-                    Hlvalue::Variable(v_fmt.clone()),
-                    Hlvalue::Variable(v_n.clone()),
-                ],
-                Hlvalue::Variable(v_result),
-            ),
-            Vec::new(),
-            llops.clone(),
+        let (_ann, rtyper) = initialized_rtyper();
+        let llops = empty_llops(&rtyper);
+        let v_fmt = typed_var(STRPTR.clone());
+        let v_n = typed_var(LowLevelType::Unsigned);
+        let v_result = typed_var(STRPTR.clone());
+        let hop = operation(
+            &rtyper,
+            &llops,
+            "mod",
+            vec![
+                Hlvalue::Variable(v_fmt.clone()),
+                Hlvalue::Variable(v_n.clone()),
+            ],
+            Hlvalue::Variable(v_result),
         );
-        hop.args_v.borrow_mut().extend(hop.spaceop.args.clone());
         let mut s_fmt = SomeString::new(false, false);
         s_fmt.inner.base.const_box = Some(Constant::new(ConstValue::UniStr("%x".to_string())));
         hop.args_s.borrow_mut().extend([
@@ -19706,37 +19661,23 @@ mod tests {
         use crate::translator::rtyper::pairtype::pair_rtype_mod;
         use crate::translator::rtyper::rint::unsigned_repr;
         use crate::translator::rtyper::rstr::string_repr;
-        use crate::translator::rtyper::rtyper::LowLevelOpList;
-        use std::cell::RefCell;
-        use std::rc::Rc;
         use std::sync::Arc;
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
-        let v_fmt = Variable::new();
-        v_fmt.set_concretetype(Some(STRPTR.clone()));
-        let v_n = Variable::new();
-        v_n.set_concretetype(Some(LowLevelType::Unsigned));
-        let v_result = Variable::new();
-        v_result.set_concretetype(Some(STRPTR.clone()));
-        let hop = HighLevelOp::new(
-            rtyper.clone(),
-            SpaceOperation::new(
-                "mod".to_string(),
-                vec![
-                    Hlvalue::Variable(v_fmt.clone()),
-                    Hlvalue::Variable(v_n.clone()),
-                ],
-                Hlvalue::Variable(v_result),
-            ),
-            Vec::new(),
-            llops.clone(),
+        let (_ann, rtyper) = initialized_rtyper();
+        let llops = empty_llops(&rtyper);
+        let v_fmt = typed_var(STRPTR.clone());
+        let v_n = typed_var(LowLevelType::Unsigned);
+        let v_result = typed_var(STRPTR.clone());
+        let hop = operation(
+            &rtyper,
+            &llops,
+            "mod",
+            vec![
+                Hlvalue::Variable(v_fmt.clone()),
+                Hlvalue::Variable(v_n.clone()),
+            ],
+            Hlvalue::Variable(v_result),
         );
-        hop.args_v.borrow_mut().extend(hop.spaceop.args.clone());
         let mut s_fmt = SomeString::new(false, false);
         s_fmt.inner.base.const_box = Some(Constant::new(ConstValue::ByteStr(b"<\xff%x>".to_vec())));
         hop.args_s.borrow_mut().extend([

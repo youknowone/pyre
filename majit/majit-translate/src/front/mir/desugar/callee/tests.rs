@@ -24,6 +24,13 @@ use crate::front::mir::tests::{
 };
 use crate::model::OpKind;
 
+fn span() -> serde_json::Value {
+    serde_json::json!({
+        "data": {"file_id": 0, "beg": {"line": 0, "col": 0}, "end": {"line": 0, "col": 0}},
+        "generated_from_span": null
+    })
+}
+
 /// Every row of the fn-pointer family decision, including the two the
 /// fixture corpus structurally cannot reach: it declares one fn-pointer
 /// alias (`HostCallback`) and that alias is safe, so no corpus-driven
@@ -3336,12 +3343,6 @@ fn add_dest_single_deref_guard_classifies_uses() {
     // fixture defines `_1` with one bare-local write (standing in for
     // the `add` call, which the guard counts the same as any other
     // bare-local definition) and varies how `_1` is then used.
-    let span = || {
-        serde_json::json!({
-            "data": {"file_id": 0, "beg": {"line": 0, "col": 0}, "end": {"line": 0, "col": 0}},
-            "generated_from_span": null
-        })
-    };
     let ty = || serde_json::json!({"Deduplicated": 0});
     let place_local = |i: u64| serde_json::json!({"kind": {"Local": i}, "ty": ty()});
     let deref_place = |i: u64| {
@@ -3580,12 +3581,6 @@ fn format_str_locals_declines_a_mut_borrowed_format_string() {
 #[test]
 fn add_dest_struct_field_guard_classifies_uses() {
     use majit_charon_reader::ullbc::Unstructured;
-    let span = || {
-        serde_json::json!({
-            "data": {"file_id": 0, "beg": {"line": 0, "col": 0}, "end": {"line": 0, "col": 0}},
-            "generated_from_span": null
-        })
-    };
     let ty = || serde_json::json!({"Deduplicated": 0});
     let place_local = |i: u64| serde_json::json!({"kind": {"Local": i}, "ty": ty()});
     let deref_place = |i: u64| {
@@ -3874,12 +3869,6 @@ fn add_dest_struct_field_guard_classifies_uses() {
 #[test]
 fn add_dest_struct_field_guard_accepts_ptr_write_of_dest() {
     use majit_charon_reader::ullbc::Unstructured;
-    let span = || {
-        serde_json::json!({
-            "data": {"file_id": 0, "beg": {"line": 0, "col": 0}, "end": {"line": 0, "col": 0}},
-            "generated_from_span": null
-        })
-    };
     let ty = || serde_json::json!({"Deduplicated": 0});
     let adt = || adt_ty(0);
     let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});

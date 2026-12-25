@@ -3510,6 +3510,7 @@ impl fmt::Display for SimplePointerRepr {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::rtyping::{empty_llops, initialized_rtyper, operation, typed_var};
     use std::cell::RefCell;
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
@@ -3638,7 +3639,7 @@ mod tests {
     }
 
     fn empty_hop(rtyper: &Rc<RPythonTyper>, opname: &str) -> HighLevelOp {
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
+        let llops = empty_llops(&rtyper);
         HighLevelOp::new(
             rtyper.clone(),
             SpaceOperation::new(
@@ -3861,8 +3862,7 @@ mod tests {
         let r_signed: Arc<dyn Repr> = Arc::new(TestRepr::new(LowLevelType::Signed, "SignedRepr"));
         let (_ann, rtyper) = live_rtyper_for_hop();
         let hop = empty_hop(&rtyper, "getattr");
-        let v_ptr = Variable::new();
-        v_ptr.set_concretetype(Some(LowLevelType::Ptr(Box::new(ptr.clone()))));
+        let v_ptr = typed_var(LowLevelType::Ptr(Box::new(ptr.clone())));
         hop.args_v
             .borrow_mut()
             .extend([Hlvalue::Variable(v_ptr), void_field_const("x")]);
@@ -3896,8 +3896,7 @@ mod tests {
         let r_signed: Arc<dyn Repr> = Arc::new(TestRepr::new(LowLevelType::Signed, "SignedRepr"));
         let (_ann, rtyper) = live_rtyper_for_hop();
         let hop = empty_hop(&rtyper, "setattr");
-        let v_ptr = Variable::new();
-        v_ptr.set_concretetype(Some(LowLevelType::Ptr(Box::new(ptr.clone()))));
+        let v_ptr = typed_var(LowLevelType::Ptr(Box::new(ptr.clone())));
         hop.args_v.borrow_mut().extend([
             Hlvalue::Variable(v_ptr),
             void_field_const("x"),
@@ -3954,8 +3953,7 @@ mod tests {
         let r_inner: Arc<dyn Repr> = Arc::new(PtrRepr::new(inner.clone()));
         let (_ann, rtyper) = live_rtyper_for_hop();
         let hop = empty_hop(&rtyper, "getattr");
-        let v_ptr = Variable::new();
-        v_ptr.set_concretetype(Some(LowLevelType::Ptr(Box::new(outer.clone()))));
+        let v_ptr = typed_var(LowLevelType::Ptr(Box::new(outer.clone())));
         hop.args_v
             .borrow_mut()
             .extend([Hlvalue::Variable(v_ptr), void_field_const("x")]);
@@ -3984,8 +3982,7 @@ mod tests {
         let r_signed: Arc<dyn Repr> = Arc::new(TestRepr::new(LowLevelType::Signed, "SignedRepr"));
         let (_ann, rtyper) = live_rtyper_for_hop();
         let hop = empty_hop(&rtyper, "getattr");
-        let v_ptr = Variable::new();
-        v_ptr.set_concretetype(Some(LowLevelType::Ptr(Box::new(outer.clone()))));
+        let v_ptr = typed_var(LowLevelType::Ptr(Box::new(outer.clone())));
         hop.args_v
             .borrow_mut()
             .extend([Hlvalue::Variable(v_ptr), void_field_const("y")]);
@@ -4039,8 +4036,7 @@ mod tests {
         let r_nested: Arc<dyn Repr> = Arc::new(PtrRepr::new(nested_ptr.clone()));
         let (_ann, rtyper) = live_rtyper_for_hop();
         let hop = empty_hop(&rtyper, "getattr");
-        let v_ptr = Variable::new();
-        v_ptr.set_concretetype(Some(LowLevelType::Ptr(Box::new(outer_ptr.clone()))));
+        let v_ptr = typed_var(LowLevelType::Ptr(Box::new(outer_ptr.clone())));
         hop.args_v
             .borrow_mut()
             .extend([Hlvalue::Variable(v_ptr), void_field_const("nested")]);
@@ -4070,8 +4066,7 @@ mod tests {
         let r_signed: Arc<dyn Repr> = Arc::new(TestRepr::new(LowLevelType::Signed, "SignedRepr"));
         let (_ann, rtyper) = live_rtyper_for_hop();
         let hop = empty_hop(&rtyper, "setattr");
-        let v_ptr = Variable::new();
-        v_ptr.set_concretetype(Some(LowLevelType::Ptr(Box::new(outer.clone()))));
+        let v_ptr = typed_var(LowLevelType::Ptr(Box::new(outer.clone())));
         hop.args_v.borrow_mut().extend([
             Hlvalue::Variable(v_ptr),
             void_field_const("y"),
@@ -4113,8 +4108,7 @@ mod tests {
         let r_signed: Arc<dyn Repr> = Arc::new(TestRepr::new(LowLevelType::Signed, "SignedRepr"));
         let (_ann, rtyper) = live_rtyper_for_hop();
         let hop = empty_hop(&rtyper, "simple_call");
-        let v_func = Variable::new();
-        v_func.set_concretetype(Some(LowLevelType::Ptr(Box::new(ptr.clone()))));
+        let v_func = typed_var(LowLevelType::Ptr(Box::new(ptr.clone())));
         hop.args_v.borrow_mut().extend([
             Hlvalue::Variable(v_func),
             Hlvalue::Constant(Constant::with_concretetype(
@@ -4178,25 +4172,20 @@ mod tests {
             rtyper.clone(),
             Some(caller_start.clone()),
         )));
-        let v_result = Variable::new();
-        v_result.set_concretetype(Some(func_type.result.clone()));
-        let hop = HighLevelOp::new(
-            rtyper.clone(),
-            SpaceOperation::new(
-                "simple_call",
-                vec![
-                    Hlvalue::Constant(c_func),
-                    Hlvalue::Constant(Constant::with_concretetype(
-                        ConstValue::Int(5),
-                        LowLevelType::Signed,
-                    )),
-                ],
-                Hlvalue::Variable(v_result),
-            ),
-            Vec::new(),
-            llops.clone(),
+        let v_result = typed_var(func_type.result.clone());
+        let hop = operation(
+            &rtyper,
+            &llops,
+            "simple_call",
+            vec![
+                Hlvalue::Constant(c_func),
+                Hlvalue::Constant(Constant::with_concretetype(
+                    ConstValue::Int(5),
+                    LowLevelType::Signed,
+                )),
+            ],
+            Hlvalue::Variable(v_result),
         );
-        hop.args_v.borrow_mut().extend(hop.spaceop.args.clone());
         hop.args_s.borrow_mut().extend([
             SomeValue::Ptr(SomePtr::new(r_ptr.ptrtype().clone())),
             SomeValue::Integer(SomeInteger::new(false, false)),
@@ -4260,8 +4249,7 @@ mod tests {
         let (_ann, rtyper) = live_rtyper_for_hop();
         let r_signed = rtyper.getprimitiverepr(&LowLevelType::Signed).unwrap();
         let hop = empty_hop(&rtyper, "getitem");
-        let v_array = Variable::new();
-        v_array.set_concretetype(Some(LowLevelType::Ptr(Box::new(ptr.clone()))));
+        let v_array = typed_var(LowLevelType::Ptr(Box::new(ptr.clone())));
         hop.args_v.borrow_mut().extend([
             Hlvalue::Variable(v_array),
             Hlvalue::Constant(Constant::with_concretetype(
@@ -4297,8 +4285,7 @@ mod tests {
         let (_ann, rtyper) = live_rtyper_for_hop();
         let r_signed = rtyper.getprimitiverepr(&LowLevelType::Signed).unwrap();
         let hop = empty_hop(&rtyper, "setitem");
-        let v_array = Variable::new();
-        v_array.set_concretetype(Some(LowLevelType::Ptr(Box::new(ptr.clone()))));
+        let v_array = typed_var(LowLevelType::Ptr(Box::new(ptr.clone())));
         hop.args_v.borrow_mut().extend([
             Hlvalue::Variable(v_array),
             Hlvalue::Constant(Constant::with_concretetype(
@@ -4342,8 +4329,7 @@ mod tests {
         let r_signed = rtyper.getprimitiverepr(&LowLevelType::Signed).unwrap();
         let r_void: Arc<dyn Repr> = Arc::new(VoidRepr::new());
         let hop = empty_hop(&rtyper, opname);
-        let v_array = Variable::new();
-        v_array.set_concretetype(Some(LowLevelType::Ptr(Box::new(ptr.clone()))));
+        let v_array = typed_var(LowLevelType::Ptr(Box::new(ptr.clone())));
         let mut args_v = vec![Hlvalue::Variable(v_array), void_field_const(attr)];
         let mut args_s = vec![
             SomeValue::Ptr(SomePtr::new(ptr)),
@@ -4458,8 +4444,7 @@ mod tests {
             "InteriorPtrRepr",
         ));
         let hop = empty_hop(&rtyper, "getitem");
-        let v_array = Variable::new();
-        v_array.set_concretetype(Some(LowLevelType::Ptr(Box::new(ptr.clone()))));
+        let v_array = typed_var(LowLevelType::Ptr(Box::new(ptr.clone())));
         hop.args_v.borrow_mut().extend([
             Hlvalue::Variable(v_array),
             Hlvalue::Constant(Constant::with_concretetype(
@@ -4502,10 +4487,8 @@ mod tests {
             "InteriorPtrRepr",
         ));
         let hop = empty_hop(&rtyper, "getitem");
-        let v_array = Variable::new();
-        v_array.set_concretetype(Some(LowLevelType::Ptr(Box::new(ptr.clone()))));
-        let v_index = Variable::new();
-        v_index.set_concretetype(Some(LowLevelType::Unsigned));
+        let v_array = typed_var(LowLevelType::Ptr(Box::new(ptr.clone())));
+        let v_index = typed_var(LowLevelType::Unsigned);
         hop.args_v
             .borrow_mut()
             .extend([Hlvalue::Variable(v_array), Hlvalue::Variable(v_index)]);
@@ -4553,8 +4536,7 @@ mod tests {
         let (_ann, rtyper) = live_rtyper_for_hop();
         let r_signed = rtyper.getprimitiverepr(&LowLevelType::Signed).unwrap();
         let hop = empty_hop(&rtyper, "getitem");
-        let v_array = Variable::new();
-        v_array.set_concretetype(Some(LowLevelType::Ptr(Box::new(ptr.clone()))));
+        let v_array = typed_var(LowLevelType::Ptr(Box::new(ptr.clone())));
         hop.args_v.borrow_mut().extend([
             Hlvalue::Variable(v_array),
             Hlvalue::Constant(Constant::with_concretetype(
@@ -4592,10 +4574,8 @@ mod tests {
         let r_ptr_dyn: Arc<dyn Repr> = r_ptr.clone();
         let (_ann, rtyper) = live_rtyper_for_hop();
         let hop = empty_hop(&rtyper, "eq");
-        let v_left = Variable::new();
-        v_left.set_concretetype(Some(LowLevelType::Ptr(Box::new(ptr.clone()))));
-        let v_right = Variable::new();
-        v_right.set_concretetype(Some(LowLevelType::Ptr(Box::new(ptr.clone()))));
+        let v_left = typed_var(LowLevelType::Ptr(Box::new(ptr.clone())));
+        let v_right = typed_var(LowLevelType::Ptr(Box::new(ptr.clone())));
         hop.args_v
             .borrow_mut()
             .extend([Hlvalue::Variable(v_left), Hlvalue::Variable(v_right)]);
@@ -4763,8 +4743,7 @@ mod tests {
         let (_ann, rtyper) = live_rtyper_for_hop();
         let r_signed = rtyper.getprimitiverepr(&LowLevelType::Signed).unwrap();
         let hop = empty_hop(&rtyper, "getitem");
-        let v_self = Variable::new();
-        v_self.set_concretetype(Some(r_iptr.lowleveltype().clone()));
+        let v_self = typed_var(r_iptr.lowleveltype().clone());
         hop.args_v.borrow_mut().extend([
             Hlvalue::Variable(v_self),
             Hlvalue::Constant(Constant::with_concretetype(
@@ -4809,8 +4788,7 @@ mod tests {
         let (_ann, rtyper) = live_rtyper_for_hop();
         let r_signed = rtyper.getprimitiverepr(&LowLevelType::Signed).unwrap();
         let hop = empty_hop(&rtyper, "setitem");
-        let v_self = Variable::new();
-        v_self.set_concretetype(Some(r_iptr.lowleveltype().clone()));
+        let v_self = typed_var(r_iptr.lowleveltype().clone());
         hop.args_v.borrow_mut().extend([
             Hlvalue::Variable(v_self),
             Hlvalue::Constant(Constant::with_concretetype(
@@ -4863,8 +4841,7 @@ mod tests {
         let (_ann, rtyper) = live_rtyper_for_hop();
         let r_signed = rtyper.getprimitiverepr(&LowLevelType::Signed).unwrap();
         let hop = empty_hop(&rtyper, "store_through_ptr");
-        let v_self = Variable::new();
-        v_self.set_concretetype(Some(r_iptr.lowleveltype().clone()));
+        let v_self = typed_var(r_iptr.lowleveltype().clone());
         hop.args_v.borrow_mut().extend([
             Hlvalue::Variable(v_self),
             Hlvalue::Constant(Constant::with_concretetype(
@@ -4912,8 +4889,7 @@ mod tests {
         let (_ann, rtyper) = live_rtyper_for_hop();
         let r_signed = rtyper.getprimitiverepr(&LowLevelType::Signed).unwrap();
         let hop = empty_hop(&rtyper, "load_through_ptr");
-        let v_self = Variable::new();
-        v_self.set_concretetype(Some(r_iptr.lowleveltype().clone()));
+        let v_self = typed_var(r_iptr.lowleveltype().clone());
         hop.args_v.borrow_mut().extend([Hlvalue::Variable(v_self)]);
         hop.args_s
             .borrow_mut()
@@ -4955,8 +4931,7 @@ mod tests {
         let r_iptr_dyn: Arc<dyn Repr> = r_iptr.clone();
         let (_ann, rtyper) = live_rtyper_for_hop();
         let hop = empty_hop(&rtyper, "interior_ptr_expose");
-        let v_self = Variable::new();
-        v_self.set_concretetype(Some(r_iptr.lowleveltype().clone()));
+        let v_self = typed_var(r_iptr.lowleveltype().clone());
         hop.args_v.borrow_mut().extend([
             Hlvalue::Variable(v_self.clone()),
             Hlvalue::Constant(Constant::with_concretetype(
@@ -5013,8 +4988,7 @@ mod tests {
         let (_ann, rtyper) = live_rtyper_for_hop();
         let r_obj: Arc<dyn Repr> = Arc::new(TestRepr::new(obj, "PtrRepr"));
         let hop = empty_hop(&rtyper, "getattr");
-        let v_self = Variable::new();
-        v_self.set_concretetype(Some(r_iptr.lowleveltype().clone()));
+        let v_self = typed_var(r_iptr.lowleveltype().clone());
         hop.args_v
             .borrow_mut()
             .extend([Hlvalue::Variable(v_self), void_field_const("key.obj")]);
@@ -5074,8 +5048,7 @@ mod tests {
         let r_signed: Arc<dyn Repr> = Arc::new(TestRepr::new(LowLevelType::Signed, "SignedRepr"));
         let (_ann, rtyper) = live_rtyper_for_hop();
         let hop = empty_hop(&rtyper, "setattr");
-        let v_self = Variable::new();
-        v_self.set_concretetype(Some(r_iptr.lowleveltype().clone()));
+        let v_self = typed_var(r_iptr.lowleveltype().clone());
         hop.args_v.borrow_mut().extend([
             Hlvalue::Variable(v_self),
             void_field_const("key.hash"),
@@ -5214,9 +5187,7 @@ mod tests {
     fn rtyper_makerepr_someinstance_returns_instance_repr_when_initialized() {
         use crate::annotator::classdesc::ClassDef;
         use crate::annotator::model::SomeInstance;
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper.initialize_exceptiondata().expect("init");
+        let (_ann, rtyper) = initialized_rtyper();
 
         let classdef = ClassDef::new_standalone("pkg.C", None);
         let sv = SomeValue::Instance(SomeInstance::new(
@@ -5245,9 +5216,7 @@ mod tests {
     #[test]
     fn rtyper_makerepr_someinstance_classdef_none_returns_instance_repr() {
         use crate::annotator::model::SomeInstance;
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper.initialize_exceptiondata().expect("init");
+        let (_ann, rtyper) = initialized_rtyper();
 
         let sv = SomeValue::Instance(SomeInstance::new(
             None,
@@ -5261,9 +5230,7 @@ mod tests {
     #[test]
     fn rtyper_makerepr_sometype_returns_rootclass_repr_when_initialized() {
         use crate::annotator::model::SomeType;
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper.initialize_exceptiondata().expect("init");
+        let (_ann, rtyper) = initialized_rtyper();
 
         let sv = SomeValue::Type(SomeType::new());
         let repr = rtyper_makerepr(&sv, &rtyper).expect("rtyper_makerepr");
@@ -5274,9 +5241,7 @@ mod tests {
     fn rtyper_makerepr_sometypeof_inherits_rootclass_repr() {
         use crate::annotator::model::SomeTypeOf;
         use crate::flowspace::model::Variable;
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper.initialize_exceptiondata().expect("init");
+        let (_ann, rtyper) = initialized_rtyper();
 
         let sv = SomeValue::TypeOf(SomeTypeOf::new(vec![Rc::new(Variable::new())]));
         let repr = rtyper_makerepr(&sv, &rtyper).expect("rtyper_makerepr");
@@ -5354,9 +5319,7 @@ mod tests {
     fn rtyper_makerepr_somedict_returns_ordered_dict_repr() {
         use crate::annotator::dictdef::DictDef;
         use crate::annotator::model::{SomeDict, SomeInteger, SomeString};
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper.initialize_exceptiondata().expect("rtyper init");
+        let (_ann, rtyper) = initialized_rtyper();
 
         let dictdef = DictDef::new(
             None,

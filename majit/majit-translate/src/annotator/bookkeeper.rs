@@ -12148,6 +12148,7 @@ mod tests {
     use crate::annotator::annrpython::RPythonAnnotator;
     use crate::annotator::model::{SomeChar, SomeFloat, SomeValue};
     use crate::flowspace::model::GraphFunc;
+    use crate::test_support::rtyping::{empty_llops, typed_var};
     use rustpython_compiler::{Mode, compile as rp_compile};
     use rustpython_compiler_core::bytecode::ConstantData;
 
@@ -17829,7 +17830,6 @@ mod tests {
         // same `Ptr(GcArray(STRUCT))`. getitem is `SomeInteriorPtr`;
         // `.f_valid` rtypes as `getinteriorfield` (`rptr.py`
         // `InteriorPtrRepr.rtype_getattr`, `ll_valid_from_flag`).
-        use std::cell::RefCell;
         use std::sync::Arc;
 
         use crate::annotator::annrpython::RPythonAnnotator;
@@ -17840,7 +17840,7 @@ mod tests {
         use crate::front::StructFieldRegistry;
         use crate::translator::rtyper::lltypesystem::lltype::{LowLevelType, PtrTarget};
         use crate::translator::rtyper::rmodel::{InteriorPtrRepr, Repr};
-        use crate::translator::rtyper::rtyper::{HighLevelOp, LowLevelOpList, RPythonTyper};
+        use crate::translator::rtyper::rtyper::{HighLevelOp, RPythonTyper};
 
         let ann = RPythonAnnotator::new(None, None, None, false);
         let mut reg = StructFieldRegistry::default();
@@ -17952,7 +17952,7 @@ mod tests {
         let r_iptr = Arc::new(InteriorPtrRepr::new(iptr.ll_ptrtype.clone()));
         let r_iptr_dyn: Arc<dyn Repr> = r_iptr.clone();
         let r_bool = rtyper.getprimitiverepr(&LowLevelType::Bool).unwrap();
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
+        let llops = empty_llops(&rtyper);
         let hop = HighLevelOp::new(
             rtyper,
             SpaceOperation::new(
@@ -17963,8 +17963,7 @@ mod tests {
             Vec::new(),
             llops,
         );
-        let v_self = Variable::new();
-        v_self.set_concretetype(Some(r_iptr.lowleveltype().clone()));
+        let v_self = typed_var(r_iptr.lowleveltype().clone());
         let mut s_attr = SomeString::new(false, false);
         s_attr.inner.base.const_box = Some(Constant::new(ConstValue::byte_str("f_valid")));
         hop.args_v.borrow_mut().extend([
@@ -24438,15 +24437,14 @@ mod tests {
     #[test]
     fn immutablevalue_llptr_returns_someptr() {
         use crate::annotator::model::SomeObjectTrait;
-        use crate::flowspace::model::{Block, FunctionGraph, Hlvalue, Variable};
+        use crate::flowspace::model::{Block, FunctionGraph, Hlvalue};
         use crate::translator::rtyper::lltypesystem::lltype;
         use std::cell::RefCell;
         use std::rc::Rc;
 
         let bk = bk();
         let start = Rc::new(RefCell::new(Block::new(vec![])));
-        let ret = Variable::new();
-        ret.set_concretetype(Some(lltype::LowLevelType::Void));
+        let ret = typed_var(lltype::LowLevelType::Void);
         let graph = Rc::new(RefCell::new(FunctionGraph::with_return_var(
             "f",
             start,

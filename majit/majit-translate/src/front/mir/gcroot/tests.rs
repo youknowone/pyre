@@ -22,6 +22,162 @@ impl<'b> crate::front::mir::MovedOutLocals<'b> {
     }
 }
 
+fn span() -> serde_json::Value {
+    serde_json::json!({
+        "data": {
+            "file_id": 0,
+            "beg": {"line": 1, "col": 0},
+            "end": {"line": 1, "col": 1}
+        }
+    })
+}
+
+fn ty() -> serde_json::Value {
+    serde_json::json!({"Deduplicated": 0})
+}
+
+fn place(i: u64) -> serde_json::Value {
+    serde_json::json!({"kind": {"Local": i}, "ty": ty()})
+}
+
+fn call(id: u64, args: Vec<serde_json::Value>, dest: u64, target: u64) -> serde_json::Value {
+    mir_json::call(
+        mir_json::fun(&id, serde_json::Value::Null),
+        &args,
+        place(dest),
+        &target,
+        99,
+    )
+}
+
+fn fun(def_id: u64, path: &[&str], body: Option<serde_json::Value>) -> serde_json::Value {
+    serde_json::json!({
+        "def_id": def_id,
+        "item_meta": mir_json::item_meta(
+            span(),
+            path.iter().map(|s| serde_json::json!({"Ident": [s, 0]})).collect::<Vec<_>>(),
+            true,
+        ),
+        "signature": mir_json::signature(
+            serde_json::json!([]),
+            serde_json::json!({"Tuple": []}),
+        ),
+        "body": match body {
+            Some(b) => serde_json::json!({"Unstructured": b}),
+            None => serde_json::json!("Missing"),
+        },
+    })
+}
+
+fn drop_guard(local: u64, target: u64) -> serde_json::Value {
+    serde_json::json!({"Drop": {
+        "place": place(local),
+        "fn_ptr": {"kind": {"Fun": 0}, "generics": {}},
+        "target": target,
+        "on_unwind": 99
+    }})
+}
+
+fn local(i: u64) -> serde_json::Value {
+    serde_json::json!({"index": i, "name": null, "span": span(), "ty": ty()})
+}
+
+fn body(blocks: Vec<serde_json::Value>) -> serde_json::Value {
+    serde_json::json!({
+        "span": span(),
+        "locals": {"arg_count": 1, "locals": (0..=9).map(local).collect::<Vec<_>>()},
+        "body": blocks
+    })
+}
+
+fn stmt(kind: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"kind": kind, "comments_before": [], "span": span()})
+}
+
+fn assign(dest: u64, rvalue: serde_json::Value) -> serde_json::Value {
+    stmt(serde_json::json!({"Assign": [place(dest), rvalue]}))
+}
+
+fn borrow_place(dest: u64, src: serde_json::Value) -> serde_json::Value {
+    assign(
+        dest,
+        serde_json::json!({"Ref": {"place": src, "kind": "Shared", "ptr_metadata": null}}),
+    )
+}
+
+fn borrow(dest: u64, src: u64) -> serde_json::Value {
+    borrow_place(dest, place(src))
+}
+
+fn copy(i: u64) -> serde_json::Value {
+    serde_json::json!({"Read": place(i)})
+}
+
+fn mv(i: u64) -> serde_json::Value {
+    serde_json::json!({"Move": place(i)})
+}
+
+fn usize_lit(k: u64) -> serde_json::Value {
+    serde_json::json!({"Const": [{"Integer": {"Unsigned": ["Usize", k.to_string()]}}, ty()]})
+}
+
+fn pin_slice(
+    copy_dest: u64,
+    src: u64,
+    arr: u64,
+    r: u64,
+    r2: u64,
+    slice: u64,
+) -> Vec<serde_json::Value> {
+    vec![
+        assign(copy_dest, serde_json::json!({"Use": [copy(src), "No"]})),
+        assign(
+            arr,
+            serde_json::json!({"Aggregate": [{"Array": [ty(), usize_lit(1)]}, [mv(copy_dest)]]}),
+        ),
+        borrow(r, arr),
+        borrow_place(
+            r2,
+            serde_json::json!({"kind": {"Projection": [place(r), "Deref"]}, "ty": ty()}),
+        ),
+        assign(
+            slice,
+            serde_json::json!({"UnaryOp": [{"Cast": {"Unsize": [ty(), ty(), {"Length": usize_lit(1)}]}}, mv(r2)]}),
+        ),
+    ]
+}
+
+fn direct(id: u64) -> majit_charon_reader::ullbc::RegularCall {
+    serde_json::from_value(serde_json::json!({"kind": {"Fun": id}, "generics": null}))
+        .expect("fixture call parses")
+}
+
+fn layout(size: u64, offsets: Vec<u64>, transparent: bool) -> serde_json::Value {
+    serde_json::json!([{
+        "key": "fixture-target",
+        "value": {
+            "size": size,
+            "align": 8,
+            "variant_layouts": [{"field_offsets": offsets}],
+            "repr": {"transparent": transparent}
+        }
+    }])
+}
+
+fn block(statements: Vec<serde_json::Value>, terminator: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"statements": statements, "terminator": {"kind": terminator}})
+}
+
+fn item_meta(path: &[&str]) -> serde_json::Value {
+    mir_json::item_meta(
+        span(),
+        path.iter()
+            .map(|s| serde_json::json!({"Ident": [s, 0]}))
+            .collect::<Vec<_>>(),
+        true,
+    )
+}
+
 fn owned_vec_drop_llbc(
     name: &str,
     arg_count: u64,
@@ -30,15 +186,6 @@ fn owned_vec_drop_llbc(
     extra_types: Vec<serde_json::Value>,
     extra_funs: Vec<serde_json::Value>,
 ) -> Llbc {
-    let span = || {
-        serde_json::json!({
-            "data": {
-                "file_id": 0,
-                "beg": {"line": 1, "col": 0},
-                "end": {"line": 1, "col": 1}
-            }
-        })
-    };
     let item_meta = |path: &[&str], is_local: bool| {
         mir_json::item_meta(
             span(),
@@ -735,20 +882,7 @@ fn root_scope_drop_is_classified_and_live() {
     assert!(super::is_shadow_stack_bracket_close(&method_drop));
 
     // `_1` is written in bb0 and read only by bb1's Drop.
-    let span = || {
-        serde_json::json!({
-            "data": {
-                "file_id": 0,
-                "beg": {"line": 0, "col": 0},
-                "end": {"line": 0, "col": 0}
-            },
-            "generated_from_span": null
-        })
-    };
-    let ty = || serde_json::json!({"Deduplicated": 0});
     let place_local = |i: u64| serde_json::json!({"kind": {"Local": i}, "ty": ty()});
-    let local = |i: u64| serde_json::json!({"index": i, "name": null, "span": span(), "ty": ty()});
-    let stmt = |kind: serde_json::Value| serde_json::json!({"kind": kind, "comments_before": [], "span": span()});
     let bb0 = serde_json::json!({
         "statements": [stmt(serde_json::json!({
             "Assign": [place_local(1), {"Use": [{"Const": null}, "No"]}]
@@ -800,24 +934,6 @@ fn root_scope_drop_is_classified_and_live() {
 /// `BaseFrameworkGCTransformer`).
 #[test]
 fn drop_of_struct_with_root_scope_field_emits_close() {
-    let span = || {
-        serde_json::json!({
-            "data": {
-                "file_id": 0,
-                "beg": {"line": 1, "col": 0},
-                "end": {"line": 1, "col": 1}
-            }
-        })
-    };
-    let item_meta = |path: &[&str]| {
-        mir_json::item_meta(
-            span(),
-            path.iter()
-                .map(|s| serde_json::json!({"Ident": [s, 0]}))
-                .collect::<Vec<_>>(),
-            true,
-        )
-    };
     let generics = mir_json::no_generics();
     let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
     let unit = serde_json::json!({
@@ -831,17 +947,6 @@ fn drop_of_struct_with_root_scope_field_emits_close() {
     });
     let local = |index: u64, ty: &serde_json::Value| serde_json::json!({"index": index, "name": null, "span": span(), "ty": ty});
     let place = |index: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": index}, "ty": ty});
-    let layout = |size: u64, offsets: Vec<u64>, transparent: bool| {
-        serde_json::json!([{
-            "key": "fixture-target",
-            "value": {
-                "size": size,
-                "align": 8,
-                "variant_layouts": [{"field_offsets": offsets}],
-                "repr": {"transparent": transparent}
-            }
-        }])
-    };
     let scope_decl = serde_json::json!({
         "def_id": 0,
         "item_meta": item_meta(&["pyre_object", "gc_roots", "RootScope"]),
@@ -952,24 +1057,6 @@ fn drop_of_struct_with_root_scope_field_emits_close() {
 /// `Drop` impl still closes the `RootScope` field (`pop_roots`).
 #[test]
 fn drop_of_struct_with_root_scope_vec_u8_and_option_usize_emits_close() {
-    let span = || {
-        serde_json::json!({
-            "data": {
-                "file_id": 0,
-                "beg": {"line": 1, "col": 0},
-                "end": {"line": 1, "col": 1}
-            }
-        })
-    };
-    let item_meta = |path: &[&str]| {
-        mir_json::item_meta(
-            span(),
-            path.iter()
-                .map(|s| serde_json::json!({"Ident": [s, 0]}))
-                .collect::<Vec<_>>(),
-            true,
-        )
-    };
     let generics = mir_json::no_generics();
     let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
     let u8_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U8"}}});
@@ -1008,17 +1095,6 @@ fn drop_of_struct_with_root_scope_vec_u8_and_option_usize_emits_close() {
     });
     let local = |index: u64, ty: &serde_json::Value| serde_json::json!({"index": index, "name": null, "span": span(), "ty": ty});
     let place = |index: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": index}, "ty": ty});
-    let layout = |size: u64, offsets: Vec<u64>, transparent: bool| {
-        serde_json::json!([{
-            "key": "fixture-target",
-            "value": {
-                "size": size,
-                "align": 8,
-                "variant_layouts": [{"field_offsets": offsets}],
-                "repr": {"transparent": transparent}
-            }
-        }])
-    };
     let scope_decl = serde_json::json!({
         "def_id": 0,
         "item_meta": item_meta(&["pyre_object", "gc_roots", "RootScope"]),
@@ -1162,24 +1238,6 @@ fn drop_of_struct_with_root_scope_vec_u8_and_option_usize_emits_close() {
 /// aggregate glue, which would lose the second destructor.
 #[test]
 fn drop_of_struct_with_root_scope_and_unlowerable_field_declines() {
-    let span = || {
-        serde_json::json!({
-            "data": {
-                "file_id": 0,
-                "beg": {"line": 1, "col": 0},
-                "end": {"line": 1, "col": 1}
-            }
-        })
-    };
-    let item_meta = |path: &[&str]| {
-        mir_json::item_meta(
-            span(),
-            path.iter()
-                .map(|s| serde_json::json!({"Ident": [s, 0]}))
-                .collect::<Vec<_>>(),
-            true,
-        )
-    };
     let generics = mir_json::no_generics();
     let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
     let unit = serde_json::json!({
@@ -1196,17 +1254,6 @@ fn drop_of_struct_with_root_scope_and_unlowerable_field_declines() {
     });
     let local = |index: u64, ty: &serde_json::Value| serde_json::json!({"index": index, "name": null, "span": span(), "ty": ty});
     let place = |index: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": index}, "ty": ty});
-    let layout = |size: u64, offsets: Vec<u64>, transparent: bool| {
-        serde_json::json!([{
-            "key": "fixture-target",
-            "value": {
-                "size": size,
-                "align": 8,
-                "variant_layouts": [{"field_offsets": offsets}],
-                "repr": {"transparent": transparent}
-            }
-        }])
-    };
     let scope_decl = serde_json::json!({
         "def_id": 0,
         "item_meta": item_meta(&["pyre_object", "gc_roots", "RootScope"]),
@@ -1324,12 +1371,6 @@ fn drop_of_struct_with_root_scope_and_unlowerable_field_declines() {
 #[test]
 fn a_move_operand_typed_unlike_the_local_is_not_a_move_of_it() {
     use majit_charon_reader::ullbc::Unstructured;
-    let span = || {
-        serde_json::json!({
-            "data": {"file_id": 0, "beg": {"line": 0, "col": 0}, "end": {"line": 0, "col": 0}},
-            "generated_from_span": null
-        })
-    };
     // `_1` is declared as the guard type (ty#7), `_2` as a `usize` (ty#0).
     let local = |i: u64, ty: u64| serde_json::json!({"index": i, "name": null, "span": span(), "ty": {"Deduplicated": ty}});
     let body_of = |spelled_ty: u64| -> Unstructured {
@@ -1362,30 +1403,10 @@ fn a_move_operand_typed_unlike_the_local_is_not_a_move_of_it() {
 fn owner_root_erasure_needs_every_handle_use_to_be_new_deref_or_drop() {
     use super::OwnerRootCallee;
     use majit_charon_reader::ullbc::{CallKind, FunId, RegularCall, Unstructured};
-    let span = || {
-        serde_json::json!({
-            "data": {"file_id": 0, "beg": {"line": 0, "col": 0}, "end": {"line": 0, "col": 0}},
-            "generated_from_span": null
-        })
-    };
-    let ty = || serde_json::json!({"Deduplicated": 0});
-    let place = |i: u64| serde_json::json!({"kind": {"Local": i}, "ty": ty()});
-    let copy = |i: u64| serde_json::json!({"Read": place(i)});
-    let local = |i: u64| serde_json::json!({"index": i, "name": null, "span": span(), "ty": ty()});
-    let stmt = |kind: serde_json::Value| serde_json::json!({"kind": kind, "comments_before": [], "span": span()});
     let borrow = |dest: u64, src: u64| {
         stmt(serde_json::json!({
             "Assign": [place(dest), {"Ref": {"place": place(src), "kind": "Shared", "ptr_metadata": null}}]
         }))
-    };
-    let call = |id: u64, args: Vec<serde_json::Value>, dest: u64, target: u64| {
-        mir_json::call(
-            mir_json::fun(&id, serde_json::Value::Null),
-            &args,
-            place(dest),
-            &target,
-            99,
-        )
     };
     let drop_local = |local: u64, target: u64| {
         serde_json::json!({"Drop": {
@@ -1395,7 +1416,6 @@ fn owner_root_erasure_needs_every_handle_use_to_be_new_deref_or_drop() {
             "on_unwind": 99
         }})
     };
-    let block = |statements: Vec<serde_json::Value>, terminator: serde_json::Value| serde_json::json!({"statements": statements, "terminator": {"kind": terminator}});
     // Callee ids: 1 = `RBigIntGcRoot::new`, 2 = `live_long_num`,
     // 3 = `<RBigIntGcRoot as Deref>::deref`, 4 = an unrelated function.
     let callee_of = |reg: &RegularCall| {
@@ -1552,43 +1572,14 @@ fn root_bracket_erasure_accepts_a_single_pin_read_back_through_base() {
     //   bb3: _7 = &_2; _8 = get(_7, _4) -> bb4
     //   bb4: drop(_2)                   -> bb5
     //   bb5: return
-    let span = || {
-        serde_json::json!({
-            "data": {"file_id": 0, "beg": {"line": 0, "col": 0}, "end": {"line": 0, "col": 0}},
-            "generated_from_span": null
-        })
-    };
-    let ty = || serde_json::json!({"Deduplicated": 0});
-    let place = |i: u64| serde_json::json!({"kind": {"Local": i}, "ty": ty()});
-    let copy = |i: u64| serde_json::json!({"Read": place(i)});
-    let local = |i: u64| serde_json::json!({"index": i, "name": null, "span": span(), "ty": ty()});
-    let stmt = |kind: serde_json::Value| serde_json::json!({"kind": kind, "comments_before": [], "span": span()});
     let borrow = |dest: u64, src: u64| {
         stmt(serde_json::json!({
             "Assign": [place(dest), {"Ref": {"place": place(src), "kind": "Shared", "ptr_metadata": null}}]
         }))
     };
-    let call = |id: u64, args: Vec<serde_json::Value>, dest: u64, target: u64| {
-        mir_json::call(
-            mir_json::fun(&id, serde_json::Value::Null),
-            &args,
-            place(dest),
-            &target,
-            99,
-        )
-    };
     // `TermKind::Drop` requires Charon's drop-glue `fn_ptr` (#1689).
     // Without it `term()` fails and the analyzer treats the raw JSON as
     // an unmodelled mention of the guard, retiring the bracket.
-    let drop_guard = |local: u64, target: u64| {
-        serde_json::json!({"Drop": {
-            "place": place(local),
-            "fn_ptr": {"kind": {"Fun": 0}, "generics": {}},
-            "target": target,
-            "on_unwind": 99
-        }})
-    };
-    let block = |statements: Vec<serde_json::Value>, terminator: serde_json::Value| serde_json::json!({"statements": statements, "terminator": {"kind": terminator}});
     // Callee ids: 1 = push_roots, 2 = base, 3 = pin_root, 4 = get,
     // 5 = an unrelated function, 6 = the receiver-free pin_root,
     // 7 = a function the root-stack analysis proves balanced.
@@ -1984,48 +1975,7 @@ fn root_bracket_erasure_answers_a_pin_roots_run() {
     //   bb5: _16 = move _15.0; _17 = get(_14, move _16)          -> bb6
     //   bb6: drop(_3)                                           -> bb7
     //   bb7: return
-    let span = || {
-        serde_json::json!({
-            "data": {"file_id": 0, "beg": {"line": 0, "col": 0}, "end": {"line": 0, "col": 0}},
-            "generated_from_span": null
-        })
-    };
-    let ty = || serde_json::json!({"Deduplicated": 0});
-    let place = |i: u64| serde_json::json!({"kind": {"Local": i}, "ty": ty()});
     let field = |i: u64, f: u64| serde_json::json!({"kind": {"Projection": [place(i), {"Field": [null, f]}]}, "ty": ty()});
-    let copy = |i: u64| serde_json::json!({"Read": place(i)});
-    let mv = |i: u64| serde_json::json!({"Move": place(i)});
-    let usize_lit = |k: u64| serde_json::json!({"Const": [{"Integer": {"Unsigned": ["Usize", k.to_string()]}}, ty()]});
-    let local = |i: u64| serde_json::json!({"index": i, "name": null, "span": span(), "ty": ty()});
-    let stmt = |kind: serde_json::Value| serde_json::json!({"kind": kind, "comments_before": [], "span": span()});
-    let assign = |dest: u64, rvalue: serde_json::Value| {
-        stmt(serde_json::json!({"Assign": [place(dest), rvalue]}))
-    };
-    let borrow_place = |dest: u64, src: serde_json::Value| {
-        assign(
-            dest,
-            serde_json::json!({"Ref": {"place": src, "kind": "Shared", "ptr_metadata": null}}),
-        )
-    };
-    let borrow = |dest: u64, src: u64| borrow_place(dest, place(src));
-    let call = |id: u64, args: Vec<serde_json::Value>, dest: u64, target: u64| {
-        mir_json::call(
-            mir_json::fun(&id, serde_json::Value::Null),
-            &args,
-            place(dest),
-            &target,
-            99,
-        )
-    };
-    let drop_guard = |local: u64, target: u64| {
-        serde_json::json!({"Drop": {
-            "place": place(local),
-            "fn_ptr": {"kind": {"Fun": 0}, "generics": {}},
-            "target": target,
-            "on_unwind": 99
-        }})
-    };
-    let block = |statements: Vec<serde_json::Value>, terminator: serde_json::Value| serde_json::json!({"statements": statements, "terminator": {"kind": terminator}});
     let name_of = |reg: &RegularCall| -> Option<String> {
         let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
             return None;
@@ -2323,47 +2273,6 @@ fn root_bracket_erasure_answers_a_later_pin_roots_dest() {
     //   bb5: _17 = shadow_stack_get(_11)               -> bb6
     //   bb6: drop(_3)                                  -> bb7
     //   bb7: return
-    let span = || {
-        serde_json::json!({
-            "data": {"file_id": 0, "beg": {"line": 0, "col": 0}, "end": {"line": 0, "col": 0}},
-            "generated_from_span": null
-        })
-    };
-    let ty = || serde_json::json!({"Deduplicated": 0});
-    let place = |i: u64| serde_json::json!({"kind": {"Local": i}, "ty": ty()});
-    let copy = |i: u64| serde_json::json!({"Read": place(i)});
-    let mv = |i: u64| serde_json::json!({"Move": place(i)});
-    let usize_lit = |k: u64| serde_json::json!({"Const": [{"Integer": {"Unsigned": ["Usize", k.to_string()]}}, ty()]});
-    let local = |i: u64| serde_json::json!({"index": i, "name": null, "span": span(), "ty": ty()});
-    let stmt = |kind: serde_json::Value| serde_json::json!({"kind": kind, "comments_before": [], "span": span()});
-    let assign = |dest: u64, rvalue: serde_json::Value| {
-        stmt(serde_json::json!({"Assign": [place(dest), rvalue]}))
-    };
-    let borrow_place = |dest: u64, src: serde_json::Value| {
-        assign(
-            dest,
-            serde_json::json!({"Ref": {"place": src, "kind": "Shared", "ptr_metadata": null}}),
-        )
-    };
-    let borrow = |dest: u64, src: u64| borrow_place(dest, place(src));
-    let call = |id: u64, args: Vec<serde_json::Value>, dest: u64, target: u64| {
-        mir_json::call(
-            mir_json::fun(&id, serde_json::Value::Null),
-            &args,
-            place(dest),
-            &target,
-            99,
-        )
-    };
-    let drop_guard = |local: u64, target: u64| {
-        serde_json::json!({"Drop": {
-            "place": place(local),
-            "fn_ptr": {"kind": {"Fun": 0}, "generics": {}},
-            "target": target,
-            "on_unwind": 99
-        }})
-    };
-    let block = |statements: Vec<serde_json::Value>, terminator: serde_json::Value| serde_json::json!({"statements": statements, "terminator": {"kind": terminator}});
     let name_of = |reg: &RegularCall| -> Option<String> {
         let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
             return None;
@@ -2379,24 +2288,6 @@ fn root_bracket_erasure_answers_a_later_pin_roots_dest() {
         )
     };
     let touches = |_: &RegularCall| false;
-    let pin_slice = |copy_dest: u64, src: u64, arr: u64, r: u64, r2: u64, slice: u64| {
-        vec![
-            assign(copy_dest, serde_json::json!({"Use": [copy(src), "No"]})),
-            assign(
-                arr,
-                serde_json::json!({"Aggregate": [{"Array": [ty(), usize_lit(1)]}, [mv(copy_dest)]]}),
-            ),
-            borrow(r, arr),
-            borrow_place(
-                r2,
-                serde_json::json!({"kind": {"Projection": [place(r), "Deref"]}, "ty": ty()}),
-            ),
-            assign(
-                slice,
-                serde_json::json!({"UnaryOp": [{"Cast": {"Unsize": [ty(), ty(), {"Length": usize_lit(1)}]}}, mv(r2)]}),
-            ),
-        ]
-    };
     let two_runs: Unstructured = serde_json::from_value(serde_json::json!({
         "span": span(),
         "locals": {"arg_count": 2, "locals": (0..=20).map(local).collect::<Vec<_>>()},
@@ -2514,60 +2405,11 @@ fn root_bracket_erasure_answers_an_incoming_slice_pin() {
     //   bb4: _10 = move _9.0; copy_range(_10, _2)         -> bb5
     //   bb5: drop(_3)                                     -> bb6
     //   bb6: return
-    let span = || {
-        serde_json::json!({
-            "data": {"file_id": 0, "beg": {"line": 0, "col": 0}, "end": {"line": 0, "col": 0}},
-            "generated_from_span": null
-        })
-    };
-    let ty = || serde_json::json!({"Deduplicated": 0});
-    let place = |i: u64| serde_json::json!({"kind": {"Local": i}, "ty": ty()});
     let field = |i: u64, f: u64| serde_json::json!({"kind": {"Projection": [place(i), {"Field": [null, f]}]}, "ty": ty()});
-    let copy = |i: u64| serde_json::json!({"Read": place(i)});
-    let mv = |i: u64| serde_json::json!({"Move": place(i)});
-    let usize_lit = |k: u64| serde_json::json!({"Const": [{"Integer": {"Unsigned": ["Usize", k.to_string()]}}, ty()]});
-    let local = |i: u64| serde_json::json!({"index": i, "name": null, "span": span(), "ty": ty()});
-    let stmt = |kind: serde_json::Value| serde_json::json!({"kind": kind, "comments_before": [], "span": span()});
-    let assign = |dest: u64, rvalue: serde_json::Value| {
-        stmt(serde_json::json!({"Assign": [place(dest), rvalue]}))
-    };
     let borrow = |dest: u64, src: u64| {
         assign(
             dest,
             serde_json::json!({"Ref": {"place": place(src), "kind": "Shared", "ptr_metadata": null}}),
-        )
-    };
-    let call = |id: u64, args: Vec<serde_json::Value>, dest: u64, target: u64| {
-        mir_json::call(
-            mir_json::fun(&id, serde_json::Value::Null),
-            &args,
-            place(dest),
-            &target,
-            99,
-        )
-    };
-    let drop_guard = |local: u64, target: u64| {
-        serde_json::json!({"Drop": {
-            "place": place(local),
-            "fn_ptr": {"kind": {"Fun": 0}, "generics": {}},
-            "target": target,
-            "on_unwind": 99
-        }})
-    };
-    let block = |statements: Vec<serde_json::Value>, terminator: serde_json::Value| serde_json::json!({"statements": statements, "terminator": {"kind": terminator}});
-    let name_of = |reg: &RegularCall| -> Option<String> {
-        let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
-            return None;
-        };
-        Some(
-            match id {
-                1 => "pyre_object::gc_roots::push_roots",
-                3 => "pyre_object::gc_roots::{impl RootScope}::pin_roots",
-                4 => "pyre_object::gc_roots::{impl RootScope}::get",
-                8 => "pyre_object::gc_roots::shadow_stack_copy_range",
-                _ => "pyre_object::listobject::ll_list_obj_resize_ge",
-            }
-            .to_string(),
         )
     };
     let touches = |_: &RegularCall| false;
@@ -2608,24 +2450,44 @@ fn root_bracket_erasure_answers_an_incoming_slice_pin() {
         ],
     }))
     .expect("fixture Unstructured parses");
-    let plan = super::analyze_root_brackets_with(
-        &fixture_llbc(),
-        &body,
-        &super::MovedOutLocals::with_set(&body, bit_set::BitSet::new()),
-        name_of,
-        touches,
-    );
-    assert!(
-        plan.scopes.contains(3),
-        "an incoming-slice pin_roots must be erased"
-    );
-    assert_eq!(plan.slice_gets, vec![(2usize, 1usize, 0u64)]);
-    assert_eq!(plan.slice_copies, vec![(4usize, 1usize, 1u64)]);
-    assert_eq!(
-        plan.free_sites.get(&4),
-        Some(&3),
-        "copy_range is this guard"
-    );
+    for copy_range in [
+        "pyre_object::gc_roots::shadow_stack_copy_range",
+        "pyre_object::gc_roots::shadow_stack_copy_range_into_vec",
+    ] {
+        let name_of = |reg: &RegularCall| -> Option<String> {
+            let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
+                return None;
+            };
+            Some(
+                match id {
+                    1 => "pyre_object::gc_roots::push_roots",
+                    3 => "pyre_object::gc_roots::{impl RootScope}::pin_roots",
+                    4 => "pyre_object::gc_roots::{impl RootScope}::get",
+                    8 => copy_range,
+                    _ => "pyre_object::listobject::ll_list_obj_resize_ge",
+                }
+                .to_string(),
+            )
+        };
+        let plan = super::analyze_root_brackets_with(
+            &fixture_llbc(),
+            &body,
+            &super::MovedOutLocals::with_set(&body, bit_set::BitSet::new()),
+            name_of,
+            touches,
+        );
+        assert!(
+            plan.scopes.contains(3),
+            "an incoming-slice pin_roots must be erased for {copy_range}"
+        );
+        assert_eq!(plan.slice_gets, vec![(2usize, 1usize, 0u64)]);
+        assert_eq!(plan.slice_copies, vec![(4usize, 1usize, 1u64)]);
+        assert_eq!(
+            plan.free_sites.get(&4),
+            Some(&3),
+            "{copy_range} is this guard"
+        );
+    }
 }
 
 #[test]
@@ -2644,17 +2506,6 @@ fn root_bracket_erasure_answers_an_incoming_elem_pin() {
     //   bb4: _10 = &_3; _11 = copy _5; get(_10, _11)           -> bb5
     //   bb5: drop(_3)                                          -> bb6
     //   bb6: return
-    let span = || {
-        serde_json::json!({
-            "data": {"file_id": 0, "beg": {"line": 0, "col": 0}, "end": {"line": 0, "col": 0}},
-            "generated_from_span": null
-        })
-    };
-    let ty = || serde_json::json!({"Deduplicated": 0});
-    let place = |i: u64| serde_json::json!({"kind": {"Local": i}, "ty": ty()});
-    let copy = |i: u64| serde_json::json!({"Read": place(i)});
-    let mv = |i: u64| serde_json::json!({"Move": place(i)});
-    let usize_lit = |k: u64| serde_json::json!({"Const": [{"Integer": {"Unsigned": ["Usize", k.to_string()]}}, ty()]});
     let deref =
         |i: u64| serde_json::json!({"kind": {"Projection": [place(i), "Deref"]}, "ty": ty()});
     let index_place = |slice: u64, offset: u64| {
@@ -2663,35 +2514,12 @@ fn root_bracket_erasure_answers_an_incoming_elem_pin() {
                 "from_end": false
             }}]}, "ty": ty()})
     };
-    let local = |i: u64| serde_json::json!({"index": i, "name": null, "span": span(), "ty": ty()});
-    let stmt = |kind: serde_json::Value| serde_json::json!({"kind": kind, "comments_before": [], "span": span()});
-    let assign = |dest: u64, rvalue: serde_json::Value| {
-        stmt(serde_json::json!({"Assign": [place(dest), rvalue]}))
-    };
     let borrow = |dest: u64, src: u64| {
         assign(
             dest,
             serde_json::json!({"Ref": {"place": place(src), "kind": "Shared", "ptr_metadata": null}}),
         )
     };
-    let call = |id: u64, args: Vec<serde_json::Value>, dest: u64, target: u64| {
-        mir_json::call(
-            mir_json::fun(&id, serde_json::Value::Null),
-            &args,
-            place(dest),
-            &target,
-            99,
-        )
-    };
-    let drop_guard = |local: u64, target: u64| {
-        serde_json::json!({"Drop": {
-            "place": place(local),
-            "fn_ptr": {"kind": {"Fun": 0}, "generics": {}},
-            "target": target,
-            "on_unwind": 99
-        }})
-    };
-    let block = |statements: Vec<serde_json::Value>, terminator: serde_json::Value| serde_json::json!({"statements": statements, "terminator": {"kind": terminator}});
     let name_of = |reg: &RegularCall| -> Option<String> {
         let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
             return None;
@@ -2771,35 +2599,11 @@ fn root_bracket_erasure_numbers_pins_in_order_and_reads_base_plus_k() {
     //   bb7: _17 = move _16.0; _18 = get(_14, move _17)      -> bb8
     //   bb8: drop(_3)                                -> bb9
     //   bb9: return
-    let span = || {
-        serde_json::json!({
-            "data": {"file_id": 0, "beg": {"line": 0, "col": 0}, "end": {"line": 0, "col": 0}},
-            "generated_from_span": null
-        })
-    };
-    let ty = || serde_json::json!({"Deduplicated": 0});
-    let place = |i: u64| serde_json::json!({"kind": {"Local": i}, "ty": ty()});
     let field = |i: u64, f: u64| serde_json::json!({"kind": {"Projection": [place(i), {"Field": [null, f]}]}, "ty": ty()});
-    let copy = |i: u64| serde_json::json!({"Read": place(i)});
-    let usize_lit = |k: u64| serde_json::json!({"Const": [{"Integer": {"Unsigned": ["Usize", k.to_string()]}}, ty()]});
-    let local = |i: u64| serde_json::json!({"index": i, "name": null, "span": span(), "ty": ty()});
-    let stmt = |kind: serde_json::Value| serde_json::json!({"kind": kind, "comments_before": [], "span": span()});
-    let assign = |dest: u64, rvalue: serde_json::Value| {
-        stmt(serde_json::json!({"Assign": [place(dest), rvalue]}))
-    };
     let borrow = |dest: u64, src: u64| {
         assign(
             dest,
             serde_json::json!({"Ref": {"place": place(src), "kind": "Shared", "ptr_metadata": null}}),
-        )
-    };
-    let call = |id: u64, args: Vec<serde_json::Value>, dest: u64, target: u64| {
-        mir_json::call(
-            mir_json::fun(&id, serde_json::Value::Null),
-            &args,
-            place(dest),
-            &target,
-            99,
         )
     };
     let overflow_check = |sum: u64, lhs: u64, target: u64| {
@@ -2813,15 +2617,6 @@ fn root_bracket_erasure_numbers_pins_in_order_and_reads_base_plus_k() {
             "on_unwind": 99
         }})
     };
-    let drop_guard = |local: u64, target: u64| {
-        serde_json::json!({"Drop": {
-            "place": place(local),
-            "fn_ptr": {"kind": {"Fun": 0}, "generics": {}},
-            "target": target,
-            "on_unwind": 99
-        }})
-    };
-    let block = |statements: Vec<serde_json::Value>, terminator: serde_json::Value| serde_json::json!({"statements": statements, "terminator": {"kind": terminator}});
     let name_of = |reg: &RegularCall| -> Option<String> {
         let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
             return None;
@@ -3023,64 +2818,10 @@ fn root_stack_analysis_charges_free_pin_callees_to_the_bracket_around_them() {
     // `gc_roots::pin_root` and return with the slot still pushed: the
     // enclosing bracket's close is what rewinds it. A bracket spanning
     // either one, directly or through a caller, must stay.
-    let span = || {
-        serde_json::json!({
-            "data": {"file_id": 0, "beg": {"line": 0, "col": 0}, "end": {"line": 0, "col": 0}},
-            "generated_from_span": null
-        })
-    };
-    let ty = || serde_json::json!({"Deduplicated": 0});
-    let place = |i: u64| serde_json::json!({"kind": {"Local": i}, "ty": ty()});
-    let copy = |i: u64| serde_json::json!({"Read": place(i)});
-    let local = |i: u64| serde_json::json!({"index": i, "name": null, "span": span(), "ty": ty()});
-    let stmt = |kind: serde_json::Value| serde_json::json!({"kind": kind, "comments_before": [], "span": span()});
     let borrow = |dest: u64, src: u64| {
         stmt(serde_json::json!({
             "Assign": [place(dest), {"Ref": {"place": place(src), "kind": "Shared", "ptr_metadata": null}}]
         }))
-    };
-    let call = |id: u64, args: Vec<serde_json::Value>, dest: u64, target: u64| {
-        mir_json::call(
-            mir_json::fun(&id, serde_json::Value::Null),
-            &args,
-            place(dest),
-            &target,
-            99,
-        )
-    };
-    let drop_guard = |local: u64, target: u64| {
-        serde_json::json!({"Drop": {
-            "place": place(local),
-            "fn_ptr": {"kind": {"Fun": 0}, "generics": {}},
-            "target": target,
-            "on_unwind": 99
-        }})
-    };
-    let block = |statements: Vec<serde_json::Value>, terminator: serde_json::Value| serde_json::json!({"statements": statements, "terminator": {"kind": terminator}});
-    let body = |blocks: Vec<serde_json::Value>| {
-        serde_json::json!({
-            "span": span(),
-            "locals": {"arg_count": 1, "locals": (0..=9).map(local).collect::<Vec<_>>()},
-            "body": blocks
-        })
-    };
-    let fun = |def_id: u64, path: &[&str], body: Option<serde_json::Value>| {
-        serde_json::json!({
-            "def_id": def_id,
-            "item_meta": mir_json::item_meta(
-                span(),
-                path.iter().map(|s| serde_json::json!({"Ident": [s, 0]})).collect::<Vec<_>>(),
-                true,
-            ),
-            "signature": mir_json::signature(
-                serde_json::json!([]),
-                serde_json::json!({"Tuple": []}),
-            ),
-            "body": match body {
-                Some(b) => serde_json::json!({"Unstructured": b}),
-                None => serde_json::json!("Missing"),
-            },
-        })
     };
     let ret = || block(vec![], serde_json::json!("Return"));
     // Ids 0..=4 are the root API, 5.. the callees under test.
@@ -3125,10 +2866,6 @@ fn root_stack_analysis_charges_free_pin_callees_to_the_bracket_around_them() {
     let llbc = llbc_with_types("pyre_object", vec![], funs);
     let state = super::RootStackState::new(&llbc);
     let analyzer = super::RootStackAnalyzer::new(&llbc, &state);
-    let direct = |id: u64| -> RegularCall {
-        serde_json::from_value(serde_json::json!({"kind": {"Fun": id}, "generics": null}))
-            .expect("fixture call parses")
-    };
     for (id, name) in [
         (5, "capture_set_items"),
         (6, "w_type_set_bases"),
@@ -3219,34 +2956,6 @@ fn root_bracket_erasure_keeps_an_unnameable_read_back() {
     // A `shadow_stack_get` whose index is not this scope's base, a
     // `base + k`, or a `len + k` this pass can name keeps every op:
     // answering it would invent a pin.
-    let span = || {
-        serde_json::json!({
-            "data": {"file_id": 0, "beg": {"line": 0, "col": 0}, "end": {"line": 0, "col": 0}},
-            "generated_from_span": null
-        })
-    };
-    let ty = || serde_json::json!({"Deduplicated": 0});
-    let place = |i: u64| serde_json::json!({"kind": {"Local": i}, "ty": ty()});
-    let copy = |i: u64| serde_json::json!({"Read": place(i)});
-    let local = |i: u64| serde_json::json!({"index": i, "name": null, "span": span(), "ty": ty()});
-    let call = |id: u64, args: Vec<serde_json::Value>, dest: u64, target: u64| {
-        mir_json::call(
-            mir_json::fun(&id, serde_json::Value::Null),
-            &args,
-            place(dest),
-            &target,
-            99,
-        )
-    };
-    let drop_guard = |local: u64, target: u64| {
-        serde_json::json!({"Drop": {
-            "place": place(local),
-            "fn_ptr": {"kind": {"Fun": 0}, "generics": {}},
-            "target": target,
-            "on_unwind": 99
-        }})
-    };
-    let block = |statements: Vec<serde_json::Value>, terminator: serde_json::Value| serde_json::json!({"statements": statements, "terminator": {"kind": terminator}});
     let name_of = |reg: &RegularCall| -> Option<String> {
         let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
             return None;
@@ -3297,45 +3006,14 @@ fn root_bracket_erasure_answers_a_closure_get_of_a_captured_slot() {
     // A closure whose body is only `shadow_stack_get` of a captured
     // base or len, plus a constant, is the read `dunder_import_inner`
     // spells for `reload_import`. The call answers with that slot.
-    let span = || {
-        serde_json::json!({
-            "data": {"file_id": 0, "beg": {"line": 0, "col": 0}, "end": {"line": 0, "col": 0}},
-            "generated_from_span": null
-        })
-    };
-    let ty = || serde_json::json!({"Deduplicated": 0});
-    let place = |i: u64| serde_json::json!({"kind": {"Local": i}, "ty": ty()});
     let project = |base: serde_json::Value, elem: serde_json::Value| serde_json::json!({"kind": {"Projection": [base, elem]}, "ty": ty()});
     let deref = |base: serde_json::Value| project(base, serde_json::json!("Deref"));
     let field =
         |base: serde_json::Value, f: u64| project(base, serde_json::json!({"Field": [null, f]}));
-    let copy = |i: u64| serde_json::json!({"Read": place(i)});
-    let mv = |i: u64| serde_json::json!({"Move": place(i)});
-    let usize_lit = |k: u64| serde_json::json!({"Const": [{"Integer": {"Unsigned": ["Usize", k.to_string()]}}, ty()]});
-    let local = |i: u64| serde_json::json!({"index": i, "name": null, "span": span(), "ty": ty()});
-    let stmt = |kind: serde_json::Value| serde_json::json!({"kind": kind, "comments_before": [], "span": span()});
-    let assign = |dest: u64, rvalue: serde_json::Value| {
-        stmt(serde_json::json!({"Assign": [place(dest), rvalue]}))
-    };
     let borrow = |dest: u64, src: u64| {
         assign(
             dest,
             serde_json::json!({"Ref": {"place": place(src), "kind": "Shared", "ptr_metadata": null}}),
-        )
-    };
-    let borrow_place = |dest: u64, src: serde_json::Value| {
-        assign(
-            dest,
-            serde_json::json!({"Ref": {"place": src, "kind": "Shared", "ptr_metadata": null}}),
-        )
-    };
-    let call = |id: u64, args: Vec<serde_json::Value>, dest: u64, target: u64| {
-        mir_json::call(
-            mir_json::fun(&id, serde_json::Value::Null),
-            &args,
-            place(dest),
-            &target,
-            99,
         )
     };
     let drop_place = |local: u64, target: u64| {
@@ -3346,7 +3024,6 @@ fn root_bracket_erasure_answers_a_closure_get_of_a_captured_slot() {
             "on_unwind": 99
         }})
     };
-    let block = |statements: Vec<serde_json::Value>, terminator: serde_json::Value| serde_json::json!({"statements": statements, "terminator": {"kind": terminator}});
     let use_op = |op: serde_json::Value| serde_json::json!({"Use": [op, "No"]});
     let ret = || block(vec![], serde_json::json!("Return"));
     let capture_blocks = || vec![block(vec![], call(7, vec![copy(1)], 0, 1)), ret()];
@@ -3782,65 +3459,12 @@ fn root_bracket_erasure_answers_a_closure_get_of_a_captured_slot() {
 
 #[test]
 fn root_stack_analysis_does_not_merge_a_cycle_closed_inside_a_bracket() {
-    use majit_charon_reader::ullbc::RegularCall;
     // `outer` calls `inner` only inside a bracket it opens and closes, so
     // `inner`'s pin never reaches `outer`'s caller.  `inner` calls back
     // into `outer` and then pins for its own caller.  The two form a call
     // cycle, but only `inner` touches the stack: asking about `inner`
     // first must not leave `outer` with `inner`'s answer.
-    let span = || {
-        serde_json::json!({
-            "data": {"file_id": 0, "beg": {"line": 0, "col": 0}, "end": {"line": 0, "col": 0}},
-            "generated_from_span": null
-        })
-    };
-    let ty = || serde_json::json!({"Deduplicated": 0});
-    let place = |i: u64| serde_json::json!({"kind": {"Local": i}, "ty": ty()});
-    let copy = |i: u64| serde_json::json!({"Read": place(i)});
-    let local = |i: u64| serde_json::json!({"index": i, "name": null, "span": span(), "ty": ty()});
-    let call = |id: u64, args: Vec<serde_json::Value>, dest: u64, target: u64| {
-        mir_json::call(
-            mir_json::fun(&id, serde_json::Value::Null),
-            &args,
-            place(dest),
-            &target,
-            99,
-        )
-    };
-    let drop_guard = |local: u64, target: u64| {
-        serde_json::json!({"Drop": {
-            "place": place(local),
-            "fn_ptr": {"kind": {"Fun": 0}, "generics": {}},
-            "target": target,
-            "on_unwind": 99
-        }})
-    };
     let block = |terminator: serde_json::Value| serde_json::json!({"statements": [], "kind": "Regular", "terminator": {"kind": terminator}});
-    let body = |blocks: Vec<serde_json::Value>| {
-        serde_json::json!({
-            "span": span(),
-            "locals": {"arg_count": 1, "locals": (0..=9).map(local).collect::<Vec<_>>()},
-            "body": blocks
-        })
-    };
-    let fun = |def_id: u64, path: &[&str], body: Option<serde_json::Value>| {
-        serde_json::json!({
-            "def_id": def_id,
-            "item_meta": mir_json::item_meta(
-                span(),
-                path.iter().map(|s| serde_json::json!({"Ident": [s, 0]})).collect::<Vec<_>>(),
-                true,
-            ),
-            "signature": mir_json::signature(
-                serde_json::json!([]),
-                serde_json::json!({"Tuple": []}),
-            ),
-            "body": match body {
-                Some(b) => serde_json::json!({"Unstructured": b}),
-                None => serde_json::json!("Missing"),
-            },
-        })
-    };
     let ret = || block(serde_json::json!("Return"));
     let funs = vec![
         fun(0, &["pyre_object", "gc_roots", "RootScope", "drop"], None),
@@ -3874,10 +3498,6 @@ fn root_stack_analysis_does_not_merge_a_cycle_closed_inside_a_bracket() {
         ),
     ];
     let llbc = llbc_with_types("pyre_object", vec![], funs);
-    let direct = |id: u64| -> RegularCall {
-        serde_json::from_value(serde_json::json!({"kind": {"Fun": id}, "generics": null}))
-            .expect("fixture call parses")
-    };
     let root_state = super::RootStackState::new(&llbc);
     let analyzer = super::RootStackAnalyzer::new(&llbc, &root_state);
     assert!(
@@ -4064,33 +3684,7 @@ fn root_stack_analysis_charges_no_unknown_body_in_an_artefact_below_the_api() {
     // the artefact implements, reaches the stack only through a callback
     // a crate above supplies.  Once the artefact names the API, the same
     // unknowns may be its helpers.
-    let span = || {
-        serde_json::json!({
-            "data": {"file_id": 0, "beg": {"line": 0, "col": 0}, "end": {"line": 0, "col": 0}},
-            "generated_from_span": null
-        })
-    };
-    let ty = || serde_json::json!({"Deduplicated": 0});
-    let place = |i: u64| serde_json::json!({"kind": {"Local": i}, "ty": ty()});
-    let copy = |i: u64| serde_json::json!({"Read": place(i)});
-    let local = |i: u64| serde_json::json!({"index": i, "name": null, "span": span(), "ty": ty()});
-    let call = |id: u64, args: Vec<serde_json::Value>, dest: u64, target: u64| {
-        mir_json::call(
-            mir_json::fun(&id, serde_json::Value::Null),
-            &args,
-            place(dest),
-            &target,
-            99,
-        )
-    };
     let block = |terminator: serde_json::Value| serde_json::json!({"statements": [], "kind": "Regular", "terminator": {"kind": terminator}});
-    let body = |blocks: Vec<serde_json::Value>| {
-        serde_json::json!({
-            "span": span(),
-            "locals": {"arg_count": 1, "locals": (0..=9).map(local).collect::<Vec<_>>()},
-            "body": blocks
-        })
-    };
     let fun = |def_id: u64, path: &[&str], body: serde_json::Value| {
         serde_json::json!({
             "def_id": def_id,
@@ -4207,17 +3801,6 @@ fn an_explicit_drop_of_a_root_guard_is_its_bracket_close() {
     // `let g = push_roots(); pin_root(a); drop(g);` spells the close as a
     // call Charon writes as `_4 = move _2; core::mem::drop(move _4)`,
     // and keeps the scope-end `Drop _2` a moved-out local no longer runs.
-    let span = || {
-        serde_json::json!({
-            "data": {"file_id": 0, "beg": {"line": 0, "col": 0}, "end": {"line": 0, "col": 0}},
-            "generated_from_span": null
-        })
-    };
-    let ty = || serde_json::json!({"Deduplicated": 0});
-    let place = |i: u64| serde_json::json!({"kind": {"Local": i}, "ty": ty()});
-    let copy = |i: u64| serde_json::json!({"Read": place(i)});
-    let local = |i: u64| serde_json::json!({"index": i, "name": null, "span": span(), "ty": ty()});
-    let stmt = |kind: serde_json::Value| serde_json::json!({"kind": kind, "comments_before": [], "span": span()});
     let move_into = |dest: u64, src: u64| {
         stmt(serde_json::json!({"Assign": [place(dest), {"Use": [{"Move": place(src)}, "No"]}]}))
     };
@@ -4238,32 +3821,6 @@ fn an_explicit_drop_of_a_root_guard_is_its_bracket_close() {
             "target": target,
             "on_unwind": unwind
         }})
-    };
-    let block = |statements: Vec<serde_json::Value>, terminator: serde_json::Value| serde_json::json!({"statements": statements, "terminator": {"kind": terminator}});
-    let body = |blocks: Vec<serde_json::Value>| {
-        serde_json::json!({
-            "span": span(),
-            "locals": {"arg_count": 1, "locals": (0..=9).map(local).collect::<Vec<_>>()},
-            "body": blocks
-        })
-    };
-    let fun = |def_id: u64, path: &[&str], body: Option<serde_json::Value>| {
-        serde_json::json!({
-            "def_id": def_id,
-            "item_meta": mir_json::item_meta(
-                span(),
-                path.iter().map(|s| serde_json::json!({"Ident": [s, 0]})).collect::<Vec<_>>(),
-                true,
-            ),
-            "signature": mir_json::signature(
-                serde_json::json!([]),
-                serde_json::json!({"Tuple": []}),
-            ),
-            "body": match body {
-                Some(b) => serde_json::json!({"Unstructured": b}),
-                None => serde_json::json!("Missing"),
-            },
-        })
     };
     let funs = vec![
         fun(
@@ -5340,16 +4897,6 @@ fn published_structs_crate_prefix_does_not_split_inside_generic_args() {
 #[test]
 fn specialized_direct_call_does_not_fan_out_trait_impls() {
     use majit_charon_reader::ullbc::RegularCall;
-    let span = || {
-        serde_json::json!({
-            "data": {"file_id": 0, "beg": {"line": 0, "col": 0}, "end": {"line": 0, "col": 0}},
-            "generated_from_span": null
-        })
-    };
-    let ty = || serde_json::json!({"Deduplicated": 0});
-    let place = |i: u64| serde_json::json!({"kind": {"Local": i}, "ty": ty()});
-    let copy = |i: u64| serde_json::json!({"Read": place(i)});
-    let local = |i: u64| serde_json::json!({"index": i, "name": null, "span": span(), "ty": ty()});
     let block = |terminator: serde_json::Value| serde_json::json!({"statements": [], "terminator": {"kind": terminator}});
     let body = |blocks: Vec<serde_json::Value>| {
         serde_json::json!({
@@ -5538,16 +5085,6 @@ fn specialized_direct_call_does_not_fan_out_trait_impls() {
 #[test]
 fn generic_opaque_callee_is_analyzed_as_external() {
     use majit_charon_reader::ullbc::RegularCall;
-    let span = || {
-        serde_json::json!({
-            "data": {"file_id": 0, "beg": {"line": 0, "col": 0}, "end": {"line": 0, "col": 0}},
-            "generated_from_span": null
-        })
-    };
-    let ty = || serde_json::json!({"Deduplicated": 0});
-    let place = |i: u64| serde_json::json!({"kind": {"Local": i}, "ty": ty()});
-    let copy = |i: u64| serde_json::json!({"Read": place(i)});
-    let local = |i: u64| serde_json::json!({"index": i, "name": null, "span": span(), "ty": ty()});
     let block = |terminator: serde_json::Value| serde_json::json!({"statements": [], "terminator": {"kind": terminator}});
     let body = |blocks: Vec<serde_json::Value>| {
         serde_json::json!({
@@ -5649,16 +5186,6 @@ fn generic_opaque_callee_is_analyzed_as_external() {
 #[test]
 fn builtin_or_auto_trait_ref_is_not_unknown() {
     use majit_charon_reader::ullbc::RegularCall;
-    let span = || {
-        serde_json::json!({
-            "data": {"file_id": 0, "beg": {"line": 0, "col": 0}, "end": {"line": 0, "col": 0}},
-            "generated_from_span": null
-        })
-    };
-    let ty = || serde_json::json!({"Deduplicated": 0});
-    let place = |i: u64| serde_json::json!({"kind": {"Local": i}, "ty": ty()});
-    let copy = |i: u64| serde_json::json!({"Read": place(i)});
-    let local = |i: u64| serde_json::json!({"index": i, "name": null, "span": span(), "ty": ty()});
     let block = |terminator: serde_json::Value| serde_json::json!({"statements": [], "terminator": {"kind": terminator}});
     let body = |blocks: Vec<serde_json::Value>| {
         serde_json::json!({
@@ -6307,41 +5834,11 @@ fn root_bracket_erasure_answers_normalize_moved() {
     // `publish` + `normalize_moved` + `get(base)`: the bool twin of
     // `normalize` (`Leaf::NormalizeMoved`) is an own leaf, so the
     // bracket erases and the get answers the pinned local.
-    let span = || {
-        serde_json::json!({
-            "data": {"file_id": 0, "beg": {"line": 0, "col": 0}, "end": {"line": 0, "col": 0}},
-            "generated_from_span": null
-        })
-    };
-    let ty = || serde_json::json!({"Deduplicated": 0});
-    let place = |i: u64| serde_json::json!({"kind": {"Local": i}, "ty": ty()});
-    let copy = |i: u64| serde_json::json!({"Read": place(i)});
-    let usize_lit = |k: u64| serde_json::json!({"Const": [{"Integer": {"Unsigned": ["Usize", k.to_string()]}}, ty()]});
-    let local = |i: u64| serde_json::json!({"index": i, "name": null, "span": span(), "ty": ty()});
-    let stmt = |kind: serde_json::Value| serde_json::json!({"kind": kind, "comments_before": [], "span": span()});
     let borrow = |dest: u64, src: u64| {
         stmt(serde_json::json!({
             "Assign": [place(dest), {"Ref": {"place": place(src), "kind": "Shared", "ptr_metadata": null}}]
         }))
     };
-    let call = |id: u64, args: Vec<serde_json::Value>, dest: u64, target: u64| {
-        mir_json::call(
-            mir_json::fun(&id, serde_json::Value::Null),
-            &args,
-            place(dest),
-            &target,
-            99,
-        )
-    };
-    let drop_guard = |local: u64, target: u64| {
-        serde_json::json!({"Drop": {
-            "place": place(local),
-            "fn_ptr": {"kind": {"Fun": 0}, "generics": {}},
-            "target": target,
-            "on_unwind": 99
-        }})
-    };
-    let block = |statements: Vec<serde_json::Value>, terminator: serde_json::Value| serde_json::json!({"statements": statements, "terminator": {"kind": terminator}});
     let name_of = |reg: &RegularCall| -> Option<String> {
         let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
             return None;
@@ -6389,183 +5886,15 @@ fn root_bracket_erasure_answers_normalize_moved() {
 }
 
 #[test]
-fn root_bracket_erasure_answers_copy_range_into_vec() {
-    use majit_charon_reader::ullbc::{CallKind, FunId, RegularCall, Unstructured};
-    // Twin of `shadow_stack_copy_range` on an incoming-slice pin.
-    let span = || {
-        serde_json::json!({
-            "data": {"file_id": 0, "beg": {"line": 0, "col": 0}, "end": {"line": 0, "col": 0}},
-            "generated_from_span": null
-        })
-    };
-    let ty = || serde_json::json!({"Deduplicated": 0});
-    let place = |i: u64| serde_json::json!({"kind": {"Local": i}, "ty": ty()});
-    let field = |i: u64, f: u64| serde_json::json!({"kind": {"Projection": [place(i), {"Field": [null, f]}]}, "ty": ty()});
-    let copy = |i: u64| serde_json::json!({"Read": place(i)});
-    let mv = |i: u64| serde_json::json!({"Move": place(i)});
-    let usize_lit = |k: u64| serde_json::json!({"Const": [{"Integer": {"Unsigned": ["Usize", k.to_string()]}}, ty()]});
-    let local = |i: u64| serde_json::json!({"index": i, "name": null, "span": span(), "ty": ty()});
-    let stmt = |kind: serde_json::Value| serde_json::json!({"kind": kind, "comments_before": [], "span": span()});
-    let assign = |dest: u64, rvalue: serde_json::Value| {
-        stmt(serde_json::json!({"Assign": [place(dest), rvalue]}))
-    };
-    let borrow = |dest: u64, src: u64| {
-        assign(
-            dest,
-            serde_json::json!({"Ref": {"place": place(src), "kind": "Shared", "ptr_metadata": null}}),
-        )
-    };
-    let call = |id: u64, args: Vec<serde_json::Value>, dest: u64, target: u64| {
-        mir_json::call(
-            mir_json::fun(&id, serde_json::Value::Null),
-            &args,
-            place(dest),
-            &target,
-            99,
-        )
-    };
-    let drop_guard = |local: u64, target: u64| {
-        serde_json::json!({"Drop": {
-            "place": place(local),
-            "fn_ptr": {"kind": {"Fun": 0}, "generics": {}},
-            "target": target,
-            "on_unwind": 99
-        }})
-    };
-    let block = |statements: Vec<serde_json::Value>, terminator: serde_json::Value| serde_json::json!({"statements": statements, "terminator": {"kind": terminator}});
-    let name_of = |reg: &RegularCall| -> Option<String> {
-        let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
-            return None;
-        };
-        Some(
-            match id {
-                1 => "pyre_object::gc_roots::push_roots",
-                3 => "pyre_object::gc_roots::{impl RootScope}::pin_roots",
-                4 => "pyre_object::gc_roots::{impl RootScope}::get",
-                8 => "pyre_object::gc_roots::shadow_stack_copy_range_into_vec",
-                _ => "pyre_object::listobject::ll_list_obj_resize_ge",
-            }
-            .to_string(),
-        )
-    };
-    let touches = |_: &RegularCall| false;
-    let body: Unstructured = serde_json::from_value(serde_json::json!({
-        "span": span(),
-        "locals": {"arg_count": 2, "locals": (0..=20).map(local).collect::<Vec<_>>()},
-        "body": [
-            block(vec![], call(1, vec![], 3, 1)),
-            block(
-                vec![borrow(4, 3)],
-                call(3, vec![copy(4), copy(1)], 5, 2),
-            ),
-            block(
-                vec![borrow(6, 3), assign(7, serde_json::json!({"Use": [copy(5), "No"]}))],
-                call(4, vec![copy(6), copy(7)], 8, 3),
-            ),
-            block(
-                vec![assign(
-                    9,
-                    serde_json::json!({"BinaryOp": ["AddChecked", copy(5), usize_lit(1)]}),
-                )],
-                serde_json::json!({"Assert": {
-                    "assert": {
-                        "cond": {"Move": field(9, 1)},
-                        "expected": false,
-                        "check_kind": {"Overflow": [{"Add": "Wrap"}, copy(5), usize_lit(1)]}
-                    },
-                    "target": 4,
-                    "on_unwind": 99
-                }}),
-            ),
-            block(
-                vec![assign(10, serde_json::json!({"Use": [{"Move": field(9, 0)}, "No"]}))],
-                call(8, vec![mv(10), copy(2)], 0, 5),
-            ),
-            block(vec![], drop_guard(3, 6)),
-            block(vec![], serde_json::json!("Return")),
-        ],
-    }))
-    .expect("fixture Unstructured parses");
-    let plan = super::analyze_root_brackets_with(
-        &fixture_llbc(),
-        &body,
-        &super::MovedOutLocals::with_set(&body, bit_set::BitSet::new()),
-        name_of,
-        touches,
-    );
-    assert!(
-        plan.scopes.contains(3),
-        "copy_range_into_vec is the twin of copy_range"
-    );
-    assert_eq!(plan.slice_gets, vec![(2usize, 1usize, 0u64)]);
-    assert_eq!(plan.slice_copies, vec![(4usize, 1usize, 1u64)]);
-    assert_eq!(plan.free_sites.get(&4), Some(&3));
-}
-
-#[test]
 fn root_bracket_erasure_spans_self_contained_nested_bracket() {
     use majit_charon_reader::ullbc::RegularCall;
     // Inner opens, pins only its own argument, and closes. That is
     // depth-balanced and publishes no caller slot, so it is not
     // `touches` and the outer bracket erases.
-    let span = || {
-        serde_json::json!({
-            "data": {"file_id": 0, "beg": {"line": 0, "col": 0}, "end": {"line": 0, "col": 0}},
-            "generated_from_span": null
-        })
-    };
-    let ty = || serde_json::json!({"Deduplicated": 0});
-    let place = |i: u64| serde_json::json!({"kind": {"Local": i}, "ty": ty()});
-    let copy = |i: u64| serde_json::json!({"Read": place(i)});
-    let local = |i: u64| serde_json::json!({"index": i, "name": null, "span": span(), "ty": ty()});
-    let stmt = |kind: serde_json::Value| serde_json::json!({"kind": kind, "comments_before": [], "span": span()});
     let borrow = |dest: u64, src: u64| {
         stmt(serde_json::json!({
             "Assign": [place(dest), {"Ref": {"place": place(src), "kind": "Shared", "ptr_metadata": null}}]
         }))
-    };
-    let call = |id: u64, args: Vec<serde_json::Value>, dest: u64, target: u64| {
-        mir_json::call(
-            mir_json::fun(&id, serde_json::Value::Null),
-            &args,
-            place(dest),
-            &target,
-            99,
-        )
-    };
-    let drop_guard = |local: u64, target: u64| {
-        serde_json::json!({"Drop": {
-            "place": place(local),
-            "fn_ptr": {"kind": {"Fun": 0}, "generics": {}},
-            "target": target,
-            "on_unwind": 99
-        }})
-    };
-    let block = |statements: Vec<serde_json::Value>, terminator: serde_json::Value| serde_json::json!({"statements": statements, "terminator": {"kind": terminator}});
-    let body = |blocks: Vec<serde_json::Value>| {
-        serde_json::json!({
-            "span": span(),
-            "locals": {"arg_count": 1, "locals": (0..=9).map(local).collect::<Vec<_>>()},
-            "body": blocks
-        })
-    };
-    let fun = |def_id: u64, path: &[&str], body: Option<serde_json::Value>| {
-        serde_json::json!({
-            "def_id": def_id,
-            "item_meta": mir_json::item_meta(
-                span(),
-                path.iter().map(|s| serde_json::json!({"Ident": [s, 0]})).collect::<Vec<_>>(),
-                true,
-            ),
-            "signature": mir_json::signature(
-                serde_json::json!([]),
-                serde_json::json!({"Tuple": []}),
-            ),
-            "body": match body {
-                Some(b) => serde_json::json!({"Unstructured": b}),
-                None => serde_json::json!("Missing"),
-            },
-        })
     };
     let ret = || block(vec![], serde_json::json!("Return"));
     let funs = vec![
@@ -6606,10 +5935,6 @@ fn root_bracket_erasure_spans_self_contained_nested_bracket() {
     let llbc = llbc_with_types("pyre_object", vec![], funs);
     let state = super::RootStackState::new(&llbc);
     let analyzer = super::RootStackAnalyzer::new(&llbc, &state);
-    let direct = |id: u64| -> RegularCall {
-        serde_json::from_value(serde_json::json!({"kind": {"Fun": id}, "generics": null}))
-            .expect("fixture call parses")
-    };
     assert!(
         !analyzer.regular_call_touches_root_stack(&direct(6)),
         "inner opens and closes its own bracket over only its pin"
@@ -6641,64 +5966,10 @@ fn root_bracket_erasure_keeps_nested_caller_slot_read() {
     // Inner opens and closes, but `shadow_stack_get` of the caller's
     // argument (a slot index it did not publish) must keep the outer
     // bracket. An unbalanced inner pin without a close is the same.
-    let span = || {
-        serde_json::json!({
-            "data": {"file_id": 0, "beg": {"line": 0, "col": 0}, "end": {"line": 0, "col": 0}},
-            "generated_from_span": null
-        })
-    };
-    let ty = || serde_json::json!({"Deduplicated": 0});
-    let place = |i: u64| serde_json::json!({"kind": {"Local": i}, "ty": ty()});
-    let copy = |i: u64| serde_json::json!({"Read": place(i)});
-    let local = |i: u64| serde_json::json!({"index": i, "name": null, "span": span(), "ty": ty()});
-    let stmt = |kind: serde_json::Value| serde_json::json!({"kind": kind, "comments_before": [], "span": span()});
     let borrow = |dest: u64, src: u64| {
         stmt(serde_json::json!({
             "Assign": [place(dest), {"Ref": {"place": place(src), "kind": "Shared", "ptr_metadata": null}}]
         }))
-    };
-    let call = |id: u64, args: Vec<serde_json::Value>, dest: u64, target: u64| {
-        mir_json::call(
-            mir_json::fun(&id, serde_json::Value::Null),
-            &args,
-            place(dest),
-            &target,
-            99,
-        )
-    };
-    let drop_guard = |local: u64, target: u64| {
-        serde_json::json!({"Drop": {
-            "place": place(local),
-            "fn_ptr": {"kind": {"Fun": 0}, "generics": {}},
-            "target": target,
-            "on_unwind": 99
-        }})
-    };
-    let block = |statements: Vec<serde_json::Value>, terminator: serde_json::Value| serde_json::json!({"statements": statements, "terminator": {"kind": terminator}});
-    let body = |blocks: Vec<serde_json::Value>| {
-        serde_json::json!({
-            "span": span(),
-            "locals": {"arg_count": 1, "locals": (0..=9).map(local).collect::<Vec<_>>()},
-            "body": blocks
-        })
-    };
-    let fun = |def_id: u64, path: &[&str], body: Option<serde_json::Value>| {
-        serde_json::json!({
-            "def_id": def_id,
-            "item_meta": mir_json::item_meta(
-                span(),
-                path.iter().map(|s| serde_json::json!({"Ident": [s, 0]})).collect::<Vec<_>>(),
-                true,
-            ),
-            "signature": mir_json::signature(
-                serde_json::json!([]),
-                serde_json::json!({"Tuple": []}),
-            ),
-            "body": match body {
-                Some(b) => serde_json::json!({"Unstructured": b}),
-                None => serde_json::json!("Missing"),
-            },
-        })
     };
     let ret = || block(vec![], serde_json::json!("Return"));
     let funs = vec![
@@ -6749,10 +6020,6 @@ fn root_bracket_erasure_keeps_nested_caller_slot_read() {
     let llbc = llbc_with_types("pyre_object", vec![], funs);
     let state = super::RootStackState::new(&llbc);
     let analyzer = super::RootStackAnalyzer::new(&llbc, &state);
-    let direct = |id: u64| -> RegularCall {
-        serde_json::from_value(serde_json::json!({"kind": {"Fun": id}, "generics": null}))
-            .expect("fixture call parses")
-    };
     assert!(
         analyzer.regular_call_touches_root_stack(&direct(6)),
         "inner that gets a caller-supplied index still touches"
@@ -6808,47 +6075,6 @@ fn root_bracket_erasure_mixed_pin_run_and_leftover_slice_keeps_callable() {
     // (leftover incoming slice) + `get(first_dest)`. Leftover-slice
     // would rewrite that get as `args[0]`; mixed leftover answers it
     // as the array pin dest.
-    let span = || {
-        serde_json::json!({
-            "data": {"file_id": 0, "beg": {"line": 0, "col": 0}, "end": {"line": 0, "col": 0}},
-            "generated_from_span": null
-        })
-    };
-    let ty = || serde_json::json!({"Deduplicated": 0});
-    let place = |i: u64| serde_json::json!({"kind": {"Local": i}, "ty": ty()});
-    let copy = |i: u64| serde_json::json!({"Read": place(i)});
-    let mv = |i: u64| serde_json::json!({"Move": place(i)});
-    let usize_lit = |k: u64| serde_json::json!({"Const": [{"Integer": {"Unsigned": ["Usize", k.to_string()]}}, ty()]});
-    let local = |i: u64| serde_json::json!({"index": i, "name": null, "span": span(), "ty": ty()});
-    let stmt = |kind: serde_json::Value| serde_json::json!({"kind": kind, "comments_before": [], "span": span()});
-    let assign = |dest: u64, rvalue: serde_json::Value| {
-        stmt(serde_json::json!({"Assign": [place(dest), rvalue]}))
-    };
-    let borrow_place = |dest: u64, src: serde_json::Value| {
-        assign(
-            dest,
-            serde_json::json!({"Ref": {"place": src, "kind": "Shared", "ptr_metadata": null}}),
-        )
-    };
-    let borrow = |dest: u64, src: u64| borrow_place(dest, place(src));
-    let call = |id: u64, args: Vec<serde_json::Value>, dest: u64, target: u64| {
-        mir_json::call(
-            mir_json::fun(&id, serde_json::Value::Null),
-            &args,
-            place(dest),
-            &target,
-            99,
-        )
-    };
-    let drop_guard = |local: u64, target: u64| {
-        serde_json::json!({"Drop": {
-            "place": place(local),
-            "fn_ptr": {"kind": {"Fun": 0}, "generics": {}},
-            "target": target,
-            "on_unwind": 99
-        }})
-    };
-    let block = |statements: Vec<serde_json::Value>, terminator: serde_json::Value| serde_json::json!({"statements": statements, "terminator": {"kind": terminator}});
     let name_of = |reg: &RegularCall| -> Option<String> {
         let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
             return None;
@@ -6864,24 +6090,6 @@ fn root_bracket_erasure_mixed_pin_run_and_leftover_slice_keeps_callable() {
         )
     };
     let touches = |_: &RegularCall| false;
-    let pin_slice = |copy_dest: u64, src: u64, arr: u64, r: u64, r2: u64, slice: u64| {
-        vec![
-            assign(copy_dest, serde_json::json!({"Use": [copy(src), "No"]})),
-            assign(
-                arr,
-                serde_json::json!({"Aggregate": [{"Array": [ty(), usize_lit(1)]}, [mv(copy_dest)]]}),
-            ),
-            borrow(r, arr),
-            borrow_place(
-                r2,
-                serde_json::json!({"kind": {"Projection": [place(r), "Deref"]}, "ty": ty()}),
-            ),
-            assign(
-                slice,
-                serde_json::json!({"UnaryOp": [{"Cast": {"Unsize": [ty(), ty(), {"Length": usize_lit(1)}]}}, mv(r2)]}),
-            ),
-        ]
-    };
     let body: Unstructured = serde_json::from_value(serde_json::json!({
         "span": span(),
         "locals": {"arg_count": 2, "locals": (0..=20).map(local).collect::<Vec<_>>()},
@@ -6925,63 +6133,6 @@ fn root_bracket_erasure_published_index_survives_cast() {
     use majit_charon_reader::ullbc::RegularCall;
     // Inner publishes a `shadow_stack_len` dest, casts it, then gets that
     // dest. The index still comes from the body's own len.
-    let span = || {
-        serde_json::json!({
-            "data": {"file_id": 0, "beg": {"line": 0, "col": 0}, "end": {"line": 0, "col": 0}},
-            "generated_from_span": null
-        })
-    };
-    let ty = || serde_json::json!({"Deduplicated": 0});
-    let place = |i: u64| serde_json::json!({"kind": {"Local": i}, "ty": ty()});
-    let copy = |i: u64| serde_json::json!({"Read": place(i)});
-    let local = |i: u64| serde_json::json!({"index": i, "name": null, "span": span(), "ty": ty()});
-    let stmt = |kind: serde_json::Value| serde_json::json!({"kind": kind, "comments_before": [], "span": span()});
-    let assign = |dest: u64, rvalue: serde_json::Value| {
-        stmt(serde_json::json!({"Assign": [place(dest), rvalue]}))
-    };
-    let call = |id: u64, args: Vec<serde_json::Value>, dest: u64, target: u64| {
-        mir_json::call(
-            mir_json::fun(&id, serde_json::Value::Null),
-            &args,
-            place(dest),
-            &target,
-            99,
-        )
-    };
-    let drop_guard = |local: u64, target: u64| {
-        serde_json::json!({"Drop": {
-            "place": place(local),
-            "fn_ptr": {"kind": {"Fun": 0}, "generics": {}},
-            "target": target,
-            "on_unwind": 99
-        }})
-    };
-    let block = |statements: Vec<serde_json::Value>, terminator: serde_json::Value| serde_json::json!({"statements": statements, "terminator": {"kind": terminator}});
-    let body = |blocks: Vec<serde_json::Value>| {
-        serde_json::json!({
-            "span": span(),
-            "locals": {"arg_count": 1, "locals": (0..=9).map(local).collect::<Vec<_>>()},
-            "body": blocks
-        })
-    };
-    let fun = |def_id: u64, path: &[&str], body: Option<serde_json::Value>| {
-        serde_json::json!({
-            "def_id": def_id,
-            "item_meta": mir_json::item_meta(
-                span(),
-                path.iter().map(|s| serde_json::json!({"Ident": [s, 0]})).collect::<Vec<_>>(),
-                true,
-            ),
-            "signature": mir_json::signature(
-                serde_json::json!([]),
-                serde_json::json!({"Tuple": []}),
-            ),
-            "body": match body {
-                Some(b) => serde_json::json!({"Unstructured": b}),
-                None => serde_json::json!("Missing"),
-            },
-        })
-    };
     let ret = || block(vec![], serde_json::json!("Return"));
     let funs = vec![
         fun(0, &["pyre_object", "gc_roots", "RootScope", "drop"], None),
@@ -7011,10 +6162,6 @@ fn root_bracket_erasure_published_index_survives_cast() {
     let llbc = llbc_with_types("pyre_object", vec![], funs);
     let state = super::RootStackState::new(&llbc);
     let analyzer = super::RootStackAnalyzer::new(&llbc, &state);
-    let direct = |id: u64| -> RegularCall {
-        serde_json::from_value(serde_json::json!({"kind": {"Fun": id}, "generics": null}))
-            .expect("fixture call parses")
-    };
     assert!(
         !analyzer.regular_call_touches_root_stack(&direct(5)),
         "cast of a published len dest is still this body's own slot"
@@ -7043,64 +6190,6 @@ fn root_bracket_erasure_published_index_survives_cast() {
 fn root_stack_option_wrapped_opener_is_not_touching() {
     use majit_charon_reader::ullbc::RegularCall;
     // `let _g = Some(push_roots()); len; pin; get; drop(_g)`.
-    let span = || {
-        serde_json::json!({
-            "data": {"file_id": 0, "beg": {"line": 0, "col": 0}, "end": {"line": 0, "col": 0}},
-            "generated_from_span": null
-        })
-    };
-    let ty = || serde_json::json!({"Deduplicated": 0});
-    let place = |i: u64| serde_json::json!({"kind": {"Local": i}, "ty": ty()});
-    let copy = |i: u64| serde_json::json!({"Read": place(i)});
-    let mv = |i: u64| serde_json::json!({"Move": place(i)});
-    let local = |i: u64| serde_json::json!({"index": i, "name": null, "span": span(), "ty": ty()});
-    let stmt = |kind: serde_json::Value| serde_json::json!({"kind": kind, "comments_before": [], "span": span()});
-    let assign = |dest: u64, rvalue: serde_json::Value| {
-        stmt(serde_json::json!({"Assign": [place(dest), rvalue]}))
-    };
-    let call = |id: u64, args: Vec<serde_json::Value>, dest: u64, target: u64| {
-        mir_json::call(
-            mir_json::fun(&id, serde_json::Value::Null),
-            &args,
-            place(dest),
-            &target,
-            99,
-        )
-    };
-    let drop_guard = |local: u64, target: u64| {
-        serde_json::json!({"Drop": {
-            "place": place(local),
-            "fn_ptr": {"kind": {"Fun": 0}, "generics": {}},
-            "target": target,
-            "on_unwind": 99
-        }})
-    };
-    let block = |statements: Vec<serde_json::Value>, terminator: serde_json::Value| serde_json::json!({"statements": statements, "terminator": {"kind": terminator}});
-    let body = |blocks: Vec<serde_json::Value>| {
-        serde_json::json!({
-            "span": span(),
-            "locals": {"arg_count": 1, "locals": (0..=9).map(local).collect::<Vec<_>>()},
-            "body": blocks
-        })
-    };
-    let fun = |def_id: u64, path: &[&str], body: Option<serde_json::Value>| {
-        serde_json::json!({
-            "def_id": def_id,
-            "item_meta": mir_json::item_meta(
-                span(),
-                path.iter().map(|s| serde_json::json!({"Ident": [s, 0]})).collect::<Vec<_>>(),
-                true,
-            ),
-            "signature": mir_json::signature(
-                serde_json::json!([]),
-                serde_json::json!({"Tuple": []}),
-            ),
-            "body": match body {
-                Some(b) => serde_json::json!({"Unstructured": b}),
-                None => serde_json::json!("Missing"),
-            },
-        })
-    };
     let ret = || block(vec![], serde_json::json!("Return"));
     let funs = vec![
         fun(0, &["pyre_object", "gc_roots", "RootScope", "drop"], None),
@@ -7130,10 +6219,6 @@ fn root_stack_option_wrapped_opener_is_not_touching() {
     let llbc = llbc_with_types("pyre_object", vec![], funs);
     let state = super::RootStackState::new(&llbc);
     let analyzer = super::RootStackAnalyzer::new(&llbc, &state);
-    let direct = |id: u64| -> RegularCall {
-        serde_json::from_value(serde_json::json!({"kind": {"Fun": id}, "generics": null}))
-            .expect("fixture call parses")
-    };
     assert!(
         !analyzer.regular_call_touches_root_stack(&direct(5)),
         "Option-wrapped push_roots still opens a bracket this body closes"
@@ -7165,60 +6250,13 @@ fn root_stack_option_wrapped_opener_is_not_touching() {
 
 #[test]
 fn root_stack_get_of_caller_slot_touches() {
-    use majit_charon_reader::ullbc::RegularCall;
     // Callee opens its own bracket and `get`s a parameter index the caller
     // published. That is a caller-slot read.
-    let span = || {
-        serde_json::json!({
-            "data": {"file_id": 0, "beg": {"line": 0, "col": 0}, "end": {"line": 0, "col": 0}},
-            "generated_from_span": null
-        })
-    };
-    let ty = || serde_json::json!({"Deduplicated": 0});
-    let place = |i: u64| serde_json::json!({"kind": {"Local": i}, "ty": ty()});
-    let copy = |i: u64| serde_json::json!({"Read": place(i)});
-    let local = |i: u64| serde_json::json!({"index": i, "name": null, "span": span(), "ty": ty()});
-    let call = |id: u64, args: Vec<serde_json::Value>, dest: u64, target: u64| {
-        mir_json::call(
-            mir_json::fun(&id, serde_json::Value::Null),
-            &args,
-            place(dest),
-            &target,
-            99,
-        )
-    };
-    let drop_guard = |local: u64, target: u64| {
-        serde_json::json!({"Drop": {
-            "place": place(local),
-            "fn_ptr": {"kind": {"Fun": 0}, "generics": {}},
-            "target": target,
-            "on_unwind": 99
-        }})
-    };
-    let block = |statements: Vec<serde_json::Value>, terminator: serde_json::Value| serde_json::json!({"statements": statements, "terminator": {"kind": terminator}});
     let body = |blocks: Vec<serde_json::Value>| {
         serde_json::json!({
             "span": span(),
             "locals": {"arg_count": 1, "locals": (0..=5).map(local).collect::<Vec<_>>()},
             "body": blocks
-        })
-    };
-    let fun = |def_id: u64, path: &[&str], body: Option<serde_json::Value>| {
-        serde_json::json!({
-            "def_id": def_id,
-            "item_meta": mir_json::item_meta(
-                span(),
-                path.iter().map(|s| serde_json::json!({"Ident": [s, 0]})).collect::<Vec<_>>(),
-                true,
-            ),
-            "signature": mir_json::signature(
-                serde_json::json!([]),
-                serde_json::json!({"Tuple": []}),
-            ),
-            "body": match body {
-                Some(b) => serde_json::json!({"Unstructured": b}),
-                None => serde_json::json!("Missing"),
-            },
         })
     };
     let ret = || block(vec![], serde_json::json!("Return"));
@@ -7242,10 +6280,6 @@ fn root_stack_get_of_caller_slot_touches() {
     let llbc = llbc_with_types("pyre_object", vec![], funs);
     let state = super::RootStackState::new(&llbc);
     let analyzer = super::RootStackAnalyzer::new(&llbc, &state);
-    let direct = |id: u64| -> RegularCall {
-        serde_json::from_value(serde_json::json!({"kind": {"Fun": id}, "generics": null}))
-            .expect("fixture call parses")
-    };
     assert!(
         analyzer.regular_call_touches_root_stack(&direct(5)),
         "get of a parameter slot is a caller-slot read"
@@ -7255,62 +6289,11 @@ fn root_stack_get_of_caller_slot_touches() {
 #[test]
 fn root_bracket_erasure_len_minus_one_names_last_pin() {
     use majit_charon_reader::ullbc::RegularCall;
-    let span = || {
-        serde_json::json!({
-            "data": {"file_id": 0, "beg": {"line": 0, "col": 0}, "end": {"line": 0, "col": 0}},
-            "generated_from_span": null
-        })
-    };
-    let ty = || serde_json::json!({"Deduplicated": 0});
-    let place = |i: u64| serde_json::json!({"kind": {"Local": i}, "ty": ty()});
-    let copy = |i: u64| serde_json::json!({"Read": place(i)});
-    let usize_lit = |k: u64| serde_json::json!({"Const": [{"Integer": {"Unsigned": ["Usize", k.to_string()]}}, ty()]});
-    let local = |i: u64| serde_json::json!({"index": i, "name": null, "span": span(), "ty": ty()});
-    let stmt = |kind: serde_json::Value| serde_json::json!({"kind": kind, "comments_before": [], "span": span()});
-    let assign = |dest: u64, rvalue: serde_json::Value| {
-        stmt(serde_json::json!({"Assign": [place(dest), rvalue]}))
-    };
-    let call = |id: u64, args: Vec<serde_json::Value>, dest: u64, target: u64| {
-        mir_json::call(
-            mir_json::fun(&id, serde_json::Value::Null),
-            &args,
-            place(dest),
-            &target,
-            99,
-        )
-    };
-    let drop_guard = |local: u64, target: u64| {
-        serde_json::json!({"Drop": {
-            "place": place(local),
-            "fn_ptr": {"kind": {"Fun": 0}, "generics": {}},
-            "target": target,
-            "on_unwind": 99
-        }})
-    };
-    let block = |statements: Vec<serde_json::Value>, terminator: serde_json::Value| serde_json::json!({"statements": statements, "terminator": {"kind": terminator}});
     let body = |blocks: Vec<serde_json::Value>| {
         serde_json::json!({
             "span": span(),
             "locals": {"arg_count": 1, "locals": (0..=8).map(local).collect::<Vec<_>>()},
             "body": blocks
-        })
-    };
-    let fun = |def_id: u64, path: &[&str], body: Option<serde_json::Value>| {
-        serde_json::json!({
-            "def_id": def_id,
-            "item_meta": mir_json::item_meta(
-                span(),
-                path.iter().map(|s| serde_json::json!({"Ident": [s, 0]})).collect::<Vec<_>>(),
-                true,
-            ),
-            "signature": mir_json::signature(
-                serde_json::json!([]),
-                serde_json::json!({"Tuple": []}),
-            ),
-            "body": match body {
-                Some(b) => serde_json::json!({"Unstructured": b}),
-                None => serde_json::json!("Missing"),
-            },
         })
     };
     let ret = || block(vec![], serde_json::json!("Return"));
@@ -7342,10 +6325,6 @@ fn root_bracket_erasure_len_minus_one_names_last_pin() {
     let llbc = llbc_with_types("pyre_object", vec![], funs);
     let state = super::RootStackState::new(&llbc);
     let analyzer = super::RootStackAnalyzer::new(&llbc, &state);
-    let direct = |id: u64| -> RegularCall {
-        serde_json::from_value(serde_json::json!({"kind": {"Fun": id}, "generics": null}))
-            .expect("fixture call parses")
-    };
     assert!(
         !analyzer.regular_call_touches_root_stack(&direct(5)),
         "len-1 of this body's own pin is not a caller-slot read"
@@ -7376,48 +6355,7 @@ fn root_bracket_erasure_mixed_leftover_after_array_pin() {
     use majit_charon_reader::ullbc::{CallKind, FunId, RegularCall, Unstructured};
     // `publish(&[callable])` then `publish(args)` then `get(first_dest+1)`
     // is leftover[0], not a second array pin.
-    let span = || {
-        serde_json::json!({
-            "data": {"file_id": 0, "beg": {"line": 0, "col": 0}, "end": {"line": 0, "col": 0}},
-            "generated_from_span": null
-        })
-    };
-    let ty = || serde_json::json!({"Deduplicated": 0});
-    let place = |i: u64| serde_json::json!({"kind": {"Local": i}, "ty": ty()});
     let field = |i: u64, f: u64| serde_json::json!({"kind": {"Projection": [place(i), {"Field": [null, f]}]}, "ty": ty()});
-    let copy = |i: u64| serde_json::json!({"Read": place(i)});
-    let mv = |i: u64| serde_json::json!({"Move": place(i)});
-    let usize_lit = |k: u64| serde_json::json!({"Const": [{"Integer": {"Unsigned": ["Usize", k.to_string()]}}, ty()]});
-    let local = |i: u64| serde_json::json!({"index": i, "name": null, "span": span(), "ty": ty()});
-    let stmt = |kind: serde_json::Value| serde_json::json!({"kind": kind, "comments_before": [], "span": span()});
-    let assign = |dest: u64, rvalue: serde_json::Value| {
-        stmt(serde_json::json!({"Assign": [place(dest), rvalue]}))
-    };
-    let borrow_place = |dest: u64, src: serde_json::Value| {
-        assign(
-            dest,
-            serde_json::json!({"Ref": {"place": src, "kind": "Shared", "ptr_metadata": null}}),
-        )
-    };
-    let borrow = |dest: u64, src: u64| borrow_place(dest, place(src));
-    let call = |id: u64, args: Vec<serde_json::Value>, dest: u64, target: u64| {
-        mir_json::call(
-            mir_json::fun(&id, serde_json::Value::Null),
-            &args,
-            place(dest),
-            &target,
-            99,
-        )
-    };
-    let drop_guard = |local: u64, target: u64| {
-        serde_json::json!({"Drop": {
-            "place": place(local),
-            "fn_ptr": {"kind": {"Fun": 0}, "generics": {}},
-            "target": target,
-            "on_unwind": 99
-        }})
-    };
-    let block = |statements: Vec<serde_json::Value>, terminator: serde_json::Value| serde_json::json!({"statements": statements, "terminator": {"kind": terminator}});
     let name_of = |reg: &RegularCall| -> Option<String> {
         let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
             return None;
@@ -7433,24 +6371,6 @@ fn root_bracket_erasure_mixed_leftover_after_array_pin() {
         )
     };
     let touches = |_: &RegularCall| false;
-    let pin_slice = |copy_dest: u64, src: u64, arr: u64, r: u64, r2: u64, slice: u64| {
-        vec![
-            assign(copy_dest, serde_json::json!({"Use": [copy(src), "No"]})),
-            assign(
-                arr,
-                serde_json::json!({"Aggregate": [{"Array": [ty(), usize_lit(1)]}, [mv(copy_dest)]]}),
-            ),
-            borrow(r, arr),
-            borrow_place(
-                r2,
-                serde_json::json!({"kind": {"Projection": [place(r), "Deref"]}, "ty": ty()}),
-            ),
-            assign(
-                slice,
-                serde_json::json!({"UnaryOp": [{"Cast": {"Unsize": [ty(), ty(), {"Length": usize_lit(1)}]}}, mv(r2)]}),
-            ),
-        ]
-    };
     let body: Unstructured = serde_json::from_value(serde_json::json!({
         "span": span(),
         "locals": {"arg_count": 2, "locals": (0..=24).map(local).collect::<Vec<_>>()},
@@ -7521,47 +6441,6 @@ fn root_bracket_leftover_dest_ref_packed_into_residual_callee_is_not_erased() {
     // capture and passed to a residual callee. That callee can still
     // `get` the leftover dest (`peel_closure_capture` only names a
     // one-field RootSlotGetter), so the bracket stays residual.
-    let span = || {
-        serde_json::json!({
-            "data": {"file_id": 0, "beg": {"line": 0, "col": 0}, "end": {"line": 0, "col": 0}},
-            "generated_from_span": null
-        })
-    };
-    let ty = || serde_json::json!({"Deduplicated": 0});
-    let place = |i: u64| serde_json::json!({"kind": {"Local": i}, "ty": ty()});
-    let copy = |i: u64| serde_json::json!({"Read": place(i)});
-    let mv = |i: u64| serde_json::json!({"Move": place(i)});
-    let usize_lit = |k: u64| serde_json::json!({"Const": [{"Integer": {"Unsigned": ["Usize", k.to_string()]}}, ty()]});
-    let local = |i: u64| serde_json::json!({"index": i, "name": null, "span": span(), "ty": ty()});
-    let stmt = |kind: serde_json::Value| serde_json::json!({"kind": kind, "comments_before": [], "span": span()});
-    let assign = |dest: u64, rvalue: serde_json::Value| {
-        stmt(serde_json::json!({"Assign": [place(dest), rvalue]}))
-    };
-    let borrow_place = |dest: u64, src: serde_json::Value| {
-        assign(
-            dest,
-            serde_json::json!({"Ref": {"place": src, "kind": "Shared", "ptr_metadata": null}}),
-        )
-    };
-    let borrow = |dest: u64, src: u64| borrow_place(dest, place(src));
-    let call = |id: u64, args: Vec<serde_json::Value>, dest: u64, target: u64| {
-        mir_json::call(
-            mir_json::fun(&id, serde_json::Value::Null),
-            &args,
-            place(dest),
-            &target,
-            99,
-        )
-    };
-    let drop_guard = |local: u64, target: u64| {
-        serde_json::json!({"Drop": {
-            "place": place(local),
-            "fn_ptr": {"kind": {"Fun": 0}, "generics": {}},
-            "target": target,
-            "on_unwind": 99
-        }})
-    };
-    let block = |statements: Vec<serde_json::Value>, terminator: serde_json::Value| serde_json::json!({"statements": statements, "terminator": {"kind": terminator}});
     let name_of = |reg: &RegularCall| -> Option<String> {
         let CallKind::Fun(FunId::Regular { id }) = &reg.kind else {
             return None;
@@ -7577,24 +6456,6 @@ fn root_bracket_leftover_dest_ref_packed_into_residual_callee_is_not_erased() {
         )
     };
     let touches = |_: &RegularCall| false;
-    let pin_slice = |copy_dest: u64, src: u64, arr: u64, r: u64, r2: u64, slice: u64| {
-        vec![
-            assign(copy_dest, serde_json::json!({"Use": [copy(src), "No"]})),
-            assign(
-                arr,
-                serde_json::json!({"Aggregate": [{"Array": [ty(), usize_lit(1)]}, [mv(copy_dest)]]}),
-            ),
-            borrow(r, arr),
-            borrow_place(
-                r2,
-                serde_json::json!({"kind": {"Projection": [place(r), "Deref"]}, "ty": ty()}),
-            ),
-            assign(
-                slice,
-                serde_json::json!({"UnaryOp": [{"Cast": {"Unsize": [ty(), ty(), {"Length": usize_lit(1)}]}}, mv(r2)]}),
-            ),
-        ]
-    };
     let body: Unstructured = serde_json::from_value(serde_json::json!({
         "span": span(),
         "locals": {"arg_count": 2, "locals": (0..=24).map(local).collect::<Vec<_>>()},
@@ -7644,63 +6505,6 @@ fn root_bracket_option_wrapped_slot_passed_to_callee_is_not_erased() {
     // `push_roots`; `len`; `pin_root`; `get(len)`; `alloc_typed(Some(len))`.
     // The Option wraps a published slot and escapes to a non-root-api callee
     // that still `get`s that slot, so dest 2 stays residual.
-    let span = || {
-        serde_json::json!({
-            "data": {"file_id": 0, "beg": {"line": 0, "col": 0}, "end": {"line": 0, "col": 0}},
-            "generated_from_span": null
-        })
-    };
-    let ty = || serde_json::json!({"Deduplicated": 0});
-    let place = |i: u64| serde_json::json!({"kind": {"Local": i}, "ty": ty()});
-    let copy = |i: u64| serde_json::json!({"Read": place(i)});
-    let local = |i: u64| serde_json::json!({"index": i, "name": null, "span": span(), "ty": ty()});
-    let stmt = |kind: serde_json::Value| serde_json::json!({"kind": kind, "comments_before": [], "span": span()});
-    let assign = |dest: u64, rvalue: serde_json::Value| {
-        stmt(serde_json::json!({"Assign": [place(dest), rvalue]}))
-    };
-    let call = |id: u64, args: Vec<serde_json::Value>, dest: u64, target: u64| {
-        mir_json::call(
-            mir_json::fun(&id, serde_json::Value::Null),
-            &args,
-            place(dest),
-            &target,
-            99,
-        )
-    };
-    let drop_guard = |local: u64, target: u64| {
-        serde_json::json!({"Drop": {
-            "place": place(local),
-            "fn_ptr": {"kind": {"Fun": 0}, "generics": {}},
-            "target": target,
-            "on_unwind": 99
-        }})
-    };
-    let block = |statements: Vec<serde_json::Value>, terminator: serde_json::Value| serde_json::json!({"statements": statements, "terminator": {"kind": terminator}});
-    let body = |blocks: Vec<serde_json::Value>| {
-        serde_json::json!({
-            "span": span(),
-            "locals": {"arg_count": 1, "locals": (0..=9).map(local).collect::<Vec<_>>()},
-            "body": blocks
-        })
-    };
-    let fun = |def_id: u64, path: &[&str], body: Option<serde_json::Value>| {
-        serde_json::json!({
-            "def_id": def_id,
-            "item_meta": mir_json::item_meta(
-                span(),
-                path.iter().map(|s| serde_json::json!({"Ident": [s, 0]})).collect::<Vec<_>>(),
-                true,
-            ),
-            "signature": mir_json::signature(
-                serde_json::json!([]),
-                serde_json::json!({"Tuple": []}),
-            ),
-            "body": match body {
-                Some(b) => serde_json::json!({"Unstructured": b}),
-                None => serde_json::json!("Missing"),
-            },
-        })
-    };
     let ret = || block(vec![], serde_json::json!("Return"));
     let funs = vec![
         fun(0, &["pyre_object", "gc_roots", "RootScope", "drop"], None),

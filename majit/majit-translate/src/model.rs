@@ -14071,6 +14071,28 @@ pub(crate) fn assert_no_free_variables(graph: &FunctionGraph) {
 mod tests {
     use super::*;
 
+    fn field(
+        base: &crate::flowspace::model::Variable,
+        name: &str,
+        owner: &str,
+        value: &crate::flowspace::model::Variable,
+    ) -> OpKind {
+        OpKind::FieldWrite {
+            base: base.clone(),
+            field: FieldDescriptor::new(name, Some(owner.to_string())),
+            value: LinkArg::Value(value.clone()),
+            ty: ValueType::Ref(None),
+        }
+    }
+
+    fn ctor(name: &str) -> OpKind {
+        OpKind::Call {
+            target: CallTarget::synthetic_transparent_ctor(name),
+            args: crate::model::call_args(vec![]),
+            result_ty: ValueType::Ref(Some(name.into())),
+        }
+    }
+
     #[test]
     fn occupancy_and_unique_primitive_harvest_share_graph_key() {
         let identity = "core::num::<impl usize>::saturating_sub|usize,usize|usize|/rustc/library/core/src/num/mod.rs:1454:4||";
@@ -20608,17 +20630,6 @@ mod tests {
         // `get_instantiate` of the type word, so it is kept as a store too.
         type Var = crate::flowspace::model::Variable;
         let cast_instance = |to: &str, arg: &Var| crate::model::cast_instance_call(to, arg.clone());
-        let field = |base: &Var, name: &str, owner: &str, value: &Var| OpKind::FieldWrite {
-            base: base.clone(),
-            field: FieldDescriptor::new(name, Some(owner.to_string())),
-            value: LinkArg::Value(value.clone()),
-            ty: ValueType::Ref(None),
-        };
-        let ctor = |name: &str| OpKind::Call {
-            target: CallTarget::synthetic_transparent_ctor(name),
-            args: crate::model::call_args(vec![]),
-            result_ty: ValueType::Ref(Some(name.into())),
-        };
         let mut attrs = numeric_boxing_attrs();
         attrs.insert(
             "Base".to_string(),
@@ -20756,17 +20767,6 @@ mod tests {
     fn first_struct_chain_walks_past_eight_inline_parents() {
         type Var = crate::flowspace::model::Variable;
         let cast_instance = |to: &str, arg: &Var| crate::model::cast_instance_call(to, arg.clone());
-        let field = |base: &Var, name: &str, owner: &str, value: &Var| OpKind::FieldWrite {
-            base: base.clone(),
-            field: FieldDescriptor::new(name, Some(owner.to_string())),
-            value: LinkArg::Value(value.clone()),
-            ty: ValueType::Ref(None),
-        };
-        let ctor = |name: &str| OpKind::Call {
-            target: CallTarget::synthetic_transparent_ctor(name),
-            args: crate::model::call_args(vec![]),
-            result_ty: ValueType::Ref(Some(name.into())),
-        };
         let mut attrs = numeric_boxing_attrs();
         attrs.insert(
             "L9".to_string(),
@@ -20914,17 +20914,6 @@ mod tests {
         // the parent walk that flattens onto the outer owner.
         type Var = crate::flowspace::model::Variable;
         let cast_instance = |to: &str, arg: &Var| crate::model::cast_instance_call(to, arg.clone());
-        let field = |base: &Var, name: &str, owner: &str, value: &Var| OpKind::FieldWrite {
-            base: base.clone(),
-            field: FieldDescriptor::new(name, Some(owner.to_string())),
-            value: LinkArg::Value(value.clone()),
-            ty: ValueType::Ref(None),
-        };
-        let ctor = |name: &str| OpKind::Call {
-            target: CallTarget::synthetic_transparent_ctor(name),
-            args: crate::model::call_args(vec![]),
-            result_ty: ValueType::Ref(Some(name.into())),
-        };
         let mut attrs = numeric_boxing_attrs();
         attrs.insert(
             "Base".to_string(),
@@ -21060,18 +21049,6 @@ mod tests {
         // inline Base that declares `ob_header`. With no header store and no
         // resolvable parent store, that is incomplete initialization, not a
         // headerless `new`.
-        type Var = crate::flowspace::model::Variable;
-        let field = |base: &Var, name: &str, owner: &str, value: &Var| OpKind::FieldWrite {
-            base: base.clone(),
-            field: FieldDescriptor::new(name, Some(owner.to_string())),
-            value: LinkArg::Value(value.clone()),
-            ty: ValueType::Ref(None),
-        };
-        let ctor = |name: &str| OpKind::Call {
-            target: CallTarget::synthetic_transparent_ctor(name),
-            args: crate::model::call_args(vec![]),
-            result_ty: ValueType::Ref(Some(name.into())),
-        };
         let mut attrs = numeric_boxing_attrs();
         attrs.insert(
             "Base".to_string(),
@@ -21159,18 +21136,6 @@ mod tests {
     fn headerless_plan_declines_when_offset_zero_parent_reaches_typeptr() {
         // The offset-zero parent's first leaf is the typeptr word under a
         // field name that is not `ob_header`/`ob`.
-        type Var = crate::flowspace::model::Variable;
-        let field = |base: &Var, name: &str, owner: &str, value: &Var| OpKind::FieldWrite {
-            base: base.clone(),
-            field: FieldDescriptor::new(name, Some(owner.to_string())),
-            value: LinkArg::Value(value.clone()),
-            ty: ValueType::Ref(None),
-        };
-        let ctor = |name: &str| OpKind::Call {
-            target: CallTarget::synthetic_transparent_ctor(name),
-            args: crate::model::call_args(vec![]),
-            result_ty: ValueType::Ref(Some(name.into())),
-        };
         let mut attrs = numeric_boxing_attrs();
         attrs.insert(
             "Base".to_string(),
@@ -21260,18 +21225,6 @@ mod tests {
         // Derived has no direct header field. Field zero is an offset-0 inline
         // Base whose first field is a scalar; `ob_header` sits second, so it is
         // off the offset-0 chain and the plan is headerless `new`.
-        type Var = crate::flowspace::model::Variable;
-        let field = |base: &Var, name: &str, owner: &str, value: &Var| OpKind::FieldWrite {
-            base: base.clone(),
-            field: FieldDescriptor::new(name, Some(owner.to_string())),
-            value: LinkArg::Value(value.clone()),
-            ty: ValueType::Ref(None),
-        };
-        let ctor = |name: &str| OpKind::Call {
-            target: CallTarget::synthetic_transparent_ctor(name),
-            args: crate::model::call_args(vec![]),
-            result_ty: ValueType::Ref(Some(name.into())),
-        };
         let mut attrs = numeric_boxing_attrs();
         attrs.insert(
             "Base".to_string(),
@@ -21376,18 +21329,6 @@ mod tests {
         // `heaptracker.has_gcstruct_a_vtable` needs a concrete
         // `lltype.Struct._first_struct` chain. Unknown field-zero shape is
         // not a proof of absence.
-        type Var = crate::flowspace::model::Variable;
-        let field = |base: &Var, name: &str, owner: &str, value: &Var| OpKind::FieldWrite {
-            base: base.clone(),
-            field: FieldDescriptor::new(name, Some(owner.to_string())),
-            value: LinkArg::Value(value.clone()),
-            ty: ValueType::Ref(None),
-        };
-        let ctor = |name: &str| OpKind::Call {
-            target: CallTarget::synthetic_transparent_ctor(name),
-            args: crate::model::call_args(vec![]),
-            result_ty: ValueType::Ref(Some(name.into())),
-        };
         let mut attrs = numeric_boxing_attrs();
         attrs.insert(
             "Base".to_string(),
@@ -21472,18 +21413,6 @@ mod tests {
     fn headerless_plan_stays_residual_when_offset_zero_unknown() {
         // A resolved inline field whose Charon offset is unavailable is not
         // a concrete `_first_struct` hop (`lltype.Struct._first_struct`).
-        type Var = crate::flowspace::model::Variable;
-        let field = |base: &Var, name: &str, owner: &str, value: &Var| OpKind::FieldWrite {
-            base: base.clone(),
-            field: FieldDescriptor::new(name, Some(owner.to_string())),
-            value: LinkArg::Value(value.clone()),
-            ty: ValueType::Ref(None),
-        };
-        let ctor = |name: &str| OpKind::Call {
-            target: CallTarget::synthetic_transparent_ctor(name),
-            args: crate::model::call_args(vec![]),
-            result_ty: ValueType::Ref(Some(name.into())),
-        };
         let mut attrs = numeric_boxing_attrs();
         attrs.insert(
             "Base".to_string(),
@@ -21584,18 +21513,6 @@ mod tests {
         // Proven non-inline field zero is absence on a concrete layout:
         // `lltype.Struct._first_struct` does not recurse, so the plan is
         // headerless `new`.
-        type Var = crate::flowspace::model::Variable;
-        let field = |base: &Var, name: &str, owner: &str, value: &Var| OpKind::FieldWrite {
-            base: base.clone(),
-            field: FieldDescriptor::new(name, Some(owner.to_string())),
-            value: LinkArg::Value(value.clone()),
-            ty: ValueType::Ref(None),
-        };
-        let ctor = |name: &str| OpKind::Call {
-            target: CallTarget::synthetic_transparent_ctor(name),
-            args: crate::model::call_args(vec![]),
-            result_ty: ValueType::Ref(Some(name.into())),
-        };
         let mut attrs = numeric_boxing_attrs();
         attrs.insert(
             "Base".to_string(),
@@ -21686,17 +21603,6 @@ mod tests {
         // The fused payload for `args` must be A, never B.
         type Var = crate::flowspace::model::Variable;
         let cast_instance = |to: &str, arg: &Var| crate::model::cast_instance_call(to, arg.clone());
-        let field = |base: &Var, name: &str, owner: &str, value: &Var| OpKind::FieldWrite {
-            base: base.clone(),
-            field: FieldDescriptor::new(name, Some(owner.to_string())),
-            value: LinkArg::Value(value.clone()),
-            ty: ValueType::Ref(None),
-        };
-        let ctor = |name: &str| OpKind::Call {
-            target: CallTarget::synthetic_transparent_ctor(name),
-            args: crate::model::call_args(vec![]),
-            result_ty: ValueType::Ref(Some(name.into())),
-        };
         let mut attrs = numeric_boxing_attrs();
         attrs.insert(
             "Base".to_string(),

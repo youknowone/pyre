@@ -71,6 +71,7 @@ pub(crate) fn rtype_simple_call(r: &PtrRepr, hop: &HighLevelOp) -> RTypeResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::rtyping::{empty_llops, operation, typed_var};
     use std::cell::RefCell;
     use std::rc::Rc;
     use std::sync::Arc;
@@ -130,7 +131,7 @@ mod tests {
     }
 
     fn empty_hop(rtyper: &Rc<RPythonTyper>, opname: &str) -> HighLevelOp {
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
+        let llops = empty_llops(&rtyper);
         HighLevelOp::new(
             rtyper.clone(),
             SpaceOperation::new(
@@ -193,8 +194,7 @@ mod tests {
         let r_bool: Arc<dyn Repr> = Arc::new(TestRepr::new(LowLevelType::Bool, "BoolRepr"));
         let (_ann, rtyper) = live_rtyper_for_hop();
         let hop = empty_hop(&rtyper, "simple_call");
-        let v_func = Variable::new();
-        v_func.set_concretetype(Some(LowLevelType::Ptr(Box::new(ptr.clone()))));
+        let v_func = typed_var(LowLevelType::Ptr(Box::new(ptr.clone())));
         hop.args_v.borrow_mut().extend([
             Hlvalue::Variable(v_func),
             Hlvalue::Constant(Constant::with_concretetype(
@@ -255,25 +255,20 @@ mod tests {
             rtyper.clone(),
             Some(caller_start.clone()),
         )));
-        let v_result = Variable::new();
-        v_result.set_concretetype(Some(func_type.result.clone()));
-        let hop = HighLevelOp::new(
-            rtyper.clone(),
-            SpaceOperation::new(
-                "simple_call",
-                vec![
-                    Hlvalue::Constant(c_func),
-                    Hlvalue::Constant(Constant::with_concretetype(
-                        ConstValue::Int(5),
-                        LowLevelType::Signed,
-                    )),
-                ],
-                Hlvalue::Variable(v_result),
-            ),
-            Vec::new(),
-            llops.clone(),
+        let v_result = typed_var(func_type.result.clone());
+        let hop = operation(
+            &rtyper,
+            &llops,
+            "simple_call",
+            vec![
+                Hlvalue::Constant(c_func),
+                Hlvalue::Constant(Constant::with_concretetype(
+                    ConstValue::Int(5),
+                    LowLevelType::Signed,
+                )),
+            ],
+            Hlvalue::Variable(v_result),
         );
-        hop.args_v.borrow_mut().extend(hop.spaceop.args.clone());
         hop.args_s.borrow_mut().extend([
             SomeValue::Ptr(SomePtr::new(r_ptr.ptrtype().clone())),
             SomeValue::Integer(SomeInteger::new(false, false)),

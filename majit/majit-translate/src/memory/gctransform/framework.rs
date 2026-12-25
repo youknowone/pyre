@@ -1363,6 +1363,38 @@ mod tests {
     use crate::flowspace::model::{Block, BlockRefExt, ConstValue, Constant, FunctionGraph, Link};
     use crate::translator::rtyper::lltypesystem::lltype::{Ptr, PtrTarget, Struct};
 
+    fn fixture_scalar() -> serde_json::Value {
+        serde_json::json!({"Value": [1, {"Scalar": "Bool"}]})
+    }
+
+    fn span() -> serde_json::Value {
+        serde_json::json!({
+            "data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}
+        })
+    }
+
+    fn local(id: u64) -> serde_json::Value {
+        serde_json::json!({
+            "index": id, "name": null, "span": span(), "ty": fixture_scalar()
+        })
+    }
+
+    fn place(id: u64) -> serde_json::Value {
+        serde_json::json!({"kind": {"Local": id}, "ty": fixture_scalar()})
+    }
+
+    fn call_term(func: serde_json::Value, target: u64, on_unwind: u64) -> serde_json::Value {
+        mir_json::block(
+            span(),
+            serde_json::json!([]),
+            mir_json::call(&func, serde_json::json!([]), place(0), &target, &on_unwind),
+        )
+    }
+
+    fn unstructured(blocks: Vec<serde_json::Value>) -> serde_json::Value {
+        mir_json::unstructured(span(), 0, serde_json::json!([local(0)]), &blocks)
+    }
+
     fn gc_var(name: &str) -> Variable {
         let var = Variable::named(name);
         var.set_concretetype(Some(LowLevelType::Ptr(Box::new(Ptr {
@@ -1717,7 +1749,6 @@ mod tests {
         });
         let scalar = serde_json::json!({"Value": [1, {"Scalar": "Bool"}]});
         let gens = mir_json::no_generics();
-        let place = |id: u64| serde_json::json!({"kind": {"Local": id}, "ty": scalar});
         let call_bb = |fun: u64, target: u64, on_unwind: u64, is_cleanup: bool| {
             serde_json::json!({
                 "statements": [],
@@ -1873,7 +1904,6 @@ mod tests {
         });
         let scalar = serde_json::json!({"Value": [1, {"Scalar": "Bool"}]});
         let gens = mir_json::no_generics();
-        let place = |id: u64| serde_json::json!({"kind": {"Local": id}, "ty": scalar});
         let holder = serde_json::json!({
             "def_id": 0,
             "item_meta": item_meta(&["fixture", "holder"]),
@@ -1948,22 +1978,6 @@ mod tests {
         });
         let scalar = serde_json::json!({"Value": [1, {"Scalar": "Bool"}]});
         let empty_g = mir_json::no_generics();
-        let place = |id: u64| serde_json::json!({"kind": {"Local": id}, "ty": scalar});
-        let local = |id: u64| {
-            serde_json::json!({
-                "index": id, "name": null, "span": span.clone(), "ty": scalar.clone()
-            })
-        };
-        let unstructured = |blocks: Vec<serde_json::Value>| {
-            mir_json::unstructured(span.clone(), 0, serde_json::json!([local(0)]), &blocks)
-        };
-        let call_term = |func: serde_json::Value, target: u64, on_unwind: u64| {
-            mir_json::block(
-                span.clone(),
-                serde_json::json!([]),
-                mir_json::call(&func, serde_json::json!([]), place(0), &target, &on_unwind),
-            )
-        };
         let ret = mir_json::block(span.clone(), serde_json::json!([]), "Return");
         let unwind = mir_json::block(span.clone(), serde_json::json!([]), "UnwindResume");
         let impl_ref = serde_json::json!({
@@ -2167,22 +2181,6 @@ mod tests {
         });
         let scalar = serde_json::json!({"Value": [1, {"Scalar": "Bool"}]});
         let empty_g = mir_json::no_generics();
-        let place = |id: u64| serde_json::json!({"kind": {"Local": id}, "ty": scalar});
-        let local = |id: u64| {
-            serde_json::json!({
-                "index": id, "name": null, "span": span.clone(), "ty": scalar.clone()
-            })
-        };
-        let unstructured = |blocks: Vec<serde_json::Value>| {
-            mir_json::unstructured(span.clone(), 0, serde_json::json!([local(0)]), &blocks)
-        };
-        let call_term = |func: serde_json::Value, target: u64, on_unwind: u64| {
-            mir_json::block(
-                span.clone(),
-                serde_json::json!([]),
-                mir_json::call(&func, serde_json::json!([]), place(0), &target, &on_unwind),
-            )
-        };
         let ret = mir_json::block(span.clone(), serde_json::json!([]), "Return");
         let unwind = mir_json::block(span.clone(), serde_json::json!([]), "UnwindResume");
         let impl_ref = serde_json::json!({
@@ -2370,12 +2368,6 @@ mod tests {
             "data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}
         });
         let scalar = serde_json::json!({"Value": [1, {"Scalar": "Bool"}]});
-        let place = |id: u64| serde_json::json!({"kind": {"Local": id}, "ty": scalar});
-        let local = |id: u64| {
-            serde_json::json!({
-                "index": id, "name": null, "span": span.clone(), "ty": scalar.clone()
-            })
-        };
         let ret = mir_json::block(span.clone(), serde_json::json!([]), "Return");
         let unwind = mir_json::block(span.clone(), serde_json::json!([]), "UnwindResume");
         let wrapper = serde_json::json!({
@@ -2464,12 +2456,6 @@ mod tests {
         });
         let scalar = serde_json::json!({"Value": [1, {"Scalar": "Bool"}]});
         let empty_g = mir_json::no_generics();
-        let place = |id: u64| serde_json::json!({"kind": {"Local": id}, "ty": scalar});
-        let local = |id: u64| {
-            serde_json::json!({
-                "index": id, "name": null, "span": span.clone(), "ty": scalar.clone()
-            })
-        };
         let ret = mir_json::block(span.clone(), serde_json::json!([]), "Return");
         let unwind = mir_json::block(span.clone(), serde_json::json!([]), "UnwindResume");
         let wrapper = serde_json::json!({
@@ -2586,12 +2572,6 @@ mod tests {
         });
         let scalar = serde_json::json!({"Value": [1, {"Scalar": "Bool"}]});
         let empty_g = mir_json::no_generics();
-        let place = |id: u64| serde_json::json!({"kind": {"Local": id}, "ty": scalar});
-        let local = |id: u64| {
-            serde_json::json!({
-                "index": id, "name": null, "span": span.clone(), "ty": scalar.clone()
-            })
-        };
         let ret = mir_json::block(span.clone(), serde_json::json!([]), "Return");
         let unwind = mir_json::block(span.clone(), serde_json::json!([]), "UnwindResume");
         let wrapper = serde_json::json!({
@@ -2934,12 +2914,6 @@ mod tests {
             "data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}
         });
         let scalar = serde_json::json!({"Value": [1, {"Scalar": "Bool"}]});
-        let place = |id: u64| serde_json::json!({"kind": {"Local": id}, "ty": scalar});
-        let local = |id: u64| {
-            serde_json::json!({
-                "index": id, "name": null, "span": span.clone(), "ty": scalar.clone()
-            })
-        };
         let ret = mir_json::block(span.clone(), serde_json::json!([]), "Return");
         let unwind = mir_json::block(span.clone(), serde_json::json!([]), "UnwindResume");
         let into = serde_json::json!({
@@ -2998,22 +2972,6 @@ mod tests {
         });
         let scalar = serde_json::json!({"Value": [1, {"Scalar": "Bool"}]});
         let empty_g = mir_json::no_generics();
-        let place = |id: u64| serde_json::json!({"kind": {"Local": id}, "ty": scalar});
-        let local = |id: u64| {
-            serde_json::json!({
-                "index": id, "name": null, "span": span.clone(), "ty": scalar.clone()
-            })
-        };
-        let unstructured = |blocks: Vec<serde_json::Value>| {
-            mir_json::unstructured(span.clone(), 0, serde_json::json!([local(0)]), &blocks)
-        };
-        let call_term = |func: serde_json::Value, target: u64, on_unwind: u64| {
-            mir_json::block(
-                span.clone(),
-                serde_json::json!([]),
-                mir_json::call(&func, serde_json::json!([]), place(0), &target, &on_unwind),
-            )
-        };
         let ret = mir_json::block(span.clone(), serde_json::json!([]), "Return");
         let unwind = mir_json::block(span.clone(), serde_json::json!([]), "UnwindResume");
         let impl_ref = serde_json::json!({
@@ -3135,22 +3093,6 @@ mod tests {
         });
         let scalar = serde_json::json!({"Value": [1, {"Scalar": "Bool"}]});
         let empty_g = mir_json::no_generics();
-        let place = |id: u64| serde_json::json!({"kind": {"Local": id}, "ty": scalar});
-        let local = |id: u64| {
-            serde_json::json!({
-                "index": id, "name": null, "span": span.clone(), "ty": scalar.clone()
-            })
-        };
-        let unstructured = |blocks: Vec<serde_json::Value>| {
-            mir_json::unstructured(span.clone(), 0, serde_json::json!([local(0)]), &blocks)
-        };
-        let call_term = |func: serde_json::Value, target: u64, on_unwind: u64| {
-            mir_json::block(
-                span.clone(),
-                serde_json::json!([]),
-                mir_json::call(&func, serde_json::json!([]), place(0), &target, &on_unwind),
-            )
-        };
         let ret = mir_json::block(span.clone(), serde_json::json!([]), "Return");
         let unwind = mir_json::block(span.clone(), serde_json::json!([]), "UnwindResume");
         let caller = serde_json::json!({
@@ -3575,12 +3517,6 @@ mod tests {
         });
         let scalar = serde_json::json!({"Value": [1, {"Scalar": "Bool"}]});
         let empty_g = mir_json::no_generics();
-        let place = |id: u64| serde_json::json!({"kind": {"Local": id}, "ty": scalar});
-        let local = |id: u64| {
-            serde_json::json!({
-                "index": id, "name": null, "span": span.clone(), "ty": scalar.clone()
-            })
-        };
         let ret = mir_json::block(span.clone(), serde_json::json!([]), "Return");
         let unwind = mir_json::block(span.clone(), serde_json::json!([]), "UnwindResume");
         let wrapper = serde_json::json!({

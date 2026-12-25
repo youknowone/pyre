@@ -2462,48 +2462,14 @@ fn spec_body_align_of_generic_struct_folds_from_instantiation() {
     let types = [ptr];
     let body = substituted_unstructured(fd, &llbc, &[], &types, &[])
         .expect("substituted unstructured body");
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
-    let empty_set = std::collections::HashSet::new();
-    let empty_gc_struct_ids: std::collections::HashSet<majit_ir::descr::StructId> =
-        std::collections::HashSet::new();
-    let empty_map = std::collections::HashMap::new();
-    let empty_hints: std::collections::HashMap<String, Vec<String>> =
-        std::collections::HashMap::new();
-    let root_state = super::RootStackState::new(&llbc);
-    let root_stack = super::RootStackAnalyzer::new(&llbc, &root_state);
-    let graph = super::lower_unstructured_with_static_addrs_and_attrs(
+    let graph = lower_fixture_body(
         &llbc,
         fd,
         &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        &empty_map,
-        &crate::front::semantic::StructFieldRegistry::default(),
-        Default::default(),
-        &empty_set,
-        &empty_set,
-        &empty_set,
-        &empty_set,
-        &empty_gc_struct_ids,
-        super::no_immutable_fields(),
-        &empty_set,
-        &[],
-        accum.has_builder,
-        &accum,
-        &root_stack,
-        None,
-        true,
         None,
         None,
-        None,
-        None,
-        &empty_hints,
-        crate::front::repr_binding::BindingKey::all_one(),
-        None,
-        String::new(),
         Some((types.as_slice(), [].as_slice())),
-    )
-    .expect("lower spec body");
+    );
     let word = crate::layout::target_word_size() as u64;
     let ops: Vec<_> = graph
         .blocks
@@ -2737,160 +2703,200 @@ fn size_align_of_struct_with_free_typevar_field_uses_owner_generics() {
     );
 }
 
-#[test]
-fn nonspec_call_with_concrete_types_enqueues_cachedgraph() {
-    // `dict_grow::<ObjectKey, …>` is an inherent generic: concrete
-    // type arguments, empty `trait_refs`. `default_specialize` still
-    // builds `FunctionDesc.cachedgraph`, so the call site names the
-    // spec copy and the generic body (with `align_of::<GcEntries<K,V>>`)
-    // is not the Regular candidate.
-    use crate::front::clause_spec::SpecQueue;
-    let ptr = serde_json::json!({"RawPtr": [u32_ty(), "Mut"]});
-    let alloc_like = serde_json::json!({
-        "def_id": 1,
-        "item_meta": item_meta_json(&["fixture", "alloc_like"], "", true),
+/// Lower one fixture body with no hint set. `spec` holds the type and const
+/// arguments when `body` is a substituted copy.
+fn lower_fixture_body(
+    llbc: &Llbc,
+    fd: &majit_charon_reader::ullbc::FunDecl,
+    body: &super::Unstructured,
+    queue: Option<&std::cell::RefCell<crate::front::clause_spec::SpecQueue>>,
+    cross: Option<&dyn crate::front::clause_spec::CrossCrateLookup>,
+    spec: Option<(&[serde_json::Value], &[serde_json::Value])>,
+) -> crate::model::FunctionGraph {
+    let accum = super::AccumulatorFacts::build(llbc, body);
+    super::lower_unstructured_with_static_addrs_and_attrs(
+        llbc,
+        fd,
+        body,
+        crate::HostStaticAddrs::default(),
+        &[],
+        &Default::default(),
+        &crate::front::semantic::StructFieldRegistry::default(),
+        Default::default(),
+        super::empty_hint_set(),
+        super::empty_hint_set(),
+        super::empty_hint_set(),
+        super::empty_hint_set(),
+        &Default::default(),
+        super::no_immutable_fields(),
+        super::empty_hint_set(),
+        &[],
+        accum.has_builder,
+        &accum,
+        &super::RootStackAnalyzer::new(llbc, &super::RootStackState::new(llbc)),
+        queue,
+        spec.is_some(),
+        None,
+        None,
+        cross,
+        None,
+        &Default::default(),
+        crate::front::repr_binding::BindingKey::all_one(),
+        None,
+        String::new(),
+        spec,
+    )
+    .expect("the fixture body lowers")
+}
+
+/// Lower the `caller` a fixture declares as function 0.
+fn lower_caller(
+    llbc: &Llbc,
+    queue: &std::cell::RefCell<crate::front::clause_spec::SpecQueue>,
+    cross: Option<&dyn crate::front::clause_spec::CrossCrateLookup>,
+) -> crate::model::FunctionGraph {
+    let fd = llbc.fn_by_id(0).expect("caller");
+    let body = fd.unstructured().expect("caller unstructured");
+    lower_fixture_body(llbc, fd, &body, Some(queue), cross, None)
+}
+
+/// The last path segment of every `FunctionPath` call in `graph`.
+fn called_leaves(graph: &crate::model::FunctionGraph) -> Vec<String> {
+    graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .filter_map(|op| match &op.kind {
+            crate::model::OpKind::Call {
+                target: crate::model::CallTarget::FunctionPath { segments, .. },
+                ..
+            } => segments.last().cloned(),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `queue` holds the `cachedgraph` copy of `leaf`, and `graph` calls that
+/// copy and not the unspecialized `leaf`.
+fn assert_only_the_spec_copy_is_called(
+    graph: &crate::model::FunctionGraph,
+    queue: &std::cell::RefCell<crate::front::clause_spec::SpecQueue>,
+    leaf: &str,
+) {
+    let spec = format!("{leaf}__spec_");
+    let req = queue.borrow_mut().pop().expect("cachedgraph enqueued");
+    assert!(req.leaf.starts_with(&spec), "spec leaf, got {}", req.leaf);
+    let leaves = called_leaves(graph);
+    assert!(
+        leaves.iter().any(|called| called.starts_with(&spec)),
+        "the call site must name the cachedgraph copy, calls={leaves:?}"
+    );
+    assert!(
+        !leaves.iter().any(|called| called == leaf),
+        "the unspecialized callee must not remain, calls={leaves:?}"
+    );
+}
+
+/// `alloc_like<T>() -> usize`, declared as function `def_id` of `krate`.
+fn alloc_like_decl(def_id: u64, krate: &str, body: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "def_id": def_id,
+        "item_meta": item_meta_json(&[krate, "alloc_like"], "", true),
         "generics": {
             "regions": [],
             "types": [{"index": 0, "name": "T", "variance": "Invariant"}],
             "const_generics": [],
             "trait_clauses": []
         },
-        "signature": {"is_unsafe": false, "inputs": [], "output": usize_ty()},
-        "body": {"Unstructured": {
-            "span": span_json(),
-            "locals": {"arg_count": 0, "locals": [
-                {"index": 0, "name": null, "span": span_json(), "ty": usize_ty()}
-            ]},
-            "body": [{
-                "statements": [],
-                "terminator": {"span": span_json(), "kind": "Return"}
-            }]
-        }}
-    });
+        "signature": mir_json::signature(serde_json::json!([]), usize_ty()),
+        "body": body,
+    })
+}
+
+/// A `usize`-returning body with the return local alone and `blocks`.
+fn usize_body(blocks: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"Unstructured": {
+        "span": span_json(),
+        "locals": {"arg_count": 0, "locals": [
+            {"index": 0, "name": null, "span": span_json(), "ty": usize_ty()}
+        ]},
+        "body": blocks,
+    }})
+}
+
+fn return_block() -> serde_json::Value {
+    serde_json::json!({
+        "statements": [],
+        "terminator": {"span": span_json(), "kind": "Return"}
+    })
+}
+
+/// `caller() -> usize { alloc_like::<*mut u32>() }`, with `trait_refs` in the
+/// call's generic arguments.
+fn alloc_like_caller_llbc(alloc_like: serde_json::Value, trait_refs: serde_json::Value) -> Llbc {
     let caller = serde_json::json!({
         "def_id": 0,
         "item_meta": item_meta_json(&["fixture", "caller"], "", true),
-        "signature": {"is_unsafe": false, "inputs": [], "output": usize_ty()},
-        "body": {"Unstructured": {
-            "span": span_json(),
-            "locals": {"arg_count": 0, "locals": [
-                {"index": 0, "name": null, "span": span_json(), "ty": usize_ty()}
-            ]},
-            "body": [{
-                "statements": [],
-                "terminator": {"span": span_json(), "kind": {"Call": {
-                    "call": {
-                        "func": {"Regular": {
-                            "kind": {"Fun": 1},
-                            "generics": {
-                                "regions": [],
-                                "types": [ptr],
-                                "const_generics": [],
-                                "trait_refs": []
-                            }
-                        }},
-                        "args": []}, "dest": {"kind": {"Local": 0}, "ty": usize_ty()},
-                    "target": 2,
-                    "on_unwind": 1
-                }}}
-            }, {
-                "statements": [],
-                "terminator": {"span": span_json(), "kind": "UnwindResume"}
-            }, {
-                "statements": [],
-                "terminator": {"span": span_json(), "kind": "Return"}
-            }]
-        }}
+        "signature": mir_json::signature(serde_json::json!([]), usize_ty()),
+        "body": usize_body(serde_json::json!([{
+            "statements": [],
+            "terminator": {"span": span_json(), "kind": {"Call": {
+                "call": {
+                    "func": {"Regular": {
+                        "kind": {"Fun": 1},
+                        "generics": {
+                            "regions": [],
+                            "types": [{"RawPtr": [u32_ty(), "Mut"]}],
+                            "const_generics": [],
+                            "trait_refs": trait_refs
+                        }
+                    }},
+                    "args": []}, "dest": {"kind": {"Local": 0}, "ty": usize_ty()},
+                "target": 2,
+                "on_unwind": 1
+            }}}
+        }, {
+            "statements": [],
+            "terminator": {"span": span_json(), "kind": "UnwindResume"}
+        }, return_block()])),
     });
-    let doc = serde_json::json!({
-        "charon_version": "t",
-        "has_errors": false,
-        "translated": {
-            "crate_name": "fixture",
-            "fun_decls": [caller, alloc_like],
-            "type_decls": [],
-            "global_decls": [],
-            "trait_decls": [],
-            "trait_impls": []
-        }
-    });
-    let llbc = Llbc::from_slice(doc.to_string().as_bytes()).expect("fixture parses");
-    let fd = llbc.fn_by_id(0).expect("caller");
-    let body = fd.unstructured().expect("caller unstructured");
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
-    let empty_set = std::collections::HashSet::new();
-    let empty_gc_struct_ids: std::collections::HashSet<majit_ir::descr::StructId> =
-        std::collections::HashSet::new();
-    let empty_map = std::collections::HashMap::new();
-    let empty_hints: std::collections::HashMap<String, Vec<String>> =
-        std::collections::HashMap::new();
-    let root_state = super::RootStackState::new(&llbc);
-    let root_stack = super::RootStackAnalyzer::new(&llbc, &root_state);
-    let queue = std::cell::RefCell::new(SpecQueue::new());
-    let graph = super::lower_unstructured_with_static_addrs_and_attrs(
-        &llbc,
-        fd,
-        &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        &empty_map,
-        &crate::front::semantic::StructFieldRegistry::default(),
-        Default::default(),
-        &empty_set,
-        &empty_set,
-        &empty_set,
-        &empty_set,
-        &empty_gc_struct_ids,
-        super::no_immutable_fields(),
-        &empty_set,
-        &[],
-        accum.has_builder,
-        &accum,
-        &root_stack,
-        Some(&queue),
-        false,
-        None,
-        None,
-        None,
-        None,
-        &empty_hints,
-        crate::front::repr_binding::BindingKey::all_one(),
-        None,
-        String::new(),
-        None,
-    )
-    .expect("lower caller");
-    let req = queue.borrow_mut().pop().expect("cachedgraph enqueued");
-    assert!(
-        req.leaf.starts_with("alloc_like__spec_"),
-        "spec leaf, got {}",
-        req.leaf
-    );
-    let ops: Vec<_> = graph
-        .blocks
-        .iter()
-        .flat_map(|block| &block.operations)
-        .collect();
-    assert!(
-        ops.iter().any(|op| matches!(
-            &op.kind,
-            crate::model::OpKind::Call {
-                target: crate::model::CallTarget::FunctionPath { segments, .. },
-                ..
-            } if segments.last().is_some_and(|s| s.starts_with("alloc_like__spec_"))
-        )),
-        "call site must name the cachedgraph copy, ops={ops:?}"
-    );
-    assert!(
-        !ops.iter().any(|op| matches!(
-            &op.kind,
-            crate::model::OpKind::Call {
-                target: crate::model::CallTarget::FunctionPath { segments, .. },
-                ..
-            } if segments.last().is_some_and(|s| s == "alloc_like")
-        )),
-        "unspecialized generic must not remain the Regular callee, ops={ops:?}"
-    );
+    fun_decls_llbc("fixture", serde_json::json!([caller, alloc_like]))
+}
+
+fn fun_decls_llbc(crate_name: &str, fun_decls: serde_json::Value) -> Llbc {
+    let doc = mir_json::krate(crate_name, serde_json::json!({"fun_decls": fun_decls}));
+    Llbc::from_slice(doc.to_string().as_bytes()).expect("fixture parses")
+}
+
+/// The generic arguments a call site carries besides its concrete types:
+/// none, and the leftover `Clause` Charon keeps for MetaSized / Pointee
+/// (`loop_unrolling_heuristic<T: ?Sized>`).
+fn no_trait_ref_and_leftover_clause() -> [serde_json::Value; 2] {
+    [
+        serde_json::json!([]),
+        serde_json::json!([{"kind": {"Clause": {"Bound": [0, 0]}}}]),
+    ]
+}
+
+#[test]
+fn nonspec_call_with_concrete_types_enqueues_cachedgraph() {
+    // `dict_grow::<ObjectKey, …>` is an inherent generic with concrete
+    // type arguments. `default_specialize` still builds
+    // `FunctionDesc.cachedgraph`, so the call site names the spec copy
+    // and the generic body (with `align_of::<GcEntries<K,V>>`) is not
+    // the Regular candidate (`rlib/jit.py` `specialize.call_location`).
+    use crate::front::clause_spec::SpecQueue;
+    for trait_refs in no_trait_ref_and_leftover_clause() {
+        let alloc_like = alloc_like_decl(
+            1,
+            "fixture",
+            usize_body(serde_json::json!([return_block()])),
+        );
+        let llbc = alloc_like_caller_llbc(alloc_like, trait_refs);
+        let queue = std::cell::RefCell::new(SpecQueue::new());
+        let graph = lower_caller(&llbc, &queue, None);
+        assert_only_the_spec_copy_is_called(&graph, &queue, "alloc_like");
+    }
 }
 
 /// Loaded artefacts of one program, the same shape `GraphBodyProvider`'s
@@ -2912,40 +2918,11 @@ impl crate::front::clause_spec::CrossCrateLookup for TestCross<'_> {
 /// body `unique_local_unstructured` can name. The caller fixture keeps
 /// the Opaque import of the same `name_path`.
 fn owner_alloc_like_defining_llbc() -> Llbc {
-    let alloc_like = serde_json::json!({
-        "def_id": 0,
-        "item_meta": item_meta_json(&["owner", "alloc_like"], "", true),
-        "generics": {
-            "regions": [],
-            "types": [{"index": 0, "name": "T", "variance": "Invariant"}],
-            "const_generics": [],
-            "trait_clauses": []
-        },
-        "signature": {"is_unsafe": false, "inputs": [], "output": usize_ty()},
-        "body": {"Unstructured": {
-            "span": span_json(),
-            "locals": {"arg_count": 0, "locals": [
-                {"index": 0, "name": null, "span": span_json(), "ty": usize_ty()}
-            ]},
-            "body": [{
-                "statements": [],
-                "terminator": {"span": span_json(), "kind": "Return"}
-            }]
-        }}
-    });
-    let doc = serde_json::json!({
-        "charon_version": "t",
-        "has_errors": false,
-        "translated": {
-            "crate_name": "owner",
-            "fun_decls": [alloc_like],
-            "type_decls": [],
-            "global_decls": [],
-            "trait_decls": [],
-            "trait_impls": []
-        }
-    });
-    Llbc::from_slice(doc.to_string().as_bytes()).expect("owner crate parses")
+    let body = usize_body(serde_json::json!([return_block()]));
+    fun_decls_llbc(
+        "owner",
+        serde_json::json!([alloc_like_decl(0, "owner", body)]),
+    )
 }
 
 fn owner_cross<'a>(
@@ -2977,471 +2954,37 @@ fn owner_cross<'a>(
 #[test]
 fn opaque_local_crate_generic_call_names_the_cachedgraph() {
     // `eval_loop_jit` calls `execute_opcode_step` as an opaque FunDecl
-    // in the jit crate. `instance_leaf` still names the spec path so
-    // `graphs_from` finds the copy the interpreter crate extracted.
+    // in the jit crate. `instance_leaf` is None there, and `enqueue_spec`
+    // still names the spec path, so `graphs_from` finds the copy the
+    // interpreter crate extracted.
     use crate::front::clause_spec::SpecQueue;
-    let ptr = serde_json::json!({"RawPtr": [u32_ty(), "Mut"]});
-    let alloc_like = serde_json::json!({
-        "def_id": 1,
-        "item_meta": item_meta_json(&["owner", "alloc_like"], "", true),
-        "generics": {
-            "regions": [],
-            "types": [{"index": 0, "name": "T", "variance": "Invariant"}],
-            "const_generics": [],
-            "trait_clauses": []
-        },
-        "signature": mir_json::signature(serde_json::json!([]), usize_ty()),
-        "body": "Opaque",
-    });
-    let caller = serde_json::json!({
-        "def_id": 0,
-        "item_meta": item_meta_json(&["fixture", "caller"], "", true),
-        "signature": {"is_unsafe": false, "inputs": [], "output": usize_ty()},
-        "body": {"Unstructured": {
-            "span": span_json(),
-            "locals": {"arg_count": 0, "locals": [
-                {"index": 0, "name": null, "span": span_json(), "ty": usize_ty()}
-            ]},
-            "body": [{
-                "statements": [],
-                "terminator": {"span": span_json(), "kind": {"Call": {
-                    "call": {
-                        "func": {"Regular": {
-                            "kind": {"Fun": 1},
-                            "generics": {
-                                "regions": [],
-                                "types": [ptr],
-                                "const_generics": [],
-                                "trait_refs": []
-                            }
-                        }},
-                        "args": []}, "dest": {"kind": {"Local": 0}, "ty": usize_ty()},
-                    "target": 2,
-                    "on_unwind": 1
-                }}}
-            }, {
-                "statements": [],
-                "terminator": {"span": span_json(), "kind": "UnwindResume"}
-            }, {
-                "statements": [],
-                "terminator": {"span": span_json(), "kind": "Return"}
-            }]
-        }}
-    });
-    let doc = serde_json::json!({
-        "charon_version": "t",
-        "has_errors": false,
-        "translated": {
-            "crate_name": "fixture",
-            "fun_decls": [caller, alloc_like],
-            "type_decls": [],
-            "global_decls": [],
-            "trait_decls": [],
-            "trait_impls": []
-        }
-    });
-    let llbc = Llbc::from_slice(doc.to_string().as_bytes()).expect("fixture parses");
     let owner = owner_alloc_like_defining_llbc();
-    let fd = llbc.fn_by_id(0).expect("caller");
-    let body = fd.unstructured().expect("caller unstructured");
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
-    let empty_set = std::collections::HashSet::new();
-    let empty_gc_struct_ids: std::collections::HashSet<majit_ir::descr::StructId> =
-        std::collections::HashSet::new();
-    let empty_map = std::collections::HashMap::new();
-    let empty_hints: std::collections::HashMap<String, Vec<String>> =
-        std::collections::HashMap::new();
-    let root_state = super::RootStackState::new(&llbc);
-    let root_stack = super::RootStackAnalyzer::new(&llbc, &root_state);
-    let lower = |queue: &std::cell::RefCell<SpecQueue>,
-                 cross: Option<&dyn crate::front::clause_spec::CrossCrateLookup>| {
-        super::lower_unstructured_with_static_addrs_and_attrs(
-            &llbc,
-            fd,
-            &body,
-            crate::HostStaticAddrs::default(),
-            &[],
-            &empty_map,
-            &crate::front::semantic::StructFieldRegistry::default(),
-            Default::default(),
-            &empty_set,
-            &empty_set,
-            &empty_set,
-            &empty_set,
-            &empty_gc_struct_ids,
-            super::no_immutable_fields(),
-            &empty_set,
-            &[],
-            accum.has_builder,
-            &accum,
-            &root_stack,
-            Some(queue),
-            false,
-            None,
-            None,
-            cross,
-            None,
-            &empty_hints,
-            crate::front::repr_binding::BindingKey::all_one(),
-            None,
-            String::new(),
-            None,
-        )
-        .expect("lower caller")
-    };
+    let alloc_like = alloc_like_decl(1, "owner", serde_json::json!("Opaque"));
+    let caller_llbc = |trait_refs| alloc_like_caller_llbc(alloc_like.clone(), trait_refs);
+
     let foreign = std::cell::RefCell::new(SpecQueue::new());
-    let graph = lower(&foreign, None);
+    let graph = lower_caller(&caller_llbc(serde_json::json!([])), &foreign, None);
     assert!(
         foreign.borrow_mut().pop().is_none(),
         "a foreign opaque generic stays the template path"
     );
-    let ops: Vec<_> = graph
-        .blocks
-        .iter()
-        .flat_map(|block| &block.operations)
-        .collect();
+    let leaves = called_leaves(&graph);
     assert!(
-        ops.iter().any(|op| matches!(
-            &op.kind,
-            crate::model::OpKind::Call {
-                target: crate::model::CallTarget::FunctionPath { segments, .. },
-                ..
-            } if segments.last().is_some_and(|s| s == "alloc_like")
-        )),
-        "foreign opaque must keep the template callee, ops={ops:?}"
+        leaves.iter().any(|called| called == "alloc_like"),
+        "foreign opaque must keep the template callee, calls={leaves:?}"
     );
-    crate::local_crates::with_local_crate_root("owner", || {
-        let queue = std::cell::RefCell::new(SpecQueue::new());
-        let binding_graphs =
-            std::cell::RefCell::new(crate::front::repr_binding::BindingGraphCache::new());
-        let cross = owner_cross(&llbc, &owner, &queue, &binding_graphs);
-        let graph = lower(&queue, Some(&cross));
-        let req = queue.borrow_mut().pop().expect("cachedgraph enqueued");
-        assert!(
-            req.leaf.starts_with("alloc_like__spec_"),
-            "spec leaf, got {}",
-            req.leaf
-        );
-        let ops: Vec<_> = graph
-            .blocks
-            .iter()
-            .flat_map(|block| &block.operations)
-            .collect();
-        assert!(
-            ops.iter().any(|op| matches!(
-                &op.kind,
-                crate::model::OpKind::Call {
-                    target: crate::model::CallTarget::FunctionPath { segments, .. },
-                    ..
-                } if segments.last().is_some_and(|s| s.starts_with("alloc_like__spec_"))
-            )),
-            "local-crate opaque must name the cachedgraph copy, ops={ops:?}"
-        );
-    });
-}
 
-#[test]
-fn leftover_clause_trait_ref_still_enqueues_cachedgraph() {
-    // `loop_unrolling_heuristic<T: ?Sized>`: type arguments are concrete
-    // (`PyObject`) and Charon still leaves a `Clause` for MetaSized /
-    // Pointee. `FunctionDesc.cachedgraph` (`default_specialize`) still
-    // builds the copy so the call site names the spec graph, not a
-    // residual turbofish (`rlib/jit.py` `specialize.call_location`).
-    use crate::front::clause_spec::SpecQueue;
-    let ptr = serde_json::json!({"RawPtr": [u32_ty(), "Mut"]});
-    let clause = serde_json::json!({"kind": {"Clause": {"Bound": [0, 0]}}});
-    let alloc_like = serde_json::json!({
-        "def_id": 1,
-        "item_meta": item_meta_json(&["fixture", "alloc_like"], "", true),
-        "generics": {
-            "regions": [],
-            "types": [{"index": 0, "name": "T", "variance": "Invariant"}],
-            "const_generics": [],
-            "trait_clauses": []
-        },
-        "signature": {"is_unsafe": false, "inputs": [], "output": usize_ty()},
-        "body": {"Unstructured": {
-            "span": span_json(),
-            "locals": {"arg_count": 0, "locals": [
-                {"index": 0, "name": null, "span": span_json(), "ty": usize_ty()}
-            ]},
-            "body": [{
-                "statements": [],
-                "terminator": {"span": span_json(), "kind": "Return"}
-            }]
-        }}
-    });
-    let caller = serde_json::json!({
-        "def_id": 0,
-        "item_meta": item_meta_json(&["fixture", "caller"], "", true),
-        "signature": {"is_unsafe": false, "inputs": [], "output": usize_ty()},
-        "body": {"Unstructured": {
-            "span": span_json(),
-            "locals": {"arg_count": 0, "locals": [
-                {"index": 0, "name": null, "span": span_json(), "ty": usize_ty()}
-            ]},
-            "body": [{
-                "statements": [],
-                "terminator": {"span": span_json(), "kind": {"Call": {
-                    "call": {
-                        "func": {"Regular": {
-                            "kind": {"Fun": 1},
-                            "generics": {
-                                "regions": [],
-                                "types": [ptr],
-                                "const_generics": [],
-                                "trait_refs": [clause]
-                            }
-                        }},
-                        "args": []}, "dest": {"kind": {"Local": 0}, "ty": usize_ty()},
-                    "target": 2,
-                    "on_unwind": 1
-                }}}
-            }, {
-                "statements": [],
-                "terminator": {"span": span_json(), "kind": "UnwindResume"}
-            }, {
-                "statements": [],
-                "terminator": {"span": span_json(), "kind": "Return"}
-            }]
-        }}
-    });
-    let doc = serde_json::json!({
-        "charon_version": "t",
-        "has_errors": false,
-        "translated": {
-            "crate_name": "fixture",
-            "fun_decls": [caller, alloc_like],
-            "type_decls": [],
-            "global_decls": [],
-            "trait_decls": [],
-            "trait_impls": []
-        }
-    });
-    let llbc = Llbc::from_slice(doc.to_string().as_bytes()).expect("fixture parses");
-    let fd = llbc.fn_by_id(0).expect("caller");
-    let body = fd.unstructured().expect("caller unstructured");
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
-    let empty_set = std::collections::HashSet::new();
-    let empty_gc_struct_ids: std::collections::HashSet<majit_ir::descr::StructId> =
-        std::collections::HashSet::new();
-    let empty_map = std::collections::HashMap::new();
-    let empty_hints: std::collections::HashMap<String, Vec<String>> =
-        std::collections::HashMap::new();
-    let root_state = super::RootStackState::new(&llbc);
-    let root_stack = super::RootStackAnalyzer::new(&llbc, &root_state);
-    let queue = std::cell::RefCell::new(SpecQueue::new());
-    let graph = super::lower_unstructured_with_static_addrs_and_attrs(
-        &llbc,
-        fd,
-        &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        &empty_map,
-        &crate::front::semantic::StructFieldRegistry::default(),
-        Default::default(),
-        &empty_set,
-        &empty_set,
-        &empty_set,
-        &empty_set,
-        &empty_gc_struct_ids,
-        super::no_immutable_fields(),
-        &empty_set,
-        &[],
-        accum.has_builder,
-        &accum,
-        &root_stack,
-        Some(&queue),
-        false,
-        None,
-        None,
-        None,
-        None,
-        &empty_hints,
-        crate::front::repr_binding::BindingKey::all_one(),
-        None,
-        String::new(),
-        None,
-    )
-    .expect("lower caller");
-    let req = queue.borrow_mut().pop().expect("cachedgraph enqueued");
-    assert!(
-        req.leaf.starts_with("alloc_like__spec_"),
-        "spec leaf, got {}",
-        req.leaf
-    );
-    let ops: Vec<_> = graph
-        .blocks
-        .iter()
-        .flat_map(|block| &block.operations)
-        .collect();
-    assert!(
-        ops.iter().any(|op| matches!(
-            &op.kind,
-            crate::model::OpKind::Call {
-                target: crate::model::CallTarget::FunctionPath { segments, .. },
-                ..
-            } if segments.last().is_some_and(|s| s.starts_with("alloc_like__spec_"))
-        )),
-        "leftover Clause must not keep the unspecialized Regular callee, ops={ops:?}"
-    );
-    assert!(
-        !ops.iter().any(|op| matches!(
-            &op.kind,
-            crate::model::OpKind::Call {
-                target: crate::model::CallTarget::FunctionPath { segments, .. },
-                ..
-            } if segments.last().is_some_and(|s| s == "alloc_like")
-        )),
-        "unspecialized generic must not remain the Regular callee, ops={ops:?}"
-    );
-}
-
-#[test]
-fn leftover_clause_local_crate_opaque_still_enqueues_cachedgraph() {
-    // Same leftover `Clause` as `loop_unrolling_heuristic` when the
-    // body lives in another local crate (`majit_rlib` from
-    // `pyre_object`). `instance_leaf` is None on the opaque FunDecl;
-    // `enqueue_spec` still names the cachedgraph copy.
-    use crate::front::clause_spec::SpecQueue;
-    let ptr = serde_json::json!({"RawPtr": [u32_ty(), "Mut"]});
-    let clause = serde_json::json!({"kind": {"Clause": {"Bound": [0, 0]}}});
-    let alloc_like = serde_json::json!({
-        "def_id": 1,
-        "item_meta": item_meta_json(&["owner", "alloc_like"], "", true),
-        "generics": {
-            "regions": [],
-            "types": [{"index": 0, "name": "T", "variance": "Invariant"}],
-            "const_generics": [],
-            "trait_clauses": []
-        },
-        "signature": mir_json::signature(serde_json::json!([]), usize_ty()),
-        "body": "Opaque",
-    });
-    let caller = serde_json::json!({
-        "def_id": 0,
-        "item_meta": item_meta_json(&["fixture", "caller"], "", true),
-        "signature": {"is_unsafe": false, "inputs": [], "output": usize_ty()},
-        "body": {"Unstructured": {
-            "span": span_json(),
-            "locals": {"arg_count": 0, "locals": [
-                {"index": 0, "name": null, "span": span_json(), "ty": usize_ty()}
-            ]},
-            "body": [{
-                "statements": [],
-                "terminator": {"span": span_json(), "kind": {"Call": {
-                    "call": {
-                        "func": {"Regular": {
-                            "kind": {"Fun": 1},
-                            "generics": {
-                                "regions": [],
-                                "types": [ptr],
-                                "const_generics": [],
-                                "trait_refs": [clause]
-                            }
-                        }},
-                        "args": []}, "dest": {"kind": {"Local": 0}, "ty": usize_ty()},
-                    "target": 2,
-                    "on_unwind": 1
-                }}}
-            }, {
-                "statements": [],
-                "terminator": {"span": span_json(), "kind": "UnwindResume"}
-            }, {
-                "statements": [],
-                "terminator": {"span": span_json(), "kind": "Return"}
-            }]
-        }}
-    });
-    let doc = serde_json::json!({
-        "charon_version": "t",
-        "has_errors": false,
-        "translated": {
-            "crate_name": "fixture",
-            "fun_decls": [caller, alloc_like],
-            "type_decls": [],
-            "global_decls": [],
-            "trait_decls": [],
-            "trait_impls": []
-        }
-    });
-    let llbc = Llbc::from_slice(doc.to_string().as_bytes()).expect("fixture parses");
-    let owner = owner_alloc_like_defining_llbc();
-    let fd = llbc.fn_by_id(0).expect("caller");
-    let body = fd.unstructured().expect("caller unstructured");
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
-    let empty_set = std::collections::HashSet::new();
-    let empty_gc_struct_ids: std::collections::HashSet<majit_ir::descr::StructId> =
-        std::collections::HashSet::new();
-    let empty_map = std::collections::HashMap::new();
-    let empty_hints: std::collections::HashMap<String, Vec<String>> =
-        std::collections::HashMap::new();
-    let root_state = super::RootStackState::new(&llbc);
-    let root_stack = super::RootStackAnalyzer::new(&llbc, &root_state);
-    let lower = |queue: &std::cell::RefCell<SpecQueue>,
-                 cross: Option<&dyn crate::front::clause_spec::CrossCrateLookup>| {
-        super::lower_unstructured_with_static_addrs_and_attrs(
-            &llbc,
-            fd,
-            &body,
-            crate::HostStaticAddrs::default(),
-            &[],
-            &empty_map,
-            &crate::front::semantic::StructFieldRegistry::default(),
-            Default::default(),
-            &empty_set,
-            &empty_set,
-            &empty_set,
-            &empty_set,
-            &empty_gc_struct_ids,
-            super::no_immutable_fields(),
-            &empty_set,
-            &[],
-            accum.has_builder,
-            &accum,
-            &root_stack,
-            Some(queue),
-            false,
-            None,
-            None,
-            cross,
-            None,
-            &empty_hints,
-            crate::front::repr_binding::BindingKey::all_one(),
-            None,
-            String::new(),
-            None,
-        )
-        .expect("lower caller")
-    };
-    crate::local_crates::with_local_crate_root("owner", || {
-        let queue = std::cell::RefCell::new(SpecQueue::new());
-        let binding_graphs =
-            std::cell::RefCell::new(crate::front::repr_binding::BindingGraphCache::new());
-        let cross = owner_cross(&llbc, &owner, &queue, &binding_graphs);
-        let graph = lower(&queue, Some(&cross));
-        let req = queue.borrow_mut().pop().expect("cachedgraph enqueued");
-        assert!(
-            req.leaf.starts_with("alloc_like__spec_"),
-            "spec leaf, got {}",
-            req.leaf
-        );
-        let ops: Vec<_> = graph
-            .blocks
-            .iter()
-            .flat_map(|block| &block.operations)
-            .collect();
-        assert!(
-            ops.iter().any(|op| matches!(
-                &op.kind,
-                crate::model::OpKind::Call {
-                    target: crate::model::CallTarget::FunctionPath { segments, .. },
-                    ..
-                } if segments.last().is_some_and(|s| s.starts_with("alloc_like__spec_"))
-            )),
-            "leftover Clause on a local-crate opaque must name the cachedgraph copy, ops={ops:?}"
-        );
-    });
+    for trait_refs in no_trait_ref_and_leftover_clause() {
+        let llbc = caller_llbc(trait_refs);
+        crate::local_crates::with_local_crate_root("owner", || {
+            let queue = std::cell::RefCell::new(SpecQueue::new());
+            let binding_graphs =
+                std::cell::RefCell::new(crate::front::repr_binding::BindingGraphCache::new());
+            let cross = owner_cross(&llbc, &owner, &queue, &binding_graphs);
+            let graph = lower_caller(&llbc, &queue, Some(&cross));
+            assert_only_the_spec_copy_is_called(&graph, &queue, "alloc_like");
+        });
+    }
 }
 
 #[test]
@@ -3546,82 +3089,9 @@ fn nonspec_trait_call_with_concrete_impl_enqueues_cachedgraph() {
         }
     });
     let llbc = Llbc::from_slice(doc.to_string().as_bytes()).expect("fixture parses");
-    let fd = llbc.fn_by_id(0).expect("caller");
-    let body = fd.unstructured().expect("caller unstructured");
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
-    let empty_set = std::collections::HashSet::new();
-    let empty_gc_struct_ids: std::collections::HashSet<majit_ir::descr::StructId> =
-        std::collections::HashSet::new();
-    let empty_map = std::collections::HashMap::new();
-    let empty_hints: std::collections::HashMap<String, Vec<String>> =
-        std::collections::HashMap::new();
-    let root_state = super::RootStackState::new(&llbc);
-    let root_stack = super::RootStackAnalyzer::new(&llbc, &root_state);
     let queue = std::cell::RefCell::new(SpecQueue::new());
-    let graph = super::lower_unstructured_with_static_addrs_and_attrs(
-        &llbc,
-        fd,
-        &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        &empty_map,
-        &crate::front::semantic::StructFieldRegistry::default(),
-        Default::default(),
-        &empty_set,
-        &empty_set,
-        &empty_set,
-        &empty_set,
-        &empty_gc_struct_ids,
-        super::no_immutable_fields(),
-        &empty_set,
-        &[],
-        accum.has_builder,
-        &accum,
-        &root_stack,
-        Some(&queue),
-        false,
-        None,
-        None,
-        None,
-        None,
-        &empty_hints,
-        crate::front::repr_binding::BindingKey::all_one(),
-        None,
-        String::new(),
-        None,
-    )
-    .expect("lower caller");
-    let req = queue.borrow_mut().pop().expect("cachedgraph enqueued");
-    assert!(
-        req.leaf.starts_with("insert__spec_"),
-        "spec leaf, got {}",
-        req.leaf
-    );
-    let ops: Vec<_> = graph
-        .blocks
-        .iter()
-        .flat_map(|block| &block.operations)
-        .collect();
-    assert!(
-        ops.iter().any(|op| matches!(
-            &op.kind,
-            crate::model::OpKind::Call {
-                target: crate::model::CallTarget::FunctionPath { segments, .. },
-                ..
-            } if segments.last().is_some_and(|s| s.starts_with("insert__spec_"))
-        )),
-        "trait call site must name the cachedgraph copy, ops={ops:?}"
-    );
-    assert!(
-        !ops.iter().any(|op| matches!(
-            &op.kind,
-            crate::model::OpKind::Call {
-                target: crate::model::CallTarget::FunctionPath { segments, .. },
-                ..
-            } if segments.last().is_some_and(|s| s == "insert")
-        )),
-        "unspecialized trait default must not remain the callee, ops={ops:?}"
-    );
+    let graph = lower_caller(&llbc, &queue, None);
+    assert_only_the_spec_copy_is_called(&graph, &queue, "insert");
 }
 
 #[test]
@@ -3748,85 +3218,9 @@ fn nonspec_trait_call_without_override_enqueues_default_cachedgraph() {
         },
     });
     let llbc = Llbc::from_slice(doc.to_string().as_bytes()).expect("fixture parses");
-    let fd = llbc.fn_by_id(0).expect("caller");
-    let body = fd.unstructured().expect("caller unstructured");
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
-    let empty_set = std::collections::HashSet::new();
-    let empty_gc_struct_ids: std::collections::HashSet<majit_ir::descr::StructId> =
-        std::collections::HashSet::new();
-    let empty_map = std::collections::HashMap::new();
-    let empty_hints: std::collections::HashMap<String, Vec<String>> =
-        std::collections::HashMap::new();
-    let root_state = super::RootStackState::new(&llbc);
-    let root_stack = super::RootStackAnalyzer::new(&llbc, &root_state);
     let queue = std::cell::RefCell::new(SpecQueue::new());
-    let graph = super::lower_unstructured_with_static_addrs_and_attrs(
-        &llbc,
-        fd,
-        &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        &empty_map,
-        &crate::front::semantic::StructFieldRegistry::default(),
-        Default::default(),
-        &empty_set,
-        &empty_set,
-        &empty_set,
-        &empty_set,
-        &empty_gc_struct_ids,
-        super::no_immutable_fields(),
-        &empty_set,
-        &[],
-        accum.has_builder,
-        &accum,
-        &root_stack,
-        Some(&queue),
-        false,
-        None,
-        None,
-        None,
-        None,
-        &empty_hints,
-        crate::front::repr_binding::BindingKey::all_one(),
-        None,
-        String::new(),
-        None,
-    )
-    .expect("lower caller");
-    let req = queue
-        .borrow_mut()
-        .pop()
-        .expect("default cachedgraph enqueued");
-    assert!(
-        req.leaf.starts_with("provided__spec_"),
-        "spec leaf, got {}",
-        req.leaf
-    );
-    let ops: Vec<_> = graph
-        .blocks
-        .iter()
-        .flat_map(|block| &block.operations)
-        .collect();
-    assert!(
-        ops.iter().any(|op| matches!(
-            &op.kind,
-            crate::model::OpKind::Call {
-                target: crate::model::CallTarget::FunctionPath { segments, .. },
-                ..
-            } if segments.last().is_some_and(|s| s.starts_with("provided__spec_"))
-        )),
-        "trait default call site must name the cachedgraph copy, ops={ops:?}"
-    );
-    assert!(
-        !ops.iter().any(|op| matches!(
-            &op.kind,
-            crate::model::OpKind::Call {
-                target: crate::model::CallTarget::FunctionPath { segments, .. },
-                ..
-            } if segments.last().is_some_and(|s| s == "provided")
-        )),
-        "unspecialized trait default must not remain the callee, ops={ops:?}"
-    );
+    let graph = lower_caller(&llbc, &queue, None);
+    assert_only_the_spec_copy_is_called(&graph, &queue, "provided");
 }
 
 #[test]

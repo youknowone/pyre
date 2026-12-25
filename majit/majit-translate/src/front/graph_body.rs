@@ -925,6 +925,28 @@ mod tests {
 
     const CORPUS: &str = crate::runtime_names::artifacts::CHARON_CORPUS_ULLBC;
 
+    fn span() -> serde_json::Value {
+        serde_json::json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}})
+    }
+
+    fn meta(path: &[&str], local: bool) -> serde_json::Value {
+        mir_json::item_meta(
+            &span(),
+            path.iter()
+                .map(|seg| serde_json::json!({"Ident": [seg, 0]}))
+                .collect::<Vec<_>>(),
+            local,
+        )
+    }
+
+    fn local(index: u64, name: Option<&str>, ty: &serde_json::Value) -> serde_json::Value {
+        serde_json::json!({"index": index, "name": name, "span": span(), "ty": ty})
+    }
+
+    fn place(id: u64, ty: &serde_json::Value) -> serde_json::Value {
+        serde_json::json!({"kind": {"Local": id}, "ty": ty})
+    }
+
     #[test]
     fn with_crates_ids_keep_registration_index_across_dead_weak() {
         let first = Rc::new(0);
@@ -2680,18 +2702,7 @@ mod tests {
     fn id_defining_json_for(scalar_ty: serde_json::Value) -> String {
         use serde_json::json;
         let span = json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
-        let meta = |path: &[&str], local: bool| {
-            mir_json::item_meta(
-                &span,
-                path.iter()
-                    .map(|seg| json!({"Ident": [seg, 0]}))
-                    .collect::<Vec<_>>(),
-                local,
-            )
-        };
         let shared = json!({"Ref": [null, scalar_ty.clone(), "Shared"]});
-        let place = |id: u64, ty: &serde_json::Value| json!({"kind": {"Local": id}, "ty": ty});
-        let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| json!({"index": index, "name": name, "span": span, "ty": ty});
         let deref_x = json!({
             "kind": {"Projection": [place(1, &shared), "Deref"]},
             "ty": scalar_ty.clone()
@@ -2729,19 +2740,8 @@ mod tests {
     fn id_caller_json_for(scalar_ty: serde_json::Value) -> String {
         use serde_json::json;
         let span = json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
-        let meta = |path: &[&str], local: bool| {
-            mir_json::item_meta(
-                &span,
-                path.iter()
-                    .map(|seg| json!({"Ident": [seg, 0]}))
-                    .collect::<Vec<_>>(),
-                local,
-            )
-        };
         let shared = json!({"Ref": [null, scalar_ty.clone(), "Shared"]});
         let ptr_ty = json!({"RawPtr": [scalar_ty.clone(), "Mut"]});
-        let place = |id: u64, ty: &serde_json::Value| json!({"kind": {"Local": id}, "ty": ty});
-        let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| json!({"index": index, "name": name, "span": span, "ty": ty});
         let deref_p = json!({
             "kind": {"Projection": [place(1, &ptr_ty), "Deref"]},
             "ty": scalar_ty.clone()
@@ -2813,18 +2813,7 @@ mod tests {
     ) -> String {
         use serde_json::json;
         let span = json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
-        let meta = |path: &[&str], local: bool| {
-            mir_json::item_meta(
-                &span,
-                path.iter()
-                    .map(|seg| json!({"Ident": [seg, 0]}))
-                    .collect::<Vec<_>>(),
-                local,
-            )
-        };
         let shared = json!({"Ref": [null, scalar_ty.clone(), "Shared"]});
-        let place = |id: u64, ty: &serde_json::Value| json!({"kind": {"Local": id}, "ty": ty});
-        let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| json!({"index": index, "name": name, "span": span, "ty": ty});
         let global_decls = if look_inside {
             json!([])
         } else {
@@ -2873,19 +2862,8 @@ mod tests {
     fn id_identity_caller_json_for(scalar_ty: serde_json::Value) -> String {
         use serde_json::json;
         let span = json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
-        let meta = |path: &[&str], local: bool| {
-            mir_json::item_meta(
-                &span,
-                path.iter()
-                    .map(|seg| json!({"Ident": [seg, 0]}))
-                    .collect::<Vec<_>>(),
-                local,
-            )
-        };
         let shared = json!({"Ref": [null, scalar_ty.clone(), "Shared"]});
         let ptr_ty = json!({"RawPtr": [scalar_ty.clone(), "Mut"]});
-        let place = |id: u64, ty: &serde_json::Value| json!({"kind": {"Local": id}, "ty": ty});
-        let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| json!({"index": index, "name": name, "span": span, "ty": ty});
         let deref_p = json!({
             "kind": {"Projection": [place(1, &ptr_ty), "Deref"]},
             "ty": scalar_ty.clone()
@@ -2950,21 +2928,10 @@ mod tests {
     fn field_mut_defining_json() -> String {
         use serde_json::json;
         let span = json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
-        let meta = |path: &[&str], local: bool| {
-            mir_json::item_meta(
-                &span,
-                path.iter()
-                    .map(|seg| json!({"Ident": [seg, 0]}))
-                    .collect::<Vec<_>>(),
-                local,
-            )
-        };
         let i64_ty = json!({"Scalar": {"Integer": {"Signed": "I64"}}});
         let obj_ty = json!({"Adt": {"id": 0, "generics": mir_json::no_generics()}});
         let mut_obj = json!({"Ref": [null, obj_ty.clone(), "Mut"]});
         let mut_i64 = json!({"Ref": [null, i64_ty.clone(), "Mut"]});
-        let place = |id: u64, ty: &serde_json::Value| json!({"kind": {"Local": id}, "ty": ty});
-        let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| json!({"index": index, "name": name, "span": span, "ty": ty});
         let field_f = json!({
             "kind": {
                 "Projection": [
@@ -3032,19 +2999,8 @@ mod tests {
     fn field_mut_caller_absent_obj_json() -> String {
         use serde_json::json;
         let span = json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
-        let meta = |path: &[&str], local: bool| {
-            mir_json::item_meta(
-                &span,
-                path.iter()
-                    .map(|seg| json!({"Ident": [seg, 0]}))
-                    .collect::<Vec<_>>(),
-                local,
-            )
-        };
         let i64_ty = json!({"Scalar": {"Integer": {"Signed": "I64"}}});
         let mut_i64 = json!({"Ref": [null, i64_ty.clone(), "Mut"]});
-        let place = |id: u64, ty: &serde_json::Value| json!({"kind": {"Local": id}, "ty": ty});
-        let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| json!({"index": index, "name": name, "span": span, "ty": ty});
         let file = mir_json::krate(
             "caller",
             json!({
@@ -3094,18 +3050,7 @@ mod tests {
     fn cast_defining_json_for_look_inside(look_inside: bool) -> String {
         use serde_json::json;
         let span = json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
-        let meta = |path: &[&str], local: bool| {
-            mir_json::item_meta(
-                &span,
-                path.iter()
-                    .map(|seg| json!({"Ident": [seg, 0]}))
-                    .collect::<Vec<_>>(),
-                local,
-            )
-        };
         let tvar = json!({"TypeVar": {"Bound": [0, 0]}});
-        let place = |id: u64, ty: &serde_json::Value| json!({"kind": {"Local": id}, "ty": ty});
-        let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| json!({"index": index, "name": name, "span": span, "ty": ty});
         let global_decls = if look_inside {
             json!([])
         } else {
@@ -3163,20 +3108,9 @@ mod tests {
     fn cast_caller_json() -> String {
         use serde_json::json;
         let span = json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
-        let meta = |path: &[&str], local: bool| {
-            mir_json::item_meta(
-                &span,
-                path.iter()
-                    .map(|seg| json!({"Ident": [seg, 0]}))
-                    .collect::<Vec<_>>(),
-                local,
-            )
-        };
         let i64_ty = json!({"Scalar": {"Integer": {"Signed": "I64"}}});
         let string_ty = json!({"Adt": {"id": 1, "generics": mir_json::no_generics()}});
         let tvar = json!({"TypeVar": {"Bound": [0, 0]}});
-        let place = |id: u64, ty: &serde_json::Value| json!({"kind": {"Local": id}, "ty": ty});
-        let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| json!({"index": index, "name": name, "span": span, "ty": ty});
         let call_cast = |id: u64, name: &str, ty: &serde_json::Value| {
             json!({
                 "def_id": id,
@@ -3244,18 +3178,8 @@ mod tests {
     fn alloc_defining_json() -> String {
         use serde_json::json;
         let span = json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
-        let meta = |path: &[&str], local: bool| {
-            mir_json::item_meta(
-                &span,
-                path.iter()
-                    .map(|seg| json!({"Ident": [seg, 0]}))
-                    .collect::<Vec<_>>(),
-                local,
-            )
-        };
         let tvar = json!({"TypeVar": {"Bound": [0, 0]}});
         let star_mut_t = json!({"RawPtr": [tvar.clone(), "Mut"]});
-        let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| json!({"index": index, "name": name, "span": span, "ty": ty});
         let file = mir_json::krate(
             "defn",
             json!({
@@ -3298,21 +3222,10 @@ mod tests {
     fn alloc_caller_json() -> String {
         use serde_json::json;
         let span = json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
-        let meta = |path: &[&str], local: bool| {
-            mir_json::item_meta(
-                &span,
-                path.iter()
-                    .map(|seg| json!({"Ident": [seg, 0]}))
-                    .collect::<Vec<_>>(),
-                local,
-            )
-        };
         let tvar = json!({"TypeVar": {"Bound": [0, 0]}});
         let star_mut_t = json!({"RawPtr": [tvar.clone(), "Mut"]});
         let item_ty = json!({"Adt": {"id": 0, "generics": mir_json::no_generics()}});
         let star_mut_item = json!({"RawPtr": [item_ty.clone(), "Mut"]});
-        let place = |id: u64, ty: &serde_json::Value| json!({"kind": {"Local": id}, "ty": ty});
-        let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| json!({"index": index, "name": name, "span": span, "ty": ty});
         let file = mir_json::krate(
             "caller",
             json!({
@@ -3377,21 +3290,10 @@ mod tests {
     fn alloc_caller_local_json() -> String {
         use serde_json::json;
         let span = json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
-        let meta = |path: &[&str], local: bool| {
-            mir_json::item_meta(
-                &span,
-                path.iter()
-                    .map(|seg| json!({"Ident": [seg, 0]}))
-                    .collect::<Vec<_>>(),
-                local,
-            )
-        };
         let tvar = json!({"TypeVar": {"Bound": [0, 0]}});
         let star_mut_t = json!({"RawPtr": [tvar.clone(), "Mut"]});
         let local_ty = json!({"Adt": {"id": 0, "generics": mir_json::no_generics()}});
         let star_mut_local = json!({"RawPtr": [local_ty.clone(), "Mut"]});
-        let place = |id: u64, ty: &serde_json::Value| json!({"kind": {"Local": id}, "ty": ty});
-        let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| json!({"index": index, "name": name, "span": span, "ty": ty});
         let file = mir_json::krate(
             "caller",
             json!({
@@ -3461,19 +3363,8 @@ mod tests {
     fn count_defining_json() -> String {
         use serde_json::json;
         let span = json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
-        let meta = |path: &[&str], local: bool| {
-            mir_json::item_meta(
-                &span,
-                path.iter()
-                    .map(|seg| json!({"Ident": [seg, 0]}))
-                    .collect::<Vec<_>>(),
-                local,
-            )
-        };
         let tvar = json!({"TypeVar": {"Bound": [0, 0]}});
         let i64_ty = json!({"Scalar": {"Integer": {"Signed": "I64"}}});
-        let place = |id: u64, ty: &serde_json::Value| json!({"kind": {"Local": id}, "ty": ty});
-        let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| json!({"index": index, "name": name, "span": span, "ty": ty});
         let file = mir_json::krate(
             "defn",
             json!({
@@ -3523,20 +3414,9 @@ mod tests {
     fn count_caller_json() -> String {
         use serde_json::json;
         let span = json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
-        let meta = |path: &[&str], local: bool| {
-            mir_json::item_meta(
-                &span,
-                path.iter()
-                    .map(|seg| json!({"Ident": [seg, 0]}))
-                    .collect::<Vec<_>>(),
-                local,
-            )
-        };
         let tvar = json!({"TypeVar": {"Bound": [0, 0]}});
         let i64_ty = json!({"Scalar": {"Integer": {"Signed": "I64"}}});
         let f64_ty = json!({"Scalar": {"Float": "F64"}});
-        let place = |id: u64, ty: &serde_json::Value| json!({"kind": {"Local": id}, "ty": ty});
-        let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| json!({"index": index, "name": name, "span": span, "ty": ty});
         let call_count = |id: u64, name: &str, arg_ty: &serde_json::Value| {
             json!({
                 "def_id": id,
@@ -3604,18 +3484,8 @@ mod tests {
     fn as_ptr_defining_json() -> String {
         use serde_json::json;
         let span = json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
-        let meta = |path: &[&str], local: bool| {
-            mir_json::item_meta(
-                &span,
-                path.iter()
-                    .map(|seg| json!({"Ident": [seg, 0]}))
-                    .collect::<Vec<_>>(),
-                local,
-            )
-        };
         let tvar = json!({"TypeVar": {"Bound": [0, 0]}});
         let star_mut_t = json!({"RawPtr": [tvar.clone(), "Mut"]});
-        let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| json!({"index": index, "name": name, "span": span, "ty": ty});
         let file = mir_json::krate(
             "defn",
             json!({
@@ -3652,21 +3522,10 @@ mod tests {
     fn as_ptr_caller_json() -> String {
         use serde_json::json;
         let span = json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
-        let meta = |path: &[&str], local: bool| {
-            mir_json::item_meta(
-                &span,
-                path.iter()
-                    .map(|seg| json!({"Ident": [seg, 0]}))
-                    .collect::<Vec<_>>(),
-                local,
-            )
-        };
         let tvar = json!({"TypeVar": {"Bound": [0, 0]}});
         let star_mut_t = json!({"RawPtr": [tvar.clone(), "Mut"]});
         let u8_ty = json!({"Scalar": {"Integer": {"Unsigned": "U8"}}});
         let i8_ty = json!({"Scalar": {"Integer": {"Signed": "I8"}}});
-        let place = |id: u64, ty: &serde_json::Value| json!({"kind": {"Local": id}, "ty": ty});
-        let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| json!({"index": index, "name": name, "span": span, "ty": ty});
         let call_as_ptr = |id: u64, name: &str, arg_ty: &serde_json::Value| {
             let dest_ty = json!({"RawPtr": [arg_ty.clone(), "Mut"]});
             json!({
@@ -3735,20 +3594,10 @@ mod tests {
     fn get_fn_defining_json() -> String {
         use serde_json::json;
         let span = json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
-        let meta = |path: &[&str], local: bool| {
-            mir_json::item_meta(
-                &span,
-                path.iter()
-                    .map(|seg| json!({"Ident": [seg, 0]}))
-                    .collect::<Vec<_>>(),
-                local,
-            )
-        };
         let tvar = json!({"TypeVar": {"Bound": [0, 0]}});
         let fn_ptr_t = json!({
             "FnPtr": {"skip_binder": mir_json::signature(json!([]), tvar.clone())},
         });
-        let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| json!({"index": index, "name": name, "span": span, "ty": ty});
         let file = mir_json::krate(
             "defn",
             json!({
@@ -3785,23 +3634,12 @@ mod tests {
     fn get_fn_caller_json() -> String {
         use serde_json::json;
         let span = json!({"data": {"file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
-        let meta = |path: &[&str], local: bool| {
-            mir_json::item_meta(
-                &span,
-                path.iter()
-                    .map(|seg| json!({"Ident": [seg, 0]}))
-                    .collect::<Vec<_>>(),
-                local,
-            )
-        };
         let tvar = json!({"TypeVar": {"Bound": [0, 0]}});
         let fn_ptr_t = json!({
             "FnPtr": {"skip_binder": mir_json::signature(json!([]), tvar.clone())},
         });
         let u8_ty = json!({"Scalar": {"Integer": {"Unsigned": "U8"}}});
         let i8_ty = json!({"Scalar": {"Integer": {"Signed": "I8"}}});
-        let place = |id: u64, ty: &serde_json::Value| json!({"kind": {"Local": id}, "ty": ty});
-        let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| json!({"index": index, "name": name, "span": span, "ty": ty});
         let call_get_fn = |id: u64, name: &str, arg_ty: &serde_json::Value| {
             let dest_ty = json!({
                 "FnPtr": {"skip_binder": mir_json::signature(json!([]), arg_ty.clone())},

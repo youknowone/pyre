@@ -1534,6 +1534,7 @@ mod tests {
     };
     use crate::flowspace::model::Variable;
     use crate::test_support::mir_json;
+    use crate::test_support::rtyping::{empty_llops, initialized_rtyper, typed_var};
     use crate::translator::rtyper::llinterp::eval_funcptr;
     use crate::translator::rtyper::lltypesystem::lltype::{
         _getconcretetype, build_number, getfunctionptr, signed_long_long_for,
@@ -1556,10 +1557,8 @@ mod tests {
         s_arg: SomeValue,
         s_result: SomeValue,
     ) -> HighLevelOp {
-        let v_arg = Variable::new();
-        v_arg.set_concretetype(Some(arg_type.clone()));
-        let v_result = Variable::new();
-        v_result.set_concretetype(Some(result_type));
+        let v_arg = typed_var(arg_type.clone());
+        let v_result = typed_var(result_type);
         let hop = HighLevelOp::new(
             rtyper.clone(),
             SpaceOperation::new(
@@ -1802,8 +1801,7 @@ mod tests {
             ),
         ] {
             let mut llops = LowLevelOpList::new(rtyper.clone(), None);
-            let source = Variable::new();
-            source.set_concretetype(Some(source_lltype));
+            let source = typed_var(source_lltype);
             let converted = pair_integer_integer_convert_from_to(
                 from.as_ref(),
                 to.as_ref(),
@@ -1835,13 +1833,10 @@ mod tests {
                 "ulllong_add",
             ),
         ] {
-            let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
-            let v_left = Variable::new();
-            v_left.set_concretetype(Some(repr.lowleveltype().clone()));
-            let v_right = Variable::new();
-            v_right.set_concretetype(Some(repr.lowleveltype().clone()));
-            let v_result = Variable::new();
-            v_result.set_concretetype(Some(repr.lowleveltype().clone()));
+            let llops = empty_llops(&rtyper);
+            let v_left = typed_var(repr.lowleveltype().clone());
+            let v_right = typed_var(repr.lowleveltype().clone());
+            let v_result = typed_var(repr.lowleveltype().clone());
             let hop = HighLevelOp::new(
                 rtyper.clone(),
                 SpaceOperation::new(
@@ -2207,18 +2202,11 @@ mod tests {
         use crate::annotator::model::SomeBool;
         use crate::translator::rtyper::rbool::bool_repr;
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
-        let v_left = Variable::new();
-        v_left.set_concretetype(Some(LowLevelType::Bool));
-        let v_right = Variable::new();
-        v_right.set_concretetype(Some(LowLevelType::Bool));
-        let v_result = Variable::new();
-        v_result.set_concretetype(Some(LowLevelType::Bool));
+        let (_ann, rtyper) = initialized_rtyper();
+        let llops = empty_llops(&rtyper);
+        let v_left = typed_var(LowLevelType::Bool);
+        let v_right = typed_var(LowLevelType::Bool);
+        let v_result = typed_var(LowLevelType::Bool);
         let hop = HighLevelOp::new(
             rtyper.clone(),
             SpaceOperation::new(
@@ -2255,12 +2243,8 @@ mod tests {
         // rint.py rtype_abs_ovf + rint.py _rtype_call_helper.
         use crate::translator::rtyper::lltypesystem::lltype::_ptr_obj;
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
+        let (_ann, rtyper) = initialized_rtyper();
+        let llops = empty_llops(&rtyper);
         let hop = unary_integer_hop(
             "abs_ovf",
             &rtyper,
@@ -2296,12 +2280,8 @@ mod tests {
     fn rtype_neg_ovf_unsigned_delegates_to_unsigned_neg_without_exception() {
         // rint.py rtype_neg_ovf — unsigned neg_ovf is supported and becomes
         // the same `0 - x` lowering as rtype_neg.
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
+        let (_ann, rtyper) = initialized_rtyper();
+        let llops = empty_llops(&rtyper);
         let hop = unary_integer_hop(
             "neg_ovf",
             &rtyper,
@@ -2336,12 +2316,8 @@ mod tests {
     fn rtype_chr_emits_cast_int_to_char_like_rint() {
         // rint.py rtype_chr. With no exceptionlinks, has_implicit_exception
         // returns false and the check helper is not emitted.
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
+        let (_ann, rtyper) = initialized_rtyper();
+        let llops = empty_llops(&rtyper);
         let hop = unary_integer_hop(
             "chr",
             &rtyper,
@@ -2366,12 +2342,8 @@ mod tests {
     #[test]
     fn rtype_unichr_emits_cast_int_to_unichar_like_rint() {
         // rint.py. Mirrors rtype_chr with UniChar result type.
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata in test setup");
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
+        let (_ann, rtyper) = initialized_rtyper();
+        let llops = empty_llops(&rtyper);
         let hop = unary_integer_hop(
             "unichr",
             &rtyper,
@@ -2418,11 +2390,7 @@ mod tests {
         }
 
         fn contains_body(shell: SomeValue, and_op: &str, eq_op: &str) {
-            let ann = RPythonAnnotator::new(None, None, None, false);
-            let rtyper = Rc::new(RPythonTyper::new(&ann));
-            rtyper
-                .initialize_exceptiondata()
-                .expect("initialize_exceptiondata");
+            let (ann, rtyper) = initialized_rtyper();
 
             let self_v = Variable::named("self_bits");
             let other_v = Variable::named("other_bits");
@@ -2518,11 +2486,7 @@ mod tests {
             "int_eq",
         );
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
+        let (ann, rtyper) = initialized_rtyper();
         let flags = Variable::named("flags");
         let startblock = Block::shared(vec![Hlvalue::Variable(flags.clone())]);
         let graph = FunctionGraph::new("erased_pos0", startblock.clone());
@@ -2950,11 +2914,7 @@ mod tests {
             "__pos_0",
         ));
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
+        let (ann, rtyper) = initialized_rtyper();
         let word = Variable::named("str_word");
         let startblock = Block::shared(vec![Hlvalue::Variable(word.clone())]);
         let graph = FunctionGraph::new("erased_str_pos0", startblock.clone());

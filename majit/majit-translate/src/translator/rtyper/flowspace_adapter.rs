@@ -9380,6 +9380,7 @@ mod tests {
         SpaceOperation, ValueType,
     };
     use crate::test_support::mir_json;
+    use crate::test_support::rtyping::{called_function, empty_llops, typed_var};
     use crate::translator::rtyper::call_registry::CallRegistry;
     use crate::translator::rtyper::legacy_annotator::setbinding;
 
@@ -9638,8 +9639,7 @@ mod tests {
                 ],
             };
             let carrier = interior.repr_lowleveltype().unwrap();
-            let null = Variable::new();
-            null.set_concretetype(Some(carrier.clone()));
+            let null = typed_var(carrier.clone());
             let null_twin = seed_variable(&null);
             let s_null = lltype_to_annotation(null_twin.concretetype().unwrap());
             let s_allocated = lltype_to_annotation(carrier.clone());
@@ -9647,8 +9647,7 @@ mod tests {
             assert_eq!(null_twin.concretetype(), Some(carrier.clone()));
             assert_eq!(null.concretetype(), Some(carrier.clone()));
 
-            let allocated = Variable::new();
-            allocated.set_concretetype(Some(carrier.clone()));
+            let allocated = typed_var(carrier.clone());
             *allocated.annotation.borrow_mut() = Some(Rc::new(SomeValue::InteriorPtr(
                 SomeInteriorPtr::new(interior),
             )));
@@ -9679,8 +9678,7 @@ mod tests {
         // that already-lowered `Ptr(PARENTTYPE)` when the source
         // carries `SomeInteriorPtr` (`ll_to_annotation` of `_interior_ptr`).
         let expected = field.repr_lowleveltype().unwrap();
-        let source = Variable::new();
-        source.set_concretetype(Some(expected.clone()));
+        let source = typed_var(expected.clone());
         *source.annotation.borrow_mut() =
             Some(Rc::new(SomeValue::InteriorPtr(SomeInteriorPtr::new(field))));
         assert_eq!(seed_variable(&source).concretetype(), Some(expected));
@@ -9710,8 +9708,7 @@ mod tests {
         let index = Variable::new();
         *index.annotation.borrow_mut() =
             Some(Rc::new(SomeValue::Integer(SomeInteger::new(false, true))));
-        let item_var = Variable::new();
-        item_var.set_concretetype(Some(carrier.clone()));
+        let item_var = typed_var(carrier.clone());
         *item_var.annotation.borrow_mut() = Some(Rc::new(SomeValue::InteriorPtr(
             SomeInteriorPtr::new(interior),
         )));
@@ -12454,7 +12451,7 @@ mod tests {
         use crate::annotator::annrpython::RPythonAnnotator;
         use crate::translator::rtyper::pairtype::ReprClassId;
         use crate::translator::rtyper::rmodel::Repr;
-        use crate::translator::rtyper::rtyper::{HighLevelOp, LowLevelOpList, RPythonTyper};
+        use crate::translator::rtyper::rtyper::{HighLevelOp, RPythonTyper};
 
         let mut graph = LegacyGraph::new("strlen_wtf8_identity_alias");
         let vars = mint_vars(&mut graph, 4);
@@ -12614,7 +12611,7 @@ mod tests {
             vec![],
             Hlvalue::Variable(Variable::new()),
         );
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
+        let llops = empty_llops(&rtyper);
         let hop = HighLevelOp::new(rtyper.clone(), spaceop, Vec::new(), llops);
         let err = Repr::rtype_len(repr.as_ref(), &hop).expect_err("InstanceRepr has no rtype_len");
         assert!(err.is_missing_rtype_operation());
@@ -13606,7 +13603,7 @@ mod tests {
 
         let mut graph = LegacyGraph::new("borrowed_vec_index");
         let entry = graph.startblock;
-        let mut input = |graph: &mut LegacyGraph, name: &str| {
+        let input = |graph: &mut LegacyGraph, name: &str| {
             let var = graph
                 .push_op_var(entry, OpKind::input(name, ValueType::Int), true)
                 .unwrap();
@@ -15396,13 +15393,9 @@ mod tests {
             .iter()
             .find(|op| op.opname == "direct_call")
             .expect("RustVecRepr.rtype_getitem emits direct_call of ll_vec_getitem_fast");
-        let Hlvalue::Constant(c_func) = &helper.args[0] else {
-            panic!("expected Constant funcptr, got {:?}", helper.args[0]);
-        };
-        let dbg = format!("{:?}", c_func.value);
-        assert!(
-            dbg.contains("ll_vec_getitem_fast_i"),
-            "expected ll_vec_getitem_fast_i in {dbg}"
+        assert_eq!(
+            called_function(helper),
+            "majit_rlib::lltypesystem::rvec::ll_vec_getitem_fast_i"
         );
     }
 

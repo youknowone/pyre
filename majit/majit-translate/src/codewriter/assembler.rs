@@ -9040,6 +9040,7 @@ mod tests {
     use crate::flowspace::model::{ConstValue, HostObject};
     use crate::regalloc;
     use crate::test_support::mir_json;
+    use crate::test_support::rtyping::initialized_rtyper;
 
     /// `heaptracker.py all_fielddescrs` skips `typeptr` only on the
     /// offset-0 first-field chain. A contained object's class word is a
@@ -14227,7 +14228,7 @@ mod tests {
         let inst = class
             .reusable_prebuilt_instance()
             .expect("empty class instance");
-        let mut flat = SSARepr {
+        let flat = SSARepr {
             name: "empty_class".into(),
             insns: vec![FlatOp::RefReturn(crate::flatten::RegOrConst::Const(
                 crate::flowspace::model::Constant::new(ConstValue::HostObject(inst)),
@@ -14263,7 +14264,7 @@ mod tests {
             .reusable_prebuilt_instance()
             .expect("empty class instance");
         let type_id = majit_ir::descr::StructId::from_canonical(owner).as_u64();
-        let mut flat = SSARepr {
+        let flat = SSARepr {
             name: "empty_class_prebuilt_size".into(),
             insns: vec![FlatOp::RefReturn(crate::flatten::RegOrConst::Const(
                 crate::flowspace::model::Constant::new(ConstValue::HostObject(inst)),
@@ -14301,7 +14302,7 @@ mod tests {
             .reusable_prebuilt_instance()
             .expect("same interned instance");
         assert_eq!(a.identity_id(), b.identity_id());
-        let mut flat = SSARepr {
+        let flat = SSARepr {
             name: "empty_class_dedup".into(),
             insns: vec![
                 FlatOp::RefReturn(crate::flatten::RegOrConst::Const(
@@ -14330,7 +14331,7 @@ mod tests {
         let a = HostObject::new_instance(class.clone(), Vec::new());
         let b = HostObject::new_instance(class, Vec::new());
         assert_ne!(a.identity_id(), b.identity_id());
-        let mut flat = SSARepr {
+        let flat = SSARepr {
             name: "empty_class_two_hosts".into(),
             insns: vec![
                 FlatOp::RefReturn(crate::flatten::RegOrConst::Const(
@@ -14368,7 +14369,7 @@ mod tests {
             empty_class_prebuilt_instance(&inst, Some(&cc)).is_none(),
             "a layout with instance fields is not convert_const's empty class"
         );
-        let mut flat = SSARepr {
+        let flat = SSARepr {
             name: "class_with_fields".into(),
             insns: vec![FlatOp::RefReturn(crate::flatten::RegOrConst::Const(
                 crate::flowspace::model::Constant::new(ConstValue::HostObject(inst)),
@@ -14430,7 +14431,7 @@ mod tests {
             ("interp_exceptions::EXC_EXCEPTION_TYPE", 0x20),
             ("interp_exceptions::EXC_STOP_ITERATION_TYPE", 0x30),
         ]);
-        let mut flat = SSARepr {
+        let flat = SSARepr {
             name: "mismatch".into(),
             insns: vec![
                 FlatOp::GotoIfExceptionMismatch {
@@ -14588,7 +14589,7 @@ mod tests {
             .expect("StopIteration");
         let mut cc = cc_with_exc_rows(&[("interp_exceptions::EXC_STOP_ITERATION_TYPE", 0x30)]);
         cc.exception_class_hints = vec![hint];
-        let mut flat = SSARepr {
+        let flat = SSARepr {
             name: "minted_mismatch".into(),
             insns: vec![
                 FlatOp::GotoIfExceptionMismatch {
@@ -14644,7 +14645,7 @@ mod tests {
         let other = HostObject::new_class("synth::E::C", vec![exception]);
         let mut cc = cc_with_exc_rows(&[("interp_exceptions::EXC_STOP_ITERATION_TYPE", 0x30)]);
         cc.exception_class_hints = vec![hint];
-        let mut flat = SSARepr {
+        let flat = SSARepr {
             name: "other_host".into(),
             insns: vec![
                 FlatOp::GotoIfExceptionMismatch {
@@ -14707,7 +14708,7 @@ mod tests {
             .lookup_exception_class("ValueError")
             .expect("ValueError");
         let cc = cc_with_exc_rows(&[("interp_exceptions::EXC_STOP_ITERATION_TYPE", 0x30)]);
-        let mut flat = SSARepr {
+        let flat = SSARepr {
             name: "missing".into(),
             insns: vec![
                 FlatOp::GotoIfExceptionMismatch {
@@ -15538,7 +15539,7 @@ mod tests {
         FunctionGraph::set_concretetype_of_inline(&result_var, crate::model::ConcreteType::Signed);
         regalloc::augment_canonical_exceptblock_on_graph(&mut rewritten);
         let mut regallocs = regalloc::perform_all_register_allocations(&rewritten);
-        let mut flat = flatten_graph(&rewritten, &mut regallocs);
+        let flat = flatten_graph(&rewritten, &mut regallocs);
         let mut asm = Assembler::new();
         let _ = asm.assemble_with_callcontrol(flat, &regallocs, Some(&cc));
         asm
@@ -16029,7 +16030,7 @@ mod tests {
         FunctionGraph::set_concretetype_of_inline(&base_var, crate::model::ConcreteType::GcRef);
         regalloc::augment_canonical_exceptblock_on_graph(&mut graph);
         let mut regallocs = regalloc::perform_all_register_allocations(&graph);
-        let mut flat = flatten_graph(&graph, &mut regallocs);
+        let flat = flatten_graph(&graph, &mut regallocs);
         let mut asm = Assembler::new();
         let _ = asm.assemble_with_callcontrol(flat, &regallocs, Some(&cc));
     }
@@ -16147,7 +16148,7 @@ mod tests {
         let mut rewritten = transformer.transform(&graph).graph;
         regalloc::augment_canonical_exceptblock_on_graph(&mut rewritten);
         let mut regallocs = regalloc::perform_all_register_allocations(&rewritten);
-        let mut flat = flatten_graph(&rewritten, &mut regallocs);
+        let flat = flatten_graph(&rewritten, &mut regallocs);
         let mut asm = Assembler::new();
         let _ = asm.assemble_with_callcontrol(flat, &regallocs, Some(&cc));
 
@@ -16448,7 +16449,7 @@ mod tests {
         let mut rewritten = Transformer::new(&config).transform(&graph).graph;
         regalloc::augment_canonical_exceptblock_on_graph(&mut rewritten);
         let mut regallocs = regalloc::perform_all_register_allocations(&rewritten);
-        let mut flat = flatten_graph(&rewritten, &mut regallocs);
+        let flat = flatten_graph(&rewritten, &mut regallocs);
         let mut asm = Assembler::new();
         asm.intern_type_static_addrs(intern);
         let _ = asm.assemble_with_callcontrol(flat, &regallocs, Some(cc));
@@ -17496,7 +17497,7 @@ mod tests {
 
         regalloc::augment_canonical_exceptblock_on_graph(&mut graph);
         let mut regallocs = regalloc::perform_all_register_allocations(&graph);
-        let mut flat = crate::flatten::flatten_graph(&graph, &mut regallocs);
+        let flat = crate::flatten::flatten_graph(&graph, &mut regallocs);
         let mut asm = Assembler::new();
         let _ = asm.assemble_with_callcontrol(flat, &regallocs, Some(&cc));
         let keys: Vec<&String> = asm.insns.keys().collect();
@@ -17792,7 +17793,7 @@ mod tests {
         );
         regalloc::augment_canonical_exceptblock_on_graph(&mut graph);
         let mut regallocs = regalloc::perform_all_register_allocations(&graph);
-        let mut flat = crate::flatten::flatten_graph(&graph, &mut regallocs);
+        let flat = crate::flatten::flatten_graph(&graph, &mut regallocs);
         let mut asm = Assembler::new();
         let _ = asm.assemble_with_callcontrol(flat, &regallocs, Some(&cc));
         let keys: Vec<&String> = asm.insns.keys().collect();
@@ -18217,7 +18218,7 @@ mod tests {
         };
         regalloc::augment_canonical_exceptblock_on_graph(&mut rewritten);
         let mut regallocs = regalloc::perform_all_register_allocations(&rewritten);
-        let mut flat = flatten_graph(&rewritten, &mut regallocs);
+        let flat = flatten_graph(&rewritten, &mut regallocs);
         let mut asm = Assembler::new();
         let body = asm.assemble_with_callcontrol(flat, &regallocs, Some(&cc));
         (body, asm)
@@ -19048,7 +19049,7 @@ mod tests {
         for mut rewritten in [graph_a, graph_b] {
             regalloc::augment_canonical_exceptblock_on_graph(&mut rewritten);
             let mut regallocs = regalloc::perform_all_register_allocations(&rewritten);
-            let mut flat = flatten_graph(&rewritten, &mut regallocs);
+            let flat = flatten_graph(&rewritten, &mut regallocs);
             let mut asm = Assembler::new();
             let _ = asm.assemble_with_callcontrol(flat, &regallocs, Some(&cc));
             assert!(
@@ -19211,7 +19212,7 @@ mod tests {
 
         regalloc::augment_canonical_exceptblock_on_graph(&mut rewritten);
         let mut regallocs = regalloc::perform_all_register_allocations(&rewritten);
-        let mut flat = flatten_graph(&rewritten, &mut regallocs);
+        let flat = flatten_graph(&rewritten, &mut regallocs);
         let mut asm = Assembler::new();
         let _ = asm.assemble_with_callcontrol(flat, &regallocs, Some(&cc));
         for key in [
@@ -19330,7 +19331,7 @@ mod tests {
         }
         regalloc::augment_canonical_exceptblock_on_graph(&mut rewritten);
         let mut regallocs = regalloc::perform_all_register_allocations(&rewritten);
-        let mut flat = flatten_graph(&rewritten, &mut regallocs);
+        let flat = flatten_graph(&rewritten, &mut regallocs);
         let mut asm = Assembler::new();
         let body = asm.assemble_with_callcontrol(flat, &regallocs, Some(&cc));
         let key = "setarrayitem_vable_i/riidd";
@@ -19886,7 +19887,7 @@ mod tests {
         );
         regalloc::augment_canonical_exceptblock_on_graph(&mut graph);
         let mut regallocs = regalloc::perform_all_register_allocations(&graph);
-        let mut flat = crate::flatten::flatten_graph(&graph, &mut regallocs);
+        let flat = crate::flatten::flatten_graph(&graph, &mut regallocs);
         let mut asm = Assembler::new();
         let _ = asm.assemble_with_callcontrol(flat, &regallocs, Some(&cc));
         assert!(
@@ -19947,7 +19948,7 @@ mod tests {
         );
         regalloc::augment_canonical_exceptblock_on_graph(&mut graph);
         let mut regallocs = regalloc::perform_all_register_allocations(&graph);
-        let mut flat = crate::flatten::flatten_graph(&graph, &mut regallocs);
+        let flat = crate::flatten::flatten_graph(&graph, &mut regallocs);
         let mut asm = Assembler::new();
         let _ = asm.assemble_with_callcontrol(flat, &regallocs, Some(&cc));
         assert!(
@@ -20007,7 +20008,7 @@ mod tests {
         );
         regalloc::augment_canonical_exceptblock_on_graph(&mut graph);
         let mut regallocs = regalloc::perform_all_register_allocations(&graph);
-        let mut flat = crate::flatten::flatten_graph(&graph, &mut regallocs);
+        let flat = crate::flatten::flatten_graph(&graph, &mut regallocs);
         let mut asm = Assembler::new();
         let _ = asm.assemble_with_callcontrol(flat, &regallocs, Some(&cc));
     }
@@ -20080,15 +20081,6 @@ mod tests {
             !ptr_target_is_object_vtable(&PtrTarget::Struct(fake)),
             "a field named super is not a class vtable"
         );
-    }
-
-    fn fresh_exception_typer() -> (Rc<RPythonAnnotator>, Rc<RPythonTyper>) {
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
-        (ann, rtyper)
     }
 
     fn register_user_exception(
@@ -20189,7 +20181,7 @@ mod tests {
 
     #[test]
     fn emit_const_r_pools_reusable_prebuilt_exception_instance_by_class_name() {
-        let (ann, rtyper) = fresh_exception_typer();
+        let (ann, rtyper) = initialized_rtyper();
         let names = ["KeyError", "StopIteration", "ValueError"];
         let interned: Vec<_> = names
             .iter()
@@ -20223,7 +20215,7 @@ mod tests {
 
     #[test]
     fn emit_const_r_ll_and_host_exception_instances_share_one_descriptor() {
-        let (ann, rtyper) = fresh_exception_typer();
+        let (ann, rtyper) = initialized_rtyper();
         let (class, classdef) = intern_exception_classdef(&ann, "KeyError");
         assign_inheritance_ids(&ann);
         let ll_inst = reusable_prebuilt_exception(&rtyper, &classdef);
@@ -20329,7 +20321,7 @@ mod tests {
     fn rpython_exception_class_link_catches_subclass_misses_sibling() {
         use crate::flatten::{FlatOp, flatten_graph};
 
-        let (ann, rtyper) = fresh_exception_typer();
+        let (ann, rtyper) = initialized_rtyper();
         let exception = HOST_ENV
             .lookup_builtin("Exception")
             .expect("HOST_ENV Exception");
@@ -20457,7 +20449,7 @@ mod tests {
             vec![normal_link, typed, catchall],
         );
         let mut regallocs = identity_int_regallocs(&graph);
-        let mut flat = flatten_graph(&graph, &mut regallocs);
+        let flat = flatten_graph(&graph, &mut regallocs);
         assert!(
             flat.insns.iter().any(|op| matches!(
                 op,
@@ -20497,7 +20489,7 @@ mod tests {
             HOST_ENV.lookup_exception_class("ArgErr").is_none(),
             "HOST_ENV must not already own ArgErr"
         );
-        let (ann, rtyper) = fresh_exception_typer();
+        let (ann, rtyper) = initialized_rtyper();
         let exception = HOST_ENV
             .lookup_builtin("Exception")
             .expect("HOST_ENV Exception");
@@ -20595,7 +20587,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "inheritance ids are unset")]
     fn exception_class_llexitcase_panics_without_inheritance_ids() {
-        let (ann, rtyper) = fresh_exception_typer();
+        let (ann, rtyper) = initialized_rtyper();
         let exception = HOST_ENV
             .lookup_builtin("Exception")
             .expect("HOST_ENV Exception");
@@ -20644,7 +20636,7 @@ mod tests {
     /// distinct vtable whose subclass range matches `minid`/`maxid`.
     #[test]
     fn minted_exception_hierarchy_ranges_and_vtables() {
-        let (ann, rtyper) = fresh_exception_typer();
+        let (ann, rtyper) = initialized_rtyper();
         let bk = &ann.bookkeeper;
         bk.set_exception_carrier("error::PyErrorObject");
         let carrier = bk.exception_carrier_class().expect("carrier host");
@@ -20727,7 +20719,7 @@ mod tests {
     /// Exitcase `E::B` catches an `E::C` instance and misses `E::A`.
     #[test]
     fn minted_exception_exitcase_eb_catches_ec_misses_ea() {
-        let (ann, rtyper) = fresh_exception_typer();
+        let (ann, rtyper) = initialized_rtyper();
         ann.bookkeeper
             .mint_exception_class_hierarchies(&[hierarchy_e()]);
         let ea = ann
@@ -20773,7 +20765,7 @@ mod tests {
     /// key, bases `[Exception]`, and a later intern does not replace them.
     #[test]
     fn minted_exception_class_is_the_value_class() {
-        let (ann, _rtyper) = fresh_exception_typer();
+        let (ann, _rtyper) = initialized_rtyper();
         let mut reg = crate::front::StructFieldRegistry::default();
         reg.fields.insert(
             "argument::ArgErr".to_string(),

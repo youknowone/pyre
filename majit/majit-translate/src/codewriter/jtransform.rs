@@ -25538,6 +25538,7 @@ mod tests {
     use super::*;
     use crate::codewriter::type_state::ConcreteType;
     use crate::model::{CallFuncPtr, CallTarget, FunctionGraph, LinkArg, OpKind, ValueType};
+    use crate::test_support::rtyping::{empty_llops, initialized_rtyper, typed_var};
 
     fn register_codeobject_origin() -> crate::test_support::StructRegistryTestGuard {
         crate::test_support::register_struct_origins_serialized(std::collections::HashMap::from([
@@ -31162,13 +31163,12 @@ mod tests {
     /// `do_rename`: `_cast_whatever(Signed, True)` is `1`.
     #[test]
     fn do_rename_casts_bool_true_constant_to_signed_one() {
-        use crate::flowspace::model::{ConstValue, Constant, Variable};
+        use crate::flowspace::model::{ConstValue, Constant};
         use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
 
         let config = GraphTransformConfig::default();
         let mut transformer = Transformer::new(&config);
-        let var = Variable::new();
-        var.set_concretetype(Some(LowLevelType::Signed));
+        let var = typed_var(LowLevelType::Signed);
         transformer.do_rename(
             var.clone(),
             RenameTarget::Const(Constant::new(ConstValue::Bool(true))),
@@ -31183,13 +31183,12 @@ mod tests {
     /// `do_rename`: `_cast_whatever(Unsigned, -1)` is `r_uint` wrap.
     #[test]
     fn do_rename_casts_signed_minus_one_constant_to_unsigned_max() {
-        use crate::flowspace::model::{ConstValue, Constant, Variable};
+        use crate::flowspace::model::{ConstValue, Constant};
         use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
 
         let config = GraphTransformConfig::default();
         let mut transformer = Transformer::new(&config);
-        let var = Variable::new();
-        var.set_concretetype(Some(LowLevelType::Unsigned));
+        let var = typed_var(LowLevelType::Unsigned);
         transformer.do_rename(
             var.clone(),
             RenameTarget::Const(Constant::new(ConstValue::Int(-1))),
@@ -54738,7 +54737,6 @@ mod tests {
     /// Annotate `rffi.cast` → rtype `force_cast` → jtransform identity.
     #[test]
     fn rffi_cast_ccharp_to_carrayptr_annotate_rtype_jtransform_is_identity() {
-        use crate::annotator::annrpython::RPythonAnnotator;
         use crate::annotator::bookkeeper::Bookkeeper;
         use crate::annotator::builtin::rffi_cast;
         use crate::annotator::model::{SomeType, SomeValue};
@@ -54747,8 +54745,7 @@ mod tests {
         use crate::translator::rtyper::lltypesystem::rffi::{CArrayPtr, CCHARP};
         use crate::translator::rtyper::rbuiltin::rtype_force_cast;
         use crate::translator::rtyper::rmodel::{PtrRepr, Repr};
-        use crate::translator::rtyper::rtyper::{HighLevelOp, LowLevelOpList, RPythonTyper};
-        use std::cell::RefCell;
+        use crate::translator::rtyper::rtyper::HighLevelOp;
         use std::collections::HashMap;
         use std::rc::Rc;
         use std::sync::Arc;
@@ -54777,17 +54774,13 @@ mod tests {
             entry_ty
         );
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
+        let (_ann, rtyper) = initialized_rtyper();
         let spaceop = crate::flowspace::model::SpaceOperation::new(
             "simple_call",
             Vec::new(),
             Hlvalue::Variable(Variable::new()),
         );
-        let llops = Rc::new(RefCell::new(LowLevelOpList::new(rtyper.clone(), None)));
+        let llops = empty_llops(&rtyper);
         let hop = HighLevelOp::new(rtyper, spaceop, Vec::new(), llops);
         hop.args_s.borrow_mut().push(s_restype);
         hop.args_s.borrow_mut().push(s_p);
@@ -63787,16 +63780,9 @@ mod tests {
 
     #[test]
     fn constant_fold_ll_issubclass_folds_constant_vtables() {
-        use crate::annotator::annrpython::RPythonAnnotator;
         use crate::flowspace::model::{ConstValue, Hlvalue};
-        use crate::translator::rtyper::rtyper::RPythonTyper;
-        use std::rc::Rc;
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
+        let (_ann, rtyper) = initialized_rtyper();
         rtyper
             .exceptiondata()
             .expect("exceptiondata")
@@ -63841,7 +63827,6 @@ mod tests {
 
     #[test]
     fn constant_fold_ll_issubclass_ignores_a_different_funcptr() {
-        use crate::annotator::annrpython::RPythonAnnotator;
         use crate::flowspace::model::{
             Block, ConstValue, Constant, FunctionGraph as FlowGraph, Hlvalue, SpaceOperation,
             Variable,
@@ -63849,14 +63834,8 @@ mod tests {
         use crate::translator::rtyper::lltypesystem::lltype::{
             FuncType, LowLevelType, functionptr_for_graph_with_type,
         };
-        use crate::translator::rtyper::rtyper::RPythonTyper;
-        use std::rc::Rc;
 
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
+        let (_ann, rtyper) = initialized_rtyper();
         rtyper
             .exceptiondata()
             .expect("exceptiondata")

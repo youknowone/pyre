@@ -14107,6 +14107,7 @@ mod tests {
     use crate::flowspace::model::BlockKey;
     use crate::model::{Block, BlockId, CallTarget, LinkArg, ValueType};
     use crate::test_support::mir_json;
+    use crate::test_support::rtyping::typed_var;
     use crate::translator::rtyper::legacy_annotator::setbinding;
     use crate::translator::rtyper::lltypesystem::lltype::LowLevelType;
 
@@ -17899,157 +17900,85 @@ mod tests {
 
     /// A `FnPtrCell<fn(..)>` static is a prebuilt `ConstRefAddr`; `get`
     /// is a signed-word `raw_load` of `Ptr(FuncType)` (`history.getkind`
-    /// `'int'`); calling the loaded pointer is `SomePtr.call`.
+    /// `'int'`); calling the loaded pointer is `SomePtr.call`. A
+    /// `OnceLock<fn() -> i64>` static holds the pointer at a payload offset.
     #[test]
-    fn fnptrcell_get_and_call_dual_gate_match_load_is_func_ptr_kind_i() {
+    fn fn_cell_get_and_call_dual_gate_match_load_is_func_ptr_kind_i() {
         let _lock = anchor_lock();
-        let mut graph = LegacyGraph::new("fnptrcell_get_and_call");
-        let entry = graph.startblock;
-        let cell = graph
-            .push_op_var(entry, OpKind::ConstRefAddr(0x1111), true)
-            .unwrap();
-        cell.set_concretetype(Some(LowLevelType::Address));
-        let offset = graph.push_op_var(entry, OpKind::ConstInt(0), true).unwrap();
-        let load = graph
-            .push_op_var(
-                entry,
-                OpKind::RawLoad {
-                    base: cell,
-                    offset,
-                    item_ty: ValueType::Int,
-                    itemsize: crate::layout::target_word_size(),
-                    is_item_signed: true,
-                },
-                true,
+        for payload_offset in [0, 8] {
+            let mut graph = LegacyGraph::new("fn_cell_get_and_call");
+            let entry = graph.startblock;
+            let cell = graph
+                .push_op_var(entry, OpKind::ConstRefAddr(0x1111), true)
+                .unwrap();
+            cell.set_concretetype(Some(LowLevelType::Address));
+            let offset = graph
+                .push_op_var(entry, OpKind::ConstInt(payload_offset), true)
+                .unwrap();
+            let load = graph
+                .push_op_var(
+                    entry,
+                    OpKind::RawLoad {
+                        base: cell,
+                        offset,
+                        item_ty: ValueType::Int,
+                        itemsize: crate::layout::target_word_size(),
+                        is_item_signed: true,
+                    },
+                    true,
+                )
+                .unwrap();
+            let ft = crate::annotator::bookkeeper::func_type_from_fn_spelling(
+                "fn() -> i64",
+                &|_| false,
+                &|_| false,
             )
-            .unwrap();
-        let ft = crate::annotator::bookkeeper::func_type_from_fn_spelling(
-            "fn() -> i64",
-            &|_| false,
-            &|_| false,
-        )
-        .expect("fn() -> i64 spelling");
-        use crate::translator::rtyper::lltypesystem::lltype::{Ptr, PtrTarget};
-        load.set_concretetype(Some(LowLevelType::Ptr(Box::new(Ptr {
-            TO: PtrTarget::Func(ft),
-        }))));
-        let result = graph
-            .push_op_var(
-                entry,
-                OpKind::IndirectCall {
-                    funcptr: load.clone(),
-                    args: vec![],
-                    graphs: None,
-                    family_key: None,
-                    result_ty: ValueType::Int,
-                },
-                true,
-            )
-            .unwrap();
-        graph.set_return(entry, Some(result.clone()));
+            .expect("fn() -> i64 spelling");
+            use crate::translator::rtyper::lltypesystem::lltype::{Ptr, PtrTarget};
+            load.set_concretetype(Some(LowLevelType::Ptr(Box::new(Ptr {
+                TO: PtrTarget::Func(ft),
+            }))));
+            let result = graph
+                .push_op_var(
+                    entry,
+                    OpKind::IndirectCall {
+                        funcptr: load.clone(),
+                        args: vec![],
+                        graphs: None,
+                        family_key: None,
+                        result_ty: ValueType::Int,
+                    },
+                    true,
+                )
+                .unwrap();
+            graph.set_return(entry, Some(result.clone()));
 
-        let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
-        let registry = std::rc::Rc::new(CallRegistry::new(ann.bookkeeper.clone()));
-        let graphs = crate::codewriter::call::GraphStore::default();
-        let outcome = dual_gate_check_with_registry(&graph, &registry, &graphs).expect("dual-gate");
-        let DualGateOutcome::Match {
-            real_value_to_var, ..
-        } = outcome
-        else {
-            panic!("FnPtrCell get+call graph must Match, got {outcome:?}");
-        };
-        assert_eq!(kind_of_in(&real_value_to_var, &load), ConcreteType::Signed);
-        let typed = real_value_to_var.get(&load).expect("load in value_to_var");
-        match typed.concretetype() {
-            Some(LowLevelType::Ptr(p)) if matches!(p.TO, PtrTarget::Func(_)) => {}
-            other => panic!("load must be Ptr(FuncType), got {other:?}"),
+            let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
+            let registry = std::rc::Rc::new(CallRegistry::new(ann.bookkeeper.clone()));
+            let graphs = crate::codewriter::call::GraphStore::default();
+            let outcome =
+                dual_gate_check_with_registry(&graph, &registry, &graphs).expect("dual-gate");
+            let DualGateOutcome::Match {
+                real_value_to_var, ..
+            } = outcome
+            else {
+                panic!("get+call at offset {payload_offset} must Match, got {outcome:?}");
+            };
+            assert_eq!(kind_of_in(&real_value_to_var, &load), ConcreteType::Signed);
+            let typed = real_value_to_var.get(&load).expect("load in value_to_var");
+            match typed.concretetype() {
+                Some(LowLevelType::Ptr(p)) if matches!(p.TO, PtrTarget::Func(_)) => {}
+                other => panic!("load must be Ptr(FuncType), got {other:?}"),
+            }
+            match typed.annotation.borrow().as_ref().map(|rc| rc.as_ref()) {
+                Some(crate::annotator::model::SomeValue::Ptr(_)) => {}
+                other => panic!("load annotation must be SomePtr, got {other:?}"),
+            }
+            assert_eq!(
+                kind_of_in(&real_value_to_var, &result),
+                ConcreteType::Signed
+            );
         }
-        match typed.annotation.borrow().as_ref().map(|rc| rc.as_ref()) {
-            Some(crate::annotator::model::SomeValue::Ptr(_)) => {}
-            other => panic!("load annotation must be SomePtr, got {other:?}"),
-        }
-        assert_eq!(
-            kind_of_in(&real_value_to_var, &result),
-            ConcreteType::Signed
-        );
-    }
-
-    /// A `OnceLock<fn() -> i64>` static is a prebuilt `ConstRefAddr`;
-    /// `get` is a signed-word `raw_load` of `Ptr(FuncType)` at the
-    /// payload offset (`history.getkind` `'int'`); calling the loaded
-    /// pointer is `SomePtr.call`.
-    #[test]
-    fn oncelock_fn_get_and_call_dual_gate_match_load_is_func_ptr_kind_i() {
-        let _lock = anchor_lock();
-        let mut graph = LegacyGraph::new("oncelock_fn_get_and_call");
-        let entry = graph.startblock;
-        let cell = graph
-            .push_op_var(entry, OpKind::ConstRefAddr(0x1111), true)
-            .unwrap();
-        cell.set_concretetype(Some(LowLevelType::Address));
-        let offset = graph.push_op_var(entry, OpKind::ConstInt(8), true).unwrap();
-        let load = graph
-            .push_op_var(
-                entry,
-                OpKind::RawLoad {
-                    base: cell,
-                    offset,
-                    item_ty: ValueType::Int,
-                    itemsize: crate::layout::target_word_size(),
-                    is_item_signed: true,
-                },
-                true,
-            )
-            .unwrap();
-        let ft = crate::annotator::bookkeeper::func_type_from_fn_spelling(
-            "fn() -> i64",
-            &|_| false,
-            &|_| false,
-        )
-        .expect("fn() -> i64 spelling");
-        use crate::translator::rtyper::lltypesystem::lltype::{Ptr, PtrTarget};
-        load.set_concretetype(Some(LowLevelType::Ptr(Box::new(Ptr {
-            TO: PtrTarget::Func(ft),
-        }))));
-        let result = graph
-            .push_op_var(
-                entry,
-                OpKind::IndirectCall {
-                    funcptr: load.clone(),
-                    args: vec![],
-                    graphs: None,
-                    family_key: None,
-                    result_ty: ValueType::Int,
-                },
-                true,
-            )
-            .unwrap();
-        graph.set_return(entry, Some(result.clone()));
-
-        let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
-        let registry = std::rc::Rc::new(CallRegistry::new(ann.bookkeeper.clone()));
-        let graphs = crate::codewriter::call::GraphStore::default();
-        let outcome = dual_gate_check_with_registry(&graph, &registry, &graphs).expect("dual-gate");
-        let DualGateOutcome::Match {
-            real_value_to_var, ..
-        } = outcome
-        else {
-            panic!("OnceLock<fn> get+call graph must Match, got {outcome:?}");
-        };
-        assert_eq!(kind_of_in(&real_value_to_var, &load), ConcreteType::Signed);
-        let typed = real_value_to_var.get(&load).expect("load in value_to_var");
-        match typed.concretetype() {
-            Some(LowLevelType::Ptr(p)) if matches!(p.TO, PtrTarget::Func(_)) => {}
-            other => panic!("load must be Ptr(FuncType), got {other:?}"),
-        }
-        match typed.annotation.borrow().as_ref().map(|rc| rc.as_ref()) {
-            Some(crate::annotator::model::SomeValue::Ptr(_)) => {}
-            other => panic!("load annotation must be SomePtr, got {other:?}"),
-        }
-        assert_eq!(
-            kind_of_in(&real_value_to_var, &result),
-            ConcreteType::Signed
-        );
     }
 
     /// `warmspot.py check_access_directly_sanity`: a graph
@@ -21385,306 +21314,157 @@ mod tests {
     /// Production GraphStore exception links often pass exceptblock
     /// inputargs with `exitcase` set and `Link.extravars` left empty
     /// (`tdc_graphstore_cut_truncates_alwaysraising_op_and_recloses_errlink`).
-    /// `cutoff_alwaysraising_block` still keeps that followed handler.
+    /// `cutoff_alwaysraising_block` still keeps that followed handler. A
+    /// direct-except link may leave `exitcase` unset too: membership is the
+    /// followed origin in `keep_exits`, not defined-vars / exitcase.
     #[test]
     fn tdc_graphstore_cut_keeps_followed_handler_without_extravars_fields() {
-        let mut gs = LegacyGraph::new("always_raise_handler_no_extras");
-        let start = gs.startblock;
-        let ret = gs.returnblock;
-        let except = gs.exceptblock;
-        let src = gs.alloc_value_var();
-        let r0 = gs.alloc_value_var();
-        let r1 = gs.alloc_value_var();
-        let r2 = gs.alloc_value_var();
-        let etype = gs.block(except).inputargs[0].clone();
-        let evalue = gs.block(except).inputargs[1].clone();
-        let retvar = gs.block(ret).inputargs[0].clone();
-        gs.block_mut(start).inputargs = vec![src.clone()];
-        gs.block_mut(start).operations =
-            vec![hint_op(&src, &r0), hint_op(&src, &r1), hint_op(&src, &r2)];
-        gs.block_mut(start).exitswitch = Some(crate::model::ExitSwitch::LastException);
-        gs.closeblock(
-            start,
-            vec![
-                crate::model::Link::new_mixed(vec![LinkArg::Value(retvar.clone())], ret, None),
-                crate::model::Link::new_mixed(
-                    vec![
-                        LinkArg::Value(etype.clone()),
-                        LinkArg::Value(evalue.clone()),
-                    ],
-                    except,
-                    Some(crate::model::exception_exitcase()),
-                ),
-            ],
-        );
+        for exitcase in [Some(crate::model::exception_exitcase()), None] {
+            let mut gs = LegacyGraph::new("always_raise_handler_no_extras");
+            let start = gs.startblock;
+            let ret = gs.returnblock;
+            let except = gs.exceptblock;
+            let src = gs.alloc_value_var();
+            let r0 = gs.alloc_value_var();
+            let r1 = gs.alloc_value_var();
+            let r2 = gs.alloc_value_var();
+            let etype = gs.block(except).inputargs[0].clone();
+            let evalue = gs.block(except).inputargs[1].clone();
+            let retvar = gs.block(ret).inputargs[0].clone();
+            gs.block_mut(start).inputargs = vec![src.clone()];
+            gs.block_mut(start).operations =
+                vec![hint_op(&src, &r0), hint_op(&src, &r1), hint_op(&src, &r2)];
+            gs.block_mut(start).exitswitch = Some(crate::model::ExitSwitch::LastException);
+            gs.closeblock(
+                start,
+                vec![
+                    crate::model::Link::new_mixed(vec![LinkArg::Value(retvar.clone())], ret, None),
+                    crate::model::Link::new_mixed(
+                        vec![
+                            LinkArg::Value(etype.clone()),
+                            LinkArg::Value(evalue.clone()),
+                        ],
+                        except,
+                        exitcase,
+                    ),
+                ],
+            );
 
-        let fs_src = Variable::new();
-        let fs_r0 = Variable::new();
-        let fs_r1 = Variable::new();
-        let fs_r2 = Variable::new();
-        fs_r0.annotation.replace(Some(std::rc::Rc::new(
-            crate::annotator::model::SomeValue::Integer(crate::annotator::model::SomeInteger::new(
-                false, false,
-            )),
-        )));
-        let fs_start =
-            crate::flowspace::model::Block::shared(vec![Hlvalue::Variable(fs_src.clone())]);
-        {
-            let mut b = fs_start.borrow_mut();
-            b.operations
-                .push(crate::flowspace::model::SpaceOperation::new(
-                    "same_as",
-                    vec![Hlvalue::Variable(fs_src.clone())],
-                    Hlvalue::Variable(fs_r0.clone()),
+            let fs_src = Variable::new();
+            let fs_r0 = Variable::new();
+            let fs_r1 = Variable::new();
+            let fs_r2 = Variable::new();
+            fs_r0.annotation.replace(Some(std::rc::Rc::new(
+                crate::annotator::model::SomeValue::Integer(
+                    crate::annotator::model::SomeInteger::new(false, false),
+                ),
+            )));
+            let fs_start =
+                crate::flowspace::model::Block::shared(vec![Hlvalue::Variable(fs_src.clone())]);
+            {
+                let mut b = fs_start.borrow_mut();
+                b.operations
+                    .push(crate::flowspace::model::SpaceOperation::new(
+                        "same_as",
+                        vec![Hlvalue::Variable(fs_src.clone())],
+                        Hlvalue::Variable(fs_r0.clone()),
+                    ));
+                b.operations
+                    .push(crate::flowspace::model::SpaceOperation::new(
+                        "same_as",
+                        vec![Hlvalue::Variable(fs_src.clone())],
+                        Hlvalue::Variable(fs_r1.clone()),
+                    ));
+                b.operations
+                    .push(crate::flowspace::model::SpaceOperation::new(
+                        "same_as",
+                        vec![Hlvalue::Variable(fs_src.clone())],
+                        Hlvalue::Variable(fs_r2.clone()),
+                    ));
+                b.exitswitch = Some(Hlvalue::Constant(
+                    crate::flowspace::model::c_last_exception(),
                 ));
-            b.operations
-                .push(crate::flowspace::model::SpaceOperation::new(
-                    "same_as",
-                    vec![Hlvalue::Variable(fs_src.clone())],
-                    Hlvalue::Variable(fs_r1.clone()),
-                ));
-            b.operations
-                .push(crate::flowspace::model::SpaceOperation::new(
-                    "same_as",
-                    vec![Hlvalue::Variable(fs_src.clone())],
-                    Hlvalue::Variable(fs_r2.clone()),
-                ));
-            b.exitswitch = Some(Hlvalue::Constant(
-                crate::flowspace::model::c_last_exception(),
+            }
+            let flow = crate::flowspace::model::FunctionGraph::new(
+                "always_raise_handler_no_extras",
+                fs_start.clone(),
+            )
+            .into_ref();
+            let fs_ret = flow.borrow().returnblock.clone();
+            let fs_exc = flow.borrow().exceptblock.clone();
+            let fs_retvar = match &fs_ret.borrow().inputargs[0] {
+                Hlvalue::Variable(var) => var.clone(),
+                _ => panic!("returnblock inputarg"),
+            };
+            let (fs_etype, fs_evalue) = {
+                let ex = fs_exc.borrow();
+                let t = match &ex.inputargs[0] {
+                    Hlvalue::Variable(var) => var.clone(),
+                    _ => panic!("etype"),
+                };
+                let val = match &ex.inputargs[1] {
+                    Hlvalue::Variable(var) => var.clone(),
+                    _ => panic!("evalue"),
+                };
+                (t, val)
+            };
+            let success = crate::flowspace::model::Link::new(
+                vec![Hlvalue::Variable(fs_retvar)],
+                Some(fs_ret.clone()),
+                None,
+            )
+            .into_ref();
+            let exception = crate::flowspace::model::Link::new(
+                vec![
+                    Hlvalue::Variable(fs_etype.clone()),
+                    Hlvalue::Variable(fs_evalue.clone()),
+                ],
+                Some(fs_exc.clone()),
+                Some(Hlvalue::Constant(crate::flowspace::model::Constant::new(
+                    crate::flowspace::model::ConstValue::builtin("Exception"),
+                ))),
+            )
+            .into_ref();
+            {
+                let mut link = exception.borrow_mut();
+                link.extravars(
+                    Some(Hlvalue::Variable(fs_etype)),
+                    Some(Hlvalue::Variable(fs_evalue)),
+                );
+            }
+            stamp_origin(&success, start, 0);
+            stamp_origin(&exception, start, 1);
+            fs_start.closeblock(vec![success, exception.clone()]);
+
+            let mut value_to_var: LegacyToTyped = HashMap::new();
+            value_to_var.insert(r0, fs_r0);
+            value_to_var.insert(r1, fs_r1);
+            value_to_var.insert(r2, fs_r2);
+
+            let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
+            seed_annotated(&ann, &flow, std::slice::from_ref(&fs_start));
+            follow_link(&ann, &exception);
+
+            let (unmapped, removed) = run_recorded_tdc_cut(&ann, &mut gs, &flow, &value_to_var);
+            assert_eq!(unmapped, 0);
+            assert_eq!(removed, 1);
+            assert_eq!(gs.block(start).operations.len(), 2);
+            assert_eq!(gs.block(start).exits.len(), 2);
+            assert_eq!(gs.block(start).exits[0].target, except);
+            assert!(matches!(
+                gs.block(start).exits[0].args[0],
+                LinkArg::Const(_)
+            ));
+            assert_eq!(gs.block(start).exits[1].target, except);
+            assert!(matches!(
+                gs.block(start).exits[1].args[1],
+                LinkArg::Value(_)
+            ));
+            assert!(matches!(
+                gs.block(start).exitswitch,
+                Some(crate::model::ExitSwitch::LastException)
             ));
         }
-        let flow = crate::flowspace::model::FunctionGraph::new(
-            "always_raise_handler_no_extras",
-            fs_start.clone(),
-        )
-        .into_ref();
-        let fs_ret = flow.borrow().returnblock.clone();
-        let fs_exc = flow.borrow().exceptblock.clone();
-        let fs_retvar = match &fs_ret.borrow().inputargs[0] {
-            Hlvalue::Variable(var) => var.clone(),
-            _ => panic!("returnblock inputarg"),
-        };
-        let (fs_etype, fs_evalue) = {
-            let ex = fs_exc.borrow();
-            let t = match &ex.inputargs[0] {
-                Hlvalue::Variable(var) => var.clone(),
-                _ => panic!("etype"),
-            };
-            let val = match &ex.inputargs[1] {
-                Hlvalue::Variable(var) => var.clone(),
-                _ => panic!("evalue"),
-            };
-            (t, val)
-        };
-        let success = crate::flowspace::model::Link::new(
-            vec![Hlvalue::Variable(fs_retvar)],
-            Some(fs_ret.clone()),
-            None,
-        )
-        .into_ref();
-        let exception = crate::flowspace::model::Link::new(
-            vec![
-                Hlvalue::Variable(fs_etype.clone()),
-                Hlvalue::Variable(fs_evalue.clone()),
-            ],
-            Some(fs_exc.clone()),
-            Some(Hlvalue::Constant(crate::flowspace::model::Constant::new(
-                crate::flowspace::model::ConstValue::builtin("Exception"),
-            ))),
-        )
-        .into_ref();
-        {
-            let mut link = exception.borrow_mut();
-            link.extravars(
-                Some(Hlvalue::Variable(fs_etype)),
-                Some(Hlvalue::Variable(fs_evalue)),
-            );
-        }
-        stamp_origin(&success, start, 0);
-        stamp_origin(&exception, start, 1);
-        fs_start.closeblock(vec![success, exception.clone()]);
-
-        let mut value_to_var: LegacyToTyped = HashMap::new();
-        value_to_var.insert(r0, fs_r0);
-        value_to_var.insert(r1, fs_r1);
-        value_to_var.insert(r2, fs_r2);
-
-        let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
-        seed_annotated(&ann, &flow, std::slice::from_ref(&fs_start));
-        follow_link(&ann, &exception);
-
-        let (unmapped, removed) = run_recorded_tdc_cut(&ann, &mut gs, &flow, &value_to_var);
-        assert_eq!(unmapped, 0);
-        assert_eq!(removed, 1);
-        assert_eq!(gs.block(start).operations.len(), 2);
-        assert_eq!(gs.block(start).exits.len(), 2);
-        assert_eq!(gs.block(start).exits[0].target, except);
-        assert!(matches!(
-            gs.block(start).exits[0].args[0],
-            LinkArg::Const(_)
-        ));
-        assert_eq!(gs.block(start).exits[1].target, except);
-        assert!(matches!(
-            gs.block(start).exits[1].args[1],
-            LinkArg::Value(_)
-        ));
-        assert!(matches!(
-            gs.block(start).exitswitch,
-            Some(crate::model::ExitSwitch::LastException)
-        ));
-    }
-
-    /// Host: `tdc_graphstore_cut_keeps_followed_handler_without_extravars_fields`.
-    /// GraphStore direct-except links may carry exceptblock inputargs
-    /// with `exitcase` unset (`Link.extravars` empty). Remaining
-    /// membership is the followed origin in `keep_exits`, not
-    /// defined-vars / exitcase.
-    #[test]
-    fn tdc_graphstore_cut_keeps_followed_handler_with_none_exitcase() {
-        let mut gs = LegacyGraph::new("always_raise_handler_none_case");
-        let start = gs.startblock;
-        let ret = gs.returnblock;
-        let except = gs.exceptblock;
-        let src = gs.alloc_value_var();
-        let r0 = gs.alloc_value_var();
-        let r1 = gs.alloc_value_var();
-        let r2 = gs.alloc_value_var();
-        let etype = gs.block(except).inputargs[0].clone();
-        let evalue = gs.block(except).inputargs[1].clone();
-        let retvar = gs.block(ret).inputargs[0].clone();
-        gs.block_mut(start).inputargs = vec![src.clone()];
-        gs.block_mut(start).operations =
-            vec![hint_op(&src, &r0), hint_op(&src, &r1), hint_op(&src, &r2)];
-        gs.block_mut(start).exitswitch = Some(crate::model::ExitSwitch::LastException);
-        gs.closeblock(
-            start,
-            vec![
-                crate::model::Link::new_mixed(vec![LinkArg::Value(retvar.clone())], ret, None),
-                crate::model::Link::new_mixed(
-                    vec![
-                        LinkArg::Value(etype.clone()),
-                        LinkArg::Value(evalue.clone()),
-                    ],
-                    except,
-                    None,
-                ),
-            ],
-        );
-
-        let fs_src = Variable::new();
-        let fs_r0 = Variable::new();
-        let fs_r1 = Variable::new();
-        let fs_r2 = Variable::new();
-        fs_r0.annotation.replace(Some(std::rc::Rc::new(
-            crate::annotator::model::SomeValue::Integer(crate::annotator::model::SomeInteger::new(
-                false, false,
-            )),
-        )));
-        let fs_start =
-            crate::flowspace::model::Block::shared(vec![Hlvalue::Variable(fs_src.clone())]);
-        {
-            let mut b = fs_start.borrow_mut();
-            b.operations
-                .push(crate::flowspace::model::SpaceOperation::new(
-                    "same_as",
-                    vec![Hlvalue::Variable(fs_src.clone())],
-                    Hlvalue::Variable(fs_r0.clone()),
-                ));
-            b.operations
-                .push(crate::flowspace::model::SpaceOperation::new(
-                    "same_as",
-                    vec![Hlvalue::Variable(fs_src.clone())],
-                    Hlvalue::Variable(fs_r1.clone()),
-                ));
-            b.operations
-                .push(crate::flowspace::model::SpaceOperation::new(
-                    "same_as",
-                    vec![Hlvalue::Variable(fs_src.clone())],
-                    Hlvalue::Variable(fs_r2.clone()),
-                ));
-            b.exitswitch = Some(Hlvalue::Constant(
-                crate::flowspace::model::c_last_exception(),
-            ));
-        }
-        let flow = crate::flowspace::model::FunctionGraph::new(
-            "always_raise_handler_none_case",
-            fs_start.clone(),
-        )
-        .into_ref();
-        let fs_ret = flow.borrow().returnblock.clone();
-        let fs_exc = flow.borrow().exceptblock.clone();
-        let fs_retvar = match &fs_ret.borrow().inputargs[0] {
-            Hlvalue::Variable(var) => var.clone(),
-            _ => panic!("returnblock inputarg"),
-        };
-        let (fs_etype, fs_evalue) = {
-            let ex = fs_exc.borrow();
-            let t = match &ex.inputargs[0] {
-                Hlvalue::Variable(var) => var.clone(),
-                _ => panic!("etype"),
-            };
-            let val = match &ex.inputargs[1] {
-                Hlvalue::Variable(var) => var.clone(),
-                _ => panic!("evalue"),
-            };
-            (t, val)
-        };
-        let success = crate::flowspace::model::Link::new(
-            vec![Hlvalue::Variable(fs_retvar)],
-            Some(fs_ret.clone()),
-            None,
-        )
-        .into_ref();
-        let exception = crate::flowspace::model::Link::new(
-            vec![
-                Hlvalue::Variable(fs_etype.clone()),
-                Hlvalue::Variable(fs_evalue.clone()),
-            ],
-            Some(fs_exc.clone()),
-            Some(Hlvalue::Constant(crate::flowspace::model::Constant::new(
-                crate::flowspace::model::ConstValue::builtin("Exception"),
-            ))),
-        )
-        .into_ref();
-        {
-            let mut link = exception.borrow_mut();
-            link.extravars(
-                Some(Hlvalue::Variable(fs_etype)),
-                Some(Hlvalue::Variable(fs_evalue)),
-            );
-        }
-        stamp_origin(&success, start, 0);
-        stamp_origin(&exception, start, 1);
-        fs_start.closeblock(vec![success, exception.clone()]);
-
-        let mut value_to_var: LegacyToTyped = HashMap::new();
-        value_to_var.insert(r0, fs_r0);
-        value_to_var.insert(r1, fs_r1);
-        value_to_var.insert(r2, fs_r2);
-
-        let ann = crate::annotator::annrpython::RPythonAnnotator::new(None, None, None, false);
-        seed_annotated(&ann, &flow, std::slice::from_ref(&fs_start));
-        follow_link(&ann, &exception);
-
-        let (unmapped, removed) = run_recorded_tdc_cut(&ann, &mut gs, &flow, &value_to_var);
-        assert_eq!(unmapped, 0);
-        assert_eq!(removed, 1);
-        assert_eq!(gs.block(start).operations.len(), 2);
-        assert_eq!(gs.block(start).exits.len(), 2);
-        assert_eq!(gs.block(start).exits[0].target, except);
-        assert!(matches!(
-            gs.block(start).exits[0].args[0],
-            LinkArg::Const(_)
-        ));
-        assert_eq!(gs.block(start).exits[1].target, except);
-        assert!(matches!(
-            gs.block(start).exits[1].args[1],
-            LinkArg::Value(_)
-        ));
-        assert!(matches!(
-            gs.block(start).exitswitch,
-            Some(crate::model::ExitSwitch::LastException)
-        ));
     }
 
     /// Host: `tdc_graphstore_cut_drops_unfollowed_same_target_exit_by_origin`.
@@ -22280,10 +22060,7 @@ mod tests {
                     kind: crate::hints::HintKind::Promote,
                 },
             });
-        let typed_value = Variable::new();
-        typed_value.set_concretetype(Some(
-            crate::translator::rtyper::lltypesystem::lltype::GCREF.clone(),
-        ));
+        let typed_value = typed_var(crate::translator::rtyper::lltypesystem::lltype::GCREF.clone());
         let value_to_var = HashMap::from([(value, typed_value.clone())]);
         (graph, result, typed_value, value_to_var)
     }
@@ -22314,8 +22091,7 @@ mod tests {
     #[test]
     fn reconcile_elided_hint_results_preserves_an_existing_result_mapping() {
         let (graph, result, _typed_value, mut value_to_var) = hint_alias_fixture();
-        let typed_result = Variable::new();
-        typed_result.set_concretetype(Some(LowLevelType::Signed));
+        let typed_result = typed_var(LowLevelType::Signed);
         value_to_var.insert(result.clone(), typed_result.clone());
         reconcile_elided_hint_results(&graph, &mut value_to_var);
         assert_eq!(
@@ -22345,10 +22121,8 @@ mod tests {
             None,
         )];
 
-        let typed_source = Variable::new();
-        typed_source.set_concretetype(Some(
-            crate::translator::rtyper::lltypesystem::lltype::GCREF.clone(),
-        ));
+        let typed_source =
+            typed_var(crate::translator::rtyper::lltypesystem::lltype::GCREF.clone());
         let mut value_to_var = HashMap::from([
             (source, typed_source.clone()),
             (middle.clone(), Variable::new()),
@@ -22370,10 +22144,8 @@ mod tests {
         let mut graph = LegacyGraph::new("phi_hint_chain");
         let source = graph.alloc_value_var();
         graph.block_mut(graph.startblock).inputargs = vec![source.clone()];
-        let typed_source = Variable::new();
-        typed_source.set_concretetype(Some(
-            crate::translator::rtyper::lltypesystem::lltype::GCREF.clone(),
-        ));
+        let typed_source =
+            typed_var(crate::translator::rtyper::lltypesystem::lltype::GCREF.clone());
         let mut variables = HashMap::from([(source.clone(), typed_source.clone())]);
         let mut predecessor = graph.startblock;
         let mut incoming = source;
@@ -22426,14 +22198,8 @@ mod tests {
             crate::model::Link::new_mixed(vec![LinkArg::Value(left.clone())], target_id, None),
             crate::model::Link::new_mixed(vec![LinkArg::Value(right.clone())], target_id, None),
         ];
-        let typed_left = Variable::new();
-        typed_left.set_concretetype(Some(
-            crate::translator::rtyper::lltypesystem::lltype::GCREF.clone(),
-        ));
-        let typed_right = Variable::new();
-        typed_right.set_concretetype(Some(
-            crate::translator::rtyper::lltypesystem::lltype::GCREF.clone(),
-        ));
+        let typed_left = typed_var(crate::translator::rtyper::lltypesystem::lltype::GCREF.clone());
+        let typed_right = typed_var(crate::translator::rtyper::lltypesystem::lltype::GCREF.clone());
         let untyped_target = Variable::new();
         let mut value_to_var = HashMap::from([
             (left, typed_left),
@@ -22738,8 +22504,7 @@ mod tests {
                     result_ty,
                 },
             });
-        let typed = Variable::new();
-        typed.set_concretetype(Some(LowLevelType::Void));
+        let typed = typed_var(LowLevelType::Void);
         let value_to_var = HashMap::from([(result.clone(), typed)]);
         (graph, result, value_to_var)
     }

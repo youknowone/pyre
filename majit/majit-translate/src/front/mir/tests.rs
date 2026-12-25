@@ -1,6 +1,107 @@
 use super::{harvest_declared_gc_facts, tyref_to_attr_value_type_with};
 use crate::test_support::mir_json;
 
+fn span() -> serde_json::Value {
+    serde_json::json!({
+        "data": {
+            "file_id": 0,
+            "beg": {"line": 1, "col": 0},
+            "end": {"line": 1, "col": 1}
+        }
+    })
+}
+
+fn local(index: u64, name: Option<&str>, ty: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "index": index,
+        "name": name,
+        "span": span(),
+        "ty": ty
+    })
+}
+
+fn meta(path: &[&str]) -> serde_json::Value {
+    mir_json::item_meta(
+        &span(),
+        path.iter()
+            .map(|s| serde_json::json!({"Ident": [s, 0]}))
+            .collect::<Vec<_>>(),
+        true,
+    )
+}
+
+fn item_meta(path: &[&str], is_local: bool) -> serde_json::Value {
+    mir_json::item_meta(
+        span(),
+        path.iter()
+            .map(|segment| serde_json::json!({"Ident": [segment, 0]}))
+            .collect::<Vec<_>>(),
+        is_local,
+    )
+}
+
+fn generics(types: Vec<serde_json::Value>) -> serde_json::Value {
+    serde_json::json!({
+        "regions": [], "types": types, "const_generics": [], "trait_refs": []
+    })
+}
+
+fn named(path: &[&str], def_id: u64) -> serde_json::Value {
+    serde_json::json!({
+        "def_id": def_id,
+        "item_meta": fixture_item_meta(ident_path(path)),
+        "kind": {"Struct": []}
+    })
+}
+
+fn place(index: u64, ty: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"kind": {"Local": index}, "ty": ty})
+}
+
+fn fixture_generics() -> serde_json::Value {
+    mir_json::no_generics()
+}
+
+fn call(
+    fun: u64,
+    args: Vec<serde_json::Value>,
+    dest: serde_json::Value,
+    target: u64,
+    statements: Vec<serde_json::Value>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "statements": statements,
+        "terminator": {
+            "span": span(),
+            "kind": mir_json::call(mir_json::fun(&fun, &fixture_generics()), &args, &dest, &target, 5),
+        },
+    })
+}
+
+fn deref_of(index: u64, ty: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "kind": {"Projection": [place(index, ty), "Deref"]},
+        "ty": ty
+    })
+}
+
+fn fixture_usize_ty() -> serde_json::Value {
+    serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}})
+}
+
+fn usize_const(digits: &str) -> serde_json::Value {
+    serde_json::json!({"Use": [{"Const": [
+        {"Integer": {"Unsigned": ["Usize", digits]}},
+        fixture_usize_ty()
+    ]}, "No"]})
+}
+
+fn named_local(i: u64, name: Option<&str>, ty: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "index": i, "name": name, "span": span(), "ty": ty
+    })
+}
+
 /// Classify a struct field [`TyRef`] into the RPython `lltype` register
 /// class the annotator pre-fills into `FORCE_ATTRIBUTES_INTO_CLASSES`.
 ///
@@ -929,7 +1030,6 @@ fn flavor_raw_ptr_narrow_from_unit_emits_cast_instance() {
             "Shared"
         ]}]]}
     });
-    let place = |index: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": index}, "ty": ty});
     let unary = serde_json::json!({
         "def_id": 0,
         "item_meta": fixture_item_meta(ident_path(&["fixture", "unary_narrow"])),
@@ -1044,7 +1144,6 @@ fn classed_gc_ptr_as_gcref_emits_cast_instance_to_gcref() {
     let dest_ty = serde_json::json!({"RawPtr": [gcref_adt, "Mut"]});
     let storage = type_decl_struct(0, &["fixture", "GcStorage"], vec![]);
     let gcref = type_decl_struct(1, &["majit_gc", "header", "GCREFOpaque"], vec![]);
-    let place = |index: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": index}, "ty": ty});
     let fun = |def_id: u64, name: &str, rvalue: serde_json::Value| {
         serde_json::json!({
             "def_id": def_id,
@@ -1193,7 +1292,6 @@ fn tuple_storage_ptr_as_gcref_emits_rffi_cast() {
         "item_meta": fixture_item_meta(ident_path(&["alloc", "vec", "Vec"])),
         "kind": "Opaque"
     });
-    let place = |index: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": index}, "ty": ty});
     let fun = serde_json::json!({
         "def_id": 0,
         "item_meta": fixture_item_meta(ident_path(&["fixture", "tuple_to_gcref"])),
@@ -1270,7 +1368,6 @@ fn mut_u8_as_gcref_emits_rffi_cast() {
         serde_json::json!({"RawPtr": [{"Scalar": {"Integer": {"Unsigned": "U8"}}}, "Mut"]});
     let dest_ty = serde_json::json!({"RawPtr": [gcref_adt, "Mut"]});
     let gcref = type_decl_struct(0, &["majit_gc", "header", "GCREFOpaque"], vec![]);
-    let place = |index: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": index}, "ty": ty});
     let fun = serde_json::json!({
         "def_id": 0,
         "item_meta": fixture_item_meta(ident_path(&["fixture", "u8_to_gcref"])),
@@ -1385,7 +1482,6 @@ fn joined_pointer_addresses_do_not_recover_one_predecessor() {
     let word_ty = usize_ty();
     let bool_ty = serde_json::json!({"Scalar": "Bool"});
     let storage = type_decl_struct(0, &["fixture", "GcStorage"], vec![]);
-    let place = |index: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": index}, "ty": ty});
     let address_of = |source: u64| {
         serde_json::json!({
             "statements": [{
@@ -1497,7 +1593,6 @@ fn classed_gc_ptr_usize_roundtrip_to_gcref_emits_cast_instance_to_gcref() {
     let word_ty = usize_ty();
     let storage = type_decl_struct(0, &["fixture", "GcStorage"], vec![]);
     let gcref = type_decl_struct(1, &["majit_gc", "header", "GCREFOpaque"], vec![]);
-    let place = |index: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": index}, "ty": ty});
     let roundtrip = |def_id: u64, name: &str, dest_ty: &serde_json::Value| {
         serde_json::json!({
             "def_id": def_id,
@@ -1643,7 +1738,6 @@ fn mut_instance_ref_as_mut_gcref_does_not_emit_cast_instance_to_gcref() {
         &["majit_gc", "header", "GCREF"],
         serde_json::json!({"RawPtr": [adt(2), "Mut"]}),
     );
-    let place = |index: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": index}, "ty": ty});
     let fun = serde_json::json!({
         "def_id": 0,
         "item_meta": fixture_item_meta(ident_path(&["fixture", "rooted_slot_as_gcref"])),
@@ -1740,7 +1834,6 @@ fn gcref_cast_to_utf8str_emits_cast_instance_str() {
             {"name": "length", "ty": n, "attr_info": null}
         ]}
     });
-    let place = |index: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": index}, "ty": ty});
     let fun = |def_id: u64, name: &str, rvalue: serde_json::Value| {
         serde_json::json!({
             "def_id": def_id,
@@ -1853,7 +1946,6 @@ fn unsigned_cast_to_utf8str_emits_cast_instance_str() {
             {"name": "length", "ty": n, "attr_info": null}
         ]}
     });
-    let place = |index: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": index}, "ty": ty});
     let fun = |def_id: u64, name: &str, rvalue: serde_json::Value| {
         serde_json::json!({
             "def_id": def_id,
@@ -1968,7 +2060,6 @@ fn assert_usize_cast_to_rstr_emits_gen_cast_then_dest_str(
             {"name": "length", "ty": n, "attr_info": null}
         ]}
     });
-    let place = |index: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": index}, "ty": ty});
     let fun = |def_id: u64, name: &str, rvalue: serde_json::Value| {
         serde_json::json!({
             "def_id": def_id,
@@ -2228,7 +2319,6 @@ fn gcref_cast_to_lowlevel_string_header_emits_cast_instance_str() {
             {"name": "length", "ty": n.clone(), "attr_info": null}
         ]}
     });
-    let place = |index: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": index}, "ty": ty});
     let fun = |def_id: u64, name: &str, rvalue: serde_json::Value| {
         serde_json::json!({
             "def_id": def_id,
@@ -2448,7 +2538,6 @@ fn int_to_registered_gc_ptr_emits_cast_int_to_ptr_then_instance() {
     let src_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
     let py_ptr = serde_json::json!({"RawPtr": [adt(0), "Mut"]});
     let gcref_ptr = serde_json::json!({"RawPtr": [adt(1), "Mut"]});
-    let place = |index: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": index}, "ty": ty});
     let cast_fn = |def_id: u64, name: &str, dest_ty: &serde_json::Value, rvalue: bool| {
         let assign = if rvalue {
             serde_json::json!({"Cast": [
@@ -2778,7 +2867,6 @@ fn const_zero_as_gc_ptr_lowers_to_ref_bank_null() {
     let zero = serde_json::json!({
         "Const": [{"Integer": {"Unsigned": ["Usize", "0"]}}, usize_ty]
     });
-    let place = |index: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": index}, "ty": ty});
     let cast_fn = |def_id: u64, name: &str, rvalue: serde_json::Value| {
         serde_json::json!({
             "def_id": def_id,
@@ -2924,7 +3012,6 @@ fn int_as_ptr_cast_llbc(
 ) -> majit_charon_reader::Llbc {
     let span = fixture_span();
     let src_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
-    let place = |index: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": index}, "ty": ty});
     let unary = serde_json::json!({
         "def_id": 0,
         "item_meta": fixture_item_meta(ident_path(&["fixture", "unary_cast"])),
@@ -3380,7 +3467,6 @@ fn identity_registered_gc_ptr_cast_does_not_emit_instance() {
         false,
     );
     let py_ptr = serde_json::json!({"RawPtr": [adt.clone(), "Mut"]});
-    let place = |index: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": index}, "ty": ty});
     let id_fn = serde_json::json!({
         "def_id": 0,
         "item_meta": fixture_item_meta(ident_path(&["fixture", "id_pyobject"])),
@@ -15960,11 +16046,6 @@ fn vec_typevar_clone_dest_i64_paints_int() {
     use crate::model::{CallTarget, OpKind, ValueType};
 
     let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
-    let generics = |types: Vec<serde_json::Value>| {
-        serde_json::json!({
-            "regions": [], "types": types, "const_generics": [], "trait_refs": []
-        })
-    };
     let vec_i64 = serde_json::json!({
         "Adt": {"id": 0, "generics": generics(vec![i64_ty.clone()])}
     });
@@ -16663,15 +16744,6 @@ fn dyn_trait_field_vtable_slot_reads_the_metadata_word() {
         "beg": {"line": 1, "col": 0},
         "end": {"line": 1, "col": 10}
     }});
-    let meta = |path: &[&str]| {
-        mir_json::item_meta(
-            &span,
-            path.iter()
-                .map(|s| serde_json::json!({"Ident": [s, 0]}))
-                .collect::<Vec<_>>(),
-            true,
-        )
-    };
     let empty_generics = mir_json::no_generics();
     let holder_adt = serde_json::json!({
         "Adt": {"id": 0, "builtin": null, "generics": empty_generics}
@@ -16879,15 +16951,6 @@ fn dyn_trait_field_copy_passed_to_pair_abi_formal_emits_data_and_meta() {
         "beg": {"line": 1, "col": 0},
         "end": {"line": 1, "col": 10}
     }});
-    let meta = |path: &[&str]| {
-        mir_json::item_meta(
-            &span,
-            path.iter()
-                .map(|s| serde_json::json!({"Ident": [s, 0]}))
-                .collect::<Vec<_>>(),
-            true,
-        )
-    };
     let empty_generics = mir_json::no_generics();
     let holder_adt = serde_json::json!({
         "Adt": {"id": 0, "builtin": null, "generics": empty_generics}
@@ -17076,15 +17139,6 @@ fn raw_dyn_ptr_field_copy_passed_to_pair_abi_formal_emits_data_and_meta() {
         "beg": {"line": 1, "col": 0},
         "end": {"line": 1, "col": 10}
     }});
-    let meta = |path: &[&str]| {
-        mir_json::item_meta(
-            &span,
-            path.iter()
-                .map(|s| serde_json::json!({"Ident": [s, 0]}))
-                .collect::<Vec<_>>(),
-            true,
-        )
-    };
     let empty_generics = mir_json::no_generics();
     let holder_adt = serde_json::json!({
         "Adt": {"id": 0, "builtin": null, "generics": empty_generics}
@@ -17260,15 +17314,6 @@ fn dyn_trait_tuple_item_copy_passed_to_pair_abi_formal_reads_item_parts() {
         "beg": {"line": 1, "col": 0},
         "end": {"line": 1, "col": 10}
     }});
-    let meta = |path: &[&str]| {
-        mir_json::item_meta(
-            &span,
-            path.iter()
-                .map(|s| serde_json::json!({"Ident": [s, 0]}))
-                .collect::<Vec<_>>(),
-            true,
-        )
-    };
     let empty_generics = mir_json::no_generics();
     let fat_ty = serde_json::json!({"Ref": ["static", {"DynTrait": {}}, "Shared"]});
     let u64_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U64"}}});
@@ -17468,15 +17513,6 @@ fn dyn_trait_option_payload_copy_passed_to_pair_abi_formal_narrows_first() {
         "beg": {"line": 1, "col": 0},
         "end": {"line": 1, "col": 10}
     }});
-    let meta = |path: &[&str]| {
-        mir_json::item_meta(
-            &span,
-            path.iter()
-                .map(|s| serde_json::json!({"Ident": [s, 0]}))
-                .collect::<Vec<_>>(),
-            true,
-        )
-    };
     let empty_generics = mir_json::no_generics();
     let fat_ty = serde_json::json!({"Ref": ["static", {"DynTrait": {}}, "Shared"]});
     let unit = serde_json::json!({"Tuple": []});
@@ -17673,15 +17709,6 @@ fn dyn_trait_field_reborrow_passed_to_pair_abi_formal_emits_data_and_meta() {
         "beg": {"line": 1, "col": 0},
         "end": {"line": 1, "col": 10}
     }});
-    let meta = |path: &[&str]| {
-        mir_json::item_meta(
-            &span,
-            path.iter()
-                .map(|s| serde_json::json!({"Ident": [s, 0]}))
-                .collect::<Vec<_>>(),
-            true,
-        )
-    };
     let empty_generics = mir_json::no_generics();
     let holder_adt = serde_json::json!({
         "Adt": {"id": 0, "builtin": null, "generics": empty_generics}
@@ -18000,15 +18027,6 @@ fn unsize_into_dyn_fat_llbc_cfg(cfg: UnsizeDynFatCfg) -> Llbc {
         "beg": {"line": 1, "col": 0},
         "end": {"line": 1, "col": 10}
     }});
-    let meta = |path: &[&str]| {
-        mir_json::item_meta(
-            &span,
-            path.iter()
-                .map(|s| serde_json::json!({"Ident": [s, 0]}))
-                .collect::<Vec<_>>(),
-            true,
-        )
-    };
     let empty_generics = mir_json::no_generics();
     let concrete_adt = serde_json::json!({
         "Adt": {"id": 0, "builtin": null, "generics": empty_generics}
@@ -18731,15 +18749,6 @@ fn fat_dyn_canonical_and_keep_meta_llbc() -> Llbc {
         "beg": {"line": 1, "col": 0},
         "end": {"line": 1, "col": 10}
     }});
-    let meta = |path: &[&str]| {
-        mir_json::item_meta(
-            &span,
-            path.iter()
-                .map(|s| serde_json::json!({"Ident": [s, 0]}))
-                .collect::<Vec<_>>(),
-            true,
-        )
-    };
     let empty_generics = mir_json::no_generics();
     let concrete_adt = serde_json::json!({
         "Adt": {"id": 0, "builtin": null, "generics": empty_generics}
@@ -19033,15 +19042,6 @@ fn dyn_receiver_of_a_trait_call_passes_one_word() {
         "beg": {"line": 1, "col": 0},
         "end": {"line": 1, "col": 10}
     }});
-    let meta = |path: &[&str]| {
-        mir_json::item_meta(
-            &span,
-            path.iter()
-                .map(|s| serde_json::json!({"Ident": [s, 0]}))
-                .collect::<Vec<_>>(),
-            true,
-        )
-    };
     let empty_generics = mir_json::no_generics();
     let vtable_adt = serde_json::json!({
         "Adt": {"id": 0, "builtin": null, "generics": empty_generics}
@@ -19067,11 +19067,6 @@ fn dyn_receiver_of_a_trait_call_passes_one_word() {
         }]}
     });
     let place = |kind: serde_json::Value, ty: &serde_json::Value| serde_json::json!({"kind": kind, "ty": ty});
-    let named_local = |i: u64, name: Option<&str>, ty: &serde_json::Value| {
-        serde_json::json!({
-            "index": i, "name": name, "span": span, "ty": ty
-        })
-    };
     let metadata_place = place(
         serde_json::json!({"Projection": [
             place(serde_json::json!({"Local": 1}), &fat_ty),
@@ -19203,15 +19198,6 @@ fn dyn_formal_store_imp_llbc() -> Llbc {
         "beg": {"line": 1, "col": 0},
         "end": {"line": 1, "col": 10}
     }});
-    let meta = |path: &[&str]| {
-        mir_json::item_meta(
-            &span,
-            path.iter()
-                .map(|s| serde_json::json!({"Ident": [s, 0]}))
-                .collect::<Vec<_>>(),
-            true,
-        )
-    };
     let empty_generics = mir_json::no_generics();
     let holder_adt = serde_json::json!({
         "Adt": {"id": 0, "builtin": null, "generics": empty_generics}
@@ -19244,7 +19230,6 @@ fn dyn_formal_store_imp_llbc() -> Llbc {
         "Adt": {"id": 1, "builtin": null, "generics": empty_generics}
     });
     let place = |kind: serde_json::Value, ty: &serde_json::Value| serde_json::json!({"kind": kind, "ty": ty});
-    let named_local = |i: u64, name: Option<&str>, ty: &serde_json::Value| serde_json::json!({"index": i, "name": name, "span": span, "ty": ty});
     let slot_place = place(
         serde_json::json!({"Projection": [
             place(serde_json::json!({"Projection": [
@@ -20576,7 +20561,6 @@ fn str_formal_cast_to_rstr_is_an_alias() {
             {"name": "length", "ty": n, "attr_info": null}
         ]}
     });
-    let place = |index: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": index}, "ty": ty});
     let fun = serde_json::json!({
         "def_id": 0,
         "item_meta": fixture_item_meta(ident_path(&["fixture", "str_formal_cast"])),
@@ -20819,15 +20803,6 @@ fn set_strategy_remove_dynamic_does_not_rewrite_the_trampoline_to_itself() {
         "beg": {"line": 1, "col": 0},
         "end": {"line": 1, "col": 10}
     }});
-    let meta = |path: &[&str]| {
-        mir_json::item_meta(
-            &span,
-            path.iter()
-                .map(|s| serde_json::json!({"Ident": [s, 0]}))
-                .collect::<Vec<_>>(),
-            true,
-        )
-    };
     let empty_generics = mir_json::no_generics();
     let holder_adt = serde_json::json!({
         "Adt": {"id": 0, "builtin": null, "generics": empty_generics}
@@ -21052,15 +21027,6 @@ fn dyn_trait_vtable_slot_base_is_defined_after_a_passthrough() {
         "beg": {"line": 1, "col": 0},
         "end": {"line": 1, "col": 10}
     }});
-    let meta = |path: &[&str]| {
-        mir_json::item_meta(
-            &span,
-            path.iter()
-                .map(|s| serde_json::json!({"Ident": [s, 0]}))
-                .collect::<Vec<_>>(),
-            true,
-        )
-    };
     let empty_generics = mir_json::no_generics();
     let holder_adt = serde_json::json!({
         "Adt": {"id": 0, "builtin": null, "generics": empty_generics}
@@ -21266,24 +21232,6 @@ fn dyn_trait_vtable_slot_base_is_defined_after_a_passthrough() {
 /// declaration.  The first has the portal's scalar-to-fieldless-enum
 /// shape; the second is an equal-size register-bank crossing.
 fn transmute_lowering_fixture() -> Llbc {
-    let span = || {
-        serde_json::json!({
-            "data": {
-                "file_id": 0,
-                "beg": {"line": 1, "col": 0},
-                "end": {"line": 1, "col": 1}
-            }
-        })
-    };
-    let item_meta = |path: &[&str], is_local: bool| {
-        mir_json::item_meta(
-            span(),
-            path.iter()
-                .map(|segment| serde_json::json!({"Ident": [segment, 0]}))
-                .collect::<Vec<_>>(),
-            is_local,
-        )
-    };
     let u8_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U8"}}});
     let u64_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U64"}}});
     let f64_ty = serde_json::json!({"Scalar": {"Float": "F64"}});
@@ -21418,15 +21366,6 @@ fn transmute_lowering_fixture() -> Llbc {
 /// the TypeDecl is a generic Struct (`TypeVar` fields, so it is not
 /// raw storage). Mirrors `core::ops::range::Range::contains`.
 pub(in crate::front::mir) fn range_contains_fixture() -> Llbc {
-    let span = || {
-        serde_json::json!({
-            "data": {
-                "file_id": 0,
-                "beg": {"line": 1, "col": 0},
-                "end": {"line": 1, "col": 1}
-            }
-        })
-    };
     let ident = |name: &str| serde_json::json!({"Ident": [name, 0]});
     let item_meta =
         |name: Vec<serde_json::Value>, is_local: bool| mir_json::item_meta(span(), &name, is_local);
@@ -21572,15 +21511,6 @@ fn scalar_method_call_fixture(
     src_ty: serde_json::Value,
     dst_ty: serde_json::Value,
 ) -> Llbc {
-    let span = || {
-        serde_json::json!({
-            "data": {
-                "file_id": 0,
-                "beg": {"line": 1, "col": 0},
-                "end": {"line": 1, "col": 1}
-            }
-        })
-    };
     let item_meta = |path: &[&str], is_local: bool| {
         mir_json::item_meta(
             span(),
@@ -21828,15 +21758,6 @@ fn std_extern_call_fixture_with_types_and_traits_dest(
     callee_arg_tys: Option<&[serde_json::Value]>,
     const_args: &[(usize, serde_json::Value)],
 ) -> Llbc {
-    let span = || {
-        serde_json::json!({
-            "data": {
-                "file_id": 0,
-                "beg": {"line": 1, "col": 0},
-                "end": {"line": 1, "col": 1}
-            }
-        })
-    };
     let item_meta = |path: &[&str], is_local: bool| {
         mir_json::item_meta(
             span(),
@@ -22013,24 +21934,6 @@ pub(in crate::front::mir) fn trait_clone_call_fixture_full(
     trait_impls: Vec<serde_json::Value>,
     extra_fun_decls: Vec<serde_json::Value>,
 ) -> Llbc {
-    let span = || {
-        serde_json::json!({
-            "data": {
-                "file_id": 0,
-                "beg": {"line": 1, "col": 0},
-                "end": {"line": 1, "col": 1}
-            }
-        })
-    };
-    let item_meta = |path: &[&str], is_local: bool| {
-        mir_json::item_meta(
-            span(),
-            path.iter()
-                .map(|segment| serde_json::json!({"Ident": [segment, 0]}))
-                .collect::<Vec<_>>(),
-            is_local,
-        )
-    };
     let generics = mir_json::no_generics();
     let recv_ty = serde_json::json!({"Ref": ["_", self_ty.clone(), "Shared"]});
     let locals = vec![
@@ -22158,15 +22061,6 @@ fn icf_identity_token_lowers_without_a_call_op() {
     // const generic so the body is `icf_identity_token::<N>()`.
     let span = serde_json::json!({"data": {"file_id": 0,
             "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
-    let meta = |path: &[&str]| {
-        mir_json::item_meta(
-            &span,
-            path.iter()
-                .map(|s| serde_json::json!({"Ident": [s, 0]}))
-                .collect::<Vec<_>>(),
-            true,
-        )
-    };
     let generics = mir_json::no_generics();
     let token_generics = serde_json::json!({
         "regions": [],
@@ -25683,24 +25577,6 @@ fn std_trait_call_fixture(
     dest_ty: serde_json::Value,
     type_decls: Vec<serde_json::Value>,
 ) -> Llbc {
-    let span = || {
-        serde_json::json!({
-            "data": {
-                "file_id": 0,
-                "beg": {"line": 1, "col": 0},
-                "end": {"line": 1, "col": 1}
-            }
-        })
-    };
-    let item_meta = |path: &[&str], is_local: bool| {
-        mir_json::item_meta(
-            span(),
-            path.iter()
-                .map(|segment| serde_json::json!({"Ident": [segment, 0]}))
-                .collect::<Vec<_>>(),
-            is_local,
-        )
-    };
     let generics = mir_json::no_generics();
     let mut locals = vec![serde_json::json!({
         "index": 0,
@@ -27625,15 +27501,6 @@ fn fn_item_call_once_gc_mut_ref_fixture() -> Llbc {
             "end": {"line": 1, "col": 1}
         }
     });
-    let item_meta = |path: &[&str], is_local: bool| {
-        mir_json::item_meta(
-            &span,
-            path.iter()
-                .map(|segment| serde_json::json!({"Ident": [segment, 0]}))
-                .collect::<Vec<_>>(),
-            is_local,
-        )
-    };
     let generics = mir_json::no_generics();
     let mut_ref = serde_json::json!({
         "Ref": ["Erased", {"RawPtr": [{"Adt": {"id": 7}}, "Mut"]}, "Mut"]
@@ -27866,14 +27733,6 @@ fn closure_args_call_once_gc_mut_ref_fixture() -> Llbc {
         "builtin": "Tuple",
         "generics": generics.clone()
     }});
-    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
-        serde_json::json!({
-            "index": index,
-            "name": name,
-            "span": span,
-            "ty": ty
-        })
-    };
     let place = |kind: serde_json::Value, ty: &serde_json::Value| serde_json::json!({"kind": kind, "ty": ty});
     let err_place = place(serde_json::json!({"Local": 1}), &pyerror_ty);
     let env_place = place(serde_json::json!({"Local": 2}), &env_ty);
@@ -28392,14 +28251,6 @@ fn closure_args_call_once_preserves_captured_cell_after_source_rebind() {
         "builtin": "Tuple",
         "generics": generics.clone()
     }});
-    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
-        serde_json::json!({
-            "index": index,
-            "name": name,
-            "span": span,
-            "ty": ty
-        })
-    };
     let place = |kind: serde_json::Value, ty: &serde_json::Value| serde_json::json!({"kind": kind, "ty": ty});
     let call_once_func = || {
         serde_json::json!({
@@ -28721,14 +28572,6 @@ fn fn_family_args_tuple_operands_invalidates_projected_write_and_call_dest() {
         "builtin": "Tuple",
         "generics": generics.clone()
     }});
-    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
-        serde_json::json!({
-            "index": index,
-            "name": name,
-            "span": span,
-            "ty": ty
-        })
-    };
     let place = |kind: serde_json::Value, ty: &serde_json::Value| serde_json::json!({"kind": kind, "ty": ty});
     let err_place = place(serde_json::json!({"Local": 1}), &pyerror_ty);
     let env_place = place(serde_json::json!({"Local": 2}), &env_ty);
@@ -28971,14 +28814,6 @@ fn fn_family_args_deref_write_keeps_tuple_operands() {
         "builtin": "Tuple",
         "generics": generics.clone()
     }});
-    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
-        serde_json::json!({
-            "index": index,
-            "name": name,
-            "span": span,
-            "ty": ty
-        })
-    };
     let place = |kind: serde_json::Value, ty: &serde_json::Value| serde_json::json!({"kind": kind, "ty": ty});
     let box_place = place(serde_json::json!({"Local": 1}), &box_ty);
     let env_place = place(serde_json::json!({"Local": 2}), &env_ty);
@@ -29217,14 +29052,6 @@ fn projected_cell_tuple_field_call_and_repack_reuses_existing_cell() {
         "builtin": "Tuple",
         "generics": generics.clone()
     }});
-    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
-        serde_json::json!({
-            "index": index,
-            "name": name,
-            "span": span,
-            "ty": ty
-        })
-    };
     let place = |kind: serde_json::Value, ty: &serde_json::Value| serde_json::json!({"kind": kind, "ty": ty});
     let p_place = place(serde_json::json!({"Local": 1}), &mut_ref);
     let pair_place = place(serde_json::json!({"Local": 2}), &tuple_ty);
@@ -29399,14 +29226,6 @@ fn cell_bearing_tuple_non_fn_family_call_is_unsupported() {
         "builtin": "Tuple",
         "generics": generics.clone()
     }});
-    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
-        serde_json::json!({
-            "index": index,
-            "name": name,
-            "span": span,
-            "ty": ty
-        })
-    };
     let place = |kind: serde_json::Value, ty: &serde_json::Value| serde_json::json!({"kind": kind, "ty": ty});
     let p_place = place(serde_json::json!({"Local": 1}), &mut_ref);
     let pair_place = place(serde_json::json!({"Local": 2}), &tuple_ty);
@@ -29504,14 +29323,6 @@ fn borrowed_cell_tuple_non_fn_family_call_is_unsupported() {
         "builtin": "Tuple",
         "generics": generics.clone()
     }});
-    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
-        serde_json::json!({
-            "index": index,
-            "name": name,
-            "span": span,
-            "ty": ty
-        })
-    };
     let place = |kind: serde_json::Value, ty: &serde_json::Value| serde_json::json!({"kind": kind, "ty": ty});
     let p_place = place(serde_json::json!({"Local": 1}), &mut_ref);
     let pair_place = place(serde_json::json!({"Local": 2}), &tuple_ty);
@@ -29620,14 +29431,6 @@ fn copied_borrowed_cell_tuple_non_fn_family_call_is_unsupported() {
         "builtin": "Tuple",
         "generics": generics.clone()
     }});
-    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
-        serde_json::json!({
-            "index": index,
-            "name": name,
-            "span": span,
-            "ty": ty
-        })
-    };
     let place = |kind: serde_json::Value, ty: &serde_json::Value| serde_json::json!({"kind": kind, "ty": ty});
     let p_place = place(serde_json::json!({"Local": 1}), &mut_ref);
     let pair_place = place(serde_json::json!({"Local": 2}), &tuple_ty);
@@ -29756,14 +29559,6 @@ fn reassigned_uncaptured_args_source_and_bare_deref_overwrite_fail_closed() {
         "builtin": "Tuple",
         "generics": generics.clone()
     }});
-    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
-        serde_json::json!({
-            "index": index,
-            "name": name,
-            "span": span,
-            "ty": ty
-        })
-    };
     let place = |kind: serde_json::Value, ty: &serde_json::Value| serde_json::json!({"kind": kind, "ty": ty});
     let a_place = place(serde_json::json!({"Local": 1}), &handle_ty);
     let b_place = place(serde_json::json!({"Local": 2}), &handle_ty);
@@ -30153,14 +29948,6 @@ fn closure_args_multi_assigned_borrow_from_another_block_copies_back_to_its_refe
         "builtin": "Tuple",
         "generics": generics.clone()
     }});
-    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
-        serde_json::json!({
-            "index": index,
-            "name": name,
-            "span": span,
-            "ty": ty
-        })
-    };
     let place = |kind: serde_json::Value, ty: &serde_json::Value| serde_json::json!({"kind": kind, "ty": ty});
     let a_place = place(serde_json::json!({"Local": 1}), &handle_ty);
     let b_place = place(serde_json::json!({"Local": 2}), &handle_ty);
@@ -30366,14 +30153,6 @@ fn fn_family_args_source_reassignment_respects_execution_order() {
         "builtin": "Tuple",
         "generics": generics.clone()
     }});
-    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
-        serde_json::json!({
-            "index": index,
-            "name": name,
-            "span": span,
-            "ty": ty
-        })
-    };
     let place = |kind: serde_json::Value, ty: &serde_json::Value| serde_json::json!({"kind": kind, "ty": ty});
     let a_place = place(serde_json::json!({"Local": 1}), &handle_ty);
     let b_place = place(serde_json::json!({"Local": 2}), &handle_ty);
@@ -30758,14 +30537,6 @@ fn closure_args_place_item_copies_back_through_the_root_captured_at_construction
         "builtin": "Tuple",
         "generics": generics.clone()
     }});
-    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
-        serde_json::json!({
-            "index": index,
-            "name": name,
-            "span": span,
-            "ty": ty
-        })
-    };
     let place = |kind: serde_json::Value, ty: &serde_json::Value| serde_json::json!({"kind": kind, "ty": ty});
     let p_place = place(serde_json::json!({"Local": 1}), &holder_mut);
     let q_place = place(serde_json::json!({"Local": 2}), &holder_mut);
@@ -31052,14 +30823,6 @@ fn closure_args_index_place_item_copies_back_through_the_index_captured_at_const
         "builtin": "Tuple",
         "generics": generics.clone()
     }});
-    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
-        serde_json::json!({
-            "index": index,
-            "name": name,
-            "span": span,
-            "ty": ty
-        })
-    };
     let place = |kind: serde_json::Value, ty: &serde_json::Value| serde_json::json!({"kind": kind, "ty": ty});
     let a_place = place(serde_json::json!({"Local": 1}), &array_mut);
     let i_place = place(serde_json::json!({"Local": 2}), &usize_ty);
@@ -31229,14 +30992,6 @@ fn closure_args_niche_option_payload_item_rebinds_the_option_local() {
         "builtin": "Tuple",
         "generics": generics.clone()
     }});
-    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
-        serde_json::json!({
-            "index": index,
-            "name": name,
-            "span": span,
-            "ty": ty
-        })
-    };
     let place = |kind: serde_json::Value, ty: &serde_json::Value| serde_json::json!({"kind": kind, "ty": ty});
     let dest_place = place(serde_json::json!({"Local": 0}), &option_ty);
     let opt_place = place(serde_json::json!({"Local": 1}), &option_ty);
@@ -31445,15 +31200,6 @@ fn closure_args_moved_tuple_fixture() -> Llbc {
         "builtin": "Tuple",
         "generics": generics.clone()
     }});
-    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
-        serde_json::json!({
-            "index": index,
-            "name": name,
-            "span": span,
-            "ty": ty
-        })
-    };
-    let place = |index: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": index}, "ty": ty});
     let assign = |dest: serde_json::Value, rvalue: serde_json::Value| serde_json::json!({"span": span, "kind": {"Assign": [dest, rvalue]}});
     let block = |statements: serde_json::Value, terminator: serde_json::Value| {
         mir_json::block(&span, &statements, &terminator)
@@ -31798,15 +31544,6 @@ fn closure_args_repeated_index_place_item_keeps_the_reassigned_index() {
         "builtin": "Tuple",
         "generics": generics.clone()
     }});
-    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
-        serde_json::json!({
-            "index": index,
-            "name": name,
-            "span": span,
-            "ty": ty
-        })
-    };
-    let place = |index: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": index}, "ty": ty});
     let assign = |dest: serde_json::Value, rvalue: serde_json::Value| serde_json::json!({"span": span, "kind": {"Assign": [dest, rvalue]}});
     let project = |base: serde_json::Value, elem: serde_json::Value, ty: &serde_json::Value| serde_json::json!({"kind": {"Projection": [base, elem]}, "ty": ty});
     let index_i = serde_json::json!({"Index": {
@@ -32002,15 +31739,6 @@ fn gc_mut_ref_borrow_referent_fixture_of(handle_path: &[&str]) -> Llbc {
         "builtin": "Tuple",
         "generics": generics.clone()
     }});
-    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
-        serde_json::json!({
-            "index": index,
-            "name": name,
-            "span": span,
-            "ty": ty
-        })
-    };
-    let place = |index: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": index}, "ty": ty});
     let assign = |dest: serde_json::Value, rvalue: serde_json::Value| serde_json::json!({"span": span, "kind": {"Assign": [dest, rvalue]}});
     let read = |place: serde_json::Value| serde_json::json!({"Use": [{"Read": place}, "No"]});
     let block = |statements: Vec<serde_json::Value>, terminator: serde_json::Value| {
@@ -33329,23 +33057,8 @@ fn lower_fixture_in_one_mode(
         .local_fn(name)
         .and_then(|fd| fd.unstructured_shared())
         .expect("the fixture function has a body");
-    let gc_struct_ids = harvest_declared_gc_facts(llbc).gc_struct_ids();
-    let raw_alloc = std::collections::HashSet::<String>::new();
-    let dont_look_inside = std::collections::HashSet::new();
-    let accum = super::AccumulatorFacts::build(llbc, &body);
-    let root_state = super::RootStackState::new(llbc);
-    let root_stack = super::RootStackAnalyzer::new(llbc, &root_state);
-    let mut lowering = fixture_lowering(
-        llbc,
-        &body,
-        name,
-        no_tombstoned_leaves(),
-        &gc_struct_ids,
-        &raw_alloc,
-        &dont_look_inside,
-        &accum,
-        &root_stack,
-    );
+    let inputs = LoweringInputs::new(llbc);
+    let mut lowering = inputs.lowering(llbc, &body, name);
     if framestate {
         lowering.lower_framestate(&super::mir_cfg_loop_headers(llbc, &body))?;
     } else {
@@ -33996,23 +33709,8 @@ fn install_field_interior_argument(
         .local_fn(name)
         .and_then(|fd| fd.unstructured_shared())
         .expect("the fixture function has a body");
-    let gc_struct_ids = harvest_declared_gc_facts(&llbc).gc_struct_ids();
-    let raw_alloc = std::collections::HashSet::<String>::new();
-    let dont_look_inside = std::collections::HashSet::new();
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
-    let root_state = super::RootStackState::new(&llbc);
-    let root_stack = super::RootStackAnalyzer::new(&llbc, &root_state);
-    let mut lowering = fixture_lowering(
-        &llbc,
-        &body,
-        name,
-        no_tombstoned_leaves(),
-        &gc_struct_ids,
-        &raw_alloc,
-        &dont_look_inside,
-        &accum,
-        &root_stack,
-    );
+    let inputs = LoweringInputs::new(&llbc);
+    let mut lowering = inputs.lowering(&llbc, &body, name);
     let block = &body.body()[0];
     let Ok(StmtKind::Assign(dest, rvalue)) = block.statements[0].stmt_kind_ref() else {
         panic!("the first statement borrows the field");
@@ -34302,14 +34000,6 @@ fn data_tuple_error_carrier_fixture() -> (Llbc, super::Unstructured) {
         "Adt": {"builtin": "Tuple", "generics": {"types": [mut_ref.clone(), i64_ty.clone()]}}
     });
     let unit = serde_json::json!({"Tuple": []});
-    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
-        serde_json::json!({
-            "index": index,
-            "name": name,
-            "span": span,
-            "ty": ty
-        })
-    };
     let body: Unstructured = serde_json::from_value(serde_json::json!({
         "span": span,
         "locals": {
@@ -34327,36 +34017,45 @@ fn data_tuple_error_carrier_fixture() -> (Llbc, super::Unstructured) {
     (llbc, body)
 }
 
-fn fixture_lowering<'a>(
-    llbc: &'a Llbc,
-    body: &'a super::Unstructured,
-    name: &str,
-    tomb: &'a std::collections::HashSet<String>,
-    gc_struct_ids: &'a std::collections::HashSet<majit_ir::descr::StructId>,
-    raw_alloc: &'a std::collections::HashSet<String>,
-    dont_look_inside: &'a std::collections::HashSet<String>,
-    accum: &'a super::AccumulatorFacts,
-    root_stack: &'a super::RootStackAnalyzer<'a>,
-) -> super::Lowering<'a> {
-    super::Lowering::new(
-        llbc,
-        name.into(),
-        body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        None,
-        dont_look_inside,
-        super::empty_hint_set(),
-        tomb,
-        gc_struct_ids,
-        super::no_immutable_fields(),
-        raw_alloc,
-        accum,
-        root_stack,
-        false,
-        false,
-    )
-    .unwrap()
+/// The program facts `Lowering::new` borrows for one fixture artefact that
+/// sets no hint and has no tombstoned leaf.
+pub(in crate::front::mir) struct LoweringInputs {
+    gc_struct_ids: std::collections::HashSet<majit_ir::descr::StructId>,
+}
+
+impl LoweringInputs {
+    pub(in crate::front::mir) fn new(llbc: &Llbc) -> Self {
+        Self {
+            gc_struct_ids: harvest_declared_gc_facts(llbc).gc_struct_ids(),
+        }
+    }
+
+    pub(in crate::front::mir) fn lowering<'a>(
+        &'a self,
+        llbc: &'a Llbc,
+        body: &'a super::Unstructured,
+        name: &str,
+    ) -> super::Lowering<'a> {
+        super::Lowering::new(
+            llbc,
+            name.into(),
+            body,
+            crate::HostStaticAddrs::default(),
+            &[],
+            None,
+            super::empty_hint_set(),
+            super::empty_hint_set(),
+            no_tombstoned_leaves(),
+            &self.gc_struct_ids,
+            super::no_immutable_fields(),
+            super::empty_hint_set(),
+            &super::AccumulatorFacts::build(llbc, body),
+            &super::RootStackAnalyzer::new(llbc, &super::RootStackState::new(llbc)),
+            false,
+            false,
+        )
+        .expect("the fixture body lowers")
+    }
 }
 
 #[test]
@@ -34375,21 +34074,8 @@ fn data_tuple_gc_mut_ref_error_carrier_is_unsupported() {
     let tomb = no_tombstoned_leaves();
     let gc_struct_ids = harvest_declared_gc_facts(&llbc).gc_struct_ids();
     let raw_alloc = std::collections::HashSet::<String>::new();
-    let dont_look_inside = std::collections::HashSet::new();
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
-    let root_state = super::RootStackState::new(&llbc);
-    let root_stack = super::RootStackAnalyzer::new(&llbc, &root_state);
-    let mut lowering = fixture_lowering(
-        &llbc,
-        &body,
-        "fixture::data_tuple",
-        tomb,
-        &gc_struct_ids,
-        &raw_alloc,
-        &dont_look_inside,
-        &accum,
-        &root_stack,
-    );
+    let inputs = LoweringInputs::new(&llbc);
+    let mut lowering = inputs.lowering(&llbc, &body, "fixture::data_tuple");
 
     let pyerror_ty = adt_node(1);
     let mut_ref = serde_json::json!({"Ref": ["Erased", pyerror_ty.clone(), "Mut"]});
@@ -34513,14 +34199,6 @@ fn data_tuple_option_as_mut_payload_fixture() -> Llbc {
         "builtin": "Tuple",
         "generics": generics.clone()
     }});
-    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
-        serde_json::json!({
-            "index": index,
-            "name": name,
-            "span": span,
-            "ty": ty
-        })
-    };
     let place = |kind: serde_json::Value, ty: &serde_json::Value| serde_json::json!({"kind": kind, "ty": ty});
     let opt_place = place(serde_json::json!({"Local": 1}), &option_ty);
     let slot_place = place(serde_json::json!({"Local": 2}), &usize_ty);
@@ -34790,14 +34468,6 @@ fn get_slot_mut_entry_at_style_data_tuple_does_not_mint_mut_ref() {
         "Adt": {"builtin": "Tuple", "generics": {"types": [key_ref.clone(), value_ref.clone()]}}
     });
     let unit = serde_json::json!({"Tuple": []});
-    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
-        serde_json::json!({
-            "index": index,
-            "name": name,
-            "span": span,
-            "ty": ty
-        })
-    };
     let body: super::Unstructured = serde_json::from_value(serde_json::json!({
         "span": span,
         "locals": {
@@ -34813,24 +34483,8 @@ fn get_slot_mut_entry_at_style_data_tuple_does_not_mint_mut_ref() {
         "body": [mir_json::block(&span, serde_json::json!([]), "Return")],
     }))
     .unwrap();
-    let tomb = no_tombstoned_leaves();
-    let gc_struct_ids = harvest_declared_gc_facts(&llbc).gc_struct_ids();
-    let raw_alloc = std::collections::HashSet::<String>::new();
-    let dont_look_inside = std::collections::HashSet::new();
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
-    let root_state = super::RootStackState::new(&llbc);
-    let root_stack = super::RootStackAnalyzer::new(&llbc, &root_state);
-    let mut lowering = fixture_lowering(
-        &llbc,
-        &body,
-        "fixture::get_slot_mut_tuple",
-        tomb,
-        &gc_struct_ids,
-        &raw_alloc,
-        &dont_look_inside,
-        &accum,
-        &root_stack,
-    );
+    let inputs = LoweringInputs::new(&llbc);
+    let mut lowering = inputs.lowering(&llbc, &body, "fixture::get_slot_mut_tuple");
 
     let entry_place = serde_json::json!({"kind": {"Local": 1}, "ty": entry_ty});
     let key_place = serde_json::json!({
@@ -36156,7 +35810,6 @@ fn raw_scalar_ptr_cast_beside_mut_bool_spill_lowers() {
     let bool_borrow = serde_json::json!({"Ref": ["Erased", bool_ty.clone(), "Mut"]});
     let place =
         |id: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": id}, "ty": ty});
-    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| serde_json::json!({"index": index, "name": name, "span": span, "ty": ty});
     let rooted = place(1, &i64_ty);
     let flag = place(2, &bool_ty);
     let rooted_ref = place(3, &rooted_borrow);
@@ -36463,11 +36116,6 @@ fn vec_push_is_not_retargeted_to_list_append() {
 #[test]
 fn one_word_item_vec_std_calls_retarget_to_the_vec_helpers() {
     use majit_ir::rvec::{VecItemKind, VecOp, vec_helper_path};
-    let generics = |types: Vec<serde_json::Value>| {
-        serde_json::json!({
-            "regions": [], "types": types, "const_generics": [], "trait_refs": []
-        })
-    };
     let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
     let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
     let vec_ty = serde_json::json!({
@@ -36557,11 +36205,6 @@ fn one_word_item_vec_std_calls_retarget_to_the_vec_helpers() {
 #[test]
 fn vec_remove_lowers_as_pop_nonneg() {
     use majit_ir::rvec::{VecItemKind, VecOp, vec_helper_path};
-    let generics = |types: Vec<serde_json::Value>| {
-        serde_json::json!({
-            "regions": [], "types": types, "const_generics": [], "trait_refs": []
-        })
-    };
     let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
     let obj_adt = serde_json::json!({"Adt": {"id": 1, "generics": generics(vec![])}});
     let objptr = serde_json::json!({"RawPtr": [obj_adt, "Mut"]});
@@ -36625,11 +36268,6 @@ fn vec_remove_lowers_as_pop_nonneg() {
 
 #[test]
 fn one_word_item_vec_set_len_writes_the_len_word() {
-    let generics = |types: Vec<serde_json::Value>| {
-        serde_json::json!({
-            "regions": [], "types": types, "const_generics": [], "trait_refs": []
-        })
-    };
     let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
     let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
     let vec_ty = serde_json::json!({
@@ -36881,11 +36519,6 @@ fn kind_none_vec_len_reads_header_len_word() {
 
 #[test]
 fn one_word_copy_nonoverlapping_is_slice_arraycopy() {
-    let generics = |types: Vec<serde_json::Value>| {
-        serde_json::json!({
-            "regions": [], "types": types, "const_generics": [], "trait_refs": []
-        })
-    };
     let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
     let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
     let i64_ptr = serde_json::json!({"RawPtr": [i64_ty.clone(), "Const"]});
@@ -36934,11 +36567,6 @@ fn one_word_copy_nonoverlapping_is_slice_arraycopy() {
 
 #[test]
 fn byte_copy_nonoverlapping_is_raw_memcopy() {
-    let generics = |types: Vec<serde_json::Value>| {
-        serde_json::json!({
-            "regions": [], "types": types, "const_generics": [], "trait_refs": []
-        })
-    };
     let u8_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U8"}}});
     let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
     let u8_ptr = serde_json::json!({"RawPtr": [u8_ty.clone(), "Const"]});
@@ -36983,11 +36611,6 @@ fn byte_copy_nonoverlapping_is_raw_memcopy() {
 
 #[test]
 fn byte_item_vec_as_ptr_retargets_to_the_kind_independent_helper() {
-    let generics = |types: Vec<serde_json::Value>| {
-        serde_json::json!({
-            "regions": [], "types": types, "const_generics": [], "trait_refs": []
-        })
-    };
     let u8_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U8"}}});
     let vec_ty = serde_json::json!({
         "Adt": {"id": 0, "generics": generics(vec![u8_ty.clone()])}
@@ -37055,11 +36678,6 @@ fn byte_item_vec_as_ptr_retargets_to_the_kind_independent_helper() {
 #[test]
 fn a_vec_extends_from_a_gcarray_word_through_ll_extend() {
     use majit_ir::rvec::{VecItemKind, VecOp, vec_helper_path};
-    let generics = |types: Vec<serde_json::Value>| {
-        serde_json::json!({
-            "regions": [], "types": types, "const_generics": [], "trait_refs": []
-        })
-    };
     let named = |path: &[&str], def_id: u64| {
         let name: Vec<serde_json::Value> = path
             .iter()
@@ -37138,13 +36756,6 @@ fn object_pointer_owned_vec_tys() -> (
     serde_json::Value,
     Vec<serde_json::Value>,
 ) {
-    let named = |path: &[&str], def_id: u64| {
-        serde_json::json!({
-            "def_id": def_id,
-            "item_meta": fixture_item_meta(ident_path(path)),
-            "kind": {"Struct": []}
-        })
-    };
     let obj_adt = serde_json::json!({"Adt": {"id": 0, "generics": {"types": []}}});
     let objptr = serde_json::json!({"RawPtr": [obj_adt, "Mut"]});
     let vec_ty = serde_json::json!({
@@ -37344,18 +36955,6 @@ fn rust_vec_dest_to_vec_is_ll_slice_to_vec() {
 
 #[test]
 fn object_gcarray_to_vec_calls_native_copy() {
-    let generics = |types: Vec<serde_json::Value>| {
-        serde_json::json!({
-            "regions": [], "types": types, "const_generics": [], "trait_refs": []
-        })
-    };
-    let named = |path: &[&str], def_id: u64| {
-        serde_json::json!({
-            "def_id": def_id,
-            "item_meta": fixture_item_meta(ident_path(path)),
-            "kind": {"Struct": []}
-        })
-    };
     let obj_adt = serde_json::json!({
         "Adt": {"id": 1, "generics": generics(vec![])}
     });
@@ -37396,18 +36995,6 @@ fn object_gcarray_to_vec_calls_native_copy() {
 /// `rlist.py` `ll_copy` / `copy_object_slice` before the call.
 #[test]
 fn by_value_object_vec_arg_copies_list_row() {
-    let generics = |types: Vec<serde_json::Value>| {
-        serde_json::json!({
-            "regions": [], "types": types, "const_generics": [], "trait_refs": []
-        })
-    };
-    let named = |path: &[&str], def_id: u64| {
-        serde_json::json!({
-            "def_id": def_id,
-            "item_meta": fixture_item_meta(ident_path(path)),
-            "kind": {"Struct": []}
-        })
-    };
     let obj_adt = serde_json::json!({
         "Adt": {"id": 1, "generics": generics(vec![])}
     });
@@ -37468,18 +37055,6 @@ fn by_value_object_vec_arg_copies_list_row() {
 /// stamps `rust_vec_item_kind`; that stamp is not a native header.
 #[test]
 fn by_value_object_vec_arg_copies_vec_typed_actual() {
-    let generics = |types: Vec<serde_json::Value>| {
-        serde_json::json!({
-            "regions": [], "types": types, "const_generics": [], "trait_refs": []
-        })
-    };
-    let named = |path: &[&str], def_id: u64| {
-        serde_json::json!({
-            "def_id": def_id,
-            "item_meta": fixture_item_meta(ident_path(path)),
-            "kind": {"Struct": []}
-        })
-    };
     let obj_adt = serde_json::json!({
         "Adt": {"id": 1, "generics": generics(vec![])}
     });
@@ -37681,18 +37256,6 @@ fn by_value_object_vec_arg_casts_rust_vec_ptr_to_r_uint() {
 #[test]
 fn option_of_object_vec_as_deref_is_items_or_null_gcarray() {
     use crate::model::cast_instance_root;
-    let generics = |types: Vec<serde_json::Value>| {
-        serde_json::json!({
-            "regions": [], "types": types, "const_generics": [], "trait_refs": []
-        })
-    };
-    let named = |path: &[&str], def_id: u64| {
-        serde_json::json!({
-            "def_id": def_id,
-            "item_meta": fixture_item_meta(ident_path(path)),
-            "kind": {"Struct": []}
-        })
-    };
     let obj_adt = serde_json::json!({
         "Adt": {"id": 1, "generics": generics(vec![])}
     });
@@ -37795,13 +37358,6 @@ fn vec_extend_rejects_iterator_and_item_mismatch() {
         .rsplit("::")
         .next()
         .unwrap();
-    let named = |path: &[&str], def_id: u64| {
-        serde_json::json!({
-            "def_id": def_id,
-            "item_meta": fixture_item_meta(ident_path(path)),
-            "kind": {"Struct": []}
-        })
-    };
     types.push(named(&["alloc", "vec", "IntoIter"], 2));
     let into_iter = serde_json::json!({
         "Adt": {"id": 2, "generics": {"types": [{
@@ -37856,13 +37412,6 @@ fn object_pointer_vec_tys() -> (
     serde_json::Value,
     Vec<serde_json::Value>,
 ) {
-    let named = |path: &[&str], def_id: u64| {
-        serde_json::json!({
-            "def_id": def_id,
-            "item_meta": fixture_item_meta(ident_path(path)),
-            "kind": {"Struct": []}
-        })
-    };
     let obj_adt = serde_json::json!({"Adt": {"id": 0, "generics": {"types": []}}});
     let objptr = serde_json::json!({"RawPtr": [obj_adt, "Mut"]});
     let vec_ty = serde_json::json!({
@@ -37885,15 +37434,6 @@ fn object_vec_deref_mut_rotate_calls_ll_slice_rotate() {
     use majit_ir::rvec::{SliceOp, VecItemKind, slice_helper_path};
     let (recv, slice, unit, types) = object_pointer_vec_tys();
     let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
-    let span = || {
-        serde_json::json!({
-            "data": {
-                "file_id": 0,
-                "beg": {"line": 1, "col": 0},
-                "end": {"line": 1, "col": 1}
-            }
-        })
-    };
     let item_meta = |path: &[&str], is_local: bool| {
         let mut meta = fixture_item_meta(ident_path(path));
         meta["is_local"] = serde_json::json!(is_local);
@@ -37902,7 +37442,6 @@ fn object_vec_deref_mut_rotate_calls_ll_slice_rotate() {
     let generics = mir_json::no_generics();
     let place =
         |i: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": i}, "ty": ty});
-    let local = |i: u64, name: Option<&str>, ty: &serde_json::Value| serde_json::json!({"index": i, "name": name, "span": span(), "ty": ty});
     let copy = |i: u64, ty: &serde_json::Value| serde_json::json!({"Read": place(i, ty)});
     let caller = serde_json::json!({
         "def_id": 0,
@@ -38010,24 +37549,6 @@ fn object_vec_deref_mut_rotate_calls_ll_slice_rotate() {
 #[test]
 fn an_object_array_literal_unsize_is_newlist() {
     let generics = || mir_json::no_generics();
-    let span = || {
-        serde_json::json!({
-            "data": {
-                "file_id": 0,
-                "beg": {"line": 1, "col": 0},
-                "end": {"line": 1, "col": 1}
-            }
-        })
-    };
-    let item_meta = |path: &[&str], is_local: bool| {
-        mir_json::item_meta(
-            span(),
-            path.iter()
-                .map(|segment| serde_json::json!({"Ident": [segment, 0]}))
-                .collect::<Vec<_>>(),
-            is_local,
-        )
-    };
     let named = |path: &[&str], def_id: u64| {
         serde_json::json!({
             "def_id": def_id,
@@ -38184,30 +37705,7 @@ fn vec_literal_into_vec_fixture(
     n: u64,
     extra_type_decls: Vec<serde_json::Value>,
 ) -> Llbc {
-    let generics = |types: Vec<serde_json::Value>| {
-        serde_json::json!({
-            "regions": [], "types": types, "const_generics": [], "trait_refs": []
-        })
-    };
     let empty_generics = generics(Vec::new());
-    let span = || {
-        serde_json::json!({
-            "data": {
-                "file_id": 0,
-                "beg": {"line": 1, "col": 0},
-                "end": {"line": 1, "col": 1}
-            }
-        })
-    };
-    let item_meta = |path: &[&str], is_local: bool| {
-        mir_json::item_meta(
-            span(),
-            path.iter()
-                .map(|segment| serde_json::json!({"Ident": [segment, 0]}))
-                .collect::<Vec<_>>(),
-            is_local,
-        )
-    };
     let named = |path: &[&str], def_id: u64| {
         serde_json::json!({
             "def_id": def_id,
@@ -38508,24 +38006,6 @@ fn vec_literal_i64_lowers_to_newlist_i() {
 #[test]
 fn slice_from_ref_of_an_object_pointer_is_newlist() {
     let generics = || mir_json::no_generics();
-    let span = || {
-        serde_json::json!({
-            "data": {
-                "file_id": 0,
-                "beg": {"line": 1, "col": 0},
-                "end": {"line": 1, "col": 1}
-            }
-        })
-    };
-    let item_meta = |path: &[&str], is_local: bool| {
-        mir_json::item_meta(
-            span(),
-            path.iter()
-                .map(|segment| serde_json::json!({"Ident": [segment, 0]}))
-                .collect::<Vec<_>>(),
-            is_local,
-        )
-    };
     let named = |path: &[&str], def_id: u64| {
         serde_json::json!({
             "def_id": def_id,
@@ -38675,24 +38155,6 @@ fn slice_from_ref_of_an_object_pointer_is_newlist() {
 #[test]
 fn an_object_array_literal_unsize_mut_is_not_newlist() {
     let generics = || mir_json::no_generics();
-    let span = || {
-        serde_json::json!({
-            "data": {
-                "file_id": 0,
-                "beg": {"line": 1, "col": 0},
-                "end": {"line": 1, "col": 1}
-            }
-        })
-    };
-    let item_meta = |path: &[&str], is_local: bool| {
-        mir_json::item_meta(
-            span(),
-            path.iter()
-                .map(|segment| serde_json::json!({"Ident": [segment, 0]}))
-                .collect::<Vec<_>>(),
-            is_local,
-        )
-    };
     let named = |path: &[&str], def_id: u64| {
         serde_json::json!({
             "def_id": def_id,
@@ -38815,11 +38277,6 @@ fn an_object_array_literal_unsize_mut_is_not_newlist() {
 
 #[test]
 fn object_vec_as_slice_is_narrowed_to_the_object_gcarray() {
-    let generics = |types: Vec<serde_json::Value>| {
-        serde_json::json!({
-            "regions": [], "types": types, "const_generics": [], "trait_refs": []
-        })
-    };
     let named = |path: &[&str], def_id: u64| {
         let name: Vec<serde_json::Value> = path
             .iter()
@@ -38895,15 +38352,6 @@ fn object_vec_as_slice_is_narrowed_to_the_object_gcarray() {
 /// `__getslice_rangefrom` with that GcArray as argument 0.
 #[test]
 fn object_vec_shared_rangefrom_subslice_is_whole_list_gcarray_then_getslice() {
-    let span = || {
-        serde_json::json!({
-            "data": {
-                "file_id": 0,
-                "beg": {"line": 1, "col": 0},
-                "end": {"line": 1, "col": 1}
-            }
-        })
-    };
     let item_meta = |path: &[&str], is_local: bool| {
         mir_json::item_meta(
             span(),
@@ -38941,12 +38389,6 @@ fn object_vec_shared_rangefrom_subslice_is_whole_list_gcarray_then_getslice() {
     let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
     let range_ty = serde_json::json!({"Adt": {"id": 2, "generics": generics.clone()}});
     let unit = serde_json::json!({"Tuple": []});
-    let place = |index: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": index}, "ty": ty});
-    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
-        serde_json::json!({
-            "index": index, "name": name, "span": span(), "ty": ty
-        })
-    };
     let start_const = serde_json::json!({
         "Const": [{"Integer": {"Unsigned": ["Usize", "3"]}}, usize_ty]
     });
@@ -40038,22 +39480,6 @@ fn published_transparent_copy_peels_when_marker_is_path_phantomdata() {
 /// `T` still lowers.
 #[test]
 fn generic_residual_borrow_of_transparent_scalar_is_refused() {
-    let span = || {
-        serde_json::json!({"data": {
-            "file_id": 0,
-            "beg": {"line": 1, "col": 0},
-            "end": {"line": 1, "col": 1}
-        }})
-    };
-    let item_meta = |path: &[&str], is_local: bool| {
-        mir_json::item_meta(
-            span(),
-            path.iter()
-                .map(|segment| serde_json::json!({"Ident": [segment, 0]}))
-                .collect::<Vec<_>>(),
-            is_local,
-        )
-    };
     let struct_decl = |def_id: u64, leaf: &str, transparent: bool| {
         serde_json::json!({
             "def_id": def_id,
@@ -40183,7 +39609,6 @@ fn registered_transparent_scalar_union_lowers_to_integer_ops() {
         "Adt": {"id": 0, "generics": empty_generics(), "builtin": null}
     });
     let bits_ty = u32_ty();
-    let place = |index: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": index}, "ty": ty});
     let field0 = |base: u64, base_ty: &serde_json::Value, field_ty: &serde_json::Value| {
         serde_json::json!({
             "kind": {"Projection": [
@@ -44144,7 +43569,6 @@ fn static_char_global_read_emits_unichr() {
 fn char_as_int_cast_fixture(name: &str, dest_ty: serde_json::Value) -> Llbc {
     let span = span_json();
     let src_ty = char_scalar_ty();
-    let place = |index: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": index}, "ty": ty});
     let caller = serde_json::json!({
         "def_id": 0,
         "item_meta": item_meta_json(&["fixture", name], "", true),
@@ -44634,7 +44058,6 @@ pub(in crate::front::mir) fn kwargs_unerase_cast_llbc(src_is_gcref: bool) -> Llb
         })
     };
     let span = span_json();
-    let place = |index: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": index}, "ty": ty});
     let caller = serde_json::json!({
         "def_id": 0,
         "item_meta": item_meta_json(&["fixture", "unerase"], "", true),
@@ -44824,7 +44247,6 @@ fn fn_ptr_as_usize_emits_cast_ptr_to_int_then_r_uint() {
         ),
     }});
     let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
-    let place = |index: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": index}, "ty": ty});
     let local = |index: u64, ty: &serde_json::Value| {
         serde_json::json!({
             "index": index,
@@ -44983,7 +44405,6 @@ pub(in crate::front::mir) fn as_usize_cast_fixture(
         }
     });
     let usize_ty = usize_ty();
-    let place = |index: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": index}, "ty": ty});
     let local = |index: u64, ty: &serde_json::Value| {
         serde_json::json!({
             "index": index,
@@ -45052,7 +44473,6 @@ fn scalar_int_cast_fixture(
     dest_ty: serde_json::Value,
 ) -> Llbc {
     let span = span_json();
-    let place = |index: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": index}, "ty": ty});
     let caller = serde_json::json!({
         "def_id": 0,
         "item_meta": item_meta_json(&["fixture", name], "", true),
@@ -56433,15 +55853,6 @@ fn int_try_from_call_fixture_at_pointer_size(
     dst_ty: serde_json::Value,
     pointer_size: u8,
 ) -> Llbc {
-    let span = || {
-        serde_json::json!({
-            "data": {
-                "file_id": 0,
-                "beg": {"line": 1, "col": 0},
-                "end": {"line": 1, "col": 1}
-            }
-        })
-    };
     let item_meta = |path: &[&str], is_local: bool| {
         mir_json::item_meta(
             span(),
@@ -57026,12 +56437,6 @@ fn lower_coerced_raw_scalar_spill(coerce: RawScalarCoerce) -> FunctionGraph {
     let borrowed = serde_json::json!({"Ref": ["Erased", word, "Mut"]});
     let raw = serde_json::json!({"RawPtr": [word, "Mut"]});
     let generics = mir_json::no_generics();
-    let place = |index: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": index}, "ty": ty});
-    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
-        serde_json::json!({
-            "index": index, "name": name, "span": span, "ty": ty
-        })
-    };
     let h = place(2, &word);
     let borrow = place(3, &borrowed);
     let raw_place = place(4, &raw);
@@ -58036,7 +57441,6 @@ fn rbigint_digits_store_casts_block_to_list_row() {
 fn object_vec_deref_mut_iter_mut_store_writes_through_the_buffer() {
     use crate::model::{CallTarget, OpKind};
     let span = fixture_span();
-    let generics = mir_json::no_generics();
     let obj = serde_json::json!({"Adt": {"id": 0, "generics": {"types": []}}});
     let objptr = serde_json::json!({"RawPtr": [obj, "Mut"]});
     let vec_ty = serde_json::json!({
@@ -58057,21 +57461,6 @@ fn object_vec_deref_mut_iter_mut_store_writes_through_the_buffer() {
     let slot_ty = serde_json::json!({"Ref": ["'_", objptr.clone(), "Mut"]});
     let iter_mut_ref = serde_json::json!({"Ref": ["'_", iter_ty.clone(), "Mut"]});
     let unit = serde_json::json!({"Tuple": []});
-    let place = |index: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": index}, "ty": ty});
-    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| serde_json::json!({"index": index, "name": name, "span": span, "ty": ty});
-    let call = |fun: u64,
-                args: Vec<serde_json::Value>,
-                dest: serde_json::Value,
-                target: u64,
-                statements: Vec<serde_json::Value>| {
-        serde_json::json!({
-            "statements": statements,
-            "terminator": {
-                "span": span,
-                "kind": mir_json::call(mir_json::fun(&fun, &generics), &args, &dest, &target, 5),
-            },
-        })
-    };
     let init_ret = serde_json::json!({"span": span, "kind": {"Assign": [
         place(0, &unit),
         {"Aggregate": ["Tuple", []]}
@@ -58507,8 +57896,6 @@ fn repeat_object_array_index_mut_enumerate_store_writes_item_base() {
         "Adt": {"id": 3, "generics": {"types": [tuple_ty.clone()]}}
     });
     let unit = serde_json::json!({"Tuple": []});
-    let place = |index: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": index}, "ty": ty});
-    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| serde_json::json!({"index": index, "name": name, "span": span, "ty": ty});
     let call = |fun: u64,
                 args: Vec<serde_json::Value>,
                 dest: serde_json::Value,
@@ -58520,12 +57907,6 @@ fn repeat_object_array_index_mut_enumerate_store_writes_item_base() {
                 "span": span,
                 "kind": mir_json::call(mir_json::fun(&fun, &generics), &args, &dest, &target, 7),
             },
-        })
-    };
-    let deref_of = |index: u64, ty: &serde_json::Value| {
-        serde_json::json!({
-            "kind": {"Projection": [place(index, ty), "Deref"]},
-            "ty": ty
         })
     };
     let tuple_field = serde_json::json!({
@@ -58731,8 +58112,6 @@ fn repeat_object_array_enumerate_tuple_temp_store_writes_gc_array() {
         "Adt": {"id": 3, "generics": {"types": [tuple_ty.clone()]}}
     });
     let unit = serde_json::json!({"Tuple": []});
-    let place = |index: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": index}, "ty": ty});
-    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| serde_json::json!({"index": index, "name": name, "span": span, "ty": ty});
     let call = |fun: u64,
                 args: Vec<serde_json::Value>,
                 dest: serde_json::Value,
@@ -58744,12 +58123,6 @@ fn repeat_object_array_enumerate_tuple_temp_store_writes_gc_array() {
                 "span": span,
                 "kind": mir_json::call(mir_json::fun(&fun, &generics), &args, &dest, &target, 7),
             },
-        })
-    };
-    let deref_of = |index: u64, ty: &serde_json::Value| {
-        serde_json::json!({
-            "kind": {"Projection": [place(index, ty), "Deref"]},
-            "ty": ty
         })
     };
     let payload_field = serde_json::json!({
@@ -59060,8 +58433,6 @@ fn repeat_object_array_range_iter_after_goto_uses_start() {
         "Adt": {"id": 3, "generics": {"types": [slot_ty.clone()]}}
     });
     let unit = serde_json::json!({"Tuple": []});
-    let place = |index: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": index}, "ty": ty});
-    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| serde_json::json!({"index": index, "name": name, "span": span, "ty": ty});
     let call = |fun: u64,
                 args: Vec<serde_json::Value>,
                 dest: serde_json::Value,
@@ -59073,12 +58444,6 @@ fn repeat_object_array_range_iter_after_goto_uses_start() {
                 "span": span,
                 "kind": mir_json::call(mir_json::fun(&fun, &generics), &args, &dest, &target, 6),
             },
-        })
-    };
-    let deref_of = |index: u64, ty: &serde_json::Value| {
-        serde_json::json!({
-            "kind": {"Projection": [place(index, ty), "Deref"]},
-            "ty": ty
         })
     };
     let payload_field = serde_json::json!({
@@ -59101,12 +58466,6 @@ fn repeat_object_array_range_iter_after_goto_uses_start() {
             "signature": mir_json::signature(&inputs, &output),
             "body": body,
         })
-    };
-    let usize_const = |digits: &str| {
-        serde_json::json!({"Use": [{"Const": [
-            {"Integer": {"Unsigned": ["Usize", digits]}},
-            usize_ty
-        ]}, "No"]})
     };
     let body = serde_json::json!({"Unstructured": {
         "span": span,
@@ -59261,7 +58620,6 @@ fn repeat_object_array_range_iter_after_goto_uses_start() {
 #[test]
 fn repeat_object_array_iter_mut_store_is_typed_array_write() {
     let span = fixture_span();
-    let generics = mir_json::no_generics();
     let obj = serde_json::json!({"Adt": {"id": 0, "generics": {"types": []}}});
     let objptr = serde_json::json!({"RawPtr": [obj, "Mut"]});
     let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
@@ -59286,27 +58644,6 @@ fn repeat_object_array_iter_mut_store_is_typed_array_write() {
         "Adt": {"id": 3, "generics": {"types": [slot_ty.clone()]}}
     });
     let unit = serde_json::json!({"Tuple": []});
-    let place = |index: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": index}, "ty": ty});
-    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| serde_json::json!({"index": index, "name": name, "span": span, "ty": ty});
-    let call = |fun: u64,
-                args: Vec<serde_json::Value>,
-                dest: serde_json::Value,
-                target: u64,
-                statements: Vec<serde_json::Value>| {
-        serde_json::json!({
-            "statements": statements,
-            "terminator": {
-                "span": span,
-                "kind": mir_json::call(mir_json::fun(&fun, &generics), &args, &dest, &target, 5),
-            },
-        })
-    };
-    let deref_of = |index: u64, ty: &serde_json::Value| {
-        serde_json::json!({
-            "kind": {"Projection": [place(index, ty), "Deref"]},
-            "ty": ty
-        })
-    };
     let payload_field = serde_json::json!({
         "kind": {"Projection": [place(12, &opt_ty), {"Field": [1, 0]}]},
         "ty": slot_ty
@@ -59498,8 +58835,6 @@ fn repeat_object_array_view_index_addresses_start_plus_i() {
         "Adt": {"id": 4, "generics": range_generics.clone()}
     });
     let unit = serde_json::json!({"Tuple": []});
-    let place = |index: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": index}, "ty": ty});
-    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| serde_json::json!({"index": index, "name": name, "span": span, "ty": ty});
     let call = |fun: u64,
                 args: Vec<serde_json::Value>,
                 dest: serde_json::Value,
@@ -59536,12 +58871,6 @@ fn repeat_object_array_view_index_addresses_start_plus_i() {
             "signature": mir_json::signature(&inputs, &output),
             "body": body,
         })
-    };
-    let usize_const = |digits: &str| {
-        serde_json::json!({"Use": [{"Const": [
-            {"Integer": {"Unsigned": ["Usize", digits]}},
-            usize_ty
-        ]}, "No"]})
     };
     let body = serde_json::json!({"Unstructured": {
         "span": span,
@@ -60132,8 +59461,6 @@ fn repeat_object_array_enumerate_keeps_counter_and_backing_index() {
         "Adt": {"id": 3, "generics": {"types": [tuple_ty.clone()]}}
     });
     let unit = serde_json::json!({"Tuple": []});
-    let place = |index: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": index}, "ty": ty});
-    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| serde_json::json!({"index": index, "name": name, "span": span, "ty": ty});
     let call = |fun: u64,
                 args: Vec<serde_json::Value>,
                 dest: serde_json::Value,
@@ -60145,12 +59472,6 @@ fn repeat_object_array_enumerate_keeps_counter_and_backing_index() {
                 "span": span,
                 "kind": mir_json::call(mir_json::fun(&fun, &generics), &args, &dest, &target, 7),
             },
-        })
-    };
-    let deref_of = |index: u64, ty: &serde_json::Value| {
-        serde_json::json!({
-            "kind": {"Projection": [place(index, ty), "Deref"]},
-            "ty": ty
         })
     };
     let tuple_field = serde_json::json!({
@@ -60177,12 +59498,6 @@ fn repeat_object_array_enumerate_keeps_counter_and_backing_index() {
             "signature": mir_json::signature(&inputs, &output),
             "body": body,
         })
-    };
-    let usize_const = |digits: &str| {
-        serde_json::json!({"Use": [{"Const": [
-            {"Integer": {"Unsigned": ["Usize", digits]}},
-            usize_ty
-        ]}, "No"]})
     };
     let body = serde_json::json!({"Unstructured": {
         "span": span,
@@ -60452,7 +59767,6 @@ fn repeat_object_array_enumerate_keeps_counter_and_backing_index() {
 #[test]
 fn repeat_object_array_view_first_get_last_are_typed_array_reads() {
     let span = fixture_span();
-    let generics = mir_json::no_generics();
     let obj = serde_json::json!({"Adt": {"id": 0, "generics": {"types": []}}});
     let objptr = serde_json::json!({"RawPtr": [obj, "Mut"]});
     let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
@@ -60479,21 +59793,6 @@ fn repeat_object_array_view_first_get_last_are_typed_array_reads() {
         "Adt": {"id": 3, "generics": {"types": [shared_slot.clone()]}}
     });
     let unit = serde_json::json!({"Tuple": []});
-    let place = |index: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": index}, "ty": ty});
-    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| serde_json::json!({"index": index, "name": name, "span": span, "ty": ty});
-    let call = |fun: u64,
-                args: Vec<serde_json::Value>,
-                dest: serde_json::Value,
-                target: u64,
-                statements: Vec<serde_json::Value>| {
-        serde_json::json!({
-            "statements": statements,
-            "terminator": {
-                "span": span,
-                "kind": mir_json::call(mir_json::fun(&fun, &generics), &args, &dest, &target, 5),
-            },
-        })
-    };
     let meta = |path: &[&str]| fixture_item_meta(ident_path(path));
     let fun = |id: u64,
                path: &[&str],
@@ -60506,12 +59805,6 @@ fn repeat_object_array_view_first_get_last_are_typed_array_reads() {
             "signature": mir_json::signature(&inputs, &output),
             "body": body,
         })
-    };
-    let usize_const = |digits: &str| {
-        serde_json::json!({"Use": [{"Const": [
-            {"Integer": {"Unsigned": ["Usize", digits]}},
-            usize_ty
-        ]}, "No"]})
     };
     let deref_sub = serde_json::json!({
         "kind": {"Projection": [place(7, &slice_ty), "Deref"]},
@@ -60706,8 +59999,6 @@ fn repeat_object_array_view_get_mut_is_interior() {
         "Adt": {"id": 3, "generics": {"types": [slot_ty.clone()]}}
     });
     let unit = serde_json::json!({"Tuple": []});
-    let place = |index: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": index}, "ty": ty});
-    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| serde_json::json!({"index": index, "name": name, "span": span, "ty": ty});
     let call = |fun: u64,
                 args: Vec<serde_json::Value>,
                 dest: serde_json::Value,
@@ -60741,12 +60032,6 @@ fn repeat_object_array_view_get_mut_is_interior() {
             "signature": mir_json::signature(&inputs, &output),
             "body": body,
         })
-    };
-    let usize_const = |digits: &str| {
-        serde_json::json!({"Use": [{"Const": [
-            {"Integer": {"Unsigned": ["Usize", digits]}},
-            usize_ty
-        ]}, "No"]})
     };
     let body = serde_json::json!({"Unstructured": {
         "span": span,
@@ -60967,8 +60252,6 @@ fn object_vec_whole_list_fixture(
     let slice_ty = serde_json::json!({
         "Ref": ["'_", {"Slice": [objptr.clone(), null]}, slice_kind]
     });
-    let place = |index: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": index}, "ty": ty});
-    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| serde_json::json!({"index": index, "name": name, "span": span, "ty": ty});
     let mut locals = vec![
         local(0, Some("ret"), &slice_ty),
         local(1, Some("vec"), &vec_ref),
@@ -61257,8 +60540,6 @@ fn one_word_vec_deref_leaves(item: serde_json::Value, callee_path: &[&str]) -> V
     let slice_ty = serde_json::json!({
         "Ref": ["'_", {"Slice": [item, null]}, "Shared"]
     });
-    let place = |index: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": index}, "ty": ty});
-    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| serde_json::json!({"index": index, "name": name, "span": span, "ty": ty});
     let meta = |path: &[&str]| fixture_item_meta(ident_path(path));
     let body = serde_json::json!({"Unstructured": {
         "span": span,
@@ -61363,8 +60644,6 @@ fn object_vec_deref_mut_retargets_shadow_stack_copy_into_vec() {
     });
     let usize_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "Usize"}}});
     let unit = serde_json::json!({"Tuple": []});
-    let place = |index: u64, ty: &serde_json::Value| serde_json::json!({"kind": {"Local": index}, "ty": ty});
-    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| serde_json::json!({"index": index, "name": name, "span": span, "ty": ty});
     let meta = |path: &[&str]| fixture_item_meta(ident_path(path));
     let fun = |id: u64,
                path: &[&str],
@@ -67962,32 +67241,8 @@ fn with_mut_fixture_lowering(f: impl FnOnce(&mut super::Lowering<'_>)) {
         "locals": {"arg_count": 0, "locals": []}, "body": [], "span": span
     }))
     .unwrap();
-    let dont_look_inside = std::collections::HashSet::new();
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
-    let tombstoned = std::collections::HashSet::new();
-    let gc_struct_ids_llbc = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
-    let raw_alloc = std::collections::HashSet::<String>::new();
-    let root_state = super::RootStackState::new(&llbc);
-    let root_stack = super::RootStackAnalyzer::new(&llbc, &root_state);
-    let mut lowering = super::Lowering::new(
-        &llbc,
-        "fixture".into(),
-        &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        None,
-        &dont_look_inside,
-        super::empty_hint_set(),
-        &tombstoned,
-        &gc_struct_ids_llbc,
-        super::no_immutable_fields(),
-        &raw_alloc,
-        &accum,
-        &root_stack,
-        false,
-        false,
-    )
-    .unwrap();
+    let inputs = LoweringInputs::new(&llbc);
+    let mut lowering = inputs.lowering(&llbc, &body, "fixture");
     f(&mut lowering);
 }
 
@@ -73753,18 +73008,6 @@ fn opaque_bitflags_empty_global_read_stays_residual() {
 #[test]
 fn declared_gckind_follows_gctype_impl_and_field0_parent() {
     use crate::translator::rtyper::lltypesystem::lltype::GcKind;
-    let span = serde_json::json!({"data": {
-        "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
-    }});
-    let meta = |segs: &[&str]| {
-        mir_json::item_meta(
-            span.clone(),
-            segs.iter()
-                .map(|s| serde_json::json!({"Ident": [s, 0]}))
-                .collect::<Vec<_>>(),
-            true,
-        )
-    };
     let adt = |id: u64| {
         serde_json::json!({
             "Value": [id, {"Adt": {"id": id, "generics": mir_json::no_generics()}}],
@@ -73826,18 +73069,6 @@ fn declared_gckind_follows_gctype_impl_and_field0_parent() {
 /// container, so the field-0 harvest must not pull it into `gc_struct_ids`.
 #[test]
 fn harvest_gc_struct_ids_does_not_contain_transparent_scalar_field0() {
-    let span = serde_json::json!({"data": {
-        "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
-    }});
-    let meta = |segs: &[&str]| {
-        mir_json::item_meta(
-            span.clone(),
-            segs.iter()
-                .map(|s| serde_json::json!({"Ident": [s, 0]}))
-                .collect::<Vec<_>>(),
-            true,
-        )
-    };
     let adt = |id: u64| {
         serde_json::json!({
             "Value": [id, {"Adt": {"id": id, "generics": mir_json::no_generics()}}],
@@ -73921,18 +73152,6 @@ fn harvest_gc_struct_ids_does_not_contain_transparent_scalar_field0() {
 #[test]
 fn declared_gc_layout_gckind_follows_gctype_or_template() {
     use crate::translator::rtyper::lltypesystem::lltype::GcKind;
-    let span = serde_json::json!({"data": {
-        "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
-    }});
-    let meta = |segs: &[&str]| {
-        mir_json::item_meta(
-            span.clone(),
-            segs.iter()
-                .map(|s| serde_json::json!({"Ident": [s, 0]}))
-                .collect::<Vec<_>>(),
-            true,
-        )
-    };
     let adt = |id: u64| serde_json::json!({"Adt": {"id": id, "generics": mir_json::no_generics()}});
     let g_decl = serde_json::json!({
         "def_id": 0,
@@ -107877,15 +107096,6 @@ fn dyn_trait_field_copy_passes_both_words_to_a_direct_call() {
         "beg": {"line": 1, "col": 0},
         "end": {"line": 1, "col": 10}
     }});
-    let meta = |path: &[&str]| {
-        mir_json::item_meta(
-            &span,
-            path.iter()
-                .map(|s| serde_json::json!({"Ident": [s, 0]}))
-                .collect::<Vec<_>>(),
-            true,
-        )
-    };
     let empty_generics = mir_json::no_generics();
     let holder_adt = serde_json::json!({
         "Adt": {"id": 0, "builtin": null, "generics": empty_generics}
@@ -107918,7 +107128,6 @@ fn dyn_trait_field_copy_passes_both_words_to_a_direct_call() {
         "Adt": {"id": 1, "builtin": null, "generics": empty_generics}
     });
     let place = |kind: serde_json::Value, ty: &serde_json::Value| serde_json::json!({"kind": kind, "ty": ty});
-    let named_local = |i: u64, name: Option<&str>, ty: &serde_json::Value| serde_json::json!({"index": i, "name": name, "span": span, "ty": ty});
     let slot_place = place(
         serde_json::json!({"Projection": [
             place(serde_json::json!({"Projection": [
@@ -108137,15 +107346,6 @@ fn dyn_strategy_ref_imp_copy_reads_both_fat_words() {
         "beg": {"line": 1, "col": 0},
         "end": {"line": 1, "col": 10}
     }});
-    let meta = |path: &[&str]| {
-        mir_json::item_meta(
-            &span,
-            path.iter()
-                .map(|s| serde_json::json!({"Ident": [s, 0]}))
-                .collect::<Vec<_>>(),
-            true,
-        )
-    };
     let empty_generics = mir_json::no_generics();
     let holder_adt = serde_json::json!({
         "Adt": {"id": 0, "builtin": null, "generics": empty_generics}
@@ -108179,7 +107379,6 @@ fn dyn_strategy_ref_imp_copy_reads_both_fat_words() {
         "Adt": {"id": 1, "builtin": null, "generics": empty_generics}
     });
     let place = |kind: serde_json::Value, ty: &serde_json::Value| serde_json::json!({"kind": kind, "ty": ty});
-    let named_local = |i: u64, name: Option<&str>, ty: &serde_json::Value| serde_json::json!({"index": i, "name": name, "span": span, "ty": ty});
     let imp_place = place(
         serde_json::json!({"Projection": [
             place(serde_json::json!({"Projection": [

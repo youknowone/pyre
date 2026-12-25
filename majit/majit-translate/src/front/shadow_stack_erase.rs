@@ -10052,6 +10052,10 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::atomic::Ordering;
 
+    fn copy(i: u64) -> serde_json::Value {
+        json!({"Read": place(i)})
+    }
+
     #[test]
     fn origportal_alias_is_a_registered_rewritten_portal() {
         let llbc = fixture_llbc();
@@ -10915,7 +10919,6 @@ mod tests {
     /// `zip_two_tuple_next` / `tuple_iter_descr_next`: pin, then name the
     /// slot as `shadow_stack_len() - 1`, then get it.
     fn len_minus_one_body(sub_op: Value) -> Unstructured {
-        let copy = |i| json!({"Read": place(i)});
         body_of(
             6,
             vec![
@@ -10938,7 +10941,6 @@ mod tests {
     #[test]
     fn analyze_accepts_frame_anchor_push_live_release() {
         let llbc = stack_ops_llbc();
-        let copy = |i| json!({"Read": place(i)});
         let body = body_of(
             5,
             vec![
@@ -11144,7 +11146,6 @@ mod tests {
     #[test]
     fn anchor_close_inside_root_scope_keeps_scope_open() {
         let llbc = stack_ops_llbc();
-        let copy = |i| json!({"Read": place(i)});
         let body = body_of_args(
             1,
             8,
@@ -11186,7 +11187,6 @@ mod tests {
     #[test]
     fn analyze_accepts_return_with_slots_when_unwind_resume_is_not_last() {
         let llbc = stack_ops_llbc();
-        let copy = |i| json!({"Read": place(i)});
         let body = body_of(
             3,
             vec![
@@ -11209,7 +11209,6 @@ mod tests {
     #[test]
     fn analyze_refuses_return_with_published_slots_without_open_bracket() {
         let llbc = stack_ops_llbc();
-        let copy = |i| json!({"Read": place(i)});
         let body = body_of(
             2,
             vec![
@@ -11233,7 +11232,6 @@ mod tests {
     #[test]
     fn analyze_refuses_returning_the_len_minus_one_slot_index() {
         let llbc = stack_ops_llbc();
-        let copy = |i| json!({"Read": place(i)});
         let body = body_of(
             5,
             vec![
@@ -11264,7 +11262,6 @@ mod tests {
     #[test]
     fn harvest_treats_return_inside_own_bracket_as_depth_neutral() {
         let llbc = stack_ops_llbc();
-        let copy = |i| json!({"Read": place(i)});
         let helper = body_of(
             4,
             vec![
@@ -11385,7 +11382,6 @@ mod tests {
     #[test]
     fn harvest_nested_brackets_return_at_outer_entry_depth() {
         let llbc = stack_ops_llbc();
-        let copy = |i| json!({"Read": place(i)});
         let body = body_of(
             5,
             vec![
@@ -11421,7 +11417,6 @@ mod tests {
     #[test]
     fn harvest_return_after_bracketless_pin_on_other_arm_leaves_above() {
         let llbc = stack_ops_llbc();
-        let copy = |i| json!({"Read": place(i)});
         let body = body_of(
             4,
             vec![
@@ -11455,7 +11450,6 @@ mod tests {
     #[test]
     fn harvest_mem_drop_closes_guard_before_return() {
         let llbc = stack_ops_llbc_with_callee();
-        let copy = |i| json!({"Read": place(i)});
         let body = body_of(
             5,
             vec![
@@ -11479,7 +11473,6 @@ mod tests {
     #[test]
     fn harvest_guard_moved_to_return_place_does_not_rewind() {
         let llbc = stack_ops_llbc();
-        let copy = |i| json!({"Read": place(i)});
         let body = body_of(
             3,
             vec![
@@ -11543,7 +11536,6 @@ mod tests {
     #[test]
     fn analyze_refuses_returning_an_open_frame_anchor() {
         let llbc = stack_ops_llbc();
-        let copy = |i| json!({"Read": place(i)});
         let body = body_of(
             2,
             vec![
@@ -11573,7 +11565,6 @@ mod tests {
     #[test]
     fn analyze_accepts_len_minus_one_subchecked_after_pin() {
         let llbc = stack_ops_llbc();
-        let copy = |i| json!({"Read": place(i)});
         let field0 = json!({
             "kind": {"Projection": [place(4), {"Field": [null, 0]}]},
             "ty": ty()
@@ -11767,7 +11758,6 @@ mod tests {
 
     #[test]
     fn sensitive_call_outside_bracket_does_not_refuse_erase() {
-        let copy = |i| json!({"Read": place(i)});
         let llbc = stack_ops_llbc_with_callee_funs(vec![opaque_fun(
             13,
             &["other", "subject"],
@@ -11943,7 +11933,6 @@ mod tests {
     #[test]
     fn pin_style_body_returns_own_index_at_entry_depth() {
         let llbc = stack_ops_llbc();
-        let copy = |i| json!({"Read": place(i)});
         // Len into the return place, then Pin: every Return yields Known(0).
         let pin_style = body_of(
             3,
@@ -12018,7 +12007,6 @@ mod tests {
     }
 
     fn pin_helper_caller_body() -> Unstructured {
-        let copy = |i| json!({"Read": place(i)});
         body_of(
             4,
             vec![
@@ -12283,7 +12271,6 @@ mod tests {
     #[test]
     fn option_wrap_of_own_index_stays_own() {
         let llbc = stack_ops_llbc();
-        let copy = |i| json!({"Read": place(i)});
         let some = json!({"Adt": [
             {"builtin": null, "generics": {
                 "const_generics": [], "regions": [], "trait_refs": [], "types": [ty()]
@@ -12323,7 +12310,6 @@ mod tests {
     #[test]
     fn inlined_guard_base_field_is_own_index() {
         let llbc = stack_ops_llbc();
-        let copy = |i| json!({"Read": place(i)});
         let field0 = json!({
             "kind": {"Projection": [place(1), {"Field": [null, 0]}]},
             "ty": ty()
@@ -12362,7 +12348,6 @@ mod tests {
 
     #[test]
     fn look_through_get_of_later_param_is_not_arg0() {
-        let copy = |i| json!({"Read": place(i)});
         let wrapper_body = json!({
             "span": span(),
             "locals": {
@@ -12497,7 +12482,6 @@ mod tests {
     /// leaf (`inline.py` `BaseInliner.copy_block`). Look-through refuses.
     #[test]
     fn look_through_refuses_wrapper_with_binop() {
-        let copy = |i| json!({"Read": place(i)});
         let wrapper_body = json!({
             "span": span(),
             "locals": {
@@ -12650,7 +12634,6 @@ mod tests {
     #[test]
     fn struct_return_with_index_field_is_returns_index() {
         let llbc = stack_ops_llbc();
-        let copy = |i| json!({"Read": place(i)});
         let adt = json!({
             "Adt": [{"builtin": null, "generics": mir_json::no_generics(), "id": 1}, 0, null],
         });
@@ -13605,7 +13588,6 @@ mod tests {
         );
 
         let n_locals: u64 = 7;
-        let copy = |i| json!({"Read": place(i)});
         let correlated = body_of(
             n_locals,
             vec![
@@ -15227,7 +15209,6 @@ mod tests {
     }
 
     fn returned_owned_scope_body() -> Unstructured {
-        let copy = |i| json!({"Read": place(i)});
         body_of(
             5,
             vec![
@@ -16052,7 +16033,6 @@ mod tests {
     /// `slot_from_cached` plus a merge copy plus `slot_top_ref` of only
     /// the handle: no proven saved root at depth 0.
     fn cached_slot_reload_body() -> Value {
-        let copy = |i| json!({"Read": place(i)});
         two_arg_body(
             vec![
                 bb(call_fun(1, vec![copy(1)], 3, 1)),
@@ -16131,7 +16111,6 @@ mod tests {
     /// returned root (`inline.py` `BaseInliner.rewire_returnblock`).
     #[test]
     fn look_through_refuses_reload_wrapper_that_does_not_return_the_root() {
-        let copy = |i| json!({"Read": place(i)});
         let wrapper_body = two_arg_body(
             vec![
                 bb(call_fun(1, vec![copy(1)], 3, 1)),
@@ -16174,7 +16153,6 @@ mod tests {
     /// A handle passed to such a call is reported with the call path.
     #[test]
     fn erase_refuses_unclassified_handle_escape_with_call_path() {
-        let copy = |i| json!({"Read": place(i)});
         let body_json = two_arg_body(
             vec![
                 bb(call_fun(1, vec![copy(2)], 3, 1)),
@@ -16210,7 +16188,6 @@ mod tests {
     /// naming the wrapper.
     #[test]
     fn erase_looks_through_wrapper_that_reloads_the_held_frame() {
-        let copy = |i| json!({"Read": place(i)});
         let wrapper_body = two_arg_body(
             vec![bb(call_fun(2, vec![copy(1)], 0, 1)), bb(json!("Return"))],
             3,
@@ -16256,7 +16233,6 @@ mod tests {
     /// callee in the same body does not refuse the erase.
     #[test]
     fn erase_cached_slot_with_stack_sensitive_callee() {
-        let copy = |i| json!({"Read": place(i)});
         let body_json = two_arg_body(
             vec![
                 bb(call_fun(1, vec![copy(2)], 3, 1)),
@@ -16307,7 +16283,6 @@ mod tests {
     /// callee is not an escape of the handle.
     #[test]
     fn erase_reloaded_frame_may_flow_to_an_unclassified_callee() {
-        let copy = |i| json!({"Read": place(i)});
         let body_json = two_arg_body(
             vec![
                 bb(call_fun(1, vec![copy(2)], 3, 1)),
@@ -16355,7 +16330,6 @@ mod tests {
     /// the same way: the dest answers the held frame.
     #[test]
     fn erase_looks_through_a_reload_of_the_held_frame() {
-        let copy = |i| json!({"Read": place(i)});
         let wrapper_body = json!({
             "span": span(),
             "locals": {
@@ -16401,7 +16375,6 @@ mod tests {
     /// reloaded frame, not the handle. Look through it the same way.
     #[test]
     fn erase_looks_through_a_reload_of_the_reloaded_frame() {
-        let copy = |i| json!({"Read": place(i)});
         let wrapper_body = json!({
             "span": span(),
             "locals": {
@@ -16469,7 +16442,6 @@ mod tests {
     /// the wrapper Call stays (`ExtEnterLeaveMarker` methods).
     #[test]
     fn erase_does_not_look_through_reload_beside_unmodeled() {
-        let copy = |i| json!({"Read": place(i)});
         let wrapper_body = json!({
             "span": span(),
             "locals": {
@@ -16558,7 +16530,6 @@ mod tests {
     /// rewinds. `push_roots` / `pop_roots` never appear in jitcode.
     #[test]
     fn erase_push_index_get_close_erases_bracket() {
-        let copy = |i| json!({"Read": place(i)});
         let body_json = two_arg_body(
             vec![
                 bb(call_fun(1, vec![copy(1)], 3, 1)),
@@ -16601,7 +16572,6 @@ mod tests {
     /// bracket for this pass.
     #[test]
     fn erase_frame_anchor_push_get_close_erases_bracket() {
-        let copy = |i| json!({"Read": place(i)});
         let body_json = two_arg_body(
             vec![
                 bb(call_fun(1, vec![copy(1)], 3, 1)),
@@ -16644,7 +16614,6 @@ mod tests {
     /// The caller is rewritten without naming the wrapper.
     #[test]
     fn erase_looks_through_wrapper_that_pushes_a_slot() {
-        let copy = |i| json!({"Read": place(i)});
         let wrapper_body = json!({
             "span": span(),
             "locals": {
@@ -16704,7 +16673,6 @@ mod tests {
     /// the argument. A wrapper around it is the same leaf.
     #[test]
     fn erase_identity_copies_the_argument() {
-        let copy = |i| json!({"Read": place(i)});
         let wrapper_body = json!({
             "span": span(),
             "locals": {
@@ -16776,7 +16744,6 @@ mod tests {
     /// The two families do not share a slot-index model.
     #[test]
     fn erase_identity_when_a_sibling_bracket_is_unmodeled() {
-        let copy = |i| json!({"Read": place(i)});
         let wrapper_body = json!({
             "span": span(),
             "locals": {
@@ -16849,7 +16816,6 @@ mod tests {
     /// proven saved slot (`shadowcolor.py` `postprocess_double_check`).
     #[test]
     fn erase_refuses_independent_reload_top() {
-        let copy = |i| json!({"Read": place(i)});
         let body_json = json!({
             "span": span(),
             "locals": {
@@ -16889,7 +16855,6 @@ mod tests {
     /// free-fn leaf. A body that only calls it keeps the call.
     #[test]
     fn erase_does_not_classify_slot_handle_method_push() {
-        let copy = |i| json!({"Read": place(i)});
         let body_json = two_arg_body(
             vec![
                 bb(call_fun(1, vec![copy(1), copy(2)], 3, 1)),

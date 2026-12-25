@@ -8085,14 +8085,8 @@ mod pbc_repr_tests {
     use crate::annotator::description::{DescEntry, FunctionDesc};
     use crate::flowspace::argument::Signature;
     use crate::flowspace::model::{ConstValue, Constant, Hlvalue};
+    use crate::test_support::rtyping::{initialized_rtyper, typed_var};
     use std::cell::RefCell as StdRefCell;
-
-    fn make_rtyper() -> (Rc<RPythonAnnotator>, Rc<RPythonTyper>) {
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper.initialize_exceptiondata().unwrap();
-        (ann, rtyper)
-    }
 
     fn function_entry(bk: &Rc<Bookkeeper>, name: &str) -> DescEntry {
         DescEntry::function(Rc::new(StdRefCell::new(FunctionDesc::new(
@@ -8107,7 +8101,7 @@ mod pbc_repr_tests {
 
     #[test]
     fn function_repr_has_void_lowleveltype_and_pbc_tag() {
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let f = function_entry(&ann.bookkeeper, "f");
         let s_pbc = SomePBC::new(vec![f], false);
         let r = FunctionRepr::new(&rtyper, s_pbc).unwrap();
@@ -8118,7 +8112,7 @@ mod pbc_repr_tests {
 
     #[test]
     fn somepbc_rtyper_makerepr_single_function_desc_without_none_returns_function_repr() {
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let f = function_entry(&ann.bookkeeper, "f");
         let s_pbc = SomePBC::new(vec![f], false);
         let r = somepbc_rtyper_makerepr(&s_pbc, &rtyper).unwrap();
@@ -8131,7 +8125,7 @@ mod pbc_repr_tests {
         // the SingleFrozenPBCRepr fast-path → getFrozenPBCRepr multi-desc
         // branch → the `access is None` no-attrs arm builds a zero-field
         // MultipleFrozenPBCRepr (rpbc.py + 758).
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let f = function_entry(&ann.bookkeeper, "f");
         let s_pbc = SomePBC::new(vec![f], true);
         let r = somepbc_rtyper_makerepr(&s_pbc, &rtyper).unwrap();
@@ -8143,7 +8137,7 @@ mod pbc_repr_tests {
         // Multi-FunctionDesc PBC without an attached callfamily → upstream
         // rpbc.py routes to getFrozenPBCRepr, whose no-attrs
         // (`access is None`) arm yields a zero-field MultipleFrozenPBCRepr.
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let f = function_entry(&ann.bookkeeper, "f");
         let g = function_entry(&ann.bookkeeper, "g");
         let s_pbc = SomePBC::new(vec![f, g], false);
@@ -8161,7 +8155,7 @@ mod pbc_repr_tests {
         use crate::annotator::description::GraphCacheKey;
         use crate::annotator::model::{SomeInteger, SomeValue};
 
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let sig = Signature::new(vec!["x".to_string()], None, None);
         let fd_f = Rc::new(StdRefCell::new(FunctionDesc::new(
             ann.bookkeeper.clone(),
@@ -8249,7 +8243,7 @@ mod pbc_repr_tests {
         use crate::annotator::description::{CallTableRow, DescKey, GraphCacheKey};
         use crate::annotator::model::{SomeInteger, SomeValue};
 
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let sig = Signature::new(vec!["x".to_string()], None, None);
         let fd_f = Rc::new(StdRefCell::new(FunctionDesc::new(
             ann.bookkeeper.clone(),
@@ -8431,7 +8425,7 @@ mod pbc_repr_tests {
         // `getfield(v, c_rowname) -> row.fntype` (rpbc.rs
         // get_specfunc_row). Validates the multi-row dispatch path's
         // emitted op shape end-to-end.
-        use crate::flowspace::model::{ConstValue, Hlvalue, Variable};
+        use crate::flowspace::model::{ConstValue, Hlvalue};
         use crate::translator::rtyper::rtyper::LowLevelOpList;
         use std::cell::RefCell as StdRef;
 
@@ -8459,8 +8453,7 @@ mod pbc_repr_tests {
         // Build a Variable carrying the repr's multi-row lowleveltype
         // (Ptr(Struct('specfunc', ...))) — upstream `assert
         // v.concretetype == self.lowleveltype` (rpbc.py:301).
-        let v_var = Variable::new();
-        v_var.set_concretetype(Some(r.lowleveltype().clone()));
+        let v_var = typed_var(r.lowleveltype().clone());
         let v = Hlvalue::Variable(v_var);
 
         let llops = Rc::new(StdRef::new(LowLevelOpList::new(rtyper, None)));
@@ -8511,7 +8504,7 @@ mod pbc_repr_tests {
     #[test]
     fn function_repr_convert_desc_returns_void_none_constant() {
         use crate::flowspace::model::ConstValue;
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let f = function_entry(&ann.bookkeeper, "f");
         let s_pbc = SomePBC::new(vec![f.clone()], false);
         let r = FunctionRepr::new(&rtyper, s_pbc).unwrap();
@@ -8526,7 +8519,7 @@ mod pbc_repr_tests {
     #[test]
     fn function_repr_convert_const_returns_void_none_constant() {
         use crate::flowspace::model::ConstValue;
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let f = function_entry(&ann.bookkeeper, "f");
         let s_pbc = SomePBC::new(vec![f], false);
         let r = FunctionRepr::new(&rtyper, s_pbc).unwrap();
@@ -8573,7 +8566,7 @@ mod pbc_repr_tests {
         // builds the repr; lowleveltype = r_im_self.lowleveltype.
         // Single-MethodOfFrozenDesc PBC routes r_im_self through
         // SingleFrozenPBCRepr (Void-typed).
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let Some(fd) = function_entry(&ann.bookkeeper, "f").as_function() else {
             unreachable!()
         };
@@ -8631,7 +8624,7 @@ mod pbc_repr_tests {
         // The success path returns the Constant produced by the
         // bound-frozendesc's repr (single-frozen → Void None sentinel).
         use crate::flowspace::model::ConstValue;
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let Some(fd) = function_entry(&ann.bookkeeper, "f").as_function() else {
             unreachable!()
         };
@@ -8652,7 +8645,7 @@ mod pbc_repr_tests {
         // pyre's `bookkeeper.getdesc` only accepts `HostObject`s, so the
         // ported `convert_const` rejects non-`HostObject` ConstValues
         // before invoking `getdesc`.
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let Some(fd) = function_entry(&ann.bookkeeper, "f").as_function() else {
             unreachable!()
         };
@@ -8673,7 +8666,7 @@ mod pbc_repr_tests {
         // rpbc.py:879-880 — "not a method bound on %r". Build the
         // repr around `f`, then call convert_desc with a MethodOf-
         // FrozenDesc whose funcdesc is `g`.
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let Some(fd_f) = function_entry(&ann.bookkeeper, "f").as_function() else {
             unreachable!()
         };
@@ -8696,7 +8689,7 @@ mod pbc_repr_tests {
         // rpbc.py:57-58 — `elif issubclass(kind, MethodOfFrozenDesc):
         //                  getRepr = MethodOfFrozenPBCRepr`.
         use crate::annotator::model::SomeValue;
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let Some(fd) = function_entry(&ann.bookkeeper, "f").as_function() else {
             unreachable!()
         };
@@ -8752,7 +8745,7 @@ mod pbc_repr_tests {
         // rpbc.py __init__ — single MethodDesc PBC builds a repr whose
         // methodname matches, classdef is the owner, and lowleveltype
         // tracks `r_im_self.lowleveltype`.
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let Some(fd) = function_entry(&ann.bookkeeper, "f").as_function() else {
             unreachable!()
         };
@@ -8777,7 +8770,7 @@ mod pbc_repr_tests {
         // rpbc.py:1138-1142 — two MethodDescs with different `name`s
         // raise "cannot find a unique name under which the methods can
         // be found". Pyre surfaces it as a structured TyperError.
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let Some(fd_a) = function_entry(&ann.bookkeeper, "fa").as_function() else {
             unreachable!()
         };
@@ -8804,7 +8797,7 @@ mod pbc_repr_tests {
         //                       nullptr(self.lowleveltype.TO)`.
         // The MethodsPBCRepr's lowleveltype tracks `r_im_self.lowleveltype`,
         // so the produced LLPtr's concretetype matches the target Ptr.
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let Some(fd) = function_entry(&ann.bookkeeper, "f").as_function() else {
             unreachable!()
         };
@@ -8837,7 +8830,7 @@ mod pbc_repr_tests {
     fn methods_pbc_repr_convert_const_rejects_non_bound_method() {
         // rpbc.py:1162 — `if getattr(method, 'im_func', None) is None:
         //                   raise TyperError("not a bound method: %r" % method)`.
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let Some(fd) = function_entry(&ann.bookkeeper, "f").as_function() else {
             unreachable!()
         };
@@ -8864,7 +8857,7 @@ mod pbc_repr_tests {
         // rpbc.py:53-54 — `elif issubclass(kind, MethodDesc):
         //                  getRepr = MethodsPBCRepr`.
         use crate::annotator::model::SomeValue;
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let Some(fd) = function_entry(&ann.bookkeeper, "f").as_function() else {
             unreachable!()
         };
@@ -8878,7 +8871,6 @@ mod pbc_repr_tests {
 
     #[test]
     fn record_bound_method_call_passes_receiver_without_class_word() {
-        use crate::flowspace::model::Variable;
         use crate::front::mir::tests::interior_i64;
         use crate::translator::rtyper::rclass::tests::record_repr_fixture;
         use crate::translator::rtyper::rtyper::LowLevelOpList;
@@ -8901,8 +8893,7 @@ mod pbc_repr_tests {
             .s_value = SomeValue::PBC(SomePBC::new(vec![method.clone()], false));
         let methods = MethodsPBCRepr::new(&rtyper, SomePBC::new(vec![method], false)).unwrap();
         assert_eq!(methods.r_im_self.repr_class_id(), ReprClassId::RecordRepr);
-        let receiver = Variable::new();
-        receiver.set_concretetype(Some(record.lowleveltype().clone()));
+        let receiver = typed_var(record.lowleveltype().clone());
         let mut llops = LowLevelOpList::new(rtyper, None);
         let passed = methods
             .get_method_from_instance(
@@ -8923,7 +8914,7 @@ mod pbc_repr_tests {
     #[test]
     fn single_frozen_pbc_repr_convert_desc_identity_check_and_void_sentinel() {
         use crate::flowspace::model::ConstValue;
-        let (ann, _rtyper) = make_rtyper();
+        let (ann, _rtyper) = initialized_rtyper();
         let f = frozen_entry(&ann.bookkeeper, "frozen0");
         let r = SingleFrozenPBCRepr::new(f.clone());
 
@@ -8941,7 +8932,7 @@ mod pbc_repr_tests {
     #[test]
     fn single_frozen_pbc_repr_convert_const_returns_void_none() {
         use crate::flowspace::model::ConstValue;
-        let (ann, _rtyper) = make_rtyper();
+        let (ann, _rtyper) = initialized_rtyper();
         let f = frozen_entry(&ann.bookkeeper, "frozen0");
         let r = SingleFrozenPBCRepr::new(f);
         let c = r.convert_const(&ConstValue::Int(7)).unwrap();
@@ -8951,7 +8942,7 @@ mod pbc_repr_tests {
 
     #[test]
     fn multiple_unrelated_frozen_pbc_repr_has_address_lowleveltype() {
-        let (_ann, rtyper) = make_rtyper();
+        let (_ann, rtyper) = initialized_rtyper();
         let r = MultipleUnrelatedFrozenPBCRepr::new(&rtyper);
         assert_eq!(r.lowleveltype(), &LowLevelType::Address);
         assert_eq!(r.class_name(), "MultipleUnrelatedFrozenPBCRepr");
@@ -8963,7 +8954,7 @@ mod pbc_repr_tests {
 
     #[test]
     fn multiple_unrelated_frozen_pbc_repr_null_instance_emits_null_address_constant() {
-        let (_ann, rtyper) = make_rtyper();
+        let (_ann, rtyper) = initialized_rtyper();
         let r = MultipleUnrelatedFrozenPBCRepr::new(&rtyper);
         let null = r.null_instance();
         assert_eq!(null.concretetype, Some(LowLevelType::Address));
@@ -8975,7 +8966,7 @@ mod pbc_repr_tests {
 
     #[test]
     fn multiple_unrelated_frozen_pbc_repr_convert_const_none_returns_null_instance() {
-        let (_ann, rtyper) = make_rtyper();
+        let (_ann, rtyper) = initialized_rtyper();
         let r = MultipleUnrelatedFrozenPBCRepr::new(&rtyper);
         let c = r.convert_const(&ConstValue::None).unwrap();
         assert_eq!(c.concretetype, Some(LowLevelType::Address));
@@ -8991,7 +8982,7 @@ mod pbc_repr_tests {
     /// `Bookkeeper.getdesc(pbc)` / `Bookkeeper::getdesc_for_const`.
     #[test]
     fn multiple_unrelated_frozen_pbc_repr_convert_const_non_prebuilt_rejected() {
-        let (_ann, rtyper) = make_rtyper();
+        let (_ann, rtyper) = initialized_rtyper();
         let r = MultipleUnrelatedFrozenPBCRepr::new(&rtyper);
         let err = r.convert_const(&ConstValue::Int(7)).unwrap_err();
         assert!(
@@ -9008,7 +8999,7 @@ mod pbc_repr_tests {
         use crate::translator::rtyper::rmodel::VoidRepr;
         use std::sync::Arc;
 
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let r = MultipleUnrelatedFrozenPBCRepr::new(&rtyper);
         let handle: Arc<dyn Repr> = Arc::new(VoidRepr::new());
         let value = ConstValue::Repr(ReprConst::new(Arc::clone(&handle)));
@@ -9035,7 +9026,7 @@ mod pbc_repr_tests {
     /// `Void`, so `convert_desc` falls back to `create_instance()`.
     #[test]
     fn multiple_unrelated_frozen_pbc_repr_convert_desc_routes_through_void_per_desc_repr() {
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let r = MultipleUnrelatedFrozenPBCRepr::new(&rtyper);
         let f = frozen_entry(&ann.bookkeeper, "frozen0");
         let c = r
@@ -9060,7 +9051,7 @@ mod pbc_repr_tests {
 
     #[test]
     fn getFrozenPBCRepr_single_desc_without_can_be_none_returns_single_frozen_repr() {
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let f = frozen_entry(&ann.bookkeeper, "frozen0");
         let s_pbc = SomePBC::new(vec![f], false);
         let r = getFrozenPBCRepr(&rtyper, &s_pbc).unwrap();
@@ -9074,7 +9065,7 @@ mod pbc_repr_tests {
         // to the `access is None` arm — a zero-field MultipleFrozenPBCRepr
         // (rpbc.py + 758). The None arm is a singleton cached at
         // `pbc_reprs[None]`.
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let f = frozen_entry(&ann.bookkeeper, "frozen0");
         let g = frozen_entry(&ann.bookkeeper, "frozen1");
         let s_pbc = SomePBC::new(vec![f, g], false);
@@ -9095,7 +9086,7 @@ mod pbc_repr_tests {
         // (rpbc.py) does not require a FrozenDesc, so converting a
         // FunctionDesc there must succeed: the fieldmap is empty, so nothing
         // is read off the desc and an empty `pbc` instance is materialised.
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let f = function_entry(&ann.bookkeeper, "func0");
         let g = function_entry(&ann.bookkeeper, "func1");
         let s_pbc = SomePBC::new(vec![f.clone(), g], false);
@@ -9119,7 +9110,7 @@ mod pbc_repr_tests {
     /// the body takes the `create_instance` arm.
     #[test]
     fn multiple_unrelated_frozen_pbc_repr_convert_desc_accepts_function_desc() {
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let r = MultipleUnrelatedFrozenPBCRepr::new(&rtyper);
         let f = function_entry(&ann.bookkeeper, "func0");
         let c = r
@@ -9147,7 +9138,7 @@ mod pbc_repr_tests {
         use crate::translator::rtyper::rtyper::{HighLevelOp, LowLevelOpList};
         use std::cell::RefCell as StdRef;
 
-        let (_ann, rtyper) = make_rtyper();
+        let (_ann, rtyper) = initialized_rtyper();
         let mu = MultipleUnrelatedFrozenPBCRepr::new(&rtyper);
         let spaceop = SpaceOperation::new(
             OpKind::GetAttr.opname(),
@@ -9173,12 +9164,12 @@ mod pbc_repr_tests {
 
     #[test]
     fn pair_mu_mu_rtype_is_emits_adr_eq_against_bool_result() {
-        use crate::flowspace::model::{Hlvalue, SpaceOperation, Variable};
+        use crate::flowspace::model::{Hlvalue, SpaceOperation};
         use crate::flowspace::operation::OpKind;
         use crate::translator::rtyper::rtyper::{HighLevelOp, LowLevelOpList};
         use std::cell::RefCell as StdRef;
 
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let _ = ann;
 
         // Single MU repr instance shared across both arg slots and the
@@ -9189,14 +9180,12 @@ mod pbc_repr_tests {
         // Address-typed Variables — inputargs reads args_v / args_r.
         use crate::flowspace::model::Constant;
         let make_address_var = || {
-            let v = Variable::new();
-            v.set_concretetype(Some(LowLevelType::Address));
+            let v = typed_var(LowLevelType::Address);
             v
         };
         let v1 = Hlvalue::Variable(make_address_var());
         let v2 = Hlvalue::Variable(make_address_var());
-        let result_var = Variable::new();
-        result_var.set_concretetype(Some(LowLevelType::Bool));
+        let result_var = typed_var(LowLevelType::Bool);
         let spaceop = SpaceOperation::new(
             OpKind::Is.opname(),
             vec![v1.clone(), v2.clone()],
@@ -9244,7 +9233,7 @@ mod pbc_repr_tests {
         // under `rtyper.pbc_reprs['unrelated']`. Two calls with
         // different SomePBCs (both landing in the unrelated branch)
         // must return the same Arc.
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
 
         let (f1, g1) = (
             frozen_entry(&ann.bookkeeper, "a"),
@@ -9282,7 +9271,7 @@ mod pbc_repr_tests {
         // so `queryattrfamily()` returns distinct Python-object
         // identities → upstream rpbc.py:619-625 routes to
         // MultipleUnrelatedFrozenPBCRepr.
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let f_entry = frozen_entry(&ann.bookkeeper, "frozen0");
         let g_entry = frozen_entry(&ann.bookkeeper, "frozen1");
         let DescEntry::Frozen(f_rc) = f_entry.clone() else {
@@ -9308,7 +9297,7 @@ mod pbc_repr_tests {
     /// reuse the cached entry.
     #[test]
     fn getFrozenPBCRepr_multi_desc_shared_family_returns_multiple_frozen_repr() {
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let f_entry = frozen_entry(&ann.bookkeeper, "frozen0");
         let g_entry = frozen_entry(&ann.bookkeeper, "frozen1");
         let DescEntry::Frozen(f_rc) = &f_entry else {
@@ -9361,7 +9350,7 @@ mod pbc_repr_tests {
     #[test]
     fn multiple_frozen_pbc_repr_setup_resolves_pbc_type_struct_with_mangled_fields() {
         use crate::annotator::model::{SomeInteger, SomeValue};
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let f_entry = frozen_entry(&ann.bookkeeper, "frozen0");
         let g_entry = frozen_entry(&ann.bookkeeper, "frozen1");
         let DescEntry::Frozen(f_rc) = &f_entry else {
@@ -9413,7 +9402,7 @@ mod pbc_repr_tests {
     #[test]
     fn multiple_frozen_pbc_repr_convert_desc_writes_attr_value_into_pbc_struct() {
         use crate::annotator::model::{SomeInteger, SomeValue};
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let f_entry = frozen_entry(&ann.bookkeeper, "frozen0");
         let g_entry = frozen_entry(&ann.bookkeeper, "frozen1");
         let DescEntry::Frozen(f_rc) = &f_entry else {
@@ -9470,11 +9459,8 @@ mod pbc_repr_tests {
         assert_eq!(p_f._hashable_identity(), p_f2._hashable_identity());
     }
 
-    fn typed_var(lltype: LowLevelType) -> Hlvalue {
-        use crate::flowspace::model::Variable;
-        let v = Variable::new();
-        v.set_concretetype(Some(lltype));
-        Hlvalue::Variable(v)
+    fn typed_value(lltype: LowLevelType) -> Hlvalue {
+        Hlvalue::Variable(typed_var(lltype))
     }
 
     fn merge_frozen_pair(bk: &Rc<Bookkeeper>, n1: &str, n2: &str) -> (DescEntry, DescEntry) {
@@ -9510,13 +9496,12 @@ mod pbc_repr_tests {
         r1: std::sync::Arc<dyn Repr>,
         r2: std::sync::Arc<dyn Repr>,
     ) -> crate::translator::rtyper::rtyper::HighLevelOp {
-        use crate::flowspace::model::{SpaceOperation, Variable};
+        use crate::flowspace::model::SpaceOperation;
         use crate::flowspace::operation::OpKind;
         use crate::translator::rtyper::rtyper::{HighLevelOp, LowLevelOpList};
         use std::cell::RefCell as StdRef;
 
-        let result_var = Variable::new();
-        result_var.set_concretetype(Some(LowLevelType::Bool));
+        let result_var = typed_var(LowLevelType::Bool);
         let spaceop = SpaceOperation::new(
             OpKind::Is.opname(),
             vec![v1.clone(), v2.clone()],
@@ -9544,13 +9529,13 @@ mod pbc_repr_tests {
         use crate::translator::rtyper::pairtype::pair_convert_from_to;
         use crate::translator::rtyper::rtyper::LowLevelOpList;
 
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let (f, g) = merge_frozen_pair(&ann.bookkeeper, "frozen0", "frozen1");
         let r_mf = getFrozenPBCRepr(&rtyper, &SomePBC::new(vec![f, g], false)).unwrap();
         Repr::setup(r_mf.as_ref()).expect("setup");
         let r_mu: std::sync::Arc<dyn Repr> =
             std::sync::Arc::new(MultipleUnrelatedFrozenPBCRepr::new(&rtyper));
-        let v = typed_var(r_mf.lowleveltype().clone());
+        let v = typed_value(r_mf.lowleveltype().clone());
         let mut llops = LowLevelOpList::new(rtyper.clone(), None);
         let converted = pair_convert_from_to(r_mf.as_ref(), r_mu.as_ref(), &v, &mut llops)
             .expect("convert_from_to")
@@ -9576,11 +9561,11 @@ mod pbc_repr_tests {
         use crate::translator::rtyper::pairtype::pair_convert_from_to;
         use crate::translator::rtyper::rtyper::LowLevelOpList;
 
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let (f, g) = merge_frozen_pair(&ann.bookkeeper, "frozen0", "frozen1");
         let r_mf = getFrozenPBCRepr(&rtyper, &SomePBC::new(vec![f, g], false)).unwrap();
         Repr::setup(r_mf.as_ref()).expect("setup");
-        let v = typed_var(r_mf.lowleveltype().clone());
+        let v = typed_value(r_mf.lowleveltype().clone());
         let mut llops = LowLevelOpList::new(rtyper.clone(), None);
         let same = pair_convert_from_to(r_mf.as_ref(), r_mf.as_ref(), &v, &mut llops)
             .expect("same access_set must not error")
@@ -9603,13 +9588,13 @@ mod pbc_repr_tests {
         use crate::translator::rtyper::pairtype::pair_convert_from_to;
         use crate::translator::rtyper::rtyper::LowLevelOpList;
 
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let (f, g) = merge_frozen_pair(&ann.bookkeeper, "frozen0", "frozen1");
         let r_mf = getFrozenPBCRepr(&rtyper, &SomePBC::new(vec![f.clone(), g], false)).unwrap();
         Repr::setup(r_mf.as_ref()).expect("setup");
         let r_single: std::sync::Arc<dyn Repr> =
             std::sync::Arc::new(SingleFrozenPBCRepr::new(f.clone()));
-        let v = typed_var(LowLevelType::Void);
+        let v = typed_value(LowLevelType::Void);
         let mut llops = LowLevelOpList::new(rtyper.clone(), None);
         let converted = pair_convert_from_to(r_single.as_ref(), r_mf.as_ref(), &v, &mut llops)
             .expect("matching access must not error")
@@ -9639,7 +9624,7 @@ mod pbc_repr_tests {
         use crate::translator::rtyper::pairtype::pair_convert_from_to;
         use crate::translator::rtyper::rtyper::LowLevelOpList;
 
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let f = frozen_entry(&ann.bookkeeper, "frozen0");
         let inner = f.as_frozen().expect("frozen desc");
         let r_single: std::sync::Arc<dyn Repr> =
@@ -9649,7 +9634,7 @@ mod pbc_repr_tests {
 
         let r_mu: std::sync::Arc<dyn Repr> =
             std::sync::Arc::new(MultipleUnrelatedFrozenPBCRepr::new(&rtyper));
-        let v_mu = typed_var(LowLevelType::Address);
+        let v_mu = typed_value(LowLevelType::Address);
         let from_mu = pair_convert_from_to(r_mu.as_ref(), r_single.as_ref(), &v_mu, &mut llops)
             .expect("MU × Single")
             .expect("Base × Single converts");
@@ -9669,7 +9654,7 @@ mod pbc_repr_tests {
         let (a, b) = merge_frozen_pair(&ann.bookkeeper, "frozen1", "frozen2");
         let r_mf = getFrozenPBCRepr(&rtyper, &SomePBC::new(vec![a, b], false)).unwrap();
         Repr::setup(r_mf.as_ref()).expect("setup");
-        let v_mf = typed_var(r_mf.lowleveltype().clone());
+        let v_mf = typed_value(r_mf.lowleveltype().clone());
         let from_mf = pair_convert_from_to(r_mf.as_ref(), r_single.as_ref(), &v_mf, &mut llops)
             .expect("MF × Single")
             .expect("Base × Single converts");
@@ -9704,12 +9689,12 @@ mod pbc_repr_tests {
         use crate::translator::rtyper::pairtype::pair_convert_from_to;
         use crate::translator::rtyper::rtyper::LowLevelOpList;
 
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let f = function_entry(&ann.bookkeeper, "f");
         let g = function_entry(&ann.bookkeeper, "g");
         let r_mf = getFrozenPBCRepr(&rtyper, &SomePBC::new(vec![f.clone(), g], false)).unwrap();
         Repr::setup(r_mf.as_ref()).expect("setup");
-        let v = typed_var(LowLevelType::Void);
+        let v = typed_value(LowLevelType::Void);
         let mut llops = LowLevelOpList::new(rtyper.clone(), None);
 
         let r_fn = FunctionRepr::new(&rtyper, SomePBC::new(vec![f.clone()], false)).unwrap();
@@ -9750,7 +9735,7 @@ mod pbc_repr_tests {
         use crate::translator::rtyper::pairtype::pair_convert_from_to;
         use crate::translator::rtyper::rtyper::LowLevelOpList;
 
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let Some(fd) = function_entry(&ann.bookkeeper, "f").as_function() else {
             unreachable!()
         };
@@ -9763,7 +9748,7 @@ mod pbc_repr_tests {
         Repr::setup(r_to.r_im_self.as_ref()).expect("setup r_im_self");
         assert_eq!(r_from.r_im_self.class_name(), "SingleFrozenPBCRepr");
         assert_eq!(r_to.r_im_self.class_name(), "MultipleFrozenPBCRepr");
-        let v = typed_var(r_from.lowleveltype().clone());
+        let v = typed_value(r_from.lowleveltype().clone());
         let mut llops = LowLevelOpList::new(rtyper.clone(), None);
         let converted = pair_convert_from_to(&r_from, &r_to, &v, &mut llops)
             .expect("MethodOfFrozen convert_from_to")
@@ -9781,12 +9766,12 @@ mod pbc_repr_tests {
     fn pair_mf_mf_rtype_is_emits_ptr_eq() {
         use crate::translator::rtyper::pairtype::pair_rtype_is_;
 
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let (f, g) = merge_frozen_pair(&ann.bookkeeper, "frozen0", "frozen1");
         let r_mf = getFrozenPBCRepr(&rtyper, &SomePBC::new(vec![f, g], false)).unwrap();
         Repr::setup(r_mf.as_ref()).expect("setup");
-        let v1 = typed_var(r_mf.lowleveltype().clone());
-        let v2 = typed_var(r_mf.lowleveltype().clone());
+        let v1 = typed_value(r_mf.lowleveltype().clone());
+        let v2 = typed_value(r_mf.lowleveltype().clone());
         let hop = is_hop(&rtyper, v1, v2, r_mf.clone(), r_mf.clone());
         let result = pair_rtype_is_(r_mf.as_ref(), r_mf.as_ref(), &hop)
             .expect("rtype_is_")
@@ -9810,13 +9795,13 @@ mod pbc_repr_tests {
     fn pair_single_mf_rtype_is_converts_then_ptr_eq() {
         use crate::translator::rtyper::pairtype::pair_rtype_is_;
 
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let (f, g) = merge_frozen_pair(&ann.bookkeeper, "frozen0", "frozen1");
         let r_mf = getFrozenPBCRepr(&rtyper, &SomePBC::new(vec![f.clone(), g], false)).unwrap();
         Repr::setup(r_mf.as_ref()).expect("setup");
         let r_single: std::sync::Arc<dyn Repr> = std::sync::Arc::new(SingleFrozenPBCRepr::new(f));
-        let v1 = typed_var(LowLevelType::Void);
-        let v2 = typed_var(r_mf.lowleveltype().clone());
+        let v1 = typed_value(LowLevelType::Void);
+        let v2 = typed_value(r_mf.lowleveltype().clone());
         let hop = is_hop(&rtyper, v1, v2, r_single.clone(), r_mf.clone());
         let result = pair_rtype_is_(r_single.as_ref(), r_mf.as_ref(), &hop)
             .expect("rtype_is_")
@@ -9839,14 +9824,14 @@ mod pbc_repr_tests {
     fn pair_mf_mu_rtype_is_emits_cast_ptr_to_adr_then_adr_eq() {
         use crate::translator::rtyper::pairtype::pair_rtype_is_;
 
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let (f, g) = merge_frozen_pair(&ann.bookkeeper, "frozen0", "frozen1");
         let r_mf = getFrozenPBCRepr(&rtyper, &SomePBC::new(vec![f, g], false)).unwrap();
         Repr::setup(r_mf.as_ref()).expect("setup");
         let r_mu: std::sync::Arc<dyn Repr> =
             std::sync::Arc::new(MultipleUnrelatedFrozenPBCRepr::new(&rtyper));
-        let v1 = typed_var(r_mf.lowleveltype().clone());
-        let v2 = typed_var(LowLevelType::Address);
+        let v1 = typed_value(r_mf.lowleveltype().clone());
+        let v2 = typed_value(LowLevelType::Address);
         let hop = is_hop(&rtyper, v1, v2, r_mf.clone(), r_mu.clone());
         let result = pair_rtype_is_(r_mu.as_ref(), r_mu.as_ref(), &hop)
             .expect("rtype_is_")
@@ -9870,7 +9855,7 @@ mod pbc_repr_tests {
     /// `SingleFrozenPBCRepr.get_ll_eq_function` returns `None`.
     #[test]
     fn single_frozen_pbc_repr_get_ll_eq_function_is_none() {
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let f = frozen_entry(&ann.bookkeeper, "frozen0");
         let r = SingleFrozenPBCRepr::new(f);
         let eq = r.get_ll_eq_function(&rtyper).expect("get_ll_eq_function");
@@ -9888,13 +9873,13 @@ mod pbc_repr_tests {
         use crate::translator::rtyper::rtyper::{HighLevelOp, LowLevelOpList};
         use std::cell::RefCell as StdRef;
 
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let (f, g) = merge_frozen_pair(&ann.bookkeeper, "frozen0", "frozen1");
         seed_int_attr(&f, "x");
         let r_mf = getFrozenPBCRepr(&rtyper, &SomePBC::new(vec![f, g], false)).unwrap();
         Repr::setup(r_mf.as_ref()).expect("setup");
 
-        let v_pbc = typed_var(r_mf.lowleveltype().clone());
+        let v_pbc = typed_value(r_mf.lowleveltype().clone());
         let spaceop = SpaceOperation::new(
             OpKind::GetAttr.opname(),
             vec![
@@ -9950,7 +9935,7 @@ mod pbc_repr_tests {
     /// (`nullptr(pbc_type)`).
     #[test]
     fn multiple_frozen_pbc_repr_convert_const_none_returns_null_instance() {
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let f = frozen_entry(&ann.bookkeeper, "frozen0");
         let r = getFrozenPBCRepr(&rtyper, &SomePBC::new(vec![f], true)).unwrap();
         assert_eq!(r.class_name(), "MultipleFrozenPBCRepr");
@@ -9970,7 +9955,7 @@ mod pbc_repr_tests {
 
     #[test]
     fn somepbc_rtyper_makerepr_single_frozen_desc_without_none_returns_single_frozen_repr() {
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let f = frozen_entry(&ann.bookkeeper, "frozen0");
         let s_pbc = SomePBC::new(vec![f], false);
         let r = somepbc_rtyper_makerepr(&s_pbc, &rtyper).unwrap();
@@ -9990,7 +9975,7 @@ mod pbc_repr_tests {
 
     #[test]
     fn classes_pbc_repr_constant_branch_has_void_lowleveltype() {
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let c = class_entry(&ann.bookkeeper, "C");
         let s_pbc = SomePBC::new(vec![c], false);
         let r = ClassesPBCRepr::new(&rtyper, s_pbc).unwrap();
@@ -10001,7 +9986,7 @@ mod pbc_repr_tests {
 
     #[test]
     fn classes_pbc_repr_non_constant_branch_uses_classtype_lowleveltype() {
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         // can_be_none=true with a single desc: upstream's
         // `s_pbc.is_constant()` returns False, so __init__ routes
         // through `getlowleveltype()` and the repr's lltype is
@@ -10018,7 +10003,7 @@ mod pbc_repr_tests {
     #[test]
     fn classes_pbc_repr_convert_desc_identity_check() {
         use crate::flowspace::model::ConstValue;
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let c = class_entry(&ann.bookkeeper, "C");
         let s_pbc = SomePBC::new(vec![c.clone()], false);
         let r = ClassesPBCRepr::new(&rtyper, s_pbc).unwrap();
@@ -10037,7 +10022,7 @@ mod pbc_repr_tests {
     #[test]
     fn classes_pbc_repr_convert_const_none_returns_void_sentinel() {
         use crate::flowspace::model::ConstValue;
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let c = class_entry(&ann.bookkeeper, "C");
         let s_pbc = SomePBC::new(vec![c], false);
         let r = ClassesPBCRepr::new(&rtyper, s_pbc).unwrap();
@@ -10056,7 +10041,7 @@ mod pbc_repr_tests {
     #[test]
     fn classes_pbc_repr_convert_const_none_on_non_void_returns_null_ptr() {
         use crate::flowspace::model::ConstValue;
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         // can_be_none=true forces the non-constant arm, so lltype is
         // CLASSTYPE = Ptr(OBJECT_VTABLE) and convert_const(None) emits
         // `nullptr(T.TO)` as a `ConstValue::LLPtr` carrying the
@@ -10083,7 +10068,7 @@ mod pbc_repr_tests {
     #[test]
     fn classes_pbc_repr_convert_const_non_none_routes_through_bookkeeper() {
         use crate::flowspace::model::{ConstValue, HostObject};
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         // Route the desc construction through `bk.getdesc` so the
         // desc-identity used by `s_pbc` matches the one returned when
         // `convert_const` does the roundtrip — `class_entry` builds a
@@ -10107,7 +10092,7 @@ mod pbc_repr_tests {
     fn classes_pbc_repr_convert_desc_non_void_returns_vtable_pointer() {
         use crate::flowspace::model::HostObject;
         use crate::translator::rtyper::rclass::CLASSTYPE;
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         rtyper
             .initialize_exceptiondata()
             .expect("initialize_exceptiondata");
@@ -10161,7 +10146,7 @@ mod pbc_repr_tests {
         use crate::flowspace::model::HostObject;
         use crate::translator::rtyper::normalizecalls::merge_classpbc_getattr_into_classdef;
 
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
 
         // Build Root + Leaf classdescs sharing a ClassAttrFamily for "x".
         // Both descs must live in `bookkeeper.descs` so the merge pass
@@ -10247,7 +10232,7 @@ mod pbc_repr_tests {
         use crate::translator::rtyper::rtyper::{HighLevelOp, LowLevelOpList};
         use std::cell::RefCell as StdRef;
 
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let host = HostObject::new_class("pkg.C", vec![]);
         let desc = Rc::new(StdRefCell::new(ClassDesc::new_shell(
             &ann.bookkeeper,
@@ -10302,7 +10287,7 @@ mod pbc_repr_tests {
         use crate::translator::rtyper::rtyper::{HighLevelOp, LowLevelOpList};
         use std::cell::RefCell as StdRef;
 
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let host = HostObject::new_class("pkg.C", vec![]);
         let desc = Rc::new(StdRefCell::new(ClassDesc::new_shell(
             &ann.bookkeeper,
@@ -10343,8 +10328,7 @@ mod pbc_repr_tests {
             .borrow()
             .clone()
             .expect("rootclass_repr must be initialised");
-        let v_recv = Variable::new();
-        v_recv.set_concretetype(Some(root_repr_arc.lowleveltype().clone()));
+        let v_recv = typed_var(root_repr_arc.lowleveltype().clone());
         hop.args_v.borrow_mut().push(Hlvalue::Variable(v_recv));
         hop.args_s.borrow_mut().push(SomeValue::Impossible);
         hop.args_r.borrow_mut().push(Some(root_repr_arc.clone()));
@@ -10388,7 +10372,7 @@ mod pbc_repr_tests {
         use crate::annotator::classdesc::ClassDesc;
         use crate::flowspace::model::HostObject;
 
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let host = HostObject::new_class("pkg.C", vec![]);
         let desc = Rc::new(StdRefCell::new(ClassDesc::new_shell(
             &ann.bookkeeper,
@@ -10422,7 +10406,7 @@ mod pbc_repr_tests {
         use crate::translator::rtyper::rtyper::{HighLevelOp, LowLevelOpList};
         use std::cell::RefCell as StdRef;
 
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let host = HostObject::new_class("pkg.C", vec![]);
         let class_entry = ann.bookkeeper.getdesc(&host).expect("getdesc");
         let DescEntry::Class(class_rc) = &class_entry else {
@@ -10569,7 +10553,7 @@ mod pbc_repr_tests {
 
     #[test]
     fn somepbc_rtyper_makerepr_single_class_desc_routes_to_classes_pbc_repr() {
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let c = class_entry(&ann.bookkeeper, "C");
         let s_pbc = SomePBC::new(vec![c], false);
         let r = somepbc_rtyper_makerepr(&s_pbc, &rtyper).unwrap();
@@ -10582,7 +10566,7 @@ mod pbc_repr_tests {
         // SingleFrozenPBCRepr fast-path, hits getFrozenPBCRepr's multi-desc
         // branch, and — with only one access-set (None) — routes to the
         // zero-field MultipleFrozenPBCRepr no-attrs arm.
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let f = frozen_entry(&ann.bookkeeper, "frozen0");
         let s_pbc = SomePBC::new(vec![f], true);
         let r = somepbc_rtyper_makerepr(&s_pbc, &rtyper).unwrap();
@@ -10593,7 +10577,7 @@ mod pbc_repr_tests {
     fn function_repr_convert_desc_or_const_routes_desc_through_convert_desc() {
         use crate::flowspace::model::{ConstValue, Constant};
         use crate::translator::rtyper::rmodel::DescOrConst;
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let f = function_entry(&ann.bookkeeper, "f");
         let s_pbc = SomePBC::new(vec![f.clone()], false);
         let r = FunctionRepr::new(&rtyper, s_pbc).unwrap();
@@ -10712,7 +10696,7 @@ mod pbc_repr_tests {
 
     #[test]
     fn function_repr_convert_to_concrete_llfn_returns_constant_pointing_at_callable_graph() {
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let (fd, shape, pygraph) = single_funcdesc_with_callfamily(&ann, "f");
 
         let s_pbc = SomePBC::new(vec![DescEntry::function(fd)], false);
@@ -10730,7 +10714,7 @@ mod pbc_repr_tests {
 
     #[test]
     fn function_repr_convert_to_concrete_llfn_rejects_non_void_input() {
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let (fd, shape, _pygraph) = single_funcdesc_with_callfamily(&ann, "f");
 
         let s_pbc = SomePBC::new(vec![DescEntry::function(fd)], false);
@@ -10748,7 +10732,7 @@ mod pbc_repr_tests {
 
     #[test]
     fn function_repr_get_unique_llfn_returns_constant_for_single_simple_shape() {
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let (fd, _shape, pygraph) = single_funcdesc_with_callfamily(&ann, "f");
 
         let s_pbc = SomePBC::new(vec![DescEntry::function(fd)], false);
@@ -10767,7 +10751,7 @@ mod pbc_repr_tests {
         // all leaves `get_unique_llfn`'s simple-shape filter with an
         // empty `tables` list — `len(tables) != 1` trips upstream's
         // `"cannot pass a function with various call shapes"` branch.
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let f = function_entry(&ann.bookkeeper, "f");
         // Touch `getcallfamily()` so FunctionReprBase picks up an empty
         // family rather than `None` — otherwise the test would surface
@@ -10792,7 +10776,7 @@ mod pbc_repr_tests {
         use crate::annotator::description::GraphCacheKey;
         use crate::annotator::model::{SomeInteger, SomeValue};
 
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let sig = Signature::new(vec!["x".to_string()], None, None);
         let fd = Rc::new(StdRefCell::new(FunctionDesc::new(
             ann.bookkeeper.clone(),
@@ -10838,28 +10822,26 @@ mod pbc_repr_tests {
         // `r_result is impossible_repr` check (Void return graph).
         use crate::annotator::model::{SomeInteger, SomeValue};
         use crate::flowspace::model::{
-            ConstValue, Constant as FlowConstant, Hlvalue, SpaceOperation, Variable,
+            ConstValue, Constant as FlowConstant, Hlvalue, SpaceOperation,
         };
         use crate::translator::rtyper::rmodel::impossible_repr;
         use crate::translator::rtyper::rtyper::{HighLevelOp, LowLevelOpList};
         use std::cell::RefCell as StdRef;
 
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let (fd, _shape, _pygraph) = single_funcdesc_with_callfamily(&ann, "f");
         let s_pbc = SomePBC::new(vec![DescEntry::function(fd)], false);
         let r: std::sync::Arc<FunctionRepr> = FunctionRepr::new(&rtyper, s_pbc.clone()).unwrap();
         let r_dyn: std::sync::Arc<dyn Repr> = r.clone();
 
         // SpaceOperation: result_var = simple_call(receiver, c_int)
-        let receiver = Variable::new();
-        receiver.set_concretetype(Some(LowLevelType::Void));
+        let receiver = typed_var(LowLevelType::Void);
         let receiver_h = Hlvalue::Variable(receiver);
 
         let int_const = FlowConstant::with_concretetype(ConstValue::Int(7), LowLevelType::Signed);
         let int_const_h = Hlvalue::Constant(int_const);
 
-        let result_var = Variable::new();
-        result_var.set_concretetype(Some(LowLevelType::Void));
+        let result_var = typed_var(LowLevelType::Void);
         let result_h = Hlvalue::Variable(result_var);
 
         let spaceop = SpaceOperation::new(
@@ -10925,7 +10907,7 @@ mod pbc_repr_tests {
         use crate::call::CallControl;
         use crate::flowspace::model::{
             ConstValue, Constant as FlowConstant, GraphFunc, Hlvalue, HostCall, HostObject,
-            SpaceOperation, Variable,
+            SpaceOperation,
         };
         use crate::model::CallTarget;
         use crate::parse::CallPath;
@@ -10934,7 +10916,7 @@ mod pbc_repr_tests {
         use std::cell::RefCell as StdRef;
         use std::sync::Arc;
 
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let mut func = GraphFunc::new("f", FlowConstant::new(ConstValue::Dict(Default::default())));
         func.annspecialcase = Some("specialize:memo".to_string());
         func.host_call = Some(HostCall(Arc::new(|args: &[ConstValue]| {
@@ -10996,14 +10978,11 @@ mod pbc_repr_tests {
         let r: std::sync::Arc<FunctionRepr> = FunctionRepr::new(&rtyper, s_pbc.clone()).unwrap();
         let r_dyn: std::sync::Arc<dyn Repr> = r.clone();
 
-        let receiver = Variable::new();
-        receiver.set_concretetype(Some(LowLevelType::Void));
+        let receiver = typed_var(LowLevelType::Void);
         let receiver_h = Hlvalue::Variable(receiver);
-        let arg_var = Variable::new();
-        arg_var.set_concretetype(Some(LowLevelType::Void));
+        let arg_var = typed_var(LowLevelType::Void);
         let arg_h = Hlvalue::Variable(arg_var);
-        let result_var = Variable::new();
-        result_var.set_concretetype(Some(LowLevelType::Void));
+        let result_var = typed_var(LowLevelType::Void);
         let result_h = Hlvalue::Variable(result_var);
         let spaceop = SpaceOperation::new(
             "simple_call",
@@ -11103,13 +11082,13 @@ mod pbc_repr_tests {
         // append the `c_graphs` placeholder Constant.
         use crate::annotator::model::{SomeInteger, SomeValue};
         use crate::flowspace::model::{
-            ConstValue, Constant as FlowConstant, Hlvalue, SpaceOperation, Variable,
+            ConstValue, Constant as FlowConstant, Hlvalue, SpaceOperation,
         };
         use crate::translator::rtyper::rmodel::impossible_repr;
         use crate::translator::rtyper::rtyper::{HighLevelOp, LowLevelOpList};
         use std::cell::RefCell as StdRef;
 
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let (fd, _shape, _pygraph) = single_funcdesc_with_callfamily(&ann, "f");
         let s_pbc = SomePBC::new(vec![DescEntry::function(fd)], false);
         let r: std::sync::Arc<FunctionsPBCRepr> =
@@ -11121,15 +11100,13 @@ mod pbc_repr_tests {
         // The receiver carries the PBCRepr's lowleveltype = Ptr(FuncType(...)),
         // mirroring upstream's `vfn = hop.inputarg(self, arg=0)` path
         // where `self` is the FunctionsPBCRepr.
-        let receiver = Variable::new();
-        receiver.set_concretetype(Some(funcptr_lltype.clone()));
+        let receiver = typed_var(funcptr_lltype.clone());
         let receiver_h = Hlvalue::Variable(receiver);
 
         let int_const = FlowConstant::with_concretetype(ConstValue::Int(7), LowLevelType::Signed);
         let int_const_h = Hlvalue::Constant(int_const);
 
-        let result_var = Variable::new();
-        result_var.set_concretetype(Some(LowLevelType::Void));
+        let result_var = typed_var(LowLevelType::Void);
         let result_h = Hlvalue::Variable(result_var);
 
         let spaceop = SpaceOperation::new(
@@ -11199,7 +11176,7 @@ mod pbc_repr_tests {
         use crate::translator::rtyper::rtyper::{HighLevelOp, LowLevelOpList};
         use std::cell::RefCell as StdRef;
 
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let f = frozen_entry(&ann.bookkeeper, "frozen0");
         let r = SingleFrozenPBCRepr::new(f);
         let spaceop = SpaceOperation::new(
@@ -11235,7 +11212,7 @@ mod pbc_repr_tests {
         use crate::annotator::model::{SomeInteger, SomeValue};
         use crate::flowspace::model::ConstValue;
 
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let sig = Signature::new(vec!["x".to_string()], None, None);
         let fd_f = Rc::new(StdRefCell::new(FunctionDesc::new(
             ann.bookkeeper.clone(),
@@ -11294,7 +11271,7 @@ mod pbc_repr_tests {
         use crate::annotator::model::{SomeInteger, SomeValue};
         use crate::flowspace::model::ConstValue;
 
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let sig = Signature::new(vec!["x".to_string()], None, None);
         let fd_f = Rc::new(StdRefCell::new(FunctionDesc::new(
             ann.bookkeeper.clone(),
@@ -11356,7 +11333,7 @@ mod pbc_repr_tests {
         use crate::annotator::model::{SomeInteger, SomeValue};
         use crate::flowspace::model::ConstValue;
 
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let sig = Signature::new(vec!["x".to_string()], None, None);
         let fd_f = Rc::new(StdRefCell::new(FunctionDesc::new(
             ann.bookkeeper.clone(),
@@ -11426,7 +11403,7 @@ mod pbc_repr_tests {
             ConstValue, Constant as FlowConstant, GraphFunc, HostObject,
         };
 
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let host_f = HostObject::new_user_function(GraphFunc::new(
             "test::f",
             FlowConstant::new(ConstValue::Dict(Default::default())),
@@ -11487,7 +11464,7 @@ mod pbc_repr_tests {
         use crate::translator::rtyper::rtyper::{HighLevelOp, LowLevelOpList};
         use std::cell::RefCell as StdRef;
 
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let sig = Signature::new(vec!["x".to_string()], None, None);
         let fd_f = Rc::new(StdRefCell::new(FunctionDesc::new(
             ann.bookkeeper.clone(),
@@ -11567,7 +11544,7 @@ mod pbc_repr_tests {
         use crate::translator::rtyper::rtyper::{HighLevelOp, LowLevelOpList};
         use std::cell::RefCell as StdRef;
 
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let sig = Signature::new(vec!["x".to_string()], None, None);
         let fd_f = Rc::new(StdRefCell::new(FunctionDesc::new(
             ann.bookkeeper.clone(),
@@ -11609,8 +11586,7 @@ mod pbc_repr_tests {
         let r: std::sync::Arc<dyn Repr> = FunctionsPBCRepr::new(&rtyper, s_pbc).unwrap();
 
         // Input arg: a Ptr-typed Variable (matches FunctionsPBCRepr lowleveltype).
-        let arg_var = Variable::new();
-        arg_var.set_concretetype(Some(r.lowleveltype().clone()));
+        let arg_var = typed_var(r.lowleveltype().clone());
         let arg = Hlvalue::Variable(arg_var);
         let spaceop = SpaceOperation::new(
             OpKind::Bool.opname(),
@@ -11647,7 +11623,7 @@ mod pbc_repr_tests {
         use crate::annotator::description::GraphCacheKey;
         use crate::annotator::model::{SomeInteger, SomeValue};
 
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let sig = Signature::new(vec!["x".to_string()], None, None);
         let fd_f = Rc::new(StdRefCell::new(FunctionDesc::new(
             ann.bookkeeper.clone(),
@@ -11703,7 +11679,7 @@ mod pbc_repr_tests {
         // rpbc.py — upstream `return self, 0`. Port exposes
         // `(self_as_dyn_repr, 0)`; identity is checked by comparing
         // pointer against the concrete FunctionRepr receiver.
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let f = function_entry(&ann.bookkeeper, "f");
         let s_pbc = SomePBC::new(vec![f], false);
         let r = FunctionRepr::new(&rtyper, s_pbc).unwrap();
@@ -11717,7 +11693,7 @@ mod pbc_repr_tests {
         // rpbc.py — upstream `return funcdesc.get_s_signatures(shape)`.
         // Without a populated calltable, `FunctionDesc.get_s_signatures`
         // returns an empty Vec (its `calltables.get(shape)` miss path).
-        let (ann, rtyper) = make_rtyper();
+        let (ann, rtyper) = initialized_rtyper();
         let f = function_entry(&ann.bookkeeper, "f");
         if let Some(rc) = f.as_function() {
             rc.borrow().base.getcallfamily().unwrap();

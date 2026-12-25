@@ -40,6 +40,57 @@ use crate::front::mir::tests::{
     window_span, window_u8, window_unwind_and_return_blocks, window_usize,
 };
 
+fn span() -> serde_json::Value {
+    serde_json::json!({
+        "data": {
+            "file_id": 0,
+            "beg": {"line": 1, "col": 0},
+            "end": {"line": 1, "col": 1}
+        }
+    })
+}
+
+fn local(index: u64, name: Option<&str>, ty: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "index": index,
+        "name": name,
+        "span": span(),
+        "ty": ty
+    })
+}
+
+fn meta(path: &[&str]) -> serde_json::Value {
+    mir_json::item_meta(
+        span(),
+        path.iter()
+            .map(|s| serde_json::json!({"Ident": [s, 0]}))
+            .collect::<Vec<_>>(),
+        true,
+    )
+}
+
+fn foreign_meta(path: &[&str]) -> serde_json::Value {
+    mir_json::item_meta(
+        span(),
+        path.iter()
+            .map(|seg| serde_json::json!({"Ident": [seg, 0]}))
+            .collect::<Vec<_>>(),
+        false,
+    )
+}
+
+fn fixture_i64_ty() -> serde_json::Value {
+    serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}})
+}
+
+fn named_field(name: &str) -> serde_json::Value {
+    serde_json::json!({
+        "name": name,
+        "ty": fixture_i64_ty(),
+        "attr_info": null
+    })
+}
+
 /// Per-graph simplification after lowering — the model-layer slice of
 /// RPython `simplify_graph(graph)` (`simplify.py`), which
 /// upstream runs on every freshly built flow graph.  Only the passes
@@ -533,18 +584,7 @@ fn array_view_len_link_operand_is_defined_in_the_consumer_block() {
 }
 
 fn result_flow_llbc() -> Llbc {
-    let span = serde_json::json!({"data": {
-        "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
-    }});
-    let meta = |path: &[&str]| {
-        mir_json::item_meta(
-            span.clone(),
-            path.iter()
-                .map(|seg| serde_json::json!({"Ident": [seg, 0]}))
-                .collect::<Vec<_>>(),
-            false,
-        )
-    };
+    let meta = foreign_meta;
     let enum_decl = |def_id: u64, path: &[&str], variants: &[(&str, u64, u64)]| {
         serde_json::json!({
             "def_id": def_id,
@@ -700,13 +740,6 @@ fn result_branch_match_uses_int_payloads_from_the_type_decls() {
 #[test]
 fn adt_variant_payload_type_shares_layout_present_refcell_with_ordinary_payload() {
     let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
-    let named_field = |name: &str| {
-        serde_json::json!({
-            "name": name,
-            "ty": i64_ty.clone(),
-            "attr_info": null
-        })
-    };
     let llbc = llbc_with_types(
         "fixture",
         vec![
@@ -760,13 +793,6 @@ fn adt_variant_payload_type_shares_layout_present_refcell_with_ordinary_payload(
 #[test]
 fn dont_look_inside_return_token_shares_layout_present_refcell_with_ordinary_return() {
     let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
-    let named_field = |name: &str| {
-        serde_json::json!({
-            "name": name,
-            "ty": i64_ty.clone(),
-            "attr_info": null
-        })
-    };
     let llbc = llbc_with_types(
         "fixture",
         vec![type_decl_struct(
@@ -817,13 +843,6 @@ fn dont_look_inside_return_token_shares_layout_present_refcell_with_ordinary_ret
 #[test]
 fn refcell_token_and_field_layout_agree_and_publish_no_stub() {
     let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
-    let named_field = |name: &str| {
-        serde_json::json!({
-            "name": name,
-            "ty": i64_ty.clone(),
-            "attr_info": null
-        })
-    };
     let refcell_output = named_adt(0, vec![i64_ty.clone()]);
     let fun = serde_json::json!({
         "def_id": 0,
@@ -1056,18 +1075,7 @@ fn utf16or32form_shaped_flow_llbc() -> Llbc {
 }
 
 fn utf16or32form_shaped_flow_llbc_with(raw: bool) -> Llbc {
-    let span = serde_json::json!({"data": {
-        "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
-    }});
-    let meta = |path: &[&str]| {
-        mir_json::item_meta(
-            span.clone(),
-            path.iter()
-                .map(|seg| serde_json::json!({"Ident": [seg, 0]}))
-                .collect::<Vec<_>>(),
-            false,
-        )
-    };
+    let meta = foreign_meta;
     let bool_ty = serde_json::json!({"Scalar": "Bool"});
     let u8_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U8"}}});
     let mut form = type_decl_struct(
@@ -1434,18 +1442,7 @@ fn enum_variant_instance_layout_keeps_the_enum_immutable_fields() {
 }
 
 fn vec_payload_flow_llbc() -> Llbc {
-    let span = serde_json::json!({"data": {
-        "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
-    }});
-    let meta = |path: &[&str]| {
-        mir_json::item_meta(
-            span.clone(),
-            path.iter()
-                .map(|seg| serde_json::json!({"Ident": [seg, 0]}))
-                .collect::<Vec<_>>(),
-            false,
-        )
-    };
+    let meta = foreign_meta;
     let enum_decl = |def_id: u64, path: &[&str], variants: &[(&str, u64, u64)]| {
         serde_json::json!({
             "def_id": def_id,
@@ -8945,19 +8942,10 @@ fn range_contains_real_body_carries_le_lt() {
 
 #[test]
 fn map_err_drop_detection_requires_resolved_trait_metadata() {
-    use super::{Lowering, Unstructured};
+    use super::Unstructured;
     let span = serde_json::json!({"data": {
         "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
     }});
-    let meta = |path: &[&str]| {
-        mir_json::item_meta(
-            span.clone(),
-            path.iter()
-                .map(|s| serde_json::json!({"Ident": [s, 0]}))
-                .collect::<Vec<_>>(),
-            true,
-        )
-    };
     for (trait_name, dropless) in [(Some("Drop"), false), (None, false), (Some("Copy"), true)] {
         let traits = trait_name
             .map(|name| {
@@ -8982,29 +8970,8 @@ fn map_err_drop_detection_requires_resolved_trait_metadata() {
             "locals": {"arg_count": 0, "locals": []}, "body": [], "span": span.clone()
         }))
         .unwrap();
-        let dont_look_inside = std::collections::HashSet::new();
-        let accum = super::AccumulatorFacts::build(&llbc, &body);
-        let tombstoned_leaves = std::collections::HashSet::new();
-        let gc_struct_ids_llbc = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
-        let lowering = Lowering::new(
-            &llbc,
-            "fixture".into(),
-            &body,
-            crate::HostStaticAddrs::default(),
-            &[],
-            None,
-            &dont_look_inside,
-            crate::front::mir::empty_hint_set(),
-            &tombstoned_leaves,
-            &gc_struct_ids_llbc,
-            super::no_immutable_fields(),
-            &std::collections::HashSet::<String>::new(),
-            &accum,
-            &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
-            false,
-            false,
-        )
-        .unwrap();
+        let inputs = crate::front::mir::tests::LoweringInputs::new(&llbc);
+        let lowering = inputs.lowering(&llbc, &body, "fixture");
         assert_eq!(
             lowering.type_decl_is_trivially_dropless(llbc.type_by_id(0).unwrap(), 0),
             dropless,
@@ -11591,15 +11558,6 @@ fn gc_ref_niche_discriminant_decodes_to_switch_targets() {
     use crate::model::OpKind;
     use majit_charon_reader::ullbc::TagLayout;
 
-    let span = || {
-        serde_json::json!({
-            "data": {
-                "file_id": 0,
-                "beg": {"line": 1, "col": 0},
-                "end": {"line": 1, "col": 1}
-            }
-        })
-    };
     let u8_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U8"}}});
     let i64_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I64"}}});
     let enum_ty = serde_json::json!({"Adt": {"id": 1, "generics": mir_json::no_generics()}});
@@ -12173,7 +12131,6 @@ fn gcref_field_cast_to_tuple_graph_annotates_sometuple_and_pos0_list() {
 
 #[test]
 fn resolve_adt_field_keys_a_closure_capture_by_its_full_path() {
-    use super::Lowering;
     use majit_charon_reader::ullbc::Unstructured;
     let span = serde_json::json!({"data": {
         "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
@@ -12199,29 +12156,8 @@ fn resolve_adt_field_keys_a_closure_capture_by_its_full_path() {
         "locals": {"arg_count": 0, "locals": []}, "body": [], "span": span
     }))
     .unwrap();
-    let dont_look_inside = std::collections::HashSet::new();
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
-    let tombstoned_leaves = std::collections::HashSet::new();
-    let gc_struct_ids_llbc = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
-    let lowering = Lowering::new(
-        &llbc,
-        "fixture".into(),
-        &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        None,
-        &dont_look_inside,
-        crate::front::mir::empty_hint_set(),
-        &tombstoned_leaves,
-        &gc_struct_ids_llbc,
-        super::no_immutable_fields(),
-        &std::collections::HashSet::<String>::new(),
-        &accum,
-        &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
-        false,
-        false,
-    )
-    .unwrap();
+    let inputs = crate::front::mir::tests::LoweringInputs::new(&llbc);
+    let lowering = inputs.lowering(&llbc, &body, "fixture");
     let base = TyRef::Other(serde_json::json!({"Adt": {"id": 0, "builtin": null}}).into());
     let payload = serde_json::json!([null, 0]);
     let (owner_root, field_name, _, _, _) = lowering
@@ -12241,20 +12177,10 @@ fn resolve_adt_field_keys_a_closure_capture_by_its_full_path() {
 /// dest off `SomePtr`.
 #[test]
 fn dest_overlay_rejects_raw_struct_with_mutable_gc_pointer_field() {
-    use super::Lowering;
     use majit_charon_reader::ullbc::Unstructured;
     let span = serde_json::json!({"data": {
         "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
     }});
-    let meta = |path: &[&str]| {
-        mir_json::item_meta(
-            span.clone(),
-            path.iter()
-                .map(|s| serde_json::json!({"Ident": [s, 0]}))
-                .collect::<Vec<_>>(),
-            true,
-        )
-    };
     let gc_header = serde_json::json!({
         "def_id": 0,
         "item_meta": meta(&["fixture", "pyobject", "PyObject"]),
@@ -12285,29 +12211,8 @@ fn dest_overlay_rejects_raw_struct_with_mutable_gc_pointer_field() {
         "locals": {"arg_count": 0, "locals": []}, "body": [], "span": span
     }))
     .unwrap();
-    let dont_look_inside = std::collections::HashSet::new();
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
-    let tombstoned_leaves = std::collections::HashSet::new();
-    let gc_struct_ids = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
-    let lowering = Lowering::new(
-        &llbc,
-        "fixture".into(),
-        &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        None,
-        &dont_look_inside,
-        crate::front::mir::empty_hint_set(),
-        &tombstoned_leaves,
-        &gc_struct_ids,
-        super::no_immutable_fields(),
-        &std::collections::HashSet::<String>::new(),
-        &accum,
-        &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
-        false,
-        false,
-    )
-    .unwrap();
+    let inputs = crate::front::mir::tests::LoweringInputs::new(&llbc);
+    let lowering = inputs.lowering(&llbc, &body, "fixture");
     let dest = TyRef::Other(serde_json::json!({"RawPtr": [adt_node(1), "Const"]}).into());
     assert!(
         lowering
@@ -12326,20 +12231,10 @@ fn dest_overlay_rejects_raw_struct_with_mutable_gc_pointer_field() {
 /// survive as CallMayForce inside a transparent helper.
 #[test]
 fn dest_overlay_rejects_lowlevel_string_header() {
-    use super::Lowering;
     use majit_charon_reader::ullbc::Unstructured;
     let span = serde_json::json!({"data": {
         "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
     }});
-    let meta = |path: &[&str]| {
-        mir_json::item_meta(
-            span.clone(),
-            path.iter()
-                .map(|s| serde_json::json!({"Ident": [s, 0]}))
-                .collect::<Vec<_>>(),
-            true,
-        )
-    };
     let header = serde_json::json!({
         "def_id": 0,
         "item_meta": meta(&["pyre_object", "lowlevel_string", "LowlevelStringHeader"]),
@@ -12361,29 +12256,8 @@ fn dest_overlay_rejects_lowlevel_string_header() {
         "locals": {"arg_count": 0, "locals": []}, "body": [], "span": span
     }))
     .unwrap();
-    let dont_look_inside = std::collections::HashSet::new();
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
-    let tombstoned_leaves = std::collections::HashSet::new();
-    let gc_struct_ids = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
-    let lowering = Lowering::new(
-        &llbc,
-        "fixture".into(),
-        &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        None,
-        &dont_look_inside,
-        crate::front::mir::empty_hint_set(),
-        &tombstoned_leaves,
-        &gc_struct_ids,
-        super::no_immutable_fields(),
-        &std::collections::HashSet::<String>::new(),
-        &accum,
-        &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
-        false,
-        false,
-    )
-    .unwrap();
+    let inputs = crate::front::mir::tests::LoweringInputs::new(&llbc);
+    let lowering = inputs.lowering(&llbc, &body, "fixture");
     let dest = TyRef::Other(serde_json::json!({"RawPtr": [adt_node(0), "Const"]}).into());
     assert!(
         lowering
@@ -12402,21 +12276,11 @@ fn dest_overlay_rejects_lowlevel_string_header() {
 /// `ann_cast_int_to_ptr`.
 #[test]
 fn dest_overlay_accepts_c_struct_with_nested_raw_pointers() {
-    use super::Lowering;
     use crate::translator::rtyper::lltypesystem::lltype::{GcKind, LowLevelType, PtrTarget};
     use majit_charon_reader::ullbc::Unstructured;
     let span = serde_json::json!({"data": {
         "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
     }});
-    let meta = |path: &[&str]| {
-        mir_json::item_meta(
-            span.clone(),
-            path.iter()
-                .map(|s| serde_json::json!({"Ident": [s, 0]}))
-                .collect::<Vec<_>>(),
-            true,
-        )
-    };
     let mut ffi_type = serde_json::json!({
         "def_id": 1,
         "item_meta": meta(&["libffi_sys", "ffi_type"]),
@@ -12454,29 +12318,8 @@ fn dest_overlay_accepts_c_struct_with_nested_raw_pointers() {
         "locals": {"arg_count": 0, "locals": []}, "body": [], "span": span
     }))
     .unwrap();
-    let dont_look_inside = std::collections::HashSet::new();
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
-    let tombstoned_leaves = std::collections::HashSet::new();
-    let gc_struct_ids = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
-    let lowering = Lowering::new(
-        &llbc,
-        "fixture".into(),
-        &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        None,
-        &dont_look_inside,
-        crate::front::mir::empty_hint_set(),
-        &tombstoned_leaves,
-        &gc_struct_ids,
-        super::no_immutable_fields(),
-        &std::collections::HashSet::<String>::new(),
-        &accum,
-        &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
-        false,
-        false,
-    )
-    .unwrap();
+    let inputs = crate::front::mir::tests::LoweringInputs::new(&llbc);
+    let lowering = inputs.lowering(&llbc, &body, "fixture");
     let dest = TyRef::Other(serde_json::json!({"RawPtr": [adt_node(0), "Mut"]}).into());
     let ptr_ty = lowering
         .dest_overlay_ptr_lltype(&dest, GcKind::Raw)
@@ -12973,29 +12816,8 @@ fn resolve_aggregate_adt_uses_dest_ty_generics_when_head_is_bare_id() {
         "locals": {"arg_count": 0, "locals": []}, "body": [], "span": span
     }))
     .unwrap();
-    let dont_look_inside = std::collections::HashSet::new();
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
-    let tombstoned = std::collections::HashSet::new();
-    let gc_struct_ids_llbc = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
-    let lowering = super::Lowering::new(
-        &llbc,
-        "fixture".into(),
-        &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        None,
-        &dont_look_inside,
-        crate::front::mir::empty_hint_set(),
-        &tombstoned,
-        &gc_struct_ids_llbc,
-        super::no_immutable_fields(),
-        &std::collections::HashSet::<String>::new(),
-        &accum,
-        &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
-        false,
-        false,
-    )
-    .unwrap();
+    let inputs = crate::front::mir::tests::LoweringInputs::new(&llbc);
+    let lowering = inputs.lowering(&llbc, &body, "fixture");
     let kind = serde_json::json!({"Adt": [0, 1]});
     let dest = |signed: bool| {
         TyRef::Other(
@@ -13048,29 +12870,8 @@ fn resolve_aggregate_adt_result_err_dest_ty_scalar_keeps_suffix() {
         "locals": {"arg_count": 0, "locals": []}, "body": [], "span": span
     }))
     .unwrap();
-    let dont_look_inside = std::collections::HashSet::new();
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
-    let tombstoned = std::collections::HashSet::new();
-    let gc_struct_ids_llbc = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
-    let lowering = super::Lowering::new(
-        &llbc,
-        "fixture".into(),
-        &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        None,
-        &dont_look_inside,
-        crate::front::mir::empty_hint_set(),
-        &tombstoned,
-        &gc_struct_ids_llbc,
-        super::no_immutable_fields(),
-        &std::collections::HashSet::<String>::new(),
-        &accum,
-        &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
-        false,
-        false,
-    )
-    .unwrap();
+    let inputs = crate::front::mir::tests::LoweringInputs::new(&llbc);
+    let lowering = inputs.lowering(&llbc, &body, "fixture");
     let kind = serde_json::json!({"Adt": [0, 1]});
     let dest = TyRef::Other(
         serde_json::json!({
@@ -13119,29 +12920,9 @@ fn resolve_aggregate_adt_control_flow_continue_matches_field_intern_identity() {
         "locals": {"arg_count": 0, "locals": []}, "body": [], "span": span
     }))
     .unwrap();
-    let dont_look_inside = std::collections::HashSet::new();
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
     let tombstoned = std::collections::HashSet::new();
-    let gc_struct_ids_llbc = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
-    let lowering = super::Lowering::new(
-        &llbc,
-        "fixture".into(),
-        &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        None,
-        &dont_look_inside,
-        crate::front::mir::empty_hint_set(),
-        &tombstoned,
-        &gc_struct_ids_llbc,
-        super::no_immutable_fields(),
-        &std::collections::HashSet::<String>::new(),
-        &accum,
-        &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
-        false,
-        false,
-    )
-    .unwrap();
+    let inputs = crate::front::mir::tests::LoweringInputs::new(&llbc);
+    let lowering = inputs.lowering(&llbc, &body, "fixture");
     let kind = serde_json::json!({"Adt": [0, 0]});
     let dest = TyRef::Other(
         serde_json::json!({
@@ -13198,29 +12979,8 @@ fn resolve_aggregate_adt_option_unit_some_payload_is_void() {
         "locals": {"arg_count": 0, "locals": []}, "body": [], "span": span
     }))
     .unwrap();
-    let dont_look_inside = std::collections::HashSet::new();
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
-    let tombstoned = std::collections::HashSet::new();
-    let gc_struct_ids_llbc = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
-    let lowering = super::Lowering::new(
-        &llbc,
-        "fixture".into(),
-        &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        None,
-        &dont_look_inside,
-        crate::front::mir::empty_hint_set(),
-        &tombstoned,
-        &gc_struct_ids_llbc,
-        super::no_immutable_fields(),
-        &std::collections::HashSet::<String>::new(),
-        &accum,
-        &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
-        false,
-        false,
-    )
-    .unwrap();
+    let inputs = crate::front::mir::tests::LoweringInputs::new(&llbc);
+    let lowering = inputs.lowering(&llbc, &body, "fixture");
     let kind = serde_json::json!({"Adt": [0, 1]});
     let dest = TyRef::Other(
         serde_json::json!({
@@ -13295,29 +13055,8 @@ fn resolve_aggregate_adt_rdict_hasher_field_is_void() {
         "locals": {"arg_count": 0, "locals": []}, "body": [], "span": span
     }))
     .unwrap();
-    let dont_look_inside = std::collections::HashSet::new();
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
-    let tombstoned = std::collections::HashSet::new();
-    let gc_struct_ids_llbc = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
-    let lowering = super::Lowering::new(
-        &llbc,
-        "fixture".into(),
-        &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        None,
-        &dont_look_inside,
-        crate::front::mir::empty_hint_set(),
-        &tombstoned,
-        &gc_struct_ids_llbc,
-        super::no_immutable_fields(),
-        &std::collections::HashSet::<String>::new(),
-        &accum,
-        &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
-        false,
-        false,
-    )
-    .unwrap();
+    let inputs = crate::front::mir::tests::LoweringInputs::new(&llbc);
+    let lowering = inputs.lowering(&llbc, &body, "fixture");
     let kind = serde_json::json!({"Adt": [0]});
     let dest = TyRef::Other(
         named_adt(
@@ -13449,29 +13188,10 @@ fn resolve_aggregate_adt_rdict_custom_hasher_fields_are_two_fnptrs() {
         "locals": {"arg_count": 0, "locals": []}, "body": [], "span": span
     }))
     .unwrap();
-    let dont_look_inside = std::collections::HashSet::new();
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
     let tombstoned = std::collections::HashSet::new();
     let gc_struct_ids_llbc = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
-    let lowering = super::Lowering::new(
-        &llbc,
-        "fixture".into(),
-        &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        None,
-        &dont_look_inside,
-        crate::front::mir::empty_hint_set(),
-        &tombstoned,
-        &gc_struct_ids_llbc,
-        super::no_immutable_fields(),
-        &std::collections::HashSet::<String>::new(),
-        &accum,
-        &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
-        false,
-        false,
-    )
-    .unwrap();
+    let lowering_inputs = crate::front::mir::tests::LoweringInputs::new(&llbc);
+    let lowering = lowering_inputs.lowering(&llbc, &body, "fixture");
     let kind = serde_json::json!({"Adt": [0]});
     let dest = TyRef::Other(named_adt(0, vec![adt_node(1), adt_node(2), adt_node(3)]).into());
     let (_path, _leaf, fields, _, _, _) = lowering
@@ -13587,29 +13307,8 @@ fn aggregate_shape_result_ok_stamps_payload_void_for_unit_and_zst() {
         "locals": {"arg_count": 0, "locals": []}, "body": [], "span": span
     }))
     .unwrap();
-    let dont_look_inside = std::collections::HashSet::new();
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
-    let tombstoned = std::collections::HashSet::new();
-    let gc_struct_ids_llbc = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
-    let lowering = super::Lowering::new(
-        &llbc,
-        "fixture".into(),
-        &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        None,
-        &dont_look_inside,
-        crate::front::mir::empty_hint_set(),
-        &tombstoned,
-        &gc_struct_ids_llbc,
-        super::no_immutable_fields(),
-        &std::collections::HashSet::<String>::new(),
-        &accum,
-        &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
-        false,
-        false,
-    )
-    .unwrap();
+    let inputs = crate::front::mir::tests::LoweringInputs::new(&llbc);
+    let lowering = inputs.lowering(&llbc, &body, "fixture");
     let kind = serde_json::json!({"Adt": [0, 0]});
     let dest = |ok: serde_json::Value| {
         TyRef::Other(
@@ -13675,29 +13374,8 @@ fn classify_option_ptr_none(option_decl: serde_json::Value) -> (bool, bool, supe
         "locals": {"arg_count": 0, "locals": []}, "body": [], "span": span
     }))
     .unwrap();
-    let dont_look_inside = std::collections::HashSet::new();
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
-    let tombstoned = std::collections::HashSet::new();
-    let gc_struct_ids_llbc = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
-    let lowering = super::Lowering::new(
-        &llbc,
-        "fixture".into(),
-        &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        None,
-        &dont_look_inside,
-        crate::front::mir::empty_hint_set(),
-        &tombstoned,
-        &gc_struct_ids_llbc,
-        super::no_immutable_fields(),
-        &std::collections::HashSet::<String>::new(),
-        &accum,
-        &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
-        false,
-        false,
-    )
-    .unwrap();
+    let inputs = crate::front::mir::tests::LoweringInputs::new(&llbc);
+    let lowering = inputs.lowering(&llbc, &body, "fixture");
     let dest = TyRef::Other(
         option_adt_node(0, serde_json::json!({"RawPtr": [adt_node(1), "Mut"]})).into(),
     );
@@ -13745,29 +13423,8 @@ fn cow_aggregate_shape(payload: serde_json::Value, n_operands: usize) -> super::
         "locals": {"arg_count": 0, "locals": []}, "body": [], "span": span
     }))
     .unwrap();
-    let dont_look_inside = std::collections::HashSet::new();
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
-    let tombstoned = std::collections::HashSet::new();
-    let gc_struct_ids_llbc = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
-    let lowering = super::Lowering::new(
-        &llbc,
-        "fixture".into(),
-        &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        None,
-        &dont_look_inside,
-        crate::front::mir::empty_hint_set(),
-        &tombstoned,
-        &gc_struct_ids_llbc,
-        super::no_immutable_fields(),
-        &std::collections::HashSet::<String>::new(),
-        &accum,
-        &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
-        false,
-        false,
-    )
-    .unwrap();
+    let inputs = crate::front::mir::tests::LoweringInputs::new(&llbc);
+    let lowering = inputs.lowering(&llbc, &body, "fixture");
     let dest = TyRef::Other(named_adt(0, vec![payload]).into());
     let kind = serde_json::json!({"Adt": [0, 0]});
     lowering
@@ -13862,29 +13519,8 @@ fn classify_option_of_rust_vec(n_operands: usize, variant: u64) -> super::Aggreg
         "locals": {"arg_count": 0, "locals": []}, "body": [], "span": span
     }))
     .unwrap();
-    let dont_look_inside = std::collections::HashSet::new();
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
-    let tombstoned = std::collections::HashSet::new();
-    let gc_struct_ids_llbc = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
-    let lowering = super::Lowering::new(
-        &llbc,
-        "fixture".into(),
-        &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        None,
-        &dont_look_inside,
-        crate::front::mir::empty_hint_set(),
-        &tombstoned,
-        &gc_struct_ids_llbc,
-        super::no_immutable_fields(),
-        &std::collections::HashSet::<String>::new(),
-        &accum,
-        &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
-        false,
-        false,
-    )
-    .unwrap();
+    let inputs = crate::front::mir::tests::LoweringInputs::new(&llbc);
+    let lowering = inputs.lowering(&llbc, &body, "fixture");
     let dest = TyRef::Other(option_adt_node(0, vec_ty).into());
     let kind = serde_json::json!({"Adt": [0, variant]});
     lowering
@@ -14006,29 +13642,8 @@ fn unit_aggregate_is_still_void_const_none() {
         "locals": {"arg_count": 0, "locals": []}, "body": [], "span": span
     }))
     .unwrap();
-    let dont_look_inside = std::collections::HashSet::new();
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
-    let tombstoned = std::collections::HashSet::new();
-    let gc_struct_ids_llbc = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
-    let lowering = super::Lowering::new(
-        &llbc,
-        "fixture".into(),
-        &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        None,
-        &dont_look_inside,
-        crate::front::mir::empty_hint_set(),
-        &tombstoned,
-        &gc_struct_ids_llbc,
-        super::no_immutable_fields(),
-        &std::collections::HashSet::<String>::new(),
-        &accum,
-        &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
-        false,
-        false,
-    )
-    .unwrap();
+    let inputs = crate::front::mir::tests::LoweringInputs::new(&llbc);
+    let lowering = inputs.lowering(&llbc, &body, "fixture");
     let dest = TyRef::Other(option_unit_arg().into());
     assert!(
         super::tyref_is_void_zst(&dest, &llbc),
@@ -14073,29 +13688,8 @@ fn resolve_aggregate_adt_range_inclusive_uses_dest_ty_when_head_is_bare_id() {
         "locals": {"arg_count": 0, "locals": []}, "body": [], "span": span
     }))
     .unwrap();
-    let dont_look_inside = std::collections::HashSet::new();
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
-    let tombstoned = std::collections::HashSet::new();
-    let gc_struct_ids_llbc = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
-    let lowering = super::Lowering::new(
-        &llbc,
-        "fixture".into(),
-        &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        None,
-        &dont_look_inside,
-        crate::front::mir::empty_hint_set(),
-        &tombstoned,
-        &gc_struct_ids_llbc,
-        super::no_immutable_fields(),
-        &std::collections::HashSet::<String>::new(),
-        &accum,
-        &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
-        false,
-        false,
-    )
-    .unwrap();
+    let inputs = crate::front::mir::tests::LoweringInputs::new(&llbc);
+    let lowering = inputs.lowering(&llbc, &body, "fixture");
     let kind = serde_json::json!({"Adt": [0]});
     let dest = |ty: serde_json::Value| {
         TyRef::Other(
@@ -15372,25 +14966,8 @@ fn cast_dest_layout_owner_keeps_the_crate_of_a_withdrawn_stripped_path() {
         Some("a::same::Code".to_string())
     );
 
-    let lowering_stripped = super::Lowering::new(
-        &a,
-        "a".into(),
-        &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        None,
-        &dont_look_inside,
-        crate::front::mir::empty_hint_set(),
-        super::no_tombstoned_leaves(),
-        &gc_struct_ids_a,
-        super::no_immutable_fields(),
-        &std::collections::HashSet::<String>::new(),
-        &accum_a,
-        &super::RootStackAnalyzer::new(&a, &super::RootStackState::new(&a)),
-        false,
-        false,
-    )
-    .unwrap();
+    let inputs = crate::front::mir::tests::LoweringInputs::new(&a);
+    let lowering_stripped = inputs.lowering(&a, &body, "a");
     assert_eq!(
         lowering_stripped.cast_dest_layout_owner(&dest),
         Some("same::Code".to_string())
@@ -15485,12 +15062,6 @@ fn root_bracket_erasure_names_the_pin_a_shadow_stack_len_reads() {
     // `dunder_import_inner` reads a slot with `shadow_stack_len()` and
     // then `shadow_stack_get` of that depth. The len names the pin that
     // runs after every pin already executed.
-    let span = || {
-        serde_json::json!({
-            "data": {"file_id": 0, "beg": {"line": 0, "col": 0}, "end": {"line": 0, "col": 0}},
-            "generated_from_span": null
-        })
-    };
     let ty = || serde_json::json!({"Deduplicated": 0});
     let place = |i: u64| serde_json::json!({"kind": {"Local": i}, "ty": ty()});
     let copy = |i: u64| serde_json::json!({"Read": place(i)});
@@ -15791,12 +15362,6 @@ fn root_bracket_erasure_erases_free_pins_indexed_by_len_after_open() {
     // `shadow_stack_get(base + k)`. Each pin is the k-th slot, the
     // same numbering `pin_roots` uses, and the scope's close rewinds
     // them.
-    let span = || {
-        serde_json::json!({
-            "data": {"file_id": 0, "beg": {"line": 0, "col": 0}, "end": {"line": 0, "col": 0}},
-            "generated_from_span": null
-        })
-    };
     let ty = || serde_json::json!({"Deduplicated": 0});
     let place = |i: u64| serde_json::json!({"kind": {"Local": i}, "ty": ty()});
     let copy = |i: u64| serde_json::json!({"Read": place(i)});
@@ -16044,29 +15609,8 @@ fn option_niche_null_cast_shared_u8_slice_is_window() {
         "locals": {"arg_count": 0, "locals": []}, "body": [], "span": span
     }))
     .unwrap();
-    let dont_look_inside = std::collections::HashSet::new();
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
-    let tombstoned = std::collections::HashSet::new();
-    let gc_struct_ids_llbc = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
-    let lowering = super::Lowering::new(
-        &llbc,
-        "fixture".into(),
-        &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        None,
-        &dont_look_inside,
-        crate::front::mir::empty_hint_set(),
-        &tombstoned,
-        &gc_struct_ids_llbc,
-        super::no_immutable_fields(),
-        &std::collections::HashSet::<String>::new(),
-        &accum,
-        &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
-        false,
-        false,
-    )
-    .unwrap();
+    let inputs = crate::front::mir::tests::LoweringInputs::new(&llbc);
+    let lowering = inputs.lowering(&llbc, &body, "fixture");
     let u8_ty = serde_json::json!({"Scalar": {"Integer": {"Unsigned": "U8"}}});
     let slice = serde_json::json!({"Slice": [u8_ty, null]});
     let option_shared = TyRef::Other(
@@ -16124,29 +15668,8 @@ fn option_niche_null_cast_of_ref_to_raw_struct_is_int() {
         "locals": {"arg_count": 0, "locals": []}, "body": [], "span": span
     }))
     .unwrap();
-    let dont_look_inside = std::collections::HashSet::new();
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
-    let tombstoned = std::collections::HashSet::new();
-    let gc_struct_ids_llbc = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
-    let lowering = super::Lowering::new(
-        &llbc,
-        "fixture".into(),
-        &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        None,
-        &dont_look_inside,
-        crate::front::mir::empty_hint_set(),
-        &tombstoned,
-        &gc_struct_ids_llbc,
-        super::no_immutable_fields(),
-        &std::collections::HashSet::<String>::new(),
-        &accum,
-        &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
-        false,
-        false,
-    )
-    .unwrap();
+    let inputs = crate::front::mir::tests::LoweringInputs::new(&llbc);
+    let lowering = inputs.lowering(&llbc, &body, "fixture");
     let option_mut = TyRef::Other(
         option_adt_node(
             0,
@@ -16665,14 +16188,6 @@ fn gc_mut_ref_option_param_payload_and_reborrow_join_the_cell_set() {
     let mut_i64 = serde_json::json!({"Ref": ["Erased", i64_ty, "Mut"]});
     let option_i64 = option_adt_node(0, mut_i64);
     let unit = serde_json::json!({"Tuple": []});
-    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
-        serde_json::json!({
-            "index": index,
-            "name": name,
-            "span": span,
-            "ty": ty
-        })
-    };
     let gc_body: super::Unstructured = serde_json::from_value(serde_json::json!({
         "span": span,
         "locals": {
@@ -16768,27 +16283,8 @@ fn gc_mut_ref_option_param_payload_and_reborrow_join_the_cell_set() {
         "body": [mir_json::block(&span, serde_json::json!([]), "Return")],
     }))
     .unwrap();
-    let dont_look_inside = std::collections::HashSet::new();
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
-    let mut lowering = super::Lowering::new(
-        &llbc,
-        "fixture::unwrap".into(),
-        &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        None,
-        &dont_look_inside,
-        crate::front::mir::empty_hint_set(),
-        tomb,
-        &gc_struct_ids,
-        super::no_immutable_fields(),
-        &raw_alloc,
-        &accum,
-        &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
-        false,
-        false,
-    )
-    .unwrap();
+    let inputs = crate::front::mir::tests::LoweringInputs::new(&llbc);
+    let mut lowering = inputs.lowering(&llbc, &body, "fixture::unwrap");
     assert!(lowering.gc_mut_ref_option_params.contains(&1));
     assert!(!lowering.gc_mut_ref_params.contains(&1));
     let opt_input = lowering
@@ -16875,9 +16371,6 @@ fn data_tuple_option_some_payload_joins_the_item_cell_repr() {
         false,
     );
     let llbc = llbc_with_types("fixture", vec![option_enum(0), handle, payload], vec![]);
-    let tomb = no_tombstoned_leaves();
-    let gc_struct_ids = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
-    let raw_alloc = std::collections::HashSet::<String>::new();
     let span = serde_json::json!({"data": {
         "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
     }});
@@ -16889,14 +16382,6 @@ fn data_tuple_option_some_payload_joins_the_item_cell_repr() {
         "Adt": {"builtin": "Tuple", "generics": {"types": [option_ty, i64_ty]}}
     });
     let unit = serde_json::json!({"Tuple": []});
-    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
-        serde_json::json!({
-            "index": index,
-            "name": name,
-            "span": span,
-            "ty": ty
-        })
-    };
     let body: super::Unstructured = serde_json::from_value(serde_json::json!({
         "span": span,
         "locals": {
@@ -16911,27 +16396,8 @@ fn data_tuple_option_some_payload_joins_the_item_cell_repr() {
         "body": [mir_json::block(&span, serde_json::json!([]), "Return")],
     }))
     .unwrap();
-    let dont_look_inside = std::collections::HashSet::new();
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
-    let mut lowering = super::Lowering::new(
-        &llbc,
-        "fixture::reload".into(),
-        &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        None,
-        &dont_look_inside,
-        crate::front::mir::empty_hint_set(),
-        tomb,
-        &gc_struct_ids,
-        super::no_immutable_fields(),
-        &raw_alloc,
-        &accum,
-        &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
-        false,
-        false,
-    )
-    .unwrap();
+    let inputs = crate::front::mir::tests::LoweringInputs::new(&llbc);
+    let mut lowering = inputs.lowering(&llbc, &body, "fixture::reload");
 
     let pair_place = serde_json::json!({"kind": {"Local": 1}, "ty": tuple_ty});
     let tuple_item = serde_json::json!({
@@ -17032,14 +16498,6 @@ fn closure_args_tuple_items_join_the_cell_set() {
     }});
     let unit = serde_json::json!({"Tuple": []});
     let typevar_args = serde_json::json!({"TypeVar": {"Bound": [0, 1]}});
-    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
-        serde_json::json!({
-            "index": index,
-            "name": name,
-            "span": span,
-            "ty": ty
-        })
-    };
     let tupled_place = serde_json::json!({"kind": {"Local": 2}, "ty": tuple_ty});
     let cell_item = serde_json::json!({
         "kind": {"Projection": [tupled_place.clone(), {"Field": [null, 0]}]},
@@ -18715,14 +18173,6 @@ fn result_unwrap_or_else_gc_mut_ref_root_case(
     let err_tuple_ty = serde_json::json!({
         "Adt": {"builtin": "Tuple", "generics": {"types": [err_ty]}}
     });
-    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
-        serde_json::json!({
-            "index": index,
-            "name": name,
-            "span": span,
-            "ty": ty
-        })
-    };
     let caller = serde_json::json!({
         "def_id": 0,
         "item_meta": fixture_item_meta(ident_path(&["fixture", "caller"])),
@@ -18792,32 +18242,8 @@ fn result_unwrap_or_else_gc_mut_ref_root_case(
     let llbc = Llbc::from_slice(file.to_string().as_bytes()).expect("unwrap_or_else Llbc parses");
     let fd = llbc.fn_by_id(0).expect("caller FunDecl");
     let body = fd.unstructured().expect("caller body");
-    let tomb = no_tombstoned_leaves();
-    let gc_struct_ids = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
-    let raw_alloc = std::collections::HashSet::<String>::new();
-    let dont_look_inside = std::collections::HashSet::new();
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
-    let root_state = super::RootStackState::new(&llbc);
-    let root_stack = super::RootStackAnalyzer::new(&llbc, &root_state);
-    let mut lowering = super::Lowering::new(
-        &llbc,
-        "fixture::caller".into(),
-        &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        None,
-        &dont_look_inside,
-        crate::front::mir::empty_hint_set(),
-        tomb,
-        &gc_struct_ids,
-        super::no_immutable_fields(),
-        &raw_alloc,
-        &accum,
-        &root_stack,
-        false,
-        false,
-    )
-    .unwrap();
+    let inputs = crate::front::mir::tests::LoweringInputs::new(&llbc);
+    let mut lowering = inputs.lowering(&llbc, &body, "fixture::caller");
     lowering
         .lower_block(0)
         .expect("caller unwrap_or_else block lowers");
@@ -18906,14 +18332,6 @@ fn moved_closure_args_tuple_keeps_mut_ref_cell_projection() {
     }});
     let unit = serde_json::json!({"Tuple": []});
     let typevar_args = serde_json::json!({"TypeVar": {"Bound": [0, 1]}});
-    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
-        serde_json::json!({
-            "index": index,
-            "name": name,
-            "span": span,
-            "ty": ty
-        })
-    };
     let args2_place = serde_json::json!({"kind": {"Local": 3}, "ty": tuple_ty});
     let cell_item = serde_json::json!({
         "kind": {"Projection": [args2_place.clone(), {"Field": [null, 0]}]},
@@ -19052,14 +18470,6 @@ fn data_tuple_storing_incoming_cell_param_keeps_mut_ref_repr_on_write_and_read()
         "Adt": {"builtin": "Tuple", "generics": {"types": [mut_ref.clone(), i64_ty.clone()]}}
     });
     let unit = serde_json::json!({"Tuple": []});
-    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
-        serde_json::json!({
-            "index": index,
-            "name": name,
-            "span": span,
-            "ty": ty
-        })
-    };
     let pair_place = serde_json::json!({"kind": {"Local": 2}, "ty": tuple_ty});
     let pair_item = serde_json::json!({
         "kind": {"Projection": [pair_place.clone(), {"Field": [null, 0]}]},
@@ -19079,27 +18489,8 @@ fn data_tuple_storing_incoming_cell_param_keeps_mut_ref_repr_on_write_and_read()
         "body": [mir_json::block(&span, serde_json::json!([]), "Return")],
     }))
     .unwrap();
-    let dont_look_inside = std::collections::HashSet::new();
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
-    let mut lowering = super::Lowering::new(
-        &llbc,
-        "fixture::data_tuple_cell".into(),
-        &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        None,
-        &dont_look_inside,
-        crate::front::mir::empty_hint_set(),
-        tomb,
-        &gc_struct_ids,
-        super::no_immutable_fields(),
-        &raw_alloc,
-        &accum,
-        &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
-        false,
-        false,
-    )
-    .unwrap();
+    let inputs = crate::front::mir::tests::LoweringInputs::new(&llbc);
+    let mut lowering = inputs.lowering(&llbc, &body, "fixture::data_tuple_cell");
     assert!(lowering.gc_mut_ref_params.contains(&1));
 
     let pair_dest: Place = serde_json::from_value(pair_place).unwrap();
@@ -19240,14 +18631,6 @@ fn tuple_with_more_than_64_fields_preserves_mut_ref_cell_at_index_64() {
     let expected_owner = format!("Tuple{masked_suffix}");
 
     let unit = serde_json::json!({"Tuple": []});
-    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
-        serde_json::json!({
-            "index": index,
-            "name": name,
-            "span": span,
-            "ty": ty
-        })
-    };
     let tuple_place = serde_json::json!({"kind": {"Local": 2}, "ty": tuple_ty});
     let item64 = serde_json::json!({
         "kind": {"Projection": [tuple_place.clone(), {"Field": [null, 64]}]},
@@ -19267,27 +18650,8 @@ fn tuple_with_more_than_64_fields_preserves_mut_ref_cell_at_index_64() {
         "body": [mir_json::block(&span, serde_json::json!([]), "Return")],
     }))
     .unwrap();
-    let dont_look_inside = std::collections::HashSet::new();
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
-    let mut lowering = super::Lowering::new(
-        &llbc,
-        "fixture::wide_tuple".into(),
-        &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        None,
-        &dont_look_inside,
-        crate::front::mir::empty_hint_set(),
-        tomb,
-        &gc_struct_ids,
-        super::no_immutable_fields(),
-        &raw_alloc,
-        &accum,
-        &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
-        false,
-        false,
-    )
-    .unwrap();
+    let inputs = crate::front::mir::tests::LoweringInputs::new(&llbc);
+    let mut lowering = inputs.lowering(&llbc, &body, "fixture::wide_tuple");
     let mut agg_operands: Vec<serde_json::Value> = (0..64)
         .map(|n| serde_json::json!({"Const": [{"Integer": {"Signed": ["I64", n.to_string()]}}, i64_ty]}))
         .collect();
@@ -19356,9 +18720,6 @@ fn multi_assigned_tuple_join_preserves_matching_layout_and_refuses_conflict() {
         false,
     );
     let llbc = llbc_with_types("fixture", vec![option_enum(0), handle, payload], vec![]);
-    let tomb = no_tombstoned_leaves();
-    let gc_struct_ids = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
-    let raw_alloc = std::collections::HashSet::<String>::new();
     let span = serde_json::json!({"data": {
         "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
     }});
@@ -19369,14 +18730,6 @@ fn multi_assigned_tuple_join_preserves_matching_layout_and_refuses_conflict() {
         "Adt": {"builtin": "Tuple", "generics": {"types": [mut_ref.clone(), i64_ty.clone()]}}
     });
     let unit = serde_json::json!({"Tuple": []});
-    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
-        serde_json::json!({
-            "index": index,
-            "name": name,
-            "span": span,
-            "ty": ty
-        })
-    };
     let pair_place = serde_json::json!({"kind": {"Local": 4}, "ty": tuple_ty});
     let make_pair = |local_idx: u64, num: &str| -> Rvalue {
         serde_json::from_value(serde_json::json!({
@@ -19412,27 +18765,8 @@ fn multi_assigned_tuple_join_preserves_matching_layout_and_refuses_conflict() {
         )],
     }))
     .unwrap();
-    let dont_look_inside = std::collections::HashSet::new();
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
-    let mut lowering = super::Lowering::new(
-        &llbc,
-        "fixture::tuple_join".into(),
-        &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        None,
-        &dont_look_inside,
-        crate::front::mir::empty_hint_set(),
-        tomb,
-        &gc_struct_ids,
-        super::no_immutable_fields(),
-        &raw_alloc,
-        &accum,
-        &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
-        false,
-        false,
-    )
-    .unwrap();
+    let inputs = crate::front::mir::tests::LoweringInputs::new(&llbc);
+    let mut lowering = inputs.lowering(&llbc, &body, "fixture::tuple_join");
     assert!(lowering.multi_assigned_locals.contains(&4));
 
     let pair_dest: Place = serde_json::from_value(pair_place.clone()).unwrap();
@@ -19516,14 +18850,6 @@ fn borrowed_tuple_deref_and_escape_guards() {
     let outer_tuple_ty = serde_json::json!({
         "Adt": {"builtin": "Tuple", "generics": {"types": [tuple_ty.clone(), i64_ty.clone()]}}
     });
-    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
-        serde_json::json!({
-            "index": index,
-            "name": name,
-            "span": span,
-            "ty": ty
-        })
-    };
     let pair_place = serde_json::json!({"kind": {"Local": 2}, "ty": tuple_ty});
     let r_place = serde_json::json!({"kind": {"Local": 3}, "ty": ref_tuple_ty});
     let deref_r_field0 = serde_json::json!({
@@ -19551,27 +18877,8 @@ fn borrowed_tuple_deref_and_escape_guards() {
         "body": [mir_json::block(&span, serde_json::json!([]), "Return")],
     }))
     .unwrap();
-    let dont_look_inside = std::collections::HashSet::new();
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
-    let mut lowering = super::Lowering::new(
-        &llbc,
-        "fixture::deref_and_escape".into(),
-        &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        None,
-        &dont_look_inside,
-        crate::front::mir::empty_hint_set(),
-        tomb,
-        &gc_struct_ids,
-        super::no_immutable_fields(),
-        &raw_alloc,
-        &accum,
-        &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
-        false,
-        false,
-    )
-    .unwrap();
+    let inputs = crate::front::mir::tests::LoweringInputs::new(&llbc);
+    let mut lowering = inputs.lowering(&llbc, &body, "fixture::deref_and_escape");
 
     // 1. Build pair = (p, 1)
     let pair_dest: Place = serde_json::from_value(pair_place.clone()).unwrap();
@@ -19721,14 +19028,6 @@ fn moved_generic_closure_args_tuple_keeps_mut_ref_cell_projection() {
     }});
     let unit = serde_json::json!({"Tuple": []});
     let typevar_args = serde_json::json!({"TypeVar": {"Bound": [0, 1]}});
-    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
-        serde_json::json!({
-            "index": index,
-            "name": name,
-            "span": span,
-            "ty": ty
-        })
-    };
     let generic_args2_place = serde_json::json!({"kind": {"Local": 3}, "ty": typevar_args});
     let resolved_args2_place = serde_json::json!({"kind": {"Local": 3}, "ty": tuple_ty});
     let cell_item = serde_json::json!({
@@ -19848,9 +19147,6 @@ fn unconditional_replacement_of_unused_tuple_param_succeeds() {
         false,
     );
     let llbc = llbc_with_types("fixture", vec![option_enum(0), handle, payload], vec![]);
-    let tomb = no_tombstoned_leaves();
-    let gc_struct_ids = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
-    let raw_alloc = std::collections::HashSet::<String>::new();
     let span = serde_json::json!({"data": {
         "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
     }});
@@ -19861,14 +19157,6 @@ fn unconditional_replacement_of_unused_tuple_param_succeeds() {
         "Adt": {"builtin": "Tuple", "generics": {"types": [mut_ref.clone(), i64_ty.clone()]}}
     });
     let unit = serde_json::json!({"Tuple": []});
-    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
-        serde_json::json!({
-            "index": index,
-            "name": name,
-            "span": span,
-            "ty": ty
-        })
-    };
     let pair_place = serde_json::json!({"kind": {"Local": 1}, "ty": tuple_ty});
     let body: super::Unstructured = serde_json::from_value(serde_json::json!({
         "span": span,
@@ -19887,27 +19175,8 @@ fn unconditional_replacement_of_unused_tuple_param_succeeds() {
         )],
     }))
     .unwrap();
-    let dont_look_inside = std::collections::HashSet::new();
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
-    let mut lowering = super::Lowering::new(
-        &llbc,
-        "fixture::unconditional_tuple_param_replace".into(),
-        &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        None,
-        &dont_look_inside,
-        crate::front::mir::empty_hint_set(),
-        tomb,
-        &gc_struct_ids,
-        super::no_immutable_fields(),
-        &raw_alloc,
-        &accum,
-        &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
-        false,
-        false,
-    )
-    .unwrap();
+    let inputs = crate::front::mir::tests::LoweringInputs::new(&llbc);
+    let mut lowering = inputs.lowering(&llbc, &body, "fixture::unconditional_tuple_param_replace");
     let pair_dest: Place = serde_json::from_value(pair_place).unwrap();
     let pair_rv: Rvalue = serde_json::from_value(serde_json::json!({
         "Aggregate": ["Tuple", [
@@ -19960,14 +19229,6 @@ fn partial_reassignment_of_ordinary_tuple_param_conflicts_with_cell_layout() {
         "Adt": {"builtin": "Tuple", "generics": {"types": [mut_ref.clone(), i64_ty.clone()]}}
     });
     let unit = serde_json::json!({"Tuple": []});
-    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
-        serde_json::json!({
-            "index": index,
-            "name": name,
-            "span": span,
-            "ty": ty
-        })
-    };
     let pair_place = serde_json::json!({"kind": {"Local": 1}, "ty": tuple_ty});
     let pair0_deref = serde_json::json!({
         "kind": {
@@ -20122,9 +19383,6 @@ fn borrowed_cell_tuple_ref_return_and_nest_fail_closed() {
         false,
     );
     let llbc = llbc_with_types("fixture", vec![option_enum(0), handle, payload], vec![]);
-    let tomb = no_tombstoned_leaves();
-    let gc_struct_ids = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
-    let raw_alloc = std::collections::HashSet::<String>::new();
     let span = serde_json::json!({"data": {
         "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
     }});
@@ -20138,14 +19396,6 @@ fn borrowed_cell_tuple_ref_return_and_nest_fail_closed() {
     let outer_tuple_ty = serde_json::json!({
         "Adt": {"builtin": "Tuple", "generics": {"types": [ref_tuple_ty.clone(), i64_ty.clone()]}}
     });
-    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
-        serde_json::json!({
-            "index": index,
-            "name": name,
-            "span": span,
-            "ty": ty
-        })
-    };
     let pair_place = serde_json::json!({"kind": {"Local": 2}, "ty": tuple_ty});
     let r_place = serde_json::json!({"kind": {"Local": 3}, "ty": ref_tuple_ty});
     let body: super::Unstructured = serde_json::from_value(serde_json::json!({
@@ -20163,27 +19413,8 @@ fn borrowed_cell_tuple_ref_return_and_nest_fail_closed() {
         "body": [mir_json::block(&span, serde_json::json!([]), "Return")],
     }))
     .unwrap();
-    let dont_look_inside = std::collections::HashSet::new();
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
-    let mut lowering = super::Lowering::new(
-        &llbc,
-        "fixture::borrowed_escape".into(),
-        &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        None,
-        &dont_look_inside,
-        crate::front::mir::empty_hint_set(),
-        tomb,
-        &gc_struct_ids,
-        super::no_immutable_fields(),
-        &raw_alloc,
-        &accum,
-        &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
-        false,
-        false,
-    )
-    .unwrap();
+    let inputs = crate::front::mir::tests::LoweringInputs::new(&llbc);
+    let mut lowering = inputs.lowering(&llbc, &body, "fixture::borrowed_escape");
     let pair_dest: Place = serde_json::from_value(pair_place.clone()).unwrap();
     let pair_rv: Rvalue = serde_json::from_value(serde_json::json!({
         "Aggregate": ["Tuple", [
@@ -20269,9 +19500,6 @@ fn copied_borrow_of_cell_tuple_keeps_deref_cell_and_blocks_escapes() {
         false,
     );
     let llbc = llbc_with_types("fixture", vec![option_enum(0), handle, payload], vec![]);
-    let tomb = no_tombstoned_leaves();
-    let gc_struct_ids = super::harvest_declared_gc_facts(&llbc).gc_struct_ids();
-    let raw_alloc = std::collections::HashSet::<String>::new();
     let span = serde_json::json!({"data": {
         "file_id": 0, "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}
     }});
@@ -20285,14 +19513,6 @@ fn copied_borrow_of_cell_tuple_keeps_deref_cell_and_blocks_escapes() {
     let outer_tuple_ty = serde_json::json!({
         "Adt": {"builtin": "Tuple", "generics": {"types": [ref_tuple_ty.clone(), i64_ty.clone()]}}
     });
-    let local = |index: u64, name: Option<&str>, ty: &serde_json::Value| {
-        serde_json::json!({
-            "index": index,
-            "name": name,
-            "span": span,
-            "ty": ty
-        })
-    };
     let pair_place = serde_json::json!({"kind": {"Local": 2}, "ty": tuple_ty});
     let r_place = serde_json::json!({"kind": {"Local": 3}, "ty": ref_tuple_ty});
     let r2_place = serde_json::json!({"kind": {"Local": 4}, "ty": ref_tuple_ty});
@@ -20312,27 +19532,8 @@ fn copied_borrow_of_cell_tuple_keeps_deref_cell_and_blocks_escapes() {
         "body": [mir_json::block(&span, serde_json::json!([]), "Return")],
     }))
     .unwrap();
-    let dont_look_inside = std::collections::HashSet::new();
-    let accum = super::AccumulatorFacts::build(&llbc, &body);
-    let mut lowering = super::Lowering::new(
-        &llbc,
-        "fixture::copied_borrow_escape".into(),
-        &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        None,
-        &dont_look_inside,
-        crate::front::mir::empty_hint_set(),
-        tomb,
-        &gc_struct_ids,
-        super::no_immutable_fields(),
-        &raw_alloc,
-        &accum,
-        &super::RootStackAnalyzer::new(&llbc, &super::RootStackState::new(&llbc)),
-        false,
-        false,
-    )
-    .unwrap();
+    let inputs = crate::front::mir::tests::LoweringInputs::new(&llbc);
+    let mut lowering = inputs.lowering(&llbc, &body, "fixture::copied_borrow_escape");
     let pair_dest: Place = serde_json::from_value(pair_place.clone()).unwrap();
     let pair_rv: Rvalue = serde_json::from_value(serde_json::json!({
         "Aggregate": ["Tuple", [

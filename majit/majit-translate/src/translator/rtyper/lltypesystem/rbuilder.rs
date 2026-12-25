@@ -6942,6 +6942,7 @@ pub fn rtype_newstringbuilder(hop: &HighLevelOp) -> RTypeResult {
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::rtyping::{called_function, typed_var};
     use crate::translator::rtyper::lltypesystem::lltype::{Array, LowLevelType, PtrTarget};
     use crate::translator::rtyper::rmodel::Repr;
 
@@ -8557,14 +8558,12 @@ mod tests {
         result_lltype: LowLevelType,
         repr: std::sync::Arc<dyn Repr>,
     ) -> crate::translator::rtyper::rtyper::HighLevelOp {
-        use crate::flowspace::model::{Hlvalue, SpaceOperation, Variable};
+        use crate::flowspace::model::{Hlvalue, SpaceOperation};
         let LowLevelType::Ptr(inner) = builder_ptr_lltype.clone() else {
             panic!("builder lltype must be a Ptr");
         };
-        let v_arg = Variable::new();
-        v_arg.set_concretetype(Some(builder_ptr_lltype));
-        let v_result = Variable::new();
-        v_result.set_concretetype(Some(result_lltype));
+        let v_arg = typed_var(builder_ptr_lltype);
+        let v_result = typed_var(result_lltype);
         let hop = crate::translator::rtyper::rtyper::HighLevelOp::new(
             rtyper,
             SpaceOperation::new(
@@ -8603,18 +8602,10 @@ mod tests {
         llops: &std::rc::Rc<std::cell::RefCell<crate::translator::rtyper::rtyper::LowLevelOpList>>,
         helper_name: &str,
     ) {
-        use crate::flowspace::model::Hlvalue;
         let ops = llops.borrow();
         assert_eq!(ops.ops.len(), 1, "expected one direct_call");
         assert_eq!(ops.ops[0].opname, "direct_call");
-        let Hlvalue::Constant(c) = &ops.ops[0].args[0] else {
-            panic!("expected Constant funcptr, got {:?}", ops.ops[0].args[0]);
-        };
-        let dbg = format!("{:?}", c.value);
-        assert!(
-            dbg.contains(helper_name),
-            "expected funcptr '{helper_name}' in {dbg}"
-        );
+        assert_eq!(called_function(&ops.ops[0]), helper_name);
     }
 
     /// rbuilder.py — `rtype_method_getlength` lowers to a single
@@ -8674,18 +8665,15 @@ mod tests {
     /// jit_append/_ll_append/grow tree in L2-full.
     #[test]
     fn stringbuilder_rtype_method_append_emits_direct_call() {
-        use crate::flowspace::model::{Hlvalue, SpaceOperation, Variable};
+        use crate::flowspace::model::{Hlvalue, SpaceOperation};
         let (_ann, rtyper) = setup_rtyper();
         let llops = std::rc::Rc::new(std::cell::RefCell::new(
             crate::translator::rtyper::rtyper::LowLevelOpList::new(rtyper.clone(), None),
         ));
         // args: (builder receiver, str piece).
-        let v_builder = Variable::new();
-        v_builder.set_concretetype(Some(super::STRINGBUILDERPTR.clone()));
-        let v_piece = Variable::new();
-        v_piece.set_concretetype(Some(super::STRPTR.clone()));
-        let v_result = Variable::new();
-        v_result.set_concretetype(Some(LowLevelType::Void));
+        let v_builder = typed_var(super::STRINGBUILDERPTR.clone());
+        let v_piece = typed_var(super::STRPTR.clone());
+        let v_result = typed_var(LowLevelType::Void);
         let hop = crate::translator::rtyper::rtyper::HighLevelOp::new(
             rtyper.clone(),
             SpaceOperation::new(
@@ -8759,21 +8747,18 @@ mod tests {
     #[test]
     fn stringbuilder_rtype_method_append_slice_emits_direct_call() {
         use super::{ConstValue, constant_with_lltype};
-        use crate::flowspace::model::{Hlvalue, SpaceOperation, Variable};
+        use crate::flowspace::model::{Hlvalue, SpaceOperation};
         let (_ann, rtyper) = setup_rtyper();
         let llops = std::rc::Rc::new(std::cell::RefCell::new(
             crate::translator::rtyper::rtyper::LowLevelOpList::new(rtyper.clone(), None),
         ));
         // args: (builder receiver, str piece, start, end); start/end are
         // Signed constants so `inputarg` binds them via `inputconst`.
-        let v_builder = Variable::new();
-        v_builder.set_concretetype(Some(super::STRINGBUILDERPTR.clone()));
-        let v_piece = Variable::new();
-        v_piece.set_concretetype(Some(super::STRPTR.clone()));
+        let v_builder = typed_var(super::STRINGBUILDERPTR.clone());
+        let v_piece = typed_var(super::STRPTR.clone());
         let c_start = constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed);
         let c_end = constant_with_lltype(ConstValue::Int(5), LowLevelType::Signed);
-        let v_result = Variable::new();
-        v_result.set_concretetype(Some(LowLevelType::Void));
+        let v_result = typed_var(LowLevelType::Void);
         let hop = crate::translator::rtyper::rtyper::HighLevelOp::new(
             rtyper.clone(),
             SpaceOperation::new(
@@ -8879,9 +8864,8 @@ mod tests {
         llops: std::rc::Rc<std::cell::RefCell<crate::translator::rtyper::rtyper::LowLevelOpList>>,
         builder_ptr_lltype: LowLevelType,
     ) -> crate::translator::rtyper::rtyper::HighLevelOp {
-        use crate::flowspace::model::{Hlvalue, SpaceOperation, Variable};
-        let v_result = Variable::new();
-        v_result.set_concretetype(Some(builder_ptr_lltype));
+        use crate::flowspace::model::{Hlvalue, SpaceOperation};
+        let v_result = typed_var(builder_ptr_lltype);
         crate::translator::rtyper::rtyper::HighLevelOp::new(
             rtyper,
             SpaceOperation::new(
@@ -8922,13 +8906,12 @@ mod tests {
     /// carries the requested size (200), not the default.
     #[test]
     fn stringbuilder_rtyper_new_with_size_threads_size_into_direct_call() {
-        use crate::flowspace::model::{Hlvalue, SpaceOperation, Variable};
+        use crate::flowspace::model::{Hlvalue, SpaceOperation};
         let (_ann, rtyper) = setup_rtyper();
         let llops = std::rc::Rc::new(std::cell::RefCell::new(
             crate::translator::rtyper::rtyper::LowLevelOpList::new(rtyper.clone(), None),
         ));
-        let v_result = Variable::new();
-        v_result.set_concretetype(Some(super::STRINGBUILDERPTR.clone()));
+        let v_result = typed_var(super::STRINGBUILDERPTR.clone());
         // A `Constant` size arg lets `HighLevelOp.inputarg` short-circuit to
         // `inputconst` without an `args_r` binding — the single operand is all
         // `rtype_builder_new`'s `nb_args() != 0` branch needs.
@@ -8967,13 +8950,12 @@ mod tests {
     /// `rtyper_new` lowers it to a single `direct_call` against `ll_new`.
     #[test]
     fn translate_operation_newstringbuilder_routes_to_rtyper_new() {
-        use crate::flowspace::model::{Hlvalue, SpaceOperation, Variable};
+        use crate::flowspace::model::{Hlvalue, SpaceOperation};
         let (_ann, rtyper) = setup_rtyper();
         let llops = std::rc::Rc::new(std::cell::RefCell::new(
             crate::translator::rtyper::rtyper::LowLevelOpList::new(rtyper.clone(), None),
         ));
-        let v_result = Variable::new();
-        v_result.set_concretetype(Some(super::STRINGBUILDERPTR.clone()));
+        let v_result = typed_var(super::STRINGBUILDERPTR.clone());
         let hop = crate::translator::rtyper::rtyper::HighLevelOp::new(
             rtyper.clone(),
             SpaceOperation::new(
@@ -9043,19 +9025,16 @@ mod tests {
     #[test]
     fn unicodebuilder_rtype_method_append_slice_emits_direct_call() {
         use super::{ConstValue, constant_with_lltype};
-        use crate::flowspace::model::{Hlvalue, SpaceOperation, Variable};
+        use crate::flowspace::model::{Hlvalue, SpaceOperation};
         let (_ann, rtyper) = setup_rtyper();
         let llops = std::rc::Rc::new(std::cell::RefCell::new(
             crate::translator::rtyper::rtyper::LowLevelOpList::new(rtyper.clone(), None),
         ));
-        let v_builder = Variable::new();
-        v_builder.set_concretetype(Some(super::UNICODEBUILDERPTR.clone()));
-        let v_piece = Variable::new();
-        v_piece.set_concretetype(Some(super::UNICODEPTR.clone()));
+        let v_builder = typed_var(super::UNICODEBUILDERPTR.clone());
+        let v_piece = typed_var(super::UNICODEPTR.clone());
         let c_start = constant_with_lltype(ConstValue::Int(0), LowLevelType::Signed);
         let c_end = constant_with_lltype(ConstValue::Int(5), LowLevelType::Signed);
-        let v_result = Variable::new();
-        v_result.set_concretetype(Some(LowLevelType::Void));
+        let v_result = typed_var(LowLevelType::Void);
         let hop = crate::translator::rtyper::rtyper::HighLevelOp::new(
             rtyper.clone(),
             SpaceOperation::new(

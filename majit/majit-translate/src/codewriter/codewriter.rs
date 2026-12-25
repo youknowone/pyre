@@ -4709,6 +4709,7 @@ mod opname_spine_prejit_tests {
     };
     use crate::model::{CallTarget, ExitSwitch, OpKind};
     use crate::parse::CallPath;
+    use crate::test_support::rtyping::initialized_rtyper;
     use crate::translator::rtyper::lltypesystem::lltype::{
         _ptr, _ptr_obj, FuncType, GCREF, LowLevelType, Ptr, PtrTarget, functionptr,
         functionptr_for_graph_with_type,
@@ -4732,7 +4733,6 @@ mod opname_spine_prejit_tests {
     };
     use crate::translator::translator::TranslationContext;
     use majit_ir::descr::{ExtraEffect, OopSpecIndex};
-    use std::rc::Rc;
 
     fn graph_opnames(graph: &FunctionGraph) -> Vec<String> {
         graph
@@ -5154,11 +5154,7 @@ mod opname_spine_prejit_tests {
     /// restricted to `rtyper.lowlevel_helper_graphs`).
     #[test]
     fn opname_spine_stringbuilder_helpers_resolve_by_specialized_graph_path() {
-        let ann = RPythonAnnotator::new(None, None, None, false);
-        let rtyper = Rc::new(RPythonTyper::new(&ann));
-        rtyper
-            .initialize_exceptiondata()
-            .expect("initialize_exceptiondata");
+        let (ann, rtyper) = initialized_rtyper();
 
         let helper = rtyper
             .lowlevel_helper_function_with_builder(

@@ -4,10 +4,7 @@ use majit_charon_reader::{
     ullbc::{CallKind, FunId, RegularCall, TyRef, Unstructured},
 };
 
-use super::{
-    AccumulatorFacts, Lowering, RootStackAnalyzer, RootStackState, deref_callee_fun_decl,
-    harvest_declared_gc_facts, impl_owner_path, no_immutable_fields,
-};
+use super::{Lowering, deref_callee_fun_decl, impl_owner_path};
 
 fn with_fixture_lowering(llbc: &Llbc, f: impl FnOnce(&Lowering<'_>)) {
     with_fixture_lowering_mut(llbc, |lowering| f(lowering));
@@ -21,29 +18,8 @@ fn with_fixture_lowering_mut(llbc: &Llbc, f: impl FnOnce(&mut Lowering<'_>)) {
         "locals": {"arg_count": 0, "locals": []}, "body": [], "span": span
     }))
     .unwrap();
-    let dont_look_inside = std::collections::HashSet::new();
-    let accum = AccumulatorFacts::build(llbc, &body);
-    let tombstoned = std::collections::HashSet::new();
-    let gc_struct_ids_llbc = harvest_declared_gc_facts(llbc).gc_struct_ids();
-    let mut lowering = Lowering::new(
-        llbc,
-        "fixture".into(),
-        &body,
-        crate::HostStaticAddrs::default(),
-        &[],
-        None,
-        &dont_look_inside,
-        crate::front::mir::empty_hint_set(),
-        &tombstoned,
-        &gc_struct_ids_llbc,
-        no_immutable_fields(),
-        &std::collections::HashSet::<String>::new(),
-        &accum,
-        &RootStackAnalyzer::new(llbc, &RootStackState::new(llbc)),
-        false,
-        false,
-    )
-    .unwrap();
+    let inputs = crate::front::mir::tests::LoweringInputs::new(llbc);
+    let mut lowering = inputs.lowering(llbc, &body, "fixture");
     f(&mut lowering);
 }
 

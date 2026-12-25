@@ -5,6 +5,21 @@ use majit_charon_reader::Llbc;
 
 use crate::front::mir::tests::{graph_ops, range_contains_fixture};
 
+fn span() -> serde_json::Value {
+    serde_json::json!({"data": {"file_id": 0,
+    "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}})
+}
+
+fn meta(path: &[&str]) -> serde_json::Value {
+    mir_json::item_meta(
+        &span(),
+        path.iter()
+            .map(|s| serde_json::json!({"Ident": [s, 0]}))
+            .collect::<Vec<_>>(),
+        true,
+    )
+}
+
 /// A specialized copy's leaf matches its template's tail.
 #[test]
 fn a_spec_leaf_matches_its_template_tail() {
@@ -1139,15 +1154,6 @@ fn niche_option_str_ne_lowers_to_string_binop() {
 
     let span = serde_json::json!({"data": {"file_id": 0,
             "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
-    let meta = |path: &[&str]| {
-        mir_json::item_meta(
-            &span,
-            path.iter()
-                .map(|s| serde_json::json!({"Ident": [s, 0]}))
-                .collect::<Vec<_>>(),
-            true,
-        )
-    };
     let generics = mir_json::no_generics();
     let str_ty = serde_json::json!({
         "Adt": {"builtin": "Str", "generics": generics}
@@ -1261,15 +1267,6 @@ fn niche_option_str_ne_lowers_to_string_binop() {
 fn result_partial_eq_fixture(leaf: &str) -> Llbc {
     let span = serde_json::json!({"data": {"file_id": 0,
             "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
-    let meta = |path: &[&str]| {
-        mir_json::item_meta(
-            &span,
-            path.iter()
-                .map(|s| serde_json::json!({"Ident": [s, 0]}))
-                .collect::<Vec<_>>(),
-            true,
-        )
-    };
     let generics = mir_json::no_generics();
     let str_ty = serde_json::json!({
         "Adt": {"builtin": "Str", "generics": generics}
@@ -1539,15 +1536,6 @@ fn result_undecidable_err_payload_declines() {
 fn result_opaque_err_ok_lit_fixture(leaf: &str) -> Llbc {
     let span = serde_json::json!({"data": {"file_id": 0,
             "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
-    let meta = |path: &[&str]| {
-        mir_json::item_meta(
-            &span,
-            path.iter()
-                .map(|s| serde_json::json!({"Ident": [s, 0]}))
-                .collect::<Vec<_>>(),
-            true,
-        )
-    };
     let generics = mir_json::no_generics();
     let str_ty = serde_json::json!({
         "Adt": {"builtin": "Str", "generics": generics}
@@ -1705,15 +1693,6 @@ fn result_opaque_err_eq_ok_lit_lowers_to_disc_switch_and_string_binop() {
 fn result_opaque_err_mut_store_fixture(leaf: &str) -> Llbc {
     let span = serde_json::json!({"data": {"file_id": 0,
             "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
-    let meta = |path: &[&str]| {
-        mir_json::item_meta(
-            &span,
-            path.iter()
-                .map(|s| serde_json::json!({"Ident": [s, 0]}))
-                .collect::<Vec<_>>(),
-            true,
-        )
-    };
     let generics = mir_json::no_generics();
     let str_ty = serde_json::json!({
         "Adt": {"builtin": "Str", "generics": generics}
@@ -1874,15 +1853,6 @@ fn result_opaque_err_mut_store_fixture(leaf: &str) -> Llbc {
 fn result_opaque_err_mut_alias_hop_fixture(leaf: &str) -> Llbc {
     let span = serde_json::json!({"data": {"file_id": 0,
             "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
-    let meta = |path: &[&str]| {
-        mir_json::item_meta(
-            &span,
-            path.iter()
-                .map(|s| serde_json::json!({"Ident": [s, 0]}))
-                .collect::<Vec<_>>(),
-            true,
-        )
-    };
     let generics = mir_json::no_generics();
     let str_ty = serde_json::json!({
         "Adt": {"builtin": "Str", "generics": generics}
@@ -2073,15 +2043,6 @@ fn result_err_kind_fixture(
 ) -> Llbc {
     let span = serde_json::json!({"data": {"file_id": 0,
             "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
-    let meta = |path: &[&str]| {
-        mir_json::item_meta(
-            &span,
-            path.iter()
-                .map(|s| serde_json::json!({"Ident": [s, 0]}))
-                .collect::<Vec<_>>(),
-            true,
-        )
-    };
     let generics = mir_json::no_generics();
     let str_ty = serde_json::json!({
         "Adt": {"builtin": "Str", "generics": generics}
@@ -2187,17 +2148,6 @@ fn result_err_kind_fixture(
 }
 
 fn result_derived_err_fixture() -> Llbc {
-    let span = serde_json::json!({"data": {"file_id": 0,
-            "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
-    let meta = |path: &[&str]| {
-        mir_json::item_meta(
-            &span,
-            path.iter()
-                .map(|s| serde_json::json!({"Ident": [s, 0]}))
-                .collect::<Vec<_>>(),
-            true,
-        )
-    };
     let err_ty = serde_json::json!({"Adt": {"id": 1, "generics": mir_json::no_generics()}});
     result_err_kind_fixture(
         serde_json::json!({"Struct": [
@@ -2242,15 +2192,6 @@ fn non_result_adt_ne_is_unchanged() {
 
     let span = serde_json::json!({"data": {"file_id": 0,
             "beg": {"line": 1, "col": 0}, "end": {"line": 1, "col": 1}}});
-    let meta = |path: &[&str]| {
-        mir_json::item_meta(
-            &span,
-            path.iter()
-                .map(|s| serde_json::json!({"Ident": [s, 0]}))
-                .collect::<Vec<_>>(),
-            true,
-        )
-    };
     let generics = mir_json::no_generics();
     let i32_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I32"}}});
     let choice_ty = serde_json::json!({"Adt": {"id": 0, "generics": mir_json::no_generics()}});

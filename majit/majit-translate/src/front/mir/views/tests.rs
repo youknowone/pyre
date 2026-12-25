@@ -11,6 +11,12 @@ use crate::front::mir::tests::{
     window_usize,
 };
 
+fn generics(types: Vec<serde_json::Value>) -> serde_json::Value {
+    serde_json::json!({
+        "regions": [], "types": types, "const_generics": [], "trait_refs": []
+    })
+}
+
 /// `k = w_bytes_data(key); entries.get(k)` keeps `k` as one `Ptr(STR)`
 /// word (`space.bytes_w` / `BytesDictStrategy.unwrap`). The host
 /// `RDict::get` (`rtype_method_get` → `ll_dict_get`) sees two args.
@@ -463,11 +469,6 @@ fn one_word_copy_struct_vec_projection_is_unsigned_int() {
 
 #[test]
 fn signed_byte_vec_as_ptr_converts_the_header_and_wraps_ccharp() {
-    let generics = |types: Vec<serde_json::Value>| {
-        serde_json::json!({
-            "regions": [], "types": types, "const_generics": [], "trait_refs": []
-        })
-    };
     let i8_ty = serde_json::json!({"Scalar": {"Integer": {"Signed": "I8"}}});
     let vec_ty = serde_json::json!({
         "Adt": {"id": 0, "generics": generics(vec![i8_ty.clone()])}
@@ -620,11 +621,6 @@ fn native_kind_none_vec_spelling_matches_header_vecs() {
 fn str_view_item_vec_new_retargets_to_the_vec_helper() {
     use majit_ir::rvec::{VecItemKind, VecOp, vec_helper_path};
 
-    let generics = |types: Vec<serde_json::Value>| {
-        serde_json::json!({
-            "regions": [], "types": types, "const_generics": [], "trait_refs": []
-        })
-    };
     let str_ref = serde_json::json!({
         "Ref": ["Erased", {"Adt": {"builtin": "Str"}}, "Shared"]
     });
@@ -688,11 +684,6 @@ fn str_view_item_vec_new_retargets_to_the_vec_helper() {
 
 #[test]
 fn payload_enum_vec_deref_stays_residual() {
-    let generics = |types: Vec<serde_json::Value>| {
-        serde_json::json!({
-            "regions": [], "types": types, "const_generics": [], "trait_refs": []
-        })
-    };
     let slot_ty = serde_json::json!({
         "Adt": {"id": 1, "generics": generics(vec![])}
     });
