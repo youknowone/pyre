@@ -262,7 +262,7 @@ pub unsafe fn convert_array_from_object(
         }
         unsafe {
             // `copy_string_to_raw` — residual memcpy of the initializer.
-            misc::raw_memcopy_opaque(s.as_ptr() as usize, cdata as usize, s.len());
+            misc::copy_string_to_raw(w_ob, cdata as usize, 0, s.len());
             if n != ct.length {
                 cdata.offset(n as isize).write(0);
             }
@@ -745,7 +745,7 @@ unsafe fn accept_movable_str(
         // `misc.py write_string_as_charp` is `@jit.dont_look_inside`; the
         // copy is its opaque half, taken because the collector may move the
         // bytes and there is no non-moving pin.
-        misc::raw_memcopy_opaque(value.as_ptr() as usize, buf, value.len());
+        misc::copy_string_to_raw(w_ob, buf, 0, value.len());
         (buf as *mut u8).add(value.len()).write(0);
         cdataobj::raw_write_ptr(cdata as usize, buf);
         set_mustfree_flag(cdata, MUSTFREE_FREE);
