@@ -83200,6 +83200,244 @@ fn look_inside_bump_of_generic_owner_field_interior_passes_parent() {
     );
 }
 
+/// `struct Lock { _lock: *mut Raw }`, the one-word struct `Obj` inlines.
+fn lock_struct_decls(lock_id: u64, raw_id: u64) -> Vec<serde_json::Value> {
+    vec![
+        interior_struct(
+            lock_id,
+            &["rlib", "Lock"],
+            &[("_lock", interior_raw_mut(interior_adt(raw_id)))],
+            8,
+            &[0],
+            false,
+        ),
+        serde_json::json!({
+            "def_id": raw_id,
+            "item_meta": interior_meta(&["rlib", "Raw"], false),
+            "kind": "Opaque"
+        }),
+    ]
+}
+
+/// `Obj { owner: i64, lock: Lock }` with `lock` at offset 8.
+fn lock_owner_decls() -> Vec<serde_json::Value> {
+    let mut decls = vec![interior_struct(
+        0,
+        &["fixture", "Obj"],
+        &[("owner", interior_i64()), ("lock", interior_adt(1))],
+        16,
+        &[0, 8],
+        false,
+    )];
+    decls.extend(lock_struct_decls(1, 2));
+    decls
+}
+
+/// `fn call_word(obj: &Obj) -> *mut Raw { word(&obj.lock) }`; `word` is
+/// function 1.
+fn call_word_of_lock_fun() -> serde_json::Value {
+    let obj_ty = interior_adt(0);
+    let lock_ty = interior_adt(1);
+    let raw_ptr = interior_raw_mut(interior_adt(2));
+    let obj_ref = shared_ref(&obj_ty);
+    let lock_ref = shared_ref(&lock_ty);
+    interior_caller(
+        "call_word",
+        1,
+        vec![obj_ref.clone()],
+        raw_ptr.clone(),
+        vec![
+            interior_local(0, None, &raw_ptr),
+            interior_local(1, Some("obj"), &obj_ref),
+            interior_local(2, Some("p"), &lock_ref),
+        ],
+        vec![
+            interior_bb(
+                vec![assign_shared_field_borrow(
+                    interior_place(2, &lock_ref),
+                    interior_field(1, &obj_ref, &obj_ty, &lock_ty, 1),
+                )],
+                interior_call(
+                    1,
+                    vec![interior_copy(interior_place(2, &lock_ref))],
+                    interior_place(0, &raw_ptr),
+                    1,
+                    2,
+                ),
+            ),
+            interior_bb(vec![], interior_return()),
+            interior_bb(vec![], interior_unwind()),
+        ],
+    )
+}
+
+/// `fn word(lock: &Lock) -> *mut Raw { lock._lock }`.
+fn word_of_lock_fun(def_id: u64, lock_id: u64, raw_id: u64) -> serde_json::Value {
+    let lock_ty = interior_adt(lock_id);
+    let raw_ptr = interior_raw_mut(interior_adt(raw_id));
+    let lock_ref = shared_ref(&lock_ty);
+    interior_fun(
+        def_id,
+        "word",
+        1,
+        vec![lock_ref.clone()],
+        raw_ptr.clone(),
+        vec![
+            interior_local(0, None, &raw_ptr),
+            interior_local(1, Some("lock"), &lock_ref),
+        ],
+        vec![interior_bb(
+            vec![interior_assign(
+                interior_place(0, &raw_ptr),
+                interior_use(interior_field(1, &lock_ref, &lock_ty, &raw_ptr, 0)),
+            )],
+            interior_return(),
+        )],
+    )
+}
+
+/// The crate that defines `Lock` and `word`. It has no `Obj`.
+pub(crate) fn lock_word_defining_llbc() -> Llbc {
+    llbc_with_types(
+        "fixture",
+        lock_struct_decls(0, 1),
+        vec![word_of_lock_fun(0, 0, 1)],
+    )
+}
+
+/// The crate that defines `Obj` and imports `word`.
+pub(crate) fn lock_word_caller_llbc() -> Llbc {
+    let lock_ref = shared_ref(&interior_adt(1));
+    llbc_with_types(
+        "app",
+        lock_owner_decls(),
+        vec![
+            call_word_of_lock_fun(),
+            interior_opaque(
+                1,
+                &["fixture", "word"],
+                vec![lock_ref],
+                interior_raw_mut(interior_adt(2)),
+            ),
+        ],
+    )
+}
+
+fn field_reads<'a>(ops: &[&'a SpaceOperation]) -> Vec<(&'a str, bool)> {
+    ops.iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::FieldRead { field, .. } => Some((field.name.as_str(), field.taken_by_address)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Look-inside `word(&obj.lock)` of an inlined struct field: the argument is
+/// the parent, and the copy of `word` reads `lock._lock` off it
+/// (`InteriorPtrRepr.rtype_getattr`). No address of the field is taken.
+#[test]
+fn look_inside_borrow_of_inlined_struct_field_passes_parent() {
+    let llbc = llbc_with_types(
+        "fixture",
+        lock_owner_decls(),
+        vec![call_word_of_lock_fun(), word_of_lock_fun(1, 1, 2)],
+    );
+    let (graph, cache) =
+        super::lower_function_with_binding_cache(&llbc, "call_word").expect("lower call_word");
+    let ops = graph_ops(&graph);
+    let obj = graph
+        .block(graph.startblock)
+        .inputargs
+        .first()
+        .expect("obj is the first inputarg");
+    let args: Vec<_> = ops
+        .iter()
+        .filter_map(|op| match &op.kind {
+            OpKind::Call { target, args, .. } if call_target_leaf_starts_with(target, "word") => {
+                Some(args.iter().map(LinkArg::as_variable).collect::<Vec<_>>())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(args, vec![vec![Some(obj)]], "ops={ops:?}");
+    assert_eq!(field_reads(&ops), vec![], "ops={ops:?}");
+
+    let copies = cache.graphs_for_fn(1);
+    assert_eq!(copies.len(), 1, "one BindingKey copy of word");
+    let copy_ops = graph_ops(copies[0]);
+    assert_eq!(
+        field_reads(&copy_ops),
+        vec![("lock._lock", false)],
+        "ops={copy_ops:?}"
+    );
+}
+
+/// A callee with no graph takes the address itself, so the borrow stays a
+/// `taken_by_address` read (`rewrite_op_getsubstruct`), never the parent.
+#[test]
+fn residual_borrow_of_inlined_struct_field_keeps_the_address_read() {
+    let graph =
+        crate::test_support::lower_function(&lock_word_caller_llbc(), "call_word").expect("lower");
+    let ops = graph_ops(&graph);
+    assert_eq!(field_reads(&ops), vec![("lock", true)], "ops={ops:?}");
+    let address = ops
+        .iter()
+        .find(|op| matches!(&op.kind, OpKind::FieldRead { .. }))
+        .and_then(|op| op.result.as_ref());
+    assert!(
+        ops.iter().any(|op| matches!(
+            &op.kind,
+            OpKind::Call { target, args, .. }
+                if call_target_leaf_starts_with(target, "word")
+                    && args.first().and_then(LinkArg::as_variable) == address
+        )),
+        "the call takes that address; ops={ops:?}"
+    );
+}
+
+/// `fn lock_of(obj: &Obj) -> &Lock { &obj.lock }` returns the address.
+#[test]
+fn returned_borrow_of_inlined_struct_field_is_the_address() {
+    let obj_ty = interior_adt(0);
+    let lock_ty = interior_adt(1);
+    let obj_ref = shared_ref(&obj_ty);
+    let lock_ref = shared_ref(&lock_ty);
+    let fun = interior_fun(
+        0,
+        "lock_of",
+        1,
+        vec![obj_ref.clone()],
+        lock_ref.clone(),
+        vec![
+            interior_local(0, None, &lock_ref),
+            interior_local(1, Some("obj"), &obj_ref),
+            interior_local(2, Some("p"), &lock_ref),
+        ],
+        vec![interior_bb(
+            vec![
+                assign_shared_field_borrow(
+                    interior_place(2, &lock_ref),
+                    interior_field(1, &obj_ref, &obj_ty, &lock_ty, 1),
+                ),
+                interior_assign(
+                    interior_place(0, &lock_ref),
+                    interior_use(interior_place(2, &lock_ref)),
+                ),
+            ],
+            interior_return(),
+        )],
+    );
+    let llbc = llbc_with_types("fixture", lock_owner_decls(), vec![fun]);
+    let graph = crate::test_support::lower_function(&llbc, "lock_of").expect("lower lock_of");
+    let ops = graph_ops(&graph);
+    assert_eq!(field_reads(&ops), vec![("lock", true)], "ops={ops:?}");
+    assert_eq!(
+        graph.return_binding,
+        crate::model::GraphReturnBinding::One,
+        "the caller sees a plain word"
+    );
+}
+
 /// Same `FieldInteriorDictKey` shares one `cachedgraph`; a different field
 /// is another copy (`specialize_argtype`).
 #[test]
