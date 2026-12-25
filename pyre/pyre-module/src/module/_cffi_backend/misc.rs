@@ -477,10 +477,13 @@ pub unsafe fn read_raw_longdouble_data(target: *const u8) -> f64 {
     unsafe { pyre_cffi_read_long_double(target.cast::<c_char>()) }
 }
 
-/// `misc.py write_raw_longdouble_data` widened from a `double`.
+/// `misc.py write_raw_longdouble_data` widened from a `double`. The JIT has
+/// no `long double` kind (`policy.py contains_unsupported_variable_type`), so
+/// it calls this function instead of looking inside.
 ///
 /// # Safety
 /// `target` must point at `sizeof(long double)` writable bytes.
+#[majit_macros::dont_look_inside]
 pub unsafe fn write_raw_longdouble_data(target: *mut u8, source: f64) {
     unsafe { pyre_cffi_write_long_double(target.cast::<c_char>(), source) }
 }
