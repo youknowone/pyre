@@ -546,12 +546,9 @@ macro_rules! pin_table_and_entries {
         if !entries.is_null() {
             crate::gc_hook::gc_store_write_barrier(entries as crate::gc_hook::GCREF);
         }
-        // A stack table is not a GC object: only a collector-owned table
-        // takes the barrier (`framework.py` emits it for GC stores alone).
+        // The table may be a stack temporary, which takes no barrier.
         let table = &*$d as *const _ as crate::gc_hook::GCREF;
-        if crate::gc_hook::try_gc_owns_object(table) {
-            crate::gc_hook::gc_store_write_barrier(table);
-        }
+        crate::gc_hook::gc_store_write_barrier_if_owned(table);
         crate::gc_roots::pin_root_if_owned(table as crate::PyObjectRef);
         entries_slot
     }};
@@ -1306,11 +1303,16 @@ impl<K, V, S> RDict<K, V, S> {
     /// a callee through its native address, so an entry reference returned by
     /// a call is a raw address there and not the `{ptr, index}` pair of
     /// `InteriorPtrRepr`.
+    ///
+    /// `framework.py` `transform_generic_set` runs for a GC pointer value
+    /// alone, so a value without one stores with no barrier.
     pub fn set_slot_value(&mut self, slot: usize, value: V)
     where
-        V: Copy,
+        V: Copy + GcRefOffsets,
     {
-        self.barrier_entries();
+        if V::NEEDS_WRITE_BARRIER {
+            self.barrier_entries();
+        }
         unsafe { (*self.entry_ptr().add(slot)).value = value };
     }
 
@@ -2005,15 +2007,6 @@ fn ll_dict_setitem_lookup_done_orig<K, V, S>(
     if d.index_len() == 0 {
         return;
     }
-    // `_ll_dict_setitem_lookup_done` livevars: `key` and `value` survive
-    // `ll_dict_grow` / `ll_dict_resize`. The transformer inserts
-    // `push_roots` around `_ll_malloc_entries`; without that bracket the
-    // pair's GC words stay in this frame and the write below stores the
-    // pre-move address (`ll_arraycopy` of an unrooted nursery key copies
-    // interiors). Same pin/reload as `map_keys_preserving_layout`.
-    let _roots = crate::gc_roots::push_roots();
-    let key_base = pin_key_gc_refs(&key);
-    let value_base = pin_key_gc_refs(&value);
     let mut reindexed = false;
     let mut rc = d.resize_counter - 3;
     // `_ll_malloc_entries` may collect (`ll_dict_grow` /
@@ -2024,8 +2017,9 @@ fn ll_dict_setitem_lookup_done_orig<K, V, S>(
     // allocates nothing.
     if d.num_ever_used_items == d.allocated_len() || rc <= 0 {
         let _roots = crate::gc_roots::push_roots();
-        let value_slot = _roots.pin_roots(&[value.gc_word() as PyObjectRef]);
-        let key_slot = _roots.pin_roots(&[key.gc_word() as PyObjectRef]);
+        let value_slot =
+            _roots.pin_roots(&[value.gc_word() as PyObjectRef, key.gc_word() as PyObjectRef]);
+        let key_slot = value_slot + 1;
         let entries_slot = d.pin_table_and_entries();
         if d.num_ever_used_items == d.allocated_len() {
             reindexed = ll_dict_grow(d);
@@ -2057,15 +2051,17 @@ fn ll_dict_setitem_lookup_done_orig<K, V, S>(
         d.insert_clean(hash, slot);
     }
     d.resize_counter = rc;
-    let key = reload_key_gc_refs(key, key_base);
-    let value = reload_key_gc_refs(value, value_base);
     let slot = d.num_ever_used_items;
     // `_ll_dict_setitem_lookup_done`: `entry.key = key`, `entry.value =
     // value`, ... on the `GcArray(Struct)` item. Each is a
     // `setinteriorfield_gc` that the backend rewrite barriers; a
     // whole-struct copy would be a residual store with no barrier.
+    // A pair without a GC pointer has no such store. `d.entries` itself was
+    // barriered when it was installed (`barrier_dicttable`).
     // The entry address stays inside this body (see `set_slot_value`).
-    d.barrier_entries();
+    if K::NEEDS_WRITE_BARRIER || V::NEEDS_WRITE_BARRIER {
+        d.barrier_entries();
+    }
     unsafe {
         let entry = d.entry_ptr().add(slot);
         (*entry).key = key;
@@ -2503,8 +2499,9 @@ where
         let _roots = crate::gc_roots::push_roots();
         let mut key = key;
         let mut value = value;
-        let value_slot = _roots.pin_roots(&[value.gc_word() as PyObjectRef]);
-        let key_slot = _roots.pin_roots(&[key.gc_word() as PyObjectRef]);
+        let value_slot =
+            _roots.pin_roots(&[value.gc_word() as PyObjectRef, key.gc_word() as PyObjectRef]);
+        let key_slot = value_slot + 1;
         let entries_slot = pin_table_and_entries!(self);
         let i = unsafe { ll_dict_lookup_store(self, hash, &key) };
         reload_table_and_entries!(self, entries_slot);
@@ -2541,15 +2538,23 @@ where
         let _roots = crate::gc_roots::push_roots();
         let mut key = key;
         let mut value = value;
-        let value_slot = _roots.pin_roots(&[value.gc_word() as PyObjectRef]);
-        let key_slot = _roots.pin_roots(&[key.gc_word() as PyObjectRef]);
+        let value_slot =
+            _roots.pin_roots(&[value.gc_word() as PyObjectRef, key.gc_word() as PyObjectRef]);
+        let key_slot = value_slot + 1;
         // The table pins are spelled out here (not a call) so this bracket erases (framework.py push_roots).
         let entries_slot = pin_table_and_entries!(self);
         let hash = S::keyhash(self, key);
         reload_table_and_entries!(self, entries_slot);
+        key = key.with_gc_word(_roots.get(key_slot) as GCREF);
+        // The same livevars stay live across the lookup, so one bracket holds
+        // them for both calls (`shadowcolor.py` `move_pushes_earlier` drops
+        // the second push of an unchanged root).
+        publish_table_to_pin!(self, entries_slot);
+        let i = unsafe { ll_dict_lookup_store(self, hash, &key) };
+        reload_table_and_entries!(self, entries_slot);
         value = value.with_gc_word(_roots.get(value_slot) as GCREF);
         key = key.with_gc_word(_roots.get(key_slot) as GCREF);
-        self.setitem_with_hash_unjitted(hash, key, value);
+        ll_dict_setitem_lookup_done(self, hash, i, key, value);
     }
 
     /// `ll_dict_setdefault` (rordereddict.py) — `d.keyhash(key)`, one
@@ -2573,8 +2578,11 @@ where
         let _roots = crate::gc_roots::push_roots();
         let mut key = key;
         let mut default = default;
-        let value_slot = _roots.pin_roots(&[default.gc_word() as PyObjectRef]);
-        let key_slot = _roots.pin_roots(&[key.gc_word() as PyObjectRef]);
+        let value_slot = _roots.pin_roots(&[
+            default.gc_word() as PyObjectRef,
+            key.gc_word() as PyObjectRef,
+        ]);
+        let key_slot = value_slot + 1;
         let entries_slot = pin_table_and_entries!(self);
         let index = unsafe { ll_dict_lookup_store(self, hash, &key) };
         reload_table_and_entries!(self, entries_slot);
@@ -2610,8 +2618,9 @@ where
         let _roots = crate::gc_roots::push_roots();
         let mut key = key;
         let mut value = value;
-        let value_slot = _roots.pin_roots(&[value.gc_word() as PyObjectRef]);
-        let key_slot = _roots.pin_roots(&[key.gc_word() as PyObjectRef]);
+        let value_slot =
+            _roots.pin_roots(&[value.gc_word() as PyObjectRef, key.gc_word() as PyObjectRef]);
+        let key_slot = value_slot + 1;
         let entries_slot = pin_table_and_entries!(self);
         let hash = self.hash_of(key);
         reload_table_and_entries!(self, entries_slot);
@@ -2629,8 +2638,9 @@ where
         let _roots = crate::gc_roots::push_roots();
         let mut key = key;
         let mut value = value;
-        let value_slot = _roots.pin_roots(&[value.gc_word() as PyObjectRef]);
-        let key_slot = _roots.pin_roots(&[key.gc_word() as PyObjectRef]);
+        let value_slot =
+            _roots.pin_roots(&[value.gc_word() as PyObjectRef, key.gc_word() as PyObjectRef]);
+        let key_slot = value_slot + 1;
         let entries_slot = pin_table_and_entries!(self);
         if self.index_len() == 0 {
             if !ll_dict_create_initial_index(self) {
