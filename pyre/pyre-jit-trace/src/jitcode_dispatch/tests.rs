@@ -2656,6 +2656,41 @@ fn a_promoted_switch_disc_does_not_join_sibling_arms() {
     assert!(!summary.body_not_walked);
 }
 
+/// A guard inside the arm a promoted `switch` took resumes inside that arm,
+/// so the scan has to reach it. The sibling arm stays out of the answer.
+#[test]
+fn a_resume_inside_a_promoted_switch_arm_is_walked() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    let symbolic = majit_jitcode::codewriter::call::symbolic_fnaddr_for_segments(["__len"]);
+    let table = insns_opname_to_byte();
+    let mut code = vec![table["int_guard_value/i"], 0, table["switch/id"], 0, 0, 0];
+    code.extend(unreachable_op());
+    let clean_arm = code.len();
+    code.extend(void_return());
+    let blocked_arm = code.len();
+    code.extend(residual_call_with_funcbox(2));
+    code.extend(void_return());
+
+    let descr_refs = switch_descr_pool(&[(0, clean_arm), (1, blocked_arm)]);
+    let resume = |pc| {
+        super::inline_call::summarize_body_blockers_resume_in(
+            pc,
+            &code,
+            1,
+            &[0x1234_5678, symbolic],
+            &descr_refs,
+        )
+    };
+    let clean = resume(clean_arm);
+    assert!(!clean.body_not_walked);
+    assert_eq!(clean.blocker_effect_free, None);
+    assert_eq!(clean.blocker_after_effect, None);
+
+    let blocked = resume(blocked_arm);
+    assert!(!blocked.body_not_walked);
+    assert_eq!(blocked.blocker_effect_free, Some(symbolic));
+}
+
 /// An `abort` only in a handler that protects an earlier call is not a
 /// resume blocker past that catch. `bhimpl_catch_exception` is
 /// fallthrough, so resume at the catch also skips the completed call's
