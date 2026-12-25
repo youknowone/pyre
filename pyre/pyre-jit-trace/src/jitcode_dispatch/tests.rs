@@ -30355,6 +30355,53 @@ fn helper_unjournaled_residual_then_later_abort_converts() {
     );
 }
 
+/// The aborting helper applied nothing, but its caller did, and that caller's
+/// CALL resumes by dest-write: no CALL on the driver is run again, and the
+/// walk around it cannot cut the effect. The live framestack converts.
+#[test]
+fn helper_abort_under_a_dest_write_call_converts_after_a_caller_effect() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    let _clear = ClearKeepResidualNestedAbort;
+    let int_add = *insns_opname_to_byte()
+        .get("int_add/ii>i")
+        .expect("`int_add/ii>i` must be in insns table");
+    let (_, latched, replay_before, replay_after) = probe_nested_helper_later_abort(
+        "dest_write_grandchild_abort",
+        "dest_write_child_effect",
+        |grandchild, child| {
+            super::inline_call::arm_test_dest_write_void_perform_call(
+                child,
+                SubJitCodeBody {
+                    code: Box::leak(Box::new([int_add, 0, 1, 2, int_add, 0, 1, 2])),
+                    num_regs_r: 1,
+                    num_regs_i: 3,
+                    num_regs_f: 0,
+                    constants_i: &[],
+                    constants_r: &[],
+                    constants_f: &[],
+                    jitcode_index: Some(grandchild),
+                },
+            );
+            super::inline_call::arm_test_helper_unjournaled_then_callee_abort(child, grandchild, 4);
+        },
+    );
+    let latched = latched.expect("the live framestack must be latched");
+    let names: Vec<String> = latched
+        .framestack
+        .frames
+        .iter()
+        .map(|frame| frame.jitcode.name().to_string())
+        .collect();
+    assert!(
+        names.ends_with(&[
+            "dest_write_child_effect".to_string(),
+            "dest_write_grandchild_abort".to_string(),
+        ]),
+        "latched frames={names:?}"
+    );
+    assert_eq!(replay_after, replay_before, "no CALL may run again");
+}
+
 /// `try_latch_effectful_helper_child_abort` asks for a resume pc at the
 /// child's executing op (`MIFrame._get_opimpl_method` `self.pc = position`).
 /// That op applied an effect and published no `live_after`, so there is none.
