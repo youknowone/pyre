@@ -18228,7 +18228,7 @@ fn walker_restore_exc_info_operand<Sym: WalkSym>(
 
 /// #62: walker-native speculative specialization for the `STORE_SUBSCR`
 /// helper residual_call (oopspec `StoreSubscr`, void result).  Records the
-/// Resolve the compiled `w_list_setitem_inner` body + the full-body snapshot
+/// Resolve the compiled `setitem_list_index` body + the full-body snapshot
 /// sym.  `None` when the helper is absent from this build (hand fold stays).
 fn orthodox_list_setitem_body_and_sym<Sym: WalkSym>(
     ctx: &WalkContext<'_, '_, Sym>,
@@ -18245,7 +18245,7 @@ fn orthodox_list_setitem_body_and_sym<Sym: WalkSym>(
     Some((sub_body, sym_ptr))
 }
 
-/// Descend `w_list_setitem_inner` the way `orthodox_list_append_commit`
+/// Descend `setitem_list_index` the way `orthodox_list_append_commit`
 /// descends `w_list_append_inner`: pin class/strategy, unbox the index,
 /// walk the lock-free body, journal the displaced element.
 ///
@@ -18347,7 +18347,7 @@ fn try_walker_orthodox_list_setitem<Sym: WalkSym>(
         majit_ir::Value::Ref(majit_ir::GcRef(value_obj as usize)),
     );
 
-    // Helper returns bool; STORE_SUBSCR dest is that return (opcode discards it).
+    // `descr_setitem` returns nothing, as does STORE_SUBSCR.
     let Ok(nested_entry) = orthodox_helper_nested_entry(ctx, op_pc, HelperReturn::CallResult)
     else {
         fbw_store_journal_pop();
@@ -18415,10 +18415,7 @@ fn try_walker_orthodox_list_setitem<Sym: WalkSym>(
         }
     };
     match walk_outcome {
-        DispatchOutcome::SubReturn { result, .. } => {
-            // `w_list_setitem_inner` returns bool; the opcode discards it.
-            let _ = result;
-        }
+        DispatchOutcome::SubReturn { result: None, .. } => {}
         _ => {
             pop_journal(&mut pending);
             ctx.trace_ctx.cut_trace_with_snapshots(pre_fold_pos);
@@ -18444,8 +18441,8 @@ fn try_walker_orthodox_list_setitem<Sym: WalkSym>(
 /// Object storage accepts any value; int storage requires an exact non-bool
 /// int; float storage requires a float-strategy item.
 ///
-/// Walks `w_list_setitem_inner` (the lock-free body, same split as
-/// `w_list_append_inner`). A missing body or an unfinished walk returns
+/// Walks `setitem_list_index`, whose lock-free arm is
+/// `w_list_setitem_inner`. A missing body or an unfinished walk returns
 /// `Ok(None)` so the generic `CALL_MAY_FORCE` residual serves the site.
 /// Negative indices, list subclasses, and strategy mismatches stay on that
 /// residual.

@@ -12530,7 +12530,7 @@ pub(crate) fn dispatch_residual_call_iRd_kind_at<Sym: WalkSym>(
         }
     }
 
-    // STORE_SUBSCR `list[int] = value` walks `w_list_setitem_inner`,
+    // STORE_SUBSCR `list[int] = value` walks `setitem_list_index`,
     // eliding the `CALL_MAY_FORCE` that would force the virtualizable every
     // iteration.  Falls through to the generic residual otherwise (SAFE).
     // Full-body walks only: the eager store rides `FBW_STORE_JOURNAL`,

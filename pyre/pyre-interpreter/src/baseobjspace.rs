@@ -6204,13 +6204,43 @@ pub(crate) unsafe fn setitem_list(
     } else {
         return Err(index_type_error("list", index));
     };
-    if w_list_setitem(obj, idx, value) {
-        Ok(w_none())
-    } else if pyre_object::gc_hook::gc_alloc_failed_pending() {
-        Err(crate::runtime_ops::fetch_memory_error())
+    setitem_list_index(obj, idx, value)?;
+    Ok(w_none())
+}
+
+/// `W_ListObject.descr_setitem` after `getindex_w`: `self.setitem(idx, w_any)`
+/// and its `except IndexError` arm.
+///
+/// Returns nothing, like the method. STORE_SUBSCR descends this body, so a
+/// guard that fails in `w_list_setitem_inner` returns to this frame, which
+/// raises. The lock-free arm is `getitem_list`'s `gil_ready` split.
+///
+/// # Safety
+/// `obj` must point to a valid `W_ListObject`.
+#[inline(never)]
+pub unsafe fn setitem_list_index(
+    obj: PyObjectRef,
+    idx: i64,
+    value: PyObjectRef,
+) -> Result<(), PyError> {
+    let ready = pyre_object::gil_ready::gil_ready_word();
+    let stored = if ready != 0 {
+        w_list_setitem(obj, idx, value)
     } else {
-        Err(PyError::index_error("list index out of range"))
+        pyre_object::listobject::w_list_setitem_inner(obj, idx, value)
+    };
+    if stored {
+        return Ok(());
     }
+    if pyre_object::gc_hook::gc_alloc_failed_pending() {
+        return Err(crate::runtime_ops::fetch_memory_error());
+    }
+    // `W_ListObject.descr_setitem` words this "list index out of range";
+    // 3.15 `list_ass_item` words it as below.
+    Err(crate::error::oefmt_noargs(
+        PyErrorKind::IndexError,
+        "list assignment index out of range",
+    ))
 }
 
 #[inline(never)]

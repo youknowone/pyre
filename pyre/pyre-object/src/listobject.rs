@@ -4903,8 +4903,7 @@ fn list_boxed_getitem(wrapped: PyObjectRef) -> Option<PyObjectRef> {
 }
 
 /// `#[inline(never)]` keeps a unique Charon leaf so
-/// `array_descr_identity` can name `w_list_getitem_inner` the way
-/// `list_setitem_jitcode()` resolves `w_list_setitem_inner`.
+/// `array_descr_identity` can name `w_list_getitem_inner`.
 #[inline(never)]
 pub unsafe fn w_list_getitem_inner(obj: PyObjectRef, index: i64) -> Option<PyObjectRef> {
     let list = &*(obj as *const W_ListObject);
@@ -5403,13 +5402,13 @@ unsafe fn ll_listslice_boxed(obj: PyObjectRef, start: usize, n: usize) -> PyObje
 ///
 /// Supports negative indexing. Returns false if out of bounds.
 ///
+/// Opaque to the tracer for the same reason as [`w_list_getitem`]:
+/// `setitem_list_index` calls the inner while `gil_ready` is still 0.
+///
 /// # Safety
 /// `obj` must point to a valid `W_ListObject`.
+#[majit_macros::dont_look_inside]
 pub unsafe fn w_list_setitem(obj: PyObjectRef, index: i64, value: PyObjectRef) -> bool {
-    // Same wrapper/inner split as `w_list_append`: the store fold descends
-    // the lock-free body.  A `w_list_lock` pair inside that body declines
-    // the sub-walk, and a `dont_look_inside` wrapper would hide the inner
-    // graph from `grab_initial_jitcodes`.
     let _roots = crate::gc_roots::push_roots();
     let root_base = crate::gc_roots::shadow_stack_len();
     crate::gc_roots::publish_roots(&[obj, value]);
