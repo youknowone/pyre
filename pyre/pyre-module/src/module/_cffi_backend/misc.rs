@@ -338,6 +338,18 @@ pub fn raw_memcopy_opaque(source: usize, dest: usize, size: usize) {
     }
 }
 
+/// `rstr.py copy_string_to_raw`: `length` characters of a `bytes` object,
+/// from `srcstart`, into raw memory. The JIT must pass the object itself:
+/// in traced code the character pointer of a string is the string, so an
+/// address computed there names its header.
+#[majit_macros::dont_look_inside_cannot_raise]
+pub fn copy_string_to_raw(w_bytes: PyObjectRef, dst: usize, srcstart: usize, length: usize) {
+    let src = unsafe { pyre_object::bytesobject::w_bytes_data(w_bytes) };
+    unsafe {
+        std::ptr::copy_nonoverlapping(src.as_ptr().add(srcstart), dst as *mut u8, length);
+    }
+}
+
 /// `misc.py read_raw_long_data`.
 ///
 /// # Safety

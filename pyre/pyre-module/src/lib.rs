@@ -926,6 +926,11 @@ fn publish_optional_fnaddrs(entries: &mut Vec<(&'static str, i64)>) {
                 cdataobj::raw_write_ptr as *const (),
             ),
             (
+                "pyre_interpreter::module::_cffi_backend::misc::copy_string_to_raw",
+                "pyre_module::module::_cffi_backend::misc::copy_string_to_raw",
+                misc::copy_string_to_raw as *const (),
+            ),
+            (
                 "pyre_interpreter::module::_cffi_backend::ctypeptr::open_files_contains",
                 "pyre_module::module::_cffi_backend::ctypeptr::open_files_contains",
                 ctypeptr::open_files_contains as *const (),
@@ -1000,6 +1005,11 @@ mod tests {
                 "pyre_module::module::_cffi_backend::cdataobj::raw_write_ptr",
                 "pyre_interpreter::module::_cffi_backend::cdataobj::raw_write_ptr",
                 crate::module::_cffi_backend::cdataobj::raw_write_ptr as *const () as usize as i64,
+            ),
+            (
+                "pyre_module::module::_cffi_backend::misc::copy_string_to_raw",
+                "pyre_interpreter::module::_cffi_backend::misc::copy_string_to_raw",
+                crate::module::_cffi_backend::misc::copy_string_to_raw as *const () as usize as i64,
             ),
             (
                 "pyre_module::module::_cffi_backend::ctypeptr::open_files_contains",
