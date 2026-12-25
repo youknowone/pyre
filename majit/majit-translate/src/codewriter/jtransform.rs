@@ -33235,6 +33235,59 @@ mod tests {
         );
     }
 
+    /// `StringRepr.lowleveltype` is one layout per variable: a join is the
+    /// rust-heap header only when every definition that reaches it is.
+    #[test]
+    fn a_join_is_a_rust_heap_value_only_when_every_definition_is() {
+        type Recognise = fn(&FunctionGraph, &crate::flowspace::model::Variable) -> bool;
+        let string: Recognise = crate::front::mir::interpolant_is_rust_heap_string;
+        let vec_string: Recognise = crate::front::mir::interpolant_is_rust_heap_vec_string;
+        let heap_string = ValueType::Ref(Some("string::String".into()));
+        let heap_vec = ValueType::Ref(Some("Vec<String>".into()));
+        let list_of_str = ValueType::Ref(Some(crate::front::mir::RPY_LIST_OF_STR.into()));
+        for (recognise, header, other) in [
+            (string, heap_string, ValueType::Str),
+            (vec_string, heap_vec, list_of_str),
+        ] {
+            for (second, looped, expected) in [
+                (header.clone(), false, true),
+                (header.clone(), true, true),
+                (other.clone(), false, false),
+                (other.clone(), true, false),
+                (ValueType::Ref(None), false, false),
+            ] {
+                let mut graph = FunctionGraph::new("layout_join");
+                let (join, inputs) = graph.create_block_with_arg_vars(1);
+                for ty in [header.clone(), second.clone()] {
+                    let arm = graph.create_block();
+                    let value = graph
+                        .push_op_var(
+                            arm,
+                            OpKind::Call {
+                                target: CallTarget::function_path(["producer"]),
+                                args: crate::model::call_args(Vec::<
+                                    crate::flowspace::model::Variable,
+                                >::new(
+                                )),
+                                result_ty: ty,
+                            },
+                            true,
+                        )
+                        .unwrap();
+                    graph.set_goto(arm, join, vec![value]);
+                }
+                if looped {
+                    graph.set_goto(join, join, vec![inputs[0].clone()]);
+                }
+                assert_eq!(
+                    recognise(&graph, &inputs[0]),
+                    expected,
+                    "{header:?} joined with {second:?}, looped={looped}"
+                );
+            }
+        }
+    }
+
     /// `format_args` Tuple<String> FieldRead intern is often `Ref(None)`
     /// (`lookup_fields` strips the shape). The item is still rust-heap
     /// `String` (`rtuple.py` `TupleRepr`); leftover `str` copies into STR.
