@@ -1120,7 +1120,7 @@ pub(crate) fn stamp_rust_heap_string_dest_annotation(
     if !value_type_is_rust_heap_string(result_ty) {
         return;
     }
-    if residual_result_is_rust_heap_string(dest) {
+    if result_is_rust_heap_string(dest) {
         return;
     }
     if let Some(shell) = crate::codewriter::annotation_state::valuetype_to_someshell(result_ty) {
@@ -1155,7 +1155,7 @@ fn lltype_is_rust_heap_string(
     }
 }
 
-fn residual_result_is_rust_heap_string(result: &crate::flowspace::model::Variable) -> bool {
+fn result_is_rust_heap_string(result: &crate::flowspace::model::Variable) -> bool {
     if lltype_is_rust_heap_string(result.concretetype().as_ref()) {
         return true;
     }
@@ -1186,6 +1186,11 @@ pub(in crate::front::mir) fn producer_is_rust_heap_string(
     let Some(op) = block.operations.get(idx) else {
         return false;
     };
+    // `op.result.concretetype` answers for every operation: a rewritten
+    // call (`inline_call`, `residual_call`) carries no `result_ty`.
+    if op.result.as_ref().is_some_and(result_is_rust_heap_string) {
+        return true;
+    }
     match &op.kind {
         OpKind::Input { ty, class_root, .. } => {
             value_type_is_rust_heap_string(ty)
@@ -1202,12 +1207,6 @@ pub(in crate::front::mir) fn producer_is_rust_heap_string(
                         .is_some_and(value_type_is_rust_heap_string)
                 })
         }
-        OpKind::CallResidual {
-            result_kind: 'r', ..
-        } => op
-            .result
-            .as_ref()
-            .is_some_and(residual_result_is_rust_heap_string),
         _ => false,
     }
 }
@@ -1226,7 +1225,7 @@ pub(crate) fn interpolant_is_rust_heap_string(
     var: &crate::flowspace::model::Variable,
 ) -> bool {
     use crate::model::LinkArg;
-    if residual_result_is_rust_heap_string(var) || producer_is_rust_heap_string(graph, var) {
+    if result_is_rust_heap_string(var) || producer_is_rust_heap_string(graph, var) {
         return true;
     }
     let inputarg_slot = |needle: &crate::flowspace::model::Variable| {
