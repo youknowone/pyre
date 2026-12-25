@@ -6878,15 +6878,16 @@ const BINARY_SLICE_DESCENT: HelperDescent = HelperDescent {
     decline_tag: "BINARY-SLICE-SUBWALK",
 };
 
-/// STORE_ATTR residual: walk `baseobjspace::setattr`.
+/// STORE_ATTR residual: walk `runtime_ops::store_attr_value`, the opcode's
+/// own frame above `space.setattr`.
 ///
 /// Flatten lowers the opcode to `bh_store_attr_fn`, a MayForce pointer
-/// with no jitcode of its own. The portal never calls `space.setattr`;
-/// the descent looks the body up by this graph key. `w_name` is the
+/// with no jitcode of its own. The portal never calls that body;
+/// the descent looks it up by this graph key. `w_name` is the
 /// interned `co_names_w[namei]` (`pyopcode.py getname_w`), a trace
 /// constant. Not a spec-fold row.
 const SETATTR_DESCENT: HelperDescent = HelperDescent {
-    path: "pyre_interpreter::baseobjspace::setattr",
+    path: "pyre_interpreter::runtime_ops::store_attr_value",
     decline_tag: "SETATTR-SUBWALK",
 };
 
@@ -6981,15 +6982,27 @@ pub(crate) fn try_walker_orthodox_setattr<Sym: WalkSym>(
         return Ok(None);
     }
     let name_const_op = ctx.trace_ctx.const_ref(w_name as i64);
-    try_walker_orthodox_descent(
+    // `STORE_ATTR` is a frame of its own whose void return is the opcode's,
+    // so a guard below it numbers every frame of the chain.
+    let Some(prep) = prepare_orthodox_descent_with_return(
         ctx,
         op_pc,
+        &SETATTR_DESCENT,
+        HelperReturn::CallResult,
+    ) else {
+        return Ok(None);
+    };
+    run_prepared_orthodox_descent(
+        ctx,
+        op_pc,
+        prep,
         &[],
         &[(obj_op, obj), (name_const_op, w_name), (value_op, value)],
         &[],
         dst,
         dst_bank,
         &SETATTR_DESCENT,
+        None,
     )
 }
 

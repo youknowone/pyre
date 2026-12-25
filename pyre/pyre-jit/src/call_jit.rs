@@ -9384,8 +9384,15 @@ pub extern "C" fn bh_store_attr_fn(
     if idx >= code.names.len() {
         return;
     }
-    let name = code.names.as_slice()[idx].as_ref();
-    if let Err(mut err) = pyre_interpreter::baseobjspace::setattr_str(obj, name, value) {
+    // `pyopcode.py getname_w`
+    let w_name = unsafe {
+        pyre_interpreter::pycode::w_code_getname_w_or_new(
+            w_code_ptr,
+            idx,
+            code.names.as_slice()[idx].as_ref(),
+        )
+    };
+    if let Err(err) = pyre_interpreter::runtime_ops::store_attr_value(obj, w_name, value) {
         publish_residual_call_error(err);
     }
 }

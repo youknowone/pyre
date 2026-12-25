@@ -14746,10 +14746,11 @@ pub(crate) fn getset_property_set(
         Some(func) => call_getset_fset_direct(func, w_self, w_obj, w_value),
         None => pyre_object::with_roots!(reqcls, w_obj, w_self, w_value => {
             crate::call::call_function_impl_result(fset, &[w_self, w_obj, w_value])
-        }),
+        })
+        .map(|_| ()),
     };
     match result {
-        Ok(_) => Ok(pyre_object::w_none()),
+        Ok(()) => Ok(pyre_object::w_none()),
         Err(e) if e.kind == crate::PyErrorKind::DescrMismatch => {
             Err(getset_descr_mismatch(w_self, w_obj, reqcls))
         }
@@ -14796,7 +14797,8 @@ fn call_getset_fget_direct(
 /// Invoke a getset setter's registered function with the three words
 /// `typedef.py` hands it, under the roots `call_builtin_code_positional`
 /// publishes for the same call.  Pinned one at a time for the reason
-/// `call_getset_fget_direct` gives.
+/// `call_getset_fget_direct` gives. An fset has no result
+/// (`GetSetProperty.descr_property_set` drops it), so neither does this.
 ///
 /// `dont_look_inside` for the same reason `shadow_stack_len` carries it: the
 /// body reads the thread-local root stack, which the tracer cannot type.
@@ -14806,12 +14808,13 @@ fn call_getset_fset_direct(
     w_self: PyObjectRef,
     w_obj: PyObjectRef,
     w_value: PyObjectRef,
-) -> Result<PyObjectRef, crate::PyError> {
+) -> Result<(), crate::PyError> {
     let roots = pyre_object::gc_roots::push_roots();
     let base = roots.pin_roots(&[w_self, w_obj, w_value]);
     crate::host_seam::catch_sandbox_stub(|| {
         func(&[roots.get(base), roots.get(base + 1), roots.get(base + 2)])
     })
+    .map(|_| ())
 }
 
 /// typedef.py GetSetProperty.typedef = TypeDef("getset_descriptor", ...)
