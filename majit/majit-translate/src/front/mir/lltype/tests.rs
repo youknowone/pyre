@@ -35954,12 +35954,12 @@ fn foreign_byte_pointer_stub_keeps_the_c_address_bank() {
             .2
             .as_deref()
     };
-    assert_eq!(token("f0"), Some("i64"));
+    assert_eq!(token("f0"), Some("raw:CCHARP"));
     assert_eq!(token("f1"), Some("i64"));
     assert_eq!(
         token("f2"),
-        Some("i64"),
-        "a raw byte pointer is the int-kinded address (`history.py` `getkind`)"
+        Some("raw:CCHARP"),
+        "a `*mut u8` result is `rffi.CCHARP`, an int-kinded pointer"
     );
 }
 
