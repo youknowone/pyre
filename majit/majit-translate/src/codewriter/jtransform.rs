@@ -1326,17 +1326,27 @@ pub(crate) fn model_call_llop_name(segments: &[String]) -> Option<&'static str> 
 /// (`CastObjectToPtrEntry.specialize_call`). That entry emits
 /// `cast_pointer`; `jtransform.py rewrite_op_cast_pointer` aliases the
 /// genop through `rewrite_op_same_as`. The surviving model call still
-/// names the helper, so the same alias applies here. A user function
-/// with that leaf is not this path.
+/// names the helper, so the same alias applies here.
 fn is_cast_instance_to_base_ptr_path(segments: &[String]) -> bool {
-    path_segments_end_with(segments, &["annlowlevel", "cast_instance_to_base_ptr"])
+    is_annlowlevel_helper_path(segments, "cast_instance_to_base_ptr")
 }
 
 /// `annlowlevel.llstr` (`LLStrEntry.specialize_call`): the genop is
 /// `same_as` of the `string_repr` argument, so
 /// `jtransform.py rewrite_op_same_as` aliases it.
 fn is_llstr_path(segments: &[String]) -> bool {
-    path_segments_end_with(segments, &["annlowlevel", "llstr"])
+    is_annlowlevel_helper_path(segments, "llstr")
+}
+
+/// `ExtRegistryEntry._about_` registers one function object. The model call
+/// names it by its whole path, so a user function in a module called
+/// `annlowlevel` is an ordinary call.
+fn is_annlowlevel_helper_path(segments: &[String], leaf: &str) -> bool {
+    matches!(
+        segments,
+        [root, rtyper, module, name]
+            if root == "rpython" && rtyper == "rtyper" && module == "annlowlevel" && name == leaf
+    )
 }
 
 /// Identity-cast markers `rewrite_op_direct_call` folds to `same_as`
@@ -46666,11 +46676,18 @@ mod tests {
             _ => panic!("expected Identity alias to the operand"),
         }
 
-        let user: Vec<String> = ["user", leaf].into_iter().map(str::to_string).collect();
-        assert!(
-            !is_same_as_identity_call_path(&user),
-            "a user function of this leaf is an ordinary call"
-        );
+        for user in [
+            vec!["user", leaf],
+            vec!["annlowlevel", leaf],
+            vec!["my_crate", "annlowlevel", leaf],
+            vec!["my_crate", "rtyper", "annlowlevel", leaf],
+        ] {
+            let user: Vec<String> = user.into_iter().map(str::to_string).collect();
+            assert!(
+                !is_same_as_identity_call_path(&user),
+                "{user:?} is an ordinary call"
+            );
+        }
     }
 
     /// `NoneRepr` arm of `CastObjectToPtrEntry.specialize_call`.
