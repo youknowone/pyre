@@ -2505,11 +2505,17 @@ pub fn w_list_user_new_empty(w_class: PyObjectRef) -> PyObjectRef {
     let raw = crate::gc_hook::GcAllocOutcome::from_hook(raw)
         .allocated_or_raise()
         .unwrap_or(std::ptr::null_mut());
+    let (map, header_class) = unsafe {
+        crate::objectobject::instantiate_user_layout(
+            &LIST_USER_TYPE,
+            crate::gc_roots::shadow_stack_get(class_slot),
+        )
+    };
     let body = W_ListObjectUser {
         base: W_ListObject {
             ob_header: PyObject {
                 ob_type: &LIST_USER_TYPE as *const PyType,
-                w_class: crate::gc_roots::shadow_stack_get(class_slot),
+                w_class: header_class,
             },
             length: list_length_cell(0),
             items: std::ptr::null_mut(),
@@ -2519,7 +2525,7 @@ pub fn w_list_user_new_empty(w_class: PyObjectRef) -> PyObjectRef {
             bytes_items: BytesArray::empty(),
             ascii_items: UnicodeArray::empty(),
         },
-        map: std::ptr::null(),
+        map,
         storage: std::ptr::null_mut(),
     };
     if raw.is_null() {

@@ -817,11 +817,17 @@ pub fn w_str_subclass_from_wtf8(value: Wtf8Buf, w_class: PyObjectRef) -> PyObjec
         W_UNICODE_USER_GC_TYPE_ID,
         W_UNICODE_USER_OBJECT_SIZE,
     );
+    let (map, header_class) = unsafe {
+        crate::objectobject::instantiate_user_layout(
+            &crate::pyobject::STR_USER_TYPE,
+            crate::gc_roots::shadow_stack_get(class_slot),
+        )
+    };
     let mut unicode = W_UnicodeObjectUser {
         base: W_UnicodeObject {
             ob_header: PyObject {
                 ob_type: &crate::pyobject::STR_USER_TYPE as *const PyType,
-                w_class: crate::gc_roots::shadow_stack_get(class_slot),
+                w_class: header_class,
             },
             value: crate::gc_roots::shadow_stack_get(value_slot) as *mut UnicodeValueStorage,
             byte_len,
@@ -829,7 +835,7 @@ pub fn w_str_subclass_from_wtf8(value: Wtf8Buf, w_class: PyObjectRef) -> PyObjec
             index_storage: std::ptr::null_mut(),
             hash: 0,
         },
-        map: std::ptr::null(),
+        map,
         storage: std::ptr::null_mut(),
     };
     let obj = if raw.is_null() {

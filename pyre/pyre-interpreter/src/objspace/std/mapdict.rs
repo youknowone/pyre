@@ -323,8 +323,7 @@ pub unsafe fn install_type_terminator(w_type: PyObjectRef) {
     // First install is construction; a second run is `set_type_hasdict`
     // after the constructor (`py_class!`, `init_typeobjects`, cpyext
     // `tp_dictoffset`). Instances must not have copied the old word yet
-    // (`_getusercls` stamps a null map until [`ensure_mapdict_initialized`];
-    // `alloc_instance_object` copies at alloc, after this flip).
+    // (`instantiate_user_layout` copies it at alloc, after this flip).
     unsafe { pyre_object::w_type_set_terminator(w_type, term) };
 }
 
@@ -361,9 +360,8 @@ pub unsafe fn user_setup(obj: PyObjectRef, w_subtype: PyObjectRef) {
 /// `typeobject.py W_TypeObject.__init__` stores that terminator after layout).
 /// Like `user_setup`, this reads the completed type's terminator; allocating
 /// one here would move type initialization into a JIT-visible instance read.
-/// `_getusercls` allocators stamp a null map (`pyre-object` cannot call this
-/// layer), so the null-map check stays: copy the type's terminator into the
-/// instance before any `node_read`/`node_write`/`node_delete`.
+/// The allocators install that terminator; the null-map check is for an
+/// instance built on a class word that was not a type yet.
 ///
 /// Returns `obj`. The terminator is a GC map node; `_set_mapdict_map`
 /// barriers the store. Callers that collect after this returns pin the
