@@ -113,6 +113,10 @@ pub(in crate::front::mir) fn tyref_slice_field_hides_gc_items(ty: &TyRef, llbc: 
     {
         return tyref_slice_field_hides_gc_items(&inner, llbc);
     }
+    // Exclusive `&mut [T]` is the list header, not a pair with an address word.
+    if tyref_is_fat_ref(ty, llbc) && ref_kind_is_mut(ty, llbc) {
+        return false;
+    }
     let Some(node) = tyref_node(ty, llbc).and_then(|node| strip_ty_indirections(node, llbc)) else {
         return false;
     };
