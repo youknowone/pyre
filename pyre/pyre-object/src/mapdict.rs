@@ -7,7 +7,7 @@
 //! the class where the data lives.
 
 use crate::lltype::{GcType, TypeIdCell};
-use crate::pyobject::PyObjectRef;
+use crate::pyobject::{PyObjectRef, PyType};
 use crate::quasiimmut::{QuasiImmut, QuasiImmutLock};
 use parking_lot::Mutex;
 use rustpython_wtf8::Wtf8Buf;
@@ -209,18 +209,6 @@ pub unsafe fn terminator_force_allow_unboxing_qmut(terminator: *const Terminator
     unsafe { (*terminator).force_allow_unboxing_qmut() };
 }
 
-/// The unbox type of an `UnboxedPlainAttribute` (`UnboxedPlainAttribute.typ`,
-/// `space.IntObjectCls` / `space.FloatObjectCls`). pyre exposes no per-type
-/// impl-class object, so the int/float distinction is captured by this enum
-/// and resolved through `is_int`/`is_float`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum UnboxType {
-    /// `space.IntObjectCls`.
-    Int,
-    /// `space.FloatObjectCls`.
-    Float,
-}
-
 /// mapdict.py `PlainAttribute(AbstractAttribute)` — one stored attribute.
 ///
 /// `base` is the first-field-inlined parent (`GcStruct._first_struct`).
@@ -345,8 +333,9 @@ impl PlainAttribute {
 pub struct UnboxedPlainAttribute {
     /// `PlainAttribute` prefix. Same address as the UnboxedPlainAttribute object.
     pub base: PlainAttribute,
-    /// mapdict.py `UnboxedPlainAttribute.typ`.
-    pub typ: UnboxType,
+    /// mapdict.py `UnboxedPlainAttribute.typ`: `space.IntObjectCls`
+    /// (`INT_TYPE`) or `space.FloatObjectCls` (`FLOAT_TYPE`).
+    pub typ: *const PyType,
     /// mapdict.py `UnboxedPlainAttribute.listindex` — position in the shared
     /// longlong list.
     pub listindex: usize,
@@ -537,9 +526,9 @@ pub struct CachedAttributeHolder {
     pub mutate_attr: std::sync::atomic::AtomicPtr<QuasiImmut>,
     pub mutate_attr_lock: std::sync::atomic::AtomicPtr<QuasiImmutLock>,
     /// mapdict.py:669 `_immutable_fields_` declares `typ?`; mapdict.py:676
-    /// `typ` is the unbox type (`None` means boxed). [`Self::set_typ`]
-    /// invalidates watchers before changing it.
-    pub typ: Cell<Option<UnboxType>>,
+    /// `typ` is the unbox type (null, upstream's `None`, means boxed).
+    /// [`Self::set_typ`] invalidates watchers before changing it.
+    pub typ: Cell<*const PyType>,
     /// Hidden `mutate_typ` field (`quasiimmut.py get_mutate_field_name` of
     /// pyre `typ`; `mapdict.py CachedAttributeHolder._immutable_fields_ =
     /// ['attr?', 'typ?']`). The owner is a GC [`CachedAttributeHolder`].
@@ -620,7 +609,7 @@ impl CachedAttributeHolder {
 
     /// Change mapdict.py:676 `typ` using the ordering, fast path, and
     /// repeated-value guard documented on [`Terminator::set_allow_unboxing`].
-    pub fn set_typ(&self, t: Option<UnboxType>) {
+    pub fn set_typ(&self, t: *const PyType) {
         if self.typ.get() == t {
             return;
         }
@@ -1365,6 +1354,7 @@ pub unsafe fn cached_attribute_holder_destructor(obj_addr: usize) {
 #[cfg(test)]
 mod first_field_inheritance_tests {
     use super::*;
+    use crate::pyobject::INT_TYPE;
     use crate::quasiimmut::{null_mutate_lock, null_mutate_word};
 
     fn dummy_base(class: MapClass) -> AbstractAttribute {
@@ -1416,7 +1406,7 @@ mod first_field_inheritance_tests {
                 mutate_ever_mutated_lock: null_mutate_lock(),
                 order: 0,
             },
-            typ: UnboxType::Int,
+            typ: &INT_TYPE,
             listindex: 0,
             firstunwrapped: true,
         }
@@ -1510,7 +1500,7 @@ mod first_field_inheritance_tests {
             attr: Cell::new(std::ptr::null()),
             mutate_attr: null_mutate_word(),
             mutate_attr_lock: null_mutate_lock(),
-            typ: Cell::new(None),
+            typ: Cell::new(std::ptr::null()),
             mutate_typ: null_mutate_word(),
             mutate_typ_lock: null_mutate_lock(),
         };

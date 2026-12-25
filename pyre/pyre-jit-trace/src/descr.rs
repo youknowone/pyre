@@ -6271,18 +6271,9 @@ pub fn cell_family_mutate_ever_mutated_descr() -> DescrRef {
     cell_family_field_descr("mutate_ever_mutated")
 }
 
-// `field_sanity_load` / `bh_getfield_gc_i` only handle power-of-two widths;
-// make an `Option<UnboxType>` layout change a compile error instead of a
-// silent wrong-width read.
-const _: () = assert!(matches!(
-    core::mem::size_of::<
-        std::cell::Cell<Option<pyre_interpreter::objspace::std::mapdict::UnboxType>>,
-    >(),
-    1 | 2 | 4 | 8
-));
-
 /// `mapdict.py CachedAttributeHolder._immutable_fields_ = ['attr?', 'typ?']`.
-/// `attr` is a GC `PlainAttribute` (`descr.py get_field_descr` FLAG_POINTER).
+/// `attr` is a GC `PlainAttribute` (`descr.py get_field_descr` FLAG_POINTER);
+/// `typ` is the class pointer, null for `None`.
 /// Walker arg0 is the holder pointer itself.
 static HOLDER_DESCR_GROUP: LazyLock<majit_ir::descr::SimpleDescrGroup> = LazyLock::new(|| {
     use majit_ir::descr::{ArrayFlag, SimpleFieldDescrSpec};
@@ -6293,7 +6284,7 @@ static HOLDER_DESCR_GROUP: LazyLock<majit_ir::descr::SimpleDescrGroup> = LazyLoc
     let mutate_attr_lock_offset = core::mem::offset_of!(CachedAttributeHolder, mutate_attr_lock);
     let mutate_typ_offset = core::mem::offset_of!(CachedAttributeHolder, mutate_typ);
     let mutate_typ_lock_offset = core::mem::offset_of!(CachedAttributeHolder, mutate_typ_lock);
-    let typ_size = core::mem::size_of::<std::cell::Cell<Option<pyre_object::mapdict::UnboxType>>>();
+    let typ_size = core::mem::size_of::<std::cell::Cell<*const pyre_object::PyType>>();
     let field = |field_key: &str,
                  offset,
                  field_size,
@@ -6333,9 +6324,9 @@ static HOLDER_DESCR_GROUP: LazyLock<majit_ir::descr::SimpleDescrGroup> = LazyLoc
             "typ",
             typ_offset,
             typ_size,
-            Type::Int,
+            Type::Ref,
             true,
-            ArrayFlag::Unsigned,
+            ArrayFlag::Pointer,
             1,
         ),
         field(
@@ -13274,7 +13265,7 @@ mod tests {
     fn mapdict_mutate_descr_for_field_is_the_group_mutate_row() {
         let _test_gil = crate::TestGilGuard::acquire();
         use pyre_object::mapdict::{
-            CachedAttributeHolder, PlainAttribute, Terminator, UnboxType, UnboxedPlainAttribute,
+            CachedAttributeHolder, PlainAttribute, Terminator, UnboxedPlainAttribute,
         };
         let cases: &[(
             DescrRef,
@@ -13327,8 +13318,8 @@ mod tests {
                 holder_mutate_typ_descr(),
                 "typ",
                 core::mem::offset_of!(CachedAttributeHolder, typ),
-                core::mem::size_of::<std::cell::Cell<Option<UnboxType>>>(),
-                Type::Int,
+                core::mem::size_of::<std::cell::Cell<*const pyre_object::PyType>>(),
+                Type::Ref,
                 &*HOLDER_DESCR_GROUP,
             ),
         ];
@@ -13379,7 +13370,7 @@ mod tests {
         let _test_gil = crate::TestGilGuard::acquire();
         use pyre_object::mapdict::{
             AbstractAttribute, CachedAttributeHolder, MapClass, PlainAttribute, Terminator,
-            TerminatorKind, UnboxType, UnboxedPlainAttribute,
+            TerminatorKind, UnboxedPlainAttribute,
         };
         use rustpython_wtf8::Wtf8Buf;
         use std::cell::Cell;
@@ -13443,7 +13434,7 @@ mod tests {
                 mutate_ever_mutated_lock: pyre_object::quasiimmut::null_mutate_lock(),
                 order: 0,
             },
-            typ: UnboxType::Int,
+            typ: &pyre_object::INT_TYPE,
             listindex: 0,
             firstunwrapped: true,
         };
@@ -13458,7 +13449,7 @@ mod tests {
             attr: Cell::new(std::ptr::null()),
             mutate_attr: pyre_object::quasiimmut::null_mutate_word(),
             mutate_attr_lock: pyre_object::quasiimmut::null_mutate_lock(),
-            typ: Cell::new(None::<UnboxType>),
+            typ: Cell::new(std::ptr::null()),
             mutate_typ: pyre_object::quasiimmut::null_mutate_word(),
             mutate_typ_lock: pyre_object::quasiimmut::null_mutate_lock(),
         };
@@ -17188,7 +17179,7 @@ mod tests {
         use majit_ir::descr::ArrayFlag;
         use majit_jitcode::jitcode::BhDescr;
         use pyre_object::mapdict::{
-            CachedAttributeHolder, PlainAttribute, Terminator, UnboxType, UnboxedPlainAttribute,
+            CachedAttributeHolder, PlainAttribute, Terminator, UnboxedPlainAttribute,
         };
 
         let cases: &[(&[&str], &str, usize, usize, Type, bool, DescrRef)] = &[
@@ -17299,8 +17290,8 @@ mod tests {
                 ],
                 "typ",
                 core::mem::offset_of!(CachedAttributeHolder, typ),
-                core::mem::size_of::<std::cell::Cell<Option<UnboxType>>>(),
-                Type::Int,
+                core::mem::size_of::<std::cell::Cell<*const pyre_object::PyType>>(),
+                Type::Ref,
                 true,
                 holder_typ_descr(),
             ),
