@@ -6473,8 +6473,10 @@ pub trait SizeDescr: Descr {
         false
     }
 
-    /// Whether `NEW` for this descr must allocate in the non-moving old
-    /// generation instead of the movable nursery.
+    /// Whether `NEW` for this descr must allocate at a stable address
+    /// (`external_malloc(alloc_young=True)`) instead of the movable nursery.
+    /// The object is still young: a minor collection frees it unless a root or
+    /// a traced edge reaches it.
     ///
     /// Set it for a type whose objects the host reaches through raw
     /// pointers it does not register as GC roots: a minor collection
@@ -6483,7 +6485,7 @@ pub trait SizeDescr: Descr {
     /// pre-move copy.  The flag exists so a JIT-emitted allocation can
     /// match the allocator the host itself uses for that type; a type
     /// whose host allocator is the ordinary nursery one must leave it
-    /// `false`, since the old generation is never collected as cheaply.
+    /// `false`, since a nursery bump is cheaper than a raw malloc.
     fn non_moving(&self) -> bool {
         false
     }

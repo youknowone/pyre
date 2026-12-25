@@ -2021,19 +2021,6 @@ fn dynasm_alloc_oldgen_varsize_typed_and_set_len(
     ptr as u64
 }
 
-/// The old-generation twin of [`dynasm_alloc_young_nonmoving_typed_or_raw`], for a
-/// size descr that demands a non-moving address at any size.  Same OOM contract.
-fn dynasm_alloc_oldgen_typed_or_raw(type_id: u32, payload_size: usize) -> u64 {
-    let result = with_dynasm_active_gc_mut(|gc| {
-        let obj = gc.alloc_oldgen_typed(type_id, payload_size);
-        if obj.is_null() { 0 } else { obj.0 as u64 }
-    });
-    match result {
-        None => dynasm_raw_fixedsize_alloc_typed(type_id, payload_size),
-        Some(v) => v,
-    }
-}
-
 fn dynasm_alloc_young_nonmoving_typed_or_raw(type_id: u32, payload_size: usize) -> u64 {
     let result = with_dynasm_active_gc_collecting(|gc| {
         let obj = gc.alloc_young_nonmoving_typed(type_id, payload_size);
@@ -2080,19 +2067,6 @@ pub extern "C" fn dynasm_malloc_big_fixedsize(size: u64, type_id: u64) -> u64 {
         type_id as u32,
         payload,
     ))
-}
-
-/// `malloc_big_fixedsize`'s old-generation twin, selected by
-/// `gen_malloc_fixedsize` for a `non_moving` size descr.  Takes the same
-/// arguments and stamps the type id the same way; only the allocator differs.
-pub extern "C" fn dynasm_malloc_big_fixedsize_oldgen(size: u64, type_id: u64) -> u64 {
-    let payload = (size as usize).saturating_sub(majit_gc::header::GcHeader::SIZE);
-    // Same `GcLLDescr_boehm.malloc_fixedsize` arm as
-    // `dynasm_malloc_big_fixedsize`: one heap, no second header.
-    if let Some(ptr) = call_malloc_fixedsize(payload) {
-        return oom_signal_if_zero(ptr as u64);
-    }
-    oom_signal_if_zero(dynasm_alloc_oldgen_typed_or_raw(type_id as u32, payload))
 }
 
 /// gc.py `malloc_str(length)` — but the upstream closure captures
@@ -2758,7 +2732,6 @@ impl DynasmBackend {
             malloc_str_fn: dynasm_malloc_str as *const () as i64,
             malloc_unicode_fn: dynasm_malloc_unicode as *const () as i64,
             malloc_big_fixedsize_fn: dynasm_malloc_big_fixedsize as *const () as i64,
-            malloc_big_fixedsize_oldgen_fn: dynasm_malloc_big_fixedsize_oldgen as *const () as i64,
             malloc_array_descr: Arc::clone(&descrs.malloc_array_descr),
             malloc_array_nonstandard_descr: Arc::clone(&descrs.malloc_array_nonstandard_descr),
             malloc_str_descr: Arc::clone(&descrs.malloc_str_descr),

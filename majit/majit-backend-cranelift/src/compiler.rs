@@ -4404,14 +4404,6 @@ extern "C" fn gc_malloc_big_fixedsize_helper(size: u64, type_id: u64) -> u64 {
     ))
 }
 
-/// `malloc_big_fixedsize`'s old-generation twin, selected by
-/// `gen_malloc_fixedsize` for a `non_moving` size descr.  Takes the same
-/// arguments and stamps the type id the same way; only the allocator differs.
-extern "C" fn gc_malloc_big_fixedsize_oldgen_helper(size: u64, type_id: u64) -> u64 {
-    let payload = (size as usize).saturating_sub(GcHeader::SIZE);
-    oom_signal_if_zero(active_runtime_alloc_oldgen_typed(type_id as u32, payload))
-}
-
 /// gc.py `malloc_str(length)` — but the upstream closure captures
 /// `str_type_id` from `self.str_descr.tid` at generate-time.  `extern
 /// "C" fn` cannot capture, so the type id is threaded through the
@@ -11914,8 +11906,6 @@ impl CraneliftMut {
             malloc_str_fn: gc_malloc_str_helper as *const () as i64,
             malloc_unicode_fn: gc_malloc_unicode_helper as *const () as i64,
             malloc_big_fixedsize_fn: gc_malloc_big_fixedsize_helper as *const () as i64,
-            malloc_big_fixedsize_oldgen_fn: gc_malloc_big_fixedsize_oldgen_helper as *const ()
-                as i64,
             malloc_array_descr: majit_ir::malloc_array_calldescr(&mut cache),
             malloc_array_nonstandard_descr: majit_ir::malloc_array_nonstandard_calldescr(
                 &mut cache,
