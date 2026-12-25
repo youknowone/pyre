@@ -18707,10 +18707,9 @@ impl<'a> Transformer<'a> {
                     && v_length
                         .as_ref()
                         .is_none_or(|length| raw_list_produced_const(graph, length) == Some(0));
-                // `opimpl_newlist`: `new_array_clear` for an array of
-                // pointers, `new_array` otherwise.
-                let zero = oopspec_name == "newlist_clear"
-                    || (oopspec_name == "newlist" && kind == VecItemKind::Ref);
+                // `opimpl_newlist` / `opimpl_newlist_hint`: `new_array_clear`
+                // for an array of pointers, `new_array` otherwise.
+                let zero = oopspec_name == "newlist_clear" || kind == VecItemKind::Ref;
                 let (items, length, capacity) = if empty_newlist {
                     // `_ll_new_empty_item_array`: the memoized prebuilt empty
                     // array, not a per-construction malloc. The dangling
@@ -18729,7 +18728,7 @@ impl<'a> Transformer<'a> {
                         &mut ops,
                         graph_name,
                         kind,
-                        false,
+                        zero,
                         hint.clone(),
                     );
                     (items, const_int(graph, &mut ops, 0), hint)
@@ -59643,8 +59642,8 @@ mod tests {
     /// on a `RustVec` result allocate the header through
     /// `raw_malloc_varsize_char`. The empty arm stores the dangling item
     /// alignment (`VecItemKind::size_align`) and makes no item-buffer call.
-    /// `newlist_hint` allocates through `vec_item_malloc_path(kind, false)`
-    /// and passes the hint, the item count.
+    /// `newlist_hint` allocates through `vec_item_malloc_path`, zero-filled for
+    /// pointer items only, and passes the hint, the item count.
     #[test]
     fn handle_list_call_rust_vec_constructors_store_the_header() {
         use majit_ir::rvec::{
@@ -59726,7 +59725,8 @@ mod tests {
                 assert_eq!(stores.len(), 3);
                 let at = |index| &stores[&(vec_word_offset(index, word) as i64)];
                 assert_eq!(const_int_of(&ops, at(VEC_LEN_WORD)), 0);
-                let item_path = majit_ir::rvec::vec_item_malloc_path(kind, false);
+                let item_path =
+                    majit_ir::rvec::vec_item_malloc_path(kind, kind == VecItemKind::Ref);
                 if hinted == Some(true) {
                     let item_malloc = ops
                         .iter()
