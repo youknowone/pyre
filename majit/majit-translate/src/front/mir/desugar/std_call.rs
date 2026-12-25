@@ -10705,13 +10705,22 @@ impl<'a> Lowering<'a> {
         } else {
             return None;
         };
+        // The body FunDecl is written in the env's binder, so the env's
+        // arguments are the body's (`FunctionDesc.cachedgraph` key). Two
+        // instantiations of the enclosing function have two env classes
+        // and need two graphs.
+        let generics = tyref_adt_map(operand_tyref(env)?, self.llbc)?
+            .get("generics")
+            .cloned()
+            .unwrap_or_else(|| {
+                serde_json::json!({
+                    "regions": [], "types": [], "const_generics": [], "trait_refs": []
+                })
+            });
         Some(CallPayload {
             func: CallFunc::Regular(RegularCall {
                 kind: CallKind::Fun(FunId::Regular { id: body_id }),
-                generics: serde_json::json!({
-                    "regions": [], "types": [], "const_generics": [], "trait_refs": []
-                })
-                .into(),
+                generics: generics.into(),
             }),
             args,
             dest: call.dest.clone(),
