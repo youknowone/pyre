@@ -13894,6 +13894,41 @@ mod tests {
         }
     }
 
+    /// `llmodel.py` `bh_raw_load_i` / `bh_raw_store_i`: `assert ofs == 0`. An
+    /// array with a length word is not a raw one, and its item area does not
+    /// start at the address these two operations add the offset to.
+    #[test]
+    fn a_raw_int_access_rejects_an_array_with_a_header() {
+        let _test_gil = crate::test_gil();
+        for store in [false, true] {
+            let mut items = [0i64; 2];
+            let base = items.as_mut_ptr() as i64;
+            let mut b = JitCodeBuilder::new();
+            let descr = b.add_gc_varsize_array_descr(8, 0, 8, false, true, 0x5a17_0001, 0);
+            if store {
+                b.raw_store_i(0, 1, 2, descr);
+            } else {
+                b.raw_load_i(2, 0, 1, descr);
+            }
+            let jitcode = b.finish();
+            let mut ctx = TraceCtx::for_test_types(&[Type::Int; 3]);
+            let mut sym = DummySym;
+            let argboxes: Vec<_> = (0..)
+                .zip([base, 0, 7])
+                .map(|(i, value)| (JitArgKind::Int, OpRef::input_arg_int(i), value))
+                .collect();
+            // `run_to_end` turns the failed assert into an abort.
+            let action =
+                trace_jitcode_with_args(&mut ctx, &mut sym, &jitcode, 0, |_pc| 0, &argboxes);
+            assert!(!matches!(action, TraceAction::Continue), "store={store}");
+            assert_eq!(
+                unsafe { *(base as *const [i64; 2]) },
+                [0, 0],
+                "store={store}"
+            );
+        }
+    }
+
     /// `opimpl_getarrayitem_gc_f` reads one f64 and
     /// `_do_getarrayitem_gc_any` stores it with `getarrayitem_now_known`,
     /// so a second read of the same array and constant index is the cached
