@@ -18512,6 +18512,7 @@ impl<M: Clone> MetaInterp<M> {
             // allocates nothing; the in-place arms never read this value.
             #[allow(unused_assignments)]
             let mut copied_fail_args = Vec::new();
+            let _copied_roots;
             let fail_values =
                 match majit_backend::fail_arg_source_from_frame(&deadframe, descr, n_fail_args) {
                     Some(src) => src,
@@ -18529,6 +18530,15 @@ impl<M: Clone> MetaInterp<M> {
                                 Type::Void => 0,
                             })
                             .collect::<Vec<_>>();
+                        // `self.deadframe` is a GCREF: TAGBOX reads a forwarded
+                        // word after materializing a virtual collects. The copy
+                        // needs the same from its Ref slots.
+                        _copied_roots = unsafe {
+                            crate::resume::DeadFrameRefRoots::enter(
+                                &mut copied_fail_args,
+                                |index| descr.fail_arg_types()[index] == Type::Ref,
+                            )
+                        };
                         FailArgSource::Slice(&copied_fail_args)
                     }
                 };
