@@ -9,7 +9,8 @@ use pyre_jit::eval::init_jit_hooks;
 
 static PYPYJIT_HOOK_TEST_LOCK: Mutex<()> = Mutex::new(());
 
-fn run_py_on_worker(source: &'static str, filename: &'static str) {
+fn run_py_on_worker(source: impl Into<String>, filename: &'static str) {
+    let source = source.into();
     let _lock = PYPYJIT_HOOK_TEST_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -24,8 +25,8 @@ fn run_py_on_worker(source: &'static str, filename: &'static str) {
             });
             let ec = alloc_execution_context();
             pyre_interpreter::call::set_last_exec_ctx(ec.as_mut_ptr());
-            let code =
-                compile_source_with_filename(source, Mode::Exec, filename).expect("compile failed");
+            let code = compile_source_with_filename(&source, Mode::Exec, filename)
+                .expect("compile failed");
             let mut frame = PyFrame::new_with_context(code, ec).expect("frame setup failed");
             if let Err(e) = frame.run() {
                 panic!(
@@ -42,7 +43,14 @@ fn run_py_on_worker(source: &'static str, filename: &'static str) {
 
 #[test]
 fn pypyjit_compile_hook_loop_bridge_and_options() {
-    run_py_on_worker(
+    const EXPECT_OP_OFFSETS: bool = cfg!(all(
+        feature = "dynasm",
+        not(feature = "cranelift"),
+        not(target_arch = "wasm32"),
+    ));
+    let source = format!(
+        "EXPECT_OP_OFFSETS = {}\n{}",
+        if EXPECT_OP_OFFSETS { "True" } else { "False" },
         r#"
 import pypyjit
 
@@ -109,9 +117,10 @@ try:
     assert isinstance(guards[0].hash, int), guards[0].hash
     assert isinstance(guards[0].name, str) and guards[0].name.startswith("guard_"), guards[0].name
     assert isinstance(guards[0].offset, int), guards[0].offset
-    assert any(op.offset > 0 for op in li.operations if op.name != "debug_merge_point"), (
-        f"expected non-zero op offsets on dynasm, got {[op.offset for op in li.operations]!r}"
-    )
+    if EXPECT_OP_OFFSETS:
+        assert any(op.offset > 0 for op in li.operations if op.name != "debug_merge_point"), (
+            f"expected non-zero op offsets on dynasm, got {[op.offset for op in li.operations]!r}"
+        )
     assert isinstance(repr(li.operations[0]), str), repr(li.operations[0])
     assert any(repr(op).startswith("debug_merge_point(") for op in dmps) or not dmps, dmps
     guard_repr = repr(guards[0])
@@ -183,8 +192,8 @@ finally:
     pypyjit.set_param("default")
     pypyjit.releaseall()
 "#,
-        "pypyjit_compile_hook_test.py",
     );
+    run_py_on_worker(source, "pypyjit_compile_hook_test.py");
 }
 
 #[test]

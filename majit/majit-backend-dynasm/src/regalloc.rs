@@ -1722,6 +1722,9 @@ impl<'a> RegAlloc<'a> {
         for (i, op) in operations.iter().enumerate() {
             self.rm.position = i as i32;
             self.xrm.position = i as i32;
+            // Upstream x86/aarch64 walkers mark before the dead-op skip so
+            // skipped side-effect-free ops record the current code position.
+            asm.mark_op_offset(i);
 
             // x86/regalloc.py:383-386 skip dead ops
             let result = Operand::from_bound_op(op);
@@ -1750,7 +1753,6 @@ impl<'a> RegAlloc<'a> {
 
             // x86/regalloc.py walk_operations: oplist[op.getopnum()](self, op)
             // then possibly_free_vars_for_op(op).
-            asm.mark_op_offset(i);
             self._dispatch_op(op, &result, i, asm);
             self.possibly_free_vars_for_op(op, &result);
             if let Some(err) = self
