@@ -7480,11 +7480,11 @@ where
     };
     let mut effect_info = effect_info_for_call_flavor(CallFlavor::MayForce);
     // pyopcode.py import_from is `space.getattr` then an AttributeError
-    // `sys.modules` fallback.  Tag the residual as LoadAttr so the walker
-    // applies the existing getattr folds (module-dict cell, mapdict slot)
-    // to the getattr half.  A decline falls through to `bh_import_from_fn`,
-    // which still runs the fallback and the ImportError raise.
-    effect_info.runtime_helper = majit_ir::RuntimeHelperKind::LoadAttr;
+    // `sys.modules` fallback.  The walker applies the getattr folds
+    // (module-dict cell, mapdict slot) that cannot raise to the getattr half.
+    // A decline falls through to `bh_import_from_fn`, which still runs the
+    // fallback and the ImportError raise.
+    effect_info.runtime_helper = majit_ir::RuntimeHelperKind::ImportFrom;
     let descr_operand = residual_call_descr_operand(
         effect_info,
         vec![Kind::Ref, Kind::Ref, Kind::Int],
@@ -15061,7 +15061,7 @@ mod tests {
                                     .unwrap()
                                     .get_extra_info()
                                     .runtime_helper,
-                                majit_ir::RuntimeHelperKind::LoadAttr,
+                                majit_ir::RuntimeHelperKind::ImportFrom,
                                 "import_from residual is getattr + fallback"
                             );
                         }

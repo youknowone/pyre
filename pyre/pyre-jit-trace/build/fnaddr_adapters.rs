@@ -1925,6 +1925,7 @@ fn shell_field_width(type_str: &str, conv: &ResultConversion) -> Option<ShellFie
         }),
         ResultConversion::F64 => (type_str == "f64").then_some(ShellFieldWidth::SizeOf("f64")),
         ResultConversion::GcRef => (type_str.starts_with("*mut ")
+            || type_str.starts_with("*const ")
             || type_str.starts_with("NonNull<"))
         .then_some(SHELL_WORD),
         ResultConversion::OptionNiche => option_spelling_payload(type_str)

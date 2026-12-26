@@ -1635,6 +1635,14 @@ pub fn is_w_abstract_proxy(obj: PyObjectRef) -> bool {
         return false;
     };
     let tp = tp.as_ptr();
+    // Both proxy types have the `W_Weakref` typedef, so another type is told
+    // apart by its layout, which is constant for a constant type.
+    if !std::ptr::eq(
+        unsafe { pyre_object::w_type_get_layout(tp) },
+        &pyre_object::weakref::WEAKREF_LAYOUT_TYPE,
+    ) {
+        return false;
+    }
     std::ptr::eq(tp, built_proxy_type()) || std::ptr::eq(tp, built_callable_proxy_type())
 }
 

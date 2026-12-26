@@ -5057,6 +5057,11 @@ fn build_jit_trace_fnaddrs() -> JitTraceFnaddrTables {
         "pyre_interpreter::objspace::std::mapdict::_obj_getdict",
         crate::objspace::std::mapdict::_obj_getdict,
     );
+    p1!(
+        &mut entries,
+        "pyre_interpreter::objspace::std::mapdict::new_instance_dict",
+        crate::objspace::std::mapdict::new_instance_dict,
+    );
     // `compute_mro` deliberately remains unpublished: its multiword
     // `Vec<PyObjectRef>` return has no one-word residual-call ABI.
     // `compute_default_mro` deliberately remains unpublished for the same
@@ -9501,6 +9506,7 @@ pub fn jit_static_pytype_addrs() -> Vec<(&'static str, i64)> {
             "interp_array::ARRAY_USER_TYPE",
             interp_array::ARRAY_USER_TYPE
         ),
+        pytype_addr!("weakref::WEAKREF_LAYOUT_TYPE", weakref::WEAKREF_LAYOUT_TYPE),
         pytype_addr!(
             "weakref::WEAKREF_LAYOUT_USER_TYPE",
             weakref::WEAKREF_LAYOUT_USER_TYPE

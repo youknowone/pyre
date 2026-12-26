@@ -1019,8 +1019,8 @@ static LIST_POP_END_JITCODE_INDEX: OnceLock<Option<usize>> = OnceLock::new();
 static WRITE_CELL_JITCODE_INDEX: OnceLock<Option<usize>> = OnceLock::new();
 /// Cached `ALL_JITCODES` index of `unwrap_cell` (`typeobject.py unwrap_cell`).
 static UNWRAP_CELL_JITCODE_INDEX: OnceLock<Option<usize>> = OnceLock::new();
-/// Cached `ALL_JITCODES` index of `w_list_setitem_inner`, resolved by name for
-/// the same reason.
+/// Cached `ALL_JITCODES` index of `baseobjspace::setitem_list_index`, resolved
+/// by graph key.
 static LIST_SETITEM_JITCODE_INDEX: OnceLock<Option<usize>> = OnceLock::new();
 /// `intobject.py descr_str` / `descr_repr`.
 static INT_DESCR_STR_JITCODE_INDEX: OnceLock<Option<usize>> = OnceLock::new();
@@ -1228,12 +1228,13 @@ pub fn unwrap_cell_jitcode() -> Option<Arc<JitCode>> {
     get_jitcode_by_index(idx)
 }
 
-/// The lock-guard-free charon `w_list_setitem_inner` body in `ALL_JITCODES`,
-/// resolved by name and cached process-wide. Same lock-vs-trace-guard
-/// split as [`list_pop_end_jitcode`]: the body holds no `w_list_lock` pair.
+/// `baseobjspace::setitem_list_index`: `descr_setitem` after `getindex_w`.
+/// The IndexError lives in this graph; `w_list_setitem_inner` is the
+/// lock-free leaf it calls.
 pub fn list_setitem_jitcode() -> Option<Arc<JitCode>> {
-    let idx = (*LIST_SETITEM_JITCODE_INDEX
-        .get_or_init(|| compute_named_jitcode_index("w_list_setitem_inner")))?;
+    let idx = (*LIST_SETITEM_JITCODE_INDEX.get_or_init(|| {
+        compute_pathed_jitcode_index("pyre_interpreter::baseobjspace::setitem_list_index")
+    }))?;
     get_jitcode_by_index(idx)
 }
 
@@ -6596,11 +6597,7 @@ mod tests {
         let _test_gil = crate::TestGilGuard::acquire();
         let cases = [
             ("list_append", list_append_jitcode(), "w_list_append_inner"),
-            (
-                "list_setitem",
-                list_setitem_jitcode(),
-                "w_list_setitem_inner",
-            ),
+            ("list_setitem", list_setitem_jitcode(), "setitem_list_index"),
             (
                 "list_pop_end",
                 list_pop_end_jitcode(),

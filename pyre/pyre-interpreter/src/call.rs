@@ -5261,6 +5261,21 @@ pub fn call_function_impl_result(
                 // builtins fall through to the raw fast path.
                 return call_builtin_code_positional(callable, args);
             }
+            // `function.py Function.funccall`, FLATPYCALL arm: the arguments
+            // fill the parameters exactly, so no `Arguments` is built.
+            let fast_natural_arity =
+                crate::pycode::code_get_fast_natural_arity(code as pyre_object::PyObjectRef)
+                    as usize;
+            if arg_len < 5
+                && (arg_len | crate::BuiltinCodeFlags::FLATPYCALL.bits() as usize)
+                    == fast_natural_arity
+            {
+                return crate::function::funccall_flat_from_args(
+                    callable,
+                    code as pyre_object::PyObjectRef,
+                    args,
+                );
+            }
             // User function: create frame + eval. The bare-PyObjectRef
             // helper stashes any error in `PENDING_CALL_ERROR` and returns
             // PY_NULL; recover it here so it propagates as a real Result.

@@ -3157,11 +3157,17 @@ pub fn w_set_user_new_empty(w_class: PyObjectRef, frozen: bool) -> PyObjectRef {
     };
     let raw =
         crate::gc_hook::try_gc_alloc_nursery_raw(W_SET_USER_GC_TYPE_ID, W_SET_USER_OBJECT_SIZE);
+    let (map, header_class) = unsafe {
+        crate::objectobject::instantiate_user_layout(
+            user_type,
+            crate::gc_roots::shadow_stack_get(class_slot),
+        )
+    };
     let body = W_SetObjectUser {
         base: W_SetObject {
             ob_header: PyObject {
                 ob_type: user_type as *const PyType,
-                w_class: crate::gc_roots::shadow_stack_get(class_slot),
+                w_class: header_class,
             },
             sstorage: EMPTY_SET_STRATEGY.get_empty_storage(),
             strategy: empty_set_strategy_ref(),
@@ -3169,7 +3175,7 @@ pub fn w_set_user_new_empty(w_class: PyObjectRef, frozen: bool) -> PyObjectRef {
             hash: -1,
             lifeline: PY_NULL,
         },
-        map: std::ptr::null(),
+        map,
         storage: std::ptr::null_mut(),
     };
     if !raw.is_null() {

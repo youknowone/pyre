@@ -2136,10 +2136,11 @@ pub(crate) unsafe fn subclass_special_override(
     let w_type = crate::typedef::r#type(obj)?;
     let method = lookup_in_type_where(w_type.as_ptr(), name)?;
     // The builtin layout type for `obj` — the canonical type object for its
-    // `ob_type`.  When the MRO resolution matches that type's own slot the
-    // method is inherited, not overridden.
+    // `ob_type`, or for the builtin a `_getusercls` class was made from.  When
+    // the MRO resolution matches that type's own slot the method is inherited,
+    // not overridden.
     let obj = pyre_object::gc_roots::shadow_stack_get(obj_slot);
-    let base = pyre_object::get_instantiate(&*(*obj).ob_type);
+    let base = pyre_object::get_instantiate(&*pyre_object::layout_base((*obj).ob_type));
     if !base.is_null()
         && let Some(inherited) = lookup_in_type_where(base, name)
         && std::ptr::eq(inherited, method)
@@ -6204,13 +6205,43 @@ pub(crate) unsafe fn setitem_list(
     } else {
         return Err(index_type_error("list", index));
     };
-    if w_list_setitem(obj, idx, value) {
-        Ok(w_none())
-    } else if pyre_object::gc_hook::gc_alloc_failed_pending() {
-        Err(crate::runtime_ops::fetch_memory_error())
+    setitem_list_index(obj, idx, value)?;
+    Ok(w_none())
+}
+
+/// `W_ListObject.descr_setitem` after `getindex_w`: `self.setitem(idx, w_any)`
+/// and its `except IndexError` arm.
+///
+/// Returns nothing, like the method. STORE_SUBSCR descends this body, so a
+/// guard that fails in `w_list_setitem_inner` returns to this frame, which
+/// raises. The lock-free arm is `getitem_list`'s `gil_ready` split.
+///
+/// # Safety
+/// `obj` must point to a valid `W_ListObject`.
+#[inline(never)]
+pub unsafe fn setitem_list_index(
+    obj: PyObjectRef,
+    idx: i64,
+    value: PyObjectRef,
+) -> Result<(), PyError> {
+    let ready = pyre_object::gil_ready::gil_ready_word();
+    let stored = if ready != 0 {
+        w_list_setitem(obj, idx, value)
     } else {
-        Err(PyError::index_error("list index out of range"))
+        pyre_object::listobject::w_list_setitem_inner(obj, idx, value)
+    };
+    if stored {
+        return Ok(());
     }
+    if pyre_object::gc_hook::gc_alloc_failed_pending() {
+        return Err(crate::runtime_ops::fetch_memory_error());
+    }
+    // `W_ListObject.descr_setitem` words this "list index out of range";
+    // 3.15 `list_ass_item` words it as below.
+    Err(crate::error::oefmt_noargs(
+        PyErrorKind::IndexError,
+        "list assignment index out of range",
+    ))
 }
 
 #[inline(never)]
@@ -7355,6 +7386,11 @@ fn missing_dict_storage(w_type: PyObjectRef) -> PyError {
 /// it to call `_obj_getdict`. pyre dispatches at runtime via the type's
 /// hasdict flag because Rust has no per-class virtual table.
 pub fn getdict(mut obj: PyObjectRef) -> PyResult {
+    // `MapdictDictSupport.getdict` on `W_ObjectObject`: the typeptr excludes
+    // every typed owner below.
+    if unsafe { is_instance(obj) } {
+        return mapdict_getdict(obj, unsafe { instance_getclass(obj) });
+    }
     // typeobject.py W_TypeObject.getdict:
     //   strategy = space.fromcache(ClassDictStrategy)
     //   storage = strategy.erase(self)
@@ -7404,16 +7440,19 @@ pub fn getdict(mut obj: PyObjectRef) -> PyResult {
         Some(tp) => tp,
         None => return Ok(pyre_object::PY_NULL),
     };
-    if unsafe { pyre_object::w_type_get_hasdict(w_type.as_ptr()) } {
-        if unsafe { crate::objspace::std::mapdict::has_mapdict_storage(obj) } {
-            Ok(crate::objspace::std::mapdict::_obj_getdict(obj))
-        } else {
-            Err(missing_dict_storage(w_type.as_ptr()))
-        }
-    } else {
-        // W_Root.getdict default — return None
-        Ok(pyre_object::PY_NULL)
+    mapdict_getdict(obj, w_type.as_ptr())
+}
+
+/// `MapdictDictSupport.getdict` for a class with `hasdict`, else
+/// `W_Root.getdict`, which returns None.
+fn mapdict_getdict(obj: PyObjectRef, w_type: PyObjectRef) -> PyResult {
+    if !unsafe { pyre_object::w_type_get_hasdict(w_type) } {
+        return Ok(pyre_object::PY_NULL);
     }
+    if !unsafe { crate::objspace::std::mapdict::has_mapdict_storage(obj) } {
+        return Err(missing_dict_storage(w_type));
+    }
+    Ok(crate::objspace::std::mapdict::_obj_getdict(obj))
 }
 
 /// `__slots__` storage fallback for a native-layout subclass instance.
@@ -8341,7 +8380,18 @@ pub fn getattr_str_impl(
                 None => {}
             }
         }
-        if is_instance(pyre_object::gc_roots::shadow_stack_get(obj_slot)) {
+        // `descr__getattribute__` asks nothing about the layout: an instance of
+        // a builtin's subclass keeps its dictionary in the same map, and one
+        // whose class has no dict skips step 3.  The bare
+        // `object.__getattribute__` slot (`call_getattr` false) must not reach
+        // the `__getattr__` hook below, so its non-instance receivers stay on
+        // `object_getattr_miss`.
+        if is_instance(pyre_object::gc_roots::shadow_stack_get(obj_slot))
+            || (call_getattr
+                && crate::objspace::std::mapdict::is_plain_user_subclass(
+                    pyre_object::gc_roots::shadow_stack_get(obj_slot),
+                ))
+        {
             let w_type = instance_getclass(pyre_object::gc_roots::shadow_stack_get(obj_slot));
             let w_type_slot = pyre_object::gc_roots::shadow_stack_len();
             let w_type = pyre_object::gc_roots::pin_root(w_type);
@@ -8384,14 +8434,18 @@ pub fn getattr_str_impl(
             // MapDictStrategy.getitem_str (mapdict.py) delegates to the
             // same `instance_node_getdictvalue`, so the value is identical and the
             // `__dict__` wrapper is built only on explicit `__dict__` access.
-            let value = unsafe {
-                crate::objspace::std::mapdict::instance_node_getdictvalue_checked(
-                    pyre_object::gc_roots::shadow_stack_get(obj_slot),
-                    Wtf8::new(name),
-                )
-            }?;
-            if let Some(value) = value {
-                return Ok(value);
+            if crate::objspace::std::mapdict::has_mapdict_storage(
+                pyre_object::gc_roots::shadow_stack_get(obj_slot),
+            ) {
+                let value = unsafe {
+                    crate::objspace::std::mapdict::instance_node_getdictvalue_checked(
+                        pyre_object::gc_roots::shadow_stack_get(obj_slot),
+                        Wtf8::new(name),
+                    )
+                }?;
+                if let Some(value) = value {
+                    return Ok(value);
+                }
             }
 
             let w_type = pyre_object::gc_roots::shadow_stack_get(w_type_slot);
@@ -8767,7 +8821,22 @@ pub fn getattr(obj: PyObjectRef, w_name: PyObjectRef) -> PyResult {
 /// `_PyObject_LookupAttr` — the full `space.getattr` protocol for a caller
 /// about to swallow the AttributeError (`hasattr`, `getattr` with a default):
 /// a terminal module miss skips the `__spec__` shadowing diagnosis.
+///
+/// This PyResult form is for callers that match the AttributeError
+/// themselves; [`lookup_attr_or_null`] is the same lookup with the miss
+/// already swallowed.
 pub fn lookup_attr(obj: PyObjectRef, w_name: PyObjectRef) -> PyResult {
+    let w_value = lookup_attr_or_null(obj, w_name)?;
+    if w_value.is_null() {
+        return Err(PyError::attribute_error("attribute not found"));
+    }
+    Ok(w_value)
+}
+
+/// `operation.py hasattr` / `getattr` with a default: `space.getattr` whose
+/// AttributeError the caller swallows. Answers `Ok(null)` for it, whether it
+/// was raised or suppressed on the way.
+pub fn lookup_attr_or_null(obj: PyObjectRef, w_name: PyObjectRef) -> PyResult {
     if !unsafe { pyre_object::is_str(w_name) } {
         return Err(PyError::type_error(format!(
             "attribute name must be string, not '{}'",
@@ -8803,12 +8872,10 @@ pub fn lookup_attr(obj: PyObjectRef, w_name: PyObjectRef) -> PyResult {
             )
         }
     };
-    // `getattr_str_impl(..., suppress=true)` is `_PyObject_LookupAttr` and
-    // answers `Ok(null)` on a terminal miss. This PyResult wrapper is
-    // `operation.py hasattr` / `getattr` with a default /
-    // `PyObject_GetOptionalAttr`, which still match AttributeError.
+    // `getattr_str_impl(..., suppress=true)` answers `Ok(null)` on a terminal
+    // miss; a descriptor or a hook still raises.
     match result {
-        Ok(value) if value.is_null() => Err(PyError::attribute_error("attribute not found")),
+        Err(e) if e.kind == PyErrorKind::AttributeError => Ok(PY_NULL),
         other => other,
     }
 }
@@ -11191,7 +11258,7 @@ pub(crate) fn object_getattr_miss(
                     "__code__" | "__globals__" | "__closure__" | "__defaults__" | "__kwdefaults__"
                 )
             {
-                return Err(raiseattrerror(obj, name, None, AttrErrorSite::Get));
+                return Err(raiseattrerror(obj, name, PY_NULL, AttrErrorSite::Get));
             }
             match name {
                 "__code__" => {
@@ -11255,7 +11322,7 @@ pub(crate) fn object_getattr_miss(
                     // type, and this arm would otherwise answer through
                     // `fget___module__`.
                     if crate::function::is_method_descriptor(obj) {
-                        return Err(raiseattrerror(obj, name, None, AttrErrorSite::Get));
+                        return Err(raiseattrerror(obj, name, PY_NULL, AttrErrorSite::Get));
                     }
                     // `pypy/interpreter/function.py fget___module__`
                     // lazy-resolves from `w_func_globals['__name__']` on
@@ -14614,10 +14681,7 @@ pub enum TypeAttrBinding {
 /// `w_obj` must be a valid, non-null object pointer.
 unsafe fn instance_dict_does_not_shadow_wtf8(w_obj: PyObjectRef, name: &Wtf8) -> Option<()> {
     if is_instance(w_obj) {
-        // Mapdict side storage: the entry lookup reads the map chain and
-        // allocates nothing.
-        return crate::objspace::std::mapdict::instance_node_getdictvalue(w_obj, name)
-            .is_none()
+        return (!crate::objspace::std::mapdict::instance_node_has_dictvalue(w_obj, name))
             .then_some(());
     }
     if pyre_object::is_exception(w_obj) {
@@ -14631,10 +14695,15 @@ unsafe fn instance_dict_does_not_shadow_wtf8(w_obj: PyObjectRef, name: &Wtf8) ->
             .is_null()
             .then_some(());
     }
-    // Every other layout (list / str / tuple / native-payload subclasses)
-    // keeps its instance attributes somewhere this probe does not read yet.
-    // Adding a layout means adding its non-allocating dictionary peek here and
-    // the matching shadowing guard on the tracer side.
+    // A subclass instance of a builtin keeps its attributes in the map its
+    // `_getusercls` class carries.
+    if crate::objspace::std::mapdict::has_mapdict_dict_support(w_obj) {
+        return (!crate::objspace::std::mapdict::instance_node_has_dictvalue(w_obj, name))
+            .then_some(());
+    }
+    // Every other layout keeps its instance attributes somewhere this probe
+    // does not read.  Adding one means adding its non-allocating dictionary
+    // peek here and the matching shadowing guard on the tracer side.
     None
 }
 
@@ -14723,7 +14792,9 @@ pub unsafe fn bound_method_attr_fast_path_wtf8(
     // guard was written for (`e.__reduce__()`).  Every other layout keeps its
     // instance attributes where no such guard reaches, so a receiver with no
     // dictionary at all is the only remaining admission.
-    let owes_shadow_guard = is_instance(w_obj) || pyre_object::is_exception(w_obj);
+    let owes_shadow_guard = is_instance(w_obj)
+        || pyre_object::is_exception(w_obj)
+        || crate::objspace::std::mapdict::has_mapdict_dict_support(w_obj);
     let _roots = pyre_object::gc_roots::push_roots();
     let base = pyre_object::gc_roots::pin_roots(&[w_obj, w_type]);
     if owes_shadow_guard {
@@ -15934,7 +16005,7 @@ pub(crate) unsafe fn get(
         // W_Property.get → `space.call_function(self.fget, w_obj)`: the
         // getter's exception propagates rather than being swallowed.  A null
         // result is no binding, reported as absence rather than `Some(null)`.
-        let r = crate::call::call_function_impl_result(fget, &[obj])?;
+        let r = call_function_1(fget, obj)?;
         return Ok(if r.is_null() { None } else { Some(r) });
     }
 
@@ -16042,7 +16113,13 @@ pub(crate) unsafe fn get(
         && !get_fn.is_null()
     {
         let visible_obj = if obj.is_null() { w_none() } else { obj };
-        let result = crate::call::call_function_impl_result(get_fn, &[descr, visible_obj, w_type])?;
+        // `descroperation.py get`: `space.call_function(w_get, w_descr, w_obj,
+        // w_type)`, whose Function arm is `Function.funccall`.
+        let result = if crate::is_function(get_fn) {
+            crate::function::funccall_result(get_fn, &[descr, visible_obj, w_type])
+        } else {
+            crate::call::call_function_impl_result(get_fn, &[descr, visible_obj, w_type])
+        }?;
         return Ok(if result.is_null() { None } else { Some(result) });
     }
     Ok(None)
@@ -16075,7 +16152,11 @@ unsafe fn set(
         // descriptor.py W_Property.set → `space.call_function(self.fset,
         // w_obj, w_value)`: the setter's exception propagates rather than
         // being swallowed.
-        crate::call::call_function_impl_result(fset, &[obj, value])?;
+        if crate::is_function(fset) {
+            crate::function::funccall_2(fset, obj, value)
+        } else {
+            crate::call::call_function_impl_result(fset, &[obj, value])
+        }?;
         return Ok(true);
     }
 
@@ -16163,7 +16244,7 @@ unsafe fn delete(mut descr: PyObjectRef, obj: PyObjectRef) -> Result<(), crate::
         if fdel.is_null() || is_none(fdel) {
             return Err(property_no_accessor(descr, obj, "deleter"));
         }
-        crate::call::call_function_impl_result(fdel, &[obj])?;
+        call_function_1(fdel, obj)?;
         return Ok(());
     }
     // typedef.py Member.descr_member_del
@@ -16214,7 +16295,7 @@ unsafe fn delete(mut descr: PyObjectRef, obj: PyObjectRef) -> Result<(), crate::
         && let Some(del_fn) = lookup_in_type_where(descr_type, "__delete__")
         && !del_fn.is_null()
     {
-        crate::call::call_function_impl_result(del_fn, &[descr, obj])?;
+        get_and_call_function(del_fn, descr, descr_type, &[obj])?;
         return Ok(());
     }
     Err(crate::PyError::new(
@@ -17088,12 +17169,7 @@ pub fn object_setattr(obj: PyObjectRef, name: &str, mut value: PyObjectRef) -> P
     if pyre_object::with_roots!(obj, w_descr_obj => setdictvalue(obj, name, value))? {
         return Ok(w_none());
     }
-    Err(raiseattrerror(
-        obj,
-        name,
-        has_w_descr.then_some(w_descr_obj),
-        AttrErrorSite::Set,
-    ))
+    Err(raiseattrerror(obj, name, w_descr_obj, AttrErrorSite::Set))
 }
 
 /// A direct `W_BaseException` reference slot whose hard-coded getattr/setattr
@@ -17563,6 +17639,8 @@ pub(crate) enum AttrErrorSite {
 ///                     "'%T' object attribute '%s' is read-only", w_obj, name)
 /// ```
 ///
+/// `w_descr` is `PY_NULL` for the default `None`.
+///
 /// `site` names the terminal that is reporting.  A store or a removal that
 /// misses on a receiver with no instance dict cannot ever succeed, so
 /// `_PyObject_GenericSetAttrWithDict` names that reason in the message; a
@@ -17572,7 +17650,7 @@ pub(crate) enum AttrErrorSite {
 pub(crate) fn raiseattrerror(
     mut obj: PyObjectRef,
     name: &str,
-    w_descr: Option<PyObjectRef>,
+    w_descr: PyObjectRef,
     site: AttrErrorSite,
 ) -> PyError {
     // PyPy's `raiseattrerror` branches on `w_descr` alone.  The store and delete
@@ -17584,8 +17662,8 @@ pub(crate) fn raiseattrerror(
     // is the hot one and reaches none of them, passing no descriptor either.  A
     // raising `getdict` says nothing about whether the object could hold a dict,
     // so only a plainly absent one counts.
-    let has_w_descr = w_descr.is_some();
-    let mut w_descr_obj = w_descr.unwrap_or(PY_NULL);
+    let has_w_descr = !w_descr.is_null();
+    let mut w_descr_obj = w_descr;
     let no_dict_slot = site != AttrErrorSite::Get
         && pyre_object::with_roots!(obj, w_descr_obj => getdict_backing(obj))
             .is_ok_and(|dict| dict.is_null());
@@ -17843,7 +17921,7 @@ pub fn object_delattr(obj: PyObjectRef, name: &str) -> PyResult {
                         return Err(raiseattrerror(
                             _name_roots.get(obj_slot),
                             name,
-                            None,
+                            PY_NULL,
                             AttrErrorSite::Namespace,
                         ));
                     }
@@ -17899,7 +17977,7 @@ pub fn object_delattr(obj: PyObjectRef, name: &str) -> PyResult {
                     mutated(obj, name);
                     return Ok(w_none());
                 }
-                return Err(raiseattrerror(obj, name, None, AttrErrorSite::Namespace));
+                return Err(raiseattrerror(obj, name, PY_NULL, AttrErrorSite::Namespace));
             }
         }
     }
@@ -17953,7 +18031,7 @@ pub fn object_delattr(obj: PyObjectRef, name: &str) -> PyResult {
     Err(raiseattrerror(
         obj,
         name,
-        has_w_descr.then_some(w_descr_obj),
+        w_descr_obj,
         AttrErrorSite::Delete,
     ))
 }

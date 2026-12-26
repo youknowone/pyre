@@ -962,9 +962,7 @@ pub fn emit_instance_inline(
 /// iteration escapes nowhere and the optimizer removes it, its storage block,
 /// and the value box along with it.
 ///
-/// The old block is left to the collector.  `grow_instance_items_block` frees
-/// the block it replaces, but that free is a no-op for a GC-owned block, which
-/// `store_attr_add_fast_path` requires.
+/// The old block is left to the collector.
 ///
 /// GC: the block is the same `GcArray(GCREF)` as list items
 /// ([`crate::state::pyobject_gcarray_descr`]), so a `SetarrayitemGc` barrier

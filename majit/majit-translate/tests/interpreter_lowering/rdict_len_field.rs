@@ -390,10 +390,10 @@ fn items_block_copy_passes_signed_addresses() {
         .find(|fd| {
             fd.item_meta
                 .name_path_str()
-                .ends_with("object_array::grow_instance_items_block")
+                .ends_with("object_array::try_grow_items_block")
         })
-        .expect("grow_instance_items_block present in the shipped LLBC");
-    let graph = lower_fun_decl(context, fd).expect("lower grow_instance_items_block");
+        .expect("try_grow_items_block present in the shipped LLBC");
+    let graph = lower_fun_decl(context, fd).expect("lower try_grow_items_block");
     let ops: Vec<_> = graph
         .blocks
         .iter()

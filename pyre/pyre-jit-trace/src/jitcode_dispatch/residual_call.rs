@@ -749,13 +749,6 @@ pub(crate) struct AbortHandoffFrame {
     pub(crate) banks: majit_metainterp::BlackholeAbortBanks,
 }
 
-fn mint_abort_handoff_miframe(
-    jitcode: std::sync::Arc<majit_metainterp::jitcode::JitCode>,
-    pc: usize,
-) -> majit_metainterp::MIFrame {
-    majit_metainterp::take_standalone_frame(jitcode, pc)
-}
-
 fn abort_handoff_from_minted(miframe: majit_metainterp::MIFrame) -> AbortHandoffFrame {
     let banks = majit_metainterp::BlackholeAbortBanks::from_miframe_const_boxes(&miframe);
     AbortHandoffFrame { miframe, banks }
@@ -1810,7 +1803,7 @@ fn build_paused_portal_miframe<Sym: WalkSym>(
         crate::state::pyjitcode_for_jitcode_index(index)
             .and_then(|pjc| parent_call_result_color(&pjc, pc))
     });
-    let miframe = mint_abort_handoff_miframe(jitcode, resume_pc);
+    let miframe = majit_metainterp::MIFrame::new(jitcode, resume_pc);
     let mut banks = majit_metainterp::BlackholeAbortBanks::sized_for(&miframe);
     fill_abort_miframe_register_banks(
         ctx.trace_ctx,
@@ -1876,7 +1869,7 @@ pub(crate) fn build_helper_parent_miframe(
     if !instruction_starts_at(&jitcode, resume_pc) {
         return None;
     }
-    let miframe = mint_abort_handoff_miframe(jitcode, resume_pc);
+    let miframe = majit_metainterp::MIFrame::new(jitcode, resume_pc);
     let mut banks = majit_metainterp::BlackholeAbortBanks::sized_for(&miframe);
     fill_abort_miframe_register_banks(
         trace_ctx,
@@ -2881,7 +2874,7 @@ fn build_single_frame_miframe<Sym: WalkSym>(
         i32::try_from(jitcode.index()).ok()?,
         i32::try_from(resume_pc).ok()?,
     )?;
-    let mut miframe = mint_abort_handoff_miframe(jitcode.clone(), resume_pc);
+    let mut miframe = majit_metainterp::MIFrame::new(jitcode.clone(), resume_pc);
 
     // pyjitpl.py make_result_of_lastop: the residual returned before its
     // ordinary dispatcher writeback, while `resume_pc` already points past
@@ -3132,7 +3125,7 @@ pub(crate) fn build_trace_too_long_single_frame_miframe<Sym: WalkSym>(
         }
         return None;
     }
-    let miframe = mint_abort_handoff_miframe(jitcode, resume_pc);
+    let miframe = majit_metainterp::MIFrame::new(jitcode, resume_pc);
     let mut banks = majit_metainterp::BlackholeAbortBanks::sized_for(&miframe);
     fill_trace_too_long_register_banks(ctx, &mut banks)
         .then_some(AbortHandoffFrame { miframe, banks })
@@ -3497,7 +3490,7 @@ fn build_codeless_continuation_parent<Sym: WalkSym>(
         }
         return None;
     }
-    let miframe = mint_abort_handoff_miframe(pjc.jitcode.clone(), resume_pc);
+    let miframe = majit_metainterp::MIFrame::new(pjc.jitcode.clone(), resume_pc);
     let mut banks = majit_metainterp::BlackholeAbortBanks::sized_for(&miframe);
     // `blackhole.py _copy_data_from_miframe` copies the three typed banks
     // independently. A transparent helper's `parent.boxes` is the compact
@@ -4054,7 +4047,7 @@ fn copy_captured_parent_blackhole<Sym: WalkSym>(
     origin: &'static str,
     index: usize,
 ) -> Option<AbortHandoffFrame> {
-    let miframe = mint_abort_handoff_miframe(pjc.jitcode.clone(), concrete.resume_pc);
+    let miframe = majit_metainterp::MIFrame::new(pjc.jitcode.clone(), concrete.resume_pc);
     let mut banks = majit_metainterp::BlackholeAbortBanks::sized_for(&miframe);
     for &(color, value) in &concrete.int_values {
         let bank_len = banks.registers_i.len();
@@ -4153,7 +4146,7 @@ fn build_parent_miframe_from_live_banks<Sym: WalkSym>(
     let result = parent
         .call_jitcode_pc
         .and_then(|pc| parent_call_result_color(pjc, pc));
-    let miframe = mint_abort_handoff_miframe(pjc.jitcode.clone(), resume_pc);
+    let miframe = majit_metainterp::MIFrame::new(pjc.jitcode.clone(), resume_pc);
     let mut banks = majit_metainterp::BlackholeAbortBanks::sized_for(&miframe);
     if !fill_abort_miframe_register_banks(
         ctx.trace_ctx,
@@ -6148,7 +6141,8 @@ pub(crate) fn is_raw_malloc_undone_by_free_path(path: &str) -> bool {
     let leaf = residual_fnaddr_leaf(path);
     (leaf.starts_with("raw_malloc_varsize")
         || leaf.starts_with("ll_raw_malloc_varsize")
-        || leaf.starts_with("ll_raw_malloc_fixedsize"))
+        || leaf.starts_with("ll_raw_malloc_fixedsize")
+        || leaf.starts_with("ll_slice_buffer_new_"))
         && !leaf.contains("add_memory_pressure")
 }
 
@@ -6157,7 +6151,12 @@ static RAW_MALLOC_FNADDRS: std::sync::LazyLock<std::collections::HashSet<i64>> =
 
 static RAW_FREE_FNADDRS: std::sync::LazyLock<std::collections::HashSet<i64>> =
     std::sync::LazyLock::new(|| {
-        fnaddr_set(|path| matches!(residual_fnaddr_leaf(path), "raw_free" | "ll_raw_free"))
+        fnaddr_set(|path| {
+            matches!(
+                residual_fnaddr_leaf(path),
+                "raw_free" | "ll_raw_free" | "ll_slice_buffer_free"
+            )
+        })
     });
 
 /// Whether this residual frees a raw buffer that a call recorded at or after
@@ -12531,7 +12530,7 @@ pub(crate) fn dispatch_residual_call_iRd_kind_at<Sym: WalkSym>(
         }
     }
 
-    // STORE_SUBSCR `list[int] = value` walks `w_list_setitem_inner`,
+    // STORE_SUBSCR `list[int] = value` walks `setitem_list_index`,
     // eliding the `CALL_MAY_FORCE` that would force the virtualizable every
     // iteration.  Falls through to the generic residual otherwise (SAFE).
     // Full-body walks only: the eager store rides `FBW_STORE_JOURNAL`,
@@ -12542,6 +12541,11 @@ pub(crate) fn dispatch_residual_call_iRd_kind_at<Sym: WalkSym>(
     {
         if try_walker_orthodox_store_subscr(ctx, op.pc, &r_args)?.is_some() {
             return continue_after_no_driver_finishframe(ctx, op.next_pc, op.pc);
+        }
+        if let Some(outcome) = try_walker_orthodox_setitem(ctx, op.pc, &r_args, dst, dst_bank)? {
+            fbw_mark_foriter_body_effect_since_consume();
+            fbw_bump_executed_effect("store_subscr_descent");
+            return Ok((outcome, op.next_pc));
         }
         // #171 setslice inline: `target[const_slice] = source` for a
         // same-length, step-1, Integer↔Integer slice — fold the assignment
@@ -13888,7 +13892,10 @@ pub(crate) fn dispatch_residual_call_iIRd_kind<Sym: WalkSym>(
     // even in handler-bearing bodies; every unfoldable shape falls through to
     // the residual (which keeps its exception guard).
     if ctx.is_authoritative_executor
-        && foldable_runtime_helper == majit_ir::RuntimeHelperKind::LoadAttr
+        && matches!(
+            foldable_runtime_helper,
+            majit_ir::RuntimeHelperKind::LoadAttr | majit_ir::RuntimeHelperKind::ImportFrom
+        )
     {
         if let (Some(&obj_opref), Some(&code_opref), Some(&namei_opref)) =
             (r_args.first(), r_args.get(1), i_args.first())
@@ -14096,6 +14103,22 @@ pub(crate) fn dispatch_residual_call_iIRd_kind<Sym: WalkSym>(
                 {
                     return Ok((DispatchOutcome::Continue, op.next_pc));
                 }
+                // `pyopcode.py IMPORT_FROM` catches the AttributeError this
+                // body may raise, so only LOAD_ATTR walks it.
+                if foldable_runtime_helper == majit_ir::RuntimeHelperKind::LoadAttr
+                    && !next_op_is_load_method_self_for_attr(code, op, ctx, dst)
+                    && let Some(outcome) = try_walker_orthodox_getattr(
+                        ctx,
+                        op.pc,
+                        obj_opref,
+                        w_code_ptr,
+                        namei as usize,
+                        dst,
+                        dst_bank,
+                    )?
+                {
+                    return Ok((outcome, op.next_pc));
+                }
             }
         }
     }
@@ -14225,6 +14248,20 @@ pub(crate) fn dispatch_residual_call_iIRd_kind<Sym: WalkSym>(
                 .is_some()
                 {
                     return Ok((DispatchOutcome::Continue, op.next_pc));
+                }
+                // `callmethod.py LOAD_METHOD`'s fallback is
+                // `space.getattr(w_obj, w_name)` with an empty self slot,
+                // which the paired `load_method_self` computes.
+                if let Some(outcome) = try_walker_orthodox_getattr(
+                    ctx,
+                    op.pc,
+                    obj_opref,
+                    w_code_ptr,
+                    namei as usize,
+                    dst,
+                    dst_bank,
+                )? {
+                    return Ok((outcome, op.next_pc));
                 }
             }
         }

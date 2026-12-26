@@ -1243,6 +1243,13 @@ pub enum RuntimeHelperKind {
     /// instance's map, and an unboxed slot whose class has frozen unboxing,
     /// whose read owes a migration the folded form cannot perform).
     LoadAttr,
+    /// `bh_import_from_fn(module, code, name_idx)` — the IMPORT_FROM residual
+    /// (`pyopcode.py IMPORT_FROM`): `space.getattr`, then the `sys.modules`
+    /// fallback when that raises AttributeError. A successful
+    /// [`RuntimeHelperKind::LoadAttr`] fold answers it too; a walk of
+    /// `space.getattr` that can raise does not, because the handler is part of
+    /// this residual.
+    ImportFrom,
     /// `bh_setattr_fn(obj, value, code, name_idx)` — the plain STORE_ATTR
     /// residual (`lower_setattr_hlop_to_insn` → `space.setattr`).  The Ref
     /// operands are the receiver, value, and jitcode's own PyCode; the Int
