@@ -1464,6 +1464,26 @@ fn transduce_op(
                 result,
             );
         }
+        // `rtype_cast_instance_intrinsic` retypes one raw STRUCT pointer to
+        // an unrelated one as `cast_ptr_to_adr` then `cast_adr_to_ptr`.
+        // `history.getkind` is `'int'` for `llmemory.Address` and for a raw
+        // `Ptr`, so the result is the operand's register, the rename
+        // `rewrite_op_cast_ptr_to_adr` gives the first half. A GC result
+        // changes the register kind and stays unsupported, as
+        // `rewrite_op_cast_ptr_to_adr` raises on a GC operand.
+        "cast_adr_to_ptr" if !lltype_is_gc_ptr(&expect_var(&op.result)) => {
+            let result = expect_var(&op.result);
+            let operand = materialize(out, block, &op.args[0]);
+            out.push_op_with_result_var(
+                block,
+                OpKind::UnaryOp {
+                    op: "same_as".to_string(),
+                    operand,
+                    result_ty: value_type_of(&result),
+                },
+                result,
+            );
+        }
         // `jtransform.py Transformer.rewrite_op_getinteriorfield` /
         // `rewrite_op_setinteriorfield` / `rewrite_op_getinteriorarraysize`.
         "getinteriorfield" => emit_getinteriorfield(out, block, op),
@@ -8159,6 +8179,7 @@ mod tests {
     /// `rewrite_op_cast_ptr_to_int` keeps a GC pointer and is identity
     /// (`same_as`) on raw. `cast_int_to_ptr` has no rewrite (`bhimpl`).
     /// `rewrite_op_cast_ptr_to_adr` is identity on raw.
+    /// `cast_adr_to_ptr` to a raw pointer is the same rename.
     #[test]
     fn lower_graph_cast_ptr_int_arms() {
         let gc = variable_with_lltype("gc", STRPTR.clone());
@@ -8199,6 +8220,12 @@ mod tests {
             vec![Hlvalue::Variable(raw)],
             Hlvalue::Variable(adr.clone()),
         ));
+        let back = variable_with_lltype("back", LowLevelType::Ptr(Box::new(NONGCREF.clone())));
+        start.borrow_mut().operations.push(SpaceOperation::new(
+            "cast_adr_to_ptr",
+            vec![Hlvalue::Variable(adr.clone())],
+            Hlvalue::Variable(back),
+        ));
         close_return(&start, &graph, adr);
 
         let model = lower_graph(&graph);
@@ -8217,13 +8244,34 @@ mod tests {
                 "cast_ptr_to_int",
                 "same_as",
                 "cast_int_to_ptr",
-                "cast_ptr_to_adr"
+                "cast_ptr_to_adr",
+                "same_as"
             ]
         );
         assert_eq!(
             model.block(model.startblock).operations[0].result.as_ref(),
             Some(&gc_int)
         );
+    }
+
+    #[test]
+    #[should_panic(expected = "unsupported opname \"cast_adr_to_ptr\"")]
+    fn lower_graph_cast_adr_to_gc_ptr_is_unsupported() {
+        let adr = variable_with_lltype("adr", LowLevelType::Address);
+        let start = Block::shared(vec![Hlvalue::Variable(adr.clone())]);
+        let gc = variable_with_lltype("gc", STRPTR.clone());
+        let graph = FlowGraph::with_return_var(
+            "cast_adr_to_gc_ptr",
+            start.clone(),
+            Hlvalue::Variable(gc.clone()),
+        );
+        start.borrow_mut().operations.push(SpaceOperation::new(
+            "cast_adr_to_ptr",
+            vec![Hlvalue::Variable(adr)],
+            Hlvalue::Variable(gc.clone()),
+        ));
+        close_return(&start, &graph, gc);
+        lower_graph(&graph);
     }
 
     fn entry_gcarray_ptr() -> LowLevelType {
