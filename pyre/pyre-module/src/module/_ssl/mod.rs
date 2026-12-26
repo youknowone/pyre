@@ -1900,7 +1900,8 @@ mod ssl_socket_methods {
     /// attribute that its `_SSLSocket` never has, so it skips the transport.
     fn callback_connection(socket: &W_SSLSocket) -> PyObjectRef {
         let mut collected = false;
-        for reference in [socket.owner.get(), socket.socket.get()] {
+        for slot in [&socket.owner, &socket.socket] {
+            let reference = slot.get();
             if unsafe { is_none(reference) } {
                 continue;
             }
@@ -1933,15 +1934,15 @@ mod ssl_socket_methods {
             if unsafe { is_none(msg_callback) } {
                 return Ok(());
             }
+            let _event_roots = pyre_object::gc_roots::push_roots();
+            let callback_slot = pyre_object::gc_roots::shadow_stack_len();
+            let _ = pyre_object::gc_roots::pin_root(msg_callback);
             let mut connection = callback_connection(socket);
             if connection.is_null() {
                 connection = socket as *const W_SSLSocket as PyObjectRef;
             }
-            let _event_roots = pyre_object::gc_roots::push_roots();
             let owner_slot = pyre_object::gc_roots::shadow_stack_len();
             let _ = pyre_object::gc_roots::pin_root(connection);
-            let callback_slot = pyre_object::gc_roots::shadow_stack_len();
-            let _ = pyre_object::gc_roots::pin_root(msg_callback);
             let data_slot = pyre_object::gc_roots::shadow_stack_len();
             let _ = pyre_object::gc_roots::pin_root(w_bytes_from_bytes(&event.data));
             let direction_slot = pyre_object::gc_roots::shadow_stack_len();
@@ -2406,6 +2407,9 @@ mod ssl_socket_methods {
             .expect("SSL socket owns a live initial context");
         let callback = context.sni_callback;
         if !unsafe { is_none(callback) } {
+            let _sni_roots = pyre_object::gc_roots::push_roots();
+            let context_slot = pyre_object::gc_roots::pin_roots(&[initial_context, callback]);
+            let callback_slot = context_slot + 1;
             let owner = callback_connection(socket);
             if owner.is_null() {
                 return Err(tls_error(
@@ -2413,10 +2417,8 @@ mod ssl_socket_methods {
                     "[SSL: PARSE_TLSEXT] SNI callback owner is no longer available".to_string(),
                 ));
             }
-            let _sni_roots = pyre_object::gc_roots::push_roots();
-            let owner_slot = pyre_object::gc_roots::pin_roots(&[owner, initial_context, callback]);
-            let context_slot = owner_slot + 1;
-            let callback_slot = owner_slot + 2;
+            let owner_slot = pyre_object::gc_roots::shadow_stack_len();
+            let _ = pyre_object::gc_roots::pin_root(owner);
             let name_slot = pyre_object::gc_roots::shadow_stack_len();
             let _ = pyre_object::gc_roots::pin_root(unsafe {
                 pyre_native::ssl::connection_server_name(backend)
