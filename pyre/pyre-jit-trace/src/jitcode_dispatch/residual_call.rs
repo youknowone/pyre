@@ -14249,6 +14249,20 @@ pub(crate) fn dispatch_residual_call_iIRd_kind<Sym: WalkSym>(
                 {
                     return Ok((DispatchOutcome::Continue, op.next_pc));
                 }
+                // `callmethod.py LOAD_METHOD`'s fallback is
+                // `space.getattr(w_obj, w_name)` with an empty self slot,
+                // which the paired `load_method_self` computes.
+                if let Some(outcome) = try_walker_orthodox_getattr(
+                    ctx,
+                    op.pc,
+                    obj_opref,
+                    w_code_ptr,
+                    namei as usize,
+                    dst,
+                    dst_bank,
+                )? {
+                    return Ok((outcome, op.next_pc));
+                }
             }
         }
     }
