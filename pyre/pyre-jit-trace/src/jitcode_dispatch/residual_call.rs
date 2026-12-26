@@ -5437,9 +5437,33 @@ fn residual_arg_views_traced_proxy(obj: pyre_object::PyObjectRef, frame_ptr: usi
 /// through the unsound hatches. Runtime helpers (`CallKw`, `BinaryOp`, the
 /// portal shim, `bh_*`) stay executable; their addresses are bound by the
 /// helper registry, not the unsound lists.
+///
+/// A function's own entry reaches here only from a funcbox that is not a
+/// Constant ([`read_funcptr_reg`] rebinds the others), and the compiled call
+/// would jump to whatever pointer the field holds then.
 fn residual_fnaddr_is_not_executable(addr: usize) -> bool {
     pyre_interpreter::is_abi_unsound_argument_residual(addr)
         || pyre_interpreter::is_abi_unsound_result_residual(addr)
+        || majit_ir::helper_fnaddr::word_entry_of_native(addr as i64).is_some()
+}
+
+/// Funcbox operand of a `residual_call_*`.
+///
+/// `int_guard_value` has made a pointer loaded from a field Constant by now.
+/// It is the function's own entry; the residual call needs the word-ABI one.
+fn read_funcptr_reg<Sym: WalkSym>(
+    code: &[u8],
+    op: &DecodedOp,
+    ctx: &mut WalkContext<'_, '_, Sym>,
+) -> Result<OpRef, DispatchError> {
+    let funcptr = read_int_reg(code, op, 0, ctx)?;
+    if funcptr.is_constant()
+        && let Some(majit_ir::Value::Int(addr)) = ctx.trace_ctx.box_value(funcptr)
+        && let Some(word) = majit_ir::helper_fnaddr::word_entry_of_native(addr)
+    {
+        return Ok(ctx.trace_ctx.const_int(word));
+    }
+    Ok(funcptr)
 }
 
 /// Write the traced frame's locals region out before a residual that reads it
@@ -11990,7 +12014,7 @@ pub(crate) fn dispatch_residual_call_iRd_kind_at<Sym: WalkSym>(
     // Clear at the arm entry so declined/folded paths uphold the same
     // invariant as the concrete-execution success arm.
     ctx.clear_last_exc_value();
-    let funcptr = read_int_reg(code, op, 0, ctx)?;
+    let funcptr = read_funcptr_reg(code, op, ctx)?;
     let (mut r_args, arg_width) = read_ref_var_list(code, op, 1, ctx)?;
     let descr_offset = 1 + arg_width;
     let descr_index = decode_descr_index(code, op, descr_offset);
@@ -13317,7 +13341,7 @@ pub(crate) fn dispatch_residual_call_iIRd_kind<Sym: WalkSym>(
     if !preserve_last_exc_for_handler {
         clear_walk_exception(ctx);
     }
-    let funcptr = read_int_reg(code, op, 0, ctx)?;
+    let funcptr = read_funcptr_reg(code, op, ctx)?;
     let (i_args, i_width) = read_int_var_list(code, op, 1, ctx)?;
     let (mut r_args, r_width) = read_ref_var_list(code, op, 1 + i_width, ctx)?;
     let descr_offset = 1 + i_width + r_width;
@@ -14736,7 +14760,7 @@ pub(crate) fn dispatch_residual_call_iIRFd_kind<Sym: WalkSym>(
     // execute_varargs (pyjitpl.py) clear_exception at every
     // residual-call entry; see dispatch_residual_call_iRd_kind.
     ctx.clear_last_exc_value();
-    let funcptr = read_int_reg(code, op, 0, ctx)?;
+    let funcptr = read_funcptr_reg(code, op, ctx)?;
     let (i_args, i_width) = read_int_var_list(code, op, 1, ctx)?;
     let (r_args, r_width) = read_ref_var_list(code, op, 1 + i_width, ctx)?;
     let (f_args, f_width) = read_float_var_list(code, op, 1 + i_width + r_width, ctx)?;

@@ -14204,7 +14204,7 @@ impl<'a> Transformer<'a> {
         // calls a multi-arg helper as `fn() -> i64` and faults.
         if args.is_empty() && crate::model::fn_const_segments(target).is_some() {
             let binding = match self.callcontrol.as_deref() {
-                Some(cc) => cc.fnaddr_binding_for_target(target),
+                Some(cc) => cc.fnaddr_value_binding_for_target(target),
                 None => crate::codewriter::call::FnAddrBinding {
                     addr: crate::call::symbolic_fnaddr_for_target(target),
                     path: crate::call::symbolic_fnaddr_path_for_target(target),
