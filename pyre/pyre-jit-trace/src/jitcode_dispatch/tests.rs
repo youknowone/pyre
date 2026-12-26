@@ -26066,6 +26066,61 @@ fn step_through_residual_call_r_i_records_calli_with_int_dst_writeback() {
 }
 
 #[test]
+fn residual_call_of_a_red_funcptr_records_the_word_entry_conversion() {
+    let _test_gil = crate::TestGilGuard::acquire();
+    // `handle_residual_indirect_call` does not promote the pointer, so the
+    // compiled call may meet another function than the traced one.
+    let residual_byte = *insns_opname_to_byte()
+        .get("residual_call_r_i/iRd>i")
+        .expect("`residual_call_r_i/iRd>i` must be in insns table");
+    // funcptr from registers_i[0], no args, descr index 0, dst i-reg 1.
+    let code = [residual_byte, 0x00, 0x00, 0x00, 0x00, 0x01];
+    let mut tc = fresh_trace_ctx();
+    let funcptr = dummy_int_add_box(&mut tc);
+    assert!(!funcptr.is_constant());
+    let mut regs_i = distinct_const_refs(&mut tc, 2);
+    regs_i[0] = funcptr;
+    let regs_r: Vec<OpRef> = Vec::new();
+    let descr_pool = vec![make_call_descr(
+        1,
+        Vec::new(),
+        Type::Int,
+        majit_ir::ExtraEffect::CanRaise,
+    )];
+    done_descr_ref_for_tests();
+    let ops_before = tc.num_ops();
+    let session = std::cell::RefCell::new(WalkSession::default());
+    let mut wc = WalkContext {
+        registers_r: &RegisterBank::new(regs_r.iter().copied()),
+        registers_i: &RegisterBank::new(regs_i.iter().copied()),
+        descr_refs: &descr_pool,
+        ..test_walk_context(&mut tc, &session)
+    };
+    wc.outer_jitcode_index = test_outer_resume_jitcode_index();
+    wc.outer_resume_marker_jit_pc = Some(0);
+    step(&code, 0, &mut wc).expect("residual_call_r_i/iRd>i must dispatch");
+    drop(wc);
+    let convert = majit_ir::helper_fnaddr::word_entry as *const () as usize as i64;
+    let pointer = opt(&tc, funcptr);
+    let ops = tc.ops();
+    let recorded = &ops[ops_before..];
+    let args = |op: &majit_ir::Op| -> Vec<OpRef> {
+        op.getarglist().iter().map(|a| a.to_opref()).collect()
+    };
+    assert_eq!(
+        args(&recorded[0]),
+        vec![OpRef::const_int(convert), pointer],
+        "the pointer is converted first"
+    );
+    assert_eq!(recorded[1].opcode, majit_ir::OpCode::CallI);
+    assert_eq!(
+        args(&recorded[1]),
+        vec![recorded[0].pos().get()],
+        "the call goes through the converted entry"
+    );
+}
+
+#[test]
 fn residual_call_r_i_with_elidable_cannot_raise_records_callpurei_no_guard() {
     let _test_gil = crate::TestGilGuard::acquire();
     // EF_ELIDABLE_CANNOT_RAISE on the int-kind sibling

@@ -71,8 +71,9 @@ pub fn word_entry_of_native(addr: i64) -> Option<i64> {
 }
 
 /// Address a residual call of `addr` runs: a function pointer loaded from a
-/// field is the function's own entry.
-pub fn word_entry(addr: i64) -> i64 {
+/// field is the function's own entry. Elidable: the pairs never change once
+/// installed, so a trace may record it as a pure call.
+pub extern "C" fn word_entry(addr: i64) -> i64 {
     word_entry_of_native(addr).unwrap_or(addr)
 }
 
