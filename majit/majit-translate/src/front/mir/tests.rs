@@ -31921,6 +31921,45 @@ fn gc_mut_ref_borrow_referent_fixture_of(handle_path: &[&str]) -> Llbc {
             block(vec![borrow(b.clone())], goto(1)),
         ],
     );
+    let mut q_field = p_field.clone();
+    q_field["kind"]["Projection"][0]["kind"]["Projection"][0] = place(6, &holder_mut);
+    let latch_switch = serde_json::json!({"Switch": {
+        "discr": {"Read": place(3, &bool_ty)},
+        "targets": {"If": [2, 3]}
+    }});
+    let mut latch_field_borrow_read = mk_fn(
+        61,
+        "latch_field_borrow_read",
+        vec![
+            block(vec![borrow(p_field.clone())], goto(1)),
+            block(vec![], latch_switch.clone()),
+            block(
+                vec![assign(place(10, &handle_ty), read(deref_r.clone()))],
+                goto(4),
+            ),
+            block(
+                vec![assign(place(0, &handle_ty), read(deref_r.clone()))],
+                serde_json::json!("Return"),
+            ),
+            block(vec![borrow(q_field.clone())], goto(1)),
+        ],
+    );
+    latch_field_borrow_read["body"]["Unstructured"]["locals"]["locals"][10] =
+        local(10, Some("t"), &handle_ty);
+    let latch_field_borrow_store = mk_fn(
+        62,
+        "latch_field_borrow_store",
+        vec![
+            block(vec![borrow(p_field.clone())], goto(1)),
+            block(vec![], latch_switch),
+            block(vec![assign(deref_r.clone(), read(b.clone()))], goto(4)),
+            block(
+                vec![assign(place(0, &handle_ty), read(p_field.clone()))],
+                serde_json::json!("Return"),
+            ),
+            block(vec![borrow(q_field)], goto(1)),
+        ],
+    );
     let mut cell_or_plain = mk_fn(
         16,
         "cell_or_plain_borrow",
@@ -32828,7 +32867,9 @@ fn gc_mut_ref_borrow_referent_fixture_of(handle_path: &[&str]) -> Llbc {
                 make,
                 merged_tuple_from_call,
                 merged_refused_also_borrows,
-                merged_raw_borrowed
+                merged_raw_borrowed,
+                latch_field_borrow_read,
+                latch_field_borrow_store
             ],
             "trait_decls": [
                 fixture_gctype_trait_decl(),
@@ -33080,13 +33121,17 @@ fn lower_fixture_in_one_mode(
         .and_then(|fd| fd.unstructured_shared())
         .expect("the fixture function has a body");
     let inputs = LoweringInputs::new(llbc);
-    let mut lowering = inputs.lowering(llbc, &body, name);
     if framestate {
-        lowering.lower_framestate(&super::mir_cfg_loop_headers(llbc, &body))?;
+        let headers = super::mir_cfg_loop_headers(llbc, &body);
+        let mut new_lowering = || -> Result<super::Lowering<'_>, super::LowerError> {
+            Ok(inputs.lowering(llbc, &body, name))
+        };
+        Ok(super::Lowering::lower_framestate_to_fixpoint(&mut new_lowering, &headers)?.graph)
     } else {
+        let mut lowering = inputs.lowering(llbc, &body, name);
         lowering.lower(super::BlockOrder::ReversePostorder)?;
+        Ok(lowering.graph)
     }
-    Ok(lowering.graph)
 }
 
 /// The public entry, the frame state alone and the fallback alone all
@@ -33549,6 +33594,64 @@ fn gc_mut_ref_call_borrow_replaced_on_the_latch_passes_the_merged_cell() {
         "latch_borrow",
         2,
         MergedGcCellUse::Consume,
+    );
+}
+
+/// `r = &mut (*p).f; while cond { t = *r; r = &mut (*q).f }; return *r`.
+/// A back edge that borrows a different field generalizes the header
+/// (`BorrowReferent::Conflict`) and the body is lowered again.
+#[test]
+fn borrow_changed_on_the_latch_and_only_read_lowers() {
+    let llbc = gc_mut_ref_borrow_referent_fixture();
+    let graph = lower_fixture_in_one_mode(&llbc, "latch_field_borrow_read", true)
+        .expect("a read of a loop-carried field borrow generalizes and lowers");
+    let ops = graph_ops(&graph);
+    let start = graph.block(graph.startblock);
+    let p = start.inputargs[4].id();
+    let q = start.inputargs[5].id();
+    let returned = graph
+        .blocks
+        .iter()
+        .flat_map(|block| &block.exits)
+        .find(|link| link.target == graph.returnblock)
+        .and_then(|link| link.args.first()?.as_variable().cloned())
+        .expect("the graph returns a value");
+    let mut owners: Vec<u64> = flatten_merge_roots(&graph, &returned)
+        .into_iter()
+        .flat_map(|root| {
+            ops.iter()
+                .find_map(|op| {
+                    if op.result.as_ref().map(Variable::id) != Some(root) {
+                        return None;
+                    }
+                    match &op.kind {
+                        OpKind::FieldRead { base, field, .. } if field.name == "f" => {
+                            Some(flatten_merge_roots(&graph, base))
+                        }
+                        _ => None,
+                    }
+                })
+                .unwrap_or_else(|| panic!("merge root {root} is FieldRead f; ops={ops:?}"))
+        })
+        .collect();
+    owners.sort_unstable();
+    owners.dedup();
+    let mut expected = [p, q];
+    expected.sort_unstable();
+    assert_eq!(
+        owners, expected,
+        "returned *r merges (*p).f and (*q).f; owners={owners:?} p,q={expected:?} ops={ops:?}"
+    );
+}
+
+/// `r = &mut (*p).f; while cond { *r = b; r = &mut (*q).f }; return (*p).f`.
+/// A store through the generalized header is still a merged borrow.
+#[test]
+fn borrow_changed_on_the_latch_and_stored_through_fails_closed() {
+    assert_declines_in_every_mode(
+        &gc_mut_ref_borrow_referent_fixture_of(&["error", "PyError"]),
+        "latch_field_borrow_store",
+        &[MERGED_BORROW],
     );
 }
 

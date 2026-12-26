@@ -527,6 +527,11 @@ pub(in crate::front::mir) struct Lowering<'a> {
     /// True while [`Self::lower_framestate`] is lowering per-block flowstates
     /// (overwrites rather than monotonic exact-mask merges on reassignment).
     pub(in crate::front::mir) in_framestate: bool,
+    /// Loop-header slots to seed generalized when the body is lowered
+    /// (`FlowContext.mergeblock` records the generalized block).
+    pub(in crate::front::mir) widened_header_slots: Vec<WidenedHeaderSlot>,
+    /// A back edge that disagreed with the header the body was lowered against.
+    pub(in crate::front::mir) header_to_widen: Option<WidenedHeaderSlot>,
     /// Function-local primitive scalars whose address is a raw scalar
     /// pointer argument. `local_var` holds the Char-varsize cell pointer;
     /// reads `raw_load`, writes `raw_store`.
@@ -3132,6 +3137,8 @@ impl<'a> Lowering<'a> {
                 .map(|(local, _)| local)
                 .collect(),
             in_framestate: false,
+            widened_header_slots: Vec::new(),
+            header_to_widen: None,
 
             cell_locals: cell_plan.locals,
             cell_descr: cell_plan.descr,
@@ -4379,6 +4386,34 @@ impl<'a> Lowering<'a> {
         res
     }
 
+    /// Lower with the frame state until the borrows of every loop header agree
+    /// with its back edges. `flowcontext.py` `FlowContext.mergeblock` replaces
+    /// a block whose state a later edge generalizes; here the body is lowered
+    /// again with that header slot generalized. Each round generalizes a slot
+    /// that was not, so the rounds end.
+    pub(in crate::front::mir) fn lower_framestate_to_fixpoint(
+        mut new_lowering: impl FnMut() -> Result<Lowering<'a>, LowerError>,
+        loop_headers: &[bool],
+    ) -> Result<Lowering<'a>, LowerError> {
+        let mut widened: Vec<WidenedHeaderSlot> = Vec::new();
+        loop {
+            let mut lo = new_lowering()?;
+            lo.widened_header_slots = widened.clone();
+            match lo.lower_framestate(loop_headers) {
+                Ok(()) => return Ok(lo),
+                Err(e) => {
+                    let Some(slot) = lo.header_to_widen.take() else {
+                        return Err(e);
+                    };
+                    match widened.binary_search(&slot) {
+                        Ok(_) => return Err(e),
+                        Err(at) => widened.insert(at, slot),
+                    }
+                }
+            }
+        }
+    }
+
     fn lower_framestate_inner(&mut self, loop_headers: &[bool]) -> Result<(), LowerError> {
         let n = self.body.body().len();
         if n == 0 {
@@ -4434,10 +4469,33 @@ impl<'a> Lowering<'a> {
         for (h, &is_header) in loop_headers.iter().enumerate().take(n) {
             if is_header && h != 0 && self.block_id.is_lowered(h) {
                 let row = self.block_id.row(h);
-                entry_state[row] = Some(PackedFrameState::pack_seed(FrameState {
+                let mut seed = PackedFrameState::pack_seed(FrameState {
                     entries: self.block_entry_local_var[row].unpack(),
                     ..Default::default()
-                }));
+                });
+                for widened in &self.widened_header_slots {
+                    if widened.header != h {
+                        continue;
+                    }
+                    let key = widened.slot as u32;
+                    if seed
+                        .entries
+                        .binary_search_by_key(&key, |(i, _)| *i)
+                        .is_err()
+                    {
+                        continue;
+                    }
+                    match seed
+                        .borrow_referents
+                        .binary_search_by_key(&key, |(i, _)| *i)
+                    {
+                        Ok(i) => seed.borrow_referents[i].1 = BorrowReferent::Conflict,
+                        Err(i) => seed
+                            .borrow_referents
+                            .insert(i, (key, BorrowReferent::Conflict)),
+                    }
+                }
+                entry_state[row] = Some(seed);
             }
         }
 
@@ -4578,7 +4636,17 @@ impl<'a> Lowering<'a> {
                         // header, so a dead slot has no column entry.
                         header
                             .merge_borrow_referents_from(&packed_ex, lowered)
-                            .map_err(|slot| {
+                            .map_err(|mismatch| {
+                                let slot = match mismatch {
+                                    HeaderBorrowMismatch::Changed(slot) => {
+                                        self.header_to_widen = Some(WidenedHeaderSlot {
+                                            header: tmir,
+                                            slot,
+                                        });
+                                        slot
+                                    }
+                                    HeaderBorrowMismatch::CellAndWord(slot) => slot,
+                                };
                                 LowerError::Unsupported(format!(
                                     "bb{tmir}: loop-carried local {slot} merges borrows of different places"
                                 ))
