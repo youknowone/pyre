@@ -2438,7 +2438,7 @@ pub(crate) fn try_walker_specialize_load_attr<Sym: WalkSym>(
 /// what re-proves it on every execution.  One variant per layout whose
 /// non-allocating dictionary peek that predicate covers.
 enum ShadowGuard {
-    /// A `W_ObjectObject` receiver: pin the mapdict map, so adding
+    /// A receiver whose map holds its dictionary: pin the map, so adding
     /// `obj.<name>` grows the map chain and side-exits.
     InstanceMap(pyre_object::mapdict::MapRef),
     /// A `W_BaseException` receiver: pin `w_dict` at null, so the lazy
@@ -2458,8 +2458,10 @@ unsafe fn walker_classify_shadow_guard(
     concrete_obj: pyre_object::PyObjectRef,
 ) -> Option<ShadowGuard> {
     unsafe {
-        if pyre_object::is_instance(concrete_obj) {
-            let map = (*(concrete_obj as *const pyre_object::W_ObjectObject)).map;
+        if pyre_object::is_instance(concrete_obj)
+            || pyre_interpreter::objspace::std::mapdict::has_mapdict_dict_support(concrete_obj)
+        {
+            let map = pyre_interpreter::objspace::std::mapdict::instance_map_word(concrete_obj);
             if map.is_null() {
                 return None;
             }

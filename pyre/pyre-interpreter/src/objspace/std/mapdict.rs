@@ -512,6 +512,30 @@ pub unsafe fn typedef_owns_dict(obj: PyObjectRef) -> bool {
         && unsafe { pyre_object::w_type_get_typedef_hasdict(w_type) }
 }
 
+/// Whether `obj` is an instance of a `_getusercls` class whose builtin base
+/// has no `getdict` of its own (`typedef.py _getusercls`,
+/// `if not typedef.hasdict`). `object.__getattribute__` answers its
+/// attributes from the class and, when the class has a dict, from the map.
+///
+/// # Safety
+/// `obj` must be a live object reference.
+#[inline]
+pub unsafe fn is_plain_user_subclass(obj: PyObjectRef) -> bool {
+    unsafe {
+        has_mapdict_layout(obj) && is_generated_user_layout_family(obj) && !typedef_owns_dict(obj)
+    }
+}
+
+/// [`is_plain_user_subclass`] of a class that has a dict: the map holds the
+/// instance dictionary (`MapdictDictSupport`).
+///
+/// # Safety
+/// `obj` must be a live object reference.
+#[inline]
+pub unsafe fn has_mapdict_dict_support(obj: PyObjectRef) -> bool {
+    unsafe { is_plain_user_subclass(obj) && has_mapdict_storage(obj) }
+}
+
 /// After a live map is installed, restamp the header to
 /// `gettypefor(typeptr)` (`W_Root.getclass`). The Python class lives on
 /// `terminator.w_cls`.
@@ -2544,7 +2568,10 @@ unsafe fn property_descr_fast_path_wtf8(
 /// residual.  Returns `None` (leave the residual) for a write-only property or
 /// any shape [`property_descr_fast_path`] declines.  A custom
 /// `__getattribute__` owns the read (mapdict.py), so it declines to
-/// the residual.
+/// the residual.  A receiver with `__getattr__` declines, matching
+/// [`data_descriptor_get_fast_path`]: an `AttributeError` from `fget` has to
+/// reach that hook (`descroperation.py _handle_getattribute`), which the
+/// direct inline does not encode and `space.getattr` does.
 ///
 /// The property object is part of the answer because `fget` alone cannot be
 /// baked: `descriptor.py` declares the slot `w_fget?`, so the fold owes it
@@ -2568,7 +2595,9 @@ pub unsafe fn property_get_fast_path_wtf8(
     name: &Wtf8,
 ) -> Option<(PyObjectRef, u64, PyObjectRef, PyObjectRef)> {
     let (w_type, version_tag, w_descr) = unsafe { property_descr_fast_path_wtf8(w_obj, name) }?;
-    if unsafe { crate::baseobjspace::getattribute_if_not_from_object(w_type) }.is_some() {
+    if unsafe { crate::baseobjspace::getattribute_if_not_from_object(w_type) }.is_some()
+        || unsafe { crate::baseobjspace::lookup_in_type_where(w_type, "__getattr__") }.is_some()
+    {
         return None;
     }
     let fget = unsafe { pyre_object::descriptor::w_property_get_fget(w_descr) };
