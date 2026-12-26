@@ -1580,7 +1580,7 @@ impl StructFieldRegistry {
         if !self
             .foreign_callables
             .iter()
-            .any(|(root, path)| root == crate_root && path == stripped_path)
+            .any(|(root, path)| path == stripped_path && root == crate_root)
         {
             self.foreign_callables
                 .push((crate_root.to_string(), stripped_path.to_string()));
