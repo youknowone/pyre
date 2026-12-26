@@ -4064,6 +4064,19 @@ enum RefusedSubstruct {
     MarkerThenRead,
 }
 
+/// The None value of the niche word that `field` reads, when it is the word
+/// of a header-niched Option (`HostNicheWord`, `OptionCap`).
+fn option_niche_none_word(field: &FieldDescriptor) -> Option<i64> {
+    match field.vec_part? {
+        VecFieldPart::HostNicheWord => Some(crate::layout::target_host_niche_none_word()),
+        VecFieldPart::OptionCap => {
+            let word = crate::layout::target_word_size();
+            Some(crate::vec_layout::option_none_cap_niche(word) as i64)
+        }
+        _ => None,
+    }
+}
+
 /// `jtransform.py rewrite_op_getsubstruct`: `&gc.field` at a nonzero
 /// offset is an interior address, which the Ref bank cannot hold.
 fn refused_gc_substruct(
@@ -4071,7 +4084,7 @@ fn refused_gc_substruct(
     cc: Option<&crate::call::CallControl>,
 ) -> Option<RefusedSubstruct> {
     if !field.taken_by_address
-        || field.vec_part == Some(crate::model::VecFieldPart::HostNicheWord)
+        || option_niche_none_word(field).is_some()
         || !crate::codewriter::type_state::field_owner_is_gc(field, cc)
     {
         return None;
@@ -7842,7 +7855,7 @@ impl<'a> Transformer<'a> {
                 let operand = resolve_alias(operand, &self.aliases);
                 if let Some(OpKind::FieldRead { field, .. }) =
                     defining_op(graph, &operand).map(|def| &def.kind)
-                    && field.vec_part == Some(VecFieldPart::HostNicheWord)
+                    && let Some(none) = option_niche_none_word(field)
                 {
                     if let Some(result) = &op.result {
                         result.set_concretetype(Some(
@@ -7856,7 +7869,7 @@ impl<'a> Transformer<'a> {
                     return RewriteResult::Replace(vec![
                         SpaceOperation {
                             result: Some(none_word.clone()),
-                            kind: OpKind::ConstInt(crate::layout::target_host_niche_none_word()),
+                            kind: OpKind::ConstInt(none),
                         },
                         SpaceOperation {
                             result: op.result.clone(),
@@ -12397,7 +12410,8 @@ impl<'a> Transformer<'a> {
                     | crate::model::VecFieldPart::FatLen
                     | crate::model::VecFieldPart::FatMeta
                     | crate::model::VecFieldPart::FatVtable
-                    | crate::model::VecFieldPart::HostNicheWord => {
+                    | crate::model::VecFieldPart::HostNicheWord
+                    | crate::model::VecFieldPart::OptionCap => {
                         unreachable!("Option Some payload rewrite is gated to Cap/Buf/Len")
                     }
                 };
@@ -12432,13 +12446,12 @@ impl<'a> Transformer<'a> {
             });
             return RewriteResult::Identity(base);
         }
-        // Host-niche string-option Discriminant: the flow graph is
-        // `getattr` + `is None` (`SomeString`). Load the first word as
-        // Int so assemble emits `getfield_raw_i` / `_pure` with an
-        // unsigned word-sized descr (`layout.rs` `host_niche_none_word`),
-        // then the `is_` rewrite compares it to the target-width
-        // host-niche None word (`layout::target_host_niche_none_word`).
-        if field.vec_part == Some(crate::model::VecFieldPart::HostNicheWord) {
+        // Discriminant of a header-niched Option field: the flow graph is
+        // `getattr` + `is None`. Load the niche word as Int so assemble
+        // emits `getfield_raw_i` / `_pure` with an unsigned word-sized
+        // descr, then the `is_` rewrite compares it to the None word
+        // (`option_niche_none_word`).
+        if option_niche_none_word(field).is_some() {
             let OpKind::FieldRead { base, pure, .. } = &op.kind else {
                 unreachable!("rewrite_op_getfield called on non-FieldRead op")
             };
@@ -12453,7 +12466,7 @@ impl<'a> Transformer<'a> {
             self.notes.push(GraphTransformNote {
                 function: graph_name.to_string(),
                 detail: format!(
-                    "rewrite: getfield({owner}.{name}) → host-niche first word",
+                    "rewrite: getfield({owner}.{name}) → Option niche word",
                     owner = field.owner_root.as_deref().unwrap_or("<?>"),
                     name = field.name,
                 ),
@@ -58454,11 +58467,34 @@ mod tests {
         );
     }
 
-    /// Host-niche string-option Discriminant: `getattr` + `is None` becomes
-    /// `GETFIELD_RAW_I` of the first word plus `eq` with the target-width
-    /// host-niche None word.
+    /// Discriminant of a header-niched Option field: `getattr` + `is None`
+    /// becomes `GETFIELD_RAW_I` of the niche word plus `eq` with the
+    /// target-width None value of that word.
     #[test]
-    fn host_niche_string_option_is_none_is_first_word_eq() {
+    fn header_niche_option_is_none_is_niche_word_eq() {
+        let cap_none =
+            crate::vec_layout::option_none_cap_niche(crate::layout::target_word_size()) as i64;
+        for (part, ty, none_word) in [
+            (
+                crate::model::VecFieldPart::HostNicheWord,
+                ValueType::Str,
+                crate::layout::target_host_niche_none_word(),
+            ),
+            (
+                crate::model::VecFieldPart::OptionCap,
+                ValueType::Ref(None),
+                cap_none,
+            ),
+        ] {
+            assert_is_none_is_niche_word_eq(part, ty, none_word);
+        }
+    }
+
+    fn assert_is_none_is_niche_word_eq(
+        part: crate::model::VecFieldPart,
+        ty: ValueType,
+        none_word: i64,
+    ) {
         let mut graph = FunctionGraph::new("host_niche_is_none");
         let bb = graph.startblock;
         let base = graph.alloc_value_var_with_type(ConcreteType::Signed);
@@ -58469,9 +58505,9 @@ mod tests {
                 OpKind::FieldRead {
                     base,
                     field: crate::model::FieldDescriptor::new("name", Some("Holder".into()))
-                        .with_vec_part(crate::model::VecFieldPart::HostNicheWord)
+                        .with_vec_part(part)
                         .with_owner_declared_gc(Some(false)),
-                    ty: ValueType::Str,
+                    ty,
                     pure: true,
                 },
                 true,
@@ -58504,9 +58540,9 @@ mod tests {
             ops.iter().any(|op| matches!(
                 &op.kind,
                 OpKind::FieldRead { ty: ValueType::Int, field, .. }
-                    if field.vec_part == Some(crate::model::VecFieldPart::HostNicheWord)
+                    if field.vec_part == Some(part)
             )),
-            "HostNicheWord getattr must load the first word as Int; graph={}",
+            "{part:?} getattr must load the niche word as Int; graph={}",
             transformed.graph.dump()
         );
         assert!(
@@ -58515,7 +58551,6 @@ mod tests {
             "is_ must not remain; graph={}",
             transformed.graph.dump()
         );
-        let none_word = crate::layout::target_host_niche_none_word();
         let const_ids: std::collections::HashSet<u64> = ops
             .iter()
             .filter_map(|op| match &op.kind {
@@ -58525,7 +58560,7 @@ mod tests {
             .collect();
         assert!(
             !const_ids.is_empty(),
-            "must materialize the target-width host-niche None word; graph={}",
+            "{part:?}: must materialize the target-width None word; graph={}",
             transformed.graph.dump()
         );
         assert!(
@@ -58535,7 +58570,7 @@ mod tests {
                 }
                 _ => false,
             }),
-            "is None of a host-niche string-option is eq(raw, target none word); graph={}",
+            "{part:?}: is None is eq(raw, target none word); graph={}",
             transformed.graph.dump()
         );
     }

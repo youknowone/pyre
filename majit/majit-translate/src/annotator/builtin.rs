@@ -2297,7 +2297,10 @@ pub(crate) fn raw_ptr_null_constant(
                     "ptr::null_raw() type argument must be a constant string",
                 ));
             };
-            if let Some(ann) = bk.raw_struct_ptr_annotation(spelling) {
+            if let Some(ann) = bk
+                .project_rust_vec(spelling)
+                .or_else(|| bk.raw_struct_ptr_annotation(spelling))
+            {
                 return Ok(ann);
             }
             // Flavor-raw: intern the class root and read

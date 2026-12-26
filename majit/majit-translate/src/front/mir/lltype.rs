@@ -7716,10 +7716,8 @@ pub(in crate::front::mir) fn option_nonzero_word_kind_inner(
     llbc: &Llbc,
     peel_shared: bool,
 ) -> Option<ValueType> {
-    // `RustVecRepr` carries a non-null raw header address. Its Option
-    // overlay is that word or zero, including a shared receiver borrow
-    // (`rint.py` `IntegerRepr.rtype_bool`). Use the same representation
-    // as the constructor and field stores when lowering its consumers.
+    // `Option<Vec<T>>` is the nullable `RustVec` header, also behind a
+    // shared receiver borrow. `history.getkind` of that raw Ptr is `'int'`.
     let borrowed = tyref_shared_borrow_option_pointee(ty, llbc);
     if tyref_option_of_rust_vec_item_kind(borrowed.as_ref().unwrap_or(ty), llbc).is_some() {
         return Some(ValueType::Int);
