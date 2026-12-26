@@ -14356,12 +14356,50 @@ fn bytecode_only_trace_raises_only_through_its_exception_exits() {
     });
 }
 
+/// Interpreter helpers harvested once and checked by the functions it calls.
+#[test]
+fn harvested_helper_graphs() {
+    let program = harvest_functions(
+        &[
+            "call",
+            "dictmultiobject",
+            "eval",
+            "executioncontext",
+            "pyframe",
+        ],
+        &[
+            "cached_root_raw",
+            "charge_recursive_frame",
+            "dispatch_frame",
+            "enter",
+            "enter_recursive_frame",
+            "eval_frame_plain_with_resume",
+            "execute_frame",
+            "index_of",
+            "new_malloc_typed",
+            "object_key_for_checked",
+            "recursion_accounted_activation",
+            "recursion_saved_depth",
+            "restore_recursive_frame",
+            "root_stack_slot_raw",
+            "w_dict_delitem_object_strategy_checked",
+            "w_module_dict_is_object_strategy",
+        ],
+    );
+    check_harvested_frame_helpers_have_no_cast_ptr_to_int(&program);
+    check_harvested_raw_static_without_a_host_address_is_int_kinded(&program);
+    check_harvested_recursion_helpers_are_dont_look_inside(&program);
+    check_harvested_eval_frame_plain_with_resume_inline_calls_dispatch_frame(&program);
+    check_harvested_w_dict_delitem_index_of_keeps_object_key_pointer(&program);
+}
+
 /// A heap frame stays a GCREF through these look-inside bodies.
 /// `frame as usize` is `cast_ptr_to_int/r>i`, and `blackhole.py`
 /// `bhimpl_cast_ptr_to_int` asserts a tagged immediate. The root-stack
 /// slot is a plain int field read of the context.
-#[test]
-fn harvested_frame_helpers_have_no_cast_ptr_to_int() {
+fn check_harvested_frame_helpers_have_no_cast_ptr_to_int(
+    program: &crate::front::semantic::SemanticProgram,
+) {
     use crate::model::{OpKind, ValueType};
 
     // `enter` compares two untyped frame pointers, which `jtransform` only
@@ -14372,13 +14410,9 @@ fn harvested_frame_helpers_have_no_cast_ptr_to_int() {
         ("executioncontext", "cached_root_raw", true),
         ("executioncontext", "root_stack_slot_raw", true),
     ];
-    let program = harvest_functions(
-        &["pyframe", "executioncontext"],
-        &rows.map(|(_, leaf, _)| leaf),
-    );
     let _origins =
         crate::test_support::register_struct_origins_serialized(program.struct_origins.clone());
-    let mut cc = harvested_callcontrol(&program);
+    let mut cc = harvested_callcontrol(program);
     for func in &program.functions {
         if let Some(graph) = func.lazy_graph().get() {
             let module = Some(func.module_path.as_str()).filter(|module| !module.is_empty());
@@ -14444,9 +14478,9 @@ fn harvested_frame_helpers_have_no_cast_ptr_to_int() {
 /// A raw-flavored class table is a raw pointer whether or not the host
 /// lists its address (`rclass.py getgcflavor`): the class comparison pairs
 /// two int-kinded words, not a word and an object.
-#[test]
-fn harvested_raw_static_without_a_host_address_is_int_kinded() {
-    let program = harvest_functions(&["dictmultiobject"], &["w_module_dict_is_object_strategy"]);
+fn check_harvested_raw_static_without_a_host_address_is_int_kinded(
+    program: &crate::front::semantic::SemanticProgram,
+) {
     let func = program
         .functions
         .iter()
@@ -14472,8 +14506,9 @@ fn harvested_raw_static_without_a_host_address_is_int_kinded() {
 /// a heap frame. The residual result banks are `>i` for the depth word
 /// and `>r` for the claimed frame; a depth stamped `ref` would be walked
 /// as an object.
-#[test]
-fn harvested_recursion_helpers_are_dont_look_inside() {
+fn check_harvested_recursion_helpers_are_dont_look_inside(
+    program: &crate::front::semantic::SemanticProgram,
+) {
     let int = ["u64", "i64", "usize", "uSize"].as_slice();
     let frame = ["PyFrame", "ref", "Ref"].as_slice();
     let rows = [
@@ -14483,7 +14518,6 @@ fn harvested_recursion_helpers_are_dont_look_inside() {
         ("charge_recursive_frame", &[]),
         ("restore_recursive_frame", &[]),
     ];
-    let program = harvest_functions(&["call"], &rows.map(|(leaf, _)| leaf));
     let mut policy = crate::codewriter::policy::DefaultJitPolicy::new();
     for (leaf, results) in rows {
         let funcs: Vec<_> = program
@@ -14512,21 +14546,14 @@ fn harvested_recursion_helpers_are_dont_look_inside() {
 /// `enter_recursive_frame`. That body is `pyframe.py execute_frame` after
 /// `ec.enter` and is not `dont_look_inside`: a residual of the call has
 /// no bound address and aborts the walk.
-#[test]
-fn harvested_eval_frame_plain_with_resume_inline_calls_dispatch_frame() {
+fn check_harvested_eval_frame_plain_with_resume_inline_calls_dispatch_frame(
+    program: &crate::front::semantic::SemanticProgram,
+) {
     use crate::model::{CallFuncPtr, OpKind};
 
-    let program = harvest_functions(
-        &["eval", "pyframe"],
-        &[
-            "eval_frame_plain_with_resume",
-            "dispatch_frame",
-            "execute_frame",
-        ],
-    );
     let _origins =
         crate::test_support::register_struct_origins_serialized(program.struct_origins.clone());
-    let mut cc = harvested_callcontrol(&program);
+    let mut cc = harvested_callcontrol(program);
     crate::local_crates::with_local_crate_root("pyre_interpreter", || {
         let mut portal = None;
         for func in &program.functions {
@@ -19911,16 +19938,9 @@ fn harvested_call_target_is_index_of(target: &CallTarget) -> bool {
 /// `w_dict_delitem_object_strategy_checked` leftover `index_of` keeps the
 /// `ObjectKey` pointer (`backendopt/malloc.py`: a malloc whose pointer is
 /// a call argument is not removed). Callee inputargs are entries + key.
-#[test]
-fn harvested_w_dict_delitem_index_of_keeps_object_key_pointer() {
-    let program = harvest_functions(
-        &["dictmultiobject"],
-        &[
-            "w_dict_delitem_object_strategy_checked",
-            "index_of",
-            "object_key_for_checked",
-        ],
-    );
+fn check_harvested_w_dict_delitem_index_of_keeps_object_key_pointer(
+    program: &crate::front::semantic::SemanticProgram,
+) {
     let graphs = |leaf: &str| {
         let leaf = leaf.to_string();
         program.functions.iter().filter_map(move |func| {
