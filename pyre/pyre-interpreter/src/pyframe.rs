@@ -1601,14 +1601,9 @@ pub struct PyFrame {
     pub w_builtin: PyObjectRef,
 }
 
-/// GC type id for `PyFrame`. Reserved ahead of any callsite that allocates
-/// frames through `NewWithVtable` / `New` in trace IR — the GC consults
-/// the registered `TypeInfo` to write the type tag into the header. Today
-/// every `PyFrame` is heap-allocated outside the nursery (`std::alloc`
-/// + a leaked `Box`) and roots are visited by the custom walker
-/// (`pyre-interpreter::eval::walk_pyframe_roots`); this id is therefore
-/// metadata-only at registration time.
-/// `emit_new_pyframe_inline_self_recursive` will be the first writer.
+/// GC type id for `PyFrame`: the header type of a frame that `FrameBox::new`
+/// or trace IR (`NewWithVtable`) allocates in the nursery. Such a frame moves
+/// at a minor collection.
 ///
 /// Asserts the same id is returned by `gc.register_type(...)` so any
 /// drift panics on startup.
