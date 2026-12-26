@@ -794,6 +794,62 @@ mod tests {
         rtyper.specialize(false).expect("rtype");
     }
 
+    /// A `Some(list)` whose payload is stored in a later block has no single
+    /// list value at its ctor.
+    #[test]
+    fn option_of_list_with_a_late_payload_is_refused() {
+        use crate::annotator::bookkeeper::Bookkeeper;
+        use crate::translator::rtyper::call_registry::CallRegistry;
+        use crate::translator::rtyper::flowspace_adapter::function_graph_to_flowspace;
+        use std::rc::Rc;
+
+        let root = "option::Option<Vec<u8>>";
+        let mut fields = crate::front::StructFieldRegistry::default();
+        fields.fields.insert(
+            "option::Option".to_string(),
+            vec![("__discriminant".to_string(), "i64".to_string())],
+        );
+        let bk = Rc::new(Bookkeeper::new());
+        bk.set_struct_fields(Rc::new(fields));
+        let registry = CallRegistry::new(bk);
+
+        let mut graph = FunctionGraph::new("late_payload");
+        let block = graph.startblock;
+        let payload = graph.alloc_value_var();
+        graph.block_mut(block).inputargs = vec![payload.clone()];
+        let some = graph
+            .push_op_var(
+                block,
+                OpKind::Call {
+                    target: CallTarget::synthetic_transparent_ctor_with_owner(
+                        root.split("::").map(str::to_string).collect(),
+                        "Some",
+                    ),
+                    args: Vec::new(),
+                    result_ty: ValueType::Ref(Some(root.to_string())),
+                },
+                true,
+            )
+            .unwrap();
+        let (late, inputs) = graph.create_block_with_arg_vars(2);
+        graph.set_goto(block, late, vec![some, payload]);
+        graph.push_op_var(
+            late,
+            OpKind::FieldWrite {
+                base: inputs[0].clone(),
+                field: crate::model::FieldDescriptor::new("__pos_0", Some(format!("{root}::Some"))),
+                value: inputs[1].clone().into(),
+                ty: ValueType::Ref(Some("Vec<u8>".to_string())),
+            },
+            false,
+        );
+        graph.set_return(late, Some(inputs[0].clone()));
+        let err = function_graph_to_flowspace(&graph, &registry)
+            .err()
+            .expect("one representation or none");
+        assert!(err.to_string().contains("is a nullable list"), "{err}");
+    }
+
     #[test]
     fn dynamic_option_aggregate_constructs_variants_before_the_join() {
         use crate::flowspace::model::{ConstValue, Constant};

@@ -3154,13 +3154,14 @@ struct ListOptionAggregate {
 }
 
 /// The aggregate built by the variant ctor at `ctor_at`. The write of its
-/// tag has no counterpart on a list. A `Some` whose payload is not written
-/// exactly once in the block declines.
+/// tag has no counterpart on a list. Every read of the Option takes it for
+/// the list, so a `Some` whose payload is not written exactly once in the
+/// block is an error.
 fn list_option_aggregate(
     operations: &[SpaceOperation],
     ctor_at: usize,
     call_registry: &crate::translator::rtyper::call_registry::CallRegistry,
-) -> Option<ListOptionAggregate> {
+) -> Result<Option<ListOptionAggregate>, TyperError> {
     let OpKind::Call {
         target:
             crate::model::CallTarget::SyntheticTransparentCtor {
@@ -3170,19 +3171,21 @@ fn list_option_aggregate(
         ..
     } = &operations[ctor_at].kind
     else {
-        return None;
+        return Ok(None);
     };
-    let result = operations[ctor_at].result.as_ref()?;
+    let Some(result) = operations[ctor_at].result.as_ref() else {
+        return Ok(None);
+    };
     let root = owner_path.join("::");
-    if !args.is_empty() || !option_is_nullable_list(&root, call_registry) {
-        return None;
+    if !option_is_nullable_list(&root, call_registry) {
+        return Ok(None);
     }
-    if name == "None" {
-        return Some(ListOptionAggregate {
+    if name == "None" && args.is_empty() {
+        return Ok(Some(ListOptionAggregate {
             root,
             payload: None,
             at: ctor_at,
-        });
+        }));
     }
     let mut writes = operations
         .iter()
@@ -3195,15 +3198,21 @@ fn list_option_aggregate(
             }
             _ => None,
         });
-    let (at, field, value) = writes.next()?;
-    if writes.next().is_some() || field.name != "__pos_0" || field.vec_part.is_some() {
-        return None;
+    match (writes.next(), writes.next()) {
+        (Some((at, field, value)), None)
+            if args.is_empty() && field.name == "__pos_0" && field.vec_part.is_none() =>
+        {
+            Ok(Some(ListOptionAggregate {
+                root,
+                payload: Some(value.clone()),
+                at,
+            }))
+        }
+        _ => Err(TyperError::message(format!(
+            "flowspace_adapter: `{root}::{name}` is a nullable list, but its payload is not \
+             written exactly once in the block of its ctor"
+        ))),
     }
-    Some(ListOptionAggregate {
-        root,
-        payload: Some(value.clone()),
-        at,
-    })
 }
 
 /// Recast a `__discriminant` FieldRead receiver onto the FieldRead owner
@@ -4961,8 +4970,24 @@ pub fn translate_op(
         }
         // The buffer or capacity of a Vec that a struct, tuple or variant
         // holds: read that Vec as any other field, then the word off it
-        // (`rlist.py` `ll_items` is `l.items`).
+        // (`rlist.py` `ll_items` is `l.items`). Only the `{ptr, len, cap}`
+        // header has these words: a list or a nullable header address does
+        // not.
         OpKind::FieldRead { field, .. } if field_is_held_vec_header_word(field) => {
+            let held = projected_owner_field_spelling(call_registry, field);
+            if !held.as_deref().is_some_and(|ty| {
+                matches!(
+                    call_registry.bookkeeper().project_struct_field_type(ty),
+                    crate::annotator::model::SomeValue::RustVec(_)
+                )
+            }) {
+                return Err(TyperError::message(format!(
+                    "flowspace_adapter: `{}` word of `{}.{}`, whose type {held:?} is not a Vec header",
+                    field_read_attr_name(field),
+                    field.owner_root.as_deref().unwrap_or_default(),
+                    field.name
+                )));
+            }
             let mut read_vec = op.clone();
             let OpKind::FieldRead { field: whole, .. } = &mut read_vec.kind else {
                 unreachable!("matched a FieldRead")
@@ -9098,16 +9123,15 @@ fn function_graph_to_flowspace_inner(
                 Some((result, aggregate))
             })
             .collect();
-        let list_options: HashMap<Variable, ListOptionAggregate> = legacy_block
-            .operations
-            .iter()
-            .enumerate()
-            .filter_map(|(index, op)| {
-                let aggregate =
-                    list_option_aggregate(&legacy_block.operations, index, call_registry)?;
-                Some((op.result.as_ref()?.clone(), aggregate))
-            })
-            .collect();
+        let mut list_options: HashMap<Variable, ListOptionAggregate> = HashMap::new();
+        for (index, op) in legacy_block.operations.iter().enumerate() {
+            if let Some(aggregate) =
+                list_option_aggregate(&legacy_block.operations, index, call_registry)?
+                && let Some(result) = &op.result
+            {
+                list_options.insert(result.clone(), aggregate);
+            }
+        }
         let vec_header_writes = vec_header_field_writes(&legacy_block.operations);
         for (op_index, legacy_op) in legacy_block.operations.iter().enumerate() {
             if let Some(hlvalue) =
@@ -20145,6 +20169,21 @@ mod tests {
     fn translate_op_inline_vec_header_word_selects_the_vec_first() {
         use crate::model::{FieldDescriptor, VecFieldPart};
 
+        let mut fields = crate::front::StructFieldRegistry::default();
+        fields.fields.insert(
+            "Object".to_string(),
+            vec![
+                ("storage".to_string(), "Vec<*mut PyObject>".to_string()),
+                ("bytes".to_string(), "Vec<u8>".to_string()),
+                (
+                    "cached".to_string(),
+                    "Option<Vec<*mut PyObject>>".to_string(),
+                ),
+            ],
+        );
+        let bk = Rc::new(Bookkeeper::new());
+        bk.set_struct_fields(Rc::new(fields));
+        let registry = CallRegistry::new(bk);
         for (part, word) in [
             (VecFieldPart::Buf, b"ptr".as_slice()),
             (VecFieldPart::Cap, b"cap"),
@@ -20177,7 +20216,7 @@ mod tests {
                         pure: false,
                     },
                 };
-                let translated = translate_op(&op, &value_map, &empty_call_registry())
+                let translated = translate_op(&op, &value_map, &registry)
                     .expect("inline Vec header word read must lower");
                 let [vec, read] = translated.as_slice() else {
                     panic!("select the Vec, then its word: {translated:?}");
@@ -20191,6 +20230,26 @@ mod tests {
                 assert_eq!(getattr_attr_bytes(read), Some(word));
                 assert_eq!(read.args[0], vec.result);
                 assert_eq!(read.result, result);
+            }
+            for name in ["bytes", "cached"] {
+                let mut graph = LegacyGraph::new("translate_op_no_vec_header_fixture");
+                let vars = mint_vars(&mut graph, 3);
+                let value_map: HashMap<Variable, Hlvalue> = vars[1..]
+                    .iter()
+                    .map(|v| (v.clone(), Hlvalue::Variable(Variable::new())))
+                    .collect();
+                let op = SpaceOperation {
+                    result: Some(vars[2].clone()),
+                    kind: OpKind::FieldRead {
+                        base: vars[1].clone(),
+                        field: FieldDescriptor::new(name, Some("Object".into()))
+                            .with_vec_part(part),
+                        ty: ValueType::Int,
+                        pure: false,
+                    },
+                };
+                let err = translate_op(&op, &value_map, &registry).expect_err("no Vec header");
+                assert!(err.to_string().contains("is not a Vec header"), "{err}");
             }
         }
     }
@@ -21790,6 +21849,14 @@ mod tests {
         let mut legacy = LegacyGraph::new("vec_header_to_setattr");
         let vars = mint_vars(&mut legacy, 8);
         let (obj, src) = (&vars[1], &vars[2]);
+        let mut fields = crate::front::StructFieldRegistry::default();
+        fields.fields.insert(
+            "Holder".to_string(),
+            vec![("items".to_string(), "Vec<i64>".to_string())],
+        );
+        let bk = Rc::new(Bookkeeper::new());
+        bk.set_struct_fields(Rc::new(fields));
+        let registry = CallRegistry::new(bk);
         let from_local = vec![
             input(src, ValueType::Int),
             op(
@@ -21877,7 +21944,7 @@ mod tests {
                 ),
             ];
 
-            let output = function_graph_to_flowspace(&graph, &empty_call_registry())
+            let output = function_graph_to_flowspace(&graph, &registry)
                 .unwrap_or_else(|err| panic!("{name} must adapt: {err:?}"));
             let graph = output.graph.borrow();
             let startblock = graph.startblock.borrow();
